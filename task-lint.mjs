@@ -94,21 +94,84 @@ function normPath(p) {
 
 const under = (p, r) => p === r || p.startsWith(r === '/' ? r : `${r}/`);
 
-// 事件日志先脱敏再截断；按 Unicode 码点计，最多 240 个字符。
-export function redactLintExcerpt(text, literals = []) {
+const CREDENTIAL_KEY = /^(?:password|passwd|secret|token|api[_-]?key)$/i;
+
+const preserveLineBreaks = (text, placeholder) =>
+  placeholder + (text.match(/\r\n|\r|\n/g) ?? []).join('');
+
+// 只扫描当前值的引号和容器边界；畸形值隐藏到文本末尾，不解析整个任务。
+function credentialValueEnd(text, start) {
+  const first = text[start];
+  if (first !== '"' && first !== "'" && first !== '[' && first !== '{') {
+    let end = start;
+    while (end < text.length && !/[\s,;\]}"'，。；]/u.test(text[end])) {
+      if (text[end] === '\\' && end + 1 < text.length) end++;
+      end++;
+    }
+    return end;
+  }
+  const stack = [];
+  let quote = '';
+  for (let i = start; i < text.length; i++) {
+    const char = text[i];
+    if (quote) {
+      if (char === '\\') i++;
+      else if (char === quote) {
+        quote = '';
+        if (stack.length === 0) return i + 1;
+      }
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === '[' || char === '{') stack.push(char === '[' ? ']' : '}');
+    else if (char === ']' || char === '}') {
+      if (stack.pop() !== char) return text.length;
+      if (stack.length === 0) return i + 1;
+    }
+  }
+  return text.length;
+}
+
+function redactCredentialValues(text, pattern) {
+  const parts = [];
+  let cursor = 0;
+  for (let match; (match = pattern.exec(text)) !== null;) {
+    let key = match[1];
+    const quotedKey = key[0] === '"' || key[0] === "'";
+    if (key[0] === '"') {
+      try { key = JSON.parse(key); } catch { pattern.lastIndex = match.index + 1; continue; }
+    } else if (quotedKey) key = key.slice(1, -1);
+    if (!CREDENTIAL_KEY.test(key)) { pattern.lastIndex = match.index + 1; continue; }
+    const start = pattern.lastIndex;
+    const end = credentialValueEnd(text, start);
+    if (end === start) continue;
+    const first = text[start];
+    const quote = first === "'" ? "'" : first === '"' || first === '[' || first === '{' || quotedKey ? '"' : '';
+    parts.push(text.slice(cursor, start), preserveLineBreaks(text.slice(start, end), `${quote}<REDACTED>${quote}`));
+    cursor = end;
+    pattern.lastIndex = end;
+  }
+  return parts.join('') + text.slice(cursor);
+}
+
+// 全量先脱敏，保留换行序列，供调用方按原行号提取片段。
+export function redactLintText(text, literals = []) {
   let value = String(text ?? '');
   for (const literal of literals) {
-    if (typeof literal === 'string' && literal) value = value.replaceAll(literal, '<REDACTED>');
+    if (typeof literal === 'string' && literal) {
+      value = value.replaceAll(literal, (match) => preserveLineBreaks(match, '<REDACTED>'));
+    }
   }
-  value = value
-    .replace(/("(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\u0000-\u001f])*")(\s*:\s*)"(?:\\.|[^"\\])*"/g,
-      (match, key, separator) => /^(?:password|passwd|secret|token|api[_-]?key)$/i.test(JSON.parse(key))
-        ? `${key}${separator}"<REDACTED>"` : match)
-    .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/g, '<REDACTED PRIVATE KEY>')
+  value = redactCredentialValues(value, /("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')(\s*:\s*)/g);
+  value = redactCredentialValues(value, /(\b(?:password|passwd|secret|token|api[_-]?key))(\s*[=:]\s*)/gi);
+  return value
+    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g,
+      (match) => preserveLineBreaks(match, '<REDACTED PRIVATE KEY>'))
     .replace(M2_SECRET_TOKEN, '<REDACTED>')
-    .replace(INLINE_PATH, '<REDACTED PATH>')
-    .replace(/((?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*)[^\s,;]+/gi, '$1<REDACTED>');
-  return [...value].slice(0, 240).join('');
+    .replace(INLINE_PATH, '<REDACTED PATH>');
+}
+
+// 事件日志先脱敏再截断；按 Unicode 码点计，最多 240 个字符。
+export function redactLintExcerpt(text, literals = []) {
+  return [...redactLintText(text, literals)].slice(0, 240).join('');
 }
 
 function clipExcerpt(text, maxChars = 120) {
@@ -437,7 +500,8 @@ function scanM2CredentialsAndPathsOnField(field, rawText, context, toolName, { c
   if (checkPaths) {
     const coveredSpans = [];
     const checkCandidatePath = (candidateRaw, index) => {
-      const cleaned = candidateRaw.replace(/[.,;:!?]+$/u, '');
+      const cleaned = candidateRaw.replace(/[.,;:!?]+$/u, (suffix, offset) =>
+        /[\\/]$/.test(candidateRaw.slice(0, offset)) ? (suffix.match(/^\.+/)?.[0] ?? '') : '');
       const normalizedCandidate = normPath(cleaned);
       if (!normalizedCandidate) return;
       const isAllowed = allowedRoots.some((root) => under(normalizedCandidate, root));

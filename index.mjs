@@ -39,9 +39,60 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey } =
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
-const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, redactLintExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
+const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, redactLintText, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
+
+const PREDISPATCH_COUNTERS = {
+  M1: 'predispatch_m1_purpose', M2: 'predispatch_m2_sensitive_literal',
+  M3: 'predispatch_m3_missing_context', M4: 'predispatch_m4_concrete_target',
+  M5: 'predispatch_m5_repeat_breaker', M6: 'predispatch_m6_offset_check',
+};
+
+export function readCloseoutStats(directory) {
+  if (!directory) return null;
+  let baseline = null, journal = '';
+  try { baseline = JSON.parse(readFileSync(path.join(directory, 'closeout-stats.json'), 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  try { journal = readFileSync(path.join(directory, 'predispatch-events.jsonl'), 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const total = new Map(Object.entries(baseline?.total ?? {}));
+  const sessions = new Map(Object.entries(baseline?.sessions ?? {}).map(([id, counts]) => [id, new Map(Object.entries(counts))]));
+  const repeated = new Set(baseline?.repeat_blocked_jobs ?? []);
+  let since = baseline?.since, updatedAt = baseline?.updatedAt, recorded = Boolean(baseline);
+  for (const line of journal.split('\n')) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (!event || typeof event.at !== 'string' || !event.increments || typeof event.increments !== 'object' || Array.isArray(event.increments) ||
+        (event.session_id != null && typeof event.session_id !== 'string')) continue;
+    const increments = Object.entries(event.increments);
+    if (!increments.length || increments.some(([, amount]) => !Number.isSafeInteger(amount) || amount <= 0)) continue;
+    if (event.repeat_job_id) {
+      if (repeated.has(event.repeat_job_id)) continue;
+      repeated.add(event.repeat_job_id);
+    }
+    recorded = true;
+    since ??= event.at;
+    updatedAt = event.at;
+    let mine;
+    if (event.session_id != null) {
+      if (!sessions.has(event.session_id)) sessions.set(event.session_id, new Map());
+      mine = sessions.get(event.session_id);
+    }
+    for (const [kind, amount] of increments) {
+      total.set(kind, (total.get(kind) ?? 0) + amount);
+      if (mine) mine.set(kind, (mine.get(kind) ?? 0) + amount);
+    }
+  }
+  if (!recorded) return null;
+  for (const key of Object.values(PREDISPATCH_COUNTERS)) {
+    if (!total.has(key)) total.set(key, 0);
+    for (const counts of sessions.values()) if (!counts.has(key)) counts.set(key, 0);
+  }
+  return { ...baseline, since, updatedAt, total: Object.fromEntries(total),
+    sessions: Object.fromEntries([...sessions].map(([id, counts]) => [id, Object.fromEntries(counts)])),
+    repeat_blocked_jobs: [...repeated] };
+}
 
 const loadedIdentity = runtimeIdentity(import.meta.url);
 
@@ -2084,48 +2135,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (!Number.isSafeInteger(page?.total)) throw new Error(page?.error ?? page?.error_kind ?? '任务列表不可用');
       return page.total;
     } });
-  // 结案验收的结果分类：all_met（全部 met，自标未满足的有依据）、accepted_open（未满足但接受）、rejected_unsupported（缺独立依据被拒），
-  // 按会话和总数累计到 closeout-stats.json，codex_runtime 显示。
-  const closeoutStatsFile = stateDirectory && path.join(stateDirectory, 'closeout-stats.json');
+  // 旧统计只读保留；新增计数写入事件，codex_runtime 读取时汇总，避免跨宿主读改写丢更新。
   const predispatchEventsFile = stateDirectory && path.join(stateDirectory, 'predispatch-events.jsonl');
-  const predispatchCounters = {
-    M1: 'predispatch_m1_purpose', M2: 'predispatch_m2_sensitive_literal',
-    M3: 'predispatch_m3_missing_context', M4: 'predispatch_m4_concrete_target',
-    M5: 'predispatch_m5_repeat_breaker', M6: 'predispatch_m6_offset_check',
-  };
-  // 同步读改写在本进程内不让出事件循环；复用唯一临时文件 + rename 原子替换，
-  // 并发宿主读取只会看到完整 JSON。旧宿主不参与锁，跨进程覆盖仍遵循最后写入者。
   const updateCloseout = (owner, increments, repeatJobId, events = []) => {
-    if (!closeoutStatsFile) return;
-    let stats;
-    try { stats = JSON.parse(readFileSync(closeoutStatsFile, 'utf8')); }
-    catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      stats = { since: new Date().toISOString(), total: {}, sessions: {} };
-    }
-    if (repeatJobId) {
-      const counted = stats.repeat_blocked_jobs ??= [];
-      if (counted.includes(repeatJobId)) return;
-      counted.push(repeatJobId);
-    }
-    const mine = owner == null ? null : (stats.sessions[owner] ??= {});
-    for (const key of Object.values(predispatchCounters)) {
-      stats.total[key] ??= 0;
-      if (mine) mine[key] ??= 0;
-    }
-    for (const [kind, amount] of Object.entries(increments)) {
-      stats.total[kind] = (stats.total[kind] ?? 0) + amount;
-      if (mine) mine[kind] = (mine[kind] ?? 0) + amount;
-    }
-    stats.updatedAt = new Date().toISOString();
-    mkdirSync(path.dirname(closeoutStatsFile), { recursive: true });
-    // 共享日志只追加；先提交统计，追加失败时明确报错，不截断其他进程的事件。
-    writeJsonAtomic(closeoutStatsFile, stats);
-    if (events.length) try {
-      fs.appendFileSync(predispatchEventsFile, events.map(event => JSON.stringify(event) + '\n').join(''));
-    } catch (error) {
-      throw new Error(`预检统计已提交，但事件追加失败：${error.message}`, { cause: error });
-    }
+    if (!predispatchEventsFile) return;
+    const rows = events.length ? events.map(event => ({ ...event, increments: { [PREDISPATCH_COUNTERS[event.rule]]: 1 } }))
+      : [{ at: new Date().toISOString(), session_id: owner ?? null, increments,
+        ...(repeatJobId ? { repeat_job_id: repeatJobId } : {}) }];
+    mkdirSync(path.dirname(predispatchEventsFile), { recursive: true });
+    const fd = fs.openSync(predispatchEventsFile, 'a');
+    try {
+      for (const row of rows) {
+        // 前置换行与整条记录同一次写入；另一宿主留下半行时也不会粘住本条。
+        const bytes = Buffer.from('\n' + JSON.stringify(row) + '\n');
+        if (fs.writeSync(fd, bytes) !== bytes.length) throw new Error('统计事件追加不完整');
+      }
+    } finally { fs.closeSync(fd); }
   };
   const countCloseout = (owner, kind, amount = 1, repeatJobId) => {
     try { updateCloseout(owner, { [kind]: amount }, repeatJobId); }
@@ -2133,10 +2158,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   };
   const recordPredispatchHits = (owner, hits, input, tool) => {
     if (!predispatchEventsFile || !hits.length) return;
-    const increments = {};
     const events = hits.map(hit => {
-      const key = predispatchCounters[hit.rule];
-      increments[key] = (increments[key] ?? 0) + 1;
       // 保留字段内行号；素材标签携带路径，日志只保留 sources[n]。
       const field = hit.field?.replace(/(sources\[\d+\]).*/, '$1') ?? null;
       let raw = input;
@@ -2144,15 +2166,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (field?.startsWith('sources[')) raw = raw?.content ?? raw;
       const source = typeof raw === 'string' ? raw : hit.excerpt;
       const line = Number.isInteger(hit.line) ? hit.line : null;
-      const snippet = line && typeof source === 'string'
-        ? source.replace(/\r\n?/g, '\n').split('\n')[line - 1] : source;
+      const redacted = redactLintText(typeof source === 'string' ? source.replace(/\r\n?/g, '\n') : source, cfg.redactLiterals);
+      const snippet = line ? redacted.split('\n')[line - 1] : redacted;
       return { at: new Date().toISOString(), session_id: owner ?? null,
         rule: hit.rule, subrule: hit.subrule ?? null,
         severity: ['M1', 'M2', 'M3'].includes(hit.rule) && cfg.taskBriefGuard === 'warn' ? 'warn' : hit.severity ?? 'block', tool,
         field, task_line: field === 'task' ? line : null, field_line: line,
-        job_id: null, excerpt: redactLintExcerpt(snippet, cfg.redactLiterals) };
+        job_id: null, excerpt: [...(snippet ?? '')].slice(0, 240).join('') };
     });
-    updateCloseout(owner, increments, undefined, events);
+    updateCloseout(owner, {}, undefined, events);
   };
   // 新派活的验收标准条数：超过 acceptanceWarnAbove 时提醒一句（不拦截），并累计到 acceptance-stats.json 供日后对比。
   const acceptanceStatsFile = stateDirectory && path.join(stateDirectory, 'acceptance-stats.json');
@@ -5349,7 +5371,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       let acceptance;
       try { acceptance = acceptanceStatsFile && JSON.parse(readFileSync(acceptanceStatsFile, 'utf8')); } catch {}
       let closeouts;
-      try { closeouts = closeoutStatsFile && JSON.parse(readFileSync(closeoutStatsFile, 'utf8')); } catch {}
+      try { closeouts = readCloseoutStats(stateDirectory); } catch {}
       const mineCloseouts = closeouts?.sessions?.[exec.agent?.id] ?? {};
       const repeatLine = repeat?.status === 'completed' && repeat.totals
         ? `\n重复失败拦截：本会话 ${mineCloseouts.repeat_blocked ?? 0} 次 / 全部 ${repeat.totals.blocked} 次，估计少花 ${minutes(repeat.totals.seconds_avoided)} 分钟（runner 统计）`

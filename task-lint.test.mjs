@@ -24,6 +24,7 @@ test('模块导出契约：导出名与设计文档 3.1 节完全一致', () => 
       'lintTaskBrief',
       'normalizedTaskIdentity',
       'redactLintExcerpt',
+      'redactLintText',
     ],
   );
   assert.deepEqual(Object.keys(offsetCalcMod).sort(), ['parseSectionHeaders', 'verifyOffsets']);
@@ -515,5 +516,107 @@ test('事件片段先脱敏再按 Unicode 码点截断到 240 字符', () => {
   assert.equal([...excerpt].length, 240);
   assert.doesNotMatch(excerpt, /internal-host|alice|sk-proj-|hidden/);
   assert.match(excerpt, /<REDACTED>/);
-  assert.equal(taskLintMod.redactLintExcerpt('-----BEGIN PRIVATE KEY-----\nprivate-body\n-----END PRIVATE KEY-----'), '<REDACTED PRIVATE KEY>');
+  assert.equal(taskLintMod.redactLintExcerpt('-----BEGIN PRIVATE KEY-----\nprivate-body\n-----END PRIVATE KEY-----'), '<REDACTED PRIVATE KEY>\n\n');
+});
+
+
+for (const value of ['12345', 'true', 'null', '["example-a", {"nested": "example-b"}]', '{"nested": ["example-c", {"deep": "example-d"}]}']) {
+  test(`事件片段脱敏 JSON 非字符串凭据 ${value}`, () => {
+    const raw = `{"token":${value},"count":3,"note":"keep"}`;
+    const result = taskLintMod.redactLintExcerpt(raw);
+    assert.deepEqual(JSON.parse(result), { token: '<REDACTED>', count: 3, note: 'keep' });
+  });
+}
+
+test('事件片段脱敏单引号键和值并保留普通字段', () => {
+  const raw = String.raw`{'token': 'example-\'quoted', 'secret': [1, {'nested': 'example-value'}], 'label': 'keep'}`;
+  assert.equal(taskLintMod.redactLintExcerpt(raw), "{'token': '<REDACTED>', 'secret': \"<REDACTED>\", 'label': 'keep'}");
+});
+
+for (const [raw, expected] of [
+  ['{"note":"run token=demo","count":3}', '{"note":"run token=<REDACTED>","count":3}'],
+  ['{"note":"run passwd=12345","count":3}', '{"note":"run passwd=<REDACTED>","count":3}'],
+  ['{"note":"run mytoken=demo token_count=3","count":3}', '{"note":"run mytoken=demo token_count=3","count":3}'],
+  ["note='run token=demo', count=3", "note='run token=<REDACTED>', count=3"],
+  ['token=12345, count=3', 'token=<REDACTED>, count=3'],
+  ['token=["example-a", {"nested":"example-b"}]; count=3', 'token="<REDACTED>"; count=3'],
+]) {
+  test(`事件片段保留裸凭据边界 ${raw}`, () => {
+    const result = taskLintMod.redactLintExcerpt(raw);
+    assert.equal(result, expected);
+    if (raw.startsWith('{')) assert.doesNotThrow(() => JSON.parse(result));
+  });
+}
+
+test('全量脱敏不截断，跨行 JSON 凭据之后仍能按原行号取片段', () => {
+  const raw = [
+    '{',
+    '  "token": [',
+    '    "example-one",',
+    '    {"nested": ["example-two", "]}"]}',
+    '  ],',
+    '  "secret":',
+    '    "example-three",',
+    '  "note": "' + '😀'.repeat(260) + '",',
+    '  "count": 3',
+    '}',
+  ].join('\r\n');
+  const result = taskLintMod.redactLintText(raw);
+  assert.deepEqual(JSON.parse(result), { token: '<REDACTED>', secret: '<REDACTED>', note: '😀'.repeat(260), count: 3 });
+  assert.equal(result.split('\r\n').length, 10);
+  assert.equal(result.split('\r\n')[8], '  "count": 3');
+  assert.ok([...result].length > 240);
+  assert.equal(taskLintMod.redactLintExcerpt(raw), [...result].slice(0, 240).join(''));
+});
+
+test('全量脱敏保留跨行字符串、裸值、私钥和自定义字面量的原行号', () => {
+  const raw = "token='example-one\nexample-two'\rsecret=\nexample-three\n-----BEGIN PRIVATE KEY-----\nexample-four\n-----END PRIVATE KEY-----\nhost-one\nhost-two\nkeep-this-line";
+  const result = taskLintMod.redactLintText(raw, ['host-one\nhost-two']);
+  assert.doesNotMatch(result, /example-(?:one|two|three|four)|host-one|host-two/);
+  assert.deepEqual(result.match(/\r\n|\r|\n/g), raw.match(/\r\n|\r|\n/g));
+  assert.equal(result.split(/\r\n|\r|\n/)[9], 'keep-this-line');
+});
+
+for (const raw of [
+  '{"token":"example-unclosed',
+  '{"token":["example-one", {"nested":"example-two"}',
+  String.raw`{"token":"example-\q-invalid", "label":"keep"}`,
+  String.raw`{"\q-invalid":"keep", "token":12345, "label":"keep"}`,
+]) {
+  test(`事件片段对无效 JSON 不抛出也不泄露凭据 ${raw}`, () => {
+    const result = taskLintMod.redactLintExcerpt(raw);
+    assert.doesNotMatch(result, /example-|12345/);
+    assert.match(result, /<REDACTED>/);
+  });
+}
+
+test('个人路径结尾的父目录段不作为标点删除，项目内路径仍放行', () => {
+  const context = { cwd: 'C:/Users/test-user/project' };
+  for (const raw of ['列出 "C:/Users/test-user/project/.."', '列出 C:/Users/test-user/project/..', '列出 "C:\\Users\\test-user\\project\\.."']) {
+    const result = lintTaskBrief(raw, context);
+    assert.equal(result.blocked, true, raw);
+    assert.ok(result.blocks.some((hit) => hit.subrule === 'M2a-user-path'), raw);
+  }
+  for (const raw of ['列出 "C:/Users/test-user/project/src/.."', '列出 C:/Users/test-user/project/readme.md.', '列出 C:/Users/test-user/project/...']) {
+    assert.equal(lintTaskBrief(raw, context).blocked, false, raw);
+  }
+});
+
+test('普通引号不遮住其中的 JSON 凭据', () => {
+  const cases = [
+    `Don't log {"token":"fixture-outer-secret"}; that's private. <TODO>`,
+    `说明 '请核对 {"token":[12345,67890]} 后继续' <TODO>`,
+  ];
+  for (const source of cases) {
+    const output = taskLintMod.redactLintText(source);
+    assert.doesNotMatch(output, /fixture-outer-secret|12345|67890/);
+    assert.match(output, /<REDACTED>/);
+  }
+});
+
+test('内联凭据的转义引号不泄漏尾部且保留 JSON 结构', () => {
+  const source = String.raw`{"note":"run token=fixture-alpha\"fixture-beta","count":3}`;
+  const output = taskLintMod.redactLintText(source);
+  assert.equal(output, '{"note":"run token=<REDACTED>","count":3}');
+  assert.equal(JSON.parse(output).count, 3);
 });

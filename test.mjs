@@ -10,7 +10,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readOnlyCommand, splitCommand, decide, normPath, validateRun, composePrompt, createConductor, apply as applyPlugin,
-  outOfScope, taskCwd, nextStep, withReport, reviewState, turnSummary, runnerArgv, runProcess, runRunner, PS_SYNTAX, hasUserReply } from './index.mjs';
+  outOfScope, taskCwd, nextStep, withReport, reviewState, turnSummary, runnerArgv, runProcess, runRunner, PS_SYNTAX, hasUserReply, readCloseoutStats } from './index.mjs';
 import { createPanelApi, PANEL_PATH } from './panel.mjs';
 import { wslPath, GEMINI_CHECK_HINT, GEMINI_READ_DENY } from './guard.mjs';
 import { prepareNativeTest } from './runner/native-test-config.mjs';
@@ -6183,7 +6183,7 @@ test('codex_run may dispatch non-overlapping new work while the only unreviewed 
     scope: ['docs'], scope_paths: ['/work/original/docs'], files_changed: [], finished_at: now + 60,
     context: { owner: 'S1', task: '整理文档', acceptance: ['索引已更新'], write: true } };
   const statsFile = path.join(localAppData, 'dsh-codex-conductor', 'closeout-stats.json');
-  const deferredCount = () => { try { return JSON.parse(readFileSync(statsFile, 'utf8')).total.deferred_dispatch ?? 0; } catch { return 0; } };
+  const deferredCount = () => { try { return readCloseoutStats(path.dirname(statsFile)).total.deferred_dispatch ?? 0; } catch { return 0; } };
   const harnessFor = (jobs, { running = 0, ...config } = {}) => {
     const h = harness({ config: { closeoutGuard: true, startResult: { job_id: 'NEXT', status: 'completed' },
       listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : argv.includes('--status') ? { jobs: [], total: running } : { jobs: [], total: 0 },
@@ -6812,7 +6812,7 @@ test('codex_review finds independent support in a later verification, a later ro
     structured: { summary: 's', criteria: [{ criterion: '读取原任务书', status: 'met', evidence: 'x' }, { criterion: '原验收第 1 条', status, evidence: 'y' }],
       files_changed: [], deviations: [], unresolved: [], blockers: [] } });
   const statsFile = path.join(localAppData, 'dsh-codex-conductor', 'closeout-stats.json');
-  const stats = () => { try { return JSON.parse(readFileSync(statsFile, 'utf8')).total; } catch { return {}; } };
+  const stats = () => { try { return readCloseoutStats(path.dirname(statsFile)).total; } catch { return {}; } };
   const run = async ({ jobs = [], finals = {}, log = [], config = {}, args = review } = {}) => {
     const h = harness({ config: { plannerAnswers: true, listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : { jobs: [], total: 0 },
       reviewResult: { ...parent, verification_status: args.status, verification: { time: now + 101 } }, ...config } });
@@ -7018,7 +7018,7 @@ test('the real runner status shape (no finished_at) keeps the independent rule: 
   const old = { ...fixture, finished_at: Date.UTC(2026, 10, 16) / 1000 };
   const h = apply(old);
   assert.equal((await h.tools.codex_review.execute(review, { agent: agentAt('/work/current') })).verification_status, 'accepted_deviations');
-  const stats = JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'));
+  const stats = readCloseoutStats(state);
   assert.deepEqual([stats.total.met_planner_level, stats.total.all_met, stats.total.rejected_unsupported], [1, undefined, 2]);
 });
 
@@ -7156,7 +7156,7 @@ test('planner continuation records decisions, counters and handover visibility',
   assert.deepEqual(JSON.parse(readFileSync(path.join(state, 'owner-decisions.json'), 'utf8')), { decisions: [
     { session: 'S1', job_id: 'CHILD', parent_job_id: source.job_id, blocker_ids: ['choice-1'], at: decided_at },
   ] });
-  assert.equal(JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8')).sessions.S1.owner_decisions_by_planner, 1);
+  assert.equal(readCloseoutStats(state).sessions.S1.owner_decisions_by_planner, 1);
   writeFileSync(path.join(state, 'handover.json'), JSON.stringify({ links: { S2: { from: 'S1' } } }));
   const successor = setup();
   const next = { agent: { ...exec.agent, id: 'S2' } };
@@ -7256,7 +7256,7 @@ test('predispatch warns only for the unchanged same-index environment block and 
   const { context, prompt } = JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin);
   assert.equal(context.routing.expect_blocked_count, 1);
   assert.match(prompt, /第 2 条预计在本环境受阻：不要在这一条上花时间，直接标 blocked，blockers 写 environment 并说明原因。/);
-  const { sessions: { S1: stats } } = JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'));
+  const { sessions: { S1: stats } } = readCloseoutStats(state);
   assert.equal(stats.predispatch_warnings, 3);
   assert.equal(stats.expect_blocked_items, 1);
   const runtime = await h.handlers['tools/execute']({ ...exec, name: 'codex_runtime' }, async () => ({ value: {} }));
@@ -7408,7 +7408,7 @@ test('release A: flagged open entries require support and show a running verific
   });
   assert.equal(h.calls.filter(argv => argv[0] === 'list').length, 1);
   assert.equal(h.calls.filter(argv => argv[0] === 'review').length, 0);
-  assert.equal(JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8')).total.rejected_open_unsupported, 1);
+  assert.equal(readCloseoutStats(state).total.rejected_open_unsupported, 1);
 
   const run = (config = {}) => {
     const other = make({ plannerAnswers: true, closeoutEvidence: 'off', reviewResult: source, ...config });
@@ -7638,7 +7638,7 @@ test('later-round ledger archives twelve ancestor items on an appended closing r
   const view = await summary();
   assert.deepEqual(view.accepted_open_ledger.cleared, cleared);
   assert.ok(h.tools.codex_summary.output.render({}, view)[0].text.includes(`#6 cleared by later round ${later.job_id}`));
-  const stats = JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'));
+  const stats = readCloseoutStats(state);
   assert.equal(stats.total.ledger_cleared_by_later_round, 12);
   assert.equal(stats.sessions.S1.ledger_cleared_by_later_round, 12);
 });
@@ -7897,7 +7897,7 @@ function autoVerifyFixture(t) {
     return h.handlers['tools/execute']({ name: 'codex_jobs', arguments: {}, agent },
       async () => ({ value: await h.tools.codex_jobs.execute({}, { agent }) }));
   };
-  const stats = () => JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8')).total;
+  const stats = () => readCloseoutStats(state).total;
   return { since, state, runner, completed, starts, load, call, stats };
 }
 
@@ -7941,7 +7941,7 @@ function parkedReviewFixture(t) {
   const status = (h, owner) => queryStatus(h, 'VERIFY', agent(owner));
   const complete = (status = 'completed') => Object.assign(v, { status, execution_status: status, finished_at: now - 1 });
   const file = path.join(state, 'parked-reviews.json');
-  const read = (name) => JSON.parse(readFileSync(path.join(state, `${name}.json`), 'utf8'));
+  const read = (name) => name === 'closeout-stats' ? readCloseoutStats(state) : JSON.parse(readFileSync(path.join(state, `${name}.json`), 'utf8'));
   const parked = () => fs.existsSync(file) ? read('parked-reviews') : [];
   const goal = (h, owner) => h.handlers['tools/execute'](
     { name: 'update_goal', arguments: { action: 'complete', acknowledge_open_items: true },
@@ -8564,7 +8564,7 @@ test('release C: capacity and an earlier completed verification skip automatic d
   assert.match(value.next, /插件未自动派出对 CAP 的核验：.*之后可用 codex_verify CAP/s);
   assert.deepEqual((await queryStatus(capped, 'CAP')).auto_verify, value.auto_verify);
   assert.ok(!capped.calls.some(argv => argv[0] === 'start'));
-  assert.equal(JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8')).total.auto_verify_skipped, 1);
+  assert.equal(readCloseoutStats(state).total.auto_verify_skipped, 1);
 
   const old = { job_id: 'OLD-CHECK', execution_status: 'completed', context: { owner: 'S1', verification_of: 'CHECKED' } };
   const h = make({ autoVerify: 'flagged', listResult: argv => argv.includes('--status') ? { jobs: [] } : { jobs: [old] } });
@@ -8711,8 +8711,7 @@ test('closeout counts and records fresh reviews even when execution failed', asy
   const { source, make, state } = acceptedFixtureHarness(t);
   const review = fixtureReview(source);
   const stats = () => {
-    try { return JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8')).total; }
-    catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
+    return readCloseoutStats(state)?.total ?? {};
   };
   const before = stats();
   const run = async (reply) => {
@@ -9071,13 +9070,13 @@ test('派发预检 M1–M4 分项计数、旧混合总数与 JSONL 事件', asyn
   ];
   for (const [i, [rule, key, task]] of cases.entries()) {
     await h.tools.codex_run.execute({ ...RUN, task }, exec);
-    const stats = JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'));
+    const stats = readCloseoutStats(state);
     assert.equal(stats.total[key], 1, rule);
     assert.equal(stats.sessions.S1[key], 1, rule);
     assert.equal(stats.total.predispatch_warnings, i + 1);
     assert.equal(stats.sessions.S1.predispatch_warnings, i + 1);
   }
-  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(event => event.rule);
   assert.deepEqual(events.map(event => event.rule), cases.map(([rule]) => rule));
   for (const event of events) {
     for (const key of ['at', 'session_id', 'rule', 'excerpt', 'task_line', 'job_id']) assert.ok(Object.hasOwn(event, key), key);
@@ -9102,14 +9101,14 @@ test('派发预检 M5 熔断与 M6 失败验算各记录一次，保留旧总数
   await assert.rejects(h.tools.codex_run.execute(RUN, exec), /熔断拦截/);
   const result = await h.tools.codex_offset_check.execute({ table: { base_offset: '0x100', stride: '0' } }, exec);
   assert.equal(result.valid, false);
-  const stats = JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'));
+  const stats = readCloseoutStats(state);
   assert.equal(stats.total.predispatch_m5_repeat_breaker, 1);
   assert.equal(stats.total.predispatch_m6_offset_check, 1);
   assert.equal(stats.sessions.S1.predispatch_m5_repeat_breaker, 1);
   assert.equal(stats.sessions.S1.predispatch_m6_offset_check, 1);
   assert.equal(stats.total.predispatch_warnings, undefined);
   assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
-  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
   assert.deepEqual(events.map(event => event.rule), ['M5', 'M6']);
   for (const event of events) {
     assert.equal(event.session_id, 'S1');
@@ -9128,17 +9127,82 @@ test('硬拦截 M2 不会重复计数，事件脱敏使用未截断原文且不�
   const secret = 'sk-proj-' + 'aB7cD9eF2gH4jK6mN8pQ'.repeat(8);
   const h = harness({ config: { stateDir: state, taskBriefGuard: 'block', redactLiterals: ['internal-host'] } });
   await assert.rejects(h.tools.codex_run.execute({ ...RUN, task: `检查 ${secret} internal-host` }, { agent: agentAt('/work') }), /M2/);
-  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
   assert.equal(events.length, 2);
   assert.ok(events.every(event => !/sk-proj-|internal-host/.test(event.excerpt)));
-  assert.equal(JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8')).total.predispatch_m2_sensitive_literal, 2);
+  assert.equal(readCloseoutStats(state).total.predispatch_m2_sensitive_literal, 2);
   const beforeInvalid = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8');
   writeFileSync(path.join(state, 'closeout-stats.json'), '{invalid');
-  await assert.rejects(h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }), SyntaxError);
+  await h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } });
+  assert.throws(() => readCloseoutStats(state), SyntaxError);
   assert.equal(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'), '{invalid');
-  assert.equal(readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8'), beforeInvalid);
+  assert.ok(readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').startsWith(beforeInvalid));
 });
 
+
+test('预检事件先对完整文本脱敏再提取命中行', async (t) => {
+  for (const value of ['"fixture-multiline-secret"', '314159265', '["fixture-array-secret", "fixture-second-secret"]']) {
+    const state = mkdtempSync(path.join(tmpdir(), 'predispatch-multiline-'));
+    t.after(() => rmSync(state, { recursive: true, force: true }));
+    const h = harness({ config: { stateDir: state, taskBriefGuard: 'block' } });
+    const task = `核对配置 {\n  "token":\n  ${value}, "label":"<TODO>"\n}`;
+    await assert.rejects(h.tools.codex_run.execute({ ...RUN, task }, { agent: agentAt('/work') }), /M2/);
+    const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+    assert.ok(events.some(event => event.task_line === 3));
+    for (const { excerpt } of events) {
+      assert.doesNotMatch(excerpt, /fixture-multiline-secret|314159265|fixture-array-secret|fixture-second-secret/);
+      assert.match(excerpt, /<REDACTED>/);
+    }
+  }
+});
+
+test('统计事件在两个写入方交错时保留双方计数', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'stats-interleaved-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const a = harness({ config: { stateDir: state } }), b = harness({ config: { stateDir: state } });
+  const check = (h, owner) => h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } },
+    { agent: { ...agentAt('/work'), id: owner } });
+  const rename = fs.renameSync, write = fs.writeSync;
+  let interleaved = false, peer;
+  const runPeer = () => {
+    if (!interleaved) { interleaved = true; peer = check(b, 'B'); }
+  };
+  t.mock.method(fs, 'renameSync', (...args) => { runPeer(); return rename(...args); });
+  t.mock.method(fs, 'writeSync', (...args) => { runPeer(); return write(...args); });
+  await check(a, 'A');
+  await peer;
+  assert.equal(interleaved, true);
+  const result = await a.handlers['tools/execute']({ name: 'codex_runtime', arguments: {}, agent: agentAt('/work') }, async () => ({ value: {} }));
+  assert.equal(result.value.closeout_stats.total.predispatch_m6_offset_check, 2);
+  assert.equal(result.value.closeout_stats.sessions.A.predispatch_m6_offset_check, 1);
+  assert.equal(result.value.closeout_stats.sessions.B.predispatch_m6_offset_check, 1);
+});
+
+test('半条事件后另一写入方的完整事件仍可解析且坏行不计数', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'stats-partial-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const h = harness({ config: { stateDir: state } });
+  const check = owner => h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } },
+    { agent: { ...agentAt('/work'), id: owner } });
+  const append = fs.appendFileSync, write = fs.writeSync;
+  let partial = false;
+  t.mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (!partial) { partial = true; append(file, data.slice(0, 12), ...rest); throw new Error('模拟半条追加'); }
+    return append(file, data, ...rest);
+  });
+  t.mock.method(fs, 'writeSync', (fd, data, ...rest) => {
+    if (!partial) { partial = true; write(fd, data.slice(0, 12)); return 12; }
+    return write(fd, data, ...rest);
+  });
+  await assert.rejects(check('A'));
+  await check('B');
+  const file = path.join(state, 'predispatch-events.jsonl');
+  append(file, 'invalid-json\n');
+  const events = readFileSync(file, 'utf8').split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+  assert.ok(events.some(event => event.session_id === 'B'), 'B 的完整行必须独立可解析');
+  const result = await h.handlers['tools/execute']({ name: 'codex_runtime', arguments: {}, agent: agentAt('/work') }, async () => ({ value: {} }));
+  assert.equal(result.value.closeout_stats.total.predispatch_m6_offset_check, 1);
+});
 
 test('预检事件对 JSON 凭据脱敏并保留普通字段', async (t) => {
   const state = mkdtempSync(path.join(tmpdir(), 'predispatch-json-secret-'));
@@ -9147,7 +9211,7 @@ test('预检事件对 JSON 凭据脱敏并保留普通字段', async (t) => {
   const credentials = { token: 'fixture-token-value', password: 'fixture-password-value', api_key: 'fixture-api-key-value', label: 'visible-setting' };
   await assert.rejects(h.tools.codex_run.execute({ ...RUN, task: `核对配置 ${JSON.stringify(credentials)}，填写 <TODO>` },
     { agent: agentAt('/work') }), /M2/);
-  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
   assert.ok(events.length > 0);
   for (const { excerpt } of events) {
     for (const secret of [credentials.token, credentials.password, credentials.api_key]) assert.ok(!excerpt.includes(secret));
@@ -9156,92 +9220,21 @@ test('预检事件对 JSON 凭据脱敏并保留普通字段', async (t) => {
   }
 });
 
-test('预检写入序列：统计失败时保留检查后另一进程追加的事件', async (t) => {
-  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-concurrent-'));
+test('统计汇总保留历史基线且不会重计旧版事件', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'stats-baseline-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
+  const baseline = JSON.stringify({ since: '2020-01-01', total: { all_met: 3, predispatch_m6_offset_check: 2 },
+    sessions: { OLD: { all_met: 3 } }, repeat_blocked_jobs: [] });
+  const file = path.join(state, 'closeout-stats.json');
+  writeFileSync(file, baseline);
+  writeFileSync(path.join(state, 'predispatch-events.jsonl'), JSON.stringify({ at: '2020-01-01', rule: 'M6' }) + '\n');
   const h = harness({ config: { stateDir: state } });
-  const check = () => h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }, { agent: agentAt('/work') });
-  await check();
-  const statsFile = path.join(state, 'closeout-stats.json');
-  const logFile = path.join(state, 'predispatch-events.jsonl');
-  const beforeStats = readFileSync(statsFile, 'utf8');
-  const otherLine = JSON.stringify({ process: 'B', event: 'complete' }) + '\n';
-  let failed = false, appended = false;
-  const appendOther = () => {
-    if (!appended) { fs.appendFileSync(logFile, otherLine); appended = true; }
-  };
-  const rename = fs.renameSync, read = fs.readSync;
-  t.mock.method(fs, 'renameSync', (from, to) => {
-    if (to !== statsFile) return rename(from, to);
-    failed = true;
-    queueMicrotask(appendOther);
-    throw new Error('模拟统计提交失败');
-  });
-  t.mock.method(fs, 'readSync', (...args) => {
-    const bytes = read(...args);
-    if (failed) appendOther(); // 旧实现完成尾部检查后、截断前，B 写入完整一行。
-    return bytes;
-  });
-  await assert.rejects(check(), /模拟统计提交失败/);
-  assert.equal(appended, true);
-  assert.ok(readFileSync(logFile, 'utf8').endsWith(otherLine), '不能截掉 B 的完整事件');
-  assert.equal(readFileSync(statsFile, 'utf8'), beforeStats);
-});
-
-test('预检写入序列：先提交统计，追加失败只报错而不回滚', async (t) => {
-  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-rollback-'));
-  t.after(() => rmSync(state, { recursive: true, force: true }));
-  const h = harness({ config: { stateDir: state } });
-  const check = () => h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }, { agent: agentAt('/work') });
-  await check();
-  const statsFile = path.join(state, 'closeout-stats.json');
-  const logFile = path.join(state, 'predispatch-events.jsonl');
-  const beforeStats = readFileSync(statsFile, 'utf8');
-  const beforeLog = readFileSync(logFile, 'utf8');
-  const rename = fs.renameSync;
-  const renameMock = t.mock.method(fs, 'renameSync', (from, to) => {
-    if (to === statsFile) throw new Error('模拟统计提交失败');
-    return rename(from, to);
-  });
-  await assert.rejects(check(), /模拟统计提交失败/);
-  assert.equal(readFileSync(statsFile, 'utf8'), beforeStats);
-  assert.equal(readFileSync(logFile, 'utf8'), beforeLog);
-  renameMock.mock.restore();
-  const append = fs.appendFileSync;
-  const appendMock = t.mock.method(fs, 'appendFileSync', (fd, bytes) => {
-    append(fd, bytes.slice(0, 12));
-    throw new Error('模拟事件部分追加失败');
-  });
-  await assert.rejects(check(), /统计已提交，但事件追加失败.*模拟事件部分追加失败/);
-  assert.equal(JSON.parse(readFileSync(statsFile, 'utf8')).total.predispatch_m6_offset_check, 2);
-  const partialLog = readFileSync(logFile, 'utf8');
-  assert.ok(partialLog.startsWith(beforeLog) && partialLog.length > beforeLog.length);
-  appendMock.mock.restore();
-  assert.equal(readdirSync(state).some(name => name.startsWith('closeout-stats.json.') && name.endsWith('.tmp')), false);
-  await check();
-  assert.equal(JSON.parse(readFileSync(statsFile, 'utf8')).total.predispatch_m6_offset_check, 3);
-  assert.ok(readFileSync(logFile, 'utf8').startsWith(partialLog));
-});
-
-test('预检写入序列：失败时不截断被替换的事件日志', async (t) => {
-  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-replaced-'));
-  t.after(() => rmSync(state, { recursive: true, force: true }));
-  const h = harness({ config: { stateDir: state } });
-  const check = () => h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }, { agent: agentAt('/work') });
-  await check();
-  const statsFile = path.join(state, 'closeout-stats.json');
-  const logFile = path.join(state, 'predispatch-events.jsonl');
-  const beforeStats = readFileSync(statsFile, 'utf8');
-  const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', (from, to) => {
-    if (to !== statsFile) return rename(from, to);
-    rename(logFile, `${logFile}.old`);
-    writeFileSync(logFile, 'another process\n');
-    throw new Error('模拟统计提交失败');
-  });
-  await assert.rejects(check(), /模拟统计提交失败/);
-  assert.equal(readFileSync(statsFile, 'utf8'), beforeStats);
-  assert.equal(readFileSync(logFile, 'utf8'), 'another process\n');
+  await h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }, { agent: agentAt('/work') });
+  const stats = readCloseoutStats(state);
+  assert.equal(stats.total.all_met, 3);
+  assert.equal(stats.total.predispatch_m6_offset_check, 3);
+  assert.equal(stats.sessions.OLD.all_met, 3);
+  assert.equal(readFileSync(file, 'utf8'), baseline);
 });
 
 test('预检写入序列：同进程多实例并发调用的分项数与事件数一致', async (t) => {
@@ -9250,8 +9243,8 @@ test('预检写入序列：同进程多实例并发调用的分项数与事件�
   const instances = [harness({ config: { stateDir: state } }), harness({ config: { stateDir: state } })];
   await Promise.all(Array.from({ length: 12 }, (_value, i) => instances[i % 2].tools.codex_offset_check.execute(
     { table: { base_offset: '0', stride: '0' } }, { agent: agentAt('/work') })));
-  const stats = JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'));
-  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const stats = readCloseoutStats(state);
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
   assert.equal(stats.total.predispatch_m6_offset_check, 12);
   assert.equal(stats.sessions.S1.predispatch_m6_offset_check, 12);
   assert.equal(events.length, 12);
