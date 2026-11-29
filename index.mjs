@@ -2133,19 +2133,27 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         fs.appendFileSync(log, eventBytes);
         fs.renameSync(temporary, closeoutStatsFile);
       } catch (error) {
-        // 外部进程写入的内容不属于本笔，不能截断；此时显式报告无法回滚。
-        const appendedSize = fs.fstatSync(log).size - previousSize;
-        if (appendedSize < 0 || appendedSize > eventBytes.length) {
-          throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
-        }
-        const appended = Buffer.alloc(appendedSize);
-        const bytesRead = fs.readSync(log, appended, 0, appendedSize, previousSize);
-        if (bytesRead !== appendedSize || !appended.equals(eventBytes.subarray(0, appendedSize))) {
-          throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
-        }
-        try { fs.ftruncateSync(log, previousSize); }
-        catch (rollbackError) { throw new AggregateError([error, rollbackError], '预检写入失败且事件日志回滚失败'); }
-        throw error;
+        // Windows 的追加句柄不能截断；另开读写句柄，并确认仍是同一日志。
+        const rollback = fs.openSync(predispatchEventsFile, 'r+');
+        try {
+          const original = fs.fstatSync(log), current = fs.fstatSync(rollback);
+          if (original.dev !== current.dev || original.ino !== current.ino) {
+            throw new AggregateError([error], '预检写入失败，事件日志已被替换，未截断日志');
+          }
+          // 外部进程写入的内容不属于本笔，不能截断；此时显式报告无法回滚。
+          const appendedSize = current.size - previousSize;
+          if (appendedSize < 0 || appendedSize > eventBytes.length) {
+            throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
+          }
+          const appended = Buffer.alloc(appendedSize);
+          const bytesRead = fs.readSync(rollback, appended, 0, appendedSize, previousSize);
+          if (bytesRead !== appendedSize || !appended.equals(eventBytes.subarray(0, appendedSize))) {
+            throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
+          }
+          try { fs.ftruncateSync(rollback, previousSize); }
+          catch (rollbackError) { throw new AggregateError([error, rollbackError], '预检写入失败且事件日志回滚失败'); }
+          throw error;
+        } finally { fs.closeSync(rollback); }
       }
     } finally {
       try { if (log !== undefined) fs.closeSync(log); }

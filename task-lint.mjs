@@ -42,10 +42,10 @@ const M2_SECRET_TOKEN =
 const FAKE_TOKEN_HINT = /(?:test|example|dummy|mock|sample|xxxx|0000|123456|fake|placeholder)/i;
 
 const M2_QUOTED_HOME_PATH =
-  /([`"'])((?:[A-Za-z]:[\\/]Users[\\/](?!Public\b|Default\b|<USER>)[A-Za-z0-9._-]+|\/mnt\/[a-z]\/Users\/(?!Public\b|Default\b|<USER>)[A-Za-z0-9._-]+|\/home\/(?!<user>)[a-z_][a-z0-9_-]{1,30}|\\\\(?:wsl\.localhost|wsl\$)[\\/][^\\/\s]+[\\/]home[\\/](?!<user>)[a-z_][a-z0-9_-]{1,30})(?:[\\/][^`"\r\n*?|<>]*)?)\1/giu;
+  /([`"'])((?:[A-Za-z]:[\\/]Users[\\/](?!Public\b|Default\b|<USER>)[A-Za-z0-9._~-]+|\/mnt\/[a-z]\/Users\/(?!Public\b|Default\b|<USER>)[A-Za-z0-9._~-]+|\/home\/(?!<user>)[a-z_][a-z0-9_-]{1,30}|\\\\(?:wsl\.localhost|wsl\$)[\\/][^\\/\s]+[\\/]home[\\/](?!<user>)[a-z_][a-z0-9_-]{1,30})(?:[\\/][^`"\r\n*?|<>]*)?)\1/giu;
 
 const M2_BARE_HOME_PATH =
-  /(?:[A-Za-z]:[\\/]Users[\\/](?!Public\b|Default\b|<USER>)[A-Za-z0-9._-]+|\/mnt\/[a-z]\/Users\/(?!Public\b|Default\b|<USER>)[A-Za-z0-9._-]+|\/home\/(?!<user>)[a-z_][a-z0-9_-]{1,30}|\\\\(?:wsl\.localhost|wsl\$)[\\/][^\\/\s]+[\\/]home[\\/](?!<user>)[a-z_][a-z0-9_-]{1,30})(?:[\\/][^\s`"')\]}>，。；;：:*?|<>]*)?/giu;
+  /(?:[A-Za-z]:[\\/]Users[\\/](?!Public\b|Default\b|<USER>)[A-Za-z0-9._~-]+|\/mnt\/[a-z]\/Users\/(?!Public\b|Default\b|<USER>)[A-Za-z0-9._~-]+|\/home\/(?!<user>)[a-z_][a-z0-9_-]{1,30}|\\\\(?:wsl\.localhost|wsl\$)[\\/][^\\/\s]+[\\/]home[\\/](?!<user>)[a-z_][a-z0-9_-]{1,30})(?:[\\/][^\s`"')\]}>，。；;：:*?|<>]*)?/giu;
 
 const M2_RAW_PAYLOAD =
   /(?:'\s*(?:OR|AND)\s*'1'\s*=\s*'1|\bUNION\s+ALL\s+SELECT\b|\bUNION\s+SELECT\b[^。\n]{0,40}\bFROM\b|<script\b[^>]*>[\s\S]{0,80}?<\/script>|powershell(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-(?:enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,})/giu;

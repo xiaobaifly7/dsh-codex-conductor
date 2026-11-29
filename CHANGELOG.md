@@ -2,7 +2,7 @@
 
 [English](#english)
 
-`0.9.216` 内置规划说明要求同一步派出独立且写入不重叠的任务，避免过碎拆单；核验期间继续派不依赖原结果且不重叠的任务，核验失败返工，汇报完成前仍须核验通过。明确现有 `codex_status(job_id, job_ids, wait_seconds)` 任意完成即返回及通知、用户叫停边界，缩短工具中的重复调度说明；不改变执行器、核验和路径保护逻辑。
+`0.9.216` 补修 Windows 路径预检对短用户名（含 `~`）的误判；预检事件提交失败时使用可截断的读写句柄回滚，保留原统计及事件，并拒绝截断已被替换或并发修改的日志；修正 runner 测试中过期的拒答接替预期和未规范化 task-key，保留拒答拦截并将路径预检测试加入 CI。内置规划说明要求同一步派出独立且写入不重叠的任务，避免过碎拆单；核验期间继续派不依赖原结果且不重叠的任务，核验失败返工，汇报完成前仍须核验通过。明确现有 `codex_status(job_id, job_ids, wait_seconds)` 任意完成即返回及通知、用户叫停边界，缩短工具中的重复调度说明；保留执行权限、核验与路径保护要求。
 
 `0.9.214` 独立核验派发前如有路径重叠的运行中写任务则等待并列出任务号；只读任务、路径不重叠或查询失败均放行。核验运行中新增写入仍按原有核验逻辑处理；超时提示明确要求将数量或时间预算写在任务正文中。
 
@@ -326,7 +326,7 @@
 
 ## English
 
-`0.9.216` Built-in planner guidance dispatches ready, independent jobs together without overlapping writes or excessive splitting. Verification can overlap the next independent job when its writes avoid verification paths and existing closeout guards allow it; failed verification still requires rework and completion requires passing verification. Documents the existing wait-any `codex_status(job_id, job_ids, wait_seconds)` API and completion/stop boundaries, and shortens repeated tool guidance. Execution, verification and path protections are unchanged.
+`0.9.216` Fixes preflight matching of Windows short user names containing `~` and rolls back failed event commits through a truncatable read/write handle, preserving prior statistics and events while refusing replaced or concurrently modified logs. Updates stale runner fixtures for refusal fallback and normalized task keys, preserves refusal blocking, and includes path-preflight tests in CI. Built-in planner guidance dispatches ready, independent jobs together without overlapping writes or excessive splitting. Verification can overlap the next independent job when its writes avoid verification paths and existing closeout guards allow it; failed verification still requires rework and completion requires passing verification. Documents the existing wait-any `codex_status(job_id, job_ids, wait_seconds)` API and completion/stop boundaries, and shortens repeated tool guidance. Execution permissions, verification and path protection requirements are preserved.
 
 `0.9.214` Before dispatch, independent verification waits for running write jobs with overlapping paths and lists their job IDs; read-only jobs, non-overlapping paths and query failures do not block it. Writes started during verification retain existing verification handling. Timeout guidance explicitly requires quantity or time budgets in the task body.
 

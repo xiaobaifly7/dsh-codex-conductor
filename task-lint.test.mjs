@@ -154,6 +154,19 @@ test('M2a 路径白名单豁免正反例成对：workspaces / roots / plannerRea
   assert.equal(denyRes.blocks[1].line, 3);
 });
 
+test('M2a keeps Windows short user names intact when checking allowed paths', () => {
+  for (const root of ['C:/Users/TSTUSR~1/project', '/mnt/c/Users/TSTUSR~1/project', 'C:\\Users\\TSTUSR~1\\project']) {
+    for (const quote of ['', '"', '`']) {
+      const allowed = `${root}/file.txt`;
+      const denied = `${root}-other/file.txt`;
+      assert.equal(lintTaskBrief(`读取 ${quote}${allowed}${quote}`, { cwd: root }).blocked, false, allowed);
+      const result = lintTaskBrief(`读取 ${quote}${denied}${quote}`, { cwd: root });
+      assert.equal(result.blocked, true, denied);
+      assert.equal(result.blocks[0].matched, denied);
+    }
+  }
+});
+
 test('M2a/M2b/M2c 凭据、散文裸载荷与空模板槽位正反例成对', () => {
   // 反例 1：围栏代码块内的真实私钥头与高熵 Token 仍须拦截
   const leakedSecretBrief = [

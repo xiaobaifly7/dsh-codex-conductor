@@ -9174,6 +9174,27 @@ test('预检写入序列：统计提交或事件追加失败时保持原统计�
   assert.equal(readFileSync(logFile, 'utf8').trim().split('\n').length, 2);
 });
 
+test('预检写入序列：失败时不截断被替换的事件日志', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-replaced-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const h = harness({ config: { stateDir: state } });
+  const check = () => h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }, { agent: agentAt('/work') });
+  await check();
+  const statsFile = path.join(state, 'closeout-stats.json');
+  const logFile = path.join(state, 'predispatch-events.jsonl');
+  const beforeStats = readFileSync(statsFile, 'utf8');
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to !== statsFile) return rename(from, to);
+    rename(logFile, `${logFile}.old`);
+    writeFileSync(logFile, 'another process\n');
+    throw new Error('模拟统计提交失败');
+  });
+  await assert.rejects(check(), /事件日志已被替换/);
+  assert.equal(readFileSync(statsFile, 'utf8'), beforeStats);
+  assert.equal(readFileSync(logFile, 'utf8'), 'another process\n');
+});
+
 test('预检写入序列：同进程多实例并发调用的分项数与事件数一致', async (t) => {
   const state = mkdtempSync(path.join(tmpdir(), 'predispatch-sequence-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
