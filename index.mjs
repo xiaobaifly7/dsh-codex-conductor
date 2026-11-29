@@ -39,9 +39,60 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey } =
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
-const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, redactLintExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
+const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, redactLintText, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
+
+const PREDISPATCH_COUNTERS = {
+  M1: 'predispatch_m1_purpose', M2: 'predispatch_m2_sensitive_literal',
+  M3: 'predispatch_m3_missing_context', M4: 'predispatch_m4_concrete_target',
+  M5: 'predispatch_m5_repeat_breaker', M6: 'predispatch_m6_offset_check',
+};
+
+export function readCloseoutStats(directory) {
+  if (!directory) return null;
+  let baseline = null, journal = '';
+  try { baseline = JSON.parse(readFileSync(path.join(directory, 'closeout-stats.json'), 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  try { journal = readFileSync(path.join(directory, 'predispatch-events.jsonl'), 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const total = new Map(Object.entries(baseline?.total ?? {}));
+  const sessions = new Map(Object.entries(baseline?.sessions ?? {}).map(([id, counts]) => [id, new Map(Object.entries(counts))]));
+  const repeated = new Set(baseline?.repeat_blocked_jobs ?? []);
+  let since = baseline?.since, updatedAt = baseline?.updatedAt, recorded = Boolean(baseline);
+  for (const line of journal.split('\n')) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (!event || typeof event.at !== 'string' || !event.increments || typeof event.increments !== 'object' || Array.isArray(event.increments) ||
+        (event.session_id != null && typeof event.session_id !== 'string')) continue;
+    const increments = Object.entries(event.increments);
+    if (!increments.length || increments.some(([, amount]) => !Number.isSafeInteger(amount) || amount <= 0)) continue;
+    if (event.repeat_job_id) {
+      if (repeated.has(event.repeat_job_id)) continue;
+      repeated.add(event.repeat_job_id);
+    }
+    recorded = true;
+    since ??= event.at;
+    updatedAt = event.at;
+    let mine;
+    if (event.session_id != null) {
+      if (!sessions.has(event.session_id)) sessions.set(event.session_id, new Map());
+      mine = sessions.get(event.session_id);
+    }
+    for (const [kind, amount] of increments) {
+      total.set(kind, (total.get(kind) ?? 0) + amount);
+      if (mine) mine.set(kind, (mine.get(kind) ?? 0) + amount);
+    }
+  }
+  if (!recorded) return null;
+  for (const key of Object.values(PREDISPATCH_COUNTERS)) {
+    if (!total.has(key)) total.set(key, 0);
+    for (const counts of sessions.values()) if (!counts.has(key)) counts.set(key, 0);
+  }
+  return { ...baseline, since, updatedAt, total: Object.fromEntries(total),
+    sessions: Object.fromEntries([...sessions].map(([id, counts]) => [id, Object.fromEntries(counts)])),
+    repeat_blocked_jobs: [...repeated] };
+}
 
 const loadedIdentity = runtimeIdentity(import.meta.url);
 
@@ -176,7 +227,7 @@ DeepSeek 派活给 Codex 前的规划要求（dsh-codex-conductor）。
 
 写在这段注释下面的内容，会作为系统提示词的一段注入给 DeepSeek，每一步都带着；
 它是给 DeepSeek 自己规划用的（怎么拆任务、写 task 和验收标准时要注意什么），不会原样发给 Codex。
-保存后下一步就生效，不用重载插件。只留这段注释（或清空文件）就不注入任何内容。
+保存后下一步就生效，不用重载插件。只留这段注释（或清空文件）就不附加自定义要求，内置派单说明仍生效。
 -->
 `;
 
@@ -815,9 +866,14 @@ function awaitingAnswers(value) {
 const RECORD_REVIEW = '核验后用 codex_review 按原验收标准逐条记录证据：全部通过用 verified，有明确差距用 needs_changes，逐条通过且用户明确接受已列出的偏差时用 accepted_deviations。';
 const PLANNER_ANSWERS = '按用户原始目标和已有事实自行回答，并在给用户的汇报里写明替用户做了哪些决定；拿不准，或回答意味着删除数据、改动用户没提过的目录时，仍然先问用户。';
 const USER_REPORT = '向用户汇报时先用大白话说明完成情况、核对结果和剩余问题，不必带任务号和内部状态名。';
-const WAIT_GUIDANCE = '① 派齐本批：同一回合用 wait_seconds: 0 派出已就绪且护栏允许的独立任务：只读调查（write=false）、codex_verify，以及 scope 互不重叠的写单，记 runner job_id，能并列调用就并列。' +
-  '有依赖、写入范围重叠或改变同一真机、虚拟机、服务状态的任务须串行。' +
-  '② 等待与验收：留在本轮，先验收已收到的报告，再用 codex_status（wait_seconds: 3600）等：本批多单在跑时把其余单放进 job_ids 一起等，哪单先结束先返回，验收后接着等其余单。报告有缺才用 job_output 或 codex_output 补读。';
+const WAIT_GUIDANCE = '同一步用 wait_seconds: 0 派齐已就绪、写入不重叠的独立任务；核验期间可派无依赖且写入不重叠的下一单，仍须通过收尾护栏；改变同一真机、虚拟机、服务状态的任务须串行。' +
+  '留在本轮，先验收已收到的报告，再用 codex_status（wait_seconds: 3600，job_id 与 job_ids 用 runner 任务号）等任意一单完成。';
+const PLANNER_WORKFLOW = `## 并行派单与核验
+
+- 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
+- 执行单结束后，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；下一单不依赖其结果、写入范围不与核验目录或监控路径重叠且通过收尾护栏时，同一步派出，不等核验结束。路径重叠就先完成核验，避免 verification_writes_running。核验不通过回原单返工；向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
+- 有单在跑时先推进其他获准的独立工作；需要等待时，用 codex_status({job_id: "J1", job_ids: ["J2", "J3"], wait_seconds: 3600}) 等任意一单完成，同时结束的会一起返回，其余继续跑。先处理已返回的报告，再等剩余任务，不零等待轮询或重复派单。有 DSH 后台任务服务时，空闲会话也会收到完成通知；用户叫停后不靠通知自动续跑。
+`;
 const waitForJob = (jobId) => `先派齐本批获准的独立任务，再留在本轮等结果，例如 codex_status(${JSON.stringify({ job_id: jobId, wait_seconds: 3600 })})；` +
   '本批还有别的单在跑时加上 job_ids 一起等，哪单先结束先返回。先验收已收到的报告，再等尚未完成的单，勿零等待轮询或重派。';
 const RERUN_AFTER_CHANGE = { type: 'string', minLength: 1,
@@ -2079,73 +2135,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (!Number.isSafeInteger(page?.total)) throw new Error(page?.error ?? page?.error_kind ?? '任务列表不可用');
       return page.total;
     } });
-  // 结案验收的结果分类：all_met（全部 met，自标未满足的有依据）、accepted_open（未满足但接受）、rejected_unsupported（缺独立依据被拒），
-  // 按会话和总数累计到 closeout-stats.json，codex_runtime 显示。
-  const closeoutStatsFile = stateDirectory && path.join(stateDirectory, 'closeout-stats.json');
+  // 旧统计只读保留；新增计数写入事件，codex_runtime 读取时汇总，避免跨宿主读改写丢更新。
   const predispatchEventsFile = stateDirectory && path.join(stateDirectory, 'predispatch-events.jsonl');
-  const predispatchCounters = {
-    M1: 'predispatch_m1_purpose', M2: 'predispatch_m2_sensitive_literal',
-    M3: 'predispatch_m3_missing_context', M4: 'predispatch_m4_concrete_target',
-    M5: 'predispatch_m5_repeat_breaker', M6: 'predispatch_m6_offset_check',
-  };
-  // 同步读改写在本进程内不让出事件循环；复用唯一临时文件 + rename 原子替换，
-  // 并发宿主读取只会看到完整 JSON。旧宿主不参与锁，跨进程覆盖仍遵循最后写入者。
   const updateCloseout = (owner, increments, repeatJobId, events = []) => {
-    if (!closeoutStatsFile) return;
-    let stats;
-    try { stats = JSON.parse(readFileSync(closeoutStatsFile, 'utf8')); }
-    catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      stats = { since: new Date().toISOString(), total: {}, sessions: {} };
-    }
-    if (repeatJobId) {
-      const counted = stats.repeat_blocked_jobs ??= [];
-      if (counted.includes(repeatJobId)) return;
-      counted.push(repeatJobId);
-    }
-    const mine = owner == null ? null : (stats.sessions[owner] ??= {});
-    for (const key of Object.values(predispatchCounters)) {
-      stats.total[key] ??= 0;
-      if (mine) mine[key] ??= 0;
-    }
-    for (const [kind, amount] of Object.entries(increments)) {
-      stats.total[kind] = (stats.total[kind] ?? 0) + amount;
-      if (mine) mine[kind] = (mine[kind] ?? 0) + amount;
-    }
-    stats.updatedAt = new Date().toISOString();
-    mkdirSync(path.dirname(closeoutStatsFile), { recursive: true });
-    if (!events.length) return writeJsonAtomic(closeoutStatsFile, stats);
-    // 所有计数和事件共用此同步入口，不 await，不会与本进程下一笔写入交错。
-    // 先准备统计文件，最后 rename 提交；普通 I/O 失败时撤销本次日志追加。
-    const temporary = `${closeoutStatsFile}.${randomUUID()}.tmp`;
-    const eventBytes = Buffer.from(events.map(event => JSON.stringify(event) + '\n').join(''));
-    let log;
+    if (!predispatchEventsFile) return;
+    const rows = events.length ? events.map(event => ({ ...event, increments: { [PREDISPATCH_COUNTERS[event.rule]]: 1 } }))
+      : [{ at: new Date().toISOString(), session_id: owner ?? null, increments,
+        ...(repeatJobId ? { repeat_job_id: repeatJobId } : {}) }];
+    mkdirSync(path.dirname(predispatchEventsFile), { recursive: true });
+    const fd = fs.openSync(predispatchEventsFile, 'a');
     try {
-      writeFileSync(temporary, JSON.stringify(stats, null, 2) + '\n');
-      log = fs.openSync(predispatchEventsFile, 'a+');
-      const previousSize = fs.fstatSync(log).size;
-      try {
-        fs.appendFileSync(log, eventBytes);
-        fs.renameSync(temporary, closeoutStatsFile);
-      } catch (error) {
-        // 外部进程写入的内容不属于本笔，不能截断；此时显式报告无法回滚。
-        const appendedSize = fs.fstatSync(log).size - previousSize;
-        if (appendedSize < 0 || appendedSize > eventBytes.length) {
-          throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
-        }
-        const appended = Buffer.alloc(appendedSize);
-        const bytesRead = fs.readSync(log, appended, 0, appendedSize, previousSize);
-        if (bytesRead !== appendedSize || !appended.equals(eventBytes.subarray(0, appendedSize))) {
-          throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
-        }
-        try { fs.ftruncateSync(log, previousSize); }
-        catch (rollbackError) { throw new AggregateError([error, rollbackError], '预检写入失败且事件日志回滚失败'); }
-        throw error;
+      for (const row of rows) {
+        // 前置换行与整条记录同一次写入；另一宿主留下半行时也不会粘住本条。
+        const bytes = Buffer.from('\n' + JSON.stringify(row) + '\n');
+        if (fs.writeSync(fd, bytes) !== bytes.length) throw new Error('统计事件追加不完整');
       }
-    } finally {
-      try { if (log !== undefined) fs.closeSync(log); }
-      finally { fs.rmSync(temporary, { force: true }); }
-    }
+    } finally { fs.closeSync(fd); }
   };
   const countCloseout = (owner, kind, amount = 1, repeatJobId) => {
     try { updateCloseout(owner, { [kind]: amount }, repeatJobId); }
@@ -2153,10 +2158,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   };
   const recordPredispatchHits = (owner, hits, input, tool) => {
     if (!predispatchEventsFile || !hits.length) return;
-    const increments = {};
     const events = hits.map(hit => {
-      const key = predispatchCounters[hit.rule];
-      increments[key] = (increments[key] ?? 0) + 1;
       // 保留字段内行号；素材标签携带路径，日志只保留 sources[n]。
       const field = hit.field?.replace(/(sources\[\d+\]).*/, '$1') ?? null;
       let raw = input;
@@ -2164,15 +2166,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (field?.startsWith('sources[')) raw = raw?.content ?? raw;
       const source = typeof raw === 'string' ? raw : hit.excerpt;
       const line = Number.isInteger(hit.line) ? hit.line : null;
-      const snippet = line && typeof source === 'string'
-        ? source.replace(/\r\n?/g, '\n').split('\n')[line - 1] : source;
+      const redacted = redactLintText(typeof source === 'string' ? source.replace(/\r\n?/g, '\n') : source, cfg.redactLiterals);
+      const snippet = line ? redacted.split('\n')[line - 1] : redacted;
       return { at: new Date().toISOString(), session_id: owner ?? null,
         rule: hit.rule, subrule: hit.subrule ?? null,
         severity: ['M1', 'M2', 'M3'].includes(hit.rule) && cfg.taskBriefGuard === 'warn' ? 'warn' : hit.severity ?? 'block', tool,
         field, task_line: field === 'task' ? line : null, field_line: line,
-        job_id: null, excerpt: redactLintExcerpt(snippet, cfg.redactLiterals) };
+        job_id: null, excerpt: [...(snippet ?? '')].slice(0, 240).join('') };
     });
-    updateCloseout(owner, increments, undefined, events);
+    updateCloseout(owner, {}, undefined, events);
   };
   // 新派活的验收标准条数：超过 acceptanceWarnAbove 时提醒一句（不拦截），并累计到 acceptance-stats.json 供日后对比。
   const acceptanceStatsFile = stateDirectory && path.join(stateDirectory, 'acceptance-stats.json');
@@ -2272,7 +2274,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     ctx.get?.('systemPrompt')?.section({ name: 'codex-conductor:planner', order: 10100, interpolate: false,
       text: (context) => {
         try { if (directMode(context?.scope?.id)) return DIRECT_SECTION; } catch {}
-        return plannerSection([engineGuide, plannerPrompt(plannerFile)].filter(Boolean).join('\n\n'));
+        return [PLANNER_WORKFLOW, plannerSection([engineGuide, plannerPrompt(plannerFile)].filter(Boolean).join('\n\n'))].filter(Boolean).join('\n\n');
       } });
     plannerInjected = Boolean(ctx.get?.('systemPrompt'));
   } catch (error) {
@@ -5369,7 +5371,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       let acceptance;
       try { acceptance = acceptanceStatsFile && JSON.parse(readFileSync(acceptanceStatsFile, 'utf8')); } catch {}
       let closeouts;
-      try { closeouts = closeoutStatsFile && JSON.parse(readFileSync(closeoutStatsFile, 'utf8')); } catch {}
+      try { closeouts = readCloseoutStats(stateDirectory); } catch {}
       const mineCloseouts = closeouts?.sessions?.[exec.agent?.id] ?? {};
       const repeatLine = repeat?.status === 'completed' && repeat.totals
         ? `\n重复失败拦截：本会话 ${mineCloseouts.repeat_blocked ?? 0} 次 / 全部 ${repeat.totals.blocked} 次，估计少花 ${minutes(repeat.totals.seconds_avoided)} 分钟（runner 统计）`

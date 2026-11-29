@@ -263,7 +263,7 @@ FAKE_CODEX = textwrap.dedent(r"""
                 say(type="turn.failed", error={"message": "connection reset"})
                 sys.exit(1)
             target.unlink()
-        error = "unrecognized setting" if mode == "fallback_local_error" else "This content was flagged for example risk"
+        error = "unrecognized setting" if mode == "fallback_local_error" else "Codex: Bad Request"
         say(type="turn.failed", error={"message": error})
         sys.exit(1)
     elif mode == "retry_notice_then_ok":
@@ -3895,7 +3895,7 @@ class RunnerTests(unittest.TestCase):
         argv, env, _ = self.fake_gemini(mode="hang")
         context = {**self.sample_context(), "write": False}
         source = self.invoke("--context-json", "--gemini-fallback-check", "--retries", "0", command="start",
-                             mode="refused_turn", prompt=json.dumps({"prompt": "source", "context": context}))
+                             mode="bad_request", prompt=json.dumps({"prompt": "source", "context": context}))
         parent = source["job_id"]
         self.assertIs(self.control("status", parent, "--wait", "10")["fallback_safe"], True)
         context.update(fallback_of=parent, continuation={"parent_job_id": parent, "answers": [], "resolution": ""})
@@ -3916,6 +3916,11 @@ class RunnerTests(unittest.TestCase):
         self.stored_job("unsafe", {"status": "failed", "fallback_safe": False}, context=context)
         unsafe = submit({**context, "fallback_of": "unsafe", "continuation": {**context["continuation"], "parent_job_id": "unsafe"}})
         self.assertEqual(unsafe["error_kind"], "invalid_fallback")
+        # A refusal persisted before refusal blocking may still carry fallback_safe=True.
+        self.stored_job("refused", {"status": "failed", "error_kind": "model_refused", "fallback_safe": True}, context=context)
+        refused = submit({**context, "fallback_of": "refused",
+                          "continuation": {**context["continuation"], "parent_job_id": "refused"}})
+        self.assertEqual(refused["error_kind"], "invalid_fallback")
         self.assertEqual(self.control("cancel", child)["status"], "cancelled")
         self.assertEqual(submit(context), {"job_id": child, "status": "cancelled", "deduplicated": True})
 
@@ -3925,10 +3930,11 @@ class RunnerTests(unittest.TestCase):
         checked = ("--gemini-fallback-check", "--sandbox", "workspace-write", "--no-diff")
         subprocess.run(["git", "init", "-q", str(self.cwd)], check=True, capture_output=True)
         cases = (
-            ("refused_turn", (), True),
+            ("bad_request", (), True),
+            ("refused_turn", (), False),
             ("fallback_event", ("--ignore", ".*"), False),
             ("fallback_retry_write", ("--ignore", ".*"), False),
-            ("refused_turn", ("--writable-root", str(self.cwd / "missing")), False),
+            ("bad_request", ("--writable-root", str(self.cwd / "missing")), False),
             ("fallback_local_error", (), False),
             ("fallback_stderr", (), False),
             ("exit0_without_completion", (), False),
@@ -4008,7 +4014,7 @@ class RunnerTests(unittest.TestCase):
         home = self.cwd / ".local" / "state" / "codex-runner"
         checked = ("--gemini-fallback-check", "--retries", "0")
         env = {"CODEX_RUNNER_HOME": str(home)}
-        for mode, expected in (("refused_turn", True), ("fallback_unreported_file", False)):
+        for mode, expected in (("bad_request", True), ("refused_turn", False), ("fallback_unreported_file", False)):
             with self.subTest(mode=mode):
                 result = self.invoke(*checked, mode=mode, env=env)
                 evidence = Path(result["evidence_dir"])
@@ -4201,7 +4207,8 @@ class RunnerTests(unittest.TestCase):
         checked = ("--gemini-fallback-check", "--sandbox", "danger-full-access", "--no-diff", "--retries", "0")
         for mode, extra, expected in (("retry_before_turn", (), True),
                                       ("retry_before_turn", ("--use-user-config",), False),
-                                      ("refused_turn", (), True),
+                                      ("bad_request", (), True),
+                                      ("refused_turn", (), False),
                                       ("fallback_event", (), False)):
             with self.subTest(mode=mode, extra=extra):
                 self.state = Path(self.tmp.name) / (mode + str(len(extra)))
@@ -4228,7 +4235,7 @@ class RunnerTests(unittest.TestCase):
         home = Path(self.env["CODEX_RUNNER_HOME"])
         home.mkdir(parents=True, exist_ok=True)
         (home / codex_runner.TOO_BIG_FILE).write_text(json.dumps({codex_runner.tree_key(str(self.cwd)): time.time()}))
-        for mode, expected in (("refused_turn", True), ("fallback_event", False)):
+        for mode, expected in (("bad_request", True), ("refused_turn", False), ("fallback_event", False)):
             with self.subTest(mode=mode):
                 self.state = Path(self.tmp.name) / ("big-" + mode)
                 result = self.invoke(*checked, mode=mode, env={"FAKE_STATE": str(self.state)})
@@ -4252,12 +4259,12 @@ class RunnerTests(unittest.TestCase):
                                    ('[plugins."test@local"]\nenabled = true', True)):
             with self.subTest(settings=settings):
                 user_config.write_text(settings, encoding="utf-8")
-                self.assertIs(self.invoke(*checked, mode="refused_turn")["fallback_safe"], expected)
+                self.assertIs(self.invoke(*checked, mode="bad_request")["fallback_safe"], expected)
         user_config.unlink()
         project_config = self.cwd / ".codex" / "config.toml"
         project_config.parent.mkdir()
         project_config.write_text('[mcp_servers.project]\ncommand = "unused"', encoding="utf-8")
-        self.assertIs(self.invoke(*checked, mode="refused_turn")["fallback_safe"], False)
+        self.assertIs(self.invoke(*checked, mode="bad_request")["fallback_safe"], False)
 
     def stored_job(self, job_id, result, **task):
         root = Path(self.tmp.name) / "home" / "jobs" / job_id
@@ -5538,7 +5545,8 @@ class RunnerTests(unittest.TestCase):
                     ("--owner", "owner-b", "--also-owner", "owner-a"): ["a1", "a2", "b1"],
                     ("--owner", "owner-b", "--job-id", "legacy"): ["b1", "legacy"],
                     ("--verification-of", "a1"): ["b1"],
-                    ("--task-key", hashlib.sha256(b"Other task").hexdigest()): ["a2"],
+                    ("--task-key", hashlib.sha256(b"Othertask").hexdigest()): ["a2"],
+                    ("--task-key", "1. Ｏther task!"): ["a2"],
                     ("--owner", "owner-a", "--cwd", str(self.cwd)): ["a1"]}
         cache_file = home / codex_runner.JOB_FILTER_CACHE
         listed = lambda query: sorted(j["job_id"] for j in self.control("list", *query)["jobs"])

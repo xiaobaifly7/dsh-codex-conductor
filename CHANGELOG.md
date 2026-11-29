@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.216` 补修 Windows 路径预检对短用户名（含 `~`）的误判；新增结案与预检计数改为只追加事件、读取时汇总，旧统计文件仅作只读基线，避免跨宿主读改写丢计数；每条事件连同前置换行只写一次，半条残留和坏行不影响后续完整事件且不计入统计。先对全文脱敏再提取命中行，覆盖跨行、单引号、数字及数组凭据；裸凭据脱敏保留结束引号，路径检查保留末尾 `..`；修正 runner 测试中过期的拒答接替预期和未规范化 task-key，保留拒答拦截并将路径预检测试加入 CI。内置规划说明要求同一步派出独立且写入不重叠的任务，避免过碎拆单；核验期间继续派不依赖原结果且不重叠的任务，核验失败返工，汇报完成前仍须核验通过。明确现有 `codex_status(job_id, job_ids, wait_seconds)` 任意完成即返回及通知、用户叫停边界，缩短工具中的重复调度说明；保留执行权限、核验与路径保护要求。
+
 `0.9.214` 独立核验派发前如有路径重叠的运行中写任务则等待并列出任务号；只读任务、路径不重叠或查询失败均放行。核验运行中新增写入仍按原有核验逻辑处理；超时提示明确要求将数量或时间预算写在任务正文中。
 
 `0.9.213` 执行单在整个仓库之外保存完整原始观测证据，按 Windows/WSL 提供可用路径，保留额外可写根；证据事件按规范化后的真实路径排除，无法解析时保留修改记录；Gemini 只读及非主机单沿用原权限，不分配项目外证据目录；Windows 证据路径转换不可用时退回无项目外证据目录继续执行；独立核验优先回查证据，blocked 条目按缺证据、环境、需用户、需改状态给出处理提示。worktree 保留既有建立、状态查询、按会话核验后合并和手动关闭，不加入自动清理；主机核验沿用 0.9.211 的 Git 比较。总超时提示要求先核对产物、按数量或时间预算拆小批；仅在报告有效且满足条件时续接，缺报告时核实产物后只为当前小批新建任务。
@@ -323,6 +325,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.216` Fixes preflight matching of Windows short user names containing `~` and aggregates new closing/preflight counters from append-only events instead of shared read-modify-write statistics; the old statistics file remains a read-only baseline. Each record is written once with a leading newline; partial or malformed records are skipped without damaging the next record. Redacts full text before extracting matching lines, including multiline, single-quoted, numeric and array credentials; preserves closing quotes and trailing path traversal segments. Updates stale runner fixtures for refusal fallback and normalized task keys, preserves refusal blocking, and includes path-preflight tests in CI. Built-in planner guidance dispatches ready, independent jobs together without overlapping writes or excessive splitting. Verification can overlap the next independent job when its writes avoid verification paths and existing closeout guards allow it; failed verification still requires rework and completion requires passing verification. Documents the existing wait-any `codex_status(job_id, job_ids, wait_seconds)` API and completion/stop boundaries, and shortens repeated tool guidance. Execution permissions, verification and path protection requirements are preserved.
 
 `0.9.214` Before dispatch, independent verification waits for running write jobs with overlapping paths and lists their job IDs; read-only jobs, non-overlapping paths and query failures do not block it. Writes started during verification retain existing verification handling. Timeout guidance explicitly requires quantity or time budgets in the task body.
 
