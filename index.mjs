@@ -14,7 +14,7 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -2090,7 +2090,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   };
   // 同步读改写在本进程内不让出事件循环；复用唯一临时文件 + rename 原子替换，
   // 并发宿主读取只会看到完整 JSON。旧宿主不参与锁，跨进程覆盖仍遵循最后写入者。
-  const updateCloseout = (owner, increments, repeatJobId) => {
+  const updateCloseout = (owner, increments, repeatJobId, events = []) => {
     if (!closeoutStatsFile) return;
     let stats;
     try { stats = JSON.parse(readFileSync(closeoutStatsFile, 'utf8')); }
@@ -2114,7 +2114,38 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     stats.updatedAt = new Date().toISOString();
     mkdirSync(path.dirname(closeoutStatsFile), { recursive: true });
-    writeJsonAtomic(closeoutStatsFile, stats);
+    if (!events.length) return writeJsonAtomic(closeoutStatsFile, stats);
+    // 所有计数和事件共用此同步入口，不 await，不会与本进程下一笔写入交错。
+    // 先准备统计文件，最后 rename 提交；普通 I/O 失败时撤销本次日志追加。
+    const temporary = `${closeoutStatsFile}.${randomUUID()}.tmp`;
+    const eventBytes = Buffer.from(events.map(event => JSON.stringify(event) + '\n').join(''));
+    let log;
+    try {
+      writeFileSync(temporary, JSON.stringify(stats, null, 2) + '\n');
+      log = fs.openSync(predispatchEventsFile, 'a+');
+      const previousSize = fs.fstatSync(log).size;
+      try {
+        fs.appendFileSync(log, eventBytes);
+        fs.renameSync(temporary, closeoutStatsFile);
+      } catch (error) {
+        // 外部进程写入的内容不属于本笔，不能截断；此时显式报告无法回滚。
+        const appendedSize = fs.fstatSync(log).size - previousSize;
+        if (appendedSize < 0 || appendedSize > eventBytes.length) {
+          throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
+        }
+        const appended = Buffer.alloc(appendedSize);
+        const bytesRead = fs.readSync(log, appended, 0, appendedSize, previousSize);
+        if (bytesRead !== appendedSize || !appended.equals(eventBytes.subarray(0, appendedSize))) {
+          throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
+        }
+        try { fs.ftruncateSync(log, previousSize); }
+        catch (rollbackError) { throw new AggregateError([error, rollbackError], '预检写入失败且事件日志回滚失败'); }
+        throw error;
+      }
+    } finally {
+      try { if (log !== undefined) fs.closeSync(log); }
+      finally { fs.rmSync(temporary, { force: true }); }
+    }
   };
   const countCloseout = (owner, kind, amount = 1, repeatJobId) => {
     try { updateCloseout(owner, { [kind]: amount }, repeatJobId); }
@@ -2141,10 +2172,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         field, task_line: field === 'task' ? line : null, field_line: line,
         job_id: null, excerpt: redactLintExcerpt(snippet, cfg.redactLiterals) };
     });
-    mkdirSync(stateDirectory, { recursive: true });
-    // 一次 O_APPEND 写入，不读回重写历史；失败传播给调用方，不静默丢记录。
-    appendFileSync(predispatchEventsFile, events.map(event => JSON.stringify(event) + '\n').join(''));
-    updateCloseout(owner, increments);
+    updateCloseout(owner, increments, undefined, events);
   };
   // 新派活的验收标准条数：超过 acceptanceWarnAbove 时提醒一句（不拦截），并累计到 acceptance-stats.json 供日后对比。
   const acceptanceStatsFile = stateDirectory && path.join(stateDirectory, 'acceptance-stats.json');

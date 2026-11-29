@@ -9125,7 +9125,58 @@ test('硬拦截 M2 不会重复计数，事件脱敏使用未截断原文且不�
   assert.equal(events.length, 2);
   assert.ok(events.every(event => !/sk-proj-|internal-host/.test(event.excerpt)));
   assert.equal(JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8')).total.predispatch_m2_sensitive_literal, 2);
+  const beforeInvalid = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8');
   writeFileSync(path.join(state, 'closeout-stats.json'), '{invalid');
   await assert.rejects(h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }), SyntaxError);
   assert.equal(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'), '{invalid');
+  assert.equal(readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8'), beforeInvalid);
+});
+
+
+test('预检写入序列：统计提交或事件追加失败时保持原统计和原事件', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-rollback-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const h = harness({ config: { stateDir: state } });
+  const check = () => h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }, { agent: agentAt('/work') });
+  await check();
+  const statsFile = path.join(state, 'closeout-stats.json');
+  const logFile = path.join(state, 'predispatch-events.jsonl');
+  const beforeStats = readFileSync(statsFile, 'utf8');
+  const beforeLog = readFileSync(logFile, 'utf8');
+  const rename = fs.renameSync;
+  const renameMock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === statsFile) throw new Error('模拟统计提交失败');
+    return rename(from, to);
+  });
+  await assert.rejects(check(), /模拟统计提交失败/);
+  assert.equal(readFileSync(statsFile, 'utf8'), beforeStats);
+  assert.equal(readFileSync(logFile, 'utf8'), beforeLog);
+  renameMock.mock.restore();
+  const append = fs.appendFileSync;
+  const appendMock = t.mock.method(fs, 'appendFileSync', (fd, bytes) => {
+    append(fd, bytes.subarray(0, 12));
+    throw new Error('模拟事件部分追加失败');
+  });
+  await assert.rejects(check(), /模拟事件部分追加失败/);
+  assert.equal(readFileSync(statsFile, 'utf8'), beforeStats);
+  assert.equal(readFileSync(logFile, 'utf8'), beforeLog);
+  appendMock.mock.restore();
+  assert.equal(readdirSync(state).some(name => name.startsWith('closeout-stats.json.') && name.endsWith('.tmp')), false);
+  await check();
+  assert.equal(JSON.parse(readFileSync(statsFile, 'utf8')).total.predispatch_m6_offset_check, 2);
+  assert.equal(readFileSync(logFile, 'utf8').trim().split('\n').length, 2);
+});
+
+test('预检写入序列：同进程多实例并发调用的分项数与事件数一致', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-sequence-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const instances = [harness({ config: { stateDir: state } }), harness({ config: { stateDir: state } })];
+  await Promise.all(Array.from({ length: 12 }, (_value, i) => instances[i % 2].tools.codex_offset_check.execute(
+    { table: { base_offset: '0', stride: '0' } }, { agent: agentAt('/work') })));
+  const stats = JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'));
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(stats.total.predispatch_m6_offset_check, 12);
+  assert.equal(stats.sessions.S1.predispatch_m6_offset_check, 12);
+  assert.equal(events.length, 12);
+  assert.ok(events.every(event => event.rule === 'M6' && event.session_id === 'S1'));
 });
