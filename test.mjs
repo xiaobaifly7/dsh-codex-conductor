@@ -9140,7 +9140,55 @@ test('硬拦截 M2 不会重复计数，事件脱敏使用未截断原文且不�
 });
 
 
-test('预检写入序列：统计提交或事件追加失败时保持原统计和原事件', async (t) => {
+test('预检事件对 JSON 凭据脱敏并保留普通字段', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-json-secret-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const h = harness({ config: { stateDir: state, taskBriefGuard: 'block' } });
+  const credentials = { token: 'fixture-token-value', password: 'fixture-password-value', api_key: 'fixture-api-key-value', label: 'visible-setting' };
+  await assert.rejects(h.tools.codex_run.execute({ ...RUN, task: `核对配置 ${JSON.stringify(credentials)}，填写 <TODO>` },
+    { agent: agentAt('/work') }), /M2/);
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.ok(events.length > 0);
+  for (const { excerpt } of events) {
+    for (const secret of [credentials.token, credentials.password, credentials.api_key]) assert.ok(!excerpt.includes(secret));
+    assert.match(excerpt, /visible-setting/);
+    assert.match(excerpt, /<REDACTED>/);
+  }
+});
+
+test('预检写入序列：统计失败时保留检查后另一进程追加的事件', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-concurrent-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const h = harness({ config: { stateDir: state } });
+  const check = () => h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }, { agent: agentAt('/work') });
+  await check();
+  const statsFile = path.join(state, 'closeout-stats.json');
+  const logFile = path.join(state, 'predispatch-events.jsonl');
+  const beforeStats = readFileSync(statsFile, 'utf8');
+  const otherLine = JSON.stringify({ process: 'B', event: 'complete' }) + '\n';
+  let failed = false, appended = false;
+  const appendOther = () => {
+    if (!appended) { fs.appendFileSync(logFile, otherLine); appended = true; }
+  };
+  const rename = fs.renameSync, read = fs.readSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to !== statsFile) return rename(from, to);
+    failed = true;
+    queueMicrotask(appendOther);
+    throw new Error('模拟统计提交失败');
+  });
+  t.mock.method(fs, 'readSync', (...args) => {
+    const bytes = read(...args);
+    if (failed) appendOther(); // 旧实现完成尾部检查后、截断前，B 写入完整一行。
+    return bytes;
+  });
+  await assert.rejects(check(), /模拟统计提交失败/);
+  assert.equal(appended, true);
+  assert.ok(readFileSync(logFile, 'utf8').endsWith(otherLine), '不能截掉 B 的完整事件');
+  assert.equal(readFileSync(statsFile, 'utf8'), beforeStats);
+});
+
+test('预检写入序列：先提交统计，追加失败只报错而不回滚', async (t) => {
   const state = mkdtempSync(path.join(tmpdir(), 'predispatch-rollback-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const h = harness({ config: { stateDir: state } });
@@ -9161,17 +9209,18 @@ test('预检写入序列：统计提交或事件追加失败时保持原统计�
   renameMock.mock.restore();
   const append = fs.appendFileSync;
   const appendMock = t.mock.method(fs, 'appendFileSync', (fd, bytes) => {
-    append(fd, bytes.subarray(0, 12));
+    append(fd, bytes.slice(0, 12));
     throw new Error('模拟事件部分追加失败');
   });
-  await assert.rejects(check(), /模拟事件部分追加失败/);
-  assert.equal(readFileSync(statsFile, 'utf8'), beforeStats);
-  assert.equal(readFileSync(logFile, 'utf8'), beforeLog);
+  await assert.rejects(check(), /统计已提交，但事件追加失败.*模拟事件部分追加失败/);
+  assert.equal(JSON.parse(readFileSync(statsFile, 'utf8')).total.predispatch_m6_offset_check, 2);
+  const partialLog = readFileSync(logFile, 'utf8');
+  assert.ok(partialLog.startsWith(beforeLog) && partialLog.length > beforeLog.length);
   appendMock.mock.restore();
   assert.equal(readdirSync(state).some(name => name.startsWith('closeout-stats.json.') && name.endsWith('.tmp')), false);
   await check();
-  assert.equal(JSON.parse(readFileSync(statsFile, 'utf8')).total.predispatch_m6_offset_check, 2);
-  assert.equal(readFileSync(logFile, 'utf8').trim().split('\n').length, 2);
+  assert.equal(JSON.parse(readFileSync(statsFile, 'utf8')).total.predispatch_m6_offset_check, 3);
+  assert.ok(readFileSync(logFile, 'utf8').startsWith(partialLog));
 });
 
 test('预检写入序列：失败时不截断被替换的事件日志', async (t) => {
@@ -9190,7 +9239,7 @@ test('预检写入序列：失败时不截断被替换的事件日志', async (t
     writeFileSync(logFile, 'another process\n');
     throw new Error('模拟统计提交失败');
   });
-  await assert.rejects(check(), /事件日志已被替换/);
+  await assert.rejects(check(), /模拟统计提交失败/);
   assert.equal(readFileSync(statsFile, 'utf8'), beforeStats);
   assert.equal(readFileSync(logFile, 'utf8'), 'another process\n');
 });

@@ -479,6 +479,35 @@ test('公共预处理管道：内联待审材料段（quotedMaterial）跳过 M1
 });
 
 
+for (const key of ['password', 'passwd', 'secret', 'token', 'api_key', 'api-key', 'apikey', 'ToKeN', 'PASSWORD', 'API_KEY']) {
+  test(`事件片段脱敏 JSON 凭据键 ${key}`, () => {
+    const raw = `核对配置 {"${key}" : "example-secret-value"}，填写 <TODO>`;
+    assert.equal(taskLintMod.redactLintExcerpt(raw), `核对配置 {"${key}" : "<REDACTED>"}，填写 <TODO>`);
+  });
+}
+
+for (const value of ['example-"quoted"-value', 'example-\\backslash', 'example-\nline\ttab', 'example-\\"mixed']) {
+  test(`事件片段完整脱敏 JSON 转义值 ${JSON.stringify(value)}`, () => {
+    const raw = JSON.stringify({ token: value, label: 'keep-this' });
+    assert.equal(taskLintMod.redactLintExcerpt(raw), '{"token":"<REDACTED>","label":"keep-this"}');
+  });
+}
+
+test('事件片段脱敏 JSON Unicode 转义键和值', () => {
+  const raw = String.raw`{"\u0074oken":"example-\u0061-value","API\u005fKEY":"example-value","label":"keep-\u0061"}`;
+  assert.equal(taskLintMod.redactLintExcerpt(raw), String.raw`{"\u0074oken":"<REDACTED>","API\u005fKEY":"<REDACTED>","label":"keep-\u0061"}`);
+});
+
+test('事件片段保留普通 JSON 字段及其转义内容', () => {
+  const raw = String.raw`{"label":"example-value","token_count":"42","mytoken":"keep","password_hint":"keep","note":"quote: \"token\":\"keep\"; slash: \\"}`;
+  assert.equal(taskLintMod.redactLintExcerpt(raw), raw);
+});
+
+test('事件片段脱敏嵌套 JSON 的多个凭据并保留普通字段', () => {
+  const raw = '{"auth":{"token":"example-one","secret":"example-two"},"enabled":true,"count":3}';
+  assert.equal(taskLintMod.redactLintExcerpt(raw), '{"auth":{"token":"<REDACTED>","secret":"<REDACTED>"},"enabled":true,"count":3}');
+});
+
 test('事件片段先脱敏再按 Unicode 码点截断到 240 字符', () => {
   const secret = 'sk-proj-' + 'aB7cD9eF2gH4jK6mN8pQ'.repeat(2);
   const raw = `主机 internal-host，路径 C:/Users/alice/private，token=${secret}，password=hidden ` + '😀'.repeat(300);

@@ -2119,45 +2119,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     stats.updatedAt = new Date().toISOString();
     mkdirSync(path.dirname(closeoutStatsFile), { recursive: true });
-    if (!events.length) return writeJsonAtomic(closeoutStatsFile, stats);
-    // 所有计数和事件共用此同步入口，不 await，不会与本进程下一笔写入交错。
-    // 先准备统计文件，最后 rename 提交；普通 I/O 失败时撤销本次日志追加。
-    const temporary = `${closeoutStatsFile}.${randomUUID()}.tmp`;
-    const eventBytes = Buffer.from(events.map(event => JSON.stringify(event) + '\n').join(''));
-    let log;
-    try {
-      writeFileSync(temporary, JSON.stringify(stats, null, 2) + '\n');
-      log = fs.openSync(predispatchEventsFile, 'a+');
-      const previousSize = fs.fstatSync(log).size;
-      try {
-        fs.appendFileSync(log, eventBytes);
-        fs.renameSync(temporary, closeoutStatsFile);
-      } catch (error) {
-        // Windows 的追加句柄不能截断；另开读写句柄，并确认仍是同一日志。
-        const rollback = fs.openSync(predispatchEventsFile, 'r+');
-        try {
-          const original = fs.fstatSync(log), current = fs.fstatSync(rollback);
-          if (original.dev !== current.dev || original.ino !== current.ino) {
-            throw new AggregateError([error], '预检写入失败，事件日志已被替换，未截断日志');
-          }
-          // 外部进程写入的内容不属于本笔，不能截断；此时显式报告无法回滚。
-          const appendedSize = current.size - previousSize;
-          if (appendedSize < 0 || appendedSize > eventBytes.length) {
-            throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
-          }
-          const appended = Buffer.alloc(appendedSize);
-          const bytesRead = fs.readSync(rollback, appended, 0, appendedSize, previousSize);
-          if (bytesRead !== appendedSize || !appended.equals(eventBytes.subarray(0, appendedSize))) {
-            throw new AggregateError([error], '预检写入失败，事件日志发生并发变更，未截断日志');
-          }
-          try { fs.ftruncateSync(rollback, previousSize); }
-          catch (rollbackError) { throw new AggregateError([error, rollbackError], '预检写入失败且事件日志回滚失败'); }
-          throw error;
-        } finally { fs.closeSync(rollback); }
-      }
-    } finally {
-      try { if (log !== undefined) fs.closeSync(log); }
-      finally { fs.rmSync(temporary, { force: true }); }
+    // 共享日志只追加；先提交统计，追加失败时明确报错，不截断其他进程的事件。
+    writeJsonAtomic(closeoutStatsFile, stats);
+    if (events.length) try {
+      fs.appendFileSync(predispatchEventsFile, events.map(event => JSON.stringify(event) + '\n').join(''));
+    } catch (error) {
+      throw new Error(`预检统计已提交，但事件追加失败：${error.message}`, { cause: error });
     }
   };
   const countCloseout = (owner, kind, amount = 1, repeatJobId) => {

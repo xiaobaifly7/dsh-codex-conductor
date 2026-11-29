@@ -101,6 +101,9 @@ export function redactLintExcerpt(text, literals = []) {
     if (typeof literal === 'string' && literal) value = value.replaceAll(literal, '<REDACTED>');
   }
   value = value
+    .replace(/("(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\u0000-\u001f])*")(\s*:\s*)"(?:\\.|[^"\\])*"/g,
+      (match, key, separator) => /^(?:password|passwd|secret|token|api[_-]?key)$/i.test(JSON.parse(key))
+        ? `${key}${separator}"<REDACTED>"` : match)
     .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/g, '<REDACTED PRIVATE KEY>')
     .replace(M2_SECRET_TOKEN, '<REDACTED>')
     .replace(INLINE_PATH, '<REDACTED PATH>')
