@@ -94,6 +94,20 @@ function normPath(p) {
 
 const under = (p, r) => p === r || p.startsWith(r === '/' ? r : `${r}/`);
 
+// 事件日志先脱敏再截断；按 Unicode 码点计，最多 240 个字符。
+export function redactLintExcerpt(text, literals = []) {
+  let value = String(text ?? '');
+  for (const literal of literals) {
+    if (typeof literal === 'string' && literal) value = value.replaceAll(literal, '<REDACTED>');
+  }
+  value = value
+    .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/g, '<REDACTED PRIVATE KEY>')
+    .replace(M2_SECRET_TOKEN, '<REDACTED>')
+    .replace(INLINE_PATH, '<REDACTED PATH>')
+    .replace(/((?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*)[^\s,;]+/gi, '$1<REDACTED>');
+  return [...value].slice(0, 240).join('');
+}
+
 function clipExcerpt(text, maxChars = 120) {
   const clean = String(text ?? '').replace(/\s+/gu, ' ').trim();
   const chars = [...clean];

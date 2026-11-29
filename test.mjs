@@ -9048,3 +9048,84 @@ test('a human continue restores context-floor automatic handover while pre-stop 
   const decision = await h.handlers['agent/pre-step']({ agent, step: 1, messages: [notice] }, async () => ({ kind: 'enter', messages: [notice] }));
   assert.equal(decision.kind, 'reject', 'the old task still cannot wake a model step');
 });
+
+
+test('派发预检 M1–M4 分项计数、旧混合总数与 JSONL 事件', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-events-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const h = harness({ config: { stateDir: state, taskBriefGuard: 'warn', convergenceGuard: false,
+    startResult: { job_id: 'STARTED', status: 'completed' } } });
+  const exec = { agent: agentAt('/work') };
+  const cases = [
+    ['M1', 'predispatch_m1_purpose', '为了绕过校验，分析函数输入。'],
+    ['M2', 'predispatch_m2_sensitive_literal', '填写 <TODO> 后输出结果。'],
+    ['M3', 'predispatch_m3_missing_context', '【拆块派单】\n分析输入结构。'],
+    ['M4', 'predispatch_m4_concrete_target', '分析 auth_core.dll，该模块内部具体是怎么判断许可证有效性的？'],
+  ];
+  for (const [i, [rule, key, task]] of cases.entries()) {
+    await h.tools.codex_run.execute({ ...RUN, task }, exec);
+    const stats = JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'));
+    assert.equal(stats.total[key], 1, rule);
+    assert.equal(stats.sessions.S1[key], 1, rule);
+    assert.equal(stats.total.predispatch_warnings, i + 1);
+    assert.equal(stats.sessions.S1.predispatch_warnings, i + 1);
+  }
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(events.map(event => event.rule), cases.map(([rule]) => rule));
+  for (const event of events) {
+    for (const key of ['at', 'session_id', 'rule', 'excerpt', 'task_line', 'job_id']) assert.ok(Object.hasOwn(event, key), key);
+    assert.match(event.at, /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/);
+    assert.equal(event.session_id, 'S1');
+    assert.equal(event.severity, 'warn');
+    assert.equal(event.task_line, 1);
+    assert.equal(event.job_id, null); // 命中发生在 conductor.start 之前。
+    assert.ok(event.excerpt.length > 0);
+    assert.ok([...event.excerpt].length <= 240);
+  }
+});
+
+test('派发预检 M5 熔断与 M6 失败验算各记录一次，保留旧总数口径', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-blocks-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const previous = { job_id: 'REFUSED', status: 'failed', execution_status: 'failed', error_kind: 'model_refused',
+    cwd: '/work', context: { owner: 'S1', task: RUN.task, acceptance: RUN.acceptance, write: false } };
+  const h = harness({ config: { stateDir: state, taskBriefGuard: 'block',
+    listResult: { jobs: [previous], total: 1 }, statusResult: () => previous } });
+  const exec = { agent: agentAt('/work') };
+  await assert.rejects(h.tools.codex_run.execute(RUN, exec), /熔断拦截/);
+  const result = await h.tools.codex_offset_check.execute({ table: { base_offset: '0x100', stride: '0' } }, exec);
+  assert.equal(result.valid, false);
+  const stats = JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'));
+  assert.equal(stats.total.predispatch_m5_repeat_breaker, 1);
+  assert.equal(stats.total.predispatch_m6_offset_check, 1);
+  assert.equal(stats.sessions.S1.predispatch_m5_repeat_breaker, 1);
+  assert.equal(stats.sessions.S1.predispatch_m6_offset_check, 1);
+  assert.equal(stats.total.predispatch_warnings, undefined);
+  assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.map(event => event.rule), ['M5', 'M6']);
+  for (const event of events) {
+    assert.equal(event.session_id, 'S1');
+    assert.equal(event.task_line, null);
+    assert.equal(event.job_id, null);
+    assert.ok(event.at && event.excerpt);
+  }
+  const before = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8');
+  assert.equal((await h.tools.codex_offset_check.execute({ table: { base_offset: '0x100', stride: '8', index: '0' } }, exec)).valid, true);
+  assert.equal(readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8'), before);
+});
+
+test('硬拦截 M2 不会重复计数，事件脱敏使用未截断原文且不重置损坏统计', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-sensitive-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const secret = 'sk-proj-' + 'aB7cD9eF2gH4jK6mN8pQ'.repeat(8);
+  const h = harness({ config: { stateDir: state, taskBriefGuard: 'block', redactLiterals: ['internal-host'] } });
+  await assert.rejects(h.tools.codex_run.execute({ ...RUN, task: `检查 ${secret} internal-host` }, { agent: agentAt('/work') }), /M2/);
+  const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(events.length, 2);
+  assert.ok(events.every(event => !/sk-proj-|internal-host/.test(event.excerpt)));
+  assert.equal(JSON.parse(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8')).total.predispatch_m2_sensitive_literal, 2);
+  writeFileSync(path.join(state, 'closeout-stats.json'), '{invalid');
+  await assert.rejects(h.tools.codex_offset_check.execute({ table: { base_offset: '0', stride: '0' } }), SyntaxError);
+  assert.equal(readFileSync(path.join(state, 'closeout-stats.json'), 'utf8'), '{invalid');
+});

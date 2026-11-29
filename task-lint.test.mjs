@@ -23,6 +23,7 @@ test('模块导出契约：导出名与设计文档 3.1 节完全一致', () => 
       'lintGeminiWrite',
       'lintTaskBrief',
       'normalizedTaskIdentity',
+      'redactLintExcerpt',
     ],
   );
   assert.deepEqual(Object.keys(offsetCalcMod).sort(), ['parseSectionHeaders', 'verifyOffsets']);
@@ -462,4 +463,15 @@ test('公共预处理管道：内联待审材料段（quotedMaterial）跳过 M1
   assert.equal(resKey.blocked, true);
   assert.equal(resKey.blocks[0].subrule, 'M2a-private-key');
   assert.equal(resKey.blocks[0].line, 3);
+});
+
+
+test('事件片段先脱敏再按 Unicode 码点截断到 240 字符', () => {
+  const secret = 'sk-proj-' + 'aB7cD9eF2gH4jK6mN8pQ'.repeat(2);
+  const raw = `主机 internal-host，路径 C:/Users/alice/private，token=${secret}，password=hidden ` + '😀'.repeat(300);
+  const excerpt = taskLintMod.redactLintExcerpt(raw, ['internal-host']);
+  assert.equal([...excerpt].length, 240);
+  assert.doesNotMatch(excerpt, /internal-host|alice|sk-proj-|hidden/);
+  assert.match(excerpt, /<REDACTED>/);
+  assert.equal(taskLintMod.redactLintExcerpt('-----BEGIN PRIVATE KEY-----\nprivate-body\n-----END PRIVATE KEY-----'), '<REDACTED PRIVATE KEY>');
 });

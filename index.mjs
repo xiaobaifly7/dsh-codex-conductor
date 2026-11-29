@@ -14,7 +14,7 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -39,7 +39,7 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey } =
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
-const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
+const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, redactLintExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
 
@@ -2082,25 +2082,69 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 结案验收的结果分类：all_met（全部 met，自标未满足的有依据）、accepted_open（未满足但接受）、rejected_unsupported（缺独立依据被拒），
   // 按会话和总数累计到 closeout-stats.json，codex_runtime 显示。
   const closeoutStatsFile = stateDirectory && path.join(stateDirectory, 'closeout-stats.json');
-  const countCloseout = (owner, kind, amount = 1, repeatJobId) => {
+  const predispatchEventsFile = stateDirectory && path.join(stateDirectory, 'predispatch-events.jsonl');
+  const predispatchCounters = {
+    M1: 'predispatch_m1_purpose', M2: 'predispatch_m2_sensitive_literal',
+    M3: 'predispatch_m3_missing_context', M4: 'predispatch_m4_concrete_target',
+    M5: 'predispatch_m5_repeat_breaker', M6: 'predispatch_m6_offset_check',
+  };
+  // 同步读改写在本进程内不让出事件循环；复用唯一临时文件 + rename 原子替换，
+  // 并发宿主读取只会看到完整 JSON。旧宿主不参与锁，跨进程覆盖仍遵循最后写入者。
+  const updateCloseout = (owner, increments, repeatJobId) => {
     if (!closeoutStatsFile) return;
-    try {
-      let stats;
-      try { stats = JSON.parse(readFileSync(closeoutStatsFile, 'utf8')); } catch {}
-      if (!stats || typeof stats !== 'object') stats = { since: new Date().toISOString(), total: {}, sessions: {} };
-      if (repeatJobId) {
-        // 同一笔写入保存任务号和计数，后台通知与热重载重读共用。
-        const counted = stats.repeat_blocked_jobs ??= [];
-        if (counted.includes(repeatJobId)) return;
-        counted.push(repeatJobId);
-      }
+    let stats;
+    try { stats = JSON.parse(readFileSync(closeoutStatsFile, 'utf8')); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      stats = { since: new Date().toISOString(), total: {}, sessions: {} };
+    }
+    if (repeatJobId) {
+      const counted = stats.repeat_blocked_jobs ??= [];
+      if (counted.includes(repeatJobId)) return;
+      counted.push(repeatJobId);
+    }
+    const mine = owner == null ? null : (stats.sessions[owner] ??= {});
+    for (const key of Object.values(predispatchCounters)) {
+      stats.total[key] ??= 0;
+      if (mine) mine[key] ??= 0;
+    }
+    for (const [kind, amount] of Object.entries(increments)) {
       stats.total[kind] = (stats.total[kind] ?? 0) + amount;
-      const mine = stats.sessions[owner] ??= {};
-      mine[kind] = (mine[kind] ?? 0) + amount;
-      stats.updatedAt = new Date().toISOString();
-      mkdirSync(path.dirname(closeoutStatsFile), { recursive: true });
-      writeJsonAtomic(closeoutStatsFile, stats);
-    } catch {}
+      if (mine) mine[kind] = (mine[kind] ?? 0) + amount;
+    }
+    stats.updatedAt = new Date().toISOString();
+    mkdirSync(path.dirname(closeoutStatsFile), { recursive: true });
+    writeJsonAtomic(closeoutStatsFile, stats);
+  };
+  const countCloseout = (owner, kind, amount = 1, repeatJobId) => {
+    try { updateCloseout(owner, { [kind]: amount }, repeatJobId); }
+    catch (error) { ctx.logger?.warn?.(`[codex-conductor] 统计写入失败：${error?.message ?? error}`); }
+  };
+  const recordPredispatchHits = (owner, hits, input, tool) => {
+    if (!predispatchEventsFile || !hits.length) return;
+    const increments = {};
+    const events = hits.map(hit => {
+      const key = predispatchCounters[hit.rule];
+      increments[key] = (increments[key] ?? 0) + 1;
+      // 保留字段内行号；素材标签携带路径，日志只保留 sources[n]。
+      const field = hit.field?.replace(/(sources\[\d+\]).*/, '$1') ?? null;
+      let raw = input;
+      for (const part of field?.match(/[^.[\]]+/g) ?? []) raw = raw?.[part];
+      if (field?.startsWith('sources[')) raw = raw?.content ?? raw;
+      const source = typeof raw === 'string' ? raw : hit.excerpt;
+      const line = Number.isInteger(hit.line) ? hit.line : null;
+      const snippet = line && typeof source === 'string'
+        ? source.replace(/\r\n?/g, '\n').split('\n')[line - 1] : source;
+      return { at: new Date().toISOString(), session_id: owner ?? null,
+        rule: hit.rule, subrule: hit.subrule ?? null,
+        severity: ['M1', 'M2', 'M3'].includes(hit.rule) && cfg.taskBriefGuard === 'warn' ? 'warn' : hit.severity ?? 'block', tool,
+        field, task_line: field === 'task' ? line : null, field_line: line,
+        job_id: null, excerpt: redactLintExcerpt(snippet, cfg.redactLiterals) };
+    });
+    mkdirSync(stateDirectory, { recursive: true });
+    // 一次 O_APPEND 写入，不读回重写历史；失败传播给调用方，不静默丢记录。
+    appendFileSync(predispatchEventsFile, events.map(event => JSON.stringify(event) + '\n').join(''));
+    updateCloseout(owner, increments);
   };
   // 新派活的验收标准条数：超过 acceptanceWarnAbove 时提醒一句（不拦截），并累计到 acceptance-stats.json 供日后对比。
   const acceptanceStatsFile = stateDirectory && path.join(stateDirectory, 'acceptance-stats.json');
@@ -2931,6 +2975,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         JSON.stringify(latest.context.acceptance.map(text => String(text).trim())) ===
           JSON.stringify(candidate.context.acceptance.map(text => String(text).trim()))) {
       return {
+        rule: 'M5',
         refusal: `${tool}: 上一轮任务 ${latest.job_id} 已被执行模型安全拒绝（model_refused，终态），本单任务书与上一轮无实质差异，已熔断拦截，未启动执行端。` +
           '请勿原样重派或仅改标点：应删去目的交代、改由本地只读命令取料并重构为通用机制分析子题，或向用户报告受阻范围由用户裁决。',
       };
@@ -3151,6 +3196,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         ? lintContinuationDelta({ answers: continuation.answers, resolution: continuation.resolution, rerun_after_change: args.rerun_after_change, acknowledge_risk_warning: true }, m2Ctx)
         : lintTaskBrief({ ...args, task: originalTask, acknowledge_risk_warning: true }, m2Ctx);
       const m2Hits = m2Check.hits.filter(hit => hit.rule === 'M2');
+      recordPredispatchHits(exec?.agent?.id, m2Hits, continuation
+        ? { ...continuation, rerun_after_change: args.rerun_after_change } : { ...args, task: originalTask }, m2Ctx.tool);
       if (m2Hits.length) {
         if (cfg.taskBriefGuard === 'block') throw reject(m2Hits.map(hit => hit.message).join('\n'));
         lintWarnings.push(...m2Hits.map(formatLintWarn));
@@ -3195,6 +3242,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const postCheck = continuation
         ? lintContinuationDelta({ answers: continuation.answers, resolution: continuation.resolution, rerun_after_change: args.rerun_after_change, acknowledge_risk_warning: args.acknowledge_risk_warning }, lintCtx)
         : lintTaskBrief({ ...args, task: originalTask }, lintCtx);
+      recordPredispatchHits(ownerKey || null, postCheck.hits.filter(hit => hit.rule !== 'M2'), continuation
+        ? { ...continuation, rerun_after_change: args.rerun_after_change } : { ...args, task: originalTask }, tool);
       const m1m3Blocks = postCheck.blocks.filter(hit => hit.rule === 'M1' || hit.rule === 'M3');
       if (cfg.taskBriefGuard === 'block' && m1m3Blocks.length) {
         if (ownerKey && m1m3Blocks.some(hit => hit.rule === 'M1')) m1BlockCounts.set(ownerKey, previousM1Blocks + 1);
@@ -3370,12 +3419,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           const convergenceTask = continuation && linked
             ? linked.context.routing?.convergence_task ?? taskIdentity(linked.context.task) : taskIdentity(originalTask);
           const note = args.rerun_after_change && taskIdentity(args.rerun_after_change);
-          const { refusal, override } = convergenceDecision(tool, rounds, { cwd, scope: args.scope,
+          const { refusal, override, rule } = convergenceDecision(tool, rounds, { cwd, scope: args.scope,
             sandbox: (args.host_access ?? cfg.defaultHostAccess) === true ? 'danger-full-access' : args.write ? 'workspace-write' : 'read-only',
             task_options: { writable_roots: args.writable_roots, use_user_config: args.use_user_config },
             context: { task: originalTask, acceptance: args.acceptance, write: args.write, must_verify: args.must_verify,
               routing: { convergence_task: convergenceTask, required_writes: args.required_writes } } }, note, continuation?.answers);
-          if (refusal) throw reject(refusal);
+          if (refusal) {
+            if (rule === 'M5') recordPredispatchHits(owner, [{ rule, field: 'task', excerpt: originalTask }], { task: originalTask }, tool);
+            throw reject(refusal);
+          }
           if (!continuation && previous?.job_id && (linked || repeatedOutcome(previous))) {
             routing = { ...routing, parent_job_id: previous.job_id };
           }
@@ -4526,7 +4578,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   ctx.tools.register({
     name: 'codex_offset_check',
     description: '本地只读确定性 64 位整数（BigInt）节表解析与偏移/RIP 相对位移/表项步长验算工具（M6）。' +
-      '接收 readelf -S -W / readelf -S / objdump -h 的节表头原始文本（或结构化节表数组）、目标虚拟地址 target_va（或 section_name + section_offset）、可选 load_bias 与期望文件偏移 expected_file_offset，以及可选的 rip 位移或 table 步长参数，同步返回确定性验算结论（含 NOBITS 与越界拦截），只读不修改任何状态。',
+      '接收 readelf -S -W / readelf -S / objdump -h 的节表头原始文本（或结构化节表数组）、目标虚拟地址 target_va（或 section_name + section_offset）、可选 load_bias 与期望文件偏移 expected_file_offset，以及可选的 rip 位移或 table 步长参数，同步返回确定性验算结论（含 NOBITS 与越界拦截），不修改目标文件；失败验算写入预检计数与事件日志。',
     presentCall: () => ({ card: 'generic', kind: 'read', title: '本地节表与偏移整数验算' }),
     parameters: {
       type: 'object',
@@ -4574,14 +4626,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       },
     },
     output: DATA_OUTPUT,
-    async execute(args = {}) {
+    async execute(args = {}, exec) {
       if (!args || typeof args !== 'object' || Array.isArray(args)) {
         throw new Error('codex_offset_check: 参数必须是对象');
       }
       const rawHeaders = typeof args.section_headers === 'string' ? args.section_headers
         : typeof args.sections === 'string' ? args.sections : undefined;
       const sections = rawHeaders !== undefined ? parseSectionHeaders(rawHeaders) : args.sections;
-      return JSON.parse(JSON.stringify(verifyOffsets({ ...args, ...(sections !== undefined ? { sections } : {}) })));
+      const result = JSON.parse(JSON.stringify(verifyOffsets({ ...args, ...(sections !== undefined ? { sections } : {}) })));
+      if (!result.valid) recordPredispatchHits(exec?.agent?.id, [{ rule: 'M6',
+        subrule: result.reason, excerpt: JSON.stringify(args, (_key, value) => typeof value === 'bigint' ? String(value) : value) }], {}, 'codex_offset_check');
+      return result;
     },
   });
 
@@ -4921,6 +4976,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const promptKey = typeof args.prompt === 'string' && args.prompt.trim()
         ? `${owner ?? ''}::${normalizedTaskIdentity(args.prompt)}` : '';
       if (promptKey && recentGeminiWriteRefusals.has(promptKey)) {
+        recordPredispatchHits(owner, [{ rule: 'M5', field: 'prompt', excerpt: args.prompt }], args, 'gemini_write');
         throw new Error('gemini_write: 上一次相同写作要求已被执行模型安全拒绝（model_refused，终态），本单 prompt 与上一次无实质差异，已熔断拦截，未启动 Gemini。请勿原样重试或仅改标点：请删除主观目的交代并重构写作要求，或向用户报告受阻情况。');
       }
       let geminiLintWarnings = [];
@@ -4957,6 +5013,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           worktree: cfg.worktree,
           cwd,
         });
+        recordPredispatchHits(owner, gemLint.hits, { ...args, sources: preloadedSources }, 'gemini_write');
         if (gemLint.blocked && cfg.taskBriefGuard === 'block') throw new Error(gemLint.message);
         geminiLintWarnings = [
           ...(cfg.taskBriefGuard === 'warn' ? gemLint.blocks.map(formatLintWarn) : []),
