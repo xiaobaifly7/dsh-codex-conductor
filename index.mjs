@@ -176,7 +176,7 @@ DeepSeek 派活给 Codex 前的规划要求（dsh-codex-conductor）。
 
 写在这段注释下面的内容，会作为系统提示词的一段注入给 DeepSeek，每一步都带着；
 它是给 DeepSeek 自己规划用的（怎么拆任务、写 task 和验收标准时要注意什么），不会原样发给 Codex。
-保存后下一步就生效，不用重载插件。只留这段注释（或清空文件）就不注入任何内容。
+保存后下一步就生效，不用重载插件。只留这段注释（或清空文件）就不附加自定义要求，内置派单说明仍生效。
 -->
 `;
 
@@ -815,9 +815,14 @@ function awaitingAnswers(value) {
 const RECORD_REVIEW = '核验后用 codex_review 按原验收标准逐条记录证据：全部通过用 verified，有明确差距用 needs_changes，逐条通过且用户明确接受已列出的偏差时用 accepted_deviations。';
 const PLANNER_ANSWERS = '按用户原始目标和已有事实自行回答，并在给用户的汇报里写明替用户做了哪些决定；拿不准，或回答意味着删除数据、改动用户没提过的目录时，仍然先问用户。';
 const USER_REPORT = '向用户汇报时先用大白话说明完成情况、核对结果和剩余问题，不必带任务号和内部状态名。';
-const WAIT_GUIDANCE = '① 派齐本批：同一回合用 wait_seconds: 0 派出已就绪且护栏允许的独立任务：只读调查（write=false）、codex_verify，以及 scope 互不重叠的写单，记 runner job_id，能并列调用就并列。' +
-  '有依赖、写入范围重叠或改变同一真机、虚拟机、服务状态的任务须串行。' +
-  '② 等待与验收：留在本轮，先验收已收到的报告，再用 codex_status（wait_seconds: 3600）等：本批多单在跑时把其余单放进 job_ids 一起等，哪单先结束先返回，验收后接着等其余单。报告有缺才用 job_output 或 codex_output 补读。';
+const WAIT_GUIDANCE = '同一步用 wait_seconds: 0 派齐已就绪、写入不重叠的独立任务；核验期间可派无依赖且写入不重叠的下一单，仍须通过收尾护栏；改变同一真机、虚拟机、服务状态的任务须串行。' +
+  '留在本轮，先验收已收到的报告，再用 codex_status（wait_seconds: 3600，job_id 与 job_ids 用 runner 任务号）等任意一单完成。';
+const PLANNER_WORKFLOW = `## 并行派单与核验
+
+- 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
+- 执行单结束后，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；下一单不依赖其结果、写入范围不与核验目录或监控路径重叠且通过收尾护栏时，同一步派出，不等核验结束。路径重叠就先完成核验，避免 verification_writes_running。核验不通过回原单返工；向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
+- 有单在跑时先推进其他获准的独立工作；需要等待时，用 codex_status({job_id: "J1", job_ids: ["J2", "J3"], wait_seconds: 3600}) 等任意一单完成，同时结束的会一起返回，其余继续跑。先处理已返回的报告，再等剩余任务，不零等待轮询或重复派单。有 DSH 后台任务服务时，空闲会话也会收到完成通知；用户叫停后不靠通知自动续跑。
+`;
 const waitForJob = (jobId) => `先派齐本批获准的独立任务，再留在本轮等结果，例如 codex_status(${JSON.stringify({ job_id: jobId, wait_seconds: 3600 })})；` +
   '本批还有别的单在跑时加上 job_ids 一起等，哪单先结束先返回。先验收已收到的报告，再等尚未完成的单，勿零等待轮询或重派。';
 const RERUN_AFTER_CHANGE = { type: 'string', minLength: 1,
@@ -2272,7 +2277,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     ctx.get?.('systemPrompt')?.section({ name: 'codex-conductor:planner', order: 10100, interpolate: false,
       text: (context) => {
         try { if (directMode(context?.scope?.id)) return DIRECT_SECTION; } catch {}
-        return plannerSection([engineGuide, plannerPrompt(plannerFile)].filter(Boolean).join('\n\n'));
+        return [PLANNER_WORKFLOW, plannerSection([engineGuide, plannerPrompt(plannerFile)].filter(Boolean).join('\n\n'))].filter(Boolean).join('\n\n');
       } });
     plannerInjected = Boolean(ctx.get?.('systemPrompt'));
   } catch (error) {

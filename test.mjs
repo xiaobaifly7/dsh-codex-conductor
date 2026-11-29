@@ -3646,20 +3646,27 @@ test('the planner prompt file starts as a template and is injected as a system p
   const systemPrompt = { section: (s) => sections.push(s) };
   const ctx = { tools: { register: () => {}, guard: () => {} }, on: () => {}, get: (k) => (k === 'systemPrompt' ? systemPrompt : undefined) };
   apply(ctx, { workspaces: [], plannerPromptFile: file });
-  // 新建的模板只有注释：不注入任何内容
+  // 新建的模板只有注释：仍注入内置调度说明，不附加用户要求
   assert.match(readFileSync(file, 'utf8'), /^<!--[\s\S]*-->\s*$/);
   assert.equal(sections.length, 1);
   assert.equal(sections[0].name, 'codex-conductor:planner');
   assert.equal(sections[0].interpolate, false);
-  assert.equal(sections[0].text(), '');
+  const workflow = sections[0].text();
+  assert.match(workflow, /^## 并行派单与核验/);
+  assert.match(workflow, /同一步用 wait_seconds: 0 派出已就绪的独立任务/);
+  assert.match(workflow, /不要拆得过碎/);
+  assert.match(workflow, /同一步派出，不等核验结束.*路径重叠就先完成核验/);
+  assert.match(workflow, /核验不通过回原单返工.*所需核验必须通过并用 codex_review 记录/);
+  assert.match(workflow, /job_ids: \["J2", "J3"\].*等任意一单完成/);
+  assert.match(workflow, /用户叫停后不靠通知自动续跑/);
   // 改完文件下一次组装就生效；注释去掉，{{…}} 原样保留
   writeFileSync(file, '<!-- 说明 -->\n先列依赖，一次派一件。\n{{literal}}');
-  assert.match(sections[0].text(), /^## 派活给 Codex 前的规划要求（用户设定）\n按下列要求写 task 和 acceptance，派单前核对授权与本轮可取证性。不要原样抄给 Codex。\n\n先列依赖，一次派一件。\n\{\{literal\}\}$/);
+  assert.match(sections[0].text(), /## 派活给 Codex 前的规划要求（用户设定）\n按下列要求写 task 和 acceptance，派单前核对授权与本轮可取证性。不要原样抄给 Codex。\n\n先列依赖，一次派一件。\n\{\{literal\}\}$/);
   // 已有文件不会被模板覆盖；文件被删也不抛错
   apply(ctx, { workspaces: [], plannerPromptFile: file });
   assert.match(readFileSync(file, 'utf8'), /先列依赖/);
   rmSync(file);
-  assert.equal(sections[0].text(), '');
+  assert.equal(sections[0].text(), workflow);
   // 宿主没有 systemPrompt 服务、或同名段已登记（登记抛错）时照常加载其余功能
   const tools = {};
   const base = { tools: { register: (t) => { tools[t.name] = t; }, guard: () => {} }, on: () => {} };
@@ -3700,7 +3707,7 @@ test('/conductor direct on lets one session work by itself, kept across reloads 
   assert.equal(hostGuardReason(h, as('S1', write)), undefined);
   assert.equal(await hostExecute(h, as('S1', read), async () => success), success);
   assert.match(planner('S1'), /本会话为直接执行模式/);
-  assert.doesNotMatch(planner('S1'), /只做规划，派给 Codex/);
+  assert.doesNotMatch(planner('S1'), /只做规划，派给 Codex|并行派单与核验/);
   assert.match(await step(h, 'S1'), /切到直接执行模式/);
   assert.equal(await step(h, 'S1'), '');
   // Switching to the mode already in effect adds no notice.

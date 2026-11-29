@@ -288,7 +288,7 @@ Gemini 的工作目录和报告 Schema 需要位于 Windows 本地驱动器。�
 | --- | --- |
 | `codex_run` | 把任务交给 Codex 或 Gemini，登记后台任务后返回任务号。必填 `task`、`acceptance`（至少 1 条，每条至少 4 个字符）和 `write`。可选 `engine`、`must_verify`、`model`、`host_access`（需开启 `allowHostAccess`）、`scope`、`writable_roots`、`cwd`、`resume`、`use_user_config`、`effort`、`wait_seconds` |
 | `codex_verify` | 在新会话独立只读核验本会话已结束的任务，沿用原目录和主机访问，先核对 `must_verify` 再抽查。可选 `engine`、`focus`、`samples`（默认 8，1–30）、`wait_seconds`。结束后用 `codex_review` 记录原任务的验收 |
-| `codex_status` | 先派齐本批独立且不重叠的任务，再留在本轮按 runner `job_id` 并行调用，每次传一个任务号与 `wait_seconds: 3600`。120 秒内无实质变化的重复查询保留短回执，并引导本轮长等 |
+| `codex_status` | 先派齐本批独立且不重叠的任务，再用 runner `job_id` 加 `job_ids` 与 `wait_seconds: 3600` 等任意一单完成，其余继续跑。120 秒内无实质变化的重复查询保留短回执，并引导本轮长等 |
 | `codex_cancel` | 取消任务并结束执行进程树。任务已经结束时返回结果和下一步 |
 | `codex_jobs` | 按工作区、会话、执行状态或待关注状态分页查询任务，找回 runner job ID、Codex thread ID 和 Harness 后台任务编号；显示新任务的派单来源及可查的后台状态；列表不带核验明细（只留 `verification_status` 和 `verification_reviewer`）、空字段和 agy 账号目录，核验明细用 `codex_status` 或 `codex_output`（`artifact: "review"`）读取 |
 | `codex_output` | 按 Unicode 字符分页、可重复读取完整原始报告、结果 JSON、原任务与验收上下文或 stderr / events 日志；读取不消费结果，也不启动或恢复任务 |
@@ -342,9 +342,13 @@ Gemini 的工作目录和报告 Schema 需要位于 Windows 本地驱动器。�
 - runner 在 `status`、`list`、`summary` 和写入排队检查中核对尚无 `result.json` 的任务。内核开机 UUID 改变时立即结算为 `failed / executor_lost`（`boot_changed`）。同一内核开机 UUID 或旧记录没有 `boot_id` 时，要确认所记录的 worker 和 Codex 均已退出（`/proc` 无对应进程或启动时刻不同），且 `events.jsonl` 与 `phase.json` 的最新修改时刻距今至少 `--lost-after` 秒（默认 300），才以 `worker_exited` 结算。进程仍在、读取失败或证据不足时保留即时状态。任务锁忙时留待下次检查。结算会原子写入结果并记录 `lost` 阶段；后台完成通知引导先检查 diff 和事件，再按原任务重派或续接已恢复的线程。
 - 状态查询和取消仍核对内核开机 ID、发行版 init 启动时刻和进程启动时刻，防止把复用的 PID 当作原任务进程。尚未达到结算条件的中断任务仍可显示 `worker_died`。`codex_cancel` 对已经结束的任务返回原结果。
 
-- 任务表与结束通知：agent 的 preset 提供 DSH 后台任务（jobs）服务时，Codex 派单会登记为一个后台任务（`Codex <job_id>`），DSH 任务表里立刻出现这一行，进度行约每 20 秒刷新一次，显示距 Codex 上次活动的秒数和它最近的动作。`codex_run`、`codex_continue`、`codex_verify` 派单时传 `wait_seconds: 0`；登记成功后立即返回 `background_job_id`，不等待完成。长等前先派齐本批独立、scope 和写入目标互不重叠的任务，并行限只读调查、`codex_verify` 核验和无冲突的写任务。写同一文件、目录、工作区或真机、起停同一虚拟机或服务、有先后依赖的写任务须完成并核对一单再派下一单。留在本轮，按 runner `job_id` 并行调用 `codex_status({"job_id":"runner-job-id","wait_seconds":3600})`，超时续等仍为 `running` 的任务，避免零等待轮询或重派。3600 秒是单次状态等待预算，与执行超时、排队和重试预算分开。
+- 任务表与结束通知：agent 的 preset 提供 DSH 后台任务（jobs）服务时，Codex 派单会登记为一个后台任务（`Codex <job_id>`），DSH 任务表里立刻出现这一行，进度行约每 20 秒刷新一次，显示距 Codex 上次活动的秒数和它最近的动作。`codex_run`、`codex_continue`、`codex_verify` 派单时传 `wait_seconds: 0`；登记成功后立即返回 `background_job_id`，不等待完成。同一步派齐已就绪、无依赖且写入不重叠的任务；大任务按独立结果和互不重叠的写入范围拆分，不要过碎。写入范围重叠、改变同一真机/虚拟机/服务状态，或需要前一单结果时串行。
 
-- 等待调用已返回报告就直接验收，不再重复取报告。只有摘要、缺内容或截断时，才把 Harness `background_job_id` 填到 `job_output` 的 `job_id` 中补读；该入口不可用或没有后台编号时，用 runner `job_id` 调 `codex_output(artifact="report")`，按 `next_offset` 补齐至 `eof=true`。调用报错或被中止时先确认原任务状态，不据此重派。完成通知及会话空闲唤醒机制保留；通知附可直接调用的 `codex_output` 参数，监控中断时附 `codex_status` 参数，不作为派单后结束本轮的理由。
+- 执行单结束后，用 `codex_verify({job_id: "已完成的任务号", wait_seconds: 0})` 发起核验；下一单不依赖其结果、写入范围不与核验目录或监控路径重叠且通过收尾护栏时，同一步派出，不等核验结束。路径重叠就先完成核验，避免 `verification_writes_running`；核验不通过回原单返工。向用户报告完成前，所需核验必须通过并用 `codex_review` 记录。
+
+- 有单在跑时先推进其他获准的独立工作；需要等待时，留在本轮调用 `codex_status({job_id: "J1", job_ids: ["J2", "J3"], wait_seconds: 3600})`。参数都用 runner 任务号，任意一单完成即返回，同时结束的会一起返回，其余继续跑。先处理已收到的报告，再等剩余任务；超时续等，避免零等待轮询或重派。3600 秒是单次状态等待预算，与执行超时、排队和重试预算分开。
+
+- 等待调用已返回报告就直接验收，不再重复取报告。只有摘要、缺内容或截断时，才把 Harness `background_job_id` 填到 `job_output` 的 `job_id` 中补读；该入口不可用或没有后台编号时，用 runner `job_id` 调 `codex_output(artifact="report")`，按 `next_offset` 补齐至 `eof=true`。调用报错或被中止时先确认原任务状态，不据此重派。完成通知及会话空闲唤醒机制保留，用户叫停后不靠通知自动续跑；通知附可直接调用的 `codex_output` 参数，监控中断时附 `codex_status` 参数，不作为派单后结束本轮的理由。
 
 - 同一任务书连续失败时不要原样重派，先按回执里的失败类别处理。回执显示尝试次数和记录的改动文件数，有改动先核对现状。模型拒绝（`model_refused`）为终态，由用户决定下一步。重连超时、空闲超时、路由不可达或暂时性服务故障在 runner 结束后，先确认故障解除且任务确有缺项，再用 `codex_run` 的 `resume` 与 `fresh: false` 续接可用线程。总超时和上游拒收不自动重试。报告缺失或无效时，按需用 `codex_output(artifact="report")` 补读，用 `codex_verify` 核验已有产物。
 
@@ -416,7 +420,7 @@ Gemini 的工作目录和报告 Schema 需要位于 Windows 本地驱动器。�
 
 - `start` 顺带清理结果已保存超过 30 天的已结束 `jobs` / `runs` 目录；没有结果的目录只有在 worker 与 Codex 都已不存在、目录及内部最新修改时间均超过 30 天时才清理。运行中和排队任务会保留，不因目录时间较旧而删除。
 
-- 规划要求：你写给 DeepSeek 自己的固定规划要求（怎么拆任务、写 task 和验收标准时要注意什么），放在 `%LOCALAPPDATA%\dsh-codex-conductor\planner-prompt.md`（DSH 便携版在其数据目录的 `local\dsh-codex-conductor\` 下；`loaded.json` 里的 `plannerPromptFile` 是实际路径）。插件首次加载时放一份只有注释的模板；注释以外的内容作为系统提示词的一段注入，agent 每一步都带着，压缩上下文也不会丢；保存后下一步就生效，不用重载。它不会原样发给 Codex。设了内容时，每次 `codex_run` 完成的下一步提示里也会提醒对照这些要求。宿主没有系统提示词服务时不注入，其余功能照常。
+- 规划要求：你写给 DeepSeek 自己的固定规划要求（怎么拆任务、写 task 和验收标准时要注意什么），放在 `%LOCALAPPDATA%\dsh-codex-conductor\planner-prompt.md`（DSH 便携版在其数据目录的 `local\dsh-codex-conductor\` 下；`loaded.json` 里的 `plannerPromptFile` 是实际路径）。插件首次加载时放一份只有注释的模板；内置并行派单与核验说明随规划段注入，注释以外的自定义内容追加其后，agent 每一步都带着，压缩上下文也不会丢；保存后下一步就生效，不用重载。它不会原样发给 Codex。设了内容时，每次 `codex_run` 完成的下一步提示里也会提醒对照这些要求。宿主没有系统提示词服务时不注入，其余功能照常。
 
 ### 工作区护栏
 
@@ -941,6 +945,8 @@ For a same-process hot reload, `autoresume-state.json` records running sessions 
 
 Only notices observed during the current plugin lifetime are tracked; historical notices are not replayed. A wake does not guarantee gate admission or restore already-claimed input. `gemini_write` currently returns a foreground result and creates no background job or completion notice, so it does not enter this notification-wake path; successful prose restrictions are restored from existing receipts in the same session.
 
+Dispatch ready, independent jobs in the same step with `wait_seconds: 0`, splitting large tasks only at independently verifiable, non-overlapping write scopes. After a job finishes, start `codex_verify` with `wait_seconds: 0` and dispatch the next independent job immediately if its writes avoid the verification directory and monitored paths and existing closeout guards allow it. Overlapping work waits for verification; failed verification requires rework and completion still requires passing verification recorded through `codex_review`. While jobs run, advance other authorized independent work or call `codex_status({job_id: "J1", job_ids: ["J2", "J3"], wait_seconds: 3600})`: the first finished jobs return together and the rest keep running. Process returned reports before waiting again. Background completion notices can wake idle sessions when the host provides its jobs service; user stops still prevent automatic continuation.
+
 `codex_status` still reads live state on every call. Repeated unchanged checks for the same owner, tool and job within 120 seconds of the last full receipt return a brief successful running/unchanged receipt directing the planner to dispatch the independent, non-overlapping jobs in the batch before waiting in parallel with `codex_status(wait_seconds: 3600)` in the current turn. Background completion notices remain available; the receipt does not ask the planner to end the turn. Phases, attempts, errors, actual activity, reports and blocker changes return full details, as do terminal and unknown states. Activity-age and retry-countdown changes alone are ignored. Brief receipts do not extend the full-receipt interval, and positive `wait_seconds` bypasses dampening.
 
 Native `job_output` retains the original ownership and consuming-read behavior before shortening only unchanged running conductor jobs with no new model output. `wait: true` bypasses dampening; brief receipts also direct same-turn long waits, and aborting the read only stops observation. `codex_jobs` / `job_list` listings and `codex_output` pages stay complete. Query signatures live only in the current plugin instance, so the first check after reload is complete. This reduces receipt content; external advancement prompts can still cause model turns.
@@ -1149,7 +1155,7 @@ Trees exceeding the 20-second snapshot budget are remembered for seven days: sna
 
 After reducing a tree, run `python3 runner/codex_runner.py forget-too-big --cwd DIR`. It removes only that normalized cache key and prints `{"status":"completed","removed":true}`, or `removed=false` if absent. It starts neither Codex nor a snapshot; the next writable task tries a full snapshot again. This is CLI-only. Cached entries continue to skip full snapshots until their seven-day expiry or explicit removal.
 
-Planner instructions live in `%LOCALAPPDATA%\dsh-codex-conductor\planner-prompt.md` (`plannerPromptFile` overrides it; `loaded.json` shows the actual path). A comment-only template is created; text outside HTML comments enters the planner's system prompt every step, survives compaction, applies after saving without reload, and is not sent verbatim to Codex. Completed runs remind the planner to check it when set.
+Planner instructions live in `%LOCALAPPDATA%\dsh-codex-conductor\planner-prompt.md` (`plannerPromptFile` overrides it; `loaded.json` shows the actual path). A comment-only template is created; built-in parallel dispatch and verification guidance is included in the planner section, followed by custom text outside HTML comments every step, survives compaction, applies after saving without reload, and is not sent verbatim to Codex. Completed runs remind the planner to check it when set.
 
 ### Workspace guard
 
