@@ -43,19 +43,23 @@ export function xFlowRefusal(task) {
     xRecoverable } = RESEARCH_TASK_RULES;
   // 反引号不影响判断；跟在“写、说、例如”这类引述词后面的中文引号是在引用别人的话（如说明里“不得写‘不换 OpenCLI’这类话”），
   // 不算本句的禁止；用引号强调的禁止照常判断。
-  // 禁止按句找，条件（停止、网络、OpenCLI 不可用、可恢复失败）按禁止所在的整行看：任务书常把条件写在同一行的前一句
+  // 禁止按句找，停止、网络、OpenCLI 不可用这些条件在禁止所在的整行里找：任务书常把条件写在同一行的前一句
   // （e2e7 seq 55/60 的“这不是 Cookie 问题，不运行 refresh-x-cookies.py”）。不扩到整段：编号列表各项常连成一段，别项的 403 不该豁免这一项。
+  // 可恢复失败（401、bird 失败……）按句算：禁止所在的句子写了它就不豁免（e2e5 seq 43）；别的句子写了它，那句不提供条件，
+  // 但不连累整行，现网说明“bird 失败”一行把网络错误和 401 两类写在同一行。
   let sentence;
   for (const raw of task.replace(/`/g, '').split('\n')) {
     const line = raw.replace(/(写|说|写成|说成|类似|诸如|例如|比如|如|叫做?|称为?)\s*(?:[“「『][^”」』\n]{0,80}[”」』][、，,\s]*)+/g, '$1');
-    const recoverable = xRecoverable.test(line);
-    const stop = xStopCondition.test(line) && !recoverable;
-    const network = xNetworkCondition.test(line) && !recoverable;
-    const unavailable = xOpenCliUnavailable.test(line) && !recoverable;
-    sentence = line.split(/[。！？!?]/).find(s => {
+    const sentences = line.split(/[。！？!?]/);
+    const conditions = sentences.filter(s => !xRecoverable.test(s)).join('。');
+    const stop = xStopCondition.test(conditions);
+    const network = xNetworkCondition.test(conditions);
+    const unavailable = xOpenCliUnavailable.test(conditions);
+    sentence = sentences.find(s => {
       const clauses = s.split(/[，,；;：:]/).filter(c => !xNotRecovery.test(c));
-      return (clauses.some(c => xRefreshBanned.test(c)) && !stop && !network) ||
-        (clauses.some(c => xOpenCliBanned.test(c) || (xFallbackBanned.test(c) && xContext.test(s))) && !stop && !unavailable);
+      const exempt = !xRecoverable.test(s);
+      return (clauses.some(c => xRefreshBanned.test(c)) && !(exempt && (stop || network))) ||
+        (clauses.some(c => xOpenCliBanned.test(c) || (xFallbackBanned.test(c) && xContext.test(s))) && !(exempt && (stop || unavailable)));
     });
     if (sentence !== undefined) break;
   }
