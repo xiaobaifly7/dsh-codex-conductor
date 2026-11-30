@@ -2098,7 +2098,7 @@ def concurrent_writer_roots(run_dir, own_roots, since=None):
             if result_file.exists():
                 base = os.path.realpath(task["cwd"])
                 listed = json.loads(result_file.read_text("utf-8")).get("files_changed") or []
-                claimed = {normalized_path(os.path.join(base, f["path"])): finished
+                claimed = {normalized_path(os.path.join(base, f["path"])): (finished, f.get("change"))
                            for f in listed if isinstance(f, dict) and isinstance(f.get("path"), str)}
             roots.extend((normalized_path(os.path.realpath(p)), job_dir.name, claimed) for p in other)
         except (OSError, ValueError, TypeError, AttributeError):
@@ -2108,15 +2108,17 @@ def concurrent_writer_roots(run_dir, own_roots, since=None):
 
 def claimed_by(full, claimed):
     """A live writer (claimed: its baseline time) owns what changed after its baseline; a finished one owns a file
-    it reported unless the file changed again after it finished."""
+    it reported unless the file changed again after it finished. A missing file carries no time: a live writer never
+    claims it and a finished one only when it reported that delete itself, so deleting another job's product stays this
+    job's out-of-scope change (PR #144 review)."""
     if isinstance(claimed, dict) and full not in claimed:
         return False
     try:
         info = os.lstat(full)
     except OSError:
-        return True  # gone: a delete it made or reported (a live writer's snapshot shows it if it was its own)
+        return isinstance(claimed, dict) and claimed[full][1] == "deleted"
     changed = max(info.st_mtime, info.st_ctime)
-    return changed <= claimed[full] if isinstance(claimed, dict) else changed >= claimed
+    return changed <= claimed[full][0] if isinstance(claimed, dict) else changed >= claimed
 
 
 def files_changed(root, before, event_changes, scope=None, ignore=None, own_roots=None, foreign_roots=None):

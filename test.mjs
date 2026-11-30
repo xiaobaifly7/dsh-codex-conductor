@@ -7480,6 +7480,41 @@ test('a no-change continuation checks the products of the job that wrote them, b
   assert.deepEqual(seen, { C: true, C0: false, C1: false, C2: false, D: false });
 });
 
+test('a no-change continuation checks every product written along its chain up to the root', async (t) => {
+  // PR #144 审查：G1 写 out/summary.md，G2 返工只改 out/b.md 并核验通过；之后 summary.md 被改，C（G2 的 0 文件续接）仍沿用 G2 的核验。
+  const { source, make } = acceptedFixtureHarness(t);
+  Object.assign(source.structured, { deviations: [], unresolved: [], blockers: [] });
+  const acceptance = source.context.acceptance;
+  const summary = unchangedProducts(t, source);
+  const verified = (job) => Object.assign(job, { verification_status: 'verified',
+    verification: { status: 'verified', time: job.finished_at + 1, criteria: acceptance.map((_t, i) => ({ index: i + 1, status: 'met', evidence: '核验通过' })) } });
+  verified(source);
+  const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  const other = path.join(source.cwd, 'out', 'b.md');
+  writeFileSync(other, 'b');
+  await sleep(30);
+  const round = (job_id, parent, at, extra) => finishedRound(source, job_id, acceptance, acceptance.map(text => resultRow(text, 'met')), at,
+    { parent_job_id: parent, cwd: source.cwd, files_changed_source: 'snapshot', context: { owner: source.context.owner, acceptance, must_verify: [1], write: true }, ...extra });
+  const G2 = verified(round('G2', source.job_id, source.finished_at, { files_changed: [{ path: 'out/b.md', change: 'added' }], files_changed_total: 1 }));
+  G2.finished_at = Date.now() / 1000;
+  await sleep(30);
+  const C = (id, extra = {}) => round(id, 'G2', G2.finished_at + 5, { files_changed: [], files_changed_total: 0, ...extra });
+  const inherits = async (job, chain = [G2]) => {
+    const h = make({ plannerAnswers: true, listResult: { jobs: [job] }, reviewResult: job });
+    for (const one of [job, ...chain]) h.finals[one.job_id] = one;
+    return h.tools.codex_review.execute(verifiedReview(job), { agent: agentAt('/work') }).then(() => true,
+      (error) => { assert.match(error.message, /第 1 条（must_verify）记 met 缺少独立实测依据/); return false; });
+  };
+  const seen = {};
+  seen.clean = await inherits(C('C0'));
+  // 链没走到根（G2 的父单查不到），判断不了。
+  const orphan = { ...G2, job_id: 'G2B', parent_job_id: 'GONE' };
+  seen.brokenChain = await inherits(C('C1', { parent_job_id: 'G2B' }), [orphan]);
+  writeFileSync(summary, 'G2 核验之后被改过的总结');
+  seen.ancestorRewritten = await inherits(C('C2'));
+  assert.deepEqual(seen, { clean: true, brokenChain: false, ancestorRewritten: false });
+});
+
 test('same-thread follow-up without a parent provides independent support', async (t) => {
   const { source, make, state } = acceptedFixtureHarness(t);
   writeFileSync(path.join(state, 'closeout-evidence-since.json'), JSON.stringify({ since: source.finished_at - 1 }));

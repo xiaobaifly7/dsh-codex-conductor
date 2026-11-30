@@ -3139,6 +3139,14 @@ class RunnerTests(unittest.TestCase):
             report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=found)
             self.assertIn({"path": "engine/engine.json", "change": "added"}, report["files_changed"])
             self.assertNotIn("files_changed_elsewhere", report)
+            # PR #144 审查：删除没有时间可比，运行中的写单不认领；本单删掉对方范围里的文件，仍算本单的范围外改动。
+            (jobs / "20261130-055041-51e0c2" / "write_locks").write_text("1")
+            (root / "engine" / "keep.json").write_text("{}")
+            before = codex_runner.snapshot(str(root))
+            (root / "engine" / "keep.json").unlink()
+            found = codex_runner.concurrent_writer_roots(jobs / "20261130-055052-17677b", own)
+            report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=found)
+            self.assertEqual(report["files_changed"], [{"path": "engine/keep.json", "change": "deleted"}])
 
     def test_a_parallel_writer_that_finished_first_keeps_only_the_files_it_reported(self):
         # PR #141 review 2: B (engine/) ended before A (social/); A's whole-cwd snapshot listed B's report.json as A's
@@ -3151,6 +3159,7 @@ class RunnerTests(unittest.TestCase):
         (root / "engine").mkdir()
         (root / "engine" / "old.json").write_text("{}")
         (root / "engine" / "gone.json").write_text("{}")
+        (root / "engine" / "taken.json").write_text("{}")
         before = codex_runner.snapshot(str(root))
         since = time.time() - 50
         (root / "social" / "posts.json").write_text("[]")
@@ -3160,7 +3169,7 @@ class RunnerTests(unittest.TestCase):
             jobs = codex_runner.HOME / "jobs"
             context = {"owner": "S1", "task": "t", "acceptance": ["a"], "write": True}
             listed = [{"path": "engine/report.json", "change": "added"}, {"path": "engine/old.json", "change": "modified"},
-                      {"path": "engine/gone.json", "change": "deleted"}]
+                      {"path": "engine/gone.json", "change": "deleted"}, {"path": "engine/taken.json", "change": "modified"}]
             for name, finished_at in (("20261130-055041-bbbbbb", None), ("20261130-040000-cccccc", time.time() - 100)):
                 job = jobs / name
                 job.mkdir(parents=True)
@@ -3175,12 +3184,15 @@ class RunnerTests(unittest.TestCase):
             time.sleep(0.1)
             (root / "engine" / "old.json").write_text("[2]")
             (root / "engine" / "late.json").write_text("[1]")
+            # PR #144 审查：B 报的是 modified，B 结束后这个文件被删掉了；删除不是 B 报过的，算本单的范围外改动。
+            (root / "engine" / "taken.json").unlink()
             own = [str(root / "social")]
             found = codex_runner.concurrent_writer_roots(jobs / "20261130-055052-aaaaaa", own, since)
             self.assertEqual([job for _, job, _ in found], ["20261130-055041-bbbbbb"])
             report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=found)
             self.assertEqual([f["path"] for f in report["files_changed_elsewhere"]], ["engine/gone.json", "engine/report.json"])
-            self.assertEqual([f["path"] for f in report["files_changed"]], ["engine/late.json", "engine/old.json", "social/posts.json"])
+            self.assertEqual([f["path"] for f in report["files_changed"]],
+                             ["engine/late.json", "engine/old.json", "engine/taken.json", "social/posts.json"])
 
     @unittest.skipIf(os.name == "nt", "Windows chmod does not expose Unix executable bits")
     def test_snapshot_reports_permission_only_changes(self):

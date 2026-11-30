@@ -1166,18 +1166,29 @@ const BEYOND_READBACK = /对照|比对|核对|核实|翻译|改写|重写|汇总
 const NOT_EXECUTOR_ACTION = /供我|我要|我来|我会|我自己|我再|不要|不用|不必|无需|勿|别/;
 const beyondReadback = (task) => task.split(/[。；;，,\n]+/).some(clause => !NOT_EXECUTOR_ACTION.test(clause) && BEYOND_READBACK.test(clause));
 const TASK_PATH = /(?:[A-Za-z]:[\\/]|\/)?[\w.-]+(?:[\\/][\w.-]+)+\.[A-Za-z0-9]+/g;
-// 写出产物的那一单结束后产物有没有被改过（别的写单、脚本都算）：清单为空或不全、来源不是快照、文件读不到时判断不了，按改过处理。
+// 续接链（从父单到根，新的在前）上各单写过的产物，在链上最晚结束的写单之后有没有被改过（别的写单、脚本都算）。
+// 每条路径按最近一次改动核对；任何一单清单不全、来源不是快照，或合起来一个产物都没有、文件读不到时判断不了，按改过处理。
+// 只核对最近写过文件的那一单不够：G1 写 summary.md、G2 返工只改 b.md 时，summary.md 被改也看不出来（PR #144 审查）。
 // 时间取 max(mtime, ctime)：cp -p、shutil.copy2、robocopy 会把 mtime 改回旧值，但改时间本身会更新 ctime（ext4 和 NTFS 实测都会）。
 // shortcut: 不维护 ctime 的文件系统（如 FAT、部分网络盘）上保留时间戳的覆盖仍看不出来；要可靠得比对内容哈希。
-function productsUntouchedSince(job) {
-  const files = job.files_changed;
-  if (!Array.isArray(files) || !files.length || (job.files_changed_total ?? files.length) !== files.length || typeof job.finished_at !== 'number' ||
-      typeof job.cwd !== 'string' || !String(job.files_changed_source ?? '').includes('snapshot')) return false;
-  const cwd = process.platform === 'win32' ? job.cwd.replace(/^\/mnt\/([a-z])(?=\/|$)/i, (_m, d) => `${d}:`) : job.cwd;
-  return files.every(({ path: file, change } = {}) => {
-    if (typeof file !== 'string') return false;
-    const info = lstatSync(path.resolve(cwd, file), { throwIfNoEntry: false });
-    return change === 'deleted' ? !info : info?.isFile() && Math.max(info.mtimeMs, info.ctimeMs) / 1000 <= job.finished_at;
+function productsUntouchedSince(chain) {
+  const products = new Map();
+  for (const job of chain) {
+    const files = job.files_changed;
+    if (!Array.isArray(files) || (job.files_changed_total ?? files.length) !== files.length || typeof job.finished_at !== 'number' ||
+        typeof job.cwd !== 'string' || !String(job.files_changed_source ?? '').includes('snapshot')) return false;
+    const cwd = process.platform === 'win32' ? job.cwd.replace(/^\/mnt\/([a-z])(?=\/|$)/i, (_m, d) => `${d}:`) : job.cwd;
+    for (const { path: file, change } of files) {
+      if (typeof file !== 'string') return false;
+      const full = path.resolve(cwd, file);
+      if (!products.has(full)) products.set(full, change);
+    }
+  }
+  // 只取写过文件的单的结束时间：0 文件续接的核验是沿用来的，不能为它结束前的改动作保。
+  const since = Math.max(...chain.filter(job => job.files_changed.length).map(job => job.finished_at));
+  return products.size > 0 && [...products].every(([file, change]) => {
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    return change === 'deleted' ? !info : info?.isFile() && Math.max(info.mtimeMs, info.ctimeMs) / 1000 <= since;
   });
 }
 // 0 文件只在来自快照、且没有改动挪给并行写单时可信：只有补丁事件时，shell 或脚本覆盖的产物不计数（PR #141 审查）。
@@ -1646,14 +1657,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const review = parent?.verification;
     if (!review || !['verified', 'accepted_deviations'].includes(review.status) || unknownState(parent) ||
         !owns(job.context?.owner, parent.context?.owner) || !Array.isArray(parent.context?.acceptance) || !Array.isArray(review.criteria)) return false;
-    // 父单本身也是 0 文件续接时，沿父链找到真正写出产物的那一单再核对（PR #141 第二轮审查：空清单让检查形同虚设）。
-    let producer = parent;
-    for (let depth = 0; producer && changedNothing(producer); depth++) {
-      const up = depth < 10 && parentOf(producer);
-      producer = up ? await conductor.waitJob(up, 0, signal).catch(() => undefined) : undefined;
-      if (producer && (unknownState(producer) || !owns(job.context?.owner, producer.context?.owner))) producer = undefined;
+    // 沿父链一直走到根，核对链上每一单写过的产物（PR #141 第二轮、PR #144 审查）；走不到根就判断不了。
+    const chain = [parent];
+    for (let up = parentOf(parent); up; up = parentOf(chain.at(-1))) {
+      const ancestor = chain.length < 20 && await conductor.waitJob(up, 0, signal).catch(() => undefined);
+      if (!ancestor || unknownState(ancestor) || !owns(job.context?.owner, ancestor.context?.owner)) return false;
+      chain.push(ancestor);
     }
-    if (!producer || !productsUntouchedSince(producer)) return false;
+    if (!productsUntouchedSince(chain)) return false;
     return required.every(({ criterion }) => {
       const at = parent.context.acceptance.indexOf(criterion);
       return at >= 0 && parent.context.acceptance.lastIndexOf(criterion) === at &&
