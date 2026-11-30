@@ -92,7 +92,12 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
     // 0.9.224 审查：同一行别的句子（别的平台、在后面、讲别的事）里的条件不豁免本句的无条件禁止。
     '遇到真实拦截（HTTP 403、429、拦截页）立即停止该平台。X 只走 bird，不刷新 Cookie，不换 OpenCLI。',
     '不刷新 Cookie，不换 OpenCLI。YouTube 遇到 429 就停止。', 'Reddit 遇到登录页就停。X 不刷新 Cookie，不换 OpenCLI。',
-    'YouTube 撞 429 就停。X 不运行 refresh-x-cookies.py。', '时间窗口锁定为 30 天。X 不刷新 Cookie，不换 OpenCLI。']) {
+    'YouTube 撞 429 就停。X 不运行 refresh-x-cookies.py。', '时间窗口锁定为 30 天。X 不刷新 Cookie，不换 OpenCLI。',
+    // 0.9.224 第二轮审查：句中的“就、这、此外、采集时”不算承接前一句。
+    'YouTube 撞 429 就停。X 就只用 bird，不刷新 Cookie。', 'Reddit 遇到登录页就停。此外 X 不刷新 Cookie，不换 OpenCLI。',
+    '遇到 403/429 立即停止该平台。X 采集时不刷新 Cookie，不换 OpenCLI。',
+    'YouTube 撞 429 就停。X 这边只用 bird，不刷新 Cookie，不换 OpenCLI。',
+    'YouTube 撞 429 就停。X 不运行 refresh-x-cookies.py，这是硬性约束。']) {
     assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + text), text);
   }
   // 现网 research-routing SKILL.md「X 采集流程」与 LOCAL-USAGE.md 里所有带“不刷新/不换工具/不转 OpenCLI”的句子（2026-11-30 原文）。

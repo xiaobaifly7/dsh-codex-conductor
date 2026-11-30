@@ -63,7 +63,9 @@ export function xFlowRefusal(task) {
     const line = raw.replace(/(写|说|写成|说成|类似|诸如|例如|比如|如|叫做?|称为?)\s*(?:[“「『][^”」』\n]{0,80}[”」』][、，,\s]*)+/g, '$1');
     const sentences = line.split(/[。！？!?]/);
     sentence = sentences.find((s, i) => {
-      const conditions = [s, ...(/时|则|就|这|此|命中|上述|以上|停止|否则|如果|若/.test(s) ? sentences.slice(0, i) : [])]
+      // 承接只认句首（可带编号）：句中的“就、这、此外、采集时”是日常用词，不算承接（0.9.224 第二轮审查）。
+      const refersBack = /^\s*(?:\d+[).、）]\s*)?(?:这(?:不是|时|种|类|些)|此时|命中|上述|以上(?:情形|情况|任一)|否则|(?:为|是|遇到?|当|若|如果)[^，,。；;]{0,30}时)/;
+      const conditions = [s, ...(refersBack.test(s) ? sentences.slice(0, i) : [])]
         .filter(t => !xRecoverable.test(t)).join('。');
       const stop = xStopCondition.test(conditions);
       const network = xNetworkCondition.test(conditions);
