@@ -217,8 +217,17 @@ export function prepareReview(args, source) {
     ? mustVerifyCriteria(source).filter(({ index, key }) => Array.isArray(review.criteria) &&
       review.criteria.some(c => c?.index === index && c.status === 'met') && !source.support?.[key]?.includes('must_verify'))
     : [];
+  const unmapped = (source?.unmappedVerifications ?? []).map(v => `${v.job_id}（报告 ${v.rows} 行、核验清单 ${v.items} 条）`).join('、');
+  // 核验已到上限时 codex_verify 会拒绝，这里给同样的出路，一轮就能改对（PR #144 审查）。
+  const capped = source.noVerification && source.verifyLimit?.length;
   for (const { index } of missingMeasured) {
-    problems.push(`验收第 ${index} 条（must_verify）记 met 缺少独立实测依据。先对 ${source.job_id} 派 codex_verify，回查运行证据或实际观测，核验判 met 后再记`);
+    problems.push(`验收第 ${index} 条（must_verify）记 met 缺少独立实测依据。` + (capped
+      ? `${source.job_id} 已完成 ${source.verifyLimit.length} 次独立核验（${source.verifyLimit.map(job => job.job_id).join('、')}），不再接受 codex_verify` +
+        (unmapped ? `；其中 ${unmapped}没有按核验清单逐条回报，这一条对不上` : '') +
+        '。按已有核验结论记录：这一条改记 needs_changes，或用 accepted_deviations 保留 met 以外的状态并写明原因；向用户如实说明哪一条没核验成'
+      : unmapped
+      ? `核验 ${unmapped}已结束，但报告没有按核验清单逐条回报，这一条对不上，不能算实测依据；再对 ${source.job_id} 派 codex_verify 时在 focus 写明“criteria 按核验清单逐条回报，条数与清单相同”，核验判 met 后再记`
+      : `先对 ${source.job_id} 派 codex_verify，回查运行证据或实际观测，核验判 met 后再记`));
   }
   const acceptedOpen = [];
   let openUnsupported = 0;
@@ -284,7 +293,7 @@ function flaggedMet(review, source, level) {
     }
     if (source?.support?.[key]?.length) return [];
     return [`Codex ${where}为 ${status}，${review.status} 记成 met 但没有独立依据（规划端自己写的证据不算）。三选一：` +
-      `① ${deferralPath([job])}（核验会单列这一条），核验判 met 后再记；` +
+      (source.noVerification ? '' : `① ${deferralPath([job])}（核验会单列这一条），核验判 met 后再记；`) +
       `② codex_continue ${job} 返工这一条；` +
       `③ 这一条保留 ${status}：记 accepted_deviations 并写 accepted 说明为什么接受未满足，或记 needs_changes`];
   });

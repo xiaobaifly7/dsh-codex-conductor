@@ -333,7 +333,10 @@ test('new report schema retains original fields and requires strict five-field b
   assert.deepEqual(Object.keys(legacy.properties), legacyFields);
   assert.equal(legacy.additionalProperties, false);
   for (const field of legacyFields) assert.deepEqual(schema.properties[field], legacy.properties[field]);
-  assert.deepEqual(schema.required, ['summary', 'criteria', 'files_changed', 'deviations', 'unresolved', 'blockers']);
+  assert.deepEqual(schema.required, ['summary', 'items_obtained', 'criteria', 'files_changed', 'deviations', 'unresolved', 'blockers']);
+  // Codex 的 --output-schema 是严格模式：每个字段都必须在 required 里，可空字段用 null 类型表示。
+  assert.deepEqual(Object.keys(schema.properties).sort(), [...schema.required].sort());
+  assert.deepEqual(schema.properties.items_obtained, { type: ['integer', 'null'] });
   assert.deepEqual(schema.properties.criteria.items.properties.status.enum, ['met', 'not_met', 'blocked']);
   const item = schema.properties.blockers.items;
   assert.deepEqual(item.required, ['id', 'kind', 'message', 'question', 'resolution']);

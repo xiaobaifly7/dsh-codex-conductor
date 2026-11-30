@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createProductReads, plannerReadTargets, readPath, readOnlyCommand, decide, normPath, inWorkspace, knownTool,
-  PRODUCT_HINT, PRODUCT_DENY_HINT, GEMINI_READ_DENY, GEMINI_UNKNOWN_DENY, GEMINI_CHECK_HINT, RUN_CODE_DENY } from './guard.mjs';
+  PRODUCT_HINT, PRODUCT_DENY_HINT, PRODUCT_COMMAND_DENY, GEMINI_READ_DENY, GEMINI_UNKNOWN_DENY, GEMINI_CHECK_HINT, RUN_CODE_DENY } from './guard.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const call = (name, args, owner = 'S1') => ({
@@ -405,12 +405,19 @@ test('every products decide rejection uses short delegation guidance without HIN
     ['mcp__serena__execute_shell_command', {}], ['mcp__serena__replace_content', {}],
     ['wsl', { command: 'ls', stdin: 'x' }], ['wsl', { command: 'ls', env: { X: '1' } }],
     ['bash', { command: 'cat /repo/report.md', stdin: 'x' }], ['ops_bash', { command: 'ls', script_path: 'a.sh' }],
-    ['wsl', { command: 'rm /repo/file' }], ['bash', { command: 'python -c pass' }], ['ops_bash', { command: '' }],
   ]) {
     const result = decide(call(name, args), cfg);
     assert.equal(result, shortDenial, name);
     assert.match(result, /调查交给 codex_run.*核对产物交给核验任务 codex_verify.*不要换命令、语言或工具入口重试/);
     assert.doesNotMatch(result, /这是原料|git status|sha256sum|pytest|npm test|pwsh|gemini_write|不放行的是/);
+  }
+  // 命令本身不是只读命令时，指明产物改用 read / grep 读，不再说“不要换工具入口”，免得规划端派单读回产物。
+  for (const [name, args] of [['wsl', { command: 'rm /repo/file' }], ['bash', { command: 'python -c pass' }], ['ops_bash', { command: '' }],
+    ['ops_bash', { command: "node -e \"console.log(require('fs').readFileSync('/repo/out/meta.json','utf8'))\"" }]]) {
+    const result = decide(call(name, args), cfg);
+    assert.equal(result, PRODUCT_COMMAND_DENY, name);
+    assert.match(result, /直接用 read \/ grep 按文件路径读.*不必派单把正文读回/);
+    assert.doesNotMatch(result, /不要换命令、语言或工具入口重试|git status|sha256sum|pytest|npm test|pwsh|gemini_write|不放行的是/);
   }
   assert.equal(decide(call('gemini_write'), cfg), undefined);
   assert.equal(decide(call('codex_run'), cfg), undefined);
@@ -664,7 +671,7 @@ test('mcpWriteAllow leaves the other denials in force', () => {
     assert.equal(decide(call(name, {}), cfg), shortDenial, name);
   }
   assert.equal(decide(call('mcp__notes__obsidian_frontmatter', { action: 'set' }), cfg), shortDenial);
-  assert.equal(decide(call('wsl', { command: 'rm x' }), cfg), shortDenial);
+  assert.equal(decide(call('wsl', { command: 'rm x' }), cfg), PRODUCT_COMMAND_DENY);
 });
 
 test('tools the read boundary does not know stay unchecked in the default policy, with or without path arguments', () => {

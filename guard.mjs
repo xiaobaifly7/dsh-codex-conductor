@@ -793,6 +793,9 @@ const present = (v) => v !== undefined && v !== null && v !== false && v !== '' 
 
 export const PRODUCT_DENY_HINT = '已拒绝。调查交给 codex_run；核对产物交给核验任务 codex_verify。不要换命令、语言或工具入口重试。';
 export const PRODUCT_HINT = `这是原料，规划端不直接读。${PRODUCT_DENY_HINT}`;
+// 11-30 X 采集会话：规划端用 node -e 读本单产物被拒，照“不要换工具入口”改派了 3 单读回正文、2 单再核验，晚 10 分钟才答复。
+export const PRODUCT_COMMAND_DENY = '[codex-conductor] 这条命令不是只读命令，已拒绝。本会话 Codex 已产出的文件直接用 read / grep 按文件路径读，' +
+  '不要用脚本或解释器读，也不必派单把正文读回；源码和原料调查交给 codex_run，核对产物交给核验任务 codex_verify。';
 export const GEMINI_CHECK_HINT = '该正文由 gemini_write 写出，规划端不读取。下一步派一单 codex_run（write=true，scope 只含该正文文件），在同一单里核对事实与可读性、就地修正写法问题和句子级错误，报告问题位置和改动；不要另派只读核对或清理单，也不要换工具、搜索或命令绕读。';
 export const GEMINI_READ_DENY = `[codex-conductor] ${GEMINI_CHECK_HINT}`;
 export const RUN_CODE_DENY = '[codex-conductor] 护栏不执行规划端代码，所以经 run_code 调用 codex_* / gemini_write 也不放行，已拒绝。' +
@@ -1204,7 +1207,7 @@ export function decide(exec, cfg) {
   if (used.length) return deny(`${tool} 带了 ${used.join(' / ')} 参数，已拒绝`);
   const session = exec?.agent?.session?.header?.cwd;
   if (!readOnlyCommand(args.command, cfg.allowCommands, undefined, session)) {
-    return cfg.plannerReads === 'products' ? deny() : deny(`这条命令不在只读核验范围内，${refusedPart(args.command, cfg.allowCommands, session)}`);
+    return cfg.plannerReads === 'products' ? PRODUCT_COMMAND_DENY : deny(`这条命令不在只读核验范围内，${refusedPart(args.command, cfg.allowCommands, session)}`);
   }
   return undefined;
 }
