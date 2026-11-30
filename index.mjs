@@ -32,7 +32,8 @@ const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultE
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
 const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
   flaggedCriteria, mustVerifyCriteria, verifyCriterionItem, verificationItemKey, reportRowOf, OWNER_ONLY_REASONS,
-  HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamAdvice, SPECULATIVE_DEPTH } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
+  HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf, downstreamAdvice, roundChain, chainRoot,
+  SPECULATIVE_DEPTH } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
 const { writeJsonAtomic, createAliases, registerHandoverRequests, createHistoryTracker, createAutoHandover, AUTO_HANDOVER_DEFAULTS, autoContinueFromSettings, outsideHmr, repairLinks, lastSuccessor, forwardRetiredNotices, instructionArchivePath, transcriptPath, summarizing, summaryStepRejected } = await import(new URL(`./handover.mjs${reloadQuery}`, import.meta.url));
 const { registerAutoAnswer, normalizeAutoAnswer, AUTO_ANSWER_DEFAULTS } = await import(new URL(`./autoanswer.mjs${reloadQuery}`, import.meta.url));
 const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnlyCommand, decide, knownTool, createProductReads, PRODUCT_DENY_HINT } =
@@ -515,7 +516,8 @@ export function createConductor(cfg, run = runRunner) {
       throw new Error('Windows 原生模式使用独立的 Codex home，不支持 use_user_config=true。请改用默认精简配置，或在 WSL 模式使用原用户配置。');
     }
     const argv = ['start', '--cwd', cwd];
-    const engine = runEngine(args, cfg, Boolean(context?.verification_of));
+    // Codex 额度用完改派 Gemini 的单，执行端锁定为 Codex 时也按 Gemini 起。
+    const engine = args.quota_takeover ? 'gemini' : runEngine(args, cfg, Boolean(context?.verification_of));
     const repeat = cfg.repeatFailureGuard ?? REPEAT_FAILURE_DEFAULTS;
     argv.push('--repeat-guard', repeat.enabled ? 'on' : 'off', '--repeat-min-seconds', String(repeat.minSeconds),
       '--repeat-failures', String(repeat.failures), '--repeat-window-hours', String(repeat.windowHours));
@@ -2700,7 +2702,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   async function downstreamLine(owner, id, signal) {
     try {
       const jobs = await sessionJobs(owner, signal);
-      return downstreamAdvice(id, jobs.filter(job => !job?.context?.verification_of && job?.context?.speculative_on?.includes(id)));
+      // 按整条返工链找：对返工轮 A2 判 not_met 时，也列出建立在 A 上的下游。
+      const { root, rows } = downstreamOf(jobs, id);
+      return downstreamAdvice(root, rows);
     } catch { return ''; }
   }
 
@@ -3326,7 +3330,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       args = { ...args, expect_blocked: [...new Set(args.expect_blocked)] };
       routing = { ...routing, expect_blocked_count: args.expect_blocked.length };
     }
-    let engine = runEngine(args, cfg, Boolean(verificationOf));
+    // 续接因 Codex 额度用完改派 Gemini 时（codex_continue 已核对能接替），执行端锁定也按 Gemini 派。
+    let engine = guard.quotaTakeover ? 'gemini' : runEngine(args, cfg, Boolean(verificationOf));
+    if (guard.quotaTakeover) args = { ...args, quota_takeover: true };
     let quotaLine;
     const lockLine = cfg.lockEngine && args.engine !== undefined && args.engine !== engine
       ? `执行端已锁定为 ${engine === 'gemini' ? 'Gemini' : 'Codex'}，本单没有按 engine=${args.engine} 执行。` : undefined;
@@ -3340,7 +3346,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           (cfg.gemini?.command ? '改传 engine: "gemini" 交给 Gemini。' : '') + '额度提前恢复时，在“Codex 指挥”面板重新加载插件即可解除。');
       }
       engine = 'gemini';
-      args = { ...args, engine, model: undefined, service_tier: undefined, use_user_config: undefined };
+      args = { ...args, engine, model: undefined, service_tier: undefined, use_user_config: undefined, quota_takeover: true };
       quotaLine = `Codex 额度已用完（预计 ${until} 恢复），本单已改派 Gemini。`;
     }
     let modelLine;
@@ -3483,10 +3489,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         (value.error_kind === 'bridge_error' ? 'Windows 无法连接 WSL。先恢复 WSL，再核对任务状态；不要重复派活。' : ''));
       // 收尾护栏只拦开新工作的 codex_run。读不到记录或判定出错时放行并记警告。
       // 与其余预检查询并行，启动前再取结果；只多等最慢的一个查询，判定仍以本次派单时的记录为准。
-      // 新开的 codex_run 记下建立在哪些核验还在跑的任务之上，并限制叠的层数；续接、带 resume 的返工和核验不记，收尾护栏也不拦它们。
-      const sessionList = cfg.closeoutGuard !== false && owner && !continuation && !args.resume && !verificationOf
+      // codex_run（含 resume）记下建立在哪些还没验收的任务之上，并限制叠的层数；续接只继承原任务的上游（见下），核验不记。
+      // 收尾护栏仍只拦不带 resume 的 codex_run。
+      const sessionList = cfg.closeoutGuard !== false && owner && !continuation && !verificationOf
         ? sessionJobs(owner, exec?.signal).catch(error => error) : null;
-      const closeout = sessionList ? closeoutCheck(owner, tool, exec?.signal, { args, exec, guard, jobs: sessionList }) : null;
+      const closeout = sessionList && !args.resume ? closeoutCheck(owner, tool, exec?.signal, { args, exec, guard, jobs: sessionList }) : null;
       let latestOnThread;
       const resumeThread = args.resume;
       const resumeJobs = new Map();
@@ -3588,14 +3595,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const jobs = sessionList && await sessionList;
       exec?.signal?.throwIfAborted();
       if (Array.isArray(jobs)) {
-        const base = speculativeBase(jobs, args.verify_previous);
+        // 带 resume 时，所接线程的返工链不算本单的上游（那是同一条链），改为继承链上记过的上游，层数照算。
+        const rows = jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
+        const head = resumeThread && rows.find(job => job.job_id === latestOnThread?.job_id);
+        const lineage = head ? roundChain(chainRoot(head, rows), rows).ids : new Set();
+        const base = speculativeBase(jobs, { verifyPrevious: args.verify_previous, exclude: lineage,
+          inherited: rows.filter(job => lineage.has(job.job_id)).flatMap(job => job.context?.speculative_on ?? []),
+          inScope: job => typeof job.cwd === 'string' && normPath(job.cwd) === normPath(cwd) });
         if (base.depth > SPECULATIVE_DEPTH) {
           const running = jobs.filter(job => job?.context?.verification_of && job.execution_status === 'running').map(job => job.job_id);
           throw reject(`${tool}: 本单会叠在 ${base.depth} 层还没验收的任务之上（${base.layers.map(l => `${l.job_id} 第 ${l.layer} 层`).join('、')}），` +
-            `超过 ${SPECULATIVE_DEPTH} 层，未启动。上游一条 not_met 要连带重核的下游太多；先等最早的核验结束并记 codex_review` +
-            (running.length ? `：codex_status(${JSON.stringify({ job_id: running[0], ...(running.length > 1 ? { job_ids: running.slice(1) } : {}), wait_seconds: 3600 })})` : '') + '。');
+            `超过 ${SPECULATIVE_DEPTH} 层，未启动。上游一条 not_met 要连带重核的下游太多；先把最早的几单核验完并记 codex_review` +
+            (running.length ? `，在跑的核验用 codex_status(${JSON.stringify({ job_id: running[0], ...(running.length > 1 ? { job_ids: running.slice(1) } : {}), wait_seconds: 3600 })}) 等` : '') + '。');
         }
         if (base.on.length) routing = { ...routing, speculative_on: base.on };
+      } else if (continuation && guard.parent?.context?.routing?.speculative_on?.length) {
+        // 返工轮继承原任务的上游，层数也就跟着原任务算，不能靠返工绕过上限。
+        routing = { ...routing, speculative_on: guard.parent.context.routing.speculative_on };
       }
       // 预检（待答问题、收尾护栏）按原线程做完后才换成新线程：规划端任务原文完整保留，前面附上一轮交接内容。
       if (fresh) {
@@ -4558,16 +4574,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const source = withReport(await conductor.waitJob(args.job_id, 0));
         exec?.signal?.throwIfAborted();
         if (!owns(owner, source.context?.owner)) throw continuationError('codex_continue: 原任务归属未知或不属于当前会话');
-        if (infraFailed(source)) {
+        // 已有后续轮次时复用最新的那一轮。基础设施失败、没干活的轮次跳过（11-30 两次续接都返回了 usage limit 失败的子轮），
+        // 但它下面已有的轮次（例如 parent_job_id 指向它的 Gemini 接替单）照样复用，免得同一轮返工派两次。
+        let successor;
+        for (let id = args.job_id, hops = 0; !successor && hops < 10; hops++) {
+          const children = await conductor.list({ owner, also_owners: aliases.predecessors(owner), parent_job: id, limit: 1 }, exec?.signal);
+          if (!Array.isArray(children.jobs)) throw continuationError(`codex_continue: 无法核对已有续接：${children.error ?? children.status}`);
+          if (!children.jobs.length) break;
+          if (infraFailed(children.jobs[0])) id = children.jobs[0].job_id;
+          else successor = children.jobs[0];
+        }
+        if (!successor && infraFailed(source)) {
           const parent = source.context?.continuation?.parent_job_id;
           throw continuationError(`codex_continue: ${source.job_id} 因 ${source.error_kind} 失败，执行端没跑命令也没改文件，这一轮不算返工，也不用核验。` +
             (parent ? `对上一轮 ${parent} 调 codex_continue 重新续接（插件会跳过这一轮）。` : '没有上一轮可续接，按原任务书重新 codex_run。'));
         }
-        const children = await conductor.list({ owner, also_owners: aliases.predecessors(owner), parent_job: args.job_id, limit: 1 }, exec?.signal);
-        if (!Array.isArray(children.jobs)) throw continuationError(`codex_continue: 无法核对已有续接：${children.error ?? children.status}`);
-        // 基础设施原因失败、没干活的子轮不挡重新续接（11-30 两次续接都返回了 usage limit 失败的子轮）。
-        if (children.jobs.length && !infraFailed(children.jobs[0])) {
-          const child = withReport(await conductor.waitJob(children.jobs[0].job_id, 0));
+        if (successor) {
+          const child = withReport(await conductor.waitJob(successor.job_id, 0));
           const bg = liveBackground(child.job_id, exec);
           return { ...child, reused: true, reused_existing_child: true, submitted: false, ...(bg ? { background_job_id: bg.id } : {}),
             next: `本次 answers/resolution 未应用，继续使用 job ${child.job_id}；要补充新内容请对 ${child.job_id} 调 codex_continue。\n${nextStep(child, undefined, undefined, cfg)}` };
@@ -4593,7 +4616,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const sourceEngine = jobEngine(source);
         let engine = cfg.lockEngine ? runEngine({}, cfg) : args.engine ?? sourceEngine;
         // Codex 额度用完时续接也像新任务一样改派 Gemini：开新会话，任务书带原任务和上一轮报告（下面换引擎的分支）。
-        const quotaSwitch = engine === 'codex' && (cfg.lockEngine || args.engine === undefined) && Date.now() < codexQuota &&
+        // 显式传 engine 时与 codex_run 一致：不改派，由 dispatch 按额度拒绝。
+        const quotaSwitch = engine === 'codex' && args.engine === undefined && Date.now() < codexQuota &&
           geminiTakeover(plan.args, exec);
         if (quotaSwitch) engine = 'gemini';
         plan.args.engine = engine;
@@ -4609,7 +4633,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           ...(cfg.dispatchConsistency ? { required_writes: source.context.routing?.required_writes } : {}),
           acceptance_needs: args.acceptance_needs, expect_blocked: args.expect_blocked,
           ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}) },
-          exec, plan.continuation, plan.task, undefined, undefined, route.routing, { parent: source });
+          exec, plan.continuation, plan.task, undefined, undefined, route.routing, { parent: source, quotaTakeover: quotaSwitch });
         const verify = verifyPrevious && value.job_id ? await startVerifyPrevious(args.verify_previous, exec) : null;
         if (verify) {
           const { line: verifyLine, ...verifyResult } = verify;

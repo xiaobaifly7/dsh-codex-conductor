@@ -317,7 +317,7 @@ test('pipeline depth: a new task sits on every task whose verification is still 
   assert.deepEqual(speculativeBase([job('A'), check('V0', 'A', 'completed')]), { on: [], depth: 0, layers: [] });
   // A 在核验：下一棒 B 建立在 A 上，1 层；本单 verify_previous 的那一单也算。
   assert.deepEqual(speculativeBase([job('A'), check('VA', 'A')]), { on: ['A'], depth: 1, layers: [{ job_id: 'A', layer: 1 }] });
-  assert.deepEqual(speculativeBase([job('A')], 'A').on, ['A']);
+  assert.deepEqual(speculativeBase([job('A')], { verifyPrevious: 'A' }).on, ['A']);
   // A、B（建立在 A 上）都在核验：C 叠在 2 层上，允许；A、B、C 都在核验时 D 是 3 层。
   const two = [job('A'), job('B', ['A']), check('VA', 'A'), check('VB', 'B')];
   assert.equal(speculativeBase(two).depth, 2);

@@ -1037,7 +1037,7 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
                                     getattr(args, "agy_primary_home", None))
     except agy_runner.LeaseError as error:
         return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
-                "gemini_quota_kind": error.kind, "lease_error": True}
+                "gemini_quota_kind": error.kind, "lease_error": True, "lease_unreached": error.unreached}
     # The account that ran is the one a continuation must return to, the primary's home included.
     args.agy_home = home
     account = lease.account.get("id") if isinstance(lease.account, dict) else None
@@ -3078,12 +3078,13 @@ def execute(args, prompt, run_dir):
                 thread_id = None
                 args.agy_home = None
                 continue
-            # Codex read-only runs are ephemeral. Gemini resumes any conversation it started. A lease dsh-agy-link did
-            # not grant ran nothing at all, so a writer retries it too: two host verifications failed on a dropped lease
-            # connect after ~130s with retries left (11-30 899e42, 30e5b8).
+            # Codex read-only runs are ephemeral. Gemini resumes any conversation it started. A lease request
+            # dsh-agy-link never answered ran nothing at all, so a writer retries it too: two host verifications failed on
+            # a dropped lease connect after ~130s with retries left (11-30 899e42, 30e5b8). A slot_timeout already
+            # waited the full 600s in the queue and is not retried.
             can_retry = (not report_only and retryable and attempt - switches <= args.retries and
                          (args.sandbox == "read-only" or thread_id or kind == "router_down" or
-                          (state.get("lease_error") and not commands_seen and not event_changes)))
+                          (state.get("lease_unreached") and not commands_seen and not event_changes)))
             if not can_retry:
                 infra = infra_failure(kind, state)
                 if baseline is not None and infra:

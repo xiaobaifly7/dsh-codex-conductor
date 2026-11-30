@@ -3800,7 +3800,10 @@ class RunnerTests(unittest.TestCase):
                         "gemini_quota_kind": "provider_permanent", "lease_error": True}
             if kind == "lease_transient":
                 return {**state, "failed": True, "error": "dsh-agy-link at http://127.0.0.1:1 did not accept a connection within 10s",
-                        "gemini_quota_kind": "transient", "lease_error": True}
+                        "gemini_quota_kind": "transient", "lease_error": True, "lease_unreached": True}
+            if kind == "slot_timeout":
+                return {**state, "failed": True, "error": "dsh-agy-link leased no agy account (slot_timeout: slot busy)",
+                        "gemini_quota_kind": "transient", "lease_error": True, "lease_unreached": False}
             args.agy_home = next(homes)  # what run_attempt records for the leased account
             state.update(agy_leased=True, thread_id=thread_id or f"conv-{len(calls)}")
             if kind == "ok":
@@ -3851,9 +3854,11 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((result["status"], result["error_kind"], len(calls)), ("failed", "transient", 3))
         self.assertTrue(result["infra_failure"])
         self.assertIn("did not accept a connection", result["error"])
-        # A lease refused for good is not retried.
+        # A lease refused for good is not retried, nor a slot_timeout that already waited out the queue.
         result, calls, _ = self.account_switch_run([("lease_error", False)], "--sandbox", "workspace-write")
         self.assertEqual((result["status"], len(calls)), ("failed", 1))
+        result, calls, _ = self.account_switch_run([("slot_timeout", False), ("ok", False)], "--sandbox", "workspace-write")
+        self.assertEqual((result["status"], result["error_kind"], len(calls)), ("failed", "transient", 1))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_invalid_report_and_soft_denial(self):

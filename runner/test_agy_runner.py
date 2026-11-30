@@ -224,7 +224,7 @@ class LeaseTests(unittest.TestCase):
         with mock.patch.object(agy_runner.http.client, "HTTPConnection", Dropped),                 self.assertRaises(agy_runner.LeaseError) as caught:
             self.lease().acquire(None, None, None)
         self.assertEqual(timeouts, [agy_runner.LINK_CONNECT_TIMEOUT])
-        self.assertEqual(caught.exception.kind, "transient")
+        self.assertEqual((caught.exception.kind, caught.exception.unreached), ("transient", True))
         self.assertRegex(str(caught.exception), r"did not accept a connection within \d+s")
         self.assertNotIn("605", str(caught.exception))
         # An answer that takes too long still names the time actually waited, not only the limit.

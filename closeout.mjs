@@ -440,55 +440,100 @@ export const deferralPath = (ids) => `先对 ${ids.join('、')} 派 codex_verify
 // 流水线最多叠两层未验收：下一棒建立在上一单之上，再下一棒建立在这两单之上。再叠就是在没验收的结果上继续猜，
 // 上游一条 not_met 要连带重核的下游太多（11-30 长链核验约 34% 有 not_met）。不做成配置项。
 export const SPECULATIVE_DEPTH = 2;
-// 派单时同一会话核验还在跑的任务（加上本单 verify_previous 随单核验的那一单），新单记成 speculative_on：它建立在这些任务之上。
-// depth：这些任务各自叠在几层未验收之上（自己算一层），取最深的。
-export function speculativeBase(jobs, verifyPrevious) {
-  const rows = new Map(jobs.filter(job => job && !job.context?.verification_of).map(job => [job.job_id, job]));
-  const pending = new Set(jobs.filter(job => job?.context?.verification_of && job.execution_status === 'running')
-    .map(job => job.context.verification_of));
-  if (verifyPrevious) pending.add(verifyPrevious);
+const CLOSED = ['verified', 'accepted_deviations'];
+
+// 一个任务的整条返工链：沿 parent_job_id 和同一线程里后开的轮次往后找（与 pendingRework 同一口径）。基础设施失败轮留在链里
+// （Gemini 接替单的 parent_job_id 指向它），但不算最后一轮；建立在链上任务之上的下游不算返工。rows 按 started_at 升序。
+export function roundChain(job, rows) {
+  const ids = new Set([job.job_id]);
+  const threads = new Map(job.thread_id ? [[job.thread_id, job.started_at]] : []);
+  let latest = job;
+  for (const other of rows) {
+    if (other.job_id === job.job_id || !(ids.has(other.parent_job_id) || other.started_at > threads.get(other.thread_id)) ||
+        other.context?.speculative_on?.some(id => ids.has(id))) continue;
+    ids.add(other.job_id);
+    if (other.thread_id && !threads.has(other.thread_id)) threads.set(other.thread_id, other.started_at);
+    if (!infraFailed(other)) latest = other;
+  }
+  return { latest, ids };
+}
+// 返工链的第一轮：沿 parent_job_id 或同一线程更早的轮次往回找，遇到自己建立在其上的上游就停。
+export function chainRoot(job, rows) {
+  const byId = new Map(rows.map(row => [row.job_id, row]));
+  for (let hops = 0; job && hops < 50; hops++) {
+    const up = byId.get(job.parent_job_id) ??
+      rows.find(row => job.thread_id && row.thread_id === job.thread_id && row.started_at < job.started_at);
+    if (!up || job.context?.speculative_on?.includes(up.job_id)) break;
+    job = up;
+  }
+  return job;
+}
+const sessionRounds = (jobs) => jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
+
+// 派单时本会话还没验收的任务，新单记成 speculative_on：它建立在这些任务之上。算作还没验收的：
+// ① 核验正在跑的任务（加上本单 verify_previous 随单核验的那一单）；
+// ② inScope（同一目录）里已完成、还没记 verified / accepted_deviations、也没有后续返工轮的写单——先派下一棒、后核验时也要记上。
+// 别的目录的写单和只读单不算，免得把无关任务记成上游。inherited 是返工轮从原任务继承的上游，exclude 是本单自己的返工链。
+// depth：仍未验收的上游各自叠在几层未验收之上（自己算一层），取最深的。
+export function speculativeBase(jobs, { verifyPrevious, inScope = () => true, exclude = new Set(), inherited = [] } = {}) {
+  const rows = sessionRounds(jobs);
+  const byId = new Map(rows.map(job => [job.job_id, job]));
+  const pending = new Set([
+    ...jobs.filter(job => job?.context?.verification_of && job.execution_status === 'running').map(job => job.context.verification_of),
+    ...(verifyPrevious ? [verifyPrevious] : []),
+    ...rows.filter(job => job.execution_status === 'completed' && job.context?.write === true && !CLOSED.includes(job.verification_status) &&
+      inScope(job) && roundChain(job, rows).latest === job).map(job => job.job_id)]);
+  for (const id of exclude) pending.delete(id);
   const layers = new Map();
   const layer = (id) => {
-    if (!layers.has(id)) layers.set(id, 1 + Math.max(0, ...(rows.get(id)?.context?.speculative_on ?? [])
+    if (!layers.has(id)) layers.set(id, 1 + Math.max(0, ...(byId.get(id)?.context?.speculative_on ?? [])
       .filter(up => pending.has(up) && up !== id).map(layer)));
     return layers.get(id);
   };
-  const on = [...pending];
-  return { on, depth: Math.max(0, ...on.map(layer)), layers: on.map(id => ({ job_id: id, layer: layer(id) })) };
+  const on = [...new Set([...inherited, ...pending])].filter(id => !exclude.has(id));
+  const open = on.filter(id => pending.has(id));
+  return { on, depth: Math.max(0, ...open.map(layer)), layers: open.map(id => ({ job_id: id, layer: layer(id) })) };
 }
 
-// 一个任务的最后一轮：沿 parent_job_id 找后续返工轮次；建立在它之上的下游任务和没干活的基础设施失败轮不算。
-function lastRound(job, rows) {
-  const ids = new Set([job.job_id]);
-  let latest = job;
-  for (const other of rows) {
-    if (!ids.has(other.parent_job_id) || infraFailed(other) || other.context?.speculative_on?.some(id => ids.has(id))) continue;
-    ids.add(other.job_id);
-    latest = other;
-  }
-  return latest;
-}
+// 取消、基础设施失败、失败且没有有效报告的下游没有可复核的产出，不再列为待复核。
+const settledWithoutProduct = (job) => job.execution_status === 'cancelled' || infraFailed(job) ||
+  (job.execution_status === 'failed' && job.report_status !== 'valid');
+
 // 流水线下游：派出时上游还没验收（speculative_on），上游后来返工或判 needs_changes，下游可能用了旧产物。上游最后一轮结束之后，
 // 下游（的最后一轮）要重新核验并记 codex_review，或在 codex_review 的 notes 写「upstream:<上游>: 理由」说明返工不影响本单。
 export function staleDownstream(jobs) {
-  const rows = jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
+  const rows = sessionRounds(jobs);
   const byId = new Map(rows.map(job => [job.job_id, job]));
   const stale = [];
   for (const job of rows) {
-    const upstream = (job.context?.speculative_on ?? []).filter(id => {
+    // 返工轮继承了原任务的上游，按原任务（链的第一轮）判一次。
+    if (!job.context?.speculative_on?.length || chainRoot(job, rows) !== job) continue;
+    const mine = roundChain(job, rows).latest;
+    if (settledWithoutProduct(mine)) continue;
+    const upstream = job.context.speculative_on.filter(id => {
       const up = byId.get(id);
-      const last = up && lastRound(up, rows);
+      const last = up && roundChain(up, rows).latest;
       if (!up || (last === up && up.verification_status !== 'needs_changes')) return false;
       const since = last.execution_status === 'running' ? Infinity : last.finished_at ?? Infinity;
-      const mine = lastRound(job, rows);
       const review = mine.verification;
-      if (!['verified', 'accepted_deviations'].includes(mine.verification_status) || !(review?.time > since)) return true;
+      if (!CLOSED.includes(mine.verification_status) || !(review?.time > since)) return true;
       return !(String(review.notes ?? '').includes(`upstream:${id}`) || jobs.some(check => check?.context?.verification_of === mine.job_id &&
         check.execution_status === 'completed' && check.started_at >= since));
     });
     if (upstream.length) stale.push({ job_id: job.job_id, upstream });
   }
   return stale;
+}
+// id 所在返工链（从第一轮起）上建立的下游，每条下游链列一次，状态取它的最后一轮。返回 { root, rows }。
+export function downstreamOf(jobs, id) {
+  const rows = sessionRounds(jobs);
+  const self = rows.find(job => job.job_id === id);
+  if (!self) return { root: id, rows: [] };
+  const root = chainRoot(self, rows);
+  const { ids } = roundChain(root, rows);
+  const listed = rows.filter(job => !ids.has(job.job_id) && job.context?.speculative_on?.some(up => ids.has(up)) && chainRoot(job, rows) === job)
+    .map(job => roundChain(job, rows).latest).filter(job => !settledWithoutProduct(job));
+  return { root: root.job_id, rows: listed };
 }
 // 上游核验判 not_met 或记 needs_changes 时，回执列出建立在它上面的任务。
 export function downstreamAdvice(id, rows) {

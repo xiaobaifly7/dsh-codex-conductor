@@ -6237,6 +6237,17 @@ test('a continuation round that failed on infrastructure without doing anything 
   // 不用核验，也不能直接续接这一轮；回执指向父任务。
   await assert.rejects(h.tools.codex_verify.execute({ job_id: child.job_id }, exec), /因 permanent 失败，执行端没跑命令也没改文件，不必核验。对上一轮 PARENT 调 codex_continue/);
   await assert.rejects(h.tools.codex_continue.execute({ job_id: child.job_id, wait_seconds: 0 }, exec), /这一轮不算返工.*对上一轮 PARENT 调 codex_continue/);
+  // 执行端锁定为 Codex 时与 codex_run 一致：不传 engine 的续接改派 Gemini，显式要 Codex 的按额度拒绝。
+  const locked = harness({ config: { gemini: GEMINI, allowHostAccess: true, defaultHostAccess: true, lockEngine: true, defaultEngine: 'codex',
+    startResult: { job_id: 'LOCKED', status: 'running' },
+    listResult: (argv) => argv.includes('--parent-job') ? { jobs: [child], total: 1 } : { jobs: [], total: 0 } } });
+  Object.assign(locked.finals, { PARENT: parent, [child.job_id]: child });
+  await locked.tools.codex_status.execute({ job_id: child.job_id }, exec);
+  await assert.rejects(locked.tools.codex_continue.execute({ job_id: 'PARENT', engine: 'codex', resolution: 'x', wait_seconds: 0 }, exec), /Codex 额度已用完/);
+  await assert.rejects(locked.tools.codex_run.execute({ ...RUN, cwd, engine: 'codex', host_access: true }, exec), /Codex 额度已用完/);
+  assert.equal((await locked.tools.codex_continue.execute({ job_id: 'PARENT', resolution: 'x', wait_seconds: 0 }, exec)).job_id, 'LOCKED');
+  const lockedStart = locked.requests.find(({ argv }) => argv[0] === 'start').argv;
+  assert.equal(lockedStart[lockedStart.indexOf('--engine') + 1], 'gemini');
   // 对父任务续接：不再返回失败子轮；Codex 额度用完，改派 Gemini 新会话，任务书带原任务和上一轮报告。
   const value = await h.tools.codex_continue.execute({ job_id: 'PARENT', resolution: '上一轮只因额度失败', wait_seconds: 0 }, exec);
   assert.equal(value.job_id, 'NEXT');
@@ -6263,7 +6274,8 @@ test('close-out guard leaves codex_continue and codex_run with resume allowed wh
       ? { ...RUN, write: true, scope: ['src'], resume: parent.thread_id } : { job_id: 'CHILD', wait_seconds: 0 };
     const log = [...answeredParent.slice(0, 2), { type: 'user/message', time: 12_000, data: { source: { kind: 'tool-jobs' } } }];
     assert.equal((await h.tools[tool].execute(args, { agent: agentAt('/work/current', log) })).job_id, 'NEXT', tool);
-    assert.ok(!h.calls.some(argv => argv[0] === 'list' && argv.includes('--started-between')), tool);
+    // 续接不查会话列表；带 resume 的 codex_run 查它只为记流水线上游，不按收尾护栏拦。
+    if (tool === 'codex_continue') assert.ok(!h.calls.some(argv => argv[0] === 'list' && argv.includes('--started-between')), tool);
     // 同一会话开新工作的 codex_run 仍被拒。
     await assert.rejects(h.tools.codex_run.execute(RUN, { agent: agentAt('/work/current', log) }), /未收尾.*FLAG/);
   }
@@ -6404,6 +6416,82 @@ test('pipeline: an upstream that fails verification lists its downstream, and go
   // 或者在返工结束后的复核里写明返工不影响 B：也放行。
   jobs = [...jobs.slice(0, 2), downstream({ verification: { status: 'verified', time: now + 80, notes: 'upstream:A: A 只改了解析，B 只读了目录结构' } })];
   assert.equal((await goal()).isError, undefined);
+});
+
+// PR #145 审查：返工链经过基础设施失败轮、或 resume 返工没带 parent_job_id 时，下游漏掉复核；取消或没干活的下游不再待复核；
+// 对返工轮判 not_met 也要列出原任务的下游。
+test('pipeline: the upstream rework chain runs through infra-failed rounds and same-thread resumes', async () => {
+  const { staleDownstream, downstreamOf } = await import('./closeout.mjs');
+  const up = { job_id: 'A', thread_id: 'TA', started_at: 1, finished_at: 2, execution_status: 'completed', verification_status: 'needs_changes',
+    verification: { status: 'needs_changes', time: 5 }, context: { write: true } };
+  const down = { job_id: 'B', started_at: 3, finished_at: 4, execution_status: 'completed', verification_status: 'verified',
+    verification: { status: 'verified', time: 4.5 }, context: { write: true, speculative_on: ['A'] } };
+  const infra = { job_id: 'C1', parent_job_id: 'A', thread_id: 'TA', started_at: 6, finished_at: 6.5, execution_status: 'failed', infra_failure: true, context: {} };
+  const takeover = { job_id: 'Fb', parent_job_id: 'C1', started_at: 7, finished_at: 9, execution_status: 'completed', verification_status: 'verified',
+    verification: { status: 'verified', time: 10 }, context: { fallback_of: 'C1' } };
+  // B 在 A 返工前就核验通过（核验 VB 在 A 第一轮结束后开始）。
+  const check = { job_id: 'VB', started_at: 3.5, finished_at: 4.2, execution_status: 'completed', context: { verification_of: 'B' } };
+  // Gemini 接替单 Fb 挂在失败轮 C1 下面，做的是 A 的真正返工：B 的旧核验不算数。
+  assert.deepEqual(staleDownstream([up, down, check, infra, takeover]), [{ job_id: 'B', upstream: ['A'] }]);
+  // 同一线程上 resume 的返工没带 parent_job_id，也算 A 的返工。
+  const resumed = { job_id: 'A2', thread_id: 'TA', started_at: 6, finished_at: 8, execution_status: 'completed', verification_status: 'verified',
+    verification: { status: 'verified', time: 9 }, context: {} };
+  assert.deepEqual(staleDownstream([up, down, check, resumed]), [{ job_id: 'B', upstream: ['A'] }]);
+  // 取消、基础设施失败、失败且没有有效报告的下游不再待复核。
+  for (const settled of [{ execution_status: 'cancelled' }, { execution_status: 'failed', infra_failure: true }, { execution_status: 'failed', report_status: 'missing' }]) {
+    assert.deepEqual(staleDownstream([up, { ...down, ...settled }, resumed]), [], JSON.stringify(settled));
+  }
+  // 对返工轮 A2 判 not_met：按整条链找，列出建立在 A 上的 B。
+  assert.deepEqual(downstreamOf([up, down, resumed], 'A2'), { root: 'A', rows: [down] });
+});
+
+test('codex_continue reuses the takeover under an infra-failed round instead of dispatching the same rework twice', async () => {
+  const parent = { ...withReport(workflowSource('implementation')), job_id: 'A', verification_status: 'needs_changes' };
+  const infra = { job_id: 'C1', status: 'failed', execution_status: 'failed', error_kind: 'permanent', infra_failure: true, parent_job_id: 'A',
+    cwd: parent.cwd, context: { owner: 'S1', task: parent.context.task, acceptance: parent.context.acceptance, write: true,
+      continuation: { parent_job_id: 'A', answers: [], resolution: '' } } };
+  const takeover = { ...withReport(workflowSource('implementation')), job_id: 'Fb', status: 'running', execution_status: 'running', parent_job_id: 'C1',
+    context: { ...parent.context, fallback_of: 'C1', continuation: { parent_job_id: 'C1', answers: [], resolution: '' } } };
+  const children = { A: [infra], C1: [takeover] };
+  const h = harness({ config: { startResult: { job_id: 'DUP', status: 'running' },
+    listResult: (argv) => argv.includes('--parent-job') ? { jobs: children[argv[argv.indexOf('--parent-job') + 1]] ?? [], total: 1 } : { jobs: [], total: 0 } } });
+  Object.assign(h.finals, { A: parent, C1: infra, Fb: takeover });
+  const exec = { agent: agentAt(parent.cwd) };
+  for (const job_id of ['C1', 'A']) {
+    const value = await h.tools.codex_continue.execute({ job_id, wait_seconds: 0 }, exec);
+    assert.equal(value.job_id, 'Fb', job_id);
+    assert.equal(value.reused_existing_child, true, job_id);
+  }
+  assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
+  // 失败轮下面没有任何后继时才跳过它：对 A 续接新派一轮，对 C1 续接指回 A。
+  delete children.C1;
+  await assert.rejects(h.tools.codex_continue.execute({ job_id: 'C1', wait_seconds: 0 }, exec), /这一轮不算返工.*对上一轮 A 调 codex_continue/);
+  assert.equal((await h.tools.codex_continue.execute({ job_id: 'A', resolution: '额度恢复', wait_seconds: 0 }, exec)).job_id, 'DUP');
+});
+
+test('pipeline: an unverified finished write in the same directory is an upstream too; reworks inherit their upstreams', async () => {
+  const now = Date.now() / 1000;
+  const write = (job_id, extra = {}) => ({ job_id, cwd: '/work/original', execution_status: 'completed', report_status: 'valid', review_status: 'needs_verification',
+    verification_status: 'unreviewed', started_at: now, finished_at: now + 10, context: { owner: 'S1', write: true }, ...extra });
+  let jobs = [write('A'), write('ELSEWHERE', { cwd: '/work/other' }), write('READ', { context: { owner: 'S1', write: false } }),
+    write('DONE', { verification_status: 'verified' })];
+  const h = harness({ config: { closeoutGuard: true, startResult: { job_id: 'NEXT', status: 'running' },
+    listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : { jobs: [], total: 0 } } });
+  const routing = () => JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing;
+  const exec = { agent: agentAt('/work/original') };
+  // A 报告没标问题、还没派核验，规划端先派 B 读它的产物：B 记在 A 上。别的目录、只读、已验收的不算。
+  await h.tools.codex_run.execute({ ...RUN, write: true, scope: ['b'] }, exec);
+  assert.deepEqual(routing().speculative_on, ['A']);
+  // 三层还没验收的写单叠起来时，第四单被拒。
+  jobs = [write('A'), write('B', { context: { owner: 'S1', write: true, speculative_on: ['A'] } }),
+    write('C', { context: { owner: 'S1', write: true, speculative_on: ['A', 'B'] } })];
+  await assert.rejects(h.tools.codex_run.execute({ ...RUN, write: true, scope: ['d'] }, exec), /叠在 3 层还没验收的任务之上（A 第 1 层、B 第 2 层、C 第 3 层）/);
+  // B 返工成 B2：续接继承 B 的上游，不会因为返工变成 1 层。
+  const b = { ...withReport(workflowSource('implementation')), job_id: 'B', verification_status: 'needs_changes',
+    context: { ...workflowSource('implementation').context, routing: { speculative_on: ['A'] } } };
+  h.finals.B = b;
+  await h.tools.codex_continue.execute({ job_id: 'B', wait_seconds: 0 }, { agent: agentAt(b.cwd) });
+  assert.deepEqual(routing().speculative_on, ['A']);
 });
 
 test('codex_review accepts an open criterion kept under accepted_deviations without accepted, says so, and still needs the user confirmation', async () => {
@@ -6798,7 +6886,8 @@ test('codex_run with resume starts a fresh thread for a large thread, keeps the 
   assert.match(big.payload.prompt, /上一轮交接（任务 PARENT，原线程 THREAD[\s\S]*修复 CSV 解析[\s\S]*1\. CSV 解析测试通过[\s\S]*上一轮改动文件：src\/csv\.js[\s\S]*最新验收结论：needs_changes[\s\S]*解析仍漏空列[\s\S]*## 本轮任务（规划端原文）\n把空列也解析成空字符串并补测试/);
   assert.equal(big.value.continuation_thread.mode, 'fresh');
   assert.match(big.value.next, /已开新线程（原线程 THREAD，上一轮任务 PARENT，原线程上次请求约 250000 输入 token），新任务 J9[\s\S]*对新任务 J9 调 codex_continue，不要再 resume 原线程/);
-  assert.ok(!big.h.calls.some((argv) => argv.includes('--started-between')), 'rework is not checked by the close-out guard');
+  // 收尾护栏不拦返工（会话里还有待验收的 FLAG），会话列表只用来记流水线上游。
+  assert.equal(big.value.job_id, 'J9', 'rework is not checked by the close-out guard');
   // 小线程、读不到大小、fresh:false：照旧 resume；fresh:true 强制开新线程。
   for (const [args, size] of [[{ resume: 'THREAD' }, 50000], [{ resume: 'THREAD' }, null], [{ resume: 'THREAD', fresh: false }, 900000]]) {
     const { start, payload } = await run(args, size);
