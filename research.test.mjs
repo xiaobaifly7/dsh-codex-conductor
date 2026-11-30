@@ -70,6 +70,36 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
     'ETIMEDOUT 时不运行 refresh-x-cookies.py。',
     'OpenCLI daemon 未运行时不调用 OpenCLI，回复改用 x_capture.js。',
   ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
+  // e2e7（12-01 session-68f9a377）被 0.9.223 误拒的整行原文：条件写在同一行的前一句（seq 55 拒 task-54 第 40 行，seq 60 拒 task-59 第 41 行）。
+  // task-54 第 43 行在第 40 行放行后也会被拒（“命中任一种”指同一行前一句的 403/429）。条件按整行看，禁止仍按句找。
+  for (const line of [
+    '1) 网络或代理错误：errors_by_source.x 或 stderr 的 [Bird] 行是 fetch failed、ECONNRESET、ETIMEDOUT、ENOTFOUND、socket hang up 这类不带 HTTP 状态码的连接错误（source_status.x 常为 unreachable）。这不是 Cookie 问题，不运行 refresh-x-cookies.py。先看 run.ps1 在 stderr 写的 [run.ps1] proxy: env / wininet / none。是 env 或 wininet 就只重跑 X 一次，不刷新；是 none 就不重跑 bird，报告里写明 bird 未带代理。',
+    '4) 停止情形只有三种：403/429（含 source_status.x 为 rate-limited，或 errors_by_source、命令输出里出现 403/429）、登录或验证页（含 bird 报 likely Twitter anti-bot interstitial）、账号锁定。命中任一种，整个 X 平台停止：不刷新 Cookie、不换工具绕过、不重试，保留已取数据并写明停止原因。',
+    '第 1 级，网络或代理错误。特征是 errors_by_source.x 或 stderr 的 [Bird] 行出现 fetch failed、ECONNRESET、ETIMEDOUT、ENOTFOUND、socket hang up 这类不带 HTTP 状态码的连接错误，source_status.x 常为 unreachable。先看 run.ps1 在 stderr 写的 [run.ps1] proxy: env / wininet / none。为 env 或 wininet 时只重跑 X 一次，不刷新 Cookie；为 none 时按第 3 级用 OpenCLI twitter search 补检索（OpenCLI 走浏览器自身代理），报告里写明 bird 未带代理。',
+  ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
+  // 现网说明“bird 失败”整行把网络错误（不运行 refresh-x-cookies.py）和 401 两类写在同一行：别的句子里的 401 不连累这一句。
+  const docLines = JSON.parse(readFileSync(new URL('./fixtures/x-flow-doc-lines.json', import.meta.url), 'utf8'));
+  for (const key of ['live_20261201', 'round12']) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + docLines[key]), undefined, key);
+  // 单独成行的禁止没有条件可借，照拦；条件不跨行、不跨列表项借用；同一行的网络条件只豁免不刷新 Cookie，不豁免不换 OpenCLI；
+  // 同一行写了可恢复失败（401、bird 失败）时，同行的停止条件也不豁免。
+  for (const text of ['不刷新 Cookie，不换 OpenCLI。', '这不是 Cookie 问题，不运行 refresh-x-cookies.py。',
+    '为 env 或 wininet 时只重跑 X 一次，不刷新 Cookie。', 'fetch failed 时先看 [run.ps1] proxy:。\n不刷新 Cookie。',
+    '4) 遇 403 时整个 X 停止。\n5) 不刷新 Cookie，不换 OpenCLI。', 'fetch failed 时先查代理。不换 OpenCLI。',
+    'bird 报 401 或 403 时整个 X 停止。不刷新 Cookie。', '遇 403 停止。X 失败也不兜底。',
+    // PR #149 核对：ok、正常、成功这类只修饰本句的限定不按行借用。
+    'X：bird 采集成功即可。不要刷新 Cookie，不要换 OpenCLI。', 'X 返回 ok 就写报告。不刷新 Cookie，不换 OpenCLI。',
+    '先看结果是否正常。不运行 refresh-x-cookies。',
+    // 0.9.224 审查：同一行别的句子（别的平台、在后面、讲别的事）里的条件不豁免本句的无条件禁止。
+    '遇到真实拦截（HTTP 403、429、拦截页）立即停止该平台。X 只走 bird，不刷新 Cookie，不换 OpenCLI。',
+    '不刷新 Cookie，不换 OpenCLI。YouTube 遇到 429 就停止。', 'Reddit 遇到登录页就停。X 不刷新 Cookie，不换 OpenCLI。',
+    'YouTube 撞 429 就停。X 不运行 refresh-x-cookies.py。', '时间窗口锁定为 30 天。X 不刷新 Cookie，不换 OpenCLI。',
+    // 0.9.224 第二轮审查：句中的“就、这、此外、采集时”不算承接前一句。
+    'YouTube 撞 429 就停。X 就只用 bird，不刷新 Cookie。', 'Reddit 遇到登录页就停。此外 X 不刷新 Cookie，不换 OpenCLI。',
+    '遇到 403/429 立即停止该平台。X 采集时不刷新 Cookie，不换 OpenCLI。',
+    'YouTube 撞 429 就停。X 这边只用 bird，不刷新 Cookie，不换 OpenCLI。',
+    'YouTube 撞 429 就停。X 不运行 refresh-x-cookies.py，这是硬性约束。']) {
+    assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + text), text);
+  }
   // 现网 research-routing SKILL.md「X 采集流程」与 LOCAL-USAGE.md 里所有带“不刷新/不换工具/不转 OpenCLI”的句子（2026-11-30 原文）。
   for (const line of X_FLOW_DOC_SENTENCES) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
   // 带停止条件、只刷新一次的限制、禁写和凭据保护都是合规写法（PR #147 审查与 pr147-probe.mjs）。
@@ -119,9 +149,22 @@ test('research final answers need the three headings at line start and the raw s
   const status = { x: { state: 'unreachable' }, youtube: { state: 'partial' }, hackernews: { state: 'ok' }, grounding: { state: 'ok' } };
   assert.deepEqual(missingSourceStates(e2e5, status), ['x=unreachable', 'youtube=partial', 'hackernews=ok', 'grounding=ok']);
   assert.deepEqual(missingSourceStates('x：unreachable；youtube：partial（429）；hackernews、网页：ok', status), []);
-  assert.deepEqual(missingSourceStates('lookup ok', { x: { state: 'ok' } }), []);
-  assert.deepEqual(missingSourceStates('tokens', { x: { state: 'ok' } }), ['x=ok']);
+  assert.deepEqual(missingSourceStates('x lookup ok', { x: { state: 'ok' } }), []);
+  assert.deepEqual(missingSourceStates('x tokens', { x: { state: 'ok' } }), ['x=ok']);
   assert.deepEqual(missingSourceStates('', undefined), []);
+  // 状态值要和来源名写在同一行、相距 40 字以内（e2e7 第 5 条）：三个标题加“一切 ok，部分 partial”不算照抄。
+  const answers = JSON.parse(readFileSync(new URL('./fixtures/research-final-answers.json', import.meta.url), 'utf8'));
+  assert.deepEqual(missingSourceStates(answers.e2e7_seq167, answers.source_status), []);
+  assert.deepEqual(missingSourceStates(answers.e2e6_summary_lines, answers.source_status), []);
+  const vague = '## 来源原话\n…\n## 已核实事实\n一切 ok，部分 partial。\n## 个人看法\n…';
+  assert.deepEqual(missingResearchHeadings(vague), []);
+  assert.deepEqual(missingSourceStates(vague, answers.source_status), ['grounding=ok', 'hackernews=ok', 'x=ok', 'youtube=partial']);
+  assert.deepEqual(missingSourceStates('x\n: ok', { x: { state: 'ok' } }), ['x=ok'], 'different lines');
+  assert.deepEqual(missingSourceStates(`x ${'。'.repeat(41)} ok`, { x: { state: 'ok' } }), ['x=ok'], 'over 40 chars apart');
+  assert.deepEqual(missingSourceStates(`ok ${'。'.repeat(38)} X`, { x: { state: 'ok' } }), []);
+  assert.deepEqual(missingSourceStates('xbox ok', { x: { state: 'ok' } }), ['x=ok'], 'x inside a word');
+  assert.deepEqual(missingSourceStates('推特：unreachable；YouTube partial；HN ok；Hacker News 也是 ok；网页搜索 ok；Reddit：partial',
+    { x: { state: 'unreachable' }, youtube: { state: 'partial' }, hackernews: { state: 'ok' }, grounding: { state: 'ok' }, reddit: { state: 'partial' } }), []);
   assert.equal(engineOutputPath(E2E5_ENGINE_HEAD), 'D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-20261130/engine.json');
   assert.equal(engineOutputPath('run.ps1 --output data/e.json', 'D:/ops/'), 'D:/ops/data/e.json');
   assert.equal(engineOutputPath('run.ps1 --output ~/e.json', 'D:/ops'), '~/e.json');
@@ -145,4 +188,36 @@ test('readSourceStatus reads only bounded local-drive files and skips everything
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('built-in web_fetch to walled sites is refused before any request, other hosts pass', () => {
+  const { blockedFetchRefusal, RESEARCH_TASK_RULES } = researchMod;
+  assert.deepEqual(RESEARCH_TASK_RULES.blockedFetchTools, ['web_fetch']);
+  // Trocador 会话 session-648a9598 第 47 轮 seq 3680、3681、3709、3715 原样参数（日志里 arguments 是 JSON 字符串），四次都卡约 10 秒后 fetch failed。
+  for (const args of [
+    '{"url":"https://www.reddit.com/r/Monero/comments/yja2t5/trocadorapp_launches_affiliate_system_with_api/.json"}',
+    '{"url":"https://old.reddit.com/r/Monero/comments/yja2t5/trocadorapp_launches_affiliate_system_with_api/"}',
+    '{"url":"https://www.reddit.com/r/Monero/comments/yja2t5/"}',
+    '{"url":"https://r.jina.ai/https://www.reddit.com/r/Monero/comments/yja2t5/"}',
+  ]) assert.match(blockedFetchRefusal('web_fetch', args), /不走代理.*research-routing.*派 Reddit 单.*last30days 引擎单/, args);
+  for (const url of ['https://redd.it/yja2t5', 'https://www.x.com/monero', 'https://x.com/i/status/1', 'https://mobile.twitter.com/a',
+    'https://m.youtube.com/watch?v=1', 'https://youtu.be/abc', 'https://YouTube.com/@x', 'https://r.jina.ai/x.com/monero',
+    'https://r.jina.ai/http://old.reddit.com/r/Monero']) {
+    assert.ok(blockedFetchRefusal('web_fetch', { url }), url);
+  }
+  // 经 tool_call 包一层的同样拦；直接执行模式的提示改为自己按技能做。
+  assert.ok(blockedFetchRefusal('tool_call', { name: 'web_fetch', arguments: { url: 'https://www.reddit.com/r/Monero/' } }));
+  const direct = blockedFetchRefusal('web_fetch', { url: 'https://www.reddit.com/r/Monero/' }, true);
+  assert.match(direct, /playwright-mychrome.*reddit_capture.*PowerShell 跑 last30days 的 run\.ps1/);
+  assert.doesNotMatch(direct, /派单/);
+  // seq 3708 的 trocador.app 当时直连 200，照常放行；相似域名、非抓取工具、解析不了的参数和 URL 都放行。
+  for (const url of ['https://trocador.app/en/docs/', 'https://github.com/monero-project/monero', 'https://notreddit.com/r/a',
+    'https://x.company.com/a', 'https://r.jina.ai/https://trocador.app/en/docs/', 'not a url', 'https://r.jina.ai/']) {
+    assert.equal(blockedFetchRefusal('web_fetch', { url }), undefined, url);
+  }
+  assert.equal(blockedFetchRefusal('web_search', { url: 'https://www.reddit.com/' }), undefined);
+  assert.ok(blockedFetchRefusal('web_fetch', { url: 'https://reddit.com./r/a' }), 'trailing-dot host');
+  assert.equal(blockedFetchRefusal('web_fetch', '{bad json'), undefined);
+  assert.equal(blockedFetchRefusal('web_fetch', {}), undefined);
+  assert.equal(blockedFetchRefusal('tool_call', { name: 'web_fetch' }), undefined);
 });

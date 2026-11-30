@@ -42,7 +42,7 @@ const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, wo
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
-  readSourceStatus, missingSourceStates } =
+  readSourceStatus, missingSourceStates, blockedFetchRefusal } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
@@ -5786,6 +5786,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const message = `${exec.name}: 这是交接前的摘要回合，不调用任何工具。请直接用文字写交接摘要，写完结束本回合。`;
       return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
     }
+    // 内置抓取直连被墙站点必定失败（Trocador 会话第 47 轮）：不发请求，指回 research-routing。放在 directMode 判断之前，两种模式都拦。
+    const fetchBlocked = blockedFetchRefusal(exec.name, exec.arguments, directMode(exec.agent?.id));
+    if (fetchBlocked) return { isError: true, error: { message: fetchBlocked }, content: [{ type: 'text', text: `Error: ${fetchBlocked}` }] };
     // 调研采集单都结束后，规划端常常一句话交文件就提问，回合停在提问上，回合结束检查轮不到（e2e6 seq 242–249）：提问前先查最终答复。
     if (exec.name === 'ask_user_question' && researchPending.has(exec.agent?.id)) {
       const message = researchQuestionRefusal(exec.agent);
