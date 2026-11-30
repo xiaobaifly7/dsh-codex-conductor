@@ -15,8 +15,11 @@ export const RESEARCH_TASK_RULES = {
   xContext: /(?<![A-Za-z])x(?![A-Za-z])|bird|twitter|推特|opencli|cookie/i,
   // 分句禁止的是写操作或把凭据贴出来，不是恢复步骤。
   xNotRecovery: /发帖|点赞|评论|关注|投票|转发|写操作|\bpost\b|\blike\b|\brepost\b|\bfollow\b|\bvote\b|贴进|贴到|写进报告|cookie\s*值|凭据/i,
-  // 句子带这些停止条件时，禁止是合规的停止规则或“只刷新一次”的限制。
-  xStopCondition: /403|429|rate[- ]?limit|限流|频率限制|登录(?:页|跳转|墙|或验证|\/验证)|(?:强制|要求|需要)登录|验证(?:页|码)|人机验证|需要[^。，,；;]{0,4}验证|captcha|(?<!没有|未|无|不|非)(?:被|遇到?|出现|触发)拦截|拦截页|interstitial|anti-?bot|锁号|锁定|封号|封禁|suspend|locked|no-results|无结果|没有结果|(?:刷新|重跑|重试)[^。，,；;]{0,6}(?:后|一次)[^。，,；;]{0,4}(?:仍|还|依然)|只(?:刷新|重跑|重试)一次|仅(?:刷新|重跑|重试)一次|(?:刷新|重跑|重试)只做一次|(?:是|为|返回)\s*ok\b|正常|成功/i,
+  // 拦截类停止条件：禁止所在的那一行写了这些，禁止是合规的停止规则。
+  xStopCondition: /403|429|rate[- ]?limit|限流|频率限制|登录(?:页|跳转|墙|或验证|\/验证)|(?:强制|要求|需要)登录|验证(?:页|码)|人机验证|需要[^。，,；;]{0,4}验证|captcha|(?<!没有|未|无|不|非)(?:被|遇到?|出现|触发)拦截|拦截页|interstitial|anti-?bot|锁号|锁定|封号|封禁|suspend|locked|no-results|无结果|没有结果/i,
+  // 只修饰本句的限定（ok、正常、成功、只刷新或重试一次、刷新后仍失败）只在禁止所在的句子里算：同一行别的句子写“采集成功即可”
+  // 不能豁免这一句的无条件禁止（PR #149 核对）。
+  xStopQualifier: /(?:刷新|重跑|重试)[^。，,；;]{0,6}(?:后|一次)[^。，,；;]{0,4}(?:仍|还|依然)|只(?:刷新|重跑|重试)一次|仅(?:刷新|重跑|重试)一次|(?:刷新|重跑|重试)只做一次|(?:是|为|返回)\s*ok\b|正常|成功/i,
   // 网络或代理错误先查代理、不刷新 Cookie（X 采集流程第 2 条，LOCAL-USAGE 第 76 行），所以这类条件下“不刷新 Cookie”合规（e2e6 seq 49/50）；
   // 不换 OpenCLI、不兜底不在此列：代理为 none 或重跑仍失败时要用 OpenCLI search 兜底。泛指的报错、失败、超时（含“总超时 40 分钟”这类时间预算）
   // 和单独出现的“代理”都不算网络条件（PR #148 审查）。
@@ -39,11 +42,11 @@ export const researchTask = (task) => researchEngineTask(task) || researchSocial
 
 export function xFlowRefusal(task) {
   if (!researchEngineTask(task)) return;
-  const { xRefreshBanned, xOpenCliBanned, xFallbackBanned, xContext, xNotRecovery, xStopCondition, xNetworkCondition, xOpenCliUnavailable,
+  const { xRefreshBanned, xOpenCliBanned, xFallbackBanned, xContext, xNotRecovery, xStopCondition, xStopQualifier, xNetworkCondition, xOpenCliUnavailable,
     xRecoverable } = RESEARCH_TASK_RULES;
   // 反引号不影响判断；跟在“写、说、例如”这类引述词后面的中文引号是在引用别人的话（如说明里“不得写‘不换 OpenCLI’这类话”），
   // 不算本句的禁止；用引号强调的禁止照常判断。
-  // 禁止按句找，停止、网络、OpenCLI 不可用这些条件在禁止所在的整行里找：任务书常把条件写在同一行的前一句
+  // 禁止按句找，拦截类停止条件、网络、OpenCLI 不可用在禁止所在的整行里找（本句限定 xStopQualifier 仍只看本句）：任务书常把条件写在同一行的前一句
   // （e2e7 seq 55/60 的“这不是 Cookie 问题，不运行 refresh-x-cookies.py”）。不扩到整段：编号列表各项常连成一段，别项的 403 不该豁免这一项。
   // 可恢复失败（401、bird 失败……）按句算：禁止所在的句子写了它就不豁免（e2e5 seq 43）；别的句子写了它，那句不提供条件，
   // 但不连累整行，现网说明“bird 失败”一行把网络错误和 401 两类写在同一行。
@@ -58,8 +61,9 @@ export function xFlowRefusal(task) {
     sentence = sentences.find(s => {
       const clauses = s.split(/[，,；;：:]/).filter(c => !xNotRecovery.test(c));
       const exempt = !xRecoverable.test(s);
-      return (clauses.some(c => xRefreshBanned.test(c)) && !(exempt && (stop || network))) ||
-        (clauses.some(c => xOpenCliBanned.test(c) || (xFallbackBanned.test(c) && xContext.test(s))) && !(exempt && (stop || unavailable)));
+      const stopHere = stop || xStopQualifier.test(s);
+      return (clauses.some(c => xRefreshBanned.test(c)) && !(exempt && (stopHere || network))) ||
+        (clauses.some(c => xOpenCliBanned.test(c) || (xFallbackBanned.test(c) && xContext.test(s))) && !(exempt && (stopHere || unavailable)));
     });
     if (sentence !== undefined) break;
   }

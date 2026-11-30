@@ -85,7 +85,10 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
   for (const text of ['不刷新 Cookie，不换 OpenCLI。', '这不是 Cookie 问题，不运行 refresh-x-cookies.py。',
     '为 env 或 wininet 时只重跑 X 一次，不刷新 Cookie。', 'fetch failed 时先看 [run.ps1] proxy:。\n不刷新 Cookie。',
     '4) 遇 403 时整个 X 停止。\n5) 不刷新 Cookie，不换 OpenCLI。', 'fetch failed 时先查代理。不换 OpenCLI。',
-    'bird 报 401 或 403 时整个 X 停止。不刷新 Cookie。', '遇 403 停止。X 失败也不兜底。']) {
+    'bird 报 401 或 403 时整个 X 停止。不刷新 Cookie。', '遇 403 停止。X 失败也不兜底。',
+    // PR #149 核对：ok、正常、成功这类只修饰本句的限定不按行借用。
+    'X：bird 采集成功即可。不要刷新 Cookie，不要换 OpenCLI。', 'X 返回 ok 就写报告。不刷新 Cookie，不换 OpenCLI。',
+    '先看结果是否正常。不运行 refresh-x-cookies。']) {
     assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + text), text);
   }
   // 现网 research-routing SKILL.md「X 采集流程」与 LOCAL-USAGE.md 里所有带“不刷新/不换工具/不转 OpenCLI”的句子（2026-11-30 原文）。
