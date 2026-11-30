@@ -242,7 +242,7 @@ class LeaseUnavailable(Exception):
 
 class LeaseError(Exception):
     """The lease API answered without an account. kind is the attempt's quota kind (transient or provider_permanent).
-    unreached: dsh-agy-link never answered (no connection, or no answer in time), as opposed to a refusal or slot_timeout."""
+    unreached: dsh-agy-link never accepted the connection in time, as opposed to a refusal, a slot_timeout or no answer."""
 
     def __init__(self, message, kind="provider_permanent", unreached=False):
         super().__init__(message)
@@ -280,7 +280,9 @@ def _link_post(pool_dir, route, body, timeout):
         if isinstance(error, TimeoutError):
             raise LeaseError(f"dsh-agy-link /lease/{route} did not answer after {elapsed:.0f}s (limit {timeout:g}s)"
                              if connected else f"dsh-agy-link at {url} did not accept a connection within {elapsed:.0f}s",
-                             "transient", unreached=True) from None
+                             # Only a connection never made is retried: once connected, dsh-agy-link may be holding the
+                             # lease in its slot queue, and retrying that would stack up to retries x 600s of waiting.
+                             "transient", unreached=not connected) from None
         raise LeaseUnavailable(f"dsh-agy-link at {url} is not reachable ({error})") from None
     finally:
         connection.close()

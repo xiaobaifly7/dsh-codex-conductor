@@ -3801,6 +3801,9 @@ class RunnerTests(unittest.TestCase):
             if kind == "lease_transient":
                 return {**state, "failed": True, "error": "dsh-agy-link at http://127.0.0.1:1 did not accept a connection within 10s",
                         "gemini_quota_kind": "transient", "lease_error": True, "lease_unreached": True}
+            if kind == "dropped_mid_command":  # a command started, then the stream broke before it completed
+                return {**state, "agy_leased": True, "thread_id": f"conv-{len(calls)}", "failed": True,
+                        "error": "stream disconnected", "gemini_quota_kind": "transient", "commands_started": 1}
             if kind == "slot_timeout":
                 return {**state, "failed": True, "error": "dsh-agy-link leased no agy account (slot_timeout: slot busy)",
                         "gemini_quota_kind": "transient", "lease_error": True, "lease_unreached": False}
@@ -3859,6 +3862,12 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((result["status"], len(calls)), ("failed", 1))
         result, calls, _ = self.account_switch_run([("slot_timeout", False), ("ok", False)], "--sandbox", "workspace-write")
         self.assertEqual((result["status"], result["error_kind"], len(calls)), ("failed", "transient", 1))
+
+    def test_a_command_that_started_before_the_stream_broke_is_not_an_infra_failure(self):
+        # Only item.completed was counted: a started command cut off mid-stream looked like "ran nothing".
+        result, _, _ = self.account_switch_run([("dropped_mid_command", True)], "--sandbox", "workspace-write", "--retries", "0")
+        self.assertEqual((result["status"], result["error_kind"]), ("failed", "transient"))
+        self.assertNotIn("infra_failure", result)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_invalid_report_and_soft_denial(self):
@@ -8000,6 +8009,14 @@ class RunnerTests(unittest.TestCase):
         jobs = {j["job_id"]: j for j in self.control("list")["jobs"]}
         self.assertEqual(jobs["running"]["last_activity"], "message: plan")
         self.assertNotIn("last_activity", jobs["finished"])
+
+    def test_list_shows_the_changed_files_the_plugin_matches_pipeline_dependencies_on(self):
+        changes = [{"path": f"out/{i}.md", "change": "added"} for i in range(60)]
+        self.stored_job("wrote", {"status": "completed", "files_changed": changes})
+        self.stored_job("idle", {"status": "completed", "files_changed": []})
+        jobs = {j["job_id"]: j for j in self.control("list")["jobs"]}
+        self.assertEqual(jobs["wrote"]["product_paths"], [f"out/{i}.md" for i in range(50)])
+        self.assertNotIn("product_paths", jobs["idle"])
 
     def test_summary_totals_usage_over_every_group_once(self):
         usage = lambda **tokens: {"status": "completed", "usage": tokens}

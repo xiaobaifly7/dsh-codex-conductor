@@ -232,7 +232,8 @@ class LeaseTests(unittest.TestCase):
         with mock.patch.object(agy_runner, "LINK_TIMEOUT", 0.2), mock.patch.object(link, "answer",
                 side_effect=lambda *a: (time.sleep(0.6), (200, {"ok": True}))[1]),                 self.assertRaises(agy_runner.LeaseError) as caught:
             self.lease().acquire(None, None, None, wait_ms=0)
-        self.assertEqual(caught.exception.kind, "transient")
+        # Connected but no answer: dsh-agy-link may hold it in the slot queue, so a writer does not retry it.
+        self.assertEqual((caught.exception.kind, caught.exception.unreached), ("transient", False))
         self.assertRegex(str(caught.exception), r"did not answer after 0s \(limit 0\.2s\)")
 
     def test_lease_calls_send_the_endpoint_token_as_a_bearer_token_and_a_401_fails_the_run(self):

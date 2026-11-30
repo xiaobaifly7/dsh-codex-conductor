@@ -985,7 +985,7 @@ ACCOUNT_SWITCH_NOTE = ("上一个 agy 账号在任务中途额度用完，本轮
 
 def attempt_state(thread_id):
     return {"thread_id": thread_id, "completed": False, "failed": False, "error": None, "usage": None,
-            "last_text": None, "commands": 0, "forced_exit": False, "end_reason": None,
+            "last_text": None, "commands": 0, "commands_started": 0, "forced_exit": False, "end_reason": None,
             "file_changes": [], "prompt_delivered": False, "resumed": thread_id is not None}
 
 
@@ -1257,6 +1257,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     state["prompt_delivered"] = True
                 if item.get("type") == "command_execution":
                     if kind == "item.started":
+                        state["commands_started"] += 1
                         if item.get("status") == "in_progress":
                             active_commands.add(item.get("id"))
                         if repeat_guard and repeat_guard.enabled:
@@ -3023,7 +3024,8 @@ def execute(args, prompt, run_dir):
                     followup_thread = thread_id
                 thread_id = state["thread_id"]
                 event_changes += state["file_changes"]
-                commands_seen += state.get("commands") or 0
+                # A command that started counts even if the stream broke before it completed: it may have changed things.
+                commands_seen += max(state.get("commands_started") or 0, state.get("commands") or 0)
                 if state.get("repeat_block") and not report_only and followup_thread:
                     block = state["repeat_block"]
                     failures = block["prior_failures"]
@@ -4263,6 +4265,10 @@ def list_jobs(args):
                          **({"speculative_on": (j["context"].get("routing") or {})["speculative_on"]}
                             if (j["context"].get("routing") or {}).get("speculative_on") else {})}
              if j.get("context") else None,
+             # Changed files, so the plugin can tell which unverified jobs a new task builds on.
+             # shortcut: first 50 paths only; a dependency on a later file needs builds_on or a scope overlap.
+             **({"product_paths": [c["path"] if isinstance(c, dict) else c for c in j["files_changed"][:50]]}
+                if j.get("files_changed") else {}),
              **({"final_message_repaired": j["final_message_repaired"]} if j.get("final_message_repaired") else {}),
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
              **{k: j[k] for k in ("conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",

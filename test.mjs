@@ -1584,7 +1584,7 @@ test('codex_run accepts minimal calls and every declared parameter with host acc
       for (const access of allowHostAccess ? [{ host_access: false }, { host_access: true }] : [{}]) {
         const args = { ...RUN, engine: 'codex', write, ...access, must_verify: [1], scope: ['src'], writable_roots: write ? ['/work/extra'] : [],
           cwd: '/work/original', resume: 'THREAD', fresh: false, verify_previous: 'PREV', use_user_config: true, model: 'chosen',
-          effort: 'low', effort_reason: 'prior_rework', rerun_after_change: '用户已修好虚拟机', wait_seconds: 1,
+          effort: 'low', effort_reason: 'prior_rework', rerun_after_change: '用户已修好虚拟机', wait_seconds: 1, builds_on: ['PREV'],
           acceptance_needs: [{ index: 1, steps: ['Invoke-Pytest'] }], expect_blocked: [], required_writes: [] };
         assert.deepEqual(Object.keys(args).sort(), Object.keys(h.tools.codex_run.parameters.properties).sort());
         const ran = await h.tools.codex_run.execute(args, exec);
@@ -6248,6 +6248,15 @@ test('a continuation round that failed on infrastructure without doing anything 
   assert.equal((await locked.tools.codex_continue.execute({ job_id: 'PARENT', resolution: 'x', wait_seconds: 0 }, exec)).job_id, 'LOCKED');
   const lockedStart = locked.requests.find(({ argv }) => argv[0] === 'start').argv;
   assert.equal(lockedStart[lockedStart.indexOf('--engine') + 1], 'gemini');
+  // 拒绝回执让改传 engine: "gemini"：照做就与自动改派走同一条路放行，不再来回被拒。
+  for (const send of [() => locked.tools.codex_run.execute({ ...RUN, cwd, engine: 'gemini', host_access: true }, exec),
+    () => locked.tools.codex_continue.execute({ job_id: 'PARENT', engine: 'gemini', resolution: 'x', wait_seconds: 0 }, exec)]) {
+    const sent = await send();
+    assert.equal(sent.job_id, 'LOCKED');
+    assert.doesNotMatch(sent.next ?? '', /没有按 engine=gemini 执行/);
+    const argv = locked.requests.filter(({ argv }) => argv[0] === 'start').at(-1).argv;
+    assert.equal(argv[argv.indexOf('--engine') + 1], 'gemini');
+  }
   // 对父任务续接：不再返回失败子轮；Codex 额度用完，改派 Gemini 新会话，任务书带原任务和上一轮报告。
   const value = await h.tools.codex_continue.execute({ job_id: 'PARENT', resolution: '上一轮只因额度失败', wait_seconds: 0 }, exec);
   assert.equal(value.job_id, 'NEXT');
@@ -6274,8 +6283,7 @@ test('close-out guard leaves codex_continue and codex_run with resume allowed wh
       ? { ...RUN, write: true, scope: ['src'], resume: parent.thread_id } : { job_id: 'CHILD', wait_seconds: 0 };
     const log = [...answeredParent.slice(0, 2), { type: 'user/message', time: 12_000, data: { source: { kind: 'tool-jobs' } } }];
     assert.equal((await h.tools[tool].execute(args, { agent: agentAt('/work/current', log) })).job_id, 'NEXT', tool);
-    // 续接不查会话列表；带 resume 的 codex_run 查它只为记流水线上游，不按收尾护栏拦。
-    if (tool === 'codex_continue') assert.ok(!h.calls.some(argv => argv[0] === 'list' && argv.includes('--started-between')), tool);
+    // 续接和带 resume 的 codex_run 查会话列表只为记流水线上游，不按收尾护栏拦（会话里还有待验收的 FLAG）。
     // 同一会话开新工作的 codex_run 仍被拒。
     await assert.rejects(h.tools.codex_run.execute(RUN, { agent: agentAt('/work/current', log) }), /未收尾.*FLAG/);
   }
@@ -6358,22 +6366,23 @@ test('pipeline: the next baton goes out while earlier ones are verified, is reco
     Object.assign(h.finals, { A: source('A', 'a'), B: source('B', 'b'), C: source('C', 'c') });
     return h;
   };
-  const run = (h, scope) => h.tools.codex_run.execute({ ...RUN, write: true, scope: [scope] }, { agent: agentAt('/work/original') });
+  const run = (h, scope, builds_on) => h.tools.codex_run.execute({ ...RUN, write: true, scope: [scope], ...(builds_on ? { builds_on } : {}) },
+    { agent: agentAt('/work/original') });
   const routing = (h) => JSON.parse(h.requests.find(({ argv }) => argv[0] === 'start').stdin).context.routing;
-  // A 在核验：下一棒 B 派出，记下建立在 A 之上。
+  // A 在核验：下一棒 B 用 A 的结果，派出并记下建立在 A 之上。
   const first = harnessFor([done('A'), check('VA', 'A')]);
-  assert.deepEqual((await run(first, 'b')).closeout_deferred, { job_id: 'A', via: 'running' });
+  assert.deepEqual((await run(first, 'b', ['A'])).closeout_deferred, { job_id: 'A', via: 'running' });
   assert.deepEqual(routing(first).speculative_on, ['A']);
   // B 跑完时 A 的核验还没结束，B 的核验也在跑：两单都待验收，C 照样放行，叠在 2 层上。
   const second = harnessFor([done('A'), check('VA', 'A'), done('B', { context: { speculative_on: ['A'] } }), check('VB', 'B')]);
-  const value = await run(second, 'c');
+  const value = await run(second, 'c', ['B']);
   assert.deepEqual(value.closeout_deferred, { job_id: 'A', via: 'running', job_ids: ['A', 'B'] });
   assert.match(value.next, /任务 A、B 还没有验收，因为它们的核验都在跑或随本单派出，这一单先放行/);
-  assert.deepEqual(routing(second).speculative_on, ['A', 'B']);
+  assert.deepEqual(routing(second).speculative_on, ['B']);
   // C 也跑完在核验：D 会叠在 3 层上，拒绝并说明原因和怎么等。
   const third = harnessFor([done('A'), check('VA', 'A'), done('B', { context: { speculative_on: ['A'] } }), check('VB', 'B'),
     done('C', { context: { speculative_on: ['A', 'B'] } }), check('VC', 'C')]);
-  await assert.rejects(run(third, 'd'), /本单会叠在 3 层还没验收的任务之上（A 第 1 层、B 第 2 层、C 第 3 层），超过 2 层，未启动。.*codex_status\(\{"job_id":"VA","job_ids":\["VB","VC"\],"wait_seconds":3600\}\)/);
+  await assert.rejects(run(third, 'd', ['C']), /本单会叠在 3 层还没验收的任务之上（C 第 3 层），超过 2 层，未启动。.*codex_status\(\{"job_id":"VA","job_ids":\["VB","VC"\],"wait_seconds":3600\}\)/);
   assert.equal(third.calls.some(argv => argv[0] === 'start'), false);
   // 写入范围与核验中的任务重叠的下一棒照样拦下（要改上一单的产物，等核验结束）。
   await assert.rejects(run(harnessFor([done('A'), check('VA', 'A')]), 'a'), /与任务 A 的产物或 scope 重叠.*核验还在跑/);
@@ -6469,29 +6478,78 @@ test('codex_continue reuses the takeover under an infra-failed round instead of 
   assert.equal((await h.tools.codex_continue.execute({ job_id: 'A', resolution: '额度恢复', wait_seconds: 0 }, exec)).job_id, 'DUP');
 });
 
-test('pipeline: an unverified finished write in the same directory is an upstream too; reworks inherit their upstreams', async () => {
+// PR #145 第二轮审查：会话通常只有一个目录，“同目录未验收写单都算上游”把互不相关的顺序派单叠成多层、
+// 一个上游返工连带一串无关单。改成只认真实依赖：verify_previous、builds_on、任务书写了任务号或产物路径、scope 与产物重叠。
+test('pipeline: only real dependencies are upstreams; unrelated unverified writes are just concurrent', async () => {
   const now = Date.now() / 1000;
   const write = (job_id, extra = {}) => ({ job_id, cwd: '/work/original', execution_status: 'completed', report_status: 'valid', review_status: 'needs_verification',
-    verification_status: 'unreviewed', started_at: now, finished_at: now + 10, context: { owner: 'S1', write: true }, ...extra });
-  let jobs = [write('A'), write('ELSEWHERE', { cwd: '/work/other' }), write('READ', { context: { owner: 'S1', write: false } }),
-    write('DONE', { verification_status: 'verified' })];
+    verification_status: 'unreviewed', started_at: now, finished_at: now + 10, product_paths: [`out/${job_id.toLowerCase()}-report.md`],
+    context: { owner: 'S1', write: true }, ...extra });
+  let jobs = [];
   const h = harness({ config: { closeoutGuard: true, startResult: { job_id: 'NEXT', status: 'running' },
     listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : { jobs: [], total: 0 } } });
-  const routing = () => JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing;
+  const routing = () => JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing ?? {};
   const exec = { agent: agentAt('/work/original') };
-  // A 报告没标问题、还没派核验，规划端先派 B 读它的产物：B 记在 A 上。别的目录、只读、已验收的不算。
-  await h.tools.codex_run.execute({ ...RUN, write: true, scope: ['b'] }, exec);
+  // 顺序派 5 单互不相关的写单、都先不核验：都放行，没有上游，只记 concurrent_with。
+  for (const id of ['J1', 'J2', 'J3', 'J4', 'J5']) {
+    await h.tools.codex_run.execute({ ...RUN, task: `整理文档里 ${id.toLowerCase()} 章节的格式和标题`, write: true, scope: [id.toLowerCase()] }, exec);
+    assert.equal(routing().speculative_on, undefined, id);
+    assert.deepEqual(routing().concurrent_with ?? [], jobs.map(job => job.job_id), id);
+    jobs.push(write(id, { context: { owner: 'S1', write: true, task: id, speculative_on: routing().speculative_on } }));
+  }
+  // 任务书写了 A 的产物路径、或用 builds_on 声明、或 scope 与 A 的产物重叠：记成 A 的下游。别的目录、只读、已验收的不算。
+  jobs = [write('A'), write('ELSEWHERE', { cwd: '/work/other' }), write('READ', { context: { owner: 'S1', write: false } }),
+    write('DONE', { verification_status: 'verified' })];
+  await h.tools.codex_run.execute({ ...RUN, task: '读 out/a-report.md 和 out/done-report.md 写摘要', write: true, scope: ['summary'] }, exec);
   assert.deepEqual(routing().speculative_on, ['A']);
-  // 三层还没验收的写单叠起来时，第四单被拒。
+  assert.equal(routing().concurrent_with, undefined);
+  await h.tools.codex_run.execute({ ...RUN, task: '按上一单的结论修改配置文件', write: true, scope: ['config'], builds_on: ['A'] }, exec);
+  assert.deepEqual(routing().speculative_on, ['A']);
+  await h.tools.codex_run.execute({ ...RUN, task: '在 out 目录补一段使用说明', write: true, scope: ['out'] }, exec);
+  assert.deepEqual(routing().speculative_on, ['A']);
+  // 真实依赖照样计层数：三层依赖链之上的第四单被拒。
   jobs = [write('A'), write('B', { context: { owner: 'S1', write: true, speculative_on: ['A'] } }),
-    write('C', { context: { owner: 'S1', write: true, speculative_on: ['A', 'B'] } })];
-  await assert.rejects(h.tools.codex_run.execute({ ...RUN, write: true, scope: ['d'] }, exec), /叠在 3 层还没验收的任务之上（A 第 1 层、B 第 2 层、C 第 3 层）/);
-  // B 返工成 B2：续接继承 B 的上游，不会因为返工变成 1 层。
+    write('C', { context: { owner: 'S1', write: true, speculative_on: ['B'] } })];
+  await assert.rejects(h.tools.codex_run.execute({ ...RUN, task: '汇总 out/c-report.md', write: true, scope: ['d'] }, exec),
+    /叠在 3 层还没验收的任务之上（C 第 3 层）/);
+  // 无关的第四单照样放行。
+  await h.tools.codex_run.execute({ ...RUN, task: '整理文档里 d 章节的格式和标题', write: true, scope: ['d'] }, exec);
+  assert.deepEqual(routing().concurrent_with, ['A', 'B', 'C']);
+  // B 返工：续接继承 B 的上游；续接说明里新写到的未验收产物也记上。
   const b = { ...withReport(workflowSource('implementation')), job_id: 'B', verification_status: 'needs_changes',
     context: { ...workflowSource('implementation').context, routing: { speculative_on: ['A'] } } };
   h.finals.B = b;
-  await h.tools.codex_continue.execute({ job_id: 'B', wait_seconds: 0 }, { agent: agentAt(b.cwd) });
-  assert.deepEqual(routing().speculative_on, ['A']);
+  jobs = [write('A'), write('B', { verification_status: 'needs_changes', context: { owner: 'S1', write: true, speculative_on: ['A'] } }), write('E')];
+  await h.tools.codex_continue.execute({ job_id: 'B', resolution: '参考 out/e-report.md 的格式', wait_seconds: 0 }, { agent: agentAt(b.cwd) });
+  assert.deepEqual(routing().speculative_on, ['A', 'E']);
+});
+
+// 升级前结束、报告干净却没验收的写单（closeoutFrom 从功能第一次安装算起）不算第 1 层：pipeline-since.json 之后结束的才算。
+test('pipeline: unverified writes that finished before this version loaded are not upstreams', async () => {
+  const old = { job_id: 'OLD', cwd: '/work/original', execution_status: 'completed', report_status: 'valid', review_status: 'needs_verification',
+    verification_status: 'unreviewed', started_at: 1000, finished_at: 1010, product_paths: ['out/old-report.md'], context: { owner: 'S1', write: true } };
+  const h = harness({ config: { closeoutGuard: true, startResult: { job_id: 'NEXT', status: 'running' },
+    listResult: (argv) => argv.includes('--started-between') ? { jobs: [old], total: 1 } : { jobs: [], total: 0 } } });
+  await h.tools.codex_run.execute({ ...RUN, task: '读 out/old-report.md 写摘要', write: true, scope: ['out'] }, { agent: agentAt('/work/original') });
+  assert.equal(JSON.parse(h.requests.find(({ argv }) => argv[0] === 'start').stdin).context.routing?.speculative_on, undefined);
+});
+
+// 用 resume 接一条已验收的旧线程派出下游：记上游的那一轮不是链的第一轮，上游返工后也要复核。
+test('pipeline: a downstream dispatched by resuming an old thread is re-verified after its upstream reworks', async () => {
+  const { staleDownstream, downstreamOf } = await import('./closeout.mjs');
+  const w = (o) => ({ cwd: '/work/original', execution_status: 'completed', report_status: 'valid', review_status: 'needs_verification', ...o,
+    context: { write: true, ...(o.context ?? {}) } });
+  const X = w({ job_id: 'X', thread_id: 'T', started_at: 0, finished_at: 5, verification_status: 'verified', verification: { status: 'verified', time: 6 } });
+  const A = w({ job_id: 'A', thread_id: 'TA', started_at: 10, finished_at: 15, verification_status: 'needs_changes', verification: { status: 'needs_changes', time: 30 } });
+  const B = w({ job_id: 'B', thread_id: 'T', started_at: 20, finished_at: 25, verification_status: 'verified', verification: { status: 'verified', time: 26 },
+    context: { speculative_on: ['A'] } });
+  assert.deepEqual(downstreamOf([X, A, B], 'A').rows.map(job => job.job_id), ['B']);
+  const A2 = w({ job_id: 'A2', thread_id: 'TA2', parent_job_id: 'A', started_at: 35, finished_at: 40, verification_status: 'verified', verification: { status: 'verified', time: 45 } });
+  assert.deepEqual(staleDownstream([X, A, B, A2]), [{ job_id: 'B', upstream: ['A'] }]);
+  // 「upstream:A: 理由」不必等 A 返工结束就能记；但要是确切的任务号，upstream:A2 不算 A 的。
+  const noted = (notes) => staleDownstream([X, A, { ...B, verification: { status: 'verified', time: 26, notes } }, A2]);
+  assert.deepEqual(noted('upstream:A: B 只读了 X 的目录结构'), []);
+  assert.deepEqual(noted('upstream:A2: 不相干'), [{ job_id: 'B', upstream: ['A'] }]);
 });
 
 test('codex_review accepts an open criterion kept under accepted_deviations without accepted, says so, and still needs the user confirmation', async () => {

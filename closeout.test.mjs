@@ -310,23 +310,26 @@ test('verification deferral: every unreviewed job only while its first verificat
   assert.ok(!closeoutRefusal('update_goal', { unreviewed: ['A'], needsChanges: [] }).includes('verify_previous'));
 });
 
-test('pipeline depth: a new task sits on every task whose verification is still running, layered by what each was built on', () => {
+test('pipeline depth: a new task sits on the unverified tasks it depends on, layered by what each was built on', () => {
   const job = (job_id, on) => ({ job_id, started_at: 1, context: { ...(on ? { speculative_on: on } : {}) } });
   const check = (job_id, of, execution_status = 'running') => ({ job_id, execution_status, context: { verification_of: of } });
+  const all = { depends: () => true };
   // 没有核验在跑：不记，0 层。
-  assert.deepEqual(speculativeBase([job('A'), check('V0', 'A', 'completed')]), { on: [], depth: 0, layers: [] });
-  // A 在核验：下一棒 B 建立在 A 上，1 层；本单 verify_previous 的那一单也算。
-  assert.deepEqual(speculativeBase([job('A'), check('VA', 'A')]), { on: ['A'], depth: 1, layers: [{ job_id: 'A', layer: 1 }] });
+  assert.deepEqual(speculativeBase([job('A'), check('V0', 'A', 'completed')], all), { on: [], concurrent: [], depth: 0, layers: [] });
+  // A 在核验、下一棒 B 用到 A：B 建立在 A 上，1 层；本单 verify_previous、builds_on 的那一单也算。用不到 A 的只记 concurrent。
+  assert.deepEqual(speculativeBase([job('A'), check('VA', 'A')], all), { on: ['A'], concurrent: [], depth: 1, layers: [{ job_id: 'A', layer: 1 }] });
+  assert.deepEqual(speculativeBase([job('A'), check('VA', 'A')]), { on: [], concurrent: ['A'], depth: 0, layers: [] });
   assert.deepEqual(speculativeBase([job('A')], { verifyPrevious: 'A' }).on, ['A']);
+  assert.deepEqual(speculativeBase([job('A'), check('VA', 'A')], { buildsOn: ['A'] }).on, ['A']);
   // A、B（建立在 A 上）都在核验：C 叠在 2 层上，允许；A、B、C 都在核验时 D 是 3 层。
   const two = [job('A'), job('B', ['A']), check('VA', 'A'), check('VB', 'B')];
-  assert.equal(speculativeBase(two).depth, 2);
+  assert.equal(speculativeBase(two, all).depth, 2);
   const three = [...two, job('C', ['A', 'B']), check('VC', 'C')];
-  assert.deepEqual(speculativeBase(three).layers, [{ job_id: 'A', layer: 1 }, { job_id: 'B', layer: 2 }, { job_id: 'C', layer: 3 }]);
+  assert.deepEqual(speculativeBase(three, all).layers, [{ job_id: 'A', layer: 1 }, { job_id: 'B', layer: 2 }, { job_id: 'C', layer: 3 }]);
   // A 的核验结束后只剩 B、C：C 只叠在 B 上，2 层。
-  assert.equal(speculativeBase([...three.filter(j => j.job_id !== 'VA'), check('VA', 'A', 'completed')]).depth, 2);
+  assert.equal(speculativeBase([...three.filter(j => j.job_id !== 'VA'), check('VA', 'A', 'completed')], all).depth, 2);
   // 互不相干的并行任务同时核验：各自 1 层。
-  assert.equal(speculativeBase([job('P1'), job('P2'), job('P3'), check('V1', 'P1'), check('V2', 'P2'), check('V3', 'P3')]).depth, 1);
+  assert.equal(speculativeBase([job('P1'), job('P2'), job('P3'), check('V1', 'P1'), check('V2', 'P2'), check('V3', 'P3')], all).depth, 1);
 });
 
 test('stale downstream: a task built on an unverified one stays open after the upstream is reworked until it is re-verified or explained', () => {
@@ -343,11 +346,12 @@ test('stale downstream: a task built on an unverified one stays open after the u
   assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 12 }), check(10)]), []);
   assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 12 }), check(7)]), [{ job_id: 'B', upstream: ['A'] }]);
   assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 7 }), check(10, 'running')]), [{ job_id: 'B', upstream: ['A'] }]);
-  // 或者在返工结束后的复核 notes 写明返工不影响本单。
+  // 或者在复核 notes 写明返工不影响本单：返工结束前后都可以记。
   assert.deepEqual(staleDownstream([up, rework, down({ status: 'accepted_deviations', time: 12, notes: 'upstream:A: 只改了 A 的结论段，B 没用到' })]), []);
-  assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 7, notes: 'upstream:A: 早写的不算' })]), [{ job_id: 'B', upstream: ['A'] }]);
-  // 返工还在跑：一律不放行。
-  assert.deepEqual(staleDownstream([up, { ...rework, execution_status: 'running', finished_at: null }, down({ status: 'verified', time: 12, notes: 'upstream:A: x' })]),
+  assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 7, notes: 'upstream:A: 只用了 A 的目录结构' })]), []);
+  assert.deepEqual(staleDownstream([up, { ...rework, execution_status: 'running', finished_at: null }, down({ status: 'verified', time: 12, notes: 'upstream:A: x' })]), []);
+  // 返工还在跑、没写明理由：不放行。
+  assert.deepEqual(staleDownstream([up, { ...rework, execution_status: 'running', finished_at: null }, down({ status: 'verified', time: 12 })]),
     [{ job_id: 'B', upstream: ['A'] }]);
   // 下游自己也是 A 的 parent_job_id 子任务（带 resume 接着 A 的线程）：它是下游，不是 A 的返工。
   const chained = down({ status: 'verified', time: 4.5 }, { parent_job_id: 'A' });
