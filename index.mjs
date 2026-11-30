@@ -5677,7 +5677,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
     const shown = quotes.slice(0, RESEARCH_TASK_RULES.quoteShown).map(q => `「${q.length > 120 ? `${q.slice(0, 120)}…` : q}」`).join('');
     const quoteLine = quotes.length ? `来源原话有 ${quotes.length} 条在本会话采集单的产物里逐字找不到${quotes.length > RESEARCH_TASK_RULES.quoteShown ? `（列前 ${RESEARCH_TASK_RULES.quoteShown} 条）` : ''}：${shown}。` +
-      '来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；窗口外的内容不写进结论和个人看法。' : '';
+      '来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。' : '';
     if (!missing) return `本会话派过调研采集单，最终答复的${quoteLine}改好后重新写出完整的最终答复，写完再提问。`;
     return `本会话派过调研采集单，最终答复还缺：${missing}。请先用文字写出最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
       '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +
