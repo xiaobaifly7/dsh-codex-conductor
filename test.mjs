@@ -18,6 +18,7 @@ import './panel.test.mjs';
 import './resume.test.mjs';
 import './planner.test.mjs';
 import './verify.test.mjs';
+import './research.test.mjs';
 
 const packageVersion = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const apply = (ctx, config, ...rest) => applyPlugin(ctx, { autoVerify: 'off', ...config }, ...rest);
@@ -69,6 +70,9 @@ test('entry reload queries re-evaluate helper modules', async () => {
         'lintContinuationDelta = () => ({ ok: true, blocked: false, hits: [], blocks: [], warnings: [], message: "" }), ' +
         'lintGeminiWrite = () => ({ ok: true, blocked: false, hits: [], blocks: [], warnings: [], message: "" }), ' +
         'normalizedTaskIdentity = () => "", GEMINI_WRITE_REFUSAL = /$^/;\n');
+      writeFileSync(path.join(dir, 'research.mjs'),
+        `globalThis[${JSON.stringify(traceKey)}].push('research-${version}');\n` +
+        readFileSync(new URL('./research.mjs', import.meta.url), 'utf8'));
       writeFileSync(path.join(dir, 'offset-calc.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('offset-calc-${version}');\n` +
         'export const parseSectionHeaders = () => [], verifyOffsets = () => ({ valid: true, failedChecks: [] });\n');
@@ -76,7 +80,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
       entry.search = `?reload=${version}`;
       await import(entry.href);
     }
-    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
+    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'research-new', 'research-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
   } finally {
     delete globalThis[traceKey];
     rmSync(dir, { recursive: true, force: true });
@@ -9568,4 +9572,105 @@ test('预检写入序列：同进程多实例并发调用的分项数与事件�
   assert.equal(stats.sessions.S1.predispatch_m6_offset_check, 12);
   assert.equal(events.length, 12);
   assert.ok(events.every(event => event.rule === 'M6' && event.session_id === 'S1'));
+});
+
+// e2e5（11-30 session-d99aad87）：引擎单还在跑时同一步又派了 Reddit 补采单；引擎单任务书禁止刷新 Cookie 和 OpenCLI；最终答复没分三部分。
+const ENGINE_TASK = '按 LOCAL-USAGE.md 执行 powershell.exe -File "D:/AI-Workspace/ops/collectors/last30days/run.ps1" "Monero / XMR" --days 30 ' +
+  '--search youtube,hackernews,web,x --output "D:/AI-Workspace/ops/collectors/last30days/data/monero-30d/engine.json"，报告逐来源抄录 source_status。';
+const SOCIAL_TASK = '用 mychrome_client.py 和 tech-frontier-research/skill/scripts/reddit_capture.js 补采 r/Monero 最近 30 天的帖子和评论，输出到 data/monero-reddit。';
+const researchRun = (task) => ({ ...RUN, task, write: true, scope: ['data'] });
+
+test('codex_run refuses a social follow-up while this session has a running last30days engine job', async () => {
+  for (const [engineStatus, refused] of [['running', true], ['completed', false], ['failed', false]]) {
+    const h = harness({ config: {
+      listResult: argv => argv.includes('running') ? { jobs: [{ job_id: 'ENG-1', status: 'running', context: { owner: 'S1', task: '按 LOCAL-USAGE.md 执行' } }], total: 1 } : { jobs: [], total: 0 },
+      statusResult: argv => argv[1] === 'ENG-1' ? { job_id: 'ENG-1', status: engineStatus, context: { owner: 'S1', task: ENGINE_TASK } } : undefined,
+    } });
+    const exec = { agent: agentAt('F:\\work\\项目') };
+    const run = h.tools.codex_run.execute(researchRun(SOCIAL_TASK), exec);
+    if (refused) {
+      await assert.rejects(run, /引擎单 ENG-1 还在跑。先等引擎单返回、读完 source_status，再按缺口补社交/);
+      assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
+    } else {
+      await run;
+      assert.ok(h.calls.some(argv => argv[0] === 'start'), engineStatus);
+    }
+  }
+  // 别的会话的引擎单、核验单都不算；引擎单本身和普通单不查。
+  const other = harness({ config: {
+    listResult: argv => argv.includes('running') ? { jobs: [{ job_id: 'ENG-2', status: 'running', context: { owner: 'S2', task: 'x' } },
+      { job_id: 'VER-1', status: 'running', context: { owner: 'S1', task: 'x', verification_of: 'ENG-0' } }], total: 2 } : { jobs: [], total: 0 },
+    statusResult: argv => ({ job_id: argv[1], status: 'running', context: { owner: 'S2', task: ENGINE_TASK } }),
+  } });
+  await other.tools.codex_run.execute(researchRun(SOCIAL_TASK), { agent: agentAt('F:\\work\\项目') });
+  assert.ok(other.calls.some(argv => argv[0] === 'start'));
+  assert.equal(other.calls.some(argv => argv[0] === 'status' && ['ENG-2', 'VER-1'].includes(argv[1])), false);
+});
+
+test('codex_run refuses a social follow-up dispatched in the same step as the engine job', async () => {
+  let release;
+  const h = harness({ config: { startResult: () => release ? { job_id: 'SOCIAL-1', status: 'running' }
+    : new Promise(resolve => { release = () => resolve({ job_id: 'ENG-1', status: 'running' }); }) } });
+  const exec = { agent: agentAt('F:\\work\\项目') };
+  const engine = h.tools.codex_run.execute(researchRun(ENGINE_TASK), exec);
+  await assert.rejects(h.tools.codex_run.execute(researchRun(SOCIAL_TASK), exec), /last30days 引擎单还在跑。先等引擎单返回/);
+  for (let i = 0; !release && i < 1000; i++) await tick();
+  release();
+  await engine;
+  // 引擎单派出结束后不再靠内存标记；runner 列表里没有运行中的引擎单就放行。
+  await h.tools.codex_run.execute(researchRun(SOCIAL_TASK), exec);
+});
+
+test('codex_run refuses a last30days engine brief that forbids the X cookie refresh or OpenCLI fallback', async () => {
+  const h = harness();
+  const exec = { agent: agentAt('F:\\work\\项目') };
+  for (const ban of ['禁止改 .env，禁止运行 refresh-x-cookies.py。', 'bird 报 401 或 auth 错误、返回登录/验证页、rate-limited（含 429）时，整个 X 停止，不刷新 cookie、不换 OpenCLI、不重试。']) {
+    await assert.rejects(h.tools.codex_run.execute(researchRun(`${ENGINE_TASK}\n${ban}`), exec),
+      /先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败再用 OpenCLI twitter search。只有 403\/429、登录或验证页、锁号才整个 X 停止/);
+  }
+  assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
+  await h.tools.codex_run.execute(researchRun(`${ENGINE_TASK}\n遇 403/429、登录或验证页、锁号时整个 X 停止，不换工具。`), exec);
+  assert.ok(h.calls.some(argv => argv[0] === 'start'));
+});
+
+test('a research turn must end with the three headings and the raw source states, bounced at most twice', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-'));
+  try {
+    const output = path.join(dir, 'engine.json');
+    writeFileSync(output, JSON.stringify({ source_status: { x: { state: 'unreachable' }, youtube: { state: 'partial' }, hackernews: { state: 'ok' } } }));
+    const engine = ENGINE_TASK.replace(/--output "[^"]+"/, `--output "${output}"`);
+    const human = (time) => ({ type: 'user/message', time, data: { id: `h${time}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '最近 30 天大家怎么讨论 Monero' }] } });
+    const call = (task) => ({ type: 'tool/call', time: 2, data: { turn: 5, name: 'codex_run', arguments: JSON.stringify({ task, cwd: 'D:/AI-Workspace/ops' }) } });
+    const answer = (text) => ({ type: 'assistant/message', time: 3, data: { turn: 5, message: { content: [{ type: 'text', text }] } } });
+    // e2e5 seq 235 的结构：三个词只在一句话里提到；状态写成“取数失败”“被限流挡了”。
+    const e2e5 = '**一句话结论**：重心在 r/Monero。\n\n**几个必须说清的缺口**\nYouTube 被限流挡了，X 取数失败。\n\n文件里分四节：总览、来源原话、已核实事实、个人看法。';
+    const good = '## 来源原话\n> “…”（原链接）\n## 已核实事实\nx：unreachable；youtube：partial；hackernews：ok。\n## 个人看法\n本节是推断。';
+    const stopWith = (log) => {
+      const steered = [];
+      const h = harness();
+      const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => steered.push(m) };
+      return { steered, stop: () => h.handlers['agent/turn-stopping']({ agent, turn: 5 }) };
+    };
+    const bad = stopWith([human(1), call(engine), call(SOCIAL_TASK), answer(e2e5)]);
+    for (let i = 0; i < 3; i++) bad.stop();
+    assert.equal(bad.steered.length, 2, 'at most two bounces per turn');
+    assert.match(bad.steered[0].content[0].text, /最终答复还缺：小标题「来源原话」「已核实事实」「个人看法」；逐源状态原值 x=unreachable、youtube=partial、hackernews=ok/);
+    assert.equal(bad.steered[0].role, 'user');
+    // 只派了社交补采单也要三个小标题；读不到 engine.json 时只查小标题。
+    const social = stopWith([human(1), call(SOCIAL_TASK), answer('Reddit 8 帖。')]);
+    social.stop();
+    assert.doesNotMatch(social.steered[0].content[0].text, /逐源状态/);
+    for (const log of [
+      [human(1), call(engine), answer(good)],
+      [human(1), call('在 a.py 里修好 bug'), answer('修好了')],
+      [call(engine), human(4), answer('好的')],
+      [human(1), call(engine), answer(e2e5), { type: 'turn/end', time: 5, data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } }],
+    ]) {
+      const fine = stopWith(log);
+      fine.stop();
+      assert.equal(fine.steered.length, 0, JSON.stringify(log.map(e => e.type)));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

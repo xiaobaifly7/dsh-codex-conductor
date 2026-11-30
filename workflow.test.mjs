@@ -346,6 +346,7 @@ test('new report schema retains original fields and requires strict five-field b
   assert.equal(validReport({ ...full, items_obtained: null }), true);
   assert.equal(validReport({ ...full, items_obtained: '3' }), false);
   assert.equal(validReport({ ...full, items_obtained: 1.5 }), false);
+  assert.equal(validReport({ ...full, items_obtained: -1 }), false, 'the runner rejects negative counts');
   assert.deepEqual(schema.properties.criteria.items.properties.status.enum, ['met', 'not_met', 'blocked']);
   const item = schema.properties.blockers.items;
   assert.deepEqual(item.required, ['id', 'kind', 'message', 'question', 'resolution']);

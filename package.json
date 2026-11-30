@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-conductor",
-  "version": "0.9.220",
+  "version": "0.9.221",
   "description": "DeepSeek Harness plugin: hand coding tasks to Codex CLI in WSL with acceptance criteria and per-criterion reports, and keep the agent itself to planning and read-only verification.",
   "type": "module",
   "main": "./index.mjs",
@@ -25,6 +25,7 @@
     "autoanswer.mjs",
     "worktree.mjs",
     "task-lint.mjs",
+    "research.mjs",
     "offset-calc.mjs",
     "report.schema.json",
     "report.v2.schema.json",
