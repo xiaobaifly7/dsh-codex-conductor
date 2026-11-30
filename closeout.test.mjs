@@ -361,5 +361,36 @@ test('stale downstream: a task built on an unverified one stays open after the u
     /建立在 A 之上（派出时 A 还没验收）的任务：B（运行中）、C（已结束）。先用 codex_continue 返工 A；A 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，或核实返工不影响它后，在它的 codex_review notes 写「upstream:A: 理由」/);
   assert.equal(downstreamAdvice('A', []), '');
   assert.match(closeoutRefusal('update_goal', { unreviewed: [], needsChanges: [], stale: [{ job_id: 'B', upstream: ['A'] }] }),
-    /会话目标暂不能标记完成.*上游返工过、还没据此复核的下游任务：B（上游 A）/);
+    /会话目标暂不能标记完成.*上游返工过（或被取消时留下了改动）、还没据此复核的下游任务：B（上游 A）/);
+});
+
+// PR #145 第五轮审查：builds_on 或任务书点名返工链的早期轮次（A，最新一轮是还在跑的 A2）时认不出依赖，2 层上限被绕过。
+test('pipeline: naming an earlier round of a rework chain depends on its latest round', () => {
+  const W = (id, o) => ({ job_id: id, cwd: 'F:/p', started_at: o.s, finished_at: o.f, execution_status: o.ex ?? 'completed', report_status: 'valid',
+    verification_status: o.vs ?? 'unreviewed', verification: o.vt ? { time: o.vt } : undefined, parent_job_id: o.p, context: { write: true, ...(o.ctx ?? {}) } });
+  const jobs = [W('X', { s: 1, ex: 'running' }), W('A', { s: 2, f: 3, vs: 'needs_changes', vt: 4, ctx: { speculative_on: ['X'] } }),
+    W('A2', { s: 5, ex: 'running', p: 'A', ctx: { speculative_on: ['X'] } })];
+  const expected = { on: ['A2'], concurrent: ['X'], depth: 2, layers: [{ job_id: 'A2', layer: 2 }] };
+  assert.deepEqual(speculativeBase(jobs, { since: 0, buildsOn: ['A2'] }), expected);
+  assert.deepEqual(speculativeBase(jobs, { since: 0, buildsOn: ['A'] }), expected);
+  assert.deepEqual(speculativeBase(jobs, { since: 0, depends: job => job.job_id === 'A' }), expected);
+});
+
+// 第五轮审查：上游运行中被取消、留下了改动时，建立在它之上的下游没被要求复核；没留下产物的取消照旧不要求。
+test('pipeline: a cancelled upstream that left changes asks its downstream to re-verify', () => {
+  const W = (id, o) => ({ job_id: id, cwd: 'F:/p', started_at: o.s, finished_at: o.f, execution_status: o.ex ?? 'completed', report_status: 'valid',
+    verification_status: o.vs ?? 'unreviewed', verification: o.vt ? { time: o.vt, notes: o.notes } : undefined, ...o.extra,
+    context: { write: true, ...(o.ctx ?? {}) } });
+  const B = (o = {}) => W('B', { s: 2, f: 5, vs: 'verified', vt: 6, ctx: { speculative_on: ['A'] }, ...o });
+  const A = (extra) => W('A', { s: 1, f: 4, ex: 'cancelled', extra });
+  assert.deepEqual(staleDownstream([A(), B()]), []);
+  for (const extra of [{ product_paths: ['F:/p/out.md'] }, { files_changed: [{ path: 'out.md' }] }, { diff_files: 2 }]) {
+    assert.deepEqual(staleDownstream([A(extra), B()]), [{ job_id: 'B', upstream: ['A'] }], JSON.stringify(extra));
+  }
+  // 写了 upstream: 理由，或取消之后重新核验过，就不再要求。
+  assert.deepEqual(staleDownstream([A({ diff_files: 2 }), B({ notes: 'upstream:A: 只读了 A 的输入' })]), []);
+  assert.deepEqual(staleDownstream([A({ diff_files: 2 }), B({ vt: 8 }),
+    { job_id: 'VB', execution_status: 'completed', started_at: 7, context: { verification_of: 'B' } }]), []);
+  // 只是同时派出（concurrent_with）的不算。
+  assert.deepEqual(staleDownstream([A({ diff_files: 2 }), B({ ctx: { concurrent_with: ['A'] } })]), []);
 });

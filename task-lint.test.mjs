@@ -674,3 +674,53 @@ test('事件片段脱敏：请求头值不吞转义反斜杠、复合键名、�
   const result = taskLintMod.redactLintText(escaped);
   assert.deepEqual(JSON.parse(result), { text: 'line1\ntoken: <REDACTED>\nline3' });
 });
+
+// PR #145 第五轮审查：不带引号的 Authorization 只认四种方案词，NTLM、Negotiate、ApiKey、AWS4 的后半段明文写进事件日志；
+// 转义 JSON 里 \nAuthorization 被认成键名 nAuthorization；中文键名、命令行凭据完全没遮；password 带空格的值只遮第一段。
+test('事件片段脱敏：任意认证方案、转义换行后的请求头、中文键名、命令行凭据、带空格的口令', () => {
+  for (const [raw, expected] of [
+    ['Authorization: NTLM TlRMTVNTUAABAAAAB4IIog==', 'Authorization: <REDACTED>'],
+    ['Authorization: Negotiate YIIGhgYGKwYBBQUCoIIGejCCBnag', 'Authorization: <REDACTED>'],
+    ['Authorization: ApiKey s3cr3tVALUE', 'Authorization: <REDACTED>'],
+    ['Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830, SignedHeaders=host, Signature=5d672d79c15b1316\nnext',
+      'Authorization: <REDACTED>\nnext'],
+    ['Cookie: sid=abc ; other=xyz', 'Cookie: <REDACTED>'],
+    ['检查接口 Authorization: 头缺失时是否返回 401', '检查接口 Authorization: 头缺失时是否返回 401'],
+    ['测试账号 admin，密码：S3cret!，登录后检查', '测试账号 admin，密码：<REDACTED>，登录后检查'],
+    ['密码:abc123', '密码:<REDACTED>'],
+    ['口令：correct horse battery；然后', '口令：<REDACTED>；然后'],
+    ['令牌：tk-1\n密钥=K1\n秘钥：sk-2\n凭据: u/p\n凭证：AKID', '令牌：<REDACTED>\n密钥=<REDACTED>\n秘钥：<REDACTED>\n凭据: <REDACTED>\n凭证：<REDACTED>'],
+    ['curl -u admin:S3cret -X GET', 'curl -u admin:<REDACTED> -X GET'],
+    ["curl --user bob:pa55 -s; curl --user=amy:pw2 -s; curl -u 'cy:pw3' -s", "curl --user bob:<REDACTED> -s; curl --user=amy:<REDACTED> -s; curl -u 'cy:<REDACTED>' -s"],
+    ['mysql -h db -P 3306 -uroot -pS3cret app', 'mysql -h db -P 3306 -uroot -p<REDACTED> app'],
+    ['mysqldump --password=S3cret db', 'mysqldump --password=<REDACTED> db'],
+    ['sshpass -p S3cret ssh u@h', 'sshpass -p <REDACTED> ssh u@h'],
+    ['PGPASSWORD=xxx psql -h h', 'PGPASSWORD=<REDACTED> psql -h h'],
+    ['tool --password S3cret --token=T1 --api-key K2 --host x', 'tool --password <REDACTED> --token=<REDACTED> --api-key <REDACTED> --host x'],
+    // 端口、交互输入、uid:gid 不遮。
+    ['ssh -p 2222 root@h; nc -p 8080 x; mysql -u root -p app; docker run -u 1000:1000 img; git push -u origin main',
+      'ssh -p 2222 root@h; nc -p 8080 x; mysql -u root -p app; docker run -u 1000:1000 img; git push -u origin main'],
+    ['password: correct horse battery staple', 'password: <REDACTED>'],
+    ['passphrase: a b c, next', 'passphrase: <REDACTED>, next'],
+  ]) assert.equal(taskLintMod.redactLintText(raw), expected, raw);
+  const escaped = String.raw`{"t":"line1\nAuthorization: Bearer abc.def\nCookie: a=1; c=secret2\n账号 admin\n密码：p w\nline3"}`;
+  assert.deepEqual(JSON.parse(taskLintMod.redactLintText(escaped)),
+    { t: 'line1\nAuthorization: <REDACTED>\nCookie: <REDACTED>\n账号 admin\n密码：<REDACTED>\nline3' });
+});
+
+// 第五轮审查 s5：随机拼出的任务书序列化成 JSON 后脱敏，结果必须仍能解析（值不能吞掉所在字符串的收尾引号）。
+test('事件片段脱敏后随机 JSON 仍能解析', () => {
+  const bs = String.fromCharCode(92);
+  const parts = ['token', 'Authorization', 'Cookie', 'password', 'passphrase', 'api_key', 'PGPASSWORD', '密码', '口令', '令牌', '--password',
+    ' -u ', '--user=', 'a:b', 'mysql ', ' -p', 'sshpass ', ': ', '=', '：', ' ', 'Bearer ', 'NTLM ', 'Credential=x/y, ', 'a=b; ', 'abc', 'x y',
+    '"', "'", bs, '\n', '\t', '{', '}', '[', ']', ',', ';', '，', '；', `${bs}"`, 'é', '中文'];
+  let seed = 11;
+  const rnd = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  for (let i = 0; i < 30000; i++) {
+    let s = '';
+    for (let j = 1 + rnd(12); j > 0; j--) s += parts[rnd(parts.length)];
+    const json = JSON.stringify(rnd(2) ? { [s.slice(0, 5)]: s, b: 'keep' } : { a: [s, { token: s, 密码: s }] });
+    const out = taskLintMod.redactLintText(json);
+    assert.doesNotThrow(() => JSON.parse(out), `${json} => ${out}`);
+  }
+});

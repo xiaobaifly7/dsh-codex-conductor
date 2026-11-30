@@ -6420,7 +6420,7 @@ test('pipeline: an upstream that fails verification lists its downstream, and go
   const fixed = { job_id: 'A2', parent_job_id: 'A', execution_status: 'completed', verification_status: 'verified',
     verification: { status: 'verified', time: now + 60 }, started_at: now + 45, finished_at: now + 55, context: { owner: 'S1' } };
   jobs = [{ ...upstream, verification_status: 'needs_changes', verification: { status: 'needs_changes', time: now + 40 } }, fixed, downstream()];
-  assert.match((await goal()).error.message, /会话目标暂不能标记完成.*上游返工过、还没据此复核的下游任务：B（上游 A）/);
+  assert.match((await goal()).error.message, /会话目标暂不能标记完成.*上游返工过（或被取消时留下了改动）、还没据此复核的下游任务：B（上游 A）/);
   // B 在返工结束后重新核验并记 codex_review：放行。
   jobs = [...jobs.slice(0, 2), downstream({ verification: { status: 'verified', time: now + 80 } }),
     { job_id: 'VB', execution_status: 'completed', started_at: now + 70, finished_at: now + 75, context: { owner: 'S1', verification_of: 'B' } }];
@@ -6577,7 +6577,7 @@ test('pipeline: dependencies are matched by folder, WSL path and file name, and 
   const failed = { ...A, verification_status: 'needs_changes', verification: { status: 'needs_changes', time: now + 40 } };
   const down = downstreamOf([failed, D, B], 'a1b2c3d4');
   assert.deepEqual([down.rows, down.concurrent.map(job => job.job_id)], [[], ['B']]);
-  assert.match(downstreamAdvice(down.root, down.rows, down.concurrent), /a1b2c3d4 还没验收时同目录派出、可能读过它产物的任务：B（已结束）/);
+  assert.match(downstreamAdvice(down.root, down.rows, down.concurrent), /a1b2c3d4 还没验收时派出（不分目录）、可能读过它产物的任务：B（已结束）/);
   assert.deepEqual(staleDownstream([failed, D, B]), []);
   // A 真的返工了：B 要在返工后复核，或写明理由。
   const A2 = write('A2', { parent_job_id: 'a1b2c3d4', started_at: now + 50, finished_at: now + 60, verification_status: 'verified',

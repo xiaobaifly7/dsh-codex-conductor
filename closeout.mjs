@@ -493,7 +493,10 @@ export function speculativeBase(jobs, { verifyPrevious, buildsOn = [], depends =
       .filter(up => pending.has(up) && up !== id).map(layer)));
     return layers.get(id);
   };
-  const deps = [...pending].filter(id => id === verifyPrevious || buildsOn.includes(id) || (byId.has(id) && depends(byId.get(id))));
+  // builds_on 或任务书点名返工链上任一轮（A 链早期的 A），都算依赖这条链现在的最后一轮（A2），与 notedUpstream 同一口径。
+  const chainOf = (id) => byId.has(id) ? [...roundChain(chainRoot(byId.get(id), rows), rows).ids].map(round => byId.get(round)) : [];
+  const deps = [...pending].filter(id => id === verifyPrevious ||
+    chainOf(id).some(round => buildsOn.includes(round.job_id) || depends(round)) || buildsOn.includes(id));
   const on = [...new Set([...inherited, ...deps])].filter(id => !exclude.has(id));
   const concurrent = [...pending].filter(id => !on.includes(id) && byId.has(id));
   const open = on.filter(id => pending.has(id));
@@ -501,12 +504,15 @@ export function speculativeBase(jobs, { verifyPrevious, buildsOn = [], depends =
 }
 
 // 取消、基础设施失败、失败且没有有效报告的下游没有可复核的产出，不再列为待复核。
+// 运行中被取消、留下了改动的写单：产物没做完也没核验，建立在它之上的下游要复核。
+const cancelledWithChanges = (job) => job.execution_status === 'cancelled' &&
+  (job.product_paths?.length > 0 || job.files_changed?.length > 0 || job.diff_files > 0);
 const settledWithoutProduct = (job) => job.execution_status === 'cancelled' || infraFailed(job) ||
   (job.execution_status === 'failed' && job.report_status !== 'valid');
 
 // 一条返工链各轮记下的上游的并集（不含链内自己）：用 resume 接旧线程派出的下游，记上游的那一轮不是链的第一轮。
-// concurrent：派出时同目录还没验收、但没认出依赖的单（concurrent_with）。依赖可能漏判（只写目录、换了说法），
-// 执行端在同一目录又能读到它们的产物，所以它们真的返工了也要复核；只是不计层数，没返工就不管。
+// concurrent：派出时还没验收（不分目录）、但没认出依赖的单（concurrent_with）。依赖可能漏判（只写目录、换了说法），
+// 执行端又可能读到它们的产物，所以它们真的返工了也要复核；只是不计层数，没返工就不管。
 function chainUpstreams(root, rows) {
   const chain = roundChain(root, rows);
   const mine = rows.filter(job => chain.ids.has(job.job_id));
@@ -518,7 +524,8 @@ function chainUpstreams(root, rows) {
 // 但 upstream:A2 不能被当成 A22。
 const notedUpstream = (notes, ids) => [...ids].some(id => new RegExp(`upstream:${id}(?![A-Za-z0-9_-])`).test(String(notes ?? '')));
 
-// 流水线下游：派出时上游还没验收（speculative_on），上游后来返工或判 needs_changes，下游可能用了旧产物；concurrent_with 里的
+// 流水线下游：派出时上游还没验收（speculative_on），上游后来返工、判 needs_changes 或运行中被取消且留下了改动，下游可能用了
+// 旧产物或半成品；concurrent_with 里的
 // 上游真的返工了（有后续轮次）也算。上游最后一轮结束之后，下游（的最后一轮）要重新核验并记 codex_review；或在 codex_review 的
 // notes 写「upstream:<上游>: 理由」说明返工不影响本单，这条随时可记。
 export function staleDownstream(jobs) {
@@ -533,7 +540,7 @@ export function staleDownstream(jobs) {
     const disturbed = (id, strict) => {
       const up = byId.get(id);
       const last = up && roundChain(up, rows).latest;
-      if (!up || (last === up && (!strict || up.verification_status !== 'needs_changes'))) return false;
+      if (!up || (last === up && !(strict && (up.verification_status === 'needs_changes' || cancelledWithChanges(up))))) return false;
       const review = mine.verification;
       if (CLOSED.includes(mine.verification_status) && notedUpstream(review?.notes, roundChain(chainRoot(up, rows), rows).ids)) return false;
       const since = last.execution_status === 'running' ? Infinity : last.finished_at ?? Infinity;
@@ -547,7 +554,7 @@ export function staleDownstream(jobs) {
   return stale;
 }
 // id 所在返工链（从第一轮起）上建立的下游，每条下游链列一次，状态取它的最后一轮。返回 { root, rows, concurrent }：
-// rows 是认出依赖的，concurrent 是派出时同目录、没认出依赖的。
+// rows 是认出依赖的，concurrent 是派出时还没验收（不分目录）、没认出依赖的。
 export function downstreamOf(jobs, id) {
   const rows = sessionRounds(jobs);
   const self = rows.find(job => job.job_id === id);
@@ -563,7 +570,7 @@ const listed = (rows) => rows.map(job => `${job.job_id}（${job.execution_status
 export function downstreamAdvice(id, rows, concurrent = []) {
   if (!rows.length && !concurrent.length) return '';
   return (rows.length ? `建立在 ${id} 之上（派出时 ${id} 还没验收）的任务：${listed(rows)}。` : '') +
-    (concurrent.length ? `${id} 还没验收时同目录派出、可能读过它产物的任务：${listed(concurrent)}。` : '') +
+    (concurrent.length ? `${id} 还没验收时派出（不分目录）、可能读过它产物的任务：${listed(concurrent)}。` : '') +
     `先用 codex_continue 返工 ${id}；${id} 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，` +
     `或核实返工不影响它后，在它的 codex_review notes 写「upstream:${id}: 理由」，否则会话目标不能标记完成。`;
 }
@@ -576,7 +583,7 @@ export function closeoutRefusal(tool, { unreviewed, needsChanges, stale = [] }, 
     (unreviewed.length && tool === 'codex_run' ? `需要核验再记的：${deferralPath(unreviewed)}（每个待验收任务只在第一次核验在跑时放行，最多叠 ${SPECULATIVE_DEPTH} 层未验收）。` : '') +
     (needsChanges.length ? `needs_changes 尚未结案，最新轮次：${needsChanges.join('、')}；用 codex_continue${resume ? ' 或带 resume 的 codex_run' : ''} 返工，` +
       '或核实后用 codex_review 记 accepted_deviations（写明理由）或 verified。' : '') +
-    (stale.length ? `上游返工过、还没据此复核的下游任务：${stale.map(s => `${s.job_id}（上游 ${s.upstream.join('、')}）`).join('、')}；` +
+    (stale.length ? `上游返工过（或被取消时留下了改动）、还没据此复核的下游任务：${stale.map(s => `${s.job_id}（上游 ${s.upstream.join('、')}）`).join('、')}；` +
       '上游最后一轮结束后对它重新 codex_verify 并记 codex_review，或核实上游返工不影响它后，在它的 codex_review notes 写「upstream:<上游任务号>: 理由」。' : '') +
     'codex_continue、codex_verify、codex_review、codex_status、codex_output、codex_cancel 仍可使用。';
 }
