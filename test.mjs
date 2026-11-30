@@ -3725,6 +3725,29 @@ test('the planner prompt file starts as a template and is injected as a system p
   assert.ok(tools.codex_run && tools.codex_status && tools.codex_cancel);
 });
 
+test('built-in web_fetch to walled sites is refused in the middleware in both planning and direct mode', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'fetch-block-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const commands = {};
+  const h = harness({ config: { workspaces: ['*'], stateDir: root, plannerReads: 'products' },
+    services: { commands: { register: (c) => { commands[c.name] = c; } } } });
+  const as = (id, args) => ({ name: 'web_fetch', arguments: args, agent: { ...agentAt('F:\work'), id } });
+  const success = { isError: false, value: {}, content: [{ type: 'text', text: 'page' }] };
+  // Trocador 会话第 47 轮 seq 3709 原样参数。
+  const reddit = '{"url":"https://www.reddit.com/r/Monero/comments/yja2t5/"}';
+  const planning = await hostExecute(h, as('S1', reddit), async () => assert.fail('walled fetch dispatched'));
+  assert.equal(planning.isError, true);
+  assert.deepEqual(planning.content, [{ type: 'text', text: `Error: ${planning.error.message}` }]);
+  assert.match(planning.error.message, /web_fetch: 内置网页抓取直连、不走代理.*派 Reddit 单/);
+  assert.equal(await hostExecute(h, as('S1', '{"url":"https://trocador.app/en/docs/"}'), async () => success), success);
+  assert.match(commands.conductor.handler({ agent: { id: 'S2' }, rawInput: 'on' }).text, /直接执行/);
+  const direct = await hostExecute(h, as('S2', reddit), async () => assert.fail('walled fetch dispatched in direct mode'));
+  assert.equal(direct.isError, true);
+  assert.match(direct.error.message, /自己做：Reddit 用已登录 Chrome 的 playwright-mychrome/);
+  assert.doesNotMatch(direct.error.message, /派单/);
+  assert.equal(await hostExecute(h, as('S2', { url: 'https://github.com/' }), async () => success), success);
+});
+
 test('/conductor direct on lets one session work by itself, kept across reloads and hand-overs', async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'direct-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -140,9 +140,22 @@ test('research final answers need the three headings at line start and the raw s
   const status = { x: { state: 'unreachable' }, youtube: { state: 'partial' }, hackernews: { state: 'ok' }, grounding: { state: 'ok' } };
   assert.deepEqual(missingSourceStates(e2e5, status), ['x=unreachable', 'youtube=partial', 'hackernews=ok', 'grounding=ok']);
   assert.deepEqual(missingSourceStates('x：unreachable；youtube：partial（429）；hackernews、网页：ok', status), []);
-  assert.deepEqual(missingSourceStates('lookup ok', { x: { state: 'ok' } }), []);
-  assert.deepEqual(missingSourceStates('tokens', { x: { state: 'ok' } }), ['x=ok']);
+  assert.deepEqual(missingSourceStates('x lookup ok', { x: { state: 'ok' } }), []);
+  assert.deepEqual(missingSourceStates('x tokens', { x: { state: 'ok' } }), ['x=ok']);
   assert.deepEqual(missingSourceStates('', undefined), []);
+  // 状态值要和来源名写在同一行、相距 40 字以内（e2e7 第 5 条）：三个标题加“一切 ok，部分 partial”不算照抄。
+  const answers = JSON.parse(readFileSync(new URL('./fixtures/research-final-answers.json', import.meta.url), 'utf8'));
+  assert.deepEqual(missingSourceStates(answers.e2e7_seq167, answers.source_status), []);
+  assert.deepEqual(missingSourceStates(answers.e2e6_summary_lines, answers.source_status), []);
+  const vague = '## 来源原话\n…\n## 已核实事实\n一切 ok，部分 partial。\n## 个人看法\n…';
+  assert.deepEqual(missingResearchHeadings(vague), []);
+  assert.deepEqual(missingSourceStates(vague, answers.source_status), ['grounding=ok', 'hackernews=ok', 'x=ok', 'youtube=partial']);
+  assert.deepEqual(missingSourceStates('x\n: ok', { x: { state: 'ok' } }), ['x=ok'], 'different lines');
+  assert.deepEqual(missingSourceStates(`x ${'。'.repeat(41)} ok`, { x: { state: 'ok' } }), ['x=ok'], 'over 40 chars apart');
+  assert.deepEqual(missingSourceStates(`ok ${'。'.repeat(38)} X`, { x: { state: 'ok' } }), []);
+  assert.deepEqual(missingSourceStates('xbox ok', { x: { state: 'ok' } }), ['x=ok'], 'x inside a word');
+  assert.deepEqual(missingSourceStates('推特：unreachable；YouTube partial；HN ok；Hacker News 也是 ok；网页搜索 ok；Reddit：partial',
+    { x: { state: 'unreachable' }, youtube: { state: 'partial' }, hackernews: { state: 'ok' }, grounding: { state: 'ok' }, reddit: { state: 'partial' } }), []);
   assert.equal(engineOutputPath(E2E5_ENGINE_HEAD), 'D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-20261130/engine.json');
   assert.equal(engineOutputPath('run.ps1 --output data/e.json', 'D:/ops/'), 'D:/ops/data/e.json');
   assert.equal(engineOutputPath('run.ps1 --output ~/e.json', 'D:/ops'), '~/e.json');
@@ -166,4 +179,35 @@ test('readSourceStatus reads only bounded local-drive files and skips everything
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('built-in web_fetch to walled sites is refused before any request, other hosts pass', () => {
+  const { blockedFetchRefusal, RESEARCH_TASK_RULES } = researchMod;
+  assert.deepEqual(RESEARCH_TASK_RULES.blockedFetchTools, ['web_fetch']);
+  // Trocador 会话 session-648a9598 第 47 轮 seq 3680、3681、3709、3715 原样参数（日志里 arguments 是 JSON 字符串），四次都卡约 10 秒后 fetch failed。
+  for (const args of [
+    '{"url":"https://www.reddit.com/r/Monero/comments/yja2t5/trocadorapp_launches_affiliate_system_with_api/.json"}',
+    '{"url":"https://old.reddit.com/r/Monero/comments/yja2t5/trocadorapp_launches_affiliate_system_with_api/"}',
+    '{"url":"https://www.reddit.com/r/Monero/comments/yja2t5/"}',
+    '{"url":"https://r.jina.ai/https://www.reddit.com/r/Monero/comments/yja2t5/"}',
+  ]) assert.match(blockedFetchRefusal('web_fetch', args), /不走代理.*research-routing.*派 Reddit 单.*last30days 引擎单/, args);
+  for (const url of ['https://redd.it/yja2t5', 'https://www.x.com/monero', 'https://x.com/i/status/1', 'https://mobile.twitter.com/a',
+    'https://m.youtube.com/watch?v=1', 'https://youtu.be/abc', 'https://YouTube.com/@x', 'https://r.jina.ai/x.com/monero',
+    'https://r.jina.ai/http://old.reddit.com/r/Monero']) {
+    assert.ok(blockedFetchRefusal('web_fetch', { url }), url);
+  }
+  // 经 tool_call 包一层的同样拦；直接执行模式的提示改为自己按技能做。
+  assert.ok(blockedFetchRefusal('tool_call', { name: 'web_fetch', arguments: { url: 'https://www.reddit.com/r/Monero/' } }));
+  const direct = blockedFetchRefusal('web_fetch', { url: 'https://www.reddit.com/r/Monero/' }, true);
+  assert.match(direct, /playwright-mychrome.*reddit_capture.*PowerShell 跑 last30days 的 run\.ps1/);
+  assert.doesNotMatch(direct, /派单/);
+  // seq 3708 的 trocador.app 当时直连 200，照常放行；相似域名、非抓取工具、解析不了的参数和 URL 都放行。
+  for (const url of ['https://trocador.app/en/docs/', 'https://github.com/monero-project/monero', 'https://notreddit.com/r/a',
+    'https://x.company.com/a', 'https://r.jina.ai/https://trocador.app/en/docs/', 'not a url', 'https://r.jina.ai/']) {
+    assert.equal(blockedFetchRefusal('web_fetch', { url }), undefined, url);
+  }
+  assert.equal(blockedFetchRefusal('web_search', { url: 'https://www.reddit.com/' }), undefined);
+  assert.equal(blockedFetchRefusal('web_fetch', '{bad json'), undefined);
+  assert.equal(blockedFetchRefusal('web_fetch', {}), undefined);
+  assert.equal(blockedFetchRefusal('tool_call', { name: 'web_fetch' }), undefined);
 });

@@ -31,6 +31,13 @@ export const RESEARCH_TASK_RULES = {
   // 派过调研采集单后，最终答复必须有的小标题（每组任一写法即可；英文会话认英文标题）。
   finalHeadings: [['来源原话', 'Source quotes', 'Quotes from sources'], ['已核实事实', 'Verified facts'],
     ['个人看法', 'Personal views?', 'Personal opinions?', 'My view', 'Opinion']],
+  // source_status 的来源名在最终答复里的常见写法（不分大小写，key 本身总算）；状态值要和其中一个写在同一行、相距 40 字以内。
+  sourceAliases: { x: ['推特', 'twitter'], youtube: [], hackernews: ['HN', 'Hacker News'], reddit: [], grounding: ['网页搜索', '网页'] },
+  sourceStateGap: 40,
+  // 规划端的内置抓取（DSH 的 web_fetch，参数 url；也会经 tool_call 包一层）直连、不走代理，抓这些站点每次卡约 10 秒后 fetch failed
+  // （Trocador 会话 session-648a9598 第 47 轮）。子域名也算；r.jina.ai 转抓它们的同样拦。
+  blockedFetchTools: ['web_fetch'],
+  blockedFetchHosts: ['reddit.com', 'redd.it', 'x.com', 'twitter.com', 'youtube.com', 'youtu.be'],
   // engine.json 超过这个大小不读。
   maxEngineBytes: 5 * 1024 * 1024,
 };
@@ -75,6 +82,26 @@ export function xFlowRefusal(task) {
     '只刷新一次、遇拦截停止、不用 OpenCLI 做写操作这些约束照常保留。';
 }
 
+// 内置抓取指向被墙站点（含经 r.jina.ai 转抓）时返回拒绝说明，规划和直接执行两种模式都拦（哪种模式下都抓不到），提示语分开写；
+// 参数或 URL 解析不了就放行。
+export function blockedFetchRefusal(name, args, direct = false) {
+  let parsed = args;
+  try { if (typeof args === 'string') parsed = JSON.parse(args); } catch { return; }
+  if (name === 'tool_call') return blockedFetchRefusal(parsed?.name, parsed?.arguments, direct);
+  if (!RESEARCH_TASK_RULES.blockedFetchTools.includes(name) || typeof parsed?.url !== 'string') return;
+  const host = (url) => { try { return new URL(url).hostname.toLowerCase(); } catch { return ''; } };
+  let target = host(parsed.url);
+  if (target === 'r.jina.ai') {
+    const inner = parsed.url.replace(/^[^:/]*:\/\/[^/]+\/+/, '');
+    target = host(/^[a-z][a-z0-9+.-]*:\/\//i.test(inner) ? inner : `https://${inner}`);
+  }
+  if (!RESEARCH_TASK_RULES.blockedFetchHosts.some(h => target === h || target.endsWith(`.${h}`))) return;
+  return `${name}: 内置网页抓取直连、不走代理，读不到 ${target}（Reddit、X、YouTube 及经 r.jina.ai 转抓的这些站点都会卡约 10 秒后 fetch failed），` +
+    '这次没有发请求。请先用 skill 加载 research-routing 技能，' + (direct
+      ? '再按技能自己做：Reddit 用已登录 Chrome 的 playwright-mychrome（或 reddit_capture）；X 和 YouTube 用 PowerShell 跑 last30days 的 run.ps1。'
+      : '再按技能派单：Reddit 派 Reddit 单，交执行端用已登录的 Chrome 抓；X 和 YouTube 派 last30days 引擎单。');
+}
+
 // 最终答复缺的小标题：要求出现在行首（可带 #、列表符号、**、【、编号）。
 export function missingResearchHeadings(text) {
   return RESEARCH_TASK_RULES.finalHeadings.filter(names =>
@@ -100,10 +127,16 @@ export function readSourceStatus(file, maxBytes = RESEARCH_TASK_RULES.maxEngineB
   } catch { return; }
 }
 
-// engine.json 的 source_status 里、最终答复没有原样写出的状态值（如 x=unreachable）。
+// engine.json 的 source_status 里、最终答复没有原样写出的状态值（如 x=unreachable）：状态值要和来源名（或别名）在同一行、相距 40 字以内，
+// 只写“一切 ok，部分 partial”不算（e2e7 第 5 条）。
 export function missingSourceStates(text, sourceStatus) {
   if (!sourceStatus || typeof sourceStatus !== 'object') return [];
-  return Object.entries(sourceStatus).filter(([, value]) => typeof value?.state === 'string' && value.state &&
-    !new RegExp(`(?<![A-Za-z_-])${value.state.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z_-])`, 'i').test(text ?? ''))
-    .map(([source, value]) => `${source}=${value.state}`);
+  const { sourceAliases, sourceStateGap: gap } = RESEARCH_TASK_RULES;
+  const word = (s) => `(?<![A-Za-z0-9_-])${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-])`;
+  return Object.entries(sourceStatus).filter(([source, value]) => {
+    if (typeof value?.state !== 'string' || !value.state) return false;
+    const name = `(?:${[source, ...(sourceAliases[source.toLowerCase()] ?? [])].map(word).join('|')})`;
+    const state = word(value.state);
+    return !new RegExp(`${name}[^\\n]{0,${gap}}?${state}|${state}[^\\n]{0,${gap}}?${name}`, 'i').test(text ?? '');
+  }).map(([source, value]) => `${source}=${value.state}`);
 }
