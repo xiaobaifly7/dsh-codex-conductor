@@ -946,6 +946,16 @@ function failureReceipt(value, cause) {
     (files > 0 ? '先用 git status 或对比文件确认现状。' : '');
 }
 
+// 核验员把原验收条目改写着报、没按核验清单逐条回报时，必验条目对不上任何一行，codex_review 会拒绝；结束时就说清，免得规划端以为插件没关联上。
+function unmappedVerificationAdvice(value) {
+  const acceptance = value.context?.acceptance;
+  const rows = (value.structured ?? value.report)?.criteria;
+  if (!Array.isArray(acceptance) || !Array.isArray(rows)) return '';
+  const missing = acceptance.flatMap((item, i) => /^原验收第 \d+ 条（必须实测）/.test(item) && !reportRowOf(acceptance, rows, i + 1) ? [i + 1] : []);
+  return missing.length ? `\n这份核验报告 ${rows.length} 行、核验清单 ${acceptance.length} 条，没有逐条对应：清单第 ${missing.join('、')} 条（必验）找不到对应行，` +
+    `不能作为原任务必验条目的依据。需要时对 ${value.context.verification_of} 再派 codex_verify，focus 写明“criteria 按核验清单逐条回报，条数与清单相同”。` : '';
+}
+
 function blockedVerificationAdvice(value) {
   const source = value.context?.verification_of;
   if (!source) return '';
@@ -968,7 +978,9 @@ function blockedVerificationAdvice(value) {
 // readOnly：这次是不是只读任务；host_access=true、write=false 的任务沙箱是 danger-full-access，只能由调用方告知
 export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false } = {}) {
   const blocking = blockingState(value);
-  if (blocking.next_action === 'done') return `独立核验已记录（${value.verification_status}）。本轮已关闭；完整依据可用 codex_output artifact=review 重读。`;
+  if (blocking.next_action === 'done') return `独立核验已记录（${value.verification_status}）。本轮已关闭；完整依据可用 codex_output artifact=review 重读。` +
+    (emptyResult(value) ? `注意：这一单交付的是空结果（报告：「${String(emptyResult(value)).slice(0, 80)}」），核验确认的是空结果属实，不是取到了内容。` +
+      '向用户汇报写“核验通过但结果为空”，并说明缺了什么，不要说成验收全部通过。' : '');
   if (value.error_kind === 'provider_permanent') {
     const target = value.context?.verification_of;
     // 执行端锁定 Gemini 时改传 engine 不生效，照旧建议换 Codex 只会让规划端接着派注定失败的 Gemini 任务。
@@ -1008,7 +1020,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       : '检测到范围外或与其他任务重叠的仓库变化，请核对验收证据。')
       : value.verification_integrity === 'unavailable' ? 'Git 状态完整性比对不可用（例如非 Git 目录或查询超时）。' : '') +
     (value.verification_unchecked_files > 0 ? `有 ${value.verification_unchecked_files} 个文件的内容未比对，请核对对应验收证据。` : '') +
-    `先机械核对抽查条数、出处与证据是否齐全，再按原任务验收标准用 codex_review 记录原任务 ${value.context.verification_of}（核验任务本身不复核、不再核验）；发现不属实或无法确认的结论时记录差距，不把核验结束当作全部通过。` + blockedVerificationAdvice(value);
+    `先机械核对抽查条数、出处与证据是否齐全，再按原任务验收标准用 codex_review 记录原任务 ${value.context.verification_of}（核验任务本身不复核、不再核验）；发现不属实或无法确认的结论时记录差距，不把核验结束当作全部通过。` + blockedVerificationAdvice(value) + unmappedVerificationAdvice(value);
   if (plannerReads === 'products') return nextStep(value, acceptance, resumed, { readOnly, plannerAnswers, ownerDecisions })
     .replace('用只读检查逐条核验', '先对产物做机械核对，逐条检查')
     .replace('先用 git status 或对比文件确认现状', '先用 git status 核对文件列表，内容核对交给 codex_verify')
@@ -1122,12 +1134,43 @@ const MARK = { met: '✓', not_met: '✗', blocked: '⛔' };
 // 每条证据最多显示的字数：Codex 的答复本来就不是完成证据，全文留在 runner 任务目录的 last_message.txt
 const EVIDENCE_LIMIT = 800;
 
+// 报告概述里写明没取到内容（11-30 4148c8e6：取得正文 0 篇、评论 0 条的单核验通过，被规划端汇报成“所有验收条目都通过”）。
+// shortcut: 只看报告 summary 的措辞，报告没有专门标空结果的字段；执行端没写明为空时识别不到，要可靠得给报告加结构化字段。
+// 0 必须紧跟“取得”等词和可选的名词，中间不隔数字、标点或“失败、去重”这类词；另有“取得 50 条”“其余 38 条已保存”这类正数计数时不算空
+// （PR #141 审查：“取得 40 篇正文，失败 0 篇”“取得帖子 50 条、评论 0 条”曾被标成空结果）。
+const EMPTY_RESULT = /空结果|零记录|结果为空|(?:取得|采到|拿到|获取|读到)(?:(?!失败|去重|缺失|重复|错误|异常)[^\d。；;，,、：:\n]){0,12}?(?<![\d.])(?:0|零)\s*(?:条|篇|个|帖|项)|未(?:能)?(?:取得|采到|拿到|获取)[^\d。；;，,、\n]{0,10}(?:正文|评论|帖子|数据|内容|记录|结果)/;
+const NONEMPTY_COUNT = /(?<!未|未能|没有)(?:取得|采到|拿到|获取|读到|保存|写入|其余|共)[^\d。；;，,、\n]{0,8}?[1-9]\d*\s*(?:条|篇|个|帖|项)|[1-9]\d*\s*(?:条|篇|个|帖|项)[^。；;，,、\n]{0,8}(?:已保存|已写入|已取得)/;
+export const emptyResult = (value) => {
+  const summary = (value?.structured ?? value?.report)?.summary;
+  return typeof summary === 'string' && !NONEMPTY_COUNT.test(summary) ? summary.match(EMPTY_RESULT)?.[0] : undefined;
+};
+// 同一完成任务已完成几次独立核验（自动核验也算）后，不再接受手动 codex_verify。
+const VERIFY_LIMIT = 3;
+const READBACK_TASK = /(?:原样|逐字|全文|原文|正文|内容要点)[^。\n]{0,20}(?:贴|带回|搬|打印|交回|回报)|(?:贴|带回|搬运|交回)[^。\n]{0,12}(?:正文|全文|原文|内容)/;
+// 任务书里有读回以外的动作（对照、翻译、汇总……）就不是读回单。
+const BEYOND_READBACK = /对照|比对|核对|核实|翻译|改写|重写|汇总|总结|统计|分析|整理|转换|生成|修改|修正|补采|补充|计算|筛选|去重|校对|检查|评估/;
+const TASK_PATH = /(?:[A-Za-z]:[\\/]|\/)?[\w.-]+(?:[\\/][\w.-]+)+\.[A-Za-z0-9]+/g;
+// 父单产物在它结束后有没有被改过（别的写单、脚本都算）：清单不全、来源不是快照或文件读不到时判断不了，按改过处理。
+function productsUntouchedSince(job) {
+  const files = job.files_changed;
+  if (!Array.isArray(files) || (job.files_changed_total ?? files.length) !== files.length || typeof job.finished_at !== 'number' ||
+      typeof job.cwd !== 'string' || !String(job.files_changed_source ?? '').includes('snapshot')) return false;
+  const cwd = process.platform === 'win32' ? job.cwd.replace(/^\/mnt\/([a-z])(?=\/|$)/i, (_m, d) => `${d}:`) : job.cwd;
+  return files.every(({ path: file, change } = {}) => {
+    if (typeof file !== 'string') return false;
+    const info = lstatSync(path.resolve(cwd, file), { throwIfNoEntry: false });
+    return change === 'deleted' ? !info : info?.isFile() && info.mtimeMs / 1000 <= job.finished_at;
+  });
+}
+// 算进核验上限的：原任务结束后完成的核验；有条目受阻（环境原因等）的不算，环境恢复后还能再核验。
+const countsTowardVerifyLimit = (job, source) => job.context?.verification_of === source.job_id && job.execution_status === 'completed' &&
+  job.finished_at > (source.finished_at ?? 0) && !(job.criteria_counts?.blocked > 0);
 function continuationError(message) {
   return new Error(`续接未启动：${message}\ncontinuation_ready=false`);
 }
 
 // 一行摘要，任务表的 detail 和结果第一行都以它开头，如 completed · 12 met / 1 blocked · 3 files · 148 s
-function summaryLine(value) {
+export function summaryLine(value) {
   const criteria = value.report?.criteria ?? [];
   const counts = Object.keys(MARK).map((s) => [s, criteria.filter((c) => c.status === s).length])
     .filter(([, n]) => n).map(([s, n]) => `${n} ${s}`).join(' / ');
@@ -1135,7 +1178,7 @@ function summaryLine(value) {
   const done = value.status === 'completed';
   const summary = [String(value.status), done ? counts : value.error_kind, done && files !== undefined && `${files} files`,
     typeof value.duration_s === 'number' && `${Math.round(value.duration_s)} s`,
-    ['verified', 'accepted_deviations'].includes(value.verification_status) && `已核验 ${value.verification_status}`,
+    ['verified', 'accepted_deviations'].includes(value.verification_status) && `已核验 ${value.verification_status}${emptyResult(value) ? '（结果为空）' : ''}`,
     done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_attention' && '待关注',
     done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_verification' && '待核验',
     done && value.verification_status === 'needs_changes' && '核验待修',
@@ -1165,7 +1208,11 @@ function details(rest) {
     (listed.map((f) => `${f.path}(${f.change})`).join('、') || '无') +
     (shown > listed.length ? `；此处只显示前 ${listed.length} 个，完整清单用 codex_output（artifact: "result"）查看` +
       (rest.out_of_scope?.length ? `；其中超出 scope 的：${rest.out_of_scope.join('、')}` : '') : '');
-  return [rest.cwd && `任务目录：${rest.cwd}`, files,
+  // runner 按派单记录归给同时运行的写单的快照改动：照样列出，免得那一单没报时没人看见。
+  const elsewhere = rest.files_changed_elsewhere?.length && `未算进本单的快照改动（共 ${rest.files_changed_elsewhere_total ?? rest.files_changed_elsewhere.length} 个，` +
+    '位于同时运行的写单 scope 内，按派单记录归给它们；不在那一单报告里的，按本单范围外改动核实）：' +
+    rest.files_changed_elsewhere.slice(0, FILES_SHOWN).map((f) => `${f.path}(${f.change}) → ${f.job_id}`).join('、');
+  return [rest.cwd && `任务目录：${rest.cwd}`, files, elsewhere,
     rest.continuation_ready === false && 'continuation_ready=false',
     rest.context?.verification_of && `独立核验任务；核验对象：${rest.context.verification_of}`,
     rest.execution_status && `执行：${rest.execution_status}；报告：${rest.report_status}；执行端自报检查：${rest.review_status}`,
@@ -1559,6 +1606,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const row = i >= 0 ? reportRowOf(acceptance, full.structured.criteria, i + 1) : undefined;
     return row?.status === 'not_met' ? { job_id: latest.job_id, row: i + 1 } : undefined;
   }
+  // 续接没改任何文件、上一轮已核验通过且必验条目判 met：产物就是上一轮核验过的那份，必验条目沿用那次核验，不再自动派核验。
+  // 11-30 b2327440：两单 0 文件的续接各被自动核验一次，其中一次把显示占位误判成正文缺词，又引出 3 单返工、约 6 分钟。
+  // 0 文件只在来自快照、且没有改动挪给并行写单时可信：只有补丁事件时，shell 或脚本覆盖的产物不计数（PR #141 审查）。
+  async function verifiedUnchangedParent(job, signal) {
+    const parentId = parentOf(job);
+    const required = mustVerifyCriteria(job);
+    if (!parentId || !required.length || job.files_changed_total !== 0 || job.files_changed?.length || job.write_paths?.length ||
+        !String(job.files_changed_source ?? '').includes('snapshot') || job.files_changed_elsewhere_total || job.files_changed_elsewhere?.length) return false;
+    const parent = await conductor.waitJob(parentId, 0, signal).catch(() => undefined);
+    const review = parent?.verification;
+    if (!review || !['verified', 'accepted_deviations'].includes(review.status) || unknownState(parent) ||
+        !owns(job.context?.owner, parent.context?.owner) || !Array.isArray(parent.context?.acceptance) || !Array.isArray(review.criteria) ||
+        !productsUntouchedSince(parent)) return false;
+    return required.every(({ criterion }) => {
+      const at = parent.context.acceptance.indexOf(criterion);
+      return at >= 0 && parent.context.acceptance.lastIndexOf(criterion) === at &&
+        review.criteria.some(c => c?.index === at + 1 && c.status === 'met');
+    });
+  }
   async function criterionSupport(source, owner, log, signal, checkOpen, strictLookup = false) {
     const flagged = flaggedCriteria(source);
     const required = mustVerifyCriteria(source);
@@ -1568,6 +1634,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const openTargets = checkOpen ? targets : new Map();
     if (!flagged.length && !required.length) return { support, openSupport };
     const add = (map, key, kind) => { (map[key] ??= []).includes(kind) || map[key].push(kind); };
+    if (await verifiedUnchangedParent(source, signal)) for (const f of required) add(support, f.key, 'must_verify');
     if (hasUserReply(log, source, owner, cfg.autoResume.message)) {
       for (const f of flagged) add(support, f.key, 'user');
       for (const key of openTargets.keys()) add(openSupport, key, 'user');
@@ -1608,6 +1675,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       job.finished_at > (source.finished_at ?? 0) &&
       (job.context?.verification_of ? unit.has(job.context.verification_of) : unit.has(job.job_id)));
     const status = jobStatusLookup(signal);
+    const unmapped = new Map();
     for (const job of later.slice(0, 10)) {
       const full = await lookup(status(job.job_id));
       if (!full) continue;
@@ -1633,6 +1701,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             key = matches[0].key;
           }
           const row = key && reportRowOf(acceptance, report.criteria, i + 1);
+          // 核验报告没按核验清单逐条回报（11-30 有 3 单把原验收条目改写着报），必验条目对不上，回执要说清原因。
+          if (!row && required.some(f => f.key === key)) unmapped.set(full.job_id, { job_id: full.job_id, rows: report.criteria.length, items: acceptance.length });
           if (row && openTargets.has(key)) add(openSupport, key, 'verification');
           if (row?.status !== 'met') return;
           if (flagged.some(f => f.key === key)) add(support, key, 'verification');
@@ -1652,7 +1722,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }
       }
     }
-    return { support, openSupport, runningVerification };
+    return { support, openSupport, runningVerification, unmappedVerifications: [...unmapped.values()],
+      verificationsDone: jobs.filter(job => countsTowardVerifyLimit(job, source)).length };
   }
   async function undecidedOwnerBlockers(source, owner, signal, blockers = source.structured?.blockers) {
     const pending = new Set(ownerBlockerIds(blockers));
@@ -2375,6 +2446,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (cfg.autoVerify === 'off' || disposed) return value;
     const id = value.job_id;
     if (!eligibleForAutoVerification(value)) return value;
+    if (!flaggedCriteria(value).length && await verifiedUnchangedParent(value, exec?.signal)) return value;
     const owner = lastSuccessor(aliases, value.context.owner) ?? value.context.owner;
     const ownerAgent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
     // Catch-up cannot infer a stop boundary from an unloaded owner's ID alone.
@@ -3631,6 +3703,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
       const unknown = Object.keys(args ?? {}).filter(key => !Object.hasOwn(runTool.parameters.properties, key));
       if (unknown.length) throw new Error(`codex_run: 未知参数 ${unknown.join(', ')}；codex_run 的任务正文写在 task，不是 prompt/message/content`);
+      // 只在可能是读回单时才 await，免得普通派单多让出一拍、打乱与 gemini_write 的启动互斥。
+      const readback = readbackCandidate(args) ? await readbackRefusal(args, exec) : undefined;
+      if (readback) throw new Error(readback);
       if (args.fresh !== undefined && typeof args.fresh !== 'boolean') throw new Error('codex_run: fresh 必须是布尔值');
       if (args.model !== undefined && (typeof args.model !== 'string' || !args.model.trim())) throw new Error('codex_run: model 必须是非空字符串');
       // 配置的模型带提供方前缀时，网关按前缀选通道；3 单裸名 gpt-6.2 被转到未登录的通道，各自重试了 10 分钟。
@@ -3676,6 +3751,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     },
   };
   ctx.tools.register(runTool);
+
+  async function countedVerifications(source, owner, signal) {
+    const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), verification_of: source.job_id, limit: 20 }, signal).catch(() => undefined);
+    return (Array.isArray(page?.jobs) ? page.jobs : []).filter(job => countsTowardVerifyLimit(job, source));
+  }
 
   async function verificationWriters(source, signal) {
     const monitored = [source.cwd, ...(source.scope_paths ?? source.scope ?? []),
@@ -3881,6 +3961,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (existing) {
           receipt.resolve({ value: existing, existing: true });
           return reuseVerification(id, existing);
+        }
+        if (!automatic && cfg.verificationReuse) {
+          // 原任务结束后就不再变（返工是新的续接单），同一单反复核验只会重复同样的结论；设上限，免得因格式对不上一直重派。
+          const done = await countedVerifications(source, owner, exec?.signal);
+          if (done.length >= VERIFY_LIMIT) {
+            throw new Error(`codex_verify: ${id} 已完成 ${done.length} 次独立核验（${done.map(job => job.job_id).join('、')}），不再派第 ${done.length + 1} 次。` +
+              '按已有核验结论用 codex_review 记录：仍缺依据的条目改记 needs_changes，或用 accepted_deviations 保留原状态并写明原因；向用户如实说明哪一条没核验成。');
+          }
         }
         const writers = await verificationWriters(source, exec?.signal);
         if (writers.length) {
@@ -4459,7 +4547,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
       const plannerDecides = cfg.ownerDecisions === 'planner' && ['accepted_deviations', 'needs_changes'].includes(args.status);
       const prepared = prepareReview(args, { ...source, evidenceLevel: level, openLevel, historicalGapReview: cfg.historicalGapReview, ...supports,
-        noVerification: cfg.verificationReuse && withoutVerificationProduct(source) });
+        noVerification: cfg.verificationReuse && (withoutVerificationProduct(source) || supports?.verificationsDone >= VERIFY_LIMIT) });
       if (args.status === 'verified') {
         const sample = await sampleNotMet(source, owner, exec?.signal).catch(() => { exec?.signal?.throwIfAborted(); });
         if (sample && !(typeof args.notes === 'string' && args.notes.includes(`sample:${sample.job_id}`))) {
@@ -5248,6 +5336,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const guardError = (exec, error) => inWorkspace(sessionCwd(exec), cfg.roots)
     ? cfg.plannerReads === 'products' ? `[codex-conductor] 护栏判定出错。${PRODUCT_DENY_HINT}`
       : `[codex-conductor] 护栏判定出错，已拒绝：${error?.message ?? error}` : undefined;
+  // 只读单的任务只是把本会话已完成任务的产物原样贴回：规划端能直接读，不必派单（11-30 X、Reddit 两会话各为此多派 2–3 单并挂核验）。
+  // shortcut: 只认任务书里写出的路径和“原样/全文…贴回”这类说法；任务书改写成别的说法时不拦，等真实漏网样本再扩词。
+  const readbackCandidate = (args) => cfg.plannerReads === 'products' && args?.write !== true && typeof args?.task === 'string' && READBACK_TASK.test(args.task) && !BEYOND_READBACK.test(args.task);
+  async function readbackRefusal(args, exec) {
+    if (!exec?.agent?.id) return;
+    const [cwd, directories] = productReadLocation(exec);
+    const base = typeof args.cwd === 'string' && args.cwd ? args.cwd : cwd;
+    const files = [...new Set(args.task.match(TASK_PATH) ?? [])].map(file => file.replace(/[.:]+$/, ''));
+    const readable = [];
+    for (const file of files) {
+      const target = path.isAbsolute(file) || /^[A-Za-z]:[\\/]/.test(file) ? file : `${base.replace(/[\\/]+$/, '')}/${file}`;
+      let denied;
+      try { denied = await productReads.check({ ...exec, name: 'read', arguments: { path: target } }, cwd, directories); } catch { continue; }
+      if (denied === undefined) readable.push(file);
+    }
+    if (!readable.length) return;
+    return `codex_run: 这一单只是把已有产物读回：${readable.join('、')} 是本会话已完成任务的产物，规划端直接用 read / grep 读，` +
+      '不必派单读回，也不必给读回单挂核验。要 Codex 在这些产物上再加工（改写、汇总、补核），把要做的事写进 task，write 按需要传。';
+  }
   const productReadLocation = (exec) => {
     const cwd = ctx.get?.('workingDirectory')?.get(exec.agent.session) ?? sessionCwd(exec);
     const location = ctx.get?.('sessionPersistence')?.locate?.(exec.agent.session.header);

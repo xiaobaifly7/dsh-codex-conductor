@@ -2058,9 +2058,43 @@ def evidence_event_path(cwd, path, root, windows_root=None):
         return False
 
 
-def files_changed(root, before, event_changes, scope=None, ignore=None):
+def concurrent_writer_roots(run_dir, own_roots):
+    """Write-lock roots of the other writers running now, as (normalized root, job id) pairs.
+    Only a writer that took its locks (write_locks; start_job writes prompt.txt at submit, so a queued writer has
+    one too) and is still alive with no result counts. One that ended during this run, or whose roots nest with
+    own_roots (the locks keep it from ever running beside this job, e.g. a whole-cwd writer), does not."""
+    own = [Path(tree_key(p)) for p in own_roots]
+    directories = list(job_directories())
+    runs = HOME / "runs"
+    if runs.exists():
+        directories.extend(d for d in runs.iterdir() if d.is_dir())
+    roots = []
+    for job_dir in directories:
+        if job_dir == run_dir:
+            continue
+        try:
+            if (job_dir / "result.json").exists() or not (job_dir / "write_locks").exists() or \
+                    all(recorded_pid(job_dir / name) is None for name in ("worker.pid", "codex.pid")):
+                continue
+            task = task_record(job_dir)
+            if not task.get("cwd"):
+                continue
+            other = list(write_lock_roots(task["cwd"], task.get("sandbox"), task.get("writable_roots"),
+                                          task.get("context"), task.get("scope")).values())
+            if any(Path(tree_key(p)).is_relative_to(o) or o.is_relative_to(Path(tree_key(p))) for p in other for o in own):
+                continue
+            roots.extend((normalized_path(os.path.realpath(p)), job_dir.name) for p in other)
+        except (OSError, ValueError, TypeError):
+            continue
+    return roots
+
+
+def files_changed(root, before, event_changes, scope=None, ignore=None, own_roots=None, foreign_roots=None):
     """What a writer touched: a snapshot diff catches shell writes too; events only cover Codex's patch tool.
-    Paths matching an ignore regex (files other processes keep writing) are dropped before the 300-entry cap."""
+    Paths matching an ignore regex (files other processes keep writing) are dropped before the 300-entry cap.
+    A snapshot-only change outside own_roots but inside another concurrent writer's lock root belongs to that
+    writer by its dispatch record (11-30: two parallel jobs under one cwd each listed the other's 15 files as
+    out of scope); it moves to files_changed_elsewhere instead of being dropped silently."""
     root = os.path.realpath(root)
     scope = [os.path.realpath(s) for s in scope] if scope else scope
     try:
@@ -2093,9 +2127,26 @@ def files_changed(root, before, event_changes, scope=None, ignore=None):
         source = "codex_events"
     patterns, warnings = ignore_patterns(ignore)
     changes = [(p, k) for p, k in changes if not any(rx.search(p) for rx in patterns)]
+    elsewhere = []
+    if foreign_roots and own_roots:
+        inside = lambda path, base: path == base or path.startswith(base.rstrip(os.sep) + os.sep)
+        own = [normalized_path(os.path.realpath(r)) for r in own_roots]
+        kept = []
+        for p, k in changes:
+            full = normalized_path(os.path.join(root, p))
+            # Codex's own patch-tool events and anything inside this job's roots stay this job's.
+            owner = None if p in events or any(inside(full, r) for r in own) else \
+                next((job for r, job in foreign_roots if inside(full, r)), None)
+            if owner:
+                elsewhere.append({"path": p, "change": k, "job_id": owner})
+            else:
+                kept.append((p, k))
+        changes = kept
     changes.sort()
+    elsewhere.sort(key=lambda c: c["path"])
     return {"files_changed": [{"path": p, "change": c} for p, c in changes[:300]],
             "files_changed_total": len(changes), "files_changed_source": source,
+            **({"files_changed_elsewhere": elsewhere[:300], "files_changed_elsewhere_total": len(elsewhere)} if elsewhere else {}),
             **({"ignore_warnings": warnings} if warnings else {})}
 
 
@@ -2848,6 +2899,8 @@ def execute(args, prompt, run_dir):
                         waiting = True
                     delay = 0.25 if deadline is None else min(0.25, max(0, deadline - time.monotonic()))
                     time.sleep(delay)
+                with suppress(OSError):  # other writers' attribution reads it: this job now holds its locks
+                    (run_dir / "write_locks").write_text(str(time.time()))
             except OSError as error:
                 return {**base, "status": "failed", "error_kind": "runner_error", "error": str(error),
                         "retryable": False, "attempts": 0, "duration_s": round(time.time() - started, 1)}
@@ -2875,7 +2928,13 @@ def execute(args, prompt, run_dir):
                 return {}
             events = [(path, kind) for path, kind in event_changes if not evidence_event_path(
                 args.cwd, path, base.get("evidence_dir"), base.get("evidence_dir_windows"))]
-            result = files_changed(args.cwd, before, events, scope, ignore)
+            own = write_lock_roots(args.cwd, args.sandbox, getattr(args, "writable_roots", None),
+                                   getattr(args, "context", None), getattr(args, "scope", None))
+            try:
+                foreign = concurrent_writer_roots(run_dir, own.values()) if own else []
+            except OSError:
+                foreign = []
+            result = files_changed(args.cwd, before, events, scope, ignore, list(own.values()), foreign)
             if gemini:
                 result["files_changed_source"] = result["files_changed_source"].replace("codex_events", "gemini_events")
             return result
