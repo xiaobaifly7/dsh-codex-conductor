@@ -1375,6 +1375,25 @@ test('products mode refuses a read-only codex_run that only pastes back this ses
   assert.equal(h.calls.filter(([cmd]) => cmd === 'start').length, 5);
 });
 
+test('codex_continue rejects task, write and other undeclared arguments instead of silently rerunning the old task', async () => {
+  // 11-30 b2327440：规划端传 task 要执行端贴回正文、write:false 当只读；以前这些参数被丢弃，续接按原任务书重做了一遍。
+  const h = harness({ config: { startResult: { job_id: 'NEW', status: 'completed' } } });
+  h.finals.PARENT = { ...workflowSource('environment'), log_dir: '/logs/PARENT' };
+  const exec = { agent: agentAt('/work/current') };
+  await assert.rejects(h.tools.codex_continue.execute({ job_id: 'PARENT', resolution: '核验已结束', task: '把 summary.md 全文贴进报告', write: false }, exec),
+    /续接未启动：codex_continue: 不接受 task、write。续接沿用原任务书.*codex_run 新开一单.*直接用 read \/ grep 读文件[\s\S]*continuation_ready=false/);
+  assert.equal(h.calls.filter(([cmd]) => cmd === 'start').length, 0);
+  await h.tools.codex_continue.execute({ job_id: 'PARENT', resolution: '环境已经确认恢复' }, exec);
+  assert.equal(h.calls.filter(([cmd]) => cmd === 'start').length, 1);
+});
+
+test('codex_continue accepts every parameter its schema declares', async () => {
+  // 守住 CONTINUE_PARAMS 与 schema 同步：新加的参数没进白名单会被当成未声明参数拒绝。
+  const h = harness({});
+  const args = Object.fromEntries(Object.keys(h.tools.codex_continue.parameters.properties).map(key => [key, undefined]));
+  await assert.rejects(h.tools.codex_continue.execute(args, { agent: agentAt('/work/current') }), /job_id 无效/);
+});
+
 test('repeat guard settings validate fields and reach run, continue and verify argv', async (t) => {
   for (const [name, repeatFailureGuard, expected] of [
     ['defaults', undefined, ['on', '60', '2', '24']],
