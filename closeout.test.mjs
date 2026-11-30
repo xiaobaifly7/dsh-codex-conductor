@@ -376,15 +376,20 @@ test('pipeline: naming an earlier round of a rework chain depends on its latest 
   assert.deepEqual(speculativeBase(jobs, { since: 0, depends: job => job.job_id === 'A' }), expected);
 });
 
-// 第五轮审查：上游运行中被取消、留下了改动时，建立在它之上的下游没被要求复核；没留下产物的取消照旧不要求。
+// 第五轮审查：上游运行中被取消、留下了改动时，建立在它之上的下游没被要求复核；确认没留下改动的取消照旧不要求。
 test('pipeline: a cancelled upstream that left changes asks its downstream to re-verify', () => {
   const W = (id, o) => ({ job_id: id, cwd: 'F:/p', started_at: o.s, finished_at: o.f, execution_status: o.ex ?? 'completed', report_status: 'valid',
     verification_status: o.vs ?? 'unreviewed', verification: o.vt ? { time: o.vt, notes: o.notes } : undefined, ...o.extra,
     context: { write: true, ...(o.ctx ?? {}) } });
   const B = (o = {}) => W('B', { s: 2, f: 5, vs: 'verified', vt: 6, ctx: { speculative_on: ['A'] }, ...o });
   const A = (extra) => W('A', { s: 1, f: 4, ex: 'cancelled', extra });
-  assert.deepEqual(staleDownstream([A(), B()]), []);
-  for (const extra of [{ product_paths: ['F:/p/out.md'] }, { files_changed: [{ path: 'out.md' }] }, { diff_files: 2 }]) {
+  // 有确凿的“没有改动”信号（git 差异为空、快照记下 0 个改动）才不要求。
+  for (const extra of [{ diff_status: 'empty', diff_files: 0 }, { files_changed_total: 0 }]) {
+    assert.deepEqual(staleDownstream([A(extra), B()]), [], JSON.stringify(extra));
+  }
+  // 第六轮审查（r6/t7）：硬取消只写 diff_end，非 git 目录、关了 jobDiff、差异跳过或超时都没有改动列表，按留下了改动算。
+  for (const extra of [{ diff_status: 'not_git' }, {}, { diff_status: 'skipped' }, { diff_status: 'timeout' },
+    { product_paths: ['F:/p/out.md'] }, { files_changed: [{ path: 'out.md' }] }, { diff_status: 'captured', diff_files: 2 }]) {
     assert.deepEqual(staleDownstream([A(extra), B()]), [{ job_id: 'B', upstream: ['A'] }], JSON.stringify(extra));
   }
   // 写了 upstream: 理由，或取消之后重新核验过，就不再要求。

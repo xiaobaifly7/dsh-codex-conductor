@@ -273,6 +273,28 @@ export function redactLintExcerpt(text, literals = []) {
   return [...redactLintText(text, literals)].slice(0, 240).join('');
 }
 
+// 预检事件的 excerpt 只记规则命中的那段文字（hit.matched），不记整行：整行里的凭据写法补不完（第五、六轮审查每轮都有新漏网）。
+// 本身就是凭据的命中整段换成 <REDACTED>；命中两侧各带最多 20 字上下文，其中不含中文的 ASCII 串（≥4）一律遮掉，中文保留。
+// 没有 matched 的事件（M5 整单重复、M6 参数）同样只留中文和短 ASCII。按 Unicode 码点计，最多 240 个字符。
+const CREDENTIAL_SUBRULES = new Set(['M2a-private-key', 'M2a-secret-token', 'M2a-redact-literal']);
+const maskAscii = (text, literals) => redactLintText(text, literals).replace(/[!-~]{4,}/g, '<REDACTED>');
+export function predispatchExcerpt(hit, source, literals = []) {
+  const text = String(typeof source === 'string' ? source : hit?.excerpt ?? '').replace(/\r\n?/g, '\n');
+  const line = Number.isInteger(hit?.line) ? text.split('\n')[hit.line - 1] ?? '' : text;
+  const clip = (value) => [...value].slice(0, 240).join('');
+  const matched = typeof hit?.matched === 'string' ? hit.matched : '';
+  if (!matched) return clip(maskAscii(line, literals));
+  const shown = CREDENTIAL_SUBRULES.has(hit.subrule) ? '<REDACTED>' : redactLintText(matched, literals).replace(/\r?\n/g, ' ');
+  const at = line.indexOf(matched);
+  if (at < 0) return clip(shown);
+  // 截断处切开的 ASCII 串不足 4 个字符也遮：凭据的头尾几位不落盘。
+  const head = [...line.slice(0, at)], tail = [...line.slice(at + matched.length)];
+  let before = head.slice(-20).join(''), after = tail.slice(0, 20).join('');
+  if (head.length > 20) before = before.replace(/^[!-~]+/, '<REDACTED>');
+  if (tail.length > 20) after = after.replace(/[!-~]+$/, '<REDACTED>');
+  return clip(maskAscii(before, literals) + shown + maskAscii(after, literals));
+}
+
 function clipExcerpt(text, maxChars = 120) {
   const clean = String(text ?? '').replace(/\s+/gu, ' ').trim();
   const chars = [...clean];

@@ -4288,7 +4288,7 @@ def list_jobs(args):
              **({"final_message_repaired": j["final_message_repaired"]} if j.get("final_message_repaired") else {}),
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
              **{k: j[k] for k in ("conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",
-                                  "verification_version", "verification_scope") if k in j},
+                                  "verification_version", "verification_scope", "files_changed_total") if k in j},
              **({"verification_error": j["verification_error"]} if "verification_error" in j else {})} for j in page]
     next_offset = args.offset + len(page)
     if predispatch is not None:

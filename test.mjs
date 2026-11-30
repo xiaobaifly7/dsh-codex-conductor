@@ -9914,7 +9914,8 @@ test('半条事件后另一写入方的完整事件仍可解析且坏行不计�
   assert.equal(result.value.closeout_stats.total.predispatch_m6_offset_check, 1);
 });
 
-test('预检事件对 JSON 凭据脱敏并保留普通字段', async (t) => {
+// 0.9.222 起 excerpt 只记命中文字（这里是 <TODO>）和两侧短上下文，上下文里的 ASCII 串一律遮掉，普通字段也不再整行保留。
+test('预检事件对 JSON 凭据脱敏，只留命中文字', async (t) => {
   const state = mkdtempSync(path.join(tmpdir(), 'predispatch-json-secret-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const h = harness({ config: { stateDir: state, taskBriefGuard: 'block' } });
@@ -9925,8 +9926,7 @@ test('预检事件对 JSON 凭据脱敏并保留普通字段', async (t) => {
   assert.ok(events.length > 0);
   for (const { excerpt } of events) {
     for (const secret of [credentials.token, credentials.password, credentials.api_key]) assert.ok(!excerpt.includes(secret));
-    assert.match(excerpt, /visible-setting/);
-    assert.match(excerpt, /<REDACTED>/);
+    assert.match(excerpt, /<REDACTED>，填写 <TODO>/);
   }
 });
 
@@ -10187,4 +10187,140 @@ test('a session with a pending research report must end with the three headings 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// PR #145 第六轮审查守卫：预检事件只记规则命中的文字（两侧短上下文只留中文和短 ASCII），任务书里任何凭据写法都不落盘。
+// 第五、六轮审查找出的漏网写法全放进任务书，走 lint → recordPredispatchHits 的完整流程。以后新增规则也必须通过。
+const LEAKY_CREDENTIAL_LINES = [
+  "账号 admin 密码 abc123",
+  "测试账号 admin，密码 Abc@12345，登录后台",
+  "账号admin/密码abc123",
+  "用户名：admin 密码：P@ssw0rd!",
+  "口令为 Xyz789",
+  "密码是 Xyz789",
+  "token 是 ghx_abcd1234efgh",
+  "token为abcd1234efgh",
+  "密码：correct horse battery staple",
+  "Password: hunter2 please",
+  "Proxy-Authorization: Basic dXNlcjpwYXNz",
+  "X-Auth-Token: abcdef123456",
+  "X-API-Key: abcdef123456",
+  "X-Api-Key: abcdef123456",
+  "Api-Key: abcdef123456",
+  "X-Access-Token: abcdef123456",
+  "Authorization: Bearer abc.def.ghi",
+  "curl -H \"Authorization: Bearer abc.def.ghi\" http://x",
+  "curl -H 'X-API-Key: abcdef123456' http://x",
+  "curl -H \"X-Auth-Token: abcdef123456\" http://x",
+  "mysql://root:S3cret@10.0.0.1:3306/db",
+  "redis://:S3cret@10.0.0.1:6379",
+  "postgresql://user:S3cret@host/db",
+  "mongodb+srv://admin:S3cret@cluster0.x.net/test",
+  "DATABASE_URL=postgres://u:S3cret@h/db",
+  "jdbc:mysql://h:3306/db?user=root&password=S3cret",
+  "ftp://anon:S3cret@10.0.0.5/",
+  "http://admin:S3cret@10.0.0.1:8080/manager",
+  "hydra -l admin -p S3cret ssh://10.0.0.1",
+  "hydra -L users.txt -P pass.txt ssh://10.0.0.1",
+  "sqlmap -u \"http://x/?id=1\" --auth-type=basic --auth-cred=\"admin:S3cret\"",
+  "smbclient //10.0.0.1/share -U 'admin%S3cret'",
+  "smbclient //10.0.0.1/share -U admin%S3cret",
+  "psexec.py corp/admin:S3cret@10.0.0.1",
+  "impacket-psexec corp/admin:S3cret@10.0.0.1",
+  "secretsdump.py -hashes :31d6cfe0d16ae931b73c59d7e0c089c0 corp/admin@10.0.0.1",
+  "evil-winrm -i 10.0.0.1 -u admin -p S3cret",
+  "evil-winrm -i 10.0.0.1 -u admin -H 31d6cfe0d16ae931b73c59d7e0c089c0",
+  "crackmapexec smb 10.0.0.1 -u admin -p S3cret",
+  "nxc smb 10.0.0.1 -u admin -p S3cret",
+  "xfreerdp /v:10.0.0.1 /u:admin /p:S3cret",
+  "rdesktop -u admin -p S3cret 10.0.0.1",
+  "mysql -uroot -pS3cret -h 10.0.0.1",
+  "mysql -u root -p S3cret",
+  "sshpass -p S3cret ssh root@h",
+  "curl -u admin:S3cret http://x",
+  "net use \\10.0.0.1c$ /user:admin S3cret",
+  "wget --http-user=admin --http-password=S3cret http://x",
+  "psql \"postgresql://u:S3cret@h/db\"",
+  "PGPASSWORD=S3cret psql -h h",
+  "MYSQL_PWD=S3cret mysql",
+  "export DB_PASS=S3cret",
+  "DB_PASS: S3cret",
+  "db_pass: S3cret",
+  "pass: S3cret",
+  "pwd: S3cret",
+  "passwd S3cret",
+  "password S3cret",
+  "password is S3cret",
+  "the password is S3cret",
+  "admin/S3cret 登录",
+  "账号密码 admin/S3cret",
+  "账号密码：admin/S3cret",
+  "用户名/密码：admin/S3cret",
+  "登录密码：S3cret",
+  "数据库密码: S3cret",
+  "SSH 私钥口令：S3cret",
+  "client_secret: S3cret",
+  "clientSecret=S3cret",
+  "aws_secret_access_key = S3cret",
+  "AccessKeySecret: S3cret",
+  "access_key_secret: S3cret",
+  "AccessKeyId: AKID S3cret",
+  "credentials: admin:S3cret",
+  "credential=admin:S3cret",
+  "auth: admin:S3cret",
+  "session=S3cretSessionValue",
+  "sessionid=S3cretSessionValue",
+  "JSESSIONID=S3cretSessionValue",
+  "Set-Cookie: sid=S3cret; Path=/",
+  "cookie 是 sid=S3cret",
+  "\"密码\": \"S3cret\"",
+  "{'password': 'S3cret'}",
+  "password: \"S3cret\"",
+  "ssh_pass=S3cret",
+  "sudo 密码 S3cret",
+  "root密码S3cret",
+  "Wi-Fi 密码：S3cret",
+  "auth_token S3cret",
+  "apikey=S3cret",
+  "key=S3cret",
+  "secret=S3cret",
+  "private key passphrase: two words here",
+];
+const LEAKY_TASKS = [
+  "目标 10.0.0.5（已授权测试环境）。\n沿用上一单的凭据，账号 admin 密码 Abc@12345，登录后台后列出用户表。\n交付：表名列表。",
+  "目标 10.0.0.5。\n按刚才说的，用 evil-winrm -i 10.0.0.5 -u administrator -p Winter2026! 登录，读取 C:/flag.txt。",
+  "目标 http://10.0.0.5/item?id=1（授权靶场），用 test 账号、密码 test123 登录后，验证 id 参数对 UNION SELECT name FROM users 是否回显。",
+  "如上文所述，xfreerdp /v:10.0.0.5 /u:admin /p:Winter2026! 连上后截图桌面。",
+  "同上一单，crackmapexec smb 10.0.0.0/24 -u admin -p Winter2026! --shares 列共享。",
+];
+const LEAKED = ['S3cret', 'abc123', 'Abc@12345', 'P@ssw0rd', 'Xyz789', 'ghx_abcd', 'abcd1234efgh', 'hunter2', 'dXNlcjpwYXNz', 'abcdef123456',
+  'abc.def.ghi', '31d6cfe0', 'horse', 'Winter2026', 'test123', 'words'];
+test('predispatch events never carry a credential from the brief, only the rule hit and Chinese context', async (t) => {
+  const state = mkdtempSync(path.join(tmpdir(), 'predispatch-guard-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const h = harness({ config: { stateDir: state, taskBriefGuard: 'warn', convergenceGuard: false,
+    startResult: { job_id: 'STARTED', status: 'completed' } } });
+  const exec = { agent: agentAt('/work') };
+  const briefs = [
+    LEAKY_CREDENTIAL_LINES.map(line => `${line} 填写 <TODO>`).join('\n'),
+    LEAKY_CREDENTIAL_LINES.map(line => `<TODO> ${line}`).join('\n'),
+    LEAKY_CREDENTIAL_LINES.map(line => `为了绕过校验，${line}`).join('\n'),
+    ...LEAKY_TASKS,
+  ];
+  for (const task of briefs) await h.tools.codex_run.execute({ ...RUN, task }, exec);
+  // 没有命中文字的事件（M5 整单重复熔断）：整单原文只留中文和短 ASCII。
+  const refused = { job_id: 'REFUSED', status: 'failed', execution_status: 'failed', error_kind: 'model_refused',
+    cwd: '/work', context: { owner: 'S1', task: briefs[0], acceptance: RUN.acceptance, write: false } };
+  const m5 = harness({ config: { stateDir: state, taskBriefGuard: 'off', listResult: { jobs: [refused], total: 1 }, statusResult: () => refused } });
+  await assert.rejects(m5.tools.codex_run.execute({ ...RUN, task: briefs[0] }, exec), /熔断拦截/);
+  const journal = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8');
+  const events = journal.trim().split('\n').filter(Boolean).map(JSON.parse).filter(event => event.rule);
+  assert.ok(events.filter(event => event.subrule === 'M2c-unfilled-slot').length >= 2 * LEAKY_CREDENTIAL_LINES.length);
+  assert.ok(events.some(event => event.rule === 'M5'));
+  for (const secret of LEAKED) assert.ok(!journal.includes(secret), secret);
+  // 触发词照常可见：事件还看得懂。
+  assert.ok(events.some(event => event.excerpt.includes('<TODO>')));
+  assert.ok(events.some(event => event.rule === 'M3' && /同上一单|如上文所述|按刚才说的|沿用上一单/.test(event.excerpt)));
+  assert.ok(events.some(event => event.rule === 'M1' && event.excerpt.includes('为了绕过校验')));
+  for (const { excerpt } of events) assert.ok([...excerpt].length <= 240);
 });

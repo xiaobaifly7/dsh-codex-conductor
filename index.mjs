@@ -40,7 +40,7 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey } =
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
-const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, redactLintText, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
+const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, awaitingUser, engineOutputPath,
   readSourceStatus, missingSourceStates } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
@@ -2371,13 +2371,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (field?.startsWith('sources[')) raw = raw?.content ?? raw;
       const source = typeof raw === 'string' ? raw : hit.excerpt;
       const line = Number.isInteger(hit.line) ? hit.line : null;
-      const redacted = redactLintText(typeof source === 'string' ? source.replace(/\r\n?/g, '\n') : source, cfg.redactLiterals);
-      const snippet = line ? redacted.split('\n')[line - 1] : redacted;
       return { at: new Date().toISOString(), session_id: owner ?? null,
         rule: hit.rule, subrule: hit.subrule ?? null,
         severity: ['M1', 'M2', 'M3'].includes(hit.rule) && cfg.taskBriefGuard === 'warn' ? 'warn' : hit.severity ?? 'block', tool,
         field, task_line: field === 'task' ? line : null, field_line: line,
-        job_id: null, excerpt: [...(snippet ?? '')].slice(0, 240).join('') };
+        job_id: null, excerpt: predispatchExcerpt(hit, source, cfg.redactLiterals) };
     });
     updateCloseout(owner, {}, undefined, events);
   };

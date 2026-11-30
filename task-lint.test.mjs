@@ -23,6 +23,7 @@ test('模块导出契约：导出名与设计文档 3.1 节完全一致', () => 
       'lintGeminiWrite',
       'lintTaskBrief',
       'normalizedTaskIdentity',
+      'predispatchExcerpt',
       'redactLintExcerpt',
       'redactLintText',
     ],

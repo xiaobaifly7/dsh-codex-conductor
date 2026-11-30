@@ -505,8 +505,11 @@ export function speculativeBase(jobs, { verifyPrevious, buildsOn = [], depends =
 
 // 取消、基础设施失败、失败且没有有效报告的下游没有可复核的产出，不再列为待复核。
 // 运行中被取消、留下了改动的写单：产物没做完也没核验，建立在它之上的下游要复核。
+// 没有确凿的“没有改动”信号（git 差异为空，或快照记下 0 个改动）就按留下了改动算：runner 硬取消只写 diff_end，
+// 非 git 目录、关了 jobDiff、差异跳过或超时都拿不到改动列表。
 const cancelledWithChanges = (job) => job.execution_status === 'cancelled' &&
-  (job.product_paths?.length > 0 || job.files_changed?.length > 0 || job.diff_files > 0);
+  (job.product_paths?.length > 0 || job.files_changed?.length > 0 || job.diff_files > 0 ||
+    !(job.diff_status === 'empty' || job.files_changed_total === 0));
 const settledWithoutProduct = (job) => job.execution_status === 'cancelled' || infraFailed(job) ||
   (job.execution_status === 'failed' && job.report_status !== 'valid');
 
