@@ -377,6 +377,10 @@ export function reviewRejection(jobId, source, { fixed, problems, review }) {
     '\n结论和证据由你核验后填写，插件不会代填。';
 }
 
+// runner 标的 infra_failure：路由、上游、额度或登录、agy 租号失败，且没跑命令、没改文件。执行端没干活，不算一轮返工，
+// 也不用核验；返工仍落在上一轮。11-30 一轮 53 秒就因 usage limit 失败，被当成待返工轮次要求核验，核验跑了 246 秒。
+export const infraFailed = (job) => (job?.execution_status ?? job?.status) === 'failed' && job.infra_failure === true;
+
 // 后续重开线程靠 parent_job_id 关联，原线程里的 resume 靠 thread_id 关联。
 function pendingRework(job, rounds) {
   const ids = new Set([job.job_id]);
@@ -388,7 +392,7 @@ function pendingRework(job, rounds) {
     if (other.execution_status === 'completed' && ['verified', 'accepted_deviations'].includes(other.verification_status)) return null;
     ids.add(other.job_id);
     if (other.thread_id && !threads.has(other.thread_id)) threads.set(other.thread_id, other.started_at);
-    latest = other;
+    if (!infraFailed(other)) latest = other;
   }
   return latest.job_id;
 }
@@ -415,25 +419,95 @@ export function pendingCloseout(jobs, since, reworkSince = Infinity) {
   return { unreviewed, needsChanges: [...needsChanges] };
 }
 
-// 核验中放行：唯一的待验收任务正由它的第一次核验处理（核验在跑，或本次调用用 verify_previous 派核验），且没有别的待收尾任务时，
-// 允许派不重叠的新任务。每个任务只放行一次：已有结束的核验就不再放行，核验结束后照常要先验收，所以不能靠连环核验一直拖着不验收。
+// 核验中放行：每个待验收任务都正由它的第一次核验处理（核验在跑，或本次调用用 verify_previous 派核验），没有别的待收尾任务时，
+// 允许派不重叠的新任务，让长链在上一单核验期间推进下一棒。每个任务只在第一次核验在跑时放行：已有结束的核验就不再放行，
+// 核验结束后照常要先验收，所以不能靠连环核验一直拖着不验收；叠几层由 speculativeBase 的上限管。
 export function closeoutDeferral(jobs, { unreviewed, needsChanges }, deferFor) {
-  if (unreviewed.length !== 1 || needsChanges.some(id => id !== unreviewed[0])) return null;
-  const [id] = unreviewed;
-  const checks = jobs.filter((job) => job?.context?.verification_of === id);
-  if (checks.some((job) => job.execution_status !== 'running')) return null;
-  return checks.length ? { job_id: id, via: 'running' } : deferFor === id ? { job_id: id, via: 'verify_previous' } : null;
+  if (!unreviewed.length || needsChanges.some(id => !unreviewed.includes(id))) return null;
+  let via = 'running';
+  for (const id of unreviewed) {
+    const checks = jobs.filter((job) => job?.context?.verification_of === id);
+    if (checks.some((job) => job.execution_status !== 'running')) return null;
+    if (!checks.length) {
+      if (deferFor !== id) return null;
+      via = 'verify_previous';
+    }
+  }
+  return { job_id: via === 'verify_previous' ? deferFor : unreviewed[0], via, ...(unreviewed.length > 1 ? { job_ids: unreviewed } : {}) };
 }
 export const deferralPath = (ids) => `先对 ${ids.join('、')} 派 codex_verify（或在下一单上带 verify_previous），核验在跑时可以派不重叠的下一单`;
 
+// 流水线最多叠两层未验收：下一棒建立在上一单之上，再下一棒建立在这两单之上。再叠就是在没验收的结果上继续猜，
+// 上游一条 not_met 要连带重核的下游太多（11-30 长链核验约 34% 有 not_met）。不做成配置项。
+export const SPECULATIVE_DEPTH = 2;
+// 派单时同一会话核验还在跑的任务（加上本单 verify_previous 随单核验的那一单），新单记成 speculative_on：它建立在这些任务之上。
+// depth：这些任务各自叠在几层未验收之上（自己算一层），取最深的。
+export function speculativeBase(jobs, verifyPrevious) {
+  const rows = new Map(jobs.filter(job => job && !job.context?.verification_of).map(job => [job.job_id, job]));
+  const pending = new Set(jobs.filter(job => job?.context?.verification_of && job.execution_status === 'running')
+    .map(job => job.context.verification_of));
+  if (verifyPrevious) pending.add(verifyPrevious);
+  const layers = new Map();
+  const layer = (id) => {
+    if (!layers.has(id)) layers.set(id, 1 + Math.max(0, ...(rows.get(id)?.context?.speculative_on ?? [])
+      .filter(up => pending.has(up) && up !== id).map(layer)));
+    return layers.get(id);
+  };
+  const on = [...pending];
+  return { on, depth: Math.max(0, ...on.map(layer)), layers: on.map(id => ({ job_id: id, layer: layer(id) })) };
+}
+
+// 一个任务的最后一轮：沿 parent_job_id 找后续返工轮次；建立在它之上的下游任务和没干活的基础设施失败轮不算。
+function lastRound(job, rows) {
+  const ids = new Set([job.job_id]);
+  let latest = job;
+  for (const other of rows) {
+    if (!ids.has(other.parent_job_id) || infraFailed(other) || other.context?.speculative_on?.some(id => ids.has(id))) continue;
+    ids.add(other.job_id);
+    latest = other;
+  }
+  return latest;
+}
+// 流水线下游：派出时上游还没验收（speculative_on），上游后来返工或判 needs_changes，下游可能用了旧产物。上游最后一轮结束之后，
+// 下游（的最后一轮）要重新核验并记 codex_review，或在 codex_review 的 notes 写「upstream:<上游>: 理由」说明返工不影响本单。
+export function staleDownstream(jobs) {
+  const rows = jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
+  const byId = new Map(rows.map(job => [job.job_id, job]));
+  const stale = [];
+  for (const job of rows) {
+    const upstream = (job.context?.speculative_on ?? []).filter(id => {
+      const up = byId.get(id);
+      const last = up && lastRound(up, rows);
+      if (!up || (last === up && up.verification_status !== 'needs_changes')) return false;
+      const since = last.execution_status === 'running' ? Infinity : last.finished_at ?? Infinity;
+      const mine = lastRound(job, rows);
+      const review = mine.verification;
+      if (!['verified', 'accepted_deviations'].includes(mine.verification_status) || !(review?.time > since)) return true;
+      return !(String(review.notes ?? '').includes(`upstream:${id}`) || jobs.some(check => check?.context?.verification_of === mine.job_id &&
+        check.execution_status === 'completed' && check.started_at >= since));
+    });
+    if (upstream.length) stale.push({ job_id: job.job_id, upstream });
+  }
+  return stale;
+}
+// 上游核验判 not_met 或记 needs_changes 时，回执列出建立在它上面的任务。
+export function downstreamAdvice(id, rows) {
+  if (!rows.length) return '';
+  return `建立在 ${id} 之上（派出时 ${id} 还没验收）的任务：${rows.map(job => `${job.job_id}（${job.execution_status === 'running' ? '运行中' : '已结束'}）`).join('、')}。` +
+    `先用 codex_continue 返工 ${id}；${id} 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，` +
+    `或核实返工不影响它后，在它的 codex_review notes 写「upstream:${id}: 理由」，否则会话目标不能标记完成。`;
+}
+
 // resume=false when the engine is locked to Gemini: a codex_run with resume is then always refused.
-export function closeoutRefusal(tool, { unreviewed, needsChanges }, { resume = true } = {}) {
-  if (!unreviewed.length && !needsChanges.length) return '';
+export function closeoutRefusal(tool, { unreviewed, needsChanges, stale = [] }, { resume = true } = {}) {
+  if (!unreviewed.length && !needsChanges.length && !stale.length) return '';
   return `${tool}: 本会话还有已结束但未收尾的 Codex 任务，${tool === 'update_goal' ? '会话目标暂不能标记完成' : '未启动新任务'}。` +
     (unreviewed.length ? `报告标出问题却没有验收记录，先用 codex_review 记录：${unreviewed.join('、')}。` : '') +
-    (unreviewed.length && tool === 'codex_run' ? `需要核验再记的：${deferralPath(unreviewed)}（同一时间只放行一个待验收任务，每个任务只放行一次）。` : '') +
+    (unreviewed.length && tool === 'codex_run' ? `需要核验再记的：${deferralPath(unreviewed)}（每个待验收任务只在第一次核验在跑时放行，最多叠 ${SPECULATIVE_DEPTH} 层未验收）。` : '') +
     (needsChanges.length ? `needs_changes 尚未结案，最新轮次：${needsChanges.join('、')}；用 codex_continue${resume ? ' 或带 resume 的 codex_run' : ''} 返工，` +
       '或核实后用 codex_review 记 accepted_deviations（写明理由）或 verified。' : '') +
+    (stale.length ? `上游返工过、还没据此复核的下游任务：${stale.map(s => `${s.job_id}（上游 ${s.upstream.join('、')}）`).join('、')}；` +
+      '上游最后一轮结束后对它重新 codex_verify 并记 codex_review，或核实上游返工不影响它后，在它的 codex_review notes 写「upstream:<上游任务号>: 理由」。' : '') +
     'codex_continue、codex_verify、codex_review、codex_status、codex_output、codex_cancel 仍可使用。';
 }
 

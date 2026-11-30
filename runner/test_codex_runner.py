@@ -3798,6 +3798,9 @@ class RunnerTests(unittest.TestCase):
             if kind == "lease_error":
                 return {**state, "failed": True, "error": "dsh-agy-link leased no agy account (no_account: none)",
                         "gemini_quota_kind": "provider_permanent", "lease_error": True}
+            if kind == "lease_transient":
+                return {**state, "failed": True, "error": "dsh-agy-link at http://127.0.0.1:1 did not accept a connection within 10s",
+                        "gemini_quota_kind": "transient", "lease_error": True}
             args.agy_home = next(homes)  # what run_attempt records for the leased account
             state.update(agy_leased=True, thread_id=thread_id or f"conv-{len(calls)}")
             if kind == "ok":
@@ -3835,6 +3838,22 @@ class RunnerTests(unittest.TestCase):
         result, calls, switches = self.account_switch_run([("quota", True)] * 5)
         self.assertEqual((result["status"], result["error_kind"], len(calls), len(switches)), ("failed", "provider_permanent", 4, 3))
         self.assertEqual(result["task_options"]["agy_home"], r"D:\pool\d")
+
+    def test_a_transient_lease_failure_is_retried_for_writers_before_agy_starts(self):
+        # 11-30 899e42 / 30e5b8: host jobs failed on the lease connect with retries left; only read-only runs retried.
+        # Host (danger-full-access) jobs take the same path; workspace-write keeps the test off the evidence directory.
+        for sandbox in ("workspace-write", "read-only"):
+            result, calls, _ = self.account_switch_run([("lease_transient", False), ("ok", False)], "--sandbox", sandbox)
+            self.assertEqual((result["status"], result["attempts"], len(calls)), ("completed", 2, 2), sandbox)
+        # Retries stay bounded; a run that never got a lease left nothing behind and is marked so.
+        result, calls, _ = self.account_switch_run([("lease_transient", False)] * 4, "--sandbox", "workspace-write",
+                                                   "--retries", "2")
+        self.assertEqual((result["status"], result["error_kind"], len(calls)), ("failed", "transient", 3))
+        self.assertTrue(result["infra_failure"])
+        self.assertIn("did not accept a connection", result["error"])
+        # A lease refused for good is not retried.
+        result, calls, _ = self.account_switch_run([("lease_error", False)], "--sandbox", "workspace-write")
+        self.assertEqual((result["status"], len(calls)), ("failed", 1))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_invalid_report_and_soft_denial(self):

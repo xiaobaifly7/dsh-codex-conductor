@@ -33,7 +33,7 @@ test('codex_run guides the planner to dispatch authorized, independently verifia
   assert.match(description, /一单一个可独立验收的结果，超过 8 条按共同前置拆单；彼此独立、各自可验收的工作可以拆成多单并行/);
   assert.match(description, /主机访问写单只锁声明的 scope，scope 互不重叠的写单可同时跑/);
   assert.match(description, /同一步用 wait_seconds: 0 派齐已就绪、写入不重叠的独立任务/);
-  assert.match(description, /核验期间可派无依赖且写入不重叠的下一单，仍须通过收尾护栏/);
+  assert.match(description, /核验期间可派只读其产物、写入不与之重叠的下一单（最多叠 2 层未验收），仍须通过收尾护栏/);
   assert.match(description, /改变同一真机、虚拟机、服务状态的任务须串行/);
   assert.match(description, /待收尾事项会挡住新开 codex_run，含只读单；可核验或续接/);
   assert.match(tools.codex_status.description, /本批还有别的单在跑时，把它们放进 job_ids 一起等，哪单先结束先返回哪单.*先验收已收到的报告，再用 codex_status（wait_seconds: 3600，job_id 与 job_ids 用 runner 任务号）等任意一单完成/);

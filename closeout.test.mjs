@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { prepareReview, reviewRejection, reviewSkeleton, TODO, INFERRED, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince } from './closeout.mjs';
+import { prepareReview, reviewRejection, reviewSkeleton, TODO, INFERRED, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
+  speculativeBase, staleDownstream, downstreamAdvice } from './closeout.mjs';
 
 const acceptance = ['第一条', '第二条'];
 const report = (extra = {}) => ({ summary: 's', criteria: acceptance.map((criterion) => ({ criterion, status: 'met', evidence: 'e' })),
@@ -280,7 +281,7 @@ test('replaying the 4c0261 loop: an open criterion kept under accepted_deviation
   assert.ok(reviewSkeleton('V', src, { status: 'verified', criteria: attempt.criteria }).criteria.every((c) => !('accepted' in c)));
 });
 
-test('verification deferral: only the single unreviewed job, only while its first verification runs, never alongside other pending work', () => {
+test('verification deferral: every unreviewed job only while its first verification runs, never alongside other pending work', () => {
   const done = (job_id, extra = {}) => ({ job_id, execution_status: 'completed', report_status: 'valid', review_status: 'needs_attention',
     verification_status: 'unreviewed', finished_at: 200, started_at: 100, ...extra });
   const check = (job_id, execution_status, of = 'A') => ({ job_id, execution_status, finished_at: execution_status === 'running' ? null : 300, started_at: 250,
@@ -295,13 +296,66 @@ test('verification deferral: only the single unreviewed job, only while its firs
     assert.equal(defer([done('A'), check('V1', status)]), null, status);
     assert.equal(defer([done('A'), check('V1', status), check('V2', 'running')], 'A'), null, status);
   }
-  // 同一时间只放行一个待验收任务；有 needs_changes 没跟进时也不放行。
-  assert.equal(defer([done('A'), check('V1', 'running'), done('B'), check('V2', 'running', 'B')]), null);
+  // 流水线：几个待验收任务的第一次核验都在跑时一起放行（叠几层由 speculativeBase 管）；其中一个没在核验、或有 needs_changes 没跟进时不放行。
+  assert.deepEqual(defer([done('A'), check('V1', 'running'), done('B'), check('V2', 'running', 'B')]), { job_id: 'A', via: 'running', job_ids: ['A', 'B'] });
+  assert.deepEqual(defer([done('A'), check('V1', 'running'), done('B')], 'B'), { job_id: 'B', via: 'verify_previous', job_ids: ['A', 'B'] });
+  assert.equal(defer([done('A'), check('V1', 'running'), done('B')]), null);
+  assert.equal(defer([done('A'), check('V1', 'running'), done('B'), check('V2', 'completed', 'B')]), null);
   assert.equal(defer([done('A'), check('V1', 'running'), done('NC', { verification_status: 'needs_changes' })]), null);
   // 核验判 needs_changes、规划端记下后：A 成了没跟进的 needs_changes，照常拦。
   assert.equal(defer([done('A', { verification_status: 'needs_changes' }), check('V1', 'completed')]), null);
   // 护栏拒绝文字给出这条路；update_goal 不给（核验中的任务仍未收尾）。
   assert.match(closeoutRefusal('codex_run', { unreviewed: ['A'], needsChanges: [] }),
-    /先对 A 派 codex_verify（或在下一单上带 verify_previous），核验在跑时可以派不重叠的下一单（同一时间只放行一个待验收任务，每个任务只放行一次）/);
+    /先对 A 派 codex_verify（或在下一单上带 verify_previous），核验在跑时可以派不重叠的下一单（每个待验收任务只在第一次核验在跑时放行，最多叠 2 层未验收）/);
   assert.ok(!closeoutRefusal('update_goal', { unreviewed: ['A'], needsChanges: [] }).includes('verify_previous'));
+});
+
+test('pipeline depth: a new task sits on every task whose verification is still running, layered by what each was built on', () => {
+  const job = (job_id, on) => ({ job_id, started_at: 1, context: { ...(on ? { speculative_on: on } : {}) } });
+  const check = (job_id, of, execution_status = 'running') => ({ job_id, execution_status, context: { verification_of: of } });
+  // 没有核验在跑：不记，0 层。
+  assert.deepEqual(speculativeBase([job('A'), check('V0', 'A', 'completed')]), { on: [], depth: 0, layers: [] });
+  // A 在核验：下一棒 B 建立在 A 上，1 层；本单 verify_previous 的那一单也算。
+  assert.deepEqual(speculativeBase([job('A'), check('VA', 'A')]), { on: ['A'], depth: 1, layers: [{ job_id: 'A', layer: 1 }] });
+  assert.deepEqual(speculativeBase([job('A')], 'A').on, ['A']);
+  // A、B（建立在 A 上）都在核验：C 叠在 2 层上，允许；A、B、C 都在核验时 D 是 3 层。
+  const two = [job('A'), job('B', ['A']), check('VA', 'A'), check('VB', 'B')];
+  assert.equal(speculativeBase(two).depth, 2);
+  const three = [...two, job('C', ['A', 'B']), check('VC', 'C')];
+  assert.deepEqual(speculativeBase(three).layers, [{ job_id: 'A', layer: 1 }, { job_id: 'B', layer: 2 }, { job_id: 'C', layer: 3 }]);
+  // A 的核验结束后只剩 B、C：C 只叠在 B 上，2 层。
+  assert.equal(speculativeBase([...three.filter(j => j.job_id !== 'VA'), check('VA', 'A', 'completed')]).depth, 2);
+  // 互不相干的并行任务同时核验：各自 1 层。
+  assert.equal(speculativeBase([job('P1'), job('P2'), job('P3'), check('V1', 'P1'), check('V2', 'P2'), check('V3', 'P3')]).depth, 1);
+});
+
+test('stale downstream: a task built on an unverified one stays open after the upstream is reworked until it is re-verified or explained', () => {
+  const up = { job_id: 'A', started_at: 1, finished_at: 2, execution_status: 'completed', verification_status: 'needs_changes', verification: { status: 'needs_changes', time: 5 }, context: {} };
+  const rework = { job_id: 'A2', parent_job_id: 'A', started_at: 6, finished_at: 8, execution_status: 'completed', verification_status: 'verified', verification: { status: 'verified', time: 9 }, context: {} };
+  const down = (verification, extra = {}) => ({ job_id: 'B', started_at: 3, finished_at: 4, execution_status: 'completed',
+    verification_status: verification?.status ?? 'unreviewed', verification, context: { speculative_on: ['A'] }, ...extra });
+  const check = (started_at, execution_status = 'completed') => ({ job_id: `VB${started_at}`, started_at, execution_status, context: { verification_of: 'B' } });
+  // 上游没返工、也没判 needs_changes：下游不受影响。
+  assert.deepEqual(staleDownstream([{ ...up, verification_status: 'verified' }, down({ status: 'verified', time: 4.5 })]), []);
+  // 上游判 needs_changes 并返工：返工前的核验不算，下游要重新核验。
+  assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 4.5 }), check(4)]), [{ job_id: 'B', upstream: ['A'] }]);
+  // 返工结束后重新核验并记 codex_review：放行。核验开始早于返工结束、或复核记在返工结束之前：不放行。
+  assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 12 }), check(10)]), []);
+  assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 12 }), check(7)]), [{ job_id: 'B', upstream: ['A'] }]);
+  assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 7 }), check(10, 'running')]), [{ job_id: 'B', upstream: ['A'] }]);
+  // 或者在返工结束后的复核 notes 写明返工不影响本单。
+  assert.deepEqual(staleDownstream([up, rework, down({ status: 'accepted_deviations', time: 12, notes: 'upstream:A: 只改了 A 的结论段，B 没用到' })]), []);
+  assert.deepEqual(staleDownstream([up, rework, down({ status: 'verified', time: 7, notes: 'upstream:A: 早写的不算' })]), [{ job_id: 'B', upstream: ['A'] }]);
+  // 返工还在跑：一律不放行。
+  assert.deepEqual(staleDownstream([up, { ...rework, execution_status: 'running', finished_at: null }, down({ status: 'verified', time: 12, notes: 'upstream:A: x' })]),
+    [{ job_id: 'B', upstream: ['A'] }]);
+  // 下游自己也是 A 的 parent_job_id 子任务（带 resume 接着 A 的线程）：它是下游，不是 A 的返工。
+  const chained = down({ status: 'verified', time: 4.5 }, { parent_job_id: 'A' });
+  assert.deepEqual(staleDownstream([{ ...up, verification_status: 'verified' }, chained]), []);
+  // 回执文字。
+  assert.match(downstreamAdvice('A', [{ job_id: 'B', execution_status: 'running' }, { job_id: 'C', execution_status: 'completed' }]),
+    /建立在 A 之上（派出时 A 还没验收）的任务：B（运行中）、C（已结束）。先用 codex_continue 返工 A；A 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，或核实返工不影响它后，在它的 codex_review notes 写「upstream:A: 理由」/);
+  assert.equal(downstreamAdvice('A', []), '');
+  assert.match(closeoutRefusal('update_goal', { unreviewed: [], needsChanges: [], stale: [{ job_id: 'B', upstream: ['A'] }] }),
+    /会话目标暂不能标记完成.*上游返工过、还没据此复核的下游任务：B（上游 A）/);
 });

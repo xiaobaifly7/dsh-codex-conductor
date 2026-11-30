@@ -32,7 +32,7 @@ const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultE
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
 const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
   flaggedCriteria, mustVerifyCriteria, verifyCriterionItem, verificationItemKey, reportRowOf, OWNER_ONLY_REASONS,
-  HISTORICAL_GAP_KINDS, historicalCriteria } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
+  HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamAdvice, SPECULATIVE_DEPTH } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
 const { writeJsonAtomic, createAliases, registerHandoverRequests, createHistoryTracker, createAutoHandover, AUTO_HANDOVER_DEFAULTS, autoContinueFromSettings, outsideHmr, repairLinks, lastSuccessor, forwardRetiredNotices, instructionArchivePath, transcriptPath, summarizing, summaryStepRejected } = await import(new URL(`./handover.mjs${reloadQuery}`, import.meta.url));
 const { registerAutoAnswer, normalizeAutoAnswer, AUTO_ANSWER_DEFAULTS } = await import(new URL(`./autoanswer.mjs${reloadQuery}`, import.meta.url));
 const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnlyCommand, decide, knownTool, createProductReads, PRODUCT_DENY_HINT } =
@@ -869,12 +869,13 @@ function awaitingAnswers(value) {
 const RECORD_REVIEW = '核验后用 codex_review 按原验收标准逐条记录证据：全部通过用 verified，有明确差距用 needs_changes，逐条通过且用户明确接受已列出的偏差时用 accepted_deviations。';
 const PLANNER_ANSWERS = '按用户原始目标和已有事实自行回答，并在给用户的汇报里写明替用户做了哪些决定；拿不准，或回答意味着删除数据、改动用户没提过的目录时，仍然先问用户。';
 const USER_REPORT = '向用户汇报时先用大白话说明完成情况、核对结果和剩余问题，不必带任务号和内部状态名。';
-const WAIT_GUIDANCE = '同一步用 wait_seconds: 0 派齐已就绪、写入不重叠的独立任务；核验期间可派无依赖且写入不重叠的下一单，仍须通过收尾护栏；改变同一真机、虚拟机、服务状态的任务须串行。' +
+const WAIT_GUIDANCE = '同一步用 wait_seconds: 0 派齐已就绪、写入不重叠的独立任务；核验期间可派只读其产物、写入不与之重叠的下一单（最多叠 2 层未验收），仍须通过收尾护栏；改变同一真机、虚拟机、服务状态的任务须串行。' +
   '留在本轮，先验收已收到的报告，再用 codex_status（wait_seconds: 3600，job_id 与 job_ids 用 runner 任务号）等任意一单完成。';
 const PLANNER_WORKFLOW = `## 并行派单与核验
 
 - 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
-- 执行单结束后，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；下一单不依赖其结果、写入范围不与核验目录或监控路径重叠且通过收尾护栏时，同一步派出，不等核验结束。路径重叠就先完成核验，避免 verification_writes_running。核验不通过回原单返工；向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
+- 执行单结束后，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验，不等它结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。这样派出的单记为建立在未验收任务之上，最多叠 2 层。
+- 核验判 not_met 或记 needs_changes 时，先用 codex_continue 返工原单，再看回执列出的下游任务是否用到了受影响的内容：用到的等原单返工通过后重新核验，没用到的在它的 codex_review notes 写「upstream:原单任务号: 理由」。向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
 - 有单在跑时先推进其他获准的独立工作；需要等待时，用 codex_status({job_id: "J1", job_ids: ["J2", "J3"], wait_seconds: 3600}) 等任意一单完成，同时结束的会一起返回，其余继续跑。先处理已返回的报告，再等剩余任务，不零等待轮询或重复派单。有 DSH 后台任务服务时，空闲会话也会收到完成通知；用户叫停后不靠通知自动续跑。
 `;
 const waitForJob = (jobId) => `先派齐本批获准的独立任务，再留在本轮等结果，例如 codex_status(${JSON.stringify({ job_id: jobId, wait_seconds: 3600 })})；` +
@@ -2681,14 +2682,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const standingLine = terminal && repeatStandingLine(value.repeat_guard?.standing);
     const owner = value.context?.owner ?? exec?.agent?.id;
     if (blockLine && owner && value.job_id) countCloseout(owner, 'repeat_blocked', 1, value.job_id);
-    const [result, notices, parked, fallback] = await Promise.all([withAutoVerification(value, exec), laterRoundNotices(value, exec),
+    // 核验判了 not_met：列出建立在被核验任务之上的流水线下游。
+    const notMet = terminal && cfg.closeoutGuard !== false && value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) &&
+      (value.report ?? value.structured)?.criteria?.some(item => item?.status === 'not_met');
+    const [result, notices, parked, fallback, downstream] = await Promise.all([withAutoVerification(value, exec), laterRoundNotices(value, exec),
       value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) ? observeParkedReview(value).catch(parkedWarning) : undefined,
-      allowFallback ? fallbackOnFailure(value, exec) : undefined]);
+      allowFallback ? fallbackOnFailure(value, exec) : undefined,
+      notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '']);
     const next = parked && !['executor_lost', 'verification_tree_changed', 'provider_permanent'].includes(value.error_kind)
       ? [parked.line] : [result.next, parked?.line];
-    return notices.length || parked || blockLine || standingLine || fallback ? {
+    return notices.length || parked || blockLine || standingLine || fallback || downstream ? {
       ...result, ...(parked ? { parked_review: parked.parked_review } : {}), ...(fallback ? { fallback: fallback.receipt } : {}),
-      next: [...next, blockLine, standingLine, ...notices, fallback?.line].filter(Boolean).join('\n') } : result;
+      next: [...next, blockLine, standingLine, ...notices, fallback?.line, downstream].filter(Boolean).join('\n') } : result;
+  }
+
+  // 建立在 id 之上的流水线下游（派出时 id 的核验还在跑），运行中的和已结束的都列；查不到时不提示。
+  async function downstreamLine(owner, id, signal) {
+    try {
+      const jobs = await sessionJobs(owner, signal);
+      return downstreamAdvice(id, jobs.filter(job => !job?.context?.verification_of && job?.context?.speculative_on?.includes(id)));
+    } catch { return ''; }
   }
 
   const fallbacks = new Map();
@@ -3206,30 +3219,35 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return jobs;
   }
 
-  // plan（只有 codex_run 传）：{ args, exec, guard }。唯一的待验收任务正在核验时放行不重叠的新任务，guard.deferred 记下放行依据。
+  // plan（只有 codex_run 传）：{ args, exec, guard, jobs }。待验收任务都正在核验时放行不重叠的新任务，guard.deferred 记下放行依据。
+  // plan.jobs 是派单时已在取的本会话任务列表（流水线层数也用它），出错时是那个错误。
   async function closeoutCheck(owner, tool, signal, plan, goal) {
     if ((!goal && cfg.closeoutGuard === false) || !owner) return '';
     try {
       if (plan) await scanParkedReviews(owner, signal).catch(parkedWarning);
-      const jobs = await sessionJobs(owner, signal);
+      const jobs = plan?.jobs ? await plan.jobs : await sessionJobs(owner, signal);
+      if (jobs instanceof Error) throw jobs;
       if (goal) goal.unreviewedWrites = jobs.filter(job => job?.context?.write === true && !job.context.verification_of &&
         job.execution_status === 'completed' && job.report_status === 'valid' && job.review_status === 'needs_verification' &&
         job.verification_status === 'unreviewed').map(job => job.job_id);
       if (cfg.closeoutGuard === false) return '';
       const pending = pendingCloseout(jobs, closeoutFrom, reworkFrom);
+      if (goal) pending.stale = staleDownstream(jobs);
       const deferred = plan && closeoutDeferral(jobs, pending, plan.args.verify_previous);
       if (deferred) {
         // 核验已在跑：与 verify_previous 同一道重叠检查（verify_previous 的重叠在派单前已经查过）。
-        if (deferred.via === 'running') {
-          try { await verifyPreviousCheck(deferred.job_id, plan.args, plan.exec, tool, true); }
+        for (const id of deferred.job_ids ?? [deferred.job_id]) {
+          if (id === plan.args.verify_previous) continue;
+          try { await verifyPreviousCheck(id, plan.args, plan.exec, tool, true); }
           catch (error) { return String(error?.message ?? error); }
         }
         plan.guard.deferred = deferred;
-        plan.guard.parkedReview = parkedFor(owner).some(e => e.job_id === deferred.job_id);
+        plan.guard.parkedReview = parkedFor(owner).some(e => (deferred.job_ids ?? [deferred.job_id]).includes(e.job_id));
         return '';
       }
       let refusal = closeoutRefusal(tool, pending, { resume: runEngine({ resume: true }, cfg) !== 'gemini' });
-      if (refusal) logRefusal({ session: owner, tool, unreviewed: pending.unreviewed, needs_changes: pending.needsChanges });
+      if (refusal) logRefusal({ session: owner, tool, unreviewed: pending.unreviewed, needs_changes: pending.needsChanges,
+        ...(pending.stale?.length ? { stale_downstream: pending.stale.map(s => s.job_id) } : {}) });
       if (refusal && cfg.actionableReceipts) refusal += await pendingReviewReceipts(owner, pending, signal);
       return refusal;
     } catch (error) {
@@ -3295,6 +3313,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       .replace(/^([^:]+:\s*\[[^\]]+?)拦截\]/, '$1预警]')
       .replace(/[，；]?\s*未启动执行端([。.]?)$/, '（taskBriefGuard=warn，本次仅预警放行）$1');
 
+  // Codex 额度用完时能否改派 Gemini：agy 只在主机访问下能写文件和运行命令，任务目录还得在 Windows 盘符下；做不了的不改派，直接说明原因。
+  const geminiTakeover = (args, exec) => Boolean(cfg.gemini?.command && cfg.geminiFallback !== false && cfg.allowHostAccess === true &&
+    (args.host_access ?? cfg.defaultHostAccess) === true &&
+    /^(?:[A-Za-z]:[\\/]|\/mnt\/[A-Za-z]\/)/.test(taskCwd(args, sessionCwd(exec), cfg.workspaces) ?? ''));
+
   async function dispatch(args, exec, continuation, originalTask = args.task, verificationOf, fresh, routing, guard = {}) {
     const reject = message => continuation ? continuationError(message) : new Error(message);
     try { validateRun(verificationOf && args.effort === '' ? { ...args, effort: undefined } : args); }
@@ -3310,10 +3333,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 额度用完后的 40 分钟里规划端又派了 8 单同样失败的 Codex 任务；恢复时间前不再启动 Codex。
     if (engine === 'codex' && Date.now() < codexQuota) {
       const until = new Date(codexQuota).toLocaleString('zh-CN', { hour12: false });
-      // agy 只在主机访问下能写文件和运行命令，任务目录还得在 Windows 盘符下；做不了的不改派，直接说明原因。
-      const takeover = cfg.gemini?.command && cfg.geminiFallback !== false && cfg.allowHostAccess === true &&
-        (args.host_access ?? cfg.defaultHostAccess) === true &&
-        /^(?:[A-Za-z]:[\\/]|\/mnt\/[A-Za-z]\/)/.test(taskCwd(args, sessionCwd(exec), cfg.workspaces) ?? '');
+      const takeover = geminiTakeover(args, exec);
       // A configured verifyEngine is not the planner's choice, so its verifications may still move to Gemini.
       if (!takeover || (args.engine !== undefined && !(verificationOf && cfg.verifyEngine)) || args.resume) {
         throw reject(`${continuation ? 'codex_continue' : 'codex_run'}: Codex 额度已用完，预计 ${until} 恢复，这期间不再派 Codex，未启动任务。` +
@@ -3463,8 +3483,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         (value.error_kind === 'bridge_error' ? 'Windows 无法连接 WSL。先恢复 WSL，再核对任务状态；不要重复派活。' : ''));
       // 收尾护栏只拦开新工作的 codex_run。读不到记录或判定出错时放行并记警告。
       // 与其余预检查询并行，启动前再取结果；只多等最慢的一个查询，判定仍以本次派单时的记录为准。
-      const closeout = cfg.closeoutGuard !== false && owner && !continuation && !args.resume && !verificationOf
-        ? closeoutCheck(owner, tool, exec?.signal, { args, exec, guard }) : null;
+      // 新开的 codex_run 记下建立在哪些核验还在跑的任务之上，并限制叠的层数；续接、带 resume 的返工和核验不记，收尾护栏也不拦它们。
+      const sessionList = cfg.closeoutGuard !== false && owner && !continuation && !args.resume && !verificationOf
+        ? sessionJobs(owner, exec?.signal).catch(error => error) : null;
+      const closeout = sessionList ? closeoutCheck(owner, tool, exec?.signal, { args, exec, guard, jobs: sessionList }) : null;
       let latestOnThread;
       const resumeThread = args.resume;
       const resumeJobs = new Map();
@@ -3563,6 +3585,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             `达到 maxRunningJobs=${cfg.maxRunningJobs}，新单和核验放不下两单，未启动 Codex。先 codex_verify ${guard.deferred.job_id}，或等运行中的任务结束。`);
         }
       }
+      const jobs = sessionList && await sessionList;
+      exec?.signal?.throwIfAborted();
+      if (Array.isArray(jobs)) {
+        const base = speculativeBase(jobs, args.verify_previous);
+        if (base.depth > SPECULATIVE_DEPTH) {
+          const running = jobs.filter(job => job?.context?.verification_of && job.execution_status === 'running').map(job => job.job_id);
+          throw reject(`${tool}: 本单会叠在 ${base.depth} 层还没验收的任务之上（${base.layers.map(l => `${l.job_id} 第 ${l.layer} 层`).join('、')}），` +
+            `超过 ${SPECULATIVE_DEPTH} 层，未启动。上游一条 not_met 要连带重核的下游太多；先等最早的核验结束并记 codex_review` +
+            (running.length ? `：codex_status(${JSON.stringify({ job_id: running[0], ...(running.length > 1 ? { job_ids: running.slice(1) } : {}), wait_seconds: 3600 })})` : '') + '。');
+        }
+        if (base.on.length) routing = { ...routing, speculative_on: base.on };
+      }
       // 预检（待答问题、收尾护栏）按原线程做完后才换成新线程：规划端任务原文完整保留，前面附上一轮交接内容。
       if (fresh) {
         const { resume: _resumed, ...rest } = args;
@@ -3573,9 +3607,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (cfg.repeatFailureGuard.enabled && repeat?.status === 'completed') standingLine = repeatStandingLine(repeat.standing);
       predispatch = [...predispatchWarnings(args, cwd, guard.parent ?? latestOnThread, repeat), ...lintWarnings, ...m4Warnings];
       if (args.rerun_after_change) routing = { ...routing, rerun_after_change: true };
-      if (owner && args.write === true && (resumeJobs.size || guard.parent)) {
-        if (guard.parent) resumeJobs.set(guard.parent.job_id, guard.parent);
-        const refusal = await runningVerificationRefusal(args, exec, tool, resumeJobs, resumeThread);
+      if (owner && args.write === true && !verificationOf) {
+        const refusal = await runningVerificationRefusal(args, exec, tool);
         exec?.signal?.throwIfAborted();
         if (refusal) throw reject(refusal);
       }
@@ -3823,11 +3856,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           `新任务 ${value.job_id ?? '（见上）'}；任务里附了上一轮交接内容。之后的返工请对新任务 ${value.job_id ?? ''} 调 codex_continue，不要再 resume 原线程。`
         : thread.superseded_threads ? `线程 ${thread.superseded_threads[0]} 已由新线程接续，本次改为接续线程 ${thread.parent_thread_id}（任务 ${thread.parent_job_id}）。` : '';
       const verify = verifyPrevious && value.job_id ? await startVerifyPrevious(args.verify_previous, exec) : null;
+      const deferredIds = (deferred?.job_ids ?? [deferred?.job_id]).join('、');
       const deferLine = !deferred ? '' : deferred.via === 'verify_previous' && verify?.error
         ? `任务 ${deferred.job_id} 还没有验收，本该由随本单派出的核验处理，但核验没有派出；再派新任务会被拒，先 codex_verify ${deferred.job_id}。`
-        : guard.parkedReview ? `任务 ${deferred.job_id} 的挂起复核会在核验结束后判定，这一单先放行。`
-        : `任务 ${deferred.job_id} 还没有验收，因为它的核验${deferred.via === 'running' ? '正在跑' : '随本单派出'}，这一单先放行；` +
-          `核验结束后要先对 ${deferred.job_id} 记 codex_review（或记 needs_changes 并返工），才能再派新任务。`;
+        : guard.parkedReview ? `任务 ${deferredIds} 的挂起复核会在核验结束后判定，这一单先放行。`
+        : `任务 ${deferredIds} 还没有验收，因为${deferred.job_ids ? '它们的核验都在跑或随本单派出' : `它的核验${deferred.via === 'running' ? '正在跑' : '随本单派出'}`}，这一单先放行；` +
+          `核验结束后要先对 ${deferredIds} 记 codex_review（或记 needs_changes 并返工），才能再派新任务。`;
       const hints = [threadLine, verify?.line, deferLine, acceptanceHint(args), handoverHint(exec?.agent)].filter(Boolean).join('\n');
       const { line: _verifyLine, ...verifyResult } = verify ?? {};
       const shown = { ...value, ...(thread ? { continuation_thread: thread } : {}), ...(verify ? { verify_previous: verifyResult } : {}),
@@ -3972,8 +4006,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     }
   }
-  async function runningVerificationRefusal(args, exec, tool, chain, resumeThread) {
-    const { signal, agent: { id: owner } } = exec;
+  // 写单派出前：任何正在跑的核验（本会话和别的会话，与 0.9.214 核验前查写单对称）监控的产物或 scope 与这一单的写入范围重叠就不派，
+  // 否则核验结束时报 verification_tree_changed 白跑一趟。11-30 只查了续接链上的核验：核验开始 14 秒后派出的写单正好写被核验任务的 3 个产物，
+  // 核验跑了 342 秒后作废。
+  async function runningVerificationRefusal(args, exec, tool) {
+    const signal = exec?.signal;
     const warn = (error) => {
       signal?.throwIfAborted();
       ctx.logger?.warn?.(`[codex-conductor] ${tool} 核验查询失败，已放行：${error?.message ?? error}`);
@@ -3989,54 +4026,39 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     };
     const checks = new Map();
     try {
-      for await (const job of verificationJobs(owner, false, signal)) {
-        const id = job.context.verification_of;
-        if (!checks.has(id)) checks.set(id, []);
-        checks.get(id).push(job.job_id);
+      for (let offset = 0; offset !== null;) {
+        const page = await conductor.list({ status: 'running', limit: 100, offset }, signal);
+        signal?.throwIfAborted();
+        if (page.error_kind || !Array.isArray(page.jobs)) throw new Error(page.error ?? page.error_kind ?? '任务列表不可用');
+        for (const job of page.jobs) {
+          const id = job.context?.verification_of;
+          if (!id || (job.execution_status ?? job.status) !== 'running') continue;
+          if (!checks.has(id)) checks.set(id, []);
+          checks.get(id).push(job.job_id);
+        }
+        offset = page.next_offset ?? null;
       }
     } catch (error) { warn(error); }
-    const unmatched = new Set([...checks.keys()].filter(id => !chain.has(id)));
-    const threads = new Set(resumeThread ? [resumeThread] : []);
-    const ancestors = new Map();
-    const also_owners = aliases.predecessors(owner);
-    for (const [id, known] of chain) {
-      if (!unmatched.size) break;
-      const job = known ?? await readStatus(id);
-      if (!known) ancestors.set(id, job);
-      if (!job || (!known && !owns(owner, job.context?.owner))) continue;
-      const parentId = parentOf(job);
-      if (parentId && !chain.has(parentId)) {
-        chain.set(parentId, null);
-        unmatched.delete(parentId);
-      }
-      const thread = job.thread_id;
-      if (!thread || threads.has(thread) || !unmatched.size) continue;
-      threads.add(thread);
-      try {
-        for (let offset = 0; offset !== null && unmatched.size;) {
-          const page = await conductor.list({ owner, also_owners, thread_id: thread, limit: 100, offset }, signal);
-          signal?.throwIfAborted();
-          if (page.error_kind || !Array.isArray(page.jobs)) throw new Error(page.error ?? page.error_kind ?? '任务列表不可用');
-          for (const related of page.jobs) {
-            if (related.job_id && !chain.get(related.job_id)) chain.set(related.job_id, related);
-            unmatched.delete(related.job_id);
-          }
-          offset = page.next_offset ?? null;
-        }
-      } catch (error) { warn(error); }
-    }
+    const hits = [];
     for (const [id, verificationIds] of checks) {
-      if (!chain.has(id)) continue;
-      const source = ancestors.has(id) ? ancestors.get(id) : await readStatus(id);
+      const source = await readStatus(id);
       if (!source) continue;
-      if (!owns(owner, source.context?.owner)) return `${tool}: 被核验任务 ${id} 归属未知或不属于当前会话，未派出这一单。`;
       const overlap = verificationWriteOverlap(source, args, exec);
       if (!overlap.length) continue;
+      // 列表之后才结束的核验不再挡这一单。
+      const running = [];
       for (const verificationId of verificationIds) {
         const value = await readStatus(verificationId);
-        if ((value?.execution_status ?? value?.status) === 'running') return verificationOverlapRefusal(id, overlap, tool, true);
+        if ((value?.execution_status ?? value?.status) === 'running') running.push(verificationId);
       }
+      if (running.length) hits.push({ id, overlap, running });
     }
+    if (!hits.length) return;
+    const waiting = hits.flatMap(hit => hit.running);
+    const wait = JSON.stringify({ job_id: waiting[0], ...(waiting.length > 1 ? { job_ids: waiting.slice(1) } : {}), wait_seconds: 3600 });
+    return `${tool}: 这一单的写入范围（${[...new Set(hits.flatMap(hit => hit.overlap))].slice(0, 3).join('、')}）与任务 ` +
+      `${hits.map(hit => hit.id).join('、')} 的产物或 scope 重叠，不能边改边核验，未派出这一单。核验还在跑（${waiting.join('、')}）：` +
+      `用 codex_status(${wait}) 等它结束再派` + (tool === 'codex_continue' ? '。' : '；或把这一单的写入范围缩小到不重叠的路径。');
   }
   const reuseVerification = (id, value) => {
     if (!value.job_id) return value;
@@ -4077,6 +4099,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           !source.files_changed?.length && !source.files_changed_total && !source.write_paths?.length &&
           !source.diff_files && !source.output) {
         throw new Error(`codex_verify: 原任务 ${source.job_id} 已被执行模型拒绝（model_refused）且无任何改动产物，不必核验这种单。请先按原拒答回执处理，不要对无产物的拒答单派核验。`);
+      }
+      if (infraFailed(source)) {
+        throw new Error(`codex_verify: 原任务 ${source.job_id} 因 ${source.error_kind} 失败，执行端没跑命令也没改文件，不必核验。` +
+          (source.context.continuation?.parent_job_id ? `对上一轮 ${source.context.continuation.parent_job_id} 调 codex_continue 重新续接。` : '按原任务书重新派单。'));
       }
       if (cfg.verificationReuse && withoutVerificationProduct(source)) {
         throw new Error(`codex_verify: 原任务 ${source.job_id} 受阻，未记录改动或可核验结果。先处理原阻塞。`);
@@ -4532,9 +4558,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const source = withReport(await conductor.waitJob(args.job_id, 0));
         exec?.signal?.throwIfAborted();
         if (!owns(owner, source.context?.owner)) throw continuationError('codex_continue: 原任务归属未知或不属于当前会话');
+        if (infraFailed(source)) {
+          const parent = source.context?.continuation?.parent_job_id;
+          throw continuationError(`codex_continue: ${source.job_id} 因 ${source.error_kind} 失败，执行端没跑命令也没改文件，这一轮不算返工，也不用核验。` +
+            (parent ? `对上一轮 ${parent} 调 codex_continue 重新续接（插件会跳过这一轮）。` : '没有上一轮可续接，按原任务书重新 codex_run。'));
+        }
         const children = await conductor.list({ owner, also_owners: aliases.predecessors(owner), parent_job: args.job_id, limit: 1 }, exec?.signal);
         if (!Array.isArray(children.jobs)) throw continuationError(`codex_continue: 无法核对已有续接：${children.error ?? children.status}`);
-        if (children.jobs.length) {
+        // 基础设施原因失败、没干活的子轮不挡重新续接（11-30 两次续接都返回了 usage limit 失败的子轮）。
+        if (children.jobs.length && !infraFailed(children.jobs[0])) {
           const child = withReport(await conductor.waitJob(children.jobs[0].job_id, 0));
           const bg = liveBackground(child.job_id, exec);
           return { ...child, reused: true, reused_existing_child: true, submitted: false, ...(bg ? { background_job_id: bg.id } : {}),
@@ -4559,7 +4591,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }
         const verifyPrevious = args.verify_previous === undefined ? null : await verifyPreviousCheck(args.verify_previous, plan.args, exec, 'codex_continue');
         const sourceEngine = jobEngine(source);
-        const engine = cfg.lockEngine ? runEngine({}, cfg) : args.engine ?? sourceEngine;
+        let engine = cfg.lockEngine ? runEngine({}, cfg) : args.engine ?? sourceEngine;
+        // Codex 额度用完时续接也像新任务一样改派 Gemini：开新会话，任务书带原任务和上一轮报告（下面换引擎的分支）。
+        const quotaSwitch = engine === 'codex' && (cfg.lockEngine || args.engine === undefined) && Date.now() < codexQuota &&
+          geminiTakeover(plan.args, exec);
+        if (quotaSwitch) engine = 'gemini';
         plan.args.engine = engine;
         if (engine !== sourceEngine) {
           for (const key of ['resume', 'conversation_id', 'agy_home', 'model', 'service_tier', 'effort', 'use_user_config']) delete plan.args[key];
@@ -4580,7 +4616,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           Object.assign(value, { verify_previous: verifyResult, next: value.next ? `${value.next}\n${verifyLine}` : verifyLine });
         }
         if (engine !== sourceEngine && value.job_id) {
-          value.next = [`已从 ${sourceEngine} 切换为 ${engine}，新任务 ${value.job_id} 已带上轮交接。`, value.next].filter(Boolean).join('\n');
+          value.next = [(quotaSwitch ? `Codex 额度已用完（预计 ${new Date(codexQuota).toLocaleString('zh-CN', { hour12: false })} 恢复），续接改派 Gemini。` : '') +
+            `已从 ${sourceEngine} 切换为 ${engine}，新任务 ${value.job_id} 已带上轮交接。`, value.next].filter(Boolean).join('\n');
         }
         if (!thread) return value;
         const line = thread.mode === 'fresh'
@@ -4742,8 +4779,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const fixed = appended && prepared.fixed.length;
       const fixedLine = fixed ? `插件已按你的意图修正后写入：${prepared.fixed.join('；')}。` : '';
       const merged = closing ? await afterReview(owner, source, exec?.signal) : undefined;
+      const downstream = appended && args.status === 'needs_changes' && cfg.closeoutGuard !== false ? await downstreamLine(owner, job_id, exec?.signal) : '';
       return { ...value, ...(fixed ? { review_fixes: prepared.fixed } : {}),
-        next: [fixedLine, nextStep(value, undefined, undefined, cfg), ledgerWarning, askOwner, merged].filter(Boolean).join('\n') };
+        next: [fixedLine, nextStep(value, undefined, undefined, cfg), ledgerWarning, askOwner, merged, downstream].filter(Boolean).join('\n') };
     },
   });
 
