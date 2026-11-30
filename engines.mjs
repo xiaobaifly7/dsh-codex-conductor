@@ -18,9 +18,17 @@ export const jobEngine = (job) => job?.engine ?? job?.task_options?.engine ?? 'c
 export const runEngine = (args, cfg, verification = false) => verification && cfg.verifyEngine ? args.engine ?? cfg.verifyEngine
   : cfg.lockEngine ? cfg.defaultEngine ?? 'codex' : args.engine ?? (args.resume ? 'codex' : cfg.defaultEngine ?? 'codex');
 
+// 未锁定时规划端看到的是实际生效的默认引擎；以前只给一般建议（“常规工程用 Codex”），默认改成 Gemini 后规划端仍显式传 engine: "codex" 覆盖了配置。
+export function defaultEngineLine(cfg, codexQuotaUntil = 0) {
+  const engine = cfg.defaultEngine ?? 'codex';
+  const quota = engine === 'codex' && codexQuotaUntil > Date.now()
+    ? `（Codex 额度用完，预计 ${new Date(codexQuotaUntil).toLocaleString('zh-CN', { hour12: false })} 恢复，这期间可接替的新任务实际改派 Gemini）` : '';
+  return `当前新任务默认用 ${engine === 'gemini' ? 'Gemini' : 'Codex'}${quota}，省略 engine 就用它；只有用户明确要求换引擎，或失败回执要求接替时才传 engine，不要凭一般建议自行指定。`;
+}
+
 // The text planners see for engine choice: the general guidance, or which engine and model every task now uses.
 export function engineGuidance(cfg) {
-  if (!cfg.lockEngine) return ENGINE_GUIDANCE;
+  if (!cfg.lockEngine) return ENGINE_GUIDANCE + defaultEngineLine(cfg);
   const gemini = (cfg.defaultEngine ?? 'codex') === 'gemini';
   const verify = cfg.verifyEngine && cfg.verifyEngine !== (cfg.defaultEngine ?? 'codex') ? cfg.verifyEngine : '';
   return `执行端已锁定为 ${gemini ? `Gemini（${cfg.gemini?.executionModel ?? cfg.gemini?.model}）` : 'Codex'}：codex_run、codex_continue` +
