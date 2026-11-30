@@ -1,4 +1,5 @@
-import { readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
 
 // 调研采集单的识别规则（e2e5，11-30）：last30days 引擎单与社交补采单。改识别口径只改这里。
 export const RESEARCH_TASK_RULES = {
@@ -40,6 +41,14 @@ export const RESEARCH_TASK_RULES = {
   blockedFetchHosts: ['reddit.com', 'redd.it', 'x.com', 'twitter.com', 'youtube.com', 'youtu.be'],
   // engine.json 超过这个大小不读。
   maxEngineBytes: 5 * 1024 * 1024,
+  // 来源原话逐字核对（e2e7–e2e9 规划端转写聊天答复时补标点、把人名换成 [longbridge]）：只查这么长以上的原话，
+  // 只读产物目录下这几类文件（单个不超过 maxEngineBytes），往下最多几层、合计多少文件和字节，超了整项跳过；退回时列前几条。
+  quoteMinChars: 12,
+  quoteFiles: /\.(?:json|jsonl|md|txt)$/i,
+  quoteDepth: 4,
+  quoteMaxFiles: 2000,
+  quoteMaxBytes: 64 * 1024 * 1024,
+  quoteShown: 5,
 };
 const matchesAll = (task, patterns) => typeof task === 'string' && patterns.every(p => p.test(task));
 export const researchEngineTask = (task) => matchesAll(task, RESEARCH_TASK_RULES.engine);
@@ -143,4 +152,100 @@ export function missingSourceStates(text, sourceStatus) {
     const state = word(value.state);
     return !new RegExp(`${name}[^\\n]{0,${gap}}?${state}|${state}[^\\n]{0,${gap}}?${name}`, 'i').test(text ?? '');
   }).map(([source, value]) => `${source}=${value.state}`);
+}
+
+const localPath = (p) => typeof p === 'string' && /^[A-Za-z]:[\\/]/.test(p);
+
+// 调研单的产物目录（原话逐字核对在这里找）：引擎单取 --output 所在目录；Reddit 单、社交单、综述单取 scope 和 required_writes，
+// 写的是文件（末段带扩展名）就取所在目录。相对路径按任务 cwd；只认本机盘符路径，UNC、网络、WSL 路径丢掉。
+export function researchOutputDirs(args, cwd) {
+  const base = typeof args?.cwd === 'string' && args.cwd ? args.cwd : cwd;
+  const engine = researchEngineTask(args?.task) && engineOutputPath(args.task, base);
+  const list = (v) => Array.isArray(v) ? v : typeof v === 'string' ? [v] : [];
+  const paths = engine ? [engine] : [...list(args?.scope), ...list(args?.required_writes)];
+  const dirs = paths.filter(p => typeof p === 'string' && p)
+    .map(p => localPath(p) ? p : localPath(base) && !/^[\\/~]/.test(p) ? path.win32.join(base, p) : undefined)
+    .filter(localPath).map(p => path.win32.normalize(p).replace(/[\\/]+$/, ''))
+    .map(p => engine || /\.[A-Za-z0-9]{1,8}$/.test(path.win32.basename(p)) ? path.win32.dirname(p) : p);
+  return [...new Set(dirs)];
+}
+
+// 比对口径：只折叠空白；HTML 实体、markdown 转义、全角半角引号不算改写。
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+export function normalizeQuote(text) {
+  return String(text ?? '')
+    .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos|nbsp));/gi, (m, dec, hex, name) => {
+      const code = dec ? Number(dec) : hex ? parseInt(hex, 16) : undefined;
+      return name ? ENTITIES[name.toLowerCase()] : code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    })
+    .replace(/\\([\\`*_{}[\]()#+\-.!|<>"'~])/g, '$1')
+    .replace(/[‘’‚‛]/g, "'").replace(/[“”„‟]/g, '"')
+    .replace(/[\s​﻿]+/g, ' ').trim();
+}
+
+// 原始响应常是 JSON 里再套一层 JSON 字符串（Reddit raw 的 \\n、\\\"）：解两层转义再比。
+const unescapeJson = (s) => s.replace(/\\u([0-9a-fA-F]{4})|\\(["\\/bfnrt])/g, (m, hex, c) =>
+  hex ? String.fromCharCode(parseInt(hex, 16)) : 'nrtbf'.includes(c) ? ' ' : c);
+
+const headingPattern = (names) =>
+  new RegExp(`^[ \\t>]*(?:(?:#{1,6}|[-*+•]|\\*\\*|__|【|[一二三四五六七八九十\\d]+[、.．)）])[ \\t]*)*(?:${names.join('|')})`, 'iu');
+
+// 最终答复“来源原话”一节里引用的原话：「」“”里的内容和 > 引用行（行里有「」“”时只取引号里的，—— 开头的署名行不算），
+// 省略号分开的各段分别查，不足 quoteMinChars 个字符的不查。
+export function sourceQuotes(text) {
+  const [quotesHeading, ...others] = RESEARCH_TASK_RULES.finalHeadings;
+  const lines = String(text ?? '').split(/\r?\n/);
+  const start = lines.findIndex(line => headingPattern(quotesHeading).test(line));
+  if (start < 0) return [];
+  const level = lines[start].match(/^[ \t]*(#{1,6})\s/)?.[1].length;
+  const quotes = [];
+  for (const line of lines.slice(start + 1)) {
+    if (others.some(names => headingPattern(names).test(line)) || (level && new RegExp(`^[ \\t]*#{1,${level}}\\s`).test(line))) break;
+    const spans = [...line.matchAll(/「([^」]+)」|“([^”]+)”/g)].map(m => m[1] ?? m[2]);
+    const block = line.match(/^[ \t]*>[>\s]*(.*)$/)?.[1];
+    if (spans.length) quotes.push(...spans);
+    else if (block && !/^(?:—|–|-|~)/.test(block)) quotes.push(block);
+  }
+  const segments = quotes.flatMap(q => q.split(/\.{3,}|…+|⋯+/)).map(normalizeQuote).map(q => q.replace(/^["'\s]+|["'\s]+$/g, ''));
+  return [...new Set(segments.filter(q => [...q].length >= RESEARCH_TASK_RULES.quoteMinChars))];
+}
+
+// 读产物目录下的原话文件，拼成一份比对用的文本；一个目录都读不到、没有可读文件或超了上限时返回 undefined（跳过核对）。
+// 只读；只认本机盘符路径，符号链接、隐藏目录和 node_modules 不进。
+export function readQuoteSources(dirs) {
+  const { quoteFiles, quoteDepth, quoteMaxFiles, quoteMaxBytes, maxEngineBytes } = RESEARCH_TASK_RULES;
+  const key = (d) => `${d.toLowerCase()}\\`;
+  const roots = [...new Map((dirs ?? []).filter(localPath).map(d => path.win32.normalize(d).replace(/[\\/]+$/, '')).map(d => [key(d), d])).values()];
+  const unique = roots.filter(d => !roots.some(o => o !== d && key(d).startsWith(key(o))));
+  const parts = [];
+  let files = 0;
+  let bytes = 0;
+  const walk = (dir, depth) => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const file = path.win32.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < quoteDepth && !entry.name.startsWith('.') && entry.name !== 'node_modules') walk(file, depth + 1);
+      } else if (entry.isFile() && quoteFiles.test(entry.name)) {
+        try {
+          const { size } = statSync(file);
+          if (size > maxEngineBytes) continue;
+          if (++files > quoteMaxFiles || (bytes += size) > quoteMaxBytes) throw new RangeError('quote sources over limit');
+          parts.push(readFileSync(file, 'utf8'));
+        } catch (error) { if (error instanceof RangeError) throw error; }
+      }
+    }
+  };
+  try { for (const dir of unique) walk(dir, 0); } catch { return; }
+  if (!parts.length) return;
+  return normalizeQuote(unescapeJson(unescapeJson(parts.join('\n')))).replace(/ /g, '');
+}
+
+// 最终答复来源原话里、在本会话产物里逐字找不到的原话；没有原话、产物读不到或超了上限时返回 []。
+export function unverifiedQuotes(text, dirs) {
+  const quotes = sourceQuotes(text);
+  if (!quotes.length) return [];
+  const sources = readQuoteSources(dirs);
+  return sources === undefined ? [] : quotes.filter(q => !sources.includes(q.replace(/ /g, '')));
 }
