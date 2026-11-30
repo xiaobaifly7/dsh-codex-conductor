@@ -493,6 +493,12 @@ class AdapterTests(unittest.TestCase):
         }))
         self.assertEqual(missing[0]["type"], "turn.failed")
 
+    def test_tool_steps_other_than_commands_name_the_tool(self):
+        # The runner counts tool starts to tell an infra failure from a run that did something.
+        events = list(agy_runner.EventAdapter().events({"event": "step_update", "step_update": {
+            "step_type": "tool", "tool_name": "view_file", "step_index": 3, "state": "ACTIVE"}}))
+        self.assertEqual(events, [{"type": "agy.progress", "event": "step_update", "tool": "view_file"}])
+
     def test_structured_permission_denial_is_terminal(self):
         adapter = agy_runner.EventAdapter()
         denied = list(adapter.events({"event": "step_update", "step_update": {

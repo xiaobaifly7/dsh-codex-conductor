@@ -983,9 +983,12 @@ ACCOUNT_SWITCH_NOTE = ("上一个 agy 账号在任务中途额度用完，本轮
                        "工作区里可能留有上一轮的部分改动：先检查当前状态，再完成原任务，不要重复已经完成的工作。\n\n")
 
 
+TOOL_ITEMS = ("command_execution", "mcp_tool_call", "web_search", "collab_tool_call", "file_change")
+
+
 def attempt_state(thread_id):
     return {"thread_id": thread_id, "completed": False, "failed": False, "error": None, "usage": None,
-            "last_text": None, "commands": 0, "commands_started": 0, "forced_exit": False, "end_reason": None,
+            "last_text": None, "commands": 0, "tools_seen": 0, "forced_exit": False, "end_reason": None,
             "file_changes": [], "prompt_delivered": False, "resumed": thread_id is not None}
 
 
@@ -1255,9 +1258,13 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                 if kind in ("item.started", "item.completed") and item.get("type") in (
                         "command_execution", "file_change", "agent_message"):
                     state["prompt_delivered"] = True
+                # Any tool the executor started (a command, an MCP call, a web search, an agy tool) means it did
+                # something, even if the stream broke before the tool completed.
+                if (kind in ("item.started", "item.completed") and item.get("type") in TOOL_ITEMS) or \
+                        (kind == "agy.progress" and ev.get("tool")):
+                    state["tools_seen"] += 1
                 if item.get("type") == "command_execution":
                     if kind == "item.started":
-                        state["commands_started"] += 1
                         if item.get("status") == "in_progress":
                             active_commands.add(item.get("id"))
                         if repeat_guard and repeat_guard.enabled:
@@ -3024,8 +3031,7 @@ def execute(args, prompt, run_dir):
                     followup_thread = thread_id
                 thread_id = state["thread_id"]
                 event_changes += state["file_changes"]
-                # A command that started counts even if the stream broke before it completed: it may have changed things.
-                commands_seen += max(state.get("commands_started") or 0, state.get("commands") or 0)
+                commands_seen += max(state.get("tools_seen") or 0, state.get("commands") or 0)
                 if state.get("repeat_block") and not report_only and followup_thread:
                     block = state["repeat_block"]
                     failures = block["prior_failures"]
@@ -4228,6 +4234,17 @@ def matching_jobs(args, *, page_dates=None):
     return jobs
 
 
+def product_listing(changes):
+    paths = [c["path"] if isinstance(c, dict) else c for c in changes]
+    paths = [p.replace("\\", "/") for p in paths if isinstance(p, str) and p]
+    if not paths:
+        return {}
+    listing = {"product_paths": paths[:50]}
+    if len(paths) > 50:
+        listing["product_dirs"] = list(dict.fromkeys(p.rsplit("/", 1)[0] for p in paths if "/" in p))[:50]
+    return listing
+
+
 def list_jobs(args):
     requested = slice(args.offset, args.offset + args.limit)
     filters = ("cwd", "owner", "status", "job_id", "thread_id", "parent_job", "needs_attention",
@@ -4262,13 +4279,12 @@ def list_jobs(args):
                          **({"dispatcher": j["context"]["dispatcher"]} if "dispatcher" in j["context"] else {}),
                          **{key: j["context"][key] for key in ("verification_of", "fallback_of") if key in j["context"]},
                          # Pipelined tasks: the unverified tasks this one was dispatched on top of (plugin close-out guard).
-                         **({"speculative_on": (j["context"].get("routing") or {})["speculative_on"]}
-                            if (j["context"].get("routing") or {}).get("speculative_on") else {})}
+                         **{key: (j["context"].get("routing") or {})[key] for key in ("speculative_on", "concurrent_with")
+                            if (j["context"].get("routing") or {}).get(key)}}
              if j.get("context") else None,
-             # Changed files, so the plugin can tell which unverified jobs a new task builds on.
-             # shortcut: first 50 paths only; a dependency on a later file needs builds_on or a scope overlap.
-             **({"product_paths": [c["path"] if isinstance(c, dict) else c for c in j["files_changed"][:50]]}
-                if j.get("files_changed") else {}),
+             # Changed files, so the plugin can tell which unverified jobs a new task builds on: the first 50, and past
+             # that the folders of all of them, so a brief naming a folder still matches.
+             **product_listing(j.get("files_changed") or []),
              **({"final_message_repaired": j["final_message_repaired"]} if j.get("final_message_repaired") else {}),
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
              **{k: j[k] for k in ("conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",

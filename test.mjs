@@ -5355,8 +5355,9 @@ test('gemini_write rejects running and queued Codex writers and unavailable hist
     assert.equal(value.status, 'failed');
     assert.match(value.error, /ACTIVE.*(先等它结束|写入状态)/);
     assert.equal(h.spawns.length, 0);
-    assert.deepEqual(h.calls[0], ['list', '--limit', '100', '--offset', '0', '--cwd', h.cwd, '--status', 'running']);
-    assert.equal(h.calls[0].includes('--owner'), false);
+    const writers = h.calls.find(argv => argv.includes('--cwd'));
+    assert.deepEqual(writers, ['list', '--limit', '100', '--offset', '0', '--cwd', h.cwd, '--status', 'running']);
+    assert.equal(writers.includes('--owner'), false);
   }
   for (const listResult of [{ status: 'failed', error: 'WSL offline' }, { jobs: [] }, { jobs: [], total: 1 },
     { jobs: [], total: 0, error_kind: 'bridge_error' }, () => { throw new Error('query unavailable'); }]) {
@@ -5370,7 +5371,8 @@ test('gemini_write rejects running and queued Codex writers and unavailable hist
     ? { jobs: [{ job_id: 'READER', status: 'running', sandbox: 'read-only' }], total: 2 }
     : { jobs: [{ job_id: 'QUEUED', status: 'running', sandbox: 'workspace-write', phase: 'lock_wait' }], total: 2 } } });
   assert.match((await h.execute()).error, /QUEUED.*先等它结束/);
-  assert.equal(h.calls.length, 2);
+  // 运行中核验的重叠检查一页，同目录写单两页。
+  assert.equal(h.calls.filter(argv => argv.includes('--cwd')).length, 2);
   assert.equal(h.spawns.length, 0);
   const reader = geminiFixture(t, { config: { listResult: { jobs: [{ job_id: 'READ', status: 'running', sandbox: 'read-only' }], total: 1 } } });
   assert.equal((await reader.execute()).status, 'completed');
@@ -5921,7 +5923,8 @@ test('gemini_write resolves workspace cwd like codex_run and accepts mounted Win
     launchGemini: (...args) => { h.spawns.push(args); throw new Error('selected cwd ' + args[2].cwd); } });
   const value = await mapped.tools.gemini_write.execute(WRITING, { agent: agentAt('D:\\sessions\\one') });
   assert.match(value.error, /selected cwd/);
-  assert.equal(mapped.calls[0][mapped.calls[0].indexOf('--cwd') + 1], h.cwd);
+  const writers = mapped.calls.find(argv => argv.includes('--cwd'));
+  assert.equal(writers[writers.indexOf('--cwd') + 1], h.cwd);
   assert.equal((await h.tools.gemini_write.execute(WRITING, {})).status, 'failed');
   const mounted = process.platform === 'win32' ? h.cwd.replace(/^([A-Za-z]):/, (_m, d) => `/mnt/${d.toLowerCase()}`).replace(/\\/g, '/') : h.cwd;
   assert.equal((await h.execute({ cwd: mounted, sources: [path.join(h.cwd, 'notes.md')] })).status, 'completed');
@@ -6451,7 +6454,7 @@ test('pipeline: the upstream rework chain runs through infra-failed rounds and s
     assert.deepEqual(staleDownstream([up, { ...down, ...settled }, resumed]), [], JSON.stringify(settled));
   }
   // 对返工轮 A2 判 not_met：按整条链找，列出建立在 A 上的 B。
-  assert.deepEqual(downstreamOf([up, down, resumed], 'A2'), { root: 'A', rows: [down] });
+  assert.deepEqual(downstreamOf([up, down, resumed], 'A2'), { root: 'A', rows: [down], concurrent: [] });
 });
 
 test('codex_continue reuses the takeover under an infra-failed round instead of dispatching the same rework twice', async () => {
@@ -6534,6 +6537,86 @@ test('pipeline: unverified writes that finished before this version loaded are n
   assert.equal(JSON.parse(h.requests.find(({ argv }) => argv[0] === 'start').stdin).context.routing?.speculative_on, undefined);
 });
 
+// PR #145 第三轮审查（sim4）：任务书只写目录、WSL 写法、只写文件名、换了说法，或依赖的文件排在前 50 个之后，依赖都认不出来；
+// 执行端在同一目录又会去读这些产物。认不出的单记 concurrent_with，上游真返工时也要复核，但不计层数。
+test('pipeline: dependencies are matched by folder, WSL path and file name, and missed ones are still re-verified after a real rework', async () => {
+  const now = Date.now() / 1000;
+  const cwd = 'F:\\渗透';
+  const changed = [...Array.from({ length: 60 }, (_, i) => `evidence/shot_${String(i).padStart(3, '0')}.png`), 'findings/hostA.md', 'report.md'];
+  const write = (job_id, extra = {}) => ({ job_id, cwd, execution_status: 'completed', report_status: 'valid', review_status: 'needs_verification',
+    verification_status: 'unreviewed', started_at: now, finished_at: now + 10, context: { owner: 'S1', write: true }, ...extra });
+  // runner 列表：前 50 个改动文件，超过 50 个时再给所有改动文件所在的目录。
+  const A = write('a1b2c3d4', { product_paths: changed.slice(0, 50), product_dirs: ['evidence', 'findings'] });
+  const D = write('e5f6a7b8', { product_paths: ['data.json'] });
+  const jobs = [A, D];
+  const h = harness({ config: { closeoutGuard: true, startResult: { job_id: 'NEXT', status: 'running' },
+    listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : { jobs: [], total: 0 } } });
+  const routing = () => JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing ?? {};
+  const send = (task, scope = ['fix']) => h.tools.codex_run.execute({ ...RUN, task, write: true, scope }, { agent: agentAt(cwd) });
+  for (const task of ['汇总 F:\\渗透\\findings 目录下的结果，写到 F:\\渗透\\fix\\汇总.md', '读 /mnt/f/渗透/evidence/ 下截图写说明到 fix/说明.md',
+    '汇总 findings 目录下的结果写到 fix 目录', '参考 shot_003.png 的结论写修复建议到 fix 目录']) {
+    await send(task);
+    assert.deepEqual(routing().speculative_on, ['a1b2c3d4'], task);
+  }
+  // 相对路径不按子串认：metadata.json 不是 data.json；findings/other.md 不是 A 改的文件。
+  for (const task of ['整理 F:\\其他\\metadata.json 的字段说明', '看 findings/other.md 的格式写说明到 fix 目录']) {
+    await send(task);
+    assert.equal(routing().speculative_on, undefined, task);
+  }
+  // 换了说法：认不出依赖，只记 concurrent_with，不计层数。
+  await send('读取目录里已有的扫描结果继续做横向移动，结果写到 lateral 目录', ['lateral']);
+  assert.equal(routing().speculative_on, undefined);
+  assert.deepEqual(routing().concurrent_with, ['a1b2c3d4', 'e5f6a7b8']);
+  const B = write('B', { started_at: now + 20, finished_at: now + 30, verification_status: 'verified', verification: { status: 'verified', time: now + 31 },
+    context: { owner: 'S1', write: true, concurrent_with: routing().concurrent_with } });
+  const { staleDownstream, downstreamOf, downstreamAdvice } = await import('./closeout.mjs');
+  // A 没返工：B 照常收尾。
+  assert.deepEqual(staleDownstream([{ ...A, verification_status: 'verified', verification: { status: 'verified', time: now + 40 } }, D, B]), []);
+  // A 判 needs_changes：回执把 B 列为同目录可能读过 A 产物的任务；记了 needs_changes 但还没返工时 B 不用复核。
+  const failed = { ...A, verification_status: 'needs_changes', verification: { status: 'needs_changes', time: now + 40 } };
+  const down = downstreamOf([failed, D, B], 'a1b2c3d4');
+  assert.deepEqual([down.rows, down.concurrent.map(job => job.job_id)], [[], ['B']]);
+  assert.match(downstreamAdvice(down.root, down.rows, down.concurrent), /a1b2c3d4 还没验收时同目录派出、可能读过它产物的任务：B（已结束）/);
+  assert.deepEqual(staleDownstream([failed, D, B]), []);
+  // A 真的返工了：B 要在返工后复核，或写明理由。
+  const A2 = write('A2', { parent_job_id: 'a1b2c3d4', started_at: now + 50, finished_at: now + 60, verification_status: 'verified',
+    verification: { status: 'verified', time: now + 61 } });
+  assert.deepEqual(staleDownstream([failed, D, B, A2]), [{ job_id: 'B', upstream: ['a1b2c3d4'] }]);
+  const noted = { ...B, verification: { ...B.verification, notes: 'upstream:A2: B 只用了端口表，返工没改' } };
+  assert.deepEqual(staleDownstream([failed, D, noted, A2]), []);
+});
+
+// sim.mjs 的 Z / P / S：互不依赖的单顺序派、按波次并行派都不计层数；上游没返工时谁都不用复核。
+test('pipeline: independent jobs sent one by one or in parallel waves never stack layers nor need re-verification without a rework', async () => {
+  const { speculativeBase, staleDownstream } = await import('./closeout.mjs');
+  const inScope = () => true;
+  const job = (job_id, t, base, extra = {}) => ({ job_id, cwd: '/w', started_at: t, finished_at: t + 5, execution_status: 'completed', report_status: 'valid',
+    review_status: 'needs_verification', verification_status: 'unreviewed', ...extra,
+    context: { write: true, ...(base.on.length ? { speculative_on: base.on } : {}), ...(base.concurrent.length ? { concurrent_with: base.concurrent } : {}) } });
+  const z = [];
+  for (const [i, id] of ['A', 'B', 'C', 'D', 'E'].entries()) {
+    const base = speculativeBase(z, { inScope });
+    assert.equal(base.depth, 0, id);
+    z.push(job(id, i * 6, base));
+  }
+  const p = [];
+  for (let wave = 0; wave < 4; wave++) {
+    const base = speculativeBase(p, { inScope });
+    assert.equal(base.depth, 0, `wave ${wave}`);
+    for (const k of [1, 2, 3]) p.push(job(`W${wave}_${k}`, wave * 6, base));
+  }
+  // S：每单派出后上一单马上验收；A 判 needs_changes 但还没返工。
+  const s = [];
+  for (const [i, id] of ['A', 'B', 'C', 'D', 'E', 'F'].entries()) {
+    s.push(job(id, i * 6, speculativeBase(s, { inScope })));
+    const previous = s.at(-2);
+    if (previous) Object.assign(previous, previous.job_id === 'A'
+      ? { verification_status: 'needs_changes', verification: { status: 'needs_changes', time: 100 } }
+      : { verification_status: 'verified', verification: { status: 'verified', time: i * 6 + 1 } });
+  }
+  for (const jobs of [z, p, s]) assert.deepEqual(staleDownstream(jobs), []);
+});
+
 // 用 resume 接一条已验收的旧线程派出下游：记上游的那一轮不是链的第一轮，上游返工后也要复核。
 test('pipeline: a downstream dispatched by resuming an old thread is re-verified after its upstream reworks', async () => {
   const { staleDownstream, downstreamOf } = await import('./closeout.mjs');
@@ -6546,10 +6629,11 @@ test('pipeline: a downstream dispatched by resuming an old thread is re-verified
   assert.deepEqual(downstreamOf([X, A, B], 'A').rows.map(job => job.job_id), ['B']);
   const A2 = w({ job_id: 'A2', thread_id: 'TA2', parent_job_id: 'A', started_at: 35, finished_at: 40, verification_status: 'verified', verification: { status: 'verified', time: 45 } });
   assert.deepEqual(staleDownstream([X, A, B, A2]), [{ job_id: 'B', upstream: ['A'] }]);
-  // 「upstream:A: 理由」不必等 A 返工结束就能记；但要是确切的任务号，upstream:A2 不算 A 的。
+  // 「upstream:A: 理由」不必等 A 返工结束就能记；写 A 返工链上任一轮（A2）也认，但要是确切的任务号。
   const noted = (notes) => staleDownstream([X, A, { ...B, verification: { status: 'verified', time: 26, notes } }, A2]);
   assert.deepEqual(noted('upstream:A: B 只读了 X 的目录结构'), []);
-  assert.deepEqual(noted('upstream:A2: 不相干'), [{ job_id: 'B', upstream: ['A'] }]);
+  assert.deepEqual(noted('upstream:A2: 返工只改了结论段'), []);
+  assert.deepEqual(noted('upstream:A22: 不相干'), [{ job_id: 'B', upstream: ['A'] }]);
 });
 
 test('codex_review accepts an open criterion kept under accepted_deviations without accepted, says so, and still needs the user confirmation', async () => {
@@ -7036,9 +7120,9 @@ test('a new write task is refused while any running verification monitors its pa
   const source = (job_id, owner) => ({ job_id, status: 'completed', execution_status: 'completed', cwd: '/work/original', sandbox: 'workspace-write',
     scope: products, scope_paths: products.map(p => `/work/original/${p}`), files_changed: products.map(p => ({ path: p, change: 'modified' })),
     context: { owner, task: '写三份文档', acceptance: ['三份文档写好'], write: true } });
-  const setup = (owner = 'S1') => {
+  const setup = (owner = 'S1', extra = {}) => {
     const running = [{ job_id: '20261130-135114-8a8670', execution_status: 'running', context: { owner, verification_of: '3d3934' } }];
-    const h = harness({ config: { startResult: { job_id: 'f7358d', status: 'running' },
+    const h = harness({ config: { ...extra, startResult: { job_id: 'f7358d', status: 'running' },
       listResult: (argv) => argv.includes('--status') ? { jobs: running, total: running.length } : { jobs: [], total: 0 } } });
     h.finals['3d3934'] = source('3d3934', owner);
     h.finals['20261130-135114-8a8670'] = running[0];
@@ -7054,6 +7138,15 @@ test('a new write task is refused while any running verification monitors its pa
     }, owner);
     assert.equal(h.calls.some(argv => argv[0] === 'start'), false, owner);
   }
+  // gemini_write 也做同一道检查：输出文件在被核验任务的产物里时不写。
+  const gemini = (output) => {
+    const h = setup('S1', { gemini: GEMINI, workspaces: ['*'] });
+    h.finals['3d3934'] = { ...source('3d3934', 'S1'), cwd: tmpdir(), scope_paths: products.map(p => path.join(tmpdir(), p)) };
+    return h.tools.gemini_write.execute({ ...WRITING, cwd: tmpdir(), output }, { agent: agentAt(tmpdir()) });
+  };
+  const refused = await gemini('docs/a.md').then(value => value.error, error => error.message);
+  assert.match(refused, /gemini_write: 这一单的写入范围（.*docs\/a\.md.*）与任务 3d3934 的产物或 scope 重叠，不能边改边核验/);
+  assert.doesNotMatch(await gemini('other.md').then(value => value.error ?? '', error => error.message), /不能边改边核验/);
   // 写入范围不重叠、只读单都照常派出。
   assert.equal((await run(setup(), ['src'])).job_id, 'f7358d');
   assert.equal((await setup().tools.codex_run.execute({ ...RUN, write: false }, { agent: agentAt('/work/original') })).job_id, 'f7358d');

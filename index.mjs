@@ -658,6 +658,23 @@ export function composePrompt(task, acceptance, scope = [], { hostAccess = false
 
 const taskScopePath = (cwd, p) => normPath(/^([A-Za-z]:|\/)/.test(p) ? p : `${cwd.replace(/[\\/]+$/, '')}/${p}`);
 
+// 任务书里的路径按小写、正斜杠比，WSL 的 /mnt/x/ 写成 x:/。
+export const pathText = (text) => String(text ?? '').toLowerCase().replace(/\\/g, '/').replace(/\/mnt\/([a-z])(?=\/|$|[^a-z0-9_.-])/g, '$1:');
+// name 在 text 里作为一个完整路径出现：相对写法前面是开头、空白、引号、标点或 /（metadata.json 不算 data.json）；
+// 后面不能接着路径字符，/ 或 . 之后也不能接着更深的路径、更长的扩展名（findings/other.md 不算提到 findings/a.md）。
+const PATH_LEFT = /[\s'"`“”‘’「」『』《》()（）【】[\]:：,，、;；/]/u;
+export function mentionsPath(text, name) {
+  const absolute = /^([a-z]:|\/)/.test(name);
+  for (let i = text.indexOf(name); i >= 0; i = text.indexOf(name, i + 1)) {
+    const before = text[i - 1], after = text[i + name.length], then = text[i + name.length + 1] ?? '';
+    if (before !== undefined && (absolute ? /[a-z0-9_.\-/]/.test(before) : !PATH_LEFT.test(before))) continue;
+    if (after !== undefined && /[a-z0-9_-]/.test(after)) continue;
+    if ((after === '/' && /[\p{L}\p{N}_.-]/u.test(then)) || (after === '.' && /[a-z0-9]/.test(then))) continue;
+    return true;
+  }
+  return false;
+}
+
 const evidenceDirectory = (value) => value.evidence_available === false ? undefined : value.evidence_dir || (value.log_dir ? `${value.log_dir}/evidence` : undefined);
 
 function productPaths(value) {
@@ -2705,8 +2722,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     try {
       const jobs = await sessionJobs(owner, signal);
       // 按整条返工链找：对返工轮 A2 判 not_met 时，也列出建立在 A 上的下游。
-      const { root, rows } = downstreamOf(jobs, id);
-      return downstreamAdvice(root, rows);
+      const { root, rows, concurrent } = downstreamOf(jobs, id);
+      return downstreamAdvice(root, rows, concurrent);
     } catch { return ''; }
   }
 
@@ -3042,21 +3059,35 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       .map((p) => taskScopePath(source.cwd ?? '', p));
     return mine.filter((a) => theirs.some((b) => under(a, b) || under(b, a)));
   }
-  // 流水线依赖：新单的任务书（续接时含补充说明和回答）写了未验收单的任务号或改动文件路径，或新单的 scope 与它的改动文件、scope 重叠。
-  // 没写 scope 的新单不按范围判（否则同目录全算依赖）；路径按小写、正斜杠比，写法不同（/mnt/f 与 F:\、只写文件名）时认不出，靠 builds_on。
+  // 流水线依赖：新单的任务书（续接时含补充说明和回答）写了未验收单的任务号、改动文件、改动文件的上级目录，或只写了改动文件的
+  // 文件名，或新单的 scope 与它的改动文件、scope 重叠。没写 scope 的新单不按范围判（否则同目录全算依赖）。
+  // 认不出的（换了说法、第 50 个以后的文件只写文件名）由 concurrent_with 兜底：上游真返工时照样要复核。
   function pipelineDependency(args, cwd, continuation) {
-    const text = [args.task, continuation?.resolution, JSON.stringify(continuation?.answers ?? [])]
-      .filter(Boolean).join('\n').replace(/\\/g, '/').toLowerCase();
+    const text = pathText([args.task, continuation?.resolution, JSON.stringify(continuation?.answers ?? [])].filter(Boolean).join('\n'));
     const mine = (args.scope ?? []).map(p => taskScopePath(cwd, p));
     return (job) => {
       // 任务号要单独出现，不算路径或更长任务号里的一段。
       if (new RegExp(`(?<![a-z0-9_./-])${String(job.job_id).toLowerCase()}(?![a-z0-9_./-])`).test(text)) return true;
-      const home = normPath(job.cwd ?? cwd);
-      const products = (job.product_paths ?? []).map(p => taskScopePath(job.cwd ?? cwd, p));
-      // 短于 4 个字符的相对路径（如 a、src）太容易误中任务书里的普通词。
-      if (products.some(full => text.includes(full.toLowerCase()) ||
-          (full.startsWith(`${home}/`) && full.length - home.length > 4 && text.includes(full.slice(home.length + 1).toLowerCase())))) return true;
-      const theirs = [...products, ...(job.scope_paths ?? []).map(p => taskScopePath(job.cwd ?? cwd, p))];
+      const base = job.cwd ?? cwd;
+      const home = normPath(base).toLowerCase();
+      const full = (p) => taskScopePath(base, p).toLowerCase();
+      const files = (job.product_paths ?? []).map(full);
+      const names = new Set();
+      // 改动文件和它的各级上级目录（到任务目录为止，不含任务目录本身），完整路径和相对任务目录的写法都认；
+      // 短于 4 个字符的相对写法（如 a、src）太容易误中普通词，不认。
+      for (const path of [...files, ...(job.product_dirs ?? []).map(full)]) {
+        for (let dir = path; dir.includes('/') && !under(home, dir); dir = dir.slice(0, dir.lastIndexOf('/'))) {
+          names.add(dir);
+          if (dir.startsWith(`${home}/`) && dir.length - home.length > 4) names.add(dir.slice(home.length + 1));
+        }
+      }
+      // 只写文件名：要与某个改动文件的文件名完全一致（带扩展名）。
+      for (const file of files) {
+        const name = file.slice(file.lastIndexOf('/') + 1);
+        if (name.includes('.') && name.length >= 4) names.add(name);
+      }
+      if ([...names].some(name => mentionsPath(text, name))) return true;
+      const theirs = [...files, ...(job.scope_paths ?? []).map(p => taskScopePath(base, p))];
       return mine.some(a => theirs.some(b => under(a, b) || under(b, a)));
     };
   }
@@ -5373,6 +5404,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           ...(cfg.taskBriefGuard === 'warn' ? gemLint.blocks.map(formatLintWarn) : []),
           ...gemLint.warnings.map((w) => w.message),
         ];
+      }
+      // 与 codex_run 的写单同一道检查：输出文件落在运行中核验的产物或 scope 里时不写，免得核验读到写到一半的文件。
+      if (typeof cwd === 'string' && typeof args.output === 'string' && args.output.trim()) {
+        // 中止交给下面的写作流程按原样报告。
+        const verifying = exec?.signal?.aborted ? undefined
+          : await runningVerificationRefusal({ cwd, scope: [args.output], write: true }, exec, 'gemini_write').catch(() => undefined);
+        if (verifying) throw new Error(verifying);
       }
       const gemini = cfg.gemini;
       const key = normPath(cwd);

@@ -504,16 +504,22 @@ const settledWithoutProduct = (job) => job.execution_status === 'cancelled' || i
   (job.execution_status === 'failed' && job.report_status !== 'valid');
 
 // 一条返工链各轮记下的上游的并集（不含链内自己）：用 resume 接旧线程派出的下游，记上游的那一轮不是链的第一轮。
+// concurrent：派出时同目录还没验收、但没认出依赖的单（concurrent_with）。依赖可能漏判（只写目录、换了说法），
+// 执行端在同一目录又能读到它们的产物，所以它们真的返工了也要复核；只是不计层数，没返工就不管。
 function chainUpstreams(root, rows) {
   const chain = roundChain(root, rows);
-  const ups = rows.filter(job => chain.ids.has(job.job_id)).flatMap(job => job.context?.speculative_on ?? []);
-  return { ...chain, upstream: [...new Set(ups)].filter(id => !chain.ids.has(id)) };
+  const mine = rows.filter(job => chain.ids.has(job.job_id));
+  const collect = (key) => [...new Set(mine.flatMap(job => job.context?.[key] ?? []))].filter(id => !chain.ids.has(id));
+  const upstream = collect('speculative_on');
+  return { ...chain, upstream, concurrent: collect('concurrent_with').filter(id => !upstream.includes(id)) };
 }
-// 「upstream:<上游任务号>」要是确切的任务号：upstream:A 不能被 upstream:A2 冒充。
-const notedUpstream = (notes, id) => new RegExp(`upstream:${id}(?![A-Za-z0-9_-])`).test(String(notes ?? ''));
+// 「upstream:<上游任务号>」要是确切的任务号，上游返工链上任一轮的都认（upstream:A 和 upstream:A2 都算 A 链的），
+// 但 upstream:A2 不能被当成 A22。
+const notedUpstream = (notes, ids) => [...ids].some(id => new RegExp(`upstream:${id}(?![A-Za-z0-9_-])`).test(String(notes ?? '')));
 
-// 流水线下游：派出时上游还没验收（speculative_on），上游后来返工或判 needs_changes，下游可能用了旧产物。上游最后一轮结束之后，
-// 下游（的最后一轮）要重新核验并记 codex_review；或在 codex_review 的 notes 写「upstream:<上游>: 理由」说明返工不影响本单，这条随时可记。
+// 流水线下游：派出时上游还没验收（speculative_on），上游后来返工或判 needs_changes，下游可能用了旧产物；concurrent_with 里的
+// 上游真的返工了（有后续轮次）也算。上游最后一轮结束之后，下游（的最后一轮）要重新核验并记 codex_review；或在 codex_review 的
+// notes 写「upstream:<上游>: 理由」说明返工不影响本单，这条随时可记。
 export function staleDownstream(jobs) {
   const rows = sessionRounds(jobs);
   const byId = new Map(rows.map(job => [job.job_id, job]));
@@ -521,38 +527,42 @@ export function staleDownstream(jobs) {
   for (const job of rows) {
     // 每条返工链判一次，上游取链上各轮的并集，状态看链的最后一轮。
     if (chainRoot(job, rows) !== job) continue;
-    const { latest: mine, upstream: ups } = chainUpstreams(job, rows);
-    if (!ups.length || settledWithoutProduct(mine)) continue;
-    const upstream = ups.filter(id => {
+    const { latest: mine, upstream: ups, concurrent } = chainUpstreams(job, rows);
+    if ((!ups.length && !concurrent.length) || settledWithoutProduct(mine)) continue;
+    const disturbed = (id, strict) => {
       const up = byId.get(id);
       const last = up && roundChain(up, rows).latest;
-      if (!up || (last === up && up.verification_status !== 'needs_changes')) return false;
+      if (!up || (last === up && (!strict || up.verification_status !== 'needs_changes'))) return false;
       const review = mine.verification;
-      if (CLOSED.includes(mine.verification_status) && notedUpstream(review?.notes, id)) return false;
+      if (CLOSED.includes(mine.verification_status) && notedUpstream(review?.notes, roundChain(chainRoot(up, rows), rows).ids)) return false;
       const since = last.execution_status === 'running' ? Infinity : last.finished_at ?? Infinity;
       if (!CLOSED.includes(mine.verification_status) || !(review?.time > since)) return true;
       return !jobs.some(check => check?.context?.verification_of === mine.job_id && check.execution_status === 'completed' && check.started_at >= since);
-    });
+    };
+    const upstream = [...ups.filter(id => disturbed(id, true)), ...concurrent.filter(id => disturbed(id, false))];
     // 报链的最后一轮：要复核的是它。
     if (upstream.length) stale.push({ job_id: mine.job_id, upstream });
   }
   return stale;
 }
-// id 所在返工链（从第一轮起）上建立的下游，每条下游链列一次，状态取它的最后一轮。返回 { root, rows }。
+// id 所在返工链（从第一轮起）上建立的下游，每条下游链列一次，状态取它的最后一轮。返回 { root, rows, concurrent }：
+// rows 是认出依赖的，concurrent 是派出时同目录、没认出依赖的。
 export function downstreamOf(jobs, id) {
   const rows = sessionRounds(jobs);
   const self = rows.find(job => job.job_id === id);
-  if (!self) return { root: id, rows: [] };
+  if (!self) return { root: id, rows: [], concurrent: [] };
   const root = chainRoot(self, rows);
   const { ids } = roundChain(root, rows);
-  const listed = rows.filter(job => !ids.has(job.job_id) && chainRoot(job, rows) === job).map(job => chainUpstreams(job, rows))
-    .filter(chain => chain.upstream.some(up => ids.has(up))).map(chain => chain.latest).filter(job => !settledWithoutProduct(job));
-  return { root: root.job_id, rows: listed };
+  const chains = rows.filter(job => !ids.has(job.job_id) && chainRoot(job, rows) === job).map(job => chainUpstreams(job, rows));
+  const pick = (key) => chains.filter(chain => chain[key].some(up => ids.has(up))).map(chain => chain.latest).filter(job => !settledWithoutProduct(job));
+  return { root: root.job_id, rows: pick('upstream'), concurrent: pick('concurrent') };
 }
 // 上游核验判 not_met 或记 needs_changes 时，回执列出建立在它上面的任务。
-export function downstreamAdvice(id, rows) {
-  if (!rows.length) return '';
-  return `建立在 ${id} 之上（派出时 ${id} 还没验收）的任务：${rows.map(job => `${job.job_id}（${job.execution_status === 'running' ? '运行中' : '已结束'}）`).join('、')}。` +
+const listed = (rows) => rows.map(job => `${job.job_id}（${job.execution_status === 'running' ? '运行中' : '已结束'}）`).join('、');
+export function downstreamAdvice(id, rows, concurrent = []) {
+  if (!rows.length && !concurrent.length) return '';
+  return (rows.length ? `建立在 ${id} 之上（派出时 ${id} 还没验收）的任务：${listed(rows)}。` : '') +
+    (concurrent.length ? `${id} 还没验收时同目录派出、可能读过它产物的任务：${listed(concurrent)}。` : '') +
     `先用 codex_continue 返工 ${id}；${id} 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，` +
     `或核实返工不影响它后，在它的 codex_review notes 写「upstream:${id}: 理由」，否则会话目标不能标记完成。`;
 }

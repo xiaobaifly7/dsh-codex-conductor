@@ -826,7 +826,8 @@ class EventAdapter:
                 {"path": path, "kind": "modified"},
             ]}}
         else:
-            yield {"type": "agy.progress", "event": "step_update"}
+            # The tool name lets the runner tell that agy did something (infra_failure counts tool starts).
+            yield {"type": "agy.progress", "event": "step_update", **({"tool": name} if isinstance(name, str) and name else {})}
 
 
 if __name__ == "__main__":

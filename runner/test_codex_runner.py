@@ -241,6 +241,15 @@ FAKE_CODEX = textwrap.dedent(r"""
         say(type="turn.failed", error={"message": "This content was flagged for possible example risk. "
                                                   "If this seems wrong, try rephrasing your request."})
         sys.exit(1)
+    elif mode in ("mcp_then_bad_request", "search_then_bad_request"):
+        say(type="thread.started", thread_id="THREAD-BAD")
+        if mode == "mcp_then_bad_request":
+            say(type="item.started", item={"id": "t1", "type": "mcp_tool_call", "server": "s", "tool": "write", "status": "in_progress"})
+        else:
+            say(type="item.completed", item={"id": "t1", "type": "web_search", "query": "x"})
+        say(type="turn.failed", error={"message": '{"error":{"code":null,"message":"Codex: Bad Request",'
+                                                  '"param":null,"type":"invalid_request_error"}}'})
+        sys.exit(1)
     elif mode == "bad_request":
         say(type="thread.started", thread_id="THREAD-BAD")
         say(type="turn.failed", error={"message": '{"error":{"code":null,"message":"Codex: Bad Request",'
@@ -1732,6 +1741,15 @@ class RunnerTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertIsNone(self.refusal_of(report=report, commands=commands))
+
+    def test_infra_failure_needs_no_tool_started_of_any_kind(self):
+        # Only command_execution was counted: an MCP call or web search cut off by the failure looked like "did nothing".
+        self.assertIs(self.invoke("--sandbox", "workspace-write", "--no-diff", mode="bad_request")["infra_failure"], True)
+        for mode in ("mcp_then_bad_request", "search_then_bad_request"):
+            with self.subTest(mode=mode):
+                result = self.invoke("--sandbox", "workspace-write", "--no-diff", mode=mode)
+                self.assertEqual(result["error_kind"], "upstream_rejected")
+                self.assertNotIn("infra_failure", result)
 
     def test_upstream_bad_request_gets_its_own_kind_and_is_not_retried(self):
         r = self.invoke(mode="bad_request")
@@ -3803,7 +3821,7 @@ class RunnerTests(unittest.TestCase):
                         "gemini_quota_kind": "transient", "lease_error": True, "lease_unreached": True}
             if kind == "dropped_mid_command":  # a command started, then the stream broke before it completed
                 return {**state, "agy_leased": True, "thread_id": f"conv-{len(calls)}", "failed": True,
-                        "error": "stream disconnected", "gemini_quota_kind": "transient", "commands_started": 1}
+                        "error": "stream disconnected", "gemini_quota_kind": "transient", "tools_seen": 1}
             if kind == "slot_timeout":
                 return {**state, "failed": True, "error": "dsh-agy-link leased no agy account (slot_timeout: slot busy)",
                         "gemini_quota_kind": "transient", "lease_error": True, "lease_unreached": False}
@@ -8011,11 +8029,19 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("last_activity", jobs["finished"])
 
     def test_list_shows_the_changed_files_the_plugin_matches_pipeline_dependencies_on(self):
-        changes = [{"path": f"out/{i}.md", "change": "added"} for i in range(60)]
-        self.stored_job("wrote", {"status": "completed", "files_changed": changes})
+        changes = [{"path": f"evidence/{i:03}.png", "change": "added"} for i in range(60)] + [
+            {"path": "findings/hostA.md", "change": "added"}, {"path": "report.md", "change": "added"}]
+        context = {**self.sample_context(), "routing": {"speculative_on": ["A"], "concurrent_with": ["B", "C"]}}
+        self.stored_job("wrote", {"status": "completed", "files_changed": changes}, context=context)
+        self.stored_job("small", {"status": "completed", "files_changed": [{"path": "a.md", "change": "added"}]})
         self.stored_job("idle", {"status": "completed", "files_changed": []})
         jobs = {j["job_id"]: j for j in self.control("list")["jobs"]}
-        self.assertEqual(jobs["wrote"]["product_paths"], [f"out/{i}.md" for i in range(50)])
+        self.assertEqual(jobs["wrote"]["product_paths"], [f"evidence/{i:03}.png" for i in range(50)])
+        # Past 50 files the folders of all of them, so findings/hostA.md (the 61st) still matches by folder.
+        self.assertEqual(jobs["wrote"]["product_dirs"], ["evidence", "findings"])
+        self.assertEqual((jobs["wrote"]["context"]["speculative_on"], jobs["wrote"]["context"]["concurrent_with"]), (["A"], ["B", "C"]))
+        self.assertEqual(jobs["small"]["product_paths"], ["a.md"])
+        self.assertNotIn("product_dirs", jobs["small"])
         self.assertNotIn("product_paths", jobs["idle"])
 
     def test_summary_totals_usage_over_every_group_once(self):
