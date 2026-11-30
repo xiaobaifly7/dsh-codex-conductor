@@ -40,7 +40,8 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
 const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey } =
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, redactLintText, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
-const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath, missingSourceStates } =
+const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, awaitingUser, engineOutputPath,
+  readSourceStatus, missingSourceStates } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
@@ -1329,20 +1330,22 @@ export function turnSummary(log, turn) {
   return { text, tools };
 }
 
-// 最近一条用户消息以来派出的调研采集单（codex_run 的 task 与 cwd；tool_call 间接调用按参数原文识别）。
-export function researchDispatches(log) {
-  const found = [];
-  for (let i = log.length - 1; i >= 0; i--) {
+// 当前这一步（最后一条带工具调用的助手消息）里有没有 last30days 引擎单：宿主按顺序执行同一步的调用，
+// 社交补采单排在引擎单前面时引擎单还没派出，只能从这条消息看出来（e2e5 seq 42 两单同一步）。
+export function sameStepEngine(log) {
+  for (let i = (log?.length ?? 0) - 1; i >= 0; i--) {
     const e = log[i];
-    if (e?.type === 'user/message' && e.data?.source?.kind === 'user' && !e.data.source.via) break;
-    if (e?.type !== 'tool/call' || !['codex_run', 'tool_call'].includes(e.data?.name)) continue;
-    const raw = typeof e.data.arguments === 'string' ? e.data.arguments : JSON.stringify(e.data.arguments ?? {});
-    let args = {};
-    try { args = e.data.name === 'codex_run' ? (typeof e.data.arguments === 'string' ? JSON.parse(raw) : e.data.arguments) : {}; } catch {}
-    const task = e.data.name === 'codex_run' ? args?.task : raw.includes('codex_run') ? raw : undefined;
-    if (researchTask(task)) found.push({ task, cwd: args?.cwd });
+    if (e?.type !== 'assistant/message') continue;
+    const calls = (e.data?.message?.content ?? []).filter(c => c?.type === 'tool-call');
+    if (!calls.length) continue;
+    return calls.some(c => {
+      if (c.name !== 'codex_run' && c.name !== 'tool_call') return false;
+      const raw = typeof c.arguments === 'string' ? c.arguments : JSON.stringify(c.arguments ?? {});
+      if (c.name === 'tool_call') return raw.includes('codex_run') && researchEngineTask(raw);
+      try { return researchEngineTask((typeof c.arguments === 'string' ? JSON.parse(raw) : c.arguments)?.task); } catch { return false; }
+    });
   }
-  return found;
+  return false;
 }
 
 const OUTPUT = { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => render(value) };
@@ -3777,11 +3780,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (unknown.length) throw new Error(`codex_run: 未知参数 ${unknown.join(', ')}；codex_run 的任务正文写在 task，不是 prompt/message/content`);
       const xFlow = xFlowRefusal(args.task);
       if (xFlow) throw new Error(xFlow);
-      // 社交补采要等引擎单返回、读完 source_status 再按缺口派（e2e5 两单同一步派出）；只有社交补采单才 await。
-      const engines = researchSocialTask(args.task) ? await runningResearchEngines(exec) : [];
-      if (engines.length) {
-        throw new Error(`codex_run: 本会话的 last30days 引擎单${engines[0] ? ` ${engines.join('、')} ` : ''}还在跑。` +
-          '先等引擎单返回、读完 source_status，再按缺口补社交；现在不派社交补采单。');
+      // 社交补采要等引擎单返回、读完 source_status 再按缺口派（e2e5 两单同一步派出）；同一步里不论先后都拦。只有社交补采单才 await。
+      if (researchSocialTask(args.task)) {
+        const engines = sameStepEngine(exec?.agent?.session?.log) ? ['（这一步同时派出的）'] : await runningResearchEngines(exec);
+        if (engines.length) {
+          throw new Error(`codex_run: 本会话的 last30days 引擎单 ${engines.join('、')} 还在跑或正在派出。` +
+            '先等引擎单返回、读完 source_status，再按缺口补社交；现在不派社交补采单。');
+        }
       }
       // 只在可能是读回单时才 await，免得普通派单多让出一拍、打乱与 gemini_write 的启动互斥。
       const readback = readbackCandidate(args) ? await readbackRefusal(args, exec) : undefined;
@@ -3830,15 +3835,34 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       return hints ? { ...shown, next: shown.next ? `${shown.next}\n${hints}` : hints } : shown;
     },
   };
-  // 同一步并行派出的引擎单还没登记到 runner 时，靠这里认出它；派单结束（或失败）就移除。
-  const engineStarts = new Map();
+  // 待交调研报告：会话派出调研采集单后置上，最终答复通过格式检查或用户叫停时清除；连同每回合的退回次数存进状态目录，
+  // 重载、重启后照常生效。用户中途插话或自动续跑都不重置。
+  const researchFile = stateDirectory && path.join(stateDirectory, 'research-pending.json');
+  const researchPending = new Map((() => {
+    try { return Object.entries(JSON.parse(readFileSync(researchFile, 'utf8'))); }
+    catch (error) {
+      if (researchFile && error.code !== 'ENOENT') ctx.logger?.warn?.(`[codex-conductor] 读取待交调研报告失败：${error.message}`);
+      return [];
+    }
+  })());
+  const saveResearch = () => {
+    if (!researchFile) return;
+    try { writeJsonAtomic(researchFile, Object.fromEntries(researchPending)); }
+    catch (error) { ctx.logger?.warn?.(`[codex-conductor] 保存待交调研报告失败，标记仍在内存中：${error.message}`); }
+  };
   const runExecute = runTool.execute;
   runTool.execute = async function (args, exec) {
-    const owner = researchEngineTask(args?.task) ? exec?.agent?.id : undefined;
-    if (!owner) return runExecute.call(this, args, exec);
-    engineStarts.set(owner, (engineStarts.get(owner) ?? 0) + 1);
-    try { return await runExecute.call(this, args, exec); }
-    finally { if (engineStarts.get(owner) > 1) engineStarts.set(owner, engineStarts.get(owner) - 1); else engineStarts.delete(owner); }
+    const value = await runExecute.call(this, args, exec);
+    const owner = exec?.agent?.id;
+    if (owner && value?.job_id && researchTask(args?.task)) {
+      const entry = researchPending.get(owner) ?? { outputs: [] };
+      const output = researchEngineTask(args.task) && engineOutputPath(args.task, args.cwd ?? value.cwd);
+      if (output && !entry.outputs.includes(output)) entry.outputs.push(output);
+      if (!researchPending.has(owner) && researchPending.size >= 500) researchPending.delete(researchPending.keys().next().value);
+      researchPending.set(owner, entry);
+      saveResearch();
+    }
+    return value;
   };
   ctx.tools.register(runTool);
 
@@ -3846,7 +3870,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   async function runningResearchEngines(exec) {
     const owner = exec?.agent?.id;
     if (!owner) return [];
-    if (engineStarts.get(owner)) return [''];
     try {
       const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), status: 'running', limit: 100 }, exec?.signal);
       const found = [];
@@ -5441,13 +5464,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   // 回合结束前的两项检查（宿主每个事件只认一个处理函数，合在一起）；每次最多提醒一项，提醒会让这一回合继续。
   // 防虚报：每个回合最多提醒一次，由它补调用或更正说法。
-  // 调研会话的最终答复（e2e5 第三次没分三部分）：本次用户请求以来派过调研采集单时，结束前要有三个小标题；
-  // 能读到引擎单的 engine.json 时，逐源状态原值也要原样写出。同一回合最多退回 2 次。
+  // 调研会话的最终答复（e2e5 第三次没分三部分）：会话有待交调研报告时，最终答复要有三个小标题；能读到引擎单的 engine.json 时，
+  // 逐源状态原值也要原样写出。只是在向用户提问时不查、标记保留；同一回合最多退回 2 次；通过后清除标记。
   const nudged = new Set();
-  const researchBounces = new Map();
   ctx.on('agent/turn-stopping', ({ agent, turn }) => {
     try {
-      if (history.observe(agent)?.userStopped) return;
+      if (history.observe(agent)?.userStopped) {
+        if (researchPending.delete(agent?.id)) saveResearch();
+        return;
+      }
       if (summarizing.has(agent?.id) || !inWorkspace(agent?.session?.header?.cwd, cfg.roots) || liveBackground(undefined, { agent })) return;
       const key = `${agent.id}:${turn}`;
       const log = agent.session.log ?? [];
@@ -5459,22 +5484,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         nudged.add(key);
         return steer(NUDGE);
       }
-      const bounced = researchBounces.get(key) ?? 0;
-      if (bounced >= 2) return;
-      const dispatched = researchDispatches(log);
-      if (!dispatched.length) return;
+      const entry = researchPending.get(agent.id);
+      if (!entry || awaitingUser(text)) return;
       const headings = missingResearchHeadings(text);
-      const states = [...new Set(dispatched.filter(job => researchEngineTask(job.task)).flatMap(job => {
-        try { return missingSourceStates(text, JSON.parse(readFileSync(engineOutputPath(job.task, job.cwd), 'utf8')).source_status); }
-        catch { return []; }
-      }))];
-      if (!headings.length && !states.length) return;
-      if (researchBounces.size > 500) researchBounces.clear();
-      researchBounces.set(key, bounced + 1);
+      const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
+      if (!headings.length && !states.length) {
+        researchPending.delete(agent.id);
+        return saveResearch();
+      }
+      if (entry.turn !== turn) Object.assign(entry, { turn, bounces: 0 });
+      if (entry.bounces >= 2) return;
+      entry.bounces += 1;
+      saveResearch();
       const missing = [headings.length && `小标题${headings.map(h => `「${h}」`).join('')}`,
         states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
-      steer(`[codex-conductor] 本次请求派过调研采集单，最终答复还缺：${missing}。请重写最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开，` +
-        '来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；source_status 每个来源的状态照抄原值，不要意译。');
+      steer(`[codex-conductor] 本会话派过调研采集单，最终答复还缺：${missing}。请重写最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
+        '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +
+        'source_status 每个来源的状态照抄原值，不要意译。只是要先问用户的，直接把问题写清楚、以问句结尾即可。');
     } catch {}
   });
 
