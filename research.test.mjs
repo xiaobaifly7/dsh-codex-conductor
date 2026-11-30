@@ -52,7 +52,9 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
     // 网络条件只豁免不刷新 Cookie，不豁免不换 OpenCLI、不兜底；用引号强调的禁止照常算。
     'X 不可用时不换 OpenCLI，直接交付。', 'X 失败不换 OpenCLI（profile 已知）。', 'X 报错时不刷新 Cookie，检查代理后直接交付。',
     '总超时 40 分钟，X 失败不刷新 Cookie。', 'fetch failed 时不刷新 Cookie，直接交付不兜底。', 'fetch failed 时不换 OpenCLI。',
-    '超时时不刷新 Cookie，不换 OpenCLI。', 'X 失败时“不刷新 Cookie、不换 OpenCLI”。']) {
+    '超时时不刷新 Cookie，不换 OpenCLI。', 'X 失败时“不刷新 Cookie、不换 OpenCLI”。',
+    // PR #148 第二轮：单写“不兜底”在讲 X 的句子里仍是禁止换 OpenCLI。
+    'X 失败不兜底。', 'bird 失败时不兜底，直接交付。']) {
     assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + line), line);
   }
   // e2e6 seq 49 原句（被 0.9.221 误拒，seq 50）：网络或代理错误先查代理、不刷新 Cookie，和 X 采集流程第 2 条一致。整份原任务书也要放行。
@@ -87,6 +89,12 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
     '禁止换工具绕过拦截。',
     'X 遇 403 时停止，不要再刷新 cookie 或改用 OpenCLI 绕过。',
     '遇到验证页失败时停止，不换 OpenCLI。',
+    // PR #148 第二轮审查：讲别的平台的“不兜底”、带“被拦截”的停止句，以及现网说明 research-routing SKILL.md 第 99 行 / LOCAL-USAGE.md 第 121 行原句。
+    'Reddit 被拦截就停，不兜底。',
+    'YouTube 字幕失败不兜底，交付写明缺口。',
+    'grounding 失败不兜底。',
+    'X 被拦截就整个停止，不兜底。',
+    '结果不是正好一个（不唯一或核对不出）就不调用 OpenCLI，回复改用 `x_capture.js`，交付写明；不运行 `profile use`（agy 的 USERPROFILE 不同，对它无效）。',
   ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
   // 不是引擎单的任务（包括修 run.ps1 的维护单）不管。
   assert.equal(xFlowRefusal(E2E5_REFRESH_BAN), undefined);
