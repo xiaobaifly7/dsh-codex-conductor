@@ -129,11 +129,43 @@ test('codex_verify waits for running writers overlapping cwd or monitored paths 
   source.scope_paths = ['E:/Shared/docs'];
   source.files_changed = [{ path: 'E:/Products/report.md' }];
   source.write_paths = ['E:/Evidence/result.json'];
-  for (const cwd of ['e:\\PROJECT\\src', '/mnt/e/shared/docs', 'e:/products', '/mnt/e/evidence']) {
+  for (const cwd of ['/mnt/e/shared/docs', 'e:/products', '/mnt/e/evidence']) {
     const writer = { job_id: 'WRITER-2', status: 'running', cwd, context: { write: true } };
     const h = harness({ source, listed: () => ({ jobs: [writer], total: 1 }) });
     assert.equal((await h.verify()).status, 'blocked', cwd);
     assert.equal(h.start(), undefined);
+  }
+  // The runner monitors only the declared scope and products, so a writer elsewhere under the source cwd cannot fail the check.
+  const elsewhere = { job_id: 'WRITER-3', status: 'running', cwd: 'e:\\PROJECT\\src', context: { write: true } };
+  const h = harness({ source, listed: () => ({ jobs: [elsewhere], total: 1 }) });
+  await h.verify();
+  assert.ok(h.start());
+});
+
+test('codex_verify compares declared write scopes, not the cwd two research jobs share (e2e5 seq 59/60)', async () => {
+  // e2e5: the last30days engine job and the Reddit job both ran in D:/AI-Workspace/ops with disjoint scope directories.
+  const scope = ['/work/ops/collectors/last30days/data/monero-30d', '/work/ops/collectors/last30days/config'];
+  const source = { ...sourceJob(), cwd: '/work/ops', scope, scope_paths: scope,
+    files_changed: [{ path: 'collectors/last30days/data/monero-30d/engine.json' }], write_paths: [] };
+  const run = async (fields, sourceFields = {}) => {
+    const writer = { job_id: 'REDDIT-1', status: 'running', cwd: '/work/ops', sandbox: 'workspace-write',
+      context: { owner: exec.agent.id, write: true }, ...fields };
+    const h = harness({ source: { ...source, ...sourceFields }, listed: () => ({ jobs: [writer], total: 1 }) });
+    return { value: await h.verify(), started: Boolean(h.start()) };
+  };
+  const reddit = { scope: ['/work/ops/tech-frontier-research/data/monero-30d-reddit'],
+    scope_paths: ['/work/ops/tech-frontier-research/data/monero-30d-reddit'] };
+  assert.equal((await run(reddit)).started, true);
+  for (const [fields, sourceFields] of [
+    [{ scope: ['collectors/last30days/config'], scope_paths: ['/work/ops/collectors/last30days/config'] }],
+    [{ scope: ['collectors'], scope_paths: ['/work/ops/collectors'] }],
+    [{}],
+    [{ ...reddit, task_options: { writable_roots: ['/work/ops/collectors/last30days/config'] } }],
+    [reddit, { scope: [], scope_paths: [], files_changed: [] }],
+  ]) {
+    const { value, started } = await run(fields, sourceFields);
+    assert.equal(started, false, JSON.stringify([fields, sourceFields]));
+    assert.equal(value.error_kind, 'verification_writes_running');
   }
 });
 

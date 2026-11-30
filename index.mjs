@@ -40,6 +40,9 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
 const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey } =
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, redactLintText, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
+const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, awaitingUser, engineOutputPath,
+  readSourceStatus, missingSourceStates } =
+  await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
 
@@ -1325,6 +1328,24 @@ export function turnSummary(log, turn) {
     }
   }
   return { text, tools };
+}
+
+// 当前这一步（最后一条带工具调用的助手消息）里有没有 last30days 引擎单：宿主按顺序执行同一步的调用，
+// 社交补采单排在引擎单前面时引擎单还没派出，只能从这条消息看出来（e2e5 seq 42 两单同一步）。
+export function sameStepEngine(log) {
+  for (let i = (log?.length ?? 0) - 1; i >= 0; i--) {
+    const e = log[i];
+    if (e?.type !== 'assistant/message') continue;
+    const calls = (e.data?.message?.content ?? []).filter(c => c?.type === 'tool-call');
+    if (!calls.length) continue;
+    return calls.some(c => {
+      if (c.name !== 'codex_run' && c.name !== 'tool_call') return false;
+      const raw = typeof c.arguments === 'string' ? c.arguments : JSON.stringify(c.arguments ?? {});
+      if (c.name === 'tool_call') return raw.includes('codex_run') && researchEngineTask(raw);
+      try { return researchEngineTask((typeof c.arguments === 'string' ? JSON.parse(raw) : c.arguments)?.task); } catch { return false; }
+    });
+  }
+  return false;
 }
 
 const OUTPUT = { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => render(value) };
@@ -3757,6 +3778,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
       const unknown = Object.keys(args ?? {}).filter(key => !Object.hasOwn(runTool.parameters.properties, key));
       if (unknown.length) throw new Error(`codex_run: 未知参数 ${unknown.join(', ')}；codex_run 的任务正文写在 task，不是 prompt/message/content`);
+      const xFlow = xFlowRefusal(args.task);
+      if (xFlow) throw new Error(xFlow);
+      // 社交补采要等引擎单返回、读完 source_status 再按缺口派（e2e5 两单同一步派出）；同一步里不论先后都拦。只有社交补采单才 await。
+      if (researchSocialTask(args.task)) {
+        const engines = sameStepEngine(exec?.agent?.session?.log) ? ['（这一步同时派出的）'] : await runningResearchEngines(exec);
+        if (engines.length) {
+          throw new Error(`codex_run: 本会话的 last30days 引擎单 ${engines.join('、')} 还在跑或正在派出。` +
+            '先等引擎单返回、读完 source_status，再按缺口补社交；现在不派社交补采单。');
+        }
+      }
       // 只在可能是读回单时才 await，免得普通派单多让出一拍、打乱与 gemini_write 的启动互斥。
       const readback = readbackCandidate(args) ? await readbackRefusal(args, exec) : undefined;
       if (readback) throw new Error(readback);
@@ -3804,16 +3835,71 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       return hints ? { ...shown, next: shown.next ? `${shown.next}\n${hints}` : hints } : shown;
     },
   };
+  // 待交调研报告：会话派出调研采集单后置上，最终答复通过格式检查或用户叫停时清除；连同每回合的退回次数存进状态目录，
+  // 重载、重启后照常生效。用户中途插话或自动续跑都不重置。
+  const researchFile = stateDirectory && path.join(stateDirectory, 'research-pending.json');
+  const researchPending = new Map((() => {
+    try { return Object.entries(JSON.parse(readFileSync(researchFile, 'utf8'))); }
+    catch (error) {
+      if (researchFile && error.code !== 'ENOENT') ctx.logger?.warn?.(`[codex-conductor] 读取待交调研报告失败：${error.message}`);
+      return [];
+    }
+  })());
+  const saveResearch = () => {
+    if (!researchFile) return;
+    try { writeJsonAtomic(researchFile, Object.fromEntries(researchPending)); }
+    catch (error) { ctx.logger?.warn?.(`[codex-conductor] 保存待交调研报告失败，标记仍在内存中：${error.message}`); }
+  };
+  const runExecute = runTool.execute;
+  runTool.execute = async function (args, exec) {
+    const value = await runExecute.call(this, args, exec);
+    const owner = exec?.agent?.id;
+    if (owner && value?.job_id && researchTask(args?.task)) {
+      const entry = researchPending.get(owner) ?? { outputs: [] };
+      const output = researchEngineTask(args.task) && engineOutputPath(args.task, args.cwd ?? value.cwd);
+      if (output && !entry.outputs.includes(output)) entry.outputs.push(output);
+      if (!researchPending.has(owner) && researchPending.size >= 500) researchPending.delete(researchPending.keys().next().value);
+      researchPending.set(owner, entry);
+      saveResearch();
+    }
+    return value;
+  };
   ctx.tools.register(runTool);
+
+  // 本会话仍在运行的 last30days 引擎单；runner 列表只带任务首行，逐单取全文判断。查询失败时放行。
+  async function runningResearchEngines(exec) {
+    const owner = exec?.agent?.id;
+    if (!owner) return [];
+    try {
+      const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), status: 'running', limit: 100 }, exec?.signal);
+      const found = [];
+      for (const job of Array.isArray(page?.jobs) ? page.jobs : []) {
+        if ((job.execution_status ?? job.status) !== 'running' || job.context?.verification_of || !owns(owner, job.context?.owner)) continue;
+        const full = await conductor.waitJob(job.job_id, 0, exec?.signal);
+        if ((full?.execution_status ?? full?.status) === 'running' && researchEngineTask(full.context?.task)) found.push(job.job_id);
+      }
+      return found;
+    } catch (error) {
+      exec?.signal?.throwIfAborted();
+      ctx.logger?.warn?.(`[codex-conductor] 查询运行中的引擎单失败，已放行社交补采单：${error?.message ?? error}`);
+      return [];
+    }
+  }
 
   async function countedVerifications(source, owner, signal) {
     const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), verification_of: source.job_id, limit: 20 }, signal).catch(() => undefined);
     return verifyLimitReached(Array.isArray(page?.jobs) ? page.jobs : [], source);
   }
 
+  // 与 runner verification_paths 一致：被核验单有 scope 或产物时只监控它们，没有才监控整个 cwd；写任务同理，有 scope 只算 scope。
+  // 两单共用 cwd、写入目录互不重叠时不再判重叠（e2e5 seq 59/60）。
+  const declaredOr = (cwd, paths) => {
+    const declared = paths.filter(p => typeof p === 'string' && p.trim());
+    return declared.length ? declared : [cwd];
+  };
   async function verificationWriters(source, signal) {
-    const monitored = [source.cwd, ...(source.scope_paths ?? source.scope ?? []),
-      ...[...source.files_changed ?? [], ...source.write_paths ?? []].map(file => typeof file === 'string' ? file : file?.path)]
+    const monitored = declaredOr(source.cwd, [...(source.scope_paths ?? source.scope ?? []),
+      ...[...source.files_changed ?? [], ...source.write_paths ?? []].map(file => typeof file === 'string' ? file : file?.path)])
       .filter(p => typeof p === 'string' && p.trim()).map(p => taskScopePath(source.cwd, p));
     const writers = new Set();
     try {
@@ -3824,7 +3910,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         for (const job of page.jobs) {
           if ((job.execution_status ?? job.status) !== 'running' || job.context?.write === false || job.sandbox === 'read-only' ||
               !(job.context?.write === true || ['workspace-write', 'danger-full-access'].includes(job.sandbox)) || !job.cwd) continue;
-          const paths = [job.cwd, ...(job.scope_paths ?? job.scope ?? []), ...(job.task_options?.writable_roots ?? job.writable_roots ?? [])]
+          const paths = [...declaredOr(job.cwd, job.scope_paths ?? job.scope ?? []), ...(job.task_options?.writable_roots ?? job.writable_roots ?? [])]
             .map(p => taskScopePath(job.cwd, p));
           if (paths.some(p => monitored.some(root => within(p, root) || within(root, p)))) writers.add(job.job_id);
         }
@@ -5376,19 +5462,45 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return held.length ? { ...decision, messages: entered } : decision;
   });
 
-  // 防虚报：每个回合最多提醒一次，提醒会让这一回合继续，由它补调用或更正说法
+  // 回合结束前的两项检查（宿主每个事件只认一个处理函数，合在一起）；每次最多提醒一项，提醒会让这一回合继续。
+  // 防虚报：每个回合最多提醒一次，由它补调用或更正说法。
+  // 调研会话的最终答复（e2e5 第三次没分三部分）：会话有待交调研报告时，最终答复要有三个小标题；能读到引擎单的 engine.json 时，
+  // 逐源状态原值也要原样写出。只是在向用户提问时不查、标记保留；同一回合最多退回 2 次；通过后清除标记。
   const nudged = new Set();
   ctx.on('agent/turn-stopping', ({ agent, turn }) => {
     try {
-      if (history.observe(agent)?.userStopped) return;
+      if (history.observe(agent)?.userStopped) {
+        if (researchPending.delete(agent?.id)) saveResearch();
+        return;
+      }
       if (summarizing.has(agent?.id) || !inWorkspace(agent?.session?.header?.cwd, cfg.roots) || liveBackground(undefined, { agent })) return;
       const key = `${agent.id}:${turn}`;
-      if (nudged.has(key)) return;
-      const { text, tools } = turnSummary(agent.session.log ?? [], turn);
-      if (!DISPATCH_CLAIM.test(text) || tools.some((n) => ['codex_run', 'codex_verify', 'codex_continue', 'codex_status', 'codex_cancel'].includes(n))) return;
-      if (nudged.size > 500) nudged.clear();
-      nudged.add(key);
-      agent.steer({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: NUDGE }], source: { kind: `plugin:${name}` } });
+      const log = agent.session.log ?? [];
+      const { text, tools } = turnSummary(log, turn);
+      const steer = (message) => agent.steer({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: message }], source: { kind: `plugin:${name}` } });
+      if (!nudged.has(key) && DISPATCH_CLAIM.test(text) &&
+          !tools.some((n) => ['codex_run', 'codex_verify', 'codex_continue', 'codex_status', 'codex_cancel'].includes(n))) {
+        if (nudged.size > 500) nudged.clear();
+        nudged.add(key);
+        return steer(NUDGE);
+      }
+      const entry = researchPending.get(agent.id);
+      if (!entry || awaitingUser(text)) return;
+      const headings = missingResearchHeadings(text);
+      const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
+      if (!headings.length && !states.length) {
+        researchPending.delete(agent.id);
+        return saveResearch();
+      }
+      if (entry.turn !== turn) Object.assign(entry, { turn, bounces: 0 });
+      if (entry.bounces >= 2) return;
+      entry.bounces += 1;
+      saveResearch();
+      const missing = [headings.length && `小标题${headings.map(h => `「${h}」`).join('')}`,
+        states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
+      steer(`[codex-conductor] 本会话派过调研采集单，最终答复还缺：${missing}。请重写最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
+        '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +
+        'source_status 每个来源的状态照抄原值，不要意译。只是要先问用户的，直接把问题写清楚、以问句结尾即可。');
     } catch {}
   });
 

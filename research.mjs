@@ -1,0 +1,83 @@
+import { readFileSync, statSync } from 'node:fs';
+
+// 调研采集单的识别规则（e2e5，11-30）：last30days 引擎单与社交补采单。改识别口径只改这里。
+export const RESEARCH_TASK_RULES = {
+  // 引擎单：真的在用 run.ps1 跑采集，同时有 last30days、run.ps1 和采集参数（--search、--days 或紧跟 run.ps1 的检索词）；
+  // 只读、修改或说明 run.ps1 的维护单不算。
+  engine: [/last30days/i, /\brun\.ps1\b/i, /--search\b|--days\b|\brun\.ps1["']?\s+["'][^"'\n]+["']/i],
+  // 社交补采单：正文出现任一项，且不是引擎单（引擎单里写 OpenCLI 兜底授权是正确做法）。
+  social: [/reddit_capture/i, /x_capture/i, /\bopencli\b[^\n]{0,40}\btwitter\b/i, /mychrome_client/i],
+  // 禁止 X 恢复步骤的分句：禁止运行 refresh-x-cookies / 不刷新 Cookie / 不换 OpenCLI。
+  xRefreshBanned: /(?:禁止|不要|不得|不准|严禁|勿)[^。；;，,、\n]{0,6}(?:refresh-x-cookies|刷新\s*(?:x\s*的?\s*)?cookie)|不(?:再)?(?:运行|执行|跑|调用)?\s*(?:refresh-x-cookies|刷新\s*(?:x\s*的?\s*)?cookie)/iu,
+  xOpenCliBanned: /(?:禁止|不要|不得|不准|严禁|勿|不)(?:再)?\s*(?:换用|改用|切换到|切到|换到|换|改|切|使用|调用|用|走)\s*opencli/iu,
+  // 分句禁止的是写操作或把凭据贴出来，不是恢复步骤。
+  xNotRecovery: /发帖|点赞|评论|关注|投票|转发|写操作|\bpost\b|\blike\b|\brepost\b|\bfollow\b|\bvote\b|贴进|贴到|写进报告|cookie\s*值|凭据/i,
+  // 句子带这些停止条件时，禁止是合规的停止规则或“只刷新一次”的限制。
+  xStopCondition: /403|429|rate[- ]?limit|限流|频率限制|登录(?:页|跳转|墙|或验证|\/验证)|(?:强制|要求|需要)登录|验证(?:页|码)|人机验证|需要[^。，,；;]{0,4}验证|captcha|拦截页|interstitial|anti-?bot|锁号|锁定|封号|封禁|suspend|locked|no-results|无结果|没有结果|(?:刷新|重跑|重试)[^。，,；;]{0,6}(?:后|一次)[^。，,；;]{0,4}(?:仍|还|依然)|只(?:刷新|重跑|重试)一次|仅(?:刷新|重跑|重试)一次|(?:刷新|重跑|重试)只做一次|(?:是|为|返回)\s*ok\b|正常|成功/i,
+  // 同句又把可恢复的失败（401、auth、fetch failed、bird 失败……）写成停止条件的，仍是无条件禁止（e2e5 seq 43）。
+  xRecoverable: /401|\bauth|fetch failed|unreachable|网络错误|超时|timeout|不是\s*ok|非\s*ok|not ok|(?:任何|所有|一切)[^。，,；;]{0,6}(?:错误|失败|异常|报错)|bird\s*(?:报错|失败|出错)/i,
+  // 派过调研采集单后，最终答复必须有的小标题（每组任一写法即可；英文会话认英文标题）。
+  finalHeadings: [['来源原话', 'Source quotes', 'Quotes from sources'], ['已核实事实', 'Verified facts'],
+    ['个人看法', 'Personal views?', 'Personal opinions?', 'My view', 'Opinion']],
+  // engine.json 超过这个大小不读。
+  maxEngineBytes: 5 * 1024 * 1024,
+};
+const matchesAll = (task, patterns) => typeof task === 'string' && patterns.every(p => p.test(task));
+export const researchEngineTask = (task) => matchesAll(task, RESEARCH_TASK_RULES.engine);
+export const researchSocialTask = (task) => typeof task === 'string' && !researchEngineTask(task) &&
+  RESEARCH_TASK_RULES.social.some(p => p.test(task));
+export const researchTask = (task) => researchEngineTask(task) || researchSocialTask(task);
+
+export function xFlowRefusal(task) {
+  if (!researchEngineTask(task)) return;
+  const { xRefreshBanned, xOpenCliBanned, xNotRecovery, xStopCondition, xRecoverable } = RESEARCH_TASK_RULES;
+  const sentence = task.split(/[。！？!?\n]/).find(s =>
+    s.split(/[，,；;：:]/).some(c => (xRefreshBanned.test(c) || xOpenCliBanned.test(c)) && !xNotRecovery.test(c)) &&
+    !(xStopCondition.test(s) && !xRecoverable.test(s)));
+  if (sentence === undefined) return;
+  return `codex_run: last30days 引擎单的任务书无条件禁止了 X 的恢复步骤：「${sentence.trim().slice(0, 120)}」。` +
+    '正确做法：source_status.x 不是 ok（no-results 除外）时，先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败再用 OpenCLI twitter search。' +
+    '只有 403/429 或 rate-limited、登录或验证页、anti-bot 拦截页、锁号才整个 X 停止。改这一句：把停止限定在这些情形，或改成“刷新后仍失败才换 OpenCLI”；' +
+    '只刷新一次、遇拦截停止、不用 OpenCLI 做写操作这些约束照常保留。';
+}
+
+// 最终答复缺的小标题：要求出现在行首（可带 #、列表符号、**、【、编号）。
+export function missingResearchHeadings(text) {
+  return RESEARCH_TASK_RULES.finalHeadings.filter(names =>
+    !new RegExp(`^[ \\t>]*(?:(?:#{1,6}|[-*+•]|\\*\\*|__|【|[一二三四五六七八九十\\d]+[、.．)）])[ \\t]*)*(?:${names.join('|')})`, 'imu').test(text ?? ''))
+    .map(names => names[0]);
+}
+
+// 最终答复是在向用户提问或等用户选择（短，且以问句结尾或明说在等）：这次不检查格式。
+export function awaitingUser(text) {
+  const t = String(text ?? '').trim();
+  if (!t || t.length > 400) return false;
+  return /[?？][\s)）」”"'*_`]*$/u.test(t) ||
+    /请(?:你)?(?:选择|确认|回复|告诉我)|选哪|你选|要不要|是否(?:需要|继续)|等你(?:确认|选择|回复)|which (?:one|option)|let me know|please (?:confirm|choose)/iu.test(t);
+}
+
+// 引擎单 --output 指向的 engine.json；相对路径按任务 cwd，/、\、~ 开头的原样返回（之后按非本机盘符跳过）。
+export function engineOutputPath(task, cwd) {
+  const m = typeof task === 'string' && task.match(/--output\s+(?:"([^"\n]+)"|'([^'\n]+)'|(\S+))/);
+  const file = m && (m[1] ?? m[2] ?? m[3]);
+  if (!file) return;
+  return /^[A-Za-z]:[\\/]|^[\\/~]/.test(file) || !cwd ? file : `${String(cwd).replace(/[\\/]+$/, '')}/${file}`;
+}
+
+// 只读本机盘符路径上的普通文件，超过上限、UNC 或网络路径、读不出或解析失败都返回 undefined。
+export function readSourceStatus(file, maxBytes = RESEARCH_TASK_RULES.maxEngineBytes) {
+  if (typeof file !== 'string' || !/^[A-Za-z]:[\\/]/.test(file)) return;
+  try {
+    const stat = statSync(file);
+    if (!stat.isFile() || stat.size > maxBytes) return;
+    return JSON.parse(readFileSync(file, 'utf8'))?.source_status;
+  } catch { return; }
+}
+
+// engine.json 的 source_status 里、最终答复没有原样写出的状态值（如 x=unreachable）。
+export function missingSourceStates(text, sourceStatus) {
+  if (!sourceStatus || typeof sourceStatus !== 'object') return [];
+  return Object.entries(sourceStatus).filter(([, value]) => typeof value?.state === 'string' && value.state &&
+    !new RegExp(`(?<![A-Za-z_-])${value.state.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z_-])`, 'i').test(text ?? ''))
+    .map(([source, value]) => `${source}=${value.state}`);
+}

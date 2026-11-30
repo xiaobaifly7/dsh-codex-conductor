@@ -250,9 +250,10 @@ test('client parser matches workflow validation for v2, legacy, and malformed st
     { ...v2, files_changed: [1] }, { ...v2, blockers: [{ ...v2.blockers[0], question: '' }] },
     { ...v2, blockers: [v2.blockers[0], v2.blockers[0]] }, { ...v2, blockers: null },
     { ...v2, blockers: [{ ...v2.blockers[0], extra: true }] }, { ...v2, unresolved: 'lost' },
-    { ...v2, items_obtained: 3 }, { ...v2, items_obtained: 0 }, { ...v2, items_obtained: null }, { ...v2, items_obtained: '3' }];
+    { ...v2, items_obtained: 3 }, { ...v2, items_obtained: 0 }, { ...v2, items_obtained: null }, { ...v2, items_obtained: '3' }, { ...v2, items_obtained: -1 }];
   for (const value of cases) assert.equal(parseReport(JSON.stringify(value)) !== null, validReport(value));
   assert.notEqual(parseReport(JSON.stringify({ ...v2, items_obtained: 3 })), null, 'report.v2 field items_obtained must be accepted');
+  assert.equal(parseReport(JSON.stringify({ ...v2, items_obtained: -1 })), null, 'negative items_obtained is invalid, as in the runner');
   assert.equal(parseReport('{bad JSON'), null);
   assert.deepEqual(plain(parseReport(JSON.stringify(v2))), v2);
 });
