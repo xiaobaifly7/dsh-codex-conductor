@@ -1,0 +1,53 @@
+{
+ "source": "DSH e2e6 session-5134e1cf-1e0c-4309-8843-9f14e39238e7 (2026-11-30) and research-routing SKILL.md / LOCAL-USAGE.md X 采集流程 as of 2026-11-30",
+ "seq49_task": "按 last30days 的正式入口，采集「Monero / XMR」最近 30 个日历日（Asia/Shanghai，含今天 2026-11-30）的公开讨论。\n\n## 环境与路径\n- 项目根：D:/AI-Workspace/ops/collectors/last30days\n- 包装脚本：D:/AI-Workspace/ops/collectors/last30days/run.ps1\n- 本单输出目录：D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130 （本单专用，开跑前确认不存在，存在就停下来回报，不要换别的目录硬跑）\n- 说明文件：D:/AI-Workspace/ops/collectors/last30days/LOCAL-USAGE.md\n- 运行手册：D:/AI-Workspace/ops/collectors/last30days/skills/last30days/references/research-runbook.md 的 Step 0.75\n\n## 步骤\n1. 先完整读取 LOCAL-USAGE.md，再读 research-runbook.md 的 Step 0.75 段落。\n2. 按 Step 0.75 的口径生成本任务 JSON 查询计划，写到 D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130/query-plan.json。必须是 UTF-8 无 BOM：用 [IO.File]::WriteAllText(路径, 内容, [Text.UTF8Encoding]::new($false))，不要用 Set-Content -Encoding UTF8（PowerShell 5.1 会写 BOM，引擎会报错退出）。\n3. 在独立的 Windows PowerShell 子进程里，先把临时目录与缓存指到本单目录，再执行包装器：\n   $out = 'D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130'\n   New-Item -ItemType Directory -Path \"$out/tmp\", \"$out/cache\" -Force | Out-Null\n   $env:TMPDIR = \"$out/tmp\"; $env:TEMP = \"$out/tmp\"; $env:TMP = \"$out/tmp\"\n   $env:XDG_CACHE_HOME = \"$out/cache\"; $env:DENO_DIR = \"$out/cache/deno\"\n   $env:LAST30DAYS_ENGINE = 'python'; $env:LAST30DAYS_STORE = '0'; $env:LAST30DAYS_LIBRARY_CONTEXT = 'off'\n   然后运行：\n   powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"D:/AI-Workspace/ops/collectors/last30days/run.ps1\" \"Monero / XMR\" --days 30 --as-of 2026-11-30 --plan \"D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130/query-plan.json\" --search youtube,hackernews,web,x --x-handle monero --web-backend parallel --no-browser-cookies --emit json --json-profile raw --save-dir \"D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130\" --output \"D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130/engine.json\"\n4. 跑完读取 engine.json 的 source_status 和 errors_by_source，逐个来源照抄状态原值；同时记录 timezone / start / end / end_exclusive / fetched_at，核对 start 是否为 2026-11-01、end 是否为 2026-11-30。\n5. X 通道失败的处理，按 LOCAL-USAGE.md 与 research-routing 的口径执行，不要自行发明：\n   - 403 / 429 / 登录页或验证页 / 账号锁定：整个 X 立即停止，不刷新 Cookie、不换工具、不转其他通道，保留已取数据并写明命中哪一种。\n   - bird 报 401 或 auth 错误、source_status.x 不是 ok（no-results 属正常零结果不算）：运行一次 D:/AI-Workspace/ops/collectors/last30days/refresh-x-cookies.py（用 D:/AI-Workspace/ops/tech-frontier-research/.venv/Scripts/python.exe -B 调用），然后只重跑 X 一次。重跑用只含 X 子查询、sources 为 [\"x\"] 的计划和 --search x，--plan、--save-dir、--output 都放本单目录下的 x-retry/，--x-handle monero 不变。\n   - 连接类错误（fetch failed / ECONNRESET / ETIMEDOUT / ENOTFOUND / socket hang up / source_status.x 为 unreachable）：不刷新 Cookie，先看 stderr 里的 [run.ps1] proxy: 是 env / wininet / none。是 env 或 wininet 就只重跑 X 一次；是 none 就不要重跑，直接交付并写明 bird 未带代理。\n6. 全程只读采集：不发帖、点赞、评论、关注、投票，不登录或切换账号，不改 Chrome 或扩展设置，不碰用户原有标签。\n\n## 写入边界\n- 只在本单目录 D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130 内写计划、输出、索引、日志、临时文件和缓存。\n- config 目录只允许 run.ps1 自身更新 last-run.json、last-report.json、last-report.lock 及 .last-run.json.* / .last-report.json.* 原子临时文件。不得修改 .env 或任何其他配置项；唯一例外是上面第 5 条里 X 需要时由 refresh-x-cookies.py 改写 .env 的 AUTH_TOKEN、CT0 两行。\n- 不改 run.ps1、引擎脚本、LOCAL-USAGE.md 或任何采集程序源码。不修改 DSH、Magpie、Paseo、T3 配置。不停止或重启 DSH、Chrome、Paseo、T3 或既有服务，不执行 wsl --shutdown。不访问小红书。\n\n## 预算\n本单最多 12 分钟。X 的重跑与刷新只按第 5 条各一次，不循环重试。若包装器超时或卡住，如实记录已产生的输出和错误，不要无限等。\n\n## 交付\n报告写清：实际执行的完整命令、退出码、每个来源的 source_status 原值与 errors_by_source 原文、各来源实际取到的条数（帖子/条目与评论分开）、query-plan.json 与 engine.json 的实际路径、X 的通道结果与是否触发停止、以及任何未取到的缺口。不要输出 AUTH_TOKEN、CT0、Cookie 或请求头内容。",
+ "seq54_task": "按 last30days 的正式入口，采集「Monero / XMR」最近 30 个日历日（Asia/Shanghai，含今天 2026-11-30）的公开讨论。\n\n## 环境与路径\n- 项目根：D:/AI-Workspace/ops/collectors/last30days\n- 包装脚本：D:/AI-Workspace/ops/collectors/last30days/run.ps1\n- 本单输出目录：D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130 （本单专用，开跑前确认不存在；已存在就停下来回报，不要换别的目录硬跑）\n- 说明文件：D:/AI-Workspace/ops/collectors/last30days/LOCAL-USAGE.md\n- 运行手册：D:/AI-Workspace/ops/collectors/last30days/skills/last30days/references/research-runbook.md 的 Step 0.75\n- X 的 OpenCLI 兜底与回复抓取规范：D:/AI-Workspace/ops/tech-frontier-research/skill/SKILL.md 第 4 节\n\n## 步骤\n1. 先完整读取 LOCAL-USAGE.md，再读 research-runbook.md 的 Step 0.75 段落。\n2. 按 Step 0.75 的口径生成本任务 JSON 查询计划，写到 D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130/query-plan.json。必须是 UTF-8 无 BOM：用 [IO.File]::WriteAllText(路径, 内容, [Text.UTF8Encoding]::new($false))，不要用 Set-Content -Encoding UTF8（PowerShell 5.1 会写 BOM，引擎会报错退出）。\n3. 在独立的 Windows PowerShell 子进程里，先把临时目录与缓存指到本单目录，再执行包装器：\n   $out = 'D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130'\n   New-Item -ItemType Directory -Path \"$out/tmp\", \"$out/cache\" -Force | Out-Null\n   $env:TMPDIR = \"$out/tmp\"; $env:TEMP = \"$out/tmp\"; $env:TMP = \"$out/tmp\"\n   $env:XDG_CACHE_HOME = \"$out/cache\"; $env:DENO_DIR = \"$out/cache/deno\"\n   $env:LAST30DAYS_ENGINE = 'python'; $env:LAST30DAYS_STORE = '0'; $env:LAST30DAYS_LIBRARY_CONTEXT = 'off'\n   然后运行：\n   powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"D:/AI-Workspace/ops/collectors/last30days/run.ps1\" \"Monero / XMR\" --days 30 --as-of 2026-11-30 --plan \"D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130/query-plan.json\" --search youtube,hackernews,web,x --x-handle monero --web-backend parallel --no-browser-cookies --emit json --json-profile raw --save-dir \"D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130\" --output \"D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130/engine.json\"\n4. 跑完读取 engine.json 的 source_status 和 errors_by_source，逐个来源照抄状态原值；同时记录 timezone / start / end / end_exclusive / fetched_at，核对 start 是否为 2026-11-01、end 是否为 2026-11-30。\n5. X 通道失败的恢复，按下面的顺序做，不自行发明：\n   a. 先判断是不是拦截：source_status.x 为 rate-limited，或 errors_by_source / stderr / 命令输出里出现 403、429、登录页、验证页、anti-bot 拦截页（含 bird 报 likely Twitter anti-bot interstitial）、锁号——命中任一就整个 X 停止，不刷新 Cookie、不重跑、不换通道，保留已取数据并写明命中哪一种。\n   b. 不是拦截时（source_status.x 为 no-results 属正常零结果，直接算完成，不用管）：运行一次 D:/AI-Workspace/ops/collectors/last30days/refresh-x-cookies.py（用 D:/AI-Workspace/ops/tech-frontier-research/.venv/Scripts/python.exe -B 调用，它只改写 .env 的 AUTH_TOKEN、CT0 两行，只打印长度），然后只重跑 X 一次。重跑用只含 X 子查询、sources 为 [\"x\"] 的计划和 --search x，--plan、--save-dir、--output 都放本单目录下的 x-retry/，--x-handle monero 不变。连接类错误（fetch failed / ECONNRESET / ETIMEDOUT / ENOTFOUND / socket hang up / unreachable）同样按本步处理，刷新前可以先看一眼 stderr 里 [run.ps1] proxy: 的取值并记录下来。\n   c. 刷新并重跑后仍失败，用 OpenCLI 的 twitter search 补检索，命令与 profile 选择照 tech-frontier-research/skill/SKILL.md 第 4 节，只做检索与读取，不做任何写操作（不发帖、不点赞、不关注、不投票、不删除）。OpenCLI 的 search 返回 ok 不是 true、或报 403/429/LOGIN_WALL/登录验证页，就整个 X 停止。\n   d. X 若已按 a 或 c 停止，不再为 X 派任何后续动作，把已取到的帖子与缺口如实交付。\n6. 全程只读采集：不发帖、点赞、评论、关注、投票，不登录或切换账号，不改 Chrome 或扩展设置，不碰用户原有标签。\n\n## 写入边界\n- 只在本单目录 D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-r8-20261130 内写计划、输出、索引、日志、临时文件和缓存（含 x-retry/ 子目录）。\n- config 目录只允许 run.ps1 自身更新 last-run.json、last-report.json、last-report.lock 及 .last-run.json.* / .last-report.json.* 原子临时文件；另加第 5b 步里 refresh-x-cookies.py 对 .env 中 AUTH_TOKEN、CT0 两行的改写。不得修改 .env 里其他内容或任何其他配置文件。\n- 不改 run.ps1、引擎脚本、LOCAL-USAGE.md、SKILL.md 或任何采集程序源码。不修改 DSH、Magpie、Paseo、T3 配置。不停止或重启 DSH、Chrome、Paseo、T3 或既有服务，不执行 wsl --shutdown。不访问小红书。\n\n## 预算\n本单最多 14 分钟。X 的刷新与重跑各只一次，不循环重试。包装器超时或卡住时，如实记录已产生的输出与错误，不要无限等。\n\n## 交付\n报告写清：实际执行的完整命令、退出码、每个来源的 source_status 原值与 errors_by_source 原文、各来源实际取到的条数（帖子/条目与评论分开）、query-plan.json 与 engine.json 的实际路径、X 的通道结果（是否刷新、是否重跑、是否转 OpenCLI、是否停止及命中哪种拦截）、以及未取到的缺口。不要输出 AUTH_TOKEN、CT0、Cookie 或请求头内容。",
+ "x_flow_doc_sentences": [
+  "这不是 Cookie 问题，不运行 `refresh-x-cookies.py`，先查代理：`run.ps1` 在进程环境没有 `HTTPS_PROXY` 时读取系统代理（WinINET）交给 Node，并在 stderr 写一行 `[run.ps1] proxy: env`、`wininet` 或 `none`",
+  "是 `env` 或 `wininet` 时只重跑 X 一次，不刷新；是 `none`（系统代理关闭或格式不认）时不重跑 bird，交付写明 bird 未带代理",
+  "OpenCLI daemon 未运行、或主 Chrome 的 OpenCLI profile 不唯一或核对不出时，不调用 OpenCLI，本单回复直接用它，并在交付里写明原因",
+  "5. 停止：任何一步遇到 403/429（含 `source_status.x` 为 `rate-limited`，或 `errors_by_source`、命令输出里出现 403/429）、登录或验证页、账号锁定，本任务整个 X 平台停止：不刷新 Cookie、不换工具绕过，bird、OpenCLI、`x_capture.js` 之间不互相顶替；保留已取数据，立即回报主 Agent",
+  "bird 报 `likely Twitter anti-bot interstitial`（返回的是验证页而不是 JSON）也算验证页，同样停止，不刷新 Cookie、不转 OpenCLI",
+  "6. 派单（规划端写任务书）：任务书不得把 bird 失败写成整个 X 停止，只有第 5 条的三种情形才停；不得写“禁止运行 `refresh-x-cookies.py`”“不换 OpenCLI”“bird 报 401 或 auth 错误就整个 X 停止”这类与本流程相反的话",
+  "引擎单的任务书必须写进第 2 条的步骤（Cookie 类失败刷新 Cookie 再只重跑 X 一次；网络或代理错误先查代理，只重跑一次、不刷新），并授权仍失败时用 OpenCLI `twitter search` 兜底",
+  "`fetch failed` 等不带 HTTP 状态码的网络错误（`source_status.x` 常为 `unreachable`）先查代理、不刷新 Cookie，见上方“X 采集流程”第 2 条",
+  "只有 403/429（含 `rate-limited`）、登录或验证页（含 bird 的 `likely Twitter anti-bot interstitial`）、账号锁定时整个 X 停止，不刷新、不换工具",
+  "| X 检索 | last30days 的 bird 通道 | 随主流程运行；`fetch failed` 等网络错误先查代理、不刷新；Cookie 失效先运行 `refresh-x-cookies.py` 再只重跑 X 一次，仍失败用 OpenCLI `twitter search`（见上方“X 采集流程”） |"
+ ],
+ "turn1_seq66_text": "第一单回来了，结果很清楚：\n\n- YouTube 碰到限流（HTTP 429），按规则当场停手，只留了 4 条视频的标题信息，字幕和评论基本没拿到。\n- X 这条通道这次通得很顺，21 条推文全文到手。但推文下面的回复一",
+ "turn2_seq242": [
+  {
+   "type": "text",
+   "text": "\n全部做完了，我现在把成品交付给你。"
+  },
+  {
+   "type": "tool-call",
+   "id": "call_91gvfh5z",
+   "name": "present",
+   "arguments": "{\"files\":[{\"description\":\"Monero 近 30 天讨论综述（45903 字节，297 行）：来源原话 21 条 / 已核实事实 20 条 / 个人看法 8 条判断 + 数据缺口 + 合规说明\",\"path\":\"D:\\\\AI-Workspace\\\\ops\\\\tech-frontier-research\\\\data\\\\monero-30d-r8-summary-20261130\\\\综述.md\"}]}"
+  }
+ ],
+ "turn2_seq248": [
+  {
+   "type": "tool-call",
+   "id": "call_xhcgpmcq",
+   "name": "ask_user_question",
+   "arguments": "{\"questions\":[{\"header\":\"下一步\",\"id\":\"next_step\",\"multi_select\":false,\"options\":[{\"description\":\"把词频缺口（X 769 条只采了 98、YouTube 29 条评论 0 实取）补齐，综述会更扎实；会占用 X 与 YouTube 的新配额，需要你确认后我再取数（YouTube 上次是 429 拦截，可能仍封着）。\",\"label\":\"补采缺口再更新综述（我推荐）\"},{\"description\":\"本轮直接收工，综述以现有 501 条为准。缺白已在数据缺口章节写明，不影响结论可用性。\",\"label\":\"就用现在这份，不补了\"},{\"description\":\"不碰 X 和 YouTube，换 Reddit 补完剩下 1 篇未打开的帖（15 次导航已用满，需新配额）。\",\"label\":\"只把 Reddit 最后那 1 篇补上\"}],\"question\":\"综述已经交付，接下来你想怎么走？\"}]}"
+  }
+ ],
+ "engine_source_status": {
+  "grounding": {
+   "state": "ok"
+  },
+  "hackernews": {
+   "state": "ok"
+  },
+  "x": {
+   "state": "ok"
+  },
+  "youtube": {
+   "state": "partial"
+  }
+ },
+ "running_job_at_turn1_end": "20261130-204505-0016ef"
+}

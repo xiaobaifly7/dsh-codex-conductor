@@ -19,6 +19,7 @@ import './resume.test.mjs';
 import './planner.test.mjs';
 import './verify.test.mjs';
 import './research.test.mjs';
+import './autoanswer.test.mjs';
 
 const packageVersion = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const apply = (ctx, config, ...rest) => applyPlugin(ctx, { autoVerify: 'off', ...config }, ...rest);
@@ -10114,7 +10115,7 @@ test('codex_run refuses a last30days engine brief that unconditionally forbids t
   const exec = { agent: agentAt('F:\\work\\项目') };
   for (const ban of ['禁止改 .env，禁止运行 refresh-x-cookies.py。', 'bird 报 401 或 auth 错误、返回登录/验证页、rate-limited（含 429）时，整个 X 停止，不刷新 cookie、不换 OpenCLI、不重试。']) {
     await assert.rejects(h.tools.codex_run.execute(researchRun(`${ENGINE_TASK}\n${ban}`), exec),
-      /先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败再用 OpenCLI twitter search。只有 403\/429 或 rate-limited/);
+      /先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败（或代理为 none）再用 OpenCLI twitter search。只有 403\/429 或 rate-limited/);
   }
   assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
   await h.tools.codex_run.execute(researchRun(`${ENGINE_TASK}\n刷新后仍失败就不要再刷新 cookie，改用 OpenCLI。账号锁定时整个 X 停止。不要用 OpenCLI 发帖、点赞。`), exec);
@@ -10137,34 +10138,42 @@ test('a session with a pending research report must end with the three headings 
     const session = async (tasks, stateDir) => {
       const steered = [];
       const log = [human()];
-      const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir],...(stateDir ? { stateDir } : {}) } });
+      const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir], ...(stateDir ? { stateDir } : {}) } });
       const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => steered.push(m) };
       for (const task of tasks) await h.tools.codex_run.execute(researchRun(task), { agent });
-      return { h, log, steered, stateDir: h.stateDir, stop: (turn = 5) => h.handlers['agent/turn-stopping']({ agent, turn }) };
+      return { h, agent, log, steered, stateDir: h.stateDir, stop: (turn = 5) => h.handlers['agent/turn-stopping']({ agent, turn }),
+        ask: () => h.handlers['tools/execute']({ agent, name: 'ask_user_question', arguments: {} }, async () => ({ content: [], asked: true })) };
     };
-    // 自动续跑的“继续”和用户中途插话都不重置；同一回合最多退回 2 次，下一回合重新计数。
+    // 自动续跑的“继续”和用户中途插话都不重置。第一次空闲收尾最多退回 2 次，退满就清除标记：之后的回合（问补采、换话题）不再拦。
     const s = await session([engine, SOCIAL_TASK]);
     s.log.push(human('继续'), answer(e2e5));
     for (let i = 0; i < 3; i++) s.stop();
-    assert.equal(s.steered.length, 2, 'at most two bounces per turn');
+    assert.equal(s.steered.length, 2, 'at most two bounces');
     assert.match(s.steered[0].content[0].text, /最终答复还缺：小标题「来源原话」「已核实事实」「个人看法」/);
     // engine.json 只从本机盘符路径读；Linux CI 的临时目录不是盘符路径，只查小标题。
     if (/^[A-Za-z]:[\\/]/.test(output)) assert.match(s.steered[0].content[0].text, /；逐源状态原值 x=unreachable、youtube=partial、hackernews=ok/);
     else assert.doesNotMatch(s.steered[0].content[0].text, /逐源状态/);
-    // 只是向用户提问：不退回，标记保留。
     s.log.push(answer('X 刷新后仍失败，要不要改用 OpenCLI 再取一次？', 6));
     s.stop(6);
-    assert.equal(s.steered.length, 2);
-    // 重启（同一状态目录重新加载）后标记仍在；通过一次就清除，之后同一会话的回合不再检查。
-    const restarted = await session([], s.stateDir);
-    const agent = { ...agentAt('F:\\work\\项目', [...s.log, answer(e2e5, 7)]), steer: (m) => restarted.steered.push(m) };
-    restarted.h.handlers['agent/turn-stopping']({ agent, turn: 7 });
-    assert.equal(restarted.steered.length, 1, 'the pending report survives a restart');
-    agent.session.log.push(answer(good, 8));
-    restarted.h.handlers['agent/turn-stopping']({ agent, turn: 8 });
-    agent.session.log.push(answer(e2e5, 9));
-    restarted.h.handlers['agent/turn-stopping']({ agent, turn: 9 });
-    assert.equal(restarted.steered.length, 1, 'a passing final answer clears the pending report');
+    assert.equal((await s.ask()).asked, true);
+    assert.equal(s.steered.length, 2, 'the pending report is cleared after two bounces');
+    // 重启（同一状态目录重新加载）后标记和已退回次数都还在：跨回合合计仍只退回 2 次。
+    const first = await session([engine]);
+    first.log.push(answer(e2e5));
+    first.stop();
+    const restarted = await session([], first.stateDir);
+    restarted.log.push(answer(e2e5, 6));
+    restarted.stop(6);
+    restarted.log.push(answer(e2e5, 7));
+    restarted.stop(7);
+    assert.deepEqual([first.steered.length, restarted.steered.length], [1, 1], 'the pending report and its bounce count survive a restart');
+    // 同一回合先写完整报告并交付文件，下一步只写一句“接下来怎么走？”再提问：按本回合全部文字判断，放行并清除标记。
+    const twoSteps = await session([engine]);
+    twoSteps.log.push(answer(good), { type: 'tool/call', time: 3, data: { turn: 5, name: 'present' } }, answer('接下来怎么走？'));
+    assert.equal((await twoSteps.ask()).asked, true);
+    twoSteps.log.push(answer('补采还是收工？', 6));
+    twoSteps.stop(6);
+    assert.equal(twoSteps.steered.length, 0);
     // 只派了社交补采单也要三个小标题；没有 engine.json 时不查状态值。
     const social = await session([SOCIAL_TASK]);
     social.log.push(answer('Reddit 8 帖，评论 199 条，主要讨论交易所下架。'));
@@ -10345,4 +10354,105 @@ test('predispatch events never carry a credential from the brief, only the rule 
     assert.ok(events.some(event => event.subrule === subrule && event.excerpt.includes(words)), words);
   }
   for (const { excerpt } of events) assert.ok([...excerpt].length <= 240);
+});
+
+test('while background jobs run the research check never bounces, and a passing report clears the flag (PR #148 review)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-bg-'));
+  try {
+    const id = 'S-bg';
+    const human = { type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '最近 30 天怎么讨论 Monero' }] } };
+    const answer = (text, turn) => ({ type: 'assistant/message', time: 2, data: { turn, message: { content: [{ type: 'text', text }] } } });
+    const good = '## 来源原话\n> …\n## 已核实事实\n…\n## 个人看法\n…';
+    const setup = (name) => {
+      const stateDir = path.join(dir, name);
+      mkdirSync(stateDir);
+      writeFileSync(path.join(stateDir, 'research-pending.json'), JSON.stringify({ [id]: { outputs: [] } }));
+      const jobs = [{ id: 'bg-v', owner: id, kind: 'codex', label: 'Codex VERIFY-1 · 独立核验', status: 'running' }];
+      const h = harness({ jobs: { list: () => jobs }, config: { stateDir } });
+      const steered = [];
+      const log = [human];
+      const agent = { id, session: { header: { cwd: 'F:\\work\\项目' }, log }, steer: (m) => steered.push(m) };
+      return { jobs, log, steered, stateDir,
+        stop: (turn) => h.handlers['agent/turn-stopping']({ agent, turn }),
+        ask: () => h.handlers['tools/execute']({ agent, name: 'ask_user_question', arguments: {} }, async () => ({ content: [], asked: true })) };
+    };
+    // 综述单的自动核验还在跑时交了合格报告：标记当场清除；核验结束后下一回合问补采，直接放行。
+    const passed = setup('passed');
+    passed.log.push(answer(good, 5));
+    passed.stop(5);
+    assert.deepEqual(JSON.parse(readFileSync(path.join(passed.stateDir, 'research-pending.json'), 'utf8')), {});
+    passed.jobs[0].status = 'completed';
+    passed.log.push(answer('要不要补采 X 回复？', 6));
+    assert.equal((await passed.ask()).asked, true);
+    passed.stop(6);
+    assert.equal(passed.steered.length, 0);
+    // 核验在跑时交了不合格的答复：不退回、标记保留；核验结束后第一次空闲收尾才退回。
+    const failed = setup('failed');
+    failed.log.push(answer('全部做完了。', 5));
+    failed.stop(5);
+    assert.equal((await failed.ask()).asked, true);
+    assert.equal(failed.steered.length, 0);
+    failed.jobs[0].status = 'completed';
+    failed.log.push(answer('接下来怎么走？', 6));
+    assert.match((await failed.ask()).error.message, /^ask_user_question: 本会话派过调研采集单/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('e2e6 replay: a mid-run turn end is skipped, but "全部做完了" plus present and ask_user_question is sent back', async () => {
+  // fixtures/e2e6-research.json：e2e6（11-30 session-5134e1cf）第 1 回合结尾（seq 66，自动核验 0016ef 仍在跑）
+  // 和第 2 回合的最终消息（seq 242 一句话加 present，seq 248 ask_user_question），引擎单的 source_status 原值。
+  const F = JSON.parse(readFileSync(new URL('./fixtures/e2e6-research.json', import.meta.url), 'utf8'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-e2e6-'));
+  try {
+    const id = 'session-5134e1cf-1e0c-4309-8843-9f14e39238e7';
+    const output = path.join(dir, 'engine.json');
+    writeFileSync(output, JSON.stringify({ source_status: F.engine_source_status }));
+    const stateDir = path.join(dir, 'state');
+    mkdirSync(stateDir);
+    // 引擎单派出时记下的待交调研报告（0.9.221 起由 codex_run 写入，这里直接给出持久化后的样子）。
+    writeFileSync(path.join(stateDir, 'research-pending.json'), JSON.stringify({ [id]: { outputs: [output] } }));
+    const jobs = [{ id: 'bg-1', owner: id, kind: 'codex', label: `Codex ${F.running_job_at_turn1_end} · 独立核验`, status: 'running' }];
+    const h = harness({ jobs: { list: () => jobs }, config: { stateDir } });
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '最近 30 天大家怎么讨论 Monero？' }] } },
+      { type: 'assistant/message', time: 2, data: { turn: 1, step: 7, message: { content: [{ type: 'text', text: F.turn1_seq66_text }] } } }];
+    const agent = { id, session: { header: { cwd: 'F:\\work\\项目' }, log }, steer: (m) => steered.push(m) };
+    // 第 1 回合：后台核验还在跑，中途回合照常跳过。
+    h.handlers['agent/turn-stopping']({ agent, turn: 1 });
+    assert.equal(steered.length, 0);
+    // 第 2 回合：所有单都结束了，一句“全部做完了”、present 交文件，再 ask_user_question。
+    jobs[0].status = 'completed';
+    log.push({ type: 'user/message', time: 3, data: { id: 'n1', role: 'user', source: { kind: 'tool-jobs' }, content: [{ type: 'text', text: 'background job finished' }] } },
+      { type: 'assistant/message', time: 4, data: { turn: 2, step: 29, message: { content: F.turn2_seq242 } } },
+      { type: 'tool/call', time: 4, data: { turn: 2, step: 29, name: 'present' } },
+      { type: 'assistant/message', time: 5, data: { turn: 2, step: 30, message: { content: F.turn2_seq248 } } });
+    const ask = F.turn2_seq248.find(c => c.name === 'ask_user_question');
+    let asked = 0;
+    const call = () => h.handlers['tools/execute']({ agent, name: 'ask_user_question', arguments: JSON.parse(ask.arguments) }, async () => { asked += 1; return { content: [] }; });
+    const refused = await call();
+    assert.equal(refused.isError, true);
+    assert.equal(asked, 0, 'the question is not shown before the final answer');
+    assert.match(refused.error.message, /^ask_user_question: 本会话派过调研采集单，最终答复还缺：小标题「来源原话」「已核实事实」「个人看法」/);
+    if (/^[A-Za-z]:[\\/]/.test(output)) assert.match(refused.error.message, /逐源状态原值 grounding=ok、hackernews=ok、x=ok、youtube=partial/);
+    // 回合若就此结束，同样退回；同一回合合计最多 2 次，之后放行提问。
+    h.handlers['agent/turn-stopping']({ agent, turn: 2 });
+    assert.equal(steered.length, 1);
+    assert.match(steered[0].content[0].text, /最终答复还缺：小标题「来源原话」/);
+    await call();
+    assert.equal(asked, 1);
+    // 另一份待交标记：补上三段和状态原值后，提问直接放行，标记清除。
+    mkdirSync(path.join(dir, 'state2'));
+    writeFileSync(path.join(dir, 'state2', 'research-pending.json'), JSON.stringify({ [id]: { outputs: [output] } }));
+    const fresh = harness({ jobs: { list: () => jobs }, config: { stateDir: path.join(dir, 'state2') } });
+    log.push({ type: 'assistant/message', time: 6, data: { turn: 2, step: 31, message: { content: [{ type: 'text', text:
+      '## 来源原话\n> …\n## 已核实事实\ngrounding、hackernews、x：ok；youtube：partial。\n## 个人看法\n仅限本次样本。' }] } } });
+    let passed = 0;
+    await fresh.handlers['tools/execute']({ agent, name: 'ask_user_question', arguments: {} }, async () => { passed += 1; return { content: [] }; });
+    assert.equal(passed, 1);
+    assert.deepEqual(JSON.parse(readFileSync(path.join(dir, 'state2', 'research-pending.json'), 'utf8')), {});
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

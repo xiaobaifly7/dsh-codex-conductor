@@ -458,3 +458,64 @@ test('apply warns for invalid or unknown autoAnswer configuration and writes nor
   assert.deepEqual(inspect({ enabled: false, afterMinutes: 2.5, riskyPattern: '', excludeSessions: ['session-a'], freeText: '继续。' }).autoAnswer,
     { enabled: false, afterMinutes: 2.5, subagents: true, excludeCount: 1, riskyPatternEnabled: false, customFreeText: true, whenRisky: 'wait' });
 });
+
+// e2e6 seq 248（fixtures/e2e6-research.json）：推荐项写着“会占用 X 与 YouTube 的新配额，需要你确认后我再取数”，10 分钟后被自动选中，
+// 派出的 X 补采单超过用户写的上限。现网 cordis.patch.yml 去掉了凭据类词，这里同时用它追加后的值验证（PR 描述给出同一字符串）。
+const LIVE_RISKY_0222 = '删除|清空|不可恢复|不可逆|覆盖|格式化|卸载|重置|drop |truncate|rm -rf|force.?push|付款|支付|购买|转账|充值|发布到|上线到生产|生产环境|对外发送|发邮件|真实目标|授权范围|' +
+  '配额|预算|超出|超过.{0,8}上限|需要?你确认|待你确认|再取数|补采|追加采集|额外请求';
+
+test('budget and confirm-first options are deferred (e2e6 seq 248) while ordinary options are still auto-answered', async (t) => {
+  const F = JSON.parse(readFileSync(new URL('./fixtures/e2e6-research.json', import.meta.url), 'utf8'));
+  const e2e6 = JSON.parse(F.turn2_seq248.find(c => c.name === 'ask_user_question').arguments).questions;
+  for (const riskyPattern of [AUTO_ANSWER_DEFAULTS.riskyPattern, LIVE_RISKY_0222]) {
+    const tick = clock(t), h = host(t, { settings: { whenRisky: 'defer', riskyPattern } }), panel = h.load();
+    const pending = h.open(e2e6);
+    assert.equal(panel.snapshot().pending[0].reason, 'risky');
+    tick();
+    const answer = (await pending.result).answers[0];
+    assert.notDeepEqual(answer.selected, ['补采缺口再更新综述（我推荐）']);
+    assert.match(answer.custom, /不执行这一步/);
+    await flush();
+    assert.deepEqual(panel.snapshot().recent.map(({ reason }) => reason), ['deferred_risky']);
+    t.mock.timers.reset();
+  }
+  // PR #148 审查：推迟时不能选中风险项本身。同一道原题，补采项说明写着“保留已取 98 条”、或标签带“保留”，都不能选；
+  // 有标签明确的安全选项（暂不、保持现状）时选它，没有就一个都不选。
+  const retain = structuredClone(e2e6);
+  retain[0].options[0].description = `保留已取 98 条，再追加 8 次 thread；${retain[0].options[0].description}`;
+  const retainLabel = structuredClone(e2e6);
+  retainLabel[0].options[0].label = '保留现有并补采（推荐）';
+  const withSafe = structuredClone(retain);
+  withSafe[0].options.push({ label: '暂不处理（保持现状）', description: '等你回来再说' });
+  for (const [questions, expected] of [[retain, []], [retainLabel, []], [withSafe, ['暂不处理（保持现状）']]]) {
+    const tick = clock(t), h = host(t, { settings: { whenRisky: 'defer', riskyPattern: LIVE_RISKY_0222 } }), panel = h.load();
+    const pending = h.open(questions);
+    tick();
+    const answer = (await pending.result).answers[0];
+    assert.deepEqual(answer.selected, expected, JSON.stringify(questions[0].options[0].label));
+    assert.match(answer.custom, /不执行这一步/);
+    await flush();
+    assert.deepEqual(panel.snapshot().recent.map(({ reason }) => reason), ['deferred_risky']);
+    t.mock.timers.reset();
+  }
+  // 单独的预算、上限、确认类说法各自命中。
+  const risk = new RegExp(LIVE_RISKY_0222, 'i');
+  for (const text of ['会占用新配额', '超出本轮预算', '会超过用户写的 X 上限', '需要你确认后我再取数', '需你确认', '待你确认后补采', '追加采集 YouTube', '多发 8 次额外请求']) {
+    assert.ok(risk.test(text) && new RegExp(AUTO_ANSWER_DEFAULTS.riskyPattern, 'i').test(text), text);
+  }
+  // 反例：普通的继续、跳过、交付选项照常按推荐项自动作答。
+  for (const riskyPattern of [AUTO_ANSWER_DEFAULTS.riskyPattern, LIVE_RISKY_0222]) {
+    const tick = clock(t), h = host(t, { settings: { whenRisky: 'defer', riskyPattern } }), panel = h.load();
+    const pending = h.open([
+      question([choice('继续（推荐）', '按原计划进行下一步'), choice('跳过', '这一项先不做')], { id: 'next' }),
+      question([choice('就用现在这份，不补了', '本轮直接收工，综述以现有结果为准'), choice('先交付现有结果', '把已完成的文件交给你')], { id: 'deliver' }),
+      question([choice('按帖子 ID 去重（推荐）'), choice('按作者去重')], { id: 'dedupe', question: '去重口径用哪个？' }),
+    ]);
+    tick();
+    const answers = (await pending.result).answers;
+    assert.deepEqual(answers.map(a => a.selected), [['继续（推荐）'], ['就用现在这份，不补了'], ['按帖子 ID 去重（推荐）']]);
+    await flush();
+    assert.ok(panel.snapshot().recent.length && panel.snapshot().recent.every(({ reason }) => !/risky|deferred|skipped/.test(reason)));
+    t.mock.timers.reset();
+  }
+});

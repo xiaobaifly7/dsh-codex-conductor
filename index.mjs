@@ -41,7 +41,7 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
 const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey } =
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
-const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, awaitingUser, engineOutputPath,
+const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
@@ -1407,6 +1407,21 @@ export function sameStepEngine(log) {
     });
   }
   return false;
+}
+
+// 这一回合从最近一条用户消息起、助手发出的全部文字，按时间顺序拼接：报告和后面的一句引导语分在两步写时一起算（PR #148 审查）。
+export function turnText(log, turn) {
+  const parts = [];
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i];
+    if (e?.type === 'user/message' && e.data?.source?.kind === 'user' && !e.data.source.via) break;
+    const t = e?.data?.turn;
+    if (t !== undefined && t < turn) break;
+    if (e?.type === 'assistant/message' && t === turn) {
+      parts.push((e.data.message?.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('\n'));
+    }
+  }
+  return parts.reverse().join('\n');
 }
 
 const OUTPUT = { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => render(value) };
@@ -5638,10 +5653,45 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return held.length ? { ...decision, messages: entered } : decision;
   });
 
+  // 待交调研报告的最终答复检查，回合结束和 ask_user_question 共用，只管调研结束后的第一次空闲收尾：
+  // 本回合的答复合格就清除标记（后台有没有任务都一样）；后台还有任务时不合格也不退回，标记保留；
+  // 后台没有任务时不合格就退回，合计最多 2 次，退满后清除标记，之后换话题、问补采都不再拦（PR #148 审查）。
+  function researchFinalCheck(agent, text, idle) {
+    const entry = researchPending.get(agent?.id);
+    if (!entry) return;
+    const headings = missingResearchHeadings(text);
+    const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
+    const passed = !headings.length && !states.length;
+    if (!passed && !idle) return;
+    if (passed || (entry.bounces ?? 0) >= 2) {
+      researchPending.delete(agent.id);
+      saveResearch();
+      return;
+    }
+    entry.bounces = (entry.bounces ?? 0) + 1;
+    saveResearch();
+    const missing = [headings.length && `小标题${headings.map(h => `「${h}」`).join('')}`,
+      states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
+    return `本会话派过调研采集单，最终答复还缺：${missing}。请先用文字写出最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
+      '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +
+      'source_status 每个来源的状态照抄原值，不要意译。交付文件或向用户提问不能代替这份答复，写完再提问。';
+  }
+
+  function researchQuestionRefusal(agent) {
+    try {
+      if (history.observe(agent)?.userStopped || !inWorkspace(agent?.session?.header?.cwd, cfg.roots)) return;
+      const log = agent.session?.log ?? [];
+      const turn = log.findLast(e => typeof e?.data?.turn === 'number')?.data.turn;
+      if (turn === undefined) return;
+      const message = researchFinalCheck(agent, turnText(log, turn), !liveBackground(undefined, { agent }));
+      return message && `ask_user_question: ${message}`;
+    } catch { return; }
+  }
+
   // 回合结束前的两项检查（宿主每个事件只认一个处理函数，合在一起）；每次最多提醒一项，提醒会让这一回合继续。
   // 防虚报：每个回合最多提醒一次，由它补调用或更正说法。
-  // 调研会话的最终答复（e2e5 第三次没分三部分）：会话有待交调研报告时，最终答复要有三个小标题；能读到引擎单的 engine.json 时，
-  // 逐源状态原值也要原样写出。只是在向用户提问时不查、标记保留；同一回合最多退回 2 次；通过后清除标记。
+  // 调研会话的最终答复（e2e5 第三次没分三部分）：会话有待交调研报告、后台没有任务在跑时，结束回合的答复一律检查，短问句也不豁免
+  // （e2e6 第 2 回合一句“全部做完了”就交文件提问）。见 researchFinalCheck。
   const nudged = new Set();
   ctx.on('agent/turn-stopping', ({ agent, turn }) => {
     try {
@@ -5649,34 +5699,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (researchPending.delete(agent?.id)) saveResearch();
         return;
       }
-      if (summarizing.has(agent?.id) || !inWorkspace(agent?.session?.header?.cwd, cfg.roots) || liveBackground(undefined, { agent })) return;
+      if (summarizing.has(agent?.id) || !inWorkspace(agent?.session?.header?.cwd, cfg.roots)) return;
+      const idle = !liveBackground(undefined, { agent });
       const key = `${agent.id}:${turn}`;
       const log = agent.session.log ?? [];
       const { text, tools } = turnSummary(log, turn);
       const steer = (message) => agent.steer({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: message }], source: { kind: `plugin:${name}` } });
-      if (!nudged.has(key) && DISPATCH_CLAIM.test(text) &&
+      if (idle && !nudged.has(key) && DISPATCH_CLAIM.test(text) &&
           !tools.some((n) => ['codex_run', 'codex_verify', 'codex_continue', 'codex_status', 'codex_cancel'].includes(n))) {
         if (nudged.size > 500) nudged.clear();
         nudged.add(key);
         return steer(NUDGE);
       }
-      const entry = researchPending.get(agent.id);
-      if (!entry || awaitingUser(text)) return;
-      const headings = missingResearchHeadings(text);
-      const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
-      if (!headings.length && !states.length) {
-        researchPending.delete(agent.id);
-        return saveResearch();
-      }
-      if (entry.turn !== turn) Object.assign(entry, { turn, bounces: 0 });
-      if (entry.bounces >= 2) return;
-      entry.bounces += 1;
-      saveResearch();
-      const missing = [headings.length && `小标题${headings.map(h => `「${h}」`).join('')}`,
-        states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
-      steer(`[codex-conductor] 本会话派过调研采集单，最终答复还缺：${missing}。请重写最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
-        '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +
-        'source_status 每个来源的状态照抄原值，不要意译。只是要先问用户的，直接把问题写清楚、以问句结尾即可。');
+      const message = researchFinalCheck(agent, turnText(log, turn), idle);
+      if (message) steer(`[codex-conductor] ${message}`);
     } catch {}
   });
 
@@ -5749,6 +5785,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (summarizing.has(exec.agent?.id)) {
       const message = `${exec.name}: 这是交接前的摘要回合，不调用任何工具。请直接用文字写交接摘要，写完结束本回合。`;
       return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
+    }
+    // 调研采集单都结束后，规划端常常一句话交文件就提问，回合停在提问上，回合结束检查轮不到（e2e6 seq 242–249）：提问前先查最终答复。
+    if (exec.name === 'ask_user_question' && researchPending.has(exec.agent?.id)) {
+      const message = researchQuestionRefusal(exec.agent);
+      if (message) return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
     }
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。

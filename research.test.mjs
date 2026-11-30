@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -12,6 +12,10 @@ const E2E5_ENGINE_HEAD = '【引擎命令】powershell.exe -NoProfile -File "D:/
 const E2E5_REFRESH_BAN = '只允许写 last-run.json 到 collectors/last30days/config。禁止改 .env，禁止运行 refresh-x-cookies.py，禁止改任何采集脚本、DSH、Magpie、Paseo、T3 配置。\n';
 const E2E5_STOP_RULE = '遇到真实拦截（HTTP 403、429、拦截页、需要人操作的验证、强制登录跳转）立即停止该平台，保留已取数据并在报告写明停止原因与实际条数。不换工具、不换通道、不另派子任务继续该平台。' +
   'X 只走引擎 bird 通道；bird 报 401 或 auth 错误、返回登录/验证页、rate-limited（含 429）时，整个 X 停止，不刷新 cookie、不换 OpenCLI、不重试。\n';
+// e2e6（11-30 session-5134e1cf）的原始任务书与现网 X 采集流程说明原句。
+const E2E6 = JSON.parse(readFileSync(new URL('./fixtures/e2e6-research.json', import.meta.url), 'utf8'));
+const E2E6_SEQ49_TASK = E2E6.seq49_task;
+const X_FLOW_DOC_SENTENCES = E2E6.x_flow_doc_sentences;
 
 test('research task rules recognise last30days engine runs and social follow-ups from one constant list', () => {
   const { researchEngineTask, researchSocialTask, RESEARCH_TASK_RULES } = researchMod;
@@ -36,14 +40,38 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
   const { xFlowRefusal } = researchMod;
   const refused = xFlowRefusal(E2E5_ENGINE_HEAD + E2E5_REFRESH_BAN + E2E5_STOP_RULE);
   assert.match(refused, /禁止运行 refresh-x-cookies\.py/);
-  assert.match(refused, /先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败再用 OpenCLI twitter search/);
+  assert.match(refused, /网络或代理错误先看 stderr 的 \[run\.ps1\] proxy:，env 或 wininet 时只重跑 X 一次、不刷新 Cookie/);
+  assert.match(refused, /先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败（或代理为 none）再用 OpenCLI twitter search/);
   assert.match(refused, /只刷新一次、遇拦截停止、不用 OpenCLI 做写操作这些约束照常保留/);
   // e2e5 seq 43 的两句：无条件禁止，和把 401/auth 也写成整个 X 停止。
   assert.match(xFlowRefusal(E2E5_ENGINE_HEAD + E2E5_STOP_RULE), /bird 报 401/);
-  for (const line of ['不要运行 refresh-x-cookies.py。', '不得再刷新 X 的 Cookie。', 'X 失败时禁止使用 OpenCLI。', 'bird fetch failed 时不刷新 cookie。',
-    'bird 失败就整个 X 停止，不刷新、不换 OpenCLI。', 'bird 报错或 403 时停止，不换 OpenCLI。']) {
+  for (const line of ['不要运行 refresh-x-cookies.py。', '禁止运行 `refresh-x-cookies.py`。', '不得再刷新 X 的 Cookie。', 'X 失败时禁止使用 OpenCLI。',
+    'bird 失败就整个 X 停止，不刷新、不换 OpenCLI。', 'bird 报错或 403 时停止，不换 OpenCLI。', 'fetch failed 时整个 X 停止，不换 OpenCLI。',
+    'bird 报 401 或 fetch failed 时不刷新 Cookie。',
+    // PR #148 审查：放行词要指向对的主语。X 不可用不是 OpenCLI 不可用；单独的“代理”、泛指的超时、时间预算都不是网络条件；
+    // 网络条件只豁免不刷新 Cookie，不豁免不换 OpenCLI、不兜底；用引号强调的禁止照常算。
+    'X 不可用时不换 OpenCLI，直接交付。', 'X 失败不换 OpenCLI（profile 已知）。', 'X 报错时不刷新 Cookie，检查代理后直接交付。',
+    '总超时 40 分钟，X 失败不刷新 Cookie。', 'fetch failed 时不刷新 Cookie，直接交付不兜底。', 'fetch failed 时不换 OpenCLI。',
+    '超时时不刷新 Cookie，不换 OpenCLI。', 'X 失败时“不刷新 Cookie、不换 OpenCLI”。',
+    // PR #148 第二轮：单写“不兜底”在讲 X 的句子里仍是禁止换 OpenCLI。
+    'X 失败不兜底。', 'bird 失败时不兜底，直接交付。',
+    // PR #148 复核：只认“被/遇到/出现/触发拦截”和“拦截页”，否定说法不算停止条件；泛指的 X 报错、X 失败是可恢复失败。
+    'X 报错或被拦截时都不刷新 Cookie、不换 OpenCLI。', 'X 失败或拦截时不刷新 Cookie，不换 OpenCLI。', 'X 失败（含被拦截）一律不兜底。',
+    'X 未拦截也不刷新 Cookie。', '没有拦截迹象时也不换 OpenCLI。']) {
     assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + line), line);
   }
+  // e2e6 seq 49 原句（被 0.9.221 误拒，seq 50）：网络或代理错误先查代理、不刷新 Cookie，和 X 采集流程第 2 条一致。整份原任务书也要放行。
+  assert.equal(xFlowRefusal(E2E6_SEQ49_TASK), undefined);
+  for (const line of [
+    '- 连接类错误（fetch failed / ECONNRESET / ETIMEDOUT / ENOTFOUND / socket hang up / source_status.x 为 unreachable）：不刷新 Cookie，先看 stderr 里的 [run.ps1] proxy: 是 env / wininet / none。',
+    '网络错误不刷新 Cookie，先查代理。',
+    'bird fetch failed 时不刷新 cookie，先看 [run.ps1] proxy: 的取值。',
+    'ETIMEDOUT 或连不上时不要刷新 Cookie，是 env 或 wininet 就只重跑 X 一次。',
+    'ETIMEDOUT 时不运行 refresh-x-cookies.py。',
+    'OpenCLI daemon 未运行时不调用 OpenCLI，回复改用 x_capture.js。',
+  ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
+  // 现网 research-routing SKILL.md「X 采集流程」与 LOCAL-USAGE.md 里所有带“不刷新/不换工具/不转 OpenCLI”的句子（2026-11-30 原文）。
+  for (const line of X_FLOW_DOC_SENTENCES) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
   // 带停止条件、只刷新一次的限制、禁写和凭据保护都是合规写法（PR #147 审查与 pr147-probe.mjs）。
   for (const line of [
     '遇 403 停止，不换工具。',
@@ -64,6 +92,12 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
     '禁止换工具绕过拦截。',
     'X 遇 403 时停止，不要再刷新 cookie 或改用 OpenCLI 绕过。',
     '遇到验证页失败时停止，不换 OpenCLI。',
+    // PR #148 第二轮审查：讲别的平台的“不兜底”、带“被拦截”的停止句，以及现网说明 research-routing SKILL.md 第 99 行 / LOCAL-USAGE.md 第 121 行原句。
+    'Reddit 被拦截就停，不兜底。',
+    'YouTube 字幕失败不兜底，交付写明缺口。',
+    'grounding 失败不兜底。',
+    'X 被拦截就整个停止，不兜底。',
+    '结果不是正好一个（不唯一或核对不出）就不调用 OpenCLI，回复改用 `x_capture.js`，交付写明；不运行 `profile use`（agy 的 USERPROFILE 不同，对它无效）。',
   ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
   // 不是引擎单的任务（包括修 run.ps1 的维护单）不管。
   assert.equal(xFlowRefusal(E2E5_REFRESH_BAN), undefined);
@@ -71,7 +105,7 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
 });
 
 test('research final answers need the three headings at line start and the raw source states', () => {
-  const { missingResearchHeadings, missingSourceStates, engineOutputPath, awaitingUser } = researchMod;
+  const { missingResearchHeadings, missingSourceStates, engineOutputPath } = researchMod;
   // e2e5 seq 235：三个词只在一句话里提到，不是小标题。
   const e2e5 = '**一句话结论**：……\n\n文件里分四节：总览、来源原话（带原链接）、已核实事实（每条数字标明来自哪个文件）、个人看法（明确标注是推断）。X 整条线取数失败。';
   assert.deepEqual(missingResearchHeadings(e2e5), ['来源原话', '已核实事实', '个人看法']);
@@ -82,11 +116,6 @@ test('research final answers need the three headings at line start and the raw s
     '## Source quotes\n## Verified facts\n## Personal view', '**Source quotes**\n- Verified facts\n1. Opinion']) {
     assert.deepEqual(missingResearchHeadings(good), [], good);
   }
-  // 提问或等用户选择的短答复不查格式；长的调研总结即便以问句结尾也查。
-  for (const ask of ['X 刷新 Cookie 后仍失败，要不要改用 OpenCLI 再取一次？', '两种口径你选哪个：按帖子去重，还是按作者去重', 'Should I rerun X with OpenCLI?']) {
-    assert.equal(awaitingUser(ask), true, ask);
-  }
-  for (const report of [e2e5, `${'Reddit 共 8 帖。'.repeat(60)}还要补吗？`, '']) assert.equal(awaitingUser(report), false);
   const status = { x: { state: 'unreachable' }, youtube: { state: 'partial' }, hackernews: { state: 'ok' }, grounding: { state: 'ok' } };
   assert.deepEqual(missingSourceStates(e2e5, status), ['x=unreachable', 'youtube=partial', 'hackernews=ok', 'grounding=ok']);
   assert.deepEqual(missingSourceStates('x：unreachable；youtube：partial（429）；hackernews、网页：ok', status), []);
