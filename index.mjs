@@ -33,7 +33,7 @@ const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, impo
 const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
   flaggedCriteria, mustVerifyCriteria, verifyCriterionItem, verificationItemKey, reportRowOf, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf, downstreamAdvice, roundChain, chainRoot,
-  SPECULATIVE_DEPTH } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
+  SPECULATIVE_DEPTH, QUEUED_PHASES } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
 const { writeJsonAtomic, createAliases, registerHandoverRequests, createHistoryTracker, createAutoHandover, AUTO_HANDOVER_DEFAULTS, autoContinueFromSettings, outsideHmr, repairLinks, lastSuccessor, forwardRetiredNotices, instructionArchivePath, transcriptPath, summarizing, summaryStepRejected } = await import(new URL(`./handover.mjs${reloadQuery}`, import.meta.url));
 const { registerAutoAnswer, normalizeAutoAnswer, AUTO_ANSWER_DEFAULTS } = await import(new URL(`./autoanswer.mjs${reloadQuery}`, import.meta.url));
 const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnlyCommand, decide, knownTool, createProductReads, PRODUCT_DENY_HINT } =
@@ -4485,7 +4485,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         // 取消没赶上：任务已经完成，改动已经留下，按完成处理
         next = `取消没有生效：任务在取消前已经完成，改动已经留下。先把这点告诉用户。\n${nextStep(done, undefined, undefined, cfg)}`;
       } else if (done.status === 'cancelled') {
-        next = ['lock_wait', 'engine_wait'].includes(done.phase) ? nextStep(done, undefined, undefined, cfg)
+        next = QUEUED_PHASES.includes(done.phase) ? nextStep(done, undefined, undefined, cfg)
           : '已按本次调用取消。可写任务可能已改了一部分且没有改动清单，核验或重派前先用 git status 或对比文件确认现状。';
       } else if (done.error_kind === 'repeated_failure') {
         next = nextStep(done, undefined, undefined, cfg);

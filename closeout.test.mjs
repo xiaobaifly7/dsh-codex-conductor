@@ -383,12 +383,14 @@ test('pipeline: a cancelled upstream that left changes asks its downstream to re
     context: { write: true, ...(o.ctx ?? {}) } });
   const B = (o = {}) => W('B', { s: 2, f: 5, vs: 'verified', vt: 6, ctx: { speculative_on: ['A'] }, ...o });
   const A = (extra) => W('A', { s: 1, f: 4, ex: 'cancelled', extra });
-  // 有确凿的“没有改动”信号（git 差异为空、快照记下 0 个改动）才不要求。
-  for (const extra of [{ diff_status: 'empty', diff_files: 0 }, { files_changed_total: 0 }]) {
+  // 确实没有改动的信号只有两种才不要求：git 差异为空；排队时（lock_wait、engine_wait，执行端尚未启动）被取消（第七轮审查）。
+  for (const extra of [{ diff_status: 'empty', diff_files: 0 }, { phase: 'lock_wait' }, { phase: 'engine_wait' }]) {
     assert.deepEqual(staleDownstream([A(extra), B()]), [], JSON.stringify(extra));
   }
   // 第六轮审查（r6/t7）：硬取消只写 diff_end，非 git 目录、关了 jobDiff、差异跳过或超时都没有改动列表，按留下了改动算。
-  for (const extra of [{ diff_status: 'not_git' }, {}, { diff_status: 'skipped' }, { diff_status: 'timeout' },
+  // 取消路径从不写 files_changed_total，它不算信号。
+  for (const extra of [{ diff_status: 'not_git' }, {}, { diff_status: 'skipped' }, { diff_status: 'timeout' }, { files_changed_total: 0 },
+    { phase: 'codex_running', diff_status: 'not_git' },
     { product_paths: ['F:/p/out.md'] }, { files_changed: [{ path: 'out.md' }] }, { diff_status: 'captured', diff_files: 2 }]) {
     assert.deepEqual(staleDownstream([A(extra), B()]), [{ job_id: 'B', upstream: ['A'] }], JSON.stringify(extra));
   }

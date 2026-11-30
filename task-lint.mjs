@@ -274,17 +274,33 @@ export function redactLintExcerpt(text, literals = []) {
 }
 
 // 预检事件的 excerpt 只记规则命中的那段文字（hit.matched），不记整行：整行里的凭据写法补不完（第五、六轮审查每轮都有新漏网）。
-// 本身就是凭据的命中整段换成 <REDACTED>；命中两侧各带最多 20 字上下文，其中不含中文的 ASCII 串（≥4）一律遮掉，中文保留。
-// 没有 matched 的事件（M5 整单重复、M6 参数）同样只留中文和短 ASCII。按 Unicode 码点计，最多 240 个字符。
+// 命中文字和两侧各最多 20 字的上下文用同一种遮挡：不含中文的 ASCII 串（4 个字符以上，以及截断处切开的半段）一律换成 <REDACTED>，
+// 中文和下面这些规则里固定的触发词保留。命中规则中间有通配段（M1、M2b、M4b），命中文字里也可能夹着凭据（第七轮审查）。
+// 本身就是凭据的命中整段换成 <REDACTED>；没有 matched 的事件（M5 整单重复、M6 参数）同样只留中文、触发词和短 ASCII。
+// 按 Unicode 码点计，最多 240 个字符。
 const CREDENTIAL_SUBRULES = new Set(['M2a-private-key', 'M2a-secret-token', 'M2a-redact-literal']);
-const maskAscii = (text, literals) => redactLintText(text, literals).replace(/[!-~]{4,}/g, '<REDACTED>');
+// 各规则正则里固定的 ASCII 触发词（M1_SECURITY_OBJECT、M2_RAW_PAYLOAD、M2_UNFILLED_SLOT、M3_SPLIT_MARKER / M3_ANCHOR_SPEC、
+// M4_CONCRETE_HOW / M4_BOUNDARY_SPEC），以及脱敏占位符。只按整串、不分大小写完全匹配。
+const TRIGGER_WORDS = new Set([
+  'RELRO', 'ASLR', 'DEP', 'NX', 'PIE', 'Canary', 'CFG', 'ETW', 'AMSI',
+  'UNION', 'ALL', 'SELECT', 'FROM', 'WHERE', 'OR', 'AND', 'script', '<script>', '</script>', 'powershell', 'powershell.exe', '-enc', '-encodedcommand',
+  'TODO', 'TBD', 'FIXME', '<TODO>', '<TBD>', 'TODO_ANCHOR',
+  'split-block', '<!--', '-->', '<!--split-block-->', '0-based',
+  'patch', 'offset', 'limit', 'head', 'tail',
+  '<REDACTED>', '<REDACTED PATH>', '<REDACTED PRIVATE KEY>',
+].map((word) => word.toLowerCase()));
+const maskRuns = (text) => text.replace(/<REDACTED(?: PATH| PRIVATE KEY)?>|[!-~]{4,}/g,
+  (run) => (TRIGGER_WORDS.has(run.toLowerCase()) ? run : '<REDACTED>'));
+const maskAscii = (text, literals) => maskRuns(redactLintText(text, literals));
 export function predispatchExcerpt(hit, source, literals = []) {
   const text = String(typeof source === 'string' ? source : hit?.excerpt ?? '').replace(/\r\n?/g, '\n');
   const line = Number.isInteger(hit?.line) ? text.split('\n')[hit.line - 1] ?? '' : text;
   const clip = (value) => [...value].slice(0, 240).join('');
   const matched = typeof hit?.matched === 'string' ? hit.matched : '';
   if (!matched) return clip(maskAscii(line, literals));
-  const shown = CREDENTIAL_SUBRULES.has(hit.subrule) ? '<REDACTED>' : redactLintText(matched, literals).replace(/\r?\n/g, ' ');
+  // clipExcerpt 截断的命中（结尾 …）：切开的半段也遮。
+  const shown = CREDENTIAL_SUBRULES.has(hit.subrule) ? '<REDACTED>'
+    : maskAscii(matched.replace(/\r?\n/g, ' ').replace(/[!-~]+…$/, '<REDACTED>…'), literals);
   const at = line.indexOf(matched);
   if (at < 0) return clip(shown);
   // 截断处切开的 ASCII 串不足 4 个字符也遮：凭据的头尾几位不落盘。
