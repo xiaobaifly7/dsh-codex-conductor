@@ -27,7 +27,7 @@ const { runtimeIdentity, loadedRecord, pidReused, registerRuntimeTool, queryWith
   REPEAT_FAILURE_DEFAULTS, validRepeatFailureField } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
 const { registerResumeRequests, registerAutoWake } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
 const { geminiWrite } = await import(new URL(`./gemini.mjs${reloadQuery}`, import.meta.url));
-const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, codexQuotaUntil } =
+const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, codexQuotaUntil } =
   await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
 const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
@@ -2268,13 +2268,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 组装出错会让所有请求失败，所以 text 里不抛错（plannerPrompt 读不了就返回空）
   let plannerInjected = false;
   if (plannerFile) try {
-    const engineGuide = !cfg.gemini ? '' : cfg.lockEngine ? `- ${engineGuidance(cfg)}`
-      : plannerPrompt(fileURLToPath(new URL('./engine-prompt.md', import.meta.url)));
+    const enginePrompt = !cfg.gemini || cfg.lockEngine ? '' : plannerPrompt(fileURLToPath(new URL('./engine-prompt.md', import.meta.url)));
+    // 每次组装都写实际生效的默认引擎（含 Codex 额度用完后的改派），不只给一般建议。
+    const engineGuide = () => !cfg.gemini ? '' : cfg.lockEngine ? `- ${engineGuidance(cfg)}` : `- ${defaultEngineLine(cfg, codexQuota)}\n${enginePrompt}`;
     // 组装时 context.scope 就是当前会话的 agent；直接执行的会话不注入规划要求，改为说明当前模式。
     ctx.get?.('systemPrompt')?.section({ name: 'codex-conductor:planner', order: 10100, interpolate: false,
       text: (context) => {
         try { if (directMode(context?.scope?.id)) return DIRECT_SECTION; } catch {}
-        return [PLANNER_WORKFLOW, plannerSection([engineGuide, plannerPrompt(plannerFile)].filter(Boolean).join('\n\n'))].filter(Boolean).join('\n\n');
+        return [PLANNER_WORKFLOW, plannerSection([engineGuide(), plannerPrompt(plannerFile)].filter(Boolean).join('\n\n'))].filter(Boolean).join('\n\n');
       } });
     plannerInjected = Boolean(ctx.get?.('systemPrompt'));
   } catch (error) {
@@ -3546,12 +3547,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   const waitSecondsDescription = `未登记 Harness 后台任务时最多等待的秒数，默认 ${cfg.waitSeconds}。` +
     '登记成功时直接返回任务号；' + WAIT_GUIDANCE + '未登记后台时中止派单的同步等待仍会取消该 Codex 任务。';
-  const engineParameter = cfg.lockEngine ? { ...ENGINE_PARAMETER, description: engineGuidance(cfg) } : ENGINE_PARAMETER;
+  const engineParameter = { ...ENGINE_PARAMETER, description: engineGuidance(cfg) };
   const runTool = {
     ...PRESENT.codex_run,
     presentCall: (args) => PRESENT.codex_run.presentCall({ host_access: cfg.defaultHostAccess === true, ...args }),
     name: 'codex_run',
-    description: '把任务交给 Codex 或 Gemini。' + (cfg.lockEngine ? engineGuidance(cfg) : ENGINE_GUIDANCE + ` 新任务省略 engine 时用默认 ${cfg.defaultEngine}。`) + WAIT_GUIDANCE +
+    description: '把任务交给 Codex 或 Gemini。' + engineGuidance(cfg) + WAIT_GUIDANCE +
       '同一任务书连续失败时不要原样重派，先读失败回执，按失败类别处理。' +
       (cfg.convergenceGuard ? '同一交付链连续两轮卡在相同条目且参数未变时，仅凭 rerun_after_change 最多再试一次。' : '') +
       '一单一个可独立验收的结果，超过 8 条按共同前置拆单；彼此独立、各自可验收的工作可以拆成多单并行。' +
@@ -4257,6 +4258,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   });
 
   const continuations = new Map();
+  const CONTINUE_PARAMS = ['job_id', 'engine', 'answers', 'resolution', 'acceptance_needs', 'expect_blocked', 'rerun_after_change', 'fresh', 'verify_previous', 'wait_seconds'];
   ctx.tools.register({
     name: 'codex_continue',
     description: (cfg.ownerDecisions === 'planner' || cfg.plannerAnswers ? '在规划端回答阻塞问题或环境条件已改变后续接原任务；' : '在用户回答阻塞问题或环境条件已改变后续接原任务；') +
@@ -4285,6 +4287,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     output: OUTPUT,
     async execute(args, exec) {
       checkEngine(args?.engine);
+      // 未声明的参数以前被静默丢弃：11-30 规划端传 task 要执行端贴回正文、传 write:false 当只读，续接却按原任务书重做了一遍。
+      const unknown = Object.keys(args ?? {}).filter(key => !CONTINUE_PARAMS.includes(key));
+      if (unknown.length) throw continuationError(`codex_continue: 不接受 ${unknown.join('、')}。续接沿用原任务书、验收标准、write 和 scope，这些参数不会生效。` +
+        '返工时把要修正的具体缺陷写进 resolution；要换任务书、改成只读或换验收标准，用 codex_run 新开一单；只是要看已有产物，直接用 read / grep 读文件，不必派单读回。');
       if (typeof args?.job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args.job_id)) throw continuationError('codex_continue: job_id 无效；请先用 codex_jobs 找回原任务的 runner 编号，再对它续接，不要因为这个报错另开新单');
       const owner = exec?.agent?.id;
       if (!owner) throw continuationError('codex_continue: 当前调用没有会话 ID');

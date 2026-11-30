@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.218` `codex_continue` 遇到 `task`、`write` 等未声明参数直接拒绝，并说明返工写 `resolution`、换任务书或改只读用 `codex_run` 新开一单、只看产物直接 read（以前这些参数被静默丢弃，续接按原任务书重做一遍）。未锁定引擎时，工具说明和注入的规划提示写明实际生效的默认引擎；注入提示每次组装现算，Codex 额度用完时写明预计恢复时间和可接替的新任务改派 Gemini；要求只在用户明确要求换引擎或回执要求接替时才传 `engine`。锁定引擎时行为不变。
+
 `0.9.217` 交接摘要回合的步骤闸门不再拒绝带着其他消息的步骤：宿主拒绝会丢掉该步认领的用户消息或任务通知，现改为放行并退出摘要状态，本次交接按“会话又开了新回合”放弃、恢复暂停的目标。自动交接的原会话没有在推进的目标（已完成或未设）时，继任会话的首条消息、交接单“下一步”和接手须知改为处理完待收尾后等用户指示，不再按交接单或摘要的“下一步”自行开工；用户或规划端发起的交接不变。依据：11-30 bili 主线程阻塞 300 秒被看门狗杀掉，三个 3600–6400 条的会话需要恢复按消息数交接，独立审查指出这两处会在交接中丢消息、让已完成的会话被交接后自行干活。
 
 `0.9.216` 补修 Windows 路径预检对短用户名（含 `~`）的误判；新增结案与预检计数改为只追加事件、读取时汇总，旧统计文件仅作只读基线，避免跨宿主读改写丢计数；每条事件连同前置换行只写一次，半条残留和坏行不影响后续完整事件且不计入统计。先对全文脱敏再提取命中行，覆盖跨行、单引号、数字及数组凭据；裸凭据脱敏保留结束引号，路径检查保留末尾 `..`；修正 runner 测试中过期的拒答接替预期和未规范化 task-key，保留拒答拦截并将路径预检测试加入 CI。内置规划说明要求同一步派出独立且写入不重叠的任务，避免过碎拆单；核验期间继续派不依赖原结果且不重叠的任务，核验失败返工，汇报完成前仍须核验通过。明确现有 `codex_status(job_id, job_ids, wait_seconds)` 任意完成即返回及通知、用户叫停边界，缩短工具中的重复调度说明；保留执行权限、核验与路径保护要求。
@@ -327,6 +329,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.218` `codex_continue` rejects undeclared arguments such as `task` and `write` and explains the alternatives (`resolution` for rework, a new `codex_run` for a different task or a read-only job, read for existing products); they used to be dropped silently and the continuation reran the original task. With the engine unlocked, tool descriptions and the injected planner prompt state the effective default engine; the injected prompt is rebuilt on each assembly and, while the Codex quota is spent, names the expected reset time and that eligible new tasks move to Gemini. Planners are asked to pass `engine` only when the user asks for another engine or a receipt asks for a takeover. Locked behaviour is unchanged.
 
 `0.9.217` The hand-over summary step gate no longer rejects a step that carries other messages: the host drops a rejected step's claimed user message or task notice, so such a step is now let through, summary mode ends, and the hand-over is given back as a new turn with the paused goal resumed. When an automatic hand-over moves a session with no active goal (complete or unset), the successor's first message, brief next step and hand-over notes tell it to finish pending wrap-up and wait for the user instead of starting new work from the brief or summary; user- and planner-initiated hand-overs are unchanged.
 
