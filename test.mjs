@@ -8643,11 +8643,11 @@ test('a verified job that delivered an empty result is labelled so the planner d
   // PR #144 审查建议：null 可能是采集单填错了，退回按措辞判断。
   labelled(job('取得正文 0 篇、评论 0 条。', { items_obtained: null }));
   plain(job('已按要求重排文档结构。', { items_obtained: null }), false);
-  // 返工续接本轮没取到新东西：写“本轮无新增”，不标“结果为空”。
+  // 续接取到 0 仍标“结果为空”：父单号不能证明前几轮有内容（PR #144 第二轮审查，整条链都为 0 时不能盖掉空结果）。
   const rework = { ...job('补采完成，本轮新增 0 条。', { items_obtained: 0 }), parent_job_id: 'J0' };
-  plain(rework, false);
-  assert.match(summaryLine(rework), /已核验 verified（本轮无新增）/);
-  assert.match(nextStep(rework), /这一单是续接，本轮没有取到新内容.*本轮无新增/);
+  labelled(rework);
+  assert.doesNotMatch(summaryLine(rework), /本轮无新增/);
+  assert.doesNotMatch(nextStep(rework), /本轮无新增/);
 });
 
 test('auto verification skips a same-thread resume on completion and catch-up', async (t) => {

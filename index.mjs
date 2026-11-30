@@ -982,9 +982,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     (emptyResult(value) ? `注意：这一单交付的是空结果（报告：「${String(emptyResult(value)).slice(0, 80)}」），核验确认的是空结果属实，不是取到了内容。` +
       '向用户汇报写“核验通过但结果为空”，并说明缺了什么，不要说成验收全部通过。'
       : emptyState(value)?.unclear ? `注意：报告概述里既有取到 0 的说法又有其他计数（「${emptyState(value).unclear.slice(0, 80)}」），插件判断不了这一单是不是空结果；` +
-        '向用户汇报前先核对产物里实际取到的条数。'
-      : emptyState(value)?.none ? `注意：这一单是续接，本轮没有取到新内容（「${emptyState(value).none.slice(0, 80)}」）。` +
-        '向用户汇报写“本轮无新增”，已取到的内容以前几轮的产物为准，先确认前几轮确实有内容。' : '');
+        '向用户汇报前先核对产物里实际取到的条数。' : '');
   if (value.error_kind === 'provider_permanent') {
     const target = value.context?.verification_of;
     // 执行端锁定 Gemini 时改传 engine 不生效，照旧建议换 Codex 只会让规划端接着派注定失败的 Gemini 任务。
@@ -1147,10 +1145,8 @@ const EMPTY_CLAUSE = /空结果|零记录|结果为空|(?:取得|采到|拿到|�
 const COUNT_CLAUSE = /[1-9]\d*\s*(?:条|篇|个|帖|项)/;
 const NOT_CONTENT = /访问|尝试|搜索|检索|请求|关键词|页面|账号|空文件|失败|缺失|去重|重复|错误|异常|不属实|无法确认/;
 export function emptyState(value) {
-  const state = reportedEmpty(value?.structured ?? value?.report);
-  // 返工续接这一轮没取到新东西是“本轮无新增”，已取到的在前几轮产物里，不是整单为空（PR #144 审查建议）。
-  const continuation = value?.parent_job_id ?? value?.context?.continuation?.parent_job_id ?? value?.context?.routing?.parent_job_id;
-  return state?.empty && continuation ? { none: state.empty } : state;
+  // A continuation that got 0 stays "结果为空": a parent id doesn't prove earlier rounds had content (PR #144 review).
+  return reportedEmpty(value?.structured ?? value?.report);
 }
 function reportedEmpty(report) {
   // null 也可能是采集单填错了，退回按措辞判断（PR #144 审查建议）。
@@ -1227,7 +1223,7 @@ export function summaryLine(value) {
   const done = value.status === 'completed';
   const summary = [String(value.status), done ? counts : value.error_kind, done && files !== undefined && `${files} files`,
     typeof value.duration_s === 'number' && `${Math.round(value.duration_s)} s`,
-    ['verified', 'accepted_deviations'].includes(value.verification_status) && `已核验 ${value.verification_status}${emptyResult(value) ? '（结果为空）' : emptyState(value)?.none ? '（本轮无新增）' : ''}`,
+    ['verified', 'accepted_deviations'].includes(value.verification_status) && `已核验 ${value.verification_status}${emptyResult(value) ? '（结果为空）' : ''}`,
     done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_attention' && '待关注',
     done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_verification' && '待核验',
     done && value.verification_status === 'needs_changes' && '核验待修',
