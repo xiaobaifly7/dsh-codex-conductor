@@ -54,7 +54,10 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
     '总超时 40 分钟，X 失败不刷新 Cookie。', 'fetch failed 时不刷新 Cookie，直接交付不兜底。', 'fetch failed 时不换 OpenCLI。',
     '超时时不刷新 Cookie，不换 OpenCLI。', 'X 失败时“不刷新 Cookie、不换 OpenCLI”。',
     // PR #148 第二轮：单写“不兜底”在讲 X 的句子里仍是禁止换 OpenCLI。
-    'X 失败不兜底。', 'bird 失败时不兜底，直接交付。']) {
+    'X 失败不兜底。', 'bird 失败时不兜底，直接交付。',
+    // PR #148 复核：只认“被/遇到/出现/触发拦截”和“拦截页”，否定说法不算停止条件；泛指的 X 报错、X 失败是可恢复失败。
+    'X 报错或被拦截时都不刷新 Cookie、不换 OpenCLI。', 'X 失败或拦截时不刷新 Cookie，不换 OpenCLI。', 'X 失败（含被拦截）一律不兜底。',
+    'X 未拦截也不刷新 Cookie。', '没有拦截迹象时也不换 OpenCLI。']) {
     assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + line), line);
   }
   // e2e6 seq 49 原句（被 0.9.221 误拒，seq 50）：网络或代理错误先查代理、不刷新 Cookie，和 X 采集流程第 2 条一致。整份原任务书也要放行。
