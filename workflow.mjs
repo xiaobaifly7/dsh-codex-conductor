@@ -20,7 +20,8 @@ export function validBlockers(blockers) {
 export function validReport(report) {
   const fields = ['summary', 'criteria', 'files_changed', 'deviations', 'unresolved'];
   return object(report) && fields.every((key) => Object.hasOwn(report, key)) &&
-    Object.keys(report).every((key) => [...fields, 'blockers'].includes(key)) &&
+    Object.keys(report).every((key) => [...fields, 'blockers', 'items_obtained'].includes(key)) &&
+    (!Object.hasOwn(report, 'items_obtained') || report.items_obtained === null || Number.isInteger(report.items_obtained)) &&
     typeof report.summary === 'string' && ['files_changed', 'deviations', 'unresolved'].every((key) => strings(report[key])) &&
     Array.isArray(report.criteria) && report.criteria.every((item) => object(item) &&
       Object.keys(item).length === 3 && typeof item.criterion === 'string' && typeof item.evidence === 'string' &&

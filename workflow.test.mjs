@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { validBlockers, blockingState, prepareContinuation, writeContradictions, repeatedOutcome } from './workflow.mjs';
+import { validBlockers, validReport, blockingState, prepareContinuation, writeContradictions, repeatedOutcome } from './workflow.mjs';
 import { normPath, under } from './guard.mjs';
 
 const blocker = (id, kind, extra = {}) => ({ id, kind, message: `处理 ${id}`,
@@ -337,6 +337,15 @@ test('new report schema retains original fields and requires strict five-field b
   // Codex 的 --output-schema 是严格模式：每个字段都必须在 required 里，可空字段用 null 类型表示。
   assert.deepEqual(Object.keys(schema.properties).sort(), [...schema.required].sort());
   assert.deepEqual(schema.properties.items_obtained, { type: ['integer', 'null'] });
+  // 0.9.219 regression guard: every schema field must pass validReport, otherwise every executor report is judged invalid.
+  const full = { summary: 's', items_obtained: 3, criteria: [{ criterion: 'c', status: 'met', evidence: 'e' }],
+    files_changed: [], deviations: [], unresolved: [], blockers: [] };
+  assert.deepEqual(Object.keys(full).sort(), Object.keys(schema.properties).sort(), 'update this fixture and validReport together with the schema');
+  assert.equal(validReport(full), true);
+  assert.equal(validReport({ ...full, items_obtained: 0 }), true);
+  assert.equal(validReport({ ...full, items_obtained: null }), true);
+  assert.equal(validReport({ ...full, items_obtained: '3' }), false);
+  assert.equal(validReport({ ...full, items_obtained: 1.5 }), false);
   assert.deepEqual(schema.properties.criteria.items.properties.status.enum, ['met', 'not_met', 'blocked']);
   const item = schema.properties.blockers.items;
   assert.deepEqual(item.required, ['id', 'kind', 'message', 'question', 'resolution']);
