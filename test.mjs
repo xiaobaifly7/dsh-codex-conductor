@@ -9960,6 +9960,39 @@ test('预检写入序列：同进程多实例并发调用的分项数与事件�
   assert.ok(events.every(event => event.rule === 'M6' && event.session_id === 'S1'));
 });
 
+// codex_runtime 每次整份读事件日志，约 50 MB 时阻塞宿主约 1 秒：缓存汇总结果，只解析新增的完整行，截断或替换后整份重算。
+test('closeout statistics read only what was appended to the event journal and recount after truncation or replacement', async () => {
+  const { closeoutStatsReads } = await import('./index.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-stats-'));
+  const file = path.join(dir, 'predispatch-events.jsonl');
+  const line = (i, kind = 'deferred_dispatch') => JSON.stringify({ at: `2026-11-30T00:00:${String(i).padStart(2, '0')}Z`, session_id: 'S1', increments: { [kind]: 1 } }) + '\n';
+  const full = () => { const copy = mkdtempSync(path.join(tmpdir(), 'conductor-stats-')); fs.copyFileSync(file, path.join(copy, 'predispatch-events.jsonl')); return readCloseoutStats(copy); };
+  writeFileSync(file, line(1) + line(2));
+  assert.equal(readCloseoutStats(dir).total.deferred_dispatch, 2);
+  assert.equal(closeoutStatsReads.bytes, fs.statSync(file).size);
+  // 追加一行和半行：只读新增部分，半行照旧跳过；结果与整份重读一致。
+  const appended = line(3, 'rejected_open_unsupported') + '{"at":"2026-11-30T00:00:04Z","session_id":"S1","incr';
+  fs.appendFileSync(file, appended);
+  const stats = readCloseoutStats(dir);
+  assert.equal(closeoutStatsReads.bytes, Buffer.byteLength(appended));
+  assert.deepEqual(stats, full());
+  assert.equal(stats.total.rejected_open_unsupported, 1);
+  // 半行补完：从上次完整行的末尾接着读。
+  fs.appendFileSync(file, 'ements":{"deferred_dispatch":1}}\n');
+  assert.equal(readCloseoutStats(dir).total.deferred_dispatch, 3);
+  const again = readCloseoutStats(dir);
+  assert.equal(closeoutStatsReads.bytes, 0);
+  assert.deepEqual(again, full());
+  // 截断：整份重算。
+  writeFileSync(file, line(5));
+  assert.equal(readCloseoutStats(dir).total.deferred_dispatch, 1);
+  // 换成另一个文件（重命名覆盖）：整份重算。
+  writeFileSync(path.join(dir, 'next.jsonl'), line(6) + line(7) + line(8));
+  fs.renameSync(path.join(dir, 'next.jsonl'), file);
+  assert.equal(readCloseoutStats(dir).total.deferred_dispatch, 3);
+  assert.deepEqual(readCloseoutStats(dir), full());
+});
+
 // e2e5（11-30 session-d99aad87）：引擎单还在跑时同一步又派了 Reddit 补采单；引擎单任务书禁止刷新 Cookie 和 OpenCLI；最终答复没分三部分。
 const ENGINE_TASK = '按 LOCAL-USAGE.md 执行 powershell.exe -File "D:/AI-Workspace/ops/collectors/last30days/run.ps1" "Monero / XMR" --days 30 ' +
   '--search youtube,hackernews,web,x --output "D:/AI-Workspace/ops/collectors/last30days/data/monero-30d/engine.json"，报告逐来源抄录 source_status。';

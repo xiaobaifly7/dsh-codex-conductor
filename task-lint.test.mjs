@@ -500,8 +500,39 @@ test('事件片段脱敏 JSON Unicode 转义键和值', () => {
 });
 
 test('事件片段保留普通 JSON 字段及其转义内容', () => {
-  const raw = String.raw`{"label":"example-value","token_count":"42","mytoken":"keep","password_hint":"keep","note":"quote: \"token\":\"keep\"; slash: \\"}`;
+  const raw = String.raw`{"label":"example-value","token_count":"42","mytoken":"keep","password_hint":"keep","cookie_policy":"keep","authorization_mode":"keep","note":"quote: \"label\":\"keep\"; slash: \\"}`;
   assert.equal(taskLintMod.redactLintExcerpt(raw), raw);
+});
+
+// 0.9.216 审查遗留：这些凭据键名（含驼峰、连字符写法）、转义 JSON 里的凭据、带空格的值都漏脱敏。
+for (const key of ['access_token', 'accessToken', 'access-token', 'client_secret', 'clientSecret', 'refresh_token', 'refreshToken',
+  'private_key', 'privateKey', 'Authorization', 'cookie', 'Cookie', 'x-api-key', 'X-Api-Key', 'xApiKey']) {
+  test(`事件片段脱敏凭据键 ${key}`, () => {
+    const json = taskLintMod.redactLintText(`{"${key}":"example-secret-value","label":"keep"}`);
+    assert.deepEqual(JSON.parse(json), { [key]: '<REDACTED>', label: 'keep' });
+    // Authorization、Cookie 的值常带空格（Bearer xxx、a=b; c=d），没加引号时遮到行尾。
+    const header = /^(authorization|cookie)$/i.test(key);
+    assert.equal(taskLintMod.redactLintText(`run ${key}=example-secret-value now`), `run ${key}=<REDACTED>${header ? '' : ' now'}`);
+  });
+}
+
+test('事件片段脱敏请求头里带空格的 Authorization 和 Cookie', () => {
+  const raw = 'curl -H "Authorization: Bearer abc.def-123" -H "Cookie: sid=example-1; theme=dark" -H "X-Api-Key: example-2" url\nAuthorization: Basic dXNlcjpwYXNz\nnext';
+  const result = taskLintMod.redactLintText(raw);
+  assert.equal(result, 'curl -H "Authorization: <REDACTED>" -H "Cookie: <REDACTED>" -H "X-Api-Key: <REDACTED>" url\nAuthorization: <REDACTED>\nnext');
+});
+
+test('事件片段脱敏转义 JSON 里的凭据和带空格的转义值，替换后原有 JSON 仍可解析', () => {
+  for (const [raw, expected] of [
+    [String.raw`{"note":"{\"token\":\"example-x\"}"}`, { note: '{"token":"<REDACTED>"}' }],
+    [String.raw`{"note":"run token=\"example-a example-b\" now"}`, { note: 'run token="<REDACTED>" now' }],
+    ['{"note":"run token=[1,2]","label":"<TODO>"}', { note: 'run token=<REDACTED>', label: '<TODO>' }],
+    ['{"note":"run token={\\"a\\":1}","label":"<TODO>"}', { note: 'run token=<REDACTED>', label: '<TODO>' }],
+  ]) {
+    const result = taskLintMod.redactLintText(raw);
+    assert.deepEqual(JSON.parse(result), expected, raw);
+    assert.doesNotMatch(result, /example-|1,2/);
+  }
 });
 
 test('事件片段脱敏嵌套 JSON 的多个凭据并保留普通字段', () => {

@@ -94,14 +94,25 @@ function normPath(p) {
 
 const under = (p, r) => p === r || p.startsWith(r === '/' ? r : `${r}/`);
 
-const CREDENTIAL_KEY = /^(?:password|passwd|secret|token|api[_-]?key)$/i;
+// 键名去掉 _ 和 - 后不分大小写比较：access_token、accessToken、access-token 都算。
+const CREDENTIAL_KEYS = new Set(['password', 'passwd', 'secret', 'token', 'apikey', 'accesstoken', 'clientsecret', 'refreshtoken',
+  'privatekey', 'authorization', 'cookie', 'xapikey']);
+const credentialKey = (key) => CREDENTIAL_KEYS.has(key.replace(/[_-]/g, '').toLowerCase());
+// 请求头式的值带空格（Bearer xxx、a=b; c=d）：没加引号时遮到行尾或引号为止。
+const HEADER_KEYS = new Set(['authorization', 'cookie']);
+const BARE_CREDENTIAL = /(\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|refresh[_-]?token|private[_-]?key|authorization|cookie|x[_-]?api[_-]?key))(\s*[=:]\s*)/gi;
 
 const preserveLineBreaks = (text, placeholder) =>
   placeholder + (text.match(/\r\n|\r|\n/g) ?? []).join('');
 
 // 只扫描当前值的引号和容器边界；畸形值隐藏到文本末尾，不解析整个任务。
+// 转义 JSON 里的值（\"A B\"）遮到配对的 \" 为止，带空格也不漏后半段。
 function credentialValueEnd(text, start) {
   const first = text[start];
+  if (first === '\\' && (text[start + 1] === '"' || text[start + 1] === "'")) {
+    const close = text.indexOf(`\\${text[start + 1]}`, start + 2);
+    return close < 0 ? text.length : close + 2;
+  }
   if (first !== '"' && first !== "'" && first !== '[' && first !== '{') {
     let end = start;
     while (end < text.length && !/[\s,;\]}"'，。；]/u.test(text[end])) {
@@ -114,13 +125,21 @@ function credentialValueEnd(text, start) {
   let quote = '';
   for (let i = start; i < text.length; i++) {
     const char = text[i];
-    if (quote) {
+    if (quote.length === 2) {
+      // 转义 JSON 里的字符串（\"a\"）：配对的 \" 才收尾。
+      if (char === '\\' && text[i + 1] === quote[1]) {
+        i++;
+        quote = '';
+        if (stack.length === 0) return i + 1;
+      } else if (char === '\\') i++;
+    } else if (quote) {
       if (char === '\\') i++;
       else if (char === quote) {
         quote = '';
         if (stack.length === 0) return i + 1;
       }
-    } else if (char === '"' || char === "'") quote = char;
+    } else if (char === '\\' && (text[i + 1] === '"' || text[i + 1] === "'")) quote = `\\${text[++i]}`;
+    else if (char === '"' || char === "'") quote = char;
     else if (char === '[' || char === '{') stack.push(char === '[' ? ']' : '}');
     else if (char === ']' || char === '}') {
       if (stack.pop() !== char) return text.length;
@@ -130,21 +149,39 @@ function credentialValueEnd(text, start) {
   return text.length;
 }
 
+// pos 是否落在一行里某个双引号字符串的里面（如 JSON 值 "run token=..."）：替换值时不能再加引号，否则 JSON 被破坏。
+function insideString(text, pos) {
+  let inside = false;
+  for (let i = Math.max(text.lastIndexOf('\n', pos - 1), text.lastIndexOf('\r', pos - 1)) + 1; i < pos; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === '"') inside = !inside;
+  }
+  return inside;
+}
+
 function redactCredentialValues(text, pattern) {
   const parts = [];
   let cursor = 0;
   for (let match; (match = pattern.exec(text)) !== null;) {
     let key = match[1];
-    const quotedKey = key[0] === '"' || key[0] === "'";
-    if (key[0] === '"') {
+    const escapedKey = key.startsWith('\\"');
+    const quotedKey = escapedKey || key[0] === '"' || key[0] === "'";
+    if (escapedKey) key = key.slice(2, -2);
+    else if (key[0] === '"') {
       try { key = JSON.parse(key); } catch { pattern.lastIndex = match.index + 1; continue; }
     } else if (quotedKey) key = key.slice(1, -1);
-    if (!CREDENTIAL_KEY.test(key)) { pattern.lastIndex = match.index + 1; continue; }
+    if (!credentialKey(key)) { pattern.lastIndex = match.index + 1; continue; }
     const start = pattern.lastIndex;
-    const end = credentialValueEnd(text, start);
-    if (end === start) continue;
     const first = text[start];
-    const quote = first === "'" ? "'" : first === '"' || first === '[' || first === '{' || quotedKey ? '"' : '';
+    let end = credentialValueEnd(text, start);
+    if (!quotedKey && HEADER_KEYS.has(key.toLowerCase()) && !'"\'[{\\'.includes(first)) {
+      end = start;
+      while (end < text.length && !/[\r\n"']/.test(text[end])) end++;
+      while (end > start && /\s/.test(text[end - 1])) end--;
+    }
+    if (end === start) continue;
+    const escaped = first === '\\' ? text.slice(start, start + 2) : '';
+    const quote = escaped || (first === "'" ? "'" : first === '"' || ((first === '[' || first === '{' || quotedKey) && !insideString(text, start)) ? '"' : '');
     parts.push(text.slice(cursor, start), preserveLineBreaks(text.slice(start, end), `${quote}<REDACTED>${quote}`));
     cursor = end;
     pattern.lastIndex = end;
@@ -161,7 +198,9 @@ export function redactLintText(text, literals = []) {
     }
   }
   value = redactCredentialValues(value, /("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')(\s*:\s*)/g);
-  value = redactCredentialValues(value, /(\b(?:password|passwd|secret|token|api[_-]?key))(\s*[=:]\s*)/gi);
+  // 转义 JSON 里的键：{"note":"{\"token\":\"X\"}"}。
+  value = redactCredentialValues(value, /(\\"[A-Za-z0-9_-]+\\")(\s*:\s*)/g);
+  value = redactCredentialValues(value, BARE_CREDENTIAL);
   return value
     .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g,
       (match) => preserveLineBreaks(match, '<REDACTED PRIVATE KEY>'))
