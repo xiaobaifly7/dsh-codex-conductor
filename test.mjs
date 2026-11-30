@@ -10252,7 +10252,7 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
     assert.equal(changed.steered.length, 2, 'the same two-bounce limit as the heading check');
     const text = changed.steered[0].content[0].text;
     assert.match(text, /最终答复的来源原话有 1 条在本会话采集单的产物里逐字找不到：「in some ways zed's diff is better\. thus i haven't launched vscode for months\.」。/);
-    assert.match(text, /来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；窗口外的内容不写进结论和个人看法。/);
+    assert.match(text, /来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。/);
     assert.doesNotMatch(text, /还缺/);
     assert.equal(changed.pending(), undefined, 'cleared after two bounces');
     // 逐字照抄（换行折叠成空格）的答复一次通过，标记清除。
