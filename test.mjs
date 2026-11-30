@@ -8553,6 +8553,15 @@ test('verification reports that do not follow the checklist are flagged on compl
   h.finals.CHECK = check;
   await assert.rejects(h.tools.codex_review.execute(verifiedReview(source), { agent: agentAt('/work') }),
     /第 1 条（must_verify）记 met 缺少独立实测依据。核验 CHECK（报告 2 行、核验清单 3 条）已结束，但报告没有按核验清单逐条回报/);
+  // PR #144 审查：核验已到上限时 codex_verify 会拒绝，codex_review 不能再叫规划端去派，要一轮就给出能用的记法。
+  const done = { execution_status: 'completed', criteria_counts: { met: 2, not_met: 0, blocked: 0 } };
+  Object.assign(check, done);
+  const more = [2, 3].map(n => ({ ...check, ...done, job_id: `CHECK-${n}`, finished_at: check.finished_at + n }));
+  const capped = make({ plannerAnswers: true, listResult: { jobs: [check, ...more] }, reviewResult: source });
+  for (const job of [check, ...more]) capped.finals[job.job_id] = job;
+  const error = await capped.tools.codex_review.execute(verifiedReview(source), { agent: agentAt('/work') }).then(() => undefined, e => e);
+  assert.match(error?.message, /第 1 条（must_verify）记 met 缺少独立实测依据。.*已完成 3 次独立核验（CHECK、CHECK-2、CHECK-3），不再接受 codex_verify.*没有按核验清单逐条回报.*needs_changes.*accepted_deviations/);
+  assert.doesNotMatch(error.message, /派 codex_verify/);
 });
 
 test('codex_verify stops after three completed verifications of the same job', async (t) => {
@@ -8631,7 +8640,14 @@ test('a verified job that delivered an empty result is labelled so the planner d
   // 新报告有 items_obtained 时只看字段，不再猜措辞。
   labelled(job('采集完成，帖子 50 条已保存。', { items_obtained: 0 }));
   plain(job('取得正文 0 篇、评论 0 条。', { items_obtained: 40 }), false);
-  plain(job('取得正文 0 篇、评论 0 条。', { items_obtained: null }), false);
+  // PR #144 审查建议：null 可能是采集单填错了，退回按措辞判断。
+  labelled(job('取得正文 0 篇、评论 0 条。', { items_obtained: null }));
+  plain(job('已按要求重排文档结构。', { items_obtained: null }), false);
+  // 返工续接本轮没取到新东西：写“本轮无新增”，不标“结果为空”。
+  const rework = { ...job('补采完成，本轮新增 0 条。', { items_obtained: 0 }), parent_job_id: 'J0' };
+  plain(rework, false);
+  assert.match(summaryLine(rework), /已核验 verified（本轮无新增）/);
+  assert.match(nextStep(rework), /这一单是续接，本轮没有取到新内容.*本轮无新增/);
 });
 
 test('auto verification skips a same-thread resume on completion and catch-up', async (t) => {

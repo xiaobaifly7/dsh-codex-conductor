@@ -982,7 +982,9 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     (emptyResult(value) ? `注意：这一单交付的是空结果（报告：「${String(emptyResult(value)).slice(0, 80)}」），核验确认的是空结果属实，不是取到了内容。` +
       '向用户汇报写“核验通过但结果为空”，并说明缺了什么，不要说成验收全部通过。'
       : emptyState(value)?.unclear ? `注意：报告概述里既有取到 0 的说法又有其他计数（「${emptyState(value).unclear.slice(0, 80)}」），插件判断不了这一单是不是空结果；` +
-        '向用户汇报前先核对产物里实际取到的条数。' : '');
+        '向用户汇报前先核对产物里实际取到的条数。'
+      : emptyState(value)?.none ? `注意：这一单是续接，本轮没有取到新内容（「${emptyState(value).none.slice(0, 80)}」）。` +
+        '向用户汇报写“本轮无新增”，已取到的内容以前几轮的产物为准，先确认前几轮确实有内容。' : '');
   if (value.error_kind === 'provider_permanent') {
     const target = value.context?.verification_of;
     // 执行端锁定 Gemini 时改传 engine 不生效，照旧建议换 Codex 只会让规划端接着派注定失败的 Gemini 任务。
@@ -1137,7 +1139,7 @@ const MARK = { met: '✓', not_met: '✗', blocked: '⛔' };
 const EVIDENCE_LIMIT = 800;
 
 // 空结果（11-30 4148c8e6：取得正文 0 篇、评论 0 条的单核验通过，被规划端汇报成“所有验收条目都通过”）。
-// 报告有 items_obtained（report.v2 新字段，执行端自报取到的条数）时只看它：0 为空，null 表示不是采集类任务。
+// 报告的 items_obtained（report.v2 新字段，执行端自报取到的条数）是整数时只看它：0 为空；null 或缺这个字段按措辞判断。
 // 没有这个字段的旧报告按分句判断：有一句说取到 0（或未取得、结果为空），其余分句都没有内容计数才算空；
 // 另有分句带正数计数（“帖子 50 条”“沿用已有 3 个文件”）时判断不了，不标空，回执提示规划端核对（PR #141 两轮审查的误判句）。
 // “访问 3 个页面”“尝试 2 个账号”“写入 1 个空文件”这类计数不算取到内容。
@@ -1145,8 +1147,14 @@ const EMPTY_CLAUSE = /空结果|零记录|结果为空|(?:取得|采到|拿到|�
 const COUNT_CLAUSE = /[1-9]\d*\s*(?:条|篇|个|帖|项)/;
 const NOT_CONTENT = /访问|尝试|搜索|检索|请求|关键词|页面|账号|空文件|失败|缺失|去重|重复|错误|异常|不属实|无法确认/;
 export function emptyState(value) {
-  const report = value?.structured ?? value?.report;
-  if (report && Object.hasOwn(report, 'items_obtained')) return report.items_obtained === 0 ? { empty: 'items_obtained: 0' } : undefined;
+  const state = reportedEmpty(value?.structured ?? value?.report);
+  // 返工续接这一轮没取到新东西是“本轮无新增”，已取到的在前几轮产物里，不是整单为空（PR #144 审查建议）。
+  const continuation = value?.parent_job_id ?? value?.context?.continuation?.parent_job_id ?? value?.context?.routing?.parent_job_id;
+  return state?.empty && continuation ? { none: state.empty } : state;
+}
+function reportedEmpty(report) {
+  // null 也可能是采集单填错了，退回按措辞判断（PR #144 审查建议）。
+  if (Number.isInteger(report?.items_obtained)) return report.items_obtained === 0 ? { empty: 'items_obtained: 0' } : undefined;
   if (typeof report?.summary !== 'string') return;
   const clauses = report.summary.split(/[。；;，,、\n]+/).map(c => c.trim()).filter(Boolean);
   const content = (c) => COUNT_CLAUSE.test(c) && !NOT_CONTENT.test(c);
@@ -1219,7 +1227,7 @@ export function summaryLine(value) {
   const done = value.status === 'completed';
   const summary = [String(value.status), done ? counts : value.error_kind, done && files !== undefined && `${files} files`,
     typeof value.duration_s === 'number' && `${Math.round(value.duration_s)} s`,
-    ['verified', 'accepted_deviations'].includes(value.verification_status) && `已核验 ${value.verification_status}${emptyResult(value) ? '（结果为空）' : ''}`,
+    ['verified', 'accepted_deviations'].includes(value.verification_status) && `已核验 ${value.verification_status}${emptyResult(value) ? '（结果为空）' : emptyState(value)?.none ? '（本轮无新增）' : ''}`,
     done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_attention' && '待关注',
     done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_verification' && '待核验',
     done && value.verification_status === 'needs_changes' && '核验待修',
