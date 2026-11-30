@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import * as taskLintMod from './task-lint.mjs';
 import * as offsetCalcMod from './offset-calc.mjs';
@@ -154,6 +155,30 @@ test('M2a 路径白名单豁免正反例成对：workspaces / roots / plannerRea
   assert.equal(denyRes.blocks[0].line, 2);
   assert.equal(denyRes.blocks[1].subrule, 'M2a-user-path');
   assert.equal(denyRes.blocks[1].line, 3);
+});
+
+test('M2a: profile plannerReadAllow lists the fnm node.exe file only; Codex config.toml goes as <CODEX_CONFIG>', () => {
+  // 用模板 config/cordis.patch.yml 里的 plannerReadAllow（四套 profile 同样写法）。e2e7 seq 65 拦的 task-64 第 49 行原文。
+  const template = readFileSync(new URL('./config/cordis.patch.yml', import.meta.url), 'utf8');
+  const block = template.slice(template.indexOf('plannerReadAllow:')).split('\n').slice(1);
+  const plannerReadAllow = block.slice(0, block.findIndex(l => !/^\s+(?:#|- )/.test(l))).flatMap(l => /^\s+- '(.+)'$/.exec(l)?.[1] ?? []);
+  assert.ok(plannerReadAllow.includes('C:\\Users\\apple\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe'));
+  assert.ok(!plannerReadAllow.some(p => /\.codex|fnm\\aliases\\default$/i.test(p)), 'no .codex entry and no fnm directory entry');
+  const context = { cwd: 'D:/AI-Workspace/ops', plannerReadAllow };
+  for (const line of [" $node = 'C:\\Users\\apple\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe'",
+    '& C:/Users/apple/AppData/Roaming/fnm/aliases/default/node.exe main.js', '`c:\\users\\APPLE\\appdata\\roaming\\fnm\\aliases\\default\\NODE.EXE`',
+    // config.toml 里有凭据（Bearer token、Authorization 头），不放行；任务书写占位符，执行端按 tech-frontier SKILL 替换（e2e7 seq 108）。
+    'python.exe -B D:/AI-Workspace/ops/tech-frontier-research/skill/scripts/mychrome_client.py --config <CODEX_CONFIG> --run monero-30d-reddit-20261201-run']) {
+    assert.equal(lintTaskBrief(line, context).blocked, false, line);
+  }
+  // 只放行这一个文件：同目录、上级目录、前缀相同的文件，以及 .codex 下的 config.toml、auth.json 照拦。
+  for (const path of ['C:\\Users\\apple\\AppData\\Roaming\\fnm\\aliases\\default\\npm.cmd', 'C:\\Users\\apple\\AppData\\Roaming\\fnm\\aliases\\default',
+    'C:\\Users\\apple\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe.bak', 'C:/Users/apple/.codex/config.toml', 'C:/Users/apple/.codex/auth.json',
+    'C:\\Users\\apple\\.codex\\auth.json']) {
+    const result = lintTaskBrief(`读取 ${path} 后继续`, context);
+    assert.equal(result.blocked, true, path);
+    assert.equal(result.blocks[0].subrule, 'M2a-user-path', path);
+  }
 });
 
 test('M2a keeps Windows short user names intact when checking allowed paths', () => {

@@ -70,6 +70,21 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
     'ETIMEDOUT 时不运行 refresh-x-cookies.py。',
     'OpenCLI daemon 未运行时不调用 OpenCLI，回复改用 x_capture.js。',
   ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
+  // e2e7（12-01 session-68f9a377）被 0.9.223 误拒的整行原文：条件写在同一行的前一句（seq 55 拒 task-54 第 40 行，seq 60 拒 task-59 第 41 行）。
+  // task-54 第 43 行在第 40 行放行后也会被拒（“命中任一种”指同一行前一句的 403/429）。条件按整行看，禁止仍按句找。
+  for (const line of [
+    '1) 网络或代理错误：errors_by_source.x 或 stderr 的 [Bird] 行是 fetch failed、ECONNRESET、ETIMEDOUT、ENOTFOUND、socket hang up 这类不带 HTTP 状态码的连接错误（source_status.x 常为 unreachable）。这不是 Cookie 问题，不运行 refresh-x-cookies.py。先看 run.ps1 在 stderr 写的 [run.ps1] proxy: env / wininet / none。是 env 或 wininet 就只重跑 X 一次，不刷新；是 none 就不重跑 bird，报告里写明 bird 未带代理。',
+    '4) 停止情形只有三种：403/429（含 source_status.x 为 rate-limited，或 errors_by_source、命令输出里出现 403/429）、登录或验证页（含 bird 报 likely Twitter anti-bot interstitial）、账号锁定。命中任一种，整个 X 平台停止：不刷新 Cookie、不换工具绕过、不重试，保留已取数据并写明停止原因。',
+    '第 1 级，网络或代理错误。特征是 errors_by_source.x 或 stderr 的 [Bird] 行出现 fetch failed、ECONNRESET、ETIMEDOUT、ENOTFOUND、socket hang up 这类不带 HTTP 状态码的连接错误，source_status.x 常为 unreachable。先看 run.ps1 在 stderr 写的 [run.ps1] proxy: env / wininet / none。为 env 或 wininet 时只重跑 X 一次，不刷新 Cookie；为 none 时按第 3 级用 OpenCLI twitter search 补检索（OpenCLI 走浏览器自身代理），报告里写明 bird 未带代理。',
+  ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
+  // 单独成行的禁止没有条件可借，照拦；条件不跨行、不跨列表项借用；同一行的网络条件只豁免不刷新 Cookie，不豁免不换 OpenCLI；
+  // 同一行写了可恢复失败（401、bird 失败）时，同行的停止条件也不豁免。
+  for (const text of ['不刷新 Cookie，不换 OpenCLI。', '这不是 Cookie 问题，不运行 refresh-x-cookies.py。',
+    '为 env 或 wininet 时只重跑 X 一次，不刷新 Cookie。', 'fetch failed 时先看 [run.ps1] proxy:。\n不刷新 Cookie。',
+    '4) 遇 403 时整个 X 停止。\n5) 不刷新 Cookie，不换 OpenCLI。', 'fetch failed 时先查代理。不换 OpenCLI。',
+    'bird 报 401 或 403 时整个 X 停止。不刷新 Cookie。', '遇 403 停止。X 失败也不兜底。']) {
+    assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + text), text);
+  }
   // 现网 research-routing SKILL.md「X 采集流程」与 LOCAL-USAGE.md 里所有带“不刷新/不换工具/不转 OpenCLI”的句子（2026-11-30 原文）。
   for (const line of X_FLOW_DOC_SENTENCES) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
   // 带停止条件、只刷新一次的限制、禁写和凭据保护都是合规写法（PR #147 审查与 pr147-probe.mjs）。

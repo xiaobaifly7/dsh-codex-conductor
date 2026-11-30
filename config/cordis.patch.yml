@@ -53,6 +53,9 @@
           - 'E:\obsidian\study\AGENTS.md'
           - 'E:\obsidian\study\CLAUDE.md'
           - 'E:\obsidian\study\08 - 本库指南'
+          # 2026-12-01：0.9.224。调研技能的 OpenCLI 命令要写 fnm 的 node.exe 绝对路径，M2 脱敏门按这里放行，只放这一个文件。
+          # .codex\config.toml 里有凭据，不放行：任务书写 <CODEX_CONFIG>，执行端按 tech-frontier-research SKILL 替换。
+          - 'C:\Users\apple\AppData\Roaming\fnm\aliases\default\node.exe'
         # 2026-11-10：0.9.43 新增。教程、文档正文用 gemini_write 交给本机官方 agy 的 Gemini 写；代理只注入给 agy 子进程。
         gemini:
           command: 'C:\Users\apple\AppData\Local\agy\bin\agy.exe'
