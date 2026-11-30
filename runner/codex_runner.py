@@ -2058,9 +2058,12 @@ def evidence_event_path(cwd, path, root, windows_root=None):
         return False
 
 
-def concurrent_writer_roots(run_dir, since):
-    """Write-lock roots of the other writers that ran after `since`, as (normalized root, job id) pairs.
-    prompt.txt is written once a writer holds its locks, so queued writers (which wrote nothing) are skipped."""
+def concurrent_writer_roots(run_dir, own_roots):
+    """Write-lock roots of the other writers running now, as (normalized root, job id) pairs.
+    Only a writer that took its locks (write_locks; start_job writes prompt.txt at submit, so a queued writer has
+    one too) and is still alive with no result counts. One that ended during this run, or whose roots nest with
+    own_roots (the locks keep it from ever running beside this job, e.g. a whole-cwd writer), does not."""
+    own = [Path(tree_key(p)) for p in own_roots]
     directories = list(job_directories())
     runs = HOME / "runs"
     if runs.exists():
@@ -2070,15 +2073,17 @@ def concurrent_writer_roots(run_dir, since):
         if job_dir == run_dir:
             continue
         try:
-            result = job_dir / "result.json"
-            if not (job_dir / "prompt.txt").exists() or (result.exists() and result.stat().st_mtime < since):
+            if (job_dir / "result.json").exists() or not (job_dir / "write_locks").exists() or \
+                    all(recorded_pid(job_dir / name) is None for name in ("worker.pid", "codex.pid")):
                 continue
             task = task_record(job_dir)
             if not task.get("cwd"):
                 continue
-            for path in write_lock_roots(task["cwd"], task.get("sandbox"), task.get("writable_roots"),
-                                         task.get("context"), task.get("scope")).values():
-                roots.append((normalized_path(os.path.realpath(path)), job_dir.name))
+            other = list(write_lock_roots(task["cwd"], task.get("sandbox"), task.get("writable_roots"),
+                                          task.get("context"), task.get("scope")).values())
+            if any(Path(tree_key(p)).is_relative_to(o) or o.is_relative_to(Path(tree_key(p))) for p in other for o in own):
+                continue
+            roots.extend((normalized_path(os.path.realpath(p)), job_dir.name) for p in other)
         except (OSError, ValueError, TypeError):
             continue
     return roots
@@ -2894,6 +2899,8 @@ def execute(args, prompt, run_dir):
                         waiting = True
                     delay = 0.25 if deadline is None else min(0.25, max(0, deadline - time.monotonic()))
                     time.sleep(delay)
+                with suppress(OSError):  # other writers' attribution reads it: this job now holds its locks
+                    (run_dir / "write_locks").write_text(str(time.time()))
             except OSError as error:
                 return {**base, "status": "failed", "error_kind": "runner_error", "error": str(error),
                         "retryable": False, "attempts": 0, "duration_s": round(time.time() - started, 1)}
@@ -2924,7 +2931,7 @@ def execute(args, prompt, run_dir):
             own = write_lock_roots(args.cwd, args.sandbox, getattr(args, "writable_roots", None),
                                    getattr(args, "context", None), getattr(args, "scope", None))
             try:
-                foreign = concurrent_writer_roots(run_dir, started) if own else []
+                foreign = concurrent_writer_roots(run_dir, own.values()) if own else []
             except OSError:
                 foreign = []
             result = files_changed(args.cwd, before, events, scope, ignore, list(own.values()), foreign)

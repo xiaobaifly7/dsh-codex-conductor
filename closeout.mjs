@@ -287,7 +287,7 @@ function flaggedMet(review, source, level) {
     }
     if (source?.support?.[key]?.length) return [];
     return [`Codex ${where}为 ${status}，${review.status} 记成 met 但没有独立依据（规划端自己写的证据不算）。三选一：` +
-      `① ${deferralPath([job])}（核验会单列这一条），核验判 met 后再记；` +
+      (source.noVerification ? '' : `① ${deferralPath([job])}（核验会单列这一条），核验判 met 后再记；`) +
       `② codex_continue ${job} 返工这一条；` +
       `③ 这一条保留 ${status}：记 accepted_deviations 并写 accepted 说明为什么接受未满足，或记 needs_changes`];
   });

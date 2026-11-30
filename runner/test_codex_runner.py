@@ -3100,18 +3100,38 @@ class RunnerTests(unittest.TestCase):
         self.assertIn({"path": "engine/engine.json", "change": "added"}, report["files_changed"])
         self.assertNotIn("files_changed_elsewhere", report)
 
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
         with mock.patch.object(codex_runner, "HOME", Path(self.tmp.name) / "home"):
             jobs = codex_runner.HOME / "jobs"
-            for name, scope, started in (("20261130-055041-51e0c2", [str(root / "engine")], True),
-                                         ("20261130-055052-17677b", [str(root / "social")], True),
-                                         ("20261130-055100-aaaaaa", [str(root / "queued")], False)):
+            context = {"owner": "S1", "task": "t", "acceptance": ["a"], "write": True}
+            # (name, sandbox, scope, holds its locks, worker pid, finished): start_job writes prompt.txt at submit
+            # time for every job, so a queued writer has one too.
+            for name, sandbox, scope, locked, pid, finished in (
+                    ("20261130-055041-51e0c2", "danger-full-access", [str(root / "engine")], True, os.getpid(), False),
+                    ("20261130-055052-17677b", "danger-full-access", [str(root / "social")], True, os.getpid(), False),
+                    ("20261130-055100-aaaaaa", "danger-full-access", [str(root / "queued")], False, os.getpid(), False),
+                    ("20261130-055101-bbbbbb", "workspace-write", None, True, os.getpid(), False),
+                    ("20261130-055102-cccccc", "danger-full-access", None, True, os.getpid(), False),
+                    ("20261130-055103-dddddd", "danger-full-access", [str(root / "done")], True, os.getpid(), True),
+                    ("20261130-055104-eeeeee", "danger-full-access", [str(root / "killed")], True, dead.pid, False)):
                 (jobs / name).mkdir(parents=True)
-                (jobs / name / "args.json").write_text(json.dumps({"cwd": str(root), "sandbox": "danger-full-access",
-                                                                   "scope": scope, "context": {"owner": "S1", "task": "t", "acceptance": ["a"], "write": True}}))
-                if started:
-                    (jobs / name / "prompt.txt").write_text("p")
-            found = codex_runner.concurrent_writer_roots(jobs / "20261130-055052-17677b", time.time() - 60)
+                (jobs / name / "prompt.txt").write_text("p")
+                (jobs / name / "args.json").write_text(json.dumps({"cwd": str(root), "sandbox": sandbox, "context": context,
+                                                                   **({"scope": scope} if scope else {})}))
+                codex_runner.record_pid(jobs / name / "worker.pid", pid)
+                if locked:
+                    (jobs / name / "write_locks").write_text("1")
+                if finished:
+                    (jobs / name / "result.json").write_text("{}")
+            # Only the running engine/ writer counts: not the queued one, the whole-cwd writers that lock this job out,
+            # the one that finished during this run, or the one killed without a result.
+            found = codex_runner.concurrent_writer_roots(jobs / "20261130-055052-17677b", own)
             self.assertEqual(found, [(codex_runner.normalized_path(os.path.realpath(root / "engine")), "20261130-055041-51e0c2")])
+            # 审查反例：本单（scope social/）在 cwd 根写了 stray.txt，排队的整目录写单不能把它领走。
+            report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=found)
+            self.assertIn({"path": "stray.txt", "change": "added"}, report["files_changed"])
+            self.assertEqual([c["path"] for c in report["files_changed_elsewhere"]], ["engine/engine.json"])
 
     @unittest.skipIf(os.name == "nt", "Windows chmod does not expose Unix executable bits")
     def test_snapshot_reports_permission_only_changes(self):
