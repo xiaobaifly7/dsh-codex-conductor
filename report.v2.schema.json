@@ -1,9 +1,10 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["summary", "criteria", "files_changed", "deviations", "unresolved", "blockers"],
+  "required": ["summary", "items_obtained", "criteria", "files_changed", "deviations", "unresolved", "blockers"],
   "properties": {
     "summary": { "type": "string" },
+    "items_obtained": { "type": ["integer", "null"] },
     "criteria": {
       "type": "array",
       "items": {

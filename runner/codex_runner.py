@@ -2058,11 +2058,16 @@ def evidence_event_path(cwd, path, root, windows_root=None):
         return False
 
 
-def concurrent_writer_roots(run_dir, own_roots):
-    """Write-lock roots of the other writers running now, as (normalized root, job id) pairs.
-    Only a writer that took its locks (write_locks; start_job writes prompt.txt at submit, so a queued writer has
-    one too) and is still alive with no result counts. One that ended during this run, or whose roots nest with
-    own_roots (the locks keep it from ever running beside this job, e.g. a whole-cwd writer), does not."""
+def concurrent_writer_roots(run_dir, own_roots, since=None):
+    """Write-lock roots of the other writers beside this job, as (normalized root, job id, claimed) triples.
+    Only a writer that holds its locks and took its baseline (write_locks, holding that time; start_job writes
+    prompt.txt at submit, so a queued writer has one too) counts, and not one whose roots nest with own_roots (the
+    locks keep it from ever running beside this job, e.g. a whole-cwd writer). A live writer with no result claims
+    what changed in its roots after its baseline (claimed is that time): an earlier change is in no snapshot of its
+    own, so it stays this job's out-of-scope change (PR #141 review 2). One that finished after since claims only
+    the files its result.json listed, as {normalized path: finish time}: the two
+    11-30 e2e3 writers ended one after the other, and the first one's files read as the second one's out-of-scope
+    changes (PR #141 review 2). A writer killed without a result claims nothing."""
     own = [Path(tree_key(p)) for p in own_roots]
     directories = list(job_directories())
     runs = HOME / "runs"
@@ -2073,8 +2078,15 @@ def concurrent_writer_roots(run_dir, own_roots):
         if job_dir == run_dir:
             continue
         try:
-            if (job_dir / "result.json").exists() or not (job_dir / "write_locks").exists() or \
-                    all(recorded_pid(job_dir / name) is None for name in ("worker.pid", "codex.pid")):
+            result_file = job_dir / "result.json"
+            if not (job_dir / "write_locks").exists():
+                continue
+            claimed = float((job_dir / "write_locks").read_text())
+            if result_file.exists():
+                finished = result_file.stat().st_mtime
+                if since is None or finished < since:
+                    continue
+            elif all(recorded_pid(job_dir / name) is None for name in ("worker.pid", "codex.pid")):
                 continue
             task = task_record(job_dir)
             if not task.get("cwd"):
@@ -2083,10 +2095,28 @@ def concurrent_writer_roots(run_dir, own_roots):
                                           task.get("context"), task.get("scope")).values())
             if any(Path(tree_key(p)).is_relative_to(o) or o.is_relative_to(Path(tree_key(p))) for p in other for o in own):
                 continue
-            roots.extend((normalized_path(os.path.realpath(p)), job_dir.name) for p in other)
-        except (OSError, ValueError, TypeError):
+            if result_file.exists():
+                base = os.path.realpath(task["cwd"])
+                listed = json.loads(result_file.read_text("utf-8")).get("files_changed") or []
+                claimed = {normalized_path(os.path.join(base, f["path"])): finished
+                           for f in listed if isinstance(f, dict) and isinstance(f.get("path"), str)}
+            roots.extend((normalized_path(os.path.realpath(p)), job_dir.name, claimed) for p in other)
+        except (OSError, ValueError, TypeError, AttributeError):
             continue
     return roots
+
+
+def claimed_by(full, claimed):
+    """A live writer (claimed: its baseline time) owns what changed after its baseline; a finished one owns a file
+    it reported unless the file changed again after it finished."""
+    if isinstance(claimed, dict) and full not in claimed:
+        return False
+    try:
+        info = os.lstat(full)
+    except OSError:
+        return True  # gone: a delete it made or reported (a live writer's snapshot shows it if it was its own)
+    changed = max(info.st_mtime, info.st_ctime)
+    return changed <= claimed[full] if isinstance(claimed, dict) else changed >= claimed
 
 
 def files_changed(root, before, event_changes, scope=None, ignore=None, own_roots=None, foreign_roots=None):
@@ -2136,7 +2166,8 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
             full = normalized_path(os.path.join(root, p))
             # Codex's own patch-tool events and anything inside this job's roots stay this job's.
             owner = None if p in events or any(inside(full, r) for r in own) else \
-                next((job for r, job in foreign_roots if inside(full, r)), None)
+                next((job for r, job, *claimed in foreign_roots if inside(full, r) and
+                      (not claimed or claimed_by(full, claimed[0]))), None)
             if owner:
                 elsewhere.append({"path": p, "change": k, "job_id": owner})
             else:
@@ -2841,7 +2872,7 @@ def execute(args, prompt, run_dir):
     repeat_guard = RepeatGuard(args.cwd, vars(args), run_dir)
     locks = []
     slot = None
-    before = scope = None
+    before = scope = snapshot_at = None
     event_changes = []
     writes = writer(args.sandbox, getattr(args, "context", None))
     roots = {}
@@ -2899,8 +2930,6 @@ def execute(args, prompt, run_dir):
                         waiting = True
                     delay = 0.25 if deadline is None else min(0.25, max(0, deadline - time.monotonic()))
                     time.sleep(delay)
-                with suppress(OSError):  # other writers' attribution reads it: this job now holds its locks
-                    (run_dir / "write_locks").write_text(str(time.time()))
             except OSError as error:
                 return {**base, "status": "failed", "error_kind": "runner_error", "error": str(error),
                         "retryable": False, "attempts": 0, "duration_s": round(time.time() - started, 1)}
@@ -2919,7 +2948,13 @@ def execute(args, prompt, run_dir):
                     fallback_config_isolated(args.cwd) else None)
         if writes:
             # Jobs queued before --scope existed have no scope in args.json.
+            snapshot_at = time.time()
             before, scope = snapshot_before(args.cwd, scope_args)
+            # Other writers' attribution reads it: this job holds its locks and its baseline is taken. A writer still
+            # waiting for a Gemini slot, or a change made before this baseline, is not this job's to claim.
+            if roots:
+                with suppress(OSError):
+                    (run_dir / "write_locks").write_text(str(snapshot_at))
             with suppress(OSError):  # not even a full disk may fail the task over its diff
                 diff_begin(run_dir, args.cwd, not getattr(args, "no_diff", False), scope_args)
 
@@ -2931,7 +2966,7 @@ def execute(args, prompt, run_dir):
             own = write_lock_roots(args.cwd, args.sandbox, getattr(args, "writable_roots", None),
                                    getattr(args, "context", None), getattr(args, "scope", None))
             try:
-                foreign = concurrent_writer_roots(run_dir, own.values()) if own else []
+                foreign = concurrent_writer_roots(run_dir, own.values(), snapshot_at) if own else []
             except OSError:
                 foreign = []
             result = files_changed(args.cwd, before, events, scope, ignore, list(own.values()), foreign)
@@ -3446,8 +3481,11 @@ def valid_blockers(blockers):
 
 def valid_report(report):
     fields = {"summary", "criteria", "files_changed", "deviations", "unresolved"}
-    if (not isinstance(report, dict) or not fields <= set(report) or set(report) - fields - {"blockers"} or
-            not isinstance(report["summary"], str) or not valid_blockers(report.get("blockers", []))):
+    # items_obtained is optional: reports written before it existed stay valid.
+    count = report.get("items_obtained") if isinstance(report, dict) else None
+    if (not isinstance(report, dict) or not fields <= set(report) or set(report) - fields - {"blockers", "items_obtained"} or
+            not isinstance(report["summary"], str) or not valid_blockers(report.get("blockers", [])) or
+            not (count is None or (type(count) is int and count >= 0))):
         return False
     if any(not isinstance(report[k], list) or any(not isinstance(v, str) for v in report[k])
            for k in ("files_changed", "deviations", "unresolved")):

@@ -1369,6 +1369,10 @@ test('products mode refuses a read-only codex_run that only pastes back this ses
   await h.tools.codex_run.execute({ ...paste, task: '对照 out/summary.md 的正文和原帖网页，回报不一致的条目。' }, exec);
   await h.tools.codex_run.execute({ ...paste, task: '读 out/summary.md 正文，翻译成英文后交回。' }, exec);
   assert.equal(h.calls.filter(([cmd]) => cmd === 'start').length, 5);
+  // PR #141 第二轮审查建议：动作词只是说明规划端自己要做什么，或是禁止执行端做的，仍是读回单。
+  for (const task of ['把 out/summary.md 全文原样贴回，我要检查一下。', '把 out/summary.md 正文原样交回，供我汇总时使用。',
+    '读 out/summary.md 全文原样贴回，不要总结。']) await assert.rejects(h.tools.codex_run.execute({ ...paste, task }, exec), /已有产物读回/, task);
+  assert.equal(h.calls.filter(([cmd]) => cmd === 'start').length, 5);
 });
 
 test('repeat guard settings validate fields and reach run, continue and verify argv', async (t) => {
@@ -7391,7 +7395,10 @@ function unchangedProducts(t, parent, mtime = parent.finished_at - 10) {
   const product = path.join(cwd, 'out', 'summary.md');
   writeFileSync(product, '总结');
   fs.utimesSync(product, mtime, mtime);
-  Object.assign(parent, { cwd, files_changed: [{ path: 'out/summary.md', change: 'added' }], files_changed_total: 1, files_changed_source: 'snapshot' });
+  // 改 mtime 本身会更新 ctime：父单结束时间要晚于这次 ctime，才是“产物写完后父单才结束”。
+  const { ctimeMs } = fs.statSync(product);
+  Object.assign(parent, { cwd, files_changed: [{ path: 'out/summary.md', change: 'added' }], files_changed_total: 1, files_changed_source: 'snapshot',
+    finished_at: Math.max(parent.finished_at, ctimeMs / 1000 + 0.001) });
   return product;
 }
 
@@ -7429,10 +7436,48 @@ test('a continuation that changed no files inherits must_verify support from its
   rmSync(product);
   assert.equal(await inherits(continuation('MISSING', [])), false);
   writeFileSync(product, '总结');
-  fs.utimesSync(product, source.finished_at - 10, source.finished_at - 10);
+  const { ctimeMs } = fs.statSync(product);
+  source.finished_at = Math.max(source.finished_at, ctimeMs / 1000 + 0.001);
   // 上一轮必验条目没判 met，仍要独立核验。
   source.verification = { ...source.verification, criteria: source.verification.criteria.map(c => c.index === 1 ? { ...c, status: 'blocked', accepted: '接受' } : c), status: 'accepted_deviations' };
   assert.equal(await inherits(continuation('CLEAN2', [])), false);
+});
+
+test('a no-change continuation checks the products of the job that wrote them, by mtime and ctime', async (t) => {
+  // PR #141 第二轮审查：P 是 0 文件续接（清单为空），C 续接 P 时“产物没被改过”的检查对空清单直接通过；
+  // cp -p、shutil.copy2、robocopy 保留 mtime 的覆盖只看 mtime 也看不出来。
+  const { source, make } = acceptedFixtureHarness(t);
+  Object.assign(source.structured, { deviations: [], unresolved: [], blockers: [] });
+  const acceptance = source.context.acceptance;
+  const product = unchangedProducts(t, source);
+  const verified = (job) => Object.assign(job, { verification_status: 'verified',
+    verification: { status: 'verified', time: job.finished_at + 1, criteria: acceptance.map((_t, i) => ({ index: i + 1, status: 'met', evidence: '核验通过' })) } });
+  verified(source);
+  const continuation = (job_id, parent, at, extra = {}) => finishedRound(source, job_id, acceptance, acceptance.map(text => resultRow(text, 'met')),
+    at, { parent_job_id: parent, files_changed_total: 0, files_changed: [], files_changed_source: 'snapshot',
+      context: { owner: source.context.owner, acceptance, must_verify: [1], write: true }, ...extra });
+  const P = verified(continuation('P', source.job_id, source.finished_at + 5));
+  const inherits = async (job, ...more) => {
+    const h = make({ plannerAnswers: true, listResult: { jobs: [job] }, reviewResult: job });
+    for (const other of [job, ...more]) h.finals[other.job_id] = other;
+    return h.tools.codex_review.execute(verifiedReview(job), { agent: agentAt('/work') }).then(() => true,
+      (error) => { assert.match(error.message, /第 1 条（must_verify）记 met 缺少独立实测依据/); return false; });
+  };
+  const seen = {};
+  // 产物没动：沿父链找到写出产物的 G，C 照样沿用。
+  seen.C = await inherits(continuation('C', 'P', source.finished_at + 10), P);
+  // 父链上找不到写出产物的那一单（链顶也是 0 文件），判断不了，不沿用。
+  const orphan = verified(continuation('ORPHAN', undefined, source.finished_at + 5, { parent_job_id: null }));
+  seen.C0 = await inherits(continuation('C0', 'ORPHAN', source.finished_at + 10), orphan);
+  // P 之后有人改了产物：C 不能沿用。
+  await new Promise(resolve => setTimeout(resolve, 20));
+  writeFileSync(product, '被改过的总结');
+  seen.C1 = await inherits(continuation('C1', 'P', source.finished_at + 10), P);
+  // 保留 mtime 的覆盖（cp -p / copy2 / robocopy）：mtime 改回旧值，ctime 仍是覆盖的时刻。
+  fs.utimesSync(product, source.finished_at - 10, source.finished_at - 10);
+  seen.C2 = await inherits(continuation('C2', 'P', source.finished_at + 10), P);
+  seen.D = await inherits(continuation('D', source.job_id, source.finished_at + 10));
+  assert.deepEqual(seen, { C: true, C0: false, C1: false, C2: false, D: false });
 });
 
 test('same-thread follow-up without a parent provides independent support', async (t) => {
@@ -8469,6 +8514,20 @@ test('codex_verify stops after three completed verifications of the same job', a
   const h2 = make({ allowHostAccess: true, listResult: argv => ({ jobs: argv.includes('--verification-of') ? checks : [] }), startResult: { status: 'running', job_id: 'CHECK-4' } });
   await h2.tools.codex_verify.execute({ job_id: source.job_id }, { agent: agentAt('/work') });
   assert.equal(h2.calls.filter(([cmd]) => cmd === 'start').length, 1);
+  // PR #141 第二轮审查：核验端每次都受阻（目标站点从核验沙箱访问不到），规划端换 focus 就能一直重派。受阻的也计入总数上限 5。
+  const blocked = n => [...Array(n)].map((_x, i) => ({ ...checks[0], job_id: `BLOCKED-${i + 1}`, finished_at: source.finished_at + 10 + i,
+    criteria_counts: { met: 0, not_met: 0, blocked: 1 } }));
+  const starts = async (jobs) => {
+    const h3 = make({ allowHostAccess: true, listResult: argv => ({ jobs: argv.includes('--verification-of') ? jobs : [] }), startResult: { status: 'running', job_id: 'NEXT' } });
+    const error = await h3.tools.codex_verify.execute({ job_id: source.job_id, focus: `第 ${jobs.length + 1} 次换个重点` }, { agent: agentAt('/work') }).then(() => undefined, e => e);
+    return { started: h3.calls.filter(([cmd]) => cmd === 'start').length, error: error?.message };
+  };
+  assert.equal((await starts(blocked(4))).started, 1);
+  const capped = await starts(blocked(8));
+  assert.equal(capped.started, 0);
+  assert.match(capped.error, /已完成 8 次独立核验（BLOCKED-1、.*BLOCKED-8），不再派第 9 次/);
+  // 两次通过加三次受阻同样到总数上限。
+  assert.equal((await starts([checks[0], checks[1], ...blocked(3)])).started, 0);
 });
 
 test('the accepted-open receipt stops offering codex_verify once the verification limit is reached', async (t) => {
@@ -8486,25 +8545,39 @@ test('a verified job that delivered an empty result is labelled so the planner d
   const empty = ['已交付并实测验收。实际导航1次；HTTP 200原始响应仍缺少帖子及评论结构，取得正文0篇、评论0条，已按规则停止并保存证据。',
     '采集未完成：主 Chrome 桥接仅握手成功，无标签操作返回，取得帖子和评论均为 0 条。已保存空结果、原始观测及报告。',
     '必需文件齐全，实际未取得帖子正文或评论全文。', '检索结果为空。', '未获取到任何帖子，已保存原始响应。', '获取帖子数为 0 条。',
-    '未取得任何正文（尝试 5 个关键词）。'];
+    '未取得任何正文（尝试 5 个关键词）。',
+    // PR #141 第二轮审查：b510488 能认出、dabe64a 漏掉的真空结果（“访问 3 个”“写入 1 个”这类计数不是取到内容）。
+    '共访问 3 个页面，取得正文 0 篇。', '取得 0 条帖子，写入 1 个空文件 out/posts.json。', '获取到的帖子：0 条。',
+    '尝试 2 个账号均被拦截，取得帖子 0 条。', '取得帖子数为 0。', '共 0 条。'];
   const full = ['完整读取91条回复及40条搜索记录，归为9类：钱包换币41、交易所与下架11；四项验收均通过。',
     '独立核验通过：抽查 8 条结论，8 条属实，0 条不属实，0 条无法确认。', '新取 40 条 X 全文、取得 10 条评论。',
     // PR #141 审查反例：有内容的结果里出现“失败、去重、缺失 0”或部分失败，不是空结果。
     '取得 40 篇正文，失败 0 篇', '共获取 120 条帖子，去重 0 条', '取得帖子 50 条、评论 0 条', '读到 3 个文件，0 个缺失',
     '未能获取 2 条评论数据，其余 38 条已保存', '未能取得正文的 3 篇已单独标注，其余 37 篇已保存。'];
-  const job = summary => ({ job_id: 'J', status: 'completed', execution_status: 'completed', verification_status: 'verified',
+  // PR #141 第二轮审查：一句说取到 0、另一句有内容计数，dabe64a 标成空结果；现在判断不了，不标空，回执提示核对。
+  const unclear = ['取得评论 0 条、帖子 50 条。', '获取评论 0 条；帖子正文 40 篇已入库。', '拿到 0 条评论，帖子 40 条见 out/posts.json。',
+    '读到 0 个新文件，沿用已有 3 个文件。', '帖子 12 帖已采；取得回复 0 条（帖子均无回复）。', '取得正文 40 篇（评论区关闭，获取评论 0 条）。'];
+  const job = (summary, extra = {}) => ({ job_id: 'J', status: 'completed', execution_status: 'completed', verification_status: 'verified',
     verification: { status: 'verified' }, review_status: 'closed', context: { acceptance: ['a'] },
-    structured: { summary, criteria: [{ criterion: 'a', status: 'met', evidence: 'x' }], deviations: [], unresolved: [], blockers: [] } });
-  for (const summary of empty) {
-    assert.ok(emptyResult(job(summary)), summary);
-    assert.match(nextStep(job(summary)), /交付的是空结果.*核验通过但结果为空.*不要说成验收全部通过/);
-    assert.match(summaryLine(job(summary)), /已核验 verified（结果为空）/);
-  }
-  for (const summary of full) {
-    assert.equal(emptyResult(job(summary)), undefined, summary);
-    assert.doesNotMatch(nextStep(job(summary)), /空结果/);
-    assert.doesNotMatch(summaryLine(job(summary)), /结果为空/);
-  }
+    structured: { summary, criteria: [{ criterion: 'a', status: 'met', evidence: 'x' }], deviations: [], unresolved: [], blockers: [], ...extra } });
+  const labelled = (value) => {
+    assert.ok(emptyResult(value), value.structured.summary);
+    assert.match(nextStep(value), /交付的是空结果.*核验通过但结果为空.*不要说成验收全部通过/);
+    assert.match(summaryLine(value), /已核验 verified（结果为空）/);
+  };
+  const plain = (value, hint) => {
+    assert.equal(emptyResult(value), undefined, value.structured.summary);
+    assert.doesNotMatch(nextStep(value), /交付的是空结果/);
+    assert.doesNotMatch(summaryLine(value), /结果为空/);
+    (hint ? assert.match : assert.doesNotMatch)(nextStep(value), /判断不了这一单是不是空结果.*核对产物里实际取到的条数/);
+  };
+  for (const summary of empty) labelled(job(summary));
+  for (const summary of full) plain(job(summary), false);
+  for (const summary of unclear) plain(job(summary), true);
+  // 新报告有 items_obtained 时只看字段，不再猜措辞。
+  labelled(job('采集完成，帖子 50 条已保存。', { items_obtained: 0 }));
+  plain(job('取得正文 0 篇、评论 0 条。', { items_obtained: 40 }), false);
+  plain(job('取得正文 0 篇、评论 0 条。', { items_obtained: null }), false);
 });
 
 test('auto verification skips a same-thread resume on completion and catch-up', async (t) => {

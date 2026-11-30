@@ -3124,14 +3124,63 @@ class RunnerTests(unittest.TestCase):
                     (jobs / name / "write_locks").write_text("1")
                 if finished:
                     (jobs / name / "result.json").write_text("{}")
-            # Only the running engine/ writer counts: not the queued one, the whole-cwd writers that lock this job out,
-            # the one that finished during this run, or the one killed without a result.
+            # Only the running engine/ writer counts here: not the queued one, the whole-cwd writers that lock this
+            # job out, the one killed without a result, or a finished one when no baseline time is given.
             found = codex_runner.concurrent_writer_roots(jobs / "20261130-055052-17677b", own)
-            self.assertEqual(found, [(codex_runner.normalized_path(os.path.realpath(root / "engine")), "20261130-055041-51e0c2")])
+            self.assertEqual(found, [(codex_runner.normalized_path(os.path.realpath(root / "engine")), "20261130-055041-51e0c2", 1.0)])
             # 审查反例：本单（scope social/）在 cwd 根写了 stray.txt，排队的整目录写单不能把它领走。
             report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=found)
             self.assertIn({"path": "stray.txt", "change": "added"}, report["files_changed"])
             self.assertEqual([c["path"] for c in report["files_changed_elsewhere"]], ["engine/engine.json"])
+            # 审查建议：engine/ 写单拿到锁后还在等 Gemini 名额、基线比这次写入晚拍，它的快照里没有 engine.json，
+            # 不能归给它，否则谁都不报；仍算本单的范围外改动。
+            (jobs / "20261130-055041-51e0c2" / "write_locks").write_text(str(time.time() + 100))
+            found = codex_runner.concurrent_writer_roots(jobs / "20261130-055052-17677b", own)
+            report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=found)
+            self.assertIn({"path": "engine/engine.json", "change": "added"}, report["files_changed"])
+            self.assertNotIn("files_changed_elsewhere", report)
+
+    def test_a_parallel_writer_that_finished_first_keeps_only_the_files_it_reported(self):
+        # PR #141 review 2: B (engine/) ended before A (social/); A's whole-cwd snapshot listed B's report.json as A's
+        # out-of-scope change. A finished writer claims what its result.json listed, unless the file changed after it ended.
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        root = Path(self.tmp.name) / "ws"
+        (root / "social").mkdir(parents=True)
+        (root / "engine").mkdir()
+        (root / "engine" / "old.json").write_text("{}")
+        (root / "engine" / "gone.json").write_text("{}")
+        before = codex_runner.snapshot(str(root))
+        since = time.time() - 50
+        (root / "social" / "posts.json").write_text("[]")
+        (root / "engine" / "report.json").write_text("[1]")
+        (root / "engine" / "gone.json").unlink()
+        with mock.patch.object(codex_runner, "HOME", Path(self.tmp.name) / "home"):
+            jobs = codex_runner.HOME / "jobs"
+            context = {"owner": "S1", "task": "t", "acceptance": ["a"], "write": True}
+            listed = [{"path": "engine/report.json", "change": "added"}, {"path": "engine/old.json", "change": "modified"},
+                      {"path": "engine/gone.json", "change": "deleted"}]
+            for name, finished_at in (("20261130-055041-bbbbbb", None), ("20261130-040000-cccccc", time.time() - 100)):
+                job = jobs / name
+                job.mkdir(parents=True)
+                (job / "args.json").write_text(json.dumps({"cwd": str(root), "sandbox": "danger-full-access", "context": context,
+                                                           "scope": [str(root / "engine")]}))
+                (job / "write_locks").write_text("1")
+                (job / "result.json").write_text(json.dumps({"files_changed": listed}))
+                if finished_at:
+                    os.utime(job / "result.json", (finished_at, finished_at))
+            # After B ended: old.json (which B reported) is rewritten and late.json (which B never reported) appears; both
+            # are this job's. B keeps report.json and its delete. The writer that ended before this job began claims nothing.
+            time.sleep(0.1)
+            (root / "engine" / "old.json").write_text("[2]")
+            (root / "engine" / "late.json").write_text("[1]")
+            own = [str(root / "social")]
+            found = codex_runner.concurrent_writer_roots(jobs / "20261130-055052-aaaaaa", own, since)
+            self.assertEqual([job for _, job, _ in found], ["20261130-055041-bbbbbb"])
+            report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=found)
+            self.assertEqual([f["path"] for f in report["files_changed_elsewhere"]], ["engine/gone.json", "engine/report.json"])
+            self.assertEqual([f["path"] for f in report["files_changed"]], ["engine/late.json", "engine/old.json", "social/posts.json"])
 
     @unittest.skipIf(os.name == "nt", "Windows chmod does not expose Unix executable bits")
     def test_snapshot_reports_permission_only_changes(self):
@@ -4651,6 +4700,12 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(blockers=blockers):
                 self.assertFalse(codex_runner.valid_report(self.sample_report(blockers=blockers)))
         self.assertFalse(codex_runner.valid_report(self.sample_report(unrelated=[])))
+        # items_obtained (report.v2) is optional so older reports stay valid; when present it is a count or null.
+        for count in (0, 40, None):
+            self.assertTrue(codex_runner.valid_report(self.sample_report(items_obtained=count)))
+        for count in (-1, "0", 1.5, True):
+            with self.subTest(items_obtained=count):
+                self.assertFalse(codex_runner.valid_report(self.sample_report(items_obtained=count)))
 
     def test_duplicate_blocker_ids_cannot_be_reported_or_saved(self):
         blockers = [self.blocker(), self.blocker("environment", question="")]
