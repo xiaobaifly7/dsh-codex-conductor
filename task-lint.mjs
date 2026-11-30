@@ -94,33 +94,90 @@ function normPath(p) {
 
 const under = (p, r) => p === r || p.startsWith(r === '/' ? r : `${r}/`);
 
-const CREDENTIAL_KEY = /^(?:password|passwd|secret|token|api[_-]?key)$/i;
+// 键名按 _、- 和驼峰拆词，以敏感词结尾的都算：token、access_token、accessToken、session_token、authToken、DB_PASSWORD、
+// AWS_SECRET_ACCESS_KEY、x-api-key、--password。token_count、password_policy、mytoken 这类不以敏感词（单独成词）结尾的不算；
+// 全大写的环境变量名（PGPASSWORD、MYSQL_PWD）最后一段以敏感词结尾也算。中文键名：密码、口令、令牌、密钥、秘钥、凭据、凭证。
+const CREDENTIAL_ENDINGS = [['password'], ['passwd'], ['passphrase'], ['secret'], ['token'], ['apikey'], ['api', 'key'], ['access', 'key'],
+  ['private', 'key'], ['secret', 'key'], ['privatekey'], ['authorization'], ['cookie']];
+const CHINESE_CREDENTIAL = /^(?:密码|口令|令牌|密钥|秘钥|凭据|凭证)$/;
+const keyWords = (key) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[_-]+/).filter(Boolean);
+const endsWith = (words, ends) => ends.some(end => end.length <= words.length && end.every((word, i) => words[words.length - end.length + i] === word));
+function credentialKey(key) {
+  const words = keyWords(key);
+  return CHINESE_CREDENTIAL.test(key) || endsWith(words, CREDENTIAL_ENDINGS) ||
+    // 大小写混写（ToKeN、APIKEY）拆不出词时按整体比。
+    CREDENTIAL_ENDINGS.some(end => end.join('') === key.replace(/[_-]/g, '').toLowerCase()) ||
+    (/^[A-Z0-9_]+$/.test(key) && (/(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|APIKEY)$/.test(key) || /._PWD$/.test(key)));
+}
+// 口令类的值可能带空格（correct horse battery staple）：不带引号时遮到行尾或分隔符为止。
+const passwordKey = (key) => /^(?:密码|口令)$/.test(key) || endsWith(keyWords(key), [['password'], ['passwd'], ['passphrase']]) ||
+  (/^[A-Z0-9_]+$/.test(key) && /(?:PASSWORD|PASSWD|PASSPHRASE)$/.test(key));
+// 请求头式的值带空格（Bearer xxx、NTLM xxx、AWS4-HMAC-SHA256 Credential=…, Signature=…、a=b; c=d）。
+// 键前可以是开头、非键名字符，或转义 JSON 字符串里的 \n、\r、\t（\nAuthorization 不能被认成键名 nAuthorization）；冒号可以是全角。
+const BARE_CREDENTIAL = /((?:(?<![A-Za-z0-9_\\-])|(?<=\\[nrt]))[A-Za-z][A-Za-z0-9_-]*)(\s*[=:：]\s*)/g;
+// 中文键名前面没有词边界（“测试账号 admin，密码：xxx”），冒号后只跳过同一行的空白。
+const CHINESE_KEY = /(密码|口令|令牌|密钥|秘钥|凭据|凭证)([ \t]*[=:：][ \t]*)/g;
+// 命令行参数：--password X、--token=X、--api-key X（值以 - 开头的是下一个参数，不算）。
+const FLAG_CREDENTIAL = /(?<![A-Za-z0-9_-])(--[A-Za-z][A-Za-z0-9_-]*)(=|[ \t]+(?=[^\s-]))/g;
+// 不含引号、反斜杠的可打印 ASCII 串：凭据本身。
+const CREDENTIAL_TOKEN = String.raw`[!#-&(-\[\]-~]+`;
+// 认证方案词加凭据（任意方案：Bearer、NTLM、Negotiate、ApiKey、AWS4-HMAC-SHA256 带逗号分隔的多段参数），或 Cookie 的 name=value：
+// 遮到行尾、引号、反斜杠或非 ASCII 字符为止。
+const HEADER_VALUE = new RegExp(String.raw`^(?:[A-Za-z][A-Za-z0-9_.+-]*[ \t]+${CREDENTIAL_TOKEN}|[A-Za-z0-9_.-]+=)[\t !#-&(-\[\]-~]*`);
+const TOKEN_VALUE = new RegExp(`^${CREDENTIAL_TOKEN}`);
+// 没加引号时只遮像凭据的部分，免得把“Authorization: 头缺失时……”整行遮掉。
+function headerValueEnd(text, start) {
+  const rest = text.slice(start, start + 4096);
+  const hit = HEADER_VALUE.exec(rest) ?? TOKEN_VALUE.exec(rest);
+  return start + (hit?.[0].trimEnd().length ?? 0);
+}
 
 const preserveLineBreaks = (text, placeholder) =>
   placeholder + (text.match(/\r\n|\r|\n/g) ?? []).join('');
 
 // 只扫描当前值的引号和容器边界；畸形值隐藏到文本末尾，不解析整个任务。
-function credentialValueEnd(text, start) {
+// 转义 JSON 里的值（\"A B\"）遮到配对的 \" 为止，带空格也不漏后半段。
+function credentialValueEnd(text, start, spaced = false) {
   const first = text[start];
+  if (first === '\\' && (text[start + 1] === '"' || text[start + 1] === "'")) {
+    const close = text.indexOf(`\\${text[start + 1]}`, start + 2);
+    return close < 0 ? text.length : close + 2;
+  }
   if (first !== '"' && first !== "'" && first !== '[' && first !== '{') {
     let end = start;
-    while (end < text.length && !/[\s,;\]}"'，。；]/u.test(text[end])) {
-      if (text[end] === '\\' && end + 1 < text.length) end++;
+    const stop = spaced ? /[\r\n,;\]}"'，。；]/u : /[\s,;\]}"'，。；]/u;
+    while (end < text.length && !stop.test(text[end])) {
+      // 转义 JSON 字符串里的 \n、\r、\t，以及后面跟着空白或分隔符的 \"（引号收尾）到此为止，不吞掉转义用的 \；
+      // 值中间的 \"（token=a\"b）照旧算进值里，免得漏出后半段。
+      if (text[end] === '\\') {
+        const next = text[end + 1] ?? '';
+        if (/[nrt]/.test(next) || (/["']/.test(next) && /^$|[\s,;\]}"'\\，。；]/u.test(text[end + 2] ?? ''))) break;
+        end++;
+      }
       end++;
     }
+    while (spaced && end > start && /\s/.test(text[end - 1])) end--;
     return end;
   }
   const stack = [];
   let quote = '';
   for (let i = start; i < text.length; i++) {
     const char = text[i];
-    if (quote) {
+    if (quote.length === 2) {
+      // 转义 JSON 里的字符串（\"a\"）：配对的 \" 才收尾。
+      if (char === '\\' && text[i + 1] === quote[1]) {
+        i++;
+        quote = '';
+        if (stack.length === 0) return i + 1;
+      } else if (char === '\\') i++;
+    } else if (quote) {
       if (char === '\\') i++;
       else if (char === quote) {
         quote = '';
         if (stack.length === 0) return i + 1;
       }
-    } else if (char === '"' || char === "'") quote = char;
+    } else if (char === '\\' && (text[i + 1] === '"' || text[i + 1] === "'")) quote = `\\${text[++i]}`;
+    else if (char === '"' || char === "'") quote = char;
     else if (char === '[' || char === '{') stack.push(char === '[' ? ']' : '}');
     else if (char === ']' || char === '}') {
       if (stack.pop() !== char) return text.length;
@@ -130,26 +187,63 @@ function credentialValueEnd(text, start) {
   return text.length;
 }
 
+// pos 是否落在一行里某个双引号字符串的里面（如 JSON 值 "run token=..."）：替换值时不能再加引号，否则 JSON 被破坏。
+function insideString(text, pos) {
+  let inside = false;
+  for (let i = Math.max(text.lastIndexOf('\n', pos - 1), text.lastIndexOf('\r', pos - 1)) + 1; i < pos; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === '"') inside = !inside;
+  }
+  return inside;
+}
+
+// 从 pos 起，当前双引号字符串的收尾引号（跳过转义对；到行尾为止）。
+function stringClose(text, pos) {
+  for (let i = pos; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === '"' || text[i] === '\n' || text[i] === '\r') return i;
+  }
+  return text.length;
+}
+
 function redactCredentialValues(text, pattern) {
   const parts = [];
   let cursor = 0;
   for (let match; (match = pattern.exec(text)) !== null;) {
     let key = match[1];
-    const quotedKey = key[0] === '"' || key[0] === "'";
-    if (key[0] === '"') {
+    const escapedKey = key.startsWith('\\"');
+    const quotedKey = escapedKey || key[0] === '"' || key[0] === "'";
+    if (escapedKey) key = key.slice(2, -2);
+    else if (key[0] === '"') {
       try { key = JSON.parse(key); } catch { pattern.lastIndex = match.index + 1; continue; }
     } else if (quotedKey) key = key.slice(1, -1);
-    if (!CREDENTIAL_KEY.test(key)) { pattern.lastIndex = match.index + 1; continue; }
+    if (!credentialKey(key)) { pattern.lastIndex = match.index + 1; continue; }
     const start = pattern.lastIndex;
-    const end = credentialValueEnd(text, start);
-    if (end === start) continue;
     const first = text[start];
-    const quote = first === "'" ? "'" : first === '"' || first === '[' || first === '{' || quotedKey ? '"' : '';
+    // 请求头写法（冒号）才按带空格的头值遮；Authorization=x now 这类参数写法只遮一个值。
+    const colon = /[:：]/.test(match[2]);
+    const header = colon && !quotedKey &&!'"\'[{\\'.includes(first) && /(?:^|[_-])(?:authorization|cookie)$/i.test(key);
+    let end = header ? headerValueEnd(text, start) : credentialValueEnd(text, start, colon && passwordKey(key));
+    // 值在一个双引号字符串里（JSON 值 "… password: {x"）：遮到这个字符串的收尾引号为止，未配对的括号、引号不能吞掉后面的 JSON。
+    if (insideString(text, start)) end = Math.min(end, stringClose(text, start));
+    if (end <= start) continue;
+    const escaped = first === '\\' ? text.slice(start, start + 2) : '';
+    const quote = escaped || (first === "'" ? "'" : first === '"' || ((first === '[' || first === '{' || quotedKey) && !insideString(text, start)) ? '"' : '');
     parts.push(text.slice(cursor, start), preserveLineBreaks(text.slice(start, end), `${quote}<REDACTED>${quote}`));
     cursor = end;
     pattern.lastIndex = end;
   }
   return parts.join('') + text.slice(cursor);
+}
+
+// 只认已知会带密码的写法，-p 8080 这类端口参数不遮：curl -u/--user 用户:密码 遮密码；mysql 一族的 -p 紧跟密码
+// （-p 后有空格是交互输入，后面是库名）；sshpass -p 密码。
+const R = '<REDACTED>';
+function redactCommandCredentials(text) {
+  return text
+    .replace(/(?<![A-Za-z0-9_-])(-u|--user)(=|[ \t]+)(\\?['"]?)(?!\d+:\d+(?![^\s'"\\]))([^\s:'"\\]+):([^\s'"\\]+)/g, `$1$2$3$4:${R}`)
+    .replace(/\b((?:mysql(?:dump|admin|import|check|show|pump|sh)?|mariadb(?:-dump|-admin)?)(?:\.exe)?[ \t][^\r\n|;&]*?)(?<=[ \t])-p(?=[^\s"'\\-])[^\s"'\\]+/g, `$1-p${R}`)
+    .replace(/\b(sshpass(?:\.exe)?[ \t][^\r\n|;&]*?)(?<=[ \t])-p([ \t]*)(?=[^\s"'\\-])[^\s"'\\]+/g, `$1-p$2${R}`);
 }
 
 // 全量先脱敏，保留换行序列，供调用方按原行号提取片段。
@@ -160,8 +254,13 @@ export function redactLintText(text, literals = []) {
       value = value.replaceAll(literal, (match) => preserveLineBreaks(match, '<REDACTED>'));
     }
   }
-  value = redactCredentialValues(value, /("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')(\s*:\s*)/g);
-  value = redactCredentialValues(value, /(\b(?:password|passwd|secret|token|api[_-]?key))(\s*[=:]\s*)/gi);
+  value = redactCredentialValues(value, /("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')(\s*[:：]\s*)/g);
+  // 转义 JSON 里的键：{"note":"{\"token\":\"X\"}"}。
+  value = redactCredentialValues(value, /(\\"[A-Za-z0-9_-]+\\")(\s*:\s*)/g);
+  value = redactCredentialValues(value, BARE_CREDENTIAL);
+  value = redactCredentialValues(value, CHINESE_KEY);
+  value = redactCredentialValues(value, FLAG_CREDENTIAL);
+  value = redactCommandCredentials(value);
   return value
     .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g,
       (match) => preserveLineBreaks(match, '<REDACTED PRIVATE KEY>'))
@@ -172,6 +271,52 @@ export function redactLintText(text, literals = []) {
 // 事件日志先脱敏再截断；按 Unicode 码点计，最多 240 个字符。
 export function redactLintExcerpt(text, literals = []) {
   return [...redactLintText(text, literals)].slice(0, 240).join('');
+}
+
+// 预检事件的 excerpt 只记规则命中的那段文字（hit.matched），不记整行：整行里的凭据写法补不完（第五、六轮审查每轮都有新漏网）。
+// 命中文字和两侧各最多 20 字的上下文用同一种遮挡：不含中文的 ASCII 串（4 个字符以上，以及截断处切开的半段）一律换成 <REDACTED>，
+// 中文和下面这些规则里固定的触发词保留。命中规则中间有通配段（M1、M2b、M4b），命中文字里也可能夹着凭据（第七轮审查）。
+// 本身就是凭据的命中整段换成 <REDACTED>；没有 matched 的事件（M5 整单重复、M6 参数）同样只留中文、触发词和短 ASCII。
+// 按 Unicode 码点计，最多 240 个字符。
+const CREDENTIAL_SUBRULES = new Set(['M2a-private-key', 'M2a-secret-token', 'M2a-redact-literal']);
+// 各规则正则里固定的 ASCII 触发词（M1_SECURITY_OBJECT、M2_RAW_PAYLOAD、M2_UNFILLED_SLOT、M3_SPLIT_MARKER / M3_ANCHOR_SPEC、
+// M4_CONCRETE_HOW / M4_BOUNDARY_SPEC），以及脱敏占位符。只按整串、不分大小写完全匹配。
+const TRIGGER_WORDS = new Set([
+  'RELRO', 'ASLR', 'DEP', 'NX', 'PIE', 'Canary', 'CFG', 'ETW', 'AMSI',
+  'UNION', 'ALL', 'SELECT', 'FROM', 'WHERE', 'OR', 'AND', 'script', '<script>', '</script>', 'powershell', 'powershell.exe', '-enc', '-encodedcommand',
+  'TODO', 'TBD', 'FIXME', '<TODO>', '<TBD>', 'TODO_ANCHOR',
+  'split-block', '<!--', '-->', '<!--split-block-->', '0-based',
+  'patch', 'offset', 'limit', 'head', 'tail',
+  '<REDACTED>', '<REDACTED PATH>', '<REDACTED PRIVATE KEY>',
+].map((word) => word.toLowerCase()));
+// 占位符只在不和别的 ASCII 连成一串时原样保留：<REDACTED>;w0、<REDACTED>12 这类整串遮掉，不漏后面不足 4 个字符的尾巴。
+// 触发词两端可以带标点（<TODO>，经 NFKC 变成 <TODO>,），去掉两端标点后须与白名单完全相等。
+const EDGE_PUNCTUATION = /^[,.;:!?()'"]+|[,.;:!?()'"]+$/g;
+const maskRuns = (text) => text.replace(/(?<![!-~])<REDACTED(?: PATH| PRIVATE KEY)?>(?![!-~])|[!-~]{4,}/g,
+  (run) => (TRIGGER_WORDS.has(run.replace(EDGE_PUNCTUATION, '').toLowerCase()) ? run : '<REDACTED>'));
+// 全角、兼容字符先按 NFKC 归一，再去掉零宽字符：ａｄｍｉｎ：Ｐａｓｓ１２３、P@ss<U+200B>w0rd 不能绕开遮挡。
+const ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/g;
+// 全角标点（，：；（））也归一成半角，并进相邻的 ASCII 串一起判断（P@ss，w0 整串遮掉）；不换行空格、全角空格变成普通空格，
+// 中文字符本身不受影响。
+const fold = (text) => text.normalize('NFKC').replace(ZERO_WIDTH, '');
+export function predispatchExcerpt(hit, source, literals = []) {
+  const text = fold(String(typeof source === 'string' ? source : hit?.excerpt ?? '')).replace(/\r\n?/g, '\n');
+  const line = Number.isInteger(hit?.line) ? text.split('\n')[hit.line - 1] ?? '' : text;
+  // 遮挡放在拼好之后整体做：上下文和命中文字相接处的 ASCII 也连成一串判断。
+  const finish = (value) => [...maskRuns(value)].slice(0, 240).join('');
+  const matched = fold(typeof hit?.matched === 'string' ? hit.matched : '');
+  if (!matched) return finish(redactLintText(line, literals));
+  // clipExcerpt 截断的命中（结尾 …）：切开的半段也遮。
+  const shown = CREDENTIAL_SUBRULES.has(hit.subrule) ? '<REDACTED>'
+    : redactLintText(matched.replace(/\r?\n/g, ' ').replace(/[!-~]+…$/, '<REDACTED>…'), literals);
+  const at = line.indexOf(matched);
+  if (at < 0) return finish(shown);
+  // 截断处切开的 ASCII 串不足 4 个字符也遮：凭据的头尾几位不落盘。
+  const head = [...line.slice(0, at)], tail = [...line.slice(at + matched.length)];
+  let before = head.slice(-20).join(''), after = tail.slice(0, 20).join('');
+  if (head.length > 20) before = before.replace(/^[!-~]+/, '<REDACTED>');
+  if (tail.length > 20) after = after.replace(/[!-~]+$/, '<REDACTED>');
+  return finish(redactLintText(before, literals) + shown + redactLintText(after, literals));
 }
 
 function clipExcerpt(text, maxChars = 120) {

@@ -23,6 +23,7 @@ test('模块导出契约：导出名与设计文档 3.1 节完全一致', () => 
       'lintGeminiWrite',
       'lintTaskBrief',
       'normalizedTaskIdentity',
+      'predispatchExcerpt',
       'redactLintExcerpt',
       'redactLintText',
     ],
@@ -500,8 +501,37 @@ test('事件片段脱敏 JSON Unicode 转义键和值', () => {
 });
 
 test('事件片段保留普通 JSON 字段及其转义内容', () => {
-  const raw = String.raw`{"label":"example-value","token_count":"42","mytoken":"keep","password_hint":"keep","note":"quote: \"token\":\"keep\"; slash: \\"}`;
+  const raw = String.raw`{"label":"example-value","token_count":"42","mytoken":"keep","password_hint":"keep","cookie_policy":"keep","authorization_mode":"keep","note":"quote: \"label\":\"keep\"; slash: \\"}`;
   assert.equal(taskLintMod.redactLintExcerpt(raw), raw);
+});
+
+// 0.9.216 审查遗留：这些凭据键名（含驼峰、连字符写法）、转义 JSON 里的凭据、带空格的值都漏脱敏。
+for (const key of ['access_token', 'accessToken', 'access-token', 'client_secret', 'clientSecret', 'refresh_token', 'refreshToken',
+  'private_key', 'privateKey', 'Authorization', 'cookie', 'Cookie', 'x-api-key', 'X-Api-Key', 'xApiKey']) {
+  test(`事件片段脱敏凭据键 ${key}`, () => {
+    const json = taskLintMod.redactLintText(`{"${key}":"example-secret-value","label":"keep"}`);
+    assert.deepEqual(JSON.parse(json), { [key]: '<REDACTED>', label: 'keep' });
+    assert.equal(taskLintMod.redactLintText(`run ${key}=example-secret-value now`), `run ${key}=<REDACTED> now`);
+  });
+}
+
+test('事件片段脱敏请求头里带空格的 Authorization 和 Cookie', () => {
+  const raw = 'curl -H "Authorization: Bearer abc.def-123" -H "Cookie: sid=example-1; theme=dark" -H "X-Api-Key: example-2" url\nAuthorization: Basic dXNlcjpwYXNz\nnext';
+  const result = taskLintMod.redactLintText(raw);
+  assert.equal(result, 'curl -H "Authorization: <REDACTED>" -H "Cookie: <REDACTED>" -H "X-Api-Key: <REDACTED>" url\nAuthorization: <REDACTED>\nnext');
+});
+
+test('事件片段脱敏转义 JSON 里的凭据和带空格的转义值，替换后原有 JSON 仍可解析', () => {
+  for (const [raw, expected] of [
+    [String.raw`{"note":"{\"token\":\"example-x\"}"}`, { note: '{"token":"<REDACTED>"}' }],
+    [String.raw`{"note":"run token=\"example-a example-b\" now"}`, { note: 'run token="<REDACTED>" now' }],
+    ['{"note":"run token=[1,2]","label":"<TODO>"}', { note: 'run token=<REDACTED>', label: '<TODO>' }],
+    ['{"note":"run token={\\"a\\":1}","label":"<TODO>"}', { note: 'run token=<REDACTED>', label: '<TODO>' }],
+  ]) {
+    const result = taskLintMod.redactLintText(raw);
+    assert.deepEqual(JSON.parse(result), expected, raw);
+    assert.doesNotMatch(result, /example-|1,2/);
+  }
 });
 
 test('事件片段脱敏嵌套 JSON 的多个凭据并保留普通字段', () => {
@@ -619,4 +649,102 @@ test('内联凭据的转义引号不泄漏尾部且保留 JSON 结构', () => {
   const output = taskLintMod.redactLintText(source);
   assert.equal(output, '{"note":"run token=<REDACTED>","count":3}');
   assert.equal(JSON.parse(output).count, 3);
+});
+
+// PR #145 第四轮审查：请求头式值遮到引号前时吞掉转义用的 \；带前缀的复合键名、转义 JSON 里换行后的键、全角冒号漏脱敏；
+// 不带引号的 Authorization / Cookie 把整行说明文字遮掉。
+test('事件片段脱敏：请求头值不吞转义反斜杠、复合键名、转义换行后的键、全角冒号，且不遮说明文字', () => {
+  for (const raw of [String.raw`{"cmd":"curl -H \"Authorization: Bearer example-a example-b\" x","n":1}`,
+    String.raw`{"cmd":"curl -H \"Cookie: sid=example-a; csrf=example-b\" -H \"X\" u","n":1}`,
+    String.raw`{"cmd":"curl -H \"x-api-key: example-a\" u","n":1}`]) {
+    const result = taskLintMod.redactLintText(raw);
+    assert.equal(JSON.parse(result).n, 1, raw);
+    assert.doesNotMatch(result, /example-/, raw);
+  }
+  for (const [raw, expected] of [
+    ['DB_PASSWORD=example-1', 'DB_PASSWORD=<REDACTED>'],
+    ['export AWS_SECRET_ACCESS_KEY=example-2', 'export AWS_SECRET_ACCESS_KEY=<REDACTED>'],
+    ['session_token=example-3 authToken: example-4', 'session_token=<REDACTED> authToken: <REDACTED>'],
+    ['token：example-5', 'token：<REDACTED>'],
+    ['token_count=3 password_policy: strict mytoken=keep', 'token_count=3 password_policy: strict mytoken=keep'],
+    ['检查接口 Authorization: 头缺失时是否返回 401', '检查接口 Authorization: 头缺失时是否返回 401'],
+    ['Authorization: Bearer example-6，然后把结果写到 fix/a.md', 'Authorization: <REDACTED>，然后把结果写到 fix/a.md'],
+    ['检查 Cookie: 设置是否正确', '检查 Cookie: 设置是否正确'],
+  ]) assert.equal(taskLintMod.redactLintText(raw), expected, raw);
+  const escaped = String.raw`{"text":"line1\ntoken: example-7\nline3"}`;
+  const result = taskLintMod.redactLintText(escaped);
+  assert.deepEqual(JSON.parse(result), { text: 'line1\ntoken: <REDACTED>\nline3' });
+});
+
+// PR #145 第五轮审查：不带引号的 Authorization 只认四种方案词，NTLM、Negotiate、ApiKey、AWS4 的后半段明文写进事件日志；
+// 转义 JSON 里 \nAuthorization 被认成键名 nAuthorization；中文键名、命令行凭据完全没遮；password 带空格的值只遮第一段。
+test('事件片段脱敏：任意认证方案、转义换行后的请求头、中文键名、命令行凭据、带空格的口令', () => {
+  for (const [raw, expected] of [
+    ['Authorization: NTLM TlRMTVNTUAABAAAAB4IIog==', 'Authorization: <REDACTED>'],
+    ['Authorization: Negotiate YIIGhgYGKwYBBQUCoIIGejCCBnag', 'Authorization: <REDACTED>'],
+    ['Authorization: ApiKey s3cr3tVALUE', 'Authorization: <REDACTED>'],
+    ['Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830, SignedHeaders=host, Signature=5d672d79c15b1316\nnext',
+      'Authorization: <REDACTED>\nnext'],
+    ['Cookie: sid=abc ; other=xyz', 'Cookie: <REDACTED>'],
+    ['检查接口 Authorization: 头缺失时是否返回 401', '检查接口 Authorization: 头缺失时是否返回 401'],
+    ['测试账号 admin，密码：S3cret!，登录后检查', '测试账号 admin，密码：<REDACTED>，登录后检查'],
+    ['密码:abc123', '密码:<REDACTED>'],
+    ['口令：correct horse battery；然后', '口令：<REDACTED>；然后'],
+    ['令牌：tk-1\n密钥=K1\n秘钥：sk-2\n凭据: u/p\n凭证：AKID', '令牌：<REDACTED>\n密钥=<REDACTED>\n秘钥：<REDACTED>\n凭据: <REDACTED>\n凭证：<REDACTED>'],
+    ['curl -u admin:S3cret -X GET', 'curl -u admin:<REDACTED> -X GET'],
+    ["curl --user bob:pa55 -s; curl --user=amy:pw2 -s; curl -u 'cy:pw3' -s", "curl --user bob:<REDACTED> -s; curl --user=amy:<REDACTED> -s; curl -u 'cy:<REDACTED>' -s"],
+    ['mysql -h db -P 3306 -uroot -pS3cret app', 'mysql -h db -P 3306 -uroot -p<REDACTED> app'],
+    ['mysqldump --password=S3cret db', 'mysqldump --password=<REDACTED> db'],
+    ['sshpass -p S3cret ssh u@h', 'sshpass -p <REDACTED> ssh u@h'],
+    ['PGPASSWORD=xxx psql -h h', 'PGPASSWORD=<REDACTED> psql -h h'],
+    ['tool --password S3cret --token=T1 --api-key K2 --host x', 'tool --password <REDACTED> --token=<REDACTED> --api-key <REDACTED> --host x'],
+    // 端口、交互输入、uid:gid 不遮。
+    ['ssh -p 2222 root@h; nc -p 8080 x; mysql -u root -p app; docker run -u 1000:1000 img; git push -u origin main',
+      'ssh -p 2222 root@h; nc -p 8080 x; mysql -u root -p app; docker run -u 1000:1000 img; git push -u origin main'],
+    ['password: correct horse battery staple', 'password: <REDACTED>'],
+    ['passphrase: a b c, next', 'passphrase: <REDACTED>, next'],
+  ]) assert.equal(taskLintMod.redactLintText(raw), expected, raw);
+  const escaped = String.raw`{"t":"line1\nAuthorization: Bearer abc.def\nCookie: a=1; c=secret2\n账号 admin\n密码：p w\nline3"}`;
+  assert.deepEqual(JSON.parse(taskLintMod.redactLintText(escaped)),
+    { t: 'line1\nAuthorization: <REDACTED>\nCookie: <REDACTED>\n账号 admin\n密码：<REDACTED>\nline3' });
+});
+
+// 第五轮审查 s5：随机拼出的任务书序列化成 JSON 后脱敏，结果必须仍能解析（值不能吞掉所在字符串的收尾引号）。
+test('事件片段脱敏后随机 JSON 仍能解析', () => {
+  const bs = String.fromCharCode(92);
+  const parts = ['token', 'Authorization', 'Cookie', 'password', 'passphrase', 'api_key', 'PGPASSWORD', '密码', '口令', '令牌', '--password',
+    ' -u ', '--user=', 'a:b', 'mysql ', ' -p', 'sshpass ', ': ', '=', '：', ' ', 'Bearer ', 'NTLM ', 'Credential=x/y, ', 'a=b; ', 'abc', 'x y',
+    '"', "'", bs, '\n', '\t', '{', '}', '[', ']', ',', ';', '，', '；', `${bs}"`, 'é', '中文'];
+  let seed = 11;
+  const rnd = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  for (let i = 0; i < 30000; i++) {
+    let s = '';
+    for (let j = 1 + rnd(12); j > 0; j--) s += parts[rnd(parts.length)];
+    const json = JSON.stringify(rnd(2) ? { [s.slice(0, 5)]: s, b: 'keep' } : { a: [s, { token: s, 密码: s }] });
+    const out = taskLintMod.redactLintText(json);
+    assert.doesNotThrow(() => JSON.parse(out), `${json} => ${out}`);
+  }
+});
+
+// PR #145 最终复核：占位符单独匹配时，紧跟的不足 4 个字符的 ASCII 漏遮（<REDACTED>;w0、脱敏词 corp 遇到 corp12 记成 <REDACTED>12）；
+// 全角字符、零宽字符能绕开 ASCII 串遮挡。
+test('预检事件摘录：占位符和相邻 ASCII 连成一串整串遮掉，全角与零宽字符先归一', () => {
+  const excerpt = (line, literals = []) => taskLintMod.predispatchExcerpt({ rule: 'M1', subrule: 'M1-P1', line: 1, matched: '为了用' }, line, literals);
+  for (const [line, literals, leaked] of [
+    ['为了用 密码：P@ss;w0 去绕过', [], ['w0', 'P@ss']],
+    ['为了用 密码：P@ss，w0 去绕过', [], ['w0', 'P@ss']],
+    ['为了用 corp12 去绕过', ['corp'], ['12', 'corp']],
+    ['为了用 ａｄｍｉｎ：Ｐａｓｓ１２３ 去绕过', [], ['ａｄｍｉｎ', 'Ｐａｓｓ', 'admin', 'Pass', '123']],
+    ['为了用 admin:P@ss\u200Bw0rd 去绕过', [], ['admin', 'P@ss', 'w0rd']],
+    ['为了用 Pa\u200Css\u200Dw0\u2060rd\uFEFFX 去绕过', [], ['Pa', 'ss', 'w0', 'rdX']],
+  ]) {
+    const out = excerpt(line, literals);
+    assert.equal(out, line.includes('密码') ? '为了用 密码<REDACTED> 去绕过' : '为了用 <REDACTED> 去绕过', `${line} => ${out}`);
+    for (const piece of leaked) assert.ok(!out.includes(piece), `${line} => ${out}`);
+  }
+  // 中文上下文照常可读：不换行空格、全角空格变成普通空格，触发词带着归一后的标点也保留。
+  const hit = (matched) => ({ rule: 'M3', subrule: 'M3a-dangling-ref', line: 1, matched });
+  assert.equal(taskLintMod.predispatchExcerpt(hit('按刚才说的'), '按刚才说的，用\u00A0工具\u3000处理'), '按刚才说的,用 工具 处理');
+  assert.equal(taskLintMod.predispatchExcerpt({ rule: 'M2', subrule: 'M2c-unfilled-slot', line: 1, matched: '<TODO>' }, '填写 <TODO>，然后'),
+    '填写 <TODO>,然后');
 });

@@ -10,8 +10,9 @@ import re
 import subprocess
 import sys
 import threading
-import urllib.error
-import urllib.request
+import http.client
+import time
+import urllib.parse
 import uuid
 
 
@@ -230,6 +231,9 @@ LEASE_NOTE = "dsh-agy-link lease:"  # prefix of the runner's own lines in stderr
 LEASE_TTL_MS = 60_000
 LEASE_WAIT_MS = 600_000
 LINK_TIMEOUT = 5
+# dsh-agy-link listens on loopback and accepts at once. Without a connect limit a dropped SYN (the DSH host restarting)
+# waited for the OS limit, ~130s on Linux, and was reported as the 605s answer timeout (11-30 899e42, 30e5b8).
+LINK_CONNECT_TIMEOUT = 10
 
 
 class LeaseUnavailable(Exception):
@@ -237,11 +241,13 @@ class LeaseUnavailable(Exception):
 
 
 class LeaseError(Exception):
-    """The lease API answered without an account. kind is the attempt's quota kind (transient or provider_permanent)."""
+    """The lease API answered without an account. kind is the attempt's quota kind (transient or provider_permanent).
+    unreached: dsh-agy-link never accepted the connection in time, as opposed to a refusal, a slot_timeout or no answer."""
 
-    def __init__(self, message, kind="provider_permanent"):
+    def __init__(self, message, kind="provider_permanent", unreached=False):
         super().__init__(message)
         self.kind = kind
+        self.unreached = unreached
 
 
 def _link_post(pool_dir, route, body, timeout):
@@ -255,20 +261,31 @@ def _link_post(pool_dir, route, body, timeout):
     token = endpoint.get("token")
     if isinstance(token, str) and token:  # an older dsh-agy-link writes no token and checks none
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(f"{url}/lease/{route}", data=json.dumps(body).encode("utf-8"),
-                                     headers=headers, method="POST")
-    # Loopback: the HTTP(S)_PROXY meant for agy must not catch it.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # http.client, not urllib: it never reads the HTTP(S)_PROXY meant for agy, and connecting has its own limit.
+    parts = urllib.parse.urlsplit(url)
+    connection = (http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection)(
+        parts.hostname, parts.port, timeout=min(timeout, LINK_CONNECT_TIMEOUT))
+    started = time.monotonic()
+    connected = False
     try:
-        with opener.open(request, timeout=timeout) as response:
-            status, raw = response.status, response.read()
-    except urllib.error.HTTPError as error:
-        status, raw = error.code, error.read()
-    except (urllib.error.URLError, OSError) as error:
-        reason = getattr(error, "reason", error)
-        if isinstance(reason, TimeoutError):
-            raise LeaseError(f"dsh-agy-link /lease/{route} did not answer within {timeout:g}s", "transient") from None
-        raise LeaseUnavailable(f"dsh-agy-link at {url} is not reachable ({reason})") from None
+        connection.connect()
+        connected = True
+        connection.sock.settimeout(timeout)
+        connection.request("POST", f"{parts.path.rstrip('/')}/lease/{route}", body=json.dumps(body).encode("utf-8"),
+                           headers=headers)
+        response = connection.getresponse()
+        status, raw = response.status, response.read()
+    except (OSError, http.client.HTTPException) as error:
+        elapsed = time.monotonic() - started
+        if isinstance(error, TimeoutError):
+            raise LeaseError(f"dsh-agy-link /lease/{route} did not answer after {elapsed:.0f}s (limit {timeout:g}s)"
+                             if connected else f"dsh-agy-link at {url} did not accept a connection within {elapsed:.0f}s",
+                             # Only a connection never made is retried: once connected, dsh-agy-link may be holding the
+                             # lease in its slot queue, and retrying that would stack up to retries x 600s of waiting.
+                             "transient", unreached=not connected) from None
+        raise LeaseUnavailable(f"dsh-agy-link at {url} is not reachable ({error})") from None
+    finally:
+        connection.close()
     try:
         reply = json.loads(raw)
     except ValueError:
@@ -809,7 +826,8 @@ class EventAdapter:
                 {"path": path, "kind": "modified"},
             ]}}
         else:
-            yield {"type": "agy.progress", "event": "step_update"}
+            # The tool name lets the runner tell that agy did something (infra_failure counts tool starts).
+            yield {"type": "agy.progress", "event": "step_update", **({"tool": name} if isinstance(name, str) and name else {})}
 
 
 if __name__ == "__main__":

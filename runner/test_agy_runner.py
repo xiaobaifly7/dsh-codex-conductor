@@ -211,6 +211,31 @@ class LeaseTests(unittest.TestCase):
                 self.assertIn(f"{reply[1]['code']}: {reply[1]['error']}", str(caught.exception))
         self.assertEqual(link.leases, {})
 
+    def test_a_lease_connect_that_hangs_fails_fast_as_transient_and_names_the_real_wait(self):
+        # 11-30: a dropped connect waited ~130s (the OS limit) and was reported as "did not answer within 605s".
+        link = self.link()
+        timeouts = []
+
+        class Dropped(agy_runner.http.client.HTTPConnection):
+            def connect(self):
+                timeouts.append(self.timeout)
+                raise TimeoutError("timed out")
+
+        with mock.patch.object(agy_runner.http.client, "HTTPConnection", Dropped),                 self.assertRaises(agy_runner.LeaseError) as caught:
+            self.lease().acquire(None, None, None)
+        self.assertEqual(timeouts, [agy_runner.LINK_CONNECT_TIMEOUT])
+        self.assertEqual((caught.exception.kind, caught.exception.unreached), ("transient", True))
+        self.assertRegex(str(caught.exception), r"did not accept a connection within \d+s")
+        self.assertNotIn("605", str(caught.exception))
+        # An answer that takes too long still names the time actually waited, not only the limit.
+        link.replies["acquire"] = []
+        with mock.patch.object(agy_runner, "LINK_TIMEOUT", 0.2), mock.patch.object(link, "answer",
+                side_effect=lambda *a: (time.sleep(0.6), (200, {"ok": True}))[1]),                 self.assertRaises(agy_runner.LeaseError) as caught:
+            self.lease().acquire(None, None, None, wait_ms=0)
+        # Connected but no answer: dsh-agy-link may hold it in the slot queue, so a writer does not retry it.
+        self.assertEqual((caught.exception.kind, caught.exception.unreached), ("transient", False))
+        self.assertRegex(str(caught.exception), r"did not answer after 0s \(limit 0\.2s\)")
+
     def test_lease_calls_send_the_endpoint_token_as_a_bearer_token_and_a_401_fails_the_run(self):
         token = "ab" * 32
         link = self.link(choice="acc_b", ttl_ms=30, token=token)
@@ -467,6 +492,12 @@ class AdapterTests(unittest.TestCase):
             "event": "result", "result": {"status": "SUCCESS", "response": "   "},
         }))
         self.assertEqual(missing[0]["type"], "turn.failed")
+
+    def test_tool_steps_other_than_commands_name_the_tool(self):
+        # The runner counts tool starts to tell an infra failure from a run that did something.
+        events = list(agy_runner.EventAdapter().events({"event": "step_update", "step_update": {
+            "step_type": "tool", "tool_name": "view_file", "step_index": 3, "state": "ACTIVE"}}))
+        self.assertEqual(events, [{"type": "agy.progress", "event": "step_update", "tool": "view_file"}])
 
     def test_structured_permission_denial_is_terminal(self):
         adapter = agy_runner.EventAdapter()

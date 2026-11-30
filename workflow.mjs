@@ -132,7 +132,8 @@ export function withoutVerificationProduct(value) {
   const report = reportOf(value);
   const noChanges = !report?.files_changed?.length && !value.files_changed?.length &&
     !value.files_changed_total && !value.write_paths?.length && !value.diff_files && !value.output;
-  if (value.error_kind === 'model_refused') return noChanges;
+  // 拒答和基础设施失败（infra_failure：执行端没跑命令就失败）的轮次没有可核验的产出。
+  if (value.error_kind === 'model_refused' || (value.status === 'failed' && value.infra_failure === true)) return noChanges;
   return validReport(report) && report.criteria.some(item => item.status === 'blocked') &&
     report.criteria.every(item => item.status !== 'met') && noChanges &&
     (value.context?.write === false || Array.isArray(value.files_changed));

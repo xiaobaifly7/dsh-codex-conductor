@@ -291,7 +291,8 @@ test('turning off convergence, historical gaps and verification reuse preserves 
   };
   const actual = await trace(apply, { convergenceGuard: false, historicalGapReview: false, verificationReuse: false });
   const writerQuery = ([argv]) => argv[0] === 'list' && !argv.includes('--owner') && argv.includes('--status');
-  assert.equal(actual.filter(writerQuery).length, 1);
+  // 核验前查写单一次，可写续接派出前查运行中的核验一次。
+  assert.equal(actual.filter(writerQuery).length, 2);
   const baselineTrace = actual.filter(call => !writerQuery(call));
   const baselineEntry = process.env.CONDUCTOR_BASELINE_ENTRY;
   if (baselineEntry) {
@@ -299,7 +300,7 @@ test('turning off convergence, historical gaps and verification reuse preserves 
     assert.deepEqual(baselineTrace, await trace(baseline.apply, {}));
   }
   assert.deepEqual(baselineTrace.map(([argv]) => argv[0]), [
-    'repeat-guard', 'start', 'status', 'list', 'list', 'repeat-guard', 'list', 'start',
+    'repeat-guard', 'start', 'status', 'list', 'list', 'repeat-guard', 'start',
     'status', 'review', 'status', 'list', 'repeat-guard', 'start',
   ]);
   assert.ok(actual.every(([argv]) => !argv.includes('--task-key') && !argv.includes('--verification-of')));

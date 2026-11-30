@@ -61,8 +61,9 @@ function harness({ source = sourceJob(), config = {}, running = false, jobs, ver
       });
       return { job_id: 'VERIFY-1', status: 'running' };
     }
-    if (argv[0] === 'list' && listed) return listed(argv);
-    if (argv[0] === 'list') return { jobs: payload ? [final()] : [], total: payload ? 1 : 0 };
+    const listing = () => ({ jobs: payload ? [final()] : [], total: payload ? 1 : 0 });
+    if (argv[0] === 'list' && listed) return listed(argv, listing);
+    if (argv[0] === 'list') return listing();
     if (argv[0] === 'review') return { verification_status: JSON.parse(options.stdin).status };
     if (argv[0] === 'products') return { status: 'completed', owner: argv[2], paths: [] };
     throw new Error(`Unexpected runner call: ${argv.join(' ')}`);
@@ -511,6 +512,26 @@ test('must_verify is checked before sampling and needs a matching independent re
   delete source.context.must_verify;
   const legacy = harness({ source });
   assert.equal((await legacy.tools.codex_review.execute({ job_id: source.job_id, status: 'verified', criteria }, exec)).verification_status, 'verified');
+});
+
+// codex_review 中位 3.2 秒，主要耗在串行起 wsl.exe：抽查行与复核依据互不依赖，并行查。
+test('a verified closeout looks up the sample verdict and the criterion support in parallel', async () => {
+  const source = { ...sourceJob(), started_at: 10, finished_at: 20 };
+  source.context.must_verify = [1];
+  let inflight = 0;
+  let most = 0;
+  const h = harness({ source, config: { closeoutEvidence: 'off' }, verificationResult: { execution_status: 'completed', started_at: 21, finished_at: 23 },
+    listed: async (_argv, listing) => {
+      most = Math.max(most, ++inflight);
+      await new Promise(resolve => setImmediate(resolve));
+      inflight--;
+      return listing();
+    } });
+  await h.verify({ samples: 1 });
+  most = 0;
+  const criteria = acceptance.map((_, i) => ({ index: i + 1, status: 'met', evidence: 'Reviewed the original report.' }));
+  assert.equal((await h.tools.codex_review.execute({ job_id: source.job_id, status: 'verified', criteria }, exec)).verification_status, 'verified');
+  assert.equal(most, 2);
 });
 
 test('a verified closeout must answer a verification whose sample verdict is not_met', async () => {

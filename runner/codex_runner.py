@@ -983,9 +983,12 @@ ACCOUNT_SWITCH_NOTE = ("上一个 agy 账号在任务中途额度用完，本轮
                        "工作区里可能留有上一轮的部分改动：先检查当前状态，再完成原任务，不要重复已经完成的工作。\n\n")
 
 
+TOOL_ITEMS = ("command_execution", "mcp_tool_call", "web_search", "collab_tool_call", "file_change")
+
+
 def attempt_state(thread_id):
     return {"thread_id": thread_id, "completed": False, "failed": False, "error": None, "usage": None,
-            "last_text": None, "commands": 0, "forced_exit": False, "end_reason": None,
+            "last_text": None, "commands": 0, "tools_seen": 0, "forced_exit": False, "end_reason": None,
             "file_changes": [], "prompt_delivered": False, "resumed": thread_id is not None}
 
 
@@ -1037,7 +1040,7 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
                                     getattr(args, "agy_primary_home", None))
     except agy_runner.LeaseError as error:
         return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
-                "gemini_quota_kind": error.kind, "lease_error": True}
+                "gemini_quota_kind": error.kind, "lease_error": True, "lease_unreached": error.unreached}
     # The account that ran is the one a continuation must return to, the primary's home included.
     args.agy_home = home
     account = lease.account.get("id") if isinstance(lease.account, dict) else None
@@ -1255,6 +1258,11 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                 if kind in ("item.started", "item.completed") and item.get("type") in (
                         "command_execution", "file_change", "agent_message"):
                     state["prompt_delivered"] = True
+                # Any tool the executor started (a command, an MCP call, a web search, an agy tool) means it did
+                # something, even if the stream broke before the tool completed.
+                if (kind in ("item.started", "item.completed") and item.get("type") in TOOL_ITEMS) or \
+                        (kind == "agy.progress" and ev.get("tool")):
+                    state["tools_seen"] += 1
                 if item.get("type") == "command_execution":
                     if kind == "item.started":
                         if item.get("status") == "in_progress":
@@ -1421,6 +1429,13 @@ def clear_attempt_record(run_dir):
         (run_dir / name).unlink(missing_ok=True)
     if IS_WIN:
         (run_dir / "codex.job").unlink(missing_ok=True)
+
+
+def infra_failure(kind, state):
+    """The service around the model failed, not the task: router or upstream down, quota or sign-in, an agy lease."""
+    error = state.get("error") or ""
+    return bool(state.get("lease_error")) or kind in ("router_down", "upstream_rejected", "transient", "reconnect_timeout") or (
+        kind in ("permanent", "provider_permanent") and bool(PROVIDER_PERMANENT.search(error) or "quota" in error.lower()))
 
 
 def classify(state, run_dir):
@@ -2876,6 +2891,7 @@ def execute(args, prompt, run_dir):
     slot = None
     before = scope = snapshot_at = None
     event_changes = []
+    commands_seen = 0
     writes = writer(args.sandbox, getattr(args, "context", None))
     roots = {}
 
@@ -3015,6 +3031,7 @@ def execute(args, prompt, run_dir):
                     followup_thread = thread_id
                 thread_id = state["thread_id"]
                 event_changes += state["file_changes"]
+                commands_seen += max(state.get("tools_seen") or 0, state.get("commands") or 0)
                 if state.get("repeat_block") and not report_only and followup_thread:
                     block = state["repeat_block"]
                     failures = block["prior_failures"]
@@ -3069,22 +3086,27 @@ def execute(args, prompt, run_dir):
                 thread_id = None
                 args.agy_home = None
                 continue
-            # Codex read-only runs are ephemeral. Gemini resumes any conversation it started.
+            # Codex read-only runs are ephemeral. Gemini resumes any conversation it started. A lease request
+            # dsh-agy-link never answered ran nothing at all, so a writer retries it too: two host verifications failed on
+            # a dropped lease connect after ~130s with retries left (11-30 899e42, 30e5b8). A slot_timeout already
+            # waited the full 600s in the queue and is not retried.
             can_retry = (not report_only and retryable and attempt - switches <= args.retries and
-                         (args.sandbox == "read-only" or thread_id or kind == "router_down"))
+                         (args.sandbox == "read-only" or thread_id or kind == "router_down" or
+                          (state.get("lease_unreached") and not commands_seen and not event_changes)))
             if not can_retry:
-                error = state.get("error") or ""
-                if baseline is not None and (
-                        kind in ("router_down", "upstream_rejected", "transient", "reconnect_timeout") or
-                        (kind == "permanent" and (PROVIDER_PERMANENT.search(error) or "quota" in error.lower()))):
+                infra = infra_failure(kind, state)
+                if baseline is not None and infra:
                     base["fallback_safe"] = True
                 runner_event(run_dir, attempt, "finalizing", kind)
                 # A refusal carries what was said and the split that replaces re-dispatching the same wording.
                 refusal = state.get("refusal")
+                changed = changes()
                 return finish({**base, "status": "failed", "error_kind": kind, "error": state.get("error"), "retryable": retryable,
                         "attempts": attempt, id_field: resumable(thread_id), "duration_s": round(time.time() - started, 1),
                         **({"refusal": {**refusal, "suggested_split": REFUSAL_SPLIT}} if refusal else {}),
-                        **changes(), **diff(), "repeat_guard": repeat_guard.summary()})
+                        # The plugin does not count such a round as rework nor ask for its verification.
+                        **({"infra_failure": True} if infra and not commands_seen and not changed.get("files_changed_total") else {}),
+                        **changed, **diff(), "repeat_guard": repeat_guard.summary()})
             delay = min(60, args.backoff * 3 ** (attempt - 1)) * random.uniform(0.8, 1.2)
             runner_event(run_dir, attempt, "retry_wait", kind, time.time() + delay)
             time.sleep(delay)
@@ -4212,6 +4234,17 @@ def matching_jobs(args, *, page_dates=None):
     return jobs
 
 
+def product_listing(changes):
+    paths = [c["path"] if isinstance(c, dict) else c for c in changes]
+    paths = [p.replace("\\", "/") for p in paths if isinstance(p, str) and p]
+    if not paths:
+        return {}
+    listing = {"product_paths": paths[:50]}
+    if len(paths) > 50:
+        listing["product_dirs"] = list(dict.fromkeys(p.rsplit("/", 1)[0] for p in paths if "/" in p))[:50]
+    return listing
+
+
 def list_jobs(args):
     requested = slice(args.offset, args.offset + args.limit)
     filters = ("cwd", "owner", "status", "job_id", "thread_id", "parent_job", "needs_attention",
@@ -4244,12 +4277,18 @@ def list_jobs(args):
                          **({"write": j["context"]["write"]} if "write" in j["context"] else {}),
                          "task": j["context"]["task"].strip().splitlines()[0][:160],
                          **({"dispatcher": j["context"]["dispatcher"]} if "dispatcher" in j["context"] else {}),
-                         **{key: j["context"][key] for key in ("verification_of", "fallback_of") if key in j["context"]}}
+                         **{key: j["context"][key] for key in ("verification_of", "fallback_of") if key in j["context"]},
+                         # Pipelined tasks: the unverified tasks this one was dispatched on top of (plugin close-out guard).
+                         **{key: (j["context"].get("routing") or {})[key] for key in ("speculative_on", "concurrent_with")
+                            if (j["context"].get("routing") or {}).get(key)}}
              if j.get("context") else None,
+             # Changed files, so the plugin can tell which unverified jobs a new task builds on: the first 50, and past
+             # that the folders of all of them, so a brief naming a folder still matches.
+             **product_listing(j.get("files_changed") or []),
              **({"final_message_repaired": j["final_message_repaired"]} if j.get("final_message_repaired") else {}),
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
-             **{k: j[k] for k in ("conversation_id", "fallback_safe", "diff_status", "diff_files", "rolled_back_at",
-                                  "verification_version", "verification_scope") if k in j},
+             **{k: j[k] for k in ("conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",
+                                  "verification_version", "verification_scope", "files_changed_total") if k in j},
              **({"verification_error": j["verification_error"]} if "verification_error" in j else {})} for j in page]
     next_offset = args.offset + len(page)
     if predispatch is not None:

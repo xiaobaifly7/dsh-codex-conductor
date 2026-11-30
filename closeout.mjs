@@ -377,6 +377,10 @@ export function reviewRejection(jobId, source, { fixed, problems, review }) {
     '\n结论和证据由你核验后填写，插件不会代填。';
 }
 
+// runner 标的 infra_failure：路由、上游、额度或登录、agy 租号失败，且没跑命令、没改文件。执行端没干活，不算一轮返工，
+// 也不用核验；返工仍落在上一轮。11-30 一轮 53 秒就因 usage limit 失败，被当成待返工轮次要求核验，核验跑了 246 秒。
+export const infraFailed = (job) => (job?.execution_status ?? job?.status) === 'failed' && job.infra_failure === true;
+
 // 后续重开线程靠 parent_job_id 关联，原线程里的 resume 靠 thread_id 关联。
 function pendingRework(job, rounds) {
   const ids = new Set([job.job_id]);
@@ -388,7 +392,7 @@ function pendingRework(job, rounds) {
     if (other.execution_status === 'completed' && ['verified', 'accepted_deviations'].includes(other.verification_status)) return null;
     ids.add(other.job_id);
     if (other.thread_id && !threads.has(other.thread_id)) threads.set(other.thread_id, other.started_at);
-    latest = other;
+    if (!infraFailed(other)) latest = other;
   }
   return latest.job_id;
 }
@@ -415,25 +419,175 @@ export function pendingCloseout(jobs, since, reworkSince = Infinity) {
   return { unreviewed, needsChanges: [...needsChanges] };
 }
 
-// 核验中放行：唯一的待验收任务正由它的第一次核验处理（核验在跑，或本次调用用 verify_previous 派核验），且没有别的待收尾任务时，
-// 允许派不重叠的新任务。每个任务只放行一次：已有结束的核验就不再放行，核验结束后照常要先验收，所以不能靠连环核验一直拖着不验收。
+// 核验中放行：每个待验收任务都正由它的第一次核验处理（核验在跑，或本次调用用 verify_previous 派核验），没有别的待收尾任务时，
+// 允许派不重叠的新任务，让长链在上一单核验期间推进下一棒。每个任务只在第一次核验在跑时放行：已有结束的核验就不再放行，
+// 核验结束后照常要先验收，所以不能靠连环核验一直拖着不验收；叠几层由 speculativeBase 的上限管。
 export function closeoutDeferral(jobs, { unreviewed, needsChanges }, deferFor) {
-  if (unreviewed.length !== 1 || needsChanges.some(id => id !== unreviewed[0])) return null;
-  const [id] = unreviewed;
-  const checks = jobs.filter((job) => job?.context?.verification_of === id);
-  if (checks.some((job) => job.execution_status !== 'running')) return null;
-  return checks.length ? { job_id: id, via: 'running' } : deferFor === id ? { job_id: id, via: 'verify_previous' } : null;
+  if (!unreviewed.length || needsChanges.some(id => !unreviewed.includes(id))) return null;
+  let via = 'running';
+  for (const id of unreviewed) {
+    const checks = jobs.filter((job) => job?.context?.verification_of === id);
+    if (checks.some((job) => job.execution_status !== 'running')) return null;
+    if (!checks.length) {
+      if (deferFor !== id) return null;
+      via = 'verify_previous';
+    }
+  }
+  return { job_id: via === 'verify_previous' ? deferFor : unreviewed[0], via, ...(unreviewed.length > 1 ? { job_ids: unreviewed } : {}) };
 }
 export const deferralPath = (ids) => `先对 ${ids.join('、')} 派 codex_verify（或在下一单上带 verify_previous），核验在跑时可以派不重叠的下一单`;
 
+// 流水线最多叠两层未验收：下一棒建立在上一单之上，再下一棒建立在这两单之上。再叠就是在没验收的结果上继续猜，
+// 上游一条 not_met 要连带重核的下游太多（11-30 长链核验约 34% 有 not_met）。不做成配置项。
+export const SPECULATIVE_DEPTH = 2;
+const CLOSED = ['verified', 'accepted_deviations'];
+
+// 一个任务的整条返工链：沿 parent_job_id 和同一线程里后开的轮次往后找（与 pendingRework 同一口径）。基础设施失败轮留在链里
+// （Gemini 接替单的 parent_job_id 指向它），但不算最后一轮；建立在链上任务之上的下游不算返工。rows 按 started_at 升序。
+export function roundChain(job, rows) {
+  const ids = new Set([job.job_id]);
+  const threads = new Map(job.thread_id ? [[job.thread_id, job.started_at]] : []);
+  let latest = job;
+  for (const other of rows) {
+    if (other.job_id === job.job_id || !(ids.has(other.parent_job_id) || other.started_at > threads.get(other.thread_id)) ||
+        other.context?.speculative_on?.some(id => ids.has(id))) continue;
+    ids.add(other.job_id);
+    if (other.thread_id && !threads.has(other.thread_id)) threads.set(other.thread_id, other.started_at);
+    if (!infraFailed(other)) latest = other;
+  }
+  return { latest, ids };
+}
+// 返工链的第一轮：沿 parent_job_id 或同一线程更早的轮次往回找，遇到自己建立在其上的上游就停。
+export function chainRoot(job, rows) {
+  const byId = new Map(rows.map(row => [row.job_id, row]));
+  for (let hops = 0; job && hops < 50; hops++) {
+    const up = byId.get(job.parent_job_id) ??
+      rows.find(row => job.thread_id && row.thread_id === job.thread_id && row.started_at < job.started_at);
+    if (!up || job.context?.speculative_on?.includes(up.job_id)) break;
+    job = up;
+  }
+  return job;
+}
+const sessionRounds = (jobs) => jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
+
+// 派单时还没验收的任务：核验正在跑的、本单 verify_previous 随单核验的、还在执行的写单（可能还没有改动文件，按任务号和 scope 认），
+// 以及已完成、还没记 verified / accepted_deviations、也没有后续返工轮的写单（since 之后结束的；先派下一棒、后核验时也要算）。
+// 其中只有本单真正依赖的才记成 speculative_on 并计层数：verify_previous 那一单、builds_on 显式声明的、depends(job) 判定的
+// （任务书写了它的任务号或产物路径，或 scope 与它的产物重叠）。其余未验收的（不分目录）记 concurrent_with：不计层数，
+// 上游真返工时才要复核（会话通常只有一个目录，按目录计层数会把互不相关的顺序派单叠成多层）。
+// inherited 是返工轮从原任务继承的上游，exclude 是本单自己的返工链。depth：依赖的未验收上游各自叠在几层未验收之上，取最深的。
+export function speculativeBase(jobs, { verifyPrevious, buildsOn = [], depends = () => false,
+  exclude = new Set(), inherited = [], since = -Infinity } = {}) {
+  const rows = sessionRounds(jobs);
+  const byId = new Map(rows.map(job => [job.job_id, job]));
+  const pending = new Set([
+    ...jobs.filter(job => job?.context?.verification_of && job.execution_status === 'running').map(job => job.context.verification_of),
+    ...(verifyPrevious ? [verifyPrevious] : []),
+    ...rows.filter(job => job.context?.write === true && roundChain(job, rows).latest === job &&
+      ((job.execution_status ?? job.status) === 'running' ||
+        (job.execution_status === 'completed' && !CLOSED.includes(job.verification_status) && !(job.finished_at < since)))).map(job => job.job_id)]);
+  for (const id of exclude) pending.delete(id);
+  const layers = new Map();
+  const layer = (id) => {
+    if (!layers.has(id)) layers.set(id, 1 + Math.max(0, ...(byId.get(id)?.context?.speculative_on ?? [])
+      .filter(up => pending.has(up) && up !== id).map(layer)));
+    return layers.get(id);
+  };
+  // builds_on 或任务书点名返工链上任一轮（A 链早期的 A），都算依赖这条链现在的最后一轮（A2），与 notedUpstream 同一口径。
+  const chainOf = (id) => byId.has(id) ? [...roundChain(chainRoot(byId.get(id), rows), rows).ids].map(round => byId.get(round)) : [];
+  const deps = [...pending].filter(id => id === verifyPrevious ||
+    chainOf(id).some(round => buildsOn.includes(round.job_id) || depends(round)) || buildsOn.includes(id));
+  const on = [...new Set([...inherited, ...deps])].filter(id => !exclude.has(id));
+  const concurrent = [...pending].filter(id => !on.includes(id) && byId.has(id));
+  const open = on.filter(id => pending.has(id));
+  return { on, concurrent, depth: Math.max(0, ...open.map(layer)), layers: open.map(id => ({ job_id: id, layer: layer(id) })) };
+}
+
+// 取消、基础设施失败、失败且没有有效报告的下游没有可复核的产出，不再列为待复核。
+// 运行中被取消、留下了改动的写单：产物没做完也没核验，建立在它之上的下游要复核。
+// 确实没有改动的可靠信号只有两种：排队时（QUEUED_PHASES，执行端尚未启动）被取消，或 git 差异为空（diff_status === 'empty'）。
+// runner 硬取消只写 diff_end、不写 files_changed，非 git 目录、关了 jobDiff、差异跳过或超时都拿不到改动列表，按留下了改动算。
+export const QUEUED_PHASES = ['lock_wait', 'engine_wait'];
+const cancelledWithChanges = (job) => job.execution_status === 'cancelled' && !QUEUED_PHASES.includes(job.phase) &&
+  (job.product_paths?.length > 0 || job.files_changed?.length > 0 || job.diff_files > 0 || job.diff_status !== 'empty');
+const settledWithoutProduct = (job) => job.execution_status === 'cancelled' || infraFailed(job) ||
+  (job.execution_status === 'failed' && job.report_status !== 'valid');
+
+// 一条返工链各轮记下的上游的并集（不含链内自己）：用 resume 接旧线程派出的下游，记上游的那一轮不是链的第一轮。
+// concurrent：派出时还没验收（不分目录）、但没认出依赖的单（concurrent_with）。依赖可能漏判（只写目录、换了说法），
+// 执行端又可能读到它们的产物，所以它们真的返工了也要复核；只是不计层数，没返工就不管。
+function chainUpstreams(root, rows) {
+  const chain = roundChain(root, rows);
+  const mine = rows.filter(job => chain.ids.has(job.job_id));
+  const collect = (key) => [...new Set(mine.flatMap(job => job.context?.[key] ?? []))].filter(id => !chain.ids.has(id));
+  const upstream = collect('speculative_on');
+  return { ...chain, upstream, concurrent: collect('concurrent_with').filter(id => !upstream.includes(id)) };
+}
+// 「upstream:<上游任务号>」要是确切的任务号，上游返工链上任一轮的都认（upstream:A 和 upstream:A2 都算 A 链的），
+// 但 upstream:A2 不能被当成 A22。
+const notedUpstream = (notes, ids) => [...ids].some(id => new RegExp(`upstream:${id}(?![A-Za-z0-9_-])`).test(String(notes ?? '')));
+
+// 流水线下游：派出时上游还没验收（speculative_on），上游后来返工、判 needs_changes 或运行中被取消且留下了改动，下游可能用了
+// 旧产物或半成品；concurrent_with 里的
+// 上游真的返工了（有后续轮次）也算。上游最后一轮结束之后，下游（的最后一轮）要重新核验并记 codex_review；或在 codex_review 的
+// notes 写「upstream:<上游>: 理由」说明返工不影响本单，这条随时可记。
+export function staleDownstream(jobs) {
+  const rows = sessionRounds(jobs);
+  const byId = new Map(rows.map(job => [job.job_id, job]));
+  const stale = [];
+  for (const job of rows) {
+    // 每条返工链判一次，上游取链上各轮的并集，状态看链的最后一轮。
+    if (chainRoot(job, rows) !== job) continue;
+    const { latest: mine, upstream: ups, concurrent } = chainUpstreams(job, rows);
+    if ((!ups.length && !concurrent.length) || settledWithoutProduct(mine)) continue;
+    const disturbed = (id, strict) => {
+      const up = byId.get(id);
+      const last = up && roundChain(up, rows).latest;
+      if (!up || (last === up && !(strict && (up.verification_status === 'needs_changes' || cancelledWithChanges(up))))) return false;
+      const review = mine.verification;
+      if (CLOSED.includes(mine.verification_status) && notedUpstream(review?.notes, roundChain(chainRoot(up, rows), rows).ids)) return false;
+      const since = last.execution_status === 'running' ? Infinity : last.finished_at ?? Infinity;
+      if (!CLOSED.includes(mine.verification_status) || !(review?.time > since)) return true;
+      return !jobs.some(check => check?.context?.verification_of === mine.job_id && check.execution_status === 'completed' && check.started_at >= since);
+    };
+    const upstream = [...ups.filter(id => disturbed(id, true)), ...concurrent.filter(id => disturbed(id, false))];
+    // 报链的最后一轮：要复核的是它。
+    if (upstream.length) stale.push({ job_id: mine.job_id, upstream });
+  }
+  return stale;
+}
+// id 所在返工链（从第一轮起）上建立的下游，每条下游链列一次，状态取它的最后一轮。返回 { root, rows, concurrent }：
+// rows 是认出依赖的，concurrent 是派出时还没验收（不分目录）、没认出依赖的。
+export function downstreamOf(jobs, id) {
+  const rows = sessionRounds(jobs);
+  const self = rows.find(job => job.job_id === id);
+  if (!self) return { root: id, rows: [], concurrent: [] };
+  const root = chainRoot(self, rows);
+  const { ids } = roundChain(root, rows);
+  const chains = rows.filter(job => !ids.has(job.job_id) && chainRoot(job, rows) === job).map(job => chainUpstreams(job, rows));
+  const pick = (key) => chains.filter(chain => chain[key].some(up => ids.has(up))).map(chain => chain.latest).filter(job => !settledWithoutProduct(job));
+  return { root: root.job_id, rows: pick('upstream'), concurrent: pick('concurrent') };
+}
+// 上游核验判 not_met 或记 needs_changes 时，回执列出建立在它上面的任务。
+const listed = (rows) => rows.map(job => `${job.job_id}（${job.execution_status === 'running' ? '运行中' : '已结束'}）`).join('、');
+export function downstreamAdvice(id, rows, concurrent = []) {
+  if (!rows.length && !concurrent.length) return '';
+  return (rows.length ? `建立在 ${id} 之上（派出时 ${id} 还没验收）的任务：${listed(rows)}。` : '') +
+    (concurrent.length ? `${id} 还没验收时派出（不分目录）、可能读过它产物的任务：${listed(concurrent)}。` : '') +
+    `先用 codex_continue 返工 ${id}；${id} 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，` +
+    `或核实返工不影响它后，在它的 codex_review notes 写「upstream:${id}: 理由」，否则会话目标不能标记完成。`;
+}
+
 // resume=false when the engine is locked to Gemini: a codex_run with resume is then always refused.
-export function closeoutRefusal(tool, { unreviewed, needsChanges }, { resume = true } = {}) {
-  if (!unreviewed.length && !needsChanges.length) return '';
+export function closeoutRefusal(tool, { unreviewed, needsChanges, stale = [] }, { resume = true } = {}) {
+  if (!unreviewed.length && !needsChanges.length && !stale.length) return '';
   return `${tool}: 本会话还有已结束但未收尾的 Codex 任务，${tool === 'update_goal' ? '会话目标暂不能标记完成' : '未启动新任务'}。` +
     (unreviewed.length ? `报告标出问题却没有验收记录，先用 codex_review 记录：${unreviewed.join('、')}。` : '') +
-    (unreviewed.length && tool === 'codex_run' ? `需要核验再记的：${deferralPath(unreviewed)}（同一时间只放行一个待验收任务，每个任务只放行一次）。` : '') +
+    (unreviewed.length && tool === 'codex_run' ? `需要核验再记的：${deferralPath(unreviewed)}（每个待验收任务只在第一次核验在跑时放行，最多叠 ${SPECULATIVE_DEPTH} 层未验收）。` : '') +
     (needsChanges.length ? `needs_changes 尚未结案，最新轮次：${needsChanges.join('、')}；用 codex_continue${resume ? ' 或带 resume 的 codex_run' : ''} 返工，` +
       '或核实后用 codex_review 记 accepted_deviations（写明理由）或 verified。' : '') +
+    (stale.length ? `上游返工过（或被取消时留下了改动）、还没据此复核的下游任务：${stale.map(s => `${s.job_id}（上游 ${s.upstream.join('、')}）`).join('、')}；` +
+      '上游最后一轮结束后对它重新 codex_verify 并记 codex_review，或核实上游返工不影响它后，在它的 codex_review notes 写「upstream:<上游任务号>: 理由」。' : '') +
     'codex_continue、codex_verify、codex_review、codex_status、codex_output、codex_cancel 仍可使用。';
 }
 
