@@ -6500,12 +6500,13 @@ test('pipeline: only real dependencies are upstreams; unrelated unverified write
     assert.deepEqual(routing().concurrent_with ?? [], jobs.map(job => job.job_id), id);
     jobs.push(write(id, { context: { owner: 'S1', write: true, task: id, speculative_on: routing().speculative_on } }));
   }
-  // 任务书写了 A 的产物路径、或用 builds_on 声明、或 scope 与 A 的产物重叠：记成 A 的下游。别的目录、只读、已验收的不算。
+  // 任务书写了 A 的产物路径、或用 builds_on 声明、或 scope 与 A 的产物重叠：记成 A 的下游。只读、已验收的不算；
+  // 别的目录里没验收的写单不算依赖，但记 concurrent_with 兜底（第四轮审查：兜底不限目录）。
   jobs = [write('A'), write('ELSEWHERE', { cwd: '/work/other' }), write('READ', { context: { owner: 'S1', write: false } }),
     write('DONE', { verification_status: 'verified' })];
   await h.tools.codex_run.execute({ ...RUN, task: '读 out/a-report.md 和 out/done-report.md 写摘要', write: true, scope: ['summary'] }, exec);
   assert.deepEqual(routing().speculative_on, ['A']);
-  assert.equal(routing().concurrent_with, undefined);
+  assert.deepEqual(routing().concurrent_with, ['ELSEWHERE']);
   await h.tools.codex_run.execute({ ...RUN, task: '按上一单的结论修改配置文件', write: true, scope: ['config'], builds_on: ['A'] }, exec);
   assert.deepEqual(routing().speculative_on, ['A']);
   await h.tools.codex_run.execute({ ...RUN, task: '在 out 目录补一段使用说明', write: true, scope: ['out'] }, exec);
@@ -9983,6 +9984,13 @@ test('closeout statistics read only what was appended to the event journal and r
   const again = readCloseoutStats(dir);
   assert.equal(closeoutStatsReads.bytes, 0);
   assert.deepEqual(again, full());
+  // 原地截断后又长过原来读到的位置：大小、文件编号都对得上，靠开头的字节认出来，整份重算。
+  const before = fs.statSync(file).size;
+  fs.truncateSync(file, 0);
+  let regrown = '';
+  for (let i = 20; Buffer.byteLength(regrown) < before + 50; i++) regrown += line(i, 'rejected_open_unsupported');
+  fs.appendFileSync(file, regrown);
+  assert.deepEqual(readCloseoutStats(dir), full());
   // 截断：整份重算。
   writeFileSync(file, line(5));
   assert.equal(readCloseoutStats(dir).total.deferred_dispatch, 1);
@@ -9991,6 +9999,53 @@ test('closeout statistics read only what was appended to the event journal and r
   fs.renameSync(path.join(dir, 'next.jsonl'), file);
   assert.equal(readCloseoutStats(dir).total.deferred_dispatch, 3);
   assert.deepEqual(readCloseoutStats(dir), full());
+});
+
+// PR #145 第四轮审查：还在执行的上游不进候选，依赖它的下游不进 speculative_on、builds_on 被丢掉，2 层上限也能绕过。
+test('pipeline: a write still running is an upstream too: builds_on, scope and depth count it, unrelated parallel writes stay concurrent', async () => {
+  const now = Date.now() / 1000;
+  const running = (job_id, extra = {}) => ({ job_id, cwd: '/work/original', execution_status: 'running', started_at: now, ...extra,
+    context: { owner: 'S1', write: true, ...extra.context } });
+  const done = (job_id, extra = {}) => ({ job_id, cwd: '/work/original', execution_status: 'completed', report_status: 'valid', review_status: 'needs_verification',
+    verification_status: 'unreviewed', started_at: now, finished_at: now + 10, ...extra, context: { owner: 'S1', write: true, ...extra.context } });
+  let jobs = [];
+  const h = harness({ config: { closeoutGuard: true, startResult: { job_id: 'NEXT', status: 'running' },
+    listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : { jobs: [], total: 0 } } });
+  const routing = () => JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing ?? {};
+  const send = (extra) => h.tools.codex_run.execute({ ...RUN, task: '整理文档里 x 章节的格式和标题', write: true, scope: ['x'], ...extra },
+    { agent: agentAt('/work/original') });
+  // A 还在跑（还没有改动文件）：显式 builds_on、或 scope 落在 A 的 scope 里，都记成 A 的下游。
+  jobs = [running('A', { scope_paths: ['/work/original/out'] })];
+  await send({ builds_on: ['A'] });
+  assert.deepEqual(routing().speculative_on, ['A']);
+  await send({ scope: ['out/summary.md'] });
+  assert.deepEqual(routing().speculative_on, ['A']);
+  // A 在核验、B（建立在 A 上）待验收、C（建立在 B 上）还在跑：依赖 C 的 D 叠在 3 层上，拒绝。
+  jobs = [done('A'), { job_id: 'VA', execution_status: 'running', started_at: now + 20, context: { owner: 'S1', verification_of: 'A' } },
+    done('B', { context: { speculative_on: ['A'] } }), running('C', { context: { speculative_on: ['B'] } })];
+  await assert.rejects(send({ builds_on: ['C'] }), /叠在 3 层还没验收的任务之上（C 第 3 层）/);
+  // 同一步派出的互不相关的写单彼此都在跑：只记 concurrent_with，不计层数，不拒。
+  jobs = [running('P1', { scope_paths: ['/work/original/p1'] }), running('P2', { scope_paths: ['/work/original/p2'] })];
+  assert.equal((await send({ scope: ['p3'] })).job_id, 'NEXT');
+  assert.equal(routing().speculative_on, undefined);
+  assert.deepEqual(routing().concurrent_with, ['P1', 'P2']);
+});
+
+// 第四轮审查：写单派出前查运行中核验时，逐个串行读原单和核验。先按核验的目录和 scope 粗筛，剩下的并行读。
+test('the running-verification check skips verifications far from the write and reads the rest in parallel', async () => {
+  const verification = (job_id, of, cwd) => ({ job_id, execution_status: 'running', cwd, scope_paths: [`${cwd}/src`], context: { owner: 'S1', verification_of: of } });
+  const running = [verification('VFAR', 'FAR', '/work/far'), verification('V1', 'SRC1', '/work/original'), verification('V2', 'SRC2', '/work/original')];
+  const h = harness({ config: { startResult: { job_id: 'NEXT', status: 'running' },
+    listResult: (argv) => argv.includes('--status') ? { jobs: running, total: running.length } : { jobs: [], total: 0 } } });
+  const source = (job_id, cwd) => ({ job_id, status: 'completed', execution_status: 'completed', cwd, sandbox: 'workspace-write', scope: ['src'],
+    scope_paths: [`${cwd}/src`], files_changed: [], context: { owner: 'S1', task: '改代码', acceptance: ['改好'], write: true } });
+  Object.assign(h.finals, { FAR: source('FAR', '/work/far'), SRC1: source('SRC1', '/work/original'), SRC2: source('SRC2', '/work/original'),
+    VFAR: running[0], V1: running[1], V2: running[2] });
+  await assert.rejects(h.tools.codex_run.execute({ ...RUN, write: true, scope: ['src'] }, { agent: agentAt('/work/original') }),
+    /与任务 SRC1、SRC2 的产物或 scope 重叠/);
+  const reads = h.calls.filter(argv => argv[0] === 'status').map(argv => argv[1]);
+  assert.ok(!reads.includes('FAR'), JSON.stringify(reads));
+  assert.deepEqual(reads.slice(0, 2).sort(), ['SRC1', 'SRC2'], JSON.stringify(reads));
 });
 
 // e2e5（11-30 session-d99aad87）：引擎单还在跑时同一步又派了 Reddit 补采单；引擎单任务书禁止刷新 Cookie 和 OpenCLI；最终答复没分三部分。

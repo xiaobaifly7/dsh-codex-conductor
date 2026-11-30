@@ -470,21 +470,22 @@ export function chainRoot(job, rows) {
 }
 const sessionRounds = (jobs) => jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
 
-// 派单时还没验收的任务：核验正在跑的、本单 verify_previous 随单核验的，以及已完成、还没记 verified / accepted_deviations、
-// 也没有后续返工轮的写单（since 之后结束的；先派下一棒、后核验时也要算）。其中只有本单真正依赖的才记成 speculative_on：
-// verify_previous 那一单、builds_on 显式声明的、depends(job) 判定的（任务书写了它的任务号或产物路径，或 scope 与它的产物重叠）。
-// 同一目录（inScope）里其余未验收的只记 concurrent_with 留作审计，不计层数、不判 stale：会话通常只有一个目录，
-// 按目录算会把互不相关的顺序派单叠成多层、一个上游返工连带一串无关单。inherited 是返工轮从原任务继承的上游，exclude 是本单自己的返工链。
-// depth：本单依赖的未验收上游各自叠在几层未验收之上（自己算一层），取最深的。
-export function speculativeBase(jobs, { verifyPrevious, buildsOn = [], depends = () => false, inScope = () => true,
+// 派单时还没验收的任务：核验正在跑的、本单 verify_previous 随单核验的、还在执行的写单（可能还没有改动文件，按任务号和 scope 认），
+// 以及已完成、还没记 verified / accepted_deviations、也没有后续返工轮的写单（since 之后结束的；先派下一棒、后核验时也要算）。
+// 其中只有本单真正依赖的才记成 speculative_on 并计层数：verify_previous 那一单、builds_on 显式声明的、depends(job) 判定的
+// （任务书写了它的任务号或产物路径，或 scope 与它的产物重叠）。其余未验收的（不分目录）记 concurrent_with：不计层数，
+// 上游真返工时才要复核（会话通常只有一个目录，按目录计层数会把互不相关的顺序派单叠成多层）。
+// inherited 是返工轮从原任务继承的上游，exclude 是本单自己的返工链。depth：依赖的未验收上游各自叠在几层未验收之上，取最深的。
+export function speculativeBase(jobs, { verifyPrevious, buildsOn = [], depends = () => false,
   exclude = new Set(), inherited = [], since = -Infinity } = {}) {
   const rows = sessionRounds(jobs);
   const byId = new Map(rows.map(job => [job.job_id, job]));
   const pending = new Set([
     ...jobs.filter(job => job?.context?.verification_of && job.execution_status === 'running').map(job => job.context.verification_of),
     ...(verifyPrevious ? [verifyPrevious] : []),
-    ...rows.filter(job => job.execution_status === 'completed' && job.context?.write === true && !CLOSED.includes(job.verification_status) &&
-      !(job.finished_at < since) && roundChain(job, rows).latest === job).map(job => job.job_id)]);
+    ...rows.filter(job => job.context?.write === true && roundChain(job, rows).latest === job &&
+      ((job.execution_status ?? job.status) === 'running' ||
+        (job.execution_status === 'completed' && !CLOSED.includes(job.verification_status) && !(job.finished_at < since)))).map(job => job.job_id)]);
   for (const id of exclude) pending.delete(id);
   const layers = new Map();
   const layer = (id) => {
@@ -494,7 +495,7 @@ export function speculativeBase(jobs, { verifyPrevious, buildsOn = [], depends =
   };
   const deps = [...pending].filter(id => id === verifyPrevious || buildsOn.includes(id) || (byId.has(id) && depends(byId.get(id))));
   const on = [...new Set([...inherited, ...deps])].filter(id => !exclude.has(id));
-  const concurrent = [...pending].filter(id => !on.includes(id) && byId.has(id) && inScope(byId.get(id)));
+  const concurrent = [...pending].filter(id => !on.includes(id) && byId.has(id));
   const open = on.filter(id => pending.has(id));
   return { on, concurrent, depth: Math.max(0, ...open.map(layer)), layers: open.map(id => ({ job_id: id, layer: layer(id) })) };
 }

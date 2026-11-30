@@ -98,20 +98,24 @@ export function readCloseoutStats(directory) {
   const baselineInfo = statOrNull(baselineFile);
   const baselineKey = baselineInfo ? `${statSignature(baselineInfo)}:${baselineInfo.size}:${baselineInfo.mtimeMs}` : '';
   const journalInfo = statOrNull(journalFile);
-  let cached = closeoutStatsCache.get(directory);
-  if (!cached || cached.baselineKey !== baselineKey || cached.journal !== statSignature(journalInfo) || (journalInfo?.size ?? 0) < cached.offset) {
-    let baseline = null;
-    if (baselineInfo) {
-      try { baseline = JSON.parse(readFileSync(baselineFile, 'utf8')); }
-      catch (error) { if (error.code !== 'ENOENT') throw error; }
-    }
-    cached = { baselineKey, journal: statSignature(journalInfo), offset: 0, baseline, state: closeoutStatsState(baseline) };
-    closeoutStatsCache.set(directory, cached);
-  }
   let tail = '';
-  if (journalInfo && journalInfo.size > cached.offset) {
-    const fd = openSync(journalFile, 'r');
-    try {
+  let cached = closeoutStatsCache.get(directory);
+  const fd = journalInfo ? openSync(journalFile, 'r') : undefined;
+  try {
+    // 开头 256 字节当指纹：原地截断后又长过原偏移量时，大小和文件编号都对得上，只有开头的内容变了。
+    const head = Buffer.alloc(fd !== undefined ? Math.min(256, journalInfo.size) : 0);
+    if (fd !== undefined) readSync(fd, head, 0, head.length, 0);
+    if (!cached || cached.baselineKey !== baselineKey || cached.journal !== statSignature(journalInfo) || (journalInfo?.size ?? 0) < cached.offset ||
+        !head.subarray(0, cached.head.length).equals(cached.head)) {
+      let baseline = null;
+      if (baselineInfo) {
+        try { baseline = JSON.parse(readFileSync(baselineFile, 'utf8')); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+      cached = { baselineKey, journal: statSignature(journalInfo), offset: 0, head, baseline, state: closeoutStatsState(baseline) };
+      closeoutStatsCache.set(directory, cached);
+    }
+    if (fd !== undefined && journalInfo.size > cached.offset) {
       const chunk = Buffer.alloc(journalInfo.size - cached.offset);
       const read = readSync(fd, chunk, 0, chunk.length, cached.offset);
       closeoutStatsReads.bytes = read;
@@ -120,8 +124,8 @@ export function readCloseoutStats(directory) {
       for (const line of chunk.subarray(0, last + 1).toString('utf8').split('\n')) applyCloseoutEvent(cached.state, line);
       tail = chunk.subarray(last + 1, read).toString('utf8');
       cached.offset += last + 1;
-    } finally { closeSync(fd); }
-  }
+    }
+  } finally { if (fd !== undefined) closeSync(fd); }
   let state = cached.state;
   if (tail.trim()) {
     state = { ...state, total: new Map(state.total), sessions: new Map([...state.sessions].map(([id, counts]) => [id, new Map(counts)])),
@@ -3087,9 +3091,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   // verify_previous：派这一单的同时核验一个已结束的任务。核验只读、不加锁；新单只读，或写入范围与被核验任务的产物和 scope
   // 互不包含时才允许，否则核验可能读到新单改到一半的文件。路径按 normPath 比较（/mnt 下不分大小写），任一方向包含即算重叠。
-  function verificationWriteOverlap(source, args, exec) {
+  // 一单的写入范围：scope（没写就是整个任务目录）加 writable_roots。
+  function writeRoots(args, exec) {
     const cwd = taskCwd(args, sessionCwd(exec), cfg.workspaces) ?? '';
-    const mine = [...(args.scope?.length ? args.scope : ['.']), ...(args.writable_roots ?? [])].map((p) => taskScopePath(cwd, p));
+    return [...(args.scope?.length ? args.scope : ['.']), ...(args.writable_roots ?? [])].map((p) => taskScopePath(cwd, p));
+  }
+  function verificationWriteOverlap(source, args, exec) {
+    const mine = writeRoots(args, exec);
     const scoped = source.scope_paths ?? source.scope;
     const theirs = [...(Array.isArray(scoped) && scoped.length ? scoped : ['.']), ...[...source.files_changed ?? [], ...source.write_paths ?? []]
       .map((file) => typeof file === 'string' ? file : file?.path).filter((file) => typeof file === 'string' && file.trim())]
@@ -3691,8 +3699,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const base = speculativeBase(jobs, { verifyPrevious: args.verify_previous, buildsOn: args.builds_on, exclude: lineage, since: pipelineFrom,
           inherited: [...rows.filter(job => lineage.has(job.job_id)).flatMap(job => job.context?.speculative_on ?? []),
             ...(continuation ? guard.parent?.context?.routing?.speculative_on ?? [] : [])],
-          depends: pipelineDependency(args, cwd, continuation),
-          inScope: job => typeof job.cwd === 'string' && normPath(job.cwd) === normPath(cwd) });
+          depends: pipelineDependency(args, cwd, continuation) });
         if (base.depth > SPECULATIVE_DEPTH) {
           const running = jobs.filter(job => job?.context?.verification_of && job.execution_status === 'running').map(job => job.job_id);
           throw reject(`${tool}: 本单会叠在 ${base.depth} 层还没验收的任务之上（${base.layers.map(l => `${l.job_id} 第 ${l.layer} 层`).join('、')}），` +
@@ -4138,6 +4145,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       } catch (error) { warn(error); }
     };
     const checks = new Map();
+    const mine = writeRoots(args, exec);
     try {
       for (let offset = 0; offset !== null;) {
         const page = await conductor.list({ status: 'running', limit: 100, offset }, signal);
@@ -4146,26 +4154,27 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         for (const job of page.jobs) {
           const id = job.context?.verification_of;
           if (!id || (job.execution_status ?? job.status) !== 'running') continue;
+          // 粗筛：核验的目录和 scope（就是原单的目录和产物范围）与这一单的写入范围不沾边的，不用再读原单。
+          // shortcut: 原单写到自己目录和 scope 之外（writable_roots）的产物认不出，真遇到再把这类路径加进核验的 scope。
+          const near = [job.cwd, ...(job.scope_paths ?? [])].filter(p => typeof p === 'string' && p).map(normPath);
+          if (near.length && !mine.some(a => near.some(b => under(a, b) || under(b, a)))) continue;
           if (!checks.has(id)) checks.set(id, []);
           checks.get(id).push(job.job_id);
         }
         offset = page.next_offset ?? null;
       }
     } catch (error) { warn(error); }
-    const hits = [];
-    for (const [id, verificationIds] of checks) {
+    // 原单和核验各起一次 wsl.exe，并行读。
+    const hits = (await Promise.all([...checks].map(async ([id, verificationIds]) => {
       const source = await readStatus(id);
-      if (!source) continue;
+      if (!source) return;
       const overlap = verificationWriteOverlap(source, args, exec);
-      if (!overlap.length) continue;
+      if (!overlap.length) return;
       // 列表之后才结束的核验不再挡这一单。
-      const running = [];
-      for (const verificationId of verificationIds) {
-        const value = await readStatus(verificationId);
-        if ((value?.execution_status ?? value?.status) === 'running') running.push(verificationId);
-      }
-      if (running.length) hits.push({ id, overlap, running });
-    }
+      const values = await Promise.all(verificationIds.map(readStatus));
+      const running = verificationIds.filter((_, i) => (values[i]?.execution_status ?? values[i]?.status) === 'running');
+      return running.length ? { id, overlap, running } : undefined;
+    }))).filter(Boolean);
     if (!hits.length) return;
     const waiting = hits.flatMap(hit => hit.running);
     const wait = JSON.stringify({ job_id: waiting[0], ...(waiting.length > 1 ? { job_ids: waiting.slice(1) } : {}), wait_seconds: 3600 });

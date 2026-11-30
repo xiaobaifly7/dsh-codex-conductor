@@ -510,9 +510,7 @@ for (const key of ['access_token', 'accessToken', 'access-token', 'client_secret
   test(`事件片段脱敏凭据键 ${key}`, () => {
     const json = taskLintMod.redactLintText(`{"${key}":"example-secret-value","label":"keep"}`);
     assert.deepEqual(JSON.parse(json), { [key]: '<REDACTED>', label: 'keep' });
-    // Authorization、Cookie 的值常带空格（Bearer xxx、a=b; c=d），没加引号时遮到行尾。
-    const header = /^(authorization|cookie)$/i.test(key);
-    assert.equal(taskLintMod.redactLintText(`run ${key}=example-secret-value now`), `run ${key}=<REDACTED>${header ? '' : ' now'}`);
+    assert.equal(taskLintMod.redactLintText(`run ${key}=example-secret-value now`), `run ${key}=<REDACTED> now`);
   });
 }
 
@@ -650,4 +648,29 @@ test('内联凭据的转义引号不泄漏尾部且保留 JSON 结构', () => {
   const output = taskLintMod.redactLintText(source);
   assert.equal(output, '{"note":"run token=<REDACTED>","count":3}');
   assert.equal(JSON.parse(output).count, 3);
+});
+
+// PR #145 第四轮审查：请求头式值遮到引号前时吞掉转义用的 \；带前缀的复合键名、转义 JSON 里换行后的键、全角冒号漏脱敏；
+// 不带引号的 Authorization / Cookie 把整行说明文字遮掉。
+test('事件片段脱敏：请求头值不吞转义反斜杠、复合键名、转义换行后的键、全角冒号，且不遮说明文字', () => {
+  for (const raw of [String.raw`{"cmd":"curl -H \"Authorization: Bearer example-a example-b\" x","n":1}`,
+    String.raw`{"cmd":"curl -H \"Cookie: sid=example-a; csrf=example-b\" -H \"X\" u","n":1}`,
+    String.raw`{"cmd":"curl -H \"x-api-key: example-a\" u","n":1}`]) {
+    const result = taskLintMod.redactLintText(raw);
+    assert.equal(JSON.parse(result).n, 1, raw);
+    assert.doesNotMatch(result, /example-/, raw);
+  }
+  for (const [raw, expected] of [
+    ['DB_PASSWORD=example-1', 'DB_PASSWORD=<REDACTED>'],
+    ['export AWS_SECRET_ACCESS_KEY=example-2', 'export AWS_SECRET_ACCESS_KEY=<REDACTED>'],
+    ['session_token=example-3 authToken: example-4', 'session_token=<REDACTED> authToken: <REDACTED>'],
+    ['token：example-5', 'token：<REDACTED>'],
+    ['token_count=3 password_policy: strict mytoken=keep', 'token_count=3 password_policy: strict mytoken=keep'],
+    ['检查接口 Authorization: 头缺失时是否返回 401', '检查接口 Authorization: 头缺失时是否返回 401'],
+    ['Authorization: Bearer example-6，然后把结果写到 fix/a.md', 'Authorization: <REDACTED>，然后把结果写到 fix/a.md'],
+    ['检查 Cookie: 设置是否正确', '检查 Cookie: 设置是否正确'],
+  ]) assert.equal(taskLintMod.redactLintText(raw), expected, raw);
+  const escaped = String.raw`{"text":"line1\ntoken: example-7\nline3"}`;
+  const result = taskLintMod.redactLintText(escaped);
+  assert.deepEqual(JSON.parse(result), { text: 'line1\ntoken: <REDACTED>\nline3' });
 });

@@ -94,13 +94,29 @@ function normPath(p) {
 
 const under = (p, r) => p === r || p.startsWith(r === '/' ? r : `${r}/`);
 
-// 键名去掉 _ 和 - 后不分大小写比较：access_token、accessToken、access-token 都算。
-const CREDENTIAL_KEYS = new Set(['password', 'passwd', 'secret', 'token', 'apikey', 'accesstoken', 'clientsecret', 'refreshtoken',
-  'privatekey', 'authorization', 'cookie', 'xapikey']);
-const credentialKey = (key) => CREDENTIAL_KEYS.has(key.replace(/[_-]/g, '').toLowerCase());
-// 请求头式的值带空格（Bearer xxx、a=b; c=d）：没加引号时遮到行尾或引号为止。
-const HEADER_KEYS = new Set(['authorization', 'cookie']);
-const BARE_CREDENTIAL = /(\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|refresh[_-]?token|private[_-]?key|authorization|cookie|x[_-]?api[_-]?key))(\s*[=:]\s*)/gi;
+// 键名按 _、- 和驼峰拆词，以敏感词结尾的都算：token、access_token、accessToken、session_token、authToken、DB_PASSWORD、
+// AWS_SECRET_ACCESS_KEY、x-api-key。token_count、password_policy、mytoken 这类不以敏感词（单独成词）结尾的不算。
+const CREDENTIAL_ENDINGS = [['password'], ['passwd'], ['secret'], ['token'], ['apikey'], ['api', 'key'], ['access', 'key'],
+  ['private', 'key'], ['secret', 'key'], ['privatekey'], ['authorization'], ['cookie']];
+function credentialKey(key) {
+  const words = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[_-]+/).filter(Boolean);
+  return CREDENTIAL_ENDINGS.some(end => end.length <= words.length && end.every((word, i) => words[words.length - end.length + i] === word)) ||
+    // 大小写混写（ToKeN、APIKEY）拆不出词时按整体比。
+    CREDENTIAL_ENDINGS.some(end => end.join('') === key.replace(/[_-]/g, '').toLowerCase());
+}
+// 请求头式的值带空格（Bearer xxx、a=b; c=d）。没加引号时只遮像凭据的部分，免得把“Authorization: 头缺失时……”整行遮掉。
+// 键前可以是开头、非键名字符，或转义 JSON 字符串里的 \n、\r、\t；冒号可以是全角。
+const BARE_CREDENTIAL = /((?:(?<![A-Za-z0-9_-])|(?<=\\[nrt]))[A-Za-z][A-Za-z0-9_-]*)(\s*[=:：]\s*)/g;
+// 不含引号、反斜杠的可打印 ASCII 串：凭据本身。
+const CREDENTIAL_TOKEN = String.raw`[!#-&(-\[\]-~]+`;
+const SCHEME_VALUE = new RegExp(String.raw`^(?:bearer|basic|token|digest)(?: +${CREDENTIAL_TOKEN})+`, 'i');
+const COOKIE_VALUE = new RegExp(String.raw`^[A-Za-z0-9_.-]+=[!#-&(-:<-\[\]-~]*(?:; *[A-Za-z0-9_.-]+=[!#-&(-:<-\[\]-~]*)*;?`);
+const TOKEN_VALUE = new RegExp(`^${CREDENTIAL_TOKEN}`);
+function headerValueEnd(text, start, key) {
+  const rest = text.slice(start, start + 4096);
+  const hit = SCHEME_VALUE.exec(rest) ?? (key === 'cookie' ? COOKIE_VALUE.exec(rest) : null) ?? TOKEN_VALUE.exec(rest);
+  return start + (hit?.[0].length ?? 0);
+}
 
 const preserveLineBreaks = (text, placeholder) =>
   placeholder + (text.match(/\r\n|\r|\n/g) ?? []).join('');
@@ -116,7 +132,13 @@ function credentialValueEnd(text, start) {
   if (first !== '"' && first !== "'" && first !== '[' && first !== '{') {
     let end = start;
     while (end < text.length && !/[\s,;\]}"'，。；]/u.test(text[end])) {
-      if (text[end] === '\\' && end + 1 < text.length) end++;
+      // 转义 JSON 字符串里的 \n、\r、\t，以及后面跟着空白或分隔符的 \"（引号收尾）到此为止，不吞掉转义用的 \；
+      // 值中间的 \"（token=a\"b）照旧算进值里，免得漏出后半段。
+      if (text[end] === '\\') {
+        const next = text[end + 1] ?? '';
+        if (/[nrt]/.test(next) || (/["']/.test(next) && /^$|[\s,;\]}"'\\，。；]/u.test(text[end + 2] ?? ''))) break;
+        end++;
+      }
       end++;
     }
     return end;
@@ -173,12 +195,8 @@ function redactCredentialValues(text, pattern) {
     if (!credentialKey(key)) { pattern.lastIndex = match.index + 1; continue; }
     const start = pattern.lastIndex;
     const first = text[start];
-    let end = credentialValueEnd(text, start);
-    if (!quotedKey && HEADER_KEYS.has(key.toLowerCase()) && !'"\'[{\\'.includes(first)) {
-      end = start;
-      while (end < text.length && !/[\r\n"']/.test(text[end])) end++;
-      while (end > start && /\s/.test(text[end - 1])) end--;
-    }
+    const header = !quotedKey && !'"\'[{\\'.includes(first) && /(?:^|[_-])(authorization|cookie)$/i.exec(key)?.[1].toLowerCase();
+    const end = header ? headerValueEnd(text, start, header) : credentialValueEnd(text, start);
     if (end === start) continue;
     const escaped = first === '\\' ? text.slice(start, start + 2) : '';
     const quote = escaped || (first === "'" ? "'" : first === '"' || ((first === '[' || first === '{' || quotedKey) && !insideString(text, start)) ? '"' : '');
@@ -197,7 +215,7 @@ export function redactLintText(text, literals = []) {
       value = value.replaceAll(literal, (match) => preserveLineBreaks(match, '<REDACTED>'));
     }
   }
-  value = redactCredentialValues(value, /("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')(\s*:\s*)/g);
+  value = redactCredentialValues(value, /("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')(\s*[:：]\s*)/g);
   // 转义 JSON 里的键：{"note":"{\"token\":\"X\"}"}。
   value = redactCredentialValues(value, /(\\"[A-Za-z0-9_-]+\\")(\s*:\s*)/g);
   value = redactCredentialValues(value, BARE_CREDENTIAL);
