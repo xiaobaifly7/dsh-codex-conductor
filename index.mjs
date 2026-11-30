@@ -3548,6 +3548,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const waitSecondsDescription = `未登记 Harness 后台任务时最多等待的秒数，默认 ${cfg.waitSeconds}。` +
     '登记成功时直接返回任务号；' + WAIT_GUIDANCE + '未登记后台时中止派单的同步等待仍会取消该 Codex 任务。';
   const engineParameter = { ...ENGINE_PARAMETER, description: engineGuidance(cfg) };
+  // Verification picks its engine via verifyEngine() (the other engine by default), so it must not say "default is X".
+  const verifyEngineGuide = cfg.lockEngine ? engineGuidance(cfg) : ENGINE_GUIDANCE;
+  const verifyEngineParameter = { ...ENGINE_PARAMETER, description: verifyEngineGuide };
   const runTool = {
     ...PRESENT.codex_run,
     presentCall: (args) => PRESENT.codex_run.presentCall({ host_access: cfg.defaultHostAccess === true, ...args }),
@@ -3828,13 +3831,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const verifyTool = {
     name: 'codex_verify',
     description: '独立核验本会话一个已结束的任务：新会话、只读，沿用原目录和主机访问。配置了 Gemini 时默认换另一引擎。核验只做一层，核验任务本身不能再核验。' +
-      engineGuidance(cfg) +
+      verifyEngineGuide +
       (cfg.verificationReuse ? '没有可核验产出的受阻任务不派核验。文件和核验范围都未变时复用上一份核验。' : '') +
       '回到出处抽查产物中的结论；结束后用 codex_review 记录原任务的验收。' + WAIT_GUIDANCE,
     presentCall: (a) => ({ card: 'generic', kind: 'execute', title: `独立核验 Codex ${a?.job_id ?? ''}` }),
     parameters: { type: 'object', properties: {
       job_id: { type: 'string', description: '本会话已结束的 runner job_id。' },
-      engine: engineParameter,
+      engine: verifyEngineParameter,
       focus: { type: 'string', description: '可选，重点核对什么。' },
       samples: { type: 'integer', minimum: 1, maximum: 30, description: '默认抽查 8 条，最多 30 条。' },
       wait_seconds: { type: 'integer', minimum: 0, description: waitSecondsDescription },

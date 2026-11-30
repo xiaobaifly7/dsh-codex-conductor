@@ -1086,8 +1086,12 @@ test('unlocked engine guidance names the configured default instead of suggestin
   for (const [defaultEngine, name] of [['gemini', 'Gemini'], ['codex', 'Codex']]) {
     const run = harness({ config: { gemini: { command: gemini.command, model: 'gemini-4-neon-medium' }, defaultEngine, lockEngine: false } });
     for (const text of [run.tools.codex_run.description, run.tools.codex_run.parameters.properties.engine.description,
-      run.tools.codex_continue.parameters.properties.engine.description, run.tools.codex_verify.description]) {
+      run.tools.codex_continue.parameters.properties.engine.description]) {
       assert.match(text, new RegExp(`当前新任务默认用 ${name}，省略 engine 就用它；只有用户明确要求换引擎`));
+    }
+    // Verification defaults to the other engine, so its text must not claim the new-task default.
+    for (const text of [run.tools.codex_verify.description, run.tools.codex_verify.parameters.properties.engine.description]) {
+      assert.doesNotMatch(text, /当前新任务默认用/);
     }
   }
   const quota = defaultEngineLine({ defaultEngine: 'codex' }, Date.now() + 3_600_000);
