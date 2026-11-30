@@ -88,7 +88,11 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
     'bird 报 401 或 403 时整个 X 停止。不刷新 Cookie。', '遇 403 停止。X 失败也不兜底。',
     // PR #149 核对：ok、正常、成功这类只修饰本句的限定不按行借用。
     'X：bird 采集成功即可。不要刷新 Cookie，不要换 OpenCLI。', 'X 返回 ok 就写报告。不刷新 Cookie，不换 OpenCLI。',
-    '先看结果是否正常。不运行 refresh-x-cookies。']) {
+    '先看结果是否正常。不运行 refresh-x-cookies。',
+    // 0.9.224 审查：同一行别的句子（别的平台、在后面、讲别的事）里的条件不豁免本句的无条件禁止。
+    '遇到真实拦截（HTTP 403、429、拦截页）立即停止该平台。X 只走 bird，不刷新 Cookie，不换 OpenCLI。',
+    '不刷新 Cookie，不换 OpenCLI。YouTube 遇到 429 就停止。', 'Reddit 遇到登录页就停。X 不刷新 Cookie，不换 OpenCLI。',
+    'YouTube 撞 429 就停。X 不运行 refresh-x-cookies.py。', '时间窗口锁定为 30 天。X 不刷新 Cookie，不换 OpenCLI。']) {
     assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + text), text);
   }
   // 现网 research-routing SKILL.md「X 采集流程」与 LOCAL-USAGE.md 里所有带“不刷新/不换工具/不转 OpenCLI”的句子（2026-11-30 原文）。
@@ -207,6 +211,7 @@ test('built-in web_fetch to walled sites is refused before any request, other ho
     assert.equal(blockedFetchRefusal('web_fetch', { url }), undefined, url);
   }
   assert.equal(blockedFetchRefusal('web_search', { url: 'https://www.reddit.com/' }), undefined);
+  assert.ok(blockedFetchRefusal('web_fetch', { url: 'https://reddit.com./r/a' }), 'trailing-dot host');
   assert.equal(blockedFetchRefusal('web_fetch', '{bad json'), undefined);
   assert.equal(blockedFetchRefusal('web_fetch', {}), undefined);
   assert.equal(blockedFetchRefusal('tool_call', { name: 'web_fetch' }), undefined);

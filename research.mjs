@@ -53,19 +53,21 @@ export function xFlowRefusal(task) {
     xRecoverable } = RESEARCH_TASK_RULES;
   // 反引号不影响判断；跟在“写、说、例如”这类引述词后面的中文引号是在引用别人的话（如说明里“不得写‘不换 OpenCLI’这类话”），
   // 不算本句的禁止；用引号强调的禁止照常判断。
-  // 禁止按句找，拦截类停止条件、网络、OpenCLI 不可用在禁止所在的整行里找（本句限定 xStopQualifier 仍只看本句）：任务书常把条件写在同一行的前一句
-  // （e2e7 seq 55/60 的“这不是 Cookie 问题，不运行 refresh-x-cookies.py”）。不扩到整段：编号列表各项常连成一段，别项的 403 不该豁免这一项。
-  // 可恢复失败（401、bird 失败……）按句算：禁止所在的句子写了它就不豁免（e2e5 seq 43）；别的句子写了它，那句不提供条件，
-  // 但不连累整行，现网说明“bird 失败”一行把网络错误和 401 两类写在同一行。
+  // 禁止按句找，条件默认只看本句；本句带“时、则、就、这、此”这类承接词时，才借同一行它前面的句子（e2e7 seq 55/60 的
+  // “这不是 Cookie 问题，不运行 refresh-x-cookies.py”）。不借后面的句子，也不借讲别的平台的句子（“YouTube 撞 429 就停。X 不刷新 Cookie”
+  // 仍要拒，0.9.224 审查）；不扩到整段：编号列表各项常连成一段，别项的 403 不该豁免这一项。本句限定 xStopQualifier 只看本句。
+  // 可恢复失败（401、bird 失败……）按句算：禁止所在的句子写了它就不豁免（e2e5 seq 43）；被借的句子写了它，那句不提供条件，
+  // 现网说明“bird 失败”一行把网络错误和 401 两类写在同一行。
   let sentence;
   for (const raw of task.replace(/`/g, '').split('\n')) {
     const line = raw.replace(/(写|说|写成|说成|类似|诸如|例如|比如|如|叫做?|称为?)\s*(?:[“「『][^”」』\n]{0,80}[”」』][、，,\s]*)+/g, '$1');
     const sentences = line.split(/[。！？!?]/);
-    const conditions = sentences.filter(s => !xRecoverable.test(s)).join('。');
-    const stop = xStopCondition.test(conditions);
-    const network = xNetworkCondition.test(conditions);
-    const unavailable = xOpenCliUnavailable.test(conditions);
-    sentence = sentences.find(s => {
+    sentence = sentences.find((s, i) => {
+      const conditions = [s, ...(/时|则|就|这|此|命中|上述|以上|停止|否则|如果|若/.test(s) ? sentences.slice(0, i) : [])]
+        .filter(t => !xRecoverable.test(t)).join('。');
+      const stop = xStopCondition.test(conditions);
+      const network = xNetworkCondition.test(conditions);
+      const unavailable = xOpenCliUnavailable.test(conditions);
       const clauses = s.split(/[，,；;：:]/).filter(c => !xNotRecovery.test(c));
       const exempt = !xRecoverable.test(s);
       const stopHere = stop || xStopQualifier.test(s);
@@ -89,7 +91,7 @@ export function blockedFetchRefusal(name, args, direct = false) {
   try { if (typeof args === 'string') parsed = JSON.parse(args); } catch { return; }
   if (name === 'tool_call') return blockedFetchRefusal(parsed?.name, parsed?.arguments, direct);
   if (!RESEARCH_TASK_RULES.blockedFetchTools.includes(name) || typeof parsed?.url !== 'string') return;
-  const host = (url) => { try { return new URL(url).hostname.toLowerCase(); } catch { return ''; } };
+  const host = (url) => { try { return new URL(url).hostname.toLowerCase().replace(/\.$/, ''); } catch { return ''; } };
   let target = host(parsed.url);
   if (target === 'r.jina.ai') {
     const inner = parsed.url.replace(/^[^:/]*:\/\/[^/]+\/+/, '');
