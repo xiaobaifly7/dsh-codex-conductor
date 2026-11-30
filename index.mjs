@@ -41,7 +41,7 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
 const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey } =
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
-const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, awaitingUser, engineOutputPath,
+const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
@@ -5638,10 +5638,44 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return held.length ? { ...decision, messages: entered } : decision;
   });
 
+  // 待交调研报告的最终答复检查，回合结束和 ask_user_question 共用：缺三个小标题或逐源状态原值时返回退回说明并计一次退回
+  // （同一回合最多 2 次）；通过就清除标记。调用方先确认用户没叫停、后台没有任务在跑：派出前和任务在跑时的提问不查。
+  function researchFinalCheck(agent, turn, text) {
+    const entry = researchPending.get(agent?.id);
+    if (!entry) return;
+    const headings = missingResearchHeadings(text);
+    const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
+    if (!headings.length && !states.length) {
+      researchPending.delete(agent.id);
+      saveResearch();
+      return;
+    }
+    if (entry.turn !== turn) Object.assign(entry, { turn, bounces: 0 });
+    if (entry.bounces >= 2) return;
+    entry.bounces += 1;
+    saveResearch();
+    const missing = [headings.length && `小标题${headings.map(h => `「${h}」`).join('')}`,
+      states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
+    return `本会话派过调研采集单，最终答复还缺：${missing}。请先用文字写出最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
+      '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +
+      'source_status 每个来源的状态照抄原值，不要意译。交付文件或向用户提问不能代替这份答复，写完再提问。';
+  }
+
+  function researchQuestionRefusal(agent) {
+    try {
+      if (history.observe(agent)?.userStopped || !inWorkspace(agent?.session?.header?.cwd, cfg.roots) || liveBackground(undefined, { agent })) return;
+      const log = agent.session?.log ?? [];
+      const turn = log.findLast(e => typeof e?.data?.turn === 'number')?.data.turn;
+      if (turn === undefined) return;
+      const message = researchFinalCheck(agent, turn, turnSummary(log, turn).text);
+      return message && `ask_user_question: ${message}`;
+    } catch { return; }
+  }
+
   // 回合结束前的两项检查（宿主每个事件只认一个处理函数，合在一起）；每次最多提醒一项，提醒会让这一回合继续。
   // 防虚报：每个回合最多提醒一次，由它补调用或更正说法。
-  // 调研会话的最终答复（e2e5 第三次没分三部分）：会话有待交调研报告时，最终答复要有三个小标题；能读到引擎单的 engine.json 时，
-  // 逐源状态原值也要原样写出。只是在向用户提问时不查、标记保留；同一回合最多退回 2 次；通过后清除标记。
+  // 调研会话的最终答复（e2e5 第三次没分三部分）：会话有待交调研报告、后台没有任务在跑时，结束回合的答复一律检查，短问句也不豁免
+  // （e2e6 第 2 回合一句“全部做完了”就交文件提问）。见 researchFinalCheck。
   const nudged = new Set();
   ctx.on('agent/turn-stopping', ({ agent, turn }) => {
     try {
@@ -5660,23 +5694,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         nudged.add(key);
         return steer(NUDGE);
       }
-      const entry = researchPending.get(agent.id);
-      if (!entry || awaitingUser(text)) return;
-      const headings = missingResearchHeadings(text);
-      const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
-      if (!headings.length && !states.length) {
-        researchPending.delete(agent.id);
-        return saveResearch();
-      }
-      if (entry.turn !== turn) Object.assign(entry, { turn, bounces: 0 });
-      if (entry.bounces >= 2) return;
-      entry.bounces += 1;
-      saveResearch();
-      const missing = [headings.length && `小标题${headings.map(h => `「${h}」`).join('')}`,
-        states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
-      steer(`[codex-conductor] 本会话派过调研采集单，最终答复还缺：${missing}。请重写最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
-        '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +
-        'source_status 每个来源的状态照抄原值，不要意译。只是要先问用户的，直接把问题写清楚、以问句结尾即可。');
+      const message = researchFinalCheck(agent, turn, text);
+      if (message) steer(`[codex-conductor] ${message}`);
     } catch {}
   });
 
@@ -5749,6 +5768,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (summarizing.has(exec.agent?.id)) {
       const message = `${exec.name}: 这是交接前的摘要回合，不调用任何工具。请直接用文字写交接摘要，写完结束本回合。`;
       return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
+    }
+    // 调研采集单都结束后，规划端常常一句话交文件就提问，回合停在提问上，回合结束检查轮不到（e2e6 seq 242–249）：提问前先查最终答复。
+    if (exec.name === 'ask_user_question' && researchPending.has(exec.agent?.id)) {
+      const message = researchQuestionRefusal(exec.agent);
+      if (message) return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
     }
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。

@@ -14,8 +14,13 @@ export const RESEARCH_TASK_RULES = {
   xNotRecovery: /发帖|点赞|评论|关注|投票|转发|写操作|\bpost\b|\blike\b|\brepost\b|\bfollow\b|\bvote\b|贴进|贴到|写进报告|cookie\s*值|凭据/i,
   // 句子带这些停止条件时，禁止是合规的停止规则或“只刷新一次”的限制。
   xStopCondition: /403|429|rate[- ]?limit|限流|频率限制|登录(?:页|跳转|墙|或验证|\/验证)|(?:强制|要求|需要)登录|验证(?:页|码)|人机验证|需要[^。，,；;]{0,4}验证|captcha|拦截页|interstitial|anti-?bot|锁号|锁定|封号|封禁|suspend|locked|no-results|无结果|没有结果|(?:刷新|重跑|重试)[^。，,；;]{0,6}(?:后|一次)[^。，,；;]{0,4}(?:仍|还|依然)|只(?:刷新|重跑|重试)一次|仅(?:刷新|重跑|重试)一次|(?:刷新|重跑|重试)只做一次|(?:是|为|返回)\s*ok\b|正常|成功/i,
-  // 同句又把可恢复的失败（401、auth、fetch failed、bird 失败……）写成停止条件的，仍是无条件禁止（e2e5 seq 43）。
-  xRecoverable: /401|\bauth|fetch failed|unreachable|网络错误|超时|timeout|不是\s*ok|非\s*ok|not ok|(?:任何|所有|一切)[^。，,；;]{0,6}(?:错误|失败|异常|报错)|bird\s*(?:报错|失败|出错)/i,
+  // 网络或代理错误先查代理、不刷新 Cookie（X 采集流程第 2 条，LOCAL-USAGE 第 76 行），所以这类条件下“不刷新 Cookie”合规（e2e6 seq 49/50）；
+  // 不换 OpenCLI 不在此列：代理为 none 或重跑仍失败时要用 OpenCLI search 兜底。
+  xNetworkCondition: /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket hang up|unreachable|网络错误|网络或代理|连接类|连接错误|连不上|超时|timeout|代理|proxy/i,
+  // OpenCLI 本身不可用时（daemon 未运行、profile 不唯一）不调用 OpenCLI 是合规的（X 采集流程第 4 条）。
+  xOpenCliUnavailable: /daemon|profile|不可用|unavailable|未运行|未安装/i,
+  // 同句又把可恢复的失败（401、auth、bird 失败、不是 ok……）写成停止条件的，仍是无条件禁止（e2e5 seq 43）。
+  xRecoverable: /401|\bauth|不是\s*ok|非\s*ok|not ok|(?:任何|所有|一切)[^。，,；;]{0,6}(?:错误|失败|异常|报错)|bird\s*(?:报错|失败|出错)/i,
   // 派过调研采集单后，最终答复必须有的小标题（每组任一写法即可；英文会话认英文标题）。
   finalHeadings: [['来源原话', 'Source quotes', 'Quotes from sources'], ['已核实事实', 'Verified facts'],
     ['个人看法', 'Personal views?', 'Personal opinions?', 'My view', 'Opinion']],
@@ -30,13 +35,20 @@ export const researchTask = (task) => researchEngineTask(task) || researchSocial
 
 export function xFlowRefusal(task) {
   if (!researchEngineTask(task)) return;
-  const { xRefreshBanned, xOpenCliBanned, xNotRecovery, xStopCondition, xRecoverable } = RESEARCH_TASK_RULES;
-  const sentence = task.split(/[。！？!?\n]/).find(s =>
-    s.split(/[，,；;：:]/).some(c => (xRefreshBanned.test(c) || xOpenCliBanned.test(c)) && !xNotRecovery.test(c)) &&
-    !(xStopCondition.test(s) && !xRecoverable.test(s)));
+  const { xRefreshBanned, xOpenCliBanned, xNotRecovery, xStopCondition, xNetworkCondition, xOpenCliUnavailable, xRecoverable } = RESEARCH_TASK_RULES;
+  // 反引号不影响判断；中文引号里引用的是别人的话（如说明里“不得写‘不换 OpenCLI’这类话”），不算本句的禁止。
+  const sentence = task.replace(/`/g, '').split(/[。！？!?\n]/).find(raw => {
+    const s = raw.replace(/“[^”\n]{0,80}”|「[^」\n]{0,80}」|『[^』\n]{0,80}』/g, '');
+    const clauses = s.split(/[，,；;：:]/).filter(c => !xNotRecovery.test(c));
+    const recoverable = xRecoverable.test(s);
+    const stop = xStopCondition.test(s) && !recoverable;
+    return (clauses.some(c => xRefreshBanned.test(c)) && !stop && !(xNetworkCondition.test(s) && !recoverable)) ||
+      (clauses.some(c => xOpenCliBanned.test(c)) && !stop && !(xOpenCliUnavailable.test(s) && !recoverable));
+  });
   if (sentence === undefined) return;
   return `codex_run: last30days 引擎单的任务书无条件禁止了 X 的恢复步骤：「${sentence.trim().slice(0, 120)}」。` +
-    '正确做法：source_status.x 不是 ok（no-results 除外）时，先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败再用 OpenCLI twitter search。' +
+    '正确做法：fetch failed、ECONNRESET、unreachable 这类网络或代理错误先看 stderr 的 [run.ps1] proxy:，env 或 wininet 时只重跑 X 一次、不刷新 Cookie；' +
+    '其他不是 ok（no-results 除外）的情况先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败（或代理为 none）再用 OpenCLI twitter search。' +
     '只有 403/429 或 rate-limited、登录或验证页、anti-bot 拦截页、锁号才整个 X 停止。改这一句：把停止限定在这些情形，或改成“刷新后仍失败才换 OpenCLI”；' +
     '只刷新一次、遇拦截停止、不用 OpenCLI 做写操作这些约束照常保留。';
 }
@@ -46,14 +58,6 @@ export function missingResearchHeadings(text) {
   return RESEARCH_TASK_RULES.finalHeadings.filter(names =>
     !new RegExp(`^[ \\t>]*(?:(?:#{1,6}|[-*+•]|\\*\\*|__|【|[一二三四五六七八九十\\d]+[、.．)）])[ \\t]*)*(?:${names.join('|')})`, 'imu').test(text ?? ''))
     .map(names => names[0]);
-}
-
-// 最终答复是在向用户提问或等用户选择（短，且以问句结尾或明说在等）：这次不检查格式。
-export function awaitingUser(text) {
-  const t = String(text ?? '').trim();
-  if (!t || t.length > 400) return false;
-  return /[?？][\s)）」”"'*_`]*$/u.test(t) ||
-    /请(?:你)?(?:选择|确认|回复|告诉我)|选哪|你选|要不要|是否(?:需要|继续)|等你(?:确认|选择|回复)|which (?:one|option)|let me know|please (?:confirm|choose)/iu.test(t);
 }
 
 // 引擎单 --output 指向的 engine.json；相对路径按任务 cwd，/、\、~ 开头的原样返回（之后按非本机盘符跳过）。
