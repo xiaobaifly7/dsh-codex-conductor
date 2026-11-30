@@ -27,7 +27,7 @@ const { runtimeIdentity, loadedRecord, pidReused, registerRuntimeTool, queryWith
   REPEAT_FAILURE_DEFAULTS, validRepeatFailureField } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
 const { registerResumeRequests, registerAutoWake } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
 const { geminiWrite } = await import(new URL(`./gemini.mjs${reloadQuery}`, import.meta.url));
-const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, codexQuotaUntil } =
+const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, codexQuotaUntil } =
   await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
 const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
@@ -946,6 +946,16 @@ function failureReceipt(value, cause) {
     (files > 0 ? '先用 git status 或对比文件确认现状。' : '');
 }
 
+// 核验员把原验收条目改写着报、没按核验清单逐条回报时，必验条目对不上任何一行，codex_review 会拒绝；结束时就说清，免得规划端以为插件没关联上。
+function unmappedVerificationAdvice(value) {
+  const acceptance = value.context?.acceptance;
+  const rows = (value.structured ?? value.report)?.criteria;
+  if (!Array.isArray(acceptance) || !Array.isArray(rows)) return '';
+  const missing = acceptance.flatMap((item, i) => /^原验收第 \d+ 条（必须实测）/.test(item) && !reportRowOf(acceptance, rows, i + 1) ? [i + 1] : []);
+  return missing.length ? `\n这份核验报告 ${rows.length} 行、核验清单 ${acceptance.length} 条，没有逐条对应：清单第 ${missing.join('、')} 条（必验）找不到对应行，` +
+    `不能作为原任务必验条目的依据。需要时对 ${value.context.verification_of} 再派 codex_verify，focus 写明“criteria 按核验清单逐条回报，条数与清单相同”。` : '';
+}
+
 function blockedVerificationAdvice(value) {
   const source = value.context?.verification_of;
   if (!source) return '';
@@ -968,7 +978,9 @@ function blockedVerificationAdvice(value) {
 // readOnly：这次是不是只读任务；host_access=true、write=false 的任务沙箱是 danger-full-access，只能由调用方告知
 export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false } = {}) {
   const blocking = blockingState(value);
-  if (blocking.next_action === 'done') return `独立核验已记录（${value.verification_status}）。本轮已关闭；完整依据可用 codex_output artifact=review 重读。`;
+  if (blocking.next_action === 'done') return `独立核验已记录（${value.verification_status}）。本轮已关闭；完整依据可用 codex_output artifact=review 重读。` +
+    (emptyResult(value) ? `注意：这一单交付的是空结果（报告：「${String(emptyResult(value)).slice(0, 80)}」），核验确认的是空结果属实，不是取到了内容。` +
+      '向用户汇报写“核验通过但结果为空”，并说明缺了什么，不要说成验收全部通过。' : '');
   if (value.error_kind === 'provider_permanent') {
     const target = value.context?.verification_of;
     // 执行端锁定 Gemini 时改传 engine 不生效，照旧建议换 Codex 只会让规划端接着派注定失败的 Gemini 任务。
@@ -1008,7 +1020,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       : '检测到范围外或与其他任务重叠的仓库变化，请核对验收证据。')
       : value.verification_integrity === 'unavailable' ? 'Git 状态完整性比对不可用（例如非 Git 目录或查询超时）。' : '') +
     (value.verification_unchecked_files > 0 ? `有 ${value.verification_unchecked_files} 个文件的内容未比对，请核对对应验收证据。` : '') +
-    `先机械核对抽查条数、出处与证据是否齐全，再按原任务验收标准用 codex_review 记录原任务 ${value.context.verification_of}（核验任务本身不复核、不再核验）；发现不属实或无法确认的结论时记录差距，不把核验结束当作全部通过。` + blockedVerificationAdvice(value);
+    `先机械核对抽查条数、出处与证据是否齐全，再按原任务验收标准用 codex_review 记录原任务 ${value.context.verification_of}（核验任务本身不复核、不再核验）；发现不属实或无法确认的结论时记录差距，不把核验结束当作全部通过。` + blockedVerificationAdvice(value) + unmappedVerificationAdvice(value);
   if (plannerReads === 'products') return nextStep(value, acceptance, resumed, { readOnly, plannerAnswers, ownerDecisions })
     .replace('用只读检查逐条核验', '先对产物做机械核对，逐条检查')
     .replace('先用 git status 或对比文件确认现状', '先用 git status 核对文件列表，内容核对交给 codex_verify')
@@ -1122,12 +1134,23 @@ const MARK = { met: '✓', not_met: '✗', blocked: '⛔' };
 // 每条证据最多显示的字数：Codex 的答复本来就不是完成证据，全文留在 runner 任务目录的 last_message.txt
 const EVIDENCE_LIMIT = 800;
 
+// 报告概述里写明没取到内容（11-30 4148c8e6：取得正文 0 篇、评论 0 条的单核验通过，被规划端汇报成“所有验收条目都通过”）。
+// shortcut: 只看报告 summary 的措辞；执行端没写明为空时识别不到，要可靠得给报告加结构化字段。
+const EMPTY_RESULT = /空结果|零记录|结果为空|(?:取得|采到|拿到|获取|读到)[^。；\n]{0,16}?(?:均为|为|共)?\s*(?<![\d.])(?:0|零)\s*(?:条|篇|个|帖|项)|未(?:能)?(?:取得|采到|拿到|获取)[^。；\n]{0,10}(?:正文|评论|帖子|数据|内容|记录|结果)/;
+export const emptyResult = (value) => {
+  const summary = (value?.structured ?? value?.report)?.summary;
+  return typeof summary === 'string' ? summary.match(EMPTY_RESULT)?.[0] : undefined;
+};
+// 同一完成任务已完成几次独立核验（自动核验也算）后，不再接受手动 codex_verify。
+const VERIFY_LIMIT = 3;
+const READBACK_TASK = /(?:原样|逐字|全文|原文|正文|内容要点)[^。\n]{0,20}(?:贴|带回|搬|打印|交回|回报)|(?:贴|带回|搬运|交回)[^。\n]{0,12}(?:正文|全文|原文|内容)/;
+const TASK_PATH = /(?:[A-Za-z]:[\\/]|\/)?[\w.-]+(?:[\\/][\w.-]+)+\.[A-Za-z0-9]+/g;
 function continuationError(message) {
   return new Error(`续接未启动：${message}\ncontinuation_ready=false`);
 }
 
 // 一行摘要，任务表的 detail 和结果第一行都以它开头，如 completed · 12 met / 1 blocked · 3 files · 148 s
-function summaryLine(value) {
+export function summaryLine(value) {
   const criteria = value.report?.criteria ?? [];
   const counts = Object.keys(MARK).map((s) => [s, criteria.filter((c) => c.status === s).length])
     .filter(([, n]) => n).map(([s, n]) => `${n} ${s}`).join(' / ');
@@ -1135,7 +1158,7 @@ function summaryLine(value) {
   const done = value.status === 'completed';
   const summary = [String(value.status), done ? counts : value.error_kind, done && files !== undefined && `${files} files`,
     typeof value.duration_s === 'number' && `${Math.round(value.duration_s)} s`,
-    ['verified', 'accepted_deviations'].includes(value.verification_status) && `已核验 ${value.verification_status}`,
+    ['verified', 'accepted_deviations'].includes(value.verification_status) && `已核验 ${value.verification_status}${emptyResult(value) ? '（结果为空）' : ''}`,
     done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_attention' && '待关注',
     done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_verification' && '待核验',
     done && value.verification_status === 'needs_changes' && '核验待修',
@@ -1559,6 +1582,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const row = i >= 0 ? reportRowOf(acceptance, full.structured.criteria, i + 1) : undefined;
     return row?.status === 'not_met' ? { job_id: latest.job_id, row: i + 1 } : undefined;
   }
+  // 续接没改任何文件、上一轮已核验通过且必验条目判 met：产物就是上一轮核验过的那份，必验条目沿用那次核验，不再自动派核验。
+  // 11-30 b2327440：两单 0 文件的续接各被自动核验一次，其中一次把显示占位误判成正文缺词，又引出 3 单返工、约 6 分钟。
+  async function verifiedUnchangedParent(job, signal) {
+    const parentId = parentOf(job);
+    const required = mustVerifyCriteria(job);
+    if (!parentId || !required.length || job.files_changed_total !== 0 || job.files_changed?.length || job.write_paths?.length) return false;
+    const parent = await conductor.waitJob(parentId, 0, signal).catch(() => undefined);
+    const review = parent?.verification;
+    if (!review || !['verified', 'accepted_deviations'].includes(review.status) || unknownState(parent) ||
+        !owns(job.context?.owner, parent.context?.owner) || !Array.isArray(parent.context?.acceptance) || !Array.isArray(review.criteria)) return false;
+    return required.every(({ criterion }) => {
+      const at = parent.context.acceptance.indexOf(criterion);
+      return at >= 0 && parent.context.acceptance.lastIndexOf(criterion) === at &&
+        review.criteria.some(c => c?.index === at + 1 && c.status === 'met');
+    });
+  }
   async function criterionSupport(source, owner, log, signal, checkOpen, strictLookup = false) {
     const flagged = flaggedCriteria(source);
     const required = mustVerifyCriteria(source);
@@ -1568,6 +1607,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const openTargets = checkOpen ? targets : new Map();
     if (!flagged.length && !required.length) return { support, openSupport };
     const add = (map, key, kind) => { (map[key] ??= []).includes(kind) || map[key].push(kind); };
+    if (await verifiedUnchangedParent(source, signal)) for (const f of required) add(support, f.key, 'must_verify');
     if (hasUserReply(log, source, owner, cfg.autoResume.message)) {
       for (const f of flagged) add(support, f.key, 'user');
       for (const key of openTargets.keys()) add(openSupport, key, 'user');
@@ -1608,6 +1648,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       job.finished_at > (source.finished_at ?? 0) &&
       (job.context?.verification_of ? unit.has(job.context.verification_of) : unit.has(job.job_id)));
     const status = jobStatusLookup(signal);
+    const unmapped = new Map();
     for (const job of later.slice(0, 10)) {
       const full = await lookup(status(job.job_id));
       if (!full) continue;
@@ -1633,6 +1674,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             key = matches[0].key;
           }
           const row = key && reportRowOf(acceptance, report.criteria, i + 1);
+          // 核验报告没按核验清单逐条回报（11-30 有 3 单把原验收条目改写着报），必验条目对不上，回执要说清原因。
+          if (!row && required.some(f => f.key === key)) unmapped.set(full.job_id, { job_id: full.job_id, rows: report.criteria.length, items: acceptance.length });
           if (row && openTargets.has(key)) add(openSupport, key, 'verification');
           if (row?.status !== 'met') return;
           if (flagged.some(f => f.key === key)) add(support, key, 'verification');
@@ -1652,7 +1695,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }
       }
     }
-    return { support, openSupport, runningVerification };
+    return { support, openSupport, runningVerification, unmappedVerifications: [...unmapped.values()] };
   }
   async function undecidedOwnerBlockers(source, owner, signal, blockers = source.structured?.blockers) {
     const pending = new Set(ownerBlockerIds(blockers));
@@ -2268,13 +2311,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 组装出错会让所有请求失败，所以 text 里不抛错（plannerPrompt 读不了就返回空）
   let plannerInjected = false;
   if (plannerFile) try {
-    const engineGuide = !cfg.gemini ? '' : cfg.lockEngine ? `- ${engineGuidance(cfg)}`
-      : plannerPrompt(fileURLToPath(new URL('./engine-prompt.md', import.meta.url)));
+    const enginePrompt = !cfg.gemini || cfg.lockEngine ? '' : plannerPrompt(fileURLToPath(new URL('./engine-prompt.md', import.meta.url)));
+    // 每次组装都写实际生效的默认引擎（含 Codex 额度用完后的改派），不只给一般建议。
+    const engineGuide = () => !cfg.gemini ? '' : cfg.lockEngine ? `- ${engineGuidance(cfg)}` : `- ${defaultEngineLine(cfg, codexQuota)}\n${enginePrompt}`;
     // 组装时 context.scope 就是当前会话的 agent；直接执行的会话不注入规划要求，改为说明当前模式。
     ctx.get?.('systemPrompt')?.section({ name: 'codex-conductor:planner', order: 10100, interpolate: false,
       text: (context) => {
         try { if (directMode(context?.scope?.id)) return DIRECT_SECTION; } catch {}
-        return [PLANNER_WORKFLOW, plannerSection([engineGuide, plannerPrompt(plannerFile)].filter(Boolean).join('\n\n'))].filter(Boolean).join('\n\n');
+        return [PLANNER_WORKFLOW, plannerSection([engineGuide(), plannerPrompt(plannerFile)].filter(Boolean).join('\n\n'))].filter(Boolean).join('\n\n');
       } });
     plannerInjected = Boolean(ctx.get?.('systemPrompt'));
   } catch (error) {
@@ -2375,6 +2419,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (cfg.autoVerify === 'off' || disposed) return value;
     const id = value.job_id;
     if (!eligibleForAutoVerification(value)) return value;
+    if (!flaggedCriteria(value).length && await verifiedUnchangedParent(value, exec?.signal)) return value;
     const owner = lastSuccessor(aliases, value.context.owner) ?? value.context.owner;
     const ownerAgent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
     // Catch-up cannot infer a stop boundary from an unloaded owner's ID alone.
@@ -3546,12 +3591,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   const waitSecondsDescription = `未登记 Harness 后台任务时最多等待的秒数，默认 ${cfg.waitSeconds}。` +
     '登记成功时直接返回任务号；' + WAIT_GUIDANCE + '未登记后台时中止派单的同步等待仍会取消该 Codex 任务。';
-  const engineParameter = cfg.lockEngine ? { ...ENGINE_PARAMETER, description: engineGuidance(cfg) } : ENGINE_PARAMETER;
+  const engineParameter = { ...ENGINE_PARAMETER, description: engineGuidance(cfg) };
   const runTool = {
     ...PRESENT.codex_run,
     presentCall: (args) => PRESENT.codex_run.presentCall({ host_access: cfg.defaultHostAccess === true, ...args }),
     name: 'codex_run',
-    description: '把任务交给 Codex 或 Gemini。' + (cfg.lockEngine ? engineGuidance(cfg) : ENGINE_GUIDANCE + ` 新任务省略 engine 时用默认 ${cfg.defaultEngine}。`) + WAIT_GUIDANCE +
+    description: '把任务交给 Codex 或 Gemini。' + engineGuidance(cfg) + WAIT_GUIDANCE +
       '同一任务书连续失败时不要原样重派，先读失败回执，按失败类别处理。' +
       (cfg.convergenceGuard ? '同一交付链连续两轮卡在相同条目且参数未变时，仅凭 rerun_after_change 最多再试一次。' : '') +
       '一单一个可独立验收的结果，超过 8 条按共同前置拆单；彼此独立、各自可验收的工作可以拆成多单并行。' +
@@ -3631,6 +3676,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
       const unknown = Object.keys(args ?? {}).filter(key => !Object.hasOwn(runTool.parameters.properties, key));
       if (unknown.length) throw new Error(`codex_run: 未知参数 ${unknown.join(', ')}；codex_run 的任务正文写在 task，不是 prompt/message/content`);
+      // 只在可能是读回单时才 await，免得普通派单多让出一拍、打乱与 gemini_write 的启动互斥。
+      const readback = readbackCandidate(args) ? await readbackRefusal(args, exec) : undefined;
+      if (readback) throw new Error(readback);
       if (args.fresh !== undefined && typeof args.fresh !== 'boolean') throw new Error('codex_run: fresh 必须是布尔值');
       if (args.model !== undefined && (typeof args.model !== 'string' || !args.model.trim())) throw new Error('codex_run: model 必须是非空字符串');
       // 配置的模型带提供方前缀时，网关按前缀选通道；3 单裸名 gpt-6.2 被转到未登录的通道，各自重试了 10 分钟。
@@ -3881,6 +3929,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (existing) {
           receipt.resolve({ value: existing, existing: true });
           return reuseVerification(id, existing);
+        }
+        if (!automatic && cfg.verificationReuse) {
+          // 原任务结束后就不再变（返工是新的续接单），同一单反复核验只会重复同样的结论；设上限，免得因格式对不上一直重派。
+          const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), verification_of: id, limit: 20 }, exec?.signal).catch(() => undefined);
+          const done = (Array.isArray(page?.jobs) ? page.jobs : []).filter(job => job.execution_status === 'completed' && job.finished_at > (source.finished_at ?? 0));
+          if (done.length >= VERIFY_LIMIT) {
+            throw new Error(`codex_verify: ${id} 已完成 ${done.length} 次独立核验（${done.map(job => job.job_id).join('、')}），不再派第 ${done.length + 1} 次。` +
+              '按已有核验结论用 codex_review 记录：仍缺依据的条目改记 needs_changes，或用 accepted_deviations 保留原状态并写明原因；向用户如实说明哪一条没核验成。');
+          }
         }
         const writers = await verificationWriters(source, exec?.signal);
         if (writers.length) {
@@ -4257,6 +4314,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   });
 
   const continuations = new Map();
+  const CONTINUE_PARAMS = ['job_id', 'engine', 'answers', 'resolution', 'acceptance_needs', 'expect_blocked', 'rerun_after_change', 'fresh', 'verify_previous', 'wait_seconds'];
   ctx.tools.register({
     name: 'codex_continue',
     description: (cfg.ownerDecisions === 'planner' || cfg.plannerAnswers ? '在规划端回答阻塞问题或环境条件已改变后续接原任务；' : '在用户回答阻塞问题或环境条件已改变后续接原任务；') +
@@ -4285,6 +4343,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     output: OUTPUT,
     async execute(args, exec) {
       checkEngine(args?.engine);
+      // 未声明的参数以前被静默丢弃：11-30 规划端传 task 要执行端贴回正文、传 write:false 当只读，续接却按原任务书重做了一遍。
+      const unknown = Object.keys(args ?? {}).filter(key => !CONTINUE_PARAMS.includes(key));
+      if (unknown.length) throw continuationError(`codex_continue: 不接受 ${unknown.join('、')}。续接沿用原任务书、验收标准、write 和 scope，这些参数不会生效。` +
+        '返工时把要修正的具体缺陷写进 resolution；要换任务书、改成只读或换验收标准，用 codex_run 新开一单；只是要看已有产物，直接用 read / grep 读文件，不必派单读回。');
       if (typeof args?.job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args.job_id)) throw continuationError('codex_continue: job_id 无效；请先用 codex_jobs 找回原任务的 runner 编号，再对它续接，不要因为这个报错另开新单');
       const owner = exec?.agent?.id;
       if (!owner) throw continuationError('codex_continue: 当前调用没有会话 ID');
@@ -5248,6 +5310,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const guardError = (exec, error) => inWorkspace(sessionCwd(exec), cfg.roots)
     ? cfg.plannerReads === 'products' ? `[codex-conductor] 护栏判定出错。${PRODUCT_DENY_HINT}`
       : `[codex-conductor] 护栏判定出错，已拒绝：${error?.message ?? error}` : undefined;
+  // 只读单的任务只是把本会话已完成任务的产物原样贴回：规划端能直接读，不必派单（11-30 X、Reddit 两会话各为此多派 2–3 单并挂核验）。
+  // shortcut: 只认任务书里写出的路径和“原样/全文…贴回”这类说法；任务书改写成别的说法时不拦，等真实漏网样本再扩词。
+  const readbackCandidate = (args) => cfg.plannerReads === 'products' && args?.write !== true && typeof args?.task === 'string' && READBACK_TASK.test(args.task);
+  async function readbackRefusal(args, exec) {
+    if (!exec?.agent?.id) return;
+    const [cwd, directories] = productReadLocation(exec);
+    const base = typeof args.cwd === 'string' && args.cwd ? args.cwd : cwd;
+    const files = [...new Set(args.task.match(TASK_PATH) ?? [])].map(file => file.replace(/[.:]+$/, ''));
+    const readable = [];
+    for (const file of files) {
+      const target = path.isAbsolute(file) || /^[A-Za-z]:[\\/]/.test(file) ? file : `${base.replace(/[\\/]+$/, '')}/${file}`;
+      let denied;
+      try { denied = await productReads.check({ ...exec, name: 'read', arguments: { path: target } }, cwd, directories); } catch { continue; }
+      if (denied === undefined) readable.push(file);
+    }
+    if (!readable.length) return;
+    return `codex_run: 这一单只是把已有产物读回：${readable.join('、')} 是本会话已完成任务的产物，规划端直接用 read / grep 读，` +
+      '不必派单读回，也不必给读回单挂核验。要 Codex 在这些产物上再加工（改写、汇总、补核），把要做的事写进 task，write 按需要传。';
+  }
   const productReadLocation = (exec) => {
     const cwd = ctx.get?.('workingDirectory')?.get(exec.agent.session) ?? sessionCwd(exec);
     const location = ctx.get?.('sessionPersistence')?.locate?.(exec.agent.session.header);

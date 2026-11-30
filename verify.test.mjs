@@ -11,6 +11,7 @@ after(() => {
   rmSync(localAppData, { recursive: true, force: true });
 });
 const { apply, nextStep, normPath } = await import('./index.mjs');
+const { defaultEngineLine } = await import('./engines.mjs');
 const schema = JSON.parse(readFileSync(new URL('./report.v2.schema.json', import.meta.url), 'utf8'));
 const exec = { agent: { id: 'verify-session', session: { header: { cwd: '/work/planner' }, log: [] } } };
 const acceptance = ['核对原任务书及产物', '逐条核实结论的原始出处'];
@@ -1078,6 +1079,21 @@ test('verifyEngine sends verifications to Codex with verifyServiceTier while loc
   assert.equal(option(starts[1].argv, '--engine'), 'gemini');
   assert.ok(!starts[1].argv.includes('--service-tier'));
   assert.match(JSON.stringify(moved), /本单已改派 Gemini/);
+});
+
+test('unlocked engine guidance names the configured default instead of suggesting Codex', () => {
+  // 未锁定时以前只写“常规工程用 Codex”：默认改成 Gemini 后，规划端照这句显式传 engine: "codex"，覆盖了配置。
+  for (const [defaultEngine, name] of [['gemini', 'Gemini'], ['codex', 'Codex']]) {
+    const run = harness({ config: { gemini: { command: gemini.command, model: 'gemini-4-neon-medium' }, defaultEngine, lockEngine: false } });
+    for (const text of [run.tools.codex_run.description, run.tools.codex_run.parameters.properties.engine.description,
+      run.tools.codex_continue.parameters.properties.engine.description, run.tools.codex_verify.description]) {
+      assert.match(text, new RegExp(`当前新任务默认用 ${name}，省略 engine 就用它；只有用户明确要求换引擎`));
+    }
+  }
+  const quota = defaultEngineLine({ defaultEngine: 'codex' }, Date.now() + 3_600_000);
+  assert.match(quota, /当前新任务默认用 Codex（Codex 额度用完，预计 .+ 恢复，这期间可接替的新任务实际改派 Gemini）/);
+  assert.doesNotMatch(defaultEngineLine({ defaultEngine: 'codex' }, Date.now() - 1), /额度/);
+  assert.doesNotMatch(readFileSync(new URL('./engine-prompt.md', import.meta.url), 'utf8'), /常规工程和原 Codex 线程续接用 Codex/);
 });
 
 test('lockEngine runs every task, continuation and verification on Gemini with the configured model', async () => {
