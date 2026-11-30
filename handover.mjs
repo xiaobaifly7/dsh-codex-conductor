@@ -1264,7 +1264,9 @@ export function createHistoryTracker({ directory, threshold, contextThreshold = 
       // 子代理读大文件时上下文同样会很大，但它们不交接。
       if (floorLimit > 0 && agent.session?.header?.origin !== 'subagent') {
         const floor = prompts.length >= FLOOR_WINDOW ? Math.min(...prompts.map((p) => p.tokens)) : undefined;
-        Object.assign(value, { floor, contextThreshold: floorLimit, contextFull: floor >= floorLimit && prompts.some((p) => p.compressed) });
+        // DSH rejects tool values holding undefined (codex_runtime adds this object), so leave floor out until it is known.
+        Object.assign(value, { ...(floor !== undefined ? { floor } : {}), contextThreshold: floorLimit,
+          contextFull: floor >= floorLimit && prompts.some((p) => p.compressed) });
         if (value.contextFull) value.suggest = true;
       }
       const previous = sessions[agent.id];
