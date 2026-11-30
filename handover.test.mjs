@@ -1431,6 +1431,50 @@ test('the old session writes a hand-over summary in a tool-less turn after its g
   assert.equal((await h.request({ sessionId: h.agent('session-D').id }, { summaryMinutes: 1 })).steps.summary, 'unavailable');
 });
 
+test('a summary-turn step carrying a user message or task notice is let through and the hand-over is given back', async (t) => {
+  const { summarizing, summaryStepRejected } = await import('./handover.mjs');
+  const prompt = { source: { kind: 'user', via: 'codex-conductor-handover-summary' } };
+  const notice = { id: 'n1', source: { kind: 'tool-jobs' } };
+  // 过了时限的摘要回合：只带摘要提示的步骤照旧被拒；带着任务通知的步骤放行（宿主拒绝会丢掉它认领的消息），并退出摘要状态。
+  summarizing.set('session-Q', { deadline: Date.now() - 1, steps: 0, expired: true });
+  assert.equal(summaryStepRejected('session-Q', undefined, [prompt]), true);
+  assert.equal(summaryStepRejected('session-Q', undefined, [prompt, notice]), false);
+  assert.equal(summarizing.has('session-Q'), false, 'tools are no longer refused for the turn that now handles the notice');
+  // 交接流程：摘要回合中途来了一条用户消息，交接放弃、暂停的目标恢复、不建继任会话。
+  const h = host(t);
+  const a = h.agent('session-A');
+  h.goalsByAgent.set(a, { id: 'G1', revision: 1, phase: 'active', objective: '继续排查', roundsStarted: 0, maxGoalRounds: 5 });
+  a.followup = (message) => {
+    a.status = 'running';
+    a.session.log.push({ type: 'turn/start', data: { turn: 2 } }, { type: 'user/message', data: { id: message.id, content: message.content, source: message.source } });
+    setTimeout(() => assert.equal(summaryStepRejected('session-A', undefined, [{ id: 'u1', source: { kind: 'user' } }]), false), 20);
+  };
+  const result = await h.request({ sessionId: 'session-A' }, { summaryMinutes: 1, summaryOptions: { pollMs: 5 } });
+  assert.deepEqual([result.status, result.reason, result.steps.summary, result.steps.predecessorGoal, h.goalsByAgent.get(a).phase, h.aliases.successor('session-A'), summarizing.has('session-A')],
+    ['refused', 'turn_running', 'interrupted', 'resumed', 'active', undefined, false]);
+});
+
+test('an automatic hand-over of a session without an active goal tells the successor to wrap up and wait for the user', async (t) => {
+  for (const goal of [undefined, { id: 'G1', revision: 3, phase: 'complete', objective: '已完成的目标' }]) {
+    const h = host(t);
+    writeFileSync(h.aliases.file, '{"links":{}}');
+    const a = h.agent('session-A');
+    if (goal) h.goalsByAgent.set(a, goal);
+    const auto = await h.request({ sessionId: 'session-A', origin: 'auto' });
+    assert.deepEqual([auto.status, auto.steps.successorGoal], ['handed_over', 'none']);
+    assert.equal(h.goalsByAgent.get(h.agents.get(auto.to)), undefined);
+    const text = h.prompts[0].content[0].text;
+    assert.match(text, /这是插件自动交接，原会话没有在推进的目标[^\n]*处理完待收尾任务后等用户指示/);
+    assert.doesNotMatch(text, /按交接单里的目标创建|直接按它推进/);
+    assert.match(readFileSync(auto.briefPath, 'utf8'), /## 下一步\n未指定。原会话没有在推进的目标，这次是自动交接：先完成“待收尾”，然后等用户指示/);
+  }
+  // 用户或规划端自己发起的交接不受影响。
+  const manual = host(t);
+  manual.agent('session-B');
+  await manual.request({ sessionId: 'session-B' });
+  assert.match(manual.prompts[0].content[0].text, /按交接单里的目标创建后继续推进/);
+});
+
 test('recent instructions come from the whole chain, and archives written by older versions drop hand-over briefs and restart boilerplate', async (t) => {
   const h = host(t);
   const a = h.agent('session-A');

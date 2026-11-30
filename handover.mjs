@@ -352,7 +352,7 @@ const truncated = (total, shown) => (shown < total ? [`（已截断，共 ${tota
 
 // 交接单除“旧会话写的交接摘要”一节外，都用插件和 runner 已有的记录、旧会话日志机械生成，不经模型。
 export function buildBrief({ from, to, at, cwd, goal, jobs, pending, since, note, origin = 'file', requestedAt = at, autoContinue,
-  successorGoal, context, instructionArchive, instructionError, transcripts, transcriptError, sessionRead = false, summary, limit = BRIEF_LIMIT }) {
+  successorGoal, context, instructionArchive, instructionError, transcripts, transcriptError, sessionRead = false, summary, waitForUser = false, limit = BRIEF_LIMIT }) {
   const running = jobs.filter((j) => (j.execution_status ?? j.status) === 'running');
   const open = (j) => (j.execution_status ?? j.status) === 'running' || pending.unreviewed.includes(j.job_id) || pending.needsChanges.includes(j.job_id);
   // 表里只放任务号（job_id）：续接、核验、验收都靠它。线程号只列给需要带 resume 返工的任务，免得被当成任务号。
@@ -384,7 +384,9 @@ export function buildBrief({ from, to, at, cwd, goal, jobs, pending, since, note
   const instructions = context?.instructions ?? [];
   const items = fit(instructions.map((m) => `- ${m.at}：${m.text.replace(/\n/g, '\n  ')}`), 8000);
   const sections = [
-    { priority: 1, title: '下一步', lines: ['## 下一步', note ? note : '未指定；按目标继续，先完成“待收尾”。'] },
+    { priority: 1, title: '下一步', lines: ['## 下一步', note ? note
+      : waitForUser ? '未指定。原会话没有在推进的目标，这次是自动交接：先完成“待收尾”，然后等用户指示，不要自行开始新工作。'
+      : '未指定；按目标继续，先完成“待收尾”。'] },
     ...(summary?.text ? [{ priority: 1.5, title: '旧会话写的交接摘要', lines: ['## 旧会话写的交接摘要',
       `旧会话按它的完整上下文在交接前写成（${summary.at ?? at}）；与任务记录或用户指令冲突时，以记录和用户原话为准。`, '', clip(summary.text, 6000)] }] : []),
     { priority: 2, title: '目标', lines: goalSection },
@@ -423,7 +425,8 @@ export function buildBrief({ from, to, at, cwd, goal, jobs, pending, since, note
       '- 先用 get_goal、codex_jobs（session_id="current"）核对现状；',
       '- 先处理“待收尾”里的待验收 / 需修改任务；',
       '- 已完成的任务不要重派；要改动时优先续接原任务而不是新开；',
-      '- 有“下一步”时直接按它推进，不要为确认方向而向用户提问；只有遇到交接单和目标都没有覆盖、且会实质影响结果的取舍时才提问；',
+      waitForUser ? '- 原会话没有在推进的目标：处理完“待收尾”后等用户指示，不要自行创建目标或开始新工作；'
+        : '- 有“下一步”时直接按它推进，不要为确认方向而向用户提问；只有遇到交接单和目标都没有覆盖、且会实质影响结果的取舍时才提问；',
       '- 旧会话已冻结，不要尝试在旧会话里操作。'] },
   ];
   const header = (omitted) => [`# Codex 指挥交接单：${from} → ${to}`, '',
@@ -448,7 +451,7 @@ export function buildBrief({ from, to, at, cwd, goal, jobs, pending, since, note
 }
 
 // loopx：原会话由 LoopX 续跑、绑定已挪到本会话时传入。消息以 /loopx 开头，宿主把它当作 loopx 技能调用，LoopX 由此在本会话接着续跑。
-const handoverMessage = (from, briefPath, brief, loopx, keptGoal = false, transcripts = false) =>
+const handoverMessage = (from, briefPath, brief, loopx, keptGoal = false, transcripts = false, waitForUser = false) =>
   (loopx ? `/loopx 这是会话交接后的续接，不是新任务：原会话 ${from} 的 LoopX 绑定（goal ${loopx.goalId}，agent ${loopx.agentId}）已挪到本会话。` +
     '不要新建 LoopX 目标，也不要创建原生目标；先用 resolve-agent-thread 核对本会话的绑定。\n' : '') +
   `[codex-conductor 交接] 本会话接手会话 ${from} 的工作；原会话的目标已暂停，` +
@@ -460,6 +463,7 @@ const handoverMessage = (from, briefPath, brief, loopx, keptGoal = false, transc
   '收尾规则照旧：先给列出的待收尾任务做 codex_review 或返工，再派新任务。' +
   (loopx ? '本轮只核对绑定、读完交接单并处理待收尾任务，然后结束；之后由 LoopX 按待办续跑。'
     : keptGoal ? '原会话的目标是暂停或受阻状态，没有在本会话重建；不要自行创建或推进它，处理完待收尾任务后等用户指示。'
+    : waitForUser ? '这是插件自动交接，原会话没有在推进的目标（已完成或没有设目标）：不要自行创建目标，也不要按交接单或摘要里的“下一步”开始新工作；处理完待收尾任务后等用户指示。'
     : '本会话若还没有目标，按交接单里的目标创建后继续推进。') +
   '\n\n' + brief;
 
@@ -497,6 +501,7 @@ export async function moveLoopxBinding(loopx, cwd, from, to) {
 export const summarizing = new Map();
 export const SUMMARY_MAX_STEPS = 3;
 const SUMMARY_TAG = '[codex-conductor 交接摘要]';
+const SUMMARY_VIA = 'codex-conductor-handover-summary';
 const summaryPrompt = () => `${SUMMARY_TAG} 本会话即将交接给一个新会话。新会话开头只看到你现在写的摘要和插件按记录生成的交接单；这里的对话原文会导出成文件，但它要自己去查，摘要里没写的它多半不知道。` +
   '请只用文字写一份交接摘要，不要调用任何工具（本回合的工具调用都会被拒绝），写完就结束本回合。按下面五节写，每节只写确有的内容，总长不超过 3000 字：\n' +
   '1. 用户要什么：总目标，以及对话里提出、仍然有效的要求、偏好和禁止事项（尽量保留用户原话）。\n' +
@@ -535,8 +540,9 @@ export async function requestSummary(agent, { timeoutMs, pollMs = 1_000, graceMs
   let ended = false;
   try {
     // via 标出插件代发：不算用户指令，不进档案。
-    agent.followup({ id, role: 'user', content: [{ type: 'text', text: summaryPrompt() }], source: { kind: 'user', via: 'codex-conductor-handover-summary' } });
+    agent.followup({ id, role: 'user', content: [{ type: 'text', text: summaryPrompt() }], source: { kind: 'user', via: SUMMARY_VIA } });
     for (;;) {
+      if (entry.interrupted) { outcome = { status: 'interrupted' }; break; }
       const found = summaryReply(agent.session?.log, id);
       if (found.ended) {
         ended = true;
@@ -554,16 +560,23 @@ export async function requestSummary(agent, { timeoutMs, pollMs = 1_000, graceMs
     outcome = { status: `failed:${error?.message ?? error}` };
   } finally {
     // 摘要回合还没结束就留着（已过期）记录，会话转为空闲时由 index.mjs 清掉。
-    if (!ended && agent.status === 'running') entry.expired = true;
-    else summarizing.delete(agent.id);
+    if (!entry.interrupted && !ended && agent.status === 'running') entry.expired = true;
+    else if (summarizing.get(agent.id) === entry) summarizing.delete(agent.id);
   }
   return outcome;
 }
 
 // 摘要回合的步骤闸门（index.mjs 的 pre-step 调用）：过期或超过步数时返回 true，表示结束这一回合。
-export function summaryStepRejected(agentId, now = Date.now) {
+// messages 是这一步认领的消息：带着摘要提示以外的消息（用户发话、任务通知）时不能拒，宿主拒绝会把它们一起丢掉；
+// 放行这一步并退出摘要状态，requestSummary 返回 interrupted，交接按“会话又开了新回合”放弃。
+export function summaryStepRejected(agentId, now = Date.now, messages = []) {
   const entry = summarizing.get(agentId);
   if (!entry) return false;
+  if (messages.some((m) => m?.source?.via !== SUMMARY_VIA)) {
+    entry.interrupted = true;
+    summarizing.delete(agentId);
+    return false;
+  }
   entry.steps++;
   return Boolean(entry.expired || now() > entry.deadline || entry.steps > SUMMARY_MAX_STEPS);
 }
@@ -962,6 +975,8 @@ export async function handOver(ctx, deps, request) {
   // 只重建原会话正在推进的目标：用户暂停或受阻的目标不在继任会话复活（自动交接自己刚暂停的那一版除外）。
   const pursued = goal?.phase === 'active' || (goal?.phase === 'paused' && goal.id === request.pausedGoal?.id);
   const keptGoal = Boolean(goal && !pursued && goal.phase !== 'complete');
+  // 自动交接的会话没有在推进的目标（已完成或没设）：原会话本来停着等用户，继任会话也只收尾、不按交接单开新工作。
+  const waitForUser = request.origin === 'auto' && !pursued && !keptGoal;
   const header = agentA.session?.header ?? {};
   // 先停原会话的目标，再写摘要、让新会话开工，避免两边同时推进。摘要写在建链接之前：
   // 等摘要时宿主若重启，旧会话只是目标暂停、历史都在，不会留下一个没收到交接单的继任会话。
@@ -983,7 +998,8 @@ export async function handOver(ctx, deps, request) {
   if (stopped()) return giveBack('user_stopped');
   if (summary.status !== 'off') result.steps.summary = summary.status;
   // 摘要之后会话又开了新回合（用户发话等）就不交接；超时还没停的摘要回合不算，它下一步之前就会被结束，工具也都被拒。
-  if (!force && agentA.status === 'running' && !summarizing.get(agentA.id)?.expired) return giveBack('turn_running');
+  // 摘要回合中途收到别的消息（interrupted）：那条消息已在旧会话里放行处理，同样不交接。
+  if (!force && (summary.status === 'interrupted' || (agentA.status === 'running' && !summarizing.get(agentA.id)?.expired))) return giveBack('turn_running');
   let to = request.to;
   let agentB;
   try {
@@ -1055,7 +1071,7 @@ export async function handOver(ctx, deps, request) {
   const brief = buildBrief({ from, to, at, cwd: header.cwd, goal, jobs, pending, since, note, origin, requestedAt,
     autoContinue: result.steps.autoContinue,
     successorGoal: existingGoal && existingGoal.phase !== 'complete' ? 'exists' : keptGoal ? 'kept' : undefined,
-    context, summary: summary.status === 'off' ? undefined : summary,
+    context, summary: summary.status === 'off' ? undefined : summary, waitForUser: waitForUser && !followed,
     instructionArchive: result.instructions, instructionError: result.instructions ? undefined : result.steps.instructions.slice(7),
     transcripts: result.transcripts, transcriptError: result.transcripts ? undefined : result.steps.transcripts.slice(7),
     sessionRead: sessionRead() });
@@ -1074,7 +1090,7 @@ export async function handOver(ctx, deps, request) {
     return giveBack('user_stopped');
   };
   if (stopped()) return rollbackStopped();
-  Object.assign(result.steps, await deliver(controller, to, handoverMessage(from, result.briefPath, brief, followed, keptGoal, Boolean(result.transcripts)), deliverWaitMs));
+  Object.assign(result.steps, await deliver(controller, to, handoverMessage(from, result.briefPath, brief, followed, keptGoal, Boolean(result.transcripts), waitForUser), deliverWaitMs));
   if (stopped()) return rollbackStopped();
   if (stoppedSince(agentB, successorLogStart)) result.steps.successorGoal = 'user_stopped';
   else if (followed) result.steps.successorGoal = 'loopx';

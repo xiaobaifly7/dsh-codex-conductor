@@ -5131,7 +5131,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   ctx.on('agent/pre-step', async (step, next) => {
     try {
       // 交接摘要回合：最多放行几步，过了时限就在下一步之前结束。
-      if (summaryStepRejected(step.agent?.id)) {
+      if (summaryStepRejected(step.agent?.id, undefined, step.messages ?? [])) {
         ctx.logger?.info?.(`[codex-conductor] 会话 ${step.agent.id} 的交接摘要回合到了步数或时限，已在第 ${step.step} 步之前结束。`);
         return { kind: 'reject' };
       }
