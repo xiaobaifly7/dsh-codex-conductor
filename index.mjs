@@ -1409,6 +1409,21 @@ export function sameStepEngine(log) {
   return false;
 }
 
+// 这一回合从最近一条用户消息起、助手发出的全部文字，按时间顺序拼接：报告和后面的一句引导语分在两步写时一起算（PR #148 审查）。
+export function turnText(log, turn) {
+  const parts = [];
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i];
+    if (e?.type === 'user/message' && e.data?.source?.kind === 'user' && !e.data.source.via) break;
+    const t = e?.data?.turn;
+    if (t !== undefined && t < turn) break;
+    if (e?.type === 'assistant/message' && t === turn) {
+      parts.push((e.data.message?.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('\n'));
+    }
+  }
+  return parts.reverse().join('\n');
+}
+
 const OUTPUT = { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => render(value) };
 
 // codex_review 写入后的回执：规划端刚看过报告、刚写完验收，不再把整份报告、改动清单和它自己的核验证据原样回显，
@@ -5638,21 +5653,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return held.length ? { ...decision, messages: entered } : decision;
   });
 
-  // 待交调研报告的最终答复检查，回合结束和 ask_user_question 共用：缺三个小标题或逐源状态原值时返回退回说明并计一次退回
-  // （同一回合最多 2 次）；通过就清除标记。调用方先确认用户没叫停、后台没有任务在跑：派出前和任务在跑时的提问不查。
-  function researchFinalCheck(agent, turn, text) {
+  // 待交调研报告的最终答复检查，回合结束和 ask_user_question 共用，只管调研结束后的第一次空闲收尾：
+  // 本回合的答复合格就清除标记（后台有没有任务都一样）；后台还有任务时不合格也不退回，标记保留；
+  // 后台没有任务时不合格就退回，合计最多 2 次，退满后清除标记，之后换话题、问补采都不再拦（PR #148 审查）。
+  function researchFinalCheck(agent, text, idle) {
     const entry = researchPending.get(agent?.id);
     if (!entry) return;
     const headings = missingResearchHeadings(text);
     const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
-    if (!headings.length && !states.length) {
+    const passed = !headings.length && !states.length;
+    if (!passed && !idle) return;
+    if (passed || (entry.bounces ?? 0) >= 2) {
       researchPending.delete(agent.id);
       saveResearch();
       return;
     }
-    if (entry.turn !== turn) Object.assign(entry, { turn, bounces: 0 });
-    if (entry.bounces >= 2) return;
-    entry.bounces += 1;
+    entry.bounces = (entry.bounces ?? 0) + 1;
     saveResearch();
     const missing = [headings.length && `小标题${headings.map(h => `「${h}」`).join('')}`,
       states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
@@ -5663,11 +5679,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   function researchQuestionRefusal(agent) {
     try {
-      if (history.observe(agent)?.userStopped || !inWorkspace(agent?.session?.header?.cwd, cfg.roots) || liveBackground(undefined, { agent })) return;
+      if (history.observe(agent)?.userStopped || !inWorkspace(agent?.session?.header?.cwd, cfg.roots)) return;
       const log = agent.session?.log ?? [];
       const turn = log.findLast(e => typeof e?.data?.turn === 'number')?.data.turn;
       if (turn === undefined) return;
-      const message = researchFinalCheck(agent, turn, turnSummary(log, turn).text);
+      const message = researchFinalCheck(agent, turnText(log, turn), !liveBackground(undefined, { agent }));
       return message && `ask_user_question: ${message}`;
     } catch { return; }
   }
@@ -5683,18 +5699,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (researchPending.delete(agent?.id)) saveResearch();
         return;
       }
-      if (summarizing.has(agent?.id) || !inWorkspace(agent?.session?.header?.cwd, cfg.roots) || liveBackground(undefined, { agent })) return;
+      if (summarizing.has(agent?.id) || !inWorkspace(agent?.session?.header?.cwd, cfg.roots)) return;
+      const idle = !liveBackground(undefined, { agent });
       const key = `${agent.id}:${turn}`;
       const log = agent.session.log ?? [];
       const { text, tools } = turnSummary(log, turn);
       const steer = (message) => agent.steer({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: message }], source: { kind: `plugin:${name}` } });
-      if (!nudged.has(key) && DISPATCH_CLAIM.test(text) &&
+      if (idle && !nudged.has(key) && DISPATCH_CLAIM.test(text) &&
           !tools.some((n) => ['codex_run', 'codex_verify', 'codex_continue', 'codex_status', 'codex_cancel'].includes(n))) {
         if (nudged.size > 500) nudged.clear();
         nudged.add(key);
         return steer(NUDGE);
       }
-      const message = researchFinalCheck(agent, turn, text);
+      const message = researchFinalCheck(agent, turnText(log, turn), idle);
       if (message) steer(`[codex-conductor] ${message}`);
     } catch {}
   });

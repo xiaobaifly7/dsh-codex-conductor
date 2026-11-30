@@ -63,8 +63,10 @@ function recommendation(question, freeText, notice) {
   };
 }
 
-function deferral(question, notice) {
-  const option = (question.options ?? []).find((o) => DEFERRING.test(o.label) || DEFERRING.test(o.description ?? ''));
+// 推迟时只按 label 找“跳过、暂不、保留”这类安全选项；本身命中风险词的选项（哪怕说明里写着“保留已取数据”）永远不选，没有就一个都不选（PR #148 审查）。
+function deferral(question, notice, risk) {
+  const option = (question.options ?? []).find((o) => DEFERRING.test(o.label ?? '') &&
+    !(risk && [o.label, o.description].some((value) => value && risk.test(value))));
   return { answer: { id: question.id, selected: option ? [option.label] : [], custom: notice }, reason: 'deferred' };
 }
 
@@ -182,7 +184,7 @@ export function registerAutoAnswer({ ctx, settings, directory, now = Date.now, a
       // 一批里只有触发风险的那几问按「先不做」答，其余照常选推荐项。
       const flagged = (q) => reason === 'owner_only' ? q.question?.startsWith('[owner_only]') : risky(q);
       const choices = item.questions.map((q, i) => defer && flagged(q)
-        ? { ...deferral(q, deferNotice(settings.afterMinutes)), reason: 'deferred_' + reason }
+        ? { ...deferral(q, deferNotice(settings.afterMinutes), risk), reason: 'deferred_' + reason }
         : recommendation(q, settings.freeText, i === 0 ? notice : ''));
       const result = { answers: choices.map(({ answer }) => answer) };
       try {

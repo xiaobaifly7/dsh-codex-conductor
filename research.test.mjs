@@ -47,7 +47,12 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
   assert.match(xFlowRefusal(E2E5_ENGINE_HEAD + E2E5_STOP_RULE), /bird 报 401/);
   for (const line of ['不要运行 refresh-x-cookies.py。', '禁止运行 `refresh-x-cookies.py`。', '不得再刷新 X 的 Cookie。', 'X 失败时禁止使用 OpenCLI。',
     'bird 失败就整个 X 停止，不刷新、不换 OpenCLI。', 'bird 报错或 403 时停止，不换 OpenCLI。', 'fetch failed 时整个 X 停止，不换 OpenCLI。',
-    'bird 报 401 或 fetch failed 时不刷新 Cookie。']) {
+    'bird 报 401 或 fetch failed 时不刷新 Cookie。',
+    // PR #148 审查：放行词要指向对的主语。X 不可用不是 OpenCLI 不可用；单独的“代理”、泛指的超时、时间预算都不是网络条件；
+    // 网络条件只豁免不刷新 Cookie，不豁免不换 OpenCLI、不兜底；用引号强调的禁止照常算。
+    'X 不可用时不换 OpenCLI，直接交付。', 'X 失败不换 OpenCLI（profile 已知）。', 'X 报错时不刷新 Cookie，检查代理后直接交付。',
+    '总超时 40 分钟，X 失败不刷新 Cookie。', 'fetch failed 时不刷新 Cookie，直接交付不兜底。', 'fetch failed 时不换 OpenCLI。',
+    '超时时不刷新 Cookie，不换 OpenCLI。', 'X 失败时“不刷新 Cookie、不换 OpenCLI”。']) {
     assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + line), line);
   }
   // e2e6 seq 49 原句（被 0.9.221 误拒，seq 50）：网络或代理错误先查代理、不刷新 Cookie，和 X 采集流程第 2 条一致。整份原任务书也要放行。
@@ -57,7 +62,8 @@ test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or Op
     '网络错误不刷新 Cookie，先查代理。',
     'bird fetch failed 时不刷新 cookie，先看 [run.ps1] proxy: 的取值。',
     'ETIMEDOUT 或连不上时不要刷新 Cookie，是 env 或 wininet 就只重跑 X 一次。',
-    '超时不运行 refresh-x-cookies.py。',
+    'ETIMEDOUT 时不运行 refresh-x-cookies.py。',
+    'OpenCLI daemon 未运行时不调用 OpenCLI，回复改用 x_capture.js。',
   ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
   // 现网 research-routing SKILL.md「X 采集流程」与 LOCAL-USAGE.md 里所有带“不刷新/不换工具/不转 OpenCLI”的句子（2026-11-30 原文）。
   for (const line of X_FLOW_DOC_SENTENCES) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);

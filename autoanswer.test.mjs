@@ -479,6 +479,25 @@ test('budget and confirm-first options are deferred (e2e6 seq 248) while ordinar
     assert.deepEqual(panel.snapshot().recent.map(({ reason }) => reason), ['deferred_risky']);
     t.mock.timers.reset();
   }
+  // PR #148 审查：推迟时不能选中风险项本身。同一道原题，补采项说明写着“保留已取 98 条”、或标签带“保留”，都不能选；
+  // 有标签明确的安全选项（暂不、保持现状）时选它，没有就一个都不选。
+  const retain = structuredClone(e2e6);
+  retain[0].options[0].description = `保留已取 98 条，再追加 8 次 thread；${retain[0].options[0].description}`;
+  const retainLabel = structuredClone(e2e6);
+  retainLabel[0].options[0].label = '保留现有并补采（推荐）';
+  const withSafe = structuredClone(retain);
+  withSafe[0].options.push({ label: '暂不处理（保持现状）', description: '等你回来再说' });
+  for (const [questions, expected] of [[retain, []], [retainLabel, []], [withSafe, ['暂不处理（保持现状）']]]) {
+    const tick = clock(t), h = host(t, { settings: { whenRisky: 'defer', riskyPattern: LIVE_RISKY_0222 } }), panel = h.load();
+    const pending = h.open(questions);
+    tick();
+    const answer = (await pending.result).answers[0];
+    assert.deepEqual(answer.selected, expected, JSON.stringify(questions[0].options[0].label));
+    assert.match(answer.custom, /不执行这一步/);
+    await flush();
+    assert.deepEqual(panel.snapshot().recent.map(({ reason }) => reason), ['deferred_risky']);
+    t.mock.timers.reset();
+  }
   // 单独的预算、上限、确认类说法各自命中。
   const risk = new RegExp(LIVE_RISKY_0222, 'i');
   for (const text of ['会占用新配额', '超出本轮预算', '会超过用户写的 X 上限', '需要你确认后我再取数', '需你确认', '待你确认后补采', '追加采集 YouTube', '多发 8 次额外请求']) {
