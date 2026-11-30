@@ -9926,7 +9926,7 @@ test('预检事件对 JSON 凭据脱敏，只留命中文字', async (t) => {
   assert.ok(events.length > 0);
   for (const { excerpt } of events) {
     for (const secret of [credentials.token, credentials.password, credentials.api_key]) assert.ok(!excerpt.includes(secret));
-    assert.match(excerpt, /<REDACTED>，填写 <TODO>/);
+    assert.match(excerpt, /<REDACTED>填写 <TODO>/); // 全角逗号经 NFKC 归一成半角，并进前面的 ASCII 串一起遮掉
   }
 });
 

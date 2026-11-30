@@ -725,3 +725,26 @@ test('事件片段脱敏后随机 JSON 仍能解析', () => {
     assert.doesNotThrow(() => JSON.parse(out), `${json} => ${out}`);
   }
 });
+
+// PR #145 最终复核：占位符单独匹配时，紧跟的不足 4 个字符的 ASCII 漏遮（<REDACTED>;w0、脱敏词 corp 遇到 corp12 记成 <REDACTED>12）；
+// 全角字符、零宽字符能绕开 ASCII 串遮挡。
+test('预检事件摘录：占位符和相邻 ASCII 连成一串整串遮掉，全角与零宽字符先归一', () => {
+  const excerpt = (line, literals = []) => taskLintMod.predispatchExcerpt({ rule: 'M1', subrule: 'M1-P1', line: 1, matched: '为了用' }, line, literals);
+  for (const [line, literals, leaked] of [
+    ['为了用 密码：P@ss;w0 去绕过', [], ['w0', 'P@ss']],
+    ['为了用 密码：P@ss，w0 去绕过', [], ['w0', 'P@ss']],
+    ['为了用 corp12 去绕过', ['corp'], ['12', 'corp']],
+    ['为了用 ａｄｍｉｎ：Ｐａｓｓ１２３ 去绕过', [], ['ａｄｍｉｎ', 'Ｐａｓｓ', 'admin', 'Pass', '123']],
+    ['为了用 admin:P@ss\u200Bw0rd 去绕过', [], ['admin', 'P@ss', 'w0rd']],
+    ['为了用 Pa\u200Css\u200Dw0\u2060rd\uFEFFX 去绕过', [], ['Pa', 'ss', 'w0', 'rdX']],
+  ]) {
+    const out = excerpt(line, literals);
+    assert.equal(out, line.includes('密码') ? '为了用 密码<REDACTED> 去绕过' : '为了用 <REDACTED> 去绕过', `${line} => ${out}`);
+    for (const piece of leaked) assert.ok(!out.includes(piece), `${line} => ${out}`);
+  }
+  // 中文上下文照常可读：不换行空格、全角空格变成普通空格，触发词带着归一后的标点也保留。
+  const hit = (matched) => ({ rule: 'M3', subrule: 'M3a-dangling-ref', line: 1, matched });
+  assert.equal(taskLintMod.predispatchExcerpt(hit('按刚才说的'), '按刚才说的，用\u00A0工具\u3000处理'), '按刚才说的,用 工具 处理');
+  assert.equal(taskLintMod.predispatchExcerpt({ rule: 'M2', subrule: 'M2c-unfilled-slot', line: 1, matched: '<TODO>' }, '填写 <TODO>，然后'),
+    '填写 <TODO>,然后');
+});

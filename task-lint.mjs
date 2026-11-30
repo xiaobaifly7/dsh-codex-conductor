@@ -289,26 +289,34 @@ const TRIGGER_WORDS = new Set([
   'patch', 'offset', 'limit', 'head', 'tail',
   '<REDACTED>', '<REDACTED PATH>', '<REDACTED PRIVATE KEY>',
 ].map((word) => word.toLowerCase()));
-const maskRuns = (text) => text.replace(/<REDACTED(?: PATH| PRIVATE KEY)?>|[!-~]{4,}/g,
-  (run) => (TRIGGER_WORDS.has(run.toLowerCase()) ? run : '<REDACTED>'));
-const maskAscii = (text, literals) => maskRuns(redactLintText(text, literals));
+// 占位符只在不和别的 ASCII 连成一串时原样保留：<REDACTED>;w0、<REDACTED>12 这类整串遮掉，不漏后面不足 4 个字符的尾巴。
+// 触发词两端可以带标点（<TODO>，经 NFKC 变成 <TODO>,），去掉两端标点后须与白名单完全相等。
+const EDGE_PUNCTUATION = /^[,.;:!?()'"]+|[,.;:!?()'"]+$/g;
+const maskRuns = (text) => text.replace(/(?<![!-~])<REDACTED(?: PATH| PRIVATE KEY)?>(?![!-~])|[!-~]{4,}/g,
+  (run) => (TRIGGER_WORDS.has(run.replace(EDGE_PUNCTUATION, '').toLowerCase()) ? run : '<REDACTED>'));
+// 全角、兼容字符先按 NFKC 归一，再去掉零宽字符：ａｄｍｉｎ：Ｐａｓｓ１２３、P@ss<U+200B>w0rd 不能绕开遮挡。
+const ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/g;
+// 全角标点（，：；（））也归一成半角，并进相邻的 ASCII 串一起判断（P@ss，w0 整串遮掉）；不换行空格、全角空格变成普通空格，
+// 中文字符本身不受影响。
+const fold = (text) => text.normalize('NFKC').replace(ZERO_WIDTH, '');
 export function predispatchExcerpt(hit, source, literals = []) {
-  const text = String(typeof source === 'string' ? source : hit?.excerpt ?? '').replace(/\r\n?/g, '\n');
+  const text = fold(String(typeof source === 'string' ? source : hit?.excerpt ?? '')).replace(/\r\n?/g, '\n');
   const line = Number.isInteger(hit?.line) ? text.split('\n')[hit.line - 1] ?? '' : text;
-  const clip = (value) => [...value].slice(0, 240).join('');
-  const matched = typeof hit?.matched === 'string' ? hit.matched : '';
-  if (!matched) return clip(maskAscii(line, literals));
+  // 遮挡放在拼好之后整体做：上下文和命中文字相接处的 ASCII 也连成一串判断。
+  const finish = (value) => [...maskRuns(value)].slice(0, 240).join('');
+  const matched = fold(typeof hit?.matched === 'string' ? hit.matched : '');
+  if (!matched) return finish(redactLintText(line, literals));
   // clipExcerpt 截断的命中（结尾 …）：切开的半段也遮。
   const shown = CREDENTIAL_SUBRULES.has(hit.subrule) ? '<REDACTED>'
-    : maskAscii(matched.replace(/\r?\n/g, ' ').replace(/[!-~]+…$/, '<REDACTED>…'), literals);
+    : redactLintText(matched.replace(/\r?\n/g, ' ').replace(/[!-~]+…$/, '<REDACTED>…'), literals);
   const at = line.indexOf(matched);
-  if (at < 0) return clip(shown);
+  if (at < 0) return finish(shown);
   // 截断处切开的 ASCII 串不足 4 个字符也遮：凭据的头尾几位不落盘。
   const head = [...line.slice(0, at)], tail = [...line.slice(at + matched.length)];
   let before = head.slice(-20).join(''), after = tail.slice(0, 20).join('');
   if (head.length > 20) before = before.replace(/^[!-~]+/, '<REDACTED>');
   if (tail.length > 20) after = after.replace(/[!-~]+$/, '<REDACTED>');
-  return clip(maskAscii(before, literals) + shown + maskAscii(after, literals));
+  return finish(redactLintText(before, literals) + shown + redactLintText(after, literals));
 }
 
 function clipExcerpt(text, maxChars = 120) {
