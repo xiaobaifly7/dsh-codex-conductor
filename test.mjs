@@ -1294,6 +1294,7 @@ function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGe
   const requests = [];
   const guards = [];
   const warnings = [];
+  const infos = [];
   let n = 0;
   let closed = false;
   // finals：runner 已写下结果的任务，单次 status 查询返回它；cancelResult：cancel 的返回
@@ -1326,7 +1327,7 @@ function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGe
   // 插件注册了两个 agent/pre-step 中间件：按注册顺序串起来，先注册的在外层；其他事件仍只保留最后一个处理函数。
   const ctx = { tools: { register: (t) => { tools[t.name] = t; }, guard: (g) => guards.push(g) },
     on: (ev, fn) => { const outer = ev === 'agent/pre-step' && handlers[ev]; handlers[ev] = outer ? (arg, next) => outer(arg, (...rest) => fn(arg, next, ...rest)) : fn; },
-    logger: { warn: (text) => warnings.push(text) },
+    logger: { warn: (text) => warnings.push(text), info: (text) => infos.push(text) },
     ...(get ? { get: (key) => ({ jobs, agents, sessionQuery, ...services })[key] } : {}) };
   // 收尾护栏会多一次 list 调用；只有专门测它的用例才打开。
   plugin(ctx, { workspaces: ['F:\\work\\项目'], closeoutGuard: false, autoVerify: 'off', continueFreshAboveTokens: 0, ...pluginConfig }, run, launchGemini);
@@ -1342,7 +1343,7 @@ function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGe
     if (value.status === 'running' && waiter.onProgress) waiter.onProgress(value);
     else waiters[job].shift().resolve(value);
   };
-  return { tools, handlers, calls, requests, answer, finals, guards, warnings, run };
+  return { tools, handlers, calls, requests, answer, finals, guards, warnings, infos, run };
 }
 const tick = () => new Promise((r) => setImmediate(r));
 const nudges = [];
@@ -10157,7 +10158,7 @@ test('a session with a pending research report must end with the three headings 
     const answer = (text, turn = 5) => ({ type: 'assistant/message', time: 3, data: { turn, message: { content: [{ type: 'text', text }] } } });
     // e2e5 seq 235 的结构：三个词只在一句话里提到；状态写成“取数失败”“被限流挡了”。
     const e2e5 = '**一句话结论**：重心在 r/Monero。\n\n**几个必须说清的缺口**\nYouTube 被限流挡了，X 取数失败。\n\n文件里分四节：总览、来源原话、已核实事实、个人看法。';
-    const good = '- **来源原话**\n> “…”（原链接）\n- **已核实事实**\nx：unreachable；youtube：partial；hackernews：ok。\n- **个人看法**\n本节是推断。';
+    const good = '**来源原话**\n> “…”（原链接）\n**已核实事实**\nx：unreachable；youtube：partial；hackernews：ok。\n**个人看法**\n本节是推断。';
     const session = async (tasks, stateDir) => {
       const steered = [];
       const log = [human()];
@@ -10241,10 +10242,10 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
       // 改代码的单 scope 是早就有的目录（这里用临时目录的上一级），不算本会话新建。
       await h.tools.codex_run.execute({ ...RUN, task: '在 a.py 里修好 bug', write: true, scope: [path.dirname(dir)] }, { agent });
       // 产物在派单之后写出：核对只读第一次派调研单之后改过的文件（0.9.226）。
-      writeFileSync(path.join(reddit, 'quotes.md'), "> in some ways zed's diff is better\n\n      thus i haven't launched vscode for months.");
-      writeFileSync(path.join(synth, 'report.md'), '> Jason from the Longbridge team is basically periodically publishing a snapshot');
+      writeFileSync(path.join(reddit, 'quotes.md'), "> in some ways zed's diff is better\n\n      thus i haven't launched vscode for months.\nhttps://www.reddit.com/r/ZedEditor/comments/1y9308g/");
+      writeFileSync(path.join(synth, 'report.md'), '> Jason from the Longbridge team is basically periodically publishing a snapshot\n— u/anxxa · 2026-11-28 · https://www.reddit.com/r/ZedEditor/comments/1y9308g/');
       const answer = (quote, turn) => ({ type: 'assistant/message', time: 3, data: { turn, message: { content: [{ type: 'text', text:
-        `## 来源原话\n> ${quote}\n> —— u/DinTaiFung\n> Jason from the Longbridge team is basically periodically publishing\n## 已核实事实\n10 帖。\n## 个人看法\n推断。` }] } } });
+        `## 来源原话\n> ${quote}\n— u/DinTaiFung · 2026-11-28 · https://www.reddit.com/r/ZedEditor/comments/1y9308g/\n> Jason from the Longbridge team is basically periodically publishing\n— u/anxxa · 2026-11-28 · https://www.reddit.com/r/ZedEditor/comments/1y9308g/\n## 已核实事实\n10 帖。\n## 个人看法\n推断。` }] } } });
       return { h, log, steered, answer, stop: (turn) => h.handlers['agent/turn-stopping']({ agent, turn }),
         pending: () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id] };
     };
@@ -10260,7 +10261,7 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
     assert.equal(changed.steered.length, 2, 'the same two-bounce limit as the heading check');
     const text = changed.steered[0].content[0].text;
     assert.match(text, /最终答复的来源原话有 1 条在本会话采集单的产物里逐字找不到：「in some ways zed's diff is better\. thus i haven't launched vscode for months\.」。/);
-    assert.match(text, /来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。/);
+    assert.match(text, /来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；中文译文放在出处行之后，单独一行写（译：……），不要写进 > 行或「」里；窗口外的内容不写进结论和个人看法。/);
     assert.doesNotMatch(text, /还缺/);
     assert.equal(changed.pending(), undefined, 'cleared after two bounces');
     // 逐字照抄（换行折叠成空格）的答复一次通过，标记清除。
@@ -10301,9 +10302,9 @@ test('an accepted summary report must be named in the final answer; the runner\'
       // 综述单没写 required_writes，scope 只有一个还不存在的新目录（e2e10 seq 228）。
       await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [reportDir] }, { agent });
       mkdirSync(reportDir);
-      writeFileSync(path.join(reddit, 'quotes.md'), `> ${quote}`);
-      writeFileSync(report, `> ${quote}\n> Jarred says the Rust port is now the default build.`);
-      writeFileSync(path.join(reportDir, 'scratch.md'), '> Only in a scratch note that the runner did not report back.');
+      writeFileSync(path.join(reddit, 'quotes.md'), `> ${quote}\n— u/foo · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759`);
+      writeFileSync(report, `> ${quote}\n— u/foo · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759\n> Jarred says the Rust port is now the default build.\n— Jarred · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759`);
+      writeFileSync(path.join(reportDir, 'scratch.md'), '> Only in a scratch note that the runner did not report back.\n— Note · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759');
       const pending = () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id];
       assert.deepEqual(pending().jobs.J2, { dirs: [path.win32.normalize(reportDir)], summary: true, reports: [] });
       if (review) {
@@ -10316,7 +10317,7 @@ test('an accepted summary report must be named in the final answer; the runner\'
         h.handlers['agent/turn-stopping']({ agent, turn }); };
       return { steered, answer, pending };
     };
-    const body = (extra = '') => `## 来源原话\n> Jarred says the Rust port is now the default build.${extra}\n## 已核实事实\n见报告。\n## 个人看法\n推断。`;
+    const body = (extra = '') => `## 来源原话\n> Jarred says the Rust port is now the default build.\n— Jarred · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759${extra}\n## 已核实事实\n见报告。\n## 个人看法\n推断。`;
     // 没写报告路径：退回，提示按决定 A 的格式写；写上文件名后通过，标记清除。
     const named = await session();
     named.answer(body());
@@ -10324,19 +10325,20 @@ test('an accepted summary report must be named in the final answer; the runner\'
     const text = named.steered[0].content[0].text;
     assert.match(text, /^\[codex-conductor\] 本会话派过调研采集单，已验收的综述报告 .*bun-report-30d\.md 是这次调研的正式交付物，最终答复要写出它的路径（文件名或完整路径都可以）。/);
     assert.match(text, /聊天里只在「来源原话」「已核实事实」「个人看法」三个小标题下各写简短摘要并附报告路径；来源原话最多 5 条，从报告里逐字复制；不写报告里没有的事实或数字；日期用报告的时区；个人看法只引用前两节出现过的事实。/);
+    assert.match(text, /块写法：\n> 原文逐字/);
     assert.doesNotMatch(text, /逐字找不到/);
     named.answer(body('\n完整报告：`bun-report-30d.md`'));
     assert.equal(named.steered.length, 1);
     assert.equal(named.pending(), undefined);
     // runner 回报了写入文件：只认那份列表，同目录里没回报的 scratch.md 不算来源。
     const listed = await session();
-    listed.answer(body(`\n> Only in a scratch note that the runner did not report back.\n报告：${report}`));
+    listed.answer(body(`\n> Only in a scratch note that the runner did not report back.\n— Note · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759\n报告：${report}`));
     assert.equal(listed.steered.length, 1);
     assert.match(listed.steered[0].content[0].text, /逐字找不到：「Only in a scratch note that the runner did not report back\.」/);
     assert.doesNotMatch(listed.steered[0].content[0].text, /综述报告/);
     // 没验收的综述单不查报告路径；它的 scope 是本会话新建的单个目录，照常算作原话来源。
     const unreviewed = await session(false);
-    unreviewed.answer(body('\n> Only in a scratch note that the runner did not report back.'));
+    unreviewed.answer(body('\n> Only in a scratch note that the runner did not report back.\n— Note · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759'));
     assert.equal(unreviewed.steered.length, 0);
     assert.equal(unreviewed.pending(), undefined);
   } finally {
@@ -10427,6 +10429,553 @@ test('after a bounce only the rewritten answer is checked: quotes, headings and 
     stop();
     assert.equal(steered.length, 2);
     assert.match(steered[1].content[0].text, /还缺：小标题「已核实事实」「个人看法」/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('research final check merges missing links/IDs with missing quotes into one bounce, lists up to 5 and shares the two-bounce limit (e2e12 must-fix 1)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-links-bounce-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const reddit = path.join(dir, 'reddit');
+    mkdirSync(reddit);
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'htmx 最近 30 天怎么样' }] } }];
+    const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir] } });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
+    writeFileSync(path.join(reddit, 'quotes.md'), [
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      'https://www.youtube.com/watch?v=-k9B7KA50aU',
+      'https://twitter.com/Yafet_Tim/status/2126716566196621637',
+    ].join('\n'));
+    const say = (text) => log.push({ type: 'assistant/message', time: 3, data: { turn: 5, message: { content: [{ type: 'text', text }] } } });
+    const stop = () => h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    const pending = () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id];
+    // 1. 既有找不到的原话、又有 6 个找不到的完整链接：合并成同一次退回，只列前 5 个，提示文案完整。
+    say([
+      '## 来源原话',
+      '> This quote was definitely rewritten and does not exist in products.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+      '## 已核实事实',
+      'https://www.youtube.com/watch?v=FakeYtId001',
+      'https://x.com/u/status/9999999999999999991',
+      'https://www.reddit.com/r/htmx/comments/fakepost1/',
+      'https://news.ycombinator.com/item?id=99999991',
+      'https://example.com/sixth-missing-link?utm_source=x',
+      '## 个人看法',
+      '推断。',
+    ].join('\n'));
+    stop();
+    assert.equal(steered.length, 1);
+    const first = steered[0].content[0].text;
+    assert.match(first, /来源原话有 1 条/);
+    assert.match(first, /链接有 6 个在本会话产物里找不到（列前 5 个）/);
+    assert.match(first, /-mQdbA58Ysk/);
+    assert.match(first, /99999991/);
+    assert.doesNotMatch(first, /sixth-missing-link/);
+    assert.match(first, /链接要从已核验报告或采集产物里逐字复制完整 http\(s\) URL，不要凭记忆写；找不到出处的链接删掉。/);
+    // 2. 只改好原话，仍留 1 个编造链接：第二次退回只报链接问题；第三次不再退回（共用 2 次上限），标记清除。
+    say([
+      '## 来源原话',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+      '## 已核实事实',
+      'https://x.com/i/status/2126716566196621637?s=20',
+      '## 个人看法',
+      '推断。',
+    ].join('\n'));
+    stop();
+    assert.equal(steered.length, 2);
+    assert.doesNotMatch(steered[1].content[0].text, /来源原话有/);
+    assert.match(steered[1].content[0].text, /链接有 1 个在本会话产物里找不到：「-mQdbA58Ysk」/);
+    stop();
+    assert.equal(steered.length, 2, 'shared two-bounce cap prevents stalling');
+    assert.equal(pending(), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('research final check bounces on quote-link mismatch (e2e8), format errors, and honors accepted report priority over raw copies (0.9.228 pairing)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-pairing-bounce-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const rawDir = path.join(dir, 'raw');
+    const reportDir = path.join(dir, 'report');
+    mkdirSync(rawDir);
+    mkdirSync(reportDir);
+    const reportPath = path.join(reportDir, 'zed-report.md');
+    const rawDraftMd = path.join(rawDir, 'raw-draft.md');
+    const summaryTask = '任务：把已采集好的 Zed 近 30 天原始数据汇总成一份中文综述报告，写进 report 目录。';
+    const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核对完成' }], notes: 'ok' };
+    const source = { job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+      files_changed: [{ path: 'report/zed-report.md', change: 'added' }], files_changed_total: 1,
+      context: { owner: 'S1', task: summaryTask, acceptance: ['写完'], write: true },
+      structured: { summary: '写完', criteria: [{ criterion: '写完', status: 'met', evidence: '见文件' }],
+        files_changed: ['report/zed-report.md'], deviations: [], unresolved: [], blockers: [] } };
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Zed 最近 30 天怎么样' }] } }];
+    const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+      reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } } } });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+    // 综述单 scope 包含 rawDraftMd（不应被当成已验收报告）和 reportDir
+    await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [rawDraftMd, reportDir], required_writes: [reportPath] }, { agent });
+    writeFileSync(path.join(rawDir, 'engine.json'), JSON.stringify({
+      items_by_source: {
+        youtube: [
+          { url: 'https://www.youtube.com/watch?v=4fj9CynHK64', body: 'we actually had an agent just kind of one shot a decently good web GPU back end' },
+          { url: 'https://www.youtube.com/watch?v=D4w2RdU7kxc', body: 'Welcome to the Zed full tutorial with fast editing.' },
+        ],
+      },
+    }));
+    // rawDraftMd 故意写错链接，但它与 reportPath 内容不同，不该被 job.copies 当成报告
+    writeFileSync(rawDraftMd, '> we actually had an agent just kind of one shot a decently good web GPU back end\n— Wrong · https://www.youtube.com/watch?v=D4w2RdU7kxc\n');
+    writeFileSync(reportPath, '# 综述\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64\n');
+    h.finals.J2 = source;
+    await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+    const say = (text) => log.push({ type: 'assistant/message', time: 3, data: { turn: 5, message: { content: [{ type: 'text', text }] } } });
+    const stop = () => h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    // 1. 缺小标题 + 缺报告路径 + 第 1 条 e2e8 错配 + 第 2 条缺出处行（格式不符）：一次退回全提示到位，并带统一格式模板。
+    say([
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '',
+      '> Welcome to the Zed full tutorial with fast editing.',
+    ].join('\n'));
+    stop();
+    assert.equal(steered.length, 1);
+    const bounce1 = steered[0].content[0].text;
+    assert.match(bounce1, /第 1 条原话「we actually had an agent just …」出自 https:\/\/www\.youtube\.com\/watch\?v=4fj9CynHK64，答复里配的是 https:\/\/www\.youtube\.com\/watch\?v=D4w2RdU7kxc，请改成报告里这条原话的原链接。/);
+    assert.match(bounce1, /来源原话有 1 条格式不符（第 2 条：缺出处行/);
+    assert.match(bounce1, /块写法：\n> 原文逐字/);
+    assert.match(bounce1, /单行写法：\n「原文逐字」— 作者 · 日期 · https:\/\/完整链接/);
+    // 2. 改好配对、按固定格式补齐出处、写出报告名与三小标题：直接通过。
+    say([
+      '完整报告：`zed-report.md`',
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+      '（译：我们让代理一次性写出了一个不错的 WebGPU 后端）',
+      '',
+      '「Welcome to the Zed full tutorial with fast editing.」— Tech On Cue · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 已核实事实',
+      '已核实。',
+      '## 个人看法',
+      '推断。',
+    ].join('\n'));
+    stop();
+    assert.equal(steered.length, 1, 'fixed answer passes');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('research final check isolates pairing errors so headings, states, report path, verbatim quotes and links still bounce (0.9.228 fixed-format)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-error-isolation-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const rawDir = path.join(dir, 'raw');
+    mkdirSync(rawDir);
+    writeFileSync(path.join(rawDir, 'engine.json'), JSON.stringify({
+      source_status: { x: { state: 'ok' }, youtube: { state: 'partial' } },
+      items_by_source: {
+        youtube: [{ url: 'https://www.youtube.com/watch?v=4fj9CynHK64', body: 'we actually had an agent just kind of one shot a decently good web GPU back end' }],
+      },
+    }));
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研 Zed' }] } }];
+    const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir] } });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    const engine = ENGINE_TASK.replace(/--output "[^"]+"/, `--output "${path.join(rawDir, 'engine.json')}"`);
+    await h.tools.codex_run.execute(researchRun(engine), { agent });
+    const { RESEARCH_TASK_RULES } = await import('./research.mjs');
+    const saved = Object.getOwnPropertyDescriptor(RESEARCH_TASK_RULES, 'quoteAttrPrefix');
+    assert.ok(saved, 'RESEARCH_TASK_RULES.quoteAttrPrefix must exist');
+    Object.defineProperty(RESEARCH_TASK_RULES, 'quoteAttrPrefix', {
+      configurable: true,
+      get() { throw new Error('injected pairing boom'); },
+    });
+    try {
+      log.push({
+        type: 'assistant/message', time: 3, data: {
+          turn: 5, message: {
+            content: [{
+              type: 'text', text: [
+                '## 来源原话',
+                '> Rewritten quote that does not exist anywhere in raw products.',
+                '— Zed · 2026-11-24 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+                // 故意缺少 已核实事实、个人看法、source_status 原值、且原话改写 + 编造 URL
+              ].join('\n'),
+            }],
+          },
+        },
+      });
+      h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    } finally {
+      Object.defineProperty(RESEARCH_TASK_RULES, 'quoteAttrPrefix', saved);
+    }
+    assert.equal(steered.length, 1, 'other checks still bounce when pairing throws');
+    const msg = steered[0].content[0].text;
+    assert.match(msg, /小标题「已核实事实」「个人看法」/);
+    assert.match(msg, /逐源状态原值 x=ok、youtube=partial/);
+    assert.match(msg, /逐字找不到/);
+    assert.match(msg, /-mQdbA58Ysk/);
+    assert.ok(h.warnings.some(l => /配对核对异常.*injected pairing boom/.test(l)), JSON.stringify(h.warnings));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('research final check does not double-read or double-budget byte-identical report copies (0.9.228 review4)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-copy-budget-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const rawDir = path.join(dir, 'raw');
+    const repDir = path.join(dir, 'report');
+    const sessDir = path.join(dir, 'session');
+    mkdirSync(rawDir, { recursive: true });
+    mkdirSync(repDir, { recursive: true });
+    mkdirSync(sessDir, { recursive: true });
+    // 13 MB 原始产物 + 2 MB 已验收报告 + 2 MB 逐字节相同副本（若双计 = 17 MB > 16 MB 会导致 skipped > 0 静默放行；去重后 = 15 MB <= 16 MB）
+    const pad = 'x'.repeat(3.25 * 1024 * 1024);
+    for (let i = 0; i < 4; i++) {
+      writeFileSync(path.join(rawDir, `raw-${i}.json`), JSON.stringify({ pad }));
+    }
+    const repContent = [
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+      '',
+      'y'.repeat(2 * 1024 * 1024),
+    ].join('\n');
+    const repFile = path.join(repDir, 'zed-report.md');
+    const copyFile = path.join(sessDir, 'zed-report.md');
+    writeFileSync(repFile, repContent);
+    writeFileSync(copyFile, repContent);
+
+    const summaryTask = '任务：把已采集好的原始数据汇总成一份中文综述报告，写进 report/zed-report.md。';
+    const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核对完成' }], notes: 'ok' };
+    const source = {
+      job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+      files_changed: [{ path: 'report/zed-report.md', change: 'added' }], files_changed_total: 1,
+      context: { owner: 'S1', task: summaryTask, acceptance: ['写完'], write: true },
+      structured: { summary: '写完', criteria: [{ criterion: '写完', status: 'met', evidence: '见文件' }], files_changed: ['report/zed-report.md'], deviations: [], unresolved: [], blockers: [] },
+    };
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研 Zed' }] } }];
+    const h = researchHarness({
+      config: {
+        workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+        reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } },
+      },
+    });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    // 采集单产出 rawDir（13 MB）
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+    // 综述单产出 report/zed-report.md（2 MB），scope 里同时带会话副本 session/zed-report.md（2 MB 逐字节相同）
+    await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [repFile, copyFile], required_writes: [repFile] }, { agent });
+    writeFileSync(repFile, repContent);
+    writeFileSync(copyFile, repContent);
+    for (let i = 0; i < 4; i++) {
+      writeFileSync(path.join(rawDir, `raw-${i}.json`), JSON.stringify({ pad }));
+    }
+    h.finals.J2 = source;
+    await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+    log.push({
+      type: 'assistant/message', time: 3, data: {
+        turn: 5, message: {
+          content: [{
+            type: 'text', text: [
+              '完整报告：`zed-report.md`',
+              '## 来源原话',
+              '> we actually had an agent just kind of one shot a decently good web GPU back end',
+              '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+              '## 已核实事实', '略',
+              '## 个人看法', '略',
+            ].join('\n'),
+          }],
+        },
+      },
+    });
+    h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    assert.equal(steered.length, 1, 'byte-identical copy must not push 15 MB corpus over 16 MB cap and skip checks');
+    const msg = steered[0].content[0].text;
+    assert.match(msg, /4fj9CynHK64/, 'pairing catches mismatch against report');
+    assert.match(msg, /-mQdbA58Ysk/, 'link check catches fabricated video ID');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('research final check excludes replaced report original from job.written, keeps deep/hidden written files, and skips >4MB byte comparison (0.9.228 review5)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-r5-idx-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+
+    // 1) R5-IDX-1（审查必须修 5）：原件不在 dirs 里、逐字节相同副本在 dirs 里、且 job.written 含有原件 -> 只读一次，没有 skipped，错配与编造 ID 照常退回。
+    {
+      const rawDir = path.join(dir, 'case1-raw');
+      const repDir = path.join(dir, 'case1-report');
+      mkdirSync(rawDir, { recursive: true });
+      mkdirSync(repDir, { recursive: true });
+      // rawDir 里已有 13.3 MB 原始产物 + 2 MB 报告副本 = 15.3 MB <= 16 MB；若 job.written 里的 2 MB 原件未被排除，合计 17.3 MB > 16 MB 会产生 skipped 并静默放行！
+      const pad = 'x'.repeat(3.325 * 1024 * 1024);
+      const repContent = [
+        '## 来源原话',
+        '> we actually had an agent just kind of one shot a decently good web GPU back end',
+        '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+        '',
+        'y'.repeat(2 * 1024 * 1024),
+      ].join('\n');
+      const repFile = path.join(repDir, 'zed-report.md');
+      const inDirCopy = path.join(rawDir, 'zed-report-copy.md');
+      const summaryTask = '任务：把已采集好的原始数据汇总成一份中文综述报告，写进 case1-report/zed-report.md。';
+      const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核对完成' }], notes: 'ok' };
+      const source = {
+        job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+        files_changed: [{ path: 'case1-report/zed-report.md', change: 'added' }], files_changed_total: 1,
+        context: { owner: 'S1', task: summaryTask, acceptance: ['写完'], write: true },
+        structured: { summary: '写完', criteria: [{ criterion: '写完', status: 'met', evidence: '见文件' }], files_changed: ['case1-report/zed-report.md'], deviations: [], unresolved: [], blockers: [] },
+      };
+      const steered = [];
+      const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研 Zed' }] } }];
+      const h = researchHarness({
+        config: {
+          workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+          reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } },
+        },
+      });
+      const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+      await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+      await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [repFile, inDirCopy], required_writes: [repFile] }, { agent });
+      for (let i = 0; i < 4; i++) writeFileSync(path.join(rawDir, `raw-${i}.json`), JSON.stringify({ pad }));
+      writeFileSync(repFile, repContent);
+      writeFileSync(inDirCopy, repContent);
+      h.finals.J2 = source;
+      await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+      log.push({
+        type: 'assistant/message', time: 3, data: {
+          turn: 5, message: {
+            content: [{
+              type: 'text', text: [
+                '完整报告：`zed-report.md`',
+                '## 来源原话',
+                '> we actually had an agent just kind of one shot a decently good web GPU back end',
+                '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+                '## 已核实事实', '略',
+                '## 个人看法', '略',
+              ].join('\n'),
+            }],
+          },
+        },
+      });
+      h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+      assert.equal(h.infos.filter(l => /产物核对没读/.test(l)).length, 0, `R5-IDX-1 must have zero skipped files: ${JSON.stringify(h.infos)}`);
+      assert.equal(steered.length, 1, 'R5-IDX-1 original replaced by in-dir copy must be excluded from job.written too');
+      assert.match(steered[0].content[0].text, /4fj9CynHK64/, 'R5-IDX-1 catches mismatch against report');
+      assert.match(steered[0].content[0].text, /-mQdbA58Ysk/, 'R5-IDX-1 catches fabricated video ID');
+    }
+
+    // 2) R5-IDX-3：job.written 中的文件位于 dirs 下深度 > 4 或 .work 隐藏目录时，不得从 readOpts.files 排除。
+    {
+      const rawDir = path.join(dir, 'case2-raw');
+      const deepDir = path.join(rawDir, 'a', 'b', 'c', 'd', 'e');
+      const hiddenDir = path.join(rawDir, '.work');
+      mkdirSync(deepDir, { recursive: true });
+      mkdirSync(hiddenDir, { recursive: true });
+      const deepFile = path.join(deepDir, 'deep-notes.md');
+      const hiddenFile = path.join(hiddenDir, 'hidden-notes.md');
+      const followTask = '整理采集笔记到深层目录和临时工作目录';
+      const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: 'ok' }], notes: 'ok' };
+      const source = {
+        job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+        files_changed: [
+          { path: 'case2-raw/a/b/c/d/e/deep-notes.md', change: 'added' },
+          { path: 'case2-raw/.work/hidden-notes.md', change: 'added' },
+        ],
+        files_changed_total: 2,
+        context: { owner: 'S1', task: followTask, acceptance: ['写完'], write: true },
+        structured: {
+          summary: '写完',
+          criteria: [{ criterion: '写完', status: 'met', evidence: 'ok' }],
+          files_changed: ['case2-raw/a/b/c/d/e/deep-notes.md', 'case2-raw/.work/hidden-notes.md'],
+          deviations: [], unresolved: [], blockers: [],
+        },
+      };
+      const steered = [];
+      const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研深层产物' }] } }];
+      const h = researchHarness({
+        config: {
+          workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+          reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } },
+        },
+      });
+      const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+      await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+      await h.tools.codex_run.execute({ ...RUN, task: followTask, write: true, cwd: dir, scope: [rawDir], required_writes: [deepFile, hiddenFile] }, { agent });
+      writeFileSync(path.join(rawDir, 'base.md'), 'Base collector note.');
+      writeFileSync(deepFile, '> Deeply nested verbatim quote inside depth five written output.\n— AuthorA · 2026-12-01 · https://x.com/alice/status/2127000000000000101\n');
+      writeFileSync(hiddenFile, '> Hidden directory verbatim quote inside dot-work written output.\n— AuthorB · 2026-12-01 · https://x.com/bob/status/2127000000000000202\n');
+      h.finals.J2 = source;
+      await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+      log.push({
+        type: 'assistant/message', time: 3, data: {
+          turn: 5, message: {
+            content: [{
+              type: 'text', text: [
+                '## 来源原话',
+                '> Deeply nested verbatim quote inside depth five written output.',
+                '— AuthorA · 2026-12-01 · https://x.com/alice/status/2127000000000000101',
+                '',
+                '> Hidden directory verbatim quote inside dot-work written output.',
+                '— AuthorB · 2026-12-01 · https://x.com/bob/status/2127000000000000202',
+                '## 已核实事实', '略',
+                '## 个人看法', '略',
+              ].join('\n'),
+            }],
+          },
+        },
+      });
+      h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+      assert.equal(steered.length, 0, `R5-IDX-3 deep/hidden written files must be read and pass: ${JSON.stringify(steered)}`);
+    }
+
+    // 3) R5-IDX-5：报告文件超过 4 MB 时，不做同步字节比对，直接按“不同文件”处理（不把原件替换为目录内副本）。
+    {
+      const rawDir = path.join(dir, 'case3-raw');
+      const repDir = path.join(dir, 'case3-report');
+      mkdirSync(rawDir, { recursive: true });
+      mkdirSync(repDir, { recursive: true });
+      const bigContent = `# 综述\n${'z'.repeat(4.2 * 1024 * 1024)}\n`;
+      const bigRep = path.join(repDir, 'big-report.md');
+      const bigCopy = path.join(rawDir, 'big-report-copy.md');
+      const summaryTask = '任务：把已采集好的原始数据汇总成一份中文综述报告，写进 case3-report/big-report.md。';
+      const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: 'ok' }], notes: 'ok' };
+      const source = {
+        job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+        files_changed: [], files_changed_total: 0,
+        context: { owner: 'S1', task: summaryTask, acceptance: ['写完'], write: true },
+        structured: { summary: '写完', criteria: [{ criterion: '写完', status: 'met', evidence: 'ok' }], files_changed: [], deviations: [], unresolved: [], blockers: [] },
+      };
+      const steered = [];
+      const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研大报告' }] } }];
+      const h = researchHarness({
+        config: {
+          workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+          reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } },
+        },
+      });
+      const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+      await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+      await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [bigRep, bigCopy], required_writes: [bigRep] }, { agent });
+      writeFileSync(path.join(rawDir, 'note.md'), 'Small note in rawDir.');
+      writeFileSync(bigRep, bigContent);
+      writeFileSync(bigCopy, bigContent);
+      h.finals.J2 = source;
+      await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+      log.push({
+        type: 'assistant/message', time: 3, data: {
+          turn: 5, message: {
+            content: [{
+              type: 'text', text: [
+                '完整报告：`big-report.md`',
+                '## 来源原话',
+                '> Some quote to trigger source read for large report test.',
+                '— Author · 2026-12-01 · https://x.com/a/status/1234567890',
+                '## 已核实事实', '略',
+                '## 个人看法', '略',
+              ].join('\n'),
+            }],
+          },
+        },
+      });
+      h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+      const skipLogs = h.infos.filter(l => /产物核对没读/.test(l));
+      assert.ok(skipLogs.some(l => l.toLowerCase().includes('big-report.md')), `R5-IDX-5 >4MB original report must be treated as distinct (not byte-compared & replaced by copy): ${JSON.stringify(skipLogs)}`);
+      assert.ok(skipLogs.some(l => l.toLowerCase().includes('big-report-copy.md')), `R5-IDX-5 >4MB copy also skipped by 4MB cap: ${JSON.stringify(skipLogs)}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('research final check shares dedupeQuoteDirs with readQuoteSources when dirs includes parent and deep/hidden subdirs (0.9.228 review6)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-r6-idx-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const parentData = path.join(dir, 'data');
+    const deepSub = path.join(parentData, 'a', 'b', 'c', 'd');
+    const depth5Dir = path.join(deepSub, 'e');
+    const hiddenSub = path.join(parentData, '.work');
+    mkdirSync(depth5Dir, { recursive: true });
+    mkdirSync(hiddenSub, { recursive: true });
+    const deepFile = path.join(depth5Dir, 'deep-summary.md');
+    const hiddenFile = path.join(hiddenSub, 'hidden-summary.md');
+    const sumTask = '汇总成一份中文综述报告，写进 data/a/b/c/d/e/deep-summary.md';
+    const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核对完成' }], notes: 'ok' };
+    const source = {
+      job_id: 'J2', status: 'completed', finished_at: Date.now(), cwd: dir,
+      files_changed: [
+        { path: 'data/a/b/c/d/e/deep-summary.md', change: 'added' },
+        { path: 'data/.work/hidden-summary.md', change: 'added' },
+      ],
+      files_changed_total: 2,
+      context: { owner: 'S1', task: sumTask, acceptance: ['写完'], write: true },
+      structured: {
+        summary: 'done',
+        criteria: [{ criterion: '写完', status: 'met', evidence: 'ok' }],
+        files_changed: ['data/a/b/c/d/e/deep-summary.md', 'data/.work/hidden-summary.md'],
+        deviations: [], unresolved: [], blockers: [],
+      },
+    };
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研测试' }] } }];
+    const h = researchHarness({
+      config: {
+        workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+        reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: Date.now() } },
+      },
+    });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    // Job 1 (social): scope 同时包含宽父目录 parentData 和深层/隐藏子目录 deepSub、hiddenSub（模拟真实 e2e10 dirs 结构）
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [parentData, deepSub, hiddenSub] }, { agent });
+    // Job 2 (summary): 写出 deepFile 与 hiddenFile
+    await h.tools.codex_run.execute({ ...RUN, task: sumTask, write: true, cwd: dir, scope: [deepFile, hiddenFile], required_writes: [deepFile] }, { agent });
+    writeFileSync(path.join(parentData, 'shallow.txt'), 'placeholder');
+    writeFileSync(deepFile, '## 来源原话\n> Deep child dir quote that must not vanish when parent dir is also in dirs.\n— A · 2026-12-01 · https://x.com/alice/status/2127000000000000888\n');
+    writeFileSync(hiddenFile, '## 来源原话\n> Hidden child dir quote that must not vanish when parent dir is also in dirs.\n— B · 2026-12-01 · https://x.com/bob/status/2127000000000000999\n');
+    h.finals.J2 = source;
+    await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+    log.push({
+      type: 'assistant/message', time: 3, data: {
+        turn: 5, message: {
+          content: [{
+            type: 'text', text: [
+              '报告路径：`deep-summary.md`',
+              '## 来源原话',
+              '> Deep child dir quote that must not vanish when parent dir is also in dirs.',
+              '— A · 2026-12-01 · https://x.com/alice/status/2127000000000000888',
+              '',
+              '> Hidden child dir quote that must not vanish when parent dir is also in dirs.',
+              '— B · 2026-12-01 · https://x.com/bob/status/2127000000000000999',
+              '## 已核实事实', '略',
+              '## 个人看法', '略',
+            ].join('\n'),
+          }],
+        },
+      },
+    });
+    h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    assert.equal(steered.length, 0, `R6-INDEX-1b valid answer referencing deep/hidden child dirs must not bounce: ${JSON.stringify(steered)}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
