@@ -613,6 +613,23 @@ class WindowsCancelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as run_dir:
             self.assertEqual(self.launch(run_dir, cancelled=True), ("''", self.JOB))
 
+    def test_windows_job_started_tracks_go_record(self):
+        with tempfile.TemporaryDirectory() as run_dir:
+            # No JOB_RECORD at all -> never started.
+            self.assertFalse(agy_runner.windows_job_started(run_dir))
+            # JOB_RECORD with empty GO_RECORD -> GO was never sent.
+            self.records(run_dir, "")
+            self.assertFalse(agy_runner.windows_job_started(run_dir))
+            # GO_RECORD populated -> may have started.
+            self.records(run_dir, self.JOB)
+            self.assertTrue(agy_runner.windows_job_started(run_dir))
+            # Legacy JOB_RECORD without GO_RECORD -> fail-safe, treat as may have started.
+            (Path(run_dir) / agy_runner.GO_RECORD).unlink()
+            self.assertTrue(agy_runner.windows_job_started(run_dir))
+            # Corrupt JOB_RECORD -> fail-safe, treat as may have started.
+            (Path(run_dir) / agy_runner.JOB_RECORD).write_text("not-a-job-id")
+            self.assertTrue(agy_runner.windows_job_started(run_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

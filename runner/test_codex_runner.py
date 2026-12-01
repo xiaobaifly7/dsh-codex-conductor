@@ -4045,6 +4045,825 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(launches, [None, "agy-conversation-1"])
         self.assertEqual(confirmations, [(1, "gemini_running"), (1, "cleanup_wait"), (2, "gemini_running")])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "simulates a Windows job with a Linux fake agy")
+    def test_gemini_never_started_releases_locks_and_retries_as_transient(self):
+        import agy_runner
+        import codex_runner
+
+        fake_argv, fake_env, _ = self.fake_gemini()
+        fail_launcher = Path(self.tmp.name) / "vsock-fail-launcher.py"
+        fail_launcher.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "sys.stdin.read()\n"
+            "msg = '<3>WSL (2489668 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110'\n"
+            "print(msg, file=sys.stderr, flush=True)\n"
+            "print(json.dumps({'event': 'error', 'error': msg}), flush=True)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fail_launcher.chmod(0o700)
+
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        base_argv = ["--cwd", str(self.cwd), *fake_argv, "--agy-command", r"C:\test\agy.exe",
+                     "--sandbox", "danger-full-access", "--backoff", "0", "--retries", "1", "--no-diff"]
+
+        def parse_writer_args(extra=()):
+            parsed = parser.parse_args([*base_argv, *extra])
+            parsed.max_engine_running = 1
+            return parsed
+
+        runner_home = Path(self.env["CODEX_RUNNER_HOME"])
+        build = agy_runner.build_command
+
+        # Case A: Attempt 1 fails before agy starts (no agy events, launch state pending); attempt 2 succeeds.
+        run_dir_a = runner_home / "runs" / "never-started-retry"
+        attempts_a = []
+        confirm_calls_a = []
+
+        def build_a(task, directory, conversation_id, scratch):
+            attempts_a.append(len(attempts_a) + 1)
+            if len(attempts_a) == 1:
+                job_id = "a" * 32
+                (Path(directory) / agy_runner.JOB_RECORD).write_text(job_id, encoding="ascii")
+                (Path(directory) / agy_runner.GO_RECORD).write_text("", encoding="ascii")
+                return [sys.executable, str(fail_launcher)], {**os.environ, **fake_env}
+            cmd, env = build(argparse.Namespace(**{**vars(task), "agy_command": fake_argv[3]}), directory,
+                             conversation_id, scratch)
+            return cmd, {**env, **fake_env, "FAKE_AGY_MODE": "finish"}
+
+        def confirm_a(directory):
+            confirm_calls_a.append((len(attempts_a), codex_runner.runner_activity(directory / "events.jsonl")["phase"]))
+            if len(attempts_a) == 1:
+                # Fail first call to expose infinite cleanup_wait on old code, then release on 2nd call to avoid hanging test.
+                return sum(1 for a, _ in confirm_calls_a if a == 1) >= 2
+            return True
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=build_a), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", side_effect=confirm_a):
+            result_a = codex_runner.execute(parse_writer_args(), "retry after vsock", run_dir_a)
+            # Both write lock and Gemini slot must be free now.
+            with codex_runner.acquire_write_lock(str(self.cwd)) as wlock:
+                self.assertIsNotNone(wlock)
+            slot = codex_runner.wait_for_engine_slot(run_dir_a, 1, time.monotonic())
+            self.assertIsNotNone(slot)
+            slot.close()
+        self.assertEqual(result_a["status"], "completed")
+        self.assertEqual(result_a["attempts"], 2)
+        self.assertEqual([a for a, _ in confirm_calls_a if a == 1], [])
+        self.assertNotIn("cleanup_wait", (run_dir_a / "events.jsonl").read_text("utf-8"))
+
+        # Case B: All attempts fail before agy starts (no agy.windows-job record at all) -> transient, retries exhausted, released immediately.
+        run_dir_b = runner_home / "runs" / "never-started-exhausted"
+        confirm_calls_b = []
+
+        def build_b(task, directory, conversation_id, scratch):
+            return [sys.executable, str(fail_launcher)], {**os.environ, **fake_env}
+
+        def confirm_b(directory):
+            confirm_calls_b.append(codex_runner.runner_activity(directory / "events.jsonl")["phase"])
+            return len(confirm_calls_b) % 2 == 0
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=build_b), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", side_effect=confirm_b):
+            result_b = codex_runner.execute(parse_writer_args(), "exhaust vsock", run_dir_b)
+            with codex_runner.acquire_write_lock(str(self.cwd)) as wlock:
+                self.assertIsNotNone(wlock)
+            slot = codex_runner.wait_for_engine_slot(run_dir_b, 1, time.monotonic())
+            self.assertIsNotNone(slot)
+            slot.close()
+        self.assertEqual((result_b["status"], result_b["error_kind"], result_b["retryable"], result_b["attempts"]),
+                         ("failed", "transient", True, 2))
+        self.assertIs(result_b.get("infra_failure"), True)
+        self.assertEqual(confirm_calls_b, [])
+        self.assertNotIn("cleanup_wait", (run_dir_b / "events.jsonl").read_text("utf-8"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "simulates a Windows job with a Linux fake agy")
+    def test_gemini_cleanup_wait_timeout_releases_slot_but_holds_write_lock(self):
+        import agy_runner
+        import codex_runner
+
+        fake_argv, fake_env, _ = self.fake_gemini()
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        runner_home = Path(self.env["CODEX_RUNNER_HOME"])
+        build = agy_runner.build_command
+
+        # Writer job: agy emitted init (may have started). Past CLEANUP_WAIT_TIMEOUT, release Gemini slot but keep write lock!
+        writer_args = parser.parse_args(["--cwd", str(self.cwd), *fake_argv, "--agy-command", r"C:\test\agy.exe",
+                                         "--sandbox", "danger-full-access",
+                                         "--idle-timeout", "0.5", "--backoff", "0", "--retries", "0", "--no-diff"])
+        writer_args.max_engine_running = 1
+        run_dir = runner_home / "runs" / "cleanup-cap-writer"
+        probe_dir = runner_home / "runs" / "slot-probe"
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        first_poll_at = [None]
+        before_cap_both_held = [False]
+        after_cap_slot_free_write_held = [False]
+        after_cap_phase = [None]
+
+        def fake_build(task, directory, conversation_id, scratch):
+            cmd, env = build(argparse.Namespace(**{**vars(task), "agy_command": fake_argv[3]}), directory,
+                             conversation_id, scratch)
+            return cmd, {**env, **fake_env, "FAKE_AGY_MODE": "hang"}
+
+        def confirm(directory):
+            now = time.monotonic()
+            if first_poll_at[0] is None:
+                first_poll_at[0] = now
+                write_free = codex_runner.acquire_write_lock(str(self.cwd))
+                slot_free = codex_runner.wait_for_engine_slot(probe_dir, 1, now)
+                if write_free is None and slot_free is None:
+                    before_cap_both_held[0] = True
+                if write_free is not None:
+                    write_free.close()
+                if slot_free is not None:
+                    slot_free.close()
+                return False
+            elapsed = now - first_poll_at[0]
+            if elapsed >= 0.35:
+                write_free = codex_runner.acquire_write_lock(str(self.cwd))
+                slot_free = codex_runner.wait_for_engine_slot(probe_dir, 1, now)
+                try:
+                    if write_free is None and slot_free is not None:
+                        after_cap_slot_free_write_held[0] = True
+                        after_cap_phase[0] = json.loads((directory / "phase.json").read_text("utf-8"))
+                        return True
+                finally:
+                    if write_free is not None:
+                        write_free.close()
+                    if slot_free is not None:
+                        slot_free.close()
+            if elapsed >= 2.5:
+                return True  # safety valve so old code fails assertions instead of hanging forever
+            return False
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "CLEANUP_WAIT_TIMEOUT", 0.3, create=True), \
+                mock.patch.object(codex_runner, "CLEANUP_WAIT_POLL_SECONDS", 0.05, create=True), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=fake_build), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", side_effect=confirm):
+            result = codex_runner.execute(writer_args, "cleanup cap writer", run_dir)
+            # After confirm returned True, write lock must now be released.
+            with codex_runner.acquire_write_lock(str(self.cwd)) as wlock:
+                self.assertIsNotNone(wlock)
+        self.assertTrue(before_cap_both_held[0], "Expected both write lock and Gemini slot to be held before cap")
+        self.assertTrue(after_cap_slot_free_write_held[0], "Expected Gemini slot released while write lock stays held after cap")
+        self.assertTrue(hasattr(codex_runner, "CLEANUP_WAIT_TIMEOUT"))
+        self.assertGreaterEqual(codex_runner.CLEANUP_WAIT_TIMEOUT, 60)
+        self.assertEqual(after_cap_phase[0]["phase"], "cleanup_wait")
+        self.assertEqual(after_cap_phase[0]["reason"], "process_cleanup_slot_released")
+        self.assertIn("write locks held", after_cap_phase[0].get("error", ""))
+        self.assertEqual((result["status"], result["error_kind"], result["retryable"]),
+                         ("failed", "process_cleanup_failed", False))
+        self.assertIn("Gemini concurrency slot released", result.get("error", ""))
+
+        # Read-only job (no write locks): exits immediately past CLEANUP_WAIT_TIMEOUT and releases Gemini slot.
+        ro_args = parser.parse_args(["--cwd", str(self.cwd), *fake_argv, "--agy-command", r"C:\test\agy.exe",
+                                     "--sandbox", "read-only",
+                                     "--idle-timeout", "0.5", "--backoff", "0", "--retries", "0", "--no-diff"])
+        ro_args.max_engine_running = 1
+        ro_dir = runner_home / "runs" / "cleanup-cap-readonly"
+        ro_first = [None]
+
+        def confirm_never(directory):
+            if ro_first[0] is None:
+                ro_first[0] = time.monotonic()
+            return time.monotonic() - ro_first[0] >= 2.5
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "CLEANUP_WAIT_TIMEOUT", 0.3, create=True), \
+                mock.patch.object(codex_runner, "CLEANUP_WAIT_POLL_SECONDS", 0.05, create=True), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=fake_build), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", side_effect=confirm_never):
+            started_ro = time.monotonic()
+            ro_result = codex_runner.execute(ro_args, "cleanup cap ro", ro_dir)
+            elapsed_ro = time.monotonic() - started_ro
+            slot = codex_runner.wait_for_engine_slot(probe_dir, 1, time.monotonic())
+            self.assertIsNotNone(slot)
+            slot.close()
+        self.assertLess(elapsed_ro, 2.0, "Read-only job should exit promptly after CLEANUP_WAIT_TIMEOUT")
+        self.assertEqual((ro_result["status"], ro_result["error_kind"], ro_result["retryable"]),
+                         ("failed", "process_cleanup_failed", False))
+
+    def test_gemini_launches_are_staggered_across_processes(self):
+        import codex_runner
+
+        gap = getattr(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 1.5)
+        if sys.platform.startswith("linux"):
+            # End-to-end check with two concurrent start jobs: staggered and no new planner-confusing phase.
+            e2e_home = Path(self.env["CODEX_RUNNER_HOME"])
+            stamps = Path(self.tmp.name) / "launch-stamps.txt"
+            fake = Path(self.tmp.name) / "stagger-fake-agy"
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys, time\n"
+                "with open(os.environ['STAGGER_STAMPS'], 'a', encoding='ascii') as f:\n"
+                "    f.write(f'{time.time():.6f}\\n')\n"
+                "sys.stdin.readline()\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': 'agy-stagger'}), flush=True)\n"
+                "print(json.dumps({'event': 'result', 'conversation_id': 'agy-stagger', "
+                "'result': {'status': 'SUCCESS', 'structured_output': json.loads(os.environ['FAKE_AGY_REPORT'])}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            schema = RUNNER.parents[1] / "report.v2.schema.json"
+            job_env = {"STAGGER_STAMPS": str(stamps), "FAKE_AGY_REPORT": json.dumps(self.sample_report())}
+            argv = ("--engine", "gemini", "--agy-command", str(fake), "--schema", str(schema),
+                    "--max-engine-running", "2", "--no-diff")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(self.invoke, *argv, command="start", env=job_env) for _ in range(2)]
+                job_ids = [f.result()["job_id"] for f in futs]
+            for jid in job_ids:
+                res = self.control("status", jid, "--wait", "15")
+                self.assertEqual(res["status"], "completed")
+                phases = {json.loads(line)["phase"]
+                          for line in (e2e_home / "jobs" / jid / "events.jsonl").read_text("utf-8").splitlines()
+                          if json.loads(line).get("type") == "runner.phase"}
+                self.assertTrue(phases <= {"gemini_running", "finalizing", "engine_wait"}, phases)
+            recorded = sorted(float(line) for line in stamps.read_text("ascii").splitlines() if line.strip())
+            self.assertEqual(len(recorded), 2)
+            # Allow tiny OS spawn jitter for child Python startup after stagger returns.
+            self.assertGreaterEqual(recorded[1] - recorded[0], gap - 0.15)
+
+        self.assertTrue(hasattr(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS"))
+        self.assertGreaterEqual(codex_runner.AGY_LAUNCH_STAGGER_SECONDS, 1.0)
+
+        # Cross-process verification via 3 concurrent Python child processes sharing a fresh CODEX_RUNNER_HOME.
+        cross_home = Path(self.tmp.name) / "stagger-cross-home"
+        cross_home.mkdir()
+        script = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import codex_runner; "
+            "print(repr(codex_runner.stagger_agy_launch()))"
+        )
+        env = {**os.environ, "CODEX_RUNNER_HOME": str(cross_home)}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(subprocess.run, [sys.executable, "-c", script, str(RUNNER.parent)],
+                                env=env, capture_output=True, text=True, timeout=20, check=True)
+                    for _ in range(3)]
+            times = sorted(float(f.result().stdout.strip()) for f in futs)
+        self.assertGreaterEqual(times[1] - times[0], gap)
+        self.assertGreaterEqual(times[2] - times[1], gap)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "simulates a Windows job with a Linux fake agy")
+    def test_gemini_finish_in_transcript_terminates_lingering_background_task(self):
+        import agy_runner
+        import codex_runner
+
+        agy_home = Path(self.tmp.name) / "agy-home-finish"
+        agy_home.mkdir()
+        report = self.sample_report()
+        fake = Path(self.tmp.name) / "fake-agy-finish-bg"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.stdin.readline()\n"
+            "cid = os.environ['FAKE_CID']\n"
+            "mode = os.environ['FAKE_MODE']\n"
+            "brain = Path(os.environ['FAKE_HOME']) / '.gemini' / 'antigravity-cli' / 'brain' / cid / '.system_generated' / 'logs'\n"
+            "brain.mkdir(parents=True, exist_ok=True)\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': cid}), flush=True)\n"
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'run_command',\n"
+            "    'step_index': 46, 'state': 'ACTIVE', 'tool_info': {'parameters': {'CommandLine': 'wsl bash grep'}}}}), flush=True)\n"
+            "if mode == 'finish_then_hang':\n"
+            "    report = json.loads(os.environ['FAKE_REPORT'])\n"
+            "    steps = [\n"
+            "        {'step_index': 51, 'type': 'GENERIC', 'status': 'DONE', 'content': 'Command exited with code 0\\nok'},\n"
+            "        {'step_index': 56, 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'input_tokens': 100, 'output_tokens': 50,\n"
+            "         'tool_calls': [{'name': 'finish', 'args': report}]},\n"
+            "        {'step_index': 57, 'type': 'GENERIC', 'status': 'DONE',\n"
+            "         'content': 'Created At: 2026-12-02T02:51:43+08:00\\nTask is complete. Summarize what you did and do not call any more tools.'},\n"
+            "    ]\n"
+            "    with open(brain / 'transcript_full.jsonl', 'a', encoding='utf-8') as f:\n"
+            "        for step in steps:\n"
+            "            f.write(json.dumps(step, ensure_ascii=False) + '\\n')\n"
+            "    time.sleep(300)\n"
+            "elif mode == 'resumed_then_emit':\n"
+            "    # Prior turn already wrote finish in transcript_full.jsonl; this resumed turn must NOT be cut short.\n"
+            "    time.sleep(0.6)\n"
+            "    print(json.dumps({'event': 'result', 'conversation_id': cid,\n"
+            "        'result': {'status': 'SUCCESS', 'structured_output': json.loads(os.environ['FAKE_REPORT']),\n"
+            "                   'usage': {'input_tokens': 7}}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o700)
+
+        schema = RUNNER.parents[1] / "report.v2.schema.json"
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        runner_home = Path(self.env["CODEX_RUNNER_HOME"])
+        build = agy_runner.build_command
+        cancel_calls = []
+
+        def fake_build(task, directory, conversation_id, scratch):
+            cmd, env = build(argparse.Namespace(**{**vars(task), "agy_command": str(fake)}), directory,
+                             conversation_id, scratch)
+            return cmd, {**env, "FAKE_HOME": str(agy_home), "FAKE_CID": "conv-finish-bg",
+                         "FAKE_MODE": "finish_then_hang", "FAKE_REPORT": json.dumps(report)}
+
+        def fake_cancel(directory):
+            cancel_calls.append(Path(directory))
+            return True
+
+        args = parser.parse_args([
+            "--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", r"C:\test\agy.exe",
+            "--agy-home", str(agy_home), "--schema", str(schema),
+            "--exit-grace", "0.3", "--command-idle-timeout", "2.0", "--backoff", "0", "--retries", "0", "--no-diff",
+        ])
+        run_dir = runner_home / "runs" / "finish-lingering-bg"
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=fake_build), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", side_effect=fake_cancel):
+            started = time.monotonic()
+            result = codex_runner.execute(args, "finish with stuck background task", run_dir)
+            elapsed = time.monotonic() - started
+        self.assertEqual((result["status"], result["attempts"]), ("completed", 1))
+        self.assertEqual(result["structured"], report)
+        self.assertNotIn("command_hung", result)
+        self.assertTrue(result.get("forced_exit"))
+        self.assertGreaterEqual(len(cancel_calls), 1)
+        self.assertLess(elapsed, 1.8, "Should finish after exit_grace instead of waiting for command_idle_timeout")
+
+        # Resumed turn on the same conversation must ignore the prior turn's finish record in transcript_full.jsonl.
+        resumed_report = {**report, "summary": "resumed turn summary"}
+
+        def fake_build_resumed(task, directory, conversation_id, scratch):
+            cmd, env = build(argparse.Namespace(**{**vars(task), "agy_command": str(fake)}), directory,
+                             conversation_id, scratch)
+            return cmd, {**env, "FAKE_HOME": str(agy_home), "FAKE_CID": "conv-finish-bg",
+                         "FAKE_MODE": "resumed_then_emit", "FAKE_REPORT": json.dumps(resumed_report)}
+
+        resumed_args = parser.parse_args([
+            "--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", r"C:\test\agy.exe",
+            "--agy-home", str(agy_home), "--schema", str(schema), "--resume", "conv-finish-bg",
+            "--exit-grace", "0.2", "--command-idle-timeout", "3.0", "--backoff", "0", "--retries", "0", "--no-diff",
+        ])
+        run_dir_2 = runner_home / "runs" / "finish-resumed-safe"
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=fake_build_resumed), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", return_value=True):
+            resumed = codex_runner.execute(resumed_args, "resumed turn", run_dir_2)
+        self.assertEqual(resumed["status"], "completed")
+        self.assertEqual(resumed["structured"]["summary"], "resumed turn summary")
+        self.assertFalse(resumed.get("forced_exit"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
+    def test_gemini_command_idle_timeout_tracks_transcript_and_task_log_growth(self):
+        import codex_runner
+
+        self.assertEqual(codex_runner.COMMAND_IDLE_TIMEOUT, 1800)
+        agy_home = Path(self.tmp.name) / "agy-home-activity"
+        agy_home.mkdir()
+        report = self.sample_report()
+        fake = Path(self.tmp.name) / "fake-agy-activity"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "argv = sys.argv[1:]\n"
+            "sys.stdin.readline()\n"
+            "cid = os.environ['FAKE_CID']\n"
+            "mode = os.environ['FAKE_MODE']\n"
+            "brain = Path(os.environ['FAKE_HOME']) / '.gemini' / 'antigravity-cli' / 'brain' / cid / '.system_generated'\n"
+            "(brain / 'logs').mkdir(parents=True, exist_ok=True)\n"
+            "(brain / 'tasks').mkdir(parents=True, exist_ok=True)\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': cid}), flush=True)\n"
+            "if '--conversation' in argv:\n"
+            "    print(json.dumps({'event': 'result', 'conversation_id': cid,\n"
+            "        'result': {'status': 'SUCCESS', 'structured_output': json.loads(os.environ['FAKE_REPORT'])}}), flush=True)\n"
+            "    sys.exit(0)\n"
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'run_command',\n"
+            "    'step_index': 11, 'state': 'ACTIVE', 'tool_info': {'parameters': {'CommandLine': 'long-bg-task'}}}}), flush=True)\n"
+            "if mode == 'transcript_grows':\n"
+            "    for i in range(6):\n"
+            "        time.sleep(0.3)\n"
+            "        with open(brain / 'logs' / 'transcript.jsonl', 'a', encoding='utf-8') as f:\n"
+            "            f.write(json.dumps({'step_index': 12 + i, 'type': 'GENERIC', 'status': 'DONE'}) + '\\n')\n"
+            "elif mode == 'task_log_grows':\n"
+            "    for i in range(6):\n"
+            "        time.sleep(0.3)\n"
+            "        with open(brain / 'tasks' / 'task-11.log', 'a', encoding='utf-8') as f:\n"
+            "            f.write(f'progress line {i}\\n')\n"
+            "elif mode == 'truly_hung':\n"
+            "    (brain / 'logs' / 'transcript.jsonl').write_text('{\"step_index\": 11}\\n', encoding='utf-8')\n"
+            "    (brain / 'tasks' / 'task-11.log').write_text('started\\n', encoding='utf-8')\n"
+            "    time.sleep(300)\n"
+            "print(json.dumps({'event': 'result', 'conversation_id': cid,\n"
+            "    'result': {'status': 'SUCCESS', 'structured_output': json.loads(os.environ['FAKE_REPORT'])}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o700)
+        schema = RUNNER.parents[1] / "report.v2.schema.json"
+        base_argv = ("--engine", "gemini", "--agy-command", str(fake), "--agy-home", str(agy_home),
+                     "--schema", str(schema), "--command-idle-timeout", "1.0", "--idle-timeout", "10",
+                     "--backoff", "0", "--retries", "0", "--no-diff")
+
+        for mode, cid in (("transcript_grows", "conv-act-transcript"), ("task_log_grows", "conv-act-tasklog")):
+            with self.subTest(mode=mode):
+                res = self.invoke(*base_argv, env={
+                    "FAKE_HOME": str(agy_home), "FAKE_CID": cid, "FAKE_MODE": mode,
+                    "FAKE_REPORT": json.dumps(report),
+                })
+                self.assertEqual((res["status"], res["attempts"]), ("completed", 1), res)
+                self.assertNotIn("command_hung", res)
+
+        hung = self.invoke(*base_argv, env={
+            "FAKE_HOME": str(agy_home), "FAKE_CID": "conv-act-hung", "FAKE_MODE": "truly_hung",
+            "FAKE_REPORT": json.dumps(report),
+        })
+        self.assertEqual((hung["status"], hung["attempts"]), ("completed", 2), hung)
+        self.assertIs(hung.get("command_hung"), True)
+
+    def test_agy_brain_monitor_tracks_activity_and_finish_across_resumes(self):
+        import codex_runner
+
+        agy_home = Path(self.tmp.name) / "agy-home-unit"
+        cid = "conv-unit-brain"
+        sysgen = agy_home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated"
+        (sysgen / "logs").mkdir(parents=True)
+        (sysgen / "tasks").mkdir(parents=True)
+        args = argparse.Namespace(agy_home=str(agy_home), agy_primary_home=None, agy_env=None,
+                                  timeout=3600, idle_timeout=600, reconnect_timeout=180, command_idle_timeout=1800)
+
+        monitor = codex_runner.AgyBrainMonitor(args)
+        monitor.attach(cid)
+        self.assertIsNone(monitor.poll_activity(100.0))
+        # Transcript growth advances command activity and prevents command_hung.
+        (sysgen / "logs" / "transcript.jsonl").write_text('{"step_index": 1}\n', encoding="utf-8")
+        self.assertEqual(monitor.poll_activity(120.0), 120.0)
+        self.assertIsNone(codex_runner.attempt_timeout(args, 1900.0, 0.0, None, 10.0, {"agy-step-1"}, command_last_event=120.0))
+        # Background task log growth also advances command activity.
+        (sysgen / "tasks" / "task-1.log").write_text("line 1\n", encoding="utf-8")
+        self.assertEqual(monitor.poll_activity(500.0), 500.0)
+        # When all three sources stop growing past 1800s, command_hung fires.
+        self.assertEqual(codex_runner.attempt_timeout(args, 2301.0, 0.0, None, 10.0, {"agy-step-1"}, command_last_event=500.0),
+                         "command_hung")
+
+        # finish + "Task is complete." is detected from transcript_full.jsonl.
+        report = self.sample_report()
+        full = sysgen / "logs" / "transcript_full.jsonl"
+        full.write_text(
+            json.dumps({"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE",
+                        "tool_calls": [{"name": "finish", "args": report}]}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(monitor.finished_report())  # not confirmed until GENERIC DONE "Task is complete."
+        with open(full, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 11, "type": "GENERIC", "status": "DONE",
+                                "content": "Task is complete. Summarize what you did."}) + "\n")
+        self.assertEqual(monitor.finished_report(), report)
+
+        # A resumed monitor baselines past prior steps and ignores old finish records.
+        resumed = codex_runner.AgyBrainMonitor(args, cid)
+        self.assertIsNone(resumed.finished_report())
+        self.assertIsNone(resumed.poll_activity(600.0))
+
+    def test_review1_finish_ignores_compact_transcript_and_uses_transcript_full(self):
+        import codex_runner
+
+        agy_home = Path(self.tmp.name) / "agy-home-r1"
+        cid = "conv-r1-compact"
+        logs = agy_home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        args = argparse.Namespace(agy_home=str(agy_home), agy_primary_home=None, agy_env=None)
+        monitor = codex_runner.AgyBrainMonitor(args)
+        monitor.attach(cid)
+
+        # Compact transcript.jsonl appears first with stringified/truncated finish args; monitor reads past offset 0.
+        compact = logs / "transcript.jsonl"
+        compact.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "hi"}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(monitor.finished_report())
+        # Compact transcript still counts as activity growth.
+        self.assertIsNone(monitor.poll_activity(10.0))  # baseline
+        with open(compact, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "truncated_fields": ["tool_calls"],
+                "tool_calls": [{"name": "finish", "args": {"summary": "truncated", "criteria": "[...]", "files_changed": "[]"}}],
+            }) + "\n")
+            f.write(json.dumps({
+                "step_index": 2, "type": "GENERIC", "status": "DONE",
+                "content": "Task is complete. Summarize what you did.",
+            }) + "\n")
+        self.assertEqual(monitor.poll_activity(20.0), 20.0)
+        # Compact transcript must NEVER be used to synthesize the finish report.
+        self.assertIsNone(monitor.finished_report())
+
+        # Later transcript_full.jsonl appears with the real untruncated dict -> monitor picks it up.
+        report = self.sample_report()
+        full = logs / "transcript_full.jsonl"
+        full.write_text(
+            json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                        "tool_calls": [{"name": "finish", "args": report}]}) + "\n"
+            + json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE",
+                          "content": "Task is complete. Summarize what you did."}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(monitor.finished_report(), report)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
+    def test_review2a_forced_finish_preserves_permission_denied_over_completed(self):
+        import codex_runner
+
+        agy_home = Path(self.tmp.name) / "agy-home-r2a"
+        agy_home.mkdir()
+        report = self.sample_report()
+        fake = Path(self.tmp.name) / "fake-agy-r2a"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.stdin.readline()\n"
+            "cid = 'conv-r2a'\n"
+            "logs = Path(os.environ['FAKE_HOME']) / '.gemini' / 'antigravity-cli' / 'brain' / cid / '.system_generated' / 'logs'\n"
+            "logs.mkdir(parents=True, exist_ok=True)\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': cid}), flush=True)\n"
+            "# A tool call was denied on stderr (agy_runner emits permission_denied only after child exits).\n"
+            "print('Tool requires user approval', file=sys.stderr, flush=True)\n"
+            "report = json.loads(os.environ['FAKE_REPORT'])\n"
+            "with open(logs / 'transcript_full.jsonl', 'w', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'step_index': 1, 'type': 'PLANNER_RESPONSE', 'status': 'DONE',\n"
+            "                        'tool_calls': [{'name': 'finish', 'args': report}]}) + '\\n')\n"
+            "    f.write(json.dumps({'step_index': 2, 'type': 'GENERIC', 'status': 'DONE',\n"
+            "                        'content': 'Task is complete. Summarize what you did.'}) + '\\n')\n"
+            "time.sleep(300)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o700)
+        schema = RUNNER.parents[1] / "report.v2.schema.json"
+        res = self.invoke(
+            "--engine", "gemini", "--agy-command", str(fake), "--agy-home", str(agy_home),
+            "--schema", str(schema), "--exit-grace", "0.3", "--command-idle-timeout", "5",
+            "--backoff", "0", "--retries", "0", "--no-diff",
+            env={"FAKE_HOME": str(agy_home), "FAKE_REPORT": json.dumps(report)},
+        )
+        self.assertEqual((res["status"], res.get("error_kind")), ("failed", "permission_denied"), res)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
+    def test_review2b_forced_finish_waits_for_parallel_foreground_tool(self):
+        agy_home = Path(self.tmp.name) / "agy-home-r2b"
+        agy_home.mkdir()
+        report = self.sample_report()
+        written_marker = Path(self.tmp.name) / "r2b-written.txt"
+        fake = Path(self.tmp.name) / "fake-agy-r2b"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.stdin.readline()\n"
+            "cid = 'conv-r2b'\n"
+            "logs = Path(os.environ['FAKE_HOME']) / '.gemini' / 'antigravity-cli' / 'brain' / cid / '.system_generated' / 'logs'\n"
+            "logs.mkdir(parents=True, exist_ok=True)\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': cid}), flush=True)\n"
+            "report = json.loads(os.environ['FAKE_REPORT'])\n"
+            "# Same PLANNER_RESPONSE calls finish AND a foreground write_file in parallel.\n"
+            "with open(logs / 'transcript_full.jsonl', 'w', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'step_index': 10, 'type': 'PLANNER_RESPONSE', 'status': 'DONE',\n"
+            "                        'tool_calls': [{'name': 'finish', 'args': report},\n"
+            "                                       {'name': 'write_file', 'args': {'Path': 'out.txt'}}]}) + '\\n')\n"
+            "    f.write(json.dumps({'step_index': 11, 'type': 'GENERIC', 'status': 'DONE',\n"
+            "                        'content': 'Task is complete. Summarize what you did.'}) + '\\n')\n"
+            "# write_file (step 12) takes longer than exit_grace (0.25s) before finishing and writing disk.\n"
+            "time.sleep(0.7)\n"
+            "Path(os.environ['WRITTEN_MARKER']).write_text('saved', encoding='utf-8')\n"
+            "with open(logs / 'transcript_full.jsonl', 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'step_index': 12, 'type': 'GENERIC', 'status': 'DONE',\n"
+            "                        'content': 'Created file.'}) + '\\n')\n"
+            "print(json.dumps({'event': 'result', 'conversation_id': cid,\n"
+            "                  'result': {'status': 'SUCCESS', 'structured_output': report}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o700)
+        schema = RUNNER.parents[1] / "report.v2.schema.json"
+        res = self.invoke(
+            "--engine", "gemini", "--agy-command", str(fake), "--agy-home", str(agy_home),
+            "--schema", str(schema), "--exit-grace", "0.25", "--command-idle-timeout", "5",
+            "--backoff", "0", "--retries", "0", "--no-diff",
+            env={"FAKE_HOME": str(agy_home), "FAKE_REPORT": json.dumps(report), "WRITTEN_MARKER": str(written_marker)},
+        )
+        self.assertEqual(res["status"], "completed", res)
+        self.assertTrue(written_marker.exists(), "Foreground write_file must not be killed before finishing")
+        self.assertFalse(res.get("forced_exit"), "Should finish naturally after write_file completes")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
+    def test_review2c_forced_finish_drains_queued_failure_events_first(self):
+        agy_home = Path(self.tmp.name) / "agy-home-r2c"
+        agy_home.mkdir()
+        report = self.sample_report()
+        fake = Path(self.tmp.name) / "fake-agy-r2c"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.stdin.readline()\n"
+            "cid = 'conv-r2c'\n"
+            "logs = Path(os.environ['FAKE_HOME']) / '.gemini' / 'antigravity-cli' / 'brain' / cid / '.system_generated' / 'logs'\n"
+            "logs.mkdir(parents=True, exist_ok=True)\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': cid}), flush=True)\n"
+            "report = json.loads(os.environ['FAKE_REPORT'])\n"
+            "with open(logs / 'transcript_full.jsonl', 'w', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'step_index': 1, 'type': 'PLANNER_RESPONSE', 'status': 'DONE',\n"
+            "                        'tool_calls': [{'name': 'finish', 'args': report}]}) + '\\n')\n"
+            "    f.write(json.dumps({'step_index': 2, 'type': 'GENERIC', 'status': 'DONE',\n"
+            "                        'content': 'Task is complete. Summarize what you did.'}) + '\\n')\n"
+            "# Wait until right past exit_grace (0.25s), then flush a progress event AND a turn.failed error together\n"
+            "# so turn.failed is sitting right in the runner's lines queue when forced finish is checked.\n"
+            "time.sleep(0.32)\n"
+            "burst = (\n"
+            "    json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'view_file', 'state': 'DONE'}}) + '\\n'\n"
+            "    + json.dumps({'event': 'error', 'error': 'fatal upstream rejection'}) + '\\n'\n"
+            ")\n"
+            "sys.stdout.write(burst)\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(300)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o700)
+        schema = RUNNER.parents[1] / "report.v2.schema.json"
+        res = self.invoke(
+            "--engine", "gemini", "--agy-command", str(fake), "--agy-home", str(agy_home),
+            "--schema", str(schema), "--exit-grace", "0.25", "--command-idle-timeout", "5",
+            "--backoff", "0", "--retries", "0", "--no-diff",
+            env={"FAKE_HOME": str(agy_home), "FAKE_REPORT": json.dumps(report)},
+        )
+        self.assertEqual(res["status"], "failed", res)
+        self.assertIn("fatal upstream rejection", res.get("error", ""))
+
+    def test_review3_pending_finish_and_detected_state_reset_properly(self):
+        import codex_runner
+
+        # 3A: Rejected finish followed by read_file containing "Task is complete." must NOT confirm old pending_finish.
+        agy_home = Path(self.tmp.name) / "agy-home-r3"
+        cid = "conv-r3a"
+        logs = agy_home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        args = argparse.Namespace(agy_home=str(agy_home), agy_primary_home=None, agy_env=None)
+        monitor = codex_runner.AgyBrainMonitor(args)
+        monitor.attach(cid)
+        draft = {**self.sample_report(), "summary": "rejected draft"}
+        full = logs / "transcript_full.jsonl"
+        full.write_text(
+            "\n".join(json.dumps(s) for s in [
+                {"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE",
+                 "tool_calls": [{"name": "finish", "args": draft}]},
+                {"step_index": 11, "type": "GENERIC", "status": "DONE",
+                 "content": "Error: schema validation failed for finish"},
+                {"step_index": 12, "type": "PLANNER_RESPONSE", "status": "DONE",
+                 "tool_calls": [{"name": "read_file", "args": {"Path": "notes.txt"}}]},
+                {"step_index": 13, "type": "GENERIC", "status": "DONE",
+                 "content": "File contents:\nTask is complete. Summarize what you did."},
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(monitor.finished_report())
+
+        # 3B: In run_process, if finished_report() returns a report and then drops back to None (new USER_INPUT),
+        # finish_detected_at and finish_report must reset so the new turn is NOT killed with the stale report.
+        if sys.platform.startswith("linux"):
+            cid_b = "conv-r3b"
+            stale_report = {**self.sample_report(), "summary": "stale round 1"}
+            final_report = {**self.sample_report(), "summary": "real round 2"}
+            fake = Path(self.tmp.name) / "fake-agy-r3b"
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys, time\n"
+                "from pathlib import Path\n"
+                "sys.stdin.readline()\n"
+                "cid = 'conv-r3b'\n"
+                "logs = Path(os.environ['FAKE_HOME']) / '.gemini' / 'antigravity-cli' / 'brain' / cid / '.system_generated' / 'logs'\n"
+                "logs.mkdir(parents=True, exist_ok=True)\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': cid}), flush=True)\n"
+                "stale = json.loads(os.environ['STALE_REPORT'])\n"
+                "final = json.loads(os.environ['FINAL_REPORT'])\n"
+                "full = logs / 'transcript_full.jsonl'\n"
+                "with open(full, 'w', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'step_index': 1, 'type': 'PLANNER_RESPONSE', 'status': 'DONE',\n"
+                "                        'tool_calls': [{'name': 'finish', 'args': stale}]}) + '\\n')\n"
+                "    f.write(json.dumps({'step_index': 2, 'type': 'GENERIC', 'status': 'DONE',\n"
+                "                        'content': 'Task is complete.'}) + '\\n')\n"
+                "time.sleep(0.15)\n"
+                "# New USER_INPUT invalidates the prior finish; new turn takes longer than exit_grace (0.3s).\n"
+                "with open(full, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'step_index': 3, 'type': 'USER_INPUT', 'status': 'DONE', 'content': 'continue'}) + '\\n')\n"
+                "time.sleep(0.55)\n"
+                "print(json.dumps({'event': 'result', 'conversation_id': cid,\n"
+                "                  'result': {'status': 'SUCCESS', 'structured_output': final}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            schema = RUNNER.parents[1] / "report.v2.schema.json"
+            res = self.invoke(
+                "--engine", "gemini", "--agy-command", str(fake), "--agy-home", str(agy_home),
+                "--schema", str(schema), "--exit-grace", "0.3", "--command-idle-timeout", "5",
+                "--backoff", "0", "--retries", "0", "--no-diff",
+                env={"FAKE_HOME": str(agy_home), "STALE_REPORT": json.dumps(stale_report),
+                     "FINAL_REPORT": json.dumps(final_report)},
+            )
+            self.assertEqual(res["status"], "completed", res)
+            self.assertEqual(res["structured"]["summary"], "real round 2")
+            self.assertFalse(res.get("forced_exit"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
+    def test_review4_brain_monitor_oserror_degrades_without_crashing_runner(self):
+        import codex_runner
+
+        fake_argv, fake_env, _ = self.fake_gemini()
+        agy_home = Path(self.tmp.name) / "agy-home-r4"
+        agy_home.mkdir()
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd), *fake_argv, "--agy-home", str(agy_home), "--no-diff"])
+        runner_home = Path(self.env["CODEX_RUNNER_HOME"])
+        run_dir = runner_home / "runs" / "r4-oserror"
+        orig_is_file = Path.is_file
+
+        def failing_is_file(path_self):
+            if ".gemini" in path_self.parts:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path_self))
+            return orig_is_file(path_self)
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.dict(os.environ, fake_env), \
+                mock.patch.object(Path, "is_file", failing_is_file):
+            res = codex_runner.execute(args, "survive brain EACCES", run_dir)
+        self.assertEqual(res["status"], "completed", res)
+        stderr_text = (run_dir / "stderr.log").read_text("utf-8", errors="replace")
+        self.assertEqual(stderr_text.count("agy brain monitor:"), 1, stderr_text)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "simulates a Windows job with a Linux fake agy")
+    def test_review5_never_started_marks_cancel_before_reading_go_record(self):
+        import agy_runner
+        import codex_runner
+
+        fake_argv, fake_env, _ = self.fake_gemini()
+        fail_launcher = Path(self.tmp.name) / "r5-launcher.py"
+        fail_launcher.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'event': 'error', 'error': 'interrupted'}), flush=True)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fail_launcher.chmod(0o700)
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd), *fake_argv, "--agy-command", r"C:\test\agy.exe",
+                                  "--sandbox", "danger-full-access", "--backoff", "0", "--retries", "0", "--no-diff"])
+        runner_home = Path(self.env["CODEX_RUNNER_HOME"])
+        run_dir = runner_home / "runs" / "r5-go-race"
+        job_id = "b" * 32
+        confirm_calls = []
+        orig_mark_cancelled = agy_runner.mark_cancelled
+
+        def fake_build(task, directory, conversation_id, scratch):
+            (Path(directory) / agy_runner.JOB_RECORD).write_text(job_id, encoding="ascii")
+            (Path(directory) / agy_runner.GO_RECORD).write_text("", encoding="ascii")
+            return [sys.executable, str(fail_launcher)], {**os.environ, **fake_env}
+
+        def racy_mark_cancelled(directory):
+            # Simulate _windows_launch publishing GO_RECORD right before runner writes CANCEL_RECORD:
+            # _windows_launch sees no CANCEL_RECORD and sends GO!
+            # Under the correct Dekker order (mark_cancelled BEFORE reading GO_RECORD inside process.lock),
+            # the subsequent windows_job_started() read MUST observe GO_RECORD == job_id and invoke confirm_agy_stopped.
+            if (Path(directory) / agy_runner.CANCEL_RECORD).exists() is False:
+                (Path(directory) / agy_runner.GO_RECORD).write_text(job_id, encoding="ascii")
+            orig_mark_cancelled(directory)
+
+        def fake_cancel(directory):
+            confirm_calls.append(Path(directory))
+            return True
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=fake_build), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "mark_cancelled", side_effect=racy_mark_cancelled), \
+                mock.patch.object(agy_runner, "cancel", side_effect=fake_cancel):
+            codex_runner.execute(args, "dekker race", run_dir)
+        self.assertEqual(len(confirm_calls), 1,
+                         "When GO_RECORD is written before CANCEL_RECORD, confirm_agy_stopped MUST be called")
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_writer_shares_codex_directory_lock(self):
         argv, env, call = self.fake_gemini()
