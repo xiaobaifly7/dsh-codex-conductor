@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -317,6 +318,7 @@ class AdapterTests(unittest.TestCase):
             if os.name != "nt":
                 self.assertTrue({"HOME", "USERPROFILE", "HTTPS_PROXY"} <= set(env["WSLENV"].split(":")))
             self.assertEqual((Path(run_dir) / agy_runner.JOB_RECORD).read_text(), command[3])
+            self.assertEqual((Path(run_dir) / agy_runner.GO_RECORD).read_text(), "")
 
     def test_leased_environment_replaces_the_runners_home_and_proxy(self):
         leased = {"HOME": r"D:\pool\acc 1", "USERPROFILE": r"D:\pool\acc 1", "GEMINI_CLI_HOME": r"D:\pool\acc 1",
@@ -558,6 +560,58 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(events[0]["thread_id"], "exact-ID")
             self.assertIn("agy permission denied", events[1]["error"]["message"])
             self.assertTrue(agy_runner.cancel(run_dir))
+
+
+class WindowsCancelTests(unittest.TestCase):
+    JOB = "a" * 32
+
+    def records(self, run_dir, go):
+        (Path(run_dir) / agy_runner.JOB_RECORD).write_text(self.JOB)
+        if go is not None:
+            (Path(run_dir) / agy_runner.GO_RECORD).write_text(go)
+
+    def test_cancel_needs_no_windows_call_when_go_was_never_sent(self):
+        # 27d0ea/f2db1b: the supervisor never started, and each Windows call failed the same way for two hours.
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(agy_runner.subprocess, "run", side_effect=OSError("interop down")) as run:
+            self.records(run_dir, "")
+            self.assertTrue(agy_runner.cancel(run_dir))
+            run.assert_not_called()
+            self.assertEqual((Path(run_dir) / agy_runner.CANCEL_RECORD).read_text(), self.JOB)
+
+    def test_cancel_still_verifies_a_job_that_may_have_started(self):
+        for go in (self.JOB, None):  # GO sent, or a job launched before the GO record existed
+            with self.subTest(go=go), tempfile.TemporaryDirectory() as run_dir:
+                self.records(run_dir, go)
+                with mock.patch.object(agy_runner.subprocess, "run", side_effect=OSError("interop down")):
+                    self.assertFalse(agy_runner.cancel(run_dir))
+                stopped = SimpleNamespace(returncode=0, stdout=b"AGY_JOB_STOPPED\r\n")
+                with mock.patch.object(agy_runner.subprocess, "run", return_value=stopped) as run:
+                    self.assertTrue(agy_runner.cancel(run_dir))
+                    run.assert_called_once()
+
+    def launch(self, run_dir, cancelled):
+        # Stands in for agy_process.ps1: read the spec, report READY, then echo whatever control line comes next.
+        script = ("import sys\nsys.stdin.readline()\nprint('AGY_JOB_READY', flush=True)\n"
+                  "print(repr(sys.stdin.readline()), file=sys.stderr, flush=True)\n")
+        self.records(run_dir, "")
+        if cancelled:
+            (Path(run_dir) / agy_runner.CANCEL_RECORD).write_text(self.JOB)
+        with mock.patch.object(agy_runner, "_powershell", return_value=[sys.executable, "-c", script]):
+            process, finished = agy_runner._windows_launch(Path(run_dir), self.JOB, ".", "agy.exe", [], b"prompt")
+        with process.stdout, process.stderr:
+            err = process.stderr.read()
+        finished.set()
+        process.wait(timeout=10)
+        return err.decode().strip(), (Path(run_dir) / agy_runner.GO_RECORD).read_text()
+
+    def test_launch_publishes_go_before_sending_it(self):
+        with tempfile.TemporaryDirectory() as run_dir:
+            self.assertEqual(self.launch(run_dir, cancelled=False), ("'GO\\n'", self.JOB))
+
+    def test_a_cancelled_launch_never_sends_go(self):
+        with tempfile.TemporaryDirectory() as run_dir:
+            self.assertEqual(self.launch(run_dir, cancelled=True), ("''", self.JOB))
 
 
 if __name__ == "__main__":

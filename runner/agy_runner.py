@@ -21,6 +21,10 @@ WSL_DRIVE = re.compile(r"^/mnt/([a-zA-Z])(?:/(.*))?$")
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 JOB_RECORD = "agy.windows-job"
 CANCEL_RECORD = "agy.windows-cancel"
+# "" until the launch is about to send GO, then the job id. Without GO the supervisor never starts agy and exits by
+# itself, so cancel() needs no Windows call: a WSL interop failure at launch (UtilAcceptVsock) otherwise left the
+# runner retrying that call for two hours in cleanup_wait (2026-12-02, jobs 27d0ea and f2db1b).
+GO_RECORD = "agy.windows-go"
 EXPLICIT_TOOL_DENIAL = re.compile(
     r"\b(?:soft[-_ ]den(?:y|ied|ial)|(?:tool call|command) (?:was )?denied|permissions\.allow"
     r"|not pre-?approved|without pre-?approval"
@@ -204,6 +208,7 @@ def build_command(args, run_dir, conversation_id, scratch=None):
     if windows:
         job_id = uuid.uuid4().hex
         _record(run_dir / JOB_RECORD, job_id)
+        _record(run_dir / GO_RECORD, "")
     else:
         job_id = ""
     cmd = [sys.executable, str(Path(__file__).resolve()), str(run_dir), job_id, cwd, command, *flags]
@@ -458,6 +463,8 @@ def cancel(run_dir):
         if not re.fullmatch(r"[0-9a-f]{32}", job_id):
             return False
         _record(run_dir / CANCEL_RECORD, job_id)
+        if _read_record(run_dir / GO_RECORD) == "":
+            return True
         stopped = subprocess.run(
             _powershell(), input=json.dumps({"cancel": True, "job": job_id}).encode("ascii") + b"\n",
             capture_output=True, timeout=15,
@@ -484,8 +491,12 @@ def _windows_launch(run_dir, job_id, cwd, command, flags, prompt):
         }).encode("ascii")
         process.stdin.write(spec + b"\n")
         process.stdin.flush()
-        if (process.stdout.readline().strip() != b"AGY_JOB_READY"
-                or _read_record(run_dir / CANCEL_RECORD) == job_id):
+        if process.stdout.readline().strip() != b"AGY_JOB_READY":
+            process.stdin.close()
+            return process, finished
+        # Publish before reading the cancel record; cancel() does the reverse, so at least one of them sees the other.
+        _record(run_dir / GO_RECORD, job_id)
+        if _read_record(run_dir / CANCEL_RECORD) == job_id:
             process.stdin.close()
             return process, finished
         process.stdin.write(b"GO\n")
