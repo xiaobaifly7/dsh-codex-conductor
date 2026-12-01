@@ -10498,6 +10498,82 @@ test('research final check merges missing links/IDs with missing quotes into one
   }
 });
 
+test('research final check bounces on quote-link mismatch (e2e8) and missing quote source, and includes full-URL guidance (0.9.228 pairing)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-pairing-bounce-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const rawDir = path.join(dir, 'raw');
+    const reportDir = path.join(dir, 'report');
+    mkdirSync(rawDir);
+    mkdirSync(reportDir);
+    const reportPath = path.join(reportDir, 'zed-report.md');
+    const summaryTask = '任务：把已采集好的 Zed 近 30 天原始数据汇总成一份中文综述报告，写进 report 目录。';
+    const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核对完成' }], notes: 'ok' };
+    const source = { job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+      files_changed: [{ path: 'report/zed-report.md', change: 'added' }], files_changed_total: 1,
+      context: { owner: 'S1', task: summaryTask, acceptance: ['写完'], write: true },
+      structured: { summary: '写完', criteria: [{ criterion: '写完', status: 'met', evidence: '见文件' }],
+        files_changed: ['report/zed-report.md'], deviations: [], unresolved: [], blockers: [] } };
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Zed 最近 30 天怎么样' }] } }];
+    const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+      reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } } } });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+    await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [reportDir], required_writes: [reportPath] }, { agent });
+    writeFileSync(path.join(rawDir, 'engine.json'), JSON.stringify({
+      items_by_source: {
+        youtube: [
+          { url: 'https://www.youtube.com/watch?v=4fj9CynHK64', body: 'we actually had an agent just kind of one shot a decently good web GPU back end' },
+          { url: 'https://www.youtube.com/watch?v=D4w2RdU7kxc', body: 'Welcome to the Zed full tutorial with fast editing.' },
+        ],
+      },
+    }));
+    writeFileSync(reportPath, '# 综述\n> we actually had an agent just kind of one shot a decently good web GPU back end\n\nhttps://www.youtube.com/watch?v=D4w2RdU7kxc\n');
+    h.finals.J2 = source;
+    await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+    const say = (text) => log.push({ type: 'assistant/message', time: 3, data: { turn: 5, message: { content: [{ type: 'text', text }] } } });
+    const stop = () => h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    // 1. 缺小标题 + 缺报告路径 + e2e8 错配（即使报告里配错了也能从 rawDir 查出）+ 缺出处：一次退回全提示到位。
+    say([
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '',
+      '— Zed Industries',
+      'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '',
+      '> Welcome to the Zed full tutorial with fast editing.',
+    ].join('\n'));
+    stop();
+    assert.equal(steered.length, 1);
+    const bounce1 = steered[0].content[0].text;
+    assert.match(bounce1, /第 1 条原话「we actually had an agent just …」出自 https:\/\/www\.youtube\.com\/watch\?v=4fj9CynHK64，答复里配的是 https:\/\/www\.youtube\.com\/watch\?v=D4w2RdU7kxc，请改成报告里这条原话的原链接。/);
+    assert.match(bounce1, /每条来源原话后面要附报告里的原链接（完整 URL，从报告逐字复制）/);
+    assert.match(bounce1, /链接写完整 URL，不要只写裸 ID。/);
+    assert.match(bounce1, /每条来源原话后附报告里的原链接，完整 URL，逐字复制/);
+    // 2. 改好配对、补齐出处、写出报告名与三小标题：直接通过。
+    say([
+      '完整报告：`zed-report.md`',
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '',
+      '— Zed Industries',
+      'https://www.youtube.com/watch?v=4fj9CynHK64',
+      '',
+      '> Welcome to the Zed full tutorial with fast editing.',
+      'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 已核实事实',
+      '已核实。',
+      '## 个人看法',
+      '推断。',
+    ].join('\n'));
+    stop();
+    assert.equal(steered.length, 1, 'fixed answer passes');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('pending research entries left by 0.9.225 get a since on load: the earliest research dispatch, else the load time with a log line (0.9.226 review suggestion 3)', async () => {
   const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-research-legacy-'));
   researchStateDirs.push(stateDir);

@@ -852,3 +852,308 @@ test('link check round-2 review: non-ASCII URL keys match both ways, HN section/
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('quote-link pairing catches e2e8 cross-wired real IDs, e2e12 fabricated IDs, missing sources, and honors raw-first / multi-record / subtitles', () => {
+  const { unverifiedQuoteLinks, unverifiedLinks, RESEARCH_TASK_RULES: rules } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-pairing-'));
+  const saved = { quoteFileBytes: rules.quoteFileBytes };
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    assert.equal(typeof unverifiedQuoteLinks, 'function', 'unverifiedQuoteLinks exported');
+
+    // 1. e2e8 错配：同会话两个真实视频 4fj9CynHK64 和 D4w2RdU7kxc，原话出自 A，答复配 B，必须报出并给出 A 的链接。
+    const rawDir = path.join(dir, 'raw');
+    const reportDir = path.join(dir, 'report');
+    mkdirSync(rawDir);
+    mkdirSync(reportDir);
+    writeFileSync(path.join(rawDir, 'engine.json'), JSON.stringify({
+      items_by_source: {
+        youtube: [
+          {
+            url: 'https://www.youtube.com/watch?v=4fj9CynHK64',
+            title: 'How we got GPUI into the browser',
+            body: 'we actually had an agent just kind of one shot a decently good web GPU back end',
+            metadata: {
+              transcript_highlights: ['But they decided that even though Z itself is GPL licensed, they were going to make GPU, this separate MIT licensed thing'],
+            },
+          },
+          {
+            url: 'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+            title: 'Zed Deep Dive Tutorial',
+            body: 'Welcome to the Zed full tutorial with fast editing and local AI agent.',
+          },
+          {
+            url: 'https://www.youtube.com/watch?v=-k9B7KA50aU',
+            title: 'HTMX 4 hx-download Extension',
+            body: 'This is a really nice extension for HTMX 4 when it comes to actually downloading content, downloading files and PDFs and so on.',
+          },
+        ],
+        x: [
+          {
+            url: 'https://x.com/alice/status/2126810374037287055',
+            body: 'Shared quote that appears across two genuine records in this session.',
+          },
+          {
+            url: 'https://x.com/bob/status/2126833503988068394',
+            body: 'Shared quote that appears across two genuine records in this session.',
+          },
+        ],
+      },
+    }));
+    // 综述报告故意把 e2e8 原话也配错成 D4w2RdU7kxc，同时包含一条只在报告里出现的原话。
+    const reportPath = path.join(reportDir, 'summary-report.md');
+    writeFileSync(reportPath, [
+      '# 综述报告',
+      '',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '',
+      '<sub>来源：https://www.youtube.com/watch?v=D4w2RdU7kxc</sub>',
+      '',
+      '> Only in the summary report: Cloudflare acquired Deno in an all-cash transaction.',
+      '',
+      '来源：https://blog.cloudflare.com/deno-acquisition',
+    ].join('\n'));
+
+    // 1a. e2e8 错配（即使综述报告本身也配错了，优先用原始采集产物记录仍能查出！）
+    const e2e8Wrong = [
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '',
+      '— Zed Industries，《How we got GPUI into the browser》，2026-11-24',
+      'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 已核实事实',
+      'ok',
+      '## 个人看法',
+      'ok',
+    ].join('\n');
+    const e2e8Issues = unverifiedQuoteLinks(e2e8Wrong, [rawDir, reportDir], () => {}, { reports: [reportPath] });
+    assert.equal(e2e8Issues.length, 1);
+    assert.equal(e2e8Issues[0].kind, 'mismatch');
+    assert.equal(e2e8Issues[0].index, 1);
+    assert.equal(e2e8Issues[0].expected, 'https://www.youtube.com/watch?v=4fj9CynHK64');
+    assert.equal(e2e8Issues[0].actual, 'https://www.youtube.com/watch?v=D4w2RdU7kxc');
+    assert.equal(
+      e2e8Issues[0].message,
+      '第 1 条原话「we actually had an agent just …」出自 https://www.youtube.com/watch?v=4fj9CynHK64，答复里配的是 https://www.youtube.com/watch?v=D4w2RdU7kxc，请改成报告里这条原话的原链接。',
+    );
+    // 配对了 4fj9CynHK64（或短链 youtu.be/4fj9CynHK64）就通过。
+    const e2e8Right = e2e8Wrong.replace('D4w2RdU7kxc', '4fj9CynHK64');
+    assert.deepEqual(unverifiedQuoteLinks(e2e8Right, [rawDir, reportDir], () => {}, { reports: [reportPath] }), []);
+    // 嵌套在 metadata.transcript_highlights 里的原话也归属到 youtube[0]（4fj9CynHK64）。
+    const e2e8HighlightWrong = [
+      '## 来源原话',
+      '> But they decided that even though Z itself is GPL licensed, they were going to make GPU, this separate MIT licensed thing',
+      'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 已核实事实',
+    ].join('\n');
+    const hlIssues = unverifiedQuoteLinks(e2e8HighlightWrong, [rawDir, reportDir], () => {}, { reports: [reportPath] });
+    assert.equal(hlIssues.length, 1);
+    assert.equal(hlIssues[0].expected, 'https://www.youtube.com/watch?v=4fj9CynHK64');
+
+    // 2. e2e12 编造的 ID：配对核对查出出自 -k9B7KA50aU，同时 unverifiedLinks 查出 -mQdbA58Ysk。
+    const e2e12Wrong = [
+      '## 来源原话',
+      '**1. YouTube · BugBytes · 2026-11-09 · 视频 -mQdbA58Ysk**',
+      '',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content, downloading files and PDFs and so on.',
+      '## 已核实事实',
+    ].join('\n');
+    const e2e12Issues = unverifiedQuoteLinks(e2e12Wrong, [rawDir]);
+    assert.equal(e2e12Issues.length, 1);
+    assert.equal(e2e12Issues[0].kind, 'mismatch');
+    assert.equal(e2e12Issues[0].expected, 'https://www.youtube.com/watch?v=-k9B7KA50aU');
+    assert.equal(e2e12Issues[0].actual, '-mQdbA58Ysk');
+    assert.deepEqual(unverifiedLinks(e2e12Wrong, [rawDir]), ['-mQdbA58Ysk']);
+
+    // 3. 原话没附任何出处 -> missing_source。
+    const noSource = [
+      '## 来源原话',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content, downloading files and PDFs and so on.',
+      '## 已核实事实',
+    ].join('\n');
+    const noSourceIssues = unverifiedQuoteLinks(noSource, [rawDir]);
+    assert.equal(noSourceIssues.length, 1);
+    assert.equal(noSourceIssues[0].kind, 'missing_source');
+    assert.equal(noSourceIssues[0].index, 1);
+
+    // 4. 原话只在综述报告里找得到时，用报告里的记录。
+    const reportOnlyRight = [
+      '## 来源原话',
+      '> Only in the summary report: Cloudflare acquired Deno in an all-cash transaction.',
+      'https://blog.cloudflare.com/deno-acquisition?utm_source=hn',
+      '## 已核实事实',
+    ].join('\n');
+    assert.deepEqual(unverifiedQuoteLinks(reportOnlyRight, [rawDir, reportDir], () => {}, { reports: [reportPath] }), []);
+    const reportOnlyWrong = [
+      '## 来源原话',
+      '> Only in the summary report: Cloudflare acquired Deno in an all-cash transaction.',
+      'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 已核实事实',
+    ].join('\n');
+    const repWrongIssues = unverifiedQuoteLinks(reportOnlyWrong, [rawDir, reportDir], () => {}, { reports: [reportPath] });
+    assert.equal(repWrongIssues.length, 1);
+    assert.equal(repWrongIssues[0].kind, 'mismatch');
+    assert.equal(repWrongIssues[0].expected, 'https://blog.cloudflare.com/deno-acquisition');
+
+    // 5. 一条原话出现在多条记录里，配其中任何一条的链接都通过。
+    for (const url of [
+      'https://x.com/alice/status/2126810374037287055',
+      'https://twitter.com/bob/status/2126833503988068394',
+    ]) {
+      const multi = `## 来源原话\n> Shared quote that appears across two genuine records in this session.\n${url}\n## 已核实事实`;
+      assert.deepEqual(unverifiedQuoteLinks(multi, [rawDir]), [], `multi-record match passes for ${url}`);
+    }
+
+    // 6. 字幕原话跨段（裸数组字幕文件 + 同目录同视频 ID 元数据文件），配该视频 ID 通过，配错视频 ID 退回。
+    const subDir = path.join(dir, 'subtitles');
+    mkdirSync(subDir);
+    writeFileSync(path.join(subDir, 'youtube-transcript-TvsF67C2F54.json'), JSON.stringify([
+      { start: 1.0, text: 'So instead, what if we just make JavaScript faster' },
+      { start: 4.2, text: 'so we do not have to rewrite it in Rust at all' },
+    ]));
+    writeFileSync(path.join(subDir, 'youtube-details-TvsF67C2F54.json'), JSON.stringify({
+      video_id: 'TvsF67C2F54',
+      url: 'https://www.youtube.com/watch?v=TvsF67C2F54',
+      title: 'Jarred Sumner Talk',
+    }));
+    const subRight = [
+      '## 来源原话',
+      '> So instead, what if we just make JavaScript faster so we do not have to rewrite it in Rust at all',
+      'https://youtu.be/TvsF67C2F54',
+      '## 已核实事实',
+    ].join('\n');
+    assert.deepEqual(unverifiedQuoteLinks(subRight, [subDir, rawDir]), [], 'cross-segment subtitle paired with video ID passes');
+    const subWrong = subRight.replace('TvsF67C2F54', 'D4w2RdU7kxc');
+    const subIssues = unverifiedQuoteLinks(subWrong, [subDir, rawDir]);
+    assert.equal(subIssues.length, 1);
+    assert.equal(subIssues[0].kind, 'mismatch');
+    assert.equal(subIssues[0].expected, 'https://www.youtube.com/watch?v=TvsF67C2F54');
+
+    // 7. 原话找不到时不重复报配对错配；产物有文件超限跳过时不退回。
+    const missingQuote = '## 来源原话\n> This rewritten quote is nowhere in any product file.\n## 已核实事实';
+    assert.deepEqual(unverifiedQuoteLinks(missingQuote, [rawDir]), [], 'missing quote handled by unverifiedQuotes, not duplicated');
+    writeFileSync(path.join(rawDir, 'huge.md'), 'x'.repeat(3000));
+    rules.quoteFileBytes = 2500;
+    const skipLogs = [];
+    assert.deepEqual(unverifiedQuoteLinks(e2e8Wrong, [rawDir, reportDir], (l) => skipLogs.push(l), { reports: [reportPath] }), []);
+    assert.ok(skipLogs.some(l => l.includes('跳过')), JSON.stringify(skipLogs));
+
+    // 8. 紧挨着的列表项 .md 和 ===/--- 分隔的 .txt 不跨条串味。
+    rules.quoteFileBytes = saved.quoteFileBytes;
+    const listDir = path.join(dir, 'list');
+    mkdirSync(listDir);
+    writeFileSync(path.join(listDir, 'digest.md'), [
+      '- **条目一**（[postA](https://www.reddit.com/r/Monero/comments/1y6303k/kucoin_delisting/)）：',
+      '  > "Yet another exchange is delisting XMR today in November."',
+      '- **条目二**（[postB](https://www.reddit.com/r/Monero/comments/1xyli5w/eigenwallet_ccs/)）：',
+      '  > "We are the maintainers of Eigenwallet, formerly UnstoppableSwap."',
+    ].join('\n'));
+    writeFileSync(path.join(listDir, 'review.txt'), [
+      '========================================',
+      'URL: https://www.reddit.com/r/ZedEditor/comments/1y2ka96/switched/',
+      'text="Switched from VS Code to Zed in just one weekend easily."',
+      '========================================',
+      'URL: https://www.reddit.com/r/ZedEditor/comments/1y9308g/collapse/',
+      'text="Keyboard shortcut exist ctrl+< to collapse all folders."',
+    ].join('\n'));
+    const crossBullet = '## 来源原话\n> We are the maintainers of Eigenwallet, formerly UnstoppableSwap.\nhttps://www.reddit.com/r/Monero/comments/1y6303k/kucoin_delisting/\n## 已核实事实';
+    const bulletIssues = unverifiedQuoteLinks(crossBullet, [listDir]);
+    assert.equal(bulletIssues.length, 1);
+    assert.equal(bulletIssues[0].kind, 'mismatch');
+    assert.equal(bulletIssues[0].expected, 'https://www.reddit.com/r/Monero/comments/1xyli5w/eigenwallet_ccs/');
+    const crossDivider = '## 来源原话\n> Keyboard shortcut exist ctrl+< to collapse all folders.\nhttps://www.reddit.com/r/ZedEditor/comments/1y2ka96/switched/\n## 已核实事实';
+    const dividerIssues = unverifiedQuoteLinks(crossDivider, [listDir]);
+    assert.equal(dividerIssues.length, 1);
+    assert.equal(dividerIssues[0].kind, 'mismatch');
+    assert.equal(dividerIssues[0].expected, 'https://www.reddit.com/r/ZedEditor/comments/1y9308g/collapse/');
+
+    // 9. JSON 解析结果复用 quoteCache：mtime 与大小不变时直接命中缓存、不重新解析。
+    const cacheDir = path.join(dir, 'json-cache');
+    mkdirSync(cacheDir);
+    const cacheFile = path.join(cacheDir, 'items.json');
+    const recA = JSON.stringify({ items: [{ url: 'https://youtu.be/CacheVid001', text: 'Cached quote line from video one.' }] });
+    const recB = JSON.stringify({ items: [{ url: 'https://youtu.be/CacheVid002', text: 'Cached quote line from video one.' }] });
+    assert.equal(recA.length, recB.length);
+    writeFileSync(cacheFile, recA);
+    const t0 = new Date(Math.floor(Date.now() / 1000) * 1000 - 60000);
+    utimesSync(cacheFile, t0, t0);
+    const cacheAns = '## 来源原话\n> Cached quote line from video one.\nhttps://youtu.be/CacheVid001\n## 已核实事实';
+    assert.deepEqual(unverifiedQuoteLinks(cacheAns, [cacheDir]), []);
+    writeFileSync(cacheFile, recB);
+    utimesSync(cacheFile, t0, t0);
+    assert.deepEqual(unverifiedQuoteLinks(cacheAns, [cacheDir]), [], 'parsed JSON records served from quoteCache');
+    utimesSync(cacheFile, t0, new Date(t0.getTime() + 5000));
+    const afterChange = unverifiedQuoteLinks(cacheAns, [cacheDir]);
+    assert.equal(afterChange.length, 1, 're-parsed after mtime changed');
+    assert.equal(afterChange[0].expected, 'https://youtu.be/CacheVid002');
+  } finally {
+    Object.assign(rules, saved);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bare ID extraction catches round-2 review must-fix 4 & 5 patterns without regressing FPs', () => {
+  const { unverifiedLinks } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-bare-r2-fn-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    writeFileSync(path.join(dir, 'engine.json'), JSON.stringify({
+      youtube: [{ url: 'https://www.youtube.com/watch?v=-k9B7KA50aU' }],
+      x: [{ url: 'https://x.com/Yafet_Tim/status/2126716566196621637' }],
+      hn: [{ id: 50543134, url: 'https://news.ycombinator.com/item?id=50543134' }],
+    }));
+
+    // Must-fix 4a: 同行出现 HN 链接（news.ycombinator.com）置 hnHit=true，同行后续裸评论 ID 检出。
+    const fn6a = [
+      '## 来源原话',
+      '- Hacker News（https://news.ycombinator.com/item?id=50543134）：sgt 在评论 99999991 中说',
+      '- [HN 主帖](https://news.ycombinator.com/item?id=50543134) 下，评论 99999992 指出',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(fn6a, [dir]), ['99999991', '99999992'], 'R2-FN-6a');
+
+    // Must-fix 4b: HN 关键词到评论关键词窗口放宽到 40 字；支持主帖/讨论与 **Hacker News** 独立加粗小节。
+    const fn6b = [
+      '## 来源原话',
+      '**3. Hacker News · sgt · 2026-11-09 · 评论 99999991**',
+      '- Hacker News · tptacek · 评论 99999992',
+      '- Hacker News 主帖 99999993，HN 讨论 99999994',
+      '**Hacker News**',
+      '- sgt · 评论 99999995',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(fn6b, [dir]), ['99999991', '99999992', '99999993', '99999994', '99999995'], 'R2-FN-6b');
+
+    // Must-fix 5a: 英文复数（videos/tweets/posts/comments/stories/items）、ID is、and。
+    const fn6c = [
+      'YouTube videos: -mQdbA58Ysk',
+      'The video ID is -mQdbA58Ysk',
+      'YouTube video -k9B7KA50aU and -mQdbA58Ysk',
+      'Tweets: 9999999999999999991',
+      'X posts: 9999999999999999992',
+      'Tweet 2126716566196621637 and 9999999999999999993',
+      'HN comments: 99999991',
+      'Hacker News stories: 99999992',
+      'Hacker News items 50543134 and 99999993',
+    ].join('\n');
+    assert.deepEqual(
+      unverifiedLinks(fn6c, [dir]),
+      ['-mQdbA58Ysk', '9999999999999999991', '9999999999999999992', '9999999999999999993', '99999991', '99999992', '99999993'],
+      'R2-FN-6c',
+    );
+
+    // Must-fix 5b: 中文 与/及、反引号空格连写、X · @作者 · 日期 · 帖子 <ID>。
+    const fn6d = [
+      '视频 -k9B7KA50aU 与 -mQdbA58Ysk',
+      '视频 `-k9B7KA50aU` `-mQdbA58Ysk`',
+      '推文 2126716566196621637 及 9999999999999999991',
+      'HN 评论 50543134 与 99999991',
+      'X · @Yafet_Tim · 2026-11-09 · 帖子 9999999999999999992',
+    ].join('\n');
+    assert.deepEqual(
+      unverifiedLinks(fn6d, [dir]),
+      ['-mQdbA58Ysk', '9999999999999999991', '99999991', '9999999999999999992'],
+      'R2-FN-6d',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
