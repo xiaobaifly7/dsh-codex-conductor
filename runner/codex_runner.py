@@ -951,7 +951,212 @@ def stagger_agy_launch(interval=None):
         time.sleep(remaining)
 
 
-def attempt_timeout(args, now, start, reconnecting_since, last_event, active_commands):
+def agy_brain_dir(args, conversation_id):
+    """Locate this run's agy brain directory using the known account home and conversation_id."""
+    if not isinstance(conversation_id, str) or not conversation_id:
+        return None
+    if "/" in conversation_id or "\\" in conversation_id or conversation_id in (".", "..") or "\0" in conversation_id:
+        return None
+    leased = getattr(args, "agy_env", None)
+    home = None
+    if isinstance(leased, dict):
+        home = leased.get("HOME") or leased.get("USERPROFILE")
+    home = home or getattr(args, "agy_home", None) or getattr(args, "agy_primary_home", None)
+    if not home:
+        home = os.environ.get("USERPROFILE") or os.environ.get("HOME")
+    if not home:
+        return None
+    return Path(local_path(home)) / ".gemini" / "antigravity-cli" / "brain" / conversation_id
+
+
+class AgyBrainMonitor:
+    """Track agy brain transcript/task-log growth and completed finish calls during stream-json fake silence.
+
+    When an agy background command stays RUNNING, agy --output-format stream-json holds back all
+    subsequent step events on stdout (including completed commands and the finish tool call),
+    even though agy keeps writing transcript*.jsonl and .system_generated/tasks/*.log under the
+    account's brain directory.
+    """
+
+    def __init__(self, args, initial_conversation_id=None):
+        self.args = args
+        self.conversation_id = None
+        self.brain_dir = None
+        self.sizes = {}
+        self.initialized = False
+        self.last_activity = None
+        self.transcript_path = None
+        self.transcript_offset = 0
+        self.pending_finish = None
+        self.finish_confirmed = False
+        self.commands_completed = 0
+        self.tools_seen = 0
+        self._usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
+        if initial_conversation_id:
+            self.attach(initial_conversation_id, snapshot_existing=True)
+
+    def attach(self, conversation_id, *, snapshot_existing=False):
+        if not conversation_id or conversation_id == self.conversation_id:
+            return
+        brain = agy_brain_dir(self.args, conversation_id)
+        if brain is None:
+            return
+        self.conversation_id = conversation_id
+        self.brain_dir = brain
+        self.sizes = {}
+        self.initialized = False
+        self.transcript_path = None
+        self.transcript_offset = 0
+        self.pending_finish = None
+        self.finish_confirmed = False
+        if snapshot_existing:
+            self._snapshot_baseline()
+
+    def _activity_paths(self):
+        if self.brain_dir is None:
+            return []
+        sysgen = self.brain_dir / ".system_generated"
+        paths = [
+            sysgen / "logs" / "transcript.jsonl",
+            sysgen / "logs" / "transcript_full.jsonl",
+        ]
+        tasks_dir = sysgen / "tasks"
+        with suppress(OSError):
+            with os.scandir(tasks_dir) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".log") and entry.is_file():
+                        paths.append(Path(entry.path))
+        return paths
+
+    def _snapshot_baseline(self):
+        for path in self._activity_paths():
+            with suppress(OSError):
+                self.sizes[path] = path.stat().st_size
+        self.initialized = True
+        logs = self.brain_dir / ".system_generated" / "logs"
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            candidate = logs / name
+            try:
+                size = candidate.stat().st_size
+            except OSError:
+                continue
+            self.transcript_path = candidate
+            self.transcript_offset = size
+            break
+
+    def poll_activity(self, now):
+        if self.brain_dir is None:
+            return self.last_activity
+        paths = self._activity_paths()
+        if not self.initialized:
+            for path in paths:
+                with suppress(OSError):
+                    self.sizes[path] = path.stat().st_size
+            self.initialized = True
+            return self.last_activity
+        grew = False
+        for path in paths:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            prev = self.sizes.get(path)
+            if prev is None:
+                self.sizes[path] = size
+                if size > 0:
+                    grew = True
+            elif size > prev:
+                self.sizes[path] = size
+                grew = True
+            elif size < prev:
+                self.sizes[path] = size
+        if grew:
+            self.last_activity = now if self.last_activity is None else max(self.last_activity, now)
+        return self.last_activity
+
+    def _select_transcript(self):
+        if self.brain_dir is None:
+            return None
+        logs = self.brain_dir / ".system_generated" / "logs"
+        full = logs / "transcript_full.jsonl"
+        compact = logs / "transcript.jsonl"
+        if self.transcript_path is None:
+            if full.is_file():
+                self.transcript_path = full
+            elif compact.is_file():
+                self.transcript_path = compact
+        elif self.transcript_path == compact and self.transcript_offset == 0 and full.is_file():
+            self.transcript_path = full
+        return self.transcript_path
+
+    def _read_new_steps(self):
+        path = self._select_transcript()
+        if path is None:
+            return
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                end = f.tell()
+                if end < self.transcript_offset:
+                    self.transcript_offset = 0
+                if end <= self.transcript_offset:
+                    return
+                f.seek(self.transcript_offset)
+                chunk = f.read(end - self.transcript_offset)
+        except OSError:
+            return
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            return
+        self.transcript_offset += last_nl + 1
+        for raw in chunk[:last_nl + 1].splitlines():
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            kind = obj.get("type")
+            status = obj.get("status")
+            if kind == "USER_INPUT":
+                self.pending_finish = None
+                self.finish_confirmed = False
+            elif kind == "PLANNER_RESPONSE" and status == "DONE":
+                for key in ("input_tokens", "output_tokens", "cache_read_tokens"):
+                    val = obj.get(key)
+                    if isinstance(val, int) and val > 0:
+                        self._usage[key] += val
+                calls = obj.get("tool_calls")
+                if isinstance(calls, list):
+                    self.tools_seen += len(calls)
+                    for call in calls:
+                        if isinstance(call, dict) and call.get("name") == "finish":
+                            args = call.get("args")
+                            if isinstance(args, dict):
+                                self.pending_finish = args
+                                self.finish_confirmed = False
+            elif kind == "GENERIC" and status == "DONE":
+                content = obj.get("content")
+                if isinstance(content, str):
+                    if "Command exited with code" in content:
+                        self.commands_completed += 1
+                    if self.pending_finish is not None and "Task is complete." in content:
+                        self.finish_confirmed = True
+
+    def finished_report(self):
+        self._read_new_steps()
+        return self.pending_finish if self.finish_confirmed else None
+
+    def usage(self):
+        if not any(self._usage.values()):
+            return None
+        total = self._usage["input_tokens"] + self._usage["output_tokens"]
+        return {**self._usage, "total_tokens": total}
+
+
+def attempt_timeout(args, now, start, reconnecting_since, last_event, active_commands, command_last_event=None):
     if IS_WIN and now - start >= args.timeout:
         return "timeout"
     expired = (lambda elapsed, limit: elapsed >= limit) if IS_WIN else (lambda elapsed, limit: elapsed > limit)
@@ -963,7 +1168,10 @@ def attempt_timeout(args, now, start, reconnecting_since, last_event, active_com
         return "idle_timeout"
     # Engines report nothing while a command runs; the hung commands of 11-20..11-24 (VM control, nested pwsh,
     # a script waiting on a child app) sat silent until the hour-long hard timeout.
-    if active_commands and expired(now - last_event, getattr(args, "command_idle_timeout", COMMAND_IDLE_TIMEOUT)):
+    # For agy, a still-RUNNING background task also stalls stream-json stdout even while agy keeps working, so
+    # command_last_event takes the latest of events.jsonl, transcript*.jsonl and tasks/*.log growth.
+    cmd_last = last_event if command_last_event is None else max(last_event, command_last_event)
+    if active_commands and expired(now - cmd_last, getattr(args, "command_idle_timeout", COMMAND_IDLE_TIMEOUT)):
         return "command_hung"
     return None
 
@@ -1134,6 +1342,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             return state
     if gemini:
         stagger_agy_launch()
+    brain_monitor = AgyBrainMonitor(args, thread_id) if gemini else None
     start = time.monotonic()
     proc = reader = writer = job = stdout_handle = None
     reader_started = False
@@ -1244,6 +1453,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             last_event = time.monotonic()
             reconnecting_since = None
             completed_at = None
+            finish_detected_at = None
+            finish_report = None
             stdout_done = False
             active_commands = set()
             command_starts = {}  # scoped to this attempt: Codex may reuse item IDs on resume
@@ -1251,6 +1462,19 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             timeout_marker = object()
             while True:
                 now = time.monotonic()
+                command_last_event = last_event
+                if brain_monitor is not None:
+                    if state["thread_id"]:
+                        brain_monitor.attach(state["thread_id"])
+                    brain_activity = brain_monitor.poll_activity(now)
+                    if brain_activity is not None and brain_activity > command_last_event:
+                        command_last_event = brain_activity
+                    if not completed_at:
+                        finished = brain_monitor.finished_report()
+                        if finished is not None:
+                            finish_report = finished
+                            if finish_detected_at is None:
+                                finish_detected_at = now
                 if stdin_errors:
                     state.update(completed=False, end_reason="spawn_failed", error=str(stdin_errors[0]))
                     stop_attempt(proc, job)
@@ -1268,8 +1492,31 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                         stop_attempt(proc, job)
                     # A successful Windows background child can still hold the stdout pipe.
                     break
-                if not completed_at and timeout_reason is None:
-                    timeout_reason = attempt_timeout(args, now, start, reconnecting_since, last_event, active_commands)
+                if not completed_at and finish_detected_at is not None and now - finish_detected_at > args.exit_grace:
+                    # agy completed the finish tool in transcript_full.jsonl, but a lingering background task
+                    # kept stream-json stdout blocked from flushing the result event. Salvage the finish report
+                    # and stop the process tree (finally: confirms/terminates the Windows Job Object).
+                    report_text = json.dumps(finish_report, ensure_ascii=False)
+                    usage = brain_monitor.usage()
+                    state["completed"] = True
+                    state["last_text"] = report_text
+                    state["prompt_delivered"] = True
+                    state["forced_exit"] = True
+                    state["commands"] = max(state["commands"], brain_monitor.commands_completed)
+                    state["tools_seen"] = max(state["tools_seen"], brain_monitor.tools_seen)
+                    if usage is not None:
+                        state["usage"] = usage
+                    for synthetic in (
+                        {"type": "item.completed", "item": {"id": "agy-report", "type": "agent_message", "text": report_text}},
+                        {"type": "turn.completed", "usage": usage},
+                    ):
+                        event_log.write((json.dumps(synthetic, ensure_ascii=False) + "\n").encode("utf-8"))
+                    event_log.flush()
+                    stop_attempt(proc, job)
+                    break
+                if not completed_at and finish_detected_at is None and timeout_reason is None:
+                    timeout_reason = attempt_timeout(args, now, start, reconnecting_since, last_event, active_commands,
+                                                     command_last_event=command_last_event)
                     if timeout_reason:
                         # Honour a completion already queued without letting later output defer the timeout.
                         lines.put(timeout_marker)
@@ -1280,7 +1527,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                 if IS_WIN and line is stdin_marker:
                     continue
                 if line is timeout_marker:
-                    if completed_at:
+                    if completed_at or finish_detected_at is not None:
                         continue
                     state["end_reason"] = timeout_reason
                     if timeout_reason == "command_hung":
