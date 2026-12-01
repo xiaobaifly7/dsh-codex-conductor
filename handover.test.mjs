@@ -1231,7 +1231,10 @@ test('a session whose last 20 requests stay large after compression is flagged e
   const agent = { id: 'session-A', session: { log } };
   for (let i = 0; i < 19; i++) log.push(request(5_000, 200_000 + i));
   // 不满 20 次请求不下结论。
-  assert.deepEqual(tracker.observe(agent), { messages: 19, threshold: 2000, suggest: false, floor: undefined, contextThreshold: 190_000, contextFull: false });
+  const early = tracker.observe(agent);
+  assert.deepStrictEqual(early, { messages: 19, threshold: 2000, suggest: false, contextThreshold: 190_000, contextFull: false });
+  // codex_runtime returns this object; DSH rejects any value that does not survive a JSON round trip (session 9085ef0a, 12-01).
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(early)), early);
   log.push(...compressionEvents(), request(1_000, 195_000));
   assert.deepEqual(tracker.observe(agent), { messages: 21, threshold: 2000, suggest: true, floor: 196_000, contextThreshold: 190_000, contextFull: true });
   // 一次压缩把上下文降下来，窗口里就有了低点。
