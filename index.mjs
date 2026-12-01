@@ -43,7 +43,7 @@ const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, wo
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
-  createdSince, blockedSources, blockedByBlockers, blockedPlatformTarget, RESEARCH_TASK_RULES } =
+  createdSince, RESEARCH_TASK_RULES } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
@@ -4018,38 +4018,41 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     try { writeJsonAtomic(researchFile, Object.fromEntries(researchPending)); }
     catch (error) { ctx.logger?.warn?.(`[codex-conductor] 保存待交调研报告失败，标记仍在内存中：${error.message}`); }
   };
-  // 决定 B（e2e10 seq 165）：一次调研里某平台遇到过 403、429、验证页或登录跳转就算停了。本会话引擎单 engine.json 的 source_status
-  // 和社交单 report.blockers 里被拦截的平台，之后的调研单不再去采；返回拒绝说明。社交单的 report 第一次查到后记进条目，不再重查。
-  async function blockedPlatformRefusal(entry, task, exec) {
-    if (!researchTask(task) && !RESEARCH_TASK_RULES.platformScript.test(task ?? '')) return;
-    const blocked = {};
-    for (const file of entry.outputs ?? []) {
-      // 同一 --output 路径上一次调研留下的 engine.json 不算。
-      try { if (statSync(file).mtimeMs < (entry.since ?? 0)) continue; } catch { continue; }
-      for (const [key, where] of Object.entries(blockedSources(readSourceStatus(file)))) blocked[key] ??= where;
-    }
-    for (const [id, job] of Object.entries(entry.jobs ?? {})) {
-      if (!job.social) continue;
-      if (!job.blocked) {
-        const value = await conductor.waitJob(id, 0, exec?.signal).catch(() => undefined);
-        const report = value && value.status !== 'running' && (Object.hasOwn(value, 'report') ? value.report : value.structured);
-        if (!report) continue;
-        job.blocked = blockedByBlockers(report.blockers, id);
-        saveResearch();
+  // 0.9.225 留下的条目没有 since，按 0 会退回读整目录、读满 16MB 就不退回的旧行为（0.9.226 审查建议 3）。加载时先用加载时间兜住，
+  // 再从 runner 派单记录取本会话最早的调研单开始时间补上；取不到就保持加载时间，写一行日志。
+  const legacyResearch = [...researchPending].filter(([, entry]) => entry && !Number.isFinite(entry.since));
+  if (legacyResearch.length) {
+    const loadedAt = Date.now() - 1000;
+    for (const [, entry] of legacyResearch) entry.since = loadedAt;
+    saveResearch();
+    (async () => {
+      for (const [owner, entry] of legacyResearch) {
+        let first;
+        try {
+          // shortcut: 只看最近 100 单，会话派单更多时最早的调研单可能不在里面，since 偏晚；遇到这种会话再翻页。
+          const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), limit: 100 });
+          const jobs = (Array.isArray(page?.jobs) ? page.jobs : [])
+            .filter(job => Number.isFinite(job.started_at) && !job.context?.verification_of && owns(owner, job.context?.owner))
+            .sort((a, b) => a.started_at - b.started_at);
+          for (const job of jobs) {
+            const full = await conductor.waitJob(job.job_id, 0);
+            if (researchTask(full?.context?.task)) { first = job.started_at * 1000; break; }
+          }
+        } catch {}
+        if (researchPending.get(owner) !== entry) continue;
+        if (first === undefined) {
+          ctx.logger?.warn?.(`[codex-conductor] 待交调研报告 ${owner} 没有 since，派单记录里找不到调研单，原话核对按插件加载时间起算`);
+        } else if (first - 1000 < entry.since) {
+          entry.since = first - 1000;
+          saveResearch();
+        }
       }
-      for (const [key, where] of Object.entries(job.blocked)) blocked[key] ??= where;
-    }
-    const target = blockedPlatformTarget(task, blocked);
-    return target && `codex_run: ${RESEARCH_TASK_RULES.platforms[target][0]} 本次已被拦截（${blocked[target]}），按用户边界本次调研不再采这个平台；` +
-      '最终答复照实写明该平台状态。';
+    })();
   }
   const runExecute = runTool.execute;
   runTool.execute = async function (args, exec) {
     const owner = exec?.agent?.id;
     const started = Date.now();
-    const pending = owner && researchPending.get(owner);
-    const refusal = pending && await blockedPlatformRefusal(pending, args?.task, exec);
-    if (refusal) throw new Error(refusal);
     const value = await runExecute.call(this, args, exec);
     // 派过调研采集单的会话，之后派的单（综述单等）也记下产物位置，供来源原话逐字核对。since 是第一次派调研单的时间，核对只读这之后改过的文件。
     if (owner && value?.job_id && (researchTask(args?.task) || researchPending.has(owner))) {
@@ -4059,7 +4062,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (output && !entry.outputs.includes(output)) entry.outputs.push(output);
       if (researchTask(args.task)) {
         entry.dirs = [...new Set([...(entry.dirs ?? []), ...researchOutputDirs(args, value.cwd)])].slice(-50);
-        if (!output) entry.jobs = { ...entry.jobs, [value.job_id]: { social: true } };
       } else {
         // 后续单只取 required_writes 所在目录，scope 只有一个本会话新建的目录时也取（综述单常不写 required_writes，e2e10 seq 228）；
         // 改代码的单 scope 是已有的仓库，不取（0.9.225 审查）。验收时 runner 回报了写入文件，就改用那份列表（researchReviewed）。
@@ -4076,15 +4078,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return value;
   };
   // 后续单记验收时：记下 runner 回报的实际写入文件（优先于按 scope 猜的目录）；综述单通过验收时记下已验收和报告路径。
-  // 返工的续接单沿用原单的记录。社交单的续接单同样记为社交单，供拦截判断。
+  // 返工的续接单沿用原单的记录。
   function researchReviewed(owner, jobId, source, status) {
     const entry = researchPending.get(owner);
     const job = entry?.jobs?.[jobId] ?? entry?.jobs?.[source?.context?.continuation?.parent_job_id];
     if (!job) return;
-    const next = job.social ? { social: true } : { ...job };
+    const next = { ...job };
     const files = source?.files_changed;
     const cwd = typeof source?.cwd === 'string' ? source.cwd.replace(/^\/mnt\/([a-z])(?=\/|$)/i, (_m, d) => `${d}:`) : '';
-    if (!job.social && Array.isArray(files) && (source.files_changed_total ?? files.length) === files.length && /^[A-Za-z]:[\\/]/.test(cwd)) {
+    if (Array.isArray(files) && (source.files_changed_total ?? files.length) === files.length && /^[A-Za-z]:[\\/]/.test(cwd)) {
       const written = files.filter(f => typeof f?.path === 'string' && f.change !== 'deleted' && RESEARCH_TASK_RULES.quoteFiles.test(f.path))
         .map(f => path.win32.resolve(cwd, f.path));
       next.written = [...new Set([...(job.written ?? []), ...written])].slice(-200);

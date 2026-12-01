@@ -10252,7 +10252,7 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
     if (local) {
       // 采集单的目录记在 dirs；后续单各记各的：综述单 required_writes 所在目录，改代码单的 scope 是已有目录，不记。
       assert.deepEqual(changed.pending().dirs, [path.win32.normalize(reddit)]);
-      assert.deepEqual(Object.values(changed.pending().jobs).map(job => job.dirs), [undefined, [path.win32.normalize(synth)], []]);
+      assert.deepEqual(Object.values(changed.pending().jobs).map(job => job.dirs), [[path.win32.normalize(synth)], []]);
     }
     changed.log.push(changed.answer("in some ways zed's diff is better. thus i haven't launched vscode for months.", 5));
     for (let i = 0; i < 3; i++) changed.stop(5);
@@ -10344,40 +10344,27 @@ test('an accepted summary report must be named in the final answer; the runner\'
   }
 });
 
-test('codex_run refuses collecting a platform this research already saw blocked; summaries and other platforms go out (user decision B, e2e10 seq 165)', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-blocked-'));
-  try {
-    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
-    const F = JSON.parse(readFileSync(new URL('./fixtures/e2e10-research.json', import.meta.url), 'utf8'));
-    const output = path.join(dir, 'engine.json');
-    const engineStatus = { source_status: { youtube: { state: 'partial', detail: 'YouTube platform stopped: PLATFORM_BLOCKED: HTTP 429' }, x: { state: 'ok' } } };
-    const engine = researchRun(ENGINE_TASK.replace(/--output "[^"]+"/, `--output "${output}"`));
-    // 上一次调研留在同一 --output 的 engine.json（派单前写的）不算。
-    writeFileSync(output, JSON.stringify(engineStatus));
-    const past = new Date(Date.now() - 3600_000);
-    utimesSync(output, past, past);
-    const stale = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir] } });
-    const staleExec = { agent: agentAt('F:\\work\\项目') };
-    await stale.tools.codex_run.execute(engine, staleExec);
-    await stale.tools.codex_run.execute(researchRun(F.e2e10_seq165_youtube_task), staleExec);
-    const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir] } });
-    const exec = { agent: agentAt('F:\\work\\项目') };
-    await h.tools.codex_run.execute(engine, exec);
-    writeFileSync(output, JSON.stringify(engineStatus));
-    await assert.rejects(h.tools.codex_run.execute(researchRun(F.e2e10_seq165_youtube_task), exec),
-      /^Error: codex_run: YouTube 本次已被拦截（engine\.json 的 source_status\.youtube：partial，YouTube platform stopped: PLATFORM_BLOCKED: HTTP 429），按用户边界本次调研不再采这个平台；最终答复照实写明该平台状态。$/);
-    // Reddit 加 X 补采、综述单照常派出。
-    await h.tools.codex_run.execute(researchRun(F.e2e10_seq141_reddit_x_task), exec);
-    await h.tools.codex_run.execute(researchRun(F.e2e10_seq228_summary_task), exec);
-    // Reddit 单回报 403 blocker 后，再派 Reddit 单被拒（e2e8 seq 83 的 blocker）。
-    h.finals.J2 = { job_id: 'J2', status: 'completed', structured: { summary: '', criteria: [], files_changed: [], deviations: [], unresolved: [],
-      blockers: [F.e2e8_seq83_reddit_blocker] } };
-    await assert.rejects(h.tools.codex_run.execute(researchRun(F.e2e8_seq65_reddit_task), exec),
-      /^Error: codex_run: Reddit 本次已被拦截（任务 J2 的 blockers：reddit-http-403-network-security-block/);
-    assert.deepEqual([stale, h].map(x => x.calls.filter(argv => argv[0] === 'start').length), [2, 3]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test('pending research entries left by 0.9.225 get a since on load: the earliest research dispatch, else the load time with a log line (0.9.226 review suggestion 3)', async () => {
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-research-legacy-'));
+  researchStateDirs.push(stateDir);
+  const file = path.join(stateDir, 'research-pending.json');
+  const at = 1796085756;
+  writeFileSync(file, JSON.stringify({ S1: { outputs: [], dirs: ['D:\\data'] }, S2: { outputs: [], dirs: ['D:\\other'], bounces: 1 } }));
+  const jobs = { S1: [{ job_id: 'CODE-1', started_at: at - 600, context: { owner: 'S1' } }, { job_id: 'ENG-1', started_at: at, context: { owner: 'S1' } },
+    { job_id: 'SOC-1', started_at: at + 300, context: { owner: 'S1' } }], S2: [{ job_id: 'CODE-2', started_at: at, context: { owner: 'S2' } }] };
+  const tasks = { 'CODE-1': '在 a.py 里修好 bug', 'ENG-1': ENGINE_TASK, 'SOC-1': SOCIAL_TASK, 'CODE-2': '在 b.py 里修好 bug' };
+  const before = Date.now();
+  const h = researchHarness({ config: { stateDir,
+    listResult: argv => ({ jobs: jobs[argv[argv.indexOf('--owner') + 1]] ?? [], total: 0 }),
+    statusResult: argv => tasks[argv[1]] && { job_id: argv[1], status: 'completed', context: { owner: argv[1].endsWith('2') ? 'S2' : 'S1', task: tasks[argv[1]] } } } });
+  // 加载时先用加载时间兜住，查完派单记录再补成最早的调研单时间（不是更早的改代码单）。
+  for (let i = 0; i < 200 && !(JSON.parse(readFileSync(file, 'utf8')).S1.since === at * 1000 - 1000 && h.warnings.some(line => line.includes('S2'))); i++) await tick();
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(saved.S1.since, at * 1000 - 1000);
+  assert.ok(saved.S2.since >= before - 1000 && saved.S2.since <= Date.now(), 'no research dispatch found: the load time');
+  assert.equal(saved.S2.bounces, 1);
+  assert.equal(h.warnings.filter(line => /待交调研报告 S2 没有 since，派单记录里找不到调研单，原话核对按插件加载时间起算/.test(line)).length, 1);
+  assert.equal(h.warnings.some(line => line.includes('S1')), false);
 });
 
 // PR #145 第六轮审查守卫：预检事件只记规则命中的文字（两侧短上下文只留中文和短 ASCII），任务书里任何凭据写法都不落盘。

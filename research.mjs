@@ -54,23 +54,8 @@ export const RESEARCH_TASK_RULES = {
   quoteShown: 5,
   // 字幕类 JSON 按段存（{text, start|offset|duration} 数组），跨段的原话逐字找不到：各段 text 用空格拼起来再比（e2e10 6 条）。
   subtitleTiming: ['start', 'offset', 'duration'],
-  // 一次调研里某平台遇到这些就算停了（用户决定 B，e2e10 seq 165 YouTube 429 后又派补采）：engine.json source_status 的 state 或 detail，
-  // 社交单 report.blockers 的 id 或 message。
-  platformBlocked: /PLATFORM_BLOCKED|(?<!\d)403(?!\d)|(?<!\d)429(?!\d)|验证|captcha|(?<![A-Za-z])(?:anti-?)?bot(?![A-Za-z])|robot|登录跳转|强制登录|network security/i,
-  // 平台名、脚本名、域名（source_status 的 key → 显示名和写法）。
-  platforms: {
-    youtube: ['YouTube', /youtube|youtu\.be|油管|yt-dlp|yt_runner|research\.py["']?\s+(?:youtube|transcript)/i],
-    x: ['X', /(?<![A-Za-z0-9_./\-])x(?![A-Za-z0-9_-])|x\.com|twitter|推特|x_capture|(?<![A-Za-z])bird(?![A-Za-z])/i],
-    reddit: ['Reddit', /reddit|redd\.it/i],
-    hackernews: ['Hacker News', /hacker\s*news|hackernews|(?<![A-Za-z])HN(?![A-Za-z])|ycombinator|hn\.algolia|research\.py["']?\s+hn/i],
-  },
-  // 提到平台的句子带这些词就是在讲背景、停止条件或排除，不算去采它（e2e7 seq 106“YouTube 因 HTTP 429 停机”）。
-  platformAside: /上一?轮|上一?单|上次|前序|前一单|此前|之前|先前|已经|已(?:采|取|跑|完成|停|被|拦|有|在)|停机|停止|停掉|被拦|拦截|限流|封锁|(?<!\d)40[13](?!\d)|(?<!\d)429(?!\d)|验证|captcha|登录|PLATFORM_BLOCKED|partial|状态|不(?:再|要|得|采|抓|取|碰|开|请求|用|做|含|包括|需要)|禁止|排除|跳过|勿|别|除外|以外|无需/i,
-  // 不是采集而是收尾的单：开头写明综述、汇总或核对（综述单、核对单不能误拦）。
+  // 综述单：任务书开头写明综述、汇总或调研报告（决定 A）。
   summaryTask: /综述|汇总成|调研报告|summary|synthesis/i,
-  checkTask: /核对|核验|复核/,
-  // 平台采集脚本：不经 reddit_capture、mychrome_client 的 YouTube、HN 补采也算调研单（tech-frontier research.py、yt-dlp）。
-  platformScript: /research\.py["']?\s+(?:youtube|transcript|hn)|yt-dlp|yt_runner/i,
 };
 const matchesAll = (task, patterns) => typeof task === 'string' && patterns.every(p => p.test(task));
 export const researchEngineTask = (task) => matchesAll(task, RESEARCH_TASK_RULES.engine);
@@ -296,7 +281,8 @@ function quoteFileKey(file, { mtimeMs, size }) {
 }
 
 // 读产物目录下的原话文件（和单独给出的文件 files），返回每个文件的比对键 keys 和因大小上限没读的文件 skipped；整项跳过时给出 reason。
-// since（毫秒）：只读这之后改过的文件，更早的是别的会话的产物，不读也不算没读（e2e10 scope 写成整个 data 目录，读满 16MB 后静默跳过）。
+// since（毫秒）：只读这之后改过或建出的文件（mtime、birthtime 取较新的：Copy-Item、copy2、解压保留旧 mtime，0.9.226 审查建议 1），
+// 更早的是别的会话的产物，不读也不算没读（e2e10 scope 写成整个 data 目录，读满 16MB 后静默跳过）。
 // 只读；只认本机盘符路径，本身是 junction 或符号链接的目录、下层的链接、隐藏目录和 node_modules 都不进。
 export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
   const { quoteFiles, quoteDepth, quoteMaxFiles, quoteFileBytes, quoteMaxBytes } = RESEARCH_TASK_RULES;
@@ -314,7 +300,7 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
     if (++files > quoteMaxFiles) throw new RangeError(`产物目录里的原话文件超过 ${quoteMaxFiles} 个`);
     try {
       const stat = statSync(file);
-      if (!stat.isFile() || stat.mtimeMs < since) return;
+      if (!stat.isFile() || Math.max(stat.mtimeMs, stat.birthtimeMs) < since) return;
       if (stat.size > quoteFileBytes) return void skipped.push({ file, why: `单个文件超过 ${quoteFileBytes} 字节` });
       if (bytes + stat.size > quoteMaxBytes) return void skipped.push({ file, why: `本次合计读入超过 ${quoteMaxBytes} 字节` });
       keys.push(quoteFileKey(file, stat));
@@ -383,40 +369,4 @@ export function singleScopeDir(args, cwd) {
 // 目录是 since（毫秒）之后建的，或还不存在（任务还没建）。
 export function createdSince(dir, since) {
   try { return statSync(dir).birthtimeMs >= since; } catch (error) { return error?.code === 'ENOENT'; }
-}
-
-// 本次调研已被拦截的平台 { key: 来源说明 }：engine.json 的 source_status 里 state 或 detail 写了拦截（PLATFORM_BLOCKED、403、429、验证……）。
-export function blockedSources(sourceStatus, where = 'engine.json') {
-  const { platforms, platformBlocked } = RESEARCH_TASK_RULES;
-  const found = {};
-  for (const [source, value] of Object.entries(sourceStatus && typeof sourceStatus === 'object' ? sourceStatus : {})) {
-    const text = [value?.state, value?.detail].filter(s => typeof s === 'string' && s).join('，');
-    if (platforms[source.toLowerCase()] && platformBlocked.test(text)) found[source.toLowerCase()] = `${where} 的 source_status.${source}：${text}`;
-  }
-  return found;
-}
-// 社交单 report.blockers 里写明被拦截的平台（e2e8 seq 82 reddit-http-403-network-security-block）；“没有遇到 403”这类否定句不算。
-export function blockedByBlockers(blockers, job) {
-  const { platforms, platformBlocked } = RESEARCH_TASK_RULES;
-  const found = {};
-  for (const blocker of Array.isArray(blockers) ? blockers : []) {
-    for (const sentence of [blocker?.id, blocker?.message].filter(s => typeof s === 'string').join('。').split(/[。！？!?\n；;]/)) {
-      if (!platformBlocked.test(sentence) || /(?:没有|未|无)(?:遇到|出现|触发|被)?\s*(?:任何\s*)?(?:HTTP\s*)?(?:403|429|拦截|验证|captcha)/i.test(sentence)) continue;
-      for (const [key, [, pattern]] of Object.entries(platforms)) {
-        if (!found[key] && pattern.test(sentence)) found[key] = `任务 ${job} 的 blockers：${sentence.trim().slice(0, 100)}`;
-      }
-    }
-  }
-  return found;
-}
-// 任务书要去采 blocked 里的哪个平台（返回 key）：只看调研单和带平台采集脚本的单，开头写明综述、汇总或核对的不算；
-// 提到平台、又不是在讲背景、停止条件或排除的句子才算去采（e2e7 seq 106 写“YouTube 因 HTTP 429 停机”的 Reddit 单不拦）。
-export function blockedPlatformTarget(task, blocked) {
-  const { platforms, platformAside, summaryTask, checkTask, platformScript } = RESEARCH_TASK_RULES;
-  const keys = Object.keys(blocked ?? {}).filter(key => platforms[key]);
-  if (typeof task !== 'string' || !keys.length || !(researchTask(task) || platformScript.test(task))) return;
-  const head = task.slice(0, 300);
-  if (summaryTask.test(head) || checkTask.test(head)) return;
-  const sentences = task.replace(/`/g, '').split(/[。！？!?\n；;]/).filter(s => !platformAside.test(s));
-  return keys.find(key => sentences.some(s => platforms[key][1].test(s)));
 }
