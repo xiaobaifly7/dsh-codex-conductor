@@ -10237,8 +10237,10 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
       const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir] } });
       const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => steered.push(m) };
       await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
-      // 采集单之后派的综述单不是采集单，也记下它的产物目录（scope 是报告文件，取所在目录）。
-      await h.tools.codex_run.execute({ ...RUN, task: '按已核验的原话写综述报告', write: true, scope: [path.join(synth, 'report.md')] }, { agent });
+      // 采集单之后派的综述单不是采集单，记下它 required_writes 所在目录；改代码的单只有 scope，不记（0.9.225 审查建议 4）。
+      await h.tools.codex_run.execute({ ...RUN, task: '按已核验的原话写综述报告', write: true, scope: [synth],
+        required_writes: [path.join(synth, 'report.md')] }, { agent });
+      await h.tools.codex_run.execute({ ...RUN, task: '在 a.py 里修好 bug', write: true, scope: [dir] }, { agent });
       const answer = (quote, turn) => ({ type: 'assistant/message', time: 3, data: { turn, message: { content: [{ type: 'text', text:
         `## 来源原话\n> ${quote}\n> —— u/DinTaiFung\n> Jason from the Longbridge team is basically periodically publishing\n## 已核实事实\n10 帖。\n## 个人看法\n推断。` }] } } });
       return { h, log, steered, answer, stop: (turn) => h.handlers['agent/turn-stopping']({ agent, turn }),

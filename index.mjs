@@ -4021,12 +4021,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   runTool.execute = async function (args, exec) {
     const value = await runExecute.call(this, args, exec);
     const owner = exec?.agent?.id;
-    // 派过调研采集单的会话，之后派的单（综述单、补采单）也记下产物目录，供来源原话逐字核对。
+    // 派过调研采集单的会话，之后派的单（综述单等）也记下 required_writes 所在目录，供来源原话逐字核对；不取它们的 scope。
     if (owner && value?.job_id && (researchTask(args?.task) || researchPending.has(owner))) {
       const entry = researchPending.get(owner) ?? { outputs: [] };
       const output = researchEngineTask(args.task) && engineOutputPath(args.task, args.cwd ?? value.cwd);
       if (output && !entry.outputs.includes(output)) entry.outputs.push(output);
-      entry.dirs = [...new Set([...(entry.dirs ?? []), ...researchOutputDirs(args, value.cwd)])].slice(-50);
+      entry.dirs = [...new Set([...(entry.dirs ?? []), ...researchOutputDirs(args, value.cwd, !researchTask(args?.task))])].slice(-50);
       if (!researchPending.has(owner) && researchPending.size >= 500) researchPending.delete(researchPending.keys().next().value);
       researchPending.set(owner, entry);
       saveResearch();
@@ -5663,7 +5663,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!entry) return;
     const headings = missingResearchHeadings(text);
     const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
-    const quotes = unverifiedQuotes(text, [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file))]);
+    // 原话核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。
+    if ((headings.length || states.length) && !idle) return;
+    const quotes = unverifiedQuotes(text, [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file))],
+      (line) => ctx.logger?.info?.(`[codex-conductor] ${line}`));
     const passed = !headings.length && !states.length && !quotes.length;
     if (!passed && !idle) return;
     if (passed || (entry.bounces ?? 0) >= 2) {
