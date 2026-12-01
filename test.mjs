@@ -10309,7 +10309,7 @@ test('an accepted summary report must be named in the final answer; the runner\'
       if (review) {
         h.finals.J2 = source;
         await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
-        assert.deepEqual(pending().jobs.J2, { dirs: [path.win32.normalize(reportDir)], summary: true, reports: [report], written: [report], accepted: true });
+        assert.deepEqual(pending().jobs.J2, { dirs: [path.win32.normalize(reportDir)], summary: true, reports: [report], written: [report], accepted: true, readable: [report] });
       }
       let turn = 4;
       const answer = (body) => { turn += 1; log.push({ type: 'assistant/message', time: 3, data: { turn, message: { content: [{ type: 'text', text: body }] } } });
@@ -10339,6 +10339,94 @@ test('an accepted summary report must be named in the final answer; the runner\'
     unreviewed.answer(body('\n> Only in a scratch note that the runner did not report back.'));
     assert.equal(unreviewed.steered.length, 0);
     assert.equal(unreviewed.pending(), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('products mode: the planner reads an accepted summary report and its session copy, not raw data, unaccepted reports or another session\'s (e2e11 must-fix 1)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-readable-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const reddit = path.join(dir, 'reddit');
+    const reportDir = path.join(dir, 'review');
+    const report = path.join(reportDir, '报告.md');
+    const copy = path.join(dir, 'session', '报告.md');
+    const raw = path.join(reddit, 'post-1.json');
+    mkdirSync(reddit);
+    mkdirSync(path.dirname(copy));
+    const summaryTask = '本单任务：把已经采集好的三份原始数据汇总成一份中文综述报告。只读原始数据。';
+    const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '报告与副本一致' }], notes: '核对完成' };
+    const source = { job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+      files_changed: [{ path: 'review/报告.md', change: 'added' }], files_changed_total: 1,
+      context: { owner: 'S1', task: summaryTask, acceptance: ['综述写完'], write: true },
+      structured: { summary: '综述已写', criteria: [{ criterion: '综述写完', status: 'met', evidence: '见文件' }],
+        files_changed: ['review/报告.md'], deviations: [], unresolved: [], blockers: [] } };
+    const h = researchHarness({ config: { workspaces: ['F:\work\项目', dir], plannerReads: 'products', plannerAnswers: true,
+      reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } } } });
+    const agent = { ...agentAt('F:\work\项目'), steer: () => {} };
+    const read = async (file, who = agent) => {
+      const exec = { agent: who, name: 'read', arguments: { file_path: file } };
+      const reason = h.guards[0](exec);
+      if (reason !== undefined) return reason;
+      const result = await h.handlers['tools/execute'](exec, async () => ({ isError: false, content: [] }));
+      return result.isError ? result.error.message : undefined;
+    };
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
+    // e2e11 seq 150：required_writes 是报告，scope 另列了会话目录里的副本。
+    await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [reportDir, copy], required_writes: [report] }, { agent });
+    mkdirSync(reportDir);
+    writeFileSync(raw, '{"body": "dead man walking"}');
+    writeFileSync(report, '# 报告\n> dead man walking');
+    writeFileSync(copy, '# 报告\n> dead man walking');
+    // 还没验收：副本、报告都按原料拒绝。
+    assert.match(await read(copy), /这是原料/);
+    assert.match(await read(report), /这是原料/);
+    h.finals.J2 = source;
+    await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+    const pending = JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8')).S1;
+    assert.deepEqual(pending.jobs.J2.readable, [report, copy]);
+    assert.equal(await read(copy), undefined);
+    assert.equal(await read(report), undefined);
+    // 同目录、采集目录的原始数据和别的会话照样拒绝。
+    assert.match(await read(raw), /这是原料/);
+    assert.match(await read(path.join(reportDir, 'notes.json')), /这是原料/);
+    assert.match(await read(copy, { ...agent, id: 'S2' }), /这是原料/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('after a bounce only the rewritten answer is checked: quotes, headings and states the first answer had do not carry it (e2e11 must-fix 2)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-last-answer-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const reddit = path.join(dir, 'reddit');
+    mkdirSync(reddit);
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Deno 最近 30 天怎么样' }] } }];
+    const h = researchHarness({ config: { workspaces: ['F:\work\项目', dir] } });
+    const agent = { ...agentAt('F:\work\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
+    writeFileSync(path.join(reddit, 'quotes.md'), '> Keeping the codebase on Deno has been great for us.');
+    const say = (text) => log.push({ type: 'assistant/message', time: 3, data: { turn: 5, message: { content: [{ type: 'text', text }] } } });
+    const stop = () => h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    const good = '## 来源原话\n> Keeping the codebase on Deno has been great for us.\n## 已核实事实\n6 帖。\n## 个人看法\n推断。';
+    // 第一份答复合格；同一回合被别的原因退回后（这里模拟第一次退回），第二份改写了原话。
+    say(good);
+    log.push({ type: 'user/message', data: { id: 'b1', role: 'user', source: { kind: 'plugin:codex-conductor' },
+      content: [{ type: 'text', text: '[codex-conductor] 本会话派过调研采集单，最终答复还缺：逐源状态原值 youtube=partial。' }] } });
+    say('## 来源原话\n「Node 兼容动手太晚，所以输了」，原文：\n> Keeping the codebase on Deno has been great for us.\n## 已核实事实\n6 帖。\n## 个人看法\n推断。');
+    stop();
+    assert.equal(steered.length, 1);
+    assert.match(steered[0].content[0].text, /逐字找不到：「Node 兼容动手太晚，所以输了」/);
+    // 再写一份合格的，提问被拒（工具结果也是退回边界），之后的答复删了小标题：按最后一份判，前面那份的小标题不算。
+    say(good);
+    log.push({ type: 'tool/result', data: { turn: 5, message: { isError: true, content: [{ type: 'text', text: 'Error: ask_user_question: 本会话派过调研采集单，最终答复还缺：逐源状态原值 youtube=partial。' }] } } });
+    say('## 来源原话\n> Keeping the codebase on Deno has been great for us.\n以上。');
+    stop();
+    assert.equal(steered.length, 2);
+    assert.match(steered[1].content[0].text, /还缺：小标题「已核实事实」「个人看法」/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

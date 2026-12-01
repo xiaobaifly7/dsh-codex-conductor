@@ -468,3 +468,31 @@ test('“” counts as a quote only on > lines; subtitle segments are joined bef
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('accepted summary reports and their byte-identical copies are readable; other copies, raw files and old files are not (e2e11 must-fix 1)', () => {
+  const { acceptedReports } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-accepted-reports-'));
+  try {
+    const old = path.join(dir, 'old.md');
+    writeFileSync(old, '# 报告');
+    const since = Date.now() + 200;
+    while (Date.now() < since + 50) { /* 让后面的文件晚于 since */ }
+    const report = path.join(dir, 'review', '报告.md');
+    const copy = path.join(dir, 'session', '报告.md');
+    const edited = path.join(dir, 'session', '改过.md');
+    const raw = path.join(dir, 'raw', 'index.md');
+    for (const f of [report, copy, edited, raw]) mkdirSync(path.dirname(f), { recursive: true });
+    writeFileSync(report, '# 报告\n> dead man walking');
+    writeFileSync(copy, '# 报告\n> dead man walking');
+    writeFileSync(edited, '# 报告\n> dead man walking!');
+    writeFileSync(raw, '# 原始数据');
+    const local = /^[A-Za-z]:[\\/]/.test(dir);
+    const job = { reports: [report], copies: [copy, edited, raw, old, path.join(dir, 'missing.md')] };
+    assert.deepEqual(acceptedReports(job, since), local ? [report, copy] : []);
+    // 报告本身早于 since（别的会话写的）：报告和副本都不放开。
+    assert.deepEqual(acceptedReports({ reports: [old], copies: [copy] }, since), []);
+    assert.deepEqual(acceptedReports({}, since), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

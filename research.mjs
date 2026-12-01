@@ -360,6 +360,20 @@ export function summaryReports(args, cwd) {
   return list.filter(p => typeof p === 'string' && /\.md$/i.test(p)).map(p => path.win32.normalize(localPath(p) || !localPath(base) ? p : path.win32.join(base, p)));
 }
 
+// 已验收综述单的报告，规划端可以直接读（e2e11 seq 192 读会话目录里的报告副本被当成原料拒绝，只好凭空写结论）：
+// reports（runner 回报或 required_writes 里的 .md）加上 copies（scope 里写明的 .md）中和某份报告逐字节相同的副本；
+// 都只认 since 之后写过的文件。副本要和报告相同，免得 scope 里列的采集原始文件跟着放开。
+export function acceptedReports(job, since = 0) {
+  const stat = (f) => { try { const s = statSync(f); return s.isFile() && Math.max(s.mtimeMs, s.birthtimeMs) >= since ? s : undefined; } catch { return; } };
+  const reports = [...new Set(job?.reports ?? [])].filter(f => localPath(f) && stat(f));
+  const copies = [...new Set(job?.copies ?? [])].filter(f => {
+    if (!localPath(f) || reports.includes(f)) return false;
+    const s = stat(f);
+    try { return s && reports.some(r => statSync(r).size === s.size && readFileSync(r).equals(readFileSync(f))); } catch { return false; }
+  });
+  return [...reports, ...copies];
+}
+
 // 后续单的 scope 只写了一个目录时返回这个目录；写的是文件、写了多项、不在本机盘符时返回 undefined。
 export function singleScopeDir(args, cwd) {
   const scope = Array.isArray(args?.scope) ? args.scope : typeof args?.scope === 'string' ? [args.scope] : [];

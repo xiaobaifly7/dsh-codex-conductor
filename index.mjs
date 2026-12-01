@@ -43,7 +43,7 @@ const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, wo
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
-  createdSince, RESEARCH_TASK_RULES } =
+  createdSince, acceptedReports, RESEARCH_TASK_RULES } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
@@ -1410,12 +1410,18 @@ export function sameStepEngine(log) {
   return false;
 }
 
+// 调研最终答复的退回提示：回合结束时插进来的消息，或拒绝 ask_user_question 的工具结果。
+const RESEARCH_BOUNCE = /^(?:\[codex-conductor\] |Error: ask_user_question: )本会话派过调研采集单/;
+const researchBounce = (e) => (e?.type === 'user/message' && e.data?.source?.kind === `plugin:${name}` ? e.data.content
+  : e?.type === 'tool/result' && e.data?.message?.isError ? e.data.message.content : [])?.some?.(c => RESEARCH_BOUNCE.test(c?.text ?? ''));
 // 这一回合从最近一条用户消息起、助手发出的全部文字，按时间顺序拼接：报告和后面的一句引导语分在两步写时一起算（PR #148 审查）。
+// 被退回过的，只算最后一次退回之后重写的答复：同一回合的几份答复拼在一起时，前一份里的小标题、状态和原话会替后一份过关（e2e11 必须修 2）。
 export function turnText(log, turn) {
   const parts = [];
   for (let i = log.length - 1; i >= 0; i--) {
     const e = log[i];
     if (e?.type === 'user/message' && e.data?.source?.kind === 'user' && !e.data.source.via) break;
+    if (researchBounce(e)) break;
     const t = e?.data?.turn;
     if (t !== undefined && t < turn) break;
     if (e?.type === 'assistant/message' && t === turn) {
@@ -4067,8 +4073,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         // 改代码的单 scope 是已有的仓库，不取（0.9.225 审查）。验收时 runner 回报了写入文件，就改用那份列表（researchReviewed）。
         const scope = singleScopeDir(args, value.cwd);
         const dirs = [...researchOutputDirs(args, value.cwd, true), ...(scope && createdSince(scope, entry.since ?? 0) ? [scope] : [])];
+        // 综述单 scope 里写明的 .md 是报告副本的候选（e2e11 把副本写进会话目录），验收后和报告相同的才放开读。
+        const copies = researchSummaryTask(args) ? summaryReports({ ...args, required_writes: args.scope }, value.cwd) : [];
         entry.jobs = { ...entry.jobs, [value.job_id]: { dirs: [...new Set(dirs)],
-          ...(researchSummaryTask(args) ? { summary: true, reports: summaryReports(args, value.cwd) } : {}) } };
+          ...(researchSummaryTask(args) ? { summary: true, reports: summaryReports(args, value.cwd) } : {}), ...(copies.length ? { copies } : {}) } };
       }
       if (entry.jobs) entry.jobs = Object.fromEntries(Object.entries(entry.jobs).slice(-50));
       if (!researchPending.has(owner) && researchPending.size >= 500) researchPending.delete(researchPending.keys().next().value);
@@ -4092,7 +4100,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       next.written = [...new Set([...(job.written ?? []), ...written])].slice(-200);
       if (job.summary && next.written.some(f => /\.md$/i.test(f))) next.reports = next.written.filter(f => /\.md$/i.test(f));
     }
-    if (job.summary && ['verified', 'accepted_deviations'].includes(status)) next.accepted = true;
+    if (job.summary && ['verified', 'accepted_deviations'].includes(status)) {
+      next.accepted = true;
+      // 验收过的报告规划端直接读（e2e11 必须修 1）：记在条目里（重载后照样认），也登记进本会话的产物（答复交完、条目清掉后照样认）。
+      next.readable = acceptedReports(next, entry.since ?? 0);
+      productReads.add(owner, next.readable);
+    }
     entry.jobs = { ...entry.jobs, [jobId]: next };
     saveResearch();
   }
@@ -5827,7 +5840,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const productReadLocation = (exec) => {
     const cwd = ctx.get?.('workingDirectory')?.get(exec.agent.session) ?? sessionCwd(exec);
     const location = ctx.get?.('sessionPersistence')?.locate?.(exec.agent.session.header);
-    return [cwd, location?.kind === 'jsonl' && typeof location.path === 'string' ? [path.dirname(location.path)] : []];
+    const reports = Object.values(researchPending.get(exec.agent.id)?.jobs ?? {}).flatMap(job => job.readable ?? []);
+    return [cwd, [...(location?.kind === 'jsonl' && typeof location.path === 'string' ? [path.dirname(location.path)] : []), ...reports]];
   };
   // 已交接出去的会话收到用户消息时，在第一步之前附一条说明，免得规划端照常干活、到调用工具才被拒。
   // 每条用户消息只附一次；任何异常都放行原决定。
