@@ -1294,6 +1294,7 @@ function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGe
   const requests = [];
   const guards = [];
   const warnings = [];
+  const infos = [];
   let n = 0;
   let closed = false;
   // finals：runner 已写下结果的任务，单次 status 查询返回它；cancelResult：cancel 的返回
@@ -1326,7 +1327,7 @@ function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGe
   // 插件注册了两个 agent/pre-step 中间件：按注册顺序串起来，先注册的在外层；其他事件仍只保留最后一个处理函数。
   const ctx = { tools: { register: (t) => { tools[t.name] = t; }, guard: (g) => guards.push(g) },
     on: (ev, fn) => { const outer = ev === 'agent/pre-step' && handlers[ev]; handlers[ev] = outer ? (arg, next) => outer(arg, (...rest) => fn(arg, next, ...rest)) : fn; },
-    logger: { warn: (text) => warnings.push(text) },
+    logger: { warn: (text) => warnings.push(text), info: (text) => infos.push(text) },
     ...(get ? { get: (key) => ({ jobs, agents, sessionQuery, ...services })[key] } : {}) };
   // 收尾护栏会多一次 list 调用；只有专门测它的用例才打开。
   plugin(ctx, { workspaces: ['F:\\work\\项目'], closeoutGuard: false, autoVerify: 'off', continueFreshAboveTokens: 0, ...pluginConfig }, run, launchGemini);
@@ -1342,7 +1343,7 @@ function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGe
     if (value.status === 'running' && waiter.onProgress) waiter.onProgress(value);
     else waiters[job].shift().resolve(value);
   };
-  return { tools, handlers, calls, requests, answer, finals, guards, warnings, run };
+  return { tools, handlers, calls, requests, answer, finals, guards, warnings, infos, run };
 }
 const tick = () => new Promise((r) => setImmediate(r));
 const nudges = [];
@@ -10706,6 +10707,201 @@ test('research final check does not double-read or double-budget byte-identical 
     const msg = steered[0].content[0].text;
     assert.match(msg, /4fj9CynHK64/, 'pairing catches mismatch against report');
     assert.match(msg, /-mQdbA58Ysk/, 'link check catches fabricated video ID');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('research final check excludes replaced report original from job.written, keeps deep/hidden written files, and skips >4MB byte comparison (0.9.228 review5)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-r5-idx-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+
+    // 1) R5-IDX-1（审查必须修 5）：原件不在 dirs 里、逐字节相同副本在 dirs 里、且 job.written 含有原件 -> 只读一次，没有 skipped，错配与编造 ID 照常退回。
+    {
+      const rawDir = path.join(dir, 'case1-raw');
+      const repDir = path.join(dir, 'case1-report');
+      mkdirSync(rawDir, { recursive: true });
+      mkdirSync(repDir, { recursive: true });
+      // rawDir 里已有 13.3 MB 原始产物 + 2 MB 报告副本 = 15.3 MB <= 16 MB；若 job.written 里的 2 MB 原件未被排除，合计 17.3 MB > 16 MB 会产生 skipped 并静默放行！
+      const pad = 'x'.repeat(3.325 * 1024 * 1024);
+      const repContent = [
+        '## 来源原话',
+        '> we actually had an agent just kind of one shot a decently good web GPU back end',
+        '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+        '',
+        'y'.repeat(2 * 1024 * 1024),
+      ].join('\n');
+      const repFile = path.join(repDir, 'zed-report.md');
+      const inDirCopy = path.join(rawDir, 'zed-report-copy.md');
+      const summaryTask = '任务：把已采集好的原始数据汇总成一份中文综述报告，写进 case1-report/zed-report.md。';
+      const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核对完成' }], notes: 'ok' };
+      const source = {
+        job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+        files_changed: [{ path: 'case1-report/zed-report.md', change: 'added' }], files_changed_total: 1,
+        context: { owner: 'S1', task: summaryTask, acceptance: ['写完'], write: true },
+        structured: { summary: '写完', criteria: [{ criterion: '写完', status: 'met', evidence: '见文件' }], files_changed: ['case1-report/zed-report.md'], deviations: [], unresolved: [], blockers: [] },
+      };
+      const steered = [];
+      const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研 Zed' }] } }];
+      const h = researchHarness({
+        config: {
+          workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+          reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } },
+        },
+      });
+      const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+      await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+      await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [repFile, inDirCopy], required_writes: [repFile] }, { agent });
+      for (let i = 0; i < 4; i++) writeFileSync(path.join(rawDir, `raw-${i}.json`), JSON.stringify({ pad }));
+      writeFileSync(repFile, repContent);
+      writeFileSync(inDirCopy, repContent);
+      h.finals.J2 = source;
+      await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+      log.push({
+        type: 'assistant/message', time: 3, data: {
+          turn: 5, message: {
+            content: [{
+              type: 'text', text: [
+                '完整报告：`zed-report.md`',
+                '## 来源原话',
+                '> we actually had an agent just kind of one shot a decently good web GPU back end',
+                '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+                '## 已核实事实', '略',
+                '## 个人看法', '略',
+              ].join('\n'),
+            }],
+          },
+        },
+      });
+      h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+      assert.equal(h.infos.filter(l => /产物核对没读/.test(l)).length, 0, `R5-IDX-1 must have zero skipped files: ${JSON.stringify(h.infos)}`);
+      assert.equal(steered.length, 1, 'R5-IDX-1 original replaced by in-dir copy must be excluded from job.written too');
+      assert.match(steered[0].content[0].text, /4fj9CynHK64/, 'R5-IDX-1 catches mismatch against report');
+      assert.match(steered[0].content[0].text, /-mQdbA58Ysk/, 'R5-IDX-1 catches fabricated video ID');
+    }
+
+    // 2) R5-IDX-3：job.written 中的文件位于 dirs 下深度 > 4 或 .work 隐藏目录时，不得从 readOpts.files 排除。
+    {
+      const rawDir = path.join(dir, 'case2-raw');
+      const deepDir = path.join(rawDir, 'a', 'b', 'c', 'd', 'e');
+      const hiddenDir = path.join(rawDir, '.work');
+      mkdirSync(deepDir, { recursive: true });
+      mkdirSync(hiddenDir, { recursive: true });
+      const deepFile = path.join(deepDir, 'deep-notes.md');
+      const hiddenFile = path.join(hiddenDir, 'hidden-notes.md');
+      const followTask = '整理采集笔记到深层目录和临时工作目录';
+      const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: 'ok' }], notes: 'ok' };
+      const source = {
+        job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+        files_changed: [
+          { path: 'case2-raw/a/b/c/d/e/deep-notes.md', change: 'added' },
+          { path: 'case2-raw/.work/hidden-notes.md', change: 'added' },
+        ],
+        files_changed_total: 2,
+        context: { owner: 'S1', task: followTask, acceptance: ['写完'], write: true },
+        structured: {
+          summary: '写完',
+          criteria: [{ criterion: '写完', status: 'met', evidence: 'ok' }],
+          files_changed: ['case2-raw/a/b/c/d/e/deep-notes.md', 'case2-raw/.work/hidden-notes.md'],
+          deviations: [], unresolved: [], blockers: [],
+        },
+      };
+      const steered = [];
+      const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研深层产物' }] } }];
+      const h = researchHarness({
+        config: {
+          workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+          reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } },
+        },
+      });
+      const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+      await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+      await h.tools.codex_run.execute({ ...RUN, task: followTask, write: true, cwd: dir, scope: [rawDir], required_writes: [deepFile, hiddenFile] }, { agent });
+      writeFileSync(path.join(rawDir, 'base.md'), 'Base collector note.');
+      writeFileSync(deepFile, '> Deeply nested verbatim quote inside depth five written output.\n— AuthorA · 2026-12-01 · https://x.com/alice/status/2127000000000000101\n');
+      writeFileSync(hiddenFile, '> Hidden directory verbatim quote inside dot-work written output.\n— AuthorB · 2026-12-01 · https://x.com/bob/status/2127000000000000202\n');
+      h.finals.J2 = source;
+      await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+      log.push({
+        type: 'assistant/message', time: 3, data: {
+          turn: 5, message: {
+            content: [{
+              type: 'text', text: [
+                '## 来源原话',
+                '> Deeply nested verbatim quote inside depth five written output.',
+                '— AuthorA · 2026-12-01 · https://x.com/alice/status/2127000000000000101',
+                '',
+                '> Hidden directory verbatim quote inside dot-work written output.',
+                '— AuthorB · 2026-12-01 · https://x.com/bob/status/2127000000000000202',
+                '## 已核实事实', '略',
+                '## 个人看法', '略',
+              ].join('\n'),
+            }],
+          },
+        },
+      });
+      h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+      assert.equal(steered.length, 0, `R5-IDX-3 deep/hidden written files must be read and pass: ${JSON.stringify(steered)}`);
+    }
+
+    // 3) R5-IDX-5：报告文件超过 4 MB 时，不做同步字节比对，直接按“不同文件”处理（不把原件替换为目录内副本）。
+    {
+      const rawDir = path.join(dir, 'case3-raw');
+      const repDir = path.join(dir, 'case3-report');
+      mkdirSync(rawDir, { recursive: true });
+      mkdirSync(repDir, { recursive: true });
+      const bigContent = `# 综述\n${'z'.repeat(4.2 * 1024 * 1024)}\n`;
+      const bigRep = path.join(repDir, 'big-report.md');
+      const bigCopy = path.join(rawDir, 'big-report-copy.md');
+      const summaryTask = '任务：把已采集好的原始数据汇总成一份中文综述报告，写进 case3-report/big-report.md。';
+      const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: 'ok' }], notes: 'ok' };
+      const source = {
+        job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+        files_changed: [], files_changed_total: 0,
+        context: { owner: 'S1', task: summaryTask, acceptance: ['写完'], write: true },
+        structured: { summary: '写完', criteria: [{ criterion: '写完', status: 'met', evidence: 'ok' }], files_changed: [], deviations: [], unresolved: [], blockers: [] },
+      };
+      const steered = [];
+      const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研大报告' }] } }];
+      const h = researchHarness({
+        config: {
+          workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+          reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } },
+        },
+      });
+      const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+      await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+      await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [bigRep, bigCopy], required_writes: [bigRep] }, { agent });
+      writeFileSync(path.join(rawDir, 'note.md'), 'Small note in rawDir.');
+      writeFileSync(bigRep, bigContent);
+      writeFileSync(bigCopy, bigContent);
+      h.finals.J2 = source;
+      await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+      log.push({
+        type: 'assistant/message', time: 3, data: {
+          turn: 5, message: {
+            content: [{
+              type: 'text', text: [
+                '完整报告：`big-report.md`',
+                '## 来源原话',
+                '> Some quote to trigger source read for large report test.',
+                '— Author · 2026-12-01 · https://x.com/a/status/1234567890',
+                '## 已核实事实', '略',
+                '## 个人看法', '略',
+              ].join('\n'),
+            }],
+          },
+        },
+      });
+      h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+      const skipLogs = h.infos.filter(l => /产物核对没读/.test(l));
+      assert.ok(skipLogs.some(l => l.toLowerCase().includes('big-report.md')), `R5-IDX-5 >4MB original report must be treated as distinct (not byte-compared & replaced by copy): ${JSON.stringify(skipLogs)}`);
+      assert.ok(skipLogs.some(l => l.toLowerCase().includes('big-report-copy.md')), `R5-IDX-5 >4MB copy also skipped by 4MB cap: ${JSON.stringify(skipLogs)}`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

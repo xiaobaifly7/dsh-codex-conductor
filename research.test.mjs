@@ -141,11 +141,13 @@ test('research final answers need the three headings at line start and the raw s
   assert.deepEqual(missingResearchHeadings(e2e5), ['来源原话', '已核实事实', '个人看法']);
   assert.deepEqual(missingResearchHeadings(''), ['来源原话', '已核实事实', '个人看法']);
   for (const good of ['## 一、来源原话\n…\n**已核实事实**\n…\n3. 个人看法（推断）', '### 来源原话\n### 已核实事实\n### 个人看法',
-    '【来源原话】\n> 【已核实事实】\n个人看法：本节是推断', '- **来源原话**\n- **已核实事实**\n- **个人看法**',
+    '【来源原话】\n【已核实事实】\n个人看法：', '- **来源原话**\n- **已核实事实**\n- **个人看法**',
     '**一、来源原话**\n**二、已核实事实**\n**三、个人看法**', '1. 来源原话\n2. 已核实事实\n3. 个人看法', '# 来源原话\n###### 已核实事实\n* 个人看法',
     '## Source quotes\n## Verified facts\n## Personal view', '**Source quotes**\n- Verified facts\n1. Opinion']) {
     assert.deepEqual(missingResearchHeadings(good), [], good);
   }
+  // > 开头行与带正文的非纯标题行不算小标题（0.9.228 review5 统一口径）。
+  assert.deepEqual(missingResearchHeadings('【来源原话】\n> 【已核实事实】\n个人看法：本节是推断'), ['已核实事实', '个人看法']);
   const status = { x: { state: 'unreachable' }, youtube: { state: 'partial' }, hackernews: { state: 'ok' }, grounding: { state: 'ok' } };
   assert.deepEqual(missingSourceStates(e2e5, status), ['x=unreachable', 'youtube=partial', 'hackernews=ok', 'grounding=ok']);
   assert.deepEqual(missingSourceStates('x：unreachable；youtube：partial（429）；hackernews、网页：ok', status), []);
@@ -1712,18 +1714,20 @@ test('fixed-format review4: FP-1..FP-7, FN-1..FN-6, HN multi-para HTML, new extr
     ].join('\n');
     assert.equal(unverifiedQuoteLinks(fn2NumberedToc, [rawDir])[0]?.kind, 'mismatch', 'FN-2 numbered TOC also locates body section');
 
-    // --- FP-4: **来源原话** 有确定层级，遇 **采集覆盖与说明** 结束；而 ## 一、来源原话 内 **X 平台** 不提前结束 ---
+    // --- FP-4: **来源原话** 遇 **已核实事实** 正常结束（不再运行到文末），其后的 **采集覆盖与说明** 正文不误判；而小节内的 **YouTube 平台** 不提前结束 ---
     const fp4 = [
       '**来源原话**',
       '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
       '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
       '',
+      '**已核实事实**',
+      '略',
       '**采集覆盖与说明**',
       '本轮重点核对了「官方文档与社区高赞评论的交叉印证」情况。',
       '',
-      '**已核实事实**', '略', '**个人看法**', '略',
+      '**个人看法**', '略',
     ].join('\n');
-    assert.equal(parseFormattedQuotes(fp4).length, 1, 'FP-4 ends bold section at next bold heading');
+    assert.equal(parseFormattedQuotes(fp4).length, 1, 'FP-4 ends bold quotes section at bold facts heading');
     assert.deepEqual(unverifiedQuotes(fp4, [rawDir]), [], 'FP-4 unverifiedQuotes');
     assert.deepEqual(unverifiedQuoteLinks(fp4, [rawDir]), [], 'FP-4 unverifiedQuoteLinks');
 
@@ -1735,6 +1739,36 @@ test('fixed-format review4: FP-1..FP-7, FN-1..FN-6, HN multi-para HTML, new extr
       '## 二、已核实事实', '略',
     ].join('\n');
     assert.equal(unverifiedQuoteLinks(atxWithBoldSub, [rawDir])[0]?.kind, 'mismatch', 'bold label inside ## section does not end ## section');
+
+    // --- FP-5: 出处行含作者主页链接 + 原帖链接（多链接）：任一链接对上即配对通过；全部对不上仍报错配；每个链接仍各自走全文链接核对 ---
+    const fp5 = [
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— [Zed Industries](https://www.youtube.com/@ZedIndustries) · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+      '## 已核实事实', '略', '## 个人看法', '略',
+    ].join('\n');
+    assert.deepEqual(unverifiedQuoteLinks(fp5, [rawDir]), [], 'FP-5 multi-link attribution passes pairing when any link matches');
+    assert.deepEqual(unverifiedLinks(fp5, [rawDir]), ['https://youtube.com/@ZedIndustries'], 'FP-5 author profile link still checked independently by unverifiedLinks');
+    const fp5Wrong = fp5.replace('4fj9CynHK64', 'D4w2RdU7kxc');
+    const fp5WrongIssues = unverifiedQuoteLinks(fp5Wrong, [rawDir]);
+    assert.equal(fp5WrongIssues.length, 1, 'FP-5 mismatches when none of the links match');
+    assert.equal(fp5WrongIssues[0].kind, 'mismatch');
+    assert.equal(fp5WrongIssues[0].expected, 'https://www.youtube.com/watch?v=4fj9CynHK64');
+    // 当作者主页链接也存在于产物中且配对正确时，两项核对均完全通过
+    const fp5Dir = path.join(dir, 'fp5-with-profile');
+    mkdirSync(fp5Dir, { recursive: true });
+    writeFileSync(path.join(fp5Dir, 'engine.json'), JSON.stringify({
+      items_by_source: {
+        youtube: [{
+          item_id: '4fj9CynHK64',
+          channel_url: 'https://www.youtube.com/@ZedIndustries',
+          url: 'https://www.youtube.com/watch?v=4fj9CynHK64',
+          body: 'we actually had an agent just kind of one shot a decently good web GPU back end',
+        }],
+      },
+    }));
+    assert.deepEqual(unverifiedQuoteLinks(fp5, [fp5Dir]), [], 'FP-5 passes pairing with channel_url present');
+    assert.deepEqual(unverifiedLinks(fp5, [fp5Dir]), [], 'FP-5 passes full link check when channel_url is in products');
 
     // --- FN-3: HN 多段 HTML 评论（<p>/<i>/<a>/HTML实体）多段 > 配错仍被检出，配对通过 ---
     const hnMultiWrong = [
@@ -2009,6 +2043,243 @@ test('fixed-format review4: FP-1..FP-7, FN-1..FN-6, HN multi-para HTML, new extr
     assert.equal(extIssues[4].expected, 'https://www.youtube.com/watch?v=frhijIVeiXM');
     assert.equal(extIssues[5].expected, 'https://news.ycombinator.com/item?id=50413769');
     assert.equal(extIssues[6].expected, 'https://www.reddit.com/r/rust/comments/1y9999a/comment/crlf001/');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fixed-format review5 & verify228d: unified matchResearchHeading, multi-link FP-5, bold attr/translation, unmatched 」—, Reddit slug/t1_ URLs, and deep/hidden readQuoteSources', () => {
+  const {
+    matchResearchHeading,
+    missingResearchHeadings,
+    sourceQuotes,
+    parseFormattedQuotes,
+    readQuoteSources,
+    unverifiedQuotes,
+    unverifiedLinks,
+    unverifiedQuoteLinks,
+  } = researchMod;
+  assert.equal(typeof matchResearchHeading, 'function', 'matchResearchHeading must be exported');
+
+  // --- 1. matchResearchHeading 剥装饰后整行全等规则（三处共用同一口径） ---
+  assert.equal(matchResearchHeading('## **来源原话**'), 'quotes', 'R5-HEAD-1a');
+  assert.equal(matchResearchHeading('1. **来源原话**'), 'quotes', 'R5-HEAD-1b');
+  assert.equal(matchResearchHeading('**来源原话**（摘自报告）'), 'quotes', 'R5-HEAD-7');
+  assert.equal(matchResearchHeading('（一）来源原话：'), 'quotes');
+  assert.equal(matchResearchHeading('1. **已核实事实**'), 'facts', 'R5-HEAD-2');
+  assert.equal(matchResearchHeading('## Source quotes (verbatim)'), 'quotes');
+  assert.equal(matchResearchHeading('### Quotes from sources:'), 'quotes');
+  assert.equal(matchResearchHeading('[Verified facts]'), 'facts');
+  assert.equal(matchResearchHeading('【个人看法】（推断）：'), 'opinion');
+  assert.ok(!matchResearchHeading('**YouTube**'), 'R5-HEAD-3a bold subheading is not a section heading');
+  assert.ok(!matchResearchHeading('**以下为 Zed 视频原话：**'), 'R5-HEAD-3b bold lead-in is not a section heading');
+  assert.ok(!matchResearchHeading('### Opinion on Zed'), 'R5-HEAD-5 non-exact ATX heading is not opinion');
+  assert.ok(!matchResearchHeading('> Opinion is split on whether Zed is ready.'), 'R5-HEAD-8 blockquote is never a heading');
+  assert.ok(!matchResearchHeading('> 【已核实事实】'), 'blockquote with bracketed heading is never a heading');
+  assert.ok(!matchResearchHeading('1. > 来源原话'), 'list-prefixed blockquote is never a heading');
+  assert.ok(!matchResearchHeading('个人看法：本节是推断'), 'heading followed by body prose is not a heading');
+  assert.ok(!matchResearchHeading('[来源原话](https://example.com)'), 'markdown link is not a heading');
+
+  // R5-HEAD-8：> Opinion... 不得通过 missingResearchHeadings
+  const head8 = [
+    '## 来源原话',
+    '> Opinion is split on whether Zed is ready for daily use.',
+    '— @u · https://x.com/u/status/1',
+    '## 已核实事实',
+    '略',
+  ].join('\n');
+  assert.deepEqual(missingResearchHeadings(head8), ['个人看法'], 'R5-HEAD-8 blockquote Opinion must not satisfy missingResearchHeadings');
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-r5-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const rawDir = path.join(dir, 'raw');
+    const repDir = path.join(dir, 'rep');
+    mkdirSync(rawDir, { recursive: true });
+    mkdirSync(repDir, { recursive: true });
+
+    writeFileSync(path.join(rawDir, 'engine.json'), JSON.stringify({
+      items_by_source: {
+        youtube: [
+          {
+            item_id: '4fj9CynHK64',
+            url: 'https://www.youtube.com/watch?v=4fj9CynHK64',
+            body: 'we actually had an agent just kind of one shot a decently good web GPU back end',
+          },
+          {
+            item_id: 'D4w2RdU7kxc',
+            url: 'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+            body: 'Another unrelated Zed video about fast editing.',
+          },
+          {
+            item_id: '-k9B7KA50aU',
+            url: 'https://www.youtube.com/watch?v=-k9B7KA50aU',
+            body: 'This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+          },
+        ],
+        x: [
+          {
+            item_id: '2126907519528567024',
+            url: 'https://x.com/akai_inu/status/2126907519528567024',
+            body: 'First part」— and the rest of this tweet is very important to verify',
+          },
+          {
+            item_id: '2126999999999999999',
+            url: 'https://x.com/other/status/2126999999999999999',
+            body: 'Some completely different X post for mismatch testing.',
+          },
+        ],
+      },
+    }));
+    writeFileSync(path.join(rawDir, 'merged-1y9b15n.json'), JSON.stringify({
+      platform: 'Reddit',
+      root_id: 't3_1y9b15n',
+      records: [
+        {
+          platform: 'Reddit',
+          id: '19tg1pe3njjpf',
+          fullname: 't1_19tg1pe3njjpf',
+          parent_id: 't3_1y9b15n',
+          url: 'https://www.reddit.com/r/htmx/comments/1y9b15n/comment/19tg1pe3njjpf/',
+          text: 'HTMX 4 makes menus and dialogs much simpler without pulling in a framework.',
+        },
+      ],
+    }));
+
+    // R5-HEAD-1a / 1b / 7：## **来源原话**、1. **来源原话**、**来源原话**（摘自报告）均正确定位小节并检出错配
+    for (const [label, heading] of [
+      ['R5-HEAD-1a', '## **来源原话**'],
+      ['R5-HEAD-1b', '1. **来源原话**'],
+      ['R5-HEAD-7', '**来源原话**（摘自报告）'],
+    ]) {
+      const ans = [
+        heading,
+        '> we actually had an agent just kind of one shot a decently good web GPU back end',
+        '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+        '## 已核实事实', '略', '## 个人看法', '略',
+      ].join('\n');
+      assert.deepEqual(missingResearchHeadings(ans), [], `${label} missingResearchHeadings`);
+      assert.equal(unverifiedQuoteLinks(ans, [rawDir])[0]?.kind, 'mismatch', `${label} catches mismatch`);
+    }
+
+    // R5-HEAD-2：1. **已核实事实** 正确结束来源原话小节，其后正文里的「…」不误判
+    const head2 = [
+      '## 来源原话',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '',
+      '1. **已核实事实**',
+      '本轮综合了「官方文档和核心开发者公开说明」中的时间线与数据。',
+      '2. **个人看法**', '略',
+    ].join('\n');
+    assert.equal(parseFormattedQuotes(head2).length, 1, 'R5-HEAD-2 ends quotes at 1. **已核实事实**');
+    assert.deepEqual(unverifiedQuotes(head2, [rawDir]), [], 'R5-HEAD-2 unverifiedQuotes');
+    assert.deepEqual(unverifiedQuoteLinks(head2, [rawDir]), [], 'R5-HEAD-2 unverifiedQuoteLinks');
+
+    // R5-HEAD-3a / 3b / 5：小节内的 **YouTube**、**以下为 Zed 视频原话：**、### Opinion on Zed 均不提前结束小节
+    for (const [label, startHeading, subHeading, endHeading] of [
+      ['R5-HEAD-3a', '**来源原话**', '**YouTube**', '**已核实事实**'],
+      ['R5-HEAD-3b', '一、来源原话', '**以下为 Zed 视频原话：**', '二、已核实事实'],
+      ['R5-HEAD-5', '## 来源原话', '### Opinion on Zed', '## 已核实事实'],
+    ]) {
+      const ans = [
+        startHeading,
+        subHeading,
+        '> we actually had an agent just kind of one shot a decently good web GPU back end',
+        '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+        endHeading, '略', '## 个人看法', '略',
+      ].join('\n');
+      assert.equal(unverifiedQuoteLinks(ans, [rawDir])[0]?.kind, 'mismatch', `${label} does not end quotes section early`);
+    }
+
+    // R5-HEAD-4：目录项带短「综述报告」且正文另有 ## 一、来源原话 -> 多段 quotes 小节全部检查，正文错配被检出
+    const head4 = [
+      '目录：',
+      '1. 来源原话',
+      '说明：摘自「综述报告」',
+      '2. 已核实事实',
+      '3. 个人看法',
+      '',
+      '## 一、来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 二、已核实事实', '略',
+    ].join('\n');
+    assert.equal(unverifiedQuoteLinks(head4, [rawDir])[0]?.kind, 'mismatch', 'R5-HEAD-4 checks every quotes section including body');
+
+    // R5-INLINE-4：剥掉加粗/斜体后识别译文行（（**译**：……））和出处行（**来源**：、**Source:**）
+    const boldTransAndAttr = [
+      '## 来源原话',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '**来源**：BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '（**译**：他评价这个「面向 HTMX 4 的文件下载扩展功能」在实践中非常顺手。）',
+      '',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '**Source:** Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+      '（*译文*：他们用「代理一次性写出 WebGPU 后端」的方式完成了原型。）',
+      '## 已核实事实', '略', '## 个人看法', '略',
+    ].join('\n');
+    assert.equal(parseFormattedQuotes(boldTransAndAttr).length, 2, 'R5-INLINE-4 parses both bold-attr blockquotes and skips bold/italic translations');
+    assert.deepEqual(unverifiedQuotes(boldTransAndAttr, [rawDir]), [], 'R5-INLINE-4 unverifiedQuotes');
+    assert.deepEqual(unverifiedQuoteLinks(boldTransAndAttr, [rawDir]), [], 'R5-INLINE-4 unverifiedQuoteLinks');
+
+    // 多链接报告 + 答复配对（报告同时含作者链接和视频链接时，同作者链接+错视频链接仍报错配）
+    const repMulti = path.join(repDir, 'rep-multi.md');
+    writeFileSync(repMulti, [
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— [Zed Industries](https://www.youtube.com/@ZedIndustries) · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+    ].join('\n'));
+    const ansMultiGood = [
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— [Zed Industries](https://www.youtube.com/@ZedIndustries) · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+      '## 已核实事实', '略',
+    ].join('\n');
+    const ansMultiBadVid = ansMultiGood.replace('4fj9CynHK64', 'D4w2RdU7kxc');
+    assert.deepEqual(unverifiedQuoteLinks(ansMultiGood, [rawDir], () => {}, { reports: [repMulti] }), [], 'multi-link report+answer match passes');
+    assert.equal(unverifiedQuoteLinks(ansMultiBadVid, [rawDir], () => {}, { reports: [repMulti] })[0]?.kind, 'mismatch', 'same author profile URL + wrong video URL still mismatches');
+
+    // R5-INLINE-2：单行写法原话内部出现不成对的 」 紧跟 —，以最后一个「」+出处分隔符」为准
+    const inline2Wrong = [
+      '## 来源原话',
+      '「First part」— and the rest of this tweet is very important to verify」— @akai_inu · 2026-12-01 · https://x.com/other/status/2126999999999999999',
+      '## 已核实事实', '略',
+    ].join('\n');
+    assert.equal(parseFormattedQuotes(inline2Wrong).length, 1, 'R5-INLINE-2 parses full quote');
+    assert.deepEqual(unverifiedQuotes(inline2Wrong, [rawDir]), [], 'R5-INLINE-2 verbatim quote verified');
+    const inline2Issues = unverifiedQuoteLinks(inline2Wrong, [rawDir]);
+    assert.equal(inline2Issues.length, 1, 'R5-INLINE-2 catches mismatch');
+    assert.equal(inline2Issues[0].kind, 'mismatch');
+    assert.equal(inline2Issues[0].expected, 'https://x.com/akai_inu/status/2126907519528567024');
+    const inline2Right = inline2Wrong.replace('other/status/2126999999999999999', 'akai_inu/status/2126907519528567024');
+    assert.deepEqual(unverifiedQuoteLinks(inline2Right, [rawDir]), [], 'R5-INLINE-2 right link passes');
+
+    // R5-RED-2c / R5-RED-2d：Reddit 非标准 URL（带 slug 的 /comment/<cid>/ 与带 t1_ 前缀的 /comment/t1_<cid>/）
+    const redditQ = (url) => [
+      '## 来源原话',
+      '> HTMX 4 makes menus and dialogs much simpler without pulling in a framework.',
+      `— u/test · 2026-12-01 · ${url}`,
+      '## 已核实事实', '略',
+    ].join('\n');
+    assert.deepEqual(unverifiedQuoteLinks(redditQ('https://www.reddit.com/r/htmx/comments/1y9b15n/menus_dialogs/comment/19tg1pe3njjpf/'), [rawDir]), [], 'R5-RED-2c slug before /comment/<cid>/ passes');
+    assert.deepEqual(unverifiedQuoteLinks(redditQ('https://www.reddit.com/r/htmx/comments/1y9b15n/comment/t1_19tg1pe3njjpf/'), [rawDir]), [], 'R5-RED-2d real t1_<cid> passes');
+    const redFakeT1 = redditQ('https://www.reddit.com/r/htmx/comments/1y9b15n/comment/t1_FAKE999999/');
+    assert.equal(unverifiedLinks(redFakeT1, [rawDir]).length, 1, 'R5-RED-2d fabricated t1_<cid> caught by unverifiedLinks');
+    assert.equal(unverifiedQuoteLinks(redFakeT1, [rawDir])[0]?.kind, 'mismatch', 'R5-RED-2d fabricated t1_<cid> caught by unverifiedQuoteLinks');
+
+    // R5-IDX-3：readQuoteSources 显式 files 位于 dirs 下深度 > 4 或 .work 隐藏目录时不得被前缀过滤丢弃
+    const deepDir = path.join(rawDir, 'a', 'b', 'c', 'd', 'e');
+    const hiddenDir = path.join(rawDir, '.work');
+    mkdirSync(deepDir, { recursive: true });
+    mkdirSync(hiddenDir, { recursive: true });
+    const deepFile = path.join(deepDir, 'deep.md');
+    const hiddenFile = path.join(hiddenDir, 'hidden.md');
+    writeFileSync(deepFile, 'Deeply nested quote at depth five that must still be read via explicit files.');
+    writeFileSync(hiddenFile, 'Hidden work directory quote that must still be read via explicit files.');
+    const srcDeep = readQuoteSources([rawDir], { files: [deepFile, hiddenFile] });
+    assert.ok(srcDeep.files.some(f => f.file.toLowerCase() === deepFile.toLowerCase()), 'R5-IDX-3 depth-5 explicit file read');
+    assert.ok(srcDeep.files.some(f => f.file.toLowerCase() === hiddenFile.toLowerCase()), 'R5-IDX-3 hidden .work explicit file read');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -42,7 +42,7 @@ const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, wo
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
-  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, sourceQuotes, parseFormattedQuotes, answerLinks, readQuoteSources,
+  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, sourceQuotes, parseFormattedQuotes, answerLinks, readQuoteSources, isWalkedByDirs,
   unverifiedQuotes, unverifiedLinks, unverifiedQuoteLinks, researchSummaryTask, summaryReports, singleScopeDir, createdSince, acceptedReports,
   RESEARCH_TASK_RULES, QUOTE_FORMAT_TEMPLATE } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
@@ -5755,55 +5755,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 原话、固定格式与出处配对、全文完整链接核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。
     // 只读第一次派调研单之后改过的文件；后续单有 runner 回报的写入文件时用那份列表，没有时用它的目录。三项核对共用同一次读盘和缓存。
     if ((headings.length || states.length || report) && !idle) return;
-    const dirs = [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file)),
-      ...jobs.filter(job => !job.written).flatMap(job => job.dirs ?? [])];
-    const dirPrefixes = dirs
-      .filter(d => typeof d === 'string' && /^[A-Za-z]:[\\/]/.test(d))
-      .map(d => `${path.win32.normalize(d).replace(/[\\/]+$/, '').toLowerCase()}\\`);
-    const inDirs = (file) => typeof file === 'string' && /^[A-Za-z]:[\\/]/.test(file) &&
-      dirPrefixes.some(p => `${path.win32.normalize(file).toLowerCase()}\\`.startsWith(p));
-    // 已验收综述单的正式报告：每份报告只取一个代表文件（不把逐字节相同的副本重复塞进 readOpts.files，避免重复读盘和双计 16 MB 预算）；
-    // 若报告原件不在 dirs 内但有逐字节相同副本已在 dirs 内，优先复用目录内那份；readOpts.files 只补不在已读目录里的文件。
-    const since = entry.since ?? 0;
-    const statRecent = (f) => {
-      if (typeof f !== 'string' || !/^[A-Za-z]:[\\/]/.test(f)) return;
-      try { const s = statSync(f); return s.isFile() && Math.max(s.mtimeMs, s.birthtimeMs) >= since ? s : undefined; } catch { return; }
-    };
-    const acceptedReportFiles = [];
-    const seenReport = new Set();
-    for (const job of jobs) {
-      if (!job.accepted) continue;
-      const primaries = [...new Set(job.reports ?? [])];
-      const inDirCopies = [...new Set(job.copies ?? [])].filter(inDirs);
-      for (const p of primaries) {
-        const ps = statRecent(p);
-        if (!ps) continue;
-        const pKey = path.win32.normalize(p).toLowerCase();
-        if (seenReport.has(pKey)) continue;
-        let chosen = p;
-        if (!inDirs(p) && inDirCopies.length) {
-          const hitCopy = inDirCopies.find(c => {
-            const cs = statRecent(c);
-            if (!cs || cs.size !== ps.size) return false;
-            try { return readFileSync(p).equals(readFileSync(c)); } catch { return false; }
-          });
-          if (hitCopy) chosen = hitCopy;
-        }
-        seenReport.add(pKey);
-        seenReport.add(path.win32.normalize(chosen).toLowerCase());
-        acceptedReportFiles.push(chosen);
-      }
-    }
-    const extraFiles = [];
-    const seenExtra = new Set();
-    for (const f of [...jobs.flatMap(job => job.written ?? []), ...acceptedReportFiles]) {
-      if (typeof f !== 'string' || !/^[A-Za-z]:[\\/]/.test(f) || inDirs(f)) continue;
-      const k = path.win32.normalize(f).toLowerCase();
-      if (seenExtra.has(k)) continue;
-      seenExtra.add(k);
-      extraFiles.push(f);
-    }
-    const readOpts = { since, files: extraFiles };
     const logCheck = (line) => ctx.logger?.info?.(`[codex-conductor] ${line}`);
     const warnCheck = (line) => ctx.logger?.warn?.(`[codex-conductor] ${line}`);
     let hasFormattedQuotes = false;
@@ -5814,7 +5765,68 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       pairingFailed = true;
       warnCheck(`原话与链接配对核对异常，已跳过：${error?.message ?? error}`);
     }
-    const sources = (sourceQuotes(text).length || hasFormattedQuotes || answerLinks(text).length) ? readQuoteSources(dirs, readOpts) : undefined;
+    const needsSources = Boolean(sourceQuotes(text).length || hasFormattedQuotes || answerLinks(text).length);
+    const dirs = [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file)),
+      ...jobs.filter(job => !job.written).flatMap(job => job.dirs ?? [])];
+    const since = entry.since ?? 0;
+    const acceptedReportFiles = [];
+    const extraFiles = [];
+    if (needsSources) {
+      // 已验收综述单的正式报告：把每份报告的原件和它所有逐字节相同的副本放进同一个等价集合，只选一个代表文件
+      // （优先选确认会被 dirs 遍历读到的那份），集合里其余文件一律排除（含遍历 job.written 时），避免重复读盘和双计 16 MB 预算；
+      // 超过单文件上限（4 MB）不做同步字节比对，直接按不同文件处理；只有确认 readQuoteSources 的目录遍历一定能读到的文件才从 extraFiles 排除。
+      const maxCompareBytes = RESEARCH_TASK_RULES.quoteFileBytes;
+      const normKey = (f) => path.win32.normalize(f).toLowerCase();
+      const statRecent = (f) => {
+        if (typeof f !== 'string' || !/^[A-Za-z]:[\\/]/.test(f)) return;
+        try { const s = statSync(f); return s.isFile() && Math.max(s.mtimeMs, s.birthtimeMs) >= since ? s : undefined; } catch { return; }
+      };
+      const excludedReportFiles = new Set();
+      const seenReport = new Set();
+      for (const job of jobs) {
+        if (!job.accepted) continue;
+        const primaries = [...new Set(job.reports ?? [])];
+        const copies = [...new Set(job.copies ?? [])];
+        for (const p of primaries) {
+          const ps = statRecent(p);
+          if (!ps) continue;
+          const pKey = normKey(p);
+          if (seenReport.has(pKey)) continue;
+          const equiv = [p];
+          if (ps.size <= maxCompareBytes && copies.length) {
+            let pBuf;
+            for (const c of copies) {
+              const cKey = normKey(c);
+              if (cKey === pKey || seenReport.has(cKey)) continue;
+              const cs = statRecent(c);
+              if (!cs || cs.size !== ps.size) continue;
+              try {
+                if (pBuf === undefined) pBuf = readFileSync(p);
+                if (pBuf.equals(readFileSync(c))) equiv.push(c);
+              } catch {}
+            }
+          }
+          const chosen = equiv.find(f => isWalkedByDirs(f, dirs)) ?? p;
+          const chosenKey = normKey(chosen);
+          for (const f of equiv) {
+            const k = normKey(f);
+            seenReport.add(k);
+            if (k !== chosenKey) excludedReportFiles.add(k);
+          }
+          acceptedReportFiles.push(chosen);
+        }
+      }
+      const seenExtra = new Set();
+      for (const f of [...jobs.flatMap(job => job.written ?? []), ...acceptedReportFiles]) {
+        if (typeof f !== 'string' || !/^[A-Za-z]:[\\/]/.test(f)) continue;
+        const k = normKey(f);
+        if (excludedReportFiles.has(k) || seenExtra.has(k) || isWalkedByDirs(f, dirs)) continue;
+        seenExtra.add(k);
+        extraFiles.push(f);
+      }
+    }
+    const readOpts = { since, files: extraFiles };
+    const sources = needsSources ? readQuoteSources(dirs, readOpts) : undefined;
     for (const { file, why } of sources?.skipped ?? []) logCheck(`产物核对没读 ${file}：${why}`);
     const quotes = sources ? unverifiedQuotes(text, dirs, logCheck, { ...readOpts, sources }) : [];
     let quoteLinks = [];
