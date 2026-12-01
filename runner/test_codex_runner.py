@@ -4045,6 +4045,277 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(launches, [None, "agy-conversation-1"])
         self.assertEqual(confirmations, [(1, "gemini_running"), (1, "cleanup_wait"), (2, "gemini_running")])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "simulates a Windows job with a Linux fake agy")
+    def test_gemini_never_started_releases_locks_and_retries_as_transient(self):
+        import agy_runner
+        import codex_runner
+
+        fake_argv, fake_env, _ = self.fake_gemini()
+        fail_launcher = Path(self.tmp.name) / "vsock-fail-launcher.py"
+        fail_launcher.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "sys.stdin.read()\n"
+            "msg = '<3>WSL (2489668 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110'\n"
+            "print(msg, file=sys.stderr, flush=True)\n"
+            "print(json.dumps({'event': 'error', 'error': msg}), flush=True)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fail_launcher.chmod(0o700)
+
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        base_argv = ["--cwd", str(self.cwd), *fake_argv, "--agy-command", r"C:\test\agy.exe",
+                     "--sandbox", "danger-full-access", "--backoff", "0", "--retries", "1", "--no-diff"]
+
+        def parse_writer_args(extra=()):
+            parsed = parser.parse_args([*base_argv, *extra])
+            parsed.max_engine_running = 1
+            return parsed
+
+        runner_home = Path(self.env["CODEX_RUNNER_HOME"])
+        build = agy_runner.build_command
+
+        # Case A: Attempt 1 fails before agy starts (no agy events, launch state pending); attempt 2 succeeds.
+        run_dir_a = runner_home / "runs" / "never-started-retry"
+        attempts_a = []
+        confirm_calls_a = []
+
+        def build_a(task, directory, conversation_id, scratch):
+            attempts_a.append(len(attempts_a) + 1)
+            if len(attempts_a) == 1:
+                job_id = "a" * 32
+                (Path(directory) / agy_runner.JOB_RECORD).write_text(job_id, encoding="ascii")
+                (Path(directory) / agy_runner.GO_RECORD).write_text("", encoding="ascii")
+                return [sys.executable, str(fail_launcher)], {**os.environ, **fake_env}
+            cmd, env = build(argparse.Namespace(**{**vars(task), "agy_command": fake_argv[3]}), directory,
+                             conversation_id, scratch)
+            return cmd, {**env, **fake_env, "FAKE_AGY_MODE": "finish"}
+
+        def confirm_a(directory):
+            confirm_calls_a.append((len(attempts_a), codex_runner.runner_activity(directory / "events.jsonl")["phase"]))
+            if len(attempts_a) == 1:
+                # Fail first call to expose infinite cleanup_wait on old code, then release on 2nd call to avoid hanging test.
+                return sum(1 for a, _ in confirm_calls_a if a == 1) >= 2
+            return True
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=build_a), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", side_effect=confirm_a):
+            result_a = codex_runner.execute(parse_writer_args(), "retry after vsock", run_dir_a)
+            # Both write lock and Gemini slot must be free now.
+            with codex_runner.acquire_write_lock(str(self.cwd)) as wlock:
+                self.assertIsNotNone(wlock)
+            slot = codex_runner.wait_for_engine_slot(run_dir_a, 1, time.monotonic())
+            self.assertIsNotNone(slot)
+            slot.close()
+        self.assertEqual(result_a["status"], "completed")
+        self.assertEqual(result_a["attempts"], 2)
+        self.assertEqual([a for a, _ in confirm_calls_a if a == 1], [])
+        self.assertNotIn("cleanup_wait", (run_dir_a / "events.jsonl").read_text("utf-8"))
+
+        # Case B: All attempts fail before agy starts (no agy.windows-job record at all) -> transient, retries exhausted, released immediately.
+        run_dir_b = runner_home / "runs" / "never-started-exhausted"
+        confirm_calls_b = []
+
+        def build_b(task, directory, conversation_id, scratch):
+            return [sys.executable, str(fail_launcher)], {**os.environ, **fake_env}
+
+        def confirm_b(directory):
+            confirm_calls_b.append(codex_runner.runner_activity(directory / "events.jsonl")["phase"])
+            return len(confirm_calls_b) % 2 == 0
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=build_b), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", side_effect=confirm_b):
+            result_b = codex_runner.execute(parse_writer_args(), "exhaust vsock", run_dir_b)
+            with codex_runner.acquire_write_lock(str(self.cwd)) as wlock:
+                self.assertIsNotNone(wlock)
+            slot = codex_runner.wait_for_engine_slot(run_dir_b, 1, time.monotonic())
+            self.assertIsNotNone(slot)
+            slot.close()
+        self.assertEqual((result_b["status"], result_b["error_kind"], result_b["retryable"], result_b["attempts"]),
+                         ("failed", "transient", True, 2))
+        self.assertIs(result_b.get("infra_failure"), True)
+        self.assertEqual(confirm_calls_b, [])
+        self.assertNotIn("cleanup_wait", (run_dir_b / "events.jsonl").read_text("utf-8"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "simulates a Windows job with a Linux fake agy")
+    def test_gemini_cleanup_wait_timeout_releases_slot_but_holds_write_lock(self):
+        import agy_runner
+        import codex_runner
+
+        fake_argv, fake_env, _ = self.fake_gemini()
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        runner_home = Path(self.env["CODEX_RUNNER_HOME"])
+        build = agy_runner.build_command
+
+        # Writer job: agy emitted init (may have started). Past CLEANUP_WAIT_TIMEOUT, release Gemini slot but keep write lock!
+        writer_args = parser.parse_args(["--cwd", str(self.cwd), *fake_argv, "--agy-command", r"C:\test\agy.exe",
+                                         "--sandbox", "danger-full-access",
+                                         "--idle-timeout", "0.5", "--backoff", "0", "--retries", "0", "--no-diff"])
+        writer_args.max_engine_running = 1
+        run_dir = runner_home / "runs" / "cleanup-cap-writer"
+        probe_dir = runner_home / "runs" / "slot-probe"
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        first_poll_at = [None]
+        before_cap_both_held = [False]
+        after_cap_slot_free_write_held = [False]
+        after_cap_phase = [None]
+
+        def fake_build(task, directory, conversation_id, scratch):
+            cmd, env = build(argparse.Namespace(**{**vars(task), "agy_command": fake_argv[3]}), directory,
+                             conversation_id, scratch)
+            return cmd, {**env, **fake_env, "FAKE_AGY_MODE": "hang"}
+
+        def confirm(directory):
+            now = time.monotonic()
+            if first_poll_at[0] is None:
+                first_poll_at[0] = now
+                write_free = codex_runner.acquire_write_lock(str(self.cwd))
+                slot_free = codex_runner.wait_for_engine_slot(probe_dir, 1, now)
+                if write_free is None and slot_free is None:
+                    before_cap_both_held[0] = True
+                if write_free is not None:
+                    write_free.close()
+                if slot_free is not None:
+                    slot_free.close()
+                return False
+            elapsed = now - first_poll_at[0]
+            if elapsed >= 0.35:
+                write_free = codex_runner.acquire_write_lock(str(self.cwd))
+                slot_free = codex_runner.wait_for_engine_slot(probe_dir, 1, now)
+                try:
+                    if write_free is None and slot_free is not None:
+                        after_cap_slot_free_write_held[0] = True
+                        after_cap_phase[0] = json.loads((directory / "phase.json").read_text("utf-8"))
+                        return True
+                finally:
+                    if write_free is not None:
+                        write_free.close()
+                    if slot_free is not None:
+                        slot_free.close()
+            if elapsed >= 2.5:
+                return True  # safety valve so old code fails assertions instead of hanging forever
+            return False
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "CLEANUP_WAIT_TIMEOUT", 0.3, create=True), \
+                mock.patch.object(codex_runner, "CLEANUP_WAIT_POLL_SECONDS", 0.05, create=True), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=fake_build), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", side_effect=confirm):
+            result = codex_runner.execute(writer_args, "cleanup cap writer", run_dir)
+            # After confirm returned True, write lock must now be released.
+            with codex_runner.acquire_write_lock(str(self.cwd)) as wlock:
+                self.assertIsNotNone(wlock)
+        self.assertTrue(before_cap_both_held[0], "Expected both write lock and Gemini slot to be held before cap")
+        self.assertTrue(after_cap_slot_free_write_held[0], "Expected Gemini slot released while write lock stays held after cap")
+        self.assertTrue(hasattr(codex_runner, "CLEANUP_WAIT_TIMEOUT"))
+        self.assertGreaterEqual(codex_runner.CLEANUP_WAIT_TIMEOUT, 60)
+        self.assertEqual(after_cap_phase[0]["phase"], "cleanup_wait")
+        self.assertEqual(after_cap_phase[0]["reason"], "process_cleanup_slot_released")
+        self.assertIn("write locks held", after_cap_phase[0].get("error", ""))
+        self.assertEqual((result["status"], result["error_kind"], result["retryable"]),
+                         ("failed", "process_cleanup_failed", False))
+        self.assertIn("Gemini concurrency slot released", result.get("error", ""))
+
+        # Read-only job (no write locks): exits immediately past CLEANUP_WAIT_TIMEOUT and releases Gemini slot.
+        ro_args = parser.parse_args(["--cwd", str(self.cwd), *fake_argv, "--agy-command", r"C:\test\agy.exe",
+                                     "--sandbox", "read-only",
+                                     "--idle-timeout", "0.5", "--backoff", "0", "--retries", "0", "--no-diff"])
+        ro_args.max_engine_running = 1
+        ro_dir = runner_home / "runs" / "cleanup-cap-readonly"
+        ro_first = [None]
+
+        def confirm_never(directory):
+            if ro_first[0] is None:
+                ro_first[0] = time.monotonic()
+            return time.monotonic() - ro_first[0] >= 2.5
+
+        with mock.patch.object(codex_runner, "HOME", runner_home), \
+                mock.patch.object(codex_runner, "CLEANUP_WAIT_TIMEOUT", 0.3, create=True), \
+                mock.patch.object(codex_runner, "CLEANUP_WAIT_POLL_SECONDS", 0.05, create=True), \
+                mock.patch.object(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 0, create=True), \
+                mock.patch.object(agy_runner, "build_command", side_effect=fake_build), \
+                mock.patch.object(agy_runner, "evidence_path", return_value=None), \
+                mock.patch.object(agy_runner, "cancel", side_effect=confirm_never):
+            started_ro = time.monotonic()
+            ro_result = codex_runner.execute(ro_args, "cleanup cap ro", ro_dir)
+            elapsed_ro = time.monotonic() - started_ro
+            slot = codex_runner.wait_for_engine_slot(probe_dir, 1, time.monotonic())
+            self.assertIsNotNone(slot)
+            slot.close()
+        self.assertLess(elapsed_ro, 2.0, "Read-only job should exit promptly after CLEANUP_WAIT_TIMEOUT")
+        self.assertEqual((ro_result["status"], ro_result["error_kind"], ro_result["retryable"]),
+                         ("failed", "process_cleanup_failed", False))
+
+    def test_gemini_launches_are_staggered_across_processes(self):
+        import codex_runner
+
+        gap = getattr(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS", 1.5)
+        if sys.platform.startswith("linux"):
+            # End-to-end check with two concurrent start jobs: staggered and no new planner-confusing phase.
+            e2e_home = Path(self.env["CODEX_RUNNER_HOME"])
+            stamps = Path(self.tmp.name) / "launch-stamps.txt"
+            fake = Path(self.tmp.name) / "stagger-fake-agy"
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys, time\n"
+                "with open(os.environ['STAGGER_STAMPS'], 'a', encoding='ascii') as f:\n"
+                "    f.write(f'{time.time():.6f}\\n')\n"
+                "sys.stdin.readline()\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': 'agy-stagger'}), flush=True)\n"
+                "print(json.dumps({'event': 'result', 'conversation_id': 'agy-stagger', "
+                "'result': {'status': 'SUCCESS', 'structured_output': json.loads(os.environ['FAKE_AGY_REPORT'])}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            schema = RUNNER.parents[1] / "report.v2.schema.json"
+            job_env = {"STAGGER_STAMPS": str(stamps), "FAKE_AGY_REPORT": json.dumps(self.sample_report())}
+            argv = ("--engine", "gemini", "--agy-command", str(fake), "--schema", str(schema),
+                    "--max-engine-running", "2", "--no-diff")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(self.invoke, *argv, command="start", env=job_env) for _ in range(2)]
+                job_ids = [f.result()["job_id"] for f in futs]
+            for jid in job_ids:
+                res = self.control("status", jid, "--wait", "15")
+                self.assertEqual(res["status"], "completed")
+                phases = {json.loads(line)["phase"]
+                          for line in (e2e_home / "jobs" / jid / "events.jsonl").read_text("utf-8").splitlines()
+                          if json.loads(line).get("type") == "runner.phase"}
+                self.assertTrue(phases <= {"gemini_running", "finalizing", "engine_wait"}, phases)
+            recorded = sorted(float(line) for line in stamps.read_text("ascii").splitlines() if line.strip())
+            self.assertEqual(len(recorded), 2)
+            # Allow tiny OS spawn jitter for child Python startup after stagger returns.
+            self.assertGreaterEqual(recorded[1] - recorded[0], gap - 0.15)
+
+        self.assertTrue(hasattr(codex_runner, "AGY_LAUNCH_STAGGER_SECONDS"))
+        self.assertGreaterEqual(codex_runner.AGY_LAUNCH_STAGGER_SECONDS, 1.0)
+
+        # Cross-process verification via 3 concurrent Python child processes sharing a fresh CODEX_RUNNER_HOME.
+        cross_home = Path(self.tmp.name) / "stagger-cross-home"
+        cross_home.mkdir()
+        script = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import codex_runner; "
+            "print(repr(codex_runner.stagger_agy_launch()))"
+        )
+        env = {**os.environ, "CODEX_RUNNER_HOME": str(cross_home)}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(subprocess.run, [sys.executable, "-c", script, str(RUNNER.parent)],
+                                env=env, capture_output=True, text=True, timeout=20, check=True)
+                    for _ in range(3)]
+            times = sorted(float(f.result().stdout.strip()) for f in futs)
+        self.assertGreaterEqual(times[1] - times[0], gap)
+        self.assertGreaterEqual(times[2] - times[1], gap)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_writer_shares_codex_directory_lock(self):
         argv, env, call = self.fake_gemini()

@@ -70,6 +70,16 @@ WORKER_START_GRACE_SECONDS = 5
 LOST_AFTER = 300
 REPEAT_MIN_SECONDS = 60
 COMMAND_IDLE_TIMEOUT = 1800
+# Maximum time to hold a Gemini concurrency slot (gemini-slot-N) while waiting for Windows agy
+# process cleanup confirmation (e.g. when WSL interop fails with UtilAcceptVsock). Past this limit
+# we release the Gemini slot so concurrency is not wasted, while keeping write locks held until
+# process termination is confirmed.
+CLEANUP_WAIT_TIMEOUT = 600
+CLEANUP_WAIT_POLL_SECONDS = 2
+# Minimum interval between consecutive agy process launches across all runner worker processes.
+# Measured 2026-11-24: launching 24 agy jobs simultaneously caused 14 startup disconnects (and WSL
+# vsock interop bursts), whereas staggered launches succeeded 24/24.
+AGY_LAUNCH_STAGGER_SECONDS = 1.5
 REPEAT_FAILURES = 2
 REPEAT_WINDOW_HOURS = 24
 REPEAT_TOTALS = {"blocked": 0, "seconds_avoided": 0}
@@ -899,6 +909,48 @@ def confirm_agy_stopped(run_dir):
     return False
 
 
+def agy_never_started(run_dir, state):
+    """Return True only when agy produced no real events/activity and never passed the Windows launch gate."""
+    if (state["completed"] or state["commands"] or state["tools_seen"]
+            or state["file_changes"] or state["prompt_delivered"]
+            or state.get("agy_event_seen")):
+        return False
+    import agy_runner
+
+    started = getattr(agy_runner, "windows_job_started", None)
+    return started is not None and not started(run_dir)
+
+
+def stagger_agy_launch(interval=None):
+    """Space consecutive agy launches across processes by at least `interval` seconds.
+
+    Uses a file lock and last-launch timestamp under HOME/locks so concurrent worker processes
+    do not hit Windows/WSL vsock or upstream sign-in in the same instant. Sleeps outside the
+    lock so concurrent workers never hold the lock across sleeps.
+    """
+    gap = AGY_LAUNCH_STAGGER_SECONDS if interval is None else interval
+    if gap <= 0:
+        return time.time()
+    locks_dir = HOME / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = locks_dir / "agy-launch.lock"
+    ts_path = locks_dir / "agy-launch.ts"
+    while True:
+        with acquire_file_lock(lock_path, blocking=True):
+            now = time.time()
+            last = 0.0
+            with suppress(OSError, ValueError):
+                last = float(ts_path.read_text("ascii").strip())
+            # Guard against a future clock jump / bogus timestamp so we never stall indefinitely.
+            if not isfinite(last) or last - now > max(60.0, gap * 60):
+                last = 0.0
+            remaining = last + gap - now
+            if remaining <= 0:
+                ts_path.write_text(repr(now), encoding="ascii")
+                return now
+        time.sleep(remaining)
+
+
 def attempt_timeout(args, now, start, reconnecting_since, last_event, active_commands):
     if IS_WIN and now - start >= args.timeout:
         return "timeout"
@@ -1061,6 +1113,8 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
 
 def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
     """Run one provider process to a verdict, including command setup failures. A completed turn determines success."""
+    release_slot = getattr(args, "_release_slot", None)
+    has_write_locks = bool(getattr(args, "_has_write_locks", False))
     scratch = getattr(args, "verification_scratch", None)
     if scratch is None and args.sandbox == "read-only" and getattr(args, "engine", None) != "gemini":
         scratch = getattr(args, "evidence_dir", None)
@@ -1078,9 +1132,12 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
         except ValueError as error:
             state.update(end_reason="bad_arguments", error=str(error))
             return state
+    if gemini:
+        stagger_agy_launch()
     start = time.monotonic()
     proc = reader = writer = job = stdout_handle = None
     reader_started = False
+    agy_event_seen = False
     job_file = run_dir / "codex.job"
     sandbox_setup_failure = None
     preserve_job = False
@@ -1139,7 +1196,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             stdout_eof = possible_write = failure_observed = False
 
             def pump():
-                nonlocal stdout_eof, possible_write, failure_observed
+                nonlocal stdout_eof, possible_write, failure_observed, agy_event_seen
                 try:
                     stream = windows_output_lines(stdout_handle, proc) if IS_WIN else proc.stdout
                     for raw in stream:
@@ -1159,6 +1216,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                         if gemini:
                             if not isinstance(event, dict):
                                 continue
+                            if event.get("event") not in (None, "error"):
+                                agy_event_seen = True
                             for normalized in adapter.events(event):
                                 if normalized.get("type") == "thread.started":
                                     normalized = dict(normalized)
@@ -1352,11 +1411,25 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             args.windows_job = job
         else:
             wait_for_windows = proc is not None and gemini and windows_agy(args.agy_command)
+            state["agy_event_seen"] = agy_event_seen
+            never_started = wait_for_windows and agy_never_started(run_dir, state)
+            if never_started:
+                state["agy_never_started"] = True
             waiting = False
+            cleanup_started = None
+            slot_released = False
             try:
                 while True:
                     with acquire_file_lock(run_dir / "process.lock", blocking=True):
-                        if not wait_for_windows or confirm_agy_stopped(run_dir):
+                        if never_started:
+                            import agy_runner
+                            mark = getattr(agy_runner, "mark_cancelled", None)
+                            if mark is not None:
+                                mark(run_dir)
+                            confirmed = True
+                        else:
+                            confirmed = not wait_for_windows or confirm_agy_stopped(run_dir)
+                        if confirmed:
                             try:
                                 if job is not None:
                                     stop_windows_job(job)
@@ -1366,12 +1439,33 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                             else:
                                 clear_attempt_record(run_dir)
                             break
+                    now = time.monotonic()
+                    if cleanup_started is None:
+                        cleanup_started = now
                     if not waiting:
                         with suppress(OSError):
                             attempt = runner_activity(run_dir / "events.jsonl")["attempt"]
                             runner_event(run_dir, attempt, "cleanup_wait", "process_cleanup_unconfirmed")
                         waiting = True
-                    time.sleep(2)
+                    if now - cleanup_started >= CLEANUP_WAIT_TIMEOUT:
+                        if not slot_released:
+                            if release_slot is not None:
+                                release_slot()
+                            slot_released = True
+                            waited = round(now - cleanup_started)
+                            msg = (f"Windows agy process cleanup remained unconfirmed after {waited}s "
+                                   f"(limit {CLEANUP_WAIT_TIMEOUT:g}s); Gemini concurrency slot released"
+                                   + (", write locks held until process termination is confirmed."
+                                      if has_write_locks else "."))
+                            state.update(completed=False, end_reason="process_cleanup_failed", error=msg)
+                            state.pop("repeat_block", None)
+                            with suppress(OSError):
+                                attempt = runner_activity(run_dir / "events.jsonl")["attempt"]
+                                runner_event(run_dir, attempt, "cleanup_wait", "process_cleanup_slot_released",
+                                             error=msg)
+                        if not has_write_locks:
+                            break
+                    time.sleep(CLEANUP_WAIT_POLL_SECONDS)
             finally:
                 if job is not None:
                     _winapi.CloseHandle(job)
@@ -1461,6 +1555,8 @@ def classify(state, run_dir):
         engine = "Gemini" if gemini else "Codex"
         state["error"] = text.strip()[-500:] or f"{engine} exited without turn.completed"
     if gemini:
+        if state.get("agy_never_started"):
+            return "transient", True
         if "agy permission denied" in text.lower():
             return "permission_denied", False
         if text.startswith("agy rejected a CLI argument:"):
@@ -2998,6 +3094,12 @@ def execute(args, prompt, run_dir):
             except OSError as error:
                 return {"diff_status": "skipped", "diff_reason": str(error)[:300]}
 
+        def release_slot():
+            nonlocal slot
+            if slot is not None:
+                slot.close()
+                slot = None
+
         # Read-only runs are --ephemeral, so only a writer thread they resumed can be resumed again.
         resumable = lambda tid: tid if gemini or args.sandbox != "read-only" else args.resume
         prompt = repeat_guard.prepare_prompt(prompt, getattr(args, "allow_rerun", False))
@@ -3020,7 +3122,14 @@ def execute(args, prompt, run_dir):
             else:
                 resumed = bool(thread_id)  # a read-only retry drops the resumed thread and starts fresh
                 runner_event(run_dir, attempt, "gemini_running" if gemini else "codex_running", last_error_kind)
-                state = run_attempt(args, prompt, run_dir, thread_id, repeat_guard)
+                args._release_slot = release_slot
+                args._has_write_locks = bool(locks)
+                try:
+                    state = run_attempt(args, prompt, run_dir, thread_id, repeat_guard)
+                finally:
+                    for attr in ("_release_slot", "_has_write_locks"):
+                        if hasattr(args, attr):
+                            delattr(args, attr)
                 if gemini:
                     base["task_options"] = task_options(vars(args))  # the leased account replaces the requested one
                 if baseline is not None and (not state.get("fallback_stream_safe") or state["file_changes"] or
@@ -3092,7 +3201,8 @@ def execute(args, prompt, run_dir):
             # waited the full 600s in the queue and is not retried.
             can_retry = (not report_only and retryable and attempt - switches <= args.retries and
                          (args.sandbox == "read-only" or thread_id or kind == "router_down" or
-                          (state.get("lease_unreached") and not commands_seen and not event_changes)))
+                          ((state.get("lease_unreached") or state.get("agy_never_started"))
+                           and not commands_seen and not event_changes)))
             if not can_retry:
                 infra = infra_failure(kind, state)
                 if baseline is not None and infra:
@@ -3762,9 +3872,11 @@ def review_job(args, review):
     return job_status(args.job_id)
 
 
-def runner_event(run_dir, attempt, phase, reason=None, retry_at=None):
+def runner_event(run_dir, attempt, phase, reason=None, retry_at=None, error=None):
     event = {"type": "runner.phase", "attempt": attempt, "phase": phase, "reason": reason,
              "time": time.time(), "retry_at": retry_at}
+    if error is not None:
+        event["error"] = error
     with open(run_dir / "events.jsonl", "ab") as f:
         f.write((json.dumps(event) + "\n").encode("utf-8"))
     tmp = run_dir / "phase.json.tmp"
@@ -3835,6 +3947,11 @@ def enriched_status(job_id, job_dir, value, record=None):
         activity.update(phase="interrupted", retry_at=None)
     elif activity["phase"] == "codex_running" and result.get("last_activity") == "reconnecting":
         activity["phase"] = "codex_reconnecting"
+    elif result.get("status") == "running" and "error" not in result and activity["phase"] == "cleanup_wait":
+        with suppress(OSError, ValueError):
+            phase_data = json.loads((job_dir / "phase.json").read_text("utf-8"))
+            if isinstance(phase_data, dict) and isinstance(phase_data.get("error"), str) and phase_data["error"]:
+                result["error"] = phase_data["error"]
     return {**result, **activity}
 
 

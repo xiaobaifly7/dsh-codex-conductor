@@ -449,6 +449,29 @@ def _powershell():
     return [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
 
 
+def windows_job_started(run_dir):
+    """Return False only when we can prove agy.exe was never sent GO for this run_dir's job."""
+    run_dir = Path(run_dir)
+    try:
+        job_id = _read_record(run_dir / JOB_RECORD)
+        if job_id is None:
+            return False
+        if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            return True
+        return _read_record(run_dir / GO_RECORD) != ""
+    except (OSError, UnicodeError):
+        return True
+
+
+def mark_cancelled(run_dir):
+    """Record CANCEL_RECORD locally (without invoking PowerShell) if a valid JOB_RECORD exists."""
+    run_dir = Path(run_dir)
+    with suppress(OSError, UnicodeError):
+        job_id = _read_record(run_dir / JOB_RECORD)
+        if job_id and re.fullmatch(r"[0-9a-f]{32}", job_id):
+            _record(run_dir / CANCEL_RECORD, job_id)
+
+
 def cancel(run_dir):
     """Gate Windows startup and verify job termination. Keep normal runner tree cleanup.
 
