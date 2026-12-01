@@ -400,3 +400,97 @@ test('e2e9 replay: the two quotes the planner rewrote in chat are caught, the ot
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('quote check reads only files changed since the first research dispatch, so a wide scope no longer skips silently (e2e10 must-fix 1)', () => {
+  const { unverifiedQuotes, readQuoteSources, RESEARCH_TASK_RULES: rules } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quote-since-'));
+  const saved = rules.quoteMaxBytes;
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    // data 根目录：别的会话留下的大文件（旧 mtime）和本轮的产物。
+    mkdirSync(path.join(dir, 'old-run'));
+    mkdirSync(path.join(dir, 'this-run'));
+    const old = path.join(dir, 'old-run', 'raw.json');
+    writeFileSync(old, JSON.stringify({ body: `${REVIEW_SOURCE} ${'x'.repeat(400)}` }));
+    const past = new Date(Date.now() - 3600_000);
+    utimesSync(old, past, past);
+    writeFileSync(path.join(dir, 'this-run', 'quotes.md'), '> GitHub\'s Stephen Toub says the Copilot runtime now runs as Rust.');
+    rules.quoteMaxBytes = 300;
+    const since = Date.now() - 60_000;
+    const answer = (q) => `## 来源原话\n> ${q}\n## 已核实事实`;
+    const changed = answer('GitHub\'s [engineer] says the Copilot runtime now runs as Rust.');
+    // 不按时间过滤（0.9.225）：旧文件把合计读满，又有原话找不到，于是不退回。
+    assert.deepEqual(unverifiedQuotes(changed, [dir]), []);
+    // 只读本轮改过的文件：旧文件不读也不算“没读”，改了人名的原话退回。
+    const logs = [];
+    assert.deepEqual(unverifiedQuotes(changed, [dir], (line) => logs.push(line), { since }), ['GitHub\'s [engineer] says the Copilot runtime now runs as Rust.']);
+    assert.deepEqual(logs, []);
+    assert.deepEqual(readQuoteSources([dir], { since }).skipped, []);
+    // 旧文件里的原话不算本轮来源；runner 回报的单个文件照读。
+    assert.deepEqual(unverifiedQuotes(answer(REVIEW_SOURCE), [path.join(dir, 'this-run')], undefined, { since }), [REVIEW_SOURCE]);
+    const report = path.join(dir, 'report.md');
+    writeFileSync(report, `> ${REVIEW_SOURCE}`);
+    assert.deepEqual(unverifiedQuotes(answer(REVIEW_SOURCE), [path.join(dir, 'this-run')], undefined, { since, files: [report] }), []);
+  } finally {
+    rules.quoteMaxBytes = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('“” counts as a quote only on > lines; subtitle segments are joined before matching (e2e10 suggestion 1)', () => {
+  const { sourceQuotes, unverifiedQuotes } = researchMod;
+  // e2e10 seq 261 第 26、228 行：中文说明里用“”写的译名和日期不是原话；> 行里的“”照查。
+  const answer = '## 一、来源原话\n（出现在“Anthropic IPO”帖下）\n（注意：正文自己写明“2026-05-24 发、2026-11-08 更新”，属于跨窗口材料）\n' +
+    '> 他说“Bun starts a server in 7 ms with Deno winding down”\n「Bun starts a server in 7 ms flat」\n## 二、已核实事实';
+  assert.deepEqual(sourceQuotes(answer), ['Bun starts a server in 7 ms with Deno winding down', 'Bun starts a server in 7 ms flat']);
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quote-subtitle-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    writeFileSync(path.join(dir, 'youtube-transcript-TvsF67C2F54.json'), JSON.stringify({ id: 'TvsF67C2F54', segments: [
+      { text: 'and the result is that it actually did uh', start: 61.2, duration: 2.1 },
+      { text: "have JavaScript's memory like the memory usage", start: 63.3, duration: 2.4 },
+      { text: 'uh it uses about 4x less memory.', start: 65.7, duration: 1.9 }] }));
+    // 评论数组没有时间字段，不拼接：跨两条评论的“原话”照样退回。
+    writeFileSync(path.join(dir, 'youtube-comments.json'), JSON.stringify({ comments: [{ text: 'I use Bun in prod for two years' }, { text: 'and never looked back at node' }] }));
+    const quote = (q) => `## 来源原话\n> ${q}\n## 已核实事实`;
+    assert.deepEqual(unverifiedQuotes(quote("and the result is that it actually did uh have JavaScript's memory like the memory usage uh it uses about 4x less memory."), [dir]), []);
+    assert.deepEqual(unverifiedQuotes(quote('I use Bun in prod for two years and never looked back at node'), [dir]), ['I use Bun in prod for two years and never looked back at node']);
+    assert.deepEqual(unverifiedQuotes(quote("the result is that it actually did have JavaScript's memory"), [dir]), ["the result is that it actually did have JavaScript's memory"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('platforms blocked by 403/429/verification in this research are not collected again; summaries and checks pass (user decision B, e2e10 seq 165)', () => {
+  const { blockedSources, blockedByBlockers, blockedPlatformTarget } = researchMod;
+  const F = JSON.parse(readFileSync(new URL('./fixtures/e2e10-research.json', import.meta.url), 'utf8'));
+  // e2e10 bun-30d-run/engine.json 的 source_status 原文。
+  const engine = blockedSources({ grounding: { state: 'ok' }, hackernews: { state: 'ok' }, x: { state: 'ok' },
+    youtube: { state: 'partial', detail: 'YouTube platform stopped: PLATFORM_BLOCKED: HTTP 429', fix_hint: 'doctor' } });
+  assert.deepEqual(Object.keys(engine), ['youtube']);
+  assert.match(engine.youtube, /source_status\.youtube：partial，YouTube platform stopped: PLATFORM_BLOCKED: HTTP 429/);
+  for (const state of [{ state: 'error', detail: 'HTTP 403 Forbidden' }, { state: 'captcha' }, { state: 'failed', detail: "Sign in to confirm you're not a bot" }]) {
+    assert.deepEqual(Object.keys(blockedSources({ youtube: state })), ['youtube'], JSON.stringify(state));
+  }
+  for (const state of [{ state: 'no-results' }, { state: 'partial', detail: 'budget reached after 8 items' }, { state: 'unreachable', detail: 'fetch failed' }]) {
+    assert.deepEqual(blockedSources({ x: state }), {}, JSON.stringify(state));
+  }
+  // e2e8 seq 83：Reddit 单回报的 blocker。否定句不算。
+  const reddit = blockedByBlockers([F.e2e8_seq83_reddit_blocker], 'J-R');
+  assert.deepEqual(Object.keys(reddit), ['reddit']);
+  assert.match(reddit.reddit, /^任务 J-R 的 blockers：reddit-http-403-network-security-block/);
+  assert.deepEqual(blockedByBlockers([{ id: 'x-thread-limit', message: 'X 没有遇到 429，OpenCLI 只返回 49 条回复' }], 'J'), {});
+  const blocked = { ...engine, ...reddit };
+  // 要拦的：YouTube 补采（e2e10 seq 165），Reddit 被拦后又派的 Reddit 单。
+  assert.equal(blockedPlatformTarget(F.e2e10_seq165_youtube_task, engine), 'youtube');
+  assert.equal(blockedPlatformTarget(F.e2e8_seq65_reddit_task, reddit), 'reddit');
+  assert.equal(blockedPlatformTarget('用 tech-frontier 的 research.py youtube --query Bun --out data/bun-yt 补采视频和字幕。', engine), 'youtube');
+  // 不拦的：只在背景里提到 YouTube 停机的 Reddit 单（e2e7 seq 112）、Reddit 加 X 补采（e2e10 seq 141）、综述单、核对单、非调研单。
+  assert.equal(blockedPlatformTarget(F.e2e7_seq112_reddit_task, engine), undefined);
+  assert.equal(blockedPlatformTarget(F.e2e10_seq141_reddit_x_task, engine), undefined);
+  assert.equal(blockedPlatformTarget(`${F.e2e10_seq228_summary_task}\n参考 mychrome_client.py 的日志。`, blocked), undefined);
+  assert.equal(blockedPlatformTarget(F.e2e8_seq222_summary_task, blocked), undefined);
+  assert.equal(blockedPlatformTarget('核对 YouTube 补采单的字幕条数。用 mychrome_client.py 只读打开日志。', engine), undefined);
+  assert.equal(blockedPlatformTarget('把 YouTube 字幕整理进 README', engine), undefined);
+  assert.equal(blockedPlatformTarget(F.e2e10_seq165_youtube_task, {}), undefined);
+});

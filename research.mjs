@@ -47,10 +47,30 @@ export const RESEARCH_TASK_RULES = {
   quoteMinChars: 12,
   quoteFiles: /\.(?:json|jsonl|md|txt)$/i,
   quoteDepth: 4,
-  quoteMaxFiles: 2000,
+  // 只计本会话的文件（0.9.226 起按 mtime 过滤，旧文件只 stat 不读），上限是遍历到的原话类文件数。
+  quoteMaxFiles: 20000,
   quoteFileBytes: 4 * 1024 * 1024,
   quoteMaxBytes: 16 * 1024 * 1024,
   quoteShown: 5,
+  // 字幕类 JSON 按段存（{text, start|offset|duration} 数组），跨段的原话逐字找不到：各段 text 用空格拼起来再比（e2e10 6 条）。
+  subtitleTiming: ['start', 'offset', 'duration'],
+  // 一次调研里某平台遇到这些就算停了（用户决定 B，e2e10 seq 165 YouTube 429 后又派补采）：engine.json source_status 的 state 或 detail，
+  // 社交单 report.blockers 的 id 或 message。
+  platformBlocked: /PLATFORM_BLOCKED|(?<!\d)403(?!\d)|(?<!\d)429(?!\d)|验证|captcha|(?<![A-Za-z])(?:anti-?)?bot(?![A-Za-z])|robot|登录跳转|强制登录|network security/i,
+  // 平台名、脚本名、域名（source_status 的 key → 显示名和写法）。
+  platforms: {
+    youtube: ['YouTube', /youtube|youtu\.be|油管|yt-dlp|yt_runner|research\.py["']?\s+(?:youtube|transcript)/i],
+    x: ['X', /(?<![A-Za-z0-9_./\-])x(?![A-Za-z0-9_-])|x\.com|twitter|推特|x_capture|(?<![A-Za-z])bird(?![A-Za-z])/i],
+    reddit: ['Reddit', /reddit|redd\.it/i],
+    hackernews: ['Hacker News', /hacker\s*news|hackernews|(?<![A-Za-z])HN(?![A-Za-z])|ycombinator|hn\.algolia|research\.py["']?\s+hn/i],
+  },
+  // 提到平台的句子带这些词就是在讲背景、停止条件或排除，不算去采它（e2e7 seq 106“YouTube 因 HTTP 429 停机”）。
+  platformAside: /上一?轮|上一?单|上次|前序|前一单|此前|之前|先前|已经|已(?:采|取|跑|完成|停|被|拦|有|在)|停机|停止|停掉|被拦|拦截|限流|封锁|(?<!\d)40[13](?!\d)|(?<!\d)429(?!\d)|验证|captcha|登录|PLATFORM_BLOCKED|partial|状态|不(?:再|要|得|采|抓|取|碰|开|请求|用|做|含|包括|需要)|禁止|排除|跳过|勿|别|除外|以外|无需/i,
+  // 不是采集而是收尾的单：开头写明综述、汇总或核对（综述单、核对单不能误拦）。
+  summaryTask: /综述|汇总成|调研报告|summary|synthesis/i,
+  checkTask: /核对|核验|复核/,
+  // 平台采集脚本：不经 reddit_capture、mychrome_client 的 YouTube、HN 补采也算调研单（tech-frontier research.py、yt-dlp）。
+  platformScript: /research\.py["']?\s+(?:youtube|transcript|hn)|yt-dlp|yt_runner/i,
 };
 const matchesAll = (task, patterns) => typeof task === 'string' && patterns.every(p => p.test(task));
 export const researchEngineTask = (task) => matchesAll(task, RESEARCH_TASK_RULES.engine);
@@ -215,7 +235,7 @@ function blockQuote(content) {
   return bare.startsWith('"') && close > 0 ? bare.slice(1, close) : line.replace(QUOTE_ATTRIBUTION, '');
 }
 
-// 最终答复“来源原话”一节里引用的原话：「」“”里的内容和 > 引用行（行里有「」“”时只取引号里的），
+// 最终答复“来源原话”一节里引用的原话：「」里的内容和 > 引用行（> 行里有「」“”时只取引号里的），
 // 截断处分开的各段分别查，不足 quoteMinChars 个字符的不查。
 export function sourceQuotes(text) {
   const [quotesHeading, ...others] = RESEARCH_TASK_RULES.finalHeadings;
@@ -226,13 +246,31 @@ export function sourceQuotes(text) {
   const quotes = [];
   for (const line of lines.slice(start + 1)) {
     if (others.some(names => headingPattern(names).test(line)) || (level && new RegExp(`^[ \\t]*#{1,${level}}\\s`).test(line))) break;
-    const spans = [...line.matchAll(/「([^」]+)」|“([^”]+)”/g)].map(m => m[1] ?? m[2]);
+    // “”只在 > 行里算原话：行文里的“”多是中文译名和说明（e2e10 “Anthropic IPO”帖下这类 8 条误报）。
     const block = line.match(/^[ \t]*>[>\s]*(.*)$/)?.[1];
+    const spans = [...line.matchAll(block === undefined ? /「([^」]+)」/g : /「([^」]+)」|“([^”]+)”/g)].map(m => m[1] ?? m[2]);
     if (spans.length) quotes.push(...spans);
     else if (block) quotes.push(blockQuote(block) ?? '');
   }
   const segments = quotes.flatMap(q => q.split(QUOTE_CUT)).map(normalizeQuote).map(q => q.replace(EMPHASIS, '').replace(/^["'\s]+|["'\s]+$/g, ''));
   return [...new Set(segments.filter(q => [...q].length >= RESEARCH_TASK_RULES.quoteMinChars))];
+}
+
+// 字幕类 JSON 里各段 text 拼起来的比对键（前面加 \0，免得和整份文件的键首尾相接）；不是字幕或解析不了返回 ''。
+function subtitleText(raw) {
+  const timing = RESEARCH_TASK_RULES.subtitleTiming;
+  if (!raw.includes('"text"') || !timing.some(k => raw.includes(`"${k}"`))) return '';
+  let data;
+  try { data = JSON.parse(raw); } catch { return ''; }
+  const joined = [];
+  const walk = (x) => {
+    if (Array.isArray(x)) {
+      if (x.length > 1 && x.every(s => typeof s?.text === 'string' && timing.some(k => typeof s[k] === 'number'))) joined.push(x.map(s => s.text).join(' '));
+      else x.forEach(walk);
+    } else if (x && typeof x === 'object') Object.values(x).forEach(walk);
+  };
+  walk(data);
+  return joined.map(t => `\0${compareKey(t)}`).join('');
 }
 
 // 每个文件的比对键按 路径+mtime+大小 缓存，文件没变就不重复读、不重复解析；缓存合计不超过 quoteMaxBytes 个字符，先进先出。
@@ -242,9 +280,9 @@ function quoteFileKey(file, { mtimeMs, size }) {
   const stamp = `${mtimeMs}:${size}`;
   const hit = quoteCache.get(file);
   if (hit?.stamp === stamp) return hit.key;
-  let text = readFileSync(file, 'utf8');
-  if (/\.jsonl?$/i.test(file)) text = unescapeJson(unescapeJson(text));
-  const key = compareKey(text);
+  const raw = readFileSync(file, 'utf8');
+  const text = /\.jsonl?$/i.test(file) ? unescapeJson(unescapeJson(raw)) : raw;
+  const key = compareKey(text) + (/\.json$/i.test(file) ? subtitleText(raw) : '');
   if (hit) quoteCacheChars -= hit.key.length;
   quoteCache.delete(file);
   quoteCache.set(file, { stamp, key });
@@ -257,18 +295,32 @@ function quoteFileKey(file, { mtimeMs, size }) {
   return key;
 }
 
-// 读产物目录下的原话文件，返回每个文件的比对键 keys 和因大小上限没读的文件 skipped；整项跳过时给出 reason。
+// 读产物目录下的原话文件（和单独给出的文件 files），返回每个文件的比对键 keys 和因大小上限没读的文件 skipped；整项跳过时给出 reason。
+// since（毫秒）：只读这之后改过的文件，更早的是别的会话的产物，不读也不算没读（e2e10 scope 写成整个 data 目录，读满 16MB 后静默跳过）。
 // 只读；只认本机盘符路径，本身是 junction 或符号链接的目录、下层的链接、隐藏目录和 node_modules 都不进。
-export function readQuoteSources(dirs) {
+export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
   const { quoteFiles, quoteDepth, quoteMaxFiles, quoteFileBytes, quoteMaxBytes } = RESEARCH_TASK_RULES;
   const id = (d) => `${d.toLowerCase()}\\`;
-  const roots = [...new Map((dirs ?? []).filter(localPath).map(d => path.win32.normalize(d).replace(/[\\/]+$/, '')).map(d => [id(d), d])).values()];
-  if (!roots.length) return { reason: '没有本机盘符上的产物目录' };
+  const clean = (list) => [...new Map((list ?? []).filter(localPath).map(d => path.win32.normalize(d).replace(/[\\/]+$/, '')).map(d => [id(d), d])).values()];
+  const roots = clean(dirs);
+  const singles = clean(extra).filter(f => quoteFiles.test(f) && !roots.some(d => id(f).startsWith(id(d))));
+  if (!roots.length && !singles.length) return { reason: '没有本机盘符上的产物目录' };
   const unique = roots.filter(d => !roots.some(o => o !== d && id(d).startsWith(id(o))));
   const keys = [];
   const skipped = [];
   let files = 0;
   let bytes = 0;
+  const read = (file) => {
+    if (++files > quoteMaxFiles) throw new RangeError(`产物目录里的原话文件超过 ${quoteMaxFiles} 个`);
+    try {
+      const stat = statSync(file);
+      if (!stat.isFile() || stat.mtimeMs < since) return;
+      if (stat.size > quoteFileBytes) return void skipped.push({ file, why: `单个文件超过 ${quoteFileBytes} 字节` });
+      if (bytes + stat.size > quoteMaxBytes) return void skipped.push({ file, why: `本次合计读入超过 ${quoteMaxBytes} 字节` });
+      keys.push(quoteFileKey(file, stat));
+      bytes += stat.size;
+    } catch {}
+  };
   const walk = (dir, depth) => {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
@@ -276,19 +328,11 @@ export function readQuoteSources(dirs) {
       const file = path.win32.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (depth < quoteDepth && !entry.name.startsWith('.') && entry.name !== 'node_modules') walk(file, depth + 1);
-      } else if (entry.isFile() && quoteFiles.test(entry.name)) {
-        if (++files > quoteMaxFiles) throw new RangeError(`产物目录里的原话文件超过 ${quoteMaxFiles} 个`);
-        try {
-          const stat = statSync(file);
-          if (stat.size > quoteFileBytes) { skipped.push({ file, why: `单个文件超过 ${quoteFileBytes} 字节` }); continue; }
-          if (bytes + stat.size > quoteMaxBytes) { skipped.push({ file, why: `本次合计读入超过 ${quoteMaxBytes} 字节` }); continue; }
-          keys.push(quoteFileKey(file, stat));
-          bytes += stat.size;
-        } catch {}
-      }
+      } else if (entry.isFile() && quoteFiles.test(entry.name)) read(file);
     }
   };
   try {
+    for (const file of singles) read(file);
     for (const dir of unique) {
       try { if (lstatSync(dir).isSymbolicLink()) { skipped.push({ file: dir, why: '目录是 junction 或符号链接，不跟进' }); continue; } } catch { continue; }
       walk(dir, 0);
@@ -302,11 +346,11 @@ export function readQuoteSources(dirs) {
 }
 
 // 最终答复来源原话里、在本会话产物里逐字找不到的原话。没有原话就不读盘；产物读不到、整项跳过，或有找不到的原话
-// 而有文件因上限没读（原话可能在里面）时返回 []，不退回。log 收跳过原因，一次一行。
-export function unverifiedQuotes(text, dirs, log = () => {}) {
+// 而有文件因上限没读（原话可能在里面）时返回 []，不退回。log 收跳过原因，一次一行。options 同 readQuoteSources（since、files）。
+export function unverifiedQuotes(text, dirs, log = () => {}, options) {
   const quotes = sourceQuotes(text);
   if (!quotes.length) return [];
-  const { keys, skipped = [], reason } = readQuoteSources(dirs);
+  const { keys, skipped = [], reason } = readQuoteSources(dirs, options);
   for (const { file, why } of skipped) log(`来源原话核对没读 ${file}：${why}`);
   if (reason) {
     log(`来源原话核对跳过：${reason}`);
@@ -318,4 +362,61 @@ export function unverifiedQuotes(text, dirs, log = () => {}) {
     return [];
   }
   return missing;
+}
+
+// 综述单：要写文件、开头写明综述或汇总的单（e2e10 seq 228、e2e8 seq 221）。它的 required_writes 里的 .md 先当报告路径，
+// 验收时换成 runner 回报的实际写入文件。
+export const researchSummaryTask = (args) => args?.write === true && typeof args.task === 'string' &&
+  RESEARCH_TASK_RULES.summaryTask.test(args.task.slice(0, 300));
+export function summaryReports(args, cwd) {
+  const base = typeof args?.cwd === 'string' && args.cwd ? args.cwd : cwd;
+  const list = Array.isArray(args?.required_writes) ? args.required_writes : typeof args?.required_writes === 'string' ? [args.required_writes] : [];
+  return list.filter(p => typeof p === 'string' && /\.md$/i.test(p)).map(p => path.win32.normalize(localPath(p) || !localPath(base) ? p : path.win32.join(base, p)));
+}
+
+// 后续单的 scope 只写了一个目录时返回这个目录；写的是文件、写了多项、不在本机盘符时返回 undefined。
+export function singleScopeDir(args, cwd) {
+  const scope = Array.isArray(args?.scope) ? args.scope : typeof args?.scope === 'string' ? [args.scope] : [];
+  if (scope.length !== 1 || typeof scope[0] !== 'string' || /\.[A-Za-z0-9]{1,8}$/.test(scope[0].replace(/[\\/]+$/, ''))) return;
+  return researchOutputDirs({ cwd: args.cwd, scope }, cwd)[0];
+}
+// 目录是 since（毫秒）之后建的，或还不存在（任务还没建）。
+export function createdSince(dir, since) {
+  try { return statSync(dir).birthtimeMs >= since; } catch (error) { return error?.code === 'ENOENT'; }
+}
+
+// 本次调研已被拦截的平台 { key: 来源说明 }：engine.json 的 source_status 里 state 或 detail 写了拦截（PLATFORM_BLOCKED、403、429、验证……）。
+export function blockedSources(sourceStatus, where = 'engine.json') {
+  const { platforms, platformBlocked } = RESEARCH_TASK_RULES;
+  const found = {};
+  for (const [source, value] of Object.entries(sourceStatus && typeof sourceStatus === 'object' ? sourceStatus : {})) {
+    const text = [value?.state, value?.detail].filter(s => typeof s === 'string' && s).join('，');
+    if (platforms[source.toLowerCase()] && platformBlocked.test(text)) found[source.toLowerCase()] = `${where} 的 source_status.${source}：${text}`;
+  }
+  return found;
+}
+// 社交单 report.blockers 里写明被拦截的平台（e2e8 seq 82 reddit-http-403-network-security-block）；“没有遇到 403”这类否定句不算。
+export function blockedByBlockers(blockers, job) {
+  const { platforms, platformBlocked } = RESEARCH_TASK_RULES;
+  const found = {};
+  for (const blocker of Array.isArray(blockers) ? blockers : []) {
+    for (const sentence of [blocker?.id, blocker?.message].filter(s => typeof s === 'string').join('。').split(/[。！？!?\n；;]/)) {
+      if (!platformBlocked.test(sentence) || /(?:没有|未|无)(?:遇到|出现|触发|被)?\s*(?:任何\s*)?(?:HTTP\s*)?(?:403|429|拦截|验证|captcha)/i.test(sentence)) continue;
+      for (const [key, [, pattern]] of Object.entries(platforms)) {
+        if (!found[key] && pattern.test(sentence)) found[key] = `任务 ${job} 的 blockers：${sentence.trim().slice(0, 100)}`;
+      }
+    }
+  }
+  return found;
+}
+// 任务书要去采 blocked 里的哪个平台（返回 key）：只看调研单和带平台采集脚本的单，开头写明综述、汇总或核对的不算；
+// 提到平台、又不是在讲背景、停止条件或排除的句子才算去采（e2e7 seq 106 写“YouTube 因 HTTP 429 停机”的 Reddit 单不拦）。
+export function blockedPlatformTarget(task, blocked) {
+  const { platforms, platformAside, summaryTask, checkTask, platformScript } = RESEARCH_TASK_RULES;
+  const keys = Object.keys(blocked ?? {}).filter(key => platforms[key]);
+  if (typeof task !== 'string' || !keys.length || !(researchTask(task) || platformScript.test(task))) return;
+  const head = task.slice(0, 300);
+  if (summaryTask.test(head) || checkTask.test(head)) return;
+  const sentences = task.replace(/`/g, '').split(/[。！？!?\n；;]/).filter(s => !platformAside.test(s));
+  return keys.find(key => sentences.some(s => platforms[key][1].test(s)));
 }

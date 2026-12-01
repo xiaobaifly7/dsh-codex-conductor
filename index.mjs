@@ -42,7 +42,8 @@ const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, wo
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
-  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, RESEARCH_TASK_RULES } =
+  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
+  createdSince, blockedSources, blockedByBlockers, blockedPlatformTarget, RESEARCH_TASK_RULES } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
@@ -4017,22 +4018,82 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     try { writeJsonAtomic(researchFile, Object.fromEntries(researchPending)); }
     catch (error) { ctx.logger?.warn?.(`[codex-conductor] 保存待交调研报告失败，标记仍在内存中：${error.message}`); }
   };
+  // 决定 B（e2e10 seq 165）：一次调研里某平台遇到过 403、429、验证页或登录跳转就算停了。本会话引擎单 engine.json 的 source_status
+  // 和社交单 report.blockers 里被拦截的平台，之后的调研单不再去采；返回拒绝说明。社交单的 report 第一次查到后记进条目，不再重查。
+  async function blockedPlatformRefusal(entry, task, exec) {
+    if (!researchTask(task) && !RESEARCH_TASK_RULES.platformScript.test(task ?? '')) return;
+    const blocked = {};
+    for (const file of entry.outputs ?? []) {
+      // 同一 --output 路径上一次调研留下的 engine.json 不算。
+      try { if (statSync(file).mtimeMs < (entry.since ?? 0)) continue; } catch { continue; }
+      for (const [key, where] of Object.entries(blockedSources(readSourceStatus(file)))) blocked[key] ??= where;
+    }
+    for (const [id, job] of Object.entries(entry.jobs ?? {})) {
+      if (!job.social) continue;
+      if (!job.blocked) {
+        const value = await conductor.waitJob(id, 0, exec?.signal).catch(() => undefined);
+        const report = value && value.status !== 'running' && (Object.hasOwn(value, 'report') ? value.report : value.structured);
+        if (!report) continue;
+        job.blocked = blockedByBlockers(report.blockers, id);
+        saveResearch();
+      }
+      for (const [key, where] of Object.entries(job.blocked)) blocked[key] ??= where;
+    }
+    const target = blockedPlatformTarget(task, blocked);
+    return target && `codex_run: ${RESEARCH_TASK_RULES.platforms[target][0]} 本次已被拦截（${blocked[target]}），按用户边界本次调研不再采这个平台；` +
+      '最终答复照实写明该平台状态。';
+  }
   const runExecute = runTool.execute;
   runTool.execute = async function (args, exec) {
-    const value = await runExecute.call(this, args, exec);
     const owner = exec?.agent?.id;
-    // 派过调研采集单的会话，之后派的单（综述单等）也记下 required_writes 所在目录，供来源原话逐字核对；不取它们的 scope。
+    const started = Date.now();
+    const pending = owner && researchPending.get(owner);
+    const refusal = pending && await blockedPlatformRefusal(pending, args?.task, exec);
+    if (refusal) throw new Error(refusal);
+    const value = await runExecute.call(this, args, exec);
+    // 派过调研采集单的会话，之后派的单（综述单等）也记下产物位置，供来源原话逐字核对。since 是第一次派调研单的时间，核对只读这之后改过的文件。
     if (owner && value?.job_id && (researchTask(args?.task) || researchPending.has(owner))) {
-      const entry = researchPending.get(owner) ?? { outputs: [] };
+      // 文件时间戳按系统时钟节拍记（Windows 约 16ms），比派单时刻早 1 秒算起。
+      const entry = researchPending.get(owner) ?? { outputs: [], since: started - 1000 };
       const output = researchEngineTask(args.task) && engineOutputPath(args.task, args.cwd ?? value.cwd);
       if (output && !entry.outputs.includes(output)) entry.outputs.push(output);
-      entry.dirs = [...new Set([...(entry.dirs ?? []), ...researchOutputDirs(args, value.cwd, !researchTask(args?.task))])].slice(-50);
+      if (researchTask(args.task)) {
+        entry.dirs = [...new Set([...(entry.dirs ?? []), ...researchOutputDirs(args, value.cwd)])].slice(-50);
+        if (!output) entry.jobs = { ...entry.jobs, [value.job_id]: { social: true } };
+      } else {
+        // 后续单只取 required_writes 所在目录，scope 只有一个本会话新建的目录时也取（综述单常不写 required_writes，e2e10 seq 228）；
+        // 改代码的单 scope 是已有的仓库，不取（0.9.225 审查）。验收时 runner 回报了写入文件，就改用那份列表（researchReviewed）。
+        const scope = singleScopeDir(args, value.cwd);
+        const dirs = [...researchOutputDirs(args, value.cwd, true), ...(scope && createdSince(scope, entry.since ?? 0) ? [scope] : [])];
+        entry.jobs = { ...entry.jobs, [value.job_id]: { dirs: [...new Set(dirs)],
+          ...(researchSummaryTask(args) ? { summary: true, reports: summaryReports(args, value.cwd) } : {}) } };
+      }
+      if (entry.jobs) entry.jobs = Object.fromEntries(Object.entries(entry.jobs).slice(-50));
       if (!researchPending.has(owner) && researchPending.size >= 500) researchPending.delete(researchPending.keys().next().value);
       researchPending.set(owner, entry);
       saveResearch();
     }
     return value;
   };
+  // 后续单记验收时：记下 runner 回报的实际写入文件（优先于按 scope 猜的目录）；综述单通过验收时记下已验收和报告路径。
+  // 返工的续接单沿用原单的记录。社交单的续接单同样记为社交单，供拦截判断。
+  function researchReviewed(owner, jobId, source, status) {
+    const entry = researchPending.get(owner);
+    const job = entry?.jobs?.[jobId] ?? entry?.jobs?.[source?.context?.continuation?.parent_job_id];
+    if (!job) return;
+    const next = job.social ? { social: true } : { ...job };
+    const files = source?.files_changed;
+    const cwd = typeof source?.cwd === 'string' ? source.cwd.replace(/^\/mnt\/([a-z])(?=\/|$)/i, (_m, d) => `${d}:`) : '';
+    if (!job.social && Array.isArray(files) && (source.files_changed_total ?? files.length) === files.length && /^[A-Za-z]:[\\/]/.test(cwd)) {
+      const written = files.filter(f => typeof f?.path === 'string' && f.change !== 'deleted' && RESEARCH_TASK_RULES.quoteFiles.test(f.path))
+        .map(f => path.win32.resolve(cwd, f.path));
+      next.written = [...new Set([...(job.written ?? []), ...written])].slice(-200);
+      if (job.summary && next.written.some(f => /\.md$/i.test(f))) next.reports = next.written.filter(f => /\.md$/i.test(f));
+    }
+    if (job.summary && ['verified', 'accepted_deviations'].includes(status)) next.accepted = true;
+    entry.jobs = { ...entry.jobs, [jobId]: next };
+    saveResearch();
+  }
   ctx.tools.register(runTool);
 
   // 本会话仍在运行的 last30days 引擎单；runner 列表只带任务首行，逐单取全文判断。查询失败时放行。
@@ -4799,6 +4860,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     } else if (appended && prepared.acceptedOpen.some(item => item.historical_gap)) {
       ledger = recordAcceptedOpen(source, prepared.acceptedOpen, result.verification.time, owner, unit, true);
     }
+    if (appended) researchReviewed(owner, job_id, source, review.status);
     // 无 job_id 的参数错误属于复核调用，不能按 Codex 执行结果补状态。
     if (result?.error_kind === 'bad_arguments' && !result.job_id) {
       const message = `codex_review: 复核操作失败：${result.error}。请先处理这项复核错误再重新提交；` +
@@ -5663,11 +5725,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!entry) return;
     const headings = missingResearchHeadings(text);
     const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
-    // 原话核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。
-    if ((headings.length || states.length) && !idle) return;
-    const quotes = unverifiedQuotes(text, [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file))],
-      (line) => ctx.logger?.info?.(`[codex-conductor] ${line}`));
-    const passed = !headings.length && !states.length && !quotes.length;
+    // 决定 A：派过综述单且已验收的，正式交付物是那份报告，最终答复要写出它的路径（文件名或完整路径）。
+    const jobs = Object.values(entry.jobs ?? {});
+    const reports = jobs.filter(job => job.accepted).flatMap(job => job.reports ?? []);
+    const lower = String(text ?? '').toLowerCase();
+    const report = reports.length && !reports.some(file => lower.includes(path.win32.basename(file).toLowerCase())) ? reports[0] : '';
+    // 原话核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。只读第一次派调研单之后改过的文件；
+    // 后续单有 runner 回报的写入文件时用那份列表，没有时用它的目录。
+    if ((headings.length || states.length || report) && !idle) return;
+    const quotes = unverifiedQuotes(text, [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file)),
+      ...jobs.filter(job => !job.written).flatMap(job => job.dirs ?? [])], (line) => ctx.logger?.info?.(`[codex-conductor] ${line}`),
+    { since: entry.since ?? 0, files: jobs.flatMap(job => job.written ?? []) });
+    const passed = !headings.length && !states.length && !quotes.length && !report;
     if (!passed && !idle) return;
     if (passed || (entry.bounces ?? 0) >= 2) {
       researchPending.delete(agent.id);
@@ -5680,11 +5749,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
     const shown = quotes.slice(0, RESEARCH_TASK_RULES.quoteShown).map(q => `「${q.length > 120 ? `${q.slice(0, 120)}…` : q}」`).join('');
     const quoteLine = quotes.length ? `来源原话有 ${quotes.length} 条在本会话采集单的产物里逐字找不到${quotes.length > RESEARCH_TASK_RULES.quoteShown ? `（列前 ${RESEARCH_TASK_RULES.quoteShown} 条）` : ''}：${shown}。` +
-      '来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。' : '';
-    if (!missing) return `本会话派过调研采集单，最终答复的${quoteLine}改好后重新写出完整的最终答复，写完再提问。`;
+      '来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。' +
+      '原话只能取自本会话采集单、综述单的产物，规划端自己用 web_fetch 抓的内容不算，缺的平台派采集单取回。' : '';
+    const reportLine = report ? `已验收的综述报告 ${report} 是这次调研的正式交付物，最终答复要写出它的路径（文件名或完整路径都可以）。` +
+      '聊天里只在「来源原话」「已核实事实」「个人看法」三个小标题下各写简短摘要并附报告路径；来源原话最多 5 条，从报告里逐字复制；' +
+      '不写报告里没有的事实或数字；日期用报告的时区；个人看法只引用前两节出现过的事实。' : '';
+    const extra = `${quoteLine ? `最终答复的${quoteLine}` : ''}${reportLine}`;
+    if (!missing) return `本会话派过调研采集单，${extra}改好后重新写出完整的最终答复，写完再提问。`;
     return `本会话派过调研采集单，最终答复还缺：${missing}。请先用文字写出最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
       '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +
-      `source_status 每个来源的状态照抄原值，不要意译。交付文件或向用户提问不能代替这份答复，写完再提问。${quoteLine ? `另外，${quoteLine}` : ''}`;
+      `source_status 每个来源的状态照抄原值，不要意译。交付文件或向用户提问不能代替这份答复，写完再提问。${extra ? `另外，${extra}` : ''}`;
   }
 
   function researchQuestionRefusal(agent) {
