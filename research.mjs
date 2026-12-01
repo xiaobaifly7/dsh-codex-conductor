@@ -265,7 +265,7 @@ function subtitleText(raw) {
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // URL 提取（答复侧与产物侧共用）：只认 ASCII 可见字符，遇到中文、破折号、省略号、中点、箭头、假名等任何非 ASCII 字符即截断。
 const RAW_URL = /https?:\/\/(?:[^\x00-\x20\x7f-\uffff<>"'`\[\]|\\]|\\[_*~()[\]-]|\[[0-9a-fA-F:]+\])+/gi;
-// markdown 链接常省掉 https://（如 e2e10 的 `](bun.com/blog/bun-v1.4.5)`，含可选 title）。
+// 采集产物里的 markdown 链接常省掉 https://（如 e2e10 的 `](bun.com/blog/bun-v1.4.5)`，含可选 title）。
 const MD_BARE_URL = /\]\(<?([a-z0-9](?:[a-z0-9-]*\.)+[a-z]{2,}(?:\/(?:[^\x00-\x20\x7f-\uffff<>"'`\[\]|\\()]|\\[_*~()[\]-]|\([^\x00-\x20\x7f-\uffff()]*\))*)?)>?(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?\)/gi;
 const LOCAL_EXT = /\.(?:md|json|jsonl|txt|log|py|js|mjs|ps1|yml|yaml|csv)$/i;
 const stripScheme = (url) => url.replace(/^https?:\/\//i, '');
@@ -318,7 +318,8 @@ const isInternalHost = (host) => {
   return !h || h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0' ||
     /^127(?:\.\d{1,3}){3}$/.test(h) || h === 'dsh.local' || h.endsWith('.dsh.local');
 };
-// 普通 URL 规范化：去掉末尾 /、# 片段、主机前 www./m./mobile./old.、twitter.com 统一成 x.com、路径 decodeURI、去掉常见跟踪参数（utm_*、si、s、t、ref）。
+// 普通 URL 规范化：去掉末尾 /、# 片段、主机前 www./m./mobile./old.、twitter.com 统一成 x.com、路径 decodeURI
+// （含非 ASCII 时从首个非 ASCII 字符截断并丢弃查询串，与纯 ASCII 的 RAW_URL 两侧一致）、去掉常见跟踪参数（utm_*、si、s、t、ref）。
 export function normalizeUrl(raw) {
   let u;
   try { u = new URL(raw); } catch { return; }
@@ -332,7 +333,13 @@ export function normalizeUrl(raw) {
   if (host === 'twitter.com' || host.startsWith('twitter.com:')) host = `x.com${host.slice('twitter.com'.length)}`;
   let pathname = u.pathname;
   try { pathname = decodeURI(pathname); } catch {}
-  return `${u.protocol}//${host}${pathname.replace(/\/+$/, '')}${u.search}`;
+  let search = u.search;
+  const nonAscii = pathname.search(/[^\x00-\x7f]/);
+  if (nonAscii >= 0) {
+    pathname = pathname.slice(0, nonAscii);
+    search = '';
+  }
+  return `${u.protocol}//${host}${pathname.replace(/\/+$/, '')}${search}`;
 }
 const isYmdDate = (s) => /^20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.test(s);
 const looksLikeYouTubeId = (id) =>
@@ -391,14 +398,7 @@ export function answerLinks(text) {
     if (item) found.push({ pos: offset, ...item });
     return '\u0001'.repeat(cut) + m.slice(cut);
   });
-  const afterMd = afterRaw.replace(MD_BARE_URL, (m, targetRaw, offset) => {
-    const target = trimUrl(targetRaw);
-    if (!target || (!target.includes('/') && LOCAL_EXT.test(target))) return m;
-    const item = classifyUrl(`https://${target}`);
-    if (item) found.push({ pos: offset, ...item });
-    return mask(m);
-  });
-  const bare = afterMd
+  const bare = afterRaw
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\x00-\x20\x7f-\uffff<>"'`)\]]+/gi, mask)
     .replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\x00-\x20\x7f-\uffff<>"'`)\]]+/g, mask)
     .replace(/[^\x00-\x20\x7f-\uffff<>"'`()[\]]+\.(?:md|json|jsonl|txt|log|py|js|mjs|ps1|yml|yaml|html|csv)\b/gi, mask);
@@ -418,6 +418,7 @@ export function answerLinks(text) {
     found.push({ pos: m.index, kind: 'hn', id: m[1] });
   }
   // 裸写 ID 逐行提取，绝不跨换行；支持同行用 、，,/和空格 连写的多个 ID。
+  const otherPlatform = /(?<![A-Za-z0-9_-])(?:reddit|x|twitter|youtube)(?![A-Za-z0-9_-])|推特|油管/i;
   let offset = 0;
   let inHnSection = false;
   const chain = (line, start, re, kind, ok = () => true) => {
@@ -430,7 +431,11 @@ export function answerLinks(text) {
     }
   };
   for (const line of bare.split('\n')) {
-    if (/^[ \t]*#{1,6}[ \t]/.test(line)) inHnSection = /hacker[ \t]*news|\bhn\b/i.test(line);
+    if (/^[ \t]*#{1,6}[ \t]/.test(line)) {
+      inHnSection = /hacker[ \t]*news|\bhn\b/i.test(line) && !otherPlatform.test(line);
+    } else if (/^\s*\*\*[^*\n]+\*\*\s*[:：]?\s*$/.test(line)) {
+      inHnSection = false;
+    }
     for (const re of [
       /视频(?:[ \t*（(\[_-]*(?:id|编号))?(?:[ \t]*[是为])?[ \t:：=（(\[`'"*·—#「-]*?(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/giu,
       /(?<![A-Za-z0-9_-])(?:youtube(?:[ \t]+video)?|video)(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=（(\[`'"*·—#「-]+?(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/giu,
@@ -458,14 +463,14 @@ export function answerLinks(text) {
         /^(?:[ \t*`'"）】」]*[、，,/和][ \t*`'"（(\[「:：=#·—-]*?|[ \t]+)(?<!\d)(\d{7,9})(?!\d)/u,
         'hn', (d) => !isYmdDate(d));
     };
-    for (const m of line.matchAll(/(?:hacker[ \t]*news|\bhn\b)[^\n]{0,12}?(?:评论|comment|story|item|帖子)(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{7,9})(?!\d)/giu)) {
+    for (const m of line.matchAll(/(?:hacker[ \t]*news|\bhn\b)[^\n]{0,12}?(?:评论|帖子|(?<![A-Za-z0-9])(?:comment|story|item)(?![A-Za-z0-9]))(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{7,9})(?!\d)/giu)) {
       addHn(m.index, m[1], m.index + m[0].length);
     }
     for (const m of line.matchAll(/(?:hacker[ \t]*news|\bhn\b)(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=#（(\[`'"*·—「-]+?(?<!\d)(\d{7,9})(?!\d)/giu)) {
       addHn(m.index, m[1], m.index + m[0].length);
     }
     if (inHnSection || hnHit) {
-      for (const m of line.matchAll(/(?:评论|comment|story|item|帖子)(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{7,9})(?!\d)/giu)) {
+      for (const m of line.matchAll(/(?:评论|帖子|(?<![A-Za-z0-9])(?:comment|story|item)(?![A-Za-z0-9]))(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{7,9})(?!\d)/giu)) {
         addHn(m.index, m[1], m.index + m[0].length);
       }
     }
@@ -559,7 +564,11 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
   try {
     for (const file of singles) read(file);
     for (const dir of unique) {
-      try { if (lstatSync(dir).isSymbolicLink()) { skipped.push({ file: dir, why: '目录是 junction 或符号链接，不跟进' }); continue; } } catch { continue; }
+      try { if (lstatSync(dir).isSymbolicLink()) { skipped.push({ file: dir, why: '目录是 junction 或符号链接，不跟进' }); continue; } }
+      catch (error) {
+        if (error?.code !== 'ENOENT') skipped.push({ file: dir, why: `目录读取失败（${error?.code ?? error?.message ?? 'unknown'}）` });
+        continue;
+      }
       walk(dir, 0);
     }
   } catch (error) {

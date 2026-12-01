@@ -755,12 +755,99 @@ test('link check round-1 review: FP-1..FP-5 pass without false bounces and FN-1.
       ['推文 2126716566196621637 和 9999999999999999991', ['9999999999999999991']],
     ]) assert.deepEqual(unverifiedLinks(line, [dir]), expected, `FN-2: ${line}`);
 
-    // FN-3：答复侧无协议头的普通 Markdown 编造链接必须查出，且不误查本机文件。
-    assert.deepEqual(
-      unverifiedLinks('[HTMX 4 官方指南](htmx.org/fake-nonexistent-essay) 和 [假博客](fake-blog.dev/post/999) 见 [报告](source-stats.md)', [dir]),
-      ['https://htmx.org/fake-nonexistent-essay', 'https://fake-blog.dev/post/999'],
-      'FN-3',
-    );
+    // 第 2 轮审查决定：答复侧不再提取无协议头的 markdown 链接（避免误抓图片、带点目录和代码表达式）。
+    for (const sample of [
+      '[假博客](fake-blog.dev/post/999)',
+      '![趋势](trend.png)',
+      '`handlers[name](event.target)`',
+      '[报告](htmx.research/report.md)',
+    ]) {
+      assert.deepEqual(answerLinks(sample), [], `no bare md link extraction: ${sample}`);
+      assert.deepEqual(unverifiedLinks(sample, [dir]), [], `no false bounce: ${sample}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('link check round-2 review: non-ASCII URL keys match both ways, HN section/keywords stay tight, and lstatSync errors skip', () => {
+  const { answerLinks, unverifiedLinks, normalizeUrl, readQuoteSources } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-review228-r2-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+
+    // 1. 非 ASCII URL 双向一致：decodeURI 后若含非 ASCII 字符，从首个非 ASCII 处截断并丢弃查询串。
+    const encDir = path.join(dir, 'encoded');
+    const decDir = path.join(dir, 'decoded');
+    mkdirSync(encDir);
+    mkdirSync(decDir);
+    writeFileSync(path.join(encDir, 'engine.json'), JSON.stringify({
+      grounding: [
+        { url: 'https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD?action=view' },
+        { url: 'https://en.wikipedia.org/wiki/Schr%C3%B6dinger' },
+      ],
+    }));
+    writeFileSync(path.join(decDir, 'report.md'), [
+      '参考：[人工智能](https://zh.wikipedia.org/wiki/人工智能)',
+      '物理：[Schrödinger](https://en.wikipedia.org/wiki/Schrödinger)',
+    ].join('\n'));
+    assert.equal(normalizeUrl('https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD?a=1'), 'https://zh.wikipedia.org/wiki');
+    assert.equal(normalizeUrl('https://en.wikipedia.org/wiki/Schr%C3%B6dinger'), 'https://en.wikipedia.org/wiki/Schr');
+    // 产物百分号编码 -> 答复写解码后的中文 / 重音
+    assert.deepEqual(unverifiedLinks('[人工智能](https://zh.wikipedia.org/wiki/人工智能)', [encDir]), [], 'encoded zh -> decoded zh');
+    assert.deepEqual(unverifiedLinks('[Schrödinger](https://en.wikipedia.org/wiki/Schrödinger)', [encDir]), [], 'encoded ö -> decoded ö');
+    // 产物中文 / 重音原文 -> 答复写百分号编码
+    assert.deepEqual(unverifiedLinks('https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD?action=edit', [decDir]), [], 'decoded zh -> encoded zh');
+    assert.deepEqual(unverifiedLinks('https://en.wikipedia.org/wiki/Schr%C3%B6dinger', [decDir]), [], 'decoded ö -> encoded ö');
+
+    // 2. HN 小节与英文关键词收紧：混合平台小标题不触发、纯加粗行重置、comment/story/item 加词边界。
+    const hnDir = path.join(dir, 'hn');
+    mkdirSync(hnDir);
+    writeFileSync(path.join(hnDir, 'engine.json'), JSON.stringify({
+      hn: [{ id: 50543134, url: 'https://news.ycombinator.com/item?id=50543134' }],
+    }));
+    const mixedHeading = [
+      '## 来源原话（Reddit / X / HN / YouTube）',
+      '- 某篇帖子 1200000 次浏览，引发社区讨论。',
+      '- 高赞评论 1500000 次展示。',
+      '### 推特与 HN 汇总',
+      '- 某条帖子 2345678 次转发。',
+      '### 油管和 Hacker News',
+      '- 某条评论 3456789 次播放。',
+    ].join('\n');
+    assert.deepEqual(answerLinks(mixedHeading), [], 'mixed-platform headings do not enable HN section');
+    assert.deepEqual(unverifiedLinks(mixedHeading, [hnDir]), [], 'R2-FP-5a');
+
+    const boldReset = [
+      '### Hacker News',
+      '- 帖子 50543134 讨论了 HTMX 4。',
+      '',
+      '**已核实事实**',
+      '- 官方统计该帖子 1200000 次阅读。',
+      '',
+      '### HN',
+      '- 帖子 50543134 讨论了 HTMX 4。',
+      '**个人看法**：',
+      '- 某篇评论 2345678 次曝光。',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(boldReset, [hnDir]), [], 'R2-FP-5b bold line resets HN section');
+
+    const wordBoundary = [
+      '### Hacker News',
+      '- The project history 1000000 lines of code was discussed.',
+      '- backstory 1234567 and workitem 7654321.',
+      '- Hacker News history 1000000.',
+    ].join('\n');
+    assert.deepEqual(answerLinks(wordBoundary), [], 'history/backstory/workitem do not match story/item');
+    assert.deepEqual(unverifiedLinks(wordBoundary, [hnDir]), [], 'R2-FP-5c word boundary');
+
+    // 3. readQuoteSources 对 lstatSync 非 ENOENT 错误记入 skipped（ENOENT 不记）。
+    const missingDir = path.join(dir, 'does-not-exist');
+    assert.deepEqual(readQuoteSources([hnDir, missingDir]).skipped, [], 'ENOENT on root dir not in skipped');
+    const badPath = path.join(dir, 'bad\u0000dir');
+    const res = readQuoteSources([hnDir, badPath]);
+    assert.equal(res.keys.length, 1);
+    assert.ok(res.skipped.some(s => s.file.includes('bad\u0000dir') && s.why.includes('目录读取失败')), JSON.stringify(res.skipped));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
