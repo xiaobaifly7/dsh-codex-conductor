@@ -54,7 +54,7 @@ export const RESEARCH_TASK_RULES = {
   quoteShown: 5,
   // 最终答复链接和 ID 核对（e2e12 必须修 1）：退回时列前几个；普通 URL 规范化去掉这些跟踪参数。
   linkShown: 5,
-  trackingParam: /^(?:utm_.*|si|s|t)$/i,
+  trackingParam: /^(?:utm_.*|si|s|t|ref)$/i,
   // 字幕类 JSON 按段存（{text, start|offset|duration} 数组），跨段的原话逐字找不到：各段 text 用空格拼起来再比（e2e10 6 条）。
   subtitleTiming: ['start', 'offset', 'duration'],
   // 综述单：任务书开头写明综述、汇总或调研报告（决定 A）。
@@ -263,18 +263,36 @@ function subtitleText(raw) {
 }
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const RAW_URL = /https?:\/\/(?:[^\s<>"'`\[\]|\\\u3000-\u303f\uff00-\uffef\u2018-\u201f\u4e00-\u9fff]|\\[_*~()[\]]|\[[0-9a-fA-F:]+\])+/gi;
-// 采集产物里的 markdown 链接常省掉 https://（如 e2e10 engine.json 的 `](bun.com/blog/bun-v1.4.5)`）。
-const MD_BARE_URL = /\]\(<?([a-z0-9](?:[a-z0-9-]*\.)+[a-z]{2,}(?:\/(?:[^\s<>"'`\[\]|\\\u3000-\u303f\uff00-\uffef\u2018-\u201f\u4e00-\u9fff()]|\([^\s()]*\))*)?)>?\)/gi;
+// URL 提取（答复侧与产物侧共用）：只认 ASCII 可见字符，遇到中文、破折号、省略号、中点、箭头、假名等任何非 ASCII 字符即截断。
+const RAW_URL = /https?:\/\/(?:[^\x00-\x20\x7f-\uffff<>"'`\[\]|\\]|\\[_*~()[\]-]|\[[0-9a-fA-F:]+\])+/gi;
+// markdown 链接常省掉 https://（如 e2e10 的 `](bun.com/blog/bun-v1.4.5)`，含可选 title）。
+const MD_BARE_URL = /\]\(<?([a-z0-9](?:[a-z0-9-]*\.)+[a-z]{2,}(?:\/(?:[^\x00-\x20\x7f-\uffff<>"'`\[\]|\\()]|\\[_*~()[\]-]|\([^\x00-\x20\x7f-\uffff()]*\))*)?)>?(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?\)/gi;
 const LOCAL_EXT = /\.(?:md|json|jsonl|txt|log|py|js|mjs|ps1|yml|yaml|csv)$/i;
 const stripScheme = (url) => url.replace(/^https?:\/\//i, '');
+function cutParenDepth(raw) {
+  let depth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === '\\' && i + 1 < raw.length) { i++; continue; }
+    if (raw[i] === '(') depth++;
+    else if (raw[i] === ')') {
+      if (depth === 0) return i;
+      depth--;
+    }
+  }
+  return raw.length;
+}
 function trimUrl(raw) {
-  let url = raw.replace(/\\([_*~()[\]])/g, '$1');
+  let url = raw.slice(0, cutParenDepth(raw)).replace(/\\([_*~()[\]-])/g, '$1');
+  let depth = 0;
+  for (let i = 0; i < url.length; i++) {
+    if (url[i] === '(') depth++;
+    else if (url[i] === ')') depth--;
+  }
+  while (depth > 0 && url.endsWith('(')) { url = url.slice(0, -1); depth--; }
   let prev;
   do {
     prev = url;
-    url = url.replace(/(?:\*\*|__|[*`\]}>.,;:!?'"~]+)$/, '');
-    while (url.endsWith(')') && (url.match(/\)/g)?.length ?? 0) > (url.match(/\(/g)?.length ?? 0)) url = url.slice(0, -1);
+    url = url.replace(/(?:\*\*|[*`\]}>.,;:!?'"~]+)$/, '');
   } while (url !== prev);
   return url;
 }
@@ -300,7 +318,7 @@ const isInternalHost = (host) => {
   return !h || h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0' ||
     /^127(?:\.\d{1,3}){3}$/.test(h) || h === 'dsh.local' || h.endsWith('.dsh.local');
 };
-// 普通 URL 规范化：去掉末尾 /、# 片段和常见跟踪参数（utm_*、si、s、t），参数按 key 排序。
+// 普通 URL 规范化：去掉末尾 /、# 片段、主机前 www./m./mobile./old.、twitter.com 统一成 x.com、路径 decodeURI、去掉常见跟踪参数（utm_*、si、s、t、ref）。
 export function normalizeUrl(raw) {
   let u;
   try { u = new URL(raw); } catch { return; }
@@ -310,10 +328,16 @@ export function normalizeUrl(raw) {
     if (RESEARCH_TASK_RULES.trackingParam.test(k)) u.searchParams.delete(k);
   }
   u.searchParams.sort();
-  return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+  let host = u.host.toLowerCase().replace(/^(?:www\.|m\.|mobile\.|old\.)/, '');
+  if (host === 'twitter.com' || host.startsWith('twitter.com:')) host = `x.com${host.slice('twitter.com'.length)}`;
+  let pathname = u.pathname;
+  try { pathname = decodeURI(pathname); } catch {}
+  return `${u.protocol}//${host}${pathname.replace(/\/+$/, '')}${u.search}`;
 }
+const isYmdDate = (s) => /^20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.test(s);
 const looksLikeYouTubeId = (id) =>
   /^[A-Za-z0-9_-]{11}$/.test(id) && /[A-Za-z]/.test(id) &&
+  !/^[A-Z][a-z]{2}-\d{2}-\d{4}$/i.test(id) && !/^\d{2}-[A-Z][a-z]{2}-\d{4}$/i.test(id) && !/\d{4}-\d{2}-\d{2}/.test(id) &&
   (/\d/.test(id) || (/[a-z]/.test(id) && /[A-Z]/.test(id) && !/^[A-Z][a-z_-]{10}$/.test(id)));
 
 function classifyUrl(raw) {
@@ -338,6 +362,10 @@ function classifyUrl(raw) {
     const m = u.pathname.match(/\/status(?:es)?\/(\d+)(?:\/|$)/i);
     if (m) return { kind: 'x', id: m[1] };
   }
+  if (host === 'redd.it') {
+    const m = u.pathname.match(/^\/([a-z0-9]+)(?:\/|$)/i);
+    if (m) return { kind: 'reddit', id: m[1].toLowerCase() };
+  }
   if (host === 'reddit.com' || host.endsWith('.reddit.com')) {
     const m = u.pathname.match(/\/comments\/([a-z0-9]+)(?:\/|$)/i);
     if (m) return { kind: 'reddit', id: m[1].toLowerCase() };
@@ -355,44 +383,93 @@ function classifyUrl(raw) {
 export function answerLinks(text) {
   const str = decodeEntities(text);
   const found = [];
-  for (const m of str.matchAll(RAW_URL)) {
-    const item = classifyUrl(trimUrl(m[0]));
-    if (item) found.push({ pos: m.index, ...item });
-  }
-  // 裸写 ID（如 e2e12 的“视频 -mQdbA58Ysk”“推文 2126716566196621637”“评论 50543134”）：
-  // 先等长遮掉 URL、其他协议链接、本机/UNC 路径和带扩展名的文件名，保持字符偏移不变以便按出现顺序去重。
-  const mask = (s) => ' '.repeat(s.length);
-  const bare = str
-    .replace(RAW_URL, mask)
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`)\]]+/gi, mask)
-    .replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\s<>"'`)\]]+/g, mask)
-    .replace(/[^\s<>"'`()[\]]+\.(?:md|json|jsonl|txt|log|py|js|mjs|ps1|yml|yaml|html|csv)\b/gi, mask);
-  for (const m of bare.matchAll(/(?:(?<![A-Za-z0-9.-])youtu\.be\/|(?<![A-Za-z0-9-])youtube(?:-nocookie)?\.com\/(?:watch\?[^\s<>"'`)\]]{0,200}\bv=|(?:shorts|embed|live)\/))([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/gi)) {
+  // 用非分隔、非 ID 字符 \u0001 等长遮挡已识别 URL/路径/文件名，保持偏移不变且防止标签跨过链接误抓后面的词。
+  const mask = (s) => '\u0001'.repeat(s.length);
+  const afterRaw = str.replace(RAW_URL, (m, offset) => {
+    const cut = cutParenDepth(m);
+    const item = classifyUrl(trimUrl(m));
+    if (item) found.push({ pos: offset, ...item });
+    return '\u0001'.repeat(cut) + m.slice(cut);
+  });
+  const afterMd = afterRaw.replace(MD_BARE_URL, (m, targetRaw, offset) => {
+    const target = trimUrl(targetRaw);
+    if (!target || (!target.includes('/') && LOCAL_EXT.test(target))) return m;
+    const item = classifyUrl(`https://${target}`);
+    if (item) found.push({ pos: offset, ...item });
+    return mask(m);
+  });
+  const bare = afterMd
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\x00-\x20\x7f-\uffff<>"'`)\]]+/gi, mask)
+    .replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\x00-\x20\x7f-\uffff<>"'`)\]]+/g, mask)
+    .replace(/[^\x00-\x20\x7f-\uffff<>"'`()[\]]+\.(?:md|json|jsonl|txt|log|py|js|mjs|ps1|yml|yaml|html|csv)\b/gi, mask);
+  for (const m of bare.matchAll(/(?:(?<![A-Za-z0-9.-])youtu\.be\/|(?<![A-Za-z0-9-])youtube(?:-nocookie)?\.com\/(?:watch\?[^\x00-\x20\x7f-\uffff<>"'`)\]]{0,200}\bv=|(?:shorts|embed|live)\/))([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/gi)) {
     found.push({ pos: m.index, kind: 'youtube', id: m[1] });
   }
-  for (const m of bare.matchAll(/(?<![A-Za-z0-9-])(?:x|twitter)\.com\/[^\s<>"'`)\]]{1,80}\/status(?:es)?\/(\d+)(?!\d)/gi)) {
+  for (const m of bare.matchAll(/(?<![A-Za-z0-9-])(?:x|twitter)\.com\/[^\x00-\x20\x7f-\uffff<>"'`)\]]{1,80}\/status(?:es)?\/(\d+)(?!\d)/gi)) {
     found.push({ pos: m.index, kind: 'x', id: m[1] });
   }
-  for (const m of bare.matchAll(/(?<![A-Za-z0-9-])reddit\.com\/(?:r\/[^\s/]{1,60}\/)?comments\/([a-z0-9]+)(?![a-z0-9])/gi)) {
+  for (const m of bare.matchAll(/(?<![A-Za-z0-9-])reddit\.com\/(?:r\/[^\x00-\x20\x7f-\uffff/]{1,60}\/)?comments\/([a-z0-9]+)(?![a-z0-9])/gi)) {
     found.push({ pos: m.index, kind: 'reddit', id: m[1].toLowerCase() });
   }
-  for (const m of bare.matchAll(/(?<![A-Za-z0-9.-])news\.ycombinator\.com\/item\?[^\s<>"'`)\]]{0,200}\bid=(\d+)(?!\d)/gi)) {
+  for (const m of bare.matchAll(/(?<![A-Za-z0-9.-])redd\.it\/([a-z0-9]+)(?![a-z0-9.])/gi)) {
+    found.push({ pos: m.index, kind: 'reddit', id: m[1].toLowerCase() });
+  }
+  for (const m of bare.matchAll(/(?<![A-Za-z0-9.-])news\.ycombinator\.com\/item\?[^\x00-\x20\x7f-\uffff<>"'`)\]]{0,200}\bid=(\d+)(?!\d)/gi)) {
     found.push({ pos: m.index, kind: 'hn', id: m[1] });
   }
-  for (const m of bare.matchAll(/视频(?:\s*(?:id|编号))?(?:\s*[是为])?[\s:：=（(\[`'"]*(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/giu)) {
-    if (looksLikeYouTubeId(m[1])) found.push({ pos: m.index, kind: 'youtube', id: m[1] });
-  }
-  for (const m of bare.matchAll(/(?<![A-Za-z0-9_-])(?:youtube(?:\s+video)?|video)(?:[\s_-]*id)?[\s:：=（(\[`'"]+(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/giu)) {
-    if (looksLikeYouTubeId(m[1])) found.push({ pos: m.index, kind: 'youtube', id: m[1] });
-  }
-  for (const m of bare.matchAll(/(?:推文|(?<![A-Za-z0-9_-])tweet)(?:\s*(?:id|编号))?(?:\s*[是为])?[\s:：=#（(\[`'"]*(?<!\d)(\d{15,20})(?!\d)/giu)) {
-    found.push({ pos: m.index, kind: 'x', id: m[1] });
-  }
-  for (const m of bare.matchAll(/(?:hacker\s*news|\bhn\b)[^\n]*?(?:评论|comment|story|item|帖子|id)[\s:：=#（(\[`'"]*(?<!\d)(\d{7,9})(?!\d)/giu)) {
-    found.push({ pos: m.index, kind: 'hn', id: m[1] });
-  }
-  for (const m of bare.matchAll(/(?:hacker\s*news|\bhn\b)[\s:：=#（(\[`'"]+(?<!\d)(\d{7,9})(?!\d)/giu)) {
-    found.push({ pos: m.index, kind: 'hn', id: m[1] });
+  // 裸写 ID 逐行提取，绝不跨换行；支持同行用 、，,/和空格 连写的多个 ID。
+  let offset = 0;
+  let inHnSection = false;
+  const chain = (line, start, re, kind, ok = () => true) => {
+    let cursor = start;
+    for (;;) {
+      const next = line.slice(cursor).match(re);
+      if (!next || !ok(next[1])) break;
+      found.push({ pos: offset + cursor, kind, id: next[1] });
+      cursor += next[0].length;
+    }
+  };
+  for (const line of bare.split('\n')) {
+    if (/^[ \t]*#{1,6}[ \t]/.test(line)) inHnSection = /hacker[ \t]*news|\bhn\b/i.test(line);
+    for (const re of [
+      /视频(?:[ \t*（(\[_-]*(?:id|编号))?(?:[ \t]*[是为])?[ \t:：=（(\[`'"*·—#「-]*?(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/giu,
+      /(?<![A-Za-z0-9_-])(?:youtube(?:[ \t]+video)?|video)(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=（(\[`'"*·—#「-]+?(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/giu,
+    ]) {
+      for (const m of line.matchAll(re)) {
+        if (!looksLikeYouTubeId(m[1])) continue;
+        found.push({ pos: offset + m.index, kind: 'youtube', id: m[1] });
+        chain(line, m.index + m[0].length,
+          /^(?:[ \t*`'"）】」]*[、，,/和][ \t*`'"（(\[「-]*?|[ \t]+)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/u,
+          'youtube', looksLikeYouTubeId);
+      }
+    }
+    for (const m of line.matchAll(/(?:推文|(?<![A-Za-z0-9_-])tweet|(?<![A-Za-z0-9_-])(?:x|twitter)[ \t*·—-]{1,4}(?:帖子|推文|post|status))(?:[ \t*（(\[_-]*(?:id|编号))?(?:[ \t]*[是为])?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{15,20})(?!\d)/giu)) {
+      found.push({ pos: offset + m.index, kind: 'x', id: m[1] });
+      chain(line, m.index + m[0].length,
+        /^(?:[ \t*`'"）】」]*(?:[、，,/和]|(?:推文|tweet)(?:[ \t_-]*(?:id|编号))?)[ \t*`'"（(\[「:：=#·—-]*?|[ \t]+)(?<!\d)(\d{15,20})(?!\d)/iu,
+        'x');
+    }
+    let hnHit = false;
+    const addHn = (pos, id, end) => {
+      if (isYmdDate(id)) return;
+      hnHit = true;
+      found.push({ pos: offset + pos, kind: 'hn', id });
+      chain(line, end,
+        /^(?:[ \t*`'"）】」]*[、，,/和][ \t*`'"（(\[「:：=#·—-]*?|[ \t]+)(?<!\d)(\d{7,9})(?!\d)/u,
+        'hn', (d) => !isYmdDate(d));
+    };
+    for (const m of line.matchAll(/(?:hacker[ \t]*news|\bhn\b)[^\n]{0,12}?(?:评论|comment|story|item|帖子)(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{7,9})(?!\d)/giu)) {
+      addHn(m.index, m[1], m.index + m[0].length);
+    }
+    for (const m of line.matchAll(/(?:hacker[ \t]*news|\bhn\b)(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=#（(\[`'"*·—「-]+?(?<!\d)(\d{7,9})(?!\d)/giu)) {
+      addHn(m.index, m[1], m.index + m[0].length);
+    }
+    if (inHnSection || hnHit) {
+      for (const m of line.matchAll(/(?:评论|comment|story|item|帖子)(?:[ \t*（(\[_-]*(?:id|编号))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{7,9})(?!\d)/giu)) {
+        addHn(m.index, m[1], m.index + m[0].length);
+      }
+    }
+    offset += line.length + 1;
   }
   found.sort((a, b) => a.pos - b.pos);
   const seen = new Map();
@@ -414,10 +491,11 @@ function quoteFileEntry(file, { mtimeMs, size }) {
   const raw = readFileSync(file, 'utf8');
   const text = /\.jsonl?$/i.test(file) ? unescapeJson(unescapeJson(raw)) : raw;
   const key = compareKey(text) + (/\.json$/i.test(file) ? subtitleText(raw) : '');
+  const linkText = text.replace(/\\([_\-*~()[\]])/g, '$1');
   const urls = productUrlKeys(text);
-  let chars = key.length + text.length;
+  let chars = key.length + linkText.length;
   for (const u of urls) chars += u.length;
-  const entry = { stamp, key, text, urls, chars };
+  const entry = { stamp, key, text: linkText, urls, chars };
   if (hit) quoteCacheChars -= hit.chars;
   quoteCache.delete(file);
   quoteCache.set(file, entry);
@@ -460,11 +538,17 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
       texts.push(entry.text);
       urls.push(entry.urls);
       bytes += stat.size;
-    } catch {}
+    } catch (error) {
+      if (error?.code !== 'ENOENT') skipped.push({ file, why: `读取失败（${error?.code ?? error?.message ?? 'unknown'}）` });
+    }
   };
   const walk = (dir, depth) => {
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = readdirSync(dir, { withFileTypes: true }); }
+    catch (error) {
+      if (error?.code !== 'ENOENT') skipped.push({ file: dir, why: `目录读取失败（${error?.code ?? error?.message ?? 'unknown'}）` });
+      return;
+    }
     for (const entry of entries) {
       const file = path.win32.join(dir, entry.name);
       if (entry.isDirectory()) {

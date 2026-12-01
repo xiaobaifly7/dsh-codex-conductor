@@ -5738,6 +5738,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   function researchFinalCheck(agent, text, idle) {
     const entry = researchPending.get(agent?.id);
     if (!entry) return;
+    // 已退回 2 次且后台空闲时无论合格与否都会清标记放行，直接短路，不再同步读盘。
+    if (idle && (entry.bounces ?? 0) >= 2) {
+      researchPending.delete(agent.id);
+      saveResearch();
+      return;
+    }
     const headings = missingResearchHeadings(text);
     const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
     // 决定 A：派过综述单且已验收的，正式交付物是那份报告，最终答复要写出它的路径（文件名或完整路径）。

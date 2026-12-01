@@ -560,7 +560,7 @@ test('final answer links and platform IDs must appear in this session\'s researc
     assert.deepEqual(unverifiedLinks(tracked, [dir]), []);
     assert.equal(normalizeUrl('https://example.com/a/?utm_source=x&si=1&s=2&t=3&k=v#frag'), 'https://example.com/a?k=v');
     assert.deepEqual(unverifiedLinks('见 https://www.infoworld.com/article/9999999/fake.html?utm_source=x 与 https://example.com/posts/htmx', [dir]),
-      ['https://www.infoworld.com/article/9999999/fake.html', 'https://example.com/posts/htmx']);
+      ['https://infoworld.com/article/9999999/fake.html', 'https://example.com/posts/htmx']);
 
     // 4. x.com 和 twitter.com 写法不同但 ID 相同，能通过；不同 ID 或截断 ID 查出。
     const crossDomainX = [
@@ -605,6 +605,163 @@ test('final answer links and platform IDs must appear in this session\'s researc
     assert.deepEqual(unverifiedLinks('https://youtu.be/CacheHit123', [dir]), ['CacheHit123'], 're-read after mtime changed');
   } finally {
     Object.assign(rules, saved);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('link check round-1 review: FP-1..FP-5 pass without false bounces and FN-1..FN-3 catch fabricated IDs/links', () => {
+  const { answerLinks, unverifiedLinks } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-review228-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    writeFileSync(path.join(dir, 'engine.json'), JSON.stringify({
+      youtube: [
+        { id: '-k9B7KA50aU', title: 'HTMX 4 Deep Dive', url: 'https://www.youtube.com/watch?v=-k9B7KA50aU' },
+        { id: 'zDw_DxM5GlI', title: 'HTMX Tips', url: 'https://youtu.be/zDw_DxM5GlI' },
+        { id: 'abc123456__', title: 'Double Underscore Ending', url: 'https://www.youtube.com/watch?v=abc123456__&feature=share' },
+      ],
+      x: [
+        { id: '2126716566196621637', author_url: 'https://twitter.com/Yafet_Tim', url: 'https://twitter.com/Yafet_Tim/status/2126716566196621637' },
+      ],
+      hn: [
+        { id: 50543134, date: '2026-12-01', url: 'https://news.ycombinator.com/item?id=50543134' },
+      ],
+      grounding: [
+        { url: 'https://www.infoworld.com/article/4081234/htmx-4-html-first.html/' },
+        { url: 'https://www.htmx.org/essays/locality-of-behaviour/' },
+        { url: 'https://en.wikipedia.org/wiki/HTMX_(library)' },
+        { url: 'https://zenn.dev/foo/articles/bar' },
+        { url: 'https://blog.example.com/post?ref=hackernews' },
+      ],
+    }));
+    // FP-1a 的技术词放进产物；日期（Nov-09-2026、20261201、20261130）和文件名/域名（v1_20261109.mp4、cloudflare1.com）不放进产物。
+    writeFileSync(path.join(dir, 'reddit.md'), [
+      'Subreddit: https://www.reddit.com/r/htmx/',
+      'Post: https://www.reddit.com/r/htmx/comments/1y9b15n/htmx_4_discussion/',
+      'Reddit Fancy-Pants escaped YT link: https://youtu.be/Esc\\_YtId123',
+      'Reddit escaped hyphen link: https://example.com/htmx\\-4',
+      'Markdown bare URL with title: [Bun v1.4.5](bun.com/blog/bun-v1.4.5 "Bun release")',
+      'Notes: DeepSeek-V3, WebAssembly, TailwindCSS, ReactNative, GPT-4o-mini on 2026-11-09.',
+    ].join('\n'));
+
+    // FP-1a：技术词在产物里通过；日期 Nov-09-2026 不在产物里也不被当成 YouTube ID。
+    const fp1a = '该视频 DeepSeek-V3 实测与视频 WebAssembly 对比，YouTube（TailwindCSS 社区讨论），YouTube (Nov-09-2026)，视频 ReactNative 评测，视频 GPT-4o-mini 对比。';
+    assert.equal(answerLinks(fp1a).some(x => x.id === 'Nov-09-2026'), false, 'Nov-09-2026 excluded as date');
+    assert.deepEqual(unverifiedLinks(fp1a, [dir]), [], 'FP-1a');
+
+    // FP-1b：跨换行不匹配。
+    const fp1b = '### YouTube\nDeepSeek-V3 讨论较少，无新增视频。\n\n### HN\n20261201 汇总见报告。';
+    assert.deepEqual(answerLinks(fp1b), [], 'FP-1b extracted');
+    assert.deepEqual(unverifiedLinks(fp1b, [dir]), [], 'FP-1b');
+
+    // FP-1c：URL 遮挡后不跨链接抓后面的词。
+    const fp1c = 'YouTube https://www.youtube.com/watch?v=-k9B7KA50aU (WebAssembly)';
+    assert.deepEqual(answerLinks(fp1c), [{ kind: 'youtube', id: '-k9B7KA50aU' }], 'FP-1c extracted');
+    assert.deepEqual(unverifiedLinks(fp1c, [dir]), [], 'FP-1c');
+
+    // FP-1d：后接 .字母或数字 的文件名/域名不抓。
+    const fp1d = '本地录屏见视频 v1_20261109.mp4，说明见 YouTube: cloudflare1.com';
+    assert.deepEqual(answerLinks(fp1d), [], 'FP-1d extracted');
+    assert.deepEqual(unverifiedLinks(fp1d, [dir]), [], 'FP-1d');
+
+    // FP-2a：HN 排除 8 位 YYYYMMDD 日期与超出 12 字/泛 id。
+    const fp2a = 'Hacker News 评论（20261201）汇总；HN 帖子 20261130 讨论；HN（20261201）统计；HN 讨论提到 GitHub issue id 12345678。';
+    assert.deepEqual(answerLinks(fp2a), [], 'FP-2a extracted');
+    assert.deepEqual(unverifiedLinks(fp2a, [dir]), [], 'FP-2a');
+
+    // FP-2b：HN 不跨 masked URL 抓括号内数字。
+    const fp2b = 'Hacker News 评论 https://news.ycombinator.com/item?id=50543134 (20261201)';
+    assert.deepEqual(answerLinks(fp2b), [{ kind: 'hn', id: '50543134' }], 'FP-2b extracted');
+    assert.deepEqual(unverifiedLinks(fp2b, [dir]), [], 'FP-2b');
+
+    // FP-3a：非 ASCII 排版符号紧跟 URL 时正确截断。
+    const fp3a = [
+      'https://www.infoworld.com/article/4081234/htmx-4-html-first.html——详见原文',
+      'https://www.youtube.com/watch?v=-k9B7KA50aU—BugBytes',
+      'https://news.ycombinator.com/item?id=50543134—sgt',
+      'https://www.infoworld.com/article/4081234/htmx-4-html-first.html…',
+      'https://www.infoworld.com/article/4081234/htmx-4-html-first.html·2026-11-09',
+      'https://www.infoworld.com/article/4081234/htmx-4-html-first.html→核心结论',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(fp3a, [dir]), [], 'FP-3a');
+
+    // FP-3b：[text](url)(note) 从左往右按括号深度截断。
+    const fp3b = [
+      '[InfoWorld](https://www.infoworld.com/article/4081234/htmx-4-html-first.html)(2026-11-09)',
+      '[BugBytes](https://www.youtube.com/watch?v=-k9B7KA50aU)(2026-11-09)',
+      '[InfoWorld](https://www.infoworld.com/article/4081234/htmx-4-html-first.html)(注)',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(fp3b, [dir]), [], 'FP-3b');
+
+    // FP-3c：日文假名紧跟 URL 时截断。
+    assert.deepEqual(unverifiedLinks('参考 https://zenn.dev/foo/articles/barの解説', [dir]), [], 'FP-3c');
+
+    // FP-4a：产物侧 markdown 反斜杠转义（\_、\-）去掉后再比对。
+    assert.deepEqual(unverifiedLinks('https://youtu.be/Esc_YtId123 和 https://example.com/htmx-4', [dir]), [], 'FP-4a');
+
+    // FP-4b：结尾为 __ 的 11 位 YouTube ID 不被误截。
+    assert.deepEqual(unverifiedLinks('https://youtu.be/abc123456__', [dir]), [], 'FP-4b');
+
+    // FP-5a：x.com 与 twitter.com 非 status 主页链接互换通过。
+    assert.deepEqual(unverifiedLinks('作者主页：https://x.com/Yafet_Tim', [dir]), [], 'FP-5a');
+
+    // FP-5b：redd.it 短链归为 reddit 类；reddit.com 与 www./old. 变体通过。
+    assert.deepEqual(unverifiedLinks('短链 https://redd.it/1y9b15n 与子版块 https://reddit.com/r/htmx 与 https://old.reddit.com/r/htmx', [dir]), [], 'FP-5b');
+
+    // FP-5c：www. 差异、ref 跟踪参数、%28/%29 路径解码、带 title 的无协议头 markdown 链接。
+    const fp5c = [
+      'https://htmx.org/essays/locality-of-behaviour/',
+      'https://blog.example.com/post',
+      '[HTMX](https://en.wikipedia.org/wiki/HTMX_%28library%29)',
+      'https://bun.com/blog/bun-v1.4.5',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(fp5c, [dir]), [], 'FP-5c');
+
+    // FN-1a：Markdown 加粗、括号（ID:）、中文引号、中点、破折号、# 等写法的编造 YouTube 裸 ID 必须查出。
+    for (const line of [
+      '**视频**：-mQdbA58Ysk',
+      '视频 **-mQdbA58Ysk**',
+      '视频（ID: -mQdbA58Ysk）',
+      '视频「-mQdbA58Ysk」',
+      'YouTube · -mQdbA58Ysk',
+      'YouTube — -mQdbA58Ysk',
+      '视频 # -mQdbA58Ysk',
+      'video_id: -mQdbA58Ysk',
+    ]) assert.deepEqual(unverifiedLinks(line, [dir]), ['-mQdbA58Ysk'], `FN-1a: ${line}`);
+
+    // FN-1b：Markdown 加粗、括号（ID:）、tweet_id、X 帖子等写法的编造 X 裸 ID 必须查出。
+    for (const line of [
+      '**推文**：9999999999999999991',
+      '推文 **9999999999999999991**',
+      '推文（ID: 9999999999999999991）',
+      'tweet_id: 9999999999999999991',
+      'X 帖子 9999999999999999991',
+    ]) assert.deepEqual(unverifiedLinks(line, [dir]), ['9999999999999999991'], `FN-1b: ${line}`);
+
+    // FN-1c：Markdown 加粗或小标题下的编造 HN 裸 ID 必须查出。
+    for (const [sample, expected] of [
+      ['Hacker News · **评论** 99999991', ['99999991']],
+      ['Hacker News · 评论 **99999991**', ['99999991']],
+      ['### Hacker News\n- sgt · 评论 99999992', ['99999992']],
+    ]) assert.deepEqual(unverifiedLinks(sample, [dir]), expected, `FN-1c: ${sample}`);
+
+    // FN-2：同一行多个裸 ID，第 2 个起编造 ID 必须查出。
+    for (const [line, expected] of [
+      ['Hacker News 帖子 50543134 下，评论 99999991 说 htmx 4 很好', ['99999991']],
+      ['Hacker News 评论 50543134、评论 99999992', ['99999992']],
+      ['视频 -k9B7KA50aU、-mQdbA58Ysk', ['-mQdbA58Ysk']],
+      ['视频 -k9B7KA50aU / -mQdbA58Ysk', ['-mQdbA58Ysk']],
+      ['推文 2126716566196621637、9999999999999999991', ['9999999999999999991']],
+      ['推文 2126716566196621637 和 9999999999999999991', ['9999999999999999991']],
+    ]) assert.deepEqual(unverifiedLinks(line, [dir]), expected, `FN-2: ${line}`);
+
+    // FN-3：答复侧无协议头的普通 Markdown 编造链接必须查出，且不误查本机文件。
+    assert.deepEqual(
+      unverifiedLinks('[HTMX 4 官方指南](htmx.org/fake-nonexistent-essay) 和 [假博客](fake-blog.dev/post/999) 见 [报告](source-stats.md)', [dir]),
+      ['https://htmx.org/fake-nonexistent-essay', 'https://fake-blog.dev/post/999'],
+      'FN-3',
+    );
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
