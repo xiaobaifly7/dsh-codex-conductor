@@ -10241,10 +10241,10 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
       // 改代码的单 scope 是早就有的目录（这里用临时目录的上一级），不算本会话新建。
       await h.tools.codex_run.execute({ ...RUN, task: '在 a.py 里修好 bug', write: true, scope: [path.dirname(dir)] }, { agent });
       // 产物在派单之后写出：核对只读第一次派调研单之后改过的文件（0.9.226）。
-      writeFileSync(path.join(reddit, 'quotes.md'), "> in some ways zed's diff is better\n\n      thus i haven't launched vscode for months.");
-      writeFileSync(path.join(synth, 'report.md'), '> Jason from the Longbridge team is basically periodically publishing a snapshot');
+      writeFileSync(path.join(reddit, 'quotes.md'), "> in some ways zed's diff is better\n\n      thus i haven't launched vscode for months.\nhttps://www.reddit.com/r/ZedEditor/comments/1y9308g/");
+      writeFileSync(path.join(synth, 'report.md'), '> Jason from the Longbridge team is basically periodically publishing a snapshot\n— u/anxxa · 2026-11-28 · https://www.reddit.com/r/ZedEditor/comments/1y9308g/');
       const answer = (quote, turn) => ({ type: 'assistant/message', time: 3, data: { turn, message: { content: [{ type: 'text', text:
-        `## 来源原话\n> ${quote}\n> —— u/DinTaiFung\n> Jason from the Longbridge team is basically periodically publishing\n## 已核实事实\n10 帖。\n## 个人看法\n推断。` }] } } });
+        `## 来源原话\n> ${quote}\n— u/DinTaiFung · 2026-11-28 · https://www.reddit.com/r/ZedEditor/comments/1y9308g/\n> Jason from the Longbridge team is basically periodically publishing\n— u/anxxa · 2026-11-28 · https://www.reddit.com/r/ZedEditor/comments/1y9308g/\n## 已核实事实\n10 帖。\n## 个人看法\n推断。` }] } } });
       return { h, log, steered, answer, stop: (turn) => h.handlers['agent/turn-stopping']({ agent, turn }),
         pending: () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id] };
     };
@@ -10260,7 +10260,7 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
     assert.equal(changed.steered.length, 2, 'the same two-bounce limit as the heading check');
     const text = changed.steered[0].content[0].text;
     assert.match(text, /最终答复的来源原话有 1 条在本会话采集单的产物里逐字找不到：「in some ways zed's diff is better\. thus i haven't launched vscode for months\.」。/);
-    assert.match(text, /来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。/);
+    assert.match(text, /来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；中文译文放在出处行之后，单独一行写（译：……），不要写进 > 行或「」里；窗口外的内容不写进结论和个人看法。/);
     assert.doesNotMatch(text, /还缺/);
     assert.equal(changed.pending(), undefined, 'cleared after two bounces');
     // 逐字照抄（换行折叠成空格）的答复一次通过，标记清除。
@@ -10301,9 +10301,9 @@ test('an accepted summary report must be named in the final answer; the runner\'
       // 综述单没写 required_writes，scope 只有一个还不存在的新目录（e2e10 seq 228）。
       await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [reportDir] }, { agent });
       mkdirSync(reportDir);
-      writeFileSync(path.join(reddit, 'quotes.md'), `> ${quote}`);
-      writeFileSync(report, `> ${quote}\n> Jarred says the Rust port is now the default build.`);
-      writeFileSync(path.join(reportDir, 'scratch.md'), '> Only in a scratch note that the runner did not report back.');
+      writeFileSync(path.join(reddit, 'quotes.md'), `> ${quote}\n— u/foo · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759`);
+      writeFileSync(report, `> ${quote}\n— u/foo · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759\n> Jarred says the Rust port is now the default build.\n— Jarred · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759`);
+      writeFileSync(path.join(reportDir, 'scratch.md'), '> Only in a scratch note that the runner did not report back.\n— Note · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759');
       const pending = () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id];
       assert.deepEqual(pending().jobs.J2, { dirs: [path.win32.normalize(reportDir)], summary: true, reports: [] });
       if (review) {
@@ -10316,7 +10316,7 @@ test('an accepted summary report must be named in the final answer; the runner\'
         h.handlers['agent/turn-stopping']({ agent, turn }); };
       return { steered, answer, pending };
     };
-    const body = (extra = '') => `## 来源原话\n> Jarred says the Rust port is now the default build.${extra}\n## 已核实事实\n见报告。\n## 个人看法\n推断。`;
+    const body = (extra = '') => `## 来源原话\n> Jarred says the Rust port is now the default build.\n— Jarred · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759${extra}\n## 已核实事实\n见报告。\n## 个人看法\n推断。`;
     // 没写报告路径：退回，提示按决定 A 的格式写；写上文件名后通过，标记清除。
     const named = await session();
     named.answer(body());
@@ -10324,19 +10324,20 @@ test('an accepted summary report must be named in the final answer; the runner\'
     const text = named.steered[0].content[0].text;
     assert.match(text, /^\[codex-conductor\] 本会话派过调研采集单，已验收的综述报告 .*bun-report-30d\.md 是这次调研的正式交付物，最终答复要写出它的路径（文件名或完整路径都可以）。/);
     assert.match(text, /聊天里只在「来源原话」「已核实事实」「个人看法」三个小标题下各写简短摘要并附报告路径；来源原话最多 5 条，从报告里逐字复制；不写报告里没有的事实或数字；日期用报告的时区；个人看法只引用前两节出现过的事实。/);
+    assert.match(text, /块写法：\n> 原文逐字/);
     assert.doesNotMatch(text, /逐字找不到/);
     named.answer(body('\n完整报告：`bun-report-30d.md`'));
     assert.equal(named.steered.length, 1);
     assert.equal(named.pending(), undefined);
     // runner 回报了写入文件：只认那份列表，同目录里没回报的 scratch.md 不算来源。
     const listed = await session();
-    listed.answer(body(`\n> Only in a scratch note that the runner did not report back.\n报告：${report}`));
+    listed.answer(body(`\n> Only in a scratch note that the runner did not report back.\n— Note · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759\n报告：${report}`));
     assert.equal(listed.steered.length, 1);
     assert.match(listed.steered[0].content[0].text, /逐字找不到：「Only in a scratch note that the runner did not report back\.」/);
     assert.doesNotMatch(listed.steered[0].content[0].text, /综述报告/);
     // 没验收的综述单不查报告路径；它的 scope 是本会话新建的单个目录，照常算作原话来源。
     const unreviewed = await session(false);
-    unreviewed.answer(body('\n> Only in a scratch note that the runner did not report back.'));
+    unreviewed.answer(body('\n> Only in a scratch note that the runner did not report back.\n— Note · 2026-11-28 · https://x.com/jarredsumner/status/2125679364209549759'));
     assert.equal(unreviewed.steered.length, 0);
     assert.equal(unreviewed.pending(), undefined);
   } finally {
@@ -10451,18 +10452,17 @@ test('research final check merges missing links/IDs with missing quotes into one
     const say = (text) => log.push({ type: 'assistant/message', time: 3, data: { turn: 5, message: { content: [{ type: 'text', text }] } } });
     const stop = () => h.handlers['agent/turn-stopping']({ agent, turn: 5 });
     const pending = () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id];
-    // 1. 既有找不到的原话、又有 6 个找不到的链接/ID：合并成同一次退回，只列前 5 个，提示文案完整。
+    // 1. 既有找不到的原话、又有 6 个找不到的完整链接：合并成同一次退回，只列前 5 个，提示文案完整。
     say([
       '## 来源原话',
       '> This quote was definitely rewritten and does not exist in products.',
-      '视频 -mQdbA58Ysk',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+      '## 已核实事实',
       'https://www.youtube.com/watch?v=FakeYtId001',
       'https://x.com/u/status/9999999999999999991',
       'https://www.reddit.com/r/htmx/comments/fakepost1/',
       'https://news.ycombinator.com/item?id=99999991',
       'https://example.com/sixth-missing-link?utm_source=x',
-      '## 已核实事实',
-      '正常。',
       '## 个人看法',
       '推断。',
     ].join('\n'));
@@ -10470,26 +10470,25 @@ test('research final check merges missing links/IDs with missing quotes into one
     assert.equal(steered.length, 1);
     const first = steered[0].content[0].text;
     assert.match(first, /来源原话有 1 条/);
-    assert.match(first, /链接或 ID 有 6 个在本会话产物里找不到（列前 5 个）/);
+    assert.match(first, /链接有 6 个在本会话产物里找不到（列前 5 个）/);
     assert.match(first, /-mQdbA58Ysk/);
     assert.match(first, /99999991/);
     assert.doesNotMatch(first, /sixth-missing-link/);
-    assert.match(first, /链接和 ID 要从已核验报告或采集产物里逐字复制，不要凭记忆写；找不到出处的链接删掉。/);
-    // 2. 只改好原话，仍留 1 个错 ID：第二次退回只报链接问题；第三次不再退回（共用 2 次上限），标记清除。
+    assert.match(first, /链接要从已核验报告或采集产物里逐字复制完整 http\(s\) URL，不要凭记忆写；找不到出处的链接删掉。/);
+    // 2. 只改好原话，仍留 1 个编造链接：第二次退回只报链接问题；第三次不再退回（共用 2 次上限），标记清除。
     say([
       '## 来源原话',
       '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
-      '视频 -mQdbA58Ysk',
-      'https://x.com/i/status/2126716566196621637?s=20',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
       '## 已核实事实',
-      '正常。',
+      'https://x.com/i/status/2126716566196621637?s=20',
       '## 个人看法',
       '推断。',
     ].join('\n'));
     stop();
     assert.equal(steered.length, 2);
     assert.doesNotMatch(steered[1].content[0].text, /来源原话有/);
-    assert.match(steered[1].content[0].text, /链接或 ID 有 1 个在本会话产物里找不到：「-mQdbA58Ysk」/);
+    assert.match(steered[1].content[0].text, /链接有 1 个在本会话产物里找不到：「-mQdbA58Ysk」/);
     stop();
     assert.equal(steered.length, 2, 'shared two-bounce cap prevents stalling');
     assert.equal(pending(), undefined);
@@ -10498,7 +10497,7 @@ test('research final check merges missing links/IDs with missing quotes into one
   }
 });
 
-test('research final check bounces on quote-link mismatch (e2e8) and missing quote source, and includes full-URL guidance (0.9.228 pairing)', async () => {
+test('research final check bounces on quote-link mismatch (e2e8), format errors, and honors accepted report priority over raw copies (0.9.228 pairing)', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-pairing-bounce-'));
   try {
     if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
@@ -10507,6 +10506,7 @@ test('research final check bounces on quote-link mismatch (e2e8) and missing quo
     mkdirSync(rawDir);
     mkdirSync(reportDir);
     const reportPath = path.join(reportDir, 'zed-report.md');
+    const rawDraftMd = path.join(rawDir, 'raw-draft.md');
     const summaryTask = '任务：把已采集好的 Zed 近 30 天原始数据汇总成一份中文综述报告，写进 report 目录。';
     const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核对完成' }], notes: 'ok' };
     const source = { job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
@@ -10520,7 +10520,8 @@ test('research final check bounces on quote-link mismatch (e2e8) and missing quo
       reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } } } });
     const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
     await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
-    await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [reportDir], required_writes: [reportPath] }, { agent });
+    // 综述单 scope 包含 rawDraftMd（不应被当成已验收报告）和 reportDir
+    await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [rawDraftMd, reportDir], required_writes: [reportPath] }, { agent });
     writeFileSync(path.join(rawDir, 'engine.json'), JSON.stringify({
       items_by_source: {
         youtube: [
@@ -10529,18 +10530,18 @@ test('research final check bounces on quote-link mismatch (e2e8) and missing quo
         ],
       },
     }));
-    writeFileSync(reportPath, '# 综述\n> we actually had an agent just kind of one shot a decently good web GPU back end\n\nhttps://www.youtube.com/watch?v=D4w2RdU7kxc\n');
+    // rawDraftMd 故意写错链接，但它与 reportPath 内容不同，不该被 job.copies 当成报告
+    writeFileSync(rawDraftMd, '> we actually had an agent just kind of one shot a decently good web GPU back end\n— Wrong · https://www.youtube.com/watch?v=D4w2RdU7kxc\n');
+    writeFileSync(reportPath, '# 综述\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64\n');
     h.finals.J2 = source;
     await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
     const say = (text) => log.push({ type: 'assistant/message', time: 3, data: { turn: 5, message: { content: [{ type: 'text', text }] } } });
     const stop = () => h.handlers['agent/turn-stopping']({ agent, turn: 5 });
-    // 1. 缺小标题 + 缺报告路径 + e2e8 错配（即使报告里配错了也能从 rawDir 查出）+ 缺出处：一次退回全提示到位。
+    // 1. 缺小标题 + 缺报告路径 + 第 1 条 e2e8 错配 + 第 2 条缺出处行（格式不符）：一次退回全提示到位，并带统一格式模板。
     say([
       '## 来源原话',
       '> we actually had an agent just kind of one shot a decently good web GPU back end',
-      '',
-      '— Zed Industries',
-      'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
       '',
       '> Welcome to the Zed full tutorial with fast editing.',
     ].join('\n'));
@@ -10548,20 +10549,18 @@ test('research final check bounces on quote-link mismatch (e2e8) and missing quo
     assert.equal(steered.length, 1);
     const bounce1 = steered[0].content[0].text;
     assert.match(bounce1, /第 1 条原话「we actually had an agent just …」出自 https:\/\/www\.youtube\.com\/watch\?v=4fj9CynHK64，答复里配的是 https:\/\/www\.youtube\.com\/watch\?v=D4w2RdU7kxc，请改成报告里这条原话的原链接。/);
-    assert.match(bounce1, /每条来源原话后面要附报告里的原链接（完整 URL，从报告逐字复制）/);
-    assert.match(bounce1, /链接写完整 URL，不要只写裸 ID。/);
-    assert.match(bounce1, /每条来源原话后附报告里的原链接，完整 URL，逐字复制/);
-    // 2. 改好配对、补齐出处、写出报告名与三小标题：直接通过。
+    assert.match(bounce1, /来源原话有 1 条格式不符（第 2 条：缺出处行/);
+    assert.match(bounce1, /块写法：\n> 原文逐字/);
+    assert.match(bounce1, /单行写法：\n「原文逐字」— 作者 · 日期 · https:\/\/完整链接/);
+    // 2. 改好配对、按固定格式补齐出处、写出报告名与三小标题：直接通过。
     say([
       '完整报告：`zed-report.md`',
       '## 来源原话',
       '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+      '（译：我们让代理一次性写出了一个不错的 WebGPU 后端）',
       '',
-      '— Zed Industries',
-      'https://www.youtube.com/watch?v=4fj9CynHK64',
-      '',
-      '> Welcome to the Zed full tutorial with fast editing.',
-      'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '「Welcome to the Zed full tutorial with fast editing.」— Tech On Cue · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
       '## 已核实事实',
       '已核实。',
       '## 个人看法',
@@ -10569,6 +10568,62 @@ test('research final check bounces on quote-link mismatch (e2e8) and missing quo
     ].join('\n'));
     stop();
     assert.equal(steered.length, 1, 'fixed answer passes');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('research final check isolates pairing errors so headings, states, report path, verbatim quotes and links still bounce (0.9.228 fixed-format)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-error-isolation-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const rawDir = path.join(dir, 'raw');
+    mkdirSync(rawDir);
+    writeFileSync(path.join(rawDir, 'engine.json'), JSON.stringify({
+      source_status: { x: { state: 'ok' }, youtube: { state: 'partial' } },
+      items_by_source: {
+        youtube: [{ url: 'https://www.youtube.com/watch?v=4fj9CynHK64', body: 'we actually had an agent just kind of one shot a decently good web GPU back end' }],
+      },
+    }));
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研 Zed' }] } }];
+    const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir] } });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    const engine = ENGINE_TASK.replace(/--output "[^"]+"/, `--output "${path.join(rawDir, 'engine.json')}"`);
+    await h.tools.codex_run.execute(researchRun(engine), { agent });
+    const { RESEARCH_TASK_RULES } = await import('./research.mjs');
+    const saved = Object.getOwnPropertyDescriptor(RESEARCH_TASK_RULES, 'quoteAttrPrefix');
+    assert.ok(saved, 'RESEARCH_TASK_RULES.quoteAttrPrefix must exist');
+    Object.defineProperty(RESEARCH_TASK_RULES, 'quoteAttrPrefix', {
+      configurable: true,
+      get() { throw new Error('injected pairing boom'); },
+    });
+    try {
+      log.push({
+        type: 'assistant/message', time: 3, data: {
+          turn: 5, message: {
+            content: [{
+              type: 'text', text: [
+                '## 来源原话',
+                '> Rewritten quote that does not exist anywhere in raw products.',
+                '— Zed · 2026-11-24 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+                // 故意缺少 已核实事实、个人看法、source_status 原值、且原话改写 + 编造 URL
+              ].join('\n'),
+            }],
+          },
+        },
+      });
+      h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    } finally {
+      Object.defineProperty(RESEARCH_TASK_RULES, 'quoteAttrPrefix', saved);
+    }
+    assert.equal(steered.length, 1, 'other checks still bounce when pairing throws');
+    const msg = steered[0].content[0].text;
+    assert.match(msg, /小标题「已核实事实」「个人看法」/);
+    assert.match(msg, /逐源状态原值 x=ok、youtube=partial/);
+    assert.match(msg, /逐字找不到/);
+    assert.match(msg, /-mQdbA58Ysk/);
+    assert.ok(h.warnings.some(l => /配对核对异常.*injected pairing boom/.test(l)), JSON.stringify(h.warnings));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

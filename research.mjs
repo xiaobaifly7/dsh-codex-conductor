@@ -52,14 +52,29 @@ export const RESEARCH_TASK_RULES = {
   quoteFileBytes: 4 * 1024 * 1024,
   quoteMaxBytes: 16 * 1024 * 1024,
   quoteShown: 5,
-  // 最终答复链接和 ID 核对（e2e12 必须修 1）：退回时列前几个；普通 URL 规范化去掉这些跟踪参数。
+  // 最终答复链接核对（0.9.228 固定格式方案）：退回时列前几个；普通 URL 规范化去掉这些跟踪参数。
   linkShown: 5,
   trackingParam: /^(?:utm_.*|si|s|t|ref)$/i,
+  // 固定原话格式的出处行前缀与译文行判定（答复和综述报告共用，改口径只改这里）。
+  quoteAttrPrefix: /^[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])/i,
+  quoteTranslationLine: /^(?:[（(]\s*)?(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i,
+  quoteInlineTranslation: /[（(]\s*(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i,
   // 字幕类 JSON 按段存（{text, start|offset|duration} 数组），跨段的原话逐字找不到：各段 text 用空格拼起来再比（e2e10 6 条）。
   subtitleTiming: ['start', 'offset', 'duration'],
   // 综述单：任务书开头写明综述、汇总或调研报告（决定 A）。
   summaryTask: /综述|汇总成|调研报告|summary|synthesis/i,
 };
+
+// 固定原话格式模板（退回文案、格式说明、缺小标题提示与技能规范共用这一份原文）。
+export const QUOTE_FORMAT_TEMPLATE =
+  '每条来源原话须从报告逐字复制，并按以下两种固定格式之一书写：\n' +
+  '块写法：\n' +
+  '> 原文逐字（可以多行，每行都以 > 开头）\n' +
+  '— 作者 · 日期 · https://完整链接\n' +
+  '单行写法：\n' +
+  '「原文逐字」— 作者 · 日期 · https://完整链接\n' +
+  '出处行须紧跟在最后一行 > 后面（中间不能有空行），以 —、——、--、来源： 或 Source: 开头并包含至少一个完整 http(s) 链接；' +
+  '中文译文放在出处行之后，单独一行写（译：……），不能写进 > 行或「」里。';
 const matchesAll = (task, patterns) => typeof task === 'string' && patterns.every(p => p.test(task));
 export const researchEngineTask = (task) => matchesAll(task, RESEARCH_TASK_RULES.engine);
 export const researchSocialTask = (task) => typeof task === 'string' && !researchEngineTask(task) &&
@@ -228,8 +243,13 @@ function blockQuote(content) {
   return bare.startsWith('"') && close > 0 ? bare.slice(1, close) : line.replace(QUOTE_ATTRIBUTION, '');
 }
 
+function appendAll(dst, src) {
+  for (let i = 0; i < src.length; i++) dst.push(src[i]);
+}
+
 // 最终答复“来源原话”一节里引用的原话：「」里的内容和 > 引用行（> 行里有「」“”时只取引号里的），
 // 截断处分开的各段分别查，不足 quoteMinChars 个字符的不查。
+// 跳过单独成行的出处行（—/——/--/来源：/Source: 开头）和单独成行的译文行（（译：……）），免得译文或说明里的「」触发误报。
 export function sourceQuotes(text) {
   const [quotesHeading, ...others] = RESEARCH_TASK_RULES.finalHeadings;
   const lines = String(text ?? '').split(/\r?\n/);
@@ -241,8 +261,10 @@ export function sourceQuotes(text) {
     if (others.some(names => headingPattern(names).test(line)) || (level && new RegExp(`^[ \\t]*#{1,${level}}\\s`).test(line))) break;
     // “”只在 > 行里算原话：行文里的“”多是中文译名和说明（e2e10 “Anthropic IPO”帖下这类 8 条误报）。
     const block = line.match(/^[ \t]*>[>\s]*(.*)$/)?.[1];
+    if (block === undefined && (/^[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])/i.test(line) ||
+      /^[ \t]*[（(]\s*(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i.test(line))) continue;
     const spans = [...line.matchAll(block === undefined ? /「([^」]+)」/g : /「([^」]+)」|“([^”]+)”/g)].map(m => m[1] ?? m[2]);
-    if (spans.length) quotes.push(...spans);
+    if (spans.length) appendAll(quotes, spans);
     else if (block) quotes.push(blockQuote(block) ?? '');
   }
   const segments = quotes.flatMap(q => q.split(QUOTE_CUT)).map(normalizeQuote).map(q => q.replace(EMPHASIS, '').replace(/^["'\s]+|["'\s]+$/g, ''));
@@ -256,19 +278,28 @@ function isSubtitleArray(x) {
 }
 
 // 字幕类 JSON 里各段 text 拼起来的比对键（前面加 \0，免得和整份文件的键首尾相接）；不是字幕或解析不了返回 ''。
+// 迭代遍历，避免超深嵌套或大数组触发调用栈溢出。
 function subtitleText(raw) {
   const timing = RESEARCH_TASK_RULES.subtitleTiming;
   if (!raw.includes('"text"') || !timing.some(k => raw.includes(`"${k}"`))) return '';
   let data;
   try { data = JSON.parse(raw); } catch { return ''; }
   const joined = [];
-  const walk = (x) => {
+  const stack = [data];
+  while (stack.length) {
+    const x = stack.pop();
     if (Array.isArray(x)) {
       if (isSubtitleArray(x)) joined.push(x.map(s => s.text).join(' '));
-      else x.forEach(walk);
-    } else if (x && typeof x === 'object') Object.values(x).forEach(walk);
-  };
-  walk(data);
+      else for (let i = x.length - 1; i >= 0; i--) {
+        if (x[i] && typeof x[i] === 'object') stack.push(x[i]);
+      }
+    } else if (x && typeof x === 'object') {
+      const vals = Object.values(x);
+      for (let i = vals.length - 1; i >= 0; i--) {
+        if (vals[i] && typeof vals[i] === 'object') stack.push(vals[i]);
+      }
+    }
+  }
   return joined.map(t => `\0${compareKey(t)}`).join('');
 }
 
@@ -283,6 +314,7 @@ function cutParenDepth(raw) {
   let depth = 0;
   for (let i = 0; i < raw.length; i++) {
     if (raw[i] === '\\' && i + 1 < raw.length) { i++; continue; }
+    if (i > 8 && (raw[i] === ',' || raw[i] === ';') && /^https?:\/\//i.test(raw.slice(i + 1))) return i;
     if (raw[i] === '(') depth++;
     else if (raw[i] === ')') {
       if (depth === 0) return i;
@@ -293,12 +325,12 @@ function cutParenDepth(raw) {
 }
 function trimUrl(raw) {
   let url = raw.slice(0, cutParenDepth(raw)).replace(/\\([_*~()[\]-])/g, '$1');
-  let depth = 0;
+  const openStack = [];
   for (let i = 0; i < url.length; i++) {
-    if (url[i] === '(') depth++;
-    else if (url[i] === ')') depth--;
+    if (url[i] === '(') openStack.push(i);
+    else if (url[i] === ')' && openStack.length) openStack.pop();
   }
-  while (depth > 0 && url.endsWith('(')) { url = url.slice(0, -1); depth--; }
+  if (openStack.length) url = url.slice(0, openStack[0]);
   let prev;
   do {
     prev = url;
@@ -306,20 +338,32 @@ function trimUrl(raw) {
   } while (url !== prev);
   return url;
 }
+function scanRawUrls(text) {
+  const s = decodeEntities(text);
+  if (!s.includes('://')) return [];
+  const out = [];
+  const re = new RegExp(RAW_URL.source, 'gi');
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const cut = cutParenDepth(m[0]);
+    const u = trimUrl(m[0]);
+    if (u) out.push(u);
+    if (cut < m[0].length) re.lastIndex = m.index + Math.max(1, cut);
+  }
+  return out;
+}
 function productUrlKeys(text) {
   const decoded = decodeEntities(text);
-  const set = new Set();
-  const add = (raw) => {
-    const norm = normalizeUrl(raw);
-    if (norm) set.add(stripScheme(norm));
-  };
-  for (const m of decoded.matchAll(RAW_URL)) {
-    const u = trimUrl(m[0]);
-    if (u) add(u);
-  }
+  const rawSet = new Set();
+  for (const u of scanRawUrls(decoded)) rawSet.add(u);
   for (const m of decoded.matchAll(MD_BARE_URL)) {
     const target = trimUrl(m[1]);
-    if (target && (target.includes('/') || !LOCAL_EXT.test(target))) add(`https://${target}`);
+    if (target && (target.includes('/') || !LOCAL_EXT.test(target))) rawSet.add(`https://${target}`);
+  }
+  const set = new Set();
+  for (const raw of rawSet) {
+    const norm = normalizeUrl(raw);
+    if (norm) set.add(stripScheme(norm));
   }
   return set;
 }
@@ -351,11 +395,6 @@ export function normalizeUrl(raw) {
   }
   return `${u.protocol}//${host}${pathname.replace(/\/+$/, '')}${search}`;
 }
-const isYmdDate = (s) => /^20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.test(s);
-const looksLikeYouTubeId = (id) =>
-  /^[A-Za-z0-9_-]{11}$/.test(id) && /[A-Za-z]/.test(id) &&
-  !/^[A-Z][a-z]{2}-\d{2}-\d{4}$/i.test(id) && !/^\d{2}-[A-Z][a-z]{2}-\d{4}$/i.test(id) && !/\d{4}-\d{2}-\d{2}/.test(id) &&
-  (/\d/.test(id) || (/[a-z]/.test(id) && /[A-Z]/.test(id) && !/^[A-Z][a-z_-]{10}$/.test(id)));
 
 function classifyUrl(raw) {
   let u;
@@ -395,249 +434,263 @@ function classifyUrl(raw) {
   return norm ? { kind: 'url', id: norm } : undefined;
 }
 
-// 内部版链接与 ID 提取：保留 raw（原样展示用）和 pos；answerLinks 沿用旧返回形态 [{ kind, id }]。
-function extractAnswerLinks(text, initialInHnSection = false) {
-  const str = decodeEntities(text);
-  const found = [];
-  const hnUrlPositions = [];
-  // 用非分隔、非 ID 字符 \u0001 等长遮挡已识别 URL/路径/文件名，保持偏移不变且防止标签跨过链接误抓后面的词。
-  const mask = (s) => '\u0001'.repeat(s.length);
-  const afterRaw = str.replace(RAW_URL, (m, offset) => {
-    const cut = cutParenDepth(m);
-    const trimmed = trimUrl(m);
-    const item = classifyUrl(trimmed);
-    if (item) {
-      found.push({ pos: offset, ...item, raw: trimmed });
-      if (item.kind === 'hn') hnUrlPositions.push(offset);
-    }
-    return '\u0001'.repeat(cut) + m.slice(cut);
-  });
-  const bare = afterRaw
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\x00-\x20\x7f-\uffff<>"'`)\]]+/gi, mask)
-    .replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\x00-\x20\x7f-\uffff<>"'`)\]]+/g, mask)
-    .replace(/[^\x00-\x20\x7f-\uffff<>"'`()[\]]+\.(?:md|json|jsonl|txt|log|py|js|mjs|ps1|yml|yaml|html|csv)\b/gi, mask);
-  for (const m of bare.matchAll(/(?:(?<![A-Za-z0-9.-])youtu\.be\/|(?<![A-Za-z0-9-])youtube(?:-nocookie)?\.com\/(?:watch\?[^\x00-\x20\x7f-\uffff<>"'`)\]]{0,200}\bv=|(?:shorts|embed|live)\/))([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/gi)) {
-    found.push({ pos: m.index, kind: 'youtube', id: m[1], raw: m[0] });
+function linksEqual(a, b) {
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === 'url') return stripScheme(a.id) === stripScheme(b.id);
+  return a.id === b.id;
+}
+
+function extractHttpUrls(text) {
+  const out = [];
+  for (const u of scanRawUrls(text)) {
+    if (classifyUrl(u)) out.push(u);
   }
-  for (const m of bare.matchAll(/(?<![A-Za-z0-9-])(?:x|twitter)\.com\/[^\x00-\x20\x7f-\uffff<>"'`)\]]{1,80}\/status(?:es)?\/(\d+)(?!\d)/gi)) {
-    found.push({ pos: m.index, kind: 'x', id: m[1], raw: m[0] });
-  }
-  for (const m of bare.matchAll(/(?<![A-Za-z0-9-])reddit\.com\/(?:r\/[^\x00-\x20\x7f-\uffff/]{1,60}\/)?comments\/([a-z0-9]+)(?![a-z0-9])/gi)) {
-    found.push({ pos: m.index, kind: 'reddit', id: m[1].toLowerCase(), raw: m[0] });
-  }
-  for (const m of bare.matchAll(/(?<![A-Za-z0-9.-])redd\.it\/([a-z0-9]+)(?![a-z0-9.])/gi)) {
-    found.push({ pos: m.index, kind: 'reddit', id: m[1].toLowerCase(), raw: m[0] });
-  }
-  for (const m of bare.matchAll(/(?<![A-Za-z0-9.-])news\.ycombinator\.com\/item\?[^\x00-\x20\x7f-\uffff<>"'`)\]]{0,200}\bid=(\d+)(?!\d)/gi)) {
-    found.push({ pos: m.index, kind: 'hn', id: m[1], raw: m[0] });
-    hnUrlPositions.push(m.index);
-  }
-  // 裸写 ID 逐行提取，绝不跨换行；支持同行用 、，,；;/&和与及/and/空格 连写的多个 ID。
-  const otherPlatform = /(?<![A-Za-z0-9_-])(?:reddit|x|twitter|youtube)(?![A-Za-z0-9_-])|推特|油管/i;
-  let offset = 0;
-  let inHnSection = initialInHnSection;
-  const chain = (line, start, re, kind, ok = () => true) => {
-    let cursor = start;
-    for (;;) {
-      const next = line.slice(cursor).match(re);
-      if (!next || !ok(next[1])) break;
-      found.push({ pos: offset + cursor, kind, id: next[1], raw: next[1] });
-      cursor += next[0].length;
-    }
-  };
-  for (const line of bare.split('\n')) {
-    if (/^[ \t]*#{1,6}[ \t]/.test(line)) {
-      inHnSection = /hacker[ \t]*news|\bhn\b/i.test(line) && !otherPlatform.test(line);
-    } else if (/^\s*\*\*[^*\n]+\*\*\s*[:：]?\s*$/.test(line)) {
-      inHnSection = /hacker[ \t]*news|\bhn\b/i.test(line) && !otherPlatform.test(line) && !/来源原话|已核实事实|个人看法/.test(line);
-    }
-    for (const re of [
-      /视频(?:[ \t*（(\[_-]*(?:ids?|编号))?(?:[ \t]*[是为])?[ \t:：=（(\[`'"*·—#「-]*?(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/giu,
-      /(?<![A-Za-z0-9_-])(?:youtube(?:[ \t]+videos?)?|videos?)(?:[ \t*（(\[_-]*(?:ids?|编号))?(?:[ \t]+(?:is|are))?[ \t:：=（(\[`'"*·—#「-]+?(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/giu,
-    ]) {
-      for (const m of line.matchAll(re)) {
-        if (!looksLikeYouTubeId(m[1])) continue;
-        found.push({ pos: offset + m.index, kind: 'youtube', id: m[1], raw: m[1] });
-        chain(line, m.index + m[0].length,
-          /^(?:[ \t*`'"）】」]*(?:[、，,；;/&和与及]|[ \t]+and(?![A-Za-z0-9]))[ \t*`'"（(\[「-]*?|[ \t*`'"）】」]*[ \t]+[ \t*`'"（(\[「-]*?)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/iu,
-          'youtube', looksLikeYouTubeId);
-      }
-    }
-    for (const re of [
-      /(?:推文|(?<![A-Za-z0-9_-])tweets?|(?<![A-Za-z0-9_-])(?:x|twitter)[ \t*·—-]{1,4}(?:帖子|推文|posts?|status(?:es)?))(?:[ \t*（(\[_-]*(?:ids?|编号))?(?:[ \t]*(?:[是为]|(?<![A-Za-z0-9])(?:is|are)(?![A-Za-z0-9])))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{15,20})(?!\d)/giu,
-      /(?<![A-Za-z0-9_-])(?:x|twitter)(?![A-Za-z0-9_-])[^\n]{0,50}?(?:帖子|推文|(?<![A-Za-z0-9])(?:tweets?|posts?|status(?:es)?)(?![A-Za-z0-9]))(?:[ \t*（(\[_-]*(?:ids?|编号))?(?:[ \t]*(?:[是为]|(?<![A-Za-z0-9])(?:is|are)(?![A-Za-z0-9])))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{15,20})(?!\d)/giu,
-    ]) {
-      for (const m of line.matchAll(re)) {
-        found.push({ pos: offset + m.index, kind: 'x', id: m[1], raw: m[1] });
-        chain(line, m.index + m[0].length,
-          /^(?:[ \t*`'"）】」]*(?:[、，,；;/&和与及]|[ \t]+and(?![A-Za-z0-9])|(?:推文|tweets?)(?:[ \t_-]*(?:ids?|编号))?)[ \t*`'"（(\[「:：=#·—-]*?|[ \t*`'"）】」]*[ \t]+[ \t*`'"（(\[「:：=#·—-]*?)(?<!\d)(\d{15,20})(?!\d)/iu,
-          'x');
-      }
-    }
-    let hnHit = hnUrlPositions.some(p => p >= offset && p < offset + line.length);
-    const addHn = (pos, id, end) => {
-      if (isYmdDate(id)) return;
-      hnHit = true;
-      found.push({ pos: offset + pos, kind: 'hn', id, raw: id });
-      chain(line, end,
-        /^(?:[ \t*`'"）】」]*(?:[、，,；;/&和与及]|[ \t]+and(?![A-Za-z0-9]))[ \t*`'"（(\[「:：=#·—-]*?|[ \t*`'"）】」]*[ \t]+[ \t*`'"（(\[「:：=#·—-]*?)(?<!\d)(\d{7,9})(?!\d)/iu,
-        'hn', (d) => !isYmdDate(d));
-    };
-    for (const m of line.matchAll(/(?:hacker[ \t]*news|\bhn\b)[^\n]{0,40}?(?:评论|帖子|主帖|讨论|(?<![A-Za-z0-9])(?:comments?|stor(?:y|ies)|items?)(?![A-Za-z0-9]))(?:[ \t*（(\[_-]*(?:ids?|编号))?(?:[ \t]*(?:[是为]|(?<![A-Za-z0-9])(?:is|are)(?![A-Za-z0-9])))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{7,9})(?!\d)/giu)) {
-      addHn(m.index, m[1], m.index + m[0].length);
-    }
-    for (const m of line.matchAll(/(?:hacker[ \t]*news|\bhn\b)(?:[ \t*（(\[_-]*(?:ids?|编号))?(?:[ \t]*(?:[是为]|(?<![A-Za-z0-9])(?:is|are)(?![A-Za-z0-9])))?[ \t:：=#（(\[`'"*·—「-]+?(?<!\d)(\d{7,9})(?!\d)/giu)) {
-      addHn(m.index, m[1], m.index + m[0].length);
-    }
-    if (inHnSection || hnHit) {
-      for (const m of line.matchAll(/(?:评论|帖子|主帖|(?<![A-Za-z0-9])(?:comments?|stor(?:y|ies)|items?)(?![A-Za-z0-9]))(?:[ \t*（(\[_-]*(?:ids?|编号))?(?:[ \t]*(?:[是为]|(?<![A-Za-z0-9])(?:is|are)(?![A-Za-z0-9])))?[ \t:：=#（(\[`'"*·—「-]*?(?<!\d)(\d{7,9})(?!\d)/giu)) {
-        addHn(m.index, m[1], m.index + m[0].length);
-      }
-    }
-    offset += line.length + 1;
-  }
-  found.sort((a, b) => a.pos - b.pos);
+  return out;
+}
+
+// 从最后一份最终答复的全文里提取需要核对的完整 http(s) 链接（不识别裸写 ID，不查报告路径、本机路径、DSH 内部链接）。
+// YouTube、X、Reddit、HN 按平台 ID 比对；普通 http(s) 链接按 normalizeUrl 规范化后比对。
+export function answerLinks(text) {
   const seen = new Map();
-  for (const { kind, id, raw } of found) {
-    const key = `${kind}:${id}`;
-    if (!seen.has(key)) seen.set(key, { kind, id, raw });
+  for (const u of scanRawUrls(text)) {
+    const item = classifyUrl(u);
+    if (!item) continue;
+    const key = `${item.kind}:${item.id}`;
+    if (!seen.has(key)) seen.set(key, { kind: item.kind, id: item.id });
   }
   return [...seen.values()];
 }
 
-// 从最后一份最终答复的全文里提取需要核对的链接和平台 ID（不查报告路径、本机路径、DSH 内部链接）。
-// YouTube、X、Reddit、HN 只比对 ID 本身；普通 http(s) 链接按 normalizeUrl 规范化后比对。
-export function answerLinks(text) {
-  return extractAnswerLinks(text).map(({ kind, id }) => ({ kind, id }));
+// 固定原话格式解析器（答复侧和已验收综述报告共用）：
+// - sectionOnly=true（答复侧）：只解析「来源原话」（Source quotes）小节，从该标题开始到下一个同级或更高级标题结束；
+//   小节里每个 > 块或「」都必须符合块写法或单行写法，否则返回 formatError。
+// - sectionOnly=false（综述报告侧）：扫描整份报告，提取符合固定格式的（原文, 链接）对。
+function stripMatchingOuterQuotes(s) {
+  let out = s.trim();
+  for (let pass = 0; pass < 2; pass++) {
+    if ((out.startsWith('"') && out.endsWith('"') && out.length > 2) ||
+        (out.startsWith('“') && out.endsWith('”') && out.length > 2) ||
+        (out.startsWith('「') && out.endsWith('」') && out.length > 2)) {
+      out = out.slice(1, -1).trim();
+    } else break;
+  }
+  return out;
 }
 
-// 最终答复“来源原话”一节里，把每条原话和它的归属块（原话行 + 往下最多 3 行出处，以及 > 引用块上方导语兜底）配对提取出来。
-const TRAILING_ATTR_LINE = /^\s*(?:[-*+•]\s*)?(?:—|–|--|<sub>|来源|出处|原链接|链接|Source|Link|https?:\/\/|\[[^\]]+\]\(<?https?:\/\/)/i;
-const SECTION_BOUNDARY = /^[ \t]*(?:#{1,6}[ \t]|[-*_]{3,}\s*$)/;
-export function quoteBlocks(text) {
-  const [quotesHeading, ...others] = RESEARCH_TASK_RULES.finalHeadings;
-  const lines = String(text ?? '').split(/\r?\n/);
-  const start = lines.findIndex(line => headingPattern(quotesHeading).test(line));
-  if (start < 0) return [];
-  const level = lines[start].match(/^[ \t]*(#{1,6})\s/)?.[1].length;
-  let end = lines.length;
-  for (let i = start + 1; i < lines.length; i++) {
-    if (others.some(names => headingPattern(names).test(lines[i])) || (level && new RegExp(`^[ \\t]*#{1,${level}}\\s`).test(lines[i]))) {
-      end = i;
-      break;
-    }
-  }
-  const cleanSegments = (raws) => raws
-    .flatMap(q => q.split(QUOTE_CUT))
+function cleanFormattedSegments(rawText) {
+  const minChars = RESEARCH_TASK_RULES.quoteMinChars;
+  const unwrapped = stripMatchingOuterQuotes(normalizeQuote(rawText));
+  const pieces = unwrapped.split(QUOTE_CUT)
     .map(normalizeQuote)
     .map(q => q.replace(EMPHASIS, '').replace(/^["'\s]+|["'\s]+$/g, ''))
-    .filter(q => [...q].length >= RESEARCH_TASK_RULES.quoteMinChars);
-  const otherPlatform = /(?<![A-Za-z0-9_-])(?:reddit|x|twitter|youtube)(?![A-Za-z0-9_-])|推特|油管/i;
-  let inHnSection = false;
-  const blocks = [];
-  let current = null;
-  const flush = () => {
-    if (current && current.segments.length) {
-      current.segments = [...new Set(current.segments)];
-      current.text = current.segments[0];
-      blocks.push(current);
-    }
-    current = null;
-  };
-  for (let i = start + 1; i < end; i++) {
-    const line = lines[i];
-    if (/^[ \t]*#{1,6}[ \t]/.test(line)) {
-      flush();
-      inHnSection = /hacker[ \t]*news|\bhn\b/i.test(line) && !otherPlatform.test(line);
-      continue;
-    }
-    if (/^\s*\*\*[^*\n]+\*\*\s*[:：]?\s*$/.test(line)) {
-      flush();
-      inHnSection = /hacker[ \t]*news|\bhn\b/i.test(line) && !otherPlatform.test(line) && !/来源原话|已核实事实|个人看法/.test(line);
-      continue;
-    }
-    const bm = line.match(/^[ \t]*>[>\s]*(.*)$/);
-    if (bm) {
-      const block = bm[1];
-      const spans = [...line.matchAll(/「([^」]+)」|“([^”]+)”/g)].map(m => m[1] ?? m[2]);
-      const segs = spans.length ? cleanSegments(spans) : block ? cleanSegments([blockQuote(block) ?? '']) : [];
-      const isLabel = !spans.length && block.trim() !== '' &&
-        QUOTE_LABEL.test(block.replace(/^(?:\d+[.)、]|[-*+•])\s+/, '').replace(/[*_]/g, '').trim());
-      if (!current) current = { isBlockquote: true, startLine: i, endLine: i, segments: [], inHnSection };
-      current.endLine = i;
-      if (segs.length) current.segments.push(...segs);
-      if (isLabel && current.segments.length) flush();
-      continue;
-    }
-    flush();
-    const spans = [...line.matchAll(/「([^」]+)」/g)].map(m => m[1]);
-    const segs = cleanSegments(spans);
-    if (segs.length && !TRAILING_ATTR_LINE.test(line)) {
-      blocks.push({ isBlockquote: false, startLine: i, endLine: i, segments: [...new Set(segs)], text: segs[0], inHnSection });
-    }
-  }
-  flush();
-
-  let prevClaimedEnd = start;
-  return blocks.map((b, idx) => {
-    const nextStart = blocks[idx + 1]?.startLine ?? end;
-    const attrLines = lines.slice(b.startLine, b.endLine + 1);
-    let claimedEnd = b.endLine;
-    let cursor = b.endLine + 1;
-    // 允许 > 引用块后隔一个空行接署名/链接段（e2e8、e2e11 常见排版），但不能跨到下一条原话的导语标题。
-    if (cursor < nextStart && lines[cursor].trim() === '' && b.isBlockquote) {
-      const k = cursor + 1;
-      if (k < nextStart && lines[k].trim() !== '' && !SECTION_BOUNDARY.test(lines[k]) && TRAILING_ATTR_LINE.test(lines[k])) {
-        let pEnd = k;
-        while (pEnd + 1 < nextStart && lines[pEnd + 1].trim() !== '' && !SECTION_BOUNDARY.test(lines[pEnd + 1])) pEnd++;
-        const nextIsImmediateBq = blocks[idx + 1]?.isBlockquote && pEnd + 1 === nextStart;
-        if (!nextIsImmediateBq) cursor = k;
-      }
-    }
-    let taken = 0;
-    while (cursor < nextStart && taken < 3) {
-      const l = lines[cursor];
-      if (l.trim() === '' || SECTION_BOUNDARY.test(l)) break;
-      attrLines.push(l);
-      claimedEnd = cursor;
-      cursor++;
-      taken++;
-    }
-    let links = extractAnswerLinks(attrLines.join('\n'), b.inHnSection);
-    // 若 > 引用块自身及下方未找到任何链接/ID，则向前看紧邻导语（最多 3 行，允许隔 1 个空行，绝不越过上一条已认领的出处）。
-    if (b.isBlockquote && !links.length) {
-      let u = b.startLine - 1;
-      if (u > prevClaimedEnd && lines[u].trim() === '') u--;
-      const upLines = [];
-      while (u > prevClaimedEnd && upLines.length < 3) {
-        const l = lines[u];
-        if (l.trim() === '' || SECTION_BOUNDARY.test(l) || /^[ \t]*(?:—|–|--)/.test(l)) break;
-        upLines.unshift(l);
-        u--;
-      }
-      if (upLines.length) links = extractAnswerLinks(upLines.join('\n'), b.inHnSection);
-    }
-    prevClaimedEnd = Math.max(prevClaimedEnd, claimedEnd);
-    return { index: idx + 1, text: b.text, segments: b.segments, startLine: b.startLine, endLine: b.endLine, links };
-  });
+    .filter(q => [...q].length >= minChars);
+  const fullClean = unwrapped
+    .replace(new RegExp(QUOTE_CUT.source, 'g'), ' ')
+    .replace(EMPHASIS, '')
+    .replace(/^["'“”「」\s]+|["'“”「」\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const segments = [...new Set(pieces)];
+  return { segments, fullClean, preview: segments[0] ?? fullClean };
 }
 
-// 每个文件的比对数据按 路径+mtime+大小 缓存（原话核对、链接/ID 核对与原话-链接配对共用），文件没变就不重复读、不重复解析；
-// 缓存按原始文件大小计上限（不超过 quoteMaxBytes），保证单次 16 MB 会话热检查不抖动。
+function hasTranslationInside(linesArr) {
+  const transLine = RESEARCH_TASK_RULES.quoteTranslationLine;
+  const inlineTrans = RESEARCH_TASK_RULES.quoteInlineTranslation;
+  for (const raw of linesArr) {
+    const trimmed = String(raw ?? '').replace(/^[*_]+|[*_]+$/g, '').trim();
+    if (transLine.test(trimmed) || inlineTrans.test(String(raw ?? ''))) return true;
+  }
+  return false;
+}
+
+export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
+  const attrPrefix = RESEARCH_TASK_RULES.quoteAttrPrefix;
+  const transLine = RESEARCH_TASK_RULES.quoteTranslationLine;
+  const minChars = RESEARCH_TASK_RULES.quoteMinChars;
+  const lines = String(text ?? '').split(/\r?\n/);
+  let startIdx = 0;
+  let endIdx = lines.length;
+  if (sectionOnly) {
+    const [quotesHeading, ...others] = RESEARCH_TASK_RULES.finalHeadings;
+    const start = lines.findIndex(line => headingPattern(quotesHeading).test(line));
+    if (start < 0) return [];
+    const level = lines[start].match(/^[ \t]*(#{1,6})\s/)?.[1].length;
+    startIdx = start + 1;
+    for (let i = start + 1; i < lines.length; i++) {
+      if (others.some(names => headingPattern(names).test(lines[i])) ||
+          (level && new RegExp(`^[ \\t]*#{1,${level}}\\s`).test(lines[i]))) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+  const items = [];
+  let inFence = false;
+  for (let i = startIdx; i < endIdx; i++) {
+    const line = lines[i];
+    if (/^[ \t]*(?:```|~~~)/.test(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    // 块写法：连续 > 行，出处行须紧跟在最后一行 > 后面（中间不能有空行）。
+    if (/^[ \t]*>/.test(line)) {
+      const blockStart = i;
+      let blockEnd = i;
+      while (blockEnd + 1 < endIdx && /^[ \t]*>/.test(lines[blockEnd + 1])) blockEnd++;
+      const innerLines = [];
+      const contentLines = [];
+      for (let k = blockStart; k <= blockEnd; k++) {
+        const inner = lines[k].replace(/^[ \t]*>(?:[ \t]*>)*[ \t]?/, '');
+        innerLines.push(inner);
+        const stripped = inner.replace(/^[*_]+|[*_]+$/g, '').trim();
+        if (!transLine.test(stripped)) contentLines.push(inner);
+      }
+      const hasTrans = hasTranslationInside(innerLines);
+      let cleaned = cleanFormattedSegments(contentLines.join(' '));
+      if (!cleaned.segments.length && [...cleaned.fullClean].length < minChars && hasTrans) {
+        cleaned = cleanFormattedSegments(innerLines.join(' '));
+      }
+      if (!cleaned.segments.length && [...cleaned.fullClean].length < minChars && !hasTrans) {
+        i = blockEnd;
+        continue;
+      }
+      const nextIdx = blockEnd + 1;
+      const errors = [];
+      if (hasTrans) errors.push('译文不能写进 > 行，请放在出处行之后单独一行写（译：……）');
+      let url;
+      let link;
+      let endLine = blockEnd;
+      if (nextIdx < endIdx && attrPrefix.test(lines[nextIdx])) {
+        endLine = nextIdx;
+        i = nextIdx;
+        const urls = extractHttpUrls(lines[nextIdx]);
+        url = urls[0];
+        link = url ? classifyUrl(url) : undefined;
+        if (!link) errors.push('出处行缺少完整的 http(s) 链接');
+      } else {
+        i = blockEnd;
+        if (nextIdx < endIdx && lines[nextIdx].trim() === '' && nextIdx + 1 < endIdx && attrPrefix.test(lines[nextIdx + 1])) {
+          errors.push('出处行与最后一行 > 之间不能有空行');
+        } else {
+          errors.push('缺出处行（须紧跟在最后一行 > 后面，以 —、——、--、来源： 或 Source: 开头并附完整 http(s) 链接）');
+        }
+      }
+      const segments = cleaned.segments.length ? cleaned.segments : (cleaned.fullClean ? [cleaned.fullClean] : []);
+      if (sectionOnly || (!errors.length && link)) {
+        items.push({
+          index: items.length + 1,
+          kind: 'block',
+          text: cleaned.preview,
+          segments,
+          url,
+          link: link ? { ...link, raw: url } : undefined,
+          formatError: errors.length ? errors.join('；') : null,
+          startLine: blockStart,
+          endLine,
+        });
+      }
+      continue;
+    }
+    if (/^[ \t]*#{1,6}[ \t]/.test(line)) continue;
+    // 独立的中文译文行（（译：……））和独立出处行跳过，不把其中的「」误判为单行原话。
+    if (/^[ \t]*[（(]\s*(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i.test(line)) continue;
+    if (attrPrefix.test(line)) continue;
+    if (!line.includes('「')) continue;
+    // 单行写法：「原文逐字」— 作者 · 日期 · https://完整链接（可选列表项前缀）
+    const sm = line.match(/^[ \t]*(?:(?:[-*+•]|\d+[.)、])[ \t]+)?「([^」\n]+)」[ \t]*((?:——|—|--|来源\s*[:：]|source\s*[:：]).*)$/i);
+    if (sm) {
+      const rawQuote = sm[1];
+      const attrPart = sm[2];
+      const hasTrans = hasTranslationInside([rawQuote]);
+      const cleaned = cleanFormattedSegments(rawQuote);
+      if (!cleaned.segments.length && [...cleaned.fullClean].length < minChars && !hasTrans) continue;
+      const urls = extractHttpUrls(attrPart);
+      const url = urls[0];
+      const link = url ? classifyUrl(url) : undefined;
+      const extraInline = [...attrPart.matchAll(/「([^」\n]+)」/g)]
+        .some(m => [...normalizeQuote(m[1])].length >= minChars);
+      const errors = [];
+      if (hasTrans) errors.push('译文不能写进「」里，请放在出处行之后单独一行写（译：……）');
+      if (!link) errors.push('出处行缺少完整的 http(s) 链接');
+      if (extraInline) errors.push('一行只能写一条单行原话，请分行书写');
+      const segments = cleaned.segments.length ? cleaned.segments : (cleaned.fullClean ? [cleaned.fullClean] : []);
+      if (sectionOnly || (!errors.length && link)) {
+        items.push({
+          index: items.length + 1,
+          kind: 'inline',
+          text: cleaned.preview,
+          segments,
+          url,
+          link: link ? { ...link, raw: url } : undefined,
+          formatError: errors.length ? errors.join('；') : null,
+          startLine: i,
+          endLine: i,
+        });
+      }
+      continue;
+    }
+    if (!sectionOnly) continue;
+    for (const m of line.matchAll(/「([^」\n]+)」/g)) {
+      const rawQuote = m[1];
+      const hasTrans = hasTranslationInside([rawQuote]);
+      const cleaned = cleanFormattedSegments(rawQuote);
+      if (!cleaned.segments.length && [...cleaned.fullClean].length < minChars && !hasTrans) continue;
+      const reason = hasTrans
+        ? '译文不能写进「」里，请放在出处行之后单独一行写（译：……）'
+        : '单行原话须按「原文逐字」— 作者 · 日期 · https://完整链接 格式书写，并在同行附完整 http(s) 链接';
+      const segments = cleaned.segments.length ? cleaned.segments : (cleaned.fullClean ? [cleaned.fullClean] : []);
+      items.push({
+        index: items.length + 1,
+        kind: 'inline',
+        text: cleaned.preview,
+        segments,
+        url: undefined,
+        link: undefined,
+        formatError: reason,
+        startLine: i,
+        endLine: i,
+      });
+    }
+  }
+  return items;
+}
+
+// 每个文件的比对数据按 路径+mtime+大小 缓存（原话核对、链接核对、报告与采集器解析共用），文件没变就不重复读、不重复解析；
+// 缓存按原始文件大小计上限（不超过 quoteMaxBytes），命中时刷新顺序（LRU），保证单次 16 MB 会话热检查不抖动。
 const quoteCache = new Map();
 let quoteCacheChars = 0;
+function getEntryUrls(entry) {
+  if (entry.urls === undefined) entry.urls = productUrlKeys(entry.text);
+  return entry.urls;
+}
 function quoteFileEntry(file, { mtimeMs, size }) {
   const stamp = `${mtimeMs}:${size}`;
   const hit = quoteCache.get(file);
-  if (hit?.stamp === stamp) return hit;
+  if (hit?.stamp === stamp) {
+    quoteCache.delete(file);
+    quoteCache.set(file, hit);
+    return hit;
+  }
   const raw = readFileSync(file, 'utf8');
   const isJson = /\.jsonl?$/i.test(file);
-  const text = isJson ? unescapeJson(unescapeJson(raw)) : raw;
+  let text = raw;
+  if (isJson && raw.includes('\\')) {
+    text = unescapeJson(raw);
+    if (text.includes('\\')) text = unescapeJson(text);
+  }
   const key = compareKey(text) + (/\.json$/i.test(file) ? subtitleText(raw) : '');
-  const linkText = text.replace(/\\([_\-*~()[\]])/g, '$1');
-  const urls = productUrlKeys(text);
+  const linkText = text.includes('\\') ? text.replace(/\\([_\-*~()[\]])/g, '$1') : text;
   const chars = size;
-  const entry = { stamp, key, text: linkText, urls, chars, isJson, records: undefined, paragraphs: undefined };
+  const entry = {
+    stamp,
+    key,
+    text: linkText,
+    urls: undefined,
+    chars,
+    isJson,
+    reportQuotes: undefined,
+    collectorRecords: undefined,
+    youtubeIds: undefined,
+  };
   if (hit) quoteCacheChars -= hit.chars;
   quoteCache.delete(file);
   quoteCache.set(file, entry);
@@ -650,7 +703,7 @@ function quoteFileEntry(file, { mtimeMs, size }) {
   return entry;
 }
 
-// 读产物目录下的原话文件（和单独给出的文件 files），返回每个文件的比对键 keys、解码文本 texts、规范化链接集合 urls、文件缓存条目 files 和因大小上限没读的文件 skipped；整项跳过时给出 reason。
+// 读产物目录下的原话文件（和单独给出的文件 files），返回每个文件的比对键 keys、解码文本 texts、延迟计算的规范化链接集合 urls、文件缓存条目 files 和因大小上限没读的文件 skipped；整项跳过时给出 reason。
 // since（毫秒）：只读这之后改过或建出的文件（mtime、birthtime 取较新的：Copy-Item、copy2、解压保留旧 mtime，0.9.226 审查建议 1），
 // 更早的是别的会话的产物，不读也不算没读（e2e10 scope 写成整个 data 目录，读满 16MB 后静默跳过）。
 // 只读；只认本机盘符路径，本身是 junction 或符号链接的目录、下层的链接、隐藏目录和 node_modules 都不进。
@@ -664,7 +717,6 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
   const unique = roots.filter(d => !roots.some(o => o !== d && id(d).startsWith(id(o))));
   const keys = [];
   const texts = [];
-  const urls = [];
   const fileEntries = [];
   const skipped = [];
   let files = 0;
@@ -679,7 +731,6 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
       const entry = quoteFileEntry(file, stat);
       keys.push(entry.key);
       texts.push(entry.text);
-      urls.push(entry.urls);
       fileEntries.push({ file, entry });
       bytes += stat.size;
     } catch (error) {
@@ -715,7 +766,13 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
     throw error;
   }
   if (!keys.length) return { reason: '产物目录读不到或没有可读的原话文件', skipped };
-  return { keys, texts, urls, files: fileEntries, skipped };
+  return {
+    keys,
+    texts,
+    get urls() { return fileEntries.map(f => getEntryUrls(f.entry)); },
+    files: fileEntries,
+    skipped,
+  };
 }
 
 // 最终答复来源原话里、在本会话产物里逐字找不到的原话。没有原话就不读盘；产物读不到、整项跳过，或有找不到的原话
@@ -737,10 +794,11 @@ export function unverifiedQuotes(text, dirs, log = () => {}, options) {
   return missing;
 }
 
-function hasLinkInSources({ kind, id }, texts, urls) {
+function hasLinkInSources({ kind, id }, texts, files, urls) {
   if (kind === 'url') {
     const key = stripScheme(id);
-    return urls.some(set => set.has(key));
+    if (Array.isArray(files)) return files.some(({ entry }) => getEntryUrls(entry).has(key));
+    return (urls ?? []).some(set => set.has(key));
   }
   if (kind === 'youtube') return texts.some(t => t.includes(id));
   if (kind === 'x' || kind === 'hn') {
@@ -754,444 +812,846 @@ function hasLinkInSources({ kind, id }, texts, urls) {
   return false;
 }
 
-// 最终答复里的链接和平台 ID、在本会话产物里找不到的项。复用原话核对的产物读取和缓存；
-// 没有链接/ID 就不读盘；产物读不到、整项跳过，或有找不到的项而有文件因上限没读时不退回。
+// 最终答复里的完整 http(s) 链接、在本会话产物里找不到的项。复用原话核对的产物读取和缓存；
+// 没有链接就不读盘；产物读不到、整项跳过，或有找不到的项而有文件因上限没读时不退回。
 export function unverifiedLinks(text, dirs, log = () => {}, options) {
   const items = answerLinks(text);
   if (!items.length) return [];
-  const { texts, urls, skipped = [], reason } = options?.sources ?? readQuoteSources(dirs, options);
-  if (!options?.sources) for (const { file, why } of skipped) log(`链接和 ID 核对没读 ${file}：${why}`);
+  const sources = options?.sources ?? readQuoteSources(dirs, options);
+  const { texts, files, skipped = [], reason } = sources;
+  if (!options?.sources) for (const { file, why } of skipped) log(`链接核对没读 ${file}：${why}`);
   if (reason) {
-    log(`链接和 ID 核对跳过：${reason}`);
+    log(`链接核对跳过：${reason}`);
     return [];
   }
-  const missing = items.filter(item => !hasLinkInSources(item, texts, urls)).map(item => item.id);
+  const missing = items.filter(item => !hasLinkInSources(item, texts, files, files ? undefined : sources.urls)).map(item => item.id);
   if (missing.length && skipped.length) {
-    log(`链接和 ID 核对跳过：${missing.length} 个链接或 ID 没找到，但有 ${skipped.length} 个文件或目录没读，这次不退回`);
+    log(`链接核对跳过：${missing.length} 个链接没找到，但有 ${skipped.length} 个文件或目录没读，这次不退回`);
     return [];
   }
   return missing;
 }
 
-// --- 原话与链接按记录配对核对（0.9.228） ---
-const RECORD_LINK_KEY = /^(?:url|hn_url|permalink|link|source_url|video_url|tweet_url|post_url|canonical_url|href|web_url)$/i;
-const RECORD_MEDIA_KEY = /avatar|icon|thumbnail|poster|banner|image|media/i;
-const RECORD_META_KEY = /^(?:metadata|meta|post|video|info|details|raw|_highlightResult)$/i;
+// --- 原话与链接固定格式配对核对（0.9.228：a. 已验收综述报告 -> b. 已知采集器精确解析 -> c. 未知格式仅核链接存在） ---
 const normWinPath = (p) => path.win32.normalize(String(p ?? '')).toLowerCase();
+const isValidHttpUrl = (s) => typeof s === 'string' && /^https?:\/\//i.test(s) && Boolean(classifyUrl(s));
+const isRedditUrl = (s) => typeof s === 'string' && /^https?:\/\/(?:[^/]+\.)?(?:reddit\.com|redd\.it)\//i.test(s);
+const isXUrl = (s) => typeof s === 'string' && /^https?:\/\/(?:[^/]+\.)?(?:x\.com|twitter\.com)\//i.test(s);
+const isYtUrl = (s) => typeof s === 'string' && /^https?:\/\/(?:[^/]+\.)?(?:youtube\.com|youtube-nocookie\.com|youtu\.be)\//i.test(s);
 
-function extractHttpUrls(text) {
-  if (!String(text ?? '').includes('://')) return [];
+function fullRedditUrl(raw) {
+  if (typeof raw !== 'string') return;
+  const s = raw.trim();
+  if (!s) return;
+  if (/^\/r\/[^/\s]+/i.test(s)) return `https://www.reddit.com${s}`;
+  if (/^https?:\/\//i.test(s)) return s;
+  return;
+}
+
+function stripT3(raw) {
+  if (typeof raw !== 'string') return;
+  const m = raw.trim().match(/^t3_([a-z0-9]{5,10})$/i);
+  return m ? m[1].toLowerCase() : undefined;
+}
+
+function extractRedditPostId(raw) {
+  if (typeof raw !== 'string') return;
+  const m = raw.match(/\/comments\/([a-z0-9]{5,10})(?:\/|$)/i);
+  return m ? m[1].toLowerCase() : undefined;
+}
+
+function redditPostUrl(id, subreddit) {
+  const pid = stripT3(String(id ?? '')) ?? (/^[a-z0-9]{5,10}$/i.test(String(id ?? '')) ? String(id).toLowerCase() : undefined);
+  if (!pid) return;
+  const sub = typeof subreddit === 'string' ? subreddit.replace(/^r\//i, '').trim() : '';
+  return sub ? `https://www.reddit.com/r/${sub}/comments/${pid}/` : `https://www.reddit.com/comments/${pid}/`;
+}
+
+function xStatusUrl(id, author) {
+  const sid = String(id ?? '').trim();
+  if (!/^\d{15,20}$/.test(sid)) return;
+  const handle = typeof author === 'string' ? author.replace(/^@/, '').trim() : '';
+  return `https://x.com/${handle || 'i'}/status/${sid}`;
+}
+
+function ytWatchUrl(id) {
+  const vid = String(id ?? '').trim();
+  return /^[A-Za-z0-9_-]{11}$/.test(vid) ? `https://www.youtube.com/watch?v=${vid}` : undefined;
+}
+
+function hnItemUrl(id) {
+  const sid = String(id ?? '').trim();
+  return /^\d{5,10}$/.test(sid) ? `https://news.ycombinator.com/item?id=${sid}` : undefined;
+}
+
+function joinParts(parts) {
   const out = [];
-  for (const m of decodeEntities(text).matchAll(RAW_URL)) {
-    const u = trimUrl(m[0]);
-    if (u && classifyUrl(u)) out.push(u);
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (typeof p === 'string' && p.trim()) out.push(p);
   }
-  return out;
+  return out.join('\n');
 }
 
-function extractYoutubeIdsFromText(text) {
-  const ids = new Set();
-  for (const m of String(text ?? '').matchAll(RAW_URL)) {
-    const item = classifyUrl(trimUrl(m[0]));
-    if (item?.kind === 'youtube') ids.add(item.id);
-  }
-  for (const m of String(text ?? '').matchAll(/"(?:video_id|videoId)"\s*:\s*"([A-Za-z0-9_-]{11})"/g)) {
-    ids.add(m[1]);
-  }
-  return ids;
+function stripSimpleHtml(s) {
+  return String(s ?? '').replace(/<\/?(?:p|i|b|em|strong|code|pre|br|a(?:\s+[^>]*)?)\s*\/?>/gi, ' ');
 }
 
-function extractJsonRecords(roots, file, sameDirEntries) {
-  const isHnFile = /\bhn\b|hackernews|items-\d+|comments-story-\d+/i.test(path.win32.basename(file));
-  const isYtFile = /youtube|transcript/i.test(path.win32.basename(file));
-
-  const walk = (node) => {
-    if (typeof node === 'string') {
-      const s = /\\[nrtu"\\]/.test(node) ? unescapeJson(node) : node;
-      return { strs: [s], subtitleKeys: [], idStrs: [], priorityUrls: [], otherUrls: [], platformIds: [], records: [], hasRecord: false };
-    }
-    if (!node || typeof node !== 'object') {
-      return { strs: [], subtitleKeys: [], idStrs: [], priorityUrls: [], otherUrls: [], platformIds: [], records: [], hasRecord: false };
-    }
-    if (Array.isArray(node)) {
-      if (isSubtitleArray(node)) {
-        return { strs: [], subtitleKeys: [compareKey(node.map(s => s.text).join(' '))], idStrs: [], priorityUrls: [], otherUrls: [], platformIds: [], records: [], hasRecord: false };
-      }
-      const strs = [];
-      const subtitleKeys = [];
-      const records = [];
-      let hasRecord = false;
-      for (const el of node) {
-        const c = walk(el);
-        if (c.records.length) { records.push(...c.records); hasRecord = true; }
-        if (c.subtitleKeys.length) subtitleKeys.push(...c.subtitleKeys);
-        if (!c.hasRecord && c.strs.length) strs.push(...c.strs);
-      }
-      return { strs, subtitleKeys, idStrs: [], priorityUrls: [], otherUrls: [], platformIds: [], records, hasRecord };
-    }
-
-    const ownStrs = [];
-    const ownSubtitleKeys = [];
-    const ownIdStrs = [];
-    const priorityUrls = [];
-    const otherUrls = [];
-    const primaryIds = [];
-    const secondaryIds = [];
-    const records = [];
-    let childHasRecord = false;
-    const isHnObj = isHnFile || 'story_id' in node || 'parent_id' in node || 'objectID' in node || 'points' in node || 'children' in node ||
-      /hn|hacker/i.test(String(node.source ?? node.platform ?? node.container ?? ''));
-    const isYtObj = isYtFile || /youtube/i.test(String(node.platform ?? node.source ?? ''));
-
-    for (const [k, v] of Object.entries(node)) {
-      if (typeof v === 'string') {
-        const s = /\\[nrtu"\\]/.test(v) ? unescapeJson(v) : v;
-        ownStrs.push(s);
-        if (RECORD_LINK_KEY.test(k)) {
-          if (/^\/r\/[^/\s]+\/comments\/[a-z0-9]+/i.test(v)) {
-            const full = `https://www.reddit.com${v}`;
-            priorityUrls.push(full);
-            ownIdStrs.push(full);
-          } else {
-            for (const u of extractHttpUrls(s)) { priorityUrls.push(u); ownIdStrs.push(u); }
-          }
-        } else if (!RECORD_MEDIA_KEY.test(k)) {
-          for (const u of extractHttpUrls(s)) { otherUrls.push(u); ownIdStrs.push(u); }
-        }
-        if (/^(?:video_id|videoId)$/i.test(k) && /^[A-Za-z0-9_-]{11}$/.test(v)) {
-          primaryIds.push(`https://www.youtube.com/watch?v=${v}`);
-          ownIdStrs.push(v);
-        } else if (/^(?:tweet_id|tweetId)$/i.test(k) && /^\d{15,20}$/.test(v)) {
-          primaryIds.push(`https://x.com/i/status/${v}`);
-          ownIdStrs.push(v);
-        } else if (/^(?:objectID|hn_id)$/i.test(k) && /^\d{7,9}$/.test(v) && !isYmdDate(v)) {
-          primaryIds.push(`https://news.ycombinator.com/item?id=${v}`);
-          ownIdStrs.push(v);
-        } else if (/^(?:story_id|storyId)$/i.test(k) && /^\d{7,9}$/.test(v) && !isYmdDate(v)) {
-          secondaryIds.push(`https://news.ycombinator.com/item?id=${v}`);
-          ownIdStrs.push(v);
-        } else if (/^(?:id|item_id|post_id|root_id|fullname)$/i.test(k)) {
-          const rm = v.match(/^t([13])_([a-z0-9]{5,10})$/i);
-          if (rm) {
-            ownIdStrs.push(v, rm[2].toLowerCase());
-            if (rm[1] === '3') secondaryIds.push(`https://www.reddit.com/comments/${rm[2].toLowerCase()}`);
-          } else if (/^\d{15,20}$/.test(v)) {
-            primaryIds.push(`https://x.com/i/status/${v}`);
-            ownIdStrs.push(v);
-          } else if (/^\d{7,9}$/.test(v) && !isYmdDate(v) && isHnObj) {
-            primaryIds.push(`https://news.ycombinator.com/item?id=${v}`);
-            ownIdStrs.push(v);
-          } else if (/^[A-Za-z0-9_-]{11}$/.test(v) && (isYtObj || looksLikeYouTubeId(v))) {
-            primaryIds.push(`https://www.youtube.com/watch?v=${v}`);
-            ownIdStrs.push(v);
-          } else if (k === 'id' && 'subreddit' in node && /^[a-z0-9]{5,10}$/i.test(v)) {
-            secondaryIds.push(`https://www.reddit.com/comments/${v.toLowerCase()}`);
-            ownIdStrs.push(v.toLowerCase());
-          }
-        } else if (k === 'parent_id' && /^t3_([a-z0-9]{5,10})$/i.test(v)) {
-          const rid = v.slice(3).toLowerCase();
-          ownIdStrs.push(v, rid);
-          secondaryIds.push(`https://www.reddit.com/comments/${rid}`);
-        }
-        // 产物里无协议头的 markdown 链接也保留进 linkText（如 e2e10 engine.json 的 `](bun.com/blog/bun-v1.4.5)`）
-        if (s.includes('](')) {
-          for (const m of s.matchAll(MD_BARE_URL)) {
-            const target = trimUrl(m[1]);
-            if (target && (target.includes('/') || !LOCAL_EXT.test(target))) {
-              const full = `https://${target}`;
-              otherUrls.push(full);
-              ownIdStrs.push(full);
-            }
-          }
-        }
-      } else if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) {
-        const sv = String(v);
-        if (/^(?:objectID|hn_id)$/i.test(k) && /^\d{7,9}$/.test(sv) && !isYmdDate(sv)) {
-          primaryIds.push(`https://news.ycombinator.com/item?id=${sv}`);
-          ownIdStrs.push(sv);
-        } else if (/^(?:story_id|storyId)$/i.test(k) && /^\d{7,9}$/.test(sv) && !isYmdDate(sv)) {
-          secondaryIds.push(`https://news.ycombinator.com/item?id=${sv}`);
-          ownIdStrs.push(sv);
-        } else if (/^(?:id|item_id)$/i.test(k) && /^\d{7,9}$/.test(sv) && !isYmdDate(sv) && isHnObj) {
-          primaryIds.push(`https://news.ycombinator.com/item?id=${sv}`);
-          ownIdStrs.push(sv);
-        } else if (/^(?:id|tweet_id|tweetId)$/i.test(k) && /^\d{15,20}$/.test(sv)) {
-          primaryIds.push(`https://x.com/i/status/${sv}`);
-          ownIdStrs.push(sv);
-        }
-      } else if (v && typeof v === 'object') {
-        const c = walk(v);
-        if (c.records.length) { records.push(...c.records); childHasRecord = true; }
-        if (c.subtitleKeys.length) ownSubtitleKeys.push(...c.subtitleKeys);
-        if (!Array.isArray(v) && RECORD_META_KEY.test(k)) {
-          priorityUrls.push(...c.priorityUrls);
-          otherUrls.push(...c.otherUrls);
-          secondaryIds.push(...c.platformIds);
-          ownIdStrs.push(...c.idStrs);
-          if (c.strs.length) ownStrs.push(...c.strs);
-        } else if (!c.hasRecord && c.strs.length) {
-          ownStrs.push(...c.strs);
-        }
-      }
-    }
-
-    const platformIds = [...primaryIds, ...secondaryIds];
-    const firstLink = priorityUrls[0] ?? otherUrls[0] ?? platformIds[0];
-    const linkText = [...new Set([...ownIdStrs, ...priorityUrls, ...otherUrls, ...platformIds])].join('\n');
-    if (ownSubtitleKeys.length) {
-      records.push({ key: ownSubtitleKeys.join('\0'), text: linkText, firstLink, isSubtitle: true });
-      return { strs: [], subtitleKeys: [], idStrs: ownIdStrs, priorityUrls, otherUrls, platformIds, records, hasRecord: true };
-    }
-    if (firstLink && ownStrs.length) {
-      const recKey = compareKey(ownStrs.join(' '));
-      if (recKey.length >= RESEARCH_TASK_RULES.quoteMinChars) {
-        records.push({ key: recKey, text: linkText, firstLink });
-        return { strs: [], subtitleKeys: [], idStrs: ownIdStrs, priorityUrls, otherUrls, platformIds, records, hasRecord: true };
-      }
-    }
-    return { strs: ownStrs, subtitleKeys: [], idStrs: ownIdStrs, priorityUrls, otherUrls, platformIds, records, hasRecord: childHasRecord };
-  };
-
-  const allRecords = [];
-  for (const root of roots) {
-    const res = walk(root);
-    allRecords.push(...res.records);
-    if (res.subtitleKeys.length) {
-      allRecords.push({ key: res.subtitleKeys.join('\0'), text: '', firstLink: undefined, isSubtitle: true });
-    }
-  }
-
-  // 字幕类 JSON：结合文件名与同目录同视频 ID 的元数据补齐该条记录的链接和 ID。
-  const base = path.win32.basename(file);
-  for (const rec of allRecords) {
-    if (!rec.isSubtitle) continue;
-    const vids = extractYoutubeIdsFromText(rec.text);
-    for (const sib of sameDirEntries) {
-      if (sib.file === file) continue;
-      for (const vid of extractYoutubeIdsFromText(sib.entry.text)) {
-        if (base.includes(vid)) vids.add(vid);
-      }
-    }
-    if (!vids.size) {
-      const stripped = base.replace(/\.json$/i, '').replace(/^(?:youtube-)?(?:transcript|subtitles?|captions?|sub)[-_]/i, '');
-      if (looksLikeYouTubeId(stripped)) vids.add(stripped);
-    }
-    if (vids.size) {
-      const extraText = [rec.text];
-      for (const vid of vids) {
-        const canonical = `https://www.youtube.com/watch?v=${vid}`;
-        extraText.push(vid, canonical);
-        if (!rec.firstLink) rec.firstLink = canonical;
-        for (const sib of sameDirEntries) {
-          if (sib.file === file || !sib.entry.text.includes(vid)) continue;
-          for (const u of extractHttpUrls(sib.entry.text)) {
-            const c = classifyUrl(u);
-            if (c?.kind === 'youtube' && c.id === vid) {
-              extraText.push(u);
-              if (!rec.firstLink) rec.firstLink = u;
-            }
-          }
-        }
-      }
-      rec.text = [...new Set(extraText.filter(Boolean))].join('\n');
-    }
-  }
-  return allRecords.filter(r => Boolean(r.firstLink));
+function hnText(parts) {
+  const raw = joinParts(parts);
+  if (!raw) return '';
+  if (!raw.includes('<')) return raw;
+  return `${raw}\0${stripSimpleHtml(raw)}`;
 }
 
-function splitMarkdownParagraphs(text) {
-  const lines = String(text ?? '').split(/\r?\n/);
-  const paras = [];
-  let buf = [];
-  let bufHasQuoteOrUrl = false;
-  const pushBuf = () => {
-    if (!buf.length) return;
-    const joined = buf.join('\n').trim();
-    buf = [];
-    bufHasQuoteOrUrl = false;
-    if (!joined) return;
-    const first = joined.split('\n')[0];
-    paras.push({
-      text: joined,
-      key: compareKey(joined),
-      isHeading: /^[ \t]*#{1,6}[ \t]/.test(first),
-      isBlockquote: /^[ \t]*>/.test(first),
-      isTrailingAttr: TRAILING_ATTR_LINE.test(first),
+function pushCollectorRecord(out, text, url, parentUrl) {
+  if (typeof text !== 'string' || !text.trim()) return;
+  const key = compareKey(text);
+  if (key.length < RESEARCH_TASK_RULES.quoteMinChars) return;
+  const u1 = typeof url === 'string' ? trimUrl(url) : undefined;
+  const l1 = u1 ? classifyUrl(u1) : undefined;
+  const u2 = typeof parentUrl === 'string' ? trimUrl(parentUrl) : undefined;
+  const l2 = u2 ? classifyUrl(u2) : undefined;
+  if (l1) {
+    const same = l2 && linksEqual(l1, l2);
+    out.push({
+      key,
+      url: u1,
+      link: { ...l1, raw: u1 },
+      parentUrl: same ? undefined : (l2 ? u2 : undefined),
+      parentLink: same ? undefined : (l2 ? { ...l2, raw: u2 } : undefined),
     });
-  };
-  const isDivider = (line) => /^[ \t]*(?:[=\-*_]{3,}|={3,}\s[^\n]+\s={3,}|-{3,}\s[^\n]+\s-{3,})[ \t]*$/.test(line);
-  const isTopListItem = (line) => /^(?:[-*+•]|\d+[.)、])[ \t]/.test(line);
-  for (const line of lines) {
-    if (line.trim() === '' || isDivider(line)) { pushBuf(); continue; }
-    if (/^[ \t]*#{1,6}[ \t]/.test(line)) { pushBuf(); buf.push(line); pushBuf(); continue; }
-    // 紧挨着的多条列表项（如 report.md 的 `- **主题**（url）：\n  > quote`）在已有引用或链接时拆成独立段落，避免跨条串味。
-    if (buf.length && bufHasQuoteOrUrl && isTopListItem(line)) pushBuf();
-    buf.push(line);
-    if (/^[ \t]*>/.test(line) || /https?:\/\//i.test(line)) bufHasQuoteOrUrl = true;
+  } else if (l2) {
+    out.push({ key, url: u2, link: { ...l2, raw: u2 }, parentUrl: undefined, parentLink: undefined });
   }
-  pushBuf();
-  return paras;
 }
 
-function mdRecordFirstLink(text) {
-  for (const u of extractHttpUrls(text)) return u;
-  for (const m of decodeEntities(text).matchAll(MD_BARE_URL)) {
-    const target = trimUrl(m[1]);
-    if (target && (target.includes('/') || !LOCAL_EXT.test(target))) return `https://${target}`;
+// 解包 playwright-mychrome MCP JSON-RPC 外壳（{ result: { content: [{ text: "### Result\n{...}" }] } }）。
+function unwrapMcpResult(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  const res = obj.result && typeof obj.result === 'object' ? obj.result : obj;
+  const text = Array.isArray(res?.content) ? res.content[0]?.text : undefined;
+  if (typeof text !== 'string') return obj;
+  const marker = text.indexOf('### Result\n');
+  const slice = (marker >= 0 ? text.slice(marker + '### Result\n'.length) : text).trimStart();
+  if (!slice.startsWith('{') && !slice.startsWith('[')) return obj;
+  try { return JSON.parse(slice); } catch {}
+  const nextSection = slice.indexOf('\n### ');
+  if (nextSection > 0) {
+    try { return JSON.parse(slice.slice(0, nextSection)); } catch {}
   }
-  const ans = extractAnswerLinks(text);
-  if (ans.length) return ans[0].raw;
-  // 产物里如 `Comment ID: \`50543134\`` / `Story ID: 50543134` / `t3_1y9308g`
-  const hn = text.match(/(?:comment|story|item)[ \t_-]*id\s*[:：]\s*`?(\d{7,9})`?/i);
-  if (hn && !isYmdDate(hn[1])) return `https://news.ycombinator.com/item?id=${hn[1]}`;
-  const yt = text.match(/video[ \t_-]*id\s*[:：]\s*`?([A-Za-z0-9_-]{11})`?/i);
-  if (yt && looksLikeYouTubeId(yt[1])) return `https://www.youtube.com/watch?v=${yt[1]}`;
-  const tw = text.match(/tweet[ \t_-]*id\s*[:：]\s*`?(\d{15,20})`?/i);
-  if (tw) return `https://x.com/i/status/${tw[1]}`;
-  const rd = text.match(/\bt3_([a-z0-9]{5,10})\b/i);
-  if (rd) return `https://www.reddit.com/comments/${rd[1].toLowerCase()}`;
-  return undefined;
+  return obj;
 }
 
-function getJsonFileRecords(file, entry, sameDirEntries) {
-  if (entry.records !== undefined) return entry.records;
-  let raw;
-  try { raw = readFileSync(file, 'utf8'); } catch { return (entry.records = []); }
-  const roots = [];
-  if (/\.jsonl$/i.test(file)) {
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try { roots.push(JSON.parse(line)); } catch {}
-    }
-  } else {
-    try { roots.push(JSON.parse(raw)); } catch {}
-  }
-  entry.records = roots.length ? extractJsonRecords(roots, file, sameDirEntries) : [];
-  return entry.records;
-}
-
-function findRecordsInFile(file, entry, segKeys, sameDirEntries) {
-  if (entry.isJson) {
-    const records = getJsonFileRecords(file, entry, sameDirEntries);
-    if (records.length) {
-      const full = records.filter(r => segKeys.every(k => r.key.includes(k)));
-      if (full.length) return full;
-      return records.filter(r => segKeys.some(k => r.key.includes(k)));
-    }
-    // 解析失败或无结构化记录的 JSON，不冒充段落文件错配。
-    return [];
-  }
-  entry.paragraphs ??= splitMarkdownParagraphs(entry.text);
-  const paras = entry.paragraphs;
-  const matchIdx = (pred) => {
-    const idx = [];
-    for (let i = 0; i < paras.length; i++) if (pred(paras[i])) idx.push(i);
-    return idx;
-  };
-  let idxs = matchIdx(p => segKeys.every(k => p.key.includes(k)));
-  if (!idxs.length) idxs = matchIdx(p => segKeys.some(k => p.key.includes(k)));
-  const out = [];
-  for (const i of idxs) {
-    const p = paras[i];
-    const parts = [p.text];
-    const next = paras[i + 1];
-    // 原话所在段落 + 紧跟的下一段（出处常写在下一段）；若下一段是标题、另一条 > 引用，或下一段本身是紧跟 > 引用的前导标题则不并入。
-    if (next && !next.isHeading && !next.isBlockquote) {
-      const nextIsLeadForNextQuote = !next.isTrailingAttr && Boolean(paras[i + 2]?.isBlockquote);
-      if (!nextIsLeadForNextQuote) parts.push(next.text);
-    }
-    let combined = parts.join('\n');
-    let firstLink = mdRecordFirstLink(combined);
-    // 若本段与下一段都没有链接/ID，且本段是 > 引用块，则看紧邻前一段（常见于报告/原话文件中“标题+链接在引用上方”的排版）。
-    if (!firstLink && p.isBlockquote && i > 0) {
-      const prev = paras[i - 1];
-      if (!prev.isBlockquote && !(prev.isTrailingAttr && paras[i - 2]?.isBlockquote)) {
-        const withPrev = `${prev.text}\n${combined}`;
-        const prevLink = mdRecordFirstLink(withPrev);
-        if (prevLink) { combined = withPrev; firstLink = prevLink; }
+// 1) last30days engine.json（含 *-raw.json）：items_by_source 下各源条目、评论（含 permalink / url）和字幕。
+function extractLast30DaysEngine(root, out) {
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
+  const bySource = root.items_by_source;
+  if (!bySource || typeof bySource !== 'object' || Array.isArray(bySource)) return false;
+  for (const [source, items] of Object.entries(bySource)) {
+    if (!Array.isArray(items)) continue;
+    const src = source.toLowerCase();
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item || typeof item !== 'object') continue;
+      const itemSrc = String(item.source ?? src).toLowerCase();
+      let itemUrl;
+      let altUrl;
+      if (itemSrc === 'hackernews' || itemSrc === 'hn') {
+        const hnUrl = (typeof item.metadata?.hn_url === 'string' && isValidHttpUrl(item.metadata.hn_url))
+          ? item.metadata.hn_url
+          : hnItemUrl(item.item_id ?? item.id);
+        itemUrl = hnUrl ?? (isValidHttpUrl(item.url) ? item.url : undefined);
+        altUrl = hnUrl && isValidHttpUrl(item.url) && item.url !== hnUrl ? item.url : undefined;
+      } else if (itemSrc === 'youtube') {
+        itemUrl = (isYtUrl(item.url) ? item.url : undefined) ?? ytWatchUrl(item.video_id ?? item.videoId ?? item.item_id ?? item.id);
+      } else if (itemSrc === 'x' || itemSrc === 'twitter') {
+        itemUrl = (isXUrl(item.url) ? item.url : undefined) ?? xStatusUrl(item.id ?? item.item_id, item.author);
+      } else if (itemSrc === 'reddit') {
+        itemUrl = fullRedditUrl(item.url ?? item.permalink) ?? redditPostUrl(item.id ?? item.item_id, item.subreddit);
+      } else {
+        itemUrl = isValidHttpUrl(item.url) ? item.url : undefined;
+      }
+      const parts = [
+        item.title,
+        item.description,
+        item.body,
+        item.snippet,
+        item.text,
+        item.legacy?.full_text,
+      ];
+      if (Array.isArray(item.metadata?.transcript_highlights)) appendAll(parts, item.metadata.transcript_highlights);
+      if (Array.isArray(item.metadata?.comment_insights)) appendAll(parts, item.metadata.comment_insights);
+      pushCollectorRecord(out, joinParts(parts), itemUrl, altUrl);
+      const subArr = isSubtitleArray(item.transcript) ? item.transcript
+        : isSubtitleArray(item.transcript?.segments) ? item.transcript.segments
+        : isSubtitleArray(item.segments) ? item.segments : undefined;
+      if (subArr) {
+        const segTexts = [];
+        for (let j = 0; j < subArr.length; j++) segTexts.push(subArr[j].text);
+        pushCollectorRecord(out, segTexts.join(' '), itemUrl, altUrl);
+      }
+      const commentLists = [item.metadata?.top_comments, item.top_comments, item.comments];
+      for (const list of commentLists) {
+        if (!Array.isArray(list)) continue;
+        for (let j = 0; j < list.length; j++) {
+          const c = list[j];
+          if (!c || typeof c !== 'object') continue;
+          const cText = joinParts([c.body, c.excerpt, c.text]);
+          const cUrl = fullRedditUrl(c.url ?? c.permalink) ?? (isValidHttpUrl(c.url) ? c.url : undefined) ?? itemUrl;
+          pushCollectorRecord(out, cText, cUrl, itemUrl);
+        }
       }
     }
-    if (firstLink) out.push({ key: p.key, text: combined, firstLink });
   }
-  return out;
+  return true;
 }
 
-function recordHasLink(rec, { kind, id }) {
-  if (kind === 'url') {
-    rec.urls ??= productUrlKeys(rec.text);
-    return rec.urls.has(stripScheme(id));
+// 2) reddit_capture 原始输出与规范化输出（captures/*-capture.json、nav*.payload.json、normalized/*-comments.json、merged-*.json、parsed/post-*.json、post-*.json）。
+function extractRedditCapture(root, out) {
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
+  let matched = false;
+  if (Array.isArray(root.responses) && root.responses.some(r => r && (Array.isArray(r.posts) || Array.isArray(r.comments)))) {
+    matched = true;
+    const rootPostId = extractRedditPostId(root.url);
+    for (let i = 0; i < root.responses.length; i++) {
+      const resp = root.responses[i];
+      if (!resp || typeof resp !== 'object') continue;
+      const respUrl = fullRedditUrl(resp.endpoint) ?? (isRedditUrl(root.url) ? root.url : undefined);
+      const respPid = extractRedditPostId(resp.endpoint) ?? rootPostId;
+      if (Array.isArray(resp.posts)) {
+        for (let j = 0; j < resp.posts.length; j++) {
+          const p = resp.posts[j];
+          if (!p || typeof p !== 'object') continue;
+          const a = p.attributes ?? {};
+          const pUrl = fullRedditUrl(a.permalink) ?? redditPostUrl(a.id) ?? respUrl;
+          pushCollectorRecord(out, joinParts([a['post-title'], p.title, p.body]), pUrl);
+        }
+      }
+      if (Array.isArray(resp.comments)) {
+        for (let j = 0; j < resp.comments.length; j++) {
+          const c = resp.comments[j];
+          if (!c || typeof c !== 'object') continue;
+          const a = c.attributes ?? {};
+          const pid = stripT3(a.postid) ?? extractRedditPostId(a.permalink) ?? respPid;
+          const parentUrl = (pid ? `https://www.reddit.com/comments/${pid}/` : undefined) ?? respUrl;
+          const cUrl = fullRedditUrl(a.permalink) ?? parentUrl;
+          pushCollectorRecord(out, joinParts([c.body, c.text]), cUrl, parentUrl);
+        }
+      }
+    }
   }
-  if (kind === 'youtube') return rec.text.includes(id);
-  if (kind === 'x' || kind === 'hn') return new RegExp(`(?<!\\d)${id}(?!\\d)`).test(rec.text);
-  if (kind === 'reddit') return new RegExp(`(?<![A-Za-z0-9])${escapeRe(id)}(?![A-Za-z0-9])`, 'i').test(rec.text);
+  if (root.platform === 'Reddit' && Array.isArray(root.records)) {
+    matched = true;
+    const rootPid = stripT3(root.root_id);
+    for (let i = 0; i < root.records.length; i++) {
+      const r = root.records[i];
+      if (!r || typeof r !== 'object') continue;
+      const pid = rootPid ?? extractRedditPostId(r.url) ?? extractRedditPostId(r.source_endpoint) ?? stripT3(r.parent_id);
+      const parentUrl = fullRedditUrl(r.source_endpoint) ?? (pid ? `https://www.reddit.com/comments/${pid}/` : undefined);
+      const recUrl = fullRedditUrl(r.url ?? r.permalink) ?? parentUrl;
+      pushCollectorRecord(out, joinParts([r.title, r.text, r.body]), recUrl, parentUrl);
+    }
+  }
+  if (root.post && typeof root.post === 'object' &&
+      (stripT3(root.post.id) || isRedditUrl(root.post.permalink) || isRedditUrl(root.post.url) || typeof root.post.subreddit === 'string')) {
+    matched = true;
+    const p = root.post;
+    const postUrl = fullRedditUrl(p.permalink ?? p.url) ?? redditPostUrl(p.id, p.subreddit);
+    pushCollectorRecord(out, joinParts([p.title, p.body, p.selftext]), postUrl);
+    if (Array.isArray(root.comments)) {
+      for (let i = 0; i < root.comments.length; i++) {
+        const c = root.comments[i];
+        if (!c || typeof c !== 'object') continue;
+        const cUrl = fullRedditUrl(c.url ?? c.permalink) ?? postUrl;
+        pushCollectorRecord(out, joinParts([c.text, c.body]), cUrl, postUrl);
+      }
+    }
+  }
+  if (root.platform === 'Reddit' && !Array.isArray(root.records) && (typeof root.title === 'string' || typeof root.body === 'string')) {
+    matched = true;
+    const postUrl = fullRedditUrl(root.url ?? root.permalink) ?? redditPostUrl(root.fullname ?? root.id, root.subreddit);
+    pushCollectorRecord(out, joinParts([root.title, root.body]), postUrl);
+    if (Array.isArray(root.comments)) {
+      for (let i = 0; i < root.comments.length; i++) {
+        const c = root.comments[i];
+        if (!c || typeof c !== 'object') continue;
+        const cUrl = fullRedditUrl(c.url ?? c.permalink) ?? postUrl;
+        pushCollectorRecord(out, joinParts([c.text, c.body]), cUrl, postUrl);
+      }
+    }
+  }
+  return matched;
+}
+
+// 3) Arctic Shift / Reddit API JSON（Listing 树、{ data: [...] }、裸数组或单条 post/comment 对象，comment 用 link_id 指回主帖）。
+function isArcticRedditItem(x) {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
+  if (typeof x.link_id === 'string' && /^t3_[a-z0-9]+$/i.test(x.link_id)) return true;
+  if (typeof x.permalink === 'string' && /^\/r\/[^/\s]+\/comments\//i.test(x.permalink)) return true;
+  if (typeof x.subreddit === 'string' && (typeof x.body === 'string' || typeof x.selftext === 'string' || typeof x.title === 'string')) return true;
   return false;
 }
 
-// 最终答复「来源原话」里每条原话和出处的按记录配对核对：
-// - 复用 readQuoteSources 与 quoteCache；按原话在产物中的最小记录（JSON 对象/字幕/md 段落）核对归属块里的链接或 ID；
-// - 优先使用原始采集产物里的记录，原话只在综述报告里找到时才用报告记录；
-// - 原话本身不在产物里（原话核对已报）或有文件跳过时不退回。
+function extractRedditArcticOrApi(root, out) {
+  if (!root || typeof root !== 'object') return false;
+  if (root.kind === 'Listing' || (Array.isArray(root) && root.length > 0 && root.every(x => x?.kind === 'Listing'))) {
+    const stack = [];
+    if (Array.isArray(root)) {
+      for (let i = root.length - 1; i >= 0; i--) stack.push({ node: root[i], postUrl: undefined });
+    } else {
+      stack.push({ node: root, postUrl: undefined });
+    }
+    let discoveredPostUrl;
+    while (stack.length) {
+      const { node, postUrl } = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (node.kind === 'Listing' && Array.isArray(node.data?.children)) {
+        const ch = node.data.children;
+        for (let i = ch.length - 1; i >= 0; i--) stack.push({ node: ch[i], postUrl: postUrl ?? discoveredPostUrl });
+      } else if (node.kind === 't3' && node.data && typeof node.data === 'object') {
+        const d = node.data;
+        const pUrl = fullRedditUrl(d.permalink) ?? redditPostUrl(d.id, d.subreddit);
+        if (pUrl && !discoveredPostUrl) discoveredPostUrl = pUrl;
+        pushCollectorRecord(out, joinParts([d.title, d.selftext]), pUrl);
+      } else if (node.kind === 't1' && node.data && typeof node.data === 'object') {
+        const d = node.data;
+        const pid = stripT3(d.link_id) ?? extractRedditPostId(d.permalink) ?? stripT3(d.parent_id);
+        const parentUrl = postUrl ?? discoveredPostUrl ?? (pid ? redditPostUrl(pid, d.subreddit) : undefined);
+        const cUrl = fullRedditUrl(d.permalink) ?? parentUrl;
+        pushCollectorRecord(out, d.body, cUrl, parentUrl);
+        if (d.replies && typeof d.replies === 'object') {
+          stack.push({ node: d.replies, postUrl: parentUrl });
+        }
+      }
+    }
+    return true;
+  }
+  const list = Array.isArray(root) ? root
+    : (Array.isArray(root.data) && root.ok !== true ? root.data : (isArcticRedditItem(root) ? [root] : null));
+  if (!list || !list.some(isArcticRedditItem)) return false;
+  for (let i = 0; i < list.length; i++) {
+    const x = list[i];
+    if (!isArcticRedditItem(x)) continue;
+    const isComment = typeof x.link_id === 'string' ||
+      (typeof x.body === 'string' && !('title' in x) && !('selftext' in x));
+    if (isComment) {
+      const pid = stripT3(x.link_id) ?? extractRedditPostId(x.permalink) ?? stripT3(x.parent_id);
+      const parentUrl = pid ? redditPostUrl(pid, x.subreddit) : undefined;
+      const cid = typeof x.id === 'string' ? x.id.replace(/^t1_/i, '') : '';
+      const sub = typeof x.subreddit === 'string' ? x.subreddit.replace(/^r\//i, '').trim() : '';
+      const fallbackCommentUrl = pid && cid
+        ? (sub ? `https://www.reddit.com/r/${sub}/comments/${pid}/comment/${cid}/` : `https://www.reddit.com/comments/${pid}/_/${cid}/`)
+        : parentUrl;
+      const cUrl = fullRedditUrl(x.permalink) ?? (isRedditUrl(x.url) ? x.url : undefined) ?? fallbackCommentUrl;
+      pushCollectorRecord(out, x.body, cUrl, parentUrl);
+    } else {
+      const pid = stripT3(x.id) ?? extractRedditPostId(x.permalink) ?? x.id;
+      const pUrl = fullRedditUrl(x.permalink) ?? (isRedditUrl(x.url) ? x.url : undefined) ?? redditPostUrl(pid, x.subreddit);
+      pushCollectorRecord(out, joinParts([x.title, x.selftext, x.body]), pUrl);
+    }
+  }
+  return true;
+}
+
+// 4) HN Algolia / Firebase / tree JSON（story、comment；comment 用 story_id 或沿父级继承主帖链接）。
+function extractHnAlgolia(root, out) {
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
+  if (Array.isArray(root.hits)) {
+    let any = false;
+    for (let i = 0; i < root.hits.length; i++) {
+      const hit = root.hits[i];
+      if (!hit || typeof hit !== 'object') continue;
+      const ownUrl = hnItemUrl(hit.objectID ?? hit.id);
+      if (!ownUrl) continue;
+      if (hit.story_id == null && hit.comment_text == null && hit.story_text == null &&
+          !Array.isArray(hit._tags) && !('points' in hit) && !('num_comments' in hit)) continue;
+      any = true;
+      const storyUrl = hnItemUrl(hit.story_id);
+      const isComment = hit.comment_text != null || (Array.isArray(hit._tags) && hit._tags.includes('comment'));
+      if (isComment) {
+        pushCollectorRecord(out, hnText([hit.comment_text, hit.text]), ownUrl, storyUrl);
+      } else {
+        pushCollectorRecord(out, hnText([hit.title, hit.story_text, hit.text]), ownUrl, isValidHttpUrl(hit.url) ? hit.url : undefined);
+      }
+    }
+    if (any) return true;
+  }
+  if (Array.isArray(root.nodes) && (hnItemUrl(root.story_id) || (typeof root.hn_url === 'string' && root.hn_url.includes('news.ycombinator.com')))) {
+    const storyUrl = (isValidHttpUrl(root.hn_url) ? root.hn_url : undefined) ?? hnItemUrl(root.story_id);
+    for (let i = 0; i < root.nodes.length; i++) {
+      const n = root.nodes[i];
+      if (!n || typeof n !== 'object') continue;
+      const ownUrl = hnItemUrl(n.id) ?? storyUrl;
+      if (n.type === 'comment' || (!n.title && n.text)) {
+        pushCollectorRecord(out, hnText([n.text, n.comment_text]), ownUrl, storyUrl);
+      } else {
+        const ext = isValidHttpUrl(n.url) ? n.url : (isValidHttpUrl(root.external_url) ? root.external_url : storyUrl);
+        pushCollectorRecord(out, hnText([n.title, n.text]), ownUrl, ext);
+      }
+    }
+    return true;
+  }
+  const rootOwnUrl = (typeof root.hn_url === 'string' && isValidHttpUrl(root.hn_url) ? root.hn_url : undefined) ?? hnItemUrl(root.id);
+  const looksLikeHnItem = Boolean(rootOwnUrl) && (
+    Array.isArray(root.children) ||
+    typeof root.hn_url === 'string' ||
+    ['story', 'comment', 'poll', 'job'].includes(root.type) ||
+    Array.isArray(root.kids) ||
+    hnItemUrl(root.story_id) != null
+  );
+  if (!looksLikeHnItem) return false;
+  const rootStoryUrl = hnItemUrl(root.story_id) ??
+    ((root.type === 'story' || Array.isArray(root.children) || typeof root.hn_url === 'string') ? rootOwnUrl : undefined);
+  const stack = [{ node: root, inheritedStoryUrl: rootStoryUrl }];
+  while (stack.length) {
+    const { node: n, inheritedStoryUrl } = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    const ownUrl = (typeof n.hn_url === 'string' && isValidHttpUrl(n.hn_url) ? n.hn_url : undefined) ?? hnItemUrl(n.id ?? n.objectID);
+    const storyUrl = hnItemUrl(n.story_id) ?? inheritedStoryUrl;
+    const isComment = n.type === 'comment' || (!n.title && (typeof n.text === 'string' || typeof n.comment_text === 'string'));
+    if (isComment) {
+      pushCollectorRecord(out, hnText([n.text, n.comment_text]), ownUrl ?? storyUrl, storyUrl);
+    } else {
+      pushCollectorRecord(out, hnText([n.title, n.text, n.story_text]), ownUrl ?? storyUrl, isValidHttpUrl(n.url) ? n.url : storyUrl);
+    }
+    if (Array.isArray(n.children)) {
+      const nextStory = storyUrl ?? ownUrl;
+      for (let i = n.children.length - 1; i >= 0; i--) {
+        if (n.children[i] && typeof n.children[i] === 'object') {
+          stack.push({ node: n.children[i], inheritedStoryUrl: nextStory });
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// 5) X 采集器：bird JSON、FxTwitter JSON、OpenCLI twitter search/thread、x-capture extracted / GraphQL、x-reply-trees。
+function emitXTweet(t, out, fallbackParentUrl) {
+  if (!t || typeof t !== 'object') return;
+  const author = typeof t.author === 'string' ? t.author
+    : (t.author?.username ?? t.author?.screen_name ?? t.user?.screen_name ?? t.author_handle ??
+      t.core?.user_results?.result?.core?.screen_name ?? t.core?.user_results?.result?.legacy?.screen_name);
+  const url = (isXUrl(t.permanent_url) ? t.permanent_url : undefined) ??
+    (isXUrl(t.url) ? t.url : undefined) ??
+    xStatusUrl(t.id ?? t.rest_id, author);
+  const parentId = t.conversationId ?? t.conversation_id_str ?? t.raw?.legacy?.conversation_id_str ??
+    t.legacy?.conversation_id_str ?? t.inReplyToStatusId ?? t.in_reply_to_status_id_str ??
+    t.legacy?.in_reply_to_status_id_str ?? t.in_reply_to ?? t.replying_to_status ?? t.parent_id;
+  const parentUrl = fallbackParentUrl ?? xStatusUrl(parentId);
+  const text = joinParts([
+    t.note_tweet?.note_tweet_results?.result?.text,
+    t.raw?.note_tweet?.note_tweet_results?.result?.text,
+    t.text,
+    t.full_text,
+    t.raw_text?.text,
+    t.legacy?.full_text,
+    t.raw?.legacy?.full_text,
+  ]);
+  pushCollectorRecord(out, text, url, parentUrl);
+  const qt = t.quotedTweet ?? t.quoted_tweet ?? t.quote;
+  if (qt && typeof qt === 'object') emitXTweet(qt, out, url);
+}
+
+function isBirdLikeTweet(x) {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
+  if (isXUrl(x.permanent_url) || isXUrl(x.url)) return true;
+  if (/^\d{15,20}$/.test(String(x.id ?? x.rest_id ?? '')) &&
+      (typeof x.text === 'string' || typeof x.full_text === 'string' || typeof x.legacy?.full_text === 'string')) return true;
+  return false;
+}
+
+function extractXCollectors(root, out) {
+  if (!root || typeof root !== 'object') return false;
+  // FxTwitter: { code: 200, tweet: { id, url, text, ... } }
+  if (!Array.isArray(root) && root.tweet && typeof root.tweet === 'object' && isBirdLikeTweet(root.tweet)) {
+    emitXTweet(root.tweet, out);
+    return true;
+  }
+  // OpenCLI twitter search / thread: { ok: true, data: [...] }
+  if (!Array.isArray(root) && root.ok === true && Array.isArray(root.data) && root.data.some(isBirdLikeTweet)) {
+    const byId = new Map();
+    for (let i = 0; i < root.data.length; i++) {
+      const t = root.data[i];
+      if (t?.id) byId.set(String(t.id), t);
+    }
+    const resolveRoot = (t) => {
+      let cur = t;
+      const seen = new Set();
+      while (cur?.in_reply_to && byId.has(String(cur.in_reply_to)) && !seen.has(String(cur.id))) {
+        seen.add(String(cur.id));
+        cur = byId.get(String(cur.in_reply_to));
+      }
+      if (cur && cur !== t) return (isXUrl(cur.url) ? cur.url : undefined) ?? xStatusUrl(cur.id, cur.author);
+      return xStatusUrl(t.in_reply_to);
+    };
+    for (let i = 0; i < root.data.length; i++) {
+      const t = root.data[i];
+      if (isBirdLikeTweet(t)) emitXTweet(t, out, resolveRoot(t));
+    }
+    return true;
+  }
+  // x-capture extracted / thread-*-tree: { platform: "X", root_id?, records|nodes: [...] }
+  if (!Array.isArray(root) && root.platform === 'X' && (Array.isArray(root.records) || Array.isArray(root.nodes))) {
+    const list = root.records ?? root.nodes;
+    const rootUrl = xStatusUrl(root.root_id);
+    for (let i = 0; i < list.length; i++) emitXTweet(list[i], out, rootUrl);
+    return true;
+  }
+  // x-reply-trees.json: { threads: [{ root_id, tree: { ..., children: [...] } }] }
+  if (!Array.isArray(root) && Array.isArray(root.threads) && root.threads.some(th => th?.tree && typeof th.tree === 'object')) {
+    for (let i = 0; i < root.threads.length; i++) {
+      const th = root.threads[i];
+      if (!th?.tree || typeof th.tree !== 'object') continue;
+      const rootUrl = (isXUrl(th.tree.url) ? th.tree.url : undefined) ?? xStatusUrl(th.root_id ?? th.tree.id);
+      const stack = [th.tree];
+      while (stack.length) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        emitXTweet(node, out, rootUrl);
+        if (Array.isArray(node.children)) {
+          for (let j = node.children.length - 1; j >= 0; j--) stack.push(node.children[j]);
+        }
+      }
+    }
+    return true;
+  }
+  // Raw GraphQL x-capture responses (TweetDetail / SearchTimeline)
+  if (!Array.isArray(root) && (Array.isArray(root.responses) || root.response?.body?.data || root.data?.threaded_conversation_with_injections_v2 || root.data?.search_by_raw_query)) {
+    const rootUrl = (isXUrl(root.url) ? root.url : undefined) ?? xStatusUrl(root.root_id);
+    const stack = [];
+    if (Array.isArray(root.responses)) {
+      for (let i = root.responses.length - 1; i >= 0; i--) {
+        const d = root.responses[i]?.body?.data;
+        if (d) stack.push(d);
+      }
+    } else {
+      stack.push(root.response?.body?.data ?? root.data);
+    }
+    let found = false;
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) {
+        for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+        continue;
+      }
+      if ('promotedMetadata' in node) continue;
+      if (node.tweet_results && typeof node.tweet_results === 'object') {
+        const r = node.tweet_results.result;
+        const tw = r?.tweet ?? r;
+        if (tw?.rest_id && tw?.legacy) {
+          emitXTweet(tw, out, rootUrl);
+          found = true;
+        }
+        continue;
+      }
+      for (const k of ['threaded_conversation_with_injections_v2', 'search_by_raw_query', 'search_timeline', 'timeline', 'instructions', 'entries', 'entry', 'content', 'items', 'moduleItems', 'item', 'itemContent']) {
+        if (node[k] && typeof node[k] === 'object') stack.push(node[k]);
+      }
+    }
+    if (found) return true;
+  }
+  // bird JSON: bare array or { tweets: [...] } or { items: [...] }
+  const birdList = Array.isArray(root) ? root
+    : (Array.isArray(root.tweets) ? root.tweets : (Array.isArray(root.items) ? root.items : null));
+  if (birdList && birdList.some(isBirdLikeTweet)) {
+    for (let i = 0; i < birdList.length; i++) {
+      if (isBirdLikeTweet(birdList[i])) emitXTweet(birdList[i], out);
+    }
+    return true;
+  }
+  return false;
+}
+
+// 6) YouTube 字幕 / 详情 / 评论 / 集合 JSON（视频 ID + 全部分段拼接，保留同对象标题/简介，支持子目录文件名提取视频 ID）。
+function videoIdFromFilename(file) {
+  const base = path.win32.basename(file).replace(/\.json$/i, '');
+  const cleaned = base
+    .replace(/^(?:youtube[-_])?(?:transcript|subtitles?|captions?|sub|comments|details|video)[-_]/i, '')
+    .replace(/(?:\.[a-z]{2}(?:-[A-Za-z0-9]{2,4})?|[-_](?:transcript|subtitles?|captions?|sub|auto))+$/i, '');
+  if (!/^[A-Za-z0-9_-]{11}$/.test(cleaned)) return;
+  if (!(/\d/.test(cleaned) || (/[a-z]/.test(cleaned) && /[A-Z]/.test(cleaned)))) return;
+  return cleaned;
+}
+
+function ytIdFromObject(obj) {
+  if (!obj || typeof obj !== 'object') return;
+  if (isYtUrl(obj.url)) {
+    const c = classifyUrl(obj.url);
+    if (c?.kind === 'youtube') return c.id;
+  }
+  for (const k of ['video_id', 'videoId', 'id']) {
+    if (typeof obj[k] === 'string' && /^[A-Za-z0-9_-]{11}$/.test(obj[k])) return obj[k];
+  }
+  return;
+}
+
+function extractYouTubeCollectors(root, file, out) {
+  if (!root || typeof root !== 'object') return false;
+  // 6a) 裸字幕数组 [{ text, start|offset|duration }, ...]
+  if (isSubtitleArray(root)) {
+    const segTexts = [];
+    for (let i = 0; i < root.length; i++) segTexts.push(root[i].text);
+    const joined = segTexts.join(' ');
+    const vid = videoIdFromFilename(file);
+    if (vid) {
+      pushCollectorRecord(out, joined, ytWatchUrl(vid));
+    } else {
+      const key = compareKey(joined);
+      if (key.length >= RESEARCH_TASK_RULES.quoteMinChars) {
+        out.push({ key, url: undefined, link: undefined, parentUrl: undefined, parentLink: undefined, isBareSubtitle: true });
+      }
+    }
+    return true;
+  }
+  if (Array.isArray(root)) return false;
+  // 6b) 字幕对象：{ id|video_id|url, segments|transcript }
+  const subArr = isSubtitleArray(root.segments) ? root.segments
+    : isSubtitleArray(root.transcript) ? root.transcript
+    : isSubtitleArray(root.transcript?.segments) ? root.transcript.segments : undefined;
+  if (subArr) {
+    const vid = ytIdFromObject(root) ?? videoIdFromFilename(file);
+    const url = (isYtUrl(root.url) ? root.url : undefined) ?? ytWatchUrl(vid);
+    const segTexts = [];
+    for (let i = 0; i < subArr.length; i++) segTexts.push(subArr[i].text);
+    if (url) {
+      pushCollectorRecord(out, segTexts.join(' '), url);
+      pushCollectorRecord(out, joinParts([root.title, root.description, root.body]), url);
+    } else {
+      const key = compareKey(segTexts.join(' '));
+      if (key.length >= RESEARCH_TASK_RULES.quoteMinChars) {
+        out.push({ key, url: undefined, link: undefined, parentUrl: undefined, parentLink: undefined, isBareSubtitle: true });
+      }
+    }
+    return true;
+  }
+  // 6c) youtube-comments-<vid>.json / youtube-details-<vid>.json / youtube-video-<vid>.json
+  if (Array.isArray(root.records) && (ytWatchUrl(root.video_id) || root.records.some(r => r?.platform === 'YouTube'))) {
+    const parentUrl = ytWatchUrl(root.video_id) ?? ytWatchUrl(videoIdFromFilename(file));
+    for (let i = 0; i < root.records.length; i++) {
+      const r = root.records[i];
+      if (!r || typeof r !== 'object') continue;
+      const rUrl = (isYtUrl(r.url) ? r.url : undefined) ?? ytWatchUrl(r.id) ?? parentUrl;
+      const pUrl = parentUrl ?? ytWatchUrl(r.parent_id);
+      pushCollectorRecord(out, joinParts([r.title, r.text, r.description, r.raw?.title, r.raw?.description, r.raw?.text]), rUrl, pUrl);
+    }
+    return true;
+  }
+  // 6d) youtube-collection.json 或含 YouTube 条目的 videos / unique_search_candidates / items 列表
+  let any = false;
+  for (const key of ['unique_search_candidates', 'videos', 'items']) {
+    const arr = root[key];
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i];
+      if (!v || typeof v !== 'object') continue;
+      const vUrl = (isYtUrl(v.url) ? v.url : undefined) ?? (key !== 'items' ? ytWatchUrl(v.video_id ?? v.videoId ?? v.id) : undefined);
+      if (!vUrl) continue;
+      any = true;
+      pushCollectorRecord(out, joinParts([v.title, v.description, v.search_description_snippet, v.body, v.text]), vUrl);
+      const vSub = isSubtitleArray(v.segments) ? v.segments
+        : isSubtitleArray(v.transcript) ? v.transcript
+        : isSubtitleArray(v.transcript?.segments) ? v.transcript.segments : undefined;
+      if (vSub) {
+        const segTexts = [];
+        for (let j = 0; j < vSub.length; j++) segTexts.push(vSub[j].text);
+        pushCollectorRecord(out, segTexts.join(' '), vUrl);
+      }
+      if (Array.isArray(v.comments)) {
+        for (let j = 0; j < v.comments.length; j++) {
+          const c = v.comments[j];
+          if (!c || typeof c !== 'object') continue;
+          const cUrl = (isYtUrl(c.url) ? c.url : undefined) ?? vUrl;
+          pushCollectorRecord(out, joinParts([c.text, c.body]), cUrl, vUrl);
+        }
+      }
+    }
+  }
+  return any;
+}
+
+function extractCollectorRecordsFromRoot(rawRoot, file, out) {
+  const root = unwrapMcpResult(rawRoot);
+  if (!root || typeof root !== 'object') return;
+  if (extractLast30DaysEngine(root, out)) return;
+  if (extractRedditCapture(root, out)) return;
+  if (extractYouTubeCollectors(root, file, out)) return;
+  if (extractHnAlgolia(root, out)) return;
+  if (extractXCollectors(root, out)) return;
+  extractRedditArcticOrApi(root, out);
+}
+
+function getCollectorRecords(file, entry) {
+  if (entry.collectorRecords !== undefined) return entry.collectorRecords;
+  let raw;
+  try { raw = readFileSync(file, 'utf8'); } catch { return (entry.collectorRecords = []); }
+  const out = [];
+  if (/\.jsonl$/i.test(file)) {
+    const lines = raw.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      try { extractCollectorRecordsFromRoot(JSON.parse(line), file, out); } catch {}
+    }
+  } else {
+    try { extractCollectorRecordsFromRoot(JSON.parse(raw), file, out); } catch {}
+  }
+  entry.collectorRecords = out;
+  return out;
+}
+
+function getEntryYoutubeIds(entry) {
+  if (entry.youtubeIds !== undefined) return entry.youtubeIds;
+  const ids = new Set();
+  for (const u of scanRawUrls(entry.text)) {
+    const c = classifyUrl(u);
+    if (c?.kind === 'youtube') ids.add(c.id);
+  }
+  for (const m of entry.text.matchAll(/"(?:video_id|videoId)"\s*:\s*"([A-Za-z0-9_-]{11})"/g)) {
+    ids.add(m[1]);
+  }
+  entry.youtubeIds = ids;
+  return ids;
+}
+
+function getReportQuotes(entry) {
+  if (entry.reportQuotes !== undefined) return entry.reportQuotes;
+  const parsed = parseFormattedQuotes(entry.text, { sectionOnly: false });
+  const out = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const q = parsed[i];
+    if (q.formatError || !q.link) continue;
+    const fullKey = compareKey(q.segments.join(' '));
+    if (fullKey.length < RESEARCH_TASK_RULES.quoteMinChars) continue;
+    out.push({ url: q.url, link: q.link, fullKey });
+  }
+  entry.reportQuotes = out;
+  return out;
+}
+
+// 最终答复「来源原话」的固定格式与出处配对核对：
+// - 只解析「来源原话」（Source quotes）小节；格式不符（缺出处行、空行隔开、无完整 http(s) 链接、译文写进 > 或「」）直接报 format_error；
+// - 配对优先级：a. 已验收综述报告（同一解析器）-> b. 已知采集器精确解析（本条链接或父帖链接均算通过）-> c. 未知格式不做错配判定；
+// - 解析结果复用 quoteCache；产物没读全（skipped > 0）时不退回；内部任何异常只跳过配对并记一行日志。
 export function unverifiedQuoteLinks(text, dirs, log = () => {}, options) {
-  const blocks = quoteBlocks(text);
-  if (!blocks.length) return [];
-  const sources = options?.sources ?? readQuoteSources(dirs, options);
-  const { keys = [], files = [], skipped = [], reason } = sources;
-  if (!options?.sources) for (const { file, why } of skipped) log(`原话与链接配对核对没读 ${file}：${why}`);
-  if (reason) {
-    log(`原话与链接配对核对跳过：${reason}`);
+  try {
+    const quotes = parseFormattedQuotes(text, { sectionOnly: true });
+    if (!quotes.length) return [];
+    const readOpts = options?.sources ? undefined : (options?.reports?.length
+      ? { ...options, files: [...(options.files ?? []), ...options.reports] }
+      : options);
+    const sources = options?.sources ?? readQuoteSources(dirs, readOpts);
+    const { keys = [], files = [], skipped = [], reason } = sources;
+    if (!options?.sources) for (const { file, why } of skipped) log(`原话与链接配对核对没读 ${file}：${why}`);
+    if (reason) {
+      log(`原话与链接配对核对跳过：${reason}`);
+      return [];
+    }
+    const reportSet = new Set((options?.reports ?? []).filter(Boolean).map(normWinPath));
+    const reportQuotes = [];
+    for (let i = 0; i < files.length; i++) {
+      const { file, entry } = files[i];
+      if (!reportSet.has(normWinPath(file))) continue;
+      appendAll(reportQuotes, getReportQuotes(entry));
+    }
+
+    const issues = [];
+    for (let qi = 0; qi < quotes.length; qi++) {
+      const q = quotes[qi];
+      if (q.formatError) {
+        issues.push({
+          kind: 'format_error',
+          index: q.index,
+          quote: q.text,
+          reason: q.formatError,
+          message: `第 ${q.index} 条原话格式不符（${q.formatError}）`,
+        });
+        continue;
+      }
+      const segKeys = q.segments.map(compareKey).filter(Boolean);
+      if (!segKeys.length) continue;
+
+      // a. 已验收综述报告优先
+      const matchedReports = [];
+      for (let i = 0; i < reportQuotes.length; i++) {
+        const r = reportQuotes[i];
+        if (segKeys.every(k => r.fullKey.includes(k))) matchedReports.push(r);
+      }
+      if (matchedReports.length) {
+        if (!matchedReports.some(r => linksEqual(q.link, r.link))) {
+          const expected = matchedReports[0].url;
+          const chars = [...q.text];
+          const preview = chars.length > 30 ? `${chars.slice(0, 30).join('')}…` : q.text;
+          issues.push({
+            kind: 'mismatch',
+            index: q.index,
+            quote: q.text,
+            expected,
+            actual: q.url,
+            source: 'report',
+            message: `第 ${q.index} 条原话「${preview}」出自 ${expected}，答复里配的是 ${q.url}，请改成报告里这条原话的原链接。`,
+          });
+        }
+        continue;
+      }
+
+      // b. 已知采集器产物精确解析（原话本身不在产物里由 unverifiedQuotes 负责，这里跳过）
+      const presentKeys = segKeys.filter(k => keys.some(fk => fk.includes(k)));
+      if (!presentKeys.length) continue;
+      const matchedRecords = [];
+      for (let i = 0; i < files.length; i++) {
+        const { file, entry } = files[i];
+        if (!entry.isJson || reportSet.has(normWinPath(file))) continue;
+        if (!presentKeys.some(k => entry.key.includes(k))) continue;
+        const recs = getCollectorRecords(file, entry);
+        for (let j = 0; j < recs.length; j++) {
+          const rec = recs[j];
+          if (!presentKeys.every(k => rec.key.includes(k))) continue;
+          if (rec.isBareSubtitle && !rec.link) {
+            const base = path.win32.basename(file);
+            for (let s = 0; s < files.length; s++) {
+              if (files[s].file === file) continue;
+              for (const vid of getEntryYoutubeIds(files[s].entry)) {
+                if (base.includes(vid)) {
+                  const u = ytWatchUrl(vid);
+                  matchedRecords.push({ ...rec, url: u, link: { kind: 'youtube', id: vid, raw: u } });
+                }
+              }
+            }
+          } else if (rec.link) {
+            matchedRecords.push(rec);
+          }
+        }
+      }
+      if (!matchedRecords.length) continue; // c. 格式未知文件，不做错配判定
+      const ok = matchedRecords.some(r =>
+        linksEqual(q.link, r.link) || (r.parentLink && linksEqual(q.link, r.parentLink)));
+      if (!ok) {
+        const expected = matchedRecords[0].url;
+        const chars = [...q.text];
+        const preview = chars.length > 30 ? `${chars.slice(0, 30).join('')}…` : q.text;
+        issues.push({
+          kind: 'mismatch',
+          index: q.index,
+          quote: q.text,
+          expected,
+          actual: q.url,
+          source: 'collector',
+          message: `第 ${q.index} 条原话「${preview}」出自 ${expected}，答复里配的是 ${q.url}，请改成报告里这条原话的原链接。`,
+        });
+      }
+    }
+    if (issues.length && skipped.length) {
+      log(`原话与链接配对核对跳过：${issues.length} 条原话格式或出处未通过，但有 ${skipped.length} 个文件或目录没读，这次不退回`);
+      return [];
+    }
+    return issues;
+  } catch (error) {
+    log(`原话与链接配对核对异常，已跳过：${error?.message ?? error}`);
     return [];
   }
-  const reportSet = new Set((options?.reports ?? []).filter(Boolean).map(normWinPath));
-  const byDir = new Map();
-  for (const item of files) {
-    const d = normWinPath(path.win32.dirname(item.file));
-    const arr = byDir.get(d);
-    if (arr) arr.push(item); else byDir.set(d, [item]);
-  }
-  const issues = [];
-  for (const b of blocks) {
-    const presentKeys = b.segments.map(compareKey).filter(k => keys.some(fk => fk.includes(k)));
-    if (!presentKeys.length) continue;
-    const rawJsonRecords = [];
-    const rawTextRecords = [];
-    const reportRecords = [];
-    for (const { file, entry } of files) {
-      if (!presentKeys.some(k => entry.key.includes(k))) continue;
-      const sameDir = byDir.get(normWinPath(path.win32.dirname(file))) ?? [];
-      const recs = findRecordsInFile(file, entry, presentKeys, sameDir);
-      if (!recs.length) continue;
-      if (reportSet.has(normWinPath(file))) reportRecords.push(...recs);
-      else if (entry.isJson) rawJsonRecords.push(...recs);
-      else rawTextRecords.push(...recs);
-    }
-    const rawRecords = [...rawJsonRecords, ...rawTextRecords];
-    const candidates = rawRecords.length ? rawRecords : reportRecords;
-    if (!candidates.length) continue;
-    const expected = candidates.find(r => /^https?:\/\//i.test(r.firstLink))?.firstLink ?? candidates[0].firstLink;
-    if (!b.links.length) {
-      issues.push({ kind: 'missing_source', index: b.index, quote: b.text, expected });
-      continue;
-    }
-    const matched = b.links.some(link => candidates.some(rec => recordHasLink(rec, link)));
-    if (!matched) {
-      const chars = [...b.text];
-      const preview = chars.length > 30 ? `${chars.slice(0, 30).join('')}…` : b.text;
-      const actual = b.links[0].raw || b.links[0].id;
-      issues.push({
-        kind: 'mismatch',
-        index: b.index,
-        quote: b.text,
-        expected,
-        actual,
-        message: `第 ${b.index} 条原话「${preview}」出自 ${expected}，答复里配的是 ${actual}，请改成报告里这条原话的原链接。`,
-      });
-    }
-  }
-  if (issues.length && skipped.length) {
-    log(`原话与链接配对核对跳过：${issues.length} 条原话出处未通过，但有 ${skipped.length} 个文件或目录没读，这次不退回`);
-    return [];
-  }
-  return issues;
 }
 
 // 综述单：要写文件、开头写明综述或汇总的单（e2e10 seq 228、e2e8 seq 221）。它的 required_writes 里的 .md 先当报告路径，

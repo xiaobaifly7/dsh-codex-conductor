@@ -42,8 +42,9 @@ const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, wo
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
-  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, sourceQuotes, answerLinks, readQuoteSources,
-  unverifiedQuotes, unverifiedLinks, unverifiedQuoteLinks, researchSummaryTask, summaryReports, singleScopeDir, createdSince, acceptedReports, RESEARCH_TASK_RULES } =
+  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, sourceQuotes, parseFormattedQuotes, answerLinks, readQuoteSources,
+  unverifiedQuotes, unverifiedLinks, unverifiedQuoteLinks, researchSummaryTask, summaryReports, singleScopeDir, createdSince, acceptedReports,
+  RESEARCH_TASK_RULES, QUOTE_FORMAT_TEMPLATE } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
@@ -5749,20 +5750,40 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 决定 A：派过综述单且已验收的，正式交付物是那份报告，最终答复要写出它的路径（文件名或完整路径）。
     const jobs = Object.values(entry.jobs ?? {});
     const reports = jobs.filter(job => job.accepted).flatMap(job => job.reports ?? []);
-    const allReports = jobs.filter(job => job.summary).flatMap(job => [...(job.reports ?? []), ...(job.readable ?? []), ...(job.copies ?? [])]);
+    // 已验收综述单的正式报告及其逐字节相同副本（不纳入 scope 里的原始 .md 草稿）。
+    const acceptedReportFiles = [...new Set(
+      jobs.filter(job => job.accepted).flatMap(job => acceptedReports(job, entry.since ?? 0)),
+    )];
     const lower = String(text ?? '').toLowerCase();
     const report = reports.length && !reports.some(file => lower.includes(path.win32.basename(file).toLowerCase())) ? reports[0] : '';
-    // 原话、原话-链接配对与全文链接/ID 核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。只读第一次派调研单之后改过的文件；
-    // 后续单有 runner 回报的写入文件时用那份列表，没有时用它的目录。三项核对共用同一次读盘和缓存。
+    // 原话、固定格式与出处配对、全文完整链接核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。
+    // 只读第一次派调研单之后改过的文件；后续单有 runner 回报的写入文件时用那份列表，没有时用它的目录。三项核对共用同一次读盘和缓存。
     if ((headings.length || states.length || report) && !idle) return;
     const dirs = [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file)),
       ...jobs.filter(job => !job.written).flatMap(job => job.dirs ?? [])];
-    const readOpts = { since: entry.since ?? 0, files: jobs.flatMap(job => job.written ?? []) };
+    const readOpts = { since: entry.since ?? 0, files: [...jobs.flatMap(job => job.written ?? []), ...acceptedReportFiles] };
     const logCheck = (line) => ctx.logger?.info?.(`[codex-conductor] ${line}`);
-    const sources = (sourceQuotes(text).length || answerLinks(text).length) ? readQuoteSources(dirs, readOpts) : undefined;
+    const warnCheck = (line) => ctx.logger?.warn?.(`[codex-conductor] ${line}`);
+    let hasFormattedQuotes = false;
+    let pairingFailed = false;
+    try {
+      hasFormattedQuotes = parseFormattedQuotes(text).length > 0;
+    } catch (error) {
+      pairingFailed = true;
+      warnCheck(`原话与链接配对核对异常，已跳过：${error?.message ?? error}`);
+    }
+    const sources = (sourceQuotes(text).length || hasFormattedQuotes || answerLinks(text).length) ? readQuoteSources(dirs, readOpts) : undefined;
     for (const { file, why } of sources?.skipped ?? []) logCheck(`产物核对没读 ${file}：${why}`);
     const quotes = sources ? unverifiedQuotes(text, dirs, logCheck, { ...readOpts, sources }) : [];
-    const quoteLinks = sources ? unverifiedQuoteLinks(text, dirs, logCheck, { ...readOpts, reports: allReports, sources }) : [];
+    let quoteLinks = [];
+    if (sources && !pairingFailed) {
+      try {
+        quoteLinks = unverifiedQuoteLinks(text, dirs, (line) => (/异常/.test(line) ? warnCheck(line) : logCheck(line)),
+          { ...readOpts, reports: acceptedReportFiles, sources });
+      } catch (error) {
+        warnCheck(`原话与链接配对核对异常，已跳过：${error?.message ?? error}`);
+      }
+    }
     const links = sources ? unverifiedLinks(text, dirs, logCheck, { ...readOpts, sources }) : [];
     const passed = !headings.length && !states.length && !quotes.length && !quoteLinks.length && !links.length && !report;
     if (!passed && !idle) return;
@@ -5777,31 +5798,31 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
     const shown = quotes.slice(0, RESEARCH_TASK_RULES.quoteShown).map(q => `「${q.length > 120 ? `${q.slice(0, 120)}…` : q}」`).join('');
     const quoteLine = quotes.length ? `来源原话有 ${quotes.length} 条在本会话采集单的产物里逐字找不到${quotes.length > RESEARCH_TASK_RULES.quoteShown ? `（列前 ${RESEARCH_TASK_RULES.quoteShown} 条）` : ''}：${shown}。` +
-      '来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。' +
+      '来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；中文译文放在出处行之后，单独一行写（译：……），不要写进 > 行或「」里；窗口外的内容不写进结论和个人看法。' +
       '原话只能取自本会话采集单、综述单的产物，规划端自己用 web_fetch 抓的内容不算，缺的平台派采集单取回。' : '';
-    const missingSources = quoteLinks.filter(x => x.kind === 'missing_source');
+    const formatErrors = quoteLinks.filter(x => x.kind === 'format_error');
     const mismatches = quoteLinks.filter(x => x.kind === 'mismatch');
-    const missingSourceLine = missingSources.length
-      ? `来源原话有 ${missingSources.length} 条没有附出处（${missingSources.slice(0, RESEARCH_TASK_RULES.linkShown).map(x => `第 ${x.index} 条`).join('、')}${missingSources.length > RESEARCH_TASK_RULES.linkShown ? ' 等' : ''}）：` +
-        '每条来源原话后面要附报告里的原链接（完整 URL，从报告逐字复制）。'
+    const formatErrorLine = formatErrors.length
+      ? `来源原话有 ${formatErrors.length} 条格式不符（${formatErrors.slice(0, RESEARCH_TASK_RULES.linkShown).map(x => `第 ${x.index} 条：${x.reason}`).join('；')}${formatErrors.length > RESEARCH_TASK_RULES.linkShown ? ' 等' : ''}）。`
       : '';
     const mismatchLine = mismatches.length
       ? `${mismatches.slice(0, RESEARCH_TASK_RULES.linkShown).map(x => x.message).join('')}` +
         `${mismatches.length > RESEARCH_TASK_RULES.linkShown ? `（共 ${mismatches.length} 条原话出处错配，列前 ${RESEARCH_TASK_RULES.linkShown} 条。）` : ''}` +
-        '链接写完整 URL，不要只写裸 ID。'
+        '链接须写完整 http(s) URL，从报告逐字复制。'
       : '';
     const shownLinks = links.slice(0, RESEARCH_TASK_RULES.linkShown).map(l => `「${l.length > 120 ? `${l.slice(0, 120)}…` : l}」`).join('');
-    const linkLine = links.length ? `链接或 ID 有 ${links.length} 个在本会话产物里找不到${links.length > RESEARCH_TASK_RULES.linkShown ? `（列前 ${RESEARCH_TASK_RULES.linkShown} 个）` : ''}：${shownLinks}。` +
-      '链接和 ID 要从已核验报告或采集产物里逐字复制，不要凭记忆写；找不到出处的链接删掉。链接写完整 URL，不要只写裸 ID。' : '';
+    const linkLine = links.length ? `链接有 ${links.length} 个在本会话产物里找不到${links.length > RESEARCH_TASK_RULES.linkShown ? `（列前 ${RESEARCH_TASK_RULES.linkShown} 个）` : ''}：${shownLinks}。` +
+      '链接要从已核验报告或采集产物里逐字复制完整 http(s) URL，不要凭记忆写；找不到出处的链接删掉。' : '';
     const reportLine = report ? `已验收的综述报告 ${report} 是这次调研的正式交付物，最终答复要写出它的路径（文件名或完整路径都可以）。` +
       '聊天里只在「来源原话」「已核实事实」「个人看法」三个小标题下各写简短摘要并附报告路径；来源原话最多 5 条，从报告里逐字复制；' +
-      '不写报告里没有的事实或数字；日期用报告的时区；个人看法只引用前两节出现过的事实。每条来源原话后附报告里的原链接，完整 URL，逐字复制。' : '';
-    const checkLines = `${quoteLine}${missingSourceLine}${mismatchLine}${linkLine}`;
+      '不写报告里没有的事实或数字；日期用报告的时区；个人看法只引用前两节出现过的事实。' : '';
+    const formatGuide = (missing || formatErrors.length || report) ? `\n${QUOTE_FORMAT_TEMPLATE}` : '';
+    const checkLines = `${quoteLine}${formatErrorLine}${mismatchLine}${linkLine}`;
     const extra = `${checkLines ? `最终答复的${checkLines}` : ''}${reportLine}`;
-    if (!missing) return `本会话派过调研采集单，${extra}改好后重新写出完整的最终答复，写完再提问。`;
+    if (!missing) return `本会话派过调研采集单，${extra}${formatGuide ? `${formatGuide}\n` : ''}改好后重新写出完整的最终答复，写完再提问。`;
     return `本会话派过调研采集单，最终答复还缺：${missing}。请先用文字写出最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
-      '（英文会话可用 Source quotes / Verified facts / Personal view），每条来源原话后附报告里的原链接，完整 URL，逐字复制，已核实事实写明出处，排名和判断放进个人看法；' +
-      `source_status 每个来源的状态照抄原值，不要意译。交付文件或向用户提问不能代替这份答复，写完再提问。${extra ? `另外，${extra}` : ''}`;
+      '（英文会话可用 Source quotes / Verified facts / Personal view），已核实事实写明出处，排名和判断放进个人看法；' +
+      `source_status 每个来源的状态照抄原值，不要意译。交付文件或向用户提问不能代替这份答复，写完再提问。${extra ? `另外，${extra}` : ''}${formatGuide}`;
   }
 
   function researchQuestionRefusal(agent) {
