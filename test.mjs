@@ -10221,6 +10221,53 @@ test('a session with a pending research report must end with the three headings 
   }
 });
 
+test('source quotes rewritten in the chat answer are sent back, sharing the two-bounce limit (e2e9 seq 122)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-quotes-'));
+  try {
+    const local = /^[A-Za-z]:[\\/]/.test(dir);
+    const reddit = path.join(dir, 'reddit');
+    const synth = path.join(dir, 'synth');
+    mkdirSync(reddit);
+    mkdirSync(synth);
+    writeFileSync(path.join(reddit, 'quotes.md'), "> in some ways zed's diff is better\n\n      thus i haven't launched vscode for months.");
+    writeFileSync(path.join(synth, 'report.md'), '> Jason from the Longbridge team is basically periodically publishing a snapshot');
+    const session = async () => {
+      const steered = [];
+      const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Reddit 最近 30 天怎么评价 Zed' }] } }];
+      const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir] } });
+      const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => steered.push(m) };
+      await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
+      // 采集单之后派的综述单不是采集单，记下它 required_writes 所在目录；改代码的单只有 scope，不记（0.9.225 审查建议 4）。
+      await h.tools.codex_run.execute({ ...RUN, task: '按已核验的原话写综述报告', write: true, scope: [synth],
+        required_writes: [path.join(synth, 'report.md')] }, { agent });
+      await h.tools.codex_run.execute({ ...RUN, task: '在 a.py 里修好 bug', write: true, scope: [dir] }, { agent });
+      const answer = (quote, turn) => ({ type: 'assistant/message', time: 3, data: { turn, message: { content: [{ type: 'text', text:
+        `## 来源原话\n> ${quote}\n> —— u/DinTaiFung\n> Jason from the Longbridge team is basically periodically publishing\n## 已核实事实\n10 帖。\n## 个人看法\n推断。` }] } } });
+      return { h, log, steered, answer, stop: (turn) => h.handlers['agent/turn-stopping']({ agent, turn }),
+        pending: () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id] };
+    };
+    const changed = await session();
+    if (local) assert.deepEqual(changed.pending().dirs, [path.win32.normalize(reddit), path.win32.normalize(synth)]);
+    changed.log.push(changed.answer("in some ways zed's diff is better. thus i haven't launched vscode for months.", 5));
+    for (let i = 0; i < 3; i++) changed.stop(5);
+    if (!local) return assert.equal(changed.steered.length, 0, 'product folders off a local drive are skipped');
+    assert.equal(changed.steered.length, 2, 'the same two-bounce limit as the heading check');
+    const text = changed.steered[0].content[0].text;
+    assert.match(text, /最终答复的来源原话有 1 条在本会话采集单的产物里逐字找不到：「in some ways zed's diff is better\. thus i haven't launched vscode for months\.」。/);
+    assert.match(text, /来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。/);
+    assert.doesNotMatch(text, /还缺/);
+    assert.equal(changed.pending(), undefined, 'cleared after two bounces');
+    // 逐字照抄（换行折叠成空格）的答复一次通过，标记清除。
+    const verbatim = await session();
+    verbatim.log.push(verbatim.answer("in some ways zed's diff is better thus i haven't launched vscode for months.", 5));
+    verbatim.stop(5);
+    assert.equal(verbatim.steered.length, 0);
+    assert.equal(verbatim.pending(), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // PR #145 第六轮审查守卫：预检事件只记规则命中的文字（两侧短上下文只留中文和短 ASCII），任务书里任何凭据写法都不落盘。
 // 第五、六轮审查找出的漏网写法全放进任务书，走 lint → recordPredispatchHits 的完整流程。以后新增规则也必须通过。
 const LEAKY_CREDENTIAL_LINES = [

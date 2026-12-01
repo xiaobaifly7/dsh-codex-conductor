@@ -42,7 +42,7 @@ const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, wo
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
-  readSourceStatus, missingSourceStates, blockedFetchRefusal } =
+  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, RESEARCH_TASK_RULES } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
@@ -4021,10 +4021,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   runTool.execute = async function (args, exec) {
     const value = await runExecute.call(this, args, exec);
     const owner = exec?.agent?.id;
-    if (owner && value?.job_id && researchTask(args?.task)) {
+    // 派过调研采集单的会话，之后派的单（综述单等）也记下 required_writes 所在目录，供来源原话逐字核对；不取它们的 scope。
+    if (owner && value?.job_id && (researchTask(args?.task) || researchPending.has(owner))) {
       const entry = researchPending.get(owner) ?? { outputs: [] };
       const output = researchEngineTask(args.task) && engineOutputPath(args.task, args.cwd ?? value.cwd);
       if (output && !entry.outputs.includes(output)) entry.outputs.push(output);
+      entry.dirs = [...new Set([...(entry.dirs ?? []), ...researchOutputDirs(args, value.cwd, !researchTask(args?.task))])].slice(-50);
       if (!researchPending.has(owner) && researchPending.size >= 500) researchPending.delete(researchPending.keys().next().value);
       researchPending.set(owner, entry);
       saveResearch();
@@ -5661,7 +5663,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!entry) return;
     const headings = missingResearchHeadings(text);
     const states = [...new Set((entry.outputs ?? []).flatMap(file => missingSourceStates(text, readSourceStatus(file))))];
-    const passed = !headings.length && !states.length;
+    // 原话核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。
+    if ((headings.length || states.length) && !idle) return;
+    const quotes = unverifiedQuotes(text, [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file))],
+      (line) => ctx.logger?.info?.(`[codex-conductor] ${line}`));
+    const passed = !headings.length && !states.length && !quotes.length;
     if (!passed && !idle) return;
     if (passed || (entry.bounces ?? 0) >= 2) {
       researchPending.delete(agent.id);
@@ -5672,9 +5678,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     saveResearch();
     const missing = [headings.length && `小标题${headings.map(h => `「${h}」`).join('')}`,
       states.length && `逐源状态原值 ${states.join('、')}`].filter(Boolean).join('；');
+    const shown = quotes.slice(0, RESEARCH_TASK_RULES.quoteShown).map(q => `「${q.length > 120 ? `${q.slice(0, 120)}…` : q}」`).join('');
+    const quoteLine = quotes.length ? `来源原话有 ${quotes.length} 条在本会话采集单的产物里逐字找不到${quotes.length > RESEARCH_TASK_RULES.quoteShown ? `（列前 ${RESEARCH_TASK_RULES.quoteShown} 条）` : ''}：${shown}。` +
+      '来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。' : '';
+    if (!missing) return `本会话派过调研采集单，最终答复的${quoteLine}改好后重新写出完整的最终答复，写完再提问。`;
     return `本会话派过调研采集单，最终答复还缺：${missing}。请先用文字写出最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
       '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +
-      'source_status 每个来源的状态照抄原值，不要意译。交付文件或向用户提问不能代替这份答复，写完再提问。';
+      `source_status 每个来源的状态照抄原值，不要意译。交付文件或向用户提问不能代替这份答复，写完再提问。${quoteLine ? `另外，${quoteLine}` : ''}`;
   }
 
   function researchQuestionRefusal(agent) {

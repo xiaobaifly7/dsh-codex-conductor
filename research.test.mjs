@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -220,4 +220,183 @@ test('built-in web_fetch to walled sites is refused before any request, other ho
   assert.equal(blockedFetchRefusal('web_fetch', '{bad json'), undefined);
   assert.equal(blockedFetchRefusal('web_fetch', {}), undefined);
   assert.equal(blockedFetchRefusal('tool_call', { name: 'web_fetch' }), undefined);
+});
+
+test('researchOutputDirs: engine runs use the --output folder, other briefs their scope and required writes', () => {
+  const { researchOutputDirs } = researchMod;
+  assert.deepEqual(researchOutputDirs({ task: E2E5_ENGINE_HEAD, scope: ['D:/AI-Workspace/ops/collectors/last30days/config'] }),
+    ['D:\\AI-Workspace\\ops\\collectors\\last30days\\data\\monero-30d-20261130']);
+  // e2e9 seq 86 的 Reddit 单；e2e8 seq 221 的综述单（scope 是报告文件、required_writes 是相对路径）。
+  assert.deepEqual(researchOutputDirs({ task: 'reddit_capture.js', cwd: 'D:/AI-Workspace/ops/tech-frontier-research',
+    scope: ['D:/AI-Workspace/ops/tech-frontier-research/data/zed-reddit-20261201-a'],
+    required_writes: ['D:/AI-Workspace/ops/tech-frontier-research/data/zed-reddit-20261201-a/stats.md'] }),
+  ['D:\\AI-Workspace\\ops\\tech-frontier-research\\data\\zed-reddit-20261201-a']);
+  assert.deepEqual(researchOutputDirs({ task: '写报告', cwd: 'D:/Docs/e2e8-plan', scope: ['D:/Docs/e2e8-plan/report.md'], required_writes: ['report.md'] }),
+    ['D:\\Docs\\e2e8-plan']);
+  // 只认本机盘符：UNC、WSL、~ 开头和没有盘符 cwd 的相对路径都丢掉。
+  assert.deepEqual(researchOutputDirs({ task: 'x', scope: ['\\\\server\\share\\out', '//server/share/out', '/home/u/out', '~/out', 'rel'] }), []);
+  assert.deepEqual(researchOutputDirs({ task: 'x', cwd: '/mnt/d/w', scope: ['rel'] }), []);
+  assert.deepEqual(researchOutputDirs(undefined), []);
+  // 采集单之后派的其他单只取 required_writes，不取 scope（改代码的单 scope 常是整个仓库，0.9.225 审查建议 4）。
+  assert.deepEqual(researchOutputDirs({ task: '修 a.py', scope: ['C:/Users/u/Documents/GitHub/repo'] }, undefined, true), []);
+  assert.deepEqual(researchOutputDirs({ task: '写报告', cwd: 'D:/Docs/e2e8-plan', scope: ['D:/Docs'], required_writes: ['report.md'] }, undefined, true),
+    ['D:\\Docs\\e2e8-plan']);
+});
+
+test('source quotes must appear verbatim in this session\'s research products', () => {
+  const { sourceQuotes, unverifiedQuotes, normalizeQuote } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-quotes-'));
+  try {
+    const local = /^[A-Za-z]:[\\/]/.test(dir);
+    const source = 'in some ways zed\'s diff is better\n\n      thus i haven\'t launched vscode for months.';
+    mkdirSync(path.join(dir, 'raw'));
+    // Reddit raw 是 JSON 里再套一层 JSON 字符串；还有不读的 .yml 和超过上限的文件。
+    writeFileSync(path.join(dir, 'raw', 'post.json'), JSON.stringify({ text: JSON.stringify({ body: 'Jason from the Longbridge team is basically periodically publishing &quot;stable&quot; snapshots' }) }));
+    writeFileSync(path.join(dir, 'quotes.md'), `> ${source}\n> I don’t use worktrees, and seeing “main” next to every repo\n> Unfortunately , the extension api of zed is limited`);
+    writeFileSync(path.join(dir, 'page.yml'), 'only in a yml page snapshot here');
+    const answer = (...quotes) => `## 一、结论\n“这段不在来源原话一节，不查不查不查”\n## 二、来源原话\n${quotes.join('\n')}\n> —— u/DinTaiFung，[原帖](https://www.reddit.com/r/x)\n## 三、已核实事实\n“已核实事实里的引号也不查不查不查”\n## 四、个人看法\n…`;
+    // 逐字一致（空白、换行、全角半角引号、HTML 实体、markdown 转义、套两层的 JSON 转义不算改写）的通过；省略号两边分开查。
+    const verbatim = answer(`> in some ways zed's diff is better thus i haven't launched vscode for months.`,
+      '> I don\'t use worktrees, and seeing \\"main\\" next to every repo', '“Unfortunately, the extension api of zed is limited”',
+      '「Jason from the Longbridge team is basically periodically publishing "stable" snapshots」',
+      '> Jason from the Longbridge team ... periodically publishing &quot;stable&quot; snapshots');
+    assert.deepEqual(unverifiedQuotes(verbatim, [dir]), []);
+    // 补了句号、替换了名字的退回；不在来源原话一节的引号、署名行、不足 12 个字符的引号都不查。
+    const changed = answer('> in some ways zed\'s diff is better. thus i haven\'t launched vscode for months.',
+      '> [longbridge] is basically periodically publishing "stable" snapshots', '他说「太短了不查」', '> only in a yml page snapshot here');
+    assert.deepEqual(unverifiedQuotes(changed, [dir]), local ? ['in some ways zed\'s diff is better. thus i haven\'t launched vscode for months.',
+      '[longbridge] is basically periodically publishing "stable" snapshots', 'only in a yml page snapshot here'] : []);
+    // 同一目录换大小写写两遍、或连同子目录一起给出，照常读一遍。
+    assert.deepEqual(unverifiedQuotes(changed, [dir, dir.toUpperCase(), path.join(dir, 'raw')]), unverifiedQuotes(changed, [dir]));
+    assert.deepEqual(sourceQuotes('## 来源原话\n「不足十二个字的引号」\n> 短句也不查'), []);
+    assert.deepEqual(sourceQuotes('## 来源原话\r\n> "Yet another exchange is delisting XMR..."\r\n## 已核实事实\r\n> 这一行不在原话一节里'), ['Yet another exchange is delisting XMR']);
+    assert.equal(normalizeQuote('a&#x27;b &amp;\n\n c \\*d\\*'), "a'b & c *d*");
+    // 产物目录为空、读不到、超了上限或一个都定不了时跳过，不退回。
+    const empty = path.join(dir, 'empty');
+    mkdirSync(empty);
+    for (const dirs of [[empty], [path.join(dir, 'missing')], [], undefined, ['\\\\server\\share\\out']]) assert.deepEqual(unverifiedQuotes(changed, dirs), [], String(dirs));
+    const { quoteMaxFiles } = researchMod.RESEARCH_TASK_RULES;
+    researchMod.RESEARCH_TASK_RULES.quoteMaxFiles = 1;
+    try { assert.deepEqual(unverifiedQuotes(changed, [dir]), []); } finally { researchMod.RESEARCH_TASK_RULES.quoteMaxFiles = quoteMaxFiles; }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// 0.9.225 审查报告的触发输入：产物里是这句原文，答复逐字照抄，只是截断或排版不同，都要通过。
+const REVIEW_SOURCE = 'I tried it for a week and honestly it broke my whole workflow, so I went back.';
+test('quotes cut with [...] or (...) are checked piece by piece (0.9.225 review must-fix 1)', () => {
+  const { unverifiedQuotes, sourceQuotes } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quote-cut-'));
+  try {
+    writeFileSync(path.join(dir, 'quotes.md'), `> ${REVIEW_SOURCE}`);
+    const local = /^[A-Za-z]:[\\/]/.test(dir);
+    for (const cut of ['[...]', '(...)', '[…]', '（…）']) {
+      const answer = `## 来源原话\n「I tried it for a week ${cut} it broke my whole workflow」\n## 已核实事实\n## 个人看法`;
+      assert.deepEqual(sourceQuotes(answer), ['I tried it for a week', 'it broke my whole workflow'], cut);
+      assert.deepEqual(unverifiedQuotes(answer, [dir]), [], cut);
+    }
+    // 截断后的片段被改了照样退回。
+    const changed = '## 来源原话\n「I tried it for a week [...] it broke my entire workflow」\n## 已核实事实';
+    assert.deepEqual(unverifiedQuotes(changed, [dir]), local ? ['it broke my entire workflow'] : []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('> lines drop emphasis, list numbers, same-line attribution and label lines before matching (0.9.225 review must-fix 2)', () => {
+  const { unverifiedQuotes, sourceQuotes } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quote-block-'));
+  try {
+    writeFileSync(path.join(dir, 'quotes.md'), `> ${REVIEW_SOURCE}\n> Just run printf("hello world\\n") and it works fine for me\n`);
+    const local = /^[A-Za-z]:[\\/]/.test(dir);
+    const lines = [
+      `> *${REVIEW_SOURCE}*`,
+      '> I tried it for a week and **honestly it broke my whole workflow**, so I went back.',
+      `> "${REVIEW_SOURCE}" — u/foo`,
+      `> "${REVIEW_SOURCE}"（u/foo，2026-11-20）`,
+      '> **u/DinTaiFung**（r/ZedEditor，2026-11-20）：',
+      `> ${REVIEW_SOURCE}`,
+      '> 1. I tried it for a week …',
+      `> - ${REVIEW_SOURCE} – @foo`,
+      '> 译：我试了一周，老实说它把我的整个工作流都搞坏了，所以我换回去了。',
+      '> Translation: I tried it for one week and it broke everything.',
+      // .md 原文里的反斜杠 n 按原文比（审查建议 2）。
+      '> Just run printf("hello world\\n") and it works fine for me',
+    ];
+    const answer = `## 二、来源原话\n${lines.join('\n')}\n## 三、已核实事实\n…`;
+    for (const q of sourceQuotes(answer)) assert.doesNotMatch(q, /u\/|DinTaiFung|译|Translation|^\d|^-|\*/, q);
+    assert.deepEqual(unverifiedQuotes(answer, [dir]), []);
+    // 加了句号的照样退回。
+    const changed = '## 来源原话\n> **I tried it for a week. and honestly it broke my whole workflow, so I went back.** — u/foo\n## 已核实事实';
+    assert.deepEqual(unverifiedQuotes(changed, [dir]), local ? ['I tried it for a week. and honestly it broke my whole workflow, so I went back.'] : []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('quote sources: size caps skip files with a log line, results are cached by mtime and size, links are not followed (0.9.225 review suggestions 1, 4)', () => {
+  const { unverifiedQuotes, readQuoteSources, RESEARCH_TASK_RULES: rules } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quote-cap-'));
+  const saved = { quoteFileBytes: rules.quoteFileBytes, quoteMaxBytes: rules.quoteMaxBytes };
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const answer = (q) => `## 来源原话\n> ${q}\n## 已核实事实`;
+    writeFileSync(path.join(dir, 'a.md'), `> ${REVIEW_SOURCE}`);
+    writeFileSync(path.join(dir, 'b.md'), 'x'.repeat(200));
+    // 单个文件超过上限：跳过并记日志；原话在读到的文件里能找到时照常判定。
+    rules.quoteFileBytes = 100;
+    const logs = [];
+    assert.deepEqual(unverifiedQuotes(answer(REVIEW_SOURCE), [dir], (line) => logs.push(line)), []);
+    assert.ok(logs.some(line => line.includes('b.md') && line.includes('单个文件超过 100 字节')), logs.join('\n'));
+    // 有文件没读、又有原话找不到：不退回，记一行原因。
+    logs.length = 0;
+    assert.deepEqual(unverifiedQuotes(answer('I tried it for two weeks and it was fine.'), [dir], (line) => logs.push(line)), []);
+    assert.ok(logs.some(line => /这次不退回/.test(line)), logs.join('\n'));
+    // 合计读入上限同样按文件跳过。
+    rules.quoteFileBytes = saved.quoteFileBytes;
+    rules.quoteMaxBytes = 150;
+    assert.ok(readQuoteSources([dir]).skipped.some(s => s.why.includes('本次合计读入超过 150 字节')));
+    rules.quoteMaxBytes = saved.quoteMaxBytes;
+    // 没读到产物：整项跳过并记原因。
+    logs.length = 0;
+    assert.deepEqual(unverifiedQuotes(answer('I tried it for two weeks and it was fine.'), [path.join(dir, 'missing')], (line) => logs.push(line)), []);
+    assert.match(logs.join('\n'), /来源原话核对跳过：产物目录读不到/);
+    // 文件没变就用缓存：内容改了但 mtime 和大小不变时结果不变；mtime 一变就重读。
+    const file = path.join(dir, 'a.md');
+    const mtime = new Date(Math.floor(Date.now() / 1000) * 1000 - 60000);
+    utimesSync(file, mtime, mtime);
+    assert.equal(unverifiedQuotes(answer(REVIEW_SOURCE), [dir]).length, 0);
+    writeFileSync(file, `> ${REVIEW_SOURCE.replace('week', 'wEEk')}`);
+    utimesSync(file, mtime, mtime);
+    assert.equal(unverifiedQuotes(answer(REVIEW_SOURCE), [dir]).length, 0, 'served from the cache');
+    utimesSync(file, mtime, new Date(mtime.getTime() + 5000));
+    assert.equal(unverifiedQuotes(answer(REVIEW_SOURCE), [dir]).length, 1, 're-read after the mtime changed');
+    // 产物目录本身是 junction：不跟进。
+    const link = path.join(dir, 'link');
+    try { symlinkSync(path.join(dir), link, 'junction'); } catch { return; }
+    logs.length = 0;
+    assert.deepEqual(unverifiedQuotes(answer(REVIEW_SOURCE), [link], (line) => logs.push(line)), []);
+    assert.match(logs.join('\n'), /junction 或符号链接/);
+  } finally {
+    Object.assign(rules, saved);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('e2e9 replay: the two quotes the planner rewrote in chat are caught, the other 19 pass', () => {
+  const { sourceQuotes, unverifiedQuotes } = researchMod;
+  const F = JSON.parse(readFileSync(new URL('./fixtures/e2e9-quotes.json', import.meta.url), 'utf8'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-e2e9-'));
+  try {
+    writeFileSync(path.join(dir, 'quotes.md'), F.quotes_md);
+    assert.equal(sourceQuotes(F.answer_seq122).length, 21);
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    assert.deepEqual(unverifiedQuotes(F.answer_seq122, [dir]), [
+      'zed\'s built-in diff is now on par with vscode\'s since several months ago. in some ways zed\'s diff is better. thus i haven\'t launched vscode for months. zed is fantastic.',
+      'If you want to use "stable" GPUI with a nice suite of components, [longbridge] is basically periodically publishing a snapshot of upstream GPUI because the Zed team isn\'t doing it themselves',
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
