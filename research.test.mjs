@@ -1720,7 +1720,7 @@ test('fixed-format review4: FP-1..FP-7, FN-1..FN-6, HN multi-para HTML, new extr
     ].join('\n');
     assert.equal(unverifiedQuoteLinks(fn2NumberedToc, [rawDir])[0]?.kind, 'mismatch', 'FN-2 numbered TOC also locates body section');
 
-    // --- FP-4: **来源原话** 遇同级任意标题 **采集覆盖与说明** 正常结束；而 ## 一、来源原话 内 **YouTube 平台** 不提前结束 ---
+    // --- FP-4: **来源原话** 遇 **采集覆盖与说明** 不结束小节，其下 >=12 非空字裸「…」按小节内「」规则报 format_error，且不扩进 sourceQuotes；## 一、来源原话 内 **YouTube 平台** 亦不提前结束 ---
     const fp4 = [
       '**来源原话**',
       '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
@@ -1732,9 +1732,12 @@ test('fixed-format review4: FP-1..FP-7, FN-1..FN-6, HN multi-para HTML, new extr
       '**已核实事实**', '略',
       '**个人看法**', '略',
     ].join('\n');
-    assert.equal(parseFormattedQuotes(fp4).length, 1, 'FP-4 ends bold quotes section at **采集覆盖与说明**');
-    assert.deepEqual(unverifiedQuotes(fp4, [rawDir]), [], 'FP-4 unverifiedQuotes');
-    assert.deepEqual(unverifiedQuoteLinks(fp4, [rawDir]), [], 'FP-4 unverifiedQuoteLinks');
+    assert.equal(parseFormattedQuotes(fp4).length, 2, 'FP-4 keeps bold quotes section open past **采集覆盖与说明** and flags bare >=12-char 「…」');
+    assert.deepEqual(unverifiedQuotes(fp4, [rawDir]), [], 'FP-4 unverifiedQuotes stays empty (format_error only)');
+    const fp4Issues = unverifiedQuoteLinks(fp4, [rawDir]);
+    assert.equal(fp4Issues.length, 1, 'FP-4 reports 1 format_error for bare 「…」 inside section');
+    assert.equal(fp4Issues[0].kind, 'format_error');
+    assert.equal(fp4Issues[0].index, 2);
 
     const atxWithBoldSub = [
       '## 一、来源原话',
@@ -2462,9 +2465,12 @@ test('fixed-format review6: structural headings with subtitles, section end on a
       '',
       '**已核实事实**', '略', '**个人看法**', '略',
     ].join('\n');
-    assert.equal(parseFormattedQuotes(head2a).length, 1, 'R6-HEAD-2a (FP-4) ends at **采集覆盖与说明**');
-    assert.deepEqual(unverifiedQuotes(head2a, [rawDir]), [], 'R6-HEAD-2a unverifiedQuotes');
-    assert.deepEqual(unverifiedQuoteLinks(head2a, [rawDir]), [], 'R6-HEAD-2a unverifiedQuoteLinks');
+    assert.equal(parseFormattedQuotes(head2a).length, 2, 'R6-HEAD-2a (FP-4) keeps bold quotes section open past **采集覆盖与说明** and flags bare >=12-char 「…」');
+    assert.deepEqual(unverifiedQuotes(head2a, [rawDir]), [], 'R6-HEAD-2a unverifiedQuotes stays empty');
+    const head2aIssues = unverifiedQuoteLinks(head2a, [rawDir]);
+    assert.equal(head2aIssues.length, 1, 'R6-HEAD-2a reports 1 format_error');
+    assert.equal(head2aIssues[0].kind, 'format_error');
+    assert.equal(head2aIssues[0].index, 2);
 
     const head2b = [
       '## 一、已核实事实', '略',
@@ -2570,7 +2576,7 @@ test('fixed-format review6: structural headings with subtitles, section end on a
 });
 
 const QUOTE_REGRESSIONS_FIXTURE = new URL('./test/fixtures/quote-regressions.json', import.meta.url);
-const QUOTE_REGRESSIONS_SHA256 = '359ecadb1b9d79820353304016b8063d2d78d35cc8b462cabcbbfc44234d40f5';
+const QUOTE_REGRESSIONS_SHA256 = 'b6bcb6553b89723a026789141fa0e434a5c79cdd44826908fd87890a0e3086ea';
 
 test('frozen historical quote regressions guard: SHA-256 matches pinned fixture', () => {
   const raw = readFileSync(QUOTE_REGRESSIONS_FIXTURE);
@@ -2644,5 +2650,91 @@ test('frozen historical quote regressions (review228r3..r6, verify228e, verify22
         assert.equal(ul.length, exp.unverifiedLinks, `${c.id} unverifiedLinks count: ${JSON.stringify(ul)}`);
       }
     });
+  }
+});
+
+test('in-section bare corner quotes >=12 non-space chars report format_error regardless of links, while <12 chars and out-of-section bare quotes pass', () => {
+  const {
+    parseFormattedQuotes,
+    sourceQuotes,
+    unverifiedQuotes,
+    unverifiedQuoteLinks,
+  } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-section-corner-rule-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    writeFileSync(path.join(dir, 'engine.json'), JSON.stringify({
+      items_by_source: {
+        youtube: [
+          {
+            item_id: '-k9B7KA50aU',
+            url: 'https://www.youtube.com/watch?v=-k9B7KA50aU',
+            title: 'HTMX 4',
+            body: 'This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+          },
+        ],
+      },
+    }));
+
+    // 1. e2e11 句式：「来源原话」小节内不含 http 链接的中文转述「…」均报 format_error，且不扩进 sourceQuotes
+    const e2e11Like = [
+      '## 一、来源原话',
+      '这 30 天的主线很清楚：Cloudflare 用现金收购了 Deno，围绕这件事分成两种声音——有人说「Node 兼容动手太晚，所以输了」，也有人认为「权限模型方向没错，只是没跑成市场」。',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '## 二、已核实事实', '略', '## 三、个人看法', '略',
+    ].join('\n');
+    const e2e11Issues = unverifiedQuoteLinks(e2e11Like, [dir]);
+    assert.equal(e2e11Issues.filter(x => x.kind === 'format_error').length, 2, `e2e11-like bare corner quotes must report 2 format_errors: ${JSON.stringify(e2e11Issues)}`);
+    assert.deepEqual(unverifiedQuotes(e2e11Like, [dir]), [], 'e2e11-like bare corner quotes do not extend sourceQuotes');
+
+    // 2. e2e7 句式：「来源原话」小节内“有人统计「…」”无链接亦报 format_error，且不扩进 sourceQuotes
+    const e2e7Like = [
+      '## 一、来源原话',
+      '有人统计「全世界只剩 3 家交易所还有 Monero」，这帖 330 分，是本次 Reddit 样本里得分最高的：',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '## 二、已核实事实', '略', '## 三、个人看法', '略',
+    ].join('\n');
+    const e2e7Issues = unverifiedQuoteLinks(e2e7Like, [dir]);
+    assert.equal(e2e7Issues.filter(x => x.kind === 'format_error').length, 1, `e2e7-like bare corner quote must report 1 format_error: ${JSON.stringify(e2e7Issues)}`);
+    assert.deepEqual(unverifiedQuotes(e2e7Like, [dir]), [], 'e2e7-like bare corner quote does not extend sourceQuotes');
+
+    // 3. 不到 12 个非空字符的「」（例如「搜索词」）不报错
+    const shortCorner = [
+      '## 一、来源原话',
+      '本轮以「搜索词」与「短标签词」汇总以下讨论：',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '## 二、已核实事实',
+      '正文里提到「这是一个在小节外超过十二个字的普通中文术语短语」和“小节外中文双引号也不核对”。',
+      '## 三、个人看法', '略',
+    ].join('\n');
+    assert.equal(parseFormattedQuotes(shortCorner).length, 1, 'short <12-char 「」 in section and bare 「」/“” outside section are ignored');
+    assert.deepEqual(unverifiedQuoteLinks(shortCorner, [dir]), [], 'short 「」 and outside-section bare 「」/“” produce zero issues');
+
+    // 4. 小节内非 > 行的 “…”：无 http 不报错，有 http 报 format_error 且不扩进 sourceQuotes
+    const doubleQuoteNoHttp = [
+      '## 一、来源原话',
+      '说明：正文写明“2026-05-24 发、2026-11-08 更新的跨窗口材料”，仅供参考。',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '## 二、已核实事实', '略', '## 三、个人看法', '略',
+    ].join('\n');
+    assert.deepEqual(unverifiedQuoteLinks(doubleQuoteNoHttp, [dir]), [], 'non-> “…” without http in section does not report format_error');
+
+    const doubleQuoteWithHttp = [
+      '## 一、来源原话',
+      '- [BugBytes](https://www.youtube.com/watch?v=-k9B7KA50aU)：“完全非逐字但超过十二个字符的双引号内容”',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '## 二、已核实事实', '略', '## 三、个人看法', '略',
+    ].join('\n');
+    const dqIssues = unverifiedQuoteLinks(doubleQuoteWithHttp, [dir]);
+    assert.equal(dqIssues.filter(x => x.kind === 'format_error').length, 1, 'non-> “…” with http in section reports format_error');
+    assert.deepEqual(sourceQuotes(doubleQuoteWithHttp), ['This is a really nice extension for HTMX 4 when it comes to actually downloading content.'], 'non-> “…” with http does not enter sourceQuotes');
+    assert.deepEqual(unverifiedQuotes(doubleQuoteWithHttp, [dir]), [], 'non-> “…” with http does not trigger unverifiedQuotes');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

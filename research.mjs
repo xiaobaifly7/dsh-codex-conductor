@@ -481,7 +481,7 @@ function appendAll(dst, src) {
 
 // 最终答复全文与「来源原话」小节里引用的原话：
 // - 全文（跳过代码块）所有 > 引用块（含 1. > / - >，> 行里有「」“”时只取引号里的）和所有「…」— 出处单行原话，不管写在哪一节，一律纳入逐字存在核对；
-// - 「来源原话」小节内未匹配固定单行写法的行，仅当行首以「开头（允许列表/编号前缀）或同行含 http(s) 链接时提取引号内容（同行含 http(s) 时同时覆盖“”），避免普通说明行里的「」触发误报；
+// - 「来源原话」小节内未匹配固定单行写法的行，仅对行首以「开头（允许列表/编号前缀）的独立原话行提取「」纳入逐字核对；小节内其余裸「…」与非 > 行“…”+http 仅由 parseFormattedQuotes 报 format_error，不扩进 sourceQuotes；
 // - 截断处分开的各段分别查，去掉空白后不足 quoteMinChars 个字符的不查；跳过独立出处行和规范兼容的译文行。
 export function sourceQuotes(text) {
   const lines = String(text ?? '').split(/\r?\n/);
@@ -514,12 +514,7 @@ export function sourceQuotes(text) {
       continue;
     }
     if (!inSection?.[i]) continue;
-    const hasHttp = /https?:\/\//i.test(line) && extractHttpUrls(line).length > 0;
-    const startsWithCorner = line.replace(INLINE_LIST_PREFIX, '').trimStart().startsWith('「');
-    if (hasHttp) {
-      const spans = extractUnformattedQuotes(line);
-      if (spans.length) appendAll(quotes, spans);
-    } else if (startsWithCorner) {
+    if (line.replace(INLINE_LIST_PREFIX, '').trimStart().startsWith('「')) {
       const spans = extractCornerQuotes(line);
       if (spans.length) appendAll(quotes, spans);
     }
@@ -733,7 +728,7 @@ export function answerLinks(text) {
 
 // 固定原话格式解析器（答复侧和已验收综述报告共用）：
 // - sectionOnly=true（答复侧）：全文解析所有 > 块（含 1. > / - >）和「…」— 出处单行原话，不依赖标题识别；
-//   同时在「来源原话」小节内，对同行同时含 >=12 非空字符引号内容（「」或“”）和 http(s) 链接却不合固定格式的行报 formatError。
+//   同时在「来源原话」小节内，对 >=12 非空字符的裸「…」（不看有无链接）以及非 > 行同行含 http(s) 链接的 >=12 非空字符“…”报 formatError。
 // - sectionOnly=false（综述报告侧）：扫描整份报告，提取符合固定格式的（原文, 链接）对。
 function cleanFormattedSegments(rawText) {
   const minChars = RESEARCH_TASK_RULES.quoteMinChars;
@@ -862,7 +857,7 @@ export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
   const isTransLine = (ln) => transLine.test(stripEmphasis(ln).trim());
   const lines = String(text ?? '').split(/\r?\n/);
   // 答复侧（sectionOnly=true）：全文核对所有 > 引用块和「…」— 出处单行原话，防漏查不依赖标题识别；
-  // 小节识别仅用于「来源原话」小节内收窄检查“同行同时有 >=12 非空字符引号内容（「」或“”）和 http(s) 链接却不合固定格式”的行。
+  // 小节识别仅用于在「来源原话」小节内检查 >=12 非空字符的裸「…」（不看有无链接）与非 > 行同行含 http(s) 链接的 >=12 非空字符“…”。
   // 综述报告侧（sectionOnly=false）：全文提取符合固定格式的合法原话。
   const inSection = sectionOnly ? buildQuoteSectionMask(lines) : null;
   const items = [];
@@ -977,10 +972,14 @@ export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
       }
     }
     if (!sectionOnly || !inSection?.[i]) continue;
-    // 「来源原话」小节内收窄判定未按固定格式书写的原话：
-    // 同一行里同时有 >=12 非空字符的引号内容（「」或“”）和 http(s) 链接，却又不符合固定格式，才报 format_error。
-    if ((!line.includes('「') && !line.includes('“')) || !/https?:\/\//i.test(line) || !extractHttpUrls(line).length) continue;
-    for (const rawQuote of extractUnformattedQuotes(line)) {
+    // 「来源原话」小节内未按固定格式书写的原话（只报 format_error，不扩进 sourceQuotes）：
+    // (a) >=12 非空字符的裸「…」，不管有没有链接；
+    // (b) 不在 > 行上、>=12 非空字符的“…”，且同一行含 http(s) 链接。
+    const hasCorner = line.includes('「');
+    const hasDoubleWithHttp = line.includes('“') && /https?:\/\//i.test(line) && extractHttpUrls(line).length > 0;
+    if (!hasCorner && !hasDoubleWithHttp) continue;
+    const rawQuotes = hasDoubleWithHttp ? extractUnformattedQuotes(line) : extractCornerQuotes(line);
+    for (const rawQuote of rawQuotes) {
       const hasTrans = hasTranslationInside([rawQuote]);
       const cleaned = cleanFormattedSegments(rawQuote);
       if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && !hasTrans) continue;
@@ -2231,7 +2230,7 @@ function findMatchingCollectorRecords(segKeys, files, reportSet) {
 }
 
 // 最终答复原话的固定格式与出处配对核对：
-// - 全文解析所有 > 块和「…」— 出处单行原话，小节内对同时含 >=12 非空字符引号（「」或“”）与 http(s) 链接的非固定格式行报 format_error；
+// - 全文解析所有 > 块和「…」— 出处单行原话，小节内对 >=12 非空字符的裸「…」（不看有无链接）及非 > 行同行含 http(s) 链接的 >=12 非空字符“…”报 format_error；
 //   格式不符（缺出处行、空行隔开、无完整 http(s) 链接、译文写进 > 或「」）直接报 format_error；
 // - 配对优先级：a. 已验收综述报告（同一解析器，支持与采集器记录互认同一组主帖与评论链接）-> b. 已知采集器精确解析（本条链接或父帖/父链链接均算通过）-> c. 未知格式不做错配判定；
 // - 解析结果复用 quoteCache；产物没读全（skipped > 0）时不退回；内部任何异常只跳过配对并记一行日志。

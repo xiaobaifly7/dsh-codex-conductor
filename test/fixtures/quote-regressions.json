@@ -324,7 +324,7 @@
       "id": "R4-FP4-bold-coverage-prose",
       "source": "review228r4",
       "answer": "**来源原话**\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n\n**采集覆盖与说明**\n本轮重点核对了「官方文档与社区高赞评论的交叉印证」情况。\n\n**已核实事实**\n略\n**个人看法**\n略",
-      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+      "expect": { "missingHeadings": [], "parsed": 2, "formatErrors": 1, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
     },
     {
       "id": "R4-FP5-multilink-attr",
@@ -475,7 +475,7 @@
       "id": "R6-HEAD-4-numbered-toc-with-long-corner-note",
       "source": "review228r6",
       "answer": "目录：\n1. 来源原话\n   说明：本节摘自「本轮验收通过的综述报告核心讨论原文」\n2. 已核实事实\n3. 个人看法\n\n## 一、来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n## 二、已核实事实\n略\n## 三、个人看法\n略",
-      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+      "expect": { "missingHeadings": [], "parsed": 2, "formatErrors": 1, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
     },
     {
       "id": "R6-INLINE-1a-short-first-long-mismatch-second",
