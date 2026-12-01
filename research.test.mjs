@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -396,6 +396,74 @@ test('e2e9 replay: the two quotes the planner rewrote in chat are caught, the ot
       'zed\'s built-in diff is now on par with vscode\'s since several months ago. in some ways zed\'s diff is better. thus i haven\'t launched vscode for months. zed is fantastic.',
       'If you want to use "stable" GPUI with a nice suite of components, [longbridge] is basically periodically publishing a snapshot of upstream GPUI because the Zed team isn\'t doing it themselves',
     ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('quote check reads only files changed or created since the first research dispatch, so a wide scope no longer skips silently (e2e10 must-fix 1, review suggestion 1)', () => {
+  const { unverifiedQuotes, readQuoteSources, RESEARCH_TASK_RULES: rules } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quote-since-'));
+  const saved = rules.quoteMaxBytes;
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    // data 根目录：别的会话早先留下的文件，和本轮的产物。
+    mkdirSync(path.join(dir, 'old-run'));
+    mkdirSync(path.join(dir, 'this-run'));
+    const kept = path.join(dir, 'old-run', 'kept.md');
+    const copied = 'An older post someone copied into this run with its original timestamps intact.';
+    writeFileSync(kept, `> ${copied}`);
+    writeFileSync(path.join(dir, 'old-run', 'raw.json'), JSON.stringify({ body: `${REVIEW_SOURCE} ${'x'.repeat(400)}` }));
+    // 文件时间戳按时钟节拍记：两批文件之间隔开 200ms，since 落在中间。
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    const since = Date.now() - 50;
+    writeFileSync(path.join(dir, 'this-run', 'quotes.md'), '> GitHub\'s Stephen Toub says the Copilot runtime now runs as Rust.');
+    rules.quoteMaxBytes = 300;
+    const answer = (q) => `## 来源原话\n> ${q}\n## 已核实事实`;
+    const changed = answer('GitHub\'s [engineer] says the Copilot runtime now runs as Rust.');
+    // 不按时间过滤（0.9.225）：旧文件把合计读满，又有原话找不到，于是不退回。
+    assert.deepEqual(unverifiedQuotes(changed, [dir]), []);
+    // 只读本轮的文件：旧文件不读也不算“没读”，改了人名的原话退回。
+    const logs = [];
+    assert.deepEqual(unverifiedQuotes(changed, [dir], (line) => logs.push(line), { since }), ['GitHub\'s [engineer] says the Copilot runtime now runs as Rust.']);
+    assert.deepEqual(logs, []);
+    assert.deepEqual(readQuoteSources([dir], { since }).skipped, []);
+    // 旧文件里的原话不算本轮来源；runner 回报的单个文件照读。
+    assert.deepEqual(unverifiedQuotes(answer(REVIEW_SOURCE), [dir], undefined, { since }), [REVIEW_SOURCE]);
+    const report = path.join(dir, 'report.md');
+    writeFileSync(report, `> ${REVIEW_SOURCE}`);
+    assert.deepEqual(unverifiedQuotes(answer(REVIEW_SOURCE), [path.join(dir, 'this-run')], undefined, { since, files: [report] }), []);
+    // Copy-Item、copy2、解压进来的文件保留旧 mtime，但创建时间是本轮的：照读（审查建议 1）。
+    const copy = path.join(dir, 'this-run', 'kept-copy.md');
+    copyFileSync(kept, copy);
+    const past = new Date(Date.now() - 86_400_000);
+    utimesSync(copy, past, past);
+    assert.deepEqual(unverifiedQuotes(answer(copied), [path.join(dir, 'this-run')], undefined, { since }), []);
+  } finally {
+    rules.quoteMaxBytes = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('“” counts as a quote only on > lines; subtitle segments are joined before matching (e2e10 suggestion 1)', () => {
+  const { sourceQuotes, unverifiedQuotes } = researchMod;
+  // e2e10 seq 261 第 26、228 行：中文说明里用“”写的译名和日期不是原话；> 行里的“”照查。
+  const answer = '## 一、来源原话\n（出现在“Anthropic IPO”帖下）\n（注意：正文自己写明“2026-05-24 发、2026-11-08 更新”，属于跨窗口材料）\n' +
+    '> 他说“Bun starts a server in 7 ms with Deno winding down”\n「Bun starts a server in 7 ms flat」\n## 二、已核实事实';
+  assert.deepEqual(sourceQuotes(answer), ['Bun starts a server in 7 ms with Deno winding down', 'Bun starts a server in 7 ms flat']);
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quote-subtitle-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    writeFileSync(path.join(dir, 'youtube-transcript-TvsF67C2F54.json'), JSON.stringify({ id: 'TvsF67C2F54', segments: [
+      { text: 'and the result is that it actually did uh', start: 61.2, duration: 2.1 },
+      { text: "have JavaScript's memory like the memory usage", start: 63.3, duration: 2.4 },
+      { text: 'uh it uses about 4x less memory.', start: 65.7, duration: 1.9 }] }));
+    // 评论数组没有时间字段，不拼接：跨两条评论的“原话”照样退回。
+    writeFileSync(path.join(dir, 'youtube-comments.json'), JSON.stringify({ comments: [{ text: 'I use Bun in prod for two years' }, { text: 'and never looked back at node' }] }));
+    const quote = (q) => `## 来源原话\n> ${q}\n## 已核实事实`;
+    assert.deepEqual(unverifiedQuotes(quote("and the result is that it actually did uh have JavaScript's memory like the memory usage uh it uses about 4x less memory."), [dir]), []);
+    assert.deepEqual(unverifiedQuotes(quote('I use Bun in prod for two years and never looked back at node'), [dir]), ['I use Bun in prod for two years and never looked back at node']);
+    assert.deepEqual(unverifiedQuotes(quote("the result is that it actually did have JavaScript's memory"), [dir]), ["the result is that it actually did have JavaScript's memory"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

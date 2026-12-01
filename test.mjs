@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter, getEventListeners } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -10229,8 +10229,6 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
     const synth = path.join(dir, 'synth');
     mkdirSync(reddit);
     mkdirSync(synth);
-    writeFileSync(path.join(reddit, 'quotes.md'), "> in some ways zed's diff is better\n\n      thus i haven't launched vscode for months.");
-    writeFileSync(path.join(synth, 'report.md'), '> Jason from the Longbridge team is basically periodically publishing a snapshot');
     const session = async () => {
       const steered = [];
       const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Reddit 最近 30 天怎么评价 Zed' }] } }];
@@ -10240,14 +10238,22 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
       // 采集单之后派的综述单不是采集单，记下它 required_writes 所在目录；改代码的单只有 scope，不记（0.9.225 审查建议 4）。
       await h.tools.codex_run.execute({ ...RUN, task: '按已核验的原话写综述报告', write: true, scope: [synth],
         required_writes: [path.join(synth, 'report.md')] }, { agent });
-      await h.tools.codex_run.execute({ ...RUN, task: '在 a.py 里修好 bug', write: true, scope: [dir] }, { agent });
+      // 改代码的单 scope 是早就有的目录（这里用临时目录的上一级），不算本会话新建。
+      await h.tools.codex_run.execute({ ...RUN, task: '在 a.py 里修好 bug', write: true, scope: [path.dirname(dir)] }, { agent });
+      // 产物在派单之后写出：核对只读第一次派调研单之后改过的文件（0.9.226）。
+      writeFileSync(path.join(reddit, 'quotes.md'), "> in some ways zed's diff is better\n\n      thus i haven't launched vscode for months.");
+      writeFileSync(path.join(synth, 'report.md'), '> Jason from the Longbridge team is basically periodically publishing a snapshot');
       const answer = (quote, turn) => ({ type: 'assistant/message', time: 3, data: { turn, message: { content: [{ type: 'text', text:
         `## 来源原话\n> ${quote}\n> —— u/DinTaiFung\n> Jason from the Longbridge team is basically periodically publishing\n## 已核实事实\n10 帖。\n## 个人看法\n推断。` }] } } });
       return { h, log, steered, answer, stop: (turn) => h.handlers['agent/turn-stopping']({ agent, turn }),
         pending: () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id] };
     };
     const changed = await session();
-    if (local) assert.deepEqual(changed.pending().dirs, [path.win32.normalize(reddit), path.win32.normalize(synth)]);
+    if (local) {
+      // 采集单的目录记在 dirs；后续单各记各的：综述单 required_writes 所在目录，改代码单的 scope 是已有目录，不记。
+      assert.deepEqual(changed.pending().dirs, [path.win32.normalize(reddit)]);
+      assert.deepEqual(Object.values(changed.pending().jobs).map(job => job.dirs), [[path.win32.normalize(synth)], []]);
+    }
     changed.log.push(changed.answer("in some ways zed's diff is better. thus i haven't launched vscode for months.", 5));
     for (let i = 0; i < 3; i++) changed.stop(5);
     if (!local) return assert.equal(changed.steered.length, 0, 'product folders off a local drive are skipped');
@@ -10266,6 +10272,99 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('an accepted summary report must be named in the final answer; the runner\'s written files replace the scope guess (user decision A, e2e10 must-fix 1)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-report-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const reddit = path.join(dir, 'reddit');
+    const reportDir = path.join(dir, 'bun-report');
+    const report = path.join(reportDir, 'bun-report-30d.md');
+    mkdirSync(reddit);
+    const quote = 'I tried it for a week and honestly it broke my whole workflow, so I went back.';
+    const summaryTask = '任务：把已经采集好的 Bun 近 30 天原始数据汇总成一份中文综述，写进本单新建的 bun-report 目录。只做整理和引用。';
+    const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '读过 bun-report-30d.md，原话逐字' }], notes: '核对完成' };
+    const source = { job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+      files_changed: [{ path: 'bun-report/bun-report-30d.md', change: 'added' }], files_changed_total: 1,
+      context: { owner: 'S1', task: summaryTask, acceptance: ['综述写完'], write: true },
+      structured: { summary: '综述已写', criteria: [{ criterion: '综述写完', status: 'met', evidence: '见文件' }],
+        files_changed: ['bun-report/bun-report-30d.md'], deviations: [], unresolved: [], blockers: [] } };
+    const session = async (review = true) => {
+      const steered = [];
+      const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Bun 最近 30 天怎么样' }] } }];
+      const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+        reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } } } });
+      const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => steered.push(m) };
+      rmSync(reportDir, { recursive: true, force: true });
+      await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
+      // 综述单没写 required_writes，scope 只有一个还不存在的新目录（e2e10 seq 228）。
+      await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [reportDir] }, { agent });
+      mkdirSync(reportDir);
+      writeFileSync(path.join(reddit, 'quotes.md'), `> ${quote}`);
+      writeFileSync(report, `> ${quote}\n> Jarred says the Rust port is now the default build.`);
+      writeFileSync(path.join(reportDir, 'scratch.md'), '> Only in a scratch note that the runner did not report back.');
+      const pending = () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id];
+      assert.deepEqual(pending().jobs.J2, { dirs: [path.win32.normalize(reportDir)], summary: true, reports: [] });
+      if (review) {
+        h.finals.J2 = source;
+        await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+        assert.deepEqual(pending().jobs.J2, { dirs: [path.win32.normalize(reportDir)], summary: true, reports: [report], written: [report], accepted: true });
+      }
+      let turn = 4;
+      const answer = (body) => { turn += 1; log.push({ type: 'assistant/message', time: 3, data: { turn, message: { content: [{ type: 'text', text: body }] } } });
+        h.handlers['agent/turn-stopping']({ agent, turn }); };
+      return { steered, answer, pending };
+    };
+    const body = (extra = '') => `## 来源原话\n> Jarred says the Rust port is now the default build.${extra}\n## 已核实事实\n见报告。\n## 个人看法\n推断。`;
+    // 没写报告路径：退回，提示按决定 A 的格式写；写上文件名后通过，标记清除。
+    const named = await session();
+    named.answer(body());
+    assert.equal(named.steered.length, 1);
+    const text = named.steered[0].content[0].text;
+    assert.match(text, /^\[codex-conductor\] 本会话派过调研采集单，已验收的综述报告 .*bun-report-30d\.md 是这次调研的正式交付物，最终答复要写出它的路径（文件名或完整路径都可以）。/);
+    assert.match(text, /聊天里只在「来源原话」「已核实事实」「个人看法」三个小标题下各写简短摘要并附报告路径；来源原话最多 5 条，从报告里逐字复制；不写报告里没有的事实或数字；日期用报告的时区；个人看法只引用前两节出现过的事实。/);
+    assert.doesNotMatch(text, /逐字找不到/);
+    named.answer(body('\n完整报告：`bun-report-30d.md`'));
+    assert.equal(named.steered.length, 1);
+    assert.equal(named.pending(), undefined);
+    // runner 回报了写入文件：只认那份列表，同目录里没回报的 scratch.md 不算来源。
+    const listed = await session();
+    listed.answer(body(`\n> Only in a scratch note that the runner did not report back.\n报告：${report}`));
+    assert.equal(listed.steered.length, 1);
+    assert.match(listed.steered[0].content[0].text, /逐字找不到：「Only in a scratch note that the runner did not report back\.」/);
+    assert.doesNotMatch(listed.steered[0].content[0].text, /综述报告/);
+    // 没验收的综述单不查报告路径；它的 scope 是本会话新建的单个目录，照常算作原话来源。
+    const unreviewed = await session(false);
+    unreviewed.answer(body('\n> Only in a scratch note that the runner did not report back.'));
+    assert.equal(unreviewed.steered.length, 0);
+    assert.equal(unreviewed.pending(), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pending research entries left by 0.9.225 get a since on load: the earliest research dispatch, else the load time with a log line (0.9.226 review suggestion 3)', async () => {
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-research-legacy-'));
+  researchStateDirs.push(stateDir);
+  const file = path.join(stateDir, 'research-pending.json');
+  const at = 1796085756;
+  writeFileSync(file, JSON.stringify({ S1: { outputs: [], dirs: ['D:\\data'] }, S2: { outputs: [], dirs: ['D:\\other'], bounces: 1 } }));
+  const jobs = { S1: [{ job_id: 'CODE-1', started_at: at - 600, context: { owner: 'S1' } }, { job_id: 'ENG-1', started_at: at, context: { owner: 'S1' } },
+    { job_id: 'SOC-1', started_at: at + 300, context: { owner: 'S1' } }], S2: [{ job_id: 'CODE-2', started_at: at, context: { owner: 'S2' } }] };
+  const tasks = { 'CODE-1': '在 a.py 里修好 bug', 'ENG-1': ENGINE_TASK, 'SOC-1': SOCIAL_TASK, 'CODE-2': '在 b.py 里修好 bug' };
+  const before = Date.now();
+  const h = researchHarness({ config: { stateDir,
+    listResult: argv => ({ jobs: jobs[argv[argv.indexOf('--owner') + 1]] ?? [], total: 0 }),
+    statusResult: argv => tasks[argv[1]] && { job_id: argv[1], status: 'completed', context: { owner: argv[1].endsWith('2') ? 'S2' : 'S1', task: tasks[argv[1]] } } } });
+  // 加载时先用加载时间兜住，查完派单记录再补成最早的调研单时间（不是更早的改代码单）。
+  for (let i = 0; i < 200 && !(JSON.parse(readFileSync(file, 'utf8')).S1.since === at * 1000 - 1000 && h.warnings.some(line => line.includes('S2'))); i++) await tick();
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(saved.S1.since, at * 1000 - 1000);
+  assert.ok(saved.S2.since >= before - 1000 && saved.S2.since <= Date.now(), 'no research dispatch found: the load time');
+  assert.equal(saved.S2.bounces, 1);
+  assert.equal(h.warnings.filter(line => /待交调研报告 S2 没有 since，派单记录里找不到调研单，原话核对按插件加载时间起算/.test(line)).length, 1);
+  assert.equal(h.warnings.some(line => line.includes('S1')), false);
 });
 
 // PR #145 第六轮审查守卫：预检事件只记规则命中的文字（两侧短上下文只留中文和短 ASCII），任务书里任何凭据写法都不落盘。
