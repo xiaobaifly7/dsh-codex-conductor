@@ -496,3 +496,115 @@ test('accepted summary reports and their byte-identical copies are readable; oth
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('final answer links and platform IDs must appear in this session\'s research products (e2e12 must-fix 1)', () => {
+  const { answerLinks, unverifiedLinks, normalizeUrl, RESEARCH_TASK_RULES: rules } = researchMod;
+  assert.equal(typeof answerLinks, 'function');
+  assert.equal(typeof unverifiedLinks, 'function');
+  assert.equal(typeof normalizeUrl, 'function');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-links-'));
+  const saved = { quoteFileBytes: rules.quoteFileBytes, quoteMaxBytes: rules.quoteMaxBytes };
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    // 采集产物：包含真实 YouTube ID（含带 - 和 _ 的）、X status ID（用 twitter.com 写法存）、Reddit 帖 ID、HN item ID、普通网页链接。
+    writeFileSync(path.join(dir, 'engine.json'), JSON.stringify({
+      youtube: [
+        { id: '-k9B7KA50aU', url: 'https://www.youtube.com/watch?v=-k9B7KA50aU' },
+        { id: 'zDw_DxM5GlI', url: 'https://youtu.be/zDw_DxM5GlI' },
+      ],
+      x: [{ id: '2126716566196621637', url: 'https://twitter.com/Yafet_Tim/status/2126716566196621637' }],
+      hn: [{ id: 50543134, url: 'https://news.ycombinator.com/item?id=50543134' }],
+      grounding: [
+        { url: 'https://www.infoworld.com/article/4081234/htmx-4-html-first.html/' },
+        { url: 'https://example.com/posts/htmx?page=2&utm_source=hn#top' },
+      ],
+    }));
+    writeFileSync(path.join(dir, 'reddit.md'), 'Post https://www.reddit.com/r/htmx/comments/1y9b15n/comment/19tg5981bo1ok/\n[Bun v1.4.5](bun.com/blog/bun-v1.4.5)\nhttp://zed.dev/agent-metrics');
+
+    // 1. 产物里有该 ID / 链接时全部通过（含 watch?v=、youtu.be/、/shorts/、裸 ID、Reddit、HN、普通 URL）。
+    const valid = [
+      '## 一、来源原话',
+      '- YouTube: https://www.youtube.com/watch?v=-k9B7KA50aU&t=42s',
+      '- Shorts: https://www.youtube.com/shorts/zDw_DxM5GlI?si=abc123',
+      '- Short link: https://youtu.be/-k9B7KA50aU?si=xyz',
+      '- 裸写：YouTube · BugBytes · 2026-11-09 · 视频 -k9B7KA50aU',
+      '- Reddit: [19tg5981bo1ok](<https://old.reddit.com/r/htmx/comments/1y9b15n/comment/19tg5981bo1ok/?utm_source=share>)',
+      '- HN: https://news.ycombinator.com/item?id=50543134',
+      '- 裸写 HN：Hacker News · sgt · 评论 50543134',
+      '- 裸写 X：X · @Yafet_Tim · 推文 2126716566196621637',
+      '- 网页：https://www.infoworld.com/article/4081234/htmx-4-html-first.html',
+      '## 二、已核实事实',
+      '## 三、个人看法',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(valid, [dir]), []);
+
+    // 2. 编造的 YouTube ID（URL 写法与 e2e12 裸写）要被查出。
+    const fakeYt = [
+      '## 一、来源原话',
+      '**5. YouTube · BugBytes · 2026-11-09 · 视频 -mQdbA58Ysk**',
+      '- https://www.youtube.com/watch?v=FakeId12345',
+      '- https://youtu.be/FakeShort99',
+      '- https://www.youtube.com/shorts/FakeClip888',
+      '## 二、已核实事实',
+      '## 三、个人看法',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(fakeYt, [dir]), ['-mQdbA58Ysk', 'FakeId12345', 'FakeShort99', 'FakeClip888']);
+
+    // 3. 带 utm_*、si、s、t 参数、末尾 / 和 # 片段的同一条普通链接能通过；产物里无协议头的 markdown 链接与 http/https 互换也能通过；路径不同、少非跟踪参数或编造的 URL 查出。
+    const tracked = [
+      'https://www.infoworld.com/article/4081234/htmx-4-html-first.html/?utm_source=twitter&utm_medium=social&si=aaa&s=20&t=99#section-2',
+      'https://example.com/posts/htmx/?si=zzz&page=2&t=12&utm_campaign=x#comments',
+      'https://bun.com/blog/bun-v1.4.5?utm_source=x',
+      'https://zed.dev/agent-metrics/',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(tracked, [dir]), []);
+    assert.equal(normalizeUrl('https://example.com/a/?utm_source=x&si=1&s=2&t=3&k=v#frag'), 'https://example.com/a?k=v');
+    assert.deepEqual(unverifiedLinks('见 https://www.infoworld.com/article/9999999/fake.html?utm_source=x 与 https://example.com/posts/htmx', [dir]),
+      ['https://www.infoworld.com/article/9999999/fake.html', 'https://example.com/posts/htmx']);
+
+    // 4. x.com 和 twitter.com 写法不同但 ID 相同，能通过；不同 ID 或截断 ID 查出。
+    const crossDomainX = [
+      'https://x.com/i/status/2126716566196621637?s=20&t=xyz',
+      'https://mobile.twitter.com/Yafet_Tim/status/2126716566196621637',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(crossDomainX, [dir]), []);
+    assert.deepEqual(unverifiedLinks('https://x.com/Yafet_Tim/status/212671656619662163', [dir]), ['212671656619662163']);
+
+    // 5. 报告路径、本机路径、DSH 内部链接都不检查。
+    const localAndInternal = [
+      '- [htmx-30d-community-report.md](<D:/AI-Workspace/ops/tech-frontier-research/data/htmx-30d-synthesis-20261201/htmx-30d-community-report.md>)',
+      '- [source-stats.md](source-stats.md)',
+      '- C:\\Users\\apple\\report.md 和 file:///D:/AI-Workspace/report.md',
+      '- \\\\wsl.localhost\\Ubuntu-24.04\\home\\u\\report.md',
+      '- http://127.0.0.1:50957/sessions/session-1234',
+      '- http://localhost:3426/v1/health',
+      '- http://[::1]:50957/panel',
+      '- dsh://session/abc123',
+    ].join('\n');
+    assert.deepEqual(answerLinks(localAndInternal), []);
+    assert.deepEqual(unverifiedLinks(localAndInternal, [dir]), []);
+
+    // 6. 产物没读全（有文件超过大小上限被跳过）时，有找不到的标识也不退回，并记日志；产物里找得到的照常返回 []。
+    writeFileSync(path.join(dir, 'big.txt'), 'a'.repeat(2000));
+    rules.quoteFileBytes = 1000;
+    const logs = [];
+    assert.deepEqual(unverifiedLinks('视频 -mQdbA58Ysk', [dir], (line) => logs.push(line)), []);
+    assert.ok(logs.some(line => line.includes('big.txt') && line.includes('单个文件超过 1000 字节')), logs.join('\n'));
+    assert.ok(logs.some(line => /这次不退回/.test(line)), logs.join('\n'));
+    // 7. 复用原话缓存：mtime 和大小不变时直接命中缓存，mtime 变化后重读。
+    rules.quoteFileBytes = saved.quoteFileBytes;
+    const ytFile = path.join(dir, 'yt.md');
+    writeFileSync(ytFile, 'https://www.youtube.com/watch?v=CacheHit123');
+    const mtime = new Date(Math.floor(Date.now() / 1000) * 1000 - 60000);
+    utimesSync(ytFile, mtime, mtime);
+    assert.deepEqual(unverifiedLinks('https://youtu.be/CacheHit123', [dir]), []);
+    writeFileSync(ytFile, 'https://www.youtube.com/watch?v=OtherVid456');
+    utimesSync(ytFile, mtime, mtime);
+    assert.deepEqual(unverifiedLinks('https://youtu.be/CacheHit123', [dir]), [], 'served from the shared quoteCache');
+    utimesSync(ytFile, mtime, new Date(mtime.getTime() + 5000));
+    assert.deepEqual(unverifiedLinks('https://youtu.be/CacheHit123', [dir]), ['CacheHit123'], 're-read after mtime changed');
+  } finally {
+    Object.assign(rules, saved);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

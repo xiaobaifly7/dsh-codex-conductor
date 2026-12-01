@@ -42,8 +42,8 @@ const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, wo
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
-  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
-  createdSince, acceptedReports, RESEARCH_TASK_RULES } =
+  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, sourceQuotes, answerLinks, readQuoteSources,
+  unverifiedQuotes, unverifiedLinks, researchSummaryTask, summaryReports, singleScopeDir, createdSince, acceptedReports, RESEARCH_TASK_RULES } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
@@ -5745,13 +5745,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const reports = jobs.filter(job => job.accepted).flatMap(job => job.reports ?? []);
     const lower = String(text ?? '').toLowerCase();
     const report = reports.length && !reports.some(file => lower.includes(path.win32.basename(file).toLowerCase())) ? reports[0] : '';
-    // 原话核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。只读第一次派调研单之后改过的文件；
-    // 后续单有 runner 回报的写入文件时用那份列表，没有时用它的目录。
+    // 原话与链接/ID 核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。只读第一次派调研单之后改过的文件；
+    // 后续单有 runner 回报的写入文件时用那份列表，没有时用它的目录。两项核对共用同一次读盘和缓存。
     if ((headings.length || states.length || report) && !idle) return;
-    const quotes = unverifiedQuotes(text, [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file)),
-      ...jobs.filter(job => !job.written).flatMap(job => job.dirs ?? [])], (line) => ctx.logger?.info?.(`[codex-conductor] ${line}`),
-    { since: entry.since ?? 0, files: jobs.flatMap(job => job.written ?? []) });
-    const passed = !headings.length && !states.length && !quotes.length && !report;
+    const dirs = [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file)),
+      ...jobs.filter(job => !job.written).flatMap(job => job.dirs ?? [])];
+    const readOpts = { since: entry.since ?? 0, files: jobs.flatMap(job => job.written ?? []) };
+    const logCheck = (line) => ctx.logger?.info?.(`[codex-conductor] ${line}`);
+    const sources = (sourceQuotes(text).length || answerLinks(text).length) ? readQuoteSources(dirs, readOpts) : undefined;
+    for (const { file, why } of sources?.skipped ?? []) logCheck(`产物核对没读 ${file}：${why}`);
+    const quotes = sources ? unverifiedQuotes(text, dirs, logCheck, { ...readOpts, sources }) : [];
+    const links = sources ? unverifiedLinks(text, dirs, logCheck, { ...readOpts, sources }) : [];
+    const passed = !headings.length && !states.length && !quotes.length && !links.length && !report;
     if (!passed && !idle) return;
     if (passed || (entry.bounces ?? 0) >= 2) {
       researchPending.delete(agent.id);
@@ -5766,10 +5771,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const quoteLine = quotes.length ? `来源原话有 ${quotes.length} 条在本会话采集单的产物里逐字找不到${quotes.length > RESEARCH_TASK_RULES.quoteShown ? `（列前 ${RESEARCH_TASK_RULES.quoteShown} 条）` : ''}：${shown}。` +
       '来源原话要逐字复制已核验的原话文件或报告，作者、日期、链接照抄，不改写、不补标点、不替换名字；要附中文译文就写在引号外，如「原文」（译：……），不要把译文放进引号；窗口外的内容不写进结论和个人看法。' +
       '原话只能取自本会话采集单、综述单的产物，规划端自己用 web_fetch 抓的内容不算，缺的平台派采集单取回。' : '';
+    const shownLinks = links.slice(0, RESEARCH_TASK_RULES.linkShown).map(l => `「${l.length > 120 ? `${l.slice(0, 120)}…` : l}」`).join('');
+    const linkLine = links.length ? `链接或 ID 有 ${links.length} 个在本会话产物里找不到${links.length > RESEARCH_TASK_RULES.linkShown ? `（列前 ${RESEARCH_TASK_RULES.linkShown} 个）` : ''}：${shownLinks}。` +
+      '链接和 ID 要从已核验报告或采集产物里逐字复制，不要凭记忆写；找不到出处的链接删掉。' : '';
     const reportLine = report ? `已验收的综述报告 ${report} 是这次调研的正式交付物，最终答复要写出它的路径（文件名或完整路径都可以）。` +
       '聊天里只在「来源原话」「已核实事实」「个人看法」三个小标题下各写简短摘要并附报告路径；来源原话最多 5 条，从报告里逐字复制；' +
       '不写报告里没有的事实或数字；日期用报告的时区；个人看法只引用前两节出现过的事实。' : '';
-    const extra = `${quoteLine ? `最终答复的${quoteLine}` : ''}${reportLine}`;
+    const checkLines = `${quoteLine}${linkLine}`;
+    const extra = `${checkLines ? `最终答复的${checkLines}` : ''}${reportLine}`;
     if (!missing) return `本会话派过调研采集单，${extra}改好后重新写出完整的最终答复，写完再提问。`;
     return `本会话派过调研采集单，最终答复还缺：${missing}。请先用文字写出最终答复：用「来源原话」「已核实事实」「个人看法」三个小标题分开` +
       '（英文会话可用 Source quotes / Verified facts / Personal view），来源原话照引并附原链接，已核实事实写明出处，排名和判断放进个人看法；' +

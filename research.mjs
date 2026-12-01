@@ -52,6 +52,9 @@ export const RESEARCH_TASK_RULES = {
   quoteFileBytes: 4 * 1024 * 1024,
   quoteMaxBytes: 16 * 1024 * 1024,
   quoteShown: 5,
+  // 最终答复链接和 ID 核对（e2e12 必须修 1）：退回时列前几个；普通 URL 规范化去掉这些跟踪参数。
+  linkShown: 5,
+  trackingParam: /^(?:utm_.*|si|s|t)$/i,
   // 字幕类 JSON 按段存（{text, start|offset|duration} 数组），跨段的原话逐字找不到：各段 text 用空格拼起来再比（e2e10 6 条）。
   subtitleTiming: ['start', 'offset', 'duration'],
   // 综述单：任务书开头写明综述、汇总或调研报告（决定 A）。
@@ -180,12 +183,13 @@ export function researchOutputDirs(args, cwd, followUp = false) {
 
 // 显示用的规范化：HTML 实体、markdown 转义、全角半角引号统一，空白折叠。
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+const decodeEntities = (text) => String(text ?? '')
+  .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos|nbsp));/gi, (m, dec, hex, name) => {
+    const code = dec ? Number(dec) : hex ? parseInt(hex, 16) : undefined;
+    return name ? ENTITIES[name.toLowerCase()] : code <= 0x10ffff ? String.fromCodePoint(code) : m;
+  });
 export function normalizeQuote(text) {
-  return String(text ?? '')
-    .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos|nbsp));/gi, (m, dec, hex, name) => {
-      const code = dec ? Number(dec) : hex ? parseInt(hex, 16) : undefined;
-      return name ? ENTITIES[name.toLowerCase()] : code <= 0x10ffff ? String.fromCodePoint(code) : m;
-    })
+  return decodeEntities(text)
     .replace(/\\([\\`*_{}[\]()#+\-.!|<>"'~])/g, '$1')
     .replace(/[\u2018\u2019\u201a\u201b]/g, "'").replace(/[\u201c\u201d\u201e\u201f]/g, '"')
     .replace(/[\s\u200b\ufeff]+/g, ' ').trim();
@@ -258,29 +262,175 @@ function subtitleText(raw) {
   return joined.map(t => `\0${compareKey(t)}`).join('');
 }
 
-// 每个文件的比对键按 路径+mtime+大小 缓存，文件没变就不重复读、不重复解析；缓存合计不超过 quoteMaxBytes 个字符，先进先出。
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const RAW_URL = /https?:\/\/(?:[^\s<>"'`\[\]|\\\u3000-\u303f\uff00-\uffef\u2018-\u201f\u4e00-\u9fff]|\\[_*~()[\]]|\[[0-9a-fA-F:]+\])+/gi;
+// 采集产物里的 markdown 链接常省掉 https://（如 e2e10 engine.json 的 `](bun.com/blog/bun-v1.4.5)`）。
+const MD_BARE_URL = /\]\(<?([a-z0-9](?:[a-z0-9-]*\.)+[a-z]{2,}(?:\/(?:[^\s<>"'`\[\]|\\\u3000-\u303f\uff00-\uffef\u2018-\u201f\u4e00-\u9fff()]|\([^\s()]*\))*)?)>?\)/gi;
+const LOCAL_EXT = /\.(?:md|json|jsonl|txt|log|py|js|mjs|ps1|yml|yaml|csv)$/i;
+const stripScheme = (url) => url.replace(/^https?:\/\//i, '');
+function trimUrl(raw) {
+  let url = raw.replace(/\\([_*~()[\]])/g, '$1');
+  let prev;
+  do {
+    prev = url;
+    url = url.replace(/(?:\*\*|__|[*`\]}>.,;:!?'"~]+)$/, '');
+    while (url.endsWith(')') && (url.match(/\)/g)?.length ?? 0) > (url.match(/\(/g)?.length ?? 0)) url = url.slice(0, -1);
+  } while (url !== prev);
+  return url;
+}
+function productUrlKeys(text) {
+  const decoded = decodeEntities(text);
+  const set = new Set();
+  const add = (raw) => {
+    const norm = normalizeUrl(raw);
+    if (norm) set.add(stripScheme(norm));
+  };
+  for (const m of decoded.matchAll(RAW_URL)) {
+    const u = trimUrl(m[0]);
+    if (u) add(u);
+  }
+  for (const m of decoded.matchAll(MD_BARE_URL)) {
+    const target = trimUrl(m[1]);
+    if (target && (target.includes('/') || !LOCAL_EXT.test(target))) add(`https://${target}`);
+  }
+  return set;
+}
+const isInternalHost = (host) => {
+  const h = String(host ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return !h || h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0' ||
+    /^127(?:\.\d{1,3}){3}$/.test(h) || h === 'dsh.local' || h.endsWith('.dsh.local');
+};
+// 普通 URL 规范化：去掉末尾 /、# 片段和常见跟踪参数（utm_*、si、s、t），参数按 key 排序。
+export function normalizeUrl(raw) {
+  let u;
+  try { u = new URL(raw); } catch { return; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+  u.hash = '';
+  for (const k of [...u.searchParams.keys()]) {
+    if (RESEARCH_TASK_RULES.trackingParam.test(k)) u.searchParams.delete(k);
+  }
+  u.searchParams.sort();
+  return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+}
+const looksLikeYouTubeId = (id) =>
+  /^[A-Za-z0-9_-]{11}$/.test(id) && /[A-Za-z]/.test(id) &&
+  (/\d/.test(id) || (/[a-z]/.test(id) && /[A-Z]/.test(id) && !/^[A-Z][a-z_-]{10}$/.test(id)));
+
+function classifyUrl(raw) {
+  let u;
+  try { u = new URL(raw); } catch { return; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  if (isInternalHost(host)) return;
+  if (host === 'youtu.be') {
+    const m = u.pathname.match(/^\/([A-Za-z0-9_-]{11})(?:\/|$)/);
+    if (m) return { kind: 'youtube', id: m[1] };
+  }
+  if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com')) {
+    if (/^\/watch\/?$/i.test(u.pathname)) {
+      const v = u.searchParams.get('v');
+      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return { kind: 'youtube', id: v };
+    }
+    const m = u.pathname.match(/^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})(?:\/|$)/i);
+    if (m) return { kind: 'youtube', id: m[1] };
+  }
+  if (host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com')) {
+    const m = u.pathname.match(/\/status(?:es)?\/(\d+)(?:\/|$)/i);
+    if (m) return { kind: 'x', id: m[1] };
+  }
+  if (host === 'reddit.com' || host.endsWith('.reddit.com')) {
+    const m = u.pathname.match(/\/comments\/([a-z0-9]+)(?:\/|$)/i);
+    if (m) return { kind: 'reddit', id: m[1].toLowerCase() };
+  }
+  if (host === 'news.ycombinator.com' && /^\/item\/?$/i.test(u.pathname)) {
+    const id = u.searchParams.get('id');
+    if (id && /^\d+$/.test(id)) return { kind: 'hn', id };
+  }
+  const norm = normalizeUrl(raw);
+  return norm ? { kind: 'url', id: norm } : undefined;
+}
+
+// 从最后一份最终答复的全文里提取需要核对的链接和平台 ID（不查报告路径、本机路径、DSH 内部链接）。
+// YouTube、X、Reddit、HN 只比对 ID 本身；普通 http(s) 链接按 normalizeUrl 规范化后比对。
+export function answerLinks(text) {
+  const str = decodeEntities(text);
+  const found = [];
+  for (const m of str.matchAll(RAW_URL)) {
+    const item = classifyUrl(trimUrl(m[0]));
+    if (item) found.push({ pos: m.index, ...item });
+  }
+  // 裸写 ID（如 e2e12 的“视频 -mQdbA58Ysk”“推文 2126716566196621637”“评论 50543134”）：
+  // 先等长遮掉 URL、其他协议链接、本机/UNC 路径和带扩展名的文件名，保持字符偏移不变以便按出现顺序去重。
+  const mask = (s) => ' '.repeat(s.length);
+  const bare = str
+    .replace(RAW_URL, mask)
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`)\]]+/gi, mask)
+    .replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\s<>"'`)\]]+/g, mask)
+    .replace(/[^\s<>"'`()[\]]+\.(?:md|json|jsonl|txt|log|py|js|mjs|ps1|yml|yaml|html|csv)\b/gi, mask);
+  for (const m of bare.matchAll(/(?:(?<![A-Za-z0-9.-])youtu\.be\/|(?<![A-Za-z0-9-])youtube(?:-nocookie)?\.com\/(?:watch\?[^\s<>"'`)\]]{0,200}\bv=|(?:shorts|embed|live)\/))([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/gi)) {
+    found.push({ pos: m.index, kind: 'youtube', id: m[1] });
+  }
+  for (const m of bare.matchAll(/(?<![A-Za-z0-9-])(?:x|twitter)\.com\/[^\s<>"'`)\]]{1,80}\/status(?:es)?\/(\d+)(?!\d)/gi)) {
+    found.push({ pos: m.index, kind: 'x', id: m[1] });
+  }
+  for (const m of bare.matchAll(/(?<![A-Za-z0-9-])reddit\.com\/(?:r\/[^\s/]{1,60}\/)?comments\/([a-z0-9]+)(?![a-z0-9])/gi)) {
+    found.push({ pos: m.index, kind: 'reddit', id: m[1].toLowerCase() });
+  }
+  for (const m of bare.matchAll(/(?<![A-Za-z0-9.-])news\.ycombinator\.com\/item\?[^\s<>"'`)\]]{0,200}\bid=(\d+)(?!\d)/gi)) {
+    found.push({ pos: m.index, kind: 'hn', id: m[1] });
+  }
+  for (const m of bare.matchAll(/视频(?:\s*(?:id|编号))?(?:\s*[是为])?[\s:：=（(\[`'"]*(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/giu)) {
+    if (looksLikeYouTubeId(m[1])) found.push({ pos: m.index, kind: 'youtube', id: m[1] });
+  }
+  for (const m of bare.matchAll(/(?<![A-Za-z0-9_-])(?:youtube(?:\s+video)?|video)(?:[\s_-]*id)?[\s:：=（(\[`'"]+(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/giu)) {
+    if (looksLikeYouTubeId(m[1])) found.push({ pos: m.index, kind: 'youtube', id: m[1] });
+  }
+  for (const m of bare.matchAll(/(?:推文|(?<![A-Za-z0-9_-])tweet)(?:\s*(?:id|编号))?(?:\s*[是为])?[\s:：=#（(\[`'"]*(?<!\d)(\d{15,20})(?!\d)/giu)) {
+    found.push({ pos: m.index, kind: 'x', id: m[1] });
+  }
+  for (const m of bare.matchAll(/(?:hacker\s*news|\bhn\b)[^\n]*?(?:评论|comment|story|item|帖子|id)[\s:：=#（(\[`'"]*(?<!\d)(\d{7,9})(?!\d)/giu)) {
+    found.push({ pos: m.index, kind: 'hn', id: m[1] });
+  }
+  for (const m of bare.matchAll(/(?:hacker\s*news|\bhn\b)[\s:：=#（(\[`'"]+(?<!\d)(\d{7,9})(?!\d)/giu)) {
+    found.push({ pos: m.index, kind: 'hn', id: m[1] });
+  }
+  found.sort((a, b) => a.pos - b.pos);
+  const seen = new Map();
+  for (const { kind, id } of found) {
+    const key = `${kind}:${id}`;
+    if (!seen.has(key)) seen.set(key, { kind, id });
+  }
+  return [...seen.values()];
+}
+
+// 每个文件的比对数据按 路径+mtime+大小 缓存（原话核对与链接/ID 核对共用），文件没变就不重复读、不重复解析；
+// 缓存合计不超过 quoteMaxBytes 个字符，先进先出。
 const quoteCache = new Map();
 let quoteCacheChars = 0;
-function quoteFileKey(file, { mtimeMs, size }) {
+function quoteFileEntry(file, { mtimeMs, size }) {
   const stamp = `${mtimeMs}:${size}`;
   const hit = quoteCache.get(file);
-  if (hit?.stamp === stamp) return hit.key;
+  if (hit?.stamp === stamp) return hit;
   const raw = readFileSync(file, 'utf8');
   const text = /\.jsonl?$/i.test(file) ? unescapeJson(unescapeJson(raw)) : raw;
   const key = compareKey(text) + (/\.json$/i.test(file) ? subtitleText(raw) : '');
-  if (hit) quoteCacheChars -= hit.key.length;
+  const urls = productUrlKeys(text);
+  let chars = key.length + text.length;
+  for (const u of urls) chars += u.length;
+  const entry = { stamp, key, text, urls, chars };
+  if (hit) quoteCacheChars -= hit.chars;
   quoteCache.delete(file);
-  quoteCache.set(file, { stamp, key });
-  quoteCacheChars += key.length;
-  for (const [cached, { key: old }] of quoteCache) {
+  quoteCache.set(file, entry);
+  quoteCacheChars += chars;
+  for (const [cached, old] of quoteCache) {
     if (quoteCacheChars <= RESEARCH_TASK_RULES.quoteMaxBytes || cached === file) break;
     quoteCache.delete(cached);
-    quoteCacheChars -= old.length;
+    quoteCacheChars -= old.chars;
   }
-  return key;
+  return entry;
 }
 
-// 读产物目录下的原话文件（和单独给出的文件 files），返回每个文件的比对键 keys 和因大小上限没读的文件 skipped；整项跳过时给出 reason。
+// 读产物目录下的原话文件（和单独给出的文件 files），返回每个文件的比对键 keys、解码文本 texts、规范化链接集合 urls 和因大小上限没读的文件 skipped；整项跳过时给出 reason。
 // since（毫秒）：只读这之后改过或建出的文件（mtime、birthtime 取较新的：Copy-Item、copy2、解压保留旧 mtime，0.9.226 审查建议 1），
 // 更早的是别的会话的产物，不读也不算没读（e2e10 scope 写成整个 data 目录，读满 16MB 后静默跳过）。
 // 只读；只认本机盘符路径，本身是 junction 或符号链接的目录、下层的链接、隐藏目录和 node_modules 都不进。
@@ -293,6 +443,8 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
   if (!roots.length && !singles.length) return { reason: '没有本机盘符上的产物目录' };
   const unique = roots.filter(d => !roots.some(o => o !== d && id(d).startsWith(id(o))));
   const keys = [];
+  const texts = [];
+  const urls = [];
   const skipped = [];
   let files = 0;
   let bytes = 0;
@@ -303,7 +455,10 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
       if (!stat.isFile() || Math.max(stat.mtimeMs, stat.birthtimeMs) < since) return;
       if (stat.size > quoteFileBytes) return void skipped.push({ file, why: `单个文件超过 ${quoteFileBytes} 字节` });
       if (bytes + stat.size > quoteMaxBytes) return void skipped.push({ file, why: `本次合计读入超过 ${quoteMaxBytes} 字节` });
-      keys.push(quoteFileKey(file, stat));
+      const entry = quoteFileEntry(file, stat);
+      keys.push(entry.key);
+      texts.push(entry.text);
+      urls.push(entry.urls);
       bytes += stat.size;
     } catch {}
   };
@@ -328,16 +483,16 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
     throw error;
   }
   if (!keys.length) return { reason: '产物目录读不到或没有可读的原话文件', skipped };
-  return { keys, skipped };
+  return { keys, texts, urls, skipped };
 }
 
 // 最终答复来源原话里、在本会话产物里逐字找不到的原话。没有原话就不读盘；产物读不到、整项跳过，或有找不到的原话
-// 而有文件因上限没读（原话可能在里面）时返回 []，不退回。log 收跳过原因，一次一行。options 同 readQuoteSources（since、files）。
+// 而有文件因上限没读（原话可能在里面）时返回 []，不退回。log 收跳过原因，一次一行。options 同 readQuoteSources（since、files、sources）。
 export function unverifiedQuotes(text, dirs, log = () => {}, options) {
   const quotes = sourceQuotes(text);
   if (!quotes.length) return [];
-  const { keys, skipped = [], reason } = readQuoteSources(dirs, options);
-  for (const { file, why } of skipped) log(`来源原话核对没读 ${file}：${why}`);
+  const { keys, skipped = [], reason } = options?.sources ?? readQuoteSources(dirs, options);
+  if (!options?.sources) for (const { file, why } of skipped) log(`来源原话核对没读 ${file}：${why}`);
   if (reason) {
     log(`来源原话核对跳过：${reason}`);
     return [];
@@ -345,6 +500,42 @@ export function unverifiedQuotes(text, dirs, log = () => {}, options) {
   const missing = quotes.filter(q => { const key = compareKey(q); return !keys.some(k => k.includes(key)); });
   if (missing.length && skipped.length) {
     log(`来源原话核对跳过：${missing.length} 条原话没找到，但有 ${skipped.length} 个文件或目录没读，这次不退回`);
+    return [];
+  }
+  return missing;
+}
+
+function hasLinkInSources({ kind, id }, texts, urls) {
+  if (kind === 'url') {
+    const key = stripScheme(id);
+    return urls.some(set => set.has(key));
+  }
+  if (kind === 'youtube') return texts.some(t => t.includes(id));
+  if (kind === 'x' || kind === 'hn') {
+    const re = new RegExp(`(?<!\\d)${id}(?!\\d)`);
+    return texts.some(t => re.test(t));
+  }
+  if (kind === 'reddit') {
+    const re = new RegExp(`(?<![A-Za-z0-9])${escapeRe(id)}(?![A-Za-z0-9])`, 'i');
+    return texts.some(t => re.test(t));
+  }
+  return false;
+}
+
+// 最终答复里的链接和平台 ID、在本会话产物里找不到的项。复用原话核对的产物读取和缓存；
+// 没有链接/ID 就不读盘；产物读不到、整项跳过，或有找不到的项而有文件因上限没读时不退回。
+export function unverifiedLinks(text, dirs, log = () => {}, options) {
+  const items = answerLinks(text);
+  if (!items.length) return [];
+  const { texts, urls, skipped = [], reason } = options?.sources ?? readQuoteSources(dirs, options);
+  if (!options?.sources) for (const { file, why } of skipped) log(`链接和 ID 核对没读 ${file}：${why}`);
+  if (reason) {
+    log(`链接和 ID 核对跳过：${reason}`);
+    return [];
+  }
+  const missing = items.filter(item => !hasLinkInSources(item, texts, urls)).map(item => item.id);
+  if (missing.length && skipped.length) {
+    log(`链接和 ID 核对跳过：${missing.length} 个链接或 ID 没找到，但有 ${skipped.length} 个文件或目录没读，这次不退回`);
     return [];
   }
   return missing;

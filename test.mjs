@@ -10432,6 +10432,72 @@ test('after a bounce only the rewritten answer is checked: quotes, headings and 
   }
 });
 
+test('research final check merges missing links/IDs with missing quotes into one bounce, lists up to 5 and shares the two-bounce limit (e2e12 must-fix 1)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-links-bounce-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const reddit = path.join(dir, 'reddit');
+    mkdirSync(reddit);
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'htmx 最近 30 天怎么样' }] } }];
+    const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir] } });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
+    writeFileSync(path.join(reddit, 'quotes.md'), [
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      'https://www.youtube.com/watch?v=-k9B7KA50aU',
+      'https://twitter.com/Yafet_Tim/status/2126716566196621637',
+    ].join('\n'));
+    const say = (text) => log.push({ type: 'assistant/message', time: 3, data: { turn: 5, message: { content: [{ type: 'text', text }] } } });
+    const stop = () => h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    const pending = () => JSON.parse(readFileSync(path.join(h.stateDir, 'research-pending.json'), 'utf8'))[agent.id];
+    // 1. 既有找不到的原话、又有 6 个找不到的链接/ID：合并成同一次退回，只列前 5 个，提示文案完整。
+    say([
+      '## 来源原话',
+      '> This quote was definitely rewritten and does not exist in products.',
+      '视频 -mQdbA58Ysk',
+      'https://www.youtube.com/watch?v=FakeYtId001',
+      'https://x.com/u/status/9999999999999999991',
+      'https://www.reddit.com/r/htmx/comments/fakepost1/',
+      'https://news.ycombinator.com/item?id=99999991',
+      'https://example.com/sixth-missing-link?utm_source=x',
+      '## 已核实事实',
+      '正常。',
+      '## 个人看法',
+      '推断。',
+    ].join('\n'));
+    stop();
+    assert.equal(steered.length, 1);
+    const first = steered[0].content[0].text;
+    assert.match(first, /来源原话有 1 条/);
+    assert.match(first, /链接或 ID 有 6 个在本会话产物里找不到（列前 5 个）/);
+    assert.match(first, /-mQdbA58Ysk/);
+    assert.match(first, /99999991/);
+    assert.doesNotMatch(first, /sixth-missing-link/);
+    assert.match(first, /链接和 ID 要从已核验报告或采集产物里逐字复制，不要凭记忆写；找不到出处的链接删掉。/);
+    // 2. 只改好原话，仍留 1 个错 ID：第二次退回只报链接问题；第三次不再退回（共用 2 次上限），标记清除。
+    say([
+      '## 来源原话',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '视频 -mQdbA58Ysk',
+      'https://x.com/i/status/2126716566196621637?s=20',
+      '## 已核实事实',
+      '正常。',
+      '## 个人看法',
+      '推断。',
+    ].join('\n'));
+    stop();
+    assert.equal(steered.length, 2);
+    assert.doesNotMatch(steered[1].content[0].text, /来源原话有/);
+    assert.match(steered[1].content[0].text, /链接或 ID 有 1 个在本会话产物里找不到：「-mQdbA58Ysk」/);
+    stop();
+    assert.equal(steered.length, 2, 'shared two-bounce cap prevents stalling');
+    assert.equal(pending(), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('pending research entries left by 0.9.225 get a since on load: the earliest research dispatch, else the load time with a log line (0.9.226 review suggestion 3)', async () => {
   const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-research-legacy-'));
   researchStateDirs.push(stateDir);
