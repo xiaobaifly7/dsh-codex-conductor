@@ -140,10 +140,11 @@ export function blockedFetchRefusal(name, args, direct = false) {
       : '再按技能派单：Reddit 派 Reddit 单，交执行端用已登录的 Chrome 抓；X 和 YouTube 派 last30days 引擎单。');
 }
 
-// 统一标题结构识别（missingResearchHeadings、sourceQuotes、parseFormattedQuotes 及小节结束判定共用同一套规则）：
+// 统一标题结构识别（missingResearchHeadings 与来源原话小节识别共用同一套规则）：
 // 1) > 开头行（含 1. > / - >）、无序列表项（- / * / + / • 开头）、Markdown 表格行（| 开头）一律不算标题；
-// 2) 只认带显式标题标记的行：ATX # 标题（level 1..6）、带中文/数字编号的短行（level 7/8，<=40 字且非句末标点/非引号/非 URL）、
-//    整行加粗 **…** / ***…*** / __…__（允许附括号注释或冒号，内含编号为 level 7/8，否则 level 9）及单独成行的 【…】 / […]（排除 Markdown 链接，level 9）；
+// 2) 只认带显式标题标记的行：ATX # 标题（level 1..6，长度与标点照旧）、整行加粗 **…** / ***…*** / __…__、
+//    单独成行的 【…】 / […]（排除 Markdown 链接）以及带中文/数字编号的短行；
+//    加粗、编号、【】三类标题去掉标记和编号后，最多 30 个可见字符，且不得含句末标点（。！？；.!?;），超出不算标题；
 // 3) 去掉标题标记和编号后，文字须以 RESEARCH_TASK_RULES.finalHeadings 中的关键词开头，
 //    后面要么结束，要么紧跟分隔符或连接词（：:、—-–（(【/·|&、与/和/及/跟/兼/and，中文关键词亦允许空格）再接副标题。
 const RESEARCH_HEADING_KINDS = ['quotes', 'facts', 'opinion'];
@@ -153,13 +154,13 @@ const RESEARCH_HEADING_MATCHERS = RESEARCH_TASK_RULES.finalHeadings.map((names, 
     : `(?:${name})(?=$|[ \\t]*(?:[:：—–\\-（(【/·|&]|与|和|及|跟|兼)|[ \\t]+)`));
   return { kind: RESEARCH_HEADING_KINDS[idx], label: names[0], re: new RegExp(`^(?:${parts.join('|')})`, 'iu') };
 });
-const NUMBERING_ZH = /^(?:[一二三四五六七八九十]+[.、．)）][ \t]*|[（(][一二三四五六七八九十]+[)）][ \t]*)/;
-const NUMBERING_NUM = /^(?:\d+[.、．)）][ \t]*|[（(]\d+[)）][ \t]*)/;
 const NUMBERING_ANY = /^(?:(?:\d+|[一二三四五六七八九十]+)[.、．)）][ \t]*|[（(](?:\d+|[一二三四五六七八九十]+)[)）][ \t]*)/;
 const STANDALONE_BOLD = /^(?:\*\*\*([^*\n]+?)\*\*\*|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__)([ \t]*(?:（[^）\n]*(?:（[^）\n]*）[^）\n]*)*）|\([^)\n]*(?:\([^)\n]*\)[^)\n]*)*\))?[ \t]*[:：]?)[ \t]*$/;
 const STANDALONE_BRACKET = /^(?:【([^】\n]+?)】|\[([^\]\n]+?)\])([ \t]*(?:（[^）\n]*(?:（[^）\n]*）[^）\n]*)*）|\([^)\n]*(?:\([^)\n]*\)[^)\n]*)*\))?[ \t]*[:：]?)[ \t]*$/;
+const HEADING_SENTENCE_PUNCT = /[。！？；.!?;]/;
+const HEADING_MAX_VISIBLE_CHARS = 30;
 
-function matchHeadingKeyword(plainText) {
+function stripHeadingDecorations(plainText) {
   let s = String(plainText ?? '').trim();
   for (let pass = 0; pass < 4; pass++) {
     const prev = s;
@@ -168,10 +169,23 @@ function matchHeadingKeyword(plainText) {
     else if (s.startsWith('[') && s.endsWith(']') && s.length > 2 && !s.slice(1, -1).includes(']')) s = s.slice(1, -1).trim();
     if (s === prev) break;
   }
+  return s;
+}
+
+function matchHeadingKeyword(plainText) {
+  const s = stripHeadingDecorations(plainText);
   for (const { kind, re } of RESEARCH_HEADING_MATCHERS) {
     if (re.test(s)) return kind;
   }
   return undefined;
+}
+
+function isValidNonAtxHeadingBody(rawBody) {
+  const stripped = stripHeadingDecorations(stripEmphasis(rawBody));
+  if (!stripped) return false;
+  if (nonSpaceChars(stripped) > HEADING_MAX_VISIBLE_CHARS) return false;
+  if (HEADING_SENTENCE_PUNCT.test(stripped)) return false;
+  return true;
 }
 
 function parseHeadingLine(line) {
@@ -184,15 +198,16 @@ function parseHeadingLine(line) {
   if (atx) {
     const body = stripEmphasis(atx[2].replace(/[ \t]+#+[ \t]*$/, '')).trim();
     if (!body) return null;
-    return { level: atx[1].length, kind: matchHeadingKeyword(body) };
+    return { isAtx: true, level: atx[1].length, kind: matchHeadingKeyword(body) };
   }
   const bm = s.match(STANDALONE_BOLD);
   if (bm) {
     const inner = (bm[1] ?? bm[2] ?? bm[3] ?? '').trim();
     const tail = (bm[4] ?? '').trim();
     if (!inner || /[「」>|]/.test(inner) || /https?:\/\//i.test(inner)) return null;
-    const level = NUMBERING_ZH.test(inner) ? 7 : (NUMBERING_NUM.test(inner) && [...inner].length <= 40 ? 8 : 9);
-    return { level, kind: matchHeadingKeyword(`${inner}${tail}`) };
+    const combined = `${inner}${tail}`;
+    if (!isValidNonAtxHeadingBody(combined)) return null;
+    return { isAtx: false, level: 9, kind: matchHeadingKeyword(combined) };
   }
   if (!(s.startsWith('[') && /\]\([^)\n]+\)$/.test(s))) {
     const br = s.match(STANDALONE_BRACKET);
@@ -200,15 +215,16 @@ function parseHeadingLine(line) {
       const inner = (br[1] ?? br[2] ?? '').trim();
       const tail = (br[3] ?? '').trim();
       if (!inner || /[「」>|]/.test(inner) || /https?:\/\//i.test(inner)) return null;
-      return { level: 9, kind: matchHeadingKeyword(`${inner}${tail}`) };
+      const combined = `${inner}${tail}`;
+      if (!isValidNonAtxHeadingBody(combined)) return null;
+      return { isAtx: false, level: 9, kind: matchHeadingKeyword(combined) };
     }
   }
   if (NUMBERING_ANY.test(s)) {
     if (/[「」>|]/.test(s) || /https?:\/\//i.test(s)) return null;
-    const isZh = NUMBERING_ZH.test(s);
     const body = stripEmphasis(s.replace(NUMBERING_ANY, '')).trim();
-    if (!body || [...body].length > 40 || /[。！？!?；;]$/.test(body)) return null;
-    return { level: isZh ? 7 : 8, kind: matchHeadingKeyword(body) };
+    if (!isValidNonAtxHeadingBody(body)) return null;
+    return { isAtx: false, level: 8, kind: matchHeadingKeyword(body) };
   }
   return null;
 }
@@ -327,9 +343,10 @@ const stripEmphasis = (s) => String(s ?? '')
   .replace(/\*{2,3}|_{2,3}/g, '')
   .replace(/(?<![\w*])[*_](?=\S)|(?<=\S)[*_](?![\w*])/g, '');
 
-// 「来源原话」小节范围：使用与 matchResearchHeading 同一套 parseHeadingLine 判定：
-// 从每个 quotes 标题行开始，遇到任意同级或更高级标题行（或任一 facts/opinion 标题行）即结束（没有则到全文结尾）；
-// 小节内的低级子标题（如 # 下的 ##、## 下的 **平台**、一、下的 **导语**）不会提前结束小节。
+// 「来源原话」小节范围（仅用于识别小节内未按固定格式书写的原话；全文的 > 块与「…」— 出处均独立核对，不依赖小节识别）：
+// - 遇到「已核实事实」或「个人看法」（含英文对应词）标题时结束；
+// - 小节以 # 标题开头时，遇到同级或更高级 # 标题也结束；
+// - 加粗、编号、【】形式的小标题，除非本身是事实或看法标题，否则一律不结束小节。
 function findQuoteSections(lines) {
   const sections = [];
   let inFence = false;
@@ -342,14 +359,24 @@ function findQuoteSections(lines) {
     if (!h) continue;
     if (h.kind === 'quotes') {
       if (cur) sections.push({ start: cur.start, end: i });
-      cur = { start: i + 1, level: h.level };
-    } else if (cur && (h.kind === 'facts' || h.kind === 'opinion' || h.level <= cur.level)) {
+      cur = { start: i + 1, isAtx: h.isAtx, level: h.level };
+    } else if (cur && (h.kind === 'facts' || h.kind === 'opinion' || (cur.isAtx && h.isAtx && h.level <= cur.level))) {
       sections.push({ start: cur.start, end: i });
       cur = null;
     }
   }
   if (cur) sections.push({ start: cur.start, end: lines.length });
   return sections;
+}
+
+function buildQuoteSectionMask(lines) {
+  const sections = findQuoteSections(lines);
+  if (!sections.length) return null;
+  const mask = new Uint8Array(lines.length);
+  for (const { start, end } of sections) {
+    for (let i = start; i < end; i++) mask[i] = 1;
+  }
+  return mask;
 }
 
 // 平衡提取行内最外层「…」片段（支持原话内部嵌套「」与『』）。
@@ -372,6 +399,39 @@ function extractCornerQuotes(line) {
   }
   if (depth > 0 && start >= 0) {
     for (const m of line.slice(start - 1).matchAll(/「([^」\n]+)」/g)) out.push(m[1]);
+  }
+  return out;
+}
+
+// 提取行内顶层「…」与“…”引号片段（避免「」内嵌套“”时重复计数，按从左到右顺序返回）。
+function extractUnformattedQuotes(line) {
+  const out = [];
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '「') {
+      let depth = 1;
+      const start = i + 1;
+      let j = i + 1;
+      while (j < line.length && depth > 0) {
+        if (line[j] === '「') depth++;
+        else if (line[j] === '」') depth--;
+        j++;
+      }
+      if (depth === 0) {
+        out.push(line.slice(start, j - 1));
+        i = j;
+        continue;
+      }
+    } else if (ch === '“') {
+      const close = line.indexOf('”', i + 1);
+      if (close > i) {
+        out.push(line.slice(i + 1, close));
+        i = close + 1;
+        continue;
+      }
+    }
+    i++;
   }
   return out;
 }
@@ -419,43 +479,49 @@ function appendAll(dst, src) {
   for (let i = 0; i < src.length; i++) dst.push(src[i]);
 }
 
-// 最终答复“来源原话”一节里引用的原话：「」里的内容和 > 引用行（含 1. > / - >，> 行里有「」“”时只取引号里的），
-// 截断处分开的各段分别查，去掉空白后不足 quoteMinChars 个字符的不查。
-// 跳过单独成行的出处行（—/——/--/来源：/Source: 开头）和规范兼容的译文行（带括号与不带括号均跳过），免得译文或说明里的「」触发误报。
+// 最终答复全文与「来源原话」小节里引用的原话：
+// - 全文（跳过代码块）所有 > 引用块（含 1. > / - >，> 行里有「」“”时只取引号里的）和所有「…」— 出处单行原话，不管写在哪一节，一律纳入逐字存在核对；
+// - 「来源原话」小节内未匹配固定单行写法的行，仅当行首以「开头（允许列表/编号前缀）或同行含 http(s) 链接时提取引号内容（同行含 http(s) 时同时覆盖“”），避免普通说明行里的「」触发误报；
+// - 截断处分开的各段分别查，去掉空白后不足 quoteMinChars 个字符的不查；跳过独立出处行和规范兼容的译文行。
 export function sourceQuotes(text) {
   const lines = String(text ?? '').split(/\r?\n/);
-  const sections = findQuoteSections(lines);
-  if (!sections.length) return [];
+  const inSection = buildQuoteSectionMask(lines);
   const quotes = [];
-  for (const sec of sections) {
-    let inFence = false;
-    for (let i = sec.start; i < sec.end; i++) {
-      const line = lines[i];
-      if (/^[ \t]*(?:```|~~~)/.test(line)) { inFence = !inFence; continue; }
-      if (inFence) continue;
-      const isBlock = BLOCKQUOTE_START.test(line);
-      const block = isBlock ? stripBlockquotePrefix(line).trim() : undefined;
-      if (!isBlock) {
-        if (matchResearchHeading(line)) continue;
-        const plain = stripEmphasis(line);
-        if (/^[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])/i.test(plain) ||
-            /^(?:[（(]\s*)?(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i.test(plain.trim())) continue;
-        const smList = parseSingleLineQuotes(line);
-        if (smList.length) {
-          for (const sm of smList) quotes.push(sm.rawQuote);
-        } else {
-          const spans = extractCornerQuotes(line);
-          if (spans.length) appendAll(quotes, spans);
-        }
-      } else {
-        // “”只在 > 行里算原话：行文里的“”多是中文译名和说明（e2e10 “Anthropic IPO”帖下这类 8 条误报）。
-        const spans = [
-          ...extractCornerQuotes(block),
-          ...[...block.matchAll(/“([^”]+)”/g)].map(m => m[1]),
-        ];
-        if (spans.length) appendAll(quotes, spans);
-        else if (block) quotes.push(blockQuote(block) ?? '');
-      }
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^[ \t]*(?:```|~~~)/.test(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const isBlock = BLOCKQUOTE_START.test(line);
+    if (isBlock) {
+      const block = stripBlockquotePrefix(line).trim();
+      // “”只在 > 行里算原话：行文里的“”多是中文译名和说明（e2e10 “Anthropic IPO”帖下这类 8 条误报）。
+      const spans = [
+        ...extractCornerQuotes(block),
+        ...[...block.matchAll(/“([^”]+)”/g)].map(m => m[1]),
+      ];
+      if (spans.length) appendAll(quotes, spans);
+      else if (block) quotes.push(blockQuote(block) ?? '');
+      continue;
+    }
+    if (matchResearchHeading(line)) continue;
+    const plain = stripEmphasis(line);
+    if (/^[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])/i.test(plain) ||
+        /^(?:[（(]\s*)?(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i.test(plain.trim())) continue;
+    const smList = parseSingleLineQuotes(line);
+    if (smList.length) {
+      for (const sm of smList) quotes.push(sm.rawQuote);
+      continue;
+    }
+    if (!inSection?.[i]) continue;
+    const hasHttp = /https?:\/\//i.test(line) && extractHttpUrls(line).length > 0;
+    const startsWithCorner = line.replace(INLINE_LIST_PREFIX, '').trimStart().startsWith('「');
+    if (hasHttp) {
+      const spans = extractUnformattedQuotes(line);
+      if (spans.length) appendAll(quotes, spans);
+    } else if (startsWithCorner) {
+      const spans = extractCornerQuotes(line);
+      if (spans.length) appendAll(quotes, spans);
     }
   }
   const segments = quotes
@@ -666,8 +732,8 @@ export function answerLinks(text) {
 }
 
 // 固定原话格式解析器（答复侧和已验收综述报告共用）：
-// - sectionOnly=true（答复侧）：只解析「来源原话」（Source quotes）小节，从该标题开始到下一个同级或更高级标题结束；
-//   小节里每个 > 块（含 1. > / - >）或「」都必须符合块写法或单行写法，否则返回 formatError。
+// - sectionOnly=true（答复侧）：全文解析所有 > 块（含 1. > / - >）和「…」— 出处单行原话，不依赖标题识别；
+//   同时在「来源原话」小节内，对同行同时含 >=12 非空字符引号内容（「」或“”）和 http(s) 链接却不合固定格式的行报 formatError。
 // - sectionOnly=false（综述报告侧）：扫描整份报告，提取符合固定格式的（原文, 链接）对。
 function cleanFormattedSegments(rawText) {
   const minChars = RESEARCH_TASK_RULES.quoteMinChars;
@@ -730,6 +796,10 @@ function parseSingleLineQuotes(line) {
     }
   }
   if (topSpans.length >= 2) {
+    const hasAttrSep = topSpans.some((sp, idx) => {
+      const nextOpen = idx + 1 < topSpans.length ? topSpans[idx + 1].open : rest.length;
+      return INLINE_ATTR_SEP.test(stripEmphasis(rest.slice(sp.close + 1, nextOpen)));
+    });
     const hasLongQuote = topSpans.some(sp =>
       nonSpaceChars(normalizeQuote(sp.rawQuote)) >= minChars || hasTranslationInside([sp.rawQuote]));
     const extraSpans = topSpans.slice(1).filter((sp, idx) => {
@@ -739,7 +809,7 @@ function parseSingleLineQuotes(line) {
         hasTranslationInside([sp.rawQuote]) ||
         INLINE_ATTR_SEP.test(stripEmphasis(tail));
     });
-    if (hasLongQuote && extraSpans.length > 0) {
+    if (hasAttrSep && hasLongQuote && extraSpans.length > 0) {
       const results = [];
       for (let k = 0; k < topSpans.length; k++) {
         const sp = topSpans[k];
@@ -791,81 +861,82 @@ export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
   const isAttrLine = (ln) => attrPrefix.test(stripEmphasis(ln));
   const isTransLine = (ln) => transLine.test(stripEmphasis(ln).trim());
   const lines = String(text ?? '').split(/\r?\n/);
-  const sections = sectionOnly ? findQuoteSections(lines) : [{ start: 0, end: lines.length }];
-  if (!sections.length) return [];
+  // 答复侧（sectionOnly=true）：全文核对所有 > 引用块和「…」— 出处单行原话，防漏查不依赖标题识别；
+  // 小节识别仅用于「来源原话」小节内收窄检查“同行同时有 >=12 非空字符引号内容（「」或“”）和 http(s) 链接却不合固定格式”的行。
+  // 综述报告侧（sectionOnly=false）：全文提取符合固定格式的合法原话。
+  const inSection = sectionOnly ? buildQuoteSectionMask(lines) : null;
   const items = [];
-  for (const { start: startIdx, end: endIdx } of sections) {
-    let inFence = false;
-    for (let i = startIdx; i < endIdx; i++) {
-      const line = lines[i];
-      if (/^[ \t]*(?:```|~~~)/.test(line)) { inFence = !inFence; continue; }
-      if (inFence) continue;
-      // 块写法：连续 > 行（首行允许列表/编号前缀 1. > / - >，续行仅认 >），出处行须紧跟在最后一行 > 后面（中间不能有空行）。
-      if (BLOCKQUOTE_START.test(line)) {
-        const blockStart = i;
-        let blockEnd = i;
-        while (blockEnd + 1 < endIdx && /^[ \t]*>/.test(lines[blockEnd + 1])) blockEnd++;
-        const innerLines = [];
-        const contentLines = [];
-        for (let k = blockStart; k <= blockEnd; k++) {
-          const inner = k === blockStart
-            ? stripBlockquotePrefix(lines[k])
-            : lines[k].replace(/^[ \t]*>(?:[ \t]*>)*[ \t]?/, '');
-          innerLines.push(inner);
-          if (!isTransLine(inner)) contentLines.push(inner);
-        }
-        const hasTrans = hasTranslationInside(innerLines);
-        let cleaned = cleanFormattedSegments(contentLines.join(' '));
-        if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && hasTrans) {
-          cleaned = cleanFormattedSegments(innerLines.join(' '));
-        }
-        if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && !hasTrans) {
-          i = blockEnd;
-          continue;
-        }
-        const nextIdx = blockEnd + 1;
-        const errors = [];
-        if (hasTrans) errors.push('译文不能写进 > 行，请放在出处行之后单独一行写（译：……）');
-        let urls = [];
-        let links = [];
-        let endLine = blockEnd;
-        if (nextIdx < endIdx && isAttrLine(lines[nextIdx])) {
-          endLine = nextIdx;
-          i = nextIdx;
-          ({ urls, links } = extractAttrLinks(lines[nextIdx]));
-          if (!links.length) errors.push('出处行缺少完整的 http(s) 链接');
-        } else {
-          i = blockEnd;
-          if (nextIdx < endIdx && lines[nextIdx].trim() === '' && nextIdx + 1 < endIdx && isAttrLine(lines[nextIdx + 1])) {
-            errors.push('出处行与最后一行 > 之间不能有空行');
-          } else {
-            errors.push('缺出处行（须紧跟在最后一行 > 后面，以 —、——、--、来源： 或 Source: 开头并附完整 http(s) 链接）');
-          }
-        }
-        const segments = cleaned.segments.length ? cleaned.segments : (cleaned.fullClean ? [cleaned.fullClean] : []);
-        if (sectionOnly || (!errors.length && links.length)) {
-          items.push({
-            index: items.length + 1,
-            kind: 'block',
-            text: cleaned.preview,
-            segments,
-            url: urls[0],
-            urls,
-            link: links[0],
-            links,
-            formatError: errors.length ? errors.join('；') : null,
-            startLine: blockStart,
-            endLine,
-          });
-        }
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^[ \t]*(?:```|~~~)/.test(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    // 块写法：全文任意位置的连续 > 行（首行允许列表/编号前缀 1. > / - >，续行仅认 >），出处行须紧跟在最后一行 > 后面（中间不能有空行）。
+    if (BLOCKQUOTE_START.test(line)) {
+      const blockStart = i;
+      let blockEnd = i;
+      while (blockEnd + 1 < lines.length && /^[ \t]*>/.test(lines[blockEnd + 1])) blockEnd++;
+      const innerLines = [];
+      const contentLines = [];
+      for (let k = blockStart; k <= blockEnd; k++) {
+        const inner = k === blockStart
+          ? stripBlockquotePrefix(lines[k])
+          : lines[k].replace(/^[ \t]*>(?:[ \t]*>)*[ \t]?/, '');
+        innerLines.push(inner);
+        if (!isTransLine(inner)) contentLines.push(inner);
+      }
+      const hasTrans = hasTranslationInside(innerLines);
+      let cleaned = cleanFormattedSegments(contentLines.join(' '));
+      if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && hasTrans) {
+        cleaned = cleanFormattedSegments(innerLines.join(' '));
+      }
+      if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && !hasTrans) {
+        i = blockEnd;
         continue;
       }
-      if (matchResearchHeading(line)) continue;
-      // 规范兼容的独立译文行（含前缀加粗/斜体，如 （**译**：…）、译文：…）和独立出处行（如 **来源**：…）跳过。
-      if (isTransLine(line)) continue;
-      if (isAttrLine(line)) continue;
-      if (!line.includes('「')) continue;
-      // 单行写法：「原文逐字」— 作者 · 日期 · https://完整链接（支持各类列表/编号前缀及原话内部嵌套「」/『』）
+      const nextIdx = blockEnd + 1;
+      const errors = [];
+      if (hasTrans) errors.push('译文不能写进 > 行，请放在出处行之后单独一行写（译：……）');
+      let urls = [];
+      let links = [];
+      let endLine = blockEnd;
+      if (nextIdx < lines.length && isAttrLine(lines[nextIdx])) {
+        endLine = nextIdx;
+        i = nextIdx;
+        ({ urls, links } = extractAttrLinks(lines[nextIdx]));
+        if (!links.length) errors.push('出处行缺少完整的 http(s) 链接');
+      } else {
+        i = blockEnd;
+        if (nextIdx < lines.length && lines[nextIdx].trim() === '' && nextIdx + 1 < lines.length && isAttrLine(lines[nextIdx + 1])) {
+          errors.push('出处行与最后一行 > 之间不能有空行');
+        } else {
+          errors.push('缺出处行（须紧跟在最后一行 > 后面，以 —、——、--、来源： 或 Source: 开头并附完整 http(s) 链接）');
+        }
+      }
+      const segments = cleaned.segments.length ? cleaned.segments : (cleaned.fullClean ? [cleaned.fullClean] : []);
+      if (sectionOnly || (!errors.length && links.length)) {
+        items.push({
+          index: items.length + 1,
+          kind: 'block',
+          text: cleaned.preview,
+          segments,
+          url: urls[0],
+          urls,
+          link: links[0],
+          links,
+          formatError: errors.length ? errors.join('；') : null,
+          startLine: blockStart,
+          endLine,
+        });
+      }
+      continue;
+    }
+    if (matchResearchHeading(line)) continue;
+    // 规范兼容的独立译文行（含前缀加粗/斜体，如 （**译**：…）、译文：…）和独立出处行（如 **来源**：…）跳过。
+    if (isTransLine(line)) continue;
+    if (isAttrLine(line)) continue;
+    // 单行写法：全文任意位置的「原文逐字」— 作者 · 日期 · https://完整链接（支持各类列表/编号前缀及原话内部嵌套「」/『』）
+    if (line.includes('「')) {
       const smList = parseSingleLineQuotes(line);
       if (smList.length) {
         for (const sm of smList) {
@@ -904,29 +975,32 @@ export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
         }
         continue;
       }
-      if (!sectionOnly) continue;
-      for (const rawQuote of extractCornerQuotes(line)) {
-        const hasTrans = hasTranslationInside([rawQuote]);
-        const cleaned = cleanFormattedSegments(rawQuote);
-        if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && !hasTrans) continue;
-        const reason = hasTrans
-          ? '译文不能写进「」里，请放在出处行之后单独一行写（译：……）'
-          : '单行原话须按「原文逐字」— 作者 · 日期 · https://完整链接 格式书写，并在同行附完整 http(s) 链接';
-        const segments = cleaned.segments.length ? cleaned.segments : (cleaned.fullClean ? [cleaned.fullClean] : []);
-        items.push({
-          index: items.length + 1,
-          kind: 'inline',
-          text: cleaned.preview,
-          segments,
-          url: undefined,
-          urls: [],
-          link: undefined,
-          links: [],
-          formatError: reason,
-          startLine: i,
-          endLine: i,
-        });
-      }
+    }
+    if (!sectionOnly || !inSection?.[i]) continue;
+    // 「来源原话」小节内收窄判定未按固定格式书写的原话：
+    // 同一行里同时有 >=12 非空字符的引号内容（「」或“”）和 http(s) 链接，却又不符合固定格式，才报 format_error。
+    if ((!line.includes('「') && !line.includes('“')) || !/https?:\/\//i.test(line) || !extractHttpUrls(line).length) continue;
+    for (const rawQuote of extractUnformattedQuotes(line)) {
+      const hasTrans = hasTranslationInside([rawQuote]);
+      const cleaned = cleanFormattedSegments(rawQuote);
+      if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && !hasTrans) continue;
+      const reason = hasTrans
+        ? '译文不能写进「」里，请放在出处行之后单独一行写（译：……）'
+        : '单行原话须按「原文逐字」— 作者 · 日期 · https://完整链接 格式书写，并在同行附完整 http(s) 链接';
+      const segments = cleaned.segments.length ? cleaned.segments : (cleaned.fullClean ? [cleaned.fullClean] : []);
+      items.push({
+        index: items.length + 1,
+        kind: 'inline',
+        text: cleaned.preview,
+        segments,
+        url: undefined,
+        urls: [],
+        link: undefined,
+        links: [],
+        formatError: reason,
+        startLine: i,
+        endLine: i,
+      });
     }
   }
   return items;
@@ -2156,8 +2230,9 @@ function findMatchingCollectorRecords(segKeys, files, reportSet) {
   return matched;
 }
 
-// 最终答复「来源原话」的固定格式与出处配对核对：
-// - 只解析「来源原话」（Source quotes）小节；格式不符（缺出处行、空行隔开、无完整 http(s) 链接、译文写进 > 或「」）直接报 format_error；
+// 最终答复原话的固定格式与出处配对核对：
+// - 全文解析所有 > 块和「…」— 出处单行原话，小节内对同时含 >=12 非空字符引号（「」或“”）与 http(s) 链接的非固定格式行报 format_error；
+//   格式不符（缺出处行、空行隔开、无完整 http(s) 链接、译文写进 > 或「」）直接报 format_error；
 // - 配对优先级：a. 已验收综述报告（同一解析器，支持与采集器记录互认同一组主帖与评论链接）-> b. 已知采集器精确解析（本条链接或父帖/父链链接均算通过）-> c. 未知格式不做错配判定；
 // - 解析结果复用 quoteCache；产物没读全（skipped > 0）时不退回；内部任何异常只跳过配对并记一行日志。
 export function unverifiedQuoteLinks(text, dirs, log = () => {}, options) {

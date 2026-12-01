@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1392,7 +1393,7 @@ test('fixed-format quote pairing: e2e8 mismatch, e2e12 fabrication, format error
     assert.match(fmtIssues[2].reason, /译文/);
     assert.match(fmtIssues[3].reason, /译文/);
 
-    // 小节外（已核实事实）的 > 和「」不判格式不符，不做出处配对。
+    // 全文核对（verify228f 返工新口径）：小节外（已核实事实）的 > 块仍须附出处行并做配对核对；仅正文里不含出处分隔符的裸「…」不判格式不符。
     const outsideSection = [
       '## 来源原话',
       '> Welcome to the Zed full tutorial with fast editing and local AI agent.',
@@ -1402,7 +1403,10 @@ test('fixed-format quote pairing: e2e8 mismatch, e2e12 fabrication, format error
       '正文里提到「we actually had an agent just kind of one shot a decently good web GPU back end」不做出处配对。',
       '## 个人看法', 'ok',
     ].join('\n');
-    assert.deepEqual(unverifiedQuoteLinks(outsideSection, [rawDir]), []);
+    const outsideIssues = unverifiedQuoteLinks(outsideSection, [rawDir]);
+    assert.equal(outsideIssues.length, 1, JSON.stringify(outsideIssues));
+    assert.equal(outsideIssues[0].kind, 'format_error');
+    assert.equal(outsideIssues[0].index, 2);
 
     // --- 校验 4: 报告优先 ---
     const reportWin = [
@@ -2177,9 +2181,9 @@ test('fixed-format review5 & verify228d: unified matchResearchHeading, multi-lin
     assert.deepEqual(unverifiedQuotes(head2, [rawDir]), [], 'R5-HEAD-2 unverifiedQuotes');
     assert.deepEqual(unverifiedQuoteLinks(head2, [rawDir]), [], 'R5-HEAD-2 unverifiedQuoteLinks');
 
-    // R5-HEAD-3a / 3b / 5：高一级标题小节内的 **YouTube**、**以下为 Zed 视频原话：**、### Opinion on Zed 均不提前结束小节
+    // R5-HEAD-3a / 3b / 5：小节内的 **YouTube**、**以下为 Zed 视频原话：**、### Opinion on Zed 均不提前结束小节
     for (const [label, startHeading, subHeading, endHeading] of [
-      ['R5-HEAD-3a', '1. **来源原话**', '**YouTube**', '2. **已核实事实**'],
+      ['R5-HEAD-3a', '**来源原话**', '**YouTube**', '**已核实事实**'],
       ['R5-HEAD-3b', '一、来源原话', '**以下为 Zed 视频原话：**', '二、已核实事实'],
       ['R5-HEAD-5', '## 来源原话', '### Opinion on Zed', '## 已核实事实'],
     ]) {
@@ -2563,4 +2567,82 @@ test('fixed-format review6: structural headings with subtitles, section end on a
     assert.ok(srcMixed.files.some(f => f.file.toLowerCase() === deepFile.toLowerCase()), 'R6-INDEX-1a deepFile read by readQuoteSources');
     assert.ok(srcMixed.files.some(f => f.file.toLowerCase() === hiddenFile.toLowerCase()), 'R6-INDEX-1a hiddenFile read by readQuoteSources');
   });
+});
+
+const QUOTE_REGRESSIONS_FIXTURE = new URL('./test/fixtures/quote-regressions.json', import.meta.url);
+const QUOTE_REGRESSIONS_SHA256 = '359ecadb1b9d79820353304016b8063d2d78d35cc8b462cabcbbfc44234d40f5';
+
+test('frozen historical quote regressions guard: SHA-256 matches pinned fixture', () => {
+  const raw = readFileSync(QUOTE_REGRESSIONS_FIXTURE);
+  const actual = createHash('sha256').update(raw).digest('hex');
+  assert.equal(actual, QUOTE_REGRESSIONS_SHA256, 'test/fixtures/quote-regressions.json was modified; frozen historical regressions must not be altered');
+});
+
+test('frozen historical quote regressions (review228r3..r6, verify228e, verify228f): full-text checking, tightened headings, section boundaries, and narrowed format errors', async (t) => {
+  const {
+    matchResearchHeading,
+    missingResearchHeadings,
+    parseFormattedQuotes,
+    readQuoteSources,
+    unverifiedQuotes,
+    unverifiedLinks,
+    unverifiedQuoteLinks,
+  } = researchMod;
+  const fixture = JSON.parse(readFileSync(QUOTE_REGRESSIONS_FIXTURE, 'utf8'));
+
+  await t.test('headingCases: matchResearchHeading matches every frozen historical heading expectation', () => {
+    for (const c of fixture.headingCases) {
+      const actual = matchResearchHeading(c.line) ?? null;
+      assert.equal(actual, c.expected, `${c.id} (${c.source}): ${JSON.stringify(c.line)}`);
+    }
+  });
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-frozen-regressions-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+
+  const rawDir = path.join(dir, 'raw');
+  const repDir = path.join(dir, 'reports');
+  mkdirSync(rawDir, { recursive: true });
+  mkdirSync(repDir, { recursive: true });
+  for (const [name, content] of Object.entries(fixture.products)) {
+    writeFileSync(path.join(rawDir, name), typeof content === 'string' ? content : JSON.stringify(content));
+  }
+  const reportPaths = {};
+  for (const [name, content] of Object.entries(fixture.reports)) {
+    const full = path.join(repDir, name);
+    writeFileSync(full, content);
+    reportPaths[name] = full;
+  }
+  const baseSources = readQuoteSources([rawDir]);
+
+  for (const c of fixture.answerCases) {
+    await t.test(`${c.id} (${c.source})`, () => {
+      const reports = (c.reports ?? []).map(r => reportPaths[r]);
+      const sources = reports.length ? readQuoteSources([rawDir], { files: reports }) : baseSources;
+      const opts = reports.length ? { sources, reports, files: reports } : { sources };
+      const exp = c.expect;
+      if (exp.missingHeadings !== undefined) {
+        assert.deepEqual(missingResearchHeadings(c.answer), exp.missingHeadings, `${c.id} missingResearchHeadings`);
+      }
+      if (exp.parsed !== undefined) {
+        assert.equal(parseFormattedQuotes(c.answer).length, exp.parsed, `${c.id} parseFormattedQuotes.length`);
+      }
+      const uql = unverifiedQuoteLinks(c.answer, [rawDir], () => {}, opts);
+      if (exp.formatErrors !== undefined) {
+        assert.equal(uql.filter(x => x.kind === 'format_error').length, exp.formatErrors, `${c.id} format_error count: ${JSON.stringify(uql)}`);
+      }
+      if (exp.mismatches !== undefined) {
+        assert.equal(uql.filter(x => x.kind === 'mismatch').length, exp.mismatches, `${c.id} mismatch count: ${JSON.stringify(uql)}`);
+      }
+      if (exp.unverifiedQuotes !== undefined) {
+        const uq = unverifiedQuotes(c.answer, [rawDir], () => {}, opts);
+        assert.equal(uq.length, exp.unverifiedQuotes, `${c.id} unverifiedQuotes count: ${JSON.stringify(uq)}`);
+      }
+      if (exp.unverifiedLinks !== undefined) {
+        const ul = unverifiedLinks(c.answer, [rawDir], () => {}, opts);
+        assert.equal(ul.length, exp.unverifiedLinks, `${c.id} unverifiedLinks count: ${JSON.stringify(ul)}`);
+      }
+    });
+  }
 });

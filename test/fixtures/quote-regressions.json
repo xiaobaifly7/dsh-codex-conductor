@@ -1,0 +1,578 @@
+{
+  "version": "0.9.228-final-regressions",
+  "description": "Frozen historical regression cases across review228r3, review228r4, review228r5, review228r6, verify228e, and verify228f. Do not modify without explicit approval (guarded by SHA-256 test).",
+  "products": {
+    "engine.json": {
+      "items_by_source": {
+        "youtube": [
+          {
+            "item_id": "4fj9CynHK64",
+            "url": "https://www.youtube.com/watch?v=4fj9CynHK64",
+            "title": "How we got GPUI into the browser",
+            "body": "we actually had an agent just kind of one shot a decently good web GPU back end",
+            "metadata": {
+              "transcript_highlights": [
+                "But they decided that even though Z itself is GPL licensed, they were going to make GPU, this separate MIT licensed thing"
+              ]
+            },
+            "transcript": {
+              "language": "en",
+              "segments": [
+                { "text": "Nested transcript first segment about GPUI", "start": 1, "duration": 2 },
+                { "text": "continuing smoothly into the second segment.", "start": 3, "duration": 2 }
+              ]
+            }
+          },
+          {
+            "item_id": "D4w2RdU7kxc",
+            "url": "https://www.youtube.com/watch?v=D4w2RdU7kxc",
+            "title": "Zed Deep Dive Tutorial",
+            "body": "Welcome to the Zed full tutorial with fast editing and local AI agent."
+          },
+          {
+            "item_id": "-k9B7KA50aU",
+            "url": "https://www.youtube.com/watch?v=-k9B7KA50aU",
+            "title": "HTMX 4 hx-download",
+            "body": "This is a really nice extension for HTMX 4 when it comes to actually downloading content."
+          }
+        ],
+        "x": [
+          {
+            "item_id": "2126907519528567024",
+            "url": "https://x.com/akai_inu/status/2126907519528567024",
+            "author": "akai_inu",
+            "body": "『htmx』というより「HTML中心」の設計思想がいいと思います。"
+          },
+          {
+            "item_id": "2126907519528567025",
+            "url": "https://x.com/test_unclosed/status/2126907519528567025",
+            "author": "test_unclosed",
+            "body": "これは「テスト用の長いテキストです"
+          },
+          {
+            "item_id": "2126907519528567026",
+            "url": "https://x.com/test_unmatched_close/status/2126907519528567026",
+            "author": "test_unmatched_close",
+            "body": "First part」— and the rest of this tweet is very important to verify"
+          },
+          {
+            "item_id": "2126810374037287055",
+            "url": "https://x.com/TheReyckoAgain/status/2126810374037287055",
+            "author": "TheReyckoAgain",
+            "body": "Opinionated frameworks are hard to maintain in large teams.\n\nMy view on editors changed completely after trying Zed.\n\nJust read https://zed.dev/blog/gpui and their WebGPU backend architecture is genuinely impressive."
+          },
+          {
+            "item_id": "2126833503988068394",
+            "url": "https://x.com/_watzon/status/2126833503988068394",
+            "author": "_watzon",
+            "body": "Zed is fast!"
+          },
+          {
+            "item_id": "2126999999999999999",
+            "url": "https://x.com/other/status/2126999999999999999",
+            "author": "other",
+            "body": "I think Zed is fast! Very fast indeed in daily Rust work."
+          }
+        ],
+        "reddit": [
+          {
+            "item_id": "1y9308g",
+            "url": "https://www.reddit.com/r/rust/comments/1y9308g/why_gpui_matters/",
+            "title": "Why GPUI matters",
+            "metadata": {
+              "top_comments": [
+                {
+                  "author": "alice",
+                  "permalink": "/r/rust/comments/1y9308g/why_gpui_matters/m1top01/",
+                  "body": "We actually switched our entire editor workflow to Zed after reading https://zed.dev/blog/gpui last month."
+                }
+              ]
+            }
+          }
+        ],
+        "web": [
+          {
+            "url": "https://dev.to/guang/zed-review",
+            "title": "Zed Review",
+            "snippet": "Zed promised to be the fastest code editor ever built and in 2026 it largely delivers on that."
+          }
+        ]
+      }
+    },
+    "arctic-reddit.json": {
+      "data": [
+        {
+          "id": "m1def45",
+          "subreddit": "rust",
+          "link_id": "t3_1y9308g",
+          "parent_id": "t1_m1abc23",
+          "author": "bob",
+          "body": "In practice the GPU rendering latency is under two milliseconds on integrated graphics."
+        }
+      ]
+    },
+    "merged-1y9b15n.json": {
+      "platform": "Reddit",
+      "root_id": "t3_1y9b15n",
+      "records": [
+        {
+          "platform": "Reddit",
+          "id": "19tg1pe3njjpf",
+          "fullname": "t1_19tg1pe3njjpf",
+          "parent_id": "t3_1y9b15n",
+          "url": "https://www.reddit.com/r/htmx/comments/1y9b15n/comment/19tg1pe3njjpf/",
+          "text": "HTMX 4 makes menus and dialogs much simpler without pulling in a framework."
+        },
+        {
+          "platform": "Reddit",
+          "id": "c1parent01",
+          "fullname": "t1_c1parent01",
+          "parent_id": "t3_1y9b15n",
+          "url": "https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c1parent01/",
+          "text": "Parent comment about HTML and CSS."
+        },
+        {
+          "platform": "Reddit",
+          "id": "c2child002",
+          "fullname": "t1_c2child002",
+          "parent_id": "t1_c1parent01",
+          "url": "https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c2child002/",
+          "text": "I like doing as much as possible in HTML and CSS, and then using Stimulus.js to add richness."
+        },
+        {
+          "platform": "Reddit",
+          "id": "c3sibling3",
+          "fullname": "t1_c3sibling3",
+          "parent_id": "t3_1y9b15n",
+          "url": "https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c3sibling3/",
+          "text": "Completely unrelated sibling comment in the same thread."
+        }
+      ]
+    },
+    "hn-tree-50413769.json": {
+      "id": 50413769,
+      "type": "story",
+      "title": "HN multi-paragraph test story",
+      "hn_url": "https://news.ycombinator.com/item?id=50413769",
+      "children": [
+        {
+          "id": 50416830,
+          "type": "comment",
+          "parent_id": 50413769,
+          "author": "LoganDark",
+          "text": "More than users, too. SMS 2FA encourages services to omit higher security checks because it&#x27;s easy to steal a phone.<p>A service I use recently introduced <i>mandatory</i> two-step verification at <a href=\"https://example.org/2fa\">https://example.org/2fa</a> and now you can bypass it."
+        },
+        {
+          "id": 50415319,
+          "type": "comment",
+          "parent_id": 50413769,
+          "author": "zdragnar",
+          "text": "From their documentation:<p>&gt; It does not provide security guarantees in the presence of malicious code."
+        },
+        {
+          "id": 50620391,
+          "type": "comment",
+          "parent_id": 50413769,
+          "author": "giancarlostoro",
+          "text": "Finally, I have wanted to use it but felt awkward that it was inside the editors repo."
+        }
+      ]
+    },
+    "hn-other.json": {
+      "id": 50497196,
+      "type": "story",
+      "title": "Unrelated HN Story",
+      "hn_url": "https://news.ycombinator.com/item?id=50497196",
+      "children": []
+    },
+    "x-graphql-quoted.json": {
+      "responses": [
+        {
+          "body": {
+            "data": {
+              "threaded_conversation_with_injections_v2": {
+                "instructions": [
+                  {
+                    "entries": [
+                      {
+                        "content": {
+                          "itemContent": {
+                            "tweet_results": {
+                              "result": {
+                                "rest_id": "2125679364209549759",
+                                "legacy": {
+                                  "full_text": "Main tweet quoting an important engineering insight below."
+                                },
+                                "quoted_status_result": {
+                                  "result": {
+                                    "rest_id": "2127000000000000002",
+                                    "legacy": {
+                                      "full_text": "Quoted status line one about zero-copy parsing.\n\nQuoted status line two about memory safety in Rust."
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "reports": {
+    "hn-comment-report.md": "## 来源原话\n> Finally, I have wanted to use it but felt awkward that it was inside the editors repo.\n— giancarlostoro · 2026-11-23 · https://news.ycombinator.com/item?id=50620391\n",
+    "web-plus-hn-report.md": "## 来源原话\n> Zed promised to be the fastest code editor ever built and in 2026 it largely delivers on that.\n— dev.to · https://dev.to/guang/zed-review（HN 讨论见 https://news.ycombinator.com/item?id=50413769）\n"
+  },
+  "headingCases": [
+    { "id": "H-R5-1a", "source": "review228r5", "line": "## **来源原话**", "expected": "quotes" },
+    { "id": "H-R5-1b", "source": "review228r5", "line": "1. **来源原话**", "expected": "quotes" },
+    { "id": "H-R5-7", "source": "review228r5", "line": "**来源原话**（摘自报告）", "expected": "quotes" },
+    { "id": "H-R5-2", "source": "review228r5", "line": "1. **已核实事实**", "expected": "facts" },
+    { "id": "H-R5-3a", "source": "review228r5", "line": "**YouTube**", "expected": null },
+    { "id": "H-R5-5", "source": "review228r5", "line": "### Opinion on Zed", "expected": null },
+    { "id": "H-R5-8", "source": "review228r5", "line": "> Opinion is split on whether Zed is ready.", "expected": null },
+    { "id": "H-R6-1a", "source": "review228r6", "line": "## 一、来源原话：YouTube 与 Reddit", "expected": "quotes" },
+    { "id": "H-R6-1b", "source": "review228r6", "line": "## 来源原话与链接", "expected": "quotes" },
+    { "id": "H-R6-1c", "source": "review228r6", "line": "## 三、个人看法：我的判断与建议", "expected": "opinion" },
+    { "id": "H-R6-1e", "source": "review228r6", "line": "## 二、已核实事实：近 30 天社区动态", "expected": "facts" },
+    { "id": "H-R6-toc-bullet", "source": "review228r6", "line": "- 来源原话", "expected": null },
+    { "id": "H-R6-3-bullet-op", "source": "review228r6", "line": "- Opinion:", "expected": null },
+    { "id": "H-R6-table", "source": "review228r6", "line": "| 来源原话 | 说明 |", "expected": null },
+    { "id": "H-R6-prose", "source": "review228r6", "line": "来源原话：见下文", "expected": null },
+    { "id": "H-V228F-A1-quotes", "source": "verify228f", "line": "**来源原话 均已整理进报告附录，此处只列结论要点。**", "expected": null },
+    { "id": "H-V228F-A1-facts", "source": "verify228f", "line": "**已核实事实：本次仅统计近 30 天公开讨论，不含闭源群聊。**", "expected": null },
+    { "id": "H-V228F-A1-opinion", "source": "verify228f", "line": "**个人看法：这一轮讨论的核心矛盾其实在于社区信任，而不是单纯的编辑器性能。**", "expected": null },
+    { "id": "H-V228F-A3-bold-prose", "source": "verify228f", "line": "**个人看法：下面这条评论最能代表社区对 Zed 的争议。**", "expected": null },
+    { "id": "H-V228F-over30-bold", "source": "verify228f", "line": "**个人看法：这是一段超过三十个可见字符且故意不带句末标点的加粗正文论述说明文字**", "expected": null },
+    { "id": "H-V228F-over30-num", "source": "verify228f", "line": "1. 已核实事实：这是一条超过三十个可见字符且故意不带句末标点的编号要点正文论述说明", "expected": null },
+    { "id": "H-V228F-over30-bracket", "source": "verify228f", "line": "【来源原话：这是一段超过三十个可见字符且故意不带句末标点的方括号正文论述说明文字】", "expected": null },
+    { "id": "H-V228F-mid-punct-bold", "source": "verify228f", "line": "**个人看法：结论如下！供参考**", "expected": null },
+    { "id": "H-V228F-mid-semi-num", "source": "verify228f", "line": "1. 已核实事实；详见后文", "expected": null },
+    { "id": "H-V228F-en-period-bold", "source": "verify228f", "line": "**Personal opinion: Zed is fast.**", "expected": null },
+    { "id": "H-V228F-atx-long-still-ok", "source": "verify228f", "line": "## 三、个人看法：这一轮关于编辑器生态、插件兼容性与底层架构演进的综合判断与选型建议", "expected": "opinion" },
+    { "id": "H-V228F-bold-numbered-valid", "source": "verify228f", "line": "**1. 来源原话**", "expected": "quotes" }
+  ],
+  "answerCases": [
+    {
+      "id": "R3-1.3-prefix-link-corner",
+      "source": "review228r3",
+      "answer": "## 来源原话\n- [Zed Industries](https://www.youtube.com/watch?v=D4w2RdU7kxc)：「we actually had an agent just kind of one shot a decently good web GPU back end」\n- 来源（https://www.youtube.com/watch?v=4fj9CynHK64）：「Welcome to the Zed full tutorial with fast editing and local AI agent.」\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 2, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R3-1.4a-trans-inside-gt",
+      "source": "review228r3",
+      "answer": "## 来源原话\n> we actually had an agent just kind of one shot a decently good web GPU back end\n> 译：我们实际上让一个代理一次性写出了一个相当不错的 WebGPU 后端。\n> https://www.youtube.com/watch?v=4fj9CynHK64\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R3-1.5a-same-line-two-unformatted-with-http",
+      "source": "review228r3",
+      "answer": "## 来源原话\n- 视频 A（https://www.youtube.com/watch?v=D4w2RdU7kxc）说「we actually had an agent just kind of one shot a decently good web GPU back end」，视频 B（https://www.youtube.com/watch?v=4fj9CynHK64）说「Welcome to the Zed full tutorial with fast editing and local AI agent.」。\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 2, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R3-1.6-table-quote-with-http",
+      "source": "review228r3",
+      "answer": "## 来源原话\n| 平台 | 原话 | 链接 |\n| --- | --- | --- |\n| YouTube | 「we actually had an agent just kind of one shot a decently good web GPU back end」 | https://www.youtube.com/watch?v=D4w2RdU7kxc |\n| YouTube | 「too short」 | https://www.youtube.com/watch?v=4fj9CynHK64 |\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R3-2.1-2.2-nested-external-url-and-parent-post",
+      "source": "review228r3",
+      "answer": "## 来源原话\n> We actually switched our entire editor workflow to Zed\n— u/alice · 2026-11-28 · https://www.reddit.com/r/rust/comments/1y9308g/why_gpui_matters/\n\n> In practice the GPU rendering latency is under two milliseconds on integrated graphics.\n— u/bob · 2026-11-28 · https://www.reddit.com/r/rust/comments/1y9308g/why_gpui_matters/\n\n> Just read https://zed.dev/blog/gpui and their WebGPU backend architecture is genuinely impressive.\n— @TheReyckoAgain · 2026-11-28 · https://x.com/TheReyckoAgain/status/2126810374037287055\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R3-2.4b-nested-transcript-mismatch",
+      "source": "review228r3",
+      "answer": "## 来源原话\n> Nested transcript first segment about GPUI continuing smoothly into the second segment.\n— Zed · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R3-3.3a-no-bare-id-tech-terms",
+      "source": "review228r3",
+      "answer": "## 来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n## 已核实事实\nYouTube 视频 DeepSeek-R1、WebAssembly、TailwindCSS、HuggingFace 对比；视频 -mQdbA58Ysk。\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FP1-unparenthesized-translations",
+      "source": "review228r4",
+      "answer": "## 来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n译文：他评价这个「面向 HTMX 4 的文件下载扩展功能」在实践中非常顺手。\n翻译：另一个「不带括号的中文翻译注释说明」也不应被当成原话。\n中文大意：总结「无需括号包裹的中文大意补充说明」同样直接跳过。\nTranslation: Notes on 「an unparenthesized English translation line」 are skipped too.\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FP2-nested-corner-quotes",
+      "source": "review228r4",
+      "answer": "## 来源原话\n「『htmx』というより「HTML中心」の設計思想がいいと思います。」— @akai_inu · 2026-11-29 · https://x.com/akai_inu/status/2126907519528567024\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FP3-inline-list-prefixes",
+      "source": "review228r4",
+      "answer": "## 来源原话\n- 「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n* 「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n1. 「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n1、「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n2．「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n3）「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n(1) 「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n（2）「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "parsed": 8, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FP4-bold-coverage-prose",
+      "source": "review228r4",
+      "answer": "**来源原话**\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n\n**采集覆盖与说明**\n本轮重点核对了「官方文档与社区高赞评论的交叉印证」情况。\n\n**已核实事实**\n略\n**个人看法**\n略",
+      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FP5-multilink-attr",
+      "source": "review228r4",
+      "answer": "## 来源原话\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— [Zed Industries](https://www.youtube.com/@ZedIndustries) · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 1 }
+    },
+    {
+      "id": "R4-FP6-report-comment-answer-parent",
+      "source": "review228r4",
+      "reports": ["hn-comment-report.md"],
+      "answer": "## 来源原话\n> Finally, I have wanted to use it but felt awkward that it was inside the editors repo.\n— giancarlostoro · 2026-11-23 · https://news.ycombinator.com/item?id=50413769\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FP7-short-quote-under-12-nonspace",
+      "source": "review228r4",
+      "answer": "## 来源原话\n> Zed is fast!\n— @_watzon · 2026-11-29 · https://x.com/_watzon/status/2126833503988068394\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "parsed": 0, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FN1-gt-opinion-my-view",
+      "source": "review228r4",
+      "answer": "## 来源原话\n> Opinionated frameworks are hard to maintain in large teams.\n— @TheReyckoAgain · 2026-11-28 · https://x.com/TheReyckoAgain/status/2126810374037287055\n\n> My view on editors changed completely after trying Zed.\n— @TheReyckoAgain · 2026-11-28 · https://x.com/TheReyckoAgain/status/2126810374037287055\n\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "parsed": 4, "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FN2-bullet-toc-before-body",
+      "source": "review228r4",
+      "answer": "本答复按以下结构组织：\n- 来源原话（核心原声）\n- 已核实事实（时间线与数据）\n- 个人看法\n\n## 一、来源原话\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n## 二、已核实事实\n略\n## 三、个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FN3-hn-multipara-html-and-nested-gt",
+      "source": "review228r4",
+      "answer": "## 来源原话\n> More than users, too. SMS 2FA encourages services to omit higher security checks because it's easy to steal a phone.\n>\n> A service I use recently introduced mandatory two-step verification at https://example.org/2fa and now you can bypass it.\n— LoganDark · 2026-11-08 · https://news.ycombinator.com/item?id=50497196\n\n> From their documentation:\n>\n> > It does not provide security guarantees in the presence of malicious code.\n— zdragnar · 2026-11-08 · https://news.ycombinator.com/item?id=50497196\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 2, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FN4-bold-wrapped-quoted-gt",
+      "source": "review228r4",
+      "answer": "## 来源原话\n> **「we actually had an agent just kind of one shot a decently good web GPU back end」**\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> **“This is a really nice extension for HTMX 4 when it comes to actually downloading content.”**\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 2, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FN5-list-prefixed-blockquotes",
+      "source": "review228r4",
+      "answer": "## 来源原话\n1. > we actually had an agent just kind of one shot a decently good web GPU back end\n   — Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n- > This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n2. > Completely fabricated blockquote inside a numbered list item that is nowhere in products.\n   — Ghost · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "parsed": 3, "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R4-FN6-fabricated-reddit-comment-id",
+      "source": "review228r4",
+      "answer": "## 来源原话\n> I like doing as much as possible in HTML and CSS, and then using Stimulus.js to add richness.\n— CuriousCapsicum · 2026-12-01 · https://www.reddit.com/r/htmx/comments/1y9b15n/comment/FAKE999999999/\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 1 }
+    },
+    {
+      "id": "R5-HEAD-1a-atx-bold-heading",
+      "source": "review228r5",
+      "answer": "## **来源原话**\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> This is a completely fabricated quote that does not exist anywhere in products.\n## **已核实事实**\n略\n## **个人看法**\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-HEAD-2-numbered-bold-facts-ends-section",
+      "source": "review228r5",
+      "answer": "## 来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n\n1. **已核实事实**\n本轮汇总确认了「社区对客户端状态管理方案的主流共识」这一事实。\n\n2. **个人看法**\n略",
+      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-HEAD-3a-bold-quotes-with-bold-youtube-subgroup",
+      "source": "review228r5",
+      "answer": "**来源原话**\n\n**YouTube**\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> Fabricated quote after bold subgroup label should be caught.\n\n**已核实事实**\n略\n**个人看法**\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-HEAD-3b-zh-numbered-with-bold-leadin",
+      "source": "review228r5",
+      "answer": "一、来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n\n**以下为 Zed 视频原话：**\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n二、已核实事实\n略\n三、个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-HEAD-4-numbered-toc-with-short-corner-note",
+      "source": "review228r5",
+      "answer": "目录：\n1. 来源原话\n   说明：摘自「综述报告」\n2. 已核实事实\n3. 个人看法\n\n## 一、来源原话\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n## 二、已核实事实\n略\n## 三、个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-HEAD-5-atx-h3-opinion-on-zed",
+      "source": "review228r5",
+      "answer": "## 来源原话\n### Opinion on Zed\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-HEAD-8-gt-opinion-cannot-satisfy-missing-headings",
+      "source": "review228r5",
+      "answer": "## 来源原话\n> Opinionated frameworks are hard to maintain in large teams.\n— @TheReyckoAgain · 2026-11-28 · https://x.com/TheReyckoAgain/status/2126810374037287055\n## 已核实事实\n略",
+      "expect": { "missingHeadings": ["个人看法"], "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-INLINE-1b-unclosed-open-corner-mismatch",
+      "source": "review228r5",
+      "answer": "## 来源原话\n「これは「テスト用の長いテキストです」— @test_unclosed · 2026-12-01 · https://x.com/other/status/2126999999999999999\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-INLINE-2-unmatched-close-corner-dash",
+      "source": "review228r5",
+      "answer": "## 来源原话\n「First part」— and the rest of this tweet is very important to verify」— @test_unmatched_close · 2026-12-01 · https://x.com/other/status/2126999999999999999\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-INLINE-4-bold-attr-and-bold-trans",
+      "source": "review228r5",
+      "answer": "## 来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n**来源**：BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n（**译**：他评价这个「面向 HTMX 4 的文件下载扩展功能」在实践中非常顺手。）\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R5-RED-2c-2d-reddit-slug-and-t1",
+      "source": "review228r5",
+      "answer": "## 来源原话\n> HTMX 4 makes menus and dialogs much simpler without pulling in a framework.\n— u/test · 2026-12-01 · https://www.reddit.com/r/htmx/comments/1y9b15n/menus_dialogs/comment/19tg1pe3njjpf/\n\n> HTMX 4 makes menus and dialogs much simpler without pulling in a framework.\n— u/test · 2026-12-01 · https://www.reddit.com/r/htmx/comments/1y9b15n/comment/t1_19tg1pe3njjpf/\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-HEAD-1a-subtitled-atx-headings",
+      "source": "review228r6",
+      "answer": "## 一、来源原话：YouTube 与 Reddit\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n## 二、已核实事实：关键时间线\n本轮汇总确认了「社区对客户端状态管理方案的主流共识」这一事实。\n## 三、个人看法：判断与建议\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-HEAD-1d-bullet-toc-plus-subtitled-body",
+      "source": "review228r6",
+      "answer": "目录：\n- 来源原话\n- 已核实事实\n- 个人看法\n\n## 一、来源原话：YouTube 与 Reddit\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> Completely fabricated quote that does not exist anywhere in products.\n\n## 二、已核实事实\n略\n## 三、个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-HEAD-2b-atx-trailing-section",
+      "source": "review228r6",
+      "answer": "## 一、已核实事实\n略\n## 二、个人看法\n略\n## 三、来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n\n## 四、采集情况与缺口\n本轮重点核对了「官方文档与社区高赞评论的交叉印证」情况。",
+      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-HEAD-3-bullet-opinion-inside-quotes",
+      "source": "review228r6",
+      "answer": "## 一、来源原话\n- Opinion:\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> Fabricated quote after bullet Opinion label should be caught.\n## 二、已核实事实\n略\n## 三、个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-HEAD-4-numbered-toc-with-long-corner-note",
+      "source": "review228r6",
+      "answer": "目录：\n1. 来源原话\n   说明：本节摘自「本轮验收通过的综述报告核心讨论原文」\n2. 已核实事实\n3. 个人看法\n\n## 一、来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n## 二、已核实事实\n略\n## 三、个人看法\n略",
+      "expect": { "missingHeadings": [], "parsed": 1, "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-INLINE-1a-short-first-long-mismatch-second",
+      "source": "review228r6",
+      "answer": "## 来源原话\n「Short」— A · https://www.youtube.com/watch?v=4fj9CynHK64；「we actually had an agent just kind of one shot a decently good web GPU back end」— Zed · https://www.youtube.com/watch?v=D4w2RdU7kxc\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-INLINE-1b-short-first-fabricated-second",
+      "source": "review228r6",
+      "answer": "## 来源原话\n「Short」— A · https://www.youtube.com/watch?v=4fj9CynHK64；「This is a 100 percent fabricated quote that never existed in any file」— Fake · https://www.youtube.com/watch?v=D4w2RdU7kxc\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 0, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-INLINE-2a-first-no-https-second-ok",
+      "source": "review228r6",
+      "answer": "## 来源原话\n「we actually had an agent just kind of one shot a decently good web GPU back end」— Zed · 视频 4fj9CynHK64；「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · https://www.youtube.com/watch?v=-k9B7KA50aU\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-INLINE-2b-shared-attr",
+      "source": "review228r6",
+      "answer": "## 来源原话\n「we actually had an agent just kind of one shot a decently good web GPU back end」和「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · https://www.youtube.com/watch?v=-k9B7KA50aU\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "R6-MULTILINK-2-report-keeps-web-url-and-hn-url",
+      "source": "review228r6",
+      "reports": ["web-plus-hn-report.md"],
+      "answer": "## 来源原话\n> Zed promised to be the fastest code editor ever built and in 2026 it largely delivers on that.\n— dev.to · https://dev.to/guang/zed-review\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228E-EXT-5-x-graphql-quoted-multiline",
+      "source": "verify228e",
+      "answer": "## 来源原话\n> Quoted status line one about zero-copy parsing.\n>\n> Quoted status line two about memory safety in Rust.\n— User · 2026-12-01 · https://x.com/undefinedKi/status/2125679364209549759\n\n> Quoted status line one about zero-copy parsing.\n>\n> Quoted status line two about memory safety in Rust.\n— User · 2026-12-01 · https://x.com/other/status/2126999999999999999\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228E-COMPAT-1.1b-1.5b-unformatted-gt",
+      "source": "verify228e",
+      "answer": "## 来源原话\n1. 视频 A 提到（https://www.youtube.com/watch?v=4fj9CynHK64）：\n> we actually had an agent just kind of one shot a decently good web GPU back end\n2. 视频 B 提到（https://www.youtube.com/watch?v=D4w2RdU7kxc）：\n> Welcome to the Zed full tutorial with fast editing and local AI agent.\n## 已核实事实\n略\n## 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 2, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228F-A1-bold-prose-cannot-satisfy-missing-headings",
+      "source": "verify228f",
+      "answer": "**来源原话 均已整理进报告附录，此处只列结论要点。**\n\n**已核实事实：本次仅统计近 30 天公开讨论，不含闭源群聊。**\n\n**个人看法：这一轮讨论的核心矛盾其实在于社区信任，而不是单纯的编辑器性能。**",
+      "expect": { "missingHeadings": ["来源原话", "已核实事实", "个人看法"], "formatErrors": 0, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228F-A3-bold-opinion-prose-inside-quotes",
+      "source": "verify228f",
+      "answer": "## 一、来源原话\n**个人看法：下面这条评论最能代表社区对 Zed 的争议。**\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> This completely fabricated quote should never slip past verification.\n— Fake · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64\n## 二、已核实事实\n略\n## 三、个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228F-A4-numbered-opinion-point-inside-quotes",
+      "source": "verify228f",
+      "answer": "## 一、来源原话\n1. 个人看法：下面这条评论最典型\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> This completely fabricated quote should never slip past verification.\n## 二、已核实事实\n略\n## 三、个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228F-B1-bold-quotes-bold-youtube",
+      "source": "verify228f",
+      "answer": "**来源原话**\n\n**YouTube**\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n\n**已核实事实**\n略\n**个人看法**\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228F-B2-bracket-quotes-bold-x",
+      "source": "verify228f",
+      "answer": "【来源原话】\n\n**X 平台**\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n\n【已核实事实】\n略\n【个人看法】\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228F-B3-numbered-quotes-bold-numbered-subgroup",
+      "source": "verify228f",
+      "answer": "1. 来源原话\n\n**1. YouTube · BugBytes · 2026-11-09**\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n\n2. 已核实事实\n略\n3. 个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228F-FULLTEXT-BLOCK-outside-quotes-section",
+      "source": "verify228f",
+      "answer": "## 一、来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n\n## 二、已核实事实\n> we actually had an agent just kind of one shot a decently good web GPU back end\n— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n## 三、个人看法\n> Completely fabricated quote written inside personal opinion section must still be caught.\n",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 1, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228F-FULLTEXT-INLINE-outside-quotes-section",
+      "source": "verify228f",
+      "answer": "## 一、来源原话\n> This is a really nice extension for HTMX 4 when it comes to actually downloading content.\n— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU\n\n## 二、已核实事实\n正文提到「这是一个超过十二个字但没有出处分隔符的普通中文术语短语」不误判。\n「we actually had an agent just kind of one shot a decently good web GPU back end」— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc\n\n## 三、个人看法\n「Node 兼容太晚」这个说法，争论都转到「那 Deno 现在到底还剩下什么核心优势」。\n「This fabricated inline quote outside sources section must be caught too.」— Fake · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64",
+      "expect": { "missingHeadings": [], "formatErrors": 0, "mismatches": 1, "unverifiedQuotes": 1, "unverifiedLinks": 0 }
+    },
+    {
+      "id": "V228F-NARROW-DOUBLEQUOTE-WITH-HTTP-in-section",
+      "source": "verify228f",
+      "answer": "## 一、来源原话\n- [Zed Industries](https://www.youtube.com/watch?v=D4w2RdU7kxc)：“we actually had an agent just kind of one shot a decently good web GPU back end”\n## 二、已核实事实\n略\n## 三、个人看法\n略",
+      "expect": { "missingHeadings": [], "formatErrors": 1, "mismatches": 0, "unverifiedQuotes": 0, "unverifiedLinks": 0 }
+    }
+  ]
+}
