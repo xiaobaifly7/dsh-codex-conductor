@@ -7,6 +7,7 @@ import ntpath
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -25,6 +26,7 @@ CANCEL_RECORD = "agy.windows-cancel"
 # itself, so cancel() needs no Windows call: a WSL interop failure at launch (UtilAcceptVsock) otherwise left the
 # runner retrying that call for two hours in cleanup_wait (2026-12-02, jobs 27d0ea and f2db1b).
 GO_RECORD = "agy.windows-go"
+FINISH_STOP_RECORD = "agy.finish-stop"
 EXPLICIT_TOOL_DENIAL = re.compile(
     r"\b(?:soft[-_ ]den(?:y|ied|ial)|(?:tool call|command) (?:was )?denied|permissions\.allow"
     r"|not pre-?approved|without pre-?approval"
@@ -472,6 +474,12 @@ def mark_cancelled(run_dir):
             _record(run_dir / CANCEL_RECORD, job_id)
 
 
+def mark_finish_stop(run_dir, pid):
+    """Record that this agy_runner process's child is being stopped after a confirmed finish."""
+    with suppress(OSError, UnicodeError):
+        _record(Path(run_dir) / FINISH_STOP_RECORD, str(pid))
+
+
 def cancel(run_dir):
     """Gate Windows startup and verify job termination. Keep normal runner tree cleanup.
 
@@ -553,6 +561,7 @@ def _launch(run_dir, job_id, cwd, command, flags):
     else:
         child = subprocess.Popen(
             [command, *flags], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=(os.name != "nt"),
         )
         finished = threading.Event()
 
@@ -564,6 +573,17 @@ def _launch(run_dir, job_id, cwd, command, flags):
                 pass
 
         threading.Thread(target=send_prompt, daemon=True).start()
+    finish_stop = threading.Event()
+    if os.name != "nt" and hasattr(signal, "SIGUSR1"):
+        def _on_finish_stop(signum, frame):
+            finish_stop.set()
+            if not job_id:
+                with suppress(OSError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                with suppress(OSError):
+                    child.kill()
+
+        signal.signal(signal.SIGUSR1, _on_finish_stop)
     denied = []
     tool_denied = []
     diagnostics_tail = [""]
@@ -621,12 +641,14 @@ def _launch(run_dir, job_id, cwd, command, flags):
         problem = _error_payload((result or {}).get("error") or payload.get("error"))
         denial = tool_denied or (
             denied if not (HTTP_FORBIDDEN.search(_message(problem)) or (result is None and provider_denial)) else [])
+        stopped_for_finish = (finish_stop.is_set()
+                              or _read_record(run_dir / FINISH_STOP_RECORD) == str(os.getpid()))
         if denial:
             _emit({"event": "permission_denied", "error": denial[0],
                    "conversation_id": conversation_id})
         if result is not None and (not code or payload.get("status") != "SUCCESS"):
             _emit(result)
-        elif code:
+        elif code and (not stopped_for_finish or invalid_flag or provider_denial):
             problem = provider_denial[0] if provider_denial else diagnostics_tail[0]
             if invalid_flag:
                 problem = f"agy rejected a CLI argument: {invalid_flag[0]}"
@@ -635,6 +657,9 @@ def _launch(run_dir, job_id, cwd, command, flags):
         return code
     finally:
         finished.set()
+        with suppress(OSError):
+            if _read_record(run_dir / FINISH_STOP_RECORD) == str(os.getpid()):
+                (run_dir / FINISH_STOP_RECORD).unlink(missing_ok=True)
 
 
 def _error_payload(problem):
