@@ -42,7 +42,7 @@ const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, wo
   await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, xFlowRefusal, missingResearchHeadings, engineOutputPath,
-  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, sourceQuotes, parseFormattedQuotes, answerLinks, readQuoteSources, isWalkedByDirs,
+  readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, sourceQuotes, parseFormattedQuotes, answerLinks, readQuoteSources, dedupeQuoteDirs, isWalkedByDirs,
   unverifiedQuotes, unverifiedLinks, unverifiedQuoteLinks, researchSummaryTask, summaryReports, singleScopeDir, createdSince, acceptedReports,
   RESEARCH_TASK_RULES, QUOTE_FORMAT_TEMPLATE } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
@@ -5766,8 +5766,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       warnCheck(`原话与链接配对核对异常，已跳过：${error?.message ?? error}`);
     }
     const needsSources = Boolean(sourceQuotes(text).length || hasFormattedQuotes || answerLinks(text).length);
-    const dirs = [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file)),
-      ...jobs.filter(job => !job.written).flatMap(job => job.dirs ?? [])];
+    const dirs = dedupeQuoteDirs([...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file)),
+      ...jobs.filter(job => !job.written).flatMap(job => job.dirs ?? [])]);
     const since = entry.since ?? 0;
     const acceptedReportFiles = [];
     const extraFiles = [];

@@ -10158,7 +10158,7 @@ test('a session with a pending research report must end with the three headings 
     const answer = (text, turn = 5) => ({ type: 'assistant/message', time: 3, data: { turn, message: { content: [{ type: 'text', text }] } } });
     // e2e5 seq 235 的结构：三个词只在一句话里提到；状态写成“取数失败”“被限流挡了”。
     const e2e5 = '**一句话结论**：重心在 r/Monero。\n\n**几个必须说清的缺口**\nYouTube 被限流挡了，X 取数失败。\n\n文件里分四节：总览、来源原话、已核实事实、个人看法。';
-    const good = '- **来源原话**\n> “…”（原链接）\n- **已核实事实**\nx：unreachable；youtube：partial；hackernews：ok。\n- **个人看法**\n本节是推断。';
+    const good = '**来源原话**\n> “…”（原链接）\n**已核实事实**\nx：unreachable；youtube：partial；hackernews：ok。\n**个人看法**\n本节是推断。';
     const session = async (tasks, stateDir) => {
       const steered = [];
       const log = [human()];
@@ -10902,6 +10902,80 @@ test('research final check excludes replaced report original from job.written, k
       assert.ok(skipLogs.some(l => l.toLowerCase().includes('big-report.md')), `R5-IDX-5 >4MB original report must be treated as distinct (not byte-compared & replaced by copy): ${JSON.stringify(skipLogs)}`);
       assert.ok(skipLogs.some(l => l.toLowerCase().includes('big-report-copy.md')), `R5-IDX-5 >4MB copy also skipped by 4MB cap: ${JSON.stringify(skipLogs)}`);
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('research final check shares dedupeQuoteDirs with readQuoteSources when dirs includes parent and deep/hidden subdirs (0.9.228 review6)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-r6-idx-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const parentData = path.join(dir, 'data');
+    const deepSub = path.join(parentData, 'a', 'b', 'c', 'd');
+    const depth5Dir = path.join(deepSub, 'e');
+    const hiddenSub = path.join(parentData, '.work');
+    mkdirSync(depth5Dir, { recursive: true });
+    mkdirSync(hiddenSub, { recursive: true });
+    const deepFile = path.join(depth5Dir, 'deep-summary.md');
+    const hiddenFile = path.join(hiddenSub, 'hidden-summary.md');
+    const sumTask = '汇总成一份中文综述报告，写进 data/a/b/c/d/e/deep-summary.md';
+    const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核对完成' }], notes: 'ok' };
+    const source = {
+      job_id: 'J2', status: 'completed', finished_at: Date.now(), cwd: dir,
+      files_changed: [
+        { path: 'data/a/b/c/d/e/deep-summary.md', change: 'added' },
+        { path: 'data/.work/hidden-summary.md', change: 'added' },
+      ],
+      files_changed_total: 2,
+      context: { owner: 'S1', task: sumTask, acceptance: ['写完'], write: true },
+      structured: {
+        summary: 'done',
+        criteria: [{ criterion: '写完', status: 'met', evidence: 'ok' }],
+        files_changed: ['data/a/b/c/d/e/deep-summary.md', 'data/.work/hidden-summary.md'],
+        deviations: [], unresolved: [], blockers: [],
+      },
+    };
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研测试' }] } }];
+    const h = researchHarness({
+      config: {
+        workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+        reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: Date.now() } },
+      },
+    });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    // Job 1 (social): scope 同时包含宽父目录 parentData 和深层/隐藏子目录 deepSub、hiddenSub（模拟真实 e2e10 dirs 结构）
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [parentData, deepSub, hiddenSub] }, { agent });
+    // Job 2 (summary): 写出 deepFile 与 hiddenFile
+    await h.tools.codex_run.execute({ ...RUN, task: sumTask, write: true, cwd: dir, scope: [deepFile, hiddenFile], required_writes: [deepFile] }, { agent });
+    writeFileSync(path.join(parentData, 'shallow.txt'), 'placeholder');
+    writeFileSync(deepFile, '## 来源原话\n> Deep child dir quote that must not vanish when parent dir is also in dirs.\n— A · 2026-12-01 · https://x.com/alice/status/2127000000000000888\n');
+    writeFileSync(hiddenFile, '## 来源原话\n> Hidden child dir quote that must not vanish when parent dir is also in dirs.\n— B · 2026-12-01 · https://x.com/bob/status/2127000000000000999\n');
+    h.finals.J2 = source;
+    await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+    log.push({
+      type: 'assistant/message', time: 3, data: {
+        turn: 5, message: {
+          content: [{
+            type: 'text', text: [
+              '报告路径：`deep-summary.md`',
+              '## 来源原话',
+              '> Deep child dir quote that must not vanish when parent dir is also in dirs.',
+              '— A · 2026-12-01 · https://x.com/alice/status/2127000000000000888',
+              '',
+              '> Hidden child dir quote that must not vanish when parent dir is also in dirs.',
+              '— B · 2026-12-01 · https://x.com/bob/status/2127000000000000999',
+              '## 已核实事实', '略',
+              '## 个人看法', '略',
+            ].join('\n'),
+          }],
+        },
+      },
+    });
+    h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    assert.equal(steered.length, 0, `R6-INDEX-1b valid answer referencing deep/hidden child dirs must not bounce: ${JSON.stringify(steered)}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

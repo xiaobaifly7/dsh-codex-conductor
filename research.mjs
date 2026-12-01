@@ -140,57 +140,81 @@ export function blockedFetchRefusal(name, args, direct = false) {
       : '再按技能派单：Reddit 派 Reddit 单，交执行端用已登录的 Chrome 抓；X 和 YouTube 派 last30days 引擎单。');
 }
 
-// 统一小标题识别（missingResearchHeadings、sourceQuotes、parseFormattedQuotes 三处共用，保证口径完全一致）：
-// 1) > 开头的行（含列表前缀块引用如 1. > / - >）一律不算标题；
-// 2) 依次剥掉装饰：行首 1~6 个 # 和空白（以及对应行尾 #）、列表或编号前缀（- / * / + / • / 1. / 1、 / 1． / 1） / (1) / （1） / 一、 / （一））、
-//    成对的 ** / __ / 【】 / []、行尾全半角冒号、行尾括号注释（（…）或 (…)）；
-// 3) 剥完后必须与标题词表某一项完全相等（英文不区分大小写），返回 'quotes' | 'facts' | 'opinion' | undefined。
-const RESEARCH_HEADING_LABELS = [
-  ['quotes', '来源原话'],
-  ['facts', '已核实事实'],
-  ['opinion', '个人看法'],
-];
-const RESEARCH_HEADING_VOCAB = new Map([
-  ['来源原话', 'quotes'],
-  ['source quotes', 'quotes'],
-  ['quotes from sources', 'quotes'],
-  ['已核实事实', 'facts'],
-  ['verified facts', 'facts'],
-  ['个人看法', 'opinion'],
-  ['personal view', 'opinion'],
-  ['personal views', 'opinion'],
-  ['personal opinion', 'opinion'],
-  ['personal opinions', 'opinion'],
-  ['my view', 'opinion'],
-  ['opinion', 'opinion'],
-]);
-export function matchResearchHeading(line) {
-  if (typeof line !== 'string') return;
-  if (/^[ \t]*>/.test(line) || BLOCKQUOTE_START.test(line)) return;
-  let s = line.trim();
-  if (!s) return;
-  if (/^#{1,6}(?!#)/.test(s)) {
-    s = s.replace(/^#{1,6}[ \t]*/, '').replace(/[ \t]+#+[ \t]*$/, '').trim();
-  }
-  for (let pass = 0; pass < 8; pass++) {
+// 统一标题结构识别（missingResearchHeadings、sourceQuotes、parseFormattedQuotes 及小节结束判定共用同一套规则）：
+// 1) > 开头行（含 1. > / - >）、无序列表项（- / * / + / • 开头）、Markdown 表格行（| 开头）一律不算标题；
+// 2) 只认带显式标题标记的行：ATX # 标题（level 1..6）、带中文/数字编号的短行（level 7/8，<=40 字且非句末标点/非引号/非 URL）、
+//    整行加粗 **…** / ***…*** / __…__（允许附括号注释或冒号，内含编号为 level 7/8，否则 level 9）及单独成行的 【…】 / […]（排除 Markdown 链接，level 9）；
+// 3) 去掉标题标记和编号后，文字须以 RESEARCH_TASK_RULES.finalHeadings 中的关键词开头，
+//    后面要么结束，要么紧跟分隔符或连接词（：:、—-–（(【/·|&、与/和/及/跟/兼/and，中文关键词亦允许空格）再接副标题。
+const RESEARCH_HEADING_KINDS = ['quotes', 'facts', 'opinion'];
+const RESEARCH_HEADING_MATCHERS = RESEARCH_TASK_RULES.finalHeadings.map((names, idx) => {
+  const parts = names.map(name => (/^[A-Za-z]/.test(name)
+    ? `(?:${name})(?![A-Za-z])(?=$|[ \\t]*(?:[:：—–\\-（(【/·|&]|与|和|及|跟|兼)|[ \\t]+and(?![A-Za-z]))`
+    : `(?:${name})(?=$|[ \\t]*(?:[:：—–\\-（(【/·|&]|与|和|及|跟|兼)|[ \\t]+)`));
+  return { kind: RESEARCH_HEADING_KINDS[idx], label: names[0], re: new RegExp(`^(?:${parts.join('|')})`, 'iu') };
+});
+const NUMBERING_ZH = /^(?:[一二三四五六七八九十]+[.、．)）][ \t]*|[（(][一二三四五六七八九十]+[)）][ \t]*)/;
+const NUMBERING_NUM = /^(?:\d+[.、．)）][ \t]*|[（(]\d+[)）][ \t]*)/;
+const NUMBERING_ANY = /^(?:(?:\d+|[一二三四五六七八九十]+)[.、．)）][ \t]*|[（(](?:\d+|[一二三四五六七八九十]+)[)）][ \t]*)/;
+const STANDALONE_BOLD = /^(?:\*\*\*([^*\n]+?)\*\*\*|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__)([ \t]*(?:（[^）\n]*(?:（[^）\n]*）[^）\n]*)*）|\([^)\n]*(?:\([^)\n]*\)[^)\n]*)*\))?[ \t]*[:：]?)[ \t]*$/;
+const STANDALONE_BRACKET = /^(?:【([^】\n]+?)】|\[([^\]\n]+?)\])([ \t]*(?:（[^）\n]*(?:（[^）\n]*）[^）\n]*)*）|\([^)\n]*(?:\([^)\n]*\)[^)\n]*)*\))?[ \t]*[:：]?)[ \t]*$/;
+
+function matchHeadingKeyword(plainText) {
+  let s = String(plainText ?? '').trim();
+  for (let pass = 0; pass < 4; pass++) {
     const prev = s;
-    s = s.replace(/^(?:[-*+•][ \t]+|(?:\d+|[一二三四五六七八九十]+)[.、．)）][ \t]*|[（(](?:\d+|[一二三四五六七八九十]+)[)）][ \t]*)/, '').trim();
-    if (s.startsWith('**') && s.endsWith('**') && s.length > 4 && !s.slice(2, -2).includes('**')) {
-      s = s.slice(2, -2).trim();
-    } else if (s.startsWith('__') && s.endsWith('__') && s.length > 4 && !s.slice(2, -2).includes('__')) {
-      s = s.slice(2, -2).trim();
-    } else if (s.startsWith('【') && s.endsWith('】') && s.length > 2 && !s.slice(1, -1).includes('】')) {
-      s = s.slice(1, -1).trim();
-    } else if (s.startsWith('[') && s.endsWith(']') && s.length > 2 && !s.slice(1, -1).includes(']')) {
-      s = s.slice(1, -1).trim();
-    }
-    s = s.replace(/[ \t]*[:：][ \t]*$/, '').trim();
-    if (!(s.startsWith('[') && /\]\([^)\n]+\)$/.test(s))) {
-      s = s.replace(/^(.+?)[ \t]*(?:（[^（）\n]+）|\([^()\n]+\))[ \t]*$/, '$1').trim();
-    }
+    s = s.replace(NUMBERING_ANY, '').trim();
+    if (s.startsWith('【') && s.endsWith('】') && s.length > 2 && !s.slice(1, -1).includes('】')) s = s.slice(1, -1).trim();
+    else if (s.startsWith('[') && s.endsWith(']') && s.length > 2 && !s.slice(1, -1).includes(']')) s = s.slice(1, -1).trim();
     if (s === prev) break;
   }
-  return RESEARCH_HEADING_VOCAB.get(s.toLowerCase());
+  for (const { kind, re } of RESEARCH_HEADING_MATCHERS) {
+    if (re.test(s)) return kind;
+  }
+  return undefined;
+}
+
+function parseHeadingLine(line) {
+  if (typeof line !== 'string') return null;
+  if (/^[ \t]*>/.test(line) || BLOCKQUOTE_START.test(line)) return null;
+  if (/^[ \t]*(?:[-+•][ \t]|\*[ \t]|\|)/.test(line)) return null;
+  const s = line.trim();
+  if (!s) return null;
+  const atx = s.match(/^(#{1,6})(?!#)[ \t]*(.+?)[ \t]*$/);
+  if (atx) {
+    const body = stripEmphasis(atx[2].replace(/[ \t]+#+[ \t]*$/, '')).trim();
+    if (!body) return null;
+    return { level: atx[1].length, kind: matchHeadingKeyword(body) };
+  }
+  const bm = s.match(STANDALONE_BOLD);
+  if (bm) {
+    const inner = (bm[1] ?? bm[2] ?? bm[3] ?? '').trim();
+    const tail = (bm[4] ?? '').trim();
+    if (!inner || /[「」>|]/.test(inner) || /https?:\/\//i.test(inner)) return null;
+    const level = NUMBERING_ZH.test(inner) ? 7 : (NUMBERING_NUM.test(inner) && [...inner].length <= 40 ? 8 : 9);
+    return { level, kind: matchHeadingKeyword(`${inner}${tail}`) };
+  }
+  if (!(s.startsWith('[') && /\]\([^)\n]+\)$/.test(s))) {
+    const br = s.match(STANDALONE_BRACKET);
+    if (br) {
+      const inner = (br[1] ?? br[2] ?? '').trim();
+      const tail = (br[3] ?? '').trim();
+      if (!inner || /[「」>|]/.test(inner) || /https?:\/\//i.test(inner)) return null;
+      return { level: 9, kind: matchHeadingKeyword(`${inner}${tail}`) };
+    }
+  }
+  if (NUMBERING_ANY.test(s)) {
+    if (/[「」>|]/.test(s) || /https?:\/\//i.test(s)) return null;
+    const isZh = NUMBERING_ZH.test(s);
+    const body = stripEmphasis(s.replace(NUMBERING_ANY, '')).trim();
+    if (!body || [...body].length > 40 || /[。！？!?；;]$/.test(body)) return null;
+    return { level: isZh ? 7 : 8, kind: matchHeadingKeyword(body) };
+  }
+  return null;
+}
+
+export function matchResearchHeading(line) {
+  return parseHeadingLine(line)?.kind;
 }
 
 // 最终答复缺的小标题：复用统一的 matchResearchHeading，跳过代码块。
@@ -203,7 +227,7 @@ export function missingResearchHeadings(text) {
     const kind = matchResearchHeading(line);
     if (kind) found.add(kind);
   }
-  return RESEARCH_HEADING_LABELS.filter(([kind]) => !found.has(kind)).map(([, label]) => label);
+  return RESEARCH_HEADING_MATCHERS.filter(({ kind }) => !found.has(kind)).map(({ label }) => label);
 }
 
 // 引擎单 --output 指向的 engine.json；相对路径按任务 cwd，/、\、~ 开头的原样返回（之后按非本机盘符跳过）。
@@ -303,28 +327,28 @@ const stripEmphasis = (s) => String(s ?? '')
   .replace(/\*{2,3}|_{2,3}/g, '')
   .replace(/(?<![\w*])[*_](?=\S)|(?<=\S)[*_](?![\w*])/g, '');
 
-// 「来源原话」小节范围：从每个 quotes 标题行开始，到它后面第一个 facts 或 opinion 标题行为止（没有则到全文结尾）；
-// 答复里出现多个 quotes 标题时（如目录 + 正文），每一段都会检查，不需要目录启发式判断。
+// 「来源原话」小节范围：使用与 matchResearchHeading 同一套 parseHeadingLine 判定：
+// 从每个 quotes 标题行开始，遇到任意同级或更高级标题行（或任一 facts/opinion 标题行）即结束（没有则到全文结尾）；
+// 小节内的低级子标题（如 # 下的 ##、## 下的 **平台**、一、下的 **导语**）不会提前结束小节。
 function findQuoteSections(lines) {
   const sections = [];
   let inFence = false;
-  let start = -1;
+  let cur = null;
   for (let i = 0; i < lines.length; i++) {
     const ln = lines[i];
     if (/^[ \t]*(?:```|~~~)/.test(ln)) { inFence = !inFence; continue; }
     if (inFence) continue;
-    const kind = matchResearchHeading(ln);
-    if (kind === 'quotes') {
-      if (start >= 0) sections.push({ start, end: i });
-      start = i + 1;
-    } else if (kind === 'facts' || kind === 'opinion') {
-      if (start >= 0) {
-        sections.push({ start, end: i });
-        start = -1;
-      }
+    const h = parseHeadingLine(ln);
+    if (!h) continue;
+    if (h.kind === 'quotes') {
+      if (cur) sections.push({ start: cur.start, end: i });
+      cur = { start: i + 1, level: h.level };
+    } else if (cur && (h.kind === 'facts' || h.kind === 'opinion' || h.level <= cur.level)) {
+      sections.push({ start: cur.start, end: i });
+      cur = null;
     }
   }
-  if (start >= 0) sections.push({ start, end: lines.length });
+  if (cur) sections.push({ start: cur.start, end: lines.length });
   return sections;
 }
 
@@ -416,9 +440,9 @@ export function sourceQuotes(text) {
         const plain = stripEmphasis(line);
         if (/^[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])/i.test(plain) ||
             /^(?:[（(]\s*)?(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i.test(plain.trim())) continue;
-        const sm = parseSingleLineQuote(line);
-        if (sm) {
-          quotes.push(sm.rawQuote);
+        const smList = parseSingleLineQuotes(line);
+        if (smList.length) {
+          for (const sm of smList) quotes.push(sm.rawQuote);
         } else {
           const spans = extractCornerQuotes(line);
           if (spans.length) appendAll(quotes, spans);
@@ -672,23 +696,76 @@ function hasTranslationInside(linesArr) {
   return false;
 }
 
-// 解析单行写法：[可选列表或编号前缀]「原文逐字（内部可嵌套「」/『』）」[空格][出处分隔符…]
-// 以最后一个「」+ 出处分隔符」为准（解决原话内出现不成对的 」 紧跟 — 时被提前截断的问题），
-// 同时避免跨过同一行里前面已完整出现的单行原话（带完整 URL），让同行多条单行原话仍被判格式不符。
+// 解析单行写法（返回数组）：[可选列表或编号前缀]「原文逐字（内部可嵌套「」/『』或不成对「/」）」[空格][出处分隔符…]
+// - 单条原话以最后一个「」+ 出处分隔符」为准；
+// - 同一行并列多条独立「…」原话时全部拆出并标记 multiSameLine，先报 format_error（一行只能写一条单行原话），
+//   即使首条不足 12 非空字符也不提前跳过，且后续各条照常进入逐字与出处配对核对。
 const INLINE_ATTR_SEP = /^[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])/i;
-const PRIOR_INLINE_QUOTE = /」[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])[^\n]*https?:\/\//i;
-function parseSingleLineQuote(line) {
-  const rest = line.replace(INLINE_LIST_PREFIX, '').replace(/^[ \t]+/, '');
-  if (!rest.startsWith('「')) return null;
-  for (let i = rest.length - 1; i > 0; i--) {
-    if (rest[i] !== '」') continue;
-    const after = rest.slice(i + 1);
+function parseSingleLineLastClose(segment) {
+  for (let i = segment.length - 1; i > 0; i--) {
+    if (segment[i] !== '」') continue;
+    const after = segment.slice(i + 1);
     if (!INLINE_ATTR_SEP.test(stripEmphasis(after))) continue;
-    const candidateQuote = rest.slice(1, i);
-    if (PRIOR_INLINE_QUOTE.test(stripEmphasis(candidateQuote))) continue;
-    return { rawQuote: candidateQuote, attrPart: after.trim() };
+    return { rawQuote: segment.slice(1, i), attrPart: after.trim(), hasAttr: true };
   }
   return null;
+}
+function parseSingleLineQuotes(line) {
+  const minChars = RESEARCH_TASK_RULES.quoteMinChars;
+  const rest = line.replace(INLINE_LIST_PREFIX, '').replace(/^[ \t]+/, '');
+  if (!rest.startsWith('「')) return [];
+  const topSpans = [];
+  let depth = 0;
+  let open = -1;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '「') {
+      if (depth === 0) open = i;
+      depth++;
+    } else if (rest[i] === '」' && depth > 0) {
+      depth--;
+      if (depth === 0 && open >= 0) {
+        topSpans.push({ open, close: i, rawQuote: rest.slice(open + 1, i) });
+        open = -1;
+      }
+    }
+  }
+  if (topSpans.length >= 2) {
+    const hasLongQuote = topSpans.some(sp =>
+      nonSpaceChars(normalizeQuote(sp.rawQuote)) >= minChars || hasTranslationInside([sp.rawQuote]));
+    const extraSpans = topSpans.slice(1).filter((sp, idx) => {
+      const nextOpen = idx + 2 < topSpans.length ? topSpans[idx + 2].open : rest.length;
+      const tail = rest.slice(sp.close + 1, nextOpen);
+      return nonSpaceChars(normalizeQuote(sp.rawQuote)) >= minChars ||
+        hasTranslationInside([sp.rawQuote]) ||
+        INLINE_ATTR_SEP.test(stripEmphasis(tail));
+    });
+    if (hasLongQuote && extraSpans.length > 0) {
+      const results = [];
+      for (let k = 0; k < topSpans.length; k++) {
+        const sp = topSpans[k];
+        const nextOpen = k + 1 < topSpans.length ? topSpans[k + 1].open : rest.length;
+        if (k === topSpans.length - 1) {
+          const single = parseSingleLineLastClose(rest.slice(sp.open));
+          if (single) {
+            results.push({ ...single, multiSameLine: true, isFirstOnMultiLine: k === 0 });
+            continue;
+          }
+        }
+        const after = rest.slice(sp.close + 1, nextOpen).trim();
+        const hasAttr = INLINE_ATTR_SEP.test(stripEmphasis(after));
+        results.push({
+          rawQuote: sp.rawQuote,
+          attrPart: hasAttr ? after : '',
+          hasAttr,
+          multiSameLine: true,
+          isFirstOnMultiLine: k === 0,
+        });
+      }
+      return results;
+    }
+  }
+  const single = parseSingleLineLastClose(rest);
+  return single ? [{ ...single, multiSameLine: false, isFirstOnMultiLine: false }] : [];
 }
 
 function extractAttrLinks(text) {
@@ -789,34 +866,41 @@ export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
       if (isAttrLine(line)) continue;
       if (!line.includes('「')) continue;
       // 单行写法：「原文逐字」— 作者 · 日期 · https://完整链接（支持各类列表/编号前缀及原话内部嵌套「」/『』）
-      const sm = parseSingleLineQuote(line);
-      if (sm) {
-        const { rawQuote, attrPart } = sm;
-        const hasTrans = hasTranslationInside([rawQuote]);
-        const cleaned = cleanFormattedSegments(rawQuote);
-        if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && !hasTrans) continue;
-        const { urls, links } = extractAttrLinks(attrPart);
-        const extraInline = extractCornerQuotes(attrPart)
-          .some(q => nonSpaceChars(normalizeQuote(q)) >= minChars);
-        const errors = [];
-        if (hasTrans) errors.push('译文不能写进「」里，请放在出处行之后单独一行写（译：……）');
-        if (!links.length) errors.push('出处行缺少完整的 http(s) 链接');
-        if (extraInline) errors.push('一行只能写一条单行原话，请分行书写');
-        const segments = cleaned.segments.length ? cleaned.segments : (cleaned.fullClean ? [cleaned.fullClean] : []);
-        if (sectionOnly || (!errors.length && links.length)) {
-          items.push({
-            index: items.length + 1,
-            kind: 'inline',
-            text: cleaned.preview,
-            segments,
-            url: urls[0],
-            urls,
-            link: links[0],
-            links,
-            formatError: errors.length ? errors.join('；') : null,
-            startLine: i,
-            endLine: i,
-          });
+      const smList = parseSingleLineQuotes(line);
+      if (smList.length) {
+        for (const sm of smList) {
+          const { rawQuote, attrPart, hasAttr, multiSameLine, isFirstOnMultiLine } = sm;
+          const hasTrans = hasTranslationInside([rawQuote]);
+          const cleaned = cleanFormattedSegments(rawQuote);
+          const isLong = cleaned.segments.length > 0 || nonSpaceChars(cleaned.fullClean) >= minChars;
+          const { urls, links } = hasAttr ? extractAttrLinks(attrPart) : { urls: [], links: [] };
+          const extraInline = !multiSameLine && extractCornerQuotes(attrPart)
+            .some(q => nonSpaceChars(normalizeQuote(q)) >= minChars);
+          const errors = [];
+          if (hasTrans) errors.push('译文不能写进「」里，请放在出处行之后单独一行写（译：……）');
+          if (!hasAttr) {
+            errors.push('单行原话须按「原文逐字」— 作者 · 日期 · https://完整链接 格式书写，并在同行附完整 http(s) 链接');
+          } else if (!links.length) {
+            errors.push('出处行缺少完整的 http(s) 链接');
+          }
+          if (extraInline || isFirstOnMultiLine) errors.push('一行只能写一条单行原话，请分行书写');
+          if (!isLong && !hasTrans && !isFirstOnMultiLine && !extraInline) continue;
+          const segments = cleaned.segments.length ? cleaned.segments : (cleaned.fullClean ? [cleaned.fullClean] : []);
+          if (sectionOnly || (!errors.length && links.length && !multiSameLine)) {
+            items.push({
+              index: items.length + 1,
+              kind: 'inline',
+              text: cleaned.preview,
+              segments,
+              url: urls[0],
+              urls,
+              link: links[0],
+              links,
+              formatError: errors.length ? errors.join('；') : null,
+              startLine: i,
+              endLine: i,
+            });
+          }
         }
         continue;
       }
@@ -907,20 +991,39 @@ function quoteFileEntry(file, { mtimeMs, size }) {
 }
 
 const normWinPath = (p) => path.win32.normalize(String(p ?? '')).toLowerCase();
+const trimQuoteDir = (d) => {
+  const norm = path.win32.normalize(d);
+  return /^[A-Za-z]:\\$/.test(norm) ? norm : norm.replace(/[\\/]+$/, '');
+};
+const dirPrefixOf = (normDir) => (normDir.endsWith('\\') ? normDir.toLowerCase() : `${normDir.toLowerCase()}\\`);
+
+// 统一目录归并（readQuoteSources、isWalkedByDirs 与 index.mjs 共用同一口径）：
+// 只对本机盘符路径做规范化与完全相同路径去重，不用父目录前缀吞并深层或隐藏子目录，
+// 避免 dirs 同时含父目录与深层/隐藏子目录时静默漏读，同时保留盘符根目录（如 D:\）。
+export function dedupeQuoteDirs(dirs) {
+  const map = new Map();
+  for (const raw of dirs ?? []) {
+    if (!localPath(raw)) continue;
+    const norm = trimQuoteDir(raw);
+    const key = dirPrefixOf(norm);
+    if (!map.has(key)) map.set(key, norm);
+  }
+  return [...map.values()];
+}
 
 // 判断文件是否确定会被 readQuoteSources(dirs) 的目录遍历读到：
-// 须匹配 quoteFiles、位于某非符号链接根目录下、中间目录层数 <= quoteDepth、且路径中不含隐藏目录（. 开头）、node_modules 或符号链接。
+// 共用 dedupeQuoteDirs(dirs)；须匹配 quoteFiles、位于某非符号链接根目录下、中间目录层数 <= quoteDepth、
+// 且路径中不含隐藏目录（. 开头）、node_modules 或符号链接。
 export function isWalkedByDirs(file, dirs) {
   if (!localPath(file) || !RESEARCH_TASK_RULES.quoteFiles.test(file)) return false;
   const normFile = path.win32.normalize(file);
   const fileLower = normFile.toLowerCase();
   const { quoteDepth } = RESEARCH_TASK_RULES;
-  for (const rawDir of dirs ?? []) {
-    if (!localPath(rawDir)) continue;
-    const normDir = path.win32.normalize(rawDir).replace(/[\\/]+$/, '');
-    const prefix = `${normDir.toLowerCase()}\\`;
+  const roots = dedupeQuoteDirs(dirs);
+  for (const normDir of roots) {
+    const prefix = dirPrefixOf(normDir);
     if (!fileLower.startsWith(prefix)) continue;
-    const relParts = normFile.slice(normDir.length + 1).split('\\').filter(Boolean);
+    const relParts = normFile.slice(prefix.length).split('\\').filter(Boolean);
     if (!relParts.length) continue;
     const interDirs = relParts.slice(0, -1);
     if (interDirs.length > quoteDepth) continue;
@@ -931,7 +1034,8 @@ export function isWalkedByDirs(file, dirs) {
       let linked = false;
       for (let i = 0; i < relParts.length; i++) {
         cur = path.win32.join(cur, relParts[i]);
-        if (lstatSync(cur).isSymbolicLink()) { linked = true; break; }
+        const st = lstatSync(cur);
+        if (st.isSymbolicLink() || (i === relParts.length - 1 && !st.isFile())) { linked = true; break; }
       }
       if (linked) continue;
       return true;
@@ -946,18 +1050,16 @@ export function isWalkedByDirs(file, dirs) {
 // 只读；只认本机盘符路径，本身是 junction 或符号链接的目录、下层的链接、隐藏目录和 node_modules 都不进。
 export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
   const { quoteFiles, quoteDepth, quoteMaxFiles, quoteFileBytes, quoteMaxBytes } = RESEARCH_TASK_RULES;
-  const id = (d) => `${d.toLowerCase()}\\`;
-  const clean = (list) => [...new Map((list ?? []).filter(localPath).map(d => path.win32.normalize(d).replace(/[\\/]+$/, '')).map(d => [id(d), d])).values()];
-  const roots = clean(dirs);
-  const unique = roots.filter(d => !roots.some(o => o !== d && id(d).startsWith(id(o))));
+  const roots = dedupeQuoteDirs(dirs);
   // 只有确认目录遍历一定能读到的文件才从显式 files 里排除；深度 > quoteDepth、隐藏目录、node_modules 或符号链接下的显式文件照常读取。
-  const singles = clean(extra).filter(f => quoteFiles.test(f) && !isWalkedByDirs(f, unique));
+  const singles = dedupeQuoteDirs(extra).filter(f => quoteFiles.test(f) && !isWalkedByDirs(f, roots));
   if (!roots.length && !singles.length) return { reason: '没有本机盘符上的产物目录' };
   const keys = [];
   const texts = [];
   const fileEntries = [];
   const skipped = [];
   const seenFiles = new Set();
+  const walkedDepth = new Map();
   let files = 0;
   let bytes = 0;
   const read = (file) => {
@@ -980,6 +1082,10 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
     }
   };
   const walk = (dir, depth) => {
+    const dirKey = dirPrefixOf(trimQuoteDir(dir));
+    const prevDepth = walkedDepth.get(dirKey);
+    if (prevDepth !== undefined && prevDepth <= depth) return;
+    walkedDepth.set(dirKey, depth);
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); }
     catch (error) {
@@ -989,13 +1095,13 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
     for (const entry of entries) {
       const file = path.win32.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (depth < quoteDepth && !entry.name.startsWith('.') && entry.name !== 'node_modules') walk(file, depth + 1);
+        if (depth < quoteDepth && !entry.name.startsWith('.') && entry.name.toLowerCase() !== 'node_modules') walk(file, depth + 1);
       } else if (entry.isFile() && quoteFiles.test(entry.name)) read(file);
     }
   };
   try {
     for (const file of singles) read(file);
-    for (const dir of unique) {
+    for (const dir of roots) {
       try { if (lstatSync(dir).isSymbolicLink()) { skipped.push({ file: dir, why: '目录是 junction 或符号链接，不跟进' }); continue; } }
       catch (error) {
         if (error?.code !== 'ENOENT') skipped.push({ file: dir, why: `目录读取失败（${error?.code ?? error?.message ?? 'unknown'}）` });
@@ -2001,13 +2107,11 @@ function getReportQuotes(entry) {
     const joined = q.segments.join(' ');
     if (!hasMinNonSpaceChars(normalizeQuote(joined))) continue;
     const links = q.links?.length ? q.links : [q.link];
-    const typed = links.filter(l => l.kind !== 'url');
-    const primaryLinks = typed.length ? typed : links;
     out.push({
-      url: primaryLinks[0]?.raw ?? q.url,
+      url: links[0]?.raw ?? q.url,
       urls: q.urls?.length ? q.urls : [q.url],
-      link: primaryLinks[0] ?? q.link,
-      links: primaryLinks,
+      link: links[0] ?? q.link,
+      links,
       fullKey: compareKey(joined),
     });
   }
