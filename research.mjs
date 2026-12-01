@@ -140,10 +140,10 @@ export function blockedFetchRefusal(name, args, direct = false) {
       : '再按技能派单：Reddit 派 Reddit 单，交执行端用已登录的 Chrome 抓；X 和 YouTube 派 last30days 引擎单。');
 }
 
-// 最终答复缺的小标题：要求出现在行首（可带 #、列表符号、**、【、编号）。
+// 最终答复缺的小标题：要求出现在行首（可带 #、列表符号、**、【、编号）；英文标题词须整词匹配（避免 Opinionated 等词误命中）。
 export function missingResearchHeadings(text) {
   return RESEARCH_TASK_RULES.finalHeadings.filter(names =>
-    !new RegExp(`^[ \\t>]*(?:(?:#{1,6}|[-*+•]|\\*\\*|__|【|[一二三四五六七八九十\\d]+[、.．)）])[ \\t]*)*(?:${names.join('|')})`, 'imu').test(text ?? ''))
+    !new RegExp(`^[ \\t>]*(?:(?:#{1,6}|[-*+•]|\\*\\*|__|【|[一二三四五六七八九十\\d]+[、.．)）])[ \\t]*)*(?:${names.join('|')})(?![A-Za-z])`, 'imu').test(text ?? ''))
     .map(names => names[0]);
 }
 
@@ -222,8 +222,156 @@ const compareKey = (text) => normalizeQuote(text).replace(/[\s*_]/g, '');
 const unescapeJson = (s) => s.replace(/\\u([0-9a-fA-F]{4})|\\(["\\/bfnrt])/g, (m, hex, c) =>
   hex ? String.fromCharCode(parseInt(hex, 16)) : 'nrtbf'.includes(c) ? ' ' : c);
 
-const headingPattern = (names) =>
-  new RegExp(`^[ \\t>]*(?:(?:#{1,6}|[-*+•]|\\*\\*|__|【|[一二三四五六七八九十\\d]+[、.．)）])[ \\t]*)*(?:${names.join('|')})`, 'iu');
+// 统一 12 字符下限口径：去掉全部空白后的 Unicode 字符数（答复侧、报告侧与采集器记录共用）；
+// 字符串 UTF-16 长度 >= min*2 时必满足 >= min 个码点，直接短路，避免对长文本做 `[...s]` 字符数组分配。
+const nonSpaceChars = (s) => [...String(s ?? '').replace(/\s+/g, '')].length;
+function hasMinNonSpaceChars(s, min = RESEARCH_TASK_RULES.quoteMinChars) {
+  const stripped = String(s ?? '').replace(/\s+/g, '');
+  if (stripped.length < min) return false;
+  if (stripped.length >= min * 2) return true;
+  return [...stripped].length >= min;
+}
+
+// 块引用行首（支持普通 > 与列表前缀 1. > / - > / 1、> / (1) >）；续行只认普通 >，相邻编号项不合并。
+const BLOCKQUOTE_START = /^[ \t]*(?:(?:[-*+•][ \t]+|\d+[.)、．）][ \t]*|[（(]\d+[)）][ \t]*)>|>)/;
+const stripBlockquotePrefix = (line) =>
+  line.replace(/^[ \t]*(?:(?:[-*+•][ \t]+|\d+[.)、．）][ \t]*|[（(]\d+[)）][ \t]*)>|>)(?:[ \t]*>)*[ \t]?/, '');
+// 单行原话可选的列表或编号前缀：- 、* 、+ 、• 、1. 、1、（可无空格）、1．、1）、(1)、（1）。
+const INLINE_LIST_PREFIX = /^[ \t]*(?:[-*+•][ \t]+|\d+[.)、．）][ \t]*|[（(]\d+[)）][ \t]*)/;
+
+// 小标题识别（供「来源原话」小节定位与结束判定共用）：
+// - > 开头的行（含列表前缀块引用）和 - / * / + / • 开头目录列表行一律不算小标题；
+// - 只认三类结构：# 开头 ATX 标题（level 1..6）、整行只有加粗文字（**…** / __…__，冒号可有可无，level 7）、
+//   带编号或【】的已知小标题（一、/1. 后跟整词标题词且整行只有标题，level 7）；
+// - 标题词必须整词匹配（避免 > Opinionated... / My view... 误命中）。
+function matchKnownHeadingIndex(titleText, strictWholeLine) {
+  const cleaned = String(titleText ?? '')
+    .trim()
+    .replace(/^[（(]?[一二三四五六七八九十\d]+[、.．)）][ \t]*/, '')
+    .replace(/^【[ \t]*/, '')
+    .replace(/[ \t]*】$/, '')
+    .replace(/[ \t]*[:：][ \t]*$/, '')
+    .trim();
+  const headings = RESEARCH_TASK_RULES.finalHeadings;
+  for (let idx = 0; idx < headings.length; idx++) {
+    const alt = headings[idx].join('|');
+    const re = strictWholeLine
+      ? new RegExp(`^(?:${alt})(?![A-Za-z])(?:[ \\t]*[（(][^）)\\n]{1,40}[)）])?[ \\t]*[:：]?[ \\t]*$`, 'iu')
+      : new RegExp(`^(?:${alt})(?![A-Za-z])`, 'iu');
+    if (re.test(cleaned)) return idx;
+  }
+  return -1;
+}
+
+function parseSectionHeading(line) {
+  const s = String(line ?? '');
+  // > 开头（含 1. > / - >）和无序列表行（- / * / + / •）一律不算小标题。
+  if (BLOCKQUOTE_START.test(s) || /^[ \t]*(?:[-+•][ \t]|\*[ \t])/.test(s)) return null;
+  // 1) ATX # 标题：#{2,6} 或 #[ \t]+
+  const atx = s.match(/^[ \t]*(#{2,6}[ \t]*|#[ \t]+)(\S.*?)[ \t]*#*[ \t]*$/);
+  if (atx) {
+    const level = atx[1].trim().length;
+    return { kind: 'atx', level, known: matchKnownHeadingIndex(atx[2], false) };
+  }
+  // 2) 整行只有加粗文字（**…** 或 __…__，冒号可有可无，不含链接/引号/>）
+  const bold = s.match(/^[ \t]*(?:\*\*([^*\n]+?)\*\*|__([^_\n]+?)__)[ \t]*[:：]?[ \t]*$/);
+  if (bold) {
+    const inner = (bold[1] ?? bold[2] ?? '').trim();
+    if (inner && !/[「」>]/.test(inner) && !/https?:\/\//i.test(inner)) {
+      return { kind: 'bold', level: 7, known: matchKnownHeadingIndex(inner, true) };
+    }
+  }
+  // 3) 带编号的已知小标题（一、/1./1、/1．/1）/(1) 后跟标题词，且整行只有标题）
+  const num = s.match(/^[ \t]*(?:[一二三四五六七八九十]+|\d+)[、.．)）][ \t]*(.+?)[ \t]*$/);
+  if (num) {
+    const known = matchKnownHeadingIndex(num[1], true);
+    if (known >= 0) return { kind: 'numbered', level: 7, known };
+  }
+  // 4) 单独成行的【已知小标题】
+  const brk = s.match(/^[ \t]*【([^】\n]+)】(?:[ \t]*[（(][^）)\n]{1,40}[)）])?[ \t]*[:：]?[ \t]*$/);
+  if (brk) {
+    const known = matchKnownHeadingIndex(brk[1], true);
+    if (known >= 0) return { kind: 'bracket', level: 7, known };
+  }
+  return null;
+}
+
+function findQuoteSection(lines) {
+  const candidates = [];
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^[ \t]*(?:```|~~~)/.test(lines[i])) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const h = parseSectionHeading(lines[i]);
+    if (h?.known === 0) candidates.push({ start: i, heading: h });
+  }
+  if (!candidates.length) return null;
+  const resolved = candidates.map(({ start, heading }) => {
+    let end = lines.length;
+    let fence = false;
+    let hasQuotes = false;
+    for (let j = start + 1; j < lines.length; j++) {
+      const ln = lines[j];
+      if (/^[ \t]*(?:```|~~~)/.test(ln)) { fence = !fence; continue; }
+      if (fence) continue;
+      const hj = parseSectionHeading(ln);
+      if (hj && (hj.known === 1 || hj.known === 2 || hj.level <= heading.level)) {
+        end = j;
+        break;
+      }
+      if (BLOCKQUOTE_START.test(ln) || ln.includes('「')) hasQuotes = true;
+    }
+    return { start: start + 1, end, heading, hasQuotes };
+  });
+  return resolved.find(c => c.hasQuotes)
+    ?? resolved.find(c => c.heading.kind === 'atx')
+    ?? resolved[0];
+}
+
+// 平衡提取行内最外层「…」片段（支持原话内部嵌套「」与『』）。
+function extractCornerQuotes(line) {
+  const out = [];
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '「') {
+      if (depth === 0) start = i + 1;
+      depth++;
+    } else if (ch === '」' && depth > 0) {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        out.push(line.slice(start, i));
+        start = -1;
+      }
+    }
+  }
+  if (depth > 0 && start >= 0) {
+    for (const m of line.slice(start - 1).matchAll(/「([^」\n]+)」/g)) out.push(m[1]);
+  }
+  return out;
+}
+
+function stripOuterEmphasisAndQuotes(s) {
+  let out = String(s ?? '').trim();
+  for (let pass = 0; pass < 4; pass++) {
+    const prev = out;
+    out = out.replace(/^(?:\*\*|__)(.+)(?:\*\*|__)$/s, '$1').trim();
+    if ((out.startsWith('*') && out.endsWith('*') && out.length > 2 && !out.startsWith('**')) ||
+        (out.startsWith('_') && out.endsWith('_') && out.length > 2 && !out.startsWith('__'))) {
+      out = out.slice(1, -1).trim();
+    }
+    if ((out.startsWith('"') && out.endsWith('"') && out.length > 2) ||
+        (out.startsWith("'") && out.endsWith("'") && out.length > 2) ||
+        (out.startsWith('“') && out.endsWith('”') && out.length > 2) ||
+        (out.startsWith('「') && out.endsWith('」') && out.length > 2) ||
+        (out.startsWith('『') && out.endsWith('』') && out.length > 2)) {
+      out = out.slice(1, -1).trim();
+    }
+    if (out === prev) break;
+  }
+  return out;
+}
 
 // 截断标记：省略号连同包着它的方括号、圆括号一起算分隔（[...]、(...)、[…]，0.9.225 审查第 1 条）。
 const QUOTE_CUT = /[[(（]\s*(?:\.{3,}|…+|⋯+)\s*[\])）]|\.{3,}|…+|⋯+/;
@@ -247,28 +395,42 @@ function appendAll(dst, src) {
   for (let i = 0; i < src.length; i++) dst.push(src[i]);
 }
 
-// 最终答复“来源原话”一节里引用的原话：「」里的内容和 > 引用行（> 行里有「」“”时只取引号里的），
-// 截断处分开的各段分别查，不足 quoteMinChars 个字符的不查。
-// 跳过单独成行的出处行（—/——/--/来源：/Source: 开头）和单独成行的译文行（（译：……）），免得译文或说明里的「」触发误报。
+// 最终答复“来源原话”一节里引用的原话：「」里的内容和 > 引用行（含 1. > / - >，> 行里有「」“”时只取引号里的），
+// 截断处分开的各段分别查，去掉空白后不足 quoteMinChars 个字符的不查。
+// 跳过单独成行的出处行（—/——/--/来源：/Source: 开头）和规范兼容的译文行（带括号与不带括号均跳过），免得译文或说明里的「」触发误报。
 export function sourceQuotes(text) {
-  const [quotesHeading, ...others] = RESEARCH_TASK_RULES.finalHeadings;
   const lines = String(text ?? '').split(/\r?\n/);
-  const start = lines.findIndex(line => headingPattern(quotesHeading).test(line));
-  if (start < 0) return [];
-  const level = lines[start].match(/^[ \t]*(#{1,6})\s/)?.[1].length;
+  const sec = findQuoteSection(lines);
+  if (!sec) return [];
   const quotes = [];
-  for (const line of lines.slice(start + 1)) {
-    if (others.some(names => headingPattern(names).test(line)) || (level && new RegExp(`^[ \\t]*#{1,${level}}\\s`).test(line))) break;
-    // “”只在 > 行里算原话：行文里的“”多是中文译名和说明（e2e10 “Anthropic IPO”帖下这类 8 条误报）。
-    const block = line.match(/^[ \t]*>[>\s]*(.*)$/)?.[1];
-    if (block === undefined && (/^[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])/i.test(line) ||
-      /^[ \t]*[（(]\s*(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i.test(line))) continue;
-    const spans = [...line.matchAll(block === undefined ? /「([^」]+)」/g : /「([^」]+)」|“([^”]+)”/g)].map(m => m[1] ?? m[2]);
-    if (spans.length) appendAll(quotes, spans);
-    else if (block) quotes.push(blockQuote(block) ?? '');
+  let inFence = false;
+  for (let i = sec.start; i < sec.end; i++) {
+    const line = lines[i];
+    if (/^[ \t]*(?:```|~~~)/.test(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const isBlock = BLOCKQUOTE_START.test(line);
+    const block = isBlock ? stripBlockquotePrefix(line).trim() : undefined;
+    if (!isBlock) {
+      if (parseSectionHeading(line)) continue;
+      const stripped = line.trim().replace(/^[*_]+/, '').replace(/[*_]+(?=\s*[:：])/, '').trim();
+      if (/^[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])/i.test(line) ||
+          /^(?:[（(]\s*)?(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i.test(stripped)) continue;
+      const spans = extractCornerQuotes(line);
+      if (spans.length) appendAll(quotes, spans);
+    } else {
+      // “”只在 > 行里算原话：行文里的“”多是中文译名和说明（e2e10 “Anthropic IPO”帖下这类 8 条误报）。
+      const spans = [
+        ...extractCornerQuotes(block),
+        ...[...block.matchAll(/“([^”]+)”/g)].map(m => m[1]),
+      ];
+      if (spans.length) appendAll(quotes, spans);
+      else if (block) quotes.push(blockQuote(block) ?? '');
+    }
   }
-  const segments = quotes.flatMap(q => q.split(QUOTE_CUT)).map(normalizeQuote).map(q => q.replace(EMPHASIS, '').replace(/^["'\s]+|["'\s]+$/g, ''));
-  return [...new Set(segments.filter(q => [...q].length >= RESEARCH_TASK_RULES.quoteMinChars))];
+  const segments = quotes
+    .flatMap(q => stripOuterEmphasisAndQuotes(normalizeQuote(q)).split(QUOTE_CUT))
+    .map(q => stripOuterEmphasisAndQuotes(normalizeQuote(q).replace(EMPHASIS, '')));
+  return [...new Set(segments.filter(q => nonSpaceChars(q) >= RESEARCH_TASK_RULES.quoteMinChars))];
 }
 
 // 字幕类 JSON 数组判定：{text, start|offset|duration} 数组（长度 > 1）。
@@ -423,8 +585,14 @@ function classifyUrl(raw) {
     if (m) return { kind: 'reddit', id: m[1].toLowerCase() };
   }
   if (host === 'reddit.com' || host.endsWith('.reddit.com')) {
-    const m = u.pathname.match(/\/comments\/([a-z0-9]+)(?:\/|$)/i);
-    if (m) return { kind: 'reddit', id: m[1].toLowerCase() };
+    const m = u.pathname.match(/\/comments\/([a-z0-9]+)(?:\/(?:comment\/([a-z0-9]+)|[^/]+\/([a-z0-9]+)))?(?:\/|$)/i);
+    if (m) {
+      const id = m[1].toLowerCase();
+      const rawCid = (m[2] ?? m[3])?.toLowerCase();
+      const commentId = rawCid && !/^(?:about|new|hot|top|rising|controversial|gilded|wiki|submit|search|comments)$/.test(rawCid)
+        ? rawCid : undefined;
+      return commentId ? { kind: 'reddit', id, commentId } : { kind: 'reddit', id };
+    }
   }
   if (host === 'news.ycombinator.com' && /^\/item\/?$/i.test(u.pathname)) {
     const id = u.searchParams.get('id');
@@ -437,6 +605,7 @@ function classifyUrl(raw) {
 function linksEqual(a, b) {
   if (!a || !b || a.kind !== b.kind) return false;
   if (a.kind === 'url') return stripScheme(a.id) === stripScheme(b.id);
+  if (a.kind === 'reddit') return a.id === b.id && (a.commentId ?? '') === (b.commentId ?? '');
   return a.id === b.id;
 }
 
@@ -449,47 +618,35 @@ function extractHttpUrls(text) {
 }
 
 // 从最后一份最终答复的全文里提取需要核对的完整 http(s) 链接（不识别裸写 ID，不查报告路径、本机路径、DSH 内部链接）。
-// YouTube、X、Reddit、HN 按平台 ID 比对；普通 http(s) 链接按 normalizeUrl 规范化后比对。
+// YouTube、X、Reddit（含可选评论 ID）、HN 按平台 ID 比对；普通 http(s) 链接按 normalizeUrl 规范化后比对。
 export function answerLinks(text) {
   const seen = new Map();
   for (const u of scanRawUrls(text)) {
     const item = classifyUrl(u);
     if (!item) continue;
-    const key = `${item.kind}:${item.id}`;
-    if (!seen.has(key)) seen.set(key, { kind: item.kind, id: item.id });
+    const key = item.kind === 'reddit' && item.commentId ? `reddit:${item.id}:${item.commentId}` : `${item.kind}:${item.id}`;
+    if (!seen.has(key)) seen.set(key, item.commentId ? { kind: item.kind, id: item.id, commentId: item.commentId } : { kind: item.kind, id: item.id });
   }
   return [...seen.values()];
 }
 
 // 固定原话格式解析器（答复侧和已验收综述报告共用）：
 // - sectionOnly=true（答复侧）：只解析「来源原话」（Source quotes）小节，从该标题开始到下一个同级或更高级标题结束；
-//   小节里每个 > 块或「」都必须符合块写法或单行写法，否则返回 formatError。
+//   小节里每个 > 块（含 1. > / - >）或「」都必须符合块写法或单行写法，否则返回 formatError。
 // - sectionOnly=false（综述报告侧）：扫描整份报告，提取符合固定格式的（原文, 链接）对。
-function stripMatchingOuterQuotes(s) {
-  let out = s.trim();
-  for (let pass = 0; pass < 2; pass++) {
-    if ((out.startsWith('"') && out.endsWith('"') && out.length > 2) ||
-        (out.startsWith('“') && out.endsWith('”') && out.length > 2) ||
-        (out.startsWith('「') && out.endsWith('」') && out.length > 2)) {
-      out = out.slice(1, -1).trim();
-    } else break;
-  }
-  return out;
-}
-
 function cleanFormattedSegments(rawText) {
   const minChars = RESEARCH_TASK_RULES.quoteMinChars;
-  const unwrapped = stripMatchingOuterQuotes(normalizeQuote(rawText));
+  const unwrapped = stripOuterEmphasisAndQuotes(normalizeQuote(rawText));
   const pieces = unwrapped.split(QUOTE_CUT)
-    .map(normalizeQuote)
-    .map(q => q.replace(EMPHASIS, '').replace(/^["'\s]+|["'\s]+$/g, ''))
-    .filter(q => [...q].length >= minChars);
-  const fullClean = unwrapped
-    .replace(new RegExp(QUOTE_CUT.source, 'g'), ' ')
-    .replace(EMPHASIS, '')
-    .replace(/^["'“”「」\s]+|["'“”「」\s]+$/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .map(q => stripOuterEmphasisAndQuotes(normalizeQuote(q).replace(EMPHASIS, '')))
+    .filter(q => nonSpaceChars(q) >= minChars);
+  const fullClean = stripOuterEmphasisAndQuotes(
+    unwrapped
+      .replace(new RegExp(QUOTE_CUT.source, 'g'), ' ')
+      .replace(EMPHASIS, '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
   const segments = [...new Set(pieces)];
   return { segments, fullClean, preview: segments[0] ?? fullClean };
 }
@@ -504,6 +661,39 @@ function hasTranslationInside(linesArr) {
   return false;
 }
 
+// 解析单行写法：[可选列表或编号前缀]「原文逐字（内部可嵌套「」/『』）」[空格][出处分隔符…]
+const INLINE_ATTR_SEP = /^[ \t]*((?:——|—|--|来源\s*[:：]|source\s*[:：]).*)$/i;
+function parseSingleLineQuote(line) {
+  const rest = line.replace(INLINE_LIST_PREFIX, '').replace(/^[ \t]+/, '');
+  if (!rest.startsWith('「')) return null;
+  // 1) 按最外层「」括号深度找对应闭合 」
+  let depth = 0;
+  let balancedClose = -1;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '「') depth++;
+    else if (rest[i] === '」') {
+      depth--;
+      if (depth === 0) { balancedClose = i; break; }
+    }
+  }
+  if (balancedClose > 0) {
+    const am = rest.slice(balancedClose + 1).match(INLINE_ATTR_SEP);
+    if (am) return { rawQuote: rest.slice(1, balancedClose), attrPart: am[1] };
+  }
+  // 2) 原话内部有不成对的「或」时，回退找“出处分隔符之前最后一个 ”（避免跨过已有独立单行原话的 URL）
+  let best = null;
+  for (let i = rest.length - 1; i > 0; i--) {
+    if (rest[i] !== '」') continue;
+    const am = rest.slice(i + 1).match(INLINE_ATTR_SEP);
+    if (!am) continue;
+    const candidateQuote = rest.slice(1, i);
+    if (/」[ \t]*(?:——|—|--|来源\s*[:：]|source\s*[:：])[^\n]*https?:\/\//i.test(candidateQuote)) continue;
+    best = { rawQuote: candidateQuote, attrPart: am[1] };
+    break;
+  }
+  return best;
+}
+
 export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
   const attrPrefix = RESEARCH_TASK_RULES.quoteAttrPrefix;
   const transLine = RESEARCH_TASK_RULES.quoteTranslationLine;
@@ -512,18 +702,10 @@ export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
   let startIdx = 0;
   let endIdx = lines.length;
   if (sectionOnly) {
-    const [quotesHeading, ...others] = RESEARCH_TASK_RULES.finalHeadings;
-    const start = lines.findIndex(line => headingPattern(quotesHeading).test(line));
-    if (start < 0) return [];
-    const level = lines[start].match(/^[ \t]*(#{1,6})\s/)?.[1].length;
-    startIdx = start + 1;
-    for (let i = start + 1; i < lines.length; i++) {
-      if (others.some(names => headingPattern(names).test(lines[i])) ||
-          (level && new RegExp(`^[ \\t]*#{1,${level}}\\s`).test(lines[i]))) {
-        endIdx = i;
-        break;
-      }
-    }
+    const sec = findQuoteSection(lines);
+    if (!sec) return [];
+    startIdx = sec.start;
+    endIdx = sec.end;
   }
   const items = [];
   let inFence = false;
@@ -531,25 +713,27 @@ export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
     const line = lines[i];
     if (/^[ \t]*(?:```|~~~)/.test(line)) { inFence = !inFence; continue; }
     if (inFence) continue;
-    // 块写法：连续 > 行，出处行须紧跟在最后一行 > 后面（中间不能有空行）。
-    if (/^[ \t]*>/.test(line)) {
+    // 块写法：连续 > 行（首行允许列表/编号前缀 1. > / - >，续行仅认 >），出处行须紧跟在最后一行 > 后面（中间不能有空行）。
+    if (BLOCKQUOTE_START.test(line)) {
       const blockStart = i;
       let blockEnd = i;
       while (blockEnd + 1 < endIdx && /^[ \t]*>/.test(lines[blockEnd + 1])) blockEnd++;
       const innerLines = [];
       const contentLines = [];
       for (let k = blockStart; k <= blockEnd; k++) {
-        const inner = lines[k].replace(/^[ \t]*>(?:[ \t]*>)*[ \t]?/, '');
+        const inner = k === blockStart
+          ? stripBlockquotePrefix(lines[k])
+          : lines[k].replace(/^[ \t]*>(?:[ \t]*>)*[ \t]?/, '');
         innerLines.push(inner);
         const stripped = inner.replace(/^[*_]+|[*_]+$/g, '').trim();
         if (!transLine.test(stripped)) contentLines.push(inner);
       }
       const hasTrans = hasTranslationInside(innerLines);
       let cleaned = cleanFormattedSegments(contentLines.join(' '));
-      if (!cleaned.segments.length && [...cleaned.fullClean].length < minChars && hasTrans) {
+      if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && hasTrans) {
         cleaned = cleanFormattedSegments(innerLines.join(' '));
       }
-      if (!cleaned.segments.length && [...cleaned.fullClean].length < minChars && !hasTrans) {
+      if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && !hasTrans) {
         i = blockEnd;
         continue;
       }
@@ -590,24 +774,24 @@ export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
       }
       continue;
     }
-    if (/^[ \t]*#{1,6}[ \t]/.test(line)) continue;
-    // 独立的中文译文行（（译：……））和独立出处行跳过，不把其中的「」误判为单行原话。
-    if (/^[ \t]*[（(]\s*(?:译文?|翻译|中文(?:大意|译文|翻译)|Translation)\s*[:：]/i.test(line)) continue;
+    if (parseSectionHeading(line)) continue;
+    // 规范兼容的独立译文行（带括号或不带括号，如 （译：…）、译文：…、翻译：…、中文大意：…、Translation: …）和独立出处行跳过。
+    const strippedLine = line.trim().replace(/^[*_]+/, '').replace(/[*_]+(?=\s*[:：])/, '').trim();
+    if (transLine.test(strippedLine)) continue;
     if (attrPrefix.test(line)) continue;
     if (!line.includes('「')) continue;
-    // 单行写法：「原文逐字」— 作者 · 日期 · https://完整链接（可选列表项前缀）
-    const sm = line.match(/^[ \t]*(?:(?:[-*+•]|\d+[.)、])[ \t]+)?「([^」\n]+)」[ \t]*((?:——|—|--|来源\s*[:：]|source\s*[:：]).*)$/i);
+    // 单行写法：「原文逐字」— 作者 · 日期 · https://完整链接（支持各类列表/编号前缀及原话内部嵌套「」/『』）
+    const sm = parseSingleLineQuote(line);
     if (sm) {
-      const rawQuote = sm[1];
-      const attrPart = sm[2];
+      const { rawQuote, attrPart } = sm;
       const hasTrans = hasTranslationInside([rawQuote]);
       const cleaned = cleanFormattedSegments(rawQuote);
-      if (!cleaned.segments.length && [...cleaned.fullClean].length < minChars && !hasTrans) continue;
+      if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && !hasTrans) continue;
       const urls = extractHttpUrls(attrPart);
       const url = urls[0];
       const link = url ? classifyUrl(url) : undefined;
-      const extraInline = [...attrPart.matchAll(/「([^」\n]+)」/g)]
-        .some(m => [...normalizeQuote(m[1])].length >= minChars);
+      const extraInline = extractCornerQuotes(attrPart)
+        .some(q => nonSpaceChars(normalizeQuote(q)) >= minChars);
       const errors = [];
       if (hasTrans) errors.push('译文不能写进「」里，请放在出处行之后单独一行写（译：……）');
       if (!link) errors.push('出处行缺少完整的 http(s) 链接');
@@ -629,11 +813,10 @@ export function parseFormattedQuotes(text, { sectionOnly = true } = {}) {
       continue;
     }
     if (!sectionOnly) continue;
-    for (const m of line.matchAll(/「([^」\n]+)」/g)) {
-      const rawQuote = m[1];
+    for (const rawQuote of extractCornerQuotes(line)) {
       const hasTrans = hasTranslationInside([rawQuote]);
       const cleaned = cleanFormattedSegments(rawQuote);
-      if (!cleaned.segments.length && [...cleaned.fullClean].length < minChars && !hasTrans) continue;
+      if (!cleaned.segments.length && nonSpaceChars(cleaned.fullClean) < minChars && !hasTrans) continue;
       const reason = hasTrans
         ? '译文不能写进「」里，请放在出处行之后单独一行写（译：……）'
         : '单行原话须按「原文逐字」— 作者 · 日期 · https://完整链接 格式书写，并在同行附完整 http(s) 链接';
@@ -677,7 +860,16 @@ function quoteFileEntry(file, { mtimeMs, size }) {
     text = unescapeJson(raw);
     if (text.includes('\\')) text = unescapeJson(text);
   }
-  const key = compareKey(text) + (/\.json$/i.test(file) ? subtitleText(raw) : '');
+  // JSON 产物含 HN/论坛 HTML 标签（<p>/<i>/<a> 等）时，同步生成去标签（及去段落开头 &gt; 引用符）后的比对键，避免多段评论或行内标签被前置过滤跳过。
+  let htmlKey = '';
+  if (isJson && /<\/?(?:p|i|b|em|strong|code|pre|br|a|span|blockquote)(?:\s|>|\/)/i.test(text)) {
+    const plain = stripSimpleHtml(text);
+    htmlKey = `\0${compareKey(plain)}`;
+    if (/(?:<p\s*\/?>|\n)\s*(?:&gt;|>)/i.test(text)) {
+      htmlKey += `\0${compareKey(stripSimpleHtml(stripHnQuoteMarkers(text)))}`;
+    }
+  }
+  const key = compareKey(text) + htmlKey + (/\.json$/i.test(file) ? subtitleText(raw) : '');
   const linkText = text.includes('\\') ? text.replace(/\\([_\-*~()[\]])/g, '$1') : text;
   const chars = size;
   const entry = {
@@ -794,7 +986,7 @@ export function unverifiedQuotes(text, dirs, log = () => {}, options) {
   return missing;
 }
 
-function hasLinkInSources({ kind, id }, texts, files, urls) {
+function hasLinkInSources({ kind, id, commentId }, texts, files, urls) {
   if (kind === 'url') {
     const key = stripScheme(id);
     if (Array.isArray(files)) return files.some(({ entry }) => getEntryUrls(entry).has(key));
@@ -806,8 +998,11 @@ function hasLinkInSources({ kind, id }, texts, files, urls) {
     return texts.some(t => re.test(t));
   }
   if (kind === 'reddit') {
-    const re = new RegExp(`(?<![A-Za-z0-9])${escapeRe(id)}(?![A-Za-z0-9])`, 'i');
-    return texts.some(t => re.test(t));
+    const rePost = new RegExp(`(?<![A-Za-z0-9])${escapeRe(id)}(?![A-Za-z0-9])`, 'i');
+    if (!texts.some(t => rePost.test(t))) return false;
+    if (!commentId) return true;
+    const reCid = new RegExp(`(?<![A-Za-z0-9])${escapeRe(commentId)}(?![A-Za-z0-9])`, 'i');
+    return texts.some(t => reCid.test(t));
   }
   return false;
 }
@@ -824,7 +1019,9 @@ export function unverifiedLinks(text, dirs, log = () => {}, options) {
     log(`链接核对跳过：${reason}`);
     return [];
   }
-  const missing = items.filter(item => !hasLinkInSources(item, texts, files, files ? undefined : sources.urls)).map(item => item.id);
+  const missing = items
+    .filter(item => !hasLinkInSources(item, texts, files, files ? undefined : sources.urls))
+    .map(item => (item.kind === 'reddit' && item.commentId ? `${item.id}/comment/${item.commentId}` : item.id));
   if (missing.length && skipped.length) {
     log(`链接核对跳过：${missing.length} 个链接没找到，但有 ${skipped.length} 个文件或目录没读，这次不退回`);
     return [];
@@ -854,6 +1051,12 @@ function stripT3(raw) {
   return m ? m[1].toLowerCase() : undefined;
 }
 
+function stripT1(raw) {
+  if (typeof raw !== 'string') return;
+  const m = raw.trim().match(/^t1_([a-z0-9]+)$/i);
+  return m ? m[1].toLowerCase() : undefined;
+}
+
 function extractRedditPostId(raw) {
   if (typeof raw !== 'string') return;
   const m = raw.match(/\/comments\/([a-z0-9]{5,10})(?:\/|$)/i);
@@ -865,6 +1068,34 @@ function redditPostUrl(id, subreddit) {
   if (!pid) return;
   const sub = typeof subreddit === 'string' ? subreddit.replace(/^r\//i, '').trim() : '';
   return sub ? `https://www.reddit.com/r/${sub}/comments/${pid}/` : `https://www.reddit.com/comments/${pid}/`;
+}
+
+function redditCommentUrl(pid, cid, subreddit) {
+  if (!pid || !cid) return;
+  const cleanCid = String(cid).replace(/^t1_/i, '').toLowerCase();
+  if (!/^[a-z0-9]+$/i.test(cleanCid)) return;
+  const sub = typeof subreddit === 'string' ? subreddit.replace(/^r\//i, '').trim() : '';
+  return sub
+    ? `https://www.reddit.com/r/${sub}/comments/${pid}/comment/${cleanCid}/`
+    : `https://www.reddit.com/comments/${pid}/comment/${cleanCid}/`;
+}
+
+function collectRedditParentUrls(ownCid, parentId, parentMap, pid, postUrl, subreddit) {
+  const urls = [];
+  if (postUrl) urls.push(postUrl);
+  else if (pid) urls.push(redditPostUrl(pid, subreddit));
+  let cur = stripT1(parentId);
+  const seen = new Set(ownCid ? [String(ownCid).replace(/^t1_/i, '').toLowerCase()] : []);
+  let steps = 0;
+  while (cur && !seen.has(cur) && steps++ < 50) {
+    seen.add(cur);
+    if (pid) {
+      const u = redditCommentUrl(pid, cur, subreddit);
+      if (u) urls.push(u);
+    }
+    cur = parentMap ? stripT1(parentMap.get(cur)) : undefined;
+  }
+  return urls.filter(Boolean);
 }
 
 function xStatusUrl(id, author) {
@@ -894,51 +1125,80 @@ function joinParts(parts) {
 }
 
 function stripSimpleHtml(s) {
-  return String(s ?? '').replace(/<\/?(?:p|i|b|em|strong|code|pre|br|a(?:\s+[^>]*)?)\s*\/?>/gi, ' ');
+  return String(s ?? '').replace(/<\/?(?:p|i|b|em|strong|code|pre|br|a|span|blockquote)(?:\s+[^>]*)?\s*\/?>/gi, ' ');
+}
+
+function stripHnQuoteMarkers(s) {
+  return String(s ?? '').replace(/(?:^|<p\s*\/?>|\n)[ \t]*(?:&gt;|>)+[ \t]?/gi, ' ');
 }
 
 function hnText(parts) {
   const raw = joinParts(parts);
   if (!raw) return '';
-  if (!raw.includes('<')) return raw;
-  return `${raw}\0${stripSimpleHtml(raw)}`;
+  if (!raw.includes('<') && !/(?:^|\n)[ \t]*(?:&gt;|>)/.test(raw)) return raw;
+  const plain = stripSimpleHtml(raw);
+  const dequoted = stripSimpleHtml(stripHnQuoteMarkers(raw));
+  return dequoted !== plain ? `${raw}\0${plain}\0${dequoted}` : `${raw}\0${plain}`;
 }
 
-function pushCollectorRecord(out, text, url, parentUrl) {
+function pushCollectorRecord(out, text, url, parentUrls) {
   if (typeof text !== 'string' || !text.trim()) return;
+  // 与答复侧保持统一口径：按去掉空白后的字符数判断是否达到 12 字符下限；
+  // 先算一次 compareKey，长度 >= min*2 且不含 \0 时直接短路，零额外字符串分配。
   const key = compareKey(text);
-  if (key.length < RESEARCH_TASK_RULES.quoteMinChars) return;
+  const min = RESEARCH_TASK_RULES.quoteMinChars;
+  if (key.length < min * 2 || key.includes('\0')) {
+    const sep = text.indexOf('\0');
+    const plain = sep >= 0 ? text.slice(0, sep) : text;
+    if (!hasMinNonSpaceChars(normalizeQuote(plain), min)) return;
+  }
   const u1 = typeof url === 'string' ? trimUrl(url) : undefined;
   const l1 = u1 ? classifyUrl(u1) : undefined;
-  const u2 = typeof parentUrl === 'string' ? trimUrl(parentUrl) : undefined;
-  const l2 = u2 ? classifyUrl(u2) : undefined;
+  const rawParents = Array.isArray(parentUrls) ? parentUrls : (parentUrls ? [parentUrls] : []);
+  const parentLinks = [];
+  for (let i = 0; i < rawParents.length; i++) {
+    const pu = typeof rawParents[i] === 'string' ? trimUrl(rawParents[i]) : undefined;
+    const pl = pu ? classifyUrl(pu) : undefined;
+    if (!pl) continue;
+    if (l1 && linksEqual(l1, pl)) continue;
+    if (parentLinks.some(existing => linksEqual(existing, pl))) continue;
+    parentLinks.push({ ...pl, raw: pu });
+  }
   if (l1) {
-    const same = l2 && linksEqual(l1, l2);
     out.push({
       key,
       url: u1,
       link: { ...l1, raw: u1 },
-      parentUrl: same ? undefined : (l2 ? u2 : undefined),
-      parentLink: same ? undefined : (l2 ? { ...l2, raw: u2 } : undefined),
+      parentUrl: parentLinks[0]?.raw,
+      parentLink: parentLinks[0],
+      parentLinks,
     });
-  } else if (l2) {
-    out.push({ key, url: u2, link: { ...l2, raw: u2 }, parentUrl: undefined, parentLink: undefined });
+  } else if (parentLinks.length) {
+    const [first, ...rest] = parentLinks;
+    out.push({
+      key,
+      url: first.raw,
+      link: first,
+      parentUrl: rest[0]?.raw,
+      parentLink: rest[0],
+      parentLinks: rest,
+    });
   }
 }
 
-// 解包 playwright-mychrome MCP JSON-RPC 外壳（{ result: { content: [{ text: "### Result\n{...}" }] } }）。
+// 解包 playwright-mychrome MCP JSON-RPC 外壳（{ result: { content: [{ text: "### Result\r?\n{...}" }] } }）。
 function unwrapMcpResult(obj) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
   const res = obj.result && typeof obj.result === 'object' ? obj.result : obj;
   const text = Array.isArray(res?.content) ? res.content[0]?.text : undefined;
   if (typeof text !== 'string') return obj;
-  const marker = text.indexOf('### Result\n');
-  const slice = (marker >= 0 ? text.slice(marker + '### Result\n'.length) : text).trimStart();
+  const markerMatch = text.match(/### Result\r?\n/);
+  const slice = (markerMatch ? text.slice(markerMatch.index + markerMatch[0].length) : text).trimStart();
   if (!slice.startsWith('{') && !slice.startsWith('[')) return obj;
   try { return JSON.parse(slice); } catch {}
-  const nextSection = slice.indexOf('\n### ');
-  if (nextSection > 0) {
-    try { return JSON.parse(slice.slice(0, nextSection)); } catch {}
+  const nextMatch = slice.match(/\r?\n### /);
+  if (nextMatch && nextMatch.index > 0) {
+    try { return JSON.parse(slice.slice(0, nextMatch.index)); } catch {}
   }
   return obj;
 }
@@ -982,7 +1242,8 @@ function extractLast30DaysEngine(root, out) {
       ];
       if (Array.isArray(item.metadata?.transcript_highlights)) appendAll(parts, item.metadata.transcript_highlights);
       if (Array.isArray(item.metadata?.comment_insights)) appendAll(parts, item.metadata.comment_insights);
-      pushCollectorRecord(out, joinParts(parts), itemUrl, altUrl);
+      const itemText = (itemSrc === 'hackernews' || itemSrc === 'hn') ? hnText(parts) : joinParts(parts);
+      pushCollectorRecord(out, itemText, itemUrl, altUrl);
       const subArr = isSubtitleArray(item.transcript) ? item.transcript
         : isSubtitleArray(item.transcript?.segments) ? item.transcript.segments
         : isSubtitleArray(item.segments) ? item.segments : undefined;
@@ -997,7 +1258,9 @@ function extractLast30DaysEngine(root, out) {
         for (let j = 0; j < list.length; j++) {
           const c = list[j];
           if (!c || typeof c !== 'object') continue;
-          const cText = joinParts([c.body, c.excerpt, c.text]);
+          const cText = (itemSrc === 'hackernews' || itemSrc === 'hn')
+            ? hnText([c.body, c.excerpt, c.text])
+            : joinParts([c.body, c.excerpt, c.text]);
           const cUrl = fullRedditUrl(c.url ?? c.permalink) ?? (isValidHttpUrl(c.url) ? c.url : undefined) ?? itemUrl;
           pushCollectorRecord(out, cText, cUrl, itemUrl);
         }
@@ -1007,13 +1270,26 @@ function extractLast30DaysEngine(root, out) {
   return true;
 }
 
-// 2) reddit_capture 原始输出与规范化输出（captures/*-capture.json、nav*.payload.json、normalized/*-comments.json、merged-*.json、parsed/post-*.json、post-*.json）。
+// 2) reddit_capture 原始输出与规范化输出（captures/*-capture.json、nav*.payload.json、normalized/*-comments.json、merged-*.json、parsed/post-*.json、post-*.json、verified-summary.json）。
 function extractRedditCapture(root, out) {
   if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
   let matched = false;
   if (Array.isArray(root.responses) && root.responses.some(r => r && (Array.isArray(r.posts) || Array.isArray(r.comments)))) {
     matched = true;
     const rootPostId = extractRedditPostId(root.url);
+    // 先汇总本文件所有评论的 parentId 映射以构建完整父链。
+    const parentMap = new Map();
+    for (let i = 0; i < root.responses.length; i++) {
+      const comments = root.responses[i]?.comments;
+      if (!Array.isArray(comments)) continue;
+      for (let j = 0; j < comments.length; j++) {
+        const c = comments[j];
+        const a = c?.attributes ?? {};
+        const cid = stripT1(a.thingid) ?? (typeof c?.id === 'string' ? c.id.replace(/^t1_/i, '').toLowerCase() : undefined);
+        const pidRef = a.parentid ?? c?.parent_id;
+        if (cid && typeof pidRef === 'string') parentMap.set(cid, pidRef);
+      }
+    }
     for (let i = 0; i < root.responses.length; i++) {
       const resp = root.responses[i];
       if (!resp || typeof resp !== 'object') continue;
@@ -1034,9 +1310,11 @@ function extractRedditCapture(root, out) {
           if (!c || typeof c !== 'object') continue;
           const a = c.attributes ?? {};
           const pid = stripT3(a.postid) ?? extractRedditPostId(a.permalink) ?? respPid;
-          const parentUrl = (pid ? `https://www.reddit.com/comments/${pid}/` : undefined) ?? respUrl;
-          const cUrl = fullRedditUrl(a.permalink) ?? parentUrl;
-          pushCollectorRecord(out, joinParts([c.body, c.text]), cUrl, parentUrl);
+          const postUrl = (pid ? `https://www.reddit.com/comments/${pid}/` : undefined) ?? respUrl;
+          const cid = stripT1(a.thingid) ?? (typeof c.id === 'string' ? c.id.replace(/^t1_/i, '').toLowerCase() : undefined);
+          const cUrl = fullRedditUrl(a.permalink) ?? redditCommentUrl(pid, cid) ?? postUrl;
+          const parents = collectRedditParentUrls(cid, a.parentid ?? c.parent_id, parentMap, pid, postUrl);
+          pushCollectorRecord(out, joinParts([c.body, c.text]), cUrl, parents);
         }
       }
     }
@@ -1044,47 +1322,84 @@ function extractRedditCapture(root, out) {
   if (root.platform === 'Reddit' && Array.isArray(root.records)) {
     matched = true;
     const rootPid = stripT3(root.root_id);
+    const parentMap = new Map();
+    for (let i = 0; i < root.records.length; i++) {
+      const r = root.records[i];
+      const cid = stripT1(r?.fullname) ?? (typeof r?.id === 'string' ? r.id.replace(/^t1_/i, '').toLowerCase() : undefined);
+      if (cid && typeof r?.parent_id === 'string') parentMap.set(cid, r.parent_id);
+    }
     for (let i = 0; i < root.records.length; i++) {
       const r = root.records[i];
       if (!r || typeof r !== 'object') continue;
       const pid = rootPid ?? extractRedditPostId(r.url) ?? extractRedditPostId(r.source_endpoint) ?? stripT3(r.parent_id);
-      const parentUrl = fullRedditUrl(r.source_endpoint) ?? (pid ? `https://www.reddit.com/comments/${pid}/` : undefined);
-      const recUrl = fullRedditUrl(r.url ?? r.permalink) ?? parentUrl;
-      pushCollectorRecord(out, joinParts([r.title, r.text, r.body]), recUrl, parentUrl);
+      const postUrl = fullRedditUrl(r.source_endpoint) ?? (pid ? `https://www.reddit.com/comments/${pid}/` : undefined);
+      const cid = stripT1(r.fullname) ?? (typeof r.id === 'string' && !stripT3(r.fullname ?? r.id) ? r.id.replace(/^t1_/i, '').toLowerCase() : undefined);
+      const recUrl = fullRedditUrl(r.url ?? r.permalink) ?? redditCommentUrl(pid, cid) ?? postUrl;
+      const parents = collectRedditParentUrls(cid, r.parent_id, parentMap, pid, postUrl);
+      pushCollectorRecord(out, joinParts([r.title, r.text, r.body]), recUrl, parents);
     }
   }
   if (root.post && typeof root.post === 'object' &&
       (stripT3(root.post.id) || isRedditUrl(root.post.permalink) || isRedditUrl(root.post.url) || typeof root.post.subreddit === 'string')) {
     matched = true;
     const p = root.post;
+    const pid = stripT3(p.id) ?? extractRedditPostId(p.permalink ?? p.url) ?? (/^[a-z0-9]{5,10}$/i.test(String(p.id ?? '')) ? String(p.id).toLowerCase() : undefined);
     const postUrl = fullRedditUrl(p.permalink ?? p.url) ?? redditPostUrl(p.id, p.subreddit);
     pushCollectorRecord(out, joinParts([p.title, p.body, p.selftext]), postUrl);
     if (Array.isArray(root.comments)) {
+      const parentMap = new Map();
+      for (let i = 0; i < root.comments.length; i++) {
+        const c = root.comments[i];
+        const cid = stripT1(c?.fullname) ?? (typeof c?.id === 'string' ? c.id.replace(/^t1_/i, '').toLowerCase() : undefined);
+        if (cid && typeof c?.parent_id === 'string') parentMap.set(cid, c.parent_id);
+      }
       for (let i = 0; i < root.comments.length; i++) {
         const c = root.comments[i];
         if (!c || typeof c !== 'object') continue;
-        const cUrl = fullRedditUrl(c.url ?? c.permalink) ?? postUrl;
-        pushCollectorRecord(out, joinParts([c.text, c.body]), cUrl, postUrl);
+        const cid = stripT1(c.fullname) ?? (typeof c.id === 'string' ? c.id.replace(/^t1_/i, '').toLowerCase() : undefined);
+        const cUrl = fullRedditUrl(c.url ?? c.permalink) ?? redditCommentUrl(pid, cid, p.subreddit) ?? postUrl;
+        const parents = collectRedditParentUrls(cid, c.parent_id, parentMap, pid, postUrl, p.subreddit);
+        pushCollectorRecord(out, joinParts([c.text, c.body]), cUrl, parents);
       }
     }
   }
   if (root.platform === 'Reddit' && !Array.isArray(root.records) && (typeof root.title === 'string' || typeof root.body === 'string')) {
     matched = true;
+    const pid = stripT3(root.fullname ?? root.id) ?? extractRedditPostId(root.url ?? root.permalink) ?? (/^[a-z0-9]{5,10}$/i.test(String(root.id ?? '')) ? String(root.id).toLowerCase() : undefined);
     const postUrl = fullRedditUrl(root.url ?? root.permalink) ?? redditPostUrl(root.fullname ?? root.id, root.subreddit);
     pushCollectorRecord(out, joinParts([root.title, root.body]), postUrl);
     if (Array.isArray(root.comments)) {
+      const parentMap = new Map();
+      for (let i = 0; i < root.comments.length; i++) {
+        const c = root.comments[i];
+        const cid = stripT1(c?.fullname) ?? (typeof c?.id === 'string' ? c.id.replace(/^t1_/i, '').toLowerCase() : undefined);
+        if (cid && typeof c?.parent_id === 'string') parentMap.set(cid, c.parent_id);
+      }
       for (let i = 0; i < root.comments.length; i++) {
         const c = root.comments[i];
         if (!c || typeof c !== 'object') continue;
-        const cUrl = fullRedditUrl(c.url ?? c.permalink) ?? postUrl;
-        pushCollectorRecord(out, joinParts([c.text, c.body]), cUrl, postUrl);
+        const cid = stripT1(c.fullname) ?? (typeof c.id === 'string' ? c.id.replace(/^t1_/i, '').toLowerCase() : undefined);
+        const cUrl = fullRedditUrl(c.url ?? c.permalink) ?? redditCommentUrl(pid, cid, root.subreddit) ?? postUrl;
+        const parents = collectRedditParentUrls(cid, c.parent_id, parentMap, pid, postUrl, root.subreddit);
+        pushCollectorRecord(out, joinParts([c.text, c.body]), cUrl, parents);
       }
+    }
+  }
+  for (const key of ['in_window_posts', 'historical_posts']) {
+    const arr = root[key];
+    if (!Array.isArray(arr) || !arr.some(p => p && (isRedditUrl(p.url) || stripT3(p.fullname)))) continue;
+    matched = true;
+    for (let i = 0; i < arr.length; i++) {
+      const p = arr[i];
+      if (!p || typeof p !== 'object') continue;
+      const pUrl = fullRedditUrl(p.url ?? p.permalink) ?? redditPostUrl(p.fullname ?? p.id, p.subreddit);
+      pushCollectorRecord(out, joinParts([p.title, p.body, p.selftext]), pUrl);
     }
   }
   return matched;
 }
 
-// 3) Arctic Shift / Reddit API JSON（Listing 树、{ data: [...] }、裸数组或单条 post/comment 对象，comment 用 link_id 指回主帖）。
+// 3) Arctic Shift / Reddit API JSON（Listing 树、{ data: [...] }、裸数组或单条 post/comment 对象，comment 用 link_id 指回主帖并保留父链）。
 function isArcticRedditItem(x) {
   if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
   if (typeof x.link_id === 'string' && /^t3_[a-z0-9]+$/i.test(x.link_id)) return true;
@@ -1098,17 +1413,17 @@ function extractRedditArcticOrApi(root, out) {
   if (root.kind === 'Listing' || (Array.isArray(root) && root.length > 0 && root.every(x => x?.kind === 'Listing'))) {
     const stack = [];
     if (Array.isArray(root)) {
-      for (let i = root.length - 1; i >= 0; i--) stack.push({ node: root[i], postUrl: undefined });
+      for (let i = root.length - 1; i >= 0; i--) stack.push({ node: root[i], postUrl: undefined, ancestors: [] });
     } else {
-      stack.push({ node: root, postUrl: undefined });
+      stack.push({ node: root, postUrl: undefined, ancestors: [] });
     }
     let discoveredPostUrl;
     while (stack.length) {
-      const { node, postUrl } = stack.pop();
+      const { node, postUrl, ancestors } = stack.pop();
       if (!node || typeof node !== 'object') continue;
       if (node.kind === 'Listing' && Array.isArray(node.data?.children)) {
         const ch = node.data.children;
-        for (let i = ch.length - 1; i >= 0; i--) stack.push({ node: ch[i], postUrl: postUrl ?? discoveredPostUrl });
+        for (let i = ch.length - 1; i >= 0; i--) stack.push({ node: ch[i], postUrl: postUrl ?? discoveredPostUrl, ancestors });
       } else if (node.kind === 't3' && node.data && typeof node.data === 'object') {
         const d = node.data;
         const pUrl = fullRedditUrl(d.permalink) ?? redditPostUrl(d.id, d.subreddit);
@@ -1118,10 +1433,12 @@ function extractRedditArcticOrApi(root, out) {
         const d = node.data;
         const pid = stripT3(d.link_id) ?? extractRedditPostId(d.permalink) ?? stripT3(d.parent_id);
         const parentUrl = postUrl ?? discoveredPostUrl ?? (pid ? redditPostUrl(pid, d.subreddit) : undefined);
-        const cUrl = fullRedditUrl(d.permalink) ?? parentUrl;
-        pushCollectorRecord(out, d.body, cUrl, parentUrl);
+        const cid = typeof d.id === 'string' ? d.id.replace(/^t1_/i, '').toLowerCase() : undefined;
+        const cUrl = fullRedditUrl(d.permalink) ?? redditCommentUrl(pid, cid, d.subreddit) ?? parentUrl;
+        const parentUrls = [...(parentUrl ? [parentUrl] : []), ...ancestors];
+        pushCollectorRecord(out, d.body, cUrl, parentUrls);
         if (d.replies && typeof d.replies === 'object') {
-          stack.push({ node: d.replies, postUrl: parentUrl });
+          stack.push({ node: d.replies, postUrl: parentUrl, ancestors: cUrl ? [...ancestors, cUrl] : ancestors });
         }
       }
     }
@@ -1130,6 +1447,12 @@ function extractRedditArcticOrApi(root, out) {
   const list = Array.isArray(root) ? root
     : (Array.isArray(root.data) && root.ok !== true ? root.data : (isArcticRedditItem(root) ? [root] : null));
   if (!list || !list.some(isArcticRedditItem)) return false;
+  const parentMap = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const x = list[i];
+    const cid = typeof x?.id === 'string' ? x.id.replace(/^t1_/i, '').toLowerCase() : undefined;
+    if (cid && typeof x?.parent_id === 'string') parentMap.set(cid, x.parent_id);
+  }
   for (let i = 0; i < list.length; i++) {
     const x = list[i];
     if (!isArcticRedditItem(x)) continue;
@@ -1137,14 +1460,12 @@ function extractRedditArcticOrApi(root, out) {
       (typeof x.body === 'string' && !('title' in x) && !('selftext' in x));
     if (isComment) {
       const pid = stripT3(x.link_id) ?? extractRedditPostId(x.permalink) ?? stripT3(x.parent_id);
-      const parentUrl = pid ? redditPostUrl(pid, x.subreddit) : undefined;
-      const cid = typeof x.id === 'string' ? x.id.replace(/^t1_/i, '') : '';
-      const sub = typeof x.subreddit === 'string' ? x.subreddit.replace(/^r\//i, '').trim() : '';
-      const fallbackCommentUrl = pid && cid
-        ? (sub ? `https://www.reddit.com/r/${sub}/comments/${pid}/comment/${cid}/` : `https://www.reddit.com/comments/${pid}/_/${cid}/`)
-        : parentUrl;
+      const postUrl = pid ? redditPostUrl(pid, x.subreddit) : undefined;
+      const cid = typeof x.id === 'string' ? x.id.replace(/^t1_/i, '').toLowerCase() : '';
+      const fallbackCommentUrl = redditCommentUrl(pid, cid, x.subreddit) ?? postUrl;
       const cUrl = fullRedditUrl(x.permalink) ?? (isRedditUrl(x.url) ? x.url : undefined) ?? fallbackCommentUrl;
-      pushCollectorRecord(out, x.body, cUrl, parentUrl);
+      const parents = collectRedditParentUrls(cid, x.parent_id, parentMap, pid, postUrl, x.subreddit);
+      pushCollectorRecord(out, x.body, cUrl, parents);
     } else {
       const pid = stripT3(x.id) ?? extractRedditPostId(x.permalink) ?? x.id;
       const pUrl = fullRedditUrl(x.permalink) ?? (isRedditUrl(x.url) ? x.url : undefined) ?? redditPostUrl(pid, x.subreddit);
@@ -1154,7 +1475,7 @@ function extractRedditArcticOrApi(root, out) {
   return true;
 }
 
-// 4) HN Algolia / Firebase / tree JSON（story、comment；comment 用 story_id 或沿父级继承主帖链接）。
+// 4) HN Algolia / Firebase / tree / stories-selected / summary JSON（story、comment；comment 用 story_id 或沿父级继承主帖链接）。
 function extractHnAlgolia(root, out) {
   if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
   if (Array.isArray(root.hits)) {
@@ -1177,6 +1498,32 @@ function extractHnAlgolia(root, out) {
     }
     if (any) return true;
   }
+  // hn/stories-selected.json: { platform: "Hacker News", records: [...] }
+  if (Array.isArray(root.records) && (root.platform === 'Hacker News' || root.records.some(r => r?.platform === 'Hacker News'))) {
+    for (let i = 0; i < root.records.length; i++) {
+      const r = root.records[i];
+      if (!r || typeof r !== 'object') continue;
+      const ownUrl = (typeof r.hn_url === 'string' && isValidHttpUrl(r.hn_url) ? r.hn_url : undefined) ?? hnItemUrl(r.id ?? r.objectID);
+      const parents = [hnItemUrl(r.story_id), hnItemUrl(r.parent_id), isValidHttpUrl(r.external_url) ? r.external_url : undefined, isValidHttpUrl(r.url) ? r.url : undefined].filter(Boolean);
+      pushCollectorRecord(out, hnText([r.title, r.text, r.comment_text, r.story_text]), ownUrl, parents);
+    }
+    return true;
+  }
+  // zed-editor-hn/summary.json: { relevant_stories: [...], rejected_stories: [...] }
+  let summaryMatched = false;
+  for (const key of ['relevant_stories', 'rejected_stories']) {
+    const arr = root[key];
+    if (!Array.isArray(arr) || !arr.some(s => s && (hnItemUrl(s.objectID ?? s.id) || (typeof s.hn_url === 'string' && s.hn_url.includes('news.ycombinator.com'))))) continue;
+    summaryMatched = true;
+    for (let i = 0; i < arr.length; i++) {
+      const s = arr[i];
+      if (!s || typeof s !== 'object') continue;
+      const ownUrl = (typeof s.hn_url === 'string' && isValidHttpUrl(s.hn_url) ? s.hn_url : undefined) ?? hnItemUrl(s.objectID ?? s.id);
+      const extUrl = isValidHttpUrl(s.url) ? s.url : undefined;
+      pushCollectorRecord(out, hnText([s.title, s.story_text, s.text]), ownUrl, extUrl);
+    }
+  }
+  if (summaryMatched) return true;
   if (Array.isArray(root.nodes) && (hnItemUrl(root.story_id) || (typeof root.hn_url === 'string' && root.hn_url.includes('news.ycombinator.com')))) {
     const storyUrl = (isValidHttpUrl(root.hn_url) ? root.hn_url : undefined) ?? hnItemUrl(root.story_id);
     for (let i = 0; i < root.nodes.length; i++) {
@@ -1227,7 +1574,7 @@ function extractHnAlgolia(root, out) {
   return true;
 }
 
-// 5) X 采集器：bird JSON、FxTwitter JSON、OpenCLI twitter search/thread、x-capture extracted / GraphQL、x-reply-trees。
+// 5) X 采集器：bird JSON、FxTwitter JSON、OpenCLI twitter search/thread、x-capture extracted / GraphQL、x-reply-trees(-supplement)。
 function emitXTweet(t, out, fallbackParentUrl) {
   if (!t || typeof t !== 'object') return;
   const author = typeof t.author === 'string' ? t.author
@@ -1236,10 +1583,17 @@ function emitXTweet(t, out, fallbackParentUrl) {
   const url = (isXUrl(t.permanent_url) ? t.permanent_url : undefined) ??
     (isXUrl(t.url) ? t.url : undefined) ??
     xStatusUrl(t.id ?? t.rest_id, author);
-  const parentId = t.conversationId ?? t.conversation_id_str ?? t.raw?.legacy?.conversation_id_str ??
-    t.legacy?.conversation_id_str ?? t.inReplyToStatusId ?? t.in_reply_to_status_id_str ??
-    t.legacy?.in_reply_to_status_id_str ?? t.in_reply_to ?? t.replying_to_status ?? t.parent_id;
-  const parentUrl = fallbackParentUrl ?? xStatusUrl(parentId);
+  const parentUrls = [];
+  if (Array.isArray(fallbackParentUrl)) appendAll(parentUrls, fallbackParentUrl);
+  else if (fallbackParentUrl) parentUrls.push(fallbackParentUrl);
+  for (const pid of [
+    t.conversationId, t.conversation_id_str, t.raw?.legacy?.conversation_id_str, t.legacy?.conversation_id_str,
+    t.inReplyToStatusId, t.in_reply_to_status_id_str, t.legacy?.in_reply_to_status_id_str,
+    t.in_reply_to, t.replying_to_status, t.parent_id,
+  ]) {
+    const pu = xStatusUrl(pid);
+    if (pu) parentUrls.push(pu);
+  }
   const text = joinParts([
     t.note_tweet?.note_tweet_results?.result?.text,
     t.raw?.note_tweet?.note_tweet_results?.result?.text,
@@ -1249,9 +1603,10 @@ function emitXTweet(t, out, fallbackParentUrl) {
     t.legacy?.full_text,
     t.raw?.legacy?.full_text,
   ]);
-  pushCollectorRecord(out, text, url, parentUrl);
+  pushCollectorRecord(out, text, url, parentUrls);
   const qt = t.quotedTweet ?? t.quoted_tweet ?? t.quote;
   if (qt && typeof qt === 'object') emitXTweet(qt, out, url);
+  return url;
 }
 
 function isBirdLikeTweet(x) {
@@ -1299,42 +1654,55 @@ function extractXCollectors(root, out) {
     for (let i = 0; i < list.length; i++) emitXTweet(list[i], out, rootUrl);
     return true;
   }
-  // x-reply-trees.json: { threads: [{ root_id, tree: { ..., children: [...] } }] }
-  if (!Array.isArray(root) && Array.isArray(root.threads) && root.threads.some(th => th?.tree && typeof th.tree === 'object')) {
+  // x-reply-trees.json 与 x-reply-trees-supplement.json:
+  // { threads: [{ root_id, tree: { ..., children } }] } 或 { threads: [{ tweet_id, author, url, root_text, live_focal_counts, replies: [...] }] }
+  if (!Array.isArray(root) && Array.isArray(root.threads) &&
+      root.threads.some(th => th && typeof th === 'object' && ((th.tree && typeof th.tree === 'object') || Array.isArray(th.replies) || typeof th.root_text === 'string'))) {
     for (let i = 0; i < root.threads.length; i++) {
       const th = root.threads[i];
-      if (!th?.tree || typeof th.tree !== 'object') continue;
-      const rootUrl = (isXUrl(th.tree.url) ? th.tree.url : undefined) ?? xStatusUrl(th.root_id ?? th.tree.id);
-      const stack = [th.tree];
-      while (stack.length) {
-        const node = stack.pop();
-        if (!node || typeof node !== 'object') continue;
-        emitXTweet(node, out, rootUrl);
-        if (Array.isArray(node.children)) {
-          for (let j = node.children.length - 1; j >= 0; j--) stack.push(node.children[j]);
+      if (!th || typeof th !== 'object') continue;
+      if (th.tree && typeof th.tree === 'object') {
+        const rootUrl = (isXUrl(th.tree.url) ? th.tree.url : undefined) ?? xStatusUrl(th.root_id ?? th.tree.id);
+        const stack = [th.tree];
+        while (stack.length) {
+          const node = stack.pop();
+          if (!node || typeof node !== 'object') continue;
+          emitXTweet(node, out, rootUrl);
+          if (Array.isArray(node.children)) {
+            for (let j = node.children.length - 1; j >= 0; j--) stack.push(node.children[j]);
+          }
+        }
+      }
+      if (typeof th.root_text === 'string' || typeof th.live_focal_counts?.full_text === 'string' || Array.isArray(th.replies)) {
+        const rootUrl = (isXUrl(th.url) ? th.url : undefined) ?? xStatusUrl(th.tweet_id ?? th.root_id, th.author);
+        pushCollectorRecord(out, joinParts([th.root_text, th.live_focal_counts?.full_text]), rootUrl);
+        if (Array.isArray(th.replies)) {
+          for (let j = 0; j < th.replies.length; j++) {
+            emitXTweet(th.replies[j], out, rootUrl);
+          }
         }
       }
     }
     return true;
   }
-  // Raw GraphQL x-capture responses (TweetDetail / SearchTimeline)
+  // Raw GraphQL x-capture responses (TweetDetail / SearchTimeline，含 quoted_status_result 与 retweeted_status_result)
   if (!Array.isArray(root) && (Array.isArray(root.responses) || root.response?.body?.data || root.data?.threaded_conversation_with_injections_v2 || root.data?.search_by_raw_query)) {
     const rootUrl = (isXUrl(root.url) ? root.url : undefined) ?? xStatusUrl(root.root_id);
     const stack = [];
     if (Array.isArray(root.responses)) {
       for (let i = root.responses.length - 1; i >= 0; i--) {
         const d = root.responses[i]?.body?.data;
-        if (d) stack.push(d);
+        if (d) stack.push({ node: d, parentUrl: rootUrl });
       }
     } else {
-      stack.push(root.response?.body?.data ?? root.data);
+      stack.push({ node: root.response?.body?.data ?? root.data, parentUrl: rootUrl });
     }
     let found = false;
     while (stack.length) {
-      const node = stack.pop();
+      const { node, parentUrl } = stack.pop();
       if (!node || typeof node !== 'object') continue;
       if (Array.isArray(node)) {
-        for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+        for (let i = node.length - 1; i >= 0; i--) stack.push({ node: node[i], parentUrl });
         continue;
       }
       if ('promotedMetadata' in node) continue;
@@ -1342,13 +1710,20 @@ function extractXCollectors(root, out) {
         const r = node.tweet_results.result;
         const tw = r?.tweet ?? r;
         if (tw?.rest_id && tw?.legacy) {
-          emitXTweet(tw, out, rootUrl);
+          const twUrl = emitXTweet(tw, out, parentUrl);
           found = true;
+          if (tw.quoted_status_result && typeof tw.quoted_status_result === 'object') {
+            stack.push({ node: { tweet_results: tw.quoted_status_result }, parentUrl: twUrl ?? parentUrl });
+          }
+          const rt = tw.legacy?.retweeted_status_result ?? tw.retweeted_status_result;
+          if (rt && typeof rt === 'object') {
+            stack.push({ node: { tweet_results: rt }, parentUrl: twUrl ?? parentUrl });
+          }
         }
         continue;
       }
       for (const k of ['threaded_conversation_with_injections_v2', 'search_by_raw_query', 'search_timeline', 'timeline', 'instructions', 'entries', 'entry', 'content', 'items', 'moduleItems', 'item', 'itemContent']) {
-        if (node[k] && typeof node[k] === 'object') stack.push(node[k]);
+        if (node[k] && typeof node[k] === 'object') stack.push({ node: node[k], parentUrl });
       }
     }
     if (found) return true;
@@ -1365,9 +1740,9 @@ function extractXCollectors(root, out) {
   return false;
 }
 
-// 6) YouTube 字幕 / 详情 / 评论 / 集合 JSON（视频 ID + 全部分段拼接，保留同对象标题/简介，支持子目录文件名提取视频 ID）。
+// 6) YouTube 字幕 / 详情 / 评论 / 集合 JSON / yt-dlp raw.jsonl（视频 ID + 全部分段拼接，保留同对象标题/简介，支持子目录文件名提取视频 ID）。
 function videoIdFromFilename(file) {
-  const base = path.win32.basename(file).replace(/\.json$/i, '');
+  const base = path.win32.basename(file).replace(/\.jsonl?$/i, '').replace(/\.raw$/i, '');
   const cleaned = base
     .replace(/^(?:youtube[-_])?(?:transcript|subtitles?|captions?|sub|comments|details|video)[-_]/i, '')
     .replace(/(?:\.[a-z]{2}(?:-[A-Za-z0-9]{2,4})?|[-_](?:transcript|subtitles?|captions?|sub|auto))+$/i, '');
@@ -1378,9 +1753,11 @@ function videoIdFromFilename(file) {
 
 function ytIdFromObject(obj) {
   if (!obj || typeof obj !== 'object') return;
-  if (isYtUrl(obj.url)) {
-    const c = classifyUrl(obj.url);
-    if (c?.kind === 'youtube') return c.id;
+  for (const u of [obj.url, obj.webpage_url]) {
+    if (isYtUrl(u)) {
+      const c = classifyUrl(u);
+      if (c?.kind === 'youtube') return c.id;
+    }
   }
   for (const k of ['video_id', 'videoId', 'id']) {
     if (typeof obj[k] === 'string' && /^[A-Za-z0-9_-]{11}$/.test(obj[k])) return obj[k];
@@ -1398,11 +1775,8 @@ function extractYouTubeCollectors(root, file, out) {
     const vid = videoIdFromFilename(file);
     if (vid) {
       pushCollectorRecord(out, joined, ytWatchUrl(vid));
-    } else {
-      const key = compareKey(joined);
-      if (key.length >= RESEARCH_TASK_RULES.quoteMinChars) {
-        out.push({ key, url: undefined, link: undefined, parentUrl: undefined, parentLink: undefined, isBareSubtitle: true });
-      }
+    } else if (hasMinNonSpaceChars(normalizeQuote(joined))) {
+      out.push({ key: compareKey(joined), url: undefined, link: undefined, parentUrl: undefined, parentLink: undefined, parentLinks: [], isBareSubtitle: true });
     }
     return true;
   }
@@ -1416,14 +1790,12 @@ function extractYouTubeCollectors(root, file, out) {
     const url = (isYtUrl(root.url) ? root.url : undefined) ?? ytWatchUrl(vid);
     const segTexts = [];
     for (let i = 0; i < subArr.length; i++) segTexts.push(subArr[i].text);
+    const joined = segTexts.join(' ');
     if (url) {
-      pushCollectorRecord(out, segTexts.join(' '), url);
+      pushCollectorRecord(out, joined, url);
       pushCollectorRecord(out, joinParts([root.title, root.description, root.body]), url);
-    } else {
-      const key = compareKey(segTexts.join(' '));
-      if (key.length >= RESEARCH_TASK_RULES.quoteMinChars) {
-        out.push({ key, url: undefined, link: undefined, parentUrl: undefined, parentLink: undefined, isBareSubtitle: true });
-      }
+    } else if (hasMinNonSpaceChars(normalizeQuote(joined))) {
+      out.push({ key: compareKey(joined), url: undefined, link: undefined, parentUrl: undefined, parentLink: undefined, parentLinks: [], isBareSubtitle: true });
     }
     return true;
   }
@@ -1439,15 +1811,17 @@ function extractYouTubeCollectors(root, file, out) {
     }
     return true;
   }
-  // 6d) youtube-collection.json 或含 YouTube 条目的 videos / unique_search_candidates / items 列表
+  // 6d) youtube-collection.json（含 verified_in_window_videos / verified_out_of_window_videos / unique_search_candidates / videos / items / transcripts 对象 / comments 对象）
   let any = false;
-  for (const key of ['unique_search_candidates', 'videos', 'items']) {
+  for (const key of ['unique_search_candidates', 'verified_in_window_videos', 'verified_out_of_window_videos', 'videos', 'items']) {
     const arr = root[key];
     if (!Array.isArray(arr)) continue;
     for (let i = 0; i < arr.length; i++) {
       const v = arr[i];
       if (!v || typeof v !== 'object') continue;
-      const vUrl = (isYtUrl(v.url) ? v.url : undefined) ?? (key !== 'items' ? ytWatchUrl(v.video_id ?? v.videoId ?? v.id) : undefined);
+      const vUrl = (isYtUrl(v.url) ? v.url : undefined)
+        ?? (isYtUrl(v.webpage_url) ? v.webpage_url : undefined)
+        ?? (key !== 'items' ? ytWatchUrl(v.video_id ?? v.videoId ?? v.id) : undefined);
       if (!vUrl) continue;
       any = true;
       pushCollectorRecord(out, joinParts([v.title, v.description, v.search_description_snippet, v.body, v.text]), vUrl);
@@ -1469,7 +1843,59 @@ function extractYouTubeCollectors(root, file, out) {
       }
     }
   }
-  return any;
+  if (root.transcripts && typeof root.transcripts === 'object' && !Array.isArray(root.transcripts)) {
+    for (const [vidKey, entry] of Object.entries(root.transcripts)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const vUrl = (isYtUrl(entry.url) ? entry.url : undefined) ?? ytWatchUrl(entry.video_id ?? entry.id ?? vidKey);
+      if (!vUrl) continue;
+      const segs = Array.isArray(entry.segments) ? entry.segments : (Array.isArray(entry.transcript) ? entry.transcript : null);
+      if (segs && segs.length > 0 && segs.every(s => typeof s?.text === 'string')) {
+        any = true;
+        const segTexts = [];
+        for (let j = 0; j < segs.length; j++) segTexts.push(segs[j].text);
+        pushCollectorRecord(out, segTexts.join(' '), vUrl);
+      }
+      if (typeof entry.title === 'string' || typeof entry.description === 'string') {
+        any = true;
+        pushCollectorRecord(out, joinParts([entry.title, entry.description]), vUrl);
+      }
+    }
+  }
+  if (root.comments && typeof root.comments === 'object' && !Array.isArray(root.comments)) {
+    for (const [vidKey, entry] of Object.entries(root.comments)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const vUrl = (isYtUrl(entry.url) ? entry.url : undefined) ?? ytWatchUrl(entry.video_id ?? entry.id ?? vidKey);
+      if (!vUrl) continue;
+      const list = Array.isArray(entry.comments) ? entry.comments : (Array.isArray(entry.records) ? entry.records : null);
+      if (!list) continue;
+      any = true;
+      for (let j = 0; j < list.length; j++) {
+        const c = list[j];
+        if (!c || typeof c !== 'object') continue;
+        const cUrl = (isYtUrl(c.url) ? c.url : undefined) ?? (typeof c.id === 'string' && c.id ? `${vUrl}&lc=${c.id}` : vUrl);
+        pushCollectorRecord(out, joinParts([c.text, c.body]), cUrl, vUrl);
+      }
+    }
+  }
+  if (any) return true;
+  // 6e) yt-dlp 原始输出（youtube-video-*.raw.jsonl / youtube-details-*.raw.jsonl / youtube-search-*.raw.jsonl）
+  const ytDlpUrl = (isYtUrl(root.webpage_url) ? root.webpage_url : undefined)
+    ?? (isYtUrl(root.url) ? root.url : undefined)
+    ?? ((typeof root.channel_id === 'string' || typeof root.uploader_id === 'string' || typeof root.upload_date === 'string' || typeof root.view_count === 'number')
+      ? ytWatchUrl(root.id) : undefined);
+  if (ytDlpUrl) {
+    pushCollectorRecord(out, joinParts([root.title, root.description]), ytDlpUrl);
+    if (Array.isArray(root.comments)) {
+      for (let j = 0; j < root.comments.length; j++) {
+        const c = root.comments[j];
+        if (!c || typeof c !== 'object') continue;
+        const cUrl = (isYtUrl(c.url) ? c.url : undefined) ?? (typeof c.id === 'string' && c.id ? `${ytDlpUrl}&lc=${c.id}` : ytDlpUrl);
+        pushCollectorRecord(out, joinParts([c.text, c.body]), cUrl, ytDlpUrl);
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 function extractCollectorRecordsFromRoot(rawRoot, file, out) {
@@ -1523,17 +1949,54 @@ function getReportQuotes(entry) {
   for (let i = 0; i < parsed.length; i++) {
     const q = parsed[i];
     if (q.formatError || !q.link) continue;
-    const fullKey = compareKey(q.segments.join(' '));
-    if (fullKey.length < RESEARCH_TASK_RULES.quoteMinChars) continue;
-    out.push({ url: q.url, link: q.link, fullKey });
+    const joined = q.segments.join(' ');
+    if (!hasMinNonSpaceChars(normalizeQuote(joined))) continue;
+    out.push({ url: q.url, link: q.link, fullKey: compareKey(joined) });
   }
   entry.reportQuotes = out;
   return out;
 }
 
+function recordMatchesLink(rec, link) {
+  if (!rec || !link) return false;
+  if (rec.link && linksEqual(link, rec.link)) return true;
+  if (Array.isArray(rec.parentLinks) && rec.parentLinks.some(pl => linksEqual(link, pl))) return true;
+  if (rec.parentLink && linksEqual(link, rec.parentLink)) return true;
+  return false;
+}
+
+function findMatchingCollectorRecords(segKeys, files, reportSet) {
+  const matched = [];
+  for (let i = 0; i < files.length; i++) {
+    const { file, entry } = files[i];
+    if (!entry.isJson || reportSet.has(normWinPath(file))) continue;
+    if (!segKeys.some(k => entry.key.includes(k))) continue;
+    const recs = getCollectorRecords(file, entry);
+    for (let j = 0; j < recs.length; j++) {
+      const rec = recs[j];
+      if (!segKeys.every(k => rec.key.includes(k))) continue;
+      if (rec.isBareSubtitle && !rec.link) {
+        const base = path.win32.basename(file);
+        for (let s = 0; s < files.length; s++) {
+          if (files[s].file === file) continue;
+          for (const vid of getEntryYoutubeIds(files[s].entry)) {
+            if (base.includes(vid)) {
+              const u = ytWatchUrl(vid);
+              matched.push({ ...rec, url: u, link: { kind: 'youtube', id: vid, raw: u }, parentLinks: [] });
+            }
+          }
+        }
+      } else if (rec.link) {
+        matched.push(rec);
+      }
+    }
+  }
+  return matched;
+}
+
 // 最终答复「来源原话」的固定格式与出处配对核对：
 // - 只解析「来源原话」（Source quotes）小节；格式不符（缺出处行、空行隔开、无完整 http(s) 链接、译文写进 > 或「」）直接报 format_error；
-// - 配对优先级：a. 已验收综述报告（同一解析器）-> b. 已知采集器精确解析（本条链接或父帖链接均算通过）-> c. 未知格式不做错配判定；
+// - 配对优先级：a. 已验收综述报告（同一解析器，支持与采集器记录互认同一组主帖与评论链接）-> b. 已知采集器精确解析（本条链接或父帖/父链链接均算通过）-> c. 未知格式不做错配判定；
 // - 解析结果复用 quoteCache；产物没读全（skipped > 0）时不退回；内部任何异常只跳过配对并记一行日志。
 export function unverifiedQuoteLinks(text, dirs, log = () => {}, options) {
   try {
@@ -1573,14 +2036,24 @@ export function unverifiedQuoteLinks(text, dirs, log = () => {}, options) {
       const segKeys = q.segments.map(compareKey).filter(Boolean);
       if (!segKeys.length) continue;
 
-      // a. 已验收综述报告优先
+      // a. 已验收综述报告优先（若报告写评论链接、答复写主帖链接或反之，回到采集器记录核对是否属于同一组主帖与评论）
       const matchedReports = [];
       for (let i = 0; i < reportQuotes.length; i++) {
         const r = reportQuotes[i];
         if (segKeys.every(k => r.fullKey.includes(k))) matchedReports.push(r);
       }
       if (matchedReports.length) {
-        if (!matchedReports.some(r => linksEqual(q.link, r.link))) {
+        let reportOk = matchedReports.some(r => linksEqual(q.link, r.link));
+        if (!reportOk && q.link.kind === 'reddit' && !q.link.commentId) {
+          // 规范第 6 条：报告写某帖评论链接、答复只写该主帖链接时，结构上即为其主帖，直接通过。
+          reportOk = matchedReports.some(r => r.link.kind === 'reddit' && r.link.id === q.link.id && Boolean(r.link.commentId));
+        }
+        if (!reportOk) {
+          const collectorRecs = findMatchingCollectorRecords(segKeys, files, reportSet);
+          reportOk = collectorRecs.some(rec =>
+            recordMatchesLink(rec, q.link) && matchedReports.some(r => recordMatchesLink(rec, r.link)));
+        }
+        if (!reportOk) {
           const expected = matchedReports[0].url;
           const chars = [...q.text];
           const preview = chars.length > 30 ? `${chars.slice(0, 30).join('')}…` : q.text;
@@ -1600,34 +2073,9 @@ export function unverifiedQuoteLinks(text, dirs, log = () => {}, options) {
       // b. 已知采集器产物精确解析（原话本身不在产物里由 unverifiedQuotes 负责，这里跳过）
       const presentKeys = segKeys.filter(k => keys.some(fk => fk.includes(k)));
       if (!presentKeys.length) continue;
-      const matchedRecords = [];
-      for (let i = 0; i < files.length; i++) {
-        const { file, entry } = files[i];
-        if (!entry.isJson || reportSet.has(normWinPath(file))) continue;
-        if (!presentKeys.some(k => entry.key.includes(k))) continue;
-        const recs = getCollectorRecords(file, entry);
-        for (let j = 0; j < recs.length; j++) {
-          const rec = recs[j];
-          if (!presentKeys.every(k => rec.key.includes(k))) continue;
-          if (rec.isBareSubtitle && !rec.link) {
-            const base = path.win32.basename(file);
-            for (let s = 0; s < files.length; s++) {
-              if (files[s].file === file) continue;
-              for (const vid of getEntryYoutubeIds(files[s].entry)) {
-                if (base.includes(vid)) {
-                  const u = ytWatchUrl(vid);
-                  matchedRecords.push({ ...rec, url: u, link: { kind: 'youtube', id: vid, raw: u } });
-                }
-              }
-            }
-          } else if (rec.link) {
-            matchedRecords.push(rec);
-          }
-        }
-      }
+      const matchedRecords = findMatchingCollectorRecords(presentKeys, files, reportSet);
       if (!matchedRecords.length) continue; // c. 格式未知文件，不做错配判定
-      const ok = matchedRecords.some(r =>
-        linksEqual(q.link, r.link) || (r.parentLink && linksEqual(q.link, r.parentLink)));
+      const ok = matchedRecords.some(r => recordMatchesLink(r, q.link));
       if (!ok) {
         const expected = matchedRecords[0].url;
         const chars = [...q.text];

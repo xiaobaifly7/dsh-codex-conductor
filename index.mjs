@@ -5750,10 +5750,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 决定 A：派过综述单且已验收的，正式交付物是那份报告，最终答复要写出它的路径（文件名或完整路径）。
     const jobs = Object.values(entry.jobs ?? {});
     const reports = jobs.filter(job => job.accepted).flatMap(job => job.reports ?? []);
-    // 已验收综述单的正式报告及其逐字节相同副本（不纳入 scope 里的原始 .md 草稿）。
-    const acceptedReportFiles = [...new Set(
-      jobs.filter(job => job.accepted).flatMap(job => acceptedReports(job, entry.since ?? 0)),
-    )];
     const lower = String(text ?? '').toLowerCase();
     const report = reports.length && !reports.some(file => lower.includes(path.win32.basename(file).toLowerCase())) ? reports[0] : '';
     // 原话、固定格式与出处配对、全文完整链接核对要读盘：后台还有任务、小标题或状态已经不合格时不会退回，这时不读。
@@ -5761,7 +5757,53 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if ((headings.length || states.length || report) && !idle) return;
     const dirs = [...(entry.dirs ?? []), ...(entry.outputs ?? []).map(file => path.win32.dirname(file)),
       ...jobs.filter(job => !job.written).flatMap(job => job.dirs ?? [])];
-    const readOpts = { since: entry.since ?? 0, files: [...jobs.flatMap(job => job.written ?? []), ...acceptedReportFiles] };
+    const dirPrefixes = dirs
+      .filter(d => typeof d === 'string' && /^[A-Za-z]:[\\/]/.test(d))
+      .map(d => `${path.win32.normalize(d).replace(/[\\/]+$/, '').toLowerCase()}\\`);
+    const inDirs = (file) => typeof file === 'string' && /^[A-Za-z]:[\\/]/.test(file) &&
+      dirPrefixes.some(p => `${path.win32.normalize(file).toLowerCase()}\\`.startsWith(p));
+    // 已验收综述单的正式报告：每份报告只取一个代表文件（不把逐字节相同的副本重复塞进 readOpts.files，避免重复读盘和双计 16 MB 预算）；
+    // 若报告原件不在 dirs 内但有逐字节相同副本已在 dirs 内，优先复用目录内那份；readOpts.files 只补不在已读目录里的文件。
+    const since = entry.since ?? 0;
+    const statRecent = (f) => {
+      if (typeof f !== 'string' || !/^[A-Za-z]:[\\/]/.test(f)) return;
+      try { const s = statSync(f); return s.isFile() && Math.max(s.mtimeMs, s.birthtimeMs) >= since ? s : undefined; } catch { return; }
+    };
+    const acceptedReportFiles = [];
+    const seenReport = new Set();
+    for (const job of jobs) {
+      if (!job.accepted) continue;
+      const primaries = [...new Set(job.reports ?? [])];
+      const inDirCopies = [...new Set(job.copies ?? [])].filter(inDirs);
+      for (const p of primaries) {
+        const ps = statRecent(p);
+        if (!ps) continue;
+        const pKey = path.win32.normalize(p).toLowerCase();
+        if (seenReport.has(pKey)) continue;
+        let chosen = p;
+        if (!inDirs(p) && inDirCopies.length) {
+          const hitCopy = inDirCopies.find(c => {
+            const cs = statRecent(c);
+            if (!cs || cs.size !== ps.size) return false;
+            try { return readFileSync(p).equals(readFileSync(c)); } catch { return false; }
+          });
+          if (hitCopy) chosen = hitCopy;
+        }
+        seenReport.add(pKey);
+        seenReport.add(path.win32.normalize(chosen).toLowerCase());
+        acceptedReportFiles.push(chosen);
+      }
+    }
+    const extraFiles = [];
+    const seenExtra = new Set();
+    for (const f of [...jobs.flatMap(job => job.written ?? []), ...acceptedReportFiles]) {
+      if (typeof f !== 'string' || !/^[A-Za-z]:[\\/]/.test(f) || inDirs(f)) continue;
+      const k = path.win32.normalize(f).toLowerCase();
+      if (seenExtra.has(k)) continue;
+      seenExtra.add(k);
+      extraFiles.push(f);
+    }
+    const readOpts = { since, files: extraFiles };
     const logCheck = (line) => ctx.logger?.info?.(`[codex-conductor] ${line}`);
     const warnCheck = (line) => ctx.logger?.warn?.(`[codex-conductor] ${line}`);
     let hasFormattedQuotes = false;

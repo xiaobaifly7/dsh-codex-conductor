@@ -10629,6 +10629,88 @@ test('research final check isolates pairing errors so headings, states, report p
   }
 });
 
+test('research final check does not double-read or double-budget byte-identical report copies (0.9.228 review4)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-copy-budget-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const rawDir = path.join(dir, 'raw');
+    const repDir = path.join(dir, 'report');
+    const sessDir = path.join(dir, 'session');
+    mkdirSync(rawDir, { recursive: true });
+    mkdirSync(repDir, { recursive: true });
+    mkdirSync(sessDir, { recursive: true });
+    // 13 MB 原始产物 + 2 MB 已验收报告 + 2 MB 逐字节相同副本（若双计 = 17 MB > 16 MB 会导致 skipped > 0 静默放行；去重后 = 15 MB <= 16 MB）
+    const pad = 'x'.repeat(3.25 * 1024 * 1024);
+    for (let i = 0; i < 4; i++) {
+      writeFileSync(path.join(rawDir, `raw-${i}.json`), JSON.stringify({ pad }));
+    }
+    const repContent = [
+      '## 来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+      '',
+      'y'.repeat(2 * 1024 * 1024),
+    ].join('\n');
+    const repFile = path.join(repDir, 'zed-report.md');
+    const copyFile = path.join(sessDir, 'zed-report.md');
+    writeFileSync(repFile, repContent);
+    writeFileSync(copyFile, repContent);
+
+    const summaryTask = '任务：把已采集好的原始数据汇总成一份中文综述报告，写进 report/zed-report.md。';
+    const record = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核对完成' }], notes: 'ok' };
+    const source = {
+      job_id: 'J2', status: 'completed', finished_at: 1000, cwd: dir,
+      files_changed: [{ path: 'report/zed-report.md', change: 'added' }], files_changed_total: 1,
+      context: { owner: 'S1', task: summaryTask, acceptance: ['写完'], write: true },
+      structured: { summary: '写完', criteria: [{ criterion: '写完', status: 'met', evidence: '见文件' }], files_changed: ['report/zed-report.md'], deviations: [], unresolved: [], blockers: [] },
+    };
+    const steered = [];
+    const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '调研 Zed' }] } }];
+    const h = researchHarness({
+      config: {
+        workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
+        reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } },
+      },
+    });
+    const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    // 采集单产出 rawDir（13 MB）
+    await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [rawDir] }, { agent });
+    // 综述单产出 report/zed-report.md（2 MB），scope 里同时带会话副本 session/zed-report.md（2 MB 逐字节相同）
+    await h.tools.codex_run.execute({ ...RUN, task: summaryTask, write: true, cwd: dir, scope: [repFile, copyFile], required_writes: [repFile] }, { agent });
+    writeFileSync(repFile, repContent);
+    writeFileSync(copyFile, repContent);
+    for (let i = 0; i < 4; i++) {
+      writeFileSync(path.join(rawDir, `raw-${i}.json`), JSON.stringify({ pad }));
+    }
+    h.finals.J2 = source;
+    await h.tools.codex_review.execute({ job_id: 'J2', ...record }, { agent });
+
+    log.push({
+      type: 'assistant/message', time: 3, data: {
+        turn: 5, message: {
+          content: [{
+            type: 'text', text: [
+              '完整报告：`zed-report.md`',
+              '## 来源原话',
+              '> we actually had an agent just kind of one shot a decently good web GPU back end',
+              '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+              '## 已核实事实', '略',
+              '## 个人看法', '略',
+            ].join('\n'),
+          }],
+        },
+      },
+    });
+    h.handlers['agent/turn-stopping']({ agent, turn: 5 });
+    assert.equal(steered.length, 1, 'byte-identical copy must not push 15 MB corpus over 16 MB cap and skip checks');
+    const msg = steered[0].content[0].text;
+    assert.match(msg, /4fj9CynHK64/, 'pairing catches mismatch against report');
+    assert.match(msg, /-mQdbA58Ysk/, 'link check catches fabricated video ID');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('pending research entries left by 0.9.225 get a since on load: the earliest research dispatch, else the load time with a log line (0.9.226 review suggestion 3)', async () => {
   const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-research-legacy-'));
   researchStateDirs.push(stateDir);

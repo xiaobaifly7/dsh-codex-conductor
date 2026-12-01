@@ -1482,3 +1482,534 @@ test('fixed-format quote pairing: e2e8 mismatch, e2e12 fabrication, format error
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('fixed-format review4: FP-1..FP-7, FN-1..FN-6, HN multi-para HTML, new extractors, Reddit comment IDs, and 12 non-space char threshold', () => {
+  const {
+    parseFormattedQuotes,
+    sourceQuotes,
+    unverifiedQuotes,
+    unverifiedLinks,
+    unverifiedQuoteLinks,
+  } = researchMod;
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-research-r4-'));
+  try {
+    if (!/^[A-Za-z]:[\\/]/.test(dir)) return;
+    const rawDir = path.join(dir, 'raw');
+    const repDir = path.join(dir, 'rep');
+    mkdirSync(rawDir, { recursive: true });
+    mkdirSync(repDir, { recursive: true });
+
+    // 基础采集产物（覆盖 engine.json、HN 多段 HTML、Reddit 评论父链、X supplement/GraphQL、YouTube collection/yt-dlp、HN stories-selected）
+    writeFileSync(path.join(rawDir, 'engine.json'), JSON.stringify({
+      items_by_source: {
+        youtube: [
+          {
+            item_id: '4fj9CynHK64',
+            url: 'https://www.youtube.com/watch?v=4fj9CynHK64',
+            title: 'How we got GPUI into the browser',
+            body: 'we actually had an agent just kind of one shot a decently good web GPU back end',
+          },
+          {
+            item_id: 'D4w2RdU7kxc',
+            url: 'https://www.youtube.com/watch?v=D4w2RdU7kxc',
+            title: 'Zed Deep Dive',
+            body: 'Another unrelated Zed video about fast editing and git integration.',
+          },
+          {
+            item_id: '-k9B7KA50aU',
+            url: 'https://www.youtube.com/watch?v=-k9B7KA50aU',
+            title: 'HTMX 4 hx-download',
+            body: 'This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+          },
+        ],
+        x: [
+          {
+            item_id: '2126907519528567024',
+            url: 'https://x.com/akai_inu/status/2126907519528567024',
+            author: 'akai_inu',
+            body: '『htmx』というより「HTML中心」の設計思想がいいと思います。',
+          },
+          {
+            item_id: '2126810374037287055',
+            url: 'https://x.com/TheReyckoAgain/status/2126810374037287055',
+            author: 'TheReyckoAgain',
+            body: 'Opinionated frameworks are hard to maintain in large teams. My view on editors changed completely after trying Zed.',
+          },
+        ],
+      },
+    }));
+
+    // HN 多段 HTML 评论（含 <p> / <i> / <a> / HTML 实体）+ 同会话另一条真实 HN 帖
+    writeFileSync(path.join(rawDir, 'hn-tree-50413769.json'), JSON.stringify({
+      story_id: '50413769',
+      hn_url: 'https://news.ycombinator.com/item?id=50413769',
+      nodes: [
+        {
+          id: '50416830',
+          type: 'comment',
+          author: 'LoganDark',
+          text: 'More than users, too. SMS 2FA encourages services to omit <i>higher security</i> checks because it&#x27;s easy to steal a phone.<p>A service I use recently introduced mandatory two-step verification at <a href="https:&#x2F;&#x2F;example.org&#x2F;2fa" rel="nofollow">https:&#x2F;&#x2F;example.org&#x2F;2fa</a> and now you can bypass it.',
+        },
+        {
+          id: '50415319',
+          type: 'comment',
+          author: 'zdragnar',
+          text: 'From their documentation:<p>&gt; It does not provide security guarantees in the presence of malicious code.',
+        },
+        {
+          id: '50620391',
+          type: 'comment',
+          author: 'giancarlostoro',
+          text: 'Finally, I have wanted to use it but felt awkward that it was inside the editors repo.',
+        },
+      ],
+    }));
+    writeFileSync(path.join(rawDir, 'hn-tree-50497196.json'), JSON.stringify({
+      story_id: '50497196',
+      hn_url: 'https://news.ycombinator.com/item?id=50497196',
+      nodes: [
+        { id: '50497196', type: 'story', title: 'Another unrelated HN story about Deno runtime benchmarks' },
+      ],
+    }));
+
+    // Reddit 评论父链（主帖 1y9b15n -> 父评 c1parent01 -> 子评 c2child002；以及同帖另一条无关兄弟评 c3sibling3）
+    writeFileSync(path.join(rawDir, 'merged-1y9b15n.json'), JSON.stringify({
+      platform: 'Reddit',
+      root_id: 't3_1y9b15n',
+      records: [
+        {
+          platform: 'Reddit',
+          id: 'c1parent01',
+          fullname: 't1_c1parent01',
+          parent_id: 't3_1y9b15n',
+          url: 'https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c1parent01/',
+          text: 'Parent comment discussing server rendered HTML and progressive enhancement.',
+        },
+        {
+          platform: 'Reddit',
+          id: 'c2child002',
+          fullname: 't1_c2child002',
+          parent_id: 't1_c1parent01',
+          url: 'https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c2child002/',
+          text: 'I like doing as much as possible in HTML and CSS, and then using Stimulus.js to add richness.',
+        },
+        {
+          platform: 'Reddit',
+          id: 'c3sibling3',
+          fullname: 't1_c3sibling3',
+          parent_id: 't3_1y9b15n',
+          url: 'https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c3sibling3/',
+          text: 'Completely separate sibling comment discussing Alpine.js tradeoffs in Django.',
+        },
+      ],
+    }));
+
+    // 短于 12 非空字符（"Zed is fast!" = 12 含空 / 10 非空）+ 他人长推包含该短句
+    writeFileSync(path.join(rawDir, 'x-short.json'), JSON.stringify({
+      ok: true,
+      data: [
+        { id: '2126833503988068394', author: '_watzon', url: 'https://x.com/_watzon/status/2126833503988068394', text: 'Zed is fast!' },
+        { id: '2126999999999999999', author: 'other', url: 'https://x.com/other/status/2126999999999999999', text: 'I think Zed is fast! Very fast indeed in daily Rust work.' },
+      ],
+    }));
+
+    // --- FP-1: 规范兼容的无括号译文行（译文：/翻译：/中文大意：/Translation:）含「」不误退 ---
+    const fp1 = [
+      '## 来源原话',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '译文：他评价这个「面向 HTMX 4 的文件下载扩展功能」在实践中非常顺手。',
+      '翻译：另一个「不带括号的中文翻译注释说明」也不应被当成原话。',
+      '中文大意：总结「无需括号包裹的中文大意补充说明」同样直接跳过。',
+      'Translation: Notes on 「an unparenthesized English translation line」 are skipped too.',
+      '## 已核实事实', '略', '## 个人看法', '略',
+    ].join('\n');
+    assert.equal(parseFormattedQuotes(fp1).length, 1, 'FP-1 parses only the blockquote');
+    assert.deepEqual(unverifiedQuotes(fp1, [rawDir]), [], 'FP-1 unverifiedQuotes');
+    assert.deepEqual(unverifiedQuoteLinks(fp1, [rawDir]), [], 'FP-1 unverifiedQuoteLinks');
+
+    // --- FP-2: 单行写法原话内部套「」与『』正常解析并通过；同行两条独立单行仍判格式不符 ---
+    const fp2 = [
+      '## 来源原话',
+      '「『htmx』というより「HTML中心」の設計思想がいいと思います。」— @akai_inu · 2026-11-29 · https://x.com/akai_inu/status/2126907519528567024',
+      '## 已核实事实', '略', '## 个人看法', '略',
+    ].join('\n');
+    const fp2Parsed = parseFormattedQuotes(fp2);
+    assert.equal(fp2Parsed.length, 1, 'FP-2 parsed 1');
+    assert.equal(fp2Parsed[0].formatError, null, 'FP-2 no formatError');
+    assert.deepEqual(unverifiedQuotes(fp2, [rawDir]), [], 'FP-2 unverifiedQuotes');
+    assert.deepEqual(unverifiedQuoteLinks(fp2, [rawDir]), [], 'FP-2 unverifiedQuoteLinks');
+    const twoInlineSameLine = [
+      '## 来源原话',
+      '「we actually had an agent just kind of one shot a decently good web GPU back end」— https://www.youtube.com/watch?v=4fj9CynHK64 「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '## 已核实事实', '略',
+    ].join('\n');
+    assert.equal(unverifiedQuoteLinks(twoInlineSameLine, [rawDir])[0]?.kind, 'format_error', 'two single-line quotes on one line still rejected');
+
+    // --- FP-3: 单行写法各种列表与编号前缀（- 、* 、1. 、1、无空格、1．、1）、(1)、（1））均通过 ---
+    const fp3 = [
+      '## 来源原话',
+      '- 「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '* 「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '1. 「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '1、「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '2．「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '3）「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '(1) 「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '（2）「This is a really nice extension for HTMX 4 when it comes to actually downloading content.」— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '## 已核实事实', '略', '## 个人看法', '略',
+    ].join('\n');
+    assert.equal(parseFormattedQuotes(fp3).length, 8, 'FP-3 parses all 8 prefix variants');
+    assert.deepEqual(unverifiedQuoteLinks(fp3, [rawDir]), [], 'FP-3 all pass');
+
+    // --- FN-1: > Opinion... / > My view... 不截断「来源原话」小节，后续错配与格式错误全检出 ---
+    const fn1 = [
+      '## 来源原话',
+      '> Opinionated frameworks are hard to maintain in large teams.',
+      '— @TheReyckoAgain · 2026-11-28 · https://x.com/TheReyckoAgain/status/2126810374037287055',
+      '',
+      '> My view on editors changed completely after trying Zed.',
+      '— @TheReyckoAgain · 2026-11-28 · https://x.com/TheReyckoAgain/status/2126810374037287055',
+      '',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '## 已核实事实', '略', '## 个人看法', '略',
+    ].join('\n');
+    const fn1Issues = unverifiedQuoteLinks(fn1, [rawDir]);
+    assert.equal(parseFormattedQuotes(fn1).length, 4, 'FN-1 parses all 4 quotes');
+    assert.equal(fn1Issues.filter(x => x.kind === 'mismatch').length, 1, 'FN-1 catches mismatch');
+    assert.equal(fn1Issues.filter(x => x.kind === 'format_error').length, 1, 'FN-1 catches missing attr');
+
+    // --- FN-2: 开头目录 `- 来源原话 / - 已核实事实` 与编号目录不干扰定位正文小节 ---
+    const fn2 = [
+      '本答复按以下结构组织：',
+      '- 来源原话（核心原声）',
+      '- 已核实事实（时间线与数据）',
+      '- 个人看法',
+      '',
+      '## 一、来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 二、已核实事实', '略', '## 三、个人看法', '略',
+    ].join('\n');
+    const fn2Issues = unverifiedQuoteLinks(fn2, [rawDir]);
+    assert.equal(fn2Issues.length, 1, 'FN-2 locates body section and catches mismatch');
+    assert.equal(fn2Issues[0].kind, 'mismatch');
+    assert.equal(fn2Issues[0].expected, 'https://www.youtube.com/watch?v=4fj9CynHK64');
+
+    const fn2NumberedToc = [
+      '目录：',
+      '1. 来源原话',
+      '2. 已核实事实',
+      '3. 个人看法',
+      '',
+      '## 一、来源原话',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 二、已核实事实', '略',
+    ].join('\n');
+    assert.equal(unverifiedQuoteLinks(fn2NumberedToc, [rawDir])[0]?.kind, 'mismatch', 'FN-2 numbered TOC also locates body section');
+
+    // --- FP-4: **来源原话** 有确定层级，遇 **采集覆盖与说明** 结束；而 ## 一、来源原话 内 **X 平台** 不提前结束 ---
+    const fp4 = [
+      '**来源原话**',
+      '> This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=-k9B7KA50aU',
+      '',
+      '**采集覆盖与说明**',
+      '本轮重点核对了「官方文档与社区高赞评论的交叉印证」情况。',
+      '',
+      '**已核实事实**', '略', '**个人看法**', '略',
+    ].join('\n');
+    assert.equal(parseFormattedQuotes(fp4).length, 1, 'FP-4 ends bold section at next bold heading');
+    assert.deepEqual(unverifiedQuotes(fp4, [rawDir]), [], 'FP-4 unverifiedQuotes');
+    assert.deepEqual(unverifiedQuoteLinks(fp4, [rawDir]), [], 'FP-4 unverifiedQuoteLinks');
+
+    const atxWithBoldSub = [
+      '## 一、来源原话',
+      '**YouTube 平台**',
+      '> we actually had an agent just kind of one shot a decently good web GPU back end',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 二、已核实事实', '略',
+    ].join('\n');
+    assert.equal(unverifiedQuoteLinks(atxWithBoldSub, [rawDir])[0]?.kind, 'mismatch', 'bold label inside ## section does not end ## section');
+
+    // --- FN-3: HN 多段 HTML 评论（<p>/<i>/<a>/HTML实体）多段 > 配错仍被检出，配对通过 ---
+    const hnMultiWrong = [
+      '## 来源原话',
+      "> More than users, too. SMS 2FA encourages services to omit higher security checks because it's easy to steal a phone.",
+      '>',
+      '> A service I use recently introduced mandatory two-step verification at https://example.org/2fa and now you can bypass it.',
+      '— LoganDark · 2026-11-08 · https://news.ycombinator.com/item?id=50497196',
+      '## 已核实事实', '略',
+    ].join('\n');
+    assert.deepEqual(unverifiedQuotes(hnMultiWrong, [rawDir]), [], 'HN HTML quote text verified');
+    const hnMultiIssues = unverifiedQuoteLinks(hnMultiWrong, [rawDir]);
+    assert.equal(hnMultiIssues.length, 1, 'FN-3 catches HN multi-para mismatch');
+    assert.equal(hnMultiIssues[0].kind, 'mismatch');
+    assert.equal(hnMultiIssues[0].expected, 'https://news.ycombinator.com/item?id=50416830');
+    const hnMultiRight = hnMultiWrong.replace('50497196', '50413769');
+    assert.deepEqual(unverifiedQuoteLinks(hnMultiRight, [rawDir]), [], 'HN multi-para with parent story link passes');
+    const hnNestedGtWrong = [
+      '## 来源原话',
+      '> From their documentation:',
+      '>',
+      '> > It does not provide security guarantees in the presence of malicious code.',
+      '— zdragnar · 2026-11-08 · https://news.ycombinator.com/item?id=50497196',
+      '## 已核实事实', '略',
+    ].join('\n');
+    assert.equal(unverifiedQuoteLinks(hnNestedGtWrong, [rawDir])[0]?.expected, 'https://news.ycombinator.com/item?id=50415319', 'HN <p>&gt; nested blockquote mismatch caught');
+
+    // --- FP-6: 已验收报告附评论链接、答复附主帖链接（及反向）均通过；无关链接仍报错配 ---
+    const repComment = path.join(repDir, 'rep-comment.md');
+    writeFileSync(repComment, [
+      '## 来源原话',
+      '> Finally, I have wanted to use it but felt awkward that it was inside the editors repo.',
+      '— giancarlostoro · 2026-11-23 · https://news.ycombinator.com/item?id=50620391',
+    ].join('\n'));
+    const ansStory = [
+      '## 来源原话',
+      '> Finally, I have wanted to use it but felt awkward that it was inside the editors repo.',
+      '— giancarlostoro · 2026-11-23 · https://news.ycombinator.com/item?id=50619103',
+      '## 已核实事实', '略',
+    ].join('\n');
+    // 注意 50620391 在 hn-tree-50413769.json 中父帖是 50413769
+    const ansRealStory = ansStory.replace('50619103', '50413769');
+    assert.deepEqual(unverifiedQuoteLinks(ansRealStory, [rawDir], () => {}, { reports: [repComment] }), [], 'FP-6 report=comment answer=parent passes');
+    // 反向：报告附主帖链接，答复附评论链接
+    const repStory = path.join(repDir, 'rep-story.md');
+    writeFileSync(repStory, [
+      '## 来源原话',
+      '> Finally, I have wanted to use it but felt awkward that it was inside the editors repo.',
+      '— giancarlostoro · 2026-11-23 · https://news.ycombinator.com/item?id=50413769',
+    ].join('\n'));
+    const ansComment = ansStory.replace('50619103', '50620391');
+    assert.deepEqual(unverifiedQuoteLinks(ansComment, [rawDir], () => {}, { reports: [repStory] }), [], 'FP-6 reverse report=parent answer=comment passes');
+    // 错配另一条无关主帖仍被拦
+    const ansWrongStory = ansStory.replace('50619103', '50497196');
+    assert.equal(unverifiedQuoteLinks(ansWrongStory, [rawDir], () => {}, { reports: [repComment] })[0]?.kind, 'mismatch', 'FP-6 unrelated story still mismatches');
+
+    // --- FN-4: > **「原文」** / > “原文” 去外层加粗和引号后参与配对，错配被拦 ---
+    const fn4 = [
+      '## 来源原话',
+      '> **「we actually had an agent just kind of one shot a decently good web GPU back end」**',
+      '— Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '',
+      '> **“This is a really nice extension for HTMX 4 when it comes to actually downloading content.”**',
+      '— BugBytes · 2026-11-09 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '## 已核实事实', '略',
+    ].join('\n');
+    const fn4Issues = unverifiedQuoteLinks(fn4, [rawDir]);
+    assert.equal(fn4Issues.length, 2, 'FN-4 catches both bold-wrapped quoted blockquotes');
+    assert.equal(fn4Issues[0].expected, 'https://www.youtube.com/watch?v=4fj9CynHK64');
+    assert.equal(fn4Issues[1].expected, 'https://www.youtube.com/watch?v=-k9B7KA50aU');
+
+    // --- FN-5: 列表前缀块引用 1. > ... / - > ... 必须核对且不合并相邻项 ---
+    const fn5 = [
+      '## 来源原话',
+      '1. > we actually had an agent just kind of one shot a decently good web GPU back end',
+      '   — Zed Industries · 2026-11-24 · https://www.youtube.com/watch?v=D4w2RdU7kxc',
+      '- > This is a really nice extension for HTMX 4 when it comes to actually downloading content.',
+      '2. > Completely fabricated blockquote inside a numbered list item that is nowhere in products.',
+      '   — Ghost · 2026-11-24 · https://www.youtube.com/watch?v=4fj9CynHK64',
+      '## 已核实事实', '略',
+    ].join('\n');
+    assert.equal(parseFormattedQuotes(fn5).length, 3, 'FN-5 parses all 3 list-prefixed blockquotes');
+    const fn5Q = unverifiedQuotes(fn5, [rawDir]);
+    assert.equal(fn5Q.length, 1, 'FN-5 unverifiedQuotes catches fabricated quote');
+    const fn5Issues = unverifiedQuoteLinks(fn5, [rawDir]);
+    assert.equal(fn5Issues.filter(x => x.kind === 'mismatch').length, 1, 'FN-5 catches mismatch on item 1');
+    assert.equal(fn5Issues.filter(x => x.kind === 'format_error').length, 1, 'FN-5 catches missing attr on item 2');
+
+    // --- R2: Reddit 评论 ID 核对（本条 cid、父链祖先 cid、主帖 URL 通过；编造 cid 与兄弟 cid 被拦） ---
+    const redditBase = (url) => [
+      '## 来源原话',
+      '> I like doing as much as possible in HTML and CSS, and then using Stimulus.js to add richness.',
+      `— CuriousCapsicum · 2026-12-01 · ${url}`,
+      '## 已核实事实', '略',
+    ].join('\n');
+    // 本条评论链接 -> 通过
+    assert.deepEqual(unverifiedQuoteLinks(redditBase('https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c2child002/'), [rawDir]), []);
+    assert.deepEqual(unverifiedLinks(redditBase('https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c2child002/'), [rawDir]), []);
+    // 父链祖先评论链接 -> 通过
+    assert.deepEqual(unverifiedQuoteLinks(redditBase('https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c1parent01/'), [rawDir]), []);
+    // 主帖链接（无 commentId）-> 通过（规范第 6 条）
+    assert.deepEqual(unverifiedQuoteLinks(redditBase('https://www.reddit.com/r/htmx/comments/1y9b15n/htmx_thread/'), [rawDir]), []);
+    // 编造评论 ID -> 配对和全文链接都拦住
+    const redditFake = redditBase('https://www.reddit.com/r/htmx/comments/1y9b15n/comment/FAKE999999999/');
+    assert.equal(unverifiedLinks(redditFake, [rawDir]).length, 1, 'fabricated Reddit cid caught by unverifiedLinks');
+    assert.equal(unverifiedQuoteLinks(redditFake, [rawDir])[0]?.kind, 'mismatch', 'fabricated Reddit cid caught by unverifiedQuoteLinks');
+    // 同帖无关兄弟评论 ID -> 配对判错配
+    const redditSibling = redditBase('https://www.reddit.com/r/htmx/comments/1y9b15n/comment/c3sibling3/');
+    assert.equal(unverifiedQuoteLinks(redditSibling, [rawDir])[0]?.kind, 'mismatch', 'unrelated sibling Reddit cid caught as mismatch');
+
+    // --- R4: 12 字符下限统一去空白口径（FP-7 无误报）+ 短原话完整链接仍走全文链接核对 ---
+    const fp7 = [
+      '## 来源原话',
+      '> Zed is fast!',
+      '— @_watzon · 2026-11-29 · https://x.com/_watzon/status/2126833503988068394',
+      '## 已核实事实', '略',
+    ].join('\n');
+    assert.deepEqual(sourceQuotes(fp7), [], '10 non-space chars skipped by sourceQuotes');
+    assert.deepEqual(parseFormattedQuotes(fp7), [], '10 non-space chars skipped by parseFormattedQuotes');
+    assert.deepEqual(unverifiedQuoteLinks(fp7, [rawDir]), [], 'FP-7 no false mismatch');
+    const shortWithFakeUrl = [
+      '## 来源原话',
+      '> Zed is fast',
+      '— Zed · 2026-11-24 · https://www.youtube.com/watch?v=-mQdbA58Ysk',
+      '## 已核实事实', '略',
+    ].join('\n');
+    assert.deepEqual(unverifiedLinks(shortWithFakeUrl, [rawDir]), ['-mQdbA58Ysk'], 'short quote URL still verified by unverifiedLinks');
+
+    // --- R1: 新采集器提取器（x-reply-trees-supplement / GraphQL quoted / youtube-collection / yt-dlp jsonl / hn stories-selected / MCP CRLF） ---
+    const extDir = path.join(dir, 'ext');
+    mkdirSync(extDir, { recursive: true });
+    writeFileSync(path.join(extDir, 'x-reply-trees-supplement.json'), JSON.stringify({
+      threads: [
+        {
+          tweet_id: '2125679364209549759',
+          author: 'undefinedKi',
+          url: 'https://x.com/undefinedKi/status/2125679364209549759',
+          root_text: 'Python is slowly dying and teams are moving hot services to Rust.',
+          replies: [
+            {
+              id: '2126250582235349229',
+              author: 'theabhimanyu',
+              in_reply_to: '2125679364209549759',
+              url: 'https://x.com/theabhimanyu/status/2126250582235349229',
+              text: '@undefinedKi The death of Python is inevitable. People will use what they like :)',
+            },
+          ],
+        },
+        {
+          tweet_id: '2126687972250828988',
+          author: 'otheruser',
+          url: 'https://x.com/otheruser/status/2126687972250828988',
+          root_text: 'Unrelated X thread discussing browser benchmarks and compilers.',
+          replies: [],
+        },
+      ],
+    }));
+    writeFileSync(path.join(extDir, 'x-graphql-quoted.json'), JSON.stringify({
+      responses: [{
+        body: {
+          data: {
+            threaded_conversation_with_injections_v2: {
+              instructions: [{
+                entries: [{
+                  content: {
+                    itemContent: {
+                      tweet_results: {
+                        result: {
+                          rest_id: '2127000000000000001',
+                          legacy: { full_text: 'Main tweet quoting an important engineering insight below.' },
+                          quoted_status_result: {
+                            result: {
+                              rest_id: '2127000000000000002',
+                              legacy: { full_text: 'Quoted status verbatim text about zero-copy parsing in Rust.' },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                }],
+              }],
+            },
+          },
+        },
+      }],
+    }));
+    writeFileSync(path.join(extDir, 'youtube-collection.json'), JSON.stringify({
+      verified_in_window_videos: [
+        { video_id: 'TvsF67C2F54', url: 'https://www.youtube.com/watch?v=TvsF67C2F54', title: 'How to Ship Millions of Lines of Agent-Written Code', description: 'Jarred Sumner explains Bun ahead-of-time compilation strategy.' },
+        { video_id: 'zDw_DxM5GlI', url: 'https://www.youtube.com/watch?v=zDw_DxM5GlI', title: 'Another Runtime Comparison Video' },
+      ],
+      transcripts: {
+        TvsF67C2F54: {
+          video_id: 'TvsF67C2F54',
+          url: 'https://www.youtube.com/watch?v=TvsF67C2F54',
+          segments: [
+            { text: 'So instead, what if we just make JavaScript faster', start: 10, duration: 2 },
+            { text: 'with an ahead of time compiler inside Bun.', start: 12, duration: 3 },
+          ],
+        },
+      },
+      comments: {
+        TvsF67C2F54: {
+          video_id: 'TvsF67C2F54',
+          url: 'https://www.youtube.com/watch?v=TvsF67C2F54',
+          comments: [
+            { id: 'UgyZ1', url: 'https://www.youtube.com/watch?v=TvsF67C2F54&lc=UgyZ1', text: 'What the hell are you doing is still my favorite debugging prompt.' },
+          ],
+        },
+      },
+    }));
+    writeFileSync(path.join(extDir, 'youtube-video-frhijIVeiXM.raw.jsonl'), `${JSON.stringify({
+      id: 'frhijIVeiXM',
+      webpage_url: 'https://www.youtube.com/watch?v=frhijIVeiXM',
+      channel_id: 'UC123',
+      title: 'Rust vs Go: Can Bun Beat Microsoft TypeScript Compiler',
+      description: 'Deep dive into Rust rewrites from yt-dlp raw jsonl output.',
+    })}\n`);
+    writeFileSync(path.join(extDir, 'stories-selected.json'), JSON.stringify({
+      platform: 'Hacker News',
+      records: [
+        {
+          platform: 'Hacker News',
+          id: '50413769',
+          hn_url: 'https://news.ycombinator.com/item?id=50413769',
+          external_url: 'https://goldstein.lol/posts/deno-security/',
+          title: "I'm not a fan of Deno's security model (2024)",
+        },
+      ],
+    }));
+    writeFileSync(path.join(extDir, 'mcp-crlf.json'), JSON.stringify({
+      result: {
+        content: [{
+          text: '### Result\r\n' + JSON.stringify({
+            url: 'https://www.reddit.com/r/rust/comments/1y9999a/crlf_post/',
+            responses: [{
+              comments: [{
+                attributes: { thingid: 't1_crlf001', postid: 't3_1y9999a', permalink: '/r/rust/comments/1y9999a/comment/crlf001/' },
+                body: 'MCP response wrapped with Windows CRLF line endings should still extract cleanly.',
+              }],
+            }],
+          }) + '\r\n### Ran Playwright code\r\n...',
+        }],
+      },
+    }));
+
+    const extWrong = [
+      '## 来源原话',
+      '> @undefinedKi The death of Python is inevitable. People will use what they like :)',
+      '— @theabhimanyu · https://x.com/otheruser/status/2126687972250828988',
+      '> Quoted status verbatim text about zero-copy parsing in Rust.',
+      '— @other · https://x.com/otheruser/status/2126687972250828988',
+      '> So instead, what if we just make JavaScript faster with an ahead of time compiler inside Bun.',
+      '— Channel · https://www.youtube.com/watch?v=zDw_DxM5GlI',
+      '> What the hell are you doing is still my favorite debugging prompt.',
+      '— Commenter · https://www.youtube.com/watch?v=zDw_DxM5GlI',
+      '> Deep dive into Rust rewrites from yt-dlp raw jsonl output.',
+      '— Channel · https://www.youtube.com/watch?v=zDw_DxM5GlI',
+      "> I'm not a fan of Deno's security model (2024)",
+      '— HN · https://www.youtube.com/watch?v=zDw_DxM5GlI',
+      '> MCP response wrapped with Windows CRLF line endings should still extract cleanly.',
+      '— Reddit · https://www.youtube.com/watch?v=zDw_DxM5GlI',
+      '## 已核实事实', '略',
+    ].join('\n');
+    const extIssues = unverifiedQuoteLinks(extWrong, [extDir]);
+    assert.equal(extIssues.length, 7, `all 7 new extractor sources catch mismatches: ${JSON.stringify(extIssues)}`);
+    assert.equal(extIssues[0].expected, 'https://x.com/theabhimanyu/status/2126250582235349229');
+    assert.equal(extIssues[1].expected, 'https://x.com/i/status/2127000000000000002');
+    assert.equal(extIssues[2].expected, 'https://www.youtube.com/watch?v=TvsF67C2F54');
+    assert.equal(extIssues[3].expected, 'https://www.youtube.com/watch?v=TvsF67C2F54&lc=UgyZ1');
+    assert.equal(extIssues[4].expected, 'https://www.youtube.com/watch?v=frhijIVeiXM');
+    assert.equal(extIssues[5].expected, 'https://news.ycombinator.com/item?id=50413769');
+    assert.equal(extIssues[6].expected, 'https://www.reddit.com/r/rust/comments/1y9999a/comment/crlf001/');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
