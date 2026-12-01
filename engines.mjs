@@ -47,6 +47,55 @@ export function verifyEngine(requested, source, cfg) {
 
 const samePath = (a, b) => path.win32.resolve(a).toLowerCase() === path.win32.resolve(b).toLowerCase();
 
+// DSH agy 账号池额度停用阈值（与 DSH agy-link isAccountEligible 一致）：5 小时剩余 <=10% 或周剩余 <=5% 时停用该号。
+export const QUOTA_BENCH_5H = 0.10;
+export const QUOTA_BENCH_WEEKLY = 0.05;
+// 动态 Gemini 并发上限档位阈值（均为 0..1 的剩余比例，按所有可用账号的最高 5 小时剩余与周剩余合计判定）：
+// - 健康（healthy）：存在可用号 5h >40% 且可用号周额度合计 >60% -> 使用配置值 maxGeminiRunningJobs
+// - 偏紧（tight）：可用号最高 5h 在 20%–40% 或周额度合计在 25%–60% -> 上限 8（与配置值取较小值）
+// - 临近停用（critical）：可用号最高 5h 在 10%–20% 或周额度合计 <25% -> 上限 3（与配置值取较小值）
+export const QUOTA_TIER_HEALTHY_5H = 0.40;
+export const QUOTA_TIER_HEALTHY_WEEKLY_SUM = 0.60;
+export const QUOTA_TIER_TIGHT_5H = 0.20;
+export const QUOTA_TIER_TIGHT_WEEKLY_SUM = 0.25;
+export const QUOTA_CAP_TIGHT = 8;
+export const QUOTA_CAP_CRITICAL = 3;
+
+const quotaFamily = (model) => (/argon/i.test(model ?? '') ? 'argon' : 'google');
+const quotaEntry = (account, family) => account.quotas?.[family] ?? (family === 'argon' ? account.quotas?.google : undefined);
+const quotaCleared = (account, family, q) => {
+  const cleared = account.quotaGateClearedAt?.[family];
+  return cleared !== undefined && (q.updatedAt ?? 0) <= cleared;
+};
+const quotaPending = (time, now) => !time || !(Date.parse(time) <= now);
+
+// 只读取额度和登录/冷却状态字段，绝不访问或输出 token、email 或其他凭据字段。
+function accountBenchState(account, family, now) {
+  const q = quotaEntry(account, family);
+  if (!q || quotaCleared(account, family, q)) return { benched5h: false, benchedWeekly: false, resetTime: null };
+  const benched5h = typeof q.remainingFraction === 'number' && q.remainingFraction <= QUOTA_BENCH_5H && quotaPending(q.resetTime, now);
+  const benchedWeekly = typeof q.weeklyFraction === 'number' && q.weeklyFraction <= QUOTA_BENCH_WEEKLY && quotaPending(q.weeklyResetTime, now);
+  const resetTime = typeof q.resetTime === 'string' && q.resetTime ? q.resetTime : null;
+  return { benched5h, benchedWeekly, resetTime };
+}
+
+function readPoolAccounts(file) {
+  const pool = JSON.parse(readFileSync(file, 'utf8'));
+  const dirOf = (a) => (typeof a?.dir === 'string' && a.dir ? a.dir : a?.systemHome === true ? homedir() : '');
+  const accounts = Array.isArray(pool?.accounts) ? pool.accounts.filter(dirOf).map((a) => ({ ...a, dir: dirOf(a) })) : [];
+  return { pool, accounts };
+}
+
+function poolEligibility(accounts, family, now) {
+  const candidates = accounts.filter((a) => a.enabled === true && !a.authRequired && !(a.cooldowns?.[family]?.cooldownUntil > now));
+  const benchStates = new Map(candidates.map((a) => [a, accountBenchState(a, family, now)]));
+  const usable = candidates.filter((a) => {
+    const state = benchStates.get(a);
+    return !state.benched5h && !state.benchedWeekly;
+  });
+  return { candidates, benchStates, usable };
+}
+
 // 只读 DSH agy 插件的账号池：每个账号有自己的 HOME 目录和代理，换号、冷却和额度由 DSH 插件维护，这里不写回。
 // home 是续接原会话时原账号的目录：agy 会话按 HOME 分开保存，续接只能回到原账号。
 // 选号按 DSH agy-link 的 isAccountEligible：启用、未要求重新登录、未冷却，额度组剩余不到 10% 或本周不到 5% 时等它重置。
@@ -55,19 +104,18 @@ const samePath = (a, b) => path.win32.resolve(a).toLowerCase() === path.win32.re
 // shortcut: 没管 DSH 进程内记的“不支持模型”名单和发现的模型目录，只看 pool.json；后备号确实不支持时 agy 报错。
 export function poolAccount(file, model, home) {
   let pool;
+  let accounts;
   try {
-    pool = JSON.parse(readFileSync(file, 'utf8'));
+    ({ pool, accounts } = readPoolAccounts(file));
   } catch (error) {
     throw new Error(`读取 DSH agy 账号池失败（${file}）：${error.message}`);
   }
-  const dirOf = (a) => (typeof a?.dir === 'string' && a.dir ? a.dir : a?.systemHome === true ? homedir() : '');
-  const accounts = Array.isArray(pool?.accounts) ? pool.accounts.filter(dirOf).map((a) => ({ ...a, dir: dirOf(a) })) : [];
   if (home) {
     const account = accounts.find((a) => samePath(a.dir, home));
     if (!account) throw new Error('原 Gemini 会话所在的 agy 账号已不在 DSH 账号池里，无法续接；请用 fresh: true 开新会话');
     return account;
   }
-  const family = /argon/i.test(model ?? '') ? 'argon' : 'google';
+  const family = quotaFamily(model);
   const now = Date.now();
   const base = (id) => String(id ?? '').trim().toLowerCase().replace(/\./g, '-').replace(/-(?:low|medium|high|xhigh|max)$/, '');
   const supports = (a) => {
@@ -77,21 +125,87 @@ export function poolAccount(file, model, home) {
     const listed = a.quotas?.[family]?.models;
     return !Array.isArray(listed) || !listed.length || listed.some((m) => base(m?.modelId) === base(model));
   };
-  const benched = (a) => {
-    const q = a.quotas?.[family] ?? (family === 'argon' ? a.quotas?.google : undefined);
-    const cleared = a.quotaGateClearedAt?.[family];
-    if (!q || (cleared !== undefined && (q.updatedAt ?? 0) <= cleared)) return false;
-    const pending = (time) => !time || !(Date.parse(time) <= now);
-    return (typeof q.remainingFraction === 'number' && q.remainingFraction <= 0.1 && pending(q.resetTime)) ||
-      (typeof q.weeklyFraction === 'number' && q.weeklyFraction <= 0.05 && pending(q.weeklyResetTime));
-  };
-  const usable = accounts.filter((a) => a.enabled === true && !a.authRequired && !(a.cooldowns?.[family]?.cooldownUntil > now) && !benched(a));
+  const { candidates, benchStates, usable } = poolEligibility(accounts, family, now);
   const pick = (list) => [pool.activeAccountIds?.[family], pool.lastActiveAccountId].map((id) => list.find((a) => a.id === id)).find(Boolean) ?? list[0];
   const account = pick(usable.filter(supports)) ?? pick(usable);
   if (!account) {
+    const only5hBenched = candidates.length > 0 && candidates.every((a) => {
+      const state = benchStates.get(a);
+      return state.benched5h && !state.benchedWeekly;
+    });
+    if (only5hBenched) {
+      const resetTimestamps = candidates
+        .map((a) => benchStates.get(a).resetTime)
+        .filter(Boolean)
+        .map((t) => Date.parse(t))
+        .filter((ms) => Number.isFinite(ms));
+      const futureResets = resetTimestamps.filter((ms) => ms > now);
+      const earliestMs = futureResets.length ? Math.min(...futureResets) : (resetTimestamps.length ? Math.min(...resetTimestamps) : NaN);
+      const resetDisplay = Number.isFinite(earliestMs)
+        ? `${new Date(earliestMs).toISOString()}（本地 ${new Date(earliestMs).toLocaleString('zh-CN', { hour12: false })}）`
+        : '未知';
+      throw new Error(`DSH agy 账号池里没有可用账号：没有能用 ${model || 'Gemini'} 的账号（所有启用且已登录账号目前均只因 5 小时额度停用，最近一次 5 小时额度重置时间：${resetDisplay}）；请先做其他获准工作，等到重置时间再派单。`);
+    }
     throw new Error(`DSH agy 账号池里没有可用账号：没有能用 ${model || 'Gemini'} 的账号（已停用、需要重新登录、在冷却中或额度不足）；请先在 DSH 的 agy 插件里处理账号`);
   }
   return account;
+}
+
+// 按 pool.json 中可用账号的 5 小时余量与周余量合计计算本单 Gemini 并发上限，取档位上限与配置值 maxGeminiRunningJobs 的较小值。
+// 读取 pool.json 失败时退回配置值并通过 warn 输出警告；绝不读取或输出 token / 凭据字段。
+export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.now() } = {}) {
+  const configured = configuredCap ?? null;
+  if (!file) {
+    return { tier: 'configured', label: '配置值', cap: configured, configured, tierCap: null, usableCount: null };
+  }
+  let accounts;
+  try {
+    ({ accounts } = readPoolAccounts(file));
+  } catch (error) {
+    warn?.(`[codex-conductor] 读取 DSH agy 账号池失败，Gemini 并发上限退回配置值 ${configured ?? '未设'}：${error.message}`);
+    return { tier: 'fallback', label: '回退配置', cap: configured, configured, tierCap: null, usableCount: null };
+  }
+  const family = quotaFamily(model);
+  const { usable } = poolEligibility(accounts, family, now);
+  if (!usable.length) {
+    return { tier: 'exhausted', label: '无可用账号', cap: 0, configured, tierCap: 0, usableCount: 0 };
+  }
+  const fiveHValues = [];
+  const weeklyValues = [];
+  for (const a of usable) {
+    const q = quotaEntry(a, family);
+    if (!q || quotaCleared(a, family, q)) continue;
+    if (typeof q.remainingFraction === 'number') {
+      fiveHValues.push(quotaPending(q.resetTime, now) ? q.remainingFraction : 1);
+    }
+    if (typeof q.weeklyFraction === 'number') {
+      weeklyValues.push(quotaPending(q.weeklyResetTime, now) ? q.weeklyFraction : 1);
+    }
+  }
+  const max5h = fiveHValues.length ? Math.max(...fiveHValues) : null;
+  const weeklySum = weeklyValues.length ? weeklyValues.reduce((sum, v) => sum + v, 0) : null;
+  let tier = 'healthy';
+  let label = '健康';
+  let tierCap = configured;
+  if ((max5h !== null && max5h < QUOTA_TIER_TIGHT_5H) || (weeklySum !== null && weeklySum < QUOTA_TIER_TIGHT_WEEKLY_SUM)) {
+    tier = 'critical';
+    label = '临近停用';
+    tierCap = QUOTA_CAP_CRITICAL;
+  } else if ((max5h !== null && max5h <= QUOTA_TIER_HEALTHY_5H) || (weeklySum !== null && weeklySum <= QUOTA_TIER_HEALTHY_WEEKLY_SUM)) {
+    tier = 'tight';
+    label = '偏紧';
+    tierCap = QUOTA_CAP_TIGHT;
+  }
+  const cap = configured == null ? tierCap : (tierCap == null ? configured : Math.min(configured, tierCap));
+  return { tier, label, cap, configured, tierCap, usableCount: usable.length };
+}
+
+export function formatQuotaCapLine(capInfo) {
+  if (!capInfo) return '';
+  const detail = capInfo.tier === 'fallback'
+    ? `读取账号池失败，实际上限 ${capInfo.cap ?? '未设'}，配置 ${capInfo.configured ?? '未设'}`
+    : `实际上限 ${capInfo.cap ?? '未设'}，配置 ${capInfo.configured ?? '未设'}`;
+  return `Gemini 并发上限档位：${capInfo.label}（${detail}）`;
 }
 
 // Codex 报额度用完时这一单结束的错误里带恢复时间（本机时区）：跨天写 try again at Nov 23rd, 2026 11:23 PM，当天只写 11:23 PM。
@@ -108,7 +222,7 @@ export function codexQuotaUntil(error, finishedAt) {
   return Number.isNaN(today) ? ended + 30 * 60_000 : today > ended ? today : today + 86_400_000;
 }
 
-export function geminiArgv(args, cfg) {
+export function geminiArgv(args, cfg, { warn, onQuotaCap } = {}) {
   if (!cfg.gemini?.command) throw new Error('Gemini 执行需要在插件中配置 gemini.command');
   // forceModel / forceEffort: the configured model and effort apply to every Gemini job, continued conversations included
   // (agy switches the model of a conversation it resumes).
@@ -122,10 +236,14 @@ export function geminiArgv(args, cfg) {
   // --agy-primary-home 是主账号的 HOME：没有租约时只用主账号，也在这里运行。
   const pool = cfg.gemini.accountPool;
   let pinned = null;
+  let capInfo = null;
   if (pool) {
     const account = poolAccount(pool, model ?? configured, args.conversation_id ? args.agy_home || homedir() : undefined);
     if (args.conversation_id) pinned = account.dir;
+    capInfo = geminiQuotaCap(pool, model ?? configured, cfg.maxGeminiRunningJobs, { warn });
+    onQuotaCap?.(capInfo);
   }
+  const effectiveCap = capInfo ? capInfo.cap : cfg.maxGeminiRunningJobs;
   const proxy = cfg.gemini.proxy;
   return ['--engine', 'gemini', '--agy-command', cfg.gemini.command,
     ...(effort ? ['--effort', effort] : []),
@@ -133,5 +251,5 @@ export function geminiArgv(args, cfg) {
     ...(pool ? ['--agy-pool', pool, '--agy-primary-home', homedir()] : []),
     ...(pinned ? ['--agy-home', pinned] : []),
     ...(proxy ? ['--agy-proxy', proxy] : []),
-    ...(cfg.maxGeminiRunningJobs == null ? [] : ['--max-engine-running', String(cfg.maxGeminiRunningJobs)])];
+    ...(effectiveCap == null ? [] : ['--max-engine-running', String(effectiveCap)])];
 }

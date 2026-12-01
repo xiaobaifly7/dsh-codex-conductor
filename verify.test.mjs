@@ -38,6 +38,7 @@ function harness({ source = sourceJob(), config = {}, running = false, jobs, ver
   const tools = {};
   const handlers = {};
   const calls = [];
+  const warnings = [];
   let guard;
   let payload;
   let finishBackground;
@@ -72,6 +73,7 @@ function harness({ source = sourceJob(), config = {}, running = false, jobs, ver
   process.env.LOCALAPPDATA = localAppData;
   try {
     apply({ tools: { register(tool) { tools[tool.name] = tool; }, guard(value) { guard = value; } },
+      logger: { warn(msg) { warnings.push(String(msg)); } },
       on(name, handler) { handlers[name] = handler; },
       ...(disposers ? { effect(setup) { const dispose = setup(); if (dispose) disposers.push(dispose); } } : {}),
       get(key) { return key === 'jobs' ? jobs : key === 'systemPrompt' && sections ? { section: s => sections.push(s) } : undefined; } },
@@ -81,7 +83,7 @@ function harness({ source = sourceJob(), config = {}, running = false, jobs, ver
     if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = previousLocalAppData;
   }
-  return { tools, calls, verify: (args = {}, caller = exec) => tools.codex_verify.execute({ job_id: 'SOURCE-1', ...args }, caller),
+  return { tools, calls, warnings, verify: (args = {}, caller = exec) => tools.codex_verify.execute({ job_id: 'SOURCE-1', ...args }, caller),
     guard: caller => guard(caller),
     execute: (caller, next) => handlers['tools/execute'](caller, next),
     start: () => calls.find(call => call.argv[0] === 'start'), payload: () => payload,
@@ -1397,4 +1399,272 @@ test('verification does not invent evidence paths for a non-host Gemini source',
   await h.verify();
   assert.match(h.payload().prompt, /原执行单没有证据目录/);
   assert.doesNotMatch(h.payload().prompt, /先查证据目录|\/SOURCE-1\/evidence|undefined/);
+});
+
+test('quota-aware Gemini concurrency cap adjusts by pool tier, respects smaller config cap, falls back on read error, and surfaces in receipt and codex_runtime', async (t) => {
+  const engines = await import('./engines.mjs');
+  assert.equal(typeof engines.geminiQuotaCap, 'function', 'engines.mjs must export geminiQuotaCap');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quota-cap-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const accountPool = path.join(dir, 'pool.json');
+  const later5h = new Date(Date.now() + 3600e3).toISOString();
+  const laterWeek = new Date(Date.now() + 5 * 86400e3).toISOString();
+  const secretToken = 'sk-secret-pool-token-999';
+  const makePool = (accounts) => ({
+    version: 1,
+    activeAccountIds: { google: accounts[0]?.id },
+    accounts: [
+      ...accounts.map(a => ({ enabled: true, accessToken: secretToken, email: 'hidden@example.com', ...a })),
+      // Logged-out / disabled accounts must be ignored when computing quota tiers.
+      { id: 'acc_auth_req', systemHome: true, enabled: true, authRequired: true, accessToken: secretToken,
+        quotas: { google: { remainingFraction: 1, resetTime: later5h, weeklyFraction: 1, weeklyResetTime: laterWeek } } },
+      { id: 'acc_disabled', dir: 'D:\\pool\\off', enabled: false,
+        quotas: { google: { remainingFraction: 1, resetTime: later5h, weeklyFraction: 1, weeklyResetTime: laterWeek } } },
+    ],
+  });
+  const dispatchWith = async (poolObj, maxGeminiRunningJobs) => {
+    writeFileSync(accountPool, JSON.stringify(poolObj));
+    const h = harness({ config: {
+      gemini: { command: gemini.command, model: 'gemini-4-neon-high', effort: 'high', accountPool },
+      defaultEngine: 'gemini', maxGeminiRunningJobs, defaultHostAccess: true,
+    } });
+    const receipt = await h.tools.codex_run.execute({ task: 'Inspect the project layout.', acceptance, write: false }, exec);
+    return { h, receipt, capArg: option(h.start().argv, '--max-engine-running') };
+  };
+
+  // Healthy: max 5h > 40% AND weekly sum > 60% -> configured value (18).
+  const healthyPool = makePool([
+    { id: 'a1', dir: 'D:\\pool\\a1', quotas: { google: { remainingFraction: 0.65, resetTime: later5h, weeklyFraction: 0.40, weeklyResetTime: laterWeek } } },
+    { id: 'a2', dir: 'D:\\pool\\a2', quotas: { google: { remainingFraction: 0.30, resetTime: later5h, weeklyFraction: 0.35, weeklyResetTime: laterWeek } } },
+  ]);
+  const healthy = await dispatchWith(healthyPool, 18);
+  assert.equal(healthy.capArg, '18');
+  assert.match(healthy.receipt.next, /健康.*18/);
+  assert.ok(!JSON.stringify(healthy.receipt).includes(secretToken));
+
+  // Tight by 5h (max 5h in 20%–40%, weekly sum > 60%) -> min(18, 8) = 8.
+  const tight5hPool = makePool([
+    { id: 'a1', dir: 'D:\\pool\\a1', quotas: { google: { remainingFraction: 0.35, resetTime: later5h, weeklyFraction: 0.50, weeklyResetTime: laterWeek } } },
+    { id: 'a2', dir: 'D:\\pool\\a2', quotas: { google: { remainingFraction: 0.25, resetTime: later5h, weeklyFraction: 0.45, weeklyResetTime: laterWeek } } },
+  ]);
+  const tight5h = await dispatchWith(tight5hPool, 18);
+  assert.equal(tight5h.capArg, '8');
+  assert.match(tight5h.receipt.next, /偏紧.*8/);
+
+  // Tight by weekly sum (25%–60%, max 5h > 40%) -> min(18, 8) = 8; smaller config cap (5) wins -> 5.
+  const tightWeeklyPool = makePool([
+    { id: 'a1', dir: 'D:\\pool\\a1', quotas: { google: { remainingFraction: 0.80, resetTime: later5h, weeklyFraction: 0.30, weeklyResetTime: laterWeek } } },
+    { id: 'a2', dir: 'D:\\pool\\a2', quotas: { google: { remainingFraction: 0.70, resetTime: later5h, weeklyFraction: 0.20, weeklyResetTime: laterWeek } } },
+  ]);
+  const tightWeekly = await dispatchWith(tightWeeklyPool, 18);
+  assert.equal(tightWeekly.capArg, '8');
+  const smallerCfg = await dispatchWith(tightWeeklyPool, 5);
+  assert.equal(smallerCfg.capArg, '5');
+  assert.match(smallerCfg.receipt.next, /偏紧.*5/);
+
+  // Critical by 5h (max 5h in 10%–20%) -> min(18, 3) = 3; critical by weekly sum (<25%) -> 3; smaller config cap (2) -> 2.
+  const critical5hPool = makePool([
+    { id: 'a1', dir: 'D:\\pool\\a1', quotas: { google: { remainingFraction: 0.15, resetTime: later5h, weeklyFraction: 0.70, weeklyResetTime: laterWeek } } },
+  ]);
+  const crit5h = await dispatchWith(critical5hPool, 18);
+  assert.equal(crit5h.capArg, '3');
+  assert.match(crit5h.receipt.next, /临近停用.*3/);
+
+  const criticalWeeklyPool = makePool([
+    { id: 'a1', dir: 'D:\\pool\\a1', quotas: { google: { remainingFraction: 0.85, resetTime: later5h, weeklyFraction: 0.20, weeklyResetTime: laterWeek } } },
+  ]);
+  assert.equal((await dispatchWith(criticalWeeklyPool, 18)).capArg, '3');
+  assert.equal((await dispatchWith(criticalWeeklyPool, 2)).capArg, '2');
+
+  // codex_runtime shows current tier and effective cap; unreadable pool.json falls back to configured cap and warns.
+  writeFileSync(accountPool, JSON.stringify(tight5hPool));
+  const rtOk = harness({ config: {
+    gemini: { command: gemini.command, model: 'gemini-4-neon-high', effort: 'high', accountPool },
+    maxGeminiRunningJobs: 18,
+  } });
+  const rtRes = await rtOk.execute({ name: 'codex_runtime', arguments: {}, agent: exec.agent }, async () => ({ value: {}, content: [] }));
+  const rtText = rtRes.content.map(c => c.text).join('\n');
+  assert.match(rtText, /偏紧.*8/);
+  assert.equal(rtRes.value.gemini_quota_cap?.cap, 8);
+  assert.ok(!rtText.includes(secretToken));
+
+  const missingPool = path.join(dir, 'does-not-exist.json');
+  const warned = [];
+  const fallback = engines.geminiQuotaCap(missingPool, 'gemini-4-neon-high', 18, { warn: msg => warned.push(msg) });
+  assert.equal(fallback.cap, 18);
+  assert.equal(fallback.tier, 'fallback');
+  assert.equal(warned.length, 1);
+
+  const rtBad = harness({ config: {
+    gemini: { command: gemini.command, model: 'gemini-4-neon-high', effort: 'high', accountPool: missingPool },
+    maxGeminiRunningJobs: 18,
+  } });
+  const rtBadRes = await rtBad.execute({ name: 'codex_runtime', arguments: {}, agent: exec.agent }, async () => ({ value: {}, content: [] }));
+  assert.equal(rtBadRes.value.gemini_quota_cap?.cap, 18);
+  assert.match(rtBadRes.content.map(c => c.text).join('\n'), /18/);
+  assert.ok(rtBad.warnings.some(line => /账号池|pool/i.test(line)));
+});
+
+test('when all usable accounts are benched only by 5h quota, rejection states the earliest resetTime and advises waiting until reset', async (t) => {
+  const { poolAccount } = await import('./engines.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-5h-reset-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'pool.json');
+  const earlierReset = new Date(Date.now() + 3600e3).toISOString();
+  const laterReset = new Date(Date.now() + 3 * 3600e3).toISOString();
+  const weekReset = new Date(Date.now() + 5 * 86400e3).toISOString();
+  const secretToken = 'tok-do-not-expose-5h';
+
+  writeFileSync(file, JSON.stringify({
+    accounts: [
+      { id: 'a1', dir: 'D:\\pool\\a1', enabled: true, accessToken: secretToken,
+        quotas: { google: { remainingFraction: 0.05, resetTime: laterReset, weeklyFraction: 0.70, weeklyResetTime: weekReset } } },
+      { id: 'a2', dir: 'D:\\pool\\a2', enabled: true, accessToken: secretToken,
+        quotas: { google: { remainingFraction: 0.08, resetTime: earlierReset, weeklyFraction: 0.65, weeklyResetTime: weekReset } } },
+      { id: 'acc_primary', systemHome: true, enabled: true, authRequired: true,
+        quotas: { google: { remainingFraction: 1, resetTime: earlierReset, weeklyFraction: 0.02, weeklyResetTime: weekReset } } },
+    ],
+  }));
+  assert.throws(
+    () => poolAccount(file, 'gemini-4-neon-high'),
+    (err) => {
+      assert.ok(err.message.includes(earlierReset), `expected earliest resetTime ${earlierReset}, got: ${err.message}`);
+      assert.ok(!err.message.includes(laterReset), `should cite earliest resetTime, not later one: ${err.message}`);
+      assert.match(err.message, /先做其他获准工作，等到重置时间再派单/);
+      assert.ok(!err.message.includes(secretToken));
+      return true;
+    },
+  );
+
+  // If weekly quota also benches an account, do not claim 5h-only benching.
+  writeFileSync(file, JSON.stringify({
+    accounts: [
+      { id: 'a1', dir: 'D:\\pool\\a1', enabled: true,
+        quotas: { google: { remainingFraction: 0.05, resetTime: earlierReset, weeklyFraction: 0.02, weeklyResetTime: weekReset } } },
+    ],
+  }));
+  assert.throws(
+    () => poolAccount(file, 'gemini-4-neon-high'),
+    (err) => {
+      assert.doesNotMatch(err.message, /先做其他获准工作，等到重置时间再派单/);
+      return true;
+    },
+  );
+});
+
+test('starting verification appends continue-dispatch hint only when no other execution job is running in this session', async () => {
+  // 1. Direct codex_verify with no other running execution jobs -> hint present.
+  const idle = harness({ running: true });
+  const vIdle = await idle.verify({ wait_seconds: 0 });
+  assert.equal(vIdle.status, 'running');
+  assert.match(vIdle.next, /核验已在后台运行[\s\S]*codex_run（wait_seconds: 0）[\s\S]*builds_on[\s\S]*不要用 codex_status 只等这次核验/);
+
+  // 2. Direct codex_verify when another execution job in this session is running -> hint omitted.
+  const busyExec = { job_id: 'EXEC-OTHER', execution_status: 'running', status: 'running', cwd: '/work/other',
+    sandbox: 'read-only', context: { owner: exec.agent.id, write: false } };
+  const busy = harness({ running: true, listed: (argv, listing) => argv.includes('--status') ? { jobs: [busyExec], total: 1 } : listing() });
+  const vBusy = await busy.verify({ wait_seconds: 0 });
+  assert.equal(vBusy.status, 'running');
+  assert.doesNotMatch(vBusy.next ?? '', /核验已在后台运行/);
+
+  // 3. Running verification job or another session's execution job does NOT suppress the hint.
+  const otherJobs = [
+    { job_id: 'OTHER-VERIFY', execution_status: 'running', status: 'running', cwd: '/work/other',
+      sandbox: 'read-only', context: { owner: exec.agent.id, write: false, verification_of: 'OLD-1' } },
+    { job_id: 'OTHER-SESS-EXEC', execution_status: 'running', status: 'running', cwd: '/work/other',
+      sandbox: 'read-only', context: { owner: 'another-session', write: false } },
+  ];
+  const nonBlocking = harness({ running: true, listed: (argv, listing) => argv.includes('--status') ? { jobs: otherJobs, total: 2 } : listing() });
+  const vNonBlocking = await nonBlocking.verify({ wait_seconds: 0 });
+  assert.match(vNonBlocking.next, /核验已在后台运行/);
+
+  // 4. autoVerify starting verification on codex_status: hint present when idle, omitted when another execution job runs.
+  const flaggedSource = {
+    ...sourceJob(),
+    execution_status: 'completed',
+    verification_status: 'unreviewed',
+    report_status: 'valid',
+    review_status: 'needs_attention',
+    finished_at: Math.floor(Date.now() / 1000) + 60,
+    structured: {
+      ...report(),
+      criteria: [
+        { criterion: acceptance[0], status: 'met', evidence: 'ok' },
+        { criterion: acceptance[1], status: 'not_met', evidence: 'missing' },
+      ],
+    },
+  };
+  const autoIdle = harness({ source: flaggedSource, running: true, config: { autoVerify: 'flagged' } });
+  const sIdle = await autoIdle.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.equal(sIdle.auto_verify?.status, 'running');
+  assert.match(sIdle.next, /核验已在后台运行[\s\S]*codex_run（wait_seconds: 0）[\s\S]*builds_on/);
+
+  const autoBusy = harness({ source: flaggedSource, running: true, config: { autoVerify: 'flagged' },
+    listed: (argv, listing) => argv.includes('--status') ? { jobs: [busyExec], total: 1 } : listing() });
+  const sBusy = await autoBusy.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.equal(sBusy.auto_verify?.status, 'running');
+  assert.doesNotMatch(sBusy.next ?? '', /核验已在后台运行/);
+
+  // 5. autoVerify starting verification during synchronous codex_run completion: hint present when idle.
+  let startCount = 0;
+  const runTools = {};
+  apply({ tools: { register(tool) { runTools[tool.name] = tool; }, guard() {} }, on() {}, get() {} },
+    { workspaces: ['/work'], allowHostAccess: true, autoVerify: 'flagged', waitSeconds: 0, closeoutGuard: false },
+    async (_cfg, argv, options = {}) => {
+      if (argv[0] === 'start') {
+        startCount += 1;
+        const p = JSON.parse(options.stdin);
+        if (startCount === 1) {
+          return { ...flaggedSource, job_id: 'RUN-FLAGGED', context: p.context };
+        }
+        return { job_id: 'VERIFY-FROM-RUN', status: 'running', context: p.context };
+      }
+      if (argv[0] === 'status' && argv[1] === 'RUN-FLAGGED') return { ...flaggedSource, job_id: 'RUN-FLAGGED' };
+      if (argv[0] === 'status' && argv[1] === 'VERIFY-FROM-RUN') return { job_id: 'VERIFY-FROM-RUN', status: 'running' };
+      if (argv[0] === 'list') return { jobs: [], total: 0 };
+      if (argv[0] === 'repeat-guard') return { status: 'completed', standing: [] };
+      throw new Error(`Unexpected runner call: ${argv.join(' ')}`);
+    });
+  const rAuto = await runTools.codex_run.execute({ task: 'Write report.', acceptance, write: true, cwd: '/work/original', scope: ['docs'] }, exec);
+  assert.equal(rAuto.auto_verify?.job_id, 'VERIFY-FROM-RUN');
+  assert.match(rAuto.next, /核验已在后台运行[\s\S]*codex_run（wait_seconds: 0）[\s\S]*builds_on/);
+});
+
+test('rejection receipts clarify full-directory verification overlap and cancelled needs_changes continuations', async () => {
+  // 1. Full-directory verified task (no scope): overlap refusal tells planner not to retry by changing subpaths.
+  const fullDirSource = { ...sourceJob(), scope: [], scope_paths: [], files_changed: [], write_paths: [] };
+  const runningCheck = { job_id: 'V-FULL', execution_status: 'running', status: 'running', cwd: '/work/original',
+    scope_paths: [], context: { owner: exec.agent.id, write: false, verification_of: 'SOURCE-1' } };
+  const hOverlap = harness({
+    source: fullDirSource,
+    others: { 'V-FULL': runningCheck },
+    listed: (argv, listing) => argv.includes('--status') ? { jobs: [runningCheck], total: 1 } : listing(),
+  });
+  await assert.rejects(
+    hOverlap.tools.codex_run.execute({ task: 'Write another note.', acceptance, write: true, cwd: '/work/original', scope: ['sub/new.md'] }, exec),
+    /未声明 scope.*监控整个任务目录.*不要仅换子路径重试/,
+  );
+
+  // 2. Cancelled continuation of a needs_changes root: closeout refusal names the root needs_changes job.
+  const nowS = Math.floor(Date.now() / 1000) + 120;
+  const rootNc = {
+    job_id: 'ROOT-NC', execution_status: 'completed', status: 'completed', verification_status: 'needs_changes',
+    verification: { status: 'needs_changes', time: nowS }, report_status: 'valid', review_status: 'needs_attention',
+    started_at: nowS - 20, finished_at: nowS - 10, thread_id: 'T-NC', parent_job_id: null,
+    cwd: '/work/original', context: { owner: exec.agent.id, task: 'orig', acceptance, write: true }, structured: report(),
+  };
+  const cancelledCont = {
+    job_id: 'CONT-CANCELLED', execution_status: 'cancelled', status: 'cancelled', verification_status: 'unreviewed',
+    report_status: 'missing', started_at: nowS + 5, finished_at: nowS + 15, thread_id: 'T-NC-2', parent_job_id: 'ROOT-NC',
+    cwd: '/work/original', context: { owner: exec.agent.id, task: 'rework', acceptance, write: true },
+  };
+  const hCloseout = harness({
+    config: { closeoutGuard: true },
+    others: { 'ROOT-NC': rootNc, 'CONT-CANCELLED': cancelledCont },
+    listed: (_argv, _listing) => ({ jobs: [rootNc, cancelledCont], total: 2 }),
+  });
+  await assert.rejects(
+    hCloseout.tools.codex_run.execute({ task: 'Start next task.', acceptance, write: false, cwd: '/work/original' }, exec),
+    /CONT-CANCELLED.*cancelled.*ROOT-NC.*codex_review/,
+  );
 });
