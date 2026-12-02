@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.233` 修复 WSL 下后台 `_worker` 继承短命 `wsl.exe` 会话 `WSL_INTEROP` 导致调用 Windows 程序持续报 `UtilAcceptVsock: accept4 failed 110` 超时的问题。`start_job()` 在非 Windows 环境下拉起 `_worker` 时复制环境变量，若存在 `WSL_INTEROP` 则在 `/run/WSL/1_interop` 存在时改为指向该常驻 socket、否则移除 `WSL_INTEROP`，Windows 路径行为不变。
+
 `0.9.232` 自动核验的 `codex_status` 回执将续派提示提前到首行（PR #161）。当 `withAutoVerification` 派出的只读核验正在运行且本会话无其他运行中执行单时，将 `verifyContinueHint` 放到 `next`（以及 `verifyRendered` 的 `--- 下一步 ---` 段）第一行、自动核验提示放到第二行，保留下方原有的偏差提示与验收模板，并去掉该核验单原有的独立 `waitForJob` 干等模板（与 `0.9.230` 显式 `codex_verify` 规则一致）；本会话仍有其他运行中执行单、自动核验未处于运行中或跳过/失败时，回执保持不变。
 
 `0.9.231` 修复 Gemini（`agy`）执行中途偶发遇到 Google 上游通用 404（`NOT_FOUND (code 404): Requested entity was not found.`）时被归类为不可重试 `incomplete` 的问题。现对已实际跑起来（已有工具调用、命令、文件改动、提示词已送达或模型已知可在本账号运行）的轮次命中该窄正则时归为 `("transient", True)`，沿用原有退避重试与同 `conversation_id` 续跑恢复路径；启动即 404 且未验证过模型的情况保持原有归类不变。
@@ -357,6 +359,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.233` Fixes detached `_worker` processes under WSL failing Windows interop calls with `UtilAcceptVsock: accept4 failed 110` timeouts when a leaked short-lived `wsl.exe` Relay leaves the inherited `WSL_INTEROP` pointing at a dead socket. On non-Windows hosts, `start_job()` now copies `os.environ` when spawning `_worker`, rewriting `WSL_INTEROP` to `/run/WSL/1_interop` if present or removing it otherwise, while leaving Windows behavior unchanged.
 
 `0.9.232` Places the continue-dispatch hint first in auto-verify `codex_status` receipts (PR #161). When `withAutoVerification` dispatches a read-only verification that is `running` and no other execution job is running in the session, prepends `verifyContinueHint` on line 1 and the auto-verify notice on line 2 at the top of `next` (and at the top of `--- 下一步 ---` in `verifyRendered`), keeping deviation alerts and acceptance templates intact below and stripping any standalone `waitForJob` wait template for that verification job (matching the `0.9.230` explicit `codex_verify` rule). Leaves receipts unchanged when another execution job is running or auto-verify is not running, skipped, or fails.
 

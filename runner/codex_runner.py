@@ -5296,13 +5296,22 @@ def start_job(args, prompt):
     boot = boot_id()
     if boot:
         (job_dir / "boot_id").write_text(boot)
+    env = None
+    if not IS_WIN:
+        env = os.environ.copy()
+        if "WSL_INTEROP" in env:
+            # A leaked Relay from a short-lived wsl.exe session leaves the inherited WSL_INTEROP pointing at a dead socket.
+            if os.path.exists("/run/WSL/1_interop"):
+                env["WSL_INTEROP"] = "/run/WSL/1_interop"
+            else:
+                env.pop("WSL_INTEROP", None)
     # Windows cannot replace a PID file while another publisher is replacing it.
     with acquire_file_lock(job_dir / "process.lock", blocking=True):
         try:
             worker = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_worker", job_id],
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       creationflags=(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) if IS_WIN else 0,
-                                      start_new_session=not IS_WIN, close_fds=True)
+                                      start_new_session=not IS_WIN, close_fds=True, env=env)
         except OSError as error:
             if args.engine != "gemini":
                 raise
