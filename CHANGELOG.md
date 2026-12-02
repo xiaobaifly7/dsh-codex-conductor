@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.235` 修复 agy 刷新模型列表后偶发的 `unknown model key ...: model not found` 被当作永久失败：本轮已有活动或账号模型已知时改为 transient，沿用退避及同 conversation_id 续跑。释放账号时改用模型映射丢失的说明，避免按模型拒绝处理；未启动且模型未知的情况保留原判定。
+
 `0.9.234` 执行单第一次完成的回执附上 `reviewSkeleton` 验收模板（PR #166）。存在偏差、越界、必验项、未满足/受阻项或 blocker 时，在首次完成回执给出待填写的验收结构；同一插件实例内结构不变时只提示复用。兼容旧实例生成的后台完成回执；不代填验收结论或证据。
 
 `0.9.233` 修复 WSL 下后台 `_worker` 继承短命 `wsl.exe` 会话 `WSL_INTEROP` 导致调用 Windows 程序持续报 `UtilAcceptVsock: accept4 failed 110` 超时的问题。`start_job()` 在非 Windows 环境下拉起 `_worker` 时复制环境变量，若存在 `WSL_INTEROP` 则在 `/run/WSL/1_interop` 存在时改为指向该常驻 socket、否则移除 `WSL_INTEROP`，Windows 路径行为不变。
@@ -361,6 +363,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.235` Treats agy's `unknown model key ...: model not found` as transient after prior attempt activity or on a known account/model, reusing backoff and same-conversation retries. Lease release describes a lost model-key mapping instead of a model refusal; an unverified model with no prior activity keeps its original classification.
 
 `0.9.234` Includes the `reviewSkeleton` acceptance template in the first completion receipt (PR #166) for execution jobs with deviations, out-of-scope changes, required verification, unmet/blocked criteria, unresolved items, or blockers. Repeated receipts reuse the unchanged template within the same plugin instance, including compatibility with background receipts created by an older instance. Review conclusions and evidence remain for the planner to fill in.
 

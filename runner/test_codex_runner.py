@@ -1088,6 +1088,39 @@ class RunnerTests(unittest.TestCase):
             (Path(self.tmp.name) / codex_runner.MODEL_RAN_FILE).write_text(json.dumps({"acc-1|gemini-test": stale}))
             self.assertFalse(codex_runner.model_ran_recently("acc-1|gemini-test"))
 
+    def test_gemini_unknown_model_key_after_activity_is_transient(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        error = "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        state = {**codex_runner.attempt_state(None), "engine": "gemini", "failed": True, "error": error}
+        for activity in ({"tools_seen": 1}, {"commands": 1}, {"file_changes": [("a.py", "modified")]},
+                         {"prompt_delivered": True}, {"resumed": True}, {"model_ran_here": True}):
+            self.assertEqual(codex_runner.classify({**state, **activity}, Path(self.tmp.name)), ("transient", True))
+
+    def test_gemini_unknown_model_key_before_activity_stays_permanent(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        error = "unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        state = {**codex_runner.attempt_state(None), "engine": "gemini", "failed": True, "error": error,
+                 "thread_id": "conv-1", "agy_event_seen": True}
+        self.assertEqual(codex_runner.classify(state, Path(self.tmp.name)), ("provider_permanent", False))
+        self.assertEqual(codex_runner.release_error(state), error)
+        state.update(tools_seen=1, error="model gemini-missing not found")
+        self.assertEqual(codex_runner.classify(state, Path(self.tmp.name)), ("provider_permanent", False))
+
+    def test_gemini_unknown_model_key_release_does_not_report_a_refusal(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        state = {**codex_runner.attempt_state(None), "engine": "gemini", "failed": True, "tools_seen": 1,
+                 "error": "unknown model key MODEL_PLACEHOLDER_M532: model not found"}
+        report = codex_runner.release_error(state)
+        self.assertEqual(report, "agy lost its model-key mapping after prior activity on this model; retry the conversation")
+        self.assertNotRegex(report, r"(?i)unknown model|model.{0,40}not found|not recognized as a known model|quota|limit|"
+                                    r"exhaust|sign.?in|authenticat|eligib|location|\b429\b|RESOURCE_EXHAUSTED")
+
     def test_gemini_mid_run_transient_404_classification(self):
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner

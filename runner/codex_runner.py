@@ -176,6 +176,7 @@ AGY_MODEL_UNRESOLVED = re.compile(r"is not recognized as a known model", re.I)
 # Google streamGenerateContent occasionally returns a generic HTTP 404 mid-turn on a working conversation (12-01..02:
 # 8 of 700 jobs); kept narrow and gated on prior activity/known model so startup 404s on an unverified model stay as-is.
 AGY_TRANSIENT_NOT_FOUND = re.compile(r"NOT_FOUND\s*\(code\s*404\)\s*:\s*Requested entity was not found", re.I)
+AGY_UNKNOWN_MODEL_KEY = re.compile(r"unknown model key \S+: model not found", re.I)
 # Worded so dsh-agy-link settles it as an ordinary failure: its "model X is not recognized" parser would bench the account.
 AGY_MODEL_UNRESOLVED_RELEASE = ("agy could not load its model list, so the configured model was unresolvable (network to "
                                 "the Google API); the account did not refuse it and has run this model before")
@@ -1394,6 +1395,9 @@ def release_error(state):
     """The failure dsh-agy-link settles a lease on. An unresolvable model on an account that has run it is reported as
     such, not verbatim: dsh-agy-link reads "model X is not recognized" as the account refusing the model and benches it."""
     error = (state and (state["error"] or state["end_reason"])) or "agy ended without a completed turn"
+    if (state and (state.get("tools_seen") or state.get("commands") or state.get("file_changes")
+                   or state.get("prompt_delivered") or model_known(state)) and AGY_UNKNOWN_MODEL_KEY.search(error)):
+        return "agy lost its model-key mapping after prior activity on this model; retry the conversation"
     return AGY_MODEL_UNRESOLVED_RELEASE if model_known(state) and AGY_MODEL_UNRESOLVED.search(error) else error
 
 
@@ -1996,10 +2000,10 @@ def classify(state, run_dir):
         # The account already ran this model: an unknown model is a model list agy could not load.
         if model_known(state) and AGY_MODEL_UNRESOLVED.search(text):
             return "transient", True
-        # Mid-turn generic 404 after the attempt already ran (or on a known model) is a transient upstream glitch.
+        # Mid-turn generic 404 or a lost agy model key after prior activity/known model is transient.
         if ((state.get("tools_seen") or state.get("commands") or state.get("file_changes")
              or state.get("prompt_delivered") or model_known(state))
-                and AGY_TRANSIENT_NOT_FOUND.search(text)):
+                and (AGY_TRANSIENT_NOT_FOUND.search(text) or AGY_UNKNOWN_MODEL_KEY.search(text))):
             return "transient", True
         if PROVIDER_PERMANENT.search(text):
             return "provider_permanent", False
