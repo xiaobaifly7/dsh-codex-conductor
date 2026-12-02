@@ -578,17 +578,24 @@ export function downstreamAdvice(id, rows, concurrent = []) {
     `或核实返工不影响它后，在它的 codex_review notes 写「upstream:${id}: 理由」，否则会话目标不能标记完成。`;
 }
 
+export const NO_PRODUCT_NEXT = '本单无可核验产出。先 codex_continue 补齐问题或解决任务约束；不要 codex_verify，也不要 verify_previous。';
+export const NO_PRODUCT_CLOSEOUT = '仅当决定不再继续这单（放弃、或用户决定不做）时，用下面模板记 needs_changes 或 accepted_deviations。';
+
 // resume=false when the engine is locked to Gemini: a codex_run with resume is then always refused.
-export function closeoutRefusal(tool, { unreviewed, needsChanges, stale = [] }, { resume = true } = {}) {
+export function closeoutRefusal(tool, { unreviewed, needsChanges, stale = [] }, { resume = true, withoutProduct = [] } = {}) {
   if (!unreviewed.length && !needsChanges.length && !stale.length) return '';
-  return `${tool}: 本会话还有已结束但未收尾的 Codex 任务，${tool === 'update_goal' ? '会话目标暂不能标记完成' : '未启动新任务'}。` +
+  const blocked = [...new Set([...unreviewed, ...needsChanges])].filter(id => withoutProduct.includes(id));
+  unreviewed = unreviewed.filter(id => !blocked.includes(id));
+  needsChanges = needsChanges.filter(id => !blocked.includes(id));
+  return blocked.map(id => `任务 ${id}：${NO_PRODUCT_NEXT}\n`).join('') +
+    `${tool}: 本会话还有已结束但未收尾的 Codex 任务，${tool === 'update_goal' ? '会话目标暂不能标记完成' : '未启动新任务'}。` +
     (unreviewed.length ? `报告标出问题却没有验收记录，先用 codex_review 记录：${unreviewed.join('、')}。` : '') +
     (unreviewed.length && tool === 'codex_run' ? `需要核验再记的：${deferralPath(unreviewed)}（每个待验收任务只在第一次核验在跑时放行，最多叠 ${SPECULATIVE_DEPTH} 层未验收）。` : '') +
     (needsChanges.length ? `needs_changes 尚未结案，最新轮次：${needsChanges.join('、')}；用 codex_continue${resume ? ' 或带 resume 的 codex_run' : ''} 返工，` +
       '或核实后用 codex_review 记 accepted_deviations（写明理由）或 verified。' : '') +
     (stale.length ? `上游返工过（或被取消时留下了改动）、还没据此复核的下游任务：${stale.map(s => `${s.job_id}（上游 ${s.upstream.join('、')}）`).join('、')}；` +
       '上游最后一轮结束后对它重新 codex_verify 并记 codex_review，或核实上游返工不影响它后，在它的 codex_review notes 写「upstream:<上游任务号>: 理由」。' : '') +
-    'codex_continue、codex_verify、codex_review、codex_status、codex_output、codex_cancel 仍可使用。';
+    (unreviewed.length || needsChanges.length || stale.length ? 'codex_continue、codex_verify、codex_review、codex_status、codex_output、codex_cancel 仍可使用。' : '');
 }
 
 // 截止时间：本机第一次加载带收尾护栏的版本时记下（秒，与 runner 的 finished_at 同单位），之后保持不变；

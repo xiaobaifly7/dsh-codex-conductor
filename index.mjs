@@ -30,7 +30,7 @@ const { geminiWrite } = await import(new URL(`./gemini.mjs${reloadQuery}`, impor
 const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, geminiQuotaCap, formatQuotaCapLine, codexQuotaUntil } =
   await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
-const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
+const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince, NO_PRODUCT_NEXT, NO_PRODUCT_CLOSEOUT,
   flaggedCriteria, mustVerifyCriteria, verifyCriterionItem, verificationItemKey, reportRowOf, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf, downstreamAdvice, roundChain, chainRoot,
   SPECULATIVE_DEPTH, QUEUED_PHASES } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
@@ -1088,6 +1088,8 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       : value.verification_integrity === 'unavailable' ? 'Git 状态完整性比对不可用（例如非 Git 目录或查询超时）。' : '') +
     (value.verification_unchecked_files > 0 ? `有 ${value.verification_unchecked_files} 个文件的内容未比对，请核对对应验收证据。` : '') +
     `先机械核对抽查条数、出处与证据是否齐全，再按原任务验收标准用 codex_review 记录原任务 ${value.context.verification_of}（核验任务本身不复核、不再核验）；发现不属实或无法确认的结论时记录差距，不把核验结束当作全部通过。` + blockedVerificationAdvice(value) + unmappedVerificationAdvice(value);
+  if (['completed', 'failed'].includes(value.status) && withoutVerificationProduct(value) &&
+      (value.report ?? value.structured)?.criteria?.some(c => c.status === 'blocked')) return NO_PRODUCT_NEXT;
   if (plannerReads === 'products') return nextStep(value, acceptance, resumed, { readOnly, plannerAnswers, ownerDecisions })
     .replace('用只读检查逐条核验', '先对产物做机械核对，逐条检查')
     .replace('先用 git status 或对比文件确认现状', '先用 git status 核对文件列表，内容核对交给 codex_verify')
@@ -2772,25 +2774,59 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   let codexQuota = 0;
   // shortcut: 去重随插件实例保存在内存；重载后允许再给一次模板。
   const reviewSkeletons = new Map();
-  function withReviewSkeleton(value, source = value) {
+  async function withReviewSkeleton(value, source = value, exec, original) {
+    const verification = source.context?.verification_of && source.status === 'completed' ? source : undefined;
+    let availability = '';
+    if (verification) {
+      const owner = exec?.agent?.id;
+      // 挂起复核的回执已附按最新依据评估的原单模板，保留它的单行可提交格式。
+      if (value.parked_review || !owns(owner, verification.context.owner)) return value;
+      try {
+        source = original ?? await conductor.waitJob(verification.context.verification_of, 0, exec?.signal);
+      } catch (error) {
+        exec?.signal?.throwIfAborted();
+        ctx.logger?.warn?.(`[codex-conductor] 原单验收说明未生成：${error?.message ?? error}`);
+        return value;
+      }
+      if (!source || unknownState(source) || !owns(owner, source.context?.owner) ||
+          ['verified', 'accepted_deviations', 'needs_changes'].includes(source.verification_status)) return value;
+      source = withReport(source);
+      const [supports, sample] = await Promise.all([
+        criterionSupport({ ...source, structured: source.report }, owner, exec.agent.session?.log ?? [], exec?.signal, false),
+        sampleNotMet(source, owner, exec?.signal),
+      ]);
+      const reasons = [
+        ...mustVerifyCriteria(source).filter(({ key }) => !supports.support?.[key]?.includes('must_verify'))
+          .map(({ index }) => `验收第 ${index} 条（must_verify）缺少独立实测依据`),
+        ...(evidenceLevel(source) === 'independent' ? flaggedCriteria(source).filter(({ key }) => !supports.support?.[key]?.length)
+          .map(({ index, row, status }) => `原${row ? `报告第 ${row} 行` : `验收第 ${index} 条`}标 ${status}，记 met 缺少独立依据`) : []),
+        ...(sample ? [`核验 ${sample.job_id} 的抽查结论一行（第 ${sample.row} 条）判 not_met，须处理 sample:${sample.job_id}`] : []),
+      ];
+      availability = `当前可用 status：${reasons.length ? '' : 'verified、'}needs_changes、accepted_deviations` +
+        '（仍须逐项填写结论、证据及接受未满足的原因，独立依据与用户确认按现有规则处理）。' +
+        (reasons.length ? `\n不能记 verified：${reasons.join('；')}。` : '');
+    }
     const report = source.report ?? source.structured;
     if (source.status !== 'completed' || !source.job_id || source.context?.verification_of ||
         ['verified', 'accepted_deviations', 'needs_changes'].includes(source.verification_status) || !validReport(report)) return value;
-    if (!report.deviations?.length && !source.out_of_scope?.length && !source.context?.must_verify?.length &&
+    if (!verification && !report.deviations?.length && !source.out_of_scope?.length && !source.context?.must_verify?.length &&
         !flaggedCriteria(source).length && !report.unresolved?.length && !report.blockers?.length) return value;
     const skeleton = JSON.stringify(reviewSkeleton(source.job_id, { ...source, structured: report }));
-    const advice = reviewSkeletons.get(source.job_id) === skeleton
+    const signature = verification ? JSON.stringify([skeleton, availability, verification.report ?? verification.structured]) : skeleton;
+    const withoutProduct = cfg.verificationReuse && withoutVerificationProduct(source);
+    const advice = reviewSkeletons.get(source.job_id) === signature
       ? `任务 ${source.job_id} 的验收结构未变，可沿用之前的 reviewSkeleton 模板。`
       : '--- 验收说明 ---\n' +
-        '核验后填写 reviewSkeleton：status 选 verified、needs_changes 或 accepted_deviations；逐条填写结论和 evidence，替换所有 <待填>。' +
-        '保留 not_met/blocked 且接受未满足时，在该条加 accepted 原因；记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。插件不代填结论或证据。\n' +
-        `codex_review ${skeleton}`;
-    reviewSkeletons.set(source.job_id, skeleton);
+        (withoutProduct ? `${NO_PRODUCT_CLOSEOUT}\n` :
+          '核验后填写 reviewSkeleton：status 选 verified、needs_changes 或 accepted_deviations；逐条填写结论和 evidence，替换所有 <待填>。' +
+          '保留 not_met/blocked 且接受未满足时，在该条加 accepted 原因；记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。插件不代填结论或证据。\n') +
+        [availability, `codex_review ${skeleton}`].filter(Boolean).join('\n');
+    reviewSkeletons.set(source.job_id, signature);
     const key = typeof value.rendered === 'string' ? 'rendered' : 'next';
     return { ...value, [key]: [value[key], advice].filter(Boolean).join('\n') };
   }
-  async function withCompletionNotices(value, exec, { allowFallback = true } = {}) {
-    value = withReviewSkeleton(value);
+  async function withCompletionNotices(value, exec, { allowFallback = true, reviewSource } = {}) {
+    if (!value.context?.verification_of) value = await withReviewSkeleton(value, value, exec);
     // 只认配置的那个模型通道报的额度：单次指定的其他通道用完，不该停掉所有 Codex。
     if (value.status === 'failed' && jobEngine(value) === 'codex' &&
         (!cfg.model || !value.task_options?.model || value.task_options.model === cfg.model)) {
@@ -2810,9 +2846,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '']);
     const next = parked && !['executor_lost', 'verification_tree_changed', 'provider_permanent'].includes(value.error_kind)
       ? [parked.line] : [result.next, parked?.line];
-    return notices.length || parked || blockLine || standingLine || fallback || downstream ? {
+    const completed = notices.length || parked || blockLine || standingLine || fallback || downstream ? {
       ...result, ...(parked ? { parked_review: parked.parked_review } : {}), ...(fallback ? { fallback: fallback.receipt } : {}),
       next: [...next, blockLine, standingLine, ...notices, fallback?.line, downstream].filter(Boolean).join('\n') } : result;
+    return value.context?.verification_of ? withReviewSkeleton(completed, value, exec, reviewSource) : completed;
   }
 
   // 建立在 id 之上的流水线下游（派出时 id 的核验还在跑），运行中的和已结束的都列；查不到时不提示。
@@ -3082,7 +3119,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const result = { ...value, ...(receipt ? { auto_verify: receipt.auto_verify } : {}),
       ...(parked ? { parked_review: parked.parked_review } : {}),
       rendered: [text, ...lines.filter(line => !text.includes(line))].join('\n') };
-    return needsSkeleton && current ? withReviewSkeleton(result, withReport(current)) : result;
+    return needsSkeleton && current ? withReviewSkeleton(result, withReport(current), exec) : result;
   }
 
   // 后台监控与本轮长等待共用同一任务；空闲会话仍能收到完成通知。
@@ -3454,7 +3491,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         plan.guard.parkedReview = parkedFor(owner).some(e => (deferred.job_ids ?? [deferred.job_id]).includes(e.job_id));
         return '';
       }
-      let refusal = closeoutRefusal(tool, pending, { resume: runEngine({ resume: true }, cfg) !== 'gemini' });
+      const sources = new Map();
+      const withoutProduct = [];
+      if (cfg.verificationReuse) await Promise.all([...new Set([...pending.unreviewed, ...pending.needsChanges])].map(async id => {
+        try {
+          const source = await conductor.waitJob(id, 0, signal);
+          if (unknownState(source) || !owns(owner, source.context?.owner)) return;
+          sources.set(id, source);
+          if (withoutVerificationProduct(source)) withoutProduct.push(id);
+        } catch { signal?.throwIfAborted(); }
+      }));
+      let refusal = closeoutRefusal(tool, pending, { resume: runEngine({ resume: true }, cfg) !== 'gemini', withoutProduct });
       const extraReviewIds = [];
       if (refusal && pending.needsChanges.length) {
         const rounds = jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
@@ -3462,7 +3509,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const notes = [];
         for (const id of pending.needsChanges) {
           const latest = byId.get(id);
-          if (!latest || latest.execution_status === 'completed') continue;
+          if (!latest || latest.execution_status === 'completed' || withoutProduct.includes(id)) continue;
           const root = chainRoot(latest, rounds);
           const chain = roundChain(root, rounds);
           const ncJob = [...chain.ids].map(cid => byId.get(cid)).filter(j => j?.verification_status === 'needs_changes').at(-1);
@@ -3476,7 +3523,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
       if (refusal) logRefusal({ session: owner, tool, unreviewed: pending.unreviewed, needs_changes: pending.needsChanges,
         ...(pending.stale?.length ? { stale_downstream: pending.stale.map(s => s.job_id) } : {}) });
-      if (refusal && cfg.actionableReceipts) refusal += await pendingReviewReceipts(owner, pending, signal, extraReviewIds);
+      if (refusal && cfg.actionableReceipts) refusal += await pendingReviewReceipts(owner, pending, signal, extraReviewIds, sources);
       return refusal;
     } catch (error) {
       // 从不抛出：派单可能先于这里的结果结束；中止由调用方在等待后处理。
@@ -3485,13 +3532,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
   }
 
-  async function pendingReviewReceipts(owner, pending, signal, extraIds = []) {
+  async function pendingReviewReceipts(owner, pending, signal, extraIds = [], sources = new Map()) {
     const ids = [...new Set([...pending.unreviewed, ...pending.needsChanges, ...extraIds])];
     const entries = await Promise.all(ids.map(async id => {
       try {
-        const source = await conductor.waitJob(id, 0, signal);
+        const source = sources.get(id) ?? await conductor.waitJob(id, 0, signal);
         return !unknownState(source) && source.job_id === id && owns(owner, source.context?.owner)
-          ? `\ncodex_review ${JSON.stringify(reviewSkeleton(id, source))}` : '';
+          ? (cfg.verificationReuse && withoutVerificationProduct(source) ? `\n${NO_PRODUCT_CLOSEOUT}` : '') +
+            `\ncodex_review ${JSON.stringify(reviewSkeleton(id, source))}` : '';
       } catch { return ''; }
     }));
     return entries.join('');
@@ -3695,7 +3743,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const reminder = value.status === 'completed' && plannerPrompt(plannerFile)
         ? '\n规划下一次派活前，再对照系统提示词里的「派活给 Codex 前的规划要求」。' : '';
       return withCompletionNotices({ ...value, next: nextStep(value, args.acceptance, Boolean(args.resume),
-        { ...cfg, readOnly: args.write !== true }) + reminder }, exec);
+        { ...cfg, readOnly: args.write !== true }) + reminder }, exec,
+      { reviewSource: started?.status !== 'running' ? guard.verificationSource : undefined });
     };
     // 取得 job_id 后才响应中止，避免留下已启动却无人管理的 Codex。
     exec?.signal?.throwIfAborted();
@@ -4583,7 +4632,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}),
     }, exec, undefined, undefined, source.job_id, undefined,
     cfg.verificationReuse ? { verification_scope: verificationScope(source, args, excluded) } : undefined,
-    { onStarted, otherRunningExec, ...(exec[automaticVerification] ? { automaticSource: source } : {}) });
+    { onStarted, otherRunningExec, verificationSource: source, ...(exec[automaticVerification] ? { automaticSource: source } : {}) });
   }
 
   // codex_status 的等待部分：解析线程号、核对归属后等这一单。stop 只撤销这一次观察，任务照常跑。
@@ -5124,6 +5173,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         exec?.signal?.throwIfAborted();
         if (sample && !(typeof args.notes === 'string' && args.notes.includes(`sample:${sample.job_id}`))) {
           prepared.problems.push(`核验 ${sample.job_id} 的抽查结论一行（第 ${sample.row} 条）判 not_met：抽查出原报告有结论不属实。` +
+            '先按核验依据区分：实现或实测失败，需要修复实现或实测缺口；仅报告里的引文、行号、计数、时间戳写错，需要纠正报告，不等于实现失败，但同样必须处理抽查差距。' +
             `verified 前三选一：① codex_continue ${source.job_id} 返工后再核验；② 改记 needs_changes 并把不属实结论所在的验收项标 not_met，或记 accepted_deviations 写明为什么接受；` +
             `③ 确认是核验误判时，在 notes 写「sample:${sample.job_id}: 误判的依据」`);
         }

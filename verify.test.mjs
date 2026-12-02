@@ -666,6 +666,118 @@ test('a verified closeout must answer a verification whose sample verdict is not
   assert.equal(open.verification_status, 'needs_changes');
 });
 
+test('batch3 verification completion refreshes the original skeleton and current verified restrictions', async () => {
+  const source = { ...sourceJob(), started_at: 10, finished_at: 20, verification_status: 'unreviewed' };
+  source.context.must_verify = [1, 2];
+  let h;
+  let measured = 'blocked';
+  let sampled = 'not_met';
+  h = harness({ source, verificationResult: { execution_status: 'completed', started_at: 21, finished_at: 23,
+    get structured() {
+      const value = report(h.payload().context.acceptance);
+      value.criteria[1].status = measured;
+      value.criteria.find(c => c.criterion.startsWith('每条写明核对的结论')).status = sampled;
+      return value;
+    } } });
+  const original = await h.tools.codex_status.execute({ job_id: source.job_id }, exec);
+  assert.ok(original.next.includes('codex_review {'), 'initial original skeleton');
+  source.structured.deviations.push('新发现的报告偏差');
+  source.structured.unresolved.push('等待处理的未决项');
+  const value = await h.verify();
+  assert.ok(value.next.includes('codex_review {"job_id":"SOURCE-1"'), 'verification must deliver the latest original skeleton');
+  const skeleton = JSON.parse(value.next.match(/codex_review (\{[^\n]+\})/)[1]);
+  assert.deepEqual(skeleton.criteria, [1, 2].map(index => ({ index, status: '<待填>', evidence: '<待填>' })));
+  assert.deepEqual(skeleton.accepted_deviations, [{ kind: 'reported', index: 1, evidence: '<待填>' }]);
+  assert.equal(skeleton.notes, 'unresolved#1: <待填>');
+  assert.ok(value.next.includes('当前可用 status：needs_changes、accepted_deviations'), 'blocked verified must not be advertised as available');
+  assert.ok(value.next.includes('验收第 2 条（must_verify）缺少独立实测依据'), 'missing measured evidence must identify the original index');
+  assert.ok(!value.next.includes('验收第 1 条（must_verify）缺少'), 'measured met must be recognized');
+  assert.ok(value.next.includes('核验 VERIFY-1 的抽查结论一行（第 5 条）判 not_met'), 'sample restriction must identify the verification and row');
+  const repeat = await h.tools.codex_status.execute({ job_id: 'VERIFY-1' }, exec);
+  assert.ok(repeat.next.includes('沿用之前'), 'unchanged verification must reuse the template');
+  assert.ok(!repeat.next.includes('codex_review {'), 'unchanged verification must not repeat JSON');
+  measured = 'met';
+  sampled = 'met';
+  const updated = await h.tools.codex_status.execute({ job_id: 'VERIFY-1' }, exec);
+  assert.ok(updated.next.includes('codex_review {"job_id":"SOURCE-1"'), 'changed verification must refresh even if skeleton shape is unchanged');
+  assert.ok(updated.next.includes('当前可用 status：verified、needs_changes、accepted_deviations'), 'latest independent evidence must unlock verified');
+  assert.ok(!updated.next.includes('不能记 verified：'), 'stale restrictions must disappear');
+  assert.ok(!h.calls.some(call => call.argv[0] === 'review'), 'completion must not record a verdict');
+});
+
+test('batch3 background verification delivers the original skeleton as it exists at completion', async () => {
+  const source = { ...sourceJob(), started_at: 10, finished_at: 20 };
+  const jobs = backgroundJobs();
+  const h = harness({ source, jobs, running: true, verificationResult: {
+    execution_status: 'completed', started_at: 21, finished_at: 23 } });
+  await h.verify();
+  source.structured.deviations.push('核验期间补充的偏差');
+  source.structured.blockers.push({ id: 'latest', kind: 'environment', message: '新增约束', question: '', resolution: '' });
+  h.finishBackground();
+  const done = await jobs.entries[0].done;
+  const skeleton = receiptSkeleton({ rendered: done.result });
+  assert.equal(skeleton.job_id, source.job_id);
+  assert.deepEqual(skeleton.accepted_deviations, [{ kind: 'reported', index: 1, evidence: '<待填>' }]);
+  assert.equal(skeleton.notes, 'blocker:latest: <待填>');
+  assert.ok(done.result.includes('当前可用 status：'));
+  assert.ok(!h.calls.some(call => call.argv[0] === 'review'));
+});
+
+test('batch3 clean original receives a skeleton after verification and unrelated owners stay private', async () => {
+  const source = { ...sourceJob(), started_at: 10, finished_at: 20 };
+  const h = harness({ source, verificationResult: { execution_status: 'completed', started_at: 21, finished_at: 23 } });
+  const value = await h.verify();
+  assert.ok(value.next.includes('codex_review {"job_id":"SOURCE-1"'), 'clean original still needs its own acceptance skeleton after verification');
+  source.context.owner = 'another-session';
+  const other = await h.tools.codex_status.execute({ job_id: 'VERIFY-1' }, exec);
+  assert.ok(!other.next.includes('codex_review {"job_id":"SOURCE-1"'), 'do not disclose another owner original');
+  assert.ok(!other.next.includes('沿用之前'), 'do not reference another owner template');
+});
+
+test('batch3 verification rendered by an older instance receives the current original skeleton', async () => {
+  const source = sourceJob();
+  source.structured.unresolved.push('旧实例回执之后出现的未决项');
+  const verification = { job_id: 'OLD-VERIFY', status: 'completed',
+    context: { owner: exec.agent.id, verification_of: source.job_id, acceptance }, structured: report() };
+  const jobs = {
+    list: () => [{ id: 'bg-old', owner: exec.agent.id, kind: 'codex', label: 'Codex OLD-VERIFY', status: 'running' }],
+    wait: async () => ({ id: 'bg-old', status: 'completed' }),
+    read: () => ({ result: 'completed\n--- Codex 逐条汇报（保留原记录）---\n旧实例的核验回执' }),
+  };
+  const h = harness({ source, jobs, others: { 'OLD-VERIFY': verification } });
+  const value = await h.tools.codex_status.execute({ job_id: verification.job_id }, exec);
+  assert.deepEqual(receiptSkeleton(value), { job_id: source.job_id, status: '<待填>',
+    criteria: [1, 2].map(index => ({ index, status: '<待填>', evidence: '<待填>' })), notes: 'unresolved#1: <待填>' });
+  assert.ok(value.rendered.includes('当前可用 status：'));
+});
+
+for (const evidence of ['实测解析仍丢失空列，src/input.js:8 未通过', '实现及实测均通过，仅报告引文、行号、计数、时间戳写错']) {
+  test(`batch3 sample refusal distinguishes implementation failures from report errors: ${evidence}`, async () => {
+    const source = { ...sourceJob(), started_at: 10, finished_at: 20 };
+    let h;
+    h = harness({ source, config: { closeoutEvidence: 'off' }, verificationResult: {
+      execution_status: 'completed', started_at: 21, finished_at: 23,
+      get structured() {
+        const value = report(h.payload().context.acceptance);
+        Object.assign(value.criteria.find(c => c.criterion.startsWith('每条写明核对的结论')), { status: 'not_met', evidence });
+        return value;
+      } } });
+    await h.verify();
+    const criteria = acceptance.map((_, i) => ({ index: i + 1, status: 'met', evidence: '已核对' }));
+    await assert.rejects(h.tools.codex_review.execute({ job_id: source.job_id, status: 'verified', criteria }, exec), error => {
+      assert.ok(error.message.includes('实现或实测失败'), 'receipt must distinguish implementation or measured failure');
+      assert.ok(error.message.includes('仅报告里的引文、行号、计数、时间戳写错'), 'receipt must distinguish report-only errors');
+      assert.ok(error.message.includes('不等于实现失败'), 'report errors must not imply implementation failure');
+      assert.ok(error.message.includes('① codex_continue SOURCE-1 返工后再核验'), 'keep rework path');
+      assert.ok(error.message.includes('② 改记 needs_changes'), 'keep needs_changes path');
+      assert.ok(error.message.includes('accepted_deviations 写明为什么接受'), 'keep acceptance path');
+      assert.ok(error.message.includes('③ 确认是核验误判时，在 notes 写「sample:VERIFY-1: 误判的依据」'), 'keep supported correction path');
+      return true;
+    });
+    assert.ok(!h.calls.some(call => call.argv[0] === 'review'), 'both types must still be refused without handling');
+  });
+}
+
 function backgroundJobs() {
   const entries = [];
   const view = job => ({ id: job.id, owner: job.owner, kind: job.kind, label: job.label, status: job.status });

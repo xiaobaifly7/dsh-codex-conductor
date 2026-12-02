@@ -1800,6 +1800,49 @@ function workflowSource(kind = 'user_input') {
         question: ['user_input', 'task_conflict'].includes(kind) ? '是否保留旧 CSV 格式？' : '', resolution: '保留原约束' }] } };
 }
 
+test('batch3 blocked without a product has only continue guidance in normal and products modes', () => {
+  const source = { ...workflowSource('task_conflict'), files_changed: [] };
+  const expected = '本单无可核验产出。先 codex_continue 补齐问题或解决任务约束；不要 codex_verify，也不要 verify_previous。';
+  for (const plannerReads of ['open', 'products']) {
+    assert.equal(nextStep(withReport(source), undefined, undefined, { plannerReads }), expected);
+  }
+  const produced = structuredClone(source);
+  produced.structured.files_changed = ['src/a.py'];
+  assert.match(nextStep(withReport(produced)), /codex_continue[\s\S]*answers[\s\S]*format: 是否保留旧 CSV 格式？/);
+  assert.ok(!nextStep(withReport(produced)).includes('本单无可核验产出'));
+});
+
+test('batch3 closeout leads with continue and reserves its skeleton for abandonment without verify advice', async () => {
+  const now = Date.now() / 1000;
+  const source = { ...workflowSource('task_conflict'), files_changed: [], started_at: now, finished_at: now + 60,
+    verification_status: 'unreviewed', execution_status: 'completed', report_status: 'valid', review_status: 'needs_attention' };
+  const listed = { job_id: source.job_id, started_at: source.started_at, finished_at: source.finished_at,
+    verification_status: 'unreviewed', execution_status: 'completed', report_status: 'valid', review_status: 'needs_attention' };
+  const h = harness({ config: { closeoutGuard: true, listResult: { jobs: [listed], total: 1 } } });
+  h.finals.PARENT = source;
+  const expected = '本单无可核验产出。先 codex_continue 补齐问题或解决任务约束；不要 codex_verify，也不要 verify_previous。';
+  const status = await h.tools.codex_status.execute({ job_id: 'PARENT' }, { agent: agentAt('/work/current') });
+  assert.equal(status.next.split('\n')[0], expected);
+  assert.ok(status.next.includes('仅当决定不再继续这单（放弃、或用户决定不做）时，用下面模板记 needs_changes 或 accepted_deviations。\ncodex_review {'), 'normal completion must preserve the conditional closeout skeleton');
+  assert.doesNotMatch(status.next, /status 选 verified|先 codex_verify|带 verify_previous/);
+  await assert.rejects(h.tools.codex_run.execute(RUN, { agent: agentAt('/work/current') }), error => {
+    assert.equal(error.message.split('\n')[0], `任务 PARENT：${expected}`, 'closeout must lead with the blocked original one next step');
+    assert.ok(!error.message.includes('先用 codex_review'), 'do not recommend review');
+    assert.ok(error.message.includes('仅当决定不再继续这单（放弃、或用户决定不做）时，用下面模板记 needs_changes 或 accepted_deviations。\ncodex_review {'), 'reserve the original skeleton for abandonment');
+    const skeleton = JSON.parse(error.message.split('\ncodex_review ')[1]);
+    assert.equal(skeleton.job_id, 'PARENT');
+    assert.deepEqual(skeleton.criteria, [{ index: 1, status: '<待填>', evidence: '<待填>' }]);
+    assert.ok(!error.message.includes('需要核验再记的'), 'do not recommend verification');
+    assert.doesNotMatch(error.message, /先对 PARENT 派 codex_verify|先 codex_verify|带 verify_previous|codex_continue、codex_verify/);
+    return true;
+  });
+  const goal = await h.handlers['tools/execute']({ name: 'update_goal', arguments: { action: 'complete' }, agent: agentAt('/work/current') },
+    async () => assert.fail('unfinished blocked original must still prevent goal completion'));
+  assert.ok(goal.error.message.includes(expected), 'goal closeout must give the same next step');
+  assert.ok(goal.error.message.includes('仅当决定不再继续这单（放弃、或用户决定不做）时，用下面模板记 needs_changes 或 accepted_deviations。\ncodex_review {'));
+  assert.equal(h.calls.filter(([cmd]) => cmd === 'start').length, 0);
+});
+
 test('failed execution with typed blockers asks questions or waits for evidence before considering retries', () => {
   for (const kind of ['user_input', 'task_conflict', 'environment']) {
     for (const retryable of [true, false]) {
