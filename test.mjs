@@ -1802,9 +1802,25 @@ function workflowSource(kind = 'user_input') {
 
 test('batch3 blocked without a product has only continue guidance in normal and products modes', () => {
   const source = { ...workflowSource('task_conflict'), files_changed: [] };
-  const expected = '本单无可核验产出。先 codex_continue 补齐问题或解决任务约束；不要 codex_verify，也不要 verify_previous。';
-  for (const plannerReads of ['open', 'products']) {
-    assert.equal(nextStep(withReport(source), undefined, undefined, { plannerReads }), expected);
+  const notice = '本单无可核验产出，不要 codex_verify，也不要 verify_previous。';
+  const question = 'format: 是否保留旧 CSV 格式？';
+  const ownerBoundary = '不可逆数据变更、对外动作、花钱、账号凭据及扩大安全边界留给所有者。';
+  for (const plannerReads of ['open', 'products']) for (const ownerDecisions of [undefined, 'planner']) {
+    const guidance = ownerDecisions === 'planner'
+      ? '按所有者的常设授权，依据当前目标选方案，用 codex_continue 提交 answers（包含选定方案、理由及放弃的方案）或 resolution。' + ownerBoundary + '\n' + question
+      : '先向用户提出以下具体问题，取得回答后用 codex_continue 提交 answers；不要重复派活或替用户决定：\n' + question;
+    const next = nextStep(withReport(source), undefined, undefined, { plannerReads, ownerDecisions });
+    assert.equal(next, `${notice}\n${guidance}`);
+    assert.ok(next.includes(question));
+    if (ownerDecisions === 'planner') assert.ok(next.includes(ownerBoundary));
+    assert.doesNotMatch(next.slice(notice.length), /codex_verify|verify_previous/);
+  }
+  for (const [kind, guidance] of [
+    ['environment', '当前受环境条件阻塞。先说明 blockers 中的解除条件；条件改变并取得证据后，用 codex_continue 的 resolution 说明事实再续跑，不要原样重试。'],
+    ['implementation', '已有明确实现差距。用 codex_continue 续接原任务，它会保留原目录、验收、write、scope 和主机权限；不得借修正扩大授权。'],
+  ]) for (const plannerReads of ['open', 'products']) {
+    const value = withReport({ ...workflowSource(kind), files_changed: [] });
+    assert.equal(nextStep(value, undefined, undefined, { plannerReads }), `${notice}\n${guidance}`);
   }
   const produced = structuredClone(source);
   produced.structured.files_changed = ['src/a.py'];
@@ -1820,13 +1836,19 @@ test('batch3 closeout leads with continue and reserves its skeleton for abandonm
     verification_status: 'unreviewed', execution_status: 'completed', report_status: 'valid', review_status: 'needs_attention' };
   const h = harness({ config: { closeoutGuard: true, listResult: { jobs: [listed], total: 1 } } });
   h.finals.PARENT = source;
-  const expected = '本单无可核验产出。先 codex_continue 补齐问题或解决任务约束；不要 codex_verify，也不要 verify_previous。';
+  const notice = '本单无可核验产出，不要 codex_verify，也不要 verify_previous。';
+  const expected = '本单无可核验产出，不要 codex_verify，也不要 verify_previous；按该单回执处理阻塞：需要用户回答的先问用户，再用 codex_continue 提交 answers 或 resolution；不可逆、对外、花钱、凭据类决定留给所有者。';
+  const guidance = '按所有者的常设授权，依据当前目标选方案，用 codex_continue 提交 answers（包含选定方案、理由及放弃的方案）或 resolution。' +
+    '不可逆数据变更、对外动作、花钱、账号凭据及扩大安全边界留给所有者。\nformat: 是否保留旧 CSV 格式？';
   const status = await h.tools.codex_status.execute({ job_id: 'PARENT' }, { agent: agentAt('/work/current') });
-  assert.equal(status.next.split('\n')[0], expected);
+  assert.equal(status.next.split('\n')[0], notice);
+  assert.ok(status.next.includes(guidance), 'retain the complete owner boundary, answers/resolution guidance and concrete question');
   assert.ok(status.next.includes('仅当决定不再继续这单（放弃、或用户决定不做）时，用下面模板记 needs_changes 或 accepted_deviations。\ncodex_review {'), 'normal completion must preserve the conditional closeout skeleton');
   assert.doesNotMatch(status.next, /status 选 verified|先 codex_verify|带 verify_previous/);
+  assert.doesNotMatch(status.next.slice(notice.length), /codex_verify|verify_previous/);
   await assert.rejects(h.tools.codex_run.execute(RUN, { agent: agentAt('/work/current') }), error => {
     assert.equal(error.message.split('\n')[0], `任务 PARENT：${expected}`, 'closeout must lead with the blocked original one next step');
+    assert.doesNotMatch(error.message.slice(error.message.indexOf('\n')), /codex_verify|verify_previous/);
     assert.ok(!error.message.includes('先用 codex_review'), 'do not recommend review');
     assert.ok(error.message.includes('仅当决定不再继续这单（放弃、或用户决定不做）时，用下面模板记 needs_changes 或 accepted_deviations。\ncodex_review {'), 'reserve the original skeleton for abandonment');
     const skeleton = JSON.parse(error.message.split('\ncodex_review ')[1]);

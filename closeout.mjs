@@ -578,7 +578,7 @@ export function downstreamAdvice(id, rows, concurrent = []) {
     `或核实返工不影响它后，在它的 codex_review notes 写「upstream:${id}: 理由」，否则会话目标不能标记完成。`;
 }
 
-export const NO_PRODUCT_NEXT = '本单无可核验产出。先 codex_continue 补齐问题或解决任务约束；不要 codex_verify，也不要 verify_previous。';
+export const NO_PRODUCT_NEXT = '本单无可核验产出，不要 codex_verify，也不要 verify_previous；按该单回执处理阻塞：需要用户回答的先问用户，再用 codex_continue 提交 answers 或 resolution；不可逆、对外、花钱、凭据类决定留给所有者。';
 export const NO_PRODUCT_CLOSEOUT = '仅当决定不再继续这单（放弃、或用户决定不做）时，用下面模板记 needs_changes 或 accepted_deviations。';
 
 // resume=false when the engine is locked to Gemini: a codex_run with resume is then always refused.

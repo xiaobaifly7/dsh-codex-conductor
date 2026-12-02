@@ -30,7 +30,7 @@ const { geminiWrite } = await import(new URL(`./gemini.mjs${reloadQuery}`, impor
 const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, geminiQuotaCap, formatQuotaCapLine, codexQuotaUntil } =
   await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
-const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince, NO_PRODUCT_NEXT, NO_PRODUCT_CLOSEOUT,
+const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince, NO_PRODUCT_CLOSEOUT,
   flaggedCriteria, mustVerifyCriteria, verifyCriterionItem, verificationItemKey, reportRowOf, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf, downstreamAdvice, roundChain, chainRoot,
   SPECULATIVE_DEPTH, QUEUED_PHASES } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
@@ -1088,9 +1088,10 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       : value.verification_integrity === 'unavailable' ? 'Git 状态完整性比对不可用（例如非 Git 目录或查询超时）。' : '') +
     (value.verification_unchecked_files > 0 ? `有 ${value.verification_unchecked_files} 个文件的内容未比对，请核对对应验收证据。` : '') +
     `先机械核对抽查条数、出处与证据是否齐全，再按原任务验收标准用 codex_review 记录原任务 ${value.context.verification_of}（核验任务本身不复核、不再核验）；发现不属实或无法确认的结论时记录差距，不把核验结束当作全部通过。` + blockedVerificationAdvice(value) + unmappedVerificationAdvice(value);
-  if (['completed', 'failed'].includes(value.status) && withoutVerificationProduct(value) &&
-      (value.report ?? value.structured)?.criteria?.some(c => c.status === 'blocked')) return NO_PRODUCT_NEXT;
-  if (plannerReads === 'products') return nextStep(value, acceptance, resumed, { readOnly, plannerAnswers, ownerDecisions })
+  const noProduct = ['completed', 'failed'].includes(value.status) && withoutVerificationProduct(value) &&
+    (value.report ?? value.structured)?.criteria?.some(c => c.status === 'blocked');
+  const productNotice = noProduct ? '本单无可核验产出，不要 codex_verify，也不要 verify_previous。\n' : '';
+  if (plannerReads === 'products' && !noProduct) return nextStep(value, acceptance, resumed, { readOnly, plannerAnswers, ownerDecisions })
     .replace('用只读检查逐条核验', '先对产物做机械核对，逐条检查')
     .replace('先用 git status 或对比文件确认现状', '先用 git status 核对文件列表，内容核对交给 codex_verify')
     .replace('再用 git status 或对比文件核对已有产物', '再用 git status 核对产物列表，内容核对交给 codex_verify') +
@@ -1099,14 +1100,14 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
   const recordReview = plannerAnswers
     ? RECORD_REVIEW.replace('用户明确接受已列出的偏差时', '已列出的偏差符合用户原始目标和已有事实时') + PLANNER_ANSWERS : RECORD_REVIEW;
   if (!value.job_id && unknownState(value)) {
-    return '这次未取得任务编号，无法确认 Codex 是否已经启动。先用 codex_jobs 按相同任务目录和原任务核对近期记录，找回 job_id 后再查状态，不要直接重派。';
+    return productNotice + '这次未取得任务编号，无法确认 Codex 是否已经启动。先用 codex_jobs 按相同任务目录和原任务核对近期记录，找回 job_id 后再查状态，不要直接重派。';
   }
   if (value.job_id && unknownState(value)) {
-    return `当前未取得可信状态或报告，Codex 任务 ${value.job_id} 可能仍在运行。` +
+    return productNotice + `当前未取得可信状态或报告，Codex 任务 ${value.job_id} 可能仍在运行。` +
       `用 codex_jobs 核对正确 job_id；先用 codex_status 查询，不要直接重派。`;
   }
   if (value.status === 'failed' && value.error_kind === 'repeated_failure') {
-    return failureReceipt(value, 'runner 拦下了重复失败的步骤（repeated_failure，不自动重试）') +
+    return productNotice + failureReceipt(value, 'runner 拦下了重复失败的步骤（repeated_failure，不自动重试）') +
       '不要原样重派。可用 codex_review 验收已有结果，把依赖项记为 blocked（environment 或 user_input）。' +
       '需要继续时先修复环境，外部条件改变后在下一单用 rerun_after_change 写明变化。';
   }
@@ -1128,8 +1129,9 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
   const list = !original && Array.isArray(acceptance) ? acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n') : '';
   const reportIssue = value.error_kind === 'incomplete' ? '缺少任务完成报告（incomplete）'
     : value.error_kind === 'schema_invalid' || (value.status === 'completed' && value.report_status === 'invalid') ? '报告格式不合格（schema_invalid）' : '';
-  if (reportIssue) return failureReceipt(value, reportIssue) +
-    '工作可能已做。缺内容时用 codex_output（artifact=report）补读，再用 codex_verify 按原验收标准核验已有产物，不要原样重派。' +
+  if (reportIssue) return productNotice + failureReceipt(value, reportIssue) +
+    '工作可能已做。缺内容时用 codex_output（artifact=report）补读，' +
+    (noProduct ? '' : '再用 codex_verify 按原验收标准核验已有产物，') + '不要原样重派。' +
     recordReview + (list ? `\n原验收标准：\n${list}` : '');
   if (value.status === 'completed' || blocking.blockers.length || ['verified', 'accepted_deviations', 'needs_changes', 'invalid'].includes(value.verification_status)) {
     if (blocking.next_action === 'ask_user') {
@@ -1145,26 +1147,26 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
         : environment
         ? '先向用户提出以下具体问题，同时核实报告里的环境解除条件。取得回答且条件已满足后，用 codex_continue 同时提交 answers 和 resolution，resolution 写明条件已满足的具体证据。条件未齐备时先不要续接；不要重复派活或替用户决定：\n'
         : '先向用户提出以下具体问题，取得回答后用 codex_continue 提交 answers；不要重复派活或替用户决定：\n';
-      return guidance + blocking.questions.map((q) => `${q.id}: ${q.question}`).join('\n');
+      return productNotice + guidance + blocking.questions.map((q) => `${q.id}: ${q.question}`).join('\n');
     }
-    if (blocking.next_action === 'wait_condition') return '当前受环境条件阻塞。先说明 blockers 中的解除条件；条件改变并取得证据后，用 codex_continue 的 resolution 说明事实再续跑，不要原样重试。';
-    if (blocking.next_action === 'inspect_report') return '报告或任务状态仍需核对。先读完整报告和实际状态，按原验收标准逐条核对。对照原任务范围区分真实缺口与已说明的验证边界；边界说明本身不自动增加补做要求。确有遗留问题时，再查清需要用户回答、环境变化还是实现修正；不能把未知原因当实现问题重复派活。\n' +
+    if (blocking.next_action === 'wait_condition') return productNotice + '当前受环境条件阻塞。先说明 blockers 中的解除条件；条件改变并取得证据后，用 codex_continue 的 resolution 说明事实再续跑，不要原样重试。';
+    if (blocking.next_action === 'inspect_report') return productNotice + '报告或任务状态仍需核对。先读完整报告和实际状态，按原验收标准逐条核对。对照原任务范围区分真实缺口与已说明的验证边界；边界说明本身不自动增加补做要求。确有遗留问题时，再查清需要用户回答、环境变化还是实现修正；不能把未知原因当实现问题重复派活。\n' +
       recordReview +
       (value.out_of_scope?.length ? `\n范围外改动待核实：${value.out_of_scope.join('、')}。快照也可能包含其他进程写的文件，先核实归属，不能仅凭快照认定 Codex 越界。` : '') +
       (list ? `\n原验收标准：\n${list}` : '');
-    if (blocking.next_action === 'resume_fix') return '已有明确实现差距。用 codex_continue 续接原任务，它会保留原目录、验收、write、scope 和主机权限；不得借修正扩大授权。';
+    if (blocking.next_action === 'resume_fix') return productNotice + '已有明确实现差距。用 codex_continue 续接原任务，它会保留原目录、验收、write、scope 和主机权限；不得借修正扩大授权。';
   }
   if (value.status !== 'completed') {
     if (value.error_kind === 'model_refused') {
-      return failureReceipt(value, '执行模型拒绝了这单（model_refused，终态）') +
+      return productNotice + failureReceipt(value, '执行模型拒绝了这单（model_refused，终态）') +
         '不要原样重派。可回看任务书有无与目标无关的内容、有无显式目的交代（M1 已自动拦这类），或把影响告诉用户，由用户决定下一步。';
     }
     if (value.error_kind === 'upstream_rejected') {
-      return failureReceipt(value, '模型服务拒收请求（upstream_rejected，runner 不自动重试）') +
+      return productNotice + failureReceipt(value, '模型服务拒收请求（upstream_rejected，runner 不自动重试）') +
         '先查明拒收原因并核对完成情况，确认有缺项再按原授权补做。不要用 resume 续这条线程或原样重派。';
     }
     if (value.error_kind === 'lock_timeout') {
-      return failureReceipt(value, '等待写锁超时，尚未启动 Codex') +
+      return productNotice + failureReceipt(value, '等待写锁超时，尚未启动 Codex') +
         '先用 codex_jobs 查询同目录正在运行的任务，再决定等待还是用 codex_cancel 取消持锁任务；不要直接重派。';
     }
     // 只读任务用 --ephemeral 运行；只有它续跑的持久线程还能续。
@@ -1174,13 +1176,13 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     if (value.error_kind === 'worker_died') {
       const check = readOnly ? '先按原验收核对已有产物。'
         : '退出前可能已改了部分文件。先用 codex_output（artifact=context）取回原验收标准，再用 git status 或对比文件核对已有产物。';
-      return failureReceipt(value, '执行进程已中断（worker_died）') + check +
+      return productNotice + failureReceipt(value, '执行进程已中断（worker_died）') + check +
         (value.residual_codex_pid ? '先确认残留的 Codex 进程已结束，再决定下一步。' : `确认有缺项后，${resume}`);
     }
     const cause = SERVICE_FAILURE.get(value.error_kind) ?? `Codex 任务失败（${value.error_kind ?? '原因未记录'}）`;
-    if (value.retryable) return failureReceipt(value, cause) +
+    if (value.retryable) return productNotice + failureReceipt(value, cause) +
       `先确认故障解除并核对已有产物。确认有缺项后，${resume}不要原样重派。`;
-    return failureReceipt(value, cause) +
+    return productNotice + failureReceipt(value, cause) +
       '先用大白话说明哪一步没做成和实际影响，必要时附原始错误。核对已完成项后再决定下一步，不要原样重派。' +
       (value.error_kind === 'timeout'
         ? '先核对已有产物，把剩余工作拆成可独立验收的小批次，在任务正文里写明每批的数量或时间预算；长命令自带超时并预留收尾时间。报告有效且满足续接条件时用 codex_continue；报告缺失时，核实已有产物后只为当前这一小批新建任务。'
@@ -1193,7 +1195,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       '总是由其他进程写的文件，可以请用户写进插件配置 ignoreChanges，以后不再列出' : '',
   ].filter(Boolean);
   const where = original ? '上面逐条汇报里的验收标准' : list ? '下面的验收标准' : '验收标准';
-  return (alerts.length ? `${alerts.join('\n')}\n${plannerAnswers ? PLANNER_ANSWERS : '偏离或冲突需要用户取舍的，先向用户说明，不要替用户选。'}\n` : '') +
+  return productNotice + (alerts.length ? `${alerts.join('\n')}\n${plannerAnswers ? PLANNER_ANSWERS : '偏离或冲突需要用户取舍的，先向用户说明，不要替用户选。'}\n` : '') +
     `Codex 的答复不是完成证据。用只读检查逐条核验${where}，给出每条的证据；` +
     recordReview +
     `有差距时先记录 needs_changes，再用 codex_continue 在原权限内修正。${list ? `\n${list}` : ''}`;
