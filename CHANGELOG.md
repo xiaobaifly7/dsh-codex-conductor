@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.232` 自动核验的 `codex_status` 回执将续派提示提前到首行（PR #161）。当 `withAutoVerification` 派出的只读核验正在运行且本会话无其他运行中执行单时，将 `verifyContinueHint` 放到 `next`（以及 `verifyRendered` 的 `--- 下一步 ---` 段）第一行、自动核验提示放到第二行，保留下方原有的偏差提示与验收模板，并去掉该核验单原有的独立 `waitForJob` 干等模板（与 `0.9.230` 显式 `codex_verify` 规则一致）；本会话仍有其他运行中执行单、自动核验未处于运行中或跳过/失败时，回执保持不变。
+
 `0.9.231` 修复 Gemini（`agy`）执行中途偶发遇到 Google 上游通用 404（`NOT_FOUND (code 404): Requested entity was not found.`）时被归类为不可重试 `incomplete` 的问题。现对已实际跑起来（已有工具调用、命令、文件改动、提示词已送达或模型已知可在本账号运行）的轮次命中该窄正则时归为 `("transient", True)`，沿用原有退避重试与同 `conversation_id` 续跑恢复路径；启动即 404 且未验证过模型的情况保持原有归类不变。
 
 `0.9.230` 合并并行派单提示优化与两处误拦修复（PR #159）。一、`codex_verify` 核验回执去矛盾：本会话无其他运行中执行单、触发继续派单提示时，将不要干等并继续派单的指引放到 `next` 第一行，并去掉 `note` 与 `next` 中原有的独立 `codex_status` 干等示例；仍有其他执行单在跑时保持原回执不变。二、自动核验回执与 `codex_run` 说明同步：自动核验回执优先提示用 `codex_run(wait_seconds: 0)` 派不重叠的下一单，仅在无 `must_verify`、无未满足或受阻验收项、无 blocker 且无未确认偏差时才提示直接 `codex_review`；`codex_run` 工具说明中的收尾放行描述同步为与 `closeoutDeferral` 一致（首个运行中/配对核验放行全部待验收任务，最多叠 2 层）。三、`pipelineDependency` 跳过单段顶层通用目录：沿改动文件与 `product_dirs` 上爬父目录时保留多段子目录（如 `out/sub/`），跳过相对 `cwd` 只有一段的顶层通用目录（如 `data`、`docs`、`out`）及 `cwd` 本身（除非上游 `scope` 或 `product_dirs` 显式声明为叶子目录），同时保留精确产物路径、带扩展名文件名、`job_id` 与写入范围重叠判定。四、`verificationWriteOverlap` 过滤跨会话改动并修正文案：排除落在已声明 `source.scope` 之外的 `files_changed` 路径（保留无 `scope` 时的 `['.']` 兜底）；当阻塞核验属于其他会话时，说明等待其结束或缩小写入范围，不再给出无法跨会话查询的 `codex_status` 模板。
@@ -355,6 +357,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.232` Places the continue-dispatch hint first in auto-verify `codex_status` receipts (PR #161). When `withAutoVerification` dispatches a read-only verification that is `running` and no other execution job is running in the session, prepends `verifyContinueHint` on line 1 and the auto-verify notice on line 2 at the top of `next` (and at the top of `--- 下一步 ---` in `verifyRendered`), keeping deviation alerts and acceptance templates intact below and stripping any standalone `waitForJob` wait template for that verification job (matching the `0.9.230` explicit `codex_verify` rule). Leaves receipts unchanged when another execution job is running or auto-verify is not running, skipped, or fails.
 
 `0.9.231` Fixes mid-turn Gemini (`agy`) failures on Google's generic upstream 404 (`NOT_FOUND (code 404): Requested entity was not found.`), which previously fell through to non-retryable `incomplete`. When this narrow pattern occurs after the attempt has already shown execution activity (tool calls, commands, file changes, delivered prompt) or on a model already known to work on the account, `classify()` now returns `("transient", True)` so the runner backs off and resumes the same `conversation_id`; startup 404s on unverified models keep their original classification.
 
