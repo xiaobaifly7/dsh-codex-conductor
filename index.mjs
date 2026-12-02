@@ -2645,17 +2645,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           if (!result.job_id || unknownState(result)) return skipped(result.error ?? result.error_kind ?? result.status, 'error');
           countCloseout(owner, 'auto_verify_started');
           if (catchup) countCloseout(owner, 'auto_verify_catchup');
-          const continueLine = result.status === 'running' && !verifyMeta.otherRunningExec ? `\n${verifyContinueHint(result.job_id)}` : '';
+          const prepend = result.status === 'running' && !verifyMeta.otherRunningExec;
           const report = current.structured ?? current.report;
           const hasDeviations = Boolean(report?.deviations?.length || (current.out_of_scope ?? outOfScope(current, current.cwd, current.scope_paths))?.length);
           const canReviewNow = !mustVerifyCriteria(current).length && !flaggedCriteria(current).length &&
             !report?.blockers?.length && (!hasDeviations || canAnswer(agent?.session?.log ?? [], current, owner));
-          const line = `插件已自动派出对 ${id} 的只读核验 ${result.job_id}` + (result.status === 'running'
+          const autoLine = `插件已自动派出对 ${id} 的只读核验 ${result.job_id}` + (result.status === 'running'
             ? `，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出（有依赖就填 builds_on，收尾护栏照常核对），不必等核验` +
-              (canReviewNow ? `；也可以现在就记 codex_review ${id}。` : `；核验结束后再按结论记 codex_review ${id}。`) +
-              continueLine
+              (canReviewNow ? `；也可以现在就记 codex_review ${id}。` : `；核验结束后再按结论记 codex_review ${id}。`)
             : `，状态 ${result.status}；核验结束后按结论记 codex_review ${id}。`);
-          return { auto_verify: { job_id: result.job_id, status: result.status }, line };
+          const line = prepend ? `${verifyContinueHint(result.job_id)}\n${autoLine}` : autoLine;
+          return { auto_verify: { job_id: result.job_id, status: result.status }, line, prepend };
         } catch (error) {
           return skipped(String(error?.message ?? error));
         }
@@ -2667,7 +2667,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (autoVerifications.get(id) === pending) autoVerifications.delete(id);
       return value;
     }
-    return { ...value, auto_verify: receipt.auto_verify, next: [value.next, receipt.line].filter(Boolean).join('\n') };
+    let baseNext = value.next;
+    if (receipt.prepend && receipt.auto_verify?.job_id && typeof baseNext === 'string') {
+      const waitText = waitForJob(receipt.auto_verify.job_id);
+      if (baseNext.includes(waitText)) baseNext = baseNext.replace(waitText, '');
+    }
+    const nextParts = receipt.prepend ? [receipt.line, baseNext] : [baseNext, receipt.line];
+    return { ...value, auto_verify: receipt.auto_verify, next: nextParts.filter(Boolean).join('\n') };
   }
 
   const completionLedgerItems = (jobId, owner) => {
@@ -3036,11 +3042,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }
       } catch (error) { autoVerifyWarning(error); }
     }
-    if (receipt) lines.push(receipt.line);
+    let text = rendered;
+    if (receipt) {
+      const marker = '\n--- 下一步 ---\n';
+      const idx = receipt.prepend ? text.lastIndexOf(marker) : -1;
+      if (idx !== -1 && !text.includes(receipt.line)) {
+        const waitText = receipt.auto_verify?.job_id ? waitForJob(receipt.auto_verify.job_id) : '';
+        const tail = waitText ? text.slice(idx + marker.length).replace(waitText, '') : text.slice(idx + marker.length);
+        text = `${text.slice(0, idx + marker.length)}${receipt.line}\n${tail}`;
+      } else {
+        lines.push(receipt.line);
+      }
+    }
     if (parked) lines.push(parked.line);
     return { ...value, ...(receipt ? { auto_verify: receipt.auto_verify } : {}),
       ...(parked ? { parked_review: parked.parked_review } : {}),
-      rendered: [rendered, ...lines.filter(line => !rendered.includes(line))].join('\n') };
+      rendered: [text, ...lines.filter(line => !text.includes(line))].join('\n') };
   }
 
   // 后台监控与本轮长等待共用同一任务；空闲会话仍能收到完成通知。

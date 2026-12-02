@@ -1765,3 +1765,122 @@ test('parallel-nudge 2b: codex_run tool description reflects multi-pending close
   assert.doesNotMatch(desc, /仅一单待验收|仅有一单待验收/);
   assert.match(desc, /所有待验收任务.*首次核验.*无其他返工欠账.*不超过 2 层未验收/);
 });
+
+test('auto-verify hint first: codex_status puts continue hint then auto-verify line at top of next with and without deviations', async () => {
+  const nowS = Math.floor(Date.now() / 1000) + 60;
+  const expectedHint = '核验 VERIFY-1 已在后台运行，现在不要调 codex_status 干等。如果有不修改被核验文件或 scope 的下一棒或独立任务（包括只读调查、写新文件），立即用 codex_run（wait_seconds: 0）派出，有依赖就填 builds_on；确认本会话已经没有可派的任务时，再调 codex_status({"job_id":"VERIFY-1","wait_seconds":3600})。';
+  const expectedAutoLine = '插件已自动派出对 SOURCE-1 的只读核验 VERIFY-1，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出（有依赖就填 builds_on，收尾护栏照常核对），不必等核验；核验结束后再按结论记 codex_review SOURCE-1。';
+  const makeSource = (deviations) => ({
+    ...sourceJob(),
+    execution_status: 'completed',
+    verification_status: 'unreviewed',
+    report_status: 'valid',
+    review_status: 'needs_verification',
+    finished_at: nowS,
+    context: { ...sourceJob().context, must_verify: [1] },
+    structured: { ...report(), deviations },
+  });
+
+  // Case A: completed execution job WITH self-reported deviations.
+  const devSource = makeSource(['改用本地缓存绕过网络限流']);
+  const baseDev = await harness({ source: devSource, config: { autoVerify: 'off', plannerReads: 'products' } })
+    .tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  const sDev = await harness({ source: devSource, running: true, config: { autoVerify: 'flagged', plannerReads: 'products' } })
+    .tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.equal(sDev.auto_verify?.job_id, 'VERIFY-1');
+  assert.equal(sDev.auto_verify?.status, 'running');
+  const devLines = sDev.next.split('\n');
+  assert.equal(devLines[0], expectedHint);
+  assert.equal(devLines[1], expectedAutoLine);
+  const devTail = devLines.slice(2).join('\n');
+  assert.equal(devTail, baseDev.next);
+  assert.match(devTail, /^Codex 自报偏离计划：改用本地缓存绕过网络限流\n偏离或冲突需要用户取舍的，先向用户说明，不要替用户选。\nCodex 的答复不是完成证据。[\s\S]*codex_review[\s\S]*codex_continue[\s\S]*任务结束后只做机械核对/);
+  assert.equal((sDev.next.match(/codex_status\(/g) ?? []).length, 1);
+  assert.doesNotMatch(sDev.next, /先派齐本批获准的独立任务/);
+
+  // Case B: completed execution job WITHOUT self-reported deviations.
+  const plainSource = makeSource([]);
+  const basePlain = await harness({ source: plainSource, config: { autoVerify: 'off', plannerReads: 'products' } })
+    .tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  const sPlain = await harness({ source: plainSource, running: true, config: { autoVerify: 'flagged', plannerReads: 'products' } })
+    .tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.equal(sPlain.auto_verify?.job_id, 'VERIFY-1');
+  assert.equal(sPlain.auto_verify?.status, 'running');
+  const plainLines = sPlain.next.split('\n');
+  assert.equal(plainLines[0], expectedHint);
+  assert.equal(plainLines[1], expectedAutoLine);
+  const plainTail = plainLines.slice(2).join('\n');
+  assert.equal(plainTail, basePlain.next);
+  assert.doesNotMatch(plainTail, /Codex 自报偏离计划/);
+  assert.match(plainTail, /^Codex 的答复不是完成证据。[\s\S]*codex_review[\s\S]*codex_continue[\s\S]*任务结束后只做机械核对/);
+  assert.equal((sPlain.next.match(/codex_status\(/g) ?? []).length, 1);
+  assert.doesNotMatch(sPlain.next, /先派齐本批获准的独立任务/);
+
+  // Case C: rendered completion path (verifyRendered) with existing "--- 下一步 ---" section.
+  const renderedText = `completed · 2 met · 2 files · 10 s  job_id: SOURCE-1\n--- 下一步 ---\n${baseDev.next}\n向用户汇报时先用大白话说明完成情况、核对结果和剩余问题，不必带任务号和内部状态名。`;
+  const bgJobs = {
+    list() { return [{ id: 'bg-src', owner: exec.agent.id, kind: 'codex', label: 'Codex SOURCE-1', status: 'running' }]; },
+    wait(id) { return Promise.resolve({ id, status: id === 'bg-src' ? 'completed' : 'running' }); },
+    read(id) { return id === 'bg-src' ? { result: renderedText } : undefined; },
+    start() { return 'bg-ver'; },
+  };
+  const sRendered = await harness({ source: devSource, running: true, jobs: bgJobs, config: { autoVerify: 'flagged', plannerReads: 'products' } })
+    .tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.equal(sRendered.auto_verify?.job_id, 'VERIFY-1');
+  const afterNextHeader = sRendered.rendered.split('--- 下一步 ---\n')[1];
+  const renderedNextLines = afterNextHeader.split('\n');
+  assert.equal(renderedNextLines[0], expectedHint);
+  assert.equal(renderedNextLines[1], expectedAutoLine);
+  assert.ok(renderedNextLines.slice(2).join('\n').startsWith(baseDev.next));
+});
+
+test('auto-verify hint first: receipt stays identical to 8ce974f when another execution job is running or auto-verify fails', async () => {
+  const nowS = Math.floor(Date.now() / 1000) + 60;
+  const expectedAutoLine = '插件已自动派出对 SOURCE-1 的只读核验 VERIFY-1，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出（有依赖就填 builds_on，收尾护栏照常核对），不必等核验；核验结束后再按结论记 codex_review SOURCE-1。';
+  const busyExec = { job_id: 'EXEC-OTHER', execution_status: 'running', status: 'running', cwd: '/work/other',
+    sandbox: 'read-only', context: { owner: exec.agent.id, write: false } };
+  const makeSource = (deviations) => ({
+    ...sourceJob(),
+    execution_status: 'completed',
+    verification_status: 'unreviewed',
+    report_status: 'valid',
+    review_status: 'needs_verification',
+    finished_at: nowS,
+    context: { ...sourceJob().context, must_verify: [1] },
+    structured: { ...report(), deviations },
+  });
+
+  // 1. Another execution job is running in this session (with and without deviations): exact 8ce974f receipt.
+  for (const deviations of [['改用本地缓存绕过网络限流'], []]) {
+    const source = makeSource(deviations);
+    const baseline = await harness({ source, config: { autoVerify: 'off', plannerReads: 'products' } })
+      .tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+    const sBusy = await harness({
+      source,
+      running: true,
+      config: { autoVerify: 'flagged', plannerReads: 'products' },
+      listed: (argv, listing) => argv.includes('--status') ? { jobs: [busyExec], total: 1 } : listing(),
+    }).tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+    assert.equal(sBusy.auto_verify?.job_id, 'VERIFY-1');
+    assert.equal(sBusy.auto_verify?.status, 'running');
+    assert.equal(sBusy.next, `${baseline.next}\n${expectedAutoLine}`);
+    assert.doesNotMatch(sBusy.next, /现在不要调 codex_status 干等/);
+  }
+
+  // 2. Auto-verify dispatch fails (error receipt): exact 8ce974f receipt.
+  const devSource = makeSource(['改用本地缓存绕过网络限流']);
+  const baseDev = await harness({ source: devSource, config: { autoVerify: 'off', plannerReads: 'products' } })
+    .tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  const failTools = {};
+  apply({ tools: { register(tool) { failTools[tool.name] = tool; }, guard() {} }, on() {}, get() {} },
+    { workspaces: ['/work'], allowHostAccess: true, autoVerify: 'flagged', waitSeconds: 0, plannerReads: 'products' },
+    async (_cfg, argv) => {
+      if (argv[0] === 'status' && argv[1] === 'SOURCE-1') return structuredClone(devSource);
+      if (argv[0] === 'list') return { jobs: [], total: 0 };
+      if (argv[0] === 'start') return { status: 'failed', error_kind: 'worker_start_failed', error: 'spawn boom' };
+      throw new Error(`Unexpected runner call: ${argv.join(' ')}`);
+    });
+  const sFail = await failTools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.equal(sFail.auto_verify?.error, 'spawn boom');
+  assert.equal(sFail.next, `${baseDev.next}\n插件未自动派出对 SOURCE-1 的核验：spawn boom。之后可用 codex_verify SOURCE-1。`);
+});
