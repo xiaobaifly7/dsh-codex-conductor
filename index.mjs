@@ -2783,20 +2783,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const owner = exec?.agent?.id;
       // 挂起复核的回执已附按最新依据评估的原单模板，保留它的单行可提交格式。
       if (value.parked_review || !owns(owner, verification.context.owner)) return value;
+      let supports, sample;
       try {
         source = original ?? await conductor.waitJob(verification.context.verification_of, 0, exec?.signal);
+        if (!source || unknownState(source) || !owns(owner, source.context?.owner) ||
+            ['verified', 'accepted_deviations', 'needs_changes'].includes(source.verification_status)) return value;
+        source = withReport(source);
+        [supports, sample] = await Promise.all([
+          criterionSupport({ ...source, structured: source.report }, owner, exec.agent.session?.log ?? [], exec?.signal, false),
+          sampleNotMet(source, owner, exec?.signal),
+        ]);
+        exec?.signal?.throwIfAborted();
       } catch (error) {
         exec?.signal?.throwIfAborted();
         ctx.logger?.warn?.(`[codex-conductor] 原单验收说明未生成：${error?.message ?? error}`);
         return value;
       }
-      if (!source || unknownState(source) || !owns(owner, source.context?.owner) ||
-          ['verified', 'accepted_deviations', 'needs_changes'].includes(source.verification_status)) return value;
-      source = withReport(source);
-      const [supports, sample] = await Promise.all([
-        criterionSupport({ ...source, structured: source.report }, owner, exec.agent.session?.log ?? [], exec?.signal, false),
-        sampleNotMet(source, owner, exec?.signal),
-      ]);
       const reasons = [
         ...mustVerifyCriteria(source).filter(({ key }) => !supports.support?.[key]?.includes('must_verify'))
           .map(({ index }) => `验收第 ${index} 条（must_verify）缺少独立实测依据`),
@@ -3511,7 +3513,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const notes = [];
         for (const id of pending.needsChanges) {
           const latest = byId.get(id);
-          if (!latest || latest.execution_status === 'completed' || withoutProduct.includes(id)) continue;
+          if (!latest || latest.execution_status === 'completed') continue;
           const root = chainRoot(latest, rounds);
           const chain = roundChain(root, rounds);
           const ncJob = [...chain.ids].map(cid => byId.get(cid)).filter(j => j?.verification_status === 'needs_changes').at(-1);

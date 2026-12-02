@@ -723,6 +723,44 @@ test('batch3 background verification delivers the original skeleton as it exists
   assert.ok(!h.calls.some(call => call.argv[0] === 'review'));
 });
 
+test('supplemental skeleton lookup failure preserves completed notification', async () => {
+  const jobs = backgroundJobs();
+  let failLookup = false;
+  const h = harness({ jobs, running: true,
+    listed(argv, listing) { if (failLookup && argv.includes('--verification-of')) throw new Error('spawn wsl.exe ENOENT'); return listing(); } });
+  await h.verify();
+  failLookup = true;
+  h.finishBackground();
+  const done = await jobs.entries[0].done;
+  assert.equal(done.status, 'completed');
+  assert.match(done.result, /--- Codex 逐条汇报/);
+  assert.doesNotMatch(done.result, /^monitor_failed/);
+  const warning = '[codex-conductor] 原单验收说明未生成：spawn wsl.exe ENOENT';
+  assert.deepEqual(h.warnings, [warning]);
+
+  for (const aborted of [false, true]) {
+    const stop = new AbortController();
+    const direct = harness({ listed(argv, listing) {
+      const page = listing();
+      if (page.total && argv.includes('--verification-of')) {
+        if (aborted) stop.abort(new Error('supplemental lookup aborted'));
+        throw new Error('spawn wsl.exe ENOENT');
+      }
+      return page;
+    } });
+    const response = direct.verify({}, { ...exec, signal: stop.signal });
+    if (aborted) {
+      await assert.rejects(response, /supplemental lookup aborted/);
+      assert.deepEqual(direct.warnings, []);
+    } else {
+      const completed = await response;
+      assert.equal(completed.status, 'completed');
+      assert.equal(completed.report.summary, '已核对结论及其出处');
+      assert.deepEqual(direct.warnings, [warning]);
+    }
+  }
+});
+
 test('batch3 clean original receives a skeleton after verification and unrelated owners stay private', async () => {
   const source = { ...sourceJob(), started_at: 10, finished_at: 20 };
   const h = harness({ source, verificationResult: { execution_status: 'completed', started_at: 21, finished_at: 23 } });
@@ -1886,6 +1924,33 @@ test('rejection receipts clarify full-directory verification overlap and cancell
     hCloseout.tools.codex_run.execute({ task: 'Start next task.', acceptance, write: false, cwd: '/work/original' }, exec),
     /CONT-CANCELLED.*cancelled.*ROOT-NC.*codex_review/,
   );
+});
+
+test('productless failed continuation retains the original needs_changes closeout skeleton', async () => {
+  const nowS = Math.floor(Date.now() / 1000) + 120;
+  const original = {
+    job_id: 'A', execution_status: 'completed', status: 'completed', verification_status: 'needs_changes',
+    verification: { status: 'needs_changes', time: nowS }, report_status: 'valid', review_status: 'needs_attention',
+    started_at: nowS - 20, finished_at: nowS - 10, thread_id: 'T-A', parent_job_id: null,
+    cwd: '/work/original', context: { owner: exec.agent.id, task: 'orig', acceptance, write: true }, structured: report(),
+  };
+  const failed = {
+    job_id: 'B', execution_status: 'failed', status: 'failed', error_kind: 'model_refused', files_changed: [],
+    verification_status: 'unreviewed', report_status: 'missing', started_at: nowS + 5, finished_at: nowS + 15,
+    thread_id: 'T-B', parent_job_id: 'A', cwd: '/work/original',
+    context: { owner: exec.agent.id, task: 'rework', acceptance, write: true },
+  };
+  const h = harness({ config: { closeoutGuard: true }, others: { A: original, B: failed },
+    listed: () => ({ jobs: [original, failed], total: 2 }) });
+  await assert.rejects(
+    h.tools.codex_run.execute({ task: 'Start next task.', acceptance, write: false, cwd: '/work/original' }, exec),
+    error => {
+      assert.match(error.message, /原 needs_changes 任务 A/);
+      assert.match(error.message, /codex_review \{"job_id":"A"/);
+      return true;
+    },
+  );
+  assert.equal(h.start(), undefined);
 });
 
 test('parallel-nudge 1: codex_verify puts continue hint first without premature codex_status template when idle, and keeps receipt unchanged when busy', async () => {
