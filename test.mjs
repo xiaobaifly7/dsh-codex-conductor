@@ -9258,7 +9258,7 @@ test('release C: overlapping finish observers and manual verification dispatch o
   const result = await first;
   assert.deepEqual(result.auto_verify, { job_id: 'CHECK', status: 'running' });
   assert.deepEqual((await second).auto_verify, result.auto_verify);
-  assert.ok(result.next.endsWith('插件已自动派出对 FLAGGED 的只读核验 CHECK，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出（有依赖就填 builds_on，收尾护栏照常核对），不必等核验；核验结束后再按结论记 codex_review FLAGGED。\n核验 CHECK 已在后台运行，现在不要调 codex_status 干等。如果有不修改被核验文件或 scope 的下一棒或独立任务（包括只读调查、写新文件），立即用 codex_run（wait_seconds: 0）派出，有依赖就填 builds_on；确认本会话已经没有可派的任务时，再调 codex_status({"job_id":"CHECK","wait_seconds":3600})。'));
+  assert.ok(result.next.startsWith('核验 CHECK 已在后台运行，现在不要调 codex_status 干等。如果有不修改被核验文件或 scope 的下一棒或独立任务（包括只读调查、写新文件），立即用 codex_run（wait_seconds: 0）派出，有依赖就填 builds_on；确认本会话已经没有可派的任务时，再调 codex_status({"job_id":"CHECK","wait_seconds":3600})。\n插件已自动派出对 FLAGGED 的只读核验 CHECK，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出（有依赖就填 builds_on，收尾护栏照常核对），不必等核验；核验结束后再按结论记 codex_review FLAGGED。'));
   assert.equal((await manual).next, '对 FLAGGED 的核验已在跑（任务 CHECK），不重复派');
   running.push({ job_id: 'CHECK', execution_status: 'running', context: { owner: 'S1', verification_of: 'FLAGGED' } });
   assert.equal((await h.tools.codex_verify.execute(args, exec)).job_id, 'CHECK');
