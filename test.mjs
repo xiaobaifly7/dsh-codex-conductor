@@ -10799,6 +10799,46 @@ test('parallel-nudge 3b: pipelineDependency still detects genuine artifact file,
   );
 });
 
+test('parallel-nudge 3c: pipelineDependency matches multi-segment parent dir like out/sub when upstream scope is a file, while skipping single-segment top-level dirs', async () => {
+  const now = Date.now() / 1000;
+  const cwd = '/work/repo';
+  const write = (job_id, extra = {}) => ({
+    job_id, cwd, execution_status: 'completed', report_status: 'valid', review_status: 'needs_verification',
+    verification_status: 'unreviewed', started_at: now, finished_at: now + 10,
+    context: { owner: 'S1', write: true }, ...extra,
+  });
+  const jobs = [
+    write('UP-1', {
+      scope: ['out/sub/a.md'],
+      scope_paths: [`${cwd}/out/sub/a.md`],
+      product_paths: ['out/sub/a.md'],
+    }),
+    write('UP-DATA', {
+      scope: ['data/zig-30d-youtube-enorig/raw.json'],
+      scope_paths: [`${cwd}/data/zig-30d-youtube-enorig/raw.json`],
+      product_paths: ['data/zig-30d-youtube-enorig/raw.json'],
+    }),
+  ];
+  const h = harness({ config: { closeoutGuard: true, startResult: { job_id: 'DOWN-1', status: 'running' },
+    listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : { jobs: [], total: 0 } } });
+  const routing = () => JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing ?? {};
+  const exec = { agent: agentAt(cwd) };
+
+  // Counterexample: upstream scope/product is file out/sub/a.md; downstream brief references parent dir out/sub/ -> must be speculative_on UP-1.
+  await h.tools.codex_run.execute({
+    ...RUN, cwd, write: true, scope: ['reports/r.md'],
+    task: '读取 out/sub/ 目录下的产物并整理汇总',
+  }, exec);
+  assert.deepEqual(routing().speculative_on, ['UP-1']);
+
+  // Single-segment top-level dir out/ or data/ must still NOT match; sibling data/zig-30d-report/ must NOT match data/zig-30d-youtube-enorig.
+  await h.tools.codex_run.execute({
+    ...RUN, cwd, write: true, scope: ['reports/r2.md'],
+    task: '检查 out/ 目录和 data/zig-30d-report/ 下的新文件，处理 data 后写入 reports/r2.md',
+  }, exec);
+  assert.equal(routing().speculative_on, undefined);
+});
+
 test('parallel-nudge 4a: verificationWriteOverlap ignores cross-session files_changed outside declared source scope', async () => {
   const cwd = '/work/repo';
   // Session S1 declared scope dir-a, but git diff also picked up Session S2's dir-b/b.md.

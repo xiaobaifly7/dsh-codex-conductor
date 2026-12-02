@@ -3150,9 +3150,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const { paths: theirs } = verificationMonitoredPaths(source);
     return mine.filter((a) => theirs.some((b) => under(a, b) || under(b, a)));
   }
-  // 流水线依赖：新单的任务书（续接时含补充说明和回答）写了未验收单的任务号、精确产物文件路径、产物文件名（带扩展名）或上游
-  // scope/产物清单声明的叶子目录，或新单的 scope 与它的改动文件、scope 重叠。不再把改动文件的各级上级目录当依赖名（避免
-  // data、docs 等通用顶层目录误伤无关单）。没写 scope 的新单不按范围判（否则同目录全算依赖）。
+  // 流水线依赖：新单的任务书（续接时含补充说明和回答）写了未验收单的任务号、精确产物文件路径、产物文件名（带扩展名）、
+  // 改动文件/product_dirs 的多段子目录（跳过相对 cwd 只有一段的顶层通用目录如 data/docs/out 和 cwd 本身），或上游
+  // scope/product_dirs 声明的叶子目录，或新单的 scope 与它的改动文件、scope 重叠。没写 scope 的新单不按范围判（否则同目录全算依赖）。
   // 认不出的（换了说法、第 50 个以后的文件只写文件名）由 concurrent_with 兜底：上游真返工时照样要复核。
   function pipelineDependency(args, cwd, continuation) {
     const text = pathText([args.task, continuation?.resolution, JSON.stringify(continuation?.answers ?? [])].filter(Boolean).join('\n'));
@@ -3165,6 +3165,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const full = (p) => taskScopePath(base, p).toLowerCase();
       const files = (job.product_paths ?? []).map(full);
       const names = new Set();
+      const relativeToHome = (p) => (home === '/' ? (p.startsWith('/') ? p.slice(1) : p)
+        : p.startsWith(`${home}/`) ? p.slice(home.length + 1) : null);
       const addPath = (p) => {
         if (!p || under(home, p)) return;
         names.add(p);
@@ -3174,15 +3176,24 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const unique = [...new Set(list.filter(p => p && !under(home, p)))];
         return unique.filter(p => !unique.some(other => other !== p && under(other, p)));
       };
-      // 精确产物文件路径及带扩展名的完整文件名；不再向任意上级目录上爬。
+      // 精确产物文件路径及带扩展名的完整文件名。
       for (const file of files) {
         addPath(file);
         const name = file.slice(file.lastIndexOf('/') + 1);
         if (name.includes('.') && name.length >= 4) names.add(name);
       }
-      // 上游任务 scope 声明的叶子目录，以及改动超过 50 个文件时 runner 记录的叶子产物目录。
+      // 沿改动文件和 product_dirs 逐级往上爬父目录，但跳过相对 cwd 只有一段的顶层目录（如 data、docs、out）与 cwd 本身。
       const declaredScopes = (job.scope_paths ?? job.scope ?? []).map(full);
       const productDirs = (job.product_dirs ?? []).map(full);
+      for (const p of [...files, ...productDirs]) {
+        for (let dir = p.slice(0, p.lastIndexOf('/')); dir && dir.includes('/') && !under(home, dir); dir = dir.slice(0, dir.lastIndexOf('/'))) {
+          const rel = relativeToHome(dir);
+          const multiSegment = rel !== null ? rel.includes('/') : dir.replace(/^(?:[a-z]:)?\/+/, '').includes('/');
+          if (!multiSegment) break;
+          addPath(dir);
+        }
+      }
+      // 例外：目录本身是上游 scope 或 product_dirs 声明的叶子目录时，即使只有一段也照样计入。
       for (const dir of [...leafPaths(declaredScopes), ...leafPaths(productDirs)]) {
         addPath(dir);
       }
