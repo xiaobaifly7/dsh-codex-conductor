@@ -2723,6 +2723,39 @@ function utf8Tail(text, maxBytes) {
   return bytes.subarray(start).toString('utf8');
 }
 
+test('review skeleton first: codex_run synchronous wait and background completion both deliver the template once', async () => {
+  const exec = { agent: agentAt('F:\\work\\项目') };
+  const completed = { job_id: 'J1', status: 'completed', verification_status: 'unreviewed',
+    context: { owner: 'S1', acceptance: RUN.acceptance, write: false },
+    structured: { summary: '已完成', criteria: [{ criterion: 'pytest 通过', status: 'met', evidence: 'pytest ok' }],
+      files_changed: [], deviations: ['使用本地环境'], unresolved: [] } };
+  const h = harness({ config: { statusResult: () => completed } });
+  const waited = await h.tools.codex_run.execute({ ...RUN, wait_seconds: 3600 }, exec);
+  assert.match(waited.next, /验收说明[\s\S]*codex_review \{"job_id":"J1"/);
+  assert.doesNotMatch((await h.tools.codex_status.execute({ job_id: 'J1' }, exec)).next, /codex_review \{/);
+
+  const jobs = fakeJobs();
+  const bg = harness({ jobs });
+  await bg.tools.codex_run.execute(RUN, exec);
+  const waiting = bg.tools.codex_status.execute({ job_id: 'J1', wait_seconds: 3600 }, exec);
+  bg.finals.J1 = completed;
+  await bg.answer('J1', completed);
+  const first = await waiting;
+  assert.match(first.rendered, /验收说明[\s\S]*codex_review \{"job_id":"J1"/);
+  assert.match((await jobs.started[0].done).result, /codex_review \{"job_id":"J1"/);
+  const second = await bg.tools.codex_status.execute({ job_id: 'J1' }, exec);
+  assert.doesNotMatch(second.next, /codex_review \{/);
+  assert.match(second.next, /沿用.*模板/);
+
+  const idleJobs = fakeJobs();
+  const idle = harness({ jobs: idleJobs });
+  await idle.tools.codex_run.execute(RUN, exec);
+  await idle.answer('J1', completed);
+  const notification = await idleJobs.started[0].done;
+  assert.deepEqual(idleJobs.unawaited, ['bg1']);
+  assert.match(notification.result, /验收说明[\s\S]*codex_review \{"job_id":"J1"/);
+});
+
 // SDK job_output：过滤 log、消费一次 result，超限保留尾部和状态后缀。
 function modelJobOutput(jobs, id, owner) {
   const read = jobs.read(id, owner);

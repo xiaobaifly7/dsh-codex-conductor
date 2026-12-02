@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.234` 执行单第一次完成的回执附上 `reviewSkeleton` 验收模板（PR #166）。存在偏差、越界、必验项、未满足/受阻项或 blocker 时，在首次完成回执给出待填写的验收结构；同一插件实例内结构不变时只提示复用。兼容旧实例生成的后台完成回执；不代填验收结论或证据。
+
 `0.9.233` 修复 WSL 下后台 `_worker` 继承短命 `wsl.exe` 会话 `WSL_INTEROP` 导致调用 Windows 程序持续报 `UtilAcceptVsock: accept4 failed 110` 超时的问题。`start_job()` 在非 Windows 环境下拉起 `_worker` 时复制环境变量，若存在 `WSL_INTEROP` 则在 `/run/WSL/1_interop` 存在时改为指向该常驻 socket、否则移除 `WSL_INTEROP`，Windows 路径行为不变。
 
 `0.9.232` 自动核验的 `codex_status` 回执将续派提示提前到首行（PR #161）。当 `withAutoVerification` 派出的只读核验正在运行且本会话无其他运行中执行单时，将 `verifyContinueHint` 放到 `next`（以及 `verifyRendered` 的 `--- 下一步 ---` 段）第一行、自动核验提示放到第二行，保留下方原有的偏差提示与验收模板，并去掉该核验单原有的独立 `waitForJob` 干等模板（与 `0.9.230` 显式 `codex_verify` 规则一致）；本会话仍有其他运行中执行单、自动核验未处于运行中或跳过/失败时，回执保持不变。
@@ -359,6 +361,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.234` Includes the `reviewSkeleton` acceptance template in the first completion receipt (PR #166) for execution jobs with deviations, out-of-scope changes, required verification, unmet/blocked criteria, unresolved items, or blockers. Repeated receipts reuse the unchanged template within the same plugin instance, including compatibility with background receipts created by an older instance. Review conclusions and evidence remain for the planner to fill in.
 
 `0.9.233` Fixes detached `_worker` processes under WSL failing Windows interop calls with `UtilAcceptVsock: accept4 failed 110` timeouts when a leaked short-lived `wsl.exe` Relay leaves the inherited `WSL_INTEROP` pointing at a dead socket. On non-Windows hosts, `start_job()` now copies `os.environ` when spawning `_worker`, rewriting `WSL_INTEROP` to `/run/WSL/1_interop` if present or removing it otherwise, while leaving Windows behavior unchanged.
 

@@ -2770,7 +2770,27 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   // shortcut: 只记在内存里，重载插件即解除；重载后第一单 Codex 失败会重新记上。
   let codexQuota = 0;
+  // shortcut: 去重随插件实例保存在内存；重载后允许再给一次模板。
+  const reviewSkeletons = new Map();
+  function withReviewSkeleton(value, source = value) {
+    const report = source.report ?? source.structured;
+    if (source.status !== 'completed' || !source.job_id || source.context?.verification_of ||
+        ['verified', 'accepted_deviations', 'needs_changes'].includes(source.verification_status) || !validReport(report)) return value;
+    if (!report.deviations?.length && !source.out_of_scope?.length && !source.context?.must_verify?.length &&
+        !flaggedCriteria(source).length && !report.unresolved?.length && !report.blockers?.length) return value;
+    const skeleton = JSON.stringify(reviewSkeleton(source.job_id, { ...source, structured: report }));
+    const advice = reviewSkeletons.get(source.job_id) === skeleton
+      ? `任务 ${source.job_id} 的验收结构未变，可沿用之前的 reviewSkeleton 模板。`
+      : '--- 验收说明 ---\n' +
+        '核验后填写 reviewSkeleton：status 选 verified、needs_changes 或 accepted_deviations；逐条填写结论和 evidence，替换所有 <待填>。' +
+        '保留 not_met/blocked 且接受未满足时，在该条加 accepted 原因；记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。插件不代填结论或证据。\n' +
+        `codex_review ${skeleton}`;
+    reviewSkeletons.set(source.job_id, skeleton);
+    const key = typeof value.rendered === 'string' ? 'rendered' : 'next';
+    return { ...value, [key]: [value[key], advice].filter(Boolean).join('\n') };
+  }
   async function withCompletionNotices(value, exec, { allowFallback = true } = {}) {
+    value = withReviewSkeleton(value);
     // 只认配置的那个模型通道报的额度：单次指定的其他通道用完，不该停掉所有 Codex。
     if (value.status === 'failed' && jobEngine(value) === 'codex' &&
         (!cfg.model || !value.task_options?.model || value.task_options.model === cfg.model)) {
@@ -3031,9 +3051,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const auto = !receipt && cfg.autoVerify !== 'off';
     const checkParked = !parked && parkedFor(exec?.agent?.id).some(entry => entry.verification_id === id);
     const lines = [];
-    if (auto || items.length || checkParked) {
+    // 后台结果只交付一次；本实例已生成验收说明的成品保留原样，旧实例的成品补上模板。
+    const needsSkeleton = value.status === 'completed' && /--- (?:Codex|Gemini) 逐条汇报（保留原记录）---/.test(rendered) &&
+      !rendered.includes('\n--- 验收说明 ---\n');
+    let current;
+    if (auto || items.length || checkParked || needsSkeleton) {
       try {
-        const current = source && source.status !== 'running' ? source : await conductor.waitJob(id, 0, exec?.signal);
+        current = source && source.status !== 'running' ? source : await conductor.waitJob(id, 0, exec?.signal);
         if (items.length) lines.push(...await laterRoundNotices(current, exec, items));
         if (checkParked) parked = await observeParkedReview(current).catch(parkedWarning);
         if (auto) {
@@ -3055,9 +3079,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     }
     if (parked) lines.push(parked.line);
-    return { ...value, ...(receipt ? { auto_verify: receipt.auto_verify } : {}),
+    const result = { ...value, ...(receipt ? { auto_verify: receipt.auto_verify } : {}),
       ...(parked ? { parked_review: parked.parked_review } : {}),
       rendered: [text, ...lines.filter(line => !text.includes(line))].join('\n') };
+    return needsSkeleton && current ? withReviewSkeleton(result, withReport(current)) : result;
   }
 
   // 后台监控与本轮长等待共用同一任务；空闲会话仍能收到完成通知。
