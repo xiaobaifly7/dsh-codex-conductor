@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.236` 完善规划端核验与收尾回执（PR #167）。核验完成后补发原任务当前的验收骨架和不能记 verified 的依据；补充查询失败时保留完成回执，中止仍正常抛出。无产出的受阻单明确不要核验，同时保留具体问题、所有者决策边界及放弃时的收尾模板；失败续接单保留原 needs_changes 任务的结案入口与骨架。抽查拒绝说明区分实现/实测缺口和报告引用错误。
+
 `0.9.235` 修复 agy 刷新模型列表后偶发的 `unknown model key ...: model not found` 被当作永久失败：本轮已有活动或账号模型已知时改为 transient，沿用退避及同 conversation_id 续跑。释放账号时改用模型映射丢失的说明，避免按模型拒绝处理；未启动且模型未知的情况保留原判定。
 
 `0.9.234` 执行单第一次完成的回执附上 `reviewSkeleton` 验收模板（PR #166）。存在偏差、越界、必验项、未满足/受阻项或 blocker 时，在首次完成回执给出待填写的验收结构；同一插件实例内结构不变时只提示复用。兼容旧实例生成的后台完成回执；不代填验收结论或证据。
@@ -363,6 +365,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.236` Improves planner verification and closeout receipts (PR #167). Completed verification refreshes the original job's current review skeleton and verified restrictions; supplemental lookup failures preserve completion receipts while aborts still propagate. Productless blocked jobs retain their questions, owner decision boundaries, and abandonment template without verification advice. Failed continuations retain the original needs_changes job's closeout entry and skeleton. Sample refusals distinguish implementation or test gaps from report citation errors.
 
 `0.9.235` Treats agy's `unknown model key ...: model not found` as transient after prior attempt activity or on a known account/model, reusing backoff and same-conversation retries. Lease release describes a lost model-key mapping instead of a model refusal; an unverified model with no prior activity keeps its original classification.
 

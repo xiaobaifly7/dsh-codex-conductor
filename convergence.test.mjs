@@ -212,6 +212,7 @@ test('closeout, hand-entered review IDs and answer IDs return resubmission data 
       assert.equal(resubmit.job_id, 'runner-real');
       assert.deepEqual(resubmit.criteria.map(item => item.index), [1, 2]);
       assert.ok(!error.message.includes('runner-foreign'));
+      assert.doesNotMatch(error.message, /先对 runner-real 派 codex_verify|先 codex_verify|带 verify_previous|codex_continue、codex_verify/);
       return true;
     });
   }
