@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { apply } from './index.mjs';
+import { normalizedTaskIdentity } from './task-lint.mjs';
 
 const task = '核对离线数据并保存可供复核的报告。';
 const acceptance = ['核实原始读数', '核实报告输出'];
@@ -53,7 +53,7 @@ function fixture(t, config = {}) {
         (!pick('--thread-id') || job.thread_id === pick('--thread-id')) &&
         (!pick('--verification-of') || job.context.verification_of === pick('--verification-of')) &&
         (!pick('--status') || job.execution_status === pick('--status')) &&
-        (!pick('--task-key') || createHash('sha256').update(job.context.task.trim()).digest('hex') === pick('--task-key')));
+        (!pick('--task-key') || normalizedTaskIdentity(job.context.task) === pick('--task-key')));
       return { jobs: jobs.slice(0, Number(pick('--limit'))), total: jobs.length };
     }
     if (command === 'status') return structuredClone(records.get(id) ?? { status: 'failed', error_kind: 'unknown_job' });
