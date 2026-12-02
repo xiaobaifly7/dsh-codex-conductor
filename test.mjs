@@ -7158,7 +7158,12 @@ test('a new write task is refused while any running verification monitors its pa
     const h = setup(owner);
     await assert.rejects(run(h, products), (error) => {
       assert.match(error.message, /写入范围（.*docs\/a\.md.*）与任务 3d3934 的产物或 scope 重叠，不能边改边核验，未派出这一单/);
-      assert.match(error.message, /核验还在跑（20261130-135114-8a8670）：用 codex_status\(\{"job_id":"20261130-135114-8a8670","wait_seconds":3600\}\) 等它结束再派；或把这一单的写入范围缩小到不重叠的路径/);
+      if (owner === 'S1') {
+        assert.match(error.message, /核验还在跑（20261130-135114-8a8670）：用 codex_status\(\{"job_id":"20261130-135114-8a8670","wait_seconds":3600\}\) 等它结束再派；或把这一单的写入范围缩小到不重叠的路径/);
+      } else {
+        assert.match(error.message, /该核验属于其他会话，等它结束（通常几分钟）或把写入范围缩小到不重叠的路径/);
+        assert.doesNotMatch(error.message, /codex_status/);
+      }
       return true;
     }, owner);
     assert.equal(h.calls.some(argv => argv[0] === 'start'), false, owner);
@@ -9253,7 +9258,7 @@ test('release C: overlapping finish observers and manual verification dispatch o
   const result = await first;
   assert.deepEqual(result.auto_verify, { job_id: 'CHECK', status: 'running' });
   assert.deepEqual((await second).auto_verify, result.auto_verify);
-  assert.ok(result.next.endsWith('插件已自动派出对 FLAGGED 的只读核验 CHECK，正在跑。现在就可以记 codex_review FLAGGED：报告标为未满足的条目照实保留并写 accepted（缺依据会挂起，核验结束后通知里给出判定和可直接提交的复核），然后可以去派与 FLAGGED 写入范围不重叠的下一单（收尾护栏照常核对）；不必等核验。\n核验已在后台运行；下一单如果只读本单产物、写入不和核验路径重叠，现在就用 codex_run（wait_seconds: 0）派出，并用 builds_on 写明依赖，不要用 codex_status 只等这次核验。'));
+  assert.ok(result.next.endsWith('插件已自动派出对 FLAGGED 的只读核验 CHECK，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出（有依赖就填 builds_on，收尾护栏照常核对），不必等核验；核验结束后再按结论记 codex_review FLAGGED。\n核验 CHECK 已在后台运行，现在不要调 codex_status 干等。如果有不修改被核验文件或 scope 的下一棒或独立任务（包括只读调查、写新文件），立即用 codex_run（wait_seconds: 0）派出，有依赖就填 builds_on；确认本会话已经没有可派的任务时，再调 codex_status({"job_id":"CHECK","wait_seconds":3600})。'));
   assert.equal((await manual).next, '对 FLAGGED 的核验已在跑（任务 CHECK），不重复派');
   running.push({ job_id: 'CHECK', execution_status: 'running', context: { owner: 'S1', verification_of: 'FLAGGED' } });
   assert.equal((await h.tools.codex_verify.execute(args, exec)).job_id, 'CHECK');
@@ -10712,4 +10717,179 @@ test('e2e6 replay: a mid-run turn end is skipped, but "全部做完了" plus pre
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('parallel-nudge 3a: pipelineDependency does not treat shared generic directory prefix like data/ as dependency', async () => {
+  const now = Date.now() / 1000;
+  const cwd = '/work/repo';
+  const write = (job_id, extra = {}) => ({
+    job_id, cwd, execution_status: 'completed', report_status: 'valid', review_status: 'needs_verification',
+    verification_status: 'unreviewed', started_at: now, finished_at: now + 10,
+    context: { owner: 'S1', write: true }, ...extra,
+  });
+  // Counterexample from session 903e8b9b: unrelated tasks sharing only top-level data/ prefix must not falsely chain or hit 3-layer limit.
+  const jobs = [
+    write('20261202-001926-c6322b', { product_paths: ['data/run1/metrics.json'], scope_paths: [`${cwd}/data/run1`] }),
+    write('20261202-004811-731ca6', { product_paths: ['data/run2/summary.json'], scope_paths: [`${cwd}/data/run2`],
+      context: { owner: 'S1', write: true, speculative_on: ['20261202-001926-c6322b'] } }),
+    write('20261202-020000-abcdef', { product_paths: ['data/run3/out.json'], scope_paths: [`${cwd}/data/run3`],
+      context: { owner: 'S1', write: true, speculative_on: ['20261202-004811-731ca6'] } }),
+  ];
+  const h = harness({ config: { closeoutGuard: true, startResult: { job_id: '20261202-055616-newjob', status: 'running' },
+    listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : { jobs: [], total: 0 } } });
+  const routing = () => JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing ?? {};
+  const exec = { agent: agentAt(cwd) };
+
+  const res = await h.tools.codex_run.execute({
+    ...RUN, cwd, write: true, scope: ['reports/run4.md'],
+    task: '读取 data/ 目录里的新增配置 data/run4/input.json，整理 data 后写到 reports/run4.md',
+  }, exec);
+  assert.equal(res.job_id, '20261202-055616-newjob');
+  assert.equal(routing().speculative_on, undefined);
+  assert.deepEqual(routing().concurrent_with, ['20261202-001926-c6322b', '20261202-004811-731ca6', '20261202-020000-abcdef']);
+
+  // Also when upstream has no scope_paths and only product_paths under data/: top-level data must not be treated as dependency.
+  const noScopeJobs = [write('20261202-001926-c6322b', { product_paths: ['data/old.json'] })];
+  const hNoScope = harness({ config: { closeoutGuard: true, startResult: { job_id: 'NEXT-NS', status: 'running' },
+    listResult: (argv) => argv.includes('--started-between') ? { jobs: noScopeJobs, total: 1 } : { jobs: [], total: 0 } } });
+  await hNoScope.tools.codex_run.execute({
+    ...RUN, cwd, write: true, scope: ['reports/new.md'],
+    task: '处理 data 目录下的新批次并写入 reports/new.md',
+  }, exec);
+  const nsRouting = JSON.parse(hNoScope.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing ?? {};
+  assert.equal(nsRouting.speculative_on, undefined);
+});
+
+test('parallel-nudge 3b: pipelineDependency still detects genuine artifact file, leaf scope subdirectory, and job_id references', async () => {
+  const now = Date.now() / 1000;
+  const cwd = '/work/repo';
+  const write = (job_id, extra = {}) => ({
+    job_id, cwd, execution_status: 'completed', report_status: 'valid', review_status: 'needs_verification',
+    verification_status: 'unreviewed', started_at: now, finished_at: now + 10,
+    context: { owner: 'S1', write: true }, ...extra,
+  });
+  const jobs = [
+    write('20261202-001926-c6322b', { product_paths: ['data/run1/metrics.json'], scope_paths: [`${cwd}/data/run1`] }),
+    write('20261202-004811-731ca6', { product_paths: ['data/run2/summary.json'], scope_paths: [`${cwd}/data/run2`],
+      context: { owner: 'S1', write: true, speculative_on: ['20261202-001926-c6322b'] } }),
+    write('20261202-020000-abcdef', { product_paths: ['data/run3/out.json'], scope_paths: [`${cwd}/data/run3`],
+      context: { owner: 'S1', write: true, speculative_on: ['20261202-004811-731ca6'] } }),
+  ];
+  const h = harness({ config: { closeoutGuard: true, startResult: { job_id: 'NEXT-DEP', status: 'running' },
+    listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : { jobs: [], total: 0 } } });
+  const routing = () => JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing ?? {};
+  const exec = { agent: agentAt(cwd) };
+
+  // Exact artifact file reference -> dependent on layer-1 upstream.
+  await h.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['reports/r1.md'], task: '汇总 data/run1/metrics.json 的指标' }, exec);
+  assert.deepEqual(routing().speculative_on, ['20261202-001926-c6322b']);
+
+  // Leaf scope subdirectory reference -> dependent on layer-1 upstream.
+  await h.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['reports/r2.md'], task: '汇总 data/run1 目录下的全部产物' }, exec);
+  assert.deepEqual(routing().speculative_on, ['20261202-001926-c6322b']);
+
+  // Explicit job_id reference -> dependent on layer-1 upstream.
+  await h.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['reports/r3.md'], task: '参考 20261202-001926-c6322b 的产出写结论' }, exec);
+  assert.deepEqual(routing().speculative_on, ['20261202-001926-c6322b']);
+
+  // Genuine reference to layer-3 artifact -> still blocked by 2-layer speculative cap.
+  await assert.rejects(
+    h.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['reports/r4.md'], task: '读取 data/run3/out.json 生成终稿' }, exec),
+    /叠在 3 层还没验收的任务之上（20261202-020000-abcdef 第 3 层）/,
+  );
+});
+
+test('parallel-nudge 4a: verificationWriteOverlap ignores cross-session files_changed outside declared source scope', async () => {
+  const cwd = '/work/repo';
+  // Session S1 declared scope dir-a, but git diff also picked up Session S2's dir-b/b.md.
+  const s1Source = {
+    job_id: 'S1-JOB', status: 'completed', execution_status: 'completed', cwd, sandbox: 'workspace-write',
+    scope: ['dir-a'], scope_paths: [`${cwd}/dir-a`],
+    files_changed: [{ path: 'dir-a/a.md', change: 'modified' }, { path: 'dir-b/b.md', change: 'modified' }],
+    context: { owner: 'S1', task: '写 dir-a', acceptance: ['完成 dir-a'], write: true },
+  };
+  const s1Check = {
+    job_id: 'V-S1', execution_status: 'running', status: 'running', cwd, scope_paths: [],
+    context: { owner: 'S1', verification_of: 'S1-JOB' },
+  };
+  const h = harness({ config: { startResult: { job_id: 'S2-WRITE', status: 'running' },
+    listResult: (argv) => argv.includes('--status') ? { jobs: [s1Check], total: 1 } : { jobs: [], total: 0 } } });
+  h.finals['S1-JOB'] = s1Source;
+  h.finals['V-S1'] = s1Check;
+
+  // Session S2 writing in its own dir-b must NOT be locked out by polluted files_changed.
+  const s2Exec = { agent: { ...agentAt(cwd), id: 'S2' } };
+  const ok = await h.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['dir-b'] }, s2Exec);
+  assert.equal(ok.job_id, 'S2-WRITE');
+
+  // Empty-scope read-only source still falls back to ['.'] (entire cwd) and blocks writes in cwd.
+  const roSource = {
+    job_id: 'RO-JOB', status: 'completed', execution_status: 'completed', cwd, sandbox: 'read-only',
+    scope: [], scope_paths: [], files_changed: [],
+    context: { owner: 'S1', task: '只读分析', acceptance: ['完成分析'], write: false },
+  };
+  const roCheck = {
+    job_id: 'V-RO', execution_status: 'running', status: 'running', cwd, scope_paths: [],
+    context: { owner: 'S1', verification_of: 'RO-JOB' },
+  };
+  const hRo = harness({ config: { startResult: { job_id: 'SHOULD-NOT-START', status: 'running' },
+    listResult: (argv) => argv.includes('--status') ? { jobs: [roCheck], total: 1 } : { jobs: [], total: 0 } } });
+  hRo.finals['RO-JOB'] = roSource;
+  hRo.finals['V-RO'] = roCheck;
+  await assert.rejects(
+    hRo.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['dir-b'] }, { agent: agentAt(cwd) }),
+    /不能边改边核验/,
+  );
+});
+
+test('parallel-nudge 4b: cross-session verification overlap refusal omits codex_status example and explains other-session wait', async () => {
+  const cwd = '/work/repo';
+  const otherSource = {
+    job_id: 'OTHER-JOB', status: 'completed', execution_status: 'completed', cwd, sandbox: 'workspace-write',
+    scope: ['shared'], scope_paths: [`${cwd}/shared`],
+    files_changed: [{ path: 'shared/a.md', change: 'modified' }],
+    context: { owner: 'OTHER-SESSION', task: '写 shared', acceptance: ['完成 shared'], write: true },
+  };
+  const otherCheck = {
+    job_id: 'V-OTHER', execution_status: 'running', status: 'running', cwd, scope_paths: [`${cwd}/shared`],
+    context: { owner: 'OTHER-SESSION', verification_of: 'OTHER-JOB' },
+  };
+  const h = harness({ config: { startResult: { job_id: 'SHOULD-NOT-START', status: 'running' },
+    listResult: (argv) => argv.includes('--status') ? { jobs: [otherCheck], total: 1 } : { jobs: [], total: 0 } } });
+  h.finals['OTHER-JOB'] = otherSource;
+  h.finals['V-OTHER'] = otherCheck;
+
+  await assert.rejects(
+    h.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['shared/new.md'] }, { agent: agentAt(cwd) }),
+    (error) => {
+      assert.match(error.message, /该核验属于其他会话，等它结束（通常几分钟）或把写入范围缩小到不重叠的路径/);
+      assert.doesNotMatch(error.message, /codex_status/);
+      return true;
+    },
+  );
+  assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
+});
+
+test('parallel-nudge 4c: same-session write overlapping verification scope is still rejected with codex_status wait', async () => {
+  const cwd = '/work/repo';
+  const ownSource = {
+    job_id: 'OWN-JOB', status: 'completed', execution_status: 'completed', cwd, sandbox: 'workspace-write',
+    scope: ['dir-a'], scope_paths: [`${cwd}/dir-a`],
+    files_changed: [{ path: 'dir-a/a.md', change: 'modified' }],
+    context: { owner: 'S1', task: '写 dir-a', acceptance: ['完成 dir-a'], write: true },
+  };
+  const ownCheck = {
+    job_id: 'V-OWN', execution_status: 'running', status: 'running', cwd, scope_paths: [`${cwd}/dir-a`],
+    context: { owner: 'S1', verification_of: 'OWN-JOB' },
+  };
+  const h = harness({ config: { startResult: { job_id: 'SHOULD-NOT-START', status: 'running' },
+    listResult: (argv) => argv.includes('--status') ? { jobs: [ownCheck], total: 1 } : { jobs: [], total: 0 } } });
+  h.finals['OWN-JOB'] = ownSource;
+  h.finals['V-OWN'] = ownCheck;
+
+  await assert.rejects(
+    h.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['dir-a/sub.md'] }, { agent: agentAt(cwd) }),
+    /不能边改边核验[\s\S]*codex_status\(\{"job_id":"V-OWN","wait_seconds":3600\}\)/,
+  );
+  assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
 });
