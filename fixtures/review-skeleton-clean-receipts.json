@@ -1,0 +1,187 @@
+[
+  {
+    "value": {
+      "job_id": "SOURCE-1",
+      "status": "completed",
+      "thread_id": "original-thread",
+      "cwd": "/work/original",
+      "log_dir": "/runner/jobs/SOURCE-1",
+      "sandbox": "workspace-write",
+      "context": {
+        "owner": "verify-session",
+        "task": "阅读 src/input.js 并生成带出处的分析报告",
+        "acceptance": [
+          "核对原任务书及产物",
+          "逐条核实结论的原始出处"
+        ],
+        "write": true
+      },
+      "task_options": {
+        "model": "original-model",
+        "effort": "low",
+        "service_tier": "priority",
+        "use_user_config": true,
+        "writable_roots": [
+          "/work/extra"
+        ]
+      },
+      "scope": [
+        "docs"
+      ],
+      "scope_paths": [
+        "/work/original/docs"
+      ],
+      "files_changed": [
+        {
+          "path": "docs/snapshot.md"
+        },
+        {
+          "path": "docs/result.md"
+        }
+      ],
+      "write_paths": [
+        "/work/original/docs/written.md"
+      ],
+      "acceptance": [
+        "核对原任务书及产物",
+        "逐条核实结论的原始出处"
+      ],
+      "out_of_scope": [],
+      "execution_status": "completed",
+      "report_status": "valid",
+      "review_status": "needs_verification",
+      "criteria_counts": {
+        "met": 2,
+        "not_met": 0,
+        "blocked": 0
+      },
+      "report": {
+        "summary": "已核对结论及其出处",
+        "criteria": [
+          {
+            "criterion": "核对原任务书及产物",
+            "status": "met",
+            "evidence": "docs/result.md:12 与 src/input.js:8 相符"
+          },
+          {
+            "criterion": "逐条核实结论的原始出处",
+            "status": "met",
+            "evidence": "docs/result.md:12 与 src/input.js:8 相符"
+          }
+        ],
+        "files_changed": [
+          "docs/result.md"
+        ],
+        "deviations": [],
+        "unresolved": [],
+        "blockers": []
+      },
+      "blocking": {
+        "state": "clear",
+        "blockers": [],
+        "questions": [],
+        "next_action": "verify"
+      },
+      "next": "Codex 的答复不是完成证据。用只读检查逐条核验上面逐条汇报里的验收标准，给出每条的证据；核验后用 codex_review 按原验收标准逐条记录证据：全部通过用 verified，有明确差距用 needs_changes，逐条通过且用户明确接受已列出的偏差时用 accepted_deviations。有差距时先记录 needs_changes，再用 codex_continue 在原权限内修正。"
+    },
+    "rendered": [
+      {
+        "type": "text",
+        "text": "completed · 2 met · 2 files · 待核验  job_id: SOURCE-1  thread_id: original-thread\n--- Codex 逐条汇报（保留原记录）---\n概述：已核对结论及其出处\n✓ 1. 核对原任务书及产物 —— docs/result.md:12 与 src/input.js:8 相符\n✓ 2. 逐条核实结论的原始出处 —— docs/result.md:12 与 src/input.js:8 相符\n自报改动：docs/result.md\n偏离计划：无\n未解决：无\n--- 详细字段 ---\n任务目录：/work/original\n改动文件（来源未知，共 2 个）：docs/snapshot.md(undefined)、docs/result.md(undefined)\n执行：completed；报告：valid；执行端自报检查：needs_verification\n--- 下一步 ---\nCodex 的答复不是完成证据。用只读检查逐条核验上面逐条汇报里的验收标准，给出每条的证据；核验后用 codex_review 按原验收标准逐条记录证据：全部通过用 verified，有明确差距用 needs_changes，逐条通过且用户明确接受已列出的偏差时用 accepted_deviations。有差距时先记录 needs_changes，再用 codex_continue 在原权限内修正。\n向用户汇报时先用大白话说明完成情况、核对结果和剩余问题，不必带任务号和内部状态名。"
+      }
+    ]
+  },
+  {
+    "value": {
+      "job_id": "SOURCE-1",
+      "status": "completed",
+      "thread_id": "original-thread",
+      "cwd": "/work/original",
+      "log_dir": "/runner/jobs/SOURCE-1",
+      "sandbox": "workspace-write",
+      "context": {
+        "owner": "verify-session",
+        "task": "阅读 src/input.js 并生成带出处的分析报告",
+        "acceptance": [
+          "核对原任务书及产物",
+          "逐条核实结论的原始出处"
+        ],
+        "write": true,
+        "verification_of": "ROOT-1"
+      },
+      "task_options": {
+        "model": "original-model",
+        "effort": "low",
+        "service_tier": "priority",
+        "use_user_config": true,
+        "writable_roots": [
+          "/work/extra"
+        ]
+      },
+      "scope": [
+        "docs"
+      ],
+      "scope_paths": [
+        "/work/original/docs"
+      ],
+      "files_changed": [
+        {
+          "path": "docs/snapshot.md"
+        },
+        {
+          "path": "docs/result.md"
+        }
+      ],
+      "write_paths": [
+        "/work/original/docs/written.md"
+      ],
+      "acceptance": [
+        "核对原任务书及产物",
+        "逐条核实结论的原始出处"
+      ],
+      "out_of_scope": [],
+      "execution_status": "completed",
+      "report_status": "valid",
+      "review_status": "needs_attention",
+      "criteria_counts": {
+        "met": 2,
+        "not_met": 0,
+        "blocked": 0
+      },
+      "report": {
+        "summary": "已核对结论及其出处",
+        "criteria": [
+          {
+            "criterion": "核对原任务书及产物",
+            "status": "met",
+            "evidence": "docs/result.md:12 与 src/input.js:8 相符"
+          },
+          {
+            "criterion": "逐条核实结论的原始出处",
+            "status": "met",
+            "evidence": "docs/result.md:12 与 src/input.js:8 相符"
+          }
+        ],
+        "files_changed": [],
+        "deviations": [
+          "只读核验的偏差"
+        ],
+        "unresolved": [],
+        "blockers": []
+      },
+      "blocking": {
+        "state": "clear",
+        "blockers": [],
+        "questions": [],
+        "next_action": "verify"
+      },
+      "next": "对原任务 ROOT-1 的独立核验已结束。先机械核对抽查条数、出处与证据是否齐全，再按原任务验收标准用 codex_review 记录原任务 ROOT-1（核验任务本身不复核、不再核验）；发现不属实或无法确认的结论时记录差距，不把核验结束当作全部通过。"
+    },
+    "rendered": [
+      {
+        "type": "text",
+        "text": "completed · 2 met · 2 files · 待关注  job_id: SOURCE-1  thread_id: original-thread\n--- Codex 逐条汇报（保留原记录）---\n概述：已核对结论及其出处\n✓ 1. 核对原任务书及产物 —— docs/result.md:12 与 src/input.js:8 相符\n✓ 2. 逐条核实结论的原始出处 —— docs/result.md:12 与 src/input.js:8 相符\n自报改动：无\n偏离计划：只读核验的偏差\n未解决：无\n--- 详细字段 ---\n任务目录：/work/original\n改动文件（来源未知，共 2 个）：docs/snapshot.md(undefined)、docs/result.md(undefined)\n独立核验任务；核验对象：ROOT-1\n执行：completed；报告：valid；执行端自报检查：needs_attention\n--- 下一步 ---\n对原任务 ROOT-1 的独立核验已结束。先机械核对抽查条数、出处与证据是否齐全，再按原任务验收标准用 codex_review 记录原任务 ROOT-1（核验任务本身不复核、不再核验）；发现不属实或无法确认的结论时记录差距，不把核验结束当作全部通过。\n向用户汇报时先用大白话说明完成情况、核对结果和剩余问题，不必带任务号和内部状态名。"
+      }
+    ]
+  }
+]

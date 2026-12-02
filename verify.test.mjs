@@ -107,6 +107,113 @@ test('codex_run validates, stores and prompts for must_verify indices', async ()
 
 const option = (argv, flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined;
 
+const receiptSkeleton = value => {
+  const line = (value.next ?? value.rendered ?? '').split('\n').find(line => line.startsWith('codex_review {'));
+  assert.ok(line, 'completion receipt must carry a codex_review skeleton');
+  return JSON.parse(line.slice('codex_review '.length));
+};
+
+test('review skeleton first: completed deviations supply an unfilled skeleton that passes codex_review on the first submission', async () => {
+  const now = Math.floor(Date.now() / 1000) + 60;
+  const source = { ...sourceJob(), started_at: now - 10, finished_at: now,
+    context: { ...sourceJob().context, must_verify: [1] },
+    out_of_scope: ['extra.txt'], files_changed: [...sourceJob().files_changed, { path: 'extra.txt' }],
+    structured: { ...report(), deviations: ['使用本地缓存'], unresolved: ['刷新记录待核对'],
+      blockers: [{ id: 'B1', kind: 'environment', message: '网络不可达', question: '', resolution: '恢复网络' }],
+      criteria: [...report().criteria, { criterion: '报告附加项', status: 'blocked', evidence: '待检查' }] } };
+  const h = harness({ source, config: { plannerAnswers: true },
+    verificationResult: { started_at: now + 1, finished_at: now + 2, execution_status: 'completed' } });
+  const first = await h.tools.codex_status.execute({ job_id: 'SOURCE-1', wait_seconds: 3600 }, exec);
+  assert.match(first.next, /codex_review \{"job_id":"SOURCE-1"/);
+  const skeleton = receiptSkeleton(first);
+  assert.deepEqual(skeleton, { job_id: 'SOURCE-1', status: '<待填>',
+    criteria: [{ index: 1, status: '<待填>', evidence: '<待填>' }, { index: 2, status: '<待填>', evidence: '<待填>' }],
+    report_rows: [{ row: 3, status: '<待填>', evidence: '<待填>' }],
+    accepted_deviations: [{ kind: 'reported', index: 1, evidence: '<待填>' }, { kind: 'scope', index: 1, evidence: '<待填>' }],
+    notes: 'unresolved#1: <待填>\nblocker:B1: <待填>' });
+  await h.verify();
+  skeleton.status = 'accepted_deviations';
+  for (const c of [...skeleton.criteria, ...skeleton.report_rows]) {
+    c.status = 'met';
+    c.evidence = '独立核验 VERIFY-1 的对应条目已实测通过，docs/result.md:12 与原始出处相符';
+  }
+  for (const d of skeleton.accepted_deviations) d.evidence = '按已有授权核对缓存及 extra.txt，符合原始目标';
+  skeleton.notes = 'unresolved#1: 已核对刷新记录\nblocker:B1: 已独立确认网络恢复';
+  assert.equal((await h.tools.codex_review.execute(skeleton, exec)).verification_status, 'accepted_deviations');
+  assert.equal(h.calls.filter(c => c.argv[0] === 'review').length, 1);
+});
+
+test('review skeleton first: unchanged second query reuses the earlier template and a changed shape sends a new one', async () => {
+  const source = { ...sourceJob(), structured: { ...report(), deviations: ['使用本地缓存'] } };
+  const h = harness({ source });
+  await h.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  const second = await h.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.doesNotMatch(second.next, /codex_review \{/);
+  assert.match(second.next, /沿用.*模板/);
+  source.structured.deviations.push('补充偏差');
+  const changed = receiptSkeleton(await h.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec));
+  assert.deepEqual(changed.accepted_deviations.map(({ kind, index }) => ({ kind, index })),
+    [{ kind: 'reported', index: 1 }, { kind: 'reported', index: 2 }]);
+});
+
+test('review skeleton first: must_verify, scope deviations, open criteria, unresolved and blockers each trigger the template', async () => {
+  for (const fields of [
+    { context: { ...sourceJob().context, must_verify: [2] } },
+    { out_of_scope: ['extra.txt'], files_changed: [...sourceJob().files_changed, { path: 'extra.txt' }] },
+    { structured: { ...report(), criteria: report().criteria.map((c, i) => i ? { ...c, status: 'not_met' } : c) } },
+    { structured: { ...report(), unresolved: ['待核对记录'] } },
+    { structured: { ...report(), blockers: [{ id: 'B1', kind: 'environment', message: '网络中断', question: '', resolution: '恢复网络' }] } },
+  ]) {
+    const first = await harness({ source: { ...sourceJob(), ...fields } }).tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+    assert.match(first.next, /codex_review \{"job_id":"SOURCE-1"/, JSON.stringify(fields));
+  }
+});
+
+test('review skeleton first: auto-verification keeps the dispatch hint on the first line and the template in acceptance advice', async () => {
+  const source = { ...sourceJob(), verification_status: 'unreviewed', finished_at: Math.floor(Date.now() / 1000) + 60,
+    context: { ...sourceJob().context, must_verify: [1] } };
+  const first = await harness({ source, running: true, config: { autoVerify: 'flagged' } })
+    .tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.match(first.next.split('\n')[0], /^核验 VERIFY-1 已在后台运行，现在不要调 codex_status 干等。/);
+  assert.match(first.next, /验收说明[\s\S]*codex_review \{"job_id":"SOURCE-1"/);
+  assert.deepEqual(receiptSkeleton(first).criteria, [
+    { index: 1, status: '<待填>', evidence: '<待填>' }, { index: 2, status: '<待填>', evidence: '<待填>' },
+  ]);
+});
+
+test('review skeleton first: a rendered completion from an older instance receives the template before delivery', async () => {
+  const source = { ...sourceJob(), structured: { ...report(), deviations: ['使用本地缓存'] } };
+  const baseline = JSON.parse(readFileSync(new URL('./fixtures/review-skeleton-clean-receipts.json', import.meta.url), 'utf8'));
+  let delivered = false;
+  const jobs = {
+    list() { return [{ id: 'bg-src', owner: exec.agent.id, kind: 'codex', label: 'Codex SOURCE-1', status: 'running' }]; },
+    wait() { return Promise.resolve({ id: 'bg-src', status: 'completed' }); },
+    read() {
+      if (delivered) return {};
+      delivered = true;
+      return { result: baseline[0].rendered[0].text.replace('偏离计划：无', '偏离计划：使用本地缓存') };
+    },
+  };
+  const h = harness({ source, jobs });
+  const first = await h.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.deepEqual(receiptSkeleton(first).accepted_deviations, [{ kind: 'reported', index: 1, evidence: '<待填>' }]);
+  const second = await h.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.doesNotMatch(second.next, /codex_review \{/);
+  assert.match(second.next, /沿用.*模板/);
+});
+
+test('review skeleton first: clean and review-exempt receipts stay byte-for-byte identical to the baseline', async () => {
+  const cases = [sourceJob(), { ...sourceJob(), context: { ...sourceJob().context, verification_of: 'ROOT-1' },
+    structured: { ...report(), deviations: ['只读核验的偏差'] } }];
+  const actual = [];
+  for (const source of cases) {
+    const h = harness({ source });
+    const value = await h.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+    actual.push({ value, rendered: h.tools.codex_status.output.render({}, value) });
+  }
+  assert.deepEqual(actual, JSON.parse(readFileSync(new URL('./fixtures/review-skeleton-clean-receipts.json', import.meta.url), 'utf8')));
+});
+
 test('codex_verify waits for running writers overlapping cwd or monitored paths across sessions', async () => {
   const cases = [
     { cwd: '/work/original' },
