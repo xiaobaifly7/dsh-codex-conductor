@@ -173,6 +173,9 @@ PROVIDER_PERMANENT = re.compile(
 # agy knows Gemini 4 models only from a live model-list call to Google. When that call fails (TLS handshake timeouts to
 # the API, 2026-11-24), resuming a conversation that already ran on the account reports the configured model as unknown.
 AGY_MODEL_UNRESOLVED = re.compile(r"is not recognized as a known model", re.I)
+# Google streamGenerateContent occasionally returns a generic HTTP 404 mid-turn on a working conversation (12-01..02:
+# 8 of 700 jobs); kept narrow and gated on prior activity/known model so startup 404s on an unverified model stay as-is.
+AGY_TRANSIENT_NOT_FOUND = re.compile(r"NOT_FOUND\s*\(code\s*404\)\s*:\s*Requested entity was not found", re.I)
 # Worded so dsh-agy-link settles it as an ordinary failure: its "model X is not recognized" parser would bench the account.
 AGY_MODEL_UNRESOLVED_RELEASE = ("agy could not load its model list, so the configured model was unresolvable (network to "
                                 "the Google API); the account did not refuse it and has run this model before")
@@ -1992,6 +1995,11 @@ def classify(state, run_dir):
             return quota_kind, quota_kind == "transient"
         # The account already ran this model: an unknown model is a model list agy could not load.
         if model_known(state) and AGY_MODEL_UNRESOLVED.search(text):
+            return "transient", True
+        # Mid-turn generic 404 after the attempt already ran (or on a known model) is a transient upstream glitch.
+        if ((state.get("tools_seen") or state.get("commands") or state.get("file_changes")
+             or state.get("prompt_delivered") or model_known(state))
+                and AGY_TRANSIENT_NOT_FOUND.search(text)):
             return "transient", True
         if PROVIDER_PERMANENT.search(text):
             return "provider_permanent", False

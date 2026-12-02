@@ -1088,6 +1088,82 @@ class RunnerTests(unittest.TestCase):
             (Path(self.tmp.name) / codex_runner.MODEL_RAN_FILE).write_text(json.dumps({"acc-1|gemini-test": stale}))
             self.assertFalse(codex_runner.model_ran_recently("acc-1|gemini-test"))
 
+    def test_gemini_mid_run_transient_404_classification(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        error = "NOT_FOUND (code 404): Requested entity was not found."
+        run_dir = Path(self.tmp.name)
+        # (a) Already running / known model -> transient, retryable.
+        mid_run = {**codex_runner.attempt_state(None), "engine": "gemini", "thread_id": "conv-1",
+                   "tools_seen": 2, "commands": 1, "prompt_delivered": True, "failed": True, "error": error}
+        self.assertEqual(codex_runner.classify(mid_run, run_dir), ("transient", True))
+        read_tool_only = {**codex_runner.attempt_state(None), "engine": "gemini", "thread_id": "conv-1",
+                          "tools_seen": 1, "failed": True, "error": error}
+        self.assertEqual(codex_runner.classify(read_tool_only, run_dir), ("transient", True))
+        file_changed = {**codex_runner.attempt_state(None), "engine": "gemini", "thread_id": "conv-1",
+                        "file_changes": [("a.py", "modified")], "failed": True, "error": error}
+        self.assertEqual(codex_runner.classify(file_changed, run_dir), ("transient", True))
+        resumed = {**codex_runner.attempt_state("conv-1"), "engine": "gemini", "failed": True, "error": error}
+        self.assertEqual(codex_runner.classify(resumed, run_dir), ("transient", True))
+        known_model = {**codex_runner.attempt_state(None), "engine": "gemini", "model_ran_here": True,
+                       "failed": True, "error": error}
+        self.assertEqual(codex_runner.classify(known_model, run_dir), ("transient", True))
+        # (b) Startup 404 before any work on an unverified model keeps the original classification.
+        startup = {**codex_runner.attempt_state(None), "engine": "gemini", "thread_id": "conv-1",
+                   "agy_event_seen": True, "failed": True, "error": error}
+        self.assertEqual(codex_runner.classify(startup, run_dir), ("incomplete", False))
+        bad_model = {**startup, "error": f"model gemini-missing not found: {error}"}
+        self.assertEqual(codex_runner.classify(bad_model, run_dir), ("provider_permanent", False))
+        # Narrow to Gemini: Codex classification is untouched.
+        codex_state = {**mid_run, "engine": "codex"}
+        self.assertEqual(codex_runner.classify(codex_state, run_dir), ("incomplete", False))
+
+    def test_gemini_mid_run_transient_404_retries_same_conversation_id(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        error = "NOT_FOUND (code 404): Requested entity was not found."
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                                  "--sandbox", "danger-full-access", "--retries", "2", "--backoff", "0"])
+        calls = []
+
+        def mid_run_then_ok(run_args, prompt, run_dir, thread_id, repeat_guard=None):
+            calls.append((prompt, thread_id))
+            state = {**codex_runner.attempt_state(thread_id), "engine": "gemini"}
+            if len(calls) == 1:
+                return {**state, "thread_id": "agy-conv-404", "tools_seen": 2, "commands": 1,
+                        "prompt_delivered": True, "failed": True, "error": error}
+            return {**state, "thread_id": thread_id, "completed": True, "last_text": "done"}
+
+        run_dir = Path(self.tmp.name) / "gemini-mid-404-retry"
+        with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(codex_runner, "run_attempt", side_effect=mid_run_then_ok):
+            result = codex_runner.execute(args, "原任务", run_dir)
+        self.assertEqual((result["status"], result["attempts"], result["conversation_id"]),
+                         ("completed", 2, "agy-conv-404"))
+        self.assertIsNone(calls[0][1])
+        self.assertEqual(calls[1][1], "agy-conv-404")
+        self.assertIn("The previous attempt was interrupted", calls[1][0])
+
+        # Startup 404 before any activity on an unverified model is not retried.
+        startup_calls = []
+
+        def startup_404(run_args, prompt, run_dir, thread_id, repeat_guard=None):
+            startup_calls.append((prompt, thread_id))
+            return {**codex_runner.attempt_state(thread_id), "engine": "gemini", "thread_id": "agy-conv-startup",
+                    "agy_event_seen": True, "failed": True, "error": error}
+
+        startup_dir = Path(self.tmp.name) / "gemini-startup-404"
+        with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(codex_runner, "run_attempt", side_effect=startup_404):
+            failed = codex_runner.execute(args, "原任务", startup_dir)
+        self.assertEqual((failed["status"], failed["error_kind"], failed["retryable"], failed["attempts"]),
+                         ("failed", "incomplete", False, 1))
+        self.assertEqual(len(startup_calls), 1)
+
     def test_stdout_eof_does_not_stop_the_timeout_monitor(self):
         start = time.monotonic()
         r = self.invoke("--timeout", "1", "--idle-timeout", "30", "--retries", "0", mode="close_stdout_then_hang")
