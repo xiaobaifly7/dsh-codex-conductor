@@ -1692,7 +1692,8 @@ const hostParkedReviews = globalThis[Symbol.for('dsh-codex-conductor.parkedRevie
 const hostAutoVerifyScans = globalThis[Symbol.for('dsh-codex-conductor.autoVerifyScans')] ??= new Map();
 const automaticVerification = Symbol('automaticVerification');
 const verifyMetaSymbol = Symbol('verifyMeta');
-const VERIFY_CONTINUE_HINT = '核验已在后台运行；下一单如果只读本单产物、写入不和核验路径重叠，现在就用 codex_run（wait_seconds: 0）派出，并用 builds_on 写明依赖，不要用 codex_status 只等这次核验。';
+const verifyContinueHint = (jobId) =>
+  `核验 ${jobId} 已在后台运行，现在不要调 codex_status 干等。如果有不修改被核验文件或 scope 的下一棒或独立任务（包括只读调查、写新文件），立即用 codex_run（wait_seconds: 0）派出，有依赖就填 builds_on；确认本会话已经没有可派的任务时，再调 codex_status(${JSON.stringify({ job_id: jobId, wait_seconds: 3600 })})。`;
 
 export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   if (config.runnerMode === 'native') {
@@ -2644,9 +2645,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           if (!result.job_id || unknownState(result)) return skipped(result.error ?? result.error_kind ?? result.status, 'error');
           countCloseout(owner, 'auto_verify_started');
           if (catchup) countCloseout(owner, 'auto_verify_catchup');
-          const continueLine = result.status === 'running' && !verifyMeta.otherRunningExec ? `\n${VERIFY_CONTINUE_HINT}` : '';
+          const continueLine = result.status === 'running' && !verifyMeta.otherRunningExec ? `\n${verifyContinueHint(result.job_id)}` : '';
+          const report = current.structured ?? current.report;
+          const hasDeviations = Boolean(report?.deviations?.length || (current.out_of_scope ?? outOfScope(current, current.cwd, current.scope_paths))?.length);
+          const canReviewNow = !mustVerifyCriteria(current).length && !flaggedCriteria(current).length &&
+            !report?.blockers?.length && (!hasDeviations || canAnswer(agent?.session?.log ?? [], current, owner));
           const line = `插件已自动派出对 ${id} 的只读核验 ${result.job_id}` + (result.status === 'running'
-            ? `，正在跑。现在就可以记 codex_review ${id}：报告标为未满足的条目照实保留并写 accepted（缺依据会挂起，核验结束后通知里给出判定和可直接提交的复核），然后可以去派与 ${id} 写入范围不重叠的下一单（收尾护栏照常核对）；不必等核验。${continueLine}`
+            ? `，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出（有依赖就填 builds_on，收尾护栏照常核对），不必等核验` +
+              (canReviewNow ? `；也可以现在就记 codex_review ${id}。` : `；核验结束后再按结论记 codex_review ${id}。`) +
+              continueLine
             : `，状态 ${result.status}；核验结束后按结论记 codex_review ${id}。`);
           return { auto_verify: { job_id: result.job_id, status: result.status }, line };
         } catch (error) {
@@ -3042,16 +3049,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return withCompletionNotices({ ...value, next: nextStep(value, undefined, undefined, cfg) }, exec);
   };
 
-  function notifyOnDone(value, exec, finish) {
+  function notifyOnDone(value, exec, finish, { omitWait = false } = {}) {
     if (value.status !== 'running' || !value.job_id) return value;
     rememberDispatch(value.job_id, value.started_at * 1000);
     const id = background(value.job_id, exec, finish)?.id;
     if (id === undefined) return value;
     const outputCall = `job_output(${JSON.stringify({ job_id: id })})`;
+    const wait = omitWait ? '' : waitForJob(value.job_id);
     return { ...value, background_job_id: id,
-      note: `已登记为后台任务 ${id}。${waitForJob(value.job_id)}` +
+      note: `已登记为后台任务 ${id}。${wait}` +
         '会话空闲时，DSH 完成通知仍会唤醒会话。job_output 的 job_id 用 background_job_id；codex_status、codex_output 用 runner job_id。',
-      next: `${waitForJob(value.job_id)}只有摘要、缺内容或截断时才用 ${outputCall} 补读，或用 codex_output 分页。` +
+      next: `${wait}只有摘要、缺内容或截断时才用 ${outputCall} 补读，或用 codex_output 分页。` +
         '等待期间不要自己动手补做。' };
   }
 
@@ -3120,16 +3128,31 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const cwd = taskCwd(args, sessionCwd(exec), cfg.workspaces) ?? '';
     return [...(args.scope?.length ? args.scope : ['.']), ...(args.writable_roots ?? [])].map((p) => taskScopePath(cwd, p));
   }
+  function verificationMonitoredPaths(source) {
+    const cwd = source.cwd ?? '';
+    const scoped = source.scope_paths ?? source.scope;
+    const hasScope = Array.isArray(scoped) && scoped.length > 0;
+    const scopeRoots = (hasScope ? scoped : ['.']).map((p) => taskScopePath(cwd, p));
+    // source 声明了 scope 时，git diff 夹带进来的跨会话范围外改动不计入监控范围；空 scope（如只读单）仍以 ['.'] 兜底整个 cwd。
+    const filesChanged = (source.files_changed ?? [])
+      .map((file) => typeof file === 'string' ? file : file?.path)
+      .filter((file) => typeof file === 'string' && file.trim())
+      .map((p) => taskScopePath(cwd, p))
+      .filter((p) => !hasScope || scopeRoots.some((root) => under(p, root)));
+    const writePaths = (source.write_paths ?? [])
+      .map((file) => typeof file === 'string' ? file : file?.path)
+      .filter((file) => typeof file === 'string' && file.trim())
+      .map((p) => taskScopePath(cwd, p));
+    return { fullDir: !hasScope, paths: [...new Set([...scopeRoots, ...filesChanged, ...writePaths])] };
+  }
   function verificationWriteOverlap(source, args, exec) {
     const mine = writeRoots(args, exec);
-    const scoped = source.scope_paths ?? source.scope;
-    const theirs = [...(Array.isArray(scoped) && scoped.length ? scoped : ['.']), ...[...source.files_changed ?? [], ...source.write_paths ?? []]
-      .map((file) => typeof file === 'string' ? file : file?.path).filter((file) => typeof file === 'string' && file.trim())]
-      .map((p) => taskScopePath(source.cwd ?? '', p));
+    const { paths: theirs } = verificationMonitoredPaths(source);
     return mine.filter((a) => theirs.some((b) => under(a, b) || under(b, a)));
   }
-  // 流水线依赖：新单的任务书（续接时含补充说明和回答）写了未验收单的任务号、改动文件、改动文件的上级目录，或只写了改动文件的
-  // 文件名，或新单的 scope 与它的改动文件、scope 重叠。没写 scope 的新单不按范围判（否则同目录全算依赖）。
+  // 流水线依赖：新单的任务书（续接时含补充说明和回答）写了未验收单的任务号、精确产物文件路径、产物文件名（带扩展名）、
+  // 改动文件/product_dirs 的多段子目录（跳过相对 cwd 只有一段的顶层通用目录如 data/docs/out 和 cwd 本身），或上游
+  // scope/product_dirs 声明的叶子目录，或新单的 scope 与它的改动文件、scope 重叠。没写 scope 的新单不按范围判（否则同目录全算依赖）。
   // 认不出的（换了说法、第 50 个以后的文件只写文件名）由 concurrent_with 兜底：上游真返工时照样要复核。
   function pipelineDependency(args, cwd, continuation) {
     const text = pathText([args.task, continuation?.resolution, JSON.stringify(continuation?.answers ?? [])].filter(Boolean).join('\n'));
@@ -3142,21 +3165,41 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const full = (p) => taskScopePath(base, p).toLowerCase();
       const files = (job.product_paths ?? []).map(full);
       const names = new Set();
-      // 改动文件和它的各级上级目录（到任务目录为止，不含任务目录本身），完整路径和相对任务目录的写法都认；
-      // 短于 4 个字符的相对写法（如 a、src）太容易误中普通词，不认。
-      for (const path of [...files, ...(job.product_dirs ?? []).map(full)]) {
-        for (let dir = path; dir.includes('/') && !under(home, dir); dir = dir.slice(0, dir.lastIndexOf('/'))) {
-          names.add(dir);
-          if (dir.startsWith(`${home}/`) && dir.length - home.length > 4) names.add(dir.slice(home.length + 1));
-        }
-      }
-      // 只写文件名：要与某个改动文件的文件名完全一致（带扩展名）。
+      const relativeToHome = (p) => (home === '/' ? (p.startsWith('/') ? p.slice(1) : p)
+        : p.startsWith(`${home}/`) ? p.slice(home.length + 1) : null);
+      const addPath = (p) => {
+        if (!p || under(home, p)) return;
+        names.add(p);
+        if (p.startsWith(`${home}/`) && p.length - home.length > 4) names.add(p.slice(home.length + 1));
+      };
+      const leafPaths = (list) => {
+        const unique = [...new Set(list.filter(p => p && !under(home, p)))];
+        return unique.filter(p => !unique.some(other => other !== p && under(other, p)));
+      };
+      // 精确产物文件路径及带扩展名的完整文件名。
       for (const file of files) {
+        addPath(file);
         const name = file.slice(file.lastIndexOf('/') + 1);
         if (name.includes('.') && name.length >= 4) names.add(name);
       }
+      // 沿改动文件和 product_dirs 逐级往上爬父目录，但跳过相对 cwd 只有一段的顶层目录（如 data、docs、out）与 cwd 本身。
+      const declaredScopes = (job.scope_paths ?? job.scope ?? []).map(full);
+      const productDirs = (job.product_dirs ?? []).map(full);
+      for (const p of [...files, ...productDirs]) {
+        for (let dir = p.slice(0, p.lastIndexOf('/')); dir && dir.includes('/') && !under(home, dir); dir = dir.slice(0, dir.lastIndexOf('/'))) {
+          const rel = relativeToHome(dir);
+          const multiSegment = rel !== null ? rel.includes('/') : dir.replace(/^(?:[a-z]:)?\/+/, '').includes('/');
+          if (!multiSegment) break;
+          addPath(dir);
+        }
+      }
+      // 例外：目录本身是上游 scope 或 product_dirs 声明的叶子目录时，即使只有一段也照样计入。
+      for (const dir of [...leafPaths(declaredScopes), ...leafPaths(productDirs)]) {
+        addPath(dir);
+      }
       if ([...names].some(name => mentionsPath(text, name))) return true;
-      const theirs = [...files, ...(job.scope_paths ?? []).map(p => taskScopePath(base, p))];
+      const theirs = [...(job.product_paths ?? []).map(p => taskScopePath(base, p)),
+        ...(job.scope_paths ?? job.scope ?? []).map(p => taskScopePath(base, p))];
       return mine.some(a => theirs.some(b => under(a, b) || under(b, a)));
     };
   }
@@ -3872,16 +3915,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     } else {
       value = withReport(started);
     }
-    const shown = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finish(value), exec, finish);
+    const verifyContinue = Boolean(verificationOf && !guard.automaticSource && !guard.otherRunningExec);
+    const shown = value.rendered ? await verifyRendered(value, exec)
+      : notifyOnDone(await finish(value), exec, finish, { omitWait: verifyContinue });
     const key = shown.rendered ? 'rendered' : 'next';
     const quotaCapLine = quotaCap ? formatQuotaCapLine(quotaCap) : undefined;
-    const verifyContinueLine = verificationOf && !guard.automaticSource && shown.status === 'running' && !guard.otherRunningExec
-      ? VERIFY_CONTINUE_HINT : undefined;
-    const lines = [standingLine, lockLine, worktreeLine, modelLine, effortLine, quotaLine, quotaCapLine, verifyContinueLine, queueLine, ...predispatch].filter(line => line && !shown[key]?.includes(line));
+    const applyVerifyContinue = verifyContinue && shown.status === 'running' && shown.job_id && !shown.rendered;
+    const verifyContinueLine = applyVerifyContinue ? verifyContinueHint(shown.job_id) : undefined;
+    let shownNote = shown.note;
+    let shownBase = shown[key];
+    if (applyVerifyContinue) {
+      const waitText = waitForJob(shown.job_id);
+      if (typeof shownNote === 'string' && shownNote.includes(waitText)) {
+        shownNote = shownNote.replace(`；${waitText}`, '。').replace(waitText, '');
+      }
+      if (typeof shownBase === 'string' && shownBase.includes(waitText)) {
+        shownBase = shownBase.replace(waitText, '');
+      }
+    }
+    const lines = [standingLine, lockLine, worktreeLine, modelLine, effortLine, quotaLine, quotaCapLine, queueLine, ...predispatch]
+      .filter(line => line && !shownBase?.includes(line));
     const renderedNext = [standingLine, ...predispatch].filter(Boolean).join('\n');
-    return { ...shown, ...(quotaCap ? { gemini_quota_cap: quotaCap } : {}),
+    const combined = [verifyContinueLine, shownBase, ...lines].filter(Boolean).join('\n');
+    return { ...shown, ...(shownNote !== shown.note ? { note: shownNote } : {}),
+      ...(quotaCap ? { gemini_quota_cap: quotaCap } : {}),
       ...(shown.rendered && renderedNext ? { next: [shown.next, renderedNext].filter(Boolean).join('\n') } : {}),
-      ...(lines.length ? { [key]: [shown[key], ...lines].filter(Boolean).join('\n') } : {}) };
+      ...(combined !== shown[key] ? { [key]: combined } : {}) };
   }
 
   const waitSecondsDescription = `未登记 Harness 后台任务时最多等待的秒数，默认 ${cfg.waitSeconds}。` +
@@ -3909,7 +3968,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       (cfg.ownerDecisions === 'planner' ? '原任务有待决定阻塞时按常设授权用 codex_continue 提交 answers 或 resolution；'
         : cfg.plannerAnswers ? PLANNER_ANSWERS + '原任务有阻塞问题时用 codex_continue 提交 answers；' : '原任务需要用户回答时先询问，再用 codex_continue；') +
       (cfg.lockEngine && cfg.defaultEngine === 'gemini' ? '返工用 codex_continue(job_id)，不要传 resume。' : '其他返工可带 resume=工具真实返回的 thread_id；新任务省略 resume。') +
-      (cfg.closeoutGuard !== false ? '待收尾事项会挡住新开 codex_run，含只读单；可核验或续接。仅一单待验收、无其他返工欠账且首次核验在跑或由本单 verify_previous 发起时，容量足够且写入不重叠才放行。' : '') + '写锁被占用时会自动排队，用原 job_id 等待；codex_cancel 可取消排队，不要重复派活。' +
+      (cfg.closeoutGuard !== false ? `待收尾事项会挡住新开 codex_run，含只读单；可核验或续接。所有待验收任务都正由首次核验处理（核验在跑或由本单 verify_previous 发起）且无其他返工欠账时，容量足够、写入不重叠且依赖链不超过 ${SPECULATIVE_DEPTH} 层未验收即放行。` : '') + '写锁被占用时会自动排队，用原 job_id 等待；codex_cancel 可取消排队，不要重复派活。' +
       '汇报格式由插件固定为 JSON，task/acceptance 里不要规定末行结论行之类的版式。' +
       'verify_previous 可在派这一单的同时只读核验上一单（写入范围重叠时拒绝）。' +
       (cfg.gemini ? '源码改动和素材笔记用 codex_run；教程、文档正文用 gemini_write，一章一章做。' : '') +
@@ -4283,39 +4342,57 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           const near = [job.cwd, ...(job.scope_paths ?? [])].filter(p => typeof p === 'string' && p).map(normPath);
           if (near.length && !mine.some(a => near.some(b => under(a, b) || under(b, a)))) continue;
           if (!checks.has(id)) checks.set(id, []);
-          checks.get(id).push(job.job_id);
+          checks.get(id).push({ id: job.job_id, owner: job.context?.owner });
         }
         offset = page.next_offset ?? null;
       }
     } catch (error) { warn(error); }
+    const callerOwner = exec?.agent?.id;
     // 原单和核验各起一次 wsl.exe，并行读。
-    const hits = (await Promise.all([...checks].map(async ([id, verificationIds]) => {
+    const hits = (await Promise.all([...checks].map(async ([id, verificationEntries]) => {
       const source = await readStatus(id);
       if (!source) return;
       const overlap = verificationWriteOverlap(source, args, exec);
       if (!overlap.length) return;
       // 列表之后才结束的核验不再挡这一单。
-      const values = await Promise.all(verificationIds.map(readStatus));
-      const running = verificationIds.filter((_, i) => (values[i]?.execution_status ?? values[i]?.status) === 'running');
-      if (!running.length) return;
-      const scoped = source.scope_paths ?? source.scope;
-      const fullDir = !(Array.isArray(scoped) && scoped.length);
-      const monitored = [...new Set([...(fullDir ? ['.'] : scoped), ...[...source.files_changed ?? [], ...source.write_paths ?? []]
-        .map((file) => typeof file === 'string' ? file : file?.path).filter((file) => typeof file === 'string' && file.trim())]
-        .map((p) => taskScopePath(source.cwd ?? '', p)))];
-      return { id, overlap, running, fullDir, cwd: source.cwd ? taskScopePath(source.cwd, '.') : '', monitored };
+      const values = await Promise.all(verificationEntries.map(entry => readStatus(entry.id)));
+      const runningEntries = verificationEntries
+        .map((entry, i) => ({ ...entry, value: values[i] }))
+        .filter(({ value }) => (value?.execution_status ?? value?.status) === 'running');
+      if (!runningEntries.length) return;
+      const ownRunning = runningEntries
+        .filter(entry => owns(callerOwner, entry.value?.context?.owner ?? entry.owner ?? source.context?.owner))
+        .map(entry => entry.id);
+      const foreignRunning = runningEntries
+        .filter(entry => !owns(callerOwner, entry.value?.context?.owner ?? entry.owner ?? source.context?.owner))
+        .map(entry => entry.id);
+      const { fullDir, paths: monitored } = verificationMonitoredPaths(source);
+      return { id, overlap, ownRunning, foreignRunning, fullDir, cwd: source.cwd ? taskScopePath(source.cwd, '.') : '', monitored };
     }))).filter(Boolean);
     if (!hits.length) return;
-    const waiting = hits.flatMap(hit => hit.running);
-    const wait = JSON.stringify({ job_id: waiting[0], ...(waiting.length > 1 ? { job_ids: waiting.slice(1) } : {}), wait_seconds: 3600 });
+    const ownWaiting = hits.flatMap(hit => hit.ownRunning);
+    const foreignWaiting = hits.flatMap(hit => hit.foreignRunning);
     const fullDirHits = hits.filter(hit => hit.fullDir);
+    const overlapText = [...new Set(hits.flatMap(hit => hit.overlap))].slice(0, 3).join('、');
+    const idsText = hits.map(hit => hit.id).join('、');
+    const monitoredText = [...new Set(hits.flatMap(hit => hit.monitored))].slice(0, 3).join('、');
+    const fullDirNote = `（任务 ${fullDirHits.map(hit => hit.id).join('、')} 未声明 scope，核验监控整个任务目录 ${[...new Set(fullDirHits.map(hit => hit.cwd).filter(Boolean))].slice(0, 3).join('、')}，该目录下任意子路径都会重叠，不要仅换子路径重试）`;
+    const prefix = `${tool}: 这一单的写入范围（${overlapText}）与任务 ${idsText} 的产物或 scope 重叠，不能边改边核验，未派出这一单。`;
+    if (!ownWaiting.length) {
+      const foreignNote = tool === 'codex_continue' ? ''
+        : fullDirHits.length ? fullDirNote : `（对方监控范围：${monitoredText}）`;
+      return `${prefix}该核验属于其他会话，等它结束（通常几分钟）或把写入范围缩小到不重叠的路径${foreignNote}。`;
+    }
+    const wait = JSON.stringify({ job_id: ownWaiting[0], ...(ownWaiting.length > 1 ? { job_ids: ownWaiting.slice(1) } : {}), wait_seconds: 3600 });
     const scopeAdvice = tool === 'codex_continue' ? '。'
-      : fullDirHits.length
-        ? `（任务 ${fullDirHits.map(hit => hit.id).join('、')} 未声明 scope，核验监控整个任务目录 ${[...new Set(fullDirHits.map(hit => hit.cwd).filter(Boolean))].slice(0, 3).join('、')}，该目录下任意子路径都会重叠，不要仅换子路径重试）。`
-        : `；或把这一单的写入范围缩小到不重叠的路径（对方监控范围：${[...new Set(hits.flatMap(hit => hit.monitored))].slice(0, 3).join('、')}）。`;
-    return `${tool}: 这一单的写入范围（${[...new Set(hits.flatMap(hit => hit.overlap))].slice(0, 3).join('、')}）与任务 ` +
-      `${hits.map(hit => hit.id).join('、')} 的产物或 scope 重叠，不能边改边核验，未派出这一单。核验还在跑（${waiting.join('、')}）：` +
-      `用 codex_status(${wait}) 等它结束再派${scopeAdvice}`;
+      : fullDirHits.length ? `${fullDirNote}。`
+        : `；或把这一单的写入范围缩小到不重叠的路径（对方监控范围：${monitoredText}）。`;
+    if (!foreignWaiting.length) {
+      return `${prefix}核验还在跑（${ownWaiting.join('、')}）：用 codex_status(${wait}) 等它结束再派${scopeAdvice}`;
+    }
+    const foreignNote = tool === 'codex_continue' ? ''
+      : fullDirHits.length ? fullDirNote : `（对方监控范围：${monitoredText}）`;
+    return `${prefix}本会话核验还在跑（${ownWaiting.join('、')}）：用 codex_status(${wait}) 等它结束再派；另有其他会话的核验也在跑，等它结束（通常几分钟）或把写入范围缩小到不重叠的路径${foreignNote}。`;
   }
   const reuseVerification = (id, value) => {
     if (!value.job_id) return value;

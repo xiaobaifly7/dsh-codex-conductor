@@ -1557,7 +1557,7 @@ test('starting verification appends continue-dispatch hint only when no other ex
   const idle = harness({ running: true });
   const vIdle = await idle.verify({ wait_seconds: 0 });
   assert.equal(vIdle.status, 'running');
-  assert.match(vIdle.next, /核验已在后台运行[\s\S]*codex_run（wait_seconds: 0）[\s\S]*builds_on[\s\S]*不要用 codex_status 只等这次核验/);
+  assert.match(vIdle.next, /^核验 VERIFY-1 已在后台运行，现在不要调 codex_status 干等[\s\S]*codex_run（wait_seconds: 0）[\s\S]*builds_on/);
 
   // 2. Direct codex_verify when another execution job in this session is running -> hint omitted.
   const busyExec = { job_id: 'EXEC-OTHER', execution_status: 'running', status: 'running', cwd: '/work/other',
@@ -1565,7 +1565,7 @@ test('starting verification appends continue-dispatch hint only when no other ex
   const busy = harness({ running: true, listed: (argv, listing) => argv.includes('--status') ? { jobs: [busyExec], total: 1 } : listing() });
   const vBusy = await busy.verify({ wait_seconds: 0 });
   assert.equal(vBusy.status, 'running');
-  assert.doesNotMatch(vBusy.next ?? '', /核验已在后台运行/);
+  assert.doesNotMatch(vBusy.next ?? '', /现在不要调 codex_status 干等/);
 
   // 3. Running verification job or another session's execution job does NOT suppress the hint.
   const otherJobs = [
@@ -1576,7 +1576,7 @@ test('starting verification appends continue-dispatch hint only when no other ex
   ];
   const nonBlocking = harness({ running: true, listed: (argv, listing) => argv.includes('--status') ? { jobs: otherJobs, total: 2 } : listing() });
   const vNonBlocking = await nonBlocking.verify({ wait_seconds: 0 });
-  assert.match(vNonBlocking.next, /核验已在后台运行/);
+  assert.match(vNonBlocking.next, /核验 VERIFY-1 已在后台运行，现在不要调 codex_status 干等/);
 
   // 4. autoVerify starting verification on codex_status: hint present when idle, omitted when another execution job runs.
   const flaggedSource = {
@@ -1597,13 +1597,13 @@ test('starting verification appends continue-dispatch hint only when no other ex
   const autoIdle = harness({ source: flaggedSource, running: true, config: { autoVerify: 'flagged' } });
   const sIdle = await autoIdle.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
   assert.equal(sIdle.auto_verify?.status, 'running');
-  assert.match(sIdle.next, /核验已在后台运行[\s\S]*codex_run（wait_seconds: 0）[\s\S]*builds_on/);
+  assert.match(sIdle.next, /核验 VERIFY-1 已在后台运行，现在不要调 codex_status 干等[\s\S]*codex_run（wait_seconds: 0）[\s\S]*builds_on/);
 
   const autoBusy = harness({ source: flaggedSource, running: true, config: { autoVerify: 'flagged' },
     listed: (argv, listing) => argv.includes('--status') ? { jobs: [busyExec], total: 1 } : listing() });
   const sBusy = await autoBusy.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
   assert.equal(sBusy.auto_verify?.status, 'running');
-  assert.doesNotMatch(sBusy.next ?? '', /核验已在后台运行/);
+  assert.doesNotMatch(sBusy.next ?? '', /现在不要调 codex_status 干等/);
 
   // 5. autoVerify starting verification during synchronous codex_run completion: hint present when idle.
   let startCount = 0;
@@ -1627,7 +1627,7 @@ test('starting verification appends continue-dispatch hint only when no other ex
     });
   const rAuto = await runTools.codex_run.execute({ task: 'Write report.', acceptance, write: true, cwd: '/work/original', scope: ['docs'] }, exec);
   assert.equal(rAuto.auto_verify?.job_id, 'VERIFY-FROM-RUN');
-  assert.match(rAuto.next, /核验已在后台运行[\s\S]*codex_run（wait_seconds: 0）[\s\S]*builds_on/);
+  assert.match(rAuto.next, /核验 VERIFY-FROM-RUN 已在后台运行，现在不要调 codex_status 干等[\s\S]*codex_run（wait_seconds: 0）[\s\S]*builds_on/);
 });
 
 test('rejection receipts clarify full-directory verification overlap and cancelled needs_changes continuations', async () => {
@@ -1667,4 +1667,101 @@ test('rejection receipts clarify full-directory verification overlap and cancell
     hCloseout.tools.codex_run.execute({ task: 'Start next task.', acceptance, write: false, cwd: '/work/original' }, exec),
     /CONT-CANCELLED.*cancelled.*ROOT-NC.*codex_review/,
   );
+});
+
+test('parallel-nudge 1: codex_verify puts continue hint first without premature codex_status template when idle, and keeps receipt unchanged when busy', async () => {
+  const makeBgJobs = () => {
+    const started = [];
+    return {
+      started,
+      start(spec) {
+        const job = { id: `bg-${started.length + 1}`, owner: spec.owner, kind: spec.kind, label: spec.label, status: 'running' };
+        started.push(job);
+        spec.run({ updateProgress() {}, append() {} }, new AbortController().signal).catch(() => {});
+        return job;
+      },
+      list(owner) { return started.filter(j => !owner || j.owner === owner); },
+      get(id) { return started.find(j => j.id === id); },
+      wait() { return new Promise(() => {}); },
+    };
+  };
+
+  // 1. With DSH background job service (notifyOnDone) and idle session: hint is first line of next, no premature codex_status in note or earlier in next.
+  const idleBg = harness({ running: true, jobs: makeBgJobs() });
+  const vBg = await idleBg.verify({ wait_seconds: 0 });
+  assert.equal(vBg.status, 'running');
+  assert.equal(vBg.background_job_id, 'bg-1');
+  const expectedHint = '核验 VERIFY-1 已在后台运行，现在不要调 codex_status 干等。如果有不修改被核验文件或 scope 的下一棒或独立任务（包括只读调查、写新文件），立即用 codex_run（wait_seconds: 0）派出，有依赖就填 builds_on；确认本会话已经没有可派的任务时，再调 codex_status({"job_id":"VERIFY-1","wait_seconds":3600})。';
+  assert.equal(vBg.next.split('\n')[0], expectedHint);
+  assert.doesNotMatch(vBg.note ?? '', /codex_status\(/);
+  assert.equal((vBg.next.match(/codex_status\(/g) ?? []).length, 1);
+
+  // 2. Without background job service and idle session: hint is also first line of next, no premature codex_status template.
+  const idleSync = harness({ running: true });
+  const vSync = await idleSync.verify({ wait_seconds: 0 });
+  assert.equal(vSync.status, 'running');
+  assert.equal(vSync.next.split('\n')[0], expectedHint);
+  assert.doesNotMatch(vSync.note ?? '', /codex_status\(/);
+  assert.equal((vSync.next.match(/codex_status\(/g) ?? []).length, 1);
+
+  // 3. When another execution job is running in this session: hint is omitted and receipt stays unchanged.
+  const busyExec = { job_id: 'EXEC-OTHER', execution_status: 'running', status: 'running', cwd: '/work/other',
+    sandbox: 'read-only', context: { owner: exec.agent.id, write: false } };
+  const busyBg = harness({ running: true, jobs: makeBgJobs(),
+    listed: (argv, listing) => argv.includes('--status') ? { jobs: [busyExec], total: 1 } : listing() });
+  const vBusy = await busyBg.verify({ wait_seconds: 0 });
+  assert.equal(vBusy.status, 'running');
+  assert.doesNotMatch(vBusy.next ?? '', /现在不要调 codex_status 干等/);
+  assert.match(vBusy.note ?? '', /codex_status\(\{"job_id":"VERIFY-1","wait_seconds":3600\}\)/);
+  assert.match(vBusy.next.split('\n')[0], /codex_status\(\{"job_id":"VERIFY-1","wait_seconds":3600\}\)/);
+});
+
+test('parallel-nudge 2a: auto-verify receipt prioritizes codex_run and does not prompt immediate codex_review when must_verify or flagged criteria exist', async () => {
+  const nowS = Math.floor(Date.now() / 1000) + 60;
+  // Case A: all criteria met, but must_verify=[1] is set -> codex_review cannot close before verification completes.
+  const mustVerifySource = {
+    ...sourceJob(),
+    execution_status: 'completed',
+    verification_status: 'unreviewed',
+    report_status: 'valid',
+    review_status: 'needs_verification',
+    finished_at: nowS,
+    context: { ...sourceJob().context, must_verify: [1] },
+    structured: report(),
+  };
+  const hMust = harness({ source: mustVerifySource, running: true, config: { autoVerify: 'flagged' } });
+  const rMust = await hMust.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.equal(rMust.auto_verify?.status, 'running');
+  assert.match(rMust.next, /插件已自动派出对 SOURCE-1 的只读核验 VERIFY-1，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出/);
+  assert.doesNotMatch(rMust.next, /现在就可以记 codex_review/);
+  assert.match(rMust.next, /核验结束后再按结论记 codex_review SOURCE-1/);
+
+  // Case B: flagged (not_met) criterion -> must not prompt immediate codex_review before dispatch.
+  const flaggedSource = {
+    ...sourceJob(),
+    execution_status: 'completed',
+    verification_status: 'unreviewed',
+    report_status: 'valid',
+    review_status: 'needs_attention',
+    finished_at: nowS,
+    structured: {
+      ...report(),
+      criteria: [
+        { criterion: acceptance[0], status: 'met', evidence: 'ok' },
+        { criterion: acceptance[1], status: 'not_met', evidence: 'missing' },
+      ],
+    },
+  };
+  const hFlagged = harness({ source: flaggedSource, running: true, config: { autoVerify: 'flagged' } });
+  const rFlagged = await hFlagged.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.equal(rFlagged.auto_verify?.status, 'running');
+  assert.match(rFlagged.next, /插件已自动派出对 SOURCE-1 的只读核验 VERIFY-1，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出/);
+  assert.doesNotMatch(rFlagged.next, /现在就可以记 codex_review/);
+});
+
+test('parallel-nudge 2b: codex_run tool description reflects multi-pending closeout deferral instead of outdated single-job wording', () => {
+  const h = harness({ config: { closeoutGuard: true } });
+  const desc = h.tools.codex_run.description;
+  assert.doesNotMatch(desc, /仅一单待验收|仅有一单待验收/);
+  assert.match(desc, /所有待验收任务.*首次核验.*无其他返工欠账.*不超过 2 层未验收/);
 });
