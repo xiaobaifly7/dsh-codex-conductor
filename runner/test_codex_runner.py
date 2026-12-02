@@ -5074,6 +5074,49 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(receipt.get("job_id"), child.name)
                 self.assertIs(receipt.get("deduplicated"), True)
 
+    def _run_start_job_non_windows_popen_env(self, wsl_interop, init_socket_exists):
+        import codex_runner
+
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd)])
+        args.model_ab = None
+        base_env = {k: v for k, v in os.environ.items() if k != "WSL_INTEROP"}
+        if wsl_interop is not None:
+            base_env["WSL_INTEROP"] = wsl_interop
+        real_exists = os.path.exists
+
+        def fake_exists(path):
+            if path == "/run/WSL/1_interop":
+                return init_socket_exists
+            return real_exists(path)
+
+        # Patch IS_WIN=False and acquire_file_lock so the non-Windows worker spawn branch is tested on both Ubuntu and Windows CI.
+        with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(codex_runner, "IS_WIN", False), \
+                mock.patch.object(codex_runner, "acquire_file_lock", side_effect=lambda *_a, **_kw: nullcontext()), \
+                mock.patch.dict(os.environ, base_env, clear=True), \
+                mock.patch.object(codex_runner.os.path, "exists", side_effect=fake_exists), \
+                mock.patch.object(codex_runner.subprocess, "Popen", return_value=argparse.Namespace(pid=123)) as popen:
+            codex_runner.start_job(args, "hello")
+        popen.assert_called_once()
+        return popen.call_args.kwargs.get("env")
+
+    def test_start_job_rewrites_inherited_wsl_interop_to_init_socket_when_present(self):
+        env = self._run_start_job_non_windows_popen_env("/run/WSL/999_interop", init_socket_exists=True)
+        self.assertIsInstance(env, dict)
+        self.assertEqual(env.get("WSL_INTEROP"), "/run/WSL/1_interop")
+
+    def test_start_job_drops_inherited_wsl_interop_when_init_socket_missing(self):
+        env = self._run_start_job_non_windows_popen_env("/run/WSL/999_interop", init_socket_exists=False)
+        self.assertIsInstance(env, dict)
+        self.assertNotIn("WSL_INTEROP", env)
+
+    def test_start_job_does_not_add_wsl_interop_when_absent_from_env(self):
+        env = self._run_start_job_non_windows_popen_env(None, init_socket_exists=True)
+        self.assertIsInstance(env, dict)
+        self.assertNotIn("WSL_INTEROP", env)
+
     def test_fallback_snapshots_exclude_runner_home_but_detect_workspace_changes(self):
         home = self.cwd / ".local" / "state" / "codex-runner"
         checked = ("--gemini-fallback-check", "--retries", "0")
