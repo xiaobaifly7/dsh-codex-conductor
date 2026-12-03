@@ -1349,6 +1349,56 @@ const nudges = [];
 const agentAt = (cwd, log = []) => ({ id: 'S1', session: { header: { cwd }, log }, steer: (m) => nudges.push(m) });
 const RUN = { task: '在 a.py 里修好 bug', acceptance: ['pytest 通过'], write: false, wait_seconds: 0 };
 
+test('handover retirement releases only unavailable successors at the tool and message gates', async (t) => {
+  const { createAliases } = await import('./handover.mjs');
+  for (const state of ['archived', 'missing', 'idle', 'running', 'archived-running', 'unknown']) {
+    await t.test(state, async (t) => {
+      const directory = mkdtempSync(path.join(tmpdir(), 'conductor-retirement-'));
+      t.after(() => rmSync(directory, { recursive: true, force: true }));
+      const aliases = createAliases(directory);
+      const original = { ...agentAt('/repo'), id: `retirement-${state}-A`, status: 'running' };
+      const successor = { ...agentAt('/repo'), id: `retirement-${state}-B`, status: state.includes('running') ? 'running' : 'idle' };
+      aliases.link(original.id, successor.id);
+      const agents = new Map([[original.id, original], ...(['missing', 'unknown'].includes(state) ? [] : [[successor.id, successor]])]);
+      const h = harness({ agents, config: { workspaces: ['/repo'], stateDir: directory }, services: {
+        workspaceRegistry: { archivedSessionIds: state.startsWith('archived') ? [successor.id] : [] },
+        sessionController: { resolveAgent: async () => ({ error: { code: state === 'missing' ? 'session/not-found' : 'host/unavailable' } }) },
+      } });
+      const allowed = ['archived', 'missing'].includes(state);
+      let dispatched = 0;
+      for (const name of ['codex_run', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write']) {
+        const result = await h.handlers['tools/execute']({ name, arguments: {}, agent: original }, async () => {
+          dispatched++;
+          return { value: 'dispatched' };
+        });
+        assert.equal(result.value === 'dispatched', allowed, `${state}: ${name} dispatch permission`);
+      }
+      assert.equal(dispatched, allowed ? 6 : 0);
+      const human = { id: `human-${state}`, source: { kind: 'user' }, content: [{ type: 'text', text: '继续工作' }] };
+      const entered = await h.handlers['agent/pre-step']({ agent: original, messages: [human] }, async () => ({ kind: 'enter', messages: [human] }));
+      assert.equal(entered.messages.length, allowed ? 1 : 2, 'released sessions must not be told their tools are retired');
+      assert.equal(aliases.successor(original.id), successor.id, 'historical ownership survives recovery');
+    });
+  }
+});
+
+test('handover retirement prevents both active sessions from dispatching after a successor is archived', async (t) => {
+  const { createAliases } = await import('./handover.mjs');
+  const directory = mkdtempSync(path.join(tmpdir(), 'conductor-retirement-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const aliases = createAliases(directory);
+  const original = { ...agentAt('/repo'), id: 'retirement-concurrent-A', status: 'running' };
+  const successor = { ...agentAt('/repo'), id: 'retirement-concurrent-B', status: 'running' };
+  aliases.link(original.id, successor.id);
+  const h = harness({ config: { stateDir: directory }, agents: new Map([[original.id, original], [successor.id, successor]]),
+    services: { workspaceRegistry: { archivedSessionIds: [successor.id] } } });
+  let dispatched = 0;
+  const results = await Promise.all([original, successor].map(agent => h.handlers['tools/execute'](
+    { name: 'codex_run', arguments: {}, agent }, async () => { dispatched++; return { value: 'dispatched' }; })));
+  assert.equal(dispatched, 0, 'neither active session may dispatch while its peer is active');
+  assert.ok(results.every(result => result.isError));
+});
+
 const standingFailure = { step: 'ac08ef12', failures: 2, seconds: 1584, last_exit: 1, last_at: 1795050000 };
 const repeatGuardStatus = {
   blocks: Array.from({ length: 2 }, () => ({ step: 'ac08ef12', prior_failures: 2, prior_seconds: 1584 })),

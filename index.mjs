@@ -35,7 +35,7 @@ const { prepareReview, reviewRejection, reviewSkeleton, pendingCloseout, closeou
   flaggedCriteria, mustVerifyCriteria, verifyCriterionItem, verificationItemKey, reportRowOf, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf, downstreamAdvice, roundChain, chainRoot,
   SPECULATIVE_DEPTH, QUEUED_PHASES } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
-const { writeJsonAtomic, createAliases, registerHandoverRequests, createHistoryTracker, createAutoHandover, AUTO_HANDOVER_DEFAULTS, autoContinueFromSettings, outsideHmr, repairLinks, lastSuccessor, forwardRetiredNotices, instructionArchivePath, transcriptPath, summarizing, summaryStepRejected } = await import(new URL(`./handover.mjs${reloadQuery}`, import.meta.url));
+const { writeJsonAtomic, createAliases, registerHandoverRequests, createHistoryTracker, createAutoHandover, AUTO_HANDOVER_DEFAULTS, autoContinueFromSettings, outsideHmr, repairLinks, lastSuccessor, handoverBlocker, forwardRetiredNotices, instructionArchivePath, transcriptPath, summarizing, summaryStepRejected } = await import(new URL(`./handover.mjs${reloadQuery}`, import.meta.url));
 const { registerAutoAnswer, normalizeAutoAnswer, AUTO_ANSWER_DEFAULTS } = await import(new URL(`./autoanswer.mjs${reloadQuery}`, import.meta.url));
 const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnlyCommand, decide, knownTool, createProductReads, PRODUCT_DENY_HINT } =
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
@@ -6115,8 +6115,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision;
       const fresh = (messages ?? []).filter((m) => m?.source?.kind === 'user' && !retiredNotified.has(m.id));
       if (!fresh.length) return decision;
-      const successor = aliases.successor(agent?.id);
-      if (!successor) return decision;
+      const successor = await handoverBlocker(ctx, aliases, agent?.id);
+      if (!successor || aliases.predecessors(agent?.id).includes(successor)) return decision;
       if (retiredNotified.size > 1000) retiredNotified.clear();
       for (const m of fresh) retiredNotified.add(m.id);
       const at = aliases.links()[successor]?.at;
@@ -6160,10 +6160,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。
     if (['codex_run', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)) {
-      const successor = aliases.successor(exec.agent?.id);
+      const successor = await handoverBlocker(ctx, aliases, exec.agent?.id);
       if (successor) {
-        const message = `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +
-          `请告诉用户到会话 ${successor} 继续，本会话不要再派活或验收。`;
+        const message = aliases.predecessors(exec.agent?.id).includes(successor)
+          ? `${exec.name}: 交接链中的前任会话 ${successor} 仍有活动回合或状态不确定，暂不能同时派活或验收。请等该会话停止后再继续。`
+          : `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +
+            `请告诉用户到会话 ${successor} 继续，本会话不要再派活或验收。`;
         return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
       }
     }

@@ -844,6 +844,36 @@ export function lastSuccessor(aliases, id) {
   return to;
 }
 
+// 历史归属不变；仅明确归档且空闲或确实不存在的后继不再锁住前任。
+export async function handoverBlocker(ctx, aliases, id) {
+  const links = aliases.links();
+  const successors = [];
+  for (let next = aliases.successor(id, links); next && next !== id && !successors.includes(next);
+    next = aliases.successor(next, links)) successors.push(next);
+  const related = [...successors, ...aliases.predecessors(id, links)];
+  const agents = ctx.get?.('agents');
+  const active = () => related.find(sid => {
+    const agent = agents?.get?.(sid);
+    return agent && agent.status !== 'idle';
+  });
+  const busy = active();
+  if (busy) return busy;
+  for (const successor of successors) {
+    try {
+      let agent = agents?.get?.(successor);
+      if (!agent) {
+        const resolved = await ctx.get?.('sessionController')?.resolveAgent?.(successor);
+        if (resolved?.error?.code === 'session/not-found' && !resolved.agent) continue;
+        agent = resolved?.error ? undefined : resolved?.agent;
+      }
+      if (!agent || agent.status !== 'idle' ||
+        ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(successor) !== true) return successor;
+    } catch { return successor; }
+  }
+  // resolveAgent 等待期间可能有前任/后继开始新回合，放行前再看内存状态。
+  return active();
+}
+
 // 宿主 tool-jobs 在任务结束时把通知发给任务属主（交接前派出的任务属主仍是前任）：属主空闲就直接开一个新回合。
 // 交接出去的会话收到 Codex 任务的结束通知时，在回合第一步之前把通知转给链路末端的继任会话；本回合只有这些通知时
 // 返回 reject，前任以 blocked 结束这一回合，不调用模型。撤回后前任不再有继任，通知照常留给它自己。

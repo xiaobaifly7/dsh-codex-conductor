@@ -197,6 +197,78 @@ const userEvent = (text, time, kind = 'user') => ({
 });
 const entriesAt = (file) => JSON.parse(readFileSync(file, 'utf8'));
 
+test('handover retirement checks successor availability without changing ownership', async (t) => {
+  const { handoverBlocker } = await import('./handover.mjs');
+  for (const scenario of ['archived', 'missing', 'idle', 'running', 'archived-running', 'unknown-status',
+    'archived-unknown-status', 'resolve-error', 'resolve-throws', 'empty-result', 'no-controller', 'archive-error']) {
+    await t.test(scenario, async (t) => {
+      const aliases = createAliases(dir(t));
+      aliases.link('A', 'B');
+      const status = scenario.includes('unknown-status') ? undefined : scenario.includes('running') ? 'running' : 'idle';
+      const agent = { id: 'B', status };
+      const loaded = !['missing', 'resolve-error', 'resolve-throws', 'empty-result', 'no-controller'].includes(scenario);
+      const ctx = { get: name => ({
+        agents: new Map(loaded ? [['B', agent]] : []),
+        workspaceRegistry: { get archivedSessionIds() {
+          if (scenario === 'archive-error') throw new Error('registry unavailable');
+          return scenario.startsWith('archived') ? ['B'] : [];
+        } },
+        sessionController: scenario === 'no-controller' ? undefined : { resolveAgent: async () => {
+          if (scenario === 'resolve-throws') throw new Error('host unavailable');
+          if (scenario === 'empty-result') return {};
+          return { error: { code: scenario === 'missing' ? 'session/not-found' : 'host/unavailable' } };
+        } },
+      })[name] };
+      const before = readFileSync(aliases.file, 'utf8');
+      assert.equal(await handoverBlocker(ctx, aliases, 'A'), ['archived', 'missing'].includes(scenario) ? undefined : 'B', scenario);
+      assert.equal(readFileSync(aliases.file, 'utf8'), before, 'availability checks must not rewrite the handover');
+      assert.deepEqual(aliases.owners('B'), ['B', 'A']);
+    });
+  }
+});
+
+test('handover retirement checks the whole chain and active predecessors', async (t) => {
+  const { handoverBlocker } = await import('./handover.mjs');
+  const aliases = createAliases(dir(t));
+  aliases.link('A', 'B');
+  aliases.link('B', 'C');
+  const agents = new Map(['A', 'B', 'C'].map(id => [id, { id, status: 'idle' }]));
+  const registry = { archivedSessionIds: ['B'] };
+  const ctx = { get: name => ({ agents, workspaceRegistry: registry,
+    sessionController: { resolveAgent: async () => ({ error: { code: 'session/not-found' } }) },
+  })[name] };
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'C', 'archived intermediate must not hide live tail');
+  registry.archivedSessionIds.push('C');
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), undefined);
+  agents.get('B').status = 'running';
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'B', 'active archived intermediate still blocks');
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), 'B', 'active predecessor blocks the tail');
+  agents.get('B').status = 'idle';
+  agents.delete('B');
+  registry.archivedSessionIds = [];
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'C', 'missing intermediate must not hide live tail');
+  agents.delete('C');
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), undefined, 'all missing successors release the original');
+  agents.get('A').status = 'running';
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), 'A', 'a revived tail cannot dispatch beside the original');
+  agents.get('A').status = undefined;
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), 'A', 'unknown loaded predecessor stays locked');
+  agents.get('A').status = 'idle';
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), undefined);
+});
+
+test('handover retirement rechecks loaded activity after resolving a missing successor', async (t) => {
+  const { handoverBlocker } = await import('./handover.mjs');
+  const aliases = createAliases(dir(t));
+  aliases.link('A', 'B');
+  const agents = new Map();
+  const ctx = { get: name => ({ agents, sessionController: { resolveAgent: async () => {
+    agents.set('B', { id: 'B', status: 'running' });
+    return { error: { code: 'session/not-found' } };
+  } } })[name] };
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'B', 'a stale not-found reply cannot release an active successor');
+});
+
 test('a goal the user paused is not revived in the successor; the goal the automatic hand-over paused itself is rebuilt', async (t) => {
   // 用户暂停的目标：继任会话不建目标，交接单和首条消息都说明不要自行创建或推进。
   const h = host(t);
