@@ -14,12 +14,6 @@ import { readOnlyCommand, splitCommand, decide, normPath, validateRun, composePr
 import { createPanelApi, PANEL_PATH } from './panel.mjs';
 import { wslPath, GEMINI_CHECK_HINT, GEMINI_READ_DENY } from './guard.mjs';
 import { prepareNativeTest } from './runner/native-test-config.mjs';
-import './panel.test.mjs';
-import './resume.test.mjs';
-import './planner.test.mjs';
-import './verify.test.mjs';
-import './research.test.mjs';
-import './autoanswer.test.mjs';
 
 const packageVersion = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const apply = (ctx, config, ...rest) => applyPlugin(ctx, { autoVerify: 'off', ...config }, ...rest);
@@ -93,8 +87,8 @@ test('apply waits for session services and processes a pending local resume requ
   const directory = path.join(root, 'dsh-codex-conductor');
   mkdirSync(directory);
   writeFileSync(path.join(directory, 'resume-request.json'), JSON.stringify({ sessions: ['session-load'] }));
-  let dispose;
-  t.after(() => { dispose?.(); rmSync(root, { recursive: true, force: true }); });
+  const cleanups = [];
+  t.after(() => { for (const cleanup of cleanups) cleanup(); rmSync(root, { recursive: true, force: true }); });
   const submitted = Promise.withResolvers();
   const agent = { id: 'session-load', status: 'idle', followup: submitted.resolve };
   let activate;
@@ -119,7 +113,7 @@ test('apply waits for session services and processes a pending local resume requ
     goals: { get: () => undefined },
     appReady: { onReady: () => assert.fail('disabled auto resume must not subscribe to readiness') },
   };
-  activate({ get: (name) => services[name], effect: (factory) => { dispose = factory(); } });
+  activate({ get: (name) => services[name], effect: (factory) => { cleanups.push(factory()); } });
   const message = await submitted.promise;
   assert.equal(message.role, 'user');
   assert.equal(message.content[0].text, '继续');
