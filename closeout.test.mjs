@@ -401,3 +401,95 @@ test('pipeline: a cancelled upstream that left changes asks its downstream to re
   // 只是同时派出（concurrent_with）的不算。
   assert.deepEqual(staleDownstream([A({ diff_files: 2 }), B({ ctx: { concurrent_with: ['A'] } })]), []);
 });
+
+// Delivery integrity regressions, scoped to keep the existing fixtures independent.
+{
+  const { default: test } = await import('node:test');
+  const { default: assert } = await import('node:assert/strict');
+  const { prepareReview, reviewRejection, TODO } = await import('./closeout.mjs');
+
+  const source = {
+    job_id: 'J1', context: { acceptance: ['运行测试'] },
+    structured: { criteria: [{ criterion: '运行测试', status: 'not_met', evidence: '测试失败' }],
+      deviations: ['改了格式'], unresolved: [], blockers: [] },
+  };
+  const review = () => ({ job_id: 'J1', status: 'needs_changes',
+    criteria: [{ index: 1, status: 'not_met', evidence: '实际运行失败' }] });
+  const reject = (args) => reviewRejection('J1', source, prepareReview(args, source));
+  const heading = (message) => message.split('未写入核验记录')[0];
+
+  for (const [field, destinations] of [
+    ['must_verify_note', ['criteria[i].evidence']],
+    ['evidence_note', ['criteria[i].evidence']],
+    ['expected_blocked', ['criteria[i].status', 'criteria[i].evidence', 'expect_blocked']],
+    ['task_note', ['notes', 'codex_run.task']],
+  ]) {
+    test(`${field} reports its replacement before other rejection details`, () => {
+      const args = { ...review(), [field]: '规划端的说明' };
+      delete args.status;
+      const message = reject(args);
+      assert.ok(heading(message).includes(`${field} 不存在`), message);
+      for (const path of destinations) assert.ok(heading(message).includes(path), path);
+      assert.ok(message.indexOf(`${field} 不存在`) < message.indexOf('status 缺失'), message);
+    });
+  }
+
+  for (const [field, row, allowed] of [
+    ['criteria', { index: 1, status: 'not_met', evidence: '失败' }, 'index'],
+    ['report_rows', { row: 2, status: 'not_met', evidence: '失败' }, 'row'],
+    ['accepted_deviations', { kind: 'reported', index: 1, evidence: '用户的决定' }, 'kind'],
+    ['blockers', { id: 'B1', kind: 'environment', message: '测试不可用', question: '', resolution: '' }, 'resolution'],
+  ]) {
+    test(`${field} identifies an unknown nested field and its allowed siblings`, () => {
+      const message = reject({ ...review(), [field]: [{ ...row, surprise: 'unknown' }] });
+      assert.ok(heading(message).includes(`${field}[0].surprise 不存在`), message);
+      assert.ok(heading(message).includes(`删除 ${field}[0].surprise`), message);
+      assert.ok(heading(message).includes(allowed), message);
+    });
+  }
+
+  test('nested evidence aliases point to the actual row and leave evidence unfilled', () => {
+    const args = review();
+    args.criteria[0] = { index: 1, status: 'not_met', evidence_note: '不能代填' };
+    args.report_rows = [{ row: 2, status: 'blocked', must_verify_note: '也不能代填' }];
+    const prepared = prepareReview(args, source);
+    const message = reviewRejection('J1', source, prepared);
+    assert.ok(heading(message).includes('criteria[0].evidence'), message);
+    assert.ok(heading(message).includes('report_rows[0].evidence'), message);
+    assert.equal(prepared.review.criteria[0].evidence, undefined);
+    assert.equal(prepared.review.criteria[0].status, 'not_met');
+    assert.equal(prepared.review.report_rows[0].evidence, undefined);
+    assert.equal(prepared.review.report_rows[0].status, 'blocked');
+    assert.ok(prepared.problems.some(p => p.includes('evidence 为空')));
+    assert.equal(args.criteria[0].evidence, undefined);
+    const skeleton = JSON.parse(message.split('\n').find(line => line.startsWith('{"job_id"')));
+    assert.equal(skeleton.criteria[0].evidence, TODO);
+    assert.equal(skeleton.criteria[0].status, 'not_met');
+  });
+
+  test('field guidance survives a caller replacing the general problem list', () => {
+    const prepared = prepareReview({ ...review(), task_note: '说明' }, source);
+    const message = reviewRejection('J1', source, { ...prepared, problems: ['尚未取得用户确认'] });
+    assert.ok(heading(message).includes('task_note 不存在'), message);
+    assert.ok(message.includes('尚未取得用户确认'));
+  });
+
+  test('an unmatched deviation with unknown fields cannot be consumed into notes', () => {
+    const args = { ...review(), accepted_deviations: [
+      { kind: 'reported', index: 9, evidence: '没有对应偏差', evidence_note: '不能丢弃' },
+    ] };
+    const src = { ...source, structured: { ...source.structured, deviations: [] } };
+    const prepared = prepareReview(args, src);
+    assert.deepEqual(prepared.review.accepted_deviations, args.accepted_deviations);
+    assert.equal(prepared.review.notes, '');
+    assert.ok(heading(reviewRejection('J1', src, prepared)).includes('accepted_deviations[0].evidence_note 不存在'));
+  });
+
+  test('a corrected review preserves a failed verdict and gains no synthetic evidence', () => {
+    const args = review();
+    const prepared = prepareReview(args, source);
+    assert.deepEqual(prepared.problems, []);
+    assert.deepEqual(prepared.review.criteria, args.criteria);
+    assert.equal(prepared.review.status, 'needs_changes');
+  });
+}

@@ -469,7 +469,8 @@ test('send: completed idle sessions receive exact user text and source without e
       f.goalViews.set(agent, goal());
       const result = await f.run({ sessionId: 'A', message });
       assert.deepEqual(result, { requestedAt: result.requestedAt, sessionId: 'A', status: 'sent',
-        reason: 'message_submitted', completedAt: result.completedAt });
+        reason: 'message_submitted', message_id: f.messages[0].message.id,
+        delivery_state: 'submitted', completedAt: result.completedAt });
       assert.equal(f.messages.length, 1);
       const sent = f.messages[0].message;
       assert.match(sent.id, new RegExp(`^${uuid}$`));
@@ -1919,3 +1920,106 @@ test('auto wake: pre-stop notifications stay in inbox after a human question, wh
   f.tick(6000);
   assert.equal(f.wakes.length, 1);
 });
+
+// Delivery integrity regressions, scoped to keep the existing fixtures independent.
+{
+  const { default: test } = await import('node:test');
+  const { default: assert } = await import('node:assert/strict');
+  const { default: fs } = await import('node:fs');
+  const { default: os } = await import('node:os');
+  const { default: path } = await import('node:path');
+  const { processSendRequest } = await import('./resume.mjs');
+
+  const start = { type: 'turn/start', data: { turn: 2 } };
+  const end = { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } };
+  const question = { type: 'tool/call', data: { turn: 2, step: 1, callId: 'question-1',
+    name: 'ask_user_question', arguments: '{"questions":[{"id":"choice","question":"Which option?"}]}' } };
+  const answer = { type: 'tool/result', data: { turn: 2, step: 1,
+    message: { toolCallId: 'question-1', role: 'tool', content: [{ type: 'text', text: '{"answers":[]}' }] } } };
+
+  function fixture(t, { status = 'idle', events = [start, end], liveEvents = events } = {}) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'conductor-resume-delivery-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const messages = [];
+    const agent = { id: 'session-test', status, session: { log: liveEvents },
+      followup(message) { messages.push(message); } };
+    const services = {
+      sessionController: { async resolveAgent() { return { agent }; } },
+      sessionQuery: { async readSession() { return { events, inheritedEventCount: 0 }; } },
+      agents: new Map([[agent.id, agent]]),
+    };
+    return { agent, messages, async send() {
+      fs.writeFileSync(path.join(directory, 'send-request.json'), JSON.stringify({
+        sessionId: agent.id, message: 'Next task', whenRunning: 'queue',
+      }));
+      const result = await processSendRequest({ directory, ctx: { get: key => services[key] } });
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, 'send-result.json'), 'utf8')), result);
+      assert.equal(fs.existsSync(path.join(directory, 'send-request.json')), false);
+      return result;
+    } };
+  }
+
+  test('send delivery: idle submission persists the exact outgoing message ID', async t => {
+    const f = fixture(t);
+    const result = await f.send();
+    assert.equal(result.status, 'sent');
+    assert.equal(result.reason, 'message_submitted');
+    assert.equal(result.delivery_state, 'submitted');
+    assert.equal(result.message_id, f.messages[0].id);
+    assert.match(result.message_id, /^[0-9a-f-]{36}$/);
+    assert.equal(f.messages.length, 1);
+  });
+
+  test('send delivery: running submission is queued, never reported as resumed', async t => {
+    const f = fixture(t, { status: 'running', events: [start] });
+    const result = await f.send();
+    assert.equal(result.status, 'sent');
+    assert.equal(result.reason, 'message_queued');
+    assert.equal(result.delivery_state, 'queued');
+    assert.equal(result.message_id, f.messages[0].id);
+  });
+
+  test('send delivery: outstanding ask_user_question reports waiting for the user', async t => {
+    const f = fixture(t, { status: 'running', events: [start, question] });
+    const result = await f.send();
+    assert.equal(result.reason, 'waiting_user_question');
+    assert.equal(result.status, 'sent');
+    assert.equal(result.delivery_state, 'queued');
+    assert.equal(result.message_id, f.messages[0].id);
+    assert.equal(f.messages[0].source.kind, 'user');
+    assert.equal(f.messages[0].source.via, 'codex-conductor');
+  });
+
+  test('send delivery: current live log overrides a stale unanswered history snapshot', async t => {
+    const f = fixture(t, { status: 'running', events: [start, question], liveEvents: [start, question, answer] });
+    const result = await f.send();
+    assert.equal(result.reason, 'message_queued');
+    assert.equal(result.delivery_state, 'queued');
+  });
+
+  test('send delivery: current live log detects a question absent from the history snapshot', async t => {
+    const f = fixture(t, { status: 'running', events: [start], liveEvents: [start, question] });
+    assert.equal((await f.send()).reason, 'waiting_user_question');
+  });
+
+  test('send delivery: earlier turns and other tools do not imply a pending user question', async t => {
+    for (const events of [[start, question, end, start],
+      [start, { ...question, data: { ...question.data, name: 'another_tool' } }]]) {
+      const f = fixture(t, { status: 'running', events });
+      const result = await f.send();
+      assert.equal(result.reason, 'message_queued');
+      assert.equal(result.delivery_state, 'queued');
+    }
+  });
+
+  test('send delivery: failed submission publishes no successful delivery ID or state', async t => {
+    const f = fixture(t);
+    f.agent.followup = () => { throw new Error('private host failure'); };
+    const result = await f.send();
+    assert.equal(result.status, 'skipped');
+    assert.equal(result.reason, 'error');
+    assert.equal(Object.hasOwn(result, 'message_id'), false);
+    assert.equal(Object.hasOwn(result, 'delivery_state'), false);
+    assert.equal(JSON.stringify(result).includes('private host failure'), false);
+  });
+}

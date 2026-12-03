@@ -836,7 +836,7 @@ test('the depth limit blocks automatic hand-over, appears in state and the panel
   assert.equal((await h.request({ sessionId: successor.id, origin: 'panel' })).status, 'handed_over');
 });
 
-test('automatic hand-over waits for readable links while panel hand-over remains available', async (t) => {
+test('missing links allow panel initialization but unreadable links refuse every hand-over', async (t) => {
   const { createAutoHandover, AUTO_HANDOVER_DEFAULTS } = await import('./handover.mjs');
   for (const [label, broken] of [['missing', undefined], ['malformed JSON', '{'], ['invalid link map', '{"links":[]}']]) {
     await t.test(label, async (t) => {
@@ -856,7 +856,15 @@ test('automatic hand-over waits for readable links while panel hand-over remains
       }
       assert.deepEqual(submitted, []);
       assert.equal((await h.request({ sessionId: agent.id, origin: 'auto' })).reason, 'links_unreadable');
-      assert.equal((await h.request({ sessionId: agent.id, origin: 'panel' })).status, 'handed_over');
+      const panel = await h.request({ sessionId: agent.id, origin: 'panel' });
+      if (broken !== undefined) {
+        assert.equal(panel.status, 'refused');
+        assert.equal(panel.reason, 'links_unreadable');
+        assert.match(panel.error, /交接状态不可读/);
+        assert.equal(readFileSync(h.aliases.file, 'utf8'), broken);
+        return;
+      }
+      assert.equal(panel.status, 'handed_over');
       const fresh = h.agent('session-B');
       assert.deepEqual(h.aliases.predecessors(fresh.id), []);
       const step = await auto.observe(fresh, { ...suggestion, sessionId: fresh.id });
@@ -1944,3 +1952,153 @@ test('stopping the successor while its handover prompt is running must not creat
     assert.equal(history.observe(target).userStopped, afterHuman ? undefined : true);
   });
 });
+
+// Delivery integrity regressions, scoped to keep the existing fixtures independent.
+{
+  const { default: test } = await import('node:test');
+  const { default: assert } = await import('node:assert/strict');
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { default: path } = await import('node:path');
+  const { createAliases, createAutoHandover, AUTO_HANDOVER_DEFAULTS, forwardRetiredNotices, handoverBlocker, handOver, repairLinks, writeJsonAtomic } = await import('./handover.mjs');
+
+  function directory(t) {
+    const root = mkdtempSync(path.join(tmpdir(), 'handover-integrity-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    return root;
+  }
+  const notice = id => ({ id: `notice-${id}`, role: 'user', source: { kind: 'tool-jobs', form: 'notice' },
+    content: [{ type: 'text', text: `background job ${id} completed\noriginal result` }] });
+  function fixture(t) {
+    const root = directory(t), aliases = createAliases(root);
+    aliases.link('old', 'new');
+    const messages = [notice('one')];
+    const target = { id: 'new', status: 'idle', inbox: { nextTurn: [], nextStep: [] }, session: { log: [] },
+      followup(message) { this.inbox.nextTurn.push(message); }, inject(message) { this.inbox.nextStep.push(message); } };
+    return { root, aliases, messages, target, agent: { id: 'old' },
+      jobs: { list: () => ['one', 'two'].map(id => ({ id, kind: 'codex', label: `Codex ${id}` })) },
+      resolve: async () => target };
+  }
+
+  for (const failure of ['missing', 'resolve', 'followup', 'inject', 'allowed']) {
+    test(`failed retired notice ${failure} persists original ID and target before consuming`, async t => {
+      const f = fixture(t);
+      if (failure === 'missing') f.resolve = async () => undefined;
+      if (failure === 'resolve') f.resolve = async () => { throw new Error('load failed'); };
+      if (failure === 'followup') f.target.followup = () => { throw new Error('inbox write failed'); };
+      if (failure === 'inject') { f.target.status = 'running'; f.target.inject = () => { throw new Error('inject failed'); }; }
+      if (failure === 'allowed') f.allowed = async () => { throw new Error('history unavailable'); };
+      const file = path.join(f.root, 'held-notices.json');
+      f.hold = (target, message) => {
+        assert.equal(target.id, 'new');
+        writeJsonAtomic(file, { [target.id]: [message] });
+        return true;
+      };
+      const result = await forwardRetiredNotices(f);
+      assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { new: f.messages });
+      assert.deepEqual(result.consumedIds, ['notice-one']);
+      assert.equal(result.held, 1);
+      assert.equal(result.delivered, false);
+      assert.equal(result.reject, true);
+    });
+  }
+
+  for (const outcome of ['absent', 'false', 'undefined', 'throws', 'rejects']) {
+    test(`failed retired notice is not consumed when persistence is ${outcome}`, async t => {
+      const f = fixture(t);
+      f.resolve = async () => undefined;
+      if (outcome !== 'absent') f.hold = () => {
+        if (outcome === 'throws') throw new Error('disk full');
+        if (outcome === 'rejects') return Promise.reject(new Error('disk full'));
+        return outcome === 'false' ? false : undefined;
+      };
+      const result = await forwardRetiredNotices(f);
+      assert.equal(result.reject, false);
+      assert.deepEqual(result.consumedIds, []);
+      assert.equal(result.held, 0);
+    });
+  }
+
+  test('forwarding deduplicates original notice IDs in both inbox queues and committed log', async t => {
+    const f = fixture(t);
+    const first = await forwardRetiredNotices(f);
+    assert.equal(f.target.inbox.nextTurn[0].id, 'notice-one');
+    assert.deepEqual(first.consumedIds, ['notice-one']);
+    await forwardRetiredNotices(f);
+    assert.equal(f.target.inbox.nextTurn.length, 1);
+    f.target.inbox.nextStep.push(...f.target.inbox.nextTurn.splice(0));
+    await forwardRetiredNotices(f);
+    assert.equal(f.target.inbox.nextStep.length, 1);
+    f.target.session.log.push({ type: 'user/message', data: f.target.inbox.nextStep.shift() });
+    await forwardRetiredNotices(f);
+    assert.equal(f.target.inbox.nextTurn.length, 0);
+  });
+
+  test('partial and mixed forwarding consumes only safely transferred notice IDs', async t => {
+    const f = fixture(t);
+    f.messages.push(notice('two'), { id: 'human', source: { kind: 'user' }, content: [] });
+    f.target.followup = message => {
+      if (message.id === 'notice-two') throw new Error('inbox full');
+      f.target.inbox.nextTurn.push(message);
+    };
+    const result = await forwardRetiredNotices(f);
+    assert.equal(result.reject, false);
+    assert.deepEqual(result.consumedIds, ['notice-one']);
+    assert.deepEqual(f.target.inbox.nextTurn.map(message => message.id), ['notice-one']);
+  });
+
+  test('a stopped successor holds the original notice without injecting it', async t => {
+    const f = fixture(t), file = path.join(f.root, 'held-notices.json');
+    f.allowed = () => false;
+    f.hold = (target, message) => { writeJsonAtomic(file, { [target.id]: [message] }); return true; };
+    const result = await forwardRetiredNotices(f);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { new: f.messages });
+    assert.equal(result.reject, true);
+    assert.equal(f.target.inbox.nextTurn.length + f.target.inbox.nextStep.length, 0);
+  });
+
+  for (const broken of ['{', '{"links":[]}', '{"links":{"new":null}}', '{"links":{"new":{"from":123}}}', '{"links":{"new":{"from":"new"}}}']) {
+    test(`unreadable handover rejects every write source and owner check: ${broken}`, async t => {
+      const root = directory(t), aliases = createAliases(root);
+      writeFileSync(aliases.file, broken);
+      for (const origin of ['auto', 'panel', 'confirm', 'tool', 'file', undefined]) {
+        assert.throws(() => aliases.link('old', 'new', { origin }), /交接状态不可读/);
+        assert.equal(readFileSync(aliases.file, 'utf8'), broken);
+      }
+      for (const write of [() => aliases.annotate('new', { delivered: true }), () => aliases.unlink('old', 'new')]) {
+        assert.throws(write, /交接状态不可读/);
+        assert.equal(readFileSync(aliases.file, 'utf8'), broken);
+      }
+      for (const check of [() => aliases.owners('old'), () => aliases.successor('old'), () => aliases.predecessors('new'), () => aliases.links()]) {
+        assert.throws(check, /交接状态不可读/);
+      }
+      await assert.rejects(() => handoverBlocker({ get: () => undefined }, aliases, 'old'), /交接状态不可读/);
+      assert.equal(readFileSync(aliases.file, 'utf8'), broken);
+      const result = await handOver({ get: () => undefined }, { aliases, directory: root }, { from: 'old', to: 'new', origin: 'panel' });
+      assert.equal(result.reason, 'links_unreadable');
+      assert.match(result.error, /交接状态不可读/);
+      const reverted = await handOver({ get: () => undefined }, { aliases, directory: root }, { revert: { from: 'old', to: 'new' } });
+      assert.equal(reverted.reason, 'links_unreadable');
+      await repairLinks({ aliases, directory: root });
+      assert.equal(readFileSync(aliases.file, 'utf8'), broken, 'startup must neither fail nor replace bad data');
+    });
+  }
+
+  test('missing handover state can initialize and does not block standalone ownership', t => {
+    const aliases = createAliases(directory(t));
+    assert.deepEqual(aliases.owners('old'), ['old']);
+    aliases.link('old', 'new', { origin: 'panel' });
+    assert.deepEqual(aliases.owners('new'), ['new', 'old']);
+  });
+
+  test('unreadable handover leaves the automatic status panel available with a blocked reason', async t => {
+    const root = directory(t), aliases = createAliases(root);
+    writeFileSync(aliases.file, '{');
+    const auto = createAutoHandover({ directory: root, aliases, settings: () => ({ ...AUTO_HANDOVER_DEFAULTS, mode: 'auto' }),
+      uptime: () => 3_600_000 });
+    const suggestion = { sessionId: 'old', messages: 20, threshold: 10, suggest: true };
+    const step = await auto.observe({ id: 'old', status: 'idle' }, suggestion);
+    assert.equal(step.act, null);
+    assert.match(auto.snapshot([suggestion]).suggestions[0].blocked, /不可读/);
+  });
+}

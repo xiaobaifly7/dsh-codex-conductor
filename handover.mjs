@@ -20,6 +20,7 @@ export const writeJsonAtomic = (file, value) => writeTextAtomic(file, JSON.strin
 // 交接请求的发起来源；外部直接写请求文件、没带来源时记为 file。
 export const ORIGINS = ['panel', 'auto', 'confirm', 'tool', 'file'];
 const LINKS_UNREADABLE = '交接链接状态不可读，暂停自动交接。';
+const unreadableLinks = () => Object.assign(new Error('交接状态不可读，暂停交接与任务归属操作；请先恢复 handover.json。'), { code: 'handover_state_unreadable' });
 
 // 发布一份 handover-request.json；上一份还没被认领时拒绝，不覆盖。面板和自动交接共用。
 export function submitHandoverRequest(directory, request) {
@@ -60,31 +61,46 @@ export function logCounts(log) {
 export function createAliases(directory) {
   const file = directory && path.join(directory, 'handover.json');
   const read = () => {
-    if (!file) return null;
+    if (!file) return undefined;
     try {
       const links = JSON.parse(fs.readFileSync(file, 'utf8')).links;
-      return links && typeof links === 'object' && !Array.isArray(links) ? links : null;
-    } catch { return null; }
+      if (!links || typeof links !== 'object' || Array.isArray(links)) return null;
+      const froms = new Set();
+      for (const [to, link] of Object.entries(links)) {
+        if (!validSessionId(to) || !link || typeof link !== 'object' || Array.isArray(link) ||
+            !validSessionId(link.from) || link.from === to || froms.has(link.from)) return null;
+        froms.add(link.from);
+        const seen = new Set([to]);
+        for (let current = link.from; links[current]; current = links[current].from) {
+          if (seen.has(current)) return null;
+          seen.add(current);
+        }
+      }
+      return links;
+    } catch (error) { return error.code === 'ENOENT' ? undefined : null; }
   };
-  const predecessors = (id, links = read() ?? {}) => {
+  const readable = () => {
+    const links = read();
+    if (links === null) throw unreadableLinks();
+    return links ?? {};
+  };
+  const predecessors = (id, links = readable()) => {
     const chain = [];
     for (let current = id; links[current] && validSessionId(links[current].from) && !chain.includes(links[current].from) &&
       links[current].from !== id;) chain.push(current = links[current].from);
     return chain;
   };
-  const successor = (id, links = read() ?? {}) => Object.keys(links).find((to) => links[to]?.from === id);
+  const successor = (id, links = readable()) => Object.keys(links).find((to) => links[to]?.from === id);
   return {
     file,
     predecessors: (id, links) => (validSessionId(id) ? predecessors(id, links) : []),
     owners: (id) => (validSessionId(id) ? [id, ...predecessors(id)] : []),
     successor: (id, links) => (validSessionId(id) ? successor(id, links) : undefined),
-    links: (fallback = {}) => read() ?? fallback,
+    links(...fallback) { return fallback.length ? read() ?? fallback[0] : readable(); },
     link(from, to, extra = {}) {
       if (!file) throw new Error('no local state directory');
       if (!validSessionId(from) || !validSessionId(to) || from === to) throw new Error('invalid session ids');
-      const storedLinks = read();
-      if (storedLinks === null && extra.origin === 'auto') throw new Error(LINKS_UNREADABLE);
-      const links = storedLinks ?? {};
+      const links = readable();
       if (links[to]) throw new Error(`${to} already took over ${links[to].from}`);
       const taken = successor(from, links);
       if (taken) throw new Error(`${from} was already handed over to ${taken}`);
@@ -94,13 +110,13 @@ export function createAliases(directory) {
     },
     // 交接完成后补记投递和自动续接的结果。
     annotate(to, fields) {
-      const links = read() ?? {};
+      const links = readable();
       if (!links[to]) return;
       links[to] = { ...links[to], ...fields };
       writeJsonAtomic(file, { links });
     },
     unlink(from, to) {
-      const links = read() ?? {};
+      const links = readable();
       if (links[to]?.from !== from) throw new Error(`${to} did not take over ${from}`);
       const removed = links[to];
       delete links[to];
@@ -737,7 +753,10 @@ async function renameSession(controller, sessionId, title) {
 // 标题仍以旧的交接前缀开头（宿主按首条消息自动起的名）时改成带来源的标题（titleRepaired 标记，独立于 repaired，只做一次）。
 // 用户自己改过的标题、已经是 [交接←…] 的标题不动。失败只记日志。
 export async function repairLinks({ registry, controller, aliases, directory, logger }) {
-  for (const [to, link] of Object.entries(aliases.links())) {
+  let links;
+  try { links = aliases.links(); }
+  catch (error) { logger?.warn?.(`[codex-conductor] 跳过交接修复：${error.message}`); return; }
+  for (const [to, link] of Object.entries(links)) {
     if (link.repaired && link.titleRepaired) continue;
     const entry = { at: new Date().toISOString(), action: 'repair', from: link.from, to, origin: 'startup', status: 'unchanged' };
     const marks = {};
@@ -887,28 +906,41 @@ export async function forwardRetiredNotices({ agent, messages, aliases, jobs, re
   const notices = messages.filter((m) => m?.source?.kind === 'tool-jobs' && m.source.form === 'notice' &&
     codex.has(/^background job (\S+)(?:\s|$)/.exec(textOf(m.content))?.[1]));
   if (!notices.length) return undefined;
-  let delivered = false;
-  try {
-    const target = await resolve(successor);
-    if (target) {
-      const groups = [[], []];
-      for (const notice of notices) {
-        const job = codex.get(/^background job (\S+)(?:\s|$)/.exec(textOf(notice.content))?.[1]);
-        groups[await allowed(target, job) ? 0 : 1].push(notice);
+  let target, held = 0;
+  const consumedIds = new Set(), deliveredIds = new Set();
+  try { target = await resolve(successor); } catch {}
+  for (const notice of notices) {
+    if (consumedIds.has(notice.id)) continue;
+    try {
+      if (!target) throw new Error('successor unavailable');
+      const queued = [...(target.inbox?.nextTurn ?? []), ...(target.inbox?.nextStep ?? [])];
+      if (queued.some(message => message.id === notice.id) || (target.session?.log ?? []).some(event =>
+        event.type === 'user/message' && event.data?.id === notice.id)) {
+        consumedIds.add(notice.id);
+        deliveredIds.add(notice.id);
+        continue;
       }
-      for (const [deferred, group] of groups.entries()) {
-        if (!group.length) continue;
-        const text = `[codex-conductor] 原会话 ${agent.id} 交接前派出的任务已结束，通知转到本会话；用 codex_status / codex_output 查看并验收：\n\n` +
-          group.map(notice => textOf(notice.content)).join('\n\n');
-        const message = { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'plugin:codex-conductor' } };
-        if (deferred && hold) hold(target, message);
-        else if (target.status === 'idle' && !deferred) target.followup(message);
-        else target.inject(message);
-      }
-      delivered = true;
+      const job = codex.get(/^background job (\S+)(?:\s|$)/.exec(textOf(notice.content))?.[1]);
+      if (!await allowed(target, job)) throw new Error('notice deferred');
+      const text = `[codex-conductor] 原会话 ${agent.id} 交接前派出的任务已结束，通知转到本会话；用 codex_status / codex_output 查看并验收：\n\n${textOf(notice.content)}`;
+      const message = { ...notice, content: [{ type: 'text', text }], source: { kind: 'plugin:codex-conductor' } };
+      if (target.status === 'idle') await target.followup(message);
+      else await target.inject(message);
+      deliveredIds.add(notice.id);
+      consumedIds.add(notice.id);
+    } catch {
+      // A memory-only hold is not durable enough to consume the host's claimed notice.
+      try {
+        if (await hold?.(target ?? { id: successor }, notice) === true) {
+          consumedIds.add(notice.id);
+          held++;
+        }
+      } catch {}
     }
-  } catch {}
-  return { successor, delivered, forwarded: notices.length, reject: notices.length === messages.length };
+  }
+  return { successor, delivered: notices.every(notice => deliveredIds.has(notice.id)), held,
+    forwarded: notices.length, consumedIds: [...consumedIds],
+    reject: notices.length === messages.length && notices.every(notice => consumedIds.has(notice.id)) };
 }
 
 export async function handOver(ctx, deps, request) {
@@ -917,6 +949,8 @@ export async function handOver(ctx, deps, request) {
     loopx, summaryMinutes, summaryOptions, allowed = () => true } = deps;
   const result = { status: 'refused', from: request.from ?? request.revert?.from, to: request.to ?? request.revert?.to ?? null, steps: {} };
   const refuse = (reason, extra = {}) => Object.assign(result, { status: 'refused', reason, ...extra });
+  try { aliases.links(); }
+  catch (error) { return refuse('links_unreadable', { error: error.message }); }
   const controller = ctx.get('sessionController');
   const goals = ctx.get('goals');
   const agentOf = async (id) => {
@@ -1533,9 +1567,9 @@ export function createAutoHandover({ directory, settings, aliases, runningJobs, 
           const { blocked } = decision(s.sessionId, { threshold, ...s }, sessions, true, storedLinks);
           return blocked ? { ...s, blocked } : s;
         }),
-        prompts: Object.entries(sessions).filter(([id, r]) => openPrompt(r) && !aliases.successor(id))
+        prompts: Object.entries(sessions).filter(([id, r]) => openPrompt(r) && !aliases.successor(id, links))
           .map(([sessionId, r]) => ({ sessionId, kind: r.open, at: r.open === 'ask' ? r.askedAt : r.remindedAt, messages: r.open === 'ask' ? r.askedMessages : r.remindedMessages })),
-        scheduled: Object.entries(sessions).filter(([id, r]) => r.approved && !aliases.successor(id)).map(([sessionId]) => sessionId),
+        scheduled: Object.entries(sessions).filter(([id, r]) => r.approved && !aliases.successor(id, links)).map(([sessionId]) => sessionId),
         links: Object.entries(links).map(([to, l]) => ({ from: l.from, to, at: l.at, origin: l.origin ?? null, autoContinue: l.autoContinue ?? null, ...group(to) })),
         result, recent: directory ? readHandoverHistory(directory, 10).map((entry) => ({ ...entry, ...group(entry.to) })) : [] };
     },

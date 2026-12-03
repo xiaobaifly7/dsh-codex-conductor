@@ -324,3 +324,159 @@ test('products keeps runner reports and history within the session and caches ar
   await open.tools.codex_jobs.execute({ session_id: 'S2' }, exec);
   assert.ok(open.calls.at(-1).includes('S2'));
 });
+
+// Delivery integrity regressions, scoped to keep the existing fixtures independent.
+{
+  const { default: test } = await import('node:test');
+  const { default: assert } = await import('node:assert/strict');
+  const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { default: path } = await import('node:path');
+  const { apply } = await import('./index.mjs');
+
+  function fixture(t, config = {}, run = async () => ({ jobs: [], total: 0 }), services = {}, initialize = () => {}) {
+    const root = mkdtempSync(path.join(tmpdir(), 'planner-integrity-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const tools = {}, hooks = {}, sections = [];
+    const previous = process.env.LOCALAPPDATA;
+    initialize(path.join(root, 'dsh-codex-conductor'));
+    process.env.LOCALAPPDATA = root;
+    try {
+      apply({ tools: { register(tool) { tools[tool.name] = tool; }, guard() {} },
+        on(name, fn) { (hooks[name] ??= []).push(fn); },
+        get(name) { return name === 'systemPrompt' ? { section(s) { sections.push(s); } } : services[name]; } },
+      { autoVerify: 'off', closeoutGuard: false, plannerPromptFile: path.join(root, 'absent.md'),
+        reportSchema: '/fixtures/report.v2.schema.json', ...config }, run);
+    } finally {
+      if (previous === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = previous;
+    }
+    return { tools, hooks, sections, state: path.join(root, 'dsh-codex-conductor') };
+  }
+
+  test('planner workflow permits evidence-backed direct review and retains mandatory verification', t => {
+    const { sections } = fixture(t);
+    const text = sections.find(s => s.name === 'codex-conductor:planner').text({});
+    assert.match(text, /按复核规则确需核验时/);
+    assert.match(text, /must_verify/);
+    assert.match(text, /安全.*数据完整性/);
+    assert.match(text, /证据充分.*直接.*codex_review/);
+  });
+
+  async function preStep(hooks, step) {
+    let next = async () => ({ kind: 'enter', messages: step.messages });
+    for (const hook of [...hooks['agent/pre-step']].reverse()) { const after = next; next = () => hook(step, after); }
+    return next();
+  }
+
+  for (const failure of [false, true]) test(`retired notification is consumed only after durable hold: write failure=${failure}`, async t => {
+    const message = { id: 'notice-original', role: 'user', source: { kind: 'tool-jobs', form: 'notice' },
+      content: [{ type: 'text', text: 'background job BG1 completed' }] };
+    const agent = { id: 'old', session: { header: { cwd: '/work' }, log: [] } };
+    const { hooks, state } = fixture(t, {}, undefined, { jobs: { list: () => [{ id: 'BG1', kind: 'codex', label: 'Codex J1' }] } }, state => {
+      mkdirSync(state, { recursive: true });
+      writeFileSync(path.join(state, 'handover.json'), JSON.stringify({ links: { next: { from: 'old' } } }));
+      if (failure) mkdirSync(path.join(state, 'held-notices.json'));
+    });
+    const result = await preStep(hooks, { agent, messages: [message] });
+    if (failure) {
+      assert.equal(result.kind, 'enter');
+      assert.deepEqual(result.messages, [message]);
+      const human = { id: 'next-human', source: { kind: 'user' }, content: [] };
+      const successor = { id: 'next', session: { header: { cwd: '/work' }, log: [] } };
+      const later = await preStep(hooks, { agent: successor, messages: [human] });
+      assert.deepEqual(later.messages, [human], 'a failed hold must not replay the original notice in the successor');
+    } else {
+      assert.equal(result.kind, 'reject');
+      assert.deepEqual(JSON.parse(readFileSync(path.join(state, 'held-notices.json'), 'utf8')), { next: [message] });
+      await preStep(hooks, { agent, messages: [message] });
+      assert.equal(JSON.parse(readFileSync(path.join(state, 'held-notices.json'), 'utf8')).next.length, 1);
+    }
+  });
+
+  test('corrupt handover refuses dispatch explicitly while unrelated tools stay usable', async t => {
+    const { hooks } = fixture(t, {}, undefined, {}, state => {
+      mkdirSync(state, { recursive: true });
+      writeFileSync(path.join(state, 'handover.json'), '{');
+    });
+    const agent = { id: 'old', session: { header: { cwd: '/work' }, log: [] } };
+    const invoke = async name => {
+      let next = async () => ({ value: 'usable', content: [] });
+      const exec = { name, arguments: {}, agent };
+      for (const hook of [...hooks['tools/execute']].reverse()) { const after = next; next = () => hook(exec, after); }
+      return next();
+    };
+    const denied = await invoke('codex_run');
+    assert.equal(denied.isError, true);
+    assert.match(denied.error.message, /交接状态不可读/);
+    assert.equal((await invoke('unrelated_tool')).value, 'usable');
+  });
+
+  test('review execution reports field destinations first and never sends invalid evidence to the runner', async t => {
+    const source = { job_id: 'J1', status: 'completed', execution_status: 'completed', report_status: 'valid',
+      context: { owner: 'S1', acceptance: ['运行测试'] },
+      structured: { criteria: [{ criterion: '运行测试', status: 'not_met', evidence: '失败' }],
+        deviations: [], unresolved: [], blockers: [] } };
+    const { tools } = fixture(t, {}, async (_cfg, [command]) => {
+      if (command === 'status') return source;
+      if (command === 'list') return { jobs: [], total: 0 };
+      throw new Error(`Invalid review reached runner: ${command}`);
+    });
+    const args = { job_id: 'J1', status: 'needs_changes', must_verify_note: '附加依据',
+      criteria: [{ index: 1, status: 'not_met', evidence: '测试仍失败' }] };
+    await assert.rejects(tools.codex_review.execute(args, { agent: { id: 'S1', session: { log: [] } } }), error => {
+      assert.match(error.message, /^codex_review: 还错的字段及修改位置：[\s\S]*must_verify_note 不存在，依据写进 criteria\[i\].evidence/);
+      return true;
+    });
+    const schema = tools.codex_review.parameters;
+    assert.equal(schema.additionalProperties, false);
+    for (const key of ['criteria', 'report_rows', 'accepted_deviations', 'blockers']) assert.equal(schema.properties[key].items.additionalProperties, false);
+  });
+
+  for (const [label, config, expected, forbidden] of [
+    ['locked Codex', { lockEngine: true, defaultEngine: 'codex', gemini: { command: 'C:\\tools\\agy.exe' } }, /锁定.*Codex/, /默认换另一引擎/],
+    ['same engine', { crossEngineVerify: false, gemini: { command: 'C:\\tools\\agy.exe' } }, /默认沿用原任务引擎/, /默认换另一引擎/],
+    ['fixed verifier', { lockEngine: true, defaultEngine: 'gemini', verifyEngine: 'codex', gemini: { command: 'C:\\tools\\agy.exe' } }, /核验.*固定.*Codex/, /codex_verify 都由它执行/],
+    ['cross engine', { gemini: { command: 'C:\\tools\\agy.exe' } }, /默认换另一引擎/, /默认沿用原任务引擎/],
+  ]) test(`verification description follows effective configuration: ${label}`, t => {
+    const { tools } = fixture(t, config);
+    assert.match(tools.codex_verify.description, expected);
+    assert.doesNotMatch(tools.codex_verify.description, forbidden);
+    assert.match(tools.codex_verify.parameters.properties.engine.description, expected);
+  });
+
+  test('identical-outcome refusal records job and category and appears in runtime statistics', async t => {
+    const acceptance = ['核对原始结果'];
+    const task = '核对离线结果并记录差异。';
+    const jobs = ['first', 'second'].map((job_id, i) => ({ job_id, status: 'completed', execution_status: 'completed',
+      cwd: '/work', sandbox: 'workspace-write', scope: ['docs'], started_at: i + 1, finished_at: i + 1.5,
+      verification_status: 'unreviewed', report_status: 'valid', review_status: 'needs_attention', files_changed: [],
+      context: { owner: 'S1', task, acceptance, write: true, ...(i ? { continuation: { parent_job_id: 'first' } } : {}) },
+      structured: { summary: '条件缺失', criteria: [{ criterion: acceptance[0], status: 'blocked', evidence: '前置未满足' }],
+        files_changed: [], deviations: [], unresolved: [], blockers: [{ id: 'missing', kind: 'implementation',
+          message: '前置未满足', question: '', resolution: '' }] } }));
+    const run = async (_cfg, [command, id]) => {
+      if (command === 'status') return structuredClone(jobs.find(j => j.job_id === id));
+      if (command === 'list') return { jobs: [...jobs].reverse(), total: 2 };
+      if (command === 'summary') return { groups: [] };
+      if (command === 'repeat-guard') return { status: 'completed' };
+      throw new Error(`Unexpected runner call ${command}`);
+    };
+    const { tools, hooks, state } = fixture(t, {}, run);
+    const agent = { id: 'S1', session: { header: { cwd: '/work' }, log: [] } };
+    await assert.rejects(tools.codex_run.execute({ task, acceptance, write: true, scope: ['docs'] }, { agent }), /连续两轮/);
+    const file = path.join(state, 'predispatch-events.jsonl');
+    assert.ok(existsSync(file), 'the rejected attempt must create a statistics event');
+    const events = readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+    const event = events.find(row => row.category === 'convergence_blocked');
+    assert.ok(event);
+    assert.equal(event.job_id, 'second');
+    assert.ok(Number.isFinite(Date.parse(event.at)));
+    const exec = { name: 'codex_runtime', arguments: {}, agent };
+    let next = async () => ({ value: {}, content: [] });
+    for (const hook of [...hooks['tools/execute']].reverse()) { const after = next; next = () => hook(exec, after); }
+    const result = await next();
+    assert.equal(result.value.closeout_stats.total.convergence_blocked, 1);
+    assert.match(result.content.map(c => c.text ?? '').join('\n'), /连续相同结论拦截.*1/);
+  });
+}

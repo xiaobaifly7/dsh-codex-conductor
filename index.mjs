@@ -958,7 +958,7 @@ const WAIT_GUIDANCE = '同一步用 wait_seconds: 0 派齐已就绪、写入不�
 const PLANNER_WORKFLOW = `## 并行派单与核验
 
 - 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
-- 执行单结束后，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验，不等它结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。下一单用到上一单的结果时，在任务书里写明上一单的任务号或产物路径（或用 builds_on 声明），这样派出的单记为建立在未验收任务之上，最多叠 2 层；互不相关的单不受层数限制。
+- 执行单结束后，按复核规则确需核验时，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；must_verify、安全与数据完整性等强制核验仍须完成。普通条目证据充分时可直接用 codex_review 记录。不等核验结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。下一单用到上一单的结果时，在任务书里写明上一单的任务号或产物路径（或用 builds_on 声明），这样派出的单记为建立在未验收任务之上，最多叠 2 层；互不相关的单不受层数限制。
 - 核验判 not_met 或记 needs_changes 时，先用 codex_continue 返工原单，再看回执列出的下游任务是否用到了受影响的内容：用到的等原单返工通过后重新核验，没用到的在它的 codex_review notes 写「upstream:原单任务号: 理由」（不必等原单返工结束）。向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
 - 有单在跑时先推进其他获准的独立工作；需要等待时，用 codex_status({job_id: "J1", job_ids: ["J2", "J3"], wait_seconds: 3600}) 等任意一单完成，同时结束的会一起返回，其余继续跑。先处理已返回的报告，再等剩余任务，不零等待轮询或重复派单。有 DSH 后台任务服务时，空闲会话也会收到完成通知；用户叫停后不靠通知自动续跑。
 `;
@@ -2016,7 +2016,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const directSessions = new Set((() => {
     try { return JSON.parse(readFileSync(directFile, 'utf8')).sessions.filter(id => typeof id === 'string'); } catch { return []; }
   })());
-  const directMode = (id) => Boolean(id) && aliases.owners(id).some(owner => directSessions.has(owner));
+  const directMode = (id) => {
+    try { return Boolean(id) && aliases.owners(id).some(owner => directSessions.has(owner)); }
+    catch (error) {
+      if (error.code !== 'handover_state_unreadable') throw error;
+      return false; // Unreadable ownership must not enable direct writes or disable unrelated tools.
+    }
+  };
   const setDirectMode = (id, on) => {
     const next = new Set(directSessions);
     for (const owner of aliases.owners(id)) next.delete(owner);
@@ -2412,10 +2418,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     } });
   // 旧统计只读保留；新增计数写入事件，codex_runtime 读取时汇总，避免跨宿主读改写丢更新。
   const predispatchEventsFile = stateDirectory && path.join(stateDirectory, 'predispatch-events.jsonl');
-  const updateCloseout = (owner, increments, repeatJobId, events = []) => {
+  const updateCloseout = (owner, increments, repeatJobId, events = [], details = {}) => {
     if (!predispatchEventsFile) return;
     const rows = events.length ? events.map(event => ({ ...event, increments: { [PREDISPATCH_COUNTERS[event.rule]]: 1 } }))
-      : [{ at: new Date().toISOString(), session_id: owner ?? null, increments,
+      : [{ at: new Date().toISOString(), session_id: owner ?? null, increments, ...details,
         ...(repeatJobId ? { repeat_job_id: repeatJobId } : {}) }];
     mkdirSync(path.dirname(predispatchEventsFile), { recursive: true });
     const fd = fs.openSync(predispatchEventsFile, 'a');
@@ -2427,8 +2433,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     } finally { fs.closeSync(fd); }
   };
-  const countCloseout = (owner, kind, amount = 1, repeatJobId) => {
-    try { updateCloseout(owner, { [kind]: amount }, repeatJobId); }
+  const countCloseout = (owner, kind, amount = 1, repeatJobId, details) => {
+    try { updateCloseout(owner, { [kind]: amount }, repeatJobId, [], details); }
     catch (error) { ctx.logger?.warn?.(`[codex-conductor] 统计写入失败：${errorText(error)}`); }
   };
   const recordPredispatchHits = (owner, hits, input, tool) => {
@@ -3480,7 +3486,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       (exhausted ? '上一轮仅凭变化说明放行后，结果依旧相同，已用完一次机会。'
         : '若环境或做法确有变化但无法在派单参数中体现，可用 rerun_after_change 说明并试一次。') +
       `对最新轮次 ${latest.job_id} 用 codex_review 记录有依据的接受偏差及理由，或上报需用户决定的事项。`;
-    return { refusal };
+    return { refusal, category: 'convergence_blocked', job_id: latest.job_id };
   }
 
   function carryHistoricalCriteria(args, source, routing) {
@@ -3965,13 +3971,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           const convergenceTask = continuation && linked
             ? linked.context.routing?.convergence_task ?? taskIdentity(linked.context.task) : taskIdentity(originalTask);
           const note = args.rerun_after_change && taskIdentity(args.rerun_after_change);
-          const { refusal, override, rule } = convergenceDecision(tool, rounds, { cwd, scope: args.scope,
+          const { refusal, override, rule, category, job_id } = convergenceDecision(tool, rounds, { cwd, scope: args.scope,
             sandbox: (args.host_access ?? cfg.defaultHostAccess) === true ? 'danger-full-access' : args.write ? 'workspace-write' : 'read-only',
             task_options: { writable_roots: args.writable_roots, use_user_config: args.use_user_config },
             context: { task: originalTask, acceptance: args.acceptance, write: args.write, must_verify: args.must_verify,
               routing: { convergence_task: convergenceTask, required_writes: args.required_writes } } }, note, continuation?.answers);
           if (refusal) {
             if (rule === 'M5') recordPredispatchHits(owner, [{ rule, field: 'task', excerpt: originalTask }], { task: originalTask }, tool);
+            if (category) countCloseout(owner, category, 1, undefined, { category, job_id });
             throw reject(refusal);
           }
           if (!continuation && previous?.job_id && (linked || repeatedOutcome(previous))) {
@@ -4083,8 +4090,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const waitSecondsDescription = `未登记 Harness 后台任务时最多等待的秒数，默认 ${cfg.waitSeconds}。` +
     '登记成功时直接返回任务号；' + WAIT_GUIDANCE + '未登记后台时中止派单的同步等待仍会取消该 Codex 任务。';
   const engineParameter = { ...ENGINE_PARAMETER, description: engineGuidance(cfg) };
-  // Verification picks its engine via verifyEngine() (the other engine by default), so it must not say "default is X".
-  const verifyEngineGuide = cfg.lockEngine ? engineGuidance(cfg) : ENGINE_GUIDANCE;
+  const engineName = engine => engine === 'gemini' ? 'Gemini' : 'Codex';
+  const verifyEngineGuide = cfg.verifyEngine
+    ? `核验引擎固定为 ${engineName(cfg.verifyEngine)}，传 engine 会被忽略。`
+    : cfg.lockEngine ? engineGuidance(cfg)
+      : cfg.crossEngineVerify === false ? '核验默认沿用原任务引擎；可用 engine 显式选择 Codex 或 Gemini。'
+        : cfg.gemini?.command ? '核验默认换另一引擎：Codex 任务用 Gemini，Gemini 任务用 Codex；可用 engine 显式选择。'
+          : '核验默认用 Codex；可用 engine 显式选择已配置的引擎。';
   const verifyEngineParameter = { ...ENGINE_PARAMETER, description: verifyEngineGuide };
   const runTool = {
     ...PRESENT.codex_run,
@@ -4540,7 +4552,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   const verifyTool = {
     name: 'codex_verify',
-    description: '独立核验本会话一个已结束的任务：新会话、只读，沿用原目录和主机访问。配置了 Gemini 时默认换另一引擎。核验只做一层，核验任务本身不能再核验。' +
+    description: '独立核验本会话一个已结束的任务：新会话、只读，沿用原目录和主机访问。核验只做一层，核验任务本身不能再核验。' +
       verifyEngineGuide +
       (cfg.verificationReuse ? '没有可核验产出的受阻任务不派核验。文件和核验范围都未变时复用上一份核验。' : '') +
       '回到出处抽查产物中的结论；结束后用 codex_review 记录原任务的验收。' + WAIT_GUIDANCE,
@@ -5260,7 +5272,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (prepared.unsupported) countCloseout(owner, 'rejected_unsupported');
         if (prepared.openUnsupported) countCloseout(owner, 'rejected_open_unsupported');
         const running = verification_id && prepared.unsupported && !prepared.openUnsupported ? `核验 ${verification_id} 正在跑，等它结束再记；` : '';
-        throw new Error(running + reviewRejection(job_id, source, prepared));
+        throw new Error(reviewRejection(job_id, source, prepared) + (running ? `\n${running}` : ''));
       }
       const { appended, result, ledgerWarning, askOwner } = await submitReview(job_id, source, prepared, level, owner, exec?.signal);
       const value = withReport(result);
@@ -5937,9 +5949,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         hold: (agent, message) => holdNotices(agent.id, [message]),
         resolve: async (id) => ctx.get?.('agents')?.get?.(id) ?? (await ctx.get?.('sessionController')?.resolveAgent?.(id))?.agent });
     } catch (error) { ctx.logger?.warn?.(`[codex-conductor] 转交任务通知失败：${errorText(error)}`); }
-    if (forwarded) ctx.logger?.info?.(`[codex-conductor] 会话 ${step.agent?.id} 的 ${forwarded.forwarded} 条任务通知已转给 ${forwarded.successor}` +
-      `${forwarded.delivered ? '' : '（继任会话不可用，未送达）'}。`);
-    return forwarded?.reject ? { kind: 'reject' } : next();
+    if (forwarded) ctx.logger?.info?.(`[codex-conductor] 会话 ${step.agent?.id} 的任务通知转交 ${forwarded.successor}：` +
+      `${forwarded.consumedIds.length - forwarded.held} 条已送达，${forwarded.held} 条已暂存，${forwarded.forwarded - forwarded.consumedIds.length} 条保留在本步。`);
+    if (forwarded?.reject) return { kind: 'reject' };
+    const decision = await next();
+    if (decision?.kind !== 'enter' || !forwarded?.consumedIds.length) return decision;
+    return { ...decision, messages: decision.messages.filter(message => !forwarded.consumedIds.includes(message.id)) };
   });
   // Reject consumes the host's claimed inbox messages, so retain notices until a human turn enters.
   const heldFile = stateDirectory && path.join(stateDirectory, 'held-notices.json');
@@ -5951,14 +5966,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
   })());
   const saveHeldNotices = () => {
-    if (!heldFile) return;
-    try { writeJsonAtomic(heldFile, Object.fromEntries(heldNotices)); }
-    catch (error) { ctx.logger?.warn?.(`[codex-conductor] 保存暂存通知失败，通知仍在内存中：${error.message}`); }
+    if (!heldFile) return false;
+    try { writeJsonAtomic(heldFile, Object.fromEntries(heldNotices)); return true; }
+    catch (error) { ctx.logger?.warn?.(`[codex-conductor] 保存暂存通知失败，未确认持久化：${error.message}`); return false; }
   };
   const holdNotices = (id, messages) => {
-    const prior = heldNotices.get(id) ?? [];
-    heldNotices.set(id, [...new Map([...prior, ...messages].map(message => [message.id, message])).values()]);
-    saveHeldNotices();
+    const prior = heldNotices.get(id);
+    heldNotices.set(id, [...new Map([...(prior ?? []), ...messages].map(message => [message.id, message])).values()]);
+    if (saveHeldNotices()) return true;
+    if (prior) heldNotices.set(id, prior);
+    else heldNotices.delete(id);
+    return false;
   };
   ctx.on('agent/pre-step', async (step, next) => {
     const id = step.agent?.id;
@@ -5975,10 +5993,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     const human = messages.some(m => m?.source?.kind === 'user' && !m.source.via);
     const notices = messages.filter(m => m?.source?.kind === 'tool-jobs');
-    const held = human ? [] : notices.filter(message => !noticeAllowed(step.agent, message));
+    let held = human ? [] : notices.filter(message => !noticeAllowed(step.agent, message));
     if (held.length) {
-      holdNotices(id, held);
-      if (held.length === messages.length) {
+      if (!holdNotices(id, held)) held = [];
+      if (held.length && held.length === messages.length) {
         ctx.logger?.info?.(`[codex-conductor] 会话 ${id} 的 ${held.length} 条停止前任务通知先存着，不自动开轮。`);
         return { kind: 'reject' };
       }
@@ -6160,7 +6178,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。
     if (['codex_run', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)) {
-      const successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps);
+      let successor;
+      try { successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps); }
+      catch (error) {
+        if (error.code !== 'handover_state_unreadable') throw error;
+        const message = `${exec.name}: ${error.message}`;
+        return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
+      }
       if (successor) {
         const message = `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +
           `请到会话 ${successor} 继续；若需恢复本会话，请在插件面板的交接记录中撤回本次交接，然后重试。`;
@@ -6245,6 +6269,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         `自标未满足按 planner 级别记 met ${mineCloseouts.met_planner_level ?? 0} / ${closeouts.total.met_planner_level ?? 0}；` +
         `由后续轮次销项 ${mineCloseouts.ledger_cleared_by_later_round ?? 0} / ${closeouts.total.ledger_cleared_by_later_round ?? 0}；` +
         `核验中放行新任务 ${mineCloseouts.deferred_dispatch ?? 0} / ${closeouts.total.deferred_dispatch ?? 0}；` +
+        `连续相同结论拦截 ${mineCloseouts.convergence_blocked ?? 0} / ${closeouts.total.convergence_blocked ?? 0}；` +
         `自动核验派出 ${mineCloseouts.auto_verify_started ?? 0} / ${closeouts.total.auto_verify_started ?? 0}，` +
         `其中补派 ${mineCloseouts.auto_verify_catchup ?? 0} / ${closeouts.total.auto_verify_catchup ?? 0}，` +
         `跳过 ${mineCloseouts.auto_verify_skipped ?? 0} / ${closeouts.total.auto_verify_skipped ?? 0}；` +

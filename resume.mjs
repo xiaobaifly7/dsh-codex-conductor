@@ -13,6 +13,16 @@ const RECENT_ACTIVITY_MS = 600_000;
 const lastTurnEvent = (events) => events?.findLast(event => event.type === 'turn/start' || event.type === 'turn/end');
 const userStopped = (event) => event?.type === 'turn/end' && event.data?.reason?.kind === 'aborted' && event.data.reason.reason?.kind === 'user';
 const turnKey = (event) => `${event.data?.turn}:${event.time}`;
+function waitingForUserQuestion(events) {
+  const settled = new Set();
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event.type === 'turn/start' || event.type === 'turn/end') break;
+    if (event.type === 'tool/result') settled.add(event.data?.message?.toolCallId);
+    if (event.type === 'tool/call' && event.data?.name === 'ask_user_question' && !settled.has(event.data.callId)) return true;
+  }
+  return false;
+}
 // A restart and a user stop of a turn that is not a goal round both leave an active goal disarmed; only the stop is a
 // decision to wait. The newer of the last user stop and the last goal resume or create decides.
 const goalStoppedByUser = (events) => {
@@ -181,10 +191,13 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
       method = 'message';
     }
     const queued = agent.status === 'running';
+    const waiting = send && queued && waitingForUserQuestion(agent.session?.log ?? events);
+    const messageId = randomUUID();
     reload?.claim();
     // via 标出这是插件代发的消息（续接、send-request），不当作用户回复。
-    agent.followup({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: message }], source: { kind: 'user', via: automatic || reload ? 'codex-conductor-auto-resume' : 'codex-conductor' } });
-    return result(send ? 'sent' : 'resumed', queued ? 'message_queued' : 'message_submitted', method);
+    agent.followup({ id: messageId, role: 'user', content: [{ type: 'text', text: message }], source: { kind: 'user', via: automatic || reload ? 'codex-conductor-auto-resume' : 'codex-conductor' } });
+    return { ...result(send ? 'sent' : 'resumed', waiting ? 'waiting_user_question' : queued ? 'message_queued' : 'message_submitted', method),
+      ...(send ? { message_id: messageId, delivery_state: queued ? 'queued' : 'submitted' } : {}) };
   } catch (error) {
     // Host errors may quote the submitted text; never publish them for the send entry.
     if (send) return { ...skipped('error'), error: 'Session message submission failed or required host interfaces are unavailable' };
