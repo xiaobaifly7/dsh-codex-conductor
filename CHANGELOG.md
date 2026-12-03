@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.238` 新增 `gemini.quotaTierCap`（默认 `true`），保留现有按账号额度档位收紧 Gemini 并发的行为。设为 `false` 时，`--max-engine-running` 直接使用配置的 `maxGeminiRunningJobs`，配置为 `null` 时省略参数；派单回执和 `codex_runtime` 明确显示未启用额度档位限流及实际配置上限，不再展示档位收紧后的上限。`accountPool` 仍用于租号预检，账号 5 小时额度 ≤10% 或周额度 ≤5% 的停用规则不变。
+
 `0.9.237` 明确长任务预算可在 codex_run / codex_continue 传 timeout_seconds，仅提高单次 runner 执行上限，最多 3 小时；省略参数及空闲、命令卡死保护不变，后台观察按原方式持续等待终态。cleanup_wait 从第一次清理确认前开始计时，确认耗时纳入原上限。核验完成回执也为 failed 或已记 needs_changes 的原任务附上 reviewSkeleton。
 
 `0.9.236` 完善规划端核验与收尾回执（PR #167）。核验完成后补发原任务当前的验收骨架和不能记 verified 的依据；补充查询失败时保留完成回执，中止仍正常抛出。无产出的受阻单明确不要核验，同时保留具体问题、所有者决策边界及放弃时的收尾模板；失败续接单保留原 needs_changes 任务的结案入口与骨架。抽查拒绝说明区分实现/实测缺口和报告引用错误。
@@ -367,6 +369,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.238` Adds `gemini.quotaTierCap` (default `true`), preserving existing quota-tier Gemini concurrency tightening. When `false`, `--max-engine-running` uses the configured `maxGeminiRunningJobs` directly and is omitted for `null`; dispatch receipts and `codex_runtime` explicitly show quota-tier limiting as disabled and the actual configured cap instead of a tier-tightened cap. `accountPool` still performs account-lease preflight checks, and the 5-hour quota ≤10% / weekly quota ≤5% account-benching rules remain unchanged.
 
 `0.9.237` Adds optional timeout_seconds to codex_run / codex_continue for explicitly budgeted long tasks. It only raises the per-job runner limit, up to three hours; omitted values, idle and hung-command protection, and background observation remain unchanged. cleanup_wait starts timing before its first cleanup confirmation. Verification receipts also include the original reviewSkeleton for failed or needs_changes jobs.
 

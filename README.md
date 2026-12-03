@@ -273,7 +273,7 @@ bili `decompress` 把大块原文写入临时文件后，规划端可直接 read
 
 已有 `gemini.command` 配置时，`codex_run`、`codex_continue`、`codex_verify` 可传 `engine: "gemini"`，经 Windows Antigravity 执行。`codex_status`、`codex_output`、`codex_jobs`、`codex_cancel` 和 `codex_review` 共用原 runner job ID。两种引擎都提交同一份逐条验收报告。
 
-模型名使用 `agy models` 列出的完整 ID，例如 `gemini-4-carbon-high` 或 `gemini-3.8-flash-high`。任务和 `gemini.model` 都未指定时，runner 省略 `--model`，由 agy 选择。`gemini.forceModel: true` 时规划端传的 model 一律忽略，续接原 Gemini 会话也改用配置的模型；`gemini.forceEffort: true` 同样固定思考程度。账号池选号时跳过不支持该模型或额度不足 10%（本周不足 5%）的账号。新任务仅在显式配置 `gemini.effort` 时传 `--effort`。使用模型名指定档位时可省略 `gemini.effort`。模型不可用、额度不足或账号无权限时，任务回执提示规划端改用 `engine: "codex"` 重新派单或核验。
+模型名使用 `agy models` 列出的完整 ID，例如 `gemini-4-carbon-high` 或 `gemini-3.8-flash-high`。任务和 `gemini.model` 都未指定时，runner 省略 `--model`，由 agy 选择。`gemini.forceModel: true` 时规划端传的 model 一律忽略，续接原 Gemini 会话也改用配置的模型；`gemini.forceEffort: true` 同样固定思考程度。账号池选号时跳过不支持该模型或 5 小时额度 ≤10%、周额度 ≤5% 的账号。新任务仅在显式配置 `gemini.effort` 时传 `--effort`。使用模型名指定档位时可省略 `gemini.effort`。模型不可用、额度不足或账号无权限时，任务回执提示规划端改用 `engine: "codex"` 重新派单或核验。
 
 | 配置 | 默认 | 作用 |
 | --- | --- | --- |
@@ -283,7 +283,10 @@ bili `decompress` 把大块原文写入临时文件后，规划端可直接 read
 | `verifyEngine` | 空 | `codex` 或 `gemini`：核验单一律用这个引擎，`lockEngine` 时也生效，规划端传的 `engine` 不生效；Codex 额度用完时核验改派 Gemini。留空按 `lockEngine` / `crossEngineVerify` |
 | `verifyServiceTier` | 空 | Codex 核验单的 service tier，例如 `fast`；留空同 `serviceTier` |
 | `geminiFallback` | `true` | Codex 因模型或上游问题失败且 runner 确认无写入时，启动关联的 Gemini 任务 |
-| `maxGeminiRunningJobs` | `2` | 同时运行的 Gemini 任务上限；超出的任务排队（`phase: engine_wait`）直到有名额，最多等 `lockTimeoutSeconds`，`null` 表示不设单独上限。配置了 `gemini.accountPool` 时按可用账号余量分档动态取较小值：健康（存在可用号 5h >40% 且可用号周额度合计 >60%）用配置值；偏紧（最高 5h 在 20%–40% 或周合计在 25%–60%）上限 8；临近停用（最高 5h 在 10%–20% 或周合计 <25%）上限 3；读取 `pool.json` 失败时退回配置值并记警告。当前档位和实际上限显示在派单回执和 `codex_runtime` 中 |
+| `maxGeminiRunningJobs` | `2` | 同时运行的 Gemini 任务配置上限；超出的任务排队（`phase: engine_wait`）直到有名额，最多等 `lockTimeoutSeconds`。`null` 表示不设配置上限 |
+| `gemini.quotaTierCap` | `true` | 配置了 `gemini.accountPool` 时，默认按可用账号余量分档收紧 Gemini 并发：健康（最高 5h >40% 且周余量合计 >60%）用配置值；偏紧（最高 5h 在 20%–40% 或周合计在 25%–60%）上限 8；临近停用（最高 5h 在 10%–20% 或周合计 <25%）上限 3，与配置上限取较小值。读取 `pool.json` 失败时退回配置值并记警告。设为 `false` 时不按额度收紧，`--max-engine-running` 直接使用 `maxGeminiRunningJobs`，配置为 `null` 时省略该参数。派单回执和 `codex_runtime` 明确标注未启用额度档位限流，并展示实际配置上限（`null` 为无单独上限）；开启时展示当前档位和实际上限 |
+
+`gemini.quotaTierCap: false` 只关闭额度档位并发收紧；`gemini.accountPool` 仍用于租号预检，账号 5 小时额度 ≤10% 或周额度 ≤5% 的停用规则不变。
 
 所有启用且已登录账号均仅因 5 小时额度（≤10%）停用时，拒单回执会列出最近一次 5 小时额度重置时间（`resetTime`）并提示先做其他获准工作、等到重置时间再派单。核验启动进入后台运行（`codex_verify` 返回或 `autoVerify` 自动派出核验）且本会话当前没有其他运行中的执行单时，回执会提示规划端立即用 `codex_run(wait_seconds: 0)` 配合 `builds_on` 派出下一单（写入不与核验路径重叠），不要用 `codex_status` 只等这次核验。
 
@@ -609,6 +612,7 @@ dsh plugin --profile <profile> add github:xiaobaifly7/dsh-codex-conductor
       effort: medium
       timeoutSeconds: 1800
       idleTimeoutSeconds: 600
+      quotaTierCap: true
 ```
 
 `model` 用 `agy models` 核对完整 ID。两个超时的默认值如上，均须为正有限秒数。`gemini_write` 仅在配置或单次传入 `effort` 时传 `--effort`，支持 `low / medium / high`；模型名已带档位（如 `gemini-4-carbon-high`）时省略 `effort`。`proxy` 可省略。agy 是 Go 程序，只读取代理环境变量：配置 `proxy` 后，插件仅为子进程覆盖大小写的 `HTTPS_PROXY / HTTP_PROXY / ALL_PROXY`，其余环境继承 DSH。没有配置代理时，子进程沿用现有环境变量。在本机无法直连 Google、DSH 又没有代理变量时，须显式配置代理。
@@ -701,7 +705,7 @@ python3 runner/test_codex_runner.py
 
 ## English
 
-`codex_run`, `codex_continue` and `codex_verify` accept `engine: "codex"` or `engine: "gemini"`. Gemini uses the configured Windows `agy.exe` and shares the runner's job IDs, reports, write locks and review workflow. `defaultEngine` defaults to `codex`. `geminiFallback` and `crossEngineVerify` default to `true` when Gemini is configured. `maxGeminiRunningJobs` (default two) limits running Gemini jobs; jobs over it queue (`phase: engine_wait`) for up to `lockTimeoutSeconds` instead of failing. `lockEngine: true` runs every task, continuation and verification on `defaultEngine` whatever `engine` the planner passes; with Gemini locked, `codex_run` refuses `resume` and points to `codex_continue`. `gemini.forceModel` / `gemini.forceEffort` apply the configured model and effort to every Gemini job, continued conversations included. The account pool skips accounts that do not list the model or have under 10% quota left (5% weekly). Continue uses the recorded session and model. Switching engines starts a new session with the handoff.
+`codex_run`, `codex_continue` and `codex_verify` accept `engine: "codex"` or `engine: "gemini"`. Gemini uses the configured Windows `agy.exe` and shares the runner's job IDs, reports, write locks and review workflow. `defaultEngine` defaults to `codex`. `geminiFallback` and `crossEngineVerify` default to `true` when Gemini is configured. `maxGeminiRunningJobs` (default two) limits running Gemini jobs; jobs over it queue (`phase: engine_wait`) for up to `lockTimeoutSeconds` instead of failing. `lockEngine: true` runs every task, continuation and verification on `defaultEngine` whatever `engine` the planner passes; with Gemini locked, `codex_run` refuses `resume` and points to `codex_continue`. `gemini.forceModel` / `gemini.forceEffort` apply the configured model and effort to every Gemini job, continued conversations included. The account pool skips accounts that do not list the model or have 5-hour quota ≤10% or weekly quota ≤5%. Continue uses the recorded session and model. Switching engines starts a new session with the handoff.
 
 `codex_run` accepts optional 1-based `must_verify` indices such as `[1, 3]`. Use it for the one to three most important criteria. `codex_continue` keeps the indices. `codex_verify` checks each marked criterion against actual observations or original run records before sampling other claims. Closing a marked criterion as `met` requires a matching independent verification result.
 
@@ -962,7 +966,14 @@ Only notices observed during the current plugin lifetime are tracked; historical
 
 Dispatch ready, independent jobs in the same step with `wait_seconds: 0`, splitting large tasks only at independently verifiable, non-overlapping write scopes. After a job finishes, start `codex_verify` with `wait_seconds: 0` and dispatch the next independent job immediately if its writes avoid the verification directory and monitored paths and existing closeout guards allow it. When verification starts running in the background (via `codex_verify` or `autoVerify`) and the session has no other running execution jobs, the receipt explicitly reminds the planner to dispatch the next non-overlapping job with `codex_run(wait_seconds: 0)` and `builds_on` instead of waiting solely on that verification with `codex_status`. Overlapping work waits for verification; failed verification requires rework and completion still requires passing verification recorded through `codex_review`. While jobs run, advance other authorized independent work or call `codex_status({job_id: "J1", job_ids: ["J2", "J3"], wait_seconds: 3600})`: the first finished jobs return together and the rest keep running. Process returned reports before waiting again. Background completion notices can wake idle sessions when the host provides its jobs service; user stops still prevent automatic continuation.
 
-When `gemini.accountPool` is configured, each Gemini dispatch computes a quota-aware effective concurrency cap from usable accounts in `pool.json` and passes `min(tierCap, maxGeminiRunningJobs)` as `--max-engine-running`: healthy (`max 5h > 40%` and `sum weekly > 60%`) uses `maxGeminiRunningJobs`; tight (`max 5h` in `20%–40%` or `sum weekly` in `25%–60%`) caps at `8`; critical (`max 5h` in `10%–20%` or `sum weekly < 25%`) caps at `3`. If reading `pool.json` fails, it falls back to `maxGeminiRunningJobs` with a warning. Both dispatch receipts and `codex_runtime` surface the current tier and effective cap without exposing credentials. When every enabled, signed-in account is benched solely by 5-hour quota, the rejection includes the earliest `resetTime` and advises doing other authorized work until reset.
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `maxGeminiRunningJobs` | `2` | Configured Gemini concurrency cap; excess jobs queue in `phase: engine_wait` for up to `lockTimeoutSeconds`. `null` removes the configured cap |
+| `gemini.quotaTierCap` | `true` | Keeps quota-tier concurrency tightening enabled by default. Set to `false` to pass `maxGeminiRunningJobs` directly as `--max-engine-running`, without quota tightening; omit the argument when the configured cap is `null`. Dispatch receipts and `codex_runtime` explicitly show quota-tier limiting as disabled and display the actual configured cap (`null` means no separate cap) |
+
+With the default `gemini.quotaTierCap: true` and `gemini.accountPool` configured, each Gemini dispatch computes a quota-aware effective concurrency cap from usable accounts in `pool.json` and passes `min(tierCap, maxGeminiRunningJobs)` as `--max-engine-running`: healthy (`max 5h > 40%` and `sum weekly > 60%`) uses `maxGeminiRunningJobs`; tight (`max 5h` in `20%–40%` or `sum weekly` in `25%–60%`) caps at `8`; critical (`max 5h` in `10%–20%` or `sum weekly < 25%`) caps at `3`. If reading `pool.json` fails, it falls back to `maxGeminiRunningJobs` with a warning. Both dispatch receipts and `codex_runtime` surface the current tier and effective cap without exposing credentials. When every enabled, signed-in account is benched solely by 5-hour quota, the rejection includes the earliest `resetTime` and advises doing other authorized work until reset.
+
+Setting `gemini.quotaTierCap: false` only disables quota-tier concurrency tightening. `gemini.accountPool` still performs account-lease preflight checks, and accounts with 5-hour quota ≤10% or weekly quota ≤5% remain benched.
 
 `codex_status` still reads live state on every call. Repeated unchanged checks for the same owner, tool and job within 120 seconds of the last full receipt return a brief successful running/unchanged receipt directing the planner to dispatch the independent, non-overlapping jobs in the batch before waiting in parallel with `codex_status(wait_seconds: 3600)` in the current turn. Background completion notices remain available; the receipt does not ask the planner to end the turn. Phases, attempts, errors, actual activity, reports and blocker changes return full details, as do terminal and unknown states. Activity-age and retry-countdown changes alone are ignored. Brief receipts do not extend the full-receipt interval, and positive `wait_seconds` bypasses dampening.
 
@@ -982,6 +993,7 @@ Use `codex_run` for source changes, investigation and material notes; use `gemin
       effort: medium
       timeoutSeconds: 1800
       idleTimeoutSeconds: 600
+      quotaTierCap: true
 ```
 
 Use the full model ID listed by `agy models`. The two timeout values shown are defaults and accept positive finite seconds. `gemini_write` passes `--effort` only when `effort` is configured or passed per call, and accepts `low / medium / high`; omit it when the model ID already carries a level, such as `gemini-4-carbon-high`. New runner tasks pass `--effort` only when `gemini.effort` is explicitly configured. Proxy is optional. The Go CLI uses proxy environment variables: configured `proxy` overrides uppercase/lowercase `HTTPS_PROXY / HTTP_PROXY / ALL_PROXY` only for the child, which otherwise inherits DSH's environment. Configure it explicitly when direct Google access fails and DSH has no proxy variables.

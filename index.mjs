@@ -1630,7 +1630,7 @@ function settings(config, logger) {
       logger?.warn?.('[codex-conductor] 忽略无效的配置 gemini.command，必须是 agy.exe 的绝对 Windows 路径');
       config.gemini = null;
     } else {
-      config.gemini = { command: gemini.command.trim() };
+      config.gemini = { command: gemini.command.trim(), quotaTierCap: true };
       for (const [key, fallback] of Object.entries({ proxy: '', model: 'gemini-4-argon', effort: '', timeoutSeconds: 1800, idleTimeoutSeconds: 600 })) {
         const value = gemini[key];
         const valid = ['timeoutSeconds', 'idleTimeoutSeconds'].includes(key) ? Number.isFinite(value) && value > 0
@@ -1639,6 +1639,10 @@ function settings(config, logger) {
         config.gemini[key] = valid ? value : fallback;
         if (key === 'model' && valid) config.gemini.executionModel = value;
         if (key === 'effort' && valid && value) config.gemini.executionEffort = value;
+      }
+      if (gemini.quotaTierCap !== undefined) {
+        if (typeof gemini.quotaTierCap === 'boolean') config.gemini.quotaTierCap = gemini.quotaTierCap;
+        else logger?.warn?.('[codex-conductor] 忽略无效的配置 gemini.quotaTierCap，必须是 true 或 false');
       }
       // The configured effort wins over whatever the planner passes.
       if (gemini.forceEffort !== undefined) {
@@ -6225,7 +6229,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         : `结案验收：尚无记录；closeoutEvidence=${cfg.closeoutEvidence}，acceptOpenEvidence=${cfg.acceptOpenEvidence}`;
       const geminiCap = cfg.gemini?.accountPool
         ? geminiQuotaCap(cfg.gemini.accountPool, cfg.gemini.executionModel ?? cfg.gemini.model, cfg.maxGeminiRunningJobs,
-            { warn: (msg) => ctx.logger?.warn?.(msg) })
+            { warn: (msg) => ctx.logger?.warn?.(msg), quotaTierCap: cfg.gemini.quotaTierCap })
         : null;
       const geminiCapLine = geminiCap ? `\n${formatQuotaCapLine(geminiCap)}` : '';
       const line = `本会话消息数 ${value.messages}（建议交接阈值 ${value.threshold || '已关闭'}）` +
