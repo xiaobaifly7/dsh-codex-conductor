@@ -522,6 +522,9 @@ const BRIDGE_TIMEOUT_MS = 120_000;
 // 交接链超过 1000 个任务时每次还要翻两页（2026-11-24 一条链 1134 个），上限提到 runner 的 5000。
 const HISTORY_PAGE = 5000;
 const BRIDGE_SLACK_MS = 60_000;
+const MAX_TASK_TIMEOUT_SECONDS = 3 * 60 * 60;
+const TASK_TIMEOUT_GUIDANCE = '任务书有明确长测或长任务预算时，传 timeout_seconds，按预算加准备和收尾余量；仅可调大，低于现有执行上限时仍按现有值，最多 10800 秒（3 小时），不传保持原行为。';
+const TASK_TIMEOUT_PARAMETER = { type: 'integer', minimum: 1, maximum: MAX_TASK_TIMEOUT_SECONDS, description: TASK_TIMEOUT_GUIDANCE };
 
 const unknownState = (value) => ['bridge_error', 'unknown_job', 'invalid_record'].includes(value.error_kind) ||
   ['monitor_failed', 'unknown'].includes(value.status);
@@ -557,6 +560,14 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     if (cfg.runnerMode === 'native' && args.use_user_config === true) {
       throw new Error('Windows 原生模式使用独立的 Codex home，不支持 use_user_config=true。请改用默认精简配置，或在 WSL 模式使用原用户配置。');
     }
+    let timeout = cfg.timeoutSeconds;
+    if (args.timeout_seconds !== undefined) {
+      if (!Number.isSafeInteger(args.timeout_seconds) || args.timeout_seconds < 1 || args.timeout_seconds > MAX_TASK_TIMEOUT_SECONDS) {
+        throw new Error(`timeout_seconds 必须是 1–${MAX_TASK_TIMEOUT_SECONDS} 的整数秒数（最多 3 小时）`);
+      }
+      timeout = Math.max(timeout ?? 3600, args.timeout_seconds);
+      if (timeout > MAX_TASK_TIMEOUT_SECONDS) throw new Error(`timeout_seconds: 当前配置已超过 ${MAX_TASK_TIMEOUT_SECONDS} 秒，不能调小现有执行上限`);
+    }
     const argv = ['start', '--cwd', cwd];
     // Codex 额度用完改派 Gemini 的单，执行端锁定为 Codex 时也按 Gemini 起。
     const engine = args.quota_takeover ? 'gemini' : runEngine(args, cfg, Boolean(context?.verification_of));
@@ -578,7 +589,8 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
       if (serviceTier) argv.push('--service-tier', serviceTier);
       if (cfg.geminiFallback !== false && cfg.gemini?.command && context?.owner) argv.push('--gemini-fallback-check');
     }
-    for (const [key, flag] of [['timeoutSeconds', '--timeout'], ['idleTimeoutSeconds', '--idle-timeout'], ['retries', '--retries'],
+    if (timeout != null) argv.push('--timeout', String(timeout));
+    for (const [key, flag] of [['idleTimeoutSeconds', '--idle-timeout'], ['retries', '--retries'],
       ['lockTimeoutSeconds', '--lock-timeout'], ['maxStorageMb', '--max-storage-mb']]) {
       if (cfg[key] != null) argv.push(flag, String(cfg[key]));
     }
@@ -2787,7 +2799,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       try {
         source = original ?? await conductor.waitJob(verification.context.verification_of, 0, exec?.signal);
         if (!source || unknownState(source) || !owns(owner, source.context?.owner) ||
-            ['verified', 'accepted_deviations', 'needs_changes'].includes(source.verification_status)) return value;
+            ['verified', 'accepted_deviations'].includes(source.verification_status)) return value;
         source = withReport(source);
         [supports, sample] = await Promise.all([
           criterionSupport({ ...source, structured: source.report }, owner, exec.agent.session?.log ?? [], exec?.signal, false),
@@ -2811,8 +2823,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         (reasons.length ? `\n不能记 verified：${reasons.join('；')}。` : '');
     }
     const report = source.report ?? source.structured;
-    if (source.status !== 'completed' || !source.job_id || source.context?.verification_of ||
-        ['verified', 'accepted_deviations', 'needs_changes'].includes(source.verification_status) || !validReport(report)) return value;
+    if (!['completed', 'failed'].includes(source.status) || !source.job_id || source.context?.verification_of ||
+        ['verified', 'accepted_deviations'].includes(source.verification_status)) return value;
+    if (!verification && (source.status !== 'completed' || source.verification_status === 'needs_changes' || !validReport(report))) return value;
     if (!verification && !report.deviations?.length && !source.out_of_scope?.length && !source.context?.must_verify?.length &&
         !flaggedCriteria(source).length && !report.unresolved?.length && !report.blockers?.length) return value;
     const skeleton = JSON.stringify(reviewSkeleton(source.job_id, { ...source, structured: report }));
@@ -4048,7 +4061,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     ...PRESENT.codex_run,
     presentCall: (args) => PRESENT.codex_run.presentCall({ host_access: cfg.defaultHostAccess === true, ...args }),
     name: 'codex_run',
-    description: '把任务交给 Codex 或 Gemini。' + engineGuidance(cfg) + WAIT_GUIDANCE +
+    description: '把任务交给 Codex 或 Gemini。' + engineGuidance(cfg) + WAIT_GUIDANCE + TASK_TIMEOUT_GUIDANCE +
       '同一任务书连续失败时不要原样重派，先读失败回执，按失败类别处理。' +
       (cfg.convergenceGuard ? '同一交付链连续两轮卡在相同条目且参数未变时，仅凭 rerun_after_change 最多再试一次。' : '') +
       '一单一个可独立验收的结果，超过 8 条按共同前置拆单；彼此独立、各自可验收的工作可以拆成多单并行。' +
@@ -4114,6 +4127,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         effort: { type: 'string', enum: EFFORTS, description: `推理强度。默认：write=true 时 ${cfg.effort || 'Codex 配置里的值'}，只读时 ` +
           `${cfg.readOnlyEffort || cfg.effort || 'Codex 配置里的值'}${cfg.model ? `（模型 ${cfg.model}）` : ''}。简单任务可调低以加快速度。` },
         effort_reason: { type: 'string', enum: EFFORT_REASONS, description: '提高推理强度的原因：并发或锁、跨会话状态、安全边界、数据迁移、上一轮实现需返工。effortOverride=raise-only-listed 时提高强度必填。' },
+        timeout_seconds: TASK_TIMEOUT_PARAMETER,
         wait_seconds: { type: 'integer', description: waitSecondsDescription },
       },
       required: ['task', 'acceptance', 'write'],
@@ -4942,7 +4956,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   });
 
   const continuations = new Map();
-  const CONTINUE_PARAMS = ['job_id', 'engine', 'answers', 'resolution', 'acceptance_needs', 'expect_blocked', 'rerun_after_change', 'fresh', 'verify_previous', 'wait_seconds'];
+  const CONTINUE_PARAMS = ['job_id', 'engine', 'answers', 'resolution', 'acceptance_needs', 'expect_blocked', 'rerun_after_change', 'fresh', 'verify_previous', 'timeout_seconds', 'wait_seconds'];
   ctx.tools.register({
     name: 'codex_continue',
     description: (cfg.ownerDecisions === 'planner' || cfg.plannerAnswers ? '在规划端回答阻塞问题或环境条件已改变后续接原任务；' : '在用户回答阻塞问题或环境条件已改变后续接原任务；') +
@@ -4952,7 +4966,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       (cfg.ownerDecisions === 'planner' ? '按所有者常设授权提交 answers 或 resolution，写选定方案、理由和放弃的方案。不可逆或对外动作、花钱、账号凭据及扩大安全边界留给所有者；'
         : cfg.plannerAnswers ? 'answers 用阻塞问题的 id，可由规划端回答；' + PLANNER_ANSWERS : 'answers 用阻塞问题的 id，须来自原会话中的实际用户回复；') +
       '缺回答时只返回问题。resolution 说明环境变化或旧报告解除阻塞的事实。原任务运行中、状态未知或已取消时不重派。' +
-      '已有后续轮次时返回该轮次，不从同一个父任务重复派活。后续修正请用最新 job_id。verify_previous 可在续接的同时只读核验另一单。' + WAIT_GUIDANCE,
+      '已有后续轮次时返回该轮次，不从同一个父任务重复派活。后续修正请用最新 job_id。verify_previous 可在续接的同时只读核验另一单。' + WAIT_GUIDANCE + TASK_TIMEOUT_GUIDANCE,
     presentCall: (a) => ({ card: 'generic', kind: 'execute', title: `续接 Codex ${a?.job_id ?? ''}` }),
     parameters: { type: 'object', properties: {
       job_id: { type: 'string' },
@@ -4966,6 +4980,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       fresh: { type: 'boolean', description: '不传时由插件决定：不带 answers 且原线程很大时开新线程（附上轮交接内容），否则沿用原线程。' +
         'true 强制开新线程，false 强制沿用原线程；带 answers 的续接默认沿用原线程。' },
       verify_previous: { type: 'string', description: '可选：另一个已结束任务的 job_id，续接的同时只读核验它；续接可写且写入范围与它的产物或 scope 重叠时拒绝。' },
+      timeout_seconds: TASK_TIMEOUT_PARAMETER,
       wait_seconds: { type: 'integer', minimum: 0, description: waitSecondsDescription },
     }, required: ['job_id'] },
     output: OUTPUT,
@@ -5044,7 +5059,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (thread?.mode === 'fresh') delete plan.args.resume;
         const route = retainThreadModel(plan.args, engine === 'codex' && engine === sourceEngine ? source : undefined,
           routingOf(thread, verifyPrevious ? args.verify_previous : undefined));
-        const value = await dispatch({ ...route.args, rerun_after_change: args.rerun_after_change,
+        const value = await dispatch({ ...route.args, timeout_seconds: args.timeout_seconds, rerun_after_change: args.rerun_after_change,
           ...(cfg.dispatchConsistency ? { required_writes: source.context.routing?.required_writes } : {}),
           acceptance_needs: args.acceptance_needs, expect_blocked: args.expect_blocked,
           ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}) },
