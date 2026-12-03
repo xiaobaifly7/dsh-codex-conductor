@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.239` 修复后继已归档时原会话仍被交接锁挡住的问题（PR #172）。只有整条后继链都在本宿主归档列表内，且已加载后继没有运行中或未知状态，才通过现有撤回路径解除原会话到直接后继的链接，恢复任务归属与通知路由，并记录撤回原因。撤回前再次确认条件；不加载冷会话，不以 `session/not-found` 为放行依据。条件不满足时提示后继会话和手动撤回入口；后继不受前任活动状态影响。
+
 `0.9.238` 新增 `gemini.quotaTierCap`（默认 `true`），保留现有按账号额度档位收紧 Gemini 并发的行为。设为 `false` 时，`--max-engine-running` 直接使用配置的 `maxGeminiRunningJobs`，配置为 `null` 时省略参数；派单回执和 `codex_runtime` 明确显示未启用额度档位限流及实际配置上限，不再展示档位收紧后的上限。`accountPool` 仍用于租号预检，账号 5 小时额度 ≤10% 或周额度 ≤5% 的停用规则不变。
 
 `0.9.237` 明确长任务预算可在 codex_run / codex_continue 传 timeout_seconds，仅提高单次 runner 执行上限，最多 3 小时；省略参数及空闲、命令卡死保护不变，后台观察按原方式持续等待终态。cleanup_wait 从第一次清理确认前开始计时，确认耗时纳入原上限。核验完成回执也为 failed 或已记 needs_changes 的原任务附上 reviewSkeleton。
@@ -369,6 +371,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.239` Fixes predecessors remaining locked after their successors are archived (PR #172). Recovery uses the existing reversion path to remove the predecessor's direct link, restore task ownership and notice routing, and record the reason, only when the entire successor chain is archived in this host and no loaded successor is running or has an unknown status. Conditions are rechecked immediately before reversion. Cold sessions are not loaded, and `session/not-found` is not evidence for recovery. Refusals identify the successor and the manual reversion entry point; predecessor activity never blocks successors.
 
 `0.9.238` Adds `gemini.quotaTierCap` (default `true`), preserving existing quota-tier Gemini concurrency tightening. When `false`, `--max-engine-running` uses the configured `maxGeminiRunningJobs` directly and is omitted for `null`; dispatch receipts and `codex_runtime` explicitly show quota-tier limiting as disabled and the actual configured cap instead of a tier-tightened cap. `accountPool` still performs account-lease preflight checks, and the 5-hour quota ≤10% / weekly quota ≤5% account-benching rules remain unchanged.
 

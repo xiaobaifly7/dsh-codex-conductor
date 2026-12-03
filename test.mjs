@@ -1349,6 +1349,72 @@ const nudges = [];
 const agentAt = (cwd, log = []) => ({ id: 'S1', session: { header: { cwd }, log }, steer: (m) => nudges.push(m) });
 const RUN = { task: '在 a.py 里修好 bug', acceptance: ['pytest 通过'], write: false, wait_seconds: 0 };
 
+test('handover retirement releases only unavailable successors at the tool and message gates', async (t) => {
+  const { createAliases } = await import('./handover.mjs');
+  for (const state of ['archived', 'archived-error-end', 'archived-blocked-end', 'missing', 'idle', 'running', 'archived-running', 'unknown']) {
+    await t.test(state, async (t) => {
+      const directory = mkdtempSync(path.join(tmpdir(), 'conductor-retirement-'));
+      t.after(() => rmSync(directory, { recursive: true, force: true }));
+      const aliases = createAliases(directory);
+      const original = { ...agentAt('/repo'), id: `retirement-${state}-A`, status: 'running' };
+      const successor = { ...agentAt('/repo'), id: `retirement-${state}-B`, status: state.includes('running') ? 'running' : 'idle' };
+      if (state.endsWith('-end')) successor.session.log.push({ type: 'turn/end', data: { reason: { kind: state.split('-')[1] } } });
+      aliases.link(original.id, successor.id);
+      const agents = new Map([[original.id, original], ...(['missing', 'unknown'].includes(state) ? [] : [[successor.id, successor]])]);
+      const h = harness({ agents, config: { workspaces: ['/repo'], stateDir: directory }, services: {
+        workspaceRegistry: { archivedSessionIds: state.startsWith('archived') ? [successor.id] : [] },
+        sessionController: { resolveAgent: async () => ({ error: { code: state === 'missing' ? 'session/not-found' : 'host/unavailable' } }) },
+      } });
+      const allowed = ['archived', 'archived-error-end', 'archived-blocked-end'].includes(state);
+      let dispatched = 0;
+      for (const name of ['codex_run', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write']) {
+        const result = await h.handlers['tools/execute']({ name, arguments: {}, agent: original }, async () => {
+          dispatched++;
+          return { value: 'dispatched' };
+        });
+        assert.equal(result.value === 'dispatched', allowed, `${state}: ${name} dispatch permission`);
+      }
+      assert.equal(dispatched, allowed ? 6 : 0);
+      const human = { id: `human-${state}`, source: { kind: 'user' }, content: [{ type: 'text', text: '继续工作' }] };
+      const entered = await h.handlers['agent/pre-step']({ agent: original, messages: [human] }, async () => ({ kind: 'enter', messages: [human] }));
+      assert.equal(entered.messages.length, allowed ? 1 : 2, 'released sessions must not be told their tools are retired');
+      assert.equal(aliases.successor(original.id), allowed ? undefined : successor.id, 'recovery reverts ownership before dispatch');
+    });
+  }
+});
+
+test('handover retirement never blocks successors because of predecessor activity', async (t) => {
+  const { createAliases, forwardRetiredNotices } = await import('./handover.mjs');
+  for (const scenario of ['notice-forwarding', 'handover-first-turn', 'predecessor-error', 'predecessor-unknown']) {
+    await t.test(scenario, async (t) => {
+      const directory = mkdtempSync(path.join(tmpdir(), 'conductor-retirement-'));
+      t.after(() => rmSync(directory, { recursive: true, force: true }));
+      const aliases = createAliases(directory);
+      const status = scenario === 'predecessor-error' ? 'error' : scenario === 'predecessor-unknown' ? undefined : 'running';
+      const original = { ...agentAt('/repo'), id: `retirement-${scenario}-A`, status };
+      const forwarded = [];
+      const successor = { ...agentAt('/repo'), id: `retirement-${scenario}-B`, status: 'running', inject: m => forwarded.push(m) };
+      aliases.link(original.id, successor.id);
+      const h = harness({ config: { stateDir: directory }, agents: new Map([[original.id, original], [successor.id, successor]]),
+        services: { workspaceRegistry: { archivedSessionIds: [] } } });
+      if (scenario === 'notice-forwarding') {
+        const result = await forwardRetiredNotices({ agent: original, aliases,
+          messages: [{ source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job bg-1 completed' }] }],
+          jobs: { list: () => [{ id: 'bg-1', kind: 'codex', label: 'Codex background task' }] }, resolve: async () => successor });
+        assert.equal(result.delivered, true);
+        assert.equal(forwarded.length, 1);
+      }
+      const result = await h.handlers['tools/execute']({ name: 'codex_run', arguments: {}, agent: successor },
+        async () => ({ value: 'dispatched' }));
+      assert.equal(result.value, 'dispatched', `${scenario}: the successor must remain able to dispatch`);
+      const human = { id: `human-${scenario}`, source: { kind: 'user' } };
+      const entered = await h.handlers['agent/pre-step']({ agent: successor, messages: [human] },
+        async () => ({ kind: 'enter', messages: [human] }));
+      assert.deepEqual(entered.messages, [human]);
+    });
+  }
+});
+
 const standingFailure = { step: 'ac08ef12', failures: 2, seconds: 1584, last_exit: 1, last_at: 1795050000 };
 const repeatGuardStatus = {
   blocks: Array.from({ length: 2 }, () => ({ step: 'ac08ef12', prior_failures: 2, prior_seconds: 1584 })),
@@ -2292,6 +2358,30 @@ test('codex_continue persists user decisions through two new threads and a plugi
   assert.deepEqual(argv.filter((_, i) => argv[i - 1] === '--scope'), source.scope_paths);
   assert.deepEqual(argv.filter((_, i) => argv[i - 1] === '--writable-root'), source.task_options.writable_roots);
   assert.deepEqual(envelope.context.continuation, { parent_job_id: 'CHILD', answers: [], resolution: '健康检查返回 HTTP 200' });
+});
+
+test('handover recovery review: unarchiving the successor does not restore access to predecessor tasks', async (t) => {
+  const { createAliases } = await import('./handover.mjs');
+  const directory = mkdtempSync(path.join(tmpdir(), 'conductor-recovery-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const aliases = createAliases(directory);
+  const original = { ...agentAt('/work/current'), id: 'A', status: 'running' };
+  const successor = { ...agentAt('/work/current'), id: 'B', status: 'idle' };
+  aliases.link('A', 'B');
+  const registry = { archivedSessionIds: ['B'] };
+  const source = workflowSource('implementation');
+  source.context.owner = 'A';
+  const h = harness({ config: { stateDir: directory, reviewResult: { ...source, verification_status: 'needs_changes' } },
+    agents: new Map([['A', original], ['B', successor]]), services: { workspaceRegistry: registry } });
+  h.finals.PARENT = source;
+  const result = await h.handlers['tools/execute']({ name: 'codex_run', arguments: {}, agent: original },
+    async () => ({ value: 'dispatched' }));
+  assert.equal(result.value, 'dispatched');
+  registry.archivedSessionIds = [];
+  const review = { job_id: 'PARENT', status: 'needs_changes', criteria: [{ index: 1, status: 'not_met', evidence: '原任务尚未修复' }],
+    notes: '核对原任务', accepted_deviations: [] };
+  await assert.rejects(h.tools.codex_review.execute(review, { agent: successor }), /归属未知或不属于当前会话/);
+  assert.ok(h.calls.every(argv => argv[0] !== 'review'), 'the former successor cannot overwrite a review');
 });
 
 test('codex_review rejects other or unknown owners before recording any review', async () => {
@@ -6998,14 +7088,14 @@ test('a handed-over session gets one notice before the first step of each user m
     async () => ({ kind: 'enter', messages: [...messages] }));
   const first = await step(as('S1'), [user]);
   assert.equal(first.messages.length, 2);
-  assert.match(first.messages[1].content[0].text, /已于 .+ 交接给会话 S2[\s\S]*到会话 S2 继续/);
+  assert.match(first.messages[1].content[0].text, /已于 .+ 交接给会话 S2[\s\S]*到会话 S2 继续[\s\S]*插件面板的交接记录中撤回本次交接/);
   assert.equal((await step(as('S1'), [user])).messages.length, 1, 'once per user message');
   assert.equal((await step(as('S1'), [{ ...user, id: 'n1', source: { kind: 'tool-jobs' } }])).messages.length, 1);
   assert.equal((await step(as('S3'), [{ ...user, id: 'u3' }])).messages.length, 1, 'sessions without a successor are untouched');
   const rejected = await h.handlers['agent/pre-step']({ agent: as('S1'), messages: [{ ...user, id: 'u4' }] }, async () => ({ kind: 'reject' }));
   assert.deepEqual(rejected, { kind: 'reject' });
   const refused = await h.handlers['tools/execute']({ name: 'codex_run', arguments: {}, agent: as('S1') }, async () => ({ value: 'ran' }));
-  assert.match(refused.error.message, /已交接给 S2[\s\S]*请告诉用户到会话 S2 继续/);
+  assert.match(refused.error.message, /已交接给 S2[\s\S]*请到会话 S2 继续[\s\S]*插件面板的交接记录中撤回本次交接/);
 });
 
 test('a new-work codex_run with too many acceptance items gets one soft line and is counted', async () => {

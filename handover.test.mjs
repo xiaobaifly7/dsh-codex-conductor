@@ -197,6 +197,132 @@ const userEvent = (text, time, kind = 'user') => ({
 });
 const entriesAt = (file) => JSON.parse(readFileSync(file, 'utf8'));
 
+test('handover retirement reverts only positively archived inactive successors', async (t) => {
+  const { handoverBlocker } = await import('./handover.mjs');
+  for (const scenario of ['archived', 'archived-cold', 'missing', 'idle', 'running', 'archived-running', 'unknown-status',
+    'archived-unknown-status', 'resolve-error', 'resolve-throws', 'empty-result', 'no-controller', 'archive-error']) {
+    await t.test(scenario, async (t) => {
+      const aliases = createAliases(dir(t));
+      aliases.link('A', 'B');
+      const status = scenario.includes('unknown-status') ? undefined : scenario.includes('running') ? 'running' : 'idle';
+      const agent = { id: 'B', status };
+      const loaded = !['archived-cold', 'missing', 'resolve-error', 'resolve-throws', 'empty-result', 'no-controller'].includes(scenario);
+      const ctx = { get: name => ({
+        agents: new Map(loaded ? [['B', agent]] : []),
+        workspaceRegistry: { get archivedSessionIds() {
+          if (scenario === 'archive-error') throw new Error('registry unavailable');
+          return scenario.startsWith('archived') ? ['B'] : [];
+        } },
+        sessionController: scenario === 'no-controller' ? undefined : { resolveAgent: async () => {
+          if (scenario === 'resolve-throws') throw new Error('host unavailable');
+          if (scenario === 'empty-result') return {};
+          return { error: { code: scenario === 'missing' ? 'session/not-found' : 'host/unavailable' } };
+        } },
+      })[name] };
+      const before = readFileSync(aliases.file, 'utf8');
+      const allowed = ['archived', 'archived-cold'].includes(scenario);
+      assert.equal(await handoverBlocker(ctx, aliases, 'A'), allowed ? undefined : 'B', scenario);
+      if (!allowed) assert.equal(readFileSync(aliases.file, 'utf8'), before, 'blocked checks must preserve the handover');
+      assert.deepEqual(aliases.owners('B'), allowed ? ['B'] : ['B', 'A']);
+    });
+  }
+});
+
+test('handover retirement checks only the successor chain', async (t) => {
+  const { handoverBlocker } = await import('./handover.mjs');
+  const aliases = createAliases(dir(t));
+  aliases.link('A', 'B');
+  aliases.link('B', 'C');
+  const agents = new Map(['A', 'B', 'C'].map(id => [id, { id, status: 'idle' }]));
+  const registry = { archivedSessionIds: ['B'] };
+  const ctx = { get: name => ({ agents, workspaceRegistry: registry,
+    sessionController: { resolveAgent: async () => ({ error: { code: 'session/not-found' } }) },
+  })[name] };
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'C', 'archived intermediate must not hide live tail');
+  agents.get('B').status = 'running';
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'B', 'active archived intermediate still blocks');
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), undefined, 'active predecessor does not block the tail');
+  agents.get('B').status = 'idle';
+  agents.delete('B');
+  registry.archivedSessionIds = ['B'];
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'C', 'archived cold intermediate must not hide live tail');
+  registry.archivedSessionIds = ['B', 'C'];
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), undefined, 'all successors are positively archived');
+  assert.equal(aliases.successor('A'), undefined);
+  assert.equal(aliases.successor('B'), 'C', 'only the original first link is reverted');
+  assert.deepEqual(aliases.owners('C'), ['C', 'B']);
+  agents.get('A').status = 'running';
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), undefined, 'the tail does not depend on the original activity');
+  agents.get('A').status = undefined;
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), undefined, 'unknown predecessor does not block the tail');
+  agents.get('A').status = 'idle';
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), undefined);
+});
+
+test('handover retirement rechecks the whole chain immediately before reverting', async (t) => {
+  const { handoverBlocker } = await import('./handover.mjs');
+  const aliases = createAliases(dir(t));
+  aliases.link('A', 'B');
+  aliases.link('B', 'C');
+  const agents = new Map();
+  let checks = 0;
+  const ctx = { get: name => ({ agents, workspaceRegistry: {
+    get archivedSessionIds() { return ++checks <= 2 ? ['B', 'C'] : ['C']; },
+  } })[name] };
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'B', 'unarchiving B before the final check blocks recovery');
+  assert.equal(aliases.successor('A'), 'B');
+});
+
+test('handover recovery review: not-found in this host does not release a successor', async (t) => {
+  const { handoverBlocker } = await import('./handover.mjs');
+  const aliases = createAliases(dir(t));
+  aliases.link('A', 'B');
+  const ctx = { get: name => ({ agents: new Map(), workspaceRegistry: { archivedSessionIds: [] },
+    sessionController: { resolveAgent: async () => ({ error: { code: 'session/not-found' } }) },
+  })[name] };
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'B');
+  assert.equal(aliases.successor('A'), 'B');
+});
+
+test('handover recovery review: recovery never resolves or loads cold successors', async (t) => {
+  const { handoverBlocker, readHandoverHistory } = await import('./handover.mjs');
+  const root = dir(t), aliases = createAliases(root);
+  aliases.link('A', 'B');
+  aliases.link('X', 'Y');
+  const unrelated = aliases.links().Y;
+  let resolved = 0;
+  const ctx = { get: name => ({ agents: new Map(), workspaceRegistry: { archivedSessionIds: ['B'] },
+    sessionController: { resolveAgent: async () => { resolved++; return { agent: { id: 'B', status: 'idle' } }; } },
+  })[name] };
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), undefined);
+  assert.equal(resolved, 0, 'recovery must not acquire a cold session or its write lock');
+  assert.equal(aliases.successor('A'), undefined);
+  assert.deepEqual(aliases.links().Y, unrelated);
+  const history = readHandoverHistory(root);
+  assert.equal(history.length, 1);
+  assert.deepEqual([history[0].action, history[0].status, history[0].from, history[0].to, history[0].reason],
+    ['revert', 'reverted', 'A', 'B', '后继已归档，前任恢复工作']);
+  await handoverBlocker(ctx, aliases, 'A');
+  assert.equal(readHandoverHistory(root).length, 1, 'already reverted links do not produce duplicate history');
+});
+
+test('handover recovery review: new task notices remain with the recovered predecessor', async (t) => {
+  const { handoverBlocker, forwardRetiredNotices } = await import('./handover.mjs');
+  const aliases = createAliases(dir(t));
+  aliases.link('A', 'B');
+  const original = { id: 'A', status: 'running' };
+  const received = [];
+  const successor = { id: 'B', status: 'idle', followup: m => received.push(m) };
+  const ctx = { get: name => ({ agents: new Map([['A', original], ['B', successor]]),
+    workspaceRegistry: { archivedSessionIds: ['B'] } })[name] };
+  assert.equal(await handoverBlocker(ctx, aliases, 'A'), undefined);
+  const result = await forwardRetiredNotices({ agent: original, aliases,
+    messages: [{ source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job new-job completed' }] }],
+    jobs: { list: () => [{ id: 'new-job', kind: 'codex', label: 'Codex recovered task' }] }, resolve: async () => successor });
+  assert.equal(result, undefined, 'no forwarding or reject: the predecessor handles its own completion notice');
+  assert.equal(received.length, 0);
+});
+
 test('a goal the user paused is not revived in the successor; the goal the automatic hand-over paused itself is rebuilt', async (t) => {
   // 用户暂停的目标：继任会话不建目标，交接单和首条消息都说明不要自行创建或推进。
   const h = host(t);
