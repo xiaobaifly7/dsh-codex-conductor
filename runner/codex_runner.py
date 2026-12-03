@@ -3641,7 +3641,7 @@ def execute(args, prompt, run_dir):
                     last_error_kind = kind
                     base["write_denied_followup"] = True
                     continue
-            if time.monotonic() >= task_deadline:
+            if time.monotonic() >= task_deadline and kind != "timeout":
                 kind, retryable = "timeout", False
                 state["error"] = "Task time budget exhausted"
             last_error_kind = kind
