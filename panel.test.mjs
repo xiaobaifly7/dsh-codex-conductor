@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { createPanelApi, panelSettings, registerPanel, PANEL_PATH } from './panel.mjs';
-import './client-panel.test.mjs';
 
 const routes = [
   ['GET', '/status'], ['GET', '/attention'], ['GET', '/settings'], ['POST', '/settings', { model: 'new-model' }],
