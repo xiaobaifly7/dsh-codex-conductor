@@ -151,24 +151,24 @@ export function poolAccount(file, model, home) {
   return account;
 }
 
-// 按 pool.json 中可用账号的 5 小时余量与周余量合计计算本单 Gemini 并发上限，取档位上限与配置值 maxGeminiRunningJobs 的较小值。
+// 按 pool.json 中可用账号余量计算档位；quotaTierCap=false 时只报告档位，并发上限直接用配置值。
 // 读取 pool.json 失败时退回配置值并通过 warn 输出警告；绝不读取或输出 token / 凭据字段。
-export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.now() } = {}) {
+export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.now(), quotaTierCap = true } = {}) {
   const configured = configuredCap ?? null;
   if (!file) {
-    return { tier: 'configured', label: '配置值', cap: configured, configured, tierCap: null, usableCount: null };
+    return { tier: 'configured', label: '配置值', cap: configured, configured, tierCap: null, usableCount: null, quotaTierCap };
   }
   let accounts;
   try {
     ({ accounts } = readPoolAccounts(file));
   } catch (error) {
     warn?.(`[codex-conductor] 读取 DSH agy 账号池失败，Gemini 并发上限退回配置值 ${configured ?? '未设'}：${error.message}`);
-    return { tier: 'fallback', label: '回退配置', cap: configured, configured, tierCap: null, usableCount: null };
+    return { tier: 'fallback', label: '回退配置', cap: configured, configured, tierCap: null, usableCount: null, quotaTierCap };
   }
   const family = quotaFamily(model);
   const { usable } = poolEligibility(accounts, family, now);
   if (!usable.length) {
-    return { tier: 'exhausted', label: '无可用账号', cap: 0, configured, tierCap: 0, usableCount: 0 };
+    return { tier: 'exhausted', label: '无可用账号', cap: quotaTierCap === false ? configured : 0, configured, tierCap: 0, usableCount: 0, quotaTierCap };
   }
   const fiveHValues = [];
   const weeklyValues = [];
@@ -196,12 +196,15 @@ export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.no
     label = '偏紧';
     tierCap = QUOTA_CAP_TIGHT;
   }
-  const cap = configured == null ? tierCap : (tierCap == null ? configured : Math.min(configured, tierCap));
-  return { tier, label, cap, configured, tierCap, usableCount: usable.length };
+  const cap = quotaTierCap === false ? configured : configured == null ? tierCap : (tierCap == null ? configured : Math.min(configured, tierCap));
+  return { tier, label, cap, configured, tierCap, usableCount: usable.length, quotaTierCap };
 }
 
 export function formatQuotaCapLine(capInfo) {
   if (!capInfo) return '';
+  if (capInfo.quotaTierCap === false) {
+    return `Gemini 并发上限档位：${capInfo.label}（未启用限流，使用配置并发上限 ${capInfo.cap ?? '不设单独上限'}）`;
+  }
   const detail = capInfo.tier === 'fallback'
     ? `读取账号池失败，实际上限 ${capInfo.cap ?? '未设'}，配置 ${capInfo.configured ?? '未设'}`
     : `实际上限 ${capInfo.cap ?? '未设'}，配置 ${capInfo.configured ?? '未设'}`;
@@ -240,7 +243,7 @@ export function geminiArgv(args, cfg, { warn, onQuotaCap } = {}) {
   if (pool) {
     const account = poolAccount(pool, model ?? configured, args.conversation_id ? args.agy_home || homedir() : undefined);
     if (args.conversation_id) pinned = account.dir;
-    capInfo = geminiQuotaCap(pool, model ?? configured, cfg.maxGeminiRunningJobs, { warn });
+    capInfo = geminiQuotaCap(pool, model ?? configured, cfg.maxGeminiRunningJobs, { warn, quotaTierCap: cfg.gemini.quotaTierCap });
     onQuotaCap?.(capInfo);
   }
   const effectiveCap = capInfo ? capInfo.cap : cfg.maxGeminiRunningJobs;

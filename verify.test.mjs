@@ -1762,6 +1762,86 @@ test('quota-aware Gemini concurrency cap adjusts by pool tier, respects smaller 
   assert.ok(rtBad.warnings.some(line => /账号池|pool/i.test(line)));
 });
 
+test('gemini.quotaTierCap false passes the configured cap even at tight and critical quota', async (t) => {
+  const { geminiArgv } = await import('./engines.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quota-switch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const accountPool = path.join(dir, 'pool.json');
+  const resetTime = new Date(Date.now() + 3600e3).toISOString();
+  for (const [remainingFraction, tier, limitedCap] of [[0.35, 'tight', 8], [0.15, 'critical', 3]]) {
+    writeFileSync(accountPool, JSON.stringify({ accounts: [{ enabled: true, systemHome: true,
+      quotas: { google: { remainingFraction, resetTime, weeklyFraction: 0.9, weeklyResetTime: resetTime } } }] }));
+    for (const quotaTierCap of [false, undefined, true]) {
+      for (const [configured, disabledArg, enabledArg] of [[18, '18', String(limitedCap)], [2, '2', '2'], [null, undefined, String(limitedCap)]]) {
+        await t.test(`${tier}, quotaTierCap=${quotaTierCap}, configured=${configured}`, () => {
+          let capInfo;
+          const argv = geminiArgv({}, { maxGeminiRunningJobs: configured,
+            gemini: { ...gemini, accountPool, quotaTierCap } }, { onQuotaCap: value => { capInfo = value; } });
+          const expected = quotaTierCap === false ? disabledArg : enabledArg;
+          assert.equal(option(argv, '--max-engine-running'), expected);
+          assert.equal(option(argv, '--agy-pool'), accountPool, 'account leasing remains enabled');
+          assert.equal(capInfo.tier, tier);
+          assert.equal(capInfo.cap, expected === undefined ? null : Number(expected));
+        });
+      }
+    }
+  }
+});
+
+test('gemini.quotaTierCap false survives config parsing and labels dispatch and runtime as not tier-limited', async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quota-config-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const accountPool = path.join(dir, 'pool.json');
+  const resetTime = new Date(Date.now() + 3600e3).toISOString();
+  writeFileSync(accountPool, JSON.stringify({ accounts: [{ enabled: true, systemHome: true,
+    quotas: { google: { remainingFraction: 0.15, resetTime, weeklyFraction: 0.9, weeklyResetTime: resetTime } } }] }));
+  for (const maxGeminiRunningJobs of [18, null]) {
+    const h = harness({ config: { gemini: { ...gemini, accountPool, quotaTierCap: false },
+      defaultEngine: 'gemini', maxGeminiRunningJobs, defaultHostAccess: true } });
+    const receipt = await h.tools.codex_run.execute({ task: 'Inspect the project layout.', acceptance, write: false }, exec);
+    assert.equal(option(h.start().argv, '--max-engine-running'), maxGeminiRunningJobs === null ? undefined : '18');
+    assert.match(receipt.next, /未启用限流/);
+    assert.ok(receipt.next.includes(maxGeminiRunningJobs === null ? '不设单独上限' : '配置并发上限 18'));
+    assert.doesNotMatch(receipt.next, /实际上限 3/);
+    const runtime = await h.execute({ name: 'codex_runtime', arguments: {}, agent: exec.agent }, async () => ({ value: {}, content: [] }));
+    assert.equal(runtime.value.gemini_quota_cap.cap, maxGeminiRunningJobs);
+    assert.equal(runtime.value.gemini_quota_cap.tier, 'critical');
+    assert.match(runtime.content.map(c => c.text).join('\n'), /未启用限流/);
+    assert.doesNotMatch(runtime.content.map(c => c.text).join('\n'), /实际上限 3/);
+    assert.deepEqual(h.warnings, []);
+  }
+});
+
+test('gemini.quotaTierCap rejects non-booleans with a warning and retains default quota limiting', async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quota-invalid-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const accountPool = path.join(dir, 'pool.json');
+  const resetTime = new Date(Date.now() + 3600e3).toISOString();
+  writeFileSync(accountPool, JSON.stringify({ accounts: [{ enabled: true, systemHome: true,
+    quotas: { google: { remainingFraction: 0.15, resetTime, weeklyFraction: 0.9, weeklyResetTime: resetTime } } }] }));
+  for (const quotaTierCap of ['false', 0, null, {}]) {
+    const h = harness({ config: { gemini: { ...gemini, accountPool, quotaTierCap },
+      defaultEngine: 'gemini', maxGeminiRunningJobs: 18, defaultHostAccess: true } });
+    await h.tools.codex_run.execute({ task: 'Inspect the project layout.', acceptance, write: false }, exec);
+    assert.equal(option(h.start().argv, '--max-engine-running'), '3');
+    assert.equal(h.warnings.length, 1);
+    assert.match(h.warnings[0], /gemini\.quotaTierCap.*true.*false/);
+  }
+});
+
+test('gemini.quotaTierCap false preserves account quota prechecks', async (t) => {
+  const { geminiArgv } = await import('./engines.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-quota-precheck-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const accountPool = path.join(dir, 'pool.json');
+  const resetTime = new Date(Date.now() + 3600e3).toISOString();
+  for (const [remainingFraction, weeklyFraction] of [[0.10, 0.9], [0.9, 0.05]]) {
+    writeFileSync(accountPool, JSON.stringify({ accounts: [{ enabled: true, systemHome: true,
+      quotas: { google: { remainingFraction, resetTime, weeklyFraction, weeklyResetTime: resetTime } } }] }));
+    assert.throws(() => geminiArgv({}, { maxGeminiRunningJobs: 18, gemini: { ...gemini, accountPool, quotaTierCap: false } }), /没有可用账号/);
+  }
+});
+
 test('when all usable accounts are benched only by 5h quota, rejection states the earliest resetTime and advises waiting until reset', async (t) => {
   const { poolAccount } = await import('./engines.mjs');
   const dir = mkdtempSync(path.join(tmpdir(), 'conductor-5h-reset-'));
