@@ -1410,19 +1410,26 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     import agy_runner
     lease = agy_runner.AccountLease(local_path(pool), f"dsh-codex-conductor/{Path(run_dir).name}", args.model,
                                     Path(run_dir) / "stderr.log")
+    lease_started = time.monotonic()
     try:
         home, proxy = lease.acquire(thread_id, getattr(args, "agy_home", None), args.agy_proxy,
-                                    getattr(args, "agy_primary_home", None))
+                                    getattr(args, "agy_primary_home", None), timeout=args.timeout)
     except agy_runner.LeaseError as error:
         return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
-                "gemini_quota_kind": error.kind, "lease_error": True, "lease_unreached": error.unreached}
+                "gemini_quota_kind": error.kind, "lease_error": True, **provider_failure_fields(vars(error))}
     # The account that ran is the one a continuation must return to, the primary's home included.
     args.agy_home = home
     account = lease.account.get("id") if isinstance(lease.account, dict) else None
     ran_key = f"{account or home}|{args.model}"
     state = None
     try:
-        state = run_process(argparse.Namespace(**{**vars(args), "agy_proxy": proxy, "agy_env": lease.env}), prompt,
+        remaining = args.timeout - (time.monotonic() - lease_started)
+        if remaining <= 0:
+            state = {**attempt_state(thread_id), "engine": "gemini", "end_reason": "timeout",
+                     "provider_not_started": True, "error": "Task budget exhausted while acquiring the agy lease"}
+            return state
+        state = run_process(argparse.Namespace(**{**vars(args), "agy_proxy": proxy, "agy_env": lease.env,
+                                                 "timeout": remaining}), prompt,
                             run_dir, thread_id, repeat_guard)
         state["agy_leased"] = lease.account is not None
         state["model_ran_here"] = model_ran_recently(ran_key)
@@ -1639,7 +1646,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     state["error"] = (ev.get("error") or {}).get("message") or json.dumps(ev, ensure_ascii=False)
                     if gemini:
                         state["gemini_quota_kind"] = (ev.get("error") or {}).get("quota_kind")
-                        completed_at = time.monotonic()
+                        state.update(provider_failure_fields(ev.get("error") or {}))
+                    completed_at = time.monotonic()
                 elif kind == "error" and not (gemini and state["failed"]):
                     # Retry notices also arrive as top-level errors, so this alone does not end the turn.
                     state["error"] = ev.get("message") or state["error"]
@@ -1785,7 +1793,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     if timeout_reason == "command_hung":
                         state["error"] = f"A command stayed open {getattr(args, 'command_idle_timeout', COMMAND_IDLE_TIMEOUT):g}s with no output; the run was stopped as hung"
                     if IS_WIN:
-                        limit = {"timeout": args.timeout, "idle_timeout": args.idle_timeout,
+                        limit = {"timeout": getattr(args, "_task_timeout", args.timeout), "idle_timeout": args.idle_timeout,
                                  "reconnect_timeout": args.reconnect_timeout,
                                  "command_hung": getattr(args, "command_idle_timeout", COMMAND_IDLE_TIMEOUT)}[timeout_reason]
                         activity = {"timeout": "total execution", "idle_timeout": "without activity",
@@ -1857,6 +1865,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                                 mark(run_dir)
                             if agy_never_started(run_dir, state):
                                 state["agy_never_started"] = True
+                                state["provider_not_started"] = True
                                 confirmed = True
                             else:
                                 confirmed = confirm_agy_stopped(run_dir)
@@ -3291,6 +3300,8 @@ def execute(args, prompt, run_dir):
     if scope_args:
         base.update(scope=getattr(args, "scope", None), scope_paths=scope_args)
     started = time.time()
+    args._task_timeout = args.timeout
+    task_deadline = time.monotonic() + args.timeout
     context = getattr(args, "context", None) or {}
     if gemini:
         args.context = context or None
@@ -3548,6 +3559,11 @@ def execute(args, prompt, run_dir):
         last_error_kind = None
         report_only = False
         while True:
+            args.timeout = task_deadline - time.monotonic()
+            if args.timeout <= 0:
+                return finish({**base, "status": "failed", "error_kind": "timeout", "retryable": False,
+                               "error": "Task time budget exhausted", "attempts": attempt,
+                               "duration_s": round(time.time() - started, 1), **changes(), **diff()})
             attempt += 1
             if not gemini:
                 runner_event(run_dir, attempt, "router_check", last_error_kind)
@@ -3632,30 +3648,34 @@ def execute(args, prompt, run_dir):
                 thread_id = None
                 args.agy_home = None
                 continue
-            # Codex read-only runs are ephemeral. Gemini resumes any conversation it started. A lease request
-            # dsh-agy-link never answered ran nothing at all, so a writer retries it too: two host verifications failed on
-            # a dropped lease connect after ~130s with retries left (11-30 899e42, 30e5b8). A slot_timeout already
-            # waited the full 600s in the queue and is not retried.
+            # A refused lease is safe to retry only when the provider provably never started; a read timeout
+            # may leave an accepted request behind, even for read-only or resumed jobs.
             can_retry = (not report_only and retryable and attempt - switches <= args.retries and
-                         (args.sandbox == "read-only" or thread_id or kind == "router_down" or
-                          ((state.get("lease_unreached") or state.get("agy_never_started"))
-                           and not commands_seen and not event_changes)))
+                         ((state.get("provider_not_started") and not commands_seen and not event_changes) or
+                          (not state.get("lease_error") and
+                           (args.sandbox == "read-only" or thread_id or kind == "router_down"))))
+            details = provider_failure_fields(state)
+            delay = max(min(60, args.backoff * 3 ** (attempt - 1)) * random.uniform(0.8, 1.2),
+                        (details.get("retry_after_ms") or 0) / 1000)
+            if can_retry and delay >= task_deadline - time.monotonic():
+                can_retry = False
+                details["retry_budget_exhausted"] = True
             if not can_retry:
                 infra = infra_failure(kind, state)
                 if baseline is not None and infra:
                     base["fallback_safe"] = True
-                runner_event(run_dir, attempt, "finalizing", kind)
+                runner_event(run_dir, attempt, "finalizing", kind, **details)
                 # A refusal carries what was said and the split that replaces re-dispatching the same wording.
                 refusal = state.get("refusal")
                 changed = changes()
                 return finish({**base, "status": "failed", "error_kind": kind, "error": state.get("error"), "retryable": retryable,
                         "attempts": attempt, id_field: resumable(thread_id), "duration_s": round(time.time() - started, 1),
+                        **details,
                         **({"refusal": {**refusal, "suggested_split": REFUSAL_SPLIT}} if refusal else {}),
                         # The plugin does not count such a round as rework nor ask for its verification.
                         **({"infra_failure": True} if infra and not commands_seen and not changed.get("files_changed_total") else {}),
                         **changed, **diff(), "repeat_guard": repeat_guard.summary()})
-            delay = min(60, args.backoff * 3 ** (attempt - 1)) * random.uniform(0.8, 1.2)
-            runner_event(run_dir, attempt, "retry_wait", kind, time.time() + delay)
+            runner_event(run_dir, attempt, "retry_wait", kind, time.time() + delay, **details)
             time.sleep(delay)
             if thread_id and (gemini or args.sandbox != "read-only") and kind != "router_down" and state["prompt_delivered"]:
                 prompt = ("The previous attempt was interrupted. Inspect the current state of the workspace, "
@@ -4309,9 +4329,17 @@ def review_job(args, review):
     return job_status(args.job_id)
 
 
-def runner_event(run_dir, attempt, phase, reason=None, retry_at=None, error=None):
+PROVIDER_FAILURE_FIELDS = ("provider_not_started", "lease_code", "lease_reason", "retry_after_ms", "recovery_at",
+                           "retry_budget_exhausted")
+
+
+def provider_failure_fields(state):
+    return {key: state[key] for key in PROVIDER_FAILURE_FIELDS if state.get(key) is not None}
+
+
+def runner_event(run_dir, attempt, phase, reason=None, retry_at=None, error=None, **details):
     event = {"type": "runner.phase", "attempt": attempt, "phase": phase, "reason": reason,
-             "time": time.time(), "retry_at": retry_at}
+             "time": time.time(), "retry_at": retry_at, **details}
     if error is not None:
         event["error"] = error
     with open(run_dir / "events.jsonl", "ab") as f:
@@ -4327,7 +4355,8 @@ def runner_activity(events):
         event = json.loads(events.with_name("phase.json").read_text("utf-8"))
         if isinstance(event, dict) and event.get("type") == "runner.phase":
             return {"phase": event.get("phase"), "attempt": event.get("attempt"),
-                    "last_error_kind": event.get("reason"), "retry_at": event.get("retry_at")}
+                    "last_error_kind": event.get("reason"), "retry_at": event.get("retry_at"),
+                    **provider_failure_fields(event)}
     except (OSError, ValueError):
         pass
     try:
@@ -4348,7 +4377,8 @@ def runner_activity(events):
                     except ValueError:
                         continue
                     activity.update(phase=event.get("phase"), attempt=event.get("attempt"),
-                                    last_error_kind=event.get("reason"), retry_at=event.get("retry_at"))
+                                    last_error_kind=event.get("reason"), retry_at=event.get("retry_at"),
+                                    **provider_failure_fields(event))
                     return activity
     except OSError:
         pass

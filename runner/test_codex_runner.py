@@ -2050,7 +2050,7 @@ class RunnerTests(unittest.TestCase):
                         roots = codex_runner.write_lock_roots(str(next_cwd), "workspace-write", next_extra)
                         self.assertEqual(codex_runner.earlier_writer_waiting(waiter, roots), blocked)
                         if blocked:
-                            args = SimpleNamespace(cwd=str(next_cwd), sandbox="workspace-write",
+                            args = SimpleNamespace(cwd=str(next_cwd), sandbox="workspace-write", timeout=7200,
                                                    writable_roots=next_extra, lock_timeout=0.001)
                             with mock.patch.object(codex_runner, "snapshot_before",
                                                    side_effect=AssertionError("overlapping writer started")):
@@ -2306,7 +2306,7 @@ class RunnerTests(unittest.TestCase):
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner
 
-        args = SimpleNamespace(cwd=str(self.cwd), sandbox="workspace-write", lock_timeout=0.1)
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="workspace-write", lock_timeout=0.1, timeout=7200)
         elapsed = [0]
         def advance(delay):
             elapsed[0] += delay
@@ -2388,7 +2388,7 @@ class RunnerTests(unittest.TestCase):
 
         held = mock.Mock()
         error = OSError(errno.EIO, "injected lock error")
-        args = SimpleNamespace(cwd=str(self.cwd), sandbox="workspace-write", writable_roots=["../shared"])
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="workspace-write", writable_roots=["../shared"], timeout=7200)
         with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
                 mock.patch.object(codex_runner, "acquire_write_lock", side_effect=[held, None, error]), \
                 mock.patch.object(codex_runner.time, "sleep", side_effect=lambda delay: held.close.assert_called_once()), \
@@ -2422,7 +2422,7 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(waiting=waiting):
                 error = OSError(errno.EIO, "injected lock I/O error")
                 outcomes = [None, error] if waiting else [error]
-                args = SimpleNamespace(cwd=str(self.cwd), sandbox="danger-full-access")
+                args = SimpleNamespace(cwd=str(self.cwd), sandbox="danger-full-access", timeout=7200)
                 run_dir = Path(self.tmp.name) / f"lock-error-{waiting}"
                 with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
                         mock.patch.object(codex_runner, "acquire_write_lock", side_effect=outcomes) as acquire, \
@@ -3927,13 +3927,13 @@ class RunnerTests(unittest.TestCase):
                         "gemini_quota_kind": "provider_permanent", "lease_error": True}
             if kind == "lease_transient":
                 return {**state, "failed": True, "error": "dsh-agy-link at http://127.0.0.1:1 did not accept a connection within 10s",
-                        "gemini_quota_kind": "transient", "lease_error": True, "lease_unreached": True}
+                        "gemini_quota_kind": "transient", "lease_error": True, "provider_not_started": True}
             if kind == "dropped_mid_command":  # a command started, then the stream broke before it completed
                 return {**state, "agy_leased": True, "thread_id": f"conv-{len(calls)}", "failed": True,
                         "error": "stream disconnected", "gemini_quota_kind": "transient", "tools_seen": 1}
             if kind == "slot_timeout":
                 return {**state, "failed": True, "error": "dsh-agy-link leased no agy account (slot_timeout: slot busy)",
-                        "gemini_quota_kind": "transient", "lease_error": True, "lease_unreached": False}
+                        "gemini_quota_kind": "transient", "lease_error": True, "provider_not_started": True}
             args.agy_home = next(homes)  # what run_attempt records for the leased account
             state.update(agy_leased=True, thread_id=thread_id or f"conv-{len(calls)}")
             if kind == "ok":
@@ -3984,11 +3984,11 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((result["status"], result["error_kind"], len(calls)), ("failed", "transient", 3))
         self.assertTrue(result["infra_failure"])
         self.assertIn("did not accept a connection", result["error"])
-        # A lease refused for good is not retried, nor a slot_timeout that already waited out the queue.
+        # Permanent refusals stop; explicit temporary refusals may retry within the remaining task budget.
         result, calls, _ = self.account_switch_run([("lease_error", False)], "--sandbox", "workspace-write")
         self.assertEqual((result["status"], len(calls)), ("failed", 1))
         result, calls, _ = self.account_switch_run([("slot_timeout", False), ("ok", False)], "--sandbox", "workspace-write")
-        self.assertEqual((result["status"], result["error_kind"], len(calls)), ("failed", "transient", 1))
+        self.assertEqual((result["status"], len(calls)), ("completed", 2))
 
     def test_a_command_that_started_before_the_stream_broke_is_not_an_infra_failure(self):
         # Only item.completed was counted: a started command cut off mid-stream looked like "ran nothing".
@@ -8633,7 +8633,7 @@ class RunnerTests(unittest.TestCase):
     def execute_host_verification(self, project, run_dir, edit=None):
         import codex_runner
 
-        args = SimpleNamespace(cwd=str(project), sandbox="danger-full-access", resume=None,
+        args = SimpleNamespace(cwd=str(project), sandbox="danger-full-access", resume=None, timeout=7200,
                                schema=str(RUNNER.parents[1] / "report.v2.schema.json"),
                                repeat_guard="off", context={"write": False, "verification_of": "SOURCE"})
 
@@ -9083,6 +9083,225 @@ class RunnerTests(unittest.TestCase):
                 summary = self.control("summary", *extra)
                 self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]),
                                  ({"input_tokens": 30, "output_tokens": 1}, 1), summary)
+
+
+class ProviderRetryTests(unittest.TestCase):
+    def test_run_attempt_preserves_refusal_and_does_not_start_provider(self):
+        import agy_runner
+        import codex_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(engine="gemini", agy_pool=str(Path(directory) / "pool.json"), model="Neon",
+                                   agy_home=None, agy_proxy=None, timeout=60)
+            reply = {"ok": False, "code": "no_account", "error": "token refresh failed",
+                     "details": {"reason": "token_refresh_failed"}, "retryAfterMs": 45000}
+            with mock.patch.object(agy_runner.AccountLease, "_post", return_value=(503, reply)), \
+                    mock.patch.object(runner, "run_process") as process:
+                state = runner.run_attempt(args, "test", Path(directory), None)
+            process.assert_not_called()
+            self.assertTrue(state["provider_not_started"])
+            self.assertEqual(state["lease_code"], "no_account")
+            self.assertEqual(state["lease_reason"]["details"], reply["details"])
+            self.assertEqual(state["retry_after_ms"], 45000)
+            self.assertIsInstance(state["recovery_at"], (int, float))
+
+    def test_run_attempt_deducts_lease_time_from_process_budget(self):
+        import agy_runner
+        import codex_runner as runner
+        args = SimpleNamespace(engine="gemini", agy_pool="pool.json", model="Neon",
+                               agy_home=None, agy_proxy=None, timeout=20)
+        lease = mock.Mock(account={"id": "test-account"}, env={})
+        lease.acquire.return_value = ("test-home", None)
+        done = {**runner.attempt_state(None), "completed": True}
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(agy_runner, "AccountLease", return_value=lease), \
+                mock.patch.object(runner.time, "monotonic", side_effect=[100, 106]), \
+                mock.patch.object(runner, "model_ran_recently", return_value=False), \
+                mock.patch.object(runner, "note_model_ran"), \
+                mock.patch.object(runner, "run_process", return_value=done) as process:
+            runner.run_attempt(args, "test", Path(directory), None)
+        self.assertEqual(lease.acquire.call_args.kwargs["timeout"], 20)
+        self.assertEqual(process.call_args.args[0].timeout, 14)
+        lease.release.assert_called_once_with(True, None)
+
+    def run_case(self, failure, *, sandbox="workspace-write", retries=2, budget=100, elapsed=0, resume=None):
+        import codex_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cwd = root / "work"
+            cwd.mkdir()
+            parser = runner.Parser()
+            runner.add_task_arguments(parser)
+            argv = ["--cwd", str(cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                    "--sandbox", sandbox, "--retries", str(retries), "--timeout", str(budget), "--backoff", "5"]
+            if resume:
+                argv += ["--resume", resume]
+            args = parser.parse_args(argv)
+            calls, sleeps, clock = [], [], [1000.0]
+
+            def attempt(options, prompt, run_dir, thread_id, repeat_guard=None):
+                calls.append(options.timeout)
+                state = {**runner.attempt_state(thread_id), "engine": "gemini"}
+                if len(calls) == 1:
+                    clock[0] += elapsed
+                    return {**state, "failed": True, "gemini_quota_kind": "transient", **failure}
+                return {**state, "completed": True, "last_text": "done"}
+
+            def sleep(seconds):
+                sleeps.append(seconds)
+                clock[0] += seconds
+
+            run_dir = root / "job"
+            with mock.patch.object(runner, "HOME", root / "home"), \
+                    mock.patch.object(runner, "run_attempt", side_effect=attempt), \
+                    mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(runner.time, "sleep", side_effect=sleep), \
+                    mock.patch.object(runner.random, "uniform", return_value=1):
+                result = runner.execute(args, "original task", run_dir)
+            events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text("utf-8").splitlines()]
+            activity = runner.runner_activity(run_dir / "events.jsonl")
+            return result, calls, sleeps, events, activity
+
+    def test_explicit_prestart_refusal_retries_fresh_writer(self):
+        result, calls, sleeps, _, _ = self.run_case({"lease_error": True, "provider_not_started": True,
+                                                    "error": "slot_error", "lease_code": "slot_error"})
+        self.assertEqual((result["status"], len(calls), sleeps), ("completed", 2, [5]))
+
+    def test_read_timeout_does_not_retry_even_readonly_or_resumed(self):
+        for sandbox, resume in (("read-only", None), ("workspace-write", "conversation-1")):
+            with self.subTest(sandbox=sandbox):
+                result, calls, sleeps, _, _ = self.run_case({"lease_error": True, "provider_not_started": False,
+                                                            "error": "read timeout"}, sandbox=sandbox, resume=resume)
+                self.assertEqual((result["status"], len(calls), sleeps), ("failed", 1, []))
+
+    def test_server_retry_delay_and_local_backoff_use_larger(self):
+        for delay, expected in ((12000, 12), (1000, 5)):
+            with self.subTest(delay=delay):
+                result, calls, sleeps, events, _ = self.run_case({"provider_not_started": True,
+                    "lease_error": True, "error": "shutting_down", "retry_after_ms": delay})
+                self.assertEqual((result["status"], sleeps), ("completed", [expected]))
+                self.assertEqual(calls, [100, 100 - expected])
+                waiting = next(event for event in events if event.get("phase") == "retry_wait")
+                self.assertEqual(waiting["retry_after_ms"], delay)
+
+    def test_server_delay_exceeding_remaining_budget_ends_without_retry(self):
+        failure = {"provider_not_started": True, "lease_error": True, "error": "no_account: reserve",
+                   "lease_code": "no_account", "lease_reason": {"reason": "below_reserve"},
+                   "retry_after_ms": 12000, "recovery_at": "2030-01-01T00:00:00Z"}
+        result, calls, sleeps, _, activity = self.run_case(failure, budget=20, elapsed=9)
+        self.assertEqual((result["status"], len(calls), sleeps), ("failed", 1, []))
+        self.assertTrue(result["retry_budget_exhausted"])
+        for key in ("lease_code", "lease_reason", "retry_after_ms", "recovery_at", "provider_not_started"):
+            self.assertEqual(result[key], failure[key])
+            self.assertEqual(activity[key], failure[key])
+
+    def test_refusal_metadata_survives_zero_retries(self):
+        failure = {"provider_not_started": True, "lease_error": True, "error": "no_account: model unsupported",
+                   "lease_code": "no_account", "lease_reason": {"reason": "model_unsupported"},
+                   "retry_after_ms": 15000, "recovery_at": "2030-01-01T00:00:00Z"}
+        result, calls, sleeps, _, _ = self.run_case(failure, retries=0)
+        self.assertEqual((len(calls), sleeps), (1, []))
+        for key in ("lease_code", "lease_reason", "retry_after_ms", "recovery_at", "provider_not_started"):
+            self.assertEqual(result[key], failure[key])
+
+
+class TerminalFailureTests(unittest.TestCase):
+    def run_events(self, notifications, engine="codex"):
+        import agy_runner
+        import codex_runner
+
+        events = codex_runner.queue.Queue()
+        for event in notifications:
+            events.put(((json.dumps(event) + "\n").encode(), None))
+        now = [100.0]
+        get = events.get
+
+        def next_line(timeout):
+            now[0] += 1
+            return get(block=False)
+
+        args = SimpleNamespace(cwd=".", sandbox="workspace-write", engine=engine,
+                               agy_command="fake", timeout=20,
+                               reconnect_timeout=8, idle_timeout=15, exit_grace=2)
+        proc = mock.Mock(pid=123)
+        brain = mock.Mock()
+        brain.poll_activity.return_value = None
+        brain.finished_report.return_value = None
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(codex_runner, "IS_WIN", False), \
+                mock.patch.object(codex_runner, "build_command", return_value=(["fake"], {})), \
+                mock.patch.object(agy_runner, "build_command", return_value=(["fake"], {})), \
+                mock.patch.object(codex_runner, "stagger_agy_launch"), \
+                mock.patch.object(codex_runner, "AgyBrainMonitor", return_value=brain), \
+                mock.patch.object(codex_runner, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+                mock.patch.object(codex_runner, "acquire_file_lock"), \
+                mock.patch.object(codex_runner, "record_pid"), \
+                mock.patch.object(codex_runner.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(codex_runner.threading, "Thread"), \
+                mock.patch.object(codex_runner.queue, "Queue", return_value=events), \
+                mock.patch.object(events, "get", side_effect=next_line), \
+                mock.patch.object(codex_runner, "stop_attempt") as stop:
+            result = codex_runner.run_process(args, "test", Path(directory), None)
+        stop.assert_called()
+        return result, now[0] - 100
+
+    def assert_terminal_failure(self, notifications):
+        result, elapsed = self.run_events(notifications)
+        self.assertTrue(result["failed"])
+        self.assertFalse(result["completed"])
+        self.assertIsNone(result["end_reason"])
+        self.assertTrue(result["forced_exit"])
+        self.assertEqual(result["error"], "provider unavailable")
+        self.assertLess(elapsed, 8)
+        self.assertNotIn("gemini_quota_kind", result)
+
+    def test_codex_terminal_failure_uses_exit_grace(self):
+        self.assert_terminal_failure([
+            {"type": "turn.failed", "error": {"message": "provider unavailable"}},
+        ])
+
+    def test_codex_terminal_failure_after_reconnect_uses_exit_grace(self):
+        self.assert_terminal_failure([
+            {"type": "error", "message": "Reconnecting... 1/5"},
+            {"type": "turn.failed", "error": {"message": "provider unavailable"}},
+        ])
+
+    def test_ordinary_errors_can_recover_after_exit_grace(self):
+        result, elapsed = self.run_events([
+            *({"type": "error", "message": f"Reconnecting... {i}/5"} for i in range(1, 6)),
+            {"type": "turn.completed", "usage": {"input_tokens": 1}},
+        ])
+        self.assertTrue(result["completed"])
+        self.assertFalse(result["failed"])
+        self.assertIsNone(result["end_reason"])
+        self.assertEqual(result["usage"], {"input_tokens": 1})
+        self.assertGreater(elapsed, 5)
+
+    def test_ordinary_error_keeps_reconnect_timeout(self):
+        result, elapsed = self.run_events([
+            {"type": "error", "message": "Reconnecting... 1/5"},
+        ])
+        self.assertEqual(result["end_reason"], "reconnect_timeout")
+        self.assertFalse(result["failed"])
+        self.assertFalse(result["completed"])
+        self.assertFalse(result["forced_exit"])
+        self.assertGreater(elapsed, 8)
+
+    def test_gemini_terminal_failure_preserves_retry_after_ms(self):
+        result, elapsed = self.run_events([
+            {"type": "turn.failed", "error": {
+                "message": "provider unavailable", "quota_kind": "rate_limit",
+                "retry_after_ms": 12000,
+            }},
+        ], engine="gemini")
+        self.assertTrue(result["failed"])
+        self.assertFalse(result["completed"])
+        self.assertIsNone(result["end_reason"])
+        self.assertTrue(result["forced_exit"])
+        self.assertEqual(result["error"], "provider unavailable")
+        self.assertEqual(result["gemini_quota_kind"], "rate_limit")
+        self.assertEqual(result["retry_after_ms"], 12000)
+        self.assertLess(elapsed, 8)
+
 
 
 if __name__ == "__main__":

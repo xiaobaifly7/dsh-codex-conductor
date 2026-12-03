@@ -3,6 +3,7 @@
 import base64
 from contextlib import suppress
 import json
+import math
 import ntpath
 import os
 from pathlib import Path
@@ -249,15 +250,25 @@ class LeaseUnavailable(Exception):
 
 class LeaseError(Exception):
     """The lease API answered without an account. kind is the attempt's quota kind (transient or provider_permanent).
-    unreached: dsh-agy-link never accepted the connection in time, as opposed to a refusal, a slot_timeout or no answer."""
+    unreached: dsh-agy-link never accepted the connection in time, as opposed to a refusal, a slot_timeout or no answer.
+    provider_not_started is proven by an acquire refusal or a connection never made; read timeouts are uncertain.
+    lease_reason preserves upstream error/reason/reasons/details; recovery_at preserves recoveryAt or derives epoch ms.
+    """
 
-    def __init__(self, message, kind="provider_permanent", unreached=False):
+    def __init__(self, message, kind="provider_permanent", unreached=False, *, provider_not_started=False,
+                 retry_after_ms=None, lease_code=None, lease_reason=None, recovery_at=None):
         super().__init__(message)
         self.kind = kind
         self.unreached = unreached
+        self.provider_not_started = provider_not_started
+        self.retry_after_ms = retry_after_ms
+        self.lease_code = lease_code
+        self.lease_reason = lease_reason
+        self.recovery_at = recovery_at
 
 
 def _link_post(pool_dir, route, body, timeout):
+    started = time.monotonic()
     # Re-read on every call: the port changes whenever DSH restarts, and the token with it.
     try:
         endpoint = json.loads((Path(pool_dir) / LINK_ENDPOINT).read_text("utf-8"))
@@ -272,16 +283,32 @@ def _link_post(pool_dir, route, body, timeout):
     parts = urllib.parse.urlsplit(url)
     connection = (http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection)(
         parts.hostname, parts.port, timeout=min(timeout, LINK_CONNECT_TIMEOUT))
-    started = time.monotonic()
     connected = False
+    def remaining():
+        budget = timeout - (time.monotonic() - started)
+        if budget <= 0:
+            raise TimeoutError("lease request budget expired")
+        return budget
+
     try:
+        connection.timeout = min(remaining(), LINK_CONNECT_TIMEOUT)
         connection.connect()
         connected = True
-        connection.sock.settimeout(timeout)
+        sock = connection.sock
+        sock.settimeout(remaining())
         connection.request("POST", f"{parts.path.rstrip('/')}/lease/{route}", body=json.dumps(body).encode("utf-8"),
                            headers=headers)
+        sock.settimeout(remaining())
         response = connection.getresponse()
-        status, raw = response.status, response.read()
+        # HTTP/1.0 transfers socket ownership to the response after the headers.
+        chunks = []
+        while not response.isclosed():
+            sock.settimeout(remaining())
+            chunk = response.read1(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        status, raw = response.status, b"".join(chunks)
     except (OSError, http.client.HTTPException) as error:
         elapsed = time.monotonic() - started
         if isinstance(error, TimeoutError):
@@ -289,7 +316,8 @@ def _link_post(pool_dir, route, body, timeout):
                              if connected else f"dsh-agy-link at {url} did not accept a connection within {elapsed:.0f}s",
                              # Only a connection never made is retried: once connected, dsh-agy-link may be holding the
                              # lease in its slot queue, and retrying that would stack up to retries x 600s of waiting.
-                             "transient", unreached=not connected) from None
+                             "transient", unreached=not connected,
+                             provider_not_started=route == "acquire" and not connected) from None
         raise LeaseUnavailable(f"dsh-agy-link at {url} is not reachable ({error})") from None
     finally:
         connection.close()
@@ -345,32 +373,56 @@ class AccountLease:
     def _post(self, route, body, timeout=LINK_TIMEOUT):
         return _link_post(self.pool_file.parent, route, body, timeout)
 
-    def _acquire(self, pin, wait_ms):
+    def _acquire(self, pin, wait_ms, timeout=None):
+        request_timeout = wait_ms / 1000 + LINK_TIMEOUT
+        if timeout is not None:
+            if timeout <= 0:
+                raise LeaseError("lease acquisition budget expired; agy was not started", "transient",
+                                 provider_not_started=True)
+            wait_ms = min(wait_ms, LEASE_WAIT_MS, max(0, (timeout - LINK_TIMEOUT) * 1000))
+            request_timeout = min(timeout, wait_ms / 1000 + LINK_TIMEOUT)
         body = {"holder": self.holder, "ttlMs": LEASE_TTL_MS, "waitMs": wait_ms, **pin}
         if self.model:
             body["model"] = self.model
-        status, reply = self._post("acquire", body, wait_ms / 1000 + LINK_TIMEOUT)
+        status, reply = self._post("acquire", body, request_timeout)
         account = reply.get("account")
         if reply.get("ok") is True and isinstance(reply.get("leaseId"), str) and isinstance(account, dict):
             return reply["leaseId"], account, reply.get("ttlMs"), _lease_env(reply.get("env"))
-        code = reply.get("code") or f"HTTP {status}"
+        lease_code = reply.get("code") if isinstance(reply.get("code"), str) else None
+        code = lease_code or f"HTTP {status}"
         message = f"dsh-agy-link leased no agy account ({code}: {reply.get('error') or 'no reason given'}); agy was not started"
-        if code == "account_not_found":
-            raise LeaseError(message + "; the conversation's account has left the pool, continue with fresh: true")
-        if code == "slot_timeout":
-            raise LeaseError(message, "transient")
         delay = reply.get("retryAfterMs")
-        if code in ("no_account", "account_unavailable") and isinstance(delay, (int, float)) and delay >= 0:
-            raise LeaseError(message, _retry_kind(delay / 1000))
-        raise LeaseError(message)
+        if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or delay < 0:
+            delay = None
+        reason = {key: reply[key] for key in ("error", "reason", "reasons", "details") if key in reply} or None
+        recovery_at = reply.get("recoveryAt")
+        if recovery_at is None and delay is not None:
+            recovery_at = time.time() * 1000 + delay
+        metadata = dict(provider_not_started=True, retry_after_ms=delay, lease_code=lease_code,
+                        lease_reason=reason, recovery_at=recovery_at)
+        if code == "account_not_found":
+            raise LeaseError(message + "; the conversation's account has left the pool, continue with fresh: true", **metadata)
+        terminal = re.search(r"\b(?:re[-_ ]?login(?:_required)?|(?:auth|login)_required|(?:account_)?disabled)\b"
+                             r"|sign(?: the primary account| (?:it|this account))? in again",
+                             json.dumps(reason), re.I)
+        kind = "provider_permanent"
+        if not terminal:
+            if code in ("slot_timeout", "shutting_down", "slot_error"):
+                kind = "transient"
+            elif code in ("no_account", "account_unavailable") and delay is not None:
+                kind = _retry_kind(delay / 1000)
+        raise LeaseError(message, kind, **metadata)
 
-    def acquire(self, conversation, home, proxy, primary_home=None, wait_ms=LEASE_WAIT_MS):
+    def acquire(self, conversation, home, proxy, primary_home=None, wait_ms=LEASE_WAIT_MS, timeout=None):
         """Return (home, proxy) for agy. A held lease also sets self.env.
+
+        timeout optionally bounds acquisition in seconds, including connect and response waits.
 
         primary_home is the DSH host's home directory, where the primary keeps its conversations. A conversation lives
         under its account's HOME, so a continuation pins that account (no home, or the primary's: the primary); a fresh
         run lets dsh-agy-link choose. Without the lease API a run goes to the primary in primary_home unleased, and a
         secondary's conversation fails rather than run as the wrong identity."""
+        started = time.monotonic()
         primary = self.primary()
         secondary = bool(home) and not (primary_home and _same_dir(home, primary_home))
         pin = {}
@@ -379,12 +431,14 @@ class AccountLease:
                    else {"accountDir": home} if home else None)
         try:
             if pin is None:
-                raise LeaseError(f"no primary account in {self.pool_file} to continue the conversation on")
-            self.lease_id, self.account, ttl, self.env = self._acquire(pin, wait_ms)
+                raise LeaseError(f"no primary account in {self.pool_file} to continue the conversation on",
+                                 provider_not_started=True)
+            remaining = None if timeout is None else timeout - (time.monotonic() - started)
+            self.lease_id, self.account, ttl, self.env = self._acquire(pin, wait_ms, remaining)
         except LeaseUnavailable as error:
             if conversation and secondary:
                 raise LeaseError(f"cannot continue a conversation of the agy account at {home} without a dsh-agy-link "
-                                 f"lease, it would run as the wrong account: {error}") from None
+                                 f"lease, it would run as the wrong account: {error}", provider_not_started=True) from None
             self.note(f"{error}; running on the primary account without a lease")
             return primary_home or None, primary.get("proxyUrl") or proxy
         interval = (ttl if isinstance(ttl, (int, float)) and ttl > 0 else LEASE_TTL_MS) / 3000
@@ -785,6 +839,11 @@ class EventAdapter:
         error = {"message": message}
         if problem is not None and (kind := _google_quota_kind(problem, message)):
             error["quota_kind"] = kind
+        retry_info = _quota_details(problem).get(GOOGLE_RPC + "RetryInfo", {})
+        delay = _duration_seconds(retry_info.get("retryDelay"))
+        if delay is not None and math.isfinite(delay):
+            error["retry_after_ms"] = delay * 1000
+            error["recovery_at"] = time.time() * 1000 + error["retry_after_ms"]
         return {"type": "turn.failed", "error": error}
 
     def events(self, raw_event):

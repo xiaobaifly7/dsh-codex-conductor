@@ -212,6 +212,143 @@ class LeaseTests(unittest.TestCase):
                 self.assertIn(f"{reply[1]['code']}: {reply[1]['error']}", str(caught.exception))
         self.assertEqual(link.leases, {})
 
+    def test_structured_lease_refusals_classify_recovery_and_terminal_reasons(self):
+        cases = [
+            ({"code": "shutting_down", "error": "the lease service is shutting down"}, "transient"),
+            ({"code": "slot_error", "error": "credential slot temporarily busy"}, "transient"),
+            ({"code": "slot_error", "reason": "relogin_required"}, "provider_permanent"),
+            ({"code": "slot_error", "details": {"reason": "disabled"}}, "provider_permanent"),
+            ({"code": "slot_error", "retryAfterMs": 300_001}, "transient"),
+            ({"code": "shutting_down", "retryAfterMs": 300_001}, "transient"),
+            ({"code": "account_unavailable", "error": "account acc_b is waiting for re-login",
+              "retryAfterMs": 1000}, "provider_permanent"),
+            ({"code": "account_unavailable", "error": "account acc_b is disabled",
+              "retryAfterMs": 1000}, "provider_permanent"),
+            ({"code": "no_account", "error": "no account supports this model"}, "provider_permanent"),
+            ({"code": "no_account", "retryAfterMs": 300_000}, "transient"),
+            ({"code": "no_account", "retryAfterMs": 300_001}, "provider_permanent"),
+        ]
+        for reply, expected in cases:
+            with self.subTest(reply=reply), mock.patch.object(agy_runner.AccountLease, "_post",
+                    return_value=(503, {"ok": False, **reply})):
+                with self.assertRaises(agy_runner.LeaseError) as caught:
+                    self.lease().acquire(None, None, None)
+                self.assertEqual(caught.exception.kind, expected)
+
+    def test_lease_refusal_preserves_upstream_metadata(self):
+        link = self.link()
+        details = {"unavailable": [{"accountId": "acc_b", "reason": "cooldown"}]}
+        reply = {"ok": False, "code": "no_account", "error": "all cooling", "details": details,
+                 "reasons": ["cooldown"], "reason": "quota", "retryAfterMs": 1250.5,
+                 "recoveryAt": "2026-12-04T10:00:00Z"}
+        link.replies["acquire"] = [(503, reply)]
+        with self.assertRaises(agy_runner.LeaseError) as caught:
+            self.lease().acquire(None, None, None)
+        error = caught.exception
+        self.assertTrue(error.provider_not_started)
+        self.assertFalse(error.unreached)
+        self.assertEqual(error.retry_after_ms, 1250.5)
+        self.assertEqual(error.lease_code, "no_account")
+        self.assertEqual(json.loads(json.dumps(error.lease_reason)), {
+            "error": "all cooling", "reason": "quota", "reasons": ["cooldown"], "details": details})
+        self.assertEqual(error.recovery_at, "2026-12-04T10:00:00Z")
+
+    def test_lease_retry_delay_rejects_non_numbers_and_nonfinite_values(self):
+        for delay in (True, "1000", -1, float("nan"), float("inf")):
+            with self.subTest(delay=delay), mock.patch.object(agy_runner.AccountLease, "_post",
+                    return_value=(503, {"ok": False, "code": "no_account", "retryAfterMs": delay})):
+                with self.assertRaises(agy_runner.LeaseError) as caught:
+                    self.lease().acquire(None, None, None)
+                self.assertEqual(caught.exception.kind, "provider_permanent")
+                self.assertIsNone(caught.exception.retry_after_ms)
+
+    def test_lease_recovery_time_defaults_to_epoch_milliseconds(self):
+        with mock.patch.object(agy_runner.time, "time", return_value=1234), mock.patch.object(
+                agy_runner.AccountLease, "_post", return_value=(503, {
+                    "ok": False, "code": "no_account", "retryAfterMs": 1250.5})):
+            with self.assertRaises(agy_runner.LeaseError) as caught:
+                self.lease().acquire(None, None, None)
+            self.assertEqual(caught.exception.recovery_at, 1_235_250.5)
+
+    def test_lease_timeout_metadata_distinguishes_connect_from_read(self):
+        self.link()
+        for connected in (False, True):
+            connection = mock.Mock()
+            if connected:
+                connection.getresponse.side_effect = TimeoutError("read timed out")
+            else:
+                connection.connect.side_effect = TimeoutError("connect timed out")
+            with self.subTest(connected=connected), mock.patch.object(agy_runner.http.client, "HTTPConnection",
+                    return_value=connection):
+                with self.assertRaises(agy_runner.LeaseError) as caught:
+                    self.lease().acquire(None, None, None)
+                error = caught.exception
+                self.assertIs(error.provider_not_started, not connected)
+                self.assertIs(error.unreached, not connected)
+                self.assertEqual(error.kind, "transient")
+                self.assertIsNone(error.retry_after_ms)
+                self.assertIsNone(error.lease_code)
+                self.assertIsNone(error.lease_reason)
+                self.assertIsNone(error.recovery_at)
+
+    def test_lease_acquire_caps_wait_and_http_timeout_to_remaining_budget(self):
+        for timeout, wait_ms, expected_wait, expected_http in (
+                (2, 600_000, 0, 2), (12, 600_000, 7000, 12), (12, 1000, 1000, 6),
+                (1000, 900_000, 600_000, 605)):
+            with self.subTest(timeout=timeout, wait_ms=wait_ms), mock.patch.object(
+                    agy_runner.AccountLease, "_post", return_value=(503, {"ok": False, "code": "shutting_down"})) as post, \
+                    mock.patch.object(agy_runner.time, "monotonic", return_value=100):
+                with self.assertRaises(agy_runner.LeaseError):
+                    self.lease().acquire(None, None, None, wait_ms=wait_ms, timeout=timeout)
+                self.assertEqual(post.call_args.args[1]["waitMs"], expected_wait)
+                self.assertEqual(post.call_args.args[2], expected_http)
+
+    def test_expired_lease_budget_does_not_send_acquire(self):
+        with mock.patch.object(agy_runner.AccountLease, "_post") as post:
+            with self.assertRaises(agy_runner.LeaseError) as caught:
+                self.lease().acquire(None, None, None, timeout=0)
+            self.assertTrue(caught.exception.provider_not_started)
+            post.assert_not_called()
+
+    def test_http_timeout_subtracts_connect_and_request_time(self):
+        self.link()
+        now = [100.0]
+        connection = mock.Mock()
+        sock = connection.sock
+        connection.connect.side_effect = lambda: now.__setitem__(0, 103.0)
+        connection.request.side_effect = lambda *a, **kw: now.__setitem__(0, 105.0)
+        response = mock.Mock(status=503)
+        response.read1.return_value = b'{"ok": false, "code": "shutting_down"}'
+        response.isclosed.side_effect = [False, True]
+        def getresponse():
+            now[0] = 106.0
+            connection.sock = None  # HTTP/1.0 transfers socket ownership to the response.
+            return response
+        connection.getresponse.side_effect = getresponse
+        with mock.patch.object(agy_runner.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(agy_runner.http.client, "HTTPConnection", return_value=connection):
+            self.assertEqual(agy_runner._link_post(self.tmp.name, "acquire", {}, 10)[0], 503)
+        self.assertEqual([call.args[0] for call in sock.settimeout.call_args_list], [7, 5, 4])
+
+    def test_http_body_reads_recheck_the_remaining_deadline(self):
+        self.link()
+        now = [100.0]
+        connection = mock.Mock()
+        response = connection.getresponse.return_value
+        response.status = 503
+        response.read.return_value = b'{"ok": false, "code": "shutting_down"}'
+        response.isclosed.return_value = False
+        def chunk(size):
+            now[0] += 3
+            return b' '
+        response.read1.side_effect = chunk
+        with mock.patch.object(agy_runner.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(agy_runner.http.client, "HTTPConnection", return_value=connection):
+            with self.assertRaises(agy_runner.LeaseError) as caught:
+                agy_runner._link_post(self.tmp.name, "acquire", {}, 5)
+        self.assertFalse(caught.exception.provider_not_started)
+        self.assertEqual(response.read1.call_count, 2)
+
     def test_a_lease_connect_that_hangs_fails_fast_as_transient_and_names_the_real_wait(self):
         # 11-30: a dropped connect waited ~130s (the OS limit) and was reported as "did not answer within 605s".
         link = self.link()
@@ -294,6 +431,29 @@ class LeaseTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_retry_info_delay_is_preserved_on_failure_events(self):
+        for delay, expected in (("1.25s", 1250), ("250ms", 250), ("0s", 0), ("301s", 301_000)):
+            problem = {"code": 429, "message": "Too many requests", "details": [
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}]}
+            for event in ({"event": "error", "error": problem},
+                          {"event": "result", "result": {"status": "ERROR", "error": json.dumps(problem)}}):
+                with self.subTest(delay=delay, event=event["event"]), \
+                        mock.patch.object(agy_runner.time, "time", return_value=1234):
+                    failed = list(agy_runner.EventAdapter().events(event))[-1]
+                    self.assertEqual(failed["error"]["retry_after_ms"], expected)
+                    self.assertEqual(failed["error"]["recovery_at"], 1_234_000 + expected)
+                    self.assertEqual(failed["error"]["quota_kind"],
+                                     "provider_permanent" if delay == "301s" else "transient")
+
+    def test_invalid_retry_info_does_not_publish_a_delay(self):
+        for delay in (None, "invalid", "-1s", {"seconds": 2}):
+            with self.subTest(delay=delay):
+                failed = list(agy_runner.EventAdapter().events({"event": "error", "error": {
+                    "code": 429, "message": "Too many requests", "details": [
+                        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}]}}))[-1]
+                self.assertNotIn("retry_after_ms", failed["error"])
+                self.assertNotIn("recovery_at", failed["error"])
+
     def test_windows_argv_and_permissions(self):
         with tempfile.TemporaryDirectory() as run_dir:
             command, env = agy_runner.build_command(args(

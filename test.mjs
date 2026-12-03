@@ -11249,6 +11249,111 @@ test('structured background bridge errors survive the completion notice', async 
   assert.doesNotMatch(done.result, /\[object Object\]/);
 });
 
+for (const error_kind of ['transient', 'provider_permanent']) {
+  for (const lockEngine of [false, true]) {
+    test(`provider receipt: no_account ${error_kind}, lockEngine=${lockEngine}`, () => {
+      const next = nextStep({ job_id: 'LEASE', status: 'failed', error_kind, retryable: error_kind === 'transient',
+        task_options: { engine: 'gemini', model: 'model-B' },
+        lease_code: 'no_account', lease_reason: { cooling: 2, quota: 3 },
+        error: 'all accounts cooling or quota exhausted', retry_after_ms: 45000,
+        recovery_at: '2026-12-04T12:30:00Z', provider_not_started: true }, undefined, undefined, { lockEngine });
+      for (const text of ['Gemini', 'model-B', 'no_account', 'cooling', 'quota', 'all accounts cooling or quota exhausted',
+        '45000', '2026-12-04T12:30:00Z', '尚未启动', '恢复时间前不要再按同引擎、同模型、同原因派单']) assert.ok(next.includes(text), text);
+      assert.doesNotMatch(next, /codex_continue/);
+      assert.match(next, /codex_run/);
+      if (lockEngine) {
+        assert.match(next, /锁定为 Gemini.*改传 engine 不会生效/);
+        assert.doesNotMatch(next, /engine: "codex"/);
+      }
+    });
+  }
+}
+
+test('provider receipt: unknown no_account recovery waits for changed conditions or restored accounts', () => {
+  const next = nextStep({ status: 'failed', error_kind: 'transient', engine: 'gemini',
+    context: { model: 'context-model' }, lease_code: 'no_account', error: 'no eligible account', provider_not_started: true });
+  assert.match(next, /context-model/);
+  assert.match(next, /恢复时间未知/);
+  assert.match(next, /条件改变或账号恢复/);
+  assert.match(next, /恢复时间前不要再按同引擎、同模型、同原因派单/);
+  assert.doesNotMatch(next, /codex_continue|NaN|Invalid Date/);
+});
+
+for (const lease_code of ['shutting_down', 'slot_error', undefined]) {
+  test(`provider receipt: terminal ${lease_code ?? 'transient'} includes retry delay`, () => {
+    const next = nextStep({ status: 'failed', error_kind: 'transient', engine: 'gemini', lease_code,
+      error: 'lease service busy', retry_after_ms: 1500, provider_not_started: true });
+    assert.match(next, /1500/);
+    assert.match(next, /lease service busy/);
+    assert.match(next, /尚未启动/);
+    assert.match(next, /codex_run/);
+    assert.doesNotMatch(next, /codex_continue/);
+  });
+}
+
+test('provider receipt: retry_wait remains running and waits on its existing job', () => {
+  for (const lease_code of ['no_account', 'shutting_down', 'slot_error', undefined]) {
+    const next = nextStep({ job_id: 'WAIT', status: 'running', phase: 'retry_wait', engine: 'gemini', lease_code,
+      last_error_kind: 'transient', error: 'lease unavailable', retry_after_ms: 12000,
+      recovery_at: '2026-12-04T12:00:12Z', provider_not_started: true });
+    assert.match(next, /等待重试/);
+    assert.match(next, /12000/);
+    assert.match(next, /2026-12-04T12:00:12Z/);
+    assert.match(next, /codex_status.*WAIT/);
+    assert.doesNotMatch(next, /失败|无法执行|codex_run|codex_continue|codex_verify/);
+    if (lease_code === 'no_account') assert.match(next, /恢复时间前不要再按同引擎、同模型、同原因派单/);
+  }
+});
+
+test('provider receipt: stale lease fields do not override completion cancellation or active execution', () => {
+  for (const status of ['completed', 'cancelled', 'running']) {
+    const value = { job_id: 'LATER', status, engine: 'gemini', error_kind: 'transient' };
+    assert.equal(nextStep({ ...value, lease_code: 'no_account', retry_after_ms: 12000, provider_not_started: true }), nextStep(value));
+  }
+});
+
+test('provider receipt: numeric recovery time is shown as ISO UTC', () => {
+  const recovery_at = Date.parse('2026-12-04T12:30:00Z');
+  for (const status of ['failed', 'running']) {
+    const next = nextStep({ job_id: 'LEASE', status, phase: 'retry_wait', engine: 'gemini', error_kind: 'transient',
+      lease_code: 'no_account', provider_not_started: true, recovery_at });
+    assert.match(next, /2026-12-04T12:30:00.000Z/);
+    assert.ok(!next.includes(String(recovery_at)));
+  }
+});
+
+test('provider receipt: unmarked permanent failures keep legacy locked continuation advice', () => {
+  const next = nextStep({ status: 'failed', job_id: 'JOB-1', error_kind: 'provider_permanent',
+    error: 'quota exhausted' }, undefined, undefined, { lockEngine: true });
+  assert.match(next, /恢复后用 codex_continue JOB-1/);
+});
+
+test('provider receipt: out-of-range recovery timestamp remains unknown', () => {
+  const next = nextStep({ status: 'failed', engine: 'gemini', lease_code: 'no_account', recovery_at: 1e100 });
+  assert.match(next, /恢复时间未知/);
+  assert.match(next, /条件改变或账号恢复/);
+});
+
+test('provider receipt: started permanent quota failure retains server recovery time', () => {
+  const next = nextStep({ job_id: 'QUOTA', status: 'failed', engine: 'gemini', error_kind: 'provider_permanent',
+    conversation_id: 'CONVERSATION', retry_after_ms: 301000, recovery_at: '2026-12-04T13:00:00Z' },
+  undefined, undefined, { lockEngine: true });
+  assert.match(next, /301000/);
+  assert.match(next, /2026-12-04T13:00:00Z/);
+  assert.match(next, /codex_continue QUOTA/);
+});
+
+test('provider receipt: locked continuation requires a conversation and verification retains its target', () => {
+  const base = { job_id: 'LEASE', status: 'failed', error_kind: 'provider_permanent', engine: 'gemini', error: 'quota exhausted' };
+  assert.match(nextStep({ ...base, conversation_id: 'CONVERSATION' }, undefined, undefined, { lockEngine: true }), /codex_continue LEASE/);
+  const verify = { ...base, provider_not_started: true, context: { verification_of: 'SOURCE' } };
+  assert.match(nextStep(verify, undefined, undefined, { lockEngine: true }), /SOURCE.*codex_verify/);
+  assert.match(nextStep(verify), /codex_verify.*SOURCE.*engine: "codex"/);
+  const codex = nextStep({ ...base, provider_not_started: true, engine: 'codex', task_options: { engine: 'gemini', model: 'actual-model' } });
+  assert.match(codex, /Codex.*actual-model/);
+  assert.match(codex, /engine: "gemini"/);
+});
+
 test('structured status and output errors keep their original objects', async () => {
   const error = { message: 'runner unavailable', code: 'EPIPE', stderr: 'pipe closed' };
   const raw = { job_id: 'RAW-DETAIL', status: 'failed', error_kind: 'bridge_error', error };
