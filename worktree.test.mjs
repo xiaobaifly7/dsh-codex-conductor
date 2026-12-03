@@ -15,7 +15,8 @@ function repo(name) {
   const root = path.join(tmp, name, 'repo');
   mkdirSync(path.join(root, 'src'), { recursive: true });
   mkdirSync(path.join(root, 'vm'), { recursive: true });
-  writeFileSync(path.join(root, '.gitignore'), 'vm/\n*.bin\n');
+  // Ignore shared directories by name so POSIX symlinks match the Windows junction fixture.
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n');
   writeFileSync(path.join(root, 'src', 'a.txt'), 'one\ntwo\n');
   writeFileSync(path.join(root, 'vm', 'disk.vhdx'), 'shared material\n');
   writeFileSync(path.join(root, 'src', 'blob.bin'), 'ignored file\n');
@@ -44,7 +45,7 @@ test('a conversation worktree shares ignored material, merges back after a trial
   assert.equal(first.base_branch, 'main');
   assert.equal(first.path, path.join(tmp, 'flow', 'conversation-worktrees', 'repo', 'aaaa1111'));
   assert.deepEqual(first.links, ['vm']);
-  // The links are listed for git in WSL, which sees a junction as a symlink that vm/ does not ignore.
+  // Also verify the runner's explicit link exclusions, independent of the fixture's .gitignore.
   const excludes = path.join(root, '.git', 'worktrees', 'aaaa1111', 'conversation-links.exclude');
   assert.equal(readFileSync(excludes, 'utf8'), '/vm\n');
   git(first.path, '-c', `core.excludesFile=${excludes}`, 'check-ignore', '-q', 'vm');
