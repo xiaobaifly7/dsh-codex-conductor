@@ -850,13 +850,14 @@ export async function handoverBlocker(ctx, aliases, id) {
   const successors = [];
   for (let next = aliases.successor(id, links); next && next !== id && !successors.includes(next);
     next = aliases.successor(next, links)) successors.push(next);
-  const related = [...successors, ...aliases.predecessors(id, links)];
   const agents = ctx.get?.('agents');
-  const active = () => related.find(sid => {
+  // 宿主 AgentStatus 只有 idle/running；error、blocked 是 turn/end 原因，未知状态仍不放行。
+  const blocksDispatch = status => status === 'running' || !['idle', 'running'].includes(status);
+  const blocked = () => successors.find(sid => {
     const agent = agents?.get?.(sid);
-    return agent && agent.status !== 'idle';
+    return agent && blocksDispatch(agent.status);
   });
-  const busy = active();
+  const busy = blocked();
   if (busy) return busy;
   for (const successor of successors) {
     try {
@@ -866,12 +867,12 @@ export async function handoverBlocker(ctx, aliases, id) {
         if (resolved?.error?.code === 'session/not-found' && !resolved.agent) continue;
         agent = resolved?.error ? undefined : resolved?.agent;
       }
-      if (!agent || agent.status !== 'idle' ||
+      if (!agent || blocksDispatch(agent.status) ||
         ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(successor) !== true) return successor;
     } catch { return successor; }
   }
-  // resolveAgent 等待期间可能有前任/后继开始新回合，放行前再看内存状态。
-  return active();
+  // resolveAgent 等待期间后继可能开始新回合，放行前再看内存状态。
+  return blocked();
 }
 
 // 宿主 tool-jobs 在任务结束时把通知发给任务属主（交接前派出的任务属主仍是前任）：属主空闲就直接开一个新回合。

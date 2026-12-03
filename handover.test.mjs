@@ -227,7 +227,7 @@ test('handover retirement checks successor availability without changing ownersh
   }
 });
 
-test('handover retirement checks the whole chain and active predecessors', async (t) => {
+test('handover retirement checks only the successor chain', async (t) => {
   const { handoverBlocker } = await import('./handover.mjs');
   const aliases = createAliases(dir(t));
   aliases.link('A', 'B');
@@ -242,7 +242,7 @@ test('handover retirement checks the whole chain and active predecessors', async
   assert.equal(await handoverBlocker(ctx, aliases, 'A'), undefined);
   agents.get('B').status = 'running';
   assert.equal(await handoverBlocker(ctx, aliases, 'A'), 'B', 'active archived intermediate still blocks');
-  assert.equal(await handoverBlocker(ctx, aliases, 'C'), 'B', 'active predecessor blocks the tail');
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), undefined, 'active predecessor does not block the tail');
   agents.get('B').status = 'idle';
   agents.delete('B');
   registry.archivedSessionIds = [];
@@ -250,9 +250,9 @@ test('handover retirement checks the whole chain and active predecessors', async
   agents.delete('C');
   assert.equal(await handoverBlocker(ctx, aliases, 'A'), undefined, 'all missing successors release the original');
   agents.get('A').status = 'running';
-  assert.equal(await handoverBlocker(ctx, aliases, 'C'), 'A', 'a revived tail cannot dispatch beside the original');
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), undefined, 'the tail does not depend on the original activity');
   agents.get('A').status = undefined;
-  assert.equal(await handoverBlocker(ctx, aliases, 'C'), 'A', 'unknown loaded predecessor stays locked');
+  assert.equal(await handoverBlocker(ctx, aliases, 'C'), undefined, 'unknown predecessor does not block the tail');
   agents.get('A').status = 'idle';
   assert.equal(await handoverBlocker(ctx, aliases, 'C'), undefined);
 });

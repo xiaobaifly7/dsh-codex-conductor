@@ -1351,20 +1351,21 @@ const RUN = { task: '在 a.py 里修好 bug', acceptance: ['pytest 通过'], wri
 
 test('handover retirement releases only unavailable successors at the tool and message gates', async (t) => {
   const { createAliases } = await import('./handover.mjs');
-  for (const state of ['archived', 'missing', 'idle', 'running', 'archived-running', 'unknown']) {
+  for (const state of ['archived', 'archived-error-end', 'archived-blocked-end', 'missing', 'idle', 'running', 'archived-running', 'unknown']) {
     await t.test(state, async (t) => {
       const directory = mkdtempSync(path.join(tmpdir(), 'conductor-retirement-'));
       t.after(() => rmSync(directory, { recursive: true, force: true }));
       const aliases = createAliases(directory);
       const original = { ...agentAt('/repo'), id: `retirement-${state}-A`, status: 'running' };
       const successor = { ...agentAt('/repo'), id: `retirement-${state}-B`, status: state.includes('running') ? 'running' : 'idle' };
+      if (state.endsWith('-end')) successor.session.log.push({ type: 'turn/end', data: { reason: { kind: state.split('-')[1] } } });
       aliases.link(original.id, successor.id);
       const agents = new Map([[original.id, original], ...(['missing', 'unknown'].includes(state) ? [] : [[successor.id, successor]])]);
       const h = harness({ agents, config: { workspaces: ['/repo'], stateDir: directory }, services: {
         workspaceRegistry: { archivedSessionIds: state.startsWith('archived') ? [successor.id] : [] },
         sessionController: { resolveAgent: async () => ({ error: { code: state === 'missing' ? 'session/not-found' : 'host/unavailable' } }) },
       } });
-      const allowed = ['archived', 'missing'].includes(state);
+      const allowed = ['archived', 'archived-error-end', 'archived-blocked-end', 'missing'].includes(state);
       let dispatched = 0;
       for (const name of ['codex_run', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write']) {
         const result = await h.handlers['tools/execute']({ name, arguments: {}, agent: original }, async () => {
@@ -1382,21 +1383,36 @@ test('handover retirement releases only unavailable successors at the tool and m
   }
 });
 
-test('handover retirement prevents both active sessions from dispatching after a successor is archived', async (t) => {
-  const { createAliases } = await import('./handover.mjs');
-  const directory = mkdtempSync(path.join(tmpdir(), 'conductor-retirement-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const aliases = createAliases(directory);
-  const original = { ...agentAt('/repo'), id: 'retirement-concurrent-A', status: 'running' };
-  const successor = { ...agentAt('/repo'), id: 'retirement-concurrent-B', status: 'running' };
-  aliases.link(original.id, successor.id);
-  const h = harness({ config: { stateDir: directory }, agents: new Map([[original.id, original], [successor.id, successor]]),
-    services: { workspaceRegistry: { archivedSessionIds: [successor.id] } } });
-  let dispatched = 0;
-  const results = await Promise.all([original, successor].map(agent => h.handlers['tools/execute'](
-    { name: 'codex_run', arguments: {}, agent }, async () => { dispatched++; return { value: 'dispatched' }; })));
-  assert.equal(dispatched, 0, 'neither active session may dispatch while its peer is active');
-  assert.ok(results.every(result => result.isError));
+test('handover retirement never blocks successors because of predecessor activity', async (t) => {
+  const { createAliases, forwardRetiredNotices } = await import('./handover.mjs');
+  for (const scenario of ['notice-forwarding', 'handover-first-turn', 'predecessor-error', 'predecessor-unknown']) {
+    await t.test(scenario, async (t) => {
+      const directory = mkdtempSync(path.join(tmpdir(), 'conductor-retirement-'));
+      t.after(() => rmSync(directory, { recursive: true, force: true }));
+      const aliases = createAliases(directory);
+      const status = scenario === 'predecessor-error' ? 'error' : scenario === 'predecessor-unknown' ? undefined : 'running';
+      const original = { ...agentAt('/repo'), id: `retirement-${scenario}-A`, status };
+      const forwarded = [];
+      const successor = { ...agentAt('/repo'), id: `retirement-${scenario}-B`, status: 'running', inject: m => forwarded.push(m) };
+      aliases.link(original.id, successor.id);
+      const h = harness({ config: { stateDir: directory }, agents: new Map([[original.id, original], [successor.id, successor]]),
+        services: { workspaceRegistry: { archivedSessionIds: [] } } });
+      if (scenario === 'notice-forwarding') {
+        const result = await forwardRetiredNotices({ agent: original, aliases,
+          messages: [{ source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job bg-1 completed' }] }],
+          jobs: { list: () => [{ id: 'bg-1', kind: 'codex', label: 'Codex background task' }] }, resolve: async () => successor });
+        assert.equal(result.delivered, true);
+        assert.equal(forwarded.length, 1);
+      }
+      const result = await h.handlers['tools/execute']({ name: 'codex_run', arguments: {}, agent: successor },
+        async () => ({ value: 'dispatched' }));
+      assert.equal(result.value, 'dispatched', `${scenario}: the successor must remain able to dispatch`);
+      const human = { id: `human-${scenario}`, source: { kind: 'user' } };
+      const entered = await h.handlers['agent/pre-step']({ agent: successor, messages: [human] },
+        async () => ({ kind: 'enter', messages: [human] }));
+      assert.deepEqual(entered.messages, [human]);
+    });
+  }
 });
 
 const standingFailure = { step: 'ac08ef12', failures: 2, seconds: 1584, last_exit: 1, last_at: 1795050000 };

@@ -6116,7 +6116,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const fresh = (messages ?? []).filter((m) => m?.source?.kind === 'user' && !retiredNotified.has(m.id));
       if (!fresh.length) return decision;
       const successor = await handoverBlocker(ctx, aliases, agent?.id);
-      if (!successor || aliases.predecessors(agent?.id).includes(successor)) return decision;
+      if (!successor) return decision;
       if (retiredNotified.size > 1000) retiredNotified.clear();
       for (const m of fresh) retiredNotified.add(m.id);
       const at = aliases.links()[successor]?.at;
@@ -6162,10 +6162,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (['codex_run', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)) {
       const successor = await handoverBlocker(ctx, aliases, exec.agent?.id);
       if (successor) {
-        const message = aliases.predecessors(exec.agent?.id).includes(successor)
-          ? `${exec.name}: 交接链中的前任会话 ${successor} 仍有活动回合或状态不确定，暂不能同时派活或验收。请等该会话停止后再继续。`
-          : `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +
-            `请告诉用户到会话 ${successor} 继续，本会话不要再派活或验收。`;
+        const message = `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +
+          `请告诉用户到会话 ${successor} 继续，本会话不要再派活或验收。`;
         return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
       }
     }
