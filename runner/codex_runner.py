@@ -1416,7 +1416,9 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
                                     getattr(args, "agy_primary_home", None), timeout=args.timeout)
     except agy_runner.LeaseError as error:
         return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
-                "gemini_quota_kind": error.kind, "lease_error": True, **provider_failure_fields(vars(error))}
+                "gemini_quota_kind": error.kind, "lease_error": True,
+                **({"end_reason": "timeout"} if error.kind == "timeout" else {}),
+                **provider_failure_fields(vars(error))}
     # The account that ran is the one a continuation must return to, the primary's home included.
     args.agy_home = home
     account = lease.account.get("id") if isinstance(lease.account, dict) else None
@@ -1553,6 +1555,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                                 if normalized.get("type") == "thread.started":
                                     normalized = dict(normalized)
                                     normalized[id_field] = normalized.pop("thread_id")
+                                    if getattr(args, "agy_home", None):
+                                        normalized["agy_home"] = args.agy_home
                                 lines.put(((json.dumps(normalized) + "\n").encode("ascii"), received))
                         else:
                             lines.put((raw, received))
@@ -3301,7 +3305,6 @@ def execute(args, prompt, run_dir):
         base.update(scope=getattr(args, "scope", None), scope_paths=scope_args)
     started = time.time()
     args._task_timeout = args.timeout
-    task_deadline = time.monotonic() + args.timeout
     context = getattr(args, "context", None) or {}
     if gemini:
         args.context = context or None
@@ -3558,11 +3561,14 @@ def execute(args, prompt, run_dir):
         switches = 0
         last_error_kind = None
         report_only = False
+        # Lock/slot queues are outside execution time; leases and retries are inside it.
+        task_deadline = time.monotonic() + args.timeout
         while True:
             args.timeout = task_deadline - time.monotonic()
             if args.timeout <= 0:
                 return finish({**base, "status": "failed", "error_kind": "timeout", "retryable": False,
                                "error": "Task time budget exhausted", "attempts": attempt,
+                               id_field: resumable(state["thread_id"] if attempt else thread_id),
                                "duration_s": round(time.time() - started, 1), **changes(), **diff()})
             attempt += 1
             if not gemini:
@@ -3635,6 +3641,9 @@ def execute(args, prompt, run_dir):
                     last_error_kind = kind
                     base["write_denied_followup"] = True
                     continue
+            if time.monotonic() >= task_deadline:
+                kind, retryable = "timeout", False
+                state["error"] = "Task time budget exhausted"
             last_error_kind = kind
             # A fresh job whose leased account ran out of quota starts over on the next account: dsh-agy-link cooled
             # this one down on release. A continuation cannot, its conversation lives in this account's HOME; neither
@@ -3651,7 +3660,8 @@ def execute(args, prompt, run_dir):
             # A refused lease is safe to retry only when the provider provably never started; a read timeout
             # may leave an accepted request behind, even for read-only or resumed jobs.
             can_retry = (not report_only and retryable and attempt - switches <= args.retries and
-                         ((state.get("provider_not_started") and not commands_seen and not event_changes) or
+                         ((state.get("provider_not_started") and not state.get("commands") and not state.get("tools_seen")
+                           and not state.get("file_changes")) or
                           (not state.get("lease_error") and
                            (args.sandbox == "read-only" or thread_id or kind == "router_down"))))
             details = provider_failure_fields(state)
@@ -4039,11 +4049,13 @@ def task_options(task):
     return options
 
 
-def job_metadata(job_dir, task=None, finished_at=None, thread_id=None, *, conversation_id=None, resolve=None):
+def job_metadata(job_dir, task=None, finished_at=None, thread_id=None, *, conversation_id=None, agy_home=None, resolve=None):
     resolve = resolve or os.path.realpath
     task = task_record(job_dir) if task is None else task
     meta = {"context": task.get("context"), "sandbox": task.get("sandbox"), "scope": task.get("scope")}
     meta["task_options"] = task_options(task)
+    if agy_home:
+        meta["task_options"]["agy_home"] = agy_home
     if task.get("cwd"):
         meta["cwd"] = resolve(local_path(task["cwd"]))
         if task.get("scope"):
@@ -4052,7 +4064,7 @@ def job_metadata(job_dir, task=None, finished_at=None, thread_id=None, *, conver
     id_field = "conversation_id" if gemini else "thread_id"
     provider_id = conversation_id if gemini else thread_id
     if not provider_id and (gemini or task.get("sandbox") not in (None, "read-only")):
-        provider_id = started_thread(job_dir / "events.jsonl", id_field)
+        provider_id = started_thread(job_dir / "events.jsonl", id_field, (agy_home or task.get("agy_home")) if gemini else None)
     meta[id_field] = provider_id or task.get("resume")
     args_file = job_dir / "args.json"
     if finished_at is not None and args_file.exists():
@@ -4389,7 +4401,8 @@ def enriched_status(job_id, job_dir, value, record=None):
     finished = (job_dir / "result.json").stat().st_mtime if (job_dir / "result.json").exists() else None
     metadata = record["metadata"] if record is not None else job_metadata(job_dir, finished_at=finished,
                                                                          thread_id=value.get("thread_id"),
-                                                                         conversation_id=value.get("conversation_id"))
+                                                                         conversation_id=value.get("conversation_id"),
+                                                                         agy_home=(value.get("task_options") or {}).get("agy_home"))
     result = {**metadata, **diff_fields(job_dir), **value, "job_id": job_id}
     if finished is None and "repeat_guard" not in result:
         result["repeat_guard"] = job_repeat_guard(job_dir)
@@ -4777,7 +4790,8 @@ def matching_jobs(args, *, page_dates=None):
                     record["metadata"] = job_metadata(job_dir, task=record["task"],
                                                      finished_at=result_file.stat().st_mtime if result_file.exists() else None,
                                                      thread_id=value.get("thread_id"),
-                                                     conversation_id=value.get("conversation_id"), resolve=resolve)
+                                                     conversation_id=value.get("conversation_id"),
+                                                     agy_home=(value.get("task_options") or {}).get("agy_home"), resolve=resolve)
                     value = {**record["metadata"], **(record["result"] if record["result"] is not None else {})}
                 except (OSError, ValueError, TypeError):
                     record = None
@@ -5231,7 +5245,7 @@ def worker_died(job_id, job_dir, task=None):
     id_field = "conversation_id" if gemini else "thread_id"
     provider_id = task.get("resume")
     if gemini or task.get("sandbox") != "read-only":
-        provider_id = started_thread(job_dir / "events.jsonl", id_field) or provider_id
+        provider_id = started_thread(job_dir / "events.jsonl", id_field, task.get("agy_home") if gemini else None) or provider_id
     result = {"job_id": job_id, "status": "failed", "error_kind": "worker_died", "retryable": True,
               "error": "The runner worker exited without writing a result (WSL restart or crash).",
               "sandbox": task.get("sandbox"), id_field: provider_id, "log_dir": str(job_dir)}
@@ -5244,7 +5258,9 @@ def worker_died(job_id, job_dir, task=None):
     return result
 
 
-def started_thread(events, id_field="thread_id"):
+def started_thread(events, id_field="thread_id", agy_home=None):
+    last = matching = None
+    tagged = False
     try:
         with open(events, "rb") as f:
             for raw in f:
@@ -5253,10 +5269,16 @@ def started_thread(events, id_field="thread_id"):
                 except ValueError:
                     continue
                 if isinstance(ev, dict) and ev.get("type") == "thread.started" and ev.get(id_field):
-                    return ev[id_field]
+                    if id_field != "conversation_id":
+                        return ev[id_field]
+                    last = ev[id_field]
+                    if home := ev.get("agy_home"):
+                        tagged = True
+                        if agy_home and normalized_path(home) == normalized_path(agy_home):
+                            matching = last
     except OSError:
         pass
-    return None
+    return matching if agy_home and tagged else last
 
 
 def gemini_admission(args):
@@ -5801,7 +5823,8 @@ def main():
             result = {"status": "failed", "error_kind": "runner_error", "error": repr(e), "retryable": False}
         try:
             result = {**job_metadata(job_dir, thread_id=result.get("thread_id"),
-                                     conversation_id=result.get("conversation_id")), **result}
+                                     conversation_id=result.get("conversation_id"),
+                                     agy_home=(result.get("task_options") or {}).get("agy_home")), **result}
             result.update(review_summary(result))
             write_task_result(task, job_dir, result)
         except Exception as e:

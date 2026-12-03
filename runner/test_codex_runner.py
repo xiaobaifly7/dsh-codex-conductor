@@ -3740,6 +3740,17 @@ class RunnerTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
+    def test_gemini_conversation_event_records_its_account_home(self):
+        argv, env, _ = self.fake_gemini()
+        account_home = str(Path(self.tmp.name) / "account-B")
+        result = self.invoke(*argv, "--agy-home", account_home, "--retries", "0", env=env)
+        self.assertEqual(result["status"], "completed", result)
+        events = [json.loads(line) for line in (Path(result["log_dir"]) / "events.jsonl").read_text("utf-8").splitlines()]
+        started = next(event for event in events if event.get("type") == "thread.started")
+        self.assertEqual(started.get("agy_home"), account_home)
+        self.assertEqual(started["conversation_id"], result["conversation_id"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_report_metadata_output_and_resume(self):
         argv, env, call = self.fake_gemini()
         prompt = '核对 `%PATH%`、引号和换行\n第二行'
@@ -9207,6 +9218,137 @@ class ProviderRetryTests(unittest.TestCase):
         self.assertEqual((len(calls), sleeps), (1, []))
         for key in ("lease_code", "lease_reason", "retry_after_ms", "recovery_at", "provider_not_started"):
             self.assertEqual(result[key], failure[key])
+
+
+class ProviderReworkTests(unittest.TestCase):
+    def execute_scenario(self, action, queue=None):
+        import codex_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cwd = root / "work"
+            cwd.mkdir()
+            parser = runner.Parser()
+            runner.add_task_arguments(parser)
+            args = parser.parse_args(["--cwd", str(cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                                      "--agy-pool", str(root / "pool.json"), "--sandbox", "workspace-write",
+                                      "--timeout", "60", "--retries", "2", "--backoff", "0"])
+            if queue == "slot":
+                args.max_engine_running = 1
+            calls, clock = [], [1000.0]
+            acquire = runner.acquire_write_lock
+            queued = False
+            def lock(path):
+                nonlocal queued
+                if queue == "lock" and not queued:
+                    queued = True
+                    clock[0] += 61
+                return acquire(path)
+            def slot(*unused):
+                clock[0] += 61
+                return mock.Mock()
+            def attempt(options, prompt, run_dir, thread_id, repeat_guard=None):
+                calls.append({"timeout": options.timeout, "thread": thread_id, "home": options.agy_home})
+                return action(options, runner.attempt_state(thread_id), calls, clock, run_dir)
+            run_dir = root / "job"
+            with mock.patch.object(runner, "HOME", root / "home"), \
+                    mock.patch.object(runner, "acquire_write_lock", side_effect=lock), \
+                    mock.patch.object(runner, "wait_for_engine_slot", side_effect=slot), \
+                    mock.patch.object(runner, "run_attempt", side_effect=attempt), \
+                    mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(runner.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+                result = runner.execute(args, "original task", run_dir)
+            return result, calls
+
+    def test_short_lease_budget_returns_timeout_without_provider_or_http(self):
+        import agy_runner
+        import codex_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            options = SimpleNamespace(engine="gemini", agy_pool=str(Path(directory) / "pool.json"),
+                                      model="Neon", agy_home=None, agy_proxy=None, timeout=2)
+            with mock.patch.object(agy_runner.AccountLease, "_post", return_value=(400, {
+                    "ok": False, "code": "invalid_request", "error": "waitMs must be positive"})) as post, \
+                    mock.patch.object(runner, "run_process") as process:
+                state = runner.run_attempt(options, "task", Path(directory), None)
+            self.assertEqual(runner.classify(state, Path(directory)), ("timeout", False))
+            self.assertTrue(state["provider_not_started"])
+            post.assert_not_called()
+            process.assert_not_called()
+
+    def test_write_lock_and_slot_queues_do_not_consume_execution_budget(self):
+        def complete(options, state, calls, clock, run_dir):
+            return {**state, "completed": True, "last_text": "done"}
+        for queue in ("lock", "slot"):
+            with self.subTest(queue=queue):
+                result, calls = self.execute_scenario(complete, queue)
+                self.assertEqual(result["status"], "completed", result)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["timeout"], 60)
+
+    def test_budget_after_account_switch_keeps_current_conversation_and_home(self):
+        def quota(options, state, calls, clock, run_dir):
+            account = "A" if len(calls) == 1 else "B"
+            options.agy_home = "account-" + account
+            with (run_dir / "events.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"type": "thread.started", "conversation_id": "conversation-" + account,
+                                         "agy_home": options.agy_home}) + "\n")
+            clock[0] += 40
+            return {**state, "thread_id": "conversation-" + account, "failed": True, "engine": "gemini",
+                    "gemini_quota_kind": "provider_permanent", "agy_leased": True, "prompt_delivered": True,
+                    "error": "quota exhausted"}
+        result, calls = self.execute_scenario(quota)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["error_kind"], "timeout")
+        self.assertEqual(result.get("conversation_id"), "conversation-B")
+        self.assertEqual(result["task_options"].get("agy_home"), "account-B")
+
+    def test_metadata_recovers_last_conversation_for_selected_account(self):
+        import codex_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            events = [
+                {"type": "thread.started", "conversation_id": "conversation-A", "agy_home": "account-A"},
+                {"type": "thread.started", "conversation_id": "conversation-B", "agy_home": "account-B"},
+                {"type": "thread.started", "conversation_id": "conversation-A-later", "agy_home": "account-A"},
+            ]
+            (root / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+            task = {"engine": "gemini", "agy_home": "account-B", "sandbox": "workspace-write"}
+            meta = runner.job_metadata(root, task=task)
+            self.assertEqual(meta["conversation_id"], "conversation-B")
+            self.assertEqual(meta["task_options"]["agy_home"], "account-B")
+            task["agy_home"] = "account-C"
+            self.assertIsNone(runner.job_metadata(root, task=task)["conversation_id"])
+
+    def test_status_recovery_uses_result_account_after_switch(self):
+        import codex_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = {"engine": "gemini", "agy_home": "account-A", "sandbox": "workspace-write"}
+            (root / "args.json").write_text(json.dumps(task), encoding="utf-8")
+            events = [{"type": "thread.started", "conversation_id": "conversation-" + account,
+                       "agy_home": "account-" + account} for account in ("A", "B")]
+            (root / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+            value = {"status": "failed", "error_kind": "timeout", "task_options": {"engine": "gemini", "agy_home": "account-B"}}
+            result = runner.enriched_status("example", root, value)
+            self.assertEqual((result["conversation_id"], result["task_options"]["agy_home"]),
+                             ("conversation-B", "account-B"))
+
+    def test_prestart_refusal_after_executed_round_resumes_same_conversation(self):
+        def rounds(options, state, calls, clock, run_dir):
+            if len(calls) == 1:
+                options.agy_home = "account-A"
+                return {**state, "engine": "gemini", "failed": True, "thread_id": "conversation-A",
+                        "end_reason": "reconnect_timeout", "commands": 1, "tools_seen": 1,
+                        "file_changes": [("output.txt", "modified")], "prompt_delivered": True}
+            if len(calls) == 2:
+                return {**state, "engine": "gemini", "failed": True, "lease_error": True,
+                        "provider_not_started": True, "lease_code": "shutting_down",
+                        "gemini_quota_kind": "transient", "error": "shutting_down"}
+            return {**state, "completed": True, "last_text": "done"}
+        result, calls = self.execute_scenario(rounds)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([call["thread"] for call in calls], [None, "conversation-A", "conversation-A"])
+        self.assertEqual([call["home"] for call in calls], [None, "account-A", "account-A"])
 
 
 class TerminalFailureTests(unittest.TestCase):

@@ -293,22 +293,43 @@ class LeaseTests(unittest.TestCase):
 
     def test_lease_acquire_caps_wait_and_http_timeout_to_remaining_budget(self):
         for timeout, wait_ms, expected_wait, expected_http in (
-                (2, 600_000, 0, 2), (12, 600_000, 7000, 12), (12, 1000, 1000, 6),
+                (5.001, 600_000, 1, 5.001), (12, 600_000, 7000, 12), (12, 1000, 1000, 6),
                 (1000, 900_000, 600_000, 605)):
             with self.subTest(timeout=timeout, wait_ms=wait_ms), mock.patch.object(
                     agy_runner.AccountLease, "_post", return_value=(503, {"ok": False, "code": "shutting_down"})) as post, \
                     mock.patch.object(agy_runner.time, "monotonic", return_value=100):
                 with self.assertRaises(agy_runner.LeaseError):
                     self.lease().acquire(None, None, None, wait_ms=wait_ms, timeout=timeout)
-                self.assertEqual(post.call_args.args[1]["waitMs"], expected_wait)
+                self.assertAlmostEqual(post.call_args.args[1]["waitMs"], expected_wait)
                 self.assertEqual(post.call_args.args[2], expected_http)
 
-    def test_expired_lease_budget_does_not_send_acquire(self):
-        with mock.patch.object(agy_runner.AccountLease, "_post") as post:
-            with self.assertRaises(agy_runner.LeaseError) as caught:
-                self.lease().acquire(None, None, None, timeout=0)
-            self.assertTrue(caught.exception.provider_not_started)
-            post.assert_not_called()
+    def test_insufficient_lease_budget_does_not_send_acquire(self):
+        link = self.link()
+        for timeout in (-1, 0, 2, 5):
+            with self.subTest(timeout=timeout), mock.patch.object(
+                    agy_runner.time, "monotonic", return_value=100):
+                link.calls.clear()
+                link.replies["acquire"] = [(400, {"ok": False, "code": "invalid_request",
+                                                 "error": "waitMs must be positive"})]
+                with self.assertRaises(agy_runner.LeaseError) as caught:
+                    self.lease().acquire(None, None, None, timeout=timeout)
+                self.assertEqual(link.calls, [])
+                self.assertEqual(caught.exception.kind, "timeout")
+                self.assertTrue(caught.exception.provider_not_started)
+                self.assertIn("budget", str(caught.exception))
+                self.assertEqual(link.leases, {})
+
+    def test_invalid_request_is_a_request_failure_not_an_account_failure(self):
+        link = self.link()
+        link.replies["acquire"] = [(400, {"ok": False, "code": "invalid_request",
+                                         "error": "waitMs must be positive"})]
+        with self.assertRaises(agy_runner.LeaseError) as caught:
+            self.lease().acquire(None, None, None)
+        self.assertEqual(caught.exception.kind, "bad_arguments")
+        self.assertTrue(caught.exception.provider_not_started)
+        self.assertEqual(caught.exception.lease_code, "invalid_request")
+        self.assertEqual(link.routes_called(), ["acquire"])
+        self.assertEqual(link.leases, {})
 
     def test_http_timeout_subtracts_connect_and_request_time(self):
         self.link()

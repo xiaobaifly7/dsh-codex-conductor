@@ -249,7 +249,7 @@ class LeaseUnavailable(Exception):
 
 
 class LeaseError(Exception):
-    """The lease API answered without an account. kind is the attempt's quota kind (transient or provider_permanent).
+    """Lease acquisition failed. kind distinguishes timeout, bad_arguments and provider quota errors.
     unreached: dsh-agy-link never accepted the connection in time, as opposed to a refusal, a slot_timeout or no answer.
     provider_not_started is proven by an acquire refusal or a connection never made; read timeouts are uncertain.
     lease_reason preserves upstream error/reason/reasons/details; recovery_at preserves recoveryAt or derives epoch ms.
@@ -376,8 +376,8 @@ class AccountLease:
     def _acquire(self, pin, wait_ms, timeout=None):
         request_timeout = wait_ms / 1000 + LINK_TIMEOUT
         if timeout is not None:
-            if timeout <= 0:
-                raise LeaseError("lease acquisition budget expired; agy was not started", "transient",
+            if timeout <= LINK_TIMEOUT:
+                raise LeaseError("lease acquisition budget exhausted; agy was not started", "timeout",
                                  provider_not_started=True)
             wait_ms = min(wait_ms, LEASE_WAIT_MS, max(0, (timeout - LINK_TIMEOUT) * 1000))
             request_timeout = min(timeout, wait_ms / 1000 + LINK_TIMEOUT)
@@ -406,7 +406,9 @@ class AccountLease:
                              r"|sign(?: the primary account| (?:it|this account))? in again",
                              json.dumps(reason), re.I)
         kind = "provider_permanent"
-        if not terminal:
+        if code == "invalid_request":
+            kind = "bad_arguments"
+        elif not terminal:
             if code in ("slot_timeout", "shutting_down", "slot_error"):
                 kind = "transient"
             elif code in ("no_account", "account_unavailable") and delay is not None:

@@ -490,7 +490,8 @@ test('Gemini provider failure tells the planner how to redispatch on Codex', asy
     const locked = nextStep({ ...failure, job_id: 'JOB-1', context: { verification_of } }, undefined, undefined, { lockEngine: true });
     assert.match(locked, /model not available.*执行端已锁定为 Gemini.*不要再派新任务：先向用户说明原因/);
     assert.doesNotMatch(locked, /engine: "codex"/);
-    assert.match(locked, verification_of ? /对原任务 SOURCE-1 重新 codex_verify/ : /codex_continue JOB-1 续接/);
+    assert.match(locked, verification_of ? /对原任务 SOURCE-1 重新 codex_verify/ : /codex_run.*builds_on: \["JOB-1"\]/);
+    if (!verification_of) assert.doesNotMatch(locked, /codex_continue/);
   }
   const lockedRun = harness({ config: { gemini, lockEngine: true, defaultEngine: 'gemini' }, verificationResult: failure });
   assert.match((await lockedRun.verify()).next, /执行端已锁定为 Gemini/);

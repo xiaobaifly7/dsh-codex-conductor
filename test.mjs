@@ -14,6 +14,7 @@ import { readOnlyCommand, splitCommand, decide, normPath, validateRun, composePr
 import { createPanelApi, PANEL_PATH } from './panel.mjs';
 import { wslPath, GEMINI_CHECK_HINT, GEMINI_READ_DENY } from './guard.mjs';
 import { prepareNativeTest } from './runner/native-test-config.mjs';
+import { prepareContinuation } from './workflow.mjs';
 import './panel.test.mjs';
 import './resume.test.mjs';
 import './planner.test.mjs';
@@ -11322,10 +11323,42 @@ test('provider receipt: numeric recovery time is shown as ISO UTC', () => {
   }
 });
 
-test('provider receipt: unmarked permanent failures keep legacy locked continuation advice', () => {
+for (const [label, failure] of [
+  ['shutting_down', { error_kind: 'transient', lease_code: 'shutting_down', retry_after_ms: 1500 }],
+  ['permanent with recovery', { error_kind: 'provider_permanent', retry_after_ms: 301000 }],
+  ['unmarked permanent', { error_kind: 'provider_permanent' }],
+]) {
+  for (const report of ['missing', 'invalid', 'valid']) {
+    test(`provider receipt: ${label} ${report} report agrees with prepareContinuation`, () => {
+      const source = workflowSource('implementation');
+      const value = withReport({ ...source, status: 'failed', thread_id: undefined,
+        engine: 'gemini', conversation_id: 'CONVERSATION', error: 'provider unavailable', ...failure,
+        structured: report === 'missing' ? undefined : report === 'invalid' ? { summary: 'partial' } : source.structured });
+      const prepared = prepareContinuation(value, {}, 'S1');
+      const next = nextStep(value, undefined, undefined, { lockEngine: true });
+      assert.equal(prepared.ready, report === 'valid', prepared.next);
+      if (prepared.ready) {
+        assert.match(next, /codex_continue PARENT/);
+        assert.equal(prepared.args.conversation_id, 'CONVERSATION');
+        assert.equal(prepared.task, source.context.task);
+        assert.deepEqual(prepared.args.acceptance, source.context.acceptance);
+      } else {
+        assert.match(prepared.next, /报告无效或缺失/);
+        assert.match(next, /codex_run/);
+        assert.match(next, /原任务书/);
+        assert.match(next, /原授权/);
+        assert.match(next, /builds_on:\s*\["PARENT"\]/);
+        assert.doesNotMatch(next, /codex_continue|engine: "codex"/);
+      }
+    });
+  }
+}
+
+test('provider receipt: unmarked permanent failures without reports require a new run', () => {
   const next = nextStep({ status: 'failed', job_id: 'JOB-1', error_kind: 'provider_permanent',
     error: 'quota exhausted' }, undefined, undefined, { lockEngine: true });
-  assert.match(next, /恢复后用 codex_continue JOB-1/);
+  assert.match(next, /codex_run/);
+  assert.doesNotMatch(next, /codex_continue/);
 });
 
 test('provider receipt: out-of-range recovery timestamp remains unknown', () => {
@@ -11340,12 +11373,13 @@ test('provider receipt: started permanent quota failure retains server recovery 
   undefined, undefined, { lockEngine: true });
   assert.match(next, /301000/);
   assert.match(next, /2026-12-04T13:00:00Z/);
-  assert.match(next, /codex_continue QUOTA/);
+  assert.match(next, /codex_run/);
+  assert.doesNotMatch(next, /codex_continue/);
 });
 
-test('provider receipt: locked continuation requires a conversation and verification retains its target', () => {
+test('provider receipt: locked continuation requires a report and verification retains its target', () => {
   const base = { job_id: 'LEASE', status: 'failed', error_kind: 'provider_permanent', engine: 'gemini', error: 'quota exhausted' };
-  assert.match(nextStep({ ...base, conversation_id: 'CONVERSATION' }, undefined, undefined, { lockEngine: true }), /codex_continue LEASE/);
+  assert.match(nextStep({ ...base, conversation_id: 'CONVERSATION' }, undefined, undefined, { lockEngine: true }), /codex_run/);
   const verify = { ...base, provider_not_started: true, context: { verification_of: 'SOURCE' } };
   assert.match(nextStep(verify, undefined, undefined, { lockEngine: true }), /SOURCE.*codex_verify/);
   assert.match(nextStep(verify), /codex_verify.*SOURCE.*engine: "codex"/);

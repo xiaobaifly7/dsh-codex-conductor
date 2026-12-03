@@ -1071,6 +1071,12 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       '向用户汇报写“核验通过但结果为空”，并说明缺了什么，不要说成验收全部通过。'
       : emptyState(value)?.unclear ? `注意：报告概述里既有取到 0 的说法又有其他计数（「${emptyState(value).unclear.slice(0, 80)}」），插件判断不了这一单是不是空结果；` +
         '向用户汇报前先核对产物里实际取到的条数。' : '');
+  const providerRetry = (jobEngine(value) === 'gemini' ? value.conversation_id : value.thread_id) &&
+    validReport(Object.hasOwn(value, 'report') ? value.report : value.structured) &&
+    value.report_status !== 'invalid' && value.verification_status !== 'invalid'
+    ? `用 codex_continue ${value.job_id ?? ''} 续接，只补缺项。`
+    : '先核对已有产物，保留原任务书、验收标准、cwd、scope 和原授权，用 codex_run 重新派单' +
+      `（builds_on: ${JSON.stringify(value.job_id ? [value.job_id] : [])}），只补缺项，不传 resume。`;
   if ((value.status === 'running' && value.phase === 'retry_wait') ||
       (value.status === 'failed' && ((value.error_kind === 'provider_permanent' &&
         (value.provider_not_started === true || value.retry_after_ms != null || value.recovery_at)) || value.lease_code ||
@@ -1092,11 +1098,9 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       (value.lease_code === 'no_account' ? '恢复时间前不要再按同引擎、同模型、同原因派单；' +
         (recovery ? '到时先确认账号恢复可用。' : '等待条件改变或账号恢复并确认可用后再派单。') : '');
     if (waiting) return receipt + waitForJob(value.job_id);
-    const continuation = engine === 'gemini' ? value.conversation_id : value.thread_id;
     const retry = target ? `再对原任务 ${target} 重新 codex_verify。`
-      : continuation ? `用 codex_continue ${value.job_id ?? ''} 续接，只补缺项。`
-        : '按原授权用 codex_run 重新派单，只补缺项。';
-    // 锁定引擎时改传 engine 不生效；未建立会话的任务只能重新派单。
+      : providerRetry;
+    // 锁定引擎时改传 engine 不生效；缺少会话或有效报告时只能重新派单。
     if (lockEngine) return receipt + `执行端已锁定为 ${label}，改传 engine 不会生效。` +
       '故障解除前不要再派新任务：先向用户说明原因，恢复后' + retry;
     if (value.error_kind === 'provider_permanent') {
@@ -1112,7 +1116,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     // 执行端锁定 Gemini 时改传 engine 不生效，照旧建议换 Codex 只会让规划端接着派注定失败的 Gemini 任务。
     if (lockEngine) return `Gemini 提供方无法执行：${errorText(value.error ?? '请核对账号、模型和额度').slice(0, 300)}。` +
       '执行端已锁定为 Gemini，改传 engine 不会生效。额度或账号恢复前不要再派新任务：先向用户说明原因，' +
-      (target ? `恢复后再对原任务 ${target} 重新 codex_verify。` : `恢复后用 codex_continue ${value.job_id ?? ''} 续接，只补缺项。`);
+      (target ? `恢复后再对原任务 ${target} 重新 codex_verify。` : `恢复后${providerRetry}`);
     return `Gemini 提供方无法执行：${errorText(value.error ?? '请核对账号、模型和额度').slice(0, 300)}。` +
       (target ? `用 codex_verify 对 ${target} 显式传 engine: "codex" 重新核验。`
         : '先核对已有产物，再按原授权用 codex_run 显式传 engine: "codex" 重新派单，只补缺项。');
