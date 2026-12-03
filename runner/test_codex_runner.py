@@ -5223,6 +5223,7 @@ class RunnerTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_error_classification_from_stderr_and_events(self):
+        # Classification runs once; ProviderRetryTests checks real delay selection with a virtual clock.
         argv, env, _ = self.fake_gemini(mode="provider_error")
         retry_info = {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "56s"}
         minute_quota = {
@@ -5270,17 +5271,18 @@ class RunnerTests(unittest.TestCase):
         ):
             for mode in ("stderr_error", "provider_error"):
                 with self.subTest(error=error, mode=mode):
-                    result = self.invoke(*argv, "--retries", "1", env={
+                    result = self.invoke(*argv, "--retries", "0", env={
                         **env, "FAKE_AGY_ERROR": json.dumps(error), "FAKE_AGY_MODE": mode,
                     })
                     self.assertEqual((result["status"], result["error_kind"], result["retryable"], result["attempts"]),
-                                     ("failed", kind, retryable, 2 if retryable else 1))
+                                     ("failed", kind, retryable, 1))
                     self.assertIn(error["message"] if isinstance(error, dict) else error, result["error"])
                     if isinstance(error, dict) and (status := error.get("code", error.get("status"))):
                         self.assertIn(str(status), result["error"])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_official_google_quota_cases_from_stderr_and_events(self):
+        # Classification runs once; ProviderRetryTests checks real delay selection with a virtual clock.
         argv, env, _ = self.fake_gemini()
 
         def api_error(code, message, *details):
@@ -5386,15 +5388,15 @@ class RunnerTests(unittest.TestCase):
             kind = "transient" if retryable else "provider_permanent"
             for mode in ("stderr_error", "provider_error"):
                 with self.subTest(case=case, mode=mode):
-                    result = self.invoke(*argv, "--retries", "1", env={
+                    result = self.invoke(*argv, "--retries", "0", env={
                         **env, "FAKE_AGY_ERROR": json.dumps(error), "FAKE_AGY_MODE": mode,
                     })
                     self.assertEqual((result["status"], result["error_kind"], result["retryable"], result["attempts"]),
-                                     ("failed", kind, retryable, 2 if retryable else 1))
+                                     ("failed", kind, retryable, 1))
                     if isinstance(error, dict) and error.get("code") == 500:
                         lines = (Path(result["log_dir"]) / "events.jsonl").read_text("utf-8").splitlines()
                         failed = [event["error"] for event in map(json.loads, lines) if event["type"] == "turn.failed"]
-                        self.assertEqual(len(failed), 2)
+                        self.assertEqual(len(failed), 1)
                         self.assertTrue(all("quota_kind" not in event for event in failed))
 
     def test_gemini_fallback_check_allows_host_mode_with_only_non_tool_events(self):
