@@ -2058,7 +2058,7 @@ test('stopping the successor while its handover prompt is running must not creat
   });
 
   for (const broken of ['{', '{"links":[]}', '{"links":{"new":null}}', '{"links":{"new":{"from":123}}}', '{"links":{"new":{"from":"new"}}}']) {
-    test(`unreadable handover rejects every write source and owner check: ${broken}`, async t => {
+    test(`unreadable handover rejects every write source but queries use no handover without a backup: ${broken}`, async t => {
       const root = directory(t), aliases = createAliases(root);
       writeFileSync(aliases.file, broken);
       for (const origin of ['auto', 'panel', 'confirm', 'tool', 'file', undefined]) {
@@ -2069,10 +2069,12 @@ test('stopping the successor while its handover prompt is running must not creat
         assert.throws(write, /交接状态不可读/);
         assert.equal(readFileSync(aliases.file, 'utf8'), broken);
       }
-      for (const check of [() => aliases.owners('old'), () => aliases.successor('old'), () => aliases.predecessors('new'), () => aliases.links()]) {
-        assert.throws(check, /交接状态不可读/);
-      }
-      await assert.rejects(() => handoverBlocker({ get: () => undefined }, aliases, 'old'), /交接状态不可读/);
+      assert.deepEqual(aliases.owners('old'), ['old']);
+      assert.equal(aliases.successor('old'), undefined);
+      assert.deepEqual(aliases.predecessors('new'), []);
+      assert.deepEqual(aliases.links(), {});
+      assert.match(aliases.warning(), /无最后完好版本，按无交接判断/);
+      assert.equal(await handoverBlocker({ get: () => undefined }, aliases, 'old'), undefined);
       assert.equal(readFileSync(aliases.file, 'utf8'), broken);
       const result = await handOver({ get: () => undefined }, { aliases, directory: root }, { from: 'old', to: 'new', origin: 'panel' });
       assert.equal(result.reason, 'links_unreadable');
@@ -2102,3 +2104,67 @@ test('stopping the successor while its handover prompt is running must not creat
     assert.match(auto.snapshot([suggestion]).suggestions[0].blocked, /不可读/);
   });
 }
+
+test('revision 7 uses last-good links for queries while corrupt primary still refuses writes', async t => {
+  const warnings = [], root = dir(t), aliases = createAliases(root, { warn: message => warnings.push(message) });
+  aliases.link('old', 'new', { toTurns: 0 });
+  const snapshot = readFileSync(aliases.file, 'utf8');
+  assert.deepEqual(JSON.parse(readFileSync(`${aliases.file}.last-good`, 'utf8')), JSON.parse(snapshot));
+  writeFileSync(aliases.file, '{');
+  assert.deepEqual(aliases.owners('new'), ['new', 'old']);
+  assert.match(aliases.warning(), /交接状态文件不可读，按最后完好版本判断/);
+  assert.deepEqual(warnings, ['交接状态文件不可读，按最后完好版本判断']);
+  const restarted = createAliases(root);
+  assert.equal(restarted.successor('old'), 'new');
+  assert.match(restarted.warning(), /最后完好版本/);
+  for (const write of [() => restarted.link('other', 'next'), () => restarted.annotate('new', { delivered: true }),
+    () => restarted.unlink('old', 'new')]) assert.throws(write, /交接状态不可读/);
+  const { handOver } = await import('./handover.mjs');
+  assert.equal((await handOver({ get: () => undefined }, { aliases: restarted }, { revert: { from: 'old', to: 'new' }, force: true })).reason, 'links_unreadable');
+  assert.equal(readFileSync(aliases.file, 'utf8'), '{');
+  assert.equal(readFileSync(`${aliases.file}.last-good`, 'utf8'), snapshot);
+  rmSync(`${aliases.file}.last-good`);
+  assert.deepEqual(aliases.owners('new'), ['new', 'old'], 'the running instance retains its last good snapshot');
+  const empty = createAliases(root);
+  assert.deepEqual(empty.owners('new'), ['new']);
+  assert.match(empty.warning(), /交接状态文件不可读.*无.*完好.*按无交接/);
+  writeFileSync(aliases.file, '{"links":{}}');
+  assert.deepEqual(aliases.owners('new'), ['new']);
+  assert.equal(aliases.warning(), undefined);
+});
+
+test('revision 9 refuses malformed revert counts unless force is explicit', async t => {
+  const { handOver } = await import('./handover.mjs');
+  for (const toTurns of ['bad', null, -1, 0.5, 9007199254740992]) {
+    const aliases = createAliases(dir(t));
+    aliases.link('old', 'new', { toTurns, toMessages: 0 });
+    const ctx = { get: key => key === 'sessionController' ? {
+      resolveAgent: async id => ({ agent: { id, status: 'idle', session: { log: [] } } }),
+    } : undefined };
+    const request = { revert: { from: 'old', to: 'new' } };
+    const result = await handOver(ctx, { aliases }, request);
+    assert.equal(result.reason, 'invalid_revert_counts', String(toTurns));
+    assert.equal(aliases.successor('old'), 'new');
+    assert.equal((await handOver(ctx, { aliases }, { ...request, force: true })).status, 'reverted');
+  }
+});
+
+test('revision 1 archived successor holds notices without resolving or sending', async t => {
+  const { forwardRetiredNotices } = await import('./handover.mjs');
+  const aliases = createAliases(dir(t));
+  aliases.link('old', 'new');
+  let resolves = 0;
+  const held = [], message = { id: 'original-id', role: 'user', source: { kind: 'tool-jobs', form: 'notice' },
+    content: [{ type: 'text', text: 'background job one completed' }] };
+  const args = { agent: { id: 'old' }, aliases, messages: [message],
+    jobs: { list: () => [{ id: 'one', kind: 'codex', label: 'Codex one' }] },
+    archived: id => id === 'new',
+    resolve: async () => { resolves++; return { id: 'new', status: 'idle', followup: () => assert.fail('archived target must not receive') }; },
+    hold: (target, notice) => { held.push([target.id, notice]); return true; } };
+  const result = await forwardRetiredNotices(args);
+  assert.equal(resolves, 0);
+  assert.deepEqual(held, [['new', message]]);
+  assert.deepEqual([result.held, result.reject], [1, true]);
+  const failed = await forwardRetiredNotices({ ...args, hold: () => false });
+  assert.deepEqual([failed.held, failed.reject, failed.consumedIds], [0, false, []]);
+});

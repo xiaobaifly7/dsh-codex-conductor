@@ -45,8 +45,10 @@ export function prepareReview(args, source) {
   const checkFields = (value, allowed, location = '') => {
     for (const key of Object.keys(value).filter(k => !allowed.includes(k))) {
       const field = location ? `${location}.${key}` : key;
-      const evidence = location && allowed.includes('evidence') ? `${location}.evidence` : 'criteria[i].evidence';
+      const evidence = location.startsWith('blockers[') ? `${location}.message（阻塞事实）或 ${location}.resolution（处理方案）`
+        : location && allowed.includes('evidence') ? `${location}.evidence` : 'criteria[i].evidence';
       const hint = key === 'must_verify_note' || key === 'evidence_note' ? `依据写进 ${evidence}`
+        : key === 'criterion' && location.startsWith('criteria[') ? `附带条文与 index ${value.index} 不一致；核对后删除 criterion 或更正 index`
         : key === 'expected_blocked' ? '实际阻塞写进 criteria[i].status="blocked" 和 criteria[i].evidence；活动阻塞写进 blockers；派单预期使用 codex_run/codex_continue 的 expect_blocked'
         : key === 'task_note' ? '复核补充写进 notes；任务说明写进 codex_run.task'
         : `删除 ${field}；${location || '顶层'}只接受 ${allowed.join('、')}，补充说明写进 notes`;
@@ -109,6 +111,8 @@ export function prepareReview(args, source) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { problems.push(`criteria 第 ${n + 1} 项不是对象`); return raw; }
       const { criterion, ...c } = raw;
       c.index = asInt(c.index);
+      if (raw.index != null && Object.hasOwn(raw, 'criterion') &&
+          (!acceptance || !nonempty(criterion) || label(acceptance[c.index - 1]).trim() !== criterion.trim())) c.criterion = criterion;
       if (c.index == null && acceptance) {
         const hits = acceptance.flatMap((a, i) => (nonempty(criterion) && label(a).trim() === criterion.trim() ? [i + 1] : []));
         if (hits.length === 1) { c.index = hits[0]; fixed.push(`criteria 第 ${n + 1} 项按条文对齐到 index ${hits[0]}`); }

@@ -493,3 +493,39 @@ test('pipeline: a cancelled upstream that left changes asks its downstream to re
     assert.equal(prepared.review.status, 'needs_changes');
   });
 }
+
+test('review field counterexample: valid index cannot discard a criterion naming another item', () => {
+  const args = { status: 'verified', criteria: [
+    { ...met(1), criterion: '第二条' }, met(2),
+  ] };
+  const prepared = prepareReview(args, source());
+  assert.ok(prepared.problems.some(p => p.includes('criteria[0].criterion')), 'conflicting criterion must reject review');
+  assert.equal(prepared.review.criteria[0].criterion, '第二条');
+  assert.match(reviewRejection('J1', source(), prepared).split('未写入核验记录')[0], /criteria\[0\]\.criterion/);
+  assert.equal(args.criteria[0].index, 1);
+  assert.equal(args.criteria[0].criterion, '第二条');
+});
+
+test('review field counterexample: blocker evidence_note points to the blocker itself', () => {
+  const args = { status: 'needs_changes', criteria: [{ index: 1, status: 'blocked', evidence: '环境不可用' }, met(2)],
+    blockers: [{ id: 'B1', kind: 'environment', message: '环境不可用', question: '', resolution: '', evidence_note: '修复环境后重试' }] };
+  const prepared = prepareReview(args, source());
+  const message = reviewRejection('J1', source(), prepared).split('未写入核验记录')[0];
+  assert.match(message, /blockers\[0\]\.evidence_note 不存在/);
+  assert.match(message, /blockers\[0\]\.message/);
+  assert.match(message, /blockers\[0\]\.resolution/);
+  assert.doesNotMatch(message, /criteria\[i\]\.evidence/);
+  assert.equal(prepared.review.blockers[0].evidence_note, '修复环境后重试');
+  assert.equal(prepared.review.blockers[0].resolution, '');
+});
+
+test('review field compatibility: matching criterion works with an explicit or inferred index', () => {
+  for (const first of [
+    { ...met(1), criterion: '第一条' },
+    { status: 'met', evidence: '核对 1', criterion: '第一条' },
+  ]) {
+    const prepared = prepareReview({ status: 'verified', criteria: [first, met(2)] }, source());
+    assert.deepEqual(prepared.problems, []);
+    assert.deepEqual(prepared.review.criteria, [met(1), met(2)]);
+  }
+});

@@ -20,7 +20,7 @@ export const writeJsonAtomic = (file, value) => writeTextAtomic(file, JSON.strin
 // 交接请求的发起来源；外部直接写请求文件、没带来源时记为 file。
 export const ORIGINS = ['panel', 'auto', 'confirm', 'tool', 'file'];
 const LINKS_UNREADABLE = '交接链接状态不可读，暂停自动交接。';
-const unreadableLinks = () => Object.assign(new Error('交接状态不可读，暂停交接与任务归属操作；请先恢复 handover.json。'), { code: 'handover_state_unreadable' });
+const unreadableLinks = () => Object.assign(new Error('交接状态不可读，暂停交接写入；请先恢复 handover.json。'), { code: 'handover_state_unreadable' });
 
 // 发布一份 handover-request.json；上一份还没被认领时拒绝，不覆盖。面板和自动交接共用。
 export function submitHandoverRequest(directory, request) {
@@ -57,13 +57,20 @@ export function logCounts(log) {
 }
 
 // handover.json：{ links: { "<后继>": { from: "<前任>", at, origin, requestedAt, toMessages, toTurns, ... } } }。每个前任最多一个后继，可成链 A→B→C。
-// 每次读文件而不缓存：热重载后的新实例和请求处理看到的是同一份记录，文件很小。
-export function createAliases(directory) {
+// 每次重读主文件；读失败时查询退回最近完好链接，写入仍必须通过主文件校验。
+export function createAliases(directory, { warn = () => {} } = {}) {
   const file = directory && path.join(directory, 'handover.json');
-  const read = () => {
-    if (!file) return undefined;
+  const backup = file && `${file}.last-good`;
+  let lastGood, savedText, warning;
+  const setWarning = (message) => {
+    if (message === warning) return;
+    warning = message;
+    if (message) warn(message);
+  };
+  const load = (source) => {
+    if (!source) return undefined;
     try {
-      const links = JSON.parse(fs.readFileSync(file, 'utf8')).links;
+      const links = JSON.parse(fs.readFileSync(source, 'utf8')).links;
       if (!links || typeof links !== 'object' || Array.isArray(links)) return null;
       const froms = new Set();
       for (const [to, link] of Object.entries(links)) {
@@ -79,24 +86,49 @@ export function createAliases(directory) {
       return links;
     } catch (error) { return error.code === 'ENOENT' ? undefined : null; }
   };
+  const remember = (links) => {
+    lastGood = structuredClone(links);
+    const text = JSON.stringify({ links }, null, 2) + '\n';
+    let problem;
+    if (text !== savedText) {
+      try { writeTextAtomic(backup, text); savedText = text; }
+      catch (error) { problem = `交接状态备份写入失败：${error.message}`; }
+    }
+    setWarning(problem);
+  };
+  const read = () => {
+    const links = load(file);
+    if (links) remember(links);
+    else if (links === undefined) setWarning(undefined);
+    return links;
+  };
+  const query = () => {
+    const links = read();
+    if (links !== null) return links ?? {};
+    lastGood ??= load(backup) ?? undefined;
+    setWarning(lastGood ? '交接状态文件不可读，按最后完好版本判断' : '交接状态文件不可读，无最后完好版本，按无交接判断');
+    return structuredClone(lastGood ?? {});
+  };
   const readable = () => {
     const links = read();
     if (links === null) throw unreadableLinks();
     return links ?? {};
   };
-  const predecessors = (id, links = readable()) => {
+  const predecessors = (id, links = query()) => {
     const chain = [];
     for (let current = id; links[current] && validSessionId(links[current].from) && !chain.includes(links[current].from) &&
       links[current].from !== id;) chain.push(current = links[current].from);
     return chain;
   };
-  const successor = (id, links = readable()) => Object.keys(links).find((to) => links[to]?.from === id);
+  const successor = (id, links = query()) => Object.keys(links).find((to) => links[to]?.from === id);
   return {
     file,
     predecessors: (id, links) => (validSessionId(id) ? predecessors(id, links) : []),
     owners: (id) => (validSessionId(id) ? [id, ...predecessors(id)] : []),
     successor: (id, links) => (validSessionId(id) ? successor(id, links) : undefined),
-    links(...fallback) { return fallback.length ? read() ?? fallback[0] : readable(); },
+    links(...fallback) { return fallback.length ? read() ?? fallback[0] : query(); },
+    warning() { query(); return warning; },
+    assertWritable: readable,
     link(from, to, extra = {}) {
       if (!file) throw new Error('no local state directory');
       if (!validSessionId(from) || !validSessionId(to) || from === to) throw new Error('invalid session ids');
@@ -106,7 +138,9 @@ export function createAliases(directory) {
       if (taken) throw new Error(`${from} was already handed over to ${taken}`);
       if (predecessors(from, links).includes(to)) throw new Error(`${to} is a predecessor of ${from}`);
       fs.mkdirSync(directory, { recursive: true });
-      writeJsonAtomic(file, { links: { ...links, [to]: { from, at: new Date().toISOString(), ...extra } } });
+      const next = { ...links, [to]: { from, at: new Date().toISOString(), ...extra } };
+      writeJsonAtomic(file, { links: next });
+      remember(next);
     },
     // 交接完成后补记投递和自动续接的结果。
     annotate(to, fields) {
@@ -114,6 +148,7 @@ export function createAliases(directory) {
       if (!links[to]) return;
       links[to] = { ...links[to], ...fields };
       writeJsonAtomic(file, { links });
+      remember(links);
     },
     unlink(from, to) {
       const links = readable();
@@ -121,6 +156,7 @@ export function createAliases(directory) {
       const removed = links[to];
       delete links[to];
       writeJsonAtomic(file, { links });
+      remember(links);
       return removed;
     },
   };
@@ -754,7 +790,7 @@ async function renameSession(controller, sessionId, title) {
 // 用户自己改过的标题、已经是 [交接←…] 的标题不动。失败只记日志。
 export async function repairLinks({ registry, controller, aliases, directory, logger }) {
   let links;
-  try { links = aliases.links(); }
+  try { aliases.assertWritable?.(); links = aliases.links(); }
   catch (error) { logger?.warn?.(`[codex-conductor] 跳过交接修复：${error.message}`); return; }
   for (const [to, link] of Object.entries(links)) {
     if (link.repaired && link.titleRepaired) continue;
@@ -899,7 +935,7 @@ export async function handoverBlocker(ctx, aliases, id, deps = {}) {
 // 宿主 tool-jobs 在任务结束时把通知发给任务属主（交接前派出的任务属主仍是前任）：属主空闲就直接开一个新回合。
 // 交接出去的会话收到 Codex 任务的结束通知时，在回合第一步之前把通知转给链路末端的继任会话；本回合只有这些通知时
 // 返回 reject，前任以 blocked 结束这一回合，不调用模型。撤回后前任不再有继任，通知照常留给它自己。
-export async function forwardRetiredNotices({ agent, messages, aliases, jobs, resolve, allowed = () => true, hold }) {
+export async function forwardRetiredNotices({ agent, messages, aliases, jobs, resolve, allowed = () => true, hold, archived = () => false }) {
   const successor = lastSuccessor(aliases, agent?.id);
   if (!successor || !Array.isArray(messages)) return undefined;
   const codex = new Map((jobs?.list?.(agent.id) ?? []).filter((job) => job.kind === 'codex' && /^Codex /.test(job.label ?? '')).map((job) => [job.id, job]));
@@ -908,11 +944,12 @@ export async function forwardRetiredNotices({ agent, messages, aliases, jobs, re
   if (!notices.length) return undefined;
   let target, held = 0;
   const consumedIds = new Set(), deliveredIds = new Set();
-  try { target = await resolve(successor); } catch {}
+  try { if (!await archived(successor)) target = await resolve(successor); } catch {}
   for (const notice of notices) {
     if (consumedIds.has(notice.id)) continue;
     try {
       if (!target) throw new Error('successor unavailable');
+      if (await archived(successor)) throw new Error('successor archived');
       const queued = [...(target.inbox?.nextTurn ?? []), ...(target.inbox?.nextStep ?? [])];
       if (queued.some(message => message.id === notice.id) || (target.session?.log ?? []).some(event =>
         event.type === 'user/message' && event.data?.id === notice.id)) {
@@ -922,6 +959,7 @@ export async function forwardRetiredNotices({ agent, messages, aliases, jobs, re
       }
       const job = codex.get(/^background job (\S+)(?:\s|$)/.exec(textOf(notice.content))?.[1]);
       if (!await allowed(target, job)) throw new Error('notice deferred');
+      if (await archived(successor)) throw new Error('successor archived');
       const text = `[codex-conductor] 原会话 ${agent.id} 交接前派出的任务已结束，通知转到本会话；用 codex_status / codex_output 查看并验收：\n\n${textOf(notice.content)}`;
       const message = { ...notice, content: [{ type: 'text', text }], source: { kind: 'plugin:codex-conductor' } };
       if (target.status === 'idle') await target.followup(message);
@@ -949,7 +987,7 @@ export async function handOver(ctx, deps, request) {
     loopx, summaryMinutes, summaryOptions, allowed = () => true } = deps;
   const result = { status: 'refused', from: request.from ?? request.revert?.from, to: request.to ?? request.revert?.to ?? null, steps: {} };
   const refuse = (reason, extra = {}) => Object.assign(result, { status: 'refused', reason, ...extra });
-  try { aliases.links(); }
+  try { if (aliases.assertWritable) aliases.assertWritable(); else aliases.links(); }
   catch (error) { return refuse('links_unreadable', { error: error.message }); }
   const controller = ctx.get('sessionController');
   const goals = ctx.get('goals');
@@ -964,6 +1002,10 @@ export async function handOver(ctx, deps, request) {
     const { from, to } = request.revert;
     const link = aliases.links()[to];
     if (link?.from !== from) return refuse('not_linked', { error: `${to} did not take over ${from}` });
+    const invalidCounts = ['toTurns', 'toMessages'].filter(key => Object.hasOwn(link, key) &&
+      (!Number.isSafeInteger(link[key]) || link[key] < 0));
+    if (invalidCounts.length && !request.force) return refuse('invalid_revert_counts', {
+      error: `撤回保护计数 ${invalidCounts.join('、')} 无效；请核对后显式使用 force: true。` });
     // 继任会话交接后已经开工（交接单那一回合不算）时，撤回会让两个会话并行推进同一件事；默认拒绝，force 才执行。
     // 交接自身的自动回滚（rollback）只可能撞上交接单那一回合还在跑，不算开工。
     let newTurns = 0, successorRunning = false;

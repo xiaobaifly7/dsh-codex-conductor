@@ -1728,6 +1728,13 @@ const verifyContinueHint = (jobId) =>
 
 export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const registerTool = (tool) => ctx.tools.register({ ...tool, execute(...args) {
+    const withHandoverWarning = (value) => {
+      const warning = aliases.warning();
+      if (!warning || !value || typeof value !== 'object') return value;
+      return { ...value, warning, ...(typeof value.rendered === 'string'
+        ? { rendered: `${warning}\n${value.rendered}` }
+        : { next: [warning, value.next].filter(Boolean).join('\n') }) };
+    };
     const rethrow = (error) => {
       if (error instanceof Error) throw error;
       const failure = new Error(errorText(error), { cause: error });
@@ -1738,7 +1745,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     };
     try {
       const result = tool.execute(...args);
-      return result instanceof Promise ? result.catch(rethrow) : result;
+      return result instanceof Promise ? result.then(withHandoverWarning, rethrow) : withHandoverWarning(result);
     } catch (error) { return rethrow(error); }
   } });
   if (config.runnerMode === 'native') {
@@ -2008,7 +2015,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   } });
   const productJobs = new Map();
   // 交接后后继会话也是前任会话任务的归属方；没有交接记录时只认本会话。
-  const aliases = createAliases(stateDirectory);
+  const aliases = createAliases(stateDirectory, { warn: message => ctx.logger?.warn?.(`[codex-conductor] ${message}`) });
   const owns = (id, owner) => Boolean(id && owner) && aliases.owners(id).includes(owner);
   // 直接执行模式：用户在会话里用 /conductor direct on 打开后，该会话不受护栏、不注入规划要求，由 DeepSeek 自己动手。
   // 记在状态目录里，重启后保持；交接出的继任会话沿用前任的设置。
@@ -2016,13 +2023,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const directSessions = new Set((() => {
     try { return JSON.parse(readFileSync(directFile, 'utf8')).sessions.filter(id => typeof id === 'string'); } catch { return []; }
   })());
-  const directMode = (id) => {
-    try { return Boolean(id) && aliases.owners(id).some(owner => directSessions.has(owner)); }
-    catch (error) {
-      if (error.code !== 'handover_state_unreadable') throw error;
-      return false; // Unreadable ownership must not enable direct writes or disable unrelated tools.
-    }
-  };
+  const directMode = (id) => Boolean(id) && aliases.owners(id).some(owner => directSessions.has(owner));
   const setDirectMode = (id, on) => {
     const next = new Set(directSessions);
     for (const owner of aliases.owners(id)) next.delete(owner);
@@ -2594,10 +2595,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const jobs = owner === undefined ? undefined : ctx.get?.('jobs');
     // 标签是「Codex <job_id>」或后面再跟「 · 任务摘要」
     const base = `Codex ${jobId}`;
-    const job = jobs?.list(owner).find((j) => j.owner === owner && j.kind === 'codex' &&
+    const owners = jobId && owner ? aliases.owners(lastSuccessor(aliases, owner) ?? owner) : [owner];
+    const job = owners.flatMap(id => jobs?.list(id) ?? []).find((j) => owners.includes(j.owner) && j.kind === 'codex' &&
       (!jobId || j.label === base || j.label?.startsWith(`${base} · `)) &&
       (includeSettled || j.status === 'running' || j.status === 'stopping'));
-    return job && { jobs, id: job.id, owner };
+    return job && { jobs, id: job.id, owner: job.owner };
   }
 
   function outputEntry(jobId, logDir) {
@@ -3468,7 +3470,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const premises = attemptPremises(latest);
     if (!premises || premises !== attemptPremises(candidate)) return {};
     if ((latest.execution_status ?? latest.status) === 'running' && latest.context.routing?.convergence_override) {
-      return { refusal: `${tool}: 交付链的变化重试 ${latest.job_id} 尚在运行。用 codex_status 查询该真实 job_id。` };
+      return { refusal: `${tool}: 交付链的变化重试 ${latest.job_id} 尚在运行。用 codex_status 查询该真实 job_id。`,
+        category: 'convergence_blocked', job_id: latest.job_id };
     }
     if (!earlier) return {};
     const outcome = repeatedOutcome(latest);
@@ -5946,7 +5949,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           const startedAt = backgroundStartedAt(step.agent, job);
           return chain.every(owner => history.allowsAutomatic(owner, startedAt));
         },
-        hold: (agent, message) => holdNotices(agent.id, [message]),
+        hold: (agent, message) => holdNotices(agent.id, [message], step.agent.id),
+        archived: id => ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(id) === true,
         resolve: async (id) => ctx.get?.('agents')?.get?.(id) ?? (await ctx.get?.('sessionController')?.resolveAgent?.(id))?.agent });
     } catch (error) { ctx.logger?.warn?.(`[codex-conductor] 转交任务通知失败：${errorText(error)}`); }
     if (forwarded) ctx.logger?.info?.(`[codex-conductor] 会话 ${step.agent?.id} 的任务通知转交 ${forwarded.successor}：` +
@@ -5970,17 +5974,41 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     try { writeJsonAtomic(heldFile, Object.fromEntries(heldNotices)); return true; }
     catch (error) { ctx.logger?.warn?.(`[codex-conductor] 保存暂存通知失败，未确认持久化：${error.message}`); return false; }
   };
-  const holdNotices = (id, messages) => {
+  const holdNotices = (id, messages, owner = id) => {
+    const storedIds = new Set([...heldNotices.values()].flat().map(message => message.id));
+    const additions = messages.filter(message => !storedIds.has(message.id));
+    if (!additions.length) return true;
     const prior = heldNotices.get(id);
-    heldNotices.set(id, [...new Map([...(prior ?? []), ...messages].map(message => [message.id, message])).values()]);
+    heldNotices.set(id, [...new Map([...(prior ?? []), ...additions.map(message => owner === id
+      ? message : { ...message, held_owner: owner })].map(message => [message.id, message])).values()]);
     if (saveHeldNotices()) return true;
     if (prior) heldNotices.set(id, prior);
     else heldNotices.delete(id);
     return false;
   };
+  const routeHeldNotices = () => {
+    const jobs = ctx.get?.('jobs')?.list?.() ?? [];
+    const routed = new Map(), seen = new Set();
+    let changed = false;
+    for (const [storedTarget, messages] of heldNotices) for (const message of messages) {
+      if (seen.has(message.id)) { changed = true; continue; }
+      seen.add(message.id);
+      const jobId = /^background job (\S+)(?:\s|$)/.exec(messageText({ data: message }))?.[1];
+      const owner = message.held_owner ?? jobs.find(job => job.id === jobId)?.owner ?? storedTarget;
+      const target = lastSuccessor(aliases, owner) ?? owner;
+      if (!routed.has(target)) routed.set(target, []);
+      routed.get(target).push(owner === target && !message.held_owner ? message : { ...message, held_owner: owner });
+      changed ||= target !== storedTarget;
+    }
+    if (!changed) return;
+    heldNotices.clear();
+    for (const entry of routed) heldNotices.set(...entry);
+    saveHeldNotices();
+  };
   ctx.on('agent/pre-step', async (step, next) => {
     const id = step.agent?.id;
     const messages = step.messages ?? [];
+    routeHeldNotices();
     const pending = heldNotices.get(id);
     if (pending?.length) {
       const delivered = new Set((step.agent?.session?.log ?? []).filter(event => event.type === 'user/message').map(event => event.data?.id));
@@ -6008,7 +6036,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const waiting = heldNotices.get(id);
     if (human && waiting?.length) {
       // Keep the durable copy until the host actually logs delivery, even if an outer hook rejects or the user aborts.
-      return { ...decision, messages: [...entered, ...waiting.filter(message => !entered.some(item => item.id === message.id))] };
+      return { ...decision, messages: [...entered, ...waiting.filter(message => !entered.some(item => item.id === message.id))
+        .map(({ held_owner, ...message }) => message)] };
     }
     return held.length ? { ...decision, messages: entered } : decision;
   });
@@ -6178,16 +6207,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。
     if (['codex_run', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)) {
-      let successor;
-      try { successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps); }
-      catch (error) {
-        if (error.code !== 'handover_state_unreadable') throw error;
-        const message = `${exec.name}: ${error.message}`;
-        return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
-      }
+      const successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps);
       if (successor) {
         const message = `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +
-          `请到会话 ${successor} 继续；若需恢复本会话，请在插件面板的交接记录中撤回本次交接，然后重试。`;
+          `请到会话 ${successor} 继续；若需恢复本会话，请在插件面板的交接记录中撤回本次交接，然后重试。` +
+          (aliases.warning() ? `\n${aliases.warning()}` : '');
         return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
       }
     }

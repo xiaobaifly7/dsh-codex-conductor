@@ -388,28 +388,10 @@ test('products keeps runner reports and history within the session and caches ar
       assert.deepEqual(later.messages, [human], 'a failed hold must not replay the original notice in the successor');
     } else {
       assert.equal(result.kind, 'reject');
-      assert.deepEqual(JSON.parse(readFileSync(path.join(state, 'held-notices.json'), 'utf8')), { next: [message] });
+      assert.deepEqual(JSON.parse(readFileSync(path.join(state, 'held-notices.json'), 'utf8')), { next: [{ ...message, held_owner: 'old' }] });
       await preStep(hooks, { agent, messages: [message] });
       assert.equal(JSON.parse(readFileSync(path.join(state, 'held-notices.json'), 'utf8')).next.length, 1);
     }
-  });
-
-  test('corrupt handover refuses dispatch explicitly while unrelated tools stay usable', async t => {
-    const { hooks } = fixture(t, {}, undefined, {}, state => {
-      mkdirSync(state, { recursive: true });
-      writeFileSync(path.join(state, 'handover.json'), '{');
-    });
-    const agent = { id: 'old', session: { header: { cwd: '/work' }, log: [] } };
-    const invoke = async name => {
-      let next = async () => ({ value: 'usable', content: [] });
-      const exec = { name, arguments: {}, agent };
-      for (const hook of [...hooks['tools/execute']].reverse()) { const after = next; next = () => hook(exec, after); }
-      return next();
-    };
-    const denied = await invoke('codex_run');
-    assert.equal(denied.isError, true);
-    assert.match(denied.error.message, /交接状态不可读/);
-    assert.equal((await invoke('unrelated_tool')).value, 'usable');
   });
 
   test('review execution reports field destinations first and never sends invalid evidence to the runner', async t => {
@@ -478,5 +460,96 @@ test('products keeps runner reports and history within the session and caches ar
     const result = await next();
     assert.equal(result.value.closeout_stats.total.convergence_blocked, 1);
     assert.match(result.content.map(c => c.text ?? '').join('\n'), /连续相同结论拦截.*1/);
+  });
+
+  const reworkNotice = { id: 'review-notice', role: 'user', source: { kind: 'tool-jobs', form: 'notice' },
+    content: [{ type: 'text', text: 'background job BG-review completed' }] };
+  const reworkAgent = id => ({ id, status: 'idle', session: { header: { cwd: '/work' }, log: [] } });
+  const reworkJob = { id: 'BG-review', owner: 'A', kind: 'codex', label: 'Codex J-review', startedAt: 1 };
+  const reworkLinks = (state, links) => { mkdirSync(state, { recursive: true });
+    writeFileSync(path.join(state, 'handover.json'), JSON.stringify({ links })); };
+
+  test('rework archived successor persists notices without submitting to its inbox', async t => {
+    const target = reworkAgent('B');
+    const submitted = [];
+    target.followup = message => submitted.push(message);
+    target.inject = target.followup;
+    const { hooks, state } = fixture(t, {}, undefined, {
+      jobs: { list: () => [reworkJob] }, agents: { get: id => id === 'B' ? target : undefined },
+      workspaceRegistry: { archivedSessionIds: ['B'] },
+    }, state => reworkLinks(state, { B: { from: 'A' } }));
+    assert.equal((await preStep(hooks, { agent: reworkAgent('A'), messages: [reworkNotice] })).kind, 'reject');
+    assert.equal(submitted.length, 0);
+    const held = JSON.parse(readFileSync(path.join(state, 'held-notices.json'), 'utf8'));
+    assert.equal(held.B[0].id, reworkNotice.id);
+  });
+
+  for (const change of ['revert', 'continue']) test(`rework held notices follow current ownership after ${change}`, async t => {
+    const { hooks, state } = fixture(t, {}, undefined, { jobs: { list: () => [reworkJob] } },
+      state => reworkLinks(state, { B: { from: 'A' } }));
+    await preStep(hooks, { agent: reworkAgent('A'), messages: [reworkNotice] });
+    reworkLinks(state, change === 'revert' ? {} : { B: { from: 'A' }, C: { from: 'B' } });
+    const human = { id: 'human-review', source: { kind: 'user' }, content: [] };
+    const former = await preStep(hooks, { agent: reworkAgent('B'), messages: [human] });
+    assert.equal(former.messages.some(message => message.id === reworkNotice.id), false);
+    const current = await preStep(hooks, { agent: reworkAgent(change === 'revert' ? 'A' : 'C'), messages: [human] });
+    assert.deepEqual(current.messages.map(message => message.id), [human.id, reworkNotice.id]);
+    assert.equal(current.messages[1].held_owner, undefined, 'routing metadata must not reach the host');
+  });
+
+  test('rework mixed retired step stores each original notice ID only once globally', async t => {
+    const { hooks, state } = fixture(t, {}, undefined, { jobs: { list: () => [reworkJob] } },
+      state => reworkLinks(state, { B: { from: 'A' } }));
+    const old = reworkAgent('A');
+    old.session.log.push({ type: 'turn/end', time: 1000, data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+    const other = { id: 'other-plugin', source: { kind: 'plugin:other' }, content: [] };
+    await preStep(hooks, { agent: old, messages: [reworkNotice, other] });
+    const held = Object.values(JSON.parse(readFileSync(path.join(state, 'held-notices.json'), 'utf8'))).flat();
+    assert.equal(held.filter(message => message.id === reworkNotice.id).length, 1);
+  });
+
+  test('rework successor status query reuses a predecessor background monitor', async t => {
+    const entries = [{ ...reworkJob, status: 'running' }];
+    let starts = 0;
+    const jobs = { list: owner => owner ? entries.filter(job => job.owner === owner) : entries,
+      wait: async () => ({ status: 'running' }),
+      start: () => { starts++; return 'duplicate'; } };
+    const { tools } = fixture(t, {}, async (_cfg, [command]) => {
+      if (command === 'status') return { job_id: 'J-review', status: 'running', context: { owner: 'A' } };
+      if (command === 'list') return { jobs: [], total: 0 };
+      throw new Error(command);
+    }, { jobs }, state => reworkLinks(state, { B: { from: 'A' } }));
+    const result = await tools.codex_status.execute({ job_id: 'J-review', wait_seconds: 0 }, { agent: reworkAgent('B') });
+    assert.equal(starts, 0);
+    assert.equal(result.background_job_id, reworkJob.id);
+  });
+
+  test('rework unreadable links leave unrelated dispatch and current jobs available with warning', async t => {
+    const { hooks, tools } = fixture(t, {}, undefined, {}, state => {
+      mkdirSync(state, { recursive: true }); writeFileSync(path.join(state, 'handover.json'), '{');
+    });
+    const agent = reworkAgent('new-session');
+    const exec = { name: 'codex_run', arguments: {}, agent };
+    let next = async () => ({ value: 'available', content: [] });
+    for (const hook of [...hooks['tools/execute']].reverse()) { const after = next; next = () => hook(exec, after); }
+    assert.equal((await next()).value, 'available');
+    const result = await tools.codex_jobs.execute({ session_id: 'current' }, { agent });
+    assert.match(JSON.stringify(result), /交接状态文件不可读/);
+  });
+
+  test('rework running change retry refusal records a convergence statistic', async t => {
+    const task = '核对当前交付物并记录检查结果。', acceptance = ['检查结果'];
+    const source = { job_id: 'retry-running', status: 'running', execution_status: 'running',
+      cwd: '/work', sandbox: 'workspace-write', scope: ['docs'],
+      context: { owner: 'A', task, acceptance, write: true, routing: { convergence_override: true } } };
+    const { tools, state } = fixture(t, {}, async (_cfg, [command]) => {
+      if (command === 'list') return { jobs: [source], total: 1 };
+      if (command === 'status') return structuredClone(source);
+      throw new Error(command);
+    });
+    await assert.rejects(tools.codex_run.execute({ task, acceptance, write: true, scope: ['docs'],
+      rerun_after_change: '环境已变化' }, { agent: reworkAgent('A') }), /变化重试.*尚在运行/);
+    const events = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(events.find(event => event.category === 'convergence_blocked')?.job_id, source.job_id);
   });
 }

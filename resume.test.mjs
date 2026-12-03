@@ -1937,7 +1937,7 @@ test('auto wake: pre-stop notifications stay in inbox after a human question, wh
   const answer = { type: 'tool/result', data: { turn: 2, step: 1,
     message: { toolCallId: 'question-1', role: 'tool', content: [{ type: 'text', text: '{"answers":[]}' }] } } };
 
-  function fixture(t, { status = 'idle', events = [start, end], liveEvents = events } = {}) {
+  function fixture(t, { status = 'idle', events = [start, end], liveEvents = events, questionView } = {}) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'conductor-resume-delivery-'));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
     const messages = [];
@@ -1947,6 +1947,13 @@ test('auto wake: pre-stop notifications stay in inbox after a human question, wh
       sessionController: { async resolveAgent() { return { agent }; } },
       sessionQuery: { async readSession() { return { events, inheritedEventCount: 0 }; } },
       agents: new Map([[agent.id, agent]]),
+      ...(questionView === undefined ? {} : { sessionProjections: {
+        snapshot(session, keys) {
+          assert.equal(session, agent.session);
+          assert.deepEqual(keys, ['userQuestions']);
+          return { asOfSeq: liveEvents.length - 1, values: { userQuestions: questionView } };
+        },
+      } }),
     };
     return { agent, messages, async send() {
       fs.writeFileSync(path.join(directory, 'send-request.json'), JSON.stringify({
@@ -1982,7 +1989,8 @@ test('auto wake: pre-stop notifications stay in inbox after a human question, wh
   test('send delivery: outstanding ask_user_question reports waiting for the user', async t => {
     const f = fixture(t, { status: 'running', events: [start, question] });
     const result = await f.send();
-    assert.equal(result.reason, 'waiting_user_question');
+    assert.equal(result.reason, 'message_queued');
+    assert.equal(result.waiting, 'user_question');
     assert.equal(result.status, 'sent');
     assert.equal(result.delivery_state, 'queued');
     assert.equal(result.message_id, f.messages[0].id);
@@ -1999,7 +2007,9 @@ test('auto wake: pre-stop notifications stay in inbox after a human question, wh
 
   test('send delivery: current live log detects a question absent from the history snapshot', async t => {
     const f = fixture(t, { status: 'running', events: [start], liveEvents: [start, question] });
-    assert.equal((await f.send()).reason, 'waiting_user_question');
+    const result = await f.send();
+    assert.equal(result.reason, 'message_queued');
+    assert.equal(result.waiting, 'user_question');
   });
 
   test('send delivery: earlier turns and other tools do not imply a pending user question', async t => {
@@ -2021,5 +2031,54 @@ test('auto wake: pre-stop notifications stay in inbox after a human question, wh
     assert.equal(Object.hasOwn(result, 'message_id'), false);
     assert.equal(Object.hasOwn(result, 'delivery_state'), false);
     assert.equal(JSON.stringify(result).includes('private host failure'), false);
+  });
+
+  test('send waiting: ordinary unanswered question retains the queue reason and adds a separate waiting flag', async t => {
+    const f = fixture(t, { status: 'running', events: [start, question],
+      questionView: { active: [], settled: [] } });
+    const result = await f.send();
+    assert.equal(result.reason, 'message_queued');
+    assert.equal(result.waiting, 'user_question');
+    assert.equal(result.status, 'sent');
+    assert.equal(result.delivery_state, 'queued');
+    assert.equal(result.message_id, f.messages[0].id);
+  });
+
+  for (const status of ['running', 'idle']) {
+    test(`send waiting: continued question remains answerable across turn boundaries while ${status}`, async t => {
+      const pending = { type: 'tool/result', data: { turn: 2, step: 1,
+        message: { toolCallId: 'question-1', role: 'tool', content: [{ type: 'text', text: '{"pending":true,"callId":"question-1"}' }] } } };
+      const f = fixture(t, { status, events: [start, question, pending, end, start], questionView: {
+        active: [{ callId: 'question-1', questions: [{ id: 'choice', question: 'Which option?' }], state: 'continued' }],
+        settled: [],
+      } });
+      const result = await f.send();
+      assert.equal(result.waiting, 'user_question');
+      assert.equal(result.status, 'sent');
+      assert.equal(result.reason, status === 'running' ? 'message_queued' : 'message_submitted');
+      assert.equal(result.delivery_state, status === 'running' ? 'queued' : 'submitted');
+      assert.equal(result.message_id, f.messages[0].id);
+    });
+  }
+
+  test('send waiting: native open question is recognized even without its call in the local log', async t => {
+    const f = fixture(t, { status: 'running', events: [start], questionView: {
+      active: [{ callId: 'question-1', questions: [{ id: 'choice', question: 'Which option?' }], state: 'open' }],
+      settled: [],
+    } });
+    const result = await f.send();
+    assert.equal(result.waiting, 'user_question');
+    assert.equal(result.reason, 'message_queued');
+  });
+
+  test('send waiting: admitted answer clears waiting and ordinary tool results never create it', async t => {
+    for (const events of [[start, question, answer], [start]]) {
+      const f = fixture(t, { status: 'running', events, questionView: {
+        active: [], settled: [{ callId: 'question-1', answers: [] }],
+      } });
+      const result = await f.send();
+      assert.equal(result.reason, 'message_queued');
+      assert.equal(Object.hasOwn(result, 'waiting'), false);
+    }
   });
 }

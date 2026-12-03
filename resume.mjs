@@ -191,13 +191,16 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
       method = 'message';
     }
     const queued = agent.status === 'running';
-    const waiting = send && queued && waitingForUserQuestion(agent.session?.log ?? events);
+    // The native view keeps timed-out questions active across turns; legacy blocking questions live only in the log.
+    const questions = send && agent.session && ctx.get('sessionProjections')?.snapshot?.(agent.session, ['userQuestions'])?.values?.userQuestions;
+    const waiting = send && (Boolean(questions?.active?.length) || (queued && waitingForUserQuestion(agent.session?.log ?? events)));
     const messageId = randomUUID();
     reload?.claim();
     // via 标出这是插件代发的消息（续接、send-request），不当作用户回复。
     agent.followup({ id: messageId, role: 'user', content: [{ type: 'text', text: message }], source: { kind: 'user', via: automatic || reload ? 'codex-conductor-auto-resume' : 'codex-conductor' } });
-    return { ...result(send ? 'sent' : 'resumed', waiting ? 'waiting_user_question' : queued ? 'message_queued' : 'message_submitted', method),
-      ...(send ? { message_id: messageId, delivery_state: queued ? 'queued' : 'submitted' } : {}) };
+    return { ...result(send ? 'sent' : 'resumed', queued ? 'message_queued' : 'message_submitted', method),
+      ...(send ? { message_id: messageId, delivery_state: queued ? 'queued' : 'submitted',
+        ...(waiting ? { waiting: 'user_question' } : {}) } : {}) };
   } catch (error) {
     // Host errors may quote the submitted text; never publish them for the send entry.
     if (send) return { ...skipped('error'), error: 'Session message submission failed or required host interfaces are unavailable' };
