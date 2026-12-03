@@ -6115,13 +6115,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision;
       const fresh = (messages ?? []).filter((m) => m?.source?.kind === 'user' && !retiredNotified.has(m.id));
       if (!fresh.length) return decision;
-      const successor = await handoverBlocker(ctx, aliases, agent?.id);
+      const successor = await handoverBlocker(ctx, aliases, agent?.id, handoverDeps);
       if (!successor) return decision;
       if (retiredNotified.size > 1000) retiredNotified.clear();
       for (const m of fresh) retiredNotified.add(m.id);
       const at = aliases.links()[successor]?.at;
       const text = `[codex-conductor] 本会话已于 ${at ?? '（时间未知）'} 交接给会话 ${successor}。这里的 Codex 派活、续接、核验、验收和取消工具都已停用，只能查看记录。` +
-        `请直接告诉用户：到会话 ${successor} 继续这项工作，然后结束本回合，不要在这里继续推进。`;
+        `请到会话 ${successor} 继续；若需恢复本会话，请在插件面板的交接记录中撤回本次交接，然后重试。`;
       return { ...decision, messages: [...decision.messages, { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: `plugin:${name}` } }] };
     } catch {
       return decision;
@@ -6160,10 +6160,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。
     if (['codex_run', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)) {
-      const successor = await handoverBlocker(ctx, aliases, exec.agent?.id);
+      const successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps);
       if (successor) {
         const message = `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +
-          `请告诉用户到会话 ${successor} 继续，本会话不要再派活或验收。`;
+          `请到会话 ${successor} 继续；若需恢复本会话，请在插件面板的交接记录中撤回本次交接，然后重试。`;
         return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
       }
     }
@@ -6372,12 +6372,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     timer.unref?.();
     return () => clearInterval(timer);
   });
-  if (stateDirectory) ctx.inject?.(['agents', 'sessionController', 'sessionQuery', 'sessionPersistence', 'goals', 'appReady'], (resumeCtx) => {
-    registerResumeRequests({ ctx: resumeCtx, directory: stateDirectory, autoResume: cfg.autoResume, pluginFiber: ctx.fiber, previousLoad,
-      // 自动兜底和热重载续接都跳过已交接和已归档的会话。
-      retired: (id) => Boolean(aliases.successor(id)),
-      archived: (id) => Boolean(ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes?.(id)) });
-    registerHandoverRequests({ ctx: resumeCtx, directory: stateDirectory, aliases, since: closeoutFrom,
+  const handoverDeps = { directory: stateDirectory, aliases, since: closeoutFrom,
       allowed: (agent) => !history.observe(agent)?.userStopped,
       sessionJobs: (owner) => sessionJobs(owner), pendingOf: (jobs) => pendingCloseout(jobs, closeoutFrom, reworkFrom),
       disableAutoContinue: cfg.autoHandover.disableAutoContinue,
@@ -6394,7 +6389,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             if (error) return reject(new Error(`loopx ${args[0]}: ${error.code ?? error.message}`));
             try { resolve(JSON.parse(stdout)); } catch { reject(new Error(`loopx ${args[0]}: unreadable output`)); }
           });
-      }) });
+      }) };
+  if (stateDirectory) ctx.inject?.(['agents', 'sessionController', 'sessionQuery', 'sessionPersistence', 'goals', 'appReady'], (resumeCtx) => {
+    registerResumeRequests({ ctx: resumeCtx, directory: stateDirectory, autoResume: cfg.autoResume, pluginFiber: ctx.fiber, previousLoad,
+      // 自动兜底和热重载续接都跳过已交接和已归档的会话。
+      retired: (id) => Boolean(aliases.successor(id)),
+      archived: (id) => Boolean(ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes?.(id)) });
+    registerHandoverRequests({ ctx: resumeCtx, ...handoverDeps });
   });
   // 旧版本交接出的继任会话落在“未分组”、标题是固定的交接标题：工作区服务可用后对每条现存链接修复一次。
   if (stateDirectory) ctx.inject?.(['workspaceRegistry', 'sessionController'], (repairCtx) => {

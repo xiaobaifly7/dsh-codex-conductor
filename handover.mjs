@@ -844,8 +844,8 @@ export function lastSuccessor(aliases, id) {
   return to;
 }
 
-// 历史归属不变；仅明确归档且空闲或确实不存在的后继不再锁住前任。
-export async function handoverBlocker(ctx, aliases, id) {
+// 只接受本宿主的归档记录和已加载 agent 状态；缺失记录不能证明会话已停用。
+function archivedSuccessorBlocker(ctx, aliases, id) {
   const links = aliases.links();
   const successors = [];
   for (let next = aliases.successor(id, links); next && next !== id && !successors.includes(next);
@@ -853,26 +853,28 @@ export async function handoverBlocker(ctx, aliases, id) {
   const agents = ctx.get?.('agents');
   // 宿主 AgentStatus 只有 idle/running；error、blocked 是 turn/end 原因，未知状态仍不放行。
   const blocksDispatch = status => status === 'running' || !['idle', 'running'].includes(status);
-  const blocked = () => successors.find(sid => {
+  return successors.find(sid => {
     const agent = agents?.get?.(sid);
-    return agent && blocksDispatch(agent.status);
+    return !agents?.get || (agent && blocksDispatch(agent.status)) ||
+      ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sid) !== true;
   });
-  const busy = blocked();
-  if (busy) return busy;
-  for (const successor of successors) {
+}
+
+// 恢复操作权必须实际撤回交接，让任务归属和通知路由同时恢复。
+export async function handoverBlocker(ctx, aliases, id, deps = {}) {
+  const successor = aliases.successor(id);
+  if (!successor) return;
+  try {
+    const blocked = archivedSuccessorBlocker(ctx, aliases, id);
+    if (blocked) return blocked;
+    const result = await handOver(ctx, { ...deps, aliases, archivedRecovery: true },
+      { revert: { from: id, to: successor }, force: true });
+    if (result.status !== 'reverted') return result.successor ?? successor;
     try {
-      let agent = agents?.get?.(successor);
-      if (!agent) {
-        const resolved = await ctx.get?.('sessionController')?.resolveAgent?.(successor);
-        if (resolved?.error?.code === 'session/not-found' && !resolved.agent) continue;
-        agent = resolved?.error ? undefined : resolved?.agent;
-      }
-      if (!agent || blocksDispatch(agent.status) ||
-        ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(successor) !== true) return successor;
-    } catch { return successor; }
-  }
-  // resolveAgent 等待期间后继可能开始新回合，放行前再看内存状态。
-  return blocked();
+      appendHandoverHistory(path.dirname(aliases.file), { at: new Date().toISOString(), action: 'revert',
+        from: id, to: successor, origin: 'auto', status: result.status, reason: '后继已归档，前任恢复工作' });
+    } catch (error) { ctx.logger?.warn?.(`[codex-conductor] 撤回历史写入失败：${error.message}`); }
+  } catch { return successor; }
 }
 
 // 宿主 tool-jobs 在任务结束时把通知发给任务属主（交接前派出的任务属主仍是前任）：属主空闲就直接开一个新回合。
@@ -918,6 +920,7 @@ export async function handOver(ctx, deps, request) {
   const controller = ctx.get('sessionController');
   const goals = ctx.get('goals');
   const agentOf = async (id) => {
+    if (deps.archivedRecovery) return ctx.get('agents')?.get(id);
     const resolved = await controller.resolveAgent(id);
     if (resolved.error) throw Object.assign(new Error(resolved.error.message ?? 'session not found'), { code: resolved.error.code });
     return resolved.agent;
@@ -930,7 +933,11 @@ export async function handOver(ctx, deps, request) {
     // 继任会话交接后已经开工（交接单那一回合不算）时，撤回会让两个会话并行推进同一件事；默认拒绝，force 才执行。
     // 交接自身的自动回滚（rollback）只可能撞上交接单那一回合还在跑，不算开工。
     let newTurns = 0, successorRunning = false;
-    try {
+    if (deps.archivedRecovery) {
+      // 与 unlink 之间不等待外部调用，重新确认整条链的归档和运行状态。
+      const blocked = archivedSuccessorBlocker(ctx, aliases, from);
+      if (blocked) return refuse('successor_unavailable', { successor: blocked });
+    } else try {
       const agent = await agentOf(to);
       newTurns = Math.max(0, logCounts(agent.session?.log).turns - (link.toTurns ?? 0) - (link.delivered === false ? 0 : 1));
       successorRunning = agent.status === 'running' && !request.rollback;
