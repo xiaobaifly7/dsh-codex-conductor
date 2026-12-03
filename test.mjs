@@ -1585,7 +1585,7 @@ test('codex_run accepts minimal calls and every declared parameter with host acc
       for (const access of allowHostAccess ? [{ host_access: false }, { host_access: true }] : [{}]) {
         const args = { ...RUN, engine: 'codex', write, ...access, must_verify: [1], scope: ['src'], writable_roots: write ? ['/work/extra'] : [],
           cwd: '/work/original', resume: 'THREAD', fresh: false, verify_previous: 'PREV', use_user_config: true, model: 'chosen',
-          effort: 'low', effort_reason: 'prior_rework', rerun_after_change: '用户已修好虚拟机', wait_seconds: 1, builds_on: ['PREV'],
+          effort: 'low', effort_reason: 'prior_rework', rerun_after_change: '用户已修好虚拟机', timeout_seconds: 7800, wait_seconds: 1, builds_on: ['PREV'],
           acceptance_needs: [{ index: 1, steps: ['Invoke-Pytest'] }], expect_blocked: [], required_writes: [] };
         assert.deepEqual(Object.keys(args).sort(), Object.keys(h.tools.codex_run.parameters.properties).sort());
         const ran = await h.tools.codex_run.execute(args, exec);
@@ -11030,4 +11030,68 @@ test('parallel-nudge 4c: same-session write overlapping verification scope is st
     /不能边改边核验[\s\S]*codex_status\(\{"job_id":"V-OWN","wait_seconds":3600\}\)/,
   );
   assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
+});
+
+
+test('task timeout budget preserves omitted runner defaults and plugin wait bounds', async () => {
+  const seen = [];
+  for (const timeoutSeconds of [null, 4500]) {
+    const c = createConductor({ timeoutSeconds, idleTimeoutSeconds: 600,
+      gemini: { command: 'C:\\fixture\\agy.exe', timeoutSeconds: 2700 }, defaultEngine: 'gemini' },
+      async (_cfg, argv, options) => { seen.push({ argv, ...options }); return { job_id: 'J', status: 'running' }; });
+    await c.start(RUN, '/mnt/c/project');
+    const start = seen.at(-1);
+    assert.deepEqual(start.argv.filter((_, i, all) => all[i - 1] === '--timeout'), timeoutSeconds ? ['4500'] : []);
+    assert.equal(start.argv[start.argv.indexOf('--idle-timeout') + 1], '600');
+    assert.equal(start.timeoutMs, 120_000, 'start bridge only waits for the worker to spawn');
+    await c.waitJob('J', 20);
+    assert.equal(seen.at(-1).timeoutMs, 30_000);
+  }
+});
+
+test('task timeout budget reaches runner and permits matching plugin waits for both engines', async () => {
+  for (const engine of ['codex', 'gemini']) {
+    const seen = [];
+    const c = createConductor({ timeoutSeconds: 4500, idleTimeoutSeconds: 600, defaultEngine: engine,
+      gemini: { command: 'C:\\fixture\\agy.exe' } }, async (_cfg, argv, options) => {
+      seen.push({ argv, ...options }); return { job_id: 'J', status: 'running' };
+    });
+    await c.start({ ...RUN, timeout_seconds: 7800 }, '/mnt/c/project');
+    const start = seen.at(-1);
+    assert.deepEqual(start.argv.filter((_, i, all) => all[i - 1] === '--timeout'), ['7800']);
+    assert.equal(start.argv[start.argv.indexOf('--idle-timeout') + 1], '600');
+    await c.waitJob('J', 7800);
+    assert.equal(seen.at(-1).timeoutMs, 7_810_000);
+  }
+});
+
+test('task timeout budget rejects invalid and over-cap values and never lowers configured limits', async () => {
+  const calls = [];
+  const c = createConductor({ timeoutSeconds: 5400 }, async (_cfg, argv) => { calls.push(argv); return { status: 'completed' }; });
+  for (const timeout_seconds of [10801, 0, -1, 1.5, '7200', NaN, Infinity, null]) {
+    await assert.rejects(c.start({ ...RUN, timeout_seconds }, '/repo'), /timeout_seconds.*10800/);
+  }
+  assert.equal(calls.length, 0);
+  await c.start({ ...RUN, timeout_seconds: 3600 }, '/repo');
+  assert.equal(calls.at(-1)[calls.at(-1).indexOf('--timeout') + 1], '5400');
+  await c.start({ ...RUN, timeout_seconds: 10800 }, '/repo');
+  assert.equal(calls.at(-1)[calls.at(-1).indexOf('--timeout') + 1], '10800');
+  const defaults = createConductor({}, async (_cfg, argv) => { calls.push(argv); return { status: 'completed' }; });
+  await defaults.start({ ...RUN, timeout_seconds: 60 }, '/repo');
+  assert.equal(calls.at(-1)[calls.at(-1).indexOf('--timeout') + 1], '3600');
+});
+
+test('task timeout budget is declared and passed by codex_run and codex_continue', async () => {
+  for (const tool of ['codex_run', 'codex_continue']) {
+    const h = harness({ config: { timeoutSeconds: 3600, startResult: { job_id: 'NEW', status: 'completed' } } });
+    h.finals.PARENT = { ...workflowSource('environment'), log_dir: '/logs/PARENT' };
+    const property = h.tools[tool].parameters.properties.timeout_seconds;
+    assert.equal(property?.maximum, 10800);
+    assert.match(property.description, /明确.*预算/);
+    const args = tool === 'codex_run' ? RUN : { job_id: 'PARENT', resolution: '环境已经确认恢复' };
+    await h.tools[tool].execute({ ...args, timeout_seconds: 7800 }, { agent: agentAt('/work/current') });
+    const starts = h.calls.filter(([cmd]) => cmd === 'start');
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0][starts[0].indexOf('--timeout') + 1], '7800');
+  }
 });

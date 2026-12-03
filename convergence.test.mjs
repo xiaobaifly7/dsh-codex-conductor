@@ -274,7 +274,7 @@ test('an instance unloaded by a hot reload leaves automatic verification to the 
   assert.deepEqual(harness.starts.map((start) => start.context.verification_of), ['finished-after-reload']);
 });
 
-test('turning off convergence, historical gaps and verification reuse preserves the baseline trace plus writer preflight', async t => {
+test('turning off convergence, historical gaps and verification reuse preserves the baseline trace plus writer preflight and review refresh', async t => {
   const trace = async (plugin, config) => {
     const harness = fixture(t);
     const source = harness.add('source', { thread_id: 'thread', structured: { blockers: [question('missing-input')] } });
@@ -295,16 +295,20 @@ test('turning off convergence, historical gaps and verification reuse preserves 
   // 核验前查写单一次，可写续接派出前查运行中的核验一次。
   assert.equal(actual.filter(writerQuery).length, 2);
   const baselineTrace = actual.filter(call => !writerQuery(call));
+  // 核验 needs_changes 原单后的只读查询属于 reviewSkeleton 刷新，不受这三个功能开关影响。
+  const beforeReceipt = baselineTrace.slice(0, baselineTrace.findLastIndex(([argv]) => argv[0] === 'start') + 1);
   const baselineEntry = process.env.CONDUCTOR_BASELINE_ENTRY;
   if (baselineEntry) {
     const baseline = await import(pathToFileURL(baselineEntry));
-    assert.deepEqual(baselineTrace, await trace(baseline.apply, {}));
+    assert.deepEqual(beforeReceipt, await trace(baseline.apply, {}));
   }
   assert.deepEqual(baselineTrace.map(([argv]) => argv[0]), [
     'repeat-guard', 'start', 'status', 'list', 'list', 'repeat-guard', 'start',
     'status', 'review', 'status', 'list', 'repeat-guard', 'start',
+    'list', 'list', 'status', 'status', 'status',
   ]);
-  assert.ok(actual.every(([argv]) => !argv.includes('--task-key') && !argv.includes('--verification-of')));
+  assert.ok(actual.every(([argv]) => !argv.includes('--task-key')));
+  assert.ok(beforeReceipt.every(([argv]) => !argv.includes('--verification-of')));
 });
 
 test('rewritten report rows match acceptance by position; answers to the stuck question are new input', async t => {

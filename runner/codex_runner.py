@@ -1842,7 +1842,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             )
             checked_never_started = False
             waiting = False
-            cleanup_started = None
+            cleanup_started = time.monotonic() if wait_for_windows else None
             slot_released = False
             try:
                 while True:
@@ -1873,8 +1873,6 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                                 clear_attempt_record(run_dir)
                             break
                     now = time.monotonic()
-                    if cleanup_started is None:
-                        cleanup_started = now
                     if not waiting:
                         with suppress(OSError):
                             attempt = runner_activity(run_dir / "events.jsonl")["attempt"]

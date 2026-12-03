@@ -4254,6 +4254,62 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(confirm_calls_b, [])
         self.assertNotIn("cleanup_wait", (run_dir_b / "events.jsonl").read_text("utf-8"))
 
+    def test_gemini_cleanup_wait_counts_first_confirmation_time(self):
+        import agy_runner
+        import codex_runner
+
+        for completed in (False, True):
+            for confirmed in (False, True):
+                with self.subTest(completed=completed, confirmed=confirmed):
+                    run_dir = Path(self.tmp.name) / f"cleanup-clock-{completed}-{confirmed}"
+                    run_dir.mkdir()
+                    clock = [100.0]
+                    events = codex_runner.queue.Queue()
+                    if completed:
+                        events.put((b'{"type":"turn.completed"}\n', None))
+                    proc = mock.Mock(pid=123)
+                    release_slot = mock.Mock()
+                    args = argparse.Namespace(cwd=str(self.cwd), sandbox="read-only", engine="gemini",
+                                              agy_command=r"C:\test\agy.exe", timeout=-1, idle_timeout=30,
+                                              reconnect_timeout=30, exit_grace=-1, _release_slot=release_slot)
+                    monitor = mock.Mock()
+                    monitor.poll_activity.return_value = monitor.finished_report.return_value = None
+                    confirmations = iter((confirmed, True))
+
+                    def confirm(directory):
+                        clock[0] += codex_runner.CLEANUP_WAIT_TIMEOUT + 1
+                        return next(confirmations)
+
+                    sleep = mock.Mock()
+                    with mock.patch.object(codex_runner, "IS_WIN", False), \
+                            mock.patch.object(codex_runner, "acquire_file_lock", return_value=mock.MagicMock()), \
+                            mock.patch.object(codex_runner, "time",
+                                              SimpleNamespace(monotonic=lambda: clock[0],
+                                                              time=lambda: clock[0], sleep=sleep)), \
+                            mock.patch.object(codex_runner, "stagger_agy_launch"), \
+                            mock.patch.object(codex_runner, "AgyBrainMonitor", return_value=monitor), \
+                            mock.patch.object(agy_runner, "build_command", return_value=(["fake"], self.env)), \
+                            mock.patch.object(agy_runner, "mark_cancelled"), \
+                            mock.patch.object(codex_runner, "agy_never_started", return_value=False), \
+                            mock.patch.object(codex_runner, "confirm_agy_stopped", side_effect=confirm), \
+                            mock.patch.object(codex_runner.subprocess, "Popen", return_value=proc), \
+                            mock.patch.object(codex_runner.threading, "Thread"), \
+                            mock.patch.object(codex_runner.queue, "Queue", return_value=events), \
+                            mock.patch.object(codex_runner, "record_pid"), \
+                            mock.patch.object(codex_runner, "stop_attempt"):
+                        result = codex_runner.run_attempt(args, "test", run_dir, None)
+                    if confirmed:
+                        self.assertEqual((result["completed"], result["end_reason"]),
+                                         (completed, None if completed else "timeout"))
+                        release_slot.assert_not_called()
+                        self.assertNotIn("cleanup_wait", (run_dir / "events.jsonl").read_text("utf-8"))
+                    else:
+                        self.assertEqual((result["completed"], result["end_reason"]),
+                                         (False, "process_cleanup_failed"))
+                        self.assertIn("after 601s", result["error"])
+                        release_slot.assert_called_once_with()
+                    sleep.assert_not_called()
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "simulates a Windows job with a Linux fake agy")
     def test_gemini_cleanup_wait_timeout_releases_slot_but_holds_write_lock(self):
         import agy_runner
