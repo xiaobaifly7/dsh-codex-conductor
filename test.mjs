@@ -11095,3 +11095,76 @@ test('task timeout budget is declared and passed by codex_run and codex_continue
     assert.equal(starts[0][starts[0].indexOf('--timeout') + 1], '7800');
   }
 });
+
+
+test('structured cancellation keeps its reason and AbortError identity at the tool boundary', async () => {
+  for (const reason of [{ kind: 'user' }, { kind: 'user', message: 'session archived', code: 'ABORTED' }]) {
+    const stop = new AbortController();
+    const calls = [];
+    const tools = {};
+    apply({ tools: { register(tool) { tools[tool.name] = tool; } }, on() {} }, {}, async (_cfg, argv) => {
+      calls.push(argv[0]);
+      if (argv[0] === 'start') stop.abort(reason);
+      return argv[0] === 'cancel' ? { status: 'cancelled' } : { job_id: 'ABORT-DETAIL', status: 'running' };
+    });
+    await assert.rejects(tools.codex_run.execute({ ...RUN, cwd: '/mock/work' }, { signal: stop.signal }), error => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.name, 'AbortError');
+      assert.equal(error.code, reason.code);
+      assert.equal(error.cause, reason);
+      for (const field of Object.values(reason)) assert.ok(error.message.includes(field));
+      assert.doesNotMatch(error.message, /\[object Object\]/);
+      return true;
+    });
+    assert.deepEqual(calls, ['repeat-guard', 'start', 'cancel']);
+  }
+});
+
+test('structured runner errors retain message code and stderr when cancellation is unconfirmed', async () => {
+  const c = createConductor({}, async () => ({ status: 'failed', error_kind: 'bridge_error',
+    error: { message: 'runner could not start', code: 'EACCES', stderr: 'permission denied' } }));
+  await assert.rejects(c.cancel('ERROR-DETAIL', AbortSignal.abort()), error => {
+    for (const detail of ['ERROR-DETAIL', 'runner could not start', 'EACCES', 'permission denied']) assert.ok(error.message.includes(detail));
+    assert.doesNotMatch(error.message, /\[object Object\]/);
+    return true;
+  });
+});
+
+test('structured tool rejections and review errors retain diagnostic fields', async () => {
+  const detail = { message: 'query failed', code: 'EIO', stderr: 'runner stderr' };
+  const tools = {};
+  apply({ tools: { register(tool) { tools[tool.name] = tool; } }, on() {} }, {}, async () => { throw detail; });
+  await assert.rejects(tools.codex_status.execute({ job_id: 'ERROR-DETAIL' }, {}), error => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.cause, detail);
+    for (const field of Object.values(detail)) assert.ok(error.message.includes(field));
+    return true;
+  });
+  const rendered = tools.codex_review.output.render({}, { status: 'failed', error: detail, verification_error: detail });
+  const text = rendered.map(part => part.text).join('\n');
+  for (const field of Object.values(detail)) assert.ok(text.includes(field));
+  assert.doesNotMatch(text, /\[object Object\]/);
+});
+
+
+test('structured background bridge errors survive the completion notice', async () => {
+  const jobs = fakeJobs();
+  const h = harness({ jobs });
+  await h.tools.codex_run.execute(RUN, { agent: agentAt('/mock/work') });
+  const error = { message: 'bridge unavailable', code: 'EPIPE', stderr: 'pipe closed' };
+  for (let i = 0; i < 3; i++) await h.answer('J1', { status: 'failed', error_kind: 'bridge_error', error });
+  const done = await jobs.started[0].done;
+  assert.equal(done.status, 'failed');
+  for (const field of Object.values(error)) assert.ok(done.result.includes(field));
+  assert.doesNotMatch(done.result, /\[object Object\]/);
+});
+
+test('structured status and output errors keep their original objects', async () => {
+  const error = { message: 'runner unavailable', code: 'EPIPE', stderr: 'pipe closed' };
+  const raw = { job_id: 'RAW-DETAIL', status: 'failed', error_kind: 'bridge_error', error };
+  const h = harness({ get: false, config: { statusResult: () => raw, outputResult: raw } });
+  const result = await h.tools.codex_status.execute({ job_id: 'RAW-DETAIL', wait_seconds: 0 }, {});
+  assert.deepEqual(result.error, error);
+  const output = await h.tools.codex_output.execute({ job_id: 'RAW-DETAIL' }, {});
+  assert.deepEqual(output.error, error);
+});

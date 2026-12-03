@@ -2248,3 +2248,15 @@ test('auto-verify hint first: receipt stays identical to 8ce974f when another ex
   assert.equal(sFail.auto_verify?.error, 'spawn boom');
   assert.equal(sFail.next, `${baseDev.next}\n插件未自动派出对 SOURCE-1 的核验：spawn boom。之后可用 codex_verify SOURCE-1。`);
 });
+
+
+test('structured verify lookup errors retain message code and stderr', async () => {
+  const error = { message: 'verification lookup failed', code: 'EIO', stderr: 'runner unavailable' };
+  const h = harness({ listed: () => ({ status: 'failed', error_kind: 'bridge_error', error }) });
+  await assert.rejects(h.verify(), failure => {
+    for (const field of Object.values(error)) assert.ok(failure.message.includes(field));
+    assert.doesNotMatch(failure.message, /\[object Object\]/);
+    return true;
+  });
+  assert.equal(h.calls.some(({ argv }) => argv[0] === 'start'), false);
+});
