@@ -1281,11 +1281,13 @@ class RunnerTests(unittest.TestCase):
     def test_active_commands_suspend_idle_timeout_until_the_matching_completion(self):
         for mode in ("silent_command", "parallel_commands"):
             with self.subTest(mode=mode):
-                value = self.invoke("--idle-timeout", ".3", "--timeout", "5", "--retries", "0", mode=mode)
+                value = self.invoke("--idle-timeout", ".3", "--timeout", "10", "--retries", "0", mode=mode)
                 self.assertEqual(value["status"], "completed")
-        for mode, expected in (("completed_command_idle", "idle_timeout"), ("active_command_timeout", "timeout")):
+        # The total budget now includes Windows startup; leave room for the idle clock to win.
+        for mode, expected, budget in (("completed_command_idle", "idle_timeout", "5"),
+                                       ("active_command_timeout", "timeout", "1")):
             with self.subTest(mode=mode):
-                value = self.invoke("--idle-timeout", ".3", "--timeout", "1", "--retries", "0", mode=mode)
+                value = self.invoke("--idle-timeout", ".3", "--timeout", budget, "--retries", "0", mode=mode)
                 self.assertEqual(value["error_kind"], expected)
 
     def test_a_silent_open_command_past_the_cap_is_stopped_then_asked_for_a_report(self):
@@ -7837,7 +7839,8 @@ class RunnerTests(unittest.TestCase):
         # The real command prints one JSON object and leaves the runner home absent.
         self.assertEqual([c["name"] for c in self.control("doctor")["checks"]], names)
         self.assertFalse(home.exists())
-        with mock.patch.object(codex_runner, "tomllib", None), mock.patch.object(codex_runner, "emit") as emit, \
+        with mock.patch.object(codex_runner, "HOME", home), \
+                mock.patch.object(codex_runner, "tomllib", None), mock.patch.object(codex_runner, "emit") as emit, \
                 mock.patch.object(sys, "argv", [str(RUNNER), "list"]), self.assertRaises(SystemExit):
             codex_runner.main()
         self.assertIn("3.11", emit.call_args.args[0]["error"])
