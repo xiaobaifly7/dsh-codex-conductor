@@ -236,7 +236,13 @@ test('asset-less blocked rounds skip automatic and explicit verification; first 
   await tools.codex_verify.execute({ job_id: 'with-product' }, caller());
   assert.match(harness.starts[0].context.acceptance[0], /原验收第 1 条/);
   const reloaded = harness.load();
-  await assert.rejects(reloaded.codex_verify.execute({ job_id: 'with-product' }, caller()), /文件及核验范围未变.*new-1/);
+  await assert.rejects(reloaded.codex_verify.execute({ job_id: 'with-product' }, caller()), error => {
+    assert.equal(error.code, 'VERIFICATION_UNNEEDED');
+    assert.match(error.message, /with-product.*文件及核验范围未变.*new-1/);
+    assert.match(error.message, /已有完整核验回执时直接记录原单 with-product；仅缺回执时用 codex_status/);
+    assert.match(error.message, /报告截断时用 codex_output/);
+    return true;
+  });
   await reloaded.codex_verify.execute({ job_id: 'with-product', focus: '新增抽查主题' }, caller());
   harness.setVersion('tree-2');
   await reloaded.codex_verify.execute({ job_id: 'with-product' }, caller());
