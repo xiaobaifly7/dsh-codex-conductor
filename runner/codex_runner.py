@@ -13,7 +13,7 @@ Every command prints exactly one JSON object on stdout. Raw events go to a log f
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, suppress
 import errno
 from functools import cache
 import hashlib
@@ -5229,7 +5229,7 @@ def started_thread(events, id_field="thread_id"):
     return None
 
 
-def gemini_fallback_error(args):
+def gemini_admission(args):
     context = getattr(args, "context", None) or {}
     parent = context.get("fallback_of")
     owner = context.get("owner")
@@ -5248,15 +5248,6 @@ def gemini_fallback_error(args):
             return {"status": "failed", "error_kind": "invalid_fallback", "retryable": False,
                     "error": "fallback_of must identify a fallback-safe failed Codex job owned by this task's owner."}
 
-    return None
-
-
-def gemini_admission(args):
-    if error := gemini_fallback_error(args):
-        return error
-    context = getattr(args, "context", None) or {}
-    parent = context.get("fallback_of")
-    owner = context.get("owner")
     if not parent:
         return None
     for job_dir in job_directories():
@@ -5335,8 +5326,7 @@ def start_job(args, prompt):
 
 
 PRUNE_TTL = 30 * 86400
-HISTORY_FINISH_GRACE = 60
-HISTORY_MAINTENANCE_INTERVAL = 30
+PRUNE_FINISH_GRACE = 60
 
 
 def keep_fallback_child(job_dir, result=None):
@@ -5354,6 +5344,29 @@ def keep_fallback_child(job_dir, result=None):
     return False
 
 
+def prune_old(subdir):
+    """仅尽力清理过期结果，以及已无进程且长期没有活动的未完成任务。"""
+    root = HOME / subdir
+    if not root.is_dir():
+        return
+    cutoff = time.time() - PRUNE_TTL
+    for d in root.iterdir():
+        try:
+            result = d / "result.json"
+            if not d.is_dir():
+                continue
+            if any(recorded_pid(d / name) is not None for name in ("worker.pid", "codex.pid")):
+                continue
+            if result.is_file():
+                expired = result.stat().st_mtime < cutoff
+            else:
+                expired = max(p.stat().st_mtime for p in [d, *d.rglob("*")]) < cutoff
+            if expired and not (subdir == "jobs" and keep_fallback_child(d)):
+                shutil.rmtree(d, ignore_errors=True)
+        except (OSError, ValueError):
+            pass
+
+
 def prune_diff_index():
     for cached in (HOME / "diff-index").glob("*"):
         with suppress(OSError):
@@ -5366,136 +5379,59 @@ def storage_size(root):
     return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
 
 
-def history_relations(context):
-    context = context or {}
-    return {context.get("fallback_of"), context.get("verification_of"),
-            (context.get("continuation") or {}).get("parent_job_id")} - {None}
-
-
-@contextmanager
-def history_registration(*, publishing=False):
-    locks = HOME / "locks"
-    locks.mkdir(parents=True, exist_ok=True)
-    with acquire_file_lock(locks / "history-registration.lock", blocking=True) as lock:
-        if publishing and not lock.read(1):
-            lock.write(b"1")
-            lock.flush()
-        yield lock
-
-
-def history_entries(roots):
-    return [d for root in roots if root.is_dir() for d in root.iterdir()]
-
-
-def history_keep(directories):
-    protected = set()
-    pending = list(directories)
+def history_keep(context):
+    pending = [context.get("fallback_of"), context.get("verification_of"),
+               context.get("continuation", {}).get("parent_job_id"),
+               context.get("routing", {}).get("parent_job_id")]
+    keep = set()
     while pending:
-        with suppress(OSError, ValueError):
-            directory = pending.pop()
-            if directory.is_symlink():
-                continue
-            context = task_record(directory).get("context")
-            for job_id in history_relations(context):
-                related = job_directory(job_id)
-                if related not in protected:
-                    protected.add(related)
-                    pending.append(related)
-    return protected
+        job_id = pending.pop()
+        if not isinstance(job_id, str) or job_id in keep:
+            continue
+        keep.add(job_id)
+        with suppress(OSError, ValueError, argparse.ArgumentTypeError):
+            source = task_record(job_directory(job_id)).get("context") or {}
+            # Use the same parent precedence as history listing.
+            pending.append(source.get("fallback_of") or source.get("continuation", {}).get("parent_job_id") or
+                           source.get("routing", {}).get("parent_job_id"))
+    return keep
 
 
-def history_result_time(directory):
-    try:
-        return (directory / "result.json").stat().st_mtime
-    except FileNotFoundError:
-        return None
-
-
-def history_active(directory, result_time, now):
-    if result_time is None:
-        recent = directory.stat().st_mtime >= now - WORKER_START_GRACE_SECONDS
-    else:
-        recent = result_time >= now - HISTORY_FINISH_GRACE
-    return recent or any(recorded_pid(directory / name) is not None for name in ("worker.pid", "codex.pid"))
-
-
-def prune_history(max_storage_mb):
-    roots = (HOME / "jobs", HOME / "runs")
-    with history_registration() as registration:
-        entries = history_entries(roots)
-        registration.truncate(0)
-    limit = float("inf") if max_storage_mb is None else max_storage_mb * 1024 ** 2
-    total = 0
-    measured = set()
-    if max_storage_mb is not None:
-        for root in roots:
-            with suppress(OSError):
-                total += storage_size(root)
-                measured.add(root)
-    expired, finished, active = [], [], []
-    now = time.time()
-    for directory in entries:
-        with suppress(OSError, ValueError):
-            if not directory.is_dir() or directory.is_symlink():
-                continue
-            saved = history_result_time(directory)
-            if history_active(directory, saved, now):
-                active.append(directory)
-                continue
-            last_activity = saved if saved is not None else max(p.stat().st_mtime for p in [directory, *directory.rglob("*")])
-            if last_activity < now - PRUNE_TTL:
-                if directory.parent != roots[0] or not keep_fallback_child(directory):
-                    expired.append(directory)
-            elif saved is not None and total > limit and directory.parent in measured:
-                value = json.loads((directory / "result.json").read_text("utf-8"))
-                if (isinstance(value, dict) and value.get("status") in ("completed", "failed", "cancelled") and
-                        (directory.parent != roots[0] or not keep_fallback_child(directory, value))):
-                    finished.append((saved, directory))
-    if not (expired or finished):
-        return
-    keep = history_keep(active)
-    seen = set(entries)
-    old = set(expired)
-    for directory in [*expired, *(d for _, d in sorted(finished, key=lambda item: item[0]))]:
-        if total <= limit and directory not in old:
-            break
-        with suppress(OSError, ValueError):
-            measure = total > limit and directory.parent in measured
-            size = storage_size(directory) if measure else 0
-            # Keep publication and one deletion mutually exclusive, including arrivals since the previous deletion.
-            with history_registration() as registration:
-                if registration.read(1):
-                    arrivals = set(history_entries(roots)) - seen
-                    keep.update(history_keep(arrivals))
-                    seen.update(arrivals)
-                    registration.truncate(0)
-                if (directory.is_symlink() or directory.resolve() in keep or
-                        history_active(directory, history_result_time(directory), time.time())):
+def prune_storage(max_storage_mb, keep=()):
+    """keep: job ids the task being started still refers to (its verification target and continuation parent)."""
+    total, finished = 0, []
+    for root in (HOME / "jobs", HOME / "runs"):
+        try:
+            total += storage_size(root)
+            directories = list(root.iterdir())
+        except OSError:
+            continue
+        for d in directories:
+            try:
+                result = d / "result.json"
+                if not d.is_dir() or d.is_symlink() or not result.is_file() or (root.name == "jobs" and d.name in keep):
                     continue
-                shutil.rmtree(directory, ignore_errors=True)
-            if measure:
-                total -= size - storage_size(directory)
-
-
-def maintain_history(max_storage_mb, *, foreground=False):
-    with suppress(OSError):
-        locks = HOME / "locks"
-        locks.mkdir(parents=True, exist_ok=True)
-        # Wait in the worker thread so a stricter request arriving during a sweep still gets checked.
-        path = locks / "history-maintenance.lock"
-        while (lock := acquire_file_lock(path, blocking=not IS_WIN)) is None:
-            time.sleep(.1)
-        with lock:
-            if not foreground:
-                with suppress(ValueError):
-                    last_at, last_limit = json.loads(lock.read())
-                    if (0 <= time.time() - last_at < HISTORY_MAINTENANCE_INTERVAL and
-                            (max_storage_mb is None or last_limit is not None and max_storage_mb >= last_limit)):
-                        return
-            prune_history(max_storage_mb)
-            lock.seek(0)
-            lock.truncate()
-            lock.write(json.dumps([time.time(), max_storage_mb]).encode())
+                value = json.loads(result.read_text("utf-8"))
+                if not isinstance(value, dict) or value.get("status") not in ("completed", "failed", "cancelled"):
+                    continue
+                if root.name == "jobs" and keep_fallback_child(d, value):
+                    continue
+                if any(recorded_pid(d / name) is not None for name in ("worker.pid", "codex.pid")):
+                    continue
+                finished.append((result.stat().st_mtime, d))
+            except (OSError, ValueError):
+                continue
+    for _, d in sorted(finished, key=lambda item: item[0]):
+        if total <= max_storage_mb * 1024 ** 2:
+            break
+        try:
+            if (d / "result.json").stat().st_mtime >= time.time() - PRUNE_FINISH_GRACE:
+                continue
+            size = storage_size(d)
+            shutil.rmtree(d, ignore_errors=True)
+            total -= size - storage_size(d)
+        except OSError:
+            pass
 
 
 @contextmanager
@@ -5792,27 +5728,24 @@ def main():
             if not context or args.model is not None or args.resume or context.get("continuation") or context.get("verification_of"):
                 parser.error("--model-ab requires a new contextual task without a model override")
         if args.command == "start" or args.max_storage_mb is not None:
+            prune_old("jobs")
+            prune_old("runs")
             prune_diff_index()
-        related = bool(history_relations(context))
-        register = history_registration(publishing=True) if related else nullcontext()
+        if args.max_storage_mb is not None and (args.command != "start" or args.engine != "gemini"):
+            prune_storage(args.max_storage_mb, history_keep(context))
 
     if args.command == "run":
         run_dir = HOME / "runs" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        with register:
-            run_dir.mkdir(parents=True)
-            if related or writer(args.sandbox, context):
-                task = {k: getattr(args, k) for k in ("cwd", "sandbox", "writable_roots")}
-                if args.scope:
-                    task["scope"] = args.scope
-                if related:
-                    task["context"] = context
-                (run_dir / "write-lock.json").write_text(json.dumps(task), "utf-8")
-            boot = boot_id()
-            if boot:
-                (run_dir / "boot_id").write_text(boot)
-            record_pid(run_dir / "worker.pid", os.getpid())
-        if args.max_storage_mb is not None:
-            maintain_history(args.max_storage_mb, foreground=True)
+        run_dir.mkdir(parents=True)
+        if writer(args.sandbox, getattr(args, "context", None)):
+            task = {k: getattr(args, k) for k in ("cwd", "sandbox", "writable_roots")}
+            if args.scope:
+                task["scope"] = args.scope
+            (run_dir / "write-lock.json").write_text(json.dumps(task), "utf-8")
+        boot = boot_id()
+        if boot:
+            (run_dir / "boot_id").write_text(boot)
+        record_pid(run_dir / "worker.pid", os.getpid())
         args.retain_windows_job = IS_WIN
         result = execute(args, prompt, run_dir)
         result.update(review_summary(result))
@@ -5827,12 +5760,11 @@ def main():
             with acquire_file_lock(locks / "gemini-start.lock", blocking=True):
                 result = gemini_admission(args)
                 if result is None:
-                    with register:
-                        # Capacity pruning may have removed the source during the deduplication scan.
-                        result = gemini_fallback_error(args) or start_job(args, prompt)
+                    if args.max_storage_mb is not None:
+                        prune_storage(args.max_storage_mb, history_keep(context))
+                    result = start_job(args, prompt)
         else:
-            with register:
-                result = start_job(args, prompt)
+            result = start_job(args, prompt)
         emit(result)
         return
 
@@ -5853,8 +5785,6 @@ def main():
         if not IS_WIN:
             task = argparse.Namespace(**json.loads((job_dir / "args.json").read_text("utf-8")))
         task.retain_windows_job = IS_WIN
-        maintenance = threading.Thread(target=maintain_history, args=(getattr(task, "max_storage_mb", None),))
-        maintenance.start()
         try:
             result = execute(task, (job_dir / "prompt.txt").read_text("utf-8"), job_dir)
         except Exception as e:
@@ -5872,8 +5802,6 @@ def main():
                 "status": "failed", "error_kind": "runner_error", "retryable": False, "log_dir": str(job_dir),
                 "error": f"Saving the result failed after execution ended as {result.get('status')!r}: {repr(e)[:500]}",
                 **{key: result[key] for key in ("thread_id", "conversation_id") if result.get(key)}})
-        finally:
-            maintenance.join()
         return
 
     if args.command == "status":

@@ -5109,11 +5109,11 @@ class RunnerTests(unittest.TestCase):
         parent = self.stored_job("parent", {"status": "failed", "fallback_safe": True}, context=context)
         child = self.stored_job("child", {"status": "completed"}, engine="gemini",
                                 context={**context, "fallback_of": parent.name})
-        self.stored_job("verifier", None, context={**context, "verification_of": parent.name})
         os.utime(child / "result.json", (1, 1))
         args = argparse.Namespace(context={**context, "fallback_of": parent.name}, max_engine_running=None)
         with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
-            codex_runner.prune_history(0.000001)
+            codex_runner.prune_storage(0.000001, keep={parent.name})
+            codex_runner.prune_old("jobs")
             result = codex_runner.gemini_admission(args)
         self.assertTrue(parent.exists())
         self.assertEqual(result, {"job_id": child.name, "status": "completed", "deduplicated": True})
@@ -7494,92 +7494,14 @@ class RunnerTests(unittest.TestCase):
             for d in (old_job, old_run):
                 os.utime(d / "result.json", (stale, stale))
                 os.utime(d, (stale, stale))
-            codex_runner.prune_history(None)
+            codex_runner.prune_old("jobs")
+            codex_runner.prune_old("runs")
             self.assertFalse(old_job.exists())
             self.assertFalse(old_run.exists())
             self.assertTrue(fresh_job.exists())
+            codex_runner.prune_old("missing")  # absent subdir is a no-op, not an error
 
-    def test_start_receipt_does_not_wait_for_storage_inventory(self):
-        import codex_runner
-
-        home = Path(self.env["CODEX_RUNNER_HOME"])
-        locks = home / "locks"
-        locks.mkdir(parents=True)
-        for engine in ("codex", "gemini"):
-            engine_args = ["--engine", "gemini", "--agy-command", "unused"] if engine == "gemini" else []
-            argv = [str(RUNNER), "start", "--cwd", str(self.cwd), "--max-storage-mb", "2048", *engine_args]
-            with self.subTest(engine=engine), \
-                    mock.patch.object(codex_runner, "HOME", home), \
-                    mock.patch.object(sys, "argv", argv), \
-                    mock.patch.object(codex_runner, "read_task_input", return_value="do it"), \
-                    mock.patch.object(codex_runner, "start_job", return_value={"status": "running"}), \
-                    mock.patch.object(codex_runner, "storage_size", wraps=codex_runner.storage_size) as inventory, \
-                    mock.patch.object(codex_runner, "emit") as emit, \
-                    codex_runner.acquire_file_lock(locks / "history-registration.lock", blocking=True):
-                for _ in range(3):
-                    codex_runner.main()
-                self.assertEqual(emit.call_count, 3)
-                self.assertEqual(inventory.call_count, 0, "three start receipts must do zero capacity inventories")
-
-    def test_background_maintenance_coalesces_concurrent_and_recent_requests(self):
-        import codex_runner
-
-        inventory_started, release_inventory = Event(), Event()
-        observed_limits = []
-
-        def scan(limit):
-            observed_limits.append(limit)
-            inventory_started.set()
-            self.assertTrue(release_inventory.wait(10))
-
-        with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
-                mock.patch.object(codex_runner, "prune_history", side_effect=scan), \
-                ThreadPoolExecutor(max_workers=3) as pool:
-            first = pool.submit(codex_runner.maintain_history, 2048)
-            try:
-                self.assertTrue(inventory_started.wait(10))
-                same = pool.submit(codex_runner.maintain_history, 2048)
-                tighter = pool.submit(codex_runner.maintain_history, 1024)
-                with self.assertRaises(TimeoutError):
-                    tighter.result(timeout=.25)
-                self.assertEqual(observed_limits, [2048])
-            finally:
-                release_inventory.set()
-            first.result(timeout=10)
-            same.result(timeout=10)
-            tighter.result(timeout=10)
-            self.assertEqual(observed_limits, [2048, 1024])
-            codex_runner.maintain_history(2048)
-            self.assertEqual(observed_limits, [2048, 1024])
-            later = time.time() + codex_runner.HISTORY_MAINTENANCE_INTERVAL + 1
-            with mock.patch.object(codex_runner.time, "time", return_value=later):
-                codex_runner.maintain_history(1024)
-            self.assertEqual(observed_limits, [2048, 1024, 1024])
-
-    def test_capacity_uses_exact_mib_limit_and_stops_after_reclaiming_enough(self):
-        import codex_runner
-
-        oldest = self.stored_job("oldest", {"status": "completed"})
-        newer = self.stored_job("newer", {"status": "completed"})
-        for directory, age in ((oldest, 300), (newer, 200)):
-            saved = time.time() - age
-            os.utime(directory / "result.json", (saved, saved))
-        actual_size = codex_runner.storage_size
-        represented_size = 2048 * 1024 ** 2
-
-        def measure(directory):
-            return represented_size if directory == oldest.parent else actual_size(directory)
-
-        with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
-                mock.patch.object(codex_runner, "storage_size", side_effect=measure):
-            codex_runner.prune_history(2048)
-            self.assertTrue(oldest.exists())
-            represented_size += 1
-            codex_runner.prune_history(2048)
-        self.assertFalse(oldest.exists())
-        self.assertTrue(newer.exists())
-
-    def test_storage_limit_prunes_oldest_finished_jobs_and_runs_after_dispatch(self):
+    def test_storage_limit_prunes_oldest_finished_jobs_and_runs_before_new_task(self):
         for command in ("run", "start"):
             with self.subTest(command=command):
                 home = Path(self.tmp.name) / command
@@ -7595,12 +7517,12 @@ class RunnerTests(unittest.TestCase):
                     os.utime(d, (saved + 2 * age, saved + 2 * age))
                     entries.append(d)
                 size = lambda d: sum(p.stat().st_size for p in d.rglob("*") if p.is_file())
-                limit = size(entries[-1]) + 4096  # Leave room for the active task's startup records.
-                with mock.patch.dict(self.env, {"CODEX_RUNNER_HOME": str(home)}):
-                    result = self.invoke("--max-storage-mb", str(limit / 1024 ** 2), command=command)
-                    if command == "start":
+                limit = size(entries[-1]) + 1
+                result = self.invoke("--max-storage-mb", str(limit / 1024 ** 2), command=command,
+                                     env={"CODEX_RUNNER_HOME": str(home)})
+                if command == "start":
+                    with mock.patch.dict(self.env, {"CODEX_RUNNER_HOME": str(home)}):
                         result = self.control("status", result["job_id"], "--wait", "10")
-                        self.wait_for(lambda: not entries[1].exists())
                 self.assertEqual(result["status"], "completed", result)
                 self.assertFalse(entries[0].exists())
                 self.assertFalse(entries[1].exists())
@@ -7617,20 +7539,21 @@ class RunnerTests(unittest.TestCase):
                                       ("codex-alive", {"status": "failed"}, "codex.pid"),
                                       ("unfinished", None, None), ("invalid", {}, None)):
             d = self.stored_job(name, result)
+            if result is not None:
+                updated = time.time() - 300
+                os.utime(d / "result.json", (updated, updated))
             (d / "worker.pid").unlink(missing_ok=True)
             (d / "events.jsonl").write_bytes(b"x" * 8192)
             if pid_file:
                 codex_runner.record_pid(d / pid_file, os.getpid())
             kept.append(d)
         reused = self.stored_job("reused", {"status": "cancelled"})
-        old = time.time() - 300
-        for d in [*kept, reused]:
-            if (receipt := d / "result.json").exists():
-                os.utime(receipt, (old, old))
+        updated = time.time() - 300
+        os.utime(reused / "result.json", (updated, updated))
         codex_runner.record_pid(reused / "worker.pid", os.getpid())
         (reused / "worker.start").write_text("a different process start")
         with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
-            codex_runner.prune_history(0.001)
+            codex_runner.prune_storage(0.001)
         self.assertFalse(reused.exists())
         self.assertTrue(all(d.exists() for d in kept))
         self.assertEqual(self.calls(), [])
@@ -7641,9 +7564,9 @@ class RunnerTests(unittest.TestCase):
 
         oldest = self.stored_job("oldest", {"status": "failed"})
         newer = self.stored_job("newer", {"status": "completed"})
-        for directory, age in ((oldest, 300), (newer, 200)):
-            saved = time.time() - age
-            os.utime(directory / "result.json", (saved, saved))
+        os.utime(oldest / "result.json", (1, 1))
+        updated = time.time() - 300
+        os.utime(newer / "result.json", (updated, updated))
         remove = codex_runner.shutil.rmtree
         def fail_oldest(d, **kwargs):
             if d == oldest:
@@ -7651,9 +7574,41 @@ class RunnerTests(unittest.TestCase):
             return remove(d, **kwargs)
         with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
                 mock.patch.object(codex_runner.shutil, "rmtree", side_effect=fail_oldest):
-            codex_runner.prune_history(0.000001)
+            codex_runner.prune_storage(0.000001)
         self.assertTrue(oldest.exists())
         self.assertFalse(newer.exists())
+
+    def test_capacity_keeps_results_published_within_the_last_minute(self):
+        recent = self.stored_job("recent", {"status": "completed"})
+        older = self.stored_job("older", {"status": "completed"})
+        for directory, age in ((recent, 5), (older, 300)):
+            updated = time.time() - age
+            os.utime(directory / "result.json", (updated, updated))
+            (directory / "events.jsonl").write_bytes(b"x" * 8192)
+
+        result = self.invoke("--max-storage-mb", "0.001")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertTrue(recent.is_dir(), "capacity reclamation deleted the just-published result")
+        self.assertFalse(older.exists())
+
+    def test_capacity_keeps_routing_ancestor_of_the_continuation_parent(self):
+        context = self.sample_context()
+        ancestor = self.stored_job("ancestor", {"status": "completed"}, context=context)
+        parent = self.stored_job("parent", {"status": "completed"},
+                                 context={**context, "routing": {"parent_job_id": ancestor.name}})
+        unrelated = self.stored_job("unrelated", {"status": "completed"}, context=context)
+        for directory in (ancestor, parent, unrelated):
+            updated = time.time() - 300
+            os.utime(directory / "result.json", (updated, updated))
+            (directory / "events.jsonl").write_bytes(b"x" * 8192)
+
+        continuation = {"parent_job_id": parent.name, "answers": [], "resolution": "continue"}
+        result = self.invoke("--context-json", "--max-storage-mb", "0.001",
+                             prompt=json.dumps({"prompt": "continue", "context": {**context, "continuation": continuation}}))
+        self.assertEqual(result["status"], "completed", result)
+        self.assertTrue(parent.is_dir(), "the original direct keep entry was lost")
+        self.assertTrue(ancestor.is_dir(), "capacity reclamation broke the A -> B -> C routing chain")
+        self.assertFalse(unrelated.exists())
 
     def test_storage_limit_is_optional_and_rejects_nonpositive_or_nonfinite_values(self):
         d = self.stored_job("keep-without-cap", {"status": "completed"})
@@ -7681,7 +7636,7 @@ class RunnerTests(unittest.TestCase):
                         codex_runner.record_pid(d / "codex.pid", os.getpid())
                         os.utime(d / "result.json", (stale, stale))
                     os.utime(d, (stale, stale))
-                codex_runner.prune_history(None)
+                codex_runner.prune_old(subdir)
                 self.assertEqual(sorted(d.name for d in (codex_runner.HOME / subdir).iterdir()),
                                  ["finished-with-live-process", "queued", "recently-finished", "running"])
 
@@ -7827,7 +7782,7 @@ class RunnerTests(unittest.TestCase):
                         os.utime(path, (stale, stale))
                     if name == "recent-log":
                         (d / "stderr.log").write_text("recent")
-                codex_runner.prune_history(None)
+                codex_runner.prune_old(subdir)
                 self.assertEqual(sorted(d.name for d in (codex_runner.HOME / subdir).iterdir()),
                                  ["orphan", "queued", "recent-log", "running"])
 
@@ -7879,10 +7834,10 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(codex_runner.earlier_writer_waiting(waiter, roots), waits)
 
     def test_storage_limit_keeps_the_jobs_the_new_task_refers_to(self):
-        old = time.time() - 300
         for name in ("target", "parent", "other"):
             d = self.stored_job(name, {"status": "completed"})
-            os.utime(d / "result.json", (old, old))
+            updated = time.time() - 300
+            os.utime(d / "result.json", (updated, updated))
             (d / "events.jsonl").write_bytes(b"x" * 8192)
         context = {**self.sample_context(), "verification_of": "target",
                    "continuation": {"parent_job_id": "parent", "answers": [], "resolution": "go on"}}
@@ -7892,64 +7847,6 @@ class RunnerTests(unittest.TestCase):
         jobs = Path(self.env["CODEX_RUNNER_HOME"]) / "jobs"
         self.assertEqual(sorted(d.name for d in jobs.iterdir()), ["parent", "target"])
 
-    def test_history_pressure_keeps_fresh_results_and_active_verification_relations(self):
-        import codex_runner
-
-        old = time.time() - codex_runner.PRUNE_TTL - 300
-        context = self.sample_context()
-        parent = self.stored_job("verification-parent", {"status": "failed"}, context=context)
-        source = self.stored_job("verification-source", {"status": "completed"}, engine="gemini",
-                                 context={**context, "fallback_of": parent.name})
-        continuation = self.stored_job("continuation-parent", {"status": "completed"}, context=context)
-        unrelated = self.stored_job("unrelated", {"status": "completed"})
-        recent_source = self.stored_job("recent-verification-source", {"status": "completed"})
-        recent = self.stored_job("recent", {"status": "completed"},
-                                 context={**context, "verification_of": recent_source.name})
-        verifier = self.stored_job("verifier", None, context={
-            **context, "verification_of": source.name,
-            "continuation": {"parent_job_id": continuation.name, "answers": [], "resolution": "continue"},
-        })
-        for directory in (parent, source, continuation, unrelated, recent_source):
-            os.utime(directory / "result.json", (old, old))
-        os.utime(verifier, (old, old))
-        with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
-            codex_runner.prune_history(0.000001)
-        self.assertFalse(unrelated.exists())
-        for directory in (parent, source, continuation, recent_source, recent, verifier):
-            self.assertTrue(directory.exists(), directory.name)
-
-    def test_history_rechecks_references_published_during_inventory(self):
-        import codex_runner
-
-        home = Path(self.env["CODEX_RUNNER_HOME"])
-        source = self.stored_job("verification-source", {"status": "completed"})
-        unrelated = self.stored_job("unrelated", {"status": "completed"})
-        old = time.time() - 300
-        for directory in (source, unrelated):
-            os.utime(directory / "result.json", (old, old))
-        inventory_started, release_inventory = Event(), Event()
-        actual_size = codex_runner.storage_size
-
-        def measure(directory):
-            if directory == source.parent:
-                inventory_started.set()
-                self.assertTrue(release_inventory.wait(10))
-            return actual_size(directory)
-
-        with mock.patch.object(codex_runner, "HOME", home), \
-                mock.patch.object(codex_runner, "storage_size", side_effect=measure), \
-                ThreadPoolExecutor(max_workers=1) as pool:
-            cleanup = pool.submit(codex_runner.prune_history, 0.000001)
-            try:
-                self.assertTrue(inventory_started.wait(10))
-                with codex_runner.history_registration(publishing=True):
-                    self.stored_job("verifier", None, context={**self.sample_context(), "verification_of": source.name})
-            finally:
-                release_inventory.set()
-            cleanup.result(timeout=10)
-        self.assertTrue(source.exists())
-        self.assertFalse(unrelated.exists())
-
     def test_status_and_list_report_a_repaired_final_message(self):
         self.stored_job("repaired", {"status": "completed", "structured": self.sample_report(),
                                      "final_message_repaired": ["invalid_escape"]})
@@ -7958,6 +7855,140 @@ class RunnerTests(unittest.TestCase):
         jobs = {j["job_id"]: j for j in self.control("list")["jobs"]}
         self.assertEqual(jobs["repaired"]["final_message_repaired"], ["invalid_escape"])
         self.assertNotIn("final_message_repaired", jobs["plain"])
+
+    def test_previous_dispatch_cannot_prune_a_source_after_the_next_dispatch_reads_it(self):
+        for kind in ("verification", "continuation"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=self.tmp.name) as scratch, \
+                    mock.patch.object(self.tmp, "name", scratch):
+                self.check_previous_dispatch_keeps_source(kind)
+
+    def check_previous_dispatch_keeps_source(self, kind):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        target = self.stored_job("verification-source", {"status": "completed"})
+        old = time.time() - 600
+        os.utime(target / "result.json", (old, old))
+        argv = [str(RUNNER), "start", "--cwd", str(self.cwd), "--max-storage-mb", "0.03"]
+        ready, resume = Event(), Event()
+        storage_size = codex_runner.storage_size
+
+        def pause_inventory(directory):
+            if current_thread() is not dispatch_thread and directory == target.parent:
+                ready.set()
+                self.assertTrue(resume.wait(10), "previous worker's inventory was never released")
+            return storage_size(directory)
+
+        def run_worker():
+            try:
+                codex_runner.main()
+            finally:
+                ready.set()  # Synchronous pruning leaves no worker inventory to pause.
+
+        def read_source_then_release(*, strict):
+            self.assertEqual(json.loads((target / "result.json").read_text("utf-8"))["status"], "completed")
+            resume.set()
+            worker.result(timeout=10)
+            relation = {"verification_of": target.name} if kind == "verification" else {
+                "continuation": {"parent_job_id": target.name, "answers": [], "resolution": "continue"},
+            }
+            return json.dumps({"prompt": kind, "context": {**self.sample_context(), "write": False, **relation}})
+
+        dispatch_thread = current_thread()
+        with mock.patch.object(codex_runner, "HOME", target.parent.parent), \
+                mock.patch.object(codex_runner, "execute", return_value={"status": "completed"}), \
+                mock.patch.object(codex_runner.subprocess, "Popen", return_value=SimpleNamespace(pid=os.getpid())), \
+                mock.patch.object(codex_runner, "emit") as emit:
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(codex_runner, "read_prompt", return_value="first"):
+                codex_runner.main()
+            previous = emit.call_args.args[0]
+            self.assertEqual(previous["status"], "running")
+            emit.reset_mock()
+            unrelated = self.stored_job("unrelated", {"status": "completed"})
+            newer = old + 300
+            os.utime(unrelated / "result.json", (newer, newer))
+            (unrelated / "events.jsonl").write_bytes(b"x" * 65536)
+
+            with mock.patch.object(codex_runner, "storage_size", side_effect=pause_inventory), \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    with mock.patch.object(sys, "argv", [str(RUNNER), "_worker", previous["job_id"]]):
+                        worker = pool.submit(run_worker)
+                        self.assertTrue(ready.wait(10), "previous worker did not reach inventory or finish")
+                    with mock.patch.object(sys, "argv", [*argv, "--context-json"]), \
+                            mock.patch.object(codex_runner, "read_prompt", side_effect=read_source_then_release):
+                        codex_runner.main()
+                finally:
+                    resume.set()
+
+        emit.assert_called_once()
+        self.assertEqual(emit.call_args.args[0]["status"], "running")
+        self.assertFalse(unrelated.exists(), "the capacity sweep should reclaim unrelated history")
+        self.assertTrue((target / "result.json").is_file(), "the previous dispatch deleted the next task's source")
+
+    def test_unrelated_verification_and_continuation_start_during_cleanup_lock_timeout(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        source = self.stored_job("unrelated-source", {"status": "completed"})
+        argv = [str(RUNNER), "start", "--cwd", str(self.cwd), "--context-json"]
+        acquire_file_lock = codex_runner.acquire_file_lock
+        busy = OSError(errno.EACCES, "OS timed out waiting for cleanup's history-registration lock")
+
+        def lock_during_cleanup(path, blocking=False):
+            if path.name == "history-registration.lock":
+                raise busy
+            return acquire_file_lock(path, blocking=blocking)
+
+        for relation in (
+            {"verification_of": source.name},
+            {"continuation": {"parent_job_id": source.name, "answers": [], "resolution": "continue"}},
+        ):
+            context = {**self.sample_context(), "write": False, **relation}
+            envelope = json.dumps({"prompt": "start independently", "context": context})
+            with self.subTest(relation=relation), \
+                    mock.patch.object(codex_runner, "HOME", source.parent.parent), \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(codex_runner, "read_prompt", return_value=envelope), \
+                    mock.patch.object(codex_runner, "acquire_file_lock", side_effect=lock_during_cleanup), \
+                    mock.patch.object(codex_runner.subprocess, "Popen", return_value=SimpleNamespace(pid=os.getpid())), \
+                    mock.patch.object(codex_runner, "emit") as emit:
+                try:
+                    codex_runner.main()
+                except OSError as error:
+                    if error is not busy:
+                        raise
+                receipt = emit.call_args.args[0] if emit.called else {}
+                self.assertEqual(receipt.get("status"), "running", f"no start receipt while cleanup was busy: {receipt}")
+                self.assertTrue((source.parent / receipt["job_id"] / "args.json").is_file())
+
+    def test_last_dispatch_reclaims_history_that_grew_after_the_previous_dispatch(self):
+        import codex_runner
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        argv = [str(RUNNER), "start", "--cwd", str(self.cwd), "--max-storage-mb", "0.03"]
+
+        def dispatch_and_finish():
+            with mock.patch.object(sys, "argv", argv):
+                codex_runner.main()
+            receipt = emit.call_args.args[0]
+            self.assertEqual(receipt["status"], "running")
+            with mock.patch.object(sys, "argv", [str(RUNNER), "_worker", receipt["job_id"]]):
+                codex_runner.main()
+
+        with mock.patch.object(codex_runner, "HOME", home), \
+                mock.patch.object(codex_runner, "read_prompt", return_value="dispatch"), \
+                mock.patch.object(codex_runner, "execute", return_value={"status": "completed"}), \
+                mock.patch.object(codex_runner.subprocess, "Popen", return_value=SimpleNamespace(pid=os.getpid())), \
+                mock.patch.object(codex_runner, "emit") as emit:
+            dispatch_and_finish()
+            old = self.stored_job("old", {"status": "completed"})
+            saved = time.time() - 300
+            os.utime(old / "result.json", (saved, saved))
+            (old / "events.jsonl").write_bytes(b"x" * 65536)
+            dispatch_and_finish()
+
+        self.assertFalse(old.exists(), "the last dispatch left eligible history over the cap")
 
     @unittest.skipUnless(os.name == "nt" or sys.platform.startswith("linux"), "needs a Windows Job or Linux /proc")
     def test_timeout_kills_descendants_that_left_the_process_group(self):

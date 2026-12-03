@@ -2,7 +2,7 @@
 
 [English](#english)
 
-`0.9.240` 将 runner 历史容量盘点移到后台 worker 并合并并发盘点，保留 2 GiB 容量检查、按最旧终态回收以及对活跃任务、近期结果和在用关联任务的保护。手动核验复用同一份历史列表判断复用与次数上限，自动核验复用本次终态状态查询。核验完成回执先给出原单的验收入口和待处理证据，精简状态等待、分页补读和续接回执。
+`0.9.240` 容量回收保护结果发布后 60 秒内的任务目录，以及本次派单所引用任务的续接祖先。手动核验复用同一份历史列表判断复用与次数上限，自动核验复用本次终态状态查询。核验完成回执先给出原单的验收入口和待处理证据，精简状态等待、分页补读和续接回执。
 
 `0.9.239` 修复后继已归档时原会话仍被交接锁挡住的问题（PR #172）。只有整条后继链都在本宿主归档列表内，且已加载后继没有运行中或未知状态，才通过现有撤回路径解除原会话到直接后继的链接，恢复任务归属与通知路由，并记录撤回原因。撤回前再次确认条件；不加载冷会话，不以 `session/not-found` 为放行依据。条件不满足时提示后继会话和手动撤回入口；后继不受前任活动状态影响。
 
@@ -374,7 +374,7 @@
 
 ## English
 
-`0.9.240` Moves runner history accounting off the dispatch path and coalesces background sweeps. The 2 GiB check still reclaims the oldest eligible terminal records and protects active jobs, recent results, and in-use related jobs. Manual verification uses one history lookup for reuse and attempt limits. Automatic verification reuses the terminal status fetched for the current receipt. Verification completion leads with the original job's review action and evidence still needed, with shorter status, pagination, and continuation receipts.
+`0.9.240` Capacity reclamation protects job directories for 60 seconds after result publication and keeps the continuation ancestry referenced by the current dispatch. Manual verification uses one history lookup for reuse and attempt limits. Automatic verification reuses the terminal status fetched for the current receipt. Verification completion leads with the original job's review action and evidence still needed, with shorter status, pagination, and continuation receipts.
 
 `0.9.239` Fixes predecessors remaining locked after their successors are archived (PR #172). Recovery uses the existing reversion path to remove the predecessor's direct link, restore task ownership and notice routing, and record the reason, only when the entire successor chain is archived in this host and no loaded successor is running or has an unknown status. Conditions are rechecked immediately before reversion. Cold sessions are not loaded, and `session/not-found` is not evidence for recovery. Refusals identify the successor and the manual reversion entry point; predecessor activity never blocks successors.
 
