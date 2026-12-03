@@ -3917,6 +3917,9 @@ test('built-in web_fetch to walled sites is refused in the middleware in both pl
   const success = { isError: false, value: {}, content: [{ type: 'text', text: 'page' }] };
   // Trocador 会话第 47 轮 seq 3709 原样参数。
   const reddit = '{"url":"https://www.reddit.com/r/Monero/comments/yja2t5/"}';
+  const x = await hostExecute(h, as('S1', { url: 'https://x.com/i/status/1' }), async () => assert.fail('X fetch dispatched'));
+  assert.equal(x.isError, true);
+  assert.match(x.error.message, /只停止 bird 检索，X 覆盖记为 partial/);
   const planning = await hostExecute(h, as('S1', reddit), async () => assert.fail('walled fetch dispatched'));
   assert.equal(planning.isError, true);
   assert.deepEqual(planning.content, [{ type: 'text', text: `Error: ${planning.error.message}` }]);
@@ -10320,18 +10323,21 @@ test('codex_run refuses a social follow-up in the same step as the engine job, i
   assert.ok(h.calls.some(argv => argv[0] === 'start'));
 });
 
-test('codex_run refuses a last30days engine brief that unconditionally forbids the X cookie refresh or OpenCLI fallback', async () => {
-  const h = researchHarness();
-  const exec = { agent: agentAt('F:\\work\\项目') };
-  for (const ban of ['禁止改 .env，禁止运行 refresh-x-cookies.py。', 'bird 报 401 或 auth 错误、返回登录/验证页、rate-limited（含 429）时，整个 X 停止，不刷新 cookie、不换 OpenCLI、不重试。']) {
-    await assert.rejects(h.tools.codex_run.execute(researchRun(`${ENGINE_TASK}\n${ban}`), exec),
-      /先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败（或代理为 none）再用 OpenCLI twitter search。只有 403\/429 或 rate-limited/);
+test('codex_run dispatches last30days briefs with X recovery restrictions', async (t) => {
+  const briefs = [
+    ['no Cookie refresh', '禁止刷新 Cookie。'],
+    ['no OpenCLI search fallback', '不用 OpenCLI 搜索兜底。'],
+    // 1201505d 拒绝回执第 43、50 行对应任务书的精简复现，采集命令使用测试里的通用引擎单。
+    ['1201505d line 43', 'X 失败处理：bird 报 fetch failed 时先看 [run.ps1] proxy；若允许，只重跑 X 一次，不刷新 Cookie；bird 报 401 时走恢复流程。'],
+    ['1201505d line 50', 'proxy 为 env 或 wininet 时只重跑 X 一次，不刷新 Cookie；proxy 为 none 时不重跑 bird，直接进入第四步用 OpenCLI twitter search 兜底。'],
+  ];
+  for (const [label, restriction] of briefs) {
+    await t.test(label, async () => {
+      const h = researchHarness();
+      await h.tools.codex_run.execute(researchRun(`${ENGINE_TASK}\n${restriction}`), { agent: agentAt('F:\\work\\项目') });
+      assert.equal(h.calls.filter(argv => argv[0] === 'start').length, 1);
+    });
   }
-  assert.equal(h.calls.some(argv => argv[0] === 'start'), false);
-  await h.tools.codex_run.execute(researchRun(`${ENGINE_TASK}\n刷新后仍失败就不要再刷新 cookie，改用 OpenCLI。账号锁定时整个 X 停止。不要用 OpenCLI 发帖、点赞。`), exec);
-  // 修 run.ps1 的维护单不当作引擎单检查。
-  await h.tools.codex_run.execute(researchRun('修 collectors/last30days/run.ps1：给 Node 子进程设 HTTPS_PROXY。不要运行 refresh-x-cookies.py，只改脚本。'), exec);
-  assert.equal(h.calls.filter(argv => argv[0] === 'start').length, 2);
 });
 
 test('a session with a pending research report must end with the three headings and raw source states', async () => {
@@ -10394,7 +10400,8 @@ test('a session with a pending research report must end with the three headings 
     plain.log.push(answer('修好了'));
     plain.stop();
     const refused = await session([]);
-    await assert.rejects(refused.h.tools.codex_run.execute(researchRun(`${engine}\n禁止运行 refresh-x-cookies.py。`), { agent: agentAt('F:\\work\\项目') }));
+    await assert.rejects(refused.h.tools.codex_run.execute({ ...researchRun(engine), unexpected_param: true },
+      { agent: agentAt('F:\\work\\项目') }), /未知参数 unexpected_param/);
     refused.log.push(answer(e2e5));
     refused.stop();
     const stopped = await session([engine]);

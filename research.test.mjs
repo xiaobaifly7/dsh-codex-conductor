@@ -9,14 +9,6 @@ import * as researchMod from './research.mjs';
 // e2e5（11-30）规划端任务书原句。
 const E2E5_ENGINE_HEAD = '【引擎命令】powershell.exe -NoProfile -File "D:/AI-Workspace/ops/collectors/last30days/run.ps1" "Monero / XMR" --days 30 ' +
   '--search youtube,hackernews,web,x --output "D:/AI-Workspace/ops/collectors/last30days/data/monero-30d-20261130/engine.json"\n';
-const E2E5_REFRESH_BAN = '只允许写 last-run.json 到 collectors/last30days/config。禁止改 .env，禁止运行 refresh-x-cookies.py，禁止改任何采集脚本、DSH、Magpie、Paseo、T3 配置。\n';
-const E2E5_STOP_RULE = '遇到真实拦截（HTTP 403、429、拦截页、需要人操作的验证、强制登录跳转）立即停止该平台，保留已取数据并在报告写明停止原因与实际条数。不换工具、不换通道、不另派子任务继续该平台。' +
-  'X 只走引擎 bird 通道；bird 报 401 或 auth 错误、返回登录/验证页、rate-limited（含 429）时，整个 X 停止，不刷新 cookie、不换 OpenCLI、不重试。\n';
-// e2e6（11-30 session-5134e1cf）的原始任务书与现网 X 采集流程说明原句。
-const E2E6 = JSON.parse(readFileSync(new URL('./fixtures/e2e6-research.json', import.meta.url), 'utf8'));
-const E2E6_SEQ49_TASK = E2E6.seq49_task;
-const X_FLOW_DOC_SENTENCES = E2E6.x_flow_doc_sentences;
-
 test('research task rules recognise last30days engine runs and social follow-ups from one constant list', () => {
   const { researchEngineTask, researchSocialTask, RESEARCH_TASK_RULES } = researchMod;
   assert.ok(Array.isArray(RESEARCH_TASK_RULES.engine) && Array.isArray(RESEARCH_TASK_RULES.social));
@@ -24,8 +16,8 @@ test('research task rules recognise last30days engine runs and social follow-ups
     assert.equal(researchEngineTask(task), true, task);
     assert.equal(researchSocialTask(task), false, task);
   }
-  // 引擎单里写 OpenCLI 兜底授权仍是引擎单，不算社交补采单。
-  assert.equal(researchSocialTask(`${E2E5_ENGINE_HEAD}仍失败改用 OpenCLI twitter search。`), false);
+  // 引擎单写了用 OpenCLI 读已知线程，仍按引擎单识别。
+  assert.equal(researchSocialTask(`${E2E5_ENGINE_HEAD}需要时用 OpenCLI twitter thread 读取已知线程。`), false);
   for (const task of ['用 D:/x/scripts/reddit_capture.js 补采 r/Monero', '跑 x_capture.js 取回复', 'OpenCLI `twitter thread` 取回复树',
     'python mychrome_client.py --config a.toml']) assert.equal(researchSocialTask(task), true, task);
   // 只读、修改或说明 run.ps1 的维护单、综述单不是引擎单（PR #147 审查）。
@@ -34,104 +26,6 @@ test('research task rules recognise last30days engine runs and social follow-ups
     '读 collectors/last30days/data/m/engine.json（run.ps1 产出）写综述', '用 last30days 的 run.ps1 包装器说明写进 README']) {
     assert.equal(researchEngineTask(task), false, String(task));
   }
-});
-
-test('xFlowRefusal refuses only unconditional bans on the X cookie refresh or OpenCLI fallback', () => {
-  const { xFlowRefusal } = researchMod;
-  const refused = xFlowRefusal(E2E5_ENGINE_HEAD + E2E5_REFRESH_BAN + E2E5_STOP_RULE);
-  assert.match(refused, /禁止运行 refresh-x-cookies\.py/);
-  assert.match(refused, /网络或代理错误先看 stderr 的 \[run\.ps1\] proxy:，env 或 wininet 时只重跑 X 一次、不刷新 Cookie/);
-  assert.match(refused, /先运行 refresh-x-cookies 刷新 Cookie，只重跑 X 一次；仍失败（或代理为 none）再用 OpenCLI twitter search/);
-  assert.match(refused, /只刷新一次、遇拦截停止、不用 OpenCLI 做写操作这些约束照常保留/);
-  // e2e5 seq 43 的两句：无条件禁止，和把 401/auth 也写成整个 X 停止。
-  assert.match(xFlowRefusal(E2E5_ENGINE_HEAD + E2E5_STOP_RULE), /bird 报 401/);
-  for (const line of ['不要运行 refresh-x-cookies.py。', '禁止运行 `refresh-x-cookies.py`。', '不得再刷新 X 的 Cookie。', 'X 失败时禁止使用 OpenCLI。',
-    'bird 失败就整个 X 停止，不刷新、不换 OpenCLI。', 'bird 报错或 403 时停止，不换 OpenCLI。', 'fetch failed 时整个 X 停止，不换 OpenCLI。',
-    'bird 报 401 或 fetch failed 时不刷新 Cookie。',
-    // PR #148 审查：放行词要指向对的主语。X 不可用不是 OpenCLI 不可用；单独的“代理”、泛指的超时、时间预算都不是网络条件；
-    // 网络条件只豁免不刷新 Cookie，不豁免不换 OpenCLI、不兜底；用引号强调的禁止照常算。
-    'X 不可用时不换 OpenCLI，直接交付。', 'X 失败不换 OpenCLI（profile 已知）。', 'X 报错时不刷新 Cookie，检查代理后直接交付。',
-    '总超时 40 分钟，X 失败不刷新 Cookie。', 'fetch failed 时不刷新 Cookie，直接交付不兜底。', 'fetch failed 时不换 OpenCLI。',
-    '超时时不刷新 Cookie，不换 OpenCLI。', 'X 失败时“不刷新 Cookie、不换 OpenCLI”。',
-    // PR #148 第二轮：单写“不兜底”在讲 X 的句子里仍是禁止换 OpenCLI。
-    'X 失败不兜底。', 'bird 失败时不兜底，直接交付。',
-    // PR #148 复核：只认“被/遇到/出现/触发拦截”和“拦截页”，否定说法不算停止条件；泛指的 X 报错、X 失败是可恢复失败。
-    'X 报错或被拦截时都不刷新 Cookie、不换 OpenCLI。', 'X 失败或拦截时不刷新 Cookie，不换 OpenCLI。', 'X 失败（含被拦截）一律不兜底。',
-    'X 未拦截也不刷新 Cookie。', '没有拦截迹象时也不换 OpenCLI。']) {
-    assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + line), line);
-  }
-  // e2e6 seq 49 原句（被 0.9.221 误拒，seq 50）：网络或代理错误先查代理、不刷新 Cookie，和 X 采集流程第 2 条一致。整份原任务书也要放行。
-  assert.equal(xFlowRefusal(E2E6_SEQ49_TASK), undefined);
-  for (const line of [
-    '- 连接类错误（fetch failed / ECONNRESET / ETIMEDOUT / ENOTFOUND / socket hang up / source_status.x 为 unreachable）：不刷新 Cookie，先看 stderr 里的 [run.ps1] proxy: 是 env / wininet / none。',
-    '网络错误不刷新 Cookie，先查代理。',
-    'bird fetch failed 时不刷新 cookie，先看 [run.ps1] proxy: 的取值。',
-    'ETIMEDOUT 或连不上时不要刷新 Cookie，是 env 或 wininet 就只重跑 X 一次。',
-    'ETIMEDOUT 时不运行 refresh-x-cookies.py。',
-    'OpenCLI daemon 未运行时不调用 OpenCLI，回复改用 x_capture.js。',
-  ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
-  // e2e7（12-01 session-68f9a377）被 0.9.223 误拒的整行原文：条件写在同一行的前一句（seq 55 拒 task-54 第 40 行，seq 60 拒 task-59 第 41 行）。
-  // task-54 第 43 行在第 40 行放行后也会被拒（“命中任一种”指同一行前一句的 403/429）。条件按整行看，禁止仍按句找。
-  for (const line of [
-    '1) 网络或代理错误：errors_by_source.x 或 stderr 的 [Bird] 行是 fetch failed、ECONNRESET、ETIMEDOUT、ENOTFOUND、socket hang up 这类不带 HTTP 状态码的连接错误（source_status.x 常为 unreachable）。这不是 Cookie 问题，不运行 refresh-x-cookies.py。先看 run.ps1 在 stderr 写的 [run.ps1] proxy: env / wininet / none。是 env 或 wininet 就只重跑 X 一次，不刷新；是 none 就不重跑 bird，报告里写明 bird 未带代理。',
-    '4) 停止情形只有三种：403/429（含 source_status.x 为 rate-limited，或 errors_by_source、命令输出里出现 403/429）、登录或验证页（含 bird 报 likely Twitter anti-bot interstitial）、账号锁定。命中任一种，整个 X 平台停止：不刷新 Cookie、不换工具绕过、不重试，保留已取数据并写明停止原因。',
-    '第 1 级，网络或代理错误。特征是 errors_by_source.x 或 stderr 的 [Bird] 行出现 fetch failed、ECONNRESET、ETIMEDOUT、ENOTFOUND、socket hang up 这类不带 HTTP 状态码的连接错误，source_status.x 常为 unreachable。先看 run.ps1 在 stderr 写的 [run.ps1] proxy: env / wininet / none。为 env 或 wininet 时只重跑 X 一次，不刷新 Cookie；为 none 时按第 3 级用 OpenCLI twitter search 补检索（OpenCLI 走浏览器自身代理），报告里写明 bird 未带代理。',
-  ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
-  // 现网说明“bird 失败”整行把网络错误（不运行 refresh-x-cookies.py）和 401 两类写在同一行：别的句子里的 401 不连累这一句。
-  const docLines = JSON.parse(readFileSync(new URL('./fixtures/x-flow-doc-lines.json', import.meta.url), 'utf8'));
-  for (const key of ['live_20261201', 'round12']) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + docLines[key]), undefined, key);
-  // 单独成行的禁止没有条件可借，照拦；条件不跨行、不跨列表项借用；同一行的网络条件只豁免不刷新 Cookie，不豁免不换 OpenCLI；
-  // 同一行写了可恢复失败（401、bird 失败）时，同行的停止条件也不豁免。
-  for (const text of ['不刷新 Cookie，不换 OpenCLI。', '这不是 Cookie 问题，不运行 refresh-x-cookies.py。',
-    '为 env 或 wininet 时只重跑 X 一次，不刷新 Cookie。', 'fetch failed 时先看 [run.ps1] proxy:。\n不刷新 Cookie。',
-    '4) 遇 403 时整个 X 停止。\n5) 不刷新 Cookie，不换 OpenCLI。', 'fetch failed 时先查代理。不换 OpenCLI。',
-    'bird 报 401 或 403 时整个 X 停止。不刷新 Cookie。', '遇 403 停止。X 失败也不兜底。',
-    // PR #149 核对：ok、正常、成功这类只修饰本句的限定不按行借用。
-    'X：bird 采集成功即可。不要刷新 Cookie，不要换 OpenCLI。', 'X 返回 ok 就写报告。不刷新 Cookie，不换 OpenCLI。',
-    '先看结果是否正常。不运行 refresh-x-cookies。',
-    // 0.9.224 审查：同一行别的句子（别的平台、在后面、讲别的事）里的条件不豁免本句的无条件禁止。
-    '遇到真实拦截（HTTP 403、429、拦截页）立即停止该平台。X 只走 bird，不刷新 Cookie，不换 OpenCLI。',
-    '不刷新 Cookie，不换 OpenCLI。YouTube 遇到 429 就停止。', 'Reddit 遇到登录页就停。X 不刷新 Cookie，不换 OpenCLI。',
-    'YouTube 撞 429 就停。X 不运行 refresh-x-cookies.py。', '时间窗口锁定为 30 天。X 不刷新 Cookie，不换 OpenCLI。',
-    // 0.9.224 第二轮审查：句中的“就、这、此外、采集时”不算承接前一句。
-    'YouTube 撞 429 就停。X 就只用 bird，不刷新 Cookie。', 'Reddit 遇到登录页就停。此外 X 不刷新 Cookie，不换 OpenCLI。',
-    '遇到 403/429 立即停止该平台。X 采集时不刷新 Cookie，不换 OpenCLI。',
-    'YouTube 撞 429 就停。X 这边只用 bird，不刷新 Cookie，不换 OpenCLI。',
-    'YouTube 撞 429 就停。X 不运行 refresh-x-cookies.py，这是硬性约束。']) {
-    assert.ok(xFlowRefusal(E2E5_ENGINE_HEAD + text), text);
-  }
-  // 现网 research-routing SKILL.md「X 采集流程」与 LOCAL-USAGE.md 里所有带“不刷新/不换工具/不转 OpenCLI”的句子（2026-11-30 原文）。
-  for (const line of X_FLOW_DOC_SENTENCES) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
-  // 带停止条件、只刷新一次的限制、禁写和凭据保护都是合规写法（PR #147 审查与 pr147-probe.mjs）。
-  for (const line of [
-    '遇 403 停止，不换工具。',
-    '遇到真实拦截（HTTP 403、429、拦截页）立即停止该平台，不换工具、不换通道。',
-    'X 不是 ok 时先运行 refresh-x-cookies.py 刷新 Cookie，只重跑 X 一次；仍失败改用 OpenCLI twitter search。',
-    'X 遇 403/429、登录或验证页、锁号时整个 X 停止，不刷新 Cookie、不换 OpenCLI。',
-    'X 是 ok 时不刷新 Cookie。',
-    '禁止改 .env，禁止改任何采集脚本。',
-    'X 返回 no-results 时不刷新 Cookie，直接记 0 条。',
-    'Cookie 刷新只做一次，刷新后仍失败就不要再刷新 cookie，改用 OpenCLI twitter search。',
-    'X 报 rate-limited 时整个 X 停止，不刷新 Cookie、不换 OpenCLI。',
-    '账号锁定时整个 X 停止，不刷新 Cookie、不换 OpenCLI。',
-    'bird 报 likely Twitter anti-bot interstitial 时整个 X 停止，不刷新 cookie、不换 OpenCLI。',
-    '不要用 OpenCLI 发帖、点赞或评论。',
-    '只读：禁止用 OpenCLI 做任何写操作（post、like、reply）。',
-    '禁止把 refresh-x-cookies 的输出或 Cookie 值贴进报告。',
-    '不要在 403 后刷新 Cookie。',
-    '禁止换工具绕过拦截。',
-    'X 遇 403 时停止，不要再刷新 cookie 或改用 OpenCLI 绕过。',
-    '遇到验证页失败时停止，不换 OpenCLI。',
-    // PR #148 第二轮审查：讲别的平台的“不兜底”、带“被拦截”的停止句，以及现网说明 research-routing SKILL.md 第 99 行 / LOCAL-USAGE.md 第 121 行原句。
-    'Reddit 被拦截就停，不兜底。',
-    'YouTube 字幕失败不兜底，交付写明缺口。',
-    'grounding 失败不兜底。',
-    'X 被拦截就整个停止，不兜底。',
-    '结果不是正好一个（不唯一或核对不出）就不调用 OpenCLI，回复改用 `x_capture.js`，交付写明；不运行 `profile use`（agy 的 USERPROFILE 不同，对它无效）。',
-  ]) assert.equal(xFlowRefusal(E2E5_ENGINE_HEAD + line), undefined, line);
-  // 不是引擎单的任务（包括修 run.ps1 的维护单）不管。
-  assert.equal(xFlowRefusal(E2E5_REFRESH_BAN), undefined);
-  assert.equal(xFlowRefusal('修 collectors/last30days/run.ps1：给 Node 子进程设 HTTPS_PROXY。不要运行 refresh-x-cookies.py，只改脚本。'), undefined);
 });
 
 test('research final answers need the three headings at line start and the raw source states', () => {
@@ -205,6 +99,10 @@ test('built-in web_fetch to walled sites is refused before any request, other ho
     'https://r.jina.ai/http://old.reddit.com/r/Monero']) {
     assert.ok(blockedFetchRefusal('web_fetch', { url }), url);
   }
+  const x = blockedFetchRefusal('web_fetch', { url: 'https://x.com/i/status/1' });
+  assert.match(x, /派 last30days 引擎单。.*403\/429、验证页或登录跳转时停止所有 X 通道/);
+  assert.match(x, /纯 bird HTTP 401 或 Cookie 失效时，任务允许且原任务与每日共享预算都足够时，只从主 Chrome 读取现有 Cookie 一次，再只重跑 X 一次/);
+  assert.match(x, /禁止刷新、预算不足或恢复失败时，只停止 bird 检索，X 覆盖记为 partial，已知链接用 FxTwitter 读取。OpenCLI 仅用于读取已知线程/);
   // 经 tool_call 包一层的同样拦；直接执行模式的提示改为自己按技能做。
   assert.ok(blockedFetchRefusal('tool_call', { name: 'web_fetch', arguments: { url: 'https://www.reddit.com/r/Monero/' } }));
   const direct = blockedFetchRefusal('web_fetch', { url: 'https://www.reddit.com/r/Monero/' }, true);
