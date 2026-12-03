@@ -21,6 +21,7 @@ function repo(name) {
   writeFileSync(path.join(root, 'vm', 'disk.vhdx'), 'shared material\n');
   writeFileSync(path.join(root, 'src', 'blob.bin'), 'ignored file\n');
   git(root, 'init', '-q', '-b', 'main');
+  git(root, 'config', 'core.autocrlf', 'false');
   commitAll(root, 'base');
   return root;
 }
