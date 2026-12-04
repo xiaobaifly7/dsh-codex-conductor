@@ -9351,6 +9351,212 @@ class ProviderReworkTests(unittest.TestCase):
         self.assertEqual([call["home"] for call in calls], [None, "account-A", "account-A"])
 
 
+class RouterProbeReworkTests(unittest.TestCase):
+    def execute_codex(self, env, *, timeout=3600, retries=2, backoff=5, action=None, clock=None):
+        import codex_runner as runner
+        clock = clock if clock is not None else [1000.0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cwd = root / "work"
+            cwd.mkdir()
+            parser = runner.Parser()
+            runner.add_task_arguments(parser)
+            args = parser.parse_args(["--cwd", str(cwd), "--sandbox", "read-only",
+                                      "--timeout", str(timeout), "--retries", str(retries),
+                                      "--backoff", str(backoff)])
+            calls = []
+            def attempt(options, prompt, run_dir, thread_id, repeat_guard=None):
+                calls.append({"timeout": options.timeout, "thread": thread_id})
+                if action is None:
+                    return {**runner.attempt_state(thread_id), "completed": True, "last_text": "done"}
+                return action(options, runner.attempt_state(thread_id), calls, clock, run_dir)
+            run_dir = root / "job"
+            with mock.patch.dict(os.environ, {"CODEX_RUNNER_ROUTER_URL": "", "CODEX_RUNNER_ROUTE_URL": "", **env}), \
+                    mock.patch.object(runner, "HOME", root / "home"), \
+                    mock.patch.object(runner, "run_attempt", side_effect=attempt), \
+                    mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(runner.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+                result = runner.execute(args, "original task", run_dir)
+            events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text("utf-8").splitlines()]
+            return result, calls, events
+
+    def test_router_probe_timeout_and_failure_stage_diagnostics(self):
+        import codex_runner as runner
+        clock = [500.0]
+        with mock.patch.dict(os.environ, {
+                "CODEX_RUNNER_ROUTER_URL": "",
+                "CODEX_RUNNER_ROUTE_URL": "http://user:secret@127.0.0.1:3426/v1",
+        }), mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(runner.http.client, "HTTPConnection") as connect:
+            def slow_connect():
+                clock[0] += 5.0
+                raise TimeoutError("connect timed out")
+            connect.return_value.connect.side_effect = slow_connect
+            self.assertFalse(runner.router_reachable())
+            self.assertEqual(connect.call_args.kwargs.get("timeout"), 5.0)
+            probe = runner.probe_router()
+            self.assertFalse(probe["ok"])
+            self.assertEqual(probe["method"], "HTTP")
+            self.assertEqual(probe["target"], "http://127.0.0.1:3426/")
+            self.assertEqual(probe["stage"], "connect")
+            self.assertEqual(probe["failure"], "connect_timeout")
+            self.assertEqual(probe["elapsed_ms"], 5000.0)
+            self.assertNotIn("secret", json.dumps(probe))
+
+            connect.return_value.connect.side_effect = None
+            def slow_headers():
+                clock[0] += 5.0
+                raise TimeoutError("timed out")
+            connect.return_value.getresponse.side_effect = slow_headers
+            probe = runner.probe_router()
+            self.assertFalse(probe["ok"])
+            self.assertEqual(probe["method"], "HTTP")
+            self.assertEqual(probe["target"], "http://127.0.0.1:3426/")
+            self.assertEqual(probe["stage"], "response_headers")
+            self.assertEqual(probe["failure"], "response_header_timeout")
+            self.assertEqual(probe["elapsed_ms"], 5000.0)
+
+        with mock.patch.dict(os.environ, {
+                "CODEX_RUNNER_ROUTER_URL": "http://user:secret@127.0.0.1:3425",
+                "CODEX_RUNNER_ROUTE_URL": "",
+        }), mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(runner.socket, "create_connection") as tcp:
+            def slow_tcp(*args, **kwargs):
+                clock[0] += 5.0
+                raise TimeoutError("connect timed out")
+            tcp.side_effect = slow_tcp
+            probe = runner.probe_router()
+            self.assertEqual(tcp.call_args.kwargs.get("timeout"), 5.0)
+            self.assertFalse(probe["ok"])
+            self.assertEqual(probe["method"], "TCP")
+            self.assertEqual(probe["target"], "127.0.0.1:3425")
+            self.assertEqual(probe["stage"], "connect")
+            self.assertEqual(probe["failure"], "connect_timeout")
+            self.assertEqual(probe["elapsed_ms"], 5000.0)
+            self.assertNotIn("secret", json.dumps(probe))
+
+    def test_router_probe_real_socket_distinguishes_response_header_timeout(self):
+        import socket
+        import threading
+        import codex_runner as runner
+
+        accepted = Event()
+        release = Event()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+
+            def hold_open():
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                accepted.set()
+                try:
+                    release.wait(5)
+                finally:
+                    conn.close()
+
+            worker = threading.Thread(target=hold_open, daemon=True)
+            worker.start()
+            try:
+                with mock.patch.dict(os.environ, {
+                        "CODEX_RUNNER_ROUTER_URL": "",
+                        "CODEX_RUNNER_ROUTE_URL": f"http://127.0.0.1:{port}/v1",
+                }):
+                    probe = runner.probe_router(timeout=0.25)
+            finally:
+                release.set()
+                worker.join(timeout=2)
+        self.assertTrue(accepted.is_set())
+        self.assertFalse(probe["ok"])
+        self.assertEqual(probe["method"], "HTTP")
+        self.assertEqual(probe["target"], f"http://127.0.0.1:{port}/")
+        self.assertEqual(probe["stage"], "response_headers")
+        self.assertEqual(probe["failure"], "response_header_timeout")
+        self.assertGreaterEqual(probe["elapsed_ms"], 150.0)
+
+    def test_router_down_60s_probe_budget_diagnostics_and_retry_isolation(self):
+        import codex_runner as runner
+        route = {"CODEX_RUNNER_ROUTE_URL": "http://127.0.0.1:3426/v1"}
+
+        # 1) Sustained outage uses ~60s probe budget (~5s per probe + 5s interval -> 6 probes / 55s)
+        #    and records target, HTTP/TCP method, timeout stage, and per-probe elapsed_ms in result & events.
+        clock = [1000.0]
+        timeouts_seen = []
+        with mock.patch.object(runner.http.client, "HTTPConnection") as connect:
+            def make_conn(host, port, timeout=None):
+                timeouts_seen.append(timeout)
+                conn = mock.Mock()
+                def slow_headers():
+                    clock[0] += timeout
+                    raise TimeoutError("timed out")
+                conn.getresponse.side_effect = slow_headers
+                return conn
+            connect.side_effect = make_conn
+            result, calls, events = self.execute_codex(route, timeout=3600, retries=2, backoff=5, clock=clock)
+        self.assertEqual(result["error_kind"], "router_down")
+        self.assertEqual(calls, [])
+        self.assertEqual(len(timeouts_seen), 6)
+        self.assertTrue(all(t == 5.0 for t in timeouts_seen), timeouts_seen)
+        self.assertGreaterEqual(clock[0] - 1000.0, 50.0)
+        self.assertLessEqual(clock[0] - 1000.0, 60.0)
+        self.assertTrue(result.get("retry_budget_exhausted"))
+        self.assertEqual(result["router_probe"]["method"], "HTTP")
+        self.assertEqual(result["router_probe"]["target"], "http://127.0.0.1:3426/")
+        self.assertEqual(result["router_probe"]["failure"], "response_header_timeout")
+        self.assertEqual(len(result["router_probes"]), 6)
+        self.assertEqual([p["elapsed_ms"] for p in result["router_probes"]], [5000.0] * 6)
+        retry_events = [e for e in events if e.get("type") == "runner.phase" and e.get("phase") == "retry_wait"]
+        final_events = [e for e in events if e.get("type") == "runner.phase" and e.get("phase") == "finalizing"]
+        self.assertEqual(len(retry_events), 5)
+        self.assertEqual(retry_events[0]["router_probe"]["failure"], "response_header_timeout")
+        self.assertEqual(retry_events[0]["router_probe"]["target"], "http://127.0.0.1:3426/")
+        self.assertEqual(len(final_events[-1]["router_probes"]), 6)
+
+        # 2) Router recovers after 4 failed probes (~35s), then Codex still gets its full --retries 2 budget.
+        clock = [2000.0]
+        probe_count = [0]
+        def transient_twice(options, state, calls, clk, run_dir):
+            if len(calls) <= 2:
+                return {**state, "failed": True, "error": "temporary 503"}
+            return {**state, "completed": True, "last_text": "recovered"}
+        with mock.patch.object(runner.http.client, "HTTPConnection") as connect:
+            def recover_on_5(host, port, timeout=None):
+                probe_count[0] += 1
+                conn = mock.Mock()
+                if probe_count[0] <= 4:
+                    def slow_headers():
+                        clock[0] += timeout
+                        raise TimeoutError("timed out")
+                    conn.getresponse.side_effect = slow_headers
+                return conn
+            connect.side_effect = recover_on_5
+            result, calls, _ = self.execute_codex(route, timeout=3600, retries=2, backoff=5,
+                                                  action=transient_twice, clock=clock)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(len(calls), 3)
+
+        # 3) Remaining task budget (<60s) caps router probing cleanly.
+        clock = [3000.0]
+        with mock.patch.object(runner.http.client, "HTTPConnection") as connect:
+            def always_slow(host, port, timeout=None):
+                conn = mock.Mock()
+                def slow_headers():
+                    clock[0] += timeout
+                    raise TimeoutError("timed out")
+                conn.getresponse.side_effect = slow_headers
+                return conn
+            connect.side_effect = always_slow
+            result, calls, _ = self.execute_codex(route, timeout=15, retries=2, backoff=5, clock=clock)
+        self.assertEqual(result["error_kind"], "router_down")
+        self.assertEqual(calls, [])
+        self.assertLessEqual(clock[0] - 3000.0, 15.0)
+        self.assertEqual(len(result["router_probes"]), 2)
+        self.assertTrue(result.get("retry_budget_exhausted"))
+
+
 class TerminalFailureTests(unittest.TestCase):
     def run_events(self, notifications, engine="codex"):
         import agy_runner

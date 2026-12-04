@@ -616,24 +616,68 @@ def same_boot(job_dir):
     return not recorded.exists() or recorded.read_text().strip() == boot_id()
 
 
-def router_reachable():
+ROUTER_PROBE_TIMEOUT = 5
+ROUTER_PROBE_BUDGET = 60
+ROUTER_PROBE_INTERVAL = 5
+ROUTER_MAX_ZERO_DELAY_PROBES = 12
+
+
+def probe_router(timeout=ROUTER_PROBE_TIMEOUT):
     # Opt-in: set CODEX_RUNNER_ROUTER_URL when Codex talks to a local proxy, so a dead proxy fails fast.
     target = os.environ.get("CODEX_RUNNER_ROUTER_URL")
     route = os.environ.get("CODEX_RUNNER_ROUTE_URL")
     if not (target or route):
-        return True
-    url = urlparse(target or route)
+        return {"ok": True}
+    raw = target or route
+    method = "TCP" if target else "HTTP"
+    url = urlparse(raw)
+    started = time.monotonic()
+    stage = "connect"
+    try:
+        port = url.port or (80 if url.scheme == "http" else 443)
+        host = url.hostname or ""
+        hostport = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        probe_target = hostport if target else f"{url.scheme or 'http'}://{hostport}/"
+    except ValueError as error:
+        return {"ok": False, "target": "(invalid url)", "method": method, "stage": stage,
+                "failure": "connect_error", "elapsed_ms": round(max(0.0, time.monotonic() - started) * 1000, 1),
+                "error": f"{type(error).__name__}: {error}"[:200]}
+    probe_timeout = max(0.05, float(timeout))
     try:
         if target:
-            with socket.create_connection((url.hostname, url.port or (80 if url.scheme == "http" else 443)), timeout=2):
-                return True
+            with socket.create_connection((url.hostname, port), timeout=probe_timeout):
+                return {"ok": True, "target": probe_target, "method": method,
+                        "elapsed_ms": round(max(0.0, time.monotonic() - started) * 1000, 1)}
         connect = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-        with closing(connect(url.hostname, url.port, timeout=2)) as conn:
+        with closing(connect(url.hostname, port, timeout=probe_timeout)) as conn:
+            conn.connect()
+            stage = "response_headers"
+            if isinstance(getattr(conn, "sock", None), socket.socket):
+                remaining = probe_timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for response headers")
+                conn.sock.settimeout(remaining)
             conn.request("HEAD", "/")
             conn.getresponse()
-            return True
-    except (OSError, http.client.HTTPException):
-        return False
+            return {"ok": True, "target": probe_target, "method": method,
+                    "elapsed_ms": round(max(0.0, time.monotonic() - started) * 1000, 1)}
+    except (OSError, http.client.HTTPException) as error:
+        elapsed_ms = round(max(0.0, time.monotonic() - started) * 1000, 1)
+        is_timeout = isinstance(error, (TimeoutError, socket.timeout))
+        if stage == "connect":
+            failure = "connect_timeout" if is_timeout else "connect_error"
+        else:
+            failure = "response_header_timeout" if is_timeout else "response_error"
+        return {"ok": False, "target": probe_target, "method": method, "stage": stage,
+                "failure": failure, "elapsed_ms": elapsed_ms,
+                "error": f"{type(error).__name__}: {error}"[:200]}
+
+
+def router_reachable(timeout=ROUTER_PROBE_TIMEOUT):
+    return probe_router(timeout=timeout)["ok"]
+
+
+_DEFAULT_ROUTER_REACHABLE = router_reachable
 
 
 def acquire_file_lock(path, blocking=False):
@@ -3559,6 +3603,9 @@ def execute(args, prompt, run_dir):
         thread_id = args.resume
         attempt = 0
         switches = 0
+        router_retries = 0
+        router_budget_used = 0.0
+        router_probes = []
         last_error_kind = None
         report_only = False
         # Lock/slot queues are outside execution time; leases and retries are inside it.
@@ -3573,8 +3620,34 @@ def execute(args, prompt, run_dir):
             attempt += 1
             if not gemini:
                 runner_event(run_dir, attempt, "router_check", last_error_kind)
-            if not gemini and not router_reachable():
-                state = {"end_reason": "router_down", "error": "Local model router is not reachable", "thread_id": thread_id}
+                probe_started = time.monotonic()
+                if router_reachable is _DEFAULT_ROUTER_REACHABLE:
+                    probe_budget = min(ROUTER_PROBE_TIMEOUT, max(0.05, task_deadline - probe_started),
+                                       max(0.05, ROUTER_PROBE_BUDGET - router_budget_used))
+                    probe = probe_router(timeout=probe_budget)
+                else:
+                    probe = {"ok": bool(router_reachable()),
+                             "elapsed_ms": round(max(0.0, time.monotonic() - probe_started) * 1000, 1)}
+                probe_elapsed = max(0.0, time.monotonic() - probe_started)
+            else:
+                probe = {"ok": True}
+                probe_elapsed = 0.0
+            if not gemini and not probe["ok"]:
+                router_budget_used += probe_elapsed
+                probe_record = {"attempt": attempt, **{k: v for k, v in probe.items() if k != "ok"}}
+                router_probes.append(probe_record)
+                summary_parts = [p for p in (
+                    probe_record.get("method"),
+                    probe_record.get("target"),
+                    probe_record.get("failure"),
+                    f"{probe_record['elapsed_ms']}ms" if "elapsed_ms" in probe_record else None,
+                ) if p]
+                detail_msg = f" ({' '.join(summary_parts)}; probes={len(router_probes)})" if summary_parts else ""
+                state = {"end_reason": "router_down",
+                         "error": "Local model router is not reachable" + detail_msg,
+                         "thread_id": thread_id,
+                         "router_probe": probe_record,
+                         "router_probes": list(router_probes)}
                 kind, retryable = "router_down", True
                 if baseline is not None and tree_changed():
                     baseline = None
@@ -3641,7 +3714,7 @@ def execute(args, prompt, run_dir):
                     last_error_kind = kind
                     base["write_denied_followup"] = True
                     continue
-            if time.monotonic() >= task_deadline and kind != "timeout":
+            if time.monotonic() >= task_deadline and kind not in ("timeout", "router_down"):
                 kind, retryable = "timeout", False
                 state["error"] = "Task time budget exhausted"
             last_error_kind = kind
@@ -3659,17 +3732,29 @@ def execute(args, prompt, run_dir):
                 continue
             # A refused lease is safe to retry only when the provider provably never started; a read timeout
             # may leave an accepted request behind, even for read-only or resumed jobs.
-            can_retry = (not report_only and retryable and attempt - switches <= args.retries and
-                         ((state.get("provider_not_started") and not state.get("commands") and not state.get("tools_seen")
-                           and not state.get("file_changes")) or
-                          (not state.get("lease_error") and
-                           (args.sandbox == "read-only" or thread_id or kind == "router_down"))))
+            non_router_attempts = attempt - switches - router_retries
+            if kind == "router_down":
+                can_retry = not report_only and retryable and args.retries > 0
+            else:
+                can_retry = (not report_only and retryable and non_router_attempts <= args.retries and
+                             ((state.get("provider_not_started") and not state.get("commands") and not state.get("tools_seen")
+                               and not state.get("file_changes")) or
+                              (not state.get("lease_error") and
+                               (args.sandbox == "read-only" or thread_id))))
             details = provider_failure_fields(state)
-            delay = max(min(60, args.backoff * 3 ** (attempt - 1)) * random.uniform(0.8, 1.2),
-                        (details.get("retry_after_ms") or 0) / 1000)
-            if can_retry and delay >= task_deadline - time.monotonic():
-                can_retry = False
-                details["retry_budget_exhausted"] = True
+            if kind == "router_down":
+                delay = min(ROUTER_PROBE_INTERVAL, max(0.0, args.backoff))
+                remaining_budget = min(task_deadline - time.monotonic(), ROUTER_PROBE_BUDGET - router_budget_used)
+                if can_retry and (delay >= remaining_budget
+                                  or (delay == 0 and router_retries + 1 >= ROUTER_MAX_ZERO_DELAY_PROBES)):
+                    can_retry = False
+                    details["retry_budget_exhausted"] = True
+            else:
+                delay = max(min(60, args.backoff * 3 ** max(0, non_router_attempts - 1)) * random.uniform(0.8, 1.2),
+                            (details.get("retry_after_ms") or 0) / 1000)
+                if can_retry and delay >= task_deadline - time.monotonic():
+                    can_retry = False
+                    details["retry_budget_exhausted"] = True
             if not can_retry:
                 infra = infra_failure(kind, state)
                 if baseline is not None and infra:
@@ -3685,8 +3770,13 @@ def execute(args, prompt, run_dir):
                         # The plugin does not count such a round as rework nor ask for its verification.
                         **({"infra_failure": True} if infra and not commands_seen and not changed.get("files_changed_total") else {}),
                         **changed, **diff(), "repeat_guard": repeat_guard.summary()})
+            if kind == "router_down":
+                router_retries += 1
             runner_event(run_dir, attempt, "retry_wait", kind, time.time() + delay, **details)
+            sleep_started = time.monotonic()
             time.sleep(delay)
+            if kind == "router_down":
+                router_budget_used += max(delay, time.monotonic() - sleep_started)
             if thread_id and (gemini or args.sandbox != "read-only") and kind != "router_down" and state["prompt_delivered"]:
                 prompt = ("The previous attempt was interrupted. Inspect the current state of the workspace, "
                           "then finish the original task without repeating completed work.")
@@ -4342,7 +4432,7 @@ def review_job(args, review):
 
 
 PROVIDER_FAILURE_FIELDS = ("provider_not_started", "lease_code", "lease_reason", "retry_after_ms", "recovery_at",
-                           "retry_budget_exhausted")
+                           "retry_budget_exhausted", "router_probe", "router_probes")
 
 
 def provider_failure_fields(state):
