@@ -1131,7 +1131,7 @@ test('typed blockers drive questions, environment evidence and continuation with
   const ro = { status: 'completed', sandbox: 'read-only', report: rep(['A', 'blocked', '只读沙箱里不能写备份']) };
   for (const evidence of ['pwsh.exe 无法执行', 'WSL Interop 被挡住', 'Hyper-V cmdlet 不可用']) {
     const value = { ...ro, report: rep(['A', 'blocked', evidence]) };
-    assert.match(nextStep(value, ['A']), /先读完整报告和实际状态/);
+    assert.match(nextStep(value, ['A']), /按本回执的完整报告与实际产物逐条核对/);
     assert.doesNotMatch(nextStep(value, ['A']), /write=true|host_access=true|resume=/);
   }
   for (const kind of ['user_input', 'task_conflict', 'environment', 'implementation']) {
@@ -2075,7 +2075,8 @@ test('all continuation refusal receipts lead with the reason and keep the origin
     const text = h.tools.codex_continue.output.render({}, value)[0].text;
     assert.equal(text.split('\n')[0], `续接未启动：${value.next.split('\n')[0]} · continuation_ready=false`);
     assert.match(text.split('\n')[1], new RegExp(`^原任务状态：${value.status}`));
-    assert.ok(text.includes(value.next));
+    assert.equal(text.match(/continuation_ready=false/g)?.length, 1);
+    assert.ok(text.includes(`--- 下一步 ---\n${value.next}`));
     assert.equal(h.calls.filter(argv => argv[0] === 'start').length, 0);
   }
 });
@@ -2285,7 +2286,9 @@ test('codex_continue shares concurrent dispatch and reuses an existing child aft
   assert.equal(reused.reused_existing_child, true);
   assert.equal(reused.submitted, false);
   assert.equal(reused.job_id, 'CHILD');
-  assert.match(reused.next, /本次 answers\/resolution 未应用，继续使用 job CHILD；要补充新内容请对 CHILD 调 codex_continue/);
+  assert.match(reused.next, /复用续接 CHILD；本次 answers\/resolution 未应用/);
+  assert.match(reused.next, /codex_status\(\{"job_id":"CHILD","wait_seconds":3600\}\)/);
+  assert.match(reused.next, /等该单结束后，对 CHILD 调 codex_continue/);
   assert.ok(after.tools.codex_continue.output.render({}, reused)[0].text.includes(reused.next));
   assert.deepEqual(after.finals.CHILD, original);
   assert.equal(after.calls.filter((argv) => argv[0] === 'start').length, 0);
@@ -3119,7 +3122,9 @@ test('dispatch with a positive wait still returns a DSH background job without w
   const first = await tools.codex_run.execute({ ...RUN, wait_seconds: 600 }, exec);
   assert.equal(first.status, 'running');
   assert.equal(first.background_job_id, 'bg1');
-  assert.match(first.note, /先派齐本批获准的独立任务，再留在本轮等结果[\s\S]*codex_status\(\{"job_id":"J1","wait_seconds":3600\}\)[\s\S]*会话空闲[\s\S]*完成通知/);
+  assert.match(first.note, /会话空闲[\s\S]*完成通知/);
+  const rendered = tools.codex_run.output.render({}, first)[0].text;
+  assert.equal(rendered.match(/codex_status\(/g)?.length, 1, 'one executable wait instruction');
   assert.match(first.note, /job_output 的 job_id 用 background_job_id；codex_status、codex_output 用 runner job_id/);
   assert.match(first.next, /先派齐本批获准的独立任务，再留在本轮等结果[\s\S]*codex_status\(\{"job_id":"J1","wait_seconds":3600\}\)[\s\S]*先验收已收到的报告[\s\S]*只有摘要、缺内容或截断[\s\S]*job_output\(\{"job_id":"bg1"\}\)[\s\S]*codex_output/);
   assert.doesNotMatch(first.next, /等 DSH 的完成通知|结束本轮/);
@@ -3267,9 +3272,13 @@ test('without a jobs service, a failing start() or an agent, codex_run keeps pol
     const value = await tools.codex_run.execute({ ...RUN, wait_seconds: 5 }, { agent: agentAt('F:\\work\\项目') });
     assert.equal(value.status, 'running');
     assert.equal(value.background_job_id, undefined);
-    assert.match(value.note, /等了 5 秒[\s\S]*codex_status/);
+    assert.match(value.note, /等了 5 秒/);
+    const text = tools.codex_run.output.render({}, value)[0].text;
+    assert.equal(text.match(/codex_status\(/g)?.length, 1);
+    const queried = await tools.codex_status.execute({ job_id: 'J1', wait_seconds: 2 }, { agent: agentAt('F:\\work\\项目') });
+    assert.equal(tools.codex_status.output.render({}, queried)[0].text.match(/codex_status\(/g)?.length, 1);
     // 照旧直接等 runner wait_seconds 秒
-    assert.deepEqual(calls.filter(argv => argv[0] === 'status'), [['status', 'J1', '--wait', '5']]);
+    assert.deepEqual(calls.filter(argv => argv[0] === 'status'), [['status', 'J1', '--wait', '5'], ['status', 'J1', '--wait', '2']]);
     const before = nudges.length;
     const claim = [{ type: 'assistant/message', data: { turn: 4, message: { content: [{ type: 'text', text: 'Codex 正在做' }] } } }];
     handlers['agent/turn-stopping']({ agent: agentAt('F:\\work\\项目', claim), turn: 4 });
@@ -4147,12 +4156,32 @@ test('codex_run shows the acceptance text when Codex rewrites the labels, right 
   }
 });
 
+test('codex_status uses a complete legacy report and only asks to recover clipped evidence', async () => {
+  const h = harness({ get: false });
+  const tool = h.tools.codex_status;
+  const legacy = workflowSource('implementation');
+  delete legacy.structured.blockers;
+  for (const evidence of ['缺少构建结果', 'x'.repeat(801)]) {
+    legacy.structured.criteria[0].evidence = evidence;
+    h.finals.PARENT = legacy;
+    const args = { job_id: 'PARENT' };
+    const value = await tool.execute(args, {});
+    const text = tool.output.render(args, value)[0].text;
+    assert.match(text, /报告或任务状态仍需核对/);
+    if (evidence.length > 800) assert.match(text, /已截断[\s\S]*先读完整报告和实际状态/);
+    else {
+      assert.match(text, /按本回执的完整报告与实际产物逐条核对/);
+      assert.doesNotMatch(text, /先读完整报告和实际状态/);
+    }
+  }
+});
+
 test('host access settings do not turn unclassified blockers into permission escalation hints', async () => {
   const structured = { summary: 's', criteria: [{ criterion: 'Verify.ps1 输出 PASS', status: 'blocked', evidence: '/mnt/c/tools/pwsh.exe 没有任何输出' }],
     files_changed: [], deviations: [], unresolved: [] };
   const done = { job_id: 'J', status: 'completed', thread_id: 'T', sandbox: 'workspace-write', structured };
   for (const allowHostAccess of [true, false]) {
-    const expected = /报告或任务状态仍需核对[\s\S]*先读完整报告和实际状态/;
+    const expected = /报告或任务状态仍需核对/;
     const r = harness({ config: { allowHostAccess, startResult: done } });
     const run = await r.tools.codex_run.execute({ ...RUN, write: true }, { agent: agentAt('F:\\work\\项目') });
     assert.match(run.next, expected);
@@ -4898,8 +4927,7 @@ test('history filters preserve session links and output reads are bounded, repea
 });
 
 test('codex_output explains pending artifacts in execute and rendered output without changing runner fields', async () => {
-  const note = '任务还在运行，报告尚未生成；先派齐本批获准的独立任务，再留在本轮等结果，例如 codex_status({"job_id":"J","wait_seconds":3600})；' +
-    '本批还有别的单在跑时加上 job_ids 一起等，哪单先结束先返回。先验收已收到的报告，再等尚未完成的单，勿零等待轮询或重派。';
+  const note = '任务还在运行，这份内容尚未生成；需要等结果时用 codex_status({"job_id":"J","wait_seconds":3600})。';
   for (const status of [
     { status: 'pending', error_kind: 'artifact_pending', retryable: true },
     { status: 'pending' },
@@ -9174,6 +9202,7 @@ test('codex_verify stops after three completed verifications of the same job', a
   await assert.rejects(h.tools.codex_verify.execute({ job_id: source.job_id }, { agent: agentAt('/work') }),
     /已完成 3 次独立核验（CHECK-1、CHECK-2、CHECK-3），不再派第 4 次。按已有核验结论用 codex_review 记录/);
   assert.equal(h.calls.filter(([cmd]) => cmd === 'start').length, 0);
+  assert.equal(h.calls.filter(argv => argv[0] === 'list' && argv.includes('--verification-of')).length, 1);
   // 受阻的核验（环境原因等）不算进上限，环境恢复后还能再核验一次。
   checks[2].criteria_counts = { met: 0, not_met: 0, blocked: 1 };
   const h2 = make({ allowHostAccess: true, listResult: argv => ({ jobs: argv.includes('--verification-of') ? checks : [] }), startResult: { status: 'running', job_id: 'CHECK-4' } });
@@ -9363,6 +9392,23 @@ test('auto verification starts once from a stored rendered completion with one s
   assert.deepEqual(f.starts.map(c => c.verification_of), ['RENDERED']);
   assert.equal(f.stats().auto_verify_started, 1);
   assert.equal(f.stats().auto_verify_catchup, undefined);
+});
+
+test('terminal status starts and registers automatic verification with one source status read', async (t) => {
+  const f = autoVerifyFixture(t);
+  const start = Promise.withResolvers();
+  const h = f.load({}, undefined, start.promise);
+  await settleAutoVerify();
+  h.finals.ONCE = f.completed('ONCE');
+  let delivered = false;
+  const pending = queryStatus(h, 'ONCE').then(value => { delivered = true; return value; });
+  for (let n = 0; n < 10 && !f.starts.length; n++) await tick();
+  assert.deepEqual(f.starts.map(c => c.verification_of), ['ONCE']);
+  assert.equal(delivered, false);
+  start.resolve();
+  const value = await pending;
+  assert.deepEqual(value.auto_verify, { job_id: 'CHECK-1', status: 'completed' });
+  assert.equal(h.calls.filter(argv => argv[0] === 'status' && argv[1] === 'ONCE').length, 1);
 });
 
 test('auto verification skips a superseded normal completion with a reason', async (t) => {

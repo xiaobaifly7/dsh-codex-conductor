@@ -672,7 +672,7 @@ test('batch3 verification completion refreshes the original skeleton and current
   let h;
   let measured = 'blocked';
   let sampled = 'not_met';
-  h = harness({ source, verificationResult: { execution_status: 'completed', started_at: 21, finished_at: 23,
+  h = harness({ source, config: { plannerAnswers: true }, verificationResult: { execution_status: 'completed', started_at: 21, finished_at: 23,
     get structured() {
       const value = report(h.payload().context.acceptance);
       value.criteria[1].status = measured;
@@ -684,11 +684,13 @@ test('batch3 verification completion refreshes the original skeleton and current
   source.structured.deviations.push('新发现的报告偏差');
   source.structured.unresolved.push('等待处理的未决项');
   const value = await h.verify();
+  assert.match(value.next.split('\n')[0], /原任务 SOURCE-1 · 核验 VERIFY-1 · 当前可用 status：/);
   assert.ok(value.next.includes('codex_review {"job_id":"SOURCE-1"'), 'verification must deliver the latest original skeleton');
   const skeleton = JSON.parse(value.next.match(/codex_review (\{[^\n]+\})/)[1]);
   assert.deepEqual(skeleton.criteria, [1, 2].map(index => ({ index, status: '<待填>', evidence: '<待填>' })));
   assert.deepEqual(skeleton.accepted_deviations, [{ kind: 'reported', index: 1, evidence: '<待填>' }]);
   assert.equal(skeleton.notes, 'unresolved#1: <待填>');
+  assert.match(value.next, /在 notes 补「sample:VERIFY-1: <待填误判依据>」/);
   assert.ok(value.next.includes('当前可用 status：needs_changes、accepted_deviations'), 'blocked verified must not be advertised as available');
   assert.ok(value.next.includes('验收第 2 条（must_verify）缺少独立实测依据'), 'missing measured evidence must identify the original index');
   assert.ok(!value.next.includes('验收第 1 条（must_verify）缺少'), 'measured met must be recognized');
@@ -705,6 +707,38 @@ test('batch3 verification completion refreshes the original skeleton and current
   assert.ok(!h.calls.some(call => call.argv[0] === 'review'), 'completion must not record a verdict');
 });
 
+test('verification completion identifies deviation confirmation before offering closeout', async () => {
+  const source = sourceJob();
+  source.structured.deviations.push('变更了交付格式');
+  source.files_changed.push({ path: 'outside.txt', change: 'modified' });
+  const h = harness({ source, config: { plannerAnswers: false, ownerDecisions: 'owner' } });
+  const value = await h.verify();
+  assert.match(value.next.split('\n')[0], /原任务 SOURCE-1 · 核验 VERIFY-1 · 当前可用 status：needs_changes。/);
+  assert.match(value.next, /reported#1、scope#1.*用户确认/);
+  const skeleton = receiptSkeleton(value);
+  assert.equal(skeleton.status, '<待填>');
+  assert.ok(skeleton.criteria.every(item => item.status === '<待填>' && item.evidence === '<待填>'));
+  assert.deepEqual(skeleton.accepted_deviations, ['reported', 'scope'].map(kind => ({ kind, index: 1, evidence: '<待填>' })));
+  assert.ok(!h.calls.some(call => call.argv[0] === 'review'));
+});
+
+test('invalid or failed verification keeps diagnostic guidance without offering a review template', async () => {
+  for (const verificationResult of [
+    { status: 'completed', report_status: 'invalid', structured: undefined },
+    { status: 'completed', structured: undefined },
+    { status: 'failed', error_kind: 'verification_tree_changed' },
+  ]) {
+    const h = harness({ verificationResult });
+    const value = await h.verify();
+    assert.doesNotMatch(value.next, /当前可用 status|codex_review \{/);
+    assert.match(value.next, /核验失败|报告格式不合格|缺少任务完成报告/);
+    if (verificationResult.status === 'completed') {
+      assert.match(value.next, /对原任务 SOURCE-1 调用 codex_verify/);
+    }
+    assert.ok(!h.calls.some(call => call.argv[0] === 'review'));
+  }
+});
+
 test('batch3 background verification delivers the original skeleton as it exists at completion', async () => {
   const source = { ...sourceJob(), started_at: 10, finished_at: 20 };
   const jobs = backgroundJobs();
@@ -712,14 +746,15 @@ test('batch3 background verification delivers the original skeleton as it exists
     execution_status: 'completed', started_at: 21, finished_at: 23 } });
   await h.verify();
   source.structured.deviations.push('核验期间补充的偏差');
-  source.structured.blockers.push({ id: 'latest', kind: 'environment', message: '新增约束', question: '', resolution: '' });
+  source.structured.blockers.push({ id: 'latest', kind: 'user_input', message: '新增约束', question: '保留哪个格式？', resolution: '' });
   h.finishBackground();
   const done = await jobs.entries[0].done;
   const skeleton = receiptSkeleton({ rendered: done.result });
   assert.equal(skeleton.job_id, source.job_id);
   assert.deepEqual(skeleton.accepted_deviations, [{ kind: 'reported', index: 1, evidence: '<待填>' }]);
   assert.equal(skeleton.notes, 'blocker:latest: <待填>');
-  assert.ok(done.result.includes('当前可用 status：'));
+  assert.match(done.result, /--- 下一步 ---\n原任务 SOURCE-1 · 核验 VERIFY-1 · 当前可用 status：/);
+  assert.match(done.result, /待决定的阻塞：latest.*codex_continue.*不可逆数据变更.*留给所有者/);
   assert.ok(!h.calls.some(call => call.argv[0] === 'review'));
 });
 
@@ -2068,7 +2103,7 @@ test('parallel-nudge 1: codex_verify puts continue hint first without premature 
   assert.doesNotMatch(vSync.note ?? '', /codex_status\(/);
   assert.equal((vSync.next.match(/codex_status\(/g) ?? []).length, 1);
 
-  // 3. When another execution job is running in this session: hint is omitted and receipt stays unchanged.
+  // 3. When another execution job is running in this session: keep one standard wait action.
   const busyExec = { job_id: 'EXEC-OTHER', execution_status: 'running', status: 'running', cwd: '/work/other',
     sandbox: 'read-only', context: { owner: exec.agent.id, write: false } };
   const busyBg = harness({ running: true, jobs: makeBgJobs(),
@@ -2076,7 +2111,7 @@ test('parallel-nudge 1: codex_verify puts continue hint first without premature 
   const vBusy = await busyBg.verify({ wait_seconds: 0 });
   assert.equal(vBusy.status, 'running');
   assert.doesNotMatch(vBusy.next ?? '', /现在不要调 codex_status 干等/);
-  assert.match(vBusy.note ?? '', /codex_status\(\{"job_id":"VERIFY-1","wait_seconds":3600\}\)/);
+  assert.doesNotMatch(vBusy.note ?? '', /codex_status\(/);
   assert.match(vBusy.next.split('\n')[0], /codex_status\(\{"job_id":"VERIFY-1","wait_seconds":3600\}\)/);
 });
 

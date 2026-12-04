@@ -47,7 +47,8 @@ test('C2: completed verification returns the original review skeleton after fail
         job_id: 'SOURCE', status: '<待填>', criteria: [{ index: 1, status: '<待填>', evidence: '<待填>' }],
         ...(hasReport ? { accepted_deviations: [{ kind: 'reported', index: 1, evidence: '<待填>' }] } : {}),
       });
-      assert.match(value.next, /当前可用 status：verified、needs_changes、accepted_deviations/);
+      assert.match(value.next, hasReport ? /当前可用 status：needs_changes。[\s\S]*reported#1.*用户确认/
+        : /当前可用 status：verified、needs_changes、accepted_deviations/);
       assert.ok(!calls.some(argv => argv[0] === 'review'), 'returning a skeleton must not record a verdict');
     });
   }
