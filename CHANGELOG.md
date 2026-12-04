@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.242` 交付与交接可靠性（PR #173）：后继会话已归档时，任务结束通知改为持久暂存，不再投递；暂存通知按当前交接链重新路由，并按全局 ID 去重；后继查询前任任务时复用已有后台监视，不重复登记；`handover.json` 损坏时查询改用最后完好副本，写入仍拒绝；撤回保护计数无效时拒绝撤回（`force` 除外）；`send-request` 保留原有 `reason`，另加 `waiting: "user_question"`；`codex_review` 不再静默丢弃与条文不符的 `criterion`；变化重试运行中的拒绝计入收敛统计。runner 租约与重试（PR #174）：剩余时间不足时不发 `waitMs: 0` 请求；等锁和引擎槽位的时间不计入执行预算；换账号后会话与账号保持对应；重试安全判断只看本轮尝试；锁定 Gemini 时续接提示与 `prepareContinuation` 一致；`router_down` 单次探测 5 秒、总预算 60 秒，并记录探测阶段诊断。
+
 `0.9.241` 移除 `codex_run` 派发 `last30days` 调研单前的 `xFlowRefusal` 拒派门禁，允许任务书携带“禁止刷新 cookie”或“不用 OpenCLI 兜底”等合法约束正常派单（PR #177）；规划端直接抓取 X 仍保持拦截。Gemini 宿主执行单放行 11 个只读搜索和读页 MCP 工具（如 `mcp(exa/web_search_exa)`），核验单继续 deny `mcp(*)`。
 
 `0.9.240` 容量回收保护结果发布后 60 秒内的任务目录，以及本次派单所引用任务的续接祖先。手动核验复用同一份历史列表判断复用与次数上限，自动核验复用本次终态状态查询。核验完成回执先给出原单的验收入口和待处理证据，精简状态等待、分页补读和续接回执。
@@ -375,6 +377,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.242` Delivery and hand-over reliability (PR #173): notices for an archived successor are held durably instead of delivered; held notices are re-routed along the current hand-over chain and deduplicated by global ID; successor status queries reuse an existing background monitor; a corrupt `handover.json` falls back to the last good copy for queries while writes stay refused; reversion with invalid guard counts is refused unless `force` is set; `send-request` keeps its original `reason` and adds `waiting: "user_question"`; `codex_review` no longer silently drops a `criterion` that contradicts its index; refusals while a change retry runs count toward convergence statistics. Runner leases and retries (PR #174): no `waitMs: 0` request when too little time remains; lock and engine-slot waits are excluded from the execution budget; session and account stay paired after an account switch; retry safety looks only at the current attempt; locked-Gemini continuation hints match `prepareContinuation`; `router_down` probes use a 5-second timeout within a 60-second budget and record stage diagnostics.
 
 `0.9.241` Removes the `xFlowRefusal` pre-dispatch gate in `codex_run` so research briefs with no-refresh cookie or no-OpenCLI-fallback constraints dispatch normally while planner direct fetches to X stay blocked (PR #177). Gemini host execution jobs allowlist 11 read/search MCP tools (such as `mcp(exa/web_search_exa)`) while verification jobs continue to deny `mcp(*)`.
 
