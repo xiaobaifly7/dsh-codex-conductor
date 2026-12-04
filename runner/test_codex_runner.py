@@ -9351,7 +9351,7 @@ class ProviderRetryTests(unittest.TestCase):
             parser = runner.Parser()
             runner.add_task_arguments(parser)
             argv = ["--cwd", str(cwd), "--engine", "gemini", "--agy-command", "agy.exe",
-                    "--sandbox", sandbox, "--retries", str(retries), "--timeout", str(budget), "--backoff", "5"]
+                    "--sandbox", sandbox, "--no-diff", "--retries", str(retries), "--timeout", str(budget), "--backoff", "5"]
             if resume:
                 argv += ["--resume", resume]
             args = parser.parse_args(argv)
@@ -9372,9 +9372,10 @@ class ProviderRetryTests(unittest.TestCase):
             run_dir = root / "job"
             with mock.patch.object(runner, "HOME", root / "home"), \
                     mock.patch.object(runner, "run_attempt", side_effect=attempt), \
-                    mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
-                    mock.patch.object(runner.time, "sleep", side_effect=sleep), \
+                    mock.patch.object(runner, "time", wraps=time) as runner_clock, \
                     mock.patch.object(runner.random, "uniform", return_value=1):
+                runner_clock.monotonic.side_effect = lambda: clock[0]
+                runner_clock.sleep.side_effect = sleep
                 result = runner.execute(args, "original task", run_dir)
             events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text("utf-8").splitlines()]
             activity = runner.runner_activity(run_dir / "events.jsonl")
@@ -9434,7 +9435,7 @@ class ProviderReworkTests(unittest.TestCase):
             runner.add_task_arguments(parser)
             args = parser.parse_args(["--cwd", str(cwd), "--engine", "gemini", "--agy-command", "agy.exe",
                                       "--agy-pool", str(root / "pool.json"), "--sandbox", "workspace-write",
-                                      "--timeout", "60", "--retries", "2", "--backoff", "0"])
+                                      "--no-diff", "--timeout", "60", "--retries", "2", "--backoff", "0"])
             if queue == "slot":
                 args.max_engine_running = 1
             calls, clock = [], [1000.0]
@@ -9457,8 +9458,9 @@ class ProviderReworkTests(unittest.TestCase):
                     mock.patch.object(runner, "acquire_write_lock", side_effect=lock), \
                     mock.patch.object(runner, "wait_for_engine_slot", side_effect=slot), \
                     mock.patch.object(runner, "run_attempt", side_effect=attempt), \
-                    mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
-                    mock.patch.object(runner.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+                    mock.patch.object(runner, "time", wraps=time) as runner_clock:
+                runner_clock.monotonic.side_effect = lambda: clock[0]
+                runner_clock.sleep.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
                 result = runner.execute(args, "original task", run_dir)
             return result, calls
 
@@ -9577,8 +9579,9 @@ class RouterProbeReworkTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CODEX_RUNNER_ROUTER_URL": "", "CODEX_RUNNER_ROUTE_URL": "", **env}), \
                     mock.patch.object(runner, "HOME", root / "home"), \
                     mock.patch.object(runner, "run_attempt", side_effect=attempt), \
-                    mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
-                    mock.patch.object(runner.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+                    mock.patch.object(runner, "time", wraps=time) as runner_clock:
+                runner_clock.monotonic.side_effect = lambda: clock[0]
+                runner_clock.sleep.side_effect = lambda s: clock.__setitem__(0, clock[0] + s)
                 result = runner.execute(args, "original task", run_dir)
             events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text("utf-8").splitlines()]
             return result, calls, events
