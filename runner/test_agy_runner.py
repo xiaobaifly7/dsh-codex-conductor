@@ -580,8 +580,8 @@ class AdapterTests(unittest.TestCase):
             "mcp(firecrawl/firecrawl_map)",
         ]
         with tempfile.TemporaryDirectory() as run_dir:
-            def built(**overrides):
-                command, _ = agy_runner.build_command(args(run_dir, **overrides), run_dir, None)
+            def built(cwd=run_dir, conversation_id=None, **overrides):
+                command, _ = agy_runner.build_command(args(cwd, **overrides), run_dir, conversation_id)
                 return json.loads(command[command.index("--settings") + 1])["permissions"]
 
             exec_perms = built(sandbox="danger-full-access")
@@ -590,14 +590,30 @@ class AdapterTests(unittest.TestCase):
             self.assertNotIn("mcp(*)", exec_perms["allow"])
             self.assertFalse(any("*" in rule for rule in mcp_rules))
 
-            for readonly_args in (
-                {"sandbox": "danger-full-access", "context": {"write": False}},
-                {"sandbox": "danger-full-access", "context": {"write": False}, "agy_home": r"D:\pool\acc 1"},
-                {"sandbox": "read-only"},
-            ):
-                verify_perms = built(**readonly_args)
-                self.assertIn("mcp(*)", verify_perms["deny"])
-                self.assertFalse(any(rule.startswith("mcp(") for rule in verify_perms["allow"]))
+            readonly_cases = [
+                ("host_readonly_no_home", run_dir, None, {"sandbox": "danger-full-access", "context": {"write": False}}),
+                ("host_readonly_posix_home", run_dir, None,
+                 {"sandbox": "danger-full-access", "context": {"write": False}, "agy_home": run_dir}),
+                ("host_readonly_windows_home", r"D:\local project", None,
+                 {"agy_command": r"C:\tools\agy.exe", "sandbox": "danger-full-access",
+                  "context": {"write": False}, "agy_home": r"D:\pool\acc 1"}),
+                ("sandbox_readonly", run_dir, None, {"sandbox": "read-only"}),
+                ("host_readonly_continuation", run_dir, "conv-1",
+                 {"sandbox": "danger-full-access", "context": {"write": False}, "agy_home": run_dir}),
+                ("windows_readonly_continuation", r"D:\local project", "conv-1",
+                 {"agy_command": r"C:\tools\agy.exe", "sandbox": "danger-full-access",
+                  "context": {"write": False}, "agy_home": r"D:\pool\acc 1"}),
+            ]
+            for label, cwd, conversation_id, readonly_args in readonly_cases:
+                with self.subTest(case=label):
+                    verify_perms = built(cwd=cwd, conversation_id=conversation_id, **readonly_args)
+                    self.assertIn("mcp(*)", verify_perms["deny"])
+                    self.assertFalse(any(rule.startswith("mcp(") for rule in verify_perms["allow"]))
+                    if label in ("host_readonly_windows_home", "windows_readonly_continuation"):
+                        self.assertIn("write_file(D:/pool/acc 1/.gemini/antigravity-cli)", verify_perms["allow"])
+                    elif label in ("host_readonly_posix_home", "host_readonly_continuation") and os.name != "nt":
+                        self.assertIn(f"write_file({os.path.realpath(run_dir)}/.gemini/antigravity-cli)",
+                                      verify_perms["allow"])
 
     def test_host_read_only_jobs_may_write_only_into_agys_own_data_directory(self):
         with tempfile.TemporaryDirectory() as run_dir:
