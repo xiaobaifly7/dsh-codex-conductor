@@ -616,24 +616,68 @@ def same_boot(job_dir):
     return not recorded.exists() or recorded.read_text().strip() == boot_id()
 
 
-def router_reachable():
+ROUTER_PROBE_TIMEOUT = 5
+ROUTER_PROBE_BUDGET = 60
+ROUTER_PROBE_INTERVAL = 5
+ROUTER_MAX_ZERO_DELAY_PROBES = 12
+
+
+def probe_router(timeout=ROUTER_PROBE_TIMEOUT):
     # Opt-in: set CODEX_RUNNER_ROUTER_URL when Codex talks to a local proxy, so a dead proxy fails fast.
     target = os.environ.get("CODEX_RUNNER_ROUTER_URL")
     route = os.environ.get("CODEX_RUNNER_ROUTE_URL")
     if not (target or route):
-        return True
-    url = urlparse(target or route)
+        return {"ok": True}
+    raw = target or route
+    method = "TCP" if target else "HTTP"
+    url = urlparse(raw)
+    started = time.monotonic()
+    stage = "connect"
+    try:
+        port = url.port or (80 if url.scheme == "http" else 443)
+        host = url.hostname or ""
+        hostport = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        probe_target = hostport if target else f"{url.scheme or 'http'}://{hostport}/"
+    except ValueError as error:
+        return {"ok": False, "target": "(invalid url)", "method": method, "stage": stage,
+                "failure": "connect_error", "elapsed_ms": round(max(0.0, time.monotonic() - started) * 1000, 1),
+                "error": f"{type(error).__name__}: {error}"[:200]}
+    probe_timeout = max(0.05, float(timeout))
     try:
         if target:
-            with socket.create_connection((url.hostname, url.port or (80 if url.scheme == "http" else 443)), timeout=2):
-                return True
+            with socket.create_connection((url.hostname, port), timeout=probe_timeout):
+                return {"ok": True, "target": probe_target, "method": method,
+                        "elapsed_ms": round(max(0.0, time.monotonic() - started) * 1000, 1)}
         connect = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-        with closing(connect(url.hostname, url.port, timeout=2)) as conn:
+        with closing(connect(url.hostname, port, timeout=probe_timeout)) as conn:
+            conn.connect()
+            stage = "response_headers"
+            if isinstance(getattr(conn, "sock", None), socket.socket):
+                remaining = probe_timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for response headers")
+                conn.sock.settimeout(remaining)
             conn.request("HEAD", "/")
             conn.getresponse()
-            return True
-    except (OSError, http.client.HTTPException):
-        return False
+            return {"ok": True, "target": probe_target, "method": method,
+                    "elapsed_ms": round(max(0.0, time.monotonic() - started) * 1000, 1)}
+    except (OSError, http.client.HTTPException) as error:
+        elapsed_ms = round(max(0.0, time.monotonic() - started) * 1000, 1)
+        is_timeout = isinstance(error, (TimeoutError, socket.timeout))
+        if stage == "connect":
+            failure = "connect_timeout" if is_timeout else "connect_error"
+        else:
+            failure = "response_header_timeout" if is_timeout else "response_error"
+        return {"ok": False, "target": probe_target, "method": method, "stage": stage,
+                "failure": failure, "elapsed_ms": elapsed_ms,
+                "error": f"{type(error).__name__}: {error}"[:200]}
+
+
+def router_reachable(timeout=ROUTER_PROBE_TIMEOUT):
+    return probe_router(timeout=timeout)["ok"]
+
+
+_DEFAULT_ROUTER_REACHABLE = router_reachable
 
 
 def acquire_file_lock(path, blocking=False):
@@ -1410,19 +1454,28 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     import agy_runner
     lease = agy_runner.AccountLease(local_path(pool), f"dsh-codex-conductor/{Path(run_dir).name}", args.model,
                                     Path(run_dir) / "stderr.log")
+    lease_started = time.monotonic()
     try:
         home, proxy = lease.acquire(thread_id, getattr(args, "agy_home", None), args.agy_proxy,
-                                    getattr(args, "agy_primary_home", None))
+                                    getattr(args, "agy_primary_home", None), timeout=args.timeout)
     except agy_runner.LeaseError as error:
         return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
-                "gemini_quota_kind": error.kind, "lease_error": True, "lease_unreached": error.unreached}
+                "gemini_quota_kind": error.kind, "lease_error": True,
+                **({"end_reason": "timeout"} if error.kind == "timeout" else {}),
+                **provider_failure_fields(vars(error))}
     # The account that ran is the one a continuation must return to, the primary's home included.
     args.agy_home = home
     account = lease.account.get("id") if isinstance(lease.account, dict) else None
     ran_key = f"{account or home}|{args.model}"
     state = None
     try:
-        state = run_process(argparse.Namespace(**{**vars(args), "agy_proxy": proxy, "agy_env": lease.env}), prompt,
+        remaining = args.timeout - (time.monotonic() - lease_started)
+        if remaining <= 0:
+            state = {**attempt_state(thread_id), "engine": "gemini", "end_reason": "timeout",
+                     "provider_not_started": True, "error": "Task budget exhausted while acquiring the agy lease"}
+            return state
+        state = run_process(argparse.Namespace(**{**vars(args), "agy_proxy": proxy, "agy_env": lease.env,
+                                                 "timeout": remaining}), prompt,
                             run_dir, thread_id, repeat_guard)
         state["agy_leased"] = lease.account is not None
         state["model_ran_here"] = model_ran_recently(ran_key)
@@ -1546,6 +1599,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                                 if normalized.get("type") == "thread.started":
                                     normalized = dict(normalized)
                                     normalized[id_field] = normalized.pop("thread_id")
+                                    if getattr(args, "agy_home", None):
+                                        normalized["agy_home"] = args.agy_home
                                 lines.put(((json.dumps(normalized) + "\n").encode("ascii"), received))
                         else:
                             lines.put((raw, received))
@@ -1639,7 +1694,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     state["error"] = (ev.get("error") or {}).get("message") or json.dumps(ev, ensure_ascii=False)
                     if gemini:
                         state["gemini_quota_kind"] = (ev.get("error") or {}).get("quota_kind")
-                        completed_at = time.monotonic()
+                        state.update(provider_failure_fields(ev.get("error") or {}))
+                    completed_at = time.monotonic()
                 elif kind == "error" and not (gemini and state["failed"]):
                     # Retry notices also arrive as top-level errors, so this alone does not end the turn.
                     state["error"] = ev.get("message") or state["error"]
@@ -1785,7 +1841,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     if timeout_reason == "command_hung":
                         state["error"] = f"A command stayed open {getattr(args, 'command_idle_timeout', COMMAND_IDLE_TIMEOUT):g}s with no output; the run was stopped as hung"
                     if IS_WIN:
-                        limit = {"timeout": args.timeout, "idle_timeout": args.idle_timeout,
+                        limit = {"timeout": getattr(args, "_task_timeout", args.timeout), "idle_timeout": args.idle_timeout,
                                  "reconnect_timeout": args.reconnect_timeout,
                                  "command_hung": getattr(args, "command_idle_timeout", COMMAND_IDLE_TIMEOUT)}[timeout_reason]
                         activity = {"timeout": "total execution", "idle_timeout": "without activity",
@@ -1857,6 +1913,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                                 mark(run_dir)
                             if agy_never_started(run_dir, state):
                                 state["agy_never_started"] = True
+                                state["provider_not_started"] = True
                                 confirmed = True
                             else:
                                 confirmed = confirm_agy_stopped(run_dir)
@@ -3291,6 +3348,7 @@ def execute(args, prompt, run_dir):
     if scope_args:
         base.update(scope=getattr(args, "scope", None), scope_paths=scope_args)
     started = time.time()
+    args._task_timeout = args.timeout
     context = getattr(args, "context", None) or {}
     if gemini:
         args.context = context or None
@@ -3545,14 +3603,51 @@ def execute(args, prompt, run_dir):
         thread_id = args.resume
         attempt = 0
         switches = 0
+        router_retries = 0
+        router_budget_used = 0.0
+        router_probes = []
         last_error_kind = None
         report_only = False
+        # Lock/slot queues are outside execution time; leases and retries are inside it.
+        task_deadline = time.monotonic() + args.timeout
         while True:
+            args.timeout = task_deadline - time.monotonic()
+            if args.timeout <= 0:
+                return finish({**base, "status": "failed", "error_kind": "timeout", "retryable": False,
+                               "error": "Task time budget exhausted", "attempts": attempt,
+                               id_field: resumable(state["thread_id"] if attempt else thread_id),
+                               "duration_s": round(time.time() - started, 1), **changes(), **diff()})
             attempt += 1
             if not gemini:
                 runner_event(run_dir, attempt, "router_check", last_error_kind)
-            if not gemini and not router_reachable():
-                state = {"end_reason": "router_down", "error": "Local model router is not reachable", "thread_id": thread_id}
+                probe_started = time.monotonic()
+                if router_reachable is _DEFAULT_ROUTER_REACHABLE:
+                    probe_budget = min(ROUTER_PROBE_TIMEOUT, max(0.05, task_deadline - probe_started),
+                                       max(0.05, ROUTER_PROBE_BUDGET - router_budget_used))
+                    probe = probe_router(timeout=probe_budget)
+                else:
+                    probe = {"ok": bool(router_reachable()),
+                             "elapsed_ms": round(max(0.0, time.monotonic() - probe_started) * 1000, 1)}
+                probe_elapsed = max(0.0, time.monotonic() - probe_started)
+            else:
+                probe = {"ok": True}
+                probe_elapsed = 0.0
+            if not gemini and not probe["ok"]:
+                router_budget_used += probe_elapsed
+                probe_record = {"attempt": attempt, **{k: v for k, v in probe.items() if k != "ok"}}
+                router_probes.append(probe_record)
+                summary_parts = [p for p in (
+                    probe_record.get("method"),
+                    probe_record.get("target"),
+                    probe_record.get("failure"),
+                    f"{probe_record['elapsed_ms']}ms" if "elapsed_ms" in probe_record else None,
+                ) if p]
+                detail_msg = f" ({' '.join(summary_parts)}; probes={len(router_probes)})" if summary_parts else ""
+                state = {"end_reason": "router_down",
+                         "error": "Local model router is not reachable" + detail_msg,
+                         "thread_id": thread_id,
+                         "router_probe": probe_record,
+                         "router_probes": list(router_probes)}
                 kind, retryable = "router_down", True
                 if baseline is not None and tree_changed():
                     baseline = None
@@ -3619,6 +3714,9 @@ def execute(args, prompt, run_dir):
                     last_error_kind = kind
                     base["write_denied_followup"] = True
                     continue
+            if time.monotonic() >= task_deadline and kind not in ("timeout", "router_down"):
+                kind, retryable = "timeout", False
+                state["error"] = "Task time budget exhausted"
             last_error_kind = kind
             # A fresh job whose leased account ran out of quota starts over on the next account: dsh-agy-link cooled
             # this one down on release. A continuation cannot, its conversation lives in this account's HOME; neither
@@ -3632,31 +3730,53 @@ def execute(args, prompt, run_dir):
                 thread_id = None
                 args.agy_home = None
                 continue
-            # Codex read-only runs are ephemeral. Gemini resumes any conversation it started. A lease request
-            # dsh-agy-link never answered ran nothing at all, so a writer retries it too: two host verifications failed on
-            # a dropped lease connect after ~130s with retries left (11-30 899e42, 30e5b8). A slot_timeout already
-            # waited the full 600s in the queue and is not retried.
-            can_retry = (not report_only and retryable and attempt - switches <= args.retries and
-                         (args.sandbox == "read-only" or thread_id or kind == "router_down" or
-                          ((state.get("lease_unreached") or state.get("agy_never_started"))
-                           and not commands_seen and not event_changes)))
+            # A refused lease is safe to retry only when the provider provably never started; a read timeout
+            # may leave an accepted request behind, even for read-only or resumed jobs.
+            non_router_attempts = attempt - switches - router_retries
+            if kind == "router_down":
+                can_retry = not report_only and retryable and args.retries > 0
+            else:
+                can_retry = (not report_only and retryable and non_router_attempts <= args.retries and
+                             ((state.get("provider_not_started") and not state.get("commands") and not state.get("tools_seen")
+                               and not state.get("file_changes")) or
+                              (not state.get("lease_error") and
+                               (args.sandbox == "read-only" or thread_id))))
+            details = provider_failure_fields(state)
+            if kind == "router_down":
+                delay = min(ROUTER_PROBE_INTERVAL, max(0.0, args.backoff))
+                remaining_budget = min(task_deadline - time.monotonic(), ROUTER_PROBE_BUDGET - router_budget_used)
+                if can_retry and (delay >= remaining_budget
+                                  or (delay == 0 and router_retries + 1 >= ROUTER_MAX_ZERO_DELAY_PROBES)):
+                    can_retry = False
+                    details["retry_budget_exhausted"] = True
+            else:
+                delay = max(min(60, args.backoff * 3 ** max(0, non_router_attempts - 1)) * random.uniform(0.8, 1.2),
+                            (details.get("retry_after_ms") or 0) / 1000)
+                if can_retry and delay >= task_deadline - time.monotonic():
+                    can_retry = False
+                    details["retry_budget_exhausted"] = True
             if not can_retry:
                 infra = infra_failure(kind, state)
                 if baseline is not None and infra:
                     base["fallback_safe"] = True
-                runner_event(run_dir, attempt, "finalizing", kind)
+                runner_event(run_dir, attempt, "finalizing", kind, **details)
                 # A refusal carries what was said and the split that replaces re-dispatching the same wording.
                 refusal = state.get("refusal")
                 changed = changes()
                 return finish({**base, "status": "failed", "error_kind": kind, "error": state.get("error"), "retryable": retryable,
                         "attempts": attempt, id_field: resumable(thread_id), "duration_s": round(time.time() - started, 1),
+                        **details,
                         **({"refusal": {**refusal, "suggested_split": REFUSAL_SPLIT}} if refusal else {}),
                         # The plugin does not count such a round as rework nor ask for its verification.
                         **({"infra_failure": True} if infra and not commands_seen and not changed.get("files_changed_total") else {}),
                         **changed, **diff(), "repeat_guard": repeat_guard.summary()})
-            delay = min(60, args.backoff * 3 ** (attempt - 1)) * random.uniform(0.8, 1.2)
-            runner_event(run_dir, attempt, "retry_wait", kind, time.time() + delay)
+            if kind == "router_down":
+                router_retries += 1
+            runner_event(run_dir, attempt, "retry_wait", kind, time.time() + delay, **details)
+            sleep_started = time.monotonic()
             time.sleep(delay)
+            if kind == "router_down":
+                router_budget_used += max(delay, time.monotonic() - sleep_started)
             if thread_id and (gemini or args.sandbox != "read-only") and kind != "router_down" and state["prompt_delivered"]:
                 prompt = ("The previous attempt was interrupted. Inspect the current state of the workspace, "
                           "then finish the original task without repeating completed work.")
@@ -4019,11 +4139,13 @@ def task_options(task):
     return options
 
 
-def job_metadata(job_dir, task=None, finished_at=None, thread_id=None, *, conversation_id=None, resolve=None):
+def job_metadata(job_dir, task=None, finished_at=None, thread_id=None, *, conversation_id=None, agy_home=None, resolve=None):
     resolve = resolve or os.path.realpath
     task = task_record(job_dir) if task is None else task
     meta = {"context": task.get("context"), "sandbox": task.get("sandbox"), "scope": task.get("scope")}
     meta["task_options"] = task_options(task)
+    if agy_home:
+        meta["task_options"]["agy_home"] = agy_home
     if task.get("cwd"):
         meta["cwd"] = resolve(local_path(task["cwd"]))
         if task.get("scope"):
@@ -4032,7 +4154,7 @@ def job_metadata(job_dir, task=None, finished_at=None, thread_id=None, *, conver
     id_field = "conversation_id" if gemini else "thread_id"
     provider_id = conversation_id if gemini else thread_id
     if not provider_id and (gemini or task.get("sandbox") not in (None, "read-only")):
-        provider_id = started_thread(job_dir / "events.jsonl", id_field)
+        provider_id = started_thread(job_dir / "events.jsonl", id_field, (agy_home or task.get("agy_home")) if gemini else None)
     meta[id_field] = provider_id or task.get("resume")
     args_file = job_dir / "args.json"
     if finished_at is not None and args_file.exists():
@@ -4309,9 +4431,17 @@ def review_job(args, review):
     return job_status(args.job_id)
 
 
-def runner_event(run_dir, attempt, phase, reason=None, retry_at=None, error=None):
+PROVIDER_FAILURE_FIELDS = ("provider_not_started", "lease_code", "lease_reason", "retry_after_ms", "recovery_at",
+                           "retry_budget_exhausted", "router_probe", "router_probes")
+
+
+def provider_failure_fields(state):
+    return {key: state[key] for key in PROVIDER_FAILURE_FIELDS if state.get(key) is not None}
+
+
+def runner_event(run_dir, attempt, phase, reason=None, retry_at=None, error=None, **details):
     event = {"type": "runner.phase", "attempt": attempt, "phase": phase, "reason": reason,
-             "time": time.time(), "retry_at": retry_at}
+             "time": time.time(), "retry_at": retry_at, **details}
     if error is not None:
         event["error"] = error
     with open(run_dir / "events.jsonl", "ab") as f:
@@ -4327,7 +4457,8 @@ def runner_activity(events):
         event = json.loads(events.with_name("phase.json").read_text("utf-8"))
         if isinstance(event, dict) and event.get("type") == "runner.phase":
             return {"phase": event.get("phase"), "attempt": event.get("attempt"),
-                    "last_error_kind": event.get("reason"), "retry_at": event.get("retry_at")}
+                    "last_error_kind": event.get("reason"), "retry_at": event.get("retry_at"),
+                    **provider_failure_fields(event)}
     except (OSError, ValueError):
         pass
     try:
@@ -4348,7 +4479,8 @@ def runner_activity(events):
                     except ValueError:
                         continue
                     activity.update(phase=event.get("phase"), attempt=event.get("attempt"),
-                                    last_error_kind=event.get("reason"), retry_at=event.get("retry_at"))
+                                    last_error_kind=event.get("reason"), retry_at=event.get("retry_at"),
+                                    **provider_failure_fields(event))
                     return activity
     except OSError:
         pass
@@ -4359,7 +4491,8 @@ def enriched_status(job_id, job_dir, value, record=None):
     finished = (job_dir / "result.json").stat().st_mtime if (job_dir / "result.json").exists() else None
     metadata = record["metadata"] if record is not None else job_metadata(job_dir, finished_at=finished,
                                                                          thread_id=value.get("thread_id"),
-                                                                         conversation_id=value.get("conversation_id"))
+                                                                         conversation_id=value.get("conversation_id"),
+                                                                         agy_home=(value.get("task_options") or {}).get("agy_home"))
     result = {**metadata, **diff_fields(job_dir), **value, "job_id": job_id}
     if finished is None and "repeat_guard" not in result:
         result["repeat_guard"] = job_repeat_guard(job_dir)
@@ -4747,7 +4880,8 @@ def matching_jobs(args, *, page_dates=None):
                     record["metadata"] = job_metadata(job_dir, task=record["task"],
                                                      finished_at=result_file.stat().st_mtime if result_file.exists() else None,
                                                      thread_id=value.get("thread_id"),
-                                                     conversation_id=value.get("conversation_id"), resolve=resolve)
+                                                     conversation_id=value.get("conversation_id"),
+                                                     agy_home=(value.get("task_options") or {}).get("agy_home"), resolve=resolve)
                     value = {**record["metadata"], **(record["result"] if record["result"] is not None else {})}
                 except (OSError, ValueError, TypeError):
                     record = None
@@ -5201,7 +5335,7 @@ def worker_died(job_id, job_dir, task=None):
     id_field = "conversation_id" if gemini else "thread_id"
     provider_id = task.get("resume")
     if gemini or task.get("sandbox") != "read-only":
-        provider_id = started_thread(job_dir / "events.jsonl", id_field) or provider_id
+        provider_id = started_thread(job_dir / "events.jsonl", id_field, task.get("agy_home") if gemini else None) or provider_id
     result = {"job_id": job_id, "status": "failed", "error_kind": "worker_died", "retryable": True,
               "error": "The runner worker exited without writing a result (WSL restart or crash).",
               "sandbox": task.get("sandbox"), id_field: provider_id, "log_dir": str(job_dir)}
@@ -5214,7 +5348,9 @@ def worker_died(job_id, job_dir, task=None):
     return result
 
 
-def started_thread(events, id_field="thread_id"):
+def started_thread(events, id_field="thread_id", agy_home=None):
+    last = matching = None
+    tagged = False
     try:
         with open(events, "rb") as f:
             for raw in f:
@@ -5223,10 +5359,16 @@ def started_thread(events, id_field="thread_id"):
                 except ValueError:
                     continue
                 if isinstance(ev, dict) and ev.get("type") == "thread.started" and ev.get(id_field):
-                    return ev[id_field]
+                    if id_field != "conversation_id":
+                        return ev[id_field]
+                    last = ev[id_field]
+                    if home := ev.get("agy_home"):
+                        tagged = True
+                        if agy_home and normalized_path(home) == normalized_path(agy_home):
+                            matching = last
     except OSError:
         pass
-    return None
+    return matching if agy_home and tagged else last
 
 
 def gemini_admission(args):
@@ -5791,7 +5933,8 @@ def main():
             result = {"status": "failed", "error_kind": "runner_error", "error": repr(e), "retryable": False}
         try:
             result = {**job_metadata(job_dir, thread_id=result.get("thread_id"),
-                                     conversation_id=result.get("conversation_id")), **result}
+                                     conversation_id=result.get("conversation_id"),
+                                     agy_home=(result.get("task_options") or {}).get("agy_home")), **result}
             result.update(review_summary(result))
             write_task_result(task, job_dir, result)
         except Exception as e:
