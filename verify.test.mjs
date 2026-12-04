@@ -1410,7 +1410,7 @@ test('verifyEngine sends verifications to Codex with verifyServiceTier while loc
   const h = harness({ source: geminiSource(), config });
   await h.verify({ engine: 'gemini' });
   assert.deepEqual(codexOnly(h.start().argv), [undefined, 'codex/gpt-6.1-sol', 'medium', 'fast']);
-  assert.match(h.tools.codex_verify.parameters.properties.engine.description, /codex_continue 由它执行，codex_verify 由 Codex 执行/);
+  assert.match(h.tools.codex_verify.parameters.properties.engine.description, /核验引擎固定为 Codex/);
   const run = harness({ config });
   await run.tools.codex_run.execute({ task: 'Inspect the project layout.', acceptance, write: false }, exec);
   assert.deepEqual(codexOnly(run.start().argv), ['gemini', 'gemini-4-neon-high', undefined, undefined]);

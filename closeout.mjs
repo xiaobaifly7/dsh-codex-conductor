@@ -41,6 +41,20 @@ export function prepareReview(args, source) {
   const review = { ...input };
   const fixed = [];
   const problems = [];
+  const fieldProblems = [];
+  const checkFields = (value, allowed, location = '') => {
+    for (const key of Object.keys(value).filter(k => !allowed.includes(k))) {
+      const field = location ? `${location}.${key}` : key;
+      const evidence = location.startsWith('blockers[') ? `${location}.message（阻塞事实）或 ${location}.resolution（处理方案）`
+        : location && allowed.includes('evidence') ? `${location}.evidence` : 'criteria[i].evidence';
+      const hint = key === 'must_verify_note' || key === 'evidence_note' ? `依据写进 ${evidence}`
+        : key === 'criterion' && location.startsWith('criteria[') ? `附带条文与 index ${value.index} 不一致；核对后删除 criterion 或更正 index`
+        : key === 'expected_blocked' ? '实际阻塞写进 criteria[i].status="blocked" 和 criteria[i].evidence；活动阻塞写进 blockers；派单预期使用 codex_run/codex_continue 的 expect_blocked'
+        : key === 'task_note' ? '复核补充写进 notes；任务说明写进 codex_run.task'
+        : `删除 ${field}；${location || '顶层'}只接受 ${allowed.join('、')}，补充说明写进 notes`;
+      fieldProblems.push(`${field} 不存在，${hint}`);
+    }
+  };
   const { acceptance, deviations } = reviewTargets(source);
   if ('note' in review && !('notes' in review)) { review.notes = review.note; delete review.note; fixed.push('note 改为 notes'); }
   if (review.notes == null) review.notes = '';
@@ -50,8 +64,7 @@ export function prepareReview(args, source) {
   for (const key of ['criteria', 'accepted_deviations', 'blockers', 'report_rows']) {
     if (typeof review[key] === 'string' && Array.isArray(asArray(review[key]))) { review[key] = asArray(review[key]); fixed.push(`${key} 由字符串解析为数组`); }
   }
-  const unknown = Object.keys(review).filter((k) => !['status', 'criteria', 'notes', 'accepted_deviations', 'blockers', 'report_rows'].includes(k));
-  if (unknown.length) problems.push(`不认识的字段：${unknown.join('、')}（只接受 job_id、status、criteria、report_rows、notes、accepted_deviations、blockers）`);
+  checkFields(review, ['job_id', 'status', 'criteria', 'notes', 'accepted_deviations', 'blockers', 'report_rows']);
   const extraRows = flaggedCriteria(source).filter((f) => f.row);
   let inferred = 0;
   // accepted 的检查（criteria 与 report_rows 共用）；骨架留下的占位在用不上时直接去掉，用得上时给出带结构示例的提示。
@@ -98,15 +111,16 @@ export function prepareReview(args, source) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { problems.push(`criteria 第 ${n + 1} 项不是对象`); return raw; }
       const { criterion, ...c } = raw;
       c.index = asInt(c.index);
+      if (raw.index != null && Object.hasOwn(raw, 'criterion') &&
+          (!acceptance || !nonempty(criterion) || label(acceptance[c.index - 1]).trim() !== criterion.trim())) c.criterion = criterion;
       if (c.index == null && acceptance) {
         const hits = acceptance.flatMap((a, i) => (nonempty(criterion) && label(a).trim() === criterion.trim() ? [i + 1] : []));
         if (hits.length === 1) { c.index = hits[0]; fixed.push(`criteria 第 ${n + 1} 项按条文对齐到 index ${hits[0]}`); }
         // 带条文却对不上时不按位置猜，避免把结论记到别的验收项上。
         else if (byOrder && !nonempty(criterion)) { c.index = n + 1; fixed.push(`criteria 第 ${n + 1} 项按顺序补 index ${n + 1}`); }
       }
-      const extra = Object.keys(c).filter((k) => !['index', 'status', 'evidence', 'accepted', 'owner_only', 'historical_gap'].includes(k));
+      checkFields(c, ['index', 'status', 'evidence', 'accepted', 'owner_only', 'historical_gap'], `criteria[${n}]`);
       checkAccepted(c, n, 'criteria');
-      if (extra.length) problems.push(`criteria 第 ${n + 1} 项有多余字段：${extra.join('、')}`);
       if (!Number.isInteger(c.index)) problems.push(`criteria 第 ${n + 1} 项缺少整数 index（从 1 开始，对应验收标准序号）` +
         (nonempty(criterion) ? `；条文「${clip(criterion)}」对不上任何一条验收标准原文，请按下面的验收清单写 index` : ''));
       if (!MARKS.includes(c.status)) problems.push(`criteria 第 ${n + 1} 项 status 无效（${JSON.stringify(c.status) ?? '未填'}），只能是 ${MARKS.join(' / ')}`);
@@ -131,8 +145,7 @@ export function prepareReview(args, source) {
       review.report_rows = review.report_rows.map((raw, n) => {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { problems.push(`report_rows 第 ${n + 1} 项不是对象`); return raw; }
         const r = { ...raw, row: asInt(raw.row) };
-        const extra = Object.keys(r).filter((k) => !['row', 'status', 'evidence', 'accepted', 'owner_only', 'historical_gap'].includes(k));
-        if (extra.length) problems.push(`report_rows 第 ${n + 1} 项有多余字段：${extra.join('、')}`);
+        checkFields(r, ['row', 'status', 'evidence', 'accepted', 'owner_only', 'historical_gap'], `report_rows[${n}]`);
         checkAccepted(r, n, 'report_rows');
         if (!extraRows.some((f) => f.row === r.row)) problems.push(`report_rows 第 ${n + 1} 项的 row ${JSON.stringify(r.row) ?? '未填'} 不需要单独处理；` +
           (extraRows.length ? `只有报告第 ${extraRows.map((f) => f.row).join('、')} 行需要` : '这份报告没有需要单独处理的行，去掉 report_rows'));
@@ -162,8 +175,7 @@ export function prepareReview(args, source) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { problems.push(`accepted_deviations 第 ${n + 1} 项不是对象`); return raw; }
       const d = { ...raw, index: asInt(raw.index) };
       if (d.kind == null && kinds.length === 1) { d.kind = kinds[0]; fixed.push(`accepted_deviations 第 ${n + 1} 项补 kind=${kinds[0]}`); }
-      const extra = Object.keys(d).filter((k) => !['kind', 'index', 'evidence'].includes(k));
-      if (extra.length) problems.push(`accepted_deviations 第 ${n + 1} 项有多余字段：${extra.join('、')}`);
+      checkFields(d, ['kind', 'index', 'evidence'], `accepted_deviations[${n}]`);
       if (!nonempty(d.evidence)) problems.push(`accepted_deviations 第 ${n + 1} 项 evidence 为空，需写接受该偏差的依据`);
       return d;
     });
@@ -173,7 +185,7 @@ export function prepareReview(args, source) {
     const dup = [...new Set(acked.filter((k, i) => acked.indexOf(k) !== i))];
     if (dup.length) problems.push(`accepted_deviations 重复确认：${dup.join('、')}`);
     const missing = deviations.filter((d) => !acked.includes(key(d)));
-    if (extras.length && !missing.length) {
+    if (extras.length && !missing.length && !fieldProblems.length) {
       // 已逐项确认全部真实偏差，多出的条目没有可对应的偏差：移出并把原说明保留在 notes。
       review.accepted_deviations = entries.filter((d) => !extras.includes(d));
       review.notes = [review.notes, ...extras.map((d) => `[无对应偏差的确认 ${d.kind ?? '?'}#${d.index ?? '?'}] ${d.evidence ?? ''}`)]
@@ -191,6 +203,7 @@ export function prepareReview(args, source) {
   if (review.blockers !== undefined) {
     if (!Array.isArray(review.blockers)) problems.push('blockers 必须是数组');
     else review.blockers.forEach((b, n) => {
+      if (b && typeof b === 'object' && !Array.isArray(b)) checkFields(b, ['id', 'kind', 'message', 'question', 'resolution'], `blockers[${n}]`);
       const bad = !b || typeof b !== 'object' || Object.keys(b).sort().join() !== 'id,kind,message,question,resolution' ||
         !['id', 'kind', 'message', 'question', 'resolution'].every((k) => typeof b[k] === 'string') ||
         !nonempty(b.id) || !nonempty(b.message) || !BLOCKER_KINDS.includes(b.kind) ||
@@ -273,7 +286,7 @@ export function prepareReview(args, source) {
     problems.push('所有验收项都 met 且无阻塞、无偏差时不能记 needs_changes：被审对象的缺陷写进 notes 并记 verified；确有执行缺口就把对应条目标 not_met' +
       (extraRows.length ? `（对不上验收清单的报告第 ${extraRows.map((f) => f.row).join('、')} 行在 report_rows 标）` : '') + ' 或加 blocker');
   }
-  return { review, fixed, problems, unsupported: (level === 'independent' ? missing.length : 0) + missingMeasured.length,
+  return { review, fixed, fieldProblems, problems: [...fieldProblems, ...problems], unsupported: (level === 'independent' ? missing.length : 0) + missingMeasured.length,
     inferred, acceptedOpen, openUnsupported };
 }
 
@@ -358,7 +371,7 @@ export function reviewSkeleton(jobId, source, review = {}) {
   return skeleton;
 }
 
-export function reviewRejection(jobId, source, { fixed, problems, review }) {
+export function reviewRejection(jobId, source, { fixed, problems, review, fieldProblems = [] }) {
   const { acceptance, deviations } = reviewTargets(source);
   const extraRows = flaggedCriteria(source).filter((f) => f.row);
   const shape = `{job_id:"${jobId}", status:"verified|needs_changes|accepted_deviations", ` +
@@ -367,8 +380,10 @@ export function reviewRejection(jobId, source, { fixed, problems, review }) {
       '通过时须逐行记 {row, status:"met|not_met|blocked", evidence, accepted?}], ' : '') +
     `accepted_deviations:[${deviations.length ? `通过时须覆盖 ${deviations.map((d) => `${d.kind}#${d.index}`).join('、')}，` : '本任务没有可确认的偏差，留空；'}{kind:"reported|scope", index, evidence}], ` +
     'notes?:string, blockers?:[{id, kind, message, question, resolution}]}';
-  return `codex_review: 未写入核验记录，共 ${problems.length} 处问题，一次改完再提交：\n` +
-    problems.map((p, i) => `${i + 1}. ${p}`).join('\n') +
+  const otherProblems = problems.filter(p => !fieldProblems.includes(p));
+  return (fieldProblems.length ? `codex_review: 还错的字段及修改位置：\n${fieldProblems.map(p => `- ${p}`).join('\n')}\n` : '') +
+    `codex_review: 未写入核验记录，共 ${fieldProblems.length + otherProblems.length} 处问题，一次改完再提交：\n` +
+    otherProblems.map((p, i) => `${i + 1}. ${p}`).join('\n') +
     (fixed.length ? `\n（以下已自动修正，无需再改：${fixed.join('；')}）` : '') +
     `\n应提交的形状：${shape}` +
     (acceptance ? `\n验收清单：${acceptance.map((a, i) => `${i + 1}. ${clip(label(a))}`).join('；')}` : '') +

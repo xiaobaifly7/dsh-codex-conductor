@@ -3894,7 +3894,7 @@ test('the planner prompt file starts as a template and is injected as a system p
   assert.match(workflow, /^## 并行派单与核验/);
   assert.match(workflow, /同一步用 wait_seconds: 0 派出已就绪的独立任务/);
   assert.match(workflow, /不要拆得过碎/);
-  assert.match(workflow, /不等它结束就推进.*只读上一单的产物.*同一步派出.*要改上一单的产物文件时，等核验结束再派.*最多叠 2 层/);
+  assert.match(workflow, /不等核验结束就推进.*只读上一单的产物.*同一步派出.*要改上一单的产物文件时，等核验结束再派.*最多叠 2 层/);
   assert.match(workflow, /核验判 not_met 或记 needs_changes 时，先用 codex_continue 返工原单.*upstream:原单任务号: 理由/);
   assert.match(workflow, /向用户报告完成前，所需核验必须通过并用 codex_review 记录/);
   assert.match(workflow, /job_ids: \["J2", "J3"\].*等任意一单完成/);
@@ -9730,12 +9730,13 @@ test('the accepted-open receipt offers codex_verify only when the blocked job le
 
 
 // 11-27 session-f9886d30: a status question is not permission to resume old work.
-function stoppedNoticeFixture() {
+function stoppedNoticeFixture(t) {
   const at = (clock) => Date.parse(`2026-11-26T16:${clock}Z`);
   const log = [];
   const agent = { ...agentAt('/work/current', log), id: 'session-f9886d30-6315-4b6c-ae17-ef2eff64b0d8' };
   const jobs = [];
-  const h = harness({ jobs: { list: () => jobs } });
+  const { make, state } = acceptedFixtureHarness(t);
+  const h = make({}, { jobs: { list: () => jobs } });
   const stop = (clock) => log.push({ type: 'turn/end', time: at(clock), data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } });
   const human = async (clock, text = '目前是什么情况了先告诉我') => {
     const message = { id: `human-${clock}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] };
@@ -9752,11 +9753,11 @@ function stoppedNoticeFixture() {
     if (decision.kind === 'enter') log.push(...decision.messages.map(message => ({ type: 'user/message', data: message })));
     return decision;
   };
-  return { ...h, agent, log, jobs, at, stop, human, notice, step };
+  return { ...h, make, state, agent, log, jobs, at, stop, human, notice, step };
 }
 
-test('f9886d30: pre-stop completions stay held after status questions and arrive with the next human turn', async () => {
-  const f = stoppedNoticeFixture();
+test('f9886d30: pre-stop completions stay held after status questions and arrive with the next human turn', async (t) => {
+  const f = stoppedNoticeFixture(t);
   const first = f.notice('20261127-001442-bd0000', '14:42');
   f.stop('16:43');
   await f.human('16:55');
@@ -9773,8 +9774,8 @@ test('f9886d30: pre-stop completions stay held after status questions and arrive
   assert.deepEqual((await f.human('22:00')).messages.map(m => m.id), ['human-22:00'], 'delivered once');
 });
 
-test('a new job dispatched for a post-stop human question can wake while older or unknown notices stay held', async () => {
-  const f = stoppedNoticeFixture();
+test('a new job dispatched for a post-stop human question can wake while older or unknown notices stay held', async (t) => {
+  const f = stoppedNoticeFixture(t);
   const old = f.notice('OLD', '14:42');
   f.stop('16:43');
   await f.human('16:55');
@@ -9787,14 +9788,14 @@ test('a new job dispatched for a post-stop human question can wake while older o
 });
 
 
-test('a recovered monitor keeps the original runner dispatch time and held notices survive plugin reload', async () => {
-  const f = stoppedNoticeFixture();
+test('a recovered monitor keeps the original runner dispatch time and held notices survive plugin reload', async (t) => {
+  const f = stoppedNoticeFixture(t);
   const notice = f.notice('RECOVERED', '17:00');
   f.log.push({ type: 'job/registered', time: f.at('14:42'), data: { owner: f.agent.id, kind: 'codex', label: 'Codex RECOVERED · old work' } });
   f.stop('16:43');
   await f.human('16:55');
   assert.equal((await f.step([notice])).kind, 'reject');
-  const h = harness({ jobs: { list: () => f.jobs } });
+  const h = f.make({}, { jobs: { list: () => f.jobs } });
   const message = { id: 'human-after-reload', source: { kind: 'user' }, content: [{ type: 'text', text: '结果呢' }] };
   const decision = await h.handlers['agent/pre-step']({ agent: f.agent, messages: [message] }, async () => ({ kind: 'enter', messages: [message] }));
   assert.deepEqual(decision.messages.map(m => m.id), [message.id, notice.id]);
@@ -9802,8 +9803,8 @@ test('a recovered monitor keeps the original runner dispatch time and held notic
   await f.step([]);
 });
 
-test('a human continue restores dispatch reminders while pre-stop completion notices remain held', async () => {
-  const f = stoppedNoticeFixture();
+test('a human continue restores dispatch reminders while pre-stop completion notices remain held', async (t) => {
+  const f = stoppedNoticeFixture(t);
   const old = f.notice('BEFORE-CONTINUE', '14:42');
   f.stop('16:43');
   f.log.push({ type: 'assistant/message', data: { turn: 7, message: { content: [{ type: 'text', text: 'Codex 正在做' }] } } });
@@ -9899,9 +9900,7 @@ test('forwarding uses the latest task stop across the full handover chain, inclu
   assert.ok(reads.includes('middle'));
   const human = { id: 'last-human', source: { kind: 'user' }, content: [{ type: 'text', text: '结果呢' }] };
   const entered = await h.handlers['agent/pre-step']({ agent: target, messages: [human] }, async () => ({ kind: 'enter', messages: [human] }));
-  assert.equal(entered.messages.length, 2);
-  assert.match(entered.messages[1].content[0].text, /bg-1000 completed/);
-  assert.match(entered.messages[1].content[0].text, /bg-3000 completed/);
+  assert.deepEqual(entered.messages.map(message => message.id), [human.id, 'notice-bg-1000', 'notice-bg-3000']);
 });
 
 test('a successor stop while loading predecessor history holds forwarded notices despite a later question', async (t) => {
@@ -9934,14 +9933,13 @@ test('a successor stop while loading predecessor history holds forwarded notices
 
 test('forwarding an old owner notice holds it for the stopped successor instead of opening a turn', async (t) => {
   const { createAliases } = await import('./handover.mjs');
-  const aliases = createAliases(path.join(localAppData, 'dsh-codex-conductor'));
-  const f = stoppedNoticeFixture();
+  const f = stoppedNoticeFixture(t);
+  const aliases = createAliases(f.state);
   aliases.link('session-stopped-predecessor', f.agent.id);
-  t.after(() => aliases.unlink('session-stopped-predecessor', f.agent.id));
   f.stop('16:43');
   await f.human('16:55');
   const native = { id: 'bg-forward-old', owner: 'session-stopped-predecessor', kind: 'codex', label: 'Codex FORWARD-OLD', startedAt: f.at('14:42') };
-  const h = harness({ jobs: { list: () => [native] }, agents: { get: (id) => id === f.agent.id ? f.agent : undefined } });
+  const h = f.make({}, { jobs: { list: () => [native] }, agents: { get: (id) => id === f.agent.id ? f.agent : undefined } });
   f.agent.status = 'idle';
   f.agent.followup = () => assert.fail('stopped successor must not wake');
   f.agent.inject = () => assert.fail('hold rather than mix into another automatic turn');
@@ -9957,8 +9955,8 @@ test('forwarding an old owner notice holds it for the stopped successor instead 
 });
 
 
-test('an entered but unlogged human step does not consume a held notification', async () => {
-  const f = stoppedNoticeFixture();
+test('an entered but unlogged human step does not consume a held notification', async (t) => {
+  const f = stoppedNoticeFixture(t);
   const notice = f.notice('UNLOGGED', '14:42');
   f.stop('16:43');
   await f.step([notice]);
@@ -9982,8 +9980,8 @@ test('automatic verification catch-up defers an unloaded owner instead of assumi
   assert.equal(f.starts.length, 1);
 });
 
-test('holding an old local notice preserves other messages in the same step', async () => {
-  const f = stoppedNoticeFixture();
+test('holding an old local notice preserves other messages in the same step', async (t) => {
+  const f = stoppedNoticeFixture(t);
   f.stop('16:43');
   const old = f.notice('MIXED', '14:42');
   const other = { id: 'fresh-plugin', source: { kind: 'plugin:codex-conductor' }, content: [{ type: 'text', text: 'new task completed' }] };
