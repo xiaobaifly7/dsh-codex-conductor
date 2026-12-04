@@ -94,6 +94,16 @@ def _path_from_cwd(path, cwd, windows):
 
 
 HOST_COMMANDS = ["command(*)", "unsandboxed(*)"]
+# Headless agy defaults MCP tools to Ask and auto-denies them without an allow rule.
+# Allow only the 5 Magpie-managed search MCP servers on host execution jobs; never use mcp(*),
+# which would also open dsh-tools bridges and the magpie hub.
+HOST_SEARCH_MCP_ALLOW = [
+    "mcp(magpie-web-search/*)",
+    "mcp(exa/*)",
+    "mcp(parallel/*)",
+    "mcp(deepseek-web/*)",
+    "mcp(firecrawl/*)",
+]
 
 
 def build_command(args, run_dir, conversation_id, scratch=None):
@@ -157,7 +167,8 @@ def build_command(args, run_dir, conversation_id, scratch=None):
         flags += ["--mode", "accept-edits"]
         if host:
             settings.update(allowNonWorkspaceAccess=True,
-                            permissions={"allow": [*HOST_COMMANDS, "read_file(*)", "write_file(*)"]})
+                            permissions={"allow": [*HOST_COMMANDS, "read_file(*)", "write_file(*)",
+                                                   *HOST_SEARCH_MCP_ALLOW]})
 
     flags += ["--settings", json.dumps(settings, separators=(",", ":"))]
     if args.schema:

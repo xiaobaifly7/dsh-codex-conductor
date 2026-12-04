@@ -365,7 +365,11 @@ class AdapterTests(unittest.TestCase):
             command, settings = built(sandbox="danger-full-access")
             self.assertEqual(command[command.index("--mode") + 1], "accept-edits")
             # Reading or editing a file outside the workspace asks too, and a headless ask is a denial that fails the job.
-            self.assertEqual(settings["permissions"], {"allow": ["command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)"]})
+            self.assertEqual(settings["permissions"], {"allow": [
+                "command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)",
+                "mcp(magpie-web-search/*)", "mcp(exa/*)", "mcp(parallel/*)",
+                "mcp(deepseek-web/*)", "mcp(firecrawl/*)",
+            ]})
             self.assertTrue(settings["allowNonWorkspaceAccess"])
             self.assertNotIn("--sandbox", command)
             self.assertNotIn("--dangerously-skip-permissions", command)
@@ -375,6 +379,34 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(settings["permissions"]["allow"], [])
             self.assertFalse(settings["allowNonWorkspaceAccess"])
             self.assertIn("command(*)", settings["permissions"]["deny"])
+
+    def test_host_execution_allows_five_search_mcp_servers_without_wildcard_and_readonly_denies_mcp(self):
+        expected_search_mcp = [
+            "mcp(magpie-web-search/*)",
+            "mcp(exa/*)",
+            "mcp(parallel/*)",
+            "mcp(deepseek-web/*)",
+            "mcp(firecrawl/*)",
+        ]
+        with tempfile.TemporaryDirectory() as run_dir:
+            def built(**overrides):
+                command, _ = agy_runner.build_command(args(run_dir, **overrides), run_dir, None)
+                return json.loads(command[command.index("--settings") + 1])["permissions"]
+
+            exec_perms = built(sandbox="danger-full-access")
+            for rule in expected_search_mcp:
+                self.assertIn(rule, exec_perms["allow"])
+            self.assertNotIn("mcp(*)", exec_perms["allow"])
+            self.assertEqual([rule for rule in exec_perms["allow"] if rule.startswith("mcp(")], expected_search_mcp)
+
+            for readonly_args in (
+                {"sandbox": "danger-full-access", "context": {"write": False}},
+                {"sandbox": "danger-full-access", "context": {"write": False}, "agy_home": r"D:\pool\acc 1"},
+                {"sandbox": "read-only"},
+            ):
+                verify_perms = built(**readonly_args)
+                self.assertIn("mcp(*)", verify_perms["deny"])
+                self.assertFalse(any(rule.startswith("mcp(") for rule in verify_perms["allow"]))
 
     def test_host_read_only_jobs_may_write_only_into_agys_own_data_directory(self):
         with tempfile.TemporaryDirectory() as run_dir:
