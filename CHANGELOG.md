@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.241` 移除 `codex_run` 派发 `last30days` 调研单前的 `xFlowRefusal` 拒派门禁，允许任务书携带“禁止刷新 cookie”或“不用 OpenCLI 兜底”等合法约束正常派单（PR #177）；规划端直接抓取 X 仍保持拦截。Gemini 宿主执行单放行 11 个只读搜索和读页 MCP 工具（如 `mcp(exa/web_search_exa)`），核验单继续 deny `mcp(*)`。
+
 `0.9.240` 容量回收保护结果发布后 60 秒内的任务目录，以及本次派单所引用任务的续接祖先。手动核验复用同一份历史列表判断复用与次数上限，自动核验复用本次终态状态查询。核验完成回执先给出原单的验收入口和待处理证据，精简状态等待、分页补读和续接回执。
 
 `0.9.239` 修复后继已归档时原会话仍被交接锁挡住的问题（PR #172）。只有整条后继链都在本宿主归档列表内，且已加载后继没有运行中或未知状态，才通过现有撤回路径解除原会话到直接后继的链接，恢复任务归属与通知路由，并记录撤回原因。撤回前再次确认条件；不加载冷会话，不以 `session/not-found` 为放行依据。条件不满足时提示后继会话和手动撤回入口；后继不受前任活动状态影响。
@@ -373,6 +375,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.241` Removes the `xFlowRefusal` pre-dispatch gate in `codex_run` so research briefs with no-refresh cookie or no-OpenCLI-fallback constraints dispatch normally while planner direct fetches to X stay blocked (PR #177). Gemini host execution jobs allowlist 11 read/search MCP tools (such as `mcp(exa/web_search_exa)`) while verification jobs continue to deny `mcp(*)`.
 
 `0.9.240` Capacity reclamation protects job directories for 60 seconds after result publication and keeps the continuation ancestry referenced by the current dispatch. Manual verification uses one history lookup for reuse and attempt limits. Automatic verification reuses the terminal status fetched for the current receipt. Verification completion leads with the original job's review action and evidence still needed, with shorter status, pagination, and continuation receipts.
 
