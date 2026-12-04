@@ -95,14 +95,21 @@ def _path_from_cwd(path, cwd, windows):
 
 HOST_COMMANDS = ["command(*)", "unsandboxed(*)"]
 # Headless agy defaults MCP tools to Ask and auto-denies them without an allow rule.
-# Allow only the 5 Magpie-managed search MCP servers on host execution jobs; never use mcp(*),
-# which would also open dsh-tools bridges and the magpie hub.
+# Allow only the 11 read/search tools across the 5 Magpie-managed search MCP servers on
+# host execution jobs; never use mcp(*) or mcp(<server>/*), which would also open
+# dsh-tools bridges, the magpie hub, or billing/mutating tools on firecrawl and parallel.
 HOST_SEARCH_MCP_ALLOW = [
-    "mcp(magpie-web-search/*)",
-    "mcp(exa/*)",
-    "mcp(parallel/*)",
-    "mcp(deepseek-web/*)",
-    "mcp(firecrawl/*)",
+    "mcp(magpie-web-search/web_search)",
+    "mcp(magpie-web-search/web_fetch)",
+    "mcp(exa/web_search_exa)",
+    "mcp(exa/web_fetch_exa)",
+    "mcp(parallel/web_search)",
+    "mcp(parallel/web_fetch)",
+    "mcp(deepseek-web/search)",
+    "mcp(deepseek-web/fetch)",
+    "mcp(firecrawl/firecrawl_search)",
+    "mcp(firecrawl/firecrawl_scrape)",
+    "mcp(firecrawl/firecrawl_map)",
 ]
 
 

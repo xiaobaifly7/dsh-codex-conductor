@@ -367,8 +367,12 @@ class AdapterTests(unittest.TestCase):
             # Reading or editing a file outside the workspace asks too, and a headless ask is a denial that fails the job.
             self.assertEqual(settings["permissions"], {"allow": [
                 "command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)",
-                "mcp(magpie-web-search/*)", "mcp(exa/*)", "mcp(parallel/*)",
-                "mcp(deepseek-web/*)", "mcp(firecrawl/*)",
+                "mcp(magpie-web-search/web_search)", "mcp(magpie-web-search/web_fetch)",
+                "mcp(exa/web_search_exa)", "mcp(exa/web_fetch_exa)",
+                "mcp(parallel/web_search)", "mcp(parallel/web_fetch)",
+                "mcp(deepseek-web/search)", "mcp(deepseek-web/fetch)",
+                "mcp(firecrawl/firecrawl_search)", "mcp(firecrawl/firecrawl_scrape)",
+                "mcp(firecrawl/firecrawl_map)",
             ]})
             self.assertTrue(settings["allowNonWorkspaceAccess"])
             self.assertNotIn("--sandbox", command)
@@ -380,13 +384,19 @@ class AdapterTests(unittest.TestCase):
             self.assertFalse(settings["allowNonWorkspaceAccess"])
             self.assertIn("command(*)", settings["permissions"]["deny"])
 
-    def test_host_execution_allows_five_search_mcp_servers_without_wildcard_and_readonly_denies_mcp(self):
+    def test_host_execution_allows_only_individual_search_mcp_tools_and_readonly_denies_mcp(self):
         expected_search_mcp = [
-            "mcp(magpie-web-search/*)",
-            "mcp(exa/*)",
-            "mcp(parallel/*)",
-            "mcp(deepseek-web/*)",
-            "mcp(firecrawl/*)",
+            "mcp(magpie-web-search/web_search)",
+            "mcp(magpie-web-search/web_fetch)",
+            "mcp(exa/web_search_exa)",
+            "mcp(exa/web_fetch_exa)",
+            "mcp(parallel/web_search)",
+            "mcp(parallel/web_fetch)",
+            "mcp(deepseek-web/search)",
+            "mcp(deepseek-web/fetch)",
+            "mcp(firecrawl/firecrawl_search)",
+            "mcp(firecrawl/firecrawl_scrape)",
+            "mcp(firecrawl/firecrawl_map)",
         ]
         with tempfile.TemporaryDirectory() as run_dir:
             def built(**overrides):
@@ -394,10 +404,10 @@ class AdapterTests(unittest.TestCase):
                 return json.loads(command[command.index("--settings") + 1])["permissions"]
 
             exec_perms = built(sandbox="danger-full-access")
-            for rule in expected_search_mcp:
-                self.assertIn(rule, exec_perms["allow"])
+            mcp_rules = [rule for rule in exec_perms["allow"] if rule.startswith("mcp(")]
+            self.assertEqual(mcp_rules, expected_search_mcp)
             self.assertNotIn("mcp(*)", exec_perms["allow"])
-            self.assertEqual([rule for rule in exec_perms["allow"] if rule.startswith("mcp(")], expected_search_mcp)
+            self.assertFalse(any("*" in rule for rule in mcp_rules))
 
             for readonly_args in (
                 {"sandbox": "danger-full-access", "context": {"write": False}},
