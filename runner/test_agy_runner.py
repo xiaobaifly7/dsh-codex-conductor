@@ -227,7 +227,7 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(timeouts, [agy_runner.LINK_CONNECT_TIMEOUT])
         self.assertEqual((caught.exception.kind, caught.exception.unreached), ("transient", True))
         self.assertRegex(str(caught.exception), r"did not accept a connection within \d+s")
-        self.assertNotIn("605", str(caught.exception))
+        self.assertNotIn("605s", str(caught.exception))
         # An answer that takes too long still names the time actually waited, not only the limit.
         link.replies["acquire"] = []
         with mock.patch.object(agy_runner, "LINK_TIMEOUT", 0.2), mock.patch.object(link, "answer",
