@@ -5468,6 +5468,7 @@ def start_job(args, prompt):
 
 
 PRUNE_TTL = 30 * 86400
+PRUNE_FINISH_GRACE = 60
 
 
 def keep_fallback_child(job_dir, result=None):
@@ -5520,6 +5521,24 @@ def storage_size(root):
     return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
 
 
+def history_keep(context):
+    pending = [context.get("fallback_of"), context.get("verification_of"),
+               context.get("continuation", {}).get("parent_job_id"),
+               context.get("routing", {}).get("parent_job_id")]
+    keep = set()
+    while pending:
+        job_id = pending.pop()
+        if not isinstance(job_id, str) or job_id in keep:
+            continue
+        keep.add(job_id)
+        with suppress(OSError, ValueError, argparse.ArgumentTypeError):
+            source = task_record(job_directory(job_id)).get("context") or {}
+            # Use the same parent precedence as history listing.
+            pending.append(source.get("fallback_of") or source.get("continuation", {}).get("parent_job_id") or
+                           source.get("routing", {}).get("parent_job_id"))
+    return keep
+
+
 def prune_storage(max_storage_mb, keep=()):
     """keep: job ids the task being started still refers to (its verification target and continuation parent)."""
     total, finished = 0, []
@@ -5548,6 +5567,8 @@ def prune_storage(max_storage_mb, keep=()):
         if total <= max_storage_mb * 1024 ** 2:
             break
         try:
+            if (d / "result.json").stat().st_mtime >= time.time() - PRUNE_FINISH_GRACE:
+                continue
             size = storage_size(d)
             shutil.rmtree(d, ignore_errors=True)
             total -= size - storage_size(d)
@@ -5852,9 +5873,8 @@ def main():
             prune_old("jobs")
             prune_old("runs")
             prune_diff_index()
-        keep = {fallback_of, context.get("verification_of"), (context.get("continuation") or {}).get("parent_job_id")}
         if args.max_storage_mb is not None and (args.command != "start" or args.engine != "gemini"):
-            prune_storage(args.max_storage_mb, keep)
+            prune_storage(args.max_storage_mb, history_keep(context))
 
     if args.command == "run":
         run_dir = HOME / "runs" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
@@ -5883,7 +5903,7 @@ def main():
                 result = gemini_admission(args)
                 if result is None:
                     if args.max_storage_mb is not None:
-                        prune_storage(args.max_storage_mb, keep)
+                        prune_storage(args.max_storage_mb, history_keep(context))
                     result = start_job(args, prompt)
         else:
             result = start_job(args, prompt)
