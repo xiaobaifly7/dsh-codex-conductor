@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   acquireJobWorktree, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, jobWorktreeStatus,
-  mergeJobToConv, mergeWorktree, openWorktree, recycleJobWorktree, relocate, relocateText, repoFor,
+  loadRawFs, mergeJobToConv, mergeWorktree, openWorktree, recycleJobWorktree, relocate, relocateText, repoFor,
   sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
@@ -476,4 +476,50 @@ test('Review #10a (worktree): checkoutVerifyWorktree fast-path rejects preferred
   assert.notEqual(verified.slot_id, slot1.slot_id, 'verify fast-path must not hijack an in_use slot');
   assert.equal(verified.reused_in_place, false);
   assert.equal(git(verified.path, 'rev-parse', 'HEAD').trim(), commitA);
+});
+
+test('ignored_clash (.asar & original-fs): untouched .asar hardlink recycles cleanly; Electron degraded rawFs logs warning and conservatively retains slot', async () => {
+  const root = repo('perjob-asar-rawfs');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n*.asar\n');
+  writeFileSync(path.join(root, 'src', 'app.asar'), 'fake-asar-archive-bytes\n');
+  commitAll(root, 'ignore asar');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-a5a00001-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/a5a00001/j1', existingSlots: [],
+  });
+  const slotAsar = path.join(slot.path, 'src', 'app.asar');
+  const repoAsar = path.join(root, 'src', 'app.asar');
+  assert.equal(lstatSync(slotAsar, { bigint: true }).ino, lstatSync(repoAsar, { bigint: true }).ino, '.asar file is hardlinked');
+
+  // 1. Degraded Electron fallback: loadRawFs logs warning and marks degraded=true when original-fs cannot be loaded.
+  const warnings = [];
+  const degradedRes = loadRawFs({
+    versions: { electron: '44.7.0' },
+    requireFn() { throw new Error('simulated original-fs load failure'); },
+    warn(msg) { warnings.push(msg); },
+  });
+  assert.equal(degradedRes.degraded, true);
+  assert.match(warnings.join('\n'), /original-fs/);
+
+  // When degraded, recycleJobWorktree must log warning and conservatively retain as ignored_clash without moving/deleting files.
+  writeFileSync(path.join(slot.path, 'src', 'new-out.bin'), 'new-ignored-output\n');
+  const recycleWarns = [];
+  const rDegraded = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch,
+    links: slot.links, _rawFsDegraded: true, _logger: { warn(msg) { recycleWarns.push(msg); } },
+  });
+  assert.equal(rDegraded.status, 'retained');
+  assert.equal(rDegraded.reason, 'ignored_clash');
+  assert.match(recycleWarns.join('\n'), /original-fs/);
+  assert.equal(existsSync(path.join(root, 'src', 'new-out.bin')), false, 'degraded path must not move files');
+
+  // 2. Normal rawFs path: untouched .asar hardlink recycles cleanly to idle and moves new-out.bin back.
+  const rOk = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch,
+    links: slot.links,
+  });
+  assert.equal(rOk.status, 'idle');
+  assert.equal(readFileSync(path.join(root, 'src', 'new-out.bin'), 'utf8'), 'new-ignored-output\n');
+  assert.equal(readFileSync(repoAsar, 'utf8'), 'fake-asar-archive-bytes\n');
 });
