@@ -1413,7 +1413,7 @@ function details(rest) {
       if (entry === undefined || entry === null) continue;
       if (NON_COMPLETED_DETAIL_KEYS.has(key)) value[key] = entry;
       else if (key === 'execution_status' && statusMismatch) value[key] = entry;
-      else if (key === 'report_status' && (entry === 'invalid' || statusMismatch)) value[key] = entry;
+      else if (key === 'report_status' && (entry === 'invalid' || statusMismatch || (rest.status !== 'running' && entry === 'missing'))) value[key] = entry;
       else if (key === 'review_status' && statusMismatch) value[key] = entry;
       else if (key === 'verification_status' && entry !== 'unreviewed') value[key] = entry;
       else if (key === 'files_changed' && Array.isArray(entry) && entry.length) {
