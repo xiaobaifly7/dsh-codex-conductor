@@ -4,7 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { closeWorktree, mergeWorktree, openWorktree, relocate, relocateText, repoFor, worktreeStatus } from './worktree.mjs';
+import {
+  acquireJobWorktree, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, jobWorktreeStatus,
+  mergeJobToConv, mergeWorktree, openWorktree, recycleJobWorktree, relocate, relocateText, repoFor,
+  sharedIgnoredOverlap, syncIgnored, worktreeStatus,
+} from './worktree.mjs';
 
 const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-worktree-test-')));
 after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -149,4 +153,257 @@ test('closing moves output only the worktree holds back into the main checkout, 
   assert.equal(readFileSync(path.join(root, 'src', 'blob.bin'), 'utf8'), 'ignored file\n');
   rmSync(path.join(other.path, 'src', 'blob.bin'));
   assert.equal((await closeWorktree({ repo: root, ...other })).status, 'closed');
+});
+
+test('T1: two non-overlapping per-job worktrees commit independently, merge into conv branch cleanly, and recycle/reuse pool slots', async () => {
+  const root = repo('perjob-t1');
+  const conv = await openWorktree({ repo: root, owner: 'session-1111aaaa-0', maxUntracked: 10 });
+  const convHead0 = git(root, 'rev-parse', conv.branch).trim();
+
+  const slot1 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: convHead0, jobBranch: 'job/1111aaaa/j1', existingSlots: [],
+  });
+  const slot2 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: convHead0, jobBranch: 'job/1111aaaa/j2', existingSlots: [slot1],
+  });
+  assert.equal(slot1.slot_id, '_j/1');
+  assert.equal(slot2.slot_id, '_j/2');
+  assert.notEqual(slot1.path, slot2.path);
+  assert.ok(lstatSync(path.join(slot1.path, 'vm')).isSymbolicLink());
+  assert.ok(lstatSync(path.join(slot2.path, 'vm')).isSymbolicLink());
+
+  // Parallel edits in separate slots: commits do not contaminate each other.
+  writeFileSync(path.join(slot1.path, 'src', 'a.txt'), 'one\nA-edit\n');
+  commitAll(slot1.path, 'job1: edit a');
+  writeFileSync(path.join(slot2.path, 'src', 'b.txt'), 'B-new\n');
+  commitAll(slot2.path, 'job2: add b');
+
+  assert.deepEqual(git(slot1.path, 'show', '--name-only', '--format=', 'HEAD').trim().split('\n'), ['src/a.txt']);
+  assert.deepEqual(git(slot2.path, 'show', '--name-only', '--format=', 'HEAD').trim().split('\n'), ['src/b.txt']);
+
+  // Merge 1 (fast-forward), then Merge 2 (diverged -> merge-tree + 2-parent merge commit).
+  const m1 = await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot1.path, jobBranch: slot1.branch, jobId: 'J-1', jobBase: slot1.base,
+  });
+  assert.equal(m1.status, 'merged');
+  assert.equal(m1.fast_forward, true);
+
+  const m2 = await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot2.path, jobBranch: slot2.branch, jobId: 'J-2', jobBase: slot2.base,
+  });
+  assert.equal(m2.status, 'merged');
+  assert.equal(m2.fast_forward, false);
+  assert.equal(git(root, 'rev-list', '--parents', '-n', '1', conv.branch).trim().split(' ').slice(1).length, 2);
+
+  // Conversation worktree has both changes intact and clean.
+  assert.equal(readFileSync(path.join(conv.path, 'src', 'a.txt'), 'utf8'), 'one\nA-edit\n');
+  assert.equal(readFileSync(path.join(conv.path, 'src', 'b.txt'), 'utf8'), 'B-new\n');
+  assert.equal(git(conv.path, 'status', '--porcelain').trim(), '');
+
+  // Recycle both slots and verify LRU hot reuse + incremental syncIgnored.
+  const r1 = await recycleJobWorktree({
+    repo: root, slotPath: slot1.path, convBranch: conv.branch, jobBranch: slot1.branch, links: slot1.links,
+  });
+  const r2 = await recycleJobWorktree({
+    repo: root, slotPath: slot2.path, convBranch: conv.branch, jobBranch: slot2.branch, links: slot2.links,
+  });
+  assert.equal(r1.status, 'idle');
+  assert.equal(r2.status, 'idle');
+
+  // Add a new ignored dir in repo, clear cache, hot-acquire should pick LRU (_j/1) and link new ignored dir.
+  mkdirSync(path.join(root, 'src', 'dump'), { recursive: true });
+  writeFileSync(path.join(root, 'src', 'dump', 'x.bin'), 'ignored-dir\n');
+  clearIgnoredCache(root);
+  const idlePool = [
+    { ...slot1, status: 'idle', updated_at: '2026-01-01T00:00:01Z' },
+    { ...slot2, status: 'idle', updated_at: '2026-01-01T00:00:02Z' },
+  ];
+  const slot3 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/1111aaaa/j3', existingSlots: idlePool,
+  });
+  assert.equal(slot3.slot_id, '_j/1', 'LRU idle slot is reused first');
+  assert.equal(slot3.reused, true);
+  assert.equal(readFileSync(path.join(slot3.path, 'src', 'a.txt'), 'utf8'), 'one\nA-edit\n');
+  assert.equal(readFileSync(path.join(slot3.path, 'src', 'b.txt'), 'utf8'), 'B-new\n');
+  assert.ok(lstatSync(path.join(slot3.path, 'vm')).isSymbolicLink(), 'existing junction survives clean -fd');
+  assert.ok(lstatSync(path.join(slot3.path, 'src', 'dump')).isSymbolicLink(), 'new ignored dir is incrementally linked');
+
+  // Shared ignored dir overlap helper detects junction targets and ignores normal tracked paths.
+  assert.deepEqual(sharedIgnoredOverlap(root, conv.path, ['vm/out.log', 'src/a.txt'], slot3.links), ['vm']);
+  assert.deepEqual(sharedIgnoredOverlap(root, conv.path, ['src/a.txt', 'src/b.txt'], slot3.links), []);
+});
+
+test('T3: merge conflict preserves conv_wt and job slot without losing any changes, and merges cleanly after resolution; dirty conv_wt blocks safely', async () => {
+  const root = repo('perjob-t3');
+  const conv = await openWorktree({ repo: root, owner: 'session-3333cccc-0', maxUntracked: 10 });
+  const base = git(root, 'rev-parse', conv.branch).trim();
+
+  const slot1 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: 'job/3333cccc/j1', existingSlots: [],
+  });
+  const slot2 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: 'job/3333cccc/j2', existingSlots: [slot1],
+  });
+
+  writeFileSync(path.join(slot1.path, 'src', 'a.txt'), 'one\nfrom-A\n');
+  commitAll(slot1.path, 'A edits line 2');
+  writeFileSync(path.join(slot2.path, 'src', 'a.txt'), 'one\nfrom-B\n');
+  commitAll(slot2.path, 'B edits line 2');
+
+  const m1 = await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot1.path, jobBranch: slot1.branch, jobId: 'J-A', jobBase: base,
+  });
+  assert.equal(m1.status, 'merged');
+
+  const m2 = await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot2.path, jobBranch: slot2.branch, jobId: 'J-B', jobBase: base,
+  });
+  assert.equal(m2.status, 'conflict');
+  assert.deepEqual(m2.files, ['src/a.txt']);
+  // conv_wt is completely untouched and clean.
+  assert.equal(readFileSync(path.join(conv.path, 'src', 'a.txt'), 'utf8'), 'one\nfrom-A\n');
+  assert.equal(git(conv.path, 'status', '--porcelain').trim(), '');
+  // slot2 holds MERGE_HEAD and conflict markers.
+  assert.match(readFileSync(path.join(slot2.path, 'src', 'a.txt'), 'utf8'), /^<{7} /m);
+  assert.equal((await jobWorktreeStatus({ repo: root, path: slot2.path, conv_branch: conv.branch, branch: slot2.branch })).merging, true);
+  // Repeating merge while unresolved stays conflict(pending: true).
+  const pending = await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot2.path, jobBranch: slot2.branch, jobId: 'J-B', jobBase: base,
+  });
+  assert.equal(pending.status, 'conflict');
+  assert.equal(pending.pending, true);
+
+  // Resolve conflict in slot2 and commit.
+  writeFileSync(path.join(slot2.path, 'src', 'a.txt'), 'one\nfrom-A + from-B\n');
+  git(slot2.path, 'add', '-A');
+  git(slot2.path, 'commit', '-q', '--no-edit');
+
+  // If conv_wt has uncommitted edits, merge blocks without losing anything.
+  writeFileSync(path.join(conv.path, 'src', 'uncommitted.txt'), 'keep me\n');
+  const blocked = await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot2.path, jobBranch: slot2.branch, jobId: 'J-B', jobBase: base,
+  });
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.reason, 'conv_dirty');
+  assert.equal(readFileSync(path.join(conv.path, 'src', 'uncommitted.txt'), 'utf8'), 'keep me\n');
+
+  // Clean up the stray file in conv_wt, then merge succeeds preserving both edits.
+  rmSync(path.join(conv.path, 'src', 'uncommitted.txt'));
+  const m2Resolved = await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot2.path, jobBranch: slot2.branch, jobId: 'J-B', jobBase: base,
+  });
+  assert.equal(m2Resolved.status, 'merged');
+  assert.equal(readFileSync(path.join(conv.path, 'src', 'a.txt'), 'utf8'), 'one\nfrom-A + from-B\n');
+});
+
+test('T4 (worktree): checkoutVerifyWorktree reads exact job commit on fast path and slow detached path unaffected by later writes', async () => {
+  const root = repo('perjob-t4');
+  const conv = await openWorktree({ repo: root, owner: 'session-4444dddd-0', maxUntracked: 10 });
+  const slot1 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/4444dddd/j1', existingSlots: [],
+  });
+  writeFileSync(path.join(slot1.path, 'src', 'a.txt'), 'commit-A\n');
+  commitAll(slot1.path, 'A');
+  const commitA = git(slot1.path, 'rev-parse', 'HEAD').trim();
+  await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot1.path, jobBranch: slot1.branch, jobId: 'J-A', jobBase: slot1.base,
+  });
+
+  // Fast path: preferredSlot is still on commitA.
+  const fast = await checkoutVerifyWorktree({
+    repo: root, commit: commitA, existingSlots: [{ ...slot1, status: 'idle' }], preferredSlot: { ...slot1, status: 'idle' },
+  });
+  assert.equal(fast.reused_in_place, true);
+  assert.equal(fast.path, slot1.path);
+  assert.equal(readFileSync(path.join(fast.path, 'src', 'a.txt'), 'utf8'), 'commit-A\n');
+
+  // Recycle slot1 and advance conv with commit B.
+  await recycleJobWorktree({
+    repo: root, slotPath: slot1.path, convBranch: conv.branch, jobBranch: slot1.branch, links: slot1.links,
+  });
+  const slotB = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/4444dddd/j2', existingSlots: [{ ...slot1, status: 'idle' }],
+  });
+  writeFileSync(path.join(slotB.path, 'src', 'a.txt'), 'commit-B\n');
+  commitAll(slotB.path, 'B');
+  await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slotB.path, jobBranch: slotB.branch, jobId: 'J-B', jobBase: slotB.base,
+  });
+
+  // Slow path: slot1 now holds commit B (and is in_use), so verify checks out commitA in a detached slot.
+  const slow = await checkoutVerifyWorktree({
+    repo: root, commit: commitA, existingSlots: [{ ...slotB, status: 'in_use' }], preferredSlot: { ...slotB, status: 'in_use' },
+  });
+  assert.equal(slow.reused_in_place, false);
+  assert.notEqual(slow.path, slotB.path);
+  assert.equal(git(slow.path, 'rev-parse', 'HEAD').trim(), commitA);
+  assert.equal(readFileSync(path.join(slow.path, 'src', 'a.txt'), 'utf8'), 'commit-A\n');
+  assert.equal(readFileSync(path.join(conv.path, 'src', 'a.txt'), 'utf8'), 'commit-B\n');
+});
+
+test('T5: recycleJobWorktree enforces all 5 safety invariants and never drops uncommitted or unmerged work', async () => {
+  const root = repo('perjob-t5');
+  const conv = await openWorktree({ repo: root, owner: 'session-5555eeee-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/5555eeee/j1', existingSlots: [],
+  });
+
+  // 1. Running job -> retained(running)
+  const rRun = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links, isRunning: true,
+  });
+  assert.deepEqual([rRun.status, rRun.reason], ['retained', 'running']);
+
+  // 2. Active verification -> retained(verifying)
+  const rVer = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links, activeVerifications: ['V-1'],
+  });
+  assert.deepEqual([rVer.status, rVer.reason], ['retained', 'verifying']);
+
+  // 3. Uncommitted dirty file -> retained(dirty)
+  writeFileSync(path.join(slot.path, 'src', 'uncommitted.txt'), 'precious\n');
+  const rDirty = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links, remove: true,
+  });
+  assert.deepEqual([rDirty.status, rDirty.reason], ['retained', 'dirty']);
+  assert.equal(existsSync(path.join(slot.path, 'src', 'uncommitted.txt')), true);
+
+  // 4. Committed but not merged into conv branch -> retained(unmerged)
+  commitAll(slot.path, 'unmerged commit');
+  const rUnmerged = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links, remove: true,
+  });
+  assert.deepEqual([rUnmerged.status, rUnmerged.reason, rUnmerged.ahead], ['retained', 'unmerged', 1]);
+  assert.equal(existsSync(slot.path), true);
+
+  // Merge into conv branch, then test invariant 5: ignored_clash
+  await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot.path, jobBranch: slot.branch, jobId: 'J-5', jobBase: slot.base,
+  });
+  rmSync(path.join(slot.path, 'src', 'blob.bin'));
+  writeFileSync(path.join(slot.path, 'src', 'blob.bin'), 'different ignored copy\n');
+  const rClash = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links, remove: true,
+  });
+  assert.deepEqual([rClash.status, rClash.reason, rClash.files], ['retained', 'ignored_clash', ['src/blob.bin']]);
+  assert.equal(readFileSync(path.join(slot.path, 'src', 'blob.bin'), 'utf8'), 'different ignored copy\n');
+
+  // Clear clash; now recycle with remove: true succeeds, removes slot and deletes merged branch without touching repo/vm.
+  rmSync(path.join(slot.path, 'src', 'blob.bin'));
+  const rOk = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links, remove: true,
+  });
+  assert.deepEqual([rOk.status, rOk.branch_deleted], ['removed', true]);
+  assert.equal(existsSync(slot.path), false);
+  assert.equal(readFileSync(path.join(root, 'vm', 'disk.vhdx'), 'utf8'), 'shared material\n');
 });
