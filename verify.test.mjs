@@ -2093,6 +2093,8 @@ test('starting verification appends continue-dispatch hint only when no other ex
     report_status: 'valid',
     review_status: 'needs_attention',
     finished_at: Math.floor(Date.now() / 1000) + 60,
+    files_changed: [{ path: 'src/app.js' }],
+    write_paths: [],
     structured: {
       ...report(),
       criteria: [

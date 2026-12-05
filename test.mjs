@@ -9664,7 +9664,13 @@ test('release C: synchronous must_verify-only completion starts a check and excl
   for (const [id, context] of Object.entries({ READ: { write: false }, VERIFY: { verification_of: 'J1' } })) {
     h.finals[id] = autoSource(id);
     Object.assign(h.finals[id].context, context);
-    assert.equal((await queryStatus(h, id)).auto_verify, undefined);
+    const res = await queryStatus(h, id);
+    if (id === 'READ') {
+      assert.equal(res.auto_verify?.job_id, undefined);
+      assert.equal(res.auto_verify?.risk_tier, 'low');
+    } else {
+      assert.equal(res.auto_verify, undefined);
+    }
   }
   assert.equal(h.calls.filter(argv => argv[0] === 'start').length, 2);
   const off = harness({ config: { autoVerify: 'off' } });
