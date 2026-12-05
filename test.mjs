@@ -11551,3 +11551,39 @@ test('structured status and output errors keep their original objects', async ()
   const output = await h.tools.codex_output.execute({ job_id: 'RAW-DETAIL' }, {});
   assert.deepEqual(output.error, error);
 });
+
+test('restart-queue integration: index.mjs pre-step prepends continuation for tool-jobs wake while leaving user messages untouched', async () => {
+  const uBridge = { id: 'rq-int-u1', role: 'user', content: [{ type: 'text', text: 'queued from bridge' }], source: { kind: 'user', via: 'mobile-gateway' } };
+  const notice = { id: 'rq-int-n1', role: 'user', content: [{ type: 'text', text: 'background job codex-1 finished' }], source: { kind: 'tool-jobs', form: 'notice' } };
+  const log = [
+    { type: 'turn/start', time: 1000, data: { turn: 20 } },
+    { type: 'agent/inbox/spliced', time: 1100, data: { target: 'next-turn', start: 0, inserted: [uBridge] } },
+    { type: 'turn/end', time: 1500, data: { turn: 20, reason: { kind: 'interrupted' } } },
+    { type: 'turn/start', time: 2000, data: { turn: 21 } },
+  ];
+  const agent = {
+    id: 'session-rq-int',
+    status: 'running',
+    session: { id: 'session-rq-int', header: { cwd: 'F:\\work\\项目' }, log },
+    inbox: { nextTurn: [uBridge], nextStep: [] },
+  };
+  const h = harness();
+
+  // 1. Step 1 woken by tool-jobs notice while pre-restart queued user message waits in nextTurn -> prepends continuation
+  const decNotice = await h.handlers['agent/pre-step'](
+    { agent, turn: 21, step: 1, messages: [notice] },
+    async () => ({ kind: 'enter', messages: [notice] }),
+  );
+  assert.equal(decNotice.kind, 'enter');
+  assert.equal(decNotice.messages.length, 2, 'must prepend restart continuation ahead of tool-jobs notice');
+  assert.equal(decNotice.messages[0].source?.via, 'codex-conductor-auto-resume');
+  assert.equal(decNotice.messages[1].id, 'rq-int-n1');
+
+  // 2. Invariant: if a user message enters step.messages, index.mjs never strips it and never writes deferred-queued-messages.json
+  const decUser = await h.handlers['agent/pre-step'](
+    { agent, turn: 21, step: 1, messages: [uBridge] },
+    async () => ({ kind: 'enter', messages: [uBridge] }),
+  );
+  assert.deepEqual(decUser.messages.map(m => m.id), ['rq-int-u1']);
+  assert.equal(fs.existsSync(path.join(localAppData, 'dsh-codex-conductor', 'deferred-queued-messages.json')), false);
+});

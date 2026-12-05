@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
+import * as resumeMod from './resume.mjs';
 import { processResumeRequest, processSendRequest, processGoalRequest, processAutoResume, registerResumeRequests, registerAutoWake } from './resume.mjs';
 
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
@@ -2080,5 +2081,495 @@ test('auto wake: pre-stop notifications stay in inbox after a human question, wh
       assert.equal(result.reason, 'message_queued');
       assert.equal(Object.hasOwn(result, 'waiting'), false);
     }
+  });
+}
+
+// --- Restart queued-message ordering tests (narrowed FP1 + FP2 + invariants) ---
+{
+  const userMsg = (id, text = `queued-${id}`, extraSource = {}) => ({
+    id, role: 'user', content: [{ type: 'text', text }],
+    source: { kind: 'user', rpcId: `rpc-${id}`, ...extraSource },
+  });
+  const noticeMsg = (id, jobId = 'codex-1') => ({
+    id, role: 'user', content: [{ type: 'text', text: `background job ${jobId} finished` }],
+    source: { kind: 'tool-jobs', form: 'notice', summary: `codex ${jobId}` },
+  });
+  const goalMsg = (id, goalId = 'goal-1', revision = 1, round = 1) => ({
+    id, role: 'user', content: [{ type: 'text', text: `goal round ${round}` }],
+    source: { kind: 'goal', goalId, revision, round },
+  });
+  const spliced = (target, startIdx, removedCount, inserted, outcome, time = Date.now()) => ({
+    type: 'agent/inbox/spliced',
+    time,
+    data: { target, start: startIdx, ...(removedCount ? { removedCount } : {}), inserted, ...(outcome ? { outcome } : {}) },
+  });
+
+  function makeLiveInboxAgent(bus, id, log, initialNextTurn = [], { autoClaimOnWake = true } = {}) {
+    const nextTurn = [...initialNextTurn];
+    const nextStep = [];
+    const claimedTurns = [];
+    const inboxMutations = [];
+    const agent = {
+      id,
+      status: 'idle',
+      session: { id, log },
+      claimedTurns,
+      inboxMutations,
+      inbox: {
+        get nextTurn() { return nextTurn; },
+        get nextStep() { return nextStep; },
+        get hasPending() { return nextTurn.length > 0 || nextStep.length > 0; },
+        splice(target, startIdx, deleteCount, inserted) {
+          const list = target === 'next-turn' ? nextTurn : nextStep;
+          const actualStart = Math.max(0, Math.min(startIdx, list.length));
+          const actualDelete = Math.max(0, Math.min(deleteCount, list.length - actualStart));
+          const removed = list.splice(actualStart, actualDelete, ...inserted);
+          inboxMutations.push({ op: 'splice', target, start: actualStart, removed: removed.map(m => m.id), inserted: inserted.map(m => m.id) });
+          const outcome = actualDelete > 0 ? 'canceled' : undefined;
+          log.push(spliced(target, actualStart, actualDelete, inserted, outcome));
+          for (const msg of removed) bus.emit('agent/inbox/discarded', { agent, message: msg });
+          for (const msg of inserted) bus.emit('agent/inbox/inserted', { agent, message: msg });
+          return removed;
+        },
+        remove(messageId) {
+          inboxMutations.push({ op: 'remove', id: messageId });
+          for (const [target, list] of [['next-turn', nextTurn], ['next-step', nextStep]]) {
+            const idx = list.findIndex(m => m.id === messageId);
+            if (idx >= 0) {
+              this.splice(target, idx, 1, []);
+              return true;
+            }
+          }
+          return false;
+        },
+        clear() {
+          inboxMutations.push({ op: 'clear' });
+          this.splice('next-step', 0, nextStep.length, []);
+          this.splice('next-turn', 0, nextTurn.length, []);
+        },
+        append(target, message) {
+          inboxMutations.push({ op: 'append', target, id: message.id });
+          this.splice(target, Infinity, 0, [message]);
+        },
+        prepend(target, message) {
+          inboxMutations.push({ op: 'prepend', target, id: message.id });
+          this.splice(target, 0, 0, [message]);
+        },
+      },
+      wakeDriver() {
+        if (!autoClaimOnWake || this.status === 'running') return;
+        this.status = 'running';
+        const turnNum = (log.findLast(e => typeof e.data?.turn === 'number')?.data.turn ?? 0) + 1;
+        log.push({ type: 'turn/start', time: Date.now(), data: { turn: turnNum } });
+        const claimed = [];
+        if (nextStep.length) claimed.push(...nextStep.splice(0, nextStep.length));
+        if (nextTurn.length) {
+          const first = nextTurn.shift();
+          log.push(spliced('next-turn', 0, 1, []));
+          claimed.push(first);
+        }
+        claimedTurns.push({ turn: turnNum, claimed });
+      },
+      followup(message) {
+        const startIdx = nextTurn.length;
+        nextTurn.push(message);
+        log.push(spliced('next-turn', startIdx, 0, [message]));
+        bus.emit('agent/inbox/inserted', { agent, message });
+        this.wakeDriver();
+      },
+    };
+    return agent;
+  }
+
+  test('restart-queue FP1: processAutoResume puts continuation ahead of pre-restart queued user messages (including non-conductor via)', async t => {
+    const f = fixture(t, 'autoresume');
+    const now = Date.now() - 60_000;
+    const u1 = userMsg('u1', 'mobile gateway message', { via: 'mobile-gateway' });
+    const u2 = userMsg('u2', 'second queued');
+    const log = [
+      { type: 'turn/start', time: now, data: { turn: 10 } },
+      spliced('next-turn', 0, 0, [u1], undefined, now + 100),
+      spliced('next-turn', 1, 0, [u2], undefined, now + 200),
+      { type: 'turn/end', time: now + 500, data: { turn: 10, reason: { kind: 'interrupted' } } },
+    ];
+    const agent = makeLiveInboxAgent(f.bus, 'session-q1', log, [u1, u2]);
+    f.agents.set('session-q1', agent);
+    f.rawEvents.set('session-q1', log.slice(0, 3));
+    f.events.set('session-q1', log);
+    fs.writeFileSync(f.file('session-q1.artifact'), '');
+    f.headers.set('session-q1', { id: 'session-q1', createdAt: now });
+
+    const res = await processAutoResume({ ctx: f.ctx, directory: f.directory, autoResume: f.autoResume });
+    assert.equal(res.sessions.find(s => s.sessionId === 'session-q1')?.status, 'resumed');
+    assert.equal(agent.claimedTurns.length, 1);
+    assert.equal(agent.claimedTurns[0].claimed[0].source?.via, 'codex-conductor-auto-resume');
+    assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), ['u1', 'u2']);
+  });
+
+  test('restart-queue FP1: processResumeRequest and processReloadResume prioritize continuation ahead of queued user messages', async t => {
+    // 1. resume-request
+    {
+      const f = fixture(t, 'resume');
+      const u1 = userMsg('u1');
+      const u2 = userMsg('u2');
+      const log = [
+        { type: 'turn/start', time: 1000, data: { turn: 5 } },
+        spliced('next-turn', 0, 0, [u1], undefined, 1100),
+        spliced('next-turn', 1, 0, [u2], undefined, 1200),
+        { type: 'turn/end', time: 1500, data: { turn: 5, reason: { kind: 'interrupted' } } },
+      ];
+      const agent = makeLiveInboxAgent(f.bus, 'session-rq', log, [u1, u2]);
+      f.agents.set('session-rq', agent);
+      f.events.set('session-rq', log);
+      f.write({ sessions: ['session-rq'], message: '继续' });
+      const res = await processResumeRequest({ ctx: f.ctx, directory: f.directory });
+      assert.equal(res.sessions[0].status, 'resumed');
+      assert.equal(agent.claimedTurns[0].claimed[0].source?.via, 'codex-conductor');
+      assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), ['u1', 'u2']);
+    }
+
+    // 2. reload resume via registerResumeRequests
+    {
+      const f = fixture(t, 'autoresume');
+      const now = Date.now();
+      const u1 = userMsg('u-rel-1');
+      const u2 = userMsg('u-rel-2');
+      const log = [
+        { type: 'turn/start', time: now - 500, data: { turn: 7 } },
+        spliced('next-turn', 0, 0, [u1], undefined, now - 400),
+        spliced('next-turn', 1, 0, [u2], undefined, now - 300),
+        { type: 'turn/end', time: now - 100, data: { turn: 7, reason: { kind: 'interrupted' } } },
+      ];
+      const agent = makeLiveInboxAgent(f.bus, 'session-rel', log, [u1, u2]);
+      f.agents.set('session-rel', agent);
+      f.rawEvents.set('session-rel', log);
+      f.events.set('session-rel', log);
+      fs.writeFileSync(f.file('autoresume-state.json'), JSON.stringify({
+        hostProcess,
+        resumed: [],
+        reload: { hostProcess, unloadedAt: now - 50, pending: { 'session-rel': { at: now - 50, turn: 7 } }, submitted: {} },
+      }));
+      registerResumeRequests({
+        ctx: f.ctx, directory: f.directory,
+        autoResume: { ...f.autoResume, delaySeconds: 600, reloadDelaySeconds: 0.01 },
+      });
+      for (const cb of f.readyCallbacks) cb();
+      await new Promise(r => setTimeout(r, 80));
+      assert.equal(agent.claimedTurns.length, 1);
+      assert.equal(agent.claimedTurns[0].claimed[0].source?.via, 'codex-conductor-auto-resume');
+      assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), ['u-rel-1', 'u-rel-2']);
+    }
+  });
+
+  test('restart-queue FP1: processSendRequest never jumps ahead of queued user messages (business messages keep queue order)', async t => {
+    // 1. Even on an interrupted idle session, send-request appends to tail (does not reorder)
+    {
+      const f = fixture(t, 'send');
+      const u1 = userMsg('u1', 'first queued');
+      const u2 = userMsg('u2', 'second queued');
+      const log = [
+        { type: 'turn/start', time: 1000, data: { turn: 5 } },
+        spliced('next-turn', 0, 0, [u1], undefined, 1100),
+        spliced('next-turn', 1, 0, [u2], undefined, 1200),
+        { type: 'turn/end', time: 1500, data: { turn: 5, reason: { kind: 'interrupted' } } },
+      ];
+      const agent = makeLiveInboxAgent(f.bus, 'session-send-biz', log, [u1, u2]);
+      f.agents.set('session-send-biz', agent);
+      f.events.set('session-send-biz', log);
+      f.write({ sessionId: 'session-send-biz', message: '新的业务指令' });
+      const res = await processSendRequest({ ctx: f.ctx, directory: f.directory });
+      assert.equal(res.status, 'sent');
+      assert.equal(agent.claimedTurns[0].claimed[0].id, 'u1', 'send-request must not jump ahead of queued user messages');
+      assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), ['u2', res.message_id]);
+    }
+
+    // 2. Normal send-request with whenRunning: queue while running appends to tail
+    {
+      const f = fixture(t, 'send');
+      const u1 = userMsg('u1');
+      const log = [
+        { type: 'turn/start', time: 1000, data: { turn: 5 } },
+        spliced('next-turn', 0, 0, [u1], undefined, 1100),
+      ];
+      const agent = makeLiveInboxAgent(f.bus, 'session-normal', log, [u1]);
+      agent.status = 'running';
+      f.agents.set('session-normal', agent);
+      f.events.set('session-normal', log);
+      f.write({ sessionId: 'session-normal', message: 'follow-up', whenRunning: 'queue' });
+      const res = await processSendRequest({ ctx: f.ctx, directory: f.directory });
+      assert.equal(res.status, 'sent');
+      assert.equal(res.reason, 'message_queued');
+      assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), ['u1', res.message_id]);
+    }
+  });
+
+  test('restart-queue FP2: tool-jobs notice moves ahead of pre-restart queued user messages (including non-conductor via) and attaches continuation once', async t => {
+    assert.equal(typeof resumeMod.createRestartQueueGuard, 'function', 'createRestartQueueGuard must be exported');
+    const bus = new EventEmitter();
+    const ctx = {
+      on: (ev, fn) => { bus.on(ev, fn); return () => bus.off(ev, fn); },
+      effect: () => {},
+    };
+    const guard = resumeMod.createRestartQueueGuard({
+      continuationMessage: 'Harness 已重启，接着上次中断的地方继续。',
+    });
+    guard.attachLive(ctx);
+
+    const uBridge = userMsg('u-bridge', 'from mobile gateway', { via: 'mobile-gateway' });
+    const uPlain = userMsg('u-plain', 'plain web queued');
+    const log = [
+      { type: 'turn/start', time: 1000, data: { turn: 67 } },
+      spliced('next-turn', 0, 0, [uBridge], undefined, 1100),
+      spliced('next-turn', 1, 0, [uPlain], undefined, 1200),
+      { type: 'turn/end', time: 1500, data: { turn: 67, reason: { kind: 'interrupted' } } },
+    ];
+    const agent = makeLiveInboxAgent(bus, 'session-559f', log, [uBridge, uPlain]);
+    const n1 = noticeMsg('n1', 'codex-job-1');
+    agent.followup(n1);
+
+    // n1 must have moved ahead of [uBridge, uPlain] BEFORE wakeDriver claimed next-turn[0]
+    assert.equal(agent.claimedTurns.length, 1);
+    assert.equal(agent.claimedTurns[0].claimed[0].id, 'n1');
+    assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), ['u-bridge', 'u-plain']);
+
+    // pre-step on step 1 with only tool-jobs notice prepends continuation prompt
+    const decision = await guard.onPreStep(
+      { agent, turn: 68, step: 1, messages: [n1] },
+      async () => ({ kind: 'enter', messages: [n1] }),
+    );
+    assert.equal(decision.kind, 'enter');
+    assert.equal(decision.messages.length, 2);
+    assert.equal(decision.messages[0].source?.via, 'codex-conductor-auto-resume');
+    assert.equal(decision.messages[1].id, 'n1');
+  });
+
+  test('restart-queue FP2: no double continuation when step 1 already has any continuation message (including via=codex-conductor)', async t => {
+    assert.equal(typeof resumeMod.createRestartQueueGuard, 'function', 'createRestartQueueGuard must be exported');
+    const bus = new EventEmitter();
+    const guard = resumeMod.createRestartQueueGuard({
+      continuationMessage: 'Harness 已重启，接着上次中断的地方继续。',
+    });
+    const u1 = userMsg('u1');
+    const log = [
+      { type: 'turn/start', time: 1000, data: { turn: 10 } },
+      spliced('next-turn', 0, 0, [u1], undefined, 1100),
+      { type: 'turn/end', time: 1500, data: { turn: 10, reason: { kind: 'interrupted' } } },
+      { type: 'turn/start', time: 2000, data: { turn: 11 } },
+    ];
+    const agent = makeLiveInboxAgent(bus, 'session-nodup', log, [u1], { autoClaimOnWake: false });
+    const n1 = noticeMsg('n1');
+    const existingContinuations = [
+      { id: 'c-conductor', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user', via: 'codex-conductor' } },
+      { id: 'c-auto', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user', via: 'codex-conductor-auto-resume' } },
+      { id: 'c-plugin', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'plugin:dsh-client-auto-continue' } },
+      goalMsg('c-goal'),
+    ];
+    for (const cont of existingContinuations) {
+      const dec = await guard.onPreStep(
+        { agent, turn: 11, step: 1, messages: [cont, n1] },
+        async () => ({ kind: 'enter', messages: [cont, n1] }),
+      );
+      assert.deepEqual(dec.messages.map(m => m.id), [cont.id, 'n1'], `must not prepend duplicate continuation for ${cont.id}`);
+    }
+  });
+
+  test('restart-queue FP2: multiple tool-jobs notices keep arrival order ahead of queued user messages; user-stopped and normal sessions untouched', async t => {
+    assert.equal(typeof resumeMod.createRestartQueueGuard, 'function', 'createRestartQueueGuard must be exported');
+    const bus = new EventEmitter();
+    const ctx = {
+      on: (ev, fn) => { bus.on(ev, fn); return () => bus.off(ev, fn); },
+      effect: () => {},
+    };
+    const guard = resumeMod.createRestartQueueGuard({
+      continuationMessage: 'Harness 已重启，接着上次中断的地方继续。',
+    });
+    guard.attachLive(ctx);
+
+    // 1. Multiple notices arriving while idle/maintenance keep arrival order ahead of queued user messages
+    const u1 = userMsg('u1');
+    const u2 = userMsg('u2');
+    const log = [
+      { type: 'turn/start', time: 1000, data: { turn: 3 } },
+      spliced('next-turn', 0, 0, [u1], undefined, 1100),
+      spliced('next-turn', 1, 0, [u2], undefined, 1200),
+      { type: 'turn/end', time: 1500, data: { turn: 3, reason: { kind: 'interrupted' } } },
+    ];
+    const agent = makeLiveInboxAgent(bus, 'session-multi-n', log, [u1, u2], { autoClaimOnWake: false });
+    agent.followup(noticeMsg('n1', 'codex-1'));
+    agent.followup(noticeMsg('n2', 'codex-2'));
+    assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), ['n1', 'n2', 'u1', 'u2']);
+
+    // 2. User-stopped session: tool-jobs notice is NOT reordered
+    const uStop = userMsg('u-stop');
+    const stopLog = [
+      { type: 'turn/start', time: 1000, data: { turn: 3 } },
+      spliced('next-turn', 0, 0, [uStop], undefined, 1100),
+      { type: 'turn/end', time: 1500, data: { turn: 3, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    ];
+    const aStop = makeLiveInboxAgent(bus, 'session-stopped', stopLog, [uStop], { autoClaimOnWake: false });
+    aStop.followup(noticeMsg('n-stop', 'codex-3'));
+    assert.deepEqual(aStop.inbox.nextTurn.map(m => m.id), ['u-stop', 'n-stop']);
+
+    // 3. Post-restart fresh user message (queued AFTER interrupted turn/end): notice is NOT reordered ahead of it
+    const uFresh = userMsg('u-fresh');
+    const freshLog = [
+      { type: 'turn/start', time: 1000, data: { turn: 82 } },
+      { type: 'turn/end', time: 1500, data: { turn: 82, reason: { kind: 'interrupted' } } },
+      { type: 'session/end-seed', time: 2000, data: {} },
+      spliced('next-turn', 0, 0, [uFresh], undefined, 2500),
+    ];
+    const aFresh = makeLiveInboxAgent(bus, 'session-fresh', freshLog, [uFresh], { autoClaimOnWake: false });
+    aFresh.followup(noticeMsg('n-fresh', 'codex-4'));
+    assert.deepEqual(aFresh.inbox.nextTurn.map(m => m.id), ['u-fresh', 'n-fresh']);
+  });
+
+  test('restart-queue invariant: plugin never removes/clears/prepends any user message and never strips user messages from decision.messages', async t => {
+    assert.equal(typeof resumeMod.createRestartQueueGuard, 'function', 'createRestartQueueGuard must be exported');
+    const f = fixture(t, 'resume');
+    const guard = resumeMod.createRestartQueueGuard({
+      continuationMessage: 'Harness 已重启，接着上次中断的地方继续。',
+    });
+    const ctxWithDispose = {
+      ...f.ctx,
+      on: (ev, fn) => { f.bus.on(ev, fn); return () => f.bus.off(ev, fn); },
+    };
+    guard.attachLive(ctxWithDispose);
+
+    const u1 = userMsg('u-inv-1', 'user one');
+    const u2 = userMsg('u-inv-2', 'user two', { via: 'mobile-gateway' });
+    const userIds = new Set([u1.id, u2.id]);
+    const log = [
+      { type: 'turn/start', time: 1000, data: { turn: 20 } },
+      spliced('next-turn', 0, 0, [u1], undefined, 1100),
+      spliced('next-turn', 1, 0, [u2], undefined, 1200),
+      { type: 'turn/end', time: 1500, data: { turn: 20, reason: { kind: 'interrupted' } } },
+    ];
+    const agent = makeLiveInboxAgent(f.bus, 'session-inv', log, [u1, u2], { autoClaimOnWake: false });
+    f.agents.set('session-inv', agent);
+    f.events.set('session-inv', log);
+
+    // Trigger FP2 (tool-jobs notice) and FP1 (resume-request)
+    agent.followup(noticeMsg('n-inv', 'codex-inv'));
+    f.write({ sessions: ['session-inv'], message: '继续' });
+    await processResumeRequest({ ctx: ctxWithDispose, directory: f.directory });
+
+    // Trigger onPreStep with a user message directly in step.messages: must pass through untouched!
+    log.push({ type: 'turn/start', time: 2000, data: { turn: 21 } });
+    const dec = await guard.onPreStep(
+      { agent, turn: 21, step: 1, messages: [u1] },
+      async () => ({ kind: 'enter', messages: [u1] }),
+    );
+    assert.deepEqual(dec.messages.map(m => m.id), ['u-inv-1'], 'user message must never be stripped from decision.messages');
+
+    // Verify NO inbox mutation ever removed, cleared, or prepended a user message ID
+    for (const mut of agent.inboxMutations) {
+      assert.notEqual(mut.op, 'clear', 'must never call inbox.clear()');
+      if (mut.op === 'remove' || mut.op === 'prepend') {
+        assert.equal(userIds.has(mut.id), false, `must never ${mut.op} user message ${mut.id}`);
+      }
+      if (mut.op === 'splice') {
+        for (const id of [...mut.removed, ...mut.inserted]) {
+          assert.equal(userIds.has(id), false, `must never splice user message ${id}`);
+        }
+      }
+    }
+    // Verify no deferred-queued-messages.json file is created
+    assert.equal(fs.existsSync(path.join(f.directory, 'deferred-queued-messages.json')), false);
+  });
+
+  test('restart-queue goal safety: reordering tool-jobs notice or conductor continuation never cancels or pauses a goal round attempt', async t => {
+    assert.equal(typeof resumeMod.createRestartQueueGuard, 'function', 'createRestartQueueGuard must be exported');
+    const f = fixture(t, 'resume');
+    const ctxWithDispose = {
+      ...f.ctx,
+      on: (ev, fn) => { f.bus.on(ev, fn); return () => f.bus.off(ev, fn); },
+    };
+    const guard = resumeMod.createRestartQueueGuard({
+      continuationMessage: 'Harness 已重启，接着上次中断的地方继续。',
+    });
+    guard.attachLive(ctxWithDispose);
+
+    // Simulate dsh-goal-round-driver's exact attempt cancellation & pause observer
+    const g1 = goalMsg('g-round-1', 'goal-42', 3, 1);
+    const attempt = { goalId: 'goal-42', revision: 3, round: 1, messageId: g1.id, phase: 'queued', cancelled: false };
+    let goalPaused = false;
+    f.bus.on('agent/inbox/discarded', ({ message }) => {
+      if (message?.source?.kind === 'goal' && message.source.goalId === attempt.goalId &&
+          message.source.revision === attempt.revision && message.source.round === attempt.round) {
+        attempt.cancelled = true;
+      }
+    });
+    const checkGoalIdle = () => {
+      if (attempt.cancelled) goalPaused = true;
+    };
+
+    const u1 = userMsg('u-g1');
+    const log = [
+      { type: 'turn/start', time: 1000, data: { turn: 9 } },
+      spliced('next-turn', 0, 0, [u1], undefined, 1100),
+      { type: 'turn/end', time: 1500, data: { turn: 9, reason: { kind: 'interrupted' } } },
+    ];
+    // Case A: goal round is already at head [g1, u1], tool-jobs notice arrives at tail
+    const agent = makeLiveInboxAgent(f.bus, 'session-goal-safe', log, [g1, u1], { autoClaimOnWake: false });
+    f.agents.set('session-goal-safe', agent);
+    f.events.set('session-goal-safe', log);
+
+    const n1 = noticeMsg('n-g1', 'codex-g1');
+    agent.followup(n1);
+    // g1 stays at index 0, n1 moves ahead of u1 -> [g1, n1, u1]
+    assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), ['g-round-1', 'n-g1', 'u-g1']);
+
+    // Case B: resume-request arrives while [g1, n1, u1] are in nextTurn (no disarmed goal service entry so it uses followup)
+    f.write({ sessions: ['session-goal-safe'], message: '继续' });
+    const res = await processResumeRequest({ ctx: ctxWithDispose, directory: f.directory });
+    assert.equal(res.sessions[0].status, 'resumed');
+    // g1 MUST remain at index 0 and MUST NOT be discarded or cancelled
+    assert.equal(agent.inbox.nextTurn[0].id, 'g-round-1');
+    assert.ok(agent.inbox.nextTurn.findIndex(m => m.source?.via === 'codex-conductor') < agent.inbox.nextTurn.findIndex(m => m.id === 'u-g1'));
+
+    checkGoalIdle();
+    assert.equal(attempt.cancelled, false, 'goal round attempt must never be marked cancelled');
+    assert.equal(goalPaused, false, 'goal must never be paused');
+  });
+
+  test('restart-queue attachLive: re-attaching after dispose keeps listener active across dependency reload', async t => {
+    assert.equal(typeof resumeMod.createRestartQueueGuard, 'function', 'createRestartQueueGuard must be exported');
+    const bus1 = new EventEmitter();
+    const bus2 = new EventEmitter();
+    const makeCtx = (bus) => ({
+      on: (ev, fn) => { bus.on(ev, fn); return () => bus.off(ev, fn); },
+      effect: () => {},
+    });
+    const guard = resumeMod.createRestartQueueGuard({
+      continuationMessage: 'Harness 已重启，接着上次中断的地方继续。',
+    });
+
+    const dispose1 = guard.attachLive(makeCtx(bus1));
+    dispose1();
+    // Re-attach on a fresh context (simulating ctx.inject service reload)
+    const dispose2 = guard.attachLive(makeCtx(bus2));
+    t.after(() => dispose2());
+
+    // Old bus1 must no longer reorder
+    const uOld = userMsg('u-old');
+    const logOld = [
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      spliced('next-turn', 0, 0, [uOld], undefined, 1100),
+      { type: 'turn/end', time: 1500, data: { turn: 1, reason: { kind: 'interrupted' } } },
+    ];
+    const aOld = makeLiveInboxAgent(bus1, 'session-old-bus', logOld, [uOld], { autoClaimOnWake: false });
+    aOld.followup(noticeMsg('n-old'));
+    assert.deepEqual(aOld.inbox.nextTurn.map(m => m.id), ['u-old', 'n-old']);
+
+    // New bus2 MUST actively reorder tool-jobs notice ahead of queued user message!
+    const uNew = userMsg('u-new');
+    const logNew = [
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      spliced('next-turn', 0, 0, [uNew], undefined, 1100),
+      { type: 'turn/end', time: 1500, data: { turn: 1, reason: { kind: 'interrupted' } } },
+    ];
+    const aNew = makeLiveInboxAgent(bus2, 'session-new-bus', logNew, [uNew], { autoClaimOnWake: false });
+    aNew.followup(noticeMsg('n-new'));
+    assert.deepEqual(aNew.inbox.nextTurn.map(m => m.id), ['n-new', 'u-new']);
   });
 }
