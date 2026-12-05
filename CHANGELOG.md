@@ -2,6 +2,8 @@
 
 [English](#english)
 
+`0.9.246` 重启后排队消息顺序保护（PR #187）：宿主重启后，本插件的自动续接、热重载续接与 `resume-request` 续接消息自动排在重启前用户排队消息之前（不越过已在队首的 `goal` 或其他续接消息）；重启后空闲会话若先收到 `tool-jobs` 后台任务完成通知，通知会按到达顺序移到首个重启前用户排队消息之前，并在该回合第 1 步尚未含续接消息时前置一条续接说明；重启前用户消息同时覆盖带非本插件 `via` 的手机网关/桥接消息，且本插件在任何路径都不移除、清空、前置或从 `decision.messages` 剔除用户消息，也不影响 `goal` 回合驱动；`send-request` 维持原队尾顺序不插队。
+
 `0.9.245` 批量派单、空闲槽位提示与核验提速（PR #185）：新增 `codex_run_batch` 批量派单工具（支持单次 1~8 张任务，完整复用 `codex_run` 预检、护栏与写锁排队提示）；当仍有空闲 Gemini 槽位（`K > 0`）时在派单、状态与完成回执末尾提示剩余空闲槽位数；`verificationTask` 改为优先基于 `diff.patch` 与 `worktree_base..worktree_commit` 做改动差异核验并输出逐条是否清单；新增 `autoVerify.riskTier`（默认 `true`）按风险分级跳过只读及低风险文档/数据单的自动核验（允许规划端直接 `codex_review` 结案，代码/配置/测试/高风险及 `must_verify` 仍强制自动核验），并新增 `autoVerify.riskTierSample`（默认 `0.34`）按 `job_id` 确定性抽检，在指标台账记录 `risk_tier_sampled` 并在 `tools/dispatch_stats.py` 汇总抽检通过率。
 
 `0.9.244` 每张写入单独立 git worktree 池（PR #182）：新增 `worktree.perJob`（默认 `false`）与 `worktree.maxJobPool`（默认 `6`），将同一会话内不重叠的写入任务分配至独立槽位（`_j/<n>` + `job/<tag>/<short_id>`）并行执行，状态持久化在 `job-worktrees.json`；完成后通过 `settleJobWorktree` 幂等自动合回会话 worktree（支持 `ff-only` / `merge-tree` + `commit-tree` 及冲突保留与 Windows `EBUSY` 重试），支持基于提交快照的独立核验与统一槽位对账，runner 将逻辑写锁映射到会话 worktree 并处理 Windows 8.3 短路径与 junction 规范化。Runner 速度台账与报表工具（PR #183）：在 `write_result`、`write_task_result`、`review_job` 后追加写入只增不删的月度 JSONL 指标台账（`HOME/metrics/jobs-YYYYMM.jsonl`、`reviews-YYYYMM.jsonl`），豁免自动清理且不影响主流程；新增 `tools/dispatch_stats.py` 命令行报表与历史回填（`backfill`）工具，支持分引擎/模型/任务类型的 p50/p90 墙钟与纯执行耗时、吞吐、排队、并发、返工率、失败分类及版本/时段对比。
@@ -383,6 +385,8 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.246` Post-restart queued-message ordering protection (PR #187): after a host restart, conductor's automatic, reload, and `resume-request` continuation messages are placed ahead of pre-restart queued user messages (without displacing an existing `goal` or continuation message at the head); when a `tool-jobs` completion notice wakes an interrupted idle session, the notice is moved ahead of the first pre-restart queued user message in arrival order and step 1 prepends a single continuation prompt if no continuation is already present; pre-restart user messages include non-conductor `via` gateway/bridge messages, the plugin never removes, clears, prepends, or strips any user message or disrupts the goal round driver, and `send-request` preserves its original tail-append order without jumping ahead.
 
 `0.9.245` Batch dispatch, idle Gemini slot hints, diff-first verification, and risk-tiered autoVerify (PR #185): adds `codex_run_batch` to dispatch 1–8 tasks in a single call while preserving all `codex_run` preflight guards and write-lock queueing notes; appends an idle Gemini slot hint to dispatch, status, and completion receipts whenever free slots remain (`K > 0`); updates `verificationTask` to be diff-first using `diff.patch` and `worktree_base..worktree_commit` with a yes/no checklist; adds `autoVerify.riskTier` (default `true`) to skip automatic verification for read-only and low-risk doc/data jobs with planner-level `codex_review` closeout (while keeping code, config, tests, high-risk, and `must_verify` jobs verified) and `autoVerify.riskTierSample` (default `0.34`) for deterministic `job_id`-hashed quality sampling, recording `risk_tier_sampled` in the metrics ledger and reporting sample pass-rate stats in `tools/dispatch_stats.py`.
 
