@@ -4326,6 +4326,7 @@ def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
         "thread_id": result.get("conversation_id") or result.get("thread_id") or task.get("resume"),
         "speculative_on": speculative_on,
         "ab": bool(routing.get("ab") is True),
+        "risk_tier_sampled": bool(routing.get("risk_tier_sampled") is True or context.get("risk_tier_sampled") is True),
         "started_at": started_at,
         "finished_at": finished_at,
         "first_running_at": timings["first_running_at"] if timings is not None else None,

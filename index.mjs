@@ -228,7 +228,7 @@ const DEFAULTS = {
   // independent 需独立依据（核验任务、后续轮次或用户确认）；planner 规划端自己的非照抄证据即可；off 不查
   closeoutEvidence: 'independent',
   acceptOpenEvidence: 'strict',
-  autoVerify: { mode: 'flagged', riskTier: true },
+  autoVerify: { mode: 'flagged', riskTier: true, riskTierSample: 0.34 },
   // 报告只是停下来等规划端回答（阻塞全是 user_input / task_conflict、没有 not_met）时不自动核验；false 照旧核验
   autoVerifySkipQuestions: true,
   // codex_continue（不带 answers）续接的原线程上一次请求超过这么多输入 token 时，改开新线程并附上轮交接内容；0 总是沿用原线程
@@ -1780,7 +1780,7 @@ function settings(config, logger) {
   }));
   const rawAutoVerify = config.autoVerify;
   if (typeof rawAutoVerify === 'string') {
-    config.autoVerify = { mode: rawAutoVerify, riskTier: DEFAULTS.autoVerify.riskTier };
+    config.autoVerify = { mode: rawAutoVerify, riskTier: DEFAULTS.autoVerify.riskTier, riskTierSample: DEFAULTS.autoVerify.riskTierSample };
   } else {
     for (const key of Object.keys(rawAutoVerify)) {
       if (Object.hasOwn(DEFAULTS.autoVerify, key)) continue;
@@ -1789,7 +1789,9 @@ function settings(config, logger) {
     }
     config.autoVerify = Object.fromEntries(Object.entries(DEFAULTS.autoVerify).map(([key, fallback]) => {
       const value = rawAutoVerify[key];
-      const valid = key === 'mode' ? ['off', 'flagged'].includes(value) : typeof value === 'boolean';
+      const valid = key === 'mode' ? ['off', 'flagged'].includes(value)
+        : key === 'riskTierSample' ? typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+        : typeof value === 'boolean';
       if (value !== undefined && !valid) logger?.warn?.(`[codex-conductor] 忽略无效的配置 autoVerify.${key}，使用默认值`);
       return [key, valid ? value : fallback];
     }));
@@ -1994,6 +1996,14 @@ export function autoVerifyRiskSkipReason(job) {
   return '';
 }
 
+export function riskTierSampled(jobId, sampleRate) {
+  if (typeof jobId !== 'string' || !jobId) return false;
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return false;
+  if (sampleRate >= 1) return true;
+  const fraction = createHash('sha256').update(jobId).digest().readUInt32BE(0) / 0x1_0000_0000;
+  return fraction < sampleRate;
+}
+
 const hostAutoVerifyScans = globalThis[Symbol.for('dsh-codex-conductor.autoVerifyScans')] ??= new Map();
 const automaticVerification = Symbol('automaticVerification');
 const verifyMetaSymbol = Symbol('verifyMeta');
@@ -2054,7 +2064,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const started = m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 : undefined;
     return started !== undefined && started + 14 * 3600 < since;
   };
-  const riskTierSkipped = (source) => cfg.autoVerify.mode !== 'off' && cfg.autoVerify.riskTier === true && Boolean(autoVerifyRiskSkipReason(source));
+  const riskTierSkipped = (source) => cfg.autoVerify.mode !== 'off' && cfg.autoVerify.riskTier === true &&
+    Boolean(autoVerifyRiskSkipReason(source)) && !riskTierSampled(source?.job_id, cfg.autoVerify.riskTierSample);
   const evidenceLevel = (source) => cfg.closeoutEvidence === 'independent' && (beforeCutoff(source, evidenceFrom) || riskTierSkipped(source))
     ? 'planner' : cfg.closeoutEvidence;
   const openEvidenceLevel = (source) => (beforeCutoff(source, acceptOpenFrom) || riskTierSkipped(source)) ? 'off' : cfg.acceptOpenEvidence;
@@ -2927,25 +2938,24 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 旧实例仍按 High 自动派了一单核验。卸载后不再自动派单，核验由新实例的补扫（加载时和各会话下一次调用工具时）接上。
   let disposed = false;
   ctx.effect?.(() => () => { disposed = true; });
+  const autoVerifyEligibleBase = (value) => Boolean(value.job_id && value.context?.owner && !value.context.verification_of &&
+    (value.execution_status ?? value.status) === 'completed' &&
+    value.verification_status === 'unreviewed' && value.report_status !== 'invalid' &&
+    !beforeCutoff(value, autoVerifyFrom) && validReport(value.report) &&
+    (flaggedCriteria(value).length || value.context.must_verify?.length) &&
+    !(cfg.autoVerifySkipQuestions && awaitingAnswers(value)));
   async function withAutoVerification(value, exec, { catchup = false } = {}) {
     if (cfg.autoVerify.mode === 'off' || disposed) return value;
     const id = value.job_id;
-    const riskCandidate = id && value.context?.owner && !value.context.verification_of &&
-      (value.execution_status ?? value.status) === 'completed' &&
-      value.verification_status === 'unreviewed' && value.report_status !== 'invalid' &&
-      !beforeCutoff(value, autoVerifyFrom) && validReport(value.report) &&
-      (flaggedCriteria(value).length || value.context.must_verify?.length) &&
-      !(cfg.autoVerifySkipQuestions && awaitingAnswers(value));
-    if (cfg.autoVerify.riskTier === true && riskCandidate) {
-      const riskReason = autoVerifyRiskSkipReason(value);
-      if (riskReason) {
-        if (catchup) return value;
-        const line = `按风险分级跳过自动核验（${riskReason}）。如仍需独立核验，规划器可手动调用 codex_verify ${id}。`;
-        return { ...value, auto_verify: { skipped: riskReason, risk_tier: 'low' },
-          next: [value.next, line].filter(Boolean).join('\n') };
-      }
+    const riskReason = cfg.autoVerify.riskTier === true && autoVerifyEligibleBase(value) ? autoVerifyRiskSkipReason(value) : '';
+    const sampledByRiskTier = Boolean(riskReason) && riskTierSampled(id, cfg.autoVerify.riskTierSample);
+    if (riskReason && !sampledByRiskTier) {
+      if (catchup) return value;
+      const line = `按风险分级跳过自动核验（${riskReason}）。如仍需独立核验，规划器可手动调用 codex_verify ${id}。`;
+      return { ...value, auto_verify: { skipped: riskReason, risk_tier: 'low' },
+        next: [value.next, line].filter(Boolean).join('\n') };
     }
-    if (!eligibleForAutoVerification(value)) return value;
+    if (!sampledByRiskTier && !eligibleForAutoVerification(value)) return value;
     if (!flaggedCriteria(value).length && await verifiedUnchangedParent(value, exec?.signal)) return value;
     const owner = lastSuccessor(aliases, value.context.owner) ?? value.context.owner;
     const ownerAgent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
@@ -2978,7 +2988,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           // 派单前再查一次最新状态，避免复用过时的终态快照给已人工复核的原单重复派核验。
           const current = await conductor.waitJob(id, 0);
           if (unknownState(current)) return skipped(current.error ?? current.error_kind ?? current.status, 'error');
-          if (!eligibleForAutoVerification(withReport(current))) return;
+          const refreshed = withReport(current);
+          const refreshedSampled = cfg.autoVerify.riskTier === true && autoVerifyEligibleBase(refreshed) &&
+            Boolean(autoVerifyRiskSkipReason(refreshed)) && riskTierSampled(id, cfg.autoVerify.riskTierSample);
+          if (!refreshedSampled && !eligibleForAutoVerification(refreshed)) return;
           if (cfg.verificationReuse && withoutVerificationProduct(current)) {
             const reason = `任务 ${id} 受阻，未记录改动或可核验结果。先解除阻塞。`;
             return { auto_verify: { skipped: reason }, line: reason };
@@ -2986,7 +2999,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           owner = lastSuccessor(aliases, current.context.owner) ?? current.context.owner;
           const agent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
           if (!Array.isArray(agent?.session?.log) || !automaticJobAllowed(agent, current)) return;
-          const verifyMeta = { otherRunningExec: false };
+          const verifyMeta = { otherRunningExec: false, riskTierSampled: refreshedSampled };
           const result = await verifyTool.execute({ job_id: id, wait_seconds: 0 }, { agent, [automaticVerification]: current, [verifyMetaSymbol]: verifyMeta });
           if (result.existing_verification) return catchup ? undefined : skipped(`已存在核验 ${result.job_id}（${result.status}）`);
           if (!result.job_id || unknownState(result)) return skipped(result.error ?? result.error_kind ?? result.status, 'error');
@@ -2997,12 +3010,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           const hasDeviations = Boolean(report?.deviations?.length || (current.out_of_scope ?? outOfScope(current, current.cwd, current.scope_paths))?.length);
           const canReviewNow = !mustVerifyCriteria(current).length && !flaggedCriteria(current).length &&
             !report?.blockers?.length && (!hasDeviations || canAnswer(agent?.session?.log ?? [], current, owner));
-          const autoLine = `插件已自动派出对 ${id} 的只读核验 ${result.job_id}` + (result.status === 'running'
+          const samplePrefix = refreshedSampled ? '风险分级抽检：本单照常核验。' : '';
+          const autoLine = `${samplePrefix}插件已自动派出对 ${id} 的只读核验 ${result.job_id}` + (result.status === 'running'
             ? `，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出（有依赖就填 builds_on，收尾护栏照常核对），不必等核验` +
               (canReviewNow ? `；也可以现在就记 codex_review ${id}。` : `；核验结束后再按结论记 codex_review ${id}。`)
             : `，状态 ${result.status}；核验结束后按结论记 codex_review ${id}。`);
           const line = prepend ? `${verifyContinueHint(result.job_id)}\n${autoLine}` : autoLine;
-          return { auto_verify: { job_id: result.job_id, status: result.status }, line, prepend };
+          return { auto_verify: { job_id: result.job_id, status: result.status, ...(refreshedSampled ? { risk_tier_sampled: true } : {}) }, line, prepend };
         } catch (error) {
           return skipped(errorText(error));
         }
@@ -5275,6 +5289,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const verifyCwd = verifySlot?.cwd ?? source.cwd;
     const verifyRouting = {
       ...(cfg.verificationReuse ? { verification_scope: verificationScope(source, args, excluded) } : {}),
+      ...(exec?.[verifyMetaSymbol]?.riskTierSampled === true ? { risk_tier_sampled: true } : {}),
       ...(verifySlot?.routing ?? {}),
     };
     let startAttempted = false;

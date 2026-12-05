@@ -402,6 +402,7 @@ def _build_record_from_job_dir(job_dir: Path) -> tuple[dict | None, list[dict]]:
         "thread_id": result.get("conversation_id") or result.get("thread_id") or task.get("resume"),
         "speculative_on": speculative_on,
         "ab": bool(routing.get("ab") is True),
+        "risk_tier_sampled": bool(routing.get("risk_tier_sampled") is True or context.get("risk_tier_sampled") is True),
         "started_at": started_at,
         "finished_at": finished_at,
         "first_running_at": timings["first_running_at"] if timings is not None else None,
@@ -548,6 +549,7 @@ def _build_record_from_listing_cache(cache_file: Path) -> tuple[dict | None, lis
         "thread_id": details.get("conversation_id") or details.get("thread_id"),
         "speculative_on": speculative_on,
         "ab": bool(routing.get("ab") is True),
+        "risk_tier_sampled": bool(routing.get("risk_tier_sampled") is True or context.get("risk_tier_sampled") is True),
         "started_at": started_at,
         "finished_at": finished_at,
         "first_running_at": None,
@@ -1017,6 +1019,30 @@ def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: 
         if revs_sorted[0].get("status") == "needs_changes":
             first_rejected += 1
 
+    # riskTier quality-sampled verification pass rate in window.
+    sample_verified = 0
+    sample_passed = 0
+    for j in win_jobs:
+        if j.get("job_kind") != "verify" or j.get("risk_tier_sampled") is not True:
+            continue
+        if j.get("status") != "completed":
+            continue
+        cc = j.get("criteria_counts")
+        rstat = j.get("report_status")
+        if isinstance(cc, dict) and rstat in ("valid", None):
+            sample_verified += 1
+            if (cc.get("not_met") or 0) == 0 and (cc.get("blocked") or 0) == 0:
+                sample_passed += 1
+            continue
+        target_id = j.get("verification_of")
+        revs = reviews_by_job.get(target_id) if target_id else None
+        if revs:
+            revs_sorted = sorted(revs, key=lambda r: (r.get("review_index") if r.get("review_index") is not None else 10**9,
+                                                      r.get("reviewed_at") or 0.0))
+            sample_verified += 1
+            if revs_sorted[-1].get("status") in ("verified", "accepted_deviations"):
+                sample_passed += 1
+
     return {
         "exec_non_infra_jobs": len(win_exec),
         "rework_jobs": rework_jobs,
@@ -1027,6 +1053,10 @@ def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: 
         "reviewed_exec_jobs": reviewed_exec,
         "first_review_rejected": first_rejected,
         "verify_rejection_rate": (first_rejected / reviewed_exec) if reviewed_exec else None,
+        "risk_tier_sample_verified": sample_verified,
+        "risk_tier_sample_passed": sample_passed,
+        "risk_tier_sample_failed": sample_verified - sample_passed,
+        "risk_tier_sample_pass_rate": (sample_passed / sample_verified) if sample_verified else None,
     }
 
 
@@ -1297,6 +1327,7 @@ def compute_window_summary(
         "queue_wait_total_s": queue["any_wait"]["total_wait_s"],
         "rework_job_rate": rework["rework_job_rate"],
         "verify_rejection_rate": rework["verify_rejection_rate"],
+        "risk_tier_sample_pass_rate": rework["risk_tier_sample_pass_rate"],
         "inflight_peak": conc["overall_inflight"]["peak"],
         "inflight_active_avg": conc["overall_inflight"]["active_avg"],
         "inflight_window_avg": conc["overall_inflight"]["window_avg"],
@@ -1414,6 +1445,7 @@ def compute_compare(all_jobs: list[dict], reviews: list[dict], compare_args: lis
         ("queue_trigger_rate", "Queue trigger rate", "pct"),
         ("rework_job_rate", "Rework job rate", "pct"),
         ("verify_rejection_rate", "Verify rejection rate", "pct"),
+        ("risk_tier_sample_pass_rate", "riskTier sample pass rate", "pct"),
         ("inflight_active_avg", "In-flight active avg conc", "float"),
         ("update_steps_events_mean", "update_steps events mean", "float"),
     ]
@@ -1722,6 +1754,8 @@ def render_report(report: dict, *, plain: bool = False) -> None:
              f"{rw['closing_chain_jobs']} jobs across {rw['closing_chains']} closing chains"],
             ["Verify rejection rate (1st review)", fmt_pct(rw["verify_rejection_rate"]),
              f"{rw['first_review_rejected']}/{rw['reviewed_exec_jobs']} reviewed exec jobs"],
+            ["riskTier sample verify pass rate", fmt_pct(rw["risk_tier_sample_pass_rate"]),
+             f"{rw['risk_tier_sample_passed']}/{rw['risk_tier_sample_verified']} sampled verify jobs"],
         ],
         plain=plain,
     )

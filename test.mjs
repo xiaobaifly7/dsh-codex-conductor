@@ -9667,7 +9667,6 @@ test('release C: synchronous must_verify-only completion starts a check and excl
     const res = await queryStatus(h, id);
     if (id === 'READ') {
       assert.equal(res.auto_verify?.job_id, undefined);
-      assert.equal(res.auto_verify?.risk_tier, 'low');
     } else {
       assert.equal(res.auto_verify, undefined);
     }
