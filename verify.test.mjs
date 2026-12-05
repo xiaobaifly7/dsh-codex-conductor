@@ -2093,6 +2093,8 @@ test('starting verification appends continue-dispatch hint only when no other ex
     report_status: 'valid',
     review_status: 'needs_attention',
     finished_at: Math.floor(Date.now() / 1000) + 60,
+    files_changed: [{ path: 'src/app.js' }],
+    write_paths: [],
     structured: {
       ...report(),
       criteria: [
@@ -2270,7 +2272,7 @@ test('parallel-nudge 2a: auto-verify receipt prioritizes codex_run and does not 
   assert.doesNotMatch(rMust.next, /现在就可以记 codex_review/);
   assert.match(rMust.next, /核验结束后再按结论记 codex_review SOURCE-1/);
 
-  // Case B: flagged (not_met) criterion -> must not prompt immediate codex_review before dispatch.
+  // Case B: flagged (not_met) criterion on a code-change job -> must not prompt immediate codex_review before dispatch.
   const flaggedSource = {
     ...sourceJob(),
     execution_status: 'completed',
@@ -2278,6 +2280,8 @@ test('parallel-nudge 2a: auto-verify receipt prioritizes codex_run and does not 
     report_status: 'valid',
     review_status: 'needs_attention',
     finished_at: nowS,
+    files_changed: [{ path: 'src/app.js' }],
+    write_paths: [],
     structured: {
       ...report(),
       criteria: [

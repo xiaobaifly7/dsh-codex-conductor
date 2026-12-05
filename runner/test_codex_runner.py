@@ -10529,6 +10529,112 @@ class MetricsLedgerTests(unittest.TestCase):
         import dispatch_stats
         dispatch_stats.run_selftest()
 
+    def test_risk_tier_sampled_metrics_and_dispatch_stats_pass_rate(self):
+        cr = self.runner
+        tools_dir = RUNNER.parent.parent / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import dispatch_stats
+
+        t0 = 1765000000.0
+        # 1. Sampled verify job that PASSED (not_met=0, blocked=0)
+        jd_pass = self.home / "jobs" / "20261206-010000-samp01"
+        jd_pass.mkdir(parents=True, exist_ok=True)
+        (jd_pass / "args.json").write_text(json.dumps({
+            "cwd": str(self.tmp),
+            "engine": "gemini",
+            "context": {
+                "owner": "sess-s",
+                "write": False,
+                "verification_of": "20261206-005900-exec01",
+                "routing": {"risk_tier_sampled": True},
+            },
+        }), encoding="utf-8")
+        res_pass = {
+            "status": "completed",
+            "started_at": t0,
+            "finished_at": t0 + 30.0,
+            "duration_s": 30.0,
+            "report_status": "valid",
+            "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0},
+        }
+        rec_pass = cr.build_job_metrics_record(jd_pass, res_pass)
+        self.assertIs(rec_pass.get("risk_tier_sampled"), True)
+
+        # 2. Sampled verify job that FAILED (not_met=1)
+        jd_fail = self.home / "jobs" / "20261206-010100-samp02"
+        jd_fail.mkdir(parents=True, exist_ok=True)
+        (jd_fail / "args.json").write_text(json.dumps({
+            "cwd": str(self.tmp),
+            "engine": "gemini",
+            "context": {
+                "owner": "sess-s",
+                "write": False,
+                "verification_of": "20261206-010030-exec02",
+                "routing": {"risk_tier_sampled": True},
+            },
+        }), encoding="utf-8")
+        res_fail = {
+            "status": "completed",
+            "started_at": t0 + 60.0,
+            "finished_at": t0 + 90.0,
+            "duration_s": 30.0,
+            "report_status": "valid",
+            "criteria_counts": {"met": 2, "not_met": 1, "blocked": 0},
+        }
+        rec_fail = cr.build_job_metrics_record(jd_fail, res_fail)
+        self.assertIs(rec_fail.get("risk_tier_sampled"), True)
+
+        # 3. Normal (non-sampled) verify job: must not be counted in risk_tier_sample stats
+        jd_norm = self.home / "jobs" / "20261206-010200-norm01"
+        jd_norm.mkdir(parents=True, exist_ok=True)
+        (jd_norm / "args.json").write_text(json.dumps({
+            "cwd": str(self.tmp),
+            "engine": "gemini",
+            "context": {
+                "owner": "sess-s",
+                "write": False,
+                "verification_of": "20261206-010130-exec03",
+            },
+        }), encoding="utf-8")
+        res_norm = {
+            "status": "completed",
+            "started_at": t0 + 120.0,
+            "finished_at": t0 + 150.0,
+            "duration_s": 30.0,
+            "report_status": "valid",
+            "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0},
+        }
+        rec_norm = cr.build_job_metrics_record(jd_norm, res_norm)
+        self.assertIs(rec_norm.get("risk_tier_sampled"), False)
+
+        # Backfill also preserves risk_tier_sampled
+        (jd_pass / "result.json").write_text(json.dumps(res_pass), encoding="utf-8")
+        bf_rec, _ = dispatch_stats._build_record_from_job_dir(jd_pass)
+        self.assertIs(bf_rec.get("risk_tier_sampled"), True)
+
+        # Report computes riskTier sample verify pass rate = 1/2 = 0.5 and renders it
+        rep = dispatch_stats.build_report(
+            [rec_pass, rec_fail, rec_norm],
+            [],
+            {},
+            now_ts=t0 + 600.0,
+            since_ts=t0 - 10.0,
+            until_ts=t0 + 600.0,
+            by="hour",
+        )
+        rw = rep["rework"]
+        self.assertEqual(rw["risk_tier_sample_verified"], 2)
+        self.assertEqual(rw["risk_tier_sample_passed"], 1)
+        self.assertAlmostEqual(rw["risk_tier_sample_pass_rate"], 0.5, places=6)
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            dispatch_stats.render_report(rep, plain=True)
+        rendered = buf.getvalue()
+        self.assertIn("riskTier", rendered)
+        self.assertIn("50.0%", rendered)
+
 
 class PerJobWorktreeTests(unittest.TestCase):
     def setUp(self):
