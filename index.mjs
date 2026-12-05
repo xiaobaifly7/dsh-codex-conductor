@@ -50,6 +50,7 @@ const { researchEngineTask, researchSocialTask, researchTask, missingResearchHea
   createdSince, acceptedReports, RESEARCH_TASK_RULES } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
+const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
 
 function errorText(value) {
@@ -2305,6 +2306,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const productJobs = new Map();
   // 交接后后继会话也是前任会话任务的归属方；没有交接记录时只认本会话。
   const aliases = createAliases(stateDirectory, { warn: message => ctx.logger?.warn?.(`[codex-conductor] ${message}`) });
+  const purposeStore = createPurposeStore(stateDirectory, { logger: ctx.logger });
+  const mergeHealthStore = createMergeHealthStore(stateDirectory, { logger: ctx.logger });
   const owns = (id, owner) => Boolean(id && owner) && aliases.owners(id).includes(owner);
   // 直接执行模式：用户在会话里用 /conductor direct on 打开后，该会话不受护栏、不注入规划要求，由 DeepSeek 自己动手。
   // 记在状态目录里，重启后保持；交接出的继任会话沿用前任的设置。
@@ -6364,6 +6367,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!p || !jobWorktreesFile) return undefined;
     return allJobSlots().find(s => s.path && withinReal(p, s.path));
   };
+  const resolveSlotSessionId = (slot) => {
+    if (slot?.session_owner) return slot.session_owner;
+    if (!slot?.repo || !slot?.conv_branch) return null;
+    const all = readWorktrees();
+    for (const [key, entry] of Object.entries(all)) {
+      if (entry?.branch === slot.conv_branch && sameRealPath(entry.repo, slot.repo)) {
+        const sep = key.indexOf('::');
+        if (sep > 0) return key.slice(0, sep);
+      }
+    }
+    return null;
+  };
   const saveJobSlot = (slot) => {
     const data = readJobWorktrees();
     let key = jobSlotKey(slot.repo, slot.slot_id);
@@ -6378,6 +6393,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     data.slots[key] = next;
     writeJobWorktrees(data);
     slotSeqByKey.set(canonicalSlotKey(slot.repo, slot.slot_id), ++slotMutationSeq);
+    mergeHealthStore.syncJobSlot(next, resolveSlotSessionId(next));
     return next;
   };
   const deleteJobSlotRecord = (repo, slotId) => {
@@ -6392,6 +6408,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     if (changed) writeJobWorktrees(data);
     slotSeqByKey.set(canonicalSlotKey(repo, slotId), ++slotMutationSeq);
+    mergeHealthStore.clearJobSlot(repo, slotId);
   };
 
   function toLogicalPath(p, routingOrSource = null) {
@@ -7093,6 +7110,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const outcome = await run;
       if (!fromReconcile && settledRepo) {
         await reconcileJobSlots({ repos: [settledRepo] }).catch(() => {});
+        await retryBlockedConversationMerges({ repos: [settledRepo] }).catch(() => {});
       }
       return outcome;
     } finally {
@@ -7247,7 +7265,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!targetRepos.length) return;
     if (!includeOrphans) {
       const hasNonIdle = targetRepos.some(r => repoJobSlots(r).some(s => s.status !== 'idle'));
-      if (!hasNonIdle) return;
+      const hasBlockedConv = mergeHealthStore.retryableConversationEntries(targetRepos).length > 0;
+      if (!hasNonIdle && !hasBlockedConv) return;
     }
 
     const executePass = async () => {
@@ -7263,7 +7282,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
       // 1. 锁外快照非 idle 槽位，按 job_id 精确查询 runner 状态，仅在存在无 job_id / pending 核验 / 孤儿检查时拉取分页列表。
       const snapshotNonIdle = targetRepos.flatMap(r => repoJobSlots(r).filter(s => s.status !== 'idle'));
-      if (!includeOrphans && !snapshotNonIdle.length) return;
+      if (!includeOrphans && !snapshotNonIdle.length) {
+        mergeHealthStore.syncFromJobWorktrees(allJobSlots(), resolveSlotSessionId);
+        await retryBlockedConversationMerges({ repos: targetRepos, signal }).catch(() => {});
+        return;
+      }
 
       const jobIdsToQuery = new Set();
       let needRunningList = Boolean(includeOrphans);
@@ -7703,6 +7726,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           await settleJobWorktree(target, undefined, { fromReconcile: true }).catch(() => {});
         }
       }
+      mergeHealthStore.syncFromJobWorktrees(allJobSlots(), resolveSlotSessionId);
+      await retryBlockedConversationMerges({ repos: targetRepos, signal }).catch(() => {});
     };
 
     const run = reconcileQueue.catch(() => {}).then(async () => {
@@ -7834,15 +7859,42 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         '写明由哪一单修正和那一单的核验依据。处理完才会自动合并。',
     ].filter(Boolean).join('') || undefined;
   }
-  async function mergeConversation(owner, found, signal) {
-    if (jobWorktreesFile) {
+  async function mergeConversation(owner, found, signal, { skipReconcile = false } = {}) {
+    if (jobWorktreesFile && !skipReconcile) {
       await reconcileJobSlots({ repos: [found.entry.repo], signal }).catch(() => {});
     }
     const waiting = await mergeGate(owner, found.entry, signal);
     if (waiting) return { line: waiting };
     const result = await withRepoLock(found.entry.repo, () => mergeWorktree(found.entry)).catch(error => ({ status: 'error', message: error.message }));
+    const line = mergeLine(found.entry, result);
     if (result.status !== 'nothing') saveWorktree(found.key, { ...found.entry, last_merge: { ...result, at: new Date().toISOString() } });
-    return { result, line: mergeLine(found.entry, result) };
+    if (['blocked', 'conflict', 'error'].includes(result.status)) {
+      mergeHealthStore.recordConversationMerge(owner, found.entry, result, line);
+    } else if (['merged', 'nothing'].includes(result.status)) {
+      mergeHealthStore.clearConversationMerge(owner, found.entry.repo, aliases.predecessors(owner));
+    }
+    return { result, line };
+  }
+  async function retryBlockedConversationMerges({ repos = null, signal = undefined } = {}) {
+    if (!worktreesFile || !cfg.worktree.repos.length) return;
+    const retryable = mergeHealthStore.retryableConversationEntries(repos);
+    if (!retryable.length) return;
+    const all = readWorktrees();
+    for (const item of retryable) {
+      if (signal?.aborted) break;
+      const latestOwner = lastSuccessor(aliases, item.sessionId) || item.sessionId;
+      const ids = new Set([latestOwner, item.sessionId, ...aliases.predecessors(latestOwner)]);
+      const match = Object.entries(all).find(([key, entry]) =>
+        entry?.status === 'open' &&
+        ids.has(key.slice(0, key.indexOf('::'))) &&
+        sameRealPath(entry.repo, item.repo));
+      if (!match) {
+        mergeHealthStore.clearConversationMerge(item.sessionId, item.repo, [...ids]);
+        continue;
+      }
+      const [key, entry] = match;
+      await mergeConversation(latestOwner, { key, entry }, signal, { skipReconcile: true }).catch(() => {});
+    }
   }
   // codex_review 记为结案后调用：被审的单在本对话的某个 worktree 里时，满足闸门就合并。
   async function afterReview(owner, source, signal) {
@@ -7936,6 +7988,51 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   });
 
   registerTool({
+    name: 'codex_purpose',
+    description: '记录或更新本对话的一句话目的（限 18 个字以内），同时把 DSH 侧栏标题改为这个目的（不会再被自动标题覆盖）。' +
+      '开新对话首轮明确目的后、或对话目的调整时调用。',
+    presentCall: (a) => ({ card: 'generic', kind: 'execute', title: `记录对话目的${a?.purpose ? ` · ${String(a.purpose).slice(0, 18)}` : ''}` }),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        purpose: { type: 'string', description: '本对话的一句话目的，限 18 个字以内。' },
+      },
+      required: ['purpose'],
+    },
+    output: DATA_OUTPUT,
+    async execute(args, exec) {
+      const owner = exec?.agent?.id;
+      if (!owner || !stateDirectory) throw new Error('codex_purpose: 需要当前会话 ID 和插件状态目录');
+      const cleanPurpose = normalizePurpose(args?.purpose);
+      const cwd = exec?.agent?.session?.header?.cwd ?? ctx.get?.('sessions')?.get?.(owner)?.header?.cwd ?? '';
+      const { project } = findGitRoot(cwd);
+      const saved = purposeStore.set(owner, { purpose: cleanPurpose, project: project || null });
+      let renamed = false;
+      let renameError;
+      const controller = ctx.get?.('sessionController');
+      if (typeof controller?.rename === 'function') {
+        try {
+          await controller.rename({ sessionId: owner, title: saved.purpose });
+          renamed = true;
+        } catch (error) {
+          renameError = errorText(error);
+        }
+      }
+      return {
+        status: 'ok',
+        session_id: owner,
+        purpose: saved.purpose,
+        project: saved.project,
+        parentId: saved.parentId,
+        updatedAt: saved.updatedAt,
+        renamed,
+        ...(renameError ? { rename_error: renameError } : {}),
+      };
+    },
+  });
+
+  registerTool({
     name: 'codex_watch',
     description: '为当前会话登记安静的原生后台观察：attention 仅在失败、受阻、报告异常等重要变化时通知；all 也通知开始/正常完成。' +
       '空闲时只观察 Harness 内存任务表，不反复启动 Codex 或唤醒模型。首次符合条件的变化后结束，需要继续观察可再调用。' +
@@ -8005,6 +8102,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const { sessions, threshold } = history.snapshot();
       return autoHandover.snapshot(sessions, threshold);
     }, autoAnswer,
+    overview: ({ days, signal }) => buildWorkspaceOverview({
+      stateDirectory: stateDirectory ?? '', purposeStore, mergeHealthStore, aliases, ctx, conductor, days, signal,
+    }),
     answerHandover: async (id, accept) => {
       const value = autoHandover.answer(id, accept);
       // 会话此刻正停着（没有回合在跑）就不等下一个回合边界，马上按自动交接的流程走。
@@ -8691,7 +8791,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!record || record.pid === process.pid || pidReused(record.pid, record.loadedAt)) writeFileSync(loadedFile,
       JSON.stringify({ ...loadedIdentity, loadedAt: new Date().toISOString(), pid: process.pid, module: import.meta.url, workspaces: cfg.roots,
         ...(cfg.unknownConfig.length ? { unknownConfig: cfg.unknownConfig } : {}),
-        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_watch', 'codex_runtime',
+        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_purpose', 'codex_watch', 'codex_runtime',
           ...(cfg.gemini ? ['gemini_write', 'codex_model'] : []), ...(cfg.worktree.repos.length ? ['codex_worktree'] : [])],
         allowHostAccess: cfg.allowHostAccess === true, defaultHostAccess: cfg.defaultHostAccess === true,
         plannerAnswers: cfg.plannerAnswers === true,
@@ -8725,7 +8825,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     timer.unref?.();
     return () => clearInterval(timer);
   });
-  const handoverDeps = { directory: stateDirectory, aliases, since: closeoutFrom,
+  const handoverDeps = { directory: stateDirectory, aliases, purposeStore, since: closeoutFrom,
       allowed: (agent) => !history.observe(agent)?.userStopped,
       sessionJobs: (owner) => sessionJobs(owner), pendingOf: (jobs) => pendingCloseout(jobs, closeoutFrom, reworkFrom),
       disableAutoContinue: cfg.autoHandover.disableAutoContinue,
@@ -8756,18 +8856,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     void repairLinks({ registry: repairCtx.get('workspaceRegistry'), controller: repairCtx.get('sessionController'), aliases,
       directory: stateDirectory, logger: ctx.logger }).catch((error) => ctx.logger?.warn?.(`[codex-conductor] 旧交接修复失败：${errorText(error)}`));
   });
-  // 低频定期对账 per-job 槽位（每 2 分钟，由插件现有 ctx.effect 定时机制驱动，不另起常驻进程）。
-  if (jobWorktreesFile && cfg.worktree.repos.length) ctx.effect?.(() => {
+  // 低频定期对账 per-job 槽位与受阻对话合并（每 2 分钟，由插件现有 ctx.effect 定时机制驱动，不另起常驻进程）。
+  if ((jobWorktreesFile || worktreesFile) && cfg.worktree.repos.length) ctx.effect?.(() => {
     const timer = setInterval(() => {
       if (disposed || reconcileInFlight) return;
-      void reconcileJobSlots().catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 定期对账失败：${errorText(error)}`));
+      void (async () => {
+        if (jobWorktreesFile) {
+          await reconcileJobSlots().catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 定期对账失败：${errorText(error)}`));
+        } else {
+          await retryBlockedConversationMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻合并定期重试失败：${errorText(error)}`));
+        }
+      })();
     }, RECONCILE_INTERVAL_MS);
     timer.unref?.();
     return () => clearInterval(timer);
   });
-  if (parkedFile || cfg.autoVerify.mode !== 'off' || (jobWorktreesFile && cfg.worktree.repos.length)) void Promise.resolve().then(() => Promise.all([
+  if (parkedFile || cfg.autoVerify.mode !== 'off' || ((jobWorktreesFile || worktreesFile) && cfg.worktree.repos.length)) void Promise.resolve().then(() => Promise.all([
     scanParkedReviews().catch(parkedWarning),
     cfg.autoVerify.mode !== 'off' && scanAutoVerifications(2).catch(autoVerifyWarning),
     jobWorktreesFile && cfg.worktree.repos.length && reconcileJobSlots({ includeOrphans: true }).catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 启动对账失败：${errorText(error)}`)),
+    !jobWorktreesFile && worktreesFile && cfg.worktree.repos.length && retryBlockedConversationMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻合并启动重试失败：${errorText(error)}`)),
   ]));
 }

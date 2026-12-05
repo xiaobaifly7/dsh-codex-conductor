@@ -1,0 +1,507 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import {
+  buildWorkspaceOverview,
+  createMergeHealthStore,
+  createPurposeStore,
+  extractWaitingState,
+  normalizePurpose,
+  stripHandoverPrefix,
+} from './purpose.mjs';
+import { createAliases, handOver } from './handover.mjs';
+import { createPanelApi, PANEL_PATH, registerPanel } from './panel.mjs';
+import { apply } from './index.mjs';
+
+function makeTempDir(prefix) {
+  return mkdtempSync(path.join(tmpdir(), prefix));
+}
+
+function initGitRepo(dir) {
+  mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: dir, stdio: 'ignore' });
+  writeFileSync(path.join(dir, 'app.txt'), 'v1\n');
+  execFileSync('git', ['add', 'app.txt'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+}
+
+function writeProjcache(dshHome, sessionId, rows, identity = {}) {
+  const dir = path.join(dshHome, 'storages', 'session_projcache', 'sessions');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `${sessionId}.json`), JSON.stringify({
+    version: 7,
+    record: {
+      identity: { formatVersion: 4, createdAt: Date.now(), cwd: '', ...identity },
+      rows,
+    },
+  }));
+}
+
+test('purpose store validates 18-char limit, persists structure, and inherits across handover', () => {
+  const dir = makeTempDir('conductor-purpose-');
+  try {
+    const store = createPurposeStore(dir);
+    assert.equal(normalizePurpose('  修登录超时问题  '), '修登录超时问题');
+    assert.equal(normalizePurpose('一二三四五六七八九十一二三四五六七八'), '一二三四五六七八九十一二三四五六七八');
+    assert.throws(() => normalizePurpose(''), /不能为空/);
+    assert.throws(() => normalizePurpose('一二三四五六七八九十一二三四五六七八九'), /超过 18 个字上限/);
+
+    const saved = store.set('session-a1', {
+      purpose: '修复登录超时问题',
+      project: 'F:\\demo-repo',
+      parentId: 'session-root',
+    });
+    assert.equal(saved.purpose, '修复登录超时问题');
+    assert.equal(saved.project, 'F:/demo-repo');
+    assert.equal(saved.parentId, 'session-root');
+    assert.ok(saved.updatedAt);
+
+    const disk = JSON.parse(readFileSync(path.join(dir, 'session-purposes.json'), 'utf8'));
+    assert.equal(disk['session-a1'].purpose, '修复登录超时问题');
+    assert.equal(disk['session-a1'].project, 'F:/demo-repo');
+    assert.equal(disk['session-a1'].parentId, 'session-root');
+
+    const aliases = createAliases(dir);
+    aliases.link('session-a1', 'session-a2', { origin: 'test' });
+    const inherited = store.inherit('session-a1', 'session-a2', { aliases });
+    assert.equal(inherited.purpose, '修复登录超时问题');
+    assert.equal(inherited.project, 'F:/demo-repo');
+    assert.equal(inherited.parentId, 'session-root');
+    assert.equal(store.get('session-a2')?.purpose, '修复登录超时问题');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stripHandoverPrefix removes stacked handover prefixes cleanly', () => {
+  assert.equal(stripHandoverPrefix('[交接←9e8fa95d] Kali 虚拟机只读分析'), 'Kali 虚拟机只读分析');
+  assert.equal(stripHandoverPrefix('[已交接→559f9a4a] [交接←d104e7fe] 破甲能力评估'), '破甲能力评估');
+  assert.equal(stripHandoverPrefix('普通标题'), '普通标题');
+});
+
+test('extractWaitingState identifies active userQuestions even during openTurn and blocked goals', () => {
+  const asking = extractWaitingState({
+    turnBoundary: { val: { openTurnStartSeq: 120 } },
+    userQuestions: { val: { questions: { active: [{ callId: 'c1', state: 'open', questions: [{ id: 'q1', header: '确认部署方案', question: '是否发布？' }] }], settled: [] } } },
+    goal: { val: { current: { goal: { phase: 'active', objective: '发布新版' } } } },
+  }, { liveRunning: true, runningJobs: 0 });
+  assert.equal(asking.waiting, true);
+  assert.equal(asking.reason, '确认部署方案');
+
+  const blocked = extractWaitingState({
+    turnBoundary: { val: { openTurnStartSeq: null } },
+    userQuestions: { val: { questions: { active: [], settled: [] } } },
+    goal: { val: { current: { goal: { phase: 'blocked', blockedReason: { code: 'model-reported', message: '需要你确认范围' } } } } },
+  }, { liveRunning: false, runningJobs: 0 });
+  assert.equal(blocked.waiting, true);
+  assert.equal(blocked.reason, '需要你确认范围');
+
+  const running = extractWaitingState({
+    turnBoundary: { val: { openTurnStartSeq: 120 } },
+    userQuestions: { val: { questions: { active: [], settled: [] } } },
+    goal: { val: { current: { goal: { phase: 'active', objective: '跑任务' } } } },
+  }, { liveRunning: true, runningJobs: 2 });
+  assert.equal(running.waiting, false);
+  assert.equal(running.turnRunning, true);
+});
+
+test('buildWorkspaceOverview groups by project, folds handover chains, resolves purpose priority, statuses, unmerged commits and merge_health', async () => {
+  const root = makeTempDir('conductor-overview-');
+  try {
+    const stateDir = path.join(root, 'state');
+    const dshHome = path.join(root, 'home');
+    const gitRepo = path.join(root, 'repo-alpha');
+    const plainDir = path.join(root, 'notes-plain');
+    initGitRepo(gitRepo);
+    mkdirSync(plainDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+
+    const purposeStore = createPurposeStore(stateDir);
+    const mergeHealthStore = createMergeHealthStore(stateDir);
+    const aliases = createAliases(stateDir);
+
+    // Chain: s-old -> s-new (purpose set on s-old, inherited/resolved on s-new; has open worktree + blocked merge_health)
+    aliases.link('session-old1', 'session-new1', { origin: 'test' });
+    purposeStore.set('session-old1', { purpose: '重构鉴权中间件', project: gitRepo, parentId: null });
+    // Derived child conversation under session-new1 (purpose from Goal objective)
+    purposeStore.set('session-child1', { purpose: '补全鉴权单元测试', project: gitRepo, parentId: 'session-new1' });
+
+    // Persist worktree & job slot
+    writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+      [`session-old1::${gitRepo.toLowerCase().replace(/\\/g, '/')}`]: {
+        status: 'open',
+        repo: gitRepo,
+        path: path.join(root, 'wt', 'old1'),
+        branch: 'conv/old1',
+        base_branch: 'main',
+      },
+    }));
+    writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify({
+      slots: {
+        [`${gitRepo.toLowerCase().replace(/\\/g, '/')}::_j/1`]: {
+          slot_id: '_j/1',
+          repo: gitRepo,
+          path: path.join(root, 'wt', '_j', '1'),
+          status: 'retained',
+          retained_reason: 'ignored_clash',
+          conv_branch: 'conv/old1',
+          session_owner: 'session-old1',
+          branch: 'job/old1/1',
+          conflict_files: [],
+          updated_at: new Date().toISOString(),
+        },
+      },
+    }));
+    mergeHealthStore.recordConversationMerge('session-new1', {
+      repo: gitRepo, branch: 'conv/old1', base_branch: 'main',
+    }, { status: 'blocked', reason: 'checkout_dirty_overlap', files: ['src/auth.js'], count: 1 }, '原目录脏改动重叠');
+
+    const now = Date.now();
+    // session-old1 (handed over to session-new1, should fold)
+    writeProjcache(dshHome, 'session-old1', {
+      title: { val: '[已交接→new1] 旧标题' },
+      workingDirectory: { val: gitRepo },
+      turnBoundary: { val: { openTurnStartSeq: null } },
+      userQuestions: { val: { questions: { active: [], settled: [] } } },
+      sessionListMetadata: { val: { blank: false, lastPromptAt: now - 60_000 } },
+    }, { cwd: gitRepo });
+
+    // session-new1 (active running with 2 jobs + blocked merge_health)
+    writeProjcache(dshHome, 'session-new1', {
+      title: { val: '[交接←old1] 旧标题' },
+      workingDirectory: { val: gitRepo },
+      turnBoundary: { val: { openTurnStartSeq: 42 } },
+      userQuestions: { val: { questions: { active: [], settled: [] } } },
+      goal: { val: { current: { goal: { phase: 'active', objective: '应该被 codex_purpose 覆盖的目标' } } } },
+      sessionListMetadata: { val: { blank: false, lastPromptAt: now - 10_000 } },
+    }, { cwd: gitRepo });
+
+    // session-child1 (waiting on user question)
+    writeProjcache(dshHome, 'session-child1', {
+      title: { val: '子对话标题' },
+      workingDirectory: { val: gitRepo },
+      turnBoundary: { val: { openTurnStartSeq: 12 } },
+      userQuestions: { val: { questions: { active: [{ callId: 'c1', state: 'open', questions: [{ id: 'q1', header: '选择测试范围' }] }], settled: [] } } },
+      sessionListMetadata: { val: { blank: false, lastPromptAt: now - 5_000 } },
+    }, { cwd: gitRepo });
+
+    // session-goal-only (purpose from Goal objective, Goal complete -> done)
+    writeProjcache(dshHome, 'session-goal1', {
+      title: { val: '[交接←deadbeef] 杂乱标题' },
+      workingDirectory: { val: plainDir },
+      turnBoundary: { val: { openTurnStartSeq: null } },
+      userQuestions: { val: { questions: { active: [], settled: [] } } },
+      goal: { val: { current: { goal: { phase: 'complete', objective: '整理笔记清单\n更多细节' } } } },
+      sessionListMetadata: { val: { blank: false, lastPromptAt: now - 30_000 } },
+    }, { cwd: plainDir });
+
+    // session-title-only (purpose from stripped title, idle)
+    writeProjcache(dshHome, 'session-title1', {
+      title: { val: '[交接←abcd1234] 清理历史草稿' },
+      workingDirectory: { val: plainDir },
+      turnBoundary: { val: { openTurnStartSeq: null } },
+      userQuestions: { val: { questions: { active: [], settled: [] } } },
+      sessionListMetadata: { val: { blank: false, lastPromptAt: now - 40_000 } },
+    }, { cwd: plainDir });
+
+    const conductor = {
+      list: async () => ({
+        total: 2,
+        jobs: [
+          { job_id: 'j1', status: 'running', context: { owner: 'session-old1' } },
+          { job_id: 'j2', status: 'running', context: { owner: 'session-new1' } },
+        ],
+      }),
+    };
+
+    const revCountFn = async (_repo, base, branch) => (branch === 'conv/old1' ? 3 : branch === 'job/old1/1' ? 1 : 0);
+
+    const overview = await buildWorkspaceOverview({
+      stateDirectory: stateDir,
+      purposeStore,
+      mergeHealthStore,
+      aliases,
+      conductor,
+      dshHome,
+      revCountFn,
+    });
+
+    assert.equal(overview.projects.length, 2);
+    const gitGroup = overview.projects.find((p) => p.is_git);
+    const plainGroup = overview.projects.find((p) => !p.is_git);
+    assert.ok(gitGroup && plainGroup);
+
+    // Handover chain folded: session-old1 is NOT a separate row
+    const ids = gitGroup.conversations.map((c) => c.session_id);
+    assert.deepEqual(ids.sort(), ['session-child1', 'session-new1']);
+
+    const new1 = gitGroup.conversations.find((c) => c.session_id === 'session-new1');
+    assert.equal(new1.purpose, '重构鉴权中间件');
+    assert.equal(new1.purpose_source, 'codex_purpose');
+    assert.equal(new1.status, 'running');
+    assert.equal(new1.running_jobs, 2);
+    assert.equal(new1.unmerged_commits, 4); // 3 conv + 1 job slot
+    assert.equal(new1.merge_health.status, 'blocked');
+    assert.equal(new1.merge_health.reason, 'checkout_dirty_overlap');
+    assert.deepEqual(new1.merge_health.files, ['src/auth.js']);
+    assert.equal(new1.merge_health.issues.length, 2); // blocked conv merge + retained slot
+    assert.deepEqual(new1.predecessors, ['session-old1']);
+
+    const child1 = gitGroup.conversations.find((c) => c.session_id === 'session-child1');
+    assert.equal(child1.status, 'waiting');
+    assert.equal(child1.waiting_reason, '选择测试范围');
+    assert.equal(child1.parentId, 'session-new1');
+
+    const goal1 = plainGroup.conversations.find((c) => c.session_id === 'session-goal1');
+    assert.equal(goal1.purpose, '整理笔记清单');
+    assert.equal(goal1.purpose_source, 'goal');
+    assert.equal(goal1.status, 'done');
+
+    const title1 = plainGroup.conversations.find((c) => c.session_id === 'session-title1');
+    assert.equal(title1.purpose, '清理历史草稿');
+    assert.equal(title1.purpose_source, 'title');
+    assert.equal(title1.status, 'idle');
+
+    // Attention list includes waiting child1 + blocked new1
+    assert.equal(overview.attention.length, 2);
+    assert.ok(overview.attention.some((a) => a.session_id === 'session-child1' && a.attention_kind === 'waiting'));
+    assert.ok(overview.attention.some((a) => a.session_id === 'session-new1' && a.attention_kind === 'merge_health'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('panel API exposes GET /workspace/overview and validates days query param', async () => {
+  let received = null;
+  const api = createPanelApi({
+    cfg: {},
+    conductor: { list: async () => ({ total: 0, jobs: [] }) },
+    runtime: { execute: async () => ({}) },
+    overview: async ({ days }) => {
+      received = days;
+      return { generated_at: '2026-12-06T00:00:00.000Z', attention: [], projects: [] };
+    },
+  });
+
+  const res = await api('GET', `${PANEL_PATH}/workspace/overview`, { days: '7' });
+  assert.equal(received, 7);
+  assert.deepEqual(res.projects, []);
+
+  await assert.rejects(() => api('GET', `${PANEL_PATH}/workspace/overview`, { days: '0' }), /天数范围/);
+  await assert.rejects(() => api('POST', `${PANEL_PATH}/workspace/overview`, {}, {}), (e) => e.status === 405);
+
+  // Verify registerPanel applies same-origin connection.requestRejection to /workspace/overview
+  let handler;
+  let rejection = 403;
+  registerPanel({
+    ctx: {
+      inject: (_deps, fn) => fn({
+        get: (name) => name === 'webServer'
+          ? { register: (entry) => { handler = entry.handler; return () => {}; } }
+          : name === 'connection'
+            ? { requestRejection: () => rejection }
+            : undefined,
+      }),
+    },
+    cfg: {},
+    conductor: { list: async () => ({ total: 0, jobs: [] }) },
+    runtime: { execute: async () => ({}) },
+    overview: async () => ({ generated_at: '2026-12-06T00:00:00.000Z', attention: [], projects: [] }),
+  });
+  const callHttp = async () => {
+    let statusCode = 0, body = '';
+    const res = { statusCode: 0, setHeader() {}, end(s) { statusCode = this.statusCode; body = s; } };
+    await handler({ method: 'GET', url: `${PANEL_PATH}/workspace/overview`, headers: {} }, res);
+    return { statusCode, json: JSON.parse(body) };
+  };
+  assert.equal((await callHttp()).statusCode, 403);
+  rejection = undefined;
+  const okRes = await callHttp();
+  assert.equal(okRes.statusCode, 200);
+  assert.deepEqual(okRes.json.projects, []);
+});
+
+test('handOver inherits predecessor purpose into successor session and renames cleanly', async () => {
+  const dir = makeTempDir('conductor-handover-purpose-');
+  try {
+    const aliases = createAliases(dir);
+    const purposeStore = createPurposeStore(dir);
+    purposeStore.set('session-from1', { purpose: '排查网关超时', project: 'F:/gateway', parentId: 'session-root' });
+
+    const renamed = [];
+    const agentsMap = new Map();
+    const makeAgent = (id, title) => ({
+      id,
+      status: 'idle',
+      session: {
+        header: { id, cwd: 'F:/gateway' },
+        log: [{ type: 'session/title', data: { title } }],
+      },
+    });
+    agentsMap.set('session-from1', makeAgent('session-from1', '排查网关超时'));
+
+    const controller = {
+      resolveAgent: async (id) => ({ agent: agentsMap.get(id) }),
+      create: async () => {
+        const to = 'session-to1';
+        agentsMap.set(to, makeAgent(to, ''));
+        return { sessionId: to };
+      },
+      rename: async ({ sessionId, title }) => { renamed.push({ sessionId, title }); },
+      prompt: async () => ({}),
+    };
+    const ctx = {
+      get: (name) => ({
+        sessionController: controller,
+        agents: agentsMap,
+        goals: { get: () => null },
+        sessionQuery: { readSession: async () => ({ header: {}, events: [] }) },
+      })[name],
+    };
+
+    const res = await handOver(ctx, {
+      aliases,
+      purposeStore,
+      directory: dir,
+      sessionJobs: async () => [],
+      pendingOf: () => ({ unverified: [], needsChanges: [], unreviewed: [], running: [] }),
+      since: 0,
+      deliverWaitMs: 50,
+    }, { from: 'session-from1', origin: 'test', requestedAt: new Date().toISOString() });
+
+    assert.equal(res.status, 'handed_over');
+    assert.equal(res.steps.purpose, 'inherited');
+    assert.equal(purposeStore.get('session-to1')?.purpose, '排查网关超时');
+    assert.equal(purposeStore.get('session-to1')?.project, 'F:/gateway');
+    assert.equal(purposeStore.get('session-to1')?.parentId, 'session-root');
+    assert.ok(renamed.some((r) => r.sessionId === 'session-to1' && r.title === '排查网关超时'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codex_purpose tool records purpose + renames DSH title, and merge_health persists blocked merge and clears after recovery', async () => {
+  const root = makeTempDir('conductor-e2e-purpose-');
+  try {
+    const stateDir = path.join(root, 'state');
+    const repo = path.join(root, 'repo');
+    const wtRoot = path.join(root, 'wts');
+    initGitRepo(repo);
+
+    // Create a real conversation worktree with 1 commit modifying app.txt
+    const wtPath = path.join(wtRoot, 'repo', 'conv1');
+    mkdirSync(path.dirname(wtPath), { recursive: true });
+    execFileSync('git', ['worktree', 'add', '-b', 'conv/conv1', wtPath, 'main'], { cwd: repo, stdio: 'ignore' });
+    writeFileSync(path.join(wtPath, 'app.txt'), 'v2 from worktree\n');
+    execFileSync('git', ['add', 'app.txt'], { cwd: wtPath, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'worktree change'], { cwd: wtPath, stdio: 'ignore' });
+
+    mkdirSync(stateDir, { recursive: true });
+    const wtKey = `session-conv1::${repo.toLowerCase().replace(/\\/g, '/')}`;
+    writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+      [wtKey]: {
+        status: 'open',
+        repo,
+        path: wtPath,
+        branch: 'conv/conv1',
+        base_branch: 'main',
+        links: [],
+      },
+    }));
+
+    // Dirty the same file in main checkout to force checkout_dirty_overlap
+    writeFileSync(path.join(repo, 'app.txt'), 'local dirty edit\n');
+
+    const tools = new Map();
+    const renamed = [];
+    const intervals = [];
+    const ctx = {
+      tools: {
+        register: (def) => { tools.set(def.name, def); return () => tools.delete(def.name); },
+        guard: () => () => {},
+      },
+      on: () => () => {},
+      effect: (fn) => { const d = fn(); return () => d?.(); },
+      inject: () => () => {},
+      logger: { info: () => {}, warn: () => {} },
+      get: (name) => {
+        if (name === 'sessionController') return { rename: async (req) => { renamed.push(req); } };
+        if (name === 'sessions') return new Map([['session-conv1', { header: { id: 'session-conv1', cwd: repo } }]]);
+        return undefined;
+      },
+    };
+
+    const origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (fn, ms) => {
+      intervals.push({ fn, ms });
+      return { unref: () => {} };
+    };
+    const origClearInterval = globalThis.clearInterval;
+    globalThis.clearInterval = () => {};
+
+    try {
+      apply(ctx, {
+        stateDir,
+        workspaces: [repo],
+        worktree: { repos: [repo], root: wtRoot, perJob: false },
+      }, async () => ({ total: 0, next_offset: null, jobs: [] }));
+    } finally {
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+    }
+
+    // 1. Test codex_purpose tool
+    const purposeTool = tools.get('codex_purpose');
+    assert.ok(purposeTool, 'codex_purpose should be registered');
+    const pRes = await purposeTool.execute({ purpose: '改造合并健康监控' }, {
+      agent: { id: 'session-conv1', session: { header: { id: 'session-conv1', cwd: repo } } },
+    });
+    assert.equal(pRes.status, 'ok');
+    assert.equal(pRes.purpose, '改造合并健康监控');
+    assert.equal(pRes.renamed, true);
+    assert.equal(renamed.length, 1);
+    assert.deepEqual(renamed[0], { sessionId: 'session-conv1', title: '改造合并健康监控' });
+
+    const savedPurposes = JSON.parse(readFileSync(path.join(stateDir, 'session-purposes.json'), 'utf8'));
+    assert.equal(savedPurposes['session-conv1'].purpose, '改造合并健康监控');
+
+    // 2. Trigger codex_worktree merge while original repo is dirty -> blocked & persisted to merge-health.json
+    const wtTool = tools.get('codex_worktree');
+    assert.ok(wtTool, 'codex_worktree should be registered');
+    const blockedRes = await wtTool.execute({ action: 'merge' }, { agent: { id: 'session-conv1' } });
+    assert.equal(blockedRes.worktrees[0].status, 'blocked');
+    assert.equal(blockedRes.worktrees[0].reason, 'checkout_dirty_overlap');
+
+    const healthAfterBlock = JSON.parse(readFileSync(path.join(stateDir, 'merge-health.json'), 'utf8'));
+    const blockedEntries = Object.values(healthAfterBlock.entries);
+    assert.equal(blockedEntries.length, 1);
+    assert.equal(blockedEntries[0].status, 'blocked');
+    assert.equal(blockedEntries[0].reason, 'checkout_dirty_overlap');
+    assert.deepEqual(blockedEntries[0].files, ['app.txt']);
+
+    // 3. Clean original repo and run the periodic reconcile timer -> auto-merges and clears merge-health.json
+    execFileSync('git', ['checkout', '--', 'app.txt'], { cwd: repo, stdio: 'ignore' });
+    const reconcileTimer = intervals.find((t) => t.ms >= 60_000);
+    assert.ok(reconcileTimer, 'periodic reconcile timer should be registered');
+    reconcileTimer.fn();
+
+    // Wait briefly for async merge to finish
+    let cleared = false;
+    for (let i = 0; i < 40; i++) {
+      const h = JSON.parse(readFileSync(path.join(stateDir, 'merge-health.json'), 'utf8'));
+      if (Object.keys(h.entries).length === 0) { cleared = true; break; }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(cleared, true, 'merge-health.json should be cleared after auto-recovery merge');
+    assert.equal(readFileSync(path.join(repo, 'app.txt'), 'utf8').trim(), 'v2 from worktree');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

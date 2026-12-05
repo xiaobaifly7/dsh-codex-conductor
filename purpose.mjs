@@ -1,0 +1,990 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+const { writeJsonAtomic } = await import(new URL(`./handover.mjs${new URL(import.meta.url).search}`, import.meta.url));
+
+export const PURPOSE_MAX_CHARS = 18;
+export const HANDOFF_PREFIX_RE = /^(?:\[(?:交接←|已交接→)[^\]]+\]\s*)+/;
+export const WAITING_CRITERIA = "session_projcache: rows.userQuestions.val.questions.active 非空，或 rows.goal.val.current.goal.phase === 'blocked'（且无活跃回合与运行中后台单）";
+
+const SESSION_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,99}$/;
+const HEALTH_SEVERITY = { conflict: 4, blocked: 3, retained: 2, error: 1, ok: 0 };
+const AUDIT_CWD_RE = /(?:pug-audit|\.session-cwd-)/i;
+const MAX_GOAL_PURPOSE_CHARS = 48;
+
+export function stripHandoverPrefix(title) {
+  if (typeof title !== 'string') return '';
+  const trimmed = title.trim();
+  if (!trimmed) return '';
+  const stripped = trimmed.replace(HANDOFF_PREFIX_RE, '').trim();
+  return stripped || trimmed;
+}
+
+export function normalizePurpose(raw) {
+  if (typeof raw !== 'string') throw new Error('codex_purpose: purpose 必须是文字，限 18 个字以内。');
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) throw new Error('codex_purpose: purpose 不能为空，请填写 1 到 18 个字的一句话目的。');
+  const len = Array.from(cleaned).length;
+  if (len > PURPOSE_MAX_CHARS) {
+    throw new Error(`codex_purpose: purpose 超过 ${PURPOSE_MAX_CHARS} 个字上限（当前 ${len} 个字），请精简为一句 ${PURPOSE_MAX_CHARS} 字以内的目的后重试。`);
+  }
+  return cleaned;
+}
+
+export function normPath(p) {
+  if (typeof p !== 'string') return '';
+  let s = p.trim().replace(/\\/g, '/');
+  if (!s) return '';
+  const wsl = /^\/mnt\/([A-Za-z])(\/.*)?$/.exec(s);
+  if (wsl) s = `${wsl[1].toUpperCase()}:${wsl[2] || '/'}`;
+  if (/^[a-z]:\//.test(s)) s = s[0].toUpperCase() + s.slice(1);
+  if (s.length > 3) s = s.replace(/\/+$/, '');
+  else if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) s = s.replace(/\/+$/, '');
+  return s;
+}
+
+export function canonPathKey(p) {
+  const n = normPath(p);
+  return process.platform === 'win32' ? n.toLowerCase() : n;
+}
+
+export function findGitRoot(cwd, cache = new Map()) {
+  const normalized = normPath(cwd);
+  if (!normalized) return { project: '', isGit: false };
+  const key = canonPathKey(normalized);
+  if (cache.has(key)) return cache.get(key);
+  let cur = normalized;
+  let found = '';
+  for (let depth = 0; depth < 64 && cur; depth++) {
+    try {
+      if (existsSync(path.join(cur, '.git'))) {
+        found = normPath(cur);
+        break;
+      }
+    } catch {}
+    const parent = normPath(path.dirname(cur));
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  const result = found ? { project: found, isGit: true } : { project: normalized, isGit: false };
+  cache.set(key, result);
+  return result;
+}
+
+export function projectDisplayName(project) {
+  if (!project) return '未分组';
+  const n = normPath(project);
+  if (/^[A-Za-z]:\/?$/.test(n)) return n;
+  const base = path.posix.basename(n);
+  return base || n;
+}
+
+function readJsonFile(file, fallback) {
+  if (!file) return fallback;
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function summarizeGoalObjective(objective) {
+  if (typeof objective !== 'string') return '';
+  const lines = objective.split(/\r?\n/).map((line) => line.replace(/^#+\s*/, '').trim()).filter(Boolean);
+  if (!lines.length) return '';
+  const first = lines[0].replace(/^一句话[：:]\s*/, '').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(first);
+  return chars.length > MAX_GOAL_PURPOSE_CHARS ? `${chars.slice(0, MAX_GOAL_PURPOSE_CHARS - 1).join('')}…` : first;
+}
+
+function shortReasonText(status, reason, files, message) {
+  const filePart = Array.isArray(files) && files.length
+    ? `（${files.slice(0, 3).join('、')}${files.length > 3 ? ` 等 ${files.length} 个` : ''}）`
+    : '';
+  const map = {
+    checkout_dirty_overlap: `原目录脏改动重叠${filePart}`,
+    worktree_dirty: `worktree 有未提交改动${filePart}`,
+    staged_changes: '原目录暂存区有未提交改动',
+    target_not_checked_out: '原目录未切在目标分支',
+    conflict: `合并冲突${filePart}`,
+    ignored_clash: '被忽略产物同名冲突（槽位保留）',
+    commit_error: '执行单自动提交失败',
+    conv_dirty: '对话 worktree 有未提交改动',
+    conv_writer_running: '对话 worktree 仍有写入单在跑',
+    merge_error: '合并出错',
+  };
+  if (reason && map[reason]) return map[reason];
+  if (status === 'conflict') return `合并冲突${filePart}`;
+  if (status === 'retained') return `槽位保留：${reason || '需人工确认'}${filePart}`;
+  if (typeof message === 'string' && message.trim()) {
+    const chars = Array.from(message.trim().replace(/\s+/g, ' '));
+    return chars.length > 60 ? `${chars.slice(0, 59).join('')}…` : chars.join('');
+  }
+  return reason || status || '合并异常';
+}
+
+export function createPurposeStore(stateDirectory, { logger } = {}) {
+  const file = stateDirectory ? path.join(stateDirectory, 'session-purposes.json') : '';
+
+  const read = () => {
+    const raw = readJsonFile(file, null);
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  };
+
+  const write = (data) => {
+    if (!file) return;
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeJsonAtomic(file, data);
+  };
+
+  const get = (sessionId) => {
+    if (typeof sessionId !== 'string' || !sessionId) return null;
+    const entry = read()[sessionId];
+    return entry && typeof entry === 'object' && typeof entry.purpose === 'string' ? entry : null;
+  };
+
+  const set = (sessionId, { purpose, project, parentId } = {}) => {
+    if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) {
+      throw new Error('codex_purpose: 会话编号无效。');
+    }
+    const cleanPurpose = normalizePurpose(purpose);
+    const data = read();
+    const prev = data[sessionId] && typeof data[sessionId] === 'object' ? data[sessionId] : {};
+    const entry = {
+      purpose: cleanPurpose,
+      project: project !== undefined ? (normPath(project) || null) : (prev.project ?? null),
+      parentId: parentId !== undefined ? (parentId || null) : (prev.parentId ?? null),
+      updatedAt: new Date().toISOString(),
+    };
+    data[sessionId] = entry;
+    try {
+      write(data);
+    } catch (error) {
+      logger?.warn?.(`[codex-conductor] 写入 session-purposes.json 失败：${error?.message ?? error}`);
+      throw error;
+    }
+    return entry;
+  };
+
+  const resolve = (sessionId, { aliases } = {}) => {
+    if (typeof sessionId !== 'string' || !sessionId) return null;
+    const data = read();
+    const candidates = [sessionId, ...(aliases?.predecessors?.(sessionId) ?? [])];
+    for (const id of candidates) {
+      const entry = data[id];
+      if (entry && typeof entry === 'object' && typeof entry.purpose === 'string' && entry.purpose.trim()) {
+        return { ...entry, fromSessionId: id };
+      }
+    }
+    return null;
+  };
+
+  const inherit = (fromId, toId, { aliases, project } = {}) => {
+    if (!fromId || !toId || fromId === toId) return null;
+    const source = resolve(fromId, { aliases });
+    if (!source) return null;
+    const existing = get(toId);
+    if (existing) return existing;
+    return set(toId, {
+      purpose: source.purpose,
+      project: project !== undefined && project !== '' ? project : source.project,
+      parentId: source.parentId ?? null,
+    });
+  };
+
+  return { file, all: read, get, set, resolve, inherit };
+}
+
+export function createMergeHealthStore(stateDirectory, { logger } = {}) {
+  const file = stateDirectory ? path.join(stateDirectory, 'merge-health.json') : '';
+
+  const read = () => {
+    const raw = readJsonFile(file, null);
+    if (raw && typeof raw === 'object' && raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)) {
+      return { version: 1, entries: raw.entries };
+    }
+    return { version: 1, entries: {} };
+  };
+
+  const write = (data) => {
+    if (!file) return;
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeJsonAtomic(file, data);
+    } catch (error) {
+      logger?.warn?.(`[codex-conductor] 写入 merge-health.json 失败：${error?.message ?? error}`);
+    }
+  };
+
+  const convKey = (sessionId, repo) => `conv::${sessionId}::${canonPathKey(repo)}`;
+  const slotKey = (repo, slotId) => `slot::${canonPathKey(repo)}::${slotId}`;
+
+  const recordConversationMerge = (sessionId, entry, result, message = '') => {
+    if (!sessionId || !entry?.repo || !result) return null;
+    const status = result.status;
+    if (!['blocked', 'conflict', 'error'].includes(status)) return null;
+    const data = read();
+    const key = convKey(sessionId, entry.repo);
+    const files = Array.isArray(result.files) ? result.files.filter((f) => typeof f === 'string') : [];
+    const reason = result.reason || (status === 'conflict' ? 'conflict' : status === 'error' ? 'merge_error' : 'blocked');
+    const record = {
+      key,
+      source: 'conversation_merge',
+      sessionId,
+      repo: normPath(entry.repo),
+      branch: entry.branch ?? null,
+      base_branch: entry.base_branch ?? null,
+      status,
+      reason,
+      message: message || result.message || shortReasonText(status, reason, files, ''),
+      files,
+      count: Number.isFinite(result.count) ? result.count : files.length,
+      slot_id: null,
+      job_id: null,
+      updatedAt: new Date().toISOString(),
+    };
+    data.entries[key] = record;
+    write(data);
+    return record;
+  };
+
+  const clearConversationMerge = (sessionId, repo, predecessors = []) => {
+    if (!repo) return false;
+    const data = read();
+    const ids = [sessionId, ...predecessors].filter(Boolean);
+    let changed = false;
+    for (const id of ids) {
+      const key = convKey(id, repo);
+      if (Object.hasOwn(data.entries, key)) {
+        delete data.entries[key];
+        changed = true;
+      }
+    }
+    if (changed) write(data);
+    return changed;
+  };
+
+  const slotHealthStatus = (slotStatus) => {
+    if (slotStatus === 'retained') return 'retained';
+    if (slotStatus === 'conflict') return 'conflict';
+    if (slotStatus === 'merge_blocked') return 'blocked';
+    if (slotStatus === 'merge_error') return 'error';
+    return null;
+  };
+
+  const syncJobSlot = (slot, sessionId = null) => {
+    if (!slot?.repo || !slot?.slot_id) return null;
+    const data = read();
+    const key = slotKey(slot.repo, slot.slot_id);
+    const mapped = slotHealthStatus(slot.status);
+    if (!mapped) {
+      if (Object.hasOwn(data.entries, key)) {
+        delete data.entries[key];
+        write(data);
+      }
+      return null;
+    }
+    const files = Array.isArray(slot.conflict_files) ? slot.conflict_files.filter((f) => typeof f === 'string') : [];
+    const reason = slot.retained_reason || (mapped === 'conflict' ? 'conflict' : slot.status);
+    const record = {
+      key,
+      source: 'job_slot',
+      sessionId: sessionId || slot.session_owner || null,
+      repo: normPath(slot.repo),
+      branch: slot.conv_branch || slot.branch || null,
+      base_branch: null,
+      status: mapped,
+      reason,
+      message: shortReasonText(mapped, reason, files, ''),
+      files,
+      count: files.length,
+      slot_id: slot.slot_id,
+      job_id: slot.job_id || null,
+      updatedAt: slot.updated_at || new Date().toISOString(),
+    };
+    data.entries[key] = record;
+    write(data);
+    return record;
+  };
+
+  const clearJobSlot = (repo, slotId) => {
+    if (!repo || !slotId) return false;
+    const data = read();
+    const key = slotKey(repo, slotId);
+    if (!Object.hasOwn(data.entries, key)) return false;
+    delete data.entries[key];
+    write(data);
+    return true;
+  };
+
+  const syncFromJobWorktrees = (slots = [], resolveSession = () => null) => {
+    const data = read();
+    const activeSlotKeys = new Set();
+    let changed = false;
+    for (const slot of slots) {
+      if (!slot?.repo || !slot?.slot_id) continue;
+      const key = slotKey(slot.repo, slot.slot_id);
+      const mapped = slotHealthStatus(slot.status);
+      if (!mapped) continue;
+      activeSlotKeys.add(key);
+      const files = Array.isArray(slot.conflict_files) ? slot.conflict_files.filter((f) => typeof f === 'string') : [];
+      const reason = slot.retained_reason || (mapped === 'conflict' ? 'conflict' : slot.status);
+      const next = {
+        key,
+        source: 'job_slot',
+        sessionId: resolveSession(slot) || slot.session_owner || null,
+        repo: normPath(slot.repo),
+        branch: slot.conv_branch || slot.branch || null,
+        base_branch: null,
+        status: mapped,
+        reason,
+        message: shortReasonText(mapped, reason, files, ''),
+        files,
+        count: files.length,
+        slot_id: slot.slot_id,
+        job_id: slot.job_id || null,
+        updatedAt: slot.updated_at || new Date().toISOString(),
+      };
+      const prev = data.entries[key];
+      if (!prev || prev.status !== next.status || prev.reason !== next.reason || prev.sessionId !== next.sessionId ||
+          JSON.stringify(prev.files) !== JSON.stringify(next.files)) {
+        data.entries[key] = next;
+        changed = true;
+      }
+    }
+    for (const key of Object.keys(data.entries)) {
+      if (key.startsWith('slot::') && !activeSlotKeys.has(key)) {
+        delete data.entries[key];
+        changed = true;
+      }
+    }
+    if (changed) write(data);
+    return data.entries;
+  };
+
+  const retryableConversationEntries = (repos = null) => {
+    const allowedRepos = Array.isArray(repos) && repos.length ? new Set(repos.map(canonPathKey)) : null;
+    return Object.values(read().entries).filter((entry) =>
+      entry &&
+      entry.source === 'conversation_merge' &&
+      ['blocked', 'error'].includes(entry.status) &&
+      (!allowedRepos || allowedRepos.has(canonPathKey(entry.repo))));
+  };
+
+  return {
+    file,
+    all: () => read().entries,
+    list: () => Object.values(read().entries),
+    recordConversationMerge,
+    clearConversationMerge,
+    syncJobSlot,
+    clearJobSlot,
+    syncFromJobWorktrees,
+    retryableConversationEntries,
+  };
+}
+
+export function extractWaitingState(rows, { liveRunning = false, runningJobs = 0 } = {}) {
+  const activeQuestions = rows?.userQuestions?.val?.questions?.active;
+  const hasActiveQuestion = Array.isArray(activeQuestions) && activeQuestions.length > 0;
+  const goal = rows?.goal?.val?.current?.goal ?? null;
+  const goalPhase = typeof goal?.phase === 'string' ? goal.phase : null;
+  const openTurn = rows?.turnBoundary?.val?.openTurnStartSeq != null;
+  const turnRunning = Boolean(liveRunning || openTurn);
+  const isGoalBlocked = goalPhase === 'blocked' && !turnRunning && runningJobs === 0;
+
+  let reason = null;
+  if (hasActiveQuestion) {
+    const firstBatch = activeQuestions[0];
+    const firstQ = Array.isArray(firstBatch?.questions) ? firstBatch.questions[0] : null;
+    const text = firstQ?.header || firstQ?.question || '等待你回答问题';
+    const chars = Array.from(String(text).replace(/\s+/g, ' ').trim());
+    reason = chars.length > 48 ? `${chars.slice(0, 47).join('')}…` : chars.join('');
+  } else if (isGoalBlocked) {
+    const msg = goal?.blockedReason?.message || goal?.blockedReason?.code || '目标阻塞，等待你处理';
+    const chars = Array.from(String(msg).replace(/\s+/g, ' ').trim());
+    reason = chars.length > 48 ? `${chars.slice(0, 47).join('')}…` : chars.join('');
+  }
+
+  return {
+    waiting: hasActiveQuestion || isGoalBlocked,
+    reason,
+    goalPhase,
+    goalObjective: typeof goal?.objective === 'string' ? goal.objective : null,
+    turnRunning,
+    hasActiveQuestion,
+    isGoalBlocked,
+  };
+}
+
+export function gitRevCount(repo, baseBranch, branch, cache = new Map(), signal = undefined) {
+  if (!repo || !baseBranch || !branch) return Promise.resolve(0);
+  const key = `${canonPathKey(repo)}::${baseBranch}..${branch}`;
+  if (cache.has(key)) return cache.get(key);
+  if (!existsSync(repo)) {
+    const zero = Promise.resolve(0);
+    cache.set(key, zero);
+    return zero;
+  }
+  const p = new Promise((resolve) => {
+    execFile('git', ['-c', 'core.longpaths=true', '-C', repo, 'rev-list', '--count', `${baseBranch}..${branch}`],
+      { timeout: 8_000, windowsHide: true, signal, maxBuffer: 64 * 1024 },
+      (error, stdout) => {
+        if (error) return resolve(0);
+        const n = Number.parseInt(String(stdout || '').trim(), 10);
+        resolve(Number.isFinite(n) && n > 0 ? n : 0);
+      });
+  });
+  cache.set(key, p);
+  return p;
+}
+
+function resolveDshHome({ dshHome, stateDirectory, ctx } = {}) {
+  if (dshHome && existsSync(dshHome)) return dshHome;
+  if (process.env.DSH_HOME && existsSync(process.env.DSH_HOME)) return process.env.DSH_HOME;
+  // Standard DSH Desktop layout: <root>/data/local/dsh-codex-conductor -> <root>/data/home
+  if (stateDirectory) {
+    const sibling = path.resolve(stateDirectory, '..', '..', 'home');
+    if (existsSync(path.join(sibling, 'storages'))) return sibling;
+  }
+  if (ctx?.baseDir && existsSync(path.join(ctx.baseDir, 'storages'))) return ctx.baseDir;
+  return '';
+}
+
+function loadProjcacheRows(sessionId, { header, projectionCache, projcacheDir } = {}) {
+  if (projectionCache && header && typeof projectionCache.cachedSnapshot === 'function') {
+    try {
+      const snap = projectionCache.cachedSnapshot(header, [
+        'title', 'goal', 'turnBoundary', 'userQuestions', 'workingDirectory', 'sessionListMetadata',
+      ]);
+      if (snap?.values && typeof snap.values === 'object') {
+        const rows = {};
+        for (const [k, v] of Object.entries(snap.values)) rows[k] = { val: v };
+        // cachedSnapshot returns wire view for userQuestions: { active, settled } instead of { questions: { active, settled } }
+        if (rows.userQuestions?.val && !rows.userQuestions.val.questions && Array.isArray(rows.userQuestions.val.active)) {
+          rows.userQuestions = { val: { questions: rows.userQuestions.val } };
+        }
+        return rows;
+      }
+    } catch {}
+  }
+  if (projcacheDir) {
+    const fp = path.join(projcacheDir, `${sessionId}.json`);
+    const parsed = readJsonFile(fp, null);
+    const rows = parsed?.record?.rows;
+    if (rows && typeof rows === 'object') return rows;
+  }
+  return null;
+}
+
+function readHandoverLinks(stateDirectory, aliases) {
+  if (aliases && typeof aliases.links === 'function') {
+    try {
+      const raw = aliases.links();
+      if (raw && typeof raw === 'object') return raw;
+    } catch {}
+  }
+  const file = stateDirectory ? path.join(stateDirectory, 'handover.json') : '';
+  const parsed = readJsonFile(file, null);
+  return parsed?.links && typeof parsed.links === 'object' ? parsed.links : {};
+}
+
+export async function buildWorkspaceOverview({
+  stateDirectory = '',
+  purposeStore = null,
+  mergeHealthStore = null,
+  aliases = null,
+  ctx = null,
+  conductor = null,
+  dshHome = '',
+  days = null,
+  signal = undefined,
+  revCountFn = gitRevCount,
+} = {}) {
+  const home = resolveDshHome({ dshHome, stateDirectory, ctx });
+  const projcacheDir = home ? path.join(home, 'storages', 'session_projcache', 'sessions') : '';
+  const workspaceFile = home ? path.join(home, 'storages', 'workspace.json') : '';
+  const projectionCache = ctx?.get?.('sessionProjectionCache') ?? null;
+  const agents = ctx?.get?.('agents') ?? null;
+  const registry = ctx?.get?.('workspaceRegistry') ?? null;
+
+  const wsDisk = readJsonFile(workspaceFile, {});
+  const archivedSet = new Set([
+    ...(Array.isArray(registry?.archivedSessionIds) ? registry.archivedSessionIds : []),
+    ...(Array.isArray(wsDisk?.global?.archivedSessionIds) ? wsDisk.global.archivedSessionIds : []),
+  ]);
+  const pinnedSet = new Set([
+    ...(Array.isArray(registry?.pinnedSessionIds) ? registry.pinnedSessionIds : []),
+    ...(Array.isArray(wsDisk?.global?.pinnedSessionIds) ? wsDisk.global.pinnedSessionIds : []),
+  ]);
+
+  const handoverLinks = readHandoverLinks(stateDirectory, aliases);
+  const forwardMap = new Map(); // from -> to
+  const backwardMap = new Map(); // to -> from
+  for (const [to, link] of Object.entries(handoverLinks)) {
+    const from = link?.from;
+    if (typeof from === 'string' && from && typeof to === 'string' && to) {
+      forwardMap.set(from, to);
+      backwardMap.set(to, from);
+    }
+  }
+
+  const latestTipOf = (sid) => {
+    const seen = new Set();
+    let cur = sid;
+    while (forwardMap.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = forwardMap.get(cur);
+    }
+    return cur;
+  };
+
+  const predecessorsOf = (sid) => {
+    const out = [];
+    const seen = new Set([sid]);
+    let cur = sid;
+    while (backwardMap.has(cur)) {
+      const prev = backwardMap.get(cur);
+      if (!prev || seen.has(prev)) break;
+      seen.add(prev);
+      out.push(prev);
+      cur = prev;
+    }
+    return out;
+  };
+
+  // Load stateDir worktree metadata
+  const sessionWorktreesRaw = readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-worktrees.json') : '', {});
+  const jobWorktreesRaw = readJsonFile(stateDirectory ? path.join(stateDirectory, 'job-worktrees.json') : '', { slots: {} });
+  const jobSlots = Object.values(jobWorktreesRaw?.slots && typeof jobWorktreesRaw.slots === 'object' ? jobWorktreesRaw.slots : {})
+    .filter((s) => s && typeof s === 'object');
+
+  const swBySession = new Map();
+  const branchToSession = new Map();
+  for (const [key, entry] of Object.entries(sessionWorktreesRaw || {})) {
+    const sep = key.indexOf('::');
+    if (sep <= 0 || !entry || typeof entry !== 'object') continue;
+    const sid = key.slice(0, sep);
+    if (!swBySession.has(sid)) swBySession.set(sid, []);
+    swBySession.get(sid).push(entry);
+    if (entry.branch) branchToSession.set(`${canonPathKey(entry.repo)}::${entry.branch}`, sid);
+  }
+
+  const resolveSlotSession = (slot) => {
+    if (slot.session_owner) return latestTipOf(slot.session_owner);
+    if (slot.repo && slot.conv_branch) {
+      const owner = branchToSession.get(`${canonPathKey(slot.repo)}::${slot.conv_branch}`);
+      if (owner) return latestTipOf(owner);
+    }
+    return null;
+  };
+
+  // Sync persisted merge_health with live job-worktrees.json slots
+  const healthEntries = mergeHealthStore
+    ? mergeHealthStore.syncFromJobWorktrees(jobSlots, resolveSlotSession)
+    : {};
+
+  // Discover sessions: prefer live sessionQuery, supplement with projcache / purposes / worktrees
+  const sessionHeaders = new Map();
+  const sessionQuery = ctx?.get?.('sessionQuery');
+  if (sessionQuery && typeof sessionQuery.listSessions === 'function') {
+    try {
+      const listed = await sessionQuery.listSessions(signal);
+      if (Array.isArray(listed)) {
+        for (const item of listed) {
+          const h = item?.header;
+          if (h?.id) sessionHeaders.set(h.id, h);
+        }
+      }
+    } catch {}
+  }
+
+  // Fallback / supplement from projcache directory if sessionQuery wasn't available or returned empty
+  if (sessionHeaders.size === 0 && projcacheDir && existsSync(projcacheDir)) {
+    try {
+      for (const name of readdirSync(projcacheDir)) {
+        if (!name.endsWith('.json')) continue;
+        const sid = name.slice(0, -5);
+        if (!SESSION_ID_RE.test(sid)) continue;
+        const fp = path.join(projcacheDir, name);
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(fp).mtimeMs; } catch {}
+        const parsed = readJsonFile(fp, null);
+        const idObj = parsed?.record?.identity || {};
+        sessionHeaders.set(sid, {
+          id: sid,
+          cwd: idObj.cwd || parsed?.record?.rows?.workingDirectory?.val || '',
+          createdAt: idObj.createdAt || mtimeMs,
+          origin: parsed?.record?.rows?.subagent?.val ? 'subagent' : '',
+          _mtimeMs: mtimeMs,
+        });
+      }
+    } catch {}
+  }
+
+  // Ensure sessions with recorded purposes or open worktrees are also represented
+  const allPurposes = purposeStore ? purposeStore.all() : readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-purposes.json') : '', {});
+  for (const [sid, pEntry] of Object.entries(allPurposes || {})) {
+    if (!sessionHeaders.has(sid) && SESSION_ID_RE.test(sid)) {
+      sessionHeaders.set(sid, { id: sid, cwd: pEntry?.project || '', createdAt: Date.parse(pEntry?.updatedAt || 0) || 0 });
+    }
+  }
+  for (const [sid, entries] of swBySession) {
+    if (!sessionHeaders.has(sid) && SESSION_ID_RE.test(sid)) {
+      sessionHeaders.set(sid, { id: sid, cwd: entries[0]?.repo || '', createdAt: Date.parse(entries[0]?.at || 0) || 0 });
+    }
+  }
+
+  // Query running runner jobs (best-effort)
+  const runningJobsByTip = new Map();
+  if (conductor && typeof conductor.list === 'function') {
+    try {
+      const page = await conductor.list({ status: 'running', limit: 200 }, signal);
+      if (Array.isArray(page?.jobs)) {
+        for (const job of page.jobs) {
+          const owner = job?.context?.owner;
+          if (typeof owner === 'string' && owner) {
+            const tip = latestTipOf(owner);
+            runningJobsByTip.set(tip, (runningJobsByTip.get(tip) ?? 0) + 1);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // Group merge_health entries by latest tip sessionId
+  const healthByTip = new Map();
+  const pushHealth = (sid, issue) => {
+    if (!sid) return;
+    const tip = latestTipOf(sid);
+    if (!healthByTip.has(tip)) healthByTip.set(tip, []);
+    const list = healthByTip.get(tip);
+    if (!list.some((x) => x.key === issue.key)) list.push(issue);
+  };
+  for (const entry of Object.values(healthEntries || {})) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sid = entry.sessionId || (entry.repo && entry.branch ? branchToSession.get(`${canonPathKey(entry.repo)}::${entry.branch}`) : null);
+    if (sid) pushHealth(sid, entry);
+  }
+  // If mergeHealthStore wasn't provided, still inspect live jobSlots directly
+  if (!mergeHealthStore) {
+    for (const slot of jobSlots) {
+      const mapped = slot.status === 'retained' ? 'retained'
+        : slot.status === 'conflict' ? 'conflict'
+        : slot.status === 'merge_blocked' ? 'blocked'
+        : slot.status === 'merge_error' ? 'error' : null;
+      if (!mapped) continue;
+      const sid = resolveSlotSession(slot);
+      if (!sid) continue;
+      const files = Array.isArray(slot.conflict_files) ? slot.conflict_files : [];
+      const reason = slot.retained_reason || slot.status;
+      pushHealth(sid, {
+        key: `slot::${canonPathKey(slot.repo)}::${slot.slot_id}`,
+        source: 'job_slot',
+        sessionId: sid,
+        repo: normPath(slot.repo),
+        branch: slot.conv_branch || slot.branch || null,
+        status: mapped,
+        reason,
+        message: shortReasonText(mapped, reason, files, ''),
+        files,
+        count: files.length,
+        slot_id: slot.slot_id,
+        job_id: slot.job_id || null,
+        updatedAt: slot.updated_at || null,
+      });
+    }
+  }
+
+  const cutoffMs = Number.isFinite(days) && days > 0 ? Date.now() - days * 86_400_000 : 0;
+  const gitRootCache = new Map();
+  const revCache = new Map();
+
+  // Fold handover chains: skip retired predecessors whose latest tip exists (or is archived)
+  const tipIds = new Set();
+  for (const [sid, header] of sessionHeaders) {
+    if (header?.origin === 'subagent') continue;
+    if (AUDIT_CWD_RE.test(header?.cwd || '')) continue;
+    const tip = latestTipOf(sid);
+    if (tip !== sid) {
+      // Fold into tip if tip exists in sessionHeaders or is archived
+      if (sessionHeaders.has(tip) || archivedSet.has(tip)) continue;
+    }
+    if (archivedSet.has(sid)) continue;
+    tipIds.add(sid);
+  }
+
+  const conversations = [];
+  for (const sid of tipIds) {
+    const header = sessionHeaders.get(sid) || { id: sid };
+    const preds = predecessorsOf(sid);
+    const chain = [sid, ...preds];
+    const rows = loadProjcacheRows(sid, { header, projectionCache, projcacheDir });
+
+    const liveAgent = agents?.get?.(sid);
+    const liveRunning = liveAgent?.status === 'running';
+    const runningJobs = runningJobsByTip.get(sid) ?? 0;
+
+    // Collect open/shared worktrees across handover chain (deduped by repo)
+    const wtList = [];
+    const seenRepos = new Set();
+    for (const cid of chain) {
+      for (const wt of swBySession.get(cid) ?? []) {
+        const rk = canonPathKey(wt.repo);
+        if (!rk || seenRepos.has(rk)) continue;
+        seenRepos.add(rk);
+        wtList.push(wt);
+      }
+    }
+
+    // Determine blank / empty session filtering
+    const meta = rows?.sessionListMetadata?.val;
+    const isBlank = meta?.blank === true;
+    const recordedPurpose = (() => {
+      for (const cid of chain) {
+        const p = allPurposes?.[cid];
+        if (p && typeof p.purpose === 'string' && p.purpose.trim()) return { ...p, fromSessionId: cid };
+      }
+      return null;
+    })();
+    const hasOpenWt = wtList.some((w) => w.status === 'open');
+    const issues = [...(healthByTip.get(sid) ?? [])];
+    if (isBlank && !recordedPurpose && !hasOpenWt && runningJobs === 0 && !liveRunning && issues.length === 0) {
+      continue;
+    }
+
+    // Updated timestamp
+    const lastPromptAt = Number(meta?.lastPromptAt) || 0;
+    const purposeAt = Date.parse(recordedPurpose?.updatedAt || 0) || 0;
+    const headerAt = Number(header.createdAt) || Number(header._mtimeMs) || 0;
+    const updatedAt = Math.max(lastPromptAt, purposeAt, headerAt);
+    if (cutoffMs && updatedAt > 0 && updatedAt < cutoffMs && runningJobs === 0 && !liveRunning && !hasOpenWt && issues.length === 0) {
+      continue;
+    }
+
+    // Unmerged commit count + backfill pre-existing blocked last_merge on open worktrees
+    let unmergedCommits = 0;
+    for (const wt of wtList) {
+      if (wt.status !== 'open' || !wt.repo || !wt.branch || !wt.base_branch) continue;
+      const ahead = await revCountFn(wt.repo, wt.base_branch, wt.branch, revCache, signal);
+      let jobAhead = 0;
+      for (const sl of jobSlots) {
+        if (sl.status !== 'idle' && sl.conv_branch === wt.branch && sl.branch && canonPathKey(sl.repo) === canonPathKey(wt.repo)) {
+          jobAhead += await revCountFn(wt.repo, wt.branch, sl.branch, revCache, signal);
+        }
+      }
+      unmergedCommits += ahead + jobAhead;
+      const lm = wt.last_merge;
+      if (lm && ['blocked', 'conflict', 'error'].includes(lm.status) && (ahead > 0 || lm.status === 'conflict')) {
+        const key = `conv::${sid}::${canonPathKey(wt.repo)}`;
+        const already = issues.some((i) => i.source === 'conversation_merge' && canonPathKey(i.repo) === canonPathKey(wt.repo));
+        if (!already) {
+          const files = Array.isArray(lm.files) ? lm.files : [];
+          const reason = lm.reason || lm.status;
+          issues.push({
+            key,
+            source: 'conversation_merge',
+            sessionId: sid,
+            repo: normPath(wt.repo),
+            branch: wt.branch,
+            base_branch: wt.base_branch,
+            status: lm.status,
+            reason,
+            message: shortReasonText(lm.status, reason, files, lm.message),
+            files,
+            count: Number.isFinite(lm.count) ? lm.count : files.length,
+            slot_id: null,
+            job_id: null,
+            updatedAt: lm.at || null,
+          });
+        }
+      }
+    }
+
+    // Waiting / running / done / handed_over / idle
+    const waitInfo = extractWaitingState(rows, { liveRunning, runningJobs });
+    const isOrphanHandedOver = forwardMap.has(sid);
+    let status = 'idle';
+    if (waitInfo.waiting) status = 'waiting';
+    else if (runningJobs > 0 || waitInfo.turnRunning) status = 'running';
+    else if (waitInfo.goalPhase === 'complete') status = 'done';
+    else if (isOrphanHandedOver) status = 'handed_over';
+
+    // Purpose priority: 1) codex_purpose, 2) DSH Goal objective, 3) title without [交接←...] prefix
+    const rawTitle = typeof rows?.title?.val === 'string' ? rows.title.val : '';
+    let purpose = '';
+    let purposeSource = 'fallback';
+    if (recordedPurpose?.purpose) {
+      purpose = recordedPurpose.purpose;
+      purposeSource = 'codex_purpose';
+    } else if (waitInfo.goalObjective) {
+      const summarized = summarizeGoalObjective(waitInfo.goalObjective);
+      if (summarized) {
+        purpose = summarized;
+        purposeSource = 'goal';
+      }
+    }
+    if (!purpose) {
+      const cleanTitle = stripHandoverPrefix(rawTitle);
+      if (cleanTitle) {
+        purpose = cleanTitle;
+        purposeSource = 'title';
+      } else {
+        for (const pid of preds) {
+          const pRows = loadProjcacheRows(pid, { header: sessionHeaders.get(pid), projectionCache, projcacheDir });
+          const pTitle = stripHandoverPrefix(pRows?.title?.val || '');
+          if (pTitle) {
+            purpose = pTitle;
+            purposeSource = 'title';
+            break;
+          }
+        }
+      }
+    }
+    if (!purpose) purpose = '未命名对话';
+
+    // Project grouping: git root (from worktree repo, recorded project, or cwd) else cwd
+    const rawCwd = normPath(rows?.workingDirectory?.val || header.cwd || recordedPurpose?.project || '');
+    const openWtRepo = wtList.find((w) => w.repo)?.repo;
+    let project = '';
+    let isGit = false;
+    if (openWtRepo) {
+      project = normPath(openWtRepo);
+      isGit = true;
+    } else if (rawCwd) {
+      const g = findGitRoot(rawCwd, gitRootCache);
+      project = g.project;
+      isGit = g.isGit;
+    } else if (recordedPurpose?.project) {
+      const g = findGitRoot(recordedPurpose.project, gitRootCache);
+      project = g.project;
+      isGit = g.isGit;
+    }
+
+    // Aggregate merge_health
+    issues.sort((a, b) => (HEALTH_SEVERITY[b.status] ?? 0) - (HEALTH_SEVERITY[a.status] ?? 0));
+    const primaryIssue = issues[0] ?? null;
+    const allFiles = [...new Set(issues.flatMap((i) => Array.isArray(i.files) ? i.files : []))];
+    const mergeHealth = primaryIssue
+      ? {
+          status: primaryIssue.status,
+          reason: primaryIssue.reason ?? null,
+          message: primaryIssue.message || shortReasonText(primaryIssue.status, primaryIssue.reason, allFiles, ''),
+          files: allFiles,
+          issues: issues.map((i) => ({
+            source: i.source,
+            repo: i.repo,
+            status: i.status,
+            reason: i.reason ?? null,
+            message: i.message || shortReasonText(i.status, i.reason, i.files, ''),
+            files: Array.isArray(i.files) ? i.files : [],
+            ...(i.slot_id ? { slot_id: i.slot_id } : {}),
+            ...(i.job_id ? { job_id: i.job_id } : {}),
+          })),
+        }
+      : { status: 'ok', reason: null, message: null, files: [], issues: [] };
+
+    const parentId = recordedPurpose?.parentId ?? header.parentId ?? null;
+
+    conversations.push({
+      session_id: sid,
+      purpose,
+      purpose_source: purposeSource,
+      title: rawTitle || purpose,
+      status,
+      running_jobs: runningJobs,
+      turn_running: waitInfo.turnRunning,
+      waiting_reason: waitInfo.waiting ? waitInfo.reason : null,
+      goal_phase: waitInfo.goalPhase,
+      unmerged_commits: unmergedCommits,
+      merge_health: mergeHealth,
+      parentId: parentId || null,
+      predecessors: preds,
+      project: project || '(未分组)',
+      project_name: projectDisplayName(project),
+      is_git: isGit,
+      cwd: rawCwd || null,
+      updated_at: updatedAt,
+      pinned: pinnedSet.has(sid),
+    });
+  }
+
+  // Group by project (case-insensitive on Windows)
+  const projectMap = new Map();
+  for (const conv of conversations) {
+    const key = conv.project === '(未分组)' ? '(未分组)' : canonPathKey(conv.project);
+    if (!projectMap.has(key)) {
+      projectMap.set(key, {
+        project: conv.project,
+        name: conv.project_name,
+        is_git: conv.is_git,
+        conversations: [],
+      });
+    }
+    const group = projectMap.get(key);
+    if (conv.is_git) group.is_git = true;
+    group.conversations.push(conv);
+  }
+
+  const statusRank = { waiting: 0, running: 1, idle: 2, done: 3, handed_over: 4 };
+  const compareConv = (a, b) => {
+    const ha = HEALTH_SEVERITY[a.merge_health.status] ?? 0;
+    const hb = HEALTH_SEVERITY[b.merge_health.status] ?? 0;
+    if (ha !== hb) return hb - ha;
+    const sa = statusRank[a.status] ?? 9;
+    const sb = statusRank[b.status] ?? 9;
+    if (sa !== sb) return sa - sb;
+    return (b.updated_at - a.updated_at) || a.session_id.localeCompare(b.session_id);
+  };
+
+  const projects = [...projectMap.values()].map((group) => {
+    group.conversations.sort(compareConv);
+    return group;
+  }).sort((a, b) => {
+    if (a.project === '(未分组)') return 1;
+    if (b.project === '(未分组)') return -1;
+    const aHot = a.conversations.some((c) => c.status === 'waiting' || c.status === 'running' || c.merge_health.status !== 'ok') ? 0 : 1;
+    const bHot = b.conversations.some((c) => c.status === 'waiting' || c.status === 'running' || c.merge_health.status !== 'ok') ? 0 : 1;
+    if (aHot !== bHot) return aHot - bHot;
+    const aMax = a.conversations[0]?.updated_at ?? 0;
+    const bMax = b.conversations[0]?.updated_at ?? 0;
+    return (bMax - aMax) || a.name.localeCompare(b.name);
+  });
+
+  // Top-level "需你处理" attention list: waiting OR merge_health !== 'ok'
+  const attention = conversations
+    .filter((c) => c.status === 'waiting' || c.merge_health.status !== 'ok')
+    .sort((a, b) => {
+      const sa = (a.status === 'waiting' ? 5 : 0) + (HEALTH_SEVERITY[a.merge_health.status] ?? 0);
+      const sb = (b.status === 'waiting' ? 5 : 0) + (HEALTH_SEVERITY[b.merge_health.status] ?? 0);
+      if (sa !== sb) return sb - sa;
+      return (b.updated_at - a.updated_at) || a.session_id.localeCompare(b.session_id);
+    })
+    .map((c) => {
+      const isWaiting = c.status === 'waiting';
+      const isUnhealthy = c.merge_health.status !== 'ok';
+      const reasons = [];
+      if (isWaiting) reasons.push(c.waiting_reason || '等你回复');
+      if (isUnhealthy) reasons.push(c.merge_health.message || c.merge_health.reason || c.merge_health.status);
+      return {
+        session_id: c.session_id,
+        project: c.project,
+        project_name: c.project_name,
+        purpose: c.purpose,
+        status: c.status,
+        attention_kind: isWaiting && isUnhealthy ? 'both' : isWaiting ? 'waiting' : 'merge_health',
+        reason: reasons.join('；'),
+        merge_health: c.merge_health,
+        unmerged_commits: c.unmerged_commits,
+        running_jobs: c.running_jobs,
+        updated_at: c.updated_at,
+      };
+    });
+
+  return {
+    generated_at: new Date().toISOString(),
+    waiting_criteria: WAITING_CRITERIA,
+    attention,
+    projects,
+  };
+}

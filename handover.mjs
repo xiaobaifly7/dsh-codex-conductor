@@ -984,7 +984,7 @@ export async function forwardRetiredNotices({ agent, messages, aliases, jobs, re
 export async function handOver(ctx, deps, request) {
   const { aliases, sessionJobs, pendingOf, since, directory, deliverWaitMs = 8_000, autoContinue,
     disableAutoContinue: turnOffAutoContinue = true, autoMessage, sessionRead = () => false, contextDeadlineMs, workspaces = () => undefined, withRunningJobs = false,
-    loopx, summaryMinutes, summaryOptions, allowed = () => true } = deps;
+    loopx, summaryMinutes, summaryOptions, allowed = () => true, purposeStore } = deps;
   const result = { status: 'refused', from: request.from ?? request.revert?.from, to: request.to ?? request.revert?.to ?? null, steps: {} };
   const refuse = (reason, extra = {}) => Object.assign(result, { status: 'refused', reason, ...extra });
   try { if (aliases.assertWritable) aliases.assertWritable(); else aliases.links(); }
@@ -1136,12 +1136,17 @@ export async function handOver(ctx, deps, request) {
   catch (error) { return giveBack('alias_failed', { error: error.message }); }
   result.status = 'handed_over';
   result.steps.alias = 'linked';
+  let inheritedPurpose = null;
+  if (purposeStore) {
+    try { inheritedPurpose = purposeStore.inherit(from, to, { aliases }); } catch {}
+    if (inheritedPurpose) result.steps.purpose = 'inherited';
+  }
   // 继任会话进原会话的分组、排在它上方；新建的继任会话改成能看出来源的标题（在交接单送达前设，免得被自动标题覆盖）。
   const placed = await placeInWorkspace(workspaces(), from, to);
   result.steps.workspace = placed.workspace;
   if (placed.workspaceId) result.steps.workspaceId = placed.workspaceId;
   if (placed.pin) result.steps.pin = placed.pin;
-  if (!request.to) result.steps.title = await renameSession(controller, to, successorTitle(from, titleOf(agentA)));
+  if (!request.to) result.steps.title = await renameSession(controller, to, inheritedPurpose?.purpose || successorTitle(from, titleOf(agentA)));
   // 旧会话改名 [已交接→…]，免得用户在侧栏里看不出来、接着在旧会话里说话；没有标题的不改（撤回时无从改回）。
   const fromTitle = titleOf(agentA);
   const retired = typeof fromTitle === 'string' && fromTitle.trim() ? retiredTitle(to, fromTitle) : undefined;
