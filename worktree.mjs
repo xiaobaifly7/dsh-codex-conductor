@@ -775,7 +775,7 @@ export async function mergeJobToConv({ repo, convPath, convBranch, jobPath, jobB
 
 // 槽位回收（回池 idle 或物理删除 removed），强制校验 5 项安全不变量，任一不满足即中止并标 retained。
 export async function recycleJobWorktree({
-  repo, slotPath, convBranch, jobBranch, links = [], isRunning = false, activeVerifications = [], remove = false,
+  repo, slotPath, convPath, convBranch, jobBranch, keepCommit, links = [], isRunning = false, activeVerifications = [], remove = false,
 }) {
   // 不变量 1：非运行态
   if (isRunning) return { status: 'retained', reason: 'running' };
@@ -810,8 +810,10 @@ export async function recycleJobWorktree({
 
   const detachToConv = async () => {
     if (!st.exists) return { ok: true };
-    const targetRef = convBranch && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${convBranch}`])).code === 0
-      ? convBranch : 'HEAD';
+    const preferred = !remove && keepCommit && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', keepCommit])).code === 0
+      ? keepCommit : null;
+    const targetRef = preferred || (convBranch && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${convBranch}`])).code === 0
+      ? convBranch : 'HEAD');
     const detachSha = (await gitRun(repo, ['rev-parse', '--verify', targetRef])).stdout.trim() || st.head;
     if (!detachSha) return { ok: true };
     const detached = await retryOnBusy(() => gitRun(slotPath, ['checkout', '--quiet', '--detach', detachSha]));
@@ -820,14 +822,14 @@ export async function recycleJobWorktree({
       : { ok: true };
   };
 
-  // 先把槽位切到 convBranch 的 detached HEAD，再在槽位内用 git branch -d 删除已并回的 job 分支：
+  // 先把槽位切到 detached HEAD，再在 convPath（或槽位）内用 git branch -d 删除已并回的 job 分支：
   // 这样 git branch -d 原生以 convBranch 为祖先基线核对（而非 repo 当前的 main），既安全又绝不用 -D。
   const detachRes = await detachToConv();
   if (!detachRes.ok) return { status: 'retained', reason: 'checkout_failed', message: detachRes.message };
 
   let branchDeleted = false;
   if (jobBranch && st.branch_exists) {
-    const delDir = st.exists ? slotPath : repo;
+    const delDir = (convPath && existsSync(convPath)) ? convPath : (st.exists ? slotPath : repo);
     const del = await gitRun(delDir, ['branch', '-d', jobBranch]);
     branchDeleted = del.code === 0;
   }
