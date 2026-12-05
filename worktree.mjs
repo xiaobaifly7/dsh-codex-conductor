@@ -1161,45 +1161,173 @@ export async function cleanupBrokenHardlinkSlot({
   }
 
   let rootStat;
+  let slotDirMissing = false;
   try {
     rootStat = _rawFs.lstatSync(slotPath);
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      const meta = await removeSingleWorktreeMetadata(repo, slotPath, { fsOps: _rawFs, fspOps: _rawFsp }).catch(() => ({ removed: false }));
-      return { status: 'cleaned', removed_files: 0, removed_dirs: 0, metadata_removed: Boolean(meta.removed), branch_deleted: false };
-    }
-    return retain('broken_slot_stat_failed', `无法读取槽位目录状态：${error?.code || error?.message || error}`);
-  }
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
-    return retain('broken_slot_non_hardlink', '槽位路径不是普通目录（可能是符号链接或文件），未删除任何文件。');
-  }
-
-  try {
-    _rawFs.lstatSync(path.join(slotPath, '.git'));
-    return { status: 'not_broken' };
-  } catch (error) {
-    if (error?.code !== 'ENOENT') {
-      return retain('broken_slot_stat_failed', `无法确认 .git 状态：${error?.code || error?.message || error}`);
+      slotDirMissing = true;
+    } else {
+      return retain('broken_slot_stat_failed', `无法读取槽位目录状态：${error?.code || error?.message || error}`);
     }
   }
+  if (!slotDirMissing) {
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      return retain('broken_slot_non_hardlink', '槽位路径不是普通目录（可能是符号链接或文件），未删除任何文件。');
+    }
+    try {
+      _rawFs.lstatSync(path.join(slotPath, '.git'));
+      return { status: 'not_broken' };
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        return retain('broken_slot_stat_failed', `无法确认 .git 状态：${error?.code || error?.message || error}`);
+      }
+    }
+  }
 
-  // 若槽位分支仍存在，必须确认已无未并回提交（绝不使用 git branch -D）。
+  // 无论槽位目录是否存在（含 ENOENT），只要槽位分支仍存在，都必须先确认已无未并回提交（绝不使用 git branch -D）。
   let jobBranchExists = false;
   if (jobBranch) {
     const br = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${jobBranch}`]);
     if (br.code === 0) {
       jobBranchExists = true;
       if (!convBranch) {
-        return retain('broken_slot_unmerged_branch', `残缺槽位分支 ${jobBranch} 仍存在且缺少对话基线分支，未删除任何文件。`);
+        return retain('broken_slot_unmerged_branch', `残缺槽位分支 ${jobBranch} 仍存在且缺少对话基线分支，未删除任何文件或元数据。`);
       }
       const ahead = await gitRun(repo, ['rev-list', '--count', `${convBranch}..${jobBranch}`]);
       if (ahead.code !== 0 || (Number(ahead.stdout.trim()) || 0) !== 0) {
-        return retain('broken_slot_unmerged_branch', `残缺槽位分支 ${jobBranch} 相对 ${convBranch} 仍有未并回提交或无法核验，未删除任何文件。`);
+        return retain('broken_slot_unmerged_branch', `残缺槽位分支 ${jobBranch} 相对 ${convBranch} 仍有未并回提交或无法核验，未删除任何文件或元数据。`);
       }
     } else if (br.code !== 1) {
       return retain('broken_slot_unmerged_branch', `无法核验残缺槽位分支 ${jobBranch}：${br.stderr || `退出码 ${br.code}`}`);
     }
   }
+
+  if (slotDirMissing) {
+    const meta = await removeSingleWorktreeMetadata(repo, slotPath, { fsOps: _rawFs, fspOps: _rawFsp }).catch((error) => ({
+      removed: false,
+      error: error?.message || String(error),
+    }));
+    if (meta.error) {
+      return retain('broken_slot_remove_failed', `清理残缺槽位 git worktree 元数据失败：${meta.error}`);
+    }
+    let branchDeleted = false;
+    if (jobBranchExists) {
+      const delDir = (convPath && _rawFs.existsSync(convPath)) ? convPath : repo;
+      const del = await gitRun(delDir, ['branch', '-d', jobBranch]);
+      branchDeleted = del.code === 0;
+    }
+    return {
+      status: 'cleaned',
+      removed_files: 0,
+      removed_dirs: 0,
+      metadata_removed: Boolean(meta.removed),
+      branch_deleted: branchDeleted,
+    };
+  }
+
+  const rawRealFn = _rawFs.realpathSync?.native ?? _rawFs.realpathSync ?? realpathSync.native ?? realpathSync;
+  let slotReal;
+  try {
+    slotReal = rawRealFn(slotPath);
+  } catch (error) {
+    return retain('broken_slot_stat_failed', `无法解析槽位真实路径：${error?.code || error?.message || error}`);
+  }
+  const slotPathAbs = path.resolve(slotPath);
+
+  const verifyAncestorsInsideSlot = (dirPath, rel) => {
+    let cur = path.resolve(dirPath);
+    for (let i = 0; i < 128; i++) {
+      let dirStat;
+      try {
+        dirStat = _rawFs.lstatSync(cur);
+      } catch (error) {
+        return { ok: false, kind: 'stat_failed', detail: `${rel}（读取父目录状态失败：${error?.code || error?.message || error}）` };
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        return { ok: false, kind: 'non_hardlink', detail: `${rel}（父目录被替换为符号链接/联接/reparse point）` };
+      }
+      if (pathKey(cur) === pathKey(slotPathAbs)) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return { ok: false, kind: 'non_hardlink', detail: `${rel}（父目录不在槽位路径内）` };
+      }
+      cur = parent;
+    }
+    let parentReal;
+    try {
+      parentReal = rawRealFn(dirPath);
+    } catch (error) {
+      return { ok: false, kind: 'stat_failed', detail: `${rel}（解析父目录 realpath 失败：${error?.code || error?.message || error}）` };
+    }
+    if (!within(parentReal, slotReal)) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（父目录 realpath 越出槽位目录）` };
+    }
+    return { ok: true };
+  };
+
+  // 实时核验单个文件是否为原仓库同路径文件的硬链接（用于第一阶段全量扫描与第二阶段每次 unlink 紧前的 TOCTOU 复核）。
+  const verifyHardlinkFile = ({ rel, at, homePath, expected = null }) => {
+    const anc = verifyAncestorsInsideSlot(path.dirname(at), rel);
+    if (!anc.ok) return anc;
+
+    let mine;
+    try {
+      mine = _rawFs.lstatSync(at, { bigint: true });
+    } catch (error) {
+      if (expected && error?.code === 'ENOENT') return { ok: true, missing: true };
+      return { ok: false, kind: 'stat_failed', detail: `${rel}（读取文件 ID 失败：${error?.code || error?.message || error}）` };
+    }
+    if (mine.isSymbolicLink()) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（符号链接/联接/reparse point 而非确认硬链接）` };
+    }
+    if (!mine.isFile()) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（非普通文件）` };
+    }
+
+    let theirs;
+    try {
+      theirs = _rawFs.lstatSync(homePath, { bigint: true });
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        return { ok: false, kind: 'non_hardlink', detail: `${rel}（原仓库同路径不存在）` };
+      }
+      return { ok: false, kind: 'stat_failed', detail: `${rel}（读取原仓库文件 ID 失败：${error?.code || error?.message || error}）` };
+    }
+    if (!theirs.isFile() || theirs.isSymbolicLink()) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（原仓库同路径不是普通文件）` };
+    }
+    if (typeof mine.ino !== 'bigint' || typeof theirs.ino !== 'bigint' ||
+        typeof mine.dev !== 'bigint' || typeof theirs.dev !== 'bigint' ||
+        mine.ino <= 0n || theirs.ino <= 0n || mine.dev <= 0n || theirs.dev <= 0n) {
+      return { ok: false, kind: 'stat_failed', detail: `${rel}（文件 ID 或设备号无效：dev/ino 为 0 或不可读）` };
+    }
+    if (typeof mine.nlink !== 'bigint' || typeof theirs.nlink !== 'bigint') {
+      return { ok: false, kind: 'stat_failed', detail: `${rel}（硬链接计数不可读）` };
+    }
+    if (mine.ino !== theirs.ino || mine.dev !== theirs.dev) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（文件 ID 与原仓库不一致，非硬链接）` };
+    }
+    if (expected && (mine.dev !== expected.dev || mine.ino !== expected.ino)) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（删除前文件 ID 已变化，拒绝误删）` };
+    }
+    if (mine.nlink < 2n || theirs.nlink < 2n || mine.nlink !== theirs.nlink) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（硬链接计数不足或与原仓库不一致）` };
+    }
+    if ((typeof mine.size === 'bigint' && typeof theirs.size === 'bigint' && mine.size !== theirs.size) ||
+        (typeof mine.mtimeNs === 'bigint' && typeof theirs.mtimeNs === 'bigint' && mine.mtimeNs !== theirs.mtimeNs)) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（大小或修改时间与原仓库不一致）` };
+    }
+    if (sameRealPath(at, homePath)) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（与原仓库解析为同一路径）` };
+    }
+    try {
+      if (pathKey(rawRealFn(at)) === pathKey(rawRealFn(homePath))) {
+        return { ok: false, kind: 'non_hardlink', detail: `${rel}（与原仓库解析为同一物理路径）` };
+      }
+    } catch {}
+    return { ok: true, dev: mine.dev, ino: mine.ino };
+  };
 
   // 第一阶段（全只读）：递归遍历全部条目，确认每一个文件都是原仓库同路径文件的硬链接（同一 dev + ino 且 nlink >= 2）。
   const filesToUnlink = [];
@@ -1241,53 +1369,19 @@ export async function cleanupBrokenHardlinkSlot({
         dirsToRemove.push(childPath);
         continue;
       }
-      if (!mine.isFile()) {
-        if (nonHardlinks.length < 20) nonHardlinks.push(childRel);
-        if (nonHardlinkReasons.length < 5) nonHardlinkReasons.push(`${childRel}（非普通文件）`);
-        continue;
-      }
       const homePath = path.join(repo, ...childRelParts);
-      let theirs;
-      try {
-        theirs = _rawFs.lstatSync(homePath, { bigint: true });
-      } catch (error) {
-        if (error?.code === 'ENOENT') {
-          if (nonHardlinks.length < 20) nonHardlinks.push(childRel);
-          if (nonHardlinkReasons.length < 5) nonHardlinkReasons.push(`${childRel}（原仓库同路径不存在）`);
-        } else {
+      const checked = verifyHardlinkFile({ rel: childRel, at: childPath, homePath });
+      if (!checked.ok) {
+        if (checked.kind === 'stat_failed') {
           if (statErrors.length < 20) statErrors.push(childRel);
-          if (statErrorReasons.length < 5) statErrorReasons.push(`${childRel}（读取原仓库文件 ID 失败：${error?.code || error?.message || error}）`);
+          if (statErrorReasons.length < 5) statErrorReasons.push(checked.detail);
+        } else {
+          if (nonHardlinks.length < 20) nonHardlinks.push(childRel);
+          if (nonHardlinkReasons.length < 5) nonHardlinkReasons.push(checked.detail);
         }
         continue;
       }
-      if (!theirs.isFile() || theirs.isSymbolicLink()) {
-        if (nonHardlinks.length < 20) nonHardlinks.push(childRel);
-        if (nonHardlinkReasons.length < 5) nonHardlinkReasons.push(`${childRel}（原仓库同路径不是普通文件）`);
-        continue;
-      }
-      if (typeof mine.ino !== 'bigint' || typeof theirs.ino !== 'bigint' ||
-          typeof mine.dev !== 'bigint' || typeof theirs.dev !== 'bigint' ||
-          mine.ino <= 0n || theirs.ino <= 0n) {
-        if (statErrors.length < 20) statErrors.push(childRel);
-        if (statErrorReasons.length < 5) statErrorReasons.push(`${childRel}（文件 ID 无效或不可读）`);
-        continue;
-      }
-      if (mine.ino !== theirs.ino || mine.dev !== theirs.dev) {
-        if (nonHardlinks.length < 20) nonHardlinks.push(childRel);
-        if (nonHardlinkReasons.length < 5) nonHardlinkReasons.push(`${childRel}（文件 ID 与原仓库不一致，非硬链接）`);
-        continue;
-      }
-      if (typeof mine.nlink === 'bigint' && mine.nlink < 2n) {
-        if (nonHardlinks.length < 20) nonHardlinks.push(childRel);
-        if (nonHardlinkReasons.length < 5) nonHardlinkReasons.push(`${childRel}（硬链接计数不足）`);
-        continue;
-      }
-      if (sameRealPath(childPath, homePath)) {
-        if (nonHardlinks.length < 20) nonHardlinks.push(childRel);
-        if (nonHardlinkReasons.length < 5) nonHardlinkReasons.push(`${childRel}（与原仓库解析为同一路径）`);
-        continue;
-      }
-      filesToUnlink.push({ rel: childRel, at: childPath });
+      filesToUnlink.push({ rel: childRel, at: childPath, homePath, dev: checked.dev, ino: checked.ino });
     }
   };
 
@@ -1310,19 +1404,52 @@ export async function cleanupBrokenHardlinkSlot({
     );
   }
 
-  // 第二阶段（全部确认为硬链接后）：用 rawFsp 逐一删硬链接、自底向上删空目录，再仅删本槽位的单条 git worktree 元数据。
-  for (const { rel, at } of filesToUnlink) {
+  // 第二阶段（全部确认为硬链接后）：每个文件在 unlink 紧前重新核验硬链接身份、非 symlink/reparse point 与父目录 realpath，
+  // 任一项不符立即跳过该文件并保持整个槽位 retained。
+  for (const { rel, at, homePath, dev, ino } of filesToUnlink) {
     try {
-      await retryFsBusy(() => _rawFsp.unlink(at));
+      await retryFsBusy(async () => {
+        const recheck = verifyHardlinkFile({ rel, at, homePath, expected: { dev, ino } });
+        if (!recheck.ok) {
+          const abort = new Error(recheck.detail);
+          abort.__toctouAbort = true;
+          abort.__kind = recheck.kind;
+          throw abort;
+        }
+        if (recheck.missing) return;
+        await _rawFsp.unlink(at);
+      });
     } catch (error) {
+      if (error?.__toctouAbort) {
+        const reason = error.__kind === 'stat_failed' ? 'broken_slot_stat_failed' : 'broken_slot_non_hardlink';
+        return retain(reason, `删除前实时复核未通过，已跳过该文件并保持槽位 retained：${error.message}`, [rel]);
+      }
       if (error?.code === 'ENOENT') continue;
       return retain('broken_slot_remove_failed', `删除残缺槽位硬链接 ${rel} 失败（${error?.code || error?.message || error}），保持保留。`, [rel]);
     }
   }
   for (const dir of dirsToRemove) {
     try {
-      await retryFsBusy(() => _rawFsp.rmdir(dir));
+      await retryFsBusy(async () => {
+        let dirStat;
+        try {
+          dirStat = _rawFs.lstatSync(dir);
+        } catch (err) {
+          if (err?.code === 'ENOENT') return;
+          throw err;
+        }
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || !within(rawRealFn(dir), slotReal)) {
+          const abort = new Error(`${dir}（删除前校验不是槽位内普通目录）`);
+          abort.__toctouAbort = true;
+          abort.__kind = 'non_hardlink';
+          throw abort;
+        }
+        await _rawFsp.rmdir(dir);
+      });
     } catch (error) {
+      if (error?.__toctouAbort) {
+        return retain('broken_slot_non_hardlink', `删除空目录前实时复核未通过，保持槽位 retained：${error.message}`);
+      }
       if (error?.code === 'ENOENT') continue;
       return retain('broken_slot_remove_failed', `删除残缺槽位空目录 ${dir} 失败（${error?.code || error?.message || error}），保持保留。`);
     }
