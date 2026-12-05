@@ -4105,8 +4105,291 @@ def stage_result(job_dir, result, *, activity=None):
     return tmp
 
 
+METRICS_SCHEMA_V = 1
+
+
+def _account_basename(agy_home):
+    if not isinstance(agy_home, str):
+        return None
+    cleaned = agy_home.strip().rstrip("/\\")
+    if not cleaned:
+        return None
+    parts = re.split(r"[/\\]", cleaned)
+    return parts[-1] or None
+
+
+def extract_phase_timings(events_path, finished_at=None):
+    """Parse runner.phase durations, account switches and agy update_steps events from events.jsonl."""
+    path = Path(events_path)
+    if not path.is_file():
+        return None
+    phases = []
+    update_steps_events = 0
+    step_indices = set()
+    account_switches = 0
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        for order, raw in enumerate(handle):
+            if not raw.strip():
+                continue
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("type")
+            if ev_type == "runner.phase":
+                phase = ev.get("phase")
+                ts = ev.get("time")
+                if isinstance(phase, str):
+                    if phase == "account_switch":
+                        account_switches += 1
+                    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                        phases.append((float(ts), order, phase))
+            elif (ev_type == "agy.progress" and ev.get("event") == "step_update"
+                  and ev.get("tool") == "update_steps"):
+                update_steps_events += 1
+                idx = ev.get("step_index")
+                if isinstance(idx, int) and not isinstance(idx, bool):
+                    step_indices.add(idx)
+
+    phases.sort(key=lambda item: (item[0], item[1]))
+    lock_wait_s = 0.0
+    engine_wait_s = 0.0
+    retry_wait_s = 0.0
+    running_s = 0.0
+    finalizing_s = 0.0
+    first_running_at = None
+
+    for i, (t_start, _, phase) in enumerate(phases):
+        if phase in ("codex_running", "gemini_running") and first_running_at is None:
+            first_running_at = t_start
+        t_end = phases[i + 1][0] if i + 1 < len(phases) else finished_at
+        dt = max(0.0, float(t_end) - t_start) if isinstance(t_end, (int, float)) else 0.0
+        if phase == "lock_wait":
+            lock_wait_s += dt
+        elif phase == "engine_wait":
+            engine_wait_s += dt
+        elif phase == "retry_wait":
+            retry_wait_s += dt
+        elif phase in ("codex_running", "gemini_running", "codex_reconnecting"):
+            running_s += dt
+        elif phase in ("finalizing", "cleanup_wait"):
+            finalizing_s += dt
+
+    return {
+        "first_running_at": first_running_at,
+        "lock_wait_s": round(lock_wait_s, 3),
+        "engine_wait_s": round(engine_wait_s, 3),
+        "retry_wait_s": round(retry_wait_s, 3),
+        "running_s": round(running_s, 3),
+        "finalizing_s": round(finalizing_s, 3),
+        "account_switches": account_switches,
+        "update_steps_events": update_steps_events,
+        "update_steps_calls": len(step_indices) if step_indices else None,
+    }
+
+
+def _metrics_dir_for(job_dir):
+    path = Path(job_dir)
+    if path.parent.name != "jobs":
+        return None
+    if path.parent == HOME / "jobs":
+        return HOME / "metrics"
+    return path.parent.parent / "metrics"
+
+
+def _append_metrics_line(metrics_dir, filename, record):
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    except UnicodeEncodeError:
+        line = (json.dumps(record, separators=(",", ":")) + "\n").encode("ascii")
+    lock_path = metrics_dir / "ledger.lock"
+    deadline = time.monotonic() + 2.0
+    lock = None
+    while lock is None:
+        lock = acquire_file_lock(lock_path, blocking=False)
+        if lock is not None:
+            break
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Timed out waiting for metrics ledger lock")
+        time.sleep(0.005)
+    with lock:
+        with open(metrics_dir / filename, "ab") as handle:
+            handle.write(line)
+            handle.flush()
+
+
+def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
+    job_dir = Path(job_dir)
+    task = {}
+    args_file = job_dir / "args.json"
+    with suppress(OSError, ValueError, TypeError):
+        raw_task = json.loads(args_file.read_text("utf-8"))
+        if isinstance(raw_task, dict):
+            task = raw_task
+
+    context = task.get("context") if isinstance(task.get("context"), dict) else None
+    if context is None and isinstance(result.get("context"), dict):
+        context = result.get("context")
+    context = context or {}
+    routing = context.get("routing") if isinstance(context.get("routing"), dict) else {}
+    continuation = context.get("continuation") if isinstance(context.get("continuation"), dict) else {}
+    dispatcher = context.get("dispatcher") if isinstance(context.get("dispatcher"), dict) else {}
+    task_opts = result.get("task_options") if isinstance(result.get("task_options"), dict) else {}
+
+    started_at = result.get("started_at") if isinstance(result.get("started_at"), (int, float)) else None
+    if started_at is None:
+        with suppress(OSError):
+            started_at = args_file.stat().st_mtime
+    finished_at = result.get("finished_at") if isinstance(result.get("finished_at"), (int, float)) else None
+    if finished_at is None:
+        result_file = job_dir / "result.json"
+        try:
+            finished_at = result_file.stat().st_mtime
+        except OSError:
+            finished_at = time.time()
+
+    runner_duration_s = result.get("duration_s") if isinstance(result.get("duration_s"), (int, float)) else None
+    if isinstance(started_at, (int, float)) and isinstance(finished_at, (int, float)):
+        wall_duration_s = round(max(0.0, float(finished_at) - float(started_at)), 3)
+    else:
+        wall_duration_s = round(float(runner_duration_s), 3) if runner_duration_s is not None else None
+
+    timings = extract_phase_timings(job_dir / "events.jsonl", finished_at=finished_at)
+    if timings is not None and wall_duration_s is not None:
+        exec_duration_s = round(
+            max(0.0, wall_duration_s - timings["lock_wait_s"] - timings["engine_wait_s"] - timings["retry_wait_s"]),
+            3,
+        )
+    else:
+        exec_duration_s = None
+
+    if activity is None:
+        activity = runner_activity(job_dir / "events.jsonl")
+    activity = activity if isinstance(activity, dict) else {}
+
+    status = result.get("execution_status") or result.get("status")
+    last_error_kind = result.get("last_error_kind") or activity.get("last_error_kind")
+    error_kind = result.get("error_kind")
+    if status == "failed" and not error_kind:
+        error_kind = last_error_kind or "unknown"
+
+    engine = task_opts.get("engine") or task.get("engine") or result.get("engine") or "codex"
+    model = task_opts.get("model") or task.get("model") or routing.get("model")
+    effort = task_opts.get("effort") or task.get("effort")
+    service_tier = task_opts.get("service_tier") or task.get("service_tier")
+    agy_home = task_opts.get("agy_home") or task.get("agy_home")
+    agy_account = _account_basename(agy_home)
+    accounts_used = [agy_account] if agy_account else []
+
+    verification_of = context.get("verification_of")
+    write_flag = context.get("write") if isinstance(context.get("write"), bool) else None
+    job_kind = "verify" if (verification_of and write_flag is False) else "exec"
+
+    speculative_raw = context.get("speculative_on") or routing.get("speculative_on")
+    speculative_on = [s for s in speculative_raw if isinstance(s, str)] if isinstance(speculative_raw, list) else []
+
+    commands_raw = result.get("commands_run")
+    if isinstance(commands_raw, int) and not isinstance(commands_raw, bool):
+        commands_run = commands_raw
+    elif isinstance(commands_raw, list):
+        commands_run = len(commands_raw)
+    else:
+        commands_run = None
+
+    usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+    criteria = result.get("criteria_counts") if isinstance(result.get("criteria_counts"), dict) else None
+
+    return {
+        "schema_v": METRICS_SCHEMA_V,
+        "job_id": job_dir.name,
+        "source": source,
+        "owner": context.get("owner"),
+        "cwd": result.get("cwd") or task.get("cwd"),
+        "job_kind": job_kind,
+        "write": write_flag,
+        "engine": engine,
+        "model": model,
+        "effort": effort,
+        "service_tier": service_tier,
+        "agy_account": agy_account,
+        "accounts_used": accounts_used,
+        "account_switches": timings["account_switches"] if timings is not None else None,
+        "dispatcher_version": dispatcher.get("version"),
+        "dispatcher_revision": dispatcher.get("revision"),
+        "max_engine_running": task.get("max_engine_running"),
+        "parent_job_id": continuation.get("parent_job_id") or routing.get("parent_job_id") or result.get("parent_job_id"),
+        "verification_of": verification_of,
+        "fallback_of": context.get("fallback_of"),
+        "thread_id": result.get("conversation_id") or result.get("thread_id") or task.get("resume"),
+        "speculative_on": speculative_on,
+        "ab": bool(routing.get("ab") is True),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "first_running_at": timings["first_running_at"] if timings is not None else None,
+        "wall_duration_s": wall_duration_s,
+        "runner_duration_s": runner_duration_s,
+        "lock_wait_s": timings["lock_wait_s"] if timings is not None else None,
+        "engine_wait_s": timings["engine_wait_s"] if timings is not None else None,
+        "retry_wait_s": timings["retry_wait_s"] if timings is not None else None,
+        "running_s": timings["running_s"] if timings is not None else None,
+        "finalizing_s": timings["finalizing_s"] if timings is not None else None,
+        "exec_duration_s": exec_duration_s,
+        "status": status,
+        "error_kind": error_kind,
+        "last_error_kind": last_error_kind,
+        "infra_failure": bool(result.get("infra_failure") is True),
+        "attempts": result.get("attempts") if result.get("attempts") is not None else activity.get("attempt"),
+        "report_status": result.get("report_status"),
+        "criteria_counts": criteria,
+        "commands_run": commands_run,
+        "files_changed_total": result.get("files_changed_total"),
+        "update_steps_events": timings["update_steps_events"] if timings is not None else None,
+        "update_steps_calls": timings["update_steps_calls"] if timings is not None else None,
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+        "thinking_tokens": usage.get("thinking_tokens"),
+        "cache_read_tokens": usage.get("cache_read_tokens"),
+        "total_tokens": usage.get("total_tokens"),
+        "usage_scope": result.get("usage_scope"),
+    }
+
+
+def append_job_metrics(job_dir, result, *, activity=None):
+    with suppress(Exception):
+        metrics_dir = _metrics_dir_for(job_dir)
+        if metrics_dir is None:
+            return
+        record = build_job_metrics_record(job_dir, result, activity=activity, source="live")
+        ts = record.get("finished_at") if isinstance(record.get("finished_at"), (int, float)) else time.time()
+        month = time.strftime("%Y%m", time.localtime(ts))
+        _append_metrics_line(metrics_dir, f"jobs-{month}.jsonl", record)
+
+
+def append_review_metrics(job_dir, job_id, entry, review_index):
+    with suppress(Exception):
+        metrics_dir = _metrics_dir_for(job_dir)
+        if metrics_dir is None:
+            return
+        reviewed_at = entry.get("time") if isinstance(entry.get("time"), (int, float)) else time.time()
+        record = {
+            "schema_v": METRICS_SCHEMA_V,
+            "job_id": job_id,
+            "source": "live",
+            "reviewed_at": reviewed_at,
+            "reviewer": entry.get("reviewer"),
+            "status": entry.get("status"),
+            "review_index": review_index,
+        }
+        month = time.strftime("%Y%m", time.localtime(reviewed_at))
+        _append_metrics_line(metrics_dir, f"reviews-{month}.jsonl", record)
+
+
 def write_result(job_dir, result, *, activity=None):
     os.replace(stage_result(job_dir, result, activity=activity), job_dir / "result.json")
+    append_job_metrics(job_dir, result, activity=activity)
 
 
 def write_task_result(args, run_dir, result):
@@ -4131,6 +4414,7 @@ def write_task_result(args, run_dir, result):
                 else:
                     with suppress(OSError):  # A terminal receipt already makes the PID record inert.
                         clear_attempt_record(run_dir)
+                    append_job_metrics(run_dir, result)
                     return
             try:
                 stop_windows_job(job)
@@ -4606,6 +4890,8 @@ def review_job(args, review):
             raise ValueError("reviews temporary artifact is outside job directory")
         tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
         os.replace(tmp, job_dir / "reviews.json")
+        review_index = len(data["history"])
+    append_review_metrics(job_dir, args.job_id, entry, review_index)
     return job_status(args.job_id)
 
 
