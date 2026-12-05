@@ -450,10 +450,7 @@ test('codex_purpose tool records purpose + renames DSH title, and merge_health p
         stateDir,
         workspaces: [repo],
         worktree: { repos: [repo], root: wtRoot, perJob: false },
-        runner: {
-          list: async () => ({ total: 0, next_offset: null, jobs: [] }),
-        },
-      });
+      }, async () => ({ total: 0, next_offset: null, jobs: [] }));
     } finally {
       globalThis.setInterval = origSetInterval;
       globalThis.clearInterval = origClearInterval;
