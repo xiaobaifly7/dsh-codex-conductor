@@ -10,7 +10,7 @@ after(() => {
   assert.equal(path.dirname(localAppData), path.resolve(tmpdir()));
   rmSync(localAppData, { recursive: true, force: true });
 });
-const { apply, nextStep, normPath } = await import('./index.mjs');
+const { apply, nextStep, normPath, productPaths } = await import('./index.mjs');
 const { defaultEngineLine } = await import('./engines.mjs');
 const schema = JSON.parse(readFileSync(new URL('./report.v2.schema.json', import.meta.url), 'utf8'));
 const exec = { agent: { id: 'verify-session', session: { header: { cwd: '/work/planner' }, log: [] } } };
@@ -2450,10 +2450,12 @@ async function makeTempGitRepo(prefix) {
   return { base, root, git };
 }
 
-function perJobHarness({ config = {}, stateJobs = new Map() } = {}) {
+function perJobHarness({ config = {}, stateJobs = new Map(), hooks = {} } = {}) {
   const tools = {};
+  const handlers = {};
   const calls = [];
-  let seq = 0;
+  let guard;
+  let seq = stateJobs.size;
   const run = async (_cfg, argv, options = {}) => {
     calls.push({ argv, ...options });
     if (argv[0] === 'start') {
@@ -2461,18 +2463,26 @@ function perJobHarness({ config = {}, stateJobs = new Map() } = {}) {
       const cwd = option(argv, '--cwd');
       const scope = [];
       for (let i = 0; i < argv.length; i++) if (argv[i] === '--scope') scope.push(argv[i + 1]);
+      const writableRoots = [];
+      for (let i = 0; i < argv.length; i++) if (argv[i] === '--writable-root') writableRoots.push(argv[i + 1]);
       const sandbox = option(argv, '--sandbox') ?? 'workspace-write';
+      const resumeArg = option(argv, '--resume');
       const job_id = `PJ-${++seq}`;
       const record = {
         job_id, status: 'running', execution_status: 'running',
-        thread_id: payload.resume || `th-${job_id}`,
+        thread_id: resumeArg || `th-${job_id}`,
         cwd, sandbox, scope, scope_paths: scope.map(s => path.isAbsolute(s) ? s : path.join(cwd, s)),
         log_dir: `/runner/jobs/${job_id}`,
         context: payload.context,
+        prompt: payload.prompt,
         started_at: Date.now() / 1000,
-        task_options: { writable_roots: [] },
+        task_options: { writable_roots: writableRoots },
         files_changed: [], write_paths: [],
       };
+      if (hooks.onStart) {
+        const override = await hooks.onStart({ argv, options, payload, record, stateJobs });
+        if (override !== undefined) return override;
+      }
       stateJobs.set(job_id, record);
       return { job_id, status: 'running' };
     }
@@ -2481,6 +2491,10 @@ function perJobHarness({ config = {}, stateJobs = new Map() } = {}) {
       return rec ? structuredClone(rec) : { status: 'failed', error_kind: 'unknown_job', job_id: argv[1] };
     }
     if (argv[0] === 'list') {
+      if (hooks.onList) {
+        const override = await hooks.onList({ argv, options, stateJobs });
+        if (override !== undefined) return override;
+      }
       let rows = [...stateJobs.values()];
       const st = option(argv, '--status');
       if (st) rows = rows.filter(r => r.status === st);
@@ -2498,6 +2512,8 @@ function perJobHarness({ config = {}, stateJobs = new Map() } = {}) {
             ...(r.context?.routing?.worktree_job_id ? { worktree_job_id: r.context.routing.worktree_job_id } : {}),
             ...(r.context?.routing?.worktree_path ? { worktree_path: r.context.routing.worktree_path } : {}),
             ...(r.context?.routing?.worktree_branch ? { worktree_branch: r.context.routing.worktree_branch } : {}),
+            ...(r.context?.routing?.worktree_repo ? { worktree_repo: r.context.routing.worktree_repo } : {}),
+            ...(r.context?.routing?.worktree_lock_all ? { worktree_lock_all: r.context.routing.worktree_lock_all } : {}),
           },
         })),
         total: rows.length,
@@ -2505,7 +2521,13 @@ function perJobHarness({ config = {}, stateJobs = new Map() } = {}) {
     }
     if (argv[0] === 'repeat-guard') return { status: 'completed', standing: [] };
     if (argv[0] === 'verification-version') return { verification_version: 'v-commit-fixed' };
-    if (argv[0] === 'cancel') return { status: 'cancelled' };
+    if (argv[0] === 'cancel') {
+      if (hooks.onCancel) {
+        const override = await hooks.onCancel({ argv, options, stateJobs });
+        if (override !== undefined) return override;
+      }
+      return { status: 'cancelled' };
+    }
     if (argv[0] === 'review') return { verification_status: JSON.parse(options.stdin).status };
     if (argv[0] === 'products') return { status: 'completed', paths: [] };
     throw new Error(`Unexpected runner call: ${argv.join(' ')}`);
@@ -2514,9 +2536,9 @@ function perJobHarness({ config = {}, stateJobs = new Map() } = {}) {
   process.env.LOCALAPPDATA = localAppData;
   try {
     apply({
-      tools: { register(tool) { tools[tool.name] = tool; }, guard() {} },
+      tools: { register(tool) { tools[tool.name] = tool; }, guard(fn) { guard = fn; } },
       logger: { warn() {} },
-      on() {},
+      on(event, fn) { handlers[event] = fn; },
       get() {},
     }, {
       workspaces: [path.dirname(config.worktree?.repos?.[0] ?? '/work')],
@@ -2528,7 +2550,7 @@ function perJobHarness({ config = {}, stateJobs = new Map() } = {}) {
     if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = previousLocalAppData;
   }
-  return { tools, calls, stateJobs };
+  return { tools, calls, stateJobs, guard: (c) => guard?.(c), execute: (c, next) => handlers['tools/execute']?.(c, next) };
 }
 
 test('perJob T1 & T7: perJob=true runs disjoint writes in separate _j slots and auto-merges cleanly; perJob=false keeps legacy behavior', async () => {
@@ -2803,5 +2825,495 @@ test('perJob T6 & T7 transition: codex_continue remaps paths and forces fresh wh
     assert.equal(wtClosed.worktrees[0].status, 'closed');
   } finally {
     rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #1: codex_continue on A must NOT hijack slot _j/1 now retained/conflict by B', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r1-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r1000001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    // 1. A runs in _j/1, completes, merges into conv, and _j/1 recycles to idle.
+    const rA = await h.tools.codex_run.execute({ task: `修改 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const jA = h.stateJobs.get(rA.job_id);
+    writeFileSync(path.join(jA.cwd, 'src', 'a.txt'), 'A-done\n');
+    git(jA.cwd, 'add', '-A'); git(jA.cwd, 'commit', '-q', '-m', 'A');
+    jA.status = 'completed'; jA.execution_status = 'completed';
+    jA.worktree_commit = git(jA.cwd, 'rev-parse', 'HEAD').trim();
+    jA.files_changed = [{ path: 'src/a.txt' }];
+    jA.structured = {
+      summary: 'A partial',
+      criteria: acceptance.map((c, i) => ({ criterion: c, status: i === 0 ? 'met' : 'not_met', evidence: 'gap' })),
+      files_changed: ['src/a.txt'], deviations: [], unresolved: [], blockers: [],
+    };
+    await h.tools.codex_status.execute({ job_id: jA.job_id }, caller);
+
+    // 2. B borrows _j/1, writes dirty uncommitted WIP, and fails -> _j/1 is retained (owned by B).
+    const rB = await h.tools.codex_run.execute({ task: `修改 ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, caller);
+    const jB = h.stateJobs.get(rB.job_id);
+    assert.equal(jB.cwd, jA.cwd, 'B reused idle slot _j/1');
+    writeFileSync(path.join(jB.cwd, 'src', 'b.txt'), 'B-dirty-wip\n');
+    jB.status = 'failed'; jB.execution_status = 'failed';
+    await h.tools.codex_status.execute({ job_id: jB.job_id }, caller);
+
+    // 3. Call codex_continue on A (inherits cwd=_j/1): must NOT hijack B's retained _j/1!
+    const startBefore = h.calls.filter(c => c.argv[0] === 'start').length;
+    const rContA = await h.tools.codex_continue.execute({ job_id: jA.job_id, resolution: '补齐 A 的第 2 项' }, caller);
+    const jContA = h.stateJobs.get(rContA.job_id);
+    const startCall = h.calls.filter(c => c.argv[0] === 'start')[startBefore];
+    assert.notEqual(jContA.cwd, jB.cwd, 'codex_continue(A) must NOT reuse slot _j/1 retained by B');
+    assert.equal(readFileSync(path.join(jB.cwd, 'src', 'b.txt'), 'utf8'), 'B-dirty-wip\n', 'B dirty WIP untouched');
+    assert.equal(option(startCall.argv, '--resume'), undefined, 'new slot must force fresh thread');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #2: two concurrent dispatches targeting the same retained/conflict slot cannot both acquire it', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r2-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r2000002-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    // Create a retained dirty slot _j/1.
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'dirty-wip\n');
+    j1.status = 'failed'; j1.execution_status = 'failed';
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    // Dispatch TWO concurrent jobs targeting the same retained slot path j1.cwd.
+    const [p1, p2] = await Promise.allSettled([
+      h.tools.codex_run.execute({ task: `修复 ${j1.cwd} 改动 1`, acceptance, write: true, cwd: j1.cwd, scope: ['src/a.txt'] }, caller),
+      h.tools.codex_run.execute({ task: `修复 ${j1.cwd} 改动 2`, acceptance, write: true, cwd: j1.cwd, scope: ['src/a.txt'] }, caller),
+    ]);
+    const fulfilled = [p1, p2].filter(r => r.status === 'fulfilled');
+    const rejected = [p1, p2].filter(r => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1, 'at most one concurrent job may acquire the retained slot');
+    assert.equal(rejected.length, 1, 'second concurrent job targeting same retained slot must be rejected');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #3: settleJobWorktree(A) must NOT hijack _j/1 owned by un-bound B (job_id=null) and delete B branch', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r3-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r3000003-0', session: { header: { cwd: root }, log: [] } } };
+    let pauseBStart = false;
+    let bStartEntered;
+    let releaseBStart;
+    const bStartEnteredPromise = new Promise(resolve => { bStartEntered = resolve; });
+    const bStartReleasePromise = new Promise(resolve => { releaseBStart = resolve; });
+
+    const h = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+      hooks: {
+        async onStart({ record, stateJobs }) {
+          if (pauseBStart) {
+            pauseBStart = false;
+            bStartEntered(record);
+            await bStartReleasePromise;
+            stateJobs.set(record.job_id, record);
+            return { job_id: record.job_id, status: 'running' };
+          }
+        },
+      },
+    });
+
+    // 1. A completes and merges in _j/1 -> _j/1 becomes idle.
+    const rA = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const jA = h.stateJobs.get(rA.job_id);
+    writeFileSync(path.join(jA.cwd, 'src', 'a.txt'), 'A-done\n');
+    git(jA.cwd, 'add', '-A'); git(jA.cwd, 'commit', '-q', '-m', 'A');
+    jA.status = 'completed'; jA.execution_status = 'completed';
+    jA.worktree_commit = git(jA.cwd, 'rev-parse', 'HEAD').trim();
+    jA.files_changed = [{ path: 'src/a.txt' }]; jA.structured = report();
+    await h.tools.codex_status.execute({ job_id: jA.job_id }, caller);
+
+    // 2. B borrows _j/1 (status='in_use', job_id=null) and pauses inside conductor.start before bindJobSlot.
+    pauseBStart = true;
+    const bPromise = h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, caller);
+    const bRecord = await bStartEnteredPromise;
+    assert.equal(bRecord.cwd, jA.cwd, 'B acquired idle slot _j/1');
+    const bBranch = bRecord.context.routing.worktree_branch;
+
+    // 3. While B is un-bound (job_id=null), query A -> triggers settleJobWorktree(A)!
+    await h.tools.codex_status.execute({ job_id: jA.job_id }, caller);
+
+    // Assert B's branch still exists and _j/1 is still in_use on B's branch (NOT detached/deleted/idle!).
+    const branchCheck = git(root, 'branch', '--list', bBranch).trim();
+    assert.ok(branchCheck.includes(bBranch), `B branch ${bBranch} must NOT be deleted by settle(A)`);
+    const slots = JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots;
+    const slot1 = Object.values(slots).find(s => s.slot_id === '_j/1');
+    assert.equal(slot1.status, 'in_use', 'slot _j/1 must remain in_use for B');
+    assert.equal(slot1.branch, bBranch, 'slot _j/1 branch must remain B branch');
+
+    releaseBStart();
+    await bPromise;
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #4: unknown start outcome (runner_timeout / unknownState / aborted) must keep slot occupied and NOT recycle to idle', async () => {
+  const { base, root } = await makeTempGitRepo('conductor-perjob-r4-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r4000004-0', session: { header: { cwd: root }, log: [] } } };
+    let mode = 'runner_timeout';
+    const h = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+      hooks: {
+        async onStart({ record, stateJobs }) {
+          if (mode === 'runner_timeout') {
+            mode = 'normal';
+            // Process actually started in runner, but bridge returned runner_timeout!
+            stateJobs.set(record.job_id, record);
+            return { status: 'failed', error_kind: 'runner_timeout', error: 'start timed out' };
+          }
+          if (mode === 'aborted') {
+            mode = 'normal';
+            stateJobs.set(record.job_id, record);
+            return { job_id: record.job_id, status: 'running' };
+          }
+        },
+        async onCancel() {
+          // Cancel unconfirmed!
+          return { status: 'unknown', error_kind: 'bridge_error', error: 'cancel timed out' };
+        },
+      },
+    });
+
+    // Sub-case 4a: runner_timeout on A -> _j/1 must NOT become idle, so next job B MUST get _j/2!
+    await h.tools.codex_run.execute({ task: `任务 A ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const slotsAfterTimeout = JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots;
+    const slot1 = Object.values(slotsAfterTimeout).find(s => s.slot_id === '_j/1');
+    assert.notEqual(slot1.status, 'idle', 'slot _j/1 must NOT recycle to idle on runner_timeout');
+
+    const rB = await h.tools.codex_run.execute({ task: `任务 B ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, caller);
+    const jB = h.stateJobs.get(rB.job_id);
+    assert.match(jB.cwd, /[\\/]_j[\\/]2$/, 'next job must allocate _j/2 and must NOT overwrite _j/1');
+
+    // Sub-case 4b: signal.aborted right as start finishes with unconfirmed cancel -> slot _j/3 must NOT become idle!
+    mode = 'aborted';
+    const ac = new AbortController();
+    const abortedCaller = { ...caller, signal: ac.signal };
+    // Abort during start via hook: let's abort immediately after start returns by wrapping signal in a fresh call.
+    const ac2 = new AbortController();
+    const hAbort = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+      stateJobs: h.stateJobs,
+      hooks: {
+        async onStart({ record, stateJobs }) {
+          stateJobs.set(record.job_id, record);
+          ac2.abort(new Error('aborted during start'));
+          return { job_id: record.job_id, status: 'running' };
+        },
+        async onCancel() {
+          return { status: 'unknown', error_kind: 'bridge_error', error: 'cancel timed out' };
+        },
+      },
+    });
+    await assert.rejects(
+      hAbort.tools.codex_run.execute({ task: `任务 C ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, { ...caller, signal: ac2.signal }),
+    );
+    const slotsAfterAbort = JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots;
+    const slot3 = Object.values(slotsAfterAbort).find(s => s.slot_id === '_j/3');
+    assert.ok(slot3, 'slot _j/3 exists');
+    assert.notEqual(slot3.status, 'idle', 'slot _j/3 must NOT recycle to idle when abort cancel is unconfirmed');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #6b: perJob=false productPaths must NOT allow original repo path (matches origin/main)', async () => {
+  const { base, root } = await makeTempGitRepo('conductor-perjob-r6b-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r6b00001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({
+      config: { stateDir, workspaces: [base], plannerReads: 'products', worktree: { repos: [root], maxUntracked: 10, perJob: false } },
+    });
+    const r = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j = h.stateJobs.get(r.job_id);
+    j.status = 'completed'; j.execution_status = 'completed';
+    j.files_changed = [{ path: 'src/a.txt', change: 'modified' }];
+    j.structured = report();
+    await h.tools.codex_status.execute({ job_id: j.job_id }, caller);
+
+    const checkRead = async (filePath) => {
+      const call = { ...caller, name: 'read', arguments: { file_path: filePath } };
+      const reason = h.guard(call);
+      if (reason !== undefined) return reason;
+      const res = await h.execute(call, async () => ({ isError: false, value: {}, content: [] }));
+      return res?.isError ? res.error.message : undefined;
+    };
+    // Direct parity check against origin/main productPaths (only conv_wt/src/a.txt + log_dir artifacts, never repo/src/a.txt).
+    const expectedMainPaths = [
+      normPath(path.join(j.cwd, 'src', 'a.txt')),
+      `${j.log_dir}/evidence`,
+      ...['prompt.txt', 'args.json', 'last_message.txt', 'result.json', 'reviews.json', 'events.jsonl', 'stderr.log'].map(f => `${j.log_dir}/${f}`),
+    ];
+    assert.deepEqual(productPaths(j), expectedMainPaths,
+      'perJob=false productPaths must match origin/main identically');
+    // conv_wt product path is allowed, while original repo path must NOT be allowed when perJob=false (matches origin/main)!
+    assert.equal(await checkRead(path.join(j.cwd, 'src', 'a.txt')), undefined, 'conv_wt product path allowed');
+    assert.match(String(await checkRead(path.join(root, 'src', 'a.txt')) ?? ''), /原料|只能读取/,
+      'perJob=false must NOT extra-allow original repo path (matches origin/main)');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #7c & #8b: plugin queueLine locks writable_roots and post-conv ignored junction triggers worktree_lock_all', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r78-');
+  try {
+    const { mkdirSync } = await import('node:fs');
+    const stateDir = path.join(base, 'state');
+    const sharedOut = path.join(base, 'shared_out');
+    mkdirSync(sharedOut, { recursive: true });
+    const caller = { agent: { id: 'session-r7800001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+    });
+
+    // 7c: Two workspace-write per-job writers with disjoint in-repo scopes but shared writable_roots -> queueLine detects overlap!
+    await h.tools.codex_run.execute({
+      task: `写入 ${path.join(root, 'src', 'a.txt')} 与外部目录`, acceptance, write: true,
+      host_access: false, scope: ['src/a.txt'], writable_roots: [sharedOut],
+    }, caller);
+    const r2 = await h.tools.codex_run.execute({
+      task: `写入 ${path.join(root, 'src', 'b.txt')} 与同一外部目录`, acceptance, write: true,
+      host_access: false, scope: ['src/b.txt'], writable_roots: [sharedOut],
+    }, caller);
+    assert.match(String(r2.next ?? ''), /重叠|排队/, 'plugin writeLockRoots must detect shared writable_roots overlap');
+
+    // 8b: Create a NEW ignored dir `data/` in repo AFTER conv_wt was already created (not in convEntry.links, not in SHARED_IGNORED_DIR_HINTS).
+    writeFileSync(path.join(root, '.gitignore'), 'vm\n*.bin\ndata/\n');
+    mkdirSync(path.join(root, 'data'), { recursive: true });
+    writeFileSync(path.join(root, 'data', 'seed.txt'), 'seed\n');
+    const { clearIgnoredCache } = await import('./worktree.mjs');
+    clearIgnoredCache(root);
+
+    const rData = await h.tools.codex_run.execute({
+      task: `写入 ${path.join(root, 'data', 'out.json')}`, acceptance, write: true,
+      scope: ['data/out.json'],
+    }, caller);
+    const jData = h.stateJobs.get(rData.job_id);
+    assert.equal(jData.context.routing.worktree_lock_all, true,
+      'scope crossing newly-created ignored junction data/ must set worktree_lock_all=true');
+    const sharedRoots = (jData.context.routing.worktree_shared_ignored_roots ?? []).map(p => normPath(p).toLowerCase());
+    assert.ok(
+      sharedRoots.some(p => p.includes(normPath(path.join(root, 'data')).toLowerCase())),
+      'worktree_shared_ignored_roots must include physical target under repo/data',
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #9: perJob true->false blocks mergeJobToConv while a write job is running in conv_wt, then auto-merges after it finishes', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r9-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r9000001-0', session: { header: { cwd: root }, log: [] } } };
+    const hOn = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+    });
+
+    // 1. A starts in _j/1 while perJob=true.
+    const rA = await hOn.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const jA = hOn.stateJobs.get(rA.job_id);
+    const convWt = jA.context.routing.worktree_lock_base;
+    const convHeadBefore = git(convWt, 'rev-parse', 'HEAD').trim();
+
+    // 2. Switch config to perJob=false and start write job B directly in conv_wt (running, clean disk).
+    const hOff = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: false } },
+      stateJobs: hOn.stateJobs,
+    });
+    const rB = await hOff.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, caller);
+    const jB = hOff.stateJobs.get(rB.job_id);
+    assert.equal(jB.cwd, convWt, 'B runs directly in conv_wt under perJob=false');
+
+    // 3. A finishes and commits -> settleJobWorktree(A) must NOT advance conv_wt while B is running!
+    writeFileSync(path.join(jA.cwd, 'src', 'a.txt'), 'A-from-slot\n');
+    git(jA.cwd, 'add', '-A'); git(jA.cwd, 'commit', '-q', '-m', 'A');
+    jA.status = 'completed'; jA.execution_status = 'completed';
+    jA.worktree_commit = git(jA.cwd, 'rev-parse', 'HEAD').trim();
+    jA.files_changed = [{ path: 'src/a.txt' }]; jA.structured = report();
+    await hOff.tools.codex_status.execute({ job_id: jA.job_id }, caller);
+
+    assert.equal(git(convWt, 'rev-parse', 'HEAD').trim(), convHeadBefore,
+      'conv_wt HEAD must NOT change while writer B is running in conv_wt');
+    const slots = JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots;
+    const slot1 = Object.values(slots).find(s => s.slot_id === '_j/1');
+    assert.equal(slot1.status, 'merge_blocked', 'A slot must be marked merge_blocked');
+
+    // 4. Once B finishes cleanly, auto-retry merges A into conv_wt!
+    jB.status = 'completed'; jB.execution_status = 'completed'; jB.structured = report();
+    await hOff.tools.codex_status.execute({ job_id: jB.job_id }, caller);
+    assert.equal(readFileSync(path.join(convWt, 'src', 'a.txt'), 'utf8'), 'A-from-slot\n',
+      'after B finishes, blocked merge of A automatically completes into conv_wt');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #10b/c: verify fast-path skips in_use slot and slot writes never wipe concurrent verify_job_ids', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r10-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r1000001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+    });
+
+    // 1. A finishes & merges on commitA -> _j/1 recycles idle at commitA.
+    const rA = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const jA = h.stateJobs.get(rA.job_id);
+    writeFileSync(path.join(jA.cwd, 'src', 'a.txt'), 'A-commit\n');
+    git(jA.cwd, 'add', '-A'); git(jA.cwd, 'commit', '-q', '-m', 'A');
+    const commitA = git(jA.cwd, 'rev-parse', 'HEAD').trim();
+    jA.status = 'completed'; jA.execution_status = 'completed';
+    jA.worktree_commit = commitA;
+    jA.files_changed = [{ path: 'src/a.txt' }]; jA.structured = report();
+    await h.tools.codex_status.execute({ job_id: jA.job_id }, caller);
+
+    // 2. B borrows _j/1 (starts from conv HEAD == commitA, clean so far, status === 'in_use').
+    const rB = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, caller);
+    const jB = h.stateJobs.get(rB.job_id);
+    assert.equal(jB.cwd, jA.cwd, 'B took _j/1');
+    assert.equal(git(jB.cwd, 'rev-parse', 'HEAD').trim(), commitA, 'B HEAD equals commitA and is clean');
+
+    // 3. codex_verify(A) must NOT run inside B's in_use _j/1!
+    const vA = await h.tools.codex_verify.execute({ job_id: jA.job_id, wait_seconds: 0 }, caller);
+    const vjA = h.stateJobs.get(vA.job_id);
+    assert.notEqual(vjA.cwd, jB.cwd, 'codex_verify must NOT enter in_use slot _j/1');
+    assert.equal(git(vjA.cwd, 'rev-parse', 'HEAD').trim(), commitA);
+    const slots = JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots;
+    const vSlot = Object.values(slots).find(s => s.path === vjA.cwd);
+    assert.equal(vSlot.status, 'verifying');
+    assert.ok(vSlot.owner, 'verifying slot must have an explicit owner token');
+    assert.ok(vSlot.verify_job_ids.includes(vjA.job_id));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #11: codex_continue falling back to conv_wt must force fresh thread and attach previousRoundBrief', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r11-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r1100001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+    });
+
+    // 1. A completes & merges in _j/1 -> _j/1 recycles.
+    const rA = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const jA = h.stateJobs.get(rA.job_id);
+    const convWt = jA.context.routing.worktree_lock_base;
+    writeFileSync(path.join(jA.cwd, 'src', 'a.txt'), 'A-r1\n');
+    git(jA.cwd, 'add', '-A'); git(jA.cwd, 'commit', '-q', '-m', 'A-r1');
+    jA.status = 'completed'; jA.execution_status = 'completed';
+    jA.worktree_commit = git(jA.cwd, 'rev-parse', 'HEAD').trim();
+    jA.files_changed = [{ path: 'src/a.txt' }];
+    jA.structured = {
+      summary: 'A round 1 summary marker',
+      criteria: acceptance.map((c, i) => ({ criterion: c, status: i === 0 ? 'met' : 'not_met', evidence: 'gap' })),
+      files_changed: ['src/a.txt'], deviations: [], unresolved: [], blockers: [],
+    };
+    await h.tools.codex_status.execute({ job_id: jA.job_id }, caller);
+
+    // 2. Make conv_wt dirty so acquirePerJobSlot returns null and codex_continue(A) falls back to conv_wt!
+    writeFileSync(path.join(convWt, 'src', 'b.txt'), 'conv-dirty-triggers-fallback\n');
+    const startBefore = h.calls.filter(c => c.argv[0] === 'start').length;
+    const rCont = await h.tools.codex_continue.execute({ job_id: jA.job_id, resolution: '补齐第 2 项' }, caller);
+    const jCont = h.stateJobs.get(rCont.job_id);
+    const startCall = h.calls.filter(c => c.argv[0] === 'start')[startBefore];
+
+    assert.equal(jCont.cwd, convWt, 'continuation fell back to conv_wt');
+    assert.equal(option(startCall.argv, '--resume'), undefined,
+      'continuation falling back from _j/1 to conv_wt MUST force fresh thread (no --resume)');
+    assert.match(jCont.prompt, /上一轮交接/,
+      'continuation falling back to conv_wt MUST include previousRoundBrief');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Review #12: recoverJobWorktrees checks runner running list before recycling orphans, and recovers completed in_use slots even when perJob=false', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r12-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r1200001-0', session: { header: { cwd: root }, log: [] } } };
+    const h1 = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+    });
+
+    // 1. Start job X in _j/1 (running, clean disk) and job Y in _j/2 (completed, committed, NOT yet settled).
+    const rX = await h1.tools.codex_run.execute({ task: `运行中任务 X ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const jX = h1.stateJobs.get(rX.job_id);
+    const xBranch = jX.context.routing.worktree_branch;
+
+    const rY = await h1.tools.codex_run.execute({ task: `已完成任务 Y ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, caller);
+    const jY = h1.stateJobs.get(rY.job_id);
+    const convWt = jY.context.routing.worktree_lock_base;
+    writeFileSync(path.join(jY.cwd, 'src', 'b.txt'), 'Y-committed-before-crash\n');
+    git(jY.cwd, 'add', '-A'); git(jY.cwd, 'commit', '-q', '-m', 'Y');
+    jY.status = 'completed'; jY.execution_status = 'completed';
+    jY.worktree_commit = git(jY.cwd, 'rev-parse', 'HEAD').trim();
+    jY.files_changed = [{ path: 'src/b.txt' }]; jY.structured = report();
+
+    // Simulate crash losing _j/1 from job-worktrees.json (making _j/1 an orphan while X is STILL running in runner!).
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    for (const key of Object.keys(data.slots)) {
+      if (data.slots[key].slot_id === '_j/1') delete data.slots[key];
+    }
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    // 2a. Restart plugin with perJob: true -> startup recovery MUST check runner running list and NOT recycle orphan _j/1 or delete X's branch!
+    perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+      stateJobs: h1.stateJobs,
+    });
+    await new Promise(resolve => setTimeout(resolve, 600));
+
+    const branchCheck = git(root, 'branch', '--list', xBranch).trim();
+    assert.ok(branchCheck.includes(xBranch), `running orphan X branch ${xBranch} must NOT be deleted on recovery`);
+    const slotsAfter = JSON.parse(readFileSync(slotFile, 'utf8')).slots;
+    const recovered1 = Object.values(slotsAfter).find(s => s.slot_id === '_j/1');
+    assert.equal(recovered1?.status, 'in_use', 'running orphan _j/1 must be recorded as in_use, NOT idle');
+    assert.equal(readFileSync(path.join(convWt, 'src', 'b.txt'), 'utf8'), 'Y-committed-before-crash\n',
+      'completed in_use slot Y must be settled and merged on startup recovery');
+
+    // 2b. Also verify recovery runs when perJob: false for an in-flight completed slot!
+    const hOn2 = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+      stateJobs: h1.stateJobs,
+    });
+    const rZ = await hOn2.tools.codex_run.execute({ task: `已完成任务 Z ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, caller);
+    const jZ = hOn2.stateJobs.get(rZ.job_id);
+    writeFileSync(path.join(jZ.cwd, 'src', 'b.txt'), 'Z-committed-before-perjob-off\n');
+    git(jZ.cwd, 'add', '-A'); git(jZ.cwd, 'commit', '-q', '-m', 'Z');
+    jZ.status = 'completed'; jZ.execution_status = 'completed';
+    jZ.worktree_commit = git(jZ.cwd, 'rev-parse', 'HEAD').trim();
+    jZ.files_changed = [{ path: 'src/b.txt' }]; jZ.structured = report();
+    perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: false } },
+      stateJobs: hOn2.stateJobs,
+    });
+    await new Promise(resolve => setTimeout(resolve, 600));
+    assert.equal(readFileSync(path.join(convWt, 'src', 'b.txt'), 'utf8'), 'Z-committed-before-perjob-off\n',
+      'startup recovery must still run and settle completed slots when perJob=false');
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
