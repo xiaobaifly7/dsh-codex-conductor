@@ -48,14 +48,23 @@ export const within = (p, root) => {
 };
 
 export function repoFor(repos, paths) {
-  return repos.find(repo => paths.some(p => typeof p === 'string' && p && within(p, repo)));
+  return repos.find(repo => paths.some(p => typeof p === 'string' && p && withinReal(p, repo)));
 }
 
-// 把原仓库下的路径换到 worktree 下，其余路径原样返回。
+// 把原仓库下的路径换到 worktree 下，其余路径原样返回（兼容 Windows 8.3 短路径与长路径差异）。
 export function relocate(p, repo, worktree) {
-  if (typeof p !== 'string' || !within(p, repo)) return p;
-  const rest = normalized(p).slice(normalized(repo).length).split('/').filter(Boolean);
-  return path.join(worktree, ...rest);
+  if (typeof p !== 'string') return p;
+  if (within(p, repo)) {
+    const rest = normalized(p).slice(normalized(repo).length).split('/').filter(Boolean);
+    return path.join(worktree, ...rest);
+  }
+  const realP = resolveRealPath(p);
+  const realRepo = resolveRealPath(repo);
+  if (within(realP, realRepo)) {
+    const rest = normalized(realP).slice(normalized(realRepo).length).split('/').filter(Boolean);
+    return path.join(worktree, ...rest);
+  }
+  return p;
 }
 
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -457,7 +466,12 @@ function sameDrive(a, b) {
 // 沿父目录向上找到最深存在节点做 realpath（优先 realpathSync.native 以展开 Windows 8.3 短路径），再拼回尚不存在的后缀。
 export function resolveRealPath(targetPath) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return targetPath;
-  const abs = path.resolve(targetPath);
+  let input = targetPath.trim();
+  if (process.platform === 'win32') {
+    const mount = /^\/mnt\/([A-Za-z])(\/.*)?$/.exec(input.replace(/\\/g, '/'));
+    if (mount) input = `${mount[1]}:${mount[2] ?? '/'}`;
+  }
+  const abs = path.resolve(input);
   const realFn = realpathSync.native ?? realpathSync;
   const tail = [];
   let cur = abs;
@@ -478,6 +492,28 @@ export function resolveRealPath(targetPath) {
   return abs;
 }
 
+export const realPathKey = (p) => pathKey(resolveRealPath(p));
+export const withinReal = (p, root) => {
+  if (typeof p !== 'string' || !p || typeof root !== 'string' || !root) return false;
+  return within(p, root) || within(resolveRealPath(p), resolveRealPath(root));
+};
+export const sameRealPath = (a, b) => {
+  if (typeof a !== 'string' || !a || typeof b !== 'string' || !b) return false;
+  return pathKey(a) === pathKey(b) || pathKey(resolveRealPath(a)) === pathKey(resolveRealPath(b));
+};
+
+function lexPassesThrough(lexPath, targetReal) {
+  const targetKey = pathKey(targetReal);
+  let cur = path.resolve(lexPath);
+  for (let i = 0; i < 64; i++) {
+    if (pathKey(resolveRealPath(cur)) === targetKey) return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
 // 检查词法上位于 slotPath 内的路径，经 realpath 解析后是否穿过 junction/符号链接落到槽位目录之外；返回逃逸后的物理路径。
 export function findJunctionEscapes(slotPath, paths = []) {
   if (!slotPath || !Array.isArray(paths) || !paths.length) return [];
@@ -486,8 +522,8 @@ export function findJunctionEscapes(slotPath, paths = []) {
   for (const raw of paths) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
     const trimmed = raw.trim();
-    const lex = /^(?:[A-Za-z]:[\\/]|\/)/.test(trimmed) ? path.resolve(trimmed) : path.resolve(slotPath, trimmed);
-    if (!within(lex, slotPath)) continue;
+    const lex = /^(?:[A-Za-z]:[\\/]|\/)/.test(trimmed) ? path.resolve(trimmed) : path.resolve(slotReal, trimmed);
+    if (!within(lex, slotPath) && !within(lex, slotReal) && !lexPassesThrough(lex, slotReal)) continue;
     const real = resolveRealPath(lex);
     if (!within(real, slotReal)) escapes.push(real);
   }

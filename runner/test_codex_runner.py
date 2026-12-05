@@ -10376,6 +10376,8 @@ class PerJobWorktreeTests(unittest.TestCase):
                 "worktree_conv_branch": "conv/p",
                 "worktree_lock_base": str(conv),
                 "worktree_job_id": "j-111111",
+                "worktree_verify_owner": "v-222222",
+                "worktree_verify_slot": "_j/1",
             },
         }, result={
             "job_id": "J-PROJ", "status": "completed", "cwd": str(slot1),
@@ -10393,6 +10395,8 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertEqual(row["context"].get("worktree_conv_branch"), "conv/p")
         self.assertEqual(row["context"].get("worktree_lock_base"), str(conv))
         self.assertEqual(row["context"].get("worktree_job_id"), "j-111111")
+        self.assertEqual(row["context"].get("worktree_verify_owner"), "v-222222")
+        self.assertEqual(row["context"].get("worktree_verify_slot"), "_j/1")
 
     def test_review_6_perjob_false_verification_version_matches_origin_main_and_detects_conv_changes(self):
         repo = self.tmp / "repo_r6"
@@ -10531,6 +10535,48 @@ class PerJobWorktreeTests(unittest.TestCase):
                         "unscoped same-conversation writer B must serialize with junction-crossing writer A")
         shutil.rmtree(j_a)
         shutil.rmtree(j_b)
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 short path test")
+    def test_r2_4a_windows_83_short_worktree_path_vs_long_cwd_detects_junction_escape(self):
+        import ctypes
+        long_root = self.tmp / "longdirectoryname-perjob-r2-4a"
+        repo = long_root / "repo_r2_4a"
+        conv = long_root / "wt" / "repo_r2_4a" / "conv-r2-4a"
+        slot1 = long_root / "wt" / "repo_r2_4a" / "_j" / "1"
+        for d in (repo / "data", conv, slot1):
+            d.mkdir(parents=True, exist_ok=True)
+        link_path = slot1 / "data"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(repo / "data")],
+                       check=True, capture_output=True)
+
+        def to_short(p):
+            buf = ctypes.create_unicode_buffer(1024)
+            n = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, len(buf))
+            return buf.value if n else str(p)
+
+        short_slot1 = to_short(slot1)
+        short_conv = to_short(conv)
+        long_cwd = os.path.realpath(short_slot1)
+        if short_slot1.lower() == long_cwd.lower():
+            self.skipTest("Windows volume does not have 8.3 short names enabled")
+
+        # routing.worktree_path is 8.3 short path while execute() expands args.cwd to long realpath!
+        ctx = {
+            "owner": "s-r2-4a",
+            "task": "A",
+            "write": True,
+            "routing": {
+                "worktree_path": short_slot1,
+                "worktree_lock_base": short_conv,
+                "worktree_job_id": "j-r24a",
+            },
+        }
+        roots = self.runner.write_lock_roots(long_cwd, "danger-full-access", [], ctx, ["data/out.json"])
+        keys = [self.runner.tree_key(p) for p in roots.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys,
+                      "short routing.worktree_path vs long cwd must still detect junction escape and lock conv_wt")
+        self.assertIn(self.runner.tree_key(str(repo / "data" / "out.json")), keys,
+                      "short routing.worktree_path vs long cwd must also lock physical junction target")
 
 
 if __name__ == "__main__":
