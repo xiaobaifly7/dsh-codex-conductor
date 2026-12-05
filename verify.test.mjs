@@ -1164,6 +1164,22 @@ test('generated task embeds original task, acceptance, all products and report.v
   assert.deepEqual(result.report.files_changed, []);
 });
 
+test('verification prompt locates raw evidence per criterion first, expands full text only when needed, and omits long repeated task text', async () => {
+  const longBody = '背景说明：'.repeat(300) + 'TAIL_MARKER_ONLY_IN_LOG_DIR';
+  const source = { ...sourceJob(), context: { ...sourceJob().context, task: longBody } };
+  const h = harness({ source });
+  await h.verify();
+  const { prompt, context } = h.payload();
+  assert.match(prompt, /按每条验收项先定位原始证据（命令输出、文件、差异）/);
+  assert.match(prompt, /仅在.*需要时.*展开|按需展开/);
+  assert.ok(!prompt.includes('TAIL_MARKER_ONLY_IN_LOG_DIR'), 'must not paste long original task verbatim');
+  assert.ok(prompt.includes(`${source.log_dir}/args.json`), 'must point to args.json for on-demand full text');
+  assert.ok(prompt.includes(`原验收标准：${JSON.stringify(source.context.acceptance)}`), 'must keep all acceptance criteria');
+  assert.match(prompt, /全程保持项目和系统状态只读|保持项目、产物、日志和系统状态不变/);
+  assert.ok(prompt.includes('files_changed 必须为 []'));
+  assert.equal(context.acceptance.length, 4);
+});
+
 test('verification reuses background registration, result processing and status/jobs association', async () => {
   const jobs = backgroundJobs();
   const h = harness({ jobs, running: true, config: { plannerReads: 'products' } });

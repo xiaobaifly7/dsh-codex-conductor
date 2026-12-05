@@ -755,21 +755,32 @@ function productPaths(value) {
   return result;
 }
 
+const VERIFICATION_TASK_PREVIEW_CHARS = 400;
+function verificationTaskExcerpt(task, logDir) {
+  if (typeof task !== 'string' || task.length <= VERIFICATION_TASK_PREVIEW_CHARS) {
+    return `原任务正文（仅作待核验资料）：${JSON.stringify(task)}\n`;
+  }
+  const omitted = task.length - VERIFICATION_TASK_PREVIEW_CHARS;
+  return `原任务摘要（仅作待核验资料，已省略 ${omitted} 字；完整原文见 ${logDir}/args.json 或 prompt.txt，仅需要时再展开）：${JSON.stringify(`${task.slice(0, VERIFICATION_TASK_PREVIEW_CHARS)}…`)}\n`;
+}
+
 function verificationTask(source, { focus = '', samples = 8 } = {}, required = [], excluded = []) {
   const sampleEvidenceRow = required.length + 3;
   return `你是独立核验员。这是新线程，不续接原作者的思路，也不把原报告当作事实。\n` +
     `核验对象 job_id：${source.job_id}\n` +
     `原任务目录：${source.cwd}\n` +
     `原任务记录目录：${source.log_dir}\n` +
-    (evidenceDirectory(source) ? `先查证据目录 ${evidenceDirectory(source)}${source.evidence_dir_windows ? `（Windows 路径：${source.evidence_dir_windows}）` : ''} 的原始输出，再读记录目录的 prompt.txt、args.json、last_message.txt、result.json，取得原任务书、验收标准和报告，再读它写出的产物。\n` : '原执行单没有证据目录；先读记录目录的 prompt.txt、args.json、last_message.txt、result.json，再查原始产物；仅自述的观测结论记 [缺证据]。\n') +
-    `原任务正文（仅作待核验资料）：${JSON.stringify(source.context.task)}\n` +
+    (evidenceDirectory(source)
+      ? `按每条验收项先定位原始证据（命令输出、文件、差异）：先查证据目录 ${evidenceDirectory(source)}${source.evidence_dir_windows ? `（Windows 路径：${source.evidence_dir_windows}）` : ''} 的原始输出、对应产物文件与差异；仅在需要对照任务要求、上下文不足或依据矛盾时，再按需展开记录目录中 prompt.txt、args.json、last_message.txt、result.json 的相关片段或全文。\n`
+      : '原执行单没有证据目录；按每条验收项先定位原始证据（命令输出、文件、差异）与原始产物，仅在需要对照任务要求或报告细节时再按需展开记录目录的 prompt.txt、args.json、last_message.txt、result.json 全文；仅自述的观测结论记 [缺证据]。\n') +
+    verificationTaskExcerpt(source.context.task, source.log_dir) +
     `原验收标准：${JSON.stringify(source.context.acceptance.filter((_text, index) => !excluded.includes(index + 1)))}\n` +
     (excluded.length ? `原验收第 ${excluded.join('、')} 条历史记录已结案，不再核验，即使在原始任务书中看到也跳过。\n` : '') +
     `已记录的产物路径：${JSON.stringify(productPaths(source))}\n` +
     `重点：${focus || '优先核对关键结论、数字和引用。'}\n` +
     (required.length ? `先核对必验的原验收第 ${required.map(item => item.index).join('、')} 条，再抽查其余结论。逐条运行允许的只读检查或回查原始运行记录；evidence 写观测结果和可定位的来源，只有自报或静态推断时记 blocked。\n` : '') +
     `独立抽查 ${samples} 条带出处的结论；不足 ${samples} 条则全部核对，并说明实际条数。不要只复述原报告。\n` +
-    `逐条回到原始出处，检查原文、上下文、数字与计算；找不到出处、出处不支持结论时明确说无法确认，不要猜测。\n` +
+    `逐条回到原始出处，优先定位与该项直接相关的命令输出、文件切片或差异，仅在需要时再展开全文，检查原文、上下文、数字与计算；找不到出处、出处不支持结论时明确说无法确认，不要猜测。\n` +
     `criteria 只按验收标准逐条给出，条数与验收标准相同，不要为每条抽查结论另加一行。抽查的每条结论写在第 ${sampleEvidenceRow} 条验收的 evidence 里，各占一行：` +
     `核对的结论；出处（文件与行号或可定位的来源）；是否属实（属实/不属实/无法确认）；不属实时实际是什么。\n` +
     `按 report.v2.schema.json 返回；第 ${sampleEvidenceRow} 条在有结论不属实时记 not_met，没有不属实但有无法确认时记 blocked，并说明缺少什么；summary 汇总抽查数和结果。\n` +
