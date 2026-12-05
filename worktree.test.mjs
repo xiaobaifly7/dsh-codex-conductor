@@ -7,7 +7,7 @@ import path from 'node:path';
 import {
   acquireJobWorktree, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, jobWorktreeStatus,
   mergeJobToConv, mergeWorktree, openWorktree, recycleJobWorktree, relocate, relocateText, repoFor,
-  sharedIgnoredOverlap, syncIgnored, worktreeStatus,
+  sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
 const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-worktree-test-')));
@@ -406,4 +406,74 @@ test('T5: recycleJobWorktree enforces all 5 safety invariants and never drops un
   assert.deepEqual([rOk.status, rOk.branch_deleted], ['removed', true]);
   assert.equal(existsSync(slot.path), false);
   assert.equal(readFileSync(path.join(root, 'vm', 'disk.vhdx'), 'utf8'), 'shared material\n');
+});
+
+test('Review #2 (worktree): acquireJobWorktree rejects stale reuseSlot when current slot is already in_use or owner mismatches', async () => {
+  const root = repo('perjob-r2');
+  const conv = await openWorktree({ repo: root, owner: 'session-r2000001-0', maxUntracked: 10 });
+  const convHead = git(root, 'rev-parse', conv.branch).trim();
+  const slot1 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: convHead, jobBranch: 'job/r2000001/j1', existingSlots: [],
+  });
+  const staleConflictSlot = { ...slot1, status: 'conflict', owner: 'j-owner1' };
+  const liveInUseSlot = { ...slot1, status: 'in_use', owner: 'j-owner2' };
+  await assert.rejects(
+    acquireJobWorktree({
+      repo: root, convBranch: conv.branch, baseCommit: convHead, jobBranch: 'job/r2000001/j2',
+      existingSlots: [liveInUseSlot], reuseSlot: staleConflictSlot, expectedOwner: 'j-owner1',
+    }),
+    /占用|归属|状态|in_use|owner/i,
+  );
+});
+
+test('Review #5 (worktree): slotState treats non-zero git status exit as unknown/unclean and blocks recycle and reuse', async () => {
+  const root = repo('perjob-r5');
+  const conv = await openWorktree({ repo: root, owner: 'session-r5000001-0', maxUntracked: 10 });
+  const convHead = git(root, 'rev-parse', conv.branch).trim();
+  const slot1 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: convHead, jobBranch: 'job/r5000001/j1', existingSlots: [],
+  });
+  // Write uncommitted changes AND corrupt the slot git index so `git status` exits non-zero (128).
+  writeFileSync(path.join(slot1.path, 'src', 'a.txt'), 'precious-uncommitted\n');
+  const slotGitDir = git(slot1.path, 'rev-parse', '--absolute-git-dir').trim();
+  writeFileSync(path.join(slotGitDir, 'index'), 'CORRUPT-INDEX-BYTES');
+
+  const st = await slotState(root, slot1.path, { convBranch: conv.branch, jobBranch: slot1.branch });
+  assert.equal(st.unknown, true, 'corrupted git status must mark slot state unknown');
+  assert.notEqual(st.dirty, 0, 'corrupted git status must NOT report dirty === 0');
+
+  const rec = await recycleJobWorktree({
+    repo: root, slotPath: slot1.path, convBranch: conv.branch, jobBranch: slot1.branch, links: slot1.links,
+  });
+  assert.equal(rec.status, 'retained', 'recycle must refuse when git status fails');
+  assert.equal(readFileSync(path.join(slot1.path, 'src', 'a.txt'), 'utf8'), 'precious-uncommitted\n');
+
+  // Even if JSON mistakenly shows idle, acquireJobWorktree must refuse to reuse the broken slot and allocate _j/2.
+  const next = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: convHead, jobBranch: 'job/r5000001/j2',
+    existingSlots: [{ ...slot1, status: 'idle', owner: null, conv_branch: conv.branch }],
+  });
+  assert.notEqual(next.slot_id, slot1.slot_id, 'broken slot must not be reused');
+  assert.equal(readFileSync(path.join(slot1.path, 'src', 'a.txt'), 'utf8'), 'precious-uncommitted\n');
+});
+
+test('Review #10a (worktree): checkoutVerifyWorktree fast-path rejects preferredSlot that is in_use even when clean and HEAD matches', async () => {
+  const root = repo('perjob-r10a');
+  const conv = await openWorktree({ repo: root, owner: 'session-r10a0001-0', maxUntracked: 10 });
+  const convHead = git(root, 'rev-parse', conv.branch).trim();
+  const slot1 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: convHead, jobBranch: 'job/r10a0001/j1', existingSlots: [],
+  });
+  writeFileSync(path.join(slot1.path, 'src', 'a.txt'), 'A-committed\n');
+  commitAll(slot1.path, 'A');
+  const commitA = git(slot1.path, 'rev-parse', 'HEAD').trim();
+
+  // Suppose another writer B is actively using slot1 (clean so far, HEAD === commitA, status === 'in_use').
+  const busySlot1 = { ...slot1, status: 'in_use', owner: 'j-writerB' };
+  const verified = await checkoutVerifyWorktree({
+    repo: root, commit: commitA, existingSlots: [busySlot1], preferredSlot: busySlot1,
+  });
+  assert.notEqual(verified.slot_id, slot1.slot_id, 'verify fast-path must not hijack an in_use slot');
+  assert.equal(verified.reused_in_place, false);
+  assert.equal(git(verified.path, 'rev-parse', 'HEAD').trim(), commitA);
 });
