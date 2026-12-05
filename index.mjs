@@ -26,7 +26,7 @@ const { validReport, blockingState, prepareContinuation, previousRoundBrief, own
   repeatedOutcome, writeContradictions, withoutVerificationProduct, continuationSubmission, sameCriteria } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
 const { runtimeIdentity, loadedRecord, pidReused, registerRuntimeTool, queryWithTimeout, QUERY_TIMEOUT_MS,
   REPEAT_FAILURE_DEFAULTS, validRepeatFailureField } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
-const { registerResumeRequests, registerAutoWake } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
+const { registerResumeRequests, registerAutoWake, createRestartQueueGuard } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
 const { geminiWrite } = await import(new URL(`./gemini.mjs${reloadQuery}`, import.meta.url));
 const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, geminiQuotaCap, formatQuotaCapLine, codexQuotaUntil } =
   await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
@@ -8255,6 +8255,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (decision?.kind !== 'enter' || !forwarded?.consumedIds.length) return decision;
     return { ...decision, messages: decision.messages.filter(message => !forwarded.consumedIds.includes(message.id)) };
   });
+  // 重启后若后台任务通知先唤醒空闲会话，将其排在重启前用户排队消息之前并在首步前置续接说明，永不改动用户消息。
+  const restartQueue = createRestartQueueGuard({
+    continuationMessage: cfg.autoResume.message,
+    allowed: noticeAllowed,
+    retired: (id) => Boolean(aliases.successor(id)),
+    logger: ctx.logger,
+  });
+  ctx.on('agent/pre-step', (step, next) => restartQueue.onPreStep(step, next));
   // Reject consumes the host's claimed inbox messages, so retain notices until a human turn enters.
   const heldFile = stateDirectory && path.join(stateDirectory, 'held-notices.json');
   const heldNotices = new Map((() => {
@@ -8736,6 +8744,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           });
       }) };
   if (stateDirectory) ctx.inject?.(['agents', 'sessionController', 'sessionQuery', 'sessionPersistence', 'goals', 'appReady'], (resumeCtx) => {
+    restartQueue.attachLive(resumeCtx);
     registerResumeRequests({ ctx: resumeCtx, directory: stateDirectory, autoResume: cfg.autoResume, pluginFiber: ctx.fiber, previousLoad,
       // 自动兜底和热重载续接都跳过已交接和已归档的会话。
       retired: (id) => Boolean(aliases.successor(id)),
