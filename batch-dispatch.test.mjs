@@ -348,3 +348,58 @@ test('Item 2: background watch completion receipt appends idle Gemini slot line 
     /当前 Gemini 在跑 0 张，上限 3，空闲 3 个；有独立的就绪任务请用 codex_run_batch 一次派齐。/,
   );
 });
+
+// ============================================================================
+// Item 3: Diff-first verificationTask prompt
+// ============================================================================
+test('Item 3: verificationTask points to diff.patch and worktree_base..worktree_commit, instructs diff-first yes/no checklist, and keeps skeleton compatibility', async () => {
+  const sourcePlain = {
+    job_id: 'SRC-DIFF-1',
+    status: 'completed',
+    execution_status: 'completed',
+    cwd: '/work/project',
+    log_dir: '/runner/jobs/SRC-DIFF-1',
+    sandbox: 'workspace-write',
+    context: { owner: exec.agent.id, task: '修改 src/app.js 修复边界条件', acceptance, write: true },
+    scope: ['src/app.js'],
+    scope_paths: ['/work/project/src/app.js'],
+    files_changed: [{ path: 'src/app.js' }],
+    structured: report(acceptance, { deviations: ['补了一个空值保护'] }),
+  };
+
+  const h1 = makeHarness({ statuses: { 'SRC-DIFF-1': sourcePlain } });
+  const verifyRes = await h1.tools.codex_verify.execute({ job_id: 'SRC-DIFF-1' }, exec);
+  const prompt1 = h1.starts[0].payload.prompt;
+
+  // Points to diff.patch in runner job dir
+  assert.ok(prompt1.includes('/runner/jobs/SRC-DIFF-1/diff.patch'), 'prompt must include diff.patch path');
+  // Instructs diff-first, yes/no per criterion with one-line evidence, only open other files when diff cannot decide
+  assert.match(prompt1, /先看.*差异/);
+  assert.match(prompt1, /是\/否/);
+  assert.match(prompt1, /一行证据/);
+  assert.match(prompt1, /只有靠差异判断不了时才打开其他文件/);
+  // Preserves existing requirements and safety rules
+  assert.ok(prompt1.includes('按 report.v2.schema.json 返回'));
+  assert.ok(prompt1.includes('预期从原任务目录实际运行验收检查'));
+  assert.ok(prompt1.includes('files_changed 必须为 []'));
+  assert.ok(prompt1.includes(acceptance[0]) && prompt1.includes(acceptance[1]));
+  // Preserves reviewSkeleton compatibility on completion receipt
+  assert.match(verifyRes.next, /codex_review \{"job_id":"SRC-DIFF-1"/);
+
+  // With worktree_commit + worktree_base: also includes worktree_base..worktree_commit range
+  const sourceWt = {
+    ...sourcePlain,
+    job_id: 'SRC-DIFF-WT',
+    log_dir: '/runner/jobs/SRC-DIFF-WT',
+    worktree_commit: 'abc1234deadbeef',
+    context: {
+      ...sourcePlain.context,
+      routing: { worktree_base: '000base999' },
+    },
+  };
+  const h2 = makeHarness({ statuses: { 'SRC-DIFF-WT': sourceWt } });
+  await h2.tools.codex_verify.execute({ job_id: 'SRC-DIFF-WT' }, exec);
+  const prompt2 = h2.starts[0].payload.prompt;
+  assert.ok(prompt2.includes('/runner/jobs/SRC-DIFF-WT/diff.patch'), 'worktree prompt must include diff.patch');
+  assert.ok(prompt2.includes('000base999..abc1234deadbeef'), 'worktree prompt must include worktree_base..worktree_commit range');
+});

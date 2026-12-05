@@ -784,6 +784,10 @@ function verificationTask(source, { focus = '', samples = 8 } = {}, required = [
   const sampleEvidenceRow = required.length + 3;
   const commit = source.worktree_commit;
   const base = source.context?.routing?.worktree_base;
+  const diffPatch = source.log_dir ? `${String(source.log_dir).replace(/\/$/, '')}/diff.patch` : 'runner 任务目录里的 diff.patch';
+  const commitRange = commit ? (base ? `${base}..${commit}` : commit) : '';
+  const diffLine = `原单差异位置：${diffPatch}${commitRange ? `；git 差异区间：${commitRange}（可用 git diff ${commitRange} 查看）` : ''}。\n` +
+    '核验顺序：先看原单差异，按验收清单对每条验收项回答“是/否”并附一行证据（按 report.v2.schema.json 对应 met/not_met/blocked 与一行 evidence）；只有靠差异判断不了时才打开其他文件。\n';
   const snapshotLine = commit && (verifySlot || source.context?.routing?.worktree_job_id)
     ? `本单独立提交：${commit}${base ? `（基线：${base}）` : ''}，当前核验目录已固定在该提交的只读快照上；可用 git diff ${base ? `${base}..` : ''}${commit} 查看本单精确改动范围。\n`
     : '';
@@ -792,6 +796,7 @@ function verificationTask(source, { focus = '', samples = 8 } = {}, required = [
     `原任务目录：${verifySlot?.cwd ?? source.cwd}\n` +
     snapshotLine +
     `原任务记录目录：${source.log_dir}\n` +
+    diffLine +
     (evidenceDirectory(source)
       ? `按每条验收项先定位原始证据（命令输出、文件、差异）：先查证据目录 ${evidenceDirectory(source)}${source.evidence_dir_windows ? `（Windows 路径：${source.evidence_dir_windows}）` : ''} 的原始输出、对应产物文件与差异；仅在需要对照任务要求、上下文不足或依据矛盾时，再按需展开记录目录中 prompt.txt、args.json、last_message.txt、result.json 的相关片段或全文。\n`
       : '原执行单没有证据目录；按每条验收项先定位原始证据（命令输出、文件、差异）与原始产物，仅在需要对照任务要求或报告细节时再按需展开记录目录的 prompt.txt、args.json、last_message.txt、result.json 全文；仅自述的观测结论记 [缺证据]。\n') +
