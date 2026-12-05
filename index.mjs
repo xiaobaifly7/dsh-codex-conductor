@@ -42,7 +42,7 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
 const {
   repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
   acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, findJunctionEscapes, gitRun, jobWorktreeStatus,
-  listRegisteredJobWorktrees, mergeJobToConv, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath, syncIgnored, withinReal,
+  listRegisteredJobWorktrees, mergeJobToConv, rawFsStatus, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath, slotState, syncIgnored, withinReal,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
@@ -6429,6 +6429,33 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     slotSeqByKey.set(canonicalSlotKey(repo, slotId), ++slotMutationSeq);
     mergeHealthStore.clearJobSlot(repo, slotId);
   };
+  if (rawFsStatus().degraded) {
+    ctx.logger?.warn?.(`[codex-conductor] Electron 环境下未能加载 original-fs（${rawFsStatus().reason || '未知原因'}），per-job 槽位回收遇到被忽略文件将按保守冲突路径保留。`);
+  }
+  // 仅当槽位唯一保留原因是 ignored_clash，且同时满足全部 3 条实时 git 不变量时，才不阻塞对话分支并回 main；
+  // 任一条件读不到或出错一律 fail-closed 按阻塞处理：
+  // 1) 槽位当前实时 HEAD（不信任状态字段里的 slot.commit）是对话分支的祖先；
+  // 2) 槽位工作区干净且非合并/变基中间态；
+  // 3) 槽位分支名存在，且相对对话分支 ahead=0。
+  async function isIgnoredClashOnlySlot(slot) {
+    if (!slot || slot.status !== 'retained') return false;
+    if (slot.retained_reason !== 'ignored_clash' && slot.retained_reason !== 'orphan:ignored_clash') return false;
+    if (Array.isArray(slot.verify_job_ids) && slot.verify_job_ids.length > 0) return false;
+    if (!slot.repo || !slot.path || typeof slot.conv_branch !== 'string' || !slot.conv_branch.trim()) return false;
+    const st = await slotState(slot.repo, slot.path, { convBranch: slot.conv_branch, jobBranch: slot.branch }).catch(() => null);
+    if (!st || !st.exists || !st.ok || st.unknown) return false;
+    if (st.in_progress || st.dirty !== 0) return false;
+    if (!st.head) return false;
+    const headAnc = await gitRun(slot.repo, ['merge-base', '--is-ancestor', st.head, slot.conv_branch]);
+    if (headAnc.code !== 0) return false;
+    const branchName = slot.branch || st.branch;
+    if (!branchName || !st.branch_exists || st.ahead !== 0) return false;
+    if (slot.branch && st.branch && st.branch !== slot.branch) {
+      const checkedOutAhead = await gitRun(slot.repo, ['rev-list', '--count', `${slot.conv_branch}..${st.branch}`]);
+      if (checkedOutAhead.code !== 0 || (Number(checkedOutAhead.stdout.trim()) || 0) !== 0) return false;
+    }
+    return true;
+  }
 
   function toLogicalPath(p, routingOrSource = null) {
     if (typeof p !== 'string' || !p) return p;
@@ -7846,11 +7873,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
   };
   // 合并闸门：本对话在这个 worktree 里没有在跑的单，完成的写入单都已记为 verified 或 accepted_deviations，
-  // 且 per-job 模式下没有任何冲突/未并回/保留中的槽位。
+  // 且 per-job 模式下没有任何冲突/未并回/非纯 ignored_clash 保留中的槽位。
   async function mergeGate(owner, entry, signal) {
     if (jobWorktreesFile) {
-      const blockingSlots = repoJobSlots(entry.repo).filter(s =>
+      const candidateSlots = repoJobSlots(entry.repo).filter(s =>
         s.conv_branch === entry.branch && BLOCKING_SLOT_STATUSES.has(s.status));
+      const blockingSlots = [];
+      for (const s of candidateSlots) {
+        if (await isIgnoredClashOnlySlot(s)) continue;
+        blockingSlots.push(s);
+      }
       if (blockingSlots.length) {
         const details = blockingSlots.map(s => `${s.slot_id}（${s.status}${s.retained_reason ? `:${s.retained_reason}` : ''}${s.job_id ? ` · ${s.job_id}` : ''}）`).join('、');
         return `本对话还有未并回或存在冲突/保留现场的独立 worktree 槽位（${details}），暂不合并回 ${entry.base_branch}；先用 codex_worktree action=status 查看并处理。`;

@@ -2,9 +2,48 @@
 // 合并沿用 dsh-worktree-space 的做法：先试合并，冲突留在 worktree 里解决，原目录有重叠的未提交改动就不合并。
 // 被 .gitignore 忽略的资料不进 worktree：忽略的目录用目录联接（junction）接进来，忽略的单个文件用硬链接，都与原目录共用。
 import { execFile } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { cp, link, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises';
+import * as nodeFs from 'node:fs';
+import * as nodeFsPromises from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+
+// Electron 对 node:fs 打了 ASAR 补丁，会把仓库中忽略的 *.asar 文件伪装成虚拟目录并分配自增假 inode，
+// 导致 keepIgnored 误判硬链接冲突。在 Electron 运行时优先使用 original-fs 访问真实文件系统；
+// 若未能加载 original-fs，绝不静默降级为会误判的 fs，而是告警并强制走保守冲突保留路径。
+export function loadRawFs({ versions = process.versions, requireFn = createRequire(import.meta.url), warn = console.warn } = {}) {
+  if (versions?.electron) {
+    let reason = '';
+    try {
+      const ofs = requireFn('original-fs');
+      if (ofs && typeof ofs.lstatSync === 'function' && ofs.promises) {
+        return { fs: ofs, fsp: ofs.promises, degraded: false, reason: null };
+      }
+      reason = 'original-fs 缺少 lstatSync 或 promises 接口';
+    } catch (error) {
+      reason = error?.message || String(error);
+    }
+    warn?.(`[codex-conductor] Electron 环境下未能加载 original-fs（${reason}），被忽略文件硬链接核对将按保守冲突路径保留槽位。`);
+    return { fs: nodeFs, fsp: nodeFsPromises, degraded: true, reason };
+  }
+  return { fs: nodeFs, fsp: nodeFsPromises, degraded: false, reason: null };
+}
+
+const { fs: rawFs, fsp: rawFsp, degraded: rawFsDegraded, reason: rawFsDegradedReason } = loadRawFs();
+export const rawFsStatus = () => ({ degraded: rawFsDegraded, reason: rawFsDegradedReason });
+
+const existsSync = (...args) => rawFs.existsSync(...args);
+const lstatSync = (...args) => rawFs.lstatSync(...args);
+const mkdirSync = (...args) => rawFs.mkdirSync(...args);
+const readFileSync = (...args) => rawFs.readFileSync(...args);
+const realpathSync = rawFs.realpathSync;
+const writeFileSync = (...args) => rawFs.writeFileSync(...args);
+const cp = (...args) => (rawFsp.cp ?? nodeFsPromises.cp)(...args);
+const link = (...args) => (rawFsp.link ?? nodeFsPromises.link)(...args);
+const rename = (...args) => (rawFsp.rename ?? nodeFsPromises.rename)(...args);
+const rm = (...args) => (rawFsp.rm ?? nodeFsPromises.rm)(...args);
+const rmdir = (...args) => (rawFsp.rmdir ?? nodeFsPromises.rmdir)(...args);
+const symlink = (...args) => (rawFsp.symlink ?? nodeFsPromises.symlink)(...args);
+const unlink = (...args) => (rawFsp.unlink ?? nodeFsPromises.unlink)(...args);
 
 const GIT_TIMEOUT_MS = 120_000;
 
@@ -133,7 +172,7 @@ async function linkIgnored(top, worktree) {
 export async function openWorktree({ repo, root, owner, maxUntracked = 200 }) {
   const top = (await git(repo, ['rev-parse', '--show-toplevel'])).trim();
   // 比较真实路径：Windows 上同一目录可能写成 8.3 短名（C:\Users\RUNNER~1）或长名，字符串对不上。
-  const real = (p) => { try { return pathKey(realpathSync.native(p)); } catch { return pathKey(p); } };
+  const real = (p) => { try { return pathKey((realpathSync.native ?? realpathSync)(p)); } catch { return pathKey(p); } };
   if (real(top) !== real(repo)) return { shared: `${repo} 不是 git 仓库的根目录（根目录是 ${top}）` };
   const branch = (await gitRun(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim();
   if (!branch) return { shared: '原目录处于分离 HEAD，没有当前分支可以合并回去' };
@@ -229,13 +268,21 @@ export async function worktreeStatus(entry) {
 // 不跑 git worktree prune：在 Windows 上 prune 会把 WSL 那边建的 worktree 登记一起删掉。
 // git worktree remove 会把 worktree 里被忽略的文件一起删掉（实测）。对话在 worktree 里新产出的忽略文件（扫描结果、日志等）
 // 收尾前移回原目录同一位置；原目录那里已有另一份时不覆盖，整个收尾停下来交给用户。
-async function keepIgnored(entry) {
+async function keepIgnored(entry, { rawFsDegradedOverride = rawFsDegraded, logger = console } = {}) {
   const listed = entries(await git(entry.path, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { timeout: 600_000 }));
   const linked = new Set(entry.links ?? []);
   const moves = [];
   const clashes = [];
   const all = listed.map(item => item.replace(/\/$/, '')).sort();
   const skip = [...linked];
+  if (rawFsDegradedOverride) {
+    const affected = all.filter(rel => !linked.has(rel) && !inside(rel, skip));
+    (logger?.warn ?? console.warn)(
+      `[codex-conductor] Electron 环境下 original-fs 不可用${rawFsDegradedReason ? `（${rawFsDegradedReason}）` : ''}，` +
+      `跳过被忽略文件搬移并按 ignored_clash 保留工作区 ${entry.path}。`,
+    );
+    return { clashes: affected.length ? affected : ['original-fs-unavailable'], degraded: true };
+  }
   for (const rel of all) {
     // 联接里的东西本来就在原目录；整个移走的目录，里面的不再单独处理。
     if (linked.has(rel) || inside(rel, skip)) continue;
@@ -915,6 +962,7 @@ export async function mergeJobToConv({ repo, convPath, convBranch, jobPath, jobB
 // 槽位回收（回池 idle 或物理删除 removed），强制校验 5 项安全不变量，任一不满足即中止并标 retained。
 export async function recycleJobWorktree({
   repo, slotPath, convPath, convBranch, jobBranch, keepCommit, links = [], isRunning = false, activeVerifications = [], remove = false,
+  _rawFsDegraded, _logger,
 }) {
   // 不变量 1：非运行态
   if (isRunning) return { status: 'retained', reason: 'running' };
@@ -941,7 +989,10 @@ export async function recycleJobWorktree({
   let movedExamples = [];
   const allLinks = [...new Set([...(links ?? []), ...(st.exists ? await readExcludeLinks(slotPath) : [])])];
   if (st.exists) {
-    const kept = await keepIgnored({ path: slotPath, repo, links: allLinks });
+    const kept = await keepIgnored(
+      { path: slotPath, repo, links: allLinks },
+      { rawFsDegradedOverride: _rawFsDegraded ?? rawFsDegraded, logger: _logger ?? console },
+    );
     if (kept.clashes) {
       return { status: 'retained', reason: 'ignored_clash', count: kept.clashes.length, files: kept.clashes.slice(0, 20) };
     }
