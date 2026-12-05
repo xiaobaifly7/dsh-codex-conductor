@@ -5518,13 +5518,38 @@ def prune_diff_index():
 
 
 def storage_size(root):
+    isjunction = getattr(os.path, "isjunction", None) if IS_WIN else None
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    def is_reparse_link(path, info=None):
+        if info is None:
+            info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            return True
+        if IS_WIN:
+            if isjunction is not None and isjunction(path):
+                return True
+            if getattr(info, "st_file_attributes", 0) & reparse_flag:
+                return True
+        return False
+
     try:
-        if not stat.S_ISDIR(os.lstat(root).st_mode):
+        info = os.lstat(root)
+        if not stat.S_ISDIR(info.st_mode) or is_reparse_link(root, info):
             return 0
     except OSError:
         return 0
     total = 0
-    for dirpath, _, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if IS_WIN:
+            kept = []
+            for name in dirnames:
+                try:
+                    if not is_reparse_link(os.path.join(dirpath, name)):
+                        kept.append(name)
+                except OSError:
+                    continue
+            dirnames[:] = kept
         for name in filenames:
             try:
                 info = os.lstat(os.path.join(dirpath, name))
@@ -5557,6 +5582,19 @@ def prune_storage(max_storage_mb, keep=()):
     """keep: job ids the task being started still refers to (its verification target and continuation parent)."""
     total, finished = 0, []
     protected = set(keep)
+    isjunction = getattr(os.path, "isjunction", None) if IS_WIN else None
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    def is_reparse_link(path):
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            return True
+        if IS_WIN:
+            if isjunction is not None and isjunction(path):
+                return True
+            if getattr(info, "st_file_attributes", 0) & reparse_flag:
+                return True
+        return False
 
     def keep_job_ancestors(job_dir):
         with suppress(OSError, ValueError, TypeError, AttributeError):
@@ -5565,15 +5603,18 @@ def prune_storage(max_storage_mb, keep=()):
             if isinstance(context, dict):
                 protected.update(history_keep(context))
 
-    for root in (HOME / "jobs", HOME / "runs"):
+    for kind in ("jobs", "runs"):
+        root = HOME / kind
         try:
+            if is_reparse_link(root):
+                root = Path(os.path.realpath(root))
             total += storage_size(root)
             directories = list(root.iterdir())
         except OSError:
             continue
         for d in directories:
             try:
-                if d.is_symlink() or not d.is_dir():
+                if is_reparse_link(d) or not d.is_dir():
                     continue
                 result = d / "result.json"
                 value = None
@@ -5587,18 +5628,18 @@ def prune_storage(max_storage_mb, keep=()):
                 except (OSError, ValueError):
                     alive = True
                 if value is None or alive:
-                    if root.name == "jobs":
+                    if kind == "jobs":
                         keep_job_ancestors(d)
                     continue
-                if root.name == "jobs" and (d.name in protected or keep_fallback_child(d, value)):
+                if kind == "jobs" and (d.name in protected or keep_fallback_child(d, value)):
                     continue
-                finished.append((result.stat().st_mtime, d))
+                finished.append((result.stat().st_mtime, kind, d))
             except (OSError, ValueError):
                 continue
-    for _, d in sorted(finished, key=lambda item: item[0]):
+    for _, kind, d in sorted(finished, key=lambda item: item[0]):
         if total <= max_storage_mb * 1024 ** 2:
             break
-        if d.parent.name == "jobs" and d.name in protected:
+        if kind == "jobs" and d.name in protected:
             continue
         try:
             if (d / "result.json").stat().st_mtime >= time.time() - PRUNE_FINISH_GRACE:

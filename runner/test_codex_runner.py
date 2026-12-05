@@ -7694,6 +7694,188 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(alive_child.is_dir())
         self.assertFalse(unrelated.exists(), "unrelated old job should be pruned when over the storage limit")
 
+    @unittest.skipUnless(os.name == "nt", "NTFS junctions exist only on Windows")
+    def test_storage_limit_ignores_windows_junction_to_large_external_dir(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        old_jobs = []
+        updated = time.time() - 300
+        for index in range(3):
+            d = self.stored_job(f"old-{index}", {"status": "completed"})
+            os.utime(d / "result.json", (updated + index, updated + index))
+            (d / "events.jsonl").write_bytes(b"x" * 4096)
+            old_jobs.append(d)
+
+        running = self.stored_job("running-with-junction", None)
+        (running / "worker.pid").unlink(missing_ok=True)
+        codex_runner.record_pid(running / "worker.pid", os.getpid())
+        evidence = running / "evidence"
+        evidence.mkdir()
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        regular_size = codex_runner.storage_size(home / "jobs")
+
+        with tempfile.TemporaryDirectory() as external:
+            external_root = Path(external)
+            sparse = external_root / "disk.vmdk"
+            sparse.write_bytes(b"")
+            try:
+                subprocess.run(["fsutil", "sparse", "setflag", str(sparse)], check=True, capture_output=True)
+            except (OSError, subprocess.CalledProcessError) as e:
+                self.skipTest(f"sparse file is unavailable on Windows: {e}")
+            with open(sparse, "r+b") as f:
+                f.seek(3 * 1024 ** 3 - 1)
+                f.write(b"\0")
+
+            link = evidence / "linked-dir"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(external_root)], check=True, capture_output=True)
+            try:
+                with mock.patch.object(codex_runner, "HOME", home):
+                    codex_runner.prune_storage(2048)
+                    measured = codex_runner.storage_size(home / "jobs")
+                    junction_size = codex_runner.storage_size(link)
+            finally:
+                try:
+                    os.rmdir(link)
+                except OSError:
+                    pass
+
+            self.assertTrue(all(d.is_dir() for d in old_jobs), "NTFS junction caused old jobs to be pruned")
+            self.assertEqual(measured, regular_size)
+            self.assertEqual(junction_size, 0)
+            self.assertTrue(running.is_dir())
+            self.assertTrue(sparse.is_file())
+
+    @unittest.skipUnless(os.name == "nt", "NTFS junctions exist only on Windows")
+    def test_storage_limit_skips_top_level_windows_junction_job_dir(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        old_jobs = []
+        updated = time.time() - 300
+        for index in range(2):
+            d = self.stored_job(f"old-{index}", {"status": "completed"})
+            os.utime(d / "result.json", (updated + index, updated + index))
+            (d / "events.jsonl").write_bytes(b"x" * 4096)
+            old_jobs.append(d)
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        with tempfile.TemporaryDirectory() as external:
+            target = Path(external) / "external-job"
+            target.mkdir()
+            (target / "result.json").write_text(json.dumps({"status": "completed"}), "utf-8")
+            os.utime(target / "result.json", (updated - 300, updated - 300))
+            (target / "events.jsonl").write_bytes(b"x" * 65536)
+
+            link = home / "jobs" / "junc-job"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+            try:
+                with mock.patch.object(codex_runner, "HOME", home):
+                    codex_runner.prune_storage(32768 / (1024 ** 2))
+                self.assertTrue(all(d.is_dir() for d in old_jobs), "top-level junction job caused other old jobs to be pruned")
+                self.assertTrue((target / "result.json").is_file(), "junction target directory was modified")
+            finally:
+                try:
+                    os.rmdir(link)
+                except OSError:
+                    pass
+
+    def test_storage_limit_prunes_through_symlinked_jobs_root(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        home.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as external:
+            external_root = Path(external)
+            real_jobs = external_root / "real_jobs"
+            real_jobs.mkdir()
+            try:
+                (home / "jobs").symlink_to(real_jobs, target_is_directory=True)
+            except OSError as e:
+                if os.name == "nt":
+                    self.skipTest(f"directory symlink is unavailable: {e}")
+                raise
+
+            updated = time.time() - 300
+            old_job = real_jobs / "old-job"
+            old_job.mkdir()
+            (old_job / "args.json").write_text(json.dumps({"cwd": str(self.cwd)}), "utf-8")
+            (old_job / "result.json").write_text(json.dumps({"status": "completed"}), "utf-8")
+            os.utime(old_job / "result.json", (updated, updated))
+            (old_job / "events.jsonl").write_bytes(b"x" * 8192)
+
+            running = real_jobs / "running-job"
+            running.mkdir()
+            (running / "args.json").write_text(json.dumps({"cwd": str(self.cwd)}), "utf-8")
+            codex_runner.record_pid(running / "worker.pid", os.getpid())
+            evidence = running / "evidence"
+            evidence.mkdir()
+            sparse = external_root / "big.vmdk"
+            sparse.write_bytes(b"")
+            if os.name == "nt":
+                try:
+                    subprocess.run(["fsutil", "sparse", "setflag", str(sparse)], check=True, capture_output=True)
+                except (OSError, subprocess.CalledProcessError) as e:
+                    self.skipTest(f"sparse file is unavailable on Windows: {e}")
+                with open(sparse, "r+b") as f:
+                    f.seek(3 * 1024 ** 3 - 1)
+                    f.write(b"\0")
+            else:
+                with open(sparse, "r+b") as f:
+                    f.truncate(3 * 1024 ** 3)
+            try:
+                (evidence / "big.vmdk").symlink_to(sparse)
+            except OSError as e:
+                if os.name == "nt":
+                    self.skipTest(f"file symlink is unavailable: {e}")
+                raise
+
+            with mock.patch.object(codex_runner, "HOME", home):
+                codex_runner.prune_storage(2048)
+                self.assertTrue(old_job.is_dir(), "evidence symlink under symlinked jobs root should not trigger pruning")
+                codex_runner.prune_storage(0.001)
+
+            self.assertFalse(old_job.exists(), "symlinked HOME/jobs root prevented pruning old jobs")
+            self.assertTrue(running.is_dir())
+
+    def test_storage_limit_symlinked_jobs_root_does_not_undercharge_runs_cleanup(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        home.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as external:
+            real_jobs = Path(external) / "real_jobs"
+            real_jobs.mkdir()
+            try:
+                (home / "jobs").symlink_to(real_jobs, target_is_directory=True)
+            except OSError as e:
+                if os.name == "nt":
+                    self.skipTest(f"directory symlink is unavailable: {e}")
+                raise
+
+            base = time.time() - 600
+            old_job = real_jobs / "old-job"
+            old_job.mkdir()
+            (old_job / "args.json").write_text(json.dumps({"cwd": str(self.cwd)}), "utf-8")
+            (old_job / "result.json").write_text(json.dumps({"status": "completed"}), "utf-8")
+            os.utime(old_job / "result.json", (base, base))
+            (old_job / "events.jsonl").write_bytes(b"x" * 8192)
+
+            old_run = home / "runs" / "old-run"
+            old_run.mkdir(parents=True)
+            (old_run / "result.json").write_text(json.dumps({"status": "completed"}), "utf-8")
+            os.utime(old_run / "result.json", (base + 300, base + 300))
+            (old_run / "events.jsonl").write_bytes(b"x" * 16384)
+
+            with mock.patch.object(codex_runner, "HOME", home):
+                codex_runner.prune_storage(12000 / (1024 ** 2))
+
+            self.assertFalse(old_job.exists(), "old job under symlinked HOME/jobs should be pruned")
+            self.assertFalse(old_run.exists(), "old run over 12000-byte limit should still be pruned after deleting old job")
+
     def test_capacity_keeps_results_published_within_the_last_minute(self):
         recent = self.stored_job("recent", {"status": "completed"})
         older = self.stored_job("older", {"status": "completed"})
