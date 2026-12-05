@@ -37,6 +37,7 @@
     "runner/agy_process.ps1",
     "tools/Test-PsSyntax.ps1",
     "tools/model_ab_stats.py",
+    "tools/dispatch_stats.py",
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",
