@@ -10216,6 +10216,184 @@ class TerminalFailureTests(unittest.TestCase):
         self.assertLess(elapsed, 8)
 
 
+class PerJobWorktreeTests(unittest.TestCase):
+    def setUp(self):
+        import codex_runner
+        self.runner = codex_runner
+        self.tmp = Path(tempfile.mkdtemp(prefix="codex-runner-perjob-"))
+        self.old_home = self.runner.HOME
+        self.runner.HOME = self.tmp / "home"
+        self.runner.HOME.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.runner.HOME = self.old_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_job(self, job_id, *, cwd, sandbox="danger-full-access", scope=None, context=None, result=None, pid=None):
+        job_dir = self.runner.HOME / "jobs" / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        ctx = {"owner": "session-1", "task": "test", "acceptance": ["done item"], "write": True, **(context or {})}
+        args = {
+            "cwd": str(cwd),
+            "sandbox": sandbox,
+            "writable_roots": [],
+            "scope": scope or [],
+            "context": ctx,
+        }
+        (job_dir / "args.json").write_text(json.dumps(args), "utf-8")
+        if pid is not None:
+            (job_dir / "codex.pid").write_text(str(pid), "utf-8")
+        if result is not None:
+            (job_dir / "result.json").write_text(json.dumps(result), "utf-8")
+        return job_dir
+
+    def test_t2_logical_write_locks_serialize_overlap_and_allow_disjoint(self):
+        conv_a = self.tmp / "wt" / "repo" / "conv-a"
+        conv_b = self.tmp / "wt" / "repo" / "conv-b"
+        slot1 = self.tmp / "wt" / "repo" / "_j" / "1"
+        slot2 = self.tmp / "wt" / "repo" / "_j" / "2"
+        slot3 = self.tmp / "wt" / "repo" / "_j" / "3"
+        for d in (conv_a, conv_b, slot1, slot2, slot3):
+            (d / "src").mkdir(parents=True, exist_ok=True)
+
+        ctx1 = {"owner": "session-a", "task": "A", "write": True,
+                "routing": {"worktree_path": str(slot1), "worktree_lock_base": str(conv_a)}}
+        ctx2 = {"owner": "session-a", "task": "B", "write": True,
+                "routing": {"worktree_path": str(slot2), "worktree_lock_base": str(conv_a)}}
+        ctx_other = {"owner": "session-b", "task": "C", "write": True,
+                     "routing": {"worktree_path": str(slot3), "worktree_lock_base": str(conv_b)}}
+
+        # Running writer on slot1 editing src/a.txt
+        self._make_job("job-1", cwd=slot1, sandbox="workspace-write", scope=["src/a.txt"], context=ctx1, pid=os.getpid())
+
+        # 1. Disjoint scope in same conversation (workspace-write) -> maps to conv_a/src/b.txt, runs in parallel.
+        j_disjoint = self._make_job("job-2", cwd=slot2, sandbox="workspace-write", scope=["src/b.txt"], context=ctx2)
+        roots_disjoint = self.runner.write_lock_roots(str(slot2), "workspace-write", [], ctx2, ["src/b.txt"])
+        self.assertEqual(
+            [self.runner.tree_key(p) for p in roots_disjoint.values()],
+            [self.runner.tree_key(str(conv_a / "src" / "b.txt"))],
+        )
+        self.assertFalse(self.runner.earlier_writer_waiting(j_disjoint, roots_disjoint))
+        shutil.rmtree(j_disjoint)
+
+        # 2. Overlapping scope (parent dir src) in different physical slot2 vs slot1 -> serializes!
+        j_overlap = self._make_job("job-3", cwd=slot2, sandbox="danger-full-access", scope=["src"], context=ctx2)
+        roots_overlap = self.runner.write_lock_roots(str(slot2), "danger-full-access", [], ctx2, ["src"])
+        self.assertTrue(self.runner.earlier_writer_waiting(j_overlap, roots_overlap))
+        shutil.rmtree(j_overlap)
+
+        # 3. Empty scope in same conversation -> locks logical conv_a, serializes!
+        j_empty = self._make_job("job-4", cwd=slot2, sandbox="danger-full-access", scope=[], context=ctx2)
+        roots_empty = self.runner.write_lock_roots(str(slot2), "danger-full-access", [], ctx2, [])
+        self.assertTrue(self.runner.earlier_writer_waiting(j_empty, roots_empty))
+        shutil.rmtree(j_empty)
+
+        # 4. Different conversation editing the same relative path src/a.txt -> independent logical base, parallel!
+        j_other = self._make_job("job-5", cwd=slot3, sandbox="workspace-write", scope=["src/a.txt"], context=ctx_other)
+        roots_other = self.runner.write_lock_roots(str(slot3), "workspace-write", [], ctx_other, ["src/a.txt"])
+        self.assertFalse(self.runner.earlier_writer_waiting(j_other, roots_other))
+        shutil.rmtree(j_other)
+
+        # 5. Shared ignored dir (worktree_lock_all=True) serializes with ALL other writers in same conversation!
+        ctx_shared = {"owner": "session-a", "task": "D", "write": True,
+                      "routing": {"worktree_path": str(slot2), "worktree_lock_base": str(conv_a),
+                                  "worktree_lock_all": True}}
+        j_shared = self._make_job("job-6", cwd=slot2, sandbox="danger-full-access", scope=["vm/out.log"], context=ctx_shared)
+        roots_shared = self.runner.write_lock_roots(str(slot2), "danger-full-access", [], ctx_shared, ["vm/out.log"])
+        self.assertTrue(self.runner.earlier_writer_waiting(j_shared, roots_shared))
+        shutil.rmtree(j_shared)
+
+        # 6. Without worktree_lock_base (perJob=false), workspace-write still locks whole cwd as before.
+        roots_legacy = self.runner.write_lock_roots(str(slot2), "workspace-write", [], {"write": True}, ["src/b.txt"])
+        self.assertEqual(list(roots_legacy.values()), [str(slot2)])
+
+    def test_t4_verification_version_immutable_after_slot_recycled_and_paths_remapped(self):
+        repo = self.tmp / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "a.txt").write_text("base\n", "utf-8")
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True, env=git_env)
+
+        slot1 = self.tmp / "wt" / "_j" / "1"
+        slot2 = self.tmp / "wt" / "_j" / "2"
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "job/t/1", str(slot1), "HEAD"], check=True, env=git_env)
+        (slot1 / "src" / "a.txt").write_text("commit-A\n", "utf-8")
+        subprocess.run(["git", "-C", str(slot1), "add", "-A"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(slot1), "commit", "-q", "-m", "A"], check=True, env=git_env)
+        commit_a = subprocess.check_output(["git", "-C", str(slot1), "rev-parse", "HEAD"], text=True).strip()
+
+        source = {
+            "job_id": "J-A",
+            "cwd": str(slot1),
+            "scope_paths": [str(slot1 / "src" / "a.txt")],
+            "files_changed": [{"path": "src/a.txt", "change": "modified"}],
+            "worktree_commit": commit_a,
+            "context": {
+                "owner": "session-1", "task": "edit a", "write": True,
+                "routing": {"worktree_path": str(slot1), "worktree_repo": str(repo), "worktree_conv_branch": "conv/t"},
+            },
+        }
+        v_before = self.runner.verification_version(source)
+        self.assertIsNotNone(v_before)
+
+        # Mutate and move slot1 to a brand-new commit (simulating slot recycled to another job).
+        (slot1 / "src" / "a.txt").write_text("commit-B-overwrote-slot1\n", "utf-8")
+        subprocess.run(["git", "-C", str(slot1), "add", "-A"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(slot1), "commit", "-q", "-m", "B"], check=True, env=git_env)
+        v_after = self.runner.verification_version(source)
+        self.assertEqual(v_before, v_after, "commit-based verification_version stays identical after slot recycling")
+
+        # Slow-path verification checked out commit_a in slot2: verification_paths remaps slot1 paths into slot2.
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(slot2), commit_a], check=True, env=git_env)
+        self._make_job("J-A", cwd=slot1, scope=["src/a.txt"], context=source["context"], result={
+            "job_id": "J-A", "status": "completed", "cwd": str(slot1),
+            "scope_paths": [str(slot1 / "src" / "a.txt")],
+            "files_changed": [{"path": "src/a.txt", "change": "modified"}],
+            "worktree_commit": commit_a,
+        })
+        v_ctx = {
+            "verification_of": "J-A",
+            "routing": {"worktree_verify_commit": commit_a, "worktree_repo": str(repo), "worktree_path": str(slot2)},
+        }
+        paths = self.runner.verification_paths(v_ctx, str(slot2))
+        self.assertTrue(paths)
+        self.assertTrue(all(Path(p).is_relative_to(Path(os.path.realpath(slot2))) for p in paths))
+
+    def test_list_jobs_projects_per_job_worktree_fields(self):
+        slot1 = self.tmp / "slot1"
+        conv = self.tmp / "conv"
+        slot1.mkdir()
+        conv.mkdir()
+        self._make_job("J-PROJ", cwd=slot1, scope=["src/a.txt"], context={
+            "owner": "session-p", "task": "proj", "write": True,
+            "routing": {
+                "worktree_path": str(slot1),
+                "worktree_branch": "job/p/1",
+                "worktree_repo": str(self.tmp),
+                "worktree_conv_branch": "conv/p",
+                "worktree_lock_base": str(conv),
+                "worktree_job_id": "j-111111",
+            },
+        }, result={
+            "job_id": "J-PROJ", "status": "completed", "cwd": str(slot1),
+            "worktree_commit": "deadbeef1234", "started_at": 100.0, "finished_at": 105.0,
+        })
+        args = argparse.Namespace(
+            cwd=None, owner="session-p", also_owners=None, status=None, job_id=None, thread_id=None,
+            parent_job=None, needs_attention=False, scope_conflicts=False, started_between=None,
+            verification_of=None, task_key=None, offset=0, limit=20,
+        )
+        listed = self.runner.list_jobs(args)
+        self.assertEqual(len(listed["jobs"]), 1)
+        row = listed["jobs"][0]
+        self.assertEqual(row.get("worktree_commit"), "deadbeef1234")
+        self.assertEqual(row["context"].get("worktree_conv_branch"), "conv/p")
+        self.assertEqual(row["context"].get("worktree_lock_base"), str(conv))
+        self.assertEqual(row["context"].get("worktree_job_id"), "j-111111")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

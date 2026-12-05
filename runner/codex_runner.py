@@ -721,19 +721,50 @@ def writer(sandbox, context=None):
         sandbox == "danger-full-access" and isinstance(context, dict) and context.get("write") is False)
 
 
+def logical_lock_path(path, context):
+    routing = (context or {}).get("routing") if isinstance(context, dict) else None
+    if not isinstance(routing, dict):
+        return path
+    wt_path = routing.get("worktree_path")
+    lock_base = routing.get("worktree_lock_base")
+    if not (isinstance(wt_path, str) and wt_path.strip() and isinstance(lock_base, str) and lock_base.strip()):
+        return path
+    wt_key = Path(tree_key(wt_path))
+    p_key = Path(tree_key(path))
+    if not p_key.is_relative_to(wt_key):
+        return path
+    rel = p_key.relative_to(wt_key)
+    base_local = local_path(lock_base)
+    return base_local if rel == Path(".") else os.path.join(base_local, *rel.parts)
+
+
 def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
     if not writer(sandbox, context):
         return {}
+    routing = (context or {}).get("routing") if isinstance(context, dict) else None
+    has_lock_base = isinstance(routing, dict) and bool(
+        isinstance(routing.get("worktree_path"), str) and routing["worktree_path"].strip()
+        and isinstance(routing.get("worktree_lock_base"), str) and routing["worktree_lock_base"].strip())
+    if has_lock_base and routing.get("worktree_lock_all") is True:
+        roots = [local_path(routing["worktree_lock_base"])]
+        for shared in routing.get("worktree_shared_ignored_roots") or []:
+            if isinstance(shared, str) and shared.strip():
+                roots.append(local_path(shared))
+        if sandbox == "workspace-write":
+            roots.extend(logical_lock_path(os.path.join(cwd, local_path(p)), context) for p in writable_roots or [])
+        return {write_lock_key(p): p for p in roots}
     # danger-full-access can't be OS-confined to cwd, so a declared scope is the job's stated write area
     # (writes outside it are already surfaced as out_of_scope). Locking those subtrees instead of the whole
     # cwd lets two full-access jobs that write disjoint scopes under a shared cwd run at the same time;
     # genuinely overlapping scopes still key to overlapping roots and serialize.
-    if sandbox == "danger-full-access" and scope:
-        roots = [scope_path(cwd, p) for p in scope]
+    # In per-job worktrees (worktree_lock_base set), workspace-write jobs with a declared scope also lock
+    # logical scope paths under conv_wt so disjoint slots run in parallel while overlapping scopes serialize.
+    if scope and (sandbox == "danger-full-access" or (sandbox == "workspace-write" and has_lock_base)):
+        roots = [logical_lock_path(scope_path(cwd, p), context) for p in scope]
     else:
-        roots = [cwd]
+        roots = [logical_lock_path(cwd, context)]
         if sandbox == "workspace-write":
-            roots.extend(os.path.join(cwd, local_path(p)) for p in writable_roots or [])
+            roots.extend(logical_lock_path(os.path.join(cwd, local_path(p)), context) for p in writable_roots or [])
     return {write_lock_key(p): p for p in roots}
 
 
@@ -2851,7 +2882,8 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
 def git(cwd, *argv, deadline, env=None, program="git"):
     # Diff, digest and commit all go through here, so a worktree Windows git created works for every one of them.
     linked = linked_worktree_git_env(os.fsdecode(cwd)) if program == "git" else {}
-    p = subprocess.run([program, "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", *argv],
+    longpaths = ("-c", "core.longpaths=true") if program != "git" or IS_WIN else ()
+    p = subprocess.run([program, "-C", cwd, *longpaths, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", *argv],
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=max(0.1, deadline - time.monotonic()),
                        creationflags=NO_WINDOW, env={**os.environ, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", **linked, **(env or {})})
     if p.returncode:
@@ -3116,14 +3148,35 @@ def verification_git_digest(cwd, paths, *, budget=30, strict=False, whole=True):
     return git_on_tree(cwd, deadline, digest, raise_errors=True)
 
 
+def _remap_snapshot_path(path, source_base, target_base):
+    if not isinstance(path, str) or not path.strip():
+        return path
+    resolved = scope_path(source_base, path)
+    src_key = Path(tree_key(source_base))
+    p_key = Path(tree_key(resolved))
+    if p_key.is_relative_to(src_key):
+        rel = p_key.relative_to(src_key)
+        return scope_path(target_base, "." if rel == Path(".") else os.path.join(*rel.parts))
+    return scope_path(target_base, path)
+
+
 def verification_paths(context, cwd):
     source = job_status(context["verification_of"])
-    if not source.get("cwd") or tree_key(source["cwd"]) != tree_key(cwd):
+    if not source.get("cwd"):
+        return []
+    same_tree = tree_key(source["cwd"]) == tree_key(cwd)
+    verify_routing = (context.get("routing") or {}) if isinstance(context, dict) else {}
+    snapshot_commit = verify_routing.get("worktree_verify_commit")
+    is_snapshot = bool(snapshot_commit and source.get("worktree_commit") == snapshot_commit)
+    if not same_tree and not is_snapshot:
         return []
     files = [entry.get("path") if isinstance(entry, dict) else entry
              for entry in (source.get("files_changed") or []) + (source.get("write_paths") or [])]
-    return [scope_path(cwd, path) for path in [*(source.get("scope_paths") or source.get("scope") or []), *files]
-            if isinstance(path, str) and path.strip()]
+    raw = [*(source.get("scope_paths") or source.get("scope") or []), *files]
+    if same_tree:
+        return [scope_path(cwd, path) for path in raw if isinstance(path, str) and path.strip()]
+    source_base = local_path(source["cwd"])
+    return [_remap_snapshot_path(path, source_base, cwd) for path in raw if isinstance(path, str) and path.strip()]
 
 
 def verification_version(source):
@@ -3137,6 +3190,19 @@ def verification_version(source):
     root = Path(tree_key(cwd))
     if any(not Path(tree_key(scope_path(cwd, file))).is_relative_to(root) for file in paths if isinstance(file, str) and file):
         return None
+    commit = source.get("worktree_commit")
+    if isinstance(commit, str) and commit.strip():
+        routing = (source.get("context") or {}).get("routing") or {}
+        repo_dir = routing.get("worktree_repo") or routing.get("worktree_path") or cwd
+        try:
+            tree_sha = git_on_tree(
+                local_path(repo_dir), time.monotonic() + 3,
+                lambda query: os.fsdecode(query("rev-parse", "--verify", f"{commit.strip()}^{{tree}}")).strip(),
+            )
+            if tree_sha:
+                return hashlib.sha256(f"commit-tree:{tree_sha}".encode("utf-8")).hexdigest()
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            pass
     try:
         _, digest, unchecked = verification_git_digest(cwd, [cwd], budget=3, strict=True)
         if digest is not None and not unchecked:
@@ -5035,7 +5101,9 @@ def list_jobs(args):
                          **({"dispatcher": j["context"]["dispatcher"]} if "dispatcher" in j["context"] else {}),
                          **{key: j["context"][key] for key in ("verification_of", "fallback_of") if key in j["context"]},
                          # Pipelined tasks: the unverified tasks this one was dispatched on top of (plugin close-out guard).
-                         **{key: (j["context"].get("routing") or {})[key] for key in ("speculative_on", "concurrent_with")
+                         **{key: (j["context"].get("routing") or {})[key] for key in (
+                            "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_lock_base",
+                            "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_lock_all")
                             if (j["context"].get("routing") or {}).get(key)}}
              if j.get("context") else None,
              # Changed files, so the plugin can tell which unverified jobs a new task builds on: the first 50, and past
@@ -5044,7 +5112,8 @@ def list_jobs(args):
              **({"final_message_repaired": j["final_message_repaired"]} if j.get("final_message_repaired") else {}),
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
              **{k: j[k] for k in ("conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",
-                                  "verification_version", "verification_scope", "files_changed_total") if k in j},
+                                  "verification_version", "verification_scope", "files_changed_total",
+                                  "worktree_commit", "worktree_commit_error") if k in j},
              **({"verification_error": j["verification_error"]} if "verification_error" in j else {})} for j in page]
     next_offset = args.offset + len(page)
     if predispatch is not None:
