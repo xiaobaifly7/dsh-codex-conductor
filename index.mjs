@@ -206,6 +206,8 @@ const DEFAULTS = {
   verifyServiceTier: '',
   waitSeconds: 0,
   autoWakeBlockedInbox: true,
+  // codex_status 等待期间收到人类用户新消息时的唤醒策略：any（排队和插话都唤醒，排队先转插话）| steer（仅插话唤醒）| off（不唤醒）
+  statusWake: 'any',
   // delaySeconds > 0：宿主启动后等这么久再续接，只补那些到时仍没有新回合的会话（让 auto-continue 先扫）；0 立即续接
   autoResume: { enabled: true, maxAgeHours: 12, message: 'Harness 已重启，接着上次中断的地方继续。', exclude: [],
     delaySeconds: 0, reloadDelaySeconds: 20 },
@@ -1765,6 +1767,7 @@ function settings(config, logger) {
       : key === 'ownerDecisions' ? ['planner', 'owner'].includes(value)
       : key === 'autoVerify' ? ['off', 'flagged'].includes(value) || (value !== null && typeof value === 'object' && !Array.isArray(value))
       : key === 'taskBriefGuard' ? ['block', 'warn', 'off'].includes(value)
+      : key === 'statusWake' ? ['any', 'steer', 'off'].includes(value)
       : ['defaultEngine', 'verifyEngine'].includes(key) ? ENGINE_PARAMETER.enum.includes(value)
       : key === 'effortOverride' ? ['planner', 'raise-only-listed', 'config'].includes(value)
       : ['handoverSuggestMessages', 'handoverContextTokens', 'acceptanceWarnAbove', 'continueFreshAboveTokens'].includes(key) ? Number.isInteger(value) && value >= 0
@@ -5338,8 +5341,140 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
   }
 
-  // codex_status 的等待部分：解析线程号、核对归属后等这一单。stop 只撤销这一次观察，任务照常跑。
-  async function waitStatus(jobArg, seconds, exec, stop) {
+  const HUMAN_SOURCE_KEYS = new Set(['kind', 'rpcId', 'clientTimeZone', 'principal']);
+  const STATUS_WAKE_MACHINE_TEXT = /^\s*(?:\[codex-conductor(?:\s|\])|\/loopx 这是会话交接后的续接|继续。宿主在你上一轮运行期间重启了|Continue\. The harness was restarted while your previous turn|Продолжай\. Хост перезапустился)/;
+
+  // Fail-closed：只认明确的人类用户消息（DSH user / user-rpc），插件代发、自动续跑、交接、子代理、核验回执和来源不明的消息一律不唤醒。
+  function isHumanWakeMessage(message) {
+    if (!message || typeof message !== 'object') return false;
+    if (message.role !== undefined && message.role !== 'user') return false;
+    const source = message.source;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return false;
+    if (source.kind !== 'user') return false;
+    for (const key of Object.keys(source)) {
+      if (!HUMAN_SOURCE_KEYS.has(key) && source[key] !== undefined) return false;
+    }
+    if (source.rpcId !== undefined && (typeof source.rpcId !== 'string' || source.rpcId.startsWith('handover-'))) return false;
+    if (source.principal !== undefined && (typeof source.principal !== 'object' || source.principal === null ||
+        !['owner', 'share-viewer'].includes(source.principal.kind))) return false;
+    const content = message.content;
+    if (!Array.isArray(content) || content.length === 0) return false;
+    const text = content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n');
+    if (STATUS_WAKE_MACHINE_TEXT.test(text)) return false;
+    const autoMsg = cfg.autoResume?.message?.trim();
+    if (autoMsg && text.trim() === autoMsg) return false;
+    return true;
+  }
+
+  function inboxTarget(agent, message) {
+    const match = (list) => Array.isArray(list) && list.some((m) => m === message || (typeof message.id === 'string' && message.id && m?.id === message.id));
+    if (match(agent?.inbox?.nextStep)) return 'next-step';
+    if (match(agent?.inbox?.nextTurn)) return 'next-turn';
+    return null;
+  }
+
+  function yieldedToUser(runningIds, { threadNote, errorLine } = {}) {
+    const ids = runningIds.filter(Boolean);
+    const line = `用户发来新消息，先回应用户；以下任务仍在后台运行，不要取消或重派，回应后再用 codex_status 续等：${ids.join('、')}`;
+    const header = `yielded_to_user${ids[0] ? `  job_id: ${ids[0]}` : ''}${ids.length > 1 ? `  job_ids: ${ids.join('、')}` : ''}`;
+    return {
+      status: 'yielded_to_user',
+      ...(ids[0] ? { job_id: ids[0] } : {}),
+      job_ids: ids,
+      next: line,
+      rendered: [header, threadNote, line, errorLine].filter(Boolean).join('\n'),
+    };
+  }
+
+  function createStatusWake(exec, seconds) {
+    const mode = cfg.statusWake;
+    const sessionId = exec?.agent?.id;
+    if (!(seconds > 0) || mode === 'off' || !sessionId || typeof ctx.on !== 'function') return null;
+    const controller = new AbortController();
+    const promoting = new Set();
+    let disposed = false;
+    let woke = false;
+
+    const isLiveSessionAgent = (agent) => {
+      if (!agent || agent.id !== sessionId) return false;
+      const live = ctx.get?.('agents')?.get?.(sessionId);
+      return live === undefined || live === agent;
+    };
+    const trigger = () => {
+      if (disposed || woke) return;
+      woke = true;
+      controller.abort();
+    };
+    const handleMessage = (agent, message) => {
+      if (disposed || woke) return;
+      if (!isLiveSessionAgent(agent) || !isHumanWakeMessage(message)) return;
+      const target = inboxTarget(agent, message);
+      if (target === 'next-step') {
+        if (typeof message.id === 'string' && promoting.has(message.id)) return;
+        trigger();
+        return;
+      }
+      if (target === 'next-turn' && mode === 'any') {
+        const itemId = message.id;
+        if (typeof itemId !== 'string' || !itemId || promoting.has(itemId)) return;
+        const sc = ctx.get?.('sessionController');
+        if (typeof sc?.updateQueue !== 'function') {
+          ctx.logger?.warn?.(`[codex-conductor] 会话 ${sessionId} 收到排队消息，但 sessionController.updateQueue 不可用，跳过唤醒。`);
+          return;
+        }
+        promoting.add(itemId);
+        Promise.resolve().then(() => {
+          if (disposed || woke) return;
+          return sc.updateQueue({ sessionId, itemId, action: { kind: 'steer' } });
+        }).then(
+          () => {
+            promoting.delete(itemId);
+            if (!disposed) trigger();
+          },
+          (error) => {
+            promoting.delete(itemId);
+            if (disposed) return;
+            if (inboxTarget(agent, message) === 'next-step') {
+              trigger();
+              return;
+            }
+            ctx.logger?.warn?.(`[codex-conductor] 会话 ${sessionId} 排队消息 ${itemId} 转插话失败，保持等待：${errorText(error)}`);
+          },
+        );
+      }
+    };
+
+    const off = ctx.on('agent/inbox/inserted', (payload) => {
+      try {
+        if (!payload || typeof payload !== 'object') return;
+        handleMessage(payload.agent, payload.message);
+      } catch (error) {
+        ctx.logger?.warn?.(`[codex-conductor] statusWake 监听处理失败：${errorText(error)}`);
+      }
+    });
+
+    const initialAgent = ctx.get?.('agents')?.get?.(sessionId) ?? exec.agent;
+    if (isLiveSessionAgent(initialAgent)) {
+      const nextStep = Array.isArray(initialAgent.inbox?.nextStep) ? initialAgent.inbox.nextStep : [];
+      const nextTurn = mode === 'any' && Array.isArray(initialAgent.inbox?.nextTurn) ? initialAgent.inbox.nextTurn : [];
+      for (const message of [...nextStep, ...nextTurn]) {
+        handleMessage(initialAgent, message);
+        if (woke || promoting.size > 0) break;
+      }
+    }
+
+    return {
+      signal: controller.signal,
+      get woke() { return woke; },
+      dispose() {
+        disposed = true;
+        try { if (typeof off === 'function') off(); } catch {}
+      },
+    };
+  }
+
+  // codex_status 的等待部分：解析线程号、核对归属后等这一单。stop / wake 只撤销这一次观察，任务照常跑。
+  async function waitStatus(jobArg, seconds, exec, stop, wake) {
     // 普通任务号不经过 await，保持原来的调用时序。
     const { jobId, note } = THREAD_ID.test(jobArg) ? await threadJob(jobArg, exec, 'codex_status', exec?.signal) : { jobId: jobArg };
     const value = await queryWithTimeout(async (signal) => {
@@ -5349,8 +5484,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         await ensureOwnJob(jobId, exec, 'codex_status');
         signal.throwIfAborted();
       }
-      const waitSignal = exec?.signal || stop ? AbortSignal.any([signal, exec?.signal, stop].filter(Boolean)) : signal;
-      return collect(jobId, bg, seconds, waitSignal);
+      const waitSignal = exec?.signal || stop || wake ? AbortSignal.any([signal, exec?.signal, stop, wake?.signal].filter(Boolean)) : signal;
+      try {
+        return await collect(jobId, bg, seconds, waitSignal);
+      } catch (error) {
+        if (wake?.woke && !exec?.signal?.aborted && !signal.aborted) {
+          return { job_id: jobId, status: 'yielded_to_user' };
+        }
+        throw error;
+      }
     }, undefined, seconds * 1000 + QUERY_TIMEOUT_MS);
     return { value, note };
   }
@@ -5368,23 +5510,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 已结束任务的核验补派；被撤销的观察没有领取结果，DSH 照常把它们的完成通知送回。
   // 并行后一次只等一单，别的单先结束也要等这单回来才验收：2026-11-24 一个会话 6 次因此晚验收，合计约 17 分钟。
   async function statusAny(ids, seconds, exec) {
+    const wake = createStatusWake(exec, seconds);
     const stops = ids.map(() => new AbortController());
     const errors = [];
     let stopped = false;
-    const waits = ids.map((id, i) => waitStatus(id, seconds, exec, stops[i].signal).catch((error) => {
-      if (!stopped) errors.push(`${id}：${errorText(error)}`);
-    }));
-    await Promise.any(waits.map((w) => w.then((r) => r && r.value.status !== 'running' ? r : Promise.reject()))).catch(() => {});
-    stopped = true;
-    stops.forEach((s) => s.abort());
-    const results = await Promise.all(waits);
+    let results;
+    try {
+      const waits = ids.map((id, i) => waitStatus(id, seconds, exec, stops[i].signal, wake).catch((error) => {
+        if (!stopped && !(wake?.woke && !exec?.signal?.aborted)) errors.push(`${id}：${errorText(error)}`);
+      }));
+      await Promise.any(waits.map((w) => w.then((r) => r && r.value.status !== 'running' ? r : Promise.reject()))).catch(() => {});
+      stopped = true;
+      stops.forEach((s) => s.abort());
+      results = await Promise.all(waits);
+    } finally {
+      wake?.dispose();
+    }
     exec?.signal?.throwIfAborted();
-    const done = results.filter((r) => r && r.value.status !== 'running');
+    const done = results.filter((r) => r && r.value.status !== 'running' && r.value.status !== 'yielded_to_user');
     const finishedIds = new Set(done.map((r) => r.value.job_id));
     const failedIds = new Set(errors.map((e) => e.slice(0, e.indexOf('：'))));
-    const rest = ids.filter((id, i) => !finishedIds.has(results[i]?.value.job_id) && !failedIds.has(id));
+    const rest = ids.map((id, i) => results[i]?.value.job_id ?? id).filter((id, i) => !finishedIds.has(id) && !failedIds.has(ids[i]));
     const again = `codex_status(${JSON.stringify({ job_id: rest[0], ...(rest.length > 1 ? { job_ids: rest.slice(1) } : {}), wait_seconds: 3600 })})`;
     const errorLine = errors.length ? `以下任务这次没能查询：${errors.join('；')}` : '';
+    if (!done.length && wake?.woke) {
+      return yieldedToUser(rest.length ? rest : ids, { errorLine });
+    }
     if (!done.length) {
       const first = results.find(Boolean);
       if (!first) throw new Error(`codex_status: ${errorLine}`);
@@ -5446,16 +5597,30 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const { jobId, note: threadNote } = THREAD_ID.test(args.job_id) ? await threadJob(args.job_id, exec, 'codex_status', exec?.signal) : { jobId: args.job_id };
       args = { ...args, job_id: jobId };
       const seconds = Math.min(args.wait_seconds ?? 0, 86_400);
-      const value = await queryWithTimeout(async (signal) => {
-        const bg = liveBackground(args.job_id, exec);
-        // 原生后台状态不一定带 runner 归属，热加载后的首次等待先查持久化任务。
-        if (bg && restrictedReads(exec)) {
-          await ensureOwnJob(args.job_id, exec, 'codex_status');
-          signal.throwIfAborted();
-        }
-        const waitSignal = exec?.signal ? AbortSignal.any([signal, exec.signal]) : signal;
-        return collect(args.job_id, bg, seconds, waitSignal);
-      }, undefined, seconds * 1000 + QUERY_TIMEOUT_MS);
+      const wake = createStatusWake(exec, seconds);
+      let value;
+      try {
+        value = await queryWithTimeout(async (signal) => {
+          const bg = liveBackground(args.job_id, exec);
+          // 原生后台状态不一定带 runner 归属，热加载后的首次等待先查持久化任务。
+          if (bg && restrictedReads(exec)) {
+            await ensureOwnJob(args.job_id, exec, 'codex_status');
+            signal.throwIfAborted();
+          }
+          const waitSignal = exec?.signal || wake ? AbortSignal.any([signal, exec?.signal, wake?.signal].filter(Boolean)) : signal;
+          try {
+            return await collect(args.job_id, bg, seconds, waitSignal);
+          } catch (error) {
+            if (wake?.woke && !exec?.signal?.aborted && !signal.aborted) {
+              return { job_id: args.job_id, status: 'yielded_to_user' };
+            }
+            throw error;
+          }
+        }, undefined, seconds * 1000 + QUERY_TIMEOUT_MS);
+      } finally {
+        wake?.dispose();
+      }
+      if (value.status === 'yielded_to_user') return yieldedToUser([args.job_id], { threadNote });
       if (restrictedReads(exec) && !value.rendered) checkJobOwner(value, exec, 'codex_status');
       const result = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
       if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
@@ -8624,6 +8789,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         plannerAnswers: cfg.plannerAnswers === true,
         ownerDecisions: cfg.ownerDecisions,
         autoWakeBlockedInbox: cfg.autoWakeBlockedInbox,
+        statusWake: cfg.statusWake,
         autoResume: { enabled: cfg.autoResume.enabled, maxAgeHours: cfg.autoResume.maxAgeHours, excludeCount: cfg.autoResume.exclude.length,
           delaySeconds: cfg.autoResume.delaySeconds, reloadDelaySeconds: cfg.autoResume.reloadDelaySeconds },
         autoHandover: cfg.autoHandover,
