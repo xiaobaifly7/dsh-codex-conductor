@@ -5518,7 +5518,46 @@ def prune_diff_index():
 
 
 def storage_size(root):
-    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+    isjunction = getattr(os.path, "isjunction", None) if IS_WIN else None
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    def is_reparse_link(path, info=None):
+        if info is None:
+            info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            return True
+        if IS_WIN:
+            if isjunction is not None and isjunction(path):
+                return True
+            if getattr(info, "st_file_attributes", 0) & reparse_flag:
+                return True
+        return False
+
+    try:
+        info = os.lstat(root)
+        if not stat.S_ISDIR(info.st_mode) or is_reparse_link(root, info):
+            return 0
+    except OSError:
+        return 0
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if IS_WIN:
+            kept = []
+            for name in dirnames:
+                try:
+                    if not is_reparse_link(os.path.join(dirpath, name)):
+                        kept.append(name)
+                except OSError:
+                    continue
+            dirnames[:] = kept
+        for name in filenames:
+            try:
+                info = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
 
 
 def history_keep(context):
@@ -5542,30 +5581,66 @@ def history_keep(context):
 def prune_storage(max_storage_mb, keep=()):
     """keep: job ids the task being started still refers to (its verification target and continuation parent)."""
     total, finished = 0, []
-    for root in (HOME / "jobs", HOME / "runs"):
+    protected = set(keep)
+    isjunction = getattr(os.path, "isjunction", None) if IS_WIN else None
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    def is_reparse_link(path):
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            return True
+        if IS_WIN:
+            if isjunction is not None and isjunction(path):
+                return True
+            if getattr(info, "st_file_attributes", 0) & reparse_flag:
+                return True
+        return False
+
+    def keep_job_ancestors(job_dir):
+        with suppress(OSError, ValueError, TypeError, AttributeError):
+            task = json.loads((job_dir / "args.json").read_text("utf-8"))
+            context = task.get("context") if isinstance(task, dict) else None
+            if isinstance(context, dict):
+                protected.update(history_keep(context))
+
+    for kind in ("jobs", "runs"):
+        root = HOME / kind
         try:
+            if is_reparse_link(root):
+                root = Path(os.path.realpath(root))
             total += storage_size(root)
             directories = list(root.iterdir())
         except OSError:
             continue
         for d in directories:
             try:
+                if is_reparse_link(d) or not d.is_dir():
+                    continue
                 result = d / "result.json"
-                if not d.is_dir() or d.is_symlink() or not result.is_file() or (root.name == "jobs" and d.name in keep):
+                value = None
+                if result.is_file():
+                    with suppress(OSError, ValueError):
+                        parsed = json.loads(result.read_text("utf-8"))
+                        if isinstance(parsed, dict) and parsed.get("status") in ("completed", "failed", "cancelled"):
+                            value = parsed
+                try:
+                    alive = any(recorded_pid(d / name) is not None for name in ("worker.pid", "codex.pid"))
+                except (OSError, ValueError):
+                    alive = True
+                if value is None or alive:
+                    if kind == "jobs":
+                        keep_job_ancestors(d)
                     continue
-                value = json.loads(result.read_text("utf-8"))
-                if not isinstance(value, dict) or value.get("status") not in ("completed", "failed", "cancelled"):
+                if kind == "jobs" and (d.name in protected or keep_fallback_child(d, value)):
                     continue
-                if root.name == "jobs" and keep_fallback_child(d, value):
-                    continue
-                if any(recorded_pid(d / name) is not None for name in ("worker.pid", "codex.pid")):
-                    continue
-                finished.append((result.stat().st_mtime, d))
+                finished.append((result.stat().st_mtime, kind, d))
             except (OSError, ValueError):
                 continue
-    for _, d in sorted(finished, key=lambda item: item[0]):
+    for _, kind, d in sorted(finished, key=lambda item: item[0]):
         if total <= max_storage_mb * 1024 ** 2:
             break
+        if kind == "jobs" and d.name in protected:
+            continue
         try:
             if (d / "result.json").stat().st_mtime >= time.time() - PRUNE_FINISH_GRACE:
                 continue
