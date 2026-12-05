@@ -51,6 +51,7 @@ const { researchEngineTask, researchSocialTask, researchTask, missingResearchHea
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
+const { deriveSession, steerDeriveSession } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
 
 function errorText(value) {
@@ -2300,8 +2301,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const links = aliases.links();
     const predecessors = aliases.predecessors(owner, links);
     const root = predecessors.at(-1);
+    const transcriptIds = new Set(predecessors);
+    const purposes = purposeStore.all();
+    const queue = [owner, ...predecessors];
+    const visited = new Set(queue);
+    for (let i = 0; i < queue.length && visited.size < 32; i++) {
+      const pid = purposes?.[queue[i]]?.parentId;
+      if (typeof pid !== 'string' || !pid || visited.has(pid)) continue;
+      visited.add(pid);
+      transcriptIds.add(pid);
+      queue.push(pid);
+      for (const pred of aliases.predecessors(pid, links)) {
+        if (!visited.has(pred)) {
+          visited.add(pred);
+          transcriptIds.add(pred);
+          queue.push(pred);
+        }
+      }
+    }
     return [...(root && links[owner]?.instructions?.root === root ? [instructionArchivePath(stateDirectory, root)] : []),
-      ...predecessors.map((id) => transcriptPath(stateDirectory, id))];
+      ...[...transcriptIds].map((id) => transcriptPath(stateDirectory, id))];
   } });
   const productJobs = new Map();
   // 交接后后继会话也是前任会话任务的归属方；没有交接记录时只认本会话。
@@ -8033,6 +8052,39 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   });
 
   registerTool({
+    name: 'codex_derive_session',
+    description: '从当前对话非破坏性地派生一个同项目新对话，用于独立并行推进新目的。' +
+      '不会冻结原对话，也不改原对话的标题、Goal、LoopX 绑定或 handover 交接链；血缘仅记在目的账本的 parentId 里。' +
+      '会自动以相同 cwd 和 agentPreset 创建新会话、设置目的与标题、导出原对话全文入口并发送首条消息让新对话立刻开工。',
+    presentCall: (a) => ({ card: 'generic', kind: 'execute', title: `派生新目的${a?.purpose ? ` · ${String(a.purpose).slice(0, 18)}` : ''}` }),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        purpose: { type: 'string', description: '新对话的一句话目的，限 18 个字以内，会作为新对话标题。' },
+        task: { type: 'string', description: '新目的的完整描述，尽量保留用户原话。' },
+        context: { type: 'string', description: '针对新目的写的背景摘要，要写明已知结论、关键路径、和原对话的分工边界。' },
+        base: { type: 'string', enum: ['main'], description: "新对话的基准分支，目前只支持 'main'（默认 'main'）；首次写入时自动懒建独立 conv 分支。" },
+      },
+      required: ['purpose', 'task', 'context'],
+    },
+    output: DATA_OUTPUT,
+    async execute(args, exec) {
+      return await deriveSession({
+        ctx,
+        from: exec?.agent?.id,
+        parentAgent: exec?.agent,
+        args,
+        stateDirectory,
+        purposeStore,
+        aliases,
+        workspaces,
+        sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+      });
+    },
+  });
+
+  registerTool({
     name: 'codex_watch',
     description: '为当前会话登记安静的原生后台观察：attention 仅在失败、受阻、报告异常等重要变化时通知；all 也通知开始/正常完成。' +
       '空闲时只观察 Harness 内存任务表，不反复启动 Codex 或唤醒模型。首次符合条件的变化后结束，需要继续观察可再调用。' +
@@ -8105,6 +8157,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     overview: ({ days, signal }) => buildWorkspaceOverview({
       stateDirectory: stateDirectory ?? '', purposeStore, mergeHealthStore, aliases, ctx, conductor, days, signal,
     }),
+    deriveSession: ({ sessionId, task }) => steerDeriveSession({ ctx, sessionId, task }),
     answerHandover: async (id, accept) => {
       const value = autoHandover.answer(id, accept);
       // 会话此刻正停着（没有回合在跑）就不等下一个回合边界，马上按自动交接的流程走。
@@ -8791,7 +8844,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!record || record.pid === process.pid || pidReused(record.pid, record.loadedAt)) writeFileSync(loadedFile,
       JSON.stringify({ ...loadedIdentity, loadedAt: new Date().toISOString(), pid: process.pid, module: import.meta.url, workspaces: cfg.roots,
         ...(cfg.unknownConfig.length ? { unknownConfig: cfg.unknownConfig } : {}),
-        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_purpose', 'codex_watch', 'codex_runtime',
+        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_purpose', 'codex_derive_session', 'codex_watch', 'codex_runtime',
           ...(cfg.gemini ? ['gemini_write', 'codex_model'] : []), ...(cfg.worktree.repos.length ? ['codex_worktree'] : [])],
         allowHostAccess: cfg.allowHostAccess === true, defaultHostAccess: cfg.defaultHostAccess === true,
         plannerAnswers: cfg.plannerAnswers === true,

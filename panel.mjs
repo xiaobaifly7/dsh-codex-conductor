@@ -148,7 +148,7 @@ function geminiAccount(cfg) {
 
 // No runner commands come from HTTP input; file names from HTTP are only matched against fixed directory listings.
 export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerInjected = false, executorFile, geminiHistoryFile,
-  history = () => null, handover = () => null, answerHandover, autoAnswer, overview = null,
+  history = () => null, handover = () => null, answerHandover, autoAnswer, overview = null, deriveSession = null,
   selftestDirectory = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'dsh-codex-conductor') }) {
   let saving = false;
   const selftests = new Map();
@@ -166,6 +166,7 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       '/settings/apply': ['POST'], '/settings/cancel': ['POST'], '/jobs': ['GET'], '/output': ['GET'],
       '/cancel': ['POST'], '/rollback': ['POST'], '/prompt': ['GET', 'POST'], '/prompt/backups': ['GET'], '/prompt/backup': ['GET'], '/reload': ['POST'],
       '/doctor': ['GET'], '/gemini': ['GET'], '/session/send': ['POST'], '/session/resume': ['POST'], '/session/goal': ['POST'],
+      '/session/derive': ['POST'],
       '/session/results': ['GET'], '/selftest/request': ['GET'], '/selftest/result': ['POST'],
       '/handover/request': ['POST'], '/handover/answer': ['POST'], '/auto-answer/action': ['POST'],
       '/workspace/overview': ['GET'] };
@@ -178,6 +179,7 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
     if (method === 'POST' && route !== '/settings' && route !== '/selftest/result') object(body, { '/prompt': ['text', 'kind'],
       '/cancel': ['job_id', 'confirm'], '/rollback': ['job_id', 'confirm', 'check'], '/settings/apply': ['changes', 'confirm'], '/session/send': ['sessionId', 'message', 'queue'],
       '/session/resume': ['sessions', 'message'], '/session/goal': ['sessionId', 'objective', 'maxGoalRounds'],
+      '/session/derive': ['sessionId', 'task'],
       '/handover/request': ['sessionId', 'note', 'revert', 'force'], '/handover/answer': ['sessionId', 'accept'],
       '/auto-answer/action': ['id', 'action'] }[route] ?? []);
     if (route === '/selftest/request') {
@@ -382,6 +384,16 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
         if (error.code === 'none') throw bad('这条交接提醒已经处理过或已过期，请刷新面板。', 409);
         throw error;
       }
+    }
+    if (route === '/session/derive') {
+      if (typeof deriveSession !== 'function') throw bad('当前环境不支持派生新对话。', 501);
+      if (typeof body.sessionId !== 'string' || !SESSION_ID.test(body.sessionId)) {
+        throw bad('会话编号不正确，请刷新后重新操作。');
+      }
+      if (typeof body.task !== 'string' || !body.task.trim() || Array.from(body.task.trim()).length > 4000) {
+        throw bad('新目的描述不能为空且不能超过 4000 个字，请检查后重试。');
+      }
+      return await deriveSession({ sessionId: body.sessionId, task: body.task.trim() });
     }
     if (SESSION_REQUESTS[route]) {
       // 只发布现有的本机请求文件，由 resume.mjs 的目录监听认领和执行；面板自身不直接操作会话。

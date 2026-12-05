@@ -884,7 +884,9 @@ export async function buildWorkspaceOverview({
         }
       : { status: 'ok', reason: null, message: null, files: [], issues: [] };
 
-    const parentId = recordedPurpose?.parentId ?? header.parentId ?? null;
+    const rawParentId = recordedPurpose?.parentId ?? header.parentId ?? null;
+    const resolvedParentId = rawParentId ? latestTipOf(rawParentId) : null;
+    const parentId = resolvedParentId && resolvedParentId !== sid ? resolvedParentId : null;
 
     conversations.push({
       session_id: sid,
