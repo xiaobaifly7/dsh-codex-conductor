@@ -2021,6 +2021,44 @@ test('account model catalog mismatch fails fast in preflight with model, account
   );
 });
 
+test('temporarily cooling-down pool accounts pass preflight for runner queueing while long cooldowns still fail fast', async (t) => {
+  const { geminiArgv } = await import('./engines.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-cooldown-queue-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const poolFile = path.join(dir, 'pool.json');
+  const now = Date.now();
+  // 1. Short cooldown (30s) within lockTimeoutSeconds (120s) -> allowed to enqueue into runner engine_wait.
+  writeFileSync(poolFile, JSON.stringify({
+    accounts: [{
+      id: 'acc_cool', dir: 'D:\\pool\\cool', enabled: true,
+      cooldowns: { google: { cooldownUntil: now + 30_000 } },
+      quotas: { google: { remainingFraction: 0.8, resetTime: new Date(now + 3600e3).toISOString() } },
+    }],
+  }));
+  let capInfo;
+  const argv = geminiArgv({}, {
+    lockTimeoutSeconds: 120,
+    maxGeminiRunningJobs: 6,
+    gemini: { ...gemini, accountPool: poolFile },
+  }, { onQuotaCap: (info) => { capInfo = info; } });
+  assert.ok(argv.includes('--agy-pool'), 'short cooldown should pass preflight and enqueue');
+  assert.equal(capInfo?.tier, 'cooling_down');
+  assert.ok(capInfo?.cap > 0, 'cooling-down queue cap must stay positive');
+
+  // 2. Cooldown longer than lockTimeoutSeconds (300s > 120s) -> still fails fast in preflight.
+  writeFileSync(poolFile, JSON.stringify({
+    accounts: [{
+      id: 'acc_cool', dir: 'D:\\pool\\cool', enabled: true,
+      cooldowns: { google: { cooldownUntil: now + 300_000 } },
+      quotas: { google: { remainingFraction: 0.8, resetTime: new Date(now + 3600e3).toISOString() } },
+    }],
+  }));
+  assert.throws(
+    () => geminiArgv({}, { lockTimeoutSeconds: 120, maxGeminiRunningJobs: 6, gemini: { ...gemini, accountPool: poolFile } }),
+    /没有可用账号/,
+  );
+});
+
 test('starting verification appends continue-dispatch hint only when no other execution job is running in this session', async () => {
   // 1. Direct codex_verify with no other running execution jobs -> hint present.
   const idle = harness({ running: true });

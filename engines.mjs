@@ -93,7 +93,14 @@ function poolEligibility(accounts, family, now) {
     const state = benchStates.get(a);
     return !state.benched5h && !state.benchedWeekly;
   });
-  return { candidates, benchStates, usable };
+  const coolingDown = accounts.filter((a) => {
+    if (a.enabled !== true || a.authRequired) return false;
+    const until = a.cooldowns?.[family]?.cooldownUntil;
+    if (!(until > now)) return false;
+    const state = accountBenchState(a, family, now);
+    return !state.benched5h && !state.benchedWeekly;
+  });
+  return { candidates, benchStates, usable, coolingDown };
 }
 
 function readModelCatalog(file) {
@@ -158,7 +165,7 @@ function accountDisplay(account) {
 // 额度组列了这个模型的账号优先；没列的仍可用作后备：主账号的额度列表里没有 Gemini 4，agy 实际却能用它跑 Neon。
 // 若 model-catalog.json 已记录该账号的可用模型目录且不包含请求模型，则在预检（入队前）直接拒绝并列出目录内模型。
 // 主账号用系统用户目录（systemHome，没有 dir），HOME 取本机用户目录；此前它被整个漏掉，池里只剩一个号。
-export function poolAccount(file, model, home, { modelCatalog } = {}) {
+export function poolAccount(file, model, home, { modelCatalog, maxWaitMs = 0 } = {}) {
   let pool;
   let accounts;
   try {
@@ -186,23 +193,31 @@ export function poolAccount(file, model, home, { modelCatalog } = {}) {
     const listed = a.quotas?.[family]?.models;
     return !Array.isArray(listed) || !listed.length || listed.some((m) => base(m?.modelId) === base(model));
   };
-  const { candidates, benchStates, usable } = poolEligibility(accounts, family, now);
+  const { candidates, benchStates, usable, coolingDown } = poolEligibility(accounts, family, now);
   const pick = (list) => [pool.activeAccountIds?.[family], pool.lastActiveAccountId].map((id) => list.find((a) => a.id === id)).find(Boolean) ?? list[0];
   let poolCandidates = usable;
-  if (model && catalog && usable.length) {
-    const compatible = usable.filter((a) => {
+  if (!usable.length && maxWaitMs > 0 && coolingDown.length) {
+    const recoverable = coolingDown.filter((a) => a.cooldowns[family].cooldownUntil - now <= maxWaitMs);
+    if (recoverable.length) {
+      poolCandidates = [...recoverable].sort((a, b) => a.cooldowns[family].cooldownUntil - b.cooldowns[family].cooldownUntil);
+    }
+  }
+  if (model && catalog && poolCandidates.length) {
+    const compatible = poolCandidates.filter((a) => {
       const entry = catalogForAccount(catalog, a, accounts.length);
       return !entry || modelInCatalog(model, entry);
     });
     if (!compatible.length) {
-      const selected = pick(usable.filter(supports)) ?? pick(usable);
+      const selected = pick(poolCandidates.filter(supports)) ?? pick(poolCandidates);
       const entry = catalogForAccount(catalog, selected, accounts.length);
-      const others = usable.length > 1 ? `（其余 ${usable.length - 1} 个可用账号目录同样不包含 ${model}）` : '';
+      const others = poolCandidates.length > 1 ? `（其余 ${poolCandidates.length - 1} 个可用账号目录同样不包含 ${model}）` : '';
       throw new Error(`账号目录不匹配：模型 ${model} 不在选中账号 ${accountDisplay(selected)} 的模型目录中（目录里有：${entry.labels.join('、')}）${others}；未入队。请换用目录里的模型，或切换支持 ${model} 的账号`);
     }
     poolCandidates = compatible;
   }
-  const account = pick(poolCandidates.filter(supports)) ?? pick(poolCandidates);
+  const account = !usable.length && poolCandidates.length
+    ? (poolCandidates.find(supports) ?? poolCandidates[0])
+    : (pick(poolCandidates.filter(supports)) ?? pick(poolCandidates));
   if (!account) {
     const only5hBenched = candidates.length > 0 && candidates.every((a) => {
       const state = benchStates.get(a);
@@ -228,7 +243,7 @@ export function poolAccount(file, model, home, { modelCatalog } = {}) {
 
 // 按 pool.json 中可用账号余量计算档位；quotaTierCap=false 时只报告档位，并发上限直接用配置值。
 // 读取 pool.json 失败时退回配置值并通过 warn 输出警告；绝不读取或输出 token / 凭据字段。
-export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.now(), quotaTierCap = true } = {}) {
+export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.now(), quotaTierCap = true, maxWaitMs = 0 } = {}) {
   const configured = configuredCap ?? null;
   if (!file) {
     return { tier: 'configured', label: '配置值', cap: configured, configured, tierCap: null, usableCount: null, quotaTierCap };
@@ -241,8 +256,13 @@ export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.no
     return { tier: 'fallback', label: '回退配置', cap: configured, configured, tierCap: null, usableCount: null, quotaTierCap };
   }
   const family = quotaFamily(model);
-  const { usable } = poolEligibility(accounts, family, now);
+  const { usable, coolingDown } = poolEligibility(accounts, family, now);
   if (!usable.length) {
+    if (maxWaitMs > 0 && coolingDown.some((a) => a.cooldowns[family].cooldownUntil - now <= maxWaitMs)) {
+      const tierCap = QUOTA_CAP_CRITICAL;
+      const cap = quotaTierCap === false ? configured : configured == null ? tierCap : Math.min(configured, tierCap);
+      return { tier: 'cooling_down', label: '冷却排队', cap, configured, tierCap, usableCount: 0, quotaTierCap };
+    }
     return { tier: 'exhausted', label: '无可用账号', cap: quotaTierCap === false ? configured : 0, configured, tierCap: 0, usableCount: 0, quotaTierCap };
   }
   const fiveHValues = [];
@@ -314,12 +334,13 @@ export function geminiArgv(args, cfg, { warn, onQuotaCap } = {}) {
   // --agy-primary-home 是主账号的 HOME：没有租约时只用主账号，也在这里运行。
   const pool = cfg.gemini.accountPool;
   const modelCatalog = cfg.gemini.modelCatalog;
+  const maxWaitMs = (cfg.lockTimeoutSeconds ?? 600) * 1000;
   let pinned = null;
   let capInfo = null;
   if (pool) {
-    const account = poolAccount(pool, model ?? configured, args.conversation_id ? args.agy_home || homedir() : undefined, { modelCatalog });
+    const account = poolAccount(pool, model ?? configured, args.conversation_id ? args.agy_home || homedir() : undefined, { modelCatalog, maxWaitMs });
     if (args.conversation_id) pinned = account.dir;
-    capInfo = geminiQuotaCap(pool, model ?? configured, cfg.maxGeminiRunningJobs, { warn, quotaTierCap: cfg.gemini.quotaTierCap });
+    capInfo = geminiQuotaCap(pool, model ?? configured, cfg.maxGeminiRunningJobs, { warn, quotaTierCap: cfg.gemini.quotaTierCap, maxWaitMs });
     onQuotaCap?.(capInfo);
   } else if (modelCatalog && (model ?? configured)) {
     const catalog = readModelCatalog(modelCatalog);

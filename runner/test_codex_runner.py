@@ -9423,6 +9423,77 @@ class ProviderRetryTests(unittest.TestCase):
         for key in ("lease_code", "lease_reason", "retry_after_ms", "recovery_at", "provider_not_started"):
             self.assertEqual(result[key], failure[key])
 
+    def test_no_account_queues_in_engine_wait_until_available_or_timeout(self):
+        import agy_runner
+        import codex_runner as runner
+
+        def run_with_replies(replies, *, lock_timeout=10, budget=60):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                cwd = root / "work"
+                cwd.mkdir()
+                pool = root / "pool.json"
+                pool.write_text(json.dumps({"accounts": [{"id": "acc1", "dir": str(root / "h1"), "enabled": True}]}), "utf-8")
+                parser = runner.Parser()
+                runner.add_task_arguments(parser)
+                args = parser.parse_args([
+                    "--cwd", str(cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                    "--agy-pool", str(pool), "--no-diff", "--retries", "0",
+                    "--timeout", str(budget), "--lock-timeout", str(lock_timeout),
+                ])
+                clock = [1000.0]
+                sleeps = []
+                reply_iter = iter(replies)
+
+                def fake_post(_self, route, body, timeout=5):
+                    if route == "release":
+                        return 200, {"ok": True}
+                    try:
+                        return next(reply_iter)
+                    except StopIteration:
+                        return replies[-1]
+
+                def fake_sleep(seconds):
+                    sleeps.append(seconds)
+                    clock[0] += seconds
+
+                done = {**runner.attempt_state(None), "engine": "gemini", "completed": True, "last_text": "ok"}
+                run_dir = root / "job"
+                with mock.patch.object(runner, "HOME", root / "home"), \
+                        mock.patch.object(agy_runner.AccountLease, "_post", fake_post), \
+                        mock.patch.object(runner, "run_process", return_value=done) as process, \
+                        mock.patch.object(runner, "model_ran_recently", return_value=False), \
+                        mock.patch.object(runner, "note_model_ran"), \
+                        mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
+                        mock.patch.object(runner.time, "sleep", side_effect=fake_sleep), \
+                        mock.patch.object(agy_runner.time, "monotonic", side_effect=lambda: clock[0]):
+                    result = runner.execute(args, "original task", run_dir)
+                events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text("utf-8").splitlines()]
+                return result, sleeps, events, process.call_count
+
+        # 1. Temporary no_account enters engine_wait and completes once an account becomes selectable.
+        no_acct = (503, {"ok": False, "code": "no_account", "error": "every account is cooling down", "retryAfterMs": 2000})
+        leased = (200, {"ok": True, "leaseId": "L1", "ttlMs": 60000, "account": {"id": "acc1", "home": "/h1"}})
+        ok_res, ok_sleeps, ok_events, ok_procs = run_with_replies([no_acct, no_acct, leased], lock_timeout=20)
+        self.assertEqual((ok_res["status"], ok_procs), ("completed", 1))
+        self.assertEqual(len(ok_sleeps), 2)
+        self.assertTrue(any(e.get("phase") == "engine_wait" and e.get("reason") == "no_account" for e in ok_events))
+
+        # 2. Persistent temporary no_account waits until lock_timeout, then fails with lock_timeout.
+        to_res, to_sleeps, to_events, to_procs = run_with_replies([no_acct], lock_timeout=5)
+        self.assertEqual((to_res["status"], to_res["error_kind"], to_procs), ("failed", "lock_timeout", 0))
+        self.assertEqual(to_res["lease_code"], "no_account")
+        self.assertTrue(to_res["retry_budget_exhausted"])
+        self.assertTrue(len(to_sleeps) >= 1)
+        self.assertTrue(any(e.get("phase") == "engine_wait" for e in to_events))
+
+        # 3. Terminal no_account (model_unsupported / auth_required) fails immediately without waiting.
+        term = (503, {"ok": False, "code": "no_account", "error": "model_unsupported", "reason": "model_unsupported"})
+        term_res, term_sleeps, term_events, term_procs = run_with_replies([term], lock_timeout=20)
+        self.assertEqual((term_res["status"], term_res["error_kind"], term_procs), ("failed", "provider_permanent", 0))
+        self.assertEqual(term_sleeps, [])
+        self.assertFalse(any(e.get("phase") == "engine_wait" for e in term_events))
+
 
 class ProviderReworkTests(unittest.TestCase):
     def execute_scenario(self, action, queue=None):

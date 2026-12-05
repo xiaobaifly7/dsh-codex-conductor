@@ -1186,7 +1186,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       '需要继续时先修复环境，外部条件改变后在下一单用 rerun_after_change 写明变化。';
   }
   if (value.status === 'running') {
-    if (value.phase === 'engine_wait') return `任务 ${value.job_id} 正在排队等 Gemini 名额（同时运行的 Gemini 任务已满），尚未启动。${waitForJob(value.job_id)}不要重复派活。`;
+    if (value.phase === 'engine_wait') return `任务 ${value.job_id} 正在排队等 Gemini ${value.last_error_kind === 'no_account' ? '可用账号（号池暂时无可选账号）' : '名额（同时运行的 Gemini 任务已满）'}，尚未启动。${waitForJob(value.job_id)}不要重复派活。`;
     if (value.phase === 'lock_wait') return `任务 ${value.job_id} 正在等待写锁（写入范围与在跑的写任务重叠），尚未启动 Codex。${waitForJob(value.job_id)}需要退出队列时用 codex_cancel，只取消本任务，不要重复派活。`;
     if (value.phase === 'codex_reconnecting') return `任务 ${value.job_id} 正在重连模型服务。${waitForJob(value.job_id)}不要重复派活。`;
     return `任务 ${value.job_id} 仍在执行。${waitForJob(value.job_id)}不要自己动手补做。`;
@@ -1250,6 +1250,10 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
         '先查明拒收原因并核对完成情况，确认有缺项再按原授权补做。不要用 resume 续这条线程或原样重派。';
     }
     if (value.error_kind === 'lock_timeout') {
+      if (value.lease_code === 'no_account') {
+        return productNotice + failureReceipt(value, '排队等待可用 Gemini 账号超时，尚未启动 Gemini') +
+          '请先推进其他获准工作，待账号冷却或额度恢复后再派单；不要立刻原样重派。';
+      }
       return productNotice + failureReceipt(value, '等待写锁超时，尚未启动 Codex') +
         '先用 codex_jobs 查询同目录正在运行的任务，再决定等待还是用 codex_cancel 取消持锁任务；不要直接重派。';
     }
