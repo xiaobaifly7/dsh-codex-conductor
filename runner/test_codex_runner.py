@@ -10523,6 +10523,12 @@ class MetricsLedgerTests(unittest.TestCase):
         self.assertEqual(len(rows), count)
         self.assertEqual({r["job_id"] for r in rows}, {jid for jid, _ in job_dirs})
 
+    def test_dispatch_stats_selftest_including_cross_day_active_hours(self):
+        tools_dir = RUNNER.parent.parent / "tools"
+        sys.path.insert(0, str(tools_dir))
+        import dispatch_stats
+        dispatch_stats.run_selftest()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

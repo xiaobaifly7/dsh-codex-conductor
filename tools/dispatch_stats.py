@@ -1199,15 +1199,45 @@ def compute_update_steps_section(win_jobs: list[dict]) -> dict:
     }
 
 
-def compute_active_hours(jobs: list[dict]) -> int:
+def compute_active_hours(
+    all_jobs: list[dict],
+    win_jobs: list[dict],
+    win_start: float | None = None,
+    win_end: float | None = None,
+) -> int:
+    """Count distinct local hour buckets within [win_start, win_end) that had a job running or finishing."""
     hours = set()
-    for j in jobs:
-        fin = j.get("finished_at")
+    bounded = win_start is not None and win_end is not None and win_end > win_start
+    source = all_jobs if bounded else win_jobs
+    for j in source:
         st = j.get("started_at")
-        if isinstance(fin, (int, float)):
-            hours.add(local_hour_key(fin))
-        if isinstance(st, (int, float)):
-            hours.add(local_hour_key(st))
+        fin = j.get("finished_at")
+        has_st = isinstance(st, (int, float)) and not isinstance(st, bool)
+        has_fin = isinstance(fin, (int, float)) and not isinstance(fin, bool)
+        if bounded:
+            if has_fin and win_start <= fin < win_end:
+                hours.add(local_hour_key(fin))
+            if has_st and has_fin and fin >= st:
+                cs = max(float(st), float(win_start))
+                ce = min(float(fin), float(win_end))
+                if ce > cs:
+                    cur = datetime.fromtimestamp(cs).replace(minute=0, second=0, microsecond=0)
+                    while cur.timestamp() < ce:
+                        hours.add(cur.strftime("%Y-%m-%d %H:00"))
+                        cur += timedelta(hours=1)
+        else:
+            if has_st and has_fin and fin >= st:
+                cur = datetime.fromtimestamp(float(st)).replace(minute=0, second=0, microsecond=0)
+                end_ts = float(fin)
+                hours.add(cur.strftime("%Y-%m-%d %H:00"))
+                cur += timedelta(hours=1)
+                while cur.timestamp() <= end_ts:
+                    hours.add(cur.strftime("%Y-%m-%d %H:00"))
+                    cur += timedelta(hours=1)
+            elif has_fin:
+                hours.add(local_hour_key(fin))
+            elif has_st:
+                hours.add(local_hour_key(st))
     return len(hours)
 
 
@@ -1231,7 +1261,7 @@ def compute_window_summary(
     ver_wall = [d for d in (job_wall_duration(j) for j in ver_comp) if d is not None]
     ver_pure = [d for d in (job_exec_duration(j) for j in ver_comp) if d is not None]
 
-    active_hours = compute_active_hours(win_jobs)
+    active_hours = compute_active_hours(all_jobs, win_jobs, win_start, win_end)
     span_hours = ((win_end - win_start) / 3600.0) if (win_start is not None and win_end is not None and win_end > win_start) else None
     queue = compute_queue_section(win_jobs)
     failures = compute_failures_section(win_jobs)
@@ -1871,6 +1901,23 @@ def run_selftest() -> None:
         assert abs(rep_b["concurrency"]["verify_overlap_rate"] - 1.0) < 1e-9
         assert rep_b["failures"]["failed_total"] == 1
         assert rep_b["failures"]["failed_infra"] == 1
+
+        # Verify cross-day job started on 12-04 23:50 and finished on 12-05 00:10 does NOT leak 12-04 23:00 into 12-05 active_hours
+        t_cross_start = parse_local_ts("2026-12-04T23:50:00")
+        t_cross_end = parse_local_ts("2026-12-05T00:10:00")
+        t_day_start = parse_local_ts("2026-12-05T00:00:00")
+        t_day_end = parse_local_ts("2026-12-06T00:00:00")
+        cross_job = {
+            "schema_v": 1, "job_id": "20261204-235000-000099", "source": "live",
+            "owner": "session-3", "job_kind": "exec", "write": True,
+            "engine": "gemini", "model": "gemini-4-neon-high", "agy_account": "acc_b",
+            "started_at": t_cross_start, "finished_at": t_cross_end,
+            "wall_duration_s": 1200.0, "status": "completed", "infra_failure": False,
+        }
+        rep_cross = build_report(
+            [cross_job], [], {}, now_ts=t_day_end, since_ts=t_day_start, until_ts=t_day_end, by="day",
+        )
+        assert rep_cross["daily"][0]["active_hours"] == 1, f"expected 1 active hour, got {rep_cross['daily'][0]['active_hours']}"
 
         # Verify --compare by version
         cmp_ver = compute_compare(jobs, reviews, ["version"])
