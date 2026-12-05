@@ -738,6 +738,13 @@ def logical_lock_path(path, context):
     return base_local if rel == Path(".") else os.path.join(base_local, *rel.parts)
 
 
+def _lexical_path(base, raw):
+    p = local_path(raw)
+    if not IS_WIN:
+        p = p.replace("\\", "/")
+    return normalized_path(os.path.normpath(os.path.join(local_path(base), p)))
+
+
 def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
     if not writer(sandbox, context):
         return {}
@@ -745,26 +752,50 @@ def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
     has_lock_base = isinstance(routing, dict) and bool(
         isinstance(routing.get("worktree_path"), str) and routing["worktree_path"].strip()
         and isinstance(routing.get("worktree_lock_base"), str) and routing["worktree_lock_base"].strip())
-    if has_lock_base and routing.get("worktree_lock_all") is True:
-        roots = [local_path(routing["worktree_lock_base"])]
-        for shared in routing.get("worktree_shared_ignored_roots") or []:
-            if isinstance(shared, str) and shared.strip():
-                roots.append(local_path(shared))
-        if sandbox == "workspace-write":
-            roots.extend(logical_lock_path(os.path.join(cwd, local_path(p)), context) for p in writable_roots or [])
-        return {write_lock_key(p): p for p in roots}
+    raw_writable = [p for p in (writable_roots or []) if isinstance(p, str) and p.strip()]
+    raw_scope = [p for p in (scope or []) if isinstance(p, str) and p.strip()]
+    extra_writable = [logical_lock_path(scope_path(cwd, p), context) for p in raw_writable]
+
+    if has_lock_base:
+        wt_path = routing["worktree_path"]
+        wt_lex = Path(normalized_path(os.path.normpath(local_path(wt_path))))
+        wt_real = Path(tree_key(wt_path))
+        junction_escapes = []
+        for p in (*raw_scope, *raw_writable):
+            lex_p = Path(_lexical_path(cwd, p))
+            real_p = scope_path(cwd, p)
+            if lex_p.is_relative_to(wt_lex) and not Path(tree_key(real_p)).is_relative_to(wt_real):
+                junction_escapes.append(real_p)
+        if routing.get("worktree_lock_all") is True or junction_escapes:
+            roots = [local_path(routing["worktree_lock_base"])]
+            for shared in routing.get("worktree_shared_ignored_roots") or []:
+                if isinstance(shared, str) and shared.strip():
+                    roots.append(local_path(shared))
+            roots.extend(junction_escapes)
+            for p in raw_scope:
+                resolved = scope_path(cwd, p)
+                if not Path(tree_key(resolved)).is_relative_to(wt_real):
+                    roots.append(resolved)
+            roots.extend(extra_writable)
+            return {write_lock_key(p): p for p in roots}
+
     # danger-full-access can't be OS-confined to cwd, so a declared scope is the job's stated write area
     # (writes outside it are already surfaced as out_of_scope). Locking those subtrees instead of the whole
     # cwd lets two full-access jobs that write disjoint scopes under a shared cwd run at the same time;
     # genuinely overlapping scopes still key to overlapping roots and serialize.
     # In per-job worktrees (worktree_lock_base set), workspace-write jobs with a declared scope also lock
     # logical scope paths under conv_wt so disjoint slots run in parallel while overlapping scopes serialize.
-    if scope and (sandbox == "danger-full-access" or (sandbox == "workspace-write" and has_lock_base)):
-        roots = [logical_lock_path(scope_path(cwd, p), context) for p in scope]
+    if raw_scope and (sandbox == "danger-full-access" or (sandbox == "workspace-write" and has_lock_base)):
+        roots = [logical_lock_path(scope_path(cwd, p), context) for p in raw_scope]
+        roots.extend(extra_writable)
     else:
         roots = [logical_lock_path(cwd, context)]
-        if sandbox == "workspace-write":
-            roots.extend(logical_lock_path(os.path.join(cwd, local_path(p)), context) for p in writable_roots or [])
+        roots.extend(extra_writable)
+        cwd_real = Path(tree_key(cwd))
+        for p in raw_scope:
+            resolved = scope_path(cwd, p)
+            if not Path(tree_key(resolved)).is_relative_to(cwd_real):
+                roots.append(logical_lock_path(resolved, context))
     return {write_lock_key(p): p for p in roots}
 
 
@@ -3191,8 +3222,9 @@ def verification_version(source):
     if any(not Path(tree_key(scope_path(cwd, file))).is_relative_to(root) for file in paths if isinstance(file, str) and file):
         return None
     commit = source.get("worktree_commit")
-    if isinstance(commit, str) and commit.strip():
-        routing = (source.get("context") or {}).get("routing") or {}
+    routing = (source.get("context") or {}).get("routing") or {}
+    is_per_job = isinstance(routing, dict) and isinstance(routing.get("worktree_job_id"), str) and bool(routing["worktree_job_id"].strip())
+    if is_per_job and isinstance(commit, str) and commit.strip():
         repo_dir = routing.get("worktree_repo") or routing.get("worktree_path") or cwd
         try:
             tree_sha = git_on_tree(
