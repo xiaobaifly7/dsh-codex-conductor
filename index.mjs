@@ -534,7 +534,7 @@ const BRIDGE_TIMEOUT_MS = 120_000;
 const HISTORY_PAGE = 5000;
 const BRIDGE_SLACK_MS = 60_000;
 const MAX_TASK_TIMEOUT_SECONDS = 3 * 60 * 60;
-const TASK_TIMEOUT_GUIDANCE = '任务书有明确长测或长任务预算时，传 timeout_seconds，按预算加准备和收尾余量；仅可调大，低于现有执行上限时仍按现有值，最多 10800 秒（3 小时），不传保持原行为。';
+const TASK_TIMEOUT_GUIDANCE = '预计超过 50 分钟的批量任务，或任务书有明确长测/长任务预算时，传 timeout_seconds（按预算加准备和收尾余量），或拆成多批/续接推进；仅可调大，低于现有执行上限时仍按现有值，最多 10800 秒（3 小时），不传保持原行为。';
 const TASK_TIMEOUT_PARAMETER = { type: 'integer', minimum: 1, maximum: MAX_TASK_TIMEOUT_SECONDS, description: TASK_TIMEOUT_GUIDANCE };
 
 const unknownState = (value) => ['bridge_error', 'unknown_job', 'invalid_record'].includes(value.error_kind) ||

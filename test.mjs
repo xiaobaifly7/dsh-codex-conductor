@@ -11326,6 +11326,8 @@ test('task timeout budget is declared and passed by codex_run and codex_continue
     const property = h.tools[tool].parameters.properties.timeout_seconds;
     assert.equal(property?.maximum, 10800);
     assert.match(property.description, /明确.*预算/);
+    assert.match(property.description, /50 分钟.*timeout_seconds.*拆成.*续接/);
+    assert.match(h.tools[tool].description, /50 分钟.*timeout_seconds.*拆成.*续接/);
     const args = tool === 'codex_run' ? RUN : { job_id: 'PARENT', resolution: '环境已经确认恢复' };
     await h.tools[tool].execute({ ...args, timeout_seconds: 7800 }, { agent: agentAt('/work/current') });
     const starts = h.calls.filter(([cmd]) => cmd === 'start');
