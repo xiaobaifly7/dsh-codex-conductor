@@ -230,3 +230,121 @@ test('Item 1: codex_run_batch dispatches overlapping write scopes normally and n
   assert.ok(!res.write_lock_queued.some(q => q.index === 2 && q.job_id === 'JOB-3'));
   assert.match(rendered, /JOB-2/);
 });
+
+// ============================================================================
+// Item 2: Idle Gemini slot hint at end of receipts
+// ============================================================================
+const geminiCfg = { command: 'C:\\tools\\agy.exe', model: 'gemini-4-neon-high', effort: 'high' };
+
+test('Item 2: codex_run, codex_run_batch, codex_status, and completion receipts append idle Gemini slot line when K > 0', async () => {
+  const h = makeHarness({
+    running: true,
+    config: { gemini: geminiCfg, defaultEngine: 'gemini', maxGeminiRunningJobs: 4, defaultHostAccess: true },
+  });
+
+  // 1. codex_run starts 1st Gemini job -> M=1, N=4, K=3
+  const r1 = await h.tools.codex_run.execute({
+    task: '执行第 1 个只读分析任务并核对数据',
+    acceptance,
+    write: false,
+    engine: 'gemini',
+  }, exec);
+  assert.match(
+    r1.next.trimEnd(),
+    /当前 Gemini 在跑 1 张，上限 4，空闲 3 个；有独立的就绪任务请用 codex_run_batch 一次派齐。$/,
+  );
+
+  // 2. codex_run_batch starts 2 more Gemini jobs -> M=3, N=4, K=1
+  const b1 = await h.tools.codex_run_batch.execute({
+    jobs: [
+      { task: '批量任务 A：只读分析模块 A 的依赖关系', acceptance, write: false, engine: 'gemini' },
+      { task: '批量任务 B：只读分析模块 B 的依赖关系', acceptance, write: false, engine: 'gemini' },
+    ],
+  }, exec);
+  assert.match(
+    b1.next.trimEnd(),
+    /当前 Gemini 在跑 3 张，上限 4，空闲 1 个；有独立的就绪任务请用 codex_run_batch 一次派齐。$/,
+  );
+
+  // 3. codex_status while running -> M=3, N=4, K=1
+  const s1 = await h.tools.codex_status.execute({ job_id: 'JOB-1' }, exec);
+  assert.match(
+    s1.next.trimEnd(),
+    /当前 Gemini 在跑 3 张，上限 4，空闲 1 个；有独立的就绪任务请用 codex_run_batch 一次派齐。$/,
+  );
+
+  // 4. Completion receipt (mark JOB-1 completed -> M=2, N=4, K=2)
+  const j1 = h.startedJobs.get('JOB-1');
+  h.startedJobs.set('JOB-1', { ...j1, status: 'completed', execution_status: 'completed', structured: report(acceptance) });
+  const c1 = await h.tools.codex_status.execute({ job_id: 'JOB-1' }, exec);
+  assert.match(
+    c1.next.trimEnd(),
+    /当前 Gemini 在跑 2 张，上限 4，空闲 2 个；有独立的就绪任务请用 codex_run_batch 一次派齐。$/,
+  );
+  // Ensure the hint is not duplicated.
+  assert.equal((c1.next.match(/当前 Gemini 在跑/g) ?? []).length, 1);
+});
+
+test('Item 2: idle Gemini slot line is omitted when K <= 0 or Gemini is not configured', async () => {
+  // Full capacity: M=2, N=2 -> K=0 -> no idle hint
+  const full = makeHarness({
+    running: true,
+    config: { gemini: geminiCfg, defaultEngine: 'gemini', maxGeminiRunningJobs: 2, defaultHostAccess: true },
+  });
+  await full.tools.codex_run.execute({ task: '占满槽位任务 1：只读检查仓库结构', acceptance, write: false, engine: 'gemini' }, exec);
+  const r2 = await full.tools.codex_run.execute({ task: '占满槽位任务 2：只读检查脚本配置', acceptance, write: false, engine: 'gemini' }, exec);
+  assert.doesNotMatch(r2.next ?? '', /当前 Gemini 在跑/);
+
+  const s2 = await full.tools.codex_status.execute({ job_id: 'JOB-1' }, exec);
+  assert.doesNotMatch(s2.next ?? '', /当前 Gemini 在跑/);
+
+  // Gemini not configured -> no idle hint
+  const codexOnly = makeHarness({ running: true });
+  const rc = await codexOnly.tools.codex_run.execute({ task: '纯 Codex 只读检查任务并核对清单', acceptance, write: false }, exec);
+  assert.doesNotMatch(rc.next ?? '', /当前 Gemini 在跑/);
+});
+
+test('Item 2: background watch completion receipt appends idle Gemini slot line when K > 0', async () => {
+  // Use the verify.test.mjs-style controlled jobs mock so watch() completes cleanly and immediately.
+  const startedBg = [];
+  let finishedResult;
+  const jobsService = {
+    start(spec) {
+      const id = `bg-${startedBg.length + 1}`;
+      const handle = { append() {}, updateProgress() {} };
+      const runner = spec.run(handle);
+      const entry = { id, owner: spec.owner, kind: spec.kind, label: spec.label, status: 'running', done: runner.done };
+      startedBg.push(entry);
+      runner.done.then(res => {
+        entry.status = res.status;
+        entry.result = res.result;
+        finishedResult = res.result;
+      });
+      return id;
+    },
+    list(owner) { return startedBg.filter(j => !owner || j.owner === owner); },
+    async wait(id) {
+      const entry = startedBg.find(j => j.id === id);
+      return { id, status: entry?.status ?? 'running' };
+    },
+    read(id) {
+      const entry = startedBg.find(j => j.id === id);
+      return { result: entry?.result };
+    },
+  };
+  const h = makeHarness({
+    running: true,
+    jobs: jobsService,
+    config: { gemini: geminiCfg, defaultEngine: 'gemini', maxGeminiRunningJobs: 3, defaultHostAccess: true },
+  });
+  await h.tools.codex_run.execute({ task: '后台等待测试任务：只读分析日志结构', acceptance, write: false, engine: 'gemini' }, exec);
+  // Settle JOB-1 in watch() loop immediately so no loop can ever hang.
+  await new Promise(resolve => setImmediate(resolve));
+  h.finishJob('JOB-1', { execution_status: 'completed' });
+  await startedBg[0].done;
+  assert.ok(finishedResult, 'watch completion must produce a result');
+  assert.match(
+    finishedResult,
+    /当前 Gemini 在跑 0 张，上限 3，空闲 3 个；有独立的就绪任务请用 codex_run_batch 一次派齐。/,
+  );
+});

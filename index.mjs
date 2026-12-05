@@ -3135,17 +3135,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 核验判了 not_met：列出建立在被核验任务之上的流水线下游。
     const notMet = terminal && cfg.closeoutGuard !== false && value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) &&
       (value.report ?? value.structured)?.criteria?.some(item => item?.status === 'not_met');
-    const [result, notices, parked, fallback, downstream] = await Promise.all([
+    const [result, notices, parked, fallback, downstream, idleLine] = await Promise.all([
       settled?.skipAutoVerify ? value : withAutoVerification(value, exec), laterRoundNotices(value, exec),
       value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) ? observeParkedReview(value).catch(parkedWarning) : undefined,
       allowFallback ? fallbackOnFailure(value, exec) : undefined,
-      notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '']);
+      notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '',
+      terminal ? geminiIdleSlotLine(exec?.signal) : '']);
     const next = parked && !['executor_lost', 'verification_tree_changed', 'provider_permanent'].includes(value.error_kind)
       ? [parked.line] : [result.next, settled?.line, parked?.line];
     const completed = settled?.line || notices.length || parked || blockLine || standingLine || fallback || downstream ? {
       ...result, ...(parked ? { parked_review: parked.parked_review } : {}), ...(fallback ? { fallback: fallback.receipt } : {}),
       next: [...next, blockLine, standingLine, ...notices, fallback?.line, downstream].filter(Boolean).join('\n') } : result;
-    return value.context?.verification_of ? withReviewSkeleton(completed, value, exec, reviewSource) : completed;
+    const finalized = value.context?.verification_of ? await withReviewSkeleton(completed, value, exec, reviewSource) : completed;
+    return withIdleSlotLine(finalized, idleLine);
   }
 
   // 建立在 id 之上的流水线下游（派出时 id 的核验还在跑），运行中的和已结束的都列；查不到时不提示。
@@ -4645,7 +4647,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const { line: _verifyLine, ...verifyResult } = verify ?? {};
       const shown = { ...value, ...(thread ? { continuation_thread: thread } : {}), ...(verify ? { verify_previous: verifyResult } : {}),
         ...(deferred ? { closeout_deferred: deferred } : {}) };
-      return hints ? { ...shown, next: shown.next ? `${shown.next}\n${hints}` : hints } : shown;
+      const out = hints ? { ...shown, next: shown.next ? `${shown.next}\n${hints}` : hints } : shown;
+      if (exec?.[batchDispatchSymbol]) return out;
+      const idleLine = await geminiIdleSlotLine(exec?.signal, shown.gemini_quota_cap);
+      return withIdleSlotLine(out, idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
     },
   };
   // 待交调研报告：会话派出调研采集单后置上，最终答复通过格式检查或用户叫停时清除；连同每回合的退回次数存进状态目录，
@@ -4782,6 +4787,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const dispatchedWriters = [];
       const queued = [];
       const runningIds = [];
+      const itemExec = exec ? { ...exec, [batchDispatchSymbol]: true } : { [batchDispatchSymbol]: true };
       for (let index = 0; index < args.jobs.length; index++) {
         exec?.signal?.throwIfAborted();
         const item = args.jobs[index];
@@ -4789,7 +4795,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           if (!item || typeof item !== 'object' || Array.isArray(item)) {
             throw new Error('codex_run: 每项任务必须是参数对象');
           }
-          const value = await runTool.execute(item, exec);
+          const value = await runTool.execute(item, itemExec);
           if (!value?.job_id) {
             results.push({ index, error: errorText(value?.error ?? value?.error_kind ?? value?.status ?? '未返回 job_id') });
             continue;
@@ -4846,6 +4852,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           : { job_id: runningIds[0], job_ids: runningIds.slice(1), wait_seconds: 3600 };
         nextLines.push(`等待本批运行中任务完成请调 codex_status(${JSON.stringify(waitArgs)})。`);
       }
+      const idleLine = await geminiIdleSlotLine(exec?.signal);
+      if (idleLine) nextLines.push(idleLine);
       return {
         status: succeeded > 0 ? 'dispatched' : 'failed',
         total: args.jobs.length,
@@ -5280,18 +5288,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (!first) throw new Error(`codex_status: ${errorLine}`);
       const shown = await showStatus(first, seconds, exec);
       if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
-      return [rest.length && `本批 ${rest.length} 单到点仍都在跑：${rest.join('、')}。用 ${again} 接着等。`, errorLine].filter(Boolean).reduce(appendLine, shown);
+      const out = [rest.length && `本批 ${rest.length} 单到点仍都在跑：${rest.join('、')}。用 ${again} 接着等。`, errorLine].filter(Boolean).reduce(appendLine, shown);
+      const idleLine = await geminiIdleSlotLine(exec?.signal);
+      return withIdleSlotLine(out, idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
     }
     const restLine = rest.length ? `其余仍在跑：${rest.join('、')}。验收后用 ${again} 接着等。` : '';
     const shown = [];
     for (const item of done) shown.push(await showStatus(item, seconds, exec));
     if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
     const notes = [restLine, errorLine].filter(Boolean);
-    if (shown.length === 1) return notes.reduce(appendLine, shown[0]);
+    if (shown.length === 1) {
+      const out = notes.reduce(appendLine, shown[0]);
+      const idleLine = await geminiIdleSlotLine(exec?.signal);
+      return withIdleSlotLine(out, idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
+    }
     const text = (s) => render(s).map((part) => part.text).join('\n');
-    return { job_id: shown[0].job_id, status: shown[0].status, finished: shown.map((s) => s.job_id),
+    const batchOut = { job_id: shown[0].job_id, status: shown[0].status, finished: shown.map((s) => s.job_id),
       rendered: [`本批有 ${shown.length} 单同时结束：${shown.map((s) => s.job_id).join('、')}，逐单列出。`,
         ...shown.map((s, i) => `=== ${i + 1}/${shown.length} · ${s.job_id} ===\n${text(s)}`), ...notes].join('\n\n') };
+    const idleLine = await geminiIdleSlotLine(exec?.signal);
+    return withIdleSlotLine(batchOut, idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
   }
 
   registerTool({
@@ -5342,8 +5358,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const result = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
       if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
       const shown = dampenStatus(result, exec, 'codex_status', seconds) ?? result;
-      return !threadNote ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${threadNote}\n${shown.rendered}` }
+      const out = !threadNote ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${threadNote}\n${shown.rendered}` }
         : { ...shown, next: shown.next ? `${threadNote}\n${shown.next}` : threadNote };
+      const idleLine = await geminiIdleSlotLine(exec?.signal);
+      return withIdleSlotLine(out, idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
     },
   });
 
@@ -6138,6 +6156,38 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   }
 
   // 分页拉全 runner 任务列表：只要有 next_offset 就持续翻页；出错、停滞或超出上限时返回 complete=false，由调用方按保守口径处理。
+  const GEMINI_IDLE_LINE_RE = /(?:^|\n)当前 Gemini 在跑 \d+ 张，上限 \d+，空闲 \d+ 个；有独立的就绪任务请用 codex_run_batch 一次派齐。/g;
+  const batchDispatchSymbol = Symbol('codex_run_batch_dispatch');
+
+  async function geminiIdleSlotLine(signal, quotaCapHint = null) {
+    if (!cfg.gemini?.command) return '';
+    const cap = quotaCapHint
+      ? quotaCapHint.cap
+      : cfg.gemini.accountPool
+        ? geminiQuotaCap(cfg.gemini.accountPool, cfg.gemini.executionModel ?? cfg.gemini.model, cfg.maxGeminiRunningJobs,
+            { warn: (msg) => ctx.logger?.warn?.(msg), quotaTierCap: cfg.gemini.quotaTierCap }).cap
+        : cfg.maxGeminiRunningJobs;
+    if (!Number.isInteger(cap) || cap <= 0) return '';
+    const running = await listAllRunnerJobs({ status: 'running' }, signal, { limit: 100 });
+    if (!running.ok) return '';
+    const active = running.jobs.filter(job => (job.execution_status ?? job.status) === 'running' && jobEngine(job) === 'gemini').length;
+    const idle = cap - active;
+    if (idle <= 0) return '';
+    return `当前 Gemini 在跑 ${active} 张，上限 ${cap}，空闲 ${idle} 个；有独立的就绪任务请用 codex_run_batch 一次派齐。`;
+  }
+
+  function withIdleSlotLine(receipt, line, { stripWhenEmpty = false } = {}) {
+    if (!receipt || typeof receipt !== 'object') return receipt;
+    if (!line && !stripWhenEmpty) return receipt;
+    const key = typeof receipt.rendered === 'string' ? 'rendered' : 'next';
+    const base = typeof receipt[key] === 'string'
+      ? receipt[key].replace(GEMINI_IDLE_LINE_RE, '').replace(/^\n+|\n+$/g, '')
+      : '';
+    if (!line) return base !== (receipt[key] ?? '') ? { ...receipt, [key]: base } : receipt;
+    const combined = base ? `${base}\n${line}` : line;
+    return { ...receipt, [key]: combined };
+  }
+
   async function listAllRunnerJobs(filter = {}, signal, { limit = 500, maxPages = 100 } = {}) {
     const jobs = [];
     let offset = 0;
