@@ -4,7 +4,7 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 [English](#english)
 
-候选版本为 `0.9.246`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
+候选版本为 `0.9.247`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 `0.9.239`：原会话恢复派活前，若整条后继链都在本宿主归档列表中，且已加载的后继没有运行中或未知状态，插件自动撤回原会话到直接后继的交接，恢复任务归属和通知路由，并在交接历史记录原因“后继已归档，前任恢复工作”。不加载冷会话，也不把 `session/not-found` 当作放行依据；条件不满足时保留交接，并提示到插件面板手动撤回。后继会话不因前任活动而被阻挡。
 
@@ -713,7 +713,7 @@ python3 runner/test_codex_runner.py
 
 Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the model comparison. Override the default `~/.local/state/codex-runner/jobs` with `--jobs-dir`. Only A/B-marked jobs count. Completion and review shares use job totals, self-reported shares use criterion totals, and final outcomes use threads and their continuation chains. Rework counts rounds after the first job in each group. Median duration uses recorded durations.
 
-The candidate version is `0.9.246`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
+The candidate version is `0.9.247`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
 
 `0.9.239`: Before restoring dispatch in a predecessor session, the plugin automatically reverts its direct hand-over only when every successor is archived in this host and no loaded successor is running or has an unknown status. This restores task ownership and notice routing and records the reason in hand-over history. It neither loads cold sessions nor treats `session/not-found` as permission to proceed. Otherwise, the link stays in place and the refusal points to manual reversion in the plugin panel. Successors are never blocked by predecessor activity.
 
