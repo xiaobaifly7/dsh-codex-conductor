@@ -13,6 +13,141 @@ const RECENT_ACTIVITY_MS = 600_000;
 const lastTurnEvent = (events) => events?.findLast(event => event.type === 'turn/start' || event.type === 'turn/end');
 const userStopped = (event) => event?.type === 'turn/end' && event.data?.reason?.kind === 'aborted' && event.data.reason.reason?.kind === 'user';
 const turnKey = (event) => `${event.data?.turn}:${event.time}`;
+// 与 index.mjs / handover.mjs 一致：排除本插件自身代发的消息，保留普通用户及手机网关/桥接消息。
+const isUserAuthoredMessage = (message) => Boolean(
+  message && message.source?.kind === 'user' && !message.source.via?.startsWith('codex-conductor'),
+);
+const isContinuationMessage = (message) => Boolean(message && (
+  message.source?.kind === 'plugin:dsh-client-auto-continue' ||
+  (message.source?.kind === 'user' && (
+    message.source.via === 'codex-conductor-auto-resume' ||
+    message.source.via === 'codex-conductor'
+  )) ||
+  message.source?.kind === 'goal'
+));
+const isRestartInterruptedReason = (reason) =>
+  reason?.kind === 'interrupted' || (reason?.kind === 'aborted' && ['disposed', 'parent'].includes(reason.reason?.kind));
+
+function interruptedTurnInfo(events, currentTurn) {
+  if (!Array.isArray(events) || !events.length) return { interrupted: false, endIdx: -1, turn: undefined, reason: undefined };
+  let beforeIdx = events.length;
+  if (typeof currentTurn === 'number') {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      if (events[i]?.type === 'turn/start' && events[i].data?.turn === currentTurn) {
+        beforeIdx = i;
+        break;
+      }
+    }
+  }
+  for (let i = beforeIdx - 1; i >= 0; i -= 1) {
+    const event = events[i];
+    if (event?.type !== 'turn/end') continue;
+    const reason = event.data?.reason;
+    if (reason?.kind === 'blocked') {
+      const blockedTurn = event.data?.turn;
+      let hadStep = false;
+      for (let j = i - 1; j >= 0; j -= 1) {
+        const prev = events[j];
+        if (prev?.type === 'step/start') { hadStep = true; break; }
+        if (prev?.type === 'turn/start' && (blockedTurn === undefined || prev.data?.turn === blockedTurn)) {
+          i = j;
+          break;
+        }
+        if (prev?.type === 'turn/end') break;
+      }
+      if (!hadStep) continue;
+    }
+    return {
+      interrupted: isRestartInterruptedReason(reason),
+      endIdx: i,
+      turn: event.data?.turn,
+      reason,
+    };
+  }
+  return { interrupted: false, endIdx: -1, turn: undefined, reason: undefined };
+}
+
+function isPreRestartQueuedUserMessage(events, message, endIdx) {
+  if (!isUserAuthoredMessage(message)) return false;
+  if (!Array.isArray(events) || endIdx <= 0) return false;
+  for (let i = 0; i < endIdx; i += 1) {
+    const event = events[i];
+    if (event?.type === 'agent/inbox/spliced' && event.data?.target === 'next-turn' &&
+        Array.isArray(event.data.inserted) && event.data.inserted.some(item => item?.id === message.id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 仅移动指定的非用户消息（本插件续接或 tool-jobs 通知），绝不删除/改写任何用户消息或 goal 回合消息。
+function moveMessageInNextTurn(agent, message, targetIndex = 0) {
+  const nextTurn = agent?.inbox?.nextTurn;
+  if (!Array.isArray(nextTurn) || typeof agent.inbox?.remove !== 'function' ||
+      (typeof agent.inbox?.prepend !== 'function' && typeof agent.inbox?.splice !== 'function')) {
+    return false;
+  }
+  const index = nextTurn.findIndex(pending => pending?.id === message.id);
+  const dest = Math.max(0, Math.min(targetIndex, nextTurn.length - 1));
+  if (index < 0 || index <= dest) return false;
+  let removed = false;
+  try {
+    removed = Boolean(agent.inbox.remove(message.id));
+    if (!removed) return false;
+    if (dest === 0 && typeof agent.inbox.prepend === 'function') agent.inbox.prepend('next-turn', message);
+    else if (typeof agent.inbox.splice === 'function') agent.inbox.splice('next-turn', dest, 0, [message]);
+    else agent.inbox.prepend('next-turn', message);
+    return true;
+  } catch (error) {
+    if (removed && typeof agent.inbox.append === 'function') {
+      try { agent.inbox.append('next-turn', message); } catch {}
+    }
+    throw error;
+  }
+}
+
+function unsubscribeListener(handle, event, handler) {
+  if (typeof handle === 'function') handle();
+  else if (typeof handle?.off === 'function') handle.off(event, handler);
+  else if (typeof handle?.removeListener === 'function') handle.removeListener(event, handler);
+}
+
+function submitAheadOfQueue(ctx, agent, message) {
+  const canReorder = Array.isArray(agent?.inbox?.nextTurn) && agent.inbox.nextTurn.length > 0 &&
+    typeof agent.inbox?.remove === 'function' &&
+    (typeof agent.inbox?.prepend === 'function' || typeof agent.inbox?.splice === 'function');
+  if (!canReorder) {
+    agent.followup(message);
+    return;
+  }
+  const moveAhead = () => {
+    const nextTurn = agent.inbox?.nextTurn;
+    if (!Array.isArray(nextTurn)) return;
+    // 排在首个非续接消息（用户排队消息等）之前，不越过已在队首的 goal / auto-continue 续接消息。
+    const dest = nextTurn.findIndex(item => item?.id !== message.id && !isContinuationMessage(item));
+    if (dest < 0) return;
+    moveMessageInNextTurn(agent, message, dest);
+  };
+  let moving = true;
+  const handler = (payload) => {
+    if (!moving || payload?.agent !== agent || payload?.message?.id !== message.id) return;
+    moving = false;
+    try { moveAhead(); }
+    catch (error) { ctx?.logger?.warn?.(`[codex-conductor] 调整续接消息顺序失败 ${agent.id}: ${error?.message ?? error}`); }
+  };
+  const sub = typeof ctx?.on === 'function' ? ctx.on('agent/inbox/inserted', handler) : undefined;
+  try {
+    agent.followup(message);
+  } finally {
+    const pendingMove = moving;
+    moving = false;
+    unsubscribeListener(sub, 'agent/inbox/inserted', handler);
+    if (pendingMove) {
+      try { moveAhead(); }
+      catch (error) { ctx?.logger?.warn?.(`[codex-conductor] 调整续接消息顺序失败 ${agent.id}: ${error?.message ?? error}`); }
+    }
+  }
+}
 function waitingForUserQuestion(events) {
   const settled = new Set();
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -197,7 +332,10 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
     const messageId = randomUUID();
     reload?.claim();
     // via 标出这是插件代发的消息（续接、send-request），不当作用户回复。
-    agent.followup({ id: messageId, role: 'user', content: [{ type: 'text', text: message }], source: { kind: 'user', via: automatic || reload ? 'codex-conductor-auto-resume' : 'codex-conductor' } });
+    const followupMessage = { id: messageId, role: 'user', content: [{ type: 'text', text: message }], source: { kind: 'user', via: automatic || reload ? 'codex-conductor-auto-resume' : 'codex-conductor' } };
+    // 只对本插件的重启/重载/手动续接插队，send-request 可带任意业务消息，维持原队尾顺序。
+    if (!send) submitAheadOfQueue(ctx, agent, followupMessage);
+    else agent.followup(followupMessage);
     return { ...result(send ? 'sent' : 'resumed', queued ? 'message_queued' : 'message_submitted', method),
       ...(send ? { message_id: messageId, delivery_state: queued ? 'queued' : 'submitted',
         ...(waiting ? { waiting: 'user_question' } : {}) } : {}) };
@@ -670,4 +808,79 @@ export function registerAutoWake({ ctx, enabled = true, retired = () => false, a
     stopped = true;
     for (const id of batches.keys()) forget(id);
   });
+}
+
+// 仅重排本插件关联的 tool-jobs 完成通知并在首回合仅含通知时前置续接说明；永不移除/改写任何用户消息或 goal 消息。
+export function createRestartQueueGuard({ continuationMessage, allowed = () => true, retired = () => false, logger }) {
+  const warn = (text) => logger?.warn?.(`[codex-conductor] ${text}`);
+  const reordering = new Set();
+
+  const makeContinuation = () => ({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: continuationMessage || 'Harness 已重启，接着上次中断的地方继续。' }],
+    source: { kind: 'user', via: 'codex-conductor-auto-resume' },
+  });
+
+  const onInboxInserted = ({ agent, message } = {}) => {
+    if (!agent?.id || !message?.id || reordering.has(message.id)) return;
+    if (message.source?.kind !== 'tool-jobs' || agent.status !== 'idle' || retired(agent.id) || !allowed(agent, message)) return;
+    const nextTurn = agent.inbox?.nextTurn;
+    if (!Array.isArray(nextTurn) || nextTurn.length < 2) return;
+    const msgIdx = nextTurn.findIndex(item => item?.id === message.id);
+    if (msgIdx <= 0) return;
+    const log = agent.session?.log;
+    const turnInfo = interruptedTurnInfo(log);
+    if (!turnInfo.interrupted) return;
+    const firstUserIdx = nextTurn.findIndex(item => isPreRestartQueuedUserMessage(log, item, turnInfo.endIdx));
+    if (firstUserIdx < 0 || msgIdx <= firstUserIdx) return;
+    reordering.add(message.id);
+    try {
+      moveMessageInNextTurn(agent, message, firstUserIdx);
+    } catch (error) {
+      warn(`调整重启后任务通知队列顺序失败 ${agent.id}: ${error?.message ?? error}`);
+    } finally {
+      reordering.delete(message.id);
+    }
+  };
+
+  const onPreStep = async (step, next) => {
+    const agent = step?.agent;
+    const id = agent?.id;
+    if (!id || retired(id) || (step.step !== undefined && step.step !== 1)) return next();
+    const log = agent.session?.log;
+    const turnInfo = interruptedTurnInfo(log, step.turn);
+    if (!turnInfo.interrupted) return next();
+    const messages = step.messages ?? [];
+    const hasToolNotice = messages.some(message => message?.source?.kind === 'tool-jobs');
+    const hasQueuedUser = Array.isArray(agent.inbox?.nextTurn) &&
+      agent.inbox.nextTurn.some(message => isPreRestartQueuedUserMessage(log, message, turnInfo.endIdx));
+    if (!hasToolNotice || !hasQueuedUser || messages.some(isContinuationMessage) || messages.some(isUserAuthoredMessage)) {
+      return next();
+    }
+    const decision = await next();
+    if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision;
+    if (decision.messages.some(isContinuationMessage) || decision.messages.some(isUserAuthoredMessage)) return decision;
+    return { ...decision, messages: [makeContinuation(), ...decision.messages] };
+  };
+
+  const attachLive = (liveCtx) => {
+    if (!liveCtx?.on) return () => {};
+    // 每次挂载独立持有 active 状态，依赖服务重载 dispose 后再次 attach 不会永久失效。
+    let active = true;
+    const handler = (payload) => {
+      if (!active) return;
+      onInboxInserted(payload);
+    };
+    const sub = liveCtx.on('agent/inbox/inserted', handler);
+    const dispose = () => {
+      if (!active) return;
+      active = false;
+      unsubscribeListener(sub, 'agent/inbox/inserted', handler);
+    };
+    liveCtx.effect?.(() => dispose);
+    return dispose;
+  };
+
+  return { onPreStep, onInboxInserted, attachLive };
 }

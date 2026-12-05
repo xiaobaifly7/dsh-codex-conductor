@@ -72,11 +72,14 @@ test('entry reload queries re-evaluate helper modules', async () => {
       writeFileSync(path.join(dir, 'offset-calc.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('offset-calc-${version}');\n` +
         'export const parseSectionHeaders = () => [], verifyOffsets = () => ({ valid: true, failedChecks: [] });\n');
+      writeFileSync(path.join(dir, 'purpose.mjs'),
+        `globalThis[${JSON.stringify(traceKey)}].push('purpose-${version}');\n` +
+        'export const createPurposeStore = () => ({}), createMergeHealthStore = () => ({}), buildWorkspaceOverview = async () => ({}), findGitRoot = () => ({ project: "", isGit: false }), normalizePurpose = (s) => s;\n');
       const entry = pathToFileURL(path.join(dir, 'index.mjs'));
       entry.search = `?reload=${version}`;
       await import(entry.href);
     }
-    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'research-new', 'research-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
+    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'purpose-new', 'purpose-old', 'research-new', 'research-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
   } finally {
     delete globalThis[traceKey];
     rmSync(dir, { recursive: true, force: true });
@@ -1205,7 +1208,7 @@ test('apply registers default tools in order, a guard and the false-dispatch che
   apply({ tools: { register: (t) => tools.push(t), guard: (g) => guards.push(g) }, on: (ev, fn) => { handlers[ev] = fn; } },
     { workspaces: ['F:\\work\\项目'] });
   assert.deepEqual(tools.map((t) => t.name), ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output',
-    'codex_continue', 'codex_review', 'codex_summary', 'codex_offset_check', 'codex_watch', 'codex_runtime']);
+    'codex_continue', 'codex_review', 'codex_summary', 'codex_offset_check', 'codex_purpose', 'codex_watch', 'codex_runtime']);
   assert.deepEqual(tools[0].parameters.required, ['task', 'acceptance', 'write']);
   assert.match(tools[0].description, /固定为 JSON[\s\S]*启动不了 Windows 程序/);
   assert.equal(guards.length, 1);
@@ -11550,4 +11553,40 @@ test('structured status and output errors keep their original objects', async ()
   assert.deepEqual(result.error, error);
   const output = await h.tools.codex_output.execute({ job_id: 'RAW-DETAIL' }, {});
   assert.deepEqual(output.error, error);
+});
+
+test('restart-queue integration: index.mjs pre-step prepends continuation for tool-jobs wake while leaving user messages untouched', async () => {
+  const uBridge = { id: 'rq-int-u1', role: 'user', content: [{ type: 'text', text: 'queued from bridge' }], source: { kind: 'user', via: 'mobile-gateway' } };
+  const notice = { id: 'rq-int-n1', role: 'user', content: [{ type: 'text', text: 'background job codex-1 finished' }], source: { kind: 'tool-jobs', form: 'notice' } };
+  const log = [
+    { type: 'turn/start', time: 1000, data: { turn: 20 } },
+    { type: 'agent/inbox/spliced', time: 1100, data: { target: 'next-turn', start: 0, inserted: [uBridge] } },
+    { type: 'turn/end', time: 1500, data: { turn: 20, reason: { kind: 'interrupted' } } },
+    { type: 'turn/start', time: 2000, data: { turn: 21 } },
+  ];
+  const agent = {
+    id: 'session-rq-int',
+    status: 'running',
+    session: { id: 'session-rq-int', header: { cwd: 'F:\\work\\项目' }, log },
+    inbox: { nextTurn: [uBridge], nextStep: [] },
+  };
+  const h = harness();
+
+  // 1. Step 1 woken by tool-jobs notice while pre-restart queued user message waits in nextTurn -> prepends continuation
+  const decNotice = await h.handlers['agent/pre-step'](
+    { agent, turn: 21, step: 1, messages: [notice] },
+    async () => ({ kind: 'enter', messages: [notice] }),
+  );
+  assert.equal(decNotice.kind, 'enter');
+  assert.equal(decNotice.messages.length, 2, 'must prepend restart continuation ahead of tool-jobs notice');
+  assert.equal(decNotice.messages[0].source?.via, 'codex-conductor-auto-resume');
+  assert.equal(decNotice.messages[1].id, 'rq-int-n1');
+
+  // 2. Invariant: if a user message enters step.messages, index.mjs never strips it and never writes deferred-queued-messages.json
+  const decUser = await h.handlers['agent/pre-step'](
+    { agent, turn: 21, step: 1, messages: [uBridge] },
+    async () => ({ kind: 'enter', messages: [uBridge] }),
+  );
+  assert.deepEqual(decUser.messages.map(m => m.id), ['rq-int-u1']);
+  assert.equal(fs.existsSync(path.join(localAppData, 'dsh-codex-conductor', 'deferred-queued-messages.json')), false);
 });
