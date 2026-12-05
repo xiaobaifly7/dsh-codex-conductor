@@ -2877,6 +2877,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const verification = source.context?.verification_of ? source : undefined;
     let availability = '';
     let sample;
+    let canAcceptDeviations = true;
     if (verification) {
       const owner = exec?.agent?.id;
       // 挂起复核的回执已附按最新依据评估的原单模板，保留它的单行可提交格式。
@@ -2910,13 +2911,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         ...(sample ? [`核验 ${sample.job_id} 的抽查结论一行（第 ${sample.row} 条）判 not_met，须处理 sample:${sample.job_id}`] : []),
       ];
       const { deviations } = reviewTargets({ ...source, structured: source.report ?? source.structured });
-      const needsConfirmation = deviations.length > 0 && !canAnswer(log, source, owner);
+      const confirmed = canAnswer(log, source, owner);
+      const needsConfirmation = deviations.length > 0 && !confirmed;
+      canAcceptDeviations = !needsConfirmation && (confirmed || cfg.ownerDecisions !== 'owner');
       const statuses = [!reasons.length && !needsConfirmation && 'verified', 'needs_changes',
-        !needsConfirmation && 'accepted_deviations'].filter(Boolean).join('、');
+        canAcceptDeviations && 'accepted_deviations'].filter(Boolean).join('、');
       const measured = required.filter(item => !missing.includes(item));
       availability = `原任务 ${source.job_id} · 核验 ${verification.job_id} · 当前可用 status：${statuses}。` +
         (reasons.length ? `\n不能记 verified：${reasons.join('；')}。` : '') +
         (needsConfirmation ? `\n偏差 ${deviations.map(d => `${d.kind}#${d.index}`).join('、')} 待原会话用户确认后才能结案。` : '') +
+        (!needsConfirmation && !canAcceptDeviations ? '\n未满足项需原会话用户在作业结束后确认后才能记 accepted_deviations。' : '') +
         (measured.length ? `\n已匹配独立实测依据：原验收第 ${measured.map(({ index }) => index).join('、')} 条。` : '') +
         (undecided.length ? `\n待决定的阻塞：${undecided.join('、')}。如需接受未满足项，先按常设授权对原单用 codex_continue 提交 answers 或 resolution；` +
           '不可逆数据变更、对外动作、花钱、账号凭据及扩大安全边界留给所有者。' : '');
@@ -2936,7 +2940,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         (withoutProduct ? `${NO_PRODUCT_CLOSEOUT}\n` :
           (verification ? '按核验依据填写下方 codex_review，替换占位。' :
             '核验后填写 reviewSkeleton：status 选 verified、needs_changes 或 accepted_deviations；逐条填写结论和 evidence，替换所有 <待填>。') +
-          '保留 not_met/blocked 且接受未满足时，在该条加 accepted 原因；记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。' +
+          (!verification || canAcceptDeviations ? '保留 not_met/blocked 且接受未满足时，在该条加 accepted 原因；' : '') +
+          '记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。' +
           (sample ? `若确认抽查误判且要记 verified，在 notes 补「sample:${sample.job_id}: <待填误判依据>」；否则按实际差距记录。` : '') +
           '插件不代填结论或证据。\n') +
         `codex_review ${skeleton}`;

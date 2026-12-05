@@ -723,6 +723,29 @@ test('verification completion identifies deviation confirmation before offering 
   assert.ok(!h.calls.some(call => call.argv[0] === 'review'));
 });
 
+test('verification receipt hides accepted_deviations under ownerDecisions=owner without user confirmation even with no deviations', async () => {
+  const source = { ...sourceJob(), started_at: 10, finished_at: 20, verification_status: 'unreviewed' };
+  source.context.must_verify = [1];
+  let h;
+  h = harness({ source, config: { plannerAnswers: false, ownerDecisions: 'owner' }, verificationResult: {
+    execution_status: 'completed', started_at: 21, finished_at: 23,
+    get structured() {
+      const value = report(h.payload().context.acceptance);
+      value.criteria[0].status = 'blocked';
+      return value;
+    },
+  } });
+  const unconfirmed = await h.verify();
+  assert.equal(unconfirmed.next.split('\n')[0], '原任务 SOURCE-1 · 核验 VERIFY-1 · 当前可用 status：needs_changes。');
+  assert.doesNotMatch(unconfirmed.next.split('\n')[0], /accepted_deviations/);
+
+  const repliedExec = { agent: { id: exec.agent.id, session: { header: { cwd: '/work/planner' }, log: [
+    { type: 'user/message', at: 25_000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '可以接受第一条暂不满足' }] } },
+  ] } } };
+  const confirmed = await h.tools.codex_status.execute({ job_id: 'VERIFY-1' }, repliedExec);
+  assert.equal(confirmed.next.split('\n')[0], '原任务 SOURCE-1 · 核验 VERIFY-1 · 当前可用 status：needs_changes、accepted_deviations。');
+});
+
 test('invalid or failed verification keeps diagnostic guidance without offering a review template', async () => {
   for (const verificationResult of [
     { status: 'completed', report_status: 'invalid', structured: undefined },
