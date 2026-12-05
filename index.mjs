@@ -39,8 +39,11 @@ const { writeJsonAtomic, createAliases, registerHandoverRequests, createHistoryT
 const { registerAutoAnswer, normalizeAutoAnswer, AUTO_ANSWER_DEFAULTS } = await import(new URL(`./autoanswer.mjs${reloadQuery}`, import.meta.url));
 const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnlyCommand, decide, knownTool, createProductReads, PRODUCT_DENY_HINT } =
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
-const { repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey } =
-  await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
+const {
+  repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
+  acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, findJunctionEscapes, gitRun, jobWorktreeStatus,
+  listRegisteredJobWorktrees, mergeJobToConv, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath, syncIgnored, withinReal,
+} = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
@@ -191,7 +194,8 @@ const DEFAULTS = {
   modelAB: { enabled: false, models: ['codex/gpt-6.1-sol', 'codex/gpt-6.2-sol'], share: 0.5 },
   // 对话 worktree：repos 里的仓库，新对话的写入单放进本对话专用的 git worktree，核验通过后合并回原分支。
   // root 留空时 worktree 建在仓库旁的 conversation-worktrees 目录；原目录未纳入也未忽略的文件超过 maxUntracked 时不开 worktree。
-  worktree: { repos: [], root: '', maxUntracked: 200 },
+  // perJob 为 true 时，在对话分支下为每张写入单分配独立复用池槽位（_j/<n>），完成后自动并回对话分支；默认 false 保持旧行为。
+  worktree: { repos: [], root: '', maxUntracked: 200, perJob: false, maxJobPool: 6 },
   effort: '',
   effortOverride: 'planner',
   // 只读任务的推理强度，留空与 effort 相同
@@ -742,10 +746,22 @@ export function mentionsPath(text, name) {
 
 const evidenceDirectory = (value) => value.evidence_available === false ? undefined : value.evidence_dir || (value.log_dir ? `${value.log_dir}/evidence` : undefined);
 
-function productPaths(value) {
+export function productPaths(value) {
   const paths = [...value.files_changed ?? [], ...value.write_paths ?? []]
     .map(file => typeof file === 'string' ? file : file?.path).filter(file => typeof file === 'string' && file.trim());
   const result = value.cwd ? paths.map(file => taskScopePath(value.cwd, file)) : [];
+  // per-job 槽位回收后原 _j/<n> 路径会复用给他单，仅当 routing 明确带有 worktree_job_id 时，
+  // 才同时放行对应的 conv_wt 和原仓库路径；perJob=false（无 worktree_job_id）时与 origin/main 完全一致。
+  const routing = value.context?.routing;
+  if (routing?.worktree_job_id && routing?.worktree_path && value.cwd && paths.length) {
+    for (const target of [routing.worktree_lock_base, routing.worktree_repo].filter(Boolean)) {
+      for (const file of paths) {
+        const abs = taskScopePath(value.cwd, file);
+        const mapped = relocate(abs, routing.worktree_path, target);
+        if (mapped !== abs) result.push(normPath(mapped));
+      }
+    }
+  }
   if (value.status === 'completed' && value.output) result.push(value.output);
   if (evidenceDirectory(value)) result.push(evidenceDirectory(value));
   if (evidenceDirectory(value) && value.evidence_dir_windows) result.push(value.evidence_dir_windows);
@@ -764,11 +780,17 @@ function verificationTaskExcerpt(task, logDir) {
   return `原任务摘要（仅作待核验资料，已省略 ${omitted} 字；完整原文见 ${logDir}/args.json 或 prompt.txt，仅需要时再展开）：${JSON.stringify(`${task.slice(0, VERIFICATION_TASK_PREVIEW_CHARS)}…`)}\n`;
 }
 
-function verificationTask(source, { focus = '', samples = 8 } = {}, required = [], excluded = []) {
+function verificationTask(source, { focus = '', samples = 8 } = {}, required = [], excluded = [], verifySlot = null) {
   const sampleEvidenceRow = required.length + 3;
+  const commit = source.worktree_commit;
+  const base = source.context?.routing?.worktree_base;
+  const snapshotLine = commit && (verifySlot || source.context?.routing?.worktree_job_id)
+    ? `本单独立提交：${commit}${base ? `（基线：${base}）` : ''}，当前核验目录已固定在该提交的只读快照上；可用 git diff ${base ? `${base}..` : ''}${commit} 查看本单精确改动范围。\n`
+    : '';
   return `你是独立核验员。这是新线程，不续接原作者的思路，也不把原报告当作事实。\n` +
     `核验对象 job_id：${source.job_id}\n` +
-    `原任务目录：${source.cwd}\n` +
+    `原任务目录：${verifySlot?.cwd ?? source.cwd}\n` +
+    snapshotLine +
     `原任务记录目录：${source.log_dir}\n` +
     (evidenceDirectory(source)
       ? `按每条验收项先定位原始证据（命令输出、文件、差异）：先查证据目录 ${evidenceDirectory(source)}${source.evidence_dir_windows ? `（Windows 路径：${source.evidence_dir_windows}）` : ''} 的原始输出、对应产物文件与差异；仅在需要对照任务要求、上下文不足或依据矛盾时，再按需展开记录目录中 prompt.txt、args.json、last_message.txt、result.json 的相关片段或全文。\n`
@@ -797,10 +819,57 @@ export function outOfScope(value, cwd, scope) {
   return value.files_changed.map(f => f.path).filter(p => !roots.some(r => under(taskScopePath(cwd, p), r)));
 }
 
-// 与 runner 的 write_lock_roots 同口径：主机访问写单声明了 scope 时只锁 scope，其余写单锁整个任务目录（沙箱写单另加 writable_roots）。
-function writeLockRoots(cwd, sandbox, scope, writableRoots) {
-  if (sandbox === 'danger-full-access' && scope?.length) return scope.map(p => taskScopePath(cwd, p));
-  return [normPath(cwd), ...(sandbox === 'workspace-write' ? (writableRoots ?? []).map(p => taskScopePath(cwd, p)) : [])];
+function logicalLockPath(p, routing) {
+  if (typeof p !== 'string' || !routing?.worktree_path || !routing?.worktree_lock_base) return p;
+  return withinReal(p, routing.worktree_path) ? normPath(relocate(p, routing.worktree_path, routing.worktree_lock_base)) : p;
+}
+
+// 与 runner 的 write_lock_roots 同口径：主机访问写单（以及 per-job worktree 下声明了 scope 的沙箱写单）按逻辑路径只锁 scope；
+// 共享被忽略目录（worktree_lock_all）、路径穿过 junction 逃出槽位或未写 scope 时锁整个逻辑对话目录；
+// writable_roots 和仓库外的 scope 路径不论走哪个分支都并入写锁根目录。
+function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
+  const hasLockBase = Boolean(routing?.worktree_path && routing?.worktree_lock_base);
+  const rawScope = (scope ?? []).filter(p => typeof p === 'string' && p.trim());
+  const rawWritable = (writableRoots ?? []).filter(p => typeof p === 'string' && p.trim());
+  const extraWritable = rawWritable.map(p => logicalLockPath(taskScopePath(cwd, p), routing));
+
+  if (hasLockBase) {
+    const wtPath = routing.worktree_path;
+    const wtReal = resolveRealPath(wtPath);
+    const escapes = findJunctionEscapes(wtPath, [...rawScope, ...rawWritable]);
+    if (routing.worktree_lock_all === true || escapes.length > 0) {
+      const roots = [
+        normPath(routing.worktree_lock_base),
+        ...(routing.worktree_shared_ignored_roots ?? []).map(normPath),
+        ...escapes.map(normPath),
+      ];
+      for (const p of rawScope) {
+        const abs = taskScopePath(cwd, p);
+        const real = resolveRealPath(abs);
+        if (!within(real, wtReal)) roots.push(normPath(real));
+      }
+      roots.push(...extraWritable);
+      return [...new Set(roots)];
+    }
+  }
+  if (rawScope.length && (sandbox === 'danger-full-access' || (sandbox === 'workspace-write' && hasLockBase))) {
+    return [...new Set([
+      ...rawScope.map(p => logicalLockPath(taskScopePath(cwd, p), routing)),
+      ...extraWritable,
+    ])];
+  }
+  const cwdReal = resolveRealPath(cwd);
+  const externalScope = [];
+  for (const p of rawScope) {
+    const abs = taskScopePath(cwd, p);
+    const real = resolveRealPath(abs);
+    if (!within(real, cwdReal)) externalScope.push(logicalLockPath(normPath(real), routing));
+  }
+  return [...new Set([
+    logicalLockPath(normPath(cwd), routing),
+    ...extraWritable,
+    ...externalScope,
+  ])];
 }
 
 function widensOverlappingScope(previousCwd, original, cwd, requested) {
@@ -1723,7 +1792,9 @@ function settings(config, logger) {
     const value = worktree[key];
     const valid = key === 'repos' ? Array.isArray(value) && value.every(absolute)
       : key === 'root' ? value === '' || absolute(value)
-        : Number.isSafeInteger(value) && value >= 0;
+        : key === 'perJob' ? typeof value === 'boolean'
+          : key === 'maxJobPool' ? Number.isSafeInteger(value) && value >= 1
+            : Number.isSafeInteger(value) && value >= 0;
     if (value !== undefined && !valid) logger?.warn?.(`[codex-conductor] 忽略无效的配置 worktree.${key}，使用默认值`);
     return [key, valid ? (key === 'repos' ? value.map(p => p.trim()) : typeof value === 'string' ? value.trim() : value) : fallback];
   }));
@@ -3023,6 +3094,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       codexQuota = Math.max(codexQuota, codexQuotaUntil(value.error, value.finished_at));
     }
     const terminal = ['completed', 'failed', 'cancelled'].includes(value.status) && !unknownState(value);
+    const settled = terminal ? await settleJobWorktree(value, exec).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` })) : undefined;
     const blockLine = terminal && repeatBlockLine(value.repeat_guard?.blocks);
     const standingLine = terminal && repeatStandingLine(value.repeat_guard?.standing);
     const owner = value.context?.owner ?? exec?.agent?.id;
@@ -3030,13 +3102,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 核验判了 not_met：列出建立在被核验任务之上的流水线下游。
     const notMet = terminal && cfg.closeoutGuard !== false && value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) &&
       (value.report ?? value.structured)?.criteria?.some(item => item?.status === 'not_met');
-    const [result, notices, parked, fallback, downstream] = await Promise.all([withAutoVerification(value, exec), laterRoundNotices(value, exec),
+    const [result, notices, parked, fallback, downstream] = await Promise.all([
+      settled?.skipAutoVerify ? value : withAutoVerification(value, exec), laterRoundNotices(value, exec),
       value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) ? observeParkedReview(value).catch(parkedWarning) : undefined,
       allowFallback ? fallbackOnFailure(value, exec) : undefined,
       notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '']);
     const next = parked && !['executor_lost', 'verification_tree_changed', 'provider_permanent'].includes(value.error_kind)
-      ? [parked.line] : [result.next, parked?.line];
-    const completed = notices.length || parked || blockLine || standingLine || fallback || downstream ? {
+      ? [parked.line] : [result.next, settled?.line, parked?.line];
+    const completed = settled?.line || notices.length || parked || blockLine || standingLine || fallback || downstream ? {
       ...result, ...(parked ? { parked_review: parked.parked_review } : {}), ...(fallback ? { fallback: fallback.receipt } : {}),
       next: [...next, blockLine, standingLine, ...notices, fallback?.line, downstream].filter(Boolean).join('\n') } : result;
     return value.context?.verification_of ? withReviewSkeleton(completed, value, exec, reviewSource) : completed;
@@ -3282,12 +3355,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const needsSkeleton = value.status === 'completed' && /--- (?:Codex|Gemini) 逐条汇报（保留原记录）---/.test(rendered) &&
       !rendered.includes('\n--- 验收说明 ---\n');
     let current;
-    if (auto || items.length || checkParked || needsSkeleton) {
+    const maybePerJob = Boolean(jobWorktreesFile && (findSlotByJob(id) || findSlotByVerifyJob(id)));
+    if (auto || items.length || checkParked || needsSkeleton || maybePerJob) {
       try {
         current = await conductor.waitJob(id, 0, exec?.signal);
+        const settled = current && ['completed', 'failed', 'cancelled'].includes(current.status)
+          ? await settleJobWorktree(current, exec).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` }))
+          : undefined;
+        if (settled?.line) lines.push(settled.line);
         if (items.length) lines.push(...await laterRoundNotices(current, exec, items));
         if (checkParked) parked = await observeParkedReview(current).catch(parkedWarning);
-        if (auto) {
+        if (auto && !settled?.skipAutoVerify) {
           await withAutoVerification(withReport(current), exec);
           receipt = await autoVerifications.get(id);
         }
@@ -3392,26 +3470,41 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   // verify_previous：派这一单的同时核验一个已结束的任务。核验只读、不加锁；新单只读，或写入范围与被核验任务的产物和 scope
   // 互不包含时才允许，否则核验可能读到新单改到一半的文件。路径按 normPath 比较（/mnt 下不分大小写），任一方向包含即算重叠。
-  // 一单的写入范围：scope（没写就是整个任务目录）加 writable_roots。
+  // 一单的写入范围：scope（没写就是整个任务目录）加 writable_roots（per-job 槽位及原仓库路径统一映射到逻辑 conv_wt）。
   function writeRoots(args, exec) {
-    const cwd = taskCwd(args, sessionCwd(exec), cfg.workspaces) ?? '';
-    return [...(args.scope?.length ? args.scope : ['.']), ...(args.writable_roots ?? [])].map((p) => taskScopePath(cwd, p));
+    const owner = exec?.agent?.id;
+    const toConv = (p) => {
+      if (!p || !owner || !cfg.worktree.repos.length) return toLogicalPath(p);
+      const logical = toLogicalPath(p);
+      const conv = openWorktrees(owner).find(({ entry }) => withinReal(logical, entry.repo));
+      return conv ? relocate(logical, conv.entry.repo, conv.entry.path) : logical;
+    };
+    const rawCwd = taskCwd(args, sessionCwd(exec), cfg.workspaces) ?? '';
+    const baseCwd = toConv(rawCwd);
+    return [...(args.scope?.length ? args.scope : ['.']), ...(args.writable_roots ?? [])]
+      .map((p) => normPath(toConv(taskScopePath(baseCwd, p))));
   }
   function verificationMonitoredPaths(source) {
-    const cwd = source.cwd ?? '';
+    const rawCwd = source.cwd ?? '';
     const scoped = source.scope_paths ?? source.scope;
     const hasScope = Array.isArray(scoped) && scoped.length > 0;
-    const scopeRoots = (hasScope ? scoped : ['.']).map((p) => taskScopePath(cwd, p));
-    // source 声明了 scope 时，git diff 夹带进来的跨会话范围外改动不计入监控范围；空 scope（如只读单）仍以 ['.'] 兜底整个 cwd。
-    const filesChanged = (source.files_changed ?? [])
+    const mapPath = (p) => normPath(toLogicalPath(taskScopePath(rawCwd, p), source));
+    const isPerJob = Boolean(source.context?.routing?.worktree_job_id || source.context?.worktree_job_id);
+    const filesChangedAll = (source.files_changed ?? [])
       .map((file) => typeof file === 'string' ? file : file?.path)
       .filter((file) => typeof file === 'string' && file.trim())
-      .map((p) => taskScopePath(cwd, p))
-      .filter((p) => !hasScope || scopeRoots.some((root) => under(p, root)));
+      .map(mapPath);
     const writePaths = (source.write_paths ?? [])
       .map((file) => typeof file === 'string' ? file : file?.path)
       .filter((file) => typeof file === 'string' && file.trim())
-      .map((p) => taskScopePath(cwd, p));
+      .map(mapPath);
+    // per-job 隔离核验：物理快照免除了 verification_tree_changed 风险；原单未写 scope 时不再锁整仓，仅按实际改动路径拦同文件冲突。
+    if (isPerJob && !hasScope) {
+      return { fullDir: false, paths: [...new Set([...filesChangedAll, ...writePaths])] };
+    }
+    const scopeRoots = (hasScope ? scoped : ['.']).map(mapPath);
+    // source 声明了 scope 时，git diff 夹带进来的跨会话范围外改动不计入监控范围；空 scope（如只读单）仍以 ['.'] 兜底整个 cwd。
+    const filesChanged = filesChangedAll.filter((p) => !hasScope || scopeRoots.some((root) => under(p, root)));
     return { fullDir: !hasScope, paths: [...new Set([...scopeRoots, ...filesChanged, ...writePaths])] };
   }
   function verificationWriteOverlap(source, args, exec) {
@@ -3424,14 +3517,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // scope/product_dirs 声明的叶子目录，或新单的 scope 与它的改动文件、scope 重叠。没写 scope 的新单不按范围判（否则同目录全算依赖）。
   // 认不出的（换了说法、第 50 个以后的文件只写文件名）由 concurrent_with 兜底：上游真返工时照样要复核。
   function pipelineDependency(args, cwd, continuation) {
+    const logicalCwd = toLogicalPath(cwd);
     const text = pathText([args.task, continuation?.resolution, JSON.stringify(continuation?.answers ?? [])].filter(Boolean).join('\n'));
-    const mine = (args.scope ?? []).map(p => taskScopePath(cwd, p));
+    const mine = (args.scope ?? []).map(p => normPath(toLogicalPath(taskScopePath(cwd, p))));
     return (job) => {
       // 任务号要单独出现，不算路径或更长任务号里的一段。
       if (new RegExp(`(?<![a-z0-9_./-])${String(job.job_id).toLowerCase()}(?![a-z0-9_./-])`).test(text)) return true;
-      const base = job.cwd ?? cwd;
+      const rawBase = job.cwd ?? logicalCwd;
+      const base = toLogicalPath(rawBase, job);
       const home = normPath(base).toLowerCase();
-      const full = (p) => taskScopePath(base, p).toLowerCase();
+      const full = (p) => normPath(toLogicalPath(taskScopePath(rawBase, p), job)).toLowerCase();
       const files = (job.product_paths ?? []).map(full);
       const names = new Set();
       const relativeToHome = (p) => (home === '/' ? (p.startsWith('/') ? p.slice(1) : p)
@@ -3467,8 +3562,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         addPath(dir);
       }
       if ([...names].some(name => mentionsPath(text, name))) return true;
-      const theirs = [...(job.product_paths ?? []).map(p => taskScopePath(base, p)),
-        ...(job.scope_paths ?? job.scope ?? []).map(p => taskScopePath(base, p))];
+      const theirs = [...(job.product_paths ?? []).map(p => normPath(toLogicalPath(taskScopePath(rawBase, p), job))),
+        ...(job.scope_paths ?? job.scope ?? []).map(p => normPath(toLogicalPath(taskScopePath(rawBase, p), job)))];
       return mine.some(a => theirs.some(b => under(a, b) || under(b, a)));
     };
   }
@@ -3532,14 +3627,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   }
 
   const taskIdentity = task => normalizedTaskIdentity(task);
-  const orderedPaths = (cwd, paths) => [...new Set((paths ?? []).map(file => taskScopePath(cwd, file)))].sort();
+  const orderedPaths = (cwd, paths, source) => [...new Set((paths ?? []).map(file => normPath(toLogicalPath(taskScopePath(cwd, file), source))))].sort();
   function attemptPremises(value) {
     const { context, cwd, sandbox, task_options } = value;
     if (!cwd || !Array.isArray(context?.acceptance) || typeof context.task !== 'string' || typeof context.write !== 'boolean') return;
+    const logicalCwd = normPath(toLogicalPath(cwd, value));
     return JSON.stringify([context.routing?.convergence_task ?? taskIdentity(context.task),
-      context.acceptance.map(text => text.trim()), [...new Set(context.must_verify ?? [])].sort(), normPath(cwd), context.write, sandbox,
-      orderedPaths(cwd, value.scope_paths ?? value.scope), orderedPaths(cwd, task_options?.writable_roots),
-      orderedPaths(cwd, context.routing?.required_writes), task_options?.use_user_config === true]);
+      context.acceptance.map(text => text.trim()), [...new Set(context.must_verify ?? [])].sort(), logicalCwd, context.write, sandbox,
+      orderedPaths(cwd, value.scope_paths ?? value.scope, value), orderedPaths(cwd, task_options?.writable_roots, value),
+      orderedPaths(cwd, context.routing?.required_writes, value), task_options?.use_user_config === true]);
   }
 
   async function convergenceRounds(owner, task, acceptance, cwd, parent, signal, resumeJobs) {
@@ -3868,16 +3964,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     }
     let worktreeLine;
+    let placedWorktree;
     // 没配置 worktree 时不多 await 一拍：派单的调用时序和加载时的自动核验补派有先后约束。
     if (!verificationOf && cfg.worktree.repos.length) {
-      const placed = await conversationWorktree(args, cwd, exec?.agent?.id, exec?.signal);
+      const placed = await resolvePerJobBeforePreflight(args, cwd, originalTask, exec?.agent?.id, guard.parent, exec?.signal);
       exec?.signal?.throwIfAborted();
       worktreeLine = placed?.line;
       if (placed?.worktree) {
-        ({ args, cwd } = placed);
-        originalTask = relocateText(originalTask, placed.repo, placed.worktree.path);
+        placedWorktree = placed;
+        ({ args, cwd, originalTask } = placed);
         // runner 的 routing 只收字符串、数字、布尔和字符串列表，所以拆成三个字段。
         routing = { ...routing, worktree_path: placed.worktree.path, worktree_branch: placed.worktree.branch, worktree_repo: placed.repo };
+      } else if (placed?.parentSlotDeleted) {
+        placedWorktree = placed;
+        ({ args, cwd, originalTask } = placed);
       }
     }
     const tool = continuation ? 'codex_continue' : 'codex_run';
@@ -3942,6 +4042,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     let started;
     let quotaCap;
     let overrideSlot;
+    let acquiredSlot;
     let standingLine;
     let predispatch = [];
     dispatching++;
@@ -4092,7 +4193,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       predispatch = [...predispatchWarnings(args, cwd, guard.parent ?? latestOnThread, repeat), ...lintWarnings, ...m4Warnings];
       if (args.rerun_after_change) routing = { ...routing, rerun_after_change: true };
       if (owner && args.write === true && !verificationOf) {
-        const refusal = await runningVerificationRefusal(args, exec, tool);
+        const refusal = await runningVerificationRefusal({ ...args, cwd }, exec, tool);
         exec?.signal?.throwIfAborted();
         if (refusal) throw reject(refusal);
       }
@@ -4142,16 +4243,110 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (guard.automaticSource && !automaticJobAllowed(exec.agent, guard.automaticSource)) {
         throw new Error('用户已停止这项任务，不自动派出核验或接替；需要时由规划端按用户要求明确派单。');
       }
+      const verifySlot = guard.verifySlot ?? null;
+      if (!verificationOf && args.write === true && placedWorktree?.worktree?.status === 'open') {
+        const physical = await acquirePerJobSlot({
+          args, cwd, originalTask, owner, placed: placedWorktree,
+          parent: guard.parent ?? latestOnThread, continuation, fresh, routing, signal: exec?.signal,
+        });
+        if (exec?.signal?.aborted) {
+          if (physical?.slot) await releaseUnstartedSlot(physical.slot, { expectedOwner: physical.slot.owner, confirmedNotStarted: true });
+          exec.signal.throwIfAborted();
+        }
+        if (physical) {
+          ({ args, cwd, originalTask, routing } = physical);
+          acquiredSlot = physical.slot;
+          if (physical.worktreeLine) worktreeLine = physical.worktreeLine;
+        }
+      }
+      // 续接单的实际 cwd 与父单 cwd 不一致、或父单槽位已被物理删除时，一律强制切新线程并附上 previousRoundBrief。
+      const contParent = guard.parent ?? latestOnThread;
+      const contParentRouting = contParent?.context?.routing ?? contParent?.context ?? {};
+      const contParentPerJob = Boolean(
+        contParentRouting.worktree_job_id ||
+        (typeof contParentRouting.worktree_branch === 'string' && contParentRouting.worktree_branch.startsWith('job/')),
+      );
+      if (contParent?.cwd && (continuation || contParentPerJob) && (args.resume || args.conversation_id) &&
+          (placedWorktree?.parentSlotDeleted || !sameRealPath(cwd, contParent.cwd))) {
+        const { resume: _r, conversation_id: _c, ...restArgs } = args;
+        args = restArgs;
+        if (!fresh && !args.task.includes('上一轮交接')) {
+          args = { ...args, task: `${previousRoundBrief(contParent)}\n\n## 本轮任务（规划端原文）\n${args.task}` };
+        }
+      }
       const dispatchedAt = Date.now();
-      started = await conductor.start(args, cwd, undefined, {
-        owner: owner ?? null, task: originalTask, acceptance: args.acceptance, write: args.write,
-        ...(args.must_verify?.length ? { must_verify: [...new Set(args.must_verify)] } : {}),
-        dispatcher: { version: loadedIdentity.version, revision: loadedIdentity.revision, pid: process.pid },
-        ...(continuation ?? fresh?.continuation ? { continuation: continuation ?? fresh.continuation } : {}),
-        ...(verificationOf ? { verification_of: verificationOf } : {}),
-        ...(guard.fallbackOf ? { fallback_of: guard.fallbackOf } : {}),
-        ...(routing ? { routing } : {}),
-      }, { onQuotaCap: (info) => { quotaCap = info; } });
+      try {
+        guard.onStartAttempted?.();
+        started = await conductor.start(args, cwd, undefined, {
+          owner: owner ?? null, task: originalTask, acceptance: args.acceptance, write: args.write,
+          ...(args.must_verify?.length ? { must_verify: [...new Set(args.must_verify)] } : {}),
+          dispatcher: { version: loadedIdentity.version, revision: loadedIdentity.revision, pid: process.pid },
+          ...(continuation ?? fresh?.continuation ? { continuation: continuation ?? fresh.continuation } : {}),
+          ...(verificationOf ? { verification_of: verificationOf } : {}),
+          ...(guard.fallbackOf ? { fallback_of: guard.fallbackOf } : {}),
+          ...(routing ? { routing } : {}),
+        }, { onQuotaCap: (info) => { quotaCap = info; } });
+      } catch (startError) {
+        if (acquiredSlot) {
+          // conductor.start 抛错时无法确认进程是否已在 runner 侧启动，标为 start_unconfirmed 保持占用，由后续对账确认。
+          await markSlotStartUnconfirmed(acquiredSlot, { reason: startError?.code || 'start_error' });
+        }
+        if (verifySlot) {
+          // 核验单启动抛错同样无法确认进程是否已启动，保持占用并交由对账处理，绝不提前回收。
+          await markVerifySlotStartUnconfirmed(verifySlot, { reason: startError?.code || 'start_error' });
+        }
+        throw startError;
+      }
+      if (acquiredSlot) {
+        if (started.job_id && !isStartOutcomeUnknown(started) && started.status === 'running') {
+          await bindJobSlot(acquiredSlot, started);
+        } else if (isStartOutcomeUnknown(started)) {
+          // 启动结果未知（unknownState / runner_timeout 等）：绝不回收，保持占用并标成待确认。
+          await markSlotStartUnconfirmed(acquiredSlot, {
+            jobId: started?.job_id ?? null,
+            reason: started?.error_kind || started?.status || 'start_unconfirmed',
+          });
+        } else if (started.job_id && ['completed', 'failed', 'cancelled'].includes(started.status)) {
+          await bindJobSlot(acquiredSlot, started);
+          if (started.status === 'failed' || started.status === 'cancelled') {
+            await releaseUnstartedSlot(acquiredSlot, { expectedOwner: acquiredSlot.owner, confirmedTerminal: started });
+          }
+        } else if (!started.job_id && ['failed', 'cancelled'].includes(started.status)) {
+          // 无 job_id 的明确启动失败：仍先向 runner 核对无在跑任务，确认没启动才回收，否则标待确认。
+          const notStarted = await confirmJobNotStartedInRunner(acquiredSlot);
+          if (notStarted) {
+            await releaseUnstartedSlot(acquiredSlot, { expectedOwner: acquiredSlot.owner, confirmedNotStarted: true });
+          } else {
+            await markSlotStartUnconfirmed(acquiredSlot, { reason: started?.error_kind || 'start_unconfirmed' });
+          }
+        } else {
+          await markSlotStartUnconfirmed(acquiredSlot, { jobId: started?.job_id ?? null, reason: 'start_unconfirmed' });
+        }
+      }
+      if (verifySlot) {
+        if (started.job_id && !isStartOutcomeUnknown(started) && started.status === 'running') {
+          await bindVerifySlot(verifySlot, started);
+        } else if (isStartOutcomeUnknown(started)) {
+          await markVerifySlotStartUnconfirmed(verifySlot, {
+            jobId: started?.job_id ?? null,
+            reason: started?.error_kind || started?.status || 'start_unconfirmed',
+          });
+        } else if (started.job_id && ['completed', 'failed', 'cancelled'].includes(started.status)) {
+          await bindVerifySlot(verifySlot, started);
+          if (started.status === 'failed' || started.status === 'cancelled') {
+            await releaseVerifySlot(verifySlot, { jobId: started.job_id, confirmedTerminal: started });
+          }
+        } else if (!started.job_id && ['failed', 'cancelled'].includes(started.status)) {
+          const notStarted = await confirmJobNotStartedInRunner(verifySlot);
+          if (notStarted) {
+            await releaseVerifySlot(verifySlot, { confirmedNotStarted: true });
+          } else {
+            await markVerifySlotStartUnconfirmed(verifySlot, { reason: started?.error_kind || 'start_unconfirmed' });
+          }
+        } else {
+          await markVerifySlotStartUnconfirmed(verifySlot, { jobId: started?.job_id ?? null, reason: 'start_unconfirmed' });
+        }
+      }
       if (owner && started.job_id && !unknownState(started) && continuation?.decided_by === 'planner') {
         recordOwnerDecision(owner, started.job_id, continuation);
       }
@@ -4160,26 +4355,63 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (args.expect_blocked?.length) countCloseout(owner, 'expect_blocked_items', args.expect_blocked.length);
       }
       rememberDispatch(started.job_id, dispatchedAt);
-      guard.onStarted?.(started);
+      await guard.onStarted?.(started);
       if (cfg.plannerReads === 'products') rememberJob(started, owner);
     } finally {
       dispatching--;
       if (writer) startingWrites.delete(writer);
       if (overrideSlot) hostConvergenceStarts.delete(overrideSlot);
+      if (acquiredSlot && !exec?.signal?.aborted) clearActiveDispatchSlot(acquiredSlot.repo, acquiredSlot.slot_id, acquiredSlot.owner);
+      if (guard.verifySlot && !exec?.signal?.aborted) clearActiveDispatchSlot(guard.verifySlot.repo, guard.verifySlot.slot_id, guard.verifySlot.verifyOwner);
     }
     if (exec?.signal?.aborted) {
-      if (started.job_id) await conductor.cancel(started.job_id, exec.signal);
+      const verifySlot = guard.verifySlot ?? null;
+      try {
+        if (started.job_id) {
+          let cancelRes;
+          let cancelErr;
+          try {
+            cancelRes = await conductor.cancel(started.job_id, exec.signal);
+          } catch (err) {
+            cancelErr = err;
+          }
+          if (acquiredSlot) {
+            if (!cancelErr && cancelRes && !cancelUnconfirmed(cancelRes) && ['cancelled', 'failed'].includes(cancelRes.status)) {
+              await releaseUnstartedSlot(acquiredSlot, { expectedOwner: acquiredSlot.owner, confirmedTerminal: cancelRes });
+            } else if (!cancelErr && cancelRes && !cancelUnconfirmed(cancelRes) && cancelRes.status === 'completed') {
+              await settleJobWorktree(cancelRes, exec).catch(() => {});
+            } else {
+              await markSlotStartUnconfirmed(acquiredSlot, { jobId: started.job_id, reason: 'abort_cancel_unconfirmed' });
+            }
+          }
+          if (verifySlot) {
+            if (!cancelErr && cancelRes && !cancelUnconfirmed(cancelRes) && ['cancelled', 'failed', 'completed'].includes(cancelRes.status)) {
+              await releaseVerifySlot(verifySlot, { jobId: started.job_id, confirmedTerminal: cancelRes });
+            } else {
+              await markVerifySlotStartUnconfirmed(verifySlot, { jobId: started.job_id, reason: 'abort_cancel_unconfirmed' });
+            }
+          }
+          if (cancelErr) throw cancelErr;
+        } else {
+          if (acquiredSlot) await markSlotStartUnconfirmed(acquiredSlot, { reason: 'aborted' });
+          if (verifySlot) await markVerifySlotStartUnconfirmed(verifySlot, { reason: 'aborted' });
+        }
+      } finally {
+        if (acquiredSlot) clearActiveDispatchSlot(acquiredSlot.repo, acquiredSlot.slot_id, acquiredSlot.owner);
+        if (verifySlot) clearActiveDispatchSlot(verifySlot.repo, verifySlot.slot_id, verifySlot.verifyOwner);
+      }
       exec.signal.throwIfAborted();
     }
     // 写入范围重叠的写任务被写锁串行执行；派单时说清前面排着几单，免得规划端把重叠的改动拆成多单并行派
     // （2026-11-22 一个会话在同一目录并行派写任务，等锁超过 60 秒的有 20 单，最长 37 分钟）。scope 不重叠的写单不互锁，不提示。
     let queueLine;
     if (args.write === true && started.status === 'running' && started.job_id) {
-      const page = await conductor.list({ cwd, status: 'running', limit: 50 }, exec?.signal).catch(() => undefined);
+      const listFilter = routing?.worktree_lock_base ? { status: 'running', limit: 50 } : { cwd, status: 'running', limit: 50 };
+      const page = await conductor.list(listFilter, exec?.signal).catch(() => undefined);
       const hostAccess = args.host_access ?? (cfg.defaultHostAccess === true);
-      const roots = writeLockRoots(cwd, hostAccess ? 'danger-full-access' : 'workspace-write', args.scope, args.writable_roots);
+      const roots = writeLockRoots(cwd, hostAccess ? 'danger-full-access' : 'workspace-write', args.scope, args.writable_roots, routing);
       const ahead = (Array.isArray(page?.jobs) ? page.jobs : []).filter(job => job.job_id !== started.job_id && job.context?.write === true &&
-        writeLockRoots(job.cwd ?? cwd, job.sandbox, job.scope_paths ?? job.scope, job.task_options?.writable_roots)
+        writeLockRoots(job.cwd ?? cwd, job.sandbox, job.scope_paths ?? job.scope, job.task_options?.writable_roots, job.context?.routing ?? job.context)
           .some(r => roots.some(m => under(r, m) || under(m, r))));
       const mine = ahead.filter(job => owns(exec?.agent?.id, job.context?.owner)).map(job => job.job_id);
       if (ahead.length) queueLine = `有 ${ahead.length} 单写入范围与这一单重叠的写任务在跑或排队${mine.length ? `（本会话的：${mine.join('、')}）` : ''}，` +
@@ -4242,8 +4474,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       (cfg.convergenceGuard ? '同一交付链连续两轮卡在相同条目且参数未变时，仅凭 rerun_after_change 最多再试一次。' : '') +
       '一单一个可独立验收的结果，超过 8 条按共同前置拆单；彼此独立、各自可验收的工作可以拆成多单并行。' +
       '写锁按写入范围加：主机访问写单只锁声明的 scope，scope 互不重叠的写单可同时跑；scope 重叠的写单，以及没写 scope 或沙箱写单（锁整个任务目录）串行执行。路径、平台和参数适配在原授权内处理。' +
-      (cfg.worktree.repos.length ? `在 ${cfg.worktree.repos.join('、')} 里，新对话的第一单写入会开一个本对话专用的 git worktree，之后本对话的单都在那里执行：` +
-        '任务书照常写原仓库路径，插件换成 worktree 路径；忽略的资料目录已链接共用。写入单成功后自动提交，本对话的单全部核验通过后自动合并回原分支，结果写在 codex_review 回执里。' : '') +
+      (cfg.worktree.repos.length ? (cfg.worktree.perJob
+        ? `在 ${cfg.worktree.repos.join('、')} 里，已开启每单独立 git worktree（perJob=true）：新对话先建对话集成分支 conv/<tag>，每张写入单独占独立槽位 _j/<n> 执行并提交，完成后自动并回对话分支；` +
+          'scope 互不重叠的多张写单（含沙箱模式）可同回复并列派出，核验单在原单提交的只读快照槽位运行，不因不重叠写单作废。' +
+          '任务书照常写原仓库路径，插件自动改写路径；忽略的资料目录通过 junction 共用，写共享被忽略目录（如 node_modules、缓存、构建输出）的单会自动与同仓写单串行。本对话的单全部核验通过后自动合并回原分支。'
+        : `在 ${cfg.worktree.repos.join('、')} 里，新对话的第一单写入会开一个本对话专用的 git worktree，之后本对话的单都在那里执行：` +
+          '任务书照常写原仓库路径，插件换成 worktree 路径；忽略的资料目录已链接共用。写入单成功后自动提交，本对话的单全部核验通过后自动合并回原分支，结果写在 codex_review 回执里。') : '') +
       '一单最关键、必须实测的 1–3 条写进 must_verify。' +
       '派单前核对授权。要交文件或启动会落盘的程序就用 write=true。scope 列全写入路径，沙箱模式下把 cwd 外的可写目录列入 writable_roots。' +
       '真机、网络和宿主能力列入前置条件，需主机访问时按配置和授权设置 host_access。' +
@@ -4508,9 +4744,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return declared.length ? declared : [cwd];
   };
   async function verificationPreflight(source, owner, signal) {
+    const isolatedSnapshot = Boolean(source.worktree_commit && source.context?.routing?.worktree_job_id);
     const monitored = declaredOr(source.cwd, [...(source.scope_paths ?? source.scope ?? []),
       ...[...source.files_changed ?? [], ...source.write_paths ?? []].map(file => typeof file === 'string' ? file : file?.path)])
-      .filter(p => typeof p === 'string' && p.trim()).map(p => taskScopePath(source.cwd, p));
+      .filter(p => typeof p === 'string' && p.trim()).map(p => normPath(toLogicalPath(taskScopePath(source.cwd, p), source)));
     const writers = new Set();
     let otherRunningExec = false;
     try {
@@ -4523,10 +4760,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           if (owner && !job.context?.verification_of && job.job_id !== source.job_id && owns(owner, job.context?.owner)) {
             otherRunningExec = true;
           }
+          if (isolatedSnapshot) continue;
           if (job.context?.write === false || job.sandbox === 'read-only' ||
               !(job.context?.write === true || ['workspace-write', 'danger-full-access'].includes(job.sandbox)) || !job.cwd) continue;
           const paths = [...declaredOr(job.cwd, job.scope_paths ?? job.scope ?? []), ...(job.task_options?.writable_roots ?? job.writable_roots ?? [])]
-            .map(p => taskScopePath(job.cwd, p));
+            .map(p => normPath(toLogicalPath(taskScopePath(job.cwd, p), job)));
           if (paths.some(p => monitored.some(root => within(p, root) || within(root, p)))) writers.add(job.job_id);
         }
         offset = page.next_offset ?? null;
@@ -4621,8 +4859,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           const id = job.context?.verification_of;
           if (!id || (job.execution_status ?? job.status) !== 'running') continue;
           // 粗筛：核验的目录和 scope（就是原单的目录和产物范围）与这一单的写入范围不沾边的，不用再读原单。
-          // shortcut: 原单写到自己目录和 scope 之外（writable_roots）的产物认不出，真遇到再把这类路径加进核验的 scope。
-          const near = [job.cwd, ...(job.scope_paths ?? [])].filter(p => typeof p === 'string' && p).map(normPath);
+          // per-job 隔离核验的 cwd 是 _j/<n>，先映射回逻辑 conv_wt 再粗筛，避免漏拦真正同文件重叠的写单。
+          const near = [job.cwd, ...(job.scope_paths ?? [])].filter(p => typeof p === 'string' && p).map(p => normPath(toLogicalPath(p, job)));
           if (near.length && !mine.some(a => near.some(b => under(a, b) || under(b, a)))) continue;
           if (!checks.has(id)) checks.set(id, []);
           checks.get(id).push({ id: job.job_id, owner: job.context?.owner });
@@ -4785,7 +5023,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       `它的报告已自动算作原任务的独立依据。直接用 codex_review 记录原任务 ${root}；对核验结论有疑问时，对 ${root} 再派 codex_verify 并在 focus 写明要复查哪条结论。`;
   }
 
-  function dispatchVerification(source, args, exec, onStarted, otherRunningExec = false) {
+  async function dispatchVerification(source, args, exec, onStarted, otherRunningExec = false) {
     source = withReport(source);
     rememberProducts(source);
     const samples = args.samples ?? 8;
@@ -4799,28 +5037,53 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const engine = verifyEngine(args.engine, source, cfg);
     const same = engine === jobEngine(source);
     const options = source.task_options ?? {};
-    return dispatch({ task: verificationTask(source, { ...args, samples }, required, excluded),
-      acceptance: [...required.map(verifyCriterionItem), '读取原任务书、验收标准和已产出的文件，明确核验范围。',
-        `独立抽查 ${samples} 条带出处的结论；不足时全部核对并说明实际条数。`,
-        `${SAMPLE_VERDICT}；不属实时给出实际情况，无法确认时说明缺口。`,
-        '全程保持项目和系统状态只读，测试的临时文件和缓存写入项目外。',
-        // 原报告自标未满足的验收项逐条单列，核验结论可作为这些项的独立依据。
-        ...flaggedCriteria(source).filter(item => !required.some(f => f.key === item.key) &&
-          !excluded.includes(item.index) && !historicalRows.has(item.row)).map(verifyCriterionItem)],
-      cwd: source.cwd, write: false, scope: [], writable_roots: [],
-      engine,
-      host_access: source.sandbox === 'danger-full-access',
-      use_user_config: source.task_options?.use_user_config === true,
-      // 核验只读：配置了 readOnlyEffort 时按它，否则沿用原任务的思考程度。
-      ...(engine === 'codex' ? {
-        effort: cfg.readOnlyEffort || (same ? options.effort : cfg.effort) || undefined,
-        model: cfg.modelAB.enabled || !same ? cfg.model : options.model ?? '',
-        service_tier: cfg.verifyServiceTier || (same ? options.service_tier ?? '' : cfg.serviceTier),
-      } : same ? { model: options.model ?? undefined, effort: options.effort ?? undefined } : {}),
-      ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}),
-    }, exec, undefined, undefined, source.job_id, undefined,
-    cfg.verificationReuse ? { verification_scope: verificationScope(source, args, excluded) } : undefined,
-    { onStarted, otherRunningExec, verificationSource: source, ...(exec[automaticVerification] ? { automaticSource: source } : {}) });
+    const verifySlot = await prepareVerifySlot(source);
+    const verifyCwd = verifySlot?.cwd ?? source.cwd;
+    const verifyRouting = {
+      ...(cfg.verificationReuse ? { verification_scope: verificationScope(source, args, excluded) } : {}),
+      ...(verifySlot?.routing ?? {}),
+    };
+    let startAttempted = false;
+    const wrappedOnStarted = async (started) => {
+      await onStarted?.(started);
+    };
+    try {
+      return await dispatch({ task: verificationTask(source, { ...args, samples }, required, excluded, verifySlot),
+        acceptance: [...required.map(verifyCriterionItem), '读取原任务书、验收标准和已产出的文件，明确核验范围。',
+          `独立抽查 ${samples} 条带出处的结论；不足时全部核对并说明实际条数。`,
+          `${SAMPLE_VERDICT}；不属实时给出实际情况，无法确认时说明缺口。`,
+          '全程保持项目和系统状态只读，测试的临时文件和缓存写入项目外。',
+          // 原报告自标未满足的验收项逐条单列，核验结论可作为这些项的独立依据。
+          ...flaggedCriteria(source).filter(item => !required.some(f => f.key === item.key) &&
+            !excluded.includes(item.index) && !historicalRows.has(item.row)).map(verifyCriterionItem)],
+        cwd: verifyCwd, write: false, scope: [], writable_roots: [],
+        engine,
+        host_access: source.sandbox === 'danger-full-access',
+        use_user_config: source.task_options?.use_user_config === true,
+        // 核验只读：配置了 readOnlyEffort 时按它，否则沿用原任务的思考程度。
+        ...(engine === 'codex' ? {
+          effort: cfg.readOnlyEffort || (same ? options.effort : cfg.effort) || undefined,
+          model: cfg.modelAB.enabled || !same ? cfg.model : options.model ?? '',
+          service_tier: cfg.verifyServiceTier || (same ? options.service_tier ?? '' : cfg.serviceTier),
+        } : same ? { model: options.model ?? undefined, effort: options.effort ?? undefined } : {}),
+        ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}),
+      }, exec, undefined, undefined, source.job_id, undefined,
+      Object.keys(verifyRouting).length ? verifyRouting : undefined,
+      {
+        onStarted: wrappedOnStarted,
+        onStartAttempted: () => { startAttempted = true; },
+        verifySlot,
+        otherRunningExec,
+        verificationSource: source,
+        ...(exec[automaticVerification] ? { automaticSource: source } : {}),
+      });
+    } catch (error) {
+      // 只有在 conductor.start 尚未调用前失败时才确认未启动并回收；一旦进入 start，由 dispatch 保持占用交对账处理。
+      if (verifySlot && !startAttempted) await releaseVerifySlot(verifySlot, { confirmedNotStarted: true });
+      throw error;
+    } finally {
+      if (verifySlot) clearActiveDispatchSlot(verifySlot.repo, verifySlot.slot_id, verifySlot.verifyOwner);
+    }
   }
 
   // codex_status 的等待部分：解析线程号、核对归属后等这一单。stop 只撤销这一次观察，任务照常跑。
@@ -4874,11 +5137,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const first = results.find(Boolean);
       if (!first) throw new Error(`codex_status: ${errorLine}`);
       const shown = await showStatus(first, seconds, exec);
+      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
       return [rest.length && `本批 ${rest.length} 单到点仍都在跑：${rest.join('、')}。用 ${again} 接着等。`, errorLine].filter(Boolean).reduce(appendLine, shown);
     }
     const restLine = rest.length ? `其余仍在跑：${rest.join('、')}。验收后用 ${again} 接着等。` : '';
     const shown = [];
     for (const item of done) shown.push(await showStatus(item, seconds, exec));
+    if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
     const notes = [restLine, errorLine].filter(Boolean);
     if (shown.length === 1) return notes.reduce(appendLine, shown[0]);
     const text = (s) => render(s).map((part) => part.text).join('\n');
@@ -4933,6 +5198,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }, undefined, seconds * 1000 + QUERY_TIMEOUT_MS);
       if (restrictedReads(exec) && !value.rendered) checkJobOwner(value, exec, 'codex_status');
       const result = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
+      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
       const shown = dampenStatus(result, exec, 'codex_status', seconds) ?? result;
       return !threadNote ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${threadNote}\n${shown.rendered}` }
         : { ...shown, next: shown.next ? `${threadNote}\n${shown.next}` : threadNote };
@@ -5583,6 +5849,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     for (const id of [owner, ...aliases.predecessors(owner)]) {
       const key = worktreeKey(id, repo);
       if (all[key]) return { key, entry: all[key] };
+      const prefix = `${id}::`;
+      const alt = Object.entries(all).find(([k, entry]) => k.startsWith(prefix) && entry?.repo && sameRealPath(entry.repo, repo));
+      if (alt) return { key: alt[0], entry: alt[1] };
     }
     return undefined;
   }
@@ -5600,13 +5869,1398 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       .map(([key, entry]) => ({ key, entry }));
   }
   const repoLocks = new Map();
-  // 同一仓库的建 worktree 与合并在本进程里串行，免得两个对话同时动原目录的 index。
+  // 同一仓库的建 worktree 与合并在本进程里串行，免得两个对话同时动原目录的 index（按规范化 realpath 建键，兼容 8.3 短路径）。
   function withRepoLock(repo, work) {
-    const key = pathKey(repo);
+    const key = realPathKey(repo);
     const next = (repoLocks.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
     repoLocks.set(key, next.catch(() => {}));
     return next;
   }
+
+  // ============================================================================
+  // 每单独立 worktree（per-job worktree）归属状态机、借槽/并回/隔离核验/安全回收/统一对账
+  // 与 session-worktrees.json 分离存储，perJob=false 时保持旧行为不变。
+  // 状态集合：idle | in_use | start_unconfirmed | verifying | conflict | merge_blocked | merge_error | retained
+  // 归属不变量：每个非 idle 槽位持有唯一 owner 令牌（写单为 worktree_job_id，核验为 verifyOwner）；
+  // 所有状态变更都在 withRepoLock(repo) 内重读并核对 owner + status 后原子提交。
+  // ============================================================================
+  const jobWorktreesFile = stateDirectory && path.join(stateDirectory, 'job-worktrees.json');
+  const IDLE_SHRINK_AGE_MS = 30 * 60_000;
+  const RECONCILE_INTERVAL_MS = 2 * 60_000;
+  const REUSABLE_RETAINED_STATUSES = new Set(['conflict', 'retained', 'merge_blocked', 'merge_error']);
+  const BLOCKING_SLOT_STATUSES = new Set(['in_use', 'start_unconfirmed', 'verifying', 'conflict', 'merge_blocked', 'merge_error', 'retained']);
+  const settlingJobWorktrees = new Map();
+  let slotMutationSeq = 0;
+  const slotSeqByKey = new Map();
+  const activeDispatchSlots = new Map();
+  let reconcileInFlight = null;
+  let reconcileQueue = Promise.resolve();
+  const isStartOutcomeUnknown = (value) => !value || unknownState(value) ||
+    ['runner_timeout', 'query_timeout', 'process_cleanup_failed'].includes(value.error_kind);
+  const readJobWorktrees = () => {
+    if (!jobWorktreesFile) return { slots: {} };
+    try {
+      const value = JSON.parse(readFileSync(jobWorktreesFile, 'utf8'));
+      return value && typeof value === 'object' && value.slots && typeof value.slots === 'object' ? value : { slots: {} };
+    } catch { return { slots: {} }; }
+  };
+  const writeJobWorktrees = (data) => {
+    if (!jobWorktreesFile) return;
+    mkdirSync(path.dirname(jobWorktreesFile), { recursive: true });
+    writeJsonAtomic(jobWorktreesFile, data);
+  };
+  const jobSlotKey = (repo, slotId) => `${pathKey(repo)}::${slotId}`;
+  const canonicalSlotKey = (repo, slotId) => `${realPathKey(repo)}::${slotId}`;
+  const markActiveDispatchSlot = (repo, slotId, ownerToken) => {
+    if (!repo || !slotId || !ownerToken) return;
+    activeDispatchSlots.set(canonicalSlotKey(repo, slotId), ownerToken);
+  };
+  const clearActiveDispatchSlot = (repo, slotId, ownerToken = null) => {
+    if (!repo || !slotId) return;
+    const k = canonicalSlotKey(repo, slotId);
+    if (!ownerToken || activeDispatchSlots.get(k) === ownerToken) activeDispatchSlots.delete(k);
+  };
+  const allJobSlots = () => Object.values(readJobWorktrees().slots);
+  const repoJobSlots = (repo) => allJobSlots().filter(s => s && sameRealPath(s.repo, repo));
+  const findSlotByOwner = (ownerToken, repo = null) => {
+    if (!ownerToken || !jobWorktreesFile) return undefined;
+    const slots = repo ? repoJobSlots(repo) : allJobSlots();
+    return slots.find(s => s.owner === ownerToken);
+  };
+  const findSlotByJob = (jobId, repo = null) => {
+    if (!jobId || !jobWorktreesFile) return undefined;
+    const slots = repo ? repoJobSlots(repo) : allJobSlots();
+    return slots.find(s => s.job_id === jobId);
+  };
+  const findSlotByVerifyJob = (jobId) => {
+    if (!jobId || !jobWorktreesFile) return undefined;
+    return allJobSlots().find(s => Array.isArray(s.verify_job_ids) && s.verify_job_ids.includes(jobId));
+  };
+  const findSlotByPath = (p) => {
+    if (!p || !jobWorktreesFile) return undefined;
+    return allJobSlots().find(s => s.path && withinReal(p, s.path));
+  };
+  const saveJobSlot = (slot) => {
+    const data = readJobWorktrees();
+    let key = jobSlotKey(slot.repo, slot.slot_id);
+    if (!(key in data.slots)) {
+      const existingKey = Object.keys(data.slots).find(k => {
+        const cur = data.slots[k];
+        return cur && cur.slot_id === slot.slot_id && sameRealPath(cur.repo, slot.repo);
+      });
+      if (existingKey) key = existingKey;
+    }
+    const next = { ...slot, updated_at: new Date().toISOString() };
+    data.slots[key] = next;
+    writeJobWorktrees(data);
+    slotSeqByKey.set(canonicalSlotKey(slot.repo, slot.slot_id), ++slotMutationSeq);
+    return next;
+  };
+  const deleteJobSlotRecord = (repo, slotId) => {
+    const data = readJobWorktrees();
+    let changed = false;
+    for (const k of Object.keys(data.slots)) {
+      const cur = data.slots[k];
+      if (cur && cur.slot_id === slotId && sameRealPath(cur.repo, repo)) {
+        delete data.slots[k];
+        changed = true;
+      }
+    }
+    if (changed) writeJobWorktrees(data);
+    slotSeqByKey.set(canonicalSlotKey(repo, slotId), ++slotMutationSeq);
+  };
+
+  function toLogicalPath(p, routingOrSource = null) {
+    if (typeof p !== 'string' || !p) return p;
+    const routing = routingOrSource?.context?.routing ?? routingOrSource?.context ?? routingOrSource;
+    if (routing?.worktree_path && routing?.worktree_lock_base && withinReal(p, routing.worktree_path)) {
+      return relocate(p, routing.worktree_path, routing.worktree_lock_base);
+    }
+    const slot = findSlotByPath(p);
+    if (slot?.conv_path && withinReal(p, slot.path)) return relocate(p, slot.path, slot.conv_path);
+    return p;
+  }
+
+  function relocateArgsPaths(args, cwd, originalTask, fromDir, toDir) {
+    if (!fromDir || !toDir || sameRealPath(fromDir, toDir)) return { args, cwd, originalTask };
+    const move = (p) => relocate(p, fromDir, toDir);
+    const rewritten = {
+      ...args,
+      ...(args.cwd ? { cwd: move(args.cwd) } : {}),
+      task: relocateText(args.task, fromDir, toDir),
+      ...(args.scope ? { scope: args.scope.map(move) } : {}),
+      ...(args.writable_roots ? { writable_roots: args.writable_roots.map(move) } : {}),
+      ...(args.required_writes ? { required_writes: args.required_writes.map(move) } : {}),
+    };
+    return { args: rewritten, cwd: move(cwd), originalTask: relocateText(originalTask, fromDir, toDir) };
+  }
+
+  // 分页拉全 runner 任务列表：只要有 next_offset 就持续翻页；出错、停滞或超出上限时返回 complete=false，由调用方按保守口径处理。
+  async function listAllRunnerJobs(filter = {}, signal, { limit = 500, maxPages = 100 } = {}) {
+    const jobs = [];
+    let offset = 0;
+    for (let page = 0; page < maxPages; page++) {
+      const res = await conductor.list({ ...filter, limit, offset }, signal).catch(() => undefined);
+      if (!Array.isArray(res?.jobs)) return { ok: false, complete: false, jobs };
+      jobs.push(...res.jobs);
+      if (res.next_offset === undefined || res.next_offset === null) {
+        return { ok: true, complete: true, jobs };
+      }
+      const nextOffset = Number(res.next_offset);
+      if (!Number.isFinite(nextOffset) || nextOffset <= offset) {
+        return { ok: true, complete: false, jobs };
+      }
+      offset = nextOffset;
+    }
+    return { ok: true, complete: false, jobs };
+  }
+
+  // 检查 runner 里是否有 cwd 落在 convPath 下的在跑写单（处理分页 + realpath 规范化；查不全/查不到保守视为有，拒绝快进）。
+  async function hasRunningConvWriter(convPath, excludeJobId = null, signal) {
+    if (!convPath) return false;
+    const res = await listAllRunnerJobs({ status: 'running' }, signal, { limit: 200 });
+    const hasMatch = res.jobs.some(job => {
+      if (excludeJobId && job.job_id === excludeJobId) return false;
+      if ((job.execution_status ?? job.status) !== 'running') return false;
+      const isWriter = job.context?.write === true ||
+        (job.context?.write !== false && ['workspace-write', 'danger-full-access'].includes(job.sandbox));
+      if (!isWriter) return false;
+      return typeof job.cwd === 'string' && withinReal(job.cwd, convPath);
+    });
+    if (hasMatch) return true;
+    return !(res.ok && res.complete);
+  }
+
+  // 确认 runner 里没有任何属于该槽位（写单或核验单）的在跑任务（分页取全 + realpath 规范化；查不全时保守返回 false）。
+  async function confirmJobNotStartedInRunner(slot) {
+    if (!slot) return false;
+    const res = await listAllRunnerJobs({ status: 'running' }, undefined, { limit: 500 });
+    if (!res.ok || !res.complete) return false;
+    const slotPath = slot.path || slot.cwd || null;
+    const slotOwner = slot.owner || slot.verifyOwner || null;
+    const running = res.jobs.filter(j => (j.execution_status ?? j.status) === 'running');
+    return !running.some(j =>
+      (slotOwner && (
+        j.context?.worktree_job_id === slotOwner ||
+        j.context?.routing?.worktree_job_id === slotOwner ||
+        j.context?.worktree_verify_owner === slotOwner ||
+        j.context?.routing?.worktree_verify_owner === slotOwner
+      )) ||
+      (slotPath && (
+        withinReal(j.cwd, slotPath) ||
+        withinReal(j.context?.worktree_path, slotPath) ||
+        withinReal(j.context?.routing?.worktree_path, slotPath)
+      )));
+  }
+
+  // Step A（逻辑定位）：若 cwd 已落在某个 per-job 槽位（例如解冲突或续接），先映射到对话 conv_wt 做全套前置护栏检查。
+  async function resolvePerJobBeforePreflight(args, cwd, originalTask, owner, parent, signal) {
+    // 若显式 builds_on 指向处于冲突/阻塞尚未并回 conv/<tag> 的上游单，先拒绝并指引解冲突。
+    if (Array.isArray(args.builds_on) && args.builds_on.length && jobWorktreesFile) {
+      for (const upId of args.builds_on) {
+        const upSlot = findSlotByJob(upId);
+        if (upSlot && ['conflict', 'merge_blocked', 'merge_error'].includes(upSlot.status)) {
+          throw new Error(`codex_run: 上游任务 ${upId} 的独立 worktree 尚未并回对话分支（状态：${upSlot.status}，保留路径：${upSlot.path}）。` +
+            '请先按冲突/阻塞回执解决并确认并回对话分支，再派依赖它的下游单。');
+        }
+      }
+    }
+    const slot = findSlotByPath(cwd);
+    if (slot && owner) {
+      const convFound = openWorktrees(owner).find(({ entry }) => entry.branch === slot.conv_branch || sameRealPath(entry.repo, slot.repo));
+      if (convFound) {
+        const slotExists = existsSync(slot.path);
+        const mapped = relocateArgsPaths(args, cwd, originalTask, slot.path, convFound.entry.path);
+        // 仅当不是续接单（无 parent）、槽位物理存在、且显式指定了保留槽位路径（如解冲突 codex_run）且同属本对话时，记录待锁内核验的复用目标；
+        // 续接单（有 parent）绝不按路径命中复用，必须严格按 owner === parent.worktree_job_id 判定。
+        const explicitReuseTarget = !parent && slotExists && REUSABLE_RETAINED_STATUSES.has(slot.status) &&
+          slot.conv_branch === convFound.entry.branch
+          ? { slot_id: slot.slot_id, expectedOwner: slot.owner }
+          : null;
+        return {
+          ...mapped,
+          worktree: convFound.entry,
+          repo: convFound.entry.repo,
+          explicitReuseTarget,
+          parentSlotDeleted: Boolean(parent && !slotExists),
+          line: explicitReuseTarget ? `本单对应保留槽位 ${slot.path}（对话分支 ${convFound.entry.branch}）。` : undefined,
+        };
+      }
+    }
+    // 父单槽位已被物理删除（shrinkIdlePool 或 close）时：按 parent.context.routing 找回对话 worktree（或原仓库），
+    // 重映射路径并标记 parentSlotDeleted=true，由 acquirePerJobSlot 借新槽且强制 fresh（第 7 条）。
+    const parentRouting = parent?.context?.routing ?? parent?.context ?? {};
+    const parentIsPerJob = Boolean(
+      (typeof parentRouting.worktree_job_id === 'string' && parentRouting.worktree_job_id.trim()) ||
+      (typeof parentRouting.worktree_branch === 'string' && parentRouting.worktree_branch.startsWith('job/')),
+    );
+    if (parent && owner && parentIsPerJob) {
+      const parentSlotPath = parentRouting.worktree_path || parent.cwd || null;
+      const parentConvBranch = parentRouting.worktree_conv_branch || null;
+      const parentRepo = parentRouting.worktree_repo || null;
+      const parentLockBase = parentRouting.worktree_lock_base || null;
+      if (parentSlotPath && (!existsSync(parentSlotPath) || !slot)) {
+        const convFound = openWorktrees(owner).find(({ entry }) =>
+          (parentConvBranch && entry.branch === parentConvBranch) ||
+          (parentRepo && sameRealPath(entry.repo, parentRepo)) ||
+          (parentLockBase && sameRealPath(entry.path, parentLockBase)));
+        if (convFound) {
+          const mapped = relocateArgsPaths(args, cwd, originalTask, parentSlotPath, convFound.entry.path);
+          return {
+            ...mapped,
+            worktree: convFound.entry,
+            repo: convFound.entry.repo,
+            explicitReuseTarget: null,
+            parentSlotDeleted: true,
+          };
+        }
+        if (parentRepo && existsSync(parentRepo)) {
+          const mapped = relocateArgsPaths(args, cwd, originalTask, parentSlotPath, parentRepo);
+          const placed = await conversationWorktree(mapped.args, mapped.cwd, owner, signal);
+          if (placed?.worktree) {
+            return {
+              ...placed,
+              originalTask: relocateText(mapped.originalTask, placed.repo, placed.worktree.path),
+              parentSlotDeleted: true,
+            };
+          }
+          return {
+            ...mapped,
+            parentSlotDeleted: true,
+            line: placed?.line,
+          };
+        }
+      }
+    }
+    const placed = await conversationWorktree(args, cwd, owner, signal);
+    if (!placed?.worktree) return placed;
+    return {
+      ...placed,
+      originalTask: relocateText(originalTask, placed.repo, placed.worktree.path),
+    };
+  }
+
+  // Step B（物理借槽，紧邻 conductor.start 之前）：严格在 withRepoLock 内校验归属与状态，分配独立槽位并原子写入 owner。
+  async function acquirePerJobSlot({ args, cwd, originalTask, owner: sessionOwner, placed, parent, continuation, fresh, routing, signal }) {
+    const convEntry = placed?.worktree;
+    const repo = placed?.repo;
+    if (!convEntry || !repo || convEntry.status !== 'open' || !jobWorktreesFile) return null;
+
+    const parentRouting = parent?.context?.routing ?? parent?.context ?? {};
+    const parentWjId = typeof parentRouting.worktree_job_id === 'string' && parentRouting.worktree_job_id.trim()
+      ? parentRouting.worktree_job_id.trim() : null;
+    const parentIsPerJob = Boolean(parentWjId ||
+      (typeof parentRouting.worktree_branch === 'string' && parentRouting.worktree_branch.startsWith('job/')));
+    const explicitReuseTarget = !parent ? placed.explicitReuseTarget : null;
+
+    // 回滚开关 perJob=false：新单回退到对话级 conv_wt；但在途 per-job 单的解冲突/保留槽位续接仍安全完成。
+    if (!cfg.worktree.perJob && !explicitReuseTarget && !parentIsPerJob) return null;
+
+    let checkoutExistingBranch = false;
+    let existingBranchName = null;
+    // 判断续接单是否可能在锁内原地复用父单保留槽位（仅作是否跳过 conv_wt 过渡检查的预判，真正复用一律进锁重读核对 owner）。
+    const maybeParentRetained = Boolean(
+      parentIsPerJob && parentWjId &&
+      (() => {
+        const s = findSlotByOwner(parentWjId, repo);
+        return s && REUSABLE_RETAINED_STATUSES.has(s.status);
+      })(),
+    );
+
+    if (!explicitReuseTarget && parentIsPerJob && parent && !maybeParentRetained) {
+      const pBranch = parentRouting.worktree_branch;
+      const branchExists = pBranch
+        ? (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${pBranch}`])).code === 0 : false;
+      let unmergedAhead = 0;
+      if (branchExists) {
+        const cnt = await gitRun(repo, ['rev-list', '--count', `${convEntry.branch}..${pBranch}`]);
+        unmergedAhead = cnt.code === 0 ? (Number(cnt.stdout.trim()) || 0) : -1;
+      }
+      if (branchExists && unmergedAhead > 0) {
+        // Case C：父单分支未并回但分支仍在 git 中 -> 借新槽检出该分支。
+        checkoutExistingBranch = true;
+        existingBranchName = pBranch;
+      } else if (!branchExists && parent.worktree_commit) {
+        // Case D 守卫：若提交既未并入 conv/<tag> 且分支与槽位均丢，明确拒绝。
+        const mergedIntoConv = (await gitRun(repo, ['merge-base', '--is-ancestor', parent.worktree_commit, convEntry.branch])).code === 0;
+        if (!mergedIntoConv) {
+          throw new Error(`codex_continue: 父单 ${parent.job_id} 的提交（${parent.worktree_commit.slice(0, 8)}）尚未并回 ${convEntry.branch}，` +
+            '且原槽位与分支均已丢失，拒绝静默重跑。请用 codex_worktree action=status 查看现状并与用户确认。');
+        }
+        // Case B：已并回 conv/<tag>；若此时已关掉 perJob 开关，回退到 conv_wt（dispatch 会因目录变化强制切新线程）。
+        if (!cfg.worktree.perJob) return null;
+      } else if (!cfg.worktree.perJob) {
+        return null;
+      }
+    }
+
+    // 平滑在线过渡（设计 2.12）：若 conv_wt 正有旧模式写单在跑、或 conv_wt 脏/处于合并态，先保守沿用 conv_wt（处理分页 + realpath）。
+    if (!explicitReuseTarget && !maybeParentRetained && !checkoutExistingBranch) {
+      const convSt = await worktreeStatus(convEntry).catch(() => ({ exists: true, dirty: 0, merging: false }));
+      if (!convSt.exists || convSt.merging || convSt.dirty > 0) return null;
+      const runningRes = await listAllRunnerJobs({ status: 'running' }, signal, { limit: 100 });
+      const legacyRunning = runningRes.jobs.some(job =>
+        (job.execution_status ?? job.status) === 'running' &&
+        job.context?.write === true &&
+        typeof job.cwd === 'string' && withinReal(job.cwd, convEntry.path) &&
+        !job.context?.worktree_job_id && !job.context?.routing?.worktree_job_id);
+      if (legacyRunning || !runningRes.ok || !runningRes.complete) return null;
+    }
+
+    // 每次派单都生成全新的唯一归属令牌 worktree_job_id，严禁两张单共享同一个 owner。
+    const wjId = `j-${randomUUID().replace(/-/g, '').slice(0, 8)}`;
+    const convTag = convEntry.branch.replace(/^conv\//, '');
+    const preferredBranch = checkoutExistingBranch ? existingBranchName : `job/${convTag}/${wjId.slice(2)}`;
+
+    // 锁内重新读取最新槽位记录，核对 owner 和 status，原子占位并设置 owner = wjId；锁外再并发执行 syncIgnored。
+    const { acquired, slotRecord, reusedRetained } = await withRepoLock(repo, async () => {
+      const existingSlots = repoJobSlots(repo);
+      let reuseSlot = null;
+      let expectedOwner;
+
+      if (explicitReuseTarget) {
+        const cur = existingSlots.find(s => s.slot_id === explicitReuseTarget.slot_id);
+        if (!cur || !REUSABLE_RETAINED_STATUSES.has(cur.status) || cur.owner !== explicitReuseTarget.expectedOwner ||
+            (Array.isArray(cur.verify_job_ids) && cur.verify_job_ids.length > 0)) {
+          throw new Error(`codex_run: 保留槽位 ${explicitReuseTarget.slot_id} 已被其他任务占用或状态已变更（当前状态：${cur?.status ?? 'missing'}），拒绝并发复用。`);
+        }
+        reuseSlot = cur;
+        expectedOwner = explicitReuseTarget.expectedOwner;
+      } else if (parentIsPerJob && parentWjId) {
+        // 续接复用保留槽位：只能复用 owner 严格等于父单 worktree_job_id 且处于可复用保留态的槽位。
+        const owned = existingSlots.find(s => s.owner === parentWjId);
+        if (owned) {
+          if (REUSABLE_RETAINED_STATUSES.has(owned.status) && existsSync(owned.path) &&
+              !(Array.isArray(owned.verify_job_ids) && owned.verify_job_ids.length > 0)) {
+            reuseSlot = owned;
+            expectedOwner = parentWjId;
+          } else if (['in_use', 'start_unconfirmed', 'verifying'].includes(owned.status)) {
+            throw new Error(`codex_continue: 父单槽位 ${owned.slot_id} 当前状态为 ${owned.status}，不能并发续接复用。`);
+          }
+        } else {
+          // 防并发续接竞态：如果刚才有另一张续接单已经接管了父单保留槽位或正占用父单分支，直接拒绝。
+          const takenByPeer = existingSlots.find(s =>
+            ['in_use', 'start_unconfirmed'].includes(s.status) &&
+            (s.previous_owner === parentWjId || (checkoutExistingBranch && existingBranchName && s.branch === existingBranchName)));
+          if (takenByPeer) {
+            throw new Error(`codex_continue: 父单保留槽位 ${takenByPeer.slot_id} 已被另一张续接单占用，拒绝并发复用。`);
+          }
+        }
+      }
+
+      const acq = await acquireJobWorktree({
+        repo, root: cfg.worktree.root, convBranch: convEntry.branch,
+        jobBranch: preferredBranch, existingSlots, reuseSlot, expectedOwner,
+        checkoutExistingBranch, deferSync: true,
+      });
+      if (acq.cross_volume_warning) ctx.logger?.warn?.(`[codex-conductor] ${acq.cross_volume_warning}`);
+      const prev = existingSlots.find(s => s.slot_id === acq.slot_id);
+      const record = saveJobSlot({
+        slot_id: acq.slot_id,
+        path: acq.path,
+        repo,
+        status: 'in_use',
+        owner: wjId,
+        previous_owner: reuseSlot?.owner ?? null,
+        session_owner: sessionOwner ?? null,
+        conv_branch: convEntry.branch,
+        conv_path: convEntry.path,
+        job_id: null,
+        last_job_id: reuseSlot?.job_id ?? prev?.last_job_id ?? null,
+        worktree_job_id: wjId,
+        branch: acq.branch,
+        base: acq.base,
+        commit: reuseSlot?.commit ?? null,
+        verify_job_ids: [],
+        links: acq.links ?? [],
+        retained_reason: '',
+        conflict_files: [],
+        merge_status: null,
+      });
+      markActiveDispatchSlot(repo, acq.slot_id, wjId);
+      return { acquired: acq, slotRecord: record, reusedRetained: Boolean(reuseSlot) };
+    });
+
+    let finalSlot = slotRecord;
+    if (acquired.needs_sync) {
+      try {
+        const synced = await syncIgnored(repo, acquired.path, acquired.links ?? []);
+        finalSlot = await withRepoLock(repo, () => {
+          const cur = repoJobSlots(repo).find(s => s.slot_id === slotRecord.slot_id);
+          if (!cur || cur.owner !== wjId || cur.status !== 'in_use') return slotRecord;
+          return saveJobSlot({ ...cur, links: synced.links });
+        });
+      } catch (error) {
+        await releaseUnstartedSlot(slotRecord, { expectedOwner: wjId, confirmedNotStarted: true });
+        throw error;
+      }
+    }
+
+    const { args: nextArgs, cwd: nextCwd, originalTask: nextOriginalTask } =
+      relocateArgsPaths(args, cwd, originalTask, convEntry.path, acquired.path);
+
+    // 共享被忽略目录 + junction 逃逸检测（第 8 条）：在 syncIgnored 完成后基于槽位实际 links 与 realpath 核对。
+    const sharedHits = await checkSharedIgnoredScope(repo, acquired.path, nextArgs.scope, finalSlot.links ?? []);
+    const junctionEscapes = findJunctionEscapes(acquired.path, [...(nextArgs.scope ?? []), ...(nextArgs.writable_roots ?? [])]);
+    const sharedRoots = [...new Set([
+      ...sharedHits.map(rel => path.join(repo, ...rel.split('/'))),
+      ...junctionEscapes,
+    ])];
+    const lockAll = sharedHits.length > 0 || junctionEscapes.length > 0;
+
+    const nextRouting = {
+      ...routing,
+      worktree_path: acquired.path,
+      worktree_branch: acquired.branch,
+      worktree_repo: repo,
+      worktree_conv_branch: convEntry.branch,
+      worktree_lock_base: convEntry.path,
+      worktree_base: acquired.base,
+      worktree_job_id: wjId,
+      ...(lockAll ? { worktree_lock_all: true, worktree_shared_ignored_roots: sharedRoots } : {}),
+    };
+    const note = reusedRetained
+      ? `本单原地复用保留的独立 worktree 槽位 ${acquired.path}（分支 ${acquired.branch}，对话分支 ${convEntry.branch}）。`
+      : `本单在独立 worktree 槽位 ${acquired.path}（分支 ${acquired.branch}，基线 ${acquired.base.slice(0, 8)}，对话分支 ${convEntry.branch}）执行，完成后自动并回对话分支。` +
+        (lockAll ? `（scope 命中共享被忽略目录/junction，已与同对话写单串行。）` : '');
+    return { args: nextArgs, cwd: nextCwd, originalTask: nextOriginalTask, routing: nextRouting, slot: finalSlot, worktreeLine: note };
+  }
+
+  async function bindJobSlot(slot, started) {
+    if (!slot || !started?.job_id) return;
+    await withRepoLock(slot.repo, () => {
+      const cur = repoJobSlots(slot.repo).find(s => s.slot_id === slot.slot_id);
+      if (!cur || cur.owner !== slot.owner || !['in_use', 'start_unconfirmed'].includes(cur.status)) return;
+      saveJobSlot({ ...cur, job_id: started.job_id, status: 'in_use' });
+      clearActiveDispatchSlot(slot.repo, slot.slot_id, slot.owner);
+    }).catch(() => {});
+  }
+
+  async function markSlotStartUnconfirmed(slot, { jobId = null, reason = 'start_unconfirmed' } = {}) {
+    if (!slot) return;
+    await withRepoLock(slot.repo, () => {
+      const cur = repoJobSlots(slot.repo).find(s => s.slot_id === slot.slot_id);
+      if (!cur || cur.owner !== slot.owner || !['in_use', 'start_unconfirmed'].includes(cur.status)) return;
+      saveJobSlot({
+        ...cur,
+        job_id: jobId ?? cur.job_id ?? null,
+        status: 'start_unconfirmed',
+        retained_reason: reason,
+      });
+      clearActiveDispatchSlot(slot.repo, slot.slot_id, slot.owner);
+    }).catch(() => {});
+  }
+
+  async function releaseUnstartedSlot(slot, { expectedOwner = slot?.owner, confirmedNotStarted = false, confirmedTerminal = null } = {}) {
+    if (!slot || !expectedOwner) return;
+    // 回收前必须有明确依据确认进程已结束或根本未启动；否则一律保持占用标 start_unconfirmed。
+    const terminalOk = Boolean(
+      confirmedNotStarted ||
+      (confirmedTerminal && !isStartOutcomeUnknown(confirmedTerminal) && ['completed', 'failed', 'cancelled'].includes(confirmedTerminal.status)),
+    );
+    if (!terminalOk) {
+      await markSlotStartUnconfirmed(slot, { jobId: confirmedTerminal?.job_id ?? slot.job_id ?? null, reason: 'unconfirmed_release' });
+      return;
+    }
+    await withRepoLock(slot.repo, async () => {
+      const cur = repoJobSlots(slot.repo).find(s => s.slot_id === slot.slot_id);
+      if (!cur || cur.owner !== expectedOwner || !['in_use', 'start_unconfirmed'].includes(cur.status)) return;
+      const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
+      const recycled = await recycleJobWorktree({
+        repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
+        convBranch: cur.conv_branch, jobBranch: cur.branch, links: cur.links ?? [],
+        isRunning: false, activeVerifications,
+      }).catch(error => ({ status: 'retained', reason: error.message }));
+      if (recycled.status === 'idle') {
+        saveJobSlot({
+          ...cur, status: 'idle', owner: null, previous_owner: null, worktree_job_id: null,
+          job_id: null, branch: null, retained_reason: '', verify_job_ids: activeVerifications,
+        });
+      } else if (recycled.reason === 'verifying') {
+        saveJobSlot({ ...cur, status: 'verifying', retained_reason: '', verify_job_ids: activeVerifications });
+      } else {
+        saveJobSlot({ ...cur, status: 'retained', retained_reason: recycled.reason || 'start_failed', verify_job_ids: activeVerifications });
+      }
+      clearActiveDispatchSlot(slot.repo, slot.slot_id, expectedOwner);
+    }).catch(() => {});
+  }
+
+  async function shrinkIdlePool(repo) {
+    const idle = repoJobSlots(repo)
+      .filter(s => s.status === 'idle' && !s.owner && (!Array.isArray(s.verify_job_ids) || !s.verify_job_ids.length))
+      .sort((a, b) => (Date.parse(a.updated_at || 0) || 0) - (Date.parse(b.updated_at || 0) || 0));
+    const maxPool = cfg.worktree.maxJobPool ?? 6;
+    if (idle.length <= maxPool) return;
+    const now = Date.now();
+    let excess = idle.length - maxPool;
+    for (const slot of idle) {
+      if (excess <= 0) break;
+      if (now - (Date.parse(slot.updated_at || 0) || 0) < IDLE_SHRINK_AGE_MS) continue;
+      const cur = repoJobSlots(repo).find(s => s.slot_id === slot.slot_id);
+      if (!cur || cur.status !== 'idle' || cur.owner || (Array.isArray(cur.verify_job_ids) && cur.verify_job_ids.length)) continue;
+      const removed = await recycleJobWorktree({
+        repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
+        convBranch: cur.conv_branch, jobBranch: cur.branch, links: cur.links ?? [],
+        isRunning: false, activeVerifications: cur.verify_job_ids ?? [], remove: true,
+      }).catch(() => ({ status: 'retained' }));
+      if (removed.status === 'removed') {
+        deleteJobSlotRecord(cur.repo, cur.slot_id);
+        excess--;
+      }
+    }
+  }
+
+  async function retryBlockedMerges(repo, convBranch) {
+    const blocked = repoJobSlots(repo).filter(s => s.status === 'merge_blocked' && (!convBranch || s.conv_branch === convBranch));
+    for (const slot of blocked) {
+      const cur = repoJobSlots(repo).find(s => s.slot_id === slot.slot_id);
+      if (!cur || cur.status !== 'merge_blocked' || cur.owner !== slot.owner) continue;
+      const merged = await mergeJobToConv({
+        repo: cur.repo, convPath: cur.conv_path, convBranch: cur.conv_branch,
+        jobPath: cur.path, jobBranch: cur.branch, jobId: cur.job_id, jobBase: cur.base,
+        hasActiveConvWriter: () => hasRunningConvWriter(cur.conv_path, cur.job_id),
+      }).catch(() => null);
+      if (!merged) continue;
+      if (merged.status === 'conflict') {
+        saveJobSlot({ ...cur, status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [], merge_status: 'conflict' });
+        continue;
+      }
+      if (!['merged', 'nothing'].includes(merged.status)) continue;
+      const latest = repoJobSlots(repo).find(s => s.slot_id === cur.slot_id);
+      if (!latest || latest.owner !== cur.owner || latest.status !== 'merge_blocked') continue;
+      const activeVerifications = Array.isArray(latest.verify_job_ids) ? latest.verify_job_ids : [];
+      const recycled = await recycleJobWorktree({
+        repo: latest.repo, slotPath: latest.path, convPath: latest.conv_path,
+        convBranch: latest.conv_branch, jobBranch: latest.branch, keepCommit: latest.commit || merged.commit,
+        links: latest.links ?? [], isRunning: false, activeVerifications,
+      }).catch(error => ({ status: 'retained', reason: error.message }));
+      saveJobSlot({
+        ...latest,
+        merge_status: merged.status,
+        commit: latest.commit || merged.commit || null,
+        verify_job_ids: activeVerifications,
+        status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
+        ...(recycled.status === 'idle'
+          ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: latest.job_id, job_id: null, branch: null, retained_reason: '' }
+          : { retained_reason: recycled.reason || 'recycle_blocked' }),
+      });
+    }
+  }
+
+  // 任务终态幂等结算：严格按归属令牌 owner + status 核对，绝不按路径猜测或把 job_id===null 当成归属自己。
+  async function settleJobWorktree(value, _exec, { fromReconcile = false } = {}) {
+    if (!jobWorktreesFile || !value?.job_id) return undefined;
+    if (!['completed', 'failed', 'cancelled'].includes(value.status) || isStartOutcomeUnknown(value)) return undefined;
+    const jobId = value.job_id;
+    const pending = settlingJobWorktrees.get(jobId);
+    if (pending) return pending;
+
+    let settledRepo = null;
+    const run = (async () => {
+      // 1. 核验单结束：进锁重读槽位，核对 verify_job_ids 包含 jobId 后解除占用并尝试安全回池。
+      if (value.context?.verification_of) {
+        const vSlot = findSlotByVerifyJob(jobId);
+        if (!vSlot) return undefined;
+        settledRepo = vSlot.repo;
+        await withRepoLock(vSlot.repo, async () => {
+          const cur = repoJobSlots(vSlot.repo).find(s => s.slot_id === vSlot.slot_id);
+          if (!cur || !Array.isArray(cur.verify_job_ids) || !cur.verify_job_ids.includes(jobId)) return;
+          const remaining = cur.verify_job_ids.filter(id => id !== jobId);
+          if (remaining.length || cur.status !== 'verifying') {
+            saveJobSlot({ ...cur, verify_job_ids: remaining });
+            return;
+          }
+          const recycled = await recycleJobWorktree({
+            repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
+            convBranch: cur.conv_branch, jobBranch: cur.branch, keepCommit: cur.commit,
+            links: cur.links ?? [], isRunning: false, activeVerifications: remaining,
+          }).catch(error => ({ status: 'retained', reason: error.message }));
+          if (recycled.status === 'idle') {
+            saveJobSlot({
+              ...cur, verify_job_ids: [], status: 'idle', owner: null, previous_owner: null,
+              worktree_job_id: null, job_id: null, branch: null, retained_reason: '',
+            });
+          } else {
+            saveJobSlot({ ...cur, verify_job_ids: [], status: 'retained', retained_reason: recycled.reason || 'recycle_blocked' });
+          }
+          await shrinkIdlePool(cur.repo);
+        });
+        return undefined;
+      }
+
+      // 2. 写单结束：仅按唯一归属令牌 worktree_job_id（或已绑定的 job_id）定位，严禁按路径或 job_id===null 猜测。
+      const routing = value.context?.routing ?? {};
+      const wjId = routing.worktree_job_id || value.context?.worktree_job_id || null;
+      const slot = wjId
+        ? findSlotByOwner(wjId, routing.worktree_repo ?? null)
+        : findSlotByJob(jobId, routing.worktree_repo ?? null);
+      if (!slot) {
+        // 旧模式 conv_wt 写单结束时，顺带重试同仓库对话分支上被 conv_writer_running 阻塞的 per-job 并回（第 9 条）。
+        const legacyRepo = routing.worktree_repo || value.context?.worktree_repo;
+        const legacyBranch = routing.worktree_branch || value.context?.worktree_branch;
+        if (legacyRepo) settledRepo = legacyRepo;
+        if (legacyRepo && !wjId && repoJobSlots(legacyRepo).some(s => s.status === 'merge_blocked')) {
+          await withRepoLock(legacyRepo, () => retryBlockedMerges(legacyRepo, legacyBranch)).catch(() => {});
+        }
+        return undefined;
+      }
+      settledRepo = slot.repo;
+
+      return await withRepoLock(slot.repo, async () => {
+        const cur = repoJobSlots(slot.repo).find(s => s.slot_id === slot.slot_id);
+        if (!cur) return undefined;
+        // 进锁复核归属令牌与状态：不符立即跳过。
+        if (wjId) {
+          if (cur.owner !== wjId) return undefined;
+        } else {
+          if (!cur.job_id || cur.job_id !== jobId) return undefined;
+        }
+        if (cur.job_id && cur.job_id !== jobId) return undefined;
+        // 幂等回执：若本单已在后台对账/此前结算中进入 conflict / merge_error / commit_error，再次查询时仍返回完整指引并跳过 autoVerify。
+        if (cur.status === 'conflict') {
+          const fileList = (cur.conflict_files ?? []).join('、') || '（见 git status）';
+          return {
+            skipAutoVerify: true,
+            line: `任务 ${jobId} 并回对话分支 ${cur.conv_branch} 发生冲突（冲突文件：${fileList}）。对话工作区 ${cur.conv_path} 与原仓库均未修改，提交（${(value.worktree_commit || cur.commit || '已提交').slice(0, 8)}）与冲突现场已完整保留在独立 worktree ${cur.path}（分支 ${cur.branch}）。` +
+              `下一步：① 派一单解冲突 codex_run（write: true, cwd: ${JSON.stringify(cur.path)}, scope: ${JSON.stringify(cur.conflict_files ?? [])}）或直接对 ${jobId} 调 codex_continue（resolution 写明解决冲突、保留双方意图并清除冲突标记），完成后会自动重新并回 ${cur.conv_branch}；② 若决定放弃本单改动，必须征得用户明确同意，插件绝不自动删弃。`,
+          };
+        }
+        if (cur.status === 'merge_error') {
+          return {
+            skipAutoVerify: true,
+            line: `任务 ${jobId} 并回对话分支 ${cur.conv_branch} 出错。工作区 ${cur.path}（分支 ${cur.branch}）已完整保留，未丢改动；请用 codex_worktree action=status 排查。`,
+          };
+        }
+        if (cur.status === 'retained' && cur.retained_reason === 'commit_error') {
+          return {
+            skipAutoVerify: true,
+            line: `任务 ${jobId} 在独立 worktree（${cur.path}）提交失败${value.worktree_commit_error ? `：${value.worktree_commit_error}` : ''}。槽位已保留，未并回 ${cur.conv_branch}。`,
+          };
+        }
+        if (!['in_use', 'start_unconfirmed', 'merge_blocked'].includes(cur.status)) return undefined;
+
+        if (value.status === 'completed') {
+          if (value.worktree_commit_error) {
+            saveJobSlot({ ...cur, job_id: jobId, status: 'retained', retained_reason: 'commit_error' });
+            return {
+              skipAutoVerify: true,
+              line: `任务 ${jobId} 在独立 worktree（${cur.path}）提交失败：${value.worktree_commit_error}。槽位已保留，未并回 ${cur.conv_branch}。`,
+            };
+          }
+          const merged = await mergeJobToConv({
+            repo: cur.repo, convPath: cur.conv_path, convBranch: cur.conv_branch,
+            jobPath: cur.path, jobBranch: cur.branch, jobId, jobBase: cur.base,
+            hasActiveConvWriter: () => hasRunningConvWriter(cur.conv_path, jobId),
+          }).catch(error => ({ status: 'merge_error', message: error.message }));
+
+          if (merged.status === 'merged' || merged.status === 'nothing') {
+            const commit = value.worktree_commit || merged.commit || cur.commit;
+            const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
+            const recycled = await recycleJobWorktree({
+              repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
+              convBranch: cur.conv_branch, jobBranch: cur.branch, keepCommit: commit,
+              links: cur.links ?? [], isRunning: false, activeVerifications,
+            }).catch(error => ({ status: 'retained', reason: error.message }));
+            saveJobSlot({
+              ...cur,
+              commit,
+              merge_status: merged.status,
+              conflict_files: [],
+              verify_job_ids: activeVerifications,
+              status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
+              ...(recycled.status === 'idle'
+                ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: jobId, job_id: null, branch: null, retained_reason: '' }
+                : { job_id: jobId, retained_reason: recycled.reason || 'recycle_blocked' }),
+            });
+            await retryBlockedMerges(cur.repo, cur.conv_branch);
+            await shrinkIdlePool(cur.repo);
+            const line = merged.status === 'merged'
+              ? `已将任务 ${jobId} 的 ${merged.commits} 个提交并回对话分支 ${cur.conv_branch}（${merged.fast_forward ? '快进' : '合并'}提交 ${merged.commit.slice(0, 8)}）。`
+              : undefined;
+            return { line };
+          }
+          if (merged.status === 'conflict') {
+            saveJobSlot({
+              ...cur, job_id: jobId, commit: value.worktree_commit || cur.commit,
+              status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [], merge_status: 'conflict',
+            });
+            const fileList = (merged.files ?? []).join('、') || '（见 git status）';
+            return {
+              skipAutoVerify: true,
+              line: `任务 ${jobId} 并回对话分支 ${cur.conv_branch} 发生冲突（冲突文件：${fileList}）。对话工作区 ${cur.conv_path} 与原仓库均未修改，提交（${(value.worktree_commit || '已提交').slice(0, 8)}）与冲突现场已完整保留在独立 worktree ${cur.path}（分支 ${cur.branch}）。` +
+                `下一步：① 派一单解冲突 codex_run（write: true, cwd: ${JSON.stringify(cur.path)}, scope: ${JSON.stringify(merged.files ?? [])}）或直接对 ${jobId} 调 codex_continue（resolution 写明解决冲突、保留双方意图并清除冲突标记），完成后会自动重新并回 ${cur.conv_branch}；② 若决定放弃本单改动，必须征得用户明确同意，插件绝不自动删弃。`,
+            };
+          }
+          if (merged.status === 'blocked') {
+            saveJobSlot({
+              ...cur, job_id: jobId, commit: value.worktree_commit || cur.commit,
+              status: 'merge_blocked', retained_reason: merged.reason || 'blocked', merge_status: 'blocked',
+            });
+            return {
+              line: `任务 ${jobId} 暂未能并回对话分支 ${cur.conv_branch}（原因：${merged.reason}${merged.message ? `，${merged.message}` : ''}）。` +
+                `提交已安全保留在 ${cur.path}（分支 ${cur.branch}），未丢失任何改动；条件恢复后会自动补并，也可用 codex_worktree action=merge 重试。`,
+            };
+          }
+          saveJobSlot({
+            ...cur, job_id: jobId, commit: value.worktree_commit || cur.commit,
+            status: 'merge_error', retained_reason: 'merge_error', conflict_files: merged.files ?? [], merge_status: 'merge_error',
+          });
+          return {
+            skipAutoVerify: true,
+            line: `任务 ${jobId} 并回对话分支 ${cur.conv_branch} 出错：${merged.message || '未知错误'}。工作区 ${cur.path}（分支 ${cur.branch}）已完整保留，未丢改动；请用 codex_worktree action=status 排查。`,
+          };
+        }
+
+        // 失败 / 取消单：按 5 项安全不变量检查——若有未提交脏改动自动 retained(dirty)，零改动才安全回池。
+        const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
+        const recycled = await recycleJobWorktree({
+          repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
+          convBranch: cur.conv_branch, jobBranch: cur.branch, links: cur.links ?? [],
+          isRunning: false, activeVerifications,
+        }).catch(error => ({ status: 'retained', reason: error.message }));
+        if (recycled.status === 'idle') {
+          saveJobSlot({
+            ...cur, status: 'idle', owner: null, previous_owner: null, worktree_job_id: null,
+            last_job_id: jobId, job_id: null, branch: null, retained_reason: '', verify_job_ids: activeVerifications,
+          });
+        } else if (recycled.reason === 'verifying') {
+          saveJobSlot({ ...cur, job_id: jobId, status: 'verifying', retained_reason: '', verify_job_ids: activeVerifications });
+        } else {
+          saveJobSlot({ ...cur, job_id: jobId, status: 'retained', retained_reason: recycled.reason || 'dirty', verify_job_ids: activeVerifications });
+        }
+        return undefined;
+      });
+    })();
+
+    settlingJobWorktrees.set(jobId, run);
+    try {
+      const outcome = await run;
+      if (!fromReconcile && settledRepo) {
+        await reconcileJobSlots({ repos: [settledRepo] }).catch(() => {});
+      }
+      return outcome;
+    } finally {
+      if (settlingJobWorktrees.get(jobId) === run) settlingJobWorktrees.delete(jobId);
+    }
+  }
+
+  // 为 per-job 已提交写单准备只读隔离核验槽位：快路径只借 status==='idle' 且 HEAD===commit 的槽位，锁内标为 verifying 并写上 owner。
+  async function prepareVerifySlot(source) {
+    if (!jobWorktreesFile || !source?.worktree_commit) return null;
+    const routing = source.context?.routing ?? {};
+    const repo = routing.worktree_repo;
+    const isPerJob = Boolean(routing.worktree_job_id);
+    if (!repo || !isPerJob) return null;
+
+    const verifyOwner = `v-${randomUUID().replace(/-/g, '').slice(0, 8)}`;
+    const pendingToken = `pending-${verifyOwner}`;
+    const { checked, slotRecord } = await withRepoLock(repo, async () => {
+      const existingSlots = repoJobSlots(repo);
+      // 仅优先尝试处于 idle 且无 owner、HEAD 可能正好是目标提交的槽位；绝不碰非 idle 槽位。
+      const preferredSlot = existingSlots.find(s =>
+        s.status === 'idle' && !s.owner && !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) &&
+        ((routing.worktree_path && s.path && sameRealPath(s.path, routing.worktree_path)) || s.commit === source.worktree_commit));
+      const res = await checkoutVerifyWorktree({
+        repo, root: cfg.worktree.root, commit: source.worktree_commit,
+        existingSlots, preferredSlot, deferSync: true,
+      });
+      const prev = existingSlots.find(s => s.slot_id === res.slot_id);
+      const record = saveJobSlot({
+        ...(prev ?? {}),
+        slot_id: res.slot_id,
+        path: res.path,
+        repo,
+        status: 'verifying',
+        owner: verifyOwner,
+        previous_owner: null,
+        session_owner: source.context?.owner ?? prev?.session_owner ?? null,
+        worktree_job_id: null,
+        job_id: null,
+        branch: null,
+        conv_branch: routing.worktree_conv_branch ?? prev?.conv_branch ?? null,
+        conv_path: routing.worktree_lock_base ?? prev?.conv_path ?? null,
+        commit: res.commit,
+        verify_job_ids: [...new Set([...(prev?.verify_job_ids ?? []), pendingToken])],
+        links: res.links ?? prev?.links ?? [],
+        retained_reason: '',
+      });
+      markActiveDispatchSlot(repo, res.slot_id, verifyOwner);
+      return { checked: res, slotRecord: record };
+    });
+
+    if (checked.needs_sync) {
+      try {
+        const synced = await syncIgnored(repo, checked.path, checked.links ?? []);
+        // 锁外 syncIgnored 完成后，必须进锁重读最新槽位记录并核对 owner/status，只更新 links，绝不覆盖 verify_job_ids。
+        await withRepoLock(repo, () => {
+          const cur = repoJobSlots(repo).find(s => s.slot_id === slotRecord.slot_id);
+          if (!cur || cur.owner !== verifyOwner || cur.status !== 'verifying') return;
+          saveJobSlot({ ...cur, links: synced.links });
+        });
+      } catch (error) {
+        await releaseVerifySlot({ repo, slot_id: slotRecord.slot_id, path: checked.path, verifyOwner, pendingToken }, { confirmedNotStarted: true });
+        throw error;
+      }
+    }
+
+    return {
+      repo,
+      slot_id: slotRecord.slot_id,
+      path: checked.path,
+      cwd: checked.path,
+      verifyOwner,
+      pendingToken,
+      routing: {
+        worktree_verify_commit: checked.commit,
+        worktree_repo: repo,
+        worktree_path: checked.path,
+        worktree_verify_slot: checked.slot_id,
+        worktree_verify_owner: verifyOwner,
+      },
+    };
+  }
+
+  async function bindVerifySlot(verifySlot, started) {
+    if (!verifySlot || !started?.job_id) return;
+    await withRepoLock(verifySlot.repo, () => {
+      const cur = repoJobSlots(verifySlot.repo).find(s => s.slot_id === verifySlot.slot_id);
+      if (!cur || cur.owner !== verifySlot.verifyOwner || cur.status !== 'verifying') return;
+      const ids = [...new Set([...(cur.verify_job_ids ?? []).filter(id => id !== verifySlot.pendingToken), started.job_id])];
+      saveJobSlot({ ...cur, verify_job_ids: ids, retained_reason: '' });
+      clearActiveDispatchSlot(verifySlot.repo, verifySlot.slot_id, verifySlot.verifyOwner);
+    }).catch(() => {});
+  }
+
+  async function markVerifySlotStartUnconfirmed(verifySlot, { jobId = null, reason = 'start_unconfirmed' } = {}) {
+    if (!verifySlot) return;
+    await withRepoLock(verifySlot.repo, () => {
+      const cur = repoJobSlots(verifySlot.repo).find(s => s.slot_id === verifySlot.slot_id);
+      if (!cur || cur.owner !== verifySlot.verifyOwner || cur.status !== 'verifying') return;
+      const prevIds = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
+      const ids = jobId
+        ? [...new Set([...prevIds.filter(id => id !== verifySlot.pendingToken), jobId])]
+        : [...new Set([...prevIds, verifySlot.pendingToken])];
+      saveJobSlot({ ...cur, verify_job_ids: ids, retained_reason: reason });
+      clearActiveDispatchSlot(verifySlot.repo, verifySlot.slot_id, verifySlot.verifyOwner);
+    }).catch(() => {});
+  }
+
+  async function releaseVerifySlot(verifySlot, { jobId = null, confirmedNotStarted = false, confirmedTerminal = null } = {}) {
+    if (!verifySlot) return;
+    const terminalOk = Boolean(
+      confirmedNotStarted ||
+      (confirmedTerminal && !isStartOutcomeUnknown(confirmedTerminal) && ['completed', 'failed', 'cancelled'].includes(confirmedTerminal.status)),
+    );
+    if (!terminalOk) {
+      await markVerifySlotStartUnconfirmed(verifySlot, { jobId: jobId ?? confirmedTerminal?.job_id ?? null, reason: 'unconfirmed_release' });
+      return;
+    }
+    await withRepoLock(verifySlot.repo, async () => {
+      const cur = repoJobSlots(verifySlot.repo).find(s => s.slot_id === verifySlot.slot_id);
+      if (!cur || cur.owner !== verifySlot.verifyOwner || cur.status !== 'verifying') return;
+      const removeSet = new Set([verifySlot.pendingToken, ...(jobId ? [jobId] : [])]);
+      const ids = (cur.verify_job_ids ?? []).filter(id => !removeSet.has(id));
+      if (ids.length) {
+        saveJobSlot({ ...cur, verify_job_ids: ids });
+        clearActiveDispatchSlot(verifySlot.repo, verifySlot.slot_id, verifySlot.verifyOwner);
+        return;
+      }
+      const recycled = await recycleJobWorktree({
+        repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
+        convBranch: cur.conv_branch, jobBranch: cur.branch, keepCommit: cur.commit,
+        links: cur.links ?? [], isRunning: false, activeVerifications: [],
+      }).catch(error => ({ status: 'retained', reason: error.message }));
+      saveJobSlot({
+        ...cur, verify_job_ids: [],
+        status: recycled.status === 'idle' ? 'idle' : 'retained',
+        ...(recycled.status === 'idle'
+          ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '' }
+          : { retained_reason: recycled.reason || 'recycle_blocked' }),
+      });
+      clearActiveDispatchSlot(verifySlot.repo, verifySlot.slot_id, verifySlot.verifyOwner);
+    }).catch(() => {});
+  }
+
+  // 统一槽位对账函数：覆盖所有非 idle 槽位（in_use / start_unconfirmed / verifying / retained / merge_blocked / merge_error）
+  // 以及启动时的未登记 _j/* 孤儿目录。
+  // 防竞态：记录对账开始时的变更序号 reconcileStartSeq、时间戳 reconcileStartedAt，以及进程内 activeDispatchSlots；
+  // 锁内判定时，凡是对账开始后被改写或正在派发中的槽位一律跳过，绝不与派单抢槽位。
+  async function reconcileJobSlots({ repos = null, includeOrphans = false, signal = undefined } = {}) {
+    if (!jobWorktreesFile || !cfg.worktree.repos.length) return;
+    const targetRepos = (repos ?? cfg.worktree.repos).filter(r => r && existsSync(r));
+    if (!targetRepos.length) return;
+    if (!includeOrphans) {
+      const hasNonIdle = targetRepos.some(r => repoJobSlots(r).some(s => s.status !== 'idle'));
+      if (!hasNonIdle) return;
+    }
+
+    const executePass = async () => {
+      const reconcileStartSeq = slotMutationSeq;
+      const reconcileStartedAt = Date.now();
+      const isSlotTouchedOrDispatching = (slot) => {
+        const key = canonicalSlotKey(slot.repo, slot.slot_id);
+        if (slot.owner && activeDispatchSlots.get(key) === slot.owner) return true;
+        if ((slotSeqByKey.get(key) ?? 0) > reconcileStartSeq) return true;
+        if ((Date.parse(slot.updated_at || 0) || 0) > reconcileStartedAt) return true;
+        return false;
+      };
+
+      // 1. 锁外快照非 idle 槽位，按 job_id 精确查询 runner 状态，仅在存在无 job_id / pending 核验 / 孤儿检查时拉取分页列表。
+      const snapshotNonIdle = targetRepos.flatMap(r => repoJobSlots(r).filter(s => s.status !== 'idle'));
+      if (!includeOrphans && !snapshotNonIdle.length) return;
+
+      const jobIdsToQuery = new Set();
+      let needRunningList = Boolean(includeOrphans);
+      let needAllList = false;
+      for (const s of snapshotNonIdle) {
+        if (s.job_id) jobIdsToQuery.add(s.job_id);
+        if (Array.isArray(s.verify_job_ids)) {
+          for (const vid of s.verify_job_ids) {
+            if (typeof vid !== 'string' || !vid) continue;
+            if (vid.startsWith('pending-')) {
+              needRunningList = true;
+              needAllList = true;
+            } else {
+              jobIdsToQuery.add(vid);
+            }
+          }
+        }
+        if (['in_use', 'start_unconfirmed'].includes(s.status) && !s.job_id) {
+          needRunningList = true;
+          if (s.owner) needAllList = true;
+        }
+        if (s.status === 'verifying' && (!Array.isArray(s.verify_job_ids) || !s.verify_job_ids.length)) {
+          needRunningList = true;
+        }
+        if (s.status === 'retained') {
+          needRunningList = true;
+        }
+      }
+
+      const jobStatusById = new Map();
+      for (const id of jobIdsToQuery) {
+        const st = await conductor.waitJob(id, 0, signal).catch(() => undefined);
+        if (st) jobStatusById.set(id, st);
+      }
+
+      const runningRes = needRunningList ? await listAllRunnerJobs({ status: 'running' }, signal, { limit: 500 }) : null;
+      const runnerRunningComplete = Boolean(runningRes?.ok && runningRes?.complete);
+      const runningJobs = runningRes?.ok
+        ? runningRes.jobs.filter(j => (j.execution_status ?? j.status) === 'running') : [];
+
+      const allRes = needAllList ? await listAllRunnerJobs({}, signal, { limit: 500 }) : null;
+      const runnerAllComplete = Boolean(allRes?.ok && allRes?.complete);
+      const allJobs = allRes?.ok ? allRes.jobs : [];
+
+      const pathMatchesSlot = (p, slotPath) => typeof p === 'string' && slotPath && withinReal(p, slotPath);
+      const findRunningForSlot = (slotPath, slotOwner, slotJobId) => runningJobs.find(j =>
+        (slotJobId && j.job_id === slotJobId) ||
+        (slotOwner && (
+          j.context?.worktree_job_id === slotOwner ||
+          j.context?.routing?.worktree_job_id === slotOwner ||
+          j.context?.worktree_verify_owner === slotOwner ||
+          j.context?.routing?.worktree_verify_owner === slotOwner
+        )) ||
+        (slotPath && (
+          pathMatchesSlot(j.cwd, slotPath) ||
+          pathMatchesSlot(j.context?.worktree_path, slotPath) ||
+          pathMatchesSlot(j.context?.routing?.worktree_path, slotPath)
+        )));
+
+      const findVerifyMatch = (vOwner, slotPath) => {
+        const byOwner = (list) => list.find(j =>
+          vOwner && (j.context?.worktree_verify_owner === vOwner || j.context?.routing?.worktree_verify_owner === vOwner));
+        const exact = byOwner(runningJobs) || byOwner(allJobs);
+        if (exact) return exact;
+        if (!slotPath) return undefined;
+        return runningJobs.find(j =>
+          j.context?.verification_of && (
+            pathMatchesSlot(j.cwd, slotPath) ||
+            pathMatchesSlot(j.context?.worktree_path, slotPath) ||
+            pathMatchesSlot(j.context?.routing?.worktree_path, slotPath)
+          ));
+      };
+
+      for (const repo of targetRepos) {
+        if (!existsSync(repo)) continue;
+        const toSettle = [];
+        await withRepoLock(repo, async () => {
+          let didRecycle = false;
+
+          // 1. 扫描未登记的 _j/* 孤儿目录（仅在 includeOrphans=true 时执行）：分页取全运行列表，无法确认或在跑时绝不回收。
+          if (includeOrphans) {
+            const registered = await listRegisteredJobWorktrees(repo, cfg.worktree.root).catch(() => []);
+            const known = repoJobSlots(repo);
+            const knownIds = new Set(known.map(s => s.slot_id));
+            for (const orphan of registered) {
+              if (knownIds.has(orphan.slot_id)) continue;
+              const convBranch = orphan.branch?.startsWith('job/')
+                ? `conv/${orphan.branch.split('/')[1]}` : null;
+              if (!runnerRunningComplete) {
+                saveJobSlot({
+                  slot_id: orphan.slot_id, path: orphan.path, repo,
+                  status: 'retained', owner: `orphan-${orphan.slot_id}`, session_owner: null,
+                  conv_branch: convBranch, conv_path: null, job_id: null, worktree_job_id: null,
+                  branch: orphan.branch || null, verify_job_ids: [], links: [], retained_reason: 'orphan:runner_unavailable',
+                });
+                continue;
+              }
+              const runningMatch = findRunningForSlot(orphan.path, null, null);
+              if (runningMatch) {
+                if (runningMatch.context?.verification_of) {
+                  const vOwner = runningMatch.context?.worktree_verify_owner || runningMatch.context?.routing?.worktree_verify_owner || `v-orphan-${runningMatch.job_id}`;
+                  saveJobSlot({
+                    slot_id: orphan.slot_id, path: orphan.path, repo,
+                    status: 'verifying', owner: vOwner,
+                    session_owner: runningMatch.context?.owner ?? null,
+                    conv_branch: runningMatch.context?.worktree_conv_branch || runningMatch.context?.routing?.worktree_conv_branch || convBranch,
+                    conv_path: runningMatch.context?.worktree_lock_base || runningMatch.context?.routing?.worktree_lock_base || null,
+                    job_id: null, worktree_job_id: null,
+                    branch: orphan.branch || null, verify_job_ids: [runningMatch.job_id], links: [], retained_reason: '',
+                  });
+                } else {
+                  const matchWj = runningMatch.context?.worktree_job_id || runningMatch.context?.routing?.worktree_job_id || null;
+                  saveJobSlot({
+                    slot_id: orphan.slot_id, path: orphan.path, repo,
+                    status: 'in_use', owner: matchWj || `orphan-${runningMatch.job_id}`,
+                    session_owner: runningMatch.context?.owner ?? null,
+                    conv_branch: runningMatch.context?.worktree_conv_branch || runningMatch.context?.routing?.worktree_conv_branch || convBranch,
+                    conv_path: runningMatch.context?.worktree_lock_base || runningMatch.context?.routing?.worktree_lock_base || null,
+                    job_id: runningMatch.job_id, worktree_job_id: matchWj,
+                    branch: orphan.branch || null, verify_job_ids: [], links: [], retained_reason: '',
+                  });
+                }
+                continue;
+              }
+              const recycled = await recycleJobWorktree({
+                repo, slotPath: orphan.path, convBranch, jobBranch: orphan.branch || null, isRunning: false,
+              }).catch(error => ({ status: 'retained', reason: error.message }));
+              saveJobSlot({
+                slot_id: orphan.slot_id, path: orphan.path, repo,
+                status: recycled.status === 'idle' ? 'idle' : 'retained',
+                owner: recycled.status === 'idle' ? null : `orphan-${orphan.slot_id}`,
+                session_owner: null, conv_branch: convBranch, conv_path: null, job_id: null, worktree_job_id: null,
+                branch: recycled.status === 'idle' ? null : (orphan.branch || null),
+                verify_job_ids: [], links: [], retained_reason: recycled.status === 'idle' ? '' : `orphan:${recycled.reason || 'unsafe'}`,
+              });
+              if (recycled.status === 'idle') didRecycle = true;
+            }
+          }
+
+          // 2. 核对所有非 idle 槽位（跳过对账开始后被改动或正在派发中的槽位）。
+          for (const slot of repoJobSlots(repo)) {
+            if (slot.status === 'idle' || slot.status === 'conflict') continue;
+            if (isSlotTouchedOrDispatching(slot)) continue;
+
+            // (A) in_use / start_unconfirmed
+            if (['in_use', 'start_unconfirmed'].includes(slot.status)) {
+              if (slot.job_id) {
+                const st = jobStatusById.get(slot.job_id);
+                if (!st) continue;
+                if (st.error_kind === 'unknown_job') {
+                  const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
+                  const recycled = await recycleJobWorktree({
+                    repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
+                    convBranch: slot.conv_branch, jobBranch: slot.branch, links: slot.links ?? [],
+                    isRunning: false, activeVerifications,
+                  }).catch(error => ({ status: 'retained', reason: error.message }));
+                  saveJobSlot({
+                    ...slot,
+                    status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
+                    verify_job_ids: activeVerifications,
+                    ...(recycled.status === 'idle'
+                      ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '' }
+                      : { retained_reason: recycled.reason || 'unknown_job' }),
+                  });
+                  if (recycled.status === 'idle') didRecycle = true;
+                } else if ((st.execution_status ?? st.status) === 'running') {
+                  if (slot.status !== 'in_use') saveJobSlot({ ...slot, status: 'in_use', retained_reason: '' });
+                } else if (['completed', 'failed', 'cancelled'].includes(st.status) && !isStartOutcomeUnknown(st)) {
+                  toSettle.push(st);
+                }
+                continue;
+              }
+              // slot.job_id 为 null：先查运行列表，再查全量分页历史。
+              const runningMatch = findRunningForSlot(slot.path, slot.owner, null);
+              if (runningMatch) {
+                saveJobSlot({ ...slot, status: 'in_use', job_id: runningMatch.job_id, retained_reason: '' });
+                continue;
+              }
+              if (slot.owner) {
+                const matched = allJobs.find(j =>
+                  j.context?.worktree_job_id === slot.owner || j.context?.routing?.worktree_job_id === slot.owner);
+                if (matched) {
+                  if ((matched.execution_status ?? matched.status) === 'running') {
+                    saveJobSlot({ ...slot, status: 'in_use', job_id: matched.job_id, retained_reason: '' });
+                  } else if (['completed', 'failed', 'cancelled'].includes(matched.status) && !isStartOutcomeUnknown(matched)) {
+                    saveJobSlot({ ...slot, job_id: matched.job_id });
+                    toSettle.push(matched);
+                  } else if (matched.job_id) {
+                    saveJobSlot({ ...slot, job_id: matched.job_id });
+                  }
+                } else if (runnerRunningComplete && runnerAllComplete) {
+                  const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
+                  const recycled = await recycleJobWorktree({
+                    repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
+                    convBranch: slot.conv_branch, jobBranch: slot.branch, links: slot.links ?? [],
+                    isRunning: false, activeVerifications,
+                  }).catch(error => ({ status: 'retained', reason: error.message }));
+                  saveJobSlot({
+                    ...slot,
+                    status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
+                    verify_job_ids: activeVerifications,
+                    ...(recycled.status === 'idle'
+                      ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '' }
+                      : { retained_reason: recycled.reason || 'unstarted_dirty' }),
+                  });
+                  if (recycled.status === 'idle') didRecycle = true;
+                }
+              }
+              continue;
+            }
+
+            // (B) verifying：按 verify_job_ids 逐项核对真实状态（含 pending-v-... 占位），全部确认终态或未启动才释放。
+            if (slot.status === 'verifying') {
+              const ids = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
+              if (!ids.length) {
+                if (!runnerRunningComplete) continue;
+                const runningMatch = findRunningForSlot(slot.path, slot.owner, null);
+                if (runningMatch) {
+                  saveJobSlot({ ...slot, verify_job_ids: [runningMatch.job_id], retained_reason: '' });
+                  continue;
+                }
+              }
+              const remaining = [];
+              let changed = false;
+              for (const entryId of ids) {
+                if (typeof entryId !== 'string' || !entryId) { changed = true; continue; }
+                if (entryId.startsWith('pending-')) {
+                  const vOwner = entryId.slice('pending-'.length) || slot.owner;
+                  const matched = findVerifyMatch(vOwner, slot.path);
+                  if (matched) {
+                    if ((matched.execution_status ?? matched.status) === 'running') {
+                      remaining.push(matched.job_id);
+                      changed = true;
+                    } else if (['completed', 'failed', 'cancelled'].includes(matched.status) && !isStartOutcomeUnknown(matched)) {
+                      changed = true;
+                    } else {
+                      remaining.push(matched.job_id || entryId);
+                      if (matched.job_id && matched.job_id !== entryId) changed = true;
+                    }
+                  } else if (runnerRunningComplete && runnerAllComplete) {
+                    changed = true;
+                  } else {
+                    remaining.push(entryId);
+                  }
+                } else {
+                  const st = jobStatusById.get(entryId);
+                  if (st?.error_kind === 'unknown_job') {
+                    changed = true;
+                  } else if (st && ['completed', 'failed', 'cancelled'].includes(st.status) && !isStartOutcomeUnknown(st)) {
+                    changed = true;
+                  } else {
+                    remaining.push(entryId);
+                  }
+                }
+              }
+              const deduped = [...new Set(remaining)];
+              if (deduped.length) {
+                if (changed) {
+                  saveJobSlot({
+                    ...slot,
+                    verify_job_ids: deduped,
+                    retained_reason: deduped.some(id => id.startsWith('pending-')) ? (slot.retained_reason || '') : '',
+                  });
+                }
+                continue;
+              }
+              const recycled = await recycleJobWorktree({
+                repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
+                convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit,
+                links: slot.links ?? [], isRunning: false, activeVerifications: [],
+              }).catch(error => ({ status: 'retained', reason: error.message }));
+              saveJobSlot({
+                ...slot,
+                verify_job_ids: [],
+                status: recycled.status === 'idle' ? 'idle' : 'retained',
+                ...(recycled.status === 'idle'
+                  ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '' }
+                  : { retained_reason: recycled.reason || 'recycle_blocked' }),
+              });
+              if (recycled.status === 'idle') didRecycle = true;
+              continue;
+            }
+
+            // (C) merge_blocked：确认无运行任务后重试并回。
+            if (slot.status === 'merge_blocked') {
+              const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
+              if (st && (st.execution_status ?? st.status) === 'running') continue;
+              const merged = await mergeJobToConv({
+                repo: slot.repo, convPath: slot.conv_path, convBranch: slot.conv_branch,
+                jobPath: slot.path, jobBranch: slot.branch, jobId: slot.job_id, jobBase: slot.base,
+                hasActiveConvWriter: () => hasRunningConvWriter(slot.conv_path, slot.job_id, signal),
+              }).catch(() => null);
+              if (!merged) continue;
+              if (merged.status === 'conflict') {
+                saveJobSlot({ ...slot, status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [], merge_status: 'conflict' });
+              } else if (['merged', 'nothing'].includes(merged.status)) {
+                const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
+                const recycled = await recycleJobWorktree({
+                  repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
+                  convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit || merged.commit,
+                  links: slot.links ?? [], isRunning: false, activeVerifications,
+                }).catch(error => ({ status: 'retained', reason: error.message }));
+                saveJobSlot({
+                  ...slot,
+                  merge_status: merged.status,
+                  commit: slot.commit || merged.commit || null,
+                  verify_job_ids: activeVerifications,
+                  status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
+                  ...(recycled.status === 'idle'
+                    ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: slot.job_id, job_id: null, branch: null, retained_reason: '' }
+                    : { retained_reason: recycled.reason || 'recycle_blocked' }),
+                });
+                if (recycled.status === 'idle') didRecycle = true;
+              }
+              continue;
+            }
+
+            // (D) merge_error：若磁盘干净且已无未并回提交则回收；若仍有未并回提交则尝试重新并回。
+            if (slot.status === 'merge_error') {
+              const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
+              if (st && (st.execution_status ?? st.status) === 'running') continue;
+              const disk = await jobWorktreeStatus(slot).catch(() => null);
+              if (!disk || disk.unknown || disk.in_progress || disk.dirty !== 0) continue;
+              if (!slot.branch || disk.ahead === 0) {
+                const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
+                const recycled = await recycleJobWorktree({
+                  repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
+                  convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit,
+                  links: slot.links ?? [], isRunning: false, activeVerifications,
+                }).catch(error => ({ status: 'retained', reason: error.message }));
+                if (recycled.status === 'idle') {
+                  saveJobSlot({
+                    ...slot, status: 'idle', owner: null, previous_owner: null, worktree_job_id: null,
+                    last_job_id: slot.job_id ?? slot.last_job_id ?? null, job_id: null, branch: null, retained_reason: '', verify_job_ids: activeVerifications,
+                  });
+                  didRecycle = true;
+                }
+              } else if (slot.conv_path && slot.conv_branch && slot.branch) {
+                const merged = await mergeJobToConv({
+                  repo: slot.repo, convPath: slot.conv_path, convBranch: slot.conv_branch,
+                  jobPath: slot.path, jobBranch: slot.branch, jobId: slot.job_id, jobBase: slot.base,
+                  hasActiveConvWriter: () => hasRunningConvWriter(slot.conv_path, slot.job_id, signal),
+                }).catch(() => null);
+                if (merged?.status === 'conflict') {
+                  saveJobSlot({ ...slot, status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [], merge_status: 'conflict' });
+                } else if (merged?.status === 'blocked') {
+                  saveJobSlot({ ...slot, status: 'merge_blocked', retained_reason: merged.reason || 'blocked', merge_status: 'blocked' });
+                } else if (merged && ['merged', 'nothing'].includes(merged.status)) {
+                  const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
+                  const recycled = await recycleJobWorktree({
+                    repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
+                    convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit || merged.commit,
+                    links: slot.links ?? [], isRunning: false, activeVerifications,
+                  }).catch(error => ({ status: 'retained', reason: error.message }));
+                  saveJobSlot({
+                    ...slot, merge_status: merged.status, commit: slot.commit || merged.commit || null,
+                    verify_job_ids: activeVerifications,
+                    status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
+                    ...(recycled.status === 'idle'
+                      ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: slot.job_id, job_id: null, branch: null, retained_reason: '' }
+                      : { retained_reason: recycled.reason || 'recycle_blocked' }),
+                  });
+                  if (recycled.status === 'idle') didRecycle = true;
+                }
+              }
+              continue;
+            }
+
+            // (E) retained：覆盖 orphan:runner_unavailable、owner===null 干净槽位（close 瞬时失败残留）以及已清理干净的保留槽位。
+            if (slot.status === 'retained') {
+              const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
+              if (activeVerifications.length) continue;
+              if (slot.job_id) {
+                const st = jobStatusById.get(slot.job_id);
+                if (!st) continue;
+                if (st.error_kind !== 'unknown_job') {
+                  if ((st.execution_status ?? st.status) === 'running') continue;
+                  if (!['completed', 'failed', 'cancelled'].includes(st.status) || isStartOutcomeUnknown(st)) continue;
+                }
+              } else {
+                if (!runnerRunningComplete) continue;
+                const runningMatch = findRunningForSlot(slot.path, slot.owner, null);
+                if (runningMatch) {
+                  if (slot.retained_reason?.startsWith('orphan:')) {
+                    if (runningMatch.context?.verification_of) {
+                      const vOwner = runningMatch.context?.worktree_verify_owner || runningMatch.context?.routing?.worktree_verify_owner || `v-orphan-${runningMatch.job_id}`;
+                      saveJobSlot({ ...slot, status: 'verifying', owner: vOwner, verify_job_ids: [runningMatch.job_id], retained_reason: '' });
+                    } else {
+                      const matchWj = runningMatch.context?.worktree_job_id || runningMatch.context?.routing?.worktree_job_id || null;
+                      saveJobSlot({
+                        ...slot,
+                        status: 'in_use',
+                        owner: matchWj || `orphan-${runningMatch.job_id}`,
+                        session_owner: runningMatch.context?.owner ?? slot.session_owner ?? null,
+                        conv_branch: runningMatch.context?.worktree_conv_branch || runningMatch.context?.routing?.worktree_conv_branch || slot.conv_branch,
+                        conv_path: runningMatch.context?.worktree_lock_base || runningMatch.context?.routing?.worktree_lock_base || slot.conv_path,
+                        job_id: runningMatch.job_id,
+                        worktree_job_id: matchWj,
+                        retained_reason: '',
+                      });
+                    }
+                  }
+                  continue;
+                }
+              }
+              const recycled = await recycleJobWorktree({
+                repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
+                convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit,
+                links: slot.links ?? [], isRunning: false, activeVerifications: [],
+              }).catch(error => ({ status: 'retained', reason: error.message }));
+              if (recycled.status === 'idle') {
+                if (!existsSync(slot.path)) {
+                  deleteJobSlotRecord(slot.repo, slot.slot_id);
+                } else {
+                  saveJobSlot({
+                    ...slot,
+                    status: 'idle', owner: null, previous_owner: null, worktree_job_id: null,
+                    last_job_id: slot.job_id ?? slot.last_job_id ?? null, job_id: null, branch: null,
+                    verify_job_ids: [], retained_reason: '',
+                  });
+                }
+                didRecycle = true;
+              } else if (slot.retained_reason === 'orphan:runner_unavailable') {
+                saveJobSlot({ ...slot, retained_reason: `orphan:${recycled.reason || 'unsafe'}` });
+              }
+            }
+          }
+
+          if (didRecycle) await shrinkIdlePool(repo);
+        }).catch(() => {});
+
+        for (const st of toSettle) {
+          const full = st?.job_id && !st.report && !st.structured
+            ? await conductor.waitJob(st.job_id, 0, signal).catch(() => st)
+            : st;
+          const target = full && !isStartOutcomeUnknown(full) ? full : st;
+          await settleJobWorktree(target, undefined, { fromReconcile: true }).catch(() => {});
+        }
+      }
+    };
+
+    const run = reconcileQueue.catch(() => {}).then(async () => {
+      reconcileInFlight = run;
+      try {
+        await executePass();
+      } finally {
+        if (reconcileInFlight === run) reconcileInFlight = null;
+      }
+    });
+    reconcileQueue = run.catch(() => {});
+    return run;
+  }
+  const recoverJobWorktrees = () => reconcileJobSlots({ includeOrphans: true });
   async function ownerJobs(owner, signal, pages = 5) {
     const jobs = [];
     for (let offset = 0, page = 0; offset !== null && page < pages; page++) {
@@ -5621,7 +7275,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   async function conversationWorktree(args, cwd, owner, signal) {
     if (!cfg.worktree.repos.length || !owner || !worktreesFile) return undefined;
     // 续接、返工的单 cwd 已经在本对话的 worktree 里：不用换路径，但要带上 worktree，runner 才会提交。
-    const inside = openWorktrees(owner).find(({ entry }) => within(cwd, entry.path));
+    const inside = openWorktrees(owner).find(({ entry }) => withinReal(cwd, entry.path));
     if (inside) return { args, cwd, worktree: inside.entry, repo: inside.entry.repo, line: `本单在本对话的 worktree ${inside.entry.path} 里执行。` };
     const scoped = (args.scope ?? []).filter(p => typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/)/.test(p));
     const repo = repoFor(cfg.worktree.repos, [cwd, ...scoped]);
@@ -5636,7 +7290,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const key = worktreeKey(owner, repo);
       const jobs = await ownerJobs(owner, signal).catch(() => undefined);
       if (!jobs && !found) return { line: `本单在原目录 ${repo} 执行：查不到本对话的派单记录，本单先在原目录执行。` };
-      const touches = (job) => [job.cwd, ...(job.scope_paths ?? [])].some(p => typeof p === 'string' && within(p, repo));
+      const touches = (job) => [job.cwd, ...(job.scope_paths ?? [])].some(p => typeof p === 'string' && withinReal(p, repo));
       // 只读过的不算：新对话常先派只读单看代码再动手（0.9.197）。
       const earlier = jobs?.some(job => job?.context?.write === true && touches(job));
       const busy = jobs?.some(job => job?.context?.write === true && job.status === 'running' && touches(job));
@@ -5691,11 +7345,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       default: return `合并没有完成：${result.message}`;
     }
   };
-  // 合并闸门：本对话在这个 worktree 里没有在跑的单，完成的写入单都已记为 verified 或 accepted_deviations。
+  // 合并闸门：本对话在这个 worktree 里没有在跑的单，完成的写入单都已记为 verified 或 accepted_deviations，
+  // 且 per-job 模式下没有任何冲突/未并回/保留中的槽位。
   async function mergeGate(owner, entry, signal) {
+    if (jobWorktreesFile) {
+      const blockingSlots = repoJobSlots(entry.repo).filter(s =>
+        s.conv_branch === entry.branch && BLOCKING_SLOT_STATUSES.has(s.status));
+      if (blockingSlots.length) {
+        const details = blockingSlots.map(s => `${s.slot_id}（${s.status}${s.retained_reason ? `:${s.retained_reason}` : ''}${s.job_id ? ` · ${s.job_id}` : ''}）`).join('、');
+        return `本对话还有未并回或存在冲突/保留现场的独立 worktree 槽位（${details}），暂不合并回 ${entry.base_branch}；先用 codex_worktree action=status 查看并处理。`;
+      }
+    }
     const jobs = await ownerJobs(owner, signal);
     if (!jobs) return '查不到本对话的派单记录，暂不合并；稍后用 codex_worktree action=merge 重试。';
-    const mine = jobs.filter(job => typeof job.cwd === 'string' && within(job.cwd, entry.path) && !job.context?.verification_of);
+    const belongsToConv = (job) => !job.context?.verification_of && (
+      (typeof job.cwd === 'string' && withinReal(job.cwd, entry.path)) ||
+      job.context?.worktree_conv_branch === entry.branch ||
+      job.context?.routing?.worktree_conv_branch === entry.branch
+    );
+    const mine = jobs.filter(belongsToConv);
     const running = mine.filter(job => job.status === 'running').map(job => job.job_id);
     if (running.length) return `本对话 worktree 里还有单在跑（${running.join('、')}），全部核验通过后自动合并。`;
     const open = mine.filter(job => job.context?.write === true && job.status === 'completed' &&
@@ -5711,6 +7379,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     ].filter(Boolean).join('') || undefined;
   }
   async function mergeConversation(owner, found, signal) {
+    if (jobWorktreesFile) {
+      await reconcileJobSlots({ repos: [found.entry.repo], signal }).catch(() => {});
+    }
     const waiting = await mergeGate(owner, found.entry, signal);
     if (waiting) return { line: waiting };
     const result = await withRepoLock(found.entry.repo, () => mergeWorktree(found.entry)).catch(error => ({ status: 'error', message: error.message }));
@@ -5720,15 +7391,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // codex_review 记为结案后调用：被审的单在本对话的某个 worktree 里时，满足闸门就合并。
   async function afterReview(owner, source, signal) {
     if (!cfg.worktree.repos.length || !owner || typeof source.cwd !== 'string') return undefined;
-    const found = openWorktrees(owner).find(({ entry }) => within(source.cwd, entry.path));
+    const convBranch = source.context?.routing?.worktree_conv_branch ?? source.context?.worktree_conv_branch;
+    const found = openWorktrees(owner).find(({ entry }) =>
+      withinReal(source.cwd, entry.path) || (convBranch && entry.branch === convBranch));
     if (!found) return undefined;
     return (await mergeConversation(owner, found, signal).catch(error => ({ line: `自动合并出错：${error.message}` }))).line;
   }
   if (cfg.worktree.repos.length) registerTool({
     name: 'codex_worktree',
-    description: `本对话的 git worktree（仓库：${cfg.worktree.repos.join('、')}）。新对话在这些仓库里的写入单自动放进本对话专用的 worktree，核验通过后自动合并回原分支，平时不用调用。` +
-      'status 查看本对话的 worktree、未合并的提交和上次合并结果；merge 在冲突解决或原目录处理好之后重试合并（闸门照旧：没有在跑的单、写入单都已核验通过）；' +
-      'close 在本对话的工作全部结束时收尾：先合并，再拆资料链接、删除 worktree 和已合并的分支。放弃本对话的改动只能由用户决定，不在这里做。',
+    description: (cfg.worktree.perJob
+      ? `本对话的 git worktree（仓库：${cfg.worktree.repos.join('、')}，已开启每单独立 worktree 模式）。每张写入单运行在独立槽位 _j/<n> 并在完成后自动并回对话分支，全部核验通过后自动合并回原分支，平时不用调用。`
+      : `本对话的 git worktree（仓库：${cfg.worktree.repos.join('、')}）。新对话在这些仓库里的写入单自动放进本对话专用的 worktree，核验通过后自动合并回原分支，平时不用调用。`) +
+      'status 查看本对话的 worktree、未合并的提交、独立任务槽位和上次合并结果；merge 在冲突解决或原目录处理好之后重试合并（闸门照旧：没有在跑的单、无冲突/未并回槽位、写入单都已核验通过）；' +
+      'close 在本对话的工作全部结束时收尾：先合并，再安全回收空闲槽位、拆资料链接、删除 worktree 和已合并的分支。放弃本对话的改动只能由用户决定，不在这里做。',
     presentCall: (a) => ({ card: 'generic', kind: a?.action === 'status' ? 'read' : 'execute', title: `本对话的 worktree · ${a?.action ?? 'status'}` }),
     parameters: { type: 'object', additionalProperties: false, properties: {
       action: { type: 'string', enum: ['status', 'merge', 'close'] },
@@ -5741,14 +7416,28 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const all = readWorktrees();
       const ids = new Set([owner, ...aliases.predecessors(owner)]);
       const mine = Object.entries(all).filter(([key, entry]) => ids.has(key.slice(0, key.indexOf('::'))) &&
-        (!args.repo || pathKey(entry.repo) === pathKey(args.repo))).map(([key, entry]) => ({ key, entry }));
+        (!args.repo || sameRealPath(entry.repo, args.repo))).map(([key, entry]) => ({ key, entry }));
       if (!mine.length) return { status: 'none', note: '本对话没有 worktree 记录：它还没在配置的仓库里派过写入单，或者在原目录工作。' };
       const items = [];
       for (const found of mine) {
         const { entry } = found;
         if (args.action === 'status' || entry.status !== 'open') {
+          let jobSlots;
+          if (entry.status === 'open' && jobWorktreesFile) {
+            await reconcileJobSlots({ repos: [entry.repo], includeOrphans: args.action === 'status', signal: exec?.signal }).catch(() => {});
+            const rawSlots = repoJobSlots(entry.repo).filter(s => s.conv_branch === entry.branch || (s.session_owner && ids.has(s.session_owner)));
+            if (rawSlots.length) {
+              jobSlots = await Promise.all(rawSlots.map(async s => ({
+                slot_id: s.slot_id, path: s.path, status: s.status, branch: s.branch, job_id: s.job_id,
+                ...(s.retained_reason ? { retained_reason: s.retained_reason } : {}),
+                ...(s.conflict_files?.length ? { conflict_files: s.conflict_files } : {}),
+                ...(await jobWorktreeStatus(s).catch(() => ({}))),
+              })));
+            }
+          }
           items.push({ repo: entry.repo, status: entry.status, ...(entry.reason ? { reason: entry.reason } : {}),
             ...(entry.status === 'open' ? { path: entry.path, branch: entry.branch, base_branch: entry.base_branch, ...(await worktreeStatus(entry)) } : {}),
+            ...(jobSlots ? { job_slots: jobSlots } : {}),
             ...(entry.last_merge ? { last_merge: entry.last_merge } : {}) });
           continue;
         }
@@ -5756,6 +7445,31 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (args.action === 'merge' || !merged.result || !['merged', 'nothing'].includes(merged.result.status)) {
           items.push({ repo: entry.repo, action: 'merge', ...(merged.result ?? {}), note: merged.line || '没有需要合并的提交。' });
           continue;
+        }
+        // close 前确认本对话无任何活跃/冲突/保留槽位，并安全移除本对话空闲槽位（不碰其他活跃对话）。
+        if (jobWorktreesFile) {
+          const slotCloseCheck = await withRepoLock(entry.repo, async () => {
+            const mineSlots = repoJobSlots(entry.repo).filter(s => s.conv_branch === entry.branch);
+            const busy = mineSlots.filter(s => BLOCKING_SLOT_STATUSES.has(s.status) || Boolean(s.owner) || (Array.isArray(s.verify_job_ids) && s.verify_job_ids.length > 0));
+            if (busy.length) return { blocked: busy.map(s => `${s.slot_id}(${s.status})`) };
+            for (const s of mineSlots) {
+              const rem = await recycleJobWorktree({
+                repo: s.repo, slotPath: s.path, convPath: s.conv_path, convBranch: s.conv_branch,
+                jobBranch: s.branch, links: s.links ?? [], isRunning: false, activeVerifications: s.verify_job_ids ?? [], remove: true,
+              }).catch(error => ({ status: 'retained', reason: error.message }));
+              if (rem.status === 'removed') deleteJobSlotRecord(s.repo, s.slot_id);
+              else {
+                saveJobSlot({ ...s, status: 'retained', retained_reason: rem.reason || 'remove_failed' });
+                return { blocked: [`${s.slot_id}(${rem.reason || 'retained'})`] };
+              }
+            }
+            return { blocked: [] };
+          });
+          if (slotCloseCheck.blocked.length) {
+            items.push({ repo: entry.repo, action: 'close', status: 'blocked', reason: 'job_slots_retained',
+              note: `以下独立任务槽位尚未安全清理，已中止 close：${slotCloseCheck.blocked.join('、')}。` });
+            continue;
+          }
         }
         const closed = await withRepoLock(entry.repo, () => closeWorktree(entry)).catch(error => ({ status: 'error', message: error.message }));
         if (closed.status === 'closed') saveWorktree(found.key, { ...entry, status: 'closed' });
@@ -6576,7 +8290,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     void repairLinks({ registry: repairCtx.get('workspaceRegistry'), controller: repairCtx.get('sessionController'), aliases,
       directory: stateDirectory, logger: ctx.logger }).catch((error) => ctx.logger?.warn?.(`[codex-conductor] 旧交接修复失败：${errorText(error)}`));
   });
-  if (parkedFile || cfg.autoVerify !== 'off') void Promise.resolve().then(() => Promise.all([
-    scanParkedReviews().catch(parkedWarning), cfg.autoVerify !== 'off' && scanAutoVerifications(2).catch(autoVerifyWarning),
+  // 低频定期对账 per-job 槽位（每 2 分钟，由插件现有 ctx.effect 定时机制驱动，不另起常驻进程）。
+  if (jobWorktreesFile && cfg.worktree.repos.length) ctx.effect?.(() => {
+    const timer = setInterval(() => {
+      if (disposed || reconcileInFlight) return;
+      void reconcileJobSlots().catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 定期对账失败：${errorText(error)}`));
+    }, RECONCILE_INTERVAL_MS);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  });
+  if (parkedFile || cfg.autoVerify !== 'off' || (jobWorktreesFile && cfg.worktree.repos.length)) void Promise.resolve().then(() => Promise.all([
+    scanParkedReviews().catch(parkedWarning),
+    cfg.autoVerify !== 'off' && scanAutoVerifications(2).catch(autoVerifyWarning),
+    jobWorktreesFile && cfg.worktree.repos.length && reconcileJobSlots({ includeOrphans: true }).catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 启动对账失败：${errorText(error)}`)),
   ]));
 }
