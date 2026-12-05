@@ -3324,8 +3324,11 @@ test('Review #12: recoverJobWorktrees checks runner running list before recyclin
       stateJobs: hOn2.stateJobs,
     });
     await waitUntil(() => {
-      try { return readFileSync(path.join(convWt, 'src', 'b.txt'), 'utf8') === 'Z-committed-before-perjob-off\n'; }
-      catch { return false; }
+      try {
+        const s = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots);
+        const zSlot = s.find(x => x.path === jZ.cwd);
+        return zSlot?.status === 'idle' && readFileSync(path.join(convWt, 'src', 'b.txt'), 'utf8') === 'Z-committed-before-perjob-off\n';
+      } catch { return false; }
     });
     assert.equal(readFileSync(path.join(convWt, 'src', 'b.txt'), 'utf8'), 'Z-committed-before-perjob-off\n',
       'startup recovery must still run and settle completed slots when perJob=false');

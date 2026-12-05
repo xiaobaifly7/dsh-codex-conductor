@@ -6548,13 +6548,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const runningPage = await conductor.list({ status: 'running', limit: 500 }).catch(() => undefined);
     const runnerOnline = Array.isArray(runningPage?.jobs);
     const runningJobs = runnerOnline ? runningPage.jobs.filter(j => (j.execution_status ?? j.status) === 'running') : [];
+    const pathMatchesSlot = (p, slotPath) => typeof p === 'string' && slotPath &&
+      (within(p, slotPath) || within(resolveRealPath(p), resolveRealPath(slotPath)));
     const findRunningForSlot = (slotPath, slotOwner, slotJobId) => runningJobs.find(j =>
       (slotJobId && j.job_id === slotJobId) ||
       (slotOwner && (j.context?.worktree_job_id === slotOwner || j.context?.routing?.worktree_job_id === slotOwner)) ||
       (slotPath && (
-        (typeof j.cwd === 'string' && within(j.cwd, slotPath)) ||
-        (typeof j.context?.worktree_path === 'string' && within(j.context.worktree_path, slotPath)) ||
-        (typeof j.context?.routing?.worktree_path === 'string' && within(j.context.routing.worktree_path, slotPath))
+        pathMatchesSlot(j.cwd, slotPath) ||
+        pathMatchesSlot(j.context?.worktree_path, slotPath) ||
+        pathMatchesSlot(j.context?.routing?.worktree_path, slotPath)
       )));
 
     for (const repo of cfg.worktree.repos) {

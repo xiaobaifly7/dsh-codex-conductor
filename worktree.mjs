@@ -454,16 +454,17 @@ function sameDrive(a, b) {
   return !da || !db || da === db;
 }
 
-// 沿父目录向上找到最深存在节点做 realpath，再拼回尚不存在的后缀，确保未创建文件也能识别其父目录 junction。
+// 沿父目录向上找到最深存在节点做 realpath（优先 realpathSync.native 以展开 Windows 8.3 短路径），再拼回尚不存在的后缀。
 export function resolveRealPath(targetPath) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return targetPath;
   const abs = path.resolve(targetPath);
+  const realFn = realpathSync.native ?? realpathSync;
   const tail = [];
   let cur = abs;
   for (let i = 0; i < 64; i++) {
     if (existsSync(cur)) {
       try {
-        const real = realpathSync(cur);
+        const real = realFn(cur);
         return tail.length ? path.join(real, ...tail.reverse()) : real;
       } catch {
         return abs;
@@ -957,20 +958,25 @@ export async function recycleJobWorktree({
   return { status: 'removed', moved_back: movedBack, ...(movedExamples.length ? { moved_examples: movedExamples } : {}), branch_deleted: branchDeleted };
 }
 
-// 扫描 git 已登记的 _j/* 槽位（用于热重载/崩溃后的孤儿恢复）。
+// 扫描 git 已登记的 _j/* 槽位（用于热重载/崩溃后的孤儿恢复；经 resolveRealPath 兼容 Windows 8.3 短路径）。
 export async function listRegisteredJobWorktrees(repo, root) {
   const parent = jobPoolParent(repo, root);
+  const parentReal = resolveRealPath(parent);
   const res = await gitRun(repo, ['worktree', 'list', '--porcelain']);
   if (res.code) return [];
   const results = [];
+  const pushIfJobSlot = (entry) => {
+    if (!entry?.path) return;
+    const curReal = resolveRealPath(entry.path);
+    if (!within(curReal, parentReal) || pathKey(curReal) === pathKey(parentReal)) return;
+    const rel = normalized(curReal).slice(normalized(parentReal).length).replace(/^\/+/, '');
+    if (/^\d+$/.test(rel)) results.push({ ...entry, path: path.join(parent, rel), slot_id: `_j/${rel}` });
+  };
   let current = null;
   for (const rawLine of res.stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) {
-      if (current && within(current.path, parent) && pathKey(current.path) !== pathKey(parent)) {
-        const rel = normalized(current.path).slice(normalized(parent).length).replace(/^\/+/, '');
-        if (/^\d+$/.test(rel)) results.push({ ...current, slot_id: `_j/${rel}` });
-      }
+      pushIfJobSlot(current);
       current = null;
       continue;
     }
@@ -978,9 +984,6 @@ export async function listRegisteredJobWorktrees(repo, root) {
     else if (current && line.startsWith('HEAD ')) current.head = line.slice(5).trim();
     else if (current && line.startsWith('branch ')) current.branch = line.slice(7).trim().replace(/^refs\/heads\//, '');
   }
-  if (current && within(current.path, parent) && pathKey(current.path) !== pathKey(parent)) {
-    const rel = normalized(current.path).slice(normalized(parent).length).replace(/^\/+/, '');
-    if (/^\d+$/.test(rel)) results.push({ ...current, slot_id: `_j/${rel}` });
-  }
+  pushIfJobSlot(current);
   return results;
 }
