@@ -4119,6 +4119,70 @@ test('running, cancelled and failed results keep every field in the details', as
   assert.match(render(await h.tools.codex_status.execute({ job_id: 'J8', wait_seconds: 0 }, {})), /--- 详细字段 ---\n\{[\s\S]*"log_dir": "\/j\/J8"/);
 });
 
+test('codex_status and codex_continue receipts drop redundant planner-irrelevant fields while keeping decision data', async () => {
+  const h = harness({ get: false });
+  // 1. Running status drops internal runner noise and duplicate summary/blocking fields.
+  h.finals.RUN1 = {
+    job_id: 'RUN1', status: 'running', execution_status: 'running', thread_id: 'T1', engine: 'codex',
+    phase: 'codex_running', attempt: 1, pid: 99999, started_at: 1700000000,
+    cwd: '/work/proj', log_dir: '/jobs/RUN1', last_activity: 'running tests', seconds_since_last_event: 5,
+    report_status: 'missing', review_status: 'none', verification_status: 'unreviewed',
+    task_options: { model: 'gpt-6.1-sol', effort: 'medium', service_tier: 'ultrafast', writable_roots: ['/extra'] },
+    scope: ['src'], scope_paths: ['/work/proj/src'],
+    context: { owner: 'S1', write: true, task: 'Implement feature X', acceptance: ['A passes'] },
+  };
+  const runningVal = await h.tools.codex_status.execute({ job_id: 'RUN1', wait_seconds: 0 }, {});
+  const runningText = h.tools.codex_status.output.render({}, runningVal)[0].text;
+  assert.match(runningText, /running.*job_id: RUN1/);
+  assert.match(runningText, /"phase": "codex_running"/);
+  assert.match(runningText, /"last_activity": "running tests"/);
+  assert.match(runningText, /"cwd": "\/work\/proj"/);
+  assert.match(runningText, /"log_dir": "\/jobs\/RUN1"/);
+  assert.doesNotMatch(runningText, /"task_options"|"scope_paths"|"pid"|"started_at"|"execution_status"|"blocking"|"review_status"/);
+
+  // 2. Failed status keeps error_kind, error, paths, report, and next without duplicating structured/blocking/task_options.
+  h.finals.FAIL1 = {
+    job_id: 'FAIL1', status: 'failed', execution_status: 'failed', thread_id: 'T2',
+    error_kind: 'timeout', error: 'exceeded 3600s', retryable: false, attempts: 1,
+    pid: 88888, started_at: 1700000000, finished_at: 1700003600, duration_s: 3600,
+    cwd: '/work/proj', log_dir: '/jobs/FAIL1', output: '/work/proj/out.md',
+    task_options: { model: 'gpt-6.1-sol', service_tier: 'ultrafast' },
+    usage: { input_tokens: 12345 }, usage_scope: 'thread_total',
+    structured: workflowSource().structured,
+    context: workflowSource().context,
+  };
+  const failedVal = await h.tools.codex_status.execute({ job_id: 'FAIL1', wait_seconds: 0 }, {});
+  const failedText = h.tools.codex_status.output.render({}, failedVal)[0].text;
+  assert.match(failedText, /failed · timeout/);
+  assert.match(failedText, /"error_kind": "timeout"/);
+  assert.match(failedText, /"error": "exceeded 3600s"/);
+  assert.match(failedText, /"output": "\/work\/proj\/out\.md"/);
+  assert.match(failedText, /"log_dir": "\/jobs\/FAIL1"/);
+  assert.match(failedText, /--- 下一步 ---/);
+  assert.doesNotMatch(failedText, /"task_options"|"structured"|"blocking"|"pid"|"usage_scope"|"execution_status"/);
+
+  // 3. codex_continue refusal (continuation_ready=false) omits repeated full report and completed detail dump.
+  const cont = harness({ config: { ownerDecisions: 'owner' } });
+  cont.finals.PARENT = {
+    ...workflowSource(),
+    log_dir: '/jobs/PARENT',
+    usage: { input_tokens: 9999 },
+    files_changed: [{ path: 'src/a.py', change: 'modified' }],
+    files_changed_total: 1,
+    files_changed_source: 'snapshot',
+  };
+  const refused = await cont.tools.codex_continue.execute({ job_id: 'PARENT' }, { agent: agentAt('/work/current') });
+  assert.equal(refused.continuation_ready, false);
+  const refusedText = cont.tools.codex_continue.output.render({}, refused)[0].text;
+  assert.match(refusedText, /^续接未启动：.*continuation_ready=false/);
+  assert.match(refusedText, /原任务状态：completed/);
+  assert.match(refusedText, /\/work\/original/);
+  assert.match(refusedText, /\/jobs\/PARENT/);
+  assert.match(refusedText, /--- 阻塞与待回答问题 ---/);
+  assert.match(refusedText, /--- 下一步 ---/);
+  assert.doesNotMatch(refusedText, /--- Codex 逐条汇报|改动文件（|用量（|task_options/);
+});
+
 test('count or numbering mismatches retain Codex labels and inspect legacy blockers', () => {
   const { tools } = harness();
   const render = (v) => tools.codex_run.output.render({}, v)[0].text;

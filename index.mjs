@@ -1388,14 +1388,39 @@ export function summaryLine(value) {
 // 结果文字里列出的改动文件数上限；一单常有上百个证据文件，全列会让每次 codex_status 多出上万字
 const FILES_SHOWN = 30;
 
-// 已完成的结果只留核验用得上的：任务目录和一行改动清单；失败、取消、仍在执行的保留全部字段，便于排查。
+// 非完成态回执里只留规划端做决策用得上的字段（错误/进度/产物与日志路径/复核异常/续接状态），
+// 去掉与首行、逐条汇报、阻塞区重复或仅 runner 内部使用的字段（task_options、pid、blocking、structured 等）。
+const NON_COMPLETED_DETAIL_KEYS = new Set([
+  'error_kind', 'error', 'retryable', 'last_error_kind', 'retry_at', 'attempts',
+  'phase', 'attempt', 'seconds_since_last_event', 'last_activity',
+  'background_job_id', 'note',
+  'cwd', 'log_dir', 'output', 'out_of_scope',
+  'verification_error', 'report_note', 'ignore_warnings',
+  'reused_existing_child', 'submitted', 'blocking_jobs', 'unchanged',
+]);
+
+// 已完成的结果只留核验用得上的：任务目录和一行改动清单；失败、取消、仍在执行的也只留决策与排查字段。
 // 用量、日志目录等完整字段在 runner 的 result.json（runnerHome/jobs/<job_id>/）里
 function details(rest) {
   if (rest.status !== 'completed') {
-    const value = { ...rest };
-    if (value.context) value.context = { owner: value.context.owner, write: value.context.write, task: taskLine(value.context, 120),
-      ...(value.context.verification_of ? { verification_of: value.context.verification_of } : {}) };
-    return [JSON.stringify(value, null, 2)];
+    const value = {};
+    const statusMismatch = Boolean(rest.execution_status && rest.execution_status !== rest.status);
+    for (const [key, entry] of Object.entries(rest)) {
+      if (entry === undefined || entry === null) continue;
+      if (NON_COMPLETED_DETAIL_KEYS.has(key)) value[key] = entry;
+      else if (key === 'execution_status' && statusMismatch) value[key] = entry;
+      else if (key === 'report_status' && (entry === 'invalid' || statusMismatch)) value[key] = entry;
+      else if (key === 'review_status' && statusMismatch) value[key] = entry;
+      else if (key === 'verification_status' && entry !== 'unreviewed') value[key] = entry;
+      else if (key === 'files_changed' && Array.isArray(entry) && entry.length) {
+        value.files_changed = entry.slice(0, FILES_SHOWN);
+        if ((rest.files_changed_total ?? entry.length) > value.files_changed.length) {
+          value.files_changed_total = rest.files_changed_total ?? entry.length;
+        }
+      }
+    }
+    if (rest.context?.verification_of) value.verification_of = rest.context.verification_of;
+    return Object.keys(value).length ? [JSON.stringify(value, null, 2)] : [];
   }
   // runner 最多列 300 条，总数照实给；文字里只列前 FILES_SHOWN 条，超出 scope 的改动由 outOfScope 单独列出
   const shown = rest.files_changed?.length;
@@ -1430,6 +1455,23 @@ function render(value) {
   // acceptance 已在逐条汇报或下一步里列出，continuation_ready=false 已在首行。
   const { final_message: answer, report, next, acceptance, resubmit, continuation_ready, ...rest } = value ?? {};
   const executor = jobEngine(rest) === 'gemini' ? 'Gemini' : 'Codex';
+  const blockers = value?.blocking ?? blockingState(value);
+  const header = `${summaryLine(value ?? {})}${rest.job_id ? `  job_id: ${rest.job_id}` : ''}${rest.thread_id ? `  thread_id: ${rest.thread_id}` : ''}` +
+    (executor === 'Gemini' ? `  engine: gemini${rest.conversation_id ? `  conversation_id: ${rest.conversation_id}` : ''}` : '');
+  // 续接被拒回执：规划端已看过原报告，不再重复整份逐条汇报与完成态明细，只留状态、错误、路径、阻塞、重提模板和下一步。
+  if (continuation_ready === false) {
+    const errorLine = rest.error_kind || rest.error
+      ? `错误${rest.error_kind ? `（${rest.error_kind}）` : ''}：${errorText(rest.error ?? rest.error_kind)}` : '';
+    const paths = [rest.cwd && `任务目录：${rest.cwd}`, rest.log_dir && `日志目录：${rest.log_dir}`, rest.output && `产物：${rest.output}`]
+      .filter(Boolean).join('；');
+    return [{ type: 'text', text: [
+      header, errorLine, paths,
+      ...(blockers.blockers.length ? ['--- 阻塞与待回答问题 ---', ...blockers.blockers.map((b) =>
+        `${b.id} [${b.kind}] ${b.message}${b.question ? `\n需要回答：${b.question}` : ''}${b.resolution ? `\n解除条件/已有信息：${b.resolution}` : ''}`)] : []),
+      ...(resubmit ? [`可填好后提交：codex_continue ${JSON.stringify(resubmit)}`] : []),
+      ...(next ? ['--- 下一步 ---', next] : []),
+    ].filter(Boolean).join('\n') }];
+  }
   const full = rest.log_dir ? `${rest.log_dir}/last_message.txt` : 'runner 任务目录里的 last_message.txt';
   // 不合 schema 的汇报（如 evidence 为 null）也要能显示；截断处不留半个代理对
   const clip = (v) => {
@@ -1445,10 +1487,8 @@ function render(value) {
     `未解决：${report.unresolved?.join('；') || '无'}`,
   ] : [];
   const extra = details(rest);
-  const blockers = value?.blocking ?? blockingState(value);
   return [{ type: 'text', text: [
-    `${summaryLine(value ?? {})}${rest.job_id ? `  job_id: ${rest.job_id}` : ''}${rest.thread_id ? `  thread_id: ${rest.thread_id}` : ''}` +
-      (executor === 'Gemini' ? `  engine: gemini${rest.conversation_id ? `  conversation_id: ${rest.conversation_id}` : ''}` : ''),
+    header,
     ...(report ? reportLines
       : answer ? [`--- ${executor} 最终答复${rest.truncated ? `（超过 8000 字已截断，全文见 ${full}）` : ''} ---`, answer] : []),
     ...(extra.length ? ['--- 详细字段 ---', ...extra] : []),
