@@ -1601,10 +1601,14 @@ export function sameStepEngine(log) {
     const calls = (e.data?.message?.content ?? []).filter(c => c?.type === 'tool-call');
     if (!calls.length) continue;
     return calls.some(c => {
-      if (c.name !== 'codex_run' && c.name !== 'tool_call') return false;
+      if (c.name !== 'codex_run' && c.name !== 'codex_run_batch' && c.name !== 'tool_call') return false;
       const raw = typeof c.arguments === 'string' ? c.arguments : JSON.stringify(c.arguments ?? {});
-      if (c.name === 'tool_call') return raw.includes('codex_run') && researchEngineTask(raw);
-      try { return researchEngineTask((typeof c.arguments === 'string' ? JSON.parse(raw) : c.arguments)?.task); } catch { return false; }
+      if (c.name === 'tool_call') return (raw.includes('codex_run') || raw.includes('codex_run_batch')) && researchEngineTask(raw);
+      try {
+        const parsed = typeof c.arguments === 'string' ? JSON.parse(raw) : c.arguments;
+        if (c.name === 'codex_run_batch') return Array.isArray(parsed?.jobs) && parsed.jobs.some(j => researchEngineTask(j?.task));
+        return researchEngineTask(parsed?.task);
+      } catch { return false; }
     });
   }
   return false;
@@ -1650,6 +1654,29 @@ function renderReview(value) {
   ].filter(Boolean).join('\n') }];
 }
 const REVIEW_OUTPUT = { schema: OUTPUT.schema, render: (_args, value) => renderReview(value) };
+function renderBatch(value) {
+  if (typeof value?.rendered === 'string') return [{ type: 'text', text: value.rendered }];
+  const results = Array.isArray(value?.results) ? value.results : [];
+  const total = value?.total ?? results.length;
+  const succeeded = value?.succeeded ?? results.filter(r => r?.job_id).length;
+  const failed = value?.failed ?? results.filter(r => !r?.job_id).length;
+  const queuedByIndex = new Map((value?.write_lock_queued ?? []).map(q => [q.index, q]));
+  const lines = [`批量派单：共 ${total} 项，成功 ${succeeded} 项，失败 ${failed} 项`];
+  for (const item of results) {
+    if (item?.job_id) {
+      const q = queuedByIndex.get(item.index);
+      const qNote = q
+        ? ` · 写锁排队${q.behind_job_ids?.length ? `（排在 ${q.behind_job_ids.join('、')} 后）` : '（排在已有运行中写单后）'}`
+        : '';
+      lines.push(`[${item.index}] job_id: ${item.job_id} (${item.status ?? 'dispatched'})${item.background_job_id !== undefined ? ` · 后台 ${item.background_job_id}` : ''}${qNote}`);
+    } else {
+      lines.push(`[${item?.index ?? '?'}] 失败：${errorText(item?.error ?? '未知错误')}`);
+    }
+  }
+  if (value?.next) lines.push('--- 下一步 ---', value.next);
+  return [{ type: 'text', text: lines.join('\n') }];
+}
+const BATCH_OUTPUT = { schema: OUTPUT.schema, render: (_args, value) => renderBatch(value) };
 const DATA_OUTPUT = { schema: { type: 'object', additionalProperties: true },
   render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] };
 
@@ -1685,6 +1712,12 @@ const PRESENT = {
       title: [`${a?.resume ? 'Codex 返工' : 'Codex'}${a?.host_access === true ? '（主机）' : ''}`, taskLine(a, 60)].filter(Boolean).join(' · ') }),
     presentResult: (a, r) => r?.isError || !resultSummary(r) ? undefined
       : { card: 'generic', title: [`Codex ${resultSummary(r)}`, taskLine(a, 40)].filter(Boolean).join(' · ') },
+  },
+  codex_run_batch: {
+    presentCall: (a) => ({ card: 'generic', kind: a?.jobs?.some?.(j => j?.write === true || j?.host_access === true) ? 'execute' : 'read', rawInput: a,
+      title: `Codex 批量派单（${Array.isArray(a?.jobs) ? a.jobs.length : 0} 项）` }),
+    presentResult: (_a, r) => r?.isError || !resultSummary(r) ? undefined
+      : { card: 'generic', title: `Codex ${resultSummary(r)}` },
   },
   codex_status: {
     presentCall: (a) => ({ card: 'generic', kind: 'read', title: `Codex 状态 ${a?.job_id ?? ''}` }),
@@ -3412,7 +3445,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   // 只有用过 conductor 的会话才查收尾：本实例加载后派过单，或会话记录里有派单调用；记录读不到时照查。
   const dispatchedSessions = new Set();
-  const DISPATCH_TOOLS = /\b(?:codex_run|codex_continue|codex_verify)\b/;
+  const DISPATCH_TOOLS = /\b(?:codex_run|codex_run_batch|codex_continue|codex_verify)\b/;
   const usedConductor = (agent) => {
     const log = agent?.session?.log;
     return dispatchedSessions.has(agent?.id) || !Array.isArray(log) || log.some((e) => e?.type === 'tool/call' &&
@@ -4716,6 +4749,115 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     saveResearch();
   }
   registerTool(runTool);
+
+  const BATCH_MAX_JOBS = 8;
+  const runBatchTool = {
+    ...PRESENT.codex_run_batch,
+    name: 'codex_run_batch',
+    description: `批量派单工具：有 2 张以上互相独立、已经就绪的单时，优先用 codex_run_batch 一次派齐（单批最多 ${BATCH_MAX_JOBS} 项），减少往返并填满并发槽位。` +
+      '参数为 jobs 数组，每项参数与 codex_run 完全一样；每一项都走现有 codex_run 的同一条派单路径和全部护栏，不绕过任何预检。' +
+      '逐项返回 { index, job_id } 或 { index, error }：某一项被拒不影响其余项，不整批回滚。' +
+      '写入范围重叠的项照常派出，由 runner 现有的写锁排队串行执行，并在回执里注明哪几项会因为写锁而排队。',
+    parameters: {
+      type: 'object',
+      properties: {
+        jobs: {
+          type: 'array',
+          minItems: 1,
+          maxItems: BATCH_MAX_JOBS,
+          description: `待派任务数组（1–${BATCH_MAX_JOBS} 项），每项的参数与 codex_run 完全一致。`,
+          items: runTool.parameters,
+        },
+      },
+      required: ['jobs'],
+    },
+    output: BATCH_OUTPUT,
+    async execute(args, exec) {
+      const unknown = Object.keys(args ?? {}).filter(key => key !== 'jobs');
+      if (unknown.length) throw new Error(`codex_run_batch: 未知参数 ${unknown.join(', ')}；只接受 jobs 数组`);
+      if (!Array.isArray(args?.jobs) || args.jobs.length < 1 || args.jobs.length > BATCH_MAX_JOBS) {
+        throw new Error(`codex_run_batch: jobs 必须是包含 1–${BATCH_MAX_JOBS} 项的非空数组`);
+      }
+      const results = [];
+      const dispatchedWriters = [];
+      const queued = [];
+      const runningIds = [];
+      for (let index = 0; index < args.jobs.length; index++) {
+        exec?.signal?.throwIfAborted();
+        const item = args.jobs[index];
+        try {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new Error('codex_run: 每项任务必须是参数对象');
+          }
+          const value = await runTool.execute(item, exec);
+          if (!value?.job_id) {
+            results.push({ index, error: errorText(value?.error ?? value?.error_kind ?? value?.status ?? '未返回 job_id') });
+            continue;
+          }
+          const entry = {
+            index,
+            job_id: value.job_id,
+            status: value.status,
+            ...(value.background_job_id !== undefined ? { background_job_id: value.background_job_id } : {}),
+          };
+          if (value.status === 'running') runningIds.push(value.job_id);
+          if (item.write === true) {
+            const itemCwd = value.cwd ?? taskCwd(item, sessionCwd(exec), cfg.workspaces);
+            const hostAccess = item.host_access ?? (cfg.defaultHostAccess === true);
+            const sandbox = value.sandbox ?? (hostAccess ? 'danger-full-access' : 'workspace-write');
+            const scope = value.scope_paths ?? value.scope ?? item.scope;
+            const writableRoots = value.task_options?.writable_roots ?? item.writable_roots;
+            const routing = value.context?.routing ?? value.context;
+            const roots = itemCwd ? writeLockRoots(itemCwd, sandbox, scope, writableRoots, routing) : [];
+            const batchAhead = roots.length
+              ? dispatchedWriters.filter(prev => prev.roots.some(r => roots.some(m => under(r, m) || under(m, r))))
+              : [];
+            const receiptText = value.rendered ?? value.next ?? '';
+            const externalQueued = typeof receiptText === 'string' && receiptText.includes('写锁让这一单排在它们后面串行执行');
+            dispatchedWriters.push({ index, job_id: value.job_id, roots });
+            if (batchAhead.length || externalQueued) {
+              queued.push({
+                index,
+                job_id: value.job_id,
+                behind_indices: batchAhead.map(p => p.index),
+                behind_job_ids: batchAhead.map(p => p.job_id),
+                ...(externalQueued && !batchAhead.length ? { external: true } : {}),
+              });
+            }
+          }
+          results.push(entry);
+        } catch (error) {
+          if (exec?.signal?.aborted) throw error;
+          results.push({ index, error: errorText(error) });
+        }
+      }
+      const succeeded = results.filter(r => r.job_id).length;
+      const failed = results.length - succeeded;
+      const nextLines = [];
+      if (queued.length) {
+        const details = queued.map(q => q.behind_job_ids.length
+          ? `第 ${q.index} 项（${q.job_id}，与第 ${q.behind_indices.join('、')} 项 ${q.behind_job_ids.join('、')} 重叠）`
+          : `第 ${q.index} 项（${q.job_id}，与已有运行中写单重叠）`);
+        nextLines.push(`写锁排队提示：${details.join('；')} 会因写入范围重叠而由 runner 写锁排队串行执行。`);
+      }
+      if (runningIds.length) {
+        const waitArgs = runningIds.length === 1
+          ? { job_id: runningIds[0], wait_seconds: 3600 }
+          : { job_id: runningIds[0], job_ids: runningIds.slice(1), wait_seconds: 3600 };
+        nextLines.push(`等待本批运行中任务完成请调 codex_status(${JSON.stringify(waitArgs)})。`);
+      }
+      return {
+        status: succeeded > 0 ? 'dispatched' : 'failed',
+        total: args.jobs.length,
+        succeeded,
+        failed,
+        results,
+        ...(queued.length ? { write_lock_queued: queued } : {}),
+        ...(nextLines.length ? { next: nextLines.join('\n') } : {}),
+      };
+    },
+  };
+  registerTool(runBatchTool);
 
   // 本会话仍在运行的 last30days 引擎单；runner 列表只带任务首行，逐单取全文判断。查询失败时放行。
   async function runningResearchEngines(exec) {
@@ -7954,7 +8096,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const { text, tools } = turnSummary(log, turn);
       const steer = (message) => agent.steer({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: message }], source: { kind: `plugin:${name}` } });
       if (idle && !nudged.has(key) && DISPATCH_CLAIM.test(text) &&
-          !tools.some((n) => ['codex_run', 'codex_verify', 'codex_continue', 'codex_status', 'codex_cancel'].includes(n))) {
+          !tools.some((n) => ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_continue', 'codex_status', 'codex_cancel'].includes(n))) {
         if (nudged.size > 500) nudged.clear();
         nudged.add(key);
         return steer(NUDGE);
@@ -8045,7 +8187,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。
-    if (['codex_run', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)) {
+    if (['codex_run', 'codex_run_batch', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)) {
       const successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps);
       if (successor) {
         const message = `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +
@@ -8227,7 +8369,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!record || record.pid === process.pid || pidReused(record.pid, record.loadedAt)) writeFileSync(loadedFile,
       JSON.stringify({ ...loadedIdentity, loadedAt: new Date().toISOString(), pid: process.pid, module: import.meta.url, workspaces: cfg.roots,
         ...(cfg.unknownConfig.length ? { unknownConfig: cfg.unknownConfig } : {}),
-        tools: ['codex_run', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_watch', 'codex_runtime',
+        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_watch', 'codex_runtime',
           ...(cfg.gemini ? ['gemini_write', 'codex_model'] : []), ...(cfg.worktree.repos.length ? ['codex_worktree'] : [])],
         allowHostAccess: cfg.allowHostAccess === true, defaultHostAccess: cfg.defaultHostAccess === true,
         plannerAnswers: cfg.plannerAnswers === true,
