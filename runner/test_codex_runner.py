@@ -10220,7 +10220,7 @@ class PerJobWorktreeTests(unittest.TestCase):
     def setUp(self):
         import codex_runner
         self.runner = codex_runner
-        self.tmp = Path(tempfile.mkdtemp(prefix="codex-runner-perjob-"))
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="codex-runner-perjob-")))
         self.old_home = self.runner.HOME
         self.runner.HOME = self.tmp / "home"
         self.runner.HOME.mkdir(parents=True, exist_ok=True)

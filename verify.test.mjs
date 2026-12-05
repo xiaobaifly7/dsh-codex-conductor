@@ -3279,12 +3279,25 @@ test('Review #12: recoverJobWorktrees checks runner running list before recyclin
     }
     writeFileSync(slotFile, JSON.stringify(data, null, 2));
 
+    const waitUntil = async (fn, timeoutMs = 15_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (fn()) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    };
+
     // 2a. Restart plugin with perJob: true -> startup recovery MUST check runner running list and NOT recycle orphan _j/1 or delete X's branch!
     perJobHarness({
       config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
       stateJobs: h1.stateJobs,
     });
-    await new Promise(resolve => setTimeout(resolve, 600));
+    await waitUntil(() => {
+      try {
+        const s = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots);
+        return s.some(x => x.slot_id === '_j/1') && readFileSync(path.join(convWt, 'src', 'b.txt'), 'utf8') === 'Y-committed-before-crash\n';
+      } catch { return false; }
+    });
 
     const branchCheck = git(root, 'branch', '--list', xBranch).trim();
     assert.ok(branchCheck.includes(xBranch), `running orphan X branch ${xBranch} must NOT be deleted on recovery`);
@@ -3310,7 +3323,10 @@ test('Review #12: recoverJobWorktrees checks runner running list before recyclin
       config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: false } },
       stateJobs: hOn2.stateJobs,
     });
-    await new Promise(resolve => setTimeout(resolve, 600));
+    await waitUntil(() => {
+      try { return readFileSync(path.join(convWt, 'src', 'b.txt'), 'utf8') === 'Z-committed-before-perjob-off\n'; }
+      catch { return false; }
+    });
     assert.equal(readFileSync(path.join(convWt, 'src', 'b.txt'), 'utf8'), 'Z-committed-before-perjob-off\n',
       'startup recovery must still run and settle completed slots when perJob=false');
   } finally {
