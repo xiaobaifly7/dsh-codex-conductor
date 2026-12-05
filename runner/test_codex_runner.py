@@ -10216,6 +10216,320 @@ class TerminalFailureTests(unittest.TestCase):
         self.assertLess(elapsed, 8)
 
 
+class MetricsLedgerTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+        self.runner = codex_runner
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_job_dir(self, job_id, *, args_data=None, events=None, subdir="jobs"):
+        job_dir = self.home / subdir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        if args_data is not None:
+            (job_dir / "args.json").write_text(json.dumps(args_data), encoding="utf-8")
+        if events is not None:
+            lines = "\n".join(json.dumps(ev) for ev in events) + "\n"
+            (job_dir / "events.jsonl").write_text(lines, encoding="utf-8")
+        return job_dir
+
+    def _read_ledger(self, prefix):
+        metrics_dir = self.home / "metrics"
+        if not metrics_dir.is_dir():
+            return []
+        records = []
+        for path in sorted(metrics_dir.glob(f"{prefix}-*.jsonl")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    records.append(json.loads(line))
+        return records
+
+    def test_completed_failed_cancelled_and_review_write_ledger(self):
+        cr = self.runner
+        base_ts = time.time() - 90.0
+        with mock.patch.object(cr, "HOME", self.home):
+            # 1. Completed exec job with phase waits, update_steps, account_switch, and sensitive fields to omit
+            completed_dir = self._make_job_dir(
+                "20261205-100000-aaa111",
+                args_data={
+                    "cwd": "/tmp/repo",
+                    "engine": "gemini",
+                    "model": "gemini-4-neon-high",
+                    "sandbox": "danger-full-access",
+                    "max_engine_running": 18,
+                    "agy_home": r"D:\software\DeepSeekHarness-ASA\data\user\.dsh\agy-accounts\acc_secret_001",
+                    "context": {
+                        "owner": "session-test-1",
+                        "write": True,
+                        "task": "very long prompt text that must not appear in metrics",
+                        "acceptance": ["item 1"],
+                        "dispatcher": {"version": "0.9.243", "revision": "5d7cb4732cb1", "pid": 123},
+                        "continuation": {"parent_job_id": "20261205-090000-000000", "answers": [], "resolution": "retry"},
+                        "routing": {"speculative_on": ["20261205-095000-111111"], "ab": True},
+                    },
+                },
+                events=[
+                    {"type": "runner.phase", "attempt": 0, "phase": "lock_wait", "time": base_ts + 0.0},
+                    {"type": "runner.phase", "attempt": 0, "phase": "engine_wait", "time": base_ts + 5.0},
+                    {"type": "runner.phase", "attempt": 1, "phase": "gemini_running", "time": base_ts + 15.0},
+                    {"type": "agy.progress", "event": "step_update", "tool": "update_steps"},
+                    {"type": "agy.progress", "event": "step_update", "tool": "update_steps"},
+                    {"type": "runner.phase", "attempt": 1, "phase": "account_switch", "reason": "provider_permanent", "time": base_ts + 35.0},
+                    {"type": "runner.phase", "attempt": 1, "phase": "retry_wait", "reason": "rate_limit", "time": base_ts + 36.0},
+                    {"type": "runner.phase", "attempt": 2, "phase": "gemini_running", "time": base_ts + 46.0},
+                    {"type": "agy.progress", "event": "step_update", "tool": "update_steps"},
+                    {"type": "runner.phase", "attempt": 2, "phase": "finalizing", "time": base_ts + 86.0},
+                ],
+            )
+            os.utime(completed_dir / "args.json", (base_ts, base_ts))
+            completed_result = {
+                "status": "completed",
+                "cwd": "/tmp/repo",
+                "duration_s": 90.0,
+                "finished_at": base_ts + 90.0,
+                "attempts": 2,
+                "conversation_id": "conv-123",
+                "report_status": "valid",
+                "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0},
+                "commands_run": 4,
+                "files_changed_total": 2,
+                "final_message": "HUGE FINAL MESSAGE THAT MUST NOT BE STORED",
+                "diff": "HUGE DIFF THAT MUST NOT BE STORED",
+                "task_options": {
+                    "engine": "gemini",
+                    "model": "gemini-4-neon-high",
+                    "agy_home": r"D:\software\DeepSeekHarness-ASA\data\user\.dsh\agy-accounts\acc_secret_002",
+                },
+                "usage": {
+                    "input_tokens": 1000, "output_tokens": 200, "thinking_tokens": 50,
+                    "cache_read_tokens": 5000, "total_tokens": 1200,
+                },
+            }
+            cr.write_result(completed_dir, completed_result)
+            # Align result.json mtime only after write_result; test uses wall from finished_at - started_at
+
+            # 2. Failed verify job (with infra_failure)
+            failed_dir = self._make_job_dir(
+                "20261205-101000-bbb222",
+                args_data={
+                    "cwd": "/tmp/repo",
+                    "engine": "gemini",
+                    "model": "gemini-4-neon-high",
+                    "sandbox": "read-only",
+                    "context": {
+                        "owner": "session-test-1",
+                        "write": False,
+                        "verification_of": "20261205-100000-aaa111",
+                        "dispatcher": {"version": "0.9.243", "revision": "5d7cb4732cb1"},
+                    },
+                },
+                events=[
+                    {"type": "runner.phase", "attempt": 1, "phase": "gemini_running", "time": base_ts + 100.0},
+                    {"type": "runner.phase", "attempt": 1, "phase": "finalizing", "reason": "rate_limit", "time": base_ts + 110.0},
+                ],
+            )
+            os.utime(failed_dir / "args.json", (base_ts + 100.0, base_ts + 100.0))
+            cr.write_result(failed_dir, {
+                "status": "failed", "error_kind": "rate_limit", "infra_failure": True,
+                "attempts": 1, "duration_s": 12.0,
+            })
+
+            # 3. Cancelled job
+            cancelled_dir = self._make_job_dir(
+                "20261205-102000-ccc333",
+                args_data={
+                    "cwd": "/tmp/repo", "engine": "codex", "model": "gpt-5.4",
+                    "context": {"owner": "session-test-2", "write": True},
+                },
+                events=[
+                    {"type": "runner.phase", "attempt": 1, "phase": "codex_running", "time": base_ts + 200.0},
+                ],
+            )
+            os.utime(cancelled_dir / "args.json", (base_ts + 200.0, base_ts + 200.0))
+            cr.write_result(cancelled_dir, {"status": "cancelled", "duration_s": 5.0})
+
+            # 4. Windows direct-write branch in write_task_result
+            win_dir = self._make_job_dir(
+                "20261205-102500-ddd444",
+                args_data={
+                    "cwd": "/tmp/repo", "engine": "codex", "model": "gpt-5.4",
+                    "context": {"owner": "session-test-2", "write": True},
+                },
+                events=[
+                    {"type": "runner.phase", "attempt": 1, "phase": "codex_running", "time": base_ts + 250.0},
+                ],
+            )
+            os.utime(win_dir / "args.json", (base_ts + 250.0, base_ts + 250.0))
+            win_args = SimpleNamespace(windows_job=999)
+            fake_winapi = SimpleNamespace(CloseHandle=mock.Mock())
+            with mock.patch.object(cr, "IS_WIN", True), \
+                    mock.patch.object(cr, "_winapi", fake_winapi, create=True), \
+                    mock.patch.object(cr, "acquire_file_lock", return_value=nullcontext()), \
+                    mock.patch.object(cr, "set_windows_job_kill_on_close"), \
+                    mock.patch.object(cr, "clear_attempt_record"):
+                cr.write_task_result(win_args, win_dir, {
+                    "status": "completed", "report_status": "valid", "duration_s": 8.0,
+                })
+
+            # 5. Synchronous runs/ dir must NOT be recorded in jobs ledger
+            run_dir = self._make_job_dir("20261205-103000-run001", events=[], subdir="runs")
+            cr.write_result(run_dir, {"status": "completed", "duration_s": 3.0})
+
+            # 6. Review job writes to reviews ledger
+            review_args = SimpleNamespace(job_id="20261205-100000-aaa111", reviewer="session-test-1")
+            review_payload = {"status": "needs_changes", "notes": "fix lint"}
+            with mock.patch.object(cr, "validate_review"):
+                cr.review_job(review_args, review_payload)
+                cr.review_job(review_args, {"status": "verified", "notes": "ok"})
+
+        jobs = self._read_ledger("jobs")
+        by_id = {row["job_id"]: row for row in jobs}
+        self.assertEqual(set(by_id.keys()), {
+            "20261205-100000-aaa111",
+            "20261205-101000-bbb222",
+            "20261205-102000-ccc333",
+            "20261205-102500-ddd444",
+        })
+        c = by_id["20261205-100000-aaa111"]
+        self.assertEqual(c["source"], "live")
+        self.assertEqual(c["status"], "completed")
+        self.assertEqual(c["job_kind"], "exec")
+        self.assertEqual(c["agy_account"], "acc_secret_002")
+        self.assertNotIn("D:\\", json.dumps(c))
+        self.assertNotIn("HUGE FINAL MESSAGE", json.dumps(c))
+        self.assertNotIn("HUGE DIFF", json.dumps(c))
+        self.assertNotIn("very long prompt text", json.dumps(c))
+        self.assertAlmostEqual(c["lock_wait_s"], 5.0, places=2)
+        self.assertAlmostEqual(c["engine_wait_s"], 10.0, places=2)
+        self.assertAlmostEqual(c["retry_wait_s"], 10.0, places=2)
+        self.assertAlmostEqual(c["running_s"], 60.0, places=2)
+        self.assertEqual(c["account_switches"], 1)
+        self.assertEqual(c["update_steps_events"], 3)
+        self.assertEqual(c["dispatcher_version"], "0.9.243")
+        self.assertEqual(c["dispatcher_revision"], "5d7cb4732cb1")
+        self.assertEqual(c["parent_job_id"], "20261205-090000-000000")
+        self.assertEqual(c["speculative_on"], ["20261205-095000-111111"])
+        self.assertTrue(c["ab"])
+        self.assertEqual(c["input_tokens"], 1000)
+        self.assertEqual(c["total_tokens"], 1200)
+        self.assertAlmostEqual(c["wall_duration_s"], 90.0, places=2)
+        self.assertAlmostEqual(c["exec_duration_s"], 65.0, places=2)
+        self.assertAlmostEqual(c["finalizing_s"], 4.0, places=2)
+
+        f = by_id["20261205-101000-bbb222"]
+        self.assertEqual(f["status"], "failed")
+        self.assertEqual(f["job_kind"], "verify")
+        self.assertEqual(f["error_kind"], "rate_limit")
+        self.assertTrue(f["infra_failure"])
+
+        x = by_id["20261205-102000-ccc333"]
+        self.assertEqual(x["status"], "cancelled")
+
+        w = by_id["20261205-102500-ddd444"]
+        self.assertEqual(w["status"], "completed")
+
+        reviews = self._read_ledger("reviews")
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual([r["status"] for r in reviews], ["needs_changes", "verified"])
+        self.assertEqual([r["review_index"] for r in reviews], [1, 2])
+        self.assertTrue(all(r["job_id"] == "20261205-100000-aaa111" for r in reviews))
+
+    def test_prune_storage_and_prune_old_preserve_metrics(self):
+        cr = self.runner
+        with mock.patch.object(cr, "HOME", self.home):
+            job_dir = self._make_job_dir(
+                "20261001-100000-old001",
+                args_data={"cwd": "/tmp/repo", "engine": "codex", "context": {"owner": "s1", "write": True}},
+                events=[{"type": "runner.phase", "attempt": 1, "phase": "codex_running", "time": time.time() - 40 * 86400}],
+            )
+            (job_dir / "big.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+            cr.write_result(job_dir, {"status": "completed", "duration_s": 10.0})
+            old_ts = time.time() - 40 * 86400
+            os.utime(job_dir / "result.json", (old_ts, old_ts))
+
+            metrics_files_before = sorted((self.home / "metrics").glob("*.jsonl"))
+            self.assertTrue(metrics_files_before)
+            snapshot_before = {p.name: p.read_bytes() for p in metrics_files_before}
+
+            cr.prune_storage(0.5)
+            self.assertFalse(job_dir.exists())
+
+            # Also verify prune_old leaves metrics untouched
+            job_dir2 = self._make_job_dir(
+                "20261002-100000-old002",
+                args_data={"cwd": "/tmp/repo", "engine": "codex", "context": {"owner": "s1", "write": True}},
+                events=[],
+            )
+            cr.write_result(job_dir2, {"status": "completed", "duration_s": 10.0})
+            os.utime(job_dir2 / "result.json", (old_ts, old_ts))
+            cr.prune_old("jobs")
+            self.assertFalse(job_dir2.exists())
+
+            metrics_after = {p.name: p.read_bytes() for p in (self.home / "metrics").glob("*.jsonl")}
+            for name, content in snapshot_before.items():
+                self.assertIn(name, metrics_after)
+                self.assertTrue(metrics_after[name].startswith(content))
+
+    def test_metrics_write_exception_does_not_affect_job_or_review(self):
+        cr = self.runner
+        with mock.patch.object(cr, "HOME", self.home):
+            job_dir = self._make_job_dir(
+                "20261205-110000-err001",
+                args_data={
+                    "cwd": "/tmp/repo", "engine": "codex",
+                    "context": {"owner": "s1", "task": "t", "acceptance": ["a"], "write": True},
+                },
+                events=[],
+            )
+            with mock.patch.object(cr, "_append_metrics_line", side_effect=OSError("disk full")):
+                cr.write_result(job_dir, {"status": "completed", "duration_s": 5.0})
+            saved = json.loads((job_dir / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "completed")
+
+            review_args = SimpleNamespace(job_id="20261205-110000-err001", reviewer="s1")
+            with mock.patch.object(cr, "validate_review"), \
+                    mock.patch.object(cr, "_append_metrics_line", side_effect=RuntimeError("boom")):
+                status = cr.review_job(review_args, {"status": "verified"})
+            self.assertEqual(status["verification_status"], "verified")
+
+    def test_concurrent_metrics_append_produces_valid_lines(self):
+        cr = self.runner
+        count = 32
+        with mock.patch.object(cr, "HOME", self.home):
+            job_dirs = []
+            for i in range(count):
+                jid = f"20261205-1200{i:02d}-{i:06x}"
+                jd = self._make_job_dir(
+                    jid,
+                    args_data={"cwd": "/tmp/repo", "engine": "gemini", "model": "gemini-4-neon-high",
+                               "context": {"owner": f"s-{i % 4}", "write": True}},
+                    events=[{"type": "runner.phase", "attempt": 1, "phase": "gemini_running", "time": 1796450000.0 + i}],
+                )
+                job_dirs.append((jid, jd))
+
+            def worker(item):
+                jid, jd = item
+                cr.write_result(jd, {"status": "completed", "duration_s": float(10 + len(jid))})
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(worker, job_dirs))
+
+        rows = self._read_ledger("jobs")
+        self.assertEqual(len(rows), count)
+        self.assertEqual({r["job_id"] for r in rows}, {jid for jid, _ in job_dirs})
+
+    def test_dispatch_stats_selftest_including_cross_day_active_hours(self):
+        tools_dir = RUNNER.parent.parent / "tools"
+        sys.path.insert(0, str(tools_dir))
+        import dispatch_stats
+        dispatch_stats.run_selftest()
+
+
 class PerJobWorktreeTests(unittest.TestCase):
     def setUp(self):
         import codex_runner
