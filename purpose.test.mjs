@@ -26,6 +26,7 @@ function initGitRepo(dir) {
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: dir, stdio: 'ignore' });
   writeFileSync(path.join(dir, 'app.txt'), 'v1\n');
   execFileSync('git', ['add', 'app.txt'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
@@ -499,7 +500,7 @@ test('codex_purpose tool records purpose + renames DSH title, and merge_health p
       await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(cleared, true, 'merge-health.json should be cleared after auto-recovery merge');
-    assert.equal(readFileSync(path.join(repo, 'app.txt'), 'utf8'), 'v2 from worktree\n');
+    assert.equal(readFileSync(path.join(repo, 'app.txt'), 'utf8').trim(), 'v2 from worktree');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
