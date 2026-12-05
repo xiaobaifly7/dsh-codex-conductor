@@ -2701,7 +2701,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 旧实例仍按 High 自动派了一单核验。卸载后不再自动派单，核验由新实例的补扫（加载时和各会话下一次调用工具时）接上。
   let disposed = false;
   ctx.effect?.(() => () => { disposed = true; });
-  async function withAutoVerification(value, exec, { source, catchup = false } = {}) {
+  async function withAutoVerification(value, exec, { catchup = false } = {}) {
     if (cfg.autoVerify === 'off' || disposed) return value;
     const id = value.job_id;
     if (!eligibleForAutoVerification(value)) return value;
@@ -2709,7 +2709,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const owner = lastSuccessor(aliases, value.context.owner) ?? value.context.owner;
     const ownerAgent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
     // Catch-up cannot infer a stop boundary from an unloaded owner's ID alone.
-    if (!Array.isArray(ownerAgent?.session?.log) || !automaticJobAllowed(ownerAgent, source ?? value)) return value;
+    if (!Array.isArray(ownerAgent?.session?.log) || !automaticJobAllowed(ownerAgent, value)) return value;
     let pending = autoVerifications.get(id);
     if (catchup && pending) {
       const receipt = await pending;
@@ -2727,15 +2727,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           return { auto_verify: { [key]: reason }, line: `插件未自动派出对 ${id} 的核验：${errorText(reason)}。之后可用 codex_verify ${id}。` };
         };
         try {
-          const current = source ?? await conductor.waitJob(id, 0);
-          if (unknownState(current)) return skipped(current.error ?? current.error_kind ?? current.status, 'error');
-          if (!source && !eligibleForAutoVerification(withReport(current))) return;
-          if (cfg.verificationReuse && withoutVerificationProduct(current)) {
+          if (cfg.verificationReuse && withoutVerificationProduct(value)) {
             const reason = `任务 ${id} 受阻，未记录改动或可核验结果。先解除阻塞。`;
             return { auto_verify: { skipped: reason }, line: reason };
           }
-          if (await hasLaterRound(current)) {
+          if (await hasLaterRound(value)) {
             return catchup ? undefined : skipped('已有后续轮次');
+          }
+          // 派单前再查一次最新状态，避免复用过时的终态快照给已人工复核的原单重复派核验。
+          const current = await conductor.waitJob(id, 0);
+          if (unknownState(current)) return skipped(current.error ?? current.error_kind ?? current.status, 'error');
+          if (!eligibleForAutoVerification(withReport(current))) return;
+          if (cfg.verificationReuse && withoutVerificationProduct(current)) {
+            const reason = `任务 ${id} 受阻，未记录改动或可核验结果。先解除阻塞。`;
+            return { auto_verify: { skipped: reason }, line: reason };
           }
           owner = lastSuccessor(aliases, current.context.owner) ?? current.context.owner;
           const agent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
@@ -2955,7 +2960,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return { ...value, rendered: at < 0 ? [value.rendered, '--- 下一步 ---', first].join('\n')
       : `${value.rendered.slice(0, at + marker.length)}${first}\n${value.rendered.slice(at + marker.length)}` };
   }
-  async function withCompletionNotices(value, exec, { allowFallback = true, reviewSource, statusSource } = {}) {
+  async function withCompletionNotices(value, exec, { allowFallback = true, reviewSource } = {}) {
     if (!value.context?.verification_of) value = await withReviewSkeleton(value, value, exec);
     // 只认配置的那个模型通道报的额度：单次指定的其他通道用完，不该停掉所有 Codex。
     if (value.status === 'failed' && jobEngine(value) === 'codex' &&
@@ -2970,7 +2975,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 核验判了 not_met：列出建立在被核验任务之上的流水线下游。
     const notMet = terminal && cfg.closeoutGuard !== false && value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) &&
       (value.report ?? value.structured)?.criteria?.some(item => item?.status === 'not_met');
-    const [result, notices, parked, fallback, downstream] = await Promise.all([withAutoVerification(value, exec, { source: statusSource }), laterRoundNotices(value, exec),
+    const [result, notices, parked, fallback, downstream] = await Promise.all([withAutoVerification(value, exec), laterRoundNotices(value, exec),
       value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) ? observeParkedReview(value).catch(parkedWarning) : undefined,
       allowFallback ? fallbackOnFailure(value, exec) : undefined,
       notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '']);
@@ -3062,7 +3067,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         autoVerifyWarning(`${job.job_id}：${errorText(source.error ?? source.error_kind ?? source.status)}`);
         continue;
       }
-      const result = await withAutoVerification(withReport(source), undefined, { source, catchup: true });
+      const result = await withAutoVerification(withReport(source), undefined, { catchup: true });
       if (result.auto_verify?.job_id && ++started >= limit) return;
     }
   }
@@ -3210,7 +3215,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   }
 
   // 回执已消费，派核验不能占用状态查询的超时预算。
-  async function verifyRendered(value, exec, source) {
+  async function verifyRendered(value, exec) {
     const { job_id: id, rendered } = value;
     let receipt = await autoVerifications.get(id);
     let parked = await parkedEvaluations.get(id)?.result;
@@ -3224,11 +3229,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     let current;
     if (auto || items.length || checkParked || needsSkeleton) {
       try {
-        current = source && source.status !== 'running' ? source : await conductor.waitJob(id, 0, exec?.signal);
+        current = await conductor.waitJob(id, 0, exec?.signal);
         if (items.length) lines.push(...await laterRoundNotices(current, exec, items));
         if (checkParked) parked = await observeParkedReview(current).catch(parkedWarning);
         if (auto) {
-          await withAutoVerification(withReport(current), exec, { source: current });
+          await withAutoVerification(withReport(current), exec);
           receipt = await autoVerifications.get(id);
         }
       } catch (error) { autoVerifyWarning(error); }
@@ -3255,8 +3260,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 后台监控与本轮长等待共用同一任务；空闲会话仍能收到完成通知。
   const finishStatus = (value, exec) => {
     rememberProducts(value);
-    return withCompletionNotices({ ...value, next: nextStep(value, undefined, undefined, cfg) }, exec,
-      { statusSource: value });
+    return withCompletionNotices({ ...value, next: nextStep(value, undefined, undefined, cfg) }, exec);
   };
 
   function notifyOnDone(value, exec, finish, { omitWait = false } = {}) {
@@ -3876,8 +3880,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         ? '\n规划下一次派活前，再对照系统提示词里的「派活给 Codex 前的规划要求」。' : '';
       return withCompletionNotices({ ...value, next: nextStep(value, args.acceptance, Boolean(args.resume),
         { ...cfg, readOnly: args.write !== true }) + reminder }, exec,
-      { reviewSource: started?.status !== 'running' ? guard.verificationSource : undefined,
-        statusSource: started?.status === 'running' ? result : undefined });
+      { reviewSource: started?.status !== 'running' ? guard.verificationSource : undefined });
     };
     // 取得 job_id 后才响应中止，避免留下已启动却无人管理的 Codex。
     exec?.signal?.throwIfAborted();
@@ -4769,23 +4772,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   async function waitStatus(jobArg, seconds, exec, stop) {
     // 普通任务号不经过 await，保持原来的调用时序。
     const { jobId, note } = THREAD_ID.test(jobArg) ? await threadJob(jobArg, exec, 'codex_status', exec?.signal) : { jobId: jobArg };
-    let source;
     const value = await queryWithTimeout(async (signal) => {
       const bg = liveBackground(jobId, exec);
       // 原生后台状态不一定带 runner 归属，热加载后的首次等待先查持久化任务。
       if (bg && restrictedReads(exec)) {
-        source = await ensureOwnJob(jobId, exec, 'codex_status');
+        await ensureOwnJob(jobId, exec, 'codex_status');
         signal.throwIfAborted();
       }
       const waitSignal = exec?.signal || stop ? AbortSignal.any([signal, exec?.signal, stop].filter(Boolean)) : signal;
       return collect(jobId, bg, seconds, waitSignal);
     }, undefined, seconds * 1000 + QUERY_TIMEOUT_MS);
-    return { value, source, note };
+    return { value, note };
   }
   // codex_status 的整理部分：结束的结果补派自动核验、登记后台通知，并压掉无变化的重复查询。
-  async function showStatus({ value, source, note }, seconds, exec) {
+  async function showStatus({ value, note }, seconds, exec) {
     if (restrictedReads(exec) && !value.rendered) checkJobOwner(value, exec, 'codex_status');
-    const result = value.rendered ? await verifyRendered(value, exec, source) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
+    const result = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
     const shown = dampenStatus(result, exec, 'codex_status', seconds) ?? result;
     return !note ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${note}\n${shown.rendered}` }
       : { ...shown, next: shown.next ? `${note}\n${shown.next}` : note };
@@ -4864,19 +4866,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const { jobId, note: threadNote } = THREAD_ID.test(args.job_id) ? await threadJob(args.job_id, exec, 'codex_status', exec?.signal) : { jobId: args.job_id };
       args = { ...args, job_id: jobId };
       const seconds = Math.min(args.wait_seconds ?? 0, 86_400);
-      let source;
       const value = await queryWithTimeout(async (signal) => {
         const bg = liveBackground(args.job_id, exec);
         // 原生后台状态不一定带 runner 归属，热加载后的首次等待先查持久化任务。
         if (bg && restrictedReads(exec)) {
-          source = await ensureOwnJob(args.job_id, exec, 'codex_status');
+          await ensureOwnJob(args.job_id, exec, 'codex_status');
           signal.throwIfAborted();
         }
         const waitSignal = exec?.signal ? AbortSignal.any([signal, exec.signal]) : signal;
         return collect(args.job_id, bg, seconds, waitSignal);
       }, undefined, seconds * 1000 + QUERY_TIMEOUT_MS);
       if (restrictedReads(exec) && !value.rendered) checkJobOwner(value, exec, 'codex_status');
-      const result = value.rendered ? await verifyRendered(value, exec, source) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
+      const result = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
       const shown = dampenStatus(result, exec, 'codex_status', seconds) ?? result;
       return !threadNote ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${threadNote}\n${shown.rendered}` }
         : { ...shown, next: shown.next ? `${threadNote}\n${shown.next}` : threadNote };

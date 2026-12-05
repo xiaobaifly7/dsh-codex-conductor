@@ -9371,7 +9371,7 @@ test('auto catch-up scans and excludes reviewed, superseded, read-only, verifica
   assert.equal(fs.existsSync(path.join(f.state, 'closeout-stats.json')), false);
 });
 
-test('auto verification starts once from a stored rendered completion with one source status read', async (t) => {
+test('auto verification starts once from a stored rendered completion and refreshes status before dispatch', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = autoVerifyFixture(t);
   const jobs = fakeJobs();
@@ -9391,14 +9391,14 @@ test('auto verification starts once from a stored rendered completion with one s
   const value = await pending;
   assert.deepEqual(value.auto_verify, { job_id: 'CHECK-1', status: 'completed' });
   assert.match(value.rendered, /原回执[\s\S]*插件已自动派出对 RENDERED 的只读核验 CHECK-1/);
-  assert.equal(h.calls.filter(argv => argv[0] === 'status' && argv[1] === 'RENDERED').length, 1);
+  assert.equal(h.calls.filter(argv => argv[0] === 'status' && argv[1] === 'RENDERED').length, 2);
   await queryStatus(h, 'RENDERED');
   assert.deepEqual(f.starts.map(c => c.verification_of), ['RENDERED']);
   assert.equal(f.stats().auto_verify_started, 1);
   assert.equal(f.stats().auto_verify_catchup, undefined);
 });
 
-test('terminal status starts and registers automatic verification with one source status read', async (t) => {
+test('terminal status starts and registers automatic verification after refreshing latest source status', async (t) => {
   const f = autoVerifyFixture(t);
   const start = Promise.withResolvers();
   const h = f.load({}, undefined, start.promise);
@@ -9412,7 +9412,45 @@ test('terminal status starts and registers automatic verification with one sourc
   start.resolve();
   const value = await pending;
   assert.deepEqual(value.auto_verify, { job_id: 'CHECK-1', status: 'completed' });
-  assert.equal(h.calls.filter(argv => argv[0] === 'status' && argv[1] === 'ONCE').length, 1);
+  assert.equal(h.calls.filter(argv => argv[0] === 'status' && argv[1] === 'ONCE').length, 2);
+});
+
+test('auto verification re-reads latest status and skips when source was manually reviewed before dispatch', async (t) => {
+  // Scenario A: source was unreviewed at initial status read, then manually reviewed before auto-verify dispatches.
+  const f = autoVerifyFixture(t);
+  let flipped = false;
+  const h = f.load({
+    listResult: (argv) => {
+      if (!flipped && argv.includes('--parent-job') && argv.includes('MANUAL')) {
+        flipped = true;
+        h.finals.MANUAL.verification_status = 'verified';
+      }
+      return { jobs: [] };
+    },
+  });
+  await settleAutoVerify();
+  h.finals.MANUAL = f.completed('MANUAL');
+  const value = await queryStatus(h, 'MANUAL');
+  assert.equal(value.auto_verify, undefined);
+  assert.deepEqual(f.starts, []);
+
+  // Scenario B: verifyRendered must not reuse a stale pre-collect terminal snapshot after manual review.
+  const f2 = autoVerifyFixture(t);
+  const jobs = fakeJobs();
+  let finish;
+  jobs.start({ owner: 'S1', kind: 'codex', label: 'Codex STALE-RENDERED',
+    run: () => ({ done: new Promise(resolve => { finish = resolve; }), cancel() {} }) });
+  const h2 = f2.load({ plannerReads: 'products' }, { jobs });
+  await settleAutoVerify();
+  h2.finals['STALE-RENDERED'] = f2.completed('STALE-RENDERED');
+  const pending = h2.tools.codex_status.execute({ job_id: 'STALE-RENDERED', wait_seconds: 60 }, { agent: agentAt('/work/original') });
+  for (let n = 0; n < 10 && !h2.calls.some(a => a[0] === 'status' && a[1] === 'STALE-RENDERED'); n++) await tick();
+  // Manually reviewed before background completion is collected.
+  h2.finals['STALE-RENDERED'].verification_status = 'accepted_deviations';
+  finish({ status: 'completed', result: 'completed  job_id: STALE-RENDERED\n原回执' });
+  const rendered = await pending;
+  assert.equal(rendered.auto_verify, undefined);
+  assert.deepEqual(f2.starts, []);
 });
 
 test('auto verification skips a superseded normal completion with a reason', async (t) => {
