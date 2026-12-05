@@ -111,6 +111,7 @@ function shortReasonText(status, reason, files, message) {
     commit_error: '执行单自动提交失败',
     conv_dirty: '对话 worktree 有未提交改动',
     conv_writer_running: '对话 worktree 仍有写入单在跑',
+    unexpected_deletions: `包含超出 scope 的文件删除${filePart}`,
     merge_error: '合并出错',
   };
   if (reason && map[reason]) return map[reason];
@@ -284,7 +285,10 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       }
       return null;
     }
-    const files = Array.isArray(slot.conflict_files) ? slot.conflict_files.filter((f) => typeof f === 'string') : [];
+    const rawFiles = Array.isArray(slot.conflict_files) && slot.conflict_files.length
+      ? slot.conflict_files
+      : (Array.isArray(slot.retained_detail?.files) ? slot.retained_detail.files : []);
+    const files = rawFiles.filter((f) => typeof f === 'string');
     const reason = slot.retained_reason || (mapped === 'conflict' ? 'conflict' : slot.status);
     const record = {
       key,
@@ -327,7 +331,10 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       const mapped = slotHealthStatus(slot.status);
       if (!mapped) continue;
       activeSlotKeys.add(key);
-      const files = Array.isArray(slot.conflict_files) ? slot.conflict_files.filter((f) => typeof f === 'string') : [];
+      const rawFiles = Array.isArray(slot.conflict_files) && slot.conflict_files.length
+      ? slot.conflict_files
+      : (Array.isArray(slot.retained_detail?.files) ? slot.retained_detail.files : []);
+    const files = rawFiles.filter((f) => typeof f === 'string');
       const reason = slot.retained_reason || (mapped === 'conflict' ? 'conflict' : slot.status);
       const next = {
         key,

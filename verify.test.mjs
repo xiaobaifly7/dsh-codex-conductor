@@ -1,6 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -4295,5 +4295,149 @@ test('Review190 #1: failed/cancelled slot or verify slot modifying ignored file 
     assert.equal(slot1.retained_reason, 'ignored_clash');
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('junction-tracked-overlap #4: isIgnoredClashOnlySlot allows clean detached verify slot at borrowed/ancestor HEAD, blocks modified/dirty/running verify slot, and writes conflict files to retained_detail', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-vslot-clash-');
+  try {
+    const { renameSync } = await import('node:fs');
+    const stateDir = path.join(base, 'state');
+    writeFileSync(path.join(root, 'src', 'blob.bin'), 'repo-original\n');
+    const caller = { agent: { id: 'session-vslot001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    // 1. j1 commits C1, merges to conv, and gets verified.
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'c1-conv-edit\n');
+    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'C1');
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+    // Create a genuine ignored_clash in _j/1 during recycle so retained_detail gets populated.
+    writeFileSync(path.join(j1.cwd, 'src', 'blob.bin.tmp'), 'clashing-copy\n');
+    renameSync(path.join(j1.cwd, 'src', 'blob.bin.tmp'), path.join(j1.cwd, 'src', 'blob.bin'));
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const afterSettle = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const slotKey = Object.keys(afterSettle.slots).find(k => afterSettle.slots[k].slot_id === '_j/1');
+    const slot1 = afterSettle.slots[slotKey];
+    assert.equal(slot1.status, 'retained');
+    assert.equal(slot1.retained_reason, 'ignored_clash');
+    assert.ok(Array.isArray(slot1.retained_detail?.files) && slot1.retained_detail.files.includes('src/blob.bin'),
+      `retained_detail must contain conflict files, got: ${JSON.stringify(slot1.retained_detail)}`);
+
+    // 2. Turn _j/1 into a detached verification slot (branch: null, owner: 'v-verify01', clean worktree, no active verifications).
+    // Keep the ignored clash file on disk so reconcileJobSlots leaves it retained(ignored_clash) and mergeGate exercises isIgnoredClashOnlySlot directly.
+    const slotPath = slot1.path;
+    git(slotPath, 'checkout', '-q', '--detach', j1.worktree_commit);
+    const writeVerifySlot = (patch) => {
+      const cur = JSON.parse(readFileSync(slotFile, 'utf8'));
+      cur.slots[slotKey] = {
+        ...cur.slots[slotKey],
+        status: 'retained',
+        retained_reason: 'ignored_clash',
+        owner: 'v-verify01',
+        worktree_job_id: null,
+        job_id: null,
+        branch: null,
+        commit: j1.worktree_commit,
+        verify_job_ids: [],
+        ...patch,
+      };
+      writeFileSync(slotFile, JSON.stringify(cur, null, 2));
+    };
+
+    // Case A (cannot pass): dirty working tree -> MUST BLOCK mergeGate.
+    writeVerifySlot({});
+    writeFileSync(path.join(slotPath, 'src', 'dirty.txt'), 'dirty\n');
+    const blockedDirty = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.notEqual(blockedDirty.worktrees[0].status, 'merged', 'dirty detached verify slot must block mergeGate');
+    rmSync(path.join(slotPath, 'src', 'dirty.txt'));
+
+    // Case B (cannot pass): active verification still listed -> MUST BLOCK mergeGate.
+    writeVerifySlot({ verify_job_ids: ['V-running-1'] });
+    const blockedVerifying = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.notEqual(blockedVerifying.worktrees[0].status, 'merged', 'detached verify slot with active verify_job_ids must block mergeGate');
+
+    // Case C (cannot pass): slot wrote a brand-new commit (HEAD !== borrowed commit AND not ancestor of conv) -> MUST BLOCK mergeGate.
+    writeVerifySlot({ verify_job_ids: [] });
+    writeFileSync(path.join(slotPath, 'src', 'a.txt'), 'stray-verify-commit\n');
+    git(slotPath, 'add', '-A'); git(slotPath, 'commit', '-q', '-m', 'stray verify commit');
+    const strayCommit = git(slotPath, 'rev-parse', 'HEAD').trim();
+    const blockedNewCommit = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.notEqual(blockedNewCommit.worktrees[0].status, 'merged',
+      'detached verify slot with a new unmerged commit must block mergeGate');
+
+    // Case D (can pass): detached verify slot at borrowed commit (even if borrowed commit is NOT ancestor of conv, e.g. strayCommit),
+    // clean worktree, no active verifications -> MUST ALLOW mergeGate!
+    writeVerifySlot({ commit: strayCommit, verify_job_ids: [] });
+    const allowedMerged = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.equal(allowedMerged.worktrees[0].status, 'merged',
+      `clean detached verify slot at borrowed commit must pass mergeGate, got: ${JSON.stringify(allowedMerged)}`);
+    assert.equal(readFileSync(path.join(root, 'src', 'a.txt'), 'utf8'), 'c1-conv-edit\n');
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('junction-tracked-overlap #2 (plugin): mergeJobToConv (perJob=true) and mergeConversation (perJob=false) block unexpected_deletions with file list', async () => {
+  // Part A: perJob=true -> settleJobWorktree marks slot merge_blocked with unexpected_deletions and file list.
+  const envA = await makeTempGitRepo('conductor-perjob-del-a-');
+  try {
+    mkdirSync(path.join(envA.root, 'keepdir'), { recursive: true });
+    writeFileSync(path.join(envA.root, 'keepdir', 'keep.txt'), 'keep\n');
+    envA.git(envA.root, 'add', '-A'); envA.git(envA.root, 'commit', '-q', '-m', 'add keepdir');
+    const stateDir = path.join(envA.base, 'state');
+    const caller = { agent: { id: 'session-delpj001-0', session: { header: { cwd: envA.root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [envA.base], worktree: { repos: [envA.root], maxUntracked: 10, perJob: true } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(envA.root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'edited\n');
+    rmSync(path.join(j1.cwd, 'keepdir', 'keep.txt'));
+    envA.git(j1.cwd, 'add', '-A'); envA.git(j1.cwd, 'commit', '-q', '-m', 'delete keepdir outside scope');
+    j1.status = 'completed'; j1.execution_status = 'completed';
+    j1.worktree_commit = envA.git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+    const slots = Object.values(JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots);
+    const slot1 = slots.find(s => s.slot_id === '_j/1');
+    assert.equal(slot1.status, 'merge_blocked', `expected merge_blocked, got: ${JSON.stringify(slot1)}`);
+    assert.equal(slot1.retained_reason, 'unexpected_deletions');
+    assert.deepEqual(slot1.conflict_files, ['keepdir/keep.txt']);
+  } finally {
+    rmSync(envA.base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+
+  // Part B: perJob=false -> mergeConversation blocks with unexpected_deletions and file list.
+  const envB = await makeTempGitRepo('conductor-conv-del-b-');
+  try {
+    mkdirSync(path.join(envB.root, 'keepdir'), { recursive: true });
+    writeFileSync(path.join(envB.root, 'keepdir', 'keep.txt'), 'keep\n');
+    envB.git(envB.root, 'add', '-A'); envB.git(envB.root, 'commit', '-q', '-m', 'add keepdir');
+    const stateDir = path.join(envB.base, 'state');
+    const caller = { agent: { id: 'session-delcv001-0', session: { header: { cwd: envB.root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [envB.base], worktree: { repos: [envB.root], maxUntracked: 10, perJob: false } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(envB.root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'edited\n');
+    rmSync(path.join(j1.cwd, 'keepdir', 'keep.txt'));
+    envB.git(j1.cwd, 'add', '-A'); envB.git(j1.cwd, 'commit', '-q', '-m', 'delete keepdir outside scope in conv_wt');
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = envB.git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+
+    const mergeRes = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.equal(mergeRes.worktrees[0].status, 'blocked', `expected blocked, got: ${JSON.stringify(mergeRes)}`);
+    assert.equal(mergeRes.worktrees[0].reason, 'unexpected_deletions');
+    assert.deepEqual(mergeRes.worktrees[0].files, ['keepdir/keep.txt']);
+    assert.equal(existsSync(path.join(envB.root, 'keepdir', 'keep.txt')), true, 'main repo must keep keepdir/keep.txt');
+  } finally {
+    rmSync(envB.base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
