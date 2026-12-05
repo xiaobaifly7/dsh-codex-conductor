@@ -584,3 +584,223 @@ test('codex_derive_session reports prompt failure truthfully and includes the al
   assert.equal(host.renameCalls.some((c) => c.sessionId === host.parentId), false);
   assert.equal(existsSync(path.join(stateDir, 'handover.json')), false);
 });
+
+test('codex_conversations returns only same-project conversations excluding self, and fuzzy-matches + ranks by query', async (t) => {
+  const root = makeTempDir(t, 'conductor-convs-');
+  const repoA = path.join(root, 'repo-alpha');
+  const repoB = path.join(root, 'repo-beta');
+  const stateDir = path.join(root, 'state');
+  initGitRepo(repoA);
+  initGitRepo(repoB);
+  mkdirSync(stateDir, { recursive: true });
+
+  const subDirA = path.join(repoA, 'packages', 'web');
+  mkdirSync(subDirA, { recursive: true });
+
+  const now = Date.now();
+  const sSelf = 'session-self-0001';
+  const sExact = 'session-alpha-exact';
+  const sSub = 'session-alpha-sub';
+  const sTitleOnly = 'session-alpha-title';
+  const sOtherProj = 'session-beta-0001';
+
+  const purposeStore = createPurposeStore(stateDir);
+  purposeStore.set(sExact, { purpose: '登录超时排查', project: repoA, parentId: null });
+  purposeStore.set(sSub, { purpose: '修复用户登录请求超时', project: repoA, parentId: null });
+  purposeStore.set(sOtherProj, { purpose: '登录超时排查', project: repoB, parentId: null });
+
+  const sessionsMeta = new Map([
+    [sSelf, { header: { id: sSelf, cwd: subDirA, createdAt: now - 1000 }, title: '当前对话', updatedAt: now + 40_000 }],
+    [sExact, { header: { id: sExact, cwd: repoA, createdAt: now - 30_000 }, title: '原登录日志', updatedAt: now + 10_000 }],
+    [sSub, { header: { id: sSub, cwd: subDirA, createdAt: now - 10_000 }, title: '登录链路', updatedAt: now + 30_000 }],
+    [sTitleOnly, { header: { id: sTitleOnly, cwd: repoA, createdAt: now - 20_000 }, title: '登录超时复盘笔记', updatedAt: now + 20_000 }],
+    [sOtherProj, { header: { id: sOtherProj, cwd: repoB, createdAt: now - 5_000 }, title: '登录超时排查', updatedAt: now + 50_000 }],
+  ]);
+
+  const tools = new Map();
+  const ctx = {
+    get: (name) => {
+      if (name === 'sessionQuery') {
+        return {
+          listSessions: async () => [...sessionsMeta.values()].map((s) => ({ header: s.header })),
+        };
+      }
+      if (name === 'sessionProjectionCache') {
+        return {
+          cachedSnapshot: (header) => {
+            const m = sessionsMeta.get(header.id);
+            if (!m) return null;
+            return {
+              values: {
+                title: m.title,
+                workingDirectory: m.header.cwd,
+                turnBoundary: { openTurnStartSeq: header.id === sSub ? 10 : null },
+                userQuestions: { active: [], settled: [] },
+                sessionListMetadata: { blank: false, lastPromptAt: m.updatedAt },
+              },
+            };
+          },
+        };
+      }
+      if (name === 'sessions') return sessionsMeta;
+      return undefined;
+    },
+    inject: () => ({ dispose: () => {} }),
+    on: () => () => {},
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') t.after(d); },
+    tools: {
+      register: (tool) => tools.set(tool.name, tool),
+      guard: () => () => {},
+      get: (name) => tools.get(name),
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  };
+
+  apply(ctx, {
+    workspaces: [repoA, repoB],
+    stateDir,
+    autoResume: { enabled: false },
+  }, async () => ({ total: 0, next_offset: null, jobs: [] }));
+
+  const convTool = tools.get('codex_conversations');
+  assert.ok(convTool, 'codex_conversations tool should be registered');
+
+  const selfAgent = { id: sSelf, session: { id: sSelf, header: { cwd: subDirA }, log: [] } };
+
+  // Without query: returns only same-project conversations (excluding self and repoB), sorted by updated_at desc
+  const allRes = await convTool.execute({}, { agent: selfAgent });
+  assert.equal(allRes.status, 'ok');
+  assert.deepEqual(
+    allRes.conversations.map((c) => c.session_id),
+    [sSub, sTitleOnly, sExact],
+  );
+  assert.equal(allRes.conversations.some((c) => c.session_id === sSelf), false);
+  assert.equal(allRes.conversations.some((c) => c.session_id === sOtherProj), false);
+  for (const c of allRes.conversations) {
+    assert.equal(typeof c.purpose, 'string');
+    assert.equal(typeof c.status, 'string');
+    assert.equal(typeof c.updated_at, 'number');
+    assert.equal(typeof c.unmerged_commits, 'number');
+  }
+
+  // With query: fuzzy matches purpose & title, ranks exact/substring on purpose above title/subsequence, still excludes repoB
+  const qRes = await convTool.execute({ query: '登录超时' }, { agent: selfAgent });
+  assert.equal(qRes.status, 'ok');
+  assert.deepEqual(
+    qRes.conversations.map((c) => c.session_id),
+    [sExact, sTitleOnly, sSub],
+  );
+  assert.equal(qRes.conversations.some((c) => c.session_id === sOtherProj), false);
+
+  // Non-matching query returns empty list
+  const emptyRes = await convTool.execute({ query: '完全不存在的话题' }, { agent: selfAgent });
+  assert.equal(emptyRes.status, 'ok');
+  assert.deepEqual(emptyRes.conversations, []);
+});
+
+test('codex_purpose parent_session_id only works on first set and must belong to an existing same-project session', async (t) => {
+  const root = makeTempDir(t, 'conductor-purpose-parent-');
+  const repoA = path.join(root, 'repo-alpha');
+  const repoB = path.join(root, 'repo-beta');
+  const stateDir = path.join(root, 'state');
+  initGitRepo(repoA);
+  initGitRepo(repoB);
+  mkdirSync(stateDir, { recursive: true });
+
+  const now = Date.now();
+  const sNew = 'session-new-child';
+  const sSameParent = 'session-alpha-parent';
+  const sOtherParent = 'session-beta-parent';
+
+  const purposeStore = createPurposeStore(stateDir);
+  purposeStore.set(sSameParent, { purpose: '接口性能优化', project: repoA, parentId: null });
+  purposeStore.set(sOtherParent, { purpose: '别的项目任务', project: repoB, parentId: null });
+
+  const sessionsMeta = new Map([
+    [sNew, { header: { id: sNew, cwd: repoA, createdAt: now - 1000 }, title: '新对话', updatedAt: now - 1000 }],
+    [sSameParent, { header: { id: sSameParent, cwd: repoA, createdAt: now - 20_000 }, title: '接口性能优化', updatedAt: now - 20_000 }],
+    [sOtherParent, { header: { id: sOtherParent, cwd: repoB, createdAt: now - 10_000 }, title: '别的项目任务', updatedAt: now - 10_000 }],
+  ]);
+
+  const tools = new Map();
+  const renamed = [];
+  const ctx = {
+    get: (name) => {
+      if (name === 'sessionController') return { rename: async (req) => { renamed.push(req); } };
+      if (name === 'sessionQuery') return { listSessions: async () => [...sessionsMeta.values()].map((s) => ({ header: s.header })) };
+      if (name === 'sessionProjectionCache') {
+        return {
+          cachedSnapshot: (header) => {
+            const m = sessionsMeta.get(header.id);
+            if (!m) return null;
+            return {
+              values: {
+                title: m.title,
+                workingDirectory: m.header.cwd,
+                turnBoundary: { openTurnStartSeq: null },
+                userQuestions: { active: [], settled: [] },
+                sessionListMetadata: { blank: false, lastPromptAt: m.updatedAt },
+              },
+            };
+          },
+        };
+      }
+      if (name === 'sessions') return sessionsMeta;
+      return undefined;
+    },
+    inject: () => ({ dispose: () => {} }),
+    on: () => () => {},
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') t.after(d); },
+    tools: {
+      register: (tool) => tools.set(tool.name, tool),
+      guard: () => () => {},
+      get: (name) => tools.get(name),
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  };
+
+  apply(ctx, {
+    workspaces: [repoA, repoB],
+    stateDir,
+    autoResume: { enabled: false },
+  }, async () => ({ total: 0, next_offset: null, jobs: [] }));
+
+  const purposeTool = tools.get('codex_purpose');
+  const newAgent = { id: sNew, session: { id: sNew, header: { cwd: repoA }, log: [] } };
+
+  // 1. Rejects non-existent session, other-project session, and self
+  await assert.rejects(
+    () => purposeTool.execute({ purpose: '补全缓存单测', parent_session_id: 'session-does-not-exist' }, { agent: newAgent }),
+    /不存在或不属于当前项目/,
+  );
+  await assert.rejects(
+    () => purposeTool.execute({ purpose: '补全缓存单测', parent_session_id: sOtherParent }, { agent: newAgent }),
+    /不存在或不属于当前项目/,
+  );
+  await assert.rejects(
+    () => purposeTool.execute({ purpose: '补全缓存单测', parent_session_id: sNew }, { agent: newAgent }),
+    /不能指向当前会话自己/,
+  );
+
+  // 2. First set with valid same-project parent_session_id succeeds
+  const first = await purposeTool.execute({
+    purpose: '补全缓存单测',
+    parent_session_id: sSameParent,
+  }, { agent: newAgent });
+  assert.equal(first.status, 'ok');
+  assert.equal(first.purpose, '补全缓存单测');
+  assert.equal(first.parentId, sSameParent);
+  assert.equal(purposeStore.get(sNew)?.parentId, sSameParent);
+
+  // 3. Subsequent update with parent_session_id is rejected
+  await assert.rejects(
+    () => purposeTool.execute({ purpose: '调整缓存单测范围', parent_session_id: sSameParent }, { agent: newAgent }),
+    /只能在首次设置/,
+  );
+
+  // 4. Subsequent update WITHOUT parent_session_id still works normally (purpose is NOT locked) and preserves parentId
+  const second = await purposeTool.execute({ purpose: '调整缓存单测范围' }, { agent: newAgent });
+  assert.equal(second.status, 'ok');
+  assert.equal(second.purpose, '调整缓存单测范围');
+  assert.equal(second.parentId, sSameParent);
+});

@@ -50,7 +50,7 @@ const { researchEngineTask, researchSocialTask, researchTask, missingResearchHea
   createdSince, acceptedReports, RESEARCH_TASK_RULES } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
-const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
+const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, listProjectConversations, findSameProjectConversation, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
 const { deriveSession, steerDeriveSession } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
 
@@ -8041,13 +8041,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   registerTool({
     name: 'codex_purpose',
     description: '记录或更新本对话的一句话目的（限 18 个字以内），同时把 DSH 侧栏标题改为这个目的（不会再被自动标题覆盖）。' +
-      '开新对话首轮明确目的后、或对话目的调整时调用。',
+      '开新对话首轮明确目的后、或对话目的调整时调用；首次设置时可传 parent_session_id 关联同一项目里的来源对话。',
     presentCall: (a) => ({ card: 'generic', kind: 'execute', title: `记录对话目的${a?.purpose ? ` · ${String(a.purpose).slice(0, 18)}` : ''}` }),
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         purpose: { type: 'string', description: '本对话的一句话目的，限 18 个字以内。' },
+        parent_session_id: { type: 'string', description: '可选：来源/父对话 ID，仅可在首次设置目的时填写，且必须是同一项目里已存在的对话。' },
       },
       required: ['purpose'],
     },
@@ -8058,7 +8059,40 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const cleanPurpose = normalizePurpose(args?.purpose);
       const cwd = exec?.agent?.session?.header?.cwd ?? ctx.get?.('sessions')?.get?.(owner)?.header?.cwd ?? '';
       const { project } = findGitRoot(cwd);
-      const saved = purposeStore.set(owner, { purpose: cleanPurpose, project: project || null });
+      let parentId;
+      if (args?.parent_session_id !== undefined) {
+        if (typeof args.parent_session_id !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_-]{0,99}$/.test(args.parent_session_id.trim())) {
+          throw new Error('codex_purpose: parent_session_id 无效。');
+        }
+        const candidate = args.parent_session_id.trim();
+        if (purposeStore.get(owner)) {
+          throw new Error('codex_purpose: parent_session_id 只能在首次设置目的时填写，不能后续修改。');
+        }
+        if (candidate === owner) {
+          throw new Error('codex_purpose: parent_session_id 不能指向当前会话自己。');
+        }
+        const matched = await findSameProjectConversation({
+          targetSessionId: candidate,
+          currentSessionId: owner,
+          cwd,
+          stateDirectory,
+          purposeStore,
+          mergeHealthStore,
+          aliases,
+          ctx,
+          conductor,
+          signal: exec?.signal,
+        });
+        if (!matched) {
+          throw new Error(`codex_purpose: parent_session_id (${candidate}) 不存在或不属于当前项目，无法设为父会话。`);
+        }
+        parentId = candidate;
+      }
+      const saved = purposeStore.set(owner, {
+        purpose: cleanPurpose,
+        project: project || null,
+        ...(parentId !== undefined ? { parentId } : {}),
+      });
       let renamed = false;
       let renameError;
       const controller = ctx.get?.('sessionController');
@@ -8113,6 +8147,42 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         workspaces,
         sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
       });
+    },
+  });
+
+  registerTool({
+    name: 'codex_conversations',
+    description: '只读列出当前对话所在项目（同一 git 根，无 git 时同一 cwd）里的其他对话：会话 ID、一句话目的、状态、最后活动时间、未并回提交数。' +
+      '传入 query 时按目的和标题模糊匹配并排序。适合在用户说“接着某某对话做 X”时按名称定位旧对话。',
+    presentCall: (a) => ({ card: 'generic', kind: 'read', title: `查询同项目对话${a?.query ? ` · ${String(a.query).slice(0, 18)}` : ''}` }),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        query: { type: 'string', description: '可选：按对话目的或标题模糊匹配并按相关度排序。' },
+      },
+    },
+    output: DATA_OUTPUT,
+    async execute(args, exec) {
+      const owner = exec?.agent?.id;
+      if (!owner || !stateDirectory) throw new Error('codex_conversations: 需要当前会话 ID 和插件状态目录');
+      if (args?.query !== undefined && typeof args.query !== 'string') {
+        throw new Error('codex_conversations: query 必须是字符串。');
+      }
+      const cwd = exec?.agent?.session?.header?.cwd ?? ctx.get?.('sessions')?.get?.(owner)?.header?.cwd ?? '';
+      const result = await listProjectConversations({
+        currentSessionId: owner,
+        cwd,
+        query: args?.query ?? '',
+        stateDirectory,
+        purposeStore,
+        mergeHealthStore,
+        aliases,
+        ctx,
+        conductor,
+        signal: exec?.signal,
+      });
+      return { status: 'ok', ...result };
     },
   });
 
@@ -8876,7 +8946,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!record || record.pid === process.pid || pidReused(record.pid, record.loadedAt)) writeFileSync(loadedFile,
       JSON.stringify({ ...loadedIdentity, loadedAt: new Date().toISOString(), pid: process.pid, module: import.meta.url, workspaces: cfg.roots,
         ...(cfg.unknownConfig.length ? { unknownConfig: cfg.unknownConfig } : {}),
-        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_purpose', 'codex_derive_session', 'codex_watch', 'codex_runtime',
+        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_purpose', 'codex_derive_session', 'codex_conversations', 'codex_watch', 'codex_runtime',
           ...(cfg.gemini ? ['gemini_write', 'codex_model'] : []), ...(cfg.worktree.repos.length ? ['codex_worktree'] : [])],
         allowHostAccess: cfg.allowHostAccess === true, defaultHostAccess: cfg.defaultHostAccess === true,
         plannerAnswers: cfg.plannerAnswers === true,

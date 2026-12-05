@@ -74,7 +74,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
         'export const parseSectionHeaders = () => [], verifyOffsets = () => ({ valid: true, failedChecks: [] });\n');
       writeFileSync(path.join(dir, 'purpose.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('purpose-${version}');\n` +
-        'export const createPurposeStore = () => ({}), createMergeHealthStore = () => ({}), buildWorkspaceOverview = async () => ({}), findGitRoot = () => ({ project: "", isGit: false }), normalizePurpose = (s) => s;\n');
+        'export const createPurposeStore = () => ({}), createMergeHealthStore = () => ({}), buildWorkspaceOverview = async () => ({}), listProjectConversations = async () => ({}), findSameProjectConversation = async () => null, findGitRoot = () => ({ project: "", isGit: false }), normalizePurpose = (s) => s;\n');
       writeFileSync(path.join(dir, 'derive.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('derive-${version}');\n` +
         'export const deriveSession = async () => ({}), steerDeriveSession = async () => ({});\n');
@@ -1211,7 +1211,7 @@ test('apply registers default tools in order, a guard and the false-dispatch che
   apply({ tools: { register: (t) => tools.push(t), guard: (g) => guards.push(g) }, on: (ev, fn) => { handlers[ev] = fn; } },
     { workspaces: ['F:\\work\\项目'] });
   assert.deepEqual(tools.map((t) => t.name), ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output',
-    'codex_continue', 'codex_review', 'codex_summary', 'codex_offset_check', 'codex_purpose', 'codex_derive_session', 'codex_watch', 'codex_runtime']);
+    'codex_continue', 'codex_review', 'codex_summary', 'codex_offset_check', 'codex_purpose', 'codex_derive_session', 'codex_conversations', 'codex_watch', 'codex_runtime']);
   assert.deepEqual(tools[0].parameters.required, ['task', 'acceptance', 'write']);
   assert.match(tools[0].description, /固定为 JSON[\s\S]*启动不了 Windows 程序/);
   assert.equal(guards.length, 1);
