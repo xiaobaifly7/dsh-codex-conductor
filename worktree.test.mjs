@@ -526,7 +526,9 @@ test('ignored_clash (.asar & original-fs): untouched .asar hardlink recycles cle
 
 test('junction-tracked-overlap #1: stale junction on dir that later gains tracked files is unlinked before checkout without writing to main repo', async () => {
   const root = repo('junction-overlap-1');
-  // Stage 1: T172-work only contains an ignored file (*.bin); T172-work itself is NOT ignored.
+  // Stage 1: T172-work is ignored (matching POSIX symlink fixture convention) and only contains an ignored file (*.bin).
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\nT172-work\n');
+  commitAll(root, 'ignore T172-work initially');
   mkdirSync(path.join(root, 'T172-work'), { recursive: true });
   writeFileSync(path.join(root, 'T172-work', 'backup.bin'), 'precious-ignored-backup\n');
   clearIgnoredCache(root);
@@ -545,7 +547,7 @@ test('junction-tracked-overlap #1: stale junction on dir that later gains tracke
   });
   assert.equal(rec1.status, 'idle');
 
-  // Stage 2: Another branch/commit C1 adds tracked files inside T172-work/ (NOT yet merged into main repo).
+  // Stage 2: Another branch/commit C1 un-ignores T172-work and adds tracked files inside T172-work/ (NOT yet merged into main repo).
   const slot2 = await acquireJobWorktree({
     repo: root, convBranch: conv.branch, baseCommit: base0, jobBranch: 'job/junc0001/j2',
     existingSlots: [{ ...slot1, status: 'in_use', owner: 'temp-hold' }],
@@ -554,6 +556,7 @@ test('junction-tracked-overlap #1: stale junction on dir that later gains tracke
   if (lstatSync(path.join(slot2.path, 'T172-work')).isSymbolicLink()) {
     rmSync(path.join(slot2.path, 'T172-work'));
   }
+  writeFileSync(path.join(slot2.path, '.gitignore'), 'vm\nsrc/dump\n*.bin\n');
   mkdirSync(path.join(slot2.path, 'T172-work'), { recursive: true });
   writeFileSync(path.join(slot2.path, 'T172-work', '01-baseline.txt'), 'tracked-file-1\n');
   writeFileSync(path.join(slot2.path, 'T172-work', '02-audit.txt'), 'tracked-file-2\n');
@@ -584,7 +587,7 @@ test('junction-tracked-overlap #1: stale junction on dir that later gains tracke
   const merged2 = await mergeJobToConv({
     repo: root, convPath: conv.path, convBranch: conv.branch,
     jobPath: slot2.path, jobBranch: slot2.branch, jobId: 'J-2', jobBase: base0,
-    scope: ['T172-work'],
+    scope: ['T172-work', '.gitignore'],
   });
   assert.equal(merged2.status, 'merged', `mergeJobToConv must prune stale junction on conv_wt before ff-merge, got: ${JSON.stringify(merged2)}`);
   assert.equal(existsSync(path.join(root, 'T172-work', '01-baseline.txt')), false,
@@ -596,6 +599,8 @@ test('junction-tracked-overlap #1: stale junction on dir that later gains tracke
 
 test('junction-tracked-overlap #5: perJob=false conversation worktree prunes stale junction before mergeWorktree and syncIgnored without contaminating main repo', async () => {
   const root = repo('junction-overlap-5-conv');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\nevidence\n');
+  commitAll(root, 'ignore evidence initially');
   mkdirSync(path.join(root, 'evidence'), { recursive: true });
   writeFileSync(path.join(root, 'evidence', 'raw.bin'), 'ignored-evidence\n');
   clearIgnoredCache(root);
@@ -610,7 +615,8 @@ test('junction-tracked-overlap #5: perJob=false conversation worktree prunes sta
   writeFileSync(path.join(convA.path, 'src', 'a.txt'), 'one\nconvA-edit\n');
   commitAll(convA.path, 'convA edits src/a.txt');
 
-  // Meanwhile main gains tracked files inside evidence/ (e.g. merged from another conversation).
+  // Meanwhile main un-ignores evidence/ and gains tracked files inside evidence/ (e.g. merged from another conversation).
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n');
   writeFileSync(path.join(root, 'evidence', 'report.md'), 'main-tracked-report\n');
   commitAll(root, 'main adds evidence/report.md');
   clearIgnoredCache(root);
