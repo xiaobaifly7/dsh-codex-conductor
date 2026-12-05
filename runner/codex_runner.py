@@ -1445,6 +1445,32 @@ def release_error(state):
     return AGY_MODEL_UNRESOLVED_RELEASE if model_known(state) and AGY_MODEL_UNRESOLVED.search(error) else error
 
 
+NO_ACCOUNT_TERMINAL_REASONS = re.compile(
+    r"\b(?:re[-_ ]?login(?:_required)?|(?:auth|login)_required|(?:account_)?disabled"
+    r"|model_unsupported|account_not_found|invalid_request)\b"
+    r"|sign(?: the primary account| (?:it|this account))? in again",
+    re.I,
+)
+NO_ACCOUNT_POLL_MIN = 2.0
+NO_ACCOUNT_POLL_MAX = 15.0
+
+
+def _no_account_waitable(error, remaining_wait):
+    if getattr(error, "lease_code", None) != "no_account":
+        return False
+    if not getattr(error, "provider_not_started", False):
+        return False
+    if remaining_wait <= 0:
+        return False
+    reason_text = json.dumps({"error": str(error), "reason": getattr(error, "lease_reason", None)})
+    if NO_ACCOUNT_TERMINAL_REASONS.search(reason_text):
+        return False
+    delay_ms = getattr(error, "retry_after_ms", None)
+    if isinstance(delay_ms, (int, float)) and delay_ms > 0 and delay_ms / 1000 > remaining_wait:
+        return False
+    return True
+
+
 def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     """Run one provider attempt. With a DSH agy account pool the agy sign-in is leased from dsh-agy-link first: after
     every queue and outside process.lock, so a waiting job never holds it, and released once agy has exited."""
@@ -1455,14 +1481,46 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     lease = agy_runner.AccountLease(local_path(pool), f"dsh-codex-conductor/{Path(run_dir).name}", args.model,
                                     Path(run_dir) / "stderr.log")
     lease_started = time.monotonic()
-    try:
-        home, proxy = lease.acquire(thread_id, getattr(args, "agy_home", None), args.agy_proxy,
-                                    getattr(args, "agy_primary_home", None), timeout=args.timeout)
-    except agy_runner.LeaseError as error:
-        return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
-                "gemini_quota_kind": error.kind, "lease_error": True,
-                **({"end_reason": "timeout"} if error.kind == "timeout" else {}),
-                **provider_failure_fields(vars(error))}
+    wait_budget = getattr(args, "_account_wait_seconds", None)
+    wait_deadline = None if wait_budget is None else min(lease_started + wait_budget, lease_started + args.timeout)
+    waited_for_account = False
+    while True:
+        remaining_total = args.timeout if not waited_for_account else args.timeout - (time.monotonic() - lease_started)
+        try:
+            home, proxy = lease.acquire(thread_id, getattr(args, "agy_home", None), args.agy_proxy,
+                                        getattr(args, "agy_primary_home", None), timeout=remaining_total)
+            break
+        except agy_runner.LeaseError as error:
+            remaining_wait = 0.0 if wait_deadline is None else wait_deadline - time.monotonic()
+            if _no_account_waitable(error, remaining_wait):
+                if not waited_for_account:
+                    runner_event(run_dir, getattr(args, "_attempt", 0), "engine_wait", "no_account",
+                                 **provider_failure_fields(vars(error)))
+                    waited_for_account = True
+                delay_ms = getattr(error, "retry_after_ms", None)
+                poll = NO_ACCOUNT_POLL_MIN if delay_ms is None else max(
+                    NO_ACCOUNT_POLL_MIN, min(NO_ACCOUNT_POLL_MAX, delay_ms / 1000))
+                time.sleep(min(poll, max(0.0, remaining_wait)))
+                if time.monotonic() < wait_deadline:
+                    continue
+                return {**attempt_state(thread_id), "engine": "gemini", "failed": True,
+                        "error": f"Timed out waiting for a selectable agy account ({error}); agy was not started.",
+                        "gemini_quota_kind": "provider_permanent", "lease_error": True,
+                        "end_reason": "lock_timeout", "retry_budget_exhausted": True,
+                        **provider_failure_fields(vars(error))}
+            if waited_for_account and getattr(error, "lease_code", None) == "no_account" and not NO_ACCOUNT_TERMINAL_REASONS.search(
+                    json.dumps({"error": str(error), "reason": getattr(error, "lease_reason", None)})):
+                return {**attempt_state(thread_id), "engine": "gemini", "failed": True,
+                        "error": f"Timed out waiting for a selectable agy account ({error}); agy was not started.",
+                        "gemini_quota_kind": "provider_permanent", "lease_error": True,
+                        "end_reason": "lock_timeout", "retry_budget_exhausted": True,
+                        **provider_failure_fields(vars(error))}
+            return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
+                    "gemini_quota_kind": error.kind, "lease_error": True,
+                    **({"end_reason": "timeout"} if error.kind == "timeout" else {}),
+                    **provider_failure_fields(vars(error))}
+    if waited_for_account:
+        runner_event(run_dir, getattr(args, "_attempt", 0), "gemini_running")
     # The account that ran is the one a continuation must return to, the primary's home included.
     args.agy_home = home
     account = lease.account.get("id") if isinstance(lease.account, dict) else None
@@ -2024,6 +2082,8 @@ def classify(state, run_dir):
     """Return (error_kind, retryable) for an attempt that did not complete."""
     if state["end_reason"] == "timeout":
         return "timeout", False
+    if state["end_reason"] == "lock_timeout":
+        return "lock_timeout", False
     if state["end_reason"] in ("idle_timeout", "reconnect_timeout"):
         return state["end_reason"], True
     if state["end_reason"] in ("command_hung", "spawn_failed", "bad_arguments", "model_refused", "repeated_failure", "sandbox_setup_failed",
@@ -3656,6 +3716,14 @@ def execute(args, prompt, run_dir):
                 runner_event(run_dir, attempt, "gemini_running" if gemini else "codex_running", last_error_kind)
                 args._release_slot = release_slot
                 args._has_write_locks = bool(locks)
+                args._attempt = attempt
+                if gemini and getattr(args, "agy_pool", None):
+                    import agy_runner
+                    lock_timeout = getattr(args, "lock_timeout", None)
+                    args._account_wait_seconds = min(
+                        lock_timeout if lock_timeout is not None else agy_runner.LEASE_WAIT_MS / 1000,
+                        args.timeout,
+                    )
                 try:
                     state = run_attempt(args, prompt, run_dir, thread_id, repeat_guard)
                 finally:

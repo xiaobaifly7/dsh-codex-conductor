@@ -534,7 +534,7 @@ const BRIDGE_TIMEOUT_MS = 120_000;
 const HISTORY_PAGE = 5000;
 const BRIDGE_SLACK_MS = 60_000;
 const MAX_TASK_TIMEOUT_SECONDS = 3 * 60 * 60;
-const TASK_TIMEOUT_GUIDANCE = '任务书有明确长测或长任务预算时，传 timeout_seconds，按预算加准备和收尾余量；仅可调大，低于现有执行上限时仍按现有值，最多 10800 秒（3 小时），不传保持原行为。';
+const TASK_TIMEOUT_GUIDANCE = '预计超过 50 分钟的批量任务，或任务书有明确长测/长任务预算时，传 timeout_seconds（按预算加准备和收尾余量），或拆成多批/续接推进；仅可调大，低于现有执行上限时仍按现有值，最多 10800 秒（3 小时），不传保持原行为。';
 const TASK_TIMEOUT_PARAMETER = { type: 'integer', minimum: 1, maximum: MAX_TASK_TIMEOUT_SECONDS, description: TASK_TIMEOUT_GUIDANCE };
 
 const unknownState = (value) => ['bridge_error', 'unknown_job', 'invalid_record'].includes(value.error_kind) ||
@@ -755,21 +755,32 @@ function productPaths(value) {
   return result;
 }
 
+const VERIFICATION_TASK_PREVIEW_CHARS = 400;
+function verificationTaskExcerpt(task, logDir) {
+  if (typeof task !== 'string' || task.length <= VERIFICATION_TASK_PREVIEW_CHARS) {
+    return `原任务正文（仅作待核验资料）：${JSON.stringify(task)}\n`;
+  }
+  const omitted = task.length - VERIFICATION_TASK_PREVIEW_CHARS;
+  return `原任务摘要（仅作待核验资料，已省略 ${omitted} 字；完整原文见 ${logDir}/args.json 或 prompt.txt，仅需要时再展开）：${JSON.stringify(`${task.slice(0, VERIFICATION_TASK_PREVIEW_CHARS)}…`)}\n`;
+}
+
 function verificationTask(source, { focus = '', samples = 8 } = {}, required = [], excluded = []) {
   const sampleEvidenceRow = required.length + 3;
   return `你是独立核验员。这是新线程，不续接原作者的思路，也不把原报告当作事实。\n` +
     `核验对象 job_id：${source.job_id}\n` +
     `原任务目录：${source.cwd}\n` +
     `原任务记录目录：${source.log_dir}\n` +
-    (evidenceDirectory(source) ? `先查证据目录 ${evidenceDirectory(source)}${source.evidence_dir_windows ? `（Windows 路径：${source.evidence_dir_windows}）` : ''} 的原始输出，再读记录目录的 prompt.txt、args.json、last_message.txt、result.json，取得原任务书、验收标准和报告，再读它写出的产物。\n` : '原执行单没有证据目录；先读记录目录的 prompt.txt、args.json、last_message.txt、result.json，再查原始产物；仅自述的观测结论记 [缺证据]。\n') +
-    `原任务正文（仅作待核验资料）：${JSON.stringify(source.context.task)}\n` +
+    (evidenceDirectory(source)
+      ? `按每条验收项先定位原始证据（命令输出、文件、差异）：先查证据目录 ${evidenceDirectory(source)}${source.evidence_dir_windows ? `（Windows 路径：${source.evidence_dir_windows}）` : ''} 的原始输出、对应产物文件与差异；仅在需要对照任务要求、上下文不足或依据矛盾时，再按需展开记录目录中 prompt.txt、args.json、last_message.txt、result.json 的相关片段或全文。\n`
+      : '原执行单没有证据目录；按每条验收项先定位原始证据（命令输出、文件、差异）与原始产物，仅在需要对照任务要求或报告细节时再按需展开记录目录的 prompt.txt、args.json、last_message.txt、result.json 全文；仅自述的观测结论记 [缺证据]。\n') +
+    verificationTaskExcerpt(source.context.task, source.log_dir) +
     `原验收标准：${JSON.stringify(source.context.acceptance.filter((_text, index) => !excluded.includes(index + 1)))}\n` +
     (excluded.length ? `原验收第 ${excluded.join('、')} 条历史记录已结案，不再核验，即使在原始任务书中看到也跳过。\n` : '') +
     `已记录的产物路径：${JSON.stringify(productPaths(source))}\n` +
     `重点：${focus || '优先核对关键结论、数字和引用。'}\n` +
     (required.length ? `先核对必验的原验收第 ${required.map(item => item.index).join('、')} 条，再抽查其余结论。逐条运行允许的只读检查或回查原始运行记录；evidence 写观测结果和可定位的来源，只有自报或静态推断时记 blocked。\n` : '') +
     `独立抽查 ${samples} 条带出处的结论；不足 ${samples} 条则全部核对，并说明实际条数。不要只复述原报告。\n` +
-    `逐条回到原始出处，检查原文、上下文、数字与计算；找不到出处、出处不支持结论时明确说无法确认，不要猜测。\n` +
+    `逐条回到原始出处，优先定位与该项直接相关的命令输出、文件切片或差异，仅在需要时再展开全文，检查原文、上下文、数字与计算；找不到出处、出处不支持结论时明确说无法确认，不要猜测。\n` +
     `criteria 只按验收标准逐条给出，条数与验收标准相同，不要为每条抽查结论另加一行。抽查的每条结论写在第 ${sampleEvidenceRow} 条验收的 evidence 里，各占一行：` +
     `核对的结论；出处（文件与行号或可定位的来源）；是否属实（属实/不属实/无法确认）；不属实时实际是什么。\n` +
     `按 report.v2.schema.json 返回；第 ${sampleEvidenceRow} 条在有结论不属实时记 not_met，没有不属实但有无法确认时记 blocked，并说明缺少什么；summary 汇总抽查数和结果。\n` +
@@ -1175,7 +1186,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       '需要继续时先修复环境，外部条件改变后在下一单用 rerun_after_change 写明变化。';
   }
   if (value.status === 'running') {
-    if (value.phase === 'engine_wait') return `任务 ${value.job_id} 正在排队等 Gemini 名额（同时运行的 Gemini 任务已满），尚未启动。${waitForJob(value.job_id)}不要重复派活。`;
+    if (value.phase === 'engine_wait') return `任务 ${value.job_id} 正在排队等 Gemini ${value.last_error_kind === 'no_account' ? '可用账号（号池暂时无可选账号）' : '名额（同时运行的 Gemini 任务已满）'}，尚未启动。${waitForJob(value.job_id)}不要重复派活。`;
     if (value.phase === 'lock_wait') return `任务 ${value.job_id} 正在等待写锁（写入范围与在跑的写任务重叠），尚未启动 Codex。${waitForJob(value.job_id)}需要退出队列时用 codex_cancel，只取消本任务，不要重复派活。`;
     if (value.phase === 'codex_reconnecting') return `任务 ${value.job_id} 正在重连模型服务。${waitForJob(value.job_id)}不要重复派活。`;
     return `任务 ${value.job_id} 仍在执行。${waitForJob(value.job_id)}不要自己动手补做。`;
@@ -1239,6 +1250,10 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
         '先查明拒收原因并核对完成情况，确认有缺项再按原授权补做。不要用 resume 续这条线程或原样重派。';
     }
     if (value.error_kind === 'lock_timeout') {
+      if (value.lease_code === 'no_account') {
+        return productNotice + failureReceipt(value, '排队等待可用 Gemini 账号超时，尚未启动 Gemini') +
+          '请先推进其他获准工作，待账号冷却或额度恢复后再派单；不要立刻原样重派。';
+      }
       return productNotice + failureReceipt(value, '等待写锁超时，尚未启动 Codex') +
         '先用 codex_jobs 查询同目录正在运行的任务，再决定等待还是用 codex_cancel 取消持锁任务；不要直接重派。';
     }
@@ -1377,14 +1392,39 @@ export function summaryLine(value) {
 // 结果文字里列出的改动文件数上限；一单常有上百个证据文件，全列会让每次 codex_status 多出上万字
 const FILES_SHOWN = 30;
 
-// 已完成的结果只留核验用得上的：任务目录和一行改动清单；失败、取消、仍在执行的保留全部字段，便于排查。
+// 非完成态回执里只留规划端做决策用得上的字段（错误/进度/产物与日志路径/复核异常/续接状态），
+// 去掉与首行、逐条汇报、阻塞区重复或仅 runner 内部使用的字段（task_options、pid、blocking、structured 等）。
+const NON_COMPLETED_DETAIL_KEYS = new Set([
+  'error_kind', 'error', 'retryable', 'last_error_kind', 'retry_at', 'attempts',
+  'phase', 'attempt', 'seconds_since_last_event', 'last_activity',
+  'background_job_id', 'note',
+  'cwd', 'log_dir', 'output', 'out_of_scope',
+  'verification_error', 'report_note', 'ignore_warnings',
+  'reused_existing_child', 'submitted', 'blocking_jobs', 'unchanged',
+]);
+
+// 已完成的结果只留核验用得上的：任务目录和一行改动清单；失败、取消、仍在执行的也只留决策与排查字段。
 // 用量、日志目录等完整字段在 runner 的 result.json（runnerHome/jobs/<job_id>/）里
 function details(rest) {
   if (rest.status !== 'completed') {
-    const value = { ...rest };
-    if (value.context) value.context = { owner: value.context.owner, write: value.context.write, task: taskLine(value.context, 120),
-      ...(value.context.verification_of ? { verification_of: value.context.verification_of } : {}) };
-    return [JSON.stringify(value, null, 2)];
+    const value = {};
+    const statusMismatch = Boolean(rest.execution_status && rest.execution_status !== rest.status);
+    for (const [key, entry] of Object.entries(rest)) {
+      if (entry === undefined || entry === null) continue;
+      if (NON_COMPLETED_DETAIL_KEYS.has(key)) value[key] = entry;
+      else if (key === 'execution_status' && statusMismatch) value[key] = entry;
+      else if (key === 'report_status' && (entry === 'invalid' || statusMismatch || (rest.status !== 'running' && entry === 'missing'))) value[key] = entry;
+      else if (key === 'review_status' && statusMismatch) value[key] = entry;
+      else if (key === 'verification_status' && entry !== 'unreviewed') value[key] = entry;
+      else if (key === 'files_changed' && Array.isArray(entry) && entry.length) {
+        value.files_changed = entry.slice(0, FILES_SHOWN);
+        if ((rest.files_changed_total ?? entry.length) > value.files_changed.length) {
+          value.files_changed_total = rest.files_changed_total ?? entry.length;
+        }
+      }
+    }
+    if (rest.context?.verification_of) value.verification_of = rest.context.verification_of;
+    return Object.keys(value).length ? [JSON.stringify(value, null, 2)] : [];
   }
   // runner 最多列 300 条，总数照实给；文字里只列前 FILES_SHOWN 条，超出 scope 的改动由 outOfScope 单独列出
   const shown = rest.files_changed?.length;
@@ -1419,6 +1459,23 @@ function render(value) {
   // acceptance 已在逐条汇报或下一步里列出，continuation_ready=false 已在首行。
   const { final_message: answer, report, next, acceptance, resubmit, continuation_ready, ...rest } = value ?? {};
   const executor = jobEngine(rest) === 'gemini' ? 'Gemini' : 'Codex';
+  const blockers = value?.blocking ?? blockingState(value);
+  const header = `${summaryLine(value ?? {})}${rest.job_id ? `  job_id: ${rest.job_id}` : ''}${rest.thread_id ? `  thread_id: ${rest.thread_id}` : ''}` +
+    (executor === 'Gemini' ? `  engine: gemini${rest.conversation_id ? `  conversation_id: ${rest.conversation_id}` : ''}` : '');
+  // 续接被拒回执：规划端已看过原报告，不再重复整份逐条汇报与完成态明细，只留状态、错误、路径、阻塞、重提模板和下一步。
+  if (continuation_ready === false) {
+    const errorLine = rest.error_kind || rest.error
+      ? `错误${rest.error_kind ? `（${rest.error_kind}）` : ''}：${errorText(rest.error ?? rest.error_kind)}` : '';
+    const paths = [rest.cwd && `任务目录：${rest.cwd}`, rest.log_dir && `日志目录：${rest.log_dir}`, rest.output && `产物：${rest.output}`]
+      .filter(Boolean).join('；');
+    return [{ type: 'text', text: [
+      header, errorLine, paths,
+      ...(blockers.blockers.length ? ['--- 阻塞与待回答问题 ---', ...blockers.blockers.map((b) =>
+        `${b.id} [${b.kind}] ${b.message}${b.question ? `\n需要回答：${b.question}` : ''}${b.resolution ? `\n解除条件/已有信息：${b.resolution}` : ''}`)] : []),
+      ...(resubmit ? [`可填好后提交：codex_continue ${JSON.stringify(resubmit)}`] : []),
+      ...(next ? ['--- 下一步 ---', next] : []),
+    ].filter(Boolean).join('\n') }];
+  }
   const full = rest.log_dir ? `${rest.log_dir}/last_message.txt` : 'runner 任务目录里的 last_message.txt';
   // 不合 schema 的汇报（如 evidence 为 null）也要能显示；截断处不留半个代理对
   const clip = (v) => {
@@ -1434,10 +1491,8 @@ function render(value) {
     `未解决：${report.unresolved?.join('；') || '无'}`,
   ] : [];
   const extra = details(rest);
-  const blockers = value?.blocking ?? blockingState(value);
   return [{ type: 'text', text: [
-    `${summaryLine(value ?? {})}${rest.job_id ? `  job_id: ${rest.job_id}` : ''}${rest.thread_id ? `  thread_id: ${rest.thread_id}` : ''}` +
-      (executor === 'Gemini' ? `  engine: gemini${rest.conversation_id ? `  conversation_id: ${rest.conversation_id}` : ''}` : ''),
+    header,
     ...(report ? reportLines
       : answer ? [`--- ${executor} 最终答复${rest.truncated ? `（超过 8000 字已截断，全文见 ${full}）` : ''} ---`, answer] : []),
     ...(extra.length ? ['--- 详细字段 ---', ...extra] : []),
@@ -2701,7 +2756,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 旧实例仍按 High 自动派了一单核验。卸载后不再自动派单，核验由新实例的补扫（加载时和各会话下一次调用工具时）接上。
   let disposed = false;
   ctx.effect?.(() => () => { disposed = true; });
-  async function withAutoVerification(value, exec, { source, catchup = false } = {}) {
+  async function withAutoVerification(value, exec, { catchup = false } = {}) {
     if (cfg.autoVerify === 'off' || disposed) return value;
     const id = value.job_id;
     if (!eligibleForAutoVerification(value)) return value;
@@ -2709,7 +2764,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const owner = lastSuccessor(aliases, value.context.owner) ?? value.context.owner;
     const ownerAgent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
     // Catch-up cannot infer a stop boundary from an unloaded owner's ID alone.
-    if (!Array.isArray(ownerAgent?.session?.log) || !automaticJobAllowed(ownerAgent, source ?? value)) return value;
+    if (!Array.isArray(ownerAgent?.session?.log) || !automaticJobAllowed(ownerAgent, value)) return value;
     let pending = autoVerifications.get(id);
     if (catchup && pending) {
       const receipt = await pending;
@@ -2727,15 +2782,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           return { auto_verify: { [key]: reason }, line: `插件未自动派出对 ${id} 的核验：${errorText(reason)}。之后可用 codex_verify ${id}。` };
         };
         try {
-          const current = source ?? await conductor.waitJob(id, 0);
-          if (unknownState(current)) return skipped(current.error ?? current.error_kind ?? current.status, 'error');
-          if (!source && !eligibleForAutoVerification(withReport(current))) return;
-          if (cfg.verificationReuse && withoutVerificationProduct(current)) {
+          if (cfg.verificationReuse && withoutVerificationProduct(value)) {
             const reason = `任务 ${id} 受阻，未记录改动或可核验结果。先解除阻塞。`;
             return { auto_verify: { skipped: reason }, line: reason };
           }
-          if (await hasLaterRound(current)) {
+          if (await hasLaterRound(value)) {
             return catchup ? undefined : skipped('已有后续轮次');
+          }
+          // 派单前再查一次最新状态，避免复用过时的终态快照给已人工复核的原单重复派核验。
+          const current = await conductor.waitJob(id, 0);
+          if (unknownState(current)) return skipped(current.error ?? current.error_kind ?? current.status, 'error');
+          if (!eligibleForAutoVerification(withReport(current))) return;
+          if (cfg.verificationReuse && withoutVerificationProduct(current)) {
+            const reason = `任务 ${id} 受阻，未记录改动或可核验结果。先解除阻塞。`;
+            return { auto_verify: { skipped: reason }, line: reason };
           }
           owner = lastSuccessor(aliases, current.context.owner) ?? current.context.owner;
           const agent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
@@ -2877,6 +2937,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const verification = source.context?.verification_of ? source : undefined;
     let availability = '';
     let sample;
+    let canAcceptDeviations = true;
     if (verification) {
       const owner = exec?.agent?.id;
       // 挂起复核的回执已附按最新依据评估的原单模板，保留它的单行可提交格式。
@@ -2910,13 +2971,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         ...(sample ? [`核验 ${sample.job_id} 的抽查结论一行（第 ${sample.row} 条）判 not_met，须处理 sample:${sample.job_id}`] : []),
       ];
       const { deviations } = reviewTargets({ ...source, structured: source.report ?? source.structured });
-      const needsConfirmation = deviations.length > 0 && !canAnswer(log, source, owner);
+      const confirmed = canAnswer(log, source, owner);
+      const needsConfirmation = deviations.length > 0 && !confirmed;
+      canAcceptDeviations = !needsConfirmation && (confirmed || cfg.ownerDecisions !== 'owner');
       const statuses = [!reasons.length && !needsConfirmation && 'verified', 'needs_changes',
-        !needsConfirmation && 'accepted_deviations'].filter(Boolean).join('、');
+        canAcceptDeviations && 'accepted_deviations'].filter(Boolean).join('、');
       const measured = required.filter(item => !missing.includes(item));
       availability = `原任务 ${source.job_id} · 核验 ${verification.job_id} · 当前可用 status：${statuses}。` +
         (reasons.length ? `\n不能记 verified：${reasons.join('；')}。` : '') +
         (needsConfirmation ? `\n偏差 ${deviations.map(d => `${d.kind}#${d.index}`).join('、')} 待原会话用户确认后才能结案。` : '') +
+        (!needsConfirmation && !canAcceptDeviations ? '\n未满足项需原会话用户在作业结束后确认后才能记 accepted_deviations。' : '') +
         (measured.length ? `\n已匹配独立实测依据：原验收第 ${measured.map(({ index }) => index).join('、')} 条。` : '') +
         (undecided.length ? `\n待决定的阻塞：${undecided.join('、')}。如需接受未满足项，先按常设授权对原单用 codex_continue 提交 answers 或 resolution；` +
           '不可逆数据变更、对外动作、花钱、账号凭据及扩大安全边界留给所有者。' : '');
@@ -2936,7 +3000,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         (withoutProduct ? `${NO_PRODUCT_CLOSEOUT}\n` :
           (verification ? '按核验依据填写下方 codex_review，替换占位。' :
             '核验后填写 reviewSkeleton：status 选 verified、needs_changes 或 accepted_deviations；逐条填写结论和 evidence，替换所有 <待填>。') +
-          '保留 not_met/blocked 且接受未满足时，在该条加 accepted 原因；记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。' +
+          (!verification || canAcceptDeviations ? '保留 not_met/blocked 且接受未满足时，在该条加 accepted 原因；' : '') +
+          '记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。' +
           (sample ? `若确认抽查误判且要记 verified，在 notes 补「sample:${sample.job_id}: <待填误判依据>」；否则按实际差距记录。` : '') +
           '插件不代填结论或证据。\n') +
         `codex_review ${skeleton}`;
@@ -2950,7 +3015,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return { ...value, rendered: at < 0 ? [value.rendered, '--- 下一步 ---', first].join('\n')
       : `${value.rendered.slice(0, at + marker.length)}${first}\n${value.rendered.slice(at + marker.length)}` };
   }
-  async function withCompletionNotices(value, exec, { allowFallback = true, reviewSource, statusSource } = {}) {
+  async function withCompletionNotices(value, exec, { allowFallback = true, reviewSource } = {}) {
     if (!value.context?.verification_of) value = await withReviewSkeleton(value, value, exec);
     // 只认配置的那个模型通道报的额度：单次指定的其他通道用完，不该停掉所有 Codex。
     if (value.status === 'failed' && jobEngine(value) === 'codex' &&
@@ -2965,7 +3030,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 核验判了 not_met：列出建立在被核验任务之上的流水线下游。
     const notMet = terminal && cfg.closeoutGuard !== false && value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) &&
       (value.report ?? value.structured)?.criteria?.some(item => item?.status === 'not_met');
-    const [result, notices, parked, fallback, downstream] = await Promise.all([withAutoVerification(value, exec, { source: statusSource }), laterRoundNotices(value, exec),
+    const [result, notices, parked, fallback, downstream] = await Promise.all([withAutoVerification(value, exec), laterRoundNotices(value, exec),
       value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) ? observeParkedReview(value).catch(parkedWarning) : undefined,
       allowFallback ? fallbackOnFailure(value, exec) : undefined,
       notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '']);
@@ -3057,7 +3122,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         autoVerifyWarning(`${job.job_id}：${errorText(source.error ?? source.error_kind ?? source.status)}`);
         continue;
       }
-      const result = await withAutoVerification(withReport(source), undefined, { source, catchup: true });
+      const result = await withAutoVerification(withReport(source), undefined, { catchup: true });
       if (result.auto_verify?.job_id && ++started >= limit) return;
     }
   }
@@ -3205,7 +3270,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   }
 
   // 回执已消费，派核验不能占用状态查询的超时预算。
-  async function verifyRendered(value, exec, source) {
+  async function verifyRendered(value, exec) {
     const { job_id: id, rendered } = value;
     let receipt = await autoVerifications.get(id);
     let parked = await parkedEvaluations.get(id)?.result;
@@ -3219,11 +3284,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     let current;
     if (auto || items.length || checkParked || needsSkeleton) {
       try {
-        current = source && source.status !== 'running' ? source : await conductor.waitJob(id, 0, exec?.signal);
+        current = await conductor.waitJob(id, 0, exec?.signal);
         if (items.length) lines.push(...await laterRoundNotices(current, exec, items));
         if (checkParked) parked = await observeParkedReview(current).catch(parkedWarning);
         if (auto) {
-          await withAutoVerification(withReport(current), exec, { source: current });
+          await withAutoVerification(withReport(current), exec);
           receipt = await autoVerifications.get(id);
         }
       } catch (error) { autoVerifyWarning(error); }
@@ -3250,8 +3315,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 后台监控与本轮长等待共用同一任务；空闲会话仍能收到完成通知。
   const finishStatus = (value, exec) => {
     rememberProducts(value);
-    return withCompletionNotices({ ...value, next: nextStep(value, undefined, undefined, cfg) }, exec,
-      { statusSource: value });
+    return withCompletionNotices({ ...value, next: nextStep(value, undefined, undefined, cfg) }, exec);
   };
 
   function notifyOnDone(value, exec, finish, { omitWait = false } = {}) {
@@ -3871,8 +3935,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         ? '\n规划下一次派活前，再对照系统提示词里的「派活给 Codex 前的规划要求」。' : '';
       return withCompletionNotices({ ...value, next: nextStep(value, args.acceptance, Boolean(args.resume),
         { ...cfg, readOnly: args.write !== true }) + reminder }, exec,
-      { reviewSource: started?.status !== 'running' ? guard.verificationSource : undefined,
-        statusSource: started?.status === 'running' ? result : undefined });
+      { reviewSource: started?.status !== 'running' ? guard.verificationSource : undefined });
     };
     // 取得 job_id 后才响应中止，避免留下已启动却无人管理的 Codex。
     exec?.signal?.throwIfAborted();
@@ -4764,23 +4827,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   async function waitStatus(jobArg, seconds, exec, stop) {
     // 普通任务号不经过 await，保持原来的调用时序。
     const { jobId, note } = THREAD_ID.test(jobArg) ? await threadJob(jobArg, exec, 'codex_status', exec?.signal) : { jobId: jobArg };
-    let source;
     const value = await queryWithTimeout(async (signal) => {
       const bg = liveBackground(jobId, exec);
       // 原生后台状态不一定带 runner 归属，热加载后的首次等待先查持久化任务。
       if (bg && restrictedReads(exec)) {
-        source = await ensureOwnJob(jobId, exec, 'codex_status');
+        await ensureOwnJob(jobId, exec, 'codex_status');
         signal.throwIfAborted();
       }
       const waitSignal = exec?.signal || stop ? AbortSignal.any([signal, exec?.signal, stop].filter(Boolean)) : signal;
       return collect(jobId, bg, seconds, waitSignal);
     }, undefined, seconds * 1000 + QUERY_TIMEOUT_MS);
-    return { value, source, note };
+    return { value, note };
   }
   // codex_status 的整理部分：结束的结果补派自动核验、登记后台通知，并压掉无变化的重复查询。
-  async function showStatus({ value, source, note }, seconds, exec) {
+  async function showStatus({ value, note }, seconds, exec) {
     if (restrictedReads(exec) && !value.rendered) checkJobOwner(value, exec, 'codex_status');
-    const result = value.rendered ? await verifyRendered(value, exec, source) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
+    const result = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
     const shown = dampenStatus(result, exec, 'codex_status', seconds) ?? result;
     return !note ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${note}\n${shown.rendered}` }
       : { ...shown, next: shown.next ? `${note}\n${shown.next}` : note };
@@ -4859,19 +4921,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const { jobId, note: threadNote } = THREAD_ID.test(args.job_id) ? await threadJob(args.job_id, exec, 'codex_status', exec?.signal) : { jobId: args.job_id };
       args = { ...args, job_id: jobId };
       const seconds = Math.min(args.wait_seconds ?? 0, 86_400);
-      let source;
       const value = await queryWithTimeout(async (signal) => {
         const bg = liveBackground(args.job_id, exec);
         // 原生后台状态不一定带 runner 归属，热加载后的首次等待先查持久化任务。
         if (bg && restrictedReads(exec)) {
-          source = await ensureOwnJob(args.job_id, exec, 'codex_status');
+          await ensureOwnJob(args.job_id, exec, 'codex_status');
           signal.throwIfAborted();
         }
         const waitSignal = exec?.signal ? AbortSignal.any([signal, exec.signal]) : signal;
         return collect(args.job_id, bg, seconds, waitSignal);
       }, undefined, seconds * 1000 + QUERY_TIMEOUT_MS);
       if (restrictedReads(exec) && !value.rendered) checkJobOwner(value, exec, 'codex_status');
-      const result = value.rendered ? await verifyRendered(value, exec, source) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
+      const result = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
       const shown = dampenStatus(result, exec, 'codex_status', seconds) ?? result;
       return !threadNote ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${threadNote}\n${shown.rendered}` }
         : { ...shown, next: shown.next ? `${threadNote}\n${shown.next}` : threadNote };
@@ -5839,7 +5900,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const { background, ...args } = input ?? {};
       const cwd = taskCwd(args, sessionCwd(exec), cfg.workspaces);
       // 只预检池里还有可用账号；账号由 geminiWrite 每次启动 agy 前向 dsh-agy-link 租用（gemini.accountPool）。
-      if (cfg.gemini.accountPool) poolAccount(cfg.gemini.accountPool, cfg.gemini.forceModel ? cfg.gemini.model : args.model ?? cfg.gemini.model);
+      if (cfg.gemini.accountPool) poolAccount(cfg.gemini.accountPool, cfg.gemini.forceModel ? cfg.gemini.model : args.model ?? cfg.gemini.model, undefined, { modelCatalog: cfg.gemini.modelCatalog });
       const owner = exec?.agent?.id;
       const promptKey = typeof args.prompt === 'string' && args.prompt.trim()
         ? `${owner ?? ''}::${normalizedTaskIdentity(args.prompt)}` : '';

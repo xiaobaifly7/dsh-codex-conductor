@@ -723,6 +723,29 @@ test('verification completion identifies deviation confirmation before offering 
   assert.ok(!h.calls.some(call => call.argv[0] === 'review'));
 });
 
+test('verification receipt hides accepted_deviations under ownerDecisions=owner without user confirmation even with no deviations', async () => {
+  const source = { ...sourceJob(), started_at: 10, finished_at: 20, verification_status: 'unreviewed' };
+  source.context.must_verify = [1];
+  let h;
+  h = harness({ source, config: { plannerAnswers: false, ownerDecisions: 'owner' }, verificationResult: {
+    execution_status: 'completed', started_at: 21, finished_at: 23,
+    get structured() {
+      const value = report(h.payload().context.acceptance);
+      value.criteria[0].status = 'blocked';
+      return value;
+    },
+  } });
+  const unconfirmed = await h.verify();
+  assert.equal(unconfirmed.next.split('\n')[0], '原任务 SOURCE-1 · 核验 VERIFY-1 · 当前可用 status：needs_changes。');
+  assert.doesNotMatch(unconfirmed.next.split('\n')[0], /accepted_deviations/);
+
+  const repliedExec = { agent: { id: exec.agent.id, session: { header: { cwd: '/work/planner' }, log: [
+    { type: 'user/message', at: 25_000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '可以接受第一条暂不满足' }] } },
+  ] } } };
+  const confirmed = await h.tools.codex_status.execute({ job_id: 'VERIFY-1' }, repliedExec);
+  assert.equal(confirmed.next.split('\n')[0], '原任务 SOURCE-1 · 核验 VERIFY-1 · 当前可用 status：needs_changes、accepted_deviations。');
+});
+
 test('invalid or failed verification keeps diagnostic guidance without offering a review template', async () => {
   for (const verificationResult of [
     { status: 'completed', report_status: 'invalid', structured: undefined },
@@ -1139,6 +1162,22 @@ test('generated task embeds original task, acceptance, all products and report.v
   assert.equal(result.report_status, 'valid');
   assert.deepEqual(result.acceptance, context.acceptance);
   assert.deepEqual(result.report.files_changed, []);
+});
+
+test('verification prompt locates raw evidence per criterion first, expands full text only when needed, and omits long repeated task text', async () => {
+  const longBody = '背景说明：'.repeat(300) + 'TAIL_MARKER_ONLY_IN_LOG_DIR';
+  const source = { ...sourceJob(), context: { ...sourceJob().context, task: longBody } };
+  const h = harness({ source });
+  await h.verify();
+  const { prompt, context } = h.payload();
+  assert.match(prompt, /按每条验收项先定位原始证据（命令输出、文件、差异）/);
+  assert.match(prompt, /仅在.*需要时.*展开|按需展开/);
+  assert.ok(!prompt.includes('TAIL_MARKER_ONLY_IN_LOG_DIR'), 'must not paste long original task verbatim');
+  assert.ok(prompt.includes(`${source.log_dir}/args.json`), 'must point to args.json for on-demand full text');
+  assert.ok(prompt.includes(`原验收标准：${JSON.stringify(source.context.acceptance)}`), 'must keep all acceptance criteria');
+  assert.match(prompt, /全程保持项目和系统状态只读|保持项目、产物、日志和系统状态不变/);
+  assert.ok(prompt.includes('files_changed 必须为 []'));
+  assert.equal(context.acceptance.length, 4);
 });
 
 test('verification reuses background registration, result processing and status/jobs association', async () => {
@@ -1922,6 +1961,101 @@ test('when all usable accounts are benched only by 5h quota, rejection states th
       assert.doesNotMatch(err.message, /先做其他获准工作，等到重置时间再派单/);
       return true;
     },
+  );
+});
+
+test('account model catalog mismatch fails fast in preflight with model, account, and catalog list before enqueueing', async (t) => {
+  const { poolAccount } = await import('./engines.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-catalog-mismatch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const poolFile = path.join(dir, 'pool.json');
+  const catalogFile = path.join(dir, 'model-catalog.json');
+  const secretEmail = 'secret-user@example.com';
+  const secretToken = 'tok-secret-catalog-test';
+  writeFileSync(poolFile, JSON.stringify({
+    activeAccountIds: { google: 'acc_hydro' },
+    accounts: [
+      { id: 'acc_hydro', alias: 'hydro-only', dir: 'D:\\pool\\hydro', enabled: true, email: secretEmail, token: secretToken,
+        quotas: { google: { remainingFraction: 0.9, resetTime: new Date(Date.now() + 3600e3).toISOString() } } },
+    ],
+  }));
+  writeFileSync(catalogFile, JSON.stringify({
+    accounts: {
+      acc_hydro: { models: [{ id: 'gemini-4-hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] }] },
+      acc_full: { models: [
+        { id: 'gemini-4-neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+        { id: 'gemini-4-carbon', efforts: ['low', 'medium', 'high'] },
+      ] },
+    },
+  }));
+  // 1. Dispatch via codex_run fails in preflight without ever calling runner start.
+  const h = harness({ config: { defaultEngine: 'gemini', defaultHostAccess: true,
+    gemini: { command: gemini.command, model: 'gemini-4-carbon-high', accountPool: poolFile, modelCatalog: catalogFile } } });
+  await assert.rejects(
+    h.tools.codex_run.execute({ task: 'Check files.', acceptance, write: false }, exec),
+    (err) => {
+      assert.match(err.message, /gemini-4-carbon-high/);
+      assert.match(err.message, /hydro-only.*acc_hydro|acc_hydro/);
+      assert.match(err.message, /gemini-4-hydrogen/);
+      assert.ok(!err.message.includes(secretEmail), 'must not expose email');
+      assert.ok(!err.message.includes(secretToken), 'must not expose token');
+      return true;
+    },
+  );
+  assert.equal(h.calls.filter(c => c.argv[0] === 'start').length, 0, 'must not enqueue job into runner');
+
+  // 2. Multi-account pool: picks another usable account whose catalog includes carbon.
+  writeFileSync(poolFile, JSON.stringify({
+    activeAccountIds: { google: 'acc_hydro' },
+    accounts: [
+      { id: 'acc_hydro', alias: 'hydro-only', dir: 'D:\\pool\\hydro', enabled: true },
+      { id: 'acc_full', alias: 'full-acct', dir: 'D:\\pool\\full', enabled: true },
+    ],
+  }));
+  assert.equal(poolAccount(poolFile, 'gemini-4-carbon-high', undefined, { modelCatalog: catalogFile }).id, 'acc_full');
+
+  // 3. Pinned continuation on mismatched account still fails fast with fresh: true guidance.
+  assert.throws(
+    () => poolAccount(poolFile, 'gemini-4-carbon-high', 'D:\\pool\\hydro', { modelCatalog: catalogFile }),
+    /gemini-4-carbon-high[\s\S]*acc_hydro[\s\S]*gemini-4-hydrogen[\s\S]*fresh: true/,
+  );
+});
+
+test('temporarily cooling-down pool accounts pass preflight for runner queueing while long cooldowns still fail fast', async (t) => {
+  const { geminiArgv } = await import('./engines.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-cooldown-queue-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const poolFile = path.join(dir, 'pool.json');
+  const now = Date.now();
+  // 1. Short cooldown (30s) within lockTimeoutSeconds (120s) -> allowed to enqueue into runner engine_wait.
+  writeFileSync(poolFile, JSON.stringify({
+    accounts: [{
+      id: 'acc_cool', dir: 'D:\\pool\\cool', enabled: true,
+      cooldowns: { google: { cooldownUntil: now + 30_000 } },
+      quotas: { google: { remainingFraction: 0.8, resetTime: new Date(now + 3600e3).toISOString() } },
+    }],
+  }));
+  let capInfo;
+  const argv = geminiArgv({}, {
+    lockTimeoutSeconds: 120,
+    maxGeminiRunningJobs: 6,
+    gemini: { ...gemini, accountPool: poolFile },
+  }, { onQuotaCap: (info) => { capInfo = info; } });
+  assert.ok(argv.includes('--agy-pool'), 'short cooldown should pass preflight and enqueue');
+  assert.equal(capInfo?.tier, 'cooling_down');
+  assert.ok(capInfo?.cap > 0, 'cooling-down queue cap must stay positive');
+
+  // 2. Cooldown longer than lockTimeoutSeconds (300s > 120s) -> still fails fast in preflight.
+  writeFileSync(poolFile, JSON.stringify({
+    accounts: [{
+      id: 'acc_cool', dir: 'D:\\pool\\cool', enabled: true,
+      cooldowns: { google: { cooldownUntil: now + 300_000 } },
+      quotas: { google: { remainingFraction: 0.8, resetTime: new Date(now + 3600e3).toISOString() } },
+    }],
+  }));
+  assert.throws(
+    () => geminiArgv({}, { lockTimeoutSeconds: 120, maxGeminiRunningJobs: 6, gemini: { ...gemini, accountPool: poolFile } }),
+    /没有可用账号/,
   );
 });
 

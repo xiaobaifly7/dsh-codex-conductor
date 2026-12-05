@@ -4119,6 +4119,70 @@ test('running, cancelled and failed results keep every field in the details', as
   assert.match(render(await h.tools.codex_status.execute({ job_id: 'J8', wait_seconds: 0 }, {})), /--- 详细字段 ---\n\{[\s\S]*"log_dir": "\/j\/J8"/);
 });
 
+test('codex_status and codex_continue receipts drop redundant planner-irrelevant fields while keeping decision data', async () => {
+  const h = harness({ get: false });
+  // 1. Running status drops internal runner noise and duplicate summary/blocking fields.
+  h.finals.RUN1 = {
+    job_id: 'RUN1', status: 'running', execution_status: 'running', thread_id: 'T1', engine: 'codex',
+    phase: 'codex_running', attempt: 1, pid: 99999, started_at: 1700000000,
+    cwd: '/work/proj', log_dir: '/jobs/RUN1', last_activity: 'running tests', seconds_since_last_event: 5,
+    report_status: 'missing', review_status: 'none', verification_status: 'unreviewed',
+    task_options: { model: 'gpt-6.1-sol', effort: 'medium', service_tier: 'ultrafast', writable_roots: ['/extra'] },
+    scope: ['src'], scope_paths: ['/work/proj/src'],
+    context: { owner: 'S1', write: true, task: 'Implement feature X', acceptance: ['A passes'] },
+  };
+  const runningVal = await h.tools.codex_status.execute({ job_id: 'RUN1', wait_seconds: 0 }, {});
+  const runningText = h.tools.codex_status.output.render({}, runningVal)[0].text;
+  assert.match(runningText, /running.*job_id: RUN1/);
+  assert.match(runningText, /"phase": "codex_running"/);
+  assert.match(runningText, /"last_activity": "running tests"/);
+  assert.match(runningText, /"cwd": "\/work\/proj"/);
+  assert.match(runningText, /"log_dir": "\/jobs\/RUN1"/);
+  assert.doesNotMatch(runningText, /"task_options"|"scope_paths"|"pid"|"started_at"|"execution_status"|"blocking"|"review_status"/);
+
+  // 2. Failed status keeps error_kind, error, paths, report, and next without duplicating structured/blocking/task_options.
+  h.finals.FAIL1 = {
+    job_id: 'FAIL1', status: 'failed', execution_status: 'failed', thread_id: 'T2',
+    error_kind: 'timeout', error: 'exceeded 3600s', retryable: false, attempts: 1,
+    pid: 88888, started_at: 1700000000, finished_at: 1700003600, duration_s: 3600,
+    cwd: '/work/proj', log_dir: '/jobs/FAIL1', output: '/work/proj/out.md',
+    task_options: { model: 'gpt-6.1-sol', service_tier: 'ultrafast' },
+    usage: { input_tokens: 12345 }, usage_scope: 'thread_total',
+    structured: workflowSource().structured,
+    context: workflowSource().context,
+  };
+  const failedVal = await h.tools.codex_status.execute({ job_id: 'FAIL1', wait_seconds: 0 }, {});
+  const failedText = h.tools.codex_status.output.render({}, failedVal)[0].text;
+  assert.match(failedText, /failed · timeout/);
+  assert.match(failedText, /"error_kind": "timeout"/);
+  assert.match(failedText, /"error": "exceeded 3600s"/);
+  assert.match(failedText, /"output": "\/work\/proj\/out\.md"/);
+  assert.match(failedText, /"log_dir": "\/jobs\/FAIL1"/);
+  assert.match(failedText, /--- 下一步 ---/);
+  assert.doesNotMatch(failedText, /"task_options"|"structured"|"blocking"|"pid"|"usage_scope"|"execution_status"/);
+
+  // 3. codex_continue refusal (continuation_ready=false) omits repeated full report and completed detail dump.
+  const cont = harness({ config: { ownerDecisions: 'owner' } });
+  cont.finals.PARENT = {
+    ...workflowSource(),
+    log_dir: '/jobs/PARENT',
+    usage: { input_tokens: 9999 },
+    files_changed: [{ path: 'src/a.py', change: 'modified' }],
+    files_changed_total: 1,
+    files_changed_source: 'snapshot',
+  };
+  const refused = await cont.tools.codex_continue.execute({ job_id: 'PARENT' }, { agent: agentAt('/work/current') });
+  assert.equal(refused.continuation_ready, false);
+  const refusedText = cont.tools.codex_continue.output.render({}, refused)[0].text;
+  assert.match(refusedText, /^续接未启动：.*continuation_ready=false/);
+  assert.match(refusedText, /原任务状态：completed/);
+  assert.match(refusedText, /\/work\/original/);
+  assert.match(refusedText, /\/jobs\/PARENT/);
+  assert.match(refusedText, /--- 阻塞与待回答问题 ---/);
+  assert.match(refusedText, /--- 下一步 ---/);
+  assert.doesNotMatch(refusedText, /--- Codex 逐条汇报|改动文件（|用量（|task_options/);
+});
+
 test('count or numbering mismatches retain Codex labels and inspect legacy blockers', () => {
   const { tools } = harness();
   const render = (v) => tools.codex_run.output.render({}, v)[0].text;
@@ -9371,7 +9435,7 @@ test('auto catch-up scans and excludes reviewed, superseded, read-only, verifica
   assert.equal(fs.existsSync(path.join(f.state, 'closeout-stats.json')), false);
 });
 
-test('auto verification starts once from a stored rendered completion with one source status read', async (t) => {
+test('auto verification starts once from a stored rendered completion and refreshes status before dispatch', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = autoVerifyFixture(t);
   const jobs = fakeJobs();
@@ -9391,14 +9455,14 @@ test('auto verification starts once from a stored rendered completion with one s
   const value = await pending;
   assert.deepEqual(value.auto_verify, { job_id: 'CHECK-1', status: 'completed' });
   assert.match(value.rendered, /原回执[\s\S]*插件已自动派出对 RENDERED 的只读核验 CHECK-1/);
-  assert.equal(h.calls.filter(argv => argv[0] === 'status' && argv[1] === 'RENDERED').length, 1);
+  assert.equal(h.calls.filter(argv => argv[0] === 'status' && argv[1] === 'RENDERED').length, 2);
   await queryStatus(h, 'RENDERED');
   assert.deepEqual(f.starts.map(c => c.verification_of), ['RENDERED']);
   assert.equal(f.stats().auto_verify_started, 1);
   assert.equal(f.stats().auto_verify_catchup, undefined);
 });
 
-test('terminal status starts and registers automatic verification with one source status read', async (t) => {
+test('terminal status starts and registers automatic verification after refreshing latest source status', async (t) => {
   const f = autoVerifyFixture(t);
   const start = Promise.withResolvers();
   const h = f.load({}, undefined, start.promise);
@@ -9412,7 +9476,45 @@ test('terminal status starts and registers automatic verification with one sourc
   start.resolve();
   const value = await pending;
   assert.deepEqual(value.auto_verify, { job_id: 'CHECK-1', status: 'completed' });
-  assert.equal(h.calls.filter(argv => argv[0] === 'status' && argv[1] === 'ONCE').length, 1);
+  assert.equal(h.calls.filter(argv => argv[0] === 'status' && argv[1] === 'ONCE').length, 2);
+});
+
+test('auto verification re-reads latest status and skips when source was manually reviewed before dispatch', async (t) => {
+  // Scenario A: source was unreviewed at initial status read, then manually reviewed before auto-verify dispatches.
+  const f = autoVerifyFixture(t);
+  let flipped = false;
+  const h = f.load({
+    listResult: (argv) => {
+      if (!flipped && argv.includes('--parent-job') && argv.includes('MANUAL')) {
+        flipped = true;
+        h.finals.MANUAL.verification_status = 'verified';
+      }
+      return { jobs: [] };
+    },
+  });
+  await settleAutoVerify();
+  h.finals.MANUAL = f.completed('MANUAL');
+  const value = await queryStatus(h, 'MANUAL');
+  assert.equal(value.auto_verify, undefined);
+  assert.deepEqual(f.starts, []);
+
+  // Scenario B: verifyRendered must not reuse a stale pre-collect terminal snapshot after manual review.
+  const f2 = autoVerifyFixture(t);
+  const jobs = fakeJobs();
+  let finish;
+  jobs.start({ owner: 'S1', kind: 'codex', label: 'Codex STALE-RENDERED',
+    run: () => ({ done: new Promise(resolve => { finish = resolve; }), cancel() {} }) });
+  const h2 = f2.load({ plannerReads: 'products' }, { jobs });
+  await settleAutoVerify();
+  h2.finals['STALE-RENDERED'] = f2.completed('STALE-RENDERED');
+  const pending = h2.tools.codex_status.execute({ job_id: 'STALE-RENDERED', wait_seconds: 60 }, { agent: agentAt('/work/original') });
+  for (let n = 0; n < 10 && !h2.calls.some(a => a[0] === 'status' && a[1] === 'STALE-RENDERED'); n++) await tick();
+  // Manually reviewed before background completion is collected.
+  h2.finals['STALE-RENDERED'].verification_status = 'accepted_deviations';
+  finish({ status: 'completed', result: 'completed  job_id: STALE-RENDERED\n原回执' });
+  const rendered = await pending;
+  assert.equal(rendered.auto_verify, undefined);
+  assert.deepEqual(f2.starts, []);
 });
 
 test('auto verification skips a superseded normal completion with a reason', async (t) => {
@@ -11224,6 +11326,8 @@ test('task timeout budget is declared and passed by codex_run and codex_continue
     const property = h.tools[tool].parameters.properties.timeout_seconds;
     assert.equal(property?.maximum, 10800);
     assert.match(property.description, /明确.*预算/);
+    assert.match(property.description, /50 分钟.*timeout_seconds.*拆成.*续接/);
+    assert.match(h.tools[tool].description, /50 分钟.*timeout_seconds.*拆成.*续接/);
     const args = tool === 'codex_run' ? RUN : { job_id: 'PARENT', resolution: '环境已经确认恢复' };
     await h.tools[tool].execute({ ...args, timeout_seconds: 7800 }, { agent: agentAt('/work/current') });
     const starts = h.calls.filter(([cmd]) => cmd === 'start');
