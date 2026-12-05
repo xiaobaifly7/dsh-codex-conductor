@@ -42,7 +42,7 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
 const {
   repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
   acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, findJunctionEscapes, gitRun, jobWorktreeStatus,
-  listRegisteredJobWorktrees, mergeJobToConv, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath, slotState, syncIgnored, withinReal,
+  listRegisteredJobWorktrees, mergeJobToConv, rawFsStatus, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath, slotState, syncIgnored, withinReal,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
@@ -6228,39 +6228,30 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (changed) writeJobWorktrees(data);
     slotSeqByKey.set(canonicalSlotKey(repo, slotId), ++slotMutationSeq);
   };
-  const ignoredResolutionNote = (recycled) => {
-    const parts = [];
-    if (Array.isArray(recycled?.ignored_saved_aside) && recycled.ignored_saved_aside.length) {
-      const items = recycled.ignored_saved_aside.slice(0, 10).map(x => `${x.rel} -> ${x.saved_as}`).join('、');
-      const extra = recycled.ignored_saved_aside.length > 10 ? ` 等 ${recycled.ignored_saved_aside.length} 个` : '';
-      parts.push(`以下被忽略文件两边均有改动（或缺少基线记录），未覆盖原仓库文件，已将槽位版本另存为同目录副本：${items}${extra}。`);
-    }
-    if (Array.isArray(recycled?.ignored_overwritten) && recycled.ignored_overwritten.length) {
-      const items = recycled.ignored_overwritten.slice(0, 10).map(x => x.rel).join('、');
-      const extra = recycled.ignored_overwritten.length > 10 ? ` 等 ${recycled.ignored_overwritten.length} 个` : '';
-      parts.push(`已用槽位版本更新原仓库未改动的被忽略文件（原版本已备份至 ignored-backups）：${items}${extra}。`);
-    }
-    return parts.join('');
-  };
-  const recycleSlot = async (params) => {
-    const res = await recycleJobWorktree({ ...params, stateDir: stateDirectory });
-    const note = ignoredResolutionNote(res);
-    if (note) ctx.logger?.warn?.(`[codex-conductor] 槽位 ${params.slotId ?? params.slotPath} 被忽略文件冲突处理：${note}`);
-    return res;
-  };
+  if (rawFsStatus().degraded) {
+    ctx.logger?.warn?.(`[codex-conductor] Electron 环境下未能加载 original-fs（${rawFsStatus().reason || '未知原因'}），per-job 槽位回收遇到被忽略文件将按保守冲突路径保留。`);
+  }
+  // 仅当槽位唯一保留原因是 ignored_clash，且同时满足全部 3 条实时 git 不变量时，才不阻塞对话分支并回 main；
+  // 任一条件读不到或出错一律 fail-closed 按阻塞处理：
+  // 1) 槽位当前实时 HEAD（不信任状态字段里的 slot.commit）是对话分支的祖先；
+  // 2) 槽位工作区干净且非合并/变基中间态；
+  // 3) 槽位分支名存在，且相对对话分支 ahead=0。
   async function isIgnoredClashOnlySlot(slot) {
     if (!slot || slot.status !== 'retained') return false;
     if (slot.retained_reason !== 'ignored_clash' && slot.retained_reason !== 'orphan:ignored_clash') return false;
     if (Array.isArray(slot.verify_job_ids) && slot.verify_job_ids.length > 0) return false;
-    if (!slot.conv_branch) return false;
+    if (!slot.repo || !slot.path || typeof slot.conv_branch !== 'string' || !slot.conv_branch.trim()) return false;
     const st = await slotState(slot.repo, slot.path, { convBranch: slot.conv_branch, jobBranch: slot.branch }).catch(() => null);
-    if (!st || !st.ok || st.unknown) return false;
-    if (st.exists && (st.in_progress || st.dirty !== 0)) return false;
-    if (slot.branch && st.branch_exists && st.ahead !== 0) return false;
-    const checkSha = slot.commit || st.head;
-    if (checkSha) {
-      const anc = await gitRun(slot.repo, ['merge-base', '--is-ancestor', checkSha, slot.conv_branch]);
-      if (anc.code !== 0) return false;
+    if (!st || !st.exists || !st.ok || st.unknown) return false;
+    if (st.in_progress || st.dirty !== 0) return false;
+    if (!st.head) return false;
+    const headAnc = await gitRun(slot.repo, ['merge-base', '--is-ancestor', st.head, slot.conv_branch]);
+    if (headAnc.code !== 0) return false;
+    const branchName = slot.branch || st.branch;
+    if (!branchName || !st.branch_exists || st.ahead !== 0) return false;
+    if (slot.branch && st.branch && st.branch !== slot.branch) {
+      const checkedOutAhead = await gitRun(slot.repo, ['rev-list', '--count', `${slot.conv_branch}..${st.branch}`]);
+      if (checkedOutAhead.code !== 0 || (Number(checkedOutAhead.stdout.trim()) || 0) !== 0) return false;
     }
     return true;
   }
@@ -6693,10 +6684,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const cur = repoJobSlots(slot.repo).find(s => s.slot_id === slot.slot_id);
       if (!cur || cur.owner !== expectedOwner || !['in_use', 'start_unconfirmed'].includes(cur.status)) return;
       const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
-      const recycled = await recycleSlot({
+      const recycled = await recycleJobWorktree({
         repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
         convBranch: cur.conv_branch, jobBranch: cur.branch, links: cur.links ?? [],
-        isRunning: false, activeVerifications, jobId: cur.job_id || cur.owner, slotId: cur.slot_id,
+        isRunning: false, activeVerifications,
       }).catch(error => ({ status: 'retained', reason: error.message }));
       if (recycled.status === 'idle') {
         saveJobSlot({
@@ -6725,11 +6716,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (now - (Date.parse(slot.updated_at || 0) || 0) < IDLE_SHRINK_AGE_MS) continue;
       const cur = repoJobSlots(repo).find(s => s.slot_id === slot.slot_id);
       if (!cur || cur.status !== 'idle' || cur.owner || (Array.isArray(cur.verify_job_ids) && cur.verify_job_ids.length)) continue;
-      const removed = await recycleSlot({
+      const removed = await recycleJobWorktree({
         repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
         convBranch: cur.conv_branch, jobBranch: cur.branch, links: cur.links ?? [],
         isRunning: false, activeVerifications: cur.verify_job_ids ?? [], remove: true,
-        jobId: cur.job_id || cur.last_job_id || cur.owner, slotId: cur.slot_id,
       }).catch(() => ({ status: 'retained' }));
       if (removed.status === 'removed') {
         deleteJobSlotRecord(cur.repo, cur.slot_id);
@@ -6757,11 +6747,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const latest = repoJobSlots(repo).find(s => s.slot_id === cur.slot_id);
       if (!latest || latest.owner !== cur.owner || latest.status !== 'merge_blocked') continue;
       const activeVerifications = Array.isArray(latest.verify_job_ids) ? latest.verify_job_ids : [];
-      const recycled = await recycleSlot({
+      const recycled = await recycleJobWorktree({
         repo: latest.repo, slotPath: latest.path, convPath: latest.conv_path,
         convBranch: latest.conv_branch, jobBranch: latest.branch, keepCommit: latest.commit || merged.commit,
         links: latest.links ?? [], isRunning: false, activeVerifications,
-        jobId: latest.job_id || latest.owner, slotId: latest.slot_id,
       }).catch(error => ({ status: 'retained', reason: error.message }));
       saveJobSlot({
         ...latest,
@@ -6799,11 +6788,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             saveJobSlot({ ...cur, verify_job_ids: remaining });
             return;
           }
-          const recycled = await recycleSlot({
+          const recycled = await recycleJobWorktree({
             repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
             convBranch: cur.conv_branch, jobBranch: cur.branch, keepCommit: cur.commit,
             links: cur.links ?? [], isRunning: false, activeVerifications: remaining,
-            jobId: jobId || cur.owner, slotId: cur.slot_id,
           }).catch(error => ({ status: 'retained', reason: error.message }));
           if (recycled.status === 'idle') {
             saveJobSlot({
@@ -6886,11 +6874,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           if (merged.status === 'merged' || merged.status === 'nothing') {
             const commit = value.worktree_commit || merged.commit || cur.commit;
             const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
-            const recycled = await recycleSlot({
+            const recycled = await recycleJobWorktree({
               repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
               convBranch: cur.conv_branch, jobBranch: cur.branch, keepCommit: commit,
               links: cur.links ?? [], isRunning: false, activeVerifications,
-              jobId: jobId || cur.owner, slotId: cur.slot_id,
             }).catch(error => ({ status: 'retained', reason: error.message }));
             saveJobSlot({
               ...cur,
@@ -6905,11 +6892,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             });
             await retryBlockedMerges(cur.repo, cur.conv_branch);
             await shrinkIdlePool(cur.repo);
-            const mergeText = merged.status === 'merged'
+            const line = merged.status === 'merged'
               ? `已将任务 ${jobId} 的 ${merged.commits} 个提交并回对话分支 ${cur.conv_branch}（${merged.fast_forward ? '快进' : '合并'}提交 ${merged.commit.slice(0, 8)}）。`
-              : '';
-            const ignoredText = ignoredResolutionNote(recycled);
-            const line = [mergeText, ignoredText].filter(Boolean).join('') || undefined;
+              : undefined;
             return { line };
           }
           if (merged.status === 'conflict') {
@@ -6946,11 +6931,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
         // 失败 / 取消单：按 5 项安全不变量检查——若有未提交脏改动自动 retained(dirty)，零改动才安全回池。
         const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
-        const recycled = await recycleSlot({
+        const recycled = await recycleJobWorktree({
           repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
           convBranch: cur.conv_branch, jobBranch: cur.branch, links: cur.links ?? [],
           isRunning: false, activeVerifications,
-          jobId: jobId || cur.owner, slotId: cur.slot_id,
         }).catch(error => ({ status: 'retained', reason: error.message }));
         if (recycled.status === 'idle') {
           saveJobSlot({
@@ -6962,8 +6946,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         } else {
           saveJobSlot({ ...cur, job_id: jobId, status: 'retained', retained_reason: recycled.reason || 'dirty', verify_job_ids: activeVerifications });
         }
-        const ignoredText = ignoredResolutionNote(recycled);
-        return ignoredText ? { line: ignoredText } : undefined;
+        return undefined;
       });
     })();
 
@@ -7100,11 +7083,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         clearActiveDispatchSlot(verifySlot.repo, verifySlot.slot_id, verifySlot.verifyOwner);
         return;
       }
-      const recycled = await recycleSlot({
+      const recycled = await recycleJobWorktree({
         repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
         convBranch: cur.conv_branch, jobBranch: cur.branch, keepCommit: cur.commit,
         links: cur.links ?? [], isRunning: false, activeVerifications: [],
-        jobId: jobId || cur.owner, slotId: cur.slot_id,
       }).catch(error => ({ status: 'retained', reason: error.message }));
       saveJobSlot({
         ...cur, verify_job_ids: [],
@@ -7268,9 +7250,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 }
                 continue;
               }
-              const recycled = await recycleSlot({
+              const recycled = await recycleJobWorktree({
                 repo, slotPath: orphan.path, convBranch, jobBranch: orphan.branch || null, isRunning: false,
-                slotId: orphan.slot_id,
               }).catch(error => ({ status: 'retained', reason: error.message }));
               saveJobSlot({
                 slot_id: orphan.slot_id, path: orphan.path, repo,
@@ -7296,11 +7277,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 if (!st) continue;
                 if (st.error_kind === 'unknown_job') {
                   const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
-                  const recycled = await recycleSlot({
+                  const recycled = await recycleJobWorktree({
                     repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
                     convBranch: slot.conv_branch, jobBranch: slot.branch, links: slot.links ?? [],
                     isRunning: false, activeVerifications,
-                    jobId: slot.job_id || slot.owner, slotId: slot.slot_id,
                   }).catch(error => ({ status: 'retained', reason: error.message }));
                   saveJobSlot({
                     ...slot,
@@ -7338,11 +7318,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                   }
                 } else if (runnerRunningComplete && runnerAllComplete) {
                   const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
-                  const recycled = await recycleSlot({
+                  const recycled = await recycleJobWorktree({
                     repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
                     convBranch: slot.conv_branch, jobBranch: slot.branch, links: slot.links ?? [],
                     isRunning: false, activeVerifications,
-                    jobId: slot.job_id || slot.owner, slotId: slot.slot_id,
                   }).catch(error => ({ status: 'retained', reason: error.message }));
                   saveJobSlot({
                     ...slot,
@@ -7413,11 +7392,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 }
                 continue;
               }
-              const recycled = await recycleSlot({
+              const recycled = await recycleJobWorktree({
                 repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
                 convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit,
                 links: slot.links ?? [], isRunning: false, activeVerifications: [],
-                jobId: slot.job_id || slot.last_job_id || slot.owner, slotId: slot.slot_id,
               }).catch(error => ({ status: 'retained', reason: error.message }));
               saveJobSlot({
                 ...slot,
@@ -7445,11 +7423,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 saveJobSlot({ ...slot, status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [], merge_status: 'conflict' });
               } else if (['merged', 'nothing'].includes(merged.status)) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
-                const recycled = await recycleSlot({
+                const recycled = await recycleJobWorktree({
                   repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
                   convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit || merged.commit,
                   links: slot.links ?? [], isRunning: false, activeVerifications,
-                  jobId: slot.job_id || slot.owner, slotId: slot.slot_id,
                 }).catch(error => ({ status: 'retained', reason: error.message }));
                 saveJobSlot({
                   ...slot,
@@ -7474,11 +7451,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               if (!disk || disk.unknown || disk.in_progress || disk.dirty !== 0) continue;
               if (!slot.branch || disk.ahead === 0) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
-                const recycled = await recycleSlot({
+                const recycled = await recycleJobWorktree({
                   repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
                   convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit,
                   links: slot.links ?? [], isRunning: false, activeVerifications,
-                  jobId: slot.job_id || slot.last_job_id || slot.owner, slotId: slot.slot_id,
                 }).catch(error => ({ status: 'retained', reason: error.message }));
                 if (recycled.status === 'idle') {
                   saveJobSlot({
@@ -7499,11 +7475,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                   saveJobSlot({ ...slot, status: 'merge_blocked', retained_reason: merged.reason || 'blocked', merge_status: 'blocked' });
                 } else if (merged && ['merged', 'nothing'].includes(merged.status)) {
                   const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
-                  const recycled = await recycleSlot({
+                  const recycled = await recycleJobWorktree({
                     repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
                     convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit || merged.commit,
                     links: slot.links ?? [], isRunning: false, activeVerifications,
-                    jobId: slot.job_id || slot.owner, slotId: slot.slot_id,
                   }).catch(error => ({ status: 'retained', reason: error.message }));
                   saveJobSlot({
                     ...slot, merge_status: merged.status, commit: slot.commit || merged.commit || null,
@@ -7556,11 +7531,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                   continue;
                 }
               }
-              const recycled = await recycleSlot({
+              const recycled = await recycleJobWorktree({
                 repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
                 convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit,
                 links: slot.links ?? [], isRunning: false, activeVerifications: [],
-                jobId: slot.job_id || slot.last_job_id || slot.owner, slotId: slot.slot_id,
               }).catch(error => ({ status: 'retained', reason: error.message }));
               if (recycled.status === 'idle') {
                 if (!existsSync(slot.path)) {
@@ -7802,10 +7776,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             const busy = mineSlots.filter(s => BLOCKING_SLOT_STATUSES.has(s.status) || Boolean(s.owner) || (Array.isArray(s.verify_job_ids) && s.verify_job_ids.length > 0));
             if (busy.length) return { blocked: busy.map(s => `${s.slot_id}(${s.status})`) };
             for (const s of mineSlots) {
-              const rem = await recycleSlot({
+              const rem = await recycleJobWorktree({
                 repo: s.repo, slotPath: s.path, convPath: s.conv_path, convBranch: s.conv_branch,
                 jobBranch: s.branch, links: s.links ?? [], isRunning: false, activeVerifications: s.verify_job_ids ?? [], remove: true,
-                jobId: s.job_id || s.last_job_id || s.owner, slotId: s.slot_id,
               }).catch(error => ({ status: 'retained', reason: error.message }));
               if (rem.status === 'removed') deleteJobSlotRecord(s.repo, s.slot_id);
               else {

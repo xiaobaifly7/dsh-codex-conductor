@@ -1,12 +1,12 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   acquireJobWorktree, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, jobWorktreeStatus,
-  mergeJobToConv, mergeWorktree, openWorktree, recycleJobWorktree, relocate, relocateText, repoFor,
+  loadRawFs, mergeJobToConv, mergeWorktree, openWorktree, recycleJobWorktree, relocate, relocateText, repoFor,
   sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
@@ -385,20 +385,26 @@ test('T5: recycleJobWorktree enforces all 5 safety invariants and never drops un
   assert.deepEqual([rUnmerged.status, rUnmerged.reason, rUnmerged.ahead], ['retained', 'unmerged', 1]);
   assert.equal(existsSync(slot.path), true);
 
-  // Merge into conv branch, then test invariant 5: replaced ignored file is safely saved aside (no stateDir -> never overwrites) and slot removes cleanly.
+  // Merge into conv branch, then test invariant 5: ignored_clash
   await mergeJobToConv({
     repo: root, convPath: conv.path, convBranch: conv.branch,
     jobPath: slot.path, jobBranch: slot.branch, jobId: 'J-5', jobBase: slot.base,
   });
   rmSync(path.join(slot.path, 'src', 'blob.bin'));
   writeFileSync(path.join(slot.path, 'src', 'blob.bin'), 'different ignored copy\n');
+  const rClash = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links, remove: true,
+  });
+  assert.deepEqual([rClash.status, rClash.reason, rClash.files], ['retained', 'ignored_clash', ['src/blob.bin']]);
+  assert.equal(readFileSync(path.join(slot.path, 'src', 'blob.bin'), 'utf8'), 'different ignored copy\n');
+
+  // Clear clash; now recycle with remove: true succeeds, removes slot and deletes merged branch without touching repo/vm.
+  rmSync(path.join(slot.path, 'src', 'blob.bin'));
   const rOk = await recycleJobWorktree({
-    repo: root, slotPath: slot.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links, remove: true, jobId: 'J-5',
+    repo: root, slotPath: slot.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links, remove: true,
   });
   assert.deepEqual([rOk.status, rOk.branch_deleted], ['removed', true]);
   assert.equal(existsSync(slot.path), false);
-  assert.equal(readFileSync(path.join(root, 'src', 'blob.bin'), 'utf8'), 'ignored file\n', 'repo copy preserved without overwriting');
-  assert.equal(readFileSync(path.join(root, 'src', 'blob.bin.job-J-5'), 'utf8'), 'different ignored copy\n', 'slot copy saved aside');
   assert.equal(readFileSync(path.join(root, 'vm', 'disk.vhdx'), 'utf8'), 'shared material\n');
 });
 
@@ -472,117 +478,48 @@ test('Review #10a (worktree): checkoutVerifyWorktree fast-path rejects preferred
   assert.equal(git(verified.path, 'rev-parse', 'HEAD').trim(), commitA);
 });
 
-test('ignored_clash: hardlink broken by temp-write + rename when repo file unchanged overwrites with backup and recycles slot', async () => {
-  const root = repo('perjob-clash-unchanged');
-  const stateDir = path.join(tmp, 'perjob-clash-unchanged-state');
-  const conv = await openWorktree({ repo: root, owner: 'session-c1000001-0', maxUntracked: 10 });
+test('ignored_clash (.asar & original-fs): untouched .asar hardlink recycles cleanly; Electron degraded rawFs logs warning and conservatively retains slot', async () => {
+  const root = repo('perjob-asar-rawfs');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n*.asar\n');
+  writeFileSync(path.join(root, 'src', 'app.asar'), 'fake-asar-archive-bytes\n');
+  commitAll(root, 'ignore asar');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-a5a00001-0', maxUntracked: 10 });
   const slot = await acquireJobWorktree({
-    repo: root, convBranch: conv.branch, jobBranch: 'job/c1000001/j1', existingSlots: [],
+    repo: root, convBranch: conv.branch, jobBranch: 'job/a5a00001/j1', existingSlots: [],
   });
+  const slotAsar = path.join(slot.path, 'src', 'app.asar');
+  const repoAsar = path.join(root, 'src', 'app.asar');
+  assert.equal(lstatSync(slotAsar, { bigint: true }).ino, lstatSync(repoAsar, { bigint: true }).ino, '.asar file is hardlinked');
 
-  // Verify hardlink initially shares inode with repo.
-  const slotBlob = path.join(slot.path, 'src', 'blob.bin');
-  const repoBlob = path.join(root, 'src', 'blob.bin');
-  const stSlot0 = lstatSync(slotBlob, { bigint: true });
-  const stRepo0 = lstatSync(repoBlob, { bigint: true });
-  assert.equal(stSlot0.ino, stRepo0.ino, 'initially hardlinked');
-
-  // Simulate atomic tool write: write temp file then rename over hardlinked path, breaking hardlink.
-  const tmpWrite = path.join(slot.path, 'src', 'blob.bin.tmp');
-  writeFileSync(tmpWrite, 'updated by tool in slot\n');
-  renameSync(tmpWrite, slotBlob);
-  assert.notEqual(lstatSync(slotBlob, { bigint: true }).ino, lstatSync(repoBlob, { bigint: true }).ino, 'rename broke hardlink');
-
-  // Commit normal tracked change and merge into conv branch.
-  writeFileSync(path.join(slot.path, 'src', 'a.txt'), 'tracked-change\n');
-  commitAll(slot.path, 'job1 tracked');
-  await mergeJobToConv({
-    repo: root, convPath: conv.path, convBranch: conv.branch,
-    jobPath: slot.path, jobBranch: slot.branch, jobId: '20261206-030806-0ed71a', jobBase: slot.base,
+  // 1. Degraded Electron fallback: loadRawFs logs warning and marks degraded=true when original-fs cannot be loaded.
+  const warnings = [];
+  const degradedRes = loadRawFs({
+    versions: { electron: '44.7.0' },
+    requireFn() { throw new Error('simulated original-fs load failure'); },
+    warn(msg) { warnings.push(msg); },
   });
+  assert.equal(degradedRes.degraded, true);
+  assert.match(warnings.join('\n'), /original-fs/);
 
-  // Recycle with stateDir & jobId: repo version was NOT modified after syncIgnored -> backup + overwrite + idle.
-  const rec = await recycleJobWorktree({
+  // When degraded, recycleJobWorktree must log warning and conservatively retain as ignored_clash without moving/deleting files.
+  writeFileSync(path.join(slot.path, 'src', 'new-out.bin'), 'new-ignored-output\n');
+  const recycleWarns = [];
+  const rDegraded = await recycleJobWorktree({
     repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch,
-    links: slot.links, stateDir, jobId: '20261206-030806-0ed71a', slotId: slot.slot_id,
+    links: slot.links, _rawFsDegraded: true, _logger: { warn(msg) { recycleWarns.push(msg); } },
   });
-  assert.equal(rec.status, 'idle', `slot should recycle cleanly after resolving clash, got: ${JSON.stringify(rec)}`);
-  assert.equal(readFileSync(repoBlob, 'utf8'), 'updated by tool in slot\n', 'repo file overwritten with slot version');
-  const backupPath = path.join(stateDir, 'ignored-backups', '20261206-030806-0ed71a', 'src', 'blob.bin');
-  assert.equal(existsSync(backupPath), true, `original repo file must be backed up at ${backupPath}`);
-  assert.equal(readFileSync(backupPath, 'utf8'), 'ignored file\n', 'backup preserves original repo content');
-  assert.equal(rec.ignored_overwritten?.length, 1);
-  assert.equal(rec.ignored_overwritten[0].rel, 'src/blob.bin');
-});
+  assert.equal(rDegraded.status, 'retained');
+  assert.equal(rDegraded.reason, 'ignored_clash');
+  assert.match(recycleWarns.join('\n'), /original-fs/);
+  assert.equal(existsSync(path.join(root, 'src', 'new-out.bin')), false, 'degraded path must not move files');
 
-test('ignored_clash: both sides modified saves slot version as .job-<shortId> without overwriting repo file and recycles slot', async () => {
-  const root = repo('perjob-clash-both');
-  const stateDir = path.join(tmp, 'perjob-clash-both-state');
-  const conv = await openWorktree({ repo: root, owner: 'session-c2000002-0', maxUntracked: 10 });
-  const slot = await acquireJobWorktree({
-    repo: root, convBranch: conv.branch, jobBranch: 'job/c2000002/j1', existingSlots: [],
-  });
-
-  // Slot breaks hardlink via atomic temp-write + rename.
-  const slotBlob = path.join(slot.path, 'src', 'blob.bin');
-  const repoBlob = path.join(root, 'src', 'blob.bin');
-  const tmpWrite = path.join(slot.path, 'src', 'blob.bin.tmp');
-  writeFileSync(tmpWrite, 'slot version\n');
-  renameSync(tmpWrite, slotBlob);
-
-  // Repo version is ALSO modified (even in-place with exact same byte length as 'ignored file\n'!).
-  writeFileSync(repoBlob, 'REPO-EDITED!\n');
-
-  writeFileSync(path.join(slot.path, 'src', 'a.txt'), 'tracked-change\n');
-  commitAll(slot.path, 'job2 tracked');
-  await mergeJobToConv({
-    repo: root, convPath: conv.path, convBranch: conv.branch,
-    jobPath: slot.path, jobBranch: slot.branch, jobId: '20261206-031019-f79d5d', jobBase: slot.base,
-  });
-
-  const rec = await recycleJobWorktree({
+  // 2. Normal rawFs path: untouched .asar hardlink recycles cleanly to idle and moves new-out.bin back.
+  const rOk = await recycleJobWorktree({
     repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch,
-    links: slot.links, stateDir, jobId: '20261206-031019-f79d5d', slotId: slot.slot_id,
+    links: slot.links,
   });
-  assert.equal(rec.status, 'idle', `slot should recycle cleanly after saving aside, got: ${JSON.stringify(rec)}`);
-  assert.equal(readFileSync(repoBlob, 'utf8'), 'REPO-EDITED!\n', 'repo version MUST NOT be overwritten');
-  const sidePath = path.join(root, 'src', 'blob.bin.job-f79d5d');
-  assert.equal(existsSync(sidePath), true, `slot version must be saved aside at ${sidePath}`);
-  assert.equal(readFileSync(sidePath, 'utf8'), 'slot version\n');
-  assert.equal(rec.ignored_saved_aside?.length, 1);
-  assert.equal(rec.ignored_saved_aside[0].saved_as, 'src/blob.bin.job-f79d5d');
-  assert.equal(existsSync(path.join(stateDir, 'ignored-backups', '20261206-031019-f79d5d', 'src', 'blob.bin')), false,
-    'must not create overwrite backup when repo was not overwritten');
-});
-
-test('ignored_clash: legacy slot without baseline record saves as .job-<shortId> and never overwrites repo file', async () => {
-  const root = repo('perjob-clash-legacy');
-  const stateDir = path.join(tmp, 'perjob-clash-legacy-state');
-  const conv = await openWorktree({ repo: root, owner: 'session-c3000003-0', maxUntracked: 10 });
-  const slot = await acquireJobWorktree({
-    repo: root, convBranch: conv.branch, jobBranch: 'job/c3000003/j1', existingSlots: [],
-  });
-
-  // Remove baseline file from slot gitDir to simulate a legacy slot created before baseline tracking.
-  const slotGitDir = git(slot.path, 'rev-parse', '--absolute-git-dir').trim();
-  rmSync(path.join(slotGitDir, 'ignored-hardlinks.json'), { force: true });
-
-  // Slot replaces blob.bin via temp+rename while repo blob.bin is untouched.
-  const slotBlob = path.join(slot.path, 'src', 'blob.bin');
-  const repoBlob = path.join(root, 'src', 'blob.bin');
-  const tmpWrite = path.join(slot.path, 'src', 'blob.bin.tmp');
-  writeFileSync(tmpWrite, 'legacy slot rewrite\n');
-  renameSync(tmpWrite, slotBlob);
-
-  const rec = await recycleJobWorktree({
-    repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch,
-    links: slot.links, stateDir, jobId: '20261206-032223-9d2934', slotId: slot.slot_id,
-  });
-  assert.equal(rec.status, 'idle', `legacy slot should recycle after save-aside, got: ${JSON.stringify(rec)}`);
-  assert.equal(readFileSync(repoBlob, 'utf8'), 'ignored file\n', 'legacy slot without baseline MUST NEVER overwrite repo file');
-  const sidePath = path.join(root, 'src', 'blob.bin.job-9d2934');
-  assert.equal(existsSync(sidePath), true, `legacy slot version must be saved aside at ${sidePath}`);
-  assert.equal(readFileSync(sidePath, 'utf8'), 'legacy slot rewrite\n');
-  assert.equal(rec.ignored_saved_aside?.length, 1);
-  assert.equal(rec.ignored_saved_aside[0].saved_as, 'src/blob.bin.job-9d2934');
+  assert.equal(rOk.status, 'idle');
+  assert.equal(readFileSync(path.join(root, 'src', 'new-out.bin'), 'utf8'), 'new-ignored-output\n');
+  assert.equal(readFileSync(repoAsar, 'utf8'), 'fake-asar-archive-bytes\n');
 });

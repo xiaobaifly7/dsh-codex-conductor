@@ -4153,7 +4153,7 @@ test('R2 #7: codex_continue when parent slot was physically deleted recovers con
   }
 });
 
-test('perJob ignored_clash: mergeGate allows conv->main merge when retained slot is already-merged ignored_clash, while still blocking unmerged or dirty slots', async () => {
+test('perJob ignored_clash: mergeGate allows conv->main merge when retained slot is already-merged ignored_clash, while still blocking dirty or branchless slots', async () => {
   const { base, root, git } = await makeTempGitRepo('conductor-perjob-mg-clash-');
   try {
     const stateDir = path.join(base, 'state');
@@ -4179,10 +4179,13 @@ test('perJob ignored_clash: mergeGate allows conv->main merge when retained slot
     j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
     await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
 
-    // 2. Put _j/1 into retained(ignored_clash) with already-merged commit and unavailable job status so it remains retained during mergeGate.
+    // 2. Recreate a real retained(ignored_clash) write slot state: checked out on an existing job branch at merged commit (ahead=0).
     const slotFile = path.join(stateDir, 'job-worktrees.json');
     const data = JSON.parse(readFileSync(slotFile, 'utf8'));
     const slotKey = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const slotPath = data.slots[slotKey].path;
+    const jobBranch = 'job/mg000001/clash001';
+    git(slotPath, 'checkout', '-q', '-B', jobBranch, j1.worktree_commit);
     data.slots[slotKey] = {
       ...data.slots[slotKey],
       status: 'retained',
@@ -4190,18 +4193,18 @@ test('perJob ignored_clash: mergeGate allows conv->main merge when retained slot
       merge_status: 'merged',
       owner: 'j-clash001',
       job_id: unavailableJobId,
+      branch: jobBranch,
       commit: j1.worktree_commit,
     };
     writeFileSync(slotFile, JSON.stringify(data, null, 2));
 
     // 3. First verify that if the retained slot ALSO has a dirty file, mergeGate STILL blocks.
-    const slotPath = data.slots[slotKey].path;
     writeFileSync(path.join(slotPath, 'src', 'uncommitted.txt'), 'dirty\n');
     const blockedDirty = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
     assert.notEqual(blockedDirty.worktrees[0].status, 'merged', 'retained ignored_clash slot with dirty worktree MUST still block mergeGate');
     rmSync(path.join(slotPath, 'src', 'uncommitted.txt'));
 
-    // 4. With clean worktree & commit already merged into conv branch, mergeGate MUST NOT block conv->main!
+    // 4. With clean worktree, live HEAD ancestor of conv, and existing branch with ahead=0, mergeGate MUST NOT block conv->main!
     const merged = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
     assert.equal(merged.worktrees[0].status, 'merged', `mergeGate must not block already-merged ignored_clash slot, got: ${JSON.stringify(merged)}`);
     assert.equal(readFileSync(path.join(root, 'src', 'a.txt'), 'utf8'), 'merged-into-conv\n');
@@ -4210,57 +4213,86 @@ test('perJob ignored_clash: mergeGate allows conv->main merge when retained slot
   }
 });
 
-test('perJob ignored_clash: settleJobWorktree resolves both-modified clash to .job-<shortId>, names it in receipt, and backs up unchanged overwrite', async () => {
-  const { base, root, git } = await makeTempGitRepo('conductor-perjob-settle-clash-');
+test('Review190 #4: mergeGate must block retained ignored_clash slot when live HEAD is unmerged C2 even if stale slot.commit is merged C1', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r190-4-');
   try {
-    const { existsSync, renameSync } = await import('node:fs');
     const stateDir = path.join(base, 'state');
-    writeFileSync(path.join(root, 'src', 'blob.bin'), 'initial-blob\n');
-    const caller = { agent: { id: 'session-sc000001-0', session: { header: { cwd: root }, log: [] } } };
-    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+    const caller = { agent: { id: 'session-r1900004-0', session: { header: { cwd: root }, log: [] } } };
+    const unavailableJobId = '20261206-041000-r19004';
+    const h = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+      hooks: {
+        onStatus({ argv }) {
+          if (argv[1] === unavailableJobId) throw new Error('simulated transient status lookup failure');
+        },
+      },
+    });
 
-    // Case 1: Both sides modified an ignored file -> save as .job-<shortId> and call it out in receipt.
+    // 1. j1 commits C1 and merges into conv branch.
     const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
     const j1 = h.stateJobs.get(r1.job_id);
-    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'job1-edit\n');
-    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'job1');
-
-    // Break hardlink in slot via rename-replace AND edit repo version too.
-    writeFileSync(path.join(j1.cwd, 'src', 'blob.bin.tmp'), 'slot-blob-v1\n');
-    renameSync(path.join(j1.cwd, 'src', 'blob.bin.tmp'), path.join(j1.cwd, 'src', 'blob.bin'));
-    writeFileSync(path.join(root, 'src', 'blob.bin'), 'repo-blob-v1\n');
-
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'c1-merged\n');
+    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'C1');
     j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
     j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
     j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
-    const s1 = await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
 
-    const sideFile = path.join(root, 'src', `blob.bin.job-${j1.job_id}`);
-    assert.equal(readFileSync(path.join(root, 'src', 'blob.bin'), 'utf8'), 'repo-blob-v1\n', 'repo file preserved');
-    assert.equal(existsSync(sideFile), true, `side-by-side file created at ${sideFile}`);
-    assert.equal(readFileSync(sideFile, 'utf8'), 'slot-blob-v1\n');
-    assert.match(s1.next, new RegExp(`blob\\.bin\\.job-${j1.job_id}`), `receipt must name saved-aside file, got: ${s1.next}`);
-    const slotAfter1 = Object.values(JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots).find(s => s.slot_id === '_j/1');
-    assert.equal(slotAfter1.status, 'idle', 'slot recycled to idle after save-aside');
+    // 2. Make an unmerged commit C2 directly in _j/1 (clean working tree, detached HEAD),
+    // while job-worktrees.json still records stale merged commit C1 and branch=null.
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const slotKey = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const slotPath = data.slots[slotKey].path;
+    writeFileSync(path.join(slotPath, 'src', 'a.txt'), 'c2-unmerged\n');
+    git(slotPath, 'add', '-A'); git(slotPath, 'commit', '-q', '-m', 'C2 unmerged');
+    data.slots[slotKey] = {
+      ...data.slots[slotKey],
+      status: 'retained',
+      retained_reason: 'ignored_clash',
+      merge_status: 'merged',
+      owner: 'j-stale004',
+      job_id: unavailableJobId,
+      commit: j1.worktree_commit, // stale merged C1
+      branch: null,
+    };
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
 
-    // Case 2: Repo version NOT modified after sync -> overwrite with backup under stateDir/ignored-backups/<job_id>/.
-    const r2 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
-    const j2 = h.stateJobs.get(r2.job_id);
-    writeFileSync(path.join(j2.cwd, 'src', 'a.txt'), 'job2-edit\n');
-    git(j2.cwd, 'add', '-A'); git(j2.cwd, 'commit', '-q', '-m', 'job2');
+    // 3. mergeGate MUST block conv->main because live HEAD is unmerged C2 (and branch is missing).
+    const blocked = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.notEqual(blocked.worktrees[0].status, 'merged',
+      `mergeGate MUST block unmerged live HEAD C2 despite stale merged slot.commit C1, got: ${JSON.stringify(blocked)}`);
+    assert.equal(readFileSync(path.join(root, 'src', 'a.txt'), 'utf8'), 'line1\nline2\n', 'main must remain untouched');
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
 
-    writeFileSync(path.join(j2.cwd, 'src', 'blob.bin.tmp'), 'slot-blob-v2\n');
-    renameSync(path.join(j2.cwd, 'src', 'blob.bin.tmp'), path.join(j2.cwd, 'src', 'blob.bin'));
+test('Review190 #1: failed/cancelled slot or verify slot modifying ignored file must leave repo unchanged and retain slot on recycle', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-r190-1-');
+  try {
+    const { renameSync } = await import('node:fs');
+    const stateDir = path.join(base, 'state');
+    writeFileSync(path.join(root, 'src', 'blob.bin'), 'repo-original\n');
+    const caller = { agent: { id: 'session-r1900001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
 
-    j2.status = 'completed'; j2.execution_status = 'completed'; j2.verification_status = 'verified';
-    j2.worktree_commit = git(j2.cwd, 'rev-parse', 'HEAD').trim();
-    j2.files_changed = [{ path: 'src/a.txt' }]; j2.structured = report();
-    await h.tools.codex_status.execute({ job_id: j2.job_id }, caller);
+    // Dispatch a write job that replaces hardlinked src/blob.bin via temp+rename, then fails/cancels with clean tracked files.
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'blob.bin.tmp'), 'CORRUPTED-BY-CANCELLED-JOB\n');
+    renameSync(path.join(j1.cwd, 'src', 'blob.bin.tmp'), path.join(j1.cwd, 'src', 'blob.bin'));
 
-    assert.equal(readFileSync(path.join(root, 'src', 'blob.bin'), 'utf8'), 'slot-blob-v2\n', 'unchanged repo file overwritten');
-    const backupFile = path.join(stateDir, 'ignored-backups', j2.job_id, 'src', 'blob.bin');
-    assert.equal(existsSync(backupFile), true, `backup created at ${backupFile}`);
-    assert.equal(readFileSync(backupFile, 'utf8'), 'repo-blob-v1\n', 'backup holds pre-overwrite repo content');
+    j1.status = 'cancelled'; j1.execution_status = 'cancelled';
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    // Repo file MUST remain untouched, and slot MUST stay retained(ignored_clash) without overwriting or saving .job-*.
+    assert.equal(readFileSync(path.join(root, 'src', 'blob.bin'), 'utf8'), 'repo-original\n',
+      'cancelled slot must NEVER overwrite original repo ignored file');
+    const slots = Object.values(JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots);
+    const slot1 = slots.find(s => s.slot_id === '_j/1');
+    assert.equal(slot1.status, 'retained', `slot must stay retained on real ignored_clash, got: ${JSON.stringify(slot1)}`);
+    assert.equal(slot1.retained_reason, 'ignored_clash');
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }

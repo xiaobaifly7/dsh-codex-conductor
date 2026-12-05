@@ -1,7 +1,6 @@
 // 对话 worktree：配置里列出的仓库，新对话的写入单放进本对话专用的 git worktree 执行，核验通过后合并回原分支。
 // 合并沿用 dsh-worktree-space 的做法：先试合并，冲突留在 worktree 里解决，原目录有重叠的未提交改动就不合并。
 // 被 .gitignore 忽略的资料不进 worktree：忽略的目录用目录联接（junction）接进来，忽略的单个文件用硬链接，都与原目录共用。
-import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import * as nodeFs from 'node:fs';
 import * as nodeFsPromises from 'node:fs/promises';
@@ -9,27 +8,35 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 
 // Electron 对 node:fs 打了 ASAR 补丁，会把仓库中忽略的 *.asar 文件伪装成虚拟目录并分配自增假 inode，
-// 导致 keepIgnored 误判硬链接冲突。在 Electron 运行时优先使用 original-fs 访问真实文件系统。
-function loadRawFs() {
-  if (process.versions?.electron) {
+// 导致 keepIgnored 误判硬链接冲突。在 Electron 运行时优先使用 original-fs 访问真实文件系统；
+// 若未能加载 original-fs，绝不静默降级为会误判的 fs，而是告警并强制走保守冲突保留路径。
+export function loadRawFs({ versions = process.versions, requireFn = createRequire(import.meta.url), warn = console.warn } = {}) {
+  if (versions?.electron) {
+    let reason = '';
     try {
-      const ofs = createRequire(import.meta.url)('original-fs');
-      if (ofs && typeof ofs.lstatSync === 'function') {
-        return { fs: ofs, fsp: ofs.promises ?? nodeFsPromises };
+      const ofs = requireFn('original-fs');
+      if (ofs && typeof ofs.lstatSync === 'function' && ofs.promises) {
+        return { fs: ofs, fsp: ofs.promises, degraded: false, reason: null };
       }
-    } catch {}
+      reason = 'original-fs 缺少 lstatSync 或 promises 接口';
+    } catch (error) {
+      reason = error?.message || String(error);
+    }
+    warn?.(`[codex-conductor] Electron 环境下未能加载 original-fs（${reason}），被忽略文件硬链接核对将按保守冲突路径保留槽位。`);
+    return { fs: nodeFs, fsp: nodeFsPromises, degraded: true, reason };
   }
-  return { fs: nodeFs, fsp: nodeFsPromises };
+  return { fs: nodeFs, fsp: nodeFsPromises, degraded: false, reason: null };
 }
 
-const { fs: rawFs, fsp: rawFsp } = loadRawFs();
+const { fs: rawFs, fsp: rawFsp, degraded: rawFsDegraded, reason: rawFsDegradedReason } = loadRawFs();
+export const rawFsStatus = () => ({ degraded: rawFsDegraded, reason: rawFsDegradedReason });
+
 const existsSync = (...args) => rawFs.existsSync(...args);
 const lstatSync = (...args) => rawFs.lstatSync(...args);
 const mkdirSync = (...args) => rawFs.mkdirSync(...args);
 const readFileSync = (...args) => rawFs.readFileSync(...args);
 const realpathSync = rawFs.realpathSync;
 const writeFileSync = (...args) => rawFs.writeFileSync(...args);
-const copyFile = (...args) => (rawFsp.copyFile ?? nodeFsPromises.copyFile)(...args);
 const cp = (...args) => (rawFsp.cp ?? nodeFsPromises.cp)(...args);
 const link = (...args) => (rawFsp.link ?? nodeFsPromises.link)(...args);
 const rename = (...args) => (rawFsp.rename ?? nodeFsPromises.rename)(...args);
@@ -39,9 +46,6 @@ const symlink = (...args) => (rawFsp.symlink ?? nodeFsPromises.symlink)(...args)
 const unlink = (...args) => (rawFsp.unlink ?? nodeFsPromises.unlink)(...args);
 
 const GIT_TIMEOUT_MS = 120_000;
-const IGNORED_BASELINE_FILE = 'ignored-hardlinks.json';
-const IGNORED_HASH_MAX_BYTES = 64 * 1024;
-const IGNORED_HASH_MAX_FILES = 5000;
 
 // git -C <dir> ...：返回 { code, stdout, stderr }，不抛错，由调用方判断。
 export function gitRun(dir, args, { timeout = GIT_TIMEOUT_MS } = {}) {
@@ -260,130 +264,25 @@ export async function worktreeStatus(entry) {
   return { exists: true, dirty, ahead, merging };
 }
 
-function sha256File(filePath) {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
-}
-
-function makeBaselineEntry(filePath, st, includeHash) {
-  const size = Number(st.size);
-  const entry = {
-    size,
-    mtimeMs: Number(st.mtimeMs),
-    mtimeNs: String(st.mtimeNs),
-    ino: String(st.ino),
-    dev: String(st.dev),
-  };
-  if (includeHash && size <= IGNORED_HASH_MAX_BYTES) {
-    try { entry.sha256 = sha256File(filePath); } catch {}
-  }
-  return entry;
-}
-
-function isRepoFileUnchanged(home, theirs, baseline) {
-  if (!baseline || typeof baseline !== 'object' || !theirs?.isFile?.()) return false;
-  if (Number(theirs.size) !== baseline.size) return false;
-  if (baseline.mtimeNs !== undefined) {
-    if (String(theirs.mtimeNs) !== String(baseline.mtimeNs)) return false;
-  } else if (baseline.mtimeMs !== undefined) {
-    if (Number(theirs.mtimeMs) !== Number(baseline.mtimeMs)) return false;
-  } else {
-    return false;
-  }
-  if (baseline.ino !== undefined && String(theirs.ino) !== String(baseline.ino)) return false;
-  if (baseline.dev !== undefined && String(theirs.dev) !== String(baseline.dev)) return false;
-  if (typeof baseline.sha256 === 'string' && baseline.sha256) {
-    try {
-      if (sha256File(home) !== baseline.sha256) return false;
-    } catch {
-      return false;
-    }
-  }
-  return true;
-}
-
-function shortJobId(jobId, slotId) {
-  const raw = typeof jobId === 'string' ? jobId.trim() : '';
-  if (raw) {
-    const tsHash = /^\d{8}-\d{6}-([A-Za-z0-9]+)$/.exec(raw);
-    if (tsHash) return tsHash[1].slice(0, 12);
-    const ownerHex = /^[jv]-([0-9a-f]{6,12})$/.exec(raw);
-    if (ownerHex) return ownerHex[1];
-    const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, '');
-    if (cleaned) return cleaned.slice(0, 16);
-  }
-  const slotClean = String(slotId || 'slot').replace(/[^A-Za-z0-9_-]/g, '');
-  return slotClean || 'unknown';
-}
-
-function sanitizeSegment(value, fallback = 'unknown') {
-  const cleaned = String(value ?? '').trim().replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '');
-  return cleaned || fallback;
-}
-
-function uniqueDestPath(basePath) {
-  if (!lexists(basePath)) return basePath;
-  for (let n = 2; n < 10_000; n++) {
-    const candidate = `${basePath}-${n}`;
-    if (!lexists(candidate)) return candidate;
-  }
-  return `${basePath}-${Date.now()}`;
-}
-
-async function moveIntoPlace(src, dest, { overwrite = false } = {}) {
-  mkdirSync(path.dirname(dest), { recursive: true });
-  try {
-    await rename(src, dest);
-  } catch (error) {
-    if (error.code !== 'EXDEV') throw error;
-    if (overwrite) {
-      const stage = `${dest}.conductor-tmp-${process.pid}-${Date.now()}`;
-      await copyFile(src, stage);
-      try {
-        await rename(stage, dest);
-      } catch (err) {
-        await rm(stage, { force: true }).catch(() => {});
-        throw err;
-      }
-      await rm(src, { force: true });
-    } else {
-      await cp(src, dest, { recursive: true, errorOnExist: true, force: false });
-      await rm(src, { recursive: true, force: true });
-    }
-  }
-}
-
-async function readIgnoredBaseline(worktreePath) {
-  try {
-    const gitDir = (await git(worktreePath, ['rev-parse', '--absolute-git-dir'])).trim();
-    const raw = JSON.parse(readFileSync(path.join(gitDir, IGNORED_BASELINE_FILE), 'utf8'));
-    return raw && typeof raw === 'object' && raw.files && typeof raw.files === 'object' ? raw.files : null;
-  } catch {
-    return null;
-  }
-}
-
-async function writeIgnoredBaseline(worktreePath, files) {
-  const gitDir = (await git(worktreePath, ['rev-parse', '--absolute-git-dir'])).trim();
-  writeFileSync(path.join(gitDir, IGNORED_BASELINE_FILE),
-    JSON.stringify({ version: 1, recorded_at: new Date().toISOString(), files }));
-}
-
 // 收尾：先拆联接（rmdir 对联接只删链接本身；对真目录只会删空目录），再 git worktree remove（不加 --force），最后 branch -d。
 // 不跑 git worktree prune：在 Windows 上 prune 会把 WSL 那边建的 worktree 登记一起删掉。
 // git worktree remove 会把 worktree 里被忽略的文件一起删掉（实测）。对话在 worktree 里新产出的忽略文件（扫描结果、日志等）
-// 收尾前移回原目录同一位置；resolveClashes=false 时原目录已有另一份则停下来交给用户，
-// resolveClashes=true（per-job 槽位回收）时：原仓库版本未改动则备份至 stateDir/ignored-backups/<job_id>/ 后覆盖，
-// 两边都改过或旧槽位无基线记录则另存为“原名.job-<id短号>”，绝不盲目覆盖。
-async function keepIgnored(entry, { resolveClashes = false, stateDir = null, jobId = null, slotId = null } = {}) {
+// 收尾前移回原目录同一位置；原目录那里已有另一份时不覆盖，整个收尾停下来交给用户。
+async function keepIgnored(entry, { rawFsDegradedOverride = rawFsDegraded, logger = console } = {}) {
   const listed = entries(await git(entry.path, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { timeout: 600_000 }));
   const linked = new Set(entry.links ?? []);
   const moves = [];
   const clashes = [];
-  const overwrites = [];
-  const saveAsides = [];
-  const baseline = resolveClashes ? await readIgnoredBaseline(entry.path) : null;
   const all = listed.map(item => item.replace(/\/$/, '')).sort();
   const skip = [...linked];
+  if (rawFsDegradedOverride) {
+    const affected = all.filter(rel => !linked.has(rel) && !inside(rel, skip));
+    (logger?.warn ?? console.warn)(
+      `[codex-conductor] Electron 环境下 original-fs 不可用${rawFsDegradedReason ? `（${rawFsDegradedReason}）` : ''}，` +
+      `跳过被忽略文件搬移并按 ignored_clash 保留工作区 ${entry.path}。`,
+    );
+    return { clashes: affected.length ? affected : ['original-fs-unavailable'], degraded: true };
+  }
   for (const rel of all) {
     // 联接里的东西本来就在原目录；整个移走的目录，里面的不再单独处理。
     if (linked.has(rel) || inside(rel, skip)) continue;
@@ -398,60 +297,18 @@ async function keepIgnored(entry, { resolveClashes = false, stateDir = null, job
     if (mine.isFile() && theirs.isFile() && mine.ino === theirs.ino && mine.dev === theirs.dev) continue;
     // 两边都是目录、git 也列出了里面的文件时，逐个文件处理；没列出里面的就不知道有什么，按冲突处理。
     if (mine.isDirectory() && theirs.isDirectory() && all.some(other => other.startsWith(`${rel}/`))) continue;
-    if (!resolveClashes) {
-      clashes.push(rel);
-      continue;
-    }
-    const baseRecord = baseline?.[rel] ?? null;
-    if (mine.isFile() && theirs.isFile() && stateDir && isRepoFileUnchanged(home, theirs, baseRecord)) {
-      overwrites.push({ rel, at, home });
-    } else {
-      saveAsides.push({ rel, at, home });
-      if (mine.isDirectory()) skip.push(rel);
-    }
+    clashes.push(rel);
   }
   if (clashes.length) return { clashes };
-
-  const overwritten = [];
-  const savedAside = [];
-  const failedClashes = [];
-
-  if (overwrites.length) {
-    const backupRoot = path.join(stateDir, 'ignored-backups', sanitizeSegment(jobId || slotId || 'unknown'));
-    for (const { rel, at, home } of overwrites) {
-      const backupPath = uniqueDestPath(path.join(backupRoot, ...rel.split('/')));
-      try {
-        mkdirSync(path.dirname(backupPath), { recursive: true });
-        await copyFile(home, backupPath);
-        await moveIntoPlace(at, home, { overwrite: true });
-        overwritten.push({ rel, backup: backupPath });
-      } catch {
-        failedClashes.push(rel);
-      }
-    }
-  }
-
-  if (saveAsides.length) {
-    const tag = shortJobId(jobId, slotId);
-    for (const { rel, at, home } of saveAsides) {
-      const dest = uniqueDestPath(`${home}.job-${tag}`);
-      try {
-        await moveIntoPlace(at, dest, { overwrite: false });
-        savedAside.push({ rel, saved_as: normalized(path.relative(entry.repo, dest)), path: dest });
-      } catch {
-        failedClashes.push(rel);
-      }
-    }
-  }
-
-  if (failedClashes.length) {
-    return { clashes: failedClashes, moved: [], overwritten, saved_aside: savedAside };
-  }
-
   for (const { at, home } of moves) {
-    await moveIntoPlace(at, home, { overwrite: false });
+    mkdirSync(path.dirname(home), { recursive: true });
+    await rename(at, home).catch(async (error) => {
+      if (error.code !== 'EXDEV') throw error;
+      await cp(at, home, { recursive: true, errorOnExist: true, force: false });
+      await rm(at, { recursive: true, force: true });
+    });
   }
-  return { moved: moves.map(item => item.rel), overwritten, saved_aside: savedAside };
+  return { moved: moves.map(item => item.rel) };
 }
 
 // 原目录有没有未提交的改动或未纳入 git 的文件；都没有时返回 undefined。
@@ -601,27 +458,6 @@ export async function syncIgnored(top, worktree, prevLinks = [], { cacheMs = DEF
   }
   links.sort();
   await writeExcludeFile(worktree, links);
-
-  // 记录本槽位所有硬链接忽略文件的原仓库基线（大小、mtime、ino/dev 及小文件哈希），
-  // 供回收时判断原仓库版本在链接后是否被修改过。
-  const prevBaseline = (await readIgnoredBaseline(worktree)) ?? {};
-  const fileRels = listed.filter(entry => !entry.endsWith('/'));
-  const includeHash = fileRels.length <= IGNORED_HASH_MAX_FILES;
-  const baselines = {};
-  for (const rel of fileRels) {
-    const target = path.join(top, ...rel.split('/'));
-    const at = path.join(worktree, ...rel.split('/'));
-    try {
-      const mine = lstatSync(at, { bigint: true });
-      const theirs = lstatSync(target, { bigint: true });
-      if (mine.isFile() && theirs.isFile() && mine.ino === theirs.ino && mine.dev === theirs.dev) {
-        baselines[rel] = makeBaselineEntry(target, theirs, includeHash);
-      } else if (prevBaseline[rel]) {
-        baselines[rel] = prevBaseline[rel];
-      }
-    } catch {}
-  }
-  await writeIgnoredBaseline(worktree, baselines);
   return { links, hardlinks, skipped: skipped.length, skipped_examples: skipped.slice(0, 5) };
 }
 
@@ -1126,7 +962,7 @@ export async function mergeJobToConv({ repo, convPath, convBranch, jobPath, jobB
 // 槽位回收（回池 idle 或物理删除 removed），强制校验 5 项安全不变量，任一不满足即中止并标 retained。
 export async function recycleJobWorktree({
   repo, slotPath, convPath, convBranch, jobBranch, keepCommit, links = [], isRunning = false, activeVerifications = [], remove = false,
-  stateDir = null, jobId = null, slotId = null,
+  _rawFsDegraded, _logger,
 }) {
   // 不变量 1：非运行态
   if (isRunning) return { status: 'retained', reason: 'running' };
@@ -1148,28 +984,20 @@ export async function recycleJobWorktree({
       return { status: 'retained', reason: 'unmerged', ahead: st.ahead };
     }
   }
-  // 不变量 5：安全处理被忽略新产物与硬链接断开冲突（原文件未变则备份后覆盖，两边都改过或无基线记录则另存为 .job-<id短号>）
+  // 不变量 5：无被忽略新产物冲突（将新产生的非链接被忽略文件移回原仓库）
   let movedBack = 0;
   let movedExamples = [];
-  let ignoredOverwritten = [];
-  let ignoredSavedAside = [];
   const allLinks = [...new Set([...(links ?? []), ...(st.exists ? await readExcludeLinks(slotPath) : [])])];
   if (st.exists) {
     const kept = await keepIgnored(
       { path: slotPath, repo, links: allLinks },
-      { resolveClashes: true, stateDir, jobId, slotId },
+      { rawFsDegradedOverride: _rawFsDegraded ?? rawFsDegraded, logger: _logger ?? console },
     );
     if (kept.clashes) {
-      return {
-        status: 'retained', reason: 'ignored_clash', count: kept.clashes.length, files: kept.clashes.slice(0, 20),
-        ...(kept.overwritten?.length ? { ignored_overwritten: kept.overwritten } : {}),
-        ...(kept.saved_aside?.length ? { ignored_saved_aside: kept.saved_aside } : {}),
-      };
+      return { status: 'retained', reason: 'ignored_clash', count: kept.clashes.length, files: kept.clashes.slice(0, 20) };
     }
     movedBack = kept.moved.length;
     movedExamples = kept.moved.slice(0, 10);
-    ignoredOverwritten = kept.overwritten ?? [];
-    ignoredSavedAside = kept.saved_aside ?? [];
   }
 
   const detachToConv = async () => {
@@ -1198,16 +1026,8 @@ export async function recycleJobWorktree({
     branchDeleted = del.code === 0;
   }
 
-  const resolutionFields = {
-    ...(ignoredOverwritten.length ? { ignored_overwritten: ignoredOverwritten } : {}),
-    ...(ignoredSavedAside.length ? { ignored_saved_aside: ignoredSavedAside } : {}),
-  };
-
   if (!remove) {
-    return {
-      status: 'idle', moved_back: movedBack, ...(movedExamples.length ? { moved_examples: movedExamples } : {}),
-      ...resolutionFields, branch_deleted: branchDeleted,
-    };
+    return { status: 'idle', moved_back: movedBack, ...(movedExamples.length ? { moved_examples: movedExamples } : {}), branch_deleted: branchDeleted };
   }
 
   // 物理删除：先 lstat 确认逐一拆 junction，再不带 --force 执行 git worktree remove。
@@ -1220,12 +1040,9 @@ export async function recycleJobWorktree({
       await unlink(at).catch(() => rmdir(at));
     }
     const removed = await retryOnBusy(() => gitRun(repo, ['worktree', 'remove', slotPath]));
-    if (removed.code) return { status: 'retained', reason: 'remove_failed', message: removed.stderr || removed.stdout.trim(), ...resolutionFields };
+    if (removed.code) return { status: 'retained', reason: 'remove_failed', message: removed.stderr || removed.stdout.trim() };
   }
-  return {
-    status: 'removed', moved_back: movedBack, ...(movedExamples.length ? { moved_examples: movedExamples } : {}),
-    ...resolutionFields, branch_deleted: branchDeleted,
-  };
+  return { status: 'removed', moved_back: movedBack, ...(movedExamples.length ? { moved_examples: movedExamples } : {}), branch_deleted: branchDeleted };
 }
 
 // 扫描 git 已登记的 _j/* 槽位（用于热重载/崩溃后的孤儿恢复；经 resolveRealPath 兼容 Windows 8.3 短路径）。
