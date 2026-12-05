@@ -5856,7 +5856,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const { background, ...args } = input ?? {};
       const cwd = taskCwd(args, sessionCwd(exec), cfg.workspaces);
       // 只预检池里还有可用账号；账号由 geminiWrite 每次启动 agy 前向 dsh-agy-link 租用（gemini.accountPool）。
-      if (cfg.gemini.accountPool) poolAccount(cfg.gemini.accountPool, cfg.gemini.forceModel ? cfg.gemini.model : args.model ?? cfg.gemini.model);
+      if (cfg.gemini.accountPool) poolAccount(cfg.gemini.accountPool, cfg.gemini.forceModel ? cfg.gemini.model : args.model ?? cfg.gemini.model, undefined, { modelCatalog: cfg.gemini.modelCatalog });
       const owner = exec?.agent?.id;
       const promptKey = typeof args.prompt === 'string' && args.prompt.trim()
         ? `${owner ?? ''}::${normalizedTaskIdentity(args.prompt)}` : '';

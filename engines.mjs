@@ -96,13 +96,69 @@ function poolEligibility(accounts, family, now) {
   return { candidates, benchStates, usable };
 }
 
+function readModelCatalog(file) {
+  if (!file) return null;
+  try {
+    const data = JSON.parse(readFileSync(file, 'utf8'));
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function accountCatalogEntry(entry) {
+  const models = entry?.models;
+  if (!Array.isArray(models) || !models.length) return null;
+  const labels = [];
+  const names = new Set();
+  for (const m of models) {
+    if (typeof m?.id !== 'string' || !m.id.trim()) continue;
+    const id = m.id.trim();
+    const efforts = Array.isArray(m.efforts)
+      ? m.efforts.filter((e) => typeof e === 'string' && e.trim()).map((e) => e.trim())
+      : [];
+    labels.push(efforts.length ? `${id}（${efforts.join('/')}）` : id);
+    const idKey = id.toLowerCase();
+    names.add(idKey);
+    names.add(idKey.replace(/\./g, '-'));
+    for (const effort of efforts) {
+      const full = `${idKey}-${effort.toLowerCase()}`;
+      names.add(full);
+      names.add(full.replace(/\./g, '-'));
+    }
+  }
+  return names.size ? { labels: [...new Set(labels)], names } : null;
+}
+
+function catalogForAccount(catalog, account, totalAccounts) {
+  if (!catalog) return null;
+  const byAccount = account?.id && catalog.accounts && typeof catalog.accounts === 'object'
+    ? accountCatalogEntry(catalog.accounts[account.id]) : null;
+  if (byAccount) return byAccount;
+  const hasAccounts = catalog.accounts && typeof catalog.accounts === 'object' && Object.keys(catalog.accounts).length > 0;
+  if (!hasAccounts && totalAccounts === 1) return accountCatalogEntry(catalog.current);
+  return null;
+}
+
+function modelInCatalog(model, entry) {
+  const key = String(model ?? '').trim().toLowerCase();
+  return !key || entry.names.has(key) || entry.names.has(key.replace(/\./g, '-'));
+}
+
+// 只输出账号 alias/id，绝不访问或输出邮箱、令牌等凭据字段。
+function accountDisplay(account) {
+  const alias = typeof account?.alias === 'string' ? account.alias.trim() : '';
+  const id = typeof account?.id === 'string' && account.id.trim() ? account.id.trim() : '未知账号';
+  return alias ? `${alias}（${id}）` : id;
+}
+
 // 只读 DSH agy 插件的账号池：每个账号有自己的 HOME 目录和代理，换号、冷却和额度由 DSH 插件维护，这里不写回。
 // home 是续接原会话时原账号的目录：agy 会话按 HOME 分开保存，续接只能回到原账号。
 // 选号按 DSH agy-link 的 isAccountEligible：启用、未要求重新登录、未冷却，额度组剩余不到 10% 或本周不到 5% 时等它重置。
 // 额度组列了这个模型的账号优先；没列的仍可用作后备：主账号的额度列表里没有 Gemini 4，agy 实际却能用它跑 Neon。
+// 若 model-catalog.json 已记录该账号的可用模型目录且不包含请求模型，则在预检（入队前）直接拒绝并列出目录内模型。
 // 主账号用系统用户目录（systemHome，没有 dir），HOME 取本机用户目录；此前它被整个漏掉，池里只剩一个号。
-// shortcut: 没管 DSH 进程内记的“不支持模型”名单和发现的模型目录，只看 pool.json；后备号确实不支持时 agy 报错。
-export function poolAccount(file, model, home) {
+export function poolAccount(file, model, home, { modelCatalog } = {}) {
   let pool;
   let accounts;
   try {
@@ -110,9 +166,14 @@ export function poolAccount(file, model, home) {
   } catch (error) {
     throw new Error(`读取 DSH agy 账号池失败（${file}）：${error.message}`);
   }
+  const catalog = model ? readModelCatalog(modelCatalog || path.join(path.dirname(file), 'model-catalog.json')) : null;
   if (home) {
     const account = accounts.find((a) => samePath(a.dir, home));
     if (!account) throw new Error('原 Gemini 会话所在的 agy 账号已不在 DSH 账号池里，无法续接；请用 fresh: true 开新会话');
+    const entry = catalogForAccount(catalog, account, accounts.length);
+    if (entry && !modelInCatalog(model, entry)) {
+      throw new Error(`账号目录不匹配：模型 ${model} 不在原会话账号 ${accountDisplay(account)} 的模型目录中（目录里有：${entry.labels.join('、')}）；未入队。请换用该账号目录里的模型，或用 fresh: true 开新会话`);
+    }
     return account;
   }
   const family = quotaFamily(model);
@@ -127,7 +188,21 @@ export function poolAccount(file, model, home) {
   };
   const { candidates, benchStates, usable } = poolEligibility(accounts, family, now);
   const pick = (list) => [pool.activeAccountIds?.[family], pool.lastActiveAccountId].map((id) => list.find((a) => a.id === id)).find(Boolean) ?? list[0];
-  const account = pick(usable.filter(supports)) ?? pick(usable);
+  let poolCandidates = usable;
+  if (model && catalog && usable.length) {
+    const compatible = usable.filter((a) => {
+      const entry = catalogForAccount(catalog, a, accounts.length);
+      return !entry || modelInCatalog(model, entry);
+    });
+    if (!compatible.length) {
+      const selected = pick(usable.filter(supports)) ?? pick(usable);
+      const entry = catalogForAccount(catalog, selected, accounts.length);
+      const others = usable.length > 1 ? `（其余 ${usable.length - 1} 个可用账号目录同样不包含 ${model}）` : '';
+      throw new Error(`账号目录不匹配：模型 ${model} 不在选中账号 ${accountDisplay(selected)} 的模型目录中（目录里有：${entry.labels.join('、')}）${others}；未入队。请换用目录里的模型，或切换支持 ${model} 的账号`);
+    }
+    poolCandidates = compatible;
+  }
+  const account = pick(poolCandidates.filter(supports)) ?? pick(poolCandidates);
   if (!account) {
     const only5hBenched = candidates.length > 0 && candidates.every((a) => {
       const state = benchStates.get(a);
@@ -238,13 +313,21 @@ export function geminiArgv(args, cfg, { warn, onQuotaCap } = {}) {
   // 这里只预检池里还有可用账号；续接把原会话的账号目录传过去钉住，没记 agy_home 的会话在主账号的目录（本机用户目录）里。
   // --agy-primary-home 是主账号的 HOME：没有租约时只用主账号，也在这里运行。
   const pool = cfg.gemini.accountPool;
+  const modelCatalog = cfg.gemini.modelCatalog;
   let pinned = null;
   let capInfo = null;
   if (pool) {
-    const account = poolAccount(pool, model ?? configured, args.conversation_id ? args.agy_home || homedir() : undefined);
+    const account = poolAccount(pool, model ?? configured, args.conversation_id ? args.agy_home || homedir() : undefined, { modelCatalog });
     if (args.conversation_id) pinned = account.dir;
     capInfo = geminiQuotaCap(pool, model ?? configured, cfg.maxGeminiRunningJobs, { warn, quotaTierCap: cfg.gemini.quotaTierCap });
     onQuotaCap?.(capInfo);
+  } else if (modelCatalog && (model ?? configured)) {
+    const catalog = readModelCatalog(modelCatalog);
+    const entry = accountCatalogEntry(catalog?.current);
+    const requested = model ?? configured;
+    if (entry && !modelInCatalog(requested, entry)) {
+      throw new Error(`账号目录不匹配：模型 ${requested} 不在当前默认账号的模型目录中（目录里有：${entry.labels.join('、')}）；未入队。请换用目录里的模型`);
+    }
   }
   const effectiveCap = capInfo ? capInfo.cap : cfg.maxGeminiRunningJobs;
   const proxy = cfg.gemini.proxy;

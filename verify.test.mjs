@@ -1964,6 +1964,63 @@ test('when all usable accounts are benched only by 5h quota, rejection states th
   );
 });
 
+test('account model catalog mismatch fails fast in preflight with model, account, and catalog list before enqueueing', async (t) => {
+  const { poolAccount } = await import('./engines.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-catalog-mismatch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const poolFile = path.join(dir, 'pool.json');
+  const catalogFile = path.join(dir, 'model-catalog.json');
+  const secretEmail = 'secret-user@example.com';
+  const secretToken = 'tok-secret-catalog-test';
+  writeFileSync(poolFile, JSON.stringify({
+    activeAccountIds: { google: 'acc_hydro' },
+    accounts: [
+      { id: 'acc_hydro', alias: 'hydro-only', dir: 'D:\\pool\\hydro', enabled: true, email: secretEmail, token: secretToken,
+        quotas: { google: { remainingFraction: 0.9, resetTime: new Date(Date.now() + 3600e3).toISOString() } } },
+    ],
+  }));
+  writeFileSync(catalogFile, JSON.stringify({
+    accounts: {
+      acc_hydro: { models: [{ id: 'gemini-4-hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] }] },
+      acc_full: { models: [
+        { id: 'gemini-4-neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+        { id: 'gemini-4-carbon', efforts: ['low', 'medium', 'high'] },
+      ] },
+    },
+  }));
+  // 1. Dispatch via codex_run fails in preflight without ever calling runner start.
+  const h = harness({ config: { defaultEngine: 'gemini', defaultHostAccess: true,
+    gemini: { command: gemini.command, model: 'gemini-4-carbon-high', accountPool: poolFile, modelCatalog: catalogFile } } });
+  await assert.rejects(
+    h.tools.codex_run.execute({ task: 'Check files.', acceptance, write: false }, exec),
+    (err) => {
+      assert.match(err.message, /gemini-4-carbon-high/);
+      assert.match(err.message, /hydro-only.*acc_hydro|acc_hydro/);
+      assert.match(err.message, /gemini-4-hydrogen/);
+      assert.ok(!err.message.includes(secretEmail), 'must not expose email');
+      assert.ok(!err.message.includes(secretToken), 'must not expose token');
+      return true;
+    },
+  );
+  assert.equal(h.calls.filter(c => c.argv[0] === 'start').length, 0, 'must not enqueue job into runner');
+
+  // 2. Multi-account pool: picks another usable account whose catalog includes carbon.
+  writeFileSync(poolFile, JSON.stringify({
+    activeAccountIds: { google: 'acc_hydro' },
+    accounts: [
+      { id: 'acc_hydro', alias: 'hydro-only', dir: 'D:\\pool\\hydro', enabled: true },
+      { id: 'acc_full', alias: 'full-acct', dir: 'D:\\pool\\full', enabled: true },
+    ],
+  }));
+  assert.equal(poolAccount(poolFile, 'gemini-4-carbon-high', undefined, { modelCatalog: catalogFile }).id, 'acc_full');
+
+  // 3. Pinned continuation on mismatched account still fails fast with fresh: true guidance.
+  assert.throws(
+    () => poolAccount(poolFile, 'gemini-4-carbon-high', 'D:\\pool\\hydro', { modelCatalog: catalogFile }),
+    /gemini-4-carbon-high[\s\S]*acc_hydro[\s\S]*gemini-4-hydrogen[\s\S]*fresh: true/,
+  );
+});
+
 test('starting verification appends continue-dispatch hint only when no other execution job is running in this session', async () => {
   // 1. Direct codex_verify with no other running execution jobs -> hint present.
   const idle = harness({ running: true });
