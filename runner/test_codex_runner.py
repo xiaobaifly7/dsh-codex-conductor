@@ -7593,6 +7593,107 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(oldest.exists())
         self.assertFalse(newer.exists())
 
+    def test_storage_limit_ignores_symlinks_to_large_external_files(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        old_jobs = []
+        updated = time.time() - 300
+        for index in range(3):
+            d = self.stored_job(f"old-{index}", {"status": "completed"})
+            os.utime(d / "result.json", (updated + index, updated + index))
+            (d / "events.jsonl").write_bytes(b"x" * 4096)
+            old_jobs.append(d)
+
+        running = self.stored_job("running-with-symlink", None)
+        (running / "worker.pid").unlink(missing_ok=True)
+        codex_runner.record_pid(running / "worker.pid", os.getpid())
+        evidence = running / "evidence"
+        evidence.mkdir()
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        regular_size = codex_runner.storage_size(home / "jobs")
+
+        def make_sparse(path, size):
+            path.write_bytes(b"")
+            if os.name == "nt":
+                try:
+                    subprocess.run(["fsutil", "sparse", "setflag", str(path)], check=True, capture_output=True)
+                except (OSError, subprocess.CalledProcessError) as e:
+                    self.skipTest(f"sparse file is unavailable on Windows: {e}")
+                with open(path, "r+b") as f:
+                    f.seek(size - 1)
+                    f.write(b"\0")
+            else:
+                with open(path, "r+b") as f:
+                    f.truncate(size)
+
+        with tempfile.TemporaryDirectory() as external:
+            external_root = Path(external)
+            sparse = external_root / "disk.vmdk"
+            make_sparse(sparse, 3 * 1024 ** 3)
+            external_dir = external_root / "nested"
+            external_dir.mkdir()
+            make_sparse(external_dir / "other.vmdk", 3 * 1024 ** 3)
+            try:
+                (evidence / "disk.vmdk").symlink_to(sparse)
+                (evidence / "linked-dir").symlink_to(external_dir, target_is_directory=True)
+                (evidence / "dangling.vmdk").symlink_to(external_root / "missing.vmdk")
+            except OSError as e:
+                if os.name == "nt":
+                    self.skipTest(f"symlinks are unavailable: {e}")
+                raise
+
+            with mock.patch.object(codex_runner, "HOME", home):
+                codex_runner.prune_storage(2048)
+                measured = codex_runner.storage_size(home / "jobs")
+
+            self.assertTrue(all(d.is_dir() for d in old_jobs), "symlinked external file caused old jobs to be pruned")
+            self.assertEqual(measured, regular_size)
+            self.assertEqual(codex_runner.storage_size(evidence / "linked-dir"), 0)
+            self.assertTrue(running.is_dir())
+            self.assertTrue(sparse.is_file())
+
+    def test_storage_limit_keeps_ancestor_chain_of_running_verification_job(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        context = self.sample_context()
+        grandparent = self.stored_job("grandparent", {"status": "completed"}, context=context)
+        source = self.stored_job(
+            "source",
+            {"status": "completed"},
+            context={**context, "continuation": {"parent_job_id": grandparent.name, "answers": [], "resolution": "continue"}},
+        )
+        alive_source = self.stored_job("alive-source", {"status": "completed"}, context=context)
+        unrelated = self.stored_job("unrelated", {"status": "completed"}, context=context)
+        base = time.time() - 600
+        for offset, directory in enumerate((grandparent, source, alive_source, unrelated)):
+            os.utime(directory / "result.json", (base + offset * 10, base + offset * 10))
+            (directory / "events.jsonl").write_bytes(b"x" * 8192)
+
+        verifier = self.stored_job("running-verifier", None, context={**context, "verification_of": source.name})
+        (verifier / "worker.pid").unlink(missing_ok=True)
+        codex_runner.record_pid(verifier / "worker.pid", os.getpid())
+
+        alive_child = self.stored_job(
+            "alive-continuation",
+            {"status": "completed"},
+            context={**context, "continuation": {"parent_job_id": alive_source.name, "answers": [], "resolution": "continue"}},
+        )
+        os.utime(alive_child / "result.json", (base + 50, base + 50))
+        codex_runner.record_pid(alive_child / "worker.pid", os.getpid())
+
+        with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+            codex_runner.prune_storage(0.001)
+
+        self.assertTrue(source.is_dir(), "verification target of a running job was pruned")
+        self.assertTrue(grandparent.is_dir(), "ancestor of a running verification target was pruned")
+        self.assertTrue(alive_source.is_dir(), "parent of a job with a live process was pruned")
+        self.assertTrue(verifier.is_dir())
+        self.assertTrue(alive_child.is_dir())
+        self.assertFalse(unrelated.exists(), "unrelated old job should be pruned when over the storage limit")
+
     def test_capacity_keeps_results_published_within_the_last_minute(self):
         recent = self.stored_job("recent", {"status": "completed"})
         older = self.stored_job("older", {"status": "completed"})

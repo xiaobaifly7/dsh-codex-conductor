@@ -5518,7 +5518,21 @@ def prune_diff_index():
 
 
 def storage_size(root):
-    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+    try:
+        if not stat.S_ISDIR(os.lstat(root).st_mode):
+            return 0
+    except OSError:
+        return 0
+    total = 0
+    for dirpath, _, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            try:
+                info = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
 
 
 def history_keep(context):
@@ -5542,6 +5556,15 @@ def history_keep(context):
 def prune_storage(max_storage_mb, keep=()):
     """keep: job ids the task being started still refers to (its verification target and continuation parent)."""
     total, finished = 0, []
+    protected = set(keep)
+
+    def keep_job_ancestors(job_dir):
+        with suppress(OSError, ValueError, TypeError, AttributeError):
+            task = json.loads((job_dir / "args.json").read_text("utf-8"))
+            context = task.get("context") if isinstance(task, dict) else None
+            if isinstance(context, dict):
+                protected.update(history_keep(context))
+
     for root in (HOME / "jobs", HOME / "runs"):
         try:
             total += storage_size(root)
@@ -5550,15 +5573,24 @@ def prune_storage(max_storage_mb, keep=()):
             continue
         for d in directories:
             try:
+                if d.is_symlink() or not d.is_dir():
+                    continue
                 result = d / "result.json"
-                if not d.is_dir() or d.is_symlink() or not result.is_file() or (root.name == "jobs" and d.name in keep):
+                value = None
+                if result.is_file():
+                    with suppress(OSError, ValueError):
+                        parsed = json.loads(result.read_text("utf-8"))
+                        if isinstance(parsed, dict) and parsed.get("status") in ("completed", "failed", "cancelled"):
+                            value = parsed
+                try:
+                    alive = any(recorded_pid(d / name) is not None for name in ("worker.pid", "codex.pid"))
+                except (OSError, ValueError):
+                    alive = True
+                if value is None or alive:
+                    if root.name == "jobs":
+                        keep_job_ancestors(d)
                     continue
-                value = json.loads(result.read_text("utf-8"))
-                if not isinstance(value, dict) or value.get("status") not in ("completed", "failed", "cancelled"):
-                    continue
-                if root.name == "jobs" and keep_fallback_child(d, value):
-                    continue
-                if any(recorded_pid(d / name) is not None for name in ("worker.pid", "codex.pid")):
+                if root.name == "jobs" and (d.name in protected or keep_fallback_child(d, value)):
                     continue
                 finished.append((result.stat().st_mtime, d))
             except (OSError, ValueError):
@@ -5566,6 +5598,8 @@ def prune_storage(max_storage_mb, keep=()):
     for _, d in sorted(finished, key=lambda item: item[0]):
         if total <= max_storage_mb * 1024 ** 2:
             break
+        if d.parent.name == "jobs" and d.name in protected:
+            continue
         try:
             if (d / "result.json").stat().st_mtime >= time.time() - PRUNE_FINISH_GRACE:
                 continue
