@@ -228,7 +228,7 @@ const DEFAULTS = {
   // independent 需独立依据（核验任务、后续轮次或用户确认）；planner 规划端自己的非照抄证据即可；off 不查
   closeoutEvidence: 'independent',
   acceptOpenEvidence: 'strict',
-  autoVerify: 'flagged',
+  autoVerify: { mode: 'flagged', riskTier: true },
   // 报告只是停下来等规划端回答（阻塞全是 user_input / task_conflict、没有 not_met）时不自动核验；false 照旧核验
   autoVerifySkipQuestions: true,
   // codex_continue（不带 answers）续接的原线程上一次请求超过这么多输入 token 时，改开新线程并附上轮交接内容；0 总是沿用原线程
@@ -1762,7 +1762,7 @@ function settings(config, logger) {
       : key === 'closeoutEvidence' ? ['independent', 'planner', 'off'].includes(value)
       : key === 'acceptOpenEvidence' ? ['strict', 'relaxed', 'off'].includes(value)
       : key === 'ownerDecisions' ? ['planner', 'owner'].includes(value)
-      : key === 'autoVerify' ? ['off', 'flagged'].includes(value)
+      : key === 'autoVerify' ? ['off', 'flagged'].includes(value) || (value !== null && typeof value === 'object' && !Array.isArray(value))
       : key === 'taskBriefGuard' ? ['block', 'warn', 'off'].includes(value)
       : ['defaultEngine', 'verifyEngine'].includes(key) ? ENGINE_PARAMETER.enum.includes(value)
       : key === 'effortOverride' ? ['planner', 'raise-only-listed', 'config'].includes(value)
@@ -1778,6 +1778,22 @@ function settings(config, logger) {
     if (!valid) logger?.warn?.(`[codex-conductor] 忽略无效的配置 ${key}，使用默认值`);
     return [key, valid ? value : fallback];
   }));
+  const rawAutoVerify = config.autoVerify;
+  if (typeof rawAutoVerify === 'string') {
+    config.autoVerify = { mode: rawAutoVerify, riskTier: DEFAULTS.autoVerify.riskTier };
+  } else {
+    for (const key of Object.keys(rawAutoVerify)) {
+      if (Object.hasOwn(DEFAULTS.autoVerify, key)) continue;
+      unknownConfig.push(`autoVerify.${key}`);
+      logger?.warn?.(`[codex-conductor] 未知配置项 autoVerify.${key} 已忽略，请核对拼写`);
+    }
+    config.autoVerify = Object.fromEntries(Object.entries(DEFAULTS.autoVerify).map(([key, fallback]) => {
+      const value = rawAutoVerify[key];
+      const valid = key === 'mode' ? ['off', 'flagged'].includes(value) : typeof value === 'boolean';
+      if (value !== undefined && !valid) logger?.warn?.(`[codex-conductor] 忽略无效的配置 autoVerify.${key}，使用默认值`);
+      return [key, valid ? value : fallback];
+    }));
+  }
   const autoResume = config.autoResume;
   config.autoResume = Object.fromEntries(Object.entries(DEFAULTS.autoResume).map(([key, fallback]) => {
     const value = autoResume[key];
@@ -1933,6 +1949,51 @@ const JOB_STATUS = { completed: 'completed', cancelled: 'killed' };
 const hostVerifications = globalThis[Symbol.for('dsh-codex-conductor.verifications')] ??= new WeakMap();
 const hostConvergenceStarts = globalThis[Symbol.for('dsh-codex-conductor.convergenceStarts')] ??= new Set();
 const hostParkedReviews = globalThis[Symbol.for('dsh-codex-conductor.parkedReviews')] ??= new Map();
+const LOW_RISK_DOC_DATA_EXTS = new Set([
+  '.md', '.markdown', '.txt', '.rst', '.adoc',
+  '.csv', '.tsv', '.pdf', '.docx', '.xlsx', '.pptx',
+  '.png', '.jpg', '.jpeg',
+]);
+
+function isHighRiskJob(job) {
+  if (!job || typeof job !== 'object') return false;
+  const routing = job.context?.routing;
+  return job.high_risk === true || job.risk === 'high' || job.risk_tier === 'high' ||
+    job.context?.high_risk === true || job.context?.risk === 'high' || job.context?.risk_tier === 'high' ||
+    routing?.high_risk === true || routing?.risk === 'high' || routing?.risk_tier === 'high';
+}
+
+function allLowRiskDocOrDataFiles(job) {
+  if (!Array.isArray(job?.files_changed)) return false;
+  if (Number.isFinite(job.files_changed_total) && job.files_changed_total > job.files_changed.length) return false;
+  const rawPaths = [
+    ...job.files_changed.map(f => typeof f === 'string' ? f : f?.path),
+    ...(Array.isArray(job.write_paths) ? job.write_paths : []),
+    ...(Array.isArray(job.out_of_scope) ? job.out_of_scope : []),
+  ];
+  if (!rawPaths.length) return false;
+  return rawPaths.every(raw => {
+    if (typeof raw !== 'string' || !raw.trim()) return false;
+    const normalized = raw.trim().replace(/\\/g, '/');
+    const parts = normalized.split('/').filter(Boolean);
+    if (!parts.length) return false;
+    const dirParts = parts.slice(0, -1);
+    if (dirParts.some(seg => seg.toLowerCase() === 'test' || seg.toLowerCase() === 'tests')) return false;
+    const ext = path.posix.extname(parts[parts.length - 1]).toLowerCase();
+    return LOW_RISK_DOC_DATA_EXTS.has(ext);
+  });
+}
+
+export function autoVerifyRiskSkipReason(job) {
+  if (!job || typeof job !== 'object') return '';
+  if ((job.execution_status ?? job.status) !== 'completed') return '';
+  if (Array.isArray(job.context?.must_verify) && job.context.must_verify.length > 0) return '';
+  if (isHighRiskJob(job)) return '';
+  if (job.context?.write === false) return '只读单（write=false）';
+  if (allLowRiskDocOrDataFiles(job)) return '改动文件全部为非测试目录下的低风险文档或数据产物';
+  return '';
+}
+
 const hostAutoVerifyScans = globalThis[Symbol.for('dsh-codex-conductor.autoVerifyScans')] ??= new Map();
 const automaticVerification = Symbol('automaticVerification');
 const verifyMetaSymbol = Symbol('verifyMeta');
@@ -1993,9 +2054,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const started = m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 : undefined;
     return started !== undefined && started + 14 * 3600 < since;
   };
-  const evidenceLevel = (source) => cfg.closeoutEvidence === 'independent' && beforeCutoff(source, evidenceFrom)
+  const riskTierSkipped = (source) => cfg.autoVerify.mode !== 'off' && cfg.autoVerify.riskTier === true && Boolean(autoVerifyRiskSkipReason(source));
+  const evidenceLevel = (source) => cfg.closeoutEvidence === 'independent' && (beforeCutoff(source, evidenceFrom) || riskTierSkipped(source))
     ? 'planner' : cfg.closeoutEvidence;
-  const openEvidenceLevel = (source) => beforeCutoff(source, acceptOpenFrom) ? 'off' : cfg.acceptOpenEvidence;
+  const openEvidenceLevel = (source) => (beforeCutoff(source, acceptOpenFrom) || riskTierSkipped(source)) ? 'off' : cfg.acceptOpenEvidence;
   // 原报告自标未满足的条目各有哪些独立依据：晚于这一轮结束、核验本单元的核验任务判这一条 met；同一单元的后续轮次报告这一条 met；
   // 原会话用户在作业结束后有过真实回复（与 accepted_deviations 的用户确认同一判定，但不因 plannerAnswers 放宽）。
   const openAccepted = (review) => [...(Array.isArray(review.criteria) ? review.criteria : []), ...(Array.isArray(review.report_rows) ? review.report_rows : [])]
@@ -2866,8 +2928,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   let disposed = false;
   ctx.effect?.(() => () => { disposed = true; });
   async function withAutoVerification(value, exec, { catchup = false } = {}) {
-    if (cfg.autoVerify === 'off' || disposed) return value;
+    if (cfg.autoVerify.mode === 'off' || disposed) return value;
     const id = value.job_id;
+    const riskCandidate = id && value.context?.owner && !value.context.verification_of &&
+      (value.execution_status ?? value.status) === 'completed' &&
+      value.verification_status === 'unreviewed' && value.report_status !== 'invalid' &&
+      !beforeCutoff(value, autoVerifyFrom) && validReport(value.report) &&
+      (flaggedCriteria(value).length || value.context.must_verify?.length) &&
+      !(cfg.autoVerifySkipQuestions && awaitingAnswers(value));
+    if (cfg.autoVerify.riskTier === true && riskCandidate) {
+      const riskReason = autoVerifyRiskSkipReason(value);
+      if (riskReason) {
+        if (catchup) return value;
+        const line = `按风险分级跳过自动核验（${riskReason}）。如仍需独立核验，规划器可手动调用 codex_verify ${id}。`;
+        return { ...value, auto_verify: { skipped: riskReason, risk_tier: 'low' },
+          next: [value.next, line].filter(Boolean).join('\n') };
+      }
+    }
     if (!eligibleForAutoVerification(value)) return value;
     if (!flaggedCriteria(value).length && await verifiedUnchangedParent(value, exec?.signal)) return value;
     const owner = lastSuccessor(aliases, value.context.owner) ?? value.context.owner;
@@ -3246,7 +3323,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!owner) return;
     const parkedScan = scanParkedReviews(owner).catch(parkedWarning);
     const now = Date.now();
-    if (cfg.autoVerify === 'off' || now - (lastAutoVerifyScan.get(owner) ?? -Infinity) < 60_000) return parkedScan;
+    if (cfg.autoVerify.mode === 'off' || now - (lastAutoVerifyScan.get(owner) ?? -Infinity) < 60_000) return parkedScan;
     lastAutoVerifyScan.set(owner, now);
     await Promise.all([parkedScan, scanAutoVerifications(1, owner).catch(autoVerifyWarning)]);
   }
@@ -3388,7 +3465,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     let receipt = await autoVerifications.get(id);
     let parked = await parkedEvaluations.get(id)?.result;
     const items = value.status === 'completed' ? completionLedgerItems(id, exec?.agent?.id) : [];
-    const auto = !receipt && cfg.autoVerify !== 'off';
+    const auto = !receipt && cfg.autoVerify.mode !== 'off';
     const checkParked = !parked && parkedFor(exec?.agent?.id).some(entry => entry.verification_id === id);
     const lines = [];
     // 后台结果只交付一次；本实例已生成验收说明的成品保留原样，旧实例的成品补上模板。
@@ -3406,8 +3483,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (items.length) lines.push(...await laterRoundNotices(current, exec, items));
         if (checkParked) parked = await observeParkedReview(current).catch(parkedWarning);
         if (auto && !settled?.skipAutoVerify) {
-          await withAutoVerification(withReport(current), exec);
-          receipt = await autoVerifications.get(id);
+          const autoRes = await withAutoVerification(withReport(current), exec);
+          receipt = await autoVerifications.get(id) ?? (autoRes?.auto_verify?.risk_tier === 'low'
+            ? { auto_verify: autoRes.auto_verify, line: autoRes.next?.split('\n').at(-1) } : undefined);
         }
       } catch (error) { autoVerifyWarning(error); }
     }
@@ -4060,6 +4138,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (cfg.taskBriefGuard === 'warn') lintWarnings.push(...m1m3Blocks.map(formatLintWarn));
       lintWarnings.push(...postCheck.warnings.filter(hit => hit.rule !== 'M4').map(hit => hit.message));
       m4Warnings.push(...postCheck.warnings.filter(hit => hit.rule === 'M4').map(hit => hit.message));
+      if (m4Warnings.length) routing = { ...routing, high_risk: true };
     }
     // 只有 write=true 的任务加目录写锁；主机模式的只读任务不挡同目录的 gemini_write。
     const writer = cfg.gemini && args.write ? { cwd: normPath(cwd) } : null;
@@ -8297,7 +8376,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (denied !== undefined) return { isError: true, error: { message: denied },
         content: [{ type: 'text', text: `Error: ${denied}` }] };
     }
-    if ((parkedFile || cfg.autoVerify !== 'off') && exec.name?.startsWith('codex_')) {
+    if ((parkedFile || cfg.autoVerify.mode !== 'off') && exec.name?.startsWith('codex_')) {
       // 先让验收或续接落盘，补派时才能看到这次调用的结果。
       const execute = next;
       next = async () => {
@@ -8496,9 +8575,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     timer.unref?.();
     return () => clearInterval(timer);
   });
-  if (parkedFile || cfg.autoVerify !== 'off' || (jobWorktreesFile && cfg.worktree.repos.length)) void Promise.resolve().then(() => Promise.all([
+  if (parkedFile || cfg.autoVerify.mode !== 'off' || (jobWorktreesFile && cfg.worktree.repos.length)) void Promise.resolve().then(() => Promise.all([
     scanParkedReviews().catch(parkedWarning),
-    cfg.autoVerify !== 'off' && scanAutoVerifications(2).catch(autoVerifyWarning),
+    cfg.autoVerify.mode !== 'off' && scanAutoVerifications(2).catch(autoVerifyWarning),
     jobWorktreesFile && cfg.worktree.repos.length && reconcileJobSlots({ includeOrphans: true }).catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 启动对账失败：${errorText(error)}`)),
   ]));
 }

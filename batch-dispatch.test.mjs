@@ -86,7 +86,10 @@ function makeHarness({ config = {}, running = false, jobs, listed, statuses = {}
     }
     if (argv[0] === 'list') {
       if (listed) return listed(argv, startedJobs);
-      const all = [...startedJobs.values(), ...Object.values(statuses).filter(v => v && typeof v === 'object')];
+      const all = [
+        ...startedJobs.values(),
+        ...Object.values(statuses).map(v => typeof v === 'function' ? v(argv) : v).filter(v => v && typeof v === 'object'),
+      ];
       const filtered = argv.includes('--status')
         ? all.filter(j => (j.execution_status ?? j.status) === argv[argv.indexOf('--status') + 1])
         : all;
@@ -402,4 +405,167 @@ test('Item 3: verificationTask points to diff.patch and worktree_base..worktree_
   const prompt2 = h2.starts[0].payload.prompt;
   assert.ok(prompt2.includes('/runner/jobs/SRC-DIFF-WT/diff.patch'), 'worktree prompt must include diff.patch');
   assert.ok(prompt2.includes('000base999..abc1234deadbeef'), 'worktree prompt must include worktree_base..worktree_commit range');
+});
+
+// ============================================================================
+// Item 4: autoVerify.riskTier and closeout compatibility
+// ============================================================================
+function flaggedJob(id, overrides = {}, contextOverrides = {}) {
+  const nowS = Math.floor(Date.now() / 1000) + 60;
+  return {
+    job_id: id,
+    status: 'completed',
+    execution_status: 'completed',
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+    report_status: 'valid',
+    started_at: nowS - 10,
+    finished_at: nowS,
+    cwd: '/work/project',
+    log_dir: `/runner/jobs/${id}`,
+    sandbox: 'workspace-write',
+    context: {
+      owner: exec.agent.id,
+      task: '整理文档并核对验收标准',
+      acceptance,
+      write: true,
+      ...contextOverrides,
+    },
+    files_changed: [{ path: 'docs/guide.md' }],
+    structured: report(acceptance, {
+      criteria: [
+        { criterion: acceptance[0], status: 'met', evidence: 'docs/guide.md:10 已核对' },
+        { criterion: acceptance[1], status: 'not_met', evidence: 'docs/guide.md:20 缺少一处引用' },
+      ],
+    }),
+    ...overrides,
+  };
+}
+
+test('Item 4: autoVerify.riskTier skips read-only and low-risk doc/data jobs with clear receipt and manual codex_verify hint', async () => {
+  // 1. Read-only job (write=false) -> skipped
+  const roJob = flaggedJob('RO-1', { sandbox: 'read-only', files_changed: [] }, { write: false });
+  const hRo = makeHarness({ config: { autoVerify: 'flagged' }, statuses: { 'RO-1': roJob } });
+  const rRo = await hRo.tools.codex_status.execute({ job_id: 'RO-1' }, exec);
+  assert.equal(hRo.starts.length, 0, 'read-only job must not auto-dispatch verification');
+  assert.equal(rRo.auto_verify?.risk_tier, 'low');
+  assert.match(rRo.next, /按风险分级跳过自动核验/);
+  assert.match(rRo.next, /只读/);
+  assert.match(rRo.next, /codex_verify/);
+
+  // 2. Docs/data-only job (.md, .csv, .png, not under test/tests) -> skipped
+  const docJob = flaggedJob('DOC-1', {
+    files_changed: [{ path: 'docs/guide.md' }, { path: 'reports/table.csv' }, { path: 'assets/chart.PNG' }],
+  });
+  const hDoc = makeHarness({ config: { autoVerify: 'flagged' }, statuses: { 'DOC-1': docJob } });
+  const rDoc = await hDoc.tools.codex_status.execute({ job_id: 'DOC-1' }, exec);
+  assert.equal(hDoc.starts.length, 0, 'doc/data-only job must not auto-dispatch verification');
+  assert.equal(rDoc.auto_verify?.risk_tier, 'low');
+  assert.match(rDoc.next, /按风险分级跳过自动核验/);
+  assert.match(rDoc.next, /codex_verify/);
+});
+
+test('Item 4: autoVerify.riskTier still auto-verifies .json, config, code, test/tests files, high-risk, and must_verify jobs', async () => {
+  const cases = [
+    ['json', flaggedJob('J-JSON', { files_changed: [{ path: 'docs/a.md' }, { path: 'config/app.json' }] })],
+    ['yaml', flaggedJob('J-YML', { files_changed: [{ path: 'config/app.yml' }] })],
+    ['code', flaggedJob('J-CODE', { files_changed: [{ path: 'src/index.mjs' }] })],
+    ['tests-dir-md', flaggedJob('J-TESTMD', { files_changed: [{ path: 'tests/README.md' }] })],
+    ['test-dir-txt', flaggedJob('J-TESTTXT', { files_changed: [{ path: 'pkg/test/fixture.txt' }] })],
+    ['must-verify', flaggedJob('J-MUST', { files_changed: [{ path: 'docs/guide.md' }] }, { must_verify: [1] })],
+    ['high-risk', flaggedJob('J-HIGH', { files_changed: [{ path: 'docs/guide.md' }], high_risk: true })],
+  ];
+
+  for (const [label, job] of cases) {
+    const h = makeHarness({ running: true, config: { autoVerify: 'flagged' }, statuses: { [job.job_id]: job } });
+    const res = await h.tools.codex_status.execute({ job_id: job.job_id }, exec);
+    assert.equal(h.starts.length, 1, `${label}: must still auto-dispatch verification`);
+    assert.equal(res.auto_verify?.job_id, 'JOB-1', `${label}: auto_verify must carry verification job_id`);
+    assert.doesNotMatch(res.next ?? '', /按风险分级跳过自动核验/, `${label}: must not show risk-tier skip`);
+  }
+});
+
+test('Item 4: autoVerify.riskTier=false preserves exact legacy behavior', async () => {
+  const docJob = flaggedJob('DOC-LEGACY', { files_changed: [{ path: 'docs/guide.md' }] });
+  const h = makeHarness({
+    running: true,
+    config: { autoVerify: { mode: 'flagged', riskTier: false } },
+    statuses: { 'DOC-LEGACY': docJob },
+  });
+  const res = await h.tools.codex_status.execute({ job_id: 'DOC-LEGACY' }, exec);
+  assert.equal(h.starts.length, 1, 'riskTier=false must auto-verify .md-only flagged job as before');
+  assert.equal(res.auto_verify?.job_id, 'JOB-1');
+  assert.doesNotMatch(res.next ?? '', /按风险分级跳过自动核验/);
+
+  // Closeout with riskTier=false still enforces independent evidence level.
+  await assert.rejects(
+    h.tools.codex_review.execute({
+      job_id: 'DOC-LEGACY',
+      status: 'verified',
+      criteria: [
+        { index: 1, status: 'met', evidence: '规划器独立核对 docs/guide.md:10 确认无误' },
+        { index: 2, status: 'met', evidence: '规划器直接打开 docs/guide.md:20 确认引用已存在' },
+      ],
+    }, exec),
+    /没有独立依据/,
+  );
+});
+
+test('Item 4: jobs skipped by autoVerify.riskTier can close out normally via planner-level codex_review without getting stuck', async () => {
+  const docJob = flaggedJob('DOC-CLOSE', { files_changed: [{ path: 'docs/guide.md' }] });
+  const roJob = flaggedJob('RO-CLOSE', { sandbox: 'read-only', files_changed: [] }, { write: false });
+  let docClosed = false;
+  const statuses = {
+    'DOC-CLOSE': () => docClosed ? { ...docJob, verification_status: 'verified' } : docJob,
+    'RO-CLOSE': () => roJob,
+  };
+  const h = makeHarness({
+    config: { autoVerify: 'flagged', closeoutEvidence: 'independent', acceptOpenEvidence: 'strict', closeoutGuard: true, plannerAnswers: true },
+    statuses,
+  });
+
+  // 1. Copy-pasting the original report evidence is still rejected (planner-level review, not rubber-stamp).
+  await assert.rejects(
+    h.tools.codex_review.execute({
+      job_id: 'DOC-CLOSE',
+      status: 'verified',
+      criteria: [
+        { index: 1, status: 'met', evidence: 'docs/guide.md:10 已核对' },
+        { index: 2, status: 'met', evidence: 'docs/guide.md:20 缺少一处引用' },
+      ],
+    }, exec),
+    /不能照抄报告原文/,
+  );
+
+  // 2. Planner-level evidence closes DOC-CLOSE as verified cleanly without needing codex_verify.
+  const revVerified = await h.tools.codex_review.execute({
+    job_id: 'DOC-CLOSE',
+    status: 'verified',
+    criteria: [
+      { index: 1, status: 'met', evidence: '规划器已直接检查 docs/guide.md 第 10 行确认与任务一致' },
+      { index: 2, status: 'met', evidence: '规划器已直接检查 docs/guide.md 第 20 行确认引用已补齐' },
+    ],
+  }, exec);
+  assert.equal(revVerified.verification_status, 'verified');
+  docClosed = true;
+
+  // 3. Planner can also close skipped RO-CLOSE as accepted_deviations (keeping criterion 2 not_met with accepted reason).
+  const revAccepted = await h.tools.codex_review.execute({
+    job_id: 'RO-CLOSE',
+    status: 'accepted_deviations',
+    criteria: [
+      { index: 1, status: 'met', evidence: '规划器核对只读调查输出，第 1 条已完整覆盖' },
+      { index: 2, status: 'not_met', evidence: '第 2 条引用源暂不可达', accepted: '只读摸底结论已足够支撑下一步决策，接受缺少该处次要引用' },
+    ],
+  }, exec);
+  assert.equal(revAccepted.verification_status, 'accepted_deviations');
+
+  // 4. After closing DOC-CLOSE (and RO-CLOSE), closeoutGuard does not block subsequent codex_run.
+  statuses['RO-CLOSE'] = () => ({ ...roJob, verification_status: 'accepted_deviations' });
+  const nextRun = await h.tools.codex_run.execute({
+    task: '继续执行下一项独立只读检查任务并汇总结论',
+    acceptance,
+    write: false,
+  }, exec);
+  assert.equal(nextRun.job_id, 'JOB-1');
 });
