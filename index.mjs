@@ -7382,18 +7382,51 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }
       }
 
+      const dispatchTool = continuation ? 'codex_continue' : 'codex_run';
       let resolvedIntentId;
       let resolvedIntentBranch;
       if (reuseSlot) {
-        // 复用已有保留槽位时沿用它原来的归属分支（旧 conv 槽位保持 null 回 conv/<tag>，目的槽位保持原 intent/<tag>/<id>）。
-        resolvedIntentBranch = (typeof reuseSlot.intent_branch === 'string' && reuseSlot.intent_branch.trim())
+        // 锁内校验保留槽位所属目的与本次派单目的严格一致：
+        // - 旧 conv 路径保留槽位（无 intent_branch）拒绝被带 intent_id（含自动归属）的写单复用；
+        // - 目的保留槽位拒绝跨目的复用，也拒绝一方有目的、另一方没有的混用。
+        const slotIntentBranch = (typeof reuseSlot.intent_branch === 'string' && reuseSlot.intent_branch.trim())
           ? reuseSlot.intent_branch.trim()
           : null;
-        const reuseBranchParts = resolvedIntentBranch ? resolvedIntentBranch.split('/') : [];
-        const reuseBranchIntentId = reuseBranchParts.length >= 3 && reuseBranchParts[0] === 'intent'
-          ? canonicalIntentId(reuseBranchParts[2])
+        const slotBranchParts = slotIntentBranch ? slotIntentBranch.split('/') : [];
+        const slotBranchIntentId = slotBranchParts.length >= 3 && slotBranchParts[0] === 'intent'
+          ? canonicalIntentId(slotBranchParts[2])
           : null;
-        resolvedIntentId = canonicalIntentId(reuseSlot.intent_id) || reuseBranchIntentId || intentId || null;
+        const slotRecordedIntentId = canonicalIntentId(reuseSlot.intent_id) || null;
+        if (slotRecordedIntentId && slotBranchIntentId && slotRecordedIntentId !== slotBranchIntentId) {
+          throw new Error(
+            `${dispatchTool}: 保留槽位 ${reuseSlot.slot_id}（${reuseSlot.path}）记录的目的（${slotRecordedIntentId}）与目的分支（${slotIntentBranch}）不一致，拒绝复用。请先用 codex_worktree action=status 核查槽位状态。`,
+          );
+        }
+        const slotIntentId = slotRecordedIntentId || slotBranchIntentId || null;
+        if (intentId) {
+          if (!slotIntentBranch) {
+            throw new Error(
+              `${dispatchTool}: 保留槽位 ${reuseSlot.slot_id}（${reuseSlot.path}）属于旧对话分支路径（无目的分支），` +
+              `拒绝被归属目的 ${intentId}（含自动归属）的写入单复用。旧槽位请用不带 intent_id 的单按旧路径续接或清理。`,
+            );
+          }
+          if (!slotIntentId || slotIntentId !== intentId) {
+            throw new Error(
+              `${dispatchTool}: 保留槽位 ${reuseSlot.slot_id}（${reuseSlot.path}）归属目的 ${slotIntentId ?? '无'}（目的分支 ${slotIntentBranch}），` +
+              `与本次派单的目的 ${intentId} 不一致，拒绝跨目的复用。` +
+              (slotIntentId
+                ? `如需处理该槽位，请传 intent_id="${slotIntentId}" 按原目的续接或解冲突；如需为 ${intentId} 派单，请不要指定该保留槽位路径。`
+                : '请先用 codex_worktree action=status 核查该槽位状态。'),
+            );
+          }
+        } else if (slotIntentBranch || slotIntentId) {
+          throw new Error(
+            `${dispatchTool}: 保留槽位 ${reuseSlot.slot_id}（${reuseSlot.path}）归属目的 ${slotIntentId ?? '未知'}${slotIntentBranch ? `（目的分支 ${slotIntentBranch}）` : ''}，` +
+            '与本次不带 intent_id 的派单目的不一致，拒绝复用。请传对应的 intent_id 按原目的续接或清理。',
+          );
+        }
+        resolvedIntentId = slotIntentId;
+        resolvedIntentBranch = slotIntentBranch;
       } else {
         resolvedIntentId = intentId || null;
         resolvedIntentBranch = resolvedIntentId ? intentBranchName(convEntry.branch, resolvedIntentId) : null;
@@ -7497,7 +7530,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       worktree_repo: repo,
       worktree_conv_branch: convEntry.branch,
       ...(effectiveIntentBranch ? { worktree_intent_branch: effectiveIntentBranch } : {}),
-      ...(effectiveIntentId && !routing?.intent_id ? { intent_id: effectiveIntentId } : {}),
+      ...(effectiveIntentId ? { intent_id: effectiveIntentId } : {}),
       worktree_lock_base: convEntry.path,
       worktree_base: acquired.base,
       worktree_job_id: wjId,
@@ -7574,6 +7607,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         status: 'merge_error',
         reason: 'intent_branch_conflict',
         message: `槽位记录的目的分支（${target.slotBranch}）与任务路由的目的分支（${target.jobBranch}）冲突，拒绝猜测并已保留槽位。`,
+      };
+    }
+    if (!target.intentBranch && target.intentId) {
+      return {
+        status: 'merge_error',
+        reason: 'missing_intent_branch',
+        message: `槽位或任务记录了目的 ${target.intentId}，但缺少目的分支（intent_branch），拒绝并回对话分支 ${slot.conv_branch || 'conv'}，已保留槽位。`,
       };
     }
     if (target.intentBranch) {
@@ -8613,7 +8653,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               }
               const disk = await jobWorktreeStatus(slot, { baseBranch: baseBranchForSlot(slot) }).catch(() => null);
               if (!disk || disk.unknown || disk.in_progress || disk.dirty !== 0) continue;
-              const protectedMergeError = ['history_rewritten', 'commit_mismatch', 'intent_branch_conflict'].includes(slot.retained_reason);
+              const protectedMergeError = ['history_rewritten', 'commit_mismatch', 'intent_branch_conflict', 'missing_intent_branch'].includes(slot.retained_reason);
               const fallbackIntentBranch = st?.context?.routing?.worktree_intent_branch || st?.context?.worktree_intent_branch || null;
               if (!slot.branch || (disk.ahead === 0 && !protectedMergeError)) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
@@ -9817,41 +9857,81 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (targetIntentId) {
           const openWts = openWorktrees(owner);
           const findOpenWt = (repoPath) => openWts.find(({ entry }) => repoPath && sameRealPath(entry.repo, repoPath))?.entry ?? null;
-          const candidates = [...findJobIntentCommits(jobId)];
-          const jobRepo = job.context?.routing?.worktree_repo ?? job.context?.worktree_repo ?? null;
+          const candidates = [...findJobIntentCommits(jobId)].map(rec => ({ ...rec, kind: 'intent' }));
+          const rawJobRepo = job.context?.routing?.worktree_repo ?? job.context?.worktree_repo ?? null;
+          const matchedWt = findOpenWt(rawJobRepo)
+            || (typeof job.cwd === 'string' ? openWts.find(({ entry }) => withinReal(job.cwd, entry.path))?.entry ?? null : null);
+          const jobRepo = rawJobRepo || matchedWt?.repo || null;
           const jobIntentBranch = job.context?.routing?.worktree_intent_branch ?? job.context?.worktree_intent_branch ?? null;
           const jobIntentId = canonicalIntentId(job.context?.routing?.intent_id ?? job.context?.intent_id) || null;
           if (job.worktree_commit && jobRepo && jobIntentBranch) {
             candidates.push({
+              kind: 'intent',
               repo: jobRepo,
               sha: job.worktree_commit,
               job_id: jobId,
               intent_id: jobIntentId,
               intent_branch: jobIntentBranch,
             });
+          } else if (job.worktree_commit && jobRepo && !jobIntentBranch) {
+            const routingBranch = job.context?.routing?.worktree_branch;
+            const topBranch = job.context?.worktree_branch;
+            const jobConvBranch = job.context?.routing?.worktree_conv_branch ?? job.context?.worktree_conv_branch
+              ?? (typeof routingBranch === 'string' && routingBranch.startsWith('conv/') ? routingBranch : null)
+              ?? (typeof topBranch === 'string' && topBranch.startsWith('conv/') ? topBranch : null)
+              ?? matchedWt?.branch
+              ?? null;
+            if (jobConvBranch) {
+              candidates.push({
+                kind: 'conv',
+                repo: jobRepo,
+                sha: job.worktree_commit,
+                job_id: jobId,
+                intent_id: null,
+                branch: jobConvBranch,
+              });
+            }
           }
           for (const rec of candidates) {
+            const isConv = rec.kind === 'conv';
             const wt = findOpenWt(rec.repo) || (openWts.length === 1 ? openWts[0].entry : null);
             const repoPath = rec.repo || wt?.repo;
-            const branch = rec.intent_branch || (wt && rec.intent_id ? intentBranchName(wt.branch, rec.intent_id) : null);
+            const branch = isConv
+              ? rec.branch
+              : (rec.intent_branch || (wt && rec.intent_id ? intentBranchName(wt.branch, rec.intent_id) : null));
             if (!repoPath || !branch || !rec.sha) continue;
-            const recIntentId = canonicalIntentId(rec.intent_id) || canonicalIntentId(branch.split('/')[2]) || null;
-            if (recIntentId && recIntentId === targetIntentId) continue;
+            const recIntentId = isConv
+              ? null
+              : (canonicalIntentId(rec.intent_id) || canonicalIntentId(branch.split('/')[2]) || null);
+            if (!isConv && recIntentId && recIntentId === targetIntentId) continue;
+            const branchLabel = isConv ? '旧对话分支' : '目的分支';
             const branchCheck = await gitRun(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).catch(() => ({ code: -1, spawnError: true, stderr: 'git rev-parse 异常' }));
             if (branchCheck.spawnError || (branchCheck.code !== 0 && branchCheck.code !== 1)) {
-              throw new Error(`codex_intent: 无法核验目的分支 ${branch}（${branchCheck.stderr || `退出码 ${branchCheck.code}`}），拒绝改挂到 ${targetIntentId}。`);
+              throw new Error(`codex_intent: 无法核验${branchLabel} ${branch}（${branchCheck.stderr || `退出码 ${branchCheck.code}`}），拒绝改挂到 ${targetIntentId}。`);
             }
             if (branchCheck.code !== 0) continue;
-            const onIntentCheck = await gitRun(repoPath, ['merge-base', '--is-ancestor', rec.sha, `refs/heads/${branch}`]).catch(() => ({ code: -1, spawnError: true, stderr: 'git merge-base 异常' }));
-            if (onIntentCheck.spawnError || (onIntentCheck.code !== 0 && onIntentCheck.code !== 1)) {
-              throw new Error(`codex_intent: 无法核验提交 ${rec.sha.slice(0, 8)} 是否在目的分支 ${branch} 上（${onIntentCheck.stderr || `退出码 ${onIntentCheck.code}`}），拒绝改挂到 ${targetIntentId}。`);
+            const onBranchCheck = await gitRun(repoPath, ['merge-base', '--is-ancestor', rec.sha, `refs/heads/${branch}`]).catch(() => ({ code: -1, spawnError: true, stderr: 'git merge-base 异常' }));
+            if (onBranchCheck.spawnError || (onBranchCheck.code !== 0 && onBranchCheck.code !== 1)) {
+              throw new Error(`codex_intent: 无法核验提交 ${rec.sha.slice(0, 8)} 是否在${branchLabel} ${branch} 上（${onBranchCheck.stderr || `退出码 ${onBranchCheck.code}`}），拒绝改挂到 ${targetIntentId}。`);
             }
-            if (onIntentCheck.code !== 0) continue;
+            if (onBranchCheck.code !== 0) continue;
             const baseBranch = wt?.base_branch || null;
-            const alreadyOnMain = baseBranch
-              ? (await gitRun(repoPath, ['merge-base', '--is-ancestor', rec.sha, baseBranch]).catch(() => ({ code: -1, spawnError: true }))).code === 0
-              : false;
+            const mergedRef = isConv ? `refs/heads/${branch}` : rec.sha;
+            let alreadyOnMain = false;
+            if (baseBranch) {
+              const mainCheck = await gitRun(repoPath, ['merge-base', '--is-ancestor', mergedRef, baseBranch]).catch(() => ({ code: -1, spawnError: true, stderr: 'git merge-base 异常' }));
+              if (mainCheck.spawnError || (mainCheck.code !== 0 && mainCheck.code !== 1)) {
+                throw new Error(`codex_intent: 无法核验${branchLabel} ${branch} 是否已合并回主线 ${baseBranch}（${mainCheck.stderr || `退出码 ${mainCheck.code}`}），拒绝改挂到 ${targetIntentId}。`);
+              }
+              alreadyOnMain = mainCheck.code === 0;
+            }
             if (!alreadyOnMain) {
+              if (isConv) {
+                throw new Error(
+                  `codex_intent: 任务 ${jobId} 已有提交（${rec.sha.slice(0, 8)}）并入尚未完全合并回主线的旧对话分支 ${branch}，` +
+                  `拒绝改挂到 ${targetIntentId}。请先让旧对话分支合并回主线，或者不要改挂。`,
+                );
+              }
               throw new Error(
                 `codex_intent: 任务 ${jobId} 已有提交（${rec.sha.slice(0, 8)}）并入尚未合并回主线的目的分支 ${branch}${recIntentId ? `（目的 ${recIntentId}）` : ''}，` +
                 `拒绝改挂到 ${targetIntentId}。请先将该目的合并回主线、在原目的下处理，或作废原目的后再操作。`,
