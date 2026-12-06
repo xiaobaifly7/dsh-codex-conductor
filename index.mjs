@@ -41,11 +41,13 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const {
   repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
-  acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, findJunctionEscapes, getRawFs, gitRun, isDotGitConfirmedMissing, jobWorktreeStatus,
+  acquireJobWorktree, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, BROKEN_SLOT_VERIFY_CACHE_TTL_MS, checkSharedIgnoredScope, checkoutVerifyWorktree,
+  cleanupBrokenHardlinkSlot, countSlotFilesUpTo, findJunctionEscapes, getRawFs, gitRun, isDotGitConfirmedMissing, jobWorktreeStatus,
   listRegisteredJobWorktrees, mergeJobToConv, pruneStaleJunctions, rawFs, rawFsp, rawFsStatus, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath,
   slotState, syncIgnored, verifyBrokenSlotContent, withinReal,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const currentRawFs = () => getRawFs?.().fs ?? rawFs;
+const currentRawFsp = () => getRawFs?.().fsp ?? rawFsp;
 const rawExistsSync = (p) => (currentRawFs()?.existsSync ?? existsSync)(p);
 const rawLstatSync = (...args) => (currentRawFs()?.lstatSync ?? lstatSync)(...args);
 const rawRealpathSync = (...args) => (currentRawFs()?.realpathSync ?? realpathSync)(...args);
@@ -6797,9 +6799,37 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return true;
   }
 
+  const isBrokenSlotCacheFresh = (slot, { fsOps = currentRawFs(), nowMs = Date.now(), ttlMs = BROKEN_SLOT_VERIFY_CACHE_TTL_MS } = {}) => {
+    const verifiedAtMs = Date.parse(slot?.content_verified_at || '');
+    if (!Number.isFinite(verifiedAtMs) || nowMs - verifiedAtMs < 0 || nowMs - verifiedAtMs >= ttlMs) return false;
+    if (typeof slot?.broken_slot_mtime_ms !== 'number' || !Number.isFinite(slot.broken_slot_mtime_ms)) return false;
+    let dirStat;
+    try {
+      dirStat = fsOps.lstatSync(slot.path);
+    } catch {
+      return false;
+    }
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return false;
+    return Number.isFinite(dirStat.mtimeMs) && dirStat.mtimeMs === slot.broken_slot_mtime_ms;
+  };
+
+  const canSkipRetainedUniqueBrokenSlotRescan = (slot, fsOps = currentRawFs()) => {
+    if (!slot || slot.status !== 'retained' || slot.retained_reason !== 'broken_slot_non_hardlink') return false;
+    if (typeof slot.first_unique_file !== 'string' || !slot.first_unique_file.trim()) return false;
+    if (!isBrokenSlotCacheFresh(slot, { fsOps })) return false;
+    const uniqueAbs = path.join(slot.path, ...slot.first_unique_file.split('/').filter(Boolean));
+    try {
+      fsOps.lstatSync(uniqueAbs);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   // 残缺槽位已通过内容核验（每个文件为硬链接 / 主仓同字节 / 主仓可达提交 blob，且分支无未并回提交），
   // 仅因 EBUSY 等删除失败暂时删不掉时，不阻塞所属对话分支并回 main；
-  // 每次放行前实时只读复核，只要出现独有文件、stat 失败、original-fs 降级或分支未并回，一律 fail-closed 照旧阻塞。
+  // 残留文件较少时每次实时只读复核，残留文件较多时复用未过期的目录 mtime 缓存（缓存失效则异步非阻塞复核），
+  // 只要出现独有文件、stat 失败、original-fs 降级或分支未并回，一律 fail-closed 照旧阻塞。
   async function isVerifiedBrokenRemoveFailedSlot(slot) {
     if (!slot || slot.status !== 'retained') return false;
     if (slot.retained_reason !== 'broken_slot_remove_failed' && slot.retained_reason !== 'orphan:broken_slot_remove_failed') return false;
@@ -6807,12 +6837,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!slot.repo || !slot.path || typeof slot.conv_branch !== 'string' || !slot.conv_branch.trim()) return false;
     if (slot.owner && activeDispatchSlots.get(canonicalSlotKey(slot.repo, slot.slot_id)) === slot.owner) return false;
     if (rawFsStatus().degraded) return false;
+    const fsOps = currentRawFs();
+    const fspOps = currentRawFsp();
+    const counted = countSlotFilesUpTo(slot.path, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, fsOps);
+    if (counted.ok && counted.exceeded) {
+      if (slot.content_verified === true && !slot.first_unique_file &&
+          isDotGitConfirmedMissing(slot.path, fsOps) &&
+          isBrokenSlotCacheFresh(slot, { fsOps })) {
+        return true;
+      }
+    }
     const verified = await verifyBrokenSlotContent({
       repo: slot.repo,
       slotPath: slot.path,
       convBranch: slot.conv_branch,
       jobBranch: slot.branch,
-      _rawFs: currentRawFs(),
+      _rawFs: fsOps,
+      _rawFsp: fspOps,
     }).catch(() => null);
     return Boolean(verified?.ok);
   }
@@ -7315,6 +7356,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           conflict_files: Array.isArray(removed.files) ? removed.files : (cur.conflict_files ?? []),
           first_unique_file: removed.first_unique_file ?? null,
           content_verified: removed.content_verified === true,
+          content_verified_at: removed.content_verified_at ?? null,
+          broken_slot_mtime_ms: Number.isFinite(removed.broken_slot_mtime_ms) ? removed.broken_slot_mtime_ms : null,
+          verified_file_count: Number.isFinite(removed.verified_file_count) ? removed.verified_file_count : null,
         });
       }
     }
@@ -7909,6 +7953,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           }
 
           const reconcileBrokenSlot = async (slot) => {
+            const fsOps = currentRawFs();
+            if (canSkipRetainedUniqueBrokenSlotRescan(slot, fsOps)) {
+              return true;
+            }
+            if (!includeOrphans &&
+                slot.status === 'retained' &&
+                slot.retained_reason === 'broken_slot_remove_failed' &&
+                slot.content_verified === true &&
+                typeof slot.verified_file_count === 'number' &&
+                slot.verified_file_count > BROKEN_SLOT_LIVE_RECHECK_MAX_FILES &&
+                isBrokenSlotCacheFresh(slot, { fsOps })) {
+              return true;
+            }
             const cleaned = await cleanupBrokenHardlinkSlot({
               repo: slot.repo,
               slotId: slot.slot_id,
@@ -7934,10 +7991,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             const nextFiles = Array.isArray(cleaned.files) ? cleaned.files : [];
             const nextFirstUnique = cleaned.first_unique_file ?? null;
             const nextContentVerified = cleaned.content_verified === true;
+            const nextVerifiedAt = cleaned.content_verified_at ?? null;
+            const nextMtimeMs = Number.isFinite(cleaned.broken_slot_mtime_ms) ? cleaned.broken_slot_mtime_ms : null;
+            const nextFileCount = Number.isFinite(cleaned.verified_file_count) ? cleaned.verified_file_count : null;
             if (slot.status !== 'retained' || slot.retained_reason !== nextReason ||
                 (slot.retained_detail || '') !== nextDetail ||
                 (slot.first_unique_file ?? null) !== nextFirstUnique ||
                 Boolean(slot.content_verified) !== nextContentVerified ||
+                (slot.content_verified_at ?? null) !== nextVerifiedAt ||
+                (slot.broken_slot_mtime_ms ?? null) !== nextMtimeMs ||
+                (slot.verified_file_count ?? null) !== nextFileCount ||
                 JSON.stringify(slot.conflict_files ?? []) !== JSON.stringify(nextFiles)) {
               saveJobSlot({
                 ...slot,
@@ -7947,6 +8010,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 conflict_files: nextFiles,
                 first_unique_file: nextFirstUnique,
                 content_verified: nextContentVerified,
+                content_verified_at: nextVerifiedAt,
+                broken_slot_mtime_ms: nextMtimeMs,
+                verified_file_count: nextFileCount,
               });
             }
             return true;

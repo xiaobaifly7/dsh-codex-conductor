@@ -1724,6 +1724,9 @@ export async function recycleJobWorktree({
           message: cleaned.message || removed.stderr || removed.stdout.trim(),
           ...(cleaned.content_verified === true ? { content_verified: true } : {}),
           ...(cleaned.first_unique_file ? { first_unique_file: cleaned.first_unique_file } : {}),
+          ...(cleaned.content_verified_at ? { content_verified_at: cleaned.content_verified_at } : {}),
+          ...(Number.isFinite(cleaned.broken_slot_mtime_ms) ? { broken_slot_mtime_ms: cleaned.broken_slot_mtime_ms } : {}),
+          ...(Number.isFinite(cleaned.verified_file_count) ? { verified_file_count: cleaned.verified_file_count } : {}),
           ...(Array.isArray(cleaned.files) && cleaned.files.length ? { files: cleaned.files } : {}),
         };
       }
@@ -1932,19 +1935,89 @@ function createSlotHardlinkVerifier({ slotPath, _rawFs = rawFs }) {
 }
 
 const STREAM_CHUNK_BYTES = 65_536;
+const YIELD_EVERY_FILES = 100;
+const YIELD_EVERY_BYTES = 32 * 1024 * 1024;
+export const BROKEN_SLOT_VERIFY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+export const BROKEN_SLOT_LIVE_RECHECK_MAX_FILES = 64;
 
-function filesByteEqual(pathA, pathB, fsOps = rawFs) {
-  if (typeof fsOps.openSync === 'function' && typeof fsOps.readSync === 'function' && typeof fsOps.closeSync === 'function') {
-    let fdA = null;
-    let fdB = null;
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+async function maybeYieldBudget(budget, addedFiles = 0, addedBytes = 0) {
+  if (!budget) return;
+  budget.filesSinceYield += addedFiles;
+  budget.bytesSinceYield += addedBytes;
+  if (budget.filesSinceYield >= YIELD_EVERY_FILES || budget.bytesSinceYield >= YIELD_EVERY_BYTES) {
+    budget.filesSinceYield = 0;
+    budget.bytesSinceYield = 0;
+    await yieldToEventLoop();
+  }
+}
+
+function readSlotDirMtimeMs(slotPath, fsOps = rawFs) {
+  try {
+    const st = fsOps.lstatSync(slotPath);
+    return Number.isFinite(st?.mtimeMs) ? st.mtimeMs : null;
+  } catch {
+    return null;
+  }
+}
+
+// 有界统计槽位内文件数，超过 maxFiles 立即停止，用于合并闸门区分“少量残留文件实时核验”与“大槽位走缓存”。
+export function countSlotFilesUpTo(slotPath, maxFiles = BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, fsOps = rawFs) {
+  if (!slotPath) return { ok: false, count: 0, exceeded: false };
+  let count = 0;
+  let exceeded = false;
+  const walk = (dir) => {
+    if (exceeded) return true;
+    let names;
     try {
-      fdA = fsOps.openSync(pathA, 'r');
-      fdB = fsOps.openSync(pathB, 'r');
+      names = fsOps.readdirSync(dir);
+    } catch {
+      return false;
+    }
+    for (const name of names) {
+      if (exceeded) return true;
+      const child = path.join(dir, name);
+      let st;
+      try {
+        st = fsOps.lstatSync(child);
+      } catch {
+        return false;
+      }
+      if (st.isSymbolicLink()) {
+        count++;
+      } else if (st.isDirectory()) {
+        if (!walk(child)) return false;
+      } else {
+        count++;
+      }
+      if (count > maxFiles) {
+        exceeded = true;
+        return true;
+      }
+    }
+    return true;
+  };
+  const ok = walk(slotPath);
+  return { ok, count, exceeded };
+}
+
+async function filesByteEqual(pathA, pathB, { fsOps = rawFs, fspOps = rawFsp, yieldBudget = null } = {}) {
+  const asyncFsp = fspOps ?? fsOps?.promises;
+  if (typeof asyncFsp?.open === 'function') {
+    let fhA = null;
+    let fhB = null;
+    try {
+      fhA = await asyncFsp.open(pathA, 'r');
+      fhB = await asyncFsp.open(pathB, 'r');
       const bufA = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
       const bufB = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
       for (;;) {
-        const readA = fsOps.readSync(fdA, bufA, 0, STREAM_CHUNK_BYTES, null);
-        const readB = fsOps.readSync(fdB, bufB, 0, STREAM_CHUNK_BYTES, null);
+        const resA = await fhA.read(bufA, 0, STREAM_CHUNK_BYTES, null);
+        const resB = await fhB.read(bufB, 0, STREAM_CHUNK_BYTES, null);
+        const readA = resA.bytesRead;
+        const readB = resB.bytesRead;
+        await maybeYieldBudget(yieldBudget, 0, readA + readB);
         if (readA !== readB) return { ok: true, equal: false };
         if (readA === 0) return { ok: true, equal: true };
         if (!bufA.subarray(0, readA).equals(bufB.subarray(0, readB))) {
@@ -1954,35 +2027,52 @@ function filesByteEqual(pathA, pathB, fsOps = rawFs) {
     } catch (error) {
       return { ok: false, error: error?.code || error?.message || String(error) };
     } finally {
-      if (fdA !== null) try { fsOps.closeSync(fdA); } catch {}
-      if (fdB !== null) try { fsOps.closeSync(fdB); } catch {}
+      if (fhA) await fhA.close().catch(() => {});
+      if (fhB) await fhB.close().catch(() => {});
+    }
+  }
+  if (typeof asyncFsp?.readFile === 'function') {
+    try {
+      const a = await asyncFsp.readFile(pathA);
+      const b = await asyncFsp.readFile(pathB);
+      const bufA = Buffer.isBuffer(a) ? a : Buffer.from(a);
+      const bufB = Buffer.isBuffer(b) ? b : Buffer.from(b);
+      await maybeYieldBudget(yieldBudget, 0, bufA.length + bufB.length);
+      return { ok: true, equal: bufA.equals(bufB) };
+    } catch (error) {
+      return { ok: false, error: error?.code || error?.message || String(error) };
     }
   }
   try {
     const a = fsOps.readFileSync(pathA);
     const b = fsOps.readFileSync(pathB);
-    return { ok: true, equal: Buffer.isBuffer(a) && Buffer.isBuffer(b) ? a.equals(b) : Buffer.from(a).equals(Buffer.from(b)) };
+    const bufA = Buffer.isBuffer(a) ? a : Buffer.from(a);
+    const bufB = Buffer.isBuffer(b) ? b : Buffer.from(b);
+    await maybeYieldBudget(yieldBudget, 0, bufA.length + bufB.length);
+    return { ok: true, equal: bufA.equals(bufB) };
   } catch (error) {
     return { ok: false, error: error?.code || error?.message || String(error) };
   }
 }
 
-function computeGitBlobOid(filePath, { fsOps = rawFs, size = null, algorithm = 'sha1' } = {}) {
+async function computeGitBlobOid(filePath, { fsOps = rawFs, fspOps = rawFsp, size = null, algorithm = 'sha1', yieldBudget = null } = {}) {
   const hashAlg = algorithm === 'sha256' ? 'sha256' : 'sha1';
-  if (typeof fsOps.openSync === 'function' && typeof fsOps.readSync === 'function' && typeof fsOps.closeSync === 'function' && size !== null && size !== undefined) {
-    let fd = null;
+  const asyncFsp = fspOps ?? fsOps?.promises;
+  if (typeof asyncFsp?.open === 'function' && size !== null && size !== undefined) {
+    let fh = null;
     try {
       const expectedSize = BigInt(size);
       const hash = createHash(hashAlg);
       hash.update(`blob ${expectedSize.toString()}\0`);
-      fd = fsOps.openSync(filePath, 'r');
+      fh = await asyncFsp.open(filePath, 'r');
       const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
       let total = 0n;
       for (;;) {
-        const n = fsOps.readSync(fd, buf, 0, STREAM_CHUNK_BYTES, null);
-        if (n === 0) break;
-        total += BigInt(n);
-        hash.update(buf.subarray(0, n));
+        const { bytesRead } = await fh.read(buf, 0, STREAM_CHUNK_BYTES, null);
+        if (bytesRead === 0) break;
+        total += BigInt(bytesRead);
+        hash.update(buf.subarray(0, bytesRead));
+        await maybeYieldBudget(yieldBudget, 0, bytesRead);
       }
       if (total !== expectedSize) {
         return { ok: false, error: '文件读取过程中大小发生变化' };
@@ -1991,12 +2081,29 @@ function computeGitBlobOid(filePath, { fsOps = rawFs, size = null, algorithm = '
     } catch (error) {
       return { ok: false, error: error?.code || error?.message || String(error) };
     } finally {
-      if (fd !== null) try { fsOps.closeSync(fd); } catch {}
+      if (fh) await fh.close().catch(() => {});
+    }
+  }
+  if (typeof asyncFsp?.readFile === 'function') {
+    try {
+      const raw = await asyncFsp.readFile(filePath);
+      const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      await maybeYieldBudget(yieldBudget, 0, data.length);
+      if (size !== null && size !== undefined && BigInt(data.length) !== BigInt(size)) {
+        return { ok: false, error: '文件读取过程中大小发生变化' };
+      }
+      const hash = createHash(hashAlg);
+      hash.update(`blob ${data.length}\0`);
+      hash.update(data);
+      return { ok: true, oid: hash.digest('hex') };
+    } catch (error) {
+      return { ok: false, error: error?.code || error?.message || String(error) };
     }
   }
   try {
     const raw = fsOps.readFileSync(filePath);
     const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    await maybeYieldBudget(yieldBudget, 0, data.length);
     const hash = createHash(hashAlg);
     hash.update(`blob ${data.length}\0`);
     hash.update(data);
@@ -2146,8 +2253,9 @@ async function removeSingleWorktreeMetadata(repo, slotPath, { fsOps = rawFs, fsp
 // 只要任一文件不满足或发生 stat/读取错误或 original-fs 降级，即返回 ok: false 并记下第一个独有文件路径。
 export async function verifyBrokenSlotContent({
   repo, slotPath, convBranch = null, jobBranch = null,
-  _rawFs = rawFs, _rawFsDegraded = rawFsDegraded, _gitRun = gitRun,
+  _rawFs = rawFs, _rawFsp = undefined, _rawFsDegraded = rawFsDegraded, _gitRun = gitRun,
 } = {}) {
+  const fspOps = _rawFsp ?? _rawFs?.promises ?? rawFsp;
   if (!repo || !slotPath) {
     return { ok: false, reason: 'broken_slot_stat_failed', message: '缺少仓库或槽位路径，无法核验残缺槽位。', files: [] };
   }
@@ -2287,7 +2395,8 @@ export async function verifyBrokenSlotContent({
   const uniqueReasons = [];
   const verifiedCounts = { hardlink: 0, same_bytes: 0, reachable_blob: 0 };
   let reachableBlobs = null;
-  let inspectedEntries = 0;
+  const yieldBudget = { filesSinceYield: 0, bytesSinceYield: 0 };
+  const slotDirMtimeMs = Number.isFinite(rootStat?.mtimeMs) ? rootStat.mtimeMs : readSlotDirMtimeMs(slotPath, _rawFs);
 
   const scanDir = async (curDir, relParts) => {
     if (statErrors.length > 0 || uniqueFiles.length > 0) return;
@@ -2303,9 +2412,7 @@ export async function verifyBrokenSlotContent({
     const sortedNames = [...names].sort();
     for (const name of sortedNames) {
       if (statErrors.length > 0 || uniqueFiles.length > 0) return;
-      if (++inspectedEntries % 500 === 0) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
+      await maybeYieldBudget(yieldBudget, 1, 0);
       const childRelParts = [...relParts, name];
       const childRel = childRelParts.join('/');
       const childPath = path.join(curDir, name);
@@ -2403,8 +2510,8 @@ export async function verifyBrokenSlotContent({
             mine.size === theirs.size && mine.mtimeNs === theirs.mtimeNs) {
           matched = 'hardlink';
         } else if (mine.size === theirs.size) {
-          // (b) 与主仓同路径文件逐字节一致
-          const eq = filesByteEqual(childPath, homePath, _rawFs);
+          // (b) 与主仓同路径文件逐字节一致（异步读取 original-fs.promises，不阻塞主线程）
+          const eq = await filesByteEqual(childPath, homePath, { fsOps: _rawFs, fspOps, yieldBudget });
           if (!eq.ok) {
             statErrors.push(childRel);
             statErrorReasons.push(`${childRel}（逐字节比对读取失败：${eq.error}）`);
@@ -2414,7 +2521,7 @@ export async function verifyBrokenSlotContent({
         }
       }
 
-      // (c) 内容等于主仓对象库里某个可达提交中的 blob
+      // (c) 内容等于主仓对象库里某个可达提交中的 blob（异步读取 original-fs.promises，不阻塞主线程）
       if (!matched) {
         if (!reachableBlobs) {
           reachableBlobs = await loadReachableBlobOids(repo, { runGit: _gitRun });
@@ -2424,10 +2531,12 @@ export async function verifyBrokenSlotContent({
           statErrorReasons.push(`${childRel}（查询主仓可达提交对象库失败：${reachableBlobs.error}）`);
           return;
         }
-        const blob = computeGitBlobOid(childPath, {
+        const blob = await computeGitBlobOid(childPath, {
           fsOps: _rawFs,
+          fspOps,
           size: mine.size,
           algorithm: reachableBlobs.algorithm,
+          yieldBudget,
         });
         if (!blob.ok) {
           statErrors.push(childRel);
@@ -2475,6 +2584,8 @@ export async function verifyBrokenSlotContent({
       ok: false,
       reason: 'broken_slot_non_hardlink',
       first_unique_file: uniqueFiles[0],
+      broken_slot_mtime_ms: slotDirMtimeMs,
+      verified_at: new Date().toISOString(),
       message: `残缺槽位存在独有残留文件（未通过硬链接/同字节/可达 blob 核验），未删除任何文件：${uniqueReasons.join('；')}`,
       files: uniqueFiles,
     };
@@ -2488,6 +2599,9 @@ export async function verifyBrokenSlotContent({
     dirsToRemove,
     existingBranchesToDelete,
     verifiedCounts,
+    broken_slot_mtime_ms: slotDirMtimeMs,
+    verified_at: new Date().toISOString(),
+    verified_file_count: filesToUnlink.length,
   };
 }
 
@@ -2507,13 +2621,15 @@ export async function cleanupBrokenHardlinkSlot({
 
   const verified = await verifyBrokenSlotContent({
     repo, slotPath, convBranch, jobBranch,
-    _rawFs, _rawFsDegraded, _gitRun,
+    _rawFs, _rawFsp, _rawFsDegraded, _gitRun,
   });
   if (verified.notBroken) return { status: 'not_broken' };
   if (!verified.ok) {
     return retain(verified.reason, verified.message, verified.files ?? [], {
       content_verified: false,
       ...(verified.first_unique_file ? { first_unique_file: verified.first_unique_file } : {}),
+      ...(verified.verified_at ? { content_verified_at: verified.verified_at } : {}),
+      ...(Number.isFinite(verified.broken_slot_mtime_ms) ? { broken_slot_mtime_ms: verified.broken_slot_mtime_ms } : {}),
     });
   }
 
@@ -2581,7 +2697,13 @@ export async function cleanupBrokenHardlinkSlot({
         'broken_slot_remove_failed',
         `删除残缺槽位已核验文件 ${rel} 失败（${error?.code || error?.message || error}），保持保留。`,
         [rel],
-        { content_verified: true, remove_error_code: error?.code || null },
+        {
+          content_verified: true,
+          content_verified_at: new Date().toISOString(),
+          broken_slot_mtime_ms: readSlotDirMtimeMs(slotPath, _rawFs),
+          verified_file_count: filesToUnlink.length,
+          remove_error_code: error?.code || null,
+        },
       );
     }
   }
@@ -2612,7 +2734,13 @@ export async function cleanupBrokenHardlinkSlot({
         'broken_slot_remove_failed',
         `删除残缺槽位空目录 ${dir} 失败（${error?.code || error?.message || error}），保持保留。`,
         [],
-        { content_verified: true, remove_error_code: error?.code || null },
+        {
+          content_verified: true,
+          content_verified_at: new Date().toISOString(),
+          broken_slot_mtime_ms: readSlotDirMtimeMs(slotPath, _rawFs),
+          verified_file_count: filesToUnlink.length,
+          remove_error_code: error?.code || null,
+        },
       );
     }
   }
@@ -2622,7 +2750,12 @@ export async function cleanupBrokenHardlinkSlot({
     error: error?.message || String(error),
   }));
   if (meta.error) {
-    return retain('broken_slot_remove_failed', `清理残缺槽位 git worktree 元数据失败：${meta.error}`, [], { content_verified: true });
+    return retain('broken_slot_remove_failed', `清理残缺槽位 git worktree 元数据失败：${meta.error}`, [], {
+      content_verified: true,
+      content_verified_at: new Date().toISOString(),
+      broken_slot_mtime_ms: readSlotDirMtimeMs(slotPath, _rawFs),
+      verified_file_count: 0,
+    });
   }
 
   let branchDeleted = false;

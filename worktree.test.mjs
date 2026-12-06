@@ -1708,6 +1708,7 @@ test('slot-reclaim #1 (original-fs injection): fake original-fs loaded under Ele
   realpathSpy.native = (...args) => { record('realpathSync.native', args[0]); return (nodeFs.realpathSync.native ?? nodeFs.realpathSync)(...args); };
   const fakePromises = {
     ...nodeFsp,
+    async open(p, ...rest) { record('promises.open', p); return nodeFsp.open(p, ...rest); },
     async unlink(p, ...rest) { record('promises.unlink', p); return nodeFsp.unlink(p, ...rest); },
     async rmdir(p, ...rest) { record('promises.rmdir', p); return nodeFsp.rmdir(p, ...rest); },
     async rm(p, ...rest) { record('promises.rm', p); return nodeFsp.rm(p, ...rest); },
@@ -1750,7 +1751,7 @@ test('slot-reclaim #1 (original-fs injection): fake original-fs loaded under Ele
 
     assert.ok((calls.get('lstatSync') ?? []).some(p => p.endsWith('app.asar')), 'lstatSync on app.asar must route through original-fs');
     assert.ok((calls.get('readdirSync') ?? []).length > 0, 'readdirSync must route through original-fs');
-    assert.ok((calls.get('openSync') ?? []).some(p => p.endsWith('config.yaml')), 'byte-compare openSync must route through original-fs');
+    assert.ok((calls.get('promises.open') ?? []).some(p => p.endsWith('config.yaml')), 'async byte-compare open must route through original-fs.promises');
     assert.ok((calls.get('promises.unlink') ?? []).some(p => p.endsWith('app.asar')), 'unlink on app.asar must route through original-fs.promises');
     assert.ok((calls.get('promises.rmdir') ?? []).length > 0, 'rmdir must route through original-fs.promises');
     assert.ok((calls.get('promises.rm') ?? []).length > 0, 'metadata rm must route through original-fs.promises');
@@ -1874,4 +1875,48 @@ test('slot-reclaim #3 (unique file & unreachable dangling blob): retains broken 
   assert.equal(resDangling.reason, 'broken_slot_non_hardlink');
   assert.equal(resDangling.first_unique_file, 'notes/dangling-only.txt');
   assert.equal(existsSync(danglingFile), true);
+});
+
+test('slot-reclaim #6 (non-blocking async scan yields to event loop): scanning hundreds of files schedules concurrent setImmediate ticks', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('slot-reclaim-event-loop-yield');
+  const fileCount = 350;
+  mkdirSync(path.join(root, 'bulk'), { recursive: true });
+  for (let i = 0; i < fileCount; i++) {
+    writeFileSync(path.join(root, 'bulk', `f-${String(i).padStart(4, '0')}.txt`), `payload-${i}-${'x'.repeat(512)}\n`);
+  }
+  commitAll(root, 'bulk files');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-sr000006-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/sr000006/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+  for (const rel of slot.links ?? []) {
+    const at = path.join(slot.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot.path, '.git'), { force: true });
+  rmSync(path.join(slot.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot.path, 'src'), { recursive: true, force: true });
+
+  // Run a parallel setImmediate counter during verifyBrokenSlotContent to prove the event loop is not blocked.
+  let ticks = 0;
+  let active = true;
+  const pump = () => {
+    if (!active) return;
+    ticks++;
+    setImmediate(pump);
+  };
+  setImmediate(pump);
+
+  const verified = await wt.verifyBrokenSlotContent({
+    repo: root,
+    slotPath: slot.path,
+    convBranch: conv.branch,
+  });
+  active = false;
+
+  assert.equal(verified.ok, true, `expected bulk slot to verify cleanly, got: ${verified.reason || verified.message}`);
+  assert.equal(verified.verifiedCounts.same_bytes, fileCount);
+  assert.ok(ticks >= 3, `expected setImmediate counter to advance multiple times during 350-file scan, got ticks=${ticks}`);
 });

@@ -5097,3 +5097,145 @@ test('slot-reclaim #5 (mergeGate broken_slot_remove_failed vs unique file): EBUS
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
+
+test('slot-reclaim #7 (retained cache & large remove_failed cache): second reconcile skips rescan until mtime or TTL changes, and mergeGate reuses cache for large remove_failed slots', async () => {
+  const nodeFs = await import('node:fs');
+  const nodeFsp = await import('node:fs/promises');
+  const wt = await import('./worktree.mjs');
+  const { base, root, git } = await makeTempGitRepo('conductor-slot-reclaim-cache-');
+  try {
+    const stateDir = path.join(base, 'state');
+    writeFileSync(path.join(root, '.gitignore'), '*.bin\n*.asar\n');
+    mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+    mkdirSync(path.join(root, 'many'), { recursive: true });
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'locked-asar-cache\n');
+    const manyCount = wt.BROKEN_SLOT_LIVE_RECHECK_MAX_FILES + 16;
+    for (let i = 0; i < manyCount; i++) {
+      writeFileSync(path.join(root, 'many', `m-${String(i).padStart(3, '0')}.txt`), `same-${i}\n`);
+    }
+    git(root, 'add', '.gitignore', '409-work/gates-before/config.yaml', 'many');
+    git(root, 'commit', '-q', '-m', 'setup cache test with >64 files');
+
+    const caller = { agent: { id: 'session-sr000007-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'change-for-cache-test\n');
+    git(j1.cwd, 'add', '-A');
+    git(j1.cwd, 'commit', '-q', '-m', 'j1 cache change');
+    j1.status = 'completed';
+    j1.execution_status = 'completed';
+    j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }];
+    j1.structured = report();
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const slot1Path = data.slots[k1].path;
+    const lockedAsar = path.join(slot1Path, '409-work', 'gates-before', 'app.asar');
+
+    rmSync(path.join(slot1Path, '.git'), { force: true });
+    rmSync(path.join(slot1Path, '.gitignore'), { force: true });
+    rmSync(path.join(slot1Path, 'src'), { recursive: true, force: true });
+    const uniquePath = path.join(slot1Path, 'unique-kept.txt');
+    writeFileSync(uniquePath, 'still-unique\n');
+
+    data.slots[k1] = {
+      ...data.slots[k1],
+      status: 'retained',
+      retained_reason: 'ignored_clash',
+      merge_status: 'merged',
+      owner: 'j-cache-test',
+      job_id: j1.job_id,
+      branch: null,
+    };
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    let slotReaddirCalls = 0;
+    let slotOpenCalls = 0;
+    const slotPrefix = path.resolve(slot1Path).toLowerCase();
+    const insideSlot = (p) => {
+      const rp = path.resolve(String(p || '')).toLowerCase();
+      return rp === slotPrefix || rp.startsWith(`${slotPrefix}${path.sep}`);
+    };
+    const spyFs = {
+      ...nodeFs,
+      readdirSync(p, ...rest) {
+        if (insideSlot(p)) slotReaddirCalls++;
+        return nodeFs.readdirSync(p, ...rest);
+      },
+    };
+    const spyFsp = {
+      ...nodeFsp,
+      async open(p, ...rest) {
+        if (insideSlot(p)) slotOpenCalls++;
+        return nodeFsp.open(p, ...rest);
+      },
+      async unlink(p, ...rest) {
+        if (path.resolve(p) === path.resolve(lockedAsar)) {
+          const err = new Error(`EBUSY: resource busy or locked, unlink '${p}'`);
+          err.code = 'EBUSY';
+          throw err;
+        }
+        return nodeFsp.unlink(p, ...rest);
+      },
+    };
+
+    wt.configureRawFs({ fs: spyFs, fsp: spyFsp, degraded: false, reason: null });
+    try {
+      // 1st reconcile: scans slot, detects unique-kept.txt, saves first_unique_file + content_verified_at + broken_slot_mtime_ms.
+      await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+      assert.ok(slotReaddirCalls > 0, 'first reconcile must scan the broken slot');
+      const after1 = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots).find(s => s.slot_id === '_j/1');
+      assert.equal(after1?.retained_reason, 'broken_slot_non_hardlink');
+      assert.equal(after1?.first_unique_file, 'unique-kept.txt');
+      assert.ok(Number.isFinite(Date.parse(after1?.content_verified_at || '')), 'must record content_verified_at timestamp');
+      assert.ok(Number.isFinite(after1?.broken_slot_mtime_ms), 'must record broken_slot_mtime_ms');
+
+      // 2nd reconcile: cache is fresh & mtime unchanged -> MUST NOT rescan slot!
+      slotReaddirCalls = 0;
+      slotOpenCalls = 0;
+      await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+      assert.equal(slotReaddirCalls, 0, 'second reconcile must skip rescanning retained unique-file slot');
+      assert.equal(slotOpenCalls, 0, 'second reconcile must not open files in cached retained slot');
+
+      // Expired TTL (> 6h): must rescan.
+      const staleData = JSON.parse(readFileSync(slotFile, 'utf8'));
+      staleData.slots[k1].content_verified_at = new Date(Date.now() - wt.BROKEN_SLOT_VERIFY_CACHE_TTL_MS - 60_000).toISOString();
+      writeFileSync(slotFile, JSON.stringify(staleData, null, 2));
+      slotReaddirCalls = 0;
+      await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+      assert.ok(slotReaddirCalls > 0, 'expired verification cache (>6h) must trigger a rescan');
+
+      // Directory mtime changed: must rescan.
+      const futureSec = (Date.now() + 10_000) / 1000;
+      nodeFs.utimesSync(slot1Path, futureSec, futureSec);
+      slotReaddirCalls = 0;
+      await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+      assert.ok(slotReaddirCalls > 0, 'changed slot directory mtime must invalidate cache and trigger rescan');
+
+      // Now remove unique file so slot has >64 verified files + EBUSY-locked app.asar:
+      // reconcile verifies all files once, marks broken_slot_remove_failed (content_verified=true, verified_file_count > 64),
+      // and mergeGate MUST reuse cache (no second full byte-compare open pass) and allow conv->main merge!
+      rmSync(uniquePath, { force: true });
+      slotOpenCalls = 0;
+      const merged = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+      assert.equal(merged.worktrees?.[0]?.status, 'merged', `large content-verified remove_failed slot must unblock merge via cache, got: ${JSON.stringify(merged)}`);
+      const afterMerge = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots).find(s => s.slot_id === '_j/1');
+      assert.equal(afterMerge?.retained_reason, 'broken_slot_remove_failed');
+      assert.equal(afterMerge?.content_verified, true);
+      assert.ok((afterMerge?.verified_file_count ?? 0) > wt.BROKEN_SLOT_LIVE_RECHECK_MAX_FILES);
+      // Only the single reconcile pass should have opened the many/ files (not a second full pass in mergeGate).
+      assert.ok(slotOpenCalls <= manyCount + 2, `mergeGate must reuse cache for large remove_failed slot instead of re-opening all files twice (got slotOpenCalls=${slotOpenCalls}, manyCount=${manyCount})`);
+    } finally {
+      wt.configureRawFs(null);
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});

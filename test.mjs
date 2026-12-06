@@ -60,6 +60,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
         `import * as _nf from 'node:fs';\nimport * as _nfp from 'node:fs/promises';\n` +
         `globalThis[${JSON.stringify(traceKey)}].push('worktree-${version}');\n` +
         'export const rawFs = _nf, rawFsp = _nfp, getRawFs = () => ({ fs: _nf, fsp: _nfp, degraded: false, reason: null }), ' +
+        'BROKEN_SLOT_VERIFY_CACHE_TTL_MS = 21600000, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES = 64, countSlotFilesUpTo = () => ({ ok: true, count: 0, exceeded: false }), ' +
         'repoFor = () => undefined, within = () => false, relocate = (p) => p, relocateText = (t) => t, mainRepoGitWrite = () => null, pathKey = (p) => p, ' +
         'openWorktree = async () => ({}), mergeWorktree = async () => ({}), worktreeStatus = async () => ({}), closeWorktree = async () => ({}), ' +
         'cleanupBrokenHardlinkSlot = async () => ({ status: "not_broken" }), verifyBrokenSlotContent = async () => ({ ok: false, notBroken: true, files: [] }), rawFsStatus = () => ({ degraded: false, reason: null });\n');
