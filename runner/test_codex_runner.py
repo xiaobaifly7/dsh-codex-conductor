@@ -10998,6 +10998,183 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertIn(self.runner.tree_key(str(repo / "data" / "out.json")), keys,
                       "short routing.worktree_path vs long cwd must also lock physical junction target")
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_unexpected_deletions_blocks_auto_commit_and_marks_manual_review(self):
+        repo = self.tmp / "del-guard-repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "keepdir").mkdir(parents=True)
+        (repo / "extra").mkdir(parents=True)
+        (repo / "src" / "a.txt").write_text("a\n", "utf-8")
+        (repo / "keepdir" / "important.txt").write_text("keep\n", "utf-8")
+        (repo / "extra" / "temp.txt").write_text("temp\n", "utf-8")
+
+        def git_in(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=True, capture_output=True, text=True,
+            ).stdout
+
+        git_in(repo, "init", "-q", "-b", "main")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "base")
+
+        wt = self.tmp / "del-guard-wt"
+        git_in(repo, "worktree", "add", "-q", "-b", "conv/delguard", str(wt))
+        base_head = git_in(wt, "rev-parse", "HEAD").strip()
+
+        # 1. With declared scope: deleting a tracked file outside scope MUST be rejected and marked for manual review.
+        (wt / "src" / "a.txt").write_text("edited\n", "utf-8")
+        (wt / "keepdir" / "important.txt").unlink()
+        run_dir = self.tmp / "run-1"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ctx = {
+            "owner": "s-del",
+            "task": "Edit src/a.txt",
+            "write": True,
+            "routing": {"worktree_path": str(wt), "worktree_branch": "conv/delguard"},
+        }
+        result = {
+            "status": "completed",
+            "cwd": str(wt),
+            "scope": ["src/a.txt"],
+            "scope_paths": [str((wt / "src" / "a.txt").resolve())],
+            "structured": {"summary": "Edited src/a.txt", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
+        }
+        self.runner.commit_worktree(ctx, run_dir, result)
+        self.assertNotIn("worktree_commit", result, f"must refuse auto-commit, got: {result}")
+        self.assertEqual(git_in(wt, "rev-parse", "HEAD").strip(), base_head, "HEAD must not advance")
+        self.assertEqual(result.get("needs_manual_review"), True)
+        self.assertEqual(result.get("unexpected_deletions"), ["keepdir/important.txt"])
+        self.assertIn("keepdir/important.txt", result.get("worktree_commit_error", ""))
+        summary = self.runner.review_summary(result)
+        self.assertEqual(summary["review_status"], "needs_attention")
+
+        # Restore keepdir/important.txt for next subtest.
+        git_in(wt, "checkout", "--", "keepdir/important.txt")
+
+        # 2. Without scope: deleting a tracked file NOT mentioned in task or report MUST also be rejected.
+        (wt / "keepdir" / "important.txt").unlink()
+        result_no_scope = {
+            "status": "completed",
+            "cwd": str(wt),
+            "structured": {"summary": "Edited src/a.txt only", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
+        }
+        self.runner.commit_worktree(ctx, run_dir, result_no_scope)
+        self.assertNotIn("worktree_commit", result_no_scope, "unmentioned deletion without scope must be refused")
+        self.assertEqual(result_no_scope.get("needs_manual_review"), True)
+        self.assertEqual(result_no_scope.get("unexpected_deletions"), ["keepdir/important.txt"])
+
+        # 3. Without scope, even if task/report explicitly mention the deleted path -> STILL refused (no text matching)!
+        ctx_mentioned = {**ctx, "task": "删除 keepdir/important.txt 并更新 src/a.txt"}
+        result_mentioned = {
+            "status": "completed",
+            "cwd": str(wt),
+            "structured": {"summary": "Deleted keepdir/important.txt; git status is clean", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
+        }
+        self.runner.commit_worktree(ctx_mentioned, run_dir, result_mentioned)
+        self.assertNotIn("worktree_commit", result_mentioned, f"no-scope deletion must be refused even when mentioned, got: {result_mentioned}")
+        self.assertEqual(result_mentioned.get("needs_manual_review"), True)
+        self.assertEqual(result_mentioned.get("unexpected_deletions"), ["keepdir/important.txt"])
+
+        # Restore keepdir/important.txt so next subtest only tests writable_roots deletion.
+        git_in(wt, "checkout", "--", "keepdir/important.txt")
+
+        # 4. With scope + writable_roots: deleting a file inside non-root writable_roots is allowed.
+        (wt / "extra" / "temp.txt").unlink()
+        result_wr = {
+            "status": "completed",
+            "cwd": str(wt),
+            "scope": ["src/a.txt"],
+            "scope_paths": [str((wt / "src" / "a.txt").resolve())],
+            "task_options": {"writable_roots": [str((wt / "extra").resolve())]},
+            "structured": {"summary": "Cleaned extra/temp.txt", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
+        }
+        self.runner.commit_worktree(ctx, run_dir, result_wr)
+        self.assertIn("worktree_commit", result_wr, f"deletion inside writable_roots should commit, got: {result_wr}")
+        self.assertNotIn("worktree_commit_error", result_wr)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_review195_ba679ec4_root_scope_and_subdir_cwd_relative_scope(self):
+        repo = self.tmp / "ba679ec4-repo"
+        (repo / "T172-work").mkdir(parents=True)
+        (repo / "subdir").mkdir(parents=True)
+        for i in range(1, 12):
+            (repo / "T172-work" / f"f{i:02d}.txt").write_text(f"file-{i}\n", "utf-8")
+        (repo / "a.txt").write_text("root-a\n", "utf-8")
+        (repo / "subdir" / "a.txt").write_text("subdir-a\n", "utf-8")
+
+        def git_in(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=True, capture_output=True, text=True,
+            ).stdout
+
+        git_in(repo, "init", "-q", "-b", "main")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "base")
+
+        conv = self.tmp / "ba679ec4-wt" / "d70d85ff"
+        slot = self.tmp / "ba679ec4-wt" / "_j" / "7"
+        git_in(repo, "worktree", "add", "-q", "-b", "conv/d70d85ff", str(conv))
+        git_in(repo, "worktree", "add", "-q", "-b", "job/d70d85ff/4beb7530", str(slot))
+        base_head = git_in(slot, "rev-parse", "HEAD").strip()
+        run_dir = self.tmp / "run-ba679ec4"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ctx = {
+            "owner": "session-d70d85ff",
+            "task": "Check status and clean up",
+            "write": True,
+            "routing": {
+                "worktree_path": str(slot),
+                "worktree_lock_base": str(conv),
+                "worktree_repo": str(repo),
+                "worktree_branch": "job/d70d85ff/4beb7530",
+            },
+        }
+
+        # 1. Real incident ba679ec4 shape: 11 files in T172-work/ deleted while scope is slot root (or '.', conv root, repo root).
+        for i in range(1, 12):
+            (slot / "T172-work" / f"f{i:02d}.txt").unlink()
+
+        for bad_scope in ([str(slot)], ["."], [str(conv)], [str(repo)]):
+            res = {
+                "status": "completed",
+                "cwd": str(slot),
+                "scope": bad_scope,
+                "structured": {"summary": "git status is clean", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
+            }
+            self.runner.commit_worktree(ctx, run_dir, res)
+            self.assertNotIn("worktree_commit", res, f"root scope {bad_scope} MUST NOT authorize 11 deletions: {res}")
+            self.assertEqual(git_in(slot, "rev-parse", "HEAD").strip(), base_head)
+            self.assertEqual(res.get("needs_manual_review"), True)
+            self.assertEqual(len(res.get("unexpected_deletions") or []), 11)
+            self.assertEqual(self.runner.review_summary(res)["review_status"], "needs_attention")
+
+        git_in(slot, "checkout", "--", "T172-work")
+
+        # 2. Subdirectory cwd with relative scope ['a.txt']: deleting root a.txt is refused, deleting subdir/a.txt is allowed.
+        (slot / "a.txt").unlink()
+        (slot / "subdir" / "a.txt").unlink()
+        res_sub = {
+            "status": "completed",
+            "cwd": str(slot / "subdir"),
+            "scope": ["a.txt"],
+            "structured": {"summary": "updated", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
+        }
+        self.runner.commit_worktree(ctx, run_dir, res_sub)
+        self.assertNotIn("worktree_commit", res_sub, "deleting root a.txt must be blocked when cwd=slot/subdir and scope=['a.txt']")
+        self.assertEqual(res_sub.get("unexpected_deletions"), ["a.txt"])
+
+        git_in(slot, "checkout", "--", "a.txt")
+        res_sub_ok = {
+            "status": "completed",
+            "cwd": str(slot / "subdir"),
+            "scope": ["a.txt"],
+            "structured": {"summary": "deleted subdir/a.txt", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
+        }
+        self.runner.commit_worktree(ctx, run_dir, res_sub_ok)
+        self.assertIn("worktree_commit", res_sub_ok, f"deleting subdir/a.txt under cwd=slot/subdir scope=['a.txt'] should commit: {res_sub_ok}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

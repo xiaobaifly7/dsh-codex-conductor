@@ -4300,6 +4300,229 @@ test('Review190 #1: failed/cancelled slot or verify slot modifying ignored file 
   }
 });
 
+test('junction-tracked-overlap #4: isIgnoredClashOnlySlot allows clean detached verify slot at borrowed/ancestor HEAD, blocks modified/dirty/running verify slot, and writes conflict files to retained_detail', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-vslot-clash-');
+  try {
+    const { renameSync } = await import('node:fs');
+    const stateDir = path.join(base, 'state');
+    writeFileSync(path.join(root, 'src', 'blob.bin'), 'repo-original\n');
+    const caller = { agent: { id: 'session-vslot001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    // 1. j1 commits C1, merges to conv, and gets verified.
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'c1-conv-edit\n');
+    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'C1');
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+    // Create a genuine ignored_clash in _j/1 during recycle so retained_detail gets populated.
+    writeFileSync(path.join(j1.cwd, 'src', 'blob.bin.tmp'), 'clashing-copy\n');
+    renameSync(path.join(j1.cwd, 'src', 'blob.bin.tmp'), path.join(j1.cwd, 'src', 'blob.bin'));
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const afterSettle = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const slotKey = Object.keys(afterSettle.slots).find(k => afterSettle.slots[k].slot_id === '_j/1');
+    const slot1 = afterSettle.slots[slotKey];
+    assert.equal(slot1.status, 'retained');
+    assert.equal(slot1.retained_reason, 'ignored_clash');
+    assert.ok(Array.isArray(slot1.retained_detail?.files) && slot1.retained_detail.files.includes('src/blob.bin'),
+      `retained_detail must contain conflict files, got: ${JSON.stringify(slot1.retained_detail)}`);
+
+    // 2. Turn _j/1 into a detached verification slot (branch: null, owner: 'v-verify01', clean worktree, no active verifications).
+    // Keep the ignored clash file on disk so reconcileJobSlots leaves it retained(ignored_clash) and mergeGate exercises isIgnoredClashOnlySlot directly.
+    const slotPath = slot1.path;
+    git(slotPath, 'checkout', '-q', '--detach', j1.worktree_commit);
+    const writeVerifySlot = (patch) => {
+      const cur = JSON.parse(readFileSync(slotFile, 'utf8'));
+      cur.slots[slotKey] = {
+        ...cur.slots[slotKey],
+        status: 'retained',
+        retained_reason: 'ignored_clash',
+        owner: 'v-verify01',
+        worktree_job_id: null,
+        job_id: null,
+        branch: null,
+        commit: j1.worktree_commit,
+        verify_job_ids: [],
+        ...patch,
+      };
+      writeFileSync(slotFile, JSON.stringify(cur, null, 2));
+    };
+
+    // Case A (cannot pass): dirty working tree -> MUST BLOCK mergeGate.
+    writeVerifySlot({});
+    writeFileSync(path.join(slotPath, 'src', 'dirty.txt'), 'dirty\n');
+    const blockedDirty = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.notEqual(blockedDirty.worktrees[0].status, 'merged', 'dirty detached verify slot must block mergeGate');
+    rmSync(path.join(slotPath, 'src', 'dirty.txt'));
+
+    // Case B (cannot pass): active verification still listed -> MUST BLOCK mergeGate.
+    writeVerifySlot({ verify_job_ids: ['V-running-1'] });
+    const blockedVerifying = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.notEqual(blockedVerifying.worktrees[0].status, 'merged', 'detached verify slot with active verify_job_ids must block mergeGate');
+
+    // Case C (cannot pass): slot wrote a brand-new commit (HEAD !== borrowed commit AND not ancestor of conv) -> MUST BLOCK mergeGate.
+    writeVerifySlot({ verify_job_ids: [] });
+    writeFileSync(path.join(slotPath, 'src', 'a.txt'), 'stray-verify-commit\n');
+    git(slotPath, 'add', '-A'); git(slotPath, 'commit', '-q', '-m', 'stray verify commit');
+    const strayCommit = git(slotPath, 'rev-parse', 'HEAD').trim();
+    const blockedNewCommit = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.notEqual(blockedNewCommit.worktrees[0].status, 'merged',
+      'detached verify slot with a new unmerged commit must block mergeGate');
+
+    // Case D (can pass): detached verify slot at borrowed commit (even if borrowed commit is NOT ancestor of conv, e.g. strayCommit),
+    // clean worktree, no active verifications -> MUST ALLOW mergeGate!
+    writeVerifySlot({ commit: strayCommit, verify_job_ids: [] });
+    const allowedMerged = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.equal(allowedMerged.worktrees[0].status, 'merged',
+      `clean detached verify slot at borrowed commit must pass mergeGate, got: ${JSON.stringify(allowedMerged)}`);
+    assert.equal(readFileSync(path.join(root, 'src', 'a.txt'), 'utf8'), 'c1-conv-edit\n');
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('junction-tracked-overlap #2 (plugin): mergeJobToConv (perJob=true) and mergeConversation (perJob=false) block unexpected_deletions with file list', async () => {
+  // Part A: perJob=true -> settleJobWorktree marks slot merge_blocked with unexpected_deletions and file list.
+  const envA = await makeTempGitRepo('conductor-perjob-del-a-');
+  try {
+    mkdirSync(path.join(envA.root, 'keepdir'), { recursive: true });
+    writeFileSync(path.join(envA.root, 'keepdir', 'keep.txt'), 'keep\n');
+    envA.git(envA.root, 'add', '-A'); envA.git(envA.root, 'commit', '-q', '-m', 'add keepdir');
+    const stateDir = path.join(envA.base, 'state');
+    const caller = { agent: { id: 'session-delpj001-0', session: { header: { cwd: envA.root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [envA.base], worktree: { repos: [envA.root], maxUntracked: 10, perJob: true } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(envA.root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'edited\n');
+    rmSync(path.join(j1.cwd, 'keepdir', 'keep.txt'));
+    envA.git(j1.cwd, 'add', '-A'); envA.git(j1.cwd, 'commit', '-q', '-m', 'delete keepdir outside scope');
+    j1.status = 'completed'; j1.execution_status = 'completed';
+    j1.worktree_commit = envA.git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+    const slots = Object.values(JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots);
+    const slot1 = slots.find(s => s.slot_id === '_j/1');
+    assert.equal(slot1.status, 'merge_blocked', `expected merge_blocked, got: ${JSON.stringify(slot1)}`);
+    assert.equal(slot1.retained_reason, 'unexpected_deletions');
+    assert.deepEqual(slot1.conflict_files, ['keepdir/keep.txt']);
+  } finally {
+    rmSync(envA.base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+
+  // Part B: perJob=false -> mergeConversation blocks with unexpected_deletions and file list.
+  const envB = await makeTempGitRepo('conductor-conv-del-b-');
+  try {
+    mkdirSync(path.join(envB.root, 'keepdir'), { recursive: true });
+    writeFileSync(path.join(envB.root, 'keepdir', 'keep.txt'), 'keep\n');
+    envB.git(envB.root, 'add', '-A'); envB.git(envB.root, 'commit', '-q', '-m', 'add keepdir');
+    const stateDir = path.join(envB.base, 'state');
+    const caller = { agent: { id: 'session-delcv001-0', session: { header: { cwd: envB.root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [envB.base], worktree: { repos: [envB.root], maxUntracked: 10, perJob: false } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(envB.root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'edited\n');
+    rmSync(path.join(j1.cwd, 'keepdir', 'keep.txt'));
+    envB.git(j1.cwd, 'add', '-A'); envB.git(j1.cwd, 'commit', '-q', '-m', 'delete keepdir outside scope in conv_wt');
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = envB.git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+
+    const mergeRes = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.equal(mergeRes.worktrees[0].status, 'blocked', `expected blocked, got: ${JSON.stringify(mergeRes)}`);
+    assert.equal(mergeRes.worktrees[0].reason, 'unexpected_deletions');
+    assert.deepEqual(mergeRes.worktrees[0].files, ['keepdir/keep.txt']);
+    assert.equal(existsSync(path.join(envB.root, 'keepdir', 'keep.txt')), true, 'main repo must keep keepdir/keep.txt');
+  } finally {
+    rmSync(envB.base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('review195 #2 (ba679ec4 & conv/d70d85ff): mergeConversation checks each deleting commit by leading job_id without historical scope union and rejects root scope', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-r195-ba679ec4-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-d70d85ff-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: false } } });
+
+    // 1. Earlier job PJ-1 in the same conversation has scope: ['T172-work'] and creates 11 files, merged to main.
+    const r1 = await h.tools.codex_run.execute({
+      task: `创建 ${path.join(root, 'T172-work')} 下 11 个文件`, acceptance, write: true, scope: ['T172-work'],
+    }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    mkdirSync(path.join(j1.cwd, 'T172-work'), { recursive: true });
+    for (let i = 1; i <= 11; i++) {
+      writeFileSync(path.join(j1.cwd, 'T172-work', `f${String(i).padStart(2, '0')}.txt`), `v1-${i}\n`);
+    }
+    git(j1.cwd, 'add', '-A');
+    git(j1.cwd, 'commit', '-q', '-m', `${j1.job_id}: create 11 files in T172-work`);
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'T172-work/f01.txt' }]; j1.structured = report();
+
+    const m1 = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.equal(m1.worktrees[0].status, 'merged', `first merge creating T172-work must succeed, got: ${JSON.stringify(m1)}`);
+
+    // 2. Later job PJ-2 has ROOT scope (exact ba679ec4 shape) and accidentally deletes all 11 T172-work files on conv branch!
+    const convPath = j1.cwd;
+    const r2 = await h.tools.codex_run.execute({
+      task: `检查仓库状态并输出核对报告`, acceptance, write: true, scope: [convPath],
+    }, caller);
+    const j2 = h.stateJobs.get(r2.job_id);
+    for (let i = 1; i <= 11; i++) {
+      rmSync(path.join(convPath, 'T172-work', `f${String(i).padStart(2, '0')}.txt`));
+    }
+    git(convPath, 'add', '-A');
+    git(convPath, 'commit', '-q', '-m', `${j2.job_id}: ba679ec4 accidental deletion of 11 files`);
+    j2.status = 'completed'; j2.execution_status = 'completed'; j2.verification_status = 'verified';
+    j2.worktree_commit = git(convPath, 'rev-parse', 'HEAD').trim();
+    j2.files_changed = []; j2.structured = report();
+
+    // mergeConversation MUST NOT borrow PJ-1's historical scope ['T172-work'] and MUST reject PJ-2's root scope!
+    const m2 = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.equal(m2.worktrees[0].status, 'blocked', `ba679ec4-shape conv merge MUST be blocked, got: ${JSON.stringify(m2)}`);
+    assert.equal(m2.worktrees[0].reason, 'unexpected_deletions');
+    assert.equal(m2.worktrees[0].count, 11);
+    assert.equal(existsSync(path.join(root, 'T172-work', 'f01.txt')), true, 'main repo must keep all 11 files');
+
+    // 3. Reset conv back to main and test a deleting commit with NO matching job_id -> MUST be blocked.
+    git(convPath, 'reset', '--hard', 'HEAD~1');
+    rmSync(path.join(convPath, 'T172-work', 'f01.txt'));
+    git(convPath, 'add', '-A');
+    git(convPath, 'commit', '-q', '-m', 'UNKNOWN-JOB-999: stray deletion without matching job');
+    const m3 = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.equal(m3.worktrees[0].status, 'blocked', `deleting commit with unknown job_id must block, got: ${JSON.stringify(m3)}`);
+    assert.equal(m3.worktrees[0].reason, 'unexpected_deletions');
+    assert.deepEqual(m3.worktrees[0].files, ['T172-work/f01.txt']);
+
+    // 4. Reset conv back to main and test a legitimate deleting commit whose leading job_id has non-root scope ['T172-work'] -> MUST be allowed!
+    git(convPath, 'reset', '--hard', 'HEAD~1');
+    const r3 = await h.tools.codex_run.execute({
+      task: `清理 T172-work/f01.txt`, acceptance, write: true, scope: ['T172-work'],
+    }, caller);
+    const j3 = h.stateJobs.get(r3.job_id);
+    rmSync(path.join(convPath, 'T172-work', 'f01.txt'));
+    git(convPath, 'add', '-A');
+    git(convPath, 'commit', '-q', '-m', `${j3.job_id}: legitimate cleanup in T172-work`);
+    j3.status = 'completed'; j3.execution_status = 'completed'; j3.verification_status = 'verified';
+    j3.worktree_commit = git(convPath, 'rev-parse', 'HEAD').trim();
+    j3.files_changed = [{ path: 'T172-work/f01.txt' }]; j3.structured = report();
+    const m4 = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.ok(['merged', 'nothing'].includes(m4.worktrees[0].status),
+      `legitimate deletion covered by its own job_id scope must merge, got: ${JSON.stringify(m4)}`);
+    assert.equal(existsSync(path.join(root, 'T172-work', 'f01.txt')), false,
+      'main repo must reflect legitimate deletion covered by PJ-3 scope');
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
 test('perJob broken slot (all hardlinks): reconcileJobSlots cleans missing-.git slot, keeps repo originals & sibling worktree intact, clears merge_health, and unblocks conv->main merge', async () => {
   const { base, root, git } = await makeTempGitRepo('conductor-perjob-broken-hl-');
   try {
@@ -4394,6 +4617,61 @@ test('perJob broken slot (all hardlinks): reconcileJobSlots cleans missing-.git 
     const merged = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
     assert.equal(merged.worktrees[0].status, 'merged', `expected conv->main merged after broken slot cleanup, got: ${JSON.stringify(merged)}`);
     assert.equal(readFileSync(path.join(root, 'src', 'a.txt'), 'utf8'), 'merged-from-j1\n');
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('review195 #1 (perJob=false): conversationWorktree restores tracked files after unlinking legacy overlapping junction so next write job sees clean worktree', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const { base, root, git } = await makeTempGitRepo('conductor-r195-conv-restore-');
+  try {
+    mkdirSync(path.join(root, 'T172-work'), { recursive: true });
+    writeFileSync(path.join(root, 'T172-work', 'a.txt'), 'tracked-a\n');
+    writeFileSync(path.join(root, 'T172-work', 'b.txt'), 'tracked-b\n');
+    git(root, 'add', '-A'); git(root, 'commit', '-q', '-m', 'add T172-work');
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r195conv-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: false } } });
+
+    // Open conv_wt via first write job.
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    const convPath = j1.cwd;
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.structured = report();
+
+    // Simulate legacy overlapping junction on conv_wt while WORKTREE_HEAD tracks T172-work/{a,b}.txt.
+    rmSync(path.join(convPath, 'T172-work'), { recursive: true, force: true });
+    symlinkSync(path.join(root, 'T172-work'), path.join(convPath, 'T172-work'), 'junction');
+    const gitDir = git(convPath, 'rev-parse', '--absolute-git-dir').trim();
+    writeFileSync(path.join(gitDir, 'conversation-links.exclude'), '/T172-work\n/vm\n');
+
+    // Dispatch next write job in perJob=false mode: conversationWorktree must unlink junction AND restore HEAD files with 0 D deletions!
+    await h.tools.codex_run.execute({ task: `继续编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    assert.equal(git(convPath, 'status', '--porcelain').trim(), '',
+      `conv_wt must have 0 D deletions after refreshing stale junction, got: ${git(convPath, 'status', '--porcelain')}`);
+    assert.equal(readFileSync(path.join(convPath, 'T172-work', 'a.txt'), 'utf8'), 'tracked-a\n');
+    assert.equal(readFileSync(path.join(convPath, 'T172-work', 'b.txt'), 'utf8'), 'tracked-b\n');
+
+    // Now simulate restore failure (index.lock blocks git checkout HEAD --): must stop reuse and mark conv_wt needs_manual_review!
+    rmSync(path.join(convPath, 'T172-work'), { recursive: true, force: true });
+    symlinkSync(path.join(root, 'T172-work'), path.join(convPath, 'T172-work'), 'junction');
+    writeFileSync(path.join(gitDir, 'conversation-links.exclude'), '/T172-work\n/vm\n');
+    const lockFile = path.join(gitDir, 'index.lock');
+    writeFileSync(lockFile, 'lock');
+    try {
+      await assert.rejects(
+        h.tools.codex_run.execute({ task: `再次编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller),
+        /需要人工处理|恢复被跟踪文件失败/,
+      );
+      const wtMap = JSON.parse(readFileSync(path.join(stateDir, 'session-worktrees.json'), 'utf8'));
+      const entry = Object.values(wtMap).find(e => e?.path === convPath);
+      assert.equal(entry?.status, 'needs_manual_review', `conv_wt must be flagged needs_manual_review, got: ${JSON.stringify(entry)}`);
+      assert.equal(entry?.manual_review_reason, 'junction_restore_failed');
+    } finally {
+      rmSync(lockFile, { force: true });
+    }
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }

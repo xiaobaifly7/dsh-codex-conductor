@@ -2964,7 +2964,91 @@ def git_on_tree(cwd, deadline, operation, *, raise_errors=False):
 CONFLICT_MARKER = re.compile(rb"^(?:<{7} |>{7} |={7}\r?$)", re.M)
 
 
-def commit_worktree(context, run_dir, result):
+def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None, merging=False):
+    raw_deleted = query("diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--no-renames")
+    deleted = [os.fsdecode(n).replace("\\", "/").lstrip("/") for n in raw_deleted.split(b"\0") if n]
+    if not deleted:
+        return []
+    if merging:
+        try:
+            mb = os.fsdecode(query("merge-base", "HEAD", "MERGE_HEAD")).strip()
+            if mb:
+                incoming_del = {
+                    os.fsdecode(n).replace("\\", "/").lstrip("/")
+                    for n in query("diff", "--name-only", "-z", "--diff-filter=D", "--no-renames", mb, "MERGE_HEAD").split(b"\0")
+                    if n
+                }
+                deleted = [p for p in deleted if p not in incoming_del]
+        except ValueError:
+            pass
+    if not deleted:
+        return []
+
+    args_data = {}
+    if args is None and run_dir is not None:
+        args_file = Path(run_dir) / "args.json"
+        if args_file.is_file():
+            try:
+                loaded = json.loads(args_file.read_text("utf-8"))
+                if isinstance(loaded, dict):
+                    args_data = loaded
+            except (OSError, ValueError):
+                pass
+
+    cwd = result.get("cwd") or getattr(args, "cwd", None) or args_data.get("cwd") or str(top)
+    cwd_real = os.path.realpath(local_path(str(cwd)))
+    top_real = os.path.realpath(str(top))
+    top_norm = normalized_path(top_real).rstrip(os.sep)
+
+    routing = (context or {}).get("routing") or {}
+    forbidden_roots = {top_norm}
+    for key in ("worktree_path", "worktree_lock_base", "worktree_repo"):
+        val = routing.get(key)
+        if isinstance(val, str) and val.strip():
+            forbidden_roots.add(normalized_path(os.path.realpath(local_path(val))).rstrip(os.sep))
+
+    raw_scope = (
+        result.get("scope_paths")
+        or result.get("scope")
+        or getattr(args, "scope", None)
+        or args_data.get("scope")
+        or []
+    )
+    raw_writable = (
+        getattr(args, "writable_roots", None)
+        or (result.get("task_options") or {}).get("writable_roots")
+        or args_data.get("writable_roots")
+        or []
+    )
+
+    def _is_forbidden_root(candidate):
+        for root in forbidden_roots:
+            if candidate == root or root.startswith(candidate + os.sep):
+                return True
+        return False
+
+    # 简单且严格：不做任何文本匹配；仅允许非根目录的显式 scope / writable_roots 子路径（相对路径以本单 cwd 换算）。
+    allowed_subpaths = []
+    for p in (*raw_scope, *raw_writable):
+        if not isinstance(p, str) or not p.strip():
+            continue
+        resolved = normalized_path(scope_path(cwd_real, p)).rstrip(os.sep)
+        if _is_forbidden_root(resolved):
+            continue
+        allowed_subpaths.append(resolved)
+
+    if not allowed_subpaths:
+        return deleted
+
+    unexpected = []
+    for rel in deleted:
+        del_abs = normalized_path(os.path.join(top_real, rel))
+        if not any(del_abs == r or del_abs.startswith(r + os.sep) for r in allowed_subpaths):
+            unexpected.append(rel)
+    return unexpected
+
+
+def commit_worktree(context, run_dir, result, args=None):
     """Commit a completed write job's changes in its conversation worktree so the merge back sees them (2026-11-25).
     A merge in progress (conflict resolution) is committed only once its conflicted files carry no conflict markers."""
     worktree = ((context or {}).get("routing") or {}).get("worktree_path")
@@ -2988,6 +3072,18 @@ def commit_worktree(context, run_dir, result):
         query("add", "-A")
         if not merging and not query("diff", "--cached", "--name-only", "-z"):
             return {}
+        unexpected = _unexpected_staged_deletions(query, top, context, run_dir, result, args=args, merging=merging)
+        if unexpected:
+            if not merging:
+                with suppress(ValueError):
+                    query("reset", "-q")
+            listed = ", ".join(unexpected[:20]) + (f" 等 {len(unexpected)} 个" if len(unexpected) > 20 else "")
+            return {
+                "worktree_commit_error": f"unexpected_deletions: 拒绝自动提交，暂存区包含超出范围的被跟踪文件删除，需人工复核：{listed}",
+                "unexpected_deletions": unexpected,
+                "needs_manual_review": True,
+                "manual_review_reason": "unexpected_deletions",
+            }
         try:
             named = bool(query("config", "user.email").strip())
         except ValueError:
@@ -3993,7 +4089,7 @@ def execute(args, prompt, run_dir):
                 else:
                     result.update(status="failed", error_kind="schema_invalid", error=message, retryable=False)
         if result["status"] == "completed" and writer(args.sandbox, context):
-            commit_worktree(context, run_dir, result)
+            commit_worktree(context, run_dir, result, args=args)
         return finish(result)
     finally:
         for lock in reversed(locks):
@@ -4693,6 +4789,8 @@ def review_summary(value):
                  len(context["acceptance"]) != len(report["criteria"]))
     flagged = (uncovered or status in ("failed", "cancelled", "unknown") or report_status in ("invalid", "missing") or
                counts["not_met"] or counts["blocked"] or outside or
+               bool(value.get("worktree_commit_error")) or bool(value.get("needs_manual_review")) or
+               bool(value.get("unexpected_deletions")) or
                (isinstance(report, dict) and (report.get("unresolved") or report.get("deviations") or
                 report.get("blockers"))))
     return {"execution_status": status, "report_status": report_status,
@@ -5445,7 +5543,8 @@ def list_jobs(args):
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
              **{k: j[k] for k in ("conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",
                                   "verification_version", "verification_scope", "files_changed_total",
-                                  "worktree_commit", "worktree_commit_error") if k in j},
+                                  "worktree_commit", "worktree_commit_error",
+                                  "unexpected_deletions", "needs_manual_review", "manual_review_reason") if k in j},
              **({"verification_error": j["verification_error"]} if "verification_error" in j else {})} for j in page]
     next_offset = args.offset + len(page)
     if predispatch is not None:
