@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.248` 本版包含 PR #192、PR #194、PR #195：
+- 对话派生与同项目检索（PR #192）：新增非破坏性对话派生工具 `codex_derive_session`、同项目历史对话检索工具 `codex_conversations` 及面板路由 `POST /dsh-codex-conductor/session/derive`；`codex_purpose` 新增 `parent_session_id`（首次设置时校验同项目来源会话并持久化）。
+- 残缺 per-job 槽位安全清理（PR #194）：导出 `rawFs`/`rawFsp` 与 `cleanupBrokenHardlinkSlot`，在 `reconcileJobSlots` 与 `recycleJobWorktree` 中使用 `original-fs` 安全识别并清理 `.git` 已缺失且全部残留均为原仓硬链接的残缺槽位及其单个 `.git/worktrees/<entry>` 元数据（不执行 `git worktree prune`）；删除前逐项做 TOCTOU 硬链接与路径复核，存在非硬链接残留、无法读文件 ID 或分支仍有未并回提交时保持 `retained` 并写入日志与 `merge-health.json`。
+- junction 穿透修复与删除护栏（PR #195）：新增 `pruneStaleJunctions`，在 worktree 切出、复用、合并与 `syncIgnored` 前安全拆除与当前被跟踪文件重叠的旧 junction 并恢复被跟踪文件（绝不触碰用户手动外部 junction 或 git 跟踪符号链接，恢复失败时标记 `needs_manual_review`）；在 runner 自动提交、`mergeJobToConv` 与 `mergeWorktree` 增加 `unexpected_deletions` 删除护栏（按任务 `cwd` 换算相对 `scope`，拒绝根 `scope`/无 `scope` 放行并逐提交核对 `job_id`）；强化 `keepIgnored` 折叠目录硬链接校验与 detached 核验槽位 `isIgnoredClashOnlySlot` 处理，并在 `retained_detail` 记录冲突文件列表。
+
 `0.9.247` 修复 per-job worktree 池 `.asar` `ignored_clash` 误报与 `mergeGate` 放行校验（PR #190）：Electron 运行时下 `keepIgnored` 改用 `original-fs` 做文件系统元数据与硬链接检查，避免 ASAR 补丁将 `.asar` 伪装为虚拟目录并分配自增假 inode 导致槽位误报 `ignored_clash`；若 Electron 中无法加载 `original-fs`，记录告警并 fail-closed 保留槽位而不静默回退；对真实 `ignored_clash` 维持保守保留，不覆盖也不移动仓库文件；强化 `mergeGate`（`isIgnoredClashOnlySlot`），仅在实时 git `HEAD` 为对话分支祖先、工作区干净且槽位分支 `ahead === 0` 时放行，否则按阻塞处理。
 
 `0.9.246` 重启后排队消息顺序保护（PR #187）：宿主重启后，本插件的自动续接、热重载续接与 `resume-request` 续接消息自动排在重启前用户排队消息之前（不越过已在队首的 `goal` 或其他续接消息）；重启后空闲会话若先收到 `tool-jobs` 后台任务完成通知，通知会按到达顺序移到首个重启前用户排队消息之前，并在该回合第 1 步尚未含续接消息时前置一条续接说明；重启前用户消息同时覆盖带非本插件 `via` 的手机网关/桥接消息，且本插件在任何路径都不移除、清空、前置或从 `decision.messages` 剔除用户消息，也不影响 `goal` 回合驱动；`send-request` 维持原队尾顺序不插队。补记：`0.9.246`（`e4cec70`）同时随本版首次上线了未单独部署的 `0.9.245`（PR #185，批量派单、空闲槽位提示、diff-first 核验与风险分级抽检），以及 PR #188（对话目的台账 `codex_purpose`、工作区总览接口 `GET /dsh-codex-conductor/workspace/overview` 与合并健康度持久化/自动恢复）和 PR #189（用户插话即醒：`codex_status` 等待期间收到用户消息时提前返回 `yielded_to_user` 且后台任务保持运行）。
@@ -387,6 +392,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.248` Includes PR #192, PR #194, and PR #195:
+- Session derivation and same-project lookup (PR #192): adds non-destructive `codex_derive_session`, same-project `codex_conversations` search, panel endpoint `POST /dsh-codex-conductor/session/derive`, and first-set `parent_session_id` recording in `codex_purpose`.
+- Safe cleanup for broken per-job slots (PR #194): exports `rawFs`/`rawFsp` and `cleanupBrokenHardlinkSlot` so `reconcileJobSlots` and `recycleJobWorktree` use `original-fs` to verify and clean broken slots missing `.git` whose remaining files are all repo hardlinks along with their single `.git/worktrees/<entry>` metadata (never running `git worktree prune`); performs pre-unlink TOCTOU hardlink/path re-verification and retains with log + `merge-health.json` diagnostics on non-hardlink files, stat errors, degraded `rawFs`, or unmerged branch commits.
+- Stale junction overlap fix and deletion guardrails (PR #195): adds `pruneStaleJunctions` to unlink stale junctions overlapping tracked files and restore HEAD files before checkout, reuse, merge, and `syncIgnored` (never touching manual external junctions or tracked symlinks, flagging `needs_manual_review` on restore failure); adds `unexpected_deletions` guardrails across runner auto-commit, `mergeJobToConv`, and `mergeWorktree` with `cwd`-relative scope resolution, strict root/empty scope rejection, and per-commit `job_id` verification; hardens recursive `keepIgnored` hardlink checks, detached verify-slot `isIgnoredClashOnlySlot` handling, and `retained_detail` reporting.
 
 `0.9.247` Fix per-job worktree `.asar` `ignored_clash` false positives and harden `mergeGate` (PR #190): under Electron, `keepIgnored` uses `original-fs` for metadata and hardlink checks so ASAR `node:fs` patching no longer misreports `.asar` files as virtual directories with synthetic inodes; if `original-fs` cannot load in Electron, logs a warning and fails closed to retaining the slot instead of silently falling back; real `ignored_clash` stays conservatively retained without overwriting or moving repo files; hardens `mergeGate` (`isIgnoredClashOnlySlot`) to fail closed unless live git `HEAD` is an ancestor of the conversation branch, the slot working tree is clean, and the slot branch has `ahead === 0`.
 
