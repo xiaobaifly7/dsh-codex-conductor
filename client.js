@@ -1171,6 +1171,645 @@ window.__ModuleLoader__.load({
       return () => { controller.abort(); clearTimeout(timer); };
     }
 
+    const INTENT_POLL_MS = 10000;
+    const INTENT_EXPANDED_STORAGE_KEY = 'dsh-codex-conductor:intents-expanded';
+    const INTENT_STORAGE_LIMIT = 100;
+    const INTENT_STATE_META = {
+      waiting_user:   { icon: '✋', label: '等你',   rank: 0, tone: 'warn' },
+      blocked:        { icon: '⛔', label: '受阻',   rank: 1, tone: 'error' },
+      reworking:      { icon: '🔁', label: '返工中', rank: 2, tone: 'warn' },
+      running:        { icon: '⏳', label: '执行中', rank: 3, tone: 'active' },
+      verifying:      { icon: '🔍', label: '核验中', rank: 4, tone: 'active' },
+      ready_to_merge: { icon: '🔀', label: '待合并', rank: 5, tone: 'ready' },
+      queued:         { icon: '🕒', label: '排队',   rank: 6, tone: 'muted' },
+      done:           { icon: '✅', label: '完成',   rank: 8, tone: 'done' },
+      dropped:        { icon: '🚫', label: '作废',   rank: 9, tone: 'dropped' },
+    };
+    const INTENT_STATE_FALLBACK = { icon: '•', label: '未知', rank: 7, tone: 'muted' };
+
+    const DOCK_CSS = `
+      .dcc-intents-dock {
+        box-sizing: border-box;
+        width: calc(
+          100% -
+          var(--dsh-composer-side-clearance, 0px) -
+          var(--dsh-composer-side-clearance, 0px) -
+          var(--dsh-composer-dock-inset, 0px) -
+          var(--dsh-composer-dock-inset, 0px) -
+          var(--dsh-composer-dock-inset, 0px) -
+          var(--dsh-composer-dock-inset, 0px)
+        );
+        max-width: calc(var(--dsh-composer-card-max-width, 760px) - 4 * var(--dsh-composer-dock-inset, 0px));
+        margin: 0 auto;
+        color: var(--dsw-alias-label-primary, #1f2328);
+        font: inherit;
+      }
+      .dcc-intents-card {
+        position: relative;
+        isolation: isolate;
+        box-sizing: border-box;
+        width: 100%;
+        border-radius: var(--dsw-radius-md, 10px);
+        border: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 140, 0.24));
+        background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, rgba(128, 128, 140, 0.08)));
+        backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+        box-shadow: var(--dsw-elevation-panel, 0 1px 2px rgba(0, 0, 0, 0.06));
+        overflow: hidden;
+      }
+      .dcc-tone-error   { --dcc-tone: var(--dsw-alias-state-error-primary, #dc2626); }
+      .dcc-tone-warn    { --dcc-tone: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary, #d97706)); }
+      .dcc-tone-active  { --dcc-tone: var(--dsw-alias-state-business-primary, #2563eb); }
+      .dcc-tone-ready   { --dcc-tone: var(--dsw-alias-state-success-primary, #16a34a); }
+      .dcc-tone-done    { --dcc-tone: var(--dsw-alias-state-done-primary, var(--dsw-alias-state-success-primary, #15803d)); }
+      .dcc-tone-muted   { --dcc-tone: var(--dsw-alias-label-secondary, #6b7280); }
+      .dcc-tone-dropped { --dcc-tone: var(--dsw-alias-label-tertiary, #71717a); }
+      .dcc-intents-bar {
+        box-sizing: border-box;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        height: 32px;
+        padding: 0 10px 0 12px;
+        border: 0;
+        background: transparent;
+        color: var(--dsw-alias-label-primary, inherit);
+        font: inherit;
+        font-size: 12.5px;
+        line-height: 20px;
+        text-align: left;
+        cursor: pointer;
+        white-space: nowrap;
+        overflow: hidden;
+      }
+      .dcc-intents-bar:hover {
+        background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 140, 0.08));
+      }
+      .dcc-intents-bar:focus-visible {
+        outline: 2px solid var(--dsw-alias-state-business-primary, #2563eb);
+        outline-offset: -2px;
+      }
+      .dcc-intents-prefix {
+        flex: none;
+        font-weight: 500;
+        color: var(--dsw-alias-label-primary, inherit);
+      }
+      .dcc-intents-strip {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        overflow: hidden;
+        white-space: nowrap;
+      }
+      .dcc-intent-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        min-width: 0;
+        max-width: 100%;
+        color: var(--dsw-alias-label-primary, inherit);
+      }
+      .dcc-intent-chip:not(:last-child) { flex: none; }
+      .dcc-intent-chip:last-child { flex: 0 1 auto; }
+      .dcc-intent-icon {
+        flex: none;
+        color: var(--dcc-tone);
+        font-size: 12px;
+        line-height: 1;
+      }
+      .dcc-intent-chip-tag {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .dcc-intent-chip.dcc-tone-error .dcc-intent-chip-tag,
+      .dcc-intent-chip.dcc-tone-warn .dcc-intent-chip-tag {
+        color: var(--dcc-tone);
+        font-weight: 500;
+      }
+      .dcc-intent-chip.dcc-tone-done .dcc-intent-chip-tag {
+        color: var(--dsw-alias-label-secondary, inherit);
+      }
+      .dcc-intent-chip.dcc-tone-dropped .dcc-intent-chip-tag {
+        color: var(--dsw-alias-label-tertiary, inherit);
+        text-decoration: line-through;
+      }
+      .dcc-intents-sep {
+        flex: none;
+        color: var(--dsw-alias-label-tertiary, rgba(128, 128, 140, 0.7));
+      }
+      .dcc-intents-overflow {
+        flex: none;
+        padding: 0 5px;
+        border-radius: 999px;
+        font-size: 11px;
+        line-height: 18px;
+        font-weight: 500;
+        color: var(--dsw-alias-label-secondary, inherit);
+        background: rgba(128, 128, 140, 0.14);
+      }
+      .dcc-intents-toggle {
+        flex: none;
+        margin-left: auto;
+        padding-left: 4px;
+        font-size: 11.5px;
+        color: var(--dsw-alias-label-tertiary, inherit);
+      }
+      .dcc-intents-body {
+        box-sizing: border-box;
+        max-height: 30vh;
+        overflow-y: auto;
+        border-top: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.18));
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        scrollbar-width: thin;
+        scrollbar-color: var(--dsw-alias-scrollbar-bg-l2, rgba(128, 128, 140, 0.35)) transparent;
+        --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2, rgba(128, 128, 140, 0.35));
+        --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2, rgba(128, 128, 140, 0.5));
+      }
+      .dcc-intents-body::-webkit-scrollbar { width: 6px; height: 6px; }
+      .dcc-intents-body::-webkit-scrollbar-track { background: transparent; }
+      .dcc-intents-body::-webkit-scrollbar-thumb {
+        border-radius: 999px;
+        background: var(--dsw-alias-scrollbar-bg-l2, rgba(128, 128, 140, 0.35));
+      }
+      .dcc-intents-body::-webkit-scrollbar-thumb:hover {
+        background: var(--dsw-alias-scrollbar-hover-l2, rgba(128, 128, 140, 0.5));
+      }
+      .dcc-intent-item {
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.2));
+        border-left: 3px solid var(--dcc-tone);
+        background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 140, 0.06));
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .dcc-intent-item.dcc-tone-dropped { opacity: 0.74; }
+      .dcc-intent-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-width: 0;
+      }
+      .dcc-intent-title {
+        display: flex;
+        align-items: baseline;
+        flex-wrap: wrap;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+      }
+      .dcc-intent-id {
+        flex: none;
+        font-family: ui-monospace, Menlo, Consolas, monospace;
+        font-size: 11px;
+        line-height: 16px;
+        padding: 0 5px;
+        border-radius: 4px;
+        color: var(--dsw-alias-label-secondary, inherit);
+        background: rgba(128, 128, 140, 0.14);
+      }
+      .dcc-intent-tag {
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.35;
+        color: var(--dsw-alias-label-primary, inherit);
+        overflow-wrap: anywhere;
+      }
+      .dcc-intent-item.dcc-tone-dropped .dcc-intent-tag {
+        text-decoration: line-through;
+        color: var(--dsw-alias-label-tertiary, inherit);
+      }
+      .dcc-intent-deps {
+        font-size: 11px;
+        color: var(--dsw-alias-label-tertiary, inherit);
+      }
+      .dcc-intent-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex: none;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 11.5px;
+        line-height: 18px;
+        font-weight: 500;
+        color: var(--dcc-tone);
+        background: rgba(128, 128, 140, 0.12);
+        background: color-mix(in srgb, var(--dcc-tone) 14%, transparent);
+        border: 1px solid rgba(128, 128, 140, 0.2);
+        border-color: color-mix(in srgb, var(--dcc-tone) 30%, transparent);
+      }
+      .dcc-intent-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: var(--dsw-alias-label-secondary, inherit);
+      }
+      .dcc-intent-verbatims {
+        list-style: none;
+        margin: 2px 0 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .dcc-intent-quote {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 4px 8px;
+        border-radius: 6px;
+        background: rgba(128, 128, 140, 0.08);
+        font-size: 12px;
+        line-height: 1.45;
+      }
+      .dcc-intent-quote-text {
+        flex: 1;
+        min-width: 0;
+        color: var(--dsw-alias-label-primary, inherit);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .dcc-intent-quote-time {
+        flex: none;
+        font-size: 11px;
+        color: var(--dsw-alias-label-tertiary, inherit);
+        white-space: nowrap;
+      }
+      .dcc-intent-empty-quote {
+        font-size: 11.5px;
+        color: var(--dsw-alias-label-tertiary, inherit);
+      }
+    `;
+
+    function intentStateMeta(state) {
+      return Object.hasOwn(INTENT_STATE_META, state) ? INTENT_STATE_META[state] : INTENT_STATE_FALLBACK;
+    }
+
+    function intentStateLabel(intent) {
+      const custom = typeof intent?.state_label === 'string' ? intent.state_label.trim() : '';
+      if (custom) return custom;
+      const meta = intentStateMeta(intent?.state);
+      if (meta !== INTENT_STATE_FALLBACK) return meta.label;
+      return typeof intent?.state === 'string' && intent.state.trim() ? intent.state.trim() : INTENT_STATE_FALLBACK.label;
+    }
+
+    function sortIntents(intents) {
+      if (!Array.isArray(intents)) return [];
+      return intents
+        .filter((item) => item && typeof item === 'object')
+        .map((item, idx) => ({ item, idx, rank: intentStateMeta(item.state).rank }))
+        .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+        .map((entry) => entry.item);
+    }
+
+    function charUnits(ch) {
+      const cp = ch.codePointAt(0);
+      if (cp == null) return 0;
+      if (cp >= 0x1100 && (
+        cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
+        (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe19) || (cp >= 0xfe30 && cp <= 0xfe6f) ||
+        (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) ||
+        cp >= 0x1f000
+      )) return 2;
+      return 1;
+    }
+
+    function textUnits(text) {
+      let total = 0;
+      for (const ch of String(text ?? '')) total += charUnits(ch);
+      return total;
+    }
+
+    function truncateByUnits(text, maxUnits) {
+      const str = String(text ?? '');
+      if (!(maxUnits > 0)) return '';
+      if (textUnits(str) <= maxUnits) return str;
+      const limit = Math.max(1, maxUnits - 1);
+      let out = '', used = 0;
+      for (const ch of str) {
+        const w = charUnits(ch);
+        if (used + w > limit) break;
+        out += ch;
+        used += w;
+      }
+      return out ? `${out}…` : '…';
+    }
+
+    function buildCollapsedIntents(intents, { maxUnits = 56, maxTagUnits = 20 } = {}) {
+      const ordered = sortIntents(intents);
+      if (!ordered.length) return { total: 0, prefix: '', visible: [], overflowCount: 0, text: '' };
+      const total = ordered.length;
+      const prefix = `目的(${total})：`;
+      const itemsBudget = Math.max(12, maxUnits - textUnits(prefix));
+      const tagCap = total === 1 ? Math.max(maxTagUnits, itemsBudget - 3) : maxTagUnits;
+      const prepared = ordered.map((intent) => {
+        const meta = intentStateMeta(intent.state);
+        const rawTag = String(intent.tag || intent.id || '').trim() || '未命名';
+        const displayTag = truncateByUnits(rawTag, tagCap);
+        return {
+          intent,
+          id: intent.id || rawTag,
+          icon: meta.icon,
+          tone: meta.tone,
+          label: intentStateLabel(intent),
+          displayTag,
+          units: 3 + textUnits(displayTag),
+        };
+      });
+      const allUnits = prepared.reduce((sum, item, idx) => sum + item.units + (idx > 0 ? 3 : 0), 0);
+      let visible;
+      if (allUnits <= itemsBudget) {
+        visible = prepared;
+      } else {
+        visible = [];
+        const firstReserve = total > 1 ? textUnits(`+${total - 1}`) + 3 : 0;
+        const firstTagBudget = Math.max(4, Math.min(tagCap, itemsBudget - firstReserve - 3));
+        const firstRaw = String(prepared[0].intent.tag || prepared[0].intent.id || '').trim() || '未命名';
+        const firstTag = truncateByUnits(firstRaw, firstTagBudget);
+        const firstItem = { ...prepared[0], displayTag: firstTag, units: 3 + textUnits(firstTag) };
+        visible.push(firstItem);
+        let used = firstItem.units;
+        for (let i = 1; i < prepared.length; i++) {
+          const remainingAfter = total - (i + 1);
+          const overflowReserve = remainingAfter > 0 ? textUnits(`+${remainingAfter}`) + 3 : 0;
+          const needed = 3 + prepared[i].units;
+          if (used + needed + overflowReserve <= itemsBudget) {
+            visible.push(prepared[i]);
+            used += needed;
+          } else {
+            break;
+          }
+        }
+      }
+      const overflowCount = total - visible.length;
+      const itemsText = visible.map((item) => `${item.icon} ${item.displayTag}`).join(' · ');
+      const text = `${prefix}${itemsText}${overflowCount > 0 ? ` +${overflowCount}` : ''}`;
+      return { total, prefix, visible, overflowCount, text };
+    }
+
+    function formatJobCounts(counts) {
+      if (!counts || typeof counts !== 'object') return '';
+      const defs = [
+        ['running', '执行中'],
+        ['verifying', '核验中'],
+        ['needs_changes', '待修改'],
+        ['done', '已完成'],
+      ];
+      const parts = [];
+      for (const [key, label] of defs) {
+        const n = Number(counts[key]);
+        if (Number.isFinite(n) && n > 0) parts.push(`${label} ${n}`);
+      }
+      return parts.length ? parts.join(' · ') : '暂无任务';
+    }
+
+    function formatIntentTime(value) {
+      if (typeof value !== 'string' || !value.trim()) return '';
+      const d = new Date(value);
+      if (Number.isNaN(d.getTime())) return value.trim();
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function defaultIntentStorage() {
+      try {
+        if (typeof localStorage !== 'undefined' && localStorage) return localStorage;
+      } catch (_) { /* ignore */ }
+      try {
+        if (typeof window !== 'undefined' && window?.localStorage) return window.localStorage;
+      } catch (_) { /* ignore */ }
+      return null;
+    }
+
+    function readIntentExpanded(sessionId, storage = defaultIntentStorage()) {
+      if (!sessionId || !storage) return false;
+      try {
+        const raw = storage.getItem(INTENT_EXPANDED_STORAGE_KEY);
+        if (!raw) return false;
+        const map = JSON.parse(raw);
+        return !!(map && typeof map === 'object' && !Array.isArray(map) && map[sessionId] === true);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function writeIntentExpanded(sessionId, expanded, storage = defaultIntentStorage()) {
+      if (!sessionId || !storage) return false;
+      try {
+        let map = {};
+        try {
+          const raw = storage.getItem(INTENT_EXPANDED_STORAGE_KEY);
+          const parsed = raw ? JSON.parse(raw) : null;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
+        } catch (_) { map = {}; }
+        delete map[sessionId];
+        if (expanded) map[sessionId] = true;
+        const keys = Object.keys(map);
+        while (keys.length > INTENT_STORAGE_LIMIT) delete map[keys.shift()];
+        storage.setItem(INTENT_EXPANDED_STORAGE_KEY, JSON.stringify(map));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function normalizeIntentsPayload(payload, expectedSessionId) {
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.error) return [];
+      if (expectedSessionId && payload.session_id && String(payload.session_id) !== String(expectedSessionId)) return [];
+      if (!Array.isArray(payload.intents)) return [];
+      return payload.intents.filter((item) => item && typeof item === 'object');
+    }
+
+    function IntentsList({ intents }) {
+      const ordered = sortIntents(intents);
+      return h('div', { className: 'dcc-intents-body', role: 'region', 'aria-label': '本对话目的详情' },
+        ...ordered.map((intent, idx) => {
+          const meta = intentStateMeta(intent.state);
+          const label = intentStateLabel(intent);
+          const jobsText = formatJobCounts(intent.job_counts);
+          const deps = Array.isArray(intent.depends_on) ? intent.depends_on.filter((d) => typeof d === 'string' && d.trim()) : [];
+          const verbatims = Array.isArray(intent.verbatim) ? intent.verbatim.filter((v) => v && typeof v === 'object') : [];
+          return h('article', { key: intent.id || `intent-${idx}`, className: `dcc-intent-item dcc-tone-${meta.tone}` },
+            h('div', { className: 'dcc-intent-head' },
+              h('div', { className: 'dcc-intent-title' },
+                intent.id ? h('span', { className: 'dcc-intent-id' }, intent.id) : null,
+                h('span', { className: 'dcc-intent-tag' }, String(intent.tag || intent.id || '未命名')),
+                deps.length ? h('span', { className: 'dcc-intent-deps' }, `依赖 ${deps.join('、')}`) : null),
+              h('span', { className: `dcc-intent-badge dcc-tone-${meta.tone}` },
+                h('span', { 'aria-hidden': 'true' }, meta.icon),
+                h('span', null, label))),
+            jobsText ? h('div', { className: 'dcc-intent-meta' }, `任务：${jobsText}`) : null,
+            verbatims.length
+              ? h('ul', { className: 'dcc-intent-verbatims', 'aria-label': '用户原话' },
+                ...verbatims.map((v, vi) => {
+                  const timeText = formatIntentTime(v.at);
+                  const stamp = [typeof v.u === 'string' && v.u.trim() ? v.u.trim() : '', timeText].filter(Boolean).join(' · ');
+                  return h('li', { key: `${v.u || vi}-${v.at || vi}`, className: 'dcc-intent-quote' },
+                    h('span', { className: 'dcc-intent-quote-text' }, String(v.quote ?? '')),
+                    stamp ? h('time', { className: 'dcc-intent-quote-time', dateTime: typeof v.at === 'string' ? v.at : undefined, title: typeof v.at === 'string' ? v.at : undefined }, stamp) : null);
+                }))
+              : h('div', { className: 'dcc-intent-empty-quote' }, '（无原话记录）'));
+        }));
+    }
+
+    function IntentsDock(props) {
+      const sessionId = typeof props?.sessionId === 'string' ? props.sessionId
+        : (typeof props?.session?.id === 'string' ? props.session.id : '');
+      const storage = props?.storage;
+      const [data, setData] = useState({ sessionId: '', intents: [] });
+      const [expandedState, setExpandedState] = useState({ sessionId: '', value: false });
+      const [measuredUnits, setMeasuredUnits] = useState(56);
+      const barRef = useRef(null);
+
+      useEffect(() => {
+        setExpandedState({ sessionId, value: readIntentExpanded(sessionId, storage) });
+      }, [sessionId, storage]);
+
+      useEffect(() => {
+        if (!sessionId) {
+          setData({ sessionId: '', intents: [] });
+          return undefined;
+        }
+        const controller = new AbortController();
+        let timer;
+        const clearPending = () => {
+          if (timer !== undefined) clearTimeout(timer);
+          timer = undefined;
+        };
+        const schedule = () => {
+          clearPending();
+          if (!controller.signal.aborted) timer = setTimeout(read, INTENT_POLL_MS);
+        };
+        async function read() {
+          clearPending();
+          if (controller.signal.aborted) return;
+          if (globalThis.document?.hidden) {
+            schedule();
+            return;
+          }
+          try {
+            const response = await fetch(`${PREFIX}/session/intents?session_id=${encodeURIComponent(sessionId)}`, {
+              credentials: 'same-origin',
+              signal: controller.signal,
+            });
+            if (controller.signal.aborted) return;
+            if (!response || !response.ok) {
+              setData({ sessionId, intents: [] });
+            } else {
+              let value = null;
+              try { value = await response.json(); } catch (_) { value = null; }
+              if (!controller.signal.aborted) {
+                setData({ sessionId, intents: normalizeIntentsPayload(value, sessionId) });
+              }
+            }
+          } catch (_) {
+            if (!controller.signal.aborted) setData({ sessionId, intents: [] });
+          }
+          schedule();
+        }
+        const doc = globalThis.document;
+        const onVisibilityChange = () => {
+          if (controller.signal.aborted || doc?.hidden) return;
+          clearPending();
+          read();
+        };
+        if (doc && typeof doc.addEventListener === 'function') {
+          try { doc.addEventListener('visibilitychange', onVisibilityChange); } catch (_) { /* ignore */ }
+        }
+        read();
+        return () => {
+          controller.abort();
+          clearPending();
+          if (doc && typeof doc.removeEventListener === 'function') {
+            try { doc.removeEventListener('visibilitychange', onVisibilityChange); } catch (_) { /* ignore */ }
+          }
+        };
+      }, [sessionId]);
+
+      const activeIntents = sessionId && data.sessionId === sessionId ? data.intents : [];
+      const expanded = sessionId && expandedState.sessionId === sessionId
+        ? expandedState.value : readIntentExpanded(sessionId, storage);
+
+      useEffect(() => {
+        if (!activeIntents.length || expanded) return undefined;
+        const el = barRef.current;
+        if (!el) return undefined;
+        const measure = () => {
+          const width = el.clientWidth;
+          if (typeof width === 'number' && width > 0) {
+            const next = Math.max(18, Math.floor((width - 110) / 6.5));
+            setMeasuredUnits((old) => (old === next ? old : next));
+          }
+        };
+        measure();
+        if (typeof ResizeObserver !== 'function') return undefined;
+        try {
+          const observer = new ResizeObserver(measure);
+          observer.observe(el);
+          return () => observer.disconnect();
+        } catch (_) {
+          return undefined;
+        }
+      }, [activeIntents.length > 0, expanded]);
+
+      if (!sessionId || !activeIntents.length) return null;
+
+      const summary = buildCollapsedIntents(activeIntents, {
+        maxUnits: typeof props?.maxUnits === 'number' ? props.maxUnits : measuredUnits,
+      });
+
+      function toggleExpanded() {
+        const next = !expanded;
+        setExpandedState({ sessionId, value: next });
+        writeIntentExpanded(sessionId, next, storage);
+      }
+
+      const chips = [];
+      summary.visible.forEach((item, idx) => {
+        if (idx > 0) chips.push(h('span', { key: `sep-${idx}`, className: 'dcc-intents-sep', 'aria-hidden': 'true' }, '·'));
+        chips.push(h('span', {
+          key: item.id || `chip-${idx}`,
+          className: `dcc-intent-chip dcc-tone-${item.tone}`,
+          title: `${item.id} ${item.intent.tag || ''}（${item.label}）`,
+        },
+          h('span', { className: 'dcc-intent-icon', 'aria-hidden': 'true' }, item.icon),
+          h('span', { className: 'dcc-intent-chip-tag' }, item.displayTag)));
+      });
+
+      return h('div', { className: 'dcc-intents-dock', 'data-dcc-intents-dock': sessionId },
+        h('style', null, DOCK_CSS),
+        h('div', { className: 'dcc-intents-card' },
+          h('button', {
+            ref: barRef,
+            type: 'button',
+            className: 'dcc-intents-bar',
+            'aria-expanded': expanded ? 'true' : 'false',
+            'aria-label': `${summary.text}，${expanded ? '点击收起' : '点击展开'}`,
+            onClick: toggleExpanded,
+          },
+            h('span', { className: 'dcc-intents-prefix' }, summary.prefix),
+            h('span', { className: 'dcc-intents-strip' }, ...chips),
+            summary.overflowCount > 0 ? h('span', { className: 'dcc-intents-overflow' }, `+${summary.overflowCount}`) : null,
+            h('span', { className: 'dcc-intents-toggle', 'aria-hidden': 'true' }, expanded ? '收起 ▴' : '▾')),
+          expanded ? h(IntentsList, { intents: activeIntents }) : null));
+    }
+
     function apply(ctx) {
       ctx.inject(['slots'], (ctx) => {
         const slots = ctx.get('slots');
@@ -1182,9 +1821,27 @@ window.__ModuleLoader__.load({
           return () => { stop(); unregister(); };
         });
       });
+      ctx.inject(['slots'], (ctx) => {
+        const slots = ctx.get('slots');
+        try {
+          return slots.inject('conversation.input.dock', () => slots.register({
+            name: 'conversation.input.dock',
+            id: 'dsh-codex-conductor-intents',
+            order: 15,
+            inject: (sessionId) => ({ sessionId }),
+          }, IntentsDock));
+        } catch (_) {
+          /* Do not prevent settings panel registration if host lacks conversation.input.dock. */
+          return undefined;
+        }
+      });
     }
 
     return { apply, Panel, Status, ReadableReport, Report, parseReport, loadReport, settingsPatch, pendingPatch, REPORT_LIMIT,
-      collectSelftest, runSelftest, startSelftests };
+      collectSelftest, runSelftest, startSelftests,
+      INTENT_POLL_MS, INTENT_EXPANDED_STORAGE_KEY, INTENT_STATE_META, DOCK_CSS,
+      intentStateMeta, intentStateLabel, sortIntents, textUnits, truncateByUnits, buildCollapsedIntents,
+      formatJobCounts, formatIntentTime, readIntentExpanded, writeIntentExpanded, normalizeIntentsPayload,
+      IntentsList, IntentsDock };
   },
 });
