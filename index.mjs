@@ -41,13 +41,19 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const {
   repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
-  acquireJobWorktree, auditIntentCommits, checkSharedIgnoredScope, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, ensureIntentBranch,
-  findJunctionEscapes, gitRun, intentBranchName, isDotGitConfirmedMissing, jobWorktreeStatus,
+  acquireJobWorktree, auditIntentCommits, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, BROKEN_SLOT_VERIFY_CACHE_TTL_MS,
+  checkSharedIgnoredScope, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, countSlotFilesUpTo, ensureIntentBranch,
+  findJunctionEscapes, getRawFs, gitRun, intentBranchName, isDotGitConfirmedMissing, jobWorktreeStatus,
   listIntentBranches, listRegisteredJobWorktrees, mergeIntentToMain, mergeJobToConv, mergeJobToIntent,
   pruneStaleJunctions, rawFs, rawFsp, rawFsStatus, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath,
-  slotState, syncIgnored, withinReal,
+  slotState, syncIgnored, verifyBrokenSlotContent, withinReal,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
-const rawExistsSync = (p) => (rawFs?.existsSync ?? existsSync)(p);
+const currentRawFs = () => getRawFs?.().fs ?? rawFs;
+const currentRawFsp = () => getRawFs?.().fsp ?? rawFsp;
+const rawExistsSync = (p) => (currentRawFs()?.existsSync ?? existsSync)(p);
+const rawLstatSync = (...args) => (currentRawFs()?.lstatSync ?? lstatSync)(...args);
+const rawRealpathSync = (...args) => (currentRawFs()?.realpathSync ?? realpathSync)(...args);
+const rawReadFileSync = (...args) => (currentRawFs()?.readFileSync ?? readFileSync)(...args);
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
@@ -1450,7 +1456,7 @@ function productsUntouchedSince(chain) {
   // 只取写过文件的单的结束时间：0 文件续接的核验是沿用来的，不能为它结束前的改动作保。
   const since = Math.max(...chain.filter(job => job.files_changed.length).map(job => job.finished_at));
   return products.size > 0 && [...products].every(([file, change]) => {
-    const info = lstatSync(file, { throwIfNoEntry: false });
+    const info = rawLstatSync(file, { throwIfNoEntry: false });
     return change === 'deleted' ? !info : info?.isFile() && Math.max(info.mtimeMs, info.ctimeMs) / 1000 <= since;
   });
 }
@@ -6852,16 +6858,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       : (typeof slot.conv_branch === 'string' ? slot.conv_branch.trim() : '');
     if (!slot.repo || !slot.path || !baselineBranch) return false;
     if (slot.owner && activeDispatchSlots.get(canonicalSlotKey(slot.repo, slot.slot_id)) === slot.owner) return false;
-    // 若目的分支已完全并入主线并被删除，尝试以对应对话的 base_branch 作为基线核验。
+    // 若目的分支已完全并入主线并被删除，尝试以对应对话的 base_branch 作为基线核验；git 启动失败/超时（code === -1 / spawnError）一律 fail-closed。
     let effectiveBaseline = baselineBranch;
     if (slot.intent_branch) {
-      const brCheck = await gitRun(slot.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${baselineBranch}`]).catch(() => ({ code: 1 }));
-      if (brCheck.code !== 0) {
+      const brCheck = await gitRun(slot.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${baselineBranch}`]).catch(() => ({ code: -1, spawnError: true, stdout: '', stderr: '' }));
+      if (brCheck.spawnError || (brCheck.code !== 0 && brCheck.code !== 1)) return false;
+      if (brCheck.code === 1) {
+        if (brCheck.stdout || brCheck.stderr) return false;
         const matchedEntry = Object.values(readWorktrees()).find(e => e?.branch === slot.conv_branch && sameRealPath(e.repo, slot.repo));
-        if (matchedEntry?.base_branch) effectiveBaseline = matchedEntry.base_branch;
+        if (!matchedEntry?.base_branch) return false;
+        effectiveBaseline = matchedEntry.base_branch;
       }
     }
-    const st = await slotState(slot.repo, slot.path, { convBranch: slot.conv_branch, targetBranch: effectiveBaseline, jobBranch: slot.branch }).catch(() => null);
+    const st = await slotState(slot.repo, slot.path, { convBranch: slot.conv_branch, targetBranch: effectiveBaseline, baseBranch: baseBranchForSlot(slot), jobBranch: slot.branch }).catch(() => null);
     if (!st || !st.exists || !st.ok || st.unknown) return false;
     if (st.in_progress || st.dirty !== 0) return false;
     if (!st.head) return false;
@@ -6888,6 +6897,79 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (checkedOutAhead.code !== 0 || (Number(checkedOutAhead.stdout.trim()) || 0) !== 0) return false;
     }
     return true;
+  }
+
+  const baseBranchForSlot = (slot) => {
+    if (!slot?.repo || !slot?.conv_branch) return null;
+    const all = readWorktrees();
+    const exact = Object.values(all).find(e => e?.repo && e.branch === slot.conv_branch && sameRealPath(e.repo, slot.repo) && e.base_branch);
+    return exact?.base_branch || null;
+  };
+
+  // 仅用于“保留槽位免重扫”缓存（只多挡、不放行）。
+  const isBrokenSlotCacheFresh = (slot, { fsOps = currentRawFs(), nowMs = Date.now(), ttlMs = BROKEN_SLOT_VERIFY_CACHE_TTL_MS } = {}) => {
+    const verifiedAtMs = Date.parse(slot?.content_verified_at || '');
+    if (!Number.isFinite(verifiedAtMs) || nowMs - verifiedAtMs < 0 || nowMs - verifiedAtMs >= ttlMs) return false;
+    if (typeof slot?.broken_slot_mtime_ms !== 'number' || !Number.isFinite(slot.broken_slot_mtime_ms)) return false;
+    let dirStat;
+    try {
+      dirStat = fsOps.lstatSync(slot.path);
+    } catch {
+      return false;
+    }
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return false;
+    return Number.isFinite(dirStat.mtimeMs) && dirStat.mtimeMs === slot.broken_slot_mtime_ms;
+  };
+
+  const canSkipRetainedUniqueBrokenSlotRescan = (slot, fsOps = currentRawFs()) => {
+    if (!slot || slot.status !== 'retained' || slot.retained_reason !== 'broken_slot_non_hardlink') return false;
+    if (typeof slot.first_unique_file !== 'string' || !slot.first_unique_file.trim()) return false;
+    if (!isBrokenSlotCacheFresh(slot, { fsOps })) return false;
+    const uniqueAbs = path.join(slot.path, ...slot.first_unique_file.split('/').filter(Boolean));
+    try {
+      fsOps.lstatSync(uniqueAbs);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // 残缺槽位已通过内容核验（每个文件为硬链接 / 主仓同字节 / 主仓稳定可达提交 blob，且分支与元数据 HEAD 无未并回提交），
+  // 仅因 EBUSY/EPERM/EACCES 等删除失败暂时删不掉时，不阻塞所属对话分支或目的分支并回 main；
+  // 绝不使用缓存放行：每次先做有界异步条目计数（文件和目录都计入），超过 64 一律 fail-closed 阻塞；
+  // 不超过 64 时实时严格核验分支、worktree 元数据 HEAD 及全部残留文件内容，全部通过才放行。
+  async function isVerifiedBrokenRemoveFailedSlot(slot, baseBranch = null) {
+    if (!slot || slot.status !== 'retained') return false;
+    if (slot.retained_reason !== 'broken_slot_remove_failed' && slot.retained_reason !== 'orphan:broken_slot_remove_failed') return false;
+    if (Array.isArray(slot.verify_job_ids) && slot.verify_job_ids.length > 0) return false;
+    const baselineBranch = (typeof slot.intent_branch === 'string' && slot.intent_branch.trim())
+      ? slot.intent_branch.trim()
+      : (typeof slot.conv_branch === 'string' ? slot.conv_branch.trim() : '');
+    if (!slot.repo || !slot.path || !baselineBranch) return false;
+    if (slot.owner && activeDispatchSlots.get(canonicalSlotKey(slot.repo, slot.slot_id)) === slot.owner) return false;
+    if (rawFsStatus().degraded) return false;
+    const fsOps = currentRawFs();
+    const fspOps = currentRawFsp();
+    const counted = await countSlotFilesUpTo(slot.path, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, { fsOps, fspOps });
+    if (!counted.ok || counted.exceeded) return false;
+    const verified = await verifyBrokenSlotContent({
+      repo: slot.repo,
+      slotPath: slot.path,
+      convBranch: slot.conv_branch,
+      targetBranch: slot.intent_branch || slot.conv_branch,
+      jobBranch: slot.branch,
+      baseBranch: baseBranch || baseBranchForSlot(slot),
+      _rawFs: fsOps,
+      _rawFsp: fspOps,
+    }).catch(() => null);
+    return Boolean(verified?.ok);
+  }
+
+  // 合并闸门（mergeGate 与 mergeIntentGate）共用的阻塞槽位豁免判断：
+  // 纯 ignored_clash 保留槽位，或已实时内容核验通过但因文件句柄锁定暂时删不掉的 broken_slot_remove_failed 槽位。
+  async function isExemptBlockingSlot(slot, baseBranch = null) {
+    if (await isIgnoredClashOnlySlot(slot)) return true;
+    return isVerifiedBrokenRemoveFailedSlot(slot, baseBranch);
   }
 
   function toLogicalPath(p, routingOrSource = null) {
@@ -7140,11 +7222,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
     if (!explicitReuseTarget && parentIsPerJob && parent && !maybeParentRetained) {
       const pBranch = parentRouting.worktree_branch;
-      const branchExists = pBranch
-        ? (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${pBranch}`])).code === 0 : false;
+      let branchExists = false;
+      if (pBranch) {
+        const pBranchRes = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${pBranch}`]);
+        if (pBranchRes.spawnError || (pBranchRes.code !== 0 && pBranchRes.code !== 1)) {
+          throw new Error(`codex_continue: 无法核验父单分支 ${pBranch}（${pBranchRes.stderr || `退出码 ${pBranchRes.code}`}），拒绝静默重跑。`);
+        }
+        branchExists = pBranchRes.code === 0;
+      }
       const checkBaseline = parentIntentBranch || desiredIntentBranch || convEntry.branch;
-      const baselineExists = checkBaseline
-        ? (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${checkBaseline}`])).code === 0 : false;
+      let baselineExists = false;
+      if (checkBaseline) {
+        const baseRes = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${checkBaseline}`]);
+        if (baseRes.spawnError || (baseRes.code !== 0 && baseRes.code !== 1)) {
+          throw new Error(`codex_continue: 无法核验基线分支 ${checkBaseline}（${baseRes.stderr || `退出码 ${baseRes.code}`}），拒绝静默重跑。`);
+        }
+        baselineExists = baseRes.code === 0;
+      }
       const compareRef = baselineExists
         ? checkBaseline
         : (parentIntentBranch ? convEntry.base_branch : convEntry.branch);
@@ -7462,6 +7556,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       convBranch: slot.conv_branch,
       targetBranch: slot.intent_branch || slot.conv_branch,
       jobBranch: slot.branch,
+      baseBranch: baseBranchForSlot(slot),
       links: slot.links ?? [],
       isRunning: false,
       ...extra,
@@ -7519,7 +7614,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (removed.status === 'removed') {
         deleteJobSlotRecord(cur.repo, cur.slot_id);
         excess--;
-      } else if (isDotGitConfirmedMissing(cur.path, rawFs)) {
+      } else if (isDotGitConfirmedMissing(cur.path, currentRawFs())) {
         ctx.logger?.warn?.(`[codex-conductor] shrinkIdlePool 移除槽位 ${cur.slot_id}（${cur.path}）中途失败且 .git 已缺失（${removed.reason || 'remove_failed'}）：${removed.message || '未知错误'}`);
         saveJobSlot({
           ...cur,
@@ -7527,6 +7622,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           retained_reason: removed.reason || 'remove_failed',
           retained_detail: removed.message || '',
           conflict_files: Array.isArray(removed.files) ? removed.files : (cur.conflict_files ?? []),
+          first_unique_file: removed.first_unique_file ?? null,
+          content_verified: removed.content_verified === true,
+          content_verified_at: removed.content_verified_at ?? null,
+          broken_slot_mtime_ms: Number.isFinite(removed.broken_slot_mtime_ms) ? removed.broken_slot_mtime_ms : null,
+          verified_file_count: Number.isFinite(removed.verified_file_count) ? removed.verified_file_count : null,
         });
       }
     }
@@ -7946,7 +8046,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const isBrokenIdleSlot = (s) => Boolean(
       s && s.status === 'idle' && !s.owner &&
       !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) &&
-      isDotGitConfirmedMissing(s.path, rawFs),
+      isDotGitConfirmedMissing(s.path, currentRawFs()),
     );
     if (!includeOrphans) {
       const hasNonIdle = targetRepos.some(r => repoJobSlots(r).some(s => s.status !== 'idle' || isBrokenIdleSlot(s)));
@@ -7998,7 +8098,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (s.status === 'verifying' && (!Array.isArray(s.verify_job_ids) || !s.verify_job_ids.length)) {
           needRunningList = true;
         }
-        if (s.status === 'retained' || isBrokenIdleSlot(s)) {
+        if (s.status === 'retained' || isBrokenIdleSlot(s) ||
+            (['merge_blocked', 'merge_error'].includes(s.status) && isDotGitConfirmedMissing(s.path, currentRawFs()))) {
           needRunningList = true;
         }
       }
@@ -8131,6 +8232,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           }
 
           const reconcileBrokenSlot = async (slot) => {
+            const fsOps = currentRawFs();
+            if (canSkipRetainedUniqueBrokenSlotRescan(slot, fsOps)) {
+              return true;
+            }
             const cleaned = await cleanupBrokenHardlinkSlot({
               repo: slot.repo,
               slotId: slot.slot_id,
@@ -8139,6 +8244,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               convBranch: slot.conv_branch,
               targetBranch: slot.intent_branch || slot.conv_branch,
               jobBranch: slot.branch,
+              baseBranch: baseBranchForSlot(slot),
               _logger: ctx.logger,
             }).catch((error) => {
               const msg = `清理残缺槽位异常：${error?.message || String(error)}`;
@@ -8155,8 +8261,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             const nextReason = cleaned.reason || 'broken_slot_non_hardlink';
             const nextDetail = cleaned.message || '';
             const nextFiles = Array.isArray(cleaned.files) ? cleaned.files : [];
+            const nextFirstUnique = cleaned.first_unique_file ?? null;
+            const nextContentVerified = cleaned.content_verified === true;
+            const nextVerifiedAt = cleaned.content_verified_at ?? null;
+            const nextMtimeMs = Number.isFinite(cleaned.broken_slot_mtime_ms) ? cleaned.broken_slot_mtime_ms : null;
+            const nextFileCount = Number.isFinite(cleaned.verified_file_count) ? cleaned.verified_file_count : null;
             if (slot.status !== 'retained' || slot.retained_reason !== nextReason ||
                 (slot.retained_detail || '') !== nextDetail ||
+                (slot.first_unique_file ?? null) !== nextFirstUnique ||
+                Boolean(slot.content_verified) !== nextContentVerified ||
+                (slot.content_verified_at ?? null) !== nextVerifiedAt ||
+                (slot.broken_slot_mtime_ms ?? null) !== nextMtimeMs ||
+                (slot.verified_file_count ?? null) !== nextFileCount ||
                 JSON.stringify(slot.conflict_files ?? []) !== JSON.stringify(nextFiles)) {
               saveJobSlot({
                 ...slot,
@@ -8164,6 +8280,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 retained_reason: nextReason,
                 retained_detail: nextDetail,
                 conflict_files: nextFiles,
+                first_unique_file: nextFirstUnique,
+                content_verified: nextContentVerified,
+                content_verified_at: nextVerifiedAt,
+                broken_slot_mtime_ms: nextMtimeMs,
+                verified_file_count: nextFileCount,
               });
             }
             return true;
@@ -8327,10 +8448,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               continue;
             }
 
-            // (C) merge_blocked：确认无运行任务后重试并回。
+            // (C) merge_blocked：确认无运行任务后重试并回；若 .git 已缺失则走残缺槽位内容核验回收。
             if (slot.status === 'merge_blocked') {
               const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
               if (st && (st.execution_status ?? st.status) === 'running') continue;
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
+                const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
+                if (activeVerifications.length) continue;
+                if (slot.job_id) {
+                  if (!st) continue;
+                  if (st.error_kind !== 'unknown_job') {
+                    if (!['completed', 'failed', 'cancelled'].includes(st.status) || isStartOutcomeUnknown(st)) continue;
+                  }
+                }
+                if (!runnerRunningComplete || findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
+                const handled = await reconcileBrokenSlot(slot);
+                if (handled) continue;
+              }
               const merged = await mergeSlotToTarget(slot, st, signal).catch(() => null);
               if (!merged) continue;
               if (merged.status === 'conflict') {
@@ -8371,11 +8505,24 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               continue;
             }
 
-            // (D) merge_error：若磁盘干净且已无未并回提交则回收（不含 history_rewritten / commit_mismatch / intent_branch_conflict 等显式安全拒绝）；若仍有未并回提交则尝试重新并回。
+            // (D) merge_error：若 .git 已缺失则走残缺槽位内容核验回收；若磁盘干净且已无未并回提交则回收（不含 history_rewritten / commit_mismatch / intent_branch_conflict 等显式安全拒绝）；若仍有未并回提交则尝试重新并回。
             if (slot.status === 'merge_error') {
               const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
               if (st && (st.execution_status ?? st.status) === 'running') continue;
-              const disk = await jobWorktreeStatus(slot).catch(() => null);
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
+                const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
+                if (activeVerifications.length) continue;
+                if (slot.job_id) {
+                  if (!st) continue;
+                  if (st.error_kind !== 'unknown_job') {
+                    if (!['completed', 'failed', 'cancelled'].includes(st.status) || isStartOutcomeUnknown(st)) continue;
+                  }
+                }
+                if (!runnerRunningComplete || findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
+                const handled = await reconcileBrokenSlot(slot);
+                if (handled) continue;
+              }
+              const disk = await jobWorktreeStatus(slot, { baseBranch: baseBranchForSlot(slot) }).catch(() => null);
               if (!disk || disk.unknown || disk.in_progress || disk.dirty !== 0) continue;
               const protectedMergeError = ['history_rewritten', 'commit_mismatch', 'intent_branch_conflict'].includes(slot.retained_reason);
               const fallbackIntentBranch = st?.context?.routing?.worktree_intent_branch || st?.context?.worktree_intent_branch || null;
@@ -8479,7 +8626,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 }
               }
               if (!runnerRunningComplete || findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
-              if (isDotGitConfirmedMissing(slot.path, rawFs)) {
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
                 const handled = await reconcileBrokenSlot(slot);
                 if (handled) continue;
               }
@@ -8559,7 +8706,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   async function refreshConversationWorktreeLinks(found, owner) {
     const entry = found?.entry;
     if (!entry || entry.status !== 'open' || !entry.repo || !entry.path) return entry;
-    if (!existsSync(entry.path) || !existsSync(path.join(entry.repo, '.git'))) return entry;
+    if (!rawExistsSync(entry.path) || !rawExistsSync(path.join(entry.repo, '.git'))) return entry;
     const pruned = await withRepoLock(entry.repo, () =>
       pruneStaleJunctions(entry.repo, entry.path, entry.links ?? [], {
         targetRefs: [entry.branch, 'HEAD', 'WORKTREE_HEAD'].filter(Boolean),
@@ -8714,7 +8861,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         s.conv_branch === entry.branch && !s.intent_branch && BLOCKING_SLOT_STATUSES.has(s.status));
       const blockingSlots = [];
       for (const s of candidateSlots) {
-        if (await isIgnoredClashOnlySlot(s)) continue;
+        if (await isExemptBlockingSlot(s, entry.base_branch)) continue;
         blockingSlots.push(s);
       }
       if (blockingSlots.length) {
@@ -8855,12 +9002,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const depIntent = intentById.get(depId);
       if (depIntent?.lifecycle === 'dropped') continue;
       const depBranch = intentBranchName(entry.branch, depId);
-      const depBranchExists = depBranch
-        ? (await gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${depBranch}`])).code === 0
-        : false;
+      let depBranchExists = false;
+      if (depBranch) {
+        const depBranchRes = await gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${depBranch}`]);
+        if (depBranchRes.spawnError || (depBranchRes.code !== 0 && depBranchRes.code !== 1)) {
+          unmergedDeps.push(depId);
+          continue;
+        }
+        depBranchExists = depBranchRes.code === 0;
+      }
       if (depBranchExists) {
         const aheadRes = await gitRun(entry.repo, ['rev-list', '--count', `${entry.base_branch}..refs/heads/${depBranch}`]);
-        if (aheadRes.code !== 0 || (Number(aheadRes.stdout.trim()) || 0) > 0) {
+        if (aheadRes.spawnError || aheadRes.code !== 0 || (Number(aheadRes.stdout.trim()) || 0) > 0) {
           unmergedDeps.push(depId);
           continue;
         }
@@ -8877,7 +9030,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
       const depBlockingSlots = [];
       for (const s of slotsForIntent(depId)) {
-        if (await isIgnoredClashOnlySlot(s)) continue;
+        if (await isExemptBlockingSlot(s, entry.base_branch)) continue;
         depBlockingSlots.push(s);
       }
       if (depBlockingSlots.length) {
@@ -8912,10 +9065,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       return `目的 ${cid} 依赖的前置目的（${unmergedDeps.join('、')}）尚未并入主线 ${entry.base_branch}，待其并入后自动跟进。`;
     }
 
-    // 2. 本目的槽位不能有阻塞状态（纯 ignored_clash 豁免）
+    // 2. 本目的槽位不能有阻塞状态（与 mergeGate 共用同一豁免判断：纯 ignored_clash 或实时核验通过的 broken_slot_remove_failed）
     const blockingSlots = [];
     for (const s of slotsForIntent(cid)) {
-      if (await isIgnoredClashOnlySlot(s)) continue;
+      if (await isExemptBlockingSlot(s, entry.base_branch)) continue;
       blockingSlots.push(s);
     }
     if (blockingSlots.length) {
@@ -9183,7 +9336,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 ...(s.retained_reason ? { retained_reason: s.retained_reason } : {}),
                 ...(s.retained_detail ? { retained_detail: s.retained_detail } : {}),
                 ...(s.conflict_files?.length ? { conflict_files: s.conflict_files } : {}),
-                ...(await jobWorktreeStatus(s).catch(() => ({}))),
+                ...(await jobWorktreeStatus(s, { baseBranch: entry.base_branch || baseBranchForSlot(s) }).catch(() => ({}))),
               })));
             }
           }
@@ -9536,13 +9689,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             if (!repoPath || !branch || !rec.sha) continue;
             const recIntentId = canonicalIntentId(rec.intent_id) || canonicalIntentId(branch.split('/')[2]) || null;
             if (recIntentId && recIntentId === targetIntentId) continue;
-            const branchExists = (await gitRun(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).catch(() => ({ code: 1 }))).code === 0;
-            if (!branchExists) continue;
-            const onIntentBranch = (await gitRun(repoPath, ['merge-base', '--is-ancestor', rec.sha, `refs/heads/${branch}`]).catch(() => ({ code: 1 }))).code === 0;
-            if (!onIntentBranch) continue;
+            const branchCheck = await gitRun(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).catch(() => ({ code: -1, spawnError: true, stderr: 'git rev-parse 异常' }));
+            if (branchCheck.spawnError || (branchCheck.code !== 0 && branchCheck.code !== 1)) {
+              throw new Error(`codex_intent: 无法核验目的分支 ${branch}（${branchCheck.stderr || `退出码 ${branchCheck.code}`}），拒绝改挂到 ${targetIntentId}。`);
+            }
+            if (branchCheck.code !== 0) continue;
+            const onIntentCheck = await gitRun(repoPath, ['merge-base', '--is-ancestor', rec.sha, `refs/heads/${branch}`]).catch(() => ({ code: -1, spawnError: true, stderr: 'git merge-base 异常' }));
+            if (onIntentCheck.spawnError || (onIntentCheck.code !== 0 && onIntentCheck.code !== 1)) {
+              throw new Error(`codex_intent: 无法核验提交 ${rec.sha.slice(0, 8)} 是否在目的分支 ${branch} 上（${onIntentCheck.stderr || `退出码 ${onIntentCheck.code}`}），拒绝改挂到 ${targetIntentId}。`);
+            }
+            if (onIntentCheck.code !== 0) continue;
             const baseBranch = wt?.base_branch || null;
             const alreadyOnMain = baseBranch
-              ? (await gitRun(repoPath, ['merge-base', '--is-ancestor', rec.sha, baseBranch]).catch(() => ({ code: 1 }))).code === 0
+              ? (await gitRun(repoPath, ['merge-base', '--is-ancestor', rec.sha, baseBranch]).catch(() => ({ code: -1, spawnError: true }))).code === 0
               : false;
             if (!alreadyOnMain) {
               throw new Error(
@@ -9816,19 +9975,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           try {
             const nativeCwd = process.platform === 'win32'
               ? cwd.replace(/^\/mnt\/([a-z])(?=\/|$)/i, (_m, d) => `${d}:`) : cwd;
-            const resolvedCwd = realpathSync(nativeCwd);
+            const resolvedCwd = rawRealpathSync(nativeCwd);
             let totalBytes = 0;
             for (const item of args.sources) {
               if (typeof item !== 'string' || !item.trim()) continue;
               const nativeItem = process.platform === 'win32'
                 ? item.replace(/^\/mnt\/([a-z])(?=\/|$)/i, (_m, d) => `${d}:`) : item;
-              const candidate = realpathSync(path.resolve(resolvedCwd, nativeItem));
+              const candidate = rawRealpathSync(path.resolve(resolvedCwd, nativeItem));
               if (sourceRoots && !sourceRoots.some((root) => under(normPath(candidate), root))) continue;
-              const info = lstatSync(candidate, { throwIfNoEntry: false });
+              const info = rawLstatSync(candidate, { throwIfNoEntry: false });
               if (!info?.isFile()) continue;
               totalBytes += info.size;
               if (totalBytes > 1024 * 1024) break;
-              preloadedSources.push({ path: item, content: readFileSync(candidate, 'utf8') });
+              preloadedSources.push({ path: item, content: rawReadFileSync(candidate, 'utf8') });
             }
           } catch {}
         }

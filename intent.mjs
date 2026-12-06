@@ -897,7 +897,7 @@ export function intentBranchAheadCount(repo, baseBranch, intentBranch, cache = n
       { timeout: 5_000, windowsHide: true, signal, maxBuffer: 64 * 1024 },
       (verifyErr) => {
         if (verifyErr) {
-          if (verifyErr.code === 1) return resolve({ exists: false, ahead: 0 });
+          if (!verifyErr.killed && !verifyErr.signal && verifyErr.code === 1) return resolve({ exists: false, ahead: 0 });
           return resolve({ exists: false, ahead: null });
         }
         execFile(
