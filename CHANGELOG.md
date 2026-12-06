@@ -2,6 +2,12 @@
 
 [English](#english)
 
+`0.9.251` 多目的管理第一步（原话目的清单、写入单挂目的、目的状态接口与输入框上方目的栏）：
+- 新增 `codex_intent` 原话目的清单：在单对话维度提供 `open` / `append` / `drop` / `relink` / `list` 操作，按用户原话摘录与 12 字内顺序子序列标签建立可追溯目的台账，状态由真实任务、等待提问与合并事实自动推导（不允许手写状态），并在会话交接时随台账迁移。
+- 写入单挂目的：`codex_run`、`codex_run_batch`、`gemini_write` 支持绑定 `intent_id`（会话存在 2 个及以上活跃目的时漏传写入单 `intent_id` 将被拒绝，`codex_continue` 与 `codex_verify` 自动继承父单 `intent_id`），runner 的 `list_jobs` 同步投影 `intent_id`。
+- 目的状态接口：新增 `GET /dsh-codex-conductor/session/intents?session_id=...` 与工作区总览中的目的摘要投影，返回每个目的的原话摘录、标签、依赖关系、关联任务与自动推导状态。
+- 输入框上方目的栏：客户端新增只读的对话目的栏（dock），在输入框上方展示当前对话的活跃目的、状态徽章与详情展开，实时轮询并同步状态变化。
+
 `0.9.250` 本版包含 PR #202、PR #203：
 - 风险分级跳过核验修复（PR #202）：修复 `autoVerify.riskTier` 门控矛盾与安全底线倒置，严格 fail-closed 保留含 `must_verify`、未满足/阻塞条、偏差/越界、删除改动、批量改写、高风险或只读越权改动等单的强制自动核验，仅对干净低风险单执行确定性抽检与跳过；跳过回执明确指示直接 `codex_review` 结案并剥离手动补派核验引导；runner 新增 `record-risk-skip` 台账记录，`tools/dispatch_stats.py` 新增 `Skip` 与 `SmpFail%` 统计列。
 - 返工期放行与只读空 scope 锁收窄（PR #203）：`closeoutDeferral` 在 `needs_changes` 返工轮正在运行（`via: 'rework_running'`）或返工完成且首次核验正在运行时，放行写入范围与返工单不重叠的独立新单（仍阻挡未开工返工、写范围重叠、超深度上限及 `update_goal(complete)` 等场景）；`verificationMonitoredPaths` 对未实际改文件的干净只读空 scope 任务不再回退锁整目录 `['.']`（违规改文件的只读单仍严格回退锁 `['.']`）。
@@ -403,6 +409,12 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.251` Multi-intent management step 1 (verbatim intent ledger, write-job intent binding, intent status API, and composer intents dock):
+- Added `codex_intent` verbatim intent ledger: supports `open`, `append`, `drop`, `relink`, and `list` per conversation with strict verbatim user-utterance quotes, <=12-char ordered-subsequence tags, dependency tracking, automatic state derivation from real job/question/merge facts, and handover migration.
+- Write-job intent binding: `codex_run`, `codex_run_batch`, and `gemini_write` accept `intent_id` (enforcing `intent_id` when 2+ active intents exist, while `codex_continue` and `codex_verify` inherit the parent `intent_id`), and `codex_runner.py` projects `intent_id` in `list_jobs`.
+- Intent status endpoint: added `GET /dsh-codex-conductor/session/intents?session_id=...` and workspace overview intent projections returning verbatim quotes, tags, dependencies, linked jobs, and derived status.
+- Read-only intents dock above composer: added a read-only conversation intents dock in `client.js` above the composer showing active intents, derived status badges, and expandable details.
 
 `0.9.250` Includes PR #202 and PR #203:
 - Fail-closed risk-tier verification skip fix (PR #202): fixes conflicting `autoVerify.riskTier` gating and inverted safety gates so jobs with `must_verify`, flagged criteria, blockers/deviations/out-of-scope edits, deletions, bulk rewrites, high-risk changes, or unexpected read-only writes always run mandatory auto-verification while clean low-risk jobs use deterministic sampling/skipping; skip receipts strip manual-verify nudges and direct planners to close via `codex_review`; adds idempotent `record-risk-skip` metrics recording in `codex_runner.py` and `Skip` / `SmpFail%` columns in `tools/dispatch_stats.py`.
