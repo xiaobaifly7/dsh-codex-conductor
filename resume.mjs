@@ -408,6 +408,10 @@ async function processRequest({ ctx, directory }, kind) {
   return result;
 }
 
+export function sendSessionMessage(ctx, sessionId, message, { queue = true, signal } = {}) {
+  return resumeSession(ctx, sessionId, message, { send: true, queue, signal });
+}
+
 export function processResumeRequest(options) {
   return processRequest(options, 'resume');
 }

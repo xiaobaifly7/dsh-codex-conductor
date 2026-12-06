@@ -11657,6 +11657,266 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertIn("worktree_commit_error", res_rst, f"HEAD not descending from worktree_base must be rejected: {res_rst}")
         self.assertNotIn("worktree_commit", res_rst)
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_autoresolve_self_committed_merge_allows_main_deletions_and_blocks_new_deletions(self):
+        def git_in(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        def setup_conflict_merge_repo(name):
+            repo = self.tmp / name
+            repo.mkdir(parents=True)
+            (repo / "shared.txt").write_text("base\n", "utf-8")
+            (repo / "obsolete_on_main.txt").write_text("old\n", "utf-8")
+            (repo / "protected.txt").write_text("keep\n", "utf-8")
+            git_in(repo, "init", "-q", "-b", "main")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "base")
+            git_in(repo, "checkout", "-q", "-b", "job/ar/res1")
+            (repo / "shared.txt").write_text("from-intent\n", "utf-8")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "intent edit")
+            base_sha = git_in(repo, "rev-parse", "HEAD")
+            git_in(repo, "checkout", "-q", "main")
+            (repo / "shared.txt").write_text("from-main\n", "utf-8")
+            (repo / "obsolete_on_main.txt").unlink()
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "main edit and delete obsolete")
+            git_in(repo, "checkout", "-q", "job/ar/res1")
+            subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-edit", "main"],
+                capture_output=True, text=True,
+            )
+            return repo, base_sha
+
+        repo_ok, base_ok = setup_conflict_merge_repo("ar-merge-main-del-ok")
+        (repo_ok / "shared.txt").write_text("from-main\nfrom-intent\n", "utf-8")
+        git_in(repo_ok, "add", "-A")
+        git_in(repo_ok, "commit", "-q", "-m", "resolve conflict with main")
+        head_ok = git_in(repo_ok, "rev-parse", "HEAD")
+        run_dir_ok = self.tmp / "20261206-193001-arok"
+        run_dir_ok.mkdir(parents=True, exist_ok=True)
+        ctx_ok = {
+            "owner": "session-ar",
+            "task": "Resolve conflict with main",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_ok),
+                "worktree_base": base_ok,
+                "worktree_branch": "job/ar/res1",
+                "worktree_trusted_merge_refs": ["refs/heads/main"],
+                "auto_resolve": True,
+            },
+        }
+        res_ok = {"status": "completed", "cwd": str(repo_ok), "scope": ["shared.txt"]}
+        self.runner.commit_worktree(ctx_ok, run_dir_ok, res_ok)
+        self.assertEqual(res_ok.get("worktree_commit"), head_ok, f"merge commit carrying main's deletion must succeed: {res_ok}")
+        self.assertNotIn("worktree_commit_error", res_ok)
+
+        repo_bad, base_bad = setup_conflict_merge_repo("ar-merge-main-del-bad")
+        (repo_bad / "shared.txt").write_text("from-main\nfrom-intent\n", "utf-8")
+        (repo_bad / "protected.txt").unlink()
+        git_in(repo_bad, "add", "-A")
+        git_in(repo_bad, "commit", "-q", "-m", "resolve conflict but accidentally delete protected")
+        run_dir_bad = self.tmp / "20261206-193002-arbad"
+        run_dir_bad.mkdir(parents=True, exist_ok=True)
+        ctx_bad = {
+            "owner": "session-ar",
+            "task": "Resolve conflict with main",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_bad),
+                "worktree_base": base_bad,
+                "worktree_branch": "job/ar/res1",
+                "worktree_trusted_merge_refs": ["refs/heads/main"],
+                "auto_resolve": True,
+            },
+        }
+        res_bad = {"status": "completed", "cwd": str(repo_bad), "scope": ["shared.txt"]}
+        self.runner.commit_worktree(ctx_bad, run_dir_bad, res_bad)
+        self.assertIn("worktree_commit_error", res_bad, f"deleting protected.txt during merge must be blocked: {res_bad}")
+        self.assertEqual(res_bad.get("unexpected_deletions"), ["protected.txt"])
+        self.assertNotIn("worktree_commit", res_bad)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_review_1_merge_deletions_block_A_B_C_and_staged_merge_and_keep_legacy_conv_strict(self):
+        def git_in(cwd, *argv, check=True):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=check, capture_output=True, text=True,
+            )
+
+        def setup_repo(name):
+            repo = self.tmp / name
+            repo.mkdir(parents=True)
+            (repo / "shared.txt").write_text("base\n", "utf-8")
+            (repo / "protected.txt").write_text("keep\n", "utf-8")
+            (repo / "obsolete_on_main.txt").write_text("old\n", "utf-8")
+            git_in(repo, "init", "-q", "-b", "main")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "base")
+            c0 = git_in(repo, "rev-parse", "HEAD").stdout.strip()
+            git_in(repo, "checkout", "-q", "-b", "job/ar/work")
+            (repo / "shared.txt").write_text("from-intent\n", "utf-8")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "intent edit")
+            base_sha = git_in(repo, "rev-parse", "HEAD").stdout.strip()
+            git_in(repo, "checkout", "-q", "main")
+            (repo / "shared.txt").write_text("from-main\n", "utf-8")
+            (repo / "other_on_main.txt").write_text("main-added\n", "utf-8")
+            (repo / "obsolete_on_main.txt").unlink()
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "main edit + add other + delete obsolete")
+            git_in(repo, "checkout", "-q", "job/ar/work")
+            return repo, c0, base_sha
+
+        def run_commit(repo, base_sha, run_name, trusted_refs=None):
+            run_dir = self.tmp / run_name
+            run_dir.mkdir(parents=True, exist_ok=True)
+            routing = {
+                "worktree_path": str(repo),
+                "worktree_base": base_sha,
+                "worktree_branch": "job/ar/work",
+            }
+            if trusted_refs is not None:
+                routing["worktree_trusted_merge_refs"] = list(trusted_refs)
+                routing["auto_resolve"] = True
+            ctx = {"owner": "session-r1", "task": "Resolve conflict", "write": True, "routing": routing}
+            res = {"status": "completed", "cwd": str(repo), "scope": ["shared.txt"]}
+            self.runner.commit_worktree(ctx, run_dir, res)
+            return res
+
+        # Counterexample A1: git merge main + delete out-of-scope file added on main (self-committed)
+        repo_a1, _, base_a1 = setup_repo("r1-a1-rm-main-added")
+        git_in(repo_a1, "merge", "--no-edit", "main", check=False)
+        (repo_a1 / "shared.txt").write_text("from-main\nfrom-intent\n", "utf-8")
+        (repo_a1 / "other_on_main.txt").unlink()
+        git_in(repo_a1, "add", "-A")
+        git_in(repo_a1, "commit", "-q", "-m", "merge main and drop other_on_main")
+        res_a1 = run_commit(repo_a1, base_a1, "20261206-200101-r1a1", trusted_refs=["refs/heads/main"])
+        self.assertIn("worktree_commit_error", res_a1, f"A1 must be blocked: {res_a1}")
+        self.assertIn("other_on_main.txt", res_a1.get("unexpected_deletions") or [])
+        self.assertNotIn("worktree_commit", res_a1)
+
+        # Counterexample A2: git merge -s ours main (silently drops other_on_main.txt)
+        repo_a2, _, base_a2 = setup_repo("r1-a2-merge-ours")
+        git_in(repo_a2, "merge", "-s", "ours", "--no-edit", "main")
+        res_a2 = run_commit(repo_a2, base_a2, "20261206-200102-r1a2", trusted_refs=["refs/heads/main"])
+        self.assertIn("worktree_commit_error", res_a2, f"A2 (merge -s ours) must be blocked: {res_a2}")
+        self.assertIn("other_on_main.txt", res_a2.get("unexpected_deletions") or [])
+        self.assertNotIn("worktree_commit", res_a2)
+
+        # Counterexample A3: MERGE_HEAD active (staged merge) while deleting other_on_main.txt added on main
+        repo_a3, _, base_a3 = setup_repo("r1-a3-staged-merge")
+        git_in(repo_a3, "merge", "--no-commit", "main", check=False)
+        (repo_a3 / "shared.txt").write_text("from-main\nfrom-intent\n", "utf-8")
+        (repo_a3 / "other_on_main.txt").unlink()
+        res_a3 = run_commit(repo_a3, base_a3, "20261206-200103-r1a3", trusted_refs=["refs/heads/main"])
+        self.assertIn("worktree_commit_error", res_a3, f"A3 (staged MERGE_HEAD drop) must be blocked: {res_a3}")
+        self.assertIn("other_on_main.txt", res_a3.get("unexpected_deletions") or [])
+        self.assertNotIn("worktree_commit", res_a3)
+
+        # Counterexample B1: forged orphan commit merged to drop protected.txt
+        repo_b1, _, base_b1 = setup_repo("r1-b1-orphan")
+        git_in(repo_b1, "checkout", "--orphan", "forged-orphan")
+        git_in(repo_b1, "rm", "-rf", "-q", ".")
+        (repo_b1 / "shared.txt").write_text("orphan\n", "utf-8")
+        git_in(repo_b1, "add", "-A")
+        git_in(repo_b1, "commit", "-q", "-m", "orphan commit")
+        git_in(repo_b1, "checkout", "-q", "job/ar/work")
+        git_in(repo_b1, "merge", "--allow-unrelated-histories", "--no-edit", "forged-orphan", check=False)
+        (repo_b1 / "shared.txt").write_text("resolved\n", "utf-8")
+        if (repo_b1 / "protected.txt").exists():
+            (repo_b1 / "protected.txt").unlink()
+        git_in(repo_b1, "add", "-A")
+        git_in(repo_b1, "commit", "-q", "-m", "merge orphan and drop protected")
+        res_b1 = run_commit(repo_b1, base_b1, "20261206-200104-r1b1", trusted_refs=["refs/heads/main"])
+        self.assertIn("worktree_commit_error", res_b1, f"B1 (orphan merge) must be blocked: {res_b1}")
+        self.assertIn("protected.txt", res_b1.get("unexpected_deletions") or [])
+        self.assertNotIn("worktree_commit", res_b1)
+
+        # Counterexample B2: forged side branch from earlier ancestor deleting protected.txt (both staged MERGE_HEAD and committed)
+        repo_b2, c0_b2, base_b2 = setup_repo("r1-b2-forged-branch")
+        git_in(repo_b2, "checkout", "-q", "-b", "forged-side", c0_b2)
+        (repo_b2 / "protected.txt").unlink()
+        (repo_b2 / "shared.txt").write_text("from-forged\n", "utf-8")
+        git_in(repo_b2, "add", "-A")
+        git_in(repo_b2, "commit", "-q", "-m", "forged side deletes protected")
+        git_in(repo_b2, "checkout", "-q", "job/ar/work")
+        git_in(repo_b2, "merge", "--no-commit", "forged-side", check=False)
+        (repo_b2 / "shared.txt").write_text("resolved\n", "utf-8")
+        res_b2_staged = run_commit(repo_b2, base_b2, "20261206-200105-r1b2s", trusted_refs=["refs/heads/main"])
+        self.assertIn("worktree_commit_error", res_b2_staged, f"B2 staged untrusted MERGE_HEAD must be blocked: {res_b2_staged}")
+        self.assertIn("protected.txt", res_b2_staged.get("unexpected_deletions") or [])
+        git_in(repo_b2, "add", "-A")
+        git_in(repo_b2, "commit", "-q", "-m", "merge forged side")
+        res_b2_committed = run_commit(repo_b2, base_b2, "20261206-200106-r1b2c", trusted_refs=["refs/heads/main"])
+        self.assertIn("worktree_commit_error", res_b2_committed, f"B2 committed forged merge must be blocked: {res_b2_committed}")
+        self.assertIn("protected.txt", res_b2_committed.get("unexpected_deletions") or [])
+
+        # Counterexample C: side-branch deletion merged in (must be caught in BOTH trusted-ref mode AND legacy conv mode without trusted refs!)
+        repo_c, _, base_c = setup_repo("r1-c-side-branch")
+        git_in(repo_c, "checkout", "-q", "-b", "sneaky-side")
+        (repo_c / "protected.txt").unlink()
+        git_in(repo_c, "add", "-A")
+        git_in(repo_c, "commit", "-q", "-m", "sneaky side deletes protected")
+        git_in(repo_c, "checkout", "-q", "job/ar/work")
+        git_in(repo_c, "merge", "--no-ff", "--no-edit", "sneaky-side")
+        res_c_legacy = run_commit(repo_c, base_c, "20261206-200107-r1cl", trusted_refs=None)
+        self.assertIn("worktree_commit_error", res_c_legacy, f"C legacy conv path must block side-branch deletion: {res_c_legacy}")
+        self.assertIn("protected.txt", res_c_legacy.get("unexpected_deletions") or [])
+        res_c_intent = run_commit(repo_c, base_c, "20261206-200108-r1ci", trusted_refs=["refs/heads/main"])
+        self.assertIn("worktree_commit_error", res_c_intent, f"C intent path must block untrusted side-branch deletion: {res_c_intent}")
+        self.assertIn("protected.txt", res_c_intent.get("unexpected_deletions") or [])
+
+        # Positive control: legitimate git merge main keeping other_on_main.txt and carrying main's obsolete deletion
+        repo_ok, _, base_ok = setup_repo("r1-positive-ok")
+        git_in(repo_ok, "merge", "--no-edit", "main", check=False)
+        (repo_ok / "shared.txt").write_text("from-main\nfrom-intent\n", "utf-8")
+        git_in(repo_ok, "add", "-A")
+        git_in(repo_ok, "commit", "-q", "-m", "clean merge main")
+        head_ok = git_in(repo_ok, "rev-parse", "HEAD").stdout.strip()
+        res_ok = run_commit(repo_ok, base_ok, "20261206-200109-r1ok", trusted_refs=["refs/heads/main"])
+        self.assertEqual(res_ok.get("worktree_commit"), head_ok, f"normal main merge must pass: {res_ok}")
+        self.assertNotIn("worktree_commit_error", res_ok)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_review_2_diff_begin_uses_verification_base_for_cumulative_patch(self):
+        def git_in(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        repo = self.tmp / "r2-ver-base-diff"
+        repo.mkdir(parents=True)
+        (repo / "shared.txt").write_text("v0\n", "utf-8")
+        (repo / "sneaky.txt").write_text("original\n", "utf-8")
+        git_in(repo, "init", "-q", "-b", "main")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "base0")
+        base0 = git_in(repo, "rev-parse", "HEAD")
+
+        # Attempt 1 modifies shared.txt AND out-of-scope sneaky.txt
+        (repo / "shared.txt").write_text("ar1\n", "utf-8")
+        (repo / "sneaky.txt").write_text("ar1-sneaky-change\n", "utf-8")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "ar1 with sneaky edit")
+
+        # Attempt 2 starts from ar1 with verification_base=base0 and only edits shared.txt
+        job_dir = self.tmp / "20261206-200201-ar2diff"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        self.runner.diff_begin(job_dir, str(repo), True, None, verification_base=base0)
+        (repo / "shared.txt").write_text("ar2-fixed\n", "utf-8")
+        info = self.runner.diff_end(job_dir)
+        self.assertEqual(info.get("diff_status"), "captured")
+        patch_text = (job_dir / "diff.patch").read_text("utf-8", errors="replace")
+        self.assertIn("sneaky.txt", patch_text, "cumulative diff.patch must expose attempt-1 out-of-scope edit")
+        self.assertIn("ar1-sneaky-change", patch_text)
+        self.assertIn("shared.txt", patch_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
