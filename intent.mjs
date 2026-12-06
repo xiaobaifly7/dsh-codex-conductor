@@ -1,0 +1,1167 @@
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+
+const { writeJsonAtomic } = await import(new URL(`./handover.mjs${new URL(import.meta.url).search}`, import.meta.url));
+
+export const INTENT_TAG_MAX_CHARS = 12;
+export const INTENT_ID_RE = /^I([1-9]\d*)$/i;
+export const UTTERANCE_ID_RE = /^u([1-9]\d*)$/i;
+const SESSION_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,99}$/;
+
+export const HUMAN_SOURCE_KEYS = new Set(['kind', 'rpcId', 'clientTimeZone', 'principal']);
+const DEFAULT_AUTO_RESUME_TEXT = 'Harness 已重启，接着上次中断的地方继续。';
+const MACHINE_TEXT_RE = /^\s*(?:\[codex-conductor(?:\s|\])|\/loopx 这是会话交接后的续接|# 派生新目的：|继续。宿主在你上一轮运行期间重启了|Continue\. The harness was restarted while your previous turn|Продолжай\. Хост перезапустился|[（(](?:上一步工具|检测到你可能陷入循环))/;
+const AUTO_CONTINUE_ONLY_RE = /^\s*(?:继续|continue|продолжай)[。.!！?？\s]*$/i;
+
+export const INTENT_STATE_LABELS = Object.freeze({
+  dropped: '作废',
+  waiting_user: '等你',
+  blocked: '受阻',
+  reworking: '返工中',
+  running: '执行中',
+  verifying: '核验中',
+  queued: '排队',
+  ready_to_merge: '待合并',
+  done: '完成',
+});
+
+export const USER_ONLY_MERGE_REASONS = new Set([
+  'checkout_dirty_overlap',
+  'staged_changes',
+  'target_not_checked_out',
+  'unexpected_deletions',
+  'needs_manual_review',
+  'auto_resolve_exhausted',
+  'user_required',
+]);
+
+const PASSING_VERIFICATION = new Set(['verified', 'accepted_deviations']);
+
+function readJsonFile(file, fallback) {
+  if (!file) return fallback;
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function normPathKey(p) {
+  if (typeof p !== 'string') return '';
+  let s = p.trim().replace(/\\/g, '/');
+  if (!s) return '';
+  const wsl = /^\/mnt\/([A-Za-z])(\/.*)?$/.exec(s);
+  if (wsl) s = `${wsl[1].toUpperCase()}:${wsl[2] || '/'}`;
+  if (/^[a-z]:\//.test(s)) s = s[0].toUpperCase() + s.slice(1);
+  if (s.length > 3) s = s.replace(/\/+$/, '');
+  else if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) s = s.replace(/\/+$/, '');
+  return process.platform === 'win32' ? s.toLowerCase() : s;
+}
+
+export function normalizeWhitespace(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+export function canonicalIntentId(raw) {
+  if (typeof raw !== 'string') return null;
+  const m = INTENT_ID_RE.exec(raw.trim());
+  return m ? `I${Number.parseInt(m[1], 10)}` : null;
+}
+
+export function intentNumber(id) {
+  const m = /^I([1-9]\d*)$/i.exec(String(id ?? '').trim());
+  return m ? Number.parseInt(m[1], 10) : null;
+}
+
+export function intentEchoLine(intent) {
+  const num = intentNumber(intent?.id);
+  return `记为目的 ${num ?? intent?.id ?? '?'}：${intent?.tag ?? ''}`;
+}
+
+export function extractMessageText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((c) => c?.type === 'text' && typeof c.text === 'string')
+    .map((c) => c.text)
+    .join('\n');
+}
+
+function eventTimeIso(event) {
+  const t = event?.time ?? event?.at ?? event?.timestamp;
+  if (Number.isFinite(t)) return new Date(t).toISOString();
+  if (typeof t === 'string' && t.trim()) return t.trim();
+  return new Date().toISOString();
+}
+
+// Fail-closed：只认明确的人类用户消息，排除插件代发、交接、重启续跑、derive- 派生首条、自动续接及来源不明的消息。
+export function isHumanUserMessage(message, { autoMessage, excludeDerive = true, excludeAutoContinue = true } = {}) {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return false;
+  if (message.role !== undefined && message.role !== 'user') return false;
+  const source = message.source;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return false;
+  if (source.kind !== 'user') return false;
+  for (const key of Object.keys(source)) {
+    if (!HUMAN_SOURCE_KEYS.has(key) && source[key] !== undefined) return false;
+  }
+  if (source.rpcId !== undefined) {
+    if (typeof source.rpcId !== 'string') return false;
+    if (source.rpcId.startsWith('handover-')) return false;
+    if (excludeDerive && source.rpcId.startsWith('derive-')) return false;
+  }
+  if (source.principal !== undefined) {
+    if (typeof source.principal !== 'object' || source.principal === null ||
+        !['owner', 'share-viewer'].includes(source.principal.kind)) {
+      return false;
+    }
+  }
+  const content = message.content;
+  if (!Array.isArray(content) || content.length === 0) return false;
+  const text = extractMessageText(content);
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (MACHINE_TEXT_RE.test(text)) {
+    if (!excludeDerive && /^\s*# 派生新目的：/.test(text)) {
+      // allowed only when excludeDerive=false
+    } else {
+      return false;
+    }
+  }
+  const autoMsg = typeof autoMessage === 'string' ? autoMessage.trim() : '';
+  if (autoMsg && trimmed === autoMsg) return false;
+  if (trimmed === DEFAULT_AUTO_RESUME_TEXT) return false;
+  if (excludeAutoContinue && AUTO_CONTINUE_ONLY_RE.test(trimmed)) return false;
+  return true;
+}
+
+export function isHumanUserEvent(event, opts = {}) {
+  if (!event || typeof event !== 'object' || event.type !== 'user/message') return false;
+  return isHumanUserMessage(event.data, opts);
+}
+
+export function indexSessionUtterances(events, { autoMessage } = {}) {
+  if (!Array.isArray(events)) return [];
+  const utterances = [];
+  let seq = 0;
+  for (const event of events) {
+    if (!isHumanUserEvent(event, { autoMessage, excludeDerive: true, excludeAutoContinue: true })) continue;
+    seq += 1;
+    utterances.push({
+      u: `u${seq}`,
+      text: extractMessageText(event.data.content),
+      at: eventTimeIso(event),
+    });
+  }
+  return utterances;
+}
+
+export async function readSessionUtterances({ exec, ctx, sessionId, autoMessage } = {}) {
+  let events = null;
+  if (Array.isArray(exec?.agent?.session?.log)) {
+    events = exec.agent.session.log;
+  } else {
+    const sid = sessionId || exec?.agent?.id;
+    const sessionQuery = ctx?.get?.('sessionQuery');
+    if (sid && typeof sessionQuery?.readSession === 'function') {
+      const record = await sessionQuery.readSession(sid);
+      if (Array.isArray(record?.events)) events = record.events;
+      else if (Array.isArray(record)) events = record;
+    }
+  }
+  return indexSessionUtterances(events ?? [], { autoMessage });
+}
+
+export function isOrderedSubsequence(needle, haystack) {
+  const nChars = Array.from(needle);
+  const hChars = Array.from(haystack);
+  if (nChars.length === 0) return false;
+  let ni = 0;
+  for (let hi = 0; hi < hChars.length && ni < nChars.length; hi++) {
+    if (hChars[hi] === nChars[ni]) ni++;
+  }
+  return ni === nChars.length;
+}
+
+export function validateQuoteAgainstUtterance(utterance, quote) {
+  if (!utterance || typeof utterance.text !== 'string' || !utterance.text.trim()) {
+    throw new Error('codex_intent: 找不到对应的用户原话。');
+  }
+  if (quote === undefined) return utterance.text.trim();
+  if (typeof quote !== 'string') {
+    throw new Error('codex_intent: quote 必须是字符串。');
+  }
+  const normUtterance = normalizeWhitespace(utterance.text);
+  const normQuote = normalizeWhitespace(quote);
+  if (!normQuote) {
+    throw new Error('codex_intent: quote 不能为空。');
+  }
+  if (!normUtterance.includes(normQuote)) {
+    throw new Error(
+      `codex_intent: quote 不是用户原话 ${utterance.u} 的子串（仅做空白归一化比较），系统不允许改写用户原话。原话 ${utterance.u} 内容如下：\n${utterance.text}`,
+    );
+  }
+  return quote.trim();
+}
+
+export function validateIntentTag(tag, quote) {
+  const normQuote = normalizeWhitespace(quote);
+  if (!normQuote) throw new Error('codex_intent: quote 不能为空。');
+  if (tag === undefined) {
+    return Array.from(normQuote).slice(0, INTENT_TAG_MAX_CHARS).join('');
+  }
+  if (typeof tag !== 'string') {
+    throw new Error('codex_intent: tag 必须是字符串。');
+  }
+  const cleanTag = normalizeWhitespace(tag);
+  if (!cleanTag) {
+    throw new Error('codex_intent: tag 不能为空。');
+  }
+  const len = Array.from(cleanTag).length;
+  if (len > INTENT_TAG_MAX_CHARS) {
+    throw new Error(`codex_intent: tag 超过 ${INTENT_TAG_MAX_CHARS} 字上限（当前 ${len} 字），请缩减至 ${INTENT_TAG_MAX_CHARS} 字以内。`);
+  }
+  if (!isOrderedSubsequence(cleanTag, normQuote)) {
+    throw new Error(
+      `codex_intent: tag（${cleanTag}）必须是 quote 中按顺序出现的字（子序列），不能编造或调换字词。当前 quote：${normQuote}`,
+    );
+  }
+  return cleanTag;
+}
+
+function cloneIntent(intent) {
+  return {
+    id: intent.id,
+    tag: intent.tag,
+    verbatim: Array.isArray(intent.verbatim)
+      ? intent.verbatim.map((v) => ({ u: v.u, quote: v.quote, at: v.at }))
+      : [],
+    depends_on: Array.isArray(intent.depends_on) ? [...intent.depends_on] : [],
+    lifecycle: intent.lifecycle === 'dropped' ? 'dropped' : 'active',
+    created_at: intent.created_at,
+    ...(intent.updated_at ? { updated_at: intent.updated_at } : {}),
+  };
+}
+
+function normalizeSessionEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const intents = Array.isArray(entry.intents) ? entry.intents.filter((i) => i && typeof i === 'object' && typeof i.id === 'string').map(cloneIntent) : [];
+  const job_links = entry.job_links && typeof entry.job_links === 'object' && !Array.isArray(entry.job_links)
+    ? Object.fromEntries(Object.entries(entry.job_links).filter(([k, v]) => typeof k === 'string' && typeof v === 'string'))
+    : {};
+  return {
+    intents,
+    job_links,
+    updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : null,
+  };
+}
+
+export function createIntentStore(stateDirectory, { logger } = {}) {
+  const file = stateDirectory ? path.join(stateDirectory, 'session-intents.json') : '';
+
+  const read = () => {
+    const raw = readJsonFile(file, null);
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  };
+
+  const write = (data) => {
+    if (!file) return;
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeJsonAtomic(file, data);
+  };
+
+  const get = (sessionId) => {
+    if (typeof sessionId !== 'string' || !sessionId) return null;
+    return normalizeSessionEntry(read()[sessionId]);
+  };
+
+  const resolveFromData = (data, sessionId, { aliases } = {}) => {
+    if (typeof sessionId !== 'string' || !sessionId) {
+      return { intents: [], job_links: {}, fromSessionId: null, updatedAt: null };
+    }
+    const chain = [sessionId, ...(aliases?.predecessors?.(sessionId) ?? [])];
+    // Merge job_links from oldest to newest so newer overrides older
+    const mergedLinks = {};
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const e = normalizeSessionEntry(data[chain[i]]);
+      if (e?.job_links) Object.assign(mergedLinks, e.job_links);
+    }
+    for (const id of chain) {
+      const e = normalizeSessionEntry(data[id]);
+      if (e && (e.intents.length > 0 || Object.keys(e.job_links).length > 0)) {
+        return {
+          intents: e.intents,
+          job_links: mergedLinks,
+          fromSessionId: id,
+          updatedAt: e.updatedAt,
+        };
+      }
+    }
+    return { intents: [], job_links: mergedLinks, fromSessionId: null, updatedAt: null };
+  };
+
+  const resolve = (sessionId, opts = {}) => resolveFromData(read(), sessionId, opts);
+
+  const ensureEntry = (data, sessionId, { aliases } = {}) => {
+    if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) {
+      throw new Error('codex_intent: 会话编号无效。');
+    }
+    const existing = normalizeSessionEntry(data[sessionId]);
+    if (existing) {
+      data[sessionId] = existing;
+      return existing;
+    }
+    const resolved = resolveFromData(data, sessionId, { aliases });
+    const entry = {
+      intents: resolved.intents.map(cloneIntent),
+      job_links: { ...resolved.job_links },
+      updatedAt: resolved.updatedAt || new Date().toISOString(),
+    };
+    data[sessionId] = entry;
+    return entry;
+  };
+
+  const nextIdFor = (intents) => {
+    let max = 0;
+    for (const item of intents) {
+      const n = intentNumber(item.id);
+      if (n !== null && n > max) max = n;
+    }
+    return `I${max + 1}`;
+  };
+
+  const activeIntents = (sessionId, opts = {}) =>
+    resolve(sessionId, opts).intents.filter((i) => i.lifecycle === 'active');
+
+  const resolveJobIntentId = (sessionId, jobOrId, opts = {}) => {
+    const jobId = typeof jobOrId === 'string' ? jobOrId : jobOrId?.job_id;
+    const resolved = resolve(sessionId, opts);
+    if (jobId && Object.hasOwn(resolved.job_links, jobId)) {
+      return resolved.job_links[jobId];
+    }
+    if (jobOrId && typeof jobOrId === 'object') {
+      const raw = jobOrId.context?.routing?.intent_id ?? jobOrId.context?.intent_id ?? null;
+      return typeof raw === 'string' && raw.trim() ? canonicalIntentId(raw) ?? raw.trim() : null;
+    }
+    return null;
+  };
+
+  const open = (sessionId, { utterance, quote, tag, depends_on = [] } = {}, opts = {}) => {
+    const validQuote = validateQuoteAgainstUtterance(utterance, quote);
+    const validTag = validateIntentTag(tag, validQuote);
+    const data = read();
+    const entry = ensureEntry(data, sessionId, opts);
+
+    if (!Array.isArray(depends_on)) {
+      throw new Error('codex_intent: depends_on 必须是目的 ID 数组。');
+    }
+    const deps = [];
+    for (const rawDep of depends_on) {
+      const depId = canonicalIntentId(rawDep);
+      if (!depId || !entry.intents.some((i) => i.id === depId)) {
+        const available = entry.intents.map((i) => `${i.id}(${i.tag})`).join('、') || '无';
+        throw new Error(`codex_intent: depends_on 包含不存在的目的 ${JSON.stringify(rawDep)}。当前目的：${available}`);
+      }
+      if (!deps.includes(depId)) deps.push(depId);
+    }
+
+    const now = new Date().toISOString();
+    const intent = {
+      id: nextIdFor(entry.intents),
+      tag: validTag,
+      verbatim: [{ u: utterance.u, quote: validQuote, at: utterance.at }],
+      depends_on: deps,
+      lifecycle: 'active',
+      created_at: now,
+      updated_at: now,
+    };
+    entry.intents.push(intent);
+    entry.updatedAt = now;
+    try {
+      write(data);
+    } catch (error) {
+      logger?.warn?.(`[codex-conductor] 写入 session-intents.json 失败：${error?.message ?? error}`);
+      throw error;
+    }
+    return cloneIntent(intent);
+  };
+
+  const append = (sessionId, { intent_id, utterance, quote } = {}, opts = {}) => {
+    const id = canonicalIntentId(intent_id);
+    if (!id) throw new Error('codex_intent: intent_id 无效（应为 I1、I2 等）。');
+    const validQuote = validateQuoteAgainstUtterance(utterance, quote);
+    const data = read();
+    const entry = ensureEntry(data, sessionId, opts);
+    const target = entry.intents.find((i) => i.id === id);
+    if (!target) {
+      const available = entry.intents.map((i) => `${i.id}(${i.tag})`).join('、') || '无';
+      throw new Error(`codex_intent: 找不到目的 ${id}。当前目的：${available}`);
+    }
+    if (target.lifecycle === 'dropped') {
+      throw new Error(`codex_intent: 目的 ${id}（${target.tag}）已作废，不能追加原话。`);
+    }
+    const now = new Date().toISOString();
+    target.verbatim.push({ u: utterance.u, quote: validQuote, at: utterance.at });
+    target.updated_at = now;
+    entry.updatedAt = now;
+    try {
+      write(data);
+    } catch (error) {
+      logger?.warn?.(`[codex-conductor] 写入 session-intents.json 失败：${error?.message ?? error}`);
+      throw error;
+    }
+    return cloneIntent(target);
+  };
+
+  const drop = (sessionId, { intent_id, utterance, quote } = {}, opts = {}) => {
+    const id = canonicalIntentId(intent_id);
+    if (!id) throw new Error('codex_intent: intent_id 无效（应为 I1、I2 等）。');
+    const validQuote = validateQuoteAgainstUtterance(utterance, quote);
+    const data = read();
+    const entry = ensureEntry(data, sessionId, opts);
+    const target = entry.intents.find((i) => i.id === id);
+    if (!target) {
+      const available = entry.intents.map((i) => `${i.id}(${i.tag})`).join('、') || '无';
+      throw new Error(`codex_intent: 找不到目的 ${id}。当前目的：${available}`);
+    }
+    if (target.lifecycle === 'dropped') {
+      throw new Error(`codex_intent: 目的 ${id}（${target.tag}）已是作废状态。`);
+    }
+    const now = new Date().toISOString();
+    target.verbatim.push({ u: utterance.u, quote: validQuote, at: utterance.at });
+    target.lifecycle = 'dropped';
+    target.updated_at = now;
+    entry.updatedAt = now;
+    try {
+      write(data);
+    } catch (error) {
+      logger?.warn?.(`[codex-conductor] 写入 session-intents.json 失败：${error?.message ?? error}`);
+      throw error;
+    }
+    return cloneIntent(target);
+  };
+
+  const relink = (sessionId, { job_id, intent_id } = {}, opts = {}) => {
+    if (typeof job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(job_id.trim())) {
+      throw new Error('codex_intent: job_id 无效。');
+    }
+    const cleanJobId = job_id.trim();
+    const id = canonicalIntentId(intent_id);
+    if (!id) throw new Error('codex_intent: intent_id 无效（应为 I1、I2 等）。');
+    const data = read();
+    const entry = ensureEntry(data, sessionId, opts);
+    const target = entry.intents.find((i) => i.id === id);
+    if (!target) {
+      const available = entry.intents.map((i) => `${i.id}(${i.tag})`).join('、') || '无';
+      throw new Error(`codex_intent: 找不到目的 ${id}。当前目的：${available}`);
+    }
+    if (target.lifecycle === 'dropped') {
+      throw new Error(`codex_intent: 目的 ${id}（${target.tag}）已作废，不能把任务改挂到已作废目的。`);
+    }
+    const previous = entry.job_links[cleanJobId] ?? null;
+    const now = new Date().toISOString();
+    entry.job_links[cleanJobId] = target.id;
+    target.updated_at = now;
+    entry.updatedAt = now;
+    try {
+      write(data);
+    } catch (error) {
+      logger?.warn?.(`[codex-conductor] 写入 session-intents.json 失败：${error?.message ?? error}`);
+      throw error;
+    }
+    return { job_id: cleanJobId, intent_id: target.id, previous_intent_id: previous, intent: cloneIntent(target) };
+  };
+
+  const inherit = (fromId, toId, { aliases } = {}) => {
+    if (!fromId || !toId || fromId === toId) return null;
+    if (!SESSION_ID_RE.test(toId)) return null;
+    const data = read();
+    const existing = normalizeSessionEntry(data[toId]);
+    if (existing && (existing.intents.length > 0 || Object.keys(existing.job_links).length > 0)) {
+      return existing;
+    }
+    const source = resolveFromData(data, fromId, { aliases });
+    if (!source.intents.length && !Object.keys(source.job_links).length) return null;
+    const next = {
+      intents: source.intents.map(cloneIntent),
+      job_links: { ...source.job_links },
+      updatedAt: new Date().toISOString(),
+    };
+    data[toId] = next;
+    try {
+      write(data);
+    } catch (error) {
+      logger?.warn?.(`[codex-conductor] 继承 session-intents.json 失败：${error?.message ?? error}`);
+      throw error;
+    }
+    return next;
+  };
+
+  return {
+    file,
+    all: read,
+    get,
+    resolve,
+    activeIntents,
+    resolveJobIntentId,
+    open,
+    append,
+    drop,
+    relink,
+    inherit,
+  };
+}
+
+function parentJobIdOf(job) {
+  return job?.parent_job_id ?? job?.context?.continuation?.parent_job_id ?? job?.context?.fallback_of ?? null;
+}
+
+function jobExecStatus(job) {
+  return job?.execution_status ?? job?.status ?? 'unknown';
+}
+
+function jobTimestampMs(job) {
+  for (const field of ['updated_at', 'finished_at', 'started_at']) {
+    const v = job?.[field];
+    if (Number.isFinite(v)) return v > 1e12 ? v : v * 1000;
+    if (typeof v === 'string' && v.trim()) {
+      const parsed = Date.parse(v);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return 0;
+}
+
+function jobStartOrder(job, index) {
+  const s = job?.started_at;
+  if (Number.isFinite(s)) return s;
+  if (typeof s === 'string') {
+    const parsed = Date.parse(s);
+    if (Number.isFinite(parsed)) return parsed / 1000;
+  }
+  return index;
+}
+
+function isExemptMergeIssue(issue) {
+  if (!issue || typeof issue !== 'object') return true;
+  if (issue.exempt === true) return true;
+  if (issue.status === 'ok' || issue.status === 'idle') return true;
+  if (issue.status === 'retained' && issue.reason === 'ignored_clash') return true;
+  return false;
+}
+
+function isUserOnlyMergeIssue(issue) {
+  if (!issue || typeof issue !== 'object') return false;
+  if (issue.userOnly === true) return true;
+  if (typeof issue.reason === 'string' && USER_ONLY_MERGE_REASONS.has(issue.reason)) return true;
+  return false;
+}
+
+/**
+ * Pure state machine: derives intent state strictly from jobs, dependencies, merge facts and user questions.
+ * Priority:
+ *   dropped(作废) > waiting_user(等你) > blocked(受阻) > reworking(返工中) >
+ *   running(执行中) > verifying(核验中) > queued(排队) > ready_to_merge(待合并) > done(完成)
+ */
+export function computeIntentState(intent, facts = {}) {
+  const jobs = Array.isArray(facts.jobs) ? facts.jobs.filter((j) => j && typeof j === 'object') : [];
+  const execJobsRaw = jobs.filter((j) => !j.context?.verification_of);
+  const verifyJobs = jobs.filter((j) => Boolean(j.context?.verification_of));
+
+  // Chronological order for exec jobs
+  const execJobs = execJobsRaw
+    .map((job, idx) => ({ job, order: jobStartOrder(job, idx), idx }))
+    .sort((a, b) => (a.order - b.order) || (a.idx - b.idx))
+    .map((x) => x.job);
+
+  // Build continuation / fallback lineages among execJobs
+  const byId = new Map();
+  for (const job of execJobs) {
+    if (job.job_id) byId.set(job.job_id, job);
+  }
+  const childrenOf = new Map();
+  for (const job of execJobs) {
+    const pid = parentJobIdOf(job);
+    if (pid && byId.has(pid) && pid !== job.job_id) {
+      if (!childrenOf.has(pid)) childrenOf.set(pid, []);
+      childrenOf.get(pid).push(job);
+    }
+  }
+
+  // Group into lineages rooted at jobs whose parent is not in execJobs
+  const lineages = [];
+  const visited = new Set();
+  const collectLineage = (root) => {
+    const chain = [];
+    const queue = [root];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      chain.push(cur);
+      for (const ch of childrenOf.get(cur.job_id) ?? []) {
+        if (!visited.has(ch)) queue.push(ch);
+      }
+    }
+    return chain;
+  };
+  for (const job of execJobs) {
+    const pid = parentJobIdOf(job);
+    if (!pid || !byId.has(pid) || pid === job.job_id) {
+      lineages.push(collectLineage(job));
+    }
+  }
+  for (const job of execJobs) {
+    if (!visited.has(job)) lineages.push(collectLineage(job));
+  }
+
+  let hasUnsupersededFailure = false;
+  let hasUnsupersededInvalid = false;
+  let hasUnsupersededCommitError = false;
+  let hasUnsupersededManualReview = false;
+  let hasUnsupersededNeedsChanges = false;
+  let hasAwaitingUserJob = false;
+  let maxLineageNeedsChanges = 0;
+  let unsupersededNeedsChangesCount = 0;
+  let passedTipCount = 0;
+  let activeLineageCount = 0;
+  const unreviewedTips = [];
+  const passedWriteTips = [];
+
+  for (const chain of lineages) {
+    // Filter out cancelled jobs when finding active tip; if all cancelled, lineage is inactive
+    const nonCancelled = chain.filter((j) => jobExecStatus(j) !== 'cancelled');
+    if (nonCancelled.length === 0) continue;
+    activeLineageCount += 1;
+    const tip = nonCancelled[nonCancelled.length - 1];
+    const tipStatus = jobExecStatus(tip);
+    const tipVer = tip.verification_status;
+    const passed = tipStatus === 'completed' && PASSING_VERIFICATION.has(tipVer);
+
+    if (passed) {
+      passedTipCount += 1;
+      if (tip.context?.write !== false) passedWriteTips.push(tip);
+      continue;
+    }
+
+    if (tipStatus === 'failed') hasUnsupersededFailure = true;
+    if (tip.worktree_commit_error) hasUnsupersededCommitError = true;
+    if (tip.needs_manual_review === true) hasUnsupersededManualReview = true;
+    if (tip.awaiting_user === true) hasAwaitingUserJob = true;
+    if (tipStatus === 'completed' && tipVer === 'invalid') hasUnsupersededInvalid = true;
+    if (tipStatus === 'completed' && (!tipVer || tipVer === 'unreviewed')) {
+      unreviewedTips.push(tip);
+    }
+
+    let lineageNc = 0;
+    for (const j of nonCancelled) {
+      if (j.verification_status === 'needs_changes') {
+        lineageNc += 1;
+      } else if (j.verification_status === 'invalid') {
+        hasUnsupersededInvalid = true;
+      }
+      if (j.needs_manual_review === true) hasUnsupersededManualReview = true;
+    }
+    if (lineageNc > 0) {
+      hasUnsupersededNeedsChanges = true;
+      unsupersededNeedsChangesCount += lineageNc;
+      if (lineageNc > maxLineageNeedsChanges) maxLineageNeedsChanges = lineageNc;
+    }
+  }
+
+  // Intent-wide consecutive needs_changes check (reset whenever a subsequent job passes)
+  let trailingNeedsChanges = 0;
+  for (const job of execJobs) {
+    if (jobExecStatus(job) === 'cancelled') continue;
+    if (job.verification_status === 'needs_changes') {
+      trailingNeedsChanges += 1;
+    } else if (PASSING_VERIFICATION.has(job.verification_status)) {
+      trailingNeedsChanges = 0;
+    }
+  }
+  const hasTwoConsecutiveNeedsChanges = maxLineageNeedsChanges >= 2 || trailingNeedsChanges >= 2;
+
+  const runningExecCount = execJobs.filter((j) => jobExecStatus(j) === 'running').length;
+  const runningVerifyJobs = verifyJobs.filter((j) => jobExecStatus(j) === 'running');
+  const activelyVerifiedTargets = new Set(runningVerifyJobs.map((j) => j.context?.verification_of).filter(Boolean));
+  const verifyingCount = runningVerifyJobs.length +
+    unreviewedTips.filter((j) => !j.job_id || !activelyVerifiedTargets.has(j.job_id)).length;
+
+  const job_counts = {
+    running: runningExecCount,
+    verifying: verifyingCount,
+    needs_changes: unsupersededNeedsChangesCount,
+    done: passedTipCount,
+  };
+
+  // 1. dropped (作废)
+  if (intent?.lifecycle === 'dropped') {
+    return { state: 'dropped', state_label: INTENT_STATE_LABELS.dropped, job_counts };
+  }
+
+  const activeMergeIssues = (Array.isArray(facts.mergeIssues) ? facts.mergeIssues : []).filter((i) => !isExemptMergeIssue(i));
+  const hasUserOnlyMergeBlock = activeMergeIssues.some(isUserOnlyMergeIssue);
+  const hasUnansweredQuestions = Array.isArray(facts.unansweredQuestions) && facts.unansweredQuestions.length > 0;
+
+  // 2. waiting_user (等你)
+  if (facts.waitingUser === true || hasUnansweredQuestions || hasUserOnlyMergeBlock || hasUnsupersededManualReview || hasAwaitingUserJob) {
+    return { state: 'waiting_user', state_label: INTENT_STATE_LABELS.waiting_user, job_counts };
+  }
+
+  // 3. blocked (受阻)
+  if (hasUnsupersededFailure || hasTwoConsecutiveNeedsChanges || hasUnsupersededInvalid || hasUnsupersededCommitError || activeMergeIssues.length > 0) {
+    return { state: 'blocked', state_label: INTENT_STATE_LABELS.blocked, job_counts };
+  }
+
+  // 4. reworking (返工中)
+  if (hasUnsupersededNeedsChanges) {
+    return { state: 'reworking', state_label: INTENT_STATE_LABELS.reworking, job_counts };
+  }
+
+  // 5. running (执行中)
+  if (runningExecCount > 0) {
+    return { state: 'running', state_label: INTENT_STATE_LABELS.running, job_counts };
+  }
+
+  // 6. verifying (核验中；含 #202 跳过自动核验但 verification_status 仍为 unreviewed 的写单)
+  if (runningVerifyJobs.length > 0 || unreviewedTips.length > 0) {
+    return { state: 'verifying', state_label: INTENT_STATE_LABELS.verifying, job_counts };
+  }
+
+  // 7. queued (排队：depends_on 未完成，或还没有任何单)
+  const deps = Array.isArray(intent?.depends_on) ? intent.depends_on : [];
+  const depStates = facts.dependencyStates;
+  const getDepState = (depId) => {
+    if (!depStates) return undefined;
+    if (depStates instanceof Map) return depStates.get(depId);
+    if (typeof depStates === 'object') return depStates[depId];
+    return undefined;
+  };
+  const hasUnfinishedDep = deps.some((depId) => {
+    const s = getDepState(depId);
+    return s !== 'done' && s !== 'dropped';
+  });
+  if (hasUnfinishedDep || activeLineageCount === 0) {
+    return { state: 'queued', state_label: INTENT_STATE_LABELS.queued, job_counts };
+  }
+
+  // Determine whether write commits are still not in main
+  let hasUnmergedCommits = false;
+  if (typeof facts.unmergedCommits === 'number') {
+    hasUnmergedCommits = facts.unmergedCommits > 0;
+  } else if (typeof facts.hasUnmergedCommits === 'boolean') {
+    hasUnmergedCommits = facts.hasUnmergedCommits;
+  } else if (typeof facts.commitsInMain === 'boolean') {
+    hasUnmergedCommits = !facts.commitsInMain;
+  } else if (passedWriteTips.some((j) => j.worktree_commit && j.merged_to_main === false)) {
+    hasUnmergedCommits = true;
+  }
+
+  // 8. ready_to_merge (待合并)
+  if (hasUnmergedCommits) {
+    return { state: 'ready_to_merge', state_label: INTENT_STATE_LABELS.ready_to_merge, job_counts };
+  }
+
+  // 9. done (完成)
+  return { state: 'done', state_label: INTENT_STATE_LABELS.done, job_counts };
+}
+
+export function computeAllIntentStates(intents, factsByIntent = {}) {
+  const list = Array.isArray(intents) ? intents : [];
+  const stateMap = new Map();
+  const resultMap = new Map();
+  const getFacts = (id) => (factsByIntent instanceof Map ? factsByIntent.get(id) : factsByIntent?.[id]) ?? {};
+
+  // Evaluate in dependency order (with cycle guard)
+  const remaining = new Set(list.map((i) => i.id));
+  const byId = new Map(list.map((i) => [i.id, i]));
+  const maxPasses = list.length + 1;
+  for (let pass = 0; pass < maxPasses && remaining.size > 0; pass++) {
+    let progressed = false;
+    for (const id of [...remaining]) {
+      const intent = byId.get(id);
+      const deps = Array.isArray(intent.depends_on) ? intent.depends_on : [];
+      const depsReady = deps.every((d) => !remaining.has(d));
+      if (!depsReady && pass < maxPasses - 1) continue;
+      const computed = computeIntentState(intent, { ...getFacts(id), dependencyStates: stateMap });
+      stateMap.set(id, computed.state);
+      resultMap.set(id, computed);
+      remaining.delete(id);
+      progressed = true;
+    }
+    if (!progressed) break;
+  }
+  return resultMap;
+}
+
+export function matchQuestionsToIntents(activeQuestionBatches, intents) {
+  const byIntent = new Map();
+  if (!Array.isArray(activeQuestionBatches) || activeQuestionBatches.length === 0) return byIntent;
+  const active = (Array.isArray(intents) ? intents : []).filter((i) => i.lifecycle === 'active');
+  if (active.length === 0) return byIntent;
+  const validIds = new Set(active.map((i) => i.id));
+  const push = (id, q) => {
+    if (!byIntent.has(id)) byIntent.set(id, []);
+    byIntent.get(id).push(q);
+  };
+
+  for (const batch of activeQuestionBatches) {
+    const questions = Array.isArray(batch?.questions) && batch.questions.length ? batch.questions : [batch];
+    for (const q of questions) {
+      if (!q || typeof q !== 'object') continue;
+      let matched = false;
+      const explicit = canonicalIntentId(q.intent_id ?? batch?.intent_id);
+      if (explicit && validIds.has(explicit)) {
+        push(explicit, q);
+        matched = true;
+      }
+      if (!matched) {
+        const text = [q.header, q.question, q.title, batch?.prompt].filter((s) => typeof s === 'string').join('\n');
+        const re = /目的\s*I?([1-9]\d*)(?=$|[\s：:，,。、)\]】])/gi;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+          const cid = `I${Number.parseInt(m[1], 10)}`;
+          if (validIds.has(cid)) {
+            push(cid, q);
+            matched = true;
+          }
+        }
+      }
+      if (!matched && active.length === 1) {
+        push(active[0].id, q);
+      }
+    }
+  }
+  return byIntent;
+}
+
+export function isCommitInBranch(repo, commit, baseBranch, cache = new Map(), signal = undefined) {
+  if (!repo || !commit || !baseBranch) return Promise.resolve(true);
+  const key = `${normPathKey(repo)}::${commit}::${baseBranch}`;
+  if (cache.has(key)) return cache.get(key);
+  if (!existsSync(repo)) {
+    const p = Promise.resolve(true);
+    cache.set(key, p);
+    return p;
+  }
+  const p = new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-c', 'core.longpaths=true', '-C', repo, 'merge-base', '--is-ancestor', commit, baseBranch],
+      { timeout: 5_000, windowsHide: true, signal, maxBuffer: 64 * 1024 },
+      (error) => {
+        if (!error) return resolve(true);
+        if (error.code === 1) return resolve(false);
+        // Any git error (e.g. invalid repo/branch): fail open to avoid false stuck state
+        resolve(true);
+      },
+    );
+  });
+  cache.set(key, p);
+  return p;
+}
+
+function readHandoverPredecessors(sessionId, stateDirectory, aliases) {
+  if (aliases && typeof aliases.predecessors === 'function') {
+    try {
+      const list = aliases.predecessors(sessionId);
+      if (Array.isArray(list)) return list;
+    } catch {}
+  }
+  const file = stateDirectory ? path.join(stateDirectory, 'handover.json') : '';
+  const parsed = readJsonFile(file, null);
+  const links = parsed?.links && typeof parsed.links === 'object' ? parsed.links : {};
+  const out = [];
+  const seen = new Set([sessionId]);
+  let cur = sessionId;
+  while (links[cur]?.from && !seen.has(links[cur].from)) {
+    const prev = links[cur].from;
+    seen.add(prev);
+    out.push(prev);
+    cur = prev;
+  }
+  return out;
+}
+
+function loadActiveQuestions(sessionId, { ctx, stateDirectory, dshHome } = {}) {
+  const projectionCache = ctx?.get?.('sessionProjectionCache');
+  const header = ctx?.get?.('sessions')?.get?.(sessionId)?.header ??
+    ctx?.get?.('agents')?.get?.(sessionId)?.session?.header ??
+    { id: sessionId };
+  if (projectionCache && typeof projectionCache.cachedSnapshot === 'function') {
+    try {
+      const snap = projectionCache.cachedSnapshot(header, ['userQuestions']);
+      const uq = snap?.values?.userQuestions;
+      if (Array.isArray(uq?.active)) return uq.active;
+      if (Array.isArray(uq?.questions?.active)) return uq.questions.active;
+    } catch {}
+  }
+  const home = (dshHome && existsSync(dshHome)) ? dshHome
+    : (process.env.DSH_HOME && existsSync(process.env.DSH_HOME)) ? process.env.DSH_HOME
+    : (stateDirectory && existsSync(path.join(path.resolve(stateDirectory, '..', '..', 'home'), 'storages')))
+      ? path.resolve(stateDirectory, '..', '..', 'home')
+      : '';
+  if (home) {
+    const parsed = readJsonFile(path.join(home, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`), null);
+    const active = parsed?.record?.rows?.userQuestions?.val?.questions?.active;
+    if (Array.isArray(active)) return active;
+  }
+  return [];
+}
+
+async function listSessionJobsAll(conductor, sessionId, predecessors, signal) {
+  if (!conductor || typeof conductor.list !== 'function') return [];
+  const all = [];
+  let offset = 0;
+  for (let pageNo = 0; pageNo < 5; pageNo++) {
+    const page = await conductor.list({
+      owner: sessionId,
+      ...(predecessors.length ? { also_owners: predecessors } : {}),
+      limit: 200,
+      offset,
+    }, signal);
+    const batch = Array.isArray(page?.jobs) ? page.jobs : [];
+    all.push(...batch);
+    if (page?.eof !== false || !Number.isFinite(page?.next_offset) || batch.length === 0) break;
+    offset = page.next_offset;
+  }
+  return all;
+}
+
+function latestUpdatedAtIso(intent, jobs) {
+  let maxMs = 0;
+  const pushIso = (val) => {
+    if (typeof val === 'string' && val.trim()) {
+      const ms = Date.parse(val);
+      if (Number.isFinite(ms) && ms > maxMs) maxMs = ms;
+    }
+  };
+  pushIso(intent.updated_at);
+  pushIso(intent.created_at);
+  for (const v of intent.verbatim ?? []) pushIso(v?.at);
+  for (const j of jobs ?? []) {
+    const ms = jobTimestampMs(j);
+    if (ms > maxMs) maxMs = ms;
+  }
+  return maxMs > 0 ? new Date(maxMs).toISOString() : (intent.updated_at || intent.created_at || new Date().toISOString());
+}
+
+/**
+ * Builds the API/tool response for a session's intents, aggregating jobs, merge health,
+ * worktree commits, and user questions across the handover chain.
+ */
+export async function buildSessionIntents({
+  sessionId,
+  stateDirectory = '',
+  intentStore = null,
+  mergeHealthStore = null,
+  aliases = null,
+  ctx = null,
+  conductor = null,
+  dshHome = '',
+  signal = undefined,
+  jobs: providedJobs = null,
+  activeQuestions: providedQuestions = null,
+  isCommitInBranchFn = isCommitInBranch,
+} = {}) {
+  const store = intentStore ?? createIntentStore(stateDirectory);
+  const predecessors = readHandoverPredecessors(sessionId, stateDirectory, aliases);
+  const chain = [sessionId, ...predecessors];
+  const chainSet = new Set(chain);
+  const resolved = store.resolve(sessionId, { aliases: { predecessors: () => predecessors } });
+  const intents = resolved.intents;
+
+  if (!intents.length) {
+    return { session_id: sessionId, intents: [] };
+  }
+
+  let jobs = Array.isArray(providedJobs) ? providedJobs : [];
+  if (!Array.isArray(providedJobs) && conductor) {
+    try {
+      jobs = await listSessionJobsAll(conductor, sessionId, predecessors, signal);
+    } catch {}
+  }
+
+  // Group jobs by effective intent_id (relink overrides context.routing.intent_id / context.intent_id)
+  const jobLinks = resolved.job_links ?? {};
+  const jobsByIntent = new Map();
+  const jobToIntent = new Map();
+  const jobById = new Map();
+  for (const job of jobs) {
+    if (job?.job_id) jobById.set(job.job_id, job);
+  }
+  const effectiveIntentOf = (job, depth = 0) => {
+    if (!job || depth > 10) return null;
+    if (job.job_id && Object.hasOwn(jobLinks, job.job_id)) return jobLinks[job.job_id];
+    const raw = job.context?.routing?.intent_id ?? job.context?.intent_id;
+    const cid = canonicalIntentId(raw);
+    if (cid) return cid;
+    // Verification jobs inherit from target job if not tagged directly
+    if (job.context?.verification_of && jobById.has(job.context.verification_of)) {
+      return effectiveIntentOf(jobById.get(job.context.verification_of), depth + 1);
+    }
+    // Continuations inherit from parent if not tagged directly
+    const pid = parentJobIdOf(job);
+    if (pid && jobById.has(pid)) {
+      return effectiveIntentOf(jobById.get(pid), depth + 1);
+    }
+    return null;
+  };
+  for (const job of jobs) {
+    const iid = effectiveIntentOf(job);
+    if (!iid) continue;
+    if (!jobsByIntent.has(iid)) jobsByIntent.set(iid, []);
+    jobsByIntent.get(iid).push(job);
+    if (job.job_id) jobToIntent.set(job.job_id, iid);
+  }
+
+  // Worktrees & merge health across the handover chain
+  const sessionWorktreesRaw = readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-worktrees.json') : '', {});
+  const wtByRepo = new Map();
+  for (const [key, entry] of Object.entries(sessionWorktreesRaw || {})) {
+    const sep = key.indexOf('::');
+    if (sep <= 0 || !entry || typeof entry !== 'object') continue;
+    const sid = key.slice(0, sep);
+    if (!chainSet.has(sid)) continue;
+    const rk = normPathKey(entry.repo);
+    if (rk && !wtByRepo.has(rk)) wtByRepo.set(rk, entry);
+  }
+
+  const healthEntries = mergeHealthStore
+    ? Object.values(mergeHealthStore.all() || {})
+    : Object.values(readJsonFile(stateDirectory ? path.join(stateDirectory, 'merge-health.json') : '', { entries: {} })?.entries || {});
+
+  const jobWorktreesRaw = readJsonFile(stateDirectory ? path.join(stateDirectory, 'job-worktrees.json') : '', { slots: {} });
+  const jobSlots = Object.values(jobWorktreesRaw?.slots && typeof jobWorktreesRaw.slots === 'object' ? jobWorktreesRaw.slots : {})
+    .filter((s) => s && typeof s === 'object');
+
+  const mergeIssuesByIntent = new Map();
+  const convIssuesByRepo = new Map();
+  const pushMergeIssue = (iid, issue) => {
+    if (!iid) return;
+    if (!mergeIssuesByIntent.has(iid)) mergeIssuesByIntent.set(iid, []);
+    mergeIssuesByIntent.get(iid).push(issue);
+  };
+
+  for (const entry of healthEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.sessionId && !chainSet.has(entry.sessionId)) continue;
+    if (!entry.sessionId) {
+      const rk = normPathKey(entry.repo);
+      if (!rk || !wtByRepo.has(rk)) continue;
+    }
+    const issue = { status: entry.status, reason: entry.reason ?? entry.status, repo: entry.repo, job_id: entry.job_id ?? null };
+    if (entry.intent_id && canonicalIntentId(entry.intent_id)) {
+      pushMergeIssue(canonicalIntentId(entry.intent_id), issue);
+    } else if (entry.job_id && jobToIntent.has(entry.job_id)) {
+      pushMergeIssue(jobToIntent.get(entry.job_id), issue);
+    } else if (entry.source === 'conversation_merge' && entry.repo) {
+      const rk = normPathKey(entry.repo);
+      if (!convIssuesByRepo.has(rk)) convIssuesByRepo.set(rk, []);
+      convIssuesByRepo.get(rk).push(issue);
+    }
+  }
+  // Supplement from live jobSlots for any job not in merge-health.json
+  for (const slot of jobSlots) {
+    if (!['conflict', 'merge_blocked', 'merge_error', 'retained'].includes(slot.status)) continue;
+    const sid = slot.session_owner;
+    if (sid && !chainSet.has(sid)) continue;
+    const iid = canonicalIntentId(slot.intent_id) ?? (slot.job_id ? jobToIntent.get(slot.job_id) : null);
+    if (!iid) continue;
+    const mapped = slot.status === 'merge_blocked' ? 'blocked' : slot.status === 'merge_error' ? 'error' : slot.status;
+    const reason = slot.retained_reason || (mapped === 'conflict' ? 'conflict' : slot.status);
+    const existing = mergeIssuesByIntent.get(iid) ?? [];
+    if (!existing.some((x) => x.job_id && x.job_id === slot.job_id && x.reason === reason)) {
+      pushMergeIssue(iid, { status: mapped, reason, repo: slot.repo, job_id: slot.job_id ?? null });
+    }
+  }
+
+  // Check commit ancestry for each intent's passing write jobs
+  const gitCache = new Map();
+  const unmergedByIntent = new Map();
+  const reposByIntent = new Map();
+  for (const intent of intents) {
+    const iJobs = jobsByIntent.get(intent.id) ?? [];
+    let unmergedCount = 0;
+    const repos = new Set();
+    for (const job of iJobs) {
+      if (job.context?.verification_of || job.context?.write === false) continue;
+      if (jobExecStatus(job) === 'cancelled') continue;
+      const repo = job.context?.routing?.worktree_repo ?? job.context?.worktree_repo ?? null;
+      const rk = repo ? normPathKey(repo) : '';
+      if (rk) repos.add(rk);
+      if (jobExecStatus(job) !== 'completed' || !PASSING_VERIFICATION.has(job.verification_status)) continue;
+      const commit = job.worktree_commit;
+      if (!commit) continue;
+      if (job.merged_to_main === false) {
+        unmergedCount += 1;
+        continue;
+      }
+      if (job.merged_to_main === true) continue;
+      const wt = rk ? wtByRepo.get(rk) : null;
+      const targetRepo = wt?.repo || repo;
+      const baseBranch = wt?.base_branch;
+      if (targetRepo && baseBranch) {
+        const inMain = await isCommitInBranchFn(targetRepo, commit, baseBranch, gitCache, signal);
+        if (inMain === false) unmergedCount += 1;
+      }
+    }
+    unmergedByIntent.set(intent.id, unmergedCount);
+    reposByIntent.set(intent.id, repos);
+  }
+
+  // Attach conversation-level merge issues to active intents with unmerged commits in that repo
+  // (fallback to active intents touching that repo only when no intent has tracked unmerged commits).
+  for (const [rk, issues] of convIssuesByRepo) {
+    const withUnmerged = intents.filter((i) => i.lifecycle === 'active' && (unmergedByIntent.get(i.id) ?? 0) > 0 && reposByIntent.get(i.id)?.has(rk));
+    const matchingIntents = withUnmerged.length
+      ? withUnmerged
+      : intents.filter((i) => i.lifecycle === 'active' && reposByIntent.get(i.id)?.has(rk));
+    for (const i of matchingIntents) {
+      for (const issue of issues) pushMergeIssue(i.id, issue);
+    }
+  }
+
+  // Match active user questions to intents
+  const activeQuestions = Array.isArray(providedQuestions)
+    ? providedQuestions
+    : loadActiveQuestions(sessionId, { ctx, stateDirectory, dshHome });
+  const questionsByIntent = matchQuestionsToIntents(activeQuestions, intents);
+
+  // Build facts per intent and run pure state computation
+  const factsByIntent = new Map();
+  for (const intent of intents) {
+    const iJobs = jobsByIntent.get(intent.id) ?? [];
+    const qs = questionsByIntent.get(intent.id) ?? [];
+    factsByIntent.set(intent.id, {
+      jobs: iJobs,
+      unmergedCommits: unmergedByIntent.get(intent.id) ?? 0,
+      mergeIssues: mergeIssuesByIntent.get(intent.id) ?? [],
+      unansweredQuestions: qs,
+      waitingUser: qs.length > 0,
+    });
+  }
+  const computed = computeAllIntentStates(intents, factsByIntent);
+
+  return {
+    session_id: sessionId,
+    intents: intents.map((intent) => {
+      const iJobs = jobsByIntent.get(intent.id) ?? [];
+      const c = computed.get(intent.id) ?? {
+        state: 'queued',
+        state_label: INTENT_STATE_LABELS.queued,
+        job_counts: { running: 0, verifying: 0, needs_changes: 0, done: 0 },
+      };
+      return {
+        id: intent.id,
+        tag: intent.tag,
+        state: c.state,
+        state_label: c.state_label,
+        verbatim: intent.verbatim.map((v) => ({ u: v.u, quote: v.quote, at: v.at })),
+        depends_on: [...intent.depends_on],
+        job_counts: c.job_counts,
+        updated_at: latestUpdatedAtIso(intent, iJobs),
+      };
+    }),
+  };
+}

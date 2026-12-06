@@ -5596,7 +5596,7 @@ def list_jobs(args):
                          **{key: (j["context"].get("routing") or {})[key] for key in (
                             "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_lock_base",
                             "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_lock_all",
-                            "worktree_verify_owner", "worktree_verify_slot")
+                            "worktree_verify_owner", "worktree_verify_slot", "intent_id")
                             if (j["context"].get("routing") or {}).get(key)}}
              if j.get("context") else None,
              # Changed files, so the plugin can tell which unverified jobs a new task builds on: the first 50, and past

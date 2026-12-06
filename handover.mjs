@@ -984,7 +984,7 @@ export async function forwardRetiredNotices({ agent, messages, aliases, jobs, re
 export async function handOver(ctx, deps, request) {
   const { aliases, sessionJobs, pendingOf, since, directory, deliverWaitMs = 8_000, autoContinue,
     disableAutoContinue: turnOffAutoContinue = true, autoMessage, sessionRead = () => false, contextDeadlineMs, workspaces = () => undefined, withRunningJobs = false,
-    loopx, summaryMinutes, summaryOptions, allowed = () => true, purposeStore } = deps;
+    loopx, summaryMinutes, summaryOptions, allowed = () => true, purposeStore, intentStore } = deps;
   const result = { status: 'refused', from: request.from ?? request.revert?.from, to: request.to ?? request.revert?.to ?? null, steps: {} };
   const refuse = (reason, extra = {}) => Object.assign(result, { status: 'refused', reason, ...extra });
   try { if (aliases.assertWritable) aliases.assertWritable(); else aliases.links(); }
@@ -1140,6 +1140,11 @@ export async function handOver(ctx, deps, request) {
   if (purposeStore) {
     try { inheritedPurpose = purposeStore.inherit(from, to, { aliases }); } catch {}
     if (inheritedPurpose) result.steps.purpose = 'inherited';
+  }
+  if (intentStore) {
+    let inheritedIntents = null;
+    try { inheritedIntents = intentStore.inherit(from, to, { aliases }); } catch {}
+    if (inheritedIntents) result.steps.intents = 'inherited';
   }
   // 继任会话进原会话的分组、排在它上方；新建的继任会话改成能看出来源的标题（在交接单送达前设，免得被自动标题覆盖）。
   const placed = await placeInWorkspace(workspaces(), from, to);

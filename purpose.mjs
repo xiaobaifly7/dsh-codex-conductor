@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 const { writeJsonAtomic } = await import(new URL(`./handover.mjs${new URL(import.meta.url).search}`, import.meta.url));
+const { createIntentStore, buildSessionIntents } = await import(new URL(`./intent.mjs${new URL(import.meta.url).search}`, import.meta.url));
 
 export const PURPOSE_MAX_CHARS = 18;
 export const HANDOFF_PREFIX_RE = /^(?:\[(?:交接←|已交接→)[^\]]+\]\s*)+/;
@@ -511,6 +512,7 @@ function readHandoverLinks(stateDirectory, aliases) {
 export async function buildWorkspaceOverview({
   stateDirectory = '',
   purposeStore = null,
+  intentStore = null,
   mergeHealthStore = null,
   aliases = null,
   ctx = null,
@@ -519,6 +521,7 @@ export async function buildWorkspaceOverview({
   days = null,
   signal = undefined,
   revCountFn = gitRevCount,
+  isCommitInBranchFn = undefined,
 } = {}) {
   const home = resolveDshHome({ dshHome, stateDirectory, ctx });
   const projcacheDir = home ? path.join(home, 'storages', 'session_projcache', 'sessions') : '';
@@ -641,11 +644,17 @@ export async function buildWorkspaceOverview({
     } catch {}
   }
 
-  // Ensure sessions with recorded purposes or open worktrees are also represented
+  // Ensure sessions with recorded purposes, intents or open worktrees are also represented
   const allPurposes = purposeStore ? purposeStore.all() : readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-purposes.json') : '', {});
   for (const [sid, pEntry] of Object.entries(allPurposes || {})) {
     if (!sessionHeaders.has(sid) && SESSION_ID_RE.test(sid)) {
       sessionHeaders.set(sid, { id: sid, cwd: pEntry?.project || '', createdAt: Date.parse(pEntry?.updatedAt || 0) || 0 });
+    }
+  }
+  const allIntents = intentStore ? intentStore.all() : readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-intents.json') : '', {});
+  for (const [sid, iEntry] of Object.entries(allIntents || {})) {
+    if (!sessionHeaders.has(sid) && SESSION_ID_RE.test(sid) && Array.isArray(iEntry?.intents) && iEntry.intents.length) {
+      sessionHeaders.set(sid, { id: sid, cwd: '', createdAt: Date.parse(iEntry?.updatedAt || 0) || 0 });
     }
   }
   for (const [sid, entries] of swBySession) {
@@ -766,17 +775,25 @@ export async function buildWorkspaceOverview({
       }
       return null;
     })();
+    const recordedIntentsEntry = (() => {
+      for (const cid of chain) {
+        const entry = allIntents?.[cid];
+        if (entry && Array.isArray(entry.intents) && entry.intents.length > 0) return entry;
+      }
+      return null;
+    })();
     const hasOpenWt = wtList.some((w) => w.status === 'open');
     const issues = [...(healthByTip.get(sid) ?? [])];
-    if (isBlank && !recordedPurpose && !hasOpenWt && runningJobs === 0 && !liveRunning && issues.length === 0) {
+    if (isBlank && !recordedPurpose && !recordedIntentsEntry && !hasOpenWt && runningJobs === 0 && !liveRunning && issues.length === 0) {
       continue;
     }
 
     // Updated timestamp
     const lastPromptAt = Number(meta?.lastPromptAt) || 0;
     const purposeAt = Date.parse(recordedPurpose?.updatedAt || 0) || 0;
+    const intentsAt = Date.parse(recordedIntentsEntry?.updatedAt || 0) || 0;
     const headerAt = Number(header.createdAt) || Number(header._mtimeMs) || 0;
-    const updatedAt = Math.max(lastPromptAt, purposeAt, headerAt);
+    const updatedAt = Math.max(lastPromptAt, purposeAt, intentsAt, headerAt);
     if (cutoffMs && updatedAt > 0 && updatedAt < cutoffMs && runningJobs === 0 && !liveRunning && !hasOpenWt && issues.length === 0) {
       continue;
     }
@@ -907,6 +924,25 @@ export async function buildWorkspaceOverview({
     const resolvedParentId = rawParentId ? latestTipOf(rawParentId) : null;
     const parentId = resolvedParentId && resolvedParentId !== sid ? resolvedParentId : null;
 
+    let intentsSummary = [];
+    if (recordedIntentsEntry) {
+      try {
+        const snapshot = await buildSessionIntents({
+          sessionId: sid,
+          stateDirectory,
+          intentStore: intentStore ?? createIntentStore(stateDirectory),
+          mergeHealthStore,
+          aliases: { predecessors: () => preds },
+          ctx,
+          conductor,
+          dshHome: home,
+          signal,
+          ...(isCommitInBranchFn ? { isCommitInBranchFn } : {}),
+        });
+        intentsSummary = snapshot.intents.map(({ id, tag, state }) => ({ id, tag, state }));
+      } catch {}
+    }
+
     conversations.push({
       session_id: sid,
       purpose,
@@ -919,6 +955,7 @@ export async function buildWorkspaceOverview({
       goal_phase: waitInfo.goalPhase,
       unmerged_commits: unmergedCommits,
       merge_health: mergeHealth,
+      intents: intentsSummary,
       parentId: parentId || null,
       predecessors: preds,
       project: project || '(未分组)',
