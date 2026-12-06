@@ -4761,3 +4761,65 @@ test('perJob broken slot (non-hardlink file): reconcileJobSlots keeps retained, 
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
+
+test('narrowing #4 (retained slot with finished job_id but active runner job in slot.path): reconcileJobSlots must not clean broken slot while another runner job is running in slot.path', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-narrow-active-slot-');
+  try {
+    const stateDir = path.join(base, 'state');
+    writeFileSync(path.join(root, '.gitignore'), '*.bin\n*.asar\n');
+    mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'orig-asar-1\n');
+    git(root, 'add', '.gitignore', '409-work/gates-before/config.yaml');
+    git(root, 'commit', '-q', '-m', 'ignore asar');
+
+    const caller = { agent: { id: 'session-na000001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'merged-from-j1\n');
+    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'j1');
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const slot1Path = data.slots[k1].path;
+    rmSync(path.join(slot1Path, '.git'), { force: true });
+    rmSync(path.join(slot1Path, '.gitignore'), { force: true });
+    rmSync(path.join(slot1Path, 'src'), { recursive: true, force: true });
+    rmSync(path.join(slot1Path, '409-work', 'gates-before', 'config.yaml'), { force: true });
+
+    data.slots[k1] = {
+      ...data.slots[k1],
+      status: 'retained',
+      retained_reason: 'ignored_clash',
+      merge_status: 'merged',
+      owner: 'j-old-finished',
+      job_id: j1.job_id,
+      branch: null,
+    };
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    // Another runner job is actively running inside slot1Path while slot.job_id (j1) is already completed!
+    h.stateJobs.set('job-active-in-slot', {
+      job_id: 'job-active-in-slot',
+      status: 'running',
+      execution_status: 'running',
+      cwd: slot1Path,
+      context: { owner: caller.agent.id, worktree_path: slot1Path },
+    });
+
+    await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+
+    assert.equal(existsSync(slot1Path), true, 'broken slot directory MUST NOT be cleaned while another runner job is active in slot.path');
+    const afterSlots = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots);
+    assert.ok(afterSlots.find(s => s.slot_id === '_j/1'), 'slot record MUST remain while another runner job is active in slot.path');
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
