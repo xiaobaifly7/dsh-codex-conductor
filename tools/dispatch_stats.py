@@ -62,10 +62,20 @@
     - 统计执行端 `events.jsonl` 中 `type="agy.progress", event="step_update", tool="update_steps"`。
     - 样本为具备 `update_steps_events` 的已完成 Gemini 单；有 `step_index` 时同时报去重 `update_steps_calls`。
 
-11. 返工率 (Rework Rate)
+11. 返工率与自阻率 (Rework Rate & Self-Blocked)
     - 返工链对齐 `closeout.mjs:462-485`：排除 `verify` 与 `infra_failure` 的执行单，按 `(started_at, job_id)`
       升序，沿 `parent_job_id` 或同 `thread_id` 更早单关联（排除在自身 `speculative_on` 中的上游）。
-    - 返工单占比 = 非链首执行单数 / 非基建失败执行单总数。
+    - 总续接/返工占比 (`rework_job_rate`) = 非链首执行单数 / 非基建失败执行单总数，并拆分为两类：
+      * **真返工 (`true_rework_rate`)**：前驱满足以下任一条件：(a) 规划器 `codex_review` 存在
+        `needs_changes`；(b) 无 `codex_review` 但前驱对应已完成 `verify` 核验单 `criteria_counts.not_met > 0`；
+        (c) 无 `codex_review` 与 `verify` 结论时，前驱自身 `criteria_counts.not_met > 0` 或同链上游被
+        `needs_changes` 打回且未被后续 `verified`/`accepted_deviations` 结单。分母 = 非基建失败执行单总数。
+      * **非打回续接 (`continuation_rate`)**：前驱经规划器 `codex_review` 结单为 `verified` 或
+        `accepted_deviations`（且无 `needs_changes`），或无 `codex_review` 但前驱对应已完成 `verify`
+        核验单全过（`not_met == 0` 且 `blocked == 0`）之后的续接单。分母 = 非基建失败执行单总数。
+      * 若早期历史记录既无 `codex_review` 也无 `verify`/`not_met`，归入 `unclassified_rework_jobs`。
+    - **自阻率 (`self_blocked_rate` / `self_blocked%`)**：判定依据 = 窗口内已完成执行单（`job_kind != "verify"`
+      且 `status == "completed"`）中自身报告 `criteria_counts.blocked > 0` 的单数 / 窗口内已完成执行单总数。
     - 平均返工轮次 = `(非基建失败执行单总数 - 链数) / 链数`。
     - 核验打回率 = 首次 review 为 `needs_changes` 的执行单数 / 窗口内有 review 记录的执行单数。
 
@@ -954,8 +964,75 @@ def compute_concurrency_section(all_jobs: list[dict], win_jobs: list[dict], win_
     }
 
 
+def _classify_rework_predecessor(
+    job_id: str,
+    pred_id: str | None,
+    chain_root: str,
+    chain_members: dict[str, list[dict]],
+    jobs_by_id: dict[str, dict],
+    reviews_by_job: dict[str, list[dict]],
+    verifies_by_target: dict[str, list[dict]],
+) -> str:
+    """Classify a non-root chained exec job as 'true_rework', 'continuation', or 'unclassified'.
+
+    Priority:
+    1. Planner codex_review on predecessor: any 'needs_changes' -> true_rework;
+       else any 'verified' or 'accepted_deviations' -> continuation.
+    2. Completed verify job for predecessor (when no codex_review exists):
+       any criteria_counts.not_met > 0 -> true_rework;
+       else any clean verify (not_met == 0 and blocked == 0) -> continuation.
+    3. Predecessor's own criteria_counts.not_met > 0 -> true_rework.
+    4. Unresolved upstream needs_changes in the same chain (walking backwards before job_id,
+       stopping if an intermediate ancestor was cleared by verified/accepted_deviations) -> true_rework.
+    5. Otherwise -> unclassified.
+    """
+    if not pred_id:
+        return "unclassified"
+
+    revs = reviews_by_job.get(pred_id)
+    if revs:
+        if any(r.get("status") == "needs_changes" for r in revs):
+            return "true_rework"
+        if any(r.get("status") in ("verified", "accepted_deviations") for r in revs):
+            return "continuation"
+
+    vers = verifies_by_target.get(pred_id) or []
+    if vers:
+        if any(
+            isinstance(v.get("criteria_counts"), dict) and (v["criteria_counts"].get("not_met") or 0) > 0
+            for v in vers
+        ):
+            return "true_rework"
+        if any(
+            isinstance(v.get("criteria_counts"), dict)
+            and (v["criteria_counts"].get("not_met") or 0) == 0
+            and (v["criteria_counts"].get("blocked") or 0) == 0
+            for v in vers
+        ):
+            return "continuation"
+
+    pred_job = jobs_by_id.get(pred_id)
+    if pred_job:
+        pcc = pred_job.get("criteria_counts")
+        if isinstance(pcc, dict) and (pcc.get("not_met") or 0) > 0:
+            return "true_rework"
+
+    members = chain_members.get(chain_root, [])
+    idx = next((i for i, m in enumerate(members) if m["job_id"] == job_id), len(members))
+    for m in reversed(members[:idx]):
+        mrevs = reviews_by_job.get(m["job_id"])
+        if not mrevs:
+            continue
+        if any(r.get("status") == "needs_changes" for r in mrevs):
+            return "true_rework"
+        if any(r.get("status") in ("verified", "accepted_deviations") for r in mrevs):
+            break
+
+    return "unclassified"
+
+
 def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: list[dict]) -> dict:
-    """Compute rework job ratio, chain rework rounds, and first-review rejection rate."""
+    """Compute rework split (true_rework vs continuation), self_blocked%, chain rounds, and review rejection."""
     # Build chains across all non-verify, non-infra exec jobs so cross-window parents resolve accurately.
     all_exec = [
         j for j in all_jobs
@@ -963,7 +1040,18 @@ def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: 
     ]
     all_exec.sort(key=lambda j: (j.get("started_at") or j.get("finished_at") or 0.0, j["job_id"]))
 
+    jobs_by_id = {j["job_id"]: j for j in all_jobs if j.get("job_id")}
+    reviews_by_job: dict[str, list[dict]] = defaultdict(list)
+    for r in reviews:
+        reviews_by_job[r["job_id"]].append(r)
+
+    verifies_by_target: dict[str, list[dict]] = defaultdict(list)
+    for j in all_jobs:
+        if j.get("job_kind") == "verify" and j.get("verification_of") and j.get("status") == "completed":
+            verifies_by_target[j["verification_of"]].append(j)
+
     job_chain: dict[str, str] = {}
+    pred_of: dict[str, str] = {}
     thread_chain: dict[str, tuple[str, float]] = {}  # thread_id -> (chain_root, first_started_at)
     chain_members: dict[str, list[dict]] = defaultdict(list)
 
@@ -975,25 +1063,58 @@ def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: 
         started = j.get("started_at") or j.get("finished_at") or 0.0
 
         root = None
+        pred = None
         if parent and parent in job_chain and parent not in spec:
             candidate = job_chain[parent]
             # Make sure none of the chain members are in speculative_on
             if not any(m["job_id"] in spec for m in chain_members[candidate]):
                 root = candidate
+                pred = parent
         if root is None and tid and tid in thread_chain:
             candidate, first_s = thread_chain[tid]
             if started > first_s and not any(m["job_id"] in spec for m in chain_members[candidate]):
                 root = candidate
+                pred = chain_members[candidate][-1]["job_id"]
         if root is None:
             root = jid
         job_chain[jid] = root
+        if pred is not None:
+            pred_of[jid] = pred
         chain_members[root].append(j)
         if tid and tid not in thread_chain:
             thread_chain[tid] = (root, started)
 
     win_ids = {j["job_id"] for j in win_jobs}
     win_exec = [j for j in win_jobs if j.get("job_kind") != "verify" and not j.get("infra_failure")]
-    rework_jobs = sum(1 for j in win_exec if job_chain.get(j["job_id"]) != j["job_id"])
+    rework_jobs = 0
+    true_rework_jobs = 0
+    continuation_jobs = 0
+    unclassified_rework_jobs = 0
+    for j in win_exec:
+        jid = j["job_id"]
+        root = job_chain.get(jid)
+        if root is None or root == jid:
+            continue
+        rework_jobs += 1
+        kind = _classify_rework_predecessor(
+            jid, pred_of.get(jid), root, chain_members, jobs_by_id, reviews_by_job, verifies_by_target,
+        )
+        if kind == "true_rework":
+            true_rework_jobs += 1
+        elif kind == "continuation":
+            continuation_jobs += 1
+        else:
+            unclassified_rework_jobs += 1
+
+    # Self-blocked rate: completed exec jobs whose own report marked criteria_counts.blocked > 0.
+    win_exec_completed = [
+        j for j in win_jobs
+        if j.get("job_kind") != "verify" and j.get("status") == "completed"
+    ]
+    self_blocked_jobs = sum(
+        1 for j in win_exec_completed
+        if isinstance(j.get("criteria_counts"), dict) and (j["criteria_counts"].get("blocked") or 0) > 0
+    )
 
     # Chains closing in the window: chains whose last member is in win_ids.
     closing_chains = []
@@ -1004,9 +1125,6 @@ def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: 
     mean_rework_rounds = ((closing_jobs_total - len(closing_chains)) / len(closing_chains)) if closing_chains else None
 
     # First-review rejection rate for exec jobs in window.
-    reviews_by_job: dict[str, list[dict]] = defaultdict(list)
-    for r in reviews:
-        reviews_by_job[r["job_id"]].append(r)
     reviewed_exec = 0
     first_rejected = 0
     for j in win_exec:
@@ -1047,6 +1165,15 @@ def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: 
         "exec_non_infra_jobs": len(win_exec),
         "rework_jobs": rework_jobs,
         "rework_job_rate": (rework_jobs / len(win_exec)) if win_exec else None,
+        "true_rework_jobs": true_rework_jobs,
+        "true_rework_rate": (true_rework_jobs / len(win_exec)) if win_exec else None,
+        "continuation_jobs": continuation_jobs,
+        "continuation_rate": (continuation_jobs / len(win_exec)) if win_exec else None,
+        "unclassified_rework_jobs": unclassified_rework_jobs,
+        "exec_completed_jobs": len(win_exec_completed),
+        "self_blocked_jobs": self_blocked_jobs,
+        "self_blocked_rate": (self_blocked_jobs / len(win_exec_completed)) if win_exec_completed else None,
+        "self_blocked_definition": "completed exec jobs with criteria_counts.blocked > 0 / completed exec jobs",
         "closing_chains": len(closing_chains),
         "closing_chain_jobs": closing_jobs_total,
         "mean_rework_rounds": round(mean_rework_rounds, 3) if mean_rework_rounds is not None else None,
@@ -1326,6 +1453,12 @@ def compute_window_summary(
         "queue_covered_n": queue["any_wait"]["covered_n"],
         "queue_wait_total_s": queue["any_wait"]["total_wait_s"],
         "rework_job_rate": rework["rework_job_rate"],
+        "true_rework_jobs": rework["true_rework_jobs"],
+        "true_rework_rate": rework["true_rework_rate"],
+        "continuation_jobs": rework["continuation_jobs"],
+        "continuation_rate": rework["continuation_rate"],
+        "self_blocked_jobs": rework["self_blocked_jobs"],
+        "self_blocked_rate": rework["self_blocked_rate"],
         "verify_rejection_rate": rework["verify_rejection_rate"],
         "risk_tier_sample_pass_rate": rework["risk_tier_sample_pass_rate"],
         "inflight_peak": conc["overall_inflight"]["peak"],
@@ -1444,6 +1577,9 @@ def compute_compare(all_jobs: list[dict], reviews: list[dict], compare_args: lis
         ("non_infra_failure_rate", "Non-infra failure rate", "pct"),
         ("queue_trigger_rate", "Queue trigger rate", "pct"),
         ("rework_job_rate", "Rework job rate", "pct"),
+        ("true_rework_rate", "True rework rate", "pct"),
+        ("continuation_rate", "Continuation rate", "pct"),
+        ("self_blocked_rate", "Self-blocked rate", "pct"),
         ("verify_rejection_rate", "Verify rejection rate", "pct"),
         ("risk_tier_sample_pass_rate", "riskTier sample pass rate", "pct"),
         ("inflight_active_avg", "In-flight active avg conc", "float"),
@@ -1534,7 +1670,7 @@ def build_report(
 
 def _render_table(title: str, columns: list[tuple[str, str]], rows: list[list[str]], *, plain: bool = False) -> None:
     if HAS_RICH and not plain:
-        console = Console(width=160)
+        console = Console(width=180)
         table = Table(title=title, box=box.SIMPLE_HEAVY, show_lines=False)
         for name, justify in columns:
             table.add_column(name, justify=justify)
@@ -1575,7 +1711,7 @@ def render_report(report: dict, *, plain: bool = False) -> None:
             ("Window", "left"), ("Total", "right"), ("Comp", "right"), ("Exec", "right"), ("Ver", "right"),
             ("Exec Wall p50/p90", "right"), ("Exec Pure p50/p90", "right"),
             ("Ver Wall p50/p90", "right"), ("Comp/ActHr", "right"), ("Fail%", "right"),
-            ("Queue%", "right"), ("Rework%", "right"), ("Conc Avg/Pk", "right"),
+            ("Queue%", "right"), ("TrueRw%", "right"), ("Cont%", "right"), ("SelfBlk%", "right"), ("Conc Avg/Pk", "right"),
         ],
         [
             [
@@ -1586,7 +1722,9 @@ def render_report(report: dict, *, plain: bool = False) -> None:
                 fmt_num(o["completed_per_active_hour"], 2),
                 fmt_pct(o["failure_rate"]),
                 fmt_pct(o["queue_trigger_rate"]),
-                fmt_pct(o["rework_job_rate"]),
+                fmt_pct(o["true_rework_rate"]),
+                fmt_pct(o["continuation_rate"]),
+                fmt_pct(o["self_blocked_rate"]),
                 f"{fmt_num(o['inflight_active_avg'], 2)}/{o['inflight_peak']}",
             ]
             for o in report["overviews"]
@@ -1625,7 +1763,8 @@ def render_report(report: dict, *, plain: bool = False) -> None:
             [
                 ("Day", "left"), ("Tot", "right"), ("Comp", "right"), ("ActHr", "right"), ("Comp/ActHr", "right"),
                 ("Exec Wall p50/p90", "right"), ("Exec Pure p50/p90", "right"),
-                ("Ver Wall p50/p90", "right"), ("Fail%", "right"), ("Rework%", "right"), ("Conc Act/Pk", "right"),
+                ("Ver Wall p50/p90", "right"), ("Fail%", "right"), ("TrueRw%", "right"), ("Cont%", "right"),
+                ("SelfBlk%", "right"), ("Conc Act/Pk", "right"),
             ],
             [
                 [
@@ -1634,7 +1773,8 @@ def render_report(report: dict, *, plain: bool = False) -> None:
                     f"{fmt_num(d['exec_wall_p50_s'])}/{fmt_num(d['exec_wall_p90_s'])}",
                     f"{fmt_num(d['exec_pure_p50_s'])}/{fmt_num(d['exec_pure_p90_s'])}",
                     f"{fmt_num(d['verify_wall_p50_s'])}/{fmt_num(d['verify_wall_p90_s'])}",
-                    fmt_pct(d["failure_rate"]), fmt_pct(d["rework_job_rate"]),
+                    fmt_pct(d["failure_rate"]), fmt_pct(d["true_rework_rate"]),
+                    fmt_pct(d["continuation_rate"]), fmt_pct(d["self_blocked_rate"]),
                     f"{fmt_num(d['inflight_active_avg'], 2)}/{d['inflight_peak']}",
                 ]
                 for d in report["daily"]
@@ -1748,8 +1888,14 @@ def render_report(report: dict, *, plain: bool = False) -> None:
              f"n={fmt_n(u['events_covered_n'])}/{u['gemini_completed_total']}, p50={fmt_num(u['events_p50'])}, p90={fmt_num(u['events_p90'])}, >4={fmt_pct(u['events_gt4_rate'])}"],
             ["update_steps_calls (dedup)", fmt_num(u["calls_mean"], 2),
              f"n={fmt_n(u['calls_covered_n'])}, p50={fmt_num(u['calls_p50'])}, >2={fmt_pct(u['calls_gt2_rate'])}"],
-            ["Rework job rate (non-infra exec)", fmt_pct(rw["rework_job_rate"]),
-             f"{rw['rework_jobs']}/{rw['exec_non_infra_jobs']} exec jobs"],
+            ["Rework job rate (all chained)", fmt_pct(rw["rework_job_rate"]),
+             f"{rw['rework_jobs']}/{rw['exec_non_infra_jobs']} exec jobs (unclassified={rw['unclassified_rework_jobs']})"],
+            ["True rework rate (rejected)", fmt_pct(rw["true_rework_rate"]),
+             f"{rw['true_rework_jobs']}/{rw['exec_non_infra_jobs']} exec jobs (pred needs_changes/not_met or codex_review reject)"],
+            ["Continuation rate (post-OK)", fmt_pct(rw["continuation_rate"]),
+             f"{rw['continuation_jobs']}/{rw['exec_non_infra_jobs']} exec jobs (pred verified/accepted_deviations)"],
+            ["Self-blocked rate (self_blocked%)", fmt_pct(rw["self_blocked_rate"]),
+             f"{rw['self_blocked_jobs']}/{rw['exec_completed_jobs']} completed exec jobs (criteria_counts.blocked > 0)"],
             ["Mean rework rounds / chain", fmt_num(rw["mean_rework_rounds"], 2),
              f"{rw['closing_chain_jobs']} jobs across {rw['closing_chains']} closing chains"],
             ["Verify rejection rate (1st review)", fmt_pct(rw["verify_rejection_rate"]),
@@ -1914,7 +2060,7 @@ def run_selftest() -> None:
         jobs, reviews, meta = load_metrics(metrics_dir)
         assert len(jobs) == 6 and len(reviews) == 2 and meta["malformed_lines"] == 1
 
-        # Verify Window A concurrency, rework, p50
+        # Verify Window A concurrency, rework split, self_blocked, p50
         rep_a = build_report(jobs, reviews, {}, now_ts=t_a + 3600.0, since_ts=t_a, until_ts=t_a + 3600.0, by="hour")
         assert rep_a["window_summary"]["completed"] == 2
         assert rep_a["window_summary"]["exec_wall_p50_s"] == 200.0
@@ -1923,7 +2069,81 @@ def run_selftest() -> None:
         assert abs(rep_a["concurrency"]["overall_inflight"]["active_avg"] - round(400.0 / 300.0, 3)) < 1e-6
         assert rep_a["rework"]["rework_jobs"] == 1
         assert abs(rep_a["rework"]["rework_job_rate"] - 0.5) < 1e-9
+        assert rep_a["rework"]["true_rework_jobs"] == 1
+        assert abs(rep_a["rework"]["true_rework_rate"] - 0.5) < 1e-9
+        assert rep_a["rework"]["continuation_jobs"] == 0
+        assert abs(rep_a["rework"]["continuation_rate"] - 0.0) < 1e-9
+        assert rep_a["rework"]["self_blocked_jobs"] == 0
+        assert abs(rep_a["rework"]["self_blocked_rate"] - 0.0) < 1e-9
         assert abs(rep_a["rework"]["verify_rejection_rate"] - 1.0) < 1e-9
+
+        # Verify split of true_rework vs continuation & self_blocked across all branches
+        t_c = parse_local_ts("2026-12-06T10:00:00")
+        split_jobs = [
+            # Chain 1: root1 (codex_review needs_changes, later closed accepted_deviations; self blocked=1) -> child1 (true_rework)
+            {"schema_v": 1, "job_id": "20261206-100000-aa0001", "source": "live", "owner": "s", "job_kind": "exec",
+             "status": "completed", "infra_failure": False, "dispatcher_version": "0.9.247",
+             "started_at": t_c, "finished_at": t_c + 10.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 1, "not_met": 0, "blocked": 1}},
+            {"schema_v": 1, "job_id": "20261206-100020-aa0002", "source": "live", "owner": "s", "job_kind": "exec",
+             "parent_job_id": "20261206-100000-aa0001", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "started_at": t_c + 20.0, "finished_at": t_c + 30.0,
+             "wall_duration_s": 10.0, "criteria_counts": {"met": 2, "not_met": 0, "blocked": 0}},
+            # Chain 2: root2 (verified) -> child2 (continuation) -> child2b (after accepted_deviations -> continuation)
+            {"schema_v": 1, "job_id": "20261206-100100-bb0001", "source": "live", "owner": "s", "job_kind": "exec",
+             "status": "completed", "infra_failure": False, "dispatcher_version": "0.9.247",
+             "started_at": t_c + 60.0, "finished_at": t_c + 70.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            {"schema_v": 1, "job_id": "20261206-100120-bb0002", "source": "live", "owner": "s", "job_kind": "exec",
+             "parent_job_id": "20261206-100100-bb0001", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "started_at": t_c + 80.0, "finished_at": t_c + 90.0,
+             "wall_duration_s": 10.0, "criteria_counts": {"met": 2, "not_met": 0, "blocked": 1}},
+            {"schema_v": 1, "job_id": "20261206-100140-bb0003", "source": "live", "owner": "s", "job_kind": "exec",
+             "parent_job_id": "20261206-100120-bb0002", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "started_at": t_c + 100.0, "finished_at": t_c + 110.0,
+             "wall_duration_s": 10.0, "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            # Chain 3: root3 (no review, verify job has not_met=1) -> child3 (true_rework)
+            {"schema_v": 1, "job_id": "20261206-100200-cc0001", "source": "live", "owner": "s", "job_kind": "exec",
+             "status": "completed", "infra_failure": False, "dispatcher_version": "0.9.247",
+             "started_at": t_c + 120.0, "finished_at": t_c + 130.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            {"schema_v": 1, "job_id": "20261206-100210-cc00v1", "source": "live", "owner": "s", "job_kind": "verify",
+             "write": False, "verification_of": "20261206-100200-cc0001", "status": "completed",
+             "infra_failure": False, "dispatcher_version": "0.9.247",
+             "started_at": t_c + 131.0, "finished_at": t_c + 135.0, "wall_duration_s": 4.0,
+             "criteria_counts": {"met": 2, "not_met": 1, "blocked": 0}},
+            {"schema_v": 1, "job_id": "20261206-100220-cc0002", "source": "live", "owner": "s", "job_kind": "exec",
+             "parent_job_id": "20261206-100200-cc0001", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "started_at": t_c + 140.0, "finished_at": t_c + 150.0,
+             "wall_duration_s": 10.0, "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+        ]
+        split_reviews = [
+            {"schema_v": 1, "job_id": "20261206-100000-aa0001", "source": "live",
+             "reviewed_at": t_c + 15.0, "reviewer": "s", "status": "needs_changes", "review_index": 1},
+            {"schema_v": 1, "job_id": "20261206-100000-aa0001", "source": "live",
+             "reviewed_at": t_c + 35.0, "reviewer": "s", "status": "accepted_deviations", "review_index": 2},
+            {"schema_v": 1, "job_id": "20261206-100100-bb0001", "source": "live",
+             "reviewed_at": t_c + 75.0, "reviewer": "s", "status": "verified", "review_index": 1},
+            {"schema_v": 1, "job_id": "20261206-100120-bb0002", "source": "live",
+             "reviewed_at": t_c + 95.0, "reviewer": "s", "status": "accepted_deviations", "review_index": 1},
+        ]
+        rep_split = build_report(
+            split_jobs, split_reviews, {}, now_ts=t_c + 3600.0, since_ts=t_c, until_ts=t_c + 3600.0, by="day",
+        )
+        rw_s = rep_split["rework"]
+        # 7 exec completed jobs: 4 chained (2 true_rework: aa0002, cc0002; 2 continuation: bb0002, bb0003); 2 self_blocked (aa0001, bb0002)
+        assert rw_s["exec_non_infra_jobs"] == 7
+        assert rw_s["rework_jobs"] == 4
+        assert rw_s["true_rework_jobs"] == 2
+        assert rw_s["continuation_jobs"] == 2
+        assert rw_s["unclassified_rework_jobs"] == 0
+        assert abs(rw_s["true_rework_rate"] - 2 / 7) < 1e-9
+        assert abs(rw_s["continuation_rate"] - 2 / 7) < 1e-9
+        assert rw_s["self_blocked_jobs"] == 2
+        assert abs(rw_s["self_blocked_rate"] - 2 / 7) < 1e-9
+        assert abs(rep_split["overviews"][0]["true_rework_rate"] - 2 / 7) < 1e-9
+        assert abs(rep_split["overviews"][0]["continuation_rate"] - 2 / 7) < 1e-9
+        assert abs(rep_split["overviews"][0]["self_blocked_rate"] - 2 / 7) < 1e-9
 
         # Verify Window B p50, throughput, verify overlap, failures
         rep_b = build_report(jobs, reviews, {}, now_ts=t_b + 3600.0, since_ts=t_b, until_ts=t_b + 3600.0, by="hour")
