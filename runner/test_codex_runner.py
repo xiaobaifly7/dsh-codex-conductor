@@ -11102,6 +11102,25 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertEqual(row["context"].get("worktree_verify_owner"), "v-222222")
         self.assertEqual(row["context"].get("worktree_verify_slot"), "_j/1")
 
+    def test_list_jobs_projects_intent_id(self):
+        slot1 = self.tmp / "slot_intent"
+        slot1.mkdir()
+        self._make_job("J-INTENT", cwd=slot1, scope=["src/b.txt"], context={
+            "owner": "session-intent", "task": "intent task", "write": True,
+            "routing": {"intent_id": "I3"},
+        }, result={
+            "job_id": "J-INTENT", "status": "completed", "cwd": str(slot1),
+            "started_at": 100.0, "finished_at": 105.0,
+        })
+        args = argparse.Namespace(
+            cwd=None, owner="session-intent", also_owners=None, status=None, job_id=None, thread_id=None,
+            parent_job=None, needs_attention=False, scope_conflicts=False, started_between=None,
+            verification_of=None, task_key=None, offset=0, limit=20,
+        )
+        listed = self.runner.list_jobs(args)
+        self.assertEqual(len(listed["jobs"]), 1)
+        self.assertEqual(listed["jobs"][0]["context"].get("intent_id"), "I3")
+
     def test_review_6_perjob_false_verification_version_matches_origin_main_and_detects_conv_changes(self):
         repo = self.tmp / "repo_r6"
         (repo / "src").mkdir(parents=True)

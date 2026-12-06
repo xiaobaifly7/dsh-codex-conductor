@@ -53,6 +53,7 @@ const { researchEngineTask, researchSocialTask, researchTask, missingResearchHea
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, listProjectConversations, findSameProjectConversation, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
+const { createIntentStore, readSessionUtterances, buildSessionIntents, canonicalIntentId, intentEchoLine, UTTERANCE_ID_RE } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
 const { deriveSession, steerDeriveSession } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
 
@@ -2445,7 +2446,42 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 交接后后继会话也是前任会话任务的归属方；没有交接记录时只认本会话。
   const aliases = createAliases(stateDirectory, { warn: message => ctx.logger?.warn?.(`[codex-conductor] ${message}`) });
   const purposeStore = createPurposeStore(stateDirectory, { logger: ctx.logger });
+  const intentStore = createIntentStore(stateDirectory, { logger: ctx.logger });
   const mergeHealthStore = createMergeHealthStore(stateDirectory, { logger: ctx.logger });
+  const resolveDispatchIntentId = ({ owner, intentId, write, tool = 'codex_run', parent } = {}) => {
+    if (intentId !== undefined && (typeof intentId !== 'string' || !intentId.trim())) {
+      throw new Error(`${tool}: intent_id 必须是有效的目的编号（如 I1）。`);
+    }
+    if (!owner || !stateDirectory) {
+      if (intentId === undefined) return undefined;
+      const cid = canonicalIntentId(intentId);
+      if (!cid) throw new Error(`${tool}: intent_id 无效（应为 I1、I2 等）。`);
+      return cid;
+    }
+    const resolved = intentStore.resolve(owner, { aliases });
+    const active = resolved.intents.filter((i) => i.lifecycle === 'active');
+    const formatActive = () => active.map((i) => `${i.id}（${i.tag}）`).join('、') || '无';
+    if (intentId !== undefined) {
+      const cid = canonicalIntentId(intentId);
+      const target = cid ? resolved.intents.find((i) => i.id === cid) : null;
+      if (!target) {
+        throw new Error(`${tool}: 目的 ${intentId} 不存在。当前活跃目的：${formatActive()}。`);
+      }
+      if (target.lifecycle === 'dropped') {
+        throw new Error(`${tool}: 目的 ${target.id}（${target.tag}）已作废，不能向其派单。当前活跃目的：${formatActive()}。`);
+      }
+      return target.id;
+    }
+    if (parent) {
+      const inherited = intentStore.resolveJobIntentId(owner, parent, { aliases });
+      if (inherited) return inherited;
+    }
+    if (active.length === 1) return active[0].id;
+    if (active.length >= 2 && write === true) {
+      throw new Error(`${tool}: 本会话当前有 ${active.length} 个活跃目的，写入单必须传 intent_id 指定归属目的：${formatActive()}。`);
+    }
+    return undefined;
+  };
   const owns = (id, owner) => Boolean(id && owner) && aliases.owners(id).includes(owner);
   // 直接执行模式：用户在会话里用 /conductor direct on 打开后，该会话不受护栏、不注入规划要求，由 DeepSeek 自己动手。
   // 记在状态目录里，重启后保持；交接出的继任会话沿用前任的设置。
@@ -2966,6 +3002,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const lines = existsSync(geminiHistoryFile) ? readFileSync(geminiHistoryFile, 'utf8').split('\n').filter(Boolean) : [];
       lines.push(JSON.stringify({ at: new Date().toISOString(), session: session ?? null, output: value.output ?? null, status: value.status,
         ...(value.background ? { id: value.id, background: true } : {}),
+        ...(value.intent_id ? { intent_id: value.intent_id } : {}),
         chars: value.chars ?? value.before_rollback?.chars ?? null, attempts: value.attempts ?? null,
         error: typeof value.error === 'string' ? value.error.slice(0, 300) : null,
         draft_path: value.draft_path ?? null, duration_s: value.duration_s ?? null }));
@@ -4253,6 +4290,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       args = { ...args, expect_blocked: [...new Set(args.expect_blocked)] };
       routing = { ...routing, expect_blocked_count: args.expect_blocked.length };
     }
+    if (!routing?.intent_id && guard?.parent && exec?.agent?.id) {
+      const inheritedIntent = intentStore.resolveJobIntentId(exec.agent.id, guard.parent, { aliases });
+      if (inheritedIntent) routing = { ...routing, intent_id: inheritedIntent };
+    }
     // 续接因 Codex 额度用完改派 Gemini 时（codex_continue 已核对能接替），执行端锁定也按 Gemini 派。
     let engine = guard.quotaTakeover ? 'gemini' : runEngine(args, cfg, Boolean(verificationOf));
     if (guard.quotaTakeover) args = { ...args, quota_takeover: true };
@@ -4906,6 +4947,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         effort_reason: { type: 'string', enum: EFFORT_REASONS, description: '提高推理强度的原因：并发或锁、跨会话状态、安全边界、数据迁移、上一轮实现需返工。effortOverride=raise-only-listed 时提高强度必填。' },
         timeout_seconds: TASK_TIMEOUT_PARAMETER,
         wait_seconds: { type: 'integer', description: waitSecondsDescription },
+        intent_id: { type: 'string', description: '可选：本单归属的目的编号（如 I1）。本会话有 2 个及以上活跃目的时，写入单必填；只有 1 个活跃目的时自动填入。' },
       },
       required: ['task', 'acceptance', 'write'],
     },
@@ -4958,7 +5000,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           continuation: { parent_job_id: thread.parent_job_id, answers: [], resolution: '' } };
       }
       const guard = { parent };
-      const route = retainThreadModel(args, parent, routingOf(thread, verifyPrevious ? args.verify_previous : undefined));
+      const resolvedIntentId = resolveDispatchIntentId({
+        owner: exec?.agent?.id,
+        intentId: args.intent_id,
+        write: args.write === true,
+        tool: 'codex_run',
+        parent,
+      });
+      const baseRouting = {
+        ...(routingOf(thread, verifyPrevious ? args.verify_previous : undefined) ?? {}),
+        ...(resolvedIntentId ? { intent_id: resolvedIntentId } : {}),
+      };
+      const { intent_id: _droppedIntentId, ...runArgs } = args;
+      const route = retainThreadModel(runArgs, parent, Object.keys(baseRouting).length ? baseRouting : undefined);
       const value = await dispatch(route.args, exec, undefined, args.task, undefined, fresh, route.routing, guard);
       const deferred = guard.deferred && value.job_id ? guard.deferred : null;
       if (deferred) countCloseout(exec?.agent?.id, 'deferred_dispatch');
@@ -5107,13 +5161,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           description: `待派任务数组（1–${BATCH_MAX_JOBS} 项），每项的参数与 codex_run 完全一致。`,
           items: runTool.parameters,
         },
+        intent_id: { type: 'string', description: '可选：本批任务的默认归属目的编号（如 I1）；单项自带 intent_id 时以单项为准。' },
       },
       required: ['jobs'],
     },
     output: BATCH_OUTPUT,
     async execute(args, exec) {
-      const unknown = Object.keys(args ?? {}).filter(key => key !== 'jobs');
-      if (unknown.length) throw new Error(`codex_run_batch: 未知参数 ${unknown.join(', ')}；只接受 jobs 数组`);
+      const unknown = Object.keys(args ?? {}).filter(key => key !== 'jobs' && key !== 'intent_id');
+      if (unknown.length) throw new Error(`codex_run_batch: 未知参数 ${unknown.join(', ')}；只接受 jobs 数组和可选 intent_id`);
+      if (args?.intent_id !== undefined && (typeof args.intent_id !== 'string' || !args.intent_id.trim())) {
+        throw new Error('codex_run_batch: intent_id 必须是有效的目的编号（如 I1）');
+      }
       if (!Array.isArray(args?.jobs) || args.jobs.length < 1 || args.jobs.length > BATCH_MAX_JOBS) {
         throw new Error(`codex_run_batch: jobs 必须是包含 1–${BATCH_MAX_JOBS} 项的非空数组`);
       }
@@ -5124,11 +5182,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const itemExec = exec ? { ...exec, [batchDispatchSymbol]: true } : { [batchDispatchSymbol]: true };
       for (let index = 0; index < args.jobs.length; index++) {
         exec?.signal?.throwIfAborted();
-        const item = args.jobs[index];
+        const rawItem = args.jobs[index];
         try {
-          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
             throw new Error('codex_run: 每项任务必须是参数对象');
           }
+          const item = rawItem.intent_id === undefined && args.intent_id !== undefined
+            ? { ...rawItem, intent_id: args.intent_id }
+            : rawItem;
           const value = await runTool.execute(item, itemExec);
           if (!value?.job_id) {
             results.push({ index, error: errorText(value?.error ?? value?.error_kind ?? value?.status ?? '未返回 job_id') });
@@ -5523,10 +5584,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const options = source.task_options ?? {};
     const verifySlot = await prepareVerifySlot(source);
     const verifyCwd = verifySlot?.cwd ?? source.cwd;
+    const sourceIntentId = intentStore.resolveJobIntentId(exec?.agent?.id ?? source.context?.owner, source, { aliases });
     const verifyRouting = {
       ...(cfg.verificationReuse ? { verification_scope: verificationScope(source, args, excluded) } : {}),
       ...(exec?.[verifyMetaSymbol]?.riskTierSampled === true ? { risk_tier_sampled: true } : {}),
       ...(verifySlot?.routing ?? {}),
+      ...(sourceIntentId ? { intent_id: sourceIntentId } : {}),
     };
     let startAttempted = false;
     const wrappedOnStarted = async (started) => {
@@ -6149,8 +6212,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (args.fresh === true) delete plan.args.conversation_id;
         const thread = engine === 'codex' ? await continuationThread(plan, args, exec?.signal) : null;
         if (thread?.mode === 'fresh') delete plan.args.resume;
+        const parentIntentId = intentStore.resolveJobIntentId(owner, source, { aliases });
+        const continueBaseRouting = {
+          ...(routingOf(thread, verifyPrevious ? args.verify_previous : undefined) ?? {}),
+          ...(parentIntentId ? { intent_id: parentIntentId } : {}),
+        };
         const route = retainThreadModel(plan.args, engine === 'codex' && engine === sourceEngine ? source : undefined,
-          routingOf(thread, verifyPrevious ? args.verify_previous : undefined));
+          Object.keys(continueBaseRouting).length ? continueBaseRouting : undefined);
         const value = await dispatch({ ...route.args, timeout_seconds: args.timeout_seconds, rerun_after_change: args.rerun_after_change,
           ...(cfg.dispatchConsistency ? { required_writes: source.context.routing?.required_writes } : {}),
           acceptance_needs: args.acceptance_needs, expect_blocked: args.expect_blocked,
@@ -8549,15 +8617,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   registerTool({
     name: 'codex_purpose',
-    description: '记录或更新本对话的一句话目的（限 18 个字以内），同时把 DSH 侧栏标题改为这个目的（不会再被自动标题覆盖）。' +
-      '开新对话首轮明确目的后、或对话目的调整时调用；首次设置时可传 parent_session_id 关联同一项目里的来源对话。',
-    presentCall: (a) => ({ card: 'generic', kind: 'execute', title: `记录对话目的${a?.purpose ? ` · ${String(a.purpose).slice(0, 18)}` : ''}` }),
+    description: '只记录或更新本对话“这件事”的一句话主题（限 18 个字以内），同时把 DSH 侧栏标题改为这个主题（不会再被自动标题覆盖）。' +
+      '本工具只记对话级主题，新增、补充或管理对话内的具体目的一律用 codex_intent，不要用 codex_purpose 记目的。' +
+      '开新对话首轮明确主题后、或主题调整时调用；首次设置时可传 parent_session_id 关联同一项目里的来源对话。',
+    presentCall: (a) => ({ card: 'generic', kind: 'execute', title: `记录对话主题${a?.purpose ? ` · ${String(a.purpose).slice(0, 18)}` : ''}` }),
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        purpose: { type: 'string', description: '本对话的一句话目的，限 18 个字以内。' },
-        parent_session_id: { type: 'string', description: '可选：来源/父对话 ID，仅可在首次设置目的时填写，且必须是同一项目里已存在的对话。' },
+        purpose: { type: 'string', description: '本对话“这件事”的一句话主题，限 18 个字以内（不要用来记具体目的，具体目的用 codex_intent）。' },
+        parent_session_id: { type: 'string', description: '可选：来源/父对话 ID，仅可在首次设置主题时填写，且必须是同一项目里已存在的对话。' },
       },
       required: ['purpose'],
     },
@@ -8622,6 +8691,150 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         updatedAt: saved.updatedAt,
         renamed,
         ...(renameError ? { rename_error: renameError } : {}),
+      };
+    },
+  });
+
+  const INTENT_ACTION_PARAMS = {
+    open: ['action', 'source_utterance', 'quote', 'tag', 'depends_on'],
+    append: ['action', 'intent_id', 'source_utterance', 'quote'],
+    drop: ['action', 'intent_id', 'source_utterance', 'quote'],
+    relink: ['action', 'job_id', 'intent_id'],
+    list: ['action'],
+  };
+
+  registerTool({
+    name: 'codex_intent',
+    description: '管理当前对话内的多个目的（严禁改写用户原话，所有目的都必须直接引用用户发言原话）：' +
+      'open 新开一个目的（只收 source_utterance/quote/tag/depends_on，无自由正文参数；quote 必须是该条原话子串，tag ≤12 字且是 quote 的按序子序列）；' +
+      'append 向已有目的追加补充原话（只追加不改不删）；' +
+      'drop 引用用户说“不做了”的原话将目的标为作废；' +
+      'relink 把某个 job_id 改挂到另一个目的；' +
+      'list 查看本对话各目的及按真实任务和合并事实算出的状态。' +
+      '开新目的后把回执里的“记为目的 N：<tag>”回显在回复第一行。',
+    presentCall: (a) => ({
+      card: 'generic',
+      kind: a?.action === 'list' ? 'read' : 'execute',
+      title: `管理目的 · ${a?.action ?? 'list'}${a?.intent_id ? ` ${a.intent_id}` : ''}${a?.tag ? ` ${String(a.tag).slice(0, 12)}` : ''}`,
+    }),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['open', 'append', 'drop', 'relink', 'list'], description: '操作类型：open / append / drop / relink / list。' },
+        source_utterance: { type: 'string', description: 'open/append/drop 可选：用户原话编号（如 u1、u2），默认最新一条用户发言 uN。' },
+        quote: { type: 'string', description: 'open/append/drop 可选：必须是 source_utterance 原话的字面子串（仅做空白归一化比较）；不传则取整句。' },
+        tag: { type: 'string', description: '仅 open 可选：≤12 字短标签，必须是 quote 中按先后顺序出现的字（子序列）；不传则取 quote 前 12 字。' },
+        depends_on: { type: 'array', items: { type: 'string' }, description: '仅 open 可选：前置依赖的已有目的 ID 列表（如 ["I1"]）。' },
+        intent_id: { type: 'string', description: 'append/drop/relink 必填：目的 ID（如 I1）。' },
+        job_id: { type: 'string', description: 'relink 必填：要改挂归属目的的 runner job_id。' },
+      },
+      required: ['action'],
+    },
+    output: DATA_OUTPUT,
+    async execute(args, exec) {
+      const owner = exec?.agent?.id;
+      if (!owner || !stateDirectory) throw new Error('codex_intent: 需要当前会话 ID 和插件状态目录');
+      const action = args?.action;
+      if (!Object.hasOwn(INTENT_ACTION_PARAMS, action)) {
+        throw new Error('codex_intent: action 必须是 open、append、drop、relink 或 list。');
+      }
+      const allowedKeys = INTENT_ACTION_PARAMS[action];
+      const extraKeys = Object.keys(args ?? {}).filter((k) => !allowedKeys.includes(k));
+      if (extraKeys.length) {
+        throw new Error(`codex_intent(${action}): 不接受参数 ${extraKeys.join('、')}；只允许 ${allowedKeys.join('、')}。`);
+      }
+
+      const resolveUtterance = async (sourceUtterance) => {
+        const utterances = await readSessionUtterances({
+          exec,
+          ctx,
+          sessionId: owner,
+          autoMessage: cfg.autoResume?.message,
+        });
+        if (!utterances.length) {
+          throw new Error('codex_intent: 当前会话里没有找到用户本人的发言记录，无法引用原话。');
+        }
+        if (sourceUtterance === undefined) return utterances[utterances.length - 1];
+        if (typeof sourceUtterance !== 'string' || !UTTERANCE_ID_RE.test(sourceUtterance.trim())) {
+          throw new Error(`codex_intent: source_utterance 无效（应为 u1、u2 等）；当前可用范围：u1–u${utterances.length}。`);
+        }
+        const target = `u${Number.parseInt(UTTERANCE_ID_RE.exec(sourceUtterance.trim())[1], 10)}`;
+        const found = utterances.find((item) => item.u === target);
+        if (!found) {
+          throw new Error(`codex_intent: 找不到用户原话 ${target}；当前共有 ${utterances.length} 条用户发言（u1–u${utterances.length}）。`);
+        }
+        return found;
+      };
+
+      if (action === 'open') {
+        const utterance = await resolveUtterance(args.source_utterance);
+        const intent = intentStore.open(owner, {
+          utterance,
+          quote: args.quote,
+          tag: args.tag,
+          depends_on: args.depends_on ?? [],
+        }, { aliases });
+        const echo = intentEchoLine(intent);
+        return { status: 'ok', action: 'open', session_id: owner, intent, echo };
+      }
+      if (action === 'append') {
+        const utterance = await resolveUtterance(args.source_utterance);
+        const intent = intentStore.append(owner, {
+          intent_id: args.intent_id,
+          utterance,
+          quote: args.quote,
+        }, { aliases });
+        const echo = intentEchoLine(intent);
+        return { status: 'ok', action: 'append', session_id: owner, intent, echo };
+      }
+      if (action === 'drop') {
+        const utterance = await resolveUtterance(args.source_utterance);
+        const intent = intentStore.drop(owner, {
+          intent_id: args.intent_id,
+          utterance,
+          quote: args.quote,
+        }, { aliases });
+        const echo = `${intentEchoLine(intent)}（已作废）`;
+        return { status: 'ok', action: 'drop', session_id: owner, intent, echo };
+      }
+      if (action === 'relink') {
+        if (typeof args.job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args.job_id.trim())) {
+          throw new Error('codex_intent: job_id 无效。');
+        }
+        const jobId = args.job_id.trim();
+        const job = await conductor.waitJob(jobId, 0, exec?.signal);
+        if (unknownState(job) || !job?.context?.owner) {
+          throw new Error(`codex_intent: 找不到任务 ${jobId} 或任务状态未知，无法改挂。`);
+        }
+        if (!owns(owner, job.context.owner)) {
+          throw new Error(`codex_intent: 任务 ${jobId} 不属于当前会话（含交接链），不能改挂。`);
+        }
+        const linked = intentStore.relink(owner, { job_id: jobId, intent_id: args.intent_id }, { aliases });
+        const echo = intentEchoLine(linked.intent);
+        return { status: 'ok', action: 'relink', session_id: owner, ...linked, echo };
+      }
+      const utterances = await readSessionUtterances({
+        exec,
+        ctx,
+        sessionId: owner,
+        autoMessage: cfg.autoResume?.message,
+      });
+      const snapshot = await buildSessionIntents({
+        sessionId: owner,
+        stateDirectory,
+        intentStore,
+        mergeHealthStore,
+        aliases,
+        ctx,
+        conductor,
+        signal: exec?.signal,
+      });
+      return {
+        status: 'ok',
+        action: 'list',
+        latest_utterance: utterances.length ? utterances[utterances.length - 1].u : null,
+        ...snapshot,
       };
     },
   });
@@ -8766,7 +8979,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       return autoHandover.snapshot(sessions, threshold);
     }, autoAnswer,
     overview: ({ days, signal }) => buildWorkspaceOverview({
-      stateDirectory: stateDirectory ?? '', purposeStore, mergeHealthStore, aliases, ctx, conductor, days, signal,
+      stateDirectory: stateDirectory ?? '', purposeStore, intentStore, mergeHealthStore, aliases, ctx, conductor, days, signal,
+    }),
+    sessionIntents: ({ sessionId, signal }) => buildSessionIntents({
+      sessionId, stateDirectory: stateDirectory ?? '', intentStore, mergeHealthStore, aliases, ctx, conductor, signal,
     }),
     deriveSession: ({ sessionId, task }) => steerDeriveSession({ ctx, sessionId, task }),
     answerHandover: async (id, accept) => {
@@ -8815,6 +9031,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       overwrite: { type: 'boolean', description: '目标已存在时必须显式传 true；默认不覆盖。' },
       background: { type: 'boolean', description: '默认后台：登记为 Harness 后台任务后立即返回 background_job_id，写完由完成通知或 job_output 送回同样的回执，期间可以继续规划。传 false 才前台等到写完再返回；没有后台任务服务或同目录正忙时也按前台执行。' },
       reuse_draft: { type: 'string', description: '失败回执的 draft_path：只接受插件 gemini-drafts 目录内 .md，与 output/sources 分开；跳过 agy，按本次参数重新校验、落盘，超 max_chars 直接拒绝，不自动压缩。' },
+      intent_id: { type: 'string', description: '可选：本写作单归属的目的编号（如 I1）。本会话有 2 个及以上活跃目的时必填；只有 1 个活跃目的时自动填入。' },
       frontmatter: { type: 'object', additionalProperties: false, required: ['title', 'tags'],
         description: '启用后由插件生成七字段 YAML；title 和至少一个非空 tags 必填，单值最多 200 个 Unicode 字符且禁止换行和控制字符；仅 tags/aliases 可用字符串数组，aliases 允许空数组；不传则保留原有正文处理。',
         properties: {
@@ -8831,11 +9048,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }, required: ['prompt', 'sources', 'output'] },
     output: { schema: DATA_OUTPUT.schema, render: (_args, value) => [{ type: 'text', text: geminiText(value) }] },
     async execute(input, exec) {
-      const { background, ...args } = input ?? {};
+      const { background, intent_id: rawIntentId, ...args } = input ?? {};
       const cwd = taskCwd(args, sessionCwd(exec), cfg.workspaces);
       // 只预检池里还有可用账号；账号由 geminiWrite 每次启动 agy 前向 dsh-agy-link 租用（gemini.accountPool）。
       if (cfg.gemini.accountPool) poolAccount(cfg.gemini.accountPool, cfg.gemini.forceModel ? cfg.gemini.model : args.model ?? cfg.gemini.model, undefined, { modelCatalog: cfg.gemini.modelCatalog });
       const owner = exec?.agent?.id;
+      const resolvedIntentId = resolveDispatchIntentId({
+        owner,
+        intentId: rawIntentId,
+        write: true,
+        tool: 'gemini_write',
+      });
       const promptKey = typeof args.prompt === 'string' && args.prompt.trim()
         ? `${owner ?? ''}::${normalizedTaskIdentity(args.prompt)}` : '';
       if (promptKey && recentGeminiWriteRefusals.has(promptKey)) {
@@ -8918,6 +9141,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           if (geminiLintWarnings.length) {
             value = { ...value, next: [value.next, ...geminiLintWarnings].filter(Boolean).join('\n') };
           }
+          if (resolvedIntentId) {
+            value = { ...value, intent_id: resolvedIntentId, context: { routing: { intent_id: resolvedIntentId } } };
+          }
           recordGemini({ ...value, ...extra }, owner);
           return value;
         }).finally(() => { if (!busy) geminiWrites.delete(key); });
@@ -8946,6 +9172,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         return write(exec?.signal);
       }
       return { status: 'running', write_id: id, background_job_id: backgroundId, output: args.output,
+        ...(resolvedIntentId ? { intent_id: resolvedIntentId, context: { routing: { intent_id: resolvedIntentId } } } : {}),
         next: `已登记为后台任务 ${backgroundId}，Gemini 正在写作。留在本轮可用 job_output(${JSON.stringify({ job_id: backgroundId, wait: true })}) 等回执；` +
           '会话空闲时完成通知会唤醒会话。写完前不要对同一任务目录派可写的 codex_run 或再次 gemini_write；回执到手后按其中的 next 处理。' };
     },
@@ -9455,7 +9682,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!record || record.pid === process.pid || pidReused(record.pid, record.loadedAt)) writeFileSync(loadedFile,
       JSON.stringify({ ...loadedIdentity, loadedAt: new Date().toISOString(), pid: process.pid, module: import.meta.url, workspaces: cfg.roots,
         ...(cfg.unknownConfig.length ? { unknownConfig: cfg.unknownConfig } : {}),
-        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_purpose', 'codex_derive_session', 'codex_conversations', 'codex_watch', 'codex_runtime',
+        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_purpose', 'codex_intent', 'codex_derive_session', 'codex_conversations', 'codex_watch', 'codex_runtime',
           ...(cfg.gemini ? ['gemini_write', 'codex_model'] : []), ...(cfg.worktree.repos.length ? ['codex_worktree'] : [])],
         allowHostAccess: cfg.allowHostAccess === true, defaultHostAccess: cfg.defaultHostAccess === true,
         plannerAnswers: cfg.plannerAnswers === true,
@@ -9489,7 +9716,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     timer.unref?.();
     return () => clearInterval(timer);
   });
-  const handoverDeps = { directory: stateDirectory, aliases, purposeStore, since: closeoutFrom,
+  const handoverDeps = { directory: stateDirectory, aliases, purposeStore, intentStore, since: closeoutFrom,
       allowed: (agent) => !history.observe(agent)?.userStopped,
       sessionJobs: (owner) => sessionJobs(owner), pendingOf: (jobs) => pendingCloseout(jobs, closeoutFrom, reworkFrom),
       disableAutoContinue: cfg.autoHandover.disableAutoContinue,

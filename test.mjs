@@ -76,6 +76,9 @@ test('entry reload queries re-evaluate helper modules', async () => {
       writeFileSync(path.join(dir, 'purpose.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('purpose-${version}');\n` +
         'export const createPurposeStore = () => ({}), createMergeHealthStore = () => ({}), buildWorkspaceOverview = async () => ({}), listProjectConversations = async () => ({}), findSameProjectConversation = async () => null, findGitRoot = () => ({ project: "", isGit: false }), normalizePurpose = (s) => s;\n');
+      writeFileSync(path.join(dir, 'intent.mjs'),
+        `globalThis[${JSON.stringify(traceKey)}].push('intent-${version}');\n` +
+        'export const createIntentStore = () => ({ resolve: () => ({ intents: [], job_links: {} }), resolveJobIntentId: () => null }), readSessionUtterances = async () => [], buildSessionIntents = async () => ({ session_id: "", intents: [] }), canonicalIntentId = (s) => s, intentEchoLine = () => "", UTTERANCE_ID_RE = /^u([1-9]\\d*)$/i;\n');
       writeFileSync(path.join(dir, 'derive.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('derive-${version}');\n` +
         'export const deriveSession = async () => ({}), steerDeriveSession = async () => ({});\n');
@@ -83,7 +86,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
       entry.search = `?reload=${version}`;
       await import(entry.href);
     }
-    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'derive-new', 'derive-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'purpose-new', 'purpose-old', 'research-new', 'research-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
+    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'derive-new', 'derive-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'intent-new', 'intent-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'purpose-new', 'purpose-old', 'research-new', 'research-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
   } finally {
     delete globalThis[traceKey];
     rmSync(dir, { recursive: true, force: true });
@@ -1212,7 +1215,7 @@ test('apply registers default tools in order, a guard and the false-dispatch che
   apply({ tools: { register: (t) => tools.push(t), guard: (g) => guards.push(g) }, on: (ev, fn) => { handlers[ev] = fn; } },
     { workspaces: ['F:\\work\\项目'] });
   assert.deepEqual(tools.map((t) => t.name), ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output',
-    'codex_continue', 'codex_review', 'codex_summary', 'codex_offset_check', 'codex_purpose', 'codex_derive_session', 'codex_conversations', 'codex_watch', 'codex_runtime']);
+    'codex_continue', 'codex_review', 'codex_summary', 'codex_offset_check', 'codex_purpose', 'codex_intent', 'codex_derive_session', 'codex_conversations', 'codex_watch', 'codex_runtime']);
   assert.deepEqual(tools[0].parameters.required, ['task', 'acceptance', 'write']);
   assert.match(tools[0].description, /固定为 JSON[\s\S]*启动不了 Windows 程序/);
   assert.equal(guards.length, 1);
@@ -1644,28 +1647,35 @@ test('codex_run rejects unknown top-level keys before invoking the runner', asyn
 
 test('codex_run accepts minimal calls and every declared parameter with host access on or off', async () => {
   for (const allowHostAccess of [false, true]) {
-    const h = harness({ config: { allowHostAccess, startResult: { job_id: 'J', status: 'completed' } } });
-    h.finals.PREV = { job_id: 'PREV', status: 'completed', cwd: '/work/elsewhere', scope_paths: ['/work/elsewhere/docs'],
-      context: { owner: 'S1', task: '整理另一个目录的文档', acceptance: ['文档已整理'], write: true } };
-    const exec = { agent: agentAt('/work/current') };
-    for (const write of [false, true]) {
-      assert.equal((await h.tools.codex_run.execute({ task: RUN.task, acceptance: RUN.acceptance, write }, exec)).job_id, 'J');
-      for (const access of allowHostAccess ? [{ host_access: false }, { host_access: true }] : [{}]) {
-        const args = { ...RUN, engine: 'codex', write, ...access, must_verify: [1], scope: write ? ['src'] : [], writable_roots: write ? ['/work/extra'] : [],
-          cwd: '/work/original', resume: 'THREAD', fresh: false, verify_previous: 'PREV', use_user_config: true, model: 'chosen',
-          effort: 'low', effort_reason: 'prior_rework', rerun_after_change: '用户已修好虚拟机', timeout_seconds: 7800, wait_seconds: 1, builds_on: ['PREV'],
-          acceptance_needs: [{ index: 1, steps: ['Invoke-Pytest'] }], expect_blocked: [], required_writes: [] };
-        assert.deepEqual(Object.keys(args).sort(), Object.keys(h.tools.codex_run.parameters.properties).sort());
-        const ran = await h.tools.codex_run.execute(args, exec);
-        assert.equal(ran.job_id, 'J');
-        assert.ok(ran.verify_previous, 'verify_previous reported');
-        const context = h.requests.filter(({ argv }) => argv[0] === 'start').map(({ stdin }) => JSON.parse(stdin).context)
-          .findLast((item) => !item.verification_of);
-        assert.equal(context.task, RUN.task);
-        assert.deepEqual(context.acceptance, RUN.acceptance);
-        assert.deepEqual(context.must_verify, args.must_verify);
-        assert.equal(context.write, write);
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-params-'));
+    try {
+      const h = harness({ config: { allowHostAccess, stateDir, startResult: { job_id: 'J', status: 'completed' } } });
+      h.finals.PREV = { job_id: 'PREV', status: 'completed', cwd: '/work/elsewhere', scope_paths: ['/work/elsewhere/docs'],
+        context: { owner: 'S1', task: '整理另一个目录的文档', acceptance: ['文档已整理'], write: true } };
+      const exec = { agent: agentAt('/work/current') };
+      exec.agent.session.log = [{ type: 'user/message', time: Date.now(), data: { source: { kind: 'user' }, content: [{ type: 'text', text: '把当前任务跑通' }] } }];
+      const opened = await h.tools.codex_intent.execute({ action: 'open' }, exec);
+      for (const write of [false, true]) {
+        assert.equal((await h.tools.codex_run.execute({ task: RUN.task, acceptance: RUN.acceptance, write }, exec)).job_id, 'J');
+        for (const access of allowHostAccess ? [{ host_access: false }, { host_access: true }] : [{}]) {
+          const args = { ...RUN, engine: 'codex', write, ...access, must_verify: [1], scope: write ? ['src'] : [], writable_roots: write ? ['/work/extra'] : [],
+            cwd: '/work/original', resume: 'THREAD', fresh: false, verify_previous: 'PREV', use_user_config: true, model: 'chosen',
+            effort: 'low', effort_reason: 'prior_rework', rerun_after_change: '用户已修好虚拟机', timeout_seconds: 7800, wait_seconds: 1, builds_on: ['PREV'],
+            acceptance_needs: [{ index: 1, steps: ['Invoke-Pytest'] }], expect_blocked: [], required_writes: [], intent_id: opened.intent.id };
+          assert.deepEqual(Object.keys(args).sort(), Object.keys(h.tools.codex_run.parameters.properties).sort());
+          const ran = await h.tools.codex_run.execute(args, exec);
+          assert.equal(ran.job_id, 'J');
+          assert.ok(ran.verify_previous, 'verify_previous reported');
+          const context = h.requests.filter(({ argv }) => argv[0] === 'start').map(({ stdin }) => JSON.parse(stdin).context)
+            .findLast((item) => !item.verification_of);
+          assert.equal(context.task, RUN.task);
+          assert.deepEqual(context.acceptance, RUN.acceptance);
+          assert.deepEqual(context.must_verify, args.must_verify);
+          assert.equal(context.write, write);
+        }
       }
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
     }
   }
 });

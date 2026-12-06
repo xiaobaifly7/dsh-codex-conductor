@@ -148,7 +148,7 @@ function geminiAccount(cfg) {
 
 // No runner commands come from HTTP input; file names from HTTP are only matched against fixed directory listings.
 export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerInjected = false, executorFile, geminiHistoryFile,
-  history = () => null, handover = () => null, answerHandover, autoAnswer, overview = null, deriveSession = null,
+  history = () => null, handover = () => null, answerHandover, autoAnswer, overview = null, sessionIntents = null, deriveSession = null,
   selftestDirectory = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'dsh-codex-conductor') }) {
   let saving = false;
   const selftests = new Map();
@@ -167,6 +167,7 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       '/cancel': ['POST'], '/rollback': ['POST'], '/prompt': ['GET', 'POST'], '/prompt/backups': ['GET'], '/prompt/backup': ['GET'], '/reload': ['POST'],
       '/doctor': ['GET'], '/gemini': ['GET'], '/session/send': ['POST'], '/session/resume': ['POST'], '/session/goal': ['POST'],
       '/session/derive': ['POST'],
+      '/session/intents': ['GET'],
       '/session/results': ['GET'], '/selftest/request': ['GET'], '/selftest/result': ['POST'],
       '/handover/request': ['POST'], '/handover/answer': ['POST'], '/auto-answer/action': ['POST'],
       '/workspace/overview': ['GET'] };
@@ -174,7 +175,7 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
     if (!known[route].includes(method)) throw bad('打开方式不正确，请使用面板上的按钮重试。', 405);
     const allowedQuery = { '/jobs': ['filter', 'offset', 'q'], '/output': ['job_id', 'offset', 'limit', 'artifact'],
       '/prompt': method === 'GET' ? ['kind'] : [], '/prompt/backups': ['kind'], '/prompt/backup': ['kind', 'name'],
-      '/workspace/overview': ['days'] }[route] ?? [];
+      '/workspace/overview': ['days'], '/session/intents': ['session_id'] }[route] ?? [];
     object(query, allowedQuery);
     if (method === 'POST' && route !== '/settings' && route !== '/selftest/result') object(body, { '/prompt': ['text', 'kind'],
       '/cancel': ['job_id', 'confirm'], '/rollback': ['job_id', 'confirm', 'check'], '/settings/apply': ['changes', 'confirm'], '/session/send': ['sessionId', 'message', 'queue'],
@@ -237,6 +238,13 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
         if (!Number.isSafeInteger(days) || days < 1 || days > 365) throw bad('天数范围应在 1 到 365 之间。');
       }
       return await overview({ days, signal });
+    }
+    if (route === '/session/intents') {
+      if (typeof sessionIntents !== 'function') throw bad('当前环境不支持目的查询。', 501);
+      if (typeof query.session_id !== 'string' || !SESSION_ID.test(query.session_id)) {
+        throw bad('会话编号不正确，请刷新后重试。');
+      }
+      return await sessionIntents({ sessionId: query.session_id, signal });
     }
     if (route === '/settings' && method === 'GET') return panelSettings(cfg);
     if (['/settings', '/settings/apply', '/settings/cancel', '/reload'].includes(route)) {
@@ -442,7 +450,7 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
     return { saved: true };
   }
   return (method, pathname, query, body) => method === 'GET' &&
-    ['/status', '/jobs', '/attention', '/output', '/workspace/overview'].includes(pathname.slice(PANEL_PATH.length))
+    ['/status', '/jobs', '/attention', '/output', '/workspace/overview', '/session/intents'].includes(pathname.slice(PANEL_PATH.length))
     ? queryWithTimeout((signal) => api(method, pathname, query, body, signal), undefined, 15_000)
     : api(method, pathname, query, body);
 }
