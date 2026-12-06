@@ -41,7 +41,7 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const {
   repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
-  acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, findJunctionEscapes, gitRun, jobWorktreeStatus,
+  acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, findJunctionEscapes, gitRun, isDotGitConfirmedMissing, jobWorktreeStatus,
   listRegisteredJobWorktrees, mergeJobToConv, pruneStaleJunctions, rawFs, rawFsp, rawFsStatus, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath,
   slotState, syncIgnored, withinReal,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
@@ -7066,7 +7066,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (removed.status === 'removed') {
         deleteJobSlotRecord(cur.repo, cur.slot_id);
         excess--;
-      } else if (cur.path && rawExistsSync(cur.path) && !rawExistsSync(path.join(cur.path, '.git'))) {
+      } else if (isDotGitConfirmedMissing(cur.path, rawFs)) {
         ctx.logger?.warn?.(`[codex-conductor] shrinkIdlePool 移除槽位 ${cur.slot_id}（${cur.path}）中途失败且 .git 已缺失（${removed.reason || 'remove_failed'}）：${removed.message || '未知错误'}`);
         saveJobSlot({
           ...cur,
@@ -7498,7 +7498,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const isBrokenIdleSlot = (s) => Boolean(
       s && s.status === 'idle' && !s.owner &&
       !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) &&
-      s.path && rawExistsSync(s.path) && !rawExistsSync(path.join(s.path, '.git')),
+      isDotGitConfirmedMissing(s.path, rawFs),
     );
     if (!includeOrphans) {
       const hasNonIdle = targetRepos.some(r => repoJobSlots(r).some(s => s.status !== 'idle' || isBrokenIdleSlot(s)));
@@ -8001,7 +8001,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                   continue;
                 }
               }
-              if (slot.path && rawExistsSync(slot.path) && !rawExistsSync(path.join(slot.path, '.git'))) {
+              if (isDotGitConfirmedMissing(slot.path, rawFs)) {
+                if (!runnerRunningComplete || findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
                 const handled = await reconcileBrokenSlot(slot);
                 if (handled) continue;
               }
