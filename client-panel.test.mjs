@@ -1840,3 +1840,95 @@ test('Panel embeds a default-collapsed read-only Project Overview section fetche
   await click(host, '收起总览');
   assert.ok(!text(nodes(host.tree).find((n) => n.type === 'section' && n.props['aria-label'] === '项目总览')).includes('排查构建失败'));
 });
+
+test('IntentsDock mounts project overview modal under document.body via ReactDOM.createPortal while embedded panel stays inline', async (t) => {
+  const body = { nodeName: 'BODY', children: [] };
+  const portals = [];
+  const createPortal = (element, container) => {
+    const portal = { $$portal: true, container, element };
+    portals.push(portal);
+    return portal;
+  };
+  // Simulate React DOM mounting where portals attach to their container (document.body) instead of the parent dock node.
+  function mountTree(node, targetChildren) {
+    if (node == null || node === false) return;
+    if (typeof node !== 'object') {
+      targetChildren.push(node);
+      return;
+    }
+    if (node.$$portal) {
+      node.container.children.push(node.element);
+      return;
+    }
+    if (typeof node.type === 'function') {
+      mountTree(node.type({ ...node.props, children: node.children }), targetChildren);
+      return;
+    }
+    const mounted = { type: node.type, props: node.props, children: [] };
+    for (const child of node.children || []) mountTree(child, mounted.children);
+    targetChildren.push(mounted);
+  }
+  const syncDom = (tree) => {
+    body.children.length = 0;
+    const dockChildren = [];
+    mountTree(tree, dockChildren);
+    return dockChildren;
+  };
+
+  const host = clientHost((path) => {
+    if (path.startsWith('/session/intents')) {
+      return {
+        session_id: 'sess-portal',
+        intents: [{ id: 'I1', tag: '弹窗挂载修复', state: 'running', state_label: '执行中', verbatim: [{ u: 'u1', quote: '挂到 body', at: '2026-12-06T12:00:00Z' }], depends_on: [], job_counts: { running: 1, verifying: 0, needs_changes: 0, done: 0 } }],
+      };
+    }
+    if (path === '/workspace/overview') {
+      return { generated_at: '2026-12-06T12:30:00Z', projects: [] };
+    }
+    return { error: 'unexpected' };
+  }, {
+    document: { body },
+    modules: { 'react-dom': { createPortal } },
+  });
+  t.after(() => host.dispose());
+
+  host.mount(host.exports.IntentsDock, { sessionId: 'sess-portal' });
+  await host.flush();
+  let dockDom = syncDom(host.tree);
+  assert.equal(portals.length, 0);
+  assert.equal(body.children.length, 0);
+
+  // Open modal via "全部"
+  const allBtn = nodes(host.tree).find((n) => n.type === 'button' && text(n) === '全部');
+  assert.ok(allBtn);
+  allBtn.props.onClick();
+  await host.flush();
+  dockDom = syncDom(host.tree);
+
+  assert.ok(portals.length > 0, 'createPortal must be invoked for overview modal');
+  assert.equal(portals[portals.length - 1].container, body, 'portal target must be document.body');
+  assert.equal(body.children.length, 1, 'modal backdrop must be mounted directly under document.body');
+  const backdropInBody = body.children[0];
+  assert.equal(backdropInBody.props['data-dcc-overview-backdrop'], 'true');
+  assert.ok(nodes(backdropInBody).some((n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === '项目总览'));
+  assert.equal(
+    nodes(dockDom[0]).some((n) => n.props?.['data-dcc-overview-backdrop'] === 'true' || n.props?.role === 'dialog'),
+    false,
+    'modal must NOT remain inside the IntentsDock subtree when portaled to document.body',
+  );
+
+  // Close modal -> removed from document.body
+  const closeBtn = nodes(backdropInBody).find((n) => n.type === 'button' && text(n) === '关闭');
+  assert.ok(closeBtn);
+  closeBtn.props.onClick();
+  await host.flush();
+  syncDom(host.tree);
+  assert.equal(body.children.length, 0, 'closing overview modal must unmount it from document.body');
+
+  // Embedded mode in Panel must stay inline and never call createPortal
+  const beforeEmbeddedPortals = portals.length;
+  const embeddedNode = host.exports.ProjectOverviewContent({ data: { projects: [] }, embedded: true });
+  assert.equal(portals.length, beforeEmbeddedPortals);
+  assert.equal(embeddedNode.$$portal, undefined);
+  assert.equal(embeddedNode.props.className, 'dcc-ov-embedded');
+});

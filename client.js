@@ -3,6 +3,11 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const { useEffect, useRef, useState } = React;
+    let createPortal = null;
+    try {
+      const reactDom = require('react-dom');
+      if (typeof reactDom?.createPortal === 'function') createPortal = reactDom.createPortal;
+    } catch (_) { /* optional when host or unit test omits react-dom */ }
     const { Button, Input, Checkbox } = require('@deepseek-ai/dsh-client-ui-primitives');
     const h = React.createElement;
     const PREFIX = '/dsh-codex-conductor';
@@ -2195,7 +2200,7 @@ window.__ModuleLoader__.load({
 
       if (embedded) return body;
 
-      return h('div', {
+      const modal = h('div', {
         className: 'dcc-ov-backdrop',
         'data-dcc-overview-backdrop': 'true',
         onClick: (event) => { if (event && event.target === event.currentTarget) onClose?.(); },
@@ -2215,6 +2220,8 @@ window.__ModuleLoader__.load({
               onRefresh ? h('button', { type: 'button', className: 'dcc-ov-btn', disabled: loading, onClick: onRefresh }, loading ? '刷新中…' : '刷新') : null,
               onClose ? h('button', { type: 'button', className: 'dcc-ov-btn', onClick: onClose }, '关闭') : null)),
           body));
+      const portalTarget = typeof document !== 'undefined' && document?.body ? document.body : null;
+      return createPortal && portalTarget ? createPortal(modal, portalTarget) : modal;
     }
 
     function IntentsDock(props) {
