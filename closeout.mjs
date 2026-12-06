@@ -434,21 +434,44 @@ export function pendingCloseout(jobs, since, reworkSince = Infinity) {
   return { unreviewed, needsChanges: [...needsChanges] };
 }
 
-// 核验中放行：每个待验收任务都正由它的第一次核验处理（核验在跑，或本次调用用 verify_previous 派核验），没有别的待收尾任务时，
-// 允许派不重叠的新任务，让长链在上一单核验期间推进下一棒。每个任务只在第一次核验在跑时放行：已有结束的核验就不再放行，
-// 核验结束后照常要先验收，所以不能靠连环核验一直拖着不验收；叠几层由 speculativeBase 的上限管。
+// 核验/返工中放行：每个待收尾任务都在积极闭环中（待验收任务正由首次核验处理；needs_changes 返工链的最新一轮正在运行，
+// 或已完成且正由首次核验处理），没有未动手的欠账时，允许派不重叠的新任务，让长链在上一单返工或核验期间推进下一棒。
+// 每个已完成任务只在第一次核验在跑时放行：已有结束的核验就不再放行，核验结束后照常要先验收，所以不能靠连环核验一直拖着不验收；
+// 叠几层由 speculativeBase 的上限管。
 export function closeoutDeferral(jobs, { unreviewed, needsChanges }, deferFor) {
-  if (!unreviewed.length || needsChanges.some(id => !unreviewed.includes(id))) return null;
-  let via = 'running';
-  for (const id of unreviewed) {
+  if (!unreviewed.length && !needsChanges.length) return null;
+  const byId = new Map(jobs.filter((job) => job && !job.context?.verification_of).map((job) => [job.job_id, job]));
+  const unreviewedSet = new Set(unreviewed);
+  const all = [...new Set([...unreviewed, ...needsChanges])];
+  const reworkRunning = [];
+  let via = null;
+  for (const id of all) {
+    if (!unreviewedSet.has(id)) {
+      const latest = byId.get(id);
+      if (!latest || latest.verification_status === 'needs_changes') return null;
+      const execStatus = latest.execution_status ?? latest.status;
+      if (execStatus === 'running') {
+        reworkRunning.push(id);
+        continue;
+      }
+      if (execStatus !== 'completed') return null;
+    }
     const checks = jobs.filter((job) => job?.context?.verification_of === id);
-    if (checks.some((job) => job.execution_status !== 'running')) return null;
+    if (checks.some((job) => (job.execution_status ?? job.status) !== 'running')) return null;
     if (!checks.length) {
       if (deferFor !== id) return null;
       via = 'verify_previous';
+    } else if (via !== 'verify_previous') {
+      via = 'running';
     }
   }
-  return { job_id: via === 'verify_previous' ? deferFor : unreviewed[0], via, ...(unreviewed.length > 1 ? { job_ids: unreviewed } : {}) };
+  const finalVia = via ?? 'rework_running';
+  return {
+    job_id: finalVia === 'verify_previous' ? deferFor : all[0],
+    via: finalVia,
+    ...(all.length > 1 ? { job_ids: all } : {}),
+    ...(via && reworkRunning.length ? { rework_ids: reworkRunning } : {}),
+  };
 }
 export const deferralPath = (ids) => `先对 ${ids.join('、')} 派 codex_verify（或在下一单上带 verify_previous），核验在跑时可以派不重叠的下一单`;
 

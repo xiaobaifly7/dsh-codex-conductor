@@ -3812,18 +3812,43 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       .map((file) => typeof file === 'string' ? file : file?.path)
       .filter((file) => typeof file === 'string' && file.trim())
       .map(mapPath);
+    const rawReportFiles = (source.report ?? source.structured)?.files_changed;
+    const reportFilesChanged = (Array.isArray(rawReportFiles) ? rawReportFiles : [])
+      .map((file) => typeof file === 'string' ? file : file?.path)
+      .filter((file) => typeof file === 'string' && file.trim());
+    // 只读单未声明 scope 且实际/报告均无改动文件时，不再把核验监控范围兜底成整个 cwd，避免锁死同目录不相干的写单；
+    // 若只读单违规改了文件，仍沿用现有整目录兜底从严处理。
+    if (source.context?.write === false && !hasScope && !filesChangedAll.length && !writePaths.length &&
+        !reportFilesChanged.length && !hasAnyChangedFiles(source) && !source.product_paths?.length) {
+      return { fullDir: false, paths: [] };
+    }
     // per-job 隔离核验：物理快照免除了 verification_tree_changed 风险；原单未写 scope 时不再锁整仓，仅按实际改动路径拦同文件冲突。
     if (isPerJob && !hasScope) {
       return { fullDir: false, paths: [...new Set([...filesChangedAll, ...writePaths])] };
     }
     const scopeRoots = (hasScope ? scoped : ['.']).map(mapPath);
-    // source 声明了 scope 时，git diff 夹带进来的跨会话范围外改动不计入监控范围；空 scope（如只读单）仍以 ['.'] 兜底整个 cwd。
+    // source 声明了 scope 时，git diff 夹带进来的跨会话范围外改动不计入监控范围；空 scope（如写单，或违规改了文件的只读单）仍以 ['.'] 兜底整个 cwd。
     const filesChanged = filesChangedAll.filter((p) => !hasScope || scopeRoots.some((root) => under(p, root)));
     return { fullDir: !hasScope, paths: [...new Set([...scopeRoots, ...filesChanged, ...writePaths])] };
   }
   function verificationWriteOverlap(source, args, exec) {
     const mine = writeRoots(args, exec);
     const { paths: theirs } = verificationMonitoredPaths(source);
+    return mine.filter((a) => theirs.some((b) => under(a, b) || under(b, a)));
+  }
+  function runningReworkWriteOverlap(source, args, exec) {
+    const mine = writeRoots(args, exec);
+    const rawCwd = source.cwd ?? '';
+    const scoped = source.scope_paths ?? source.scope;
+    const hasScope = Array.isArray(scoped) && scoped.length > 0;
+    const mapPath = (p) => normPath(toLogicalPath(taskScopePath(rawCwd, p), source));
+    const writableRoots = (source.task_options?.writable_roots ?? [])
+      .filter((p) => typeof p === 'string' && p.trim())
+      .map(mapPath);
+    const scopeRoots = source.context?.write === false
+      ? (hasScope ? scoped.map(mapPath) : [])
+      : (hasScope ? scoped : ['.']).map(mapPath);
+    const theirs = [...new Set([...scopeRoots, ...writableRoots])];
     return mine.filter((a) => theirs.some((b) => under(a, b) || under(b, a)));
   }
   // 流水线依赖：新单的任务书（续接时含补充说明和回答）写了未验收单的任务号、精确产物文件路径、产物文件名（带扩展名）、
@@ -3899,6 +3924,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (overlap.length) throw new Error(verificationOverlapRefusal(jobId, overlap, tool, running));
     if (!running && cfg.verificationReuse && withoutVerificationProduct(source)) {
       throw new Error(`${tool}: verify_previous 任务 ${jobId} 受阻，没有改动或可核验结果。先处理原阻塞，或去掉 verify_previous。`);
+    }
+    return { source, overlap };
+  }
+  async function reworkRunningCheck(jobId, args, exec, tool) {
+    if (args.write !== true) return null;
+    const source = withReport(await conductor.waitJob(jobId, 0, exec?.signal));
+    if (unknownState(source) || !owns(exec?.agent?.id, source.context?.owner)) {
+      throw new Error(`${tool}: 返工中的任务 ${jobId} 归属未知或不属于当前会话，未派出这一单。`);
+    }
+    const overlap = runningReworkWriteOverlap(source, args, exec);
+    if (overlap.length) {
+      throw new Error(`${tool}: 这一单的写入范围（${overlap.slice(0, 3).join('、')}）与返工中的任务 ${jobId} 重叠，未派出这一单。` +
+        `等返工任务 ${jobId} 结束并核验结案后再派这一单；或把这一单的写入范围改到不重叠的路径。`);
     }
     return { source, overlap };
   }
@@ -4088,8 +4126,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (goal) pending.stale = staleDownstream(jobs);
       const deferred = plan && closeoutDeferral(jobs, pending, plan.args.verify_previous);
       if (deferred) {
-        // 核验已在跑：与 verify_previous 同一道重叠检查（verify_previous 的重叠在派单前已经查过）。
+        const reworkIds = new Set(deferred.via === 'rework_running' ? (deferred.job_ids ?? [deferred.job_id]) : (deferred.rework_ids ?? []));
+        // 核验已在跑：与 verify_previous 同一道重叠检查（verify_previous 的重叠在派单前已经查过）；返工在跑：检查不与返工单写入范围重叠。
         for (const id of deferred.job_ids ?? [deferred.job_id]) {
+          if (reworkIds.has(id)) {
+            try { await reworkRunningCheck(id, plan.args, plan.exec, tool); }
+            catch (error) { return errorText(error); }
+            continue;
+          }
           if (id === plan.args.verify_previous) continue;
           try { await verifyPreviousCheck(id, plan.args, plan.exec, tool, true); }
           catch (error) { return errorText(error); }
@@ -4927,6 +4971,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const deferLine = !deferred ? '' : deferred.via === 'verify_previous' && verify?.error
         ? `任务 ${deferred.job_id} 还没有验收，本该由随本单派出的核验处理，但核验没有派出；再派新任务会被拒，先 codex_verify ${deferred.job_id}。`
         : guard.parkedReview ? `任务 ${deferredIds} 的挂起复核会在核验结束后判定，这一单先放行。`
+        : deferred.via === 'rework_running'
+          ? `任务 ${deferredIds} 正在返工，这一单写入范围不重叠，先放行；返工及核验结束后要先对 ${deferredIds} 记 codex_review，才能再派新任务。`
+        : deferred.rework_ids?.length
+          ? `任务 ${deferredIds} 还没有验收，因为它们都在返工中、核验中或随本单派出核验，这一单先放行；结束后要先对 ${deferredIds} 记 codex_review（或记 needs_changes 并返工），才能再派新任务。`
         : `任务 ${deferredIds} 还没有验收，因为${deferred.job_ids ? '它们的核验都在跑或随本单派出' : `它的核验${deferred.via === 'running' ? '正在跑' : '随本单派出'}`}，这一单先放行；` +
           `核验结束后要先对 ${deferredIds} 记 codex_review（或记 needs_changes 并返工），才能再派新任务。`;
       const hints = [threadLine, verify?.line, deferLine, acceptanceHint(args), handoverHint(exec?.agent)].filter(Boolean).join('\n');

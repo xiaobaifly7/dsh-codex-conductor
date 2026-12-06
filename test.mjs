@@ -11277,7 +11277,8 @@ test('parallel-nudge 4a: verificationWriteOverlap ignores cross-session files_ch
   const ok = await h.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['dir-b'] }, s2Exec);
   assert.equal(ok.job_id, 'S2-WRITE');
 
-  // Empty-scope read-only source still falls back to ['.'] (entire cwd) and blocks writes in cwd.
+  // Empty-scope read-only source with no changed files no longer locks the entire cwd;
+  // empty-scope write source (or read-only source that actually modified files) still falls back to ['.'].
   const roSource = {
     job_id: 'RO-JOB', status: 'completed', execution_status: 'completed', cwd, sandbox: 'read-only',
     scope: [], scope_paths: [], files_changed: [],
@@ -11287,12 +11288,20 @@ test('parallel-nudge 4a: verificationWriteOverlap ignores cross-session files_ch
     job_id: 'V-RO', execution_status: 'running', status: 'running', cwd, scope_paths: [],
     context: { owner: 'S1', verification_of: 'RO-JOB' },
   };
-  const hRo = harness({ config: { startResult: { job_id: 'SHOULD-NOT-START', status: 'running' },
+  const hRo = harness({ config: { startResult: { job_id: 'RO-ALLOWED', status: 'running' },
     listResult: (argv) => argv.includes('--status') ? { jobs: [roCheck], total: 1 } : { jobs: [], total: 0 } } });
   hRo.finals['RO-JOB'] = roSource;
   hRo.finals['V-RO'] = roCheck;
+  assert.equal((await hRo.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['dir-b'] }, { agent: agentAt(cwd) })).job_id, 'RO-ALLOWED');
+
+  const writeUnscoped = { ...roSource, job_id: 'WR-JOB', sandbox: 'workspace-write', context: { ...roSource.context, write: true } };
+  const wrCheck = { ...roCheck, job_id: 'V-WR', context: { owner: 'S1', verification_of: 'WR-JOB' } };
+  const hWr = harness({ config: { startResult: { job_id: 'SHOULD-NOT-START', status: 'running' },
+    listResult: (argv) => argv.includes('--status') ? { jobs: [wrCheck], total: 1 } : { jobs: [], total: 0 } } });
+  hWr.finals['WR-JOB'] = writeUnscoped;
+  hWr.finals['V-WR'] = wrCheck;
   await assert.rejects(
-    hRo.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['dir-b'] }, { agent: agentAt(cwd) }),
+    hWr.tools.codex_run.execute({ ...RUN, cwd, write: true, scope: ['dir-b'] }, { agent: agentAt(cwd) }),
     /不能边改边核验/,
   );
 });
