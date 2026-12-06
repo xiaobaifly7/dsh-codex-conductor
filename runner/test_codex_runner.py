@@ -11478,6 +11478,93 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.runner.commit_worktree(ctx, run_dir, res_sub_ok)
         self.assertIn("worktree_commit", res_sub_ok, f"deleting subdir/a.txt under cwd=slot/subdir scope=['a.txt'] should commit: {res_sub_ok}")
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_intent_merge_commit_worktree_merging_prefix_and_list_jobs_intent_branch(self):
+        repo = self.tmp / "merge-prefix-repo"
+        repo.mkdir(parents=True)
+        (repo / "a.txt").write_text("base\n", "utf-8")
+
+        def git_in(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=True, capture_output=True, text=True,
+            ).stdout
+
+        git_in(repo, "init", "-q", "-b", "main")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "base")
+
+        # Create conflicting side branch and start a merge in progress
+        git_in(repo, "checkout", "-q", "-b", "side")
+        (repo / "a.txt").write_text("from-side\n", "utf-8")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "side-job: side edit")
+
+        git_in(repo, "checkout", "-q", "main")
+        (repo / "a.txt").write_text("from-main\n", "utf-8")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "main-job: main edit")
+
+        merge_proc = subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-ff", "--no-commit", "side"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(merge_proc.returncode, 0, "expected conflict to create MERGE_HEAD")
+        # Resolve conflict cleanly
+        (repo / "a.txt").write_text("merged-both\n", "utf-8")
+
+        run_dir = self.tmp / "20261206-181000-res123"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ctx = {
+            "owner": "session-intent1",
+            "task": "Resolve conflict in a.txt",
+            "acceptance": ["a.txt conflict resolved cleanly"],
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo),
+                "worktree_branch": "job/intent1/res123",
+                "worktree_intent_branch": "intent/intent1/I1",
+                "intent_id": "I1",
+            },
+        }
+        res = {"status": "completed", "cwd": str(repo), "scope": ["a.txt"]}
+        self.runner.commit_worktree(ctx, run_dir, res)
+        self.assertIn("worktree_commit", res, f"conflict resolution commit must succeed: {res}")
+        subject = git_in(repo, "show", "-s", "--format=%s", res["worktree_commit"]).strip()
+        self.assertTrue(
+            subject.startswith("20261206-181000-res123:"),
+            f"conflict-resolution merge commit must carry job_id prefix, got: {subject!r}",
+        )
+        parents = git_in(repo, "rev-list", "--parents", "-n", "1", res["worktree_commit"]).strip().split()[1:]
+        self.assertEqual(len(parents), 2, "must still be a real 2-parent merge commit")
+
+        # Verify list_jobs exposes worktree_intent_branch from context.routing
+        fake_home = self.tmp / "runner-home-intent"
+        job_dir = fake_home / "jobs" / "20261206-181000-res123"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / "args.json").write_text(json.dumps({
+            "cwd": str(repo),
+            "sandbox": "workspace-write",
+            "context": ctx,
+        }), "utf-8")
+        (job_dir / "result.json").write_text(json.dumps({
+            "job_id": "20261206-181000-res123",
+            "cwd": str(repo),
+            "status": "completed",
+            "started_at": 1700000000,
+        }), "utf-8")
+        list_args = SimpleNamespace(
+            command="list", owner="session-intent1", also_owner=[], cwd=None, job_id=[],
+            status=None, needs_attention=False, offset=0, limit=20,
+            thread_id=None, parent_job=None, task_key=None, verification_of=None,
+        )
+        with mock.patch.object(self.runner, "HOME", fake_home):
+            listed = self.runner.list_jobs(list_args)
+        matched = [j for j in listed["jobs"] if j["job_id"] == "20261206-181000-res123"]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["context"].get("worktree_intent_branch"), "intent/intent1/I1")
+        self.assertEqual(matched[0]["context"].get("intent_id"), "I1")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

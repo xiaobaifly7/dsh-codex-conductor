@@ -745,9 +745,13 @@ export function computeIntentState(intent, facts = {}) {
     return { state: 'queued', state_label: INTENT_STATE_LABELS.queued, job_counts };
   }
 
-  // Determine whether write commits are still not in main
+  // Determine whether write commits / intent branch are still not fully merged into main
   let hasUnmergedCommits = false;
-  if (typeof facts.unmergedCommits === 'number') {
+  if (typeof facts.intentBranchAhead === 'number') {
+    hasUnmergedCommits = facts.intentBranchAhead > 0;
+  } else if (typeof facts.intentBranchMerged === 'boolean') {
+    hasUnmergedCommits = !facts.intentBranchMerged;
+  } else if (typeof facts.unmergedCommits === 'number') {
     hasUnmergedCommits = facts.unmergedCommits > 0;
   } else if (typeof facts.hasUnmergedCommits === 'boolean') {
     hasUnmergedCommits = facts.hasUnmergedCommits;
@@ -833,6 +837,42 @@ export function matchQuestionsToIntents(activeQuestionBatches, intents) {
     }
   }
   return byIntent;
+}
+
+export function intentBranchAheadCount(repo, baseBranch, intentBranch, cache = new Map(), signal = undefined) {
+  if (!repo || !baseBranch || !intentBranch) return Promise.resolve({ exists: false, ahead: 0 });
+  const key = `${normPathKey(repo)}::${baseBranch}::${intentBranch}`;
+  if (cache.has(key)) return cache.get(key);
+  if (!existsSync(repo)) {
+    const p = Promise.resolve({ exists: false, ahead: 0 });
+    cache.set(key, p);
+    return p;
+  }
+  const p = new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-c', 'core.longpaths=true', '-C', repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${intentBranch}`],
+      { timeout: 5_000, windowsHide: true, signal, maxBuffer: 64 * 1024 },
+      (verifyErr) => {
+        if (verifyErr) {
+          if (verifyErr.code === 1) return resolve({ exists: false, ahead: 0 });
+          return resolve({ exists: false, ahead: null });
+        }
+        execFile(
+          'git',
+          ['-c', 'core.longpaths=true', '-C', repo, 'rev-list', '--count', `${baseBranch}..refs/heads/${intentBranch}`],
+          { timeout: 5_000, windowsHide: true, signal, maxBuffer: 64 * 1024 },
+          (cntErr, stdout) => {
+            if (cntErr) return resolve({ exists: true, ahead: null });
+            const n = Number.parseInt(String(stdout ?? '').trim(), 10);
+            resolve({ exists: true, ahead: Number.isFinite(n) && n >= 0 ? n : 0 });
+          },
+        );
+      },
+    );
+  });
+  cache.set(key, p);
+  return p;
 }
 
 export function isCommitInBranch(repo, commit, baseBranch, cache = new Map(), signal = undefined) {
@@ -963,6 +1003,7 @@ export async function buildSessionIntents({
   jobs: providedJobs = null,
   activeQuestions: providedQuestions = null,
   isCommitInBranchFn = isCommitInBranch,
+  intentBranchAheadFn = intentBranchAheadCount,
 } = {}) {
   const store = intentStore ?? createIntentStore(stateDirectory);
   const predecessors = readHandoverPredecessors(sessionId, stateDirectory, aliases);
@@ -1076,20 +1117,48 @@ export async function buildSessionIntents({
     }
   }
 
-  // Check commit ancestry for each intent's passing write jobs
+  // Check intent branches & commit ancestry for each intent's passing write jobs
   const gitCache = new Map();
+  const branchCache = new Map();
   const unmergedByIntent = new Map();
+  const intentBranchAheadByIntent = new Map();
+  const usesIntentBranchByIntent = new Map();
   const reposByIntent = new Map();
   for (const intent of intents) {
     const iJobs = jobsByIntent.get(intent.id) ?? [];
     let unmergedCount = 0;
+    let branchAheadTotal = 0;
+    let usesIntentBranch = false;
     const repos = new Set();
+    const branchChecks = new Map();
+
+    const addBranchCheck = (targetRepo, baseBranch, intentBranch) => {
+      if (!targetRepo || !baseBranch || !intentBranch) return;
+      const k = `${normPathKey(targetRepo)}::${intentBranch}`;
+      if (!branchChecks.has(k)) branchChecks.set(k, { targetRepo, baseBranch, intentBranch });
+    };
+
+    for (const [, wt] of wtByRepo) {
+      if (wt?.repo && wt?.branch && wt?.base_branch) {
+        const convTag = String(wt.branch).replace(/^conv\//, '').trim();
+        if (convTag) addBranchCheck(wt.repo, wt.base_branch, `intent/${convTag}/${intent.id}`);
+      }
+    }
+
     for (const job of iJobs) {
       if (job.context?.verification_of || job.context?.write === false) continue;
       if (jobExecStatus(job) === 'cancelled') continue;
       const repo = job.context?.routing?.worktree_repo ?? job.context?.worktree_repo ?? null;
       const rk = repo ? normPathKey(repo) : '';
       if (rk) repos.add(rk);
+      const wt = rk ? wtByRepo.get(rk) : null;
+      const targetRepo = wt?.repo || repo;
+      const baseBranch = wt?.base_branch;
+      const explicitIntentBranch = job.context?.routing?.worktree_intent_branch ?? job.context?.worktree_intent_branch ?? null;
+      if (explicitIntentBranch) {
+        usesIntentBranch = true;
+        if (targetRepo && baseBranch) addBranchCheck(targetRepo, baseBranch, explicitIntentBranch);
+      }
       if (jobExecStatus(job) !== 'completed' || !PASSING_VERIFICATION.has(job.verification_status)) continue;
       const commit = job.worktree_commit;
       if (!commit) continue;
@@ -1098,25 +1167,40 @@ export async function buildSessionIntents({
         continue;
       }
       if (job.merged_to_main === true) continue;
-      const wt = rk ? wtByRepo.get(rk) : null;
-      const targetRepo = wt?.repo || repo;
-      const baseBranch = wt?.base_branch;
-      if (targetRepo && baseBranch) {
+      if (!explicitIntentBranch && targetRepo && baseBranch) {
         const inMain = await isCommitInBranchFn(targetRepo, commit, baseBranch, gitCache, signal);
         if (inMain === false) unmergedCount += 1;
       }
     }
-    unmergedByIntent.set(intent.id, unmergedCount);
+
+    for (const { targetRepo, baseBranch, intentBranch } of branchChecks.values()) {
+      const res = await intentBranchAheadFn(targetRepo, baseBranch, intentBranch, branchCache, signal);
+      if (res?.exists) {
+        usesIntentBranch = true;
+        if (typeof res.ahead === 'number' && res.ahead > 0) {
+          branchAheadTotal += res.ahead;
+        }
+      }
+    }
+
+    usesIntentBranchByIntent.set(intent.id, usesIntentBranch);
+    if (usesIntentBranch) {
+      intentBranchAheadByIntent.set(intent.id, branchAheadTotal);
+      unmergedByIntent.set(intent.id, branchAheadTotal);
+    } else {
+      unmergedByIntent.set(intent.id, unmergedCount);
+    }
     reposByIntent.set(intent.id, repos);
   }
 
-  // Attach conversation-level merge issues to active intents with unmerged commits in that repo
-  // (fallback to active intents touching that repo only when no intent has tracked unmerged commits).
+  // Attach conversation-level merge issues to active legacy intents with unmerged commits in that repo
+  // (skip intents running on independent intent branches whose merge health is tracked per-intent).
   for (const [rk, issues] of convIssuesByRepo) {
-    const withUnmerged = intents.filter((i) => i.lifecycle === 'active' && (unmergedByIntent.get(i.id) ?? 0) > 0 && reposByIntent.get(i.id)?.has(rk));
+    const legacyActive = intents.filter((i) => i.lifecycle === 'active' && !usesIntentBranchByIntent.get(i.id));
+    const withUnmerged = legacyActive.filter((i) => (unmergedByIntent.get(i.id) ?? 0) > 0 && reposByIntent.get(i.id)?.has(rk));
     const matchingIntents = withUnmerged.length
       ? withUnmerged
-      : intents.filter((i) => i.lifecycle === 'active' && reposByIntent.get(i.id)?.has(rk));
+      : legacyActive.filter((i) => reposByIntent.get(i.id)?.has(rk));
     for (const i of matchingIntents) {
       for (const issue of issues) pushMergeIssue(i.id, issue);
     }
@@ -1133,8 +1217,10 @@ export async function buildSessionIntents({
   for (const intent of intents) {
     const iJobs = jobsByIntent.get(intent.id) ?? [];
     const qs = questionsByIntent.get(intent.id) ?? [];
+    const hasBranchAhead = intentBranchAheadByIntent.has(intent.id);
     factsByIntent.set(intent.id, {
       jobs: iJobs,
+      ...(hasBranchAhead ? { intentBranchAhead: intentBranchAheadByIntent.get(intent.id) } : {}),
       unmergedCommits: unmergedByIntent.get(intent.id) ?? 0,
       mergeIssues: mergeIssuesByIntent.get(intent.id) ?? [],
       unansweredQuestions: qs,

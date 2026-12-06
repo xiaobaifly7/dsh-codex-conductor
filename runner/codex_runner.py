@@ -3089,7 +3089,8 @@ def commit_worktree(context, run_dir, result, args=None):
         except ValueError:
             named = False
         identity = () if named else ("-c", "user.name=codex-conductor", "-c", "user.email=codex-conductor@localhost")
-        query(*identity, "commit", "-q", "--no-edit", *(() if merging else ("-m", f"{run_dir.name}: {title}" if title else run_dir.name)))
+        msg = f"{run_dir.name}: {title}" if title else (f"{run_dir.name}: merge conflict resolved" if merging else run_dir.name)
+        query(*identity, "commit", "-q", "--no-edit", "-m", msg)
         return {"worktree_commit": os.fsdecode(query("rev-parse", "HEAD")).strip()}
 
     try:
@@ -5594,7 +5595,7 @@ def list_jobs(args):
                          **{key: j["context"][key] for key in ("verification_of", "fallback_of") if key in j["context"]},
                          # Pipelined tasks: the unverified tasks this one was dispatched on top of (plugin close-out guard).
                          **{key: (j["context"].get("routing") or {})[key] for key in (
-                            "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_lock_base",
+                            "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_intent_branch", "worktree_lock_base",
                             "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_lock_all",
                             "worktree_verify_owner", "worktree_verify_slot", "intent_id")
                             if (j["context"].get("routing") or {}).get(key)}}

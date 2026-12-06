@@ -119,6 +119,11 @@ function shortReasonText(status, reason, files, message) {
     conv_writer_running: '对话 worktree 仍有写入单在跑',
     unexpected_deletions: `包含超出 scope 的文件删除${filePart}`,
     junction_restore_failed: `拆旧 junction 后恢复跟踪文件失败${filePart}`,
+    unverified_commits: '目的分支包含未核验通过的提交',
+    unattributed_commits: '目的分支包含找不到归属任务的提交',
+    audit_failed: '目的分支提交审计未通过',
+    audit_git_error: '目的分支提交审计查询失败',
+    ref_update_failed: '目的分支引用更新失败',
     merge_error: '合并出错',
   };
   if (reason && map[reason]) return map[reason];
@@ -225,6 +230,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
   };
 
   const convKey = (sessionId, repo) => `conv::${sessionId}::${canonPathKey(repo)}`;
+  const intentKey = (sessionId, repo, intentId) => `intent::${sessionId}::${canonPathKey(repo)}::${intentId}`;
   const slotKey = (repo, slotId) => `slot::${canonPathKey(repo)}::${slotId}`;
 
   const recordConversationMerge = (sessionId, entry, result, message = '') => {
@@ -272,6 +278,52 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     return changed;
   };
 
+  const recordIntentMerge = (sessionId, entry, intentId, intentBranch, result, message = '') => {
+    if (!sessionId || !entry?.repo || !intentId || !result) return null;
+    const status = result.status;
+    if (!['blocked', 'conflict', 'error'].includes(status)) return null;
+    const data = read();
+    const key = intentKey(sessionId, entry.repo, intentId);
+    const files = Array.isArray(result.files) ? result.files.filter((f) => typeof f === 'string') : [];
+    const reason = result.reason || (status === 'conflict' ? 'conflict' : status === 'error' ? 'merge_error' : 'blocked');
+    const record = {
+      key,
+      source: 'intent_merge',
+      sessionId,
+      intent_id: intentId,
+      repo: normPath(entry.repo),
+      branch: intentBranch ?? null,
+      base_branch: entry.base_branch ?? null,
+      status,
+      reason,
+      message: message || result.message || shortReasonText(status, reason, files, ''),
+      files,
+      count: Number.isFinite(result.count) ? result.count : files.length,
+      slot_id: null,
+      job_id: null,
+      updatedAt: new Date().toISOString(),
+    };
+    data.entries[key] = record;
+    write(data);
+    return record;
+  };
+
+  const clearIntentMerge = (sessionId, repo, intentId, predecessors = []) => {
+    if (!repo || !intentId) return false;
+    const data = read();
+    const ids = [sessionId, ...predecessors].filter(Boolean);
+    let changed = false;
+    for (const id of ids) {
+      const key = intentKey(id, repo, intentId);
+      if (Object.hasOwn(data.entries, key)) {
+        delete data.entries[key];
+        changed = true;
+      }
+    }
+    if (changed) write(data);
+    return changed;
+  };
+
   const slotHealthStatus = (slotStatus) => {
     if (slotStatus === 'retained') return 'retained';
     if (slotStatus === 'conflict') return 'conflict';
@@ -304,8 +356,9 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       key,
       source: 'job_slot',
       sessionId: sessionId || slot.session_owner || null,
+      intent_id: slot.intent_id || null,
       repo: normPath(slot.repo),
-      branch: slot.conv_branch || slot.branch || null,
+      branch: slot.intent_branch || slot.conv_branch || slot.branch || null,
       base_branch: null,
       status: mapped,
       reason,
@@ -353,8 +406,9 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
         key,
         source: 'job_slot',
         sessionId: resolveSession(slot) || slot.session_owner || null,
+        intent_id: slot.intent_id || null,
         repo: normPath(slot.repo),
-        branch: slot.conv_branch || slot.branch || null,
+        branch: slot.intent_branch || slot.conv_branch || slot.branch || null,
         base_branch: null,
         status: mapped,
         reason,
@@ -367,7 +421,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       };
       const prev = data.entries[key];
       if (!prev || prev.status !== next.status || prev.reason !== next.reason || prev.message !== next.message ||
-          prev.sessionId !== next.sessionId || JSON.stringify(prev.files) !== JSON.stringify(next.files)) {
+          prev.sessionId !== next.sessionId || (prev.intent_id ?? null) !== next.intent_id ||
+          JSON.stringify(prev.files) !== JSON.stringify(next.files)) {
         data.entries[key] = next;
         changed = true;
       }
@@ -391,16 +446,29 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       (!allowedRepos || allowedRepos.has(canonPathKey(entry.repo))));
   };
 
+  const retryableIntentEntries = (repos = null) => {
+    const allowedRepos = Array.isArray(repos) && repos.length ? new Set(repos.map(canonPathKey)) : null;
+    return Object.values(read().entries).filter((entry) =>
+      entry &&
+      entry.source === 'intent_merge' &&
+      entry.intent_id &&
+      ['blocked', 'error'].includes(entry.status) &&
+      (!allowedRepos || allowedRepos.has(canonPathKey(entry.repo))));
+  };
+
   return {
     file,
     all: () => read().entries,
     list: () => Object.values(read().entries),
     recordConversationMerge,
     clearConversationMerge,
+    recordIntentMerge,
+    clearIntentMerge,
     syncJobSlot,
     clearJobSlot,
     syncFromJobWorktrees,
     retryableConversationEntries,
+    retryableIntentEntries,
   };
 }
 
@@ -914,6 +982,7 @@ export async function buildWorkspaceOverview({
             reason: i.reason ?? null,
             message: i.message || shortReasonText(i.status, i.reason, i.files, ''),
             files: Array.isArray(i.files) ? i.files : [],
+            ...(i.intent_id ? { intent_id: i.intent_id } : {}),
             ...(i.slot_id ? { slot_id: i.slot_id } : {}),
             ...(i.job_id ? { job_id: i.job_id } : {}),
           })),
