@@ -7,7 +7,7 @@ import path from 'node:path';
 import { apply } from './index.mjs';
 import { computeIntentState, buildSessionIntents } from './intent.mjs';
 import {
-  auditIntentCommits, ensureIntentBranch, intentBranchName, mergeIntentToMain, mergeJobToIntent, openWorktree, acquireJobWorktree,
+  auditIntentCommits, ensureIntentBranch, intentBranchName, mergeIntentToMain, mergeJobToIntent, openWorktree, acquireJobWorktree, realPathKey,
 } from './worktree.mjs';
 
 const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-intent-merge-test-')));
@@ -263,7 +263,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     recordTestIntentCommit: (sha, rec) => {
       const f = path.join(stateDir, 'intent-commits.json');
       const data = existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : { repos: {} };
-      const key = realpathSync(repo).replace(/\\/g, '/').toLowerCase();
+      const key = realPathKey(repo);
       if (!data.repos[key]) data.repos[key] = { repo, commits: {} };
       data.repos[key].commits[sha] = { merged_at: new Date().toISOString(), ...rec };
       writeFileSync(f, JSON.stringify(data, null, 2));

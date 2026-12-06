@@ -1933,7 +1933,8 @@ test('review-fix #1 (same_bytes TOCTOU): deleting or mutating main-repo same_byt
     writeFileSync(path.join(root, 'a', 'first.txt'), 'first-file-v1\n');
     writeFileSync(path.join(root, 'b', 'target.txt'), 'unique-unless-in-main-v1\n');
     // Keep target.txt untracked (ignored) so it only matches via same_bytes, NOT reachable_blob.
-    writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\na/\nb/\n');
+    // Ignore shared directories by name (no trailing slash) so POSIX symlinks match Windows junctions.
+    writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\na\nb\n');
     commitAll(root, 'ignore a and b');
 
     const conv = await openWorktree({ repo: root, owner: 'session-rfix01a-0', maxUntracked: 10 });
@@ -1983,7 +1984,7 @@ test('review-fix #1 (same_bytes TOCTOU): deleting or mutating main-repo same_byt
     mkdirSync(path.join(root, 'b'), { recursive: true });
     writeFileSync(path.join(root, 'a', 'first.txt'), 'first-file-v1\n');
     writeFileSync(path.join(root, 'b', 'target.txt'), 'original-precious-data\n');
-    writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\na/\nb/\n');
+    writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\na\nb\n');
     commitAll(root, 'ignore a and b');
 
     const conv = await openWorktree({ repo: root, owner: 'session-rfix01b-0', maxUntracked: 10 });
