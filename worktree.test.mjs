@@ -1671,3 +1671,614 @@ test('review199 #6 (git ls-files failure aborts remove): recycleJobWorktree(remo
   assert.equal(existsSync(path.join(slot.path, '.git')), true, '.git MUST remain intact when ls-files fails');
   assert.equal(lstatSync(path.join(slot.path, 'vm')).isSymbolicLink(), true, 'junctions MUST remain intact when ls-files fails');
 });
+
+test('slot-reclaim #1 (original-fs injection): fake original-fs loaded under Electron versions handles all slot fs calls without setting process.noAsar', async () => {
+  const nodeFs = await import('node:fs');
+  const nodeFsp = await import('node:fs/promises');
+  const wt = await import('./worktree.mjs');
+  const root = repo('slot-reclaim-fake-original-fs');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\n*.asar\n');
+  mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'raw-asar-bytes\n');
+  commitAll(root, 'setup asar');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-sr000001-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/sr000001/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+  // Remove junctions and .git; keep hardlinked app.asar + non-hardlinked byte-identical config.yaml.
+  for (const rel of slot.links ?? []) {
+    const at = path.join(slot.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot.path, '.git'), { force: true });
+  rmSync(path.join(slot.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot.path, 'src'), { recursive: true, force: true });
+  const cfgPath = path.join(slot.path, '409-work', 'gates-before', 'config.yaml');
+  rmSync(cfgPath, { force: true });
+  writeFileSync(cfgPath, 'tracked: 1\n');
+
+  const calls = new Map();
+  const record = (name, target) => {
+    if (!calls.has(name)) calls.set(name, []);
+    calls.get(name).push(String(target ?? ''));
+  };
+  const realpathSpy = (...args) => { record('realpathSync', args[0]); return nodeFs.realpathSync(...args); };
+  realpathSpy.native = (...args) => { record('realpathSync.native', args[0]); return (nodeFs.realpathSync.native ?? nodeFs.realpathSync)(...args); };
+  const fakePromises = {
+    ...nodeFsp,
+    async open(p, ...rest) { record('promises.open', p); return nodeFsp.open(p, ...rest); },
+    async unlink(p, ...rest) { record('promises.unlink', p); return nodeFsp.unlink(p, ...rest); },
+    async rmdir(p, ...rest) { record('promises.rmdir', p); return nodeFsp.rmdir(p, ...rest); },
+    async rm(p, ...rest) { record('promises.rm', p); return nodeFsp.rm(p, ...rest); },
+  };
+  const fakeOriginalFs = {
+    ...nodeFs,
+    existsSync(p) { record('existsSync', p); return nodeFs.existsSync(p); },
+    lstatSync(p, ...rest) { record('lstatSync', p); return nodeFs.lstatSync(p, ...rest); },
+    readdirSync(p, ...rest) { record('readdirSync', p); return nodeFs.readdirSync(p, ...rest); },
+    readFileSync(p, ...rest) { record('readFileSync', p); return nodeFs.readFileSync(p, ...rest); },
+    openSync(p, ...rest) { record('openSync', p); return nodeFs.openSync(p, ...rest); },
+    readSync(fd, ...rest) { record('readSync', fd); return nodeFs.readSync(fd, ...rest); },
+    closeSync(fd) { record('closeSync', fd); return nodeFs.closeSync(fd); },
+    realpathSync: realpathSpy,
+    promises: fakePromises,
+  };
+
+  let requiredId = null;
+  const prevNoAsar = process.noAsar;
+  wt.configureRawFs({
+    versions: { electron: '44.7.0' },
+    requireFn(id) {
+      requiredId = id;
+      if (id === 'original-fs') return fakeOriginalFs;
+      throw new Error(`unexpected require: ${id}`);
+    },
+  });
+  try {
+    assert.equal(requiredId, 'original-fs', 'Electron runtime must request original-fs');
+    assert.equal(wt.rawFsStatus().degraded, false);
+    assert.equal(process.noAsar, prevNoAsar, 'must NOT mutate global process.noAsar');
+    assert.equal(wt.isDotGitConfirmedMissing(slot.path), true);
+
+    const cleaned = await wt.cleanupBrokenHardlinkSlot({
+      repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch,
+      _logger: { warn() {}, info() {} },
+    });
+    assert.equal(cleaned.status, 'cleaned', `expected cleaned via injected original-fs, got: ${JSON.stringify(cleaned)}`);
+    assert.equal(process.noAsar, prevNoAsar, 'must still NOT mutate global process.noAsar');
+
+    assert.ok((calls.get('lstatSync') ?? []).some(p => p.endsWith('app.asar')), 'lstatSync on app.asar must route through original-fs');
+    assert.ok((calls.get('readdirSync') ?? []).length > 0, 'readdirSync must route through original-fs');
+    assert.ok((calls.get('promises.open') ?? []).some(p => p.endsWith('config.yaml')), 'async byte-compare open must route through original-fs.promises');
+    assert.ok((calls.get('promises.unlink') ?? []).some(p => p.endsWith('app.asar')), 'unlink on app.asar must route through original-fs.promises');
+    assert.ok((calls.get('promises.rmdir') ?? []).length > 0, 'rmdir must route through original-fs.promises');
+    assert.ok((calls.get('promises.rm') ?? []).length > 0, 'metadata rm must route through original-fs.promises');
+    assert.equal(existsSync(slot.path), false);
+    assert.equal(readFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'utf8'), 'raw-asar-bytes\n');
+  } finally {
+    wt.configureRawFs(null);
+  }
+});
+
+test('slot-reclaim #2 (content-verified reclaim): broken slot with hardlink, byte-identical copy, and reachable git blob is cleanly reclaimed', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('slot-reclaim-3-categories');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\n*.asar\n');
+  mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+  mkdirSync(path.join(root, 'legacy'), { recursive: true });
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'same-bytes-config: v1\n');
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'hardlink-asar-bytes\n');
+  writeFileSync(path.join(root, 'legacy', 'historical.txt'), 'historical-reachable-blob-content-v1\n');
+  commitAll(root, 'initial commit with historical blob');
+
+  // Later commit removes legacy/historical.txt from working tree so it ONLY lives as a reachable blob in git ODB.
+  rmSync(path.join(root, 'legacy', 'historical.txt'), { force: true });
+  commitAll(root, 'remove historical.txt from working tree');
+  assert.equal(existsSync(path.join(root, 'legacy', 'historical.txt')), false);
+
+  const conv = await openWorktree({ repo: root, owner: 'session-sr000002-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/sr000002/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+  for (const rel of slot.links ?? []) {
+    const at = path.join(slot.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot.path, '.git'), { force: true });
+  rmSync(path.join(slot.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot.path, 'src'), { recursive: true, force: true });
+
+  // (a) Hardlink: 409-work/gates-before/app.asar (already hardlinked to main repo)
+  const slotAsar = path.join(slot.path, '409-work', 'gates-before', 'app.asar');
+  assert.equal(lstatSync(slotAsar, { bigint: true }).ino, lstatSync(path.join(root, '409-work', 'gates-before', 'app.asar'), { bigint: true }).ino);
+
+  // (b) Non-hardlink byte-identical copy: 409-work/gates-before/config.yaml
+  const slotCfg = path.join(slot.path, '409-work', 'gates-before', 'config.yaml');
+  rmSync(slotCfg, { force: true });
+  writeFileSync(slotCfg, 'same-bytes-config: v1\n');
+  assert.notEqual(lstatSync(slotCfg, { bigint: true }).ino, lstatSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), { bigint: true }).ino);
+
+  // (c) Reachable git blob (not present on main repo working tree): legacy/old-name.txt
+  mkdirSync(path.join(slot.path, 'legacy'), { recursive: true });
+  writeFileSync(path.join(slot.path, 'legacy', 'old-name.txt'), 'historical-reachable-blob-content-v1\n');
+
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  assert.equal(existsSync(meta1), true);
+
+  const res = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch,
+    _logger: { warn() {}, info() {} },
+  });
+  assert.equal(res.status, 'cleaned', `expected cleaned across all 3 content categories, got: ${JSON.stringify(res)}`);
+  assert.equal(res.content_verified, true);
+  assert.deepEqual(res.verified_counts, { hardlink: 1, same_bytes: 1, reachable_blob: 1 });
+  assert.equal(existsSync(slot.path), false, 'broken slot dir must be removed');
+  assert.equal(existsSync(meta1), false, 'worktree metadata must be removed');
+  assert.equal(readFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'utf8'), 'hardlink-asar-bytes\n');
+  assert.equal(readFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'utf8'), 'same-bytes-config: v1\n');
+});
+
+test('slot-reclaim #3 (unique file & unreachable dangling blob): retains broken slot, deletes nothing, and records first_unique_file', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('slot-reclaim-unique-file');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\n*.asar\n');
+  mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'same-bytes-config: v1\n');
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'hardlink-asar-bytes\n');
+  commitAll(root, 'setup unique test');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-sr000003-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/sr000003/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+  for (const rel of slot.links ?? []) {
+    const at = path.join(slot.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot.path, '.git'), { force: true });
+  rmSync(path.join(slot.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot.path, 'src'), { recursive: true, force: true });
+  const slotCfg = path.join(slot.path, '409-work', 'gates-before', 'config.yaml');
+  rmSync(slotCfg, { force: true });
+  writeFileSync(slotCfg, 'same-bytes-config: v1\n');
+
+  // Sub-case A: mix a unique file not in main repo or any reachable commit.
+  mkdirSync(path.join(slot.path, 'notes'), { recursive: true });
+  const uniqueFile = path.join(slot.path, 'notes', 'unique-draft.txt');
+  writeFileSync(uniqueFile, 'brand-new-unique-unsaved-content\n');
+
+  const resUnique = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch,
+    _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resUnique.status, 'retained');
+  assert.equal(resUnique.reason, 'broken_slot_non_hardlink');
+  assert.equal(resUnique.content_verified, false);
+  assert.equal(resUnique.first_unique_file, 'notes/unique-draft.txt');
+  assert.deepEqual(resUnique.files, ['notes/unique-draft.txt']);
+  assert.equal(existsSync(uniqueFile), true, 'unique file must remain untouched');
+  assert.equal(existsSync(path.join(slot.path, '409-work', 'gates-before', 'app.asar')), true, 'hardlink must remain untouched when unique file exists');
+
+  // Sub-case B: replace unique file with an UNREACHABLE dangling blob written via git hash-object -w (must still retain!).
+  rmSync(uniqueFile, { force: true });
+  const danglingFile = path.join(slot.path, 'notes', 'dangling-only.txt');
+  writeFileSync(danglingFile, 'unreachable-dangling-blob-content\n');
+  git(root, 'hash-object', '-w', danglingFile);
+
+  const resDangling = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch,
+    _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resDangling.status, 'retained', 'unreachable dangling blob must NOT satisfy reachable-commit condition (c)');
+  assert.equal(resDangling.reason, 'broken_slot_non_hardlink');
+  assert.equal(resDangling.first_unique_file, 'notes/dangling-only.txt');
+  assert.equal(existsSync(danglingFile), true);
+});
+
+test('slot-reclaim #6 (non-blocking async scan yields to event loop): scanning hundreds of files schedules concurrent setImmediate ticks', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('slot-reclaim-event-loop-yield');
+  const fileCount = 350;
+  mkdirSync(path.join(root, 'bulk'), { recursive: true });
+  for (let i = 0; i < fileCount; i++) {
+    writeFileSync(path.join(root, 'bulk', `f-${String(i).padStart(4, '0')}.txt`), `payload-${i}-${'x'.repeat(512)}\n`);
+  }
+  commitAll(root, 'bulk files');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-sr000006-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/sr000006/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+  for (const rel of slot.links ?? []) {
+    const at = path.join(slot.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot.path, '.git'), { force: true });
+  rmSync(path.join(slot.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot.path, 'src'), { recursive: true, force: true });
+
+  // Run a parallel setImmediate counter during verifyBrokenSlotContent to prove the event loop is not blocked.
+  let ticks = 0;
+  let active = true;
+  const pump = () => {
+    if (!active) return;
+    ticks++;
+    setImmediate(pump);
+  };
+  setImmediate(pump);
+
+  const verified = await wt.verifyBrokenSlotContent({
+    repo: root,
+    slotPath: slot.path,
+    convBranch: conv.branch,
+  });
+  active = false;
+
+  assert.equal(verified.ok, true, `expected bulk slot to verify cleanly, got: ${verified.reason || verified.message}`);
+  assert.equal(verified.verifiedCounts.same_bytes, fileCount);
+  assert.ok(ticks >= 3, `expected setImmediate counter to advance multiple times during 350-file scan, got ticks=${ticks}`);
+});
+
+test('review-fix #1 (same_bytes TOCTOU): deleting or mutating main-repo same_bytes file before unlink aborts slot and keeps slot file intact', async () => {
+  const wt = await import('./worktree.mjs');
+  const nodeFsp = await import('node:fs/promises');
+
+  // Sub-case A: main-repo same_bytes file is deleted (ENOENT) between phase-1 scan and phase-2 unlink.
+  {
+    const root = repo('rfix-1a-same-bytes-enoent');
+    mkdirSync(path.join(root, 'a'), { recursive: true });
+    mkdirSync(path.join(root, 'b'), { recursive: true });
+    writeFileSync(path.join(root, 'a', 'first.txt'), 'first-file-v1\n');
+    writeFileSync(path.join(root, 'b', 'target.txt'), 'unique-unless-in-main-v1\n');
+    // Keep target.txt untracked (ignored) so it only matches via same_bytes, NOT reachable_blob.
+    // Ignore shared directories by name (no trailing slash) so POSIX symlinks match Windows junctions.
+    writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\na\nb\n');
+    commitAll(root, 'ignore a and b');
+
+    const conv = await openWorktree({ repo: root, owner: 'session-rfix01a-0', maxUntracked: 10 });
+    const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/rfix01a/j1', existingSlots: [] });
+    assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+    for (const rel of slot.links ?? []) {
+      const at = path.join(slot.path, ...rel.split('/'));
+      try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+    }
+    rmSync(path.join(slot.path, '.git'), { force: true });
+    rmSync(path.join(slot.path, '.gitignore'), { force: true });
+    rmSync(path.join(slot.path, 'src'), { recursive: true, force: true });
+    mkdirSync(path.join(slot.path, 'a'), { recursive: true });
+    mkdirSync(path.join(slot.path, 'b'), { recursive: true });
+    const slotFirst = path.join(slot.path, 'a', 'first.txt');
+    const slotTarget = path.join(slot.path, 'b', 'target.txt');
+    writeFileSync(slotFirst, 'first-file-v1\n');
+    writeFileSync(slotTarget, 'unique-unless-in-main-v1\n');
+
+    const mainTarget = path.join(root, 'b', 'target.txt');
+    const racingFsp = {
+      ...nodeFsp,
+      async unlink(p, ...rest) {
+        const res = await nodeFsp.unlink(p, ...rest);
+        if (path.resolve(p) === path.resolve(slotFirst) && existsSync(mainTarget)) {
+          rmSync(mainTarget, { force: true });
+        }
+        return res;
+      },
+    };
+    const res = await wt.cleanupBrokenHardlinkSlot({
+      repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch,
+      _rawFs: wt.rawFs, _rawFsp: racingFsp, _logger: { warn() {}, info() {} },
+    });
+    assert.equal(res.status, 'retained', `deleting main-repo same_bytes file before unlink must abort slot, got: ${JSON.stringify(res)}`);
+    assert.equal(res.reason, 'broken_slot_non_hardlink');
+    assert.equal(res.content_verified, false);
+    assert.equal(existsSync(slotTarget), true, 'slot copy must NOT be deleted after main-repo copy disappeared');
+    assert.equal(readFileSync(slotTarget, 'utf8'), 'unique-unless-in-main-v1\n');
+  }
+
+  // Sub-case B: main-repo same_bytes file is modified between phase-1 scan and phase-2 unlink.
+  {
+    const root = repo('rfix-1b-same-bytes-mutated');
+    mkdirSync(path.join(root, 'a'), { recursive: true });
+    mkdirSync(path.join(root, 'b'), { recursive: true });
+    writeFileSync(path.join(root, 'a', 'first.txt'), 'first-file-v1\n');
+    writeFileSync(path.join(root, 'b', 'target.txt'), 'original-precious-data\n');
+    writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\na\nb\n');
+    commitAll(root, 'ignore a and b');
+
+    const conv = await openWorktree({ repo: root, owner: 'session-rfix01b-0', maxUntracked: 10 });
+    const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/rfix01b/j1', existingSlots: [] });
+    assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+    for (const rel of slot.links ?? []) {
+      const at = path.join(slot.path, ...rel.split('/'));
+      try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+    }
+    rmSync(path.join(slot.path, '.git'), { force: true });
+    rmSync(path.join(slot.path, '.gitignore'), { force: true });
+    rmSync(path.join(slot.path, 'src'), { recursive: true, force: true });
+    mkdirSync(path.join(slot.path, 'a'), { recursive: true });
+    mkdirSync(path.join(slot.path, 'b'), { recursive: true });
+    const slotFirst = path.join(slot.path, 'a', 'first.txt');
+    const slotTarget = path.join(slot.path, 'b', 'target.txt');
+    writeFileSync(slotFirst, 'first-file-v1\n');
+    writeFileSync(slotTarget, 'original-precious-data\n');
+
+    const mainTarget = path.join(root, 'b', 'target.txt');
+    const racingFsp = {
+      ...nodeFsp,
+      async unlink(p, ...rest) {
+        const res = await nodeFsp.unlink(p, ...rest);
+        if (path.resolve(p) === path.resolve(slotFirst)) {
+          writeFileSync(mainTarget, 'overwritten-in-main-repo-longer-payload\n');
+        }
+        return res;
+      },
+    };
+    const res = await wt.cleanupBrokenHardlinkSlot({
+      repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch,
+      _rawFs: wt.rawFs, _rawFsp: racingFsp, _logger: { warn() {}, info() {} },
+    });
+    assert.equal(res.status, 'retained', `mutating main-repo same_bytes file before unlink must abort slot, got: ${JSON.stringify(res)}`);
+    assert.equal(res.reason, 'broken_slot_non_hardlink');
+    assert.equal(res.content_verified, false);
+    assert.equal(existsSync(slotTarget), true, 'slot copy must NOT be deleted after main-repo copy was mutated');
+    assert.equal(readFileSync(slotTarget, 'utf8'), 'original-precious-data\n');
+  }
+});
+
+test('review-fix #2 (reachable blobs stable refs only): blobs only in refs/stash, job/*, or refs/conductor/* must not authorize deletion; refs/tags/* still works', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('rfix-2-stable-refs-only');
+
+  // Create a commit reachable only via a stable tag refs/tags/v1.0-stable.
+  git(root, 'checkout', '-q', '-b', 'tmp-tag-branch');
+  writeFileSync(path.join(root, 'src', 'tagged-only.txt'), 'blob-in-stable-tag-v1\n');
+  commitAll(root, 'tagged blob');
+  git(root, 'tag', '-a', 'v1.0-stable', '-m', 'stable release tag');
+  git(root, 'checkout', '-q', 'main');
+  git(root, 'branch', '-D', 'tmp-tag-branch');
+
+  // Create a commit reachable only via another job/* branch.
+  git(root, 'checkout', '-q', '-b', 'job/other/j99');
+  writeFileSync(path.join(root, 'src', 'job-only.txt'), 'blob-only-in-ephemeral-job-branch\n');
+  commitAll(root, 'ephemeral job commit');
+  git(root, 'checkout', '-q', 'main');
+
+  // Create a commit reachable only via refs/conductor/tmp-save.
+  git(root, 'checkout', '-q', '-b', 'tmp-cond');
+  writeFileSync(path.join(root, 'src', 'cond-only.txt'), 'blob-only-in-refs-conductor\n');
+  commitAll(root, 'conductor ref commit');
+  const condSha = git(root, 'rev-parse', 'HEAD').trim();
+  git(root, 'update-ref', 'refs/conductor/tmp-save', condSha);
+  git(root, 'checkout', '-q', 'main');
+  git(root, 'branch', '-D', 'tmp-cond');
+
+  // Create a stash entry reachable only via refs/stash.
+  writeFileSync(path.join(root, 'src', 'stash-only.txt'), 'blob-only-in-refs-stash\n');
+  git(root, 'stash', 'push', '-u', '-q', '-m', 'ephemeral stash');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-rfix02-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/rfix02/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+  for (const rel of slot.links ?? []) {
+    const at = path.join(slot.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot.path, '.git'), { force: true });
+  rmSync(path.join(slot.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot.path, 'src'), { recursive: true, force: true });
+
+  const testCases = [
+    ['stash-copy.txt', 'blob-only-in-refs-stash\n', 'refs/stash'],
+    ['job-copy.txt', 'blob-only-in-ephemeral-job-branch\n', 'job/*'],
+    ['cond-copy.txt', 'blob-only-in-refs-conductor\n', 'refs/conductor/*'],
+  ];
+  for (const [fname, content, label] of testCases) {
+    const fpath = path.join(slot.path, fname);
+    writeFileSync(fpath, content);
+    const res = await wt.cleanupBrokenHardlinkSlot({
+      repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, baseBranch: 'main',
+      _logger: { warn() {}, info() {} },
+    });
+    assert.equal(res.status, 'retained', `blob reachable only via ${label} MUST NOT allow deletion, got: ${JSON.stringify(res)}`);
+    assert.equal(res.reason, 'broken_slot_non_hardlink');
+    assert.equal(existsSync(fpath), true, `${fname} must remain untouched`);
+    rmSync(fpath, { force: true });
+  }
+
+  // Stable tag refs/tags/v1.0-stable MUST still authorize deletion.
+  const tagCopy = path.join(slot.path, 'tagged-copy.txt');
+  writeFileSync(tagCopy, 'blob-in-stable-tag-v1\n');
+  const resTag = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, baseBranch: 'main',
+    _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resTag.status, 'cleaned', `blob reachable via refs/tags/* should be cleanly reclaimed, got: ${JSON.stringify(resTag)}`);
+  assert.equal(resTag.verified_counts.reachable_blob, 1);
+  assert.equal(existsSync(slot.path), false);
+});
+
+test('review-fix #4 (rmdir ENOTEMPTY/EEXIST): new unverified file appearing before rmdir sets content_verified=false, broken_slot_non_hardlink, and includes new path', async () => {
+  const wt = await import('./worktree.mjs');
+  const nodeFsp = await import('node:fs/promises');
+  const root = repo('rfix-4-rmdir-enotempty');
+  mkdirSync(path.join(root, 'sub'), { recursive: true });
+  writeFileSync(path.join(root, 'sub', 'ok.txt'), 'verified-file\n');
+  commitAll(root, 'add sub/ok.txt');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-rfix04-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/rfix04/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+  for (const rel of slot.links ?? []) {
+    const at = path.join(slot.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot.path, '.git'), { force: true });
+  rmSync(path.join(slot.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot.path, 'src'), { recursive: true, force: true });
+
+  const slotOk = path.join(slot.path, 'sub', 'ok.txt');
+  const raceFile = path.join(slot.path, 'sub', 'new-during-phase2.txt');
+  const racingFsp = {
+    ...nodeFsp,
+    async unlink(p, ...rest) {
+      const r = await nodeFsp.unlink(p, ...rest);
+      if (path.resolve(p) === path.resolve(slotOk)) {
+        writeFileSync(raceFile, 'unverified-new-file\n');
+      }
+      return r;
+    },
+  };
+
+  const res = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch,
+    _rawFs: wt.rawFs, _rawFsp: racingFsp, _logger: { warn() {}, info() {} },
+  });
+  assert.equal(res.status, 'retained', `ENOTEMPTY on rmdir must keep slot retained, got: ${JSON.stringify(res)}`);
+  assert.equal(res.content_verified, false, 'ENOTEMPTY on rmdir MUST set content_verified=false');
+  assert.equal(res.reason, 'broken_slot_non_hardlink');
+  assert.equal(res.first_unique_file, 'sub/new-during-phase2.txt');
+  assert.ok(res.files.includes('sub/new-during-phase2.txt'), `expected new path in files, got: ${JSON.stringify(res.files)}`);
+  assert.equal(existsSync(raceFile), true);
+
+  // Sub-case B: rmdir returning EEXIST must also set content_verified=false and broken_slot_non_hardlink.
+  rmSync(raceFile, { force: true });
+  writeFileSync(slotOk, 'verified-file\n');
+  const eexistFsp = {
+    ...nodeFsp,
+    async rmdir(p, ...rest) {
+      if (path.resolve(p) === path.resolve(path.join(slot.path, 'sub'))) {
+        const err = new Error(`EEXIST: directory not empty, rmdir '${p}'`);
+        err.code = 'EEXIST';
+        throw err;
+      }
+      return nodeFsp.rmdir(p, ...rest);
+    },
+  };
+  const resEexist = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch,
+    _rawFs: wt.rawFs, _rawFsp: eexistFsp, _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resEexist.status, 'retained');
+  assert.equal(resEexist.content_verified, false, 'EEXIST on rmdir MUST set content_verified=false');
+  assert.equal(resEexist.reason, 'broken_slot_non_hardlink');
+});
+
+test('review-fix #5 (deleted convBranch baseline): never falls back to detached HEAD on job branch; rejects missing baseline or self-baseline', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('rfix-5-deleted-conv-detached-head');
+  const conv = await openWorktree({ repo: root, owner: 'session-rfix05-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/rfix05/j1', existingSlots: [] });
+
+  // Commit unmerged work on job/rfix05/j1, then remove slot .git (keeping only verified content or ENOENT).
+  writeFileSync(path.join(slot.path, 'src', 'unmerged-work.txt'), 'must-not-lose-commit\n');
+  commitAll(slot.path, 'unmerged commit on job branch');
+  const jobSha = git(root, 'rev-parse', `refs/heads/${slot.branch}`).trim();
+
+  // Delete the conversation worktree and convBranch.
+  await closeWorktree({ repo: root, path: conv.path, branch: conv.branch, base_branch: 'main', links: conv.links });
+  // Simulate user detaching main repo HEAD onto job/rfix05/j1 to inspect it.
+  git(root, 'checkout', '-q', '--detach', jobSha);
+  rmSync(slot.path, { recursive: true, force: true });
+
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  const resDetached = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: null,
+    convBranch: conv.branch, jobBranch: slot.branch,
+    _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resDetached.status, 'retained', `detached HEAD on job branch MUST NOT be used as baseline, got: ${JSON.stringify(resDetached)}`);
+  assert.equal(resDetached.reason, 'broken_slot_unmerged_branch');
+  assert.equal(existsSync(meta1), true, 'worktree metadata must remain intact');
+  assert.equal((await wt.gitRun(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${slot.branch}`])).code, 0, 'unmerged job branch MUST NOT be deleted');
+
+  // Sub-case B: no main/master branch and no baseBranch passed -> must refuse reclaim.
+  git(root, 'branch', '-m', 'main', 'trunk');
+  const resNoMain = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: null,
+    convBranch: conv.branch, jobBranch: slot.branch,
+    _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resNoMain.status, 'retained', 'missing main/master with no baseBranch must refuse reclaim');
+  assert.equal(resNoMain.reason, 'broken_slot_unmerged_branch');
+
+  // Sub-case C: baseline branch equals candidate branch itself -> must refuse reclaim.
+  writeFileSync(path.join(meta1, 'HEAD'), 'ref: refs/heads/trunk\n');
+  const resSelf = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: null,
+    convBranch: conv.branch, jobBranch: null, baseBranch: 'trunk',
+    _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resSelf.status, 'retained', 'baseline equal to candidate branch itself must refuse reclaim');
+  assert.equal(resSelf.reason, 'broken_slot_unmerged_branch');
+});
+
+test('review-fix #6 (gitRun spawnError & strict rev-parse/rev-list parsing): spawn/timeout error, noisy rev-parse code 1, and empty rev-list count all fail-closed', async () => {
+  const wt = await import('./worktree.mjs');
+
+  const root = repo('rfix-6-gitrun-fail-closed');
+
+  // Sub-case A: real gitRun timeout (non-numeric error) marks spawnError=true and code=-1 (not code 1).
+  const timeoutFail = await wt.gitRun(root, ['hash-object', '--stdin'], { timeout: 50 });
+  assert.equal(timeoutFail.spawnError, true, `timeout failure must set spawnError=true, got: ${JSON.stringify(timeoutFail)}`);
+  assert.equal(timeoutFail.code, -1, `timeout failure must set code=-1 instead of 1, got: ${JSON.stringify(timeoutFail)}`);
+
+  const conv = await openWorktree({ repo: root, owner: 'session-rfix06-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/rfix06/j1', existingSlots: [] });
+  writeFileSync(path.join(slot.path, 'src', 'unmerged.txt'), 'unmerged-commit-data\n');
+  commitAll(slot.path, 'unmerged commit');
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  rmSync(slot.path, { recursive: true, force: true });
+
+  // Sub-case B1: rev-parse returns code 1 with non-empty stderr (transient error) -> must NOT treat branch as missing!
+  const noisyRevParseGit = async (dir, args, opts) => {
+    if (args[0] === 'rev-parse' && args.includes(`refs/heads/${slot.branch}`)) {
+      return { code: 1, spawnError: false, stdout: '', stderr: 'Command timed out after 120000ms' };
+    }
+    return wt.gitRun(dir, args, opts);
+  };
+  const resNoisy = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path,
+    convBranch: conv.branch, jobBranch: slot.branch,
+    _gitRun: noisyRevParseGit, _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resNoisy.status, 'retained', `code 1 with stderr must NOT be treated as missing branch, got: ${JSON.stringify(resNoisy)}`);
+  assert.equal(resNoisy.reason, 'broken_slot_unmerged_branch');
+  assert.equal(existsSync(meta1), true);
+
+  // Sub-case B2: rev-parse returns spawnError=true -> must fail-closed!
+  const spawnErrGit = async (dir, args, opts) => {
+    if (args[0] === 'rev-parse' && args.includes(`refs/heads/${slot.branch}`)) {
+      return { code: -1, spawnError: true, stdout: '', stderr: 'ETIMEDOUT' };
+    }
+    return wt.gitRun(dir, args, opts);
+  };
+  const resSpawn = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path,
+    convBranch: conv.branch, jobBranch: slot.branch,
+    _gitRun: spawnErrGit, _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resSpawn.status, 'retained', `spawnError on rev-parse must fail-closed, got: ${JSON.stringify(resSpawn)}`);
+  assert.equal(resSpawn.reason, 'broken_slot_unmerged_branch');
+  assert.equal(existsSync(meta1), true);
+
+  // Sub-case C: rev-list --count returns code 0 with empty stdout -> must NOT coerce "" to 0!
+  const emptyCountGit = async (dir, args, opts) => {
+    if (args[0] === 'rev-list' && args.includes('--count')) {
+      return { code: 0, spawnError: false, stdout: '', stderr: '' };
+    }
+    return wt.gitRun(dir, args, opts);
+  };
+  const resEmpty = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path,
+    convBranch: conv.branch, jobBranch: slot.branch,
+    _gitRun: emptyCountGit, _logger: { warn() {}, info() {} },
+  });
+  assert.equal(resEmpty.status, 'retained', `empty rev-list --count output must fail-closed instead of coercing to 0, got: ${JSON.stringify(resEmpty)}`);
+  assert.equal(resEmpty.reason, 'broken_slot_unmerged_branch');
+  assert.equal(existsSync(meta1), true);
+});

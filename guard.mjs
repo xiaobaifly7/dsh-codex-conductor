@@ -1,7 +1,12 @@
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { realpathSync, statSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+const reloadQuery = new URL(import.meta.url).search;
+const { getRawFs } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
+const currentFs = () => getRawFs?.().fs ?? nodeFs;
+const realpathSync = (...args) => currentFs().realpathSync(...args);
+const statSync = (...args) => currentFs().statSync(...args);
 
 export function wslPath(p) {
   const m = /^([A-Za-z]):[\\/](.*)$/.exec(p);

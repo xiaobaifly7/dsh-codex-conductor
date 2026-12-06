@@ -2,13 +2,15 @@
 // 合并沿用 dsh-worktree-space 的做法：先试合并，冲突留在 worktree 里解决，原目录有重叠的未提交改动就不合并。
 // 被 .gitignore 忽略的资料不进 worktree：忽略的目录用目录联接（junction）接进来，忽略的单个文件用硬链接，都与原目录共用。
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as nodeFs from 'node:fs';
 import * as nodeFsPromises from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
 // Electron 对 node:fs 打了 ASAR 补丁，会把仓库中忽略的 *.asar 文件伪装成虚拟目录并分配自增假 inode，
-// 导致 keepIgnored 误判硬链接冲突。在 Electron 运行时优先使用 original-fs 访问真实文件系统；
+// 还会把打开的归档句柄长期缓存在进程内导致 Windows 上删除硬链接报 EBUSY。
+// 在 Electron 运行时优先使用 original-fs 访问真实文件系统（绝不修改全局 process.noAsar）；
 // 若未能加载 original-fs，绝不静默降级为会误判的 fs，而是告警并强制走保守冲突保留路径。
 export function loadRawFs({ versions = process.versions, requireFn = createRequire(import.meta.url), warn = console.warn } = {}) {
   if (versions?.electron) {
@@ -28,9 +30,31 @@ export function loadRawFs({ versions = process.versions, requireFn = createRequi
   return { fs: nodeFs, fsp: nodeFsPromises, degraded: false, reason: null };
 }
 
-const { fs: rawFs, fsp: rawFsp, degraded: rawFsDegraded, reason: rawFsDegradedReason } = loadRawFs();
+const initialRawFs = loadRawFs();
+let rawFs = initialRawFs.fs;
+let rawFsp = initialRawFs.fsp;
+let rawFsDegraded = initialRawFs.degraded;
+let rawFsDegradedReason = initialRawFs.reason;
 export { rawFs, rawFsp };
+export const getRawFs = () => ({ fs: rawFs, fsp: rawFsp, degraded: rawFsDegraded, reason: rawFsDegradedReason });
 export const rawFsStatus = () => ({ degraded: rawFsDegraded, reason: rawFsDegradedReason });
+export function configureRawFs(override = null) {
+  const next = override === null
+    ? initialRawFs
+    : (override && typeof override === 'object' && 'fs' in override)
+      ? {
+        fs: override.fs ?? nodeFs,
+        fsp: override.fsp ?? override.fs?.promises ?? nodeFsPromises,
+        degraded: Boolean(override.degraded),
+        reason: override.reason ?? null,
+      }
+      : loadRawFs(override);
+  rawFs = next.fs;
+  rawFsp = next.fsp;
+  rawFsDegraded = next.degraded;
+  rawFsDegradedReason = next.reason;
+  return rawFsStatus();
+}
 
 const existsSync = (...args) => rawFs.existsSync(...args);
 const lstatSync = (...args) => rawFs.lstatSync(...args);
@@ -38,7 +62,8 @@ const mkdirSync = (...args) => rawFs.mkdirSync(...args);
 const readdirSync = (...args) => rawFs.readdirSync(...args);
 const readFileSync = (...args) => rawFs.readFileSync(...args);
 const readlinkSync = (...args) => rawFs.readlinkSync(...args);
-const realpathSync = rawFs.realpathSync;
+const realpathSync = (...args) => rawFs.realpathSync(...args);
+realpathSync.native = (...args) => (rawFs.realpathSync?.native ?? rawFs.realpathSync)(...args);
 const writeFileSync = (...args) => rawFs.writeFileSync(...args);
 const cp = (...args) => (rawFsp.cp ?? nodeFsPromises.cp)(...args);
 const link = (...args) => (rawFsp.link ?? nodeFsPromises.link)(...args);
@@ -51,13 +76,25 @@ const unlink = (...args) => (rawFsp.unlink ?? nodeFsPromises.unlink)(...args);
 
 const GIT_TIMEOUT_MS = 120_000;
 
-// git -C <dir> ...：返回 { code, stdout, stderr }，不抛错，由调用方判断。
-export function gitRun(dir, args, { timeout = GIT_TIMEOUT_MS } = {}) {
+// git -C <dir> ...：返回 { code, spawnError, stdout, stderr }，不抛错，由调用方判断。
+// 超时、信号终止或进程启动失败等非数字退出错误返回 code: -1 且 spawnError: true，避免与 git 正常退出码 1（如引用不存在）混淆。
+export function gitRun(dir, args, { timeout = GIT_TIMEOUT_MS, input } = {}) {
   return new Promise((resolve) => {
     // DSH 给的 HOME 不是用户目录，读不到全局的 core.longpaths；worktree 路径更深，不开它会因 260 字符上限检出失败。
-    execFile('git', ['-c', 'core.longpaths=true', '-C', dir, ...args], { timeout, maxBuffer: 256 * 1024 * 1024, windowsHide: true, encoding: 'utf8' },
-      (error, stdout, stderr) => resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
-        stdout: stdout ?? '', stderr: String(stderr || (error && !Number.isInteger(error.code) ? error.message : '')).trim() }));
+    const child = execFile('git', ['-c', 'core.longpaths=true', '-C', dir, ...args], { timeout, maxBuffer: 256 * 1024 * 1024, windowsHide: true, encoding: 'utf8' },
+      (error, stdout, stderr) => {
+        const spawnError = Boolean(error && (error.killed || error.signal || typeof error.code !== 'number' || !Number.isInteger(error.code)));
+        resolve({
+          code: error ? (spawnError ? -1 : error.code) : 0,
+          spawnError,
+          stdout: stdout ?? '',
+          stderr: String(stderr || (spawnError ? error.message : '')).trim(),
+        });
+      });
+    if (input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
   });
 }
 
@@ -248,7 +285,7 @@ export function extractCommitJobId(subject) {
 // - 对话并回 main 模式（传 jobsById）：对 base..conv 范围里每一个删除了被跟踪文件的提交，按提交说明开头的 job_id 找到对应单，
 //   用该单自己的 scope/writable_roots 判断；找不到单、scope 是根目录或覆盖不了被删文件，一律挡下。
 export async function findUnexpectedDeletions(repo, baseRef, tipRef, {
-  worktreePath, convPath, cwd, roots = [], scope = [], writableRoots = [], jobsById = null,
+  worktreePath, convPath, cwd, roots = [], scope = [], writableRoots = [], jobsById = null, commitAttribution = null,
 } = {}) {
   const mbRes = await gitRun(repo, ['merge-base', baseRef, tipRef]);
   if (mbRes.code !== 0) {
@@ -262,11 +299,20 @@ export async function findUnexpectedDeletions(repo, baseRef, tipRef, {
       if (!id) return null;
       return jobsById instanceof Map ? (jobsById.get(id) ?? null) : (jobsById[id] ?? null);
     };
+    const lookupAttr = (sha) => {
+      if (!sha || !commitAttribution) return null;
+      return commitAttribution instanceof Map ? (commitAttribution.get(sha) ?? null) : (commitAttribution[sha] ?? null);
+    };
     const unexpected = [];
     const checkCommitDeletions = async (sha, deletedFiles) => {
       if (!deletedFiles.length) return;
-      const subjRes = await gitRun(repo, ['show', '-s', '--format=%s', sha]);
-      const jobId = subjRes.code === 0 ? extractCommitJobId(subjRes.stdout) : null;
+      let jobId = null;
+      if (commitAttribution) {
+        jobId = lookupAttr(sha)?.job_id ?? null;
+      } else {
+        const subjRes = await gitRun(repo, ['show', '-s', '--format=%s', sha]);
+        jobId = subjRes.code === 0 ? extractCommitJobId(subjRes.stdout) : null;
+      }
       const job = lookupJob(jobId);
       if (!job) {
         unexpected.push(...deletedFiles);
@@ -1005,7 +1051,7 @@ function sameDrive(a, b) {
 }
 
 // 沿父目录向上找到最深存在节点做 realpath（优先 realpathSync.native 以展开 Windows 8.3 短路径），再拼回尚不存在的后缀。
-export function resolveRealPath(targetPath) {
+export function resolveRealPath(targetPath, fsOps = rawFs) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return targetPath;
   let input = targetPath.trim();
   if (process.platform === 'win32') {
@@ -1013,11 +1059,12 @@ export function resolveRealPath(targetPath) {
     if (mount) input = `${mount[1]}:${mount[2] ?? '/'}`;
   }
   const abs = path.resolve(input);
-  const realFn = realpathSync.native ?? realpathSync;
+  const existsFn = fsOps?.existsSync ?? existsSync;
+  const realFn = fsOps?.realpathSync?.native ?? fsOps?.realpathSync ?? realpathSync.native ?? realpathSync;
   const tail = [];
   let cur = abs;
   for (let i = 0; i < 64; i++) {
-    if (existsSync(cur)) {
+    if (existsFn(cur)) {
       try {
         const real = realFn(cur);
         return tail.length ? path.join(real, ...tail.reverse()) : real;
@@ -1033,14 +1080,14 @@ export function resolveRealPath(targetPath) {
   return abs;
 }
 
-export const realPathKey = (p) => pathKey(resolveRealPath(p));
-export const withinReal = (p, root) => {
+export const realPathKey = (p, fsOps = rawFs) => pathKey(resolveRealPath(p, fsOps));
+export const withinReal = (p, root, fsOps = rawFs) => {
   if (typeof p !== 'string' || !p || typeof root !== 'string' || !root) return false;
-  return within(p, root) || within(resolveRealPath(p), resolveRealPath(root));
+  return within(p, root) || within(resolveRealPath(p, fsOps), resolveRealPath(root, fsOps));
 };
-export const sameRealPath = (a, b) => {
+export const sameRealPath = (a, b, fsOps = rawFs) => {
   if (typeof a !== 'string' || !a || typeof b !== 'string' || !b) return false;
-  return pathKey(a) === pathKey(b) || pathKey(resolveRealPath(a)) === pathKey(resolveRealPath(b));
+  return pathKey(a) === pathKey(b) || pathKey(resolveRealPath(a, fsOps)) === pathKey(resolveRealPath(b, fsOps));
 };
 
 function lexPassesThrough(lexPath, targetReal) {
@@ -1096,9 +1143,24 @@ async function isRebasing(worktreePath) {
   return (await checkRebasing(worktreePath)).present;
 }
 
-export async function slotState(repo, slotPath, { convBranch, jobBranch } = {}) {
+export async function slotState(repo, slotPath, { convBranch, targetBranch, baseBranch, jobBranch } = {}) {
+  let baselineBranch = targetBranch || convBranch;
   const exists = existsSync(slotPath);
   const errors = [];
+  if (targetBranch && typeof targetBranch === 'string' && targetBranch.startsWith('intent/')) {
+    const targetRef = toFullHeadRef(targetBranch);
+    if (targetRef) {
+      const targetCheck = await verifyRefExistsStrict(repo, targetRef);
+      if (!targetCheck.ok) {
+        errors.push(targetCheck.error || `rev-parse ${targetBranch} 失败`);
+      } else if (!targetCheck.exists) {
+        // 目的分支已合并进主线并被删除时，退回主线分支核验（绝不退回 HEAD）。
+        const mainRes = await resolveMainBranchRef(repo, baseBranch);
+        if (!mainRes.ok) errors.push(mainRes.error || '解析主线分支失败');
+        else if (mainRes.ref) baselineBranch = mainRes.ref;
+      }
+    }
+  }
   if (!exists) {
     let branchExists = false;
     let ahead = 0;
@@ -1106,8 +1168,8 @@ export async function slotState(repo, slotPath, { convBranch, jobBranch } = {}) 
       const br = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${jobBranch}`]);
       if (br.code === 0) branchExists = true;
       else if (br.code !== 1) errors.push(br.stderr || `rev-parse ${jobBranch} 退出码 ${br.code}`);
-      if (branchExists && convBranch) {
-        const count = await gitRun(repo, ['rev-list', '--count', `${convBranch}..${jobBranch}`]);
+      if (branchExists && baselineBranch) {
+        const count = await gitRun(repo, ['rev-list', '--count', `${baselineBranch}..${jobBranch}`]);
         if (count.code === 0) ahead = Number(count.stdout.trim()) || 0;
         else { ahead = -1; errors.push(count.stderr || `rev-list 退出码 ${count.code}`); }
       }
@@ -1144,8 +1206,8 @@ export async function slotState(repo, slotPath, { convBranch, jobBranch } = {}) 
     const br = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${checkBranch}`]);
     if (br.code === 0) branchExists = true;
     else if (br.code !== 1) errors.push(br.stderr || `rev-parse ${checkBranch} 退出码 ${br.code}`);
-    if (branchExists && convBranch) {
-      const count = await gitRun(repo, ['rev-list', '--count', `${convBranch}..${checkBranch}`]);
+    if (branchExists && baselineBranch) {
+      const count = await gitRun(repo, ['rev-list', '--count', `${baselineBranch}..${checkBranch}`]);
       if (count.code === 0) ahead = Number(count.stdout.trim()) || 0;
       else { ahead = -1; errors.push(count.stderr || `rev-list 退出码 ${count.code}`); }
     }
@@ -1172,8 +1234,13 @@ export async function slotState(repo, slotPath, { convBranch, jobBranch } = {}) 
   };
 }
 
-export async function jobWorktreeStatus(slot) {
-  const st = await slotState(slot.repo, slot.path, { convBranch: slot.conv_branch, jobBranch: slot.branch });
+export async function jobWorktreeStatus(slot, { baseBranch = null } = {}) {
+  const st = await slotState(slot.repo, slot.path, {
+    convBranch: slot.conv_branch,
+    targetBranch: slot.intent_branch || slot.conv_branch,
+    baseBranch: baseBranch || slot.base_branch || null,
+    jobBranch: slot.branch,
+  });
   return {
     exists: st.exists,
     ok: st.ok,
@@ -1248,7 +1315,11 @@ export async function acquireJobWorktree({
       _gitRun,
     });
     if (!pruned.ok) continue;
-    const st = await slotState(repo, candidate.path, { convBranch: candidate.conv_branch || convBranch, jobBranch: candidate.branch });
+    const st = await slotState(repo, candidate.path, {
+      convBranch: candidate.conv_branch || convBranch,
+      targetBranch: candidate.intent_branch || candidate.conv_branch || convBranch,
+      jobBranch: candidate.branch,
+    });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
     if (candidate.branch && st.branch_exists && st.ahead !== 0) continue;
 
@@ -1353,7 +1424,11 @@ export async function checkoutVerifyWorktree({
       cacheMs: 0,
     });
     if (!pruned.ok) continue;
-    const st = await slotState(repo, candidate.path, { convBranch: candidate.conv_branch, jobBranch: candidate.branch });
+    const st = await slotState(repo, candidate.path, {
+      convBranch: candidate.conv_branch,
+      targetBranch: candidate.intent_branch || candidate.conv_branch,
+      jobBranch: candidate.branch,
+    });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
     if (candidate.branch && st.branch_exists && st.ahead !== 0) continue;
     const switched = await retryOnBusy(() => gitRun(candidate.path, ['checkout', '--quiet', '--detach', sha]));
@@ -1513,18 +1588,59 @@ export async function mergeJobToConv({
   return { status: 'merged', fast_forward: false, commit, commits: ahead };
 }
 
+// 安全删除已确认并入 targetBranch（或已退回主线）的 job/* 分支（绝不使用 git branch -D）。
+async function safeDeleteMergedJobBranch(repo, jobBranch, { baselineBranch = null, convPath = null, slotPath = null, preferSlot = false, _gitRun = gitRun, _rawFs = rawFs } = {}) {
+  const existsFn = _rawFs?.existsSync ?? existsSync;
+  const delDir = preferSlot
+    ? ((slotPath && existsFn(slotPath)) ? slotPath : ((convPath && existsFn(convPath)) ? convPath : repo))
+    : ((convPath && existsFn(convPath)) ? convPath : ((slotPath && existsFn(slotPath)) ? slotPath : repo));
+  const del = await _gitRun(delDir, ['branch', '-d', jobBranch]);
+  if (!isGitTransportError(del) && del.code === 0) return true;
+  if (!baselineBranch || typeof jobBranch !== 'string' || !jobBranch.startsWith('job/')) return false;
+  const jobRef = toFullHeadRef(jobBranch);
+  const baseRef = toFullHeadRef(baselineBranch);
+  if (!jobRef || !baseRef) return false;
+  const shaCheck = await verifyRefExistsStrict(repo, jobRef, _gitRun);
+  if (!shaCheck.ok) return false;
+  if (!shaCheck.exists) return true;
+  const baseCheck = await verifyRefExistsStrict(repo, baseRef, _gitRun);
+  if (!baseCheck.ok || !baseCheck.exists) return false;
+  const anc = await _gitRun(repo, ['merge-base', '--is-ancestor', shaCheck.oid, baseRef]);
+  if (isGitTransportError(anc) || anc.code !== 0) return false;
+  const upd = await retryOnBusy(() => _gitRun(repo, ['update-ref', '-d', jobRef, shaCheck.oid]));
+  return !isGitTransportError(upd) && upd.code === 0;
+}
+
 // 槽位回收（回池 idle 或物理删除 removed），强制校验 5 项安全不变量，任一不满足即中止并标 retained。
 export async function recycleJobWorktree({
-  repo, slotPath, convPath, convBranch, jobBranch, keepCommit, links = [], isRunning = false, activeVerifications = [], remove = false,
+  repo, slotPath, convPath, convBranch, targetBranch = null, jobBranch, baseBranch = null, keepCommit, links = [], isRunning = false, activeVerifications = [], remove = false,
   _rawFs = rawFs, _rawFsp = rawFsp, _rawFsDegraded, _logger, _lstatSync, _readdirSync, _gitRun = gitRun,
 }) {
+  const baselineBranch = targetBranch || convBranch;
+  let effectiveBaseline = baselineBranch;
+  if (targetBranch && typeof targetBranch === 'string' && targetBranch.startsWith('intent/')) {
+    const targetRef = toFullHeadRef(targetBranch);
+    if (targetRef) {
+      const targetCheck = await verifyRefExistsStrict(repo, targetRef, _gitRun);
+      if (!targetCheck.ok) {
+        return { status: 'retained', reason: 'status_error', message: targetCheck.error || `无法核验目的分支 ${targetBranch}` };
+      }
+      if (!targetCheck.exists) {
+        const mainRes = await resolveMainBranchRef(repo, baseBranch, _gitRun);
+        if (!mainRes.ok) {
+          return { status: 'retained', reason: 'status_error', message: mainRes.error || '无法解析主线分支' };
+        }
+        if (mainRes.ref) effectiveBaseline = mainRes.ref;
+      }
+    }
+  }
   // 不变量 1：非运行态
   if (isRunning) return { status: 'retained', reason: 'running' };
   // 不变量 2：无核验占用
   if (Array.isArray(activeVerifications) && activeVerifications.length > 0) {
     return { status: 'retained', reason: 'verifying', verify_job_ids: [...activeVerifications] };
   }
-  const st = await slotState(repo, slotPath, { convBranch, jobBranch });
+  const st = await slotState(repo, slotPath, { convBranch, targetBranch: baselineBranch, baseBranch, jobBranch });
   // 状态检查失败一律当成未知/不干净，严禁回收。
   if (st.unknown) return { status: 'retained', reason: 'status_error', message: st.error || 'git status 检查失败' };
   // 不变量 3：工作区干净且非中间态（MERGE_HEAD / CHERRY_PICK_HEAD / REBASE_HEAD）
@@ -1534,7 +1650,7 @@ export async function recycleJobWorktree({
   }
   // 不变量 4：无未并回提交（绝不使用 git branch -D）
   if (jobBranch && st.branch_exists) {
-    if (!convBranch || st.ahead !== 0) {
+    if (!baselineBranch || st.ahead !== 0) {
       return { status: 'retained', reason: 'unmerged', ahead: st.ahead };
     }
   }
@@ -1559,12 +1675,15 @@ export async function recycleJobWorktree({
     movedExamples = kept.moved.slice(0, 10);
   }
 
-  const detachToConv = async () => {
+  const detachToBaseline = async () => {
     if (!st.exists) return { ok: true };
     const preferred = !remove && keepCommit && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', keepCommit])).code === 0
       ? keepCommit : null;
-    const targetRef = preferred || (convBranch && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${convBranch}`])).code === 0
-      ? convBranch : 'HEAD');
+    const baseBranchRef = baselineBranch && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${baselineBranch}`])).code === 0
+      ? baselineBranch : null;
+    const convBranchRef = !baseBranchRef && convBranch && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${convBranch}`])).code === 0
+      ? convBranch : null;
+    const targetRef = preferred || baseBranchRef || convBranchRef || 'HEAD';
     const detachSha = (await gitRun(repo, ['rev-parse', '--verify', targetRef])).stdout.trim() || st.head;
     if (!detachSha) return { ok: true };
     const pruned = await pruneStaleJunctions(repo, slotPath, allLinks, {
@@ -1581,9 +1700,8 @@ export async function recycleJobWorktree({
       : { ok: true };
   };
 
-  // 先把槽位切到 detached HEAD，再在 convPath（或槽位）内用 git branch -d 删除已并回的 job 分支：
-  // 这样 git branch -d 原生以 convBranch 为祖先基线核对（而非 repo 当前的 main），既安全又绝不用 -D。
-  const detachRes = await detachToConv();
+  // 先把槽位切到 detached HEAD，再安全删除已并回基线分支（convBranch 或 intentBranch）的 job 分支：绝不使用 -D。
+  const detachRes = await detachToBaseline();
   if (!detachRes.ok) {
     return {
       status: 'retained',
@@ -1595,9 +1713,14 @@ export async function recycleJobWorktree({
 
   let branchDeleted = false;
   if (jobBranch && st.branch_exists) {
-    const delDir = (convPath && existsSync(convPath)) ? convPath : (st.exists ? slotPath : repo);
-    const del = await gitRun(delDir, ['branch', '-d', jobBranch]);
-    branchDeleted = del.code === 0;
+    branchDeleted = await safeDeleteMergedJobBranch(repo, jobBranch, {
+      baselineBranch: effectiveBaseline,
+      convPath,
+      slotPath: st.exists ? slotPath : null,
+      preferSlot: Boolean(targetBranch && targetBranch !== convBranch),
+      _gitRun,
+      _rawFs,
+    });
   }
 
   if (!remove) {
@@ -1681,8 +1804,8 @@ export async function recycleJobWorktree({
       // 若 git worktree remove 中途失败且已删掉 .git（例如残留仅剩硬链接 .asar），交由残缺槽位硬链接安全清理。
       if (isDotGitConfirmedMissing(slotPath, _rawFs)) {
         const cleaned = await cleanupBrokenHardlinkSlot({
-          repo, slotPath, convPath, convBranch, jobBranch,
-          _rawFs, _rawFsp, _rawFsDegraded, _logger,
+          repo, slotPath, convPath, convBranch, targetBranch: baselineBranch, jobBranch, baseBranch,
+          _rawFs, _rawFsp, _rawFsDegraded, _logger, _gitRun,
         });
         if (cleaned.status === 'cleaned') {
           return {
@@ -1696,6 +1819,11 @@ export async function recycleJobWorktree({
           status: 'retained',
           reason: cleaned.reason || 'remove_failed',
           message: cleaned.message || removed.stderr || removed.stdout.trim(),
+          ...(cleaned.content_verified === true ? { content_verified: true } : {}),
+          ...(cleaned.first_unique_file ? { first_unique_file: cleaned.first_unique_file } : {}),
+          ...(cleaned.content_verified_at ? { content_verified_at: cleaned.content_verified_at } : {}),
+          ...(Number.isFinite(cleaned.broken_slot_mtime_ms) ? { broken_slot_mtime_ms: cleaned.broken_slot_mtime_ms } : {}),
+          ...(Number.isFinite(cleaned.verified_file_count) ? { verified_file_count: cleaned.verified_file_count } : {}),
           ...(Array.isArray(cleaned.files) && cleaned.files.length ? { files: cleaned.files } : {}),
         };
       }
@@ -1842,16 +1970,440 @@ function createSlotHardlinkVerifier({ slotPath, _rawFs = rawFs }) {
     if (pathKey(atReal) === pathKey(homeReal)) {
       return { ok: false, kind: 'non_hardlink', detail: `${rel}（与原仓库解析为同一物理路径）` };
     }
-    return { ok: true, dev: mine.dev, ino: mine.ino };
+    return { ok: true, dev: mine.dev, ino: mine.ino, size: mine.size, mtimeNs: mine.mtimeNs };
   };
 
-  return { ok: true, rawRealFn, slotReal, verifyAncestorsInsideSlot, verifyHardlinkFile };
+  // 删除前复核已通过内容核验（同字节/可达 blob）的文件未被替换或移出槽位；
+  // same_bytes 额外要求主仓同路径文件仍是普通文件（非符号链接）且 dev/ino/size/mtimeNs 均未变化。
+  const verifyUnchangedSlotFile = ({ rel, at, homePath = null, expected, expectedHome = null }) => {
+    const anc = verifyAncestorsInsideSlot(path.dirname(at), rel);
+    if (!anc.ok) return anc;
+    let mine;
+    try {
+      mine = _rawFs.lstatSync(at, { bigint: true });
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { ok: true, missing: true };
+      return { ok: false, kind: 'stat_failed', detail: `${rel}（读取文件状态失败：${error?.code || error?.message || error}）` };
+    }
+    if (mine.isSymbolicLink() || !mine.isFile()) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（删除前已变为非普通文件或符号链接）` };
+    }
+    if (typeof mine.dev !== 'bigint' || typeof mine.ino !== 'bigint' || mine.dev <= 0n || mine.ino <= 0n) {
+      return { ok: false, kind: 'stat_failed', detail: `${rel}（文件 ID 或设备号无效）` };
+    }
+    if (mine.dev !== expected.dev || mine.ino !== expected.ino ||
+        mine.size !== expected.size || mine.mtimeNs !== expected.mtimeNs) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（删除前文件已变化，拒绝误删）` };
+    }
+    let atReal;
+    try {
+      atReal = rawRealFn(at);
+    } catch (error) {
+      return { ok: false, kind: 'stat_failed', detail: `${rel}（解析文件 realpath 失败：${error?.code || error?.message || error}）` };
+    }
+    if (!within(atReal, slotReal)) {
+      return { ok: false, kind: 'non_hardlink', detail: `${rel}（文件 realpath 越出槽位目录）` };
+    }
+    if (expectedHome) {
+      if (!homePath) {
+        return { ok: false, kind: 'stat_failed', detail: `${rel}（缺少原仓库同路径，无法复核 same_bytes 文件）` };
+      }
+      let theirs;
+      try {
+        theirs = _rawFs.lstatSync(homePath, { bigint: true });
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          return { ok: false, kind: 'non_hardlink', detail: `${rel}（删除前原仓库同路径文件已消失，拒绝误删）` };
+        }
+        return { ok: false, kind: 'stat_failed', detail: `${rel}（读取原仓库文件状态失败：${error?.code || error?.message || error}）` };
+      }
+      if (theirs.isSymbolicLink() || !theirs.isFile()) {
+        return { ok: false, kind: 'non_hardlink', detail: `${rel}（删除前原仓库同路径已变为非普通文件或符号链接，拒绝误删）` };
+      }
+      if (typeof theirs.dev !== 'bigint' || typeof theirs.ino !== 'bigint' || theirs.dev <= 0n || theirs.ino <= 0n ||
+          typeof theirs.size !== 'bigint' || typeof theirs.mtimeNs !== 'bigint') {
+        return { ok: false, kind: 'stat_failed', detail: `${rel}（原仓库文件 ID 或设备号无效）` };
+      }
+      if (theirs.dev !== expectedHome.dev || theirs.ino !== expectedHome.ino ||
+          theirs.size !== expectedHome.size || theirs.mtimeNs !== expectedHome.mtimeNs) {
+        return { ok: false, kind: 'non_hardlink', detail: `${rel}（删除前原仓库同路径文件已变化，拒绝误删）` };
+      }
+      let homeReal;
+      try {
+        homeReal = rawRealFn(homePath);
+      } catch (error) {
+        return { ok: false, kind: 'stat_failed', detail: `${rel}（解析原仓库 realpath 失败：${error?.code || error?.message || error}）` };
+      }
+      if (pathKey(atReal) === pathKey(homeReal)) {
+        return { ok: false, kind: 'non_hardlink', detail: `${rel}（与原仓库解析为同一物理路径）` };
+      }
+    } else if (homePath) {
+      let homeExists = false;
+      try {
+        _rawFs.lstatSync(homePath);
+        homeExists = true;
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
+          return { ok: false, kind: 'stat_failed', detail: `${rel}（读取原仓库路径失败：${error?.code || error?.message || error}）` };
+        }
+      }
+      if (homeExists) {
+        let homeReal;
+        try {
+          homeReal = rawRealFn(homePath);
+        } catch (error) {
+          return { ok: false, kind: 'stat_failed', detail: `${rel}（解析原仓库 realpath 失败：${error?.code || error?.message || error}）` };
+        }
+        if (pathKey(atReal) === pathKey(homeReal)) {
+          return { ok: false, kind: 'non_hardlink', detail: `${rel}（与原仓库解析为同一物理路径）` };
+        }
+      }
+    }
+    return { ok: true };
+  };
+
+  return { ok: true, rawRealFn, slotReal, verifyAncestorsInsideSlot, verifyHardlinkFile, verifyUnchangedSlotFile };
 }
 
-async function findMatchingWorktreeMetadataDirs(repo, slotPath, { fsOps = rawFs } = {}) {
-  const common = await gitRun(repo, ['rev-parse', '--git-common-dir']);
-  if (common.code !== 0 || !common.stdout.trim()) {
-    return { ok: false, dirs: [], error: `git rev-parse --git-common-dir 失败：${common.stderr || `退出码 ${common.code}`}` };
+const STREAM_CHUNK_BYTES = 65_536;
+const YIELD_EVERY_FILES = 100;
+const YIELD_EVERY_BYTES = 32 * 1024 * 1024;
+export const BROKEN_SLOT_VERIFY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+export const BROKEN_SLOT_LIVE_RECHECK_MAX_FILES = 64;
+
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+async function maybeYieldBudget(budget, addedFiles = 0, addedBytes = 0) {
+  if (!budget) return;
+  budget.filesSinceYield += addedFiles;
+  budget.bytesSinceYield += addedBytes;
+  if (budget.filesSinceYield >= YIELD_EVERY_FILES || budget.bytesSinceYield >= YIELD_EVERY_BYTES) {
+    budget.filesSinceYield = 0;
+    budget.bytesSinceYield = 0;
+    await yieldToEventLoop();
+  }
+}
+
+function readSlotDirMtimeMs(slotPath, fsOps = rawFs) {
+  try {
+    const st = fsOps.lstatSync(slotPath);
+    return Number.isFinite(st?.mtimeMs) ? st.mtimeMs : null;
+  } catch {
+    return null;
+  }
+}
+
+// 异步、有界统计槽位内剩余条目数（文件和目录都计入），超过 maxEntries 立即停止。
+export async function countSlotFilesUpTo(slotPath, maxEntries = BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, fsOrOpts = rawFs, fspArg = undefined) {
+  if (!slotPath) return { ok: false, count: 0, exceeded: false };
+  const isOpts = Boolean(fsOrOpts && typeof fsOrOpts === 'object' && ('fsOps' in fsOrOpts || 'fspOps' in fsOrOpts));
+  const fsOps = isOpts ? (fsOrOpts.fsOps ?? rawFs) : (fsOrOpts ?? rawFs);
+  const fspOps = isOpts ? (fsOrOpts.fspOps ?? fsOps?.promises ?? rawFsp) : (fspArg ?? fsOps?.promises ?? rawFsp);
+  const lstatAsync = typeof fspOps?.lstat === 'function'
+    ? (p) => fspOps.lstat(p)
+    : async (p) => fsOps.lstatSync(p);
+  const readdirAsync = typeof fspOps?.readdir === 'function'
+    ? (p) => fspOps.readdir(p)
+    : async (p) => fsOps.readdirSync(p);
+
+  let rootStat;
+  try {
+    rootStat = await lstatAsync(slotPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { ok: true, count: 0, exceeded: false, missing: true };
+    return { ok: false, count: 0, exceeded: false };
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    return { ok: false, count: 0, exceeded: false };
+  }
+
+  let count = 0;
+  let exceeded = false;
+  const walk = async (dir) => {
+    if (exceeded) return true;
+    let names;
+    try {
+      names = await readdirAsync(dir);
+    } catch {
+      return false;
+    }
+    for (const name of names) {
+      if (exceeded) return true;
+      count++;
+      if (count > maxEntries) {
+        exceeded = true;
+        return true;
+      }
+      const child = path.join(dir, name);
+      let st;
+      try {
+        st = await lstatAsync(child);
+      } catch {
+        return false;
+      }
+      if (!st.isSymbolicLink() && st.isDirectory()) {
+        if (!(await walk(child))) return false;
+      }
+    }
+    return true;
+  };
+  const ok = await walk(slotPath);
+  return { ok, count, exceeded };
+}
+
+async function filesByteEqual(pathA, pathB, { fsOps = rawFs, fspOps = rawFsp, yieldBudget = null } = {}) {
+  const asyncFsp = fspOps ?? fsOps?.promises;
+  if (typeof asyncFsp?.open === 'function') {
+    let fhA = null;
+    let fhB = null;
+    try {
+      fhA = await asyncFsp.open(pathA, 'r');
+      fhB = await asyncFsp.open(pathB, 'r');
+      const bufA = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+      const bufB = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+      for (;;) {
+        const resA = await fhA.read(bufA, 0, STREAM_CHUNK_BYTES, null);
+        const resB = await fhB.read(bufB, 0, STREAM_CHUNK_BYTES, null);
+        const readA = resA.bytesRead;
+        const readB = resB.bytesRead;
+        await maybeYieldBudget(yieldBudget, 0, readA + readB);
+        if (readA !== readB) return { ok: true, equal: false };
+        if (readA === 0) return { ok: true, equal: true };
+        if (!bufA.subarray(0, readA).equals(bufB.subarray(0, readB))) {
+          return { ok: true, equal: false };
+        }
+      }
+    } catch (error) {
+      return { ok: false, error: error?.code || error?.message || String(error) };
+    } finally {
+      if (fhA) await fhA.close().catch(() => {});
+      if (fhB) await fhB.close().catch(() => {});
+    }
+  }
+  if (typeof asyncFsp?.readFile === 'function') {
+    try {
+      const a = await asyncFsp.readFile(pathA);
+      const b = await asyncFsp.readFile(pathB);
+      const bufA = Buffer.isBuffer(a) ? a : Buffer.from(a);
+      const bufB = Buffer.isBuffer(b) ? b : Buffer.from(b);
+      await maybeYieldBudget(yieldBudget, 0, bufA.length + bufB.length);
+      return { ok: true, equal: bufA.equals(bufB) };
+    } catch (error) {
+      return { ok: false, error: error?.code || error?.message || String(error) };
+    }
+  }
+  try {
+    const a = fsOps.readFileSync(pathA);
+    const b = fsOps.readFileSync(pathB);
+    const bufA = Buffer.isBuffer(a) ? a : Buffer.from(a);
+    const bufB = Buffer.isBuffer(b) ? b : Buffer.from(b);
+    await maybeYieldBudget(yieldBudget, 0, bufA.length + bufB.length);
+    return { ok: true, equal: bufA.equals(bufB) };
+  } catch (error) {
+    return { ok: false, error: error?.code || error?.message || String(error) };
+  }
+}
+
+async function computeGitBlobOid(filePath, { fsOps = rawFs, fspOps = rawFsp, size = null, algorithm = 'sha1', yieldBudget = null } = {}) {
+  const hashAlg = algorithm === 'sha256' ? 'sha256' : 'sha1';
+  const asyncFsp = fspOps ?? fsOps?.promises;
+  if (typeof asyncFsp?.open === 'function' && size !== null && size !== undefined) {
+    let fh = null;
+    try {
+      const expectedSize = BigInt(size);
+      const hash = createHash(hashAlg);
+      hash.update(`blob ${expectedSize.toString()}\0`);
+      fh = await asyncFsp.open(filePath, 'r');
+      const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+      let total = 0n;
+      for (;;) {
+        const { bytesRead } = await fh.read(buf, 0, STREAM_CHUNK_BYTES, null);
+        if (bytesRead === 0) break;
+        total += BigInt(bytesRead);
+        hash.update(buf.subarray(0, bytesRead));
+        await maybeYieldBudget(yieldBudget, 0, bytesRead);
+      }
+      if (total !== expectedSize) {
+        return { ok: false, error: '文件读取过程中大小发生变化' };
+      }
+      return { ok: true, oid: hash.digest('hex') };
+    } catch (error) {
+      return { ok: false, error: error?.code || error?.message || String(error) };
+    } finally {
+      if (fh) await fh.close().catch(() => {});
+    }
+  }
+  if (typeof asyncFsp?.readFile === 'function') {
+    try {
+      const raw = await asyncFsp.readFile(filePath);
+      const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      await maybeYieldBudget(yieldBudget, 0, data.length);
+      if (size !== null && size !== undefined && BigInt(data.length) !== BigInt(size)) {
+        return { ok: false, error: '文件读取过程中大小发生变化' };
+      }
+      const hash = createHash(hashAlg);
+      hash.update(`blob ${data.length}\0`);
+      hash.update(data);
+      return { ok: true, oid: hash.digest('hex') };
+    } catch (error) {
+      return { ok: false, error: error?.code || error?.message || String(error) };
+    }
+  }
+  try {
+    const raw = fsOps.readFileSync(filePath);
+    const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    await maybeYieldBudget(yieldBudget, 0, data.length);
+    const hash = createHash(hashAlg);
+    hash.update(`blob ${data.length}\0`);
+    hash.update(data);
+    return { ok: true, oid: hash.digest('hex') };
+  } catch (error) {
+    return { ok: false, error: error?.code || error?.message || String(error) };
+  }
+}
+
+const isGitTransportError = (res) => !res || res.spawnError === true || res.code === -1 || typeof res.code !== 'number';
+const isLockedFsError = (error) => error?.code === 'EBUSY' || error?.code === 'EPERM' || error?.code === 'EACCES';
+const toFullHeadRef = (name) => {
+  if (typeof name !== 'string') return '';
+  const trimmed = name.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('refs/heads/')) return trimmed.length > 'refs/heads/'.length ? trimmed : '';
+  if (trimmed.startsWith('refs/')) return '';
+  return `refs/heads/${trimmed}`;
+};
+const sameRefName = (a, b) => Boolean(a && b) && (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+const DISALLOWED_STABLE_REF_PREFIXES = [
+  'refs/heads/job/',
+  'refs/heads/intent/',
+  'refs/heads/conv/',
+  'refs/conductor/',
+  'refs/original/',
+];
+const isDisallowedStableRef = (ref) => {
+  if (typeof ref !== 'string' || !ref) return true;
+  const norm = process.platform === 'win32' ? ref.toLowerCase() : ref;
+  if (norm === 'refs/stash' || norm.startsWith('refs/stash/')) return true;
+  return DISALLOWED_STABLE_REF_PREFIXES.some(prefix => norm.startsWith(prefix));
+};
+
+// 严格区分“引用确认不存在”与 git 执行失败：仅当非 transport 错误、code === 1 且 stdout/stderr 均为空时才算引用不存在。
+async function verifyRefExistsStrict(repo, fullRef, runGit = gitRun) {
+  if (!fullRef) return { ok: true, exists: false };
+  const res = await runGit(repo, ['rev-parse', '--verify', '--quiet', fullRef]);
+  if (isGitTransportError(res)) {
+    return { ok: false, exists: false, error: res?.stderr || `git rev-parse 执行失败（${fullRef}）` };
+  }
+  if (res.code === 0) {
+    const oid = String(res.stdout ?? '').trim();
+    if (!/^[0-9a-f]{40,64}$/i.test(oid)) {
+      return { ok: false, exists: false, error: `git rev-parse 返回无效提交号（${fullRef}）` };
+    }
+    return { ok: true, exists: true, oid };
+  }
+  if (res.code === 1 && String(res.stdout ?? '') === '' && String(res.stderr ?? '') === '') {
+    return { ok: true, exists: false };
+  }
+  return { ok: false, exists: false, error: res.stderr || `git rev-parse 异常退出（${fullRef}，退出码 ${res.code}）` };
+}
+
+function parseStrictNonNegativeInt(raw) {
+  const text = String(raw ?? '').trim();
+  if (!/^\d+$/.test(text)) return null;
+  const value = Number(text);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+async function resolveMainBranchRef(repo, baseBranch = null, runGit = gitRun) {
+  if (typeof baseBranch === 'string' && baseBranch.trim()) {
+    const ref = toFullHeadRef(baseBranch);
+    if (!ref || isDisallowedStableRef(ref)) return { ok: true, ref: '' };
+    const check = await verifyRefExistsStrict(repo, ref, runGit);
+    if (!check.ok) return { ok: false, ref: '', error: check.error };
+    return { ok: true, ref: check.exists ? ref : '' };
+  }
+  for (const ref of ['refs/heads/main', 'refs/heads/master']) {
+    const check = await verifyRefExistsStrict(repo, ref, runGit);
+    if (!check.ok) return { ok: false, ref: '', error: check.error };
+    if (check.exists) return { ok: true, ref };
+  }
+  return { ok: true, ref: '' };
+}
+
+// 仅从稳定引用（主线分支与 refs/tags/*）采集可达 blob；绝不使用 --all，不纳入 job/*、intent/*、conv/*、refs/stash、refs/conductor/*、refs/original/*。
+async function loadReachableBlobOids(repo, { baseBranch = null, runGit = gitRun } = {}) {
+  const fmtRes = await runGit(repo, ['rev-parse', '--show-object-format']);
+  if (isGitTransportError(fmtRes)) {
+    return { ok: false, error: fmtRes?.stderr || 'git rev-parse --show-object-format 执行失败' };
+  }
+  const algorithm = fmtRes.code === 0 && fmtRes.stdout.trim() === 'sha256' ? 'sha256' : 'sha1';
+
+  const mainRes = await resolveMainBranchRef(repo, baseBranch, runGit);
+  if (!mainRes.ok) {
+    return { ok: false, error: mainRes.error || '解析主线分支失败' };
+  }
+  const mainRef = mainRes.ref;
+  const refPatterns = [...(mainRef ? [mainRef] : []), 'refs/tags'];
+  const listed = await runGit(repo, ['for-each-ref', '--format=%(refname)', ...refPatterns]);
+  if (isGitTransportError(listed) || listed.code !== 0) {
+    return { ok: false, error: listed?.stderr || `git for-each-ref 失败（退出码 ${listed?.code}）` };
+  }
+  const stableRefs = [...new Set(
+    String(listed.stdout ?? '')
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(ref => ref && !isDisallowedStableRef(ref) && (sameRefName(ref, mainRef) || ref.startsWith('refs/tags/'))),
+  )];
+  if (!stableRefs.length) {
+    return { ok: true, algorithm, hasBlob: async () => ({ ok: true, found: false }) };
+  }
+  const stdinText = `${stableRefs.join('\n')}\n`;
+
+  const filtered = await runGit(repo, ['rev-list', '--objects', '--stdin', '--filter=object:type=blob'], { input: stdinText });
+  if (isGitTransportError(filtered)) {
+    return { ok: false, error: filtered?.stderr || 'git rev-list 执行失败' };
+  }
+  if (filtered.code === 0) {
+    const blobs = new Set();
+    for (const rawLine of filtered.stdout.split(/\r?\n/)) {
+      const sp = rawLine.indexOf(' ');
+      if (sp > 0) blobs.add(rawLine.slice(0, sp));
+    }
+    return { ok: true, algorithm, hasBlob: async (oid) => ({ ok: true, found: blobs.has(oid) }) };
+  }
+
+  // 兼容不支持 --filter=object:type=blob 的旧版 git：先取可达对象集，再按需用 cat-file -t 确认为 blob。
+  const allRes = await runGit(repo, ['rev-list', '--objects', '--stdin'], { input: stdinText });
+  if (isGitTransportError(allRes) || allRes.code !== 0) {
+    return { ok: false, error: allRes?.stderr || `git rev-list 失败（退出码 ${allRes?.code}）` };
+  }
+  const candidates = new Set();
+  for (const rawLine of allRes.stdout.split(/\r?\n/)) {
+    const sp = rawLine.indexOf(' ');
+    if (sp > 0) candidates.add(rawLine.slice(0, sp));
+  }
+  const typeCache = new Map();
+  return {
+    ok: true,
+    algorithm,
+    hasBlob: async (oid) => {
+      if (!candidates.has(oid)) return { ok: true, found: false };
+      if (typeCache.has(oid)) return { ok: true, found: typeCache.get(oid) };
+      const tRes = await runGit(repo, ['cat-file', '-t', oid]);
+      if (isGitTransportError(tRes)) {
+        return { ok: false, error: tRes?.stderr || `git cat-file -t 执行失败（${oid}）` };
+      }
+      const isBlob = tRes.code === 0 && tRes.stdout.trim() === 'blob';
+      typeCache.set(oid, isBlob);
+      return { ok: true, found: isBlob };
+    },
+  };
+}
+
+async function findMatchingWorktreeMetadataDirs(repo, slotPath, { fsOps = rawFs, runGit = gitRun } = {}) {
+  const common = await runGit(repo, ['rev-parse', '--git-common-dir']);
+  if (isGitTransportError(common) || common.code !== 0 || !common.stdout.trim()) {
+    return { ok: false, dirs: [], error: `git rev-parse --git-common-dir 失败：${common?.stderr || `退出码 ${common?.code}`}` };
   }
   const commonDir = path.resolve(repo, common.stdout.trim());
   const worktreesDir = path.join(commonDir, 'worktrees');
@@ -1895,14 +2447,14 @@ async function findMatchingWorktreeMetadataDirs(repo, slotPath, { fsOps = rawFs 
     const resolvedGitFile = path.isAbsolute(rawGitdir) ? rawGitdir : path.resolve(metaDir, rawGitdir);
     if (path.basename(resolvedGitFile).toLowerCase() !== '.git') continue;
     const recordedWorktree = path.dirname(resolvedGitFile);
-    if (!sameRealPath(recordedWorktree, slotPath)) continue;
+    if (!sameRealPath(recordedWorktree, slotPath, fsOps)) continue;
     matched.push(metaDir);
   }
   return { ok: true, dirs: matched };
 }
 
-async function readWorktreeMetadataHeads(repo, slotPath, { fsOps = rawFs } = {}) {
-  const found = await findMatchingWorktreeMetadataDirs(repo, slotPath, { fsOps });
+async function readWorktreeMetadataHeads(repo, slotPath, { fsOps = rawFs, runGit = gitRun } = {}) {
+  const found = await findMatchingWorktreeMetadataDirs(repo, slotPath, { fsOps, runGit });
   if (!found.ok) {
     return { ok: false, error: found.error, branches: [], detachedCommits: [] };
   }
@@ -1928,8 +2480,8 @@ async function readWorktreeMetadataHeads(repo, slotPath, { fsOps = rawFs } = {})
 }
 
 // 仅清理与指定 slotPath 精确匹配的单个 .git/worktrees/<entry> 元数据目录；绝不运行 git worktree prune，绝不碰其他槽位。
-async function removeSingleWorktreeMetadata(repo, slotPath, { fsOps = rawFs, fspOps = rawFsp } = {}) {
-  const found = await findMatchingWorktreeMetadataDirs(repo, slotPath, { fsOps });
+async function removeSingleWorktreeMetadata(repo, slotPath, { fsOps = rawFs, fspOps = rawFsp, runGit = gitRun } = {}) {
+  const found = await findMatchingWorktreeMetadataDirs(repo, slotPath, { fsOps, runGit });
   if (!found.ok) {
     return { removed: false, count: 0, error: found.error };
   }
@@ -1941,30 +2493,29 @@ async function removeSingleWorktreeMetadata(repo, slotPath, { fsOps = rawFs, fsp
   return { removed: removedCount > 0, count: removedCount };
 }
 
-// 残缺槽位安全清理：记录与目录仍在但 .git 已缺失时，用 rawFs/rawFsp 遍历并核对每个残留文件是否均为原仓库同路径文件的硬链接（同一文件 ID）。
-// 只要有任何文件无法确认为硬链接、文件 ID 读不出、original-fs 降级或分支仍有未并回提交，一律保持 retained 且不删任何文件。
-export async function cleanupBrokenHardlinkSlot({
-  repo, slotId = '', slotPath, convPath = null, convBranch = null, jobBranch = null,
-  _rawFs = rawFs, _rawFsp = rawFsp, _rawFsDegraded = rawFsDegraded, _logger = console,
+// 纯只读核验残缺槽位（.git 缺失）是否可安全回收：
+// 1) 关联分支与 .git/worktrees/<entry>/HEAD 指向的分支/提交均无未并回提交（目的槽位先按目的分支核验，目的分支已并入主线被删则退回主线，绝不退回 HEAD）；
+// 2) 槽位目录中每个文件均满足以下任一条件：(a) 主仓同路径硬链接；(b) 与主仓同路径逐字节一致；(c) 主仓稳定引用可达提交中的 blob。
+// 只要任一文件不满足或发生 stat/读取错误或 original-fs 降级，即返回 ok: false 并记下第一个独有文件路径。
+export async function verifyBrokenSlotContent({
+  repo, slotPath, convBranch = null, targetBranch = null, jobBranch = null, baseBranch = null,
+  _rawFs = rawFs, _rawFsp = undefined, _rawFsDegraded = rawFsDegraded, _gitRun = gitRun,
 } = {}) {
-  const label = slotId ? `${slotId}（${slotPath}）` : String(slotPath || '');
-  const warn = (msg) => (_logger?.warn ? _logger.warn(msg) : console.warn(msg));
-  const retain = (reason, message, files = []) => {
-    warn(`[codex-conductor] 残缺槽位 ${label} 保持 retained（${reason}）：${message}`);
-    return { status: 'retained', reason, message, files: files.slice(0, 20) };
-  };
-
+  const baselineBranch = targetBranch || convBranch;
+  const fspOps = _rawFsp ?? _rawFs?.promises ?? rawFsp;
   if (!repo || !slotPath) {
-    return retain('broken_slot_stat_failed', '缺少仓库或槽位路径，无法核验残缺槽位。');
+    return { ok: false, reason: 'broken_slot_stat_failed', message: '缺少仓库或槽位路径，无法核验残缺槽位。', files: [] };
   }
   if (_rawFsDegraded) {
-    return retain(
-      'broken_slot_rawfs_degraded',
-      `Electron 环境下 original-fs 不可用${rawFsDegradedReason ? `（${rawFsDegradedReason}）` : ''}，无法确认残缺槽位文件硬链接身份，未删除任何文件。`,
-    );
+    return {
+      ok: false,
+      reason: 'broken_slot_rawfs_degraded',
+      message: `Electron 环境下 original-fs 不可用${rawFsDegradedReason ? `（${rawFsDegradedReason}）` : ''}，无法确认残缺槽位文件硬链接与内容身份，未删除任何文件。`,
+      files: [],
+    };
   }
-  if (sameRealPath(slotPath, repo) || withinReal(repo, slotPath) || withinReal(slotPath, repo)) {
-    return retain('broken_slot_non_hardlink', '槽位路径与原仓库重叠，拒绝自动清理。');
+  if (sameRealPath(slotPath, repo, _rawFs) || withinReal(repo, slotPath, _rawFs) || withinReal(slotPath, repo, _rawFs)) {
+    return { ok: false, reason: 'broken_slot_non_hardlink', message: '槽位路径与原仓库重叠，拒绝自动清理。', files: [] };
   }
 
   let rootStat;
@@ -1975,32 +2526,33 @@ export async function cleanupBrokenHardlinkSlot({
     if (error?.code === 'ENOENT') {
       slotDirMissing = true;
     } else {
-      return retain('broken_slot_stat_failed', `无法读取槽位目录状态：${error?.code || error?.message || error}`);
+      return { ok: false, reason: 'broken_slot_stat_failed', message: `无法读取槽位目录状态：${error?.code || error?.message || error}`, files: [] };
     }
   }
   if (!slotDirMissing) {
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
-      return retain('broken_slot_non_hardlink', '槽位路径不是普通目录（可能是符号链接或文件），未删除任何文件。');
+      return { ok: false, reason: 'broken_slot_non_hardlink', message: '槽位路径不是普通目录（可能是符号链接或文件），未删除任何文件。', files: [] };
     }
     try {
       _rawFs.lstatSync(path.join(slotPath, '.git'));
-      return { status: 'not_broken' };
+      return { ok: false, notBroken: true, files: [] };
     } catch (error) {
       if (error?.code !== 'ENOENT') {
-        return retain('broken_slot_stat_failed', `无法确认 .git 状态：${error?.code || error?.message || error}`);
+        return { ok: false, reason: 'broken_slot_stat_failed', message: `无法确认 .git 状态：${error?.code || error?.message || error}`, files: [] };
       }
     }
   }
 
   // 无论槽位目录是否存在（含 ENOENT），只要槽位分支或 .git/worktrees/<entry>/HEAD 指向的分支/提交仍存在，
   // 都必须先确认已无未并回提交（绝不使用 git branch -D）；删除分支时仅允许删除以 job/ 开头且属于本槽位的分支。
-  const metaHeads = await readWorktreeMetadataHeads(repo, slotPath, { fsOps: _rawFs });
+  const metaHeads = await readWorktreeMetadataHeads(repo, slotPath, { fsOps: _rawFs, runGit: _gitRun });
   if (!metaHeads.ok) {
-    return retain('broken_slot_stat_failed', `读取残缺槽位 worktree 元数据失败，未删除任何文件或元数据：${metaHeads.error}`);
+    return { ok: false, reason: 'broken_slot_stat_failed', message: `读取残缺槽位 worktree 元数据失败，未删除任何文件或元数据：${metaHeads.error}`, files: [] };
   }
   const canDeleteSlotBranch = (name) => {
     if (typeof name !== 'string' || !name.startsWith('job/')) return false;
     if (convBranch && name === convBranch) return false;
+    if (baselineBranch && name === baselineBranch) return false;
     if (jobBranch && name !== jobBranch) return false;
     if (convBranch && convBranch.startsWith('conv/')) {
       const tag = convBranch.slice('conv/'.length);
@@ -2008,88 +2560,122 @@ export async function cleanupBrokenHardlinkSlot({
     }
     return true;
   };
+  let resolvedBaseline = null;
+  const resolveBaselineRef = async () => {
+    if (resolvedBaseline !== null) return resolvedBaseline;
+    if (!baselineBranch) {
+      resolvedBaseline = { ok: true, ref: '' };
+      return resolvedBaseline;
+    }
+    const baseRef = toFullHeadRef(baselineBranch);
+    if (!baseRef) {
+      resolvedBaseline = { ok: true, ref: '' };
+      return resolvedBaseline;
+    }
+    const baseCheck = await verifyRefExistsStrict(repo, baseRef, _gitRun);
+    if (!baseCheck.ok) {
+      resolvedBaseline = { ok: false, ref: '', error: baseCheck.error };
+      return resolvedBaseline;
+    }
+    if (baseCheck.exists) {
+      resolvedBaseline = { ok: true, ref: baseRef };
+      return resolvedBaseline;
+    }
+    // 目的分支（已并入主线删除）或对话分支（已被关闭删除）不存在时，绝不退回 HEAD；改用调用方传入的主线分支或 refs/heads/main|master。
+    resolvedBaseline = await resolveMainBranchRef(repo, baseBranch, _gitRun);
+    return resolvedBaseline;
+  };
+
   const candidateBranches = [...new Set([jobBranch, ...metaHeads.branches].filter(Boolean))];
   const existingBranchesToDelete = [];
   for (const candBranch of candidateBranches) {
-    const br = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${candBranch}`]);
-    if (br.code === 0) {
-      if (!convBranch) {
-        return retain('broken_slot_unmerged_branch', `残缺槽位分支 ${candBranch} 仍存在且缺少对话基线分支，未删除任何文件或元数据。`);
+    const candRef = toFullHeadRef(candBranch);
+    if (!candRef) {
+      return { ok: false, reason: 'broken_slot_unmerged_branch', message: `残缺槽位分支名非法（${candBranch}），未删除任何文件或元数据。`, files: [] };
+    }
+    const br = await verifyRefExistsStrict(repo, candRef, _gitRun);
+    if (!br.ok) {
+      return { ok: false, reason: 'broken_slot_unmerged_branch', message: `无法核验残缺槽位分支 ${candBranch}：${br.error}`, files: [] };
+    }
+    if (br.exists) {
+      const baseline = await resolveBaselineRef();
+      if (!baseline.ok) {
+        return { ok: false, reason: 'broken_slot_unmerged_branch', message: `无法核验基线分支：${baseline.error}`, files: [] };
       }
-      const ahead = await gitRun(repo, ['rev-list', '--count', `${convBranch}..${candBranch}`]);
-      if (ahead.code !== 0 || (Number(ahead.stdout.trim()) || 0) !== 0) {
-        return retain('broken_slot_unmerged_branch', `残缺槽位分支 ${candBranch} 相对 ${convBranch} 仍有未并回提交或无法核验，未删除任何文件或元数据。`);
+      if (!baseline.ref || sameRefName(baseline.ref, candRef)) {
+        return { ok: false, reason: 'broken_slot_unmerged_branch', message: `残缺槽位分支 ${candBranch} 仍存在且缺少独立基线分支（或主线即候选分支本身），未删除任何文件或元数据。`, files: [] };
+      }
+      const ahead = await _gitRun(repo, ['rev-list', '--count', `${baseline.ref}..${candRef}`]);
+      const aheadCount = (!isGitTransportError(ahead) && ahead.code === 0) ? parseStrictNonNegativeInt(ahead.stdout) : null;
+      if (aheadCount !== 0) {
+        return { ok: false, reason: 'broken_slot_unmerged_branch', message: `残缺槽位分支 ${candBranch} 相对 ${baseline.ref} 仍有未并回提交或无法核验，未删除任何文件或元数据。`, files: [] };
       }
       if (canDeleteSlotBranch(candBranch)) {
         existingBranchesToDelete.push(candBranch);
       }
-    } else if (br.code !== 1) {
-      return retain('broken_slot_unmerged_branch', `无法核验残缺槽位分支 ${candBranch}：${br.stderr || `退出码 ${br.code}`}`);
     }
   }
   if (metaHeads.detachedCommits.length) {
     for (const sha of metaHeads.detachedCommits) {
-      if (!convBranch) {
-        return retain('broken_slot_unmerged_branch', `残缺槽位元数据 HEAD 指向提交 ${sha.slice(0, 8)} 且缺少对话基线分支，未删除任何文件或元数据。`);
+      const baseline = await resolveBaselineRef();
+      if (!baseline.ok) {
+        return { ok: false, reason: 'broken_slot_unmerged_branch', message: `无法核验基线分支：${baseline.error}`, files: [] };
       }
-      const anc = await gitRun(repo, ['merge-base', '--is-ancestor', sha, convBranch]);
-      if (anc.code !== 0) {
-        return retain('broken_slot_unmerged_branch', `残缺槽位元数据 HEAD 提交 ${sha.slice(0, 8)} 不是 ${convBranch} 的祖先或无法核验，未删除任何文件或元数据。`);
+      if (!baseline.ref) {
+        return { ok: false, reason: 'broken_slot_unmerged_branch', message: `残缺槽位元数据 HEAD 指向提交 ${sha.slice(0, 8)} 且缺少独立基线分支，未删除任何文件或元数据。`, files: [] };
+      }
+      const anc = await _gitRun(repo, ['merge-base', '--is-ancestor', sha, baseline.ref]);
+      if (isGitTransportError(anc) || anc.code !== 0) {
+        return { ok: false, reason: 'broken_slot_unmerged_branch', message: `残缺槽位元数据 HEAD 提交 ${sha.slice(0, 8)} 不是 ${baseline.ref} 的祖先或无法核验，未删除任何文件或元数据。`, files: [] };
       }
     }
   }
-  const jobBranchExists = existingBranchesToDelete.length > 0;
 
   if (slotDirMissing) {
-    const meta = await removeSingleWorktreeMetadata(repo, slotPath, { fsOps: _rawFs, fspOps: _rawFsp }).catch((error) => ({
-      removed: false,
-      error: error?.message || String(error),
-    }));
-    if (meta.error) {
-      return retain('broken_slot_remove_failed', `清理残缺槽位 git worktree 元数据失败：${meta.error}`);
-    }
-    let branchDeleted = false;
-    if (jobBranchExists) {
-      const delDir = (convPath && _rawFs.existsSync(convPath)) ? convPath : repo;
-      for (const b of existingBranchesToDelete) {
-        const del = await gitRun(delDir, ['branch', '-d', b]);
-        if (del.code === 0) branchDeleted = true;
-      }
-    }
     return {
-      status: 'cleaned',
-      removed_files: 0,
-      removed_dirs: 0,
-      metadata_removed: Boolean(meta.removed),
-      branch_deleted: branchDeleted,
+      ok: true,
+      slotDirMissing: true,
+      verifier: null,
+      filesToUnlink: [],
+      dirsToRemove: [],
+      existingBranchesToDelete,
+      baselineRef: resolvedBaseline?.ref || '',
+      verifiedCounts: { hardlink: 0, same_bytes: 0, reachable_blob: 0 },
     };
   }
 
   const verifier = createSlotHardlinkVerifier({ slotPath, _rawFs });
   if (!verifier.ok) {
-    return retain('broken_slot_stat_failed', `无法解析槽位真实路径：${verifier.error}`);
+    return { ok: false, reason: 'broken_slot_stat_failed', message: `无法解析槽位真实路径：${verifier.error}`, files: [] };
   }
-  const { rawRealFn, slotReal, verifyHardlinkFile } = verifier;
+  const { rawRealFn, slotReal, verifyAncestorsInsideSlot } = verifier;
 
-  // 第一阶段（全只读）：递归遍历全部条目，确认每一个文件都是原仓库同路径文件的硬链接（同一 dev + ino 且 nlink >= 2）。
   const filesToUnlink = [];
   const dirsToRemove = [];
-  const nonHardlinks = [];
-  const nonHardlinkReasons = [];
   const statErrors = [];
   const statErrorReasons = [];
+  const uniqueFiles = [];
+  const uniqueReasons = [];
+  const verifiedCounts = { hardlink: 0, same_bytes: 0, reachable_blob: 0 };
+  let reachableBlobs = null;
+  const yieldBudget = { filesSinceYield: 0, bytesSinceYield: 0 };
+  const slotDirMtimeMs = Number.isFinite(rootStat?.mtimeMs) ? rootStat.mtimeMs : readSlotDirMtimeMs(slotPath, _rawFs);
 
-  const scanDir = (curDir, relParts) => {
+  const scanDir = async (curDir, relParts) => {
+    if (statErrors.length > 0 || uniqueFiles.length > 0) return;
     let names;
     try {
       names = _rawFs.readdirSync(curDir);
     } catch (error) {
       const rel = relParts.join('/') || '.';
-      if (statErrors.length < 20) statErrors.push(rel);
-      if (statErrorReasons.length < 5) statErrorReasons.push(`${rel}（读取目录失败：${error?.code || error?.message || error}）`);
+      statErrors.push(rel);
+      statErrorReasons.push(`${rel}（读取目录失败：${error?.code || error?.message || error}）`);
       return;
     }
-    for (const name of names) {
+    const sortedNames = [...names].sort();
+    for (const name of sortedNames) {
+      if (statErrors.length > 0 || uniqueFiles.length > 0) return;
+      await maybeYieldBudget(yieldBudget, 1, 0);
       const childRelParts = [...relParts, name];
       const childRel = childRelParts.join('/');
       const childPath = path.join(curDir, name);
@@ -2097,61 +2683,308 @@ export async function cleanupBrokenHardlinkSlot({
       try {
         mine = _rawFs.lstatSync(childPath, { bigint: true });
       } catch (error) {
-        if (statErrors.length < 20) statErrors.push(childRel);
-        if (statErrorReasons.length < 5) statErrorReasons.push(`${childRel}（读取文件 ID 失败：${error?.code || error?.message || error}）`);
-        continue;
+        statErrors.push(childRel);
+        statErrorReasons.push(`${childRel}（读取文件 ID 失败：${error?.code || error?.message || error}）`);
+        return;
       }
       if (mine.isSymbolicLink()) {
-        if (nonHardlinks.length < 20) nonHardlinks.push(childRel);
-        if (nonHardlinkReasons.length < 5) nonHardlinkReasons.push(`${childRel}（符号链接/联接而非确认硬链接）`);
-        continue;
+        uniqueFiles.push(childRel);
+        uniqueReasons.push(`${childRel}（符号链接/联接而非普通文件）`);
+        return;
       }
       if (mine.isDirectory()) {
-        scanDir(childPath, childRelParts);
+        await scanDir(childPath, childRelParts);
+        if (statErrors.length > 0 || uniqueFiles.length > 0) return;
         dirsToRemove.push(childPath);
         continue;
       }
-      const homePath = path.join(repo, ...childRelParts);
-      const checked = verifyHardlinkFile({ rel: childRel, at: childPath, homePath });
-      if (!checked.ok) {
-        if (checked.kind === 'stat_failed') {
-          if (statErrors.length < 20) statErrors.push(childRel);
-          if (statErrorReasons.length < 5) statErrorReasons.push(checked.detail);
-        } else {
-          if (nonHardlinks.length < 20) nonHardlinks.push(childRel);
-          if (nonHardlinkReasons.length < 5) nonHardlinkReasons.push(checked.detail);
-        }
-        continue;
+      if (!mine.isFile()) {
+        uniqueFiles.push(childRel);
+        uniqueReasons.push(`${childRel}（非普通文件）`);
+        return;
       }
-      filesToUnlink.push({ rel: childRel, at: childPath, homePath, dev: checked.dev, ino: checked.ino });
+      const anc = verifyAncestorsInsideSlot(path.dirname(childPath), childRel);
+      if (!anc.ok) {
+        if (anc.kind === 'stat_failed') {
+          statErrors.push(childRel);
+          statErrorReasons.push(anc.detail);
+        } else {
+          uniqueFiles.push(childRel);
+          uniqueReasons.push(anc.detail);
+        }
+        return;
+      }
+      if (typeof mine.ino !== 'bigint' || typeof mine.dev !== 'bigint' ||
+          mine.ino <= 0n || mine.dev <= 0n || typeof mine.nlink !== 'bigint') {
+        statErrors.push(childRel);
+        statErrorReasons.push(`${childRel}（文件 ID 或设备号无效：dev/ino 为 0 或不可读）`);
+        return;
+      }
+      let atReal;
+      try {
+        atReal = rawRealFn(childPath);
+      } catch (error) {
+        statErrors.push(childRel);
+        statErrorReasons.push(`${childRel}（解析文件 realpath 失败：${error?.code || error?.message || error}）`);
+        return;
+      }
+      if (!within(atReal, slotReal)) {
+        uniqueFiles.push(childRel);
+        uniqueReasons.push(`${childRel}（文件 realpath 越出槽位目录）`);
+        return;
+      }
+
+      const homePath = path.join(repo, ...childRelParts);
+      let theirs = null;
+      let matched = null;
+      let homeExpected = null;
+      try {
+        theirs = _rawFs.lstatSync(homePath, { bigint: true });
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
+          statErrors.push(childRel);
+          statErrorReasons.push(`${childRel}（读取原仓库文件 ID 失败：${error?.code || error?.message || error}）`);
+          return;
+        }
+      }
+
+      if (theirs && theirs.isFile() && !theirs.isSymbolicLink()) {
+        if (typeof theirs.ino !== 'bigint' || typeof theirs.dev !== 'bigint' ||
+            theirs.ino <= 0n || theirs.dev <= 0n || typeof theirs.nlink !== 'bigint' ||
+            typeof theirs.size !== 'bigint' || typeof theirs.mtimeNs !== 'bigint') {
+          statErrors.push(childRel);
+          statErrorReasons.push(`${childRel}（原仓库文件 ID 或设备号无效：dev/ino 为 0 或不可读）`);
+          return;
+        }
+        let homeReal;
+        try {
+          homeReal = rawRealFn(homePath);
+        } catch (error) {
+          statErrors.push(childRel);
+          statErrorReasons.push(`${childRel}（解析原仓库文件 realpath 失败：${error?.code || error?.message || error}）`);
+          return;
+        }
+        if (pathKey(atReal) === pathKey(homeReal)) {
+          uniqueFiles.push(childRel);
+          uniqueReasons.push(`${childRel}（与原仓库解析为同一物理路径）`);
+          return;
+        }
+        // (a) 主仓同路径硬链接
+        if (mine.ino === theirs.ino && mine.dev === theirs.dev &&
+            mine.nlink >= 2n && theirs.nlink >= 2n && mine.nlink === theirs.nlink &&
+            mine.size === theirs.size && mine.mtimeNs === theirs.mtimeNs) {
+          matched = 'hardlink';
+        } else if (mine.size === theirs.size) {
+          // (b) 与主仓同路径文件逐字节一致（异步读取 original-fs.promises，不阻塞主线程）
+          const eq = await filesByteEqual(childPath, homePath, { fsOps: _rawFs, fspOps, yieldBudget });
+          if (!eq.ok) {
+            statErrors.push(childRel);
+            statErrorReasons.push(`${childRel}（逐字节比对读取失败：${eq.error}）`);
+            return;
+          }
+          if (eq.equal) {
+            matched = 'same_bytes';
+            homeExpected = { dev: theirs.dev, ino: theirs.ino, size: theirs.size, mtimeNs: theirs.mtimeNs };
+          }
+        }
+      }
+
+      // (c) 内容等于主仓对象库里某个稳定可达提交中的 blob（异步读取 original-fs.promises，不阻塞主线程）
+      if (!matched) {
+        if (!reachableBlobs) {
+          reachableBlobs = await loadReachableBlobOids(repo, { baseBranch, runGit: _gitRun });
+        }
+        if (!reachableBlobs.ok) {
+          statErrors.push(childRel);
+          statErrorReasons.push(`${childRel}（查询主仓可达提交对象库失败：${reachableBlobs.error}）`);
+          return;
+        }
+        const blob = await computeGitBlobOid(childPath, {
+          fsOps: _rawFs,
+          fspOps,
+          size: mine.size,
+          algorithm: reachableBlobs.algorithm,
+          yieldBudget,
+        });
+        if (!blob.ok) {
+          statErrors.push(childRel);
+          statErrorReasons.push(`${childRel}（计算文件 blob 哈希失败：${blob.error}）`);
+          return;
+        }
+        const blobCheck = await reachableBlobs.hasBlob(blob.oid);
+        if (!blobCheck.ok) {
+          statErrors.push(childRel);
+          statErrorReasons.push(`${childRel}（校验主仓可达提交 blob 失败：${blobCheck.error}）`);
+          return;
+        }
+        if (blobCheck.found) {
+          matched = 'reachable_blob';
+        }
+      }
+
+      if (!matched) {
+        uniqueFiles.push(childRel);
+        uniqueReasons.push(`${childRel}（非主仓硬链接、与主仓同路径内容不一致且不在主仓可达提交 blob 中）`);
+        return;
+      }
+      verifiedCounts[matched]++;
+      filesToUnlink.push({
+        rel: childRel,
+        at: childPath,
+        homePath,
+        matchKind: matched,
+        dev: mine.dev,
+        ino: mine.ino,
+        size: mine.size,
+        mtimeNs: mine.mtimeNs,
+        homeExpected,
+      });
     }
   };
 
-  scanDir(slotPath, []);
+  await scanDir(slotPath, []);
   dirsToRemove.push(slotPath);
 
   if (statErrors.length > 0) {
-    const allFiles = [...new Set([...statErrors, ...nonHardlinks])];
-    return retain(
-      'broken_slot_stat_failed',
-      `残缺槽位无法读取文件 ID，未删除任何文件：${statErrorReasons.join('；')}`,
-      allFiles,
-    );
+    const allFiles = [...new Set([...statErrors, ...uniqueFiles])];
+    return {
+      ok: false,
+      reason: 'broken_slot_stat_failed',
+      message: `残缺槽位无法核验文件状态，未删除任何文件：${statErrorReasons.join('；')}`,
+      files: allFiles,
+    };
   }
-  if (nonHardlinks.length > 0) {
-    return retain(
-      'broken_slot_non_hardlink',
-      `残缺槽位存在非硬链接残留文件，未删除任何文件：${nonHardlinkReasons.join('；')}`,
-      nonHardlinks,
-    );
+  if (uniqueFiles.length > 0) {
+    return {
+      ok: false,
+      reason: 'broken_slot_non_hardlink',
+      first_unique_file: uniqueFiles[0],
+      broken_slot_mtime_ms: slotDirMtimeMs,
+      verified_at: new Date().toISOString(),
+      message: `残缺槽位存在独有残留文件（未通过硬链接/同字节/可达 blob 核验），未删除任何文件：${uniqueReasons.join('；')}`,
+      files: uniqueFiles,
+    };
   }
 
-  // 第二阶段（全部确认为硬链接后）：每个文件在 unlink 紧前重新核验硬链接身份、非 symlink/reparse point 与父目录 realpath，
-  // 任一项不符立即跳过该文件并保持整个槽位 retained。
-  for (const { rel, at, homePath, dev, ino } of filesToUnlink) {
+  return {
+    ok: true,
+    slotDirMissing: false,
+    verifier,
+    filesToUnlink,
+    dirsToRemove,
+    existingBranchesToDelete,
+    baselineRef: resolvedBaseline?.ref || '',
+    verifiedCounts,
+    broken_slot_mtime_ms: slotDirMtimeMs,
+    verified_at: new Date().toISOString(),
+    verified_file_count: filesToUnlink.length,
+  };
+}
+
+// 残缺槽位安全清理：记录与目录仍在但 .git 已缺失时，用 rawFs/rawFsp 遍历并按内容核验每个残留文件：
+// (a) 主仓同路径硬链接；(b) 与主仓同路径逐字节一致；(c) 主仓稳定引用可达提交中的 blob。
+// 只要有任何文件不满足、文件状态读不出、original-fs 降级或分支仍有未并回提交，一律保持 retained 且不删任何文件。
+export async function cleanupBrokenHardlinkSlot({
+  repo, slotId = '', slotPath, convPath = null, convBranch = null, targetBranch = null, jobBranch = null, baseBranch = null,
+  _rawFs = rawFs, _rawFsp = rawFsp, _rawFsDegraded = rawFsDegraded, _logger = console, _gitRun = gitRun,
+} = {}) {
+  const baselineBranch = targetBranch || convBranch;
+  const label = slotId ? `${slotId}（${slotPath}）` : String(slotPath || '');
+  const warn = (msg) => (_logger?.warn ? _logger.warn(msg) : console.warn(msg));
+  const retain = (reason, message, files = [], extra = {}) => {
+    warn(`[codex-conductor] 残缺槽位 ${label} 保持 retained（${reason}）：${message}`);
+    return { status: 'retained', reason, message, files: files.slice(0, 20), ...extra };
+  };
+
+  const verified = await verifyBrokenSlotContent({
+    repo, slotPath, convBranch, targetBranch, jobBranch, baseBranch,
+    _rawFs, _rawFsp, _rawFsDegraded, _gitRun,
+  });
+  if (verified.notBroken) return { status: 'not_broken' };
+  if (!verified.ok) {
+    return retain(verified.reason, verified.message, verified.files ?? [], {
+      content_verified: false,
+      ...(verified.first_unique_file ? { first_unique_file: verified.first_unique_file } : {}),
+      ...(verified.verified_at ? { content_verified_at: verified.verified_at } : {}),
+      ...(Number.isFinite(verified.broken_slot_mtime_ms) ? { broken_slot_mtime_ms: verified.broken_slot_mtime_ms } : {}),
+    });
+  }
+
+  const { slotDirMissing, verifier, filesToUnlink, dirsToRemove, existingBranchesToDelete, baselineRef, verifiedCounts } = verified;
+  const jobBranchExists = existingBranchesToDelete.length > 0;
+  const deleteBaseline = baselineRef || baselineBranch;
+
+  if (slotDirMissing) {
+    const meta = await removeSingleWorktreeMetadata(repo, slotPath, { fsOps: _rawFs, fspOps: _rawFsp, runGit: _gitRun }).catch((error) => ({
+      removed: false,
+      error: error?.message || String(error),
+    }));
+    if (meta.error) {
+      return retain('broken_slot_remove_failed', `清理残缺槽位 git worktree 元数据失败：${meta.error}`, [], { content_verified: true });
+    }
+    let branchDeleted = false;
+    if (jobBranchExists) {
+      for (const b of existingBranchesToDelete) {
+        if (await safeDeleteMergedJobBranch(repo, b, {
+          baselineBranch: deleteBaseline,
+          convPath: (convPath && _rawFs.existsSync(convPath)) ? convPath : null,
+          _gitRun,
+          _rawFs,
+        })) {
+          branchDeleted = true;
+        }
+      }
+    }
+    return {
+      status: 'cleaned',
+      content_verified: true,
+      removed_files: 0,
+      removed_dirs: 0,
+      metadata_removed: Boolean(meta.removed),
+      branch_deleted: branchDeleted,
+      verified_counts: verifiedCounts,
+    };
+  }
+
+  const { rawRealFn, slotReal, verifyHardlinkFile, verifyUnchangedSlotFile } = verifier;
+
+  // 第二阶段（全部通过内容核验后）：每个文件在 unlink 紧前重新核验身份/未变化、非 symlink/reparse point 与父目录 realpath，
+  // 任一项不符立即中止整个槽位并保持 retained；若仅因 EBUSY/EPERM/EACCES 句柄被锁删不掉，跳过该文件继续删其余已核验文件。
+  const lockedFiles = [];
+  const lockedDirs = [];
+  const lockedFileKeys = new Set();
+  const lockedAncestorDirKeys = new Set();
+  const slotPathKey = pathKey(slotPath);
+  const relFromSlot = (absPath) => {
+    const rel = cleanRel(path.relative(slotPath, absPath));
+    return rel || cleanRel(path.basename(absPath));
+  };
+  const markLockedAncestors = (startDir) => {
+    let cur = startDir;
+    for (;;) {
+      const k = pathKey(cur);
+      lockedAncestorDirKeys.add(k);
+      if (k === slotPathKey) break;
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      cur = parent;
+    }
+  };
+  let removedFilesCount = 0;
+  let removedDirsCount = 0;
+
+  for (const { rel, at, homePath, matchKind, dev, ino, size, mtimeNs, homeExpected } of filesToUnlink) {
     try {
       await retryFsBusy(async () => {
-        const recheck = verifyHardlinkFile({ rel, at, homePath, expected: { dev, ino } });
+        const recheck = matchKind === 'hardlink'
+          ? verifyHardlinkFile({ rel, at, homePath, expected: { dev, ino } })
+          : verifyUnchangedSlotFile({
+            rel,
+            at,
+            homePath,
+            expected: { dev, ino, size, mtimeNs },
+            expectedHome: matchKind === 'same_bytes' ? homeExpected : null,
+          });
         if (!recheck.ok) {
           const abort = new Error(recheck.detail);
           abort.__toctouAbort = true;
@@ -2160,66 +2993,195 @@ export async function cleanupBrokenHardlinkSlot({
         }
         if (recheck.missing) return;
         await _rawFsp.unlink(at);
+        removedFilesCount++;
       });
     } catch (error) {
       if (error?.__toctouAbort) {
         const reason = error.__kind === 'stat_failed' ? 'broken_slot_stat_failed' : 'broken_slot_non_hardlink';
-        return retain(reason, `删除前实时复核未通过，已跳过该文件并保持槽位 retained：${error.message}`, [rel]);
+        return retain(
+          reason,
+          `删除前实时复核未通过，已跳过该文件并保持槽位 retained：${error.message}`,
+          [rel],
+          { content_verified: false, ...(reason === 'broken_slot_non_hardlink' ? { first_unique_file: rel } : {}) },
+        );
       }
       if (error?.code === 'ENOENT') continue;
-      return retain('broken_slot_remove_failed', `删除残缺槽位硬链接 ${rel} 失败（${error?.code || error?.message || error}），保持保留。`, [rel]);
+      if (isLockedFsError(error)) {
+        lockedFiles.push({ rel, at, code: error.code, message: error.message });
+        lockedFileKeys.add(pathKey(at));
+        markLockedAncestors(path.dirname(at));
+        continue;
+      }
+      return retain(
+        'broken_slot_remove_failed',
+        `删除残缺槽位已核验文件 ${rel} 失败（${error?.code || error?.message || error}），保持保留。`,
+        [rel],
+        {
+          content_verified: false,
+          remove_error_code: error?.code || null,
+        },
+      );
     }
   }
   for (const dir of dirsToRemove) {
     try {
-      await retryFsBusy(async () => {
-        let dirStat;
+      let dirStat;
+      try {
+        dirStat = _rawFs.lstatSync(dir);
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue;
+        throw err;
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || !within(rawRealFn(dir), slotReal)) {
+        return retain(
+          'broken_slot_non_hardlink',
+          `删除空目录前实时复核未通过，保持槽位 retained：${dir}（删除前校验不是槽位内普通目录）`,
+          [],
+          { content_verified: false },
+        );
+      }
+      if (lockedAncestorDirKeys.has(pathKey(dir))) {
+        let names;
         try {
-          dirStat = _rawFs.lstatSync(dir);
+          names = _rawFs.readdirSync(dir);
+        } catch (readErr) {
+          if (readErr?.code === 'ENOENT') continue;
+          return retain(
+            'broken_slot_stat_failed',
+            `复核含锁定文件目录 ${relFromSlot(dir)} 内容失败（${readErr?.code || readErr?.message || readErr}），保持保留。`,
+            [],
+            { content_verified: false },
+          );
+        }
+        const unexpected = [...names]
+          .sort()
+          .map(name => path.join(dir, name))
+          .filter(childAbs => {
+            const k = pathKey(childAbs);
+            return !lockedFileKeys.has(k) && !lockedAncestorDirKeys.has(k);
+          })
+          .map(relFromSlot);
+        if (unexpected.length > 0) {
+          return retain(
+            'broken_slot_non_hardlink',
+            `删除残缺槽位目录 ${relFromSlot(dir)} 期间发现未核验的新增条目（${unexpected.slice(0, 5).join('、')}），保持保留。`,
+            unexpected,
+            { content_verified: false, first_unique_file: unexpected[0] },
+          );
+        }
+        continue;
+      }
+      await retryFsBusy(async () => {
+        let curStat;
+        try {
+          curStat = _rawFs.lstatSync(dir);
         } catch (err) {
           if (err?.code === 'ENOENT') return;
           throw err;
         }
-        if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || !within(rawRealFn(dir), slotReal)) {
+        if (curStat.isSymbolicLink() || !curStat.isDirectory() || !within(rawRealFn(dir), slotReal)) {
           const abort = new Error(`${dir}（删除前校验不是槽位内普通目录）`);
           abort.__toctouAbort = true;
           abort.__kind = 'non_hardlink';
           throw abort;
         }
         await _rawFsp.rmdir(dir);
+        removedDirsCount++;
       });
     } catch (error) {
       if (error?.__toctouAbort) {
-        return retain('broken_slot_non_hardlink', `删除空目录前实时复核未通过，保持槽位 retained：${error.message}`);
+        return retain('broken_slot_non_hardlink', `删除空目录前实时复核未通过，保持槽位 retained：${error.message}`, [], { content_verified: false });
       }
       if (error?.code === 'ENOENT') continue;
-      return retain('broken_slot_remove_failed', `删除残缺槽位空目录 ${dir} 失败（${error?.code || error?.message || error}），保持保留。`);
+      if (error?.code === 'ENOTEMPTY' || error?.code === 'EEXIST') {
+        let newEntries = [];
+        try {
+          newEntries = [..._rawFs.readdirSync(dir)]
+            .sort()
+            .map(name => relFromSlot(path.join(dir, name)));
+        } catch {}
+        return retain(
+          'broken_slot_non_hardlink',
+          `删除残缺槽位空目录 ${dir} 时目录非空（${error.code}${newEntries.length ? `，发现未核验条目：${newEntries.slice(0, 5).join('、')}` : ''}），保持保留。`,
+          newEntries,
+          {
+            content_verified: false,
+            ...(newEntries[0] ? { first_unique_file: newEntries[0] } : {}),
+            remove_error_code: error.code,
+          },
+        );
+      }
+      if (isLockedFsError(error)) {
+        lockedDirs.push({ dir, rel: relFromSlot(dir), code: error.code, message: error.message });
+        markLockedAncestors(dir);
+        continue;
+      }
+      return retain(
+        'broken_slot_remove_failed',
+        `删除残缺槽位空目录 ${dir} 失败（${error?.code || error?.message || error}），保持保留。`,
+        [],
+        {
+          content_verified: false,
+          remove_error_code: error?.code || null,
+        },
+      );
     }
   }
 
-  const meta = await removeSingleWorktreeMetadata(repo, slotPath, { fsOps: _rawFs, fspOps: _rawFsp }).catch((error) => ({
+  if (lockedFiles.length > 0 || lockedDirs.length > 0) {
+    const firstLocked = lockedFiles[0] || lockedDirs[0];
+    const lockedRels = lockedFiles.map(item => item.rel);
+    return retain(
+      'broken_slot_remove_failed',
+      lockedFiles.length > 0
+        ? `删除残缺槽位已核验文件 ${firstLocked.rel} 失败（${firstLocked.code || firstLocked.message}），其余已核验文件已清理，剩余 ${lockedFiles.length} 个锁定文件保持保留。`
+        : `删除残缺槽位空目录 ${firstLocked.dir} 失败（${firstLocked.code || firstLocked.message}），保持保留。`,
+      lockedRels,
+      {
+        content_verified: true,
+        content_verified_at: new Date().toISOString(),
+        broken_slot_mtime_ms: readSlotDirMtimeMs(slotPath, _rawFs),
+        verified_file_count: lockedFiles.length,
+        remove_error_code: firstLocked.code || null,
+      },
+    );
+  }
+
+  const meta = await removeSingleWorktreeMetadata(repo, slotPath, { fsOps: _rawFs, fspOps: _rawFsp, runGit: _gitRun }).catch((error) => ({
     removed: false,
     error: error?.message || String(error),
   }));
   if (meta.error) {
-    return retain('broken_slot_remove_failed', `清理残缺槽位 git worktree 元数据失败：${meta.error}`);
+    return retain('broken_slot_remove_failed', `清理残缺槽位 git worktree 元数据失败：${meta.error}`, [], {
+      content_verified: true,
+      content_verified_at: new Date().toISOString(),
+      broken_slot_mtime_ms: readSlotDirMtimeMs(slotPath, _rawFs),
+      verified_file_count: 0,
+    });
   }
 
   let branchDeleted = false;
   if (jobBranchExists) {
-    const delDir = (convPath && _rawFs.existsSync(convPath)) ? convPath : repo;
     for (const b of existingBranchesToDelete) {
-      const del = await gitRun(delDir, ['branch', '-d', b]);
-      if (del.code === 0) branchDeleted = true;
+      if (await safeDeleteMergedJobBranch(repo, b, {
+        baselineBranch: deleteBaseline,
+        convPath: (convPath && _rawFs.existsSync(convPath)) ? convPath : null,
+        _gitRun,
+        _rawFs,
+      })) {
+        branchDeleted = true;
+      }
     }
   }
 
   return {
     status: 'cleaned',
-    removed_files: filesToUnlink.length,
-    removed_dirs: dirsToRemove.length,
+    content_verified: true,
+    removed_files: removedFilesCount,
+    removed_dirs: removedDirsCount,
     metadata_removed: Boolean(meta.removed),
     branch_deleted: branchDeleted,
+    verified_counts: verifiedCounts,
   };
 }
 
@@ -2251,4 +3213,602 @@ export async function listRegisteredJobWorktrees(repo, root) {
   }
   pushIfJobSlot(current);
   return results;
+}
+
+// ============================================================================
+// 轻量目的分支（refs/heads/intent/<convTag>/<intentId>）：
+// 不新建物理 worktree，复用 _j/<n> 槽位池；单 -> 目的分支使用 merge-tree + commit-tree + CAS update-ref；
+// 目的分支 -> 主线强制执行提交级审计（auditIntentCommits）与越界删除拦截（findUnexpectedDeletions）。
+// ============================================================================
+
+const CONDUCTOR_MERGE_SUBJECT_RE = /^合并(?:任务|前置目的|对话 worktree|目的)\s+/;
+const CONDUCTOR_JOB_MERGE_RE = /^合并任务\s+([A-Za-z0-9][A-Za-z0-9_.-]{1,80})/;
+const PASSING_VERIFICATION = new Set(['verified', 'accepted_deviations']);
+
+export function intentBranchName(convBranch, intentId) {
+  const convTag = String(convBranch || '').replace(/^conv\//, '').trim();
+  const cleanIntent = String(intentId || '').trim();
+  if (!convTag || !cleanIntent) return '';
+  return `intent/${convTag}/${cleanIntent}`;
+}
+
+export async function listIntentBranches(repo, convBranch) {
+  const convTag = String(convBranch || '').replace(/^conv\//, '').trim();
+  if (!repo || !convTag) return [];
+  const prefix = `refs/heads/intent/${convTag}/`;
+  const res = await gitRun(repo, ['for-each-ref', '--format=%(refname:short)', prefix]);
+  if (res.code !== 0) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean)
+    .map(branch => ({ branch, intentId: branch.slice(`intent/${convTag}/`.length) }))
+    .filter(item => Boolean(item.intentId));
+}
+
+// 懒创建目的分支 refs/heads/intent/<convTag>/<intentId>（应在 withRepoLock(repo) 内调用）：
+// - 无未并主线的 depends_on 时，从 baseBranch 当前提交拉出；
+// - depends_on 了同对话未并主线的目的时，过滤掉已作废的依赖，再从有效前置目的分支拉出（多前置未并目的时用 merge-tree 合成基线）。
+export async function ensureIntentBranch({ repo, convBranch, intentId, baseBranch, dependsOn = [], droppedIntents = [] }) {
+  const branch = intentBranchName(convBranch, intentId);
+  if (!branch) throw new Error(`无效的目的分支参数（convBranch=${convBranch}，intentId=${intentId}）`);
+  const existing = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  if (existing.code === 0) {
+    return { branch, created: false, head: existing.stdout.trim(), baseRef: branch };
+  }
+  if (existing.code !== 1) {
+    throw new Error(`查询目的分支 ${branch} 失败：${existing.stderr || `退出码 ${existing.code}`}`);
+  }
+
+  const normIntentKey = (v) => String(v || '').trim().toUpperCase();
+  const droppedSet = new Set(
+    (droppedIntents instanceof Set ? [...droppedIntents] : (Array.isArray(droppedIntents) ? droppedIntents : []))
+      .map(normIntentKey)
+      .filter(Boolean),
+  );
+
+  const unmergedDeps = [];
+  for (const rawDep of Array.isArray(dependsOn) ? dependsOn : []) {
+    if (rawDep && typeof rawDep === 'object') {
+      if (rawDep.lifecycle === 'dropped') continue;
+    }
+    const depId = typeof rawDep === 'object' && rawDep ? String(rawDep.id || '').trim() : String(rawDep || '').trim();
+    if (!depId || droppedSet.has(normIntentKey(depId))) continue;
+    const depBranch = intentBranchName(convBranch, depId);
+    if (!depBranch) continue;
+    const depRef = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${depBranch}`]);
+    if (isGitTransportError(depRef) || (depRef.code !== 0 && depRef.code !== 1)) {
+      throw new Error(`查询前置目的分支 ${depBranch} 失败：${depRef?.stderr || `退出码 ${depRef?.code}`}`);
+    }
+    if (depRef.code === 1) continue;
+    const aheadRes = await gitRun(repo, ['rev-list', '--count', `${baseBranch}..refs/heads/${depBranch}`]);
+    if (isGitTransportError(aheadRes) || aheadRes.code !== 0) {
+      throw new Error(`计算前置目的分支 ${depBranch} 领先提交失败：${aheadRes?.stderr || `退出码 ${aheadRes?.code}`}`);
+    }
+    if ((Number(aheadRes.stdout.trim()) || 0) > 0) {
+      unmergedDeps.push({ depId, depBranch, sha: depRef.stdout.trim() });
+    }
+  }
+
+  let startSha;
+  let baseRef;
+  if (unmergedDeps.length === 0) {
+    startSha = (await git(repo, ['rev-parse', '--verify', `refs/heads/${baseBranch}`])).trim();
+    baseRef = baseBranch;
+  } else if (unmergedDeps.length === 1) {
+    startSha = unmergedDeps[0].sha;
+    baseRef = unmergedDeps[0].depBranch;
+  } else {
+    startSha = unmergedDeps[0].sha;
+    baseRef = unmergedDeps.map(d => d.depBranch).join('+');
+    for (let i = 1; i < unmergedDeps.length; i++) {
+      const { depId, depBranch, sha: depSha } = unmergedDeps[i];
+      const depAnc = await gitRun(repo, ['merge-base', '--is-ancestor', depSha, startSha]);
+      if (isGitTransportError(depAnc) || (depAnc.code !== 0 && depAnc.code !== 1)) {
+        throw new Error(`检查前置目的分支 ${depBranch} 祖先关系失败：${depAnc?.stderr || `退出码 ${depAnc?.code}`}`);
+      }
+      if (depAnc.code === 0) continue;
+      const startAnc = await gitRun(repo, ['merge-base', '--is-ancestor', startSha, depSha]);
+      if (isGitTransportError(startAnc) || (startAnc.code !== 0 && startAnc.code !== 1)) {
+        throw new Error(`检查前置目的分支 ${depBranch} 祖先关系失败：${startAnc?.stderr || `退出码 ${startAnc?.code}`}`);
+      }
+      if (startAnc.code === 0) {
+        startSha = depSha;
+        continue;
+      }
+      const trial = await gitRun(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', startSha, depSha]);
+      if (trial.code === 1) {
+        const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
+        throw new Error(`目的 ${intentId} 依赖的未合并前置目的分支存在冲突（${depBranch}，冲突文件：${files.slice(0, 10).join('、') || '未知'}），请先合并前置目的。`);
+      }
+      if (trial.code !== 0) {
+        throw new Error(`合并前置目的分支 ${depBranch} 失败：${trial.stderr || `退出码 ${trial.code}`}`);
+      }
+      const tree = trial.stdout.split('\n')[0].trim();
+      startSha = (await git(repo, [
+        ...await identity(repo),
+        'commit-tree', tree, '-p', startSha, '-p', depSha,
+        '-m', `合并前置目的 ${depId}（${depBranch} -> ${branch}）`,
+      ])).trim();
+    }
+  }
+
+  const zeroOid = '0'.repeat(startSha.length);
+  const created = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${branch}`, startSha, zeroOid]));
+  if (created.code !== 0) {
+    // 并发创建兜底：若已被并行建出则直接读取最新 SHA。
+    const recheck = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+    if (recheck.code === 0) {
+      return { branch, created: false, head: recheck.stdout.trim(), baseRef: branch };
+    }
+    throw new Error(`创建目的分支 ${branch} 失败：${created.stderr || `退出码 ${created.code}`}`);
+  }
+  return { branch, created: true, head: startSha, baseRef };
+}
+
+// 将单分支 job/<tag>/<id> 并回目的分支 intent/<tag>/<intentId>（必须在 withRepoLock(repo) 内串行执行；不检出目的分支）。
+// 使用 merge-tree --write-tree + commit-tree + 带旧值校验的 git update-ref；冲突时将现场留在任务槽位 jobPath。
+export async function mergeJobToIntent({
+  repo, intentBranch, convPath = null, jobPath, jobBranch, jobId, jobBase,
+  expectedCommit = undefined, requireExpectedCommit = false,
+  jobLinks = [], scope = [], writableRoots = [], cwd = undefined,
+}) {
+  if (!intentBranch || (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${intentBranch}`])).code !== 0) {
+    return { status: 'merge_error', message: `目的分支 ${intentBranch || '（空）'} 不存在` };
+  }
+  if (!jobBranch || (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${jobBranch}`])).code !== 0) {
+    return { status: 'merge_error', message: `任务分支 ${jobBranch || '（空）'} 不存在` };
+  }
+  if (jobPath && existsSync(jobPath)) {
+    const prunedJob = await pruneStaleJunctions(repo, jobPath, jobLinks, {
+      targetRefs: [jobBranch, intentBranch, 'HEAD', 'WORKTREE_HEAD'].filter(Boolean),
+      checkMainRepo: true,
+      cacheMs: 0,
+    });
+    if (!prunedJob.ok) {
+      return { status: 'blocked', reason: 'junction_restore_failed', files: prunedJob.failedPaths ?? [], count: (prunedJob.failedPaths ?? []).length, message: prunedJob.restoreError };
+    }
+    if (await hasGitMarker(jobPath, 'MERGE_HEAD')) {
+      const unmerged = entries((await gitRun(jobPath, ['diff', '--name-only', '-z', '--diff-filter=U'])).stdout);
+      return { status: 'conflict', pending: true, files: unmerged.slice(0, 20), count: unmerged.length };
+    }
+    const jobDirty = entries(await git(jobPath, ['status', '--porcelain', '-z', '--untracked-files=all']));
+    if (jobDirty.length) {
+      return { status: 'blocked', reason: 'job_dirty', files: jobDirty.slice(0, 10).map(e => e.slice(3)), count: jobDirty.length };
+    }
+  }
+
+  const intentHead = (await git(repo, ['rev-parse', '--verify', `refs/heads/${intentBranch}`])).trim();
+  const jobTip = (await git(repo, ['rev-parse', '--verify', `refs/heads/${jobBranch}`])).trim();
+
+  // 入口校验：jobBase 必须是 jobTip 的祖先，防止执行端在槽位里 git reset --hard / --amend 改写历史丢弃已有提交。
+  if (jobBase) {
+    const baseAnc = await gitRun(repo, ['merge-base', '--is-ancestor', jobBase, jobTip]);
+    if (isGitTransportError(baseAnc) || (baseAnc.code !== 0 && baseAnc.code !== 1)) {
+      return {
+        status: 'merge_error',
+        message: `无法核验任务分支 ${jobBranch} 与起始基线 ${String(jobBase).slice(0, 8)} 的祖先关系：${baseAnc?.stderr || `退出码 ${baseAnc?.code}`}`,
+      };
+    }
+    if (baseAnc.code !== 0) {
+      return {
+        status: 'merge_error',
+        reason: 'history_rewritten',
+        message: `任务分支 ${jobBranch}（${jobTip.slice(0, 8)}）不包含起始基线 ${String(jobBase).slice(0, 8)}（疑似被 reset/amend 改写历史），已拒绝并入 ${intentBranch} 并保留槽位。`,
+      };
+    }
+  }
+
+  const aheadRes = await gitRun(repo, ['rev-list', '--count', `${intentBranch}..${jobBranch}`]);
+  if (aheadRes.code) return { status: 'merge_error', message: `无法计算领先提交：${aheadRes.stderr}` };
+  const ahead = Number(aheadRes.stdout.trim()) || 0;
+  if (!ahead) return { status: 'nothing' };
+
+  // 可信提交一致性校验：并入前要求 jobTip 严格等于 runner 回报的 worktree_commit，不一致或缺失一律拒绝并入并保留槽位。
+  if (requireExpectedCommit || expectedCommit !== undefined) {
+    const expected = typeof expectedCommit === 'string' ? expectedCommit.trim() : '';
+    if (!expected || jobTip !== expected) {
+      return {
+        status: 'merge_error',
+        reason: 'commit_mismatch',
+        message: expected
+          ? `任务分支 ${jobBranch} 当前提交 ${jobTip.slice(0, 8)} 与 runner 回报的 worktree_commit（${expected.slice(0, 8)}）不一致，已拒绝并入 ${intentBranch} 并保留槽位。`
+          : `任务分支 ${jobBranch} 领先提交 ${jobTip.slice(0, 8)} 缺少 runner 回报的 worktree_commit，已拒绝并入 ${intentBranch} 并保留槽位。`,
+      };
+    }
+  }
+
+  const notRefs = [intentHead, ...(jobBase ? [jobBase] : [])];
+  const mergedListRes = await gitRun(repo, ['rev-list', jobTip, '--not', ...notRefs]);
+  if (mergedListRes.code !== 0) {
+    return { status: 'merge_error', message: `无法列出待并入提交：${mergedListRes.stderr || `退出码 ${mergedListRes.code}`}` };
+  }
+  const mergedCommits = mergedListRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+
+  const unexpectedDeletions = await findUnexpectedDeletions(repo, intentBranch, jobBranch, {
+    worktreePath: jobPath,
+    convPath: convPath || jobPath,
+    cwd: cwd || jobPath,
+    scope,
+    writableRoots,
+  });
+  if (unexpectedDeletions.length) {
+    return {
+      status: 'blocked',
+      reason: 'unexpected_deletions',
+      files: unexpectedDeletions.slice(0, 50),
+      count: unexpectedDeletions.length,
+    };
+  }
+
+  // 严格快进条件：必须实测 intentHead 是 jobTip 的祖先，绝不使用 intentHead === jobBase 短路。
+  const ancRes = await gitRun(repo, ['merge-base', '--is-ancestor', intentHead, jobTip]);
+  if (isGitTransportError(ancRes) || (ancRes.code !== 0 && ancRes.code !== 1)) {
+    return { status: 'merge_error', message: `无法核验目的分支与任务分支祖先关系：${ancRes?.stderr || `退出码 ${ancRes?.code}`}` };
+  }
+  const isAncestor = ancRes.code === 0;
+
+  if (isAncestor) {
+    const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, jobTip, intentHead]));
+    if (upd.code !== 0) {
+      return { status: 'blocked', reason: 'ref_update_failed', message: upd.stderr || upd.stdout.trim() };
+    }
+    return { status: 'merged', fast_forward: true, commit: jobTip, commits: ahead, merged_commits: mergedCommits, job_tip: jobTip };
+  }
+
+  const trial = await gitRun(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', intentHead, jobTip]);
+  if (trial.code === 1) {
+    const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
+    if (jobPath && existsSync(jobPath)) {
+      const started = await retryOnBusy(async () => gitRun(jobPath, [...await identity(repo), 'merge', '--no-ff', '--no-commit', intentBranch]));
+      if (started.code && !(await hasGitMarker(jobPath, 'MERGE_HEAD'))) {
+        return {
+          status: 'merge_error',
+          files: files.slice(0, 20),
+          count: files.length,
+          message: `冲突没能落入任务 worktree：${started.stderr || started.stdout.trim()}`,
+        };
+      }
+    }
+    return { status: 'conflict', files: files.slice(0, 20), count: files.length };
+  }
+  if (trial.code) return { status: 'merge_error', message: `试合并失败：${trial.stderr || `退出码 ${trial.code}`}` };
+
+  const tree = trial.stdout.split('\n')[0].trim();
+  const commit = (await git(repo, [
+    ...await identity(repo),
+    'commit-tree', tree, '-p', intentHead, '-p', jobTip,
+    '-m', `合并任务 ${jobId || jobBranch}（${jobBranch} -> ${intentBranch}）`,
+  ])).trim();
+  const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, commit, intentHead]));
+  if (upd.code !== 0) {
+    return { status: 'blocked', reason: 'ref_update_failed', commit, message: upd.stderr || upd.stdout.trim() };
+  }
+  return { status: 'merged', fast_forward: false, commit, commits: ahead, merged_commits: mergedCommits, job_tip: jobTip };
+}
+
+// 提交级硬闸审计（fail-closed）：
+// 对 baseRef..tipRef 的每一个提交检查可信归属、目的归属与核验状态：
+// - 非 conductor 合并提交：严禁信任提交说明，一律按 SHA 查 conductor 持久化的 commitAttribution 记录，要求：
+//   (1) 在可信归属记录中查到 job_id 且找得到对应任务；
+//   (2) 对应写单 status=completed 且 verification_status ∈ {verified, accepted_deviations}；
+//   (3) 若传入 allowedIntents（本目的 + 未作废的传递依赖），要求该单当前归属目的及记录目的均在允许集合内；
+//   提交说明里的 job_id 仅作展示参考，不参与归属判定。
+// - conductor 自己生成的合并提交：校验 2 个父提交均在审计范围内或已是 baseRef 祖先，校验树与 merge-tree(p1,p2) 一致防私夹改动，
+//   且若带“合并任务 <jobId>”则同时校验该任务已通过核验且当前目的在允许集合内。
+export async function auditIntentCommits(repo, baseRef, tipRef, {
+  jobsById = null,
+  commitAttribution = null,
+  allowedIntents = null,
+  jobToIntent = null,
+} = {}) {
+  const lookupJob = (id) => {
+    if (!id || !jobsById) return null;
+    return jobsById instanceof Map ? (jobsById.get(id) ?? null) : (jobsById[id] ?? null);
+  };
+  const lookupAttribution = (sha) => {
+    if (!sha || !commitAttribution) return null;
+    return commitAttribution instanceof Map ? (commitAttribution.get(sha) ?? null) : (commitAttribution[sha] ?? null);
+  };
+  const normIntent = (v) => (typeof v === 'string' && v.trim() ? v.trim().toUpperCase() : null);
+  const allowedSet = allowedIntents == null
+    ? null
+    : new Set((allowedIntents instanceof Set ? [...allowedIntents] : (Array.isArray(allowedIntents) ? allowedIntents : []))
+      .map(normIntent)
+      .filter(Boolean));
+  const lookupJobIntent = (jobId, job, attr) => {
+    if (jobToIntent && jobId) {
+      const mapped = jobToIntent instanceof Map ? jobToIntent.get(jobId) : jobToIntent[jobId];
+      if (mapped) return normIntent(mapped);
+    }
+    if (job?.intent_id) return normIntent(job.intent_id);
+    if (attr?.intent_id) return normIntent(attr.intent_id);
+    return null;
+  };
+  const logRes = await gitRun(repo, ['log', '-z', '--format=%H%x1f%P%x1f%s', `${baseRef}..${tipRef}`]);
+  if (logRes.code !== 0) {
+    return {
+      ok: false,
+      reason: 'audit_git_error',
+      unverified: [],
+      unattributed: [],
+      message: `无法列出待并入提交（${baseRef}..${tipRef}）：${logRes.stderr || `退出码 ${logRes.code}`}`,
+    };
+  }
+  const commits = [];
+  for (const raw of entries(logRes.stdout)) {
+    const parts = raw.split('\x1f');
+    const sha = (parts[0] || '').trim();
+    if (!sha) continue;
+    const parents = (parts[1] || '').trim().split(/\s+/).filter(Boolean);
+    const subject = (parts.slice(2).join('\x1f') || '').trim();
+    commits.push({ sha, parents, subject });
+  }
+  if (!commits.length) {
+    return { ok: true, checked: 0, unverified: [], unattributed: [] };
+  }
+
+  const inRangeSet = new Set(commits.map(c => c.sha));
+  const ancCache = new Map();
+  const isBaseAncestor = async (sha) => {
+    if (ancCache.has(sha)) return ancCache.get(sha);
+    const res = await gitRun(repo, ['merge-base', '--is-ancestor', sha, baseRef]);
+    const ok = res.code === 0;
+    ancCache.set(sha, ok);
+    return ok;
+  };
+  const isJobPassing = (job) => Boolean(
+    job &&
+    job.write !== false &&
+    (!job.status || job.status === 'completed') &&
+    PASSING_VERIFICATION.has(job.verification_status),
+  );
+
+  const unverified = [];
+  const unattributed = [];
+
+  for (const { sha, parents, subject } of commits) {
+    if (parents.length === 2 && CONDUCTOR_MERGE_SUBJECT_RE.test(subject)) {
+      let parentsOk = true;
+      for (const p of parents) {
+        if (!inRangeSet.has(p) && !(await isBaseAncestor(p))) {
+          parentsOk = false;
+          break;
+        }
+      }
+      if (!parentsOk) {
+        unattributed.push({ sha, subject, job_id: null, detail: '合并提交父来源无法核实' });
+        continue;
+      }
+      // 校验 conductor 合并提交的树严格等于两父提交的纯 merge-tree 结果，防止借合并标题私夹未归属改动。
+      const [mtRes, treeRes] = await Promise.all([
+        gitRun(repo, ['merge-tree', '--write-tree', '--no-messages', parents[0], parents[1]]),
+        gitRun(repo, ['rev-parse', '--verify', `${sha}^{tree}`]),
+      ]);
+      const expectedTree = mtRes.code === 0 ? mtRes.stdout.split('\n')[0].trim() : '';
+      const actualTree = treeRes.code === 0 ? treeRes.stdout.trim() : '';
+      if (!expectedTree || !actualTree || expectedTree !== actualTree) {
+        unattributed.push({ sha, subject, job_id: null, detail: '合并提交树内容与两侧纯合并结果不一致' });
+        continue;
+      }
+      const jobMergeMatch = CONDUCTOR_JOB_MERGE_RE.exec(subject);
+      if (jobMergeMatch) {
+        const mergedJobId = jobMergeMatch[1];
+        const job = lookupJob(mergedJobId);
+        if (!job) {
+          unattributed.push({ sha, subject, job_id: mergedJobId });
+        } else {
+          if (allowedSet !== null) {
+            const curIntent = lookupJobIntent(mergedJobId, job, null);
+            if (!curIntent || !allowedSet.has(curIntent)) {
+              unattributed.push({
+                sha,
+                subject,
+                job_id: mergedJobId,
+                intent_id: curIntent,
+                detail: `合并任务 ${mergedJobId} 归属目的 ${curIntent || '（未知）'} 不在允许集合（${[...allowedSet].join('、') || '无'}）内或已作废`,
+              });
+              continue;
+            }
+          }
+          if (!isJobPassing(job)) {
+            unverified.push({
+              sha,
+              subject,
+              job_id: mergedJobId,
+              verification_status: job.verification_status || 'unreviewed',
+              status: job.status || 'unknown',
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    const attr = lookupAttribution(sha);
+    const jobId = typeof attr?.job_id === 'string' && attr.job_id.trim() ? attr.job_id.trim() : null;
+    const displaySubjectJobId = extractCommitJobId(subject);
+    if (!attr || !jobId) {
+      unattributed.push({
+        sha,
+        subject,
+        job_id: null,
+        detail: displaySubjectJobId
+          ? `提交不在 conductor 可信归属记录中（提交说明标注 ${displaySubjectJobId} 不可信）`
+          : `提交不在 conductor 可信归属记录中（${subject.slice(0, 40)}）`,
+      });
+      continue;
+    }
+    const job = lookupJob(jobId);
+    if (!job) {
+      unattributed.push({ sha, subject, job_id: jobId, detail: `找不到任务 ${jobId}` });
+      continue;
+    }
+    if (allowedSet !== null) {
+      const currentIntent = lookupJobIntent(jobId, job, attr);
+      const recordedIntent = normIntent(attr.intent_id);
+      if (!currentIntent || !allowedSet.has(currentIntent)) {
+        unattributed.push({
+          sha,
+          subject,
+          job_id: jobId,
+          intent_id: currentIntent,
+          detail: `任务 ${jobId} 当前归属目的 ${currentIntent || '（未知）'} 不在允许集合（${[...allowedSet].join('、') || '无'}）内或已作废`,
+        });
+        continue;
+      }
+      if (recordedIntent && !allowedSet.has(recordedIntent)) {
+        unattributed.push({
+          sha,
+          subject,
+          job_id: jobId,
+          intent_id: recordedIntent,
+          detail: `提交记录归属目的 ${recordedIntent} 不在允许集合（${[...allowedSet].join('、') || '无'}）内或已作废`,
+        });
+        continue;
+      }
+    }
+    if (!isJobPassing(job)) {
+      unverified.push({
+        sha,
+        subject,
+        job_id: jobId,
+        verification_status: job.verification_status || 'unreviewed',
+        status: job.status || 'unknown',
+      });
+    }
+  }
+
+  if (!unverified.length && !unattributed.length) {
+    return { ok: true, checked: commits.length, unverified: [], unattributed: [] };
+  }
+
+  const reason = unverified.length && !unattributed.length
+    ? 'unverified_commits'
+    : (!unverified.length && unattributed.length ? 'unattributed_commits' : 'audit_failed');
+  const parts = [];
+  if (unverified.length) {
+    const desc = unverified.slice(0, 5).map(u => `${u.sha.slice(0, 8)}（${u.job_id}：${u.verification_status}）`).join('、');
+    parts.push(`存在 ${unverified.length} 个未核验通过的提交：${desc}${unverified.length > 5 ? ' 等' : ''}`);
+  }
+  if (unattributed.length) {
+    const desc = unattributed.slice(0, 5).map(u => `${u.sha.slice(0, 8)}（${u.detail || (u.job_id ? `找不到任务 ${u.job_id}` : `无归属记录：${u.subject.slice(0, 40)}`)}）`).join('、');
+    parts.push(`存在 ${unattributed.length} 个归属异常或不被允许的提交：${desc}${unattributed.length > 5 ? ' 等' : ''}`);
+  }
+  return {
+    ok: false,
+    reason,
+    unverified,
+    unattributed,
+    message: `提交审计未通过，已拒绝并入主线：${parts.join('；')}。`,
+  };
+}
+
+// 将目的分支 intent/<tag>/<intentId> 合并回主线 baseBranch（必须在 withRepoLock(repo) 内调用）：
+// 1. 强制执行提交级审计（auditIntentCommits）与越界删除检查（findUnexpectedDeletions）；
+// 2. 沿用 mergeWorktree 主仓安全检查（目标分支已检出、暂存区空、无脏文件重叠）；
+// 3. merge-tree 无冲突则 commit-tree + 主仓 merge --ff-only，成功后 git branch -d 删除已完全并入的目的分支。
+export async function mergeIntentToMain({
+  repo, intentBranch, baseBranch, intentId = '', convPath = null,
+  jobsById = null, commitAttribution = null, allowedIntents = null, jobToIntent = null,
+}) {
+  if (!repo || !intentBranch || !baseBranch) {
+    return { status: 'error', message: '缺少仓库、目的分支或目标主线参数' };
+  }
+  const refCheck = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${intentBranch}`]);
+  if (!isGitTransportError(refCheck) && refCheck.code === 1 && !refCheck.stdout && !refCheck.stderr) return { status: 'nothing' };
+  if (isGitTransportError(refCheck) || refCheck.code !== 0) {
+    return { status: 'error', message: `无法检查目的分支 ${intentBranch}：${refCheck?.stderr || `退出码 ${refCheck?.code}`}` };
+  }
+
+  const current = (await gitRun(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim();
+  if (current !== baseBranch) {
+    return { status: 'blocked', reason: 'target_not_checked_out', current: current || '（分离 HEAD）', target: baseBranch };
+  }
+
+  const aheadRes = await gitRun(repo, ['rev-list', '--count', `${baseBranch}..refs/heads/${intentBranch}`]);
+  if (aheadRes.code !== 0) {
+    return { status: 'error', message: `无法计算目的分支领先提交：${aheadRes.stderr || `退出码 ${aheadRes.code}`}` };
+  }
+  const ahead = Number(aheadRes.stdout.trim()) || 0;
+  if (!ahead) {
+    const del = await gitRun(repo, ['branch', '-d', intentBranch]);
+    return { status: 'nothing', branch_deleted: del.code === 0 };
+  }
+
+  const head = (await git(repo, ['rev-parse', 'HEAD'])).trim();
+  const tip = (await git(repo, ['rev-parse', '--verify', `refs/heads/${intentBranch}`])).trim();
+
+  // 硬闸 1：提交级血缘与核验审计
+  const audit = await auditIntentCommits(repo, head, tip, {
+    jobsById,
+    commitAttribution,
+    allowedIntents,
+    jobToIntent,
+  });
+  if (!audit.ok) {
+    return {
+      status: 'blocked',
+      reason: audit.reason,
+      message: audit.message,
+      unverified: audit.unverified ?? [],
+      unattributed: audit.unattributed ?? [],
+      files: [],
+      count: (audit.unverified?.length ?? 0) + (audit.unattributed?.length ?? 0),
+    };
+  }
+
+  // 硬闸 2：越界删除检查
+  const unexpectedDeletions = await findUnexpectedDeletions(repo, head, tip, {
+    worktreePath: convPath || repo,
+    convPath: convPath || repo,
+    cwd: convPath || repo,
+    jobsById,
+    commitAttribution,
+  });
+  if (unexpectedDeletions.length) {
+    return {
+      status: 'blocked',
+      reason: 'unexpected_deletions',
+      files: unexpectedDeletions.slice(0, 50),
+      count: unexpectedDeletions.length,
+    };
+  }
+
+  // 试合并：不动任何工作区；冲突时主仓保持原样，不自动解冲突。
+  const trial = await gitRun(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', head, tip]);
+  if (trial.code === 1) {
+    const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
+    return { status: 'conflict', files: files.slice(0, 20), count: files.length };
+  }
+  if (trial.code) {
+    return { status: 'error', message: `试合并失败：${trial.stderr || `退出码 ${trial.code}`}` };
+  }
+
+  // 主仓工作区安全检查（与 mergeWorktree 一致：不覆盖用户暂存区或未提交的重叠文件）
+  if ((await gitRun(repo, ['diff', '--cached', '--quiet'])).code) {
+    return { status: 'blocked', reason: 'staged_changes' };
+  }
+  const base = (await git(repo, ['merge-base', head, tip])).trim();
+  const incoming = new Set(entries(await git(repo, ['diff', '--name-only', '-z', base, tip])));
+  const local = entries(await git(repo, ['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'], { timeout: 600_000 }))
+    .map(e => e.slice(3)).filter(p => incoming.has(p));
+  if (local.length) {
+    return { status: 'blocked', reason: 'checkout_dirty_overlap', files: local.slice(0, 10), count: local.length };
+  }
+
+  const tree = trial.stdout.split('\n')[0].trim();
+  const label = intentId ? `${intentId}（${intentBranch}，${ahead} 个提交）` : `${intentBranch}（${ahead} 个提交）`;
+  const commit = (await git(repo, [
+    ...await identity(repo),
+    'commit-tree', tree, '-p', head, '-p', tip,
+    '-m', `合并目的 ${label}`,
+  ])).trim();
+  const merged = await gitRun(repo, ['merge', '--ff-only', '--quiet', commit]);
+  if (merged.code) {
+    return { status: 'error', message: `合并没有完成，原目录没动：${merged.stderr || merged.stdout.trim()}` };
+  }
+  clearIgnoredCache(repo);
+  const del = await gitRun(repo, ['branch', '-d', intentBranch]);
+  return { status: 'merged', commit, commits: ahead, branch_deleted: del.code === 0 };
 }

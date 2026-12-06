@@ -1,5 +1,12 @@
-import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
 import path from 'node:path';
+const reloadQuery = new URL(import.meta.url).search;
+const { getRawFs } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
+const currentFs = () => getRawFs?.().fs ?? nodeFs;
+const lstatSync = (...args) => currentFs().lstatSync(...args);
+const readdirSync = (...args) => currentFs().readdirSync(...args);
+const readFileSync = (...args) => currentFs().readFileSync(...args);
+const statSync = (...args) => currentFs().statSync(...args);
 
 // 调研采集单的识别规则（e2e5，11-30）：last30days 引擎单与社交补采单。改识别口径只改这里。
 export const RESEARCH_TASK_RULES = {
