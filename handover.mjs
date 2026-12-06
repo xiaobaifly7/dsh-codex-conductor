@@ -404,7 +404,7 @@ const truncated = (total, shown) => (shown < total ? [`（已截断，共 ${tota
 
 // 交接单除“旧会话写的交接摘要”一节外，都用插件和 runner 已有的记录、旧会话日志机械生成，不经模型。
 export function buildBrief({ from, to, at, cwd, goal, jobs, pending, since, note, origin = 'file', requestedAt = at, autoContinue,
-  successorGoal, context, instructionArchive, instructionError, transcripts, transcriptError, sessionRead = false, summary, waitForUser = false, limit = BRIEF_LIMIT }) {
+  successorGoal, context, instructionArchive, instructionError, transcripts, transcriptError, sessionRead = false, summary, waitForUser = false, inheritedIntents = [], limit = BRIEF_LIMIT }) {
   const running = jobs.filter((j) => (j.execution_status ?? j.status) === 'running');
   const open = (j) => (j.execution_status ?? j.status) === 'running' || pending.unreviewed.includes(j.job_id) || pending.needsChanges.includes(j.job_id);
   // 表里只放任务号（job_id）：续接、核验、验收都靠它。线程号只列给需要带 resume 返工的任务，免得被当成任务号。
@@ -435,10 +435,31 @@ export function buildBrief({ from, to, at, cwd, goal, jobs, pending, since, note
     `- 目标开头：${clip(goal.objective, 200)}`];
   const instructions = context?.instructions ?? [];
   const items = fit(instructions.map((m) => `- ${m.at}：${m.text.replace(/\n/g, '\n  ')}`), 8000);
+  const activeInheritedIntents = (Array.isArray(inheritedIntents) ? inheritedIntents : [])
+    .filter((i) => i && typeof i === 'object' && i.state !== 'done' && i.state !== 'dropped');
+  const inheritedIntentLines = activeInheritedIntents.length ? [
+    '## 继承的目的清单（未完成、未作废）',
+    '以下目的已从原会话继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。',
+    '',
+    ...activeInheritedIntents.flatMap((intent) => {
+      const label = intent.state_label || intent.state || '排队';
+      const parts = [`状态：${label}`];
+      if (intent.reason) parts.push(`原因：${intent.reason}`);
+      if (Array.isArray(intent.depends_on) && intent.depends_on.length) {
+        parts.push(`依赖：${intent.depends_on.join('、')}`);
+      }
+      const head = `- **${intent.id}｜${intent.tag}** — ${parts.join('；')}`;
+      const quotes = (Array.isArray(intent.verbatim) ? intent.verbatim : [])
+        .filter((v) => v && typeof v.quote === 'string')
+        .map((v) => `  - ${v.u ? `用户原话（${v.u}）` : '用户原话'}：${v.quote}`);
+      return [head, ...quotes];
+    }),
+  ] : [];
   const sections = [
     { priority: 1, title: '下一步', lines: ['## 下一步', note ? note
       : waitForUser ? '未指定。原会话没有在推进的目标，这次是自动交接：先完成“待收尾”，然后等用户指示，不要自行开始新工作。'
       : '未指定；按目标继续，先完成“待收尾”。'] },
+    ...(inheritedIntentLines.length ? [{ priority: 1, title: '继承的目的清单', lines: inheritedIntentLines }] : []),
     ...(summary?.text ? [{ priority: 1.5, title: '旧会话写的交接摘要', lines: ['## 旧会话写的交接摘要',
       `旧会话按它的完整上下文在交接前写成（${summary.at ?? at}）；与任务记录或用户指令冲突时，以记录和用户原话为准。`, '', clip(summary.text, 6000)] }] : []),
     { priority: 2, title: '目标', lines: goalSection },
@@ -984,7 +1005,7 @@ export async function forwardRetiredNotices({ agent, messages, aliases, jobs, re
 export async function handOver(ctx, deps, request) {
   const { aliases, sessionJobs, pendingOf, since, directory, deliverWaitMs = 8_000, autoContinue,
     disableAutoContinue: turnOffAutoContinue = true, autoMessage, sessionRead = () => false, contextDeadlineMs, workspaces = () => undefined, withRunningJobs = false,
-    loopx, summaryMinutes, summaryOptions, allowed = () => true, purposeStore, intentStore } = deps;
+    loopx, summaryMinutes, summaryOptions, allowed = () => true, purposeStore, intentStore, mergeHealthStore, conductor } = deps;
   const result = { status: 'refused', from: request.from ?? request.revert?.from, to: request.to ?? request.revert?.to ?? null, steps: {} };
   const refuse = (reason, extra = {}) => Object.assign(result, { status: 'refused', reason, ...extra });
   try { if (aliases.assertWritable) aliases.assertWritable(); else aliases.links(); }
@@ -1141,9 +1162,33 @@ export async function handOver(ctx, deps, request) {
     try { inheritedPurpose = purposeStore.inherit(from, to, { aliases }); } catch {}
     if (inheritedPurpose) result.steps.purpose = 'inherited';
   }
+  let inheritedIntentSnapshots = [];
   if (intentStore) {
     let inheritedIntents = null;
-    try { inheritedIntents = intentStore.inherit(from, to, { aliases }); } catch {}
+    try {
+      const { buildSessionIntents } = await import(new URL(`./intent.mjs${new URL(import.meta.url).search}`, import.meta.url));
+      const snap = await buildSessionIntents({
+        sessionId: from,
+        stateDirectory: directory ?? '',
+        intentStore,
+        mergeHealthStore,
+        aliases,
+        ctx,
+        conductor,
+        jobs,
+      });
+      const statesById = new Map((snap.intents ?? []).map((i) => [i.id, i.state]));
+      inheritedIntents = intentStore.inherit(from, to, { aliases, statesById, mode: 'handover' });
+      const keptById = new Map((inheritedIntents?.intents ?? []).map((i) => [i.id, i]));
+      inheritedIntentSnapshots = (snap.intents ?? [])
+        .filter((i) => keptById.has(i.id))
+        .map((i) => ({
+          ...i,
+          depends_on: [...(keptById.get(i.id)?.depends_on ?? i.depends_on ?? [])],
+        }));
+    } catch {
+      try { inheritedIntents = intentStore.inherit(from, to, { aliases, mode: 'handover' }); } catch {}
+    }
     if (inheritedIntents) result.steps.intents = 'inherited';
   }
   // 继任会话进原会话的分组、排在它上方；新建的继任会话改成能看出来源的标题（在交接单送达前设，免得被自动标题覆盖）。
@@ -1196,6 +1241,7 @@ export async function handOver(ctx, deps, request) {
     autoContinue: result.steps.autoContinue,
     successorGoal: existingGoal && existingGoal.phase !== 'complete' ? 'exists' : keptGoal ? 'kept' : undefined,
     context, summary: summary.status === 'off' ? undefined : summary, waitForUser: waitForUser && !followed,
+    inheritedIntents: inheritedIntentSnapshots,
     instructionArchive: result.instructions, instructionError: result.instructions ? undefined : result.steps.instructions.slice(7),
     transcripts: result.transcripts, transcriptError: result.transcripts ? undefined : result.steps.transcripts.slice(7),
     sessionRead: sessionRead() });

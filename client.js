@@ -477,6 +477,10 @@ window.__ModuleLoader__.load({
       const [confirmApply, setConfirmApply] = useState(false);
       const [reportJob, setReportJob] = useState(null);
       const [revision, setRevision] = useState(0);
+      const [overviewOpen, setOverviewOpen] = useState(false);
+      const [overviewData, setOverviewData] = useState(null);
+      const [overviewLoading, setOverviewLoading] = useState(false);
+      const [overviewError, setOverviewError] = useState('');
       const life = useRef(null);
       const mutation = useRef(false);
       const generation = useRef(0);
@@ -723,8 +727,29 @@ window.__ModuleLoader__.load({
           ...(Array.isArray(value.sessions) ? value.sessions.map((entry) =>
             `${entry.sessionId}：${entry.status} / ${entry.reason}${entry.error ? ` / ${entry.error}` : ''}`) : value.sessionId ? [`会话 ${value.sessionId}`] : [])];
 
+      async function loadPanelOverview() {
+        if (selftest) return;
+        const signal = life.current?.signal;
+        setOverviewLoading(true);
+        setOverviewError('');
+        try {
+          const value = await api('/workspace/overview', signal);
+          if (!signal?.aborted) setOverviewData(value);
+        } catch (error) {
+          if (!signal?.aborted) setOverviewError(userError(error.message, '暂时无法读取项目总览，请稍后重试。'));
+        } finally {
+          if (!signal?.aborted) setOverviewLoading(false);
+        }
+      }
+
+      function togglePanelOverview() {
+        const next = !overviewOpen;
+        setOverviewOpen(next);
+        if (next && !overviewLoading) loadPanelOverview();
+      }
+
       return h('div', { className: 'dcc-panel' },
-        h('style', null, CSS),
+        h('style', null, CSS + OVERVIEW_CSS),
         h(Status, { status, attention, errors, messages, busy, doctor, onRefresh: () => setRevision((v) => v + 1),
           onDoctor: selftest ? undefined : () => fetchOnce('doctor', '/doctor', setDoctor),
           onCancel: () => cancelPending(), onReload: () => mutate('reload', '/reload', {}, (value) => {
@@ -736,6 +761,22 @@ window.__ModuleLoader__.load({
             if (value.status === 'failed') setErrors((old) => ({ ...old, reload: text }));
             else setMessages((old) => ({ ...old, reload: text }));
           }) }),
+
+        selftest ? null : h('section', { 'aria-label': '项目总览' },
+          h('div', { className: 'dcc-row' },
+            h('h3', null, '项目总览'),
+            h(Button, { size: 'sm', variant: 'outline', onClick: togglePanelOverview, 'aria-expanded': overviewOpen ? 'true' : 'false' },
+              overviewOpen ? '收起总览' : '查看项目总览'),
+            overviewOpen ? h(Button, { size: 'sm', disabled: overviewLoading, onClick: loadPanelOverview },
+              overviewLoading ? '正在刷新…' : '刷新总览') : null),
+          !overviewOpen
+            ? h('small', null, '只读查看各项目的全部对话与目的状态（待合并、受阻、等你汇总）；默认收起，点开时按需加载。')
+            : h(ProjectOverviewContent, {
+                data: overviewData,
+                loading: overviewLoading,
+                error: overviewError,
+                embedded: true,
+              })),
 
         h('section', { 'aria-label': '常用设置' }, h('h3', null, '常用设置'),
           h(Message, { text: errors.settings, error: true }),
@@ -1186,6 +1227,17 @@ window.__ModuleLoader__.load({
       dropped:        { icon: '🚫', label: '作废',   rank: 9, tone: 'dropped' },
     };
     const INTENT_STATE_FALLBACK = { icon: '•', label: '未知', rank: 7, tone: 'muted' };
+    const OVERVIEW_STATE_META = {
+      waiting_user:   { icon: '✋', label: '等你',   rank: 0, tone: 'warn' },
+      blocked:        { icon: '⛔', label: '受阻',   rank: 1, tone: 'error' },
+      reworking:      { icon: '🔁', label: '返工',   rank: 2, tone: 'warn' },
+      running:        { icon: '⏳', label: '在跑',   rank: 3, tone: 'active' },
+      verifying:      { icon: '🔍', label: '核验中', rank: 4, tone: 'active' },
+      ready_to_merge: { icon: '🔀', label: '待合并', rank: 5, tone: 'ready' },
+      queued:         { icon: '🕒', label: '排队',   rank: 6, tone: 'muted' },
+      done:           { icon: '✅', label: '完成',   rank: 8, tone: 'done' },
+      dropped:        { icon: '🚫', label: '作废',   rank: 9, tone: 'dropped' },
+    };
 
     const DOCK_CSS = `
       .dcc-intents-dock {
@@ -1223,14 +1275,21 @@ window.__ModuleLoader__.load({
       .dcc-tone-done    { --dcc-tone: var(--dsw-alias-state-done-primary, var(--dsw-alias-state-success-primary, #15803d)); }
       .dcc-tone-muted   { --dcc-tone: var(--dsw-alias-label-secondary, #6b7280); }
       .dcc-tone-dropped { --dcc-tone: var(--dsw-alias-label-tertiary, #71717a); }
+      .dcc-intents-bar-row {
+        display: flex;
+        align-items: stretch;
+        width: 100%;
+        min-width: 0;
+      }
       .dcc-intents-bar {
         box-sizing: border-box;
         display: flex;
         align-items: center;
         gap: 6px;
-        width: 100%;
+        flex: 1;
+        min-width: 0;
         height: 32px;
-        padding: 0 10px 0 12px;
+        padding: 0 8px 0 12px;
         border: 0;
         background: transparent;
         color: var(--dsw-alias-label-primary, inherit);
@@ -1241,6 +1300,33 @@ window.__ModuleLoader__.load({
         cursor: pointer;
         white-space: nowrap;
         overflow: hidden;
+      }
+      .dcc-intents-all-btn {
+        box-sizing: border-box;
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 32px;
+        padding: 0 10px;
+        border: 0;
+        border-left: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.18));
+        background: transparent;
+        color: var(--dsw-alias-label-secondary, inherit);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 20px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .dcc-intents-all-btn:hover {
+        background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 140, 0.08));
+        color: var(--dsw-alias-label-primary, inherit);
+      }
+      .dcc-intents-all-btn:focus-visible {
+        outline: 2px solid var(--dsw-alias-state-business-primary, #2563eb);
+        outline-offset: -2px;
       }
       .dcc-intents-bar:hover {
         background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 140, 0.08));
@@ -1455,6 +1541,322 @@ window.__ModuleLoader__.load({
       }
     `;
 
+    const OVERVIEW_CSS = `
+      .dcc-ov-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 1200;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        box-sizing: border-box;
+        background: rgba(15, 23, 42, 0.45);
+        backdrop-filter: blur(2px);
+      }
+      .dcc-ov-dialog {
+        box-sizing: border-box;
+        width: min(860px, 100%);
+        max-width: 100%;
+        min-width: 0;
+        max-height: min(84vh, 760px);
+        display: flex;
+        flex-direction: column;
+        border-radius: var(--dsw-radius-lg, 14px);
+        border: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 140, 0.28));
+        background: var(--dsw-alias-bg-layer-0, var(--dsw-specific-menu, #ffffff));
+        color: var(--dsw-alias-label-primary, #1f2328);
+        box-shadow: 0 18px 48px rgba(15, 23, 42, 0.24);
+        overflow: hidden;
+      }
+      .dcc-ov-header {
+        flex: none;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px 12px;
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.2));
+      }
+      .dcc-ov-title-group {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .dcc-ov-title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        line-height: 1.35;
+      }
+      .dcc-ov-subtitle {
+        font-size: 12px;
+        color: var(--dsw-alias-label-secondary, #6b7280);
+      }
+      .dcc-ov-header-actions {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .dcc-ov-btn {
+        box-sizing: border-box;
+        height: 28px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.28));
+        background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 140, 0.08));
+        color: var(--dsw-alias-label-primary, inherit);
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .dcc-ov-btn:hover:not(:disabled) {
+        background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 140, 0.16));
+      }
+      .dcc-ov-btn:disabled { opacity: 0.55; cursor: default; }
+      .dcc-ov-body {
+        flex: 1;
+        min-height: 0;
+        min-width: 0;
+        overflow-y: auto;
+        overflow-x: hidden;
+        padding: 14px 16px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .dcc-ov-embedded {
+        margin-top: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .dcc-ov-project {
+        flex: none;
+        border-radius: 10px;
+        border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.22));
+        background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 140, 0.04));
+        overflow: hidden;
+      }
+      .dcc-ov-proj-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px 12px;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.16));
+        background: rgba(128, 128, 140, 0.06);
+      }
+      .dcc-ov-proj-info {
+        min-width: 0;
+        flex: 1 1 200px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .dcc-ov-proj-name-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        min-width: 0;
+      }
+      .dcc-ov-proj-name {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--dsw-alias-label-primary, inherit);
+        overflow-wrap: anywhere;
+      }
+      .dcc-ov-proj-kind {
+        font-size: 11px;
+        padding: 0 6px;
+        line-height: 18px;
+        border-radius: 999px;
+        color: var(--dsw-alias-label-secondary, #6b7280);
+        background: rgba(128, 128, 140, 0.14);
+      }
+      .dcc-ov-proj-path {
+        font-size: 11.5px;
+        color: var(--dsw-alias-label-tertiary, #71717a);
+        overflow-wrap: anywhere;
+      }
+      .dcc-ov-proj-summary {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+      }
+      .dcc-ov-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11.5px;
+        line-height: 18px;
+        font-weight: 500;
+        white-space: nowrap;
+        color: var(--dcc-tone, var(--dsw-alias-label-secondary, #6b7280));
+        background: rgba(128, 128, 140, 0.1);
+        background: color-mix(in srgb, var(--dcc-tone, #6b7280) 12%, transparent);
+        border: 1px solid rgba(128, 128, 140, 0.2);
+        border-color: color-mix(in srgb, var(--dcc-tone, #6b7280) 28%, transparent);
+      }
+      .dcc-ov-pill-zero {
+        color: var(--dsw-alias-label-tertiary, #71717a);
+        background: rgba(128, 128, 140, 0.08);
+        border-color: rgba(128, 128, 140, 0.16);
+      }
+      .dcc-ov-conv-list {
+        display: flex;
+        flex-direction: column;
+      }
+      .dcc-ov-conv {
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .dcc-ov-conv + .dcc-ov-conv {
+        border-top: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.16));
+      }
+      .dcc-ov-conv-current {
+        background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 5%, transparent);
+      }
+      .dcc-ov-conv-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        min-width: 0;
+      }
+      .dcc-ov-conv-title-wrap {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        min-width: 0;
+        flex: 1 1 180px;
+      }
+      .dcc-ov-conv-title {
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--dsw-alias-label-primary, inherit);
+        overflow-wrap: anywhere;
+      }
+      .dcc-ov-conv-current-tag {
+        font-size: 11px;
+        line-height: 17px;
+        padding: 0 6px;
+        border-radius: 999px;
+        color: var(--dsw-alias-state-business-primary, #2563eb);
+        background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 14%, transparent);
+      }
+      .dcc-ov-conv-time {
+        flex: none;
+        font-size: 11.5px;
+        color: var(--dsw-alias-label-tertiary, #71717a);
+        white-space: nowrap;
+      }
+      .dcc-ov-intent-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .dcc-ov-intent-row {
+        box-sizing: border-box;
+        padding: 7px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.18));
+        border-left: 3px solid var(--dcc-tone, #6b7280);
+        background: var(--dsw-alias-bg-layer-0, rgba(255, 255, 255, 0.65));
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-width: 0;
+      }
+      .dcc-ov-intent-row.dcc-tone-dropped { opacity: 0.72; }
+      .dcc-ov-intent-main {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px 8px;
+        min-width: 0;
+      }
+      .dcc-ov-intent-tag {
+        flex: 1 1 120px;
+        min-width: 0;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--dsw-alias-label-primary, inherit);
+        overflow-wrap: anywhere;
+      }
+      .dcc-ov-intent-row.dcc-tone-dropped .dcc-ov-intent-tag {
+        text-decoration: line-through;
+        color: var(--dsw-alias-label-tertiary, #71717a);
+      }
+      .dcc-ov-intent-time {
+        flex: none;
+        margin-left: auto;
+        font-size: 11px;
+        color: var(--dsw-alias-label-tertiary, #71717a);
+        white-space: nowrap;
+      }
+      .dcc-ov-intent-reason {
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--dcc-tone, var(--dsw-alias-label-secondary, #4b5563));
+        overflow-wrap: anywhere;
+      }
+      .dcc-ov-empty {
+        font-size: 12px;
+        color: var(--dsw-alias-label-tertiary, #71717a);
+      }
+      @media (max-width: 600px) {
+        .dcc-ov-backdrop {
+          align-items: flex-end;
+          padding: 0;
+        }
+        .dcc-ov-dialog {
+          width: 100%;
+          max-width: 100%;
+          max-height: 90vh;
+          border-radius: 14px 14px 0 0;
+          border-left: 0;
+          border-right: 0;
+          border-bottom: 0;
+        }
+        .dcc-ov-header {
+          padding: 10px 12px;
+        }
+        .dcc-ov-body {
+          padding: 10px 12px 14px;
+        }
+        .dcc-ov-proj-head {
+          flex-direction: column;
+          align-items: stretch;
+          padding: 9px 10px;
+        }
+        .dcc-ov-proj-info {
+          flex: 0 0 auto;
+        }
+        .dcc-ov-conv {
+          padding: 9px 10px;
+        }
+        .dcc-ov-intent-time {
+          margin-left: 0;
+        }
+      }
+    `;
+
     function intentStateMeta(state) {
       return Object.hasOwn(INTENT_STATE_META, state) ? INTENT_STATE_META[state] : INTENT_STATE_FALLBACK;
     }
@@ -1579,10 +1981,54 @@ window.__ModuleLoader__.load({
       return parts.length ? parts.join(' · ') : '暂无任务';
     }
 
+    function overviewStateMeta(state) {
+      return Object.hasOwn(OVERVIEW_STATE_META, state) ? OVERVIEW_STATE_META[state] : INTENT_STATE_FALLBACK;
+    }
+
+    function overviewStateLabel(intent) {
+      const meta = overviewStateMeta(intent?.state);
+      if (meta !== INTENT_STATE_FALLBACK) return meta.label;
+      const custom = typeof intent?.state_label === 'string' ? intent.state_label.trim() : '';
+      if (custom) return custom;
+      return typeof intent?.state === 'string' && intent.state.trim() ? intent.state.trim() : INTENT_STATE_FALLBACK.label;
+    }
+
+    function summarizeProjectCounts(project) {
+      const s = project?.summary;
+      if (s && typeof s === 'object' &&
+          Number.isFinite(s.ready_to_merge) && Number.isFinite(s.blocked) && Number.isFinite(s.waiting_user)) {
+        return {
+          conversations: Number.isFinite(s.conversations) ? s.conversations : (Array.isArray(project?.conversations) ? project.conversations.length : 0),
+          intents: Number.isFinite(s.intents) ? s.intents : 0,
+          ready_to_merge: s.ready_to_merge,
+          blocked: s.blocked,
+          waiting_user: s.waiting_user,
+        };
+      }
+      const convs = Array.isArray(project?.conversations) ? project.conversations : [];
+      let intents = 0, ready_to_merge = 0, blocked = 0, waiting_user = 0;
+      for (const conv of convs) {
+        for (const item of Array.isArray(conv?.intents) ? conv.intents : []) {
+          intents += 1;
+          if (item?.state === 'ready_to_merge') ready_to_merge += 1;
+          else if (item?.state === 'blocked') blocked += 1;
+          else if (item?.state === 'waiting_user') waiting_user += 1;
+        }
+      }
+      return { conversations: convs.length, intents, ready_to_merge, blocked, waiting_user };
+    }
+
     function formatIntentTime(value) {
-      if (typeof value !== 'string' || !value.trim()) return '';
-      const d = new Date(value);
-      if (Number.isNaN(d.getTime())) return value.trim();
+      let d = null;
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        d = new Date(value);
+      } else if (typeof value === 'string' && value.trim()) {
+        d = new Date(value);
+        if (Number.isNaN(d.getTime())) return value.trim();
+      } else {
+        return '';
+      }
+      if (!d || Number.isNaN(d.getTime())) return '';
       const pad = (n) => String(n).padStart(2, '0');
       return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
     }
@@ -1668,6 +2114,109 @@ window.__ModuleLoader__.load({
         }));
     }
 
+    function ProjectOverviewContent({ data, loading = false, error = '', currentSessionId = '', onRefresh, onClose, embedded = false }) {
+      const projects = Array.isArray(data?.projects) ? data.projects : [];
+      const totalConvs = projects.reduce((sum, p) => sum + (Array.isArray(p?.conversations) ? p.conversations.length : 0), 0);
+      const updatedLabel = formatIntentTime(data?.generated_at);
+
+      const renderSummaryPill = (label, count, tone) => h('span', {
+        className: `dcc-ov-pill ${count > 0 ? `dcc-tone-${tone}` : 'dcc-ov-pill-zero'}`,
+      }, `${label} ${count}`);
+
+      const body = h('div', { className: embedded ? 'dcc-ov-embedded' : 'dcc-ov-body' },
+        h(Message, { text: error, error: true }),
+        loading && !data ? h('p', { className: 'dcc-ov-empty', role: 'status' }, '正在读取项目总览…') : null,
+        !loading && !error && data && projects.length === 0
+          ? h('p', { className: 'dcc-ov-empty' }, '当前没有可显示的对话。')
+          : null,
+        ...projects.map((proj, pi) => {
+          const counts = summarizeProjectCounts(proj);
+          const convs = Array.isArray(proj?.conversations) ? proj.conversations : [];
+          return h('section', { key: proj?.project || `proj-${pi}`, className: 'dcc-ov-project', 'aria-label': `项目 ${proj?.name || proj?.project || '未分组'}` },
+            h('header', { className: 'dcc-ov-proj-head' },
+              h('div', { className: 'dcc-ov-proj-info' },
+                h('div', { className: 'dcc-ov-proj-name-row' },
+                  h('span', { className: 'dcc-ov-proj-name' }, String(proj?.name || proj?.project || '未分组')),
+                  h('span', { className: 'dcc-ov-proj-kind' }, proj?.is_git ? 'Git 仓库' : '工作目录')),
+                proj?.project && proj.project !== proj.name
+                  ? h('span', { className: 'dcc-ov-proj-path' }, String(proj.project))
+                  : null),
+              h('div', { className: 'dcc-ov-proj-summary', 'aria-label': '项目状态汇总' },
+                renderSummaryPill('待合并', counts.ready_to_merge, 'ready'),
+                renderSummaryPill('受阻', counts.blocked, 'error'),
+                renderSummaryPill('等你', counts.waiting_user, 'warn'))),
+            h('div', { className: 'dcc-ov-conv-list' },
+              ...convs.map((conv, ci) => {
+                const isCurrent = Boolean(currentSessionId && conv?.session_id === currentSessionId);
+                const convTitle = String(conv?.purpose || conv?.title || '未命名对话');
+                const convTime = formatIntentTime(conv?.updated_at);
+                const intents = sortIntents(conv?.intents);
+                const fallbackNote = !intents.length
+                  ? (conv?.waiting_reason
+                      ? `等你：${conv.waiting_reason}`
+                      : (conv?.merge_health && conv.merge_health.status && conv.merge_health.status !== 'ok' && conv.merge_health.message
+                          ? `合并异常：${conv.merge_health.message}` : ''))
+                  : '';
+                return h('div', {
+                  key: conv?.session_id || `conv-${ci}`,
+                  className: `dcc-ov-conv${isCurrent ? ' dcc-ov-conv-current' : ''}`,
+                  'data-dcc-ov-conv': conv?.session_id || undefined,
+                },
+                  h('div', { className: 'dcc-ov-conv-head' },
+                    h('div', { className: 'dcc-ov-conv-title-wrap' },
+                      h('span', { className: 'dcc-ov-conv-title' }, convTitle),
+                      isCurrent ? h('span', { className: 'dcc-ov-conv-current-tag' }, '当前对话') : null),
+                    convTime ? h('time', { className: 'dcc-ov-conv-time' }, convTime) : null),
+                  intents.length
+                    ? h('ul', { className: 'dcc-ov-intent-list', 'aria-label': `${convTitle} 的目的清单` },
+                        ...intents.map((intent, ii) => {
+                          const meta = overviewStateMeta(intent?.state);
+                          const label = overviewStateLabel(intent);
+                          const updatedText = formatIntentTime(intent?.updated_at);
+                          const needsReason = intent?.state === 'blocked' || intent?.state === 'waiting_user';
+                          const reasonText = needsReason
+                            ? (typeof intent?.reason === 'string' && intent.reason.trim()
+                                ? intent.reason.trim()
+                                : (intent.state === 'waiting_user' ? '等待你确认或回复' : '任务或合并受阻，需检查'))
+                            : '';
+                          return h('li', { key: intent?.id || `intent-${ii}`, className: `dcc-ov-intent-row dcc-tone-${meta.tone}` },
+                            h('div', { className: 'dcc-ov-intent-main' },
+                              intent?.id ? h('span', { className: 'dcc-intent-id' }, intent.id) : null,
+                              h('span', { className: 'dcc-ov-intent-tag' }, String(intent?.tag || intent?.id || '未命名')),
+                              h('span', { className: `dcc-intent-badge dcc-tone-${meta.tone}` },
+                                h('span', { 'aria-hidden': 'true' }, meta.icon),
+                                h('span', null, label)),
+                              updatedText ? h('time', { className: 'dcc-ov-intent-time', dateTime: typeof intent?.updated_at === 'string' ? intent.updated_at : undefined }, updatedText) : null),
+                            reasonText ? h('div', { className: 'dcc-ov-intent-reason' }, `原因：${reasonText}`) : null);
+                        }))
+                    : h('div', { className: 'dcc-ov-empty' }, fallbackNote || '暂无目的记录'));
+              })));
+        }));
+
+      if (embedded) return body;
+
+      return h('div', {
+        className: 'dcc-ov-backdrop',
+        'data-dcc-overview-backdrop': 'true',
+        onClick: (event) => { if (event && event.target === event.currentTarget) onClose?.(); },
+      },
+        h('div', {
+          className: 'dcc-ov-dialog',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': '项目总览',
+        },
+          h('div', { className: 'dcc-ov-header' },
+            h('div', { className: 'dcc-ov-title-group' },
+              h('h3', { className: 'dcc-ov-title' }, '项目总览'),
+              h('span', { className: 'dcc-ov-subtitle' },
+                `只读 · 共 ${projects.length} 个项目 · ${totalConvs} 个对话${updatedLabel ? ` · 更新于 ${updatedLabel}` : ''}`)),
+            h('div', { className: 'dcc-ov-header-actions' },
+              onRefresh ? h('button', { type: 'button', className: 'dcc-ov-btn', disabled: loading, onClick: onRefresh }, loading ? '刷新中…' : '刷新') : null,
+              onClose ? h('button', { type: 'button', className: 'dcc-ov-btn', onClick: onClose }, '关闭') : null)),
+          body));
+    }
+
     function IntentsDock(props) {
       const sessionId = typeof props?.sessionId === 'string' ? props.sessionId
         : (typeof props?.session?.id === 'string' ? props.session.id : '');
@@ -1675,10 +2224,59 @@ window.__ModuleLoader__.load({
       const [data, setData] = useState({ sessionId: '', intents: [] });
       const [expandedState, setExpandedState] = useState({ sessionId: '', value: false });
       const [measuredUnits, setMeasuredUnits] = useState(56);
+      const [overviewOpen, setOverviewOpen] = useState(false);
+      const [overviewData, setOverviewData] = useState(null);
+      const [overviewLoading, setOverviewLoading] = useState(false);
+      const [overviewError, setOverviewError] = useState('');
       const barRef = useRef(null);
+      const overviewAbortRef = useRef(null);
+
+      useEffect(() => () => {
+        overviewAbortRef.current?.abort();
+        overviewAbortRef.current = null;
+      }, []);
+
+      useEffect(() => {
+        if (!overviewOpen || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+        const onKeyDown = (event) => {
+          if (event?.key === 'Escape') setOverviewOpen(false);
+        };
+        try { window.addEventListener('keydown', onKeyDown); } catch (_) { return undefined; }
+        return () => { try { window.removeEventListener('keydown', onKeyDown); } catch (_) {} };
+      }, [overviewOpen]);
+
+      async function loadOverview() {
+        overviewAbortRef.current?.abort();
+        const controller = new AbortController();
+        overviewAbortRef.current = controller;
+        setOverviewLoading(true);
+        setOverviewError('');
+        try {
+          const value = await api('/workspace/overview', controller.signal);
+          if (!controller.signal.aborted) setOverviewData(value);
+        } catch (error) {
+          if (!controller.signal.aborted) setOverviewError(userError(error.message, '暂时无法读取项目总览，请稍后重试。'));
+        } finally {
+          if (!controller.signal.aborted) setOverviewLoading(false);
+        }
+      }
+
+      function openOverview() {
+        setOverviewOpen(true);
+        loadOverview();
+      }
+
+      function closeOverview() {
+        overviewAbortRef.current?.abort();
+        overviewAbortRef.current = null;
+        setOverviewOpen(false);
+      }
 
       useEffect(() => {
         setExpandedState({ sessionId, value: readIntentExpanded(sessionId, storage) });
+        overviewAbortRef.current?.abort();
+        overviewAbortRef.current = null;
+        setOverviewOpen(false);
       }, [sessionId, storage]);
 
       useEffect(() => {
@@ -1793,21 +2391,39 @@ window.__ModuleLoader__.load({
       });
 
       return h('div', { className: 'dcc-intents-dock', 'data-dcc-intents-dock': sessionId },
-        h('style', null, DOCK_CSS),
+        h('style', null, DOCK_CSS + OVERVIEW_CSS),
         h('div', { className: 'dcc-intents-card' },
-          h('button', {
-            ref: barRef,
-            type: 'button',
-            className: 'dcc-intents-bar',
-            'aria-expanded': expanded ? 'true' : 'false',
-            'aria-label': `${summary.text}，${expanded ? '点击收起' : '点击展开'}`,
-            onClick: toggleExpanded,
-          },
-            h('span', { className: 'dcc-intents-prefix' }, summary.prefix),
-            h('span', { className: 'dcc-intents-strip' }, ...chips),
-            summary.overflowCount > 0 ? h('span', { className: 'dcc-intents-overflow' }, `+${summary.overflowCount}`) : null,
-            h('span', { className: 'dcc-intents-toggle', 'aria-hidden': 'true' }, expanded ? '收起 ▴' : '▾')),
-          expanded ? h(IntentsList, { intents: activeIntents }) : null));
+          h('div', { className: 'dcc-intents-bar-row' },
+            h('button', {
+              ref: barRef,
+              type: 'button',
+              className: 'dcc-intents-bar',
+              'aria-expanded': expanded ? 'true' : 'false',
+              'aria-label': `${summary.text}，${expanded ? '点击收起' : '点击展开'}`,
+              onClick: toggleExpanded,
+            },
+              h('span', { className: 'dcc-intents-prefix' }, summary.prefix),
+              h('span', { className: 'dcc-intents-strip' }, ...chips),
+              summary.overflowCount > 0 ? h('span', { className: 'dcc-intents-overflow' }, `+${summary.overflowCount}`) : null,
+              h('span', { className: 'dcc-intents-toggle', 'aria-hidden': 'true' }, expanded ? '收起 ▴' : '▾')),
+            h('button', {
+              type: 'button',
+              className: 'dcc-intents-all-btn',
+              'aria-haspopup': 'dialog',
+              'aria-expanded': overviewOpen ? 'true' : 'false',
+              'aria-label': '查看全部项目总览',
+              title: '查看全部项目的对话与目的总览（只读）',
+              onClick: openOverview,
+            }, '全部')),
+          expanded ? h(IntentsList, { intents: activeIntents }) : null),
+        overviewOpen ? h(ProjectOverviewContent, {
+          data: overviewData,
+          loading: overviewLoading,
+          error: overviewError,
+          currentSessionId: sessionId,
+          onRefresh: loadOverview,
+          onClose: closeOverview,
+        }) : null);
     }
 
     function apply(ctx) {
@@ -1839,9 +2455,10 @@ window.__ModuleLoader__.load({
 
     return { apply, Panel, Status, ReadableReport, Report, parseReport, loadReport, settingsPatch, pendingPatch, REPORT_LIMIT,
       collectSelftest, runSelftest, startSelftests,
-      INTENT_POLL_MS, INTENT_EXPANDED_STORAGE_KEY, INTENT_STATE_META, DOCK_CSS,
-      intentStateMeta, intentStateLabel, sortIntents, textUnits, truncateByUnits, buildCollapsedIntents,
+      INTENT_POLL_MS, INTENT_EXPANDED_STORAGE_KEY, INTENT_STATE_META, OVERVIEW_STATE_META, DOCK_CSS, OVERVIEW_CSS,
+      intentStateMeta, intentStateLabel, overviewStateMeta, overviewStateLabel, summarizeProjectCounts,
+      sortIntents, textUnits, truncateByUnits, buildCollapsedIntents,
       formatJobCounts, formatIntentTime, readIntentExpanded, writeIntentExpanded, normalizeIntentsPayload,
-      IntentsList, IntentsDock };
+      IntentsList, IntentsDock, ProjectOverviewContent };
   },
 });

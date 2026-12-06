@@ -10,6 +10,7 @@ import test from 'node:test';
 import { apply } from './index.mjs';
 import { createAliases } from './handover.mjs';
 import { createPurposeStore, buildWorkspaceOverview } from './purpose.mjs';
+import { createIntentStore, buildSessionIntents } from './intent.mjs';
 import { buildDeriveSteerMessage, deriveSession, validateDeriveArgs } from './derive.mjs';
 import { PANEL_PATH, registerPanel } from './panel.mjs';
 
@@ -803,4 +804,304 @@ test('codex_purpose parent_session_id only works on first set and must belong to
   assert.equal(second.status, 'ok');
   assert.equal(second.purpose, '调整缓存单测范围');
   assert.equal(second.parentId, sSameParent);
+});
+
+test('codex_derive_session inherits unfinished non-dropped intents with verbatim quotes, IDs, job attribution, planner prompt, and /session/intents support', async (t) => {
+  const root = makeTempDir(t, 'conductor-derive-intents-');
+  const repoDir = path.join(root, 'repo-derive-intents');
+  const stateDir = path.join(root, 'state');
+  initGitRepo(repoDir);
+  mkdirSync(stateDir, { recursive: true });
+
+  const parentId = 'session-aaaa1111-1111-1111-1111-111111111111';
+  const intentStore = createIntentStore(stateDir);
+
+  const q1 = '把老日志格式先统一掉';
+  const q2 = '把导出接口提速到 1 秒以内，保留原有 CSV 列顺序';
+  const q3 = '旧的弹窗样式先不用改了';
+  const q4 = '等导出提速后再补齐前端总览单测';
+
+  const i1 = intentStore.open(parentId, {
+    utterance: { u: 'u1', text: q1, at: '2026-12-06T08:00:00.000Z' },
+    quote: q1,
+    tag: '老日志统一',
+  });
+  const i2 = intentStore.open(parentId, {
+    utterance: { u: 'u2', text: q2, at: '2026-12-06T08:05:00.000Z' },
+    quote: q2,
+    tag: '导出接口提速',
+  });
+  const i3 = intentStore.open(parentId, {
+    utterance: { u: 'u3', text: q3, at: '2026-12-06T08:06:00.000Z' },
+    quote: q3,
+    tag: '旧弹窗样式',
+  });
+  intentStore.drop(parentId, {
+    utterance: { u: 'u4', text: '旧的弹窗样式确定不做了', at: '2026-12-06T08:07:00.000Z' },
+    intent_id: i3.id,
+    quote: '旧的弹窗样式确定不做了',
+  });
+  const i4 = intentStore.open(parentId, {
+    utterance: { u: 'u5', text: q4, at: '2026-12-06T08:10:00.000Z' },
+    quote: q4,
+    tag: '补总览单测',
+    depends_on: [i1.id, i2.id],
+  });
+  intentStore.relink(parentId, { job_id: '20261206-080100-done11', intent_id: i1.id });
+  intentStore.relink(parentId, { job_id: '20261206-080800-run222', intent_id: i2.id });
+
+  const allJobs = [
+    {
+      job_id: '20261206-080100-done11',
+      status: 'completed',
+      verification_status: 'verified',
+      merged_to_main: true,
+      started_at: 1765008060,
+      context: { owner: parentId, write: true },
+    },
+    {
+      job_id: '20261206-080800-run222',
+      status: 'running',
+      started_at: 1765008480,
+      context: { owner: parentId, write: true },
+    },
+    {
+      job_id: '20261206-089999-later9',
+      status: 'failed',
+      started_at: 1765010000,
+      context: { owner: parentId, write: true, intent_id: i2.id },
+    },
+  ];
+  let includeFutureParentJob = false;
+
+  const runner = async (args) => {
+    const visibleJobs = includeFutureParentJob ? allJobs : allJobs.slice(0, 2);
+    if (args[0] === 'list') {
+      const ownerIdx = args.indexOf('--owner');
+      const jobIdsIdx = args.indexOf('--job-ids');
+      let filtered = visibleJobs;
+      if (jobIdsIdx >= 0 && args[jobIdsIdx + 1]) {
+        const wanted = new Set(args[jobIdsIdx + 1].split(','));
+        filtered = visibleJobs.filter((j) => wanted.has(j.job_id));
+      } else if (ownerIdx >= 0 && args[ownerIdx + 1]) {
+        filtered = visibleJobs.filter((j) => j.context?.owner === args[ownerIdx + 1]);
+      }
+      return { total: filtered.length, next_offset: null, eof: true, jobs: filtered };
+    }
+    return { total: 0, next_offset: null, eof: true, jobs: [] };
+  };
+
+  // Wire mock host using our runner so deriveSession and /session/intents both see parent's jobs
+  const host = createMockHost(t, { repoDir, stateDir, parentId });
+  const childRes = await deriveSession({
+    ctx: host.ctx,
+    from: parentId,
+    parentAgent: host.parentAgent,
+    args: {
+      purpose: '独立推进导出提速',
+      task: '把导出接口提速和前端总览单测独立推进完',
+      context: '原对话已在跑 20261206-080800-run222，新对话接着推进并跟进结果。',
+      base: 'main',
+    },
+    stateDirectory: stateDir,
+    purposeStore: createPurposeStore(stateDir),
+    intentStore,
+    conductor: {
+      list: async (opts) => {
+        const visibleJobs = includeFutureParentJob ? allJobs : allJobs.slice(0, 2);
+        if (Array.isArray(opts?.job_ids)) {
+          const wanted = new Set(opts.job_ids);
+          return { eof: true, next_offset: null, jobs: visibleJobs.filter((j) => wanted.has(j.job_id)) };
+        }
+        const owners = new Set([opts?.owner, ...(opts?.also_owners ?? [])].filter(Boolean));
+        return { eof: true, next_offset: null, jobs: visibleJobs.filter((j) => owners.has(j.context?.owner)) };
+      },
+    },
+    aliases: createAliases(stateDir),
+    workspaces: () => host.services.workspaceRegistry,
+    sessionRead: () => true,
+  });
+
+  assert.equal(childRes.status, 'ok');
+  const childId = childRes.session_id;
+  assert.deepEqual(childRes.inherited_intents.map((x) => x.id), ['I2', 'I4']);
+
+  // 1. Child store inherits only unfinished, non-dropped intents with verbatim quotes & preserved IDs
+  const childEntry = intentStore.get(childId);
+  assert.ok(childEntry);
+  assert.deepEqual(childEntry.intents.map((x) => x.id), ['I2', 'I4']);
+  assert.equal(childEntry.intents[0].verbatim[0].quote, q2);
+  assert.equal(childEntry.intents[1].verbatim[0].quote, q4);
+  assert.deepEqual(childEntry.intents[1].depends_on, ['I2']);
+  assert.equal(childEntry.job_links['20261206-080800-run222'], 'I2');
+  assert.deepEqual(childEntry.inherited_job_ids, ['20261206-080800-run222']);
+
+  // 2. Opening a new intent in child gets I5 (does not collide with parent's I1..I4)
+  const i5 = intentStore.open(childId, {
+    utterance: { u: 'u1', text: '再补一份接口性能基准', at: '2026-12-06T08:20:00.000Z' },
+    quote: '接口性能基准',
+    tag: '性能基准',
+  });
+  assert.equal(i5.id, 'I5');
+
+  // 3. First prompt to child planner includes inherited intents section with verbatim quotes & states
+  const sentPrompt = host.promptCalls.at(-1).content[0].text;
+  assert.match(sentPrompt, /## 继承的目的清单（未完成、未作废）/);
+  assert.ok(sentPrompt.includes('I2｜导出接口提速'), sentPrompt);
+  assert.ok(sentPrompt.includes('执行中'), sentPrompt);
+  assert.ok(sentPrompt.includes(q2), 'derive prompt must include verbatim quote for I2');
+  assert.ok(sentPrompt.includes('I4｜补总览单测'), sentPrompt);
+  assert.ok(sentPrompt.includes(q4), 'derive prompt must include verbatim quote for I4');
+  assert.ok(!sentPrompt.includes('I1｜老日志统一'), 'done intent must not be inherited');
+  assert.ok(!sentPrompt.includes('I3｜旧弹窗样式'), 'dropped intent must not be inherited');
+
+  // 4. buildSessionIntents on derived child preserves I2=running via inherited job, and ignores future parent jobs!
+  includeFutureParentJob = true;
+  const childSnap = await buildSessionIntents({
+    sessionId: childId,
+    stateDirectory: stateDir,
+    intentStore,
+    conductor: {
+      list: async (opts) => {
+        if (Array.isArray(opts?.job_ids)) {
+          const wanted = new Set(opts.job_ids);
+          return { eof: true, next_offset: null, jobs: allJobs.filter((j) => wanted.has(j.job_id)) };
+        }
+        const owners = new Set([opts?.owner, ...(opts?.also_owners ?? [])].filter(Boolean));
+        return { eof: true, next_offset: null, jobs: allJobs.filter((j) => owners.has(j.context?.owner)) };
+      },
+    },
+  });
+  const byId = new Map(childSnap.intents.map((x) => [x.id, x]));
+  assert.equal(byId.get('I2').state, 'running', 'inherited running job keeps I2 running, ignoring later parent failure');
+  assert.equal(byId.get('I2').job_counts.running, 1);
+  assert.equal(byId.get('I4').state, 'queued');
+  assert.equal(byId.get('I5').state, 'queued');
+
+  // 5. Even offline (conductor returns no jobs), derived child preserves inherited snapshot state
+  const offlineSnap = await buildSessionIntents({
+    sessionId: childId,
+    stateDirectory: stateDir,
+    intentStore,
+    conductor: { list: async () => ({ eof: true, next_offset: null, jobs: [] }) },
+  });
+  assert.equal(offlineSnap.intents.find((x) => x.id === 'I2').state, 'running');
+
+  // 6. Parent's own intents remain completely untouched (still all 4 including done/dropped)
+  const parentEntry = intentStore.get(parentId);
+  assert.deepEqual(parentEntry.intents.map((x) => x.id), ['I1', 'I2', 'I3', 'I4']);
+  void runner;
+});
+
+test('codex_conversations includes same-project other conversations intent summaries (tag & state) without attaching them to current session', async (t) => {
+  const root = makeTempDir(t, 'conductor-convs-intents-');
+  const repoA = path.join(root, 'repo-a');
+  const repoB = path.join(root, 'repo-b');
+  const stateDir = path.join(root, 'state');
+  initGitRepo(repoA);
+  initGitRepo(repoB);
+  mkdirSync(stateDir, { recursive: true });
+
+  const sSelf = 'session-self0001';
+  const sPeer = 'session-peer0002';
+  const sOther = 'session-other003';
+
+  const purposeStore = createPurposeStore(stateDir);
+  const intentStore = createIntentStore(stateDir);
+  purposeStore.set(sSelf, { purpose: '当前对话任务', project: repoA });
+  purposeStore.set(sPeer, { purpose: '同项目导出优化', project: repoA });
+  purposeStore.set(sOther, { purpose: '其他仓库功能', project: repoB });
+
+  intentStore.open(sPeer, {
+    utterance: { u: 'u1', text: '把 CSV 导出速度优化一下', at: '2026-12-06T08:00:00.000Z' },
+    quote: 'CSV 导出速度优化',
+    tag: 'CSV 导出优化',
+  });
+  intentStore.open(sPeer, {
+    utterance: { u: 'u2', text: '顺便补一份导出测试', at: '2026-12-06T08:05:00.000Z' },
+    quote: '补一份导出测试',
+    tag: '补导出测试',
+  });
+  intentStore.open(sOther, {
+    utterance: { u: 'u1', text: '别仓库的独立目的', at: '2026-12-06T08:00:00.000Z' },
+    quote: '别仓库的独立目的',
+    tag: '别仓库目的',
+  });
+
+  const sessionsMeta = new Map([
+    [sSelf, { header: { id: sSelf, cwd: repoA }, title: '当前对话任务', updatedAt: Date.now() }],
+    [sPeer, { header: { id: sPeer, cwd: repoA }, title: '同项目导出优化', updatedAt: Date.now() - 1000 }],
+    [sOther, { header: { id: sOther, cwd: repoB }, title: '其他仓库功能', updatedAt: Date.now() - 2000 }],
+  ]);
+
+  const tools = new Map();
+  const ctx = {
+    get: (name) => {
+      if (name === 'sessionQuery') return { listSessions: async () => [...sessionsMeta.values()].map((s) => ({ header: s.header })) };
+      if (name === 'sessionProjectionCache') {
+        return {
+          cachedSnapshot: (header) => {
+            const m = sessionsMeta.get(header.id);
+            if (!m) return null;
+            return {
+              values: {
+                title: m.title,
+                workingDirectory: m.header.cwd,
+                turnBoundary: { openTurnStartSeq: null },
+                userQuestions: { active: [], settled: [] },
+                sessionListMetadata: { blank: false, lastPromptAt: m.updatedAt },
+              },
+            };
+          },
+        };
+      }
+      if (name === 'sessions') return sessionsMeta;
+      return undefined;
+    },
+    inject: () => ({ dispose: () => {} }),
+    on: () => () => {},
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') t.after(d); },
+    tools: {
+      register: (tool) => tools.set(tool.name, tool),
+      guard: () => () => {},
+      get: (name) => tools.get(name),
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  };
+
+  apply(ctx, {
+    workspaces: [repoA, repoB],
+    stateDir,
+    autoResume: { enabled: false },
+  }, async (_cfg, argv) => {
+    if (argv?.[0] === 'list') {
+      const ownerIdx = argv.indexOf('--owner');
+      const owner = ownerIdx >= 0 ? argv[ownerIdx + 1] : null;
+      const peerJob = {
+        job_id: '20261206-080200-peer01',
+        status: 'running',
+        started_at: 1765008120,
+        context: { owner: sPeer, write: true, intent_id: 'I1' },
+      };
+      const jobs = (!owner || owner === sPeer) ? [peerJob] : [];
+      return { total: jobs.length, next_offset: null, eof: true, jobs };
+    }
+    return { total: 0, next_offset: null, eof: true, jobs: [] };
+  });
+
+  const convsTool = tools.get('codex_conversations');
+  const selfAgent = { id: sSelf, session: { id: sSelf, header: { cwd: repoA }, log: [] } };
+  const result = await convsTool.execute({}, { agent: selfAgent });
+
+  assert.equal(result.status, 'ok');
+  assert.equal(result.conversations.length, 1);
+  const peer = result.conversations[0];
+  assert.equal(peer.session_id, sPeer);
+  assert.deepEqual(peer.intents, [
+    { id: 'I1', tag: 'CSV 导出优化', state: 'running', state_label: '执行中' },
+    { id: 'I2', tag: '补导出测试', state: 'queued', state_label: '排队' },
+  ]);
+
+  // Must NEVER attach peer's intents to current session
+  assert.equal(intentStore.get(sSelf), null, 'codex_conversations must never write peer intents onto current session');
 });
