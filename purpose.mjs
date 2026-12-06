@@ -108,6 +108,8 @@ function shortReasonText(status, reason, files, message) {
     staged_changes: '原目录暂存区有未提交改动',
     target_not_checked_out: '原目录未切在目标分支',
     conflict: `合并冲突${filePart}`,
+    auto_resolve_exhausted: `自动解冲突连续失败，等你处理${filePart}`,
+    auto_resolve_credential_blocked: `自动解冲突命中敏感内容，等你处理${filePart}`,
     ignored_clash: '被忽略产物同名冲突（槽位保留）',
     broken_slot_non_hardlink: `残缺槽位存在非硬链接残留文件（未删除）${filePart}`,
     broken_slot_stat_failed: `残缺槽位无法读取文件 ID（未删除）${filePart}`,
@@ -258,6 +260,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       count: Number.isFinite(result.count) ? result.count : files.length,
       slot_id: null,
       job_id: null,
+      ...(Number.isInteger(result.auto_resolve_attempt) ? { auto_resolve_attempt: result.auto_resolve_attempt } : {}),
+      ...(typeof result.auto_resolve_job_id === 'string' && result.auto_resolve_job_id ? { auto_resolve_job_id: result.auto_resolve_job_id } : {}),
       updatedAt: new Date().toISOString(),
     };
     data.entries[key] = record;
@@ -304,6 +308,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       count: Number.isFinite(result.count) ? result.count : files.length,
       slot_id: null,
       job_id: null,
+      ...(Number.isInteger(result.auto_resolve_attempt) ? { auto_resolve_attempt: result.auto_resolve_attempt } : {}),
+      ...(typeof result.auto_resolve_job_id === 'string' && result.auto_resolve_job_id ? { auto_resolve_job_id: result.auto_resolve_job_id } : {}),
       updatedAt: new Date().toISOString(),
     };
     data.entries[key] = record;
@@ -456,6 +462,9 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       entry.source === 'intent_merge' &&
       entry.intent_id &&
       ['blocked', 'error'].includes(entry.status) &&
+      entry.reason !== 'auto_resolve_exhausted' &&
+      entry.reason !== 'auto_resolve_credential_blocked' &&
+      entry.reason !== 'user_required' &&
       (!allowedRepos || allowedRepos.has(canonPathKey(entry.repo))));
   };
 

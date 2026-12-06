@@ -2922,24 +2922,24 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
             **({"ignore_warnings": warnings} if warnings else {})}
 
 
-def git(cwd, *argv, deadline, env=None, program="git"):
+def git(cwd, *argv, deadline, env=None, program="git", ok_codes=(0,)):
     # Diff, digest and commit all go through here, so a worktree Windows git created works for every one of them.
     linked = linked_worktree_git_env(os.fsdecode(cwd)) if program == "git" else {}
     longpaths = ("-c", "core.longpaths=true") if program != "git" or IS_WIN else ()
     p = subprocess.run([program, "-C", cwd, *longpaths, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", *argv],
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=max(0.1, deadline - time.monotonic()),
                        creationflags=NO_WINDOW, env={**os.environ, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", **linked, **(env or {})})
-    if p.returncode:
+    if p.returncode not in ok_codes:
         raise ValueError(p.stderr.decode("utf-8", "replace").strip() or f"git exited {p.returncode}")
     return p.stdout
 
 
 def git_on_tree(cwd, deadline, operation, *, raise_errors=False):
     def run(directory, program):
-        def query(*argv, at=directory, until=None):
+        def query(*argv, at=directory, until=None, ok_codes=(0,)):
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(argv, 0)
-            return git(at, *argv, deadline=min(deadline, until or deadline), program=program)
+            return git(at, *argv, deadline=min(deadline, until or deadline), program=program, ok_codes=ok_codes)
         result = operation(query)
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(program, 0)
@@ -3032,26 +3032,161 @@ def _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=No
     return unexpected
 
 
-def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None, merging=False, base_ref=None):
-    diff_args = ["diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--no-renames"]
-    if not merging and base_ref:
-        diff_args.append(base_ref)
-    raw_deleted = query(*diff_args)
-    deleted = [os.fsdecode(n).replace("\\", "/").lstrip("/") for n in raw_deleted.split(b"\0") if n]
-    if not deleted:
+_HEX_OID_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+
+
+def _clean_git_paths(raw):
+    return [os.fsdecode(n).replace("\\", "/").lstrip("/") for n in raw.split(b"\0") if n]
+
+
+def _resolve_trusted_merge_refs(query, context):
+    routing = (context or {}).get("routing") or {}
+    raw_refs = routing.get("worktree_trusted_merge_refs")
+    if not isinstance(raw_refs, (list, tuple)):
         return []
-    if merging:
+    resolved = []
+    seen = set()
+    for ref in raw_refs:
+        if not isinstance(ref, str) or not ref.strip():
+            continue
         try:
-            mb = os.fsdecode(query("merge-base", "HEAD", "MERGE_HEAD")).strip()
-            if mb:
-                incoming_del = {
-                    os.fsdecode(n).replace("\\", "/").lstrip("/")
-                    for n in query("diff", "--name-only", "-z", "--diff-filter=D", "--no-renames", mb, "MERGE_HEAD").split(b"\0")
-                    if n
-                }
-                deleted = [p for p in deleted if p not in incoming_del]
+            sha = os.fsdecode(query("rev-parse", "--verify", "--quiet", f"{ref.strip()}^{{commit}}")).strip()
+        except ValueError:
+            continue
+        if sha and sha not in seen:
+            seen.add(sha)
+            resolved.append(sha)
+    return resolved
+
+
+def _is_ancestor(query, anc, desc, cache=None):
+    key = (anc, desc)
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        query("merge-base", "--is-ancestor", anc, desc)
+        ok = True
+    except ValueError:
+        ok = False
+    if cache is not None:
+        cache[key] = ok
+    return ok
+
+
+def _diff_deleted(query, from_ref, to_ref):
+    return _clean_git_paths(query("diff", "--name-only", "-z", "--diff-filter=D", "--no-renames", from_ref, to_ref))
+
+
+def _union_parent_deletions(query, target_ref, parents):
+    out = set()
+    for p in parents:
+        out.update(_diff_deleted(query, p, target_ref))
+    return sorted(out)
+
+
+def _merge_baseline_deletions(query, target_ref, parents):
+    if len(parents) == 2:
+        try:
+            mt_out = query("merge-tree", "--write-tree", "--no-messages", parents[0], parents[1], ok_codes=(0, 1))
+            baseline_tree = os.fsdecode(mt_out).split("\n", 1)[0].strip()
+            if _HEX_OID_RE.match(baseline_tree):
+                return _diff_deleted(query, baseline_tree, target_ref)
         except ValueError:
             pass
+    return _union_parent_deletions(query, target_ref, parents)
+
+
+def _filter_absent_in_tree(query, tree_ref, paths):
+    unique = sorted({p for p in paths if p})
+    if not unique:
+        return []
+    present = set()
+    for i in range(0, len(unique), 200):
+        chunk = unique[i:i + 200]
+        present.update(_clean_git_paths(query("ls-tree", "-z", "--name-only", tree_ref, "--", *chunk)))
+    return [p for p in unique if p not in present]
+
+
+def _collect_commit_range_deletions(query, base_sha, head_sha, trusted_refs, final_ref=None):
+    target_ref = final_ref or head_sha
+    range_deleted = _diff_deleted(query, base_sha, target_ref)
+    if not query("rev-list", "--merges", "-n", "1", f"{base_sha}..{head_sha}").strip():
+        return range_deleted
+
+    candidates = set()
+    if not trusted_refs:
+        # 未显式传入可信合并引用（旧 conv 路径等）：保持 466c203 严格口径，不豁免任何合并侧删除，
+        # 同时通过 merge-tree 基准树补抓合并时顺手删除主线新增文件 / merge -s ours（反例 A）。
+        candidates.update(range_deleted)
+        for msha in os.fsdecode(query("rev-list", "--merges", f"{base_sha}..{head_sha}")).splitlines():
+            msha = msha.strip()
+            if not msha:
+                continue
+            parents = os.fsdecode(query("rev-list", "--parents", "-n", "1", msha)).strip().split()[1:]
+            if len(parents) < 2:
+                continue
+            candidates.update(_merge_baseline_deletions(query, msha, parents))
+        return _filter_absent_in_tree(query, target_ref, candidates)
+
+    not_refs = [base_sha, *trusted_refs]
+    anc_cache = {}
+    for sha in os.fsdecode(query("rev-list", "--no-merges", head_sha, "--not", *not_refs)).splitlines():
+        sha = sha.strip()
+        if not sha:
+            continue
+        dt = query("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--diff-filter=D", "--no-renames", sha)
+        candidates.update(_clean_git_paths(dt))
+
+    for msha in os.fsdecode(query("rev-list", "--merges", head_sha, "--not", *not_refs)).splitlines():
+        msha = msha.strip()
+        if not msha:
+            continue
+        parents = os.fsdecode(query("rev-list", "--parents", "-n", "1", msha)).strip().split()[1:]
+        if len(parents) < 2:
+            continue
+        all_parents_trusted = True
+        for p in parents:
+            if not (_is_ancestor(query, base_sha, p, anc_cache) or any(_is_ancestor(query, p, ref, anc_cache) for ref in not_refs)):
+                all_parents_trusted = False
+                break
+        if all_parents_trusted:
+            candidates.update(_merge_baseline_deletions(query, msha, parents))
+        else:
+            candidates.update(_union_parent_deletions(query, msha, parents))
+            candidates.update(range_deleted)
+
+    return _filter_absent_in_tree(query, target_ref, candidates)
+
+
+def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None, merging=False, base_ref=None):
+    trusted_refs = _resolve_trusted_merge_refs(query, context)
+    if merging:
+        staged_tree = os.fsdecode(query("write-tree")).strip()
+        head_sha = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
+        merge_head = os.fsdecode(query("rev-parse", "--verify", "MERGE_HEAD")).strip()
+        merge_trusted = any(_is_ancestor(query, merge_head, ref) for ref in trusted_refs)
+        candidates = set(
+            _merge_baseline_deletions(query, staged_tree, [head_sha, merge_head])
+            if merge_trusted
+            else _union_parent_deletions(query, staged_tree, [head_sha, merge_head])
+        )
+        if base_ref and base_ref != head_sha:
+            candidates.update(_collect_commit_range_deletions(query, base_ref, head_sha, trusted_refs, final_ref=staged_tree))
+        deleted = _filter_absent_in_tree(query, staged_tree, candidates)
+    elif base_ref:
+        head_sha = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
+        staged_tree = os.fsdecode(query("write-tree")).strip()
+        if head_sha != base_ref and query("rev-list", "--merges", "-n", "1", f"{base_ref}..{head_sha}").strip():
+            candidates = set(_collect_commit_range_deletions(query, base_ref, head_sha, trusted_refs, final_ref=staged_tree))
+            candidates.update(_diff_deleted(query, head_sha, staged_tree))
+            deleted = _filter_absent_in_tree(query, staged_tree, candidates)
+        else:
+            deleted = _diff_deleted(query, base_ref, staged_tree)
+    else:
+        raw_deleted = query("diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--no-renames")
+        deleted = _clean_git_paths(raw_deleted)
+    if not deleted:
+        return []
     return _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=args)
 
 
@@ -3082,10 +3217,10 @@ def commit_worktree(context, run_dir, result, args=None):
         query("add", "-A")
         base_sha = None
         head_sha = None
-        if not merging and worktree_base:
+        if worktree_base:
             base_sha = os.fsdecode(query("rev-parse", "--verify", worktree_base)).strip()
             head_sha = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
-            if head_sha != base_sha:
+            if not merging and head_sha != base_sha:
                 try:
                     query("merge-base", "--is-ancestor", base_sha, head_sha)
                 except ValueError:
@@ -3098,8 +3233,8 @@ def commit_worktree(context, run_dir, result, args=None):
                     }
         if not merging and not query("diff", "--cached", "--name-only", "-z"):
             if base_sha and head_sha and head_sha != base_sha:
-                raw_deleted = query("diff", "--name-only", "-z", "--diff-filter=D", "--no-renames", base_sha, head_sha)
-                deleted = [os.fsdecode(n).replace("\\", "/").lstrip("/") for n in raw_deleted.split(b"\0") if n]
+                trusted_refs = _resolve_trusted_merge_refs(query, context)
+                deleted = _collect_commit_range_deletions(query, base_sha, head_sha, trusted_refs)
                 unexpected = _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=args)
                 if unexpected:
                     listed = ", ".join(unexpected[:20]) + (f" 等 {len(unexpected)} 个" if len(unexpected) > 20 else "")
@@ -3111,9 +3246,13 @@ def commit_worktree(context, run_dir, result, args=None):
                     }
                 return {"worktree_commit": head_sha}
             return {}
+        effective_base_ref = None
+        if base_sha and head_sha and head_sha != base_sha:
+            if not merging or _is_ancestor(query, base_sha, head_sha):
+                effective_base_ref = base_sha
         unexpected = _unexpected_staged_deletions(
             query, top, context, run_dir, result, args=args, merging=merging,
-            base_ref=base_sha if (not merging and base_sha and head_sha and head_sha != base_sha) else None,
+            base_ref=effective_base_ref,
         )
         if unexpected:
             if not merging:
@@ -3489,7 +3628,7 @@ def diff_slow_paths(base):
     return [os.path.join(base["cwd"], p) for p in base.get("paths") or ["."]]
 
 
-def diff_begin(job_dir, cwd, enabled=True, scope=None):
+def diff_begin(job_dir, cwd, enabled=True, scope=None, verification_base=None):
     """Record the tree a writer starts from. Nothing here may fail the task: every problem becomes diff.json."""
     if not enabled:
         return diff_skipped(job_dir, "disabled by --no-diff")
@@ -3538,6 +3677,13 @@ def diff_begin(job_dir, cwd, enabled=True, scope=None):
             base.update(object_dir=str(job_dir / "diff-objects"), cached=False)
             user_index()
             base["tree"] = diff_tree(job_dir, base, max(0.1, deadline - time.monotonic()))[0]
+        if isinstance(verification_base, str) and verification_base.strip():
+            with suppress(ValueError, subprocess.TimeoutExpired):
+                ver_tree = git(cwd, "rev-parse", "--verify", f"{verification_base.strip()}^{{tree}}",
+                               deadline=max(0.1, deadline - time.monotonic())).decode("ascii").strip()
+                if _HEX_OID_RE.match(ver_tree):
+                    base["tree"] = ver_tree
+                    base["verification_base"] = verification_base.strip()
         (job_dir / "diff-base.json").write_text(json.dumps(base), "utf-8")
     except subprocess.TimeoutExpired:
         for path in diff_slow_paths({"cwd": cwd, "paths": only}):
@@ -3874,7 +4020,9 @@ def execute(args, prompt, run_dir):
                 with suppress(OSError):
                     (run_dir / "write_locks").write_text(str(snapshot_at))
             with suppress(OSError):  # not even a full disk may fail the task over its diff
-                diff_begin(run_dir, args.cwd, not getattr(args, "no_diff", False), scope_args)
+                ctx_routing = ((getattr(args, "context", None) or {}).get("routing") or {}) if isinstance(getattr(args, "context", None), dict) else {}
+                diff_begin(run_dir, args.cwd, not getattr(args, "no_diff", False), scope_args,
+                           verification_base=ctx_routing.get("verification_base"))
 
         def changes():
             if args.sandbox == "read-only":
@@ -5639,7 +5787,11 @@ def list_jobs(args):
                          **{key: (j["context"].get("routing") or {})[key] for key in (
                             "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_intent_branch", "worktree_lock_base",
                             "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_base", "worktree_lock_all",
-                            "worktree_verify_owner", "worktree_verify_slot", "intent_id")
+                            "verification_base", "worktree_trusted_merge_refs",
+                            "worktree_verify_owner", "worktree_verify_slot", "intent_id",
+                            "auto_resolve", "auto_resolve_conflict_key", "auto_resolve_kind", "auto_resolve_attempt",
+                            "auto_resolve_target_branch", "auto_resolve_source_job_id", "auto_resolve_source_slot_id",
+                            "auto_resolve_source_commit")
                             if (j["context"].get("routing") or {}).get(key)}}
              if j.get("context") else None,
              # Changed files, so the plugin can tell which unverified jobs a new task builds on: the first 50, and past
