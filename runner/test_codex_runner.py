@@ -10635,6 +10635,151 @@ class MetricsLedgerTests(unittest.TestCase):
         self.assertIn("riskTier", rendered)
         self.assertIn("50.0%", rendered)
 
+    def test_dispatch_stats_true_rework_continuation_and_self_blocked(self):
+        tools_dir = RUNNER.parent.parent / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import dispatch_stats
+
+        t0 = 1765000000.0
+        # Version A (0.9.242): 4 completed exec jobs
+        # - a1 (self blocked=0, reviewed needs_changes then accepted_deviations) -> a2 (true_rework)
+        # - a3 (self blocked=1, reviewed verified) -> a4 (continuation)
+        # => true_rework = 1/4 = 0.25, continuation = 1/4 = 0.25, self_blocked = 1/4 = 0.25
+        # Version B (0.9.247): 5 completed exec jobs + 2 verify jobs + 1 failed exec job (non-infra)
+        # - b1 (no review, verify v1 has not_met=1) -> b2 (true_rework via verify not_met)
+        # - b3 (self blocked=2, reviewed accepted_deviations even though verify v2 had not_met=1) -> b4 (continuation)
+        # - b5 (self blocked=3, reviewed needs_changes) -> b6 (unreviewed, self blocked=3) -> b7 (true_rework via unresolved needs_changes chain)
+        # Let's keep counts crisp:
+        jobs = [
+            {"schema_v": 1, "job_id": "20261205-010000-a00001", "source": "live", "owner": "s1", "job_kind": "exec",
+             "status": "completed", "infra_failure": False, "dispatcher_version": "0.9.242", "dispatcher_revision": "1111aaaa",
+             "started_at": t0, "finished_at": t0 + 10.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            {"schema_v": 1, "job_id": "20261205-010020-a00002", "source": "live", "owner": "s1", "job_kind": "exec",
+             "parent_job_id": "20261205-010000-a00001", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.242", "dispatcher_revision": "1111aaaa",
+             "started_at": t0 + 20.0, "finished_at": t0 + 30.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            {"schema_v": 1, "job_id": "20261205-010100-a00003", "source": "live", "owner": "s1", "job_kind": "exec",
+             "status": "completed", "infra_failure": False, "dispatcher_version": "0.9.242", "dispatcher_revision": "1111aaaa",
+             "started_at": t0 + 60.0, "finished_at": t0 + 70.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 2, "not_met": 0, "blocked": 1}},
+            {"schema_v": 1, "job_id": "20261205-010120-a00004", "source": "live", "owner": "s1", "job_kind": "exec",
+             "parent_job_id": "20261205-010100-a00003", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.242", "dispatcher_revision": "1111aaaa",
+             "started_at": t0 + 80.0, "finished_at": t0 + 90.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            # Version B (0.9.247)
+            {"schema_v": 1, "job_id": "20261206-010000-b00001", "source": "live", "owner": "s2", "job_kind": "exec",
+             "status": "completed", "infra_failure": False, "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 200.0, "finished_at": t0 + 210.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            {"schema_v": 1, "job_id": "20261206-010011-b000v1", "source": "live", "owner": "s2", "job_kind": "verify",
+             "write": False, "verification_of": "20261206-010000-b00001", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 211.0, "finished_at": t0 + 215.0, "wall_duration_s": 4.0,
+             "criteria_counts": {"met": 2, "not_met": 1, "blocked": 0}},
+            {"schema_v": 1, "job_id": "20261206-010020-b00002", "source": "live", "owner": "s2", "job_kind": "exec",
+             "parent_job_id": "20261206-010000-b00001", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 220.0, "finished_at": t0 + 230.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            {"schema_v": 1, "job_id": "20261206-010100-b00003", "source": "live", "owner": "s2", "job_kind": "exec",
+             "status": "completed", "infra_failure": False, "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 240.0, "finished_at": t0 + 250.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 2, "not_met": 0, "blocked": 2}},
+            {"schema_v": 1, "job_id": "20261206-010111-b000v2", "source": "live", "owner": "s2", "job_kind": "verify",
+             "write": False, "verification_of": "20261206-010100-b00003", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 251.0, "finished_at": t0 + 255.0, "wall_duration_s": 4.0,
+             "criteria_counts": {"met": 2, "not_met": 1, "blocked": 1}},
+            {"schema_v": 1, "job_id": "20261206-010120-b00004", "source": "live", "owner": "s2", "job_kind": "exec",
+             "parent_job_id": "20261206-010100-b00003", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 260.0, "finished_at": t0 + 270.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            {"schema_v": 1, "job_id": "20261206-010200-b00005", "source": "live", "owner": "s2", "job_kind": "exec",
+             "status": "completed", "infra_failure": False, "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 280.0, "finished_at": t0 + 290.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 0, "not_met": 0, "blocked": 3}},
+            {"schema_v": 1, "job_id": "20261206-010220-b00006", "source": "live", "owner": "s2", "job_kind": "exec",
+             "parent_job_id": "20261206-010200-b00005", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 300.0, "finished_at": t0 + 310.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 0, "not_met": 0, "blocked": 3}},
+            {"schema_v": 1, "job_id": "20261206-010240-b00007", "source": "live", "owner": "s2", "job_kind": "exec",
+             "parent_job_id": "20261206-010220-b00006", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 320.0, "finished_at": t0 + 330.0, "wall_duration_s": 10.0,
+             "criteria_counts": {"met": 3, "not_met": 0, "blocked": 0}},
+            # Verify job with blocked > 0 must NOT count toward self_blocked%
+            {"schema_v": 1, "job_id": "20261206-010250-b000v3", "source": "live", "owner": "s2", "job_kind": "verify",
+             "write": False, "verification_of": "20261206-010240-b00007", "status": "completed", "infra_failure": False,
+             "dispatcher_version": "0.9.247", "dispatcher_revision": "2222bbbb",
+             "started_at": t0 + 331.0, "finished_at": t0 + 335.0, "wall_duration_s": 4.0,
+             "criteria_counts": {"met": 0, "not_met": 0, "blocked": 2}},
+        ]
+        reviews = [
+            {"schema_v": 1, "job_id": "20261205-010000-a00001", "source": "live",
+             "reviewed_at": t0 + 15.0, "reviewer": "s1", "status": "needs_changes", "review_index": 1},
+            {"schema_v": 1, "job_id": "20261205-010000-a00001", "source": "live",
+             "reviewed_at": t0 + 35.0, "reviewer": "s1", "status": "accepted_deviations", "review_index": 2},
+            {"schema_v": 1, "job_id": "20261205-010100-a00003", "source": "live",
+             "reviewed_at": t0 + 75.0, "reviewer": "s1", "status": "verified", "review_index": 1},
+            # b00003 accepted by planner despite verify v2 not_met=1 -> b00004 is continuation
+            {"schema_v": 1, "job_id": "20261206-010100-b00003", "source": "live",
+             "reviewed_at": t0 + 256.0, "reviewer": "s2", "status": "accepted_deviations", "review_index": 1},
+            # b00005 needs_changes -> b00006 (true_rework) -> b00007 (true_rework via unresolved needs_changes chain)
+            {"schema_v": 1, "job_id": "20261206-010200-b00005", "source": "live",
+             "reviewed_at": t0 + 295.0, "reviewer": "s2", "status": "needs_changes", "review_index": 1},
+        ]
+
+        rep = dispatch_stats.build_report(
+            jobs, reviews, {}, now_ts=t0 + 600.0, since_ts=t0 - 10.0, until_ts=t0 + 600.0,
+            by="day", compare_args=["version"],
+        )
+        # Overall window: 11 completed exec jobs
+        # Chained: a2 (true), a4 (cont), b2 (true via verify not_met), b4 (cont via accepted_deviations),
+        #          b6 (true via needs_changes), b7 (true via unresolved chain needs_changes)
+        # => true_rework = 4/11, continuation = 2/11, self_blocked = 4/11 (a3, b3, b5, b6; verify v3 excluded)
+        rw = rep["rework"]
+        self.assertEqual(rw["exec_non_infra_jobs"], 11)
+        self.assertEqual(rw["rework_jobs"], 6)
+        self.assertEqual(rw["true_rework_jobs"], 4)
+        self.assertEqual(rw["continuation_jobs"], 2)
+        self.assertEqual(rw["unclassified_rework_jobs"], 0)
+        self.assertAlmostEqual(rw["true_rework_rate"], 4 / 11, places=6)
+        self.assertAlmostEqual(rw["continuation_rate"], 2 / 11, places=6)
+        self.assertEqual(rw["self_blocked_jobs"], 4)
+        self.assertAlmostEqual(rw["self_blocked_rate"], 4 / 11, places=6)
+
+        # Version compare: 0.9.242 (true=1/4, cont=1/4, self_blocked=1/4) vs 0.9.247 (true=3/7, cont=1/7, self_blocked=3/7)
+        cmp_rows = {r["metric"]: r for r in rep["compare"]["rows"]}
+        self.assertAlmostEqual(cmp_rows["true_rework_rate"]["baseline"], 1 / 4, places=6)
+        self.assertAlmostEqual(cmp_rows["true_rework_rate"]["target"], 3 / 7, places=6)
+        self.assertAlmostEqual(cmp_rows["continuation_rate"]["baseline"], 1 / 4, places=6)
+        self.assertAlmostEqual(cmp_rows["continuation_rate"]["target"], 1 / 7, places=6)
+        self.assertAlmostEqual(cmp_rows["self_blocked_rate"]["baseline"], 1 / 4, places=6)
+        self.assertAlmostEqual(cmp_rows["self_blocked_rate"]["target"], 3 / 7, places=6)
+
+        # Overview JSON & plain render include TrueRw%, Cont%, SelfBlk%
+        ov_1h = rep["overviews"][0]
+        self.assertAlmostEqual(ov_1h["true_rework_rate"], 4 / 11, places=6)
+        self.assertAlmostEqual(ov_1h["continuation_rate"], 2 / 11, places=6)
+        self.assertAlmostEqual(ov_1h["self_blocked_rate"], 4 / 11, places=6)
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            dispatch_stats.render_report(rep, plain=True)
+        rendered = buf.getvalue()
+        self.assertIn("TrueRw%", rendered)
+        self.assertIn("Cont%", rendered)
+        self.assertIn("SelfBlk%", rendered)
+        self.assertIn("True rework rate", rendered)
+        self.assertIn("Continuation rate", rendered)
+        self.assertIn("Self-blocked rate", rendered)
+
 
 class PerJobWorktreeTests(unittest.TestCase):
     def setUp(self):
