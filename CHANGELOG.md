@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.250` 本版包含 PR #202、PR #203：
+- 风险分级跳过核验修复（PR #202）：修复 `autoVerify.riskTier` 门控矛盾与安全底线倒置，严格 fail-closed 保留含 `must_verify`、未满足/阻塞条、偏差/越界、删除改动、批量改写、高风险或只读越权改动等单的强制自动核验，仅对干净低风险单执行确定性抽检与跳过；跳过回执明确指示直接 `codex_review` 结案并剥离手动补派核验引导；runner 新增 `record-risk-skip` 台账记录，`tools/dispatch_stats.py` 新增 `Skip` 与 `SmpFail%` 统计列。
+- 返工期放行与只读空 scope 锁收窄（PR #203）：`closeoutDeferral` 在 `needs_changes` 返工轮正在运行（`via: 'rework_running'`）或返工完成且首次核验正在运行时，放行写入范围与返工单不重叠的独立新单（仍阻挡未开工返工、写范围重叠、超深度上限及 `update_goal(complete)` 等场景）；`verificationMonitoredPaths` 对未实际改文件的干净只读空 scope 任务不再回退锁整目录 `['.']`（违规改文件的只读单仍严格回退锁 `['.']`）。
+
 `0.9.249` 本版包含 PR #192、PR #194、PR #195（含原 0.9.248 回滚后首次正式上线）、PR #199、PR #200、PR #198、PR #197：
 - 对话派生与同项目检索（PR #192）：新增 `codex_derive_session`、`codex_conversations`、面板路由 `POST /dsh-codex-conductor/session/derive` 及 `codex_purpose` 的 `parent_session_id`。
 - 残缺 per-job 槽位清理、logger receiver 绑定与安全收窄（PR #194、PR #199、PR #200）：修复 `worktree.mjs` 全部 6 处脱离 receiver 调用 logger 的问题并新增全仓 `.mjs` 静态守卫；`recycleJobWorktree(..., remove: true)` 在拆 junction 与 `git worktree remove` 前先预拆并 TOCTOU 复核原仓硬链接，遇 `EBUSY`/`realpath` 失败或 `git ls-files` 非零退出立即保守中止；新增 `isDotGitConfirmedMissing` 严格按 `ENOENT` 判定；`cleanupBrokenHardlinkSlot` 元数据读错 fail-closed、始终核查 detached `HEAD` 提交祖先、仅允许 `git branch -d` 删除本槽位 `job/*` 分支；`reconcileJobSlots` 对全部 `retained` 槽位前置在跑任务守卫。
@@ -399,6 +403,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.250` Includes PR #202 and PR #203:
+- Fail-closed risk-tier verification skip fix (PR #202): fixes conflicting `autoVerify.riskTier` gating and inverted safety gates so jobs with `must_verify`, flagged criteria, blockers/deviations/out-of-scope edits, deletions, bulk rewrites, high-risk changes, or unexpected read-only writes always run mandatory auto-verification while clean low-risk jobs use deterministic sampling/skipping; skip receipts strip manual-verify nudges and direct planners to close via `codex_review`; adds idempotent `record-risk-skip` metrics recording in `codex_runner.py` and `Skip` / `SmpFail%` columns in `tools/dispatch_stats.py`.
+- Closeout deferral during active rework & empty-scope read-only lock narrowing (PR #203): updates `closeoutDeferral` to allow non-overlapping independent dispatches while a `needs_changes` rework round is running (`via: 'rework_running'`) or completed cleanly with its first verification running (preserving all blocks on unstarted rework, overlapping write scopes, speculative depth, and `update_goal(complete)`); narrows `verificationMonitoredPaths` so clean read-only empty-scope jobs no longer lock the entire cwd `['.']` while read-only jobs with actual or reported modifications still fall back strictly to `['.']`.
 
 `0.9.249` Includes PR #192, PR #194, PR #195 (first production release after `0.9.248` rollback), PR #199, PR #200, PR #198, and PR #197:
 - Session derivation and same-project lookup (PR #192): adds `codex_derive_session`, `codex_conversations`, `POST /dsh-codex-conductor/session/derive`, and `parent_session_id` in `codex_purpose`.
