@@ -1011,7 +1011,14 @@ export async function buildWorkspaceOverview({
           signal,
           ...(isCommitInBranchFn ? { isCommitInBranchFn } : {}),
         });
-        intentsSummary = snapshot.intents.map(({ id, tag, state }) => ({ id, tag, state }));
+        intentsSummary = snapshot.intents.map(({ id, tag, state, state_label, updated_at, reason }) => ({
+          id,
+          tag,
+          state,
+          state_label,
+          updated_at,
+          ...(reason ? { reason } : {}),
+        }));
       } catch {}
     }
 
@@ -1069,12 +1076,35 @@ export async function buildWorkspaceOverview({
 
   const projects = [...projectMap.values()].map((group) => {
     group.conversations.sort(compareConv);
-    return group;
+    let intentsCount = 0;
+    let readyToMerge = 0;
+    let blocked = 0;
+    let waitingUser = 0;
+    for (const conv of group.conversations) {
+      for (const item of conv.intents ?? []) {
+        intentsCount += 1;
+        if (item.state === 'ready_to_merge') readyToMerge += 1;
+        else if (item.state === 'blocked') blocked += 1;
+        else if (item.state === 'waiting_user') waitingUser += 1;
+      }
+    }
+    return {
+      ...group,
+      summary: {
+        conversations: group.conversations.length,
+        intents: intentsCount,
+        ready_to_merge: readyToMerge,
+        blocked,
+        waiting_user: waitingUser,
+      },
+    };
   }).sort((a, b) => {
     if (a.project === '(未分组)') return 1;
     if (b.project === '(未分组)') return -1;
-    const aHot = a.conversations.some((c) => c.status === 'waiting' || c.status === 'running' || c.merge_health.status !== 'ok') ? 0 : 1;
-    const bHot = b.conversations.some((c) => c.status === 'waiting' || c.status === 'running' || c.merge_health.status !== 'ok') ? 0 : 1;
+    const aHot = (a.summary.waiting_user > 0 || a.summary.blocked > 0 || a.summary.ready_to_merge > 0 ||
+      a.conversations.some((c) => c.status === 'waiting' || c.status === 'running' || c.merge_health.status !== 'ok')) ? 0 : 1;
+    const bHot = (b.summary.waiting_user > 0 || b.summary.blocked > 0 || b.summary.ready_to_merge > 0 ||
+      b.conversations.some((c) => c.status === 'waiting' || c.status === 'running' || c.merge_health.status !== 'ok')) ? 0 : 1;
     if (aHot !== bHot) return aHot - bHot;
     const aMax = a.conversations[0]?.updated_at ?? 0;
     const bMax = b.conversations[0]?.updated_at ?? 0;
@@ -1167,6 +1197,7 @@ export async function listProjectConversations({
   query = '',
   stateDirectory = '',
   purposeStore = null,
+  intentStore = null,
   mergeHealthStore = null,
   aliases = null,
   ctx = null,
@@ -1174,6 +1205,7 @@ export async function listProjectConversations({
   dshHome = '',
   signal = undefined,
   revCountFn = gitRevCount,
+  isCommitInBranchFn = undefined,
 } = {}) {
   const { project, isGit } = findGitRoot(cwd || '');
   if (!project) {
@@ -1182,6 +1214,7 @@ export async function listProjectConversations({
   const overview = await buildWorkspaceOverview({
     stateDirectory,
     purposeStore,
+    intentStore,
     mergeHealthStore,
     aliases,
     ctx,
@@ -1189,6 +1222,7 @@ export async function listProjectConversations({
     dshHome,
     signal,
     revCountFn,
+    ...(isCommitInBranchFn ? { isCommitInBranchFn } : {}),
   });
   const targetKey = canonPathKey(project);
   const group = overview.projects.find((g) => g.project !== '(未分组)' && canonPathKey(g.project) === targetKey);
@@ -1217,6 +1251,12 @@ export async function listProjectConversations({
       ...(c.updated_at > 0 ? { updated_at_iso: new Date(c.updated_at).toISOString() } : {}),
       unmerged_commits: c.unmerged_commits,
       ...(c.parentId ? { parentId: c.parentId } : {}),
+      intents: (Array.isArray(c.intents) ? c.intents : []).map((i) => ({
+        id: i.id,
+        tag: i.tag,
+        state: i.state,
+        state_label: i.state_label,
+      })),
     })),
   };
 }

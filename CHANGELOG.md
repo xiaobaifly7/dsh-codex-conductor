@@ -2,6 +2,16 @@
 
 [English](#english)
 
+`0.9.253` 只读项目总览、跨会话目的继承与按目的合并加固：
+- 只读项目总览与跨会话目的继承：
+  - 客户端项目总览 UI：在输入框上方目的栏右侧新增“全部”按钮，点击按需打开只读项目总览弹窗（通过 `ReactDOM.createPortal` 挂载到 `document.body`，避免受宿主祖先 `transform`/`filter` 影响），在设置页内新增默认折叠的只读“项目总览”区块；按项目汇总 `待合并`、`受阻`、`等你` 计数，并展示受阻/等你原因与更新时间。
+  - 交接与派生目的继承：手动/自动交接（`handOver`）及对话派生（`codex_derive_session`）自动继承未完成、未作废的目的清单（逐字保留原话、编号、`depends_on` 过滤已完成前置、关联 `job_links`/`inherited_job_ids` 与继承态快照），并在首条交接/派生消息中注入“继承的目的清单”。
+  - `codex_conversations` 补齐同项目其他对话的目的摘要（`intents`：编号、标签、状态），仅作只读参考、不挂载到当前对话。
+- 按目的合并、槽位边界与派单护栏修复：
+  - 合并分支与级联加固：存在活跃槽位引用时 `mergeIntent` 保留目的分支，`mergeJobToIntent` 在目的分支已删时从主线重建；`afterReview` 对无未合并 `conv` 提交的历史每单任务按 `worktree_intent_branch` 路由；`codex_worktree` 的 `merge`/`close` 按拓扑依赖而非字典序级联下游目的（如 `I2` 合并后级联 `I10`）；无 `intent_id` 复用历史 `retained` 槽位时保留原 `conv` 分支。
+  - 状态与坏槽位扫描修复：`computeIntentState` 与 `buildSessionIntents` 将 `ahead: null`（git 异常）统一按未合并处理，并将目的分支与传统 `conv` 未合并提交计数相加；`verifyBrokenSlotContent` 缓存每目录祖先/realpath 并按 ~10ms 预算异步让出事件循环，保持删前 TOCTOU 复核；`canSkipRetainedUniqueBrokenSlotRescan` 在 `first_unique_file` 大小/mtime 或主仓 `HEAD` 变化时自动失效缓存。
+  - 三项审查必修项与派单目的护栏：复用保留槽位强制校验与目的归属一致（拒绝带 `intent_id` 复用历史 `conv` 槽位及跨目的复用）；`codex_intent(relink)` 拒绝改挂已有提交留在未合并 `conv/<tag>` 分支的历史任务（合入主线后放行）；`resolveDispatchIntentId` 仅在恰好存在 1 个未完成工作状态目的时自动挂上，唯一目的已完成或待合并时拒绝写入单漏传 `intent_id`（新需求先 `open`，确属补充显式传 `intent_id`）。
+
 `0.9.252` 按目的独立放行合并与坏槽位按内容核验回收：
 - 按目的放行合并（仅对带 `intent_id` 的单生效，旧单行为不变）：
   - 轻量目的分支（`refs/heads/intent/<convTag>/<intentId>`）：复用现有 `_j/<n>` 槽位池，不新建物理 worktree；支持按 `depends_on` 从未并入主线的有效前置目的拉出基线（自动过滤已作废前置），`mergeJobToIntent` 使用 `merge-tree` + `commit-tree` + CAS `update-ref` 并入目的分支并做历史改写与 `worktree_commit` 一致性校验。
@@ -420,6 +430,16 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.253` Read-only project overview, cross-session intent inheritance, and per-intent merge hardening:
+- Read-only project overview & cross-session intent inheritance:
+  - Client project overview UI: adds an on-demand "全部" button on the right side of the composer intents dock opening a read-only project overview modal mounted to `document.body` via `ReactDOM.createPortal` (immune to ancestor `transform`/`filter`), plus a default-collapsed read-only Project Overview section in the settings panel with per-project `ready_to_merge`/`blocked`/`waiting_user` summaries and reasons.
+  - Handover & session derivation inheritance: `handOver` (manual/auto) and `codex_derive_session` inherit unfinished, non-dropped intents with verbatim quotes, preserved IDs, filtered `depends_on`, `job_links`/`inherited_job_ids`, and an inherited intents section in the opening prompt.
+  - `codex_conversations` now includes read-only intent summaries (`id`, `tag`, `state`, `state_label`) for same-project peer conversations.
+- Per-intent merge, slot boundary, and dispatch guard fixes:
+  - Merge & cascade hardening: `mergeIntent` retains an intent branch referenced by active slots and `mergeJobToIntent` rebuilds a deleted intent branch from main; `afterReview` routes legacy per-job tasks without unmerged `conv` commits via `worktree_intent_branch`; `codex_worktree` merge/close cascades downstream intents topologically rather than lexicographically (`I10` after `I2`); reusing a legacy retained slot without `intent_id` preserves its `conv` branch.
+  - State & broken-slot scanning fixes: `computeIntentState`/`buildSessionIntents` treat `ahead: null` as unmerged and sum intent-branch ahead counts with legacy `conv` unmerged counts; `verifyBrokenSlotContent` caches per-dir ancestor/realpath lookups while yielding asynchronously; `canSkipRetainedUniqueBrokenSlotRescan` invalidates when `first_unique_file` stats or main `HEAD` change.
+  - Review must-fix boundaries & dispatch guard: enforces intent boundary on retained slot reuse (blocking `intent_id` reuse of legacy `conv` slots and cross-intent slot reuse); blocks `codex_intent(relink)` for legacy jobs with commits on unmerged `conv/<tag>`; updates `resolveDispatchIntentId` to auto-attach write dispatches only when exactly one working (not `done`/`ready_to_merge`/`dropped`) intent exists.
 
 `0.9.252` Per-intent merge gating & content-verified broken-slot reclaim:
 - Per-intent merge gating (applies only to jobs with `intent_id`; legacy jobs without `intent_id` keep unchanged behavior):

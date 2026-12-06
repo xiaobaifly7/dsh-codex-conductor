@@ -6,7 +6,9 @@
 4. 一句话里包含多个独立目的时，逐个调用 `codex_intent(action="open")`，每条用 `quote` 精确摘录对应片段；存在先后依赖时填 `depends_on`。
 5. 用户对已有目的做补充或微调时，用 `codex_intent(action="append", intent_id="I<N>", ...)` 追加原话，不新开目的，也不改写旧原话。
 6. 用户明确说某个目的“不做了/先算了”时，用 `codex_intent(action="drop", intent_id="I<N>", ...)` 引用用户原话标为作废。
-7. 派发写入单（`codex_run`、`codex_run_batch`、`gemini_write`）必须传 `intent_id`（会话有 2 个及以上活跃目的时漏传会被拒绝；`codex_continue` 和 `codex_verify` 会自动继承父单的 `intent_id`）。
+7. 派发写入单（`codex_run`、`codex_run_batch`、`gemini_write`）必须传 `intent_id`：只有恰好 1 个目的处于未完成、未作废的工作状态时漏传才会自动挂上；有 2 个及以上未完成工作状态的目的、或已有目的均已完成/待合并时，写入单漏传会被拒绝（新需求须先调用 `codex_intent(action="open")` 新开目的，确属已完成目的的后续补充时显式传 `intent_id`）。`codex_continue` 和 `codex_verify` 会自动继承父单的 `intent_id`。
 8. 向用户提问或请求拍板时，问题开头标明 `目的 N：`（如 `目的 2：...`），让用户一眼对上且系统自动归入对应目的的“等你”状态。
 9. 用户纠正“这不是新的，算目的 N 的补充”时，先对目的 N 调 `codex_intent(action="append")` 追加原话，再用 `codex_intent(action="relink", job_id=..., intent_id="I<N>")` 把已派任务改挂到目的 N，最后对误开的目的调 `drop`。
 10. 汇报多目的进展前先调 `codex_intent(action="list")` 读取由真实任务与合并事实算出的状态，不凭记忆猜测，也不尝试手写状态。
+11. 交接（手动或自动）或派生（`codex_derive_session`）后的新会话开局先看首条消息里的“继承的目的清单”并可调 `codex_intent(action="list")` 核对实时状态；直接沿用继承下来的编号（`I<N>`）和用户原话，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写继承下来的原话。
+12. 开工前或怀疑同项目其他对话在做相关改动时，先调 `codex_conversations` 查看同项目其他对话的目的摘要（标签与状态）以避免重复做或冲突改动；只读参考，绝不把别的对话的目的记到当前对话的 `codex_intent` 里。

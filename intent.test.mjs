@@ -15,7 +15,7 @@ import {
   intentEchoLine,
 } from './intent.mjs';
 import { createAliases, handOver } from './handover.mjs';
-import { createPurposeStore, buildWorkspaceOverview } from './purpose.mjs';
+import { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview } from './purpose.mjs';
 import { createPanelApi, PANEL_PATH } from './panel.mjs';
 import { apply } from './index.mjs';
 
@@ -784,15 +784,561 @@ test('HTTP GET /session/intents schema & validation, and /workspace/overview inc
     await assert.rejects(() => api('GET', `${PANEL_PATH}/session/intents`, { session_id: '../bad' }), (e) => e.status === 400);
     await assert.rejects(() => api('POST', `${PANEL_PATH}/session/intents`, {}, {}), (e) => e.status === 405);
 
-    // /workspace/overview includes intents summary [{ id, tag, state }] per conversation
+    // /workspace/overview includes enriched intents summary + project-level summary counts
     const overview = await api('GET', `${PANEL_PATH}/workspace/overview`, {});
     assert.equal(overview.projects.length, 1);
+    assert.deepEqual(overview.projects[0].summary, {
+      conversations: 1,
+      intents: 2,
+      ready_to_merge: 0,
+      blocked: 0,
+      waiting_user: 0,
+    });
     const conv = overview.projects[0].conversations.find((c) => c.session_id === 'session-api1');
     assert.ok(conv);
-    assert.deepEqual(conv.intents, [
-      { id: 'I1', tag: '接口写好', state: 'done' },
-      { id: 'I2', tag: '补单元测试', state: 'queued' },
-    ]);
+    assert.equal(conv.intents.length, 2);
+    assert.equal(conv.intents[0].id, 'I1');
+    assert.equal(conv.intents[0].tag, '接口写好');
+    assert.equal(conv.intents[0].state, 'done');
+    assert.equal(conv.intents[0].state_label, '完成');
+    assert.ok(typeof conv.intents[0].updated_at === 'string' && conv.intents[0].updated_at.length > 0);
+    assert.equal(conv.intents[1].id, 'I2');
+    assert.equal(conv.intents[1].tag, '补单元测试');
+    assert.equal(conv.intents[1].state, 'queued');
+    assert.equal(conv.intents[1].state_label, '排队');
+    assert.ok(typeof conv.intents[1].updated_at === 'string' && conv.intents[1].updated_at.length > 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildWorkspaceOverview populates intent reasons (blocked & waiting_user) and project summary counts (ready_to_merge, blocked, waiting_user)', async () => {
+  const root = makeTempDir('conductor-overview-intents-');
+  try {
+    const stateDir = path.join(root, 'state');
+    const dshHome = path.join(root, 'home');
+    const repo = path.join(root, 'repo-ov');
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(path.join(repo, '.git'), { recursive: true });
+
+    const purposeStore = createPurposeStore(stateDir);
+    const intentStore = createIntentStore(stateDir);
+    const mergeHealthStore = createMergeHealthStore(stateDir);
+
+    purposeStore.set('sess-ov-1', { purpose: '多目的进度梳理', project: repo });
+    const i1 = intentStore.open('sess-ov-1', {
+      utterance: { u: 'u1', text: '把项目总览接口先补齐', at: '2026-12-06T08:00:00.000Z' },
+      quote: '项目总览接口先补齐',
+      tag: '总览接口',
+    });
+    const i2 = intentStore.open('sess-ov-1', {
+      utterance: { u: 'u2', text: '合并分支的冲突处理一下', at: '2026-12-06T08:05:00.000Z' },
+      quote: '合并分支的冲突处理一下',
+      tag: '合并冲突处理',
+    });
+    const i3 = intentStore.open('sess-ov-1', {
+      utterance: { u: 'u3', text: '确认手机端默认折叠规则', at: '2026-12-06T08:10:00.000Z' },
+      quote: '确认手机端默认折叠规则',
+      tag: '确认折叠规则',
+    });
+
+    mergeHealthStore.recordIntentMerge(
+      'sess-ov-1',
+      { repo, base_branch: 'main' },
+      i2.id,
+      'intent/ov1/I2',
+      { status: 'conflict', reason: 'conflict', files: ['client.js'] },
+      '合并到主线时发生冲突（client.js）',
+    );
+
+    // Write projcache with active question targeting I3
+    const pcDir = path.join(dshHome, 'storages', 'session_projcache', 'sessions');
+    mkdirSync(pcDir, { recursive: true });
+    writeFileSync(path.join(pcDir, 'sess-ov-1.json'), JSON.stringify({
+      version: 7,
+      record: {
+        identity: { cwd: repo, createdAt: Date.parse('2026-12-06T08:00:00.000Z') },
+        rows: {
+          title: { val: '多目的进度梳理' },
+          workingDirectory: { val: repo },
+          userQuestions: {
+            val: {
+              questions: {
+                active: [{
+                  callId: 'q-ov-1',
+                  state: 'open',
+                  questions: [{ id: 'q1', header: '目的 3：手机端用底部抽屉还是弹窗？', question: '请选择展示方式' }],
+                }],
+                settled: [],
+              },
+            },
+          },
+          sessionListMetadata: { val: { blank: false, lastPromptAt: Date.parse('2026-12-06T08:15:00.000Z') } },
+        },
+      },
+    }));
+
+    const conductor = {
+      list: async (opts) => {
+        if (opts?.status === 'running') return { eof: true, next_offset: null, jobs: [] };
+        return {
+          eof: true,
+          next_offset: null,
+          jobs: [
+            {
+              job_id: '20261206-080200-111111',
+              status: 'completed',
+              verification_status: 'verified',
+              worktree_commit: 'abc111',
+              merged_to_main: false,
+              started_at: 1765008120,
+              updated_at: '2026-12-06T08:12:00.000Z',
+              context: { owner: 'sess-ov-1', write: true, intent_id: i1.id },
+            },
+            {
+              job_id: '20261206-080600-222222',
+              status: 'completed',
+              verification_status: 'verified',
+              worktree_commit: 'abc222',
+              merged_to_main: false,
+              started_at: 1765008360,
+              updated_at: '2026-12-06T08:13:00.000Z',
+              context: { owner: 'sess-ov-1', write: true, intent_id: i2.id },
+            },
+          ],
+        };
+      },
+    };
+
+    const overview = await buildWorkspaceOverview({
+      stateDirectory: stateDir,
+      purposeStore,
+      intentStore,
+      mergeHealthStore,
+      conductor,
+      dshHome,
+    });
+    assert.equal(overview.projects.length, 1);
+    const proj = overview.projects[0];
+    assert.deepEqual(proj.summary, {
+      conversations: 1,
+      intents: 3,
+      ready_to_merge: 1,
+      blocked: 1,
+      waiting_user: 1,
+    });
+    const conv = proj.conversations[0];
+    const byId = new Map(conv.intents.map((item) => [item.id, item]));
+    assert.equal(byId.get('I1').state, 'ready_to_merge');
+    assert.equal(byId.get('I1').state_label, '待合并');
+    assert.ok(typeof byId.get('I1').updated_at === 'string' && Number.isFinite(Date.parse(byId.get('I1').updated_at)));
+    assert.equal(byId.get('I1').reason, undefined);
+
+    assert.equal(byId.get('I2').state, 'blocked');
+    assert.equal(byId.get('I2').state_label, '受阻');
+    assert.match(byId.get('I2').reason, /冲突|client\.js/);
+
+    assert.equal(byId.get('I3').state, 'waiting_user');
+    assert.equal(byId.get('I3').state_label, '等你');
+    assert.match(byId.get('I3').reason, /底部抽屉还是弹窗/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('suggestion #6: buildSessionIntents treats ahead:null as unmerged and sums intent branch ahead with legacy conv unmerged count', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'conductor-suggestion-6-'));
+  try {
+    const stateDir = path.join(root, 'state');
+    const repoDir = path.join(root, 'repo');
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    const intentStore = createIntentStore(stateDir);
+    intentStore.open('session-s6', {
+      utterance: { u: 'u1', text: '实现功能并合并' },
+      quote: '实现功能并合并',
+      tag: '实现功能',
+    });
+    writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+      [`session-s6::${repoDir}`]: { repo: repoDir, branch: 'conv/s6', base_branch: 'main', status: 'open' },
+    }));
+
+    // 6a: intentBranchAheadFn returns ahead: null (git error) -> MUST stay ready_to_merge, NOT done!
+    const intentJob = {
+      job_id: 'j-intent-1',
+      status: 'completed',
+      verification_status: 'verified',
+      worktree_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      context: {
+        write: true,
+        routing: { intent_id: 'I1', worktree_repo: repoDir, worktree_intent_branch: 'intent/s6/I1' },
+      },
+    };
+    const resNullExists = await buildSessionIntents({
+      sessionId: 'session-s6',
+      stateDirectory: stateDir,
+      intentStore,
+      jobs: [intentJob],
+      activeQuestions: [],
+      intentBranchAheadFn: async () => ({ exists: true, ahead: null }),
+    });
+    assert.equal(resNullExists.intents[0].state, 'ready_to_merge', 'ahead:null with exists:true must be treated as unmerged (ready_to_merge), not done');
+
+    const resNullMissing = await buildSessionIntents({
+      sessionId: 'session-s6',
+      stateDirectory: stateDir,
+      intentStore,
+      jobs: [intentJob],
+      activeQuestions: [],
+      intentBranchAheadFn: async () => ({ exists: false, ahead: null }),
+    });
+    assert.equal(resNullMissing.intents[0].state, 'ready_to_merge', 'ahead:null with exists:false (rev-parse error) must be treated as unmerged, not done');
+
+    // 6b: intent has BOTH intent branch (ahead: 0) AND an unmerged legacy conv commit (isCommitInBranch=false) ->
+    // counts MUST sum instead of intent branch ahead:0 overwriting legacy unmergedCount!
+    const legacyConvJob = {
+      job_id: 'j-legacy-1',
+      status: 'completed',
+      verification_status: 'verified',
+      worktree_commit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      context: {
+        write: true,
+        routing: { intent_id: 'I1', worktree_repo: repoDir },
+      },
+    };
+    const resMixed = await buildSessionIntents({
+      sessionId: 'session-s6',
+      stateDirectory: stateDir,
+      intentStore,
+      jobs: [intentJob, legacyConvJob],
+      activeQuestions: [],
+      intentBranchAheadFn: async () => ({ exists: true, ahead: 0 }),
+      isCommitInBranchFn: async (_repo, commit) => commit !== legacyConvJob.worktree_commit,
+    });
+    assert.equal(resMixed.intents[0].state, 'ready_to_merge', 'legacy conv unmerged commit must NOT be overwritten by intentBranch ahead=0');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('handOver (manual & auto) inherits only unfinished non-dropped intents with verbatim quotes, IDs, job_links, and brief section', async () => {
+  for (const origin of ['panel', 'auto']) {
+    const dir = makeTempDir(`conductor-handover-filter-${origin}-`);
+    try {
+      const aliases = createAliases(dir);
+      writeFileSync(path.join(dir, 'handover.json'), JSON.stringify({ links: {} }));
+      const purposeStore = createPurposeStore(dir);
+      const intentStore = createIntentStore(dir);
+
+      const q1 = '先把旧脚本跑通验收';
+      const q2 = '登录接口提速到 200ms 以内，保留原日志格式';
+      const q3 = '废弃的老导出按钮不要了';
+      const q4 = '等接口提速后补全压测脚本';
+
+      const i1 = intentStore.open('session-from', {
+        utterance: { u: 'u1', text: q1, at: '2026-12-06T09:00:00.000Z' },
+        quote: q1,
+        tag: '旧脚本验收',
+      });
+      const i2 = intentStore.open('session-from', {
+        utterance: { u: 'u2', text: q2, at: '2026-12-06T09:05:00.000Z' },
+        quote: q2,
+        tag: '登录接口提速',
+      });
+      const i3 = intentStore.open('session-from', {
+        utterance: { u: 'u3', text: q3, at: '2026-12-06T09:06:00.000Z' },
+        quote: q3,
+        tag: '老导出按钮',
+      });
+      intentStore.drop('session-from', {
+        utterance: { u: 'u4', text: '算了老导出按钮不做了', at: '2026-12-06T09:07:00.000Z' },
+        intent_id: i3.id,
+        quote: '老导出按钮不做了',
+      });
+      const i4 = intentStore.open('session-from', {
+        utterance: { u: 'u5', text: q4, at: '2026-12-06T09:10:00.000Z' },
+        quote: q4,
+        tag: '补全压测脚本',
+        depends_on: [i1.id, i2.id],
+      });
+      intentStore.relink('session-from', { job_id: '20261206-090100-done01', intent_id: i1.id });
+      intentStore.relink('session-from', { job_id: '20261206-090800-rew002', intent_id: i2.id });
+
+      const jobs = [
+        {
+          job_id: '20261206-090100-done01',
+          status: 'completed',
+          verification_status: 'verified',
+          merged_to_main: true,
+          started_at: 1765011660,
+          context: { owner: 'session-from', write: true },
+        },
+        {
+          job_id: '20261206-090800-rew002',
+          status: 'completed',
+          verification_status: 'needs_changes',
+          started_at: 1765012080,
+          context: { owner: 'session-from', write: true },
+        },
+      ];
+
+      const delivered = [];
+      const agentsMap = new Map();
+      const makeAgent = (id, title) => ({
+        id,
+        status: 'idle',
+        session: {
+          header: { id, cwd: 'F:/demo-handover' },
+          log: [{ type: 'session/title', data: { title } }],
+        },
+      });
+      agentsMap.set('session-from', makeAgent('session-from', '登录性能优化'));
+
+      const controller = {
+        resolveAgent: async (id) => ({ agent: agentsMap.get(id) }),
+        create: async () => {
+          const to = 'session-to';
+          agentsMap.set(to, makeAgent(to, ''));
+          return { sessionId: to };
+        },
+        rename: async () => {},
+        prompt: async (req) => { delivered.push(req); return {}; },
+      };
+      const ctx = {
+        get: (name) => ({
+          sessionController: controller,
+          agents: agentsMap,
+          goals: { get: () => null },
+          sessionQuery: { readSession: async () => ({ header: {}, events: [] }) },
+        })[name],
+      };
+
+      const res = await handOver(ctx, {
+        aliases,
+        purposeStore,
+        intentStore,
+        directory: dir,
+        sessionJobs: async () => jobs,
+        pendingOf: () => ({ unverified: [], needsChanges: ['20261206-090800-rew002'], unreviewed: [], running: [] }),
+        since: 0,
+        deliverWaitMs: 50,
+      }, { from: 'session-from', origin, requestedAt: new Date().toISOString() });
+
+      assert.equal(res.status, 'handed_over');
+      assert.equal(res.steps.intents, 'inherited');
+
+      // 1. Only I2 (reworking) and I4 (queued) are inherited; I1 (done) and I3 (dropped) are excluded
+      const inherited = intentStore.get('session-to');
+      assert.deepEqual(inherited.intents.map((x) => x.id), ['I2', 'I4']);
+      assert.equal(inherited.intents[0].verbatim[0].quote, q2);
+      assert.equal(inherited.intents[1].verbatim[0].quote, q4);
+      // I1 was done so it is stripped from I4.depends_on, while unfinished I2 stays
+      assert.deepEqual(inherited.intents[1].depends_on, ['I2']);
+      assert.equal(inherited.job_links['20261206-090800-rew002'], 'I2');
+
+      // 2. Opening a new intent in successor gets I5 (never reuses dropped/done IDs I1..I4)
+      const i5 = intentStore.open('session-to', {
+        utterance: { u: 'u1', text: '再顺便加个监控指标', at: '2026-12-06T09:20:00.000Z' },
+        quote: '加个监控指标',
+        tag: '监控指标',
+      }, { aliases });
+      assert.equal(i5.id, 'I5');
+
+      // 3. Delivered handover brief shows the inherited intents list verbatim so planner sees it on turn 1
+      assert.equal(delivered.length, 1);
+      const briefText = delivered[0].content[0].text;
+      assert.match(briefText, /## 继承的目的清单（未完成、未作废）/);
+      assert.ok(briefText.includes('I2｜登录接口提速'), briefText);
+      assert.ok(briefText.includes(q2), 'brief must contain verbatim quote for I2');
+      assert.ok(briefText.includes('I4｜补全压测脚本'), briefText);
+      assert.ok(briefText.includes(q4), 'brief must contain verbatim quote for I4');
+      assert.ok(!briefText.includes('I1｜旧脚本验收'), 'done intent I1 must not be listed as inherited');
+      assert.ok(!briefText.includes('I3｜老导出按钮'), 'dropped intent I3 must not be listed as inherited');
+
+      // 4. /session/intents on successor computes live states with inherited jobs
+      const snap = await buildSessionIntents({
+        sessionId: 'session-to',
+        stateDirectory: dir,
+        intentStore,
+        aliases,
+        conductor: { list: async () => ({ eof: true, next_offset: null, jobs }) },
+      });
+      const byId = new Map(snap.intents.map((x) => [x.id, x]));
+      assert.equal(byId.get('I2').state, 'reworking');
+      assert.equal(byId.get('I2').job_counts.needs_changes, 1);
+      assert.equal(byId.get('I4').state, 'queued');
+      assert.equal(byId.has('I1'), false);
+      assert.equal(byId.has('I3'), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('suggestion #9: resolveDispatchIntentId rejects auto-attach to done or ready_to_merge sole intent and auto-attaches only to single working intent', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'conductor-suggestion-9-'));
+  try {
+    const stateDir = path.join(root, 'state');
+    const workDir = path.join(root, 'work');
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(path.join(workDir, 'src.md'), '# source\n');
+
+    const tools = new Map();
+    const dispatched = [];
+    const jobsById = new Map();
+    let jobSeq = 0;
+
+    const runner = async (_cfg, argv, opts = {}) => {
+      const cmd = argv[0];
+      if (cmd === 'start') {
+        const payload = JSON.parse(opts.stdin || '{}');
+        const id = `20261206-19000${++jobSeq}-s9000${jobSeq}`;
+        dispatched.push({ id, payload, context: payload.context });
+        const job = {
+          job_id: id,
+          status: 'running',
+          execution_status: 'running',
+          verification_status: 'unreviewed',
+          cwd: workDir,
+          context: payload.context,
+        };
+        jobsById.set(id, job);
+        return { status: 'started', job_id: id, thread_id: `th-${id}` };
+      }
+      if (cmd === 'list') {
+        return { status: 'completed', jobs: [...jobsById.values()], total: jobsById.size, eof: true };
+      }
+      if (cmd === 'status') {
+        const id = argv[1];
+        return jobsById.get(id) ?? { status: 'failed', error_kind: 'unknown_job', job_id: id };
+      }
+      return { status: 'completed', jobs: [] };
+    };
+
+    const ctx = {
+      tools: {
+        register: (def) => { tools.set(def.name, def); return () => tools.delete(def.name); },
+        guard: () => () => {},
+      },
+      on: () => () => {},
+      effect: () => () => {},
+      inject: () => () => {},
+      logger: { info: () => {}, warn: () => {} },
+      get: (name) => {
+        if (name === 'sessions') return new Map([['session-s9', { header: { id: 'session-s9', cwd: workDir } }]]);
+        return undefined;
+      },
+    };
+
+    apply(ctx, {
+      stateDir,
+      workspaces: [workDir],
+      closeoutGuard: false,
+      autoVerify: 'off',
+      taskBriefGuard: 'off',
+      gemini: { command: 'C:\\Users\\fixture\\AppData\\Local\\agy\\bin\\agy.exe' },
+    }, runner);
+
+    const intentTool = tools.get('codex_intent');
+    const runTool = tools.get('codex_run');
+    const geminiWriteTool = tools.get('gemini_write');
+    const log = [
+      userEvent('先把导出脚本跑通，之后再补界面按钮', { time: Date.parse('2026-12-06T10:00:00Z') }),
+    ];
+    const exec = { agent: { id: 'session-s9', session: { header: { id: 'session-s9', cwd: workDir }, log } } };
+
+    // Open sole intent I1 and complete+verify its job so I1 reaches state='done'.
+    await intentTool.execute({ action: 'open', quote: '先把导出脚本跑通', tag: '导出脚本跑通' }, exec);
+    const run1 = await runTool.execute({
+      task: '实现导出脚本并运行验证输出文件',
+      acceptance: ['脚本能够正常运行并生成导出文件'],
+      write: true,
+      cwd: workDir,
+    }, exec);
+    assert.equal(dispatched[0].context.routing.intent_id, 'I1');
+
+    const j1 = jobsById.get(run1.job_id);
+    j1.status = 'completed';
+    j1.execution_status = 'completed';
+    j1.verification_status = 'verified';
+    j1.merged_to_main = true;
+
+    // 9a: Sole intent I1 is now 'done' -> write codex_run without intent_id MUST be rejected!
+    await assert.rejects(
+      () => runTool.execute({
+        task: '顺手把另一个无关功能也改了',
+        acceptance: ['改动生效'],
+        write: true,
+        cwd: workDir,
+      }, exec),
+      (err) => err.message.includes('I1') && err.message.includes('codex_intent') && err.message.includes('open') && err.message.includes('intent_id'),
+      'write dispatch without intent_id must be rejected when the sole intent is done',
+    );
+
+    // gemini_write without intent_id must also be rejected when sole intent is done.
+    await assert.rejects(
+      () => geminiWriteTool.execute({
+        prompt: '把改动整理成一篇清晰文档',
+        sources: ['src.md'],
+        output: 'out.md',
+        cwd: workDir,
+      }, exec),
+      (err) => err.message.includes('I1') && err.message.includes('codex_intent') && err.message.includes('intent_id'),
+    );
+
+    // Read-only codex_run without intent_id is allowed and must NOT auto-attach to done I1.
+    const readRes = await runTool.execute({
+      task: '检查导出脚本文档现状',
+      acceptance: ['列出当前文件状态'],
+      write: false,
+      cwd: workDir,
+    }, exec);
+    assert.ok(readRes.job_id);
+    assert.equal(dispatched[dispatched.length - 1].context?.routing?.intent_id, undefined, 'read-only run must not auto-attach to done intent');
+
+    // Explicit intent_id="I1" is still allowed for intentional follow-up on done intent.
+    const explicitRes = await runTool.execute({
+      task: '补充导出脚本的边界处理',
+      acceptance: ['边界处理生效'],
+      write: true,
+      intent_id: 'I1',
+      cwd: workDir,
+    }, exec);
+    assert.ok(explicitRes.job_id);
+    assert.equal(dispatched[dispatched.length - 1].context.routing.intent_id, 'I1');
+    // Finish explicit follow-up job too, and mark it unmerged so I1 is 'ready_to_merge'.
+    const jExplicit = jobsById.get(explicitRes.job_id);
+    jExplicit.status = 'completed';
+    jExplicit.execution_status = 'completed';
+    jExplicit.verification_status = 'verified';
+    jExplicit.worktree_commit = 'cccccccccccccccccccccccccccccccccccccccc';
+    jExplicit.merged_to_main = false;
+
+    // 9b: Sole intent I1 is 'ready_to_merge' -> write codex_run without intent_id MUST also be rejected!
+    await assert.rejects(
+      () => runTool.execute({
+        task: '开始做另一项新功能',
+        acceptance: ['新功能生效'],
+        write: true,
+        cwd: workDir,
+      }, exec),
+      (err) => err.message.includes('I1') && err.message.includes('codex_intent') && err.message.includes('intent_id'),
+      'write dispatch without intent_id must be rejected when sole intent is ready_to_merge',
+    );
+
+    // 9c: Mark I1 done again and open I2 (queued = working) -> exactly 1 working intent (I2), so auto-attaches to I2!
+    jExplicit.merged_to_main = true;
+    await intentTool.execute({ action: 'open', source_utterance: 'u1', quote: '之后再补界面按钮', tag: '补界面按钮' }, exec);
+    const runI2 = await runTool.execute({
+      task: '补充界面按钮布局调整',
+      acceptance: ['按钮布局生效'],
+      write: true,
+      cwd: workDir,
+    }, exec);
+    assert.ok(runI2.job_id);
+    assert.equal(dispatched[dispatched.length - 1].context.routing.intent_id, 'I2', 'when I1 is done and only I2 is working, auto-attach must pick I2');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
