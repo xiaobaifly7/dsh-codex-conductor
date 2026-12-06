@@ -1,6 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -2458,6 +2458,8 @@ function perJobHarness({ config = {}, stateJobs = new Map(), hooks = {} } = {}) 
   const tools = {};
   const handlers = {};
   const calls = [];
+  const warnings = [];
+  const infos = [];
   let guard;
   let seq = stateJobs.size;
   const run = async (_cfg, argv, options = {}) => {
@@ -2557,7 +2559,7 @@ function perJobHarness({ config = {}, stateJobs = new Map(), hooks = {} } = {}) 
   try {
     apply({
       tools: { register(tool) { tools[tool.name] = tool; }, guard(fn) { guard = fn; } },
-      logger: { warn() {} },
+      logger: { warn(msg) { warnings.push(String(msg)); }, info(msg) { infos.push(String(msg)); } },
       on(event, fn) { handlers[event] = fn; },
       get() {},
     }, {
@@ -2570,7 +2572,7 @@ function perJobHarness({ config = {}, stateJobs = new Map(), hooks = {} } = {}) 
     if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = previousLocalAppData;
   }
-  return { tools, calls, stateJobs, guard: (c) => guard?.(c), execute: (c, next) => handlers['tools/execute']?.(c, next) };
+  return { tools, calls, stateJobs, warnings, infos, guard: (c) => guard?.(c), execute: (c, next) => handlers['tools/execute']?.(c, next) };
 }
 
 test('perJob T1 & T7: perJob=true runs disjoint writes in separate _j slots and auto-merges cleanly; perJob=false keeps legacy behavior', async () => {
@@ -4521,6 +4523,105 @@ test('review195 #2 (ba679ec4 & conv/d70d85ff): mergeConversation checks each del
   }
 });
 
+test('perJob broken slot (all hardlinks): reconcileJobSlots cleans missing-.git slot, keeps repo originals & sibling worktree intact, clears merge_health, and unblocks conv->main merge', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-broken-hl-');
+  try {
+    const stateDir = path.join(base, 'state');
+    writeFileSync(path.join(root, '.gitignore'), '*.bin\n*.asar\n');
+    mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+    mkdirSync(path.join(root, '409-work', 'gates-before-r2'), { recursive: true });
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before-r2', 'config.yaml'), 'tracked: 2\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'orig-asar-1\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before-r2', 'app.asar'), 'orig-asar-2\n');
+    git(root, 'add', '.gitignore', '409-work/gates-before/config.yaml', '409-work/gates-before-r2/config.yaml');
+    git(root, 'commit', '-q', '-m', 'ignore asar with tracked siblings');
+
+    const caller = { agent: { id: 'session-br000001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    // 1. Run two write jobs concurrently so _j/1 and _j/2 both exist; complete j1 (verified) and keep j2 running as sibling.
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const r2 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'merged-from-j1\n');
+    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'j1');
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    // Complete j2 cleanly too so only _j/1 will be broken while _j/2 stays a healthy idle sibling worktree.
+    const j2 = h.stateJobs.get(r2.job_id);
+    writeFileSync(path.join(j2.cwd, 'src', 'b.txt'), 'merged-from-j2\n');
+    git(j2.cwd, 'add', '-A'); git(j2.cwd, 'commit', '-q', '-m', 'j2');
+    j2.status = 'completed'; j2.execution_status = 'completed'; j2.verification_status = 'verified';
+    j2.worktree_commit = git(j2.cwd, 'rev-parse', 'HEAD').trim();
+    j2.files_changed = [{ path: 'src/b.txt' }]; j2.structured = report();
+    await h.tools.codex_status.execute({ job_id: j2.job_id }, caller);
+
+    // 2. Break _j/1 into half-deleted state: remove .git & all tracked files, leaving ONLY hardlinked app.asar files,
+    // while .git/worktrees/1 metadata still exists and job-worktrees.json records _j/1 as retained(ignored_clash).
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const k2 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/2');
+    const slot1Path = data.slots[k1].path;
+    const slot2Path = data.slots[k2].path;
+    const meta1 = path.join(root, '.git', 'worktrees', '1');
+    const meta2 = path.join(root, '.git', 'worktrees', '2');
+    assert.equal(existsSync(meta1), true);
+    assert.equal(existsSync(meta2), true);
+
+    rmSync(path.join(slot1Path, '.git'), { force: true });
+    rmSync(path.join(slot1Path, '.gitignore'), { force: true });
+    rmSync(path.join(slot1Path, 'src'), { recursive: true, force: true });
+    rmSync(path.join(slot1Path, '409-work', 'gates-before', 'config.yaml'), { force: true });
+    rmSync(path.join(slot1Path, '409-work', 'gates-before-r2', 'config.yaml'), { force: true });
+    assert.equal(lstatSync(path.join(slot1Path, '409-work')).isSymbolicLink(), false, '409-work must be a real dir');
+    assert.equal(existsSync(path.join(slot1Path, '.git')), false);
+    assert.equal(existsSync(path.join(slot1Path, '409-work', 'gates-before', 'app.asar')), true);
+    assert.equal(existsSync(path.join(slot1Path, '409-work', 'gates-before-r2', 'app.asar')), true);
+
+    data.slots[k1] = {
+      ...data.slots[k1],
+      status: 'retained',
+      retained_reason: 'ignored_clash',
+      merge_status: 'merged',
+      owner: 'j-broken01',
+      job_id: j1.job_id,
+      branch: null,
+    };
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    // 3. Trigger reconcileJobSlots via codex_worktree status.
+    await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+
+    // _j/1 directory, metadata, job-worktrees record, and merge-health entry must all be cleanly removed.
+    assert.equal(existsSync(slot1Path), false, 'broken hardlink-only slot directory must be removed');
+    assert.equal(existsSync(meta1), false, 'broken slot .git/worktrees/1 metadata must be removed');
+    assert.equal(existsSync(slot2Path), true, 'sibling slot _j/2 directory must stay untouched');
+    assert.equal(existsSync(meta2), true, 'sibling slot .git/worktrees/2 metadata must stay untouched');
+    assert.equal(readFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'utf8'), 'orig-asar-1\n');
+    assert.equal(readFileSync(path.join(root, '409-work', 'gates-before-r2', 'app.asar'), 'utf8'), 'orig-asar-2\n');
+
+    const afterSlots = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots);
+    assert.equal(afterSlots.find(s => s.slot_id === '_j/1'), undefined, 'cleaned slot record must be removed');
+    assert.ok(afterSlots.find(s => s.slot_id === '_j/2'), 'sibling slot record must remain');
+
+    const healthFile = path.join(stateDir, 'merge-health.json');
+    const health = existsSync(healthFile) ? JSON.parse(readFileSync(healthFile, 'utf8')) : { entries: {} };
+    assert.equal(Object.values(health.entries).find(e => e.slot_id === '_j/1'), undefined, 'merge-health entry for _j/1 must be cleared');
+
+    // 4. conv->main merge must now succeed unblocked!
+    const merged = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+    assert.equal(merged.worktrees[0].status, 'merged', `expected conv->main merged after broken slot cleanup, got: ${JSON.stringify(merged)}`);
+    assert.equal(readFileSync(path.join(root, 'src', 'a.txt'), 'utf8'), 'merged-from-j1\n');
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
 test('review195 #1 (perJob=false): conversationWorktree restores tracked files after unlinking legacy overlapping junction so next write job sees clean worktree', async () => {
   const { symlinkSync } = await import('node:fs');
   const { base, root, git } = await makeTempGitRepo('conductor-r195-conv-restore-');
@@ -4571,6 +4672,91 @@ test('review195 #1 (perJob=false): conversationWorktree restores tracked files a
     } finally {
       rmSync(lockFile, { force: true });
     }
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('perJob broken slot (non-hardlink file): reconcileJobSlots keeps retained, deletes nothing, and writes reason to logs and merge_health', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-broken-nonhl-');
+  try {
+    const stateDir = path.join(base, 'state');
+    writeFileSync(path.join(root, '.gitignore'), '*.bin\n*.asar\n');
+    mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+    mkdirSync(path.join(root, '409-work', 'gates-before-r2'), { recursive: true });
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before-r2', 'config.yaml'), 'tracked: 2\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'orig-asar-1\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before-r2', 'app.asar'), 'orig-asar-2\n');
+    git(root, 'add', '.gitignore', '409-work/gates-before/config.yaml', '409-work/gates-before-r2/config.yaml');
+    git(root, 'commit', '-q', '-m', 'ignore asar with tracked siblings');
+
+    const caller = { agent: { id: 'session-br000002-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'merged-from-j1\n');
+    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'j1');
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    // Break _j/1: remove .git & tracked files; keep gates-before/app.asar as hardlink,
+    // but replace gates-before-r2/app.asar with an independent non-hardlinked file (different file ID)!
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const slot1Path = data.slots[k1].path;
+    const meta1 = path.join(root, '.git', 'worktrees', '1');
+    const slotAsar1 = path.join(slot1Path, '409-work', 'gates-before', 'app.asar');
+    const slotAsar2 = path.join(slot1Path, '409-work', 'gates-before-r2', 'app.asar');
+
+    rmSync(path.join(slot1Path, '.git'), { force: true });
+    rmSync(path.join(slot1Path, '.gitignore'), { force: true });
+    rmSync(path.join(slot1Path, 'src'), { recursive: true, force: true });
+    rmSync(path.join(slot1Path, '409-work', 'gates-before', 'config.yaml'), { force: true });
+    rmSync(path.join(slot1Path, '409-work', 'gates-before-r2', 'config.yaml'), { force: true });
+    assert.equal(lstatSync(path.join(slot1Path, '409-work')).isSymbolicLink(), false, '409-work must be a real dir');
+    rmSync(slotAsar2, { force: true });
+    writeFileSync(slotAsar2, 'INDEPENDENT-NON-HARDLINK-CONTENT\n');
+
+    data.slots[k1] = {
+      ...data.slots[k1],
+      status: 'retained',
+      retained_reason: 'ignored_clash',
+      merge_status: 'merged',
+      owner: 'j-broken02',
+      job_id: j1.job_id,
+      branch: null,
+    };
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    // Trigger reconcileJobSlots via codex_worktree status.
+    await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+
+    // MUST stay retained and MUST NOT delete a single file, dir, or metadata!
+    const afterSlot1 = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots).find(s => s.slot_id === '_j/1');
+    assert.equal(afterSlot1?.status, 'retained', 'slot with non-hardlink file must stay retained');
+    assert.equal(afterSlot1?.retained_reason, 'broken_slot_non_hardlink', `expected broken_slot_non_hardlink, got: ${JSON.stringify(afterSlot1)}`);
+    assert.equal(existsSync(slotAsar1), true, 'hardlinked app.asar #1 must NOT be deleted when another file is non-hardlink');
+    assert.equal(existsSync(slotAsar2), true, 'non-hardlinked app.asar #2 must NOT be deleted');
+    assert.equal(readFileSync(slotAsar2, 'utf8'), 'INDEPENDENT-NON-HARDLINK-CONTENT\n');
+    assert.equal(existsSync(meta1), true, '.git/worktrees/1 metadata must NOT be deleted');
+    assert.equal(readFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'utf8'), 'orig-asar-1\n');
+    assert.equal(readFileSync(path.join(root, '409-work', 'gates-before-r2', 'app.asar'), 'utf8'), 'orig-asar-2\n');
+
+    // Logs AND merge-health.json must both explicitly explain the reason and offending file.
+    assert.match(h.warnings.join('\n'), /_j\/1.*409-work\/gates-before-r2\/app\.asar|409-work\/gates-before-r2\/app\.asar.*_j\/1/,
+      `warnings must record slot and non-hardlink file, got: ${JSON.stringify(h.warnings)}`);
+    const health = JSON.parse(readFileSync(path.join(stateDir, 'merge-health.json'), 'utf8'));
+    const healthEntry = Object.values(health.entries).find(e => e.slot_id === '_j/1');
+    assert.ok(healthEntry, 'merge-health.json must retain entry for _j/1');
+    assert.equal(healthEntry.status, 'retained');
+    assert.equal(healthEntry.reason, 'broken_slot_non_hardlink');
+    assert.ok(healthEntry.files.includes('409-work/gates-before-r2/app.asar'), `merge-health files must include offending file: ${JSON.stringify(healthEntry)}`);
+    assert.match(healthEntry.message, /硬链接|409-work\/gates-before-r2\/app\.asar/);
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
