@@ -43,7 +43,7 @@ const {
   repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
   acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, findJunctionEscapes, gitRun, jobWorktreeStatus,
   listRegisteredJobWorktrees, mergeJobToConv, pruneStaleJunctions, rawFsStatus, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath,
-  serializeReportForMention, slotState, syncIgnored, withinReal,
+  slotState, syncIgnored, withinReal,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
@@ -6444,16 +6444,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const writableRoots = Array.isArray(jobValue?.task_options?.writable_roots) && jobValue.task_options.writable_roots.length
       ? jobValue.task_options.writable_roots
       : (Array.isArray(slot?.writable_roots) ? slot.writable_roots : []);
-    const taskText = [
-      jobValue?.context?.task ?? slot?.task_text ?? '',
-      ...(Array.isArray(jobValue?.context?.acceptance) ? jobValue.context.acceptance : []),
-    ].filter(Boolean).join('\n');
-    const reportText = [
-      serializeReportForMention(jobValue?.structured ?? jobValue?.report),
-      typeof jobValue?.final_message === 'string' ? jobValue.final_message : '',
-      serializeReportForMention(jobValue?.files_changed),
-    ].filter(Boolean).join('\n');
-    return { scope, writableRoots, taskText, reportText };
+    const cwd = jobValue?.cwd || slot?.cwd || slot?.path;
+    return { scope, writableRoots, cwd };
   };
   // 仅当槽位唯一保留原因是 ignored_clash，且同时满足全部实时 git 不变量时，才不阻塞对话分支并回 main；
   // 任一条件读不到或出错一律 fail-closed 按阻塞处理：
@@ -6830,9 +6822,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         commit: reuseSlot?.commit ?? null,
         verify_job_ids: [],
         links: acq.links ?? [],
-        scope: Array.isArray(args.scope) ? [...args.scope] : [],
-        writable_roots: Array.isArray(args.writable_roots) ? [...args.writable_roots] : [],
-        task_text: typeof originalTask === 'string' ? originalTask.slice(0, 4000) : '',
+        cwd: relocate(cwd, convEntry.path, acq.path),
+        scope: Array.isArray(args.scope) ? args.scope.map(p => relocate(p, convEntry.path, acq.path)) : [],
+        writable_roots: Array.isArray(args.writable_roots) ? args.writable_roots.map(p => relocate(p, convEntry.path, acq.path)) : [],
         retained_reason: '',
         retained_detail: null,
         conflict_files: [],
@@ -7915,8 +7907,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     return jobs;
   }
-  // 对话 worktree 复用前重判并拆除过期 junction（覆盖 perJob=false 模式：建好以后原忽略目录出现被跟踪文件的情况）。
-  async function refreshConversationWorktreeLinks(found) {
+  // 对话 worktree 复用前重判并拆除过期插件 junction，并立刻用 git checkout HEAD -- 恢复重叠的被跟踪文件；
+  // 恢复失败时停止这次复用，把对话 worktree 标为 needs_manual_review 并记入 merge-health。
+  async function refreshConversationWorktreeLinks(found, owner) {
     const entry = found?.entry;
     if (!entry || entry.status !== 'open' || !entry.repo || !entry.path) return entry;
     if (!existsSync(entry.path) || !existsSync(path.join(entry.repo, '.git'))) return entry;
@@ -7925,9 +7918,31 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         targetRefs: [entry.branch, 'HEAD', 'WORKTREE_HEAD'].filter(Boolean),
         checkMainRepo: true,
         cacheMs: 0,
+        logger: ctx.logger,
       }),
-    ).catch(() => null);
+    ).catch(error => ({ ok: false, restoreFailed: true, restoreError: error?.message || String(error), failedPaths: [] }));
     if (!pruned) return entry;
+    if (!pruned.ok) {
+      const files = Array.isArray(pruned.failedPaths) ? pruned.failedPaths : [];
+      const errMsg = pruned.restoreError || '拆旧 junction 后恢复被跟踪文件失败';
+      const flagged = saveWorktree(found.key, {
+        ...entry,
+        ...(Array.isArray(pruned.links) ? { links: pruned.links } : {}),
+        status: 'needs_manual_review',
+        manual_review_reason: 'junction_restore_failed',
+        manual_review_files: files,
+        manual_review_error: errMsg,
+      });
+      if (owner) {
+        mergeHealthStore.recordConversationMerge(
+          owner,
+          flagged,
+          { status: 'blocked', reason: 'junction_restore_failed', files, count: files.length, message: errMsg },
+          `对话 worktree ${entry.path} 拆除过期 junction 后恢复被跟踪文件失败（${errMsg}），已标为需要人工处理。`,
+        );
+      }
+      throw new Error(`codex_run: 对话 worktree ${entry.path} 拆除过期 junction 后恢复被跟踪文件失败（${errMsg}），已停止复用并标为需要人工处理。`);
+    }
     if (JSON.stringify(pruned.links ?? []) !== JSON.stringify(entry.links ?? [])) {
       return saveWorktree(found.key, { ...entry, links: pruned.links });
     }
@@ -7939,7 +7954,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 续接、返工的单 cwd 已经在本对话的 worktree 里：不用换路径，但要带上 worktree，runner 才会提交。
     const inside = openWorktrees(owner).find(({ entry }) => withinReal(cwd, entry.path));
     if (inside) {
-      const latestEntry = args.write === true ? await refreshConversationWorktreeLinks(inside) : inside.entry;
+      const latestEntry = args.write === true ? await refreshConversationWorktreeLinks(inside, owner) : inside.entry;
       return { args, cwd, worktree: latestEntry, repo: latestEntry.repo, line: `本单在本对话的 worktree ${latestEntry.path} 里执行。` };
     }
     const scoped = (args.scope ?? []).filter(p => typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/)/.test(p));
@@ -7983,10 +7998,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         : before?.reason === entry.reason ? undefined : `本对话在原目录 ${repo} 工作，不开 worktree：${entry.reason}。`;
     }
     let { entry } = found;
+    if (entry.status === 'needs_manual_review') {
+      throw new Error(`codex_run: 对话 worktree ${entry.path} 已标记为需要人工处理（${entry.manual_review_reason || 'manual_review'}${entry.manual_review_error ? `：${entry.manual_review_error}` : ''}），停止复用。`);
+    }
     if (entry.status !== 'open') return line ? { line } : undefined;
     if (!existsSync(entry.path)) return { line: `本对话的 worktree ${entry.path} 已不存在，本单在原目录执行；用 codex_worktree 查看。` };
     if (args.write === true && !line) {
-      entry = await refreshConversationWorktreeLinks(found);
+      entry = await refreshConversationWorktreeLinks(found, owner);
     }
     const move = (p) => relocate(p, repo, entry.path);
     const rewritten = { ...args, ...(args.cwd ? { cwd: move(args.cwd) } : {}), task: relocateText(args.task, repo, entry.path),
@@ -8010,6 +8028,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         staged_changes: '原目录暂存区有未提交的改动，git 不允许这时合并，没有合并；请用户提交或撤下暂存后用 codex_worktree action=merge 重试。',
         checkout_dirty_overlap: `原目录里这些文件有未提交的改动或同名的未跟踪文件，和本次合并重叠，没有合并：${files(result)}。请用户提交或移走后用 codex_worktree action=merge 重试。`,
         unexpected_deletions: `要并入的提交包含超出 scope 的被跟踪文件删除（${files(result)}），已阻止合并（merge_blocked: unexpected_deletions）；请人工确认或恢复误删文件后再合并。`,
+        junction_restore_failed: `worktree ${entry.path} 拆除过期 junction 后恢复被跟踪文件失败${result.message ? `（${result.message}）` : ''}，已阻止合并，请人工处理。`,
       }[result.reason] ?? `没有合并：${result.reason}`;
       default: return `合并没有完成：${result.message}`;
     }
@@ -8052,46 +8071,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         '写明由哪一单修正和那一单的核验依据。处理完才会自动合并。',
     ].filter(Boolean).join('') || undefined;
   }
-  async function collectConversationJobScopes(owner, entry, signal, { fetchFullForUnscoped = false } = {}) {
+  async function collectConversationJobsById(owner, entry, signal) {
     const jobs = await ownerJobs(owner, signal).catch(() => null);
-    if (!Array.isArray(jobs)) return [];
-    const belongsToConv = (job) => !job.context?.verification_of && job.context?.write === true && (
-      (typeof job.cwd === 'string' && withinReal(job.cwd, entry.path)) ||
-      job.context?.worktree_conv_branch === entry.branch ||
-      job.context?.routing?.worktree_conv_branch === entry.branch ||
-      (job.context?.worktree_branch === entry.branch || job.context?.routing?.worktree_branch === entry.branch)
-    );
-    const mine = jobs.filter(belongsToConv);
-    const scopes = [];
-    for (const job of mine) {
+    const byId = new Map();
+    if (!Array.isArray(jobs)) return byId;
+    for (const job of jobs) {
+      if (!job?.job_id || job.context?.verification_of || job.context?.write !== true) continue;
       const declaredScope = Array.isArray(job.scope_paths) && job.scope_paths.length
         ? job.scope_paths
         : (Array.isArray(job.scope) ? job.scope : []);
       const writableRoots = Array.isArray(job.task_options?.writable_roots) ? job.task_options.writable_roots : [];
-      let full = job;
-      if (fetchFullForUnscoped && !declaredScope.length && !writableRoots.length && job.job_id) {
-        full = await conductor.waitJob(job.job_id, 0, signal).catch(() => job) || job;
-      }
-      const taskText = [
-        full.context?.task ?? '',
-        ...(Array.isArray(full.context?.acceptance) ? full.context.acceptance : []),
-      ].filter(Boolean).join('\n');
-      const reportText = [
-        serializeReportForMention(full.structured ?? full.report),
-        typeof full.final_message === 'string' ? full.final_message : '',
-        serializeReportForMention(full.files_changed),
-      ].filter(Boolean).join('\n');
-      scopes.push({
+      byId.set(job.job_id, {
         scope: declaredScope,
         writableRoots,
-        taskText,
-        reportText,
-        cwd: full.cwd || entry.path,
-        worktreePath: full.context?.worktree_path || full.context?.routing?.worktree_path || entry.path,
-        roots: [entry.path],
+        cwd: job.cwd || entry.path,
+        worktreePath: job.context?.worktree_path || job.context?.routing?.worktree_path || entry.path,
+        convPath: entry.path,
       });
     }
-    return scopes;
+    return byId;
   }
   async function mergeConversation(owner, found, signal, { skipReconcile = false } = {}) {
     if (jobWorktreesFile && !skipReconcile) {
@@ -8099,16 +8097,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     const waiting = await mergeGate(owner, found.entry, signal);
     if (waiting) return { line: waiting };
-    let jobScopes = await collectConversationJobScopes(owner, found.entry, signal, { fetchFullForUnscoped: false });
-    let result = await withRepoLock(found.entry.repo, () => mergeWorktree(found.entry, { jobScopes }))
+    const jobsById = await collectConversationJobsById(owner, found.entry, signal);
+    const result = await withRepoLock(found.entry.repo, () => mergeWorktree(found.entry, { jobsById }))
       .catch(error => ({ status: 'error', message: error.message }));
-    // 仅当存在无 scope 写入单且初步拦截为 unexpected_deletions 时，补读完整任务书与报告复核一次。
-    if (result.status === 'blocked' && result.reason === 'unexpected_deletions' &&
-        jobScopes.some(s => !s.scope.length && !s.writableRoots.length)) {
-      jobScopes = await collectConversationJobScopes(owner, found.entry, signal, { fetchFullForUnscoped: true });
-      result = await withRepoLock(found.entry.repo, () => mergeWorktree(found.entry, { jobScopes }))
-        .catch(error => ({ status: 'error', message: error.message }));
-    }
     const line = mergeLine(found.entry, result);
     if (result.status !== 'nothing') saveWorktree(found.key, { ...found.entry, last_merge: { ...result, at: new Date().toISOString() } });
     if (['blocked', 'conflict', 'error'].includes(result.status)) {

@@ -112,6 +112,7 @@ function shortReasonText(status, reason, files, message) {
     conv_dirty: '对话 worktree 有未提交改动',
     conv_writer_running: '对话 worktree 仍有写入单在跑',
     unexpected_deletions: `包含超出 scope 的文件删除${filePart}`,
+    junction_restore_failed: `拆旧 junction 后恢复跟踪文件失败${filePart}`,
     merge_error: '合并出错',
   };
   if (reason && map[reason]) return map[reason];

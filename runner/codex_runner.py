@@ -2962,46 +2962,6 @@ def git_on_tree(cwd, deadline, operation, *, raise_errors=False):
 
 
 CONFLICT_MARKER = re.compile(rb"^(?:<{7} |>{7} |={7}\r?$)", re.M)
-DELETION_INTENT_RE = re.compile(
-    r"(?:删除|删掉|移除|清除|清理|去掉|撤销|delete|deleted|remove|removed|drop|dropped|unlink|clean|cleanup|\brm\b|rmdir)",
-    re.I,
-)
-
-
-def _text_mentions_path(text, rel_path):
-    if not text or not rel_path:
-        return False
-    norm_text = str(text).replace("\\", "/")
-    target = str(rel_path).replace("\\", "/").strip("/")
-    if not target:
-        return False
-    pattern = r"(?<![A-Za-z0-9_./-])" + re.escape(target) + r"(?![A-Za-z0-9_./-])"
-    return bool(re.search(pattern, norm_text, re.I))
-
-
-def _deletion_mentioned(rel, task_text, report_text, top_real, cwd_real):
-    combined = f"{task_text or ''}\n{report_text or ''}"
-    if not combined.strip():
-        return False
-    clean = str(rel).replace("\\", "/").strip("/")
-    if _text_mentions_path(combined, clean):
-        return True
-    if cwd_real and top_real:
-        del_abs = os.path.normpath(os.path.join(top_real, clean))
-        cwd_norm = normalized_path(cwd_real).rstrip(os.sep)
-        del_norm = normalized_path(del_abs)
-        if del_norm.startswith(cwd_norm + os.sep):
-            cwd_rel = os.path.relpath(del_abs, cwd_real).replace("\\", "/").strip("/")
-            if cwd_rel and _text_mentions_path(combined, cwd_rel):
-                return True
-    if DELETION_INTENT_RE.search(combined):
-        parts = clean.split("/")
-        acc = ""
-        for part in parts[:-1]:
-            acc = f"{acc}/{part}" if acc else part
-            if _text_mentions_path(combined, acc):
-                return True
-    return False
 
 
 def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None, merging=False):
@@ -3038,6 +2998,14 @@ def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None
     cwd = result.get("cwd") or getattr(args, "cwd", None) or args_data.get("cwd") or str(top)
     cwd_real = os.path.realpath(local_path(str(cwd)))
     top_real = os.path.realpath(str(top))
+    top_norm = normalized_path(top_real).rstrip(os.sep)
+
+    routing = (context or {}).get("routing") or {}
+    forbidden_roots = {top_norm}
+    for key in ("worktree_path", "worktree_lock_base", "worktree_repo"):
+        val = routing.get(key)
+        if isinstance(val, str) and val.strip():
+            forbidden_roots.add(normalized_path(os.path.realpath(local_path(val))).rstrip(os.sep))
 
     raw_scope = (
         result.get("scope_paths")
@@ -3052,40 +3020,32 @@ def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None
         or args_data.get("writable_roots")
         or []
     )
-    allowed_roots = [
-        normalized_path(scope_path(cwd_real, p)).rstrip(os.sep)
-        for p in (*raw_scope, *raw_writable)
-        if isinstance(p, str) and p.strip()
-    ]
 
-    if allowed_roots:
-        unexpected = []
-        for rel in deleted:
-            del_abs = normalized_path(os.path.join(top_real, rel))
-            if not any(del_abs == r or del_abs.startswith(r + os.sep) for r in allowed_roots):
-                unexpected.append(rel)
-        return unexpected
+    def _is_forbidden_root(candidate):
+        for root in forbidden_roots:
+            if candidate == root or root.startswith(candidate + os.sep):
+                return True
+        return False
 
-    task_parts = []
-    if isinstance(context, dict):
-        if isinstance(context.get("task"), str) and context["task"].strip():
-            task_parts.append(context["task"])
-        if isinstance(context.get("acceptance"), list):
-            task_parts.extend(str(a) for a in context["acceptance"] if a)
-    task_text = "\n".join(task_parts)
+    # 简单且严格：不做任何文本匹配；仅允许非根目录的显式 scope / writable_roots 子路径（相对路径以本单 cwd 换算）。
+    allowed_subpaths = []
+    for p in (*raw_scope, *raw_writable):
+        if not isinstance(p, str) or not p.strip():
+            continue
+        resolved = normalized_path(scope_path(cwd_real, p)).rstrip(os.sep)
+        if _is_forbidden_root(resolved):
+            continue
+        allowed_subpaths.append(resolved)
 
-    report_parts = []
-    structured = result.get("structured") if isinstance(result, dict) else None
-    if structured is not None:
-        try:
-            report_parts.append(json.dumps(structured, ensure_ascii=False))
-        except TypeError:
-            report_parts.append(str(structured))
-    elif isinstance(result, dict) and isinstance(result.get("final_message"), str):
-        report_parts.append(result["final_message"])
-    report_text = "\n".join(report_parts)
+    if not allowed_subpaths:
+        return deleted
 
-    return [rel for rel in deleted if not _deletion_mentioned(rel, task_text, report_text, top_real, cwd_real)]
+    unexpected = []
+    for rel in deleted:
+        del_abs = normalized_path(os.path.join(top_real, rel))
+        if not any(del_abs == r or del_abs.startswith(r + os.sep) for r in allowed_subpaths):
+            unexpected.append(rel)
+    return unexpected
 
 
 def commit_worktree(context, run_dir, result, args=None):
