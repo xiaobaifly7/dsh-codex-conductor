@@ -1027,17 +1027,31 @@ export function computeIntentState(intent, facts = {}) {
 
   // Determine whether write commits / intent branch are still not fully merged into main
   let hasUnmergedCommits = false;
-  if (typeof facts.intentBranchAhead === 'number') {
-    hasUnmergedCommits = facts.intentBranchAhead > 0;
-  } else if (typeof facts.intentBranchMerged === 'boolean') {
-    hasUnmergedCommits = !facts.intentBranchMerged;
-  } else if (typeof facts.unmergedCommits === 'number') {
-    hasUnmergedCommits = facts.unmergedCommits > 0;
-  } else if (typeof facts.hasUnmergedCommits === 'boolean') {
-    hasUnmergedCommits = facts.hasUnmergedCommits;
-  } else if (typeof facts.commitsInMain === 'boolean') {
-    hasUnmergedCommits = !facts.commitsInMain;
-  } else if (passedWriteTips.some((j) => j.worktree_commit && j.merged_to_main === false)) {
+  let hasExplicitMergeFact = false;
+  if (facts.intentBranchAhead === null) {
+    hasExplicitMergeFact = true;
+    hasUnmergedCommits = true;
+  } else if (typeof facts.intentBranchAhead === 'number') {
+    hasExplicitMergeFact = true;
+    if (facts.intentBranchAhead > 0) hasUnmergedCommits = true;
+  }
+  if (typeof facts.intentBranchMerged === 'boolean') {
+    hasExplicitMergeFact = true;
+    if (!facts.intentBranchMerged) hasUnmergedCommits = true;
+  }
+  if (typeof facts.unmergedCommits === 'number') {
+    hasExplicitMergeFact = true;
+    if (facts.unmergedCommits > 0) hasUnmergedCommits = true;
+  }
+  if (typeof facts.hasUnmergedCommits === 'boolean') {
+    hasExplicitMergeFact = true;
+    if (facts.hasUnmergedCommits) hasUnmergedCommits = true;
+  }
+  if (typeof facts.commitsInMain === 'boolean') {
+    hasExplicitMergeFact = true;
+    if (!facts.commitsInMain) hasUnmergedCommits = true;
+  }
+  if (!hasExplicitMergeFact && passedWriteTips.some((j) => j.worktree_commit && j.merged_to_main === false)) {
     hasUnmergedCommits = true;
   }
 
@@ -1552,21 +1566,24 @@ export async function buildSessionIntents({
 
     for (const { targetRepo, baseBranch, intentBranch } of branchChecks.values()) {
       const res = await intentBranchAheadFn(targetRepo, baseBranch, intentBranch, branchCache, signal);
-      if (res?.exists) {
+      if (!res || res.ahead === null || (res.exists && typeof res.ahead !== 'number')) {
+        // git 异常（ahead: null）一律按未合并处理，避免把未合并目的误判为完成。
         usesIntentBranch = true;
-        if (typeof res.ahead === 'number' && res.ahead > 0) {
+        branchAheadTotal += 1;
+      } else if (res.exists) {
+        usesIntentBranch = true;
+        if (res.ahead > 0) {
           branchAheadTotal += res.ahead;
         }
       }
     }
 
+    const totalUnmerged = branchAheadTotal + unmergedCount;
     usesIntentBranchByIntent.set(intent.id, usesIntentBranch);
     if (usesIntentBranch) {
       intentBranchAheadByIntent.set(intent.id, branchAheadTotal);
-      unmergedByIntent.set(intent.id, branchAheadTotal);
-    } else {
-      unmergedByIntent.set(intent.id, unmergedCount);
     }
+    unmergedByIntent.set(intent.id, totalUnmerged);
     reposByIntent.set(intent.id, repos);
   }
 

@@ -69,7 +69,7 @@ function userEvent(text, time = Date.now()) {
  * (mirroring codex_runner.py's commit_worktree subject format `<job_id>: <title>`) and supports codex_run,
  * codex_continue, codex_status, codex_review, codex_intent, and codex_worktree.
  */
-function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true }) {
+function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true, onList = null }) {
   const tools = new Map();
   const jobs = new Map();
   const intervals = [];
@@ -158,6 +158,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       return { ...found, appended: true };
     }
     if (cmd === 'list') {
+      if (onList) await onList({ argv, jobs });
       const ownerIdx = argv.indexOf('--owner');
       const owner = ownerIdx >= 0 ? argv[ownerIdx + 1] : null;
       const statusIdx = argv.indexOf('--status');
@@ -1295,4 +1296,493 @@ test('must-fix #8: ensureIntentBranch filters dropped deps; drop preserves branc
   assert.match(rev3.next, /提交审计未通过|不在允许集合|已作废/, `I3 containing dropped I1 commit must be rejected by audit, got: ${rev3.next}`);
   assert.equal(git(repo, 'rev-parse', 'main').trim(), mainBeforeI3, 'main must NOT accept contaminated I3 with dropped I1 commits');
   assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-initial\n');
+});
+
+test('suggestion #1: mergeIntent keeps intent branch when an active slot references it, and mergeJobToIntent rebuilds deleted intent branch from main', async () => {
+  // Part 1a: A new slot referencing intent/<tag>/I1 appears after mergeIntentGate passes and before withRepoLock(mergeIntentToMain) ->
+  // mergeIntent must still merge to main but MUST NOT delete intent/<tag>/I1!
+  const { repo, stateDir, wtRoot } = createTempRepo('sugg1-race');
+  const sessionId = 'session-1111aaaa-sugg1';
+  const log = [userEvent('实现目的1的两个任务', Date.parse('2026-12-06T12:00:00Z'))];
+  let injectOnList = false;
+  let listCountDuringReview = 0;
+  let injectedSlot = false;
+  const h = createPluginHarness({
+    repo, stateDir, wtRoot, sessionId, log, perJob: true,
+    onList: () => {
+      if (!injectOnList) return;
+      listCountDuringReview++;
+      // 1st list inside mergeIntent is reconcileJobSlots (running); 2nd is mergeIntentGate;
+      // 3rd is collectAuditContext (after mergeIntentGate passed and right before withRepoLock(mergeIntentToMain)).
+      if (listCountDuringReview === 3 && !injectedSlot) {
+        injectedSlot = true;
+        const slotFile = path.join(stateDir, 'job-worktrees.json');
+        const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+        const existing = Object.values(data.slots)[0];
+        const fakeKey = `${realPathKey(repo)}::_j/99`;
+        data.slots[fakeKey] = {
+          ...existing,
+          slot_id: '_j/99',
+          path: path.join(wtRoot, 'fake-99'),
+          status: 'in_use',
+          owner: 'j-concurrent-new',
+          job_id: '20261206-180099-new001',
+          intent_id: 'I1',
+          intent_branch: 'intent/1111aaaa/I1',
+          branch: 'job/1111aaaa/new001',
+        };
+        writeFileSync(slotFile, JSON.stringify(data, null, 2));
+      }
+    },
+  });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '实现目的1的两个任务', tag: '目的1任务' }, h.exec);
+  const j1 = await h.runAndCompleteWrite({
+    intent_id: 'I1',
+    task: '改动 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-j1\n');
+  });
+
+  injectOnList = true;
+  const rev1 = await h.reviewJob(j1.jobId, 'verified', 'j1 verified');
+  injectOnList = false;
+  assert.equal(injectedSlot, true, 'test sanity: concurrent slot must have been injected before withRepoLock');
+  assert.match(rev1.next, /自动合并回/, `I1 must merge into main, got: ${rev1.next}`);
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-from-j1\n');
+  assert.equal(
+    gitOk(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/intent/1111aaaa/I1'),
+    true,
+    'intent branch MUST NOT be deleted when an active slot references it inside withRepoLock',
+  );
+
+  // Part 1b: Even if intent branch was already merged and deleted, mergeJobToIntent rebuilds it from main instead of failing with merge_error.
+  const { repo: repo1b, wtRoot: wtRoot1b } = createTempRepo('sugg1-rebuild');
+  const conv = await openWorktree({ repo: repo1b, root: wtRoot1b, owner: 'session-1111bbbb-sugg1b' });
+  const ensured = await ensureIntentBranch({ repo: repo1b, convBranch: conv.branch, intentId: 'I1', baseBranch: 'main' });
+  const slot1 = await acquireJobWorktree({ repo: repo1b, root: wtRoot1b, convBranch: conv.branch, baseCommit: ensured.head, jobBranch: 'job/1111bbbb/s1', existingSlots: [] });
+  const slot2 = await acquireJobWorktree({ repo: repo1b, root: wtRoot1b, convBranch: conv.branch, baseCommit: ensured.head, jobBranch: 'job/1111bbbb/s2', existingSlots: [slot1] });
+
+  writeFileSync(path.join(slot1.path, 'src', 'a.txt'), 'a-from-slot1\n');
+  const tip1 = commitAll(slot1.path, 'job-s1: update a');
+  const m1 = await mergeJobToIntent({
+    repo: repo1b, intentBranch: ensured.branch, baseBranch: 'main', convPath: conv.path,
+    jobPath: slot1.path, jobBranch: slot1.branch, jobId: 'job-s1', jobBase: slot1.base, expectedCommit: tip1, scope: ['src/a.txt'],
+  });
+  assert.equal(m1.status, 'merged');
+  const mergedMain = await mergeIntentToMain({
+    repo: repo1b, intentBranch: ensured.branch, baseBranch: 'main', intentId: 'I1', convPath: conv.path,
+    jobsById: { 'job-s1': { job_id: 'job-s1', status: 'completed', verification_status: 'verified', write: true, intent_id: 'I1', scope: ['src/a.txt'] } },
+    commitAttribution: { [tip1]: { job_id: 'job-s1', intent_id: 'I1' } },
+    allowedIntents: ['I1'],
+    jobToIntent: { 'job-s1': 'I1' },
+  });
+  assert.equal(mergedMain.status, 'merged');
+  assert.equal(mergedMain.branch_deleted, true);
+  assert.equal(gitOk(repo1b, 'rev-parse', '--verify', '--quiet', `refs/heads/${ensured.branch}`), false);
+
+  writeFileSync(path.join(slot2.path, 'src', 'b.txt'), 'b-from-slot2\n');
+  const tip2 = commitAll(slot2.path, 'job-s2: update b');
+  const m2 = await mergeJobToIntent({
+    repo: repo1b, intentBranch: ensured.branch, baseBranch: 'main', convPath: conv.path,
+    jobPath: slot2.path, jobBranch: slot2.branch, jobId: 'job-s2', jobBase: slot2.base, expectedCommit: tip2, scope: ['src/b.txt'],
+  });
+  assert.equal(m2.status, 'merged', `mergeJobToIntent must rebuild deleted intent branch from main, got: ${JSON.stringify(m2)}`);
+  assert.equal(gitOk(repo1b, 'rev-parse', '--verify', '--quiet', `refs/heads/${ensured.branch}`), true, 'rebuilt intent branch must exist');
+  assert.equal(git(repo1b, 'show', `${ensured.branch}:src/a.txt`), 'a-from-slot1\n');
+  assert.equal(git(repo1b, 'show', `${ensured.branch}:src/b.txt`), 'b-from-slot2\n');
+});
+
+test('suggestion #2: afterReview routes by worktree_intent_branch for legacy per-job task without unmerged conv commits and allows relink after conv merges', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('sugg2-relink-legacy');
+  const sessionId = 'session-2222aaaa-sugg2';
+  const log = [userEvent('先把旧任务归到目的1', Date.parse('2026-12-06T12:00:00Z'))];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  // 1. Dispatch legacy per-job write task J1 (commits on conv/<tag>) and J2 (no-commit legacy write task).
+  const legacyJob1 = await h.runAndCompleteWrite({
+    task: '改动 src/a.txt（旧路径 per-job 单）',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-relinked-legacy\n');
+  });
+  h.pendingHandlers.push(async ({ job }) => {
+    job.worktree_commit = null;
+    job.status = 'completed';
+    job.execution_status = 'completed';
+  });
+  const startedNoCommit = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    task: '核对 src/b.txt（旧路径无提交写单）',
+    scope: ['src/b.txt'],
+    acceptance: ['检查完成'],
+  }, h.exec);
+  await h.tools.get('codex_status').execute({ job_id: startedNoCommit.job_id, wait_seconds: 0 }, h.exec);
+  const legacyJob2 = h.jobs.get(startedNoCommit.job_id);
+  assert.equal(legacyJob1.job.context?.routing?.worktree_intent_branch, undefined, 'sanity: legacy job1 has no worktree_intent_branch');
+  assert.equal(legacyJob2.context?.routing?.worktree_intent_branch, undefined, 'sanity: legacy job2 has no worktree_intent_branch');
+
+  // 2. Open I1 and relink no-commit legacyJob2 to I1 (allowed since it has no commit on unmerged conv/<tag>).
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '先把旧任务归到目的1', tag: '旧任务归目的' }, h.exec);
+  const relinked2 = await h.tools.get('codex_intent').execute({ action: 'relink', job_id: legacyJob2.job_id, intent_id: 'I1' }, h.exec);
+  assert.equal(relinked2.status, 'ok');
+
+  // 3. Review J1 then J2 as verified -> afterReview on relinked J2 routes by worktree_intent_branch (null -> mergeConversation) and merges conv/<tag>!
+  await h.reviewJob(legacyJob1.jobId, 'verified', 'legacy job1 verified');
+  const rev2 = await h.reviewJob(legacyJob2.job_id, 'verified', 'legacy relinked no-commit job verified');
+  assert.match(rev2.next, /已把本对话 worktree 的 \d+ 个提交合并回/, `relinked legacy per-job without worktree_intent_branch must auto-merge conv/<tag>, got: ${rev2.next}`);
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-from-relinked-legacy\n', 'conv/<tag> commit must land on main');
+
+  // 4. Now that conv/<tag> is fully merged to main, relinking legacyJob1 to I1 is allowed.
+  const relinked1 = await h.tools.get('codex_intent').execute({ action: 'relink', job_id: legacyJob1.jobId, intent_id: 'I1' }, h.exec);
+  assert.equal(relinked1.status, 'ok');
+});
+
+test('suggestion #4: codex_worktree merge and close cascade downstream I10 after I2 merges despite lexicographical branch order', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('sugg4-lex-cascade');
+  const sessionId = 'session-4444aaaa-sugg4';
+  const phrases = Array.from({ length: 10 }, (_, idx) => `任务项${idx + 1}`);
+  const log = [userEvent(phrases.join('，'), Date.parse('2026-12-06T12:00:00Z'))];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  // Open I1..I10 where I10 depends_on I2 (so 'I10' sorts lexicographically BEFORE 'I2').
+  for (let i = 0; i < 10; i++) {
+    await h.tools.get('codex_intent').execute({
+      action: 'open',
+      quote: phrases[i],
+      tag: phrases[i],
+      ...(i === 9 ? { depends_on: ['I2'] } : {}),
+    }, h.exec);
+  }
+
+  const j2 = await h.runAndCompleteWrite({
+    intent_id: 'I2',
+    task: '实现 I2 改动 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-I2\n');
+  });
+  const j10 = await h.runAndCompleteWrite({
+    intent_id: 'I10',
+    task: '实现 I10 改动 src/b.txt',
+    scope: ['src/b.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'b.txt'), 'b-from-I10\n');
+  });
+
+  // Temporarily block main with a staged file so both I2 and I10 stay unmerged after review.
+  const stagedPath = path.join(repo, 'staged-hold.txt');
+  writeFileSync(stagedPath, 'hold\n');
+  git(repo, 'add', 'staged-hold.txt');
+  await h.reviewJob(j2.jobId, 'verified', 'I2 verified');
+  await h.reviewJob(j10.jobId, 'verified', 'I10 verified');
+  git(repo, 'reset', '-q', 'HEAD', '--', 'staged-hold.txt');
+  rmSync(stagedPath, { force: true });
+  // Clear merge-health so reconcileJobSlots does not pre-merge I2 out-of-band before codex_worktree's listedIntents loop runs.
+  rmSync(path.join(stateDir, 'merge-health.json'), { force: true });
+
+  assert.equal(gitOk(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/intent/4444aaaa/I2'), true);
+  assert.equal(gitOk(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/intent/4444aaaa/I10'), true);
+
+  // codex_worktree close iterates listedIntents in lexicographical order (I10 before I2):
+  // I10 is initially blocked by gate (waiting for I2), must be removed from active stack,
+  // then cascaded and merged right after I2 merges, allowing close to succeed!
+  const closed = await h.tools.get('codex_worktree').execute({ action: 'close' }, h.exec);
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-from-I2\n', 'I2 must merge into main');
+  assert.equal(readFileSync(path.join(repo, 'src', 'b.txt'), 'utf8'), 'b-from-I10\n', 'I10 must cascade into main after I2');
+  assert.equal(closed.worktrees?.[0]?.status, 'closed', `codex_worktree close must succeed after cascading I10, got: ${JSON.stringify(closed)}`);
+  assert.equal(gitOk(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/intent/4444aaaa/I2'), false);
+  assert.equal(gitOk(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/intent/4444aaaa/I10'), false);
+});
+
+test('suggestion #5: reusing legacy retained slot without intent_id keeps original conv branch and merges without missing intent branch error', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('sugg5-reuse-legacy');
+  const sessionId = 'session-5555aaaa-sugg5';
+  const log = [userEvent('复用旧槽位继续修 a.txt', Date.parse('2026-12-06T12:00:00Z'))];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  // 1. Run a legacy per-job write job (no intents yet), then a 2nd legacy job that leaves an untracked dirty file so _j/1 enters merge_blocked.
+  const j1 = await h.runAndCompleteWrite({
+    task: '旧路径改动 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-step1\n');
+  });
+  let dirtySlotPath;
+  h.pendingHandlers.push(async ({ job, cwd, commit }) => {
+    dirtySlotPath = cwd;
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-step2-dirty\n');
+    const sha = commit();
+    writeFileSync(path.join(cwd, 'untracked-blocker.tmp'), 'dirty\n');
+    job.worktree_commit = sha;
+    job.status = 'completed';
+    job.execution_status = 'completed';
+  });
+  const startedDirty = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    task: '旧路径二改 src/a.txt',
+    scope: ['src/a.txt'],
+    acceptance: ['改动提交'],
+  }, h.exec);
+  await h.tools.get('codex_status').execute({ job_id: startedDirty.job_id, wait_seconds: 0 }, h.exec);
+  const slotAfterDirty = Object.values(h.readJobWorktrees().slots).find((s) => s.path === dirtySlotPath);
+  assert.equal(slotAfterDirty?.status, 'merge_blocked', `expected legacy slot merge_blocked, got: ${JSON.stringify(slotAfterDirty)}`);
+  assert.equal(slotAfterDirty?.intent_branch ?? null, null, 'legacy slot has no intent_branch');
+
+  // 2. Reuse the legacy retained slot WITHOUT intent_id (legacy path cleanup) -> succeeds and merges back to conv/<tag>.
+  const reused = await h.runAndCompleteWrite({
+    cwd: dirtySlotPath,
+    task: '清理旧槽位脏文件并完成 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    rmSync(path.join(cwd, 'untracked-blocker.tmp'), { force: true });
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-reused-clean\n');
+  });
+
+  // Must NOT fail with merge_error ("目的分支不存在"); slot must merge back to conv/<tag> and recycle to idle!
+  const slotAfterReuse = Object.values(h.readJobWorktrees().slots).find((s) => s.path === dirtySlotPath);
+  assert.notEqual(slotAfterReuse?.status, 'merge_error', `reused legacy slot must not hit merge_error, got: ${JSON.stringify(slotAfterReuse)}`);
+  assert.equal(slotAfterReuse?.status, 'idle', `reused legacy slot must merge to conv/<tag> and recycle to idle, got: ${JSON.stringify(slotAfterReuse)}`);
+  assert.equal(reused.job.context?.routing?.worktree_intent_branch, undefined, 'reused legacy slot keeps conv branch (no worktree_intent_branch)');
+
+  // Review all jobs -> conv/<tag> merges cleanly to main with the reused commit.
+  await h.reviewJob(j1.jobId, 'verified', 'ok');
+  await h.reviewJob(startedDirty.job_id, 'accepted_deviations', 'superseded');
+  const revFinal = await h.reviewJob(reused.jobId, 'verified', 'reused verified');
+  assert.match(revFinal.next, /已把本对话 worktree 的 \d+ 个提交合并回/, `expected conv/<tag> merge to main, got: ${revFinal.next}`);
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-reused-clean\n');
+});
+
+test('review-must-fix #1: reusing legacy conv retained slot with intent_id (explicit or auto-attached) is rejected and cannot bypass mergeIntentGate', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('rmf1-legacy-slot-reuse');
+  const sessionId = 'session-1111eeee-rmf1';
+  const log = [userEvent('先做目的1，再做依赖目的1的目的2', Date.parse('2026-12-06T12:00:00Z'))];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  const initialMainHead = git(repo, 'rev-parse', 'main').trim();
+
+  // 1. Create a legacy conv-path retained slot S (intent_branch: null, status: merge_blocked via dirty untracked file).
+  let legacySlotPath;
+  h.pendingHandlers.push(async ({ job, cwd, commit }) => {
+    legacySlotPath = cwd;
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'legacy-dirty-step\n');
+    const sha = commit();
+    writeFileSync(path.join(cwd, 'untracked-hold.tmp'), 'hold\n');
+    job.worktree_commit = sha;
+    job.status = 'completed';
+    job.execution_status = 'completed';
+  });
+  const startedLegacy = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    task: '旧路径改动 src/a.txt',
+    scope: ['src/a.txt'],
+    acceptance: ['改动提交'],
+  }, h.exec);
+  await h.tools.get('codex_status').execute({ job_id: startedLegacy.job_id, wait_seconds: 0 }, h.exec);
+  const slotS = Object.values(h.readJobWorktrees().slots).find((s) => s.path === legacySlotPath);
+  assert.equal(slotS?.status, 'merge_blocked');
+  assert.equal(slotS?.intent_branch ?? null, null);
+
+  // 2. Open I1 (single working intent -> auto-attaches intent_id='I1' on codex_run without intent_id).
+  // Reusing legacy slot S WITHOUT explicit intent_id (auto-attached I1) MUST be rejected!
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '先做目的1', tag: '目的1' }, h.exec);
+  await assert.rejects(
+    () => h.tools.get('codex_run').execute({
+      write: true,
+      cwd: legacySlotPath,
+      task: '尝试自动挂 I1 复用旧槽位',
+      scope: ['src/a.txt'],
+      acceptance: ['改动提交并通过'],
+    }, h.exec),
+    /旧对话分支路径|无目的分支|不带 intent_id/,
+    'auto-attached intent_id must be rejected from reusing legacy conv retained slot',
+  );
+
+  // 3. Open I2 depending on I1; I1 has an unverified job, and I2 has another job marked needs_changes.
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '再做依赖目的1的目的2', tag: '目的2', depends_on: ['I1'] }, h.exec);
+  await h.runAndCompleteWrite({
+    intent_id: 'I1',
+    task: 'I1 未核验单改动 src/b.txt',
+    scope: ['src/b.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'b.txt'), 'b-from-I1-unverified\n');
+  });
+  const jobI2Bad = await h.runAndCompleteWrite({
+    intent_id: 'I2',
+    task: 'I2 另一单改动 src/allowed.txt',
+    scope: ['src/allowed.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'allowed.txt'), 'allowed-needs-changes\n');
+  });
+  await h.reviewJob(jobI2Bad.jobId, 'needs_changes', 'needs fix before merge');
+
+  // 4. Dispatching an explicit intent_id='I2' write job targeting legacy slot S MUST be rejected!
+  await assert.rejects(
+    () => h.tools.get('codex_run').execute({
+      write: true,
+      cwd: legacySlotPath,
+      intent_id: 'I2',
+      task: '带 intent_id=I2 复用旧槽位 S',
+      scope: ['src/a.txt'],
+      acceptance: ['改动提交并通过'],
+    }, h.exec),
+    /旧对话分支路径|无目的分支|不带 intent_id/,
+    'explicit intent_id=I2 must be rejected from reusing legacy conv retained slot',
+  );
+
+  // Slot S remains untouched in merge_blocked, and main must NOT advance!
+  const slotSAfter = Object.values(h.readJobWorktrees().slots).find((s) => s.path === legacySlotPath);
+  assert.equal(slotSAfter?.status, 'merge_blocked', 'rejected reuse must leave legacy slot intact');
+  assert.equal(slotSAfter?.intent_branch ?? null, null);
+  assert.equal(git(repo, 'rev-parse', 'main').trim(), initialMainHead, 'main must remain unchanged');
+});
+
+test('review-must-fix #2: cross-intent reuse of retained intent slot is rejected and cannot pollute intent branch or trigger audit deadlock', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('rmf2-cross-intent-slot');
+  const sessionId = 'session-2222eeee-rmf2';
+  const log = [userEvent('做目的1和目的2，后来作废目的1', Date.parse('2026-12-06T12:00:00Z'))];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做目的1', tag: '目的1' }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '和目的2', tag: '目的2' }, h.exec);
+
+  // 1. I1 leaves retained slot S1 (intent_id: 'I1', intent_branch: 'intent/2222eeee/I1', status: merge_blocked).
+  let s1Path;
+  h.pendingHandlers.push(async ({ job, cwd, commit }) => {
+    s1Path = cwd;
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-I1-dirty\n');
+    const sha = commit();
+    writeFileSync(path.join(cwd, 'i1-dirty.tmp'), 'dirty\n');
+    job.worktree_commit = sha;
+    job.status = 'completed';
+    job.execution_status = 'completed';
+  });
+  const startedI1 = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    intent_id: 'I1',
+    task: 'I1 改动 src/a.txt 并留下脏文件',
+    scope: ['src/a.txt'],
+    acceptance: ['改动提交'],
+  }, h.exec);
+  await h.tools.get('codex_status').execute({ job_id: startedI1.job_id, wait_seconds: 0 }, h.exec);
+  const slotS1 = Object.values(h.readJobWorktrees().slots).find((s) => s.path === s1Path);
+  assert.equal(slotS1?.status, 'merge_blocked');
+  assert.equal(slotS1?.intent_id, 'I1');
+  assert.equal(slotS1?.intent_branch, 'intent/2222eeee/I1');
+
+  // 2. Dispatching intent_id='I2' targeting S1 MUST be rejected (cross-intent reuse)!
+  await assert.rejects(
+    () => h.tools.get('codex_run').execute({
+      write: true,
+      cwd: s1Path,
+      intent_id: 'I2',
+      task: '误传 intent_id=I2 复用 I1 的保留槽位 S1',
+      scope: ['src/a.txt'],
+      acceptance: ['改动提交'],
+    }, h.exec),
+    /归属目的 I1.*与本次派单的目的 I2 不一致|拒绝跨目的复用/,
+    'cross-intent reuse of retained slot S1 with intent_id=I2 must be rejected',
+  );
+
+  // S1 must still belong cleanly to I1 and remain merge_blocked.
+  const slotS1AfterReject = Object.values(h.readJobWorktrees().slots).find((s) => s.path === s1Path);
+  assert.equal(slotS1AfterReject?.status, 'merge_blocked');
+  assert.equal(slotS1AfterReject?.intent_id, 'I1');
+  assert.equal(slotS1AfterReject?.intent_branch, 'intent/2222eeee/I1');
+
+  // 2b. Even if slot.intent_id were cleared on disk (leaving only intent_branch='intent/2222eeee/I1'),
+  // lock-side parsing from intent_branch must still reject cross-intent reuse with intent_id='I2'!
+  const jwFile = path.join(stateDir, 'job-worktrees.json');
+  const rawJw = JSON.parse(readFileSync(jwFile, 'utf8'));
+  const s1Key = Object.keys(rawJw.slots).find((k) => rawJw.slots[k].path === s1Path);
+  rawJw.slots[s1Key].intent_id = null;
+  writeFileSync(jwFile, JSON.stringify(rawJw, null, 2));
+  await assert.rejects(
+    () => h.tools.get('codex_run').execute({
+      write: true,
+      cwd: s1Path,
+      intent_id: 'I2',
+      task: '仅靠 intent_branch 仍应拒绝 intent_id=I2 复用 S1',
+      scope: ['src/a.txt'],
+      acceptance: ['改动提交'],
+    }, h.exec),
+    /归属目的 I1.*与本次派单的目的 I2 不一致|拒绝跨目的复用/,
+    'cross-intent reuse must be rejected using intent_id parsed from intent_branch even when slot.intent_id is null',
+  );
+
+  // 3. Reusing S1 with matching intent_id='I1' succeeds, merges cleanly to intent/2222eeee/I1, and passes audit to merge into main!
+  const cleanedI1 = await h.runAndCompleteWrite({
+    cwd: s1Path,
+    intent_id: 'I1',
+    task: '按原目的 I1 清理 S1 并提交 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    rmSync(path.join(cwd, 'i1-dirty.tmp'), { force: true });
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-I1-clean\n');
+  });
+  assert.equal(cleanedI1.job.context?.routing?.intent_id, 'I1');
+  assert.equal(cleanedI1.job.context?.routing?.worktree_intent_branch, 'intent/2222eeee/I1');
+  await h.reviewJob(startedI1.job_id, 'accepted_deviations', 'superseded by cleaned I1');
+  const revI1 = await h.reviewJob(cleanedI1.jobId, 'verified', 'I1 verified');
+  assert.match(revI1.next, /已将目的 I1/, `I1 must pass audit and merge cleanly into main, got: ${revI1.next}`);
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-from-I1-clean\n');
+});
+
+test('review-must-fix #3: codex_intent relink rejects legacy job with commit on unmerged conv/<tag> and allows relink once conv/<tag> merges to main', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('rmf3-relink-unmerged-conv');
+  const sessionId = 'session-3333eeee-rmf3';
+  const log = [userEvent('做目的1，后来取消目的1', Date.parse('2026-12-06T12:00:00Z'))];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  const initialMainHead = git(repo, 'rev-parse', 'main').trim();
+
+  // 1. Run a legacy conv-path write job BEFORE opening I1 -> its commit lands on unmerged conv/3333eeee.
+  const legacyJob = await h.runAndCompleteWrite({
+    task: '旧路径改动 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-legacy-unmerged\n');
+  });
+  assert.equal(legacyJob.job.context?.routing?.worktree_intent_branch, undefined);
+  assert.equal(Number(git(repo, 'rev-list', '--count', 'main..conv/3333eeee').trim()), 1);
+
+  // 2. Open I1 and attempt to relink legacyJob to I1 while conv/3333eeee is NOT yet merged to main -> MUST be rejected!
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做目的1', tag: '目的1' }, h.exec);
+  await assert.rejects(
+    () => h.tools.get('codex_intent').execute({ action: 'relink', job_id: legacyJob.jobId, intent_id: 'I1' }, h.exec),
+    /旧对话分支.*conv\/3333eeee.*尚未完全合并回主线|拒绝改挂/,
+    'relink must reject legacy job whose commit is already on unmerged conv/<tag>',
+  );
+  assert.equal(git(repo, 'rev-parse', 'main').trim(), initialMainHead, 'main must remain unchanged after rejected relink');
+
+  // 3. Also test perJob=false (conv_wt direct commit) unmerged conv/<tag> relink rejection!
+  const { repo: repo2, stateDir: stateDir2, wtRoot: wtRoot2 } = createTempRepo('rmf3-relink-convwt');
+  const sessionId2 = 'session-3334eeee-rmf3';
+  const log2 = [userEvent('做目的1', Date.parse('2026-12-06T12:00:00Z'))];
+  const h2 = createPluginHarness({ repo: repo2, stateDir: stateDir2, wtRoot: wtRoot2, sessionId: sessionId2, log: log2, perJob: false });
+  const convWtJob = await h2.runAndCompleteWrite({
+    task: 'conv_wt 直接改动 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-convwt\n');
+  });
+  await h2.tools.get('codex_intent').execute({ action: 'open', quote: '做目的1', tag: '目的1' }, h2.exec);
+  await assert.rejects(
+    () => h2.tools.get('codex_intent').execute({ action: 'relink', job_id: convWtJob.jobId, intent_id: 'I1' }, h2.exec),
+    /旧对话分支.*conv\/3334eeee.*尚未完全合并回主线|拒绝改挂/,
+    'relink must also reject perJob=false conv_wt job whose commit is on unmerged conv/<tag>',
+  );
+
+  // 4. Once conv/3333eeee merges cleanly to main via codex_review verified, relinking legacyJob to I1 is allowed!
+  const rev = await h.reviewJob(legacyJob.jobId, 'verified', 'legacy conv job verified');
+  assert.match(rev.next, /已把本对话 worktree 的 \d+ 个提交合并回/, `expected conv/3333eeee to merge to main, got: ${rev.next}`);
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-from-legacy-unmerged\n');
+  const relinkAfterMerge = await h.tools.get('codex_intent').execute({ action: 'relink', job_id: legacyJob.jobId, intent_id: 'I1' }, h.exec);
+  assert.equal(relinkAfterMerge.status, 'ok');
+  assert.equal(relinkAfterMerge.intent_id, 'I1');
 });

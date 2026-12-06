@@ -2282,3 +2282,138 @@ test('review-fix #6 (gitRun spawnError & strict rev-parse/rev-list parsing): spa
   assert.equal(resEmpty.reason, 'broken_slot_unmerged_branch');
   assert.equal(existsSync(meta1), true);
 });
+
+test('suggestion #7: verifyBrokenSlotContent caches per-dir ancestor/realpath, traverses asynchronously, yields on ~10ms budget, and keeps pre-delete TOCTOU intact', async () => {
+  const wt = await import('./worktree.mjs');
+  const nodeFs = await import('node:fs');
+  const nodeFsp = await import('node:fs/promises');
+  const root = repo('suggestion-7-perf-async');
+  const subDir = path.join(root, 'assets', 'pack');
+  mkdirSync(subDir, { recursive: true });
+  const fileCount = 30;
+  for (let i = 0; i < fileCount; i++) {
+    writeFileSync(path.join(subDir, `f-${String(i).padStart(2, '0')}.txt`), `payload-${i}\n`);
+  }
+  git(root, 'add', 'assets');
+  git(root, 'commit', '-q', '-m', 'add assets');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-77770007-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/77770007/j1', existingSlots: [],
+  });
+  const rec = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links,
+  });
+  assert.equal(rec.status, 'idle');
+  for (const rel of slot.links ?? []) {
+    const at = path.join(slot.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot.path, '.git'), { force: true });
+
+  // Part A: Async traversal + per-directory cached ancestor lstat & realpath (O(#dirs), not O(#files))
+  let syncReaddirCount = 0;
+  let asyncReaddirCount = 0;
+  let realpathCalls = 0;
+  const dirLstatCounts = new Map();
+  const slotPackDir = path.join(slot.path, 'assets', 'pack');
+  const slotPackKey = path.resolve(slotPackDir).toLowerCase();
+
+  const spyFs = {
+    ...nodeFs,
+    readdirSync(p, ...rest) {
+      if (path.resolve(String(p)).toLowerCase().startsWith(path.resolve(slot.path).toLowerCase())) {
+        syncReaddirCount++;
+      }
+      return nodeFs.readdirSync(p, ...rest);
+    },
+    lstatSync(p, ...rest) {
+      const k = path.resolve(String(p)).toLowerCase();
+      if (k === slotPackKey) dirLstatCounts.set('sync', (dirLstatCounts.get('sync') ?? 0) + 1);
+      return nodeFs.lstatSync(p, ...rest);
+    },
+    realpathSync: Object.assign(
+      (p, ...rest) => { realpathCalls++; return nodeFs.realpathSync(p, ...rest); },
+      { native: (p, ...rest) => { realpathCalls++; return (nodeFs.realpathSync.native ?? nodeFs.realpathSync)(p, ...rest); } },
+    ),
+  };
+  const spyFsp = {
+    ...nodeFsp,
+    async readdir(p, ...rest) {
+      if (path.resolve(String(p)).toLowerCase().startsWith(path.resolve(slot.path).toLowerCase())) {
+        asyncReaddirCount++;
+      }
+      return nodeFsp.readdir(p, ...rest);
+    },
+    async lstat(p, ...rest) {
+      const k = path.resolve(String(p)).toLowerCase();
+      if (k === slotPackKey) dirLstatCounts.set('async', (dirLstatCounts.get('async') ?? 0) + 1);
+      return nodeFsp.lstat(p, ...rest);
+    },
+    async realpath(p, ...rest) {
+      realpathCalls++;
+      return nodeFsp.realpath(p, ...rest);
+    },
+  };
+
+  const verified = await wt.verifyBrokenSlotContent({
+    repo: root, slotPath: slot.path, convBranch: conv.branch,
+    _rawFs: spyFs, _rawFsp: spyFsp,
+  });
+  assert.equal(verified.ok, true, `verifyBrokenSlotContent must succeed, got: ${verified.reason || ''} ${verified.message || ''}`);
+  assert.equal(syncReaddirCount, 0, 'directory traversal must be async (no readdirSync inside slot)');
+  assert.ok(asyncReaddirCount >= 3, `expected async readdir calls for slot dirs, got ${asyncReaddirCount}`);
+  assert.ok(realpathCalls <= 20, `realpath must be cached per directory (not per file across ${fileCount} files); got ${realpathCalls} calls`);
+  const packLstats = (dirLstatCounts.get('sync') ?? 0) + (dirLstatCounts.get('async') ?? 0);
+  assert.ok(packLstats <= 4, `ancestor lstat on assets/pack must be cached per directory (got ${packLstats} calls for ${fileCount} files)`);
+
+  // Part B: Time-budget yielding (~10ms) even with < 100 files (e.g. 12 slow files burning ~4ms each)
+  const slowFsp = {
+    ...nodeFsp,
+    async lstat(p, ...rest) {
+      const start = performance.now();
+      while (performance.now() - start < 4) { /* simulate slow disk/AV stat */ }
+      return nodeFsp.lstat(p, ...rest);
+    },
+  };
+  let ticks = 0;
+  let running = true;
+  const pump = () => {
+    if (!running) return;
+    ticks++;
+    setImmediate(pump);
+  };
+  setImmediate(pump);
+  try {
+    const timed = await wt.verifyBrokenSlotContent({
+      repo: root, slotPath: slot.path, convBranch: conv.branch,
+      _rawFs: nodeFs, _rawFsp: slowFsp,
+    });
+    assert.equal(timed.ok, true);
+  } finally {
+    running = false;
+  }
+  assert.ok(ticks >= 3, `verifyBrokenSlotContent must yield on ~10ms time budget even below 100 files (got ticks=${ticks})`);
+
+  // Part C: Pre-delete TOCTOU recheck semantics remain unchanged (mutated file before unlink aborts)
+  const targetFile = path.join(slotPackDir, 'f-00.txt');
+  const toctouFsp = {
+    ...nodeFsp,
+    async unlink(p, ...rest) {
+      if (path.resolve(String(p)) === path.resolve(targetFile)) {
+        writeFileSync(targetFile, 'tampered-right-before-unlink\n');
+        const err = new Error('EBUSY retry triggers TOCTOU recheck');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return nodeFsp.unlink(p, ...rest);
+    },
+  };
+  const aborted = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch,
+    _rawFs: nodeFs, _rawFsp: toctouFsp, _logger: { warn() {}, info() {} },
+  });
+  assert.equal(aborted.status, 'retained', 'TOCTOU mutation during unlink retry must abort cleanup');
+  assert.equal(aborted.reason, 'broken_slot_non_hardlink');
+  assert.equal(readFileSync(targetFile, 'utf8'), 'tampered-right-before-unlink\n');
+});
