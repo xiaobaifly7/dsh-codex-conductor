@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   acquireJobWorktree, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, findUnexpectedDeletions, jobWorktreeStatus,
-  loadRawFs, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
+  loadRawFs, mainRepoGitWrite, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
   sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
@@ -41,6 +41,21 @@ test('paths and task text move from the repository into the worktree, and nothin
   const root = path.join(tmp, 'r');
   assert.equal(relocate(path.join(root, 'src', 'x.py'), root, path.join(tmp, 'w')), path.join(tmp, 'w', 'src', 'x.py'));
   assert.equal(relocate(path.join(tmp, 'elsewhere'), root, path.join(tmp, 'w')), path.join(tmp, 'elsewhere'));
+});
+
+test('self_blocked gate #3: mainRepoGitWrite detects git write commands on repo variants and ignores read-only or prohibited ones', () => {
+  const mainRepo = 'D:\\work\\opsec';
+  assert.ok(mainRepoGitWrite(['执行 git -C D:/work/opsec merge --ff-only conv/1234'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C "D:\\work\\opsec" checkout main'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C /mnt/d/work/opsec reset --hard HEAD'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -c user.name=bot -C D:/work/opsec commit -m "x"'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C D:/work/opsec cherry-pick abc123'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C D:/work/opsec rebase main'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C D:/work/opsec pull'], mainRepo));
+  assert.ok(mainRepoGitWrite(['cd D:/work/opsec && git merge conv/1234'], mainRepo));
+  assert.equal(mainRepoGitWrite(['git -C D:/work/opsec status', 'git -C D:/work/opsec log -n 5'], mainRepo), null);
+  assert.equal(mainRepoGitWrite(['git -C D:/work/opsec2 merge main'], mainRepo), null);
+  assert.equal(mainRepoGitWrite(['禁止执行 git -C D:/work/opsec merge'], mainRepo), null);
 });
 
 test('a conversation worktree shares ignored material, merges back after a trial merge, and closes without touching the material', async () => {
