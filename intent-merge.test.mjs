@@ -1501,7 +1501,15 @@ test('suggestion #4: codex_worktree merge and close cascade downstream I10 after
 test('suggestion #5: reusing legacy retained slot without intent_id keeps original conv branch and merges without missing intent branch error', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('sugg5-reuse-legacy');
   const sessionId = 'session-5555aaaa-sugg5';
-  const log = [];
+  const log = [userEvent('复用旧槽位继续修 a.txt', Date.parse('2026-12-06T12:00:00Z'))];
+  // Pre-seed an existing open conv worktree with 1 unmerged legacy commit (simulating an old conv session before intent gate),
+  // while keeping genuine human utterances in log as direct M1 regression for reusing retained slot _j/1.
+  const preWt = await openWorktree({ repo, root: wtRoot, owner: sessionId });
+  writeFileSync(path.join(preWt.path, 'src', 'legacy-seed.txt'), 'seed\n');
+  commitAll(preWt.path, 'legacy pre-existing commit');
+  writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+    [`${sessionId}::${repo}`]: { status: 'open', repo, ...preWt, at: new Date().toISOString() },
+  }));
   const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
 
   // 1. Run a legacy per-job write job (no intents yet), then a 2nd legacy job that leaves an untracked dirty file so _j/1 enters merge_blocked.
@@ -1588,24 +1596,29 @@ test('review-must-fix #1: reusing legacy conv retained slot with intent_id (expl
   assert.equal(slotS?.status, 'merge_blocked');
   assert.equal(slotS?.intent_branch ?? null, null);
 
-  // 2. Open I1 (single working intent -> auto-attaches intent_id='I1' on codex_run without intent_id).
-  // Reusing legacy slot S WITHOUT explicit intent_id (auto-attached I1) MUST be rejected!
+  // 2. Open I1 while legacy slot S is merge_blocked on conv/<tag>:
+  //    - Explicit intent_id='I1' (whose intent branch does not exist yet) MUST be rejected while legacy conv slot is pending (M3).
   log.push(userEvent('先做目的1，再做依赖目的1的目的2', Date.parse('2026-12-06T12:00:00Z')));
   await h.tools.get('codex_intent').execute({ action: 'open', quote: '先做目的1', tag: '目的1' }, h.exec);
   await assert.rejects(
     () => h.tools.get('codex_run').execute({
       write: true,
       cwd: legacySlotPath,
-      task: '尝试自动挂 I1 复用旧槽位',
+      intent_id: 'I1',
+      task: '尝试带 I1 复用旧槽位',
       scope: ['src/a.txt'],
       acceptance: ['改动提交并通过'],
     }, h.exec),
-    /旧对话分支路径|无目的分支|不带 intent_id/,
-    'auto-attached intent_id must be rejected from reusing legacy conv retained slot',
+    /旧分支|旧对话分支路径|无目的分支|不带 intent_id/,
+    'explicit intent_id must be rejected from reusing legacy conv retained slot',
   );
 
-  // 3. Open I2 depending on I1; I1 has an unverified job, and I2 has another job marked needs_changes.
+  // 3. Open I2 depending on I1, pre-create existing intent branches intent/1111eeee/I1 and I2 so M3 allows
+  //    continuing existing intent branches while acquirePerJobSlot still guards against reusing legacy slot S.
   await h.tools.get('codex_intent').execute({ action: 'open', quote: '再做依赖目的1的目的2', tag: '目的2', depends_on: ['I1'] }, h.exec);
+  const convBranch = Object.values(h.readJobWorktrees().slots).find((s) => s.path === legacySlotPath).conv_branch;
+  await ensureIntentBranch({ repo, convBranch, intentId: 'I1', baseBranch: 'main' });
+  await ensureIntentBranch({ repo, convBranch, intentId: 'I2', baseBranch: 'main' });
   await h.runAndCompleteWrite({
     intent_id: 'I1',
     task: 'I1 未核验单改动 src/b.txt',
@@ -1622,7 +1635,7 @@ test('review-must-fix #1: reusing legacy conv retained slot with intent_id (expl
   });
   await h.reviewJob(jobI2Bad.jobId, 'needs_changes', 'needs fix before merge');
 
-  // 4. Dispatching an explicit intent_id='I2' write job targeting legacy slot S MUST be rejected!
+  // 4. Dispatching an explicit intent_id='I2' write job targeting legacy slot S MUST be rejected by acquirePerJobSlot!
   await assert.rejects(
     () => h.tools.get('codex_run').execute({
       write: true,

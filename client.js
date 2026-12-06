@@ -1142,8 +1142,11 @@ window.__ModuleLoader__.load({
           const sid = typeof el.getAttribute === 'function' ? el.getAttribute('data-dcc-intents-dock') : el?.['data-dcc-intents-dock'];
           if (typeof sid !== 'string' || !sid) continue;
           if (!liveMountedSessionIds.includes(sid)) liveMountedSessionIds.push(sid);
+          const rawCount = typeof el.getAttribute === 'function' ? el.getAttribute('data-dcc-intent-count') : el?.['data-dcc-intent-count'];
           const chips = typeof el.querySelectorAll === 'function' ? el.querySelectorAll('.dcc-intent-chip').length : 0;
-          liveIntentCounts[sid] = chips;
+          liveIntentCounts[sid] = rawCount !== null && rawCount !== undefined && /^\d+$/.test(String(rawCount))
+            ? Number(rawCount)
+            : chips;
         }
       }
       return {

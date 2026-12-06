@@ -78,19 +78,30 @@ const GIT_TIMEOUT_MS = 120_000;
 
 // git -C <dir> ...：返回 { code, spawnError, stdout, stderr }，不抛错，由调用方判断。
 // 超时、信号终止或进程启动失败等非数字退出错误返回 code: -1 且 spawnError: true，避免与 git 正常退出码 1（如引用不存在）混淆。
-export function gitRun(dir, args, { timeout = GIT_TIMEOUT_MS, input } = {}) {
+export function gitRun(dir, args, { timeout = GIT_TIMEOUT_MS, input, signal } = {}) {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      return resolve({ code: -1, spawnError: true, stdout: '', stderr: 'aborted' });
+    }
     // DSH 给的 HOME 不是用户目录，读不到全局的 core.longpaths；worktree 路径更深，不开它会因 260 字符上限检出失败。
-    const child = execFile('git', ['-c', 'core.longpaths=true', '-C', dir, ...args], { timeout, maxBuffer: 256 * 1024 * 1024, windowsHide: true, encoding: 'utf8' },
-      (error, stdout, stderr) => {
-        const spawnError = Boolean(error && (error.killed || error.signal || typeof error.code !== 'number' || !Number.isInteger(error.code)));
-        resolve({
-          code: error ? (spawnError ? -1 : error.code) : 0,
-          spawnError,
-          stdout: stdout ?? '',
-          stderr: String(stderr || (spawnError ? error.message : '')).trim(),
-        });
+    const child = execFile('git', ['-c', 'core.longpaths=true', '-C', dir, ...args], {
+      timeout,
+      maxBuffer: 256 * 1024 * 1024,
+      windowsHide: true,
+      encoding: 'utf8',
+      ...(signal ? { signal } : {}),
+    }, (error, stdout, stderr) => {
+      const spawnError = Boolean(error && (
+        error.killed || error.signal || error.name === 'AbortError' || error.code === 'ABORT_ERR' ||
+        typeof error.code !== 'number' || !Number.isInteger(error.code)
+      ));
+      resolve({
+        code: error ? (spawnError ? -1 : error.code) : 0,
+        spawnError,
+        stdout: stdout ?? '',
+        stderr: String(stderr || (spawnError ? error.message : '')).trim(),
       });
+    });
     if (input !== undefined && child.stdin) {
       child.stdin.on('error', () => {});
       child.stdin.end(input);

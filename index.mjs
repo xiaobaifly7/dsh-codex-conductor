@@ -1070,7 +1070,7 @@ const WAIT_GUIDANCE = '同一步用 wait_seconds: 0 派齐已就绪、写入不�
   '留在本轮，先验收已收到的报告，再用 codex_status（wait_seconds: 3600，job_id 与 job_ids 用 runner 任务号）等任意一单完成。';
 const PLANNER_WORKFLOW = `## 并行派单与核验
 
-- 派写入单前，本对话还没有目的就先调用 codex_intent(action="open") 引用用户原话；
+- 派写入单前，本对话还没有目的就先调用 codex_intent(action="open") 引用用户原话；旧分支还有未合并改动时，先把旧单结案合并，再开新目的。
 - 用户提出新需求或新一批目标时开新目的，不复用已完成的旧目的。
 - 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
 - 执行单结束后，按复核规则确需核验时，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；must_verify、安全与数据完整性等强制核验仍须完成。回执标明「风险分级跳过核验」时，不手动补派 codex_verify，核对报告无误后直接用 codex_review 结案。普通条目证据充分时可直接用 codex_review 记录。不等核验结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。下一单用到上一单的结果时，在任务书里写明上一单的任务号或产物路径（或用 builds_on 声明），这样派出的单记为建立在未验收任务之上，最多叠 2 层；互不相关的单不受层数限制。
@@ -2139,6 +2139,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   let dispatching = 0;
   let dispatchGeneration = 0;
   const geminiWrites = new Set();
+  const activeGeminiWrites = new Map();
   const startingWrites = new Set();
   const closeoutFrom = closeoutSince(stateDirectory);
   // 独立依据规则从本机第一次加载这一版起生效；之前结束的任务按 planner 规则（0.9.103）结案，不会因升级变难收尾。
@@ -2470,7 +2471,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 并将 onAutoResolveJobFailed 纳入同一临界区避免迟到失败事件与重试派单竞态。
   const inFlightAutoResolves = new Map();
   const NON_WORKING_INTENT_STATES = new Set(['done', 'ready_to_merge', 'dropped']);
-  // 安全检查（conv/<tag> 领先主线时不强切按目的走）：
+  // 安全检查（旧 conv/<tag> 分支未完时不强切按目的走）：
   // 1. 首次创建目的分支 intent/<conv>/<I> 时，ensureIntentBranch（worktree.mjs）在无未合并前置依赖时
   //    直接从 baseBranch（如 main）拉出，而不是从 conv/<tag> 头拉出；
   // 2. acquireJobWorktree 随后以 baseCommit = ensured.head（即 main）建单工作区，且 useIntentBranch 跳过 conv_wt，
@@ -2478,45 +2479,92 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 3. 虽然 auditIntentCommits 只审 main..intent/<conv>/<I> 不会直接因 conv 提交 fail-closed，
   //    但 conv/<tag> 与 intent/<conv>/<I> 从同一旧 main 分叉推进，新单缺失前序未合并改动且后续与 conv 并回主线会产生冲突
   //    （旧 conv 保留槽位亦拒绝被带 intent_id 的写入单复用）。
-  // 因此：0 目的写入单门禁只在 conv/<tag> 分支不存在、或不领先 base_branch（main）时才拦；
-  // conv/<tag> 领先时照旧放行，等 conv 合并回主线后再自然切入按目的走。
-  const hasAheadConvBranch = async (owner, { cwd, scope } = {}) => {
-    if (!owner || !worktreesFile) return false;
+  // 判定“旧分支未完”覆盖两类情形：
+  //   (a) 该 conv/<tag> 上仍有旧路径（intent_branch 为空）且处于 BLOCKING_SLOT_STATUSES 的独立槽位；
+  //   (b) conv/<tag> 存在且领先 base_branch（ahead > 0），或 git 查询失败/输出异常（保守放行）。
+  // 仓库归属取所有命中路径（entry.path、entry.repo、per-job 槽位 findSlotByPath、以及 repoFor 选仓结果）的并集，
+  // 不做互斥短路，避免多仓会话或保留槽位 _j/<n> 目录被漏检。
+  const findPendingLegacyConvs = async (owner, { cwd, scope, signal } = {}) => {
+    if (!owner || !worktreesFile) return [];
     const opened = openWorktrees(owner);
-    if (!opened.length) return false;
+    if (!opened.length) return [];
     const scoped = Array.isArray(scope)
       ? scope.filter((p) => typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/)/.test(p))
       : [];
     const paths = [cwd, ...scoped].filter((p) => typeof p === 'string' && p.trim());
     let targets = [];
     if (paths.length) {
-      const matchedByWorktree = opened.filter(({ entry }) =>
-        entry?.path && paths.some((p) => withinReal(p, entry.path)),
-      );
-      if (matchedByWorktree.length) {
-        targets = matchedByWorktree;
-      } else {
-        targets = opened.filter(({ entry }) =>
-          entry?.repo && paths.some((p) => withinReal(p, entry.repo)),
-        );
+      const targetMap = new Map();
+      const addTarget = (item) => {
+        if (item?.key && !targetMap.has(item.key)) targetMap.set(item.key, item);
+      };
+      for (const p of paths) {
+        const slot = jobWorktreesFile ? findSlotByPath(p) : null;
+        if (slot) {
+          for (const item of opened) {
+            if ((slot.conv_branch && item.entry?.branch === slot.conv_branch) ||
+                (slot.repo && item.entry?.repo && sameRealPath(item.entry.repo, slot.repo))) {
+              addTarget(item);
+            }
+          }
+        }
+        for (const item of opened) {
+          if (item.entry?.path && withinReal(p, item.entry.path)) addTarget(item);
+          if (item.entry?.repo && withinReal(p, item.entry.repo)) addTarget(item);
+        }
       }
+      if (cfg.worktree.repos.length) {
+        const pickedRepo = repoFor(cfg.worktree.repos, paths);
+        if (pickedRepo) {
+          for (const item of opened) {
+            if (item.entry?.repo && sameRealPath(item.entry.repo, pickedRepo)) addTarget(item);
+          }
+        }
+      }
+      targets = [...targetMap.values()];
     } else {
       targets = opened;
     }
+    const pending = [];
     for (const { entry } of targets) {
       if (!entry?.repo || !entry?.branch) continue;
-      const refRes = await gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${entry.branch}`]);
+      if (jobWorktreesFile) {
+        const hasBlockingLegacySlot = repoJobSlots(entry.repo).some((s) =>
+          s.conv_branch === entry.branch &&
+          !s.intent_branch &&
+          BLOCKING_SLOT_STATUSES.has(s.status),
+        );
+        if (hasBlockingLegacySlot) {
+          pending.push({ entry, reason: 'legacy_slot' });
+          continue;
+        }
+      }
+      const refRes = await gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${entry.branch}`], { timeout: 5_000, signal });
+      if (signal?.aborted) signal.throwIfAborted();
       if (refRes.code === 1 && !refRes.spawnError) continue;
-      if (refRes.code !== 0) return true;
+      if (refRes.code !== 0) {
+        pending.push({ entry, reason: 'git_error' });
+        continue;
+      }
       const baseRef = entry.base_branch ? `refs/heads/${entry.base_branch}` : 'HEAD';
-      const aheadRes = await gitRun(entry.repo, ['rev-list', '--count', `${baseRef}..refs/heads/${entry.branch}`]);
-      if (aheadRes.code !== 0) return true;
-      const ahead = Number(aheadRes.stdout.trim()) || 0;
-      if (ahead > 0) return true;
+      const aheadRes = await gitRun(entry.repo, ['rev-list', '--count', `${baseRef}..refs/heads/${entry.branch}`], { timeout: 5_000, signal });
+      if (signal?.aborted) signal.throwIfAborted();
+      if (aheadRes.code !== 0) {
+        pending.push({ entry, reason: 'git_error' });
+        continue;
+      }
+      const rawAhead = aheadRes.stdout.trim();
+      if (!/^\d+$/.test(rawAhead)) {
+        pending.push({ entry, reason: 'git_error' });
+        continue;
+      }
+      if (Number(rawAhead) > 0) {
+        pending.push({ entry, reason: 'ahead' });
+      }
     }
-    return false;
+    return pending;
   };
-  const resolveDispatchIntentId = async ({ owner, intentId, write, tool = 'codex_run', parent, signal, exec, cwd, scope } = {}) => {
+  const resolveDispatchIntentId = async ({ owner, intentId, write, tool = 'codex_run', parent, signal, exec, cwd, scope, guard } = {}) => {
     if (intentId !== undefined && (typeof intentId !== 'string' || !intentId.trim())) {
       throw new Error(`${tool}: intent_id 必须是有效的目的编号（如 I1）。`);
     }
@@ -2541,22 +2589,50 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (target.lifecycle === 'dropped') {
         throw new Error(`${tool}: 目的 ${target.id}（${target.tag}）已作废，不能向其派单。当前未作废目的：${formatIntents(active)}。`);
       }
+      if (write === true) {
+        const pendingConvs = await findPendingLegacyConvs(owner, { cwd, scope, signal });
+        for (const { entry, reason } of pendingConvs) {
+          if (reason !== 'ahead' && reason !== 'legacy_slot') continue;
+          const expectedIntentBranch = intentBranchName(entry.branch, target.id);
+          let intentBranchExists = false;
+          if (expectedIntentBranch) {
+            const iRef = await gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${expectedIntentBranch}`], { timeout: 5_000, signal });
+            if (signal?.aborted) signal.throwIfAborted();
+            intentBranchExists = iRef.code === 0;
+          }
+          if (!intentBranchExists) {
+            throw new Error(
+              `${tool}: 本对话旧分支 ${entry.branch} 还有未合并改动，目的分支从主线起会看不到它们；` +
+              '先让旧单结案合并（codex_review、codex_continue 不受影响），或者这张单不带 intent_id 继续在旧分支上做。',
+            );
+          }
+        }
+      }
       return target.id;
     }
     if (parent) {
       const inherited = intentStore.resolveJobIntentId(owner, parent, { aliases });
       if (inherited) return inherited;
     }
+    if (write === true) {
+      const pendingConvs = await findPendingLegacyConvs(owner, { cwd, scope, signal });
+      if (pendingConvs.length > 0) {
+        if (guard && typeof guard === 'object') guard.legacyConvBypass = true;
+        return undefined;
+      }
+    }
     if (active.length === 0) {
       if (write !== true || directMode(owner)) return undefined;
-      if (await hasAheadConvBranch(owner, { cwd, scope })) return undefined;
       const utterances = await readSessionUtterances({
         exec,
         ctx,
         sessionId: owner,
         autoMessage: cfg.autoResume?.message,
       }).catch(() => []);
-      if (!utterances.length) return undefined;
+      if (!utterances.length) {
+        if (guard && typeof guard === 'object') guard.noHumanUtterances = true;
+        return undefined;
+      }
       const recent = utterances.slice(-3);
       const recentLines = recent.map((item) => {
         const excerpt = Array.from(String(item.text ?? '')).slice(0, 60).join('');
@@ -2579,6 +2655,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       aliases,
       ctx,
       conductor,
+      activeGeminiWrites: [...activeGeminiWrites.values()],
       signal,
     });
     const stateById = new Map((snapshot?.intents ?? []).map((item) => [item.id, item]));
@@ -4575,6 +4652,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 只有 write=true 的任务加目录写锁；主机模式的只读任务不挡同目录的 gemini_write。
     const writer = cfg.gemini && args.write ? { cwd: normPath(cwd) } : null;
     if (writer && geminiWrites.has(writer.cwd)) throw reject('codex_run: 同一任务目录的 gemini_write 尚未结束，请先等它结束');
+    let hasHumanUtterancesForReminder = null;
+    if (args.write === true && !verificationOf && !routing?.intent_id &&
+        !guard.legacyConvBypass && !guard.noHumanUtterances && !directMode(exec?.agent?.id)) {
+      const utts = await readSessionUtterances({
+        exec,
+        ctx,
+        sessionId: exec?.agent?.id,
+        autoMessage: cfg.autoResume?.message,
+      }).catch(() => []);
+      hasHumanUtterancesForReminder = utts.length > 0;
+    }
     const finish = (result) => {
       const outside = result.scope_paths ? result.out_of_scope : outOfScope(result, cwd, args.scope);
       const value = { ...result, acceptance: args.acceptance, ...(outside ? { out_of_scope: outside } : {}) };
@@ -4582,7 +4670,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       value.blocking = blockingState(value);
       if (verificationOf) value.context = { ...value.context, verification_of: verificationOf };
       rememberProducts(value, exec?.agent?.id);
-      const missingIntent = args.write === true && !verificationOf && !(routing?.intent_id ?? value.context?.routing?.intent_id ?? value.context?.intent_id);
+      const onLegacyConv = Boolean(
+        (routing?.worktree_conv_branch ?? value.context?.routing?.worktree_conv_branch) &&
+        !(routing?.worktree_intent_branch ?? value.context?.routing?.worktree_intent_branch),
+      );
+      const suppressMissingIntent = Boolean(
+        guard.legacyConvBypass ||
+        guard.noHumanUtterances ||
+        onLegacyConv ||
+        directMode(exec?.agent?.id) ||
+        hasHumanUtterancesForReminder === false,
+      );
+      const missingIntent = !suppressMissingIntent && args.write === true && !verificationOf &&
+        !(routing?.intent_id ?? value.context?.routing?.intent_id ?? value.context?.intent_id);
       const reminder = [
         value.status === 'completed' && plannerPrompt(plannerFile)
           ? '规划下一次派活前，再对照系统提示词里的「派活给 Codex 前的规划要求」。' : '',
@@ -5167,6 +5267,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         exec,
         cwd: taskCwd(args, sessionCwd(exec), cfg.workspaces),
         scope: args.scope,
+        guard,
       });
       const baseRouting = {
         ...(routingOf(thread, verifyPrevious ? args.verify_previous : undefined) ?? {}),
@@ -11013,6 +11114,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         aliases,
         ctx,
         conductor,
+        activeGeminiWrites: [...activeGeminiWrites.values()],
         signal: exec?.signal,
       });
       return {
@@ -11168,10 +11270,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       return autoHandover.snapshot(sessions, threshold);
     }, autoAnswer,
     overview: ({ days, signal }) => buildWorkspaceOverview({
-      stateDirectory: stateDirectory ?? '', purposeStore, intentStore, mergeHealthStore, aliases, ctx, conductor, days, signal,
+      stateDirectory: stateDirectory ?? '', purposeStore, intentStore, mergeHealthStore, aliases, ctx, conductor, days,
+      activeGeminiWrites: [...activeGeminiWrites.values()], signal,
     }),
     sessionIntents: ({ sessionId, signal }) => buildSessionIntents({
-      sessionId, stateDirectory: stateDirectory ?? '', intentStore, mergeHealthStore, autoResolveStore, aliases, ctx, conductor, signal,
+      sessionId, stateDirectory: stateDirectory ?? '', intentStore, mergeHealthStore, autoResolveStore, aliases, ctx, conductor,
+      activeGeminiWrites: [...activeGeminiWrites.values()], signal,
     }),
     deriveSession: ({ sessionId, task }) => steerDeriveSession({ ctx, sessionId, task }),
     answerHandover: async (id, accept) => {
@@ -11313,7 +11417,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const busy = geminiWrites.has(key) ? '同一任务目录的 gemini_write 尚未结束，请先等它结束'
         : [...startingWrites].some((writer) => writer.cwd === key) ? '同一任务目录的可写 Codex 任务正在启动，请先等它结束' : '';
       // 查询与启动之间也占住本实例的入口，避免规划端同时派入另一种写任务。
-      if (!busy) geminiWrites.add(key);
+      const activeGeminiKey = !busy ? randomUUID().slice(0, 8) : null;
+      if (!busy) {
+        geminiWrites.add(key);
+        if (owner && resolvedIntentId) {
+          const resolvedOutput = typeof args.output === 'string' && args.output.trim()
+            ? (path.isAbsolute(args.output) ? args.output : (cwd ? path.resolve(cwd, args.output) : args.output))
+            : null;
+          activeGeminiWrites.set(activeGeminiKey, {
+            id: activeGeminiKey,
+            session: owner,
+            intent_id: resolvedIntentId,
+            output: resolvedOutput,
+            cwd,
+            started_at: new Date().toISOString(),
+          });
+        }
+      }
       const write = (signal, extra = {}) => geminiWrite(gemini, { ...args, cwd,
         ...(args.max_chars === undefined && cfg.gemini.defaultMaxChars ? { max_chars: cfg.gemini.defaultMaxChars } : {}) }, conductor,
         { signal, stateDirectory: cfg.stateDir || undefined, busy,
@@ -11341,7 +11461,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           }
           recordGemini({ ...value, ...extra }, owner);
           return value;
-        }).finally(() => { if (!busy) geminiWrites.delete(key); });
+        }).finally(() => {
+          if (!busy) geminiWrites.delete(key);
+          if (activeGeminiKey) activeGeminiWrites.delete(activeGeminiKey);
+        });
       // 默认后台：登记 DSH 后台任务后立即返回，写完由完成通知送回同样的回执；没有 jobs 服务或目录正忙时照常前台执行。
       const jobs = background !== false && !busy && owner ? ctx.get?.('jobs') : undefined;
       if (!jobs) return write(exec?.signal);

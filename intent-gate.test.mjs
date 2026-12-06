@@ -1,11 +1,13 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { apply } from './index.mjs';
-import { openWorktree } from './worktree.mjs';
+import { openWorktree, ensureIntentBranch, acquireJobWorktree } from './worktree.mjs';
 
 const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-intent-gate-test-')));
 after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -33,6 +35,7 @@ function userEvent(text, { time = Date.now(), source = { kind: 'user', principal
 
 function createHarness({
   workDir,
+  workspaces = null,
   stateDir,
   sessionId = 'session-ig01',
   log = [],
@@ -40,6 +43,7 @@ function createHarness({
   directSessions = null,
   onStart = null,
   launchGemini = null,
+  geminiAction = null,
 } = {}) {
   mkdirSync(workDir, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
@@ -78,7 +82,14 @@ function createHarness({
     if (cmd === 'list') {
       const statusIdx = argv.indexOf('--status');
       const statusFilter = statusIdx >= 0 ? argv[statusIdx + 1] : null;
-      const list = [...jobsById.values()].filter((j) => !statusFilter || (j.execution_status ?? j.status) === statusFilter);
+      const parentIdx = argv.indexOf('--parent-job') >= 0 ? argv.indexOf('--parent-job') : argv.indexOf('--parent');
+      const parentFilter = parentIdx >= 0 ? argv[parentIdx + 1] : null;
+      const contIdx = argv.indexOf('--continuation-of');
+      const contFilter = contIdx >= 0 ? argv[contIdx + 1] : null;
+      const list = [...jobsById.values()].filter((j) =>
+        (!statusFilter || (j.execution_status ?? j.status) === statusFilter) &&
+        (!parentFilter || j.parent_job_id === parentFilter || j.context?.continuation?.parent_job_id === parentFilter) &&
+        (!contFilter || j.context?.continuation?.parent_job_id === contFilter));
       return { status: 'completed', jobs: list, total: list.length, eof: true };
     }
     if (cmd === 'status') {
@@ -117,19 +128,38 @@ function createHarness({
   };
 
   let geminiLaunched = false;
-  const defaultGeminiLaunch = () => {
+  const defaultGeminiLaunch = (_command, argv, options) => {
     geminiLaunched = true;
-    throw new Error('mock_gemini_reached');
+    const child = new EventEmitter();
+    Object.assign(child, {
+      argv,
+      env: options?.env,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill() { setImmediate(() => this.emit('close', null)); return true; },
+    });
+    child.stdin.resume();
+    child.stdin.on('finish', () => setImmediate(() => {
+      if (typeof geminiAction === 'function') {
+        geminiAction({ child, cwd: options?.cwd ?? workDir });
+        return;
+      }
+      child.stdout.end();
+      child.stderr.end();
+      child.emit('close', 1);
+    }));
+    return child;
   };
 
   apply(ctx, {
     stateDir,
-    workspaces: [workDir],
+    workspaces: workspaces ?? [workDir],
     closeoutGuard: false,
     autoVerify: 'off',
     taskBriefGuard: 'off',
     ...(worktree ? { worktree } : {}),
-    gemini: { command: 'C:\\Users\\fixture\\AppData\\Local\\agy\\bin\\agy.exe' },
+    gemini: { command: 'C:\\Users\\fixture\\AppData\\Local\\agy\\bin\\agy.exe', timeoutSeconds: 5, idleTimeoutSeconds: 5 },
   }, runner, launchGemini ?? defaultGeminiLaunch);
 
   const exec = { agent: agentObj };
@@ -295,6 +325,15 @@ test('intent gate allows exempt paths: read-only, 0 human utterances, direct mod
       sessionId: 'session-ig-direct',
       log: [userEvent('直接帮我改好这个脚本')],
       directSessions: ['session-ig-direct'],
+      geminiAction: ({ child, cwd }) => {
+        const out = path.join(cwd, 'direct-out.md');
+        writeFileSync(out, '直接模式写入的正文。\n');
+        child.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', tool_info: { parameters: { Path: out } } } }) + '\n');
+        child.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '已写入' } }) + '\n');
+        child.stdout.end();
+        child.stderr.end();
+        child.emit('close', 0);
+      },
     });
     const res = await h.tools.get('codex_run').execute({
       task: '直接修改脚本参数并运行确认结果',
@@ -303,16 +342,20 @@ test('intent gate allows exempt paths: read-only, 0 human utterances, direct mod
       cwd: workDir,
     }, h.exec);
     assert.ok(res.job_id);
+    // Complete the Codex writer so gemini_write directory write lock does not reject before launch
+    const runningDirectJob = h.jobsById.get(res.job_id);
+    runningDirectJob.status = 'completed';
+    runningDirectJob.execution_status = 'completed';
 
     const gem = await h.tools.get('gemini_write').execute({
-      prompt: '写一段简短说明',
+      prompt: '根据素材写一段简短说明，不要编造事实。',
       sources: ['src.md'],
       output: 'direct-out.md',
       cwd: workDir,
       background: false,
     }, h.exec);
-    assert.ok(gem && typeof gem === 'object', 'direct mode gemini_write must bypass intent gate without throwing');
-    assert.ok(!String(gem.error ?? '').includes('本对话还没有目的'));
+    assert.equal(h.wasGeminiLaunched(), true, 'direct mode gemini_write must bypass intent gate and launch Gemini');
+    assert.equal(gem.status, 'completed');
   }
 
   // 4) codex_continue and codex_verify inherit parent intent_id (and do not hit 0-intent gate)
@@ -492,7 +535,11 @@ test('conv-ahead safety (item 2): gate blocks when conv does not exist or ahead=
   assert.ok(allowed.job_id, 'must allow legacy conv write when conv/<tag> is ahead of main');
   assert.equal(h.dispatched[0].context.routing?.intent_id, undefined);
 
-  // Case C: after conv/<tag> merges into main (ahead === 0 again) -> gate BLOCKS again
+  // Case C: after Case B's slot settles and conv/<tag> merges into main (ahead === 0, no blocking legacy slot) -> gate BLOCKS again
+  const allowedJob = h.jobsById.get(allowed.job_id);
+  allowedJob.status = 'completed';
+  allowedJob.execution_status = 'completed';
+  await h.tools.get('codex_status').execute({ job_id: allowed.job_id, wait_seconds: 0 }, h.exec);
   git(repo, 'merge', '--ff-only', convSha);
   assert.equal(Number(git(repo, 'rev-list', '--count', `main..${openedWt.branch}`).trim()), 0);
 
@@ -641,45 +688,566 @@ test('three error messages, tool intent_id descriptions, PLANNER_WORKFLOW front-
     assert.ok(desc.includes('codex_intent(action="open")'), `${name} intent_id description should mention codex_intent(action="open")`);
   }
 
-  // 4) PLANNER_WORKFLOW front-loads the 2 short intent rules at the top
+  // 4) PLANNER_WORKFLOW front-loads the 2 short intent rules (with legacy conv clause from M4)
   const prompt = h.getSystemPrompt();
   const wfStart = prompt.indexOf('## 并行派单与核验');
   assert.ok(wfStart >= 0, 'PLANNER_WORKFLOW heading must exist');
-  const wfTop = prompt.slice(wfStart, wfStart + 260);
-  assert.match(wfTop, /派写入单前，本对话还没有目的就先调用 codex_intent\(action="open"\) 引用用户原话/);
+  const wfTop = prompt.slice(wfStart, wfStart + 320);
+  assert.match(wfTop, /派写入单前，本对话还没有目的就先调用 codex_intent\(action="open"\) 引用用户原话；旧分支还有未合并改动时，先把旧单结案合并，再开新目的。/);
   assert.match(wfTop, /用户提出新需求或新一批目标时开新目的，不复用已完成的旧目的/);
 
-  // 5) Missing-intent reminder appears on completed write job without intent_id
-  const hNoHuman = createHarness({
-    workDir: path.join(root, 'work2'),
-    stateDir: path.join(root, 'state2'),
-    sessionId: 'session-ig-rem',
-    log: [],
-    onStart: ({ id, payload }) => ({
+  // 5) M4: missing-intent reminder is suppressed for 0-utterance, directMode, and legacy conv bypass,
+  //    but shown when a completed non-git write job lacks intent_id in a normal human session (e.g. codex_continue on legacy job).
+  const completedStart = ({ id, payload }) => ({
+    status: 'completed',
+    execution_status: 'completed',
+    startReturn: {
       status: 'completed',
-      execution_status: 'completed',
-      startReturn: {
-        status: 'completed',
-        job_id: id,
-        thread_id: `th-${id}`,
-        cwd: payload.cwd,
-        context: payload.context,
-        report: {
-          summary: '完成',
-          criteria: [{ criterion: '执行成功', status: 'met', evidence: 'ok' }],
-          files_changed: [],
-          blockers: [],
-          unresolved: [],
-          deviations: [],
-        },
+      job_id: id,
+      thread_id: `th-${id}`,
+      cwd: payload.cwd,
+      context: payload.context,
+      report: {
+        summary: '完成',
+        criteria: [{ criterion: '执行成功', status: 'met', evidence: 'ok' }],
+        files_changed: [],
+        blockers: [],
+        unresolved: [],
+        deviations: [],
       },
-    }),
+    },
   });
-  const unlinked = await hNoHuman.tools.get('codex_run').execute({
+
+  // 5a: 0 human utterances -> NO missing-intent reminder
+  const hNoHuman = createHarness({
+    workDir: path.join(root, 'work-nohuman'),
+    stateDir: path.join(root, 'state-nohuman'),
+    sessionId: 'session-ig-rem-nh',
+    log: [],
+    onStart: completedStart,
+  });
+  const unlinkedNoHuman = await hNoHuman.tools.get('codex_run').execute({
     task: '无原话自动写单任务执行与落盘检查',
     acceptance: ['执行成功'],
     write: true,
-    cwd: path.join(root, 'work2'),
+    cwd: path.join(root, 'work-nohuman'),
   }, hNoHuman.exec);
-  assert.match(unlinked.next, /codex_intent\(action="open"\)/, 'completed write job without intent_id must include reminder');
+  assert.doesNotMatch(unlinkedNoHuman.next, /本次写入单未绑定目的/, '0-utterance session must not emit missingIntent reminder');
+
+  // 5b: directMode -> NO missing-intent reminder
+  const hDirect = createHarness({
+    workDir: path.join(root, 'work-direct'),
+    stateDir: path.join(root, 'state-direct'),
+    sessionId: 'session-ig-rem-direct',
+    log: [userEvent('直接改好这个文件')],
+    directSessions: ['session-ig-rem-direct'],
+    onStart: completedStart,
+  });
+  const unlinkedDirect = await hDirect.tools.get('codex_run').execute({
+    task: 'direct 模式下的写单执行与落盘检查',
+    acceptance: ['执行成功'],
+    write: true,
+    cwd: path.join(root, 'work-direct'),
+  }, hDirect.exec);
+  assert.doesNotMatch(unlinkedDirect.next, /本次写入单未绑定目的/, 'directMode session must not emit missingIntent reminder');
+
+  // 5c: legacy conv ahead bypass -> NO missing-intent reminder
+  const convRemRepo = path.join(root, 'repo-conv-rem');
+  const convRemState = path.join(root, 'state-conv-rem');
+  const convRemWtRoot = path.join(root, 'wts-conv-rem');
+  mkdirSync(path.join(convRemRepo, 'src'), { recursive: true });
+  mkdirSync(convRemState, { recursive: true });
+  writeFileSync(path.join(convRemRepo, 'src', 'a.txt'), 'base\n');
+  git(convRemRepo, 'init', '-q', '-b', 'main');
+  git(convRemRepo, 'config', 'core.autocrlf', 'false');
+  commitAll(convRemRepo, 'init');
+  const openedRemWt = await openWorktree({ repo: convRemRepo, root: convRemWtRoot, owner: 'session-ig-rem-conv' });
+  writeFileSync(path.join(openedRemWt.path, 'src', 'a.txt'), 'conv-ahead\n');
+  commitAll(openedRemWt.path, 'conv ahead commit');
+  writeFileSync(path.join(convRemState, 'session-worktrees.json'), JSON.stringify({
+    [`session-ig-rem-conv::${convRemRepo}`]: { status: 'open', repo: convRemRepo, ...openedRemWt, at: new Date().toISOString() },
+  }));
+  const hConvRem = createHarness({
+    workDir: convRemRepo,
+    stateDir: convRemState,
+    sessionId: 'session-ig-rem-conv',
+    log: [userEvent('接着旧分支修改代码')],
+    worktree: { repos: [convRemRepo], root: convRemWtRoot, perJob: true },
+    onStart: completedStart,
+  });
+  const unlinkedConv = await hConvRem.tools.get('codex_run').execute({
+    task: '旧分支未完放行的写单任务执行与校验',
+    acceptance: ['执行成功'],
+    write: true,
+    cwd: convRemRepo,
+  }, hConvRem.exec);
+  assert.doesNotMatch(unlinkedConv.next, /本次写入单未绑定目的/, 'legacy conv bypass must not emit missingIntent reminder');
+
+  // 5d: normal human non-git session completing write job without intent_id (e.g. codex_continue on legacy job) -> DOES emit reminder
+  const hContRem = createHarness({
+    workDir: path.join(root, 'work-cont-rem'),
+    stateDir: path.join(root, 'state-cont-rem'),
+    sessionId: 'session-ig-rem-cont',
+    log: [userEvent('继续把非 git 脚本改完')],
+    onStart: completedStart,
+  });
+  hContRem.jobsById.set('20261207-040009-legacy9', {
+    job_id: '20261207-040009-legacy9',
+    status: 'completed',
+    execution_status: 'completed',
+    verification_status: 'needs_changes',
+    cwd: path.join(root, 'work-cont-rem'),
+    log_dir: path.join(root, 'logs-cont-rem'),
+    thread_id: 'th-legacy9',
+    sandbox: 'workspace-write',
+    context: { owner: 'session-ig-rem-cont', write: true, task: '修改非 git 脚本', acceptance: ['执行成功'] },
+    structured: {
+      summary: '待补齐',
+      criteria: [{ criterion: '执行成功', status: 'not_met', evidence: '缺一行' }],
+      files_changed: ['a.mjs'],
+      blockers: [{ id: 'b1', kind: 'implementation', message: '缺实现', question: '', resolution: '补齐实现' }],
+      unresolved: [],
+      deviations: [],
+    },
+  });
+  const contUnlinked = await hContRem.tools.get('codex_continue').execute({
+    job_id: '20261207-040009-legacy9',
+    resolution: '补齐缺失实现并验证通过',
+  }, hContRem.exec);
+  assert.match(contUnlinked.next, /本次写入单未绑定目的/, 'normal human non-git write job without intent_id must emit reminder');
+});
+
+test('M1 regression: per-job retained slot cwd (_j/n) with relative scope and blocking legacy slot (even when conv ahead==0) bypasses 0-intent gate', async () => {
+  const root = path.join(tmp, 'm1-slot-cwd');
+  const repo = path.join(root, 'repo');
+  const stateDir = path.join(root, 'state');
+  const wtRoot = path.join(root, 'wts');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(path.join(repo, 'src', 'a.txt'), 'base\n');
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'core.autocrlf', 'false');
+  commitAll(repo, 'init');
+
+  const sessionId = 'session-m1010203';
+  const openedWt = await openWorktree({ repo, root: wtRoot, owner: sessionId });
+  writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+    [`${sessionId}::${repo}`]: { status: 'open', repo, ...openedWt, at: new Date().toISOString() },
+  }));
+  // Acquire a real per-job slot _j/1 on conv branch (conv ahead is STILL 0!), leave a real untracked file so reconcile keeps it merge_blocked
+  const acq = await acquireJobWorktree({
+    repo,
+    root: wtRoot,
+    convBranch: openedWt.branch,
+    jobBranch: 'job/m1010203/s1',
+    existingSlots: [],
+  });
+  writeFileSync(path.join(acq.path, 'dirty-blocker.tmp'), 'dirty\n');
+  writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify({
+    version: 1,
+    slots: {
+      [acq.slot_id]: {
+        slot_id: acq.slot_id,
+        path: acq.path,
+        repo,
+        status: 'merge_blocked',
+        owner: 'j-m1legacy',
+        session_owner: sessionId,
+        intent_id: null,
+        intent_branch: null,
+        conv_branch: openedWt.branch,
+        conv_path: openedWt.path,
+        job_id: '20261207-050000-m1slot1',
+        branch: acq.branch,
+        base: acq.base,
+        verify_job_ids: [],
+        links: [],
+      },
+    },
+  }));
+  assert.equal(Number(git(repo, 'rev-list', '--count', `main..${openedWt.branch}`).trim()), 0, 'sanity: conv ahead is 0');
+
+  const h = createHarness({
+    workDir: repo,
+    stateDir,
+    sessionId,
+    log: [userEvent('清理保留槽位并完成 src/a.txt 修改')],
+    worktree: { repos: [repo], root: wtRoot, perJob: true },
+  });
+
+  // Counterexample M1: cwd points to _j/1, scope is relative ['src/a.txt'], conv ahead == 0, 0 intents, human utterance exists!
+  // Must NOT be blocked by 0-intent gate (otherwise opening I1 would be rejected by acquirePerJobSlot -> deadlock!).
+  const res = await h.tools.get('codex_run').execute({
+    task: '清理保留槽位脏文件并完成 src/a.txt 改动',
+    acceptance: ['槽位清理并提交成功'],
+    write: true,
+    cwd: acq.path,
+    scope: ['src/a.txt'],
+  }, h.exec);
+  assert.ok(res.job_id, 'must allow reusing legacy blocking slot _j/1 without hitting 0-intent gate');
+  assert.equal(h.dispatched[0].context.routing?.intent_id, undefined);
+});
+
+test('M2 regression: multi-repo session unions all matched repos/worktrees instead of mutually excluding ahead repo B when scope hits repo A worktree', async () => {
+  const root = path.join(tmp, 'm2-multirepo');
+  const repoA = path.join(root, 'repoA');
+  const repoB = path.join(root, 'repoB');
+  const stateDir = path.join(root, 'state');
+  const wtRoot = path.join(root, 'wts');
+  for (const r of [repoA, repoB]) {
+    mkdirSync(path.join(r, 'src'), { recursive: true });
+    writeFileSync(path.join(r, 'src', 'file.txt'), 'init\n');
+    git(r, 'init', '-q', '-b', 'main');
+    git(r, 'config', 'core.autocrlf', 'false');
+    commitAll(r, 'init');
+  }
+  mkdirSync(stateDir, { recursive: true });
+
+  const sessionId = 'session-m2010203';
+  const wtA = await openWorktree({ repo: repoA, root: wtRoot, owner: sessionId });
+  const wtB = await openWorktree({ repo: repoB, root: wtRoot, owner: sessionId });
+  // Repo A conv is NOT ahead (0); Repo B conv IS ahead (1)
+  writeFileSync(path.join(wtB.path, 'src', 'file.txt'), 'b-conv-ahead\n');
+  commitAll(wtB.path, 'repoB legacy commit');
+  assert.equal(Number(git(repoA, 'rev-list', '--count', `main..${wtA.branch}`).trim()), 0);
+  assert.equal(Number(git(repoB, 'rev-list', '--count', `main..${wtB.branch}`).trim()), 1);
+
+  writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+    [`${sessionId}::${repoA}`]: { status: 'open', repo: repoA, ...wtA, at: new Date().toISOString() },
+    [`${sessionId}::${repoB}`]: { status: 'open', repo: repoB, ...wtB, at: new Date().toISOString() },
+  }));
+
+  const h = createHarness({
+    workDir: repoB,
+    workspaces: [repoA, repoB, wtRoot],
+    stateDir,
+    sessionId,
+    log: [userEvent('同步修改 repoB 和 repoA 里的配置')],
+    worktree: { repos: [repoA, repoB], root: wtRoot, perJob: true },
+  });
+
+  // Counterexample M2: cwd is repoB (ahead==1), scope points to wtA.path (ahead==0).
+  // Must check union of repoA and repoB, detect repoB's ahead conv, and allow!
+  const res = await h.tools.get('codex_run').execute({
+    task: '在 repoB 中更新配置并核对 repoA 路径引用',
+    acceptance: ['配置更新完成'],
+    write: true,
+    cwd: repoB,
+    scope: [path.join(wtA.path, 'src', 'file.txt'), path.join(repoB, 'src', 'file.txt')],
+  }, h.exec);
+  assert.ok(res.job_id, 'must detect repoB ahead conv even when scope also references repoA worktree');
+  assert.equal(h.dispatched[0].context.routing?.intent_id, undefined);
+});
+
+test('M3 regression: existing intent(s) + pending legacy conv — omit intent_id uses legacy conv (1 or 2 intents, no deadlock), explicit intent_id rejected if intent branch absent, allowed if branch exists', async () => {
+  const root = path.join(tmp, 'm3-existing-intents-conv');
+  const repo = path.join(root, 'repo');
+  const stateDir = path.join(root, 'state');
+  const wtRoot = path.join(root, 'wts');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(path.join(repo, 'src', 'app.txt'), 'v1\n');
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'core.autocrlf', 'false');
+  commitAll(repo, 'init');
+
+  const sessionId = 'session-m3010203';
+  const openedWt = await openWorktree({ repo, root: wtRoot, owner: sessionId });
+  writeFileSync(path.join(openedWt.path, 'src', 'app.txt'), 'v2-conv-unmerged\n');
+  commitAll(openedWt.path, 'unmerged conv commit');
+  writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+    [`${sessionId}::${repo}`]: { status: 'open', repo, ...openedWt, at: new Date().toISOString() },
+  }));
+
+  const h = createHarness({
+    workDir: repo,
+    stateDir,
+    sessionId,
+    log: [userEvent('先把旧分支收尾，顺便做目的甲和目的乙')],
+    worktree: { repos: [repo], root: wtRoot, perJob: true },
+  });
+  const intentTool = h.tools.get('codex_intent');
+  const runTool = h.tools.get('codex_run');
+
+  // Open I1 (sole active intent) while conv/<tag> has unmerged commits
+  await intentTool.execute({ action: 'open', quote: '做目的甲', tag: '目的甲' }, h.exec);
+
+  // Case 1a (omit intent_id with 1 intent): must return undefined and stay on legacy conv path (NOT auto-attach I1!)
+  const legacyRun1 = await runTool.execute({
+    task: '修复旧分支上意外删除的跟踪文件以解除合并阻塞',
+    acceptance: ['旧分支恢复正常'],
+    write: true,
+    cwd: repo,
+  }, h.exec);
+  assert.ok(legacyRun1.job_id);
+  assert.equal(h.dispatched[0].context.routing?.intent_id, undefined, 'must NOT auto-attach I1 while conv is pending');
+  assert.equal(h.dispatched[0].context.routing?.worktree_intent_branch, undefined, 'must stay on legacy conv branch');
+
+  // Case 2 (explicit intent_id='I1' when intent/<conv>/I1 does NOT exist yet): MUST reject with exact M3 copy
+  let explicitErr = '';
+  await assert.rejects(
+    () => runTool.execute({
+      task: '尝试在旧分支未合并时强行从主线起目的分支 I1',
+      acceptance: ['不应启动'],
+      write: true,
+      cwd: repo,
+      intent_id: 'I1',
+    }, h.exec),
+    (err) => {
+      explicitErr = err.message;
+      return true;
+    },
+  );
+  assert.ok(explicitErr.includes(`本对话旧分支 ${openedWt.branch} 还有未合并改动`), `unexpected error: ${explicitErr}`);
+  assert.match(explicitErr, /目的分支从主线起会看不到它们/);
+  assert.match(explicitErr, /codex_review、codex_continue 不受影响/);
+  assert.match(explicitErr, /不带 intent_id 继续在旧分支上做/);
+
+  // Open I2 (now >=2 working intents) -> Case 1b (omit intent_id with >=2 intents): STILL allowed on legacy conv path (no deadlock!)
+  await intentTool.execute({ action: 'open', quote: '目的乙', tag: '目的乙' }, h.exec);
+  const legacyRun2 = await runTool.execute({
+    task: '有两个目的时仍不带 intent_id 修复旧分支上的阻塞问题',
+    acceptance: ['修复完成'],
+    write: true,
+    cwd: repo,
+  }, h.exec);
+  assert.ok(legacyRun2.job_id);
+  assert.equal(h.dispatched[1].context.routing?.intent_id, undefined, 'must allow omitting intent_id even with >=2 intents while conv is pending');
+
+  // Case 3 (explicit intent_id='I1' when intent/<conv>/I1 ALREADY exists): MUST be allowed
+  await ensureIntentBranch({ repo, convBranch: openedWt.branch, intentId: 'I1', baseBranch: 'main' });
+  const existingIntentRun = await runTool.execute({
+    task: '在已存在的目的分支 I1 上继续推进改动',
+    acceptance: ['改动提交'],
+    write: true,
+    cwd: repo,
+    intent_id: 'I1',
+  }, h.exec);
+  assert.ok(existingIntentRun.job_id);
+  assert.equal(h.dispatched[2].context.routing?.intent_id, 'I1');
+  assert.equal(h.dispatched[2].context.routing?.worktree_intent_branch, `intent/${openedWt.branch.replace(/^conv\//, '')}/I1`);
+});
+
+test('M5 regression: non-git gemini_write updates intent state across queued -> running -> blocked -> done', async () => {
+  const root = path.join(tmp, 'm5-gemini-intent-state');
+  const workDir = path.join(root, 'notes');
+  const stateDir = path.join(root, 'state');
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(path.join(workDir, 'src.md'), '素材事实：本节介绍非 git 目录的写作状态流转。\n');
+
+  let pendingChild = null;
+  let mode = 'hold_then_fail';
+  let releaseLaunch = null;
+  let startedSignal = null;
+  let startedPromise = new Promise((r) => { startedSignal = r; });
+
+  const h = createHarness({
+    workDir,
+    stateDir,
+    sessionId: 'session-m5-notes',
+    log: [userEvent('帮我把第一章教程写完并保存，再写第二章')],
+    geminiAction: ({ child, cwd }) => {
+      pendingChild = { child, cwd };
+      startedSignal?.();
+      if (mode === 'hold_then_fail') {
+        releaseLaunch = () => {
+          child.stderr.write('simulated write failure\n');
+          child.stdout.end();
+          child.stderr.end();
+          child.emit('close', 1);
+        };
+      } else if (mode === 'hold_then_succeed') {
+        releaseLaunch = () => {
+          const out = path.join(cwd, 'ch1.md');
+          writeFileSync(out, '# 第一章\n\n非 git 目录写作完成。\n');
+          child.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_file', tool_info: { parameters: { Path: out } } } }) + '\n');
+          child.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '已写入' } }) + '\n');
+          child.stdout.end();
+          child.stderr.end();
+          child.emit('close', 0);
+        };
+      }
+    },
+  });
+
+  const intentTool = h.tools.get('codex_intent');
+  const geminiTool = h.tools.get('gemini_write');
+
+  // 1) open -> queued
+  const opened = await intentTool.execute({ action: 'open', quote: '把第一章教程写完并保存', tag: '第一章写完' }, h.exec);
+  assert.equal(opened.intent.id, 'I1');
+  const list0 = await intentTool.execute({ action: 'list' }, h.exec);
+  assert.equal(list0.intents[0].state, 'queued');
+
+  // 2) gemini_write running -> intent state is 'running' (执行中)
+  try {
+    const failRunPromise = geminiTool.execute({
+      prompt: '根据素材写出第一章正文，不要编造事实。',
+      sources: ['src.md'],
+      output: 'ch1.md',
+      cwd: workDir,
+      background: false,
+      intent_id: 'I1',
+    }, h.exec);
+    await startedPromise;
+    const listRunning = await intentTool.execute({ action: 'list' }, h.exec);
+    assert.equal(listRunning.intents[0].state, 'running', 'in-flight gemini_write must put intent in running state');
+    assert.equal(listRunning.intents[0].state_label, '执行中');
+
+    // 3) gemini_write fails -> intent state becomes 'blocked' (受阻)
+    releaseLaunch();
+    releaseLaunch = null;
+    const failResult = await failRunPromise;
+    assert.equal(failResult.status, 'failed');
+    const listBlocked = await intentTool.execute({ action: 'list' }, h.exec);
+    assert.equal(listBlocked.intents[0].state, 'blocked', 'failed gemini_write must put intent in blocked state');
+
+    // 4) Retry gemini_write and succeed -> running -> done (完成)
+    mode = 'hold_then_succeed';
+    startedPromise = new Promise((r) => { startedSignal = r; });
+    const okRunPromise = geminiTool.execute({
+      prompt: '根据素材重新写出第一章正文，不要编造事实。',
+      sources: ['src.md'],
+      output: 'ch1.md',
+      cwd: workDir,
+      background: false,
+      intent_id: 'I1',
+    }, h.exec);
+    await startedPromise;
+    const listRetryRunning = await intentTool.execute({ action: 'list' }, h.exec);
+    assert.equal(listRetryRunning.intents[0].state, 'running', 'retrying gemini_write must show running');
+    releaseLaunch();
+    releaseLaunch = null;
+    const okResult = await okRunPromise;
+    assert.equal(okResult.status, 'completed');
+    assert.ok(pendingChild);
+  } finally {
+    releaseLaunch?.();
+  }
+
+  const listDone = await intentTool.execute({ action: 'list' }, h.exec);
+  assert.equal(listDone.intents[0].state, 'done', 'completed non-git gemini_write must transition intent to done');
+  assert.equal(listDone.intents[0].state_label, '完成');
+  assert.equal(listDone.intents[0].job_counts.done, 1);
+
+  // 5) Because I1 is now 'done', a subsequent write without intent_id must be rejected (prompting to open I2)
+  await assert.rejects(
+    () => geminiTool.execute({
+      prompt: '根据素材写出第二章正文，不要编造事实。',
+      sources: ['src.md'],
+      output: 'ch2.md',
+      cwd: workDir,
+      background: false,
+    }, h.exec),
+    /用户提的新需求请先调用 codex_intent\(action="open"\) 新开目的/,
+  );
+});
+
+test('edge cases: codex_run_batch mixed read/write, repo subdirectory cwd, git failure fail-open, and non-main base branch', async () => {
+  // 1) codex_run_batch mixed read (write=false) and write (write=true) with 0 intents & human utterances
+  {
+    const root = path.join(tmp, 'edge-batch-mixed');
+    const workDir = path.join(root, 'work');
+    const h = createHarness({
+      workDir,
+      stateDir: path.join(root, 'state'),
+      sessionId: 'session-edge-batch',
+      log: [userEvent('先调研再修改模块代码')],
+    });
+    const res = await h.tools.get('codex_run_batch').execute({
+      jobs: [
+        { task: '只读检查项目目录和配置文件内容', acceptance: ['列出配置项'], write: false, cwd: workDir },
+        { task: '修改项目核心模块代码并补充单测', acceptance: ['单测通过'], write: true, cwd: workDir },
+      ],
+    }, h.exec);
+    assert.equal(res.succeeded, 1, 'read-only item in mixed batch must succeed');
+    assert.equal(res.failed, 1, 'write item in mixed batch must be rejected by 0-intent gate');
+    assert.ok(res.results[0].job_id);
+    assert.match(res.results[1].error, /本对话还没有目的/);
+  }
+
+  // 2) cwd is a repo subdirectory + non-main base branch (develop)
+  {
+    const root = path.join(tmp, 'edge-subdir-nonmain');
+    const repo = path.join(root, 'repo');
+    const subDir = path.join(repo, 'packages', 'sub');
+    const stateDir = path.join(root, 'state');
+    const wtRoot = path.join(root, 'wts');
+    mkdirSync(subDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(path.join(subDir, 'index.js'), 'export const v = 1;\n');
+    git(repo, 'init', '-q', '-b', 'develop');
+    git(repo, 'config', 'core.autocrlf', 'false');
+    commitAll(repo, 'init on develop');
+
+    const sessionId = 'session-ed010203';
+    const openedWt = await openWorktree({ repo, root: wtRoot, owner: sessionId });
+    assert.equal(openedWt.base_branch, 'develop');
+    writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+      [`${sessionId}::${repo}`]: { status: 'open', repo, ...openedWt, at: new Date().toISOString() },
+    }));
+    const h = createHarness({
+      workDir: subDir,
+      workspaces: [repo],
+      stateDir,
+      sessionId,
+      log: [userEvent('修改子目录里的模块代码')],
+      worktree: { repos: [repo], root: wtRoot, perJob: true },
+    });
+
+    // ahead === 0 on develop -> blocks even when cwd is a subdirectory of repo
+    await assert.rejects(
+      () => h.tools.get('codex_run').execute({
+        task: '在子目录更新模块版本号并运行校验',
+        acceptance: ['校验通过'],
+        write: true,
+        cwd: subDir,
+      }, h.exec),
+      /本对话还没有目的/,
+    );
+
+    // ahead === 1 on develop -> allows when cwd is a subdirectory of repo
+    writeFileSync(path.join(openedWt.path, 'packages', 'sub', 'index.js'), 'export const v = 2;\n');
+    commitAll(openedWt.path, 'conv commit ahead of develop');
+    const ok = await h.tools.get('codex_run').execute({
+      task: '在子目录继续修改基于 develop 的旧分支代码',
+      acceptance: ['校验通过'],
+      write: true,
+      cwd: subDir,
+    }, h.exec);
+    assert.ok(ok.job_id);
+  }
+
+  // 3) git command failure (non-git dir recorded as entry.repo) -> fail-open (allows)
+  {
+    const root = path.join(tmp, 'edge-git-failopen');
+    const fakeRepo = path.join(root, 'not-a-git-repo');
+    const stateDir = path.join(root, 'state');
+    mkdirSync(fakeRepo, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    const sessionId = 'session-ed990011';
+    writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+      [`${sessionId}::${fakeRepo}`]: {
+        status: 'open',
+        repo: fakeRepo,
+        path: fakeRepo,
+        branch: 'conv/ed990011',
+        base_branch: 'main',
+        at: new Date().toISOString(),
+      },
+    }));
+    const h = createHarness({
+      workDir: fakeRepo,
+      stateDir,
+      sessionId,
+      log: [userEvent('改一下这个目录里的文件')],
+    });
+    const ok = await h.tools.get('codex_run').execute({
+      task: '在 git 状态不可读的目录里保守放行写单',
+      acceptance: ['派单放行'],
+      write: true,
+      cwd: fakeRepo,
+    }, h.exec);
+    assert.ok(ok.job_id, 'git failure on open worktree entry must fail-open');
+  }
 });

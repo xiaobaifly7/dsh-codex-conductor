@@ -1940,6 +1940,10 @@ test('runSelftest reports dock.slotRegistered, live [data-dcc-intents-dock] coun
     getAttribute: (name) => (name === 'data-dcc-intents-dock' ? 'session-live-1' : null),
     querySelectorAll: (sel) => (sel === '.dcc-intent-chip' ? [{}, {}] : []),
   };
+  const liveDockOverflowEl = {
+    getAttribute: (name) => (name === 'data-dcc-intents-dock' ? 'session-live-overflow' : name === 'data-dcc-intent-count' ? '5' : null),
+    querySelectorAll: (sel) => (sel === '.dcc-intent-chip' ? [{}, {}] : []),
+  };
   const makeDomNode = () => {
     let currentTree = null;
     const node = {
@@ -1997,7 +2001,7 @@ test('runSelftest reports dock.slotRegistered, live [data-dcc-intents-dock] coun
     document: {
       createElement: () => makeDomNode(),
       body: { appendChild: (n) => { n.appended = true; } },
-      querySelectorAll: (sel) => (sel === '[data-dcc-intents-dock]' ? [liveDockEl] : []),
+      querySelectorAll: (sel) => (sel === '[data-dcc-intents-dock]' ? [liveDockEl, liveDockOverflowEl] : []),
     },
     window: { addEventListener() {}, removeEventListener() {} },
     modules: {
@@ -2070,8 +2074,8 @@ test('runSelftest reports dock.slotRegistered, live [data-dcc-intents-dock] coun
   assert.equal(activeProbeSession, 'session-probe-2');
   assert.equal(resWithIntents.dock.slotRegistered, true);
   assert.equal(resWithIntents.dock.slotError, undefined);
-  assert.deepEqual(plain(resWithIntents.dock.liveMountedSessionIds), ['session-live-1']);
-  assert.deepEqual(plain(resWithIntents.dock.liveIntentCounts), { 'session-live-1': 2 });
+  assert.deepEqual(plain(resWithIntents.dock.liveMountedSessionIds), ['session-live-1', 'session-live-overflow']);
+  assert.deepEqual(plain(resWithIntents.dock.liveIntentCounts), { 'session-live-1': 2, 'session-live-overflow': 5 });
   assert.equal(resWithIntents.dock.probeSessionId, 'session-probe-2');
   assert.equal(resWithIntents.dock.probeMounted, true);
   assert.equal(resWithIntents.dock.probeIntentCount, 2);
