@@ -4886,3 +4886,54 @@ test('narrowing #4 (retained slot with finished job_id but active runner job in 
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
+
+test('review199 #5 (healthy retained slot with finished job_id and active runner job in slot.path): reconcileJobSlots must check running jobs BEFORE isDotGitConfirmedMissing and keep slot retained', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-r199-5-active-healthy-');
+  try {
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-r19905-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'merged-from-j1\n');
+    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'j1');
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    // Keep .git intact (healthy retained slot), slot.job_id points to finished j1, branch is null,
+    // while another runner job is actively running inside slot1Path!
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const slot1Path = data.slots[k1].path;
+    assert.equal(existsSync(path.join(slot1Path, '.git')), true, '.git must remain intact for this test');
+    data.slots[k1] = {
+      ...data.slots[k1],
+      status: 'retained',
+      retained_reason: 'ignored_clash',
+      merge_status: 'merged',
+      owner: 'j-old-finished',
+      job_id: j1.job_id,
+      branch: null,
+    };
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    h.stateJobs.set('job-active-in-healthy-slot', {
+      job_id: 'job-active-in-healthy-slot',
+      status: 'running',
+      execution_status: 'running',
+      cwd: slot1Path,
+      context: { owner: caller.agent.id, worktree_path: slot1Path },
+    });
+
+    await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+
+    const afterSlot1 = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots).find(s => s.slot_id === '_j/1');
+    assert.equal(afterSlot1?.status, 'retained', `healthy retained slot with active runner job MUST NOT be recycled to idle, got: ${JSON.stringify(afterSlot1)}`);
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});

@@ -8001,8 +8001,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                   continue;
                 }
               }
+              if (!runnerRunningComplete || findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
               if (isDotGitConfirmedMissing(slot.path, rawFs)) {
-                if (!runnerRunningComplete || findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
                 const handled = await reconcileBrokenSlot(slot);
                 if (handled) continue;
               }

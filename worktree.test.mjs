@@ -1455,3 +1455,219 @@ test('narrowing #3 (transient non-ENOENT stat error on .git): isDotGitConfirmedM
   assert.equal(wt.isDotGitConfirmedMissing(fakeDir, mkFs('EBUSY')), false, 'EBUSY on .git must NOT classify slot as broken');
   assert.equal(wt.isDotGitConfirmedMissing(fakeDir, mkFs('ENOENT')), true, 'ENOENT on .git must confirm missing');
 });
+
+test('review199 #1 (pre-unlink TOCTOU & fail-closed realpath): recycleJobWorktree(remove=true) re-verifies inside retryFsBusy and aborts when parent swapped to junction or realpath fails', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const wt = await import('./worktree.mjs');
+
+  // Part A: parent dir swapped to repo junction during EBUSY retry window must NOT unlink repo original!
+  const rootA = repo('r199-1a-toctou');
+  writeFileSync(path.join(rootA, '.gitignore'), '*.asar\n');
+  mkdirSync(path.join(rootA, '409-work', 'gates-before'), { recursive: true });
+  writeFileSync(path.join(rootA, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+  writeFileSync(path.join(rootA, '409-work', 'gates-before', 'app.asar'), 'precious-repo-asar\n');
+  commitAll(rootA, 'add asar');
+  const convA = await openWorktree({ repo: rootA, owner: 'session-r19901a-0', maxUntracked: 10 });
+  const slotA = await acquireJobWorktree({ repo: rootA, convBranch: convA.branch, jobBranch: 'job/r19901a/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: rootA, slotPath: slotA.path, convPath: convA.path, convBranch: convA.branch, jobBranch: slotA.branch, links: slotA.links })).status, 'idle');
+
+  const slotParent = path.join(slotA.path, '409-work', 'gates-before');
+  const repoParent = path.join(rootA, '409-work', 'gates-before');
+  const repoAsar = path.join(repoParent, 'app.asar');
+  let unlinkCalls = 0;
+  const toctouFsp = {
+    ...wt.rawFsp,
+    unlink: async (target) => {
+      unlinkCalls++;
+      if (unlinkCalls === 1 && String(target).endsWith('app.asar')) {
+        // Swap parent dir into a junction/symlink pointing at main repo's 409-work/gates-before during EBUSY retry window!
+        rmSync(slotParent, { recursive: true, force: true });
+        symlinkSync(repoParent, slotParent, process.platform === 'win32' ? 'junction' : 'dir');
+        const err = new Error('EBUSY: mock retry window');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return wt.rawFsp.unlink(target);
+    },
+  };
+  const resA = await recycleJobWorktree({
+    repo: rootA, slotPath: slotA.path, convPath: convA.path, convBranch: convA.branch, jobBranch: null,
+    links: slotA.links, remove: true, _rawFs: wt.rawFs, _rawFsp: toctouFsp,
+  });
+  assert.equal(resA.status, 'retained', `TOCTOU junction swap in retry window must abort to retained, got: ${JSON.stringify(resA)}`);
+  assert.equal(unlinkCalls, 1, 'second retry MUST NOT call unlink after parent swapped to junction');
+  assert.equal(existsSync(repoAsar), true, 'main repo app.asar MUST NOT be deleted through swapped junction');
+  assert.equal(readFileSync(repoAsar, 'utf8'), 'precious-repo-asar\n');
+
+  // Part B: realpathSync failure on target file must fail-closed (retained) instead of falling back to literal path!
+  const rootB = repo('r199-1b-realpath');
+  writeFileSync(path.join(rootB, '.gitignore'), '*.asar\n');
+  mkdirSync(path.join(rootB, '409-work', 'gates-before'), { recursive: true });
+  writeFileSync(path.join(rootB, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+  writeFileSync(path.join(rootB, '409-work', 'gates-before', 'app.asar'), 'precious-repo-asar-b\n');
+  commitAll(rootB, 'add asar b');
+  const convB = await openWorktree({ repo: rootB, owner: 'session-r19901b-0', maxUntracked: 10 });
+  const slotB = await acquireJobWorktree({ repo: rootB, convBranch: convB.branch, jobBranch: 'job/r19901b/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: rootB, slotPath: slotB.path, convPath: convB.path, convBranch: convB.branch, jobBranch: slotB.branch, links: slotB.links })).status, 'idle');
+
+  const baseReal = wt.rawFs.realpathSync.native ?? wt.rawFs.realpathSync;
+  const throwingReal = (p) => {
+    if (String(p).endsWith('app.asar')) {
+      const err = new Error('EACCES: mock realpath failure');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return baseReal(p);
+  };
+  throwingReal.native = throwingReal;
+  const failRealFs = { ...wt.rawFs, realpathSync: throwingReal };
+  let unlinkedB = false;
+  const spyFsp = {
+    ...wt.rawFsp,
+    unlink: async (p) => { unlinkedB = true; return wt.rawFsp.unlink(p); },
+  };
+  const resB = await recycleJobWorktree({
+    repo: rootB, slotPath: slotB.path, convPath: convB.path, convBranch: convB.branch, jobBranch: null,
+    links: slotB.links, remove: true, _rawFs: failRealFs, _rawFsp: spyFsp,
+  });
+  assert.equal(resB.status, 'retained', `realpath failure must fail-closed to retained, got: ${JSON.stringify(resB)}`);
+  assert.equal(unlinkedB, false, 'unlink MUST NOT run when realpath resolution fails');
+  assert.equal(existsSync(path.join(slotB.path, '.git')), true, '.git MUST remain intact on realpath abort');
+});
+
+test('review199 #2 (detached HEAD commit with non-null jobBranch): cleanupBrokenHardlinkSlot must still check metadata detached commit when jobBranch is non-null', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('r199-2-detached-with-branch');
+  const conv = await openWorktree({ repo: root, owner: 'session-r19902-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/r19902/j1', existingSlots: [] });
+  // Detach HEAD in slot and create an unmerged detached commit while job/r19902/j1 stays at conv (ahead=0).
+  git(slot.path, 'checkout', '--quiet', '--detach', 'HEAD');
+  writeFileSync(path.join(slot.path, 'src', 'detached-only.txt'), 'unmerged-detached-work\n');
+  commitAll(slot.path, 'unmerged detached commit');
+  const detachedSha = git(slot.path, 'rev-parse', 'HEAD').trim();
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  assert.equal(readFileSync(path.join(meta1, 'HEAD'), 'utf8').trim(), detachedSha);
+
+  rmSync(slot.path, { recursive: true, force: true });
+  const res = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path,
+    convBranch: conv.branch, jobBranch: slot.branch,
+    _rawFs: wt.rawFs, _rawFsp: wt.rawFsp, _logger: { warn() {} },
+  });
+  assert.equal(res.status, 'retained', `unmerged detached HEAD commit MUST stay retained even with non-null jobBranch, got: ${JSON.stringify(res)}`);
+  assert.equal(res.reason, 'broken_slot_unmerged_branch');
+  assert.equal(existsSync(meta1), true, '.git/worktrees/1 metadata MUST NOT be removed');
+});
+
+test('review199 #3 (branch deletion scope): cleanupBrokenHardlinkSlot must NEVER delete non-job/* or convBranch even when merged into convBranch', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('r199-3-branch-delete-scope');
+  const conv = await openWorktree({ repo: root, owner: 'session-r19903-0', maxUntracked: 10 });
+  git(root, 'branch', 'feat/base', conv.branch);
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/r19903/j1', existingSlots: [] });
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  // Point metadata HEAD to feat/base (merged ancestor of convBranch, NOT a job/* branch).
+  writeFileSync(path.join(meta1, 'HEAD'), 'ref: refs/heads/feat/base\n');
+  rmSync(slot.path, { recursive: true, force: true });
+
+  await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path,
+    convBranch: conv.branch, jobBranch: null,
+    _rawFs: wt.rawFs, _rawFsp: wt.rawFsp, _logger: { warn() {} },
+  });
+  const checkFeat = await wt.gitRun(root, ['rev-parse', '--verify', '--quiet', 'refs/heads/feat/base']);
+  assert.equal(checkFeat.code, 0, 'feat/base MUST NEVER be deleted by cleanupBrokenHardlinkSlot');
+  const checkConv = await wt.gitRun(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${conv.branch}`]);
+  assert.equal(checkConv.code, 0, 'convBranch MUST NEVER be deleted');
+});
+
+test('review199 #4 (metadata read/git errors fail-closed): non-ENOENT metadata read error retains slot and never returns cleaned', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('r199-4-meta-errors');
+  const conv = await openWorktree({ repo: root, owner: 'session-r19904-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/r19904/j1', existingSlots: [] });
+  writeFileSync(path.join(slot.path, 'src', 'unmerged.txt'), 'keep-me\n');
+  commitAll(slot.path, 'unmerged commit');
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  rmSync(slot.path, { recursive: true, force: true });
+
+  // Part A: transient EBUSY reading HEAD must fail-closed and NOT delete meta1!
+  const ebusyHeadFs = {
+    ...wt.rawFs,
+    readFileSync(p, ...rest) {
+      if (String(p).replace(/\\/g, '/').endsWith('/worktrees/1/HEAD')) {
+        const err = new Error('EBUSY: mock HEAD lock');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return wt.rawFs.readFileSync(p, ...rest);
+    },
+  };
+  const resA = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path,
+    convBranch: conv.branch, jobBranch: null,
+    _rawFs: ebusyHeadFs, _rawFsp: wt.rawFsp, _logger: { warn() {} },
+  });
+  assert.equal(resA.status, 'retained', `EBUSY on HEAD read must fail-closed to retained, got: ${JSON.stringify(resA)}`);
+  assert.equal(existsSync(meta1), true, '.git/worktrees/1 MUST NOT be deleted when HEAD read fails');
+
+  // Part B: EACCES reading gitdir during removeSingleWorktreeMetadata must NOT return cleaned!
+  const rootB = repo('r199-4b-meta-rm-err');
+  const convB = await openWorktree({ repo: rootB, owner: 'session-r19904b-0', maxUntracked: 10 });
+  const slotB = await acquireJobWorktree({ repo: rootB, convBranch: convB.branch, jobBranch: 'job/r19904b/j1', existingSlots: [] });
+  const meta1B = path.join(rootB, '.git', 'worktrees', '1');
+  rmSync(slotB.path, { recursive: true, force: true });
+  let gitdirReads = 0;
+  const eaccesSecondReadFs = {
+    ...wt.rawFs,
+    readFileSync(p, ...rest) {
+      if (String(p).replace(/\\/g, '/').endsWith('/worktrees/1/gitdir')) {
+        gitdirReads++;
+        if (gitdirReads >= 2) {
+          const err = new Error('EACCES: mock gitdir read failure on remove');
+          err.code = 'EACCES';
+          throw err;
+        }
+      }
+      return wt.rawFs.readFileSync(p, ...rest);
+    },
+  };
+  const resB = await wt.cleanupBrokenHardlinkSlot({
+    repo: rootB, slotId: slotB.slot_id, slotPath: slotB.path, convPath: convB.path,
+    convBranch: convB.branch, jobBranch: slotB.branch,
+    _rawFs: eaccesSecondReadFs, _rawFsp: wt.rawFsp, _logger: { warn() {} },
+  });
+  assert.equal(resB.status, 'retained', `EACCES in removeSingleWorktreeMetadata must return retained (never cleaned), got: ${JSON.stringify(resB)}`);
+  assert.equal(existsSync(meta1B), true, '.git/worktrees/1 still exists so status must NOT be cleaned');
+});
+
+test('review199 #6 (git ls-files failure aborts remove): recycleJobWorktree(remove=true) returns retained without unlinking junctions or running git worktree remove when ls-files fails', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('r199-6-lsfiles-fail');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\n*.asar\n');
+  mkdirSync(path.join(root, 'vm'), { recursive: true });
+  writeFileSync(path.join(root, 'vm', 'img.bin'), 'vm-data\n');
+  mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'asar-bytes\n');
+  commitAll(root, 'ignore vm and asar');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-r19906-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({ repo: root, convBranch: conv.branch, jobBranch: 'job/r19906/j1', existingSlots: [] });
+  assert.equal((await recycleJobWorktree({ repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch, links: slot.links })).status, 'idle');
+
+  const mockGitRun = (dir, args, opts) => {
+    if (args[0] === 'ls-files' && args.includes('--ignored') && !args.includes('--directory')) {
+      return Promise.resolve({ code: 128, stdout: '', stderr: 'fatal: mock ls-files timeout' });
+    }
+    return wt.gitRun(dir, args, opts);
+  };
+  const rem = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: null,
+    links: slot.links, remove: true, _gitRun: mockGitRun,
+  });
+  assert.equal(rem.status, 'retained', `ls-files failure must abort remove to retained, got: ${JSON.stringify(rem)}`);
+  assert.equal(rem.reason, 'remove_failed');
+  assert.equal(existsSync(path.join(slot.path, '.git')), true, '.git MUST remain intact when ls-files fails');
+  assert.equal(lstatSync(path.join(slot.path, 'vm')).isSymbolicLink(), true, 'junctions MUST remain intact when ls-files fails');
+});
