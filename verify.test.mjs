@@ -2556,11 +2556,19 @@ function perJobHarness({ config = {}, stateJobs = new Map(), hooks = {} } = {}) 
   };
   const previousLocalAppData = process.env.LOCALAPPDATA;
   process.env.LOCALAPPDATA = localAppData;
+  const cleanups = [];
+  const dispose = () => {
+    while (cleanups.length) {
+      const fn = cleanups.pop();
+      try { fn(); } catch {}
+    }
+  };
   try {
     apply({
       tools: { register(tool) { tools[tool.name] = tool; }, guard(fn) { guard = fn; } },
       logger: { warn(msg) { warnings.push(String(msg)); }, info(msg) { infos.push(String(msg)); } },
       on(event, fn) { handlers[event] = fn; },
+      effect(fn) { const stop = fn(); if (typeof stop === 'function') cleanups.push(stop); },
       get() {},
     }, {
       workspaces: [path.dirname(config.worktree?.repos?.[0] ?? '/work')],
@@ -2572,7 +2580,7 @@ function perJobHarness({ config = {}, stateJobs = new Map(), hooks = {} } = {}) 
     if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = previousLocalAppData;
   }
-  return { tools, calls, stateJobs, warnings, infos, guard: (c) => guard?.(c), execute: (c, next) => handlers['tools/execute']?.(c, next) };
+  return { tools, calls, stateJobs, warnings, infos, dispose, guard: (c) => guard?.(c), execute: (c, next) => handlers['tools/execute']?.(c, next) };
 }
 
 test('perJob T1 & T7: perJob=true runs disjoint writes in separate _j slots and auto-merges cleanly; perJob=false keeps legacy behavior', async () => {
@@ -2752,9 +2760,13 @@ test('perJob T4: verification reads immutable job commit, allows disjoint concur
 
 test('perJob T6 & T7 transition: codex_continue remaps paths and forces fresh when parent slot is reused; legacy running write in conv_wt transitions smoothly', async () => {
   const { base, root, git } = await makeTempGitRepo('conductor-perjob-t6-');
+  const t7Env = await makeTempGitRepo('conductor-perjob-t7-');
+  const activeHarnesses = [];
+  const track = (harness) => { activeHarnesses.push(harness); return harness; };
   try {
+    const stateDirT6 = path.join(base, 'state');
     const caller = { agent: { id: 'session-88880006-0', session: { header: { cwd: root }, log: [] } } };
-    const h = perJobHarness({ config: { workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+    const h = track(perJobHarness({ config: { stateDir: stateDirT6, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } }));
 
     const r1 = await h.tools.codex_run.execute({ task: `修改 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
     const j1 = h.stateJobs.get(r1.job_id);
@@ -2803,38 +2815,44 @@ test('perJob T6 & T7 transition: codex_continue remaps paths and forces fresh wh
     assert.equal(option(retainedStartCall.argv, '--resume'), jCont.thread_id, 'in-place reuse preserves resume thread');
     assert.equal(readFileSync(path.join(jContRetained.cwd, 'src', 'a.txt'), 'utf8'), 'dirty-wip\n', 'uncommitted wip preserved');
 
+    h.dispose();
+
     // Smooth transition test (T7): a conversation with a running legacy write directly in conv_wt keeps next write in conv_wt until clean.
-    const callerLegacy = { agent: { id: 'session-88880007-0', session: { header: { cwd: root }, log: [] } } };
-    const hLegacy = perJobHarness({ config: { workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: false } } });
-    const rOld = await hLegacy.tools.codex_run.execute({ task: `旧写单 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, callerLegacy);
+    const { base: base7, root: root7, git: git7 } = t7Env;
+    const stateDirT7 = path.join(base7, 'state');
+    const callerLegacy = { agent: { id: 'session-88880007-0', session: { header: { cwd: root7 }, log: [] } } };
+    const hLegacy = track(perJobHarness({ config: { stateDir: stateDirT7, workspaces: [base7], worktree: { repos: [root7], maxUntracked: 10, perJob: false } } }));
+    const rOld = await hLegacy.tools.codex_run.execute({ task: `旧写单 ${path.join(root7, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, callerLegacy);
     const jOld = hLegacy.stateJobs.get(rOld.job_id);
-    const conv7 = path.join(base, 'conversation-worktrees', 'repo', '88880007');
+    const conv7 = path.join(base7, 'conversation-worktrees', 'repo', '88880007');
     assert.equal(jOld.cwd, conv7);
 
     // Flip perJob: true while jOld is STILL running in conv7!
-    const hNext = perJobHarness({ config: { workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } }, stateJobs: hLegacy.stateJobs });
-    const rStay = await hNext.tools.codex_run.execute({ task: `过渡写单 ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, callerLegacy);
+    hLegacy.dispose();
+    const hNext = track(perJobHarness({ config: { stateDir: stateDirT7, workspaces: [base7], worktree: { repos: [root7], maxUntracked: 10, perJob: true } }, stateJobs: hLegacy.stateJobs }));
+    const rStay = await hNext.tools.codex_run.execute({ task: `过渡写单 ${path.join(root7, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, callerLegacy);
     assert.equal(hNext.stateJobs.get(rStay.job_id).cwd, conv7, 'stays in conv_wt while legacy write is still running there');
 
     // Mark both legacy jobs completed and clean -> next write smoothly switches into _j/*!
     jOld.status = 'completed'; jOld.execution_status = 'completed';
     hNext.stateJobs.get(rStay.job_id).status = 'completed';
     hNext.stateJobs.get(rStay.job_id).execution_status = 'completed';
-    const rSwitched = await hNext.tools.codex_run.execute({ task: `切换后写单 ${path.join(root, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, callerLegacy);
+    const rSwitched = await hNext.tools.codex_run.execute({ task: `切换后写单 ${path.join(root7, 'src', 'b.txt')}`, acceptance, write: true, scope: ['src/b.txt'] }, callerLegacy);
     assert.match(hNext.stateJobs.get(rSwitched.job_id).cwd, /[\\/]_j[\\/]\d+$/, 'smoothly enters per-job worktree once conv_wt is clean');
 
     // Rollback (perJob: true -> false): in-flight per-job task still settles & merges cleanly, while new writes return to conv_wt.
     const jInFlight = hNext.stateJobs.get(rSwitched.job_id);
     writeFileSync(path.join(jInFlight.cwd, 'src', 'b.txt'), 'inflight-rollback-ok\n');
-    git(jInFlight.cwd, 'add', '-A'); git(jInFlight.cwd, 'commit', '-q', '-m', 'inflight');
+    git7(jInFlight.cwd, 'add', '-A'); git7(jInFlight.cwd, 'commit', '-q', '-m', 'inflight');
     jInFlight.status = 'completed'; jInFlight.execution_status = 'completed'; jInFlight.verification_status = 'verified';
-    jInFlight.worktree_commit = git(jInFlight.cwd, 'rev-parse', 'HEAD').trim();
+    jInFlight.worktree_commit = git7(jInFlight.cwd, 'rev-parse', 'HEAD').trim();
     jInFlight.files_changed = [{ path: 'src/b.txt' }]; jInFlight.structured = report();
 
-    const hRollback = perJobHarness({ config: { workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: false } }, stateJobs: hNext.stateJobs });
+    hNext.dispose();
+    const hRollback = track(perJobHarness({ config: { stateDir: stateDirT7, workspaces: [base7], worktree: { repos: [root7], maxUntracked: 10, perJob: false } }, stateJobs: hNext.stateJobs }));
     await hRollback.tools.codex_status.execute({ job_id: jInFlight.job_id }, callerLegacy);
     assert.equal(readFileSync(path.join(conv7, 'src', 'b.txt'), 'utf8'), 'inflight-rollback-ok\n', 'in-flight per-job write merges even after perJob=false');
-    const rAfterOff = await hRollback.tools.codex_run.execute({ task: `回滚后写单 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, callerLegacy);
+    const rAfterOff = await hRollback.tools.codex_run.execute({ task: `回滚后写单 ${path.join(root7, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, callerLegacy);
     assert.equal(hRollback.stateJobs.get(rAfterOff.job_id).cwd, conv7, 'new write after perJob=false returns to conv_wt');
     // Close cleans up idle per-job slots and conversation worktree once all jobs are verified.
     const jAfterOff = hRollback.stateJobs.get(rAfterOff.job_id);
@@ -2846,7 +2864,9 @@ test('perJob T6 & T7 transition: codex_continue remaps paths and forces fresh wh
     const wtClosed = await hRollback.tools.codex_worktree.execute({ action: 'close' }, callerLegacy);
     assert.equal(wtClosed.worktrees[0].status, 'closed');
   } finally {
+    for (const harness of activeHarnesses) harness.dispose();
     rmSync(base, { recursive: true, force: true });
+    rmSync(t7Env.base, { recursive: true, force: true });
   }
 });
 
@@ -5408,6 +5428,60 @@ test('review-fix #3 (mergeGate fail-closed >64 & live checks without cache): >64
       wt.configureRawFs(null);
     }
   } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('hot-reload dispose stops in-flight reconcileJobSlots from mutating job-worktrees.json', async () => {
+  const { base, root } = await makeTempGitRepo('conductor-perjob-dispose-reconcile-');
+  const stateDir = path.join(base, 'state');
+  const caller = { agent: { id: 'session-88880099-0', session: { header: { cwd: root }, log: [] } } };
+  let hSeed;
+  let hOld;
+  try {
+    hSeed = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+    const r1 = await hSeed.tools.codex_run.execute({ task: `修改 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    hSeed.dispose();
+
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const before = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const slotKey = Object.keys(before.slots)[0];
+    assert.equal(before.slots[slotKey].status, 'in_use');
+    assert.equal(before.slots[slotKey].job_id, r1.job_id);
+
+    let enteredResolve;
+    const entered = new Promise((resolve) => { enteredResolve = resolve; });
+    let releaseResolve;
+    const release = new Promise((resolve) => { releaseResolve = resolve; });
+
+    // Start a second instance whose startup reconcileJobSlots pauses mid-flight while querying r1.job_id.
+    hOld = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+      hooks: {
+        async onStatus({ argv }) {
+          if (argv[1] === r1.job_id) {
+            enteredResolve();
+            await release;
+            return { status: 'failed', error_kind: 'unknown_job', job_id: r1.job_id };
+          }
+          return undefined;
+        },
+      },
+    });
+
+    await entered;
+    // Simulate host hot-reload disposing the old instance before its reconcile resumes.
+    hOld.dispose();
+    releaseResolve();
+    // Wait long enough for any unguarded reconcile pass to finish recycling _j/1 if it did not respect disposed.
+    await new Promise((r) => setTimeout(r, 400));
+
+    const after = JSON.parse(readFileSync(slotFile, 'utf8'));
+    assert.equal(after.slots[slotKey].status, 'in_use', 'disposed instance reconcileJobSlots must not recycle/overwrite slot');
+    assert.equal(after.slots[slotKey].job_id, r1.job_id);
+  } finally {
+    hSeed?.dispose();
+    hOld?.dispose();
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });

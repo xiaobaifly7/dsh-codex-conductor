@@ -8040,7 +8040,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 防竞态：记录对账开始时的变更序号 reconcileStartSeq、时间戳 reconcileStartedAt，以及进程内 activeDispatchSlots；
   // 锁内判定时，凡是对账开始后被改写或正在派发中的槽位一律跳过，绝不与派单抢槽位。
   async function reconcileJobSlots({ repos = null, includeOrphans = false, signal = undefined } = {}) {
-    if (!jobWorktreesFile || !cfg.worktree.repos.length) return;
+    if (disposed || !jobWorktreesFile || !cfg.worktree.repos.length) return;
     const targetRepos = (repos ?? cfg.worktree.repos).filter(r => r && rawExistsSync(r));
     if (!targetRepos.length) return;
     const isBrokenIdleSlot = (s) => Boolean(
@@ -8056,6 +8056,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
 
     const executePass = async () => {
+      if (disposed) return;
       const reconcileStartSeq = slotMutationSeq;
       const reconcileStartedAt = Date.now();
       const isSlotTouchedOrDispatching = (slot) => {
@@ -8157,9 +8158,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       };
 
       for (const repo of targetRepos) {
+        if (disposed) return;
         if (!rawExistsSync(repo)) continue;
         const toSettle = [];
         await withRepoLock(repo, async () => {
+          if (disposed) return;
           let didRecycle = false;
 
           // 1. 扫描未登记的 _j/* 孤儿目录（仅在 includeOrphans=true 时执行）：分页取全运行列表，无法确认或在跑时绝不回收。
@@ -8292,6 +8295,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
           // 2. 核对所有非 idle 槽位（以及 .git 已缺失的残缺 idle 槽位；跳过对账开始后被改动或正在派发中的槽位）。
           for (const slot of repoJobSlots(repo)) {
+            if (disposed) return;
             if (slot.status === 'conflict') continue;
             if (slot.status === 'idle') {
               if (!isBrokenIdleSlot(slot)) continue;
@@ -8667,13 +8671,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }).catch(() => {});
 
         for (const st of toSettle) {
+          if (disposed) return;
           const full = st?.job_id && !st.report && !st.structured
             ? await conductor.waitJob(st.job_id, 0, signal).catch(() => st)
             : st;
+          if (disposed) return;
           const target = full && !isStartOutcomeUnknown(full) ? full : st;
           await settleJobWorktree(target, undefined, { fromReconcile: true }).catch(() => {});
         }
       }
+      if (disposed) return;
       mergeHealthStore.syncFromJobWorktrees(allJobSlots(), resolveSlotSessionId);
       await retryBlockedConversationMerges({ repos: targetRepos, signal }).catch(() => {});
       await retryBlockedIntentMerges({ repos: targetRepos, signal }).catch(() => {});
@@ -10664,11 +10671,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     timer.unref?.();
     return () => clearInterval(timer);
   });
-  if (parkedFile || cfg.autoVerify.mode !== 'off' || ((jobWorktreesFile || worktreesFile) && cfg.worktree.repos.length)) void Promise.resolve().then(() => Promise.all([
-    scanParkedReviews().catch(parkedWarning),
-    cfg.autoVerify.mode !== 'off' && scanAutoVerifications(2).catch(autoVerifyWarning),
-    jobWorktreesFile && cfg.worktree.repos.length && reconcileJobSlots({ includeOrphans: true }).catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 启动对账失败：${errorText(error)}`)),
-    !jobWorktreesFile && worktreesFile && cfg.worktree.repos.length && retryBlockedConversationMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻合并启动重试失败：${errorText(error)}`)),
-    !jobWorktreesFile && worktreesFile && cfg.worktree.repos.length && retryBlockedIntentMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻目的合并启动重试失败：${errorText(error)}`)),
-  ]));
+  if (parkedFile || cfg.autoVerify.mode !== 'off' || ((jobWorktreesFile || worktreesFile) && cfg.worktree.repos.length)) void Promise.resolve().then(() => {
+    if (disposed) return;
+    return Promise.all([
+      scanParkedReviews().catch(parkedWarning),
+      cfg.autoVerify.mode !== 'off' && scanAutoVerifications(2).catch(autoVerifyWarning),
+      jobWorktreesFile && cfg.worktree.repos.length && reconcileJobSlots({ includeOrphans: true }).catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 启动对账失败：${errorText(error)}`)),
+      !jobWorktreesFile && worktreesFile && cfg.worktree.repos.length && retryBlockedConversationMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻合并启动重试失败：${errorText(error)}`)),
+      !jobWorktreesFile && worktreesFile && cfg.worktree.repos.length && retryBlockedIntentMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻目的合并启动重试失败：${errorText(error)}`)),
+    ]);
+  });
 }
