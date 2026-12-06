@@ -108,6 +108,11 @@ function shortReasonText(status, reason, files, message) {
     target_not_checked_out: '原目录未切在目标分支',
     conflict: `合并冲突${filePart}`,
     ignored_clash: '被忽略产物同名冲突（槽位保留）',
+    broken_slot_non_hardlink: `残缺槽位存在非硬链接残留文件（未删除）${filePart}`,
+    broken_slot_stat_failed: `残缺槽位无法读取文件 ID（未删除）${filePart}`,
+    broken_slot_rawfs_degraded: 'Electron 环境下 original-fs 不可用，无法核验残缺槽位硬链接（未删除）',
+    broken_slot_unmerged_branch: '残缺槽位仍有未并回分支提交（未删除）',
+    broken_slot_remove_failed: `残缺槽位硬链接清理失败（保持保留）${filePart}`,
     commit_error: '执行单自动提交失败',
     conv_dirty: '对话 worktree 有未提交改动',
     conv_writer_running: '对话 worktree 仍有写入单在跑',
@@ -286,6 +291,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     }
     const files = Array.isArray(slot.conflict_files) ? slot.conflict_files.filter((f) => typeof f === 'string') : [];
     const reason = slot.retained_reason || (mapped === 'conflict' ? 'conflict' : slot.status);
+    const detail = typeof slot.retained_detail === 'string' ? slot.retained_detail.trim() : '';
     const record = {
       key,
       source: 'job_slot',
@@ -295,7 +301,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       base_branch: null,
       status: mapped,
       reason,
-      message: shortReasonText(mapped, reason, files, ''),
+      message: detail || shortReasonText(mapped, reason, files, ''),
       files,
       count: files.length,
       slot_id: slot.slot_id,
@@ -329,6 +335,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       activeSlotKeys.add(key);
       const files = Array.isArray(slot.conflict_files) ? slot.conflict_files.filter((f) => typeof f === 'string') : [];
       const reason = slot.retained_reason || (mapped === 'conflict' ? 'conflict' : slot.status);
+      const detail = typeof slot.retained_detail === 'string' ? slot.retained_detail.trim() : '';
       const next = {
         key,
         source: 'job_slot',
@@ -338,7 +345,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
         base_branch: null,
         status: mapped,
         reason,
-        message: shortReasonText(mapped, reason, files, ''),
+        message: detail || shortReasonText(mapped, reason, files, ''),
         files,
         count: files.length,
         slot_id: slot.slot_id,
@@ -346,8 +353,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
         updatedAt: slot.updated_at || new Date().toISOString(),
       };
       const prev = data.entries[key];
-      if (!prev || prev.status !== next.status || prev.reason !== next.reason || prev.sessionId !== next.sessionId ||
-          JSON.stringify(prev.files) !== JSON.stringify(next.files)) {
+      if (!prev || prev.status !== next.status || prev.reason !== next.reason || prev.message !== next.message ||
+          prev.sessionId !== next.sessionId || JSON.stringify(prev.files) !== JSON.stringify(next.files)) {
         data.entries[key] = next;
         changed = true;
       }
