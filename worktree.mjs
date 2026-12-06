@@ -402,6 +402,42 @@ export function relocateText(text, repo, worktree) {
   return out;
 }
 
+const GIT_WRITE_SUBCMDS = 'merge|checkout|switch|reset|commit|cherry-pick|rebase|pull|revert|am|apply|stash|clean|restore|add|rm|mv';
+const PROHIBITION_RE = /(?:禁止|不得|不许|严禁|不要|切勿|do\s+not|don't|never)/iu;
+
+// 检测任务书或验收里是否出现对主仓路径的 git 写操作（如 git -C <repo> merge/checkout/reset/commit/cherry-pick/rebase/pull）。
+export function mainRepoGitWrite(texts, repo) {
+  if (typeof repo !== 'string' || !repo.trim()) return null;
+  const forward = normalized(repo);
+  const variants = [...new Set([
+    forward.replace(/\//g, '\\'),
+    forward,
+    toMount(repo),
+  ].filter(Boolean))];
+  if (!variants.length) return null;
+  const repoAlt = variants.map(escape).join('|');
+  const boundary = String.raw`(?![^\s\\/"'` + '`' + String.raw`)\]}>,;:。，、；：）】」』])`;
+  const subpath = String.raw`(?:[\\/][^\s"'` + '`' + String.raw`;&|]*)?`;
+  const target = String.raw`(?:["']?(?:${repoAlt})${boundary}${subpath}["']?)`;
+  const gitGlobalOpts = String.raw`(?:\s+(?:-c\s+\S+|--no-pager|--paginate|--bare|--no-replace-objects))*`;
+  const patterns = [
+    new RegExp(String.raw`\bgit\b${gitGlobalOpts}\s+(?:-C\s*|-(?:-work-tree|-git-dir)(?:=|\s+))${target}${gitGlobalOpts}\s+(?:${GIT_WRITE_SUBCMDS})\b`, 'iu'),
+    new RegExp(String.raw`(?:^|[\s;&|])(?:cd|Set-Location|sl|pushd)\s+${target}\s*(?:&&|;)\s*git\b${gitGlobalOpts}\s+(?:${GIT_WRITE_SUBCMDS})\b`, 'iu'),
+  ];
+  for (const text of Array.isArray(texts) ? texts : [texts]) {
+    if (typeof text !== 'string' || !text) continue;
+    for (const clause of text.split(/[\r\n。；]/u)) {
+      for (const re of patterns) {
+        const match = re.exec(clause);
+        if (!match) continue;
+        if (PROHIBITION_RE.test(clause.slice(0, match.index))) continue;
+        return match[0].trim();
+      }
+    }
+  }
+  return null;
+}
+
 export function ownerTag(owner) {
   const match = /session-([0-9a-f]{8})/i.exec(String(owner));
   return match ? match[1].toLowerCase() : String(owner).replace(/[^A-Za-z0-9]+/g, '-').slice(0, 16).toLowerCase() || 'conversation';

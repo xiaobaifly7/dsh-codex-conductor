@@ -402,3 +402,61 @@ test('repeatedOutcome matches rewritten rows by position only when counts and nu
   assert.equal(repeatedOutcome(value(['2. 乙项', '1. 甲项'])), undefined);
   assert.equal(repeatedOutcome(value(['甲项（改写）'])), undefined);
 });
+
+test('self_blocked gate #2: repeatedOutcome normalizes task_conflict by kind without free-form blocker.id', () => {
+  const make = (blockers) => ({
+    status: 'completed',
+    verification_status: 'unreviewed',
+    context: { acceptance: ['甲项', '乙项'] },
+    structured: {
+      summary: '受阻',
+      files_changed: [],
+      deviations: [],
+      unresolved: [],
+      criteria: [
+        { criterion: '甲项', status: 'blocked', evidence: '权限冲突' },
+        { criterion: '乙项', status: 'met', evidence: '已核查' },
+      ],
+      blockers,
+    },
+  });
+  const first = repeatedOutcome(make([blocker('wt-path-mismatch-1', 'task_conflict')]));
+  const second = repeatedOutcome(make([blocker('different-freeform-id-2', 'task_conflict')]));
+  assert.deepEqual(first, { criteria: [[1, 'blocked']], blockers: ['task_conflict'] });
+  assert.deepEqual(second, first);
+  // 非 task_conflict 仍按 kind:id 区分
+  const impl1 = repeatedOutcome(make([blocker('missing-a', 'implementation')]));
+  const impl2 = repeatedOutcome(make([blocker('missing-b', 'implementation')]));
+  assert.deepEqual(impl1.blockers, ['implementation:missing-a']);
+  assert.notDeepEqual(impl1, impl2);
+});
+
+test('self_blocked gate #4: writeContradictions blocks write=false with non-empty scope and detects report/relative write phrases', () => {
+  const resolve = (cwd, p) => normPath(/^([A-Za-z]:|\/)/.test(p) ? p : `${cwd}/${p}`);
+  const check = (task, extra = {}) => writeContradictions(
+    { task, acceptance: ['核实结果'], write: false, ...extra },
+    '/work',
+    resolve,
+    under,
+  );
+  // 1) write=false 且 scope 非空
+  assert.ok(
+    check('仅做只读检查，不修改文件', { scope: ['10-audit/p7/report.md'] }).includes('write=false 时不能声明可写 scope'),
+    'write=false with non-empty scope must report explicit error',
+  );
+  assert.deepEqual(check('仅做只读检查，不修改文件', { scope: [] }), []);
+  // 2) 新建报告 / 新建文件 / 新建脚本 + 相对路径
+  assert.match(check('新建报告 10-audit/p7/OPSEC-P7-BASELINE-REF-SURVEY-20261206.md').join('；'), /write=false.*OPSEC-P7-BASELINE-REF-SURVEY-20261206\.md/);
+  assert.match(check('新建文件 docs/findings.md').join('；'), /write=false.*docs\/findings\.md/);
+  assert.match(check('新建脚本 tools/check_env.py').join('；'), /write=false.*tools\/check_env\.py/);
+  // 3) 报告 <path> 存在（含相对路径与反引号）
+  assert.match(check('只读检查', { acceptance: ['报告 10-audit/p7/report.md 存在且非空'] }).join('；'), /write=false.*10-audit\/p7\/report\.md/);
+  assert.match(check('只读检查', { acceptance: ['报告 `docs/out.md` 存在'] }).join('；'), /write=false.*docs\/out\.md/);
+  // 4) 原有动词 + 相对路径无反引号
+  assert.match(check('写入 docs/report.md').join('；'), /write=false.*docs\/report\.md/);
+  assert.match(check('生成 ./out/summary.json').join('；'), /write=false.*out\/summary\.json/);
+  // 5) write=true 时相对路径不在 scope 内也能被拦
+  assert.match(check('新建报告 10-audit/p7/report.md', { write: true, scope: ['docs'] }).join('；'), /不在 scope/);
+  // 6) 非路径斜杠词组不误报
+  assert.deepEqual(check('生成 A/B 对比并口头汇报'), []);
+});

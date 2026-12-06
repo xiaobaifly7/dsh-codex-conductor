@@ -64,12 +64,23 @@ export function repeatedOutcome(value) {
     .filter(row => !row.historical_gap)
     .map(({ index, status }) => [index, status]).sort(([left], [right]) => left - right);
   if (reviewed && value.verification.report_rows?.some(row => row.status !== 'met')) return;
-  const blockers = blockingState(value).blockers.map(({ kind, id }) => `${kind}:${id}`).sort();
+  const blockers = [...new Set(blockingState(value).blockers.map(({ kind, id }) => kind === 'task_conflict' ? 'task_conflict' : `${kind}:${id}`))].sort();
   if (criteria.some(([, status]) => status === 'blocked') && !blockers.length) return;
   if (criteria.length || blockers.length) return { criteria, blockers };
 }
 
-const requiredPath = /^(?:(?:必须|务必|请)\s*)?(?:写入|写出|输出到|生成|保存到|交付文件[：:]\s*|write to|save to|create)\s*(?:`([^`\r\n]+)`|((?:\/|[a-z]:[\\/])[^\s`，。；;]+))/iu;
+const BT = '`';
+const absPath = String.raw`(?:\/|[a-z]:[\\/])[^\s` + BT + String.raw`，。；;、（）()「」【】"']+`;
+const absPathLazy = String.raw`(?:\/|[a-z]:[\\/])[^\s` + BT + String.raw`，。；;、（）()「」【】"']+?`;
+const relPath = String.raw`(?:\.\.?[\\/][^\s` + BT + String.raw`，。；;、（）()「」【】：:"']+|(?:[^\s` + BT + String.raw`，。；;、（）()「」【】：:"'\\/]+[\\/])*[^\s` + BT + String.raw`，。；;、（）()「」【】：:"'\\/]+\.[a-z\d]{1,8})`;
+const requiredPath = new RegExp(
+  String.raw`^(?:(?:必须|务必|请)\s*)?(?:写入|写出|输出到|生成|保存到|新建(?:报告|文件|脚本)[：:]?\s*|新建\s+|交付文件[：:]\s*|write to|save to|create)\s*(?:${BT}([^${BT}\r\n]+)${BT}|(${absPath}|${relPath}))`,
+  'iu',
+);
+const existingReportPath = new RegExp(
+  String.raw`^(?:(?:必须|务必|请)\s*)?报告(?:\s+|[：:]\s*|(?=${BT}))(?:${BT}([^${BT}\r\n]+)${BT}|(${absPathLazy}|${relPath}))\s*(?:已)?存在`,
+  'iu',
+);
 const readOnlyConstraint = /^(?:全程只读|read.only throughout|strictly read.only)(?:[。；;：:]|$)/iu;
 const stripListPrefix = (line) => line.trim().replace(/^(?:[-*]|\d+[.、)])\s*/u, '');
 // 只认像文件路径的写法：带目录分隔符，或不含空白、以扩展名结尾；报告里的小节标题等普通文字不算。
@@ -111,20 +122,26 @@ export function writeContradictions(args, cwd, resolve, includes) {
     const banned = parts.findIndex(part => prohibition.test(part));
     return banned < 0 ? parts : [...parts.slice(0, banned), parts[banned].slice(0, parts[banned].search(prohibition))];
   }).map(stripListPrefix).flatMap(clause => {
-    const match = requiredPath.exec(clause);
+    const match = requiredPath.exec(clause) ?? existingReportPath.exec(clause);
     const file = match?.[1] ?? match?.[2];
     return file && pathLike(file) && !/[*?<>]/u.test(file) ? [[file, `「${clause}」`]] : [];
   });
   const roots = args.scope?.length ? args.scope.map(root => resolve(cwd, root)) : [];
   const named = new Set(declared.map(([file]) => file));
-  return [...new Map([...deliveryPaths(args.task), ...literal, ...declared]).entries()].flatMap(([file, origin]) => [
-    ...(args.write === false ? [`write=false 与 ${origin} 的必写路径 ${file} 冲突`] : []),
-    ...(readOnly ? [`「${readOnly}」与 ${origin} 的必写路径 ${file} 冲突`] : []),
-    // 任务书里只写文件名时，它多半相对于文中另写的交付目录，不按 cwd 查 scope。
-    ...(roots.length && (named.has(file) || /[\\/]/u.test(file)) &&
-      !roots.some(root => includes(resolve(cwd, file), root))
-      ? [`${origin} 的必写路径 ${file} 不在 scope ${JSON.stringify(args.scope)} 内`] : []),
-  ]);
+  const scopeErrors = args.write === false && Array.isArray(args.scope) && args.scope.length > 0
+    ? ['write=false 时不能声明可写 scope']
+    : [];
+  return [
+    ...scopeErrors,
+    ...[...new Map([...deliveryPaths(args.task), ...literal, ...declared]).entries()].flatMap(([file, origin]) => [
+      ...(args.write === false ? [`write=false 与 ${origin} 的必写路径 ${file} 冲突`] : []),
+      ...(readOnly ? [`「${readOnly}」与 ${origin} 的必写路径 ${file} 冲突`] : []),
+      // 任务书里只写文件名时，它多半相对于文中另写的交付目录，不按 cwd 查 scope。
+      ...(roots.length && (named.has(file) || /[\\/]/u.test(file)) &&
+        !roots.some(root => includes(resolve(cwd, file), root))
+        ? [`${origin} 的必写路径 ${file} 不在 scope ${JSON.stringify(args.scope)} 内`] : []),
+    ]),
+  ];
 }
 
 export function withoutVerificationProduct(value) {

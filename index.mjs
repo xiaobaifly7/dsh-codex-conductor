@@ -40,7 +40,7 @@ const { registerAutoAnswer, normalizeAutoAnswer, AUTO_ANSWER_DEFAULTS } = await 
 const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnlyCommand, decide, knownTool, createProductReads, PRODUCT_DENY_HINT } =
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const {
-  repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
+  repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
   acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, findJunctionEscapes, gitRun, isDotGitConfirmedMissing, jobWorktreeStatus,
   listRegisteredJobWorktrees, mergeJobToConv, pruneStaleJunctions, rawFs, rawFsp, rawFsStatus, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath,
   slotState, syncIgnored, withinReal,
@@ -2257,9 +2257,55 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     } catch { signal?.throwIfAborted(); }
     return [...pending];
   }
+  const HANDOFF_PHRASE_RE = /移交新单|已另派新单|另派新单|改派新单|转后续单|交由新单|不在本单执行|本单不执行/u;
+  const hasDistinctJobRef = (notes, sourceJobId) => {
+    if (typeof notes !== 'string' || !notes.trim()) return false;
+    const refs = [
+      ...[...notes.matchAll(/\b(\d{8}-\d{6}-[0-9a-f]{4,})\b/gi)].map(m => m[1]),
+      ...[...notes.matchAll(/\bjob_id\s*[=:：]\s*([A-Za-z0-9][A-Za-z0-9_-]{2,})/gi)].map(m => m[1]),
+      ...[...notes.matchAll(/新单\s*[=:：#]?\s*((?=[A-Za-z0-9_-]*\d)[A-Za-z0-9][A-Za-z0-9_-]{2,})/gu)].map(m => m[1]),
+    ];
+    return refs.some(id => id && id !== sourceJobId);
+  };
+  const hasTaskConflictBasis = (review) => {
+    if (typeof review?.notes === 'string' && review.notes.trim().length > 0) return true;
+    const rows = [
+      ...(Array.isArray(review?.criteria) ? review.criteria : []),
+      ...(Array.isArray(review?.report_rows) ? review.report_rows : []),
+    ];
+    return rows.some(row => row && ['blocked', 'not_met'].includes(row.status) &&
+      typeof row.accepted === 'string' && row.accepted.trim().length > 0 &&
+      !row.accepted.startsWith('[按 accepted_deviations 推断]'));
+  };
+  const hasExplicitUserInputHandoff = (review, sourceJobId, userInputIds) => {
+    const notes = typeof review?.notes === 'string' ? review.notes.trim() : '';
+    if (!notes || !HANDOFF_PHRASE_RE.test(notes)) return false;
+    if (hasDistinctJobRef(notes, sourceJobId)) return true;
+    const lines = notes.split(/\r?\n/);
+    return userInputIds.every(id => lines.some(line => {
+      const idx = line.indexOf(`blocker:${id}`);
+      if (idx < 0) return false;
+      const rest = line.slice(idx + `blocker:${id}`.length);
+      return /^\s*[：:]/.test(rest) && HANDOFF_PHRASE_RE.test(rest);
+    }));
+  };
+  async function unresolvedOwnerBlockersForReview(source, review, owner, signal) {
+    const ids = await undecidedOwnerBlockers(source, owner, signal);
+    if (!ids.length) return { ids: [], clearedByReview: false };
+    if (!['accepted_deviations', 'needs_changes'].includes(review?.status)) return { ids, clearedByReview: false };
+    const blockerById = new Map((Array.isArray(source.structured?.blockers) ? source.structured.blockers : []).map(b => [b?.id, b]));
+    const userInputIds = ids.filter(id => blockerById.get(id)?.kind !== 'task_conflict');
+    if (userInputIds.length === 0) {
+      return hasTaskConflictBasis(review) ? { ids: [], clearedByReview: true } : { ids, clearedByReview: false };
+    }
+    if (hasExplicitUserInputHandoff(review, source.job_id, userInputIds)) {
+      return { ids: [], clearedByReview: true };
+    }
+    return { ids: userInputIds, clearedByReview: false };
+  }
   async function ownerReviewProblem(source, prepared, owner, signal) {
     if (cfg.ownerDecisions !== 'planner' || !prepared.acceptedOpen.some(entry => !entry.owner_only)) return '';
-    const ids = await undecidedOwnerBlockers(source, owner, signal);
+    const { ids } = await unresolvedOwnerBlockersForReview(source, prepared.review, owner, signal);
     return ids.length ? `${source.job_id} 的报告有待决定的阻塞 ${ids.join('、')}（user_input/task_conflict）。` +
       `按所有者的常设授权由你决定：用 codex_continue ${source.job_id} 提交 answers（每个问题写选定方案、理由和放弃的方案）或 resolution 后继续；` +
       '只有不可逆删除或覆盖、对外发送或发布、花钱、账号或凭据、扩大安全边界这几类留给所有者——那样在对应条目写 owner_only: <原因>。' : '';
@@ -3876,20 +3922,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     if (!earlier) return {};
     const outcome = repeatedOutcome(latest);
-    if (!outcome || premises !== attemptPremises(earlier) ||
-        JSON.stringify(outcome) !== JSON.stringify(repeatedOutcome(earlier))) return {};
+    const earlierOutcome = repeatedOutcome(earlier);
+    if (!outcome || !earlierOutcome || premises !== attemptPremises(earlier)) return {};
+    const repeatedTaskConflict = outcome.blockers.includes('task_conflict') && earlierOutcome.blockers.includes('task_conflict');
+    if (!repeatedTaskConflict && JSON.stringify(outcome) !== JSON.stringify(earlierOutcome)) return {};
     // 这次续接对卡住的问题给了与上一轮不同的答复，是新输入，不算原样重派；同一答复再提交一次仍按重复处理。
+    // 但连续两轮 task_conflict 且派单前提未变时，answers 不能放宽 write/scope/cwd/acceptance，不因回答文本不同豁免。
     const previous = latest.context.continuation?.answers ?? [];
-    if (blockingState(latest).questions.some(({ id }) => answers.some(answer => answer.id === id &&
+    if (!repeatedTaskConflict && blockingState(latest).questions.some(({ id }) => answers.some(answer => answer.id === id &&
         !previous.some(old => old.id === id && old.answer.trim() === answer.answer.trim())))) return {};
     const exhausted = latest.context.routing?.convergence_override === true;
-    if (!exhausted && note && note !== latest.context.routing?.change_fingerprint) return { override: true };
+    if (!repeatedTaskConflict && !exhausted && note && note !== latest.context.routing?.change_fingerprint) return { override: true };
     const items = [...outcome.criteria.map(([index, status]) => `验收 ${index}=${status}`), ...outcome.blockers];
     const refusal = `${tool}: 交付链 ${latest.thread_id ? `thread_id=${latest.thread_id}，` : ''}job_id=${latest.job_id} ` +
       `连续两轮 ${earlier.job_id} → ${latest.job_id} 卡在 ${items.join('、')}，派单前提未变，未启动 Codex。` +
-      (exhausted ? '上一轮仅凭变化说明放行后，结果依旧相同，已用完一次机会。'
-        : '若环境或做法确有变化但无法在派单参数中体现，可用 rerun_after_change 说明并试一次。') +
-      `对最新轮次 ${latest.job_id} 用 codex_review 记录有依据的接受偏差及理由，或上报需用户决定的事项。`;
+      (repeatedTaskConflict
+        ? `连续两轮 task_conflict 无法通过续接 answers 解除：请调整 write/scope/cwd/acceptance 后改走新单 codex_run，` +
+          `或对最新轮次 ${latest.job_id} 用 codex_review 结案并请用户决定。`
+        : (exhausted ? '上一轮仅凭变化说明放行后，结果依旧相同，已用完一次机会。'
+          : '若环境或做法确有变化但无法在派单参数中体现，可用 rerun_after_change 说明并试一次。') +
+          `对最新轮次 ${latest.job_id} 用 codex_review 记录有依据的接受偏差及理由，或上报需用户决定的事项。`);
     return { refusal, category: 'convergence_blocked', job_id: latest.job_id };
   }
 
@@ -4132,11 +4184,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         lintWarnings.push(...m2Hits.map(formatLintWarn));
       }
     }
+    const tool = continuation ? 'codex_continue' : 'codex_run';
     let worktreeLine;
     let placedWorktree;
     // 没配置 worktree 时不多 await 一拍：派单的调用时序和加载时的自动核验补派有先后约束。
     if (!verificationOf && cfg.worktree.repos.length) {
-      const placed = await resolvePerJobBeforePreflight(args, cwd, originalTask, exec?.agent?.id, guard.parent, exec?.signal);
+      const placed = await resolvePerJobBeforePreflight(args, cwd, originalTask, exec?.agent?.id, guard.parent, exec?.signal, tool);
       exec?.signal?.throwIfAborted();
       worktreeLine = placed?.line;
       if (placed?.worktree) {
@@ -4149,7 +4202,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         ({ args, cwd, originalTask } = placed);
       }
     }
-    const tool = continuation ? 'codex_continue' : 'codex_run';
     if (cfg.dispatchConsistency && !verificationOf) {
       const conflicts = writeContradictions({ ...args, task: originalTask }, cwd, taskScopePath, under);
       if (conflicts.length) throw reject(`${tool}: ${conflicts.join('；')}。修正任务书后再派，未启动 Codex。`);
@@ -6078,7 +6130,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         try { supports = await criterionSupport(source, owner, log, exec?.signal, checkOpen); } catch { exec?.signal?.throwIfAborted(); }
       }
       const plannerDecides = cfg.ownerDecisions === 'planner' && ['accepted_deviations', 'needs_changes'].includes(args.status);
+      let openSupport = supports?.openSupport;
+      if (plannerDecides && args.status === 'accepted_deviations' && ownerBlockerIds(source.structured?.blockers).length > 0) {
+        const preReview = {
+          status: args.status,
+          notes: typeof args.notes === 'string' ? args.notes : (typeof args.note === 'string' ? args.note : ''),
+          criteria: Array.isArray(args.criteria) ? args.criteria : [],
+          report_rows: Array.isArray(args.report_rows) ? args.report_rows : [],
+        };
+        const { clearedByReview } = await unresolvedOwnerBlockersForReview(source, preReview, owner, exec?.signal);
+        if (clearedByReview) {
+          openSupport = { ...(openSupport ?? {}) };
+          for (const f of flaggedCriteria(source)) {
+            if (f.status === 'blocked') {
+              openSupport[f.key] = [...new Set([...(openSupport[f.key] ?? []), 'planner_ruling'])];
+            }
+          }
+        }
+      }
       const prepared = prepareReview(args, { ...source, evidenceLevel: level, openLevel, historicalGapReview: cfg.historicalGapReview, ...supports,
+        ...(openSupport ? { openSupport } : {}),
         noVerification: cfg.verificationReuse && (withoutVerificationProduct(source) || supports?.verifyLimit) });
       if (args.status === 'verified') {
         const sample = await sampling;
@@ -6518,6 +6589,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return p;
   }
 
+  function rejectMainRepoGitWrite(args, repo, worktreePath, tool = 'codex_run') {
+    if (args?.write !== true || !repo) return;
+    const hit = mainRepoGitWrite?.([args.task, ...(Array.isArray(args.acceptance) ? args.acceptance : [])], repo);
+    if (!hit) return;
+    throw new Error(`${tool}: 当前对话处于 worktree 隔离模式（worktree：${worktreePath}，主仓：${repo}），` +
+      `任务书或验收中包含对主仓路径的 git 写操作（${hit}），已拒绝派单，未启动 Codex。` +
+      '合回主仓请走插件的自动并回（全部写入单核验通过后自动合并），或在冲突/前置条件处理完后调用 codex_worktree（action="merge"）。');
+  }
+
   function relocateArgsPaths(args, cwd, originalTask, fromDir, toDir) {
     if (!fromDir || !toDir || sameRealPath(fromDir, toDir)) return { args, cwd, originalTask };
     const move = (p) => relocate(p, fromDir, toDir);
@@ -6525,6 +6605,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       ...args,
       ...(args.cwd ? { cwd: move(args.cwd) } : {}),
       task: relocateText(args.task, fromDir, toDir),
+      ...(Array.isArray(args.acceptance) ? { acceptance: args.acceptance.map(item => relocateText(item, fromDir, toDir)) } : {}),
       ...(args.scope ? { scope: args.scope.map(move) } : {}),
       ...(args.writable_roots ? { writable_roots: args.writable_roots.map(move) } : {}),
       ...(args.required_writes ? { required_writes: args.required_writes.map(move) } : {}),
@@ -6623,7 +6704,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   }
 
   // Step A（逻辑定位）：若 cwd 已落在某个 per-job 槽位（例如解冲突或续接），先映射到对话 conv_wt 做全套前置护栏检查。
-  async function resolvePerJobBeforePreflight(args, cwd, originalTask, owner, parent, signal) {
+  async function resolvePerJobBeforePreflight(args, cwd, originalTask, owner, parent, signal, tool = 'codex_run') {
     // 若显式 builds_on 指向处于冲突/阻塞尚未并回 conv/<tag> 的上游单，先拒绝并指引解冲突。
     if (Array.isArray(args.builds_on) && args.builds_on.length && jobWorktreesFile) {
       for (const upId of args.builds_on) {
@@ -6638,6 +6719,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (slot && owner) {
       const convFound = openWorktrees(owner).find(({ entry }) => entry.branch === slot.conv_branch || sameRealPath(entry.repo, slot.repo));
       if (convFound) {
+        rejectMainRepoGitWrite(args, convFound.entry.repo, convFound.entry.path, tool);
         const slotExists = rawExistsSync(slot.path);
         const mapped = relocateArgsPaths(args, cwd, originalTask, slot.path, convFound.entry.path);
         // 仅当不是续接单（无 parent）、槽位物理存在、且显式指定了保留槽位路径（如解冲突 codex_run）且同属本对话时，记录待锁内核验的复用目标；
@@ -6674,6 +6756,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           (parentRepo && sameRealPath(entry.repo, parentRepo)) ||
           (parentLockBase && sameRealPath(entry.path, parentLockBase)));
         if (convFound) {
+          rejectMainRepoGitWrite(args, convFound.entry.repo, convFound.entry.path, tool);
           const mapped = relocateArgsPaths(args, cwd, originalTask, parentSlotPath, convFound.entry.path);
           return {
             ...mapped,
@@ -6685,7 +6768,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }
         if (parentRepo && rawExistsSync(parentRepo)) {
           const mapped = relocateArgsPaths(args, cwd, originalTask, parentSlotPath, parentRepo);
-          const placed = await conversationWorktree(mapped.args, mapped.cwd, owner, signal);
+          const placed = await conversationWorktree(mapped.args, mapped.cwd, owner, signal, tool);
           if (placed?.worktree) {
             return {
               ...placed,
@@ -6701,7 +6784,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }
       }
     }
-    const placed = await conversationWorktree(args, cwd, owner, signal);
+    const placed = await conversationWorktree(args, cwd, owner, signal, tool);
     if (!placed?.worktree) return placed;
     return {
       ...placed,
@@ -8036,11 +8119,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return entry;
   }
   // 派单前：本对话在配置的仓库里写东西时，换到本对话的 worktree；第一单写入时才建。
-  async function conversationWorktree(args, cwd, owner, signal) {
+  async function conversationWorktree(args, cwd, owner, signal, tool = 'codex_run') {
     if (!cfg.worktree.repos.length || !owner || !worktreesFile) return undefined;
     // 续接、返工的单 cwd 已经在本对话的 worktree 里：不用换路径，但要带上 worktree，runner 才会提交。
     const inside = openWorktrees(owner).find(({ entry }) => withinReal(cwd, entry.path));
     if (inside) {
+      rejectMainRepoGitWrite(args, inside.entry.repo, inside.entry.path, tool);
       const latestEntry = args.write === true ? await refreshConversationWorktreeLinks(inside, owner) : inside.entry;
       return { args, cwd, worktree: latestEntry, repo: latestEntry.repo, line: `本单在本对话的 worktree ${latestEntry.path} 里执行。` };
     }
@@ -8093,8 +8177,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (args.write === true && !line) {
       entry = await refreshConversationWorktreeLinks(found, owner);
     }
+    rejectMainRepoGitWrite(args, repo, entry.path, tool);
     const move = (p) => relocate(p, repo, entry.path);
     const rewritten = { ...args, ...(args.cwd ? { cwd: move(args.cwd) } : {}), task: relocateText(args.task, repo, entry.path),
+      ...(Array.isArray(args.acceptance) ? { acceptance: args.acceptance.map(item => relocateText(item, repo, entry.path)) } : {}),
       ...(args.scope ? { scope: args.scope.map(move) } : {}),
       ...(args.writable_roots ? { writable_roots: args.writable_roots.map(move) } : {}),
       ...(args.required_writes ? { required_writes: args.required_writes.map(move) } : {}) };

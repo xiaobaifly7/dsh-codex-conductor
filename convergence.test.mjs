@@ -367,3 +367,33 @@ test('review receipts keep a failed write\'s reason; truncated change lists stil
   const value = await tools.codex_status.execute({ job_id: 'ask' }, caller());
   assert.match(tools.codex_status.output.render({}, value)[0].text, /其中超出 scope 的：src\/evil\.py/);
 });
+
+test('self_blocked gate #2: consecutive task_conflict rounds return convergence_blocked even with new answers and renamed blocker ids', async t => {
+  const harness = fixture(t);
+  harness.add('tc-1', {
+    thread_id: 'thread-tc',
+    structured: { blockers: [question('worktree-path-conflict-r1', 'task_conflict')] },
+  });
+  harness.add('tc-2', {
+    thread_id: 'thread-tc',
+    context: {
+      continuation: {
+        parent_job_id: 'tc-1',
+        answers: [{ id: 'worktree-path-conflict-r1', answer: '改用 /mnt 路径尝试' }],
+        resolution: '',
+      },
+    },
+    structured: { blockers: [question('main-repo-denied-r2', 'task_conflict')] },
+  });
+  const tools = harness.load();
+  await assert.rejects(
+    tools.codex_continue.execute({
+      job_id: 'tc-2',
+      answers: [{ id: 'main-repo-denied-r2', answer: '换 PowerShell 拼接路径再试一次' }],
+    }, caller()),
+    /tc-1 → tc-2.*task_conflict.*codex_run.*用户决定/,
+  );
+  assert.equal(harness.starts.length, 0);
+  const events = readFileSync(path.join(harness.state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+  assert.equal(events.filter(row => row.category === 'convergence_blocked' && row.job_id === 'tc-2').length, 1);
+});

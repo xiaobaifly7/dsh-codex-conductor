@@ -58,7 +58,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
         readFileSync(new URL('./guard.mjs', import.meta.url), 'utf8'));
       writeFileSync(path.join(dir, 'worktree.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('worktree-${version}');\n` +
-        'export const repoFor = () => undefined, within = () => false, relocate = (p) => p, relocateText = (t) => t, pathKey = (p) => p, ' +
+        'export const repoFor = () => undefined, within = () => false, relocate = (p) => p, relocateText = (t) => t, mainRepoGitWrite = () => null, pathKey = (p) => p, ' +
         'openWorktree = async () => ({}), mergeWorktree = async () => ({}), worktreeStatus = async () => ({}), closeWorktree = async () => ({}), ' +
         'cleanupBrokenHardlinkSlot = async () => ({ status: "not_broken" }), rawFsStatus = () => ({ degraded: false, reason: null });\n');
       writeFileSync(path.join(dir, 'task-lint.mjs'),
@@ -1651,7 +1651,7 @@ test('codex_run accepts minimal calls and every declared parameter with host acc
     for (const write of [false, true]) {
       assert.equal((await h.tools.codex_run.execute({ task: RUN.task, acceptance: RUN.acceptance, write }, exec)).job_id, 'J');
       for (const access of allowHostAccess ? [{ host_access: false }, { host_access: true }] : [{}]) {
-        const args = { ...RUN, engine: 'codex', write, ...access, must_verify: [1], scope: ['src'], writable_roots: write ? ['/work/extra'] : [],
+        const args = { ...RUN, engine: 'codex', write, ...access, must_verify: [1], scope: write ? ['src'] : [], writable_roots: write ? ['/work/extra'] : [],
           cwd: '/work/original', resume: 'THREAD', fresh: false, verify_previous: 'PREV', use_user_config: true, model: 'chosen',
           effort: 'low', effort_reason: 'prior_rework', rerun_after_change: '用户已修好虚拟机', timeout_seconds: 7800, wait_seconds: 1, builds_on: ['PREV'],
           acceptance_needs: [{ index: 1, steps: ['Invoke-Pytest'] }], expect_blocked: [], required_writes: [] };
@@ -2231,7 +2231,7 @@ test('codex_continue dispatches 22 original criteria with original context, perm
     source.sandbox = sandbox;
     source.context.write = sandbox !== 'read-only';
     source.task_options.use_user_config = sandbox !== 'read-only';
-    if (!source.context.write) source.task_options.writable_roots = [];
+    if (!source.context.write) { source.task_options.writable_roots = []; source.scope_paths = []; }
     source.final_message = 'WHOLE-HISTORY-MUST-NOT-BE-COPIED';
     source.context.continuation = { parent_job_id: 'GRANDPARENT', answers: [], resolution: '历史处理记录' };
     const before = structuredClone(source);
@@ -3437,7 +3437,8 @@ test('codex_status with an explicit wait returns the stored DSH result', async (
   const jobs = fakeJobs();
   const { tools, calls, answer } = harness({ jobs });
   const exec = { agent: agentAt('F:\\work\\项目') };
-  const dispatched = await tools.codex_run.execute({ ...RUN, scope: ['src'] }, exec);
+  const dispatched = await tools.codex_run.execute({ ...RUN, write: true, scope: ['src'] }, exec);
+  const sent = calls.length;
   const pending = tools.codex_status.execute({ job_id: dispatched.job_id, wait_seconds: 600 }, exec);
   await tick();
   // 还在等的时候任务表里已经有这一行，进度随后台循环刷新
@@ -3457,7 +3458,7 @@ test('codex_status with an explicit wait returns the stored DSH result', async (
   // 结算时这次等待在等：算作已被等到，DSH 不另发通知；结果只交出这一次
   assert.deepEqual(jobs.unawaited, []);
   assert.equal(jobs.read('bg1', 'S1').result, undefined);
-  assert.ok(calls.slice(calls.findIndex(argv => argv[0] === 'start') + 1).every(a => a.join(' ') === 'status J1 --wait 20 --follow'));
+  assert.ok(calls.slice(sent).every(a => a.join(' ') === 'status J1 --wait 20 --follow'));
 });
 
 test('codex_status and codex_cancel on a background job wait through DSH, so no second notice is sent', async () => {
@@ -3465,7 +3466,7 @@ test('codex_status and codex_cancel on a background job wait through DSH, so no 
   const { tools, calls, answer } = harness({ jobs });
   const exec = { agent: agentAt('F:\\work\\项目') };
   // 交回的是后台任务存下的完整结果：codex_run 那次的 out_of_scope 和验收标准都在，不再查 runner
-  await tools.codex_run.execute({ ...RUN, scope: ['src'] }, exec);
+  await tools.codex_run.execute({ ...RUN, write: true, scope: ['src'] }, exec);
   const sent = calls.length;
   const status =tools.codex_status.execute({ job_id: 'J1', wait_seconds: 600 }, exec);
   await answer('J1', { job_id: 'J1', status: 'completed', thread_id: 'T', files_changed: [{ path: 'README.md' }] });
@@ -7385,6 +7386,7 @@ test('codex_continue and codex_run resume wait for an overlapping running verifi
       parent.context.write = false;
       parent.sandbox = 'read-only';
       parent.task_options = {};
+      parent.scope_paths = [];
     }
     const verification = { job_id: 'CHECK', execution_status: 'running', context: { owner: 'S1', verification_of: 'PARENT' } };
     const h = harness({ config: { startResult: { job_id: 'CHILD', status: 'completed' }, listResult: (argv) => {
@@ -7496,7 +7498,7 @@ test('resume verification preflight tracks the continuation chain and current st
     const { h, parent, read, threads } = setup({
       startResult: (_argv, { stdin }) => ({ job_id: JSON.parse(stdin).context.write ? 'WRITE' : 'READ', status: 'completed' }),
     });
-    assert.equal((await resume(h, { write: false })).job_id, 'READ');
+    assert.equal((await resume(h, { write: false, scope: [] })).job_id, 'READ');
     threads.THREAD = [read, parent];
     await assert.rejects(resume(h), overlap);
     assert.equal(starts(h), 1);
@@ -7843,7 +7845,7 @@ function decisionFixture(t, kind = 'task_conflict') {
 }
 
 test('owner decisions gate nine accepted-open items independently of plannerAnswers and evidence', async (t) => {
-  const { source, jobs, state, review, setup, exec } = decisionFixture(t);
+  const { source, jobs, state, review, setup, exec } = decisionFixture(t, 'user_input');
   const { job_id } = source;
   for (const plannerAnswers of [false, true]) {
     const h = setup({ plannerAnswers, acceptOpenEvidence: 'off' });
@@ -7873,8 +7875,73 @@ test('owner decisions gate nine accepted-open items independently of plannerAnsw
   }
 });
 
+test('self_blocked gate #1: task_conflict-only blockers close directly via codex_review with ruling basis', async (t) => {
+  const { source, review, setup, exec } = decisionFixture(t, 'task_conflict');
+  // 1) accepted_deviations with ruling basis in notes (default acceptOpenEvidence='strict', no codex_continue)
+  const h1 = setup({ acceptOpenEvidence: 'strict' });
+  const r1 = await h1.tools.codex_review.execute({
+    ...review,
+    notes: '范围不足，已另派新单 20261206-093000-abcdef 处理',
+  }, exec);
+  assert.equal(r1.verification_status, 'accepted_deviations');
+
+  // 2) accepted_deviations with ruling basis only in criteria[].accepted (notes omitted)
+  const h2 = setup({ acceptOpenEvidence: 'strict' });
+  const r2 = await h2.tools.codex_review.execute({
+    ...review,
+    criteria: review.criteria.map(c => ({ ...c, accepted: '原单只读不落盘，转后续单执行' })),
+  }, exec);
+  assert.equal(r2.verification_status, 'accepted_deviations');
+
+  // 3) needs_changes with historical_gap + ruling basis also passes without codex_continue
+  const h3 = setup({ acceptOpenEvidence: 'strict', historicalGapReview: true });
+  source.context.acceptance[0] = '留存开工前的快照';
+  source.structured.criteria[0].criterion = '留存开工前的快照';
+  const r3 = await h3.tools.codex_review.execute({
+    job_id: source.job_id,
+    status: 'needs_changes',
+    notes: '范围不足，转后续单',
+    criteria: review.criteria.map((c, i) => (i === 0
+      ? { index: 1, status: 'blocked', evidence: '未采集快照', accepted: '开工时点已过，无法重采', historical_gap: 'missing_snapshot' }
+      : { index: i + 1, status: 'blocked', evidence: '范围不足，转后续单' })),
+  }, exec);
+  assert.equal(r3.verification_status, 'needs_changes');
+});
+
+test('self_blocked gate #1: user_input blocker allows explicit handoff in codex_review', async (t) => {
+  const { review, setup, exec } = decisionFixture(t, 'user_input');
+
+  // 明确移交方式 1：notes 含移交声明 + 不同于原单的新 job_id
+  const hHandoffJob = setup({ acceptOpenEvidence: 'strict' });
+  const resJob = await hHandoffJob.tools.codex_review.execute({
+    ...review,
+    notes: '已另派新单 20261206-093500-123456 处理该决策项',
+  }, exec);
+  assert.equal(resJob.verification_status, 'accepted_deviations');
+
+  // 明确移交方式 2：notes 逐项使用 blocker:<id>: + 移交/不在本单执行声明
+  const hHandoffTag = setup({ acceptOpenEvidence: 'strict' });
+  const resTag = await hHandoffTag.tools.codex_review.execute({
+    ...review,
+    notes: 'blocker:choice-1: 不在本单执行，转由后续单单独推进',
+  }, exec);
+  assert.equal(resTag.verification_status, 'accepted_deviations');
+});
+
+test('self_blocked gate #1 (counter-example): genuine undecided user_input blocker without handoff stays rejected', async (t) => {
+  const { source, review, setup, exec } = decisionFixture(t, 'user_input');
+  for (const notes of [undefined, '', '暂留未完成，待用户确认后再处理', '不在本单执行', `已另派新单 ${source.job_id}`]) {
+    const hBlocked = setup({ acceptOpenEvidence: 'off' });
+    await assert.rejects(
+      hBlocked.tools.codex_review.execute({ ...review, ...(notes !== undefined ? { notes } : {}) }, exec),
+      /待决定的阻塞 choice-1/,
+    );
+    assert.equal(hBlocked.calls.some(([cmd]) => cmd === 'review'), false);
+  }
+});
+
 test('owner-only items are recorded, prompted once, and marked asked by the host tool', async (t) => {
-  const { source, state, review, setup, exec } = decisionFixture(t);
+  const { source, state, review, setup, exec } = decisionFixture(t, 'user_input');
   const h = setup({ acceptOpenEvidence: 'off' });
   const submit = criteria => h.tools.codex_review.execute({ ...review, criteria }, exec);
   const reserved = review.criteria.map(item => ({ ...item, owner_only: 'outward_action' }));

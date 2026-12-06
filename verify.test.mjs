@@ -1637,7 +1637,7 @@ test('conversation worktree: a new conversation writes in its own worktree and m
     assert.equal(option(busy.start().argv, '--cwd'), root);
     assert.match(JSON.stringify(waited), /还有写入单在跑/);
     const reader = harness({ config });
-    await reader.tools.codex_run.execute({ ...input, write: false }, as('session-0c0c0c0c-1'));
+    await reader.tools.codex_run.execute({ ...input, write: false, scope: [] }, as('session-0c0c0c0c-1'));
     assert.equal(option(reader.start().argv, '--cwd'), root);
     // Only earlier writes keep a conversation in the main checkout: reading the repository first still opens a worktree.
     const looked = harness({ config, listed: () => ({ jobs: [{ job_id: 'READ-1', status: 'completed', cwd: root,
@@ -4757,6 +4757,69 @@ test('perJob broken slot (non-hardlink file): reconcileJobSlots keeps retained, 
     assert.equal(healthEntry.reason, 'broken_slot_non_hardlink');
     assert.ok(healthEntry.files.includes('409-work/gates-before-r2/app.asar'), `merge-health files must include offending file: ${JSON.stringify(healthEntry)}`);
     assert.match(healthEntry.message, /硬链接|409-work\/gates-before-r2\/app\.asar/);
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('self_blocked gate #3: conversationWorktree rewrites acceptance paths and rejects main-repo git write commands', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, realpathSync } = await import('node:fs');
+  const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
+  const base = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-selfblocked-wt-')));
+  const root = path.join(base, 'repo');
+  mkdirSync(path.join(root, 'src'), { recursive: true });
+  writeFileSync(path.join(root, 'src', 'a.txt'), 'one\n');
+  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'config', 'core.autocrlf', 'false');
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'base');
+  try {
+    const config = { workspaces: [base], closeoutGuard: false, worktree: { repos: [root], maxUntracked: 10 } };
+    const as = id => ({ agent: { id, session: { header: { cwd: root }, log: [] } } });
+    const wt = path.join(base, 'conversation-worktrees', 'repo', '0f0f0f0f');
+
+    // 1) acceptance paths must be rewritten via relocateText identically to task
+    const h1 = harness({ config });
+    const targetFile = path.join(root, 'src', 'a.txt');
+    const wtTargetFile = path.join(wt, 'src', 'a.txt');
+    await h1.tools.codex_run.execute({
+      task: `更新 ${targetFile} 并记录变更`,
+      acceptance: [`确认 ${targetFile} 已更新且包含新内容`],
+      write: true,
+      scope: ['src'],
+    }, as('session-0f0f0f0f-1'));
+    assert.deepEqual(h1.payload().context.acceptance, [`确认 ${wtTargetFile} 已更新且包含新内容`]);
+    assert.ok(!h1.payload().context.acceptance[0].includes(targetFile));
+
+    // 2) write=true with git write commands targeting main repo in task OR acceptance must be rejected before starting Codex
+    const forwardRoot = root.replace(/\\/g, '/');
+    for (const bad of [
+      { task: `执行 git -C ${forwardRoot} merge --ff-only conv/0f0f0f0f 合回主仓`, acceptance: ['合并完成'] },
+      { task: `执行 git -C "${root}" checkout main 并更新`, acceptance: ['切换完成'] },
+      { task: '同步当前工作区并核实主仓分支状态', acceptance: [`已执行 git -C ${forwardRoot} reset --hard HEAD`] },
+      { task: `执行 git -C ${forwardRoot} commit -m "sync"`, acceptance: ['提交完成'], cwd: wt },
+      { task: `执行 git -C ${forwardRoot} cherry-pick HEAD`, acceptance: ['摘取完成'] },
+      { task: `执行 git -C ${forwardRoot} rebase main`, acceptance: ['变基完成'] },
+      { task: `执行 git -C ${forwardRoot} pull --ff-only`, acceptance: ['拉取完成'] },
+    ]) {
+      const hBad = harness({ config });
+      await assert.rejects(
+        hBad.tools.codex_run.execute({ ...bad, write: true, scope: ['src'] }, as('session-0f0f0f0f-1')),
+        /worktree 隔离模式.*自动并回.*codex_worktree.*merge/,
+      );
+      assert.equal(hBad.calls.some(c => c.argv[0] === 'start'), false);
+    }
+
+    // 3) Read-only git inspection on main repo (git -C <repo> status/log) or write=false is NOT rejected
+    const hInspect = harness({ config });
+    await hInspect.tools.codex_run.execute({
+      task: `先用 git -C ${forwardRoot} status 检查主仓状态，再更新 ${targetFile}`,
+      acceptance: [`确认 ${targetFile} 更新成功`],
+      write: true,
+      scope: ['src'],
+    }, as('session-0f0f0f0f-1'));
+    assert.equal(hInspect.calls.some(c => c.argv[0] === 'start'), true);
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
