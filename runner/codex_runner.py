@@ -2964,23 +2964,7 @@ def git_on_tree(cwd, deadline, operation, *, raise_errors=False):
 CONFLICT_MARKER = re.compile(rb"^(?:<{7} |>{7} |={7}\r?$)", re.M)
 
 
-def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None, merging=False):
-    raw_deleted = query("diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--no-renames")
-    deleted = [os.fsdecode(n).replace("\\", "/").lstrip("/") for n in raw_deleted.split(b"\0") if n]
-    if not deleted:
-        return []
-    if merging:
-        try:
-            mb = os.fsdecode(query("merge-base", "HEAD", "MERGE_HEAD")).strip()
-            if mb:
-                incoming_del = {
-                    os.fsdecode(n).replace("\\", "/").lstrip("/")
-                    for n in query("diff", "--name-only", "-z", "--diff-filter=D", "--no-renames", mb, "MERGE_HEAD").split(b"\0")
-                    if n
-                }
-                deleted = [p for p in deleted if p not in incoming_del]
-        except ValueError:
-            pass
+def _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=None):
     if not deleted:
         return []
 
@@ -3048,12 +3032,38 @@ def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None
     return unexpected
 
 
+def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None, merging=False, base_ref=None):
+    diff_args = ["diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--no-renames"]
+    if not merging and base_ref:
+        diff_args.append(base_ref)
+    raw_deleted = query(*diff_args)
+    deleted = [os.fsdecode(n).replace("\\", "/").lstrip("/") for n in raw_deleted.split(b"\0") if n]
+    if not deleted:
+        return []
+    if merging:
+        try:
+            mb = os.fsdecode(query("merge-base", "HEAD", "MERGE_HEAD")).strip()
+            if mb:
+                incoming_del = {
+                    os.fsdecode(n).replace("\\", "/").lstrip("/")
+                    for n in query("diff", "--name-only", "-z", "--diff-filter=D", "--no-renames", mb, "MERGE_HEAD").split(b"\0")
+                    if n
+                }
+                deleted = [p for p in deleted if p not in incoming_del]
+        except ValueError:
+            pass
+    return _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=args)
+
+
 def commit_worktree(context, run_dir, result, args=None):
     """Commit a completed write job's changes in its conversation worktree so the merge back sees them (2026-11-25).
     A merge in progress (conflict resolution) is committed only once its conflicted files carry no conflict markers."""
-    worktree = ((context or {}).get("routing") or {}).get("worktree_path")
+    routing = (context or {}).get("routing") or {}
+    worktree = routing.get("worktree_path")
     if not isinstance(worktree, str) or not worktree.strip():
         return
+    raw_base = routing.get("worktree_base") or (context or {}).get("worktree_base")
+    worktree_base = raw_base.strip() if isinstance(raw_base, str) and raw_base.strip() else None
     title = " ".join(str((context or {}).get("task") or "").split())[:72]
 
     def commit(query):
@@ -3070,9 +3080,41 @@ def commit_worktree(context, run_dir, result, args=None):
                 return {"worktree_commit_error": "conflict markers remain in " + ", ".join(marked[:10])}
         # shortcut: stages everything in the worktree, so leftovers of an earlier failed job ride along; per-job staging if that bites.
         query("add", "-A")
+        base_sha = None
+        head_sha = None
+        if not merging and worktree_base:
+            base_sha = os.fsdecode(query("rev-parse", "--verify", worktree_base)).strip()
+            head_sha = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
+            if head_sha != base_sha:
+                try:
+                    query("merge-base", "--is-ancestor", base_sha, head_sha)
+                except ValueError:
+                    with suppress(ValueError):
+                        query("reset", "-q")
+                    return {
+                        "worktree_commit_error": (
+                            f"history_rewritten: HEAD ({head_sha[:8]}) 不是 worktree_base ({base_sha[:8]}) 的后代，拒绝接受自提交"
+                        ),
+                    }
         if not merging and not query("diff", "--cached", "--name-only", "-z"):
+            if base_sha and head_sha and head_sha != base_sha:
+                raw_deleted = query("diff", "--name-only", "-z", "--diff-filter=D", "--no-renames", base_sha, head_sha)
+                deleted = [os.fsdecode(n).replace("\\", "/").lstrip("/") for n in raw_deleted.split(b"\0") if n]
+                unexpected = _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=args)
+                if unexpected:
+                    listed = ", ".join(unexpected[:20]) + (f" 等 {len(unexpected)} 个" if len(unexpected) > 20 else "")
+                    return {
+                        "worktree_commit_error": f"unexpected_deletions: 拒绝接受自提交，{base_sha[:8]}..{head_sha[:8]} 包含超出范围的被跟踪文件删除，需人工复核：{listed}",
+                        "unexpected_deletions": unexpected,
+                        "needs_manual_review": True,
+                        "manual_review_reason": "unexpected_deletions",
+                    }
+                return {"worktree_commit": head_sha}
             return {}
-        unexpected = _unexpected_staged_deletions(query, top, context, run_dir, result, args=args, merging=merging)
+        unexpected = _unexpected_staged_deletions(
+            query, top, context, run_dir, result, args=args, merging=merging,
+            base_ref=base_sha if (not merging and base_sha and head_sha and head_sha != base_sha) else None,
+        )
         if unexpected:
             if not merging:
                 with suppress(ValueError):
@@ -3089,7 +3131,8 @@ def commit_worktree(context, run_dir, result, args=None):
         except ValueError:
             named = False
         identity = () if named else ("-c", "user.name=codex-conductor", "-c", "user.email=codex-conductor@localhost")
-        query(*identity, "commit", "-q", "--no-edit", *(() if merging else ("-m", f"{run_dir.name}: {title}" if title else run_dir.name)))
+        msg = f"{run_dir.name}: {title}" if title else (f"{run_dir.name}: merge conflict resolved" if merging else run_dir.name)
+        query(*identity, "commit", "-q", "--no-edit", "-m", msg)
         return {"worktree_commit": os.fsdecode(query("rev-parse", "HEAD")).strip()}
 
     try:
@@ -5594,8 +5637,8 @@ def list_jobs(args):
                          **{key: j["context"][key] for key in ("verification_of", "fallback_of") if key in j["context"]},
                          # Pipelined tasks: the unverified tasks this one was dispatched on top of (plugin close-out guard).
                          **{key: (j["context"].get("routing") or {})[key] for key in (
-                            "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_lock_base",
-                            "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_lock_all",
+                            "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_intent_branch", "worktree_lock_base",
+                            "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_base", "worktree_lock_all",
                             "worktree_verify_owner", "worktree_verify_slot", "intent_id")
                             if (j["context"].get("routing") or {}).get(key)}}
              if j.get("context") else None,

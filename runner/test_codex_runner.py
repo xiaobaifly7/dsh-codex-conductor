@@ -11478,6 +11478,185 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.runner.commit_worktree(ctx, run_dir, res_sub_ok)
         self.assertIn("worktree_commit", res_sub_ok, f"deleting subdir/a.txt under cwd=slot/subdir scope=['a.txt'] should commit: {res_sub_ok}")
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_intent_merge_commit_worktree_merging_prefix_and_list_jobs_intent_branch(self):
+        repo = self.tmp / "merge-prefix-repo"
+        repo.mkdir(parents=True)
+        (repo / "a.txt").write_text("base\n", "utf-8")
+
+        def git_in(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=True, capture_output=True, text=True,
+            ).stdout
+
+        git_in(repo, "init", "-q", "-b", "main")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "base")
+
+        # Create conflicting side branch and start a merge in progress
+        git_in(repo, "checkout", "-q", "-b", "side")
+        (repo / "a.txt").write_text("from-side\n", "utf-8")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "side-job: side edit")
+
+        git_in(repo, "checkout", "-q", "main")
+        (repo / "a.txt").write_text("from-main\n", "utf-8")
+        git_in(repo, "add", "-A")
+        git_in(repo, "commit", "-q", "-m", "main-job: main edit")
+
+        merge_proc = subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-ff", "--no-commit", "side"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(merge_proc.returncode, 0, "expected conflict to create MERGE_HEAD")
+        # Resolve conflict cleanly
+        (repo / "a.txt").write_text("merged-both\n", "utf-8")
+
+        run_dir = self.tmp / "20261206-181000-res123"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ctx = {
+            "owner": "session-intent1",
+            "task": "Resolve conflict in a.txt",
+            "acceptance": ["a.txt conflict resolved cleanly"],
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo),
+                "worktree_branch": "job/intent1/res123",
+                "worktree_intent_branch": "intent/intent1/I1",
+                "intent_id": "I1",
+            },
+        }
+        res = {"status": "completed", "cwd": str(repo), "scope": ["a.txt"]}
+        self.runner.commit_worktree(ctx, run_dir, res)
+        self.assertIn("worktree_commit", res, f"conflict resolution commit must succeed: {res}")
+        subject = git_in(repo, "show", "-s", "--format=%s", res["worktree_commit"]).strip()
+        self.assertTrue(
+            subject.startswith("20261206-181000-res123:"),
+            f"conflict-resolution merge commit must carry job_id prefix, got: {subject!r}",
+        )
+        parents = git_in(repo, "rev-list", "--parents", "-n", "1", res["worktree_commit"]).strip().split()[1:]
+        self.assertEqual(len(parents), 2, "must still be a real 2-parent merge commit")
+
+        # Verify list_jobs exposes worktree_intent_branch from context.routing
+        fake_home = self.tmp / "runner-home-intent"
+        job_dir = fake_home / "jobs" / "20261206-181000-res123"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / "args.json").write_text(json.dumps({
+            "cwd": str(repo),
+            "sandbox": "workspace-write",
+            "context": ctx,
+        }), "utf-8")
+        (job_dir / "result.json").write_text(json.dumps({
+            "job_id": "20261206-181000-res123",
+            "cwd": str(repo),
+            "status": "completed",
+            "started_at": 1700000000,
+        }), "utf-8")
+        list_args = SimpleNamespace(
+            command="list", owner="session-intent1", also_owner=[], cwd=None, job_id=[],
+            status=None, needs_attention=False, offset=0, limit=20,
+            thread_id=None, parent_job=None, task_key=None, verification_of=None,
+        )
+        with mock.patch.object(self.runner, "HOME", fake_home):
+            listed = self.runner.list_jobs(list_args)
+        matched = [j for j in listed["jobs"] if j["job_id"] == "20261206-181000-res123"]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["context"].get("worktree_intent_branch"), "intent/intent1/I1")
+        self.assertEqual(matched[0]["context"].get("intent_id"), "I1")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_must_fix_4_commit_worktree_handles_self_commit_and_rejects_bad_base_or_deletions(self):
+        def git_in(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        def init_repo(name):
+            repo = self.tmp / name
+            repo.mkdir(parents=True)
+            (repo / "a.txt").write_text("a-base\n", "utf-8")
+            (repo / "protected.txt").write_text("keep-me\n", "utf-8")
+            git_in(repo, "init", "-q", "-b", "main")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "base")
+            (repo / "a.txt").write_text("a-v1\n", "utf-8")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "base2")
+            base_sha = git_in(repo, "rev-parse", "HEAD")
+            return repo, base_sha
+
+        # 4a: Executor self-committed an in-scope edit leaving a clean working tree -> must record worktree_commit == HEAD
+        repo_ok, base_ok = init_repo("mf4-self-commit-ok")
+        (repo_ok / "a.txt").write_text("a-self-committed\n", "utf-8")
+        git_in(repo_ok, "add", "-A")
+        git_in(repo_ok, "commit", "-q", "-m", "executor manual commit")
+        head_ok = git_in(repo_ok, "rev-parse", "HEAD")
+        run_dir_ok = self.tmp / "20261206-182001-mf4ok"
+        run_dir_ok.mkdir(parents=True, exist_ok=True)
+        ctx_ok = {
+            "owner": "session-mf4",
+            "task": "Update a.txt",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_ok),
+                "worktree_base": base_ok,
+                "worktree_branch": "job/mf4/ok",
+            },
+        }
+        res_ok = {"status": "completed", "cwd": str(repo_ok), "scope": ["a.txt"]}
+        self.runner.commit_worktree(ctx_ok, run_dir_ok, res_ok)
+        self.assertEqual(res_ok.get("worktree_commit"), head_ok, f"clean self-commit must record worktree_commit=HEAD: {res_ok}")
+        self.assertNotIn("worktree_commit_error", res_ok)
+
+        # 4b: Executor self-committed an out-of-scope deletion leaving a clean working tree -> must reject with unexpected_deletions
+        repo_del, base_del = init_repo("mf4-self-commit-del")
+        (repo_del / "protected.txt").unlink()
+        git_in(repo_del, "add", "-A")
+        git_in(repo_del, "commit", "-q", "-m", "executor self-commit deleting protected")
+        run_dir_del = self.tmp / "20261206-182002-mf4del"
+        run_dir_del.mkdir(parents=True, exist_ok=True)
+        ctx_del = {
+            "owner": "session-mf4",
+            "task": "Update a.txt only",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_del),
+                "worktree_base": base_del,
+                "worktree_branch": "job/mf4/del",
+            },
+        }
+        res_del = {"status": "completed", "cwd": str(repo_del), "scope": ["a.txt"]}
+        self.runner.commit_worktree(ctx_del, run_dir_del, res_del)
+        self.assertIn("worktree_commit_error", res_del, f"out-of-scope self-commit deletion must fail: {res_del}")
+        self.assertEqual(res_del.get("unexpected_deletions"), ["protected.txt"])
+        self.assertTrue(res_del.get("needs_manual_review"))
+        self.assertNotIn("worktree_commit", res_del)
+
+        # 4c: Executor rewrote history (git reset --hard HEAD~1 + new commit) so HEAD is NOT descendant of worktree_base -> must error
+        repo_rst, base_rst = init_repo("mf4-self-commit-reset")
+        git_in(repo_rst, "reset", "--hard", "HEAD~1")
+        (repo_rst / "a.txt").write_text("a-rewritten\n", "utf-8")
+        git_in(repo_rst, "add", "-A")
+        git_in(repo_rst, "commit", "-q", "-m", "rewritten commit")
+        run_dir_rst = self.tmp / "20261206-182003-mf4rst"
+        run_dir_rst.mkdir(parents=True, exist_ok=True)
+        ctx_rst = {
+            "owner": "session-mf4",
+            "task": "Update a.txt",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_rst),
+                "worktree_base": base_rst,
+                "worktree_branch": "job/mf4/rst",
+            },
+        }
+        res_rst = {"status": "completed", "cwd": str(repo_rst), "scope": ["a.txt"]}
+        self.runner.commit_worktree(ctx_rst, run_dir_rst, res_rst)
+        self.assertIn("worktree_commit_error", res_rst, f"HEAD not descending from worktree_base must be rejected: {res_rst}")
+        self.assertNotIn("worktree_commit", res_rst)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
