@@ -2,6 +2,13 @@
 
 [English](#english)
 
+`0.9.249` 本版包含 PR #192、PR #194、PR #195（含原 0.9.248 回滚后首次正式上线）、PR #199、PR #200、PR #198、PR #197：
+- 对话派生与同项目检索（PR #192）：新增 `codex_derive_session`、`codex_conversations`、面板路由 `POST /dsh-codex-conductor/session/derive` 及 `codex_purpose` 的 `parent_session_id`。
+- 残缺 per-job 槽位清理、logger receiver 绑定与安全收窄（PR #194、PR #199、PR #200）：修复 `worktree.mjs` 全部 6 处脱离 receiver 调用 logger 的问题并新增全仓 `.mjs` 静态守卫；`recycleJobWorktree(..., remove: true)` 在拆 junction 与 `git worktree remove` 前先预拆并 TOCTOU 复核原仓硬链接，遇 `EBUSY`/`realpath` 失败或 `git ls-files` 非零退出立即保守中止；新增 `isDotGitConfirmedMissing` 严格按 `ENOENT` 判定；`cleanupBrokenHardlinkSlot` 元数据读错 fail-closed、始终核查 detached `HEAD` 提交祖先、仅允许 `git branch -d` 删除本槽位 `job/*` 分支；`reconcileJobSlots` 对全部 `retained` 槽位前置在跑任务守卫。
+- junction 穿透修复与删除护栏（PR #195）：新增 `pruneStaleJunctions` 拆除与跟踪文件重叠的旧 junction 并恢复文件；在 runner 自动提交、`mergeJobToConv`、`mergeWorktree` 增加按 `cwd` 换算 `scope` 的 `unexpected_deletions` 删除护栏；强化 `keepIgnored` 折叠目录硬链接核验与 detached 核验槽 `isIgnoredClashOnlySlot`。
+- 自卡门禁修复（PR #198）：收紧 review、convergence（`repeatedOutcome` 按 `task_conflict` 归类）、worktree（同步改写 `acceptance` 路径并派前拦截主仓 git 写命令）与派前 `write=false` 带非空 `scope`/写入矛盾检测四处自卡门禁。
+- 统计拆分（PR #197）：`tools/dispatch_stats.py` 将返工率拆分为真实返工（true rework）与续接（continuation），并新增 `self_blocked%` 指标。
+
 `0.9.248` 本版包含 PR #192、PR #194、PR #195：
 - 对话派生与同项目检索（PR #192）：新增非破坏性对话派生工具 `codex_derive_session`、同项目历史对话检索工具 `codex_conversations` 及面板路由 `POST /dsh-codex-conductor/session/derive`；`codex_purpose` 新增 `parent_session_id`（首次设置时校验同项目来源会话并持久化）。
 - 残缺 per-job 槽位安全清理（PR #194）：导出 `rawFs`/`rawFsp` 与 `cleanupBrokenHardlinkSlot`，在 `reconcileJobSlots` 与 `recycleJobWorktree` 中使用 `original-fs` 安全识别并清理 `.git` 已缺失且全部残留均为原仓硬链接的残缺槽位及其单个 `.git/worktrees/<entry>` 元数据（不执行 `git worktree prune`）；删除前逐项做 TOCTOU 硬链接与路径复核，存在非硬链接残留、无法读文件 ID 或分支仍有未并回提交时保持 `retained` 并写入日志与 `merge-health.json`。
@@ -392,6 +399,13 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.249` Includes PR #192, PR #194, PR #195 (first production release after `0.9.248` rollback), PR #199, PR #200, PR #198, and PR #197:
+- Session derivation and same-project lookup (PR #192): adds `codex_derive_session`, `codex_conversations`, `POST /dsh-codex-conductor/session/derive`, and `parent_session_id` in `codex_purpose`.
+- Broken per-job slot cleanup, logger receiver binding, and fail-closed narrowing (PR #194, PR #199, PR #200): fixes all 6 detached logger calls in `worktree.mjs` with a repo-wide `.mjs` static guard; `recycleJobWorktree(..., remove: true)` pre-unlinks verified ignored hardlinks with per-retry TOCTOU and fail-closed `realpathSync` checks and aborts on `git ls-files` errors before touching junctions or `.git`; adds strict `ENOENT`-only `isDotGitConfirmedMissing`; makes worktree metadata reads fail-closed, always checks detached `HEAD` commits against `convBranch`, restricts `git branch -d` strictly to owned `job/*` branches, and checks active runner jobs before all `retained` slot actions in `reconcileJobSlots`.
+- Stale junction overlap fix and deletion guardrails (PR #195): adds `pruneStaleJunctions`, `unexpected_deletions` guardrails with `cwd`-relative scope across runner auto-commit / `mergeJobToConv` / `mergeWorktree`, and hardened `keepIgnored` / verify-slot handling.
+- Self-blocked gate tightening (PR #198): tightens four self-blocked gates across review, convergence (`task_conflict` normalization), worktree (`acceptance` path relocation and preflight main-repo git write rejection), and `write=false` with non-empty `scope` / write-contradiction preflight checks.
+- Stats breakdown (PR #197): splits true rework vs continuation and adds `self_blocked%` in `tools/dispatch_stats.py`.
 
 `0.9.248` Includes PR #192, PR #194, and PR #195:
 - Session derivation and same-project lookup (PR #192): adds non-destructive `codex_derive_session`, same-project `codex_conversations` search, panel endpoint `POST /dsh-codex-conductor/session/derive`, and first-set `parent_session_id` recording in `codex_purpose`.
