@@ -5,8 +5,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  acquireJobWorktree, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, jobWorktreeStatus,
-  loadRawFs, mergeJobToConv, mergeWorktree, openWorktree, recycleJobWorktree, relocate, relocateText, repoFor,
+  acquireJobWorktree, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, findUnexpectedDeletions, jobWorktreeStatus,
+  loadRawFs, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
   sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
@@ -522,4 +522,767 @@ test('ignored_clash (.asar & original-fs): untouched .asar hardlink recycles cle
   assert.equal(rOk.status, 'idle');
   assert.equal(readFileSync(path.join(root, 'src', 'new-out.bin'), 'utf8'), 'new-ignored-output\n');
   assert.equal(readFileSync(repoAsar, 'utf8'), 'fake-asar-archive-bytes\n');
+});
+
+test('junction-tracked-overlap #1: stale junction on dir that later gains tracked files is unlinked before checkout without writing to main repo', async () => {
+  const root = repo('junction-overlap-1');
+  // Stage 1: T172-work is ignored (matching POSIX symlink fixture convention) and only contains an ignored file (*.bin).
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\nT172-work\n');
+  commitAll(root, 'ignore T172-work initially');
+  mkdirSync(path.join(root, 'T172-work'), { recursive: true });
+  writeFileSync(path.join(root, 'T172-work', 'backup.bin'), 'precious-ignored-backup\n');
+  clearIgnoredCache(root);
+
+  const conv = await openWorktree({ repo: root, owner: 'session-junc0001-0', maxUntracked: 10 });
+  const base0 = git(root, 'rev-parse', conv.branch).trim();
+  const slot1 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base0, jobBranch: 'job/junc0001/j1', existingSlots: [],
+  });
+  // At base0 (no tracked files in T172-work), T172-work was linked as a junction/symlink.
+  assert.ok(lstatSync(path.join(slot1.path, 'T172-work')).isSymbolicLink(), 'T172-work starts as junction when no tracked files exist');
+
+  // Recycle slot1 to idle (still sitting at base0 with T172-work junction intact).
+  const rec1 = await recycleJobWorktree({
+    repo: root, slotPath: slot1.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot1.branch, links: slot1.links,
+  });
+  assert.equal(rec1.status, 'idle');
+
+  // Stage 2: Another branch/commit C1 un-ignores T172-work and adds tracked files inside T172-work/ (NOT yet merged into main repo).
+  const slot2 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base0, jobBranch: 'job/junc0001/j2',
+    existingSlots: [{ ...slot1, status: 'in_use', owner: 'temp-hold' }],
+  });
+  // Break junction in slot2 to simulate a commit created with real tracked files in T172-work/.
+  if (lstatSync(path.join(slot2.path, 'T172-work')).isSymbolicLink()) {
+    rmSync(path.join(slot2.path, 'T172-work'));
+  }
+  writeFileSync(path.join(slot2.path, '.gitignore'), 'vm\nsrc/dump\n*.bin\n');
+  mkdirSync(path.join(slot2.path, 'T172-work'), { recursive: true });
+  writeFileSync(path.join(slot2.path, 'T172-work', '01-baseline.txt'), 'tracked-file-1\n');
+  writeFileSync(path.join(slot2.path, 'T172-work', '02-audit.txt'), 'tracked-file-2\n');
+  commitAll(slot2.path, 'add tracked files in T172-work');
+  const commitC1 = git(slot2.path, 'rev-parse', 'HEAD').trim();
+  // Ensure main repo T172-work still ONLY has backup.bin (not the tracked files).
+  assert.equal(existsSync(path.join(root, 'T172-work', '01-baseline.txt')), false);
+
+  // Stage 3: Hot-reuse idle slot1 (which STILL has T172-work junction) to check out commitC1!
+  clearIgnoredCache(root);
+  const reused = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: commitC1, jobBranch: 'job/junc0001/j3',
+    existingSlots: [{ ...slot1, status: 'idle', owner: null, updated_at: '2026-01-01T00:00:01Z' }],
+  });
+  assert.equal(reused.slot_id, slot1.slot_id, 'should reuse idle slot1');
+  assert.equal(existsSync(path.join(root, 'T172-work', '01-baseline.txt')), false,
+    'checkout in slot1 MUST NOT write tracked files through stale junction into main repo');
+  assert.equal(existsSync(path.join(root, 'T172-work', '02-audit.txt')), false,
+    'main repo must remain completely clean of slot tracked files');
+  assert.equal(readFileSync(path.join(root, 'T172-work', 'backup.bin'), 'utf8'), 'precious-ignored-backup\n',
+    'unlinking junction must NOT touch main repo target directory or its ignored files');
+  assert.equal(lstatSync(path.join(reused.path, 'T172-work')).isSymbolicLink(), false,
+    'slot T172-work must now be a real directory, not a junction');
+  assert.equal(readFileSync(path.join(reused.path, 'T172-work', '01-baseline.txt'), 'utf8'), 'tracked-file-1\n');
+  assert.equal(reused.links.includes('T172-work'), false, 'T172-work must not remain in links');
+
+  // Stage 4: mergeJobToConv before checking status/merging must also prune stale junctions on conv_wt and job slot.
+  const merged2 = await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot2.path, jobBranch: slot2.branch, jobId: 'J-2', jobBase: base0,
+    scope: ['T172-work', '.gitignore'],
+  });
+  assert.equal(merged2.status, 'merged', `mergeJobToConv must prune stale junction on conv_wt before ff-merge, got: ${JSON.stringify(merged2)}`);
+  assert.equal(existsSync(path.join(root, 'T172-work', '01-baseline.txt')), false,
+    'mergeJobToConv ff-merge into conv_wt MUST NOT write through stale conv_wt junction into main repo');
+  assert.equal(lstatSync(path.join(conv.path, 'T172-work')).isSymbolicLink(), false,
+    'conv_wt T172-work must be a real directory after merge');
+  assert.equal(readFileSync(path.join(root, 'T172-work', 'backup.bin'), 'utf8'), 'precious-ignored-backup\n');
+});
+
+test('junction-tracked-overlap #5: perJob=false conversation worktree prunes stale junction before mergeWorktree and syncIgnored without contaminating main repo', async () => {
+  const root = repo('junction-overlap-5-conv');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\nevidence\n');
+  commitAll(root, 'ignore evidence initially');
+  mkdirSync(path.join(root, 'evidence'), { recursive: true });
+  writeFileSync(path.join(root, 'evidence', 'raw.bin'), 'ignored-evidence\n');
+  clearIgnoredCache(root);
+
+  // Conversation A & B open conv_wt while evidence/ only has ignored raw.bin -> junction created on both conv_wts.
+  const convA = await openWorktree({ repo: root, owner: 'session-conv5555-0', maxUntracked: 10 });
+  const convB = await openWorktree({ repo: root, owner: 'session-conv6666-0', maxUntracked: 10 });
+  assert.ok(lstatSync(path.join(convA.path, 'evidence')).isSymbolicLink(), 'convA starts with evidence junction');
+  assert.ok(lstatSync(path.join(convB.path, 'evidence')).isSymbolicLink(), 'convB starts with evidence junction');
+
+  // Conversation A commits an unrelated edit on src/a.txt before main gets evidence/report.md.
+  writeFileSync(path.join(convA.path, 'src', 'a.txt'), 'one\nconvA-edit\n');
+  commitAll(convA.path, 'convA edits src/a.txt');
+
+  // Meanwhile main un-ignores evidence/ and gains tracked files inside evidence/ (e.g. merged from another conversation).
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n');
+  writeFileSync(path.join(root, 'evidence', 'report.md'), 'main-tracked-report\n');
+  commitAll(root, 'main adds evidence/report.md');
+  clearIgnoredCache(root);
+
+  // Case 5A: mergeWorktree on convA must prune stale junction before status/ff-sync (no worktree_dirty, no writing through junction).
+  const merged = await mergeWorktree({ repo: root, ...convA });
+  assert.equal(merged.status, 'merged', `mergeWorktree must prune stale junction and succeed, got: ${JSON.stringify(merged)}`);
+  assert.equal(lstatSync(path.join(convA.path, 'evidence')).isSymbolicLink(), false,
+    'convA evidence must no longer be a junction after tracked files appeared');
+  assert.equal(readFileSync(path.join(convA.path, 'evidence', 'report.md'), 'utf8'), 'main-tracked-report\n');
+  assert.equal(readFileSync(path.join(root, 'evidence', 'raw.bin'), 'utf8'), 'ignored-evidence\n',
+    'main repo ignored file must remain untouched');
+  assert.equal(readFileSync(path.join(root, 'evidence', 'report.md'), 'utf8'), 'main-tracked-report\n');
+
+  // Case 5B: syncIgnored on convB (called before dispatching next write job in perJob=false) prunes stale junction cleanly.
+  const syncedB = await syncIgnored(root, convB.path, convB.links, { targetRef: convB.branch, cacheMs: 0 });
+  assert.equal(syncedB.links.includes('evidence'), false, 'evidence must be removed from convB links');
+  assert.equal(lstatSync(path.join(convB.path, 'evidence')).isSymbolicLink(), false, 'convB evidence must no longer be a junction');
+  assert.equal(git(convB.path, 'status', '--porcelain').trim(), '', 'convB must be clean after stale junction removal');
+  assert.equal(readFileSync(path.join(root, 'evidence', 'raw.bin'), 'utf8'), 'ignored-evidence\n');
+});
+
+test('junction-tracked-overlap #2: mergeJobToConv and mergeWorktree block with unexpected_deletions when tracked files outside scope are deleted', async () => {
+  const root = repo('unexpected-del-wt');
+  mkdirSync(path.join(root, 'keepdir'), { recursive: true });
+  writeFileSync(path.join(root, 'keepdir', 'important.txt'), 'keep me\n');
+  commitAll(root, 'add keepdir/important.txt');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-del00001-0', maxUntracked: 10 });
+  const base0 = git(root, 'rev-parse', conv.branch).trim();
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base0, jobBranch: 'job/del00001/j1', existingSlots: [],
+  });
+
+  // Job edits src/a.txt (in scope) BUT also deletes keepdir/important.txt (outside scope!).
+  writeFileSync(path.join(slot.path, 'src', 'a.txt'), 'one\nedited\n');
+  rmSync(path.join(slot.path, 'keepdir', 'important.txt'));
+  commitAll(slot.path, 'accidental deletion outside scope');
+
+  const blockedJob = await mergeJobToConv({
+    repo: root, convPath: conv.path, convBranch: conv.branch,
+    jobPath: slot.path, jobBranch: slot.branch, jobId: 'J-del', jobBase: base0,
+    scope: ['src/a.txt'],
+  });
+  assert.equal(blockedJob.status, 'blocked', `expected blocked, got: ${JSON.stringify(blockedJob)}`);
+  assert.equal(blockedJob.reason, 'unexpected_deletions');
+  assert.deepEqual(blockedJob.files, ['keepdir/important.txt']);
+  assert.equal(existsSync(path.join(conv.path, 'keepdir', 'important.txt')), true, 'conv_wt must remain untouched');
+
+  // Same deletion check in mergeWorktree (conv -> main):
+  rmSync(path.join(conv.path, 'keepdir', 'important.txt'));
+  commitAll(conv.path, 'conv deletes keepdir/important.txt outside scope');
+  const blockedConv = await mergeWorktree({ repo: root, ...conv }, { scope: ['src/a.txt'] });
+  assert.equal(blockedConv.status, 'blocked', `expected blocked, got: ${JSON.stringify(blockedConv)}`);
+  assert.equal(blockedConv.reason, 'unexpected_deletions');
+  assert.deepEqual(blockedConv.files, ['keepdir/important.txt']);
+  assert.equal(existsSync(path.join(root, 'keepdir', 'important.txt')), true, 'main repo must remain untouched');
+
+  // When keepdir is explicitly in scope, mergeWorktree allows the deletion.
+  const allowedConv = await mergeWorktree({ repo: root, ...conv }, { scope: ['keepdir'] });
+  assert.equal(allowedConv.status, 'merged', `expected merged when deletion is in scope, got: ${JSON.stringify(allowedConv)}`);
+});
+
+test('junction-tracked-overlap #3: keepIgnored recursively verifies hardlinks in collapsed dirs and detects content divergence or 0n dev/ino', async () => {
+  const root = repo('collapsed-dir-hardlink');
+  // Main repo tracks a file AND has an ignored file directly in mixdir/ (and mixdir/ is in .git/info/exclude),
+  // matching the exact production case: syncIgnored creates a REAL dir mixdir/ + hardlinked mixdir/secret.bin,
+  // while git ls-files --directory inside a slot at baseBeforeMix (0 tracked files in mixdir/) collapses mixdir/!
+  mkdirSync(path.join(root, 'mixdir'), { recursive: true });
+  writeFileSync(path.join(root, 'mixdir', 'tracked.txt'), 'tracked\n');
+  writeFileSync(path.join(root, 'mixdir', 'secret.bin'), 'same-hardlink-content\n');
+  commitAll(root, 'add mixdir tracked file');
+  writeFileSync(path.join(root, '.git', 'info', 'exclude'), 'mixdir/\n');
+  const mainWithMix = git(root, 'rev-parse', 'HEAD').trim();
+  const baseBeforeMix = git(root, 'rev-parse', 'HEAD~1').trim();
+  clearIgnoredCache(root);
+
+  const conv = await openWorktree({ repo: root, owner: 'session-col00001-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: baseBeforeMix, jobBranch: 'job/col00001/j1', existingSlots: [],
+  });
+  assert.equal(lstatSync(path.join(slot.path, 'mixdir')).isSymbolicLink(), false, 'mixdir is a real dir in slot');
+  assert.equal(
+    lstatSync(path.join(slot.path, 'mixdir', 'secret.bin'), { bigint: true }).ino,
+    lstatSync(path.join(root, 'mixdir', 'secret.bin'), { bigint: true }).ino,
+    'secret.bin is hardlinked to main repo',
+  );
+  // Confirm git ls-files --directory inside slot collapses mixdir/ without listing mixdir/secret.bin.
+  const slotIgnored = git(slot.path, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory')
+    .split('\0').filter(Boolean);
+  assert.ok(slotIgnored.includes('mixdir/'), `expected mixdir/ to be collapsed, got: ${JSON.stringify(slotIgnored)}`);
+  assert.equal(slotIgnored.some(e => e.startsWith('mixdir/') && e !== 'mixdir/'), false,
+    `expected no child entries under collapsed mixdir/, got: ${JSON.stringify(slotIgnored)}`);
+
+  // Case 1: All files inside collapsed mixdir/ are identical hardlinks -> recycle MUST NOT report ignored_clash!
+  const rSame = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch,
+    links: slot.links,
+  });
+  assert.equal(rSame.status, 'idle', `collapsed dir with identical hardlinks must recycle cleanly, got: ${JSON.stringify(rSame)}`);
+
+  // Case 2: Re-acquire slot at baseBeforeMix, replace one file inside collapsed dir with different content -> MUST clash!
+  const slot2 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: baseBeforeMix, jobBranch: 'job/col00001/j2',
+    existingSlots: [{ ...slot, status: 'idle', owner: null }],
+  });
+  rmSync(path.join(slot2.path, 'mixdir', 'secret.bin'));
+  writeFileSync(path.join(slot2.path, 'mixdir', 'secret.bin'), 'DIFFERENT-CONTENT\n');
+  const rDiff = await recycleJobWorktree({
+    repo: root, slotPath: slot2.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot2.branch,
+    links: slot2.links,
+  });
+  assert.equal(rDiff.status, 'retained', `collapsed dir with modified file must retain, got: ${JSON.stringify(rDiff)}`);
+  assert.equal(rDiff.reason, 'ignored_clash');
+  assert.ok(rDiff.files.includes('mixdir/secret.bin'), `clashing file must be listed, got: ${JSON.stringify(rDiff.files)}`);
+
+  // Case 3: Restore hardlink, but simulate 0n ino/dev from rawFs -> MUST be treated as unconfirmable clash!
+  rmSync(path.join(slot2.path, 'mixdir', 'secret.bin'));
+  await syncIgnored(root, slot2.path, slot2.links, { targetRef: baseBeforeMix, cacheMs: 0 });
+  const rZeroIno = await recycleJobWorktree({
+    repo: root, slotPath: slot2.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot2.branch,
+    links: slot2.links,
+    _lstatSync: (p, opts) => {
+      const st = lstatSync(p, opts);
+      if (st.isFile() && String(p).endsWith('secret.bin')) {
+        return { isSymbolicLink: () => false, isDirectory: () => false, isFile: () => true, dev: st.dev, ino: 0n };
+      }
+      return st;
+    },
+  });
+  assert.equal(rZeroIno.status, 'retained', '0n ino must be treated as unconfirmable ignored_clash');
+  assert.equal(rZeroIno.reason, 'ignored_clash');
+  assert.ok(mainWithMix.length > 0);
+});
+
+test('review195 #1: unlinking junction overlapping WORKTREE_HEAD restores tracked files cleanly and falls back conservatively on restore failure', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const root = repo('review195-r1-restore');
+  mkdirSync(path.join(root, 'T172-work'), { recursive: true });
+  writeFileSync(path.join(root, 'T172-work', 'a.txt'), 'tracked-a\n');
+  writeFileSync(path.join(root, 'T172-work', 'b.txt'), 'tracked-b\n');
+  commitAll(root, 'add T172-work tracked files');
+  clearIgnoredCache(root);
+
+  // Reproduce pre-fix legacy state: worktree HEAD tracks T172-work/{a,b}.txt, while on disk T172-work is a plugin junction -> repo/T172-work.
+  const conv = await openWorktree({ repo: root, owner: 'session-r1950001-0', maxUntracked: 10 });
+  rmSync(path.join(conv.path, 'T172-work'), { recursive: true, force: true });
+  symlinkSync(path.join(root, 'T172-work'), path.join(conv.path, 'T172-work'), 'junction');
+  const gitDir = git(conv.path, 'rev-parse', '--absolute-git-dir').trim();
+  writeFileSync(path.join(gitDir, 'conversation-links.exclude'), '/T172-work\n/vm\n');
+  if (process.platform === 'win32') {
+    assert.equal(git(conv.path, 'status', '--porcelain').trim(), '', 'pre-condition: Windows git status is clean through junction');
+  }
+
+  // Case 1a: pruneStaleJunctions unlinks junction AND immediately restores HEAD tracked files -> 0 D deletions!
+  const pruned = await pruneStaleJunctions(root, conv.path, ['T172-work', 'vm'], {
+    targetRefs: [conv.branch, 'HEAD', 'WORKTREE_HEAD'],
+    checkMainRepo: true,
+    cacheMs: 0,
+  });
+  assert.equal(pruned.ok, true, `expected ok=true after restore, got: ${JSON.stringify(pruned)}`);
+  assert.equal(lstatSync(path.join(conv.path, 'T172-work')).isSymbolicLink(), false, 'T172-work must be a real dir now');
+  assert.equal(git(conv.path, 'status', '--porcelain').trim(), '',
+    `unlinking junction overlapping WORKTREE_HEAD must NOT leave D deletions, got: ${git(conv.path, 'status', '--porcelain')}`);
+  assert.equal(readFileSync(path.join(conv.path, 'T172-work', 'a.txt'), 'utf8'), 'tracked-a\n');
+  assert.equal(readFileSync(path.join(conv.path, 'T172-work', 'b.txt'), 'utf8'), 'tracked-b\n');
+  assert.equal(readFileSync(path.join(root, 'T172-work', 'a.txt'), 'utf8'), 'tracked-a\n');
+
+  // Case 1b: restore failure -> pruneStaleJunctions returns ok=false (restoreFailed=true) and acquireJobWorktree refuses to borrow that slot.
+  const slot1 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/r1950001/j1', existingSlots: [],
+  });
+  const rec = await recycleJobWorktree({
+    repo: root, slotPath: slot1.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot1.branch, links: slot1.links,
+  });
+  assert.equal(rec.status, 'idle');
+  rmSync(path.join(slot1.path, 'T172-work'), { recursive: true, force: true });
+  symlinkSync(path.join(root, 'T172-work'), path.join(slot1.path, 'T172-work'), 'junction');
+  const slotGitDir = git(slot1.path, 'rev-parse', '--absolute-git-dir').trim();
+  writeFileSync(path.join(slotGitDir, 'conversation-links.exclude'), '/T172-work\n/vm\n');
+
+  const failingGitRun = async (dir, args, opts) => {
+    if (args[0] === 'checkout' && args[1] === 'HEAD' && args[2] === '--') {
+      return { code: 1, stdout: '', stderr: 'simulated checkout HEAD restore failure' };
+    }
+    const { gitRun: realGitRun } = await import('./worktree.mjs');
+    return realGitRun(dir, args, opts);
+  };
+  const next = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/r1950001/j2',
+    existingSlots: [{ ...slot1, status: 'idle', owner: null, links: ['T172-work', 'vm'] }],
+    _gitRun: failingGitRun,
+  });
+  assert.notEqual(next.slot_id, slot1.slot_id, 'must NOT reuse idle slot when junction restore fails');
+});
+
+test('review195 #2/#3/#4: deletion guardrail rejects root scope (ba679ec4 shape), no-scope, and ignores task/report/files_changed text', async () => {
+  const root = repo('review195-r234-strict');
+  mkdirSync(path.join(root, 'T172-work'), { recursive: true });
+  for (let i = 1; i <= 11; i++) {
+    writeFileSync(path.join(root, 'T172-work', `f${String(i).padStart(2, '0')}.txt`), `content-${i}\n`);
+  }
+  commitAll(root, 'add 11 files in T172-work');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-r1950234-0', maxUntracked: 10 });
+  const base0 = git(root, 'rev-parse', conv.branch).trim();
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base0, jobBranch: 'job/r1950234/j1', existingSlots: [],
+  });
+  for (let i = 1; i <= 11; i++) {
+    rmSync(path.join(slot.path, 'T172-work', `f${String(i).padStart(2, '0')}.txt`));
+  }
+  commitAll(slot.path, '20261206-062802-09fbc1: accidental deletion of 11 T172-work files');
+
+  // ba679ec4 shape: scope is the slot root (and also test '.' and conv root) -> MUST be blocked with all 11 files!
+  for (const rootScope of [[slot.path], ['.'], [conv.path], [root]]) {
+    const blocked = await mergeJobToConv({
+      repo: root, convPath: conv.path, convBranch: conv.branch,
+      jobPath: slot.path, jobBranch: slot.branch, jobId: '20261206-062802-09fbc1', jobBase: base0,
+      scope: rootScope, cwd: slot.path,
+    });
+    assert.equal(blocked.status, 'blocked', `root scope ${JSON.stringify(rootScope)} must be blocked, got: ${JSON.stringify(blocked)}`);
+    assert.equal(blocked.reason, 'unexpected_deletions');
+    assert.equal(blocked.count, 11);
+  }
+
+  // No scope + task/report/files_changed mentioning T172-work and "clean" -> MUST STILL be blocked (no text matching)!
+  const blockedNoScope = await findUnexpectedDeletions(root, conv.branch, slot.branch, {
+    worktreePath: slot.path,
+    convPath: conv.path,
+    cwd: slot.path,
+    scope: [],
+    writableRoots: [],
+    taskText: '参考 T172-work 目录，删除 T172-work/f01.txt，不要删其他文件',
+    reportText: JSON.stringify({ summary: 'git status is clean', files_changed: [{ path: 'T172-work/f01.txt', change: 'delete' }] }),
+  });
+  assert.equal(blockedNoScope.length, 11, `text mentions and files_changed must NEVER authorize deletions, got: ${JSON.stringify(blockedNoScope)}`);
+});
+
+test('review195 #5: pruneStaleJunctions and syncIgnored never unlink user manual external junctions or git-tracked symlinks, logging only', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const root = repo('review195-r5-symlinks');
+  mkdirSync(path.join(root, 'keepdir'), { recursive: true });
+  writeFileSync(path.join(root, 'keepdir', 'tracked.txt'), 'tracked\n');
+  commitAll(root, 'add keepdir/tracked.txt');
+  const baseBeforeKeep = git(root, 'rev-parse', 'HEAD~1').trim();
+  const mainWithKeep = git(root, 'rev-parse', 'HEAD').trim();
+
+  const conv = await openWorktree({ repo: root, owner: 'session-r1950005-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: baseBeforeKeep, jobBranch: 'job/r1950005/j1', existingSlots: [],
+  });
+
+  // 1. User manually creates an external junction keepdir -> external-user-dir (NOT in links/exclude, target outside repo).
+  const externalDir = path.join(tmp, 'review195-r5-external');
+  mkdirSync(externalDir, { recursive: true });
+  writeFileSync(path.join(externalDir, 'user.txt'), 'user-external-data\n');
+  symlinkSync(externalDir, path.join(slot.path, 'keepdir'), 'junction');
+
+  // 2. Also create a git-tracked symlink (mode 120000) in slot HEAD pointing to an inside-repo dir while main tracks a file under it.
+  const symTargetBlob = execFileSync('git', ['-C', slot.path, 'hash-object', '-w', '--stdin'], { input: 'src', encoding: 'utf8' }).trim();
+  git(slot.path, 'update-index', '--add', '--cacheinfo', `120000,${symTargetBlob},trackedlink`);
+  git(slot.path, 'commit', '-q', '-m', 'add git-tracked symlink trackedlink');
+  mkdirSync(path.join(root, 'trackedlink'), { recursive: true });
+  writeFileSync(path.join(root, 'trackedlink', 'real.txt'), 'real-file\n');
+  commitAll(root, 'main adds trackedlink/real.txt');
+  if (!existsSync(path.join(slot.path, 'trackedlink'))) {
+    symlinkSync(path.join(root, 'trackedlink'), path.join(slot.path, 'trackedlink'), 'junction');
+  }
+  // Even if trackedlink were listed in links, git-tracked 120000 symlink must NEVER be unlinked!
+  const warnings = [];
+  const logger = { warn: (msg) => warnings.push(String(msg)) };
+  const pruned = await pruneStaleJunctions(root, slot.path, ['trackedlink', ...slot.links], {
+    targetRefs: [mainWithKeep, 'HEAD', 'WORKTREE_HEAD'],
+    checkMainRepo: true,
+    cacheMs: 0,
+    logger,
+  });
+  assert.ok(lstatSync(path.join(slot.path, 'keepdir')).isSymbolicLink(), 'user manual external junction MUST NOT be unlinked');
+  assert.ok(lstatSync(path.join(slot.path, 'trackedlink')).isSymbolicLink(), 'git-tracked symlink MUST NOT be unlinked');
+  assert.equal(pruned.removed.includes('keepdir'), false);
+  assert.equal(pruned.removed.includes('trackedlink'), false);
+  assert.ok(warnings.some(w => w.includes('keepdir')), `expected warning log for external junction, got: ${JSON.stringify(warnings)}`);
+  assert.ok(warnings.some(w => w.includes('trackedlink')), `expected warning log for git-tracked symlink, got: ${JSON.stringify(warnings)}`);
+  assert.equal(readFileSync(path.join(externalDir, 'user.txt'), 'utf8'), 'user-external-data\n');
+});
+
+test('review195 #6: relative scope resolves against job cwd (subdirectory), blocking root deletion and allowing subdir deletion', async () => {
+  const root = repo('review195-r6-relscope');
+  mkdirSync(path.join(root, 'subdir'), { recursive: true });
+  writeFileSync(path.join(root, 'a.txt'), 'root-a\n');
+  writeFileSync(path.join(root, 'subdir', 'a.txt'), 'subdir-a\n');
+  commitAll(root, 'add root a.txt and subdir/a.txt');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-r1950006-0', maxUntracked: 10 });
+  const base0 = git(root, 'rev-parse', conv.branch).trim();
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base0, jobBranch: 'job/r1950006/j1', existingSlots: [],
+  });
+
+  // Delete BOTH root a.txt (out of scope!) and subdir/a.txt (in scope when cwd = slot/subdir and scope = ['a.txt']).
+  rmSync(path.join(slot.path, 'a.txt'));
+  rmSync(path.join(slot.path, 'subdir', 'a.txt'));
+  commitAll(slot.path, 'delete root a.txt and subdir/a.txt');
+
+  const unexpected = await findUnexpectedDeletions(root, conv.branch, slot.branch, {
+    worktreePath: slot.path,
+    convPath: conv.path,
+    cwd: path.join(slot.path, 'subdir'),
+    scope: ['a.txt'],
+    writableRoots: [],
+  });
+  assert.deepEqual(unexpected, ['a.txt'],
+    `cwd=slot/subdir + scope=['a.txt'] must block root a.txt and allow subdir/a.txt, got: ${JSON.stringify(unexpected)}`);
+});
+
+test('perjob asar removal (Electron simulation): Electron-patched fs fails halfway on .asar leaving .git gone; degraded rawFs retains conservatively; rawFs/rawFsp cleans hardlinked .asar and single slot metadata', async () => {
+  const wt = await import('./worktree.mjs');
+  assert.equal(typeof wt.cleanupBrokenHardlinkSlot, 'function', 'cleanupBrokenHardlinkSlot must be exported from worktree.mjs');
+  assert.ok(wt.rawFs && typeof wt.rawFs.lstatSync === 'function', 'rawFs must be exported from worktree.mjs');
+  assert.ok(wt.rawFsp && typeof wt.rawFsp.unlink === 'function', 'rawFsp must be exported from worktree.mjs');
+
+  const root = repo('perjob-asar-half-removed');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n*.asar\n');
+  mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+  mkdirSync(path.join(root, '409-work', 'gates-before-r2'), { recursive: true });
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+  writeFileSync(path.join(root, '409-work', 'gates-before-r2', 'config.yaml'), 'tracked: 2\n');
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'asar-v1-bytes\n');
+  writeFileSync(path.join(root, '409-work', 'gates-before-r2', 'app.asar'), 'asar-v2-bytes\n');
+  commitAll(root, 'ignore asar files');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-a5a00002-0', maxUntracked: 10 });
+  const slot1 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/a5a00002/j1', existingSlots: [],
+  });
+  const slot2 = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/a5a00002/j2',
+    existingSlots: [{ slot_id: slot1.slot_id, path: slot1.path, status: 'in_use', owner: 'j-1' }],
+  });
+
+  // Verify both slots have .git/worktrees/* metadata and hardlinked .asar files.
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  const meta2 = path.join(root, '.git', 'worktrees', '2');
+  assert.equal(existsSync(meta1), true);
+  assert.equal(existsSync(meta2), true);
+  const slot2Asar1 = path.join(slot2.path, '409-work', 'gates-before', 'app.asar');
+  const slot2Asar2 = path.join(slot2.path, '409-work', 'gates-before-r2', 'app.asar');
+  const repoAsar1 = path.join(root, '409-work', 'gates-before', 'app.asar');
+  const repoAsar2 = path.join(root, '409-work', 'gates-before-r2', 'app.asar');
+  assert.equal(lstatSync(slot2Asar1, { bigint: true }).ino, lstatSync(repoAsar1, { bigint: true }).ino);
+  assert.equal(lstatSync(slot2Asar2, { bigint: true }).ino, lstatSync(repoAsar2, { bigint: true }).ino);
+
+  // Merge/remove job branch for slot2 so only the half-deleted working tree + metadata remain.
+  const r2 = await recycleJobWorktree({
+    repo: root, slotPath: slot2.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot2.branch, links: slot2.links,
+  });
+  assert.equal(r2.status, 'idle');
+
+  // Simulate Electron ASAR-patched fs deleting slot2 halfway: deletes .git and tracked files/junctions,
+  // then fails with EISDIR/EPERM when attempting to unlink *.asar.
+  let fakeIno = 900000n;
+  const electronPatchedRemoveHalfway = async (dir) => {
+    for (const rel of slot2.links ?? []) {
+      const at = path.join(dir, ...rel.split('/'));
+      try {
+        if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true });
+      } catch {}
+    }
+    let firstError = null;
+    const walkRemove = (cur) => {
+      for (const name of wt.rawFs.readdirSync(cur)) {
+        const p = path.join(cur, name);
+        const st = lstatSync(p);
+        if (st.isDirectory()) {
+          walkRemove(p);
+          try { wt.rawFs.rmdirSync(p); } catch {}
+        } else if (name.endsWith('.asar')) {
+          if (!firstError) {
+            const err = new Error(`EISDIR: illegal operation on a directory, unlink '${p}'`);
+            err.code = 'EISDIR';
+            firstError = err;
+          }
+        } else {
+          rmSync(p, { force: true });
+        }
+      }
+    };
+    walkRemove(dir);
+    return firstError;
+  };
+  const halfErr = await electronPatchedRemoveHalfway(slot2.path);
+  assert.equal(halfErr?.code, 'EISDIR', 'simulated Electron ASAR deletion must fail halfway on .asar');
+  assert.equal(existsSync(path.join(slot2.path, '.git')), false, '.git is gone after half-deletion');
+  assert.equal(existsSync(slot2Asar1), true, 'app.asar #1 remains behind');
+  assert.equal(existsSync(slot2Asar2), true, 'app.asar #2 remains behind');
+
+  // 1. Degraded original-fs: MUST retain conservatively, log warning, delete NOTHING.
+  const degradedWarns = [];
+  const degradedRes = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot2.slot_id, slotPath: slot2.path, convPath: conv.path, convBranch: conv.branch,
+    _rawFsDegraded: true, _logger: { warn(m) { degradedWarns.push(String(m)); } },
+  });
+  assert.equal(degradedRes.status, 'retained');
+  assert.equal(degradedRes.reason, 'broken_slot_rawfs_degraded');
+  assert.match(degradedWarns.join('\n'), /original-fs/);
+  assert.equal(existsSync(slot2Asar1), true);
+  assert.equal(existsSync(meta2), true);
+
+  // 2. Simulated Electron-patched fs (treats .asar as virtual directory / unreadable file ID): MUST retain, delete NOTHING.
+  const patchedFs = {
+    ...wt.rawFs,
+    lstatSync(p, opts) {
+      if (String(p).endsWith('.asar')) {
+        return {
+          isFile: () => false,
+          isDirectory: () => true,
+          isSymbolicLink: () => false,
+          ino: ++fakeIno,
+          dev: 1n,
+          nlink: 1n,
+        };
+      }
+      return wt.rawFs.lstatSync(p, opts);
+    },
+    readdirSync(p, opts) {
+      if (String(p).endsWith('.asar')) {
+        const err = new Error('EACCES: virtual asar archive cannot be listed');
+        err.code = 'EACCES';
+        throw err;
+      }
+      return wt.rawFs.readdirSync(p, opts);
+    },
+  };
+  const statFailWarns = [];
+  const statFailRes = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot2.slot_id, slotPath: slot2.path, convPath: conv.path, convBranch: conv.branch,
+    _rawFs: patchedFs, _rawFsp: wt.rawFsp, _logger: { warn(m) { statFailWarns.push(String(m)); } },
+  });
+  assert.equal(statFailRes.status, 'retained');
+  assert.equal(statFailRes.reason, 'broken_slot_stat_failed');
+  assert.equal(existsSync(slot2Asar1), true, 'must delete nothing when stat/readdir fails');
+  assert.equal(existsSync(meta2), true);
+
+  // 3. Real rawFs / rawFsp: verifies hardlinks via file ID, removes hardlinks + empty dirs + ONLY slot2 metadata.
+  const cleaned = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot2.slot_id, slotPath: slot2.path, convPath: conv.path, convBranch: conv.branch,
+    _rawFs: wt.rawFs, _rawFsp: wt.rawFsp, _logger: { warn() {}, info() {} },
+  });
+  assert.equal(cleaned.status, 'cleaned', `expected cleaned, got: ${JSON.stringify(cleaned)}`);
+  assert.equal(cleaned.removed_files, 2);
+  assert.equal(existsSync(slot2.path), false, 'broken slot directory must be removed');
+  assert.equal(existsSync(meta2), false, 'slot2 .git/worktrees/2 metadata must be removed');
+  assert.equal(existsSync(meta1), true, 'sibling slot1 .git/worktrees/1 metadata MUST remain untouched');
+  assert.equal(existsSync(slot1.path), true, 'sibling slot1 directory MUST remain untouched');
+  assert.equal(readFileSync(repoAsar1, 'utf8'), 'asar-v1-bytes\n', 'repo original app.asar #1 must remain intact');
+  assert.equal(readFileSync(repoAsar2, 'utf8'), 'asar-v2-bytes\n', 'repo original app.asar #2 must remain intact');
+});
+
+test('Review194 #1 (TOCTOU & dev=0n): file replaced with independent copy or parent dir swapped to junction during unlink window must not be deleted and stays retained', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const wt = await import('./worktree.mjs');
+
+  // --- Sub-case 1: File replaced with independent non-hardlink copy during EBUSY retry window ---
+  const root1 = repo('perjob-toctou-replace');
+  writeFileSync(path.join(root1, '.gitignore'), 'vm\nsrc/dump\n*.bin\n*.asar\n');
+  mkdirSync(path.join(root1, '409-work', 'gates-before'), { recursive: true });
+  mkdirSync(path.join(root1, '409-work', 'gates-before-r2'), { recursive: true });
+  writeFileSync(path.join(root1, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+  writeFileSync(path.join(root1, '409-work', 'gates-before-r2', 'config.yaml'), 'tracked: 2\n');
+  writeFileSync(path.join(root1, '409-work', 'gates-before', 'a.asar'), 'orig-a\n');
+  writeFileSync(path.join(root1, '409-work', 'gates-before-r2', 'b.asar'), 'orig-b\n');
+  commitAll(root1, 'setup toctou replace');
+
+  const conv1 = await openWorktree({ repo: root1, owner: 'session-t0c00001-0', maxUntracked: 10 });
+  const slot1 = await acquireJobWorktree({
+    repo: root1, convBranch: conv1.branch, jobBranch: 'job/t0c00001/j1', existingSlots: [],
+  });
+  const rec1 = await recycleJobWorktree({
+    repo: root1, slotPath: slot1.path, convPath: conv1.path, convBranch: conv1.branch, jobBranch: slot1.branch, links: slot1.links,
+  });
+  assert.equal(rec1.status, 'idle');
+  // Unlink junctions and break slot1 so only hardlinked a.asar and b.asar remain (no .git), keeping .git/worktrees/1 metadata.
+  for (const rel of slot1.links ?? []) {
+    const at = path.join(slot1.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot1.path, '.git'), { force: true });
+  rmSync(path.join(slot1.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot1.path, 'src'), { recursive: true, force: true });
+  rmSync(path.join(slot1.path, '409-work', 'gates-before', 'config.yaml'), { force: true });
+  rmSync(path.join(slot1.path, '409-work', 'gates-before-r2', 'config.yaml'), { force: true });
+
+  const slot1A = path.join(slot1.path, '409-work', 'gates-before', 'a.asar');
+  const slot1B = path.join(slot1.path, '409-work', 'gates-before-r2', 'b.asar');
+  const meta1 = path.join(root1, '.git', 'worktrees', '1');
+  let firedReplace = false;
+  const fspWithReplaceRace = {
+    ...wt.rawFsp,
+    async unlink(p) {
+      if (!firedReplace && path.resolve(p) === path.resolve(slot1A)) {
+        firedReplace = true;
+        // During retry window, replace b.asar with a fresh independent non-hardlinked file!
+        rmSync(slot1B, { force: true });
+        writeFileSync(slot1B, 'NEW-INDEPENDENT-USER-DATA\n');
+        const err = new Error(`EBUSY: resource busy or locked, unlink '${p}'`);
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return wt.rawFsp.unlink(p);
+    },
+  };
+  const warns1 = [];
+  const res1 = await wt.cleanupBrokenHardlinkSlot({
+    repo: root1, slotId: slot1.slot_id, slotPath: slot1.path, convPath: conv1.path, convBranch: conv1.branch,
+    _rawFs: wt.rawFs, _rawFsp: fspWithReplaceRace, _logger: { warn(m) { warns1.push(String(m)); } },
+  });
+  assert.equal(firedReplace, true, 'EBUSY race hook must have fired');
+  assert.equal(res1.status, 'retained', `TOCTOU file replacement must keep slot retained, got: ${JSON.stringify(res1)}`);
+  assert.equal(existsSync(slot1B), true, 'newly written independent b.asar MUST NOT be deleted');
+  assert.equal(readFileSync(slot1B, 'utf8'), 'NEW-INDEPENDENT-USER-DATA\n');
+  assert.equal(existsSync(meta1), true, '.git/worktrees/1 metadata must stay intact when slot stays retained');
+  assert.equal(readFileSync(path.join(root1, '409-work', 'gates-before', 'a.asar'), 'utf8'), 'orig-a\n');
+  assert.equal(readFileSync(path.join(root1, '409-work', 'gates-before-r2', 'b.asar'), 'utf8'), 'orig-b\n');
+
+  // --- Sub-case 2: Parent dir swapped to a junction/symlink pointing into main repo during unlink window ---
+  const root2 = repo('perjob-toctou-junction');
+  writeFileSync(path.join(root2, '.gitignore'), 'vm\nsrc/dump\n*.bin\n*.asar\n');
+  mkdirSync(path.join(root2, '409-work', 'gates-before'), { recursive: true });
+  mkdirSync(path.join(root2, '409-work', 'gates-before-r2'), { recursive: true });
+  writeFileSync(path.join(root2, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+  writeFileSync(path.join(root2, '409-work', 'gates-before-r2', 'config.yaml'), 'tracked: 2\n');
+  writeFileSync(path.join(root2, '409-work', 'gates-before', 'a.asar'), 'orig-a2\n');
+  writeFileSync(path.join(root2, '409-work', 'gates-before-r2', 'b.asar'), 'orig-b2\n');
+  commitAll(root2, 'setup toctou junction');
+
+  const conv2 = await openWorktree({ repo: root2, owner: 'session-t0c00002-0', maxUntracked: 10 });
+  const slot2 = await acquireJobWorktree({
+    repo: root2, convBranch: conv2.branch, jobBranch: 'job/t0c00002/j1', existingSlots: [],
+  });
+  const rec2 = await recycleJobWorktree({
+    repo: root2, slotPath: slot2.path, convPath: conv2.path, convBranch: conv2.branch, jobBranch: slot2.branch, links: slot2.links,
+  });
+  assert.equal(rec2.status, 'idle');
+  for (const rel of slot2.links ?? []) {
+    const at = path.join(slot2.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot2.path, '.git'), { force: true });
+  rmSync(path.join(slot2.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot2.path, 'src'), { recursive: true, force: true });
+  rmSync(path.join(slot2.path, '409-work', 'gates-before', 'config.yaml'), { force: true });
+  rmSync(path.join(slot2.path, '409-work', 'gates-before-r2', 'config.yaml'), { force: true });
+
+  const slot2A = path.join(slot2.path, '409-work', 'gates-before', 'a.asar');
+  const slot2DirR2 = path.join(slot2.path, '409-work', 'gates-before-r2');
+  const repoDirR2 = path.join(root2, '409-work', 'gates-before-r2');
+  const repoB2 = path.join(repoDirR2, 'b.asar');
+  const meta2 = path.join(root2, '.git', 'worktrees', '1');
+  let firedJunction = false;
+  const fspWithJunctionRace = {
+    ...wt.rawFsp,
+    async unlink(p) {
+      if (!firedJunction && path.resolve(p) === path.resolve(slot2A)) {
+        firedJunction = true;
+        // Replace gates-before-r2 directory with a junction/symlink pointing directly to main repo's directory!
+        rmSync(slot2DirR2, { recursive: true, force: true });
+        symlinkSync(repoDirR2, slot2DirR2, process.platform === 'win32' ? 'junction' : 'dir');
+        const err = new Error(`EBUSY: resource busy or locked, unlink '${p}'`);
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return wt.rawFsp.unlink(p);
+    },
+  };
+  const warns2 = [];
+  const res2 = await wt.cleanupBrokenHardlinkSlot({
+    repo: root2, slotId: slot2.slot_id, slotPath: slot2.path, convPath: conv2.path, convBranch: conv2.branch,
+    _rawFs: wt.rawFs, _rawFsp: fspWithJunctionRace, _logger: { warn(m) { warns2.push(String(m)); } },
+  });
+  assert.equal(firedJunction, true, 'EBUSY junction race hook must have fired');
+  assert.equal(res2.status, 'retained', `TOCTOU parent-dir junction swap must keep slot retained, got: ${JSON.stringify(res2)}`);
+  assert.equal(existsSync(repoB2), true, 'main repo b.asar MUST NOT be deleted through swapped junction!');
+  assert.equal(readFileSync(repoB2, 'utf8'), 'orig-b2\n');
+  assert.equal(existsSync(meta2), true, '.git/worktrees/1 metadata must stay intact');
+
+  // --- Sub-case 3: dev === 0n must be rejected as unverifiable (broken_slot_stat_failed) ---
+  const zeroDevFs = {
+    ...wt.rawFs,
+    lstatSync(p, opts) {
+      const st = wt.rawFs.lstatSync(p, opts);
+      if (opts?.bigint && String(p).endsWith('.asar')) {
+        return {
+          isFile: () => st.isFile(),
+          isDirectory: () => st.isDirectory(),
+          isSymbolicLink: () => st.isSymbolicLink(),
+          dev: 0n,
+          ino: st.ino,
+          nlink: st.nlink,
+          size: st.size,
+          mtimeNs: st.mtimeNs,
+        };
+      }
+      return st;
+    },
+  };
+  // Use a fresh clean broken slot for dev=0n test
+  const root3 = repo('perjob-dev-zero');
+  writeFileSync(path.join(root3, '.gitignore'), 'vm\nsrc/dump\n*.bin\n*.asar\n');
+  mkdirSync(path.join(root3, '409-work', 'gates-before'), { recursive: true });
+  writeFileSync(path.join(root3, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+  writeFileSync(path.join(root3, '409-work', 'gates-before', 'a.asar'), 'orig-zero\n');
+  commitAll(root3, 'setup dev=0');
+  const conv3 = await openWorktree({ repo: root3, owner: 'session-t0c00003-0', maxUntracked: 10 });
+  const slot3 = await acquireJobWorktree({
+    repo: root3, convBranch: conv3.branch, jobBranch: 'job/t0c00003/j1', existingSlots: [],
+  });
+  const rec3 = await recycleJobWorktree({
+    repo: root3, slotPath: slot3.path, convPath: conv3.path, convBranch: conv3.branch, jobBranch: slot3.branch, links: slot3.links,
+  });
+  assert.equal(rec3.status, 'idle');
+  for (const rel of slot3.links ?? []) {
+    const at = path.join(slot3.path, ...rel.split('/'));
+    try { if (lstatSync(at).isSymbolicLink()) rmSync(at, { recursive: true, force: true }); } catch {}
+  }
+  rmSync(path.join(slot3.path, '.git'), { force: true });
+  rmSync(path.join(slot3.path, '.gitignore'), { force: true });
+  rmSync(path.join(slot3.path, 'src'), { recursive: true, force: true });
+  rmSync(path.join(slot3.path, '409-work', 'gates-before', 'config.yaml'), { force: true });
+  const resZero = await wt.cleanupBrokenHardlinkSlot({
+    repo: root3, slotId: slot3.slot_id, slotPath: slot3.path, convPath: conv3.path, convBranch: conv3.branch,
+    _rawFs: zeroDevFs, _rawFsp: wt.rawFsp, _logger: { warn() {} },
+  });
+  assert.equal(resZero.status, 'retained', `dev=0n must stay retained, got: ${JSON.stringify(resZero)}`);
+  assert.equal(resZero.reason, 'broken_slot_stat_failed');
+  assert.equal(existsSync(path.join(slot3.path, '409-work', 'gates-before', 'a.asar')), true, 'dev=0n must delete nothing');
+});
+
+test('Review194 #2 (ENOENT + unmerged branch ahead): must not remove metadata or return cleaned when jobBranch has unmerged commits', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('perjob-enoent-unmerged');
+  const conv = await openWorktree({ repo: root, owner: 'session-e0000001-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/e0000001/j1', existingSlots: [],
+  });
+
+  // Make an unmerged commit on jobBranch (ahead = 1 relative to convBranch).
+  writeFileSync(path.join(slot.path, 'src', 'unmerged.txt'), 'important-unmerged-work\n');
+  commitAll(slot.path, 'unmerged job commit');
+  assert.equal(git(root, 'rev-list', '--count', `${conv.branch}..${slot.branch}`).trim(), '1');
+
+  // Remove the slot directory completely (ENOENT) while .git/worktrees/1 metadata still exists.
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  assert.equal(existsSync(meta1), true);
+  rmSync(slot.path, { recursive: true, force: true });
+  assert.equal(existsSync(slot.path), false);
+
+  const warns = [];
+  const res = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path,
+    convBranch: conv.branch, jobBranch: slot.branch,
+    _rawFs: wt.rawFs, _rawFsp: wt.rawFsp, _logger: { warn(m) { warns.push(String(m)); } },
+  });
+  assert.equal(res.status, 'retained', `ENOENT with ahead=1 branch MUST stay retained, got: ${JSON.stringify(res)}`);
+  assert.equal(res.reason, 'broken_slot_unmerged_branch');
+  assert.equal(existsSync(meta1), true, '.git/worktrees/1 metadata MUST NOT be deleted when branch is ahead');
+  assert.equal(git(root, 'rev-list', '--count', `${conv.branch}..${slot.branch}`).trim(), '1', 'unmerged branch must remain intact');
+  assert.match(warns.join('\n'), /未并回|unmerged/i);
 });

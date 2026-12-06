@@ -41,9 +41,11 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const {
   repoFor, within, relocate, relocateText, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
-  acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, findJunctionEscapes, gitRun, jobWorktreeStatus,
-  listRegisteredJobWorktrees, mergeJobToConv, rawFsStatus, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath, slotState, syncIgnored, withinReal,
+  acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, findJunctionEscapes, gitRun, jobWorktreeStatus,
+  listRegisteredJobWorktrees, mergeJobToConv, pruneStaleJunctions, rawFs, rawFsp, rawFsStatus, realPathKey, recycleJobWorktree, resolveRealPath, sameRealPath,
+  slotState, syncIgnored, withinReal,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
+const rawExistsSync = (p) => (rawFs?.existsSync ?? existsSync)(p);
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
@@ -999,6 +1001,7 @@ export function reviewState(value) {
   const expected = value.acceptance ?? value.context?.acceptance;
   const attention = execution !== 'completed' || reportStatus !== 'valid' || counts.not_met > 0 || counts.blocked > 0 ||
     report?.unresolved?.length > 0 || report?.deviations?.length > 0 || report?.blockers?.length > 0 || value.out_of_scope?.length > 0 ||
+    Boolean(value.worktree_commit_error) || Boolean(value.needs_manual_review) || (Array.isArray(value.unexpected_deletions) && value.unexpected_deletions.length > 0) ||
     (Array.isArray(expected) && expected.length !== criteria.length);
   return { execution_status: execution, report_status: reportStatus,
     review_status: pending ? 'pending' : attention ? 'needs_attention' : 'needs_verification', criteria_counts: counts };
@@ -1289,6 +1292,13 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     '工作可能已做。缺内容时用 codex_output（artifact=report）补读，' +
     (noProduct ? '' : '再用 codex_verify 按原验收标准核验已有产物，') + '不要原样重派。' +
     recordReview + (list ? `\n原验收标准：\n${list}` : '');
+  if (value.status === 'completed' && (value.needs_manual_review || (Array.isArray(value.unexpected_deletions) && value.unexpected_deletions.length > 0))) {
+    const delList = Array.isArray(value.unexpected_deletions) && value.unexpected_deletions.length
+      ? value.unexpected_deletions.join('、')
+      : '（见 git status）';
+    return productNotice + `任务 ${value.job_id ?? ''} 检测到超出范围的被跟踪文件删除（${delList}），runner 已拒绝自动提交并标记为需要人工复核。` +
+      '请先向用户确认这些删除是否符合预期、或恢复误删文件后再提交并合并，切勿盲目自动提交或合并。';
+  }
   if (value.status === 'completed' || blocking.blockers.length || ['verified', 'accepted_deviations', 'needs_changes', 'invalid'].includes(value.verification_status)) {
     if (blocking.next_action === 'ask_user') {
       const environment = blocking.blockers.some((b) => b.kind === 'environment');
@@ -2931,6 +2941,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   };
   const automaticCandidate = (job) => job.job_id && job.context?.owner && job.context.write === true &&
     !job.context.verification_of && (job.execution_status ?? job.status) === 'completed' &&
+    !job.worktree_commit_error && !job.needs_manual_review &&
     (job.verification_status == null || job.verification_status === 'unreviewed') && job.report_status !== 'invalid';
   const eligibleForAutoVerification = (value) => automaticCandidate(value) && value.verification_status === 'unreviewed' &&
     !beforeCutoff(value, autoVerifyFrom) && validReport(value.report) && (flaggedCriteria(value).length || value.context.must_verify?.length) &&
@@ -2965,6 +2976,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   ctx.effect?.(() => () => { disposed = true; });
   const autoVerifyEligibleBase = (value) => Boolean(value.job_id && value.context?.owner && !value.context.verification_of &&
     (value.execution_status ?? value.status) === 'completed' &&
+    !value.worktree_commit_error && !value.needs_manual_review &&
     value.verification_status === 'unreviewed' && value.report_status !== 'invalid' &&
     !beforeCutoff(value, autoVerifyFrom) && validReport(value.report) &&
     (flaggedCriteria(value).length || value.context.must_verify?.length) &&
@@ -6432,20 +6444,58 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   if (rawFsStatus().degraded) {
     ctx.logger?.warn?.(`[codex-conductor] Electron 环境下未能加载 original-fs（${rawFsStatus().reason || '未知原因'}），per-job 槽位回收遇到被忽略文件将按保守冲突路径保留。`);
   }
-  // 仅当槽位唯一保留原因是 ignored_clash，且同时满足全部 3 条实时 git 不变量时，才不阻塞对话分支并回 main；
+  const retainedDetailFrom = (outcome) => {
+    if (!outcome || typeof outcome !== 'object') return null;
+    const files = Array.isArray(outcome.files) ? outcome.files.filter(f => typeof f === 'string' && f) : [];
+    const count = Number.isFinite(outcome.count) ? outcome.count : files.length;
+    const message = typeof outcome.message === 'string' && outcome.message.trim() ? outcome.message.trim() : undefined;
+    if (!files.length && !message) return null;
+    return {
+      ...(files.length ? { files, count } : {}),
+      ...(message ? { message } : {}),
+    };
+  };
+  const slotMergeDeletionOpts = (slot, jobValue = null) => {
+    const scope = Array.isArray(jobValue?.scope_paths) && jobValue.scope_paths.length
+      ? jobValue.scope_paths
+      : (Array.isArray(jobValue?.scope) && jobValue.scope.length
+        ? jobValue.scope
+        : (Array.isArray(slot?.scope) ? slot.scope : []));
+    const writableRoots = Array.isArray(jobValue?.task_options?.writable_roots) && jobValue.task_options.writable_roots.length
+      ? jobValue.task_options.writable_roots
+      : (Array.isArray(slot?.writable_roots) ? slot.writable_roots : []);
+    const cwd = jobValue?.cwd || slot?.cwd || slot?.path;
+    return { scope, writableRoots, cwd };
+  };
+  // 仅当槽位唯一保留原因是 ignored_clash，且同时满足全部实时 git 不变量时，才不阻塞对话分支并回 main；
   // 任一条件读不到或出错一律 fail-closed 按阻塞处理：
-  // 1) 槽位当前实时 HEAD（不信任状态字段里的 slot.commit）是对话分支的祖先；
-  // 2) 槽位工作区干净且非合并/变基中间态；
-  // 3) 槽位分支名存在，且相对对话分支 ahead=0。
+  // 写单槽位：1) 实时 HEAD 是对话分支祖先；2) 工作区干净且非中间态；3) 分支存在且 ahead=0。
+  // detached 核验槽位（branch 为 null 且 owner 为 v-*）：
+  // 1) 从未写过提交（实时 HEAD 等于借出时的提交，或者是对话分支的祖先）；2) 工作区干净且非中间态；3) 无在跑核验。
   async function isIgnoredClashOnlySlot(slot) {
     if (!slot || slot.status !== 'retained') return false;
     if (slot.retained_reason !== 'ignored_clash' && slot.retained_reason !== 'orphan:ignored_clash') return false;
     if (Array.isArray(slot.verify_job_ids) && slot.verify_job_ids.length > 0) return false;
     if (!slot.repo || !slot.path || typeof slot.conv_branch !== 'string' || !slot.conv_branch.trim()) return false;
+    if (slot.owner && activeDispatchSlots.get(canonicalSlotKey(slot.repo, slot.slot_id)) === slot.owner) return false;
     const st = await slotState(slot.repo, slot.path, { convBranch: slot.conv_branch, jobBranch: slot.branch }).catch(() => null);
     if (!st || !st.exists || !st.ok || st.unknown) return false;
     if (st.in_progress || st.dirty !== 0) return false;
     if (!st.head) return false;
+    const isDetachedVerifySlot = !slot.branch && !st.branch &&
+      typeof slot.owner === 'string' && slot.owner.startsWith('v-') &&
+      !slot.job_id && !slot.worktree_job_id;
+    if (isDetachedVerifySlot) {
+      const borrowedRaw = slot.commit || slot.base || '';
+      let matchesBorrowed = Boolean(borrowedRaw && st.head === borrowedRaw);
+      if (!matchesBorrowed && borrowedRaw) {
+        const resolved = await gitRun(slot.repo, ['rev-parse', '--verify', '--quiet', borrowedRaw]);
+        if (resolved.code === 0 && resolved.stdout.trim() === st.head) matchesBorrowed = true;
+      }
+      if (matchesBorrowed) return true;
+      const headAnc = await gitRun(slot.repo, ['merge-base', '--is-ancestor', st.head, slot.conv_branch]);
+      return headAnc.code === 0;
+    }
     const headAnc = await gitRun(slot.repo, ['merge-base', '--is-ancestor', st.head, slot.conv_branch]);
     if (headAnc.code !== 0) return false;
     const branchName = slot.branch || st.branch;
@@ -6588,7 +6638,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (slot && owner) {
       const convFound = openWorktrees(owner).find(({ entry }) => entry.branch === slot.conv_branch || sameRealPath(entry.repo, slot.repo));
       if (convFound) {
-        const slotExists = existsSync(slot.path);
+        const slotExists = rawExistsSync(slot.path);
         const mapped = relocateArgsPaths(args, cwd, originalTask, slot.path, convFound.entry.path);
         // 仅当不是续接单（无 parent）、槽位物理存在、且显式指定了保留槽位路径（如解冲突 codex_run）且同属本对话时，记录待锁内核验的复用目标；
         // 续接单（有 parent）绝不按路径命中复用，必须严格按 owner === parent.worktree_job_id 判定。
@@ -6618,7 +6668,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const parentConvBranch = parentRouting.worktree_conv_branch || null;
       const parentRepo = parentRouting.worktree_repo || null;
       const parentLockBase = parentRouting.worktree_lock_base || null;
-      if (parentSlotPath && (!existsSync(parentSlotPath) || !slot)) {
+      if (parentSlotPath && (!rawExistsSync(parentSlotPath) || !slot)) {
         const convFound = openWorktrees(owner).find(({ entry }) =>
           (parentConvBranch && entry.branch === parentConvBranch) ||
           (parentRepo && sameRealPath(entry.repo, parentRepo)) ||
@@ -6633,7 +6683,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             parentSlotDeleted: true,
           };
         }
-        if (parentRepo && existsSync(parentRepo)) {
+        if (parentRepo && rawExistsSync(parentRepo)) {
           const mapped = relocateArgsPaths(args, cwd, originalTask, parentSlotPath, parentRepo);
           const placed = await conversationWorktree(mapped.args, mapped.cwd, owner, signal);
           if (placed?.worktree) {
@@ -6749,7 +6799,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         // 续接复用保留槽位：只能复用 owner 严格等于父单 worktree_job_id 且处于可复用保留态的槽位。
         const owned = existingSlots.find(s => s.owner === parentWjId);
         if (owned) {
-          if (REUSABLE_RETAINED_STATUSES.has(owned.status) && existsSync(owned.path) &&
+          if (REUSABLE_RETAINED_STATUSES.has(owned.status) && rawExistsSync(owned.path) &&
               !(Array.isArray(owned.verify_job_ids) && owned.verify_job_ids.length > 0)) {
             reuseSlot = owned;
             expectedOwner = parentWjId;
@@ -6792,7 +6842,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         commit: reuseSlot?.commit ?? null,
         verify_job_ids: [],
         links: acq.links ?? [],
+        cwd: relocate(cwd, convEntry.path, acq.path),
+        scope: Array.isArray(args.scope) ? args.scope.map(p => relocate(p, convEntry.path, acq.path)) : [],
+        writable_roots: Array.isArray(args.writable_roots) ? args.writable_roots.map(p => relocate(p, convEntry.path, acq.path)) : [],
         retained_reason: '',
+        retained_detail: null,
         conflict_files: [],
         merge_status: null,
       });
@@ -6803,7 +6857,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     let finalSlot = slotRecord;
     if (acquired.needs_sync) {
       try {
-        const synced = await syncIgnored(repo, acquired.path, acquired.links ?? []);
+        const synced = await syncIgnored(repo, acquired.path, acquired.links ?? [], { targetRef: acquired.base });
         finalSlot = await withRepoLock(repo, () => {
           const cur = repoJobSlots(repo).find(s => s.slot_id === slotRecord.slot_id);
           if (!cur || cur.owner !== wjId || cur.status !== 'in_use') return slotRecord;
@@ -6893,12 +6947,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (recycled.status === 'idle') {
         saveJobSlot({
           ...cur, status: 'idle', owner: null, previous_owner: null, worktree_job_id: null,
-          job_id: null, branch: null, retained_reason: '', verify_job_ids: activeVerifications,
+          job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [], verify_job_ids: activeVerifications,
         });
       } else if (recycled.reason === 'verifying') {
-        saveJobSlot({ ...cur, status: 'verifying', retained_reason: '', verify_job_ids: activeVerifications });
+        saveJobSlot({ ...cur, status: 'verifying', retained_reason: '', retained_detail: null, verify_job_ids: activeVerifications });
       } else {
-        saveJobSlot({ ...cur, status: 'retained', retained_reason: recycled.reason || 'start_failed', verify_job_ids: activeVerifications });
+        saveJobSlot({
+          ...cur, status: 'retained', retained_reason: recycled.reason || 'start_failed',
+          conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled), verify_job_ids: activeVerifications,
+        });
       }
       clearActiveDispatchSlot(slot.repo, slot.slot_id, expectedOwner);
     }).catch(() => {});
@@ -6921,10 +6978,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
         convBranch: cur.conv_branch, jobBranch: cur.branch, links: cur.links ?? [],
         isRunning: false, activeVerifications: cur.verify_job_ids ?? [], remove: true,
-      }).catch(() => ({ status: 'retained' }));
+        _logger: ctx.logger,
+      }).catch(error => ({ status: 'retained', reason: 'remove_failed', message: error?.message || String(error) }));
       if (removed.status === 'removed') {
         deleteJobSlotRecord(cur.repo, cur.slot_id);
         excess--;
+      } else if (cur.path && rawExistsSync(cur.path) && !rawExistsSync(path.join(cur.path, '.git'))) {
+        ctx.logger?.warn?.(`[codex-conductor] shrinkIdlePool 移除槽位 ${cur.slot_id}（${cur.path}）中途失败且 .git 已缺失（${removed.reason || 'remove_failed'}）：${removed.message || '未知错误'}`);
+        saveJobSlot({
+          ...cur,
+          status: 'retained',
+          retained_reason: removed.reason || 'remove_failed',
+          retained_detail: removed.message || '',
+          conflict_files: Array.isArray(removed.files) ? removed.files : (cur.conflict_files ?? []),
+        });
       }
     }
   }
@@ -6937,11 +7004,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const merged = await mergeJobToConv({
         repo: cur.repo, convPath: cur.conv_path, convBranch: cur.conv_branch,
         jobPath: cur.path, jobBranch: cur.branch, jobId: cur.job_id, jobBase: cur.base,
+        jobLinks: cur.links ?? [],
+        ...slotMergeDeletionOpts(cur),
         hasActiveConvWriter: () => hasRunningConvWriter(cur.conv_path, cur.job_id),
       }).catch(() => null);
       if (!merged) continue;
       if (merged.status === 'conflict') {
-        saveJobSlot({ ...cur, status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [], merge_status: 'conflict' });
+        saveJobSlot({
+          ...cur, status: 'conflict', retained_reason: 'conflict',
+          conflict_files: merged.files ?? [], retained_detail: retainedDetailFrom(merged), merge_status: 'conflict',
+        });
+        continue;
+      }
+      if (merged.status === 'blocked') {
+        saveJobSlot({
+          ...cur, status: 'merge_blocked', retained_reason: merged.reason || 'blocked',
+          conflict_files: merged.files ?? [], retained_detail: retainedDetailFrom(merged), merge_status: 'blocked',
+        });
         continue;
       }
       if (!['merged', 'nothing'].includes(merged.status)) continue;
@@ -6960,8 +7039,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         verify_job_ids: activeVerifications,
         status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
         ...(recycled.status === 'idle'
-          ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: latest.job_id, job_id: null, branch: null, retained_reason: '' }
-          : { retained_reason: recycled.reason || 'recycle_blocked' }),
+          ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: latest.job_id, job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [] }
+          : { retained_reason: recycled.reason || 'recycle_blocked', conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled) }),
       });
     }
   }
@@ -6997,10 +7076,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           if (recycled.status === 'idle') {
             saveJobSlot({
               ...cur, verify_job_ids: [], status: 'idle', owner: null, previous_owner: null,
-              worktree_job_id: null, job_id: null, branch: null, retained_reason: '',
+              worktree_job_id: null, job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [],
             });
           } else {
-            saveJobSlot({ ...cur, verify_job_ids: [], status: 'retained', retained_reason: recycled.reason || 'recycle_blocked' });
+            saveJobSlot({
+              ...cur, verify_job_ids: [], status: 'retained', retained_reason: recycled.reason || 'recycle_blocked',
+              conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled),
+            });
           }
           await shrinkIdlePool(cur.repo);
         });
@@ -7060,7 +7142,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
         if (value.status === 'completed') {
           if (value.worktree_commit_error) {
-            saveJobSlot({ ...cur, job_id: jobId, status: 'retained', retained_reason: 'commit_error' });
+            const unexp = Array.isArray(value.unexpected_deletions) ? value.unexpected_deletions : [];
+            const reason = unexp.length ? 'unexpected_deletions' : 'commit_error';
+            saveJobSlot({
+              ...cur, job_id: jobId, status: 'retained', retained_reason: reason,
+              conflict_files: unexp,
+              retained_detail: retainedDetailFrom({ files: unexp, count: unexp.length, message: value.worktree_commit_error }),
+            });
             return {
               skipAutoVerify: true,
               line: `任务 ${jobId} 在独立 worktree（${cur.path}）提交失败：${value.worktree_commit_error}。槽位已保留，未并回 ${cur.conv_branch}。`,
@@ -7069,6 +7157,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           const merged = await mergeJobToConv({
             repo: cur.repo, convPath: cur.conv_path, convBranch: cur.conv_branch,
             jobPath: cur.path, jobBranch: cur.branch, jobId, jobBase: cur.base,
+            jobLinks: cur.links ?? [],
+            ...slotMergeDeletionOpts(cur, value),
             hasActiveConvWriter: () => hasRunningConvWriter(cur.conv_path, jobId),
           }).catch(error => ({ status: 'merge_error', message: error.message }));
 
@@ -7084,7 +7174,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               ...cur,
               commit,
               merge_status: merged.status,
-              conflict_files: [],
+              conflict_files: recycled.status === 'idle' ? [] : (recycled.files ?? []),
+              retained_detail: recycled.status === 'idle' ? null : retainedDetailFrom(recycled),
               verify_job_ids: activeVerifications,
               status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
               ...(recycled.status === 'idle'
@@ -7101,7 +7192,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           if (merged.status === 'conflict') {
             saveJobSlot({
               ...cur, job_id: jobId, commit: value.worktree_commit || cur.commit,
-              status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [], merge_status: 'conflict',
+              status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [],
+              retained_detail: retainedDetailFrom(merged), merge_status: 'conflict',
             });
             const fileList = (merged.files ?? []).join('、') || '（见 git status）';
             return {
@@ -7113,16 +7205,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           if (merged.status === 'blocked') {
             saveJobSlot({
               ...cur, job_id: jobId, commit: value.worktree_commit || cur.commit,
-              status: 'merge_blocked', retained_reason: merged.reason || 'blocked', merge_status: 'blocked',
+              status: 'merge_blocked', retained_reason: merged.reason || 'blocked',
+              conflict_files: merged.files ?? [], retained_detail: retainedDetailFrom(merged), merge_status: 'blocked',
             });
+            const fileSuffix = Array.isArray(merged.files) && merged.files.length
+              ? `，涉及文件：${merged.files.slice(0, 10).join('、')}${merged.count > 10 ? ` 等 ${merged.count} 个` : ''}`
+              : '';
             return {
-              line: `任务 ${jobId} 暂未能并回对话分支 ${cur.conv_branch}（原因：${merged.reason}${merged.message ? `，${merged.message}` : ''}）。` +
+              ...(merged.reason === 'unexpected_deletions' ? { skipAutoVerify: true } : {}),
+              line: `任务 ${jobId} 暂未能并回对话分支 ${cur.conv_branch}（原因：${merged.reason}${fileSuffix}${merged.message ? `，${merged.message}` : ''}）。` +
                 `提交已安全保留在 ${cur.path}（分支 ${cur.branch}），未丢失任何改动；条件恢复后会自动补并，也可用 codex_worktree action=merge 重试。`,
             };
           }
           saveJobSlot({
             ...cur, job_id: jobId, commit: value.worktree_commit || cur.commit,
-            status: 'merge_error', retained_reason: 'merge_error', conflict_files: merged.files ?? [], merge_status: 'merge_error',
+            status: 'merge_error', retained_reason: 'merge_error', conflict_files: merged.files ?? [],
+            retained_detail: retainedDetailFrom(merged), merge_status: 'merge_error',
           });
           return {
             skipAutoVerify: true,
@@ -7140,12 +7238,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (recycled.status === 'idle') {
           saveJobSlot({
             ...cur, status: 'idle', owner: null, previous_owner: null, worktree_job_id: null,
-            last_job_id: jobId, job_id: null, branch: null, retained_reason: '', verify_job_ids: activeVerifications,
+            last_job_id: jobId, job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [], verify_job_ids: activeVerifications,
           });
         } else if (recycled.reason === 'verifying') {
-          saveJobSlot({ ...cur, job_id: jobId, status: 'verifying', retained_reason: '', verify_job_ids: activeVerifications });
+          saveJobSlot({ ...cur, job_id: jobId, status: 'verifying', retained_reason: '', retained_detail: null, verify_job_ids: activeVerifications });
         } else {
-          saveJobSlot({ ...cur, job_id: jobId, status: 'retained', retained_reason: recycled.reason || 'dirty', verify_job_ids: activeVerifications });
+          saveJobSlot({
+            ...cur, job_id: jobId, status: 'retained', retained_reason: recycled.reason || 'dirty',
+            conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled), verify_job_ids: activeVerifications,
+          });
         }
         return undefined;
       });
@@ -7203,6 +7304,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         verify_job_ids: [...new Set([...(prev?.verify_job_ids ?? []), pendingToken])],
         links: res.links ?? prev?.links ?? [],
         retained_reason: '',
+        retained_detail: null,
+        conflict_files: [],
       });
       markActiveDispatchSlot(repo, res.slot_id, verifyOwner);
       return { checked: res, slotRecord: record };
@@ -7210,7 +7313,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
     if (checked.needs_sync) {
       try {
-        const synced = await syncIgnored(repo, checked.path, checked.links ?? []);
+        const synced = await syncIgnored(repo, checked.path, checked.links ?? [], { targetRef: checked.commit });
         // 锁外 syncIgnored 完成后，必须进锁重读最新槽位记录并核对 owner/status，只更新 links，绝不覆盖 verify_job_ids。
         await withRepoLock(repo, () => {
           const cur = repoJobSlots(repo).find(s => s.slot_id === slotRecord.slot_id);
@@ -7294,8 +7397,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         ...cur, verify_job_ids: [],
         status: recycled.status === 'idle' ? 'idle' : 'retained',
         ...(recycled.status === 'idle'
-          ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '' }
-          : { retained_reason: recycled.reason || 'recycle_blocked' }),
+          ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [] }
+          : { retained_reason: recycled.reason || 'recycle_blocked', conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled) }),
       });
       clearActiveDispatchSlot(verifySlot.repo, verifySlot.slot_id, verifySlot.verifyOwner);
     }).catch(() => {});
@@ -7307,10 +7410,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 锁内判定时，凡是对账开始后被改写或正在派发中的槽位一律跳过，绝不与派单抢槽位。
   async function reconcileJobSlots({ repos = null, includeOrphans = false, signal = undefined } = {}) {
     if (!jobWorktreesFile || !cfg.worktree.repos.length) return;
-    const targetRepos = (repos ?? cfg.worktree.repos).filter(r => r && existsSync(r));
+    const targetRepos = (repos ?? cfg.worktree.repos).filter(r => r && rawExistsSync(r));
     if (!targetRepos.length) return;
+    const isBrokenIdleSlot = (s) => Boolean(
+      s && s.status === 'idle' && !s.owner &&
+      !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) &&
+      s.path && rawExistsSync(s.path) && !rawExistsSync(path.join(s.path, '.git')),
+    );
     if (!includeOrphans) {
-      const hasNonIdle = targetRepos.some(r => repoJobSlots(r).some(s => s.status !== 'idle'));
+      const hasNonIdle = targetRepos.some(r => repoJobSlots(r).some(s => s.status !== 'idle' || isBrokenIdleSlot(s)));
       const hasBlockedConv = mergeHealthStore.retryableConversationEntries(targetRepos).length > 0;
       if (!hasNonIdle && !hasBlockedConv) return;
     }
@@ -7326,8 +7434,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         return false;
       };
 
-      // 1. 锁外快照非 idle 槽位，按 job_id 精确查询 runner 状态，仅在存在无 job_id / pending 核验 / 孤儿检查时拉取分页列表。
-      const snapshotNonIdle = targetRepos.flatMap(r => repoJobSlots(r).filter(s => s.status !== 'idle'));
+      // 1. 锁外快照非 idle 槽位（以及 .git 已缺失的残缺 idle 槽位），按 job_id 精确查询 runner 状态。
+      const snapshotNonIdle = targetRepos.flatMap(r => repoJobSlots(r).filter(s => s.status !== 'idle' || isBrokenIdleSlot(s)));
       if (!includeOrphans && !snapshotNonIdle.length) {
         mergeHealthStore.syncFromJobWorktrees(allJobSlots(), resolveSlotSessionId);
         await retryBlockedConversationMerges({ repos: targetRepos, signal }).catch(() => {});
@@ -7357,7 +7465,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (s.status === 'verifying' && (!Array.isArray(s.verify_job_ids) || !s.verify_job_ids.length)) {
           needRunningList = true;
         }
-        if (s.status === 'retained') {
+        if (s.status === 'retained' || isBrokenIdleSlot(s)) {
           needRunningList = true;
         }
       }
@@ -7407,7 +7515,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       };
 
       for (const repo of targetRepos) {
-        if (!existsSync(repo)) continue;
+        if (!rawExistsSync(repo)) continue;
         const toSettle = [];
         await withRepoLock(repo, async () => {
           let didRecycle = false;
@@ -7466,15 +7574,64 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 owner: recycled.status === 'idle' ? null : `orphan-${orphan.slot_id}`,
                 session_owner: null, conv_branch: convBranch, conv_path: null, job_id: null, worktree_job_id: null,
                 branch: recycled.status === 'idle' ? null : (orphan.branch || null),
-                verify_job_ids: [], links: [], retained_reason: recycled.status === 'idle' ? '' : `orphan:${recycled.reason || 'unsafe'}`,
+                verify_job_ids: [], links: [],
+                retained_reason: recycled.status === 'idle' ? '' : `orphan:${recycled.reason || 'unsafe'}`,
+                conflict_files: recycled.status === 'idle' ? [] : (recycled.files ?? []),
+                retained_detail: recycled.status === 'idle' ? null : retainedDetailFrom(recycled),
               });
               if (recycled.status === 'idle') didRecycle = true;
             }
           }
 
-          // 2. 核对所有非 idle 槽位（跳过对账开始后被改动或正在派发中的槽位）。
+          const reconcileBrokenSlot = async (slot) => {
+            const cleaned = await cleanupBrokenHardlinkSlot({
+              repo: slot.repo,
+              slotId: slot.slot_id,
+              slotPath: slot.path,
+              convPath: slot.conv_path,
+              convBranch: slot.conv_branch,
+              jobBranch: slot.branch,
+              _logger: ctx.logger,
+            }).catch((error) => {
+              const msg = `清理残缺槽位异常：${error?.message || String(error)}`;
+              ctx.logger?.warn?.(`[codex-conductor] 残缺槽位 ${slot.slot_id}（${slot.path}）保持 retained：${msg}`);
+              return { status: 'retained', reason: 'broken_slot_remove_failed', message: msg, files: [] };
+            });
+            if (cleaned.status === 'not_broken') return false;
+            if (cleaned.status === 'cleaned') {
+              deleteJobSlotRecord(slot.repo, slot.slot_id);
+              ctx.logger?.info?.(`[codex-conductor] 已清理残缺硬链接槽位 ${slot.slot_id}（${slot.path}）：删除 ${cleaned.removed_files ?? 0} 个硬链接、${cleaned.removed_dirs ?? 0} 个空目录${cleaned.metadata_removed ? '及对应 worktree 元数据' : ''}。`);
+              didRecycle = true;
+              return true;
+            }
+            const nextReason = cleaned.reason || 'broken_slot_non_hardlink';
+            const nextDetail = cleaned.message || '';
+            const nextFiles = Array.isArray(cleaned.files) ? cleaned.files : [];
+            if (slot.status !== 'retained' || slot.retained_reason !== nextReason ||
+                (slot.retained_detail || '') !== nextDetail ||
+                JSON.stringify(slot.conflict_files ?? []) !== JSON.stringify(nextFiles)) {
+              saveJobSlot({
+                ...slot,
+                status: 'retained',
+                retained_reason: nextReason,
+                retained_detail: nextDetail,
+                conflict_files: nextFiles,
+              });
+            }
+            return true;
+          };
+
+          // 2. 核对所有非 idle 槽位（以及 .git 已缺失的残缺 idle 槽位；跳过对账开始后被改动或正在派发中的槽位）。
           for (const slot of repoJobSlots(repo)) {
-            if (slot.status === 'idle' || slot.status === 'conflict') continue;
+            if (slot.status === 'conflict') continue;
+            if (slot.status === 'idle') {
+              if (!isBrokenIdleSlot(slot)) continue;
+              if (isSlotTouchedOrDispatching(slot)) continue;
+              if (!runnerRunningComplete) continue;
+              if (findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
+              await reconcileBrokenSlot(slot);
+              continue;
+            }
             if (isSlotTouchedOrDispatching(slot)) continue;
 
             // (A) in_use / start_unconfirmed
@@ -7494,8 +7651,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                     status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
                     verify_job_ids: activeVerifications,
                     ...(recycled.status === 'idle'
-                      ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '' }
-                      : { retained_reason: recycled.reason || 'unknown_job' }),
+                      ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [] }
+                      : { retained_reason: recycled.reason || 'unknown_job', conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled) }),
                   });
                   if (recycled.status === 'idle') didRecycle = true;
                 } else if ((st.execution_status ?? st.status) === 'running') {
@@ -7535,8 +7692,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                     status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
                     verify_job_ids: activeVerifications,
                     ...(recycled.status === 'idle'
-                      ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '' }
-                      : { retained_reason: recycled.reason || 'unstarted_dirty' }),
+                      ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [] }
+                      : { retained_reason: recycled.reason || 'unstarted_dirty', conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled) }),
                   });
                   if (recycled.status === 'idle') didRecycle = true;
                 }
@@ -7609,8 +7766,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 verify_job_ids: [],
                 status: recycled.status === 'idle' ? 'idle' : 'retained',
                 ...(recycled.status === 'idle'
-                  ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '' }
-                  : { retained_reason: recycled.reason || 'recycle_blocked' }),
+                  ? { owner: null, previous_owner: null, worktree_job_id: null, job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [] }
+                  : { retained_reason: recycled.reason || 'recycle_blocked', conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled) }),
               });
               if (recycled.status === 'idle') didRecycle = true;
               continue;
@@ -7623,11 +7780,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               const merged = await mergeJobToConv({
                 repo: slot.repo, convPath: slot.conv_path, convBranch: slot.conv_branch,
                 jobPath: slot.path, jobBranch: slot.branch, jobId: slot.job_id, jobBase: slot.base,
+                jobLinks: slot.links ?? [],
+                ...slotMergeDeletionOpts(slot, st),
                 hasActiveConvWriter: () => hasRunningConvWriter(slot.conv_path, slot.job_id, signal),
               }).catch(() => null);
               if (!merged) continue;
               if (merged.status === 'conflict') {
-                saveJobSlot({ ...slot, status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [], merge_status: 'conflict' });
+                saveJobSlot({
+                  ...slot, status: 'conflict', retained_reason: 'conflict',
+                  conflict_files: merged.files ?? [], retained_detail: retainedDetailFrom(merged), merge_status: 'conflict',
+                });
+              } else if (merged.status === 'blocked') {
+                const detail = retainedDetailFrom(merged);
+                if (slot.retained_reason !== (merged.reason || 'blocked') ||
+                    JSON.stringify(slot.conflict_files ?? []) !== JSON.stringify(merged.files ?? [])) {
+                  saveJobSlot({
+                    ...slot, status: 'merge_blocked', retained_reason: merged.reason || 'blocked',
+                    conflict_files: merged.files ?? [], retained_detail: detail, merge_status: 'blocked',
+                  });
+                }
               } else if (['merged', 'nothing'].includes(merged.status)) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                 const recycled = await recycleJobWorktree({
@@ -7642,8 +7813,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                   verify_job_ids: activeVerifications,
                   status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
                   ...(recycled.status === 'idle'
-                    ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: slot.job_id, job_id: null, branch: null, retained_reason: '' }
-                    : { retained_reason: recycled.reason || 'recycle_blocked' }),
+                    ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: slot.job_id, job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [] }
+                    : { retained_reason: recycled.reason || 'recycle_blocked', conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled) }),
                 });
                 if (recycled.status === 'idle') didRecycle = true;
               }
@@ -7666,7 +7837,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 if (recycled.status === 'idle') {
                   saveJobSlot({
                     ...slot, status: 'idle', owner: null, previous_owner: null, worktree_job_id: null,
-                    last_job_id: slot.job_id ?? slot.last_job_id ?? null, job_id: null, branch: null, retained_reason: '', verify_job_ids: activeVerifications,
+                    last_job_id: slot.job_id ?? slot.last_job_id ?? null, job_id: null, branch: null,
+                    retained_reason: '', retained_detail: null, conflict_files: [], verify_job_ids: activeVerifications,
                   });
                   didRecycle = true;
                 }
@@ -7674,12 +7846,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 const merged = await mergeJobToConv({
                   repo: slot.repo, convPath: slot.conv_path, convBranch: slot.conv_branch,
                   jobPath: slot.path, jobBranch: slot.branch, jobId: slot.job_id, jobBase: slot.base,
+                  jobLinks: slot.links ?? [],
+                  ...slotMergeDeletionOpts(slot, st),
                   hasActiveConvWriter: () => hasRunningConvWriter(slot.conv_path, slot.job_id, signal),
                 }).catch(() => null);
                 if (merged?.status === 'conflict') {
-                  saveJobSlot({ ...slot, status: 'conflict', retained_reason: 'conflict', conflict_files: merged.files ?? [], merge_status: 'conflict' });
+                  saveJobSlot({
+                    ...slot, status: 'conflict', retained_reason: 'conflict',
+                    conflict_files: merged.files ?? [], retained_detail: retainedDetailFrom(merged), merge_status: 'conflict',
+                  });
                 } else if (merged?.status === 'blocked') {
-                  saveJobSlot({ ...slot, status: 'merge_blocked', retained_reason: merged.reason || 'blocked', merge_status: 'blocked' });
+                  saveJobSlot({
+                    ...slot, status: 'merge_blocked', retained_reason: merged.reason || 'blocked',
+                    conflict_files: merged.files ?? [], retained_detail: retainedDetailFrom(merged), merge_status: 'blocked',
+                  });
                 } else if (merged && ['merged', 'nothing'].includes(merged.status)) {
                   const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                   const recycled = await recycleJobWorktree({
@@ -7692,8 +7872,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                     verify_job_ids: activeVerifications,
                     status: recycled.status === 'idle' ? 'idle' : (recycled.reason === 'verifying' ? 'verifying' : 'retained'),
                     ...(recycled.status === 'idle'
-                      ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: slot.job_id, job_id: null, branch: null, retained_reason: '' }
-                      : { retained_reason: recycled.reason || 'recycle_blocked' }),
+                      ? { owner: null, previous_owner: null, worktree_job_id: null, last_job_id: slot.job_id, job_id: null, branch: null, retained_reason: '', retained_detail: null, conflict_files: [] }
+                      : { retained_reason: recycled.reason || 'recycle_blocked', conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled) }),
                   });
                   if (recycled.status === 'idle') didRecycle = true;
                 }
@@ -7738,25 +7918,40 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                   continue;
                 }
               }
+              if (slot.path && rawExistsSync(slot.path) && !rawExistsSync(path.join(slot.path, '.git'))) {
+                const handled = await reconcileBrokenSlot(slot);
+                if (handled) continue;
+              }
               const recycled = await recycleJobWorktree({
                 repo: slot.repo, slotPath: slot.path, convPath: slot.conv_path,
                 convBranch: slot.conv_branch, jobBranch: slot.branch, keepCommit: slot.commit,
                 links: slot.links ?? [], isRunning: false, activeVerifications: [],
+                _logger: ctx.logger,
               }).catch(error => ({ status: 'retained', reason: error.message }));
               if (recycled.status === 'idle') {
-                if (!existsSync(slot.path)) {
+                if (!rawExistsSync(slot.path)) {
                   deleteJobSlotRecord(slot.repo, slot.slot_id);
                 } else {
                   saveJobSlot({
                     ...slot,
                     status: 'idle', owner: null, previous_owner: null, worktree_job_id: null,
                     last_job_id: slot.job_id ?? slot.last_job_id ?? null, job_id: null, branch: null,
-                    verify_job_ids: [], retained_reason: '',
+                    verify_job_ids: [], retained_reason: '', retained_detail: null, conflict_files: [],
                   });
                 }
                 didRecycle = true;
               } else if (slot.retained_reason === 'orphan:runner_unavailable') {
-                saveJobSlot({ ...slot, retained_reason: `orphan:${recycled.reason || 'unsafe'}` });
+                saveJobSlot({
+                  ...slot, retained_reason: `orphan:${recycled.reason || 'unsafe'}`,
+                  conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled),
+                });
+              } else if (Array.isArray(recycled.files) && recycled.files.length &&
+                  JSON.stringify(slot.retained_detail?.files ?? []) !== JSON.stringify(recycled.files)) {
+                saveJobSlot({
+                  ...slot,
+                  conflict_files: recycled.files,
+                  retained_detail: retainedDetailFrom(recycled),
+                });
               }
             }
           }
@@ -7798,12 +7993,56 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     return jobs;
   }
+  // 对话 worktree 复用前重判并拆除过期插件 junction，并立刻用 git checkout HEAD -- 恢复重叠的被跟踪文件；
+  // 恢复失败时停止这次复用，把对话 worktree 标为 needs_manual_review 并记入 merge-health。
+  async function refreshConversationWorktreeLinks(found, owner) {
+    const entry = found?.entry;
+    if (!entry || entry.status !== 'open' || !entry.repo || !entry.path) return entry;
+    if (!existsSync(entry.path) || !existsSync(path.join(entry.repo, '.git'))) return entry;
+    const pruned = await withRepoLock(entry.repo, () =>
+      pruneStaleJunctions(entry.repo, entry.path, entry.links ?? [], {
+        targetRefs: [entry.branch, 'HEAD', 'WORKTREE_HEAD'].filter(Boolean),
+        checkMainRepo: true,
+        cacheMs: 0,
+        logger: ctx.logger,
+      }),
+    ).catch(error => ({ ok: false, restoreFailed: true, restoreError: error?.message || String(error), failedPaths: [] }));
+    if (!pruned) return entry;
+    if (!pruned.ok) {
+      const files = Array.isArray(pruned.failedPaths) ? pruned.failedPaths : [];
+      const errMsg = pruned.restoreError || '拆旧 junction 后恢复被跟踪文件失败';
+      const flagged = saveWorktree(found.key, {
+        ...entry,
+        ...(Array.isArray(pruned.links) ? { links: pruned.links } : {}),
+        status: 'needs_manual_review',
+        manual_review_reason: 'junction_restore_failed',
+        manual_review_files: files,
+        manual_review_error: errMsg,
+      });
+      if (owner) {
+        mergeHealthStore.recordConversationMerge(
+          owner,
+          flagged,
+          { status: 'blocked', reason: 'junction_restore_failed', files, count: files.length, message: errMsg },
+          `对话 worktree ${entry.path} 拆除过期 junction 后恢复被跟踪文件失败（${errMsg}），已标为需要人工处理。`,
+        );
+      }
+      throw new Error(`codex_run: 对话 worktree ${entry.path} 拆除过期 junction 后恢复被跟踪文件失败（${errMsg}），已停止复用并标为需要人工处理。`);
+    }
+    if (JSON.stringify(pruned.links ?? []) !== JSON.stringify(entry.links ?? [])) {
+      return saveWorktree(found.key, { ...entry, links: pruned.links });
+    }
+    return entry;
+  }
   // 派单前：本对话在配置的仓库里写东西时，换到本对话的 worktree；第一单写入时才建。
   async function conversationWorktree(args, cwd, owner, signal) {
     if (!cfg.worktree.repos.length || !owner || !worktreesFile) return undefined;
     // 续接、返工的单 cwd 已经在本对话的 worktree 里：不用换路径，但要带上 worktree，runner 才会提交。
     const inside = openWorktrees(owner).find(({ entry }) => withinReal(cwd, entry.path));
-    if (inside) return { args, cwd, worktree: inside.entry, repo: inside.entry.repo, line: `本单在本对话的 worktree ${inside.entry.path} 里执行。` };
+    if (inside) {
+      const latestEntry = args.write === true ? await refreshConversationWorktreeLinks(inside, owner) : inside.entry;
+      return { args, cwd, worktree: latestEntry, repo: latestEntry.repo, line: `本单在本对话的 worktree ${latestEntry.path} 里执行。` };
+    }
     const scoped = (args.scope ?? []).filter(p => typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/)/.test(p));
     const repo = repoFor(cfg.worktree.repos, [cwd, ...scoped]);
     if (!repo) return undefined;
@@ -7844,9 +8083,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           `${entry.links.length} 个忽略的资料目录${entry.hardlinks ? `和 ${entry.hardlinks} 个忽略的文件` : ''}已链接共用。写入单成功后自动提交，本对话的单全部核验通过后自动合并回 ${entry.base_branch}。`
         : before?.reason === entry.reason ? undefined : `本对话在原目录 ${repo} 工作，不开 worktree：${entry.reason}。`;
     }
-    const { entry } = found;
+    let { entry } = found;
+    if (entry.status === 'needs_manual_review') {
+      throw new Error(`codex_run: 对话 worktree ${entry.path} 已标记为需要人工处理（${entry.manual_review_reason || 'manual_review'}${entry.manual_review_error ? `：${entry.manual_review_error}` : ''}），停止复用。`);
+    }
     if (entry.status !== 'open') return line ? { line } : undefined;
-    if (!existsSync(entry.path)) return { line: `本对话的 worktree ${entry.path} 已不存在，本单在原目录执行；用 codex_worktree 查看。` };
+    if (!rawExistsSync(entry.path)) return { line: `本对话的 worktree ${entry.path} 已不存在，本单在原目录执行；用 codex_worktree 查看。` };
+    if (args.write === true && !line) {
+      entry = await refreshConversationWorktreeLinks(found, owner);
+    }
     const move = (p) => relocate(p, repo, entry.path);
     const rewritten = { ...args, ...(args.cwd ? { cwd: move(args.cwd) } : {}), task: relocateText(args.task, repo, entry.path),
       ...(args.scope ? { scope: args.scope.map(move) } : {}),
@@ -7868,6 +8113,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         target_not_checked_out: `原目录当前在 ${result.current}，不是 ${result.target}，没有合并；请用户切回 ${result.target} 后用 codex_worktree action=merge 重试。`,
         staged_changes: '原目录暂存区有未提交的改动，git 不允许这时合并，没有合并；请用户提交或撤下暂存后用 codex_worktree action=merge 重试。',
         checkout_dirty_overlap: `原目录里这些文件有未提交的改动或同名的未跟踪文件，和本次合并重叠，没有合并：${files(result)}。请用户提交或移走后用 codex_worktree action=merge 重试。`,
+        unexpected_deletions: `要并入的提交包含超出 scope 的被跟踪文件删除（${files(result)}），已阻止合并（merge_blocked: unexpected_deletions）；请人工确认或恢复误删文件后再合并。`,
+        junction_restore_failed: `worktree ${entry.path} 拆除过期 junction 后恢复被跟踪文件失败${result.message ? `（${result.message}）` : ''}，已阻止合并，请人工处理。`,
       }[result.reason] ?? `没有合并：${result.reason}`;
       default: return `合并没有完成：${result.message}`;
     }
@@ -7910,13 +8157,35 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         '写明由哪一单修正和那一单的核验依据。处理完才会自动合并。',
     ].filter(Boolean).join('') || undefined;
   }
+  async function collectConversationJobsById(owner, entry, signal) {
+    const jobs = await ownerJobs(owner, signal).catch(() => null);
+    const byId = new Map();
+    if (!Array.isArray(jobs)) return byId;
+    for (const job of jobs) {
+      if (!job?.job_id || job.context?.verification_of || job.context?.write !== true) continue;
+      const declaredScope = Array.isArray(job.scope_paths) && job.scope_paths.length
+        ? job.scope_paths
+        : (Array.isArray(job.scope) ? job.scope : []);
+      const writableRoots = Array.isArray(job.task_options?.writable_roots) ? job.task_options.writable_roots : [];
+      byId.set(job.job_id, {
+        scope: declaredScope,
+        writableRoots,
+        cwd: job.cwd || entry.path,
+        worktreePath: job.context?.worktree_path || job.context?.routing?.worktree_path || entry.path,
+        convPath: entry.path,
+      });
+    }
+    return byId;
+  }
   async function mergeConversation(owner, found, signal, { skipReconcile = false } = {}) {
     if (jobWorktreesFile && !skipReconcile) {
       await reconcileJobSlots({ repos: [found.entry.repo], signal }).catch(() => {});
     }
     const waiting = await mergeGate(owner, found.entry, signal);
     if (waiting) return { line: waiting };
-    const result = await withRepoLock(found.entry.repo, () => mergeWorktree(found.entry)).catch(error => ({ status: 'error', message: error.message }));
+    const jobsById = await collectConversationJobsById(owner, found.entry, signal);
+    const result = await withRepoLock(found.entry.repo, () => mergeWorktree(found.entry, { jobsById }))
+      .catch(error => ({ status: 'error', message: error.message }));
     const line = mergeLine(found.entry, result);
     if (result.status !== 'nothing') saveWorktree(found.key, { ...found.entry, last_merge: { ...result, at: new Date().toISOString() } });
     if (['blocked', 'conflict', 'error'].includes(result.status)) {
@@ -7989,6 +8258,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               jobSlots = await Promise.all(rawSlots.map(async s => ({
                 slot_id: s.slot_id, path: s.path, status: s.status, branch: s.branch, job_id: s.job_id,
                 ...(s.retained_reason ? { retained_reason: s.retained_reason } : {}),
+                ...(s.retained_detail ? { retained_detail: s.retained_detail } : {}),
                 ...(s.conflict_files?.length ? { conflict_files: s.conflict_files } : {}),
                 ...(await jobWorktreeStatus(s).catch(() => ({}))),
               })));
@@ -8015,10 +8285,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               const rem = await recycleJobWorktree({
                 repo: s.repo, slotPath: s.path, convPath: s.conv_path, convBranch: s.conv_branch,
                 jobBranch: s.branch, links: s.links ?? [], isRunning: false, activeVerifications: s.verify_job_ids ?? [], remove: true,
+                _logger: ctx.logger,
               }).catch(error => ({ status: 'retained', reason: error.message }));
               if (rem.status === 'removed') deleteJobSlotRecord(s.repo, s.slot_id);
               else {
-                saveJobSlot({ ...s, status: 'retained', retained_reason: rem.reason || 'remove_failed' });
+                saveJobSlot({
+                  ...s, status: 'retained', retained_reason: rem.reason || 'remove_failed',
+                  retained_detail: retainedDetailFrom(rem),
+                  conflict_files: Array.isArray(rem.files) ? rem.files : (s.conflict_files ?? []),
+                });
                 return { blocked: [`${s.slot_id}(${rem.reason || 'retained'})`] };
               }
             }

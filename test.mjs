@@ -59,7 +59,8 @@ test('entry reload queries re-evaluate helper modules', async () => {
       writeFileSync(path.join(dir, 'worktree.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('worktree-${version}');\n` +
         'export const repoFor = () => undefined, within = () => false, relocate = (p) => p, relocateText = (t) => t, pathKey = (p) => p, ' +
-        'openWorktree = async () => ({}), mergeWorktree = async () => ({}), worktreeStatus = async () => ({}), closeWorktree = async () => ({});\n');
+        'openWorktree = async () => ({}), mergeWorktree = async () => ({}), worktreeStatus = async () => ({}), closeWorktree = async () => ({}), ' +
+        'cleanupBrokenHardlinkSlot = async () => ({ status: "not_broken" }), rawFsStatus = () => ({ degraded: false, reason: null });\n');
       writeFileSync(path.join(dir, 'task-lint.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('task-lint-${version}');\n` +
         'export const lintTaskBrief = () => ({ ok: true, blocked: false, hits: [], blocks: [], warnings: [], message: "" }), ' +
