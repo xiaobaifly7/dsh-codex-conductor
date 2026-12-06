@@ -11565,6 +11565,98 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertEqual(matched[0]["context"].get("worktree_intent_branch"), "intent/intent1/I1")
         self.assertEqual(matched[0]["context"].get("intent_id"), "I1")
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_must_fix_4_commit_worktree_handles_self_commit_and_rejects_bad_base_or_deletions(self):
+        def git_in(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        def init_repo(name):
+            repo = self.tmp / name
+            repo.mkdir(parents=True)
+            (repo / "a.txt").write_text("a-base\n", "utf-8")
+            (repo / "protected.txt").write_text("keep-me\n", "utf-8")
+            git_in(repo, "init", "-q", "-b", "main")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "base")
+            (repo / "a.txt").write_text("a-v1\n", "utf-8")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "base2")
+            base_sha = git_in(repo, "rev-parse", "HEAD")
+            return repo, base_sha
+
+        # 4a: Executor self-committed an in-scope edit leaving a clean working tree -> must record worktree_commit == HEAD
+        repo_ok, base_ok = init_repo("mf4-self-commit-ok")
+        (repo_ok / "a.txt").write_text("a-self-committed\n", "utf-8")
+        git_in(repo_ok, "add", "-A")
+        git_in(repo_ok, "commit", "-q", "-m", "executor manual commit")
+        head_ok = git_in(repo_ok, "rev-parse", "HEAD")
+        run_dir_ok = self.tmp / "20261206-182001-mf4ok"
+        run_dir_ok.mkdir(parents=True, exist_ok=True)
+        ctx_ok = {
+            "owner": "session-mf4",
+            "task": "Update a.txt",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_ok),
+                "worktree_base": base_ok,
+                "worktree_branch": "job/mf4/ok",
+            },
+        }
+        res_ok = {"status": "completed", "cwd": str(repo_ok), "scope": ["a.txt"]}
+        self.runner.commit_worktree(ctx_ok, run_dir_ok, res_ok)
+        self.assertEqual(res_ok.get("worktree_commit"), head_ok, f"clean self-commit must record worktree_commit=HEAD: {res_ok}")
+        self.assertNotIn("worktree_commit_error", res_ok)
+
+        # 4b: Executor self-committed an out-of-scope deletion leaving a clean working tree -> must reject with unexpected_deletions
+        repo_del, base_del = init_repo("mf4-self-commit-del")
+        (repo_del / "protected.txt").unlink()
+        git_in(repo_del, "add", "-A")
+        git_in(repo_del, "commit", "-q", "-m", "executor self-commit deleting protected")
+        run_dir_del = self.tmp / "20261206-182002-mf4del"
+        run_dir_del.mkdir(parents=True, exist_ok=True)
+        ctx_del = {
+            "owner": "session-mf4",
+            "task": "Update a.txt only",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_del),
+                "worktree_base": base_del,
+                "worktree_branch": "job/mf4/del",
+            },
+        }
+        res_del = {"status": "completed", "cwd": str(repo_del), "scope": ["a.txt"]}
+        self.runner.commit_worktree(ctx_del, run_dir_del, res_del)
+        self.assertIn("worktree_commit_error", res_del, f"out-of-scope self-commit deletion must fail: {res_del}")
+        self.assertEqual(res_del.get("unexpected_deletions"), ["protected.txt"])
+        self.assertTrue(res_del.get("needs_manual_review"))
+        self.assertNotIn("worktree_commit", res_del)
+
+        # 4c: Executor rewrote history (git reset --hard HEAD~1 + new commit) so HEAD is NOT descendant of worktree_base -> must error
+        repo_rst, base_rst = init_repo("mf4-self-commit-reset")
+        git_in(repo_rst, "reset", "--hard", "HEAD~1")
+        (repo_rst / "a.txt").write_text("a-rewritten\n", "utf-8")
+        git_in(repo_rst, "add", "-A")
+        git_in(repo_rst, "commit", "-q", "-m", "rewritten commit")
+        run_dir_rst = self.tmp / "20261206-182003-mf4rst"
+        run_dir_rst.mkdir(parents=True, exist_ok=True)
+        ctx_rst = {
+            "owner": "session-mf4",
+            "task": "Update a.txt",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_rst),
+                "worktree_base": base_rst,
+                "worktree_branch": "job/mf4/rst",
+            },
+        }
+        res_rst = {"status": "completed", "cwd": str(repo_rst), "scope": ["a.txt"]}
+        self.runner.commit_worktree(ctx_rst, run_dir_rst, res_rst)
+        self.assertIn("worktree_commit_error", res_rst, f"HEAD not descending from worktree_base must be rejected: {res_rst}")
+        self.assertNotIn("worktree_commit", res_rst)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

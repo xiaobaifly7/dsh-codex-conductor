@@ -124,6 +124,9 @@ function shortReasonText(status, reason, files, message) {
     audit_failed: '目的分支提交审计未通过',
     audit_git_error: '目的分支提交审计查询失败',
     ref_update_failed: '目的分支引用更新失败',
+    history_rewritten: '任务分支历史被改写（不含起始基线）',
+    commit_mismatch: '任务分支提交与 worktree_commit 不一致',
+    intent_branch_conflict: '槽位目的分支与任务路由冲突',
     merge_error: '合并出错',
   };
   if (reason && map[reason]) return map[reason];

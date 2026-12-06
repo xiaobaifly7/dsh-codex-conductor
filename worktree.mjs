@@ -248,7 +248,7 @@ export function extractCommitJobId(subject) {
 // - 对话并回 main 模式（传 jobsById）：对 base..conv 范围里每一个删除了被跟踪文件的提交，按提交说明开头的 job_id 找到对应单，
 //   用该单自己的 scope/writable_roots 判断；找不到单、scope 是根目录或覆盖不了被删文件，一律挡下。
 export async function findUnexpectedDeletions(repo, baseRef, tipRef, {
-  worktreePath, convPath, cwd, roots = [], scope = [], writableRoots = [], jobsById = null,
+  worktreePath, convPath, cwd, roots = [], scope = [], writableRoots = [], jobsById = null, commitAttribution = null,
 } = {}) {
   const mbRes = await gitRun(repo, ['merge-base', baseRef, tipRef]);
   if (mbRes.code !== 0) {
@@ -262,11 +262,20 @@ export async function findUnexpectedDeletions(repo, baseRef, tipRef, {
       if (!id) return null;
       return jobsById instanceof Map ? (jobsById.get(id) ?? null) : (jobsById[id] ?? null);
     };
+    const lookupAttr = (sha) => {
+      if (!sha || !commitAttribution) return null;
+      return commitAttribution instanceof Map ? (commitAttribution.get(sha) ?? null) : (commitAttribution[sha] ?? null);
+    };
     const unexpected = [];
     const checkCommitDeletions = async (sha, deletedFiles) => {
       if (!deletedFiles.length) return;
-      const subjRes = await gitRun(repo, ['show', '-s', '--format=%s', sha]);
-      const jobId = subjRes.code === 0 ? extractCommitJobId(subjRes.stdout) : null;
+      let jobId = null;
+      if (commitAttribution) {
+        jobId = lookupAttr(sha)?.job_id ?? null;
+      } else {
+        const subjRes = await gitRun(repo, ['show', '-s', '--format=%s', sha]);
+        jobId = subjRes.code === 0 ? extractCommitJobId(subjRes.stdout) : null;
+      }
       const job = lookupJob(jobId);
       if (!job) {
         unexpected.push(...deletedFiles);
@@ -2326,8 +2335,8 @@ export async function listIntentBranches(repo, convBranch) {
 
 // 懒创建目的分支 refs/heads/intent/<convTag>/<intentId>（应在 withRepoLock(repo) 内调用）：
 // - 无未并主线的 depends_on 时，从 baseBranch 当前提交拉出；
-// - depends_on 了同对话未并主线的目的时，从被依赖目的的分支拉出（多前置未并目的时用 merge-tree 合成基线）。
-export async function ensureIntentBranch({ repo, convBranch, intentId, baseBranch, dependsOn = [] }) {
+// - depends_on 了同对话未并主线的目的时，过滤掉已作废的依赖，再从有效前置目的分支拉出（多前置未并目的时用 merge-tree 合成基线）。
+export async function ensureIntentBranch({ repo, convBranch, intentId, baseBranch, dependsOn = [], droppedIntents = [] }) {
   const branch = intentBranchName(convBranch, intentId);
   if (!branch) throw new Error(`无效的目的分支参数（convBranch=${convBranch}，intentId=${intentId}）`);
   const existing = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
@@ -2338,8 +2347,20 @@ export async function ensureIntentBranch({ repo, convBranch, intentId, baseBranc
     throw new Error(`查询目的分支 ${branch} 失败：${existing.stderr || `退出码 ${existing.code}`}`);
   }
 
+  const normIntentKey = (v) => String(v || '').trim().toUpperCase();
+  const droppedSet = new Set(
+    (droppedIntents instanceof Set ? [...droppedIntents] : (Array.isArray(droppedIntents) ? droppedIntents : []))
+      .map(normIntentKey)
+      .filter(Boolean),
+  );
+
   const unmergedDeps = [];
-  for (const depId of Array.isArray(dependsOn) ? dependsOn : []) {
+  for (const rawDep of Array.isArray(dependsOn) ? dependsOn : []) {
+    if (rawDep && typeof rawDep === 'object') {
+      if (rawDep.lifecycle === 'dropped') continue;
+    }
+    const depId = typeof rawDep === 'object' && rawDep ? String(rawDep.id || '').trim() : String(rawDep || '').trim();
+    if (!depId || droppedSet.has(normIntentKey(depId))) continue;
     const depBranch = intentBranchName(convBranch, depId);
     if (!depBranch) continue;
     const depRef = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${depBranch}`]);
@@ -2402,6 +2423,7 @@ export async function ensureIntentBranch({ repo, convBranch, intentId, baseBranc
 // 使用 merge-tree --write-tree + commit-tree + 带旧值校验的 git update-ref；冲突时将现场留在任务槽位 jobPath。
 export async function mergeJobToIntent({
   repo, intentBranch, convPath = null, jobPath, jobBranch, jobId, jobBase,
+  expectedCommit = undefined, requireExpectedCommit = false,
   jobLinks = [], scope = [], writableRoots = [], cwd = undefined,
 }) {
   if (!intentBranch || (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${intentBranch}`])).code !== 0) {
@@ -2429,10 +2451,46 @@ export async function mergeJobToIntent({
     }
   }
 
+  const intentHead = (await git(repo, ['rev-parse', '--verify', `refs/heads/${intentBranch}`])).trim();
+  const jobTip = (await git(repo, ['rev-parse', '--verify', `refs/heads/${jobBranch}`])).trim();
+
+  // 入口校验：jobBase 必须是 jobTip 的祖先，防止执行端在槽位里 git reset --hard / --amend 改写历史丢弃已有提交。
+  if (jobBase) {
+    const baseAnc = await gitRun(repo, ['merge-base', '--is-ancestor', jobBase, jobTip]);
+    if (baseAnc.code !== 0) {
+      return {
+        status: 'merge_error',
+        reason: 'history_rewritten',
+        message: `任务分支 ${jobBranch}（${jobTip.slice(0, 8)}）不包含起始基线 ${String(jobBase).slice(0, 8)}（疑似被 reset/amend 改写历史），已拒绝并入 ${intentBranch} 并保留槽位。`,
+      };
+    }
+  }
+
   const aheadRes = await gitRun(repo, ['rev-list', '--count', `${intentBranch}..${jobBranch}`]);
   if (aheadRes.code) return { status: 'merge_error', message: `无法计算领先提交：${aheadRes.stderr}` };
   const ahead = Number(aheadRes.stdout.trim()) || 0;
   if (!ahead) return { status: 'nothing' };
+
+  // 可信提交一致性校验：并入前要求 jobTip 严格等于 runner 回报的 worktree_commit，不一致或缺失一律拒绝并入并保留槽位。
+  if (requireExpectedCommit || expectedCommit !== undefined) {
+    const expected = typeof expectedCommit === 'string' ? expectedCommit.trim() : '';
+    if (!expected || jobTip !== expected) {
+      return {
+        status: 'merge_error',
+        reason: 'commit_mismatch',
+        message: expected
+          ? `任务分支 ${jobBranch} 当前提交 ${jobTip.slice(0, 8)} 与 runner 回报的 worktree_commit（${expected.slice(0, 8)}）不一致，已拒绝并入 ${intentBranch} 并保留槽位。`
+          : `任务分支 ${jobBranch} 领先提交 ${jobTip.slice(0, 8)} 缺少 runner 回报的 worktree_commit，已拒绝并入 ${intentBranch} 并保留槽位。`,
+      };
+    }
+  }
+
+  const notRefs = [intentHead, ...(jobBase ? [jobBase] : [])];
+  const mergedListRes = await gitRun(repo, ['rev-list', jobTip, '--not', ...notRefs]);
+  if (mergedListRes.code !== 0) {
+    return { status: 'merge_error', message: `无法列出待并入提交：${mergedListRes.stderr || `退出码 ${mergedListRes.code}`}` };
+  }
+  const mergedCommits = mergedListRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 
   const unexpectedDeletions = await findUnexpectedDeletions(repo, intentBranch, jobBranch, {
     worktreePath: jobPath,
@@ -2450,16 +2508,15 @@ export async function mergeJobToIntent({
     };
   }
 
-  const intentHead = (await git(repo, ['rev-parse', '--verify', `refs/heads/${intentBranch}`])).trim();
-  const jobTip = (await git(repo, ['rev-parse', '--verify', `refs/heads/${jobBranch}`])).trim();
-  const isAncestor = intentHead === jobBase || (await gitRun(repo, ['merge-base', '--is-ancestor', intentHead, jobTip])).code === 0;
+  // 严格快进条件：必须实测 intentHead 是 jobTip 的祖先，绝不使用 intentHead === jobBase 短路。
+  const isAncestor = (await gitRun(repo, ['merge-base', '--is-ancestor', intentHead, jobTip])).code === 0;
 
   if (isAncestor) {
     const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, jobTip, intentHead]));
     if (upd.code !== 0) {
       return { status: 'blocked', reason: 'ref_update_failed', message: upd.stderr || upd.stdout.trim() };
     }
-    return { status: 'merged', fast_forward: true, commit: jobTip, commits: ahead };
+    return { status: 'merged', fast_forward: true, commit: jobTip, commits: ahead, merged_commits: mergedCommits, job_tip: jobTip };
   }
 
   const trial = await gitRun(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', intentHead, jobTip]);
@@ -2490,19 +2547,46 @@ export async function mergeJobToIntent({
   if (upd.code !== 0) {
     return { status: 'blocked', reason: 'ref_update_failed', commit, message: upd.stderr || upd.stdout.trim() };
   }
-  return { status: 'merged', fast_forward: false, commit, commits: ahead };
+  return { status: 'merged', fast_forward: false, commit, commits: ahead, merged_commits: mergedCommits, job_tip: jobTip };
 }
 
 // 提交级硬闸审计（fail-closed）：
-// 对 baseRef..tipRef 的每一个提交检查归属与核验状态：
-// - 普通提交与解冲突提交：按提交说明开头 job_id 归到对应写单，要求 status=completed 且 verification_status ∈ {verified, accepted_deviations}；
+// 对 baseRef..tipRef 的每一个提交检查可信归属、目的归属与核验状态：
+// - 非 conductor 合并提交：严禁信任提交说明，一律按 SHA 查 conductor 持久化的 commitAttribution 记录，要求：
+//   (1) 在可信归属记录中查到 job_id 且找得到对应任务；
+//   (2) 对应写单 status=completed 且 verification_status ∈ {verified, accepted_deviations}；
+//   (3) 若传入 allowedIntents（本目的 + 未作废的传递依赖），要求该单当前归属目的及记录目的均在允许集合内；
+//   提交说明里的 job_id 仅作展示参考，不参与归属判定。
 // - conductor 自己生成的合并提交：校验 2 个父提交均在审计范围内或已是 baseRef 祖先，校验树与 merge-tree(p1,p2) 一致防私夹改动，
-//   且若带“合并任务 <jobId>”则同时校验该任务已通过核验；
-// - 找不到归属单的提交一律拒绝。
-export async function auditIntentCommits(repo, baseRef, tipRef, { jobsById = null } = {}) {
+//   且若带“合并任务 <jobId>”则同时校验该任务已通过核验且当前目的在允许集合内。
+export async function auditIntentCommits(repo, baseRef, tipRef, {
+  jobsById = null,
+  commitAttribution = null,
+  allowedIntents = null,
+  jobToIntent = null,
+} = {}) {
   const lookupJob = (id) => {
     if (!id || !jobsById) return null;
     return jobsById instanceof Map ? (jobsById.get(id) ?? null) : (jobsById[id] ?? null);
+  };
+  const lookupAttribution = (sha) => {
+    if (!sha || !commitAttribution) return null;
+    return commitAttribution instanceof Map ? (commitAttribution.get(sha) ?? null) : (commitAttribution[sha] ?? null);
+  };
+  const normIntent = (v) => (typeof v === 'string' && v.trim() ? v.trim().toUpperCase() : null);
+  const allowedSet = allowedIntents == null
+    ? null
+    : new Set((allowedIntents instanceof Set ? [...allowedIntents] : (Array.isArray(allowedIntents) ? allowedIntents : []))
+      .map(normIntent)
+      .filter(Boolean));
+  const lookupJobIntent = (jobId, job, attr) => {
+    if (jobToIntent && jobId) {
+      const mapped = jobToIntent instanceof Map ? jobToIntent.get(jobId) : jobToIntent[jobId];
+      if (mapped) return normIntent(mapped);
+    }
+    if (job?.intent_id) return normIntent(job.intent_id);
+    if (attr?.intent_id) return normIntent(attr.intent_id);
+    return null;
   };
   const logRes = await gitRun(repo, ['log', '-z', '--format=%H%x1f%P%x1f%s', `${baseRef}..${tipRef}`]);
   if (logRes.code !== 0) {
@@ -2576,24 +2660,76 @@ export async function auditIntentCommits(repo, baseRef, tipRef, { jobsById = nul
         const job = lookupJob(mergedJobId);
         if (!job) {
           unattributed.push({ sha, subject, job_id: mergedJobId });
-        } else if (!isJobPassing(job)) {
-          unverified.push({
-            sha,
-            subject,
-            job_id: mergedJobId,
-            verification_status: job.verification_status || 'unreviewed',
-            status: job.status || 'unknown',
-          });
+        } else {
+          if (allowedSet !== null) {
+            const curIntent = lookupJobIntent(mergedJobId, job, null);
+            if (!curIntent || !allowedSet.has(curIntent)) {
+              unattributed.push({
+                sha,
+                subject,
+                job_id: mergedJobId,
+                intent_id: curIntent,
+                detail: `合并任务 ${mergedJobId} 归属目的 ${curIntent || '（未知）'} 不在允许集合（${[...allowedSet].join('、') || '无'}）内或已作废`,
+              });
+              continue;
+            }
+          }
+          if (!isJobPassing(job)) {
+            unverified.push({
+              sha,
+              subject,
+              job_id: mergedJobId,
+              verification_status: job.verification_status || 'unreviewed',
+              status: job.status || 'unknown',
+            });
+          }
         }
       }
       continue;
     }
 
-    const jobId = extractCommitJobId(subject);
-    const job = lookupJob(jobId);
-    if (!jobId || !job) {
-      unattributed.push({ sha, subject, job_id: jobId || null });
+    const attr = lookupAttribution(sha);
+    const jobId = typeof attr?.job_id === 'string' && attr.job_id.trim() ? attr.job_id.trim() : null;
+    const displaySubjectJobId = extractCommitJobId(subject);
+    if (!attr || !jobId) {
+      unattributed.push({
+        sha,
+        subject,
+        job_id: null,
+        detail: displaySubjectJobId
+          ? `提交不在 conductor 可信归属记录中（提交说明标注 ${displaySubjectJobId} 不可信）`
+          : `提交不在 conductor 可信归属记录中（${subject.slice(0, 40)}）`,
+      });
       continue;
+    }
+    const job = lookupJob(jobId);
+    if (!job) {
+      unattributed.push({ sha, subject, job_id: jobId, detail: `找不到任务 ${jobId}` });
+      continue;
+    }
+    if (allowedSet !== null) {
+      const currentIntent = lookupJobIntent(jobId, job, attr);
+      const recordedIntent = normIntent(attr.intent_id);
+      if (!currentIntent || !allowedSet.has(currentIntent)) {
+        unattributed.push({
+          sha,
+          subject,
+          job_id: jobId,
+          intent_id: currentIntent,
+          detail: `任务 ${jobId} 当前归属目的 ${currentIntent || '（未知）'} 不在允许集合（${[...allowedSet].join('、') || '无'}）内或已作废`,
+        });
+        continue;
+      }
+      if (recordedIntent && !allowedSet.has(recordedIntent)) {
+        unattributed.push({
+          sha,
+          subject,
+          job_id: jobId,
+          intent_id: recordedIntent,
+          detail: `提交记录归属目的 ${recordedIntent} 不在允许集合（${[...allowedSet].join('、') || '无'}）内或已作废`,
+        });
+        continue;
+      }
     }
     if (!isJobPassing(job)) {
       unverified.push({
@@ -2619,8 +2755,8 @@ export async function auditIntentCommits(repo, baseRef, tipRef, { jobsById = nul
     parts.push(`存在 ${unverified.length} 个未核验通过的提交：${desc}${unverified.length > 5 ? ' 等' : ''}`);
   }
   if (unattributed.length) {
-    const desc = unattributed.slice(0, 5).map(u => `${u.sha.slice(0, 8)}（${u.detail || (u.job_id ? `找不到任务 ${u.job_id}` : `无 job_id：${u.subject.slice(0, 40)}`)}）`).join('、');
-    parts.push(`存在 ${unattributed.length} 个找不到归属的提交：${desc}${unattributed.length > 5 ? ' 等' : ''}`);
+    const desc = unattributed.slice(0, 5).map(u => `${u.sha.slice(0, 8)}（${u.detail || (u.job_id ? `找不到任务 ${u.job_id}` : `无归属记录：${u.subject.slice(0, 40)}`)}）`).join('、');
+    parts.push(`存在 ${unattributed.length} 个归属异常或不被允许的提交：${desc}${unattributed.length > 5 ? ' 等' : ''}`);
   }
   return {
     ok: false,
@@ -2636,7 +2772,8 @@ export async function auditIntentCommits(repo, baseRef, tipRef, { jobsById = nul
 // 2. 沿用 mergeWorktree 主仓安全检查（目标分支已检出、暂存区空、无脏文件重叠）；
 // 3. merge-tree 无冲突则 commit-tree + 主仓 merge --ff-only，成功后 git branch -d 删除已完全并入的目的分支。
 export async function mergeIntentToMain({
-  repo, intentBranch, baseBranch, intentId = '', convPath = null, jobsById = null,
+  repo, intentBranch, baseBranch, intentId = '', convPath = null,
+  jobsById = null, commitAttribution = null, allowedIntents = null, jobToIntent = null,
 }) {
   if (!repo || !intentBranch || !baseBranch) {
     return { status: 'error', message: '缺少仓库、目的分支或目标主线参数' };
@@ -2666,7 +2803,12 @@ export async function mergeIntentToMain({
   const tip = (await git(repo, ['rev-parse', '--verify', `refs/heads/${intentBranch}`])).trim();
 
   // 硬闸 1：提交级血缘与核验审计
-  const audit = await auditIntentCommits(repo, head, tip, { jobsById });
+  const audit = await auditIntentCommits(repo, head, tip, {
+    jobsById,
+    commitAttribution,
+    allowedIntents,
+    jobToIntent,
+  });
   if (!audit.ok) {
     return {
       status: 'blocked',
@@ -2685,6 +2827,7 @@ export async function mergeIntentToMain({
     convPath: convPath || repo,
     cwd: convPath || repo,
     jobsById,
+    commitAttribution,
   });
   if (unexpectedDeletions.length) {
     return {

@@ -558,23 +558,18 @@ function isUserOnlyMergeIssue(issue) {
 }
 
 /**
- * Pure state machine: derives intent state strictly from jobs, dependencies, merge facts and user questions.
- * Priority:
- *   dropped(作废) > waiting_user(等你) > blocked(受阻) > reworking(返工中) >
- *   running(执行中) > verifying(核验中) > queued(排队) > ready_to_merge(待合并) > done(完成)
+ * Build chronological execution jobs and continuation / fallback lineages.
+ * Shared by computeIntentState and mergeIntentGate so both use the exact same superseding logic.
  */
-export function computeIntentState(intent, facts = {}) {
-  const jobs = Array.isArray(facts.jobs) ? facts.jobs.filter((j) => j && typeof j === 'object') : [];
-  const execJobsRaw = jobs.filter((j) => !j.context?.verification_of);
-  const verifyJobs = jobs.filter((j) => Boolean(j.context?.verification_of));
-
-  // Chronological order for exec jobs
+export function buildExecJobLineages(jobs) {
+  const execJobsRaw = (Array.isArray(jobs) ? jobs : []).filter(
+    (j) => j && typeof j === 'object' && !j.context?.verification_of,
+  );
   const execJobs = execJobsRaw
     .map((job, idx) => ({ job, order: jobStartOrder(job, idx), idx }))
     .sort((a, b) => (a.order - b.order) || (a.idx - b.idx))
     .map((x) => x.job);
 
-  // Build continuation / fallback lineages among execJobs
   const byId = new Map();
   for (const job of execJobs) {
     if (job.job_id) byId.set(job.job_id, job);
@@ -588,7 +583,6 @@ export function computeIntentState(intent, facts = {}) {
     }
   }
 
-  // Group into lineages rooted at jobs whose parent is not in execJobs
   const lineages = [];
   const visited = new Set();
   const collectLineage = (root) => {
@@ -614,6 +608,54 @@ export function computeIntentState(intent, facts = {}) {
   for (const job of execJobs) {
     if (!visited.has(job)) lineages.push(collectLineage(job));
   }
+  return { execJobs, lineages };
+}
+
+/**
+ * Returns failed write jobs that have not been superseded by a subsequent successful passing write continuation.
+ */
+export function findUnsupersededFailedWriteJobs(jobs) {
+  const { lineages } = buildExecJobLineages(jobs);
+  const failed = [];
+  for (const chain of lineages) {
+    const nonCancelled = chain.filter((j) => jobExecStatus(j) !== 'cancelled');
+    if (nonCancelled.length === 0) continue;
+    const tip = nonCancelled[nonCancelled.length - 1];
+    const tipStatus = jobExecStatus(tip);
+    const tipVer = tip.verification_status;
+    if (tipStatus === 'completed' && PASSING_VERIFICATION.has(tipVer) && tip.context?.write === true) {
+      continue;
+    }
+    if (tipStatus === 'failed' && tip.context?.write === true) {
+      failed.push(tip);
+      continue;
+    }
+    const lastFailedWriteIdx = nonCancelled.reduce(
+      (last, j, idx) => (j.context?.write === true && jobExecStatus(j) === 'failed' ? idx : last),
+      -1,
+    );
+    if (lastFailedWriteIdx >= 0) {
+      const hasLaterNonFailedWrite = nonCancelled.slice(lastFailedWriteIdx + 1).some(
+        (j) => j.context?.write === true && jobExecStatus(j) !== 'failed',
+      );
+      if (!hasLaterNonFailedWrite) {
+        failed.push(nonCancelled[lastFailedWriteIdx]);
+      }
+    }
+  }
+  return failed;
+}
+
+/**
+ * Pure state machine: derives intent state strictly from jobs, dependencies, merge facts and user questions.
+ * Priority:
+ *   dropped(作废) > waiting_user(等你) > blocked(受阻) > reworking(返工中) >
+ *   running(执行中) > verifying(核验中) > queued(排队) > ready_to_merge(待合并) > done(完成)
+ */
+export function computeIntentState(intent, facts = {}) {
+  const jobs = Array.isArray(facts.jobs) ? facts.jobs.filter((j) => j && typeof j === 'object') : [];
+  const verifyJobs = jobs.filter((j) => Boolean(j.context?.verification_of));
+  const { execJobs, lineages } = buildExecJobLineages(jobs);
 
   let hasUnsupersededFailure = false;
   let hasUnsupersededInvalid = false;

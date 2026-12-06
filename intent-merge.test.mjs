@@ -90,7 +90,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     for (const key of [
       'speculative_on', 'concurrent_with', 'worktree_conv_branch', 'worktree_intent_branch',
       'worktree_lock_base', 'worktree_job_id', 'worktree_path', 'worktree_branch',
-      'worktree_repo', 'worktree_lock_all', 'worktree_verify_owner', 'worktree_verify_slot', 'intent_id',
+      'worktree_repo', 'worktree_base', 'worktree_lock_all', 'worktree_verify_owner', 'worktree_verify_slot', 'intent_id',
     ]) {
       if (routing[key]) listedCtx[key] = routing[key];
     }
@@ -256,6 +256,18 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       const f = path.join(stateDir, 'job-worktrees.json');
       return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : { slots: {} };
     },
+    readIntentCommits: () => {
+      const f = path.join(stateDir, 'intent-commits.json');
+      return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : { repos: {} };
+    },
+    recordTestIntentCommit: (sha, rec) => {
+      const f = path.join(stateDir, 'intent-commits.json');
+      const data = existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : { repos: {} };
+      const key = realpathSync(repo).replace(/\\/g, '/').toLowerCase();
+      if (!data.repos[key]) data.repos[key] = { repo, commits: {} };
+      data.repos[key].commits[sha] = { merged_at: new Date().toISOString(), ...rec };
+      writeFileSync(f, JSON.stringify(data, null, 2));
+    },
   };
 }
 
@@ -380,9 +392,10 @@ test('intent-merge #2: commit audit hard gate blocks unverified commit, unattrib
     verification_status: 'unreviewed',
     context: { owner: sessionId, write: true, task: 'unreviewed sneak', routing: {} },
   });
-  injectCommitOnBranch('intent/bbbb2222/I1', `${unrevJobId}: unreviewed sneak commit`, (dir) => {
+  const unrevSha = injectCommitOnBranch('intent/bbbb2222/I1', `${unrevJobId}: unreviewed sneak commit`, (dir) => {
     writeFileSync(path.join(dir, 'src', 'sneak-unrev.txt'), 'unreviewed!\n');
   });
+  h.recordTestIntentCommit(unrevSha, { job_id: unrevJobId, intent_id: 'I1', intent_branch: 'intent/bbbb2222/I1' });
 
   const revI1 = await h.reviewJob(jobI1.jobId, 'verified', 'I1 verified');
   assert.match(revI1.next, /提交审计未通过|未核验/);
@@ -425,9 +438,10 @@ test('intent-merge #2: commit audit hard gate blocks unverified commit, unattrib
     writeFileSync(path.join(cwd, 'src', 'allowed.txt'), 'allowed-v2\n');
   });
   // Inject a commit attributed to jobI3 that deletes src/protected.txt (outside jobI3's scope!)
-  injectCommitOnBranch('intent/bbbb2222/I3', `${jobI3.jobId}: accidental out-of-scope deletion`, (dir) => {
+  const delSha = injectCommitOnBranch('intent/bbbb2222/I3', `${jobI3.jobId}: accidental out-of-scope deletion`, (dir) => {
     rmSync(path.join(dir, 'src', 'protected.txt'));
   });
+  h.recordTestIntentCommit(delSha, { job_id: jobI3.jobId, intent_id: 'I3', intent_branch: 'intent/bbbb2222/I3' });
 
   const revI3 = await h.reviewJob(jobI3.jobId, 'verified', 'I3 verified');
   assert.match(revI3.next, /unexpected_deletions|超出 scope/);
@@ -446,9 +460,9 @@ test('intent-merge #2: commit audit hard gate blocks unverified commit, unattrib
   const slot1 = await acquireJobWorktree({ repo: unitRepo, convBranch: conv.branch, baseCommit: ensured.head, jobBranch: 'job/cccc3333/j1', existingSlots: [] });
   const slot2 = await acquireJobWorktree({ repo: unitRepo, convBranch: conv.branch, baseCommit: ensured.head, jobBranch: 'job/cccc3333/j2', existingSlots: [slot1] });
   writeFileSync(path.join(slot1.path, 'src', 'a.txt'), 'a-from-j1\n');
-  commitAll(slot1.path, 'job-p1: update a');
+  const shaP1 = commitAll(slot1.path, 'job-p1: update a');
   writeFileSync(path.join(slot2.path, 'src', 'b.txt'), 'b-from-j2\n');
-  commitAll(slot2.path, 'job-p2: update b');
+  const shaP2 = commitAll(slot2.path, 'job-p2: update b');
 
   const m1 = await mergeJobToIntent({ repo: unitRepo, intentBranch: ensured.branch, jobPath: slot1.path, jobBranch: slot1.branch, jobId: 'job-p1', jobBase: slot1.base, scope: ['src/a.txt'] });
   const m2 = await mergeJobToIntent({ repo: unitRepo, intentBranch: ensured.branch, jobPath: slot2.path, jobBranch: slot2.branch, jobId: 'job-p2', jobBase: slot2.base, scope: ['src/b.txt'] });
@@ -457,15 +471,19 @@ test('intent-merge #2: commit audit hard gate blocks unverified commit, unattrib
   assert.equal(m2.fast_forward, false, 'second parallel job produces a conductor 2-parent merge commit');
 
   const jobsById = new Map([
-    ['job-p1', { job_id: 'job-p1', status: 'completed', write: true, verification_status: 'verified', scope: ['src/a.txt'], cwd: unitRepo }],
-    ['job-p2', { job_id: 'job-p2', status: 'completed', write: true, verification_status: 'verified', scope: ['src/b.txt'], cwd: unitRepo }],
+    ['job-p1', { job_id: 'job-p1', status: 'completed', write: true, verification_status: 'verified', intent_id: 'I1', scope: ['src/a.txt'], cwd: unitRepo }],
+    ['job-p2', { job_id: 'job-p2', status: 'completed', write: true, verification_status: 'verified', intent_id: 'I1', scope: ['src/b.txt'], cwd: unitRepo }],
   ]);
-  const auditOk = await auditIntentCommits(unitRepo, 'main', ensured.branch, { jobsById });
+  const commitAttribution = {
+    [shaP1]: { job_id: 'job-p1', intent_id: 'I1' },
+    [shaP2]: { job_id: 'job-p2', intent_id: 'I1' },
+  };
+  const auditOk = await auditIntentCommits(unitRepo, 'main', ensured.branch, { jobsById, commitAttribution, allowedIntents: ['I1'] });
   assert.equal(auditOk.ok, true, `legitimate conductor merge commit must pass audit, got: ${JSON.stringify(auditOk)}`);
 
   // If job-p2 is unverified, conductor merge commit + job-p2 commit must BOTH be caught
   jobsById.get('job-p2').verification_status = 'unreviewed';
-  const auditFailUnrev = await auditIntentCommits(unitRepo, 'main', ensured.branch, { jobsById });
+  const auditFailUnrev = await auditIntentCommits(unitRepo, 'main', ensured.branch, { jobsById, commitAttribution, allowedIntents: ['I1'] });
   assert.equal(auditFailUnrev.ok, false);
   assert.equal(auditFailUnrev.reason, 'unverified_commits');
 
@@ -481,7 +499,7 @@ test('intent-merge #2: commit audit hard gate blocks unverified commit, unattrib
   git(unitRepo, 'worktree', 'remove', '--force', forgeWt);
   const forgedCommit = git(unitRepo, 'commit-tree', forgedTree, '-p', p1Sha, '-p', p2Sha, '-m', '合并任务 job-p2（forged）').trim();
   git(unitRepo, 'update-ref', 'refs/heads/intent/cccc3333/I9', forgedCommit);
-  const auditForged = await auditIntentCommits(unitRepo, 'main', 'intent/cccc3333/I9', { jobsById });
+  const auditForged = await auditIntentCommits(unitRepo, 'main', 'intent/cccc3333/I9', { jobsById, commitAttribution, allowedIntents: ['I1'] });
   assert.equal(auditForged.ok, false, 'forged conductor merge commit with extra edits must be rejected');
   assert.equal(auditForged.reason, 'unattributed_commits');
 });
@@ -576,6 +594,8 @@ test('intent-merge #4: main checkout dirty overlap stops without overwriting use
     baseBranch: 'main',
     intentId: 'I1',
     jobsById: new Map([[jobA.jobId, { job_id: jobA.jobId, status: 'completed', write: true, verification_status: 'verified', scope: ['src/a.txt'], cwd: repo }]]),
+    commitAttribution: { [jobA.job.worktree_commit]: { job_id: jobA.jobId, intent_id: 'I1' } },
+    allowedIntents: ['I1'],
   });
   assert.equal(stagedRes.status, 'blocked');
   assert.equal(stagedRes.reason, 'staged_changes');
@@ -734,8 +754,545 @@ test('intent-merge #6: legacy path without intent_id keeps conv/<tag> behavior u
   const mergedRes = await mergeIntentToMain({
     repo: repoState, intentBranch: ensured2.branch, baseBranch: 'main', intentId: 'I1',
     jobsById: new Map([['job-s1', { job_id: 'job-s1', status: 'completed', write: true, verification_status: 'verified', scope: ['src/a.txt'], cwd: repoState }]]),
+    commitAttribution: { [sha]: { job_id: 'job-s1', intent_id: 'I1' } },
+    allowedIntents: ['I1'],
   });
   assert.equal(mergedRes.status, 'merged');
   const snapAfter = await buildSessionIntents({ sessionId: 'session-99990000-0', stateDirectory: sd2, jobs: mockJobs, activeQuestions: [] });
   assert.equal(snapAfter.intents[0].state, 'done', 'once intent branch is merged & deleted, state must become done');
+});
+
+// ============================================================================
+// 上线前审查 8 条必须修的回归反例测试（第 4 条在 runner/test_codex_runner.py）
+// ============================================================================
+
+test('must-fix #1: spoofed commit subject with verified job_id is rejected by trusted SHA attribution and worktree_commit mismatch blocks merge', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('mustfix1-spoof-subject');
+  const sessionId = 'session-1111aaaa-mf1';
+  const log = [userEvent('做任务1，再做任务2，再做任务3')];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做任务1', tag: '任务1' }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做任务2', tag: '任务2' }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做任务3', tag: '任务3' }, h.exec);
+
+  // J1 on I1 is verified and merges cleanly into main.
+  const jobVerified = await h.runAndCompleteWrite({
+    intent_id: 'I1',
+    task: '更新 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-verified-by-j1\n');
+  });
+  await h.reviewJob(jobVerified.jobId, 'verified', 'J1 verified');
+
+  // J2 on I2 spoofs its commit subject with J1's verified job_id! J2 itself remains unreviewed.
+  let spoofedSha = '';
+  h.pendingHandlers.push(async ({ job, cwd, commit }) => {
+    writeFileSync(path.join(cwd, 'src', 'b.txt'), 'b-spoofed-unverified\n');
+    spoofedSha = commit(`${jobVerified.jobId}: spoofed commit impersonating verified job`);
+    job.worktree_commit = spoofedSha;
+    job.status = 'completed';
+    job.execution_status = 'completed';
+  });
+  const startedJ2 = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    intent_id: 'I2',
+    task: '修改 src/b.txt',
+    scope: ['src/b.txt'],
+    acceptance: ['改动生效'],
+  }, h.exec);
+  await h.tools.get('codex_status').execute({ job_id: startedJ2.job_id, wait_seconds: 0 }, h.exec);
+
+  // Verify conductor persisted trusted SHA attribution pointing to J2 (NOT spoofed J1).
+  const persistedRepos = Object.values(h.readIntentCommits().repos ?? {});
+  const repoAttr = persistedRepos[0]?.commits ?? {};
+  assert.equal(repoAttr[spoofedSha]?.job_id, startedJ2.job_id, 'conductor must persist trusted SHA -> real job_id attribution');
+  assert.equal(repoAttr[spoofedSha]?.intent_id, 'I2');
+
+  // Audit I2 directly: must NOT trust the spoofed subject claiming jobVerified.jobId!
+  const jobsById = new Map([
+    [jobVerified.jobId, { job_id: jobVerified.jobId, status: 'completed', write: true, verification_status: 'verified', intent_id: 'I1', scope: ['src/a.txt'], cwd: repo }],
+    [startedJ2.job_id, { job_id: startedJ2.job_id, status: 'completed', write: true, verification_status: 'unreviewed', intent_id: 'I2', scope: ['src/b.txt'], cwd: repo }],
+  ]);
+  const auditRes = await auditIntentCommits(repo, 'main', 'intent/1111aaaa/I2', {
+    jobsById,
+    commitAttribution: repoAttr,
+    allowedIntents: ['I2'],
+  });
+  assert.equal(auditRes.ok, false, 'auditIntentCommits must reject commit spoofing another verified job_id in subject');
+  assert.equal(auditRes.reason, 'unverified_commits');
+  assert.equal(auditRes.unverified[0]?.job_id, startedJ2.job_id);
+
+  // Sub-case: jobTip != runner worktree_commit (or missing worktree_commit) must be refused and slot retained.
+  h.pendingHandlers.push(async ({ job, cwd, commit }) => {
+    writeFileSync(path.join(cwd, 'src', 'allowed.txt'), 'unreported-self-commit\n');
+    commit(`${job.job_id}: self commit without worktree_commit`);
+    job.worktree_commit = undefined; // runner failed to report worktree_commit
+    job.status = 'completed';
+    job.execution_status = 'completed';
+  });
+  const startedJ3 = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    intent_id: 'I3',
+    task: '修改 src/allowed.txt',
+    scope: ['src/allowed.txt'],
+    acceptance: ['改动生效'],
+  }, h.exec);
+  await h.tools.get('codex_status').execute({ job_id: startedJ3.job_id, wait_seconds: 0 }, h.exec);
+
+  assert.equal(Number(git(repo, 'rev-list', '--count', 'main..refs/heads/intent/1111aaaa/I3').trim()), 0,
+    'intent branch I3 must NOT accept commits when worktree_commit is missing/mismatched');
+  const slotJ3 = Object.values(h.readJobWorktrees().slots).find((s) => s.job_id === startedJ3.job_id);
+  assert.ok(slotJ3, 'slot must be retained on commit_mismatch');
+  assert.equal(slotJ3.status, 'merge_error');
+});
+
+test('must-fix #2: mergeJobToIntent rejects git reset --hard HEAD~1 + new commit instead of silently overwriting prior intent commit', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('mustfix2-reset-overwrite');
+  const sessionId = 'session-2222bbbb-mf2';
+  const log = [userEvent('实现功能X的两个步骤')];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '实现功能X的两个步骤', tag: '功能X' }, h.exec);
+
+  // J1 creates src/from-j1.txt and merges into intent/2222bbbb/I1 (commit C1).
+  const job1 = await h.runAndCompleteWrite({
+    intent_id: 'I1',
+    task: '创建 src/from-j1.txt',
+    scope: ['src/from-j1.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'from-j1.txt'), 'precious-j1-work\n');
+  });
+  const headAfterJ1 = git(repo, 'rev-parse', 'refs/heads/intent/2222bbbb/I1').trim();
+  assert.equal(headAfterJ1, job1.job.worktree_commit);
+
+  // J2 starts at jobBase == intentHead == C1, but executor runs `git reset --hard HEAD~1` and commits C2 (losing C1!).
+  h.pendingHandlers.push(async ({ job, cwd, commit }) => {
+    git(cwd, 'reset', '--hard', 'HEAD~1');
+    writeFileSync(path.join(cwd, 'src', 'from-j2.txt'), 'j2-after-reset\n');
+    const c2 = commit(`${job.job_id}: commit after reset`);
+    job.worktree_commit = c2;
+    job.status = 'completed';
+    job.execution_status = 'completed';
+  });
+  const startedJ2 = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    intent_id: 'I1',
+    task: '创建 src/from-j2.txt',
+    scope: ['src/from-j2.txt'],
+    acceptance: ['创建文件'],
+  }, h.exec);
+  await h.tools.get('codex_status').execute({ job_id: startedJ2.job_id, wait_seconds: 0 }, h.exec);
+
+  // Intent branch MUST still point to C1 and retain src/from-j1.txt!
+  assert.equal(git(repo, 'rev-parse', 'refs/heads/intent/2222bbbb/I1').trim(), headAfterJ1,
+    'intent branch must NOT be overwritten by a rewritten history commit');
+  assert.equal(git(repo, 'show', 'refs/heads/intent/2222bbbb/I1:src/from-j1.txt'), 'precious-j1-work\n');
+  const slotJ2 = Object.values(h.readJobWorktrees().slots).find((s) => s.job_id === startedJ2.job_id);
+  assert.ok(slotJ2, 'rewritten-history slot must be retained');
+  assert.equal(slotJ2.status, 'merge_error');
+});
+
+test('must-fix #3: codex_intent relink rejects moving job with unmerged intent commits, and auditIntentCommits blocks relinked/dropped intent commits', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('mustfix3-relink-bypass');
+  const sessionId = 'session-3333cccc-mf3';
+  const log = [userEvent('做目的A，也做目的B，后来取消目的B')];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做目的A', tag: '目的A' }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做目的B', tag: '目的B' }, h.exec);
+
+  const initialMainHead = git(repo, 'rev-parse', 'main').trim();
+
+  // J1 and J2 both merge commits into I1's intent branch; J2 is NOT verified!
+  const job1 = await h.runAndCompleteWrite({
+    intent_id: 'I1',
+    task: '更新 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-j1\n');
+  });
+  const job2 = await h.runAndCompleteWrite({
+    intent_id: 'I1',
+    task: '更新 src/b.txt（未核验）',
+    scope: ['src/b.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'b.txt'), 'b-unverified-from-j2\n');
+  });
+
+  // Attempting to relink J2 (whose commit is already merged into unmerged intent/3333cccc/I1) to I2 MUST fail!
+  await assert.rejects(
+    () => h.tools.get('codex_intent').execute({ action: 'relink', job_id: job2.jobId, intent_id: 'I2' }, h.exec),
+    /已有提交.*并入.*尚未合并|拒绝改挂/,
+    'relink must refuse moving a job whose commits are already on an unmerged intent branch',
+  );
+
+  // Defense-in-depth: even if session-intents.json is externally edited to relink J2 -> I2 and I2 is dropped,
+  // verifying J1 MUST NOT let J2's commit into main!
+  const intentsFile = path.join(stateDir, 'session-intents.json');
+  const rawIntents = JSON.parse(readFileSync(intentsFile, 'utf8'));
+  rawIntents[sessionId].job_links[job2.jobId] = 'I2';
+  writeFileSync(intentsFile, JSON.stringify(rawIntents, null, 2));
+  await h.tools.get('codex_intent').execute({ action: 'drop', intent_id: 'I2', quote: '后来取消目的B' }, h.exec);
+
+  // Even if J2 were marked verified on dropped I2, auditIntentCommits must still reject J2's commit during I1 merge!
+  await h.reviewJob(job2.jobId, 'verified', 'even if verified on dropped I2');
+  const rev1 = await h.reviewJob(job1.jobId, 'verified', 'J1 verified');
+  assert.match(rev1.next, /提交审计未通过|不在允许集合|已作废/);
+  assert.equal(git(repo, 'rev-parse', 'main').trim(), initialMainHead, 'main must NOT advance when I1 branch contains commit from dropped/relinked I2');
+  assert.equal(readFileSync(path.join(repo, 'src', 'b.txt'), 'utf8'), 'b-initial\n');
+});
+
+test('must-fix #5: mergeIntentGate checks transitive depends_on (I3->I2->I1) and rejects dependency cycles', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('mustfix5-transitive-deps');
+  const sessionId = 'session-5555dddd-mf5';
+  const log = [userEvent('先做底盘I1，再查文档I2，最后做上层I3')];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '先做底盘I1', tag: '底盘I1' }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '再查文档I2', tag: '查文档I2', depends_on: ['I1'] }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '最后做上层I3', tag: '上层I3', depends_on: ['I2'] }, h.exec);
+
+  const initialMainHead = git(repo, 'rev-parse', 'main').trim();
+
+  // I1 has an unverified write job (not merged to main).
+  const jobI1 = await h.runAndCompleteWrite({
+    intent_id: 'I1',
+    task: '底盘改动 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-I1-unverified\n');
+  });
+
+  // I2 only has a completed read-only job (no intent branch of its own!).
+  const roJobId = '20261206-180500-ro0002';
+  h.jobs.set(roJobId, {
+    job_id: roJobId,
+    cwd: repo,
+    scope: [],
+    status: 'completed',
+    execution_status: 'completed',
+    verification_status: 'verified',
+    context: { owner: sessionId, write: false, intent_id: 'I2', task: 'read-only check', routing: { intent_id: 'I2' } },
+  });
+
+  // I3 has a verified write job.
+  const jobI3 = await h.runAndCompleteWrite({
+    intent_id: 'I3',
+    task: '上层改动 src/b.txt',
+    scope: ['src/b.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'b.txt'), 'b-from-I3\n');
+  });
+
+  // Verify I3 while transitive dep I1 is still unverified -> I3 MUST be blocked!
+  const revI3 = await h.reviewJob(jobI3.jobId, 'verified', 'I3 verified');
+  assert.match(revI3.next, /依赖的前置目的.*I1.*尚未并入主线/, `I3 must wait for transitive dep I1, got: ${revI3.next}`);
+  assert.equal(git(repo, 'rev-parse', 'main').trim(), initialMainHead, 'main must NOT merge I3 while transitive dep I1 is unverified');
+  assert.equal(readFileSync(path.join(repo, 'src', 'b.txt'), 'utf8'), 'b-initial\n');
+
+  // Cycle detection: introduce I1 -> I3 cycle in session-intents.json and attempt to verify I1 -> must reject!
+  const intentsFile = path.join(stateDir, 'session-intents.json');
+  const raw = JSON.parse(readFileSync(intentsFile, 'utf8'));
+  raw[sessionId].intents.find((i) => i.id === 'I1').depends_on = ['I3'];
+  writeFileSync(intentsFile, JSON.stringify(raw, null, 2));
+
+  const revI1Cycle = await h.reviewJob(jobI1.jobId, 'verified', 'I1 verified under cycle');
+  assert.match(revI1Cycle.next, /循环依赖/, `cyclic depends_on must be rejected with clear reason, got: ${revI1Cycle.next}`);
+  assert.equal(git(repo, 'rev-parse', 'main').trim(), initialMainHead, 'main must NOT advance on cyclic depends_on');
+});
+
+test('must-fix #6: mergeIntentGate blocks unsuperseded failed write job on current intent and unblocks after continuation passes or relink', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('mustfix6-failed-write');
+  const sessionId = 'session-6666eeee-mf6';
+  const log = [userEvent('实现模块A，顺便预留模块B')];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '实现模块A', tag: '模块A' }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '预留模块B', tag: '模块B' }, h.exec);
+
+  const initialMainHead = git(repo, 'rev-parse', 'main').trim();
+
+  // J1 succeeds on I1 (merges into intent/6666eeee/I1).
+  const job1 = await h.runAndCompleteWrite({
+    intent_id: 'I1',
+    task: '模块A 第一部分 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-part1\n');
+  });
+
+  // J2 on I1 fails with zero diff (so slot recycles cleanly to idle, no blocking slot remains).
+  h.pendingHandlers.push(async ({ job }) => {
+    job.status = 'failed';
+    job.execution_status = 'failed';
+  });
+  const startedFail = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    intent_id: 'I1',
+    task: '模块A 第二部分 src/b.txt',
+    scope: ['src/b.txt'],
+    acceptance: ['第二部分完成'],
+  }, h.exec);
+  await h.tools.get('codex_status').execute({ job_id: startedFail.job_id, wait_seconds: 0 }, h.exec);
+
+  // Verify J1 -> I1 MUST NOT merge because J2 failed and has no passing continuation!
+  const rev1 = await h.reviewJob(job1.jobId, 'verified', 'part1 verified');
+  assert.match(rev1.next, /失败.*续接单替代/, `unsuperseded failed write must block merge, got: ${rev1.next}`);
+  assert.match(rev1.next, /codex_continue/);
+  assert.match(rev1.next, /relink/);
+  assert.match(rev1.next, /drop/);
+  assert.equal(git(repo, 'rev-parse', 'main').trim(), initialMainHead, 'half-finished I1 must NOT merge into main');
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-initial\n');
+
+  // Unblock via relinking the failed (unmerged) job away to I2 -> relink succeeds and I1 can now merge!
+  const relinked = await h.tools.get('codex_intent').execute({
+    action: 'relink',
+    job_id: startedFail.job_id,
+    intent_id: 'I2',
+  }, h.exec);
+  assert.equal(relinked.intent_id, 'I2');
+
+  const mergeAfterRelink = await h.tools.get('codex_worktree').execute({ action: 'merge' }, h.exec);
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-part1\n',
+    `I1 must merge once failed write job is relinked away: ${JSON.stringify(mergeAfterRelink)}`);
+
+  // Also verify superseding a failed write job with a passing continuation unblocks merge on I2!
+  const contJob = await h.runAndCompleteWrite({
+    intent_id: 'I2',
+    task: '续接修复模块B src/b.txt',
+    scope: ['src/b.txt'],
+  }, ({ job, cwd }) => {
+    job.parent_job_id = startedFail.job_id;
+    writeFileSync(path.join(cwd, 'src', 'b.txt'), 'b-fixed-by-continuation\n');
+  });
+  const revCont = await h.reviewJob(contJob.jobId, 'verified', 'continuation fixed and verified');
+  assert.match(revCont.next, /自动合并回/, `passing continuation must supersede failed parent and allow merge, got: ${revCont.next}`);
+  assert.equal(readFileSync(path.join(repo, 'src', 'b.txt'), 'utf8'), 'b-fixed-by-continuation\n');
+});
+
+test('must-fix #7: orphan recovery restores intent_id/intent_branch and mergeSlotToTarget falls back or errors on conflict', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('mustfix7-orphan-recovery');
+  const sessionId = 'session-7777ffff-mf7';
+  const log = [userEvent('做目的1，做目的2')];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做目的1', tag: '目的1' }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做目的2', tag: '目的2' }, h.exec);
+
+  // 7a: Start write job J1 on I1 (keep it running with a commit prepared in slot).
+  let j1Commit = '';
+  h.pendingHandlers.push(async ({ job, cwd, commit }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-orphan-recovered\n');
+    j1Commit = commit(`${job.job_id}: orphan test edit`);
+  });
+  const started1 = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    intent_id: 'I1',
+    task: '修改 src/a.txt',
+    scope: ['src/a.txt'],
+    acceptance: ['修改生效'],
+  }, h.exec);
+  const job1 = h.jobs.get(started1.job_id);
+  const jwtFile = path.join(stateDir, 'job-worktrees.json');
+
+  // Simulate orphan:runner_unavailable state (missing intent_id & intent_branch & job_id).
+  const rawSlots1 = JSON.parse(readFileSync(jwtFile, 'utf8'));
+  const slotKey1 = Object.keys(rawSlots1.slots)[0];
+  rawSlots1.slots[slotKey1] = {
+    ...rawSlots1.slots[slotKey1],
+    status: 'retained',
+    owner: `orphan-${rawSlots1.slots[slotKey1].slot_id}`,
+    job_id: null,
+    worktree_job_id: null,
+    intent_id: null,
+    intent_branch: null,
+    retained_reason: 'orphan:runner_unavailable',
+  };
+  writeFileSync(jwtFile, JSON.stringify(rawSlots1, null, 2));
+
+  // Reconcile while J1 is still running -> must recover in_use WITH intent_id & intent_branch!
+  await h.tools.get('codex_worktree').execute({ action: 'status' }, h.exec);
+  const recovered1 = h.readJobWorktrees().slots[slotKey1];
+  assert.equal(recovered1.status, 'in_use');
+  assert.equal(recovered1.intent_id, 'I1', 'orphan recovery must restore intent_id');
+  assert.equal(recovered1.intent_branch, 'intent/7777ffff/I1', 'orphan recovery must restore intent_branch');
+
+  // Complete J1 and settle -> must merge into intent/7777ffff/I1, NOT conv/7777ffff!
+  job1.worktree_commit = j1Commit;
+  job1.status = 'completed';
+  job1.execution_status = 'completed';
+  await h.tools.get('codex_status').execute({ job_id: started1.job_id, wait_seconds: 0 }, h.exec);
+  assert.equal(Number(git(repo, 'rev-list', '--count', 'main..refs/heads/intent/7777ffff/I1').trim()), 1,
+    'recovered write job must merge into intent branch');
+  assert.equal(Number(git(repo, 'rev-list', '--count', 'main..refs/heads/conv/7777ffff').trim()), 0,
+    'recovered intent write job must NOT leak into conv/<tag>');
+
+  // 7b: mergeSlotToTarget fallback when slot.intent_branch is empty (uses job.context.routing.worktree_intent_branch)
+  let j2Commit = '';
+  h.pendingHandlers.push(async ({ job, cwd, commit }) => {
+    writeFileSync(path.join(cwd, 'src', 'b.txt'), 'b-fallback-intent\n');
+    j2Commit = commit(`${job.job_id}: fallback intent branch`);
+    job.worktree_commit = j2Commit;
+    job.status = 'completed';
+    job.execution_status = 'completed';
+  });
+  const started2 = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    intent_id: 'I1',
+    task: '修改 src/b.txt',
+    scope: ['src/b.txt'],
+    acceptance: ['修改生效'],
+  }, h.exec);
+  const rawSlots2 = JSON.parse(readFileSync(jwtFile, 'utf8'));
+  const slotKey2 = Object.keys(rawSlots2.slots).find((k) => rawSlots2.slots[k].job_id === started2.job_id);
+  rawSlots2.slots[slotKey2].intent_branch = null;
+  rawSlots2.slots[slotKey2].intent_id = null;
+  writeFileSync(jwtFile, JSON.stringify(rawSlots2, null, 2));
+
+  await h.tools.get('codex_status').execute({ job_id: started2.job_id, wait_seconds: 0 }, h.exec);
+  assert.equal(Number(git(repo, 'rev-list', '--count', 'main..refs/heads/intent/7777ffff/I1').trim()), 2,
+    'fallback to job routing.worktree_intent_branch must merge into intent branch');
+  assert.equal(Number(git(repo, 'rev-list', '--count', 'main..refs/heads/conv/7777ffff').trim()), 0,
+    'fallback must NOT merge into conv/<tag>');
+
+  // 7c: mergeSlotToTarget conflict when slot.intent_branch != job.context.routing.worktree_intent_branch
+  h.pendingHandlers.push(async ({ job, cwd, commit }) => {
+    writeFileSync(path.join(cwd, 'src', 'allowed.txt'), 'allowed-conflict\n');
+    job.worktree_commit = commit(`${job.job_id}: conflicting intent branch`);
+    job.status = 'completed';
+    job.execution_status = 'completed';
+  });
+  const started3 = await h.tools.get('codex_run').execute({
+    write: true,
+    cwd: repo,
+    intent_id: 'I1',
+    task: '修改 src/allowed.txt',
+    scope: ['src/allowed.txt'],
+    acceptance: ['修改生效'],
+  }, h.exec);
+  const rawSlots3 = JSON.parse(readFileSync(jwtFile, 'utf8'));
+  const slotKey3 = Object.keys(rawSlots3.slots).find((k) => rawSlots3.slots[k].job_id === started3.job_id);
+  rawSlots3.slots[slotKey3].intent_branch = 'intent/7777ffff/I2';
+  writeFileSync(jwtFile, JSON.stringify(rawSlots3, null, 2));
+
+  await h.tools.get('codex_status').execute({ job_id: started3.job_id, wait_seconds: 0 }, h.exec);
+  const afterConflict3 = h.readJobWorktrees().slots[slotKey3];
+  assert.equal(afterConflict3.status, 'merge_error', 'conflicting slot vs job intent_branch must fail with merge_error and retain slot');
+  assert.equal(Number(git(repo, 'rev-list', '--count', 'main..refs/heads/intent/7777ffff/I1').trim()), 2);
+
+  // 7d: Verification orphan recovery restores intent_id and intent_branch too.
+  const verifyJobId = '20261206-180777-ver001';
+  const verifySlotPath = afterConflict3.path;
+  h.jobs.set(verifyJobId, {
+    job_id: verifyJobId,
+    cwd: verifySlotPath,
+    status: 'running',
+    execution_status: 'running',
+    context: {
+      owner: sessionId,
+      write: false,
+      verification_of: started1.job_id,
+      routing: {
+        worktree_path: verifySlotPath,
+        worktree_verify_owner: 'v-orphan-test',
+        worktree_conv_branch: 'conv/7777ffff',
+        worktree_intent_branch: 'intent/7777ffff/I1',
+        intent_id: 'I1',
+      },
+    },
+  });
+  const rawSlots4 = JSON.parse(readFileSync(jwtFile, 'utf8'));
+  rawSlots4.slots[slotKey3] = {
+    ...rawSlots4.slots[slotKey3],
+    status: 'retained',
+    owner: `orphan-${rawSlots4.slots[slotKey3].slot_id}`,
+    job_id: null,
+    worktree_job_id: null,
+    intent_id: null,
+    intent_branch: null,
+    verify_job_ids: [],
+    retained_reason: 'orphan:runner_unavailable',
+  };
+  writeFileSync(jwtFile, JSON.stringify(rawSlots4, null, 2));
+
+  await h.tools.get('codex_worktree').execute({ action: 'status' }, h.exec);
+  const recoveredVerify = h.readJobWorktrees().slots[slotKey3];
+  assert.equal(recoveredVerify.status, 'verifying');
+  assert.equal(recoveredVerify.intent_id, 'I1', 'verify orphan recovery must restore intent_id');
+  assert.equal(recoveredVerify.intent_branch, 'intent/7777ffff/I1', 'verify orphan recovery must restore intent_branch');
+});
+
+test('must-fix #8: ensureIntentBranch filters dropped deps; drop preserves branch, warns on contaminated downstream, and audit rejects dropped commits', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('mustfix8-dropped-deps');
+  const sessionId = 'session-8888aaaa-mf8';
+  const log = [userEvent('做前置I1，再做后置I2和I3，后来取消I1')];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做前置I1', tag: '前置I1' }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做后置I2', tag: '后置I2', depends_on: ['I1'] }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '做后置I2和I3', tag: '后置I3', depends_on: ['I1'] }, h.exec);
+
+  // J1 commits to I1 (unmerged).
+  const job1 = await h.runAndCompleteWrite({
+    intent_id: 'I1',
+    task: '前置改动 src/a.txt',
+    scope: ['src/a.txt'],
+  }, ({ cwd }) => {
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-dropped-I1\n');
+  });
+
+  // I3 branches BEFORE I1 is dropped -> I3's branch contains I1's commit!
+  const job3 = await h.runAndCompleteWrite({
+    intent_id: 'I3',
+    task: '基于I1改动 src/allowed.txt',
+    scope: ['src/allowed.txt'],
+  }, ({ cwd }) => {
+    assert.equal(readFileSync(path.join(cwd, 'src', 'a.txt'), 'utf8'), 'a-from-dropped-I1\n');
+    writeFileSync(path.join(cwd, 'src', 'allowed.txt'), 'allowed-from-I3\n');
+  });
+
+  // Drop I1: must NOT delete intent/8888aaaa/I1, and MUST warn that downstream I3 already contains I1's commits!
+  const dropRes = await h.tools.get('codex_intent').execute({
+    action: 'drop',
+    intent_id: 'I1',
+    quote: '后来取消I1',
+  }, h.exec);
+  assert.equal(gitOk(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/intent/8888aaaa/I1'), true,
+    'drop must NOT delete the dropped intent branch');
+  assert.ok(Array.isArray(dropRes.affected_downstream_branches) && dropRes.affected_downstream_branches.some((d) => d.intent_id === 'I3'),
+    `drop receipt must list contaminated downstream branch I3, got: ${JSON.stringify(dropRes)}`);
+  assert.match(dropRes.warning || dropRes.note || '', /I3/);
+
+  // 8a: Now dispatch I2 (depends_on dropped I1) AFTER I1 is dropped -> ensureIntentBranch must filter dropped I1 and cut from main!
+  const job2 = await h.runAndCompleteWrite({
+    intent_id: 'I2',
+    task: '独立改动 src/b.txt',
+    scope: ['src/b.txt'],
+  }, ({ cwd }) => {
+    assert.equal(readFileSync(path.join(cwd, 'src', 'a.txt'), 'utf8'), 'a-initial\n',
+      'I2 must branch from main, NOT from dropped I1');
+    writeFileSync(path.join(cwd, 'src', 'b.txt'), 'b-from-clean-I2\n');
+  });
+
+  // Verify I2 -> I2 must merge cleanly into main WITHOUT dropped I1's changes!
+  const rev2 = await h.reviewJob(job2.jobId, 'verified', 'I2 verified cleanly');
+  assert.match(rev2.next, /自动合并回/, `clean I2 depending on dropped I1 must merge into main, got: ${rev2.next}`);
+  assert.equal(readFileSync(path.join(repo, 'src', 'b.txt'), 'utf8'), 'b-from-clean-I2\n');
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-initial\n', 'dropped I1 code must NOT enter main');
+
+  // 8b: Verify J1 and J3 -> I3 contains dropped I1's commit, so auditIntentCommits MUST reject I3!
+  const mainBeforeI3 = git(repo, 'rev-parse', 'main').trim();
+  await h.reviewJob(job1.jobId, 'verified', 'even if J1 verified');
+  const rev3 = await h.reviewJob(job3.jobId, 'verified', 'I3 verified');
+  assert.match(rev3.next, /提交审计未通过|不在允许集合|已作废/, `I3 containing dropped I1 commit must be rejected by audit, got: ${rev3.next}`);
+  assert.equal(git(repo, 'rev-parse', 'main').trim(), mainBeforeI3, 'main must NOT accept contaminated I3 with dropped I1 commits');
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-initial\n');
 });
