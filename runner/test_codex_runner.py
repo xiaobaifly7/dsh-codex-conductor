@@ -11657,6 +11657,87 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertIn("worktree_commit_error", res_rst, f"HEAD not descending from worktree_base must be rejected: {res_rst}")
         self.assertNotIn("worktree_commit", res_rst)
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_autoresolve_self_committed_merge_allows_main_deletions_and_blocks_new_deletions(self):
+        def git_in(cwd, *argv):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        def setup_conflict_merge_repo(name):
+            repo = self.tmp / name
+            repo.mkdir(parents=True)
+            (repo / "shared.txt").write_text("base\n", "utf-8")
+            (repo / "obsolete_on_main.txt").write_text("old\n", "utf-8")
+            (repo / "protected.txt").write_text("keep\n", "utf-8")
+            git_in(repo, "init", "-q", "-b", "main")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "base")
+            git_in(repo, "checkout", "-q", "-b", "job/ar/res1")
+            (repo / "shared.txt").write_text("from-intent\n", "utf-8")
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "intent edit")
+            base_sha = git_in(repo, "rev-parse", "HEAD")
+            git_in(repo, "checkout", "-q", "main")
+            (repo / "shared.txt").write_text("from-main\n", "utf-8")
+            (repo / "obsolete_on_main.txt").unlink()
+            git_in(repo, "add", "-A")
+            git_in(repo, "commit", "-q", "-m", "main edit and delete obsolete")
+            git_in(repo, "checkout", "-q", "job/ar/res1")
+            subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-edit", "main"],
+                capture_output=True, text=True,
+            )
+            return repo, base_sha
+
+        repo_ok, base_ok = setup_conflict_merge_repo("ar-merge-main-del-ok")
+        (repo_ok / "shared.txt").write_text("from-main\nfrom-intent\n", "utf-8")
+        git_in(repo_ok, "add", "-A")
+        git_in(repo_ok, "commit", "-q", "-m", "resolve conflict with main")
+        head_ok = git_in(repo_ok, "rev-parse", "HEAD")
+        run_dir_ok = self.tmp / "20261206-193001-arok"
+        run_dir_ok.mkdir(parents=True, exist_ok=True)
+        ctx_ok = {
+            "owner": "session-ar",
+            "task": "Resolve conflict with main",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_ok),
+                "worktree_base": base_ok,
+                "worktree_branch": "job/ar/res1",
+                "auto_resolve": True,
+            },
+        }
+        res_ok = {"status": "completed", "cwd": str(repo_ok), "scope": ["shared.txt"]}
+        self.runner.commit_worktree(ctx_ok, run_dir_ok, res_ok)
+        self.assertEqual(res_ok.get("worktree_commit"), head_ok, f"merge commit carrying main's deletion must succeed: {res_ok}")
+        self.assertNotIn("worktree_commit_error", res_ok)
+
+        repo_bad, base_bad = setup_conflict_merge_repo("ar-merge-main-del-bad")
+        (repo_bad / "shared.txt").write_text("from-main\nfrom-intent\n", "utf-8")
+        (repo_bad / "protected.txt").unlink()
+        git_in(repo_bad, "add", "-A")
+        git_in(repo_bad, "commit", "-q", "-m", "resolve conflict but accidentally delete protected")
+        run_dir_bad = self.tmp / "20261206-193002-arbad"
+        run_dir_bad.mkdir(parents=True, exist_ok=True)
+        ctx_bad = {
+            "owner": "session-ar",
+            "task": "Resolve conflict with main",
+            "write": True,
+            "routing": {
+                "worktree_path": str(repo_bad),
+                "worktree_base": base_bad,
+                "worktree_branch": "job/ar/res1",
+                "auto_resolve": True,
+            },
+        }
+        res_bad = {"status": "completed", "cwd": str(repo_bad), "scope": ["shared.txt"]}
+        self.runner.commit_worktree(ctx_bad, run_dir_bad, res_bad)
+        self.assertIn("worktree_commit_error", res_bad, f"deleting protected.txt during merge must be blocked: {res_bad}")
+        self.assertEqual(res_bad.get("unexpected_deletions"), ["protected.txt"])
+        self.assertNotIn("worktree_commit", res_bad)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

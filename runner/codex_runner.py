@@ -3100,6 +3100,37 @@ def commit_worktree(context, run_dir, result, args=None):
             if base_sha and head_sha and head_sha != base_sha:
                 raw_deleted = query("diff", "--name-only", "-z", "--diff-filter=D", "--no-renames", base_sha, head_sha)
                 deleted = [os.fsdecode(n).replace("\\", "/").lstrip("/") for n in raw_deleted.split(b"\0") if n]
+                if deleted and query("rev-list", "--merges", "-n", "1", f"{base_sha}..{head_sha}").strip():
+                    deleted_set = set(deleted)
+                    authored = set()
+                    for sha in os.fsdecode(query("rev-list", "--first-parent", "--no-merges", f"{base_sha}..{head_sha}")).splitlines():
+                        sha = sha.strip()
+                        if not sha:
+                            continue
+                        dt = query("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--diff-filter=D", "--no-renames", sha)
+                        for n in dt.split(b"\0"):
+                            if n:
+                                rel = os.fsdecode(n).replace("\\", "/").lstrip("/")
+                                if rel in deleted_set:
+                                    authored.add(rel)
+                    for msha in os.fsdecode(query("rev-list", "--first-parent", "--merges", f"{base_sha}..{head_sha}")).splitlines():
+                        msha = msha.strip()
+                        if not msha:
+                            continue
+                        parents = os.fsdecode(query("rev-list", "--parents", "-n", "1", msha)).strip().split()[1:]
+                        if len(parents) < 2:
+                            continue
+                        common = None
+                        for p in parents:
+                            pd = query("diff", "--name-only", "-z", "--diff-filter=D", "--no-renames", p, msha)
+                            pset = {os.fsdecode(n).replace("\\", "/").lstrip("/") for n in pd.split(b"\0") if n}
+                            common = pset if common is None else (common & pset)
+                            if not common:
+                                break
+                        for rel in (common or ()):
+                            if rel in deleted_set:
+                                authored.add(rel)
+                    deleted = sorted(authored)
                 unexpected = _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=args)
                 if unexpected:
                     listed = ", ".join(unexpected[:20]) + (f" 等 {len(unexpected)} 个" if len(unexpected) > 20 else "")
@@ -5639,7 +5670,10 @@ def list_jobs(args):
                          **{key: (j["context"].get("routing") or {})[key] for key in (
                             "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_intent_branch", "worktree_lock_base",
                             "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_base", "worktree_lock_all",
-                            "worktree_verify_owner", "worktree_verify_slot", "intent_id")
+                            "worktree_verify_owner", "worktree_verify_slot", "intent_id",
+                            "auto_resolve", "auto_resolve_conflict_key", "auto_resolve_kind", "auto_resolve_attempt",
+                            "auto_resolve_target_branch", "auto_resolve_source_job_id", "auto_resolve_source_slot_id",
+                            "auto_resolve_source_commit")
                             if (j["context"].get("routing") or {}).get(key)}}
              if j.get("context") else None,
              # Changed files, so the plugin can tell which unverified jobs a new task builds on: the first 50, and past
