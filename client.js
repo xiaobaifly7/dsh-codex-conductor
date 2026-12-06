@@ -1130,7 +1130,31 @@ window.__ModuleLoader__.load({
                   .flatMap(([label, key]) => resultLines(label, sessionResults[key])).join('\n')) : null))));
     }
 
-    function collectSelftest(node, http, errors, timedOut) {
+    let dockSlotRegistered = false;
+    let dockSlotError = null;
+
+    function collectLiveDock(excludeNodes = []) {
+      const liveMountedSessionIds = [];
+      const liveIntentCounts = {};
+      if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        for (const el of Array.from(document.querySelectorAll('[data-dcc-intents-dock]'))) {
+          if (excludeNodes.some((ex) => ex && (ex === el || (typeof ex.contains === 'function' && ex.contains(el))))) continue;
+          const sid = typeof el.getAttribute === 'function' ? el.getAttribute('data-dcc-intents-dock') : el?.['data-dcc-intents-dock'];
+          if (typeof sid !== 'string' || !sid) continue;
+          if (!liveMountedSessionIds.includes(sid)) liveMountedSessionIds.push(sid);
+          const chips = typeof el.querySelectorAll === 'function' ? el.querySelectorAll('.dcc-intent-chip').length : 0;
+          liveIntentCounts[sid] = chips;
+        }
+      }
+      return {
+        slotRegistered: dockSlotRegistered,
+        ...(dockSlotError ? { slotError: dockSlotError } : {}),
+        liveMountedSessionIds,
+        liveIntentCounts,
+      };
+    }
+
+    function collectSelftest(node, http, errors, timedOut, dock) {
       const headings = Array.from(node.querySelectorAll('h3'), (item) => item.textContent);
       const rows = Array.from(node.querySelectorAll('.dcc-status'));
       const value = (label) => {
@@ -1152,6 +1176,7 @@ window.__ModuleLoader__.load({
         errors: [...new Set([...errors, ...Array.from(node.querySelectorAll('.dcc-error'), (item) => item.textContent)])]
           .slice(0, 40).map((text) => Array.from(text).slice(0, 1000).join('')),
         userAgent: navigator.userAgent, origin: location.origin, timedOut,
+        dock: dock ?? collectLiveDock([node]),
       };
     }
 
@@ -1161,33 +1186,70 @@ window.__ModuleLoader__.load({
       node.inert = true;
       node.style.cssText = 'position:fixed;left:-100000px;top:0;width:960px;visibility:hidden;pointer-events:none';
       const errors = [];
-      let root, timedOut = false, finish;
+      let root, timedOut = false, finish, probeFinish;
       const finished = new Promise((resolve) => { finish = resolve; });
       const capture = (error) => errors.push(String(error?.message ?? error));
       const onError = (event) => capture(event.error ?? event.reason ?? event.message);
-      const timeout = setTimeout(() => { timedOut = true; capture('面板自检超过 30 秒。'); finish(); }, 30000);
-      signal.addEventListener('abort', finish, { once: true });
+      const onStop = () => { finish?.(); probeFinish?.(); };
+      const timeout = setTimeout(() => { timedOut = true; capture('面板自检超过 30 秒。'); onStop(); }, 30000);
+      signal.addEventListener('abort', onStop, { once: true });
       window.addEventListener('error', onError);
       window.addEventListener('unhandledrejection', onError);
       document.body.appendChild(node);
       let result;
+      let dock = collectLiveDock([node]);
       try {
         const { createRoot } = require('react-dom/client');
         class Boundary extends React.Component {
           constructor(props) { super(props); this.state = { failed: false }; }
           static getDerivedStateFromError() { return { failed: true }; }
-          componentDidCatch(error) { capture(error); finish(); }
+          componentDidCatch(error) { capture(error); this.props.onFail?.(); }
           render() { return this.state.failed ? null : this.props.children; }
         }
         const selftest = { finish, read: (path, readSignal) => api(path, readSignal, undefined, http) };
         root = createRoot(node);
-        root.render(h(Boundary, null, h(Panel, { selftest })));
+        root.render(h(Boundary, { onFail: finish }, h(Panel, { selftest })));
         await finished;
+        dock = collectLiveDock([node]);
+        if (typeof request?.sessionId === 'string' && request.sessionId && !signal.aborted && !timedOut) {
+          const probeNode = document.createElement('div');
+          probeNode.setAttribute('aria-hidden', 'true');
+          probeNode.inert = true;
+          probeNode.style.cssText = 'position:fixed;left:-100000px;top:0;width:960px;visibility:hidden;pointer-events:none';
+          document.body.appendChild(probeNode);
+          let probeRoot;
+          let probeMounted = false;
+          let probeIntentCount = 0;
+          try {
+            const probeFinished = new Promise((resolve) => { probeFinish = resolve; });
+            const probeSelftest = {
+              finish: probeFinish,
+              read: (path, readSignal) => api(path, readSignal, undefined, http),
+            };
+            probeRoot = createRoot(probeNode);
+            probeRoot.render(h(Boundary, { onFail: probeFinish }, h(IntentsDock, { sessionId: request.sessionId, selftest: probeSelftest })));
+            await probeFinished;
+            const dockEl = typeof probeNode.querySelector === 'function' ? probeNode.querySelector('[data-dcc-intents-dock]') : null;
+            probeMounted = Boolean(dockEl);
+            if (dockEl) {
+              const rawCount = typeof dockEl.getAttribute === 'function' ? dockEl.getAttribute('data-dcc-intent-count') : null;
+              const chipCount = typeof dockEl.querySelectorAll === 'function' ? dockEl.querySelectorAll('.dcc-intent-chip').length : 0;
+              probeIntentCount = rawCount !== null && /^\d+$/.test(rawCount) ? Number(rawCount) : chipCount;
+            }
+          } catch (error) {
+            capture(error);
+          } finally {
+            probeFinish = undefined;
+            try { probeRoot?.unmount(); } catch (error) { capture(error); }
+            probeNode.remove();
+          }
+          dock = { ...dock, probeSessionId: request.sessionId, probeMounted, probeIntentCount };
+        }
       } catch (error) { capture(error); }
       finally {
         clearTimeout(timeout);
-        signal.removeEventListener('abort', finish);
-        try { result = collectSelftest(node, http, errors, timedOut); }
+        signal.removeEventListener('abort', onStop);
+        try { result = collectSelftest(node, http, errors, timedOut, dock); }
         finally {
           try { root?.unmount(); } catch (error) {
             if (result?.errors.length < 40) result.errors.push(Array.from(String(error?.message ?? error)).slice(0, 1000).join(''));
@@ -1197,7 +1259,7 @@ window.__ModuleLoader__.load({
           window.removeEventListener('unhandledrejection', onError);
         }
       }
-      if (!signal.aborted) await api('/selftest/result', signal, { ...request, result });
+      if (!signal.aborted) await api('/selftest/result', signal, { id: request.id, claim: request.claim, result });
       return result;
     }
 
@@ -2228,7 +2290,8 @@ window.__ModuleLoader__.load({
       const sessionId = typeof props?.sessionId === 'string' ? props.sessionId
         : (typeof props?.session?.id === 'string' ? props.session.id : '');
       const storage = props?.storage;
-      const [data, setData] = useState({ sessionId: '', intents: [] });
+      const selftest = props?.selftest;
+      const [data, setData] = useState({ sessionId: '', intents: [], settled: false });
       const [expandedState, setExpandedState] = useState({ sessionId: '', value: false });
       const [measuredUnits, setMeasuredUnits] = useState(56);
       const [overviewOpen, setOverviewOpen] = useState(false);
@@ -2288,7 +2351,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (!sessionId) {
-          setData({ sessionId: '', intents: [] });
+          setData({ sessionId: '', intents: [], settled: Boolean(selftest) });
           return undefined;
         }
         const controller = new AbortController();
@@ -2299,32 +2362,39 @@ window.__ModuleLoader__.load({
         };
         const schedule = () => {
           clearPending();
-          if (!controller.signal.aborted) timer = setTimeout(read, INTENT_POLL_MS);
+          if (!selftest && !controller.signal.aborted) timer = setTimeout(read, INTENT_POLL_MS);
         };
         async function read() {
           clearPending();
           if (controller.signal.aborted) return;
-          if (globalThis.document?.hidden) {
+          if (!selftest && globalThis.document?.hidden) {
             schedule();
             return;
           }
           try {
+            if (selftest) {
+              const value = await selftest.read(`/session/intents?session_id=${encodeURIComponent(sessionId)}`, controller.signal);
+              if (!controller.signal.aborted) {
+                setData({ sessionId, intents: normalizeIntentsPayload(value, sessionId), settled: true });
+              }
+              return;
+            }
             const response = await fetch(`${PREFIX}/session/intents?session_id=${encodeURIComponent(sessionId)}`, {
               credentials: 'same-origin',
               signal: controller.signal,
             });
             if (controller.signal.aborted) return;
             if (!response || !response.ok) {
-              setData({ sessionId, intents: [] });
+              setData({ sessionId, intents: [], settled: false });
             } else {
               let value = null;
               try { value = await response.json(); } catch (_) { value = null; }
               if (!controller.signal.aborted) {
-                setData({ sessionId, intents: normalizeIntentsPayload(value, sessionId) });
+                setData({ sessionId, intents: normalizeIntentsPayload(value, sessionId), settled: false });
               }
             }
           } catch (_) {
-            if (!controller.signal.aborted) setData({ sessionId, intents: [] });
+            if (!controller.signal.aborted) setData({ sessionId, intents: [], settled: Boolean(selftest) });
           }
           schedule();
         }
@@ -2334,18 +2404,24 @@ window.__ModuleLoader__.load({
           clearPending();
           read();
         };
-        if (doc && typeof doc.addEventListener === 'function') {
+        if (!selftest && doc && typeof doc.addEventListener === 'function') {
           try { doc.addEventListener('visibilitychange', onVisibilityChange); } catch (_) { /* ignore */ }
         }
         read();
         return () => {
           controller.abort();
           clearPending();
-          if (doc && typeof doc.removeEventListener === 'function') {
+          if (!selftest && doc && typeof doc.removeEventListener === 'function') {
             try { doc.removeEventListener('visibilitychange', onVisibilityChange); } catch (_) { /* ignore */ }
           }
         };
-      }, [sessionId]);
+      }, [sessionId, selftest]);
+
+      useEffect(() => {
+        if (selftest && data.settled && data.sessionId === sessionId) {
+          selftest.finish();
+        }
+      }, [selftest, data.settled, data.sessionId, sessionId]);
 
       const activeIntents = sessionId && data.sessionId === sessionId ? data.intents : [];
       const expanded = sessionId && expandedState.sessionId === sessionId
@@ -2397,7 +2473,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dcc-intent-chip-tag' }, item.displayTag)));
       });
 
-      return h('div', { className: 'dcc-intents-dock', 'data-dcc-intents-dock': sessionId },
+      return h('div', { className: 'dcc-intents-dock', 'data-dcc-intents-dock': sessionId, 'data-dcc-intent-count': String(activeIntents.length) },
         h('style', null, DOCK_CSS + OVERVIEW_CSS),
         h('div', { className: 'dcc-intents-card' },
           h('div', { className: 'dcc-intents-bar-row' },
@@ -2447,14 +2523,30 @@ window.__ModuleLoader__.load({
       ctx.inject(['slots'], (ctx) => {
         const slots = ctx.get('slots');
         try {
-          return slots.inject('conversation.input.dock', () => slots.register({
-            name: 'conversation.input.dock',
-            id: 'dsh-codex-conductor-intents',
-            order: 15,
-            inject: (sessionId) => ({ sessionId }),
-          }, IntentsDock));
-        } catch (_) {
+          return slots.inject('conversation.input.dock', () => {
+            try {
+              const unregister = slots.register({
+                name: 'conversation.input.dock',
+                id: 'dsh-codex-conductor-intents',
+                order: 15,
+                inject: (sessionId) => ({ sessionId }),
+              }, IntentsDock);
+              dockSlotRegistered = true;
+              dockSlotError = null;
+              return () => {
+                dockSlotRegistered = false;
+                unregister?.();
+              };
+            } catch (error) {
+              dockSlotRegistered = false;
+              dockSlotError = Array.from(String(error?.message ?? error)).slice(0, 1000).join('');
+              return undefined;
+            }
+          });
+        } catch (error) {
           /* Do not prevent settings panel registration if host lacks conversation.input.dock. */
+          dockSlotRegistered = false;
+          dockSlotError = Array.from(String(error?.message ?? error)).slice(0, 1000).join('');
           return undefined;
         }
       });

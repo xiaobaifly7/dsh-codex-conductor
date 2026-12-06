@@ -1932,3 +1932,162 @@ test('IntentsDock mounts project overview modal under document.body via ReactDOM
   assert.equal(embeddedNode.$$portal, undefined);
   assert.equal(embeddedNode.props.className, 'dcc-ov-embedded');
 });
+
+test('runSelftest reports dock.slotRegistered, live [data-dcc-intents-dock] counts, and probes/unmounts offscreen IntentsDock when sessionId is requested', async () => {
+  const createdNodes = [];
+  const createdRoots = [];
+  const liveDockEl = {
+    getAttribute: (name) => (name === 'data-dcc-intents-dock' ? 'session-live-1' : null),
+    querySelectorAll: (sel) => (sel === '.dcc-intent-chip' ? [{}, {}] : []),
+  };
+  const makeDomNode = () => {
+    let currentTree = null;
+    const node = {
+      style: {},
+      setAttribute(name, value) { this[name] = value; },
+      remove() { this.removed = true; },
+      contains() { return false; },
+      setTree(t) { currentTree = t; },
+      querySelector(sel) {
+        if (!currentTree) return null;
+        if (sel === '[data-dcc-intents-dock]') {
+          const hit = nodes(currentTree).find((n) => n.props?.['data-dcc-intents-dock']);
+          if (!hit) return null;
+          return {
+            getAttribute: (name) => hit.props?.[name] ?? null,
+            querySelectorAll: (childSel) => childSel === '.dcc-intent-chip'
+              ? nodes(hit).filter((c) => typeof c.props?.className === 'string' && c.props.className.split(/\s+/).includes('dcc-intent-chip'))
+              : [],
+          };
+        }
+        return renderedNode(currentTree).querySelector(sel);
+      },
+      querySelectorAll(sel) {
+        return renderedNode(currentTree).querySelectorAll(sel);
+      },
+    };
+    createdNodes.push(node);
+    return node;
+  };
+
+  let hostRef = null;
+  let activeProbeSession = null;
+  const intentsBySession = {
+    'session-probe-2': [
+      { id: 'I1', tag: '目的甲', state: 'running', state_label: '执行中', lifecycle: 'active' },
+      { id: 'I2', tag: '目的乙', state: 'queued', state_label: '排队', lifecycle: 'active' },
+    ],
+    'session-probe-empty': [],
+  };
+
+  const host = clientHost((reqPath, body) => {
+    if (reqPath === '/status') return { runtime: { loaded: { version: '0.9.255' } }, settings: settings() };
+    if (reqPath.startsWith('/session/intents?session_id=')) {
+      const sid = decodeURIComponent(reqPath.split('session_id=')[1]);
+      return { session_id: sid, intents: intentsBySession[sid] ?? [] };
+    }
+    if (reqPath === '/selftest/result') {
+      assert.equal(body.sessionId, undefined, 'selftest result body stays clean');
+      return { saved: true };
+    }
+    return {};
+  }, {
+    navigator: { userAgent: 'test Electron/40' },
+    location: { origin: 'http://test' },
+    document: {
+      createElement: () => makeDomNode(),
+      body: { appendChild: (n) => { n.appended = true; } },
+      querySelectorAll: (sel) => (sel === '[data-dcc-intents-dock]' ? [liveDockEl] : []),
+    },
+    window: { addEventListener() {}, removeEventListener() {} },
+    modules: {
+      'react-dom/client': {
+        createRoot: (container) => {
+          const root = {
+            unmounted: false,
+            render(element) {
+              const child = element.children?.[0];
+              if (child?.type === hostRef.exports.Panel) {
+                child.props.selftest.read('/status').then(() => child.props.selftest.finish());
+              } else if (child?.type === hostRef.exports.IntentsDock) {
+                activeProbeSession = child.props.sessionId;
+                const probeHost = hostRef;
+                const origFinish = child.props.selftest.finish;
+                const probeProps = {
+                  ...child.props,
+                  selftest: {
+                    ...child.props.selftest,
+                    finish: () => {
+                      container.setTree(probeHost.tree);
+                      origFinish();
+                    },
+                  },
+                };
+                probeHost.mount(child.type, probeProps);
+                void probeHost.flush();
+              }
+            },
+            unmount() {
+              this.unmounted = true;
+              container.setTree(null);
+            },
+          };
+          createdRoots.push(root);
+          return root;
+        },
+      },
+    },
+  });
+  hostRef = host;
+
+  // 1) Failed dock registration is recorded in slotError (not silently swallowed)
+  const failingSlots = {
+    inject(name, fn) {
+      if (name === 'conversation.input.dock') throw new Error('dock slot unsupported');
+      return fn();
+    },
+    register() { return () => {}; },
+  };
+  host.exports.apply({ inject: (_names, fn) => fn({ get: () => failingSlots }) });
+  const failRes = await host.exports.runSelftest({ id: 'selftest-fail-slot', claim: 'c0' }, new AbortController().signal);
+  assert.equal(failRes.dock.slotRegistered, false);
+  assert.match(failRes.dock.slotError, /dock slot unsupported/);
+
+  // 2) Successful dock registration sets slotRegistered=true and clears slotError
+  const okSlots = {
+    inject(_name, fn) { return fn(); },
+    register() { return () => {}; },
+  };
+  host.exports.apply({ inject: (_names, fn) => fn({ get: () => okSlots }) });
+
+  // Probe session with 2 active intents
+  const prevRoots = createdRoots.length;
+  const prevNodes = createdNodes.length;
+  const resWithIntents = await host.exports.runSelftest(
+    { id: 'selftest-dock-2', claim: 'c1', sessionId: 'session-probe-2' },
+    new AbortController().signal,
+  );
+  assert.equal(activeProbeSession, 'session-probe-2');
+  assert.equal(resWithIntents.dock.slotRegistered, true);
+  assert.equal(resWithIntents.dock.slotError, undefined);
+  assert.deepEqual(plain(resWithIntents.dock.liveMountedSessionIds), ['session-live-1']);
+  assert.deepEqual(plain(resWithIntents.dock.liveIntentCounts), { 'session-live-1': 2 });
+  assert.equal(resWithIntents.dock.probeSessionId, 'session-probe-2');
+  assert.equal(resWithIntents.dock.probeMounted, true);
+  assert.equal(resWithIntents.dock.probeIntentCount, 2);
+  assert.ok(resWithIntents.http.some((e) => e.path === '/session/intents?session_id=session-probe-2' && e.status === 200));
+  // Verify offscreen probe root was unmounted and probe node was removed
+  const probeRoot = createdRoots[prevRoots + 1];
+  const probeNode = createdNodes[prevNodes + 1];
+  assert.equal(probeRoot.unmounted, true, 'offscreen probe IntentsDock must be unmounted');
+  assert.equal(probeNode.removed, true, 'offscreen probe container must be removed');
+
+  // Probe session with 0 intents stays completely hidden (probeMounted=false, probeIntentCount=0)
+  const resEmpty = await host.exports.runSelftest(
+    { id: 'selftest-dock-0', claim: 'c2', sessionId: 'session-probe-empty' },
+    new AbortController().signal,
+  );
+  assert.equal(resEmpty.dock.probeSessionId, 'session-probe-empty');
+  assert.equal(resEmpty.dock.probeMounted, false);
+  assert.equal(resEmpty.dock.probeIntentCount, 0);
+});
