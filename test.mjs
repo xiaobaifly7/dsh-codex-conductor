@@ -57,10 +57,12 @@ test('entry reload queries re-evaluate helper modules', async () => {
         `globalThis[${JSON.stringify(traceKey)}].push('guard-${version}');\n` +
         readFileSync(new URL('./guard.mjs', import.meta.url), 'utf8'));
       writeFileSync(path.join(dir, 'worktree.mjs'),
+        `import * as _nf from 'node:fs';\nimport * as _nfp from 'node:fs/promises';\n` +
         `globalThis[${JSON.stringify(traceKey)}].push('worktree-${version}');\n` +
-        'export const repoFor = () => undefined, within = () => false, relocate = (p) => p, relocateText = (t) => t, mainRepoGitWrite = () => null, pathKey = (p) => p, ' +
+        'export const rawFs = _nf, rawFsp = _nfp, getRawFs = () => ({ fs: _nf, fsp: _nfp, degraded: false, reason: null }), ' +
+        'repoFor = () => undefined, within = () => false, relocate = (p) => p, relocateText = (t) => t, mainRepoGitWrite = () => null, pathKey = (p) => p, ' +
         'openWorktree = async () => ({}), mergeWorktree = async () => ({}), worktreeStatus = async () => ({}), closeWorktree = async () => ({}), ' +
-        'cleanupBrokenHardlinkSlot = async () => ({ status: "not_broken" }), rawFsStatus = () => ({ degraded: false, reason: null });\n');
+        'cleanupBrokenHardlinkSlot = async () => ({ status: "not_broken" }), verifyBrokenSlotContent = async () => ({ ok: false, notBroken: true, files: [] }), rawFsStatus = () => ({ degraded: false, reason: null });\n');
       writeFileSync(path.join(dir, 'task-lint.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('task-lint-${version}');\n` +
         'export const lintTaskBrief = () => ({ ok: true, blocked: false, hits: [], blocks: [], warnings: [], message: "" }), ' +
