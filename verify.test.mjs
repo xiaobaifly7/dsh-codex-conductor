@@ -5219,19 +5219,191 @@ test('slot-reclaim #7 (retained cache & large remove_failed cache): second recon
       await h.tools.codex_worktree.execute({ action: 'status' }, caller);
       assert.ok(slotReaddirCalls > 0, 'changed slot directory mtime must invalidate cache and trigger rescan');
 
-      // Now remove unique file so slot has >64 verified files + EBUSY-locked app.asar:
-      // reconcile verifies all files once, marks broken_slot_remove_failed (content_verified=true, verified_file_count > 64),
-      // and mergeGate MUST reuse cache (no second full byte-compare open pass) and allow conv->main merge!
+      // Now remove unique file so slot has >64 verified files + 1 EBUSY-locked app.asar:
+      // reconcile verifies all files once, skips the locked app.asar while deleting the remaining unlocked files
+      // (recording verified_file_count = 1 remaining locked file), and mergeGate live-verifies the <=64 remaining
+      // entries (without re-opening the deleted many/ files) and allows conv->main merge!
       rmSync(uniquePath, { force: true });
       slotOpenCalls = 0;
       const merged = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
-      assert.equal(merged.worktrees?.[0]?.status, 'merged', `large content-verified remove_failed slot must unblock merge via cache, got: ${JSON.stringify(merged)}`);
+      assert.equal(merged.worktrees?.[0]?.status, 'merged', `broken slot reduced to 1 locked verified file must unblock merge after live verification, got: ${JSON.stringify(merged)}`);
       const afterMerge = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots).find(s => s.slot_id === '_j/1');
       assert.equal(afterMerge?.retained_reason, 'broken_slot_remove_failed');
       assert.equal(afterMerge?.content_verified, true);
-      assert.ok((afterMerge?.verified_file_count ?? 0) > wt.BROKEN_SLOT_LIVE_RECHECK_MAX_FILES);
+      assert.equal(afterMerge?.verified_file_count, 1, 'verified_file_count must record remaining locked files (1), not pre-delete total');
+      assert.equal(existsSync(path.join(slot1Path, 'many')), false, 'unlocked verified files and their empty dir must be cleaned during phase 2');
+      assert.equal(existsSync(lockedAsar), true, 'EBUSY locked app.asar remains on disk');
       // Only the single reconcile pass should have opened the many/ files (not a second full pass in mergeGate).
-      assert.ok(slotOpenCalls <= manyCount + 2, `mergeGate must reuse cache for large remove_failed slot instead of re-opening all files twice (got slotOpenCalls=${slotOpenCalls}, manyCount=${manyCount})`);
+      assert.ok(slotOpenCalls <= manyCount + 2, `mergeGate must not re-open the deleted many/ files twice (got slotOpenCalls=${slotOpenCalls}, manyCount=${manyCount})`);
+    } finally {
+      wt.configureRawFs(null);
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('review-fix #3 (mergeGate fail-closed >64 & live checks without cache): >64 locked entries block merge despite fresh mtime cache; subdir unique file, mutated same_bytes, unmerged branch, and >64 subdirs all fail-closed', async () => {
+  const nodeFs = await import('node:fs');
+  const nodeFsp = await import('node:fs/promises');
+  const wt = await import('./worktree.mjs');
+  const { base, root, git } = await makeTempGitRepo('conductor-rfix3-gate-');
+  try {
+    const stateDir = path.join(base, 'state');
+    writeFileSync(path.join(root, '.gitignore'), '*.bin\n*.asar\n');
+    mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+    mkdirSync(path.join(root, 'many'), { recursive: true });
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'locked-asar-rfix3\n');
+    const manyCount = wt.BROKEN_SLOT_LIVE_RECHECK_MAX_FILES + 10;
+    for (let i = 0; i < manyCount; i++) {
+      writeFileSync(path.join(root, 'many', `m-${String(i).padStart(3, '0')}.txt`), `same-${i}\n`);
+    }
+    git(root, 'add', '.gitignore', '409-work/gates-before/config.yaml', 'many');
+    git(root, 'commit', '-q', '-m', 'setup rfix3 >64 files');
+
+    const caller = { agent: { id: 'session-rfix03-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'change-for-rfix3\n');
+    git(j1.cwd, 'add', '-A');
+    git(j1.cwd, 'commit', '-q', '-m', 'j1 rfix3 change');
+    j1.status = 'completed';
+    j1.execution_status = 'completed';
+    j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }];
+    j1.structured = report();
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const slot1Path = data.slots[k1].path;
+    const convBranch = data.slots[k1].conv_branch;
+
+    rmSync(path.join(slot1Path, '.git'), { force: true });
+    rmSync(path.join(slot1Path, '.gitignore'), { force: true });
+    rmSync(path.join(slot1Path, 'src'), { recursive: true, force: true });
+
+    // Record a fresh root-mtime cache BEFORE mutating a subdirectory (Windows root mtime does not change on subdir writes!).
+    const cachedMtimeMs = nodeFs.lstatSync(slot1Path).mtimeMs;
+    const freshCacheSlot = {
+      ...data.slots[k1],
+      status: 'retained',
+      retained_reason: 'broken_slot_remove_failed',
+      merge_status: 'merged',
+      owner: 'j-rfix3',
+      job_id: j1.job_id,
+      branch: null,
+      content_verified: true,
+      content_verified_at: new Date().toISOString(),
+      broken_slot_mtime_ms: cachedMtimeMs,
+      verified_file_count: manyCount + 2,
+      first_unique_file: null,
+    };
+    data.slots[k1] = freshCacheSlot;
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    // Mock unlink so every file in many/ and app.asar fails with EBUSY (so >64 files remain locked).
+    const allManyLockedFsp = {
+      ...nodeFsp,
+      async unlink(p, ...rest) {
+        const norm = path.resolve(p).replace(/\\/g, '/').toLowerCase();
+        if (norm.includes('/many/') || norm.endsWith('/app.asar') || norm.endsWith('/config.yaml')) {
+          const err = new Error(`EBUSY: resource busy or locked, unlink '${p}'`);
+          err.code = 'EBUSY';
+          throw err;
+        }
+        return nodeFsp.unlink(p, ...rest);
+      },
+    };
+    wt.configureRawFs({ fs: nodeFs, fsp: allManyLockedFsp, degraded: false, reason: null });
+    try {
+      // Sub-case A: add a unique file inside many/ (subdir) while root mtime stays identical to cachedMtimeMs!
+      const subdirUnique = path.join(slot1Path, 'many', 'secret-unique-in-subdir.txt');
+      writeFileSync(subdirUnique, 'brand-new-unique-in-subdir\n');
+      assert.equal(nodeFs.lstatSync(slot1Path).mtimeMs, cachedMtimeMs, 'sanity: subdir write on Windows leaves root mtime unchanged');
+      const blockedA = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+      assert.notEqual(blockedA.worktrees?.[0]?.status, 'merged', `subdir unique file with unchanged root mtime MUST block merge, got: ${JSON.stringify(blockedA)}`);
+
+      // Sub-case B: remove the subdir unique file; slot still has >64 EBUSY-locked verified files with fresh cache ->
+      // mergeGate MUST fail-closed (>64 entries never allowed via cache).
+      rmSync(subdirUnique, { force: true });
+      const dataB = JSON.parse(readFileSync(slotFile, 'utf8'));
+      dataB.slots[k1] = {
+        ...dataB.slots[k1],
+        status: 'retained',
+        retained_reason: 'broken_slot_remove_failed',
+        content_verified: true,
+        content_verified_at: new Date().toISOString(),
+        broken_slot_mtime_ms: nodeFs.lstatSync(slot1Path).mtimeMs,
+        verified_file_count: manyCount + 2,
+        first_unique_file: null,
+      };
+      writeFileSync(slotFile, JSON.stringify(dataB, null, 2));
+      const blockedB = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+      assert.notEqual(blockedB.worktrees?.[0]?.status, 'merged', `>64 remaining locked entries MUST fail-closed and block merge, got: ${JSON.stringify(blockedB)}`);
+
+      // Sub-case C1: reduce entries to <=64, mutate an ignored main-repo same_bytes file with unchanged root mtime ->
+      // live content check MUST block merge!
+      rmSync(path.join(slot1Path, 'many'), { recursive: true, force: true });
+      writeFileSync(path.join(root, '409-work', 'gates-before', 'same-only.bin'), 'mutated-main-same-bytes\n');
+      writeFileSync(path.join(slot1Path, '409-work', 'gates-before', 'same-only.bin'), 'original-slot-same-bytes\n');
+      const dataC1 = JSON.parse(readFileSync(slotFile, 'utf8'));
+      dataC1.slots[k1] = {
+        ...dataC1.slots[k1],
+        status: 'retained',
+        retained_reason: 'broken_slot_remove_failed',
+        branch: null,
+        content_verified: true,
+        content_verified_at: new Date().toISOString(),
+        broken_slot_mtime_ms: nodeFs.lstatSync(slot1Path).mtimeMs,
+        verified_file_count: 3,
+        first_unique_file: null,
+      };
+      writeFileSync(slotFile, JSON.stringify(dataC1, null, 2));
+      const blockedC1 = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+      assert.notEqual(blockedC1.worktrees?.[0]?.status, 'merged', `mutated main-repo same_bytes file MUST block merge even with fresh cache, got: ${JSON.stringify(blockedC1)}`);
+      rmSync(path.join(slot1Path, '409-work', 'gates-before', 'same-only.bin'), { force: true });
+      rmSync(path.join(root, '409-work', 'gates-before', 'same-only.bin'), { force: true });
+
+      // Sub-case C2: attach an unmerged branch to slot.branch (root mtime untouched) ->
+      // live branch check MUST block merge!
+      const unmergedBranch = 'job/rfix03/unmerged-branch';
+      git(root, 'checkout', '-q', '-b', unmergedBranch, convBranch);
+      writeFileSync(path.join(root, 'src', 'unmerged-rfix3.txt'), 'not-merged-back\n');
+      git(root, 'add', 'src/unmerged-rfix3.txt');
+      git(root, 'commit', '-q', '-m', 'unmerged slot branch commit');
+      git(root, 'checkout', '-q', 'main');
+      const dataC = JSON.parse(readFileSync(slotFile, 'utf8'));
+      dataC.slots[k1] = {
+        ...dataC.slots[k1],
+        status: 'retained',
+        retained_reason: 'broken_slot_remove_failed',
+        branch: unmergedBranch,
+        content_verified: true,
+        content_verified_at: new Date().toISOString(),
+        broken_slot_mtime_ms: nodeFs.lstatSync(slot1Path).mtimeMs,
+        verified_file_count: 2,
+        first_unique_file: null,
+      };
+      writeFileSync(slotFile, JSON.stringify(dataC, null, 2));
+      const blockedC = await h.tools.codex_worktree.execute({ action: 'merge' }, caller);
+      assert.notEqual(blockedC.worktrees?.[0]?.status, 'merged', `unmerged slot branch MUST block merge even with fresh cache, got: ${JSON.stringify(blockedC)}`);
+
+      // Sub-case D: countSlotFilesUpTo is async, counts directories AND files, and stops immediately past maxEntries.
+      const dirsOnlyRoot = path.join(base, 'dirs-only-slot');
+      mkdirSync(dirsOnlyRoot, { recursive: true });
+      for (let i = 0; i < wt.BROKEN_SLOT_LIVE_RECHECK_MAX_FILES + 10; i++) {
+        mkdirSync(path.join(dirsOnlyRoot, `d-${String(i).padStart(3, '0')}`));
+      }
+      const countedDirs = await wt.countSlotFilesUpTo(dirsOnlyRoot, wt.BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, { fsOps: nodeFs, fspOps: nodeFsp });
+      assert.equal(countedDirs.ok, true);
+      assert.equal(countedDirs.exceeded, true, `>64 empty subdirs must count toward entry limit, got: ${JSON.stringify(countedDirs)}`);
+      assert.equal(countedDirs.count, wt.BROKEN_SLOT_LIVE_RECHECK_MAX_FILES + 1, 'bounded counter must stop immediately upon exceeding limit');
     } finally {
       wt.configureRawFs(null);
     }

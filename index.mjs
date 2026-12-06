@@ -6799,6 +6799,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return true;
   }
 
+  const baseBranchForSlot = (slot) => {
+    if (!slot?.repo || !slot?.conv_branch) return null;
+    const all = readWorktrees();
+    const exact = Object.values(all).find(e => e?.repo && e.branch === slot.conv_branch && sameRealPath(e.repo, slot.repo) && e.base_branch);
+    return exact?.base_branch || null;
+  };
+
+  // 仅用于“保留槽位免重扫”缓存（只多挡、不放行）。
   const isBrokenSlotCacheFresh = (slot, { fsOps = currentRawFs(), nowMs = Date.now(), ttlMs = BROKEN_SLOT_VERIFY_CACHE_TTL_MS } = {}) => {
     const verifiedAtMs = Date.parse(slot?.content_verified_at || '');
     if (!Number.isFinite(verifiedAtMs) || nowMs - verifiedAtMs < 0 || nowMs - verifiedAtMs >= ttlMs) return false;
@@ -6826,11 +6834,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
   };
 
-  // 残缺槽位已通过内容核验（每个文件为硬链接 / 主仓同字节 / 主仓可达提交 blob，且分支无未并回提交），
-  // 仅因 EBUSY 等删除失败暂时删不掉时，不阻塞所属对话分支并回 main；
-  // 残留文件较少时每次实时只读复核，残留文件较多时复用未过期的目录 mtime 缓存（缓存失效则异步非阻塞复核），
-  // 只要出现独有文件、stat 失败、original-fs 降级或分支未并回，一律 fail-closed 照旧阻塞。
-  async function isVerifiedBrokenRemoveFailedSlot(slot) {
+  // 残缺槽位已通过内容核验（每个文件为硬链接 / 主仓同字节 / 主仓稳定可达提交 blob，且分支与元数据 HEAD 无未并回提交），
+  // 仅因 EBUSY/EPERM/EACCES 等删除失败暂时删不掉时，不阻塞所属对话分支并回 main；
+  // 绝不使用缓存放行：每次先做有界异步条目计数（文件和目录都计入），超过 64 一律 fail-closed 阻塞；
+  // 不超过 64 时实时严格核验分支、worktree 元数据 HEAD 及全部残留文件内容，全部通过才放行。
+  async function isVerifiedBrokenRemoveFailedSlot(slot, baseBranch = null) {
     if (!slot || slot.status !== 'retained') return false;
     if (slot.retained_reason !== 'broken_slot_remove_failed' && slot.retained_reason !== 'orphan:broken_slot_remove_failed') return false;
     if (Array.isArray(slot.verify_job_ids) && slot.verify_job_ids.length > 0) return false;
@@ -6839,19 +6847,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (rawFsStatus().degraded) return false;
     const fsOps = currentRawFs();
     const fspOps = currentRawFsp();
-    const counted = countSlotFilesUpTo(slot.path, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, fsOps);
-    if (counted.ok && counted.exceeded) {
-      if (slot.content_verified === true && !slot.first_unique_file &&
-          isDotGitConfirmedMissing(slot.path, fsOps) &&
-          isBrokenSlotCacheFresh(slot, { fsOps })) {
-        return true;
-      }
-    }
+    const counted = await countSlotFilesUpTo(slot.path, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, { fsOps, fspOps });
+    if (!counted.ok || counted.exceeded) return false;
     const verified = await verifyBrokenSlotContent({
       repo: slot.repo,
       slotPath: slot.path,
       convBranch: slot.conv_branch,
       jobBranch: slot.branch,
+      baseBranch: baseBranch || baseBranchForSlot(slot),
       _rawFs: fsOps,
       _rawFsp: fspOps,
     }).catch(() => null);
@@ -7339,7 +7342,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (!cur || cur.status !== 'idle' || cur.owner || (Array.isArray(cur.verify_job_ids) && cur.verify_job_ids.length)) continue;
       const removed = await recycleJobWorktree({
         repo: cur.repo, slotPath: cur.path, convPath: cur.conv_path,
-        convBranch: cur.conv_branch, jobBranch: cur.branch, links: cur.links ?? [],
+        convBranch: cur.conv_branch, jobBranch: cur.branch, baseBranch: baseBranchForSlot(cur), links: cur.links ?? [],
         isRunning: false, activeVerifications: cur.verify_job_ids ?? [], remove: true,
         _logger: ctx.logger,
       }).catch(error => ({ status: 'retained', reason: 'remove_failed', message: error?.message || String(error) }));
@@ -7957,15 +7960,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             if (canSkipRetainedUniqueBrokenSlotRescan(slot, fsOps)) {
               return true;
             }
-            if (!includeOrphans &&
-                slot.status === 'retained' &&
-                slot.retained_reason === 'broken_slot_remove_failed' &&
-                slot.content_verified === true &&
-                typeof slot.verified_file_count === 'number' &&
-                slot.verified_file_count > BROKEN_SLOT_LIVE_RECHECK_MAX_FILES &&
-                isBrokenSlotCacheFresh(slot, { fsOps })) {
-              return true;
-            }
             const cleaned = await cleanupBrokenHardlinkSlot({
               repo: slot.repo,
               slotId: slot.slot_id,
@@ -7973,6 +7967,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               convPath: slot.conv_path,
               convBranch: slot.conv_branch,
               jobBranch: slot.branch,
+              baseBranch: baseBranchForSlot(slot),
               _logger: ctx.logger,
             }).catch((error) => {
               const msg = `清理残缺槽位异常：${error?.message || String(error)}`;
@@ -8554,7 +8549,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         s.conv_branch === entry.branch && BLOCKING_SLOT_STATUSES.has(s.status));
       const blockingSlots = [];
       for (const s of candidateSlots) {
-        if (await isIgnoredClashOnlySlot(s) || await isVerifiedBrokenRemoveFailedSlot(s)) continue;
+        if (await isIgnoredClashOnlySlot(s) || await isVerifiedBrokenRemoveFailedSlot(s, entry.base_branch)) continue;
         blockingSlots.push(s);
       }
       if (blockingSlots.length) {
