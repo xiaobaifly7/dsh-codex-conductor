@@ -2,6 +2,17 @@
 
 [English](#english)
 
+`0.9.252` 按目的独立放行合并与坏槽位按内容核验回收：
+- 按目的放行合并（仅对带 `intent_id` 的单生效，旧单行为不变）：
+  - 轻量目的分支（`refs/heads/intent/<convTag>/<intentId>`）：复用现有 `_j/<n>` 槽位池，不新建物理 worktree；支持按 `depends_on` 从未并入主线的有效前置目的拉出基线（自动过滤已作废前置），`mergeJobToIntent` 使用 `merge-tree` + `commit-tree` + CAS `update-ref` 并入目的分支并做历史改写与 `worktree_commit` 一致性校验。
+  - 可信提交归属与提交级硬闸审计：持久化 `intent-commits.json` 记录提交 SHA 与 `job_id`/`intent_id` 的可信归属；`auditIntentCommits` 与 `mergeIntentToMain` 拒绝伪造提交说明、未核验提交、不在允许集合（本目的及未作废传递依赖）或已作废目的的提交，并校验合并提交树内容与越界删除；目的并入主线后自动级联触发依赖它的下游目的重新判定。
+  - 按目的合并闸门（`mergeIntentGate`）：只检查本目的及其传递 `depends_on`（含循环依赖拦截、在跑单、未替代的失败写单、未核验结案单及本目的阻塞槽位），同对话无关目的互不阻塞；与旧 `mergeGate` 共用同一套阻塞槽位豁免判断（纯 `ignored_clash` 与实时核验通过的 `broken_slot_remove_failed`）；`codex_intent(relink)` 拒绝改挂已有未并入主线提交的任务，`drop` 保留现场并在下游目的包含作废提交时发出警告。
+  - 兼容性：按目的合并只对带 `intent_id` 的单生效，旧单（未带 `intent_id` 或传统 `conv_wt` 路径）的合并、闸门与回收行为完全不变。
+- 坏槽位按内容核验回收与 `gitRun` 失败收紧：
+  - 统一 `original-fs` 访问与按内容核验回收（`verifyBrokenSlotContent` / `cleanupBrokenHardlinkSlot`）：`.git` 已缺失的残缺槽位异步让出事件循环遍历全部残留文件，核验每项满足主仓硬链接、主仓同字节或主仓稳定引用（主线分支与 `refs/tags/*`，排除 `job/*`、`intent/*`、`conv/*`、`refs/stash`、`refs/conductor/*`、`refs/original/*`）可达 blob，且分支与 worktree 元数据 `HEAD` 无未并回提交（目的槽位优先按目的分支核验，目的分支已并入主线被删则退回主线，绝不退回 `HEAD`）；删除前逐项做 TOCTOU 复核，遇到独有文件或异常一律保守保留并记录 `first_unique_file`。
+  - 合并闸门豁免与缓存治理：因文件句柄锁（`EBUSY`/`EPERM`/`EACCES`）暂时删不掉但残留条目 ≤64 且实时内容核验全部通过的 `broken_slot_remove_failed` 槽位，不再阻塞 `mergeGate` 与 `mergeIntentGate`（绝不使用缓存放行，>64 一律 fail-closed 阻塞）；保留态扫描缓存仅用于跳过未变化独有坏槽位重扫。
+  - `gitRun` 错误区分与 fail-closed：`gitRun` 超时或进程启动失败时返回 `code: -1` 与 `spawnError: true`，不再与 git 正常退出码 `1` 混淆，所有分支存在性与祖先核验遇到 `-1` 一律按失败处理。
+
 `0.9.251` 多目的管理第一步（原话目的清单、写入单挂目的、目的状态接口与输入框上方目的栏）：
 - 新增 `codex_intent` 原话目的清单：在单对话维度提供 `open` / `append` / `drop` / `relink` / `list` 操作，按用户原话摘录与 12 字内顺序子序列标签建立可追溯目的台账，状态由真实任务、等待提问与合并事实自动推导（不允许手写状态），并在会话交接时随台账迁移。
 - 写入单挂目的：`codex_run`、`codex_run_batch`、`gemini_write` 支持绑定 `intent_id`（会话存在 2 个及以上活跃目的时漏传写入单 `intent_id` 将被拒绝，`codex_continue` 与 `codex_verify` 自动继承父单 `intent_id`），runner 的 `list_jobs` 同步投影 `intent_id`。
@@ -409,6 +420,15 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.252` Per-intent merge gating & content-verified broken-slot reclaim:
+- Per-intent merge gating (applies only to jobs with `intent_id`; legacy jobs without `intent_id` keep unchanged behavior):
+  - Lightweight intent branches (`refs/heads/intent/<convTag>/<intentId>`) reusing the `_j/<n>` slot pool via `merge-tree` + `commit-tree` + CAS `update-ref`, with `depends_on` baseline composition (filtering dropped deps), history-rewrite rejection, and `worktree_commit` verification.
+  - Trusted commit attribution (`intent-commits.json`), fail-closed `auditIntentCommits` / `mergeIntentToMain` (checking trusted SHA attribution, verification status, allowed transitive intent closure, merge tree integrity, and unexpected deletions), and automatic cascade merge for dependent intents.
+  - `mergeIntentGate` enforcing transitive `depends_on` (including cycle rejection), unsuperseded failed write checks, and shared blocking-slot exemption (`isIgnoredClashOnlySlot` / `isVerifiedBrokenRemoveFailedSlot`) with legacy `mergeGate`.
+- Content-verified broken-slot reclaim & fail-closed `gitRun`:
+  - Centralized `original-fs` access and async yielding `verifyBrokenSlotContent` / `cleanupBrokenHardlinkSlot` verifying every file against main-repo hardlinks, byte-identical copies, or stable-ref reachable blobs (main branch and `refs/tags/*` only, excluding `job/*`, `intent/*`, `conv/*`, `refs/stash`, `refs/conductor/*`, `refs/original/*`), using intent branch (falling back to main branch when deleted, never `HEAD`) for intent slots, with pre-unlink TOCTOU rechecks.
+  - Shared `isVerifiedBrokenRemoveFailedSlot` exemption (live-verified without cache, <=64 entries fail-closed) across both `mergeGate` and `mergeIntentGate`, plus `gitRun` returning `code: -1` and `spawnError: true` on timeout/spawn failures with fail-closed handling across ref and ancestry checks.
 
 `0.9.251` Multi-intent management step 1 (verbatim intent ledger, write-job intent binding, intent status API, and composer intents dock):
 - Added `codex_intent` verbatim intent ledger: supports `open`, `append`, `drop`, `relink`, and `list` per conversation with strict verbatim user-utterance quotes, <=12-char ordered-subsequence tags, dependency tracking, automatic state derivation from real job/question/merge facts, and handover migration.
