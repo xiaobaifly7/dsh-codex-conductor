@@ -903,7 +903,9 @@ export async function buildWorkspaceOverview({
         }
       : { status: 'ok', reason: null, message: null, files: [], issues: [] };
 
-    const parentId = recordedPurpose?.parentId ?? header.parentId ?? null;
+    const rawParentId = recordedPurpose?.parentId ?? header.parentId ?? null;
+    const resolvedParentId = rawParentId ? latestTipOf(rawParentId) : null;
+    const parentId = resolvedParentId && resolvedParentId !== sid ? resolvedParentId : null;
 
     conversations.push({
       session_id: sid,
@@ -1006,4 +1008,142 @@ export async function buildWorkspaceOverview({
     attention,
     projects,
   };
+}
+
+export function scoreFuzzyMatch(query, purpose = '', title = '') {
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return 0;
+  const p = String(purpose ?? '').trim().toLowerCase();
+  const t = String(title ?? '').trim().toLowerCase();
+  const qLen = Array.from(q).length;
+  const scoreField = (text, bonus) => {
+    if (!text) return 0;
+    if (text === q) return 1000 + bonus;
+    const tLen = Math.max(1, Array.from(text).length);
+    const tightness = Math.round((qLen / tLen) * 40);
+    const idx = text.indexOf(q);
+    if (idx === 0) return 800 + bonus + tightness;
+    if (idx > 0) return 600 + bonus - Math.min(idx, 80) + tightness;
+    const tokens = q.split(/[\s,，、/\\|_-]+/).filter(Boolean);
+    if (tokens.length > 1 && tokens.every((tok) => text.includes(tok))) {
+      return 450 + bonus;
+    }
+    const qChars = Array.from(q.replace(/\s+/g, ''));
+    if (qChars.length > 0) {
+      let qi = 0;
+      let firstPos = -1;
+      let lastPos = -1;
+      const tChars = Array.from(text);
+      for (let ti = 0; ti < tChars.length && qi < qChars.length; ti++) {
+        if (tChars[ti] === qChars[qi]) {
+          if (firstPos < 0) firstPos = ti;
+          lastPos = ti;
+          qi++;
+        }
+      }
+      if (qi === qChars.length) {
+        const span = Math.max(1, lastPos - firstPos + 1);
+        const density = Math.round((qChars.length / span) * 100);
+        return 200 + bonus + density;
+      }
+    }
+    return 0;
+  };
+  return Math.max(scoreField(p, 50), scoreField(t, 0));
+}
+
+export async function listProjectConversations({
+  currentSessionId = '',
+  cwd = '',
+  query = '',
+  stateDirectory = '',
+  purposeStore = null,
+  mergeHealthStore = null,
+  aliases = null,
+  ctx = null,
+  conductor = null,
+  dshHome = '',
+  signal = undefined,
+  revCountFn = gitRevCount,
+} = {}) {
+  const { project, isGit } = findGitRoot(cwd || '');
+  if (!project) {
+    return { project: null, project_name: '未分组', is_git: false, conversations: [] };
+  }
+  const overview = await buildWorkspaceOverview({
+    stateDirectory,
+    purposeStore,
+    mergeHealthStore,
+    aliases,
+    ctx,
+    conductor,
+    dshHome,
+    signal,
+    revCountFn,
+  });
+  const targetKey = canonPathKey(project);
+  const group = overview.projects.find((g) => g.project !== '(未分组)' && canonPathKey(g.project) === targetKey);
+  const selfIds = new Set([currentSessionId, ...(aliases?.predecessors?.(currentSessionId) ?? [])].filter(Boolean));
+  const rawList = (group?.conversations ?? []).filter((c) => !selfIds.has(c.session_id));
+
+  const cleanQuery = typeof query === 'string' ? query.trim() : '';
+  const matched = cleanQuery
+    ? rawList
+        .map((conv) => ({ conv, score: scoreFuzzyMatch(cleanQuery, conv.purpose, conv.title) }))
+        .filter((item) => item.score > 0)
+        .sort((a, b) => (b.score - a.score) || (b.conv.updated_at - a.conv.updated_at) || a.conv.session_id.localeCompare(b.conv.session_id))
+        .map((item) => item.conv)
+    : [...rawList].sort((a, b) => (b.updated_at - a.updated_at) || a.session_id.localeCompare(b.session_id));
+
+  return {
+    project,
+    project_name: projectDisplayName(project),
+    is_git: isGit || Boolean(group?.is_git),
+    conversations: matched.map((c) => ({
+      session_id: c.session_id,
+      purpose: c.purpose,
+      ...(c.title && c.title !== c.purpose ? { title: c.title } : {}),
+      status: c.status,
+      updated_at: c.updated_at,
+      ...(c.updated_at > 0 ? { updated_at_iso: new Date(c.updated_at).toISOString() } : {}),
+      unmerged_commits: c.unmerged_commits,
+      ...(c.parentId ? { parentId: c.parentId } : {}),
+    })),
+  };
+}
+
+export async function findSameProjectConversation({
+  targetSessionId,
+  currentSessionId = '',
+  cwd = '',
+  stateDirectory = '',
+  purposeStore = null,
+  mergeHealthStore = null,
+  aliases = null,
+  ctx = null,
+  conductor = null,
+  dshHome = '',
+  signal = undefined,
+  revCountFn = gitRevCount,
+} = {}) {
+  if (typeof targetSessionId !== 'string' || !SESSION_ID_RE.test(targetSessionId)) return null;
+  const { project } = findGitRoot(cwd || '');
+  if (!project) return null;
+  const overview = await buildWorkspaceOverview({
+    stateDirectory,
+    purposeStore,
+    mergeHealthStore,
+    aliases,
+    ctx,
+    conductor,
+    dshHome,
+    signal,
+    revCountFn,
+  });
+  const targetKey = canonPathKey(project);
+  const group = overview.projects.find((g) => g.project !== '(未分组)' && canonPathKey(g.project) === targetKey);
+  if (!group) return null;
+  const selfIds = new Set([currentSessionId, ...(aliases?.predecessors?.(currentSessionId) ?? [])].filter(Boolean));
+  return group.conversations.find((c) => !selfIds.has(c.session_id) &&
+    (c.session_id === targetSessionId || (Array.isArray(c.predecessors) && c.predecessors.includes(targetSessionId)))) ?? null;
 }

@@ -15,7 +15,7 @@ const routes = [
   ['GET', '/selftest/request'], ['POST', '/selftest/result', {}],
   ['GET', '/prompt/backups'], ['GET', '/prompt/backup?name=planner.md.bak'], ['GET', '/doctor'], ['GET', '/gemini'],
   ['POST', '/session/send', { sessionId: 'session-a', message: 'hello' }], ['POST', '/session/resume', { sessions: ['session-a'] }],
-  ['POST', '/session/goal', { sessionId: 'session-a', maxGoalRounds: 3 }], ['GET', '/session/results'],
+  ['POST', '/session/goal', { sessionId: 'session-a', maxGoalRounds: 3 }], ['POST', '/session/derive', { sessionId: 'session-a', task: '新目的' }], ['GET', '/session/results'],
   ['POST', '/rollback', { job_id: 'job-1', confirm: true }],
   ['POST', '/handover/request', { sessionId: 'session-a' }], ['POST', '/handover/answer', { sessionId: 'session-a', accept: false }],
   ['POST', '/auto-answer/action', { id: 'c8fe4dc0-9678-49f0-8e54-f63941a713b2', action: 'answer' }],

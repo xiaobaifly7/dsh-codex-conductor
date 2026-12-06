@@ -325,7 +325,7 @@ export function renderTranscript(log, { sessionId, title, cwd, at }) {
 
 // 交接出去的会话各导出一份原文；更早的前任没有原文的（0.9.202 之前交接的），从宿主的会话记录补一次。
 // shortcut: 前任的原文只在它交接时导出一次；用户之后再在已交接的旧会话里说话，那部分不会补进原文，需要时改成按日志长度重导。
-async function writeTranscripts({ directory, aliases, from, agentA, readSession, at }) {
+export async function writeTranscripts({ directory, aliases, from, agentA, readSession, at }) {
   const write = (sessionId, log, title, cwd) => {
     const file = transcriptPath(directory, sessionId);
     const { text, ...stats } = renderTranscript(log, { sessionId, title, cwd, at });
@@ -334,7 +334,7 @@ async function writeTranscripts({ directory, aliases, from, agentA, readSession,
     return { sessionId, file, ...stats };
   };
   const list = [];
-  for (const id of aliases.predecessors(from).reverse()) {
+  for (const id of (aliases?.predecessors?.(from) ?? []).reverse()) {
     const file = transcriptPath(directory, id);
     if (fs.existsSync(file)) { list.push({ sessionId: id, file }); continue; }
     try {
@@ -633,9 +633,9 @@ export function summaryStepRejected(agentId, now = Date.now, messages = []) {
   return Boolean(entry.expired || now() > entry.deadline || entry.steps > SUMMARY_MAX_STEPS);
 }
 
-async function deliver(controller, sessionId, text, waitMs) {
+export async function deliver(controller, sessionId, text, waitMs, { requestIdPrefix = 'handover-', mode = 'queue' } = {}) {
   try {
-    const call = controller.prompt({ requestId: `handover-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text }] },
+    const call = controller.prompt({ requestId: `${requestIdPrefix}${randomUUID()}`, sessionId, mode, content: [{ type: 'text', text }] },
       new AbortController().signal);
     call.catch(() => {});
     let timer;
@@ -717,7 +717,7 @@ const settingsOf = (agent) => {
 export const workspaceOf = (registry, sessionId) => registry?.list?.().find((ws) => ws.sessionIds.includes(sessionId));
 
 // 把继任会话放进原会话所在的工作区、紧挨在原会话上方；原会话置顶时继任也置顶。失败不影响交接。
-export async function placeInWorkspace(registry, from, to) {
+export async function placeInWorkspace(registry, from, to, { copyPin = true } = {}) {
   if (!registry?.list) return { workspace: 'unavailable' };
   let ws;
   try {
@@ -729,7 +729,7 @@ export async function placeInWorkspace(registry, from, to) {
     if (typeof ws.insertSessionBefore === 'function') await ws.insertSessionBefore(to, from);
   } catch (error) { return { workspace: `failed:${error?.message ?? error}` }; }
   const placed = { workspace: 'attached', workspaceId: ws.id };
-  if (!registry.pinnedSessionIds?.includes(from)) return placed;
+  if (!copyPin || !registry.pinnedSessionIds?.includes(from)) return placed;
   if (typeof registry.pinSession !== 'function') return { ...placed, pin: 'skipped' };
   try {
     await registry.pinSession(to);
@@ -777,7 +777,7 @@ export function retiredTitle(toId, fromTitle) {
   return base ? `[已交接→${short}] ${base}` : `[已交接→${short}]`;
 }
 
-async function renameSession(controller, sessionId, title) {
+export async function renameSession(controller, sessionId, title) {
   if (typeof controller?.rename !== 'function') return 'unavailable';
   try {
     await controller.rename({ sessionId, title });
