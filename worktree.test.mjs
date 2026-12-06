@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   acquireJobWorktree, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, findUnexpectedDeletions, jobWorktreeStatus,
-  loadRawFs, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
+  loadRawFs, mainRepoGitWrite, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
   sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
@@ -41,6 +41,21 @@ test('paths and task text move from the repository into the worktree, and nothin
   const root = path.join(tmp, 'r');
   assert.equal(relocate(path.join(root, 'src', 'x.py'), root, path.join(tmp, 'w')), path.join(tmp, 'w', 'src', 'x.py'));
   assert.equal(relocate(path.join(tmp, 'elsewhere'), root, path.join(tmp, 'w')), path.join(tmp, 'elsewhere'));
+});
+
+test('self_blocked gate #3: mainRepoGitWrite detects git write commands on repo variants and ignores read-only or prohibited ones', () => {
+  const mainRepo = 'D:\\work\\opsec';
+  assert.ok(mainRepoGitWrite(['执行 git -C D:/work/opsec merge --ff-only conv/1234'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C "D:\\work\\opsec" checkout main'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C /mnt/d/work/opsec reset --hard HEAD'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -c user.name=bot -C D:/work/opsec commit -m "x"'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C D:/work/opsec cherry-pick abc123'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C D:/work/opsec rebase main'], mainRepo));
+  assert.ok(mainRepoGitWrite(['git -C D:/work/opsec pull'], mainRepo));
+  assert.ok(mainRepoGitWrite(['cd D:/work/opsec && git merge conv/1234'], mainRepo));
+  assert.equal(mainRepoGitWrite(['git -C D:/work/opsec status', 'git -C D:/work/opsec log -n 5'], mainRepo), null);
+  assert.equal(mainRepoGitWrite(['git -C D:/work/opsec2 merge main'], mainRepo), null);
+  assert.equal(mainRepoGitWrite(['禁止执行 git -C D:/work/opsec merge'], mainRepo), null);
 });
 
 test('a conversation worktree shares ignored material, merges back after a trial merge, and closes without touching the material', async () => {
@@ -1285,4 +1300,158 @@ test('Review194 #2 (ENOENT + unmerged branch ahead): must not remove metadata or
   assert.equal(existsSync(meta1), true, '.git/worktrees/1 metadata MUST NOT be deleted when branch is ahead');
   assert.equal(git(root, 'rev-list', '--count', `${conv.branch}..${slot.branch}`).trim(), '1', 'unmerged branch must remain intact');
   assert.match(warns.join('\n'), /未并回|unmerged/i);
+});
+
+test('logger receiver binding: cleanupBrokenHardlinkSlot failure path works with a this-dependent logger', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('logger-this-binding');
+  const conv = await openWorktree({ repo: root, owner: 'session-l0000001-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/l0000001/j1', existingSlots: [],
+  });
+  // Remove .git while leaving a non-hardlink file so cleanupBrokenHardlinkSlot takes the retain() -> warn() failure path.
+  rmSync(path.join(slot.path, '.git'), { force: true });
+  writeFileSync(path.join(slot.path, 'independent.txt'), 'not-a-hardlink\n');
+
+  // Cordis-like callable logger whose .warn() invokes `this(...)`; detached call throws `TypeError: this is not a function`.
+  const warns = [];
+  function cordisLogger(msg) { warns.push(String(msg)); }
+  cordisLogger.warn = function warn(msg) { return this(msg); };
+
+  const res = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path,
+    convBranch: conv.branch, jobBranch: null,
+    _rawFs: wt.rawFs, _rawFsp: wt.rawFsp, _logger: cordisLogger,
+  });
+  assert.equal(res.status, 'retained', `expected retained without throwing, got: ${JSON.stringify(res)}`);
+  assert.equal(res.reason, 'broken_slot_non_hardlink');
+  assert.ok(warns.length > 0, 'this-dependent logger.warn must receive the warning');
+});
+
+test('guard: repo .mjs files must not detach logger methods before calling', async () => {
+  const { readdirSync } = await import('node:fs');
+  const repoRoot = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  const mjsFiles = [];
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === 'audit') continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile() && ent.name.endsWith('.mjs')) mjsFiles.push(full);
+    }
+  };
+  walk(repoRoot);
+  assert.ok(mjsFiles.length >= 10, `expected to scan repo .mjs files, found ${mjsFiles.length}`);
+
+  const detachedLoggerCall = /\([^()\n]*(?:\?\.)?(?:warn|info|error|debug)\s*(?:\?\?|\|\|)[^()\n]*\)\s*\(/;
+  const violations = [];
+  for (const file of mjsFiles) {
+    const rel = path.relative(repoRoot, file).replace(/\\/g, '/');
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (detachedLoggerCall.test(lines[i])) {
+        violations.push(`${rel}:${i + 1}: ${lines[i].trim()}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `禁止把 logger 方法拆出来再调用（脱离 receiver 会在 Cordis logger 上抛 this is not a function），请改成 x?.warn ? x.warn(m) : console.warn(m)（同理适用于 info/error/debug）：\n${violations.join('\n')}`,
+  );
+});
+
+test('narrowing #1 (locked hardlink on remove): recycleJobWorktree(remove=true) aborts before deleting .git or junctions when ignored hardlink unlink fails', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('shrink-locked-asar');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\n*.asar\n');
+  mkdirSync(path.join(root, 'vm'), { recursive: true });
+  writeFileSync(path.join(root, 'vm', 'img.bin'), 'vm-data\n');
+  mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+  writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'asar-bytes\n');
+  commitAll(root, 'ignore vm and asar');
+
+  const conv = await openWorktree({ repo: root, owner: 'session-n1000001-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/n1000001/j1', existingSlots: [],
+  });
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  assert.equal(existsSync(path.join(slot.path, '.git')), true);
+  assert.equal(lstatSync(path.join(slot.path, 'vm')).isSymbolicLink(), true);
+  assert.equal(existsSync(path.join(slot.path, '409-work', 'gates-before', 'app.asar')), true);
+
+  // Recycle once to idle first (healthy idle slot, matching _j/6 and _j/9 before shrinkIdlePool).
+  const idleRes = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: slot.branch,
+    links: slot.links,
+  });
+  assert.equal(idleRes.status, 'idle');
+
+  // Now shrinkIdlePool calls recycleJobWorktree(..., remove: true) while app.asar is locked by host (EBUSY).
+  const lockedFsp = {
+    ...wt.rawFsp,
+    unlink: async (target) => {
+      if (String(target).endsWith('.asar')) {
+        const err = new Error(`EBUSY: resource busy or locked, unlink '${target}'`);
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return wt.rawFsp.unlink(target);
+    },
+  };
+  const rem = await recycleJobWorktree({
+    repo: root, slotPath: slot.path, convPath: conv.path, convBranch: conv.branch, jobBranch: null,
+    links: slot.links, remove: true, _rawFsp: lockedFsp,
+  });
+  assert.equal(rem.status, 'retained', `locked ignored hardlink must abort remove cleanly, got: ${JSON.stringify(rem)}`);
+  assert.equal(rem.reason, 'remove_failed');
+  assert.equal(existsSync(path.join(slot.path, '.git')), true, '.git MUST remain intact when locked hardlink aborts remove');
+  assert.equal(lstatSync(path.join(slot.path, 'vm')).isSymbolicLink(), true, 'junctions MUST remain intact when locked hardlink aborts remove');
+  assert.equal(existsSync(meta1), true, '.git/worktrees/1 metadata MUST remain intact');
+});
+
+test('narrowing #2 (null jobBranch with unmerged metadata HEAD): cleanupBrokenHardlinkSlot must not clean slot or metadata when .git/worktrees/<entry>/HEAD points to an unmerged branch', async () => {
+  const wt = await import('./worktree.mjs');
+  const root = repo('null-branch-unmerged-meta');
+  const conv = await openWorktree({ repo: root, owner: 'session-n2000001-0', maxUntracked: 10 });
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, jobBranch: 'job/n2000001/j1', existingSlots: [],
+  });
+  writeFileSync(path.join(slot.path, 'src', 'unmerged.txt'), 'unmerged-work\n');
+  commitAll(slot.path, 'unmerged commit');
+  assert.equal(git(root, 'rev-list', '--count', `${conv.branch}..${slot.branch}`).trim(), '1');
+
+  const meta1 = path.join(root, '.git', 'worktrees', '1');
+  rmSync(slot.path, { recursive: true, force: true });
+  assert.equal(existsSync(meta1), true);
+
+  // jobBranch is null (e.g. lost/corrupted job-worktrees.json field), yet .git/worktrees/1/HEAD still points to job/n2000001/j1.
+  const warns = [];
+  const res = await wt.cleanupBrokenHardlinkSlot({
+    repo: root, slotId: slot.slot_id, slotPath: slot.path, convPath: conv.path,
+    convBranch: conv.branch, jobBranch: null,
+    _rawFs: wt.rawFs, _rawFsp: wt.rawFsp, _logger: { warn(m) { warns.push(String(m)); } },
+  });
+  assert.equal(res.status, 'retained', `null jobBranch with unmerged metadata HEAD MUST stay retained, got: ${JSON.stringify(res)}`);
+  assert.equal(res.reason, 'broken_slot_unmerged_branch');
+  assert.equal(existsSync(meta1), true, '.git/worktrees/1 metadata MUST NOT be removed');
+});
+
+test('narrowing #3 (transient non-ENOENT stat error on .git): isDotGitConfirmedMissing returns false on EACCES/EBUSY and true only on ENOENT', async () => {
+  const wt = await import('./worktree.mjs');
+  assert.equal(typeof wt.isDotGitConfirmedMissing, 'function', 'isDotGitConfirmedMissing must be exported from worktree.mjs');
+  const fakeDir = path.join(tmpdir(), 'fake-slot-check');
+  const dirStat = { isDirectory: () => true, isSymbolicLink: () => false };
+  const mkFs = (errCode) => ({
+    lstatSync(p) {
+      if (p === fakeDir) return dirStat;
+      const err = new Error(`mock ${errCode}`);
+      err.code = errCode;
+      throw err;
+    },
+  });
+  assert.equal(wt.isDotGitConfirmedMissing(fakeDir, mkFs('EACCES')), false, 'EACCES on .git must NOT classify slot as broken');
+  assert.equal(wt.isDotGitConfirmedMissing(fakeDir, mkFs('EBUSY')), false, 'EBUSY on .git must NOT classify slot as broken');
+  assert.equal(wt.isDotGitConfirmedMissing(fakeDir, mkFs('ENOENT')), true, 'ENOENT on .git must confirm missing');
 });

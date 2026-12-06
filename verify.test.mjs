@@ -1637,7 +1637,7 @@ test('conversation worktree: a new conversation writes in its own worktree and m
     assert.equal(option(busy.start().argv, '--cwd'), root);
     assert.match(JSON.stringify(waited), /还有写入单在跑/);
     const reader = harness({ config });
-    await reader.tools.codex_run.execute({ ...input, write: false }, as('session-0c0c0c0c-1'));
+    await reader.tools.codex_run.execute({ ...input, write: false, scope: [] }, as('session-0c0c0c0c-1'));
     assert.equal(option(reader.start().argv, '--cwd'), root);
     // Only earlier writes keep a conversation in the main checkout: reading the repository first still opens a worktree.
     const looked = harness({ config, listed: () => ({ jobs: [{ job_id: 'READ-1', status: 'completed', cwd: root,
@@ -4757,6 +4757,131 @@ test('perJob broken slot (non-hardlink file): reconcileJobSlots keeps retained, 
     assert.equal(healthEntry.reason, 'broken_slot_non_hardlink');
     assert.ok(healthEntry.files.includes('409-work/gates-before-r2/app.asar'), `merge-health files must include offending file: ${JSON.stringify(healthEntry)}`);
     assert.match(healthEntry.message, /硬链接|409-work\/gates-before-r2\/app\.asar/);
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('self_blocked gate #3: conversationWorktree rewrites acceptance paths and rejects main-repo git write commands', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, realpathSync } = await import('node:fs');
+  const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
+  const base = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-selfblocked-wt-')));
+  const root = path.join(base, 'repo');
+  mkdirSync(path.join(root, 'src'), { recursive: true });
+  writeFileSync(path.join(root, 'src', 'a.txt'), 'one\n');
+  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'config', 'core.autocrlf', 'false');
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'base');
+  try {
+    const config = { workspaces: [base], closeoutGuard: false, worktree: { repos: [root], maxUntracked: 10 } };
+    const as = id => ({ agent: { id, session: { header: { cwd: root }, log: [] } } });
+    const wt = path.join(base, 'conversation-worktrees', 'repo', '0f0f0f0f');
+
+    // 1) acceptance paths must be rewritten via relocateText identically to task
+    const h1 = harness({ config });
+    const targetFile = path.join(root, 'src', 'a.txt');
+    const wtTargetFile = path.join(wt, 'src', 'a.txt');
+    await h1.tools.codex_run.execute({
+      task: `更新 ${targetFile} 并记录变更`,
+      acceptance: [`确认 ${targetFile} 已更新且包含新内容`],
+      write: true,
+      scope: ['src'],
+    }, as('session-0f0f0f0f-1'));
+    assert.deepEqual(h1.payload().context.acceptance, [`确认 ${wtTargetFile} 已更新且包含新内容`]);
+    assert.ok(!h1.payload().context.acceptance[0].includes(targetFile));
+
+    // 2) write=true with git write commands targeting main repo in task OR acceptance must be rejected before starting Codex
+    const forwardRoot = root.replace(/\\/g, '/');
+    for (const bad of [
+      { task: `执行 git -C ${forwardRoot} merge --ff-only conv/0f0f0f0f 合回主仓`, acceptance: ['合并完成'] },
+      { task: `执行 git -C "${root}" checkout main 并更新`, acceptance: ['切换完成'] },
+      { task: '同步当前工作区并核实主仓分支状态', acceptance: [`已执行 git -C ${forwardRoot} reset --hard HEAD`] },
+      { task: `执行 git -C ${forwardRoot} commit -m "sync"`, acceptance: ['提交完成'], cwd: wt },
+      { task: `执行 git -C ${forwardRoot} cherry-pick HEAD`, acceptance: ['摘取完成'] },
+      { task: `执行 git -C ${forwardRoot} rebase main`, acceptance: ['变基完成'] },
+      { task: `执行 git -C ${forwardRoot} pull --ff-only`, acceptance: ['拉取完成'] },
+    ]) {
+      const hBad = harness({ config });
+      await assert.rejects(
+        hBad.tools.codex_run.execute({ ...bad, write: true, scope: ['src'] }, as('session-0f0f0f0f-1')),
+        /worktree 隔离模式.*自动并回.*codex_worktree.*merge/,
+      );
+      assert.equal(hBad.calls.some(c => c.argv[0] === 'start'), false);
+    }
+
+    // 3) Read-only git inspection on main repo (git -C <repo> status/log) or write=false is NOT rejected
+    const hInspect = harness({ config });
+    await hInspect.tools.codex_run.execute({
+      task: `先用 git -C ${forwardRoot} status 检查主仓状态，再更新 ${targetFile}`,
+      acceptance: [`确认 ${targetFile} 更新成功`],
+      write: true,
+      scope: ['src'],
+    }, as('session-0f0f0f0f-1'));
+    assert.equal(hInspect.calls.some(c => c.argv[0] === 'start'), true);
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('narrowing #4 (retained slot with finished job_id but active runner job in slot.path): reconcileJobSlots must not clean broken slot while another runner job is running in slot.path', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-narrow-active-slot-');
+  try {
+    const stateDir = path.join(base, 'state');
+    writeFileSync(path.join(root, '.gitignore'), '*.bin\n*.asar\n');
+    mkdirSync(path.join(root, '409-work', 'gates-before'), { recursive: true });
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'config.yaml'), 'tracked: 1\n');
+    writeFileSync(path.join(root, '409-work', 'gates-before', 'app.asar'), 'orig-asar-1\n');
+    git(root, 'add', '.gitignore', '409-work/gates-before/config.yaml');
+    git(root, 'commit', '-q', '-m', 'ignore asar');
+
+    const caller = { agent: { id: 'session-na000001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'merged-from-j1\n');
+    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'j1');
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }]; j1.structured = report();
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const slot1Path = data.slots[k1].path;
+    rmSync(path.join(slot1Path, '.git'), { force: true });
+    rmSync(path.join(slot1Path, '.gitignore'), { force: true });
+    rmSync(path.join(slot1Path, 'src'), { recursive: true, force: true });
+    rmSync(path.join(slot1Path, '409-work', 'gates-before', 'config.yaml'), { force: true });
+
+    data.slots[k1] = {
+      ...data.slots[k1],
+      status: 'retained',
+      retained_reason: 'ignored_clash',
+      merge_status: 'merged',
+      owner: 'j-old-finished',
+      job_id: j1.job_id,
+      branch: null,
+    };
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    // Another runner job is actively running inside slot1Path while slot.job_id (j1) is already completed!
+    h.stateJobs.set('job-active-in-slot', {
+      job_id: 'job-active-in-slot',
+      status: 'running',
+      execution_status: 'running',
+      cwd: slot1Path,
+      context: { owner: caller.agent.id, worktree_path: slot1Path },
+    });
+
+    await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+
+    assert.equal(existsSync(slot1Path), true, 'broken slot directory MUST NOT be cleaned while another runner job is active in slot.path');
+    const afterSlots = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots);
+    assert.ok(afterSlots.find(s => s.slot_id === '_j/1'), 'slot record MUST remain while another runner job is active in slot.path');
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
