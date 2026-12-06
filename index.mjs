@@ -694,7 +694,12 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     { signal, timeoutMs: BRIDGE_TIMEOUT_MS });
   const rollback = (jobId, { check = false } = {}, signal) =>
     run(cfg, ['rollback', jobId, ...(check ? ['--check'] : [])], { signal, timeoutMs: BRIDGE_TIMEOUT_MS });
-  return { start, waitJob, cancel, list, output, review, summary, products, doctor, rollback, threadSize, repeatGuard, verificationVersion };
+  const recordRiskTierSkip = (jobId, reason, signal) => {
+    const argv = ['record-risk-skip', jobId];
+    if (reason) argv.push('--reason', String(reason));
+    return query(argv, signal);
+  };
+  return { start, waitJob, cancel, list, output, review, summary, products, doctor, rollback, threadSize, repeatGuard, verificationVersion, recordRiskTierSkip };
 }
 
 export function composePrompt(task, acceptance, scope = [], { hostAccess = false, write = false, ignore = [], fixed = '', mustVerify = [], expectBlocked = [], verification = false, evidenceAvailable = true } = {}) {
@@ -1050,7 +1055,7 @@ const WAIT_GUIDANCE = '同一步用 wait_seconds: 0 派齐已就绪、写入不�
 const PLANNER_WORKFLOW = `## 并行派单与核验
 
 - 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
-- 执行单结束后，按复核规则确需核验时，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；must_verify、安全与数据完整性等强制核验仍须完成。普通条目证据充分时可直接用 codex_review 记录。不等核验结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。下一单用到上一单的结果时，在任务书里写明上一单的任务号或产物路径（或用 builds_on 声明），这样派出的单记为建立在未验收任务之上，最多叠 2 层；互不相关的单不受层数限制。
+- 执行单结束后，按复核规则确需核验时，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；must_verify、安全与数据完整性等强制核验仍须完成。回执标明「风险分级跳过核验」时，不手动补派 codex_verify，核对报告无误后直接用 codex_review 结案。普通条目证据充分时可直接用 codex_review 记录。不等核验结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。下一单用到上一单的结果时，在任务书里写明上一单的任务号或产物路径（或用 builds_on 声明），这样派出的单记为建立在未验收任务之上，最多叠 2 层；互不相关的单不受层数限制。
 - 核验判 not_met 或记 needs_changes 时，先用 codex_continue 返工原单，再看回执列出的下游任务是否用到了受影响的内容：用到的等原单返工通过后重新核验，没用到的在它的 codex_review notes 写「upstream:原单任务号: 理由」（不必等原单返工结束）。向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
 - 有单在跑时先推进其他获准的独立工作；需要等待时，用 codex_status({job_id: "J1", job_ids: ["J2", "J3"], wait_seconds: 3600}) 等任意一单完成，同时结束的会一起返回，其余继续跑。先处理已返回的报告，再等剩余任务，不零等待轮询或重复派单。有 DSH 后台任务服务时，空闲会话也会收到完成通知；用户叫停后不靠通知自动续跑。
 `;
@@ -1154,6 +1159,12 @@ function blockedVerificationAdvice(value) {
     .map(([label, rows]) => `\n[${label}] 第 ${rows.join('、')} 条：${actions[label]}`).join('');
 }
 
+const PRODUCTS_VERIFY_NUDGE = '任务结束后只做机械核对：产物在不在、结论有没有带出处、数字对不对得上；内容是否属实用 codex_verify 交给独立 Codex 核验。';
+function stripProductsVerifyNudge(text) {
+  if (typeof text !== 'string' || !text.includes(PRODUCTS_VERIFY_NUDGE)) return text;
+  return text.split('\n').filter(line => line.trim() !== PRODUCTS_VERIFY_NUDGE).join('\n');
+}
+
 // resumed：这次是否带了 resume；codex_status 不知道时传 undefined，按 runner 有没有给 thread_id 判断
 // readOnly：这次是不是只读任务；host_access=true、write=false 的任务沙箱是 danger-full-access，只能由调用方告知
 export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false } = {}) {
@@ -1250,7 +1261,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     .replace('用只读检查逐条核验', '先对产物做机械核对，逐条检查')
     .replace('先用 git status 或对比文件确认现状', '先用 git status 核对文件列表，内容核对交给 codex_verify')
     .replace('再用 git status 或对比文件核对已有产物', '再用 git status 核对产物列表，内容核对交给 codex_verify') +
-    '\n任务结束后只做机械核对：产物在不在、结论有没有带出处、数字对不对得上；内容是否属实用 codex_verify 交给独立 Codex 核验。';
+    `\n${PRODUCTS_VERIFY_NUDGE}`;
   acceptance ??= value.acceptance ?? value.context?.acceptance;
   const recordReview = plannerAnswers
     ? RECORD_REVIEW.replace('用户明确接受已列出的偏差时', '已列出的偏差符合用户原始目标和已有事实时') + PLANNER_ANSWERS : RECORD_REVIEW;
@@ -1971,6 +1982,8 @@ const LOW_RISK_DOC_DATA_EXTS = new Set([
   '.csv', '.tsv', '.pdf', '.docx', '.xlsx', '.pptx',
   '.png', '.jpg', '.jpeg',
 ]);
+export const RISK_TIER_MAX_LOW_RISK_FILES = 5;
+export const RISK_TIER_MAX_LOW_RISK_DIFF_BYTES = 100_000;
 
 function isHighRiskJob(job) {
   if (!job || typeof job !== 'object') return false;
@@ -1980,13 +1993,53 @@ function isHighRiskJob(job) {
     routing?.high_risk === true || routing?.risk === 'high' || routing?.risk_tier === 'high';
 }
 
+function hasDeletedFiles(job) {
+  if (!job || typeof job !== 'object') return false;
+  if (job.needs_manual_review === true) return true;
+  if (Array.isArray(job.unexpected_deletions) && job.unexpected_deletions.length > 0) return true;
+  if (Array.isArray(job.files_changed) && job.files_changed.some(f => {
+    if (!f || typeof f !== 'object') return false;
+    const change = String(f.change ?? f.status ?? f.kind ?? '').toLowerCase();
+    return change === 'deleted' || change === 'removed' || change === 'd';
+  })) return true;
+  return false;
+}
+
+function isBulkRewriteJob(job) {
+  if (!job || typeof job !== 'object') return false;
+  const files = Array.isArray(job.files_changed) ? job.files_changed : [];
+  if (Number.isFinite(job.files_changed_total) && job.files_changed_total > files.length) return true;
+  if (files.length > RISK_TIER_MAX_LOW_RISK_FILES) return true;
+  if (Number.isFinite(job.files_changed_total) && job.files_changed_total > RISK_TIER_MAX_LOW_RISK_FILES) return true;
+  if (Number.isFinite(job.diff_files) && job.diff_files > RISK_TIER_MAX_LOW_RISK_FILES) return true;
+  if (Number.isFinite(job.diff_bytes) && job.diff_bytes > RISK_TIER_MAX_LOW_RISK_DIFF_BYTES) return true;
+  return false;
+}
+
+function hasAnyChangedFiles(job) {
+  if (!job || typeof job !== 'object') return false;
+  if (Array.isArray(job.files_changed) && job.files_changed.length > 0) return true;
+  if (Number.isFinite(job.files_changed_total) && job.files_changed_total > 0) return true;
+  if (Number.isFinite(job.diff_files) && job.diff_files > 0) return true;
+  if (Array.isArray(job.write_paths) && job.write_paths.length > 0) return true;
+  if (Array.isArray(job.out_of_scope) && job.out_of_scope.length > 0) return true;
+  return false;
+}
+
+function jobOutOfScope(job) {
+  if (!job || typeof job !== 'object') return [];
+  if (Array.isArray(job.out_of_scope)) return job.out_of_scope;
+  if (job.cwd && Array.isArray(job.scope_paths)) return outOfScope(job, job.cwd, job.scope_paths);
+  return [];
+}
+
 function allLowRiskDocOrDataFiles(job) {
   if (!Array.isArray(job?.files_changed)) return false;
-  if (Number.isFinite(job.files_changed_total) && job.files_changed_total > job.files_changed.length) return false;
+  if (hasDeletedFiles(job) || isBulkRewriteJob(job)) return false;
   const rawPaths = [
     ...job.files_changed.map(f => typeof f === 'string' ? f : f?.path),
     ...(Array.isArray(job.write_paths) ? job.write_paths : []),
-    ...(Array.isArray(job.out_of_scope) ? job.out_of_scope : []),
+    ...jobOutOfScope(job),
   ];
   if (!rawPaths.length) return false;
   return rawPaths.every(raw => {
@@ -2004,9 +2057,19 @@ function allLowRiskDocOrDataFiles(job) {
 export function autoVerifyRiskSkipReason(job) {
   if (!job || typeof job !== 'object') return '';
   if ((job.execution_status ?? job.status) !== 'completed') return '';
+  if (job.worktree_commit_error || job.needs_manual_review) return '';
+  if (job.report_status === 'invalid' || job.report_status === 'missing') return '';
   if (Array.isArray(job.context?.must_verify) && job.context.must_verify.length > 0) return '';
   if (isHighRiskJob(job)) return '';
-  if (job.context?.write === false) return '只读单（write=false）';
+  const report = job.structured ?? job.report;
+  if (flaggedCriteria(job).length > 0) return '';
+  if (Array.isArray(report?.blockers) && report.blockers.length > 0) return '';
+  if (Array.isArray(report?.deviations) && report.deviations.length > 0) return '';
+  if (Array.isArray(report?.unresolved) && report.unresolved.length > 0) return '';
+  if (jobOutOfScope(job).length > 0) return '';
+  if (hasDeletedFiles(job)) return '';
+  if (isBulkRewriteJob(job)) return '';
+  if (job.context?.write === false) return hasAnyChangedFiles(job) ? '' : '只读单（write=false）';
   if (allLowRiskDocOrDataFiles(job)) return '改动文件全部为非测试目录下的低风险文档或数据产物';
   return '';
 }
@@ -2981,6 +3044,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const verificationState = hostVerifications.get(jobService) ?? { starts: new Map(), automatic: new Map() };
   if (jobService) hostVerifications.set(jobService, verificationState);
   const { starts: verificationStarts, automatic: autoVerifications } = verificationState;
+  const riskTierSkips = verificationState.riskTierSkips ??= new Map();
+  const recordRiskTierSkip = (id, reason) => {
+    if (!id) return Promise.resolve();
+    let pending = riskTierSkips.get(id);
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(() => conductor.recordRiskTierSkip(id, reason))
+        .catch(() => undefined);
+      riskTierSkips.set(id, pending);
+    }
+    return pending;
+  };
   const dispatchTimes = verificationState.dispatchTimes ??= new Map();
   const rememberDispatch = (id, at) => {
     if (id && Number.isFinite(at)) dispatchTimes.set(id, Math.min(dispatchTimes.get(id) ?? Infinity, at));
@@ -3020,25 +3095,46 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 旧实例仍按 High 自动派了一单核验。卸载后不再自动派单，核验由新实例的补扫（加载时和各会话下一次调用工具时）接上。
   let disposed = false;
   ctx.effect?.(() => () => { disposed = true; });
-  const autoVerifyEligibleBase = (value) => Boolean(value.job_id && value.context?.owner && !value.context.verification_of &&
+  const autoVerifyCommonBase = (value) => Boolean(value.job_id && value.context?.owner && !value.context.verification_of &&
     (value.execution_status ?? value.status) === 'completed' &&
     !value.worktree_commit_error && !value.needs_manual_review &&
     value.verification_status === 'unreviewed' && value.report_status !== 'invalid' &&
     !beforeCutoff(value, autoVerifyFrom) && validReport(value.report) &&
-    (flaggedCriteria(value).length || value.context.must_verify?.length) &&
     !(cfg.autoVerifySkipQuestions && awaitingAnswers(value)));
+  const riskTierMandatoryAutoVerify = (value) => {
+    if (cfg.autoVerify.riskTier !== true || !automaticCandidate(value) || !autoVerifyCommonBase(value)) return false;
+    const report = value.structured ?? value.report;
+    return Boolean(
+      flaggedCriteria(value).length ||
+      value.context.must_verify?.length ||
+      report?.blockers?.length ||
+      report?.deviations?.length ||
+      jobOutOfScope(value).length ||
+      hasDeletedFiles(value) ||
+      isBulkRewriteJob(value) ||
+      isHighRiskJob(value)
+    );
+  };
   async function withAutoVerification(value, exec, { catchup = false } = {}) {
     if (cfg.autoVerify.mode === 'off' || disposed) return value;
     const id = value.job_id;
-    const riskReason = cfg.autoVerify.riskTier === true && autoVerifyEligibleBase(value) ? autoVerifyRiskSkipReason(value) : '';
+    const riskReason = cfg.autoVerify.riskTier === true && autoVerifyCommonBase(value) ? autoVerifyRiskSkipReason(value) : '';
     const sampledByRiskTier = Boolean(riskReason) && riskTierSampled(id, cfg.autoVerify.riskTierSample);
     if (riskReason && !sampledByRiskTier) {
       if (catchup) return value;
-      const line = `按风险分级跳过自动核验（${riskReason}）。如仍需独立核验，规划器可手动调用 codex_verify ${id}。`;
-      return { ...value, auto_verify: { skipped: riskReason, risk_tier: 'low' },
-        next: [value.next, line].filter(Boolean).join('\n') };
+      const line = `风险分级跳过核验（${riskReason}）：本单为低风险且未命中抽检，无需手动补派 codex_verify，核对报告无误后直接用 codex_review ${id} 结案。`;
+      await recordRiskTierSkip(id, riskReason);
+      const skipReceipt = {
+        auto_verify: { skipped: riskReason, risk_tier: 'low', risk_tier_skipped: true },
+        line,
+        stripProductsVerifyNudge: true,
+      };
+      if (!autoVerifications.has(id)) autoVerifications.set(id, Promise.resolve(skipReceipt));
+      const baseNext = stripProductsVerifyNudge(value.next);
+      return { ...value, auto_verify: skipReceipt.auto_verify,
+        next: [baseNext, line].filter(Boolean).join('\n') };
     }
-    if (!sampledByRiskTier && !eligibleForAutoVerification(value)) return value;
+    if (!sampledByRiskTier && !eligibleForAutoVerification(value) && !riskTierMandatoryAutoVerify(value)) return value;
     if (!flaggedCriteria(value).length && await verifiedUnchangedParent(value, exec?.signal)) return value;
     const owner = lastSuccessor(aliases, value.context.owner) ?? value.context.owner;
     const ownerAgent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
@@ -3047,7 +3143,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     let pending = autoVerifications.get(id);
     if (catchup && pending) {
       const receipt = await pending;
-      if (receipt?.auto_verify.job_id || autoVerifications.get(id) !== pending) return value;
+      if (receipt?.auto_verify.job_id || receipt?.auto_verify?.risk_tier_skipped || autoVerifications.get(id) !== pending) return value;
       // 满额或启动失败的回执可在下次扫描时重试。
       pending = undefined;
     }
@@ -3072,9 +3168,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           const current = await conductor.waitJob(id, 0);
           if (unknownState(current)) return skipped(current.error ?? current.error_kind ?? current.status, 'error');
           const refreshed = withReport(current);
-          const refreshedSampled = cfg.autoVerify.riskTier === true && autoVerifyEligibleBase(refreshed) &&
+          const refreshedSampled = cfg.autoVerify.riskTier === true && autoVerifyCommonBase(refreshed) &&
             Boolean(autoVerifyRiskSkipReason(refreshed)) && riskTierSampled(id, cfg.autoVerify.riskTierSample);
-          if (!refreshedSampled && !eligibleForAutoVerification(refreshed)) return;
+          if (!refreshedSampled && !eligibleForAutoVerification(refreshed) && !riskTierMandatoryAutoVerify(refreshed)) return;
           if (cfg.verificationReuse && withoutVerificationProduct(current)) {
             const reason = `任务 ${id} 受阻，未记录改动或可核验结果。先解除阻塞。`;
             return { auto_verify: { skipped: reason }, line: reason };
@@ -3582,12 +3678,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (auto && !settled?.skipAutoVerify) {
           const autoRes = await withAutoVerification(withReport(current), exec);
           receipt = await autoVerifications.get(id) ?? (autoRes?.auto_verify?.risk_tier === 'low'
-            ? { auto_verify: autoRes.auto_verify, line: autoRes.next?.split('\n').at(-1) } : undefined);
+            ? { auto_verify: autoRes.auto_verify, line: autoRes.next?.split('\n').at(-1), stripProductsVerifyNudge: true } : undefined);
         }
       } catch (error) { autoVerifyWarning(error); }
     }
     let text = rendered;
     if (receipt) {
+      if (receipt.stripProductsVerifyNudge || receipt.auto_verify?.risk_tier_skipped) {
+        text = stripProductsVerifyNudge(text);
+      }
       const marker = '\n--- 下一步 ---\n';
       const idx = receipt.prepend ? text.lastIndexOf(marker) : -1;
       if (idx !== -1 && !text.includes(receipt.line)) {

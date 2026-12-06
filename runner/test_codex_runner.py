@@ -10635,6 +10635,145 @@ class MetricsLedgerTests(unittest.TestCase):
         self.assertIn("riskTier", rendered)
         self.assertIn("50.0%", rendered)
 
+    def test_risk_tier_skip_metrics_and_dispatch_stats_columns(self):
+        cr = self.runner
+        tools_dir = RUNNER.parent.parent / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import dispatch_stats
+
+        t0 = 1765001000.0
+        codex_home = Path(self.tmp.name) / "isolated-codex-home"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        env = {
+            **os.environ,
+            "CODEX_RUNNER_HOME": str(self.home),
+            "CODEX_HOME": str(codex_home),
+            "PYTHONIOENCODING": "utf-8",
+        }
+
+        def run_runner_cli(*argv):
+            proc = subprocess.run(
+                [sys.executable, str(RUNNER), *argv],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, f"runner CLI failed: {proc.stderr or proc.stdout}")
+            return json.loads(proc.stdout)
+
+        # 1. Completed exec job recorded as risk-tier skipped via runner CLI subcommand
+        jd_skip = self.home / "jobs" / "20261206-020000-skip01"
+        jd_skip.mkdir(parents=True, exist_ok=True)
+        (jd_skip / "args.json").write_text(json.dumps({
+            "cwd": str(self.tmp.name),
+            "engine": "gemini",
+            "context": {"owner": "sess-s", "write": True},
+        }), encoding="utf-8")
+        res_skip = {
+            "status": "completed",
+            "started_at": t0,
+            "finished_at": t0 + 20.0,
+            "duration_s": 20.0,
+            "report_status": "valid",
+            "criteria_counts": {"met": 2, "not_met": 0, "blocked": 0},
+        }
+        (jd_skip / "result.json").write_text(json.dumps(res_skip), encoding="utf-8")
+        cr.append_job_metrics(jd_skip, res_skip)
+
+        out1 = run_runner_cli("record-risk-skip", "20261206-020000-skip01", "--reason", "改动文件全部为非测试目录下的低风险文档或数据产物")
+        self.assertEqual(out1.get("status"), "recorded")
+        self.assertIs(out1.get("risk_tier_skipped"), True)
+        # Idempotent second call does not duplicate metrics lines
+        out2 = run_runner_cli("record-risk-skip", "20261206-020000-skip01", "--reason", "改动文件全部为非测试目录下的低风险文档或数据产物")
+        self.assertEqual(out2.get("status"), "already_recorded")
+
+        # 2. Normal (non-skipped) completed exec job
+        jd_exec = self.home / "jobs" / "20261206-020100-exec01"
+        jd_exec.mkdir(parents=True, exist_ok=True)
+        (jd_exec / "args.json").write_text(json.dumps({
+            "cwd": str(self.tmp.name),
+            "engine": "gemini",
+            "context": {"owner": "sess-s", "write": True},
+        }), encoding="utf-8")
+        res_exec = {
+            "status": "completed",
+            "started_at": t0 + 30.0,
+            "finished_at": t0 + 60.0,
+            "duration_s": 30.0,
+            "report_status": "valid",
+            "criteria_counts": {"met": 2, "not_met": 0, "blocked": 0},
+        }
+        (jd_exec / "result.json").write_text(json.dumps(res_exec), encoding="utf-8")
+        cr.append_job_metrics(jd_exec, res_exec)
+
+        # 3. Sampled verify job that PASSED and one that FAILED (not_met=1)
+        for jid, not_met, offset in [("20261206-020200-sv01", 0, 70.0), ("20261206-020300-sv02", 1, 110.0)]:
+            jd = self.home / "jobs" / jid
+            jd.mkdir(parents=True, exist_ok=True)
+            (jd / "args.json").write_text(json.dumps({
+                "cwd": str(self.tmp.name),
+                "engine": "gemini",
+                "context": {
+                    "owner": "sess-s",
+                    "write": False,
+                    "verification_of": "20261206-020100-exec01",
+                    "routing": {"risk_tier_sampled": True},
+                },
+            }), encoding="utf-8")
+            res = {
+                "status": "completed",
+                "started_at": t0 + offset,
+                "finished_at": t0 + offset + 25.0,
+                "duration_s": 25.0,
+                "report_status": "valid",
+                "criteria_counts": {"met": 2 - not_met, "not_met": not_met, "blocked": 0},
+            }
+            (jd / "result.json").write_text(json.dumps(res), encoding="utf-8")
+            cr.append_job_metrics(jd, res)
+
+        # Backfill preserves risk_tier_skipped
+        bf_skip, _ = dispatch_stats._build_record_from_job_dir(jd_skip)
+        self.assertIs(bf_skip.get("risk_tier_skipped"), True)
+        self.assertIn("低风险文档", bf_skip.get("risk_tier_skip_reason") or "")
+
+        # Live metrics ledger loads deduplicated records with risk_tier_skipped=True
+        loaded_jobs, loaded_reviews, _ = dispatch_stats.load_metrics(self.home / "metrics")
+        by_id = {j["job_id"]: j for j in loaded_jobs}
+        self.assertIs(by_id["20261206-020000-skip01"].get("risk_tier_skipped"), True)
+        self.assertIs(by_id["20261206-020100-exec01"].get("risk_tier_skipped"), False)
+
+        rep = dispatch_stats.build_report(
+            loaded_jobs,
+            loaded_reviews,
+            {},
+            now_ts=t0 + 600.0,
+            since_ts=t0 - 10.0,
+            until_ts=t0 + 600.0,
+            by="hour",
+        )
+        rw = rep["rework"]
+        self.assertEqual(rw["risk_tier_skipped"], 1)
+        self.assertAlmostEqual(rw["risk_tier_skip_rate"], 0.5, places=6)
+        self.assertEqual(rw["risk_tier_sample_verified"], 2)
+        self.assertEqual(rw["risk_tier_sample_failed"], 1)
+        self.assertAlmostEqual(rw["risk_tier_sample_fail_rate"], 0.5, places=6)
+        # Overview window summary exposes both columns
+        ov24 = [o for o in rep["overviews"] if o["label"] == "24h"][0]
+        self.assertEqual(ov24["risk_tier_skipped"], 1)
+        self.assertAlmostEqual(ov24["risk_tier_sample_fail_rate"], 0.5, places=6)
+
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            dispatch_stats.render_report(rep, plain=True)
+        rendered = buf.getvalue()
+        self.assertIn("Skip", rendered)
+        self.assertIn("SmpFail%", rendered)
+        self.assertIn("riskTier skipped verifications", rendered)
+        self.assertIn("riskTier sample verify fail rate", rendered)
+
     def test_dispatch_stats_true_rework_continuation_and_self_blocked(self):
         tools_dir = RUNNER.parent.parent / "tools"
         if str(tools_dir) not in sys.path:

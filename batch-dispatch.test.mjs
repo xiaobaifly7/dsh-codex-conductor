@@ -96,6 +96,7 @@ function makeHarness({ config = {}, running = false, jobs, listed, statuses = {}
       return { jobs: filtered.map(j => structuredClone(j)), total: filtered.length };
     }
     if (argv[0] === 'repeat-guard') return { status: 'completed', blocks: [], standing: [] };
+    if (argv[0] === 'record-risk-skip') return { status: 'recorded', job_id: argv[1], risk_tier_skipped: true };
     if (argv[0] === 'review') return { verification_status: JSON.parse(options.stdin).status };
     if (argv[0] === 'products') return { status: 'completed', owner: argv[2], paths: [] };
     if (argv[0] === 'summary') return { groups: [], usage_total: {} };
@@ -442,36 +443,80 @@ function flaggedJob(id, overrides = {}, contextOverrides = {}) {
   };
 }
 
-test('Item 4: autoVerify.riskTier skips read-only and low-risk doc/data jobs with clear receipt and manual codex_verify hint', async () => {
-  // 1. Read-only job (write=false) with riskTierSample=0 -> skipped
-  const roJob = flaggedJob('RO-1', { sandbox: 'read-only', files_changed: [] }, { write: false });
+function cleanDocJob(id, overrides = {}, contextOverrides = {}) {
+  const nowS = Math.floor(Date.now() / 1000) + 60;
+  return {
+    job_id: id,
+    status: 'completed',
+    execution_status: 'completed',
+    verification_status: 'unreviewed',
+    review_status: 'ok',
+    report_status: 'valid',
+    started_at: nowS - 10,
+    finished_at: nowS,
+    cwd: '/work/project',
+    log_dir: `/runner/jobs/${id}`,
+    sandbox: 'workspace-write',
+    context: {
+      owner: exec.agent.id,
+      task: '整理文档并核对验收标准',
+      acceptance,
+      write: true,
+      ...contextOverrides,
+    },
+    files_changed: [{ path: 'docs/guide.md', change: 'modified' }],
+    files_changed_total: 1,
+    diff_files: 1,
+    diff_bytes: 1024,
+    structured: report(acceptance, {
+      criteria: [
+        { criterion: acceptance[0], status: 'met', evidence: 'docs/guide.md:10 已核对' },
+        { criterion: acceptance[1], status: 'met', evidence: 'docs/guide.md:20 已核对' },
+      ],
+    }),
+    ...overrides,
+  };
+}
+
+test('Item 4: autoVerify.riskTier skips clean read-only and low-risk doc/data jobs with clear direct-closeout receipt', async () => {
+  // 1. Clean read-only job (write=false) with riskTierSample=0 -> skipped
+  const roJob = cleanDocJob('RO-1', { sandbox: 'read-only', files_changed: [], files_changed_total: 0, diff_files: 0, diff_bytes: 0 }, { write: false });
   const hRo = makeHarness({ config: { autoVerify: { mode: 'flagged', riskTier: true, riskTierSample: 0 } }, statuses: { 'RO-1': roJob } });
   const rRo = await hRo.tools.codex_status.execute({ job_id: 'RO-1' }, exec);
-  assert.equal(hRo.starts.length, 0, 'read-only job must not auto-dispatch verification');
+  assert.equal(hRo.starts.length, 0, 'clean read-only job must not auto-dispatch verification');
   assert.equal(rRo.auto_verify?.risk_tier, 'low');
-  assert.match(rRo.next, /按风险分级跳过自动核验/);
+  assert.equal(rRo.auto_verify?.risk_tier_skipped, true);
+  assert.match(rRo.next, /风险分级跳过核验/);
   assert.match(rRo.next, /只读/);
-  assert.match(rRo.next, /codex_verify/);
+  assert.match(rRo.next, /codex_review RO-1/);
 
-  // 2. Docs/data-only job (.md, .csv, .png, not under test/tests) with riskTierSample=0 -> skipped
-  const docJob = flaggedJob('DOC-1', {
-    files_changed: [{ path: 'docs/guide.md' }, { path: 'reports/table.csv' }, { path: 'assets/chart.PNG' }],
+  // 2. Clean docs/data-only job (.md, .csv, .png, not under test/tests) with riskTierSample=0 -> skipped
+  const docJob = cleanDocJob('DOC-1', {
+    files_changed: [
+      { path: 'docs/guide.md', change: 'modified' },
+      { path: 'reports/table.csv', change: 'added' },
+      { path: 'assets/chart.PNG', change: 'added' },
+    ],
+    files_changed_total: 3,
+    diff_files: 3,
   });
   const hDoc = makeHarness({ config: { autoVerify: { mode: 'flagged', riskTier: true, riskTierSample: 0 } }, statuses: { 'DOC-1': docJob } });
   const rDoc = await hDoc.tools.codex_status.execute({ job_id: 'DOC-1' }, exec);
-  assert.equal(hDoc.starts.length, 0, 'doc/data-only job must not auto-dispatch verification');
+  assert.equal(hDoc.starts.length, 0, 'clean doc/data-only job must not auto-dispatch verification');
   assert.equal(rDoc.auto_verify?.risk_tier, 'low');
-  assert.match(rDoc.next, /按风险分级跳过自动核验/);
-  assert.match(rDoc.next, /codex_verify/);
+  assert.equal(rDoc.auto_verify?.risk_tier_skipped, true);
+  assert.match(rDoc.next, /风险分级跳过核验/);
+  assert.match(rDoc.next, /codex_review DOC-1/);
 });
 
-test('Item 4: autoVerify.riskTier still auto-verifies .json, config, code, test/tests files, high-risk, and must_verify jobs', async () => {
+test('Item 4: autoVerify.riskTier still auto-verifies .json, config, code, test/tests files, flagged, high-risk, and must_verify jobs', async () => {
   const cases = [
     ['json', flaggedJob('J-JSON', { files_changed: [{ path: 'docs/a.md' }, { path: 'config/app.json' }] })],
     ['yaml', flaggedJob('J-YML', { files_changed: [{ path: 'config/app.yml' }] })],
     ['code', flaggedJob('J-CODE', { files_changed: [{ path: 'src/index.mjs' }] })],
     ['tests-dir-md', flaggedJob('J-TESTMD', { files_changed: [{ path: 'tests/README.md' }] })],
     ['test-dir-txt', flaggedJob('J-TESTTXT', { files_changed: [{ path: 'pkg/test/fixture.txt' }] })],
+    ['flagged-doc', flaggedJob('J-FLAGDOC', { files_changed: [{ path: 'docs/guide.md' }] })],
     ['must-verify', flaggedJob('J-MUST', { files_changed: [{ path: 'docs/guide.md' }] }, { must_verify: [1] })],
     ['high-risk', flaggedJob('J-HIGH', { files_changed: [{ path: 'docs/guide.md' }], high_risk: true })],
   ];
@@ -481,7 +526,7 @@ test('Item 4: autoVerify.riskTier still auto-verifies .json, config, code, test/
     const res = await h.tools.codex_status.execute({ job_id: job.job_id }, exec);
     assert.equal(h.starts.length, 1, `${label}: must still auto-dispatch verification`);
     assert.equal(res.auto_verify?.job_id, 'JOB-1', `${label}: auto_verify must carry verification job_id`);
-    assert.doesNotMatch(res.next ?? '', /按风险分级跳过自动核验/, `${label}: must not show risk-tier skip`);
+    assert.doesNotMatch(res.next ?? '', /风险分级跳过核验|按风险分级跳过自动核验/, `${label}: must not show risk-tier skip`);
   }
 });
 
@@ -495,7 +540,7 @@ test('Item 4: autoVerify.riskTier=false preserves exact legacy behavior', async 
   const res = await h.tools.codex_status.execute({ job_id: 'DOC-LEGACY' }, exec);
   assert.equal(h.starts.length, 1, 'riskTier=false must auto-verify .md-only flagged job as before');
   assert.equal(res.auto_verify?.job_id, 'JOB-1');
-  assert.doesNotMatch(res.next ?? '', /按风险分级跳过自动核验/);
+  assert.doesNotMatch(res.next ?? '', /风险分级跳过核验|按风险分级跳过自动核验/);
 
   // Closeout with riskTier=false still enforces independent evidence level.
   await assert.rejects(
@@ -511,33 +556,25 @@ test('Item 4: autoVerify.riskTier=false preserves exact legacy behavior', async 
   );
 });
 
-test('Item 4: jobs skipped by autoVerify.riskTier can close out normally via planner-level codex_review without getting stuck', async () => {
-  const docJob = flaggedJob('DOC-CLOSE', { files_changed: [{ path: 'docs/guide.md' }] });
-  const roJob = flaggedJob('RO-CLOSE', { sandbox: 'read-only', files_changed: [] }, { write: false });
+test('Item 4: clean low-risk jobs skipped by autoVerify.riskTier close out cleanly via codex_review without getting stuck', async () => {
+  const docJob = cleanDocJob('DOC-CLOSE', { files_changed: [{ path: 'docs/guide.md', change: 'modified' }] });
+  const roJob = cleanDocJob('RO-CLOSE', { sandbox: 'read-only', files_changed: [], files_changed_total: 0, diff_files: 0, diff_bytes: 0 }, { write: false });
   let docClosed = false;
   const statuses = {
     'DOC-CLOSE': () => docClosed ? { ...docJob, verification_status: 'verified' } : docJob,
     'RO-CLOSE': () => roJob,
   };
   const h = makeHarness({
-    config: { autoVerify: 'flagged', closeoutEvidence: 'independent', acceptOpenEvidence: 'strict', closeoutGuard: true, plannerAnswers: true },
+    config: { autoVerify: { mode: 'flagged', riskTier: true, riskTierSample: 0 }, closeoutEvidence: 'independent', acceptOpenEvidence: 'strict', closeoutGuard: true, plannerAnswers: true },
     statuses,
   });
 
-  // 1. Copy-pasting the original report evidence is still rejected (planner-level review, not rubber-stamp).
-  await assert.rejects(
-    h.tools.codex_review.execute({
-      job_id: 'DOC-CLOSE',
-      status: 'verified',
-      criteria: [
-        { index: 1, status: 'met', evidence: 'docs/guide.md:10 已核对' },
-        { index: 2, status: 'met', evidence: 'docs/guide.md:20 缺少一处引用' },
-      ],
-    }, exec),
-    /不能照抄报告原文/,
-  );
+  // 1. Both clean low-risk jobs skip verification with direct closeout receipt
+  const rDoc = await h.tools.codex_status.execute({ job_id: 'DOC-CLOSE' }, exec);
+  assert.equal(rDoc.auto_verify?.risk_tier_skipped, true);
+  assert.match(rDoc.next, /风险分级跳过核验/);
 
-  // 2. Planner-level evidence closes DOC-CLOSE as verified cleanly without needing codex_verify.
+  // 2. Planner closes DOC-CLOSE directly as verified without needing codex_verify.
   const revVerified = await h.tools.codex_review.execute({
     job_id: 'DOC-CLOSE',
     status: 'verified',
@@ -549,19 +586,19 @@ test('Item 4: jobs skipped by autoVerify.riskTier can close out normally via pla
   assert.equal(revVerified.verification_status, 'verified');
   docClosed = true;
 
-  // 3. Planner can also close skipped RO-CLOSE as accepted_deviations (keeping criterion 2 not_met with accepted reason).
-  const revAccepted = await h.tools.codex_review.execute({
+  // 3. Planner closes skipped RO-CLOSE cleanly too.
+  const revRo = await h.tools.codex_review.execute({
     job_id: 'RO-CLOSE',
-    status: 'accepted_deviations',
+    status: 'verified',
     criteria: [
       { index: 1, status: 'met', evidence: '规划器核对只读调查输出，第 1 条已完整覆盖' },
-      { index: 2, status: 'not_met', evidence: '第 2 条引用源暂不可达', accepted: '只读摸底结论已足够支撑下一步决策，接受缺少该处次要引用' },
+      { index: 2, status: 'met', evidence: '规划器核对只读调查输出，第 2 条已完整覆盖' },
     ],
   }, exec);
-  assert.equal(revAccepted.verification_status, 'accepted_deviations');
+  assert.equal(revRo.verification_status, 'verified');
 
-  // 4. After closing DOC-CLOSE (and RO-CLOSE), closeoutGuard does not block subsequent codex_run.
-  statuses['RO-CLOSE'] = () => ({ ...roJob, verification_status: 'accepted_deviations' });
+  // 4. After closing DOC-CLOSE and RO-CLOSE, closeoutGuard does not block subsequent codex_run.
+  statuses['RO-CLOSE'] = () => ({ ...roJob, verification_status: 'verified' });
   const nextRun = await h.tools.codex_run.execute({
     task: '继续执行下一项独立只读检查任务并汇总结论',
     acceptance,
@@ -599,52 +636,41 @@ test('Item 4b: autoVerify.riskTierSample deterministically samples ~0.34 by job_
   assert.ok(sampledId && skippedId, 'must find both a sampled and an unsampled job_id');
 
   // 1. Default config (autoVerify: 'flagged' -> riskTier=true, riskTierSample=0.34):
-  //    sampled doc-only job dispatches verification with routing.risk_tier_sampled=true and receipt notice.
-  const sampledDoc = flaggedJob(sampledId, { files_changed: [{ path: 'docs/guide.md' }] });
+  //    sampled clean doc-only job dispatches verification with routing.risk_tier_sampled=true and receipt notice.
+  const sampledDoc = cleanDocJob(sampledId, { files_changed: [{ path: 'docs/guide.md', change: 'modified' }] });
   const hSampled = makeHarness({ running: true, config: { autoVerify: 'flagged' }, statuses: { [sampledId]: sampledDoc } });
   const rSampled = await hSampled.tools.codex_status.execute({ job_id: sampledId }, exec);
-  assert.equal(hSampled.starts.length, 1, 'sampled low-risk job must dispatch verification');
+  assert.equal(hSampled.starts.length, 1, 'sampled clean low-risk job must dispatch verification');
   assert.equal(rSampled.auto_verify?.job_id, 'JOB-1');
   assert.equal(rSampled.auto_verify?.risk_tier_sampled, true);
   assert.match(rSampled.next, /风险分级抽检：本单照常核验/);
   assert.equal(hSampled.starts[0].payload.context.routing?.risk_tier_sampled, true);
 
-  // Sampled job is NOT downgraded to planner-level closeout; independent evidence still applies.
-  await assert.rejects(
-    hSampled.tools.codex_review.execute({
-      job_id: sampledId,
-      status: 'verified',
-      criteria: [
-        { index: 1, status: 'met', evidence: '规划器独立核对 docs/guide.md:10 确认无误' },
-        { index: 2, status: 'met', evidence: '规划器独立核对 docs/guide.md:20 确认已补齐' },
-      ],
-    }, exec),
-    /没有独立依据/,
-  );
-
-  // 2. Unsampled doc-only job at default 0.34 is still skipped normally.
-  const skippedDoc = flaggedJob(skippedId, { files_changed: [{ path: 'docs/guide.md' }] });
+  // 2. Unsampled clean doc-only job at default 0.34 is skipped normally.
+  const skippedDoc = cleanDocJob(skippedId, { files_changed: [{ path: 'docs/guide.md', change: 'modified' }] });
   const hSkipped = makeHarness({ running: true, config: { autoVerify: 'flagged' }, statuses: { [skippedId]: skippedDoc } });
   const rSkipped = await hSkipped.tools.codex_status.execute({ job_id: skippedId }, exec);
   assert.equal(hSkipped.starts.length, 0, 'unsampled low-risk job must stay skipped');
   assert.equal(rSkipped.auto_verify?.risk_tier, 'low');
-  assert.match(rSkipped.next, /按风险分级跳过自动核验/);
+  assert.equal(rSkipped.auto_verify?.risk_tier_skipped, true);
+  assert.match(rSkipped.next, /风险分级跳过核验/);
 
-  // 3. riskTierSample=0 behaves identically to #185: even sampledId is skipped.
+  // 3. riskTierSample=0 skips even sampledId for clean low-risk jobs.
   const hZero = makeHarness({
     running: true,
     config: { autoVerify: { mode: 'flagged', riskTier: true, riskTierSample: 0 } },
     statuses: { [sampledId]: sampledDoc },
   });
   const rZero = await hZero.tools.codex_status.execute({ job_id: sampledId }, exec);
-  assert.equal(hZero.starts.length, 0, 'riskTierSample=0 must skip all low-risk jobs');
-  assert.match(rZero.next, /按风险分级跳过自动核验/);
+  assert.equal(hZero.starts.length, 0, 'riskTierSample=0 must skip all clean low-risk jobs');
+  assert.match(rZero.next, /风险分级跳过核验/);
 
-  // 4. riskTier=false behaves identically to original: dispatches verification without risk_tier_sampled flag or notice.
+  // 4. riskTier=false behaves identically to original: clean job does not sample/skip; flagged doc job dispatches without risk_tier_sampled.
+  const flaggedSampledDoc = flaggedJob(sampledId, { files_changed: [{ path: 'docs/guide.md' }] });
   const hOff = makeHarness({
     running: true,
     config: { autoVerify: { mode: 'flagged', riskTier: false, riskTierSample: 1 } },
-    statuses: { [sampledId]: sampledDoc },
+    statuses: { [sampledId]: flaggedSampledDoc },
   });
   const rOff = await hOff.tools.codex_status.execute({ job_id: sampledId }, exec);
   assert.equal(hOff.starts.length, 1);

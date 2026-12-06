@@ -4398,6 +4398,27 @@ def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
     usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
     criteria = result.get("criteria_counts") if isinstance(result.get("criteria_counts"), dict) else None
 
+    skip_meta = {}
+    skip_file = job_dir / "risk_tier_skip.json"
+    with suppress(OSError, ValueError, TypeError):
+        raw_skip = json.loads(skip_file.read_text("utf-8"))
+        if isinstance(raw_skip, dict):
+            skip_meta = raw_skip
+    risk_tier_skipped = bool(
+        skip_meta.get("risk_tier_skipped") is True
+        or result.get("risk_tier_skipped") is True
+        or routing.get("risk_tier_skipped") is True
+        or context.get("risk_tier_skipped") is True
+    )
+    risk_tier_skip_reason = (
+        skip_meta.get("reason")
+        or result.get("risk_tier_skip_reason")
+        or routing.get("risk_tier_skip_reason")
+        or context.get("risk_tier_skip_reason")
+    )
+    if not isinstance(risk_tier_skip_reason, str) or not risk_tier_skip_reason.strip():
+        risk_tier_skip_reason = None
+
     return {
         "schema_v": METRICS_SCHEMA_V,
         "job_id": job_dir.name,
@@ -4423,6 +4444,8 @@ def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
         "speculative_on": speculative_on,
         "ab": bool(routing.get("ab") is True),
         "risk_tier_sampled": bool(routing.get("risk_tier_sampled") is True or context.get("risk_tier_sampled") is True),
+        "risk_tier_skipped": risk_tier_skipped,
+        "risk_tier_skip_reason": risk_tier_skip_reason,
         "started_at": started_at,
         "finished_at": finished_at,
         "first_running_at": timings["first_running_at"] if timings is not None else None,
@@ -4463,6 +4486,46 @@ def append_job_metrics(job_dir, result, *, activity=None):
         ts = record.get("finished_at") if isinstance(record.get("finished_at"), (int, float)) else time.time()
         month = time.strftime("%Y%m", time.localtime(ts))
         _append_metrics_line(metrics_dir, f"jobs-{month}.jsonl", record)
+
+
+def record_risk_skip_job(job_id, reason=""):
+    job_dir = job_directory(job_id)
+    if not job_dir.is_dir():
+        return {"status": "failed", "job_id": job_id, "error_kind": "unknown_job", "error": f"Unknown job: {job_id}", "retryable": False}
+    skip_file = job_dir / "risk_tier_skip.json"
+    if skip_file.exists():
+        existing = {}
+        with suppress(OSError, ValueError, TypeError):
+            raw = json.loads(skip_file.read_text("utf-8"))
+            if isinstance(raw, dict):
+                existing = raw
+        return {
+            "status": "already_recorded",
+            "job_id": job_id,
+            "risk_tier_skipped": True,
+            "reason": existing.get("reason") or reason or "",
+        }
+    payload = {
+        "risk_tier_skipped": True,
+        "reason": str(reason or ""),
+        "recorded_at": time.time(),
+    }
+    tmp_path = job_dir / f".risk_tier_skip.{os.getpid()}.tmp"
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, skip_file)
+    result = {}
+    with suppress(OSError, ValueError, TypeError):
+        raw_res = json.loads((job_dir / "result.json").read_text("utf-8"))
+        if isinstance(raw_res, dict):
+            result = raw_res
+    if result:
+        append_job_metrics(job_dir, result)
+    return {
+        "status": "recorded",
+        "job_id": job_id,
+        "risk_tier_skipped": True,
+        "reason": payload["reason"],
+    }
 
 
 def append_review_metrics(job_dir, job_id, entry, review_index):
@@ -6406,6 +6469,9 @@ def main():
     rollback = sub.add_parser("rollback")
     rollback.add_argument("job_id", type=job_identifier)
     rollback.add_argument("--check", action="store_true", help="Only test whether the patch still reverses cleanly")
+    risk_skip = sub.add_parser("record-risk-skip")
+    risk_skip.add_argument("job_id", type=job_identifier)
+    risk_skip.add_argument("--reason", default="")
     args = parser.parse_args()
     if hasattr(args, "lost_after") and not (isfinite(args.lost_after) and args.lost_after >= 0):
         parser.error("--lost-after requires nonnegative finite seconds")
@@ -6471,6 +6537,13 @@ def main():
         except (OSError, ValueError, KeyError) as e:
             emit({"status": "failed", "job_id": args.job_id, "error_kind": "invalid_record", "error": str(e),
                   "retryable": False, "rolled_back": False})
+        return
+    if args.command == "record-risk-skip":
+        try:
+            emit(record_risk_skip_job(args.job_id, args.reason))
+        except (OSError, ValueError) as e:
+            emit({"status": "failed", "job_id": args.job_id, "error_kind": "invalid_record", "error": str(e),
+                  "retryable": False})
         return
     if args.command in ("list", "summary", "output"):
         # Whole-history scans ask for everything at once: each page re-reads every matching job to sort it.

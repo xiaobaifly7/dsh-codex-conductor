@@ -388,6 +388,30 @@ def _build_record_from_job_dir(job_dir: Path) -> tuple[dict | None, list[dict]]:
     usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
     criteria = result.get("criteria_counts") if isinstance(result.get("criteria_counts"), dict) else None
 
+    skip_meta = {}
+    skip_file = job_dir / "risk_tier_skip.json"
+    if skip_file.is_file():
+        try:
+            raw_skip = json.loads(skip_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_skip, dict):
+                skip_meta = raw_skip
+        except (OSError, ValueError):
+            pass
+    risk_tier_skipped = bool(
+        skip_meta.get("risk_tier_skipped") is True
+        or result.get("risk_tier_skipped") is True
+        or routing.get("risk_tier_skipped") is True
+        or context.get("risk_tier_skipped") is True
+    )
+    risk_tier_skip_reason = (
+        skip_meta.get("reason")
+        or result.get("risk_tier_skip_reason")
+        or routing.get("risk_tier_skip_reason")
+        or context.get("risk_tier_skip_reason")
+    )
+    if not isinstance(risk_tier_skip_reason, str) or not risk_tier_skip_reason.strip():
+        risk_tier_skip_reason = None
+
     job_record = {
         "schema_v": METRICS_SCHEMA_V,
         "job_id": job_dir.name,
@@ -413,6 +437,8 @@ def _build_record_from_job_dir(job_dir: Path) -> tuple[dict | None, list[dict]]:
         "speculative_on": speculative_on,
         "ab": bool(routing.get("ab") is True),
         "risk_tier_sampled": bool(routing.get("risk_tier_sampled") is True or context.get("risk_tier_sampled") is True),
+        "risk_tier_skipped": risk_tier_skipped,
+        "risk_tier_skip_reason": risk_tier_skip_reason,
         "started_at": started_at,
         "finished_at": finished_at,
         "first_running_at": timings["first_running_at"] if timings is not None else None,
@@ -560,6 +586,17 @@ def _build_record_from_listing_cache(cache_file: Path) -> tuple[dict | None, lis
         "speculative_on": speculative_on,
         "ab": bool(routing.get("ab") is True),
         "risk_tier_sampled": bool(routing.get("risk_tier_sampled") is True or context.get("risk_tier_sampled") is True),
+        "risk_tier_skipped": bool(
+            details.get("risk_tier_skipped") is True
+            or routing.get("risk_tier_skipped") is True
+            or context.get("risk_tier_skipped") is True
+        ),
+        "risk_tier_skip_reason": (
+            details.get("risk_tier_skip_reason")
+            or routing.get("risk_tier_skip_reason")
+            or context.get("risk_tier_skip_reason")
+            or None
+        ),
         "started_at": started_at,
         "finished_at": finished_at,
         "first_running_at": None,
@@ -1137,7 +1174,14 @@ def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: 
         if revs_sorted[0].get("status") == "needs_changes":
             first_rejected += 1
 
-    # riskTier quality-sampled verification pass rate in window.
+    # riskTier skipped count among completed exec jobs in window.
+    risk_tier_skipped = sum(
+        1 for j in win_exec_completed
+        if j.get("risk_tier_skipped") is True
+    )
+    risk_tier_skip_rate = (risk_tier_skipped / len(win_exec_completed)) if win_exec_completed else None
+
+    # riskTier quality-sampled verification pass/fail rate in window.
     sample_verified = 0
     sample_passed = 0
     for j in win_jobs:
@@ -1161,6 +1205,7 @@ def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: 
             if revs_sorted[-1].get("status") in ("verified", "accepted_deviations"):
                 sample_passed += 1
 
+    sample_failed = sample_verified - sample_passed
     return {
         "exec_non_infra_jobs": len(win_exec),
         "rework_jobs": rework_jobs,
@@ -1180,10 +1225,13 @@ def compute_rework_section(all_jobs: list[dict], win_jobs: list[dict], reviews: 
         "reviewed_exec_jobs": reviewed_exec,
         "first_review_rejected": first_rejected,
         "verify_rejection_rate": (first_rejected / reviewed_exec) if reviewed_exec else None,
+        "risk_tier_skipped": risk_tier_skipped,
+        "risk_tier_skip_rate": risk_tier_skip_rate,
         "risk_tier_sample_verified": sample_verified,
         "risk_tier_sample_passed": sample_passed,
-        "risk_tier_sample_failed": sample_verified - sample_passed,
+        "risk_tier_sample_failed": sample_failed,
         "risk_tier_sample_pass_rate": (sample_passed / sample_verified) if sample_verified else None,
+        "risk_tier_sample_fail_rate": (sample_failed / sample_verified) if sample_verified else None,
     }
 
 
@@ -1460,7 +1508,10 @@ def compute_window_summary(
         "self_blocked_jobs": rework["self_blocked_jobs"],
         "self_blocked_rate": rework["self_blocked_rate"],
         "verify_rejection_rate": rework["verify_rejection_rate"],
+        "risk_tier_skipped": rework["risk_tier_skipped"],
+        "risk_tier_skip_rate": rework["risk_tier_skip_rate"],
         "risk_tier_sample_pass_rate": rework["risk_tier_sample_pass_rate"],
+        "risk_tier_sample_fail_rate": rework["risk_tier_sample_fail_rate"],
         "inflight_peak": conc["overall_inflight"]["peak"],
         "inflight_active_avg": conc["overall_inflight"]["active_avg"],
         "inflight_window_avg": conc["overall_inflight"]["window_avg"],
@@ -1581,6 +1632,9 @@ def compute_compare(all_jobs: list[dict], reviews: list[dict], compare_args: lis
         ("continuation_rate", "Continuation rate", "pct"),
         ("self_blocked_rate", "Self-blocked rate", "pct"),
         ("verify_rejection_rate", "Verify rejection rate", "pct"),
+        ("risk_tier_skipped", "riskTier skipped jobs", "int"),
+        ("risk_tier_skip_rate", "riskTier skip rate", "pct"),
+        ("risk_tier_sample_fail_rate", "riskTier sample fail rate", "pct"),
         ("risk_tier_sample_pass_rate", "riskTier sample pass rate", "pct"),
         ("inflight_active_avg", "In-flight active avg conc", "float"),
         ("update_steps_events_mean", "update_steps events mean", "float"),
@@ -1711,7 +1765,8 @@ def render_report(report: dict, *, plain: bool = False) -> None:
             ("Window", "left"), ("Total", "right"), ("Comp", "right"), ("Exec", "right"), ("Ver", "right"),
             ("Exec Wall p50/p90", "right"), ("Exec Pure p50/p90", "right"),
             ("Ver Wall p50/p90", "right"), ("Comp/ActHr", "right"), ("Fail%", "right"),
-            ("Queue%", "right"), ("TrueRw%", "right"), ("Cont%", "right"), ("SelfBlk%", "right"), ("Conc Avg/Pk", "right"),
+            ("Queue%", "right"), ("TrueRw%", "right"), ("Cont%", "right"), ("SelfBlk%", "right"),
+            ("Skip", "right"), ("SmpFail%", "right"), ("Conc Avg/Pk", "right"),
         ],
         [
             [
@@ -1725,6 +1780,8 @@ def render_report(report: dict, *, plain: bool = False) -> None:
                 fmt_pct(o["true_rework_rate"]),
                 fmt_pct(o["continuation_rate"]),
                 fmt_pct(o["self_blocked_rate"]),
+                str(o["risk_tier_skipped"]),
+                fmt_pct(o["risk_tier_sample_fail_rate"]),
                 f"{fmt_num(o['inflight_active_avg'], 2)}/{o['inflight_peak']}",
             ]
             for o in report["overviews"]
@@ -1900,6 +1957,10 @@ def render_report(report: dict, *, plain: bool = False) -> None:
              f"{rw['closing_chain_jobs']} jobs across {rw['closing_chains']} closing chains"],
             ["Verify rejection rate (1st review)", fmt_pct(rw["verify_rejection_rate"]),
              f"{rw['first_review_rejected']}/{rw['reviewed_exec_jobs']} reviewed exec jobs"],
+            ["riskTier skipped verifications", f"{rw['risk_tier_skipped']} ({fmt_pct(rw['risk_tier_skip_rate'])})",
+             f"{rw['risk_tier_skipped']}/{rw['exec_completed_jobs']} completed exec jobs"],
+            ["riskTier sample verify fail rate", fmt_pct(rw["risk_tier_sample_fail_rate"]),
+             f"{rw['risk_tier_sample_failed']}/{rw['risk_tier_sample_verified']} sampled verify jobs"],
             ["riskTier sample verify pass rate", fmt_pct(rw["risk_tier_sample_pass_rate"]),
              f"{rw['risk_tier_sample_passed']}/{rw['risk_tier_sample_verified']} sampled verify jobs"],
         ],
