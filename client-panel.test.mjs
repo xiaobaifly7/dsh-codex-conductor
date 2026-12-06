@@ -196,9 +196,9 @@ function offscreenHost(handler, render) {
 test('selftest without a request only polls once a minute after settings registration', async () => {
   let registered = false;
   const { host, node } = offscreenHost(() => { assert.equal(registered, true); return { request: null }; }, () => assert.fail('unexpected render'));
-  let cleanup;
+  const cleanups = [];
   const slots = { register() { registered = true; return () => { registered = false; }; },
-    inject(_name, fn) { cleanup = fn(); return cleanup; } };
+    inject(_name, fn) { const stop = fn(); cleanups.push(stop); return stop; } };
   host.exports.apply({ inject: (_names, fn) => fn({ get: () => slots }) });
   await host.flush();
   assert.equal(node.appended, undefined);
@@ -206,7 +206,7 @@ test('selftest without a request only polls once a minute after settings registr
   assert.deepEqual([...host.timers.values()].map(({ ms }) => ms), [60000]);
   host.poll(); await host.flush();
   assert.equal(host.requests.length, 2);
-  cleanup();
+  for (const stop of cleanups) stop?.();
   assert.equal(host.timers.size, 0);
   assert.equal(registered, false);
 });
@@ -1325,4 +1325,323 @@ test('the hand-over section names the workspace of each successor and explains a
   assert.ok(section().includes('新会话在原会话的分组里：通过'));
   await click(host, '同意交接');
   assert.ok(section().includes('已同意：会话停在两个回合之间时自动交接'));
+});
+
+test('sortIntents puts waiting_user and blocked first, active in middle, and done and dropped last without mutating input', () => {
+  const host = clientHost();
+  const { sortIntents } = host.exports;
+  const input = [
+    { id: 'I-drop', state: 'dropped', tag: '作废项' },
+    { id: 'I-done', state: 'done', tag: '完成项' },
+    { id: 'I-queue', state: 'queued', tag: '排队项' },
+    { id: 'I-merge', state: 'ready_to_merge', tag: '待并项' },
+    { id: 'I-verify', state: 'verifying', tag: '核验项' },
+    { id: 'I-run1', state: 'running', tag: '执行一' },
+    { id: 'I-rework', state: 'reworking', tag: '返工项' },
+    { id: 'I-block', state: 'blocked', tag: '受阻项' },
+    { id: 'I-wait', state: 'waiting_user', tag: '等你项' },
+    { id: 'I-run2', state: 'running', tag: '执行二' },
+    { id: 'I-unknown', state: 'custom_state', tag: '未知项' },
+  ];
+  const snapshot = input.map((i) => i.id);
+  const sorted = sortIntents(input);
+  assert.deepEqual(input.map((i) => i.id), snapshot, 'input array is not mutated');
+  assert.deepEqual(sorted.map((i) => i.id), [
+    'I-wait', 'I-block', 'I-rework', 'I-run1', 'I-run2', 'I-verify',
+    'I-merge', 'I-queue', 'I-unknown', 'I-done', 'I-drop',
+  ]);
+  assert.deepEqual(plain(sortIntents(null)), []);
+  assert.deepEqual(plain(sortIntents([null, undefined, 'bad', { id: 'I1', state: 'running' }])), [{ id: 'I1', state: 'running' }]);
+});
+
+test('buildCollapsedIntents formats single-line summary, puts done/dropped last, and appends +N on overflow', () => {
+  const host = clientHost();
+  const { buildCollapsedIntents, textUnits, truncateByUnits } = host.exports;
+  assert.equal(textUnits('abc'), 3);
+  assert.equal(textUnits('导出'), 4);
+  assert.equal(truncateByUnits('导出提速功能', 7), '导出提…');
+
+  assert.deepEqual(plain(buildCollapsedIntents([])), { total: 0, prefix: '', visible: [], overflowCount: 0, text: '' });
+
+  const items = [
+    { id: 'I1', tag: '导出', state: 'done', state_label: '完成' },
+    { id: 'I2', tag: '提速', state: 'running', state_label: '执行中' },
+    { id: 'I3', tag: '改按钮', state: 'reworking', state_label: '返工中' },
+  ];
+  const full = buildCollapsedIntents(items, { maxUnits: 60 });
+  assert.equal(full.total, 3);
+  assert.equal(full.overflowCount, 0);
+  assert.deepEqual(full.visible.map((v) => v.id), ['I3', 'I2', 'I1']);
+  assert.equal(full.text, '目的(3)：🔁 改按钮 · ⏳ 提速 · ✅ 导出');
+
+  const tight = buildCollapsedIntents([
+    ...items,
+    { id: 'I4', tag: '核对字段', state: 'waiting_user', state_label: '等你' },
+    { id: 'I5', tag: '旧方案', state: 'dropped', state_label: '作废' },
+  ], { maxUnits: 36 });
+  assert.equal(tight.total, 5);
+  assert.ok(tight.overflowCount > 0, 'overflow count is positive when budget is tight');
+  assert.equal(tight.visible[0].id, 'I4', 'waiting_user stays visible first');
+  assert.ok(tight.text.endsWith(` +${tight.overflowCount}`), `expected +N suffix, got: ${tight.text}`);
+
+  const singleLong = buildCollapsedIntents([{ id: 'I1', tag: '这是一条非常非常长而且超过单行预算的目的标题说明文本', state: 'running' }], { maxUnits: 28 });
+  assert.equal(singleLong.overflowCount, 0);
+  assert.ok(singleLong.text.startsWith('目的(1)：⏳ '));
+  assert.ok(singleLong.text.endsWith('…'));
+});
+
+test('formatJobCounts, formatIntentTime, intentStateLabel and normalizeIntentsPayload handle normal and edge inputs', () => {
+  const host = clientHost();
+  const { formatJobCounts, formatIntentTime, intentStateLabel, normalizeIntentsPayload } = host.exports;
+  assert.equal(formatJobCounts({ running: 1, verifying: 0, needs_changes: 0, done: 2 }), '执行中 1 · 已完成 2');
+  assert.equal(formatJobCounts({ running: 0, verifying: 1, needs_changes: 2, done: 0 }), '核验中 1 · 待修改 2');
+  assert.equal(formatJobCounts({ running: 0, verifying: 0, needs_changes: 0, done: 0 }), '暂无任务');
+  assert.equal(formatJobCounts(null), '');
+
+  const formatted = formatIntentTime('2026-12-06T09:05:00Z');
+  assert.match(formatted, /^\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(formatIntentTime('not-a-date'), 'not-a-date');
+  assert.equal(formatIntentTime(''), '');
+
+  assert.equal(intentStateLabel({ state: 'waiting_user', state_label: '等你确认' }), '等你确认');
+  assert.equal(intentStateLabel({ state: 'ready_to_merge' }), '待合并');
+  assert.equal(intentStateLabel({ state: 'dropped' }), '作废');
+  assert.equal(intentStateLabel({ state: 'mystery' }), 'mystery');
+  assert.equal(intentStateLabel({}), '未知');
+
+  assert.deepEqual(plain(normalizeIntentsPayload({ session_id: 's1', intents: [{ id: 'I1' }] }, 's1')), [{ id: 'I1' }]);
+  assert.deepEqual(plain(normalizeIntentsPayload({ session_id: 's2', intents: [{ id: 'I1' }] }, 's1')), []);
+  assert.deepEqual(plain(normalizeIntentsPayload({ error: 'not_found', intents: [{ id: 'I1' }] }, 's1')), []);
+  assert.deepEqual(plain(normalizeIntentsPayload(null, 's1')), []);
+});
+
+test('readIntentExpanded and writeIntentExpanded persist per session and tolerate storage failures', () => {
+  const host = clientHost();
+  const { readIntentExpanded, writeIntentExpanded, INTENT_EXPANDED_STORAGE_KEY } = host.exports;
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+  };
+  assert.equal(readIntentExpanded('s1', storage), false);
+  assert.equal(writeIntentExpanded('s1', true, storage), true);
+  assert.equal(readIntentExpanded('s1', storage), true);
+  assert.equal(readIntentExpanded('s2', storage), false);
+  assert.equal(writeIntentExpanded('s2', true, storage), true);
+  assert.equal(writeIntentExpanded('s1', false, storage), true);
+  assert.equal(readIntentExpanded('s1', storage), false);
+  assert.equal(readIntentExpanded('s2', storage), true);
+
+  store.set(INTENT_EXPANDED_STORAGE_KEY, '{broken-json');
+  assert.equal(readIntentExpanded('s2', storage), false);
+  assert.equal(writeIntentExpanded('s2', true, storage), true);
+  assert.equal(readIntentExpanded('s2', storage), true);
+
+  const throwing = {
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('QuotaExceededError'); },
+  };
+  assert.equal(readIntentExpanded('s1', throwing), false);
+  assert.equal(writeIntentExpanded('s1', true, throwing), false);
+  assert.equal(readIntentExpanded('s1', null), false);
+  assert.equal(writeIntentExpanded('s1', true, null), false);
+});
+
+test('IntentsDock hides on empty/404/error, renders collapsed and expanded read-only views, polls every 10s, and switches sessions', async (t) => {
+  const map = new Map();
+  const storage = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+  };
+  const listeners = new Map();
+  const doc = {
+    hidden: false,
+    addEventListener(name, fn) { listeners.set(name, fn); },
+    removeEventListener(name, fn) { if (listeners.get(name) === fn) listeners.delete(name); },
+  };
+  const payloads = {
+    'sess-a': {
+      status: 200,
+      body: {
+        session_id: 'sess-a',
+        intents: [
+          {
+            id: 'I1', tag: '导出提速', state: 'running', state_label: '执行中',
+            verbatim: [
+              { u: 'u3', quote: '导出太慢了，提速一下', at: '2026-12-06T08:10:00Z' },
+              { u: 'u7', quote: '顺便把进度也记一下', at: '2026-12-06T08:25:00Z' },
+            ],
+            depends_on: ['I2'],
+            job_counts: { running: 1, verifying: 0, needs_changes: 0, done: 2 },
+            updated_at: '2026-12-06T08:26:00Z',
+          },
+          {
+            id: 'I2', tag: '确认字段口径', state: 'waiting_user', state_label: '等你',
+            verbatim: [{ u: 'u1', quote: '字段口径先跟我确认', at: '2026-12-06T08:00:00Z' }],
+            depends_on: [],
+            job_counts: { running: 0, verifying: 0, needs_changes: 1, done: 0 },
+            updated_at: '2026-12-06T08:05:00Z',
+          },
+          {
+            id: 'I3', tag: '旧导出脚本', state: 'done', state_label: '完成',
+            verbatim: [{ u: 'u0', quote: '先把脚本跑通', at: '2026-12-06T07:30:00Z' }],
+            depends_on: [],
+            job_counts: { running: 0, verifying: 0, needs_changes: 0, done: 1 },
+            updated_at: '2026-12-06T07:50:00Z',
+          },
+          {
+            id: 'I4', tag: '废弃方案', state: 'dropped', state_label: '作废',
+            verbatim: [{ u: 'u2', quote: '这个先不要了', at: '2026-12-06T08:02:00Z' }],
+            depends_on: [],
+            job_counts: { running: 0, verifying: 0, needs_changes: 0, done: 0 },
+            updated_at: '2026-12-06T08:03:00Z',
+          },
+        ],
+      },
+    },
+    'sess-empty': { status: 200, body: { session_id: 'sess-empty', intents: [] } },
+    'sess-404': { status: 404, body: { error: 'not found' } },
+  };
+  let networkError = false;
+  const host = clientHost((path) => {
+    if (networkError) throw new Error('offline');
+    const sid = decodeURIComponent(path.split('session_id=')[1] || '');
+    const hit = payloads[sid];
+    if (!hit || hit.status >= 400) return { error: 'not found' };
+    return hit.body;
+  }, { document: doc });
+  t.after(() => host.dispose());
+
+  // 1) 404 renders nothing
+  host.mount(host.exports.IntentsDock, { sessionId: 'sess-404', storage });
+  await host.flush();
+  assert.equal(host.tree, null, '404 renders null with no blank row');
+  assert.equal(host.requests[0].path, '/session/intents?session_id=sess-404');
+  assert.deepEqual([...host.timers.values()].map(({ ms }) => ms), [10000]);
+
+  // 2) empty intents renders nothing
+  host.mount(host.exports.IntentsDock, { sessionId: 'sess-empty', storage });
+  await host.flush();
+  assert.equal(host.tree, null, 'empty intents renders null');
+
+  // 3) active session renders single-line collapsed bar with overflow +N
+  host.mount(host.exports.IntentsDock, { sessionId: 'sess-a', storage, maxUnits: 34 });
+  await host.flush();
+  assert.ok(host.tree, 'dock renders when intents exist');
+  const toggleBtn = () => nodes(host.tree).find((n) => n.type === 'button');
+  assert.equal(toggleBtn().props['aria-expanded'], 'false');
+  assert.equal(nodes(host.tree).filter((n) => n.type === 'button').length, 1, 'read-only: only the expand/collapse button exists');
+  assert.equal(nodes(host.tree).some((n) => n.props?.className === 'dcc-intents-body'), false, 'collapsed by default');
+  const collapsedText = text(toggleBtn());
+  assert.ok(collapsedText.includes('目的(4)：'), collapsedText);
+  assert.ok(collapsedText.includes('确认字段口径'), collapsedText);
+  assert.ok(/\+\d+/.test(collapsedText), `expected +N overflow badge in: ${collapsedText}`);
+
+  // 4) click expands, shows all fields + all verbatim quotes, waiting_user first, still read-only
+  toggleBtn().props.onClick();
+  await host.flush();
+  assert.equal(toggleBtn().props['aria-expanded'], 'true');
+  assert.equal(host.exports.readIntentExpanded('sess-a', storage), true);
+  assert.equal(nodes(host.tree).filter((n) => n.type === 'button').length, 1, 'expanded view remains strictly read-only');
+  const cards = nodes(host.tree).filter((n) => n.type === 'article');
+  assert.equal(cards.length, 4);
+  assert.deepEqual(cards.map((c) => text(nodes(c).find((n) => n.props?.className === 'dcc-intent-id'))), ['I2', 'I1', 'I3', 'I4']);
+  const i1Text = text(cards[1]);
+  assert.ok(i1Text.includes('I1'));
+  assert.ok(i1Text.includes('导出提速'));
+  assert.ok(i1Text.includes('执行中'));
+  assert.ok(i1Text.includes('依赖 I2'));
+  assert.ok(i1Text.includes('执行中 1 · 已完成 2'));
+  assert.ok(i1Text.includes('导出太慢了，提速一下'));
+  assert.ok(i1Text.includes('顺便把进度也记一下'));
+  assert.ok(i1Text.includes('u3'));
+  assert.ok(i1Text.includes('u7'));
+
+  // 5) switching sessions immediately refreshes and uses per-session expanded state
+  payloads['sess-b'] = {
+    status: 200,
+    body: {
+      session_id: 'sess-b',
+      intents: [{ id: 'B1', tag: '修样式', state: 'verifying', state_label: '核验中', verbatim: [{ u: 'u1', quote: '修一下样式', at: '2026-12-06T09:00:00Z' }], depends_on: [], job_counts: { running: 0, verifying: 1, needs_changes: 0, done: 0 } }],
+    },
+  };
+  host.mount(host.exports.IntentsDock, { sessionId: 'sess-b', storage });
+  await host.flush();
+  assert.equal(host.requests.at(-1).path, '/session/intents?session_id=sess-b');
+  assert.equal(toggleBtn().props['aria-expanded'], 'false', 'sess-b defaults to collapsed');
+  assert.ok(text(host.tree).includes('修样式'));
+
+  // switching back to sess-a restores expanded state from storage
+  host.mount(host.exports.IntentsDock, { sessionId: 'sess-a', storage });
+  await host.flush();
+  assert.equal(toggleBtn().props['aria-expanded'], 'true', 'sess-a restores expanded state');
+
+  // click again collapses and persists
+  toggleBtn().props.onClick();
+  await host.flush();
+  assert.equal(toggleBtn().props['aria-expanded'], 'false');
+  assert.equal(host.exports.readIntentExpanded('sess-a', storage), false);
+
+  // 6) hidden document skips polling reads, visibilitychange refreshes immediately
+  const beforeHidden = host.requests.length;
+  doc.hidden = true;
+  host.poll();
+  await host.flush();
+  assert.equal(host.requests.length, beforeHidden, 'hidden tab skips fetch');
+  doc.hidden = false;
+  listeners.get('visibilitychange')?.();
+  await host.flush();
+  assert.equal(host.requests.length, beforeHidden + 1, 'visibilitychange triggers immediate refresh');
+
+  // 7) network error hides dock without blank row
+  networkError = true;
+  host.poll();
+  await host.flush();
+  assert.equal(host.tree, null, 'network error hides dock');
+});
+
+test('apply registers conversation.input.dock at order 15 alongside settings.section and tolerates dock failure', () => {
+  const host = clientHost();
+  const calls = [];
+  const slots = {
+    inject(name, fn) {
+      const dispose = fn();
+      calls.push({ kind: 'inject', name });
+      return dispose;
+    },
+    register(meta, component) {
+      calls.push({ kind: 'register', meta, component });
+      return () => { calls.push({ kind: 'unregister', name: meta.name }); };
+    },
+  };
+  const disposers = [];
+  host.exports.apply({ inject: (_names, fn) => { disposers.push(fn({ get: () => slots })); } });
+  const dockReg = calls.find((c) => c.kind === 'register' && c.meta.name === 'conversation.input.dock');
+  const settingsReg = calls.find((c) => c.kind === 'register' && c.meta.name === 'settings.section');
+  assert.ok(dockReg, 'conversation.input.dock registered');
+  assert.equal(dockReg.meta.order, 15);
+  assert.equal(dockReg.meta.id, 'dsh-codex-conductor-intents');
+  assert.deepEqual(plain(dockReg.meta.inject('sess-xyz')), { sessionId: 'sess-xyz' });
+  assert.equal(dockReg.component, host.exports.IntentsDock);
+  assert.ok(settingsReg, 'settings.section still registered');
+  for (const dispose of disposers) dispose?.();
+  assert.ok(calls.some((c) => c.kind === 'unregister' && c.name === 'conversation.input.dock'));
+  assert.ok(calls.some((c) => c.kind === 'unregister' && c.name === 'settings.section'));
+
+  // Host without conversation.input.dock throwing must not break settings.section
+  const registered = [];
+  const brokenSlots = {
+    inject(name, fn) {
+      if (name === 'conversation.input.dock') throw new Error('unknown slot');
+      return fn();
+    },
+    register(meta) {
+      registered.push(meta.name);
+      return () => {};
+    },
+  };
+  const fallbackDisposers = [];
+  host.exports.apply({ inject: (_names, fn) => { fallbackDisposers.push(fn({ get: () => brokenSlots })); } });
+  assert.deepEqual(registered, ['settings.section']);
+  for (const dispose of fallbackDisposers) dispose?.();
 });
