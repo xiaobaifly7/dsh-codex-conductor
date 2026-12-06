@@ -599,6 +599,7 @@ export async function buildWorkspaceOverview({
   conductor = null,
   dshHome = '',
   days = null,
+  activeGeminiWrites = null,
   signal = undefined,
   revCountFn = gitRevCount,
   isCommitInBranchFn = undefined,
@@ -1017,6 +1018,7 @@ export async function buildWorkspaceOverview({
           ctx,
           conductor,
           dshHome: home,
+          ...(Array.isArray(activeGeminiWrites) ? { activeGeminiWrites } : {}),
           signal,
           ...(isCommitInBranchFn ? { isCommitInBranchFn } : {}),
         });

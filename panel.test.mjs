@@ -1189,3 +1189,65 @@ test('panel hand-over posts a request file with origin panel, refuses while one 
   const none = fixture(t, { api: { selftestDirectory: null } });
   rejected(await none.request('POST', '/handover/request', { sessionId: 'session-a' }), 409);
 });
+
+test('selftest accepts optional sessionId request, /session/intents http log, and dock result fields while rejecting invalid shapes', async (t) => {
+  const f = fixture(t);
+
+  // Invalid sessionId in request must be rejected (400)
+  for (const badReq of [{ id: 's1', sessionId: '-bad' }, { id: 's2', sessionId: '../escape' }, { id: 's3', sessionId: 123 }]) {
+    writeFileSync(path.join(f.root, 'panel-selftest-request.json'), JSON.stringify(badReq));
+    rejected(await f.request('GET', '/selftest/request'), 400);
+  }
+
+  // Valid request with sessionId passes through to frontend
+  writeFileSync(path.join(f.root, 'panel-selftest-request.json'), JSON.stringify({ id: 'dock-check', sessionId: 'session-abc_123' }));
+  const claimed = await f.request('GET', '/selftest/request');
+  assert.equal(claimed.status, 200);
+  assert.equal(claimed.body.request.id, 'dock-check');
+  assert.equal(claimed.body.request.sessionId, 'session-abc_123');
+  assert.equal(typeof claimed.body.request.claim, 'string');
+
+  // Invalid dock shapes rejected (400)
+  const base = selftestSample();
+  const invalidDocks = [
+    null,
+    [],
+    { slotRegistered: 'yes', liveMountedSessionIds: [], liveIntentCounts: {} },
+    { slotRegistered: true, liveMountedSessionIds: ['-invalid'], liveIntentCounts: {} },
+    { slotRegistered: true, liveMountedSessionIds: [], liveIntentCounts: { 'session-a': -1 } },
+    { slotRegistered: true, liveMountedSessionIds: [], liveIntentCounts: {}, extraField: 1 },
+    { slotRegistered: true, liveMountedSessionIds: [], liveIntentCounts: {}, probeMounted: 'true' },
+    { slotRegistered: true, liveMountedSessionIds: [], liveIntentCounts: {}, probeIntentCount: 1.5 },
+  ];
+  for (const dock of invalidDocks) {
+    rejected(await f.request('POST', '/selftest/result', {
+      id: claimed.body.request.id,
+      claim: claimed.body.request.claim,
+      result: { ...base, dock },
+    }), 400);
+  }
+
+  // Valid dock result + /session/intents http entry passes whitelist and persists to panel-selftest-result.json
+  const dock = {
+    slotRegistered: true,
+    liveMountedSessionIds: ['session-live-1'],
+    liveIntentCounts: { 'session-live-1': 2 },
+    probeSessionId: 'session-abc_123',
+    probeMounted: true,
+    probeIntentCount: 3,
+  };
+  const validResult = {
+    ...base,
+    http: [...base.http, { path: '/session/intents?session_id=session-abc_123', status: 200 }],
+    dock,
+  };
+  const savedRes = await f.request('POST', '/selftest/result', {
+    id: claimed.body.request.id,
+    claim: claimed.body.request.claim,
+    result: validResult,
+  });
+  assert.equal(savedRes.status, 200);
+  const saved = JSON.parse(readFileSync(path.join(f.root, 'panel-selftest-result.json'), 'utf8'));
+  assert.deepEqual(saved.dock, dock);
+  assert.ok(saved.http.some((e) => e.path === '/session/intents?session_id=session-abc_123' && e.status === 200));
+});

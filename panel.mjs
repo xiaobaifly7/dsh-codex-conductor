@@ -34,16 +34,17 @@ function promptBackups(file) {
 }
 
 function selftestResult(body) {
-  object(body, ['id', 'claim', 'result']);
+  object(body, ['id', 'claim', 'sessionId', 'result']);
   if (Buffer.byteLength(JSON.stringify(body)) > SELFTEST_LIMIT) throw bad('自检结果超过 64 KiB，请缩短后重试。', 413);
   const result = body.result;
-  object(result, ['settingsRegistered', 'sections', 'status', 'taskCount', 'report', 'http', 'errors', 'userAgent', 'origin', 'timedOut']);
+  object(result, ['settingsRegistered', 'sections', 'status', 'taskCount', 'report', 'http', 'errors', 'userAgent', 'origin', 'timedOut', 'dock']);
   object(result.sections, ['运行状态', '常用设置', '最近任务', '规划提示词']);
   object(result.status, ['version', 'model', 'effort', 'serviceTier']);
   object(result.report, ['opened', 'summary', 'criteria', 'firstCriterion', 'note']);
   const string = (v, max) => typeof v === 'string' && Array.from(v).length <= max;
   const boolean = (v) => typeof v === 'boolean';
   if (!string(body.id, 128) || !string(body.claim, 36) ||
+      (body.sessionId !== undefined && (!string(body.sessionId, 128) || !SESSION_ID.test(body.sessionId))) ||
       !boolean(result.settingsRegistered) || !boolean(result.timedOut) ||
       !['运行状态', '常用设置', '最近任务', '规划提示词'].every((key) => boolean(result.sections[key])) ||
       !['version', 'model', 'effort', 'serviceTier'].every((key) => result.status[key] === null || string(result.status[key], 256)) ||
@@ -55,9 +56,25 @@ function selftestResult(body) {
       !Array.isArray(result.http) || result.http.length > 100) throw bad('自检结果字段不正确，请重新触发自检。');
   for (const entry of result.http) {
     object(entry, ['path', 'status']);
-    if (!string(entry.path, 1024) || !/^\/(?:status|settings|jobs|prompt|attention|output|selftest\/request)(?:\?|$)/.test(entry.path) ||
+    if (!string(entry.path, 1024) || !/^\/(?:status|settings|jobs|prompt|attention|output|selftest\/request|session\/intents)(?:\?|$)/.test(entry.path) ||
         !(entry.status === null || (Number.isInteger(entry.status) && entry.status >= 100 && entry.status <= 599))) {
       throw bad('自检接口记录不正确，请重新触发自检。');
+    }
+  }
+  if (result.dock !== undefined) {
+    object(result.dock, ['slotRegistered', 'slotError', 'liveMountedSessionIds', 'liveIntentCounts', 'probeSessionId', 'probeMounted', 'probeIntentCount']);
+    if (!boolean(result.dock.slotRegistered) ||
+        (result.dock.slotError !== undefined && result.dock.slotError !== null && !string(result.dock.slotError, 1000)) ||
+        !Array.isArray(result.dock.liveMountedSessionIds) || result.dock.liveMountedSessionIds.length > 100 ||
+        !result.dock.liveMountedSessionIds.every((v) => string(v, 128) && SESSION_ID.test(v)) ||
+        !result.dock.liveIntentCounts || typeof result.dock.liveIntentCounts !== 'object' || Array.isArray(result.dock.liveIntentCounts) ||
+        Object.keys(result.dock.liveIntentCounts).length > 100 ||
+        !Object.entries(result.dock.liveIntentCounts).every(([k, v]) =>
+          string(k, 128) && SESSION_ID.test(k) && Number.isSafeInteger(v) && v >= 0 && v <= 1000) ||
+        (result.dock.probeSessionId !== undefined && result.dock.probeSessionId !== null && (!string(result.dock.probeSessionId, 128) || !SESSION_ID.test(result.dock.probeSessionId))) ||
+        (result.dock.probeMounted !== undefined && !boolean(result.dock.probeMounted)) ||
+        (result.dock.probeIntentCount !== undefined && (!Number.isSafeInteger(result.dock.probeIntentCount) || result.dock.probeIntentCount < 0 || result.dock.probeIntentCount > 1000))) {
+      throw bad('自检目的栏字段不正确，请重新触发自检。');
     }
   }
   return result;
@@ -193,13 +210,17 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       let request;
       try { request = JSON.parse(readFileSync(claimed, 'utf8').replace(/^\uFEFF/, '')); }
       catch { throw bad('自检请求不是有效 JSON，请重新触发。'); }
-      object(request, ['id']);
+      object(request, ['id', 'sessionId']);
       if (request.id !== undefined && (typeof request.id !== 'string' || Array.from(request.id).length > 128)) {
         throw bad('自检请求编号必须是最多 128 字符的文字。');
       }
+      if (request.sessionId !== undefined && (typeof request.sessionId !== 'string' || !SESSION_ID.test(request.sessionId))) {
+        throw bad('自检请求的会话编号格式不正确。');
+      }
       const id = request.id ?? claim;
+      const sessionId = request.sessionId;
       selftests.set(claim, { id, claimed });
-      return { request: { id, claim } };
+      return { request: { id, claim, ...(sessionId ? { sessionId } : {}) } };
     }
     if (route === '/selftest/result') {
       const result = selftestResult(body);

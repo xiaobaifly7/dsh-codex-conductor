@@ -696,7 +696,7 @@ test('intent-merge #5: two intents editing same file conflict; later intent mark
 test('intent-merge #6: legacy path without intent_id keeps conv/<tag> behavior unchanged, and computeIntentState tracks intentBranchAhead', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('case6-legacy');
   const sessionId = 'session-77778888-case6';
-  const log = [userEvent('直接改 src/a.txt，不建目的清单')];
+  const log = [];
   const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
 
   // No codex_intent opened -> no intent_id -> legacy conv/<tag> path!
@@ -1397,7 +1397,7 @@ test('suggestion #1: mergeIntent keeps intent branch when an active slot referen
 test('suggestion #2: afterReview routes by worktree_intent_branch for legacy per-job task without unmerged conv commits and allows relink after conv merges', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('sugg2-relink-legacy');
   const sessionId = 'session-2222aaaa-sugg2';
-  const log = [userEvent('先把旧任务归到目的1', Date.parse('2026-12-06T12:00:00Z'))];
+  const log = [];
   const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
 
   // 1. Dispatch legacy per-job write task J1 (commits on conv/<tag>) and J2 (no-commit legacy write task).
@@ -1425,6 +1425,7 @@ test('suggestion #2: afterReview routes by worktree_intent_branch for legacy per
   assert.equal(legacyJob2.context?.routing?.worktree_intent_branch, undefined, 'sanity: legacy job2 has no worktree_intent_branch');
 
   // 2. Open I1 and relink no-commit legacyJob2 to I1 (allowed since it has no commit on unmerged conv/<tag>).
+  log.push(userEvent('先把旧任务归到目的1', Date.parse('2026-12-06T12:00:00Z')));
   await h.tools.get('codex_intent').execute({ action: 'open', quote: '先把旧任务归到目的1', tag: '旧任务归目的' }, h.exec);
   const relinked2 = await h.tools.get('codex_intent').execute({ action: 'relink', job_id: legacyJob2.job_id, intent_id: 'I1' }, h.exec);
   assert.equal(relinked2.status, 'ok');
@@ -1501,6 +1502,14 @@ test('suggestion #5: reusing legacy retained slot without intent_id keeps origin
   const { repo, stateDir, wtRoot } = createTempRepo('sugg5-reuse-legacy');
   const sessionId = 'session-5555aaaa-sugg5';
   const log = [userEvent('复用旧槽位继续修 a.txt', Date.parse('2026-12-06T12:00:00Z'))];
+  // Pre-seed an existing open conv worktree with 1 unmerged legacy commit (simulating an old conv session before intent gate),
+  // while keeping genuine human utterances in log as direct M1 regression for reusing retained slot _j/1.
+  const preWt = await openWorktree({ repo, root: wtRoot, owner: sessionId });
+  writeFileSync(path.join(preWt.path, 'src', 'legacy-seed.txt'), 'seed\n');
+  commitAll(preWt.path, 'legacy pre-existing commit');
+  writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+    [`${sessionId}::${repo}`]: { status: 'open', repo, ...preWt, at: new Date().toISOString() },
+  }));
   const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
 
   // 1. Run a legacy per-job write job (no intents yet), then a 2nd legacy job that leaves an untracked dirty file so _j/1 enters merge_blocked.
@@ -1559,7 +1568,7 @@ test('suggestion #5: reusing legacy retained slot without intent_id keeps origin
 test('review-must-fix #1: reusing legacy conv retained slot with intent_id (explicit or auto-attached) is rejected and cannot bypass mergeIntentGate', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('rmf1-legacy-slot-reuse');
   const sessionId = 'session-1111eeee-rmf1';
-  const log = [userEvent('先做目的1，再做依赖目的1的目的2', Date.parse('2026-12-06T12:00:00Z'))];
+  const log = [];
   const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
 
   const initialMainHead = git(repo, 'rev-parse', 'main').trim();
@@ -1587,23 +1596,29 @@ test('review-must-fix #1: reusing legacy conv retained slot with intent_id (expl
   assert.equal(slotS?.status, 'merge_blocked');
   assert.equal(slotS?.intent_branch ?? null, null);
 
-  // 2. Open I1 (single working intent -> auto-attaches intent_id='I1' on codex_run without intent_id).
-  // Reusing legacy slot S WITHOUT explicit intent_id (auto-attached I1) MUST be rejected!
+  // 2. Open I1 while legacy slot S is merge_blocked on conv/<tag>:
+  //    - Explicit intent_id='I1' (whose intent branch does not exist yet) MUST be rejected while legacy conv slot is pending (M3).
+  log.push(userEvent('先做目的1，再做依赖目的1的目的2', Date.parse('2026-12-06T12:00:00Z')));
   await h.tools.get('codex_intent').execute({ action: 'open', quote: '先做目的1', tag: '目的1' }, h.exec);
   await assert.rejects(
     () => h.tools.get('codex_run').execute({
       write: true,
       cwd: legacySlotPath,
-      task: '尝试自动挂 I1 复用旧槽位',
+      intent_id: 'I1',
+      task: '尝试带 I1 复用旧槽位',
       scope: ['src/a.txt'],
       acceptance: ['改动提交并通过'],
     }, h.exec),
-    /旧对话分支路径|无目的分支|不带 intent_id/,
-    'auto-attached intent_id must be rejected from reusing legacy conv retained slot',
+    /旧分支|旧对话分支路径|无目的分支|不带 intent_id/,
+    'explicit intent_id must be rejected from reusing legacy conv retained slot',
   );
 
-  // 3. Open I2 depending on I1; I1 has an unverified job, and I2 has another job marked needs_changes.
+  // 3. Open I2 depending on I1, pre-create existing intent branches intent/1111eeee/I1 and I2 so M3 allows
+  //    continuing existing intent branches while acquirePerJobSlot still guards against reusing legacy slot S.
   await h.tools.get('codex_intent').execute({ action: 'open', quote: '再做依赖目的1的目的2', tag: '目的2', depends_on: ['I1'] }, h.exec);
+  const convBranch = Object.values(h.readJobWorktrees().slots).find((s) => s.path === legacySlotPath).conv_branch;
+  await ensureIntentBranch({ repo, convBranch, intentId: 'I1', baseBranch: 'main' });
+  await ensureIntentBranch({ repo, convBranch, intentId: 'I2', baseBranch: 'main' });
   await h.runAndCompleteWrite({
     intent_id: 'I1',
     task: 'I1 未核验单改动 src/b.txt',
@@ -1620,7 +1635,7 @@ test('review-must-fix #1: reusing legacy conv retained slot with intent_id (expl
   });
   await h.reviewJob(jobI2Bad.jobId, 'needs_changes', 'needs fix before merge');
 
-  // 4. Dispatching an explicit intent_id='I2' write job targeting legacy slot S MUST be rejected!
+  // 4. Dispatching an explicit intent_id='I2' write job targeting legacy slot S MUST be rejected by acquirePerJobSlot!
   await assert.rejects(
     () => h.tools.get('codex_run').execute({
       write: true,
@@ -1736,7 +1751,7 @@ test('review-must-fix #2: cross-intent reuse of retained intent slot is rejected
 test('review-must-fix #3: codex_intent relink rejects legacy job with commit on unmerged conv/<tag> and allows relink once conv/<tag> merges to main', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('rmf3-relink-unmerged-conv');
   const sessionId = 'session-3333eeee-rmf3';
-  const log = [userEvent('做目的1，后来取消目的1', Date.parse('2026-12-06T12:00:00Z'))];
+  const log = [];
   const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
 
   const initialMainHead = git(repo, 'rev-parse', 'main').trim();
@@ -1752,6 +1767,7 @@ test('review-must-fix #3: codex_intent relink rejects legacy job with commit on 
   assert.equal(Number(git(repo, 'rev-list', '--count', 'main..conv/3333eeee').trim()), 1);
 
   // 2. Open I1 and attempt to relink legacyJob to I1 while conv/3333eeee is NOT yet merged to main -> MUST be rejected!
+  log.push(userEvent('做目的1，后来取消目的1', Date.parse('2026-12-06T12:00:00Z')));
   await h.tools.get('codex_intent').execute({ action: 'open', quote: '做目的1', tag: '目的1' }, h.exec);
   await assert.rejects(
     () => h.tools.get('codex_intent').execute({ action: 'relink', job_id: legacyJob.jobId, intent_id: 'I1' }, h.exec),
@@ -1763,7 +1779,7 @@ test('review-must-fix #3: codex_intent relink rejects legacy job with commit on 
   // 3. Also test perJob=false (conv_wt direct commit) unmerged conv/<tag> relink rejection!
   const { repo: repo2, stateDir: stateDir2, wtRoot: wtRoot2 } = createTempRepo('rmf3-relink-convwt');
   const sessionId2 = 'session-3334eeee-rmf3';
-  const log2 = [userEvent('做目的1', Date.parse('2026-12-06T12:00:00Z'))];
+  const log2 = [];
   const h2 = createPluginHarness({ repo: repo2, stateDir: stateDir2, wtRoot: wtRoot2, sessionId: sessionId2, log: log2, perJob: false });
   const convWtJob = await h2.runAndCompleteWrite({
     task: 'conv_wt 直接改动 src/a.txt',
@@ -1771,6 +1787,7 @@ test('review-must-fix #3: codex_intent relink rejects legacy job with commit on 
   }, ({ cwd }) => {
     writeFileSync(path.join(cwd, 'src', 'a.txt'), 'a-from-convwt\n');
   });
+  log2.push(userEvent('做目的1', Date.parse('2026-12-06T12:00:00Z')));
   await h2.tools.get('codex_intent').execute({ action: 'open', quote: '做目的1', tag: '目的1' }, h2.exec);
   await assert.rejects(
     () => h2.tools.get('codex_intent').execute({ action: 'relink', job_id: convWtJob.jobId, intent_id: 'I1' }, h2.exec),

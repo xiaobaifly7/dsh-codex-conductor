@@ -1714,6 +1714,7 @@ export async function buildSessionIntents({
   signal = undefined,
   jobs: providedJobs = null,
   activeQuestions: providedQuestions = null,
+  activeGeminiWrites = null,
   isCommitInBranchFn = isCommitInBranch,
   intentBranchAheadFn = intentBranchAheadCount,
   includeJobIds = false,
@@ -1787,6 +1788,77 @@ export async function buildSessionIntents({
     if (!jobsByIntent.has(iid)) jobsByIntent.set(iid, []);
     jobsByIntent.get(iid).push(job);
     if (job.job_id) jobToIntent.set(job.job_id, iid);
+  }
+
+  // Merge gemini_write history records (gemini-history.jsonl) and in-flight activeGeminiWrites
+  // across the session handover chain so non-git gemini_write intents transition queued -> running -> blocked/done.
+  const geminiEntries = [];
+  const recordedGeminiIds = new Set();
+  const geminiHistoryPath = stateDirectory ? path.join(stateDirectory, 'gemini-history.jsonl') : '';
+  if (geminiHistoryPath && existsSync(geminiHistoryPath)) {
+    try {
+      const rawLines = readFileSync(geminiHistoryPath, 'utf8').split('\n').filter(Boolean);
+      for (const line of rawLines) {
+        let rec;
+        try { rec = JSON.parse(line); } catch { continue; }
+        if (!rec || typeof rec !== 'object') continue;
+        if (!rec.session || !chainSet.has(rec.session)) continue;
+        const cid = canonicalIntentId(rec.intent_id);
+        if (!cid || !intentIdSet.has(cid)) continue;
+        if (typeof rec.id === 'string' && rec.id) recordedGeminiIds.add(rec.id);
+        geminiEntries.push({ ...rec, _intentId: cid, _active: false });
+      }
+    } catch {}
+  }
+  if (Array.isArray(activeGeminiWrites)) {
+    for (const item of activeGeminiWrites) {
+      if (!item || typeof item !== 'object') continue;
+      if (!item.session || !chainSet.has(item.session)) continue;
+      const cid = canonicalIntentId(item.intent_id);
+      if (!cid || !intentIdSet.has(cid)) continue;
+      if (typeof item.id === 'string' && item.id && recordedGeminiIds.has(item.id)) continue;
+      geminiEntries.push({ ...item, _intentId: cid, _active: true });
+    }
+  }
+  if (geminiEntries.length) {
+    const lastGeminiByKey = new Map();
+    let seq = 0;
+    for (const entry of geminiEntries) {
+      seq += 1;
+      const cid = entry._intentId;
+      const isRunning = entry._active === true;
+      const rawStatus = isRunning ? 'running' : String(entry.status || '').toLowerCase();
+      const execStatus = isRunning
+        ? 'running'
+        : (rawStatus === 'completed' ? 'completed' : rawStatus === 'cancelled' ? 'cancelled' : 'failed');
+      const verificationStatus = execStatus === 'completed' ? 'verified' : 'unreviewed';
+      const outKey = typeof entry.output === 'string' && entry.output.trim()
+        ? normPathKey(entry.output.trim())
+        : '__default__';
+      const lineageKey = `${cid}::${outKey}`;
+      const prevId = lastGeminiByKey.get(lineageKey) ?? null;
+      const jobId = `gemini-${typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : `rec-${seq}`}${isRunning ? '-run' : ''}`;
+      const tsMs = Date.parse(entry.at ?? entry.started_at);
+      const synthJob = {
+        job_id: jobId,
+        status: execStatus,
+        execution_status: execStatus,
+        verification_status: verificationStatus,
+        ...(prevId ? { parent_job_id: prevId } : {}),
+        ...(typeof entry.error === 'string' && entry.error.trim() ? { error: entry.error.trim() } : {}),
+        ...(Number.isFinite(tsMs) && tsMs > 0 ? { started_at: tsMs / 1000, ...(isRunning ? {} : { finished_at: tsMs / 1000 }) } : {}),
+        context: {
+          owner: entry.session,
+          write: true,
+          intent_id: cid,
+          routing: { intent_id: cid },
+        },
+      };
+      if (!jobsByIntent.has(cid)) jobsByIntent.set(cid, []);
+      jobsByIntent.get(cid).push(synthJob);
+      jobToIntent.set(jobId, cid);
+      lastGeminiByKey.set(lineageKey, jobId);
+    }
   }
 
   // Worktrees & merge health across the handover chain

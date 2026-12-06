@@ -811,7 +811,7 @@ test('autoresolve #5: same intent never has two auto-resolve jobs running simult
 test('autoresolve #6: legacy conv/<tag> path without intent_id does NOT trigger auto-resolve and keeps exact legacy conflict behavior', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('ar6-legacy-conv-unchanged');
   const sessionId = 'session-ff667788-ar6';
-  const log = [userEvent('直接改共享文件，不使用目的清单')];
+  const log = [];
   const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
 
   // No codex_intent opened -> legacy conv/<tag> path

@@ -1070,6 +1070,8 @@ const WAIT_GUIDANCE = '同一步用 wait_seconds: 0 派齐已就绪、写入不�
   '留在本轮，先验收已收到的报告，再用 codex_status（wait_seconds: 3600，job_id 与 job_ids 用 runner 任务号）等任意一单完成。';
 const PLANNER_WORKFLOW = `## 并行派单与核验
 
+- 派写入单前，本对话还没有目的就先调用 codex_intent(action="open") 引用用户原话；旧分支还有未合并改动时，先把旧单结案合并，再开新目的。
+- 用户提出新需求或新一批目标时开新目的，不复用已完成的旧目的。
 - 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
 - 执行单结束后，按复核规则确需核验时，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；must_verify、安全与数据完整性等强制核验仍须完成。回执标明「风险分级跳过核验」时，不手动补派 codex_verify，核对报告无误后直接用 codex_review 结案。普通条目证据充分时可直接用 codex_review 记录。不等核验结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。下一单用到上一单的结果时，在任务书里写明上一单的任务号或产物路径（或用 builds_on 声明），这样派出的单记为建立在未验收任务之上，最多叠 2 层；互不相关的单不受层数限制。
 - 核验判 not_met 或记 needs_changes 时，先用 codex_continue 返工原单，再看回执列出的下游任务是否用到了受影响的内容：用到的等原单返工通过后重新核验，没用到的在它的 codex_review notes 写「upstream:原单任务号: 理由」（不必等原单返工结束）。向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
@@ -2137,6 +2139,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   let dispatching = 0;
   let dispatchGeneration = 0;
   const geminiWrites = new Set();
+  const activeGeminiWrites = new Map();
   const startingWrites = new Set();
   const closeoutFrom = closeoutSince(stateDirectory);
   // 独立依据规则从本机第一次加载这一版起生效；之前结束的任务按 planner 规则（0.9.103）结案，不会因升级变难收尾。
@@ -2468,7 +2471,100 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 并将 onAutoResolveJobFailed 纳入同一临界区避免迟到失败事件与重试派单竞态。
   const inFlightAutoResolves = new Map();
   const NON_WORKING_INTENT_STATES = new Set(['done', 'ready_to_merge', 'dropped']);
-  const resolveDispatchIntentId = async ({ owner, intentId, write, tool = 'codex_run', parent, signal } = {}) => {
+  // 安全检查（旧 conv/<tag> 分支未完时不强切按目的走）：
+  // 1. 首次创建目的分支 intent/<conv>/<I> 时，ensureIntentBranch（worktree.mjs）在无未合并前置依赖时
+  //    直接从 baseBranch（如 main）拉出，而不是从 conv/<tag> 头拉出；
+  // 2. acquireJobWorktree 随后以 baseCommit = ensured.head（即 main）建单工作区，且 useIntentBranch 跳过 conv_wt，
+  //    新单工作区完全看不到 conv/<tag> 上尚未合并回主线的提交；
+  // 3. 虽然 auditIntentCommits 只审 main..intent/<conv>/<I> 不会直接因 conv 提交 fail-closed，
+  //    但 conv/<tag> 与 intent/<conv>/<I> 从同一旧 main 分叉推进，新单缺失前序未合并改动且后续与 conv 并回主线会产生冲突
+  //    （旧 conv 保留槽位亦拒绝被带 intent_id 的写入单复用）。
+  // 判定“旧分支未完”覆盖两类情形：
+  //   (a) 该 conv/<tag> 上仍有旧路径（intent_branch 为空）且处于 BLOCKING_SLOT_STATUSES 的独立槽位；
+  //   (b) conv/<tag> 存在且领先 base_branch（ahead > 0），或 git 查询失败/输出异常（保守放行）。
+  // 仓库归属取所有命中路径（entry.path、entry.repo、per-job 槽位 findSlotByPath、以及 repoFor 选仓结果）的并集，
+  // 不做互斥短路，避免多仓会话或保留槽位 _j/<n> 目录被漏检。
+  const findPendingLegacyConvs = async (owner, { cwd, scope, signal } = {}) => {
+    if (!owner || !worktreesFile) return [];
+    const opened = openWorktrees(owner);
+    if (!opened.length) return [];
+    const scoped = Array.isArray(scope)
+      ? scope.filter((p) => typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/)/.test(p))
+      : [];
+    const paths = [cwd, ...scoped].filter((p) => typeof p === 'string' && p.trim());
+    let targets = [];
+    if (paths.length) {
+      const targetMap = new Map();
+      const addTarget = (item) => {
+        if (item?.key && !targetMap.has(item.key)) targetMap.set(item.key, item);
+      };
+      for (const p of paths) {
+        const slot = jobWorktreesFile ? findSlotByPath(p) : null;
+        if (slot) {
+          for (const item of opened) {
+            if ((slot.conv_branch && item.entry?.branch === slot.conv_branch) ||
+                (slot.repo && item.entry?.repo && sameRealPath(item.entry.repo, slot.repo))) {
+              addTarget(item);
+            }
+          }
+        }
+        for (const item of opened) {
+          if (item.entry?.path && withinReal(p, item.entry.path)) addTarget(item);
+          if (item.entry?.repo && withinReal(p, item.entry.repo)) addTarget(item);
+        }
+      }
+      if (cfg.worktree.repos.length) {
+        const pickedRepo = repoFor(cfg.worktree.repos, paths);
+        if (pickedRepo) {
+          for (const item of opened) {
+            if (item.entry?.repo && sameRealPath(item.entry.repo, pickedRepo)) addTarget(item);
+          }
+        }
+      }
+      targets = [...targetMap.values()];
+    } else {
+      targets = opened;
+    }
+    const pending = [];
+    for (const { entry } of targets) {
+      if (!entry?.repo || !entry?.branch) continue;
+      if (jobWorktreesFile) {
+        const hasBlockingLegacySlot = repoJobSlots(entry.repo).some((s) =>
+          s.conv_branch === entry.branch &&
+          !s.intent_branch &&
+          BLOCKING_SLOT_STATUSES.has(s.status),
+        );
+        if (hasBlockingLegacySlot) {
+          pending.push({ entry, reason: 'legacy_slot' });
+          continue;
+        }
+      }
+      const refRes = await gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${entry.branch}`], { timeout: 5_000, signal });
+      if (signal?.aborted) signal.throwIfAborted();
+      if (refRes.code === 1 && !refRes.spawnError) continue;
+      if (refRes.code !== 0) {
+        pending.push({ entry, reason: 'git_error' });
+        continue;
+      }
+      const baseRef = entry.base_branch ? `refs/heads/${entry.base_branch}` : 'HEAD';
+      const aheadRes = await gitRun(entry.repo, ['rev-list', '--count', `${baseRef}..refs/heads/${entry.branch}`], { timeout: 5_000, signal });
+      if (signal?.aborted) signal.throwIfAborted();
+      if (aheadRes.code !== 0) {
+        pending.push({ entry, reason: 'git_error' });
+        continue;
+      }
+      const rawAhead = aheadRes.stdout.trim();
+      if (!/^\d+$/.test(rawAhead)) {
+        pending.push({ entry, reason: 'git_error' });
+        continue;
+      }
+      if (Number(rawAhead) > 0) {
+        pending.push({ entry, reason: 'ahead' });
+      }
+    }
+    return pending;
+  };
+  const resolveDispatchIntentId = async ({ owner, intentId, write, tool = 'codex_run', parent, signal, exec, cwd, scope, guard } = {}) => {
     if (intentId !== undefined && (typeof intentId !== 'string' || !intentId.trim())) {
       throw new Error(`${tool}: intent_id 必须是有效的目的编号（如 I1）。`);
     }
@@ -2485,10 +2581,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const cid = canonicalIntentId(intentId);
       const target = cid ? resolved.intents.find((i) => i.id === cid) : null;
       if (!target) {
-        throw new Error(`${tool}: 目的 ${intentId} 不存在。当前未作废目的：${formatIntents(active)}。`);
+        throw new Error(
+          `${tool}: 目的 ${intentId} 不存在。当前未作废目的：${formatIntents(active)}。` +
+          (active.length === 0 ? '请先调用 codex_intent(action="open") 新开目的，再传返回的 intent_id。' : ''),
+        );
       }
       if (target.lifecycle === 'dropped') {
         throw new Error(`${tool}: 目的 ${target.id}（${target.tag}）已作废，不能向其派单。当前未作废目的：${formatIntents(active)}。`);
+      }
+      if (write === true) {
+        const pendingConvs = await findPendingLegacyConvs(owner, { cwd, scope, signal });
+        for (const { entry, reason } of pendingConvs) {
+          if (reason !== 'ahead' && reason !== 'legacy_slot') continue;
+          const expectedIntentBranch = intentBranchName(entry.branch, target.id);
+          let intentBranchExists = false;
+          if (expectedIntentBranch) {
+            const iRef = await gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${expectedIntentBranch}`], { timeout: 5_000, signal });
+            if (signal?.aborted) signal.throwIfAborted();
+            intentBranchExists = iRef.code === 0;
+          }
+          if (!intentBranchExists) {
+            throw new Error(
+              `${tool}: 本对话旧分支 ${entry.branch} 还有未合并改动，目的分支从主线起会看不到它们；` +
+              '先让旧单结案合并（codex_review、codex_continue 不受影响），或者这张单不带 intent_id 继续在旧分支上做。',
+            );
+          }
+        }
       }
       return target.id;
     }
@@ -2496,7 +2614,37 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const inherited = intentStore.resolveJobIntentId(owner, parent, { aliases });
       if (inherited) return inherited;
     }
-    if (active.length === 0) return undefined;
+    if (write === true) {
+      const pendingConvs = await findPendingLegacyConvs(owner, { cwd, scope, signal });
+      if (pendingConvs.length > 0) {
+        if (guard && typeof guard === 'object') guard.legacyConvBypass = true;
+        return undefined;
+      }
+    }
+    if (active.length === 0) {
+      if (write !== true || directMode(owner)) return undefined;
+      const utterances = await readSessionUtterances({
+        exec,
+        ctx,
+        sessionId: owner,
+        autoMessage: cfg.autoResume?.message,
+      }).catch(() => []);
+      if (!utterances.length) {
+        if (guard && typeof guard === 'object') guard.noHumanUtterances = true;
+        return undefined;
+      }
+      const recent = utterances.slice(-3);
+      const recentLines = recent.map((item) => {
+        const excerpt = Array.from(String(item.text ?? '')).slice(0, 60).join('');
+        return `- ${item.u}：${excerpt}`;
+      }).join('\n');
+      throw new Error(
+        `${tool}: 本对话还没有目的。先调用 codex_intent(action="open")，` +
+        'source_utterance 选明确说出这次要做什么的那条用户原话（不一定是最新一条，“继续”“全部搞定”这类确认语不要选），' +
+        'quote 从原话逐字摘录，再把返回的 intent_id 传给这次派单。\n' +
+        `最近 ${recent.length} 条用户原话（前 60 字，逐字截取）：\n${recentLines}`,
+      );
+    }
 
     const snapshot = await buildSessionIntents({
       sessionId: owner,
@@ -2507,6 +2655,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       aliases,
       ctx,
       conductor,
+      activeGeminiWrites: [...activeGeminiWrites.values()],
       signal,
     });
     const stateById = new Map((snapshot?.intents ?? []).map((item) => [item.id, item]));
@@ -2525,14 +2674,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (working.length === 0) {
         if (activeWithState.length === 1) {
           const only = activeWithState[0];
+          const num = only.id.replace(/^I/i, '');
           throw new Error(
             `${tool}: 当前唯一目的 ${only.id}（${only.tag}）已处于「${only.state_label || only.state}」状态，拒绝自动挂到已完成或待合并的目的上。` +
-            `请先调用 codex_intent(action="open") 新开目的；若确属该目的的后续补充，请显式传 intent_id="${only.id}"。`,
+            `用户提的新需求请先调用 codex_intent(action="open") 新开目的；只有用户原话明确说是目的 ${num} 的补充时，才显式传 intent_id="${only.id}"。`,
           );
         }
         throw new Error(
           `${tool}: 本会话当前没有处于未完成工作状态的目的（已有目的：${formatIntents(activeWithState)}），写入单不能自动归属。` +
-          '请先调用 codex_intent(action="open") 新开目的，或显式传 intent_id 指定归属目的。',
+          '用户提的新需求请先调用 codex_intent(action="open") 新开目的；只有用户原话明确说是某个目的 N 的补充时，才显式传 intent_id="I<N>"。',
         );
       }
       throw new Error(`${tool}: 本会话当前有 ${working.length} 个未完成的工作中目的，写入单必须传 intent_id 指定归属目的：${formatIntents(working)}。`);
@@ -4502,6 +4652,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 只有 write=true 的任务加目录写锁；主机模式的只读任务不挡同目录的 gemini_write。
     const writer = cfg.gemini && args.write ? { cwd: normPath(cwd) } : null;
     if (writer && geminiWrites.has(writer.cwd)) throw reject('codex_run: 同一任务目录的 gemini_write 尚未结束，请先等它结束');
+    let hasHumanUtterancesForReminder = null;
+    if (args.write === true && !verificationOf && !routing?.intent_id &&
+        !guard.legacyConvBypass && !guard.noHumanUtterances && !directMode(exec?.agent?.id)) {
+      const utts = await readSessionUtterances({
+        exec,
+        ctx,
+        sessionId: exec?.agent?.id,
+        autoMessage: cfg.autoResume?.message,
+      }).catch(() => []);
+      hasHumanUtterancesForReminder = utts.length > 0;
+    }
     const finish = (result) => {
       const outside = result.scope_paths ? result.out_of_scope : outOfScope(result, cwd, args.scope);
       const value = { ...result, acceptance: args.acceptance, ...(outside ? { out_of_scope: outside } : {}) };
@@ -4509,8 +4670,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       value.blocking = blockingState(value);
       if (verificationOf) value.context = { ...value.context, verification_of: verificationOf };
       rememberProducts(value, exec?.agent?.id);
-      const reminder = value.status === 'completed' && plannerPrompt(plannerFile)
-        ? '\n规划下一次派活前，再对照系统提示词里的「派活给 Codex 前的规划要求」。' : '';
+      const onLegacyConv = Boolean(
+        (routing?.worktree_conv_branch ?? value.context?.routing?.worktree_conv_branch) &&
+        !(routing?.worktree_intent_branch ?? value.context?.routing?.worktree_intent_branch),
+      );
+      const suppressMissingIntent = Boolean(
+        guard.legacyConvBypass ||
+        guard.noHumanUtterances ||
+        onLegacyConv ||
+        directMode(exec?.agent?.id) ||
+        hasHumanUtterancesForReminder === false,
+      );
+      const missingIntent = !suppressMissingIntent && args.write === true && !verificationOf &&
+        !(routing?.intent_id ?? value.context?.routing?.intent_id ?? value.context?.intent_id);
+      const reminder = [
+        value.status === 'completed' && plannerPrompt(plannerFile)
+          ? '规划下一次派活前，再对照系统提示词里的「派活给 Codex 前的规划要求」。' : '',
+        value.status === 'completed' && missingIntent
+          ? '本次写入单未绑定目的（intent_id）；如本对话还没有目的，下次派写入单前请先调用 codex_intent(action="open") 引用用户原话开目的。' : '',
+      ].filter(Boolean).map((line) => `\n${line}`).join('');
       return withCompletionNotices({ ...value, next: nextStep(value, args.acceptance, Boolean(args.resume),
         { ...cfg, readOnly: args.write !== true }) + reminder }, exec,
       { reviewSource: started?.status !== 'running' ? guard.verificationSource : undefined });
@@ -5026,7 +5204,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         effort_reason: { type: 'string', enum: EFFORT_REASONS, description: '提高推理强度的原因：并发或锁、跨会话状态、安全边界、数据迁移、上一轮实现需返工。effortOverride=raise-only-listed 时提高强度必填。' },
         timeout_seconds: TASK_TIMEOUT_PARAMETER,
         wait_seconds: { type: 'integer', description: waitSecondsDescription },
-        intent_id: { type: 'string', description: '可选：本单归属的目的编号（如 I1）。本会话有 2 个及以上活跃目的时，写入单必填；只有 1 个活跃目的时自动填入。' },
+        intent_id: { type: 'string', description: '本单归属的目的编号（如 I1）。写入单需先确保本对话已有未完成目的（尚无目的或现有目的已完成/待合并时先调 codex_intent(action="open") 开新目的）；仅当恰好有 1 个未完成工作状态的目的时可省略并自动归属，其余写入单必填。' },
       },
       required: ['task', 'acceptance', 'write'],
     },
@@ -5086,6 +5264,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         tool: 'codex_run',
         parent,
         signal: exec?.signal,
+        exec,
+        cwd: taskCwd(args, sessionCwd(exec), cfg.workspaces),
+        scope: args.scope,
+        guard,
       });
       const baseRouting = {
         ...(routingOf(thread, verifyPrevious ? args.verify_previous : undefined) ?? {}),
@@ -5241,7 +5423,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           description: `待派任务数组（1–${BATCH_MAX_JOBS} 项），每项的参数与 codex_run 完全一致。`,
           items: runTool.parameters,
         },
-        intent_id: { type: 'string', description: '可选：本批任务的默认归属目的编号（如 I1）；单项自带 intent_id 时以单项为准。' },
+        intent_id: { type: 'string', description: '本批任务的默认归属目的编号（如 I1）；单项自带 intent_id 时以单项为准。写入单需先确保本对话已有未完成目的（尚无目的或现有目的已完成/待合并时先调 codex_intent(action="open") 开新目的）；仅当恰好有 1 个未完成工作状态的目的时可省略并自动归属。' },
       },
       required: ['jobs'],
     },
@@ -10932,6 +11114,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         aliases,
         ctx,
         conductor,
+        activeGeminiWrites: [...activeGeminiWrites.values()],
         signal: exec?.signal,
       });
       return {
@@ -11087,10 +11270,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       return autoHandover.snapshot(sessions, threshold);
     }, autoAnswer,
     overview: ({ days, signal }) => buildWorkspaceOverview({
-      stateDirectory: stateDirectory ?? '', purposeStore, intentStore, mergeHealthStore, aliases, ctx, conductor, days, signal,
+      stateDirectory: stateDirectory ?? '', purposeStore, intentStore, mergeHealthStore, aliases, ctx, conductor, days,
+      activeGeminiWrites: [...activeGeminiWrites.values()], signal,
     }),
     sessionIntents: ({ sessionId, signal }) => buildSessionIntents({
-      sessionId, stateDirectory: stateDirectory ?? '', intentStore, mergeHealthStore, autoResolveStore, aliases, ctx, conductor, signal,
+      sessionId, stateDirectory: stateDirectory ?? '', intentStore, mergeHealthStore, autoResolveStore, aliases, ctx, conductor,
+      activeGeminiWrites: [...activeGeminiWrites.values()], signal,
     }),
     deriveSession: ({ sessionId, task }) => steerDeriveSession({ ctx, sessionId, task }),
     answerHandover: async (id, accept) => {
@@ -11139,7 +11324,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       overwrite: { type: 'boolean', description: '目标已存在时必须显式传 true；默认不覆盖。' },
       background: { type: 'boolean', description: '默认后台：登记为 Harness 后台任务后立即返回 background_job_id，写完由完成通知或 job_output 送回同样的回执，期间可以继续规划。传 false 才前台等到写完再返回；没有后台任务服务或同目录正忙时也按前台执行。' },
       reuse_draft: { type: 'string', description: '失败回执的 draft_path：只接受插件 gemini-drafts 目录内 .md，与 output/sources 分开；跳过 agy，按本次参数重新校验、落盘，超 max_chars 直接拒绝，不自动压缩。' },
-      intent_id: { type: 'string', description: '可选：本写作单归属的目的编号（如 I1）。本会话有 2 个及以上活跃目的时必填；只有 1 个活跃目的时自动填入。' },
+      intent_id: { type: 'string', description: '本写作单归属的目的编号（如 I1）。尚无目的或现有目的已完成/待合并时需先调 codex_intent(action="open") 开新目的；仅当恰好有 1 个未完成工作状态的目的时可省略并自动归属，其余情况必填。' },
       frontmatter: { type: 'object', additionalProperties: false, required: ['title', 'tags'],
         description: '启用后由插件生成七字段 YAML；title 和至少一个非空 tags 必填，单值最多 200 个 Unicode 字符且禁止换行和控制字符；仅 tags/aliases 可用字符串数组，aliases 允许空数组；不传则保留原有正文处理。',
         properties: {
@@ -11167,6 +11352,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         write: true,
         tool: 'gemini_write',
         signal: exec?.signal,
+        exec,
+        cwd,
+        scope: typeof args.output === 'string' && args.output.trim()
+          ? [path.isAbsolute(args.output) ? args.output : (cwd ? path.resolve(cwd, args.output) : args.output)]
+          : [],
       });
       const promptKey = typeof args.prompt === 'string' && args.prompt.trim()
         ? `${owner ?? ''}::${normalizedTaskIdentity(args.prompt)}` : '';
@@ -11227,7 +11417,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const busy = geminiWrites.has(key) ? '同一任务目录的 gemini_write 尚未结束，请先等它结束'
         : [...startingWrites].some((writer) => writer.cwd === key) ? '同一任务目录的可写 Codex 任务正在启动，请先等它结束' : '';
       // 查询与启动之间也占住本实例的入口，避免规划端同时派入另一种写任务。
-      if (!busy) geminiWrites.add(key);
+      const activeGeminiKey = !busy ? randomUUID().slice(0, 8) : null;
+      if (!busy) {
+        geminiWrites.add(key);
+        if (owner && resolvedIntentId) {
+          const resolvedOutput = typeof args.output === 'string' && args.output.trim()
+            ? (path.isAbsolute(args.output) ? args.output : (cwd ? path.resolve(cwd, args.output) : args.output))
+            : null;
+          activeGeminiWrites.set(activeGeminiKey, {
+            id: activeGeminiKey,
+            session: owner,
+            intent_id: resolvedIntentId,
+            output: resolvedOutput,
+            cwd,
+            started_at: new Date().toISOString(),
+          });
+        }
+      }
       const write = (signal, extra = {}) => geminiWrite(gemini, { ...args, cwd,
         ...(args.max_chars === undefined && cfg.gemini.defaultMaxChars ? { max_chars: cfg.gemini.defaultMaxChars } : {}) }, conductor,
         { signal, stateDirectory: cfg.stateDir || undefined, busy,
@@ -11255,7 +11461,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           }
           recordGemini({ ...value, ...extra }, owner);
           return value;
-        }).finally(() => { if (!busy) geminiWrites.delete(key); });
+        }).finally(() => {
+          if (!busy) geminiWrites.delete(key);
+          if (activeGeminiKey) activeGeminiWrites.delete(activeGeminiKey);
+        });
       // 默认后台：登记 DSH 后台任务后立即返回，写完由完成通知送回同样的回执；没有 jobs 服务或目录正忙时照常前台执行。
       const jobs = background !== false && !busy && owner ? ctx.get?.('jobs') : undefined;
       if (!jobs) return write(exec?.signal);

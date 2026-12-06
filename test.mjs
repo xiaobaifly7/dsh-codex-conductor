@@ -10595,6 +10595,7 @@ test('a session with a pending research report must end with the three headings 
       const log = [human()];
       const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir], ...(stateDir ? { stateDir } : {}) } });
       const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => steered.push(m) };
+      if (tasks.length) await h.tools.codex_intent.execute({ action: 'open', quote: 'Monero', tag: 'Monero' }, { agent });
       for (const task of tasks) await h.tools.codex_run.execute(researchRun(task), { agent });
       return { h, agent, log, steered, stateDir: h.stateDir, stop: (turn = 5) => h.handlers['agent/turn-stopping']({ agent, turn }),
         ask: () => h.handlers['tools/execute']({ agent, name: 'ask_user_question', arguments: {} }, async () => ({ content: [], asked: true })) };
@@ -10667,6 +10668,7 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
       const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Reddit 最近 30 天怎么评价 Zed' }] } }];
       const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir] } });
       const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => steered.push(m) };
+      await h.tools.codex_intent.execute({ action: 'open', quote: 'Zed', tag: 'Zed' }, { agent });
       await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
       // 采集单之后派的综述单不是采集单，记下它 required_writes 所在目录；改代码的单只有 scope，不记（0.9.225 审查建议 4）。
       await h.tools.codex_run.execute({ ...RUN, task: '按已核验的原话写综述报告', write: true, scope: [synth],
@@ -10729,6 +10731,7 @@ test('an accepted summary report must be named in the final answer; the runner\'
       const h = researchHarness({ config: { workspaces: ['F:\\work\\项目', dir], plannerAnswers: true,
         reviewResult: { ...source, verification_status: 'verified', verification: { ...record, reviewer: 'planner', time: 2000 } } } });
       const agent = { ...agentAt('F:\\work\\项目', log), steer: (m) => steered.push(m) };
+      await h.tools.codex_intent.execute({ action: 'open', quote: 'Bun', tag: 'Bun' }, { agent });
       rmSync(reportDir, { recursive: true, force: true });
       await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
       // 综述单没写 required_writes，scope 只有一个还不存在的新目录（e2e10 seq 228）。
@@ -10840,6 +10843,7 @@ test('after a bounce only the rewritten answer is checked: quotes, headings and 
     const log = [{ type: 'user/message', time: 1, data: { id: 'h1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Deno 最近 30 天怎么样' }] } }];
     const h = researchHarness({ config: { workspaces: ['F:\work\项目', dir] } });
     const agent = { ...agentAt('F:\work\项目', log), steer: (m) => { steered.push(m); log.push({ type: 'user/message', data: m }); } };
+    await h.tools.codex_intent.execute({ action: 'open', quote: 'Deno', tag: 'Deno' }, { agent });
     await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
     writeFileSync(path.join(reddit, 'quotes.md'), '> Keeping the codebase on Deno has been great for us.');
     const say = (text) => log.push({ type: 'assistant/message', time: 3, data: { turn: 5, message: { content: [{ type: 'text', text }] } } });
