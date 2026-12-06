@@ -5192,6 +5192,10 @@ test('slot-reclaim #7 (retained cache & large remove_failed cache): second recon
     };
     const spyFsp = {
       ...nodeFsp,
+      async readdir(p, ...rest) {
+        if (insideSlot(p)) slotReaddirCalls++;
+        return nodeFsp.readdir(p, ...rest);
+      },
       async open(p, ...rest) {
         if (insideSlot(p)) slotOpenCalls++;
         return nodeFsp.open(p, ...rest);
@@ -5482,6 +5486,121 @@ test('hot-reload dispose stops in-flight reconcileJobSlots from mutating job-wor
   } finally {
     hSeed?.dispose();
     hOld?.dispose();
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('suggestion #8: canSkipRetainedUniqueBrokenSlotRescan invalidates cache when first_unique_file size/mtime or main repo HEAD changes', async () => {
+  const wt = await import('./worktree.mjs');
+  const nodeFs = await import('node:fs');
+  const nodeFsp = await import('node:fs/promises');
+  const { base, root, git } = await makeTempGitRepo('conductor-suggestion-8-cache-');
+  const stateDir = path.join(base, 'state');
+  const caller = { agent: { id: 'session-88880008-0', session: { header: { cwd: root }, log: [] } } };
+  let h;
+  try {
+    h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+    const r1 = await h.tools.codex_run.execute({ task: `修改 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'a-updated\n');
+    git(j1.cwd, 'add', 'src/a.txt');
+    git(j1.cwd, 'commit', '-q', '-m', `${j1.job_id}: update a`);
+    j1.status = 'completed';
+    j1.execution_status = 'completed';
+    j1.verification_status = 'verified';
+    j1.worktree_commit = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    j1.files_changed = [{ path: 'src/a.txt' }];
+    j1.structured = report();
+    await h.tools.codex_status.execute({ job_id: j1.job_id }, caller);
+
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    const slot1Path = data.slots[k1].path;
+
+    rmSync(path.join(slot1Path, '.git'), { force: true });
+    rmSync(path.join(slot1Path, '.gitignore'), { force: true });
+    rmSync(path.join(slot1Path, 'src'), { recursive: true, force: true });
+    rmSync(path.join(slot1Path, 'vm'), { recursive: true, force: true });
+    mkdirSync(path.join(slot1Path, 'nested'), { recursive: true });
+    const uniquePath = path.join(slot1Path, 'nested', 'only-here.txt');
+    writeFileSync(uniquePath, 'unique-v1\n');
+
+    data.slots[k1] = {
+      ...data.slots[k1],
+      status: 'retained',
+      retained_reason: 'ignored_clash',
+      merge_status: 'merged',
+      owner: 'j-sugg8',
+      job_id: j1.job_id,
+      branch: null,
+    };
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    let slotReaddirCalls = 0;
+    const slotPrefix = path.resolve(slot1Path).toLowerCase();
+    const insideSlot = (p) => {
+      const rp = path.resolve(String(p || '')).toLowerCase();
+      return rp === slotPrefix || rp.startsWith(`${slotPrefix}${path.sep}`);
+    };
+    const spyFs = {
+      ...nodeFs,
+      readdirSync(p, ...rest) {
+        if (insideSlot(p)) slotReaddirCalls++;
+        return nodeFs.readdirSync(p, ...rest);
+      },
+    };
+    const spyFsp = {
+      ...nodeFsp,
+      async readdir(p, ...rest) {
+        if (insideSlot(p)) slotReaddirCalls++;
+        return nodeFsp.readdir(p, ...rest);
+      },
+    };
+    wt.configureRawFs({ fs: spyFs, fsp: spyFsp, degraded: false, reason: null });
+    try {
+      // 1st scan populates cache including first_unique_file size/mtime and main repo HEAD.
+      await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+      assert.ok(slotReaddirCalls > 0, 'first scan must traverse broken slot');
+      const rec1 = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots).find(s => s.slot_id === '_j/1');
+      assert.equal(rec1?.retained_reason, 'broken_slot_non_hardlink');
+      assert.equal(rec1?.first_unique_file, 'nested/only-here.txt');
+      assert.equal(rec1?.first_unique_file_size, Buffer.byteLength('unique-v1\n'));
+      assert.ok(typeof rec1?.first_unique_file_mtime_ns === 'string' && rec1.first_unique_file_mtime_ns.length > 0);
+      assert.equal(rec1?.broken_slot_repo_head, git(root, 'rev-parse', 'HEAD').trim());
+
+      // 2nd scan with nothing changed skips rescan.
+      slotReaddirCalls = 0;
+      await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+      assert.equal(slotReaddirCalls, 0, 'unchanged unique file and HEAD must hit rescan cache');
+
+      // Sub-case A: modify nested/only-here.txt in-place (root dir mtime stays identical) -> cache MUST invalidate!
+      const rootMtimeBefore = nodeFs.lstatSync(slot1Path).mtimeMs;
+      writeFileSync(uniquePath, 'unique-v2-longer-content\n');
+      assert.equal(nodeFs.lstatSync(slot1Path).mtimeMs, rootMtimeBefore, 'sanity: root mtime unchanged on nested file edit');
+      slotReaddirCalls = 0;
+      await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+      assert.ok(slotReaddirCalls > 0, 'first_unique_file size/mtime change must invalidate cache even when root mtime is unchanged');
+
+      // Re-verify cache hits again after updating cached size/mtime.
+      slotReaddirCalls = 0;
+      await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+      assert.equal(slotReaddirCalls, 0, 'fresh updated cache should skip rescan');
+
+      // Sub-case B: advance main repo HEAD by committing the same content as nested/only-here.txt ->
+      // cache MUST invalidate on HEAD change, rescan, recognize reachable blob, and clean the slot!
+      writeFileSync(path.join(root, 'committed-copy.txt'), 'unique-v2-longer-content\n');
+      git(root, 'add', 'committed-copy.txt');
+      git(root, 'commit', '-m', 'add reachable blob matching unique file');
+      slotReaddirCalls = 0;
+      await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+      assert.ok(slotReaddirCalls > 0, 'main repo HEAD change must invalidate cache and trigger rescan');
+      assert.equal(existsSync(slot1Path), false, 'after HEAD advances with matching blob, rescan must clean broken slot');
+    } finally {
+      wt.configureRawFs(null);
+    }
+  } finally {
+    h?.dispose();
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });

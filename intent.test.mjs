@@ -797,3 +797,246 @@ test('HTTP GET /session/intents schema & validation, and /workspace/overview inc
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('suggestion #6: buildSessionIntents treats ahead:null as unmerged and sums intent branch ahead with legacy conv unmerged count', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'conductor-suggestion-6-'));
+  try {
+    const stateDir = path.join(root, 'state');
+    const repoDir = path.join(root, 'repo');
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    const intentStore = createIntentStore(stateDir);
+    intentStore.open('session-s6', {
+      utterance: { u: 'u1', text: '实现功能并合并' },
+      quote: '实现功能并合并',
+      tag: '实现功能',
+    });
+    writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+      [`session-s6::${repoDir}`]: { repo: repoDir, branch: 'conv/s6', base_branch: 'main', status: 'open' },
+    }));
+
+    // 6a: intentBranchAheadFn returns ahead: null (git error) -> MUST stay ready_to_merge, NOT done!
+    const intentJob = {
+      job_id: 'j-intent-1',
+      status: 'completed',
+      verification_status: 'verified',
+      worktree_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      context: {
+        write: true,
+        routing: { intent_id: 'I1', worktree_repo: repoDir, worktree_intent_branch: 'intent/s6/I1' },
+      },
+    };
+    const resNullExists = await buildSessionIntents({
+      sessionId: 'session-s6',
+      stateDirectory: stateDir,
+      intentStore,
+      jobs: [intentJob],
+      activeQuestions: [],
+      intentBranchAheadFn: async () => ({ exists: true, ahead: null }),
+    });
+    assert.equal(resNullExists.intents[0].state, 'ready_to_merge', 'ahead:null with exists:true must be treated as unmerged (ready_to_merge), not done');
+
+    const resNullMissing = await buildSessionIntents({
+      sessionId: 'session-s6',
+      stateDirectory: stateDir,
+      intentStore,
+      jobs: [intentJob],
+      activeQuestions: [],
+      intentBranchAheadFn: async () => ({ exists: false, ahead: null }),
+    });
+    assert.equal(resNullMissing.intents[0].state, 'ready_to_merge', 'ahead:null with exists:false (rev-parse error) must be treated as unmerged, not done');
+
+    // 6b: intent has BOTH intent branch (ahead: 0) AND an unmerged legacy conv commit (isCommitInBranch=false) ->
+    // counts MUST sum instead of intent branch ahead:0 overwriting legacy unmergedCount!
+    const legacyConvJob = {
+      job_id: 'j-legacy-1',
+      status: 'completed',
+      verification_status: 'verified',
+      worktree_commit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      context: {
+        write: true,
+        routing: { intent_id: 'I1', worktree_repo: repoDir },
+      },
+    };
+    const resMixed = await buildSessionIntents({
+      sessionId: 'session-s6',
+      stateDirectory: stateDir,
+      intentStore,
+      jobs: [intentJob, legacyConvJob],
+      activeQuestions: [],
+      intentBranchAheadFn: async () => ({ exists: true, ahead: 0 }),
+      isCommitInBranchFn: async (_repo, commit) => commit !== legacyConvJob.worktree_commit,
+    });
+    assert.equal(resMixed.intents[0].state, 'ready_to_merge', 'legacy conv unmerged commit must NOT be overwritten by intentBranch ahead=0');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('suggestion #9: resolveDispatchIntentId rejects auto-attach to done or ready_to_merge sole intent and auto-attaches only to single working intent', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'conductor-suggestion-9-'));
+  try {
+    const stateDir = path.join(root, 'state');
+    const workDir = path.join(root, 'work');
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(path.join(workDir, 'src.md'), '# source\n');
+
+    const tools = new Map();
+    const dispatched = [];
+    const jobsById = new Map();
+    let jobSeq = 0;
+
+    const runner = async (_cfg, argv, opts = {}) => {
+      const cmd = argv[0];
+      if (cmd === 'start') {
+        const payload = JSON.parse(opts.stdin || '{}');
+        const id = `20261206-19000${++jobSeq}-s9000${jobSeq}`;
+        dispatched.push({ id, payload, context: payload.context });
+        const job = {
+          job_id: id,
+          status: 'running',
+          execution_status: 'running',
+          verification_status: 'unreviewed',
+          cwd: workDir,
+          context: payload.context,
+        };
+        jobsById.set(id, job);
+        return { status: 'started', job_id: id, thread_id: `th-${id}` };
+      }
+      if (cmd === 'list') {
+        return { status: 'completed', jobs: [...jobsById.values()], total: jobsById.size, eof: true };
+      }
+      if (cmd === 'status') {
+        const id = argv[1];
+        return jobsById.get(id) ?? { status: 'failed', error_kind: 'unknown_job', job_id: id };
+      }
+      return { status: 'completed', jobs: [] };
+    };
+
+    const ctx = {
+      tools: {
+        register: (def) => { tools.set(def.name, def); return () => tools.delete(def.name); },
+        guard: () => () => {},
+      },
+      on: () => () => {},
+      effect: () => () => {},
+      inject: () => () => {},
+      logger: { info: () => {}, warn: () => {} },
+      get: (name) => {
+        if (name === 'sessions') return new Map([['session-s9', { header: { id: 'session-s9', cwd: workDir } }]]);
+        return undefined;
+      },
+    };
+
+    apply(ctx, {
+      stateDir,
+      workspaces: [workDir],
+      closeoutGuard: false,
+      autoVerify: 'off',
+      taskBriefGuard: 'off',
+      gemini: { command: 'C:\\Users\\fixture\\AppData\\Local\\agy\\bin\\agy.exe' },
+    }, runner);
+
+    const intentTool = tools.get('codex_intent');
+    const runTool = tools.get('codex_run');
+    const geminiWriteTool = tools.get('gemini_write');
+    const log = [
+      userEvent('先把导出脚本跑通，之后再补界面按钮', { time: Date.parse('2026-12-06T10:00:00Z') }),
+    ];
+    const exec = { agent: { id: 'session-s9', session: { header: { id: 'session-s9', cwd: workDir }, log } } };
+
+    // Open sole intent I1 and complete+verify its job so I1 reaches state='done'.
+    await intentTool.execute({ action: 'open', quote: '先把导出脚本跑通', tag: '导出脚本跑通' }, exec);
+    const run1 = await runTool.execute({
+      task: '实现导出脚本并运行验证输出文件',
+      acceptance: ['脚本能够正常运行并生成导出文件'],
+      write: true,
+      cwd: workDir,
+    }, exec);
+    assert.equal(dispatched[0].context.routing.intent_id, 'I1');
+
+    const j1 = jobsById.get(run1.job_id);
+    j1.status = 'completed';
+    j1.execution_status = 'completed';
+    j1.verification_status = 'verified';
+    j1.merged_to_main = true;
+
+    // 9a: Sole intent I1 is now 'done' -> write codex_run without intent_id MUST be rejected!
+    await assert.rejects(
+      () => runTool.execute({
+        task: '顺手把另一个无关功能也改了',
+        acceptance: ['改动生效'],
+        write: true,
+        cwd: workDir,
+      }, exec),
+      (err) => err.message.includes('I1') && err.message.includes('codex_intent') && err.message.includes('open') && err.message.includes('intent_id'),
+      'write dispatch without intent_id must be rejected when the sole intent is done',
+    );
+
+    // gemini_write without intent_id must also be rejected when sole intent is done.
+    await assert.rejects(
+      () => geminiWriteTool.execute({
+        prompt: '把改动整理成一篇清晰文档',
+        sources: ['src.md'],
+        output: 'out.md',
+        cwd: workDir,
+      }, exec),
+      (err) => err.message.includes('I1') && err.message.includes('codex_intent') && err.message.includes('intent_id'),
+    );
+
+    // Read-only codex_run without intent_id is allowed and must NOT auto-attach to done I1.
+    const readRes = await runTool.execute({
+      task: '检查导出脚本文档现状',
+      acceptance: ['列出当前文件状态'],
+      write: false,
+      cwd: workDir,
+    }, exec);
+    assert.ok(readRes.job_id);
+    assert.equal(dispatched[dispatched.length - 1].context?.routing?.intent_id, undefined, 'read-only run must not auto-attach to done intent');
+
+    // Explicit intent_id="I1" is still allowed for intentional follow-up on done intent.
+    const explicitRes = await runTool.execute({
+      task: '补充导出脚本的边界处理',
+      acceptance: ['边界处理生效'],
+      write: true,
+      intent_id: 'I1',
+      cwd: workDir,
+    }, exec);
+    assert.ok(explicitRes.job_id);
+    assert.equal(dispatched[dispatched.length - 1].context.routing.intent_id, 'I1');
+    // Finish explicit follow-up job too, and mark it unmerged so I1 is 'ready_to_merge'.
+    const jExplicit = jobsById.get(explicitRes.job_id);
+    jExplicit.status = 'completed';
+    jExplicit.execution_status = 'completed';
+    jExplicit.verification_status = 'verified';
+    jExplicit.worktree_commit = 'cccccccccccccccccccccccccccccccccccccccc';
+    jExplicit.merged_to_main = false;
+
+    // 9b: Sole intent I1 is 'ready_to_merge' -> write codex_run without intent_id MUST also be rejected!
+    await assert.rejects(
+      () => runTool.execute({
+        task: '开始做另一项新功能',
+        acceptance: ['新功能生效'],
+        write: true,
+        cwd: workDir,
+      }, exec),
+      (err) => err.message.includes('I1') && err.message.includes('codex_intent') && err.message.includes('intent_id'),
+      'write dispatch without intent_id must be rejected when sole intent is ready_to_merge',
+    );
+
+    // 9c: Mark I1 done again and open I2 (queued = working) -> exactly 1 working intent (I2), so auto-attaches to I2!
+    jExplicit.merged_to_main = true;
+    await intentTool.execute({ action: 'open', source_utterance: 'u1', quote: '之后再补界面按钮', tag: '补界面按钮' }, exec);
+    const runI2 = await runTool.execute({
+      task: '补充界面按钮布局调整',
+      acceptance: ['按钮布局生效'],
+      write: true,
+      cwd: workDir,
+    }, exec);
+    assert.ok(runI2.job_id);
+    assert.equal(dispatched[dispatched.length - 1].context.routing.intent_id, 'I2', 'when I1 is done and only I2 is working, auto-attach must pick I2');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
