@@ -6,6 +6,7 @@ const { writeJsonAtomic } = await import(new URL(`./handover.mjs${new URL(import
 
 export const INTENT_TAG_MAX_CHARS = 12;
 export const AUTO_RESOLVE_MAX_ATTEMPTS = 2;
+export const AUTO_RESOLVE_INTENT_MAX_ATTEMPTS = 4;
 export const INTENT_ID_RE = /^I([1-9]\d*)$/i;
 export const UTTERANCE_ID_RE = /^u([1-9]\d*)$/i;
 const SESSION_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,99}$/;
@@ -34,6 +35,7 @@ export const USER_ONLY_MERGE_REASONS = new Set([
   'unexpected_deletions',
   'needs_manual_review',
   'auto_resolve_exhausted',
+  'auto_resolve_credential_blocked',
   'user_required',
 ]);
 
@@ -513,7 +515,7 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
   };
 }
 
-export function autoResolveConflictKey(kind, files) {
+export function autoResolveConflictKey(kind, files, { sourceJobId = null } = {}) {
   const k = typeof kind === 'string' && kind.trim() ? kind.trim() : 'intent_to_main';
   const cleaned = [...new Set(
     (Array.isArray(files) ? files : [])
@@ -521,7 +523,11 @@ export function autoResolveConflictKey(kind, files) {
       .filter(Boolean)
       .map((f) => (process.platform === 'win32' ? f.toLowerCase() : f)),
   )].sort();
-  return `${k}::${cleaned.length ? cleaned.join('|') : '__unknown__'}`;
+  const filesPart = cleaned.length ? cleaned.join('|') : '__unknown__';
+  if (k === 'job_to_intent' && typeof sourceJobId === 'string' && sourceJobId.trim()) {
+    return `${k}::${sourceJobId.trim()}::${filesPart}`;
+  }
+  return `${k}::${filesPart}`;
 }
 
 export function createAutoResolveStore(stateDirectory, { logger } = {}) {
@@ -591,10 +597,24 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
       (!idSet.size || !entry.session_id || idSet.has(entry.session_id)));
   };
 
+  const computeTotalAttempts = (entry) => {
+    if (!entry || typeof entry !== 'object') return 0;
+    if (Number.isInteger(entry.total_attempts) && entry.total_attempts >= 0) return entry.total_attempts;
+    let sum = 0;
+    if (entry.conflicts && typeof entry.conflicts === 'object') {
+      for (const rec of Object.values(entry.conflicts)) {
+        if (rec && Number.isInteger(rec.attempts) && rec.attempts > 0) sum += rec.attempts;
+      }
+    }
+    return sum;
+  };
+
+  const getTotalAttempts = (repo, convBranch, intentId) => computeTotalAttempts(get(repo, convBranch, intentId));
+
   const beginAttempt = ({
     sessionId, repo, convBranch, intentId, intentBranch, kind = 'intent_to_main',
     files = [], targetBranch = '', sourceJobId = null, sourceSlotId = null, sourceCommit = null,
-    jobId, conflictKey: explicitKey = null,
+    initialBase = null, jobId, conflictKey: explicitKey = null,
   }) => {
     const cid = canonicalIntentId(intentId);
     const key = entryKey(repo, convBranch, cid);
@@ -610,16 +630,19 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
         conv_branch: convBranch,
         intent_id: cid,
         intent_branch: intentBranch || null,
+        total_attempts: 0,
         conflicts: {},
         active_conflict_key: null,
         updated_at: now,
       };
     if (!existing.conflicts || typeof existing.conflicts !== 'object') existing.conflicts = {};
-    const cKey = explicitKey || autoResolveConflictKey(kind, files);
+    const cKey = explicitKey || autoResolveConflictKey(kind, files, { sourceJobId });
     const prev = existing.conflicts[cKey] && typeof existing.conflicts[cKey] === 'object' ? existing.conflicts[cKey] : null;
     const cleanFiles = [...new Set((Array.isArray(files) ? files : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim()))];
     const prevJobIds = Array.isArray(prev?.job_ids) ? prev.job_ids : [];
     const attempts = (Number.isInteger(prev?.attempts) ? prev.attempts : 0) + 1;
+    const totalAttempts = computeTotalAttempts(existing) + 1;
+    const normInitialBase = typeof initialBase === 'string' && initialBase.trim() ? initialBase.trim() : null;
     const record = {
       conflict_key: cKey,
       kind,
@@ -628,6 +651,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
       source_job_id: sourceJobId ?? prev?.source_job_id ?? null,
       source_slot_id: sourceSlotId ?? prev?.source_slot_id ?? null,
       source_commit: sourceCommit ?? prev?.source_commit ?? null,
+      initial_base: prev?.initial_base ?? normInitialBase ?? null,
       attempts,
       active_attempt: attempts,
       active_job_id: jobId,
@@ -639,6 +663,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     };
     existing.session_id = sessionId || existing.session_id || null;
     existing.intent_branch = intentBranch || existing.intent_branch || null;
+    existing.total_attempts = totalAttempts;
     existing.conflicts[cKey] = record;
     existing.active_conflict_key = cKey;
     existing.updated_at = now;
@@ -648,7 +673,8 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   };
 
   const markAttemptFailed = ({
-    repo, convBranch, intentId, conflictKey, jobId = null, failureReason = '', maxAttempts = AUTO_RESOLVE_MAX_ATTEMPTS,
+    repo, convBranch, intentId, conflictKey, jobId = null, failureReason = '',
+    maxAttempts = AUTO_RESOLVE_MAX_ATTEMPTS, maxIntentAttempts = AUTO_RESOLVE_INTENT_MAX_ATTEMPTS,
   }) => {
     const cid = canonicalIntentId(intentId);
     const key = entryKey(repo, convBranch, cid);
@@ -665,19 +691,23 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     }
     if (!cKey || !entry.conflicts[cKey]) return null;
     const rec = entry.conflicts[cKey];
+    // 过期事件保护：传入的 jobId 与当前 active_job_id 不一致时，视为迟到/重复事件，原样返回，不改任何字段。
+    if (jobId && rec.active_job_id !== jobId) {
+      return rec;
+    }
     const now = new Date().toISOString();
-    const clearActive = !jobId || !rec.active_job_id || rec.active_job_id === jobId;
     const attempts = Number.isInteger(rec.attempts) ? rec.attempts : 0;
-    const exhausted = attempts >= maxAttempts;
+    const totalAttempts = computeTotalAttempts(entry);
+    const exhausted = attempts >= maxAttempts || totalAttempts >= maxIntentAttempts;
     const next = {
       ...rec,
-      ...(clearActive ? { active_job_id: null } : {}),
+      active_job_id: null,
       status: exhausted ? 'exhausted' : 'failed',
       last_failure: typeof failureReason === 'string' && failureReason.trim() ? failureReason.trim() : (rec.last_failure || ''),
       updated_at: now,
     };
     entry.conflicts[cKey] = next;
-    if (clearActive && entry.active_conflict_key === cKey) {
+    if (entry.active_conflict_key === cKey) {
       const otherActive = Object.values(entry.conflicts).find((r) => r && r.conflict_key !== cKey && r.active_job_id);
       entry.active_conflict_key = otherActive ? otherActive.conflict_key : null;
     }
@@ -689,7 +719,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   const markExhausted = ({
     sessionId, repo, convBranch, intentId, intentBranch, kind = 'intent_to_main',
     files = [], targetBranch = '', failureReason = '', sourceJobId = null, sourceSlotId = null,
-    conflictKey: explicitKey = null,
+    conflictKey: explicitKey = null, totalExhausted = false,
   }) => {
     const cid = canonicalIntentId(intentId);
     const key = entryKey(repo, convBranch, cid);
@@ -705,14 +735,16 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
         conv_branch: convBranch,
         intent_id: cid,
         intent_branch: intentBranch || null,
+        total_attempts: 0,
         conflicts: {},
         active_conflict_key: null,
         updated_at: now,
       };
     if (!existing.conflicts || typeof existing.conflicts !== 'object') existing.conflicts = {};
-    const cKey = explicitKey || autoResolveConflictKey(kind, files);
+    const cKey = explicitKey || autoResolveConflictKey(kind, files, { sourceJobId });
     const prev = existing.conflicts[cKey] && typeof existing.conflicts[cKey] === 'object' ? existing.conflicts[cKey] : null;
     const cleanFiles = [...new Set((Array.isArray(files) ? files : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim()))];
+    const existingTotal = computeTotalAttempts(existing);
     const next = {
       conflict_key: cKey,
       kind,
@@ -721,8 +753,11 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
       source_job_id: sourceJobId ?? prev?.source_job_id ?? null,
       source_slot_id: sourceSlotId ?? prev?.source_slot_id ?? null,
       source_commit: prev?.source_commit ?? null,
-      attempts: Math.max(AUTO_RESOLVE_MAX_ATTEMPTS, Number.isInteger(prev?.attempts) ? prev.attempts : 0),
-      active_attempt: Number.isInteger(prev?.active_attempt) ? prev.active_attempt : AUTO_RESOLVE_MAX_ATTEMPTS,
+      initial_base: prev?.initial_base ?? null,
+      attempts: totalExhausted
+        ? (Number.isInteger(prev?.attempts) ? prev.attempts : 0)
+        : Math.max(AUTO_RESOLVE_MAX_ATTEMPTS, Number.isInteger(prev?.attempts) ? prev.attempts : 0),
+      active_attempt: Number.isInteger(prev?.active_attempt) ? prev.active_attempt : (totalExhausted ? existingTotal : AUTO_RESOLVE_MAX_ATTEMPTS),
       active_job_id: null,
       status: 'exhausted',
       last_failure: typeof failureReason === 'string' && failureReason.trim() ? failureReason.trim() : (prev?.last_failure || '自动解冲突连续 2 次失败'),
@@ -732,6 +767,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     };
     existing.session_id = sessionId || existing.session_id || null;
     existing.intent_branch = intentBranch || existing.intent_branch || null;
+    existing.total_attempts = totalExhausted ? Math.max(AUTO_RESOLVE_INTENT_MAX_ATTEMPTS, existingTotal) : existingTotal;
     existing.conflicts[cKey] = next;
     if (existing.active_conflict_key === cKey) existing.active_conflict_key = null;
     existing.updated_at = now;
@@ -807,6 +843,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     all: read,
     get,
     getConflict,
+    getTotalAttempts,
     findActiveForIntent,
     getForSession,
     beginAttempt,

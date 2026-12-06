@@ -280,6 +280,72 @@ export function extractCommitJobId(subject) {
   return match ? match[1] : null;
 }
 
+const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
+
+async function isAncestorOfAny(repo, sha, refs, cache = new Map()) {
+  for (const ref of refs) {
+    if (!ref) continue;
+    const key = `${sha}::${ref}`;
+    if (cache.has(key)) {
+      if (cache.get(key)) return true;
+      continue;
+    }
+    const res = await gitRun(repo, ['merge-base', '--is-ancestor', sha, ref]);
+    const ok = res.code === 0;
+    cache.set(key, ok);
+    if (ok) return true;
+  }
+  return false;
+}
+
+async function unionParentDeletions(repo, targetRef, parents) {
+  const out = new Set();
+  for (const p of parents) {
+    const pd = await gitRun(repo, ['diff', '--name-only', '-z', '--diff-filter=D', '--no-renames', p, targetRef]);
+    if (pd.code !== 0) {
+      throw new Error(`无法检查合并提交 ${String(targetRef).slice(0, 8)} 相对父提交 ${String(p).slice(0, 8)} 的删除清单：${pd.stderr || `退出码 ${pd.code}`}`);
+    }
+    for (const rel of entries(pd.stdout).map(cleanRel).filter(Boolean)) out.add(rel);
+  }
+  return [...out];
+}
+
+// 用 git merge-tree --write-tree 计算合并提交 M 各父提交的纯合并树作为基准：
+// 凡基准树里存在、M 里却缺失的文件，都是 M 本身新引入的删除（拦住 merge 时顺手删主线新增文件或 merge -s ours）。
+// 孤立历史（merge-tree 失败）或多父合并（>2）按 fail-closed 退回所有父提交删除并集。
+async function computeMergeBaselineDeletions(repo, msha, parents) {
+  if (parents.length === 2) {
+    const mt = await gitRun(repo, ['merge-tree', '--write-tree', '--no-messages', parents[0], parents[1]]);
+    if (mt.code === 0 || mt.code === 1) {
+      const baselineTree = (mt.stdout.split('\n')[0] || '').trim();
+      if (HEX_OID_RE.test(baselineTree)) {
+        const diff = await gitRun(repo, ['diff', '--name-only', '-z', '--diff-filter=D', '--no-renames', baselineTree, msha]);
+        if (diff.code !== 0) {
+          throw new Error(`无法对比合并基准树与提交 ${msha.slice(0, 8)} 的删除清单：${diff.stderr || `退出码 ${diff.code}`}`);
+        }
+        return entries(diff.stdout).map(cleanRel).filter(Boolean);
+      }
+    }
+  }
+  return unionParentDeletions(repo, msha, parents);
+}
+
+async function filterAbsentInTree(repo, ref, relPaths) {
+  const unique = [...new Set(relPaths.filter(Boolean))];
+  if (!unique.length) return [];
+  const present = new Set();
+  const chunkSize = 200;
+  for (let i = 0; i < unique.length; i += chunkSize) {
+    const chunk = unique.slice(i, i + chunkSize);
+    const ls = await gitRun(repo, ['ls-tree', '-z', '--name-only', ref, '--', ...chunk]);
+    if (ls.code !== 0) {
+      throw new Error(`无法检查提交 ${String(ref).slice(0, 8)} 的文件树：${ls.stderr || `退出码 ${ls.code}`}`);
+    }
+    for (const rel of entries(ls.stdout).map(cleanRel).filter(Boolean)) present.add(rel);
+  }
+  return unique.filter(rel => !present.has(rel));
+}
+
 // 严格删除护栏（不做任何文本匹配）：
 // - 单并回模式：只用本单 scope / writable_roots（非根目录、相对路径以本单 cwd 换算）检查 baseRef..tipRef；
 // - 对话并回 main 模式（传 jobsById）：对 base..conv 范围里每一个删除了被跟踪文件的提交，按提交说明开头的 job_id 找到对应单，
@@ -346,25 +412,21 @@ export async function findUnexpectedDeletions(repo, baseRef, tipRef, {
       await checkCommitDeletions(sha, del);
     }
 
-    // 同步检查合并提交本身是否引入了相对全部父提交都新产生的删除（防止手动冲突合并误删）。
+    // 同步检查合并提交本身相对 merge-tree 纯合并基准树是否新引入了删除（防止合并时顺手删主线新增文件、merge -s ours 或孤立父提交绕过）。
     const mergeRevRes = await gitRun(repo, ['rev-list', '--merges', `${mergeBase}..${tipRef}`]);
-    if (mergeRevRes.code === 0) {
-      const merges = mergeRevRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      for (const msha of merges) {
-        const pRes = await gitRun(repo, ['rev-list', '--parents', '-n', '1', msha]);
-        if (pRes.code !== 0) continue;
-        const parents = pRes.stdout.trim().split(/\s+/).slice(1);
-        if (parents.length < 2) continue;
-        let commonDel = null;
-        for (const p of parents) {
-          const pd = await gitRun(repo, ['diff', '--name-only', '-z', '--diff-filter=D', '--no-renames', p, msha]);
-          if (pd.code !== 0) { commonDel = []; break; }
-          const set = new Set(entries(pd.stdout).map(cleanRel).filter(Boolean));
-          commonDel = commonDel === null ? [...set] : commonDel.filter(f => set.has(f));
-          if (!commonDel.length) break;
-        }
-        if (commonDel?.length) await checkCommitDeletions(msha, commonDel);
+    if (mergeRevRes.code !== 0) {
+      throw new Error(`无法列出待并入合并提交：${mergeRevRes.stderr || `退出码 ${mergeRevRes.code}`}`);
+    }
+    const merges = mergeRevRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    for (const msha of merges) {
+      const pRes = await gitRun(repo, ['rev-list', '--parents', '-n', '1', msha]);
+      if (pRes.code !== 0) {
+        throw new Error(`无法读取合并提交 ${msha.slice(0, 8)} 的父提交：${pRes.stderr || `退出码 ${pRes.code}`}`);
       }
+      const parents = pRes.stdout.trim().split(/\s+/).slice(1);
+      if (parents.length < 2) continue;
+      const mergeNewDel = await computeMergeBaselineDeletions(repo, msha, parents);
+      if (mergeNewDel.length) await checkCommitDeletions(msha, mergeNewDel);
     }
     return [...new Set(unexpected)];
   }
@@ -373,57 +435,99 @@ export async function findUnexpectedDeletions(repo, baseRef, tipRef, {
   if (diffRes.code !== 0) {
     throw new Error(`无法检查待并入删除清单：${diffRes.stderr || `退出码 ${diffRes.code}`}`);
   }
-  let deleted = entries(diffRes.stdout).map(cleanRel).filter(Boolean);
-  if (!deleted.length) return [];
+  const rangeDeleted = entries(diffRes.stdout).map(cleanRel).filter(Boolean);
+  let deleted = rangeDeleted;
 
-  // 当待并入范围包含合并提交（例如自动解冲突单把 main 或另一单分支并入当前分支）时，
-  // 排除已存在于 excludeRefs（如主线）或仅来自被合并父分支的历史删除，只检查本单新引入的删除。
   const hasMergeRes = await gitRun(repo, ['rev-list', '--merges', '-n', '1', `${mergeBase}..${tipRef}`]);
-  if (hasMergeRes.code === 0 && hasMergeRes.stdout.trim()) {
+  if (hasMergeRes.code !== 0) {
+    throw new Error(`无法检查待并入范围是否包含合并提交：${hasMergeRes.stderr || `退出码 ${hasMergeRes.code}`}`);
+  }
+  if (hasMergeRes.stdout.trim()) {
     const validExcludes = [];
     for (const ref of Array.isArray(excludeRefs) ? excludeRefs : []) {
       if (typeof ref !== 'string' || !ref.trim()) continue;
       const chk = await gitRun(repo, ['rev-parse', '--verify', '--quiet', `${ref.trim()}^{commit}`]);
       if (chk.code === 0 && chk.stdout.trim()) validExcludes.push(chk.stdout.trim());
     }
-    const notRefs = [mergeBase, ...validExcludes];
-    const deletedSet = new Set(deleted);
-    const authoredDeleted = new Set();
+    const candidateDeleted = new Set();
+    if (!validExcludes.length) {
+      // 未提供可信合并引用（旧 conv 路径等）：保持 466c203 严格口径（不豁免任何合并侧删除），同时补抓合并基准树里存在但 M 丢弃的文件（反例 A）。
+      for (const rel of rangeDeleted) candidateDeleted.add(rel);
+      const mergeRes = await gitRun(repo, ['rev-list', '--merges', `${mergeBase}..${tipRef}`]);
+      if (mergeRes.code !== 0) {
+        throw new Error(`无法列出待并入合并提交：${mergeRes.stderr || `退出码 ${mergeRes.code}`}`);
+      }
+      for (const msha of mergeRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
+        const pRes = await gitRun(repo, ['rev-list', '--parents', '-n', '1', msha]);
+        if (pRes.code !== 0) {
+          throw new Error(`无法读取合并提交 ${msha.slice(0, 8)} 的父提交：${pRes.stderr || `退出码 ${pRes.code}`}`);
+        }
+        const parents = pRes.stdout.trim().split(/\s+/).slice(1);
+        if (parents.length < 2) continue;
+        for (const rel of await computeMergeBaselineDeletions(repo, msha, parents)) {
+          candidateDeleted.add(rel);
+        }
+      }
+      deleted = await filterAbsentInTree(repo, tipRef, [...candidateDeleted]);
+    } else {
+      // 显式提供可信引用（如主线 baseBranch 或登记过的 sourceCommit）时：
+      // 仅豁免确属可信引用祖先的历史删除；所有非可信侧非合并提交与所有合并提交（按 merge-tree 基准树 + 父来源可信校验）均严格检查。
+      const notRefs = [mergeBase, ...validExcludes];
+      const ancCache = new Map();
 
-    const nonMergeRes = await gitRun(repo, ['rev-list', '--no-merges', tipRef, '--not', ...notRefs]);
-    if (nonMergeRes.code === 0) {
+      const nonMergeRes = await gitRun(repo, ['rev-list', '--no-merges', tipRef, '--not', ...notRefs]);
+      if (nonMergeRes.code !== 0) {
+        throw new Error(`无法列出待并入非合并提交：${nonMergeRes.stderr || `退出码 ${nonMergeRes.code}`}`);
+      }
       for (const sha of nonMergeRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
         const dt = await gitRun(repo, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', '--diff-filter=D', '--no-renames', sha]);
-        if (dt.code === 0) {
-          for (const rel of entries(dt.stdout).map(cleanRel).filter(Boolean)) {
-            if (deletedSet.has(rel)) authoredDeleted.add(rel);
+        if (dt.code !== 0) {
+          throw new Error(`无法检查提交 ${sha.slice(0, 8)} 的删除清单：${dt.stderr || `退出码 ${dt.code}`}`);
+        }
+        for (const rel of entries(dt.stdout).map(cleanRel).filter(Boolean)) {
+          candidateDeleted.add(rel);
+        }
+      }
+
+      const mergeRes = await gitRun(repo, ['rev-list', '--merges', tipRef, '--not', ...notRefs]);
+      if (mergeRes.code !== 0) {
+        throw new Error(`无法列出待并入合并提交：${mergeRes.stderr || `退出码 ${mergeRes.code}`}`);
+      }
+      for (const msha of mergeRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
+        const pRes = await gitRun(repo, ['rev-list', '--parents', '-n', '1', msha]);
+        if (pRes.code !== 0) {
+          throw new Error(`无法读取合并提交 ${msha.slice(0, 8)} 的父提交：${pRes.stderr || `退出码 ${pRes.code}`}`);
+        }
+        const parents = pRes.stdout.trim().split(/\s+/).slice(1);
+        if (parents.length < 2) continue;
+        let allParentsTrusted = true;
+        for (const p of parents) {
+          const isDescOfBase = await isAncestorOfAny(repo, mergeBase, [p], ancCache);
+          const isAncOfTrusted = isDescOfBase || await isAncestorOfAny(repo, p, notRefs, ancCache);
+          if (!isAncOfTrusted) {
+            allParentsTrusted = false;
+            break;
+          }
+        }
+        if (allParentsTrusted) {
+          for (const rel of await computeMergeBaselineDeletions(repo, msha, parents)) {
+            candidateDeleted.add(rel);
+          }
+        } else {
+          // 合并父提交来源不可信（孤立提交/伪造分支）：一律不豁免该侧删除，fail-closed 检查所有父差异与总删除集。
+          for (const rel of await unionParentDeletions(repo, msha, parents)) {
+            candidateDeleted.add(rel);
+          }
+          for (const rel of rangeDeleted) {
+            candidateDeleted.add(rel);
           }
         }
       }
+      deleted = await filterAbsentInTree(repo, tipRef, [...candidateDeleted]);
     }
-    const mergeRes = await gitRun(repo, ['rev-list', '--merges', tipRef, '--not', ...notRefs]);
-    if (mergeRes.code === 0) {
-      for (const msha of mergeRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
-        const pRes = await gitRun(repo, ['rev-list', '--parents', '-n', '1', msha]);
-        if (pRes.code !== 0) continue;
-        const parents = pRes.stdout.trim().split(/\s+/).slice(1);
-        if (parents.length < 2) continue;
-        let commonDel = null;
-        for (const p of parents) {
-          const pd = await gitRun(repo, ['diff', '--name-only', '-z', '--diff-filter=D', '--no-renames', p, msha]);
-          if (pd.code !== 0) { commonDel = []; break; }
-          const set = new Set(entries(pd.stdout).map(cleanRel).filter(Boolean));
-          commonDel = commonDel === null ? [...set] : commonDel.filter(f => set.has(f));
-          if (!commonDel.length) break;
-        }
-        for (const rel of commonDel ?? []) {
-          if (deletedSet.has(rel)) authoredDeleted.add(rel);
-        }
-      }
-    }
-    deleted = [...authoredDeleted];
-    if (!deleted.length) return [];
   }
+
+  if (!deleted.length) return [];
 
   const allowed = resolveAllowedDeletionSubpaths(repo, {
     scope,
@@ -3649,6 +3753,38 @@ export async function auditIntentCommits(repo, baseRef, tipRef, {
     PASSING_VERIFICATION.has(job.verification_status),
   );
 
+  const isSupersededByPassingAutoResolve = async (sha, parents, job, { isConductorJobMerge = false } = {}) => {
+    if (!(job?.auto_resolve === true && job.verification_status === 'needs_changes' && typeof job.superseded_by === 'string' && job.superseded_by)) {
+      return false;
+    }
+    if (!Array.isArray(parents) || !parents.length) return false;
+    const supJob = lookupJob(job.superseded_by);
+    const supCommit = typeof supJob?.worktree_commit === 'string' && supJob.worktree_commit.trim()
+      ? supJob.worktree_commit.trim()
+      : (typeof job.superseded_by_commit === 'string' ? job.superseded_by_commit.trim() : '');
+    const supVerifiedBase = typeof supJob?.verification_base === 'string' && supJob.verification_base.trim()
+      ? supJob.verification_base.trim()
+      : (typeof supJob?.worktree_base === 'string' && supJob.worktree_base.trim()
+        ? supJob.worktree_base.trim()
+        : (typeof job.superseded_by_verification_base === 'string' ? job.superseded_by_verification_base.trim() : ''));
+    const supIntentOk = allowedSet === null || (supJob && allowedSet.has(lookupJobIntent(job.superseded_by, supJob, null)));
+    if (!(supJob && supJob.auto_resolve === true && isJobPassing(supJob) && supIntentOk && supCommit && supVerifiedBase)) {
+      return false;
+    }
+    const [ancSup, baseAncSup] = await Promise.all([
+      gitRun(repo, ['merge-base', '--is-ancestor', sha, supCommit]),
+      gitRun(repo, ['merge-base', '--is-ancestor', supVerifiedBase, supCommit]),
+    ]);
+    if (ancSup.code !== 0 || baseAncSup.code !== 0) return false;
+    // 替代单的已核验基线必须不晚于被替代提交的父提交，确保被替代提交的改动确实落入替代单的核验范围内。
+    const parentsToCover = isConductorJobMerge ? parents : [parents[0]];
+    for (const p of parentsToCover) {
+      const pRes = await gitRun(repo, ['merge-base', '--is-ancestor', supVerifiedBase, p]);
+      if (pRes.code !== 0) return false;
+    }
+    return true;
+  };
+
   const unverified = [];
   const unattributed = [];
 
@@ -3697,13 +3833,16 @@ export async function auditIntentCommits(repo, baseRef, tipRef, {
             }
           }
           if (!isJobPassing(job)) {
-            unverified.push({
-              sha,
-              subject,
-              job_id: mergedJobId,
-              verification_status: job.verification_status || 'unreviewed',
-              status: job.status || 'unknown',
-            });
+            const superseded = await isSupersededByPassingAutoResolve(sha, parents, job, { isConductorJobMerge: true });
+            if (!superseded) {
+              unverified.push({
+                sha,
+                subject,
+                job_id: mergedJobId,
+                verification_status: job.verification_status || 'unreviewed',
+                status: job.status || 'unknown',
+              });
+            }
           }
         }
       }
@@ -3754,18 +3893,7 @@ export async function auditIntentCommits(repo, baseRef, tipRef, {
       }
     }
     if (!isJobPassing(job)) {
-      let supersededByPassingAutoResolve = false;
-      if (job.auto_resolve === true && job.verification_status === 'needs_changes' && typeof job.superseded_by === 'string' && job.superseded_by) {
-        const supJob = lookupJob(job.superseded_by);
-        const supCommit = typeof supJob?.worktree_commit === 'string' && supJob.worktree_commit.trim()
-          ? supJob.worktree_commit.trim()
-          : (typeof job.superseded_by_commit === 'string' ? job.superseded_by_commit.trim() : '');
-        const supIntentOk = allowedSet === null || (supJob && allowedSet.has(lookupJobIntent(job.superseded_by, supJob, null)));
-        if (supJob && supJob.auto_resolve === true && isJobPassing(supJob) && supIntentOk && supCommit) {
-          const ancSup = await gitRun(repo, ['merge-base', '--is-ancestor', sha, supCommit]);
-          if (ancSup.code === 0) supersededByPassingAutoResolve = true;
-        }
-      }
+      const supersededByPassingAutoResolve = await isSupersededByPassingAutoResolve(sha, parents, job);
       if (!supersededByPassingAutoResolve) {
         unverified.push({
           sha,
