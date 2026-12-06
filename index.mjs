@@ -9773,6 +9773,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         args,
         stateDirectory,
         purposeStore,
+        intentStore,
+        mergeHealthStore,
+        conductor,
         aliases,
         workspaces,
         sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
@@ -9782,8 +9785,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
   registerTool({
     name: 'codex_conversations',
-    description: '只读列出当前对话所在项目（同一 git 根，无 git 时同一 cwd）里的其他对话：会话 ID、一句话目的、状态、最后活动时间、未并回提交数。' +
-      '传入 query 时按目的和标题模糊匹配并排序。适合在用户说“接着某某对话做 X”时按名称定位旧对话。',
+    description: '只读列出当前对话所在项目（同一 git 根，无 git 时同一 cwd）里的其他对话：会话 ID、一句话目的、状态、最后活动时间、未并回提交数，以及各对话的目的摘要（intents：标签与状态）。' +
+      '传入 query 时按目的和标题模糊匹配并排序。适合定位旧对话、了解同项目其他对话在做什么以避免重复或冲突改动；只读参考，不能把别的对话的目的挂到当前对话上。',
     presentCall: (a) => ({ card: 'generic', kind: 'read', title: `查询同项目对话${a?.query ? ` · ${String(a.query).slice(0, 18)}` : ''}` }),
     parameters: {
       type: 'object',
@@ -9806,6 +9809,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         query: args?.query ?? '',
         stateDirectory,
         purposeStore,
+        intentStore,
         mergeHealthStore,
         aliases,
         ctx,
@@ -10624,7 +10628,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     timer.unref?.();
     return () => clearInterval(timer);
   });
-  const handoverDeps = { directory: stateDirectory, aliases, purposeStore, intentStore, since: closeoutFrom,
+  const handoverDeps = { directory: stateDirectory, aliases, purposeStore, intentStore, mergeHealthStore, conductor, since: closeoutFrom,
       allowed: (agent) => !history.observe(agent)?.userStopped,
       sessionJobs: (owner) => sessionJobs(owner), pendingOf: (jobs) => pendingCloseout(jobs, closeoutFrom, reworkFrom),
       disableAutoContinue: cfg.autoHandover.disableAutoContinue,

@@ -14,6 +14,7 @@ const {
   writeTranscripts,
 } = await import(new URL(`./handover.mjs${reloadQuery}`, import.meta.url));
 const { findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
+const { buildSessionIntents, createIntentStore, formatInheritedIntentsSection } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
 
 export const DERIVE_BASE_MODES = ['main'];
 export const DERIVE_TASK_MAX_CHARS = 20_000;
@@ -67,9 +68,11 @@ export function buildDerivePrompt({
   transcripts,
   transcriptError,
   sessionRead = false,
+  inheritedIntents = [],
 }) {
   const reversed = [...(transcripts ?? [])].reverse();
   const sampleFile = reversed.find((t) => t.file)?.file ?? '上面的文件';
+  const intentLines = formatInheritedIntentsSection(inheritedIntents, { mode: 'derive' });
   const transcriptLines = [
     '## 原会话全文入口（随时回查）',
     `- 原会话 ID：${from}${fromTitle ? `（标题：${fromTitle}）` : ''}（原会话仍在进行中，仅供回查，不要在原会话里操作）`,
@@ -93,6 +96,7 @@ export function buildDerivePrompt({
     '',
     '## 任务描述',
     task,
+    ...(intentLines.length ? ['', ...intentLines] : []),
     '',
     '## 针对本目的的背景摘要',
     context,
@@ -139,6 +143,9 @@ export async function deriveSession({
   args,
   stateDirectory,
   purposeStore,
+  intentStore = null,
+  mergeHealthStore = null,
+  conductor = null,
   aliases,
   workspaces,
   sessionRead = () => false,
@@ -211,6 +218,54 @@ export async function deriveSession({
     purposeError = String(error?.message ?? error);
   }
 
+  // Inherit unfinished, non-dropped intents from parent session without mutating or freezing parent.
+  let inheritedIntents = [];
+  const effectiveIntentStore = intentStore ?? (stateDirectory ? createIntentStore(stateDirectory) : null);
+  if (effectiveIntentStore) {
+    try {
+      const snap = await buildSessionIntents({
+        sessionId: from,
+        stateDirectory,
+        intentStore: effectiveIntentStore,
+        mergeHealthStore,
+        aliases,
+        ctx,
+        conductor,
+        includeJobIds: true,
+      });
+      if (Array.isArray(snap?.intents) && snap.intents.length > 0) {
+        const statesById = new Map(snap.intents.map((i) => [i.id, i.state]));
+        const snapshotById = new Map(snap.intents.map((i) => [i.id, i]));
+        const keptSnapshots = snap.intents.filter((i) => i.state !== 'done' && i.state !== 'dropped');
+        const inheritedJobIds = [];
+        const inheritedJobLinks = {};
+        for (const item of keptSnapshots) {
+          for (const jid of snap.job_ids_by_intent?.[item.id] ?? []) {
+            if (typeof jid === 'string' && jid) {
+              inheritedJobIds.push(jid);
+              inheritedJobLinks[jid] = item.id;
+            }
+          }
+        }
+        const inheritedEntry = effectiveIntentStore.inherit(from, to, {
+          aliases,
+          statesById,
+          snapshotById,
+          inheritedJobIds,
+          inheritedJobLinks,
+          mode: 'derive',
+        });
+        const keptById = new Map((inheritedEntry?.intents ?? []).map((i) => [i.id, i]));
+        inheritedIntents = keptSnapshots
+          .filter((i) => keptById.has(i.id))
+          .map((i) => ({
+            ...i,
+            depends_on: [...(keptById.get(i.id)?.depends_on ?? i.depends_on ?? [])],
+          }));
+      }
+    } catch {}
+  }
+
   const titleStep = await renameSession(controller, to, validated.purpose);
   const placed = await placeInWorkspace(typeof workspaces === 'function' ? workspaces() : workspaces, from, to, { copyPin: false });
 
@@ -225,6 +280,7 @@ export async function deriveSession({
     transcripts,
     transcriptError,
     sessionRead: typeof sessionRead === 'function' ? Boolean(sessionRead()) : Boolean(sessionRead),
+    inheritedIntents,
   });
 
   const delivery = await deliver(controller, to, promptText, deliverWaitMs, {
@@ -249,6 +305,9 @@ export async function deriveSession({
     ...(ownTranscript ? { transcript_path: ownTranscript } : {}),
     ...(transcriptError ? { transcript_error: transcriptError } : {}),
     ...(purposeError ? { purpose_error: purposeError } : {}),
+    ...(inheritedIntents.length ? {
+      inherited_intents: inheritedIntents.map(({ id, tag, state, state_label }) => ({ id, tag, state, state_label })),
+    } : {}),
   };
 
   if (delivery.delivered === 'failed') {

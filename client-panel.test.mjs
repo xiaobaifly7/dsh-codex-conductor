@@ -1528,9 +1528,11 @@ test('IntentsDock hides on empty/404/error, renders collapsed and expanded read-
   host.mount(host.exports.IntentsDock, { sessionId: 'sess-a', storage, maxUnits: 34 });
   await host.flush();
   assert.ok(host.tree, 'dock renders when intents exist');
-  const toggleBtn = () => nodes(host.tree).find((n) => n.type === 'button');
+  const toggleBtn = () => nodes(host.tree).find((n) => n.type === 'button' && n.props?.className === 'dcc-intents-bar');
+  const allBtn = () => nodes(host.tree).find((n) => n.type === 'button' && n.props?.className === 'dcc-intents-all-btn');
   assert.equal(toggleBtn().props['aria-expanded'], 'false');
-  assert.equal(nodes(host.tree).filter((n) => n.type === 'button').length, 1, 'read-only: only the expand/collapse button exists');
+  assert.equal(text(allBtn()), '全部');
+  assert.equal(nodes(host.tree).filter((n) => n.type === 'button').length, 2, 'read-only: only expand/collapse and overview buttons exist');
   assert.equal(nodes(host.tree).some((n) => n.props?.className === 'dcc-intents-body'), false, 'collapsed by default');
   const collapsedText = text(toggleBtn());
   assert.ok(collapsedText.includes('目的(4)：'), collapsedText);
@@ -1542,7 +1544,7 @@ test('IntentsDock hides on empty/404/error, renders collapsed and expanded read-
   await host.flush();
   assert.equal(toggleBtn().props['aria-expanded'], 'true');
   assert.equal(host.exports.readIntentExpanded('sess-a', storage), true);
-  assert.equal(nodes(host.tree).filter((n) => n.type === 'button').length, 1, 'expanded view remains strictly read-only');
+  assert.equal(nodes(host.tree).filter((n) => n.type === 'button').length, 2, 'expanded view remains strictly read-only');
   const cards = nodes(host.tree).filter((n) => n.type === 'article');
   assert.equal(cards.length, 4);
   assert.deepEqual(cards.map((c) => text(nodes(c).find((n) => n.props?.className === 'dcc-intent-id'))), ['I2', 'I1', 'I3', 'I4']);
@@ -1644,4 +1646,197 @@ test('apply registers conversation.input.dock at order 15 alongside settings.sec
   host.exports.apply({ inject: (_names, fn) => { fallbackDisposers.push(fn({ get: () => brokenSlots })); } });
   assert.deepEqual(registered, ['settings.section']);
   for (const dispose of fallbackDisposers) dispose?.();
+  // Never touches left sidebar slots
+  assert.equal(calls.some((c) => String(c.name || c.meta?.name || '').startsWith('sidebar.')), false);
+});
+
+test('overviewStateLabel maps all Chinese states and summarizeProjectCounts aggregates ready_to_merge, blocked, waiting_user', () => {
+  const host = clientHost();
+  const { overviewStateLabel, summarizeProjectCounts, formatIntentTime } = host.exports;
+  assert.equal(overviewStateLabel({ state: 'running', state_label: '执行中' }), '在跑');
+  assert.equal(overviewStateLabel({ state: 'verifying' }), '核验中');
+  assert.equal(overviewStateLabel({ state: 'reworking', state_label: '返工中' }), '返工');
+  assert.equal(overviewStateLabel({ state: 'waiting_user' }), '等你');
+  assert.equal(overviewStateLabel({ state: 'blocked' }), '受阻');
+  assert.equal(overviewStateLabel({ state: 'ready_to_merge' }), '待合并');
+  assert.equal(overviewStateLabel({ state: 'done' }), '完成');
+  assert.equal(overviewStateLabel({ state: 'dropped' }), '作废');
+  assert.equal(overviewStateLabel({ state: 'queued' }), '排队');
+
+  assert.match(formatIntentTime(Date.parse('2026-12-06T09:15:00Z')), /^\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.deepEqual(plain(summarizeProjectCounts({
+    conversations: [
+      { intents: [{ state: 'ready_to_merge' }, { state: 'blocked' }, { state: 'waiting_user' }] },
+      { intents: [{ state: 'ready_to_merge' }, { state: 'done' }] },
+    ],
+  })), { conversations: 2, intents: 5, ready_to_merge: 2, blocked: 1, waiting_user: 1 });
+  assert.deepEqual(plain(summarizeProjectCounts({
+    summary: { conversations: 3, intents: 7, ready_to_merge: 2, blocked: 1, waiting_user: 4 },
+    conversations: [],
+  })), { conversations: 3, intents: 7, ready_to_merge: 2, blocked: 1, waiting_user: 4 });
+});
+
+test('IntentsDock "全部" button opens read-only project overview modal on demand, displays all fields/reasons, refreshes and closes', async (t) => {
+  const winListeners = new Map();
+  const overviewPayload = {
+    generated_at: '2026-12-06T12:30:00Z',
+    projects: [
+      {
+        project: 'C:/repo/dsh-codex-conductor',
+        name: 'dsh-codex-conductor',
+        is_git: true,
+        summary: { conversations: 2, intents: 4, ready_to_merge: 1, blocked: 1, waiting_user: 1 },
+        conversations: [
+          {
+            session_id: 'sess-cur',
+            purpose: '多目的管理与项目总览',
+            title: '多目的管理与项目总览',
+            status: 'running',
+            updated_at: Date.parse('2026-12-06T12:25:00Z'),
+            intents: [
+              { id: 'I1', tag: '项目总览接口', state: 'ready_to_merge', state_label: '待合并', updated_at: '2026-12-06T12:10:00Z' },
+              { id: 'I2', tag: '前端总览视图', state: 'running', state_label: '执行中', updated_at: '2026-12-06T12:25:00Z' },
+            ],
+          },
+          {
+            session_id: 'sess-other',
+            purpose: '修合入冲突与核验',
+            title: '修合入冲突与核验',
+            status: 'waiting',
+            updated_at: Date.parse('2026-12-06T12:20:00Z'),
+            intents: [
+              { id: 'I1', tag: '分支合并冲突', state: 'blocked', state_label: '受阻', reason: '合并到主线时发生代码冲突（client.js）', updated_at: '2026-12-06T12:18:00Z' },
+              { id: 'I2', tag: '确认按钮位置', state: 'waiting_user', state_label: '等你', reason: '等你回答：放目的栏右侧还是面板页？', updated_at: '2026-12-06T12:20:00Z' },
+            ],
+          },
+        ],
+      },
+      {
+        project: 'D:/notes/planning',
+        name: 'planning',
+        is_git: false,
+        summary: { conversations: 1, intents: 2, ready_to_merge: 0, blocked: 0, waiting_user: 0 },
+        conversations: [
+          {
+            session_id: 'sess-notes',
+            purpose: '整理发布清单',
+            title: '整理发布清单',
+            status: 'idle',
+            updated_at: Date.parse('2026-12-06T11:00:00Z'),
+            intents: [
+              { id: 'I1', tag: '核对版本号', state: 'done', state_label: '完成', updated_at: '2026-12-06T10:50:00Z' },
+              { id: 'I2', tag: '老方案草稿', state: 'dropped', state_label: '作废', updated_at: '2026-12-06T10:55:00Z' },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  let overviewCalls = 0;
+  const host = clientHost((path) => {
+    if (path.startsWith('/session/intents')) {
+      return {
+        session_id: 'sess-cur',
+        intents: [{ id: 'I2', tag: '前端总览视图', state: 'running', state_label: '执行中', verbatim: [{ u: 'u1', quote: '做前端总览', at: '2026-12-06T12:00:00Z' }], depends_on: [], job_counts: { running: 1, verifying: 0, needs_changes: 0, done: 0 } }],
+      };
+    }
+    if (path === '/workspace/overview') {
+      overviewCalls += 1;
+      return overviewPayload;
+    }
+    return { error: 'unexpected' };
+  }, {
+    window: {
+      addEventListener(name, fn) { winListeners.set(name, fn); },
+      removeEventListener(name, fn) { if (winListeners.get(name) === fn) winListeners.delete(name); },
+    },
+  });
+  t.after(() => host.dispose());
+
+  host.mount(host.exports.IntentsDock, { sessionId: 'sess-cur' });
+  await host.flush();
+  assert.equal(overviewCalls, 0, 'overview is not fetched while closed');
+  assert.equal(nodes(host.tree).some((n) => n.props?.role === 'dialog'), false);
+
+  // Open overview via "全部" button
+  const allBtn = nodes(host.tree).find((n) => n.type === 'button' && text(n) === '全部');
+  assert.ok(allBtn);
+  allBtn.props.onClick();
+  await host.flush();
+  assert.equal(overviewCalls, 1);
+
+  const dialog = nodes(host.tree).find((n) => n.props?.role === 'dialog');
+  assert.ok(dialog, 'dialog renders when opened');
+  const content = text(dialog);
+  for (const snippet of [
+    '项目总览', '只读 · 共 2 个项目 · 3 个对话',
+    'dsh-codex-conductor', 'Git 仓库', '待合并 1', '受阻 1', '等你 1',
+    '多目的管理与项目总览', '当前对话', 'I1', '项目总览接口', '待合并', 'I2', '前端总览视图', '在跑',
+    '修合入冲突与核验', '分支合并冲突', '受阻', '原因：合并到主线时发生代码冲突（client.js）',
+    '确认按钮位置', '等你', '原因：等你回答：放目的栏右侧还是面板页？',
+    'planning', '工作目录', '整理发布清单', '核对版本号', '完成', '老方案草稿', '作废',
+  ]) {
+    assert.ok(content.includes(snippet), `expected dialog to include "${snippet}"`);
+  }
+
+  // Strictly read-only: dialog contains only Refresh and Close buttons (no input/textarea/edit actions)
+  assert.deepEqual(nodes(dialog).filter((n) => n.type === 'button').map(text), ['刷新', '关闭']);
+  assert.equal(nodes(dialog).some((n) => ['input', 'textarea', 'select'].includes(n.type)), false);
+
+  // Refresh button re-fetches /workspace/overview
+  nodes(dialog).find((n) => n.type === 'button' && text(n) === '刷新').props.onClick();
+  await host.flush();
+  assert.equal(overviewCalls, 2);
+
+  // Escape closes dialog
+  winListeners.get('keydown')?.({ key: 'Escape' });
+  await host.flush();
+  assert.equal(nodes(host.tree).some((n) => n.props?.role === 'dialog'), false);
+});
+
+test('Panel embeds a default-collapsed read-only Project Overview section fetched only on demand and skipped in selftest', async (t) => {
+  const service = panelService();
+  let overviewCalls = 0;
+  const host = clientHost((path, body) => {
+    if (path === '/workspace/overview') {
+      overviewCalls += 1;
+      return {
+        generated_at: '2026-12-06T12:30:00Z',
+        projects: [{
+          project: 'C:/repo/demo',
+          name: 'demo',
+          is_git: true,
+          summary: { conversations: 1, intents: 1, ready_to_merge: 0, blocked: 1, waiting_user: 0 },
+          conversations: [{
+            session_id: 'sess-1',
+            purpose: '排查构建失败',
+            title: '排查构建失败',
+            updated_at: Date.parse('2026-12-06T12:20:00Z'),
+            intents: [{ id: 'I1', tag: '修复构建', state: 'blocked', state_label: '受阻', reason: '执行任务失败，需排查后重试', updated_at: '2026-12-06T12:19:00Z' }],
+          }],
+        }],
+      };
+    }
+    return service.handle(path, body);
+  });
+  t.after(() => host.dispose());
+
+  host.mount(host.exports.Panel);
+  await host.flush();
+  assert.equal(overviewCalls, 0, 'overview is not fetched while collapsed');
+  for (let i = 0; i < 4; i++) { host.poll(); await host.flush(); }
+  assert.equal(overviewCalls, 0, 'overview is never polled by Panel');
+
+  await click(host, '查看项目总览');
+  assert.equal(overviewCalls, 1);
+  const section = nodes(host.tree).find((n) => n.type === 'section' && n.props['aria-label'] === '项目总览');
+  const txt = text(section);
+  assert.ok(txt.includes('demo') && txt.includes('受阻 1') && txt.includes('排查构建失败') && txt.includes('原因：执行任务失败，需排查后重试'));
+
+  await click(host, '刷新总览');
+  assert.equal(overviewCalls, 2);
+
+  await click(host, '收起总览');
+  assert.ok(!text(nodes(host.tree).find((n) => n.type === 'section' && n.props['aria-label'] === '项目总览')).includes('排查构建失败'));
 });

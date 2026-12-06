@@ -36,6 +36,75 @@ export const USER_ONLY_MERGE_REASONS = new Set([
   'user_required',
 ]);
 
+const MERGE_REASON_LABELS = Object.freeze({
+  checkout_dirty_overlap: '原目录有未提交改动与本目的冲突',
+  worktree_dirty: '工作区有未提交改动',
+  staged_changes: '原目录暂存区有未提交改动',
+  target_not_checked_out: '原目录当前不在目标分支',
+  conflict: '合并到主线时发生代码冲突',
+  ignored_clash: '被忽略文件同名冲突',
+  commit_error: '执行单改动自动提交失败',
+  conv_dirty: '对话工作区有未提交改动',
+  conv_writer_running: '对话工作区仍有写入任务在跑',
+  unexpected_deletions: '包含超出范围的文件删除，需你确认',
+  needs_manual_review: '合并结果需要你人工复核',
+  auto_resolve_exhausted: '自动解冲突次数已用完，需你介入处理',
+  user_required: '合并受阻，需要你先处理',
+  unverified_commits: '目的分支包含未通过核验的提交',
+  unattributed_commits: '目的分支包含找不到归属任务的提交',
+  audit_failed: '目的分支提交审计未通过',
+  audit_git_error: '目的分支审计查询失败',
+  ref_update_failed: '目的分支引用更新失败',
+  history_rewritten: '任务分支历史被改写',
+  commit_mismatch: '任务提交记录与分支不一致',
+  intent_branch_conflict: '目的分支路由发生冲突',
+  merge_error: '合并过程出错',
+});
+
+function shortIntentReason(text, maxChars = 64) {
+  const clean = normalizeWhitespace(text);
+  if (!clean) return '';
+  const chars = Array.from(clean);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join('')}…` : clean;
+}
+
+function describeMergeIssue(issue) {
+  if (!issue || typeof issue !== 'object') return '合并受阻，需检查';
+  const files = Array.isArray(issue.files) ? issue.files.filter((f) => typeof f === 'string' && f.trim()) : [];
+  const fileSuffix = files.length ? `（${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个` : ''}）` : '';
+  if (typeof issue.message === 'string' && issue.message.trim() && /[\u3400-\u9fff]/.test(issue.message)) {
+    return shortIntentReason(issue.message);
+  }
+  if (typeof issue.reason === 'string' && Object.hasOwn(MERGE_REASON_LABELS, issue.reason)) {
+    return shortIntentReason(`${MERGE_REASON_LABELS[issue.reason]}${fileSuffix}`);
+  }
+  if (issue.status === 'conflict') return shortIntentReason(`合并发生冲突${fileSuffix}`);
+  if (issue.status === 'retained') return shortIntentReason(`工作区槽位已保留，需检查${fileSuffix}`);
+  return shortIntentReason(`合并受阻${fileSuffix}`);
+}
+
+function describeQuestion(q) {
+  if (!q || typeof q !== 'object') return '等待你回答问题';
+  const raw = q.header || q.question || q.title || '';
+  const text = shortIntentReason(raw, 56);
+  return text ? `等你回答：${text}` : '等待你回答问题';
+}
+
+function describeFailedJob(job) {
+  if (!job || typeof job !== 'object') return '执行任务失败，需排查后重试';
+  const kind = job.error_kind;
+  if (kind === 'timeout' || kind === 'idle_timeout') return '执行任务超时失败，需拆分或重试';
+  if (kind === 'quota' || kind === 'rate_limit') return '执行端额度受限导致任务失败';
+  if (typeof job.error === 'string' && job.error.trim() && /[\u3400-\u9fff]/.test(job.error)) {
+    return shortIntentReason(`任务失败：${job.error}`);
+  }
+  const summary = typeof job.report?.summary === 'string' ? job.report.summary.trim() : '';
+  if (summary && /[\u3400-\u9fff]/.test(summary)) {
+    return shortIntentReason(`任务失败：${summary}`);
+  }
+  return job.job_id ? `执行任务 ${job.job_id} 失败，需排查后重试` : '执行任务失败，需排查后重试';
+}
+
 const PASSING_VERIFICATION = new Set(['verified', 'accepted_deviations']);
 
 function readJsonFile(file, fallback) {
@@ -229,7 +298,28 @@ export function validateIntentTag(tag, quote) {
   return cleanTag;
 }
 
+function cloneInheritedState(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return null;
+  if (typeof state.state !== 'string' || !state.state.trim()) return null;
+  const counts = state.job_counts && typeof state.job_counts === 'object' && !Array.isArray(state.job_counts)
+    ? {
+        running: Number(state.job_counts.running) || 0,
+        verifying: Number(state.job_counts.verifying) || 0,
+        needs_changes: Number(state.job_counts.needs_changes) || 0,
+        done: Number(state.job_counts.done) || 0,
+      }
+    : undefined;
+  return {
+    state: state.state.trim(),
+    ...(typeof state.state_label === 'string' && state.state_label.trim() ? { state_label: state.state_label.trim() } : {}),
+    ...(typeof state.reason === 'string' && state.reason.trim() ? { reason: state.reason.trim() } : {}),
+    ...(counts ? { job_counts: counts } : {}),
+    ...(typeof state.from_session_id === 'string' && state.from_session_id ? { from_session_id: state.from_session_id } : {}),
+  };
+}
+
 function cloneIntent(intent) {
+  const inheritedState = cloneInheritedState(intent.inherited_state);
   return {
     id: intent.id,
     tag: intent.tag,
@@ -240,6 +330,7 @@ function cloneIntent(intent) {
     lifecycle: intent.lifecycle === 'dropped' ? 'dropped' : 'active',
     created_at: intent.created_at,
     ...(intent.updated_at ? { updated_at: intent.updated_at } : {}),
+    ...(inheritedState ? { inherited_state: inheritedState } : {}),
   };
 }
 
@@ -249,10 +340,18 @@ function normalizeSessionEntry(entry) {
   const job_links = entry.job_links && typeof entry.job_links === 'object' && !Array.isArray(entry.job_links)
     ? Object.fromEntries(Object.entries(entry.job_links).filter(([k, v]) => typeof k === 'string' && typeof v === 'string'))
     : {};
+  const inherited_from = typeof entry.inherited_from === 'string' && entry.inherited_from.trim() ? entry.inherited_from.trim() : null;
+  const inherited_job_ids = Array.isArray(entry.inherited_job_ids)
+    ? [...new Set(entry.inherited_job_ids.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))]
+    : [];
+  const max_intent_num = Number.isSafeInteger(entry.max_intent_num) && entry.max_intent_num > 0 ? entry.max_intent_num : 0;
   return {
     intents,
     job_links,
     updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : null,
+    ...(inherited_from ? { inherited_from } : {}),
+    ...(inherited_job_ids.length ? { inherited_job_ids } : {}),
+    ...(max_intent_num > 0 ? { max_intent_num } : {}),
   };
 }
 
@@ -277,27 +376,36 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
 
   const resolveFromData = (data, sessionId, { aliases } = {}) => {
     if (typeof sessionId !== 'string' || !sessionId) {
-      return { intents: [], job_links: {}, fromSessionId: null, updatedAt: null };
+      return { intents: [], job_links: {}, fromSessionId: null, updatedAt: null, inherited_from: null, inherited_job_ids: [], max_intent_num: 0 };
     }
     const chain = [sessionId, ...(aliases?.predecessors?.(sessionId) ?? [])];
     // Merge job_links from oldest to newest so newer overrides older
     const mergedLinks = {};
+    let maxNum = 0;
     for (let i = chain.length - 1; i >= 0; i--) {
       const e = normalizeSessionEntry(data[chain[i]]);
       if (e?.job_links) Object.assign(mergedLinks, e.job_links);
+      if (e?.max_intent_num && e.max_intent_num > maxNum) maxNum = e.max_intent_num;
+      for (const item of e?.intents ?? []) {
+        const n = intentNumber(item.id);
+        if (n !== null && n > maxNum) maxNum = n;
+      }
     }
     for (const id of chain) {
       const e = normalizeSessionEntry(data[id]);
-      if (e && (e.intents.length > 0 || Object.keys(e.job_links).length > 0)) {
+      if (e && (e.intents.length > 0 || Object.keys(e.job_links).length > 0 || e.inherited_from)) {
         return {
           intents: e.intents,
           job_links: mergedLinks,
           fromSessionId: id,
           updatedAt: e.updatedAt,
+          inherited_from: e.inherited_from ?? null,
+          inherited_job_ids: e.inherited_job_ids ?? [],
+          max_intent_num: maxNum,
         };
       }
     }
-    return { intents: [], job_links: mergedLinks, fromSessionId: null, updatedAt: null };
+    return { intents: [], job_links: mergedLinks, fromSessionId: null, updatedAt: null, inherited_from: null, inherited_job_ids: [], max_intent_num: maxNum };
   };
 
   const resolve = (sessionId, opts = {}) => resolveFromData(read(), sessionId, opts);
@@ -316,13 +424,16 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
       intents: resolved.intents.map(cloneIntent),
       job_links: { ...resolved.job_links },
       updatedAt: resolved.updatedAt || new Date().toISOString(),
+      ...(resolved.inherited_from ? { inherited_from: resolved.inherited_from } : {}),
+      ...(resolved.inherited_job_ids?.length ? { inherited_job_ids: [...resolved.inherited_job_ids] } : {}),
+      ...(resolved.max_intent_num > 0 ? { max_intent_num: resolved.max_intent_num } : {}),
     };
     data[sessionId] = entry;
     return entry;
   };
 
-  const nextIdFor = (intents) => {
-    let max = 0;
+  const nextIdFor = (intents, minMaxNum = 0) => {
+    let max = Number.isSafeInteger(minMaxNum) && minMaxNum > 0 ? minMaxNum : 0;
     for (const item of intents) {
       const n = intentNumber(item.id);
       if (n !== null && n > max) max = n;
@@ -367,7 +478,7 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
 
     const now = new Date().toISOString();
     const intent = {
-      id: nextIdFor(entry.intents),
+      id: nextIdFor(entry.intents, entry.max_intent_num),
       tag: validTag,
       verbatim: [{ u: utterance.u, quote: validQuote, at: utterance.at }],
       depends_on: deps,
@@ -376,6 +487,8 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
       updated_at: now,
     };
     entry.intents.push(intent);
+    const num = intentNumber(intent.id) ?? 0;
+    if (num > (entry.max_intent_num ?? 0)) entry.max_intent_num = num;
     entry.updatedAt = now;
     try {
       write(data);
@@ -472,20 +585,84 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
     return { job_id: cleanJobId, intent_id: target.id, previous_intent_id: previous, intent: cloneIntent(target) };
   };
 
-  const inherit = (fromId, toId, { aliases } = {}) => {
+  const inherit = (fromId, toId, {
+    aliases,
+    statesById = null,
+    snapshotById = null,
+    inheritedJobIds = null,
+    inheritedJobLinks = null,
+    mode = 'handover',
+  } = {}) => {
     if (!fromId || !toId || fromId === toId) return null;
     if (!SESSION_ID_RE.test(toId)) return null;
     const data = read();
     const existing = normalizeSessionEntry(data[toId]);
-    if (existing && (existing.intents.length > 0 || Object.keys(existing.job_links).length > 0)) {
+    if (existing && (existing.intents.length > 0 || Object.keys(existing.job_links).length > 0 || existing.inherited_from)) {
       return existing;
     }
     const source = resolveFromData(data, fromId, { aliases });
     if (!source.intents.length && !Object.keys(source.job_links).length) return null;
+
+    const stateOf = (id) => {
+      if (statesById instanceof Map) return statesById.get(id);
+      if (statesById && typeof statesById === 'object') return statesById[id];
+      const snap = snapshotById instanceof Map ? snapshotById.get(id) : snapshotById?.[id];
+      return snap?.state;
+    };
+    const snapOf = (id) => (snapshotById instanceof Map ? snapshotById.get(id) : snapshotById?.[id]) ?? null;
+
+    // Only carry forward unfinished, non-dropped intents (preserve verbatim quote and IDs).
+    const kept = [];
+    const excludedIds = new Set();
+    let maxNum = source.max_intent_num ?? 0;
+    for (const item of source.intents) {
+      const n = intentNumber(item.id);
+      if (n !== null && n > maxNum) maxNum = n;
+      const st = stateOf(item.id);
+      if (item.lifecycle === 'dropped' || st === 'done' || st === 'dropped') {
+        excludedIds.add(item.id);
+        continue;
+      }
+      kept.push(item);
+    }
+
+    const keptIds = new Set(kept.map((i) => i.id));
+    const clonedIntents = kept.map((item) => {
+      const cloned = cloneIntent(item);
+      // Drop already-finished/dropped dependencies so inherited intents aren't falsely trapped in queued.
+      cloned.depends_on = cloned.depends_on.filter((depId) => !excludedIds.has(depId) && keptIds.has(depId));
+      const snap = snapOf(item.id);
+      if (mode === 'derive' && snap && snap.state && snap.state !== 'done' && snap.state !== 'dropped') {
+        cloned.inherited_state = cloneInheritedState({
+          state: snap.state,
+          state_label: snap.state_label,
+          reason: snap.reason,
+          job_counts: snap.job_counts,
+          from_session_id: fromId,
+        });
+      }
+      return cloned;
+    });
+
+    const mergedJobLinks = { ...source.job_links };
+    if (inheritedJobLinks && typeof inheritedJobLinks === 'object') {
+      for (const [jid, iid] of Object.entries(inheritedJobLinks)) {
+        if (typeof jid === 'string' && jid && typeof iid === 'string' && keptIds.has(iid)) {
+          mergedJobLinks[jid] = iid;
+        }
+      }
+    }
+    const carryJobIds = Array.isArray(inheritedJobIds)
+      ? [...new Set(inheritedJobIds.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))]
+      : (Array.isArray(source.inherited_job_ids) ? [...source.inherited_job_ids] : []);
+
     const next = {
-      intents: source.intents.map(cloneIntent),
-      job_links: { ...source.job_links },
+      intents: clonedIntents,
+      job_links: mergedJobLinks,
       updatedAt: new Date().toISOString(),
+      inherited_from: fromId,
+      ...(carryJobIds.length ? { inherited_job_ids: carryJobIds } : {}),
+      ...(maxNum > 0 ? { max_intent_num: maxNum } : {}),
     };
     data[toId] = next;
     try {
@@ -663,6 +840,11 @@ export function computeIntentState(intent, facts = {}) {
   let hasUnsupersededManualReview = false;
   let hasUnsupersededNeedsChanges = false;
   let hasAwaitingUserJob = false;
+  let failedTip = null;
+  let commitErrorTip = null;
+  let invalidTip = null;
+  let manualReviewJob = null;
+  let awaitingUserJob = null;
   let maxLineageNeedsChanges = 0;
   let unsupersededNeedsChangesCount = 0;
   let passedTipCount = 0;
@@ -686,11 +868,11 @@ export function computeIntentState(intent, facts = {}) {
       continue;
     }
 
-    if (tipStatus === 'failed') hasUnsupersededFailure = true;
-    if (tip.worktree_commit_error) hasUnsupersededCommitError = true;
-    if (tip.needs_manual_review === true) hasUnsupersededManualReview = true;
-    if (tip.awaiting_user === true) hasAwaitingUserJob = true;
-    if (tipStatus === 'completed' && tipVer === 'invalid') hasUnsupersededInvalid = true;
+    if (tipStatus === 'failed') { hasUnsupersededFailure = true; failedTip = tip; }
+    if (tip.worktree_commit_error) { hasUnsupersededCommitError = true; commitErrorTip = tip; }
+    if (tip.needs_manual_review === true) { hasUnsupersededManualReview = true; manualReviewJob = tip; }
+    if (tip.awaiting_user === true) { hasAwaitingUserJob = true; awaitingUserJob = tip; }
+    if (tipStatus === 'completed' && tipVer === 'invalid') { hasUnsupersededInvalid = true; invalidTip = tip; }
     if (tipStatus === 'completed' && (!tipVer || tipVer === 'unreviewed')) {
       unreviewedTips.push(tip);
     }
@@ -701,8 +883,12 @@ export function computeIntentState(intent, facts = {}) {
         lineageNc += 1;
       } else if (j.verification_status === 'invalid') {
         hasUnsupersededInvalid = true;
+        invalidTip ??= j;
       }
-      if (j.needs_manual_review === true) hasUnsupersededManualReview = true;
+      if (j.needs_manual_review === true) {
+        hasUnsupersededManualReview = true;
+        manualReviewJob ??= j;
+      }
     }
     if (lineageNc > 0) {
       hasUnsupersededNeedsChanges = true;
@@ -747,12 +933,52 @@ export function computeIntentState(intent, facts = {}) {
 
   // 2. waiting_user (等你)
   if (facts.waitingUser === true || hasUnansweredQuestions || hasUserOnlyMergeBlock || hasUnsupersededManualReview || hasAwaitingUserJob) {
-    return { state: 'waiting_user', state_label: INTENT_STATE_LABELS.waiting_user, job_counts };
+    let reason = '';
+    if (hasUnansweredQuestions) {
+      reason = describeQuestion(facts.unansweredQuestions[0]);
+    } else if (hasUserOnlyMergeBlock) {
+      reason = describeMergeIssue(activeMergeIssues.find(isUserOnlyMergeIssue));
+    } else if (hasUnsupersededManualReview) {
+      reason = (typeof manualReviewJob?.manual_review_reason === 'string' && manualReviewJob.manual_review_reason.trim())
+        ? shortIntentReason(manualReviewJob.manual_review_reason)
+        : (manualReviewJob?.job_id ? `任务 ${manualReviewJob.job_id} 需要你人工复核` : '需要你人工复核');
+    } else if (hasAwaitingUserJob) {
+      const blockerQ = Array.isArray(awaitingUserJob?.report?.blockers)
+        ? awaitingUserJob.report.blockers.find((b) => b?.question || b?.message)
+        : null;
+      reason = (typeof awaitingUserJob?.awaiting_user_reason === 'string' && awaitingUserJob.awaiting_user_reason.trim())
+        ? shortIntentReason(awaitingUserJob.awaiting_user_reason)
+        : blockerQ
+          ? shortIntentReason(`等你确认：${blockerQ.question || blockerQ.message}`)
+          : (awaitingUserJob?.job_id ? `任务 ${awaitingUserJob.job_id} 等待你回复后继续` : '等待你回复后继续');
+    } else {
+      reason = (typeof facts.waitingReason === 'string' && facts.waitingReason.trim())
+        ? shortIntentReason(facts.waitingReason)
+        : '等待你确认或回复';
+    }
+    return { state: 'waiting_user', state_label: INTENT_STATE_LABELS.waiting_user, reason, job_counts };
   }
 
   // 3. blocked (受阻)
   if (hasUnsupersededFailure || hasTwoConsecutiveNeedsChanges || hasUnsupersededInvalid || hasUnsupersededCommitError || activeMergeIssues.length > 0) {
-    return { state: 'blocked', state_label: INTENT_STATE_LABELS.blocked, job_counts };
+    let reason = '';
+    if (activeMergeIssues.length > 0) {
+      reason = describeMergeIssue(activeMergeIssues[0]);
+    } else if (hasUnsupersededCommitError) {
+      const errText = typeof commitErrorTip?.worktree_commit_error === 'string' ? commitErrorTip.worktree_commit_error.trim() : '';
+      reason = errText && /[\u3400-\u9fff]/.test(errText)
+        ? shortIntentReason(`改动自动提交失败：${errText}`)
+        : '任务改动自动提交失败，需检查工作区';
+    } else if (hasUnsupersededInvalid) {
+      reason = invalidTip?.job_id
+        ? `任务 ${invalidTip.job_id} 核验判定无效，需要重新处理`
+        : '核验判定报告或结果无效，需要重新处理';
+    } else if (hasTwoConsecutiveNeedsChanges) {
+      reason = '连续返工仍未通过核验，需要调整方案';
+    } else {
+      reason = describeFailedJob(failedTip);
+    }
+    return { state: 'blocked', state_label: INTENT_STATE_LABELS.blocked, reason, job_counts };
   }
 
   // 4. reworking (返工中)
@@ -770,7 +996,7 @@ export function computeIntentState(intent, facts = {}) {
     return { state: 'verifying', state_label: INTENT_STATE_LABELS.verifying, job_counts };
   }
 
-  // 7. queued (排队：depends_on 未完成，或还没有任何单)
+  // 7. queued (排队：depends_on 未完成，或还没有任何单；派生继承且尚无实时单时沿用继承状态)
   const deps = Array.isArray(intent?.depends_on) ? intent.depends_on : [];
   const depStates = facts.dependencyStates;
   const getDepState = (depId) => {
@@ -783,7 +1009,19 @@ export function computeIntentState(intent, facts = {}) {
     const s = getDepState(depId);
     return s !== 'done' && s !== 'dropped';
   });
-  if (hasUnfinishedDep || activeLineageCount === 0) {
+  if (hasUnfinishedDep) {
+    return { state: 'queued', state_label: INTENT_STATE_LABELS.queued, job_counts };
+  }
+  if (activeLineageCount === 0) {
+    const inherited = cloneInheritedState(intent?.inherited_state);
+    if (inherited && Object.hasOwn(INTENT_STATE_LABELS, inherited.state) && inherited.state !== 'done' && inherited.state !== 'dropped') {
+      return {
+        state: inherited.state,
+        state_label: INTENT_STATE_LABELS[inherited.state],
+        ...(inherited.reason ? { reason: inherited.reason } : {}),
+        job_counts: inherited.job_counts ?? job_counts,
+      };
+    }
     return { state: 'queued', state_label: INTENT_STATE_LABELS.queued, job_counts };
   }
 
@@ -1028,6 +1266,58 @@ function latestUpdatedAtIso(intent, jobs) {
   return maxMs > 0 ? new Date(maxMs).toISOString() : (intent.updated_at || intent.created_at || new Date().toISOString());
 }
 
+async function listInheritedJobs(conductor, inheritedFrom, inheritedJobIdSet, existingJobIds, signal) {
+  if (!conductor || typeof conductor.list !== 'function' || !inheritedJobIdSet.size) return [];
+  const missing = [...inheritedJobIdSet].filter((id) => !existingJobIds.has(id));
+  if (!missing.length) return [];
+  const collected = [];
+  const seen = new Set(existingJobIds);
+  const pushValid = (batch) => {
+    for (const job of Array.isArray(batch) ? batch : []) {
+      if (job?.job_id && inheritedJobIdSet.has(job.job_id) && !seen.has(job.job_id)) {
+        seen.add(job.job_id);
+        collected.push(job);
+      }
+    }
+  };
+  try {
+    const page = await conductor.list({ job_ids: missing, limit: Math.max(200, missing.length) }, signal);
+    pushValid(page?.jobs);
+  } catch {}
+  const stillMissing = [...inheritedJobIdSet].some((id) => !seen.has(id));
+  if (stillMissing && inheritedFrom) {
+    try {
+      const fromJobs = await listSessionJobsAll(conductor, inheritedFrom, [], signal);
+      pushValid(fromJobs);
+    } catch {}
+  }
+  return collected;
+}
+
+export function formatInheritedIntentsSection(intents, { mode = 'handover' } = {}) {
+  const list = (Array.isArray(intents) ? intents : []).filter((i) => i && typeof i === 'object' && i.state !== 'done' && i.state !== 'dropped');
+  if (!list.length) return [];
+  const lead = mode === 'derive'
+    ? '以下未完成、未作废的目的已从原对话继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。'
+    : '以下未完成、未作废的目的已随交接继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。';
+  const lines = ['## 继承的目的清单（未完成、未作废）', lead, ''];
+  for (const intent of list) {
+    const label = intent.state_label || INTENT_STATE_LABELS[intent.state] || intent.state || '排队';
+    const parts = [`状态：${label}`];
+    if (intent.reason) parts.push(`原因：${intent.reason}`);
+    if (Array.isArray(intent.depends_on) && intent.depends_on.length) {
+      parts.push(`依赖：${intent.depends_on.join('、')}`);
+    }
+    lines.push(`- **${intent.id}｜${intent.tag}** — ${parts.join('；')}`);
+    for (const v of Array.isArray(intent.verbatim) ? intent.verbatim : []) {
+      if (!v || typeof v.quote !== 'string') continue;
+      const prefix = v.u ? `用户原话（${v.u}）` : '用户原话';
+      lines.push(`  - ${prefix}：${v.quote}`);
+    }
+  }
+  return lines;
+}
+
 /**
  * Builds the API/tool response for a session's intents, aggregating jobs, merge health,
  * worktree commits, and user questions across the handover chain.
@@ -1046,6 +1336,7 @@ export async function buildSessionIntents({
   activeQuestions: providedQuestions = null,
   isCommitInBranchFn = isCommitInBranch,
   intentBranchAheadFn = intentBranchAheadCount,
+  includeJobIds = false,
 } = {}) {
   const store = intentStore ?? createIntentStore(stateDirectory);
   const predecessors = readHandoverPredecessors(sessionId, stateDirectory, aliases);
@@ -1055,14 +1346,34 @@ export async function buildSessionIntents({
   const intents = resolved.intents;
 
   if (!intents.length) {
-    return { session_id: sessionId, intents: [] };
+    return includeJobIds
+      ? { session_id: sessionId, intents: [], job_ids_by_intent: {}, job_links: {} }
+      : { session_id: sessionId, intents: [] };
   }
 
-  let jobs = Array.isArray(providedJobs) ? providedJobs : [];
+  const intentIdSet = new Set(intents.map((i) => i.id));
+  const isDerivedInheritance = Boolean(resolved.inherited_from && !chainSet.has(resolved.inherited_from));
+  const inheritedJobIdSet = new Set(
+    isDerivedInheritance
+      ? [
+          ...(Array.isArray(resolved.inherited_job_ids) ? resolved.inherited_job_ids : []),
+          ...Object.entries(resolved.job_links ?? {})
+            .filter(([, iid]) => intentIdSet.has(iid))
+            .map(([jid]) => jid),
+        ]
+      : [],
+  );
+
+  let jobs = Array.isArray(providedJobs) ? [...providedJobs] : [];
   if (!Array.isArray(providedJobs) && conductor) {
     try {
       jobs = await listSessionJobsAll(conductor, sessionId, predecessors, signal);
     } catch {}
+    if (isDerivedInheritance && inheritedJobIdSet.size > 0) {
+      const existingIds = new Set(jobs.map((j) => j?.job_id).filter(Boolean));
+      const inheritedJobs = await listInheritedJobs(conductor, resolved.inherited_from, inheritedJobIdSet, existingIds, signal);
+      if (inheritedJobs.length) jobs.push(...inheritedJobs);
+    }
   }
 
   // Group jobs by effective intent_id (relink overrides context.routing.intent_id / context.intent_id)
@@ -1101,13 +1412,18 @@ export async function buildSessionIntents({
   // Worktrees & merge health across the handover chain
   const sessionWorktreesRaw = readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-worktrees.json') : '', {});
   const wtByRepo = new Map();
+  const inheritedWtByRepo = new Map();
   for (const [key, entry] of Object.entries(sessionWorktreesRaw || {})) {
     const sep = key.indexOf('::');
     if (sep <= 0 || !entry || typeof entry !== 'object') continue;
     const sid = key.slice(0, sep);
-    if (!chainSet.has(sid)) continue;
     const rk = normPathKey(entry.repo);
-    if (rk && !wtByRepo.has(rk)) wtByRepo.set(rk, entry);
+    if (!rk) continue;
+    if (chainSet.has(sid)) {
+      if (!wtByRepo.has(rk)) wtByRepo.set(rk, entry);
+    } else if (isDerivedInheritance && sid === resolved.inherited_from) {
+      if (!inheritedWtByRepo.has(rk)) inheritedWtByRepo.set(rk, entry);
+    }
   }
 
   const healthEntries = mergeHealthStore
@@ -1128,17 +1444,28 @@ export async function buildSessionIntents({
 
   for (const entry of healthEntries) {
     if (!entry || typeof entry !== 'object') continue;
-    if (entry.sessionId && !chainSet.has(entry.sessionId)) continue;
+    const inChain = entry.sessionId ? chainSet.has(entry.sessionId) : false;
+    const matchesInheritedJob = isDerivedInheritance && Boolean(entry.job_id && inheritedJobIdSet.has(entry.job_id));
+    const matchesInheritedIntent = isDerivedInheritance && entry.sessionId === resolved.inherited_from &&
+      Boolean(entry.intent_id && intentIdSet.has(canonicalIntentId(entry.intent_id)));
+    if (entry.sessionId && !inChain && !matchesInheritedJob && !matchesInheritedIntent) continue;
     if (!entry.sessionId) {
       const rk = normPathKey(entry.repo);
-      if (!rk || !wtByRepo.has(rk)) continue;
+      if ((!rk || !wtByRepo.has(rk)) && !matchesInheritedJob) continue;
     }
-    const issue = { status: entry.status, reason: entry.reason ?? entry.status, repo: entry.repo, job_id: entry.job_id ?? null };
+    const issue = {
+      status: entry.status,
+      reason: entry.reason ?? entry.status,
+      message: typeof entry.message === 'string' ? entry.message : null,
+      files: Array.isArray(entry.files) ? entry.files.filter((f) => typeof f === 'string') : [],
+      repo: entry.repo,
+      job_id: entry.job_id ?? null,
+    };
     if (entry.intent_id && canonicalIntentId(entry.intent_id)) {
       pushMergeIssue(canonicalIntentId(entry.intent_id), issue);
     } else if (entry.job_id && jobToIntent.has(entry.job_id)) {
       pushMergeIssue(jobToIntent.get(entry.job_id), issue);
-    } else if (entry.source === 'conversation_merge' && entry.repo) {
+    } else if (inChain && entry.source === 'conversation_merge' && entry.repo) {
       const rk = normPathKey(entry.repo);
       if (!convIssuesByRepo.has(rk)) convIssuesByRepo.set(rk, []);
       convIssuesByRepo.get(rk).push(issue);
@@ -1148,14 +1475,22 @@ export async function buildSessionIntents({
   for (const slot of jobSlots) {
     if (!['conflict', 'merge_blocked', 'merge_error', 'retained'].includes(slot.status)) continue;
     const sid = slot.session_owner;
-    if (sid && !chainSet.has(sid)) continue;
+    const matchesInheritedJob = isDerivedInheritance && Boolean(slot.job_id && inheritedJobIdSet.has(slot.job_id));
+    if (sid && !chainSet.has(sid) && !matchesInheritedJob) continue;
     const iid = canonicalIntentId(slot.intent_id) ?? (slot.job_id ? jobToIntent.get(slot.job_id) : null);
     if (!iid) continue;
     const mapped = slot.status === 'merge_blocked' ? 'blocked' : slot.status === 'merge_error' ? 'error' : slot.status;
     const reason = slot.retained_reason || (mapped === 'conflict' ? 'conflict' : slot.status);
+    const rawFiles = Array.isArray(slot.conflict_files) && slot.conflict_files.length
+      ? slot.conflict_files
+      : (Array.isArray(slot.retained_detail?.files) ? slot.retained_detail.files : []);
+    const files = rawFiles.filter((f) => typeof f === 'string');
+    const detail = typeof slot.retained_detail === 'string'
+      ? slot.retained_detail.trim()
+      : (typeof slot.retained_detail?.message === 'string' ? slot.retained_detail.message.trim() : '');
     const existing = mergeIssuesByIntent.get(iid) ?? [];
     if (!existing.some((x) => x.job_id && x.job_id === slot.job_id && x.reason === reason)) {
-      pushMergeIssue(iid, { status: mapped, reason, repo: slot.repo, job_id: slot.job_id ?? null });
+      pushMergeIssue(iid, { status: mapped, reason, message: detail || null, files, repo: slot.repo, job_id: slot.job_id ?? null });
     }
   }
 
@@ -1193,7 +1528,7 @@ export async function buildSessionIntents({
       const repo = job.context?.routing?.worktree_repo ?? job.context?.worktree_repo ?? null;
       const rk = repo ? normPathKey(repo) : '';
       if (rk) repos.add(rk);
-      const wt = rk ? wtByRepo.get(rk) : null;
+      const wt = rk ? (wtByRepo.get(rk) ?? (inheritedJobIdSet.has(job.job_id) ? inheritedWtByRepo.get(rk) : null)) : null;
       const targetRepo = wt?.repo || repo;
       const baseBranch = wt?.base_branch;
       const explicitIntentBranch = job.context?.routing?.worktree_intent_branch ?? job.context?.worktree_intent_branch ?? null;
@@ -1271,7 +1606,7 @@ export async function buildSessionIntents({
   }
   const computed = computeAllIntentStates(intents, factsByIntent);
 
-  return {
+  const result = {
     session_id: sessionId,
     intents: intents.map((intent) => {
       const iJobs = jobsByIntent.get(intent.id) ?? [];
@@ -1285,6 +1620,7 @@ export async function buildSessionIntents({
         tag: intent.tag,
         state: c.state,
         state_label: c.state_label,
+        ...(c.reason ? { reason: c.reason } : {}),
         verbatim: intent.verbatim.map((v) => ({ u: v.u, quote: v.quote, at: v.at })),
         depends_on: [...intent.depends_on],
         job_counts: c.job_counts,
@@ -1292,4 +1628,15 @@ export async function buildSessionIntents({
       };
     }),
   };
+  if (includeJobIds) {
+    const jobIdsByIntent = {};
+    for (const intent of intents) {
+      jobIdsByIntent[intent.id] = (jobsByIntent.get(intent.id) ?? [])
+        .map((j) => j?.job_id)
+        .filter((id) => typeof id === 'string' && id);
+    }
+    result.job_ids_by_intent = jobIdsByIntent;
+    result.job_links = Object.fromEntries(jobToIntent.entries());
+  }
+  return result;
 }
