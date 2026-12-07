@@ -2258,8 +2258,15 @@ window.__ModuleLoader__.load({
               ? h('ul', { className: 'dcc-intent-verbatims', 'aria-label': '用户原话' },
                 ...verbatims.map((v, vi) => {
                   const timeText = formatIntentTime(v.at);
-                  const stamp = [typeof v.u === 'string' && v.u.trim() ? v.u.trim() : '', timeText].filter(Boolean).join(' · ');
-                  return h('li', { key: `${v.u || vi}-${v.at || vi}`, className: 'dcc-intent-quote' },
+                  const rawU = typeof v.u === 'string' && v.u.trim() ? v.u.trim() : '';
+                  const rawSess = typeof v.session === 'string' && v.session.trim() ? v.session.trim() : '';
+                  const shortSess = rawSess
+                    ? (rawSess.startsWith('session-') ? rawSess.slice('session-'.length) : rawSess).slice(0, 8)
+                    : '';
+                  const multiSess = verbatims.some((item) => item?.session && item.session !== sessionId);
+                  const uLabel = rawU && shortSess && multiSess ? `${shortSess}#${rawU}` : rawU;
+                  const stamp = [uLabel, timeText].filter(Boolean).join(' · ');
+                  return h('li', { key: `${rawSess || ''}-${v.u || vi}-${v.at || vi}`, className: 'dcc-intent-quote' },
                     h('span', { className: 'dcc-intent-quote-text' }, String(v.quote ?? '')),
                     stamp ? h('time', { className: 'dcc-intent-quote-time', dateTime: typeof v.at === 'string' ? v.at : undefined, title: typeof v.at === 'string' ? v.at : undefined }, stamp) : null);
                 }))

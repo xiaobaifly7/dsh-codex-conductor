@@ -2333,3 +2333,106 @@ test('selftest skips missing report errors by falling back to an earlier job, or
     assert.equal(nodes(normalHost.tree).some((n) => n.props?.role === 'alert'), true, 'non-selftest UI still shows the error message');
   }
 });
+
+test('review-255 #5 coverage: inner slots.register error is captured, and offscreen dock probe unmounts on abort and render throw', async () => {
+  const createdRoots = [];
+  const createdNodes = [];
+  let probeMode = 'normal';
+  let hostRef = null;
+  const makeDomNode = () => {
+    const node = {
+      style: {},
+      removed: false,
+      setAttribute() {},
+      remove() { this.removed = true; },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    createdNodes.push(node);
+    return node;
+  };
+
+  const host = clientHost(undefined, {
+    navigator: { userAgent: 'test-r255' },
+    location: { origin: 'http://test' },
+    document: {
+      createElement: () => makeDomNode(),
+      body: { appendChild() {} },
+      querySelectorAll: () => [],
+    },
+    window: { addEventListener() {}, removeEventListener() {} },
+    modules: {
+      'react-dom/client': {
+        createRoot(container) {
+          const root = {
+            unmounted: false,
+            render(element) {
+              const child = element.children?.[0];
+              if (child?.type === hostRef.exports.Panel) {
+                setImmediate(() => child.props.selftest.finish());
+              } else if (child?.type === hostRef.exports.IntentsDock) {
+                if (probeMode === 'throw') {
+                  throw new Error('probe render exploded');
+                }
+                // In 'hang' mode, never call finish so AbortController triggers teardown
+              }
+            },
+            unmount() { this.unmounted = true; },
+          };
+          createdRoots.push({ root, container });
+          return root;
+        },
+      },
+    },
+  });
+  hostRef = host;
+
+  // 1) Inner slots.register throwing on conversation.input.dock (while outer slots.inject succeeds) is caught and recorded in dock.slotError
+  const innerFailSlots = {
+    inject(_name, fn) { return fn(); },
+    register(spec) {
+      if (spec?.name === 'conversation.input.dock') throw new Error('inner register boom');
+      return () => {};
+    },
+  };
+  assert.doesNotThrow(() => {
+    host.exports.apply({ inject: (_names, fn) => fn({ get: () => innerFailSlots }) });
+  });
+  const resInnerFail = await host.exports.runSelftest(
+    { id: 'st-inner-fail', claim: 'c-in' },
+    new AbortController().signal,
+  );
+  assert.equal(resInnerFail.dock.slotRegistered, false);
+  assert.match(resInnerFail.dock.slotError, /inner register boom/);
+
+  // 2) Offscreen probe unmounts & removes DOM node when probe render throws
+  probeMode = 'throw';
+  const prevLenThrow = createdRoots.length;
+  const resThrow = await host.exports.runSelftest(
+    { id: 'st-probe-throw', claim: 'c-th', sessionId: 'sess-throw' },
+    new AbortController().signal,
+  );
+  assert.ok(resThrow.errors.some((e) => /probe render exploded/.test(e)));
+  const throwProbe = createdRoots[prevLenThrow + 1];
+  assert.equal(throwProbe.root.unmounted, true, 'probe root must unmount when probe render throws');
+  assert.equal(throwProbe.container.removed, true, 'probe node must be removed when probe render throws');
+
+  // 3) Offscreen probe unmounts & removes DOM node when signal aborts mid-probe
+  probeMode = 'hang';
+  const prevLenAbort = createdRoots.length;
+  const ac = new AbortController();
+  const pending = host.exports.runSelftest(
+    { id: 'st-probe-abort', claim: 'c-ab', sessionId: 'sess-abort' },
+    ac.signal,
+  );
+  // Wait until probe createRoot has been called, then abort
+  for (let i = 0; i < 40 && createdRoots.length < prevLenAbort + 2; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(createdRoots.length, prevLenAbort + 2, 'offscreen probe must have mounted before abort');
+  ac.abort();
+  await pending;
+  const abortProbe = createdRoots[prevLenAbort + 1];
+  assert.equal(abortProbe.root.unmounted, true, 'probe root must unmount on abort');
+  assert.equal(abortProbe.container.removed, true, 'probe node must be removed on abort');
+});

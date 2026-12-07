@@ -63,7 +63,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
         'BROKEN_SLOT_VERIFY_CACHE_TTL_MS = 21600000, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES = 64, countSlotFilesUpTo = async () => ({ ok: true, count: 0, exceeded: false }), ' +
         'repoFor = () => undefined, within = () => false, relocate = (p) => p, relocateText = (t) => t, mainRepoGitWrite = () => null, pathKey = (p) => p, ' +
         'openWorktree = async () => ({}), mergeWorktree = async () => ({}), worktreeStatus = async () => ({}), closeWorktree = async () => ({}), ' +
-        'readSlotOwnerMarker = () => ({ status: "missing" }), writeSlotOwnerMarker = () => false, removeSlotOwnerMarker = () => false, checkSlotOwnership = () => ({ allowed: true, reason: "marker_match", needsBackfill: false }), formatOwnershipBlock = () => "", ' +
+        'readSlotOwnerMarker = () => ({ status: "missing" }), writeSlotOwnerMarker = () => false, removeSlotOwnerMarker = () => false, checkSlotOwnership = () => ({ allowed: true, reason: "marker_match", needsBackfill: false }), isOrphanRegisteredSlot = () => false, formatOwnershipBlock = () => "", ' +
         'cleanupBrokenHardlinkSlot = async () => ({ status: "not_broken" }), verifyBrokenSlotContent = async () => ({ ok: false, notBroken: true, files: [] }), rawFsStatus = () => ({ degraded: false, reason: null });\n');
       writeFileSync(path.join(dir, 'task-lint.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('task-lint-${version}');\n` +
@@ -82,7 +82,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
         'export const createPurposeStore = () => ({}), createMergeHealthStore = () => ({}), buildWorkspaceOverview = async () => ({}), listProjectConversations = async () => ({}), findSameProjectConversation = async () => null, findGitRoot = () => ({ project: "", isGit: false }), normalizePurpose = (s) => s;\n');
       writeFileSync(path.join(dir, 'intent.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('intent-${version}');\n` +
-        'export const createIntentStore = () => ({ resolve: () => ({ intents: [], job_links: {} }), resolveJobIntentId: () => null }), readSessionUtterances = async () => [], buildSessionIntents = async () => ({ session_id: "", intents: [] }), canonicalIntentId = (s) => s, intentEchoLine = () => "", UTTERANCE_ID_RE = /^u([1-9]\\d*)$/i;\n');
+        'export const createIntentStore = () => ({ resolve: () => ({ intents: [], job_links: {} }), resolveJobIntentId: () => null }), readSessionUtterances = async () => [], buildSessionIntents = async () => ({ session_id: "", intents: [] }), canonicalIntentId = (s) => s, intentEchoLine = () => "", isUncontinuableFailedJob = () => false, UTTERANCE_ID_RE = /^u([1-9]\\d*)$/i;\n');
       writeFileSync(path.join(dir, 'derive.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('derive-${version}');\n` +
         'export const deriveSession = async () => ({}), steerDeriveSession = async () => ({});\n');
@@ -1667,13 +1667,16 @@ test('codex_run accepts minimal calls and every declared parameter with host acc
       const exec = { agent: agentAt('/work/current') };
       exec.agent.session.log = [{ type: 'user/message', time: Date.now(), data: { source: { kind: 'user' }, content: [{ type: 'text', text: '把当前任务跑通' }] } }];
       const opened = await h.tools.codex_intent.execute({ action: 'open' }, exec);
+      h.finals.FAILED_UNCONT = { job_id: 'FAILED_UNCONT', status: 'failed', execution_status: 'failed', error_kind: 'model_refused', report_status: 'missing',
+        cwd: '/work/original', context: { owner: 'S1', task: '原失败单', acceptance: ['任务跑通'], write: true, routing: { intent_id: opened.intent.id } } };
       for (const write of [false, true]) {
         assert.equal((await h.tools.codex_run.execute({ task: RUN.task, acceptance: RUN.acceptance, write }, exec)).job_id, 'J');
         for (const access of allowHostAccess ? [{ host_access: false }, { host_access: true }] : [{}]) {
           const args = { ...RUN, engine: 'codex', write, ...access, must_verify: [1], scope: write ? ['src'] : [], writable_roots: write ? ['/work/extra'] : [],
             cwd: '/work/original', resume: 'THREAD', fresh: false, verify_previous: 'PREV', use_user_config: true, model: 'chosen',
             effort: 'low', effort_reason: 'prior_rework', rerun_after_change: '用户已修好虚拟机', timeout_seconds: 7800, wait_seconds: 1, builds_on: ['PREV'],
-            acceptance_needs: [{ index: 1, steps: ['Invoke-Pytest'] }], expect_blocked: [], required_writes: [], intent_id: opened.intent.id };
+            acceptance_needs: [{ index: 1, steps: ['Invoke-Pytest'] }], expect_blocked: [], required_writes: [], intent_id: opened.intent.id,
+            supersedes_job_id: write ? 'FAILED_UNCONT' : undefined };
           assert.deepEqual(Object.keys(args).sort(), Object.keys(h.tools.codex_run.parameters.properties).sort());
           const ran = await h.tools.codex_run.execute(args, exec);
           assert.equal(ran.job_id, 'J');

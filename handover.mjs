@@ -1200,7 +1200,14 @@ export async function handOver(ctx, deps, request) {
                   ? { state: knownState, ...(i.inherited_state?.state_label ? { state_label: i.inherited_state.state_label } : {}) }
                   : { state_label: '状态未知' }),
                 ...(i.inherited_state?.reason ? { reason: i.inherited_state.reason } : {}),
-                verbatim: Array.isArray(i.verbatim) ? i.verbatim.map((v) => ({ u: v.u, quote: v.quote, at: v.at })) : [],
+                verbatim: Array.isArray(i.verbatim)
+                  ? i.verbatim.map((v) => ({
+                    u: v.u,
+                    ...(typeof v.session === 'string' && v.session.trim() ? { session: v.session.trim() } : {}),
+                    quote: v.quote,
+                    at: v.at,
+                  }))
+                  : [],
                 depends_on: Array.isArray(i.depends_on) ? [...i.depends_on] : [],
               };
             });

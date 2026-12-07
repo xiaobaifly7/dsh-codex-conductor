@@ -88,7 +88,11 @@ function shortIntentReason(text, maxChars = 64) {
 function describeMergeIssue(issue) {
   if (!issue || typeof issue !== 'object') return '合并受阻，需检查';
   const files = Array.isArray(issue.files) ? issue.files.filter((f) => typeof f === 'string' && f.trim()) : [];
-  const fileSuffix = files.length ? `（${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个` : ''}）` : '';
+  const totalCount = Number.isFinite(issue.count) && issue.count > files.length ? issue.count : files.length;
+  const shown = files.slice(0, 2);
+  const fileSuffix = shown.length
+    ? `（${shown.join('、')}${totalCount > shown.length ? ` 等 ${totalCount} 个` : ''}）`
+    : (totalCount > 0 ? `（共 ${totalCount} 个）` : '');
   if (typeof issue.message === 'string' && issue.message.trim() && /[\u3400-\u9fff]/.test(issue.message)) {
     return shortIntentReason(issue.message);
   }
@@ -107,9 +111,28 @@ function describeQuestion(q) {
   return text ? `等你回答：${text}` : '等待你回答问题';
 }
 
+export function isUncontinuableFailedJob(job) {
+  if (!job || typeof job !== 'object') return false;
+  if (jobExecStatus(job) !== 'failed') return false;
+  if (job.error_kind === 'model_refused') return true;
+  if (job.report_status === 'invalid' || job.verification_status === 'invalid') return true;
+  if (job.report_status === 'missing' && job.error_kind !== 'executor_lost') return true;
+  return false;
+}
+
 function describeFailedJob(job) {
   if (!job || typeof job !== 'object') return '执行任务失败，需排查后重试';
   const kind = job.error_kind;
+  if (isUncontinuableFailedJob(job)) {
+    const idPart = job.job_id ? ` ${job.job_id}` : '';
+    if (kind === 'model_refused') {
+      return shortIntentReason(`任务${idPart}被模型拒绝（不可续接），需原地复用槽位或重派替代`);
+    }
+    if (job.report_status === 'missing' && kind !== 'executor_lost') {
+      return shortIntentReason(`任务${idPart}失败缺报告（不可续接），需原地复用槽位或重派替代`);
+    }
+    return shortIntentReason(`任务${idPart}报告无效（不可续接），需原地复用槽位或重派替代`);
+  }
   if (kind === 'timeout' || kind === 'idle_timeout') return '执行任务超时失败，需拆分或重试';
   if (kind === 'quota' || kind === 'rate_limit') return '执行端额度受限导致任务失败';
   if (typeof job.error === 'string' && job.error.trim() && /[\u3400-\u9fff]/.test(job.error)) {
@@ -290,26 +313,67 @@ export function validateQuoteAgainstUtterance(utterance, quote) {
   return quote.trim();
 }
 
+const INVALID_FILLER_INTENT_TAGS = new Set([
+  // 中文纯确认词/语气词/空泛推进词（无法概括“要做什么+对什么”）
+  '好', '好的', '好呀', '好啊', '好吧', '好嘞', '好哒',
+  '行', '行的', '行吧', '可以', '可以的', '中',
+  '嗯', '嗯嗯', '嗯好', '哦', '噢', '啊', '呀', '哈', '哈哈', '哈哈哈',
+  '收到', '明白', '明白了', '知道了', '了解', '了解了',
+  '对', '对的', '是的', '没错', '没问题', '赞', '谢谢', '感谢', '辛苦了', '加油',
+  '继续', '继续吧', '继续做', '继续推进', '可以继续', '接着', '接着做', '往下走',
+  '开始', '开始吧', '开始做', '直接开始', '开干', '直接开干', '走起', '来吧',
+  '下一步', '下一步吧', '做吧', '干吧', '弄吧',
+  '搞定', '全部搞定', '都搞定', '搞定它', '全部解决', '都解决', '解决掉',
+  '不错', '很好', '挺好的', '太好了',
+  // 英文纯确认词/语气词/空泛推进词
+  'ok', 'okay', 'k', 'yes', 'yep', 'yeah', 'yup', 'sure',
+  'got it', 'gotit', 'thanks', 'thank you', 'thankyou', 'thx',
+  'continue', 'go ahead', 'goahead', 'proceed', 'start', 'do it', 'doit',
+  'lgtm', 'nice', 'great', 'good', 'fine', 'done', 'next',
+]);
+
+export function classifyInvalidIntentTag(cleanTag) {
+  const core = String(cleanTag ?? '').replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, '').toLowerCase();
+  if (!core) return 'punctuation';
+  const compact = core.replace(/\s+/g, ' ');
+  const noPunct = core.replace(/[\s\p{P}\p{S}]+/gu, '');
+  if (INVALID_FILLER_INTENT_TAGS.has(compact) || INVALID_FILLER_INTENT_TAGS.has(noPunct)) {
+    return 'filler';
+  }
+  return null;
+}
+
 export function validateIntentTag(tag, quote) {
   const normQuote = normalizeWhitespace(quote);
   if (!normQuote) throw new Error('codex_intent: quote 不能为空。');
+  let cleanTag;
   if (tag === undefined) {
-    return Array.from(normQuote).slice(0, INTENT_TAG_MAX_CHARS).join('');
+    cleanTag = Array.from(normQuote).slice(0, INTENT_TAG_MAX_CHARS).join('');
+  } else {
+    if (typeof tag !== 'string') {
+      throw new Error('codex_intent: tag 必须是字符串。');
+    }
+    cleanTag = normalizeWhitespace(tag);
+    if (!cleanTag) {
+      throw new Error('codex_intent: tag 不能为空。');
+    }
+    const len = Array.from(cleanTag).length;
+    if (len > INTENT_TAG_MAX_CHARS) {
+      throw new Error(`codex_intent: tag 超过 ${INTENT_TAG_MAX_CHARS} 字上限（当前 ${len} 字），请缩减至 ${INTENT_TAG_MAX_CHARS} 字以内。`);
+    }
+    if (!isOrderedSubsequence(cleanTag, normQuote)) {
+      throw new Error(
+        `codex_intent: tag（${cleanTag}）必须是 quote 中按顺序出现的字（子序列），不能编造或调换字词。当前 quote：${normQuote}`,
+      );
+    }
   }
-  if (typeof tag !== 'string') {
-    throw new Error('codex_intent: tag 必须是字符串。');
+  const invalidKind = classifyInvalidIntentTag(cleanTag);
+  if (invalidKind === 'punctuation') {
+    throw new Error(`codex_intent: tag（${cleanTag}）不能仅包含标点或符号，请从 quote 中按序抽取覆盖动作和对象的短标签。`);
   }
-  const cleanTag = normalizeWhitespace(tag);
-  if (!cleanTag) {
-    throw new Error('codex_intent: tag 不能为空。');
-  }
-  const len = Array.from(cleanTag).length;
-  if (len > INTENT_TAG_MAX_CHARS) {
-    throw new Error(`codex_intent: tag 超过 ${INTENT_TAG_MAX_CHARS} 字上限（当前 ${len} 字），请缩减至 ${INTENT_TAG_MAX_CHARS} 字以内。`);
-  }
-  if (!isOrderedSubsequence(cleanTag, normQuote)) {
+  if (invalidKind === 'filler') {
     throw new Error(
-      `codex_intent: tag（${cleanTag}）必须是 quote 中按顺序出现的字（子序列），不能编造或调换字词。当前 quote：${normQuote}`,
+      `codex_intent: tag（${cleanTag}）仅包含空泛确认词或语气词，无法概括具体目的；请将 source_utterance/quote 选为最直接说出“要做什么+对什么”的原话片段，并从中按序抽取覆盖动作和对象的 tag。`,
     );
   }
   return cleanTag;
@@ -335,13 +399,39 @@ function cloneInheritedState(state) {
   };
 }
 
+function shortSessionTag(sessionId) {
+  if (typeof sessionId !== 'string') return '';
+  const trimmed = sessionId.trim();
+  if (!trimmed) return '';
+  const body = trimmed.startsWith('session-') ? trimmed.slice('session-'.length) : trimmed;
+  return body.slice(0, 8);
+}
+
+function cloneVerbatimEntry(v) {
+  if (!v || typeof v !== 'object') return null;
+  const session = typeof v.session === 'string' && v.session.trim() ? v.session.trim() : '';
+  return {
+    u: v.u,
+    ...(session ? { session } : {}),
+    quote: v.quote,
+    at: v.at,
+  };
+}
+
+function formatVerbatimRef(v) {
+  const u = typeof v?.u === 'string' && v.u.trim() ? v.u.trim() : '';
+  const sess = shortSessionTag(v?.session);
+  if (sess && u) return `${sess}#${u}`;
+  return u || sess;
+}
+
 function cloneIntent(intent) {
   const inheritedState = cloneInheritedState(intent.inherited_state);
   return {
     id: intent.id,
     tag: intent.tag,
     verbatim: Array.isArray(intent.verbatim)
-      ? intent.verbatim.map((v) => ({ u: v.u, quote: v.quote, at: v.at }))
+      ? intent.verbatim.map(cloneVerbatimEntry).filter(Boolean)
       : [],
     depends_on: Array.isArray(intent.depends_on) ? [...intent.depends_on] : [],
     lifecycle: intent.lifecycle === 'dropped' ? 'dropped' : 'active',
@@ -531,7 +621,14 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
       throw new Error(`codex_intent: 目的 ${id}（${target.tag}）已作废，不能追加原话。`);
     }
     const now = new Date().toISOString();
-    target.verbatim.push({ u: utterance.u, quote: validQuote, at: utterance.at });
+    const isCrossSession = Boolean(entry.inherited_from) ||
+      target.verbatim.some((v) => Boolean(v?.session && v.session !== sessionId));
+    target.verbatim.push({
+      u: utterance.u,
+      ...(isCrossSession ? { session: sessionId } : {}),
+      quote: validQuote,
+      at: utterance.at,
+    });
     target.updated_at = now;
     entry.updatedAt = now;
     try {
@@ -558,7 +655,14 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
       throw new Error(`codex_intent: 目的 ${id}（${target.tag}）已是作废状态。`);
     }
     const now = new Date().toISOString();
-    target.verbatim.push({ u: utterance.u, quote: validQuote, at: utterance.at });
+    const isCrossSession = Boolean(entry.inherited_from) ||
+      target.verbatim.some((v) => Boolean(v?.session && v.session !== sessionId));
+    target.verbatim.push({
+      u: utterance.u,
+      ...(isCrossSession ? { session: sessionId } : {}),
+      quote: validQuote,
+      at: utterance.at,
+    });
     target.lifecycle = 'dropped';
     target.updated_at = now;
     entry.updatedAt = now;
@@ -646,6 +750,11 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
     const keptIds = new Set(kept.map((i) => i.id));
     const clonedIntents = kept.map((item) => {
       const cloned = cloneIntent(item);
+      // Tag inherited verbatim entries with their originating session so cross-session uN labels stay distinguishable.
+      cloned.verbatim = cloned.verbatim.map((v) => ({
+        ...v,
+        session: v.session || fromId,
+      }));
       // Drop already-finished/dropped dependencies so inherited intents aren't falsely trapped in queued.
       cloned.depends_on = cloned.depends_on.filter((depId) => !excludedIds.has(depId) && keptIds.has(depId));
       const snap = snapOf(item.id);
@@ -1047,7 +1156,12 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
 }
 
 function parentJobIdOf(job) {
-  return job?.parent_job_id ?? job?.context?.continuation?.parent_job_id ?? job?.context?.fallback_of ?? null;
+  return job?.parent_job_id
+    ?? job?.context?.continuation?.parent_job_id
+    ?? job?.context?.fallback_of
+    ?? job?.context?.routing?.supersedes_job_id
+    ?? job?.context?.supersedes_job_id
+    ?? null;
 }
 
 function jobExecStatus(job) {
@@ -1169,10 +1283,10 @@ export function findUnsupersededFailedWriteJobs(jobs) {
       -1,
     );
     if (lastFailedWriteIdx >= 0) {
-      const hasLaterNonFailedWrite = nonCancelled.slice(lastFailedWriteIdx + 1).some(
-        (j) => j.context?.write === true && jobExecStatus(j) !== 'failed',
+      const hasLaterPassingWrite = nonCancelled.slice(lastFailedWriteIdx + 1).some(
+        (j) => j.context?.write === true && jobExecStatus(j) === 'completed' && PASSING_VERIFICATION.has(j.verification_status),
       );
-      if (!hasLaterNonFailedWrite) {
+      if (!hasLaterPassingWrite) {
         failed.push(nonCancelled[lastFailedWriteIdx]);
       }
     }
@@ -1723,7 +1837,8 @@ export function formatInheritedIntentsSection(intents, { mode = 'handover', fall
     lines.push(`- **${intent.id}｜${intent.tag}** — ${parts.join('；')}`);
     for (const v of Array.isArray(intent.verbatim) ? intent.verbatim : []) {
       if (!v || typeof v.quote !== 'string') continue;
-      const prefix = v.u ? `用户原话（${v.u}）` : '用户原话';
+      const ref = formatVerbatimRef(v);
+      const prefix = ref ? `用户原话（${ref}）` : '用户原话';
       lines.push(`  - ${prefix}：${v.quote}`);
     }
   }
@@ -2248,7 +2363,7 @@ export async function buildSessionIntents({
         state: c.state,
         state_label: c.state_label,
         ...(c.reason ? { reason: c.reason } : {}),
-        verbatim: intent.verbatim.map((v) => ({ u: v.u, quote: v.quote, at: v.at })),
+        verbatim: intent.verbatim.map(cloneVerbatimEntry).filter(Boolean),
         depends_on: [...intent.depends_on],
         job_counts: c.job_counts,
         updated_at: latestUpdatedAtIso(intent, iJobs),

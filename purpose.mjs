@@ -98,10 +98,13 @@ function summarizeGoalObjective(objective) {
   return chars.length > MAX_GOAL_PURPOSE_CHARS ? `${chars.slice(0, MAX_GOAL_PURPOSE_CHARS - 1).join('')}…` : first;
 }
 
-function shortReasonText(status, reason, files, message) {
-  const filePart = Array.isArray(files) && files.length
-    ? `（${files.slice(0, 3).join('、')}${files.length > 3 ? ` 等 ${files.length} 个` : ''}）`
-    : '';
+function shortReasonText(status, reason, files, message, totalCount = null) {
+  const list = Array.isArray(files) ? files : [];
+  const shown = list.slice(0, 3);
+  const shownCount = Number.isFinite(totalCount) && totalCount > list.length ? totalCount : list.length;
+  const filePart = shown.length
+    ? `（${shown.join('、')}${shownCount > shown.length ? ` 等 ${shownCount} 个` : ''}）`
+    : (shownCount > 0 ? `（共 ${shownCount} 个）` : '');
   const map = {
     checkout_dirty_overlap: `原目录脏改动重叠${filePart}`,
     worktree_dirty: `worktree 有未提交改动${filePart}`,
@@ -361,6 +364,10 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     const detail = typeof slot.retained_detail === 'string'
       ? slot.retained_detail.trim()
       : (typeof slot.retained_detail?.message === 'string' ? slot.retained_detail.message.trim() : '');
+    const rawCount = slot.retained_detail && typeof slot.retained_detail === 'object'
+      ? Number(slot.retained_detail.count)
+      : NaN;
+    const count = Number.isFinite(rawCount) && rawCount > files.length ? rawCount : files.length;
     const record = {
       key,
       source: 'job_slot',
@@ -371,9 +378,9 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       base_branch: null,
       status: mapped,
       reason,
-      message: detail || shortReasonText(mapped, reason, files, ''),
+      message: detail || shortReasonText(mapped, reason, files, '', count),
       files,
-      count: files.length,
+      count,
       slot_id: slot.slot_id,
       job_id: slot.job_id || null,
       updatedAt: slot.updated_at || new Date().toISOString(),
@@ -411,6 +418,10 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       const detail = typeof slot.retained_detail === 'string'
         ? slot.retained_detail.trim()
         : (typeof slot.retained_detail?.message === 'string' ? slot.retained_detail.message.trim() : '');
+      const rawCount = slot.retained_detail && typeof slot.retained_detail === 'object'
+        ? Number(slot.retained_detail.count)
+        : NaN;
+      const count = Number.isFinite(rawCount) && rawCount > files.length ? rawCount : files.length;
       const next = {
         key,
         source: 'job_slot',
@@ -421,16 +432,16 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
         base_branch: null,
         status: mapped,
         reason,
-        message: detail || shortReasonText(mapped, reason, files, ''),
+        message: detail || shortReasonText(mapped, reason, files, '', count),
         files,
-        count: files.length,
+        count,
         slot_id: slot.slot_id,
         job_id: slot.job_id || null,
         updatedAt: slot.updated_at || new Date().toISOString(),
       };
       const prev = data.entries[key];
       if (!prev || prev.status !== next.status || prev.reason !== next.reason || prev.message !== next.message ||
-          prev.sessionId !== next.sessionId || (prev.intent_id ?? null) !== next.intent_id ||
+          prev.count !== next.count || prev.sessionId !== next.sessionId || (prev.intent_id ?? null) !== next.intent_id ||
           JSON.stringify(prev.files) !== JSON.stringify(next.files)) {
         data.entries[key] = next;
         changed = true;
@@ -600,6 +611,8 @@ export async function buildWorkspaceOverview({
   dshHome = '',
   days = null,
   activeGeminiWrites = null,
+  getPendingLegacyConvs = null,
+  pendingLegacyConvs = null,
   signal = undefined,
   revCountFn = gitRevCount,
   isCommitInBranchFn = undefined,
@@ -1009,6 +1022,9 @@ export async function buildWorkspaceOverview({
     let intentsSummary = [];
     if (recordedIntentsEntry) {
       try {
+        const sessionPendingLegacyConvs = typeof getPendingLegacyConvs === 'function'
+          ? getPendingLegacyConvs(sid)
+          : (Array.isArray(pendingLegacyConvs) ? pendingLegacyConvs : null);
         const snapshot = await buildSessionIntents({
           sessionId: sid,
           stateDirectory,
@@ -1019,6 +1035,7 @@ export async function buildWorkspaceOverview({
           conductor,
           dshHome: home,
           ...(Array.isArray(activeGeminiWrites) ? { activeGeminiWrites } : {}),
+          ...(Array.isArray(sessionPendingLegacyConvs) ? { pendingLegacyConvs: sessionPendingLegacyConvs } : {}),
           signal,
           ...(isCommitInBranchFn ? { isCommitInBranchFn } : {}),
         });
@@ -1221,6 +1238,7 @@ export async function listProjectConversations({
   ctx = null,
   conductor = null,
   dshHome = '',
+  getPendingLegacyConvs = null,
   signal = undefined,
   revCountFn = gitRevCount,
   isCommitInBranchFn = undefined,
@@ -1238,6 +1256,7 @@ export async function listProjectConversations({
     ctx,
     conductor,
     dshHome,
+    ...(typeof getPendingLegacyConvs === 'function' ? { getPendingLegacyConvs } : {}),
     signal,
     revCountFn,
     ...(isCommitInBranchFn ? { isCommitInBranchFn } : {}),
