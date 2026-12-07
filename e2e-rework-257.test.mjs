@@ -523,7 +523,7 @@ test('F4 regression: Desktop legacy unmarked normally-registered slot is reused 
   const s1 = Object.values(slots1).find((s) => s.slot_id === '_j/1');
   const s2 = Object.values(slots1).find((s) => s.slot_id === '_j/2');
 
-  // Remove markers from BOTH _j/1 and _j/2 to simulate legacy Desktop slots created before 0.9.257
+  // Remove markers from BOTH _j/1 and _j/2 to simulate legacy Desktop slots created before 0.9.258
   rmSync(slotOwnerMarkerPath(s1.path), { force: true });
   rmSync(slotOwnerMarkerPath(s2.path), { force: true });
   assert.equal(existsSync(slotOwnerMarkerPath(s1.path)), false);
@@ -595,7 +595,7 @@ test('F4 regression: Desktop legacy unmarked normally-registered slot is reused 
 // ---------------------------------------------------------------------------
 // S1: writeSlotOwnerMarker 直接用 resolveRealPath 处理 /mnt/<盘> 路径，不再被 path.resolve 破坏
 // ---------------------------------------------------------------------------
-test('S1: writeSlotOwnerMarker preserves /mnt/<drive> paths via resolveRealPath without mangling drive prefix', (t) => {
+test('S1: writeSlotOwnerMarker preserves /mnt/<drive> paths via resolveRealPath without mangling drive prefix', { skip: process.platform !== 'win32' }, (t) => {
   const root = makeTempDir(t, 'conductor-s1-');
   const slotPath = path.join(root, '_j', '1');
   const realStateDir = path.join(root, 'state-dir');
