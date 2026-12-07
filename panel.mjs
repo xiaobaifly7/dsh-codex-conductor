@@ -40,7 +40,7 @@ function selftestResult(body) {
   object(result, ['settingsRegistered', 'sections', 'status', 'taskCount', 'report', 'http', 'errors', 'userAgent', 'origin', 'timedOut', 'dock']);
   object(result.sections, ['运行状态', '常用设置', '最近任务', '规划提示词']);
   object(result.status, ['version', 'model', 'effort', 'serviceTier']);
-  object(result.report, ['opened', 'summary', 'criteria', 'firstCriterion', 'note']);
+  object(result.report, ['opened', 'summary', 'criteria', 'firstCriterion', 'note', 'skipped']);
   const string = (v, max) => typeof v === 'string' && Array.from(v).length <= max;
   const boolean = (v) => typeof v === 'boolean';
   if (!string(body.id, 128) || !string(body.claim, 36) ||
@@ -51,6 +51,7 @@ function selftestResult(body) {
       !Number.isSafeInteger(result.taskCount) || result.taskCount < 0 || result.taskCount > 20 ||
       !['opened', 'summary', 'criteria'].every((key) => boolean(result.report[key])) || !string(result.report.firstCriterion, 80) ||
       (result.report.note !== undefined && !string(result.report.note, 128)) ||
+      (result.report.skipped !== undefined && !boolean(result.report.skipped)) ||
       !string(result.userAgent, 2048) || !string(result.origin, 2048) ||
       !Array.isArray(result.errors) || result.errors.length > 40 || !result.errors.every((v) => string(v, 1000)) ||
       !Array.isArray(result.http) || result.http.length > 100) throw bad('自检结果字段不正确，请重新触发自检。');
@@ -62,7 +63,11 @@ function selftestResult(body) {
     }
   }
   if (result.dock !== undefined) {
-    object(result.dock, ['slotRegistered', 'slotError', 'liveMountedSessionIds', 'liveIntentCounts', 'probeSessionId', 'probeMounted', 'probeIntentCount']);
+    object(result.dock, [
+      'slotRegistered', 'slotError', 'liveMountedSessionIds', 'liveIntentCounts',
+      'probeSessionId', 'probeMounted', 'probeIntentCount',
+      'mountedDocks', 'documentVisible', 'documentFocused', 'overviewButton',
+    ]);
     if (!boolean(result.dock.slotRegistered) ||
         (result.dock.slotError !== undefined && result.dock.slotError !== null && !string(result.dock.slotError, 1000)) ||
         !Array.isArray(result.dock.liveMountedSessionIds) || result.dock.liveMountedSessionIds.length > 100 ||
@@ -73,8 +78,23 @@ function selftestResult(body) {
           string(k, 128) && SESSION_ID.test(k) && Number.isSafeInteger(v) && v >= 0 && v <= 1000) ||
         (result.dock.probeSessionId !== undefined && result.dock.probeSessionId !== null && (!string(result.dock.probeSessionId, 128) || !SESSION_ID.test(result.dock.probeSessionId))) ||
         (result.dock.probeMounted !== undefined && !boolean(result.dock.probeMounted)) ||
-        (result.dock.probeIntentCount !== undefined && (!Number.isSafeInteger(result.dock.probeIntentCount) || result.dock.probeIntentCount < 0 || result.dock.probeIntentCount > 1000))) {
+        (result.dock.probeIntentCount !== undefined && (!Number.isSafeInteger(result.dock.probeIntentCount) || result.dock.probeIntentCount < 0 || result.dock.probeIntentCount > 1000)) ||
+        (result.dock.documentVisible !== undefined && !boolean(result.dock.documentVisible)) ||
+        (result.dock.documentFocused !== undefined && !boolean(result.dock.documentFocused)) ||
+        (result.dock.overviewButton !== undefined && !boolean(result.dock.overviewButton))) {
       throw bad('自检目的栏字段不正确，请重新触发自检。');
+    }
+    if (result.dock.mountedDocks !== undefined) {
+      if (!Array.isArray(result.dock.mountedDocks) || result.dock.mountedDocks.length > 50) {
+        throw bad('自检目的栏字段不正确，请重新触发自检。');
+      }
+      for (const item of result.dock.mountedDocks) {
+        object(item, ['sessionId', 'intentCount']);
+        if (!string(item.sessionId, 128) || !SESSION_ID.test(item.sessionId) ||
+            !Number.isSafeInteger(item.intentCount) || item.intentCount < 0 || item.intentCount > 999) {
+          throw bad('自检目的栏字段不正确，请重新触发自检。');
+        }
+      }
     }
   }
   return result;
