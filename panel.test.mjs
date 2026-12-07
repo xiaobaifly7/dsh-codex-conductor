@@ -1251,3 +1251,75 @@ test('selftest accepts optional sessionId request, /session/intents http log, an
   assert.deepEqual(saved.dock, dock);
   assert.ok(saved.http.some((e) => e.path === '/session/intents?session_id=session-abc_123' && e.status === 200));
 });
+
+test('selftest dock whitelist accepts mountedDocks, documentVisible, documentFocused, overviewButton and report.skipped while rejecting invalid values', async (t) => {
+  const f = fixture(t);
+  writeFileSync(path.join(f.root, 'panel-selftest-request.json'), JSON.stringify({ id: 'dock-diag-test' }));
+  const claimed = await f.request('GET', '/selftest/request');
+  assert.equal(claimed.status, 200);
+  const { id, claim } = claimed.body.request;
+  const base = selftestSample();
+  const baseDock = {
+    slotRegistered: true,
+    liveMountedSessionIds: [],
+    liveIntentCounts: {},
+    mountedDocks: [],
+    documentVisible: true,
+    documentFocused: false,
+    overviewButton: false,
+  };
+
+  // Invalid values must be rejected with 400
+  const overlongMounted = Array.from({ length: 51 }, (_, i) => ({ sessionId: `sess_${i}`, intentCount: 0 }));
+  const invalidResults = [
+    { ...base, dock: { ...baseDock, mountedDocks: null } },
+    { ...base, dock: { ...baseDock, mountedDocks: {} } },
+    { ...base, dock: { ...baseDock, mountedDocks: overlongMounted } },
+    { ...base, dock: { ...baseDock, mountedDocks: [null] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: '-bad-session', intentCount: 0 }] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: '../escape', intentCount: 0 }] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: '', intentCount: 0 }] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: 123, intentCount: 0 }] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: 'sess_ok', intentCount: -1 }] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: 'sess_ok', intentCount: 1000 }] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: 'sess_ok', intentCount: 1.5 }] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: 'sess_ok', intentCount: '2' }] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: 'sess_ok' }] } },
+    { ...base, dock: { ...baseDock, mountedDocks: [{ sessionId: 'sess_ok', intentCount: 0, extra: true }] } },
+    { ...base, dock: { ...baseDock, documentVisible: 'true' } },
+    { ...base, dock: { ...baseDock, documentVisible: 1 } },
+    { ...base, dock: { ...baseDock, documentFocused: null } },
+    { ...base, dock: { ...baseDock, overviewButton: 'false' } },
+    { ...base, report: { ...base.report, skipped: 'yes' }, dock: baseDock },
+    { ...base, report: { ...base.report, skipped: 1 }, dock: baseDock },
+  ];
+  for (const badResult of invalidResults) {
+    rejected(await f.request('POST', '/selftest/result', { id, claim, result: badResult }), 400);
+  }
+
+  // Valid payload with 50 mountedDocks, boundary intentCount (0 and 999), boolean flags, and report.skipped persists cleanly
+  const validDock = {
+    slotRegistered: true,
+    liveMountedSessionIds: ['sess_live'],
+    liveIntentCounts: { sess_live: 2 },
+    mountedDocks: [
+      { sessionId: 'sess_zero', intentCount: 0 },
+      { sessionId: 'sess_max', intentCount: 999 },
+      ...Array.from({ length: 48 }, (_, i) => ({ sessionId: `sess_${i}`, intentCount: i })),
+    ],
+    documentVisible: true,
+    documentFocused: true,
+    overviewButton: true,
+  };
+  const validResult = {
+    ...base,
+    report: { opened: false, summary: false, criteria: false, firstCriterion: '', skipped: true, note: 'skipped（最近任务没有报告内容）' },
+    dock: validDock,
+  };
+  const res = await f.request('POST', '/selftest/result', { id, claim, result: validResult });
+  assert.equal(res.status, 200);
+  const saved = JSON.parse(readFileSync(path.join(f.root, 'panel-selftest-result.json'), 'utf8'));
+  assert.deepEqual(saved.dock, validDock);
+  assert.equal(saved.report.skipped, true);
+  assert.match(saved.report.note, /skipped/);
+});

@@ -387,7 +387,9 @@ window.__ModuleLoader__.load({
             })) : null) : null);
     }
 
-    function Report({ jobId, refreshKey, onClose, selftest, executor }) {
+    const isMissingReportError = (err) => /这一单没有这份内容/.test(String(err?.message ?? err ?? ''));
+
+    function Report({ jobId, refreshKey, onClose, selftest, onSelftestMissing, executor }) {
       const [document, setDocument] = useState(null);
       const [pageIndex, setPageIndex] = useState(0);
       const [raw, setRaw] = useState(false);
@@ -406,14 +408,28 @@ window.__ModuleLoader__.load({
         setPageIndex(0);
         loadReport(jobId, controller.signal, selftest?.read || api, artifact)
           .then((value) => { if (!controller.signal.aborted) setDocument(value); })
-          .catch((err) => { if (!controller.signal.aborted) setError(userError(err.message)); })
+          .catch((err) => {
+            if (controller.signal.aborted) return;
+            if (selftest && isMissingReportError(err)) {
+              setDocument({ pages: [], report: null, missing: true });
+              return;
+            }
+            setError(userError(err.message));
+          })
           .finally(() => { if (!controller.signal.aborted) setLoading(false); });
         return () => controller.abort();
       }, [jobId, revision, artifact]);
       useEffect(() => {
         if (document?.pending && !selftest) setRevision((value) => value + 1);
       }, [refreshKey]);
-      useEffect(() => { if (!loading) selftest?.finish(); }, [loading, selftest]);
+      useEffect(() => {
+        if (loading) return;
+        if (selftest && document?.missing && onSelftestMissing) {
+          onSelftestMissing(jobId);
+          return;
+        }
+        selftest?.finish();
+      }, [loading, selftest, document?.missing]);
       async function nextPage() {
         if (document.pages[pageIndex + 1]) { setPageIndex(pageIndex + 1); return; }
         const controller = life.current;
@@ -430,6 +446,7 @@ window.__ModuleLoader__.load({
       }
       const readable = document?.report && !raw;
       const pending = document?.pending;
+      const missing = document?.missing;
       return h('div', { className: 'dcc-actions', 'data-dcc-report': jobId },
         h('div', { className: 'dcc-row' },
           h('strong', null, readable || pending ? '任务报告' : `任务报告 · 第 ${pageIndex + 1} 页`),
@@ -438,12 +455,13 @@ window.__ModuleLoader__.load({
         selftest ? null : h('div', { className: 'dcc-row', role: 'group', 'aria-label': '查看内容' },
           ...ARTIFACTS.map(([value, label]) => h(Button, { key: value, size: 'sm', variant: artifact === value ? 'primary' : 'ghost',
             'aria-pressed': artifact === value, onClick: () => setArtifact(value) }, label))),
-        h('small', null, `任务编号：${jobId}。${pending ? '' : readable ? '已读完报告。' : '原文每页最多 8000 字符，可翻页查看。'}`),
+        h('small', null, `任务编号：${jobId}。${pending || missing ? '' : readable ? '已读完报告。' : '原文每页最多 8000 字符，可翻页查看。'}`),
         document?.tooLarge ? h('small', null, '报告超过 262144 字符，仅提供原文分页。') : null,
-        document && !pending && !document.report && !document.tooLarge && artifact === 'report' ? h('small', null, '这份报告不支持易读视图，以下显示原文。') : null,
+        document && !pending && !missing && !document.report && !document.tooLarge && artifact === 'report' ? h('small', null, '这份报告不支持易读视图，以下显示原文。') : null,
         h(Message, { text: error, error: true }),
         loading ? h('p', { role: 'status' }, '正在读取报告…') : null,
         pending ? h('p', { role: 'status', 'data-dcc-report-pending': true }, '这个任务还在运行，报告会在任务结束后生成。') : null,
+        missing && !onSelftestMissing ? h('p', { role: 'status', 'data-dcc-report-skipped': true }, '这一单没有报告内容，已跳过。') : null,
         readable ? h(ReadableReport, { report: document.report, acceptance: document.pages[0].acceptance, executor }) : page ? h('pre', { className: 'dcc-report', tabIndex: 0, 'aria-label': '本页报告全文' }, page.text || '这一页还没有输出。') : null,
         h('div', { className: 'dcc-row' },
           !readable && !pending ? h(Button, { size: 'sm', disabled: loading || pageIndex === 0, onClick: () => setPageIndex((v) => v - 1) }, '上一页') : null,
@@ -481,6 +499,7 @@ window.__ModuleLoader__.load({
       const [confirmJob, setConfirmJob] = useState(null);
       const [confirmApply, setConfirmApply] = useState(false);
       const [reportJob, setReportJob] = useState(null);
+      const [reportSkipped, setReportSkipped] = useState(false);
       const [revision, setRevision] = useState(0);
       const [overviewOpen, setOverviewOpen] = useState(false);
       const [overviewData, setOverviewData] = useState(null);
@@ -489,6 +508,8 @@ window.__ModuleLoader__.load({
       const life = useRef(null);
       const mutation = useRef(false);
       const generation = useRef(0);
+      const selftestCandidates = useRef(null);
+      const selftestCandidateIndex = useRef(0);
 
       useEffect(() => {
         const controller = new AbortController();
@@ -543,10 +564,20 @@ window.__ModuleLoader__.load({
       }, [filter, revision, jobOffset, search]);
 
       useEffect(() => {
-        if (!selftest || !['status', 'settings', 'jobs', 'prompt', 'attention'].every((key) => Object.hasOwn(errors, key))) return;
-        if (jobs?.jobs.length) setReportJob((jobs.jobs.find((job) => ['completed', 'failed', 'cancelled'].includes(job.execution_status || job.status)) || jobs.jobs[0]).job_id);
+        if (!selftest || selftestCandidates.current !== null || !['status', 'settings', 'jobs', 'prompt', 'attention'].every((key) => Object.hasOwn(errors, key))) return;
+        const list = jobs?.jobs || [];
+        const finished = list.filter((job) => ['completed', 'failed', 'cancelled'].includes(job.execution_status || job.status));
+        const others = list.filter((job) => !['completed', 'failed', 'cancelled'].includes(job.execution_status || job.status));
+        const candidates = [...finished, ...others];
+        selftestCandidates.current = candidates;
+        selftestCandidateIndex.current = 0;
+        if (candidates.length) setReportJob(candidates[0].job_id);
         else selftest.finish();
       }, [selftest, errors, jobs]);
+
+      useEffect(() => {
+        if (selftest && reportSkipped) selftest.finish();
+      }, [selftest, reportSkipped]);
 
       function selectJobPage(offsets) {
         generation.current += 1;
@@ -968,7 +999,20 @@ window.__ModuleLoader__.load({
           h(Message, { text: messages.rollback }), h(Message, { text: errors.rollback, error: true }),
           reportJob ? h(Report, { key: reportJob, jobId: reportJob, refreshKey: jobs,
             executor: pageJobs.find((job) => job.job_id === reportJob)?.engine === 'gemini' ? 'Gemini' : 'Codex',
-            onClose: () => setReportJob(null), selftest }) : null),
+            onClose: () => setReportJob(null),
+            onSelftestMissing: selftest ? () => {
+              const nextIndex = selftestCandidateIndex.current + 1;
+              const candidates = selftestCandidates.current || [];
+              if (nextIndex < candidates.length) {
+                selftestCandidateIndex.current = nextIndex;
+                setReportJob(candidates[nextIndex].job_id);
+              } else {
+                setReportJob(null);
+                setReportSkipped(true);
+              }
+            } : undefined,
+            selftest }) : null,
+          reportSkipped ? h('p', { role: 'status', 'data-dcc-report-skipped': true }, '最近任务均没有报告内容，已跳过报告检查。') : null),
 
         settings?.gemini ? h('section', { 'aria-label': 'Gemini 写作记录' }, h('h3', null, 'Gemini 写作记录'),
           h(Message, { text: errors.gemini, error: true }),
@@ -1132,10 +1176,12 @@ window.__ModuleLoader__.load({
 
     let dockSlotRegistered = false;
     let dockSlotError = null;
+    const mountedDocksMap = new Map();
 
     function collectLiveDock(excludeNodes = []) {
       const liveMountedSessionIds = [];
       const liveIntentCounts = {};
+      let overviewButton = false;
       if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
         for (const el of Array.from(document.querySelectorAll('[data-dcc-intents-dock]'))) {
           if (excludeNodes.some((ex) => ex && (ex === el || (typeof ex.contains === 'function' && ex.contains(el))))) continue;
@@ -1147,13 +1193,39 @@ window.__ModuleLoader__.load({
           liveIntentCounts[sid] = rawCount !== null && rawCount !== undefined && /^\d+$/.test(String(rawCount))
             ? Number(rawCount)
             : chips;
+          if (!overviewButton) {
+            const hasByClass = (typeof el.querySelector === 'function' && Boolean(el.querySelector('.dcc-intents-all-btn'))) ||
+              (typeof el.querySelectorAll === 'function' && Array.from(el.querySelectorAll('.dcc-intents-all-btn') || []).length > 0);
+            const hasByButton = !hasByClass && typeof el.querySelectorAll === 'function' &&
+              Array.from(el.querySelectorAll('button') || []).some((btn) =>
+                String(btn?.textContent ?? '').trim() === '全部' ||
+                (typeof btn?.getAttribute === 'function' && btn.getAttribute('aria-label') === '查看全部项目总览'));
+            if (hasByClass || hasByButton) overviewButton = true;
+          }
         }
+      }
+      const mountedDocks = Array.from(mountedDocksMap.entries(), ([sessionId, intentCount]) => ({
+        sessionId,
+        intentCount: Number.isSafeInteger(intentCount) ? Math.min(999, Math.max(0, intentCount)) : 0,
+      })).slice(0, 50);
+      const documentVisible = typeof document !== 'undefined' && document.visibilityState === 'visible';
+      let documentFocused = false;
+      try {
+        if (typeof document !== 'undefined' && typeof document.hasFocus === 'function') {
+          documentFocused = Boolean(document.hasFocus());
+        }
+      } catch (_) {
+        documentFocused = false;
       }
       return {
         slotRegistered: dockSlotRegistered,
         ...(dockSlotError ? { slotError: dockSlotError } : {}),
         liveMountedSessionIds,
         liveIntentCounts,
+        mountedDocks,
+        documentVisible,
+        documentFocused,
+        overviewButton,
       };
     }
 
@@ -1166,6 +1238,7 @@ window.__ModuleLoader__.load({
       };
       const report = node.querySelector('.dcc-readable');
       const titles = Array.from(report?.querySelectorAll('h4') || [], (item) => item.textContent);
+      const reportSkipped = Boolean(node.querySelector('[data-dcc-report-skipped]'));
       return {
         settingsRegistered: true,
         sections: Object.fromEntries(['运行状态', '常用设置', '最近任务', '规划提示词'].map((title) => [title, headings.includes(title)])),
@@ -1174,6 +1247,7 @@ window.__ModuleLoader__.load({
         report: { opened: !!node.querySelector('[data-dcc-report]'), summary: titles.includes('概述'),
           criteria: titles.some((title) => title.startsWith('逐条验收')),
           ...(node.querySelector('[data-dcc-report-pending]') ? { note: '报告尚未生成（任务运行中）' } : {}),
+          ...(reportSkipped ? { skipped: true, note: 'skipped（最近任务没有报告内容）' } : {}),
           firstCriterion: Array.from(report?.querySelector('ol > li')?.textContent || '').slice(0, 80).join('') },
         http,
         errors: [...new Set([...errors, ...Array.from(node.querySelectorAll('.dcc-error'), (item) => item.textContent)])]
@@ -2431,6 +2505,14 @@ window.__ModuleLoader__.load({
         ? expandedState.value : readIntentExpanded(sessionId, storage);
 
       useEffect(() => {
+        if (selftest || !sessionId) return undefined;
+        mountedDocksMap.set(sessionId, activeIntents.length);
+        return () => {
+          mountedDocksMap.delete(sessionId);
+        };
+      }, [selftest, sessionId, activeIntents.length]);
+
+      useEffect(() => {
         if (!activeIntents.length || expanded) return undefined;
         const el = barRef.current;
         if (!el) return undefined;
@@ -2556,7 +2638,7 @@ window.__ModuleLoader__.load({
     }
 
     return { apply, Panel, Status, ReadableReport, Report, parseReport, loadReport, settingsPatch, pendingPatch, REPORT_LIMIT,
-      collectSelftest, runSelftest, startSelftests,
+      collectSelftest, collectLiveDock, runSelftest, startSelftests,
       INTENT_POLL_MS, INTENT_EXPANDED_STORAGE_KEY, INTENT_STATE_META, OVERVIEW_STATE_META, DOCK_CSS, OVERVIEW_CSS,
       intentStateMeta, intentStateLabel, overviewStateMeta, overviewStateLabel, summarizeProjectCounts,
       sortIntents, textUnits, truncateByUnits, buildCollapsedIntents,

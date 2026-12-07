@@ -2094,4 +2094,242 @@ test('runSelftest reports dock.slotRegistered, live [data-dcc-intents-dock] coun
   assert.equal(resEmpty.dock.probeSessionId, 'session-probe-empty');
   assert.equal(resEmpty.dock.probeMounted, false);
   assert.equal(resEmpty.dock.probeIntentCount, 0);
+  assert.deepEqual(plain(resEmpty.dock.mountedDocks), [], 'offscreen probe must not appear in mountedDocks');
+});
+
+test('mountedDocks records 0-intent IntentsDock instances, updates count, deletes on unmount, and ignores offscreen selftest probes', async (t) => {
+  let intents = [];
+  const doc = { visibilityState: 'visible', hasFocus: () => true, querySelectorAll: () => [] };
+  const host = clientHost((reqPath) => {
+    if (reqPath.startsWith('/session/intents?session_id=')) {
+      const sid = decodeURIComponent(reqPath.split('session_id=')[1]);
+      return { session_id: sid, intents };
+    }
+    return {};
+  }, { document: doc });
+  t.after(() => host.dispose());
+
+  // 1) Mount live IntentsDock with 0 intents: renders null, but mountedDocks records intentCount: 0
+  host.mount(host.exports.IntentsDock, { sessionId: 'sess-zero' });
+  await host.flush();
+  assert.equal(host.tree, null, '0-intent dock still returns null');
+  let live = host.exports.collectLiveDock();
+  assert.deepEqual(plain(live.mountedDocks), [{ sessionId: 'sess-zero', intentCount: 0 }]);
+  assert.equal(live.documentVisible, true);
+  assert.equal(live.documentFocused, true);
+  assert.equal(live.overviewButton, false);
+
+  // 2) When intents arrive, mountedDocks updates intentCount
+  intents = [
+    { id: 'I1', tag: '目的甲', state: 'running', state_label: '执行中' },
+    { id: 'I2', tag: '目的乙', state: 'queued', state_label: '排队' },
+  ];
+  host.poll();
+  await host.flush();
+  assert.notEqual(host.tree, null);
+  live = host.exports.collectLiveDock();
+  assert.deepEqual(plain(live.mountedDocks), [{ sessionId: 'sess-zero', intentCount: 2 }]);
+
+  // 3) Visibility and focus reflect document state
+  doc.visibilityState = 'hidden';
+  doc.hasFocus = () => false;
+  live = host.exports.collectLiveDock();
+  assert.equal(live.documentVisible, false);
+  assert.equal(live.documentFocused, false);
+
+  // 4) Unmount removes the entry from mountedDocks
+  host.dispose();
+  live = host.exports.collectLiveDock();
+  assert.deepEqual(plain(live.mountedDocks), []);
+
+  // 5) Offscreen probe instance (with selftest flag) is never recorded in mountedDocks
+  const probeHost = clientHost((reqPath) => {
+    if (reqPath.startsWith('/session/intents?session_id=')) {
+      return { session_id: 'sess-probe-only', intents: [{ id: 'I1', tag: '探针', state: 'running' }] };
+    }
+    return {};
+  }, { document: { visibilityState: 'visible', hasFocus: () => true, querySelectorAll: () => [] } });
+  t.after(() => probeHost.dispose());
+  let probeDone = 0;
+  probeHost.mount(probeHost.exports.IntentsDock, {
+    sessionId: 'sess-probe-only',
+    selftest: {
+      finish: () => { probeDone += 1; },
+      read: async () => ({ session_id: 'sess-probe-only', intents: [{ id: 'I1', tag: '探针', state: 'running' }] }),
+    },
+  });
+  await probeHost.flush();
+  assert.equal(probeDone, 1);
+  assert.deepEqual(plain(probeHost.exports.collectLiveDock().mountedDocks), []);
+});
+
+test('collectLiveDock detects overviewButton on live mounted docks and ignores excluded or buttonless docks', () => {
+  const dockWithClass = {
+    getAttribute: (name) => (name === 'data-dcc-intents-dock' ? 'sess-a' : name === 'data-dcc-intent-count' ? '1' : null),
+    querySelector: (sel) => (sel === '.dcc-intents-all-btn' ? { textContent: '全部' } : null),
+    querySelectorAll: (sel) => (sel === '.dcc-intent-chip' ? [{}] : []),
+  };
+  const dockWithTextButton = {
+    getAttribute: (name) => (name === 'data-dcc-intents-dock' ? 'sess-b' : name === 'data-dcc-intent-count' ? '1' : null),
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === 'button' ? [{ textContent: '全部' }] : sel === '.dcc-intent-chip' ? [{}] : []),
+  };
+  const dockWithoutButton = {
+    getAttribute: (name) => (name === 'data-dcc-intents-dock' ? 'sess-c' : name === 'data-dcc-intent-count' ? '1' : null),
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === 'button' ? [{ textContent: '展开' }] : sel === '.dcc-intent-chip' ? [{}] : []),
+  };
+
+  let elements = [dockWithClass];
+  const host = clientHost(undefined, {
+    document: {
+      visibilityState: 'visible',
+      hasFocus: () => true,
+      querySelectorAll: (sel) => (sel === '[data-dcc-intents-dock]' ? elements : []),
+    },
+  });
+  assert.equal(host.exports.collectLiveDock().overviewButton, true, 'detects .dcc-intents-all-btn');
+  assert.equal(host.exports.collectLiveDock([dockWithClass]).overviewButton, false, 'ignores excluded offscreen dock');
+
+  elements = [dockWithTextButton];
+  assert.equal(host.exports.collectLiveDock().overviewButton, true, 'detects button by text 全部');
+
+  elements = [dockWithoutButton];
+  assert.equal(host.exports.collectLiveDock().overviewButton, false, 'returns false when overview button is absent');
+
+  elements = [];
+  assert.equal(host.exports.collectLiveDock().overviewButton, false, 'returns false when no live dock exists');
+});
+
+test('selftest skips missing report errors by falling back to an earlier job, or marks report skipped when none have reports', async (t) => {
+  const missingMsg = '这一单没有这份内容，任务没有写出它（例如在出报告前就结束了）。请改看其他内容，如“错误日志”或“任务书与验收”。';
+
+  // 1) Fallback to an earlier job when the newest job has no report
+  {
+    const service = panelService();
+    const jobs = [
+      { job_id: 'job-missing-1', title: 'failed early', status: 'failed', execution_status: 'failed', started_at: 2 },
+      { job_id: 'job-good-2', title: 'completed ok', status: 'completed', execution_status: 'completed', started_at: 1 },
+    ];
+    let finished = 0;
+    const selftest = {
+      finish: () => { finished += 1; },
+      read: async (reqPath) => {
+        if (reqPath.startsWith('/jobs')) return { total: jobs.length, jobs };
+        return service.handle(reqPath);
+      },
+    };
+    const panelHost = clientHost(undefined, { navigator: { userAgent: 'test' }, location: { origin: 'http://test' } });
+    t.after(() => panelHost.dispose());
+    panelHost.mount(panelHost.exports.Panel, { selftest });
+    await panelHost.flush();
+
+    const findReportEl = () => panelHost.tree.children.flatMap((n) => n?.children || []).find((n) => n?.type === panelHost.exports.Report);
+    let reportEl = findReportEl();
+    assert.equal(reportEl.props.jobId, 'job-missing-1');
+    assert.equal(typeof reportEl.props.onSelftestMissing, 'function');
+
+    // Simulate Report mounting for job-missing-1 and getting missing-report 404
+    const missingReportHost = clientHost();
+    t.after(() => missingReportHost.dispose());
+    missingReportHost.mount(missingReportHost.exports.Report, {
+      ...reportEl.props,
+      selftest: {
+        finish: selftest.finish,
+        read: async () => { throw Object.assign(new Error(missingMsg), { status: 404 }); },
+      },
+    });
+    await missingReportHost.flush();
+    assert.equal(finished, 0, 'must not finish yet when falling back to an earlier job');
+    assert.equal(nodes(missingReportHost.tree).some((n) => n.props?.className === 'dcc-error'), false, 'missing report must not render .dcc-error in selftest');
+
+    await panelHost.flush();
+    reportEl = findReportEl();
+    assert.equal(reportEl.props.jobId, 'job-good-2', 'Panel must advance to the earlier job');
+
+    // Simulate Report mounting for job-good-2 and succeeding
+    const goodReportHost = clientHost(undefined, { navigator: { userAgent: 'test' }, location: { origin: 'http://test' } });
+    t.after(() => goodReportHost.dispose());
+    goodReportHost.mount(goodReportHost.exports.Report, {
+      ...reportEl.props,
+      selftest: {
+        finish: selftest.finish,
+        read: reportReader(JSON.stringify(sample()), []),
+      },
+    });
+    await goodReportHost.flush();
+    assert.equal(finished, 1);
+    const collected = goodReportHost.exports.collectSelftest(renderedNode(goodReportHost.tree), [], [], false);
+    assert.deepEqual(plain(collected.errors), []);
+    assert.equal(collected.report.opened, true);
+    assert.equal(collected.report.summary, true);
+    assert.equal(collected.report.criteria, true);
+    assert.equal(collected.report.skipped, undefined);
+  }
+
+  // 2) All jobs missing report -> skip step cleanly, mark report.skipped, zero errors
+  {
+    const service = panelService();
+    const jobs = [
+      { job_id: 'job-miss-a', title: 'miss a', status: 'failed', execution_status: 'failed', started_at: 2 },
+      { job_id: 'job-miss-b', title: 'miss b', status: 'cancelled', execution_status: 'cancelled', started_at: 1 },
+    ];
+    let finished = 0;
+    const selftest = {
+      finish: () => { finished += 1; },
+      read: async (reqPath) => (reqPath.startsWith('/jobs') ? { total: jobs.length, jobs } : service.handle(reqPath)),
+    };
+    const panelHost = clientHost(undefined, { navigator: { userAgent: 'test' }, location: { origin: 'http://test' } });
+    t.after(() => panelHost.dispose());
+    panelHost.mount(panelHost.exports.Panel, { selftest });
+    await panelHost.flush();
+
+    const findReportEl = () => panelHost.tree.children.flatMap((n) => n?.children || []).find((n) => n?.type === panelHost.exports.Report);
+    // Miss job-miss-a
+    let reportEl = findReportEl();
+    assert.equal(reportEl.props.jobId, 'job-miss-a');
+    reportEl.props.onSelftestMissing('job-miss-a');
+    await panelHost.flush();
+    assert.equal(finished, 0);
+
+    // Miss job-miss-b -> exhausted all jobs -> skip and finish
+    reportEl = findReportEl();
+    assert.equal(reportEl.props.jobId, 'job-miss-b');
+    reportEl.props.onSelftestMissing('job-miss-b');
+    await panelHost.flush();
+    assert.equal(findReportEl(), undefined);
+    assert.equal(finished, 1, 'selftest finishes once all candidates are exhausted');
+
+    const collected = panelHost.exports.collectSelftest(renderedNode(panelHost.tree), [], [], false);
+    assert.deepEqual(plain(collected.errors), []);
+    assert.equal(collected.report.opened, false);
+    assert.equal(collected.report.skipped, true);
+    assert.match(collected.report.note, /skipped/);
+  }
+
+  // 3) Standalone Report with selftest and missing report skips without error; normal Report still shows alert
+  {
+    let finished = 0;
+    const stHost = clientHost(undefined, { navigator: { userAgent: 'test' }, location: { origin: 'http://test' } });
+    t.after(() => stHost.dispose());
+    stHost.mount(stHost.exports.Report, {
+      jobId: 'job-miss-solo',
+      selftest: {
+        finish: () => { finished += 1; },
+        read: async () => { throw Object.assign(new Error(missingMsg), { status: 404 }); },
+      },
+    });
+    await stHost.flush();
+    assert.equal(finished, 1);
+    const collected = stHost.exports.collectSelftest(renderedNode(stHost.tree), [], [], false);
+    assert.deepEqual(plain(collected.errors), []);
+    assert.equal(collected.report.skipped, true);
+    assert.match(collected.report.note, /skipped/);
+
+    const normalHost = clientHost(() => ({ error: missingMsg }));
+    t.after(() => normalHost.dispose());
+    normalHost.mount(normalHost.exports.Report, { jobId: 'job-miss-solo' });
+    await normalHost.flush();
+    assert.equal(nodes(normalHost.tree).some((n) => n.props?.role === 'alert'), true, 'non-selftest UI still shows the error message');
+  }
 });
