@@ -2,6 +2,13 @@
 
 [English](#english)
 
+`0.9.261` 主检出写保护加固、跨仓写入拦截与写入单前后主检出审计：
+- 跨仓写入拦截（`findCrossRepoMainCheckoutWrite` / `rejectCrossRepoMainCheckoutWrite`）：写入单（`write=true`）的 `scope` / `writable_roots` / `required_writes` 任意一项落在另一个已配置 `worktree.repos` 仓，或在当前 `cwd` 已处于对话 worktree/槽位内时直接指向该仓主检出本身，派单前直接拒绝并明确指引“要改那个仓，请另派一张 `cwd` 设为该仓的写入单（它会在该仓自己的 worktree 里做、按目的合并）”；复用 `resolveRealPath`/`sameRealPath`/`withinReal` 兼容 Windows 大小写、`/mnt/<盘>`、8.3 短路径、符号链接与尾斜杠；不影响只读单。
+- 主检出 git 写保护补漏（`mainRepoGitWrite` / `rejectMainRepoGitWrite`）：改用 shell 分句分词与完整 git 全局选项解析，识别 `--no-optional-locks`、`-c k=v`、多个 `-C`、`--git-dir`、`--work-tree`、`--literal-pathspecs` 等全局选项后的写子命令（含 `stash`、`checkout`、`reset`、`restore`、`clean`、`switch`、`merge`、`rebase`、`commit`、`add`、`rm`、`mv`、`apply`、`am`、`cherry-pick`、`update-index` 等）及 `cd`/`Set-Location`/`sl`/`pushd` 链式命令，并覆盖所有已配置仓的主检出路径。
+- 写入单前后主检出审计（兜底，不阻断）：每张写入单启动前对所有已配置仓主检出只读采集 `HEAD`、`stash` 数、未提交文件清单及脏文件内容哈希（仅算脏文件、开销小，并持久化至 `main-checkout-audit.json`），结束时再次比对；有差异时在结果写入 `main_checkout_touched`、记入 `merge-health.json`（非阻断 `warning`，在目的栏与项目总览可见），并在回执提醒规划器“本单期间这些主检出文件发生了变化，可能是越界写入；不要再动主检出，请告诉用户”（中性表述，不自动回滚或改动任何文件）。
+- “等你”时禁止自救与多目的拆分提示词：更新 `checkout_dirty_overlap` / `staged_changes` 合并回执、`PLANNER_WORKFLOW`、`codex_intent` 说明与 `docs/planner-intents.md`，明确目的转为“等你”时严禁修改/stash/checkout/提交主检出或通过 `git worktree list` 绕过，应停下告知用户由用户处理后插件每 2 分钟自动重试合并；同时明确一句话里有两件能各自独立完成的事（如“新建 A 文件，另外改 B 配置”）即使未写“目的 1/2”也要开两个目的。
+- 只读排查主检出保留原 `cwd`（`isMainCheckoutInspectionTask`）：`write=false` 只读单当调用方显式传 `cwd` 指向主检出且任务明确查看主检出状态/脏改动时，保留原 `cwd` 不改写进对话 worktree。
+
 `0.9.260` 修复自身工作目录位于主仓被忽略普通目录内时误触发整锁（PR #216）：
 - 窄豁免判定与 JS/runner 统一：当对话工作目录（`R = realpath(cwd)`）严格位于主仓某个被忽略的真实普通目录 `T`（非 junction/symlink，且 `R` 不在 `conv_wt` 内）之下，且所有写入范围（`scope` / `writable_roots`）以 `R` 为基准解析物理路径（含逐级展开已存在祖先 `realpath` 与折叠 `..`）后全部位于 `R` 之内时，不再因共享被忽略目录触发 `worktree_lock_all` 整锁；JS 端（`worktree.mjs:evaluateOwnIgnoredDirExemption`）与 Python runner 端（`runner/codex_runner.py:_own_ignored_dir_exempt`）保持完全同口径，并在 WSL `/mnt/<盘符>/` 下统一大小写折叠规则（保留 `cwd` 原始大小写构造路径），确保含大写字母目录两边判定一致；不满足条件（如仓库根写入、逃逸至同级 worktree 或目标为符号链接/junction）时仍保持整锁。
 - 派单判定性能优化：`sharedIgnoredOverlap` 先做词法短路，`R` 与 `T` 的 `realpath` 每次派单最多计算一次，遍历 slot links 时零 `realpath` 系统调用，显著降低派单判定耗时（541 条 links 实测中位数由 4.14ms / 3.05ms 降至 1.55ms / 0.60ms）。
@@ -462,6 +469,13 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.261` Main checkout write guard hardening, cross-repo write rejection, and before/after main checkout audit:
+- Cross-repo write rejection (`findCrossRepoMainCheckoutWrite` / `rejectCrossRepoMainCheckoutWrite`): rejects write dispatches (`write=true`) before start if any `scope` / `writable_roots` / `required_writes` entry targets another configured `worktree.repos` repo (or directly targets a repo's main checkout when `cwd` is already inside a worktree/slot), instructing the planner to dispatch a separate write job with `cwd` set to that repo; handles Windows case folding, `/mnt/<drive>`, 8.3 short paths, symlinks, and trailing slashes via `resolveRealPath`/`sameRealPath`/`withinReal`; leaves read-only jobs unaffected.
+- Hardened main checkout git write guard (`mainRepoGitWrite` / `rejectMainRepoGitWrite`): parses git global options (`--no-optional-locks`, `-c k=v`, multiple `-C`, `--git-dir`, `--work-tree`, `--literal-pathspecs`, etc.) and `cd`/`Set-Location`/`sl`/`pushd` chains across all configured repos, blocking `stash`, `checkout`, `reset`, `restore`, `clean`, `switch`, `merge`, `rebase`, `commit`, `add`, `rm`, `mv`, `apply`, `am`, `cherry-pick`, `update-index`, etc.
+- Non-blocking before/after main checkout audit (`snapshotMainCheckouts` / `diffMainCheckoutSnapshots`): captures read-only `HEAD`, stash count, dirty file list, and dirty-file SHA-256 hashes across all configured repos before each write job starts and compares on completion; on any diff, attaches `main_checkout_touched` to the result, records a non-blocking `warning` in `merge-health.json` (surfaced in both the intent dock and workspace overview), and appends a concurrent-safe reminder to the planner receipt without ever rolling back or touching any files.
+- Forbid self-rescue on `waiting_user` (`checkout_dirty_overlap`) and split independent tasks into separate intents: updated merge receipts, `PLANNER_WORKFLOW`, `codex_intent` description, and `docs/planner-intents.md`.
+- Preserve explicit main-checkout `cwd` for read-only inspection jobs (`isMainCheckoutInspectionTask`): when `write=false`, `args.cwd` explicitly targets the main checkout, and the task inspects main checkout status/dirty state, keep the original `cwd` instead of relocating into the conversation worktree.
 
 `0.9.260` Fix false-positive full worktree lock when own cwd lives under a regular ignored directory (PR #216):
 - Narrow exemption unified across JS and runner: when a session's `R = realpath(cwd)` lies strictly beneath a real (non-junction/non-symlink) ignored directory `T` in the main repo (with `R` outside `conv_wt`), and all `scope` / `writable_roots` entries resolve physically within `R` (resolving existing ancestors' `realpath` before folding `..`), dispatch no longer triggers `worktree_lock_all`; `worktree.mjs:evaluateOwnIgnoredDirExemption` and `runner/codex_runner.py:_own_ignored_dir_exempt` share the exact same rule, including consistent WSL `/mnt/<drive>/` case-folding for uppercase ignored directories; non-qualifying cases (repo-root writes, sibling worktree escapes, symlink/junction targets) still lock all.

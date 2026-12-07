@@ -2244,6 +2244,7 @@ window.__ModuleLoader__.load({
           const jobsText = formatJobCounts(intent.job_counts);
           const deps = Array.isArray(intent.depends_on) ? intent.depends_on.filter((d) => typeof d === 'string' && d.trim()) : [];
           const verbatims = Array.isArray(intent.verbatim) ? intent.verbatim.filter((v) => v && typeof v === 'object') : [];
+          const warnings = Array.isArray(intent.warnings) ? intent.warnings.filter((w) => w && typeof w.message === 'string' && w.message.trim()) : [];
           return h('article', { key: intent.id || `intent-${idx}`, className: `dcc-intent-item dcc-tone-${meta.tone}` },
             h('div', { className: 'dcc-intent-head' },
               h('div', { className: 'dcc-intent-title' },
@@ -2254,6 +2255,7 @@ window.__ModuleLoader__.load({
                 h('span', { 'aria-hidden': 'true' }, meta.icon),
                 h('span', null, label))),
             jobsText ? h('div', { className: 'dcc-intent-meta' }, `任务：${jobsText}`) : null,
+            ...warnings.map((w, wi) => h('div', { key: `warn-${wi}`, className: 'dcc-ov-intent-reason dcc-tone-warn', 'data-dcc-intent-warning': w.reason || 'warning' }, `⚠ ${w.message}`)),
             verbatims.length
               ? h('ul', { className: 'dcc-intent-verbatims', 'aria-label': '用户原话' },
                 ...verbatims.map((v, vi) => {
@@ -2316,6 +2318,10 @@ window.__ModuleLoader__.load({
                   ? conv.waiting_reason.trim()
                   : (conv?.status === 'waiting' && !hasWaitingIntent ? '等待你确认或回复' : '');
                 const convWaitingNote = !hasWaitingIntent && convWaitingReason ? `等你：${convWaitingReason}` : '';
+                const convMainCheckoutWarn = Array.isArray(conv?.merge_health?.issues)
+                  ? conv.merge_health.issues.find((x) => x?.reason === 'main_checkout_touched' && typeof x?.message === 'string' && x.message.trim())
+                  : (conv?.merge_health?.reason === 'main_checkout_touched' && typeof conv?.merge_health?.message === 'string' && conv.merge_health.message.trim()
+                      ? conv.merge_health : null);
                 const fallbackNote = !intents.length
                   ? (convWaitingNote
                       || (conv?.merge_health && conv.merge_health.status && conv.merge_health.status !== 'ok' && conv.merge_health.message
@@ -2334,6 +2340,9 @@ window.__ModuleLoader__.load({
                   intents.length && convWaitingNote
                     ? h('div', { className: 'dcc-ov-intent-reason dcc-tone-warn', 'data-dcc-ov-conv-waiting': 'true' }, convWaitingNote)
                     : null,
+                  intents.length && convMainCheckoutWarn
+                    ? h('div', { className: 'dcc-ov-intent-reason dcc-tone-warn', 'data-dcc-ov-main-checkout-warn': 'true' }, `⚠ ${convMainCheckoutWarn.message}`)
+                    : null,
                   intents.length
                     ? h('ul', { className: 'dcc-ov-intent-list', 'aria-label': `${convTitle} 的目的清单` },
                         ...intents.map((intent, ii) => {
@@ -2346,6 +2355,9 @@ window.__ModuleLoader__.load({
                                 ? intent.reason.trim()
                                 : (intent.state === 'waiting_user' ? '等待你确认或回复' : '任务或合并受阻，需检查'))
                             : '';
+                          const intentWarnings = Array.isArray(intent?.warnings)
+                            ? intent.warnings.filter((w) => w && typeof w.message === 'string' && w.message.trim())
+                            : [];
                           return h('li', { key: intent?.id || `intent-${ii}`, className: `dcc-ov-intent-row dcc-tone-${meta.tone}` },
                             h('div', { className: 'dcc-ov-intent-main' },
                               intent?.id ? h('span', { className: 'dcc-intent-id' }, intent.id) : null,
@@ -2354,7 +2366,8 @@ window.__ModuleLoader__.load({
                                 h('span', { 'aria-hidden': 'true' }, meta.icon),
                                 h('span', null, label)),
                               updatedText ? h('time', { className: 'dcc-ov-intent-time', dateTime: typeof intent?.updated_at === 'string' ? intent.updated_at : undefined }, updatedText) : null),
-                            reasonText ? h('div', { className: 'dcc-ov-intent-reason' }, `原因：${reasonText}`) : null);
+                            reasonText ? h('div', { className: 'dcc-ov-intent-reason' }, `原因：${reasonText}`) : null,
+                            ...intentWarnings.map((w, wi) => h('div', { key: `ov-warn-${wi}`, className: 'dcc-ov-intent-reason dcc-tone-warn', 'data-dcc-ov-intent-warning': w.reason || 'warning' }, `⚠ ${w.message}`)));
                         }))
                     : h('div', { className: 'dcc-ov-empty' }, fallbackNote || '暂无目的记录'));
               })));

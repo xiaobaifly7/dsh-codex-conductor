@@ -42,11 +42,11 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
 const {
   repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
   acquireJobWorktree, auditIntentCommits, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, BROKEN_SLOT_VERIFY_CACHE_TTL_MS,
-  checkSharedIgnoredScope, checkSlotOwnership, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, countSlotFilesUpTo, ensureIntentBranch,
-  findJunctionEscapes, formatOwnershipBlock, getRawFs, gitRun, intentBranchName, isDotGitConfirmedMissing, isOrphanRegisteredSlot, jobWorktreeStatus,
+  checkSharedIgnoredScope, checkSlotOwnership, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, countSlotFilesUpTo, diffMainCheckoutSnapshots, ensureIntentBranch,
+  findCrossRepoMainCheckoutWrite, findJunctionEscapes, formatOwnershipBlock, getRawFs, gitRun, intentBranchName, isDotGitConfirmedMissing, isMainCheckoutInspectionTask, isOrphanRegisteredSlot, jobWorktreeStatus,
   listIntentBranches, listRegisteredJobWorktrees, mergeIntentToMain, mergeJobToConv, mergeJobToIntent,
   pruneStaleJunctions, rawFs, rawFsp, rawFsStatus, readSlotOwnerMarker, realPathKey, recycleJobWorktree, removeSlotOwnerMarker, resolveRealPath, sameRealPath,
-  slotState, syncIgnored, verifyBrokenSlotContent, withinReal, writeSlotOwnerMarker,
+  slotState, snapshotMainCheckouts, syncIgnored, verifyBrokenSlotContent, withinReal, writeSlotOwnerMarker,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const currentRawFs = () => getRawFs?.().fs ?? rawFs;
 const currentRawFsp = () => getRawFs?.().fsp ?? rawFsp;
@@ -1111,6 +1111,8 @@ const PLANNER_WORKFLOW = `## 并行派单与核验
 
 - 派写入单前，本对话还没有目的就先调用 codex_intent(action="open") 引用用户原话；旧分支还有未合并改动时，先把旧单结案合并，再开新目的。
 - 用户提出新需求或新一批目标时开新目的，不复用已完成的旧目的。
+- 一句话里有两件及以上能各自独立完成的事（如“新建 A 文件，另外改 B 配置”），即使用户没说“目的 1/2”，也要分别调用 codex_intent(action="open") 开多个目的，避免一件事受阻连带卡住另一件。
+- 目的因主检出未提交改动与合并重叠（checkout_dirty_overlap）等原因转为“等你”（waiting_user）时，严禁修改、stash、checkout、reset、clean 或提交主检出里的文件，严禁用 git worktree list 等方式找主仓路径去改；必须停下告诉用户哪些文件挡住了哪个目的，请用户自己提交或处理，处理后插件每 2 分钟自动重试合并。
 - 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
 - 执行单结束后，按复核规则确需核验时，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；must_verify、安全与数据完整性等强制核验仍须完成。回执标明「风险分级跳过核验」时，不手动补派 codex_verify，核对报告无误后直接用 codex_review 结案。普通条目证据充分时可直接用 codex_review 记录。不等核验结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。下一单用到上一单的结果时，在任务书里写明上一单的任务号或产物路径（或用 builds_on 声明），这样派出的单记为建立在未验收任务之上，最多叠 2 层；互不相关的单不受层数限制。
 - 核验判 not_met 或记 needs_changes 时，先用 codex_continue 返工原单，再看回执列出的下游任务是否用到了受影响的内容：用到的等原单返工通过后重新核验，没用到的在它的 codex_review notes 写「upstream:原单任务号: 理由」（不必等原单返工结束）。向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
@@ -2507,6 +2509,132 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const intentStore = createIntentStore(stateDirectory, { logger: ctx.logger });
   const autoResolveStore = createAutoResolveStore(stateDirectory, { logger: ctx.logger });
   const mergeHealthStore = createMergeHealthStore(stateDirectory, { logger: ctx.logger });
+  const mainCheckoutAuditFile = stateDirectory ? path.join(stateDirectory, 'main-checkout-audit.json') : '';
+  const mainCheckoutBeforeSnapshots = new Map();
+  const mainCheckoutAuditResults = new Map();
+  const pendingMainCheckoutAudits = new Map();
+  const MAIN_CHECKOUT_AUDIT_MAX_ENTRIES = 200;
+
+  function readMainCheckoutAuditStore() {
+    if (!mainCheckoutAuditFile || !existsSync(mainCheckoutAuditFile)) {
+      return { version: 1, before: {}, results: {} };
+    }
+    try {
+      const raw = JSON.parse(readFileSync(mainCheckoutAuditFile, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        return {
+          version: 1,
+          before: raw.before && typeof raw.before === 'object' ? raw.before : {},
+          results: raw.results && typeof raw.results === 'object' ? raw.results : {},
+        };
+      }
+    } catch {}
+    return { version: 1, before: {}, results: {} };
+  }
+
+  function pruneAuditMap(obj, max = MAIN_CHECKOUT_AUDIT_MAX_ENTRIES) {
+    const keys = Object.keys(obj);
+    if (keys.length <= max) return obj;
+    const keep = keys.slice(-max);
+    const out = {};
+    for (const k of keep) out[k] = obj[k];
+    return out;
+  }
+
+  function writeMainCheckoutAuditStore(data) {
+    if (!mainCheckoutAuditFile) return;
+    try {
+      mkdirSync(path.dirname(mainCheckoutAuditFile), { recursive: true });
+      writeJsonAtomic(mainCheckoutAuditFile, {
+        version: 1,
+        before: pruneAuditMap(data.before || {}),
+        results: pruneAuditMap(data.results || {}),
+      });
+    } catch {}
+  }
+
+  function saveMainCheckoutBeforeSnapshot(jobId, snapshot) {
+    if (!jobId || !snapshot) return;
+    mainCheckoutBeforeSnapshots.set(jobId, snapshot);
+    if (mainCheckoutBeforeSnapshots.size > MAIN_CHECKOUT_AUDIT_MAX_ENTRIES) {
+      const oldest = mainCheckoutBeforeSnapshots.keys().next().value;
+      if (oldest) mainCheckoutBeforeSnapshots.delete(oldest);
+    }
+    if (!mainCheckoutAuditFile) return;
+    const data = readMainCheckoutAuditStore();
+    data.before[jobId] = snapshot;
+    writeMainCheckoutAuditStore(data);
+  }
+
+  function formatMainCheckoutTouchedLine(touched) {
+    if (!Array.isArray(touched) || !touched.length) return '';
+    const details = touched.map((item) => {
+      const parts = [];
+      const files = Array.isArray(item.files) ? item.files : [];
+      if (files.length) {
+        const shown = files.slice(0, 5).map((f) => {
+          const b = f.before_hash ? String(f.before_hash).slice(0, 8) : '无';
+          const a = f.after_hash ? String(f.after_hash).slice(0, 8) : '无';
+          return `${f.path}（${f.change}，${b}→${a}）`;
+        });
+        parts.push(`${shown.join('、')}${files.length > shown.length ? ` 等 ${files.length} 个文件` : ''}`);
+      }
+      if (item.head_changed) {
+        parts.push(`HEAD ${String(item.head_before || '无').slice(0, 8)}→${String(item.head_after || '无').slice(0, 8)}`);
+      }
+      if (item.stash_changed) {
+        parts.push(`stash ${item.stash_before ?? 0}→${item.stash_after ?? 0}`);
+      }
+      return `${item.repo}：${parts.join('；')}`;
+    });
+    return `主检出审计提醒：本单期间这些主检出文件发生了变化（${details.join(' | ')}），可能是越界写入（同时间段其他写入单或用户修改也会造成期间变化）；不要再动主检出，请告诉用户。`;
+  }
+
+  async function auditMainCheckoutForJob(value, exec) {
+    if (!cfg.worktree.repos.length || !value?.job_id) return null;
+    if (value.context?.write !== true || value.context?.verification_of) return null;
+    if (typeof snapshotMainCheckouts !== 'function' || typeof diffMainCheckoutSnapshots !== 'function') return null;
+    const jobId = value.job_id;
+    if (mainCheckoutAuditResults.has(jobId)) return mainCheckoutAuditResults.get(jobId);
+    if (pendingMainCheckoutAudits.has(jobId)) return pendingMainCheckoutAudits.get(jobId);
+
+    const run = (async () => {
+      const persisted = mainCheckoutAuditFile ? readMainCheckoutAuditStore() : null;
+      if (persisted?.results && Object.hasOwn(persisted.results, jobId)) {
+        const cached = persisted.results[jobId];
+        const touched = Array.isArray(cached?.touched) ? cached.touched : [];
+        const entry = { touched, line: formatMainCheckoutTouchedLine(touched) };
+        mainCheckoutAuditResults.set(jobId, entry);
+        return entry;
+      }
+      const before = mainCheckoutBeforeSnapshots.get(jobId) ?? persisted?.before?.[jobId] ?? null;
+      if (!before) return null;
+      const after = await snapshotMainCheckouts(cfg.worktree.repos).catch(() => null);
+      if (!after) return null;
+      const touched = diffMainCheckoutSnapshots(before, after);
+      const line = formatMainCheckoutTouchedLine(touched);
+      const entry = { touched, line };
+      mainCheckoutAuditResults.set(jobId, entry);
+      mainCheckoutBeforeSnapshots.delete(jobId);
+      if (mainCheckoutAuditFile) {
+        const nextData = readMainCheckoutAuditStore();
+        delete nextData.before[jobId];
+        nextData.results[jobId] = { at: new Date().toISOString(), touched };
+        writeMainCheckoutAuditStore(nextData);
+      }
+      if (touched.length) {
+        const owner = value.context?.owner ?? exec?.agent?.id ?? null;
+        const intentId = canonicalIntentId(value.context?.routing?.intent_id ?? value.context?.intent_id)
+          ?? (owner ? intentStore.resolveJobIntentId(owner, value, { aliases }) : null);
+        mergeHealthStore.recordMainCheckoutTouched?.(owner, jobId, intentId, touched);
+      }
+      return entry;
+    })().finally(() => {
+      pendingMainCheckoutAudits.delete(jobId);
+    });
+    pendingMainCheckoutAudits.set(jobId, run);
+    return run;
+  }
   const dagStore = cfg.dagDispatch.enabled
     ? createDagStore({ directory: stateDirectory, aliases, logger: ctx.logger, isDisposed: () => disposed })
     : null;
@@ -3732,6 +3860,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       codexQuota = Math.max(codexQuota, codexQuotaUntil(value.error, value.finished_at));
     }
     const terminal = ['completed', 'failed', 'cancelled'].includes(value.status) && !unknownState(value);
+    const mainAudit = terminal ? await auditMainCheckoutForJob(value, exec).catch(() => null) : null;
     const settled = terminal ? await settleJobWorktree(value, exec, { deliveredInReceipt: true }).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` })) : undefined;
     const blockLine = terminal && repeatBlockLine(value.repeat_guard?.blocks);
     const standingLine = terminal && repeatStandingLine(value.repeat_guard?.standing);
@@ -3747,9 +3876,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '',
       terminal ? geminiIdleSlotLine(exec?.signal) : '']);
     const next = parked && !['executor_lost', 'verification_tree_changed', 'provider_permanent'].includes(value.error_kind)
-      ? [parked.line] : [result.next, settled?.line, parked?.line];
-    const completed = settled?.line || notices.length || parked || blockLine || standingLine || fallback || downstream ? {
-      ...result, ...(parked ? { parked_review: parked.parked_review } : {}), ...(fallback ? { fallback: fallback.receipt } : {}),
+      ? [parked.line, mainAudit?.line] : [result.next, mainAudit?.line, settled?.line, parked?.line];
+    const completed = mainAudit?.touched?.length || settled?.line || notices.length || parked || blockLine || standingLine || fallback || downstream ? {
+      ...result,
+      ...(mainAudit?.touched?.length ? { main_checkout_touched: mainAudit.touched } : {}),
+      ...(parked ? { parked_review: parked.parked_review } : {}),
+      ...(fallback ? { fallback: fallback.receipt } : {}),
       next: [...next, blockLine, standingLine, ...notices, fallback?.line, downstream].filter(Boolean).join('\n') } : result;
     const finalized = value.context?.verification_of ? await withReviewSkeleton(completed, value, exec, reviewSource) : completed;
     const withDag = terminal && cfg.dagDispatch.enabled
@@ -4021,10 +4153,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       !rendered.includes('\n--- 验收说明 ---\n');
     let current;
     let settled;
+    let mainAudit;
     const maybePerJob = Boolean(jobWorktreesFile && (findSlotByJob(id) || findSlotByVerifyJob(id)));
-    if (auto || items.length || checkParked || needsSkeleton || maybePerJob || cfg.dagDispatch.enabled) {
+    const maybeMainAudit = Boolean(cfg.worktree.repos.length && (mainCheckoutBeforeSnapshots.has(id) || mainCheckoutAuditResults.has(id) || mainCheckoutAuditFile));
+    if (auto || items.length || checkParked || needsSkeleton || maybePerJob || maybeMainAudit || cfg.dagDispatch.enabled) {
       try {
         current = await conductor.waitJob(id, 0, exec?.signal);
+        if (current && ['completed', 'failed', 'cancelled'].includes(current.status)) {
+          mainAudit = await auditMainCheckoutForJob(current, exec).catch(() => null);
+          if (mainAudit?.line) lines.push(mainAudit.line);
+        }
         settled = current && ['completed', 'failed', 'cancelled'].includes(current.status)
           ? await settleJobWorktree(current, exec, { deliveredInReceipt: true }).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` }))
           : undefined;
@@ -4054,7 +4192,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     }
     if (parked) lines.push(parked.line);
-    const result = { ...value, ...(receipt ? { auto_verify: receipt.auto_verify } : {}),
+    const result = { ...value,
+      ...(mainAudit?.touched?.length ? { main_checkout_touched: mainAudit.touched } : {}),
+      ...(receipt ? { auto_verify: receipt.auto_verify } : {}),
       ...(parked ? { parked_review: parked.parked_review } : {}),
       rendered: [text, ...lines.filter(line => !text.includes(line))].join('\n') };
     const reviewed = needsSkeleton && current ? await withReviewSkeleton(result, withReport(current), exec) : result;
@@ -4715,6 +4855,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       } else if (placed?.parentSlotDeleted) {
         placedWorktree = placed;
         ({ args, cwd, originalTask } = placed);
+      } else if (args.write === true) {
+        rejectCrossRepoMainCheckoutWrite(args, cwd, { tool });
+        rejectMainRepoGitWrite(args, null, null, tool, { excludeSharedRepo: placed?.sharedRepo ?? null });
       }
     }
     // dispatchConsistency（writeContradictions）放行 guard.autoResolve：
@@ -5068,6 +5211,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           args = { ...args, task: `${previousRoundBrief(contParent)}\n\n## 本轮任务（规划端原文）\n${args.task}` };
         }
       }
+      const mainCheckoutBefore = (args.write === true && !verificationOf && cfg.worktree.repos.length && typeof snapshotMainCheckouts === 'function')
+        ? await snapshotMainCheckouts(cfg.worktree.repos).catch(() => null)
+        : null;
       const dispatchedAt = Date.now();
       try {
         guard.onStartAttempted?.();
@@ -5149,6 +5295,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (args.expect_blocked?.length) countCloseout(owner, 'expect_blocked_items', args.expect_blocked.length);
       }
       rememberDispatch(started.job_id, dispatchedAt);
+      if (mainCheckoutBefore && started.job_id) {
+        saveMainCheckoutBeforeSnapshot(started.job_id, mainCheckoutBefore);
+      }
       await guard.onStarted?.(started);
       if (cfg.plannerReads === 'products') rememberJob(started, owner);
     } finally {
@@ -6279,6 +6428,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             });
             continue;
           }
+          await auditMainCheckoutForJob(job, exec).catch(() => null);
           const settled = await settleJobWorktree(job, exec, { fromReconcile: true })
             .catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` }));
           const conflictNow = hasWorktreeConflictForJob(job.job_id, settled);
@@ -8399,13 +8549,42 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return p;
   }
 
-  function rejectMainRepoGitWrite(args, repo, worktreePath, tool = 'codex_run') {
-    if (args?.write !== true || !repo) return;
-    const hit = mainRepoGitWrite?.([args.task, ...(Array.isArray(args.acceptance) ? args.acceptance : [])], repo);
+  function rejectCrossRepoMainCheckoutWrite(args, cwd, { currentRepo = null, worktreeRoots = [], tool = 'codex_run' } = {}) {
+    if (args?.write !== true || !cfg.worktree.repos.length || typeof findCrossRepoMainCheckoutWrite !== 'function') return;
+    const hit = findCrossRepoMainCheckoutWrite({
+      cwd,
+      scope: args.scope,
+      writableRoots: args.writable_roots,
+      requiredWrites: args.required_writes,
+      repos: cfg.worktree.repos,
+      currentRepo,
+      worktreeRoots,
+    });
     if (!hit) return;
-    throw new Error(`${tool}: 当前对话处于 worktree 隔离模式（worktree：${worktreePath}，主仓：${repo}），` +
-      `任务书或验收中包含对主仓路径的 git 写操作（${hit}），已拒绝派单，未启动 Codex。` +
-      '合回主仓请走插件的自动并回（全部写入单核验通过后自动合并），或在冲突/前置条件处理完后调用 codex_worktree（action="merge"）。');
+    if (hit.reason === 'main_checkout') {
+      throw new Error(`${tool}: 写入单的 ${hit.field}（${hit.path}）直接指向已配置仓库 ${hit.repo} 的主检出目录本身` +
+        '（而非该仓的对话 worktree/槽位），已拒绝派单，未启动 Codex。' +
+        `要改该仓请在当前 worktree 内使用相对路径或 worktree 路径；要改其他仓，请另派一张 cwd 设为该仓（${hit.repo}）的写入单（它会在该仓自己的 worktree 里做、按目的合并）。`);
+    }
+    throw new Error(`${tool}: 写入单的 ${hit.field}（${hit.path}）落在另一个已配置仓库（${hit.repo}）的主检出目录内，已拒绝派单，未启动 Codex。` +
+      `要改那个仓，请另派一张 cwd 设为该仓（${hit.repo}）的写入单（它会在该仓自己的 worktree 里做、按目的合并）。`);
+  }
+
+  function rejectMainRepoGitWrite(args, repo, worktreePath, tool = 'codex_run', { excludeSharedRepo = null } = {}) {
+    if (args?.write !== true) return;
+    const allRepos = [...(cfg.worktree?.repos ?? []), ...(repo ? [repo] : [])].filter(r => typeof r === 'string' && r.trim());
+    const checkRepos = excludeSharedRepo
+      ? allRepos.filter(r => !sameRealPath(r, excludeSharedRepo))
+      : allRepos;
+    if (!checkRepos.length) return;
+    const hit = mainRepoGitWrite?.([args.task, ...(Array.isArray(args.acceptance) ? args.acceptance : [])], checkRepos);
+    if (!hit) return;
+    const modeDesc = worktreePath
+      ? `当前对话处于 worktree 隔离模式（worktree：${worktreePath}，主仓：${repo}）`
+      : '已配置主检出写保护';
+    throw new Error(`${tool}: ${modeDesc}，` +
+      `任务书或验收中包含对已配置主仓路径的 git 写操作（${hit}），已拒绝派单，未启动 Codex。` +
+      '不得修改、stash、checkout、reset、clean 或提交任何已配置仓的主检出；合回主仓请走插件的自动并回（全部写入单核验通过后自动合并），或在冲突/前置条件处理完后调用 codex_worktree（action="merge"）。');
   }
 
   function relocateArgsPaths(args, cwd, originalTask, fromDir, toDir) {
@@ -8531,6 +8710,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (slot && owner) {
       const convFound = openWorktrees(owner).find(({ entry }) => entry.branch === slot.conv_branch || sameRealPath(entry.repo, slot.repo));
       if (convFound) {
+        rejectCrossRepoMainCheckoutWrite(args, cwd, { currentRepo: convFound.entry.repo, worktreeRoots: [slot.path, convFound.entry.path], tool });
         rejectMainRepoGitWrite(args, convFound.entry.repo, convFound.entry.path, tool);
         const slotExists = rawExistsSync(slot.path);
         const mapped = relocateArgsPaths(args, cwd, originalTask, slot.path, convFound.entry.path);
@@ -8568,6 +8748,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           (parentRepo && sameRealPath(entry.repo, parentRepo)) ||
           (parentLockBase && sameRealPath(entry.path, parentLockBase)));
         if (convFound) {
+          const cwdInWt = within(cwd, parentSlotPath) || within(cwd, convFound.entry.path);
+          rejectCrossRepoMainCheckoutWrite(args, cwd, {
+            currentRepo: convFound.entry.repo,
+            worktreeRoots: cwdInWt ? [parentSlotPath, convFound.entry.path] : [],
+            tool,
+          });
           rejectMainRepoGitWrite(args, convFound.entry.repo, convFound.entry.path, tool);
           const mapped = relocateArgsPaths(args, cwd, originalTask, parentSlotPath, convFound.entry.path);
           return {
@@ -10582,6 +10768,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             : st;
           if (disposed) return;
           const target = full && !isStartOutcomeUnknown(full) ? full : st;
+          await auditMainCheckoutForJob(target, undefined).catch(() => null);
           await settleJobWorktree(target, undefined, { fromReconcile: true }).catch(() => {});
         }
       }
@@ -10660,10 +10847,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     // 续接、返工的单 cwd 已经在本对话的 worktree 里：不用换路径，但要带上 worktree，runner 才会提交。
     const inside = openWorktrees(owner).find(({ entry }) => withinReal(cwd, entry.path));
     if (inside) {
+      rejectCrossRepoMainCheckoutWrite(args, cwd, { currentRepo: inside.entry.repo, worktreeRoots: [inside.entry.path], tool });
       rejectMainRepoGitWrite(args, inside.entry.repo, inside.entry.path, tool);
       const latestEntry = args.write === true ? await refreshConversationWorktreeLinks(inside, owner) : inside.entry;
       return { args, cwd, worktree: latestEntry, repo: latestEntry.repo, line: `本单在本对话的 worktree ${latestEntry.path} 里执行。` };
     }
+    rejectCrossRepoMainCheckoutWrite(args, cwd, { tool });
     const scoped = (args.scope ?? []).filter(p => typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/)/.test(p));
     const repo = repoFor(cfg.worktree.repos, [cwd, ...scoped]);
     if (!repo) return undefined;
@@ -10708,8 +10897,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (entry.status === 'needs_manual_review') {
       throw new Error(`codex_run: 对话 worktree ${entry.path} 已标记为需要人工处理（${entry.manual_review_reason || 'manual_review'}${entry.manual_review_error ? `：${entry.manual_review_error}` : ''}），停止复用。`);
     }
-    if (entry.status !== 'open') return line ? { line } : undefined;
+    if (entry.status !== 'open') {
+      const sharedRepo = entry.status === 'shared' ? repo : null;
+      return line ? { line, sharedRepo } : (sharedRepo ? { sharedRepo } : undefined);
+    }
     if (!rawExistsSync(entry.path)) return { line: `本对话的 worktree ${entry.path} 已不存在，本单在原目录执行；用 codex_worktree 查看。` };
+    if (args.write === false && typeof args.cwd === 'string' && args.cwd.trim() &&
+        withinReal(args.cwd, repo) && isMainCheckoutInspectionTask?.(args.task, args.acceptance)) {
+      return {
+        line: `本只读单明示排查原目录（主检出 ${repo}）状态，保留原 cwd 未重映射到对话 worktree（${entry.path}）。`,
+      };
+    }
     if (args.write === true && !line) {
       entry = await refreshConversationWorktreeLinks(found, owner);
     }
@@ -10734,8 +10932,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       case 'blocked': return {
         worktree_dirty: `worktree ${entry.path} 里有 ${result.count} 个未提交的改动（${files(result)}），没有合并：多半来自失败或中断的单。处理后用 codex_worktree action=merge 重试。`,
         target_not_checked_out: `原目录当前在 ${result.current}，不是 ${result.target}，没有合并；请用户切回 ${result.target} 后用 codex_worktree action=merge 重试。`,
-        staged_changes: '原目录暂存区有未提交的改动，git 不允许这时合并，没有合并；请用户提交或撤下暂存后用 codex_worktree action=merge 重试。',
-        checkout_dirty_overlap: `原目录里这些文件有未提交的改动或同名的未跟踪文件，和本次合并重叠，没有合并：${files(result)}。请用户提交或移走后用 codex_worktree action=merge 重试。`,
+        staged_changes: '原目录暂存区有未提交的改动，git 不允许这时合并，没有合并；不得修改、stash、checkout 或提交原目录里的文件，请停下告诉用户，由用户自己提交或撤下暂存后插件每 2 分钟自动重试合并（或用 codex_worktree action=merge 重试）。',
+        checkout_dirty_overlap: `原目录里这些文件有未提交的改动或同名的未跟踪文件，和本次合并重叠，没有合并：${files(result)}。不得修改、stash、checkout、提交主检出里的文件，也不得用 git worktree list 等方式找主仓路径去改；请停下告诉用户哪些文件挡住了合并，请用户自己提交或处理，处理后插件每 2 分钟自动重试合并（或用 codex_worktree action=merge 重试）。`,
         unexpected_deletions: `要并入的提交包含超出 scope 的被跟踪文件删除（${files(result)}），已阻止合并（merge_blocked: unexpected_deletions）；请人工确认或恢复误删文件后再合并。`,
         junction_restore_failed: `worktree ${entry.path} 拆除过期 junction 后恢复被跟踪文件失败${result.message ? `（${result.message}）` : ''}，已阻止合并，请人工处理。`,
       }[result.reason] ?? `没有合并：${result.reason}`;
@@ -10759,8 +10957,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         audit_git_error: result.message || `目的 ${intentId}（${intentBranch}）提交审计查询失败，已拒绝并入 ${entry.base_branch}。`,
         unexpected_deletions: `目的 ${intentId}（${intentBranch}）要并入的提交包含超出 scope 的被跟踪文件删除（${files(result)}），已阻止合并（merge_blocked: unexpected_deletions）；请人工确认或恢复误删文件后再合并。`,
         target_not_checked_out: `目的 ${intentId}（${intentBranch}）未合并：原目录当前在 ${result.current}，不是 ${result.target}；请切回 ${result.target} 后重试。`,
-        staged_changes: `目的 ${intentId}（${intentBranch}）未合并：原目录暂存区有未提交的改动，未覆盖用户文件；请提交或撤下暂存后自动重试。`,
-        checkout_dirty_overlap: `目的 ${intentId}（${intentBranch}）未合并：原目录里这些文件有未提交的改动或同名未跟踪文件，与本次合并重叠，未覆盖用户文件：${files(result)}。清理或提交后会自动重试合并。`,
+        staged_changes: `目的 ${intentId}（${intentBranch}）未合并，已转为“等你”（waiting_user）：原目录暂存区有未提交的改动，未覆盖用户文件；不得修改、stash、checkout 或提交主检出里的文件，请停下告诉用户，请用户自己提交或撤下暂存，处理后插件每 2 分钟自动重试合并。`,
+        checkout_dirty_overlap: `目的 ${intentId}（${intentBranch}）未合并，已转为“等你”（waiting_user）：原目录里这些文件有未提交的改动或同名未跟踪文件，与本次合并重叠，未覆盖用户文件：${files(result)}。不得修改、stash、checkout、提交主检出里的文件，也不得用 git worktree list 等方式找主仓路径去改；请停下告诉用户这些文件挡住了目的 ${intentId}，请用户自己提交或处理，处理后插件每 2 分钟自动重试合并。`,
         auto_resolve_exhausted: result.message || `目的 ${intentId}（${intentBranch}）自动解冲突已连续失败 ${AUTO_RESOLVE_MAX_ATTEMPTS} 次（冲突文件：${files(result) || '未知'}），已转为“等你”（waiting_user），请人工介入处理。`,
         auto_resolve_credential_blocked: result.message || `目的 ${intentId}（${intentBranch}）自动解冲突检测到原话或失败上下文命中 M2 敏感内容规则，未自动派单，已转为“等你”（waiting_user），请人工脱敏处理。`,
       }[result.reason] ?? `目的 ${intentId}（${intentBranch}）没有合并：${result.message || result.reason}`;
@@ -12231,7 +12429,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   registerTool({
     name: 'codex_intent',
     description: '管理当前对话内的多个目的（严禁改写用户原话，所有目的都必须直接引用用户发言原话）：' +
-      'open 新开一个目的（只收 source_utterance/quote/tag/depends_on，无自由正文参数；quote 必须是该条原话子串，tag ≤12 字且是 quote 的按序子序列）；' +
+      'open 新开一个目的（只收 source_utterance/quote/tag/depends_on，无自由正文参数；quote 必须是该条原话子串，tag ≤12 字且是 quote 的按序子序列；一句话里有两件能各自独立完成的事时，即使未写“目的 1/2”，也分别 open 两个目的）；' +
       'append 向已有目的追加补充原话（含用户回答针对某目的的提问或以“目的 N …”补充具体取值/要求时，先 append 再带 intent_id 派单；只追加不改不删）；' +
       'drop 引用用户说“不做了”的原话将目的标为作废；' +
       'relink 把某个 job_id 改挂到另一个目的；' +

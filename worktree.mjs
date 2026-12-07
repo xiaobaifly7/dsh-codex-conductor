@@ -613,40 +613,412 @@ export function relocateText(text, repo, worktree) {
   return out;
 }
 
-const GIT_WRITE_SUBCMDS = 'merge|checkout|switch|reset|commit|cherry-pick|rebase|pull|revert|am|apply|stash|clean|restore|add|rm|mv';
+const GIT_WRITE_SUBCMDS_SET = new Set([
+  'merge', 'checkout', 'switch', 'reset', 'commit', 'cherry-pick', 'rebase', 'pull',
+  'revert', 'am', 'apply', 'stash', 'clean', 'restore', 'add', 'rm', 'mv',
+  'update-index', 'checkout-index', 'read-tree', 'update-ref',
+]);
+const GIT_GLOBAL_VALUE_OPTS = new Set([
+  '-c', '--config-env', '--namespace', '--super-prefix', '--attr-source', '--list-cmds',
+]);
+const GIT_GLOBAL_BOOL_OPTS = new Set([
+  '--no-optional-locks', '--no-pager', '-p', '--paginate', '-P', '--bare',
+  '--no-replace-objects', '--literal-pathspecs', '--glob-pathspecs',
+  '--noglob-pathspecs', '--icase-pathspecs', '--no-lazy-fetch',
+  '--no-advice', '--no-git-fallback', '--exec-path', '--html-path',
+  '--man-path', '--info-path',
+]);
+const CD_CMD_SET = new Set(['cd', 'set-location', 'sl', 'pushd']);
+const CD_SKIP_FLAGS = new Set(['-literalpath', '-path', '/d', '-p', '-l', '--']);
 const PROHIBITION_RE = /(?:禁止|不得|不许|严禁|不要|切勿|do\s+not|don't|never)/iu;
 
-// 检测任务书或验收里是否出现对主仓路径的 git 写操作（如 git -C <repo> merge/checkout/reset/commit/cherry-pick/rebase/pull）。
-export function mainRepoGitWrite(texts, repo) {
-  if (typeof repo !== 'string' || !repo.trim()) return null;
-  const forward = normalized(repo);
-  const variants = [...new Set([
-    forward.replace(/\//g, '\\'),
-    forward,
-    toMount(repo),
-  ].filter(Boolean))];
-  if (!variants.length) return null;
-  const repoAlt = variants.map(escape).join('|');
-  const boundary = String.raw`(?![^\s\\/"'` + '`' + String.raw`)\]}>,;:。，、；：）】」』])`;
-  const subpath = String.raw`(?:[\\/][^\s"'` + '`' + String.raw`;&|]*)?`;
-  const target = String.raw`(?:["']?(?:${repoAlt})${boundary}${subpath}["']?)`;
-  const gitGlobalOpts = String.raw`(?:\s+(?:-c\s+\S+|--no-pager|--paginate|--bare|--no-replace-objects))*`;
-  const patterns = [
-    new RegExp(String.raw`\bgit\b${gitGlobalOpts}\s+(?:-C\s*|-(?:-work-tree|-git-dir)(?:=|\s+))${target}${gitGlobalOpts}\s+(?:${GIT_WRITE_SUBCMDS})\b`, 'iu'),
-    new RegExp(String.raw`(?:^|[\s;&|])(?:cd|Set-Location|sl|pushd)\s+${target}\s*(?:&&|;)\s*git\b${gitGlobalOpts}\s+(?:${GIT_WRITE_SUBCMDS})\b`, 'iu'),
+function tokenizeShellClause(clause) {
+  const tokens = [];
+  const n = clause.length;
+  let i = 0;
+  const isBreak = (ch) => /[\s`：，、（()）【】「」『』]/.test(ch);
+  while (i < n) {
+    const ch = clause[i];
+    if (isBreak(ch)) { i++; continue; }
+    if (ch === ';' || ch === '|' || ch === '&') {
+      const start = i;
+      if ((ch === '&' || ch === '|') && clause[i + 1] === ch) i += 2;
+      else i += 1;
+      tokens.push({ sep: true, value: clause.slice(start, i), start, end: i });
+      continue;
+    }
+    const start = i;
+    let value = '';
+    while (i < n) {
+      const c = clause[i];
+      if (c === '"' || c === "'") {
+        const quote = c;
+        i++;
+        while (i < n && clause[i] !== quote) {
+          value += clause[i++];
+        }
+        if (i < n && clause[i] === quote) i++;
+        continue;
+      }
+      if (isBreak(c) || c === ';' || c === '|' || c === '&') break;
+      value += c;
+      i++;
+    }
+    if (value) tokens.push({ sep: false, value, start, end: i });
+  }
+  return tokens;
+}
+
+function isAbsPathLike(p) {
+  return typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/)/.test(p.trim());
+}
+
+function pickMostSpecificRepo(targetPath, repos, fsOps = rawFs) {
+  if (!targetPath || !Array.isArray(repos) || !repos.length) return null;
+  let best = null;
+  let bestLen = -1;
+  for (const repo of repos) {
+    if (typeof repo !== 'string' || !repo.trim()) continue;
+    if (!withinReal(targetPath, repo, fsOps)) continue;
+    const len = normalized(resolveRealPath(repo, fsOps)).length;
+    if (len > bestLen) {
+      best = repo;
+      bestLen = len;
+    }
+  }
+  return best;
+}
+
+// 派单前跨仓/主检出写入检查：
+// - 写入单（write=true）的 scope / writable_roots / required_writes 落入或覆盖另一个已配置 worktree.repos 仓时拒绝；
+// - 若 cwd 已处于某仓的对话 worktree/槽位内，且目标路径显式指向该仓主检出本身（非 worktree/槽位内词法路径）时同样拒绝。
+// 兼容 Windows 大小写、/mnt/<drive>、8.3 短路径、符号链接与尾斜杠；不影响只读单。
+export function findCrossRepoMainCheckoutWrite({
+  cwd = '',
+  scope = [],
+  writableRoots = [],
+  requiredWrites = [],
+  repos = [],
+  currentRepo = null,
+  worktreeRoots = [],
+  fsOps = rawFs,
+} = {}) {
+  const validRepos = (Array.isArray(repos) ? repos : [])
+    .filter(r => typeof r === 'string' && r.trim());
+  if (!validRepos.length) return null;
+
+  // 按真实路径长度降序检查，确保嵌套仓优先命中更具体的仓库。
+  const sortedRepos = [...validRepos].sort((a, b) =>
+    normalized(resolveRealPath(b, fsOps)).length - normalized(resolveRealPath(a, fsOps)).length,
+  );
+  const effectiveRepo = currentRepo || (cwd ? pickMostSpecificRepo(cwd, sortedRepos, fsOps) : null);
+  const wtRoots = (Array.isArray(worktreeRoots) ? worktreeRoots : [])
+    .filter(r => typeof r === 'string' && r.trim());
+  const cwdReal = cwd ? resolveRealPath(cwd, fsOps) : '';
+
+  const fields = [
+    ['scope', Array.isArray(scope) ? scope : []],
+    ['writable_roots', Array.isArray(writableRoots) ? writableRoots : []],
+    ['required_writes', Array.isArray(requiredWrites) ? requiredWrites : []],
   ];
-  for (const text of Array.isArray(texts) ? texts : [texts]) {
-    if (typeof text !== 'string' || !text) continue;
-    for (const clause of text.split(/[\r\n。；]/u)) {
-      for (const re of patterns) {
-        const match = re.exec(clause);
-        if (!match) continue;
-        if (PROHIBITION_RE.test(clause.slice(0, match.index))) continue;
-        return match[0].trim();
+
+  for (const [field, list] of fields) {
+    for (const rawPath of list) {
+      if (typeof rawPath !== 'string' || !rawPath.trim()) continue;
+      const lexPath = cwd ? resolveUnderDir(rawPath, cwd) : collapseNormalized(rawPath);
+      const physPath = cwdReal
+        ? resolvePhysicalFromRealCwd(cwdReal, rawPath, fsOps)
+        : resolveRealPath(rawPath, fsOps);
+
+      for (const repo of sortedRepos) {
+        const repoReal = resolveRealPath(repo, fsOps);
+        const hitsRepo = within(lexPath, repo) || within(physPath, repoReal) || withinReal(lexPath, repo, fsOps);
+        const enclosesRepo = within(repo, lexPath) || within(repoReal, physPath) || withinReal(repo, lexPath, fsOps);
+        if (!hitsRepo && !enclosesRepo) continue;
+
+        const isSameRepo = Boolean(effectiveRepo && sameRealPath(repo, effectiveRepo, fsOps));
+        if (!isSameRepo) {
+          return { reason: 'other_repo', repo, path: rawPath, field, currentRepo: effectiveRepo };
+        }
+        if (wtRoots.length > 0) {
+          const lexInWt = wtRoots.some(wt => within(lexPath, wt) || within(lexPath, resolveRealPath(wt, fsOps)));
+          if (!lexInWt) {
+            return { reason: 'main_checkout', repo, path: rawPath, field, currentRepo: effectiveRepo };
+          }
+        }
       }
     }
   }
   return null;
+}
+
+// 检测任务书或验收里是否出现对任意已配置主仓路径的 git 写操作
+// （支持 --no-optional-locks、-c k=v、多个 -C、--git-dir、--work-tree、--literal-pathspecs 等全局选项，
+// 以及 cd/Set-Location/sl/pushd 后紧跟 git 写子命令；支持传入单个 repo 或 repos 数组）。
+// 局限：静态文本解析无法拦住 shell 脚本内任意写文件或通过 git worktree list 动态求路径再写入的行为，
+// 因此需要由“写入单前后主检出审计（snapshotMainCheckouts / diffMainCheckoutSnapshots）”作为运行时兜底。
+export function mainRepoGitWrite(texts, repos, fsOps = rawFs) {
+  const repoList = (Array.isArray(repos) ? repos : [repos])
+    .filter(r => typeof r === 'string' && r.trim());
+  if (!repoList.length) return null;
+
+  const matchesAnyRepo = (targetPath) => {
+    if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
+    return repoList.some(repo => withinReal(targetPath, repo, fsOps));
+  };
+
+  for (const text of Array.isArray(texts) ? texts : [texts]) {
+    if (typeof text !== 'string' || !text) continue;
+    for (const clause of text.split(/[\r\n。；]/u)) {
+      const tokens = tokenizeShellClause(clause);
+      let cdDir = null;
+      let cdStart = -1;
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (t.sep) continue;
+        const lower = t.value.toLowerCase();
+
+        if (CD_CMD_SET.has(lower)) {
+          let j = i + 1;
+          while (j < tokens.length && !tokens[j].sep && CD_SKIP_FLAGS.has(tokens[j].value.toLowerCase())) j++;
+          if (j < tokens.length && !tokens[j].sep) {
+            const target = tokens[j].value;
+            cdDir = (cdDir && !isAbsPathLike(target)) ? resolveUnderDir(target, cdDir) : target;
+            cdStart = t.start;
+            i = j;
+          }
+          continue;
+        }
+
+        if (lower !== 'git' && lower !== 'git.exe') continue;
+        const gitStart = t.start;
+        let cDir = null;
+        const explicitDirs = [];
+        let j = i + 1;
+        while (j < tokens.length && !tokens[j].sep) {
+          const val = tokens[j].value;
+          const valLower = val.toLowerCase();
+          if (val === '-C') {
+            if (j + 1 < tokens.length && !tokens[j + 1].sep) {
+              const dir = tokens[j + 1].value;
+              cDir = (cDir && !isAbsPathLike(dir)) ? resolveUnderDir(dir, cDir) : dir;
+              j += 2;
+              continue;
+            }
+            j += 1;
+            continue;
+          }
+          if (val.startsWith('-C') && val.length > 2) {
+            const dir = val.slice(2);
+            cDir = (cDir && !isAbsPathLike(dir)) ? resolveUnderDir(dir, cDir) : dir;
+            j += 1;
+            continue;
+          }
+          if (valLower === '--git-dir' || valLower === '--work-tree') {
+            if (j + 1 < tokens.length && !tokens[j + 1].sep) {
+              explicitDirs.push(tokens[j + 1].value);
+              j += 2;
+              continue;
+            }
+            j += 1;
+            continue;
+          }
+          const eqDir = /^--(?:git-dir|work-tree)=(.+)$/i.exec(val);
+          if (eqDir) {
+            explicitDirs.push(eqDir[1]);
+            j += 1;
+            continue;
+          }
+          if (GIT_GLOBAL_VALUE_OPTS.has(valLower)) {
+            j += (j + 1 < tokens.length && !tokens[j + 1].sep) ? 2 : 1;
+            continue;
+          }
+          if (val.startsWith('-c') && val.length > 2) {
+            j += 1;
+            continue;
+          }
+          if (/^--(?:config-env|namespace|super-prefix|exec-path|list-cmds|attr-source)=/i.test(val)) {
+            j += 1;
+            continue;
+          }
+          if (GIT_GLOBAL_BOOL_OPTS.has(valLower)) {
+            j += 1;
+            continue;
+          }
+          break;
+        }
+        if (j >= tokens.length || tokens[j].sep) continue;
+        const subcmdToken = tokens[j];
+        const subcmd = subcmdToken.value.toLowerCase();
+        if (!GIT_WRITE_SUBCMDS_SET.has(subcmd)) continue;
+
+        const baseDir = (cDir && !isAbsPathLike(cDir) && cdDir) ? resolveUnderDir(cDir, cdDir) : cDir;
+        const targets = [];
+        if (baseDir) targets.push(baseDir);
+        for (const d of explicitDirs) {
+          targets.push(!isAbsPathLike(d) && (baseDir || cdDir) ? resolveUnderDir(d, baseDir || cdDir) : d);
+        }
+        const matchedExplicit = targets.some(matchesAnyRepo);
+        const matchedCd = !matchedExplicit && !baseDir && !explicitDirs.length && cdDir && matchesAnyRepo(cdDir);
+        if (matchedExplicit || matchedCd) {
+          const spanStart = matchedCd && cdStart >= 0 ? cdStart : gitStart;
+          if (PROHIBITION_RE.test(clause.slice(0, spanStart))) continue;
+          return clause.slice(spanStart, subcmdToken.end).trim();
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const MAIN_CHECKOUT_AUDIT_MAX_HASH_BYTES = 64 * 1024 * 1024;
+
+function hashDirtyCheckoutEntry(repoDir, relPath, fsOps = rawFs) {
+  const localRepo = toLocalPath(repoDir);
+  const fullPath = path.join(localRepo, ...cleanRel(relPath).split('/'));
+  const lstatFn = fsOps?.lstatSync ?? lstatSync;
+  const readFn = fsOps?.readFileSync ?? readFileSync;
+  const readlinkFn = fsOps?.readlinkSync ?? readlinkSync;
+  let st;
+  try {
+    st = lstatFn(fullPath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      const target = readlinkFn(fullPath);
+      return `symlink:${createHash('sha256').update(String(target)).digest('hex')}`;
+    } catch {
+      return 'symlink:unreadable';
+    }
+  }
+  if (st.isDirectory()) return 'dir';
+  if (st.size > MAIN_CHECKOUT_AUDIT_MAX_HASH_BYTES) {
+    return `large:${st.size}:${Math.trunc(st.mtimeMs)}`;
+  }
+  try {
+    const buf = readFn(fullPath);
+    return createHash('sha256').update(buf).digest('hex');
+  } catch {
+    return 'unreadable';
+  }
+}
+
+// 写入单前后主检出只读快照（仅算脏文件哈希，开销小，不修改/回滚任何文件，出错不阻断）。
+export async function snapshotMainCheckouts(repos, { runGit = gitRun, fsOps = rawFs } = {}) {
+  const repoList = (Array.isArray(repos) ? repos : [repos])
+    .filter(r => typeof r === 'string' && r.trim());
+  const existsFn = fsOps?.existsSync ?? existsSync;
+  const seen = new Set();
+  const captured = [];
+
+  for (const repo of repoList) {
+    const key = realPathKey(repo, fsOps);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const localRepo = toLocalPath(repo);
+    if (!existsFn(localRepo)) continue;
+
+    try {
+      const [headRes, stashRes, statusRes] = await Promise.all([
+        runGit(localRepo, ['--no-optional-locks', 'rev-parse', '--verify', '--quiet', 'HEAD']),
+        runGit(localRepo, ['--no-optional-locks', 'stash', 'list']),
+        runGit(localRepo, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames']),
+      ]);
+      if (statusRes.code !== 0) continue;
+      const head = headRes.code === 0 ? headRes.stdout.trim() || null : null;
+      const stashCount = stashRes.code === 0
+        ? stashRes.stdout.split(/\r?\n/).filter(line => line.trim()).length
+        : 0;
+      const files = {};
+      for (const raw of entries(statusRes.stdout)) {
+        if (raw.length < 4) continue;
+        const xy = raw.slice(0, 2);
+        const rel = cleanRel(raw.slice(3));
+        if (!rel) continue;
+        files[rel] = {
+          status: xy,
+          hash: hashDirtyCheckoutEntry(localRepo, rel, fsOps),
+        };
+      }
+      captured.push({ key, repo: normalized(repo), head, stash_count: stashCount, files });
+    } catch {
+      // 审计是兜底观测，单个仓不可访问时跳过、绝不阻断任务。
+    }
+  }
+  return { at: new Date().toISOString(), repos: captured };
+}
+
+export function diffMainCheckoutSnapshots(before, after) {
+  if (!before?.repos?.length || !after?.repos?.length) return [];
+  const afterByKey = new Map(after.repos.map(r => [r.key, r]));
+  const diffs = [];
+  for (const b of before.repos) {
+    const a = afterByKey.get(b.key);
+    if (!a) continue;
+    const headChanged = (b.head ?? null) !== (a.head ?? null);
+    const stashChanged = (b.stash_count ?? 0) !== (a.stash_count ?? 0);
+    const beforeFiles = b.files && typeof b.files === 'object' ? b.files : {};
+    const afterFiles = a.files && typeof a.files === 'object' ? a.files : {};
+    const allPaths = [...new Set([...Object.keys(beforeFiles), ...Object.keys(afterFiles)])].sort();
+    const changedFiles = [];
+    for (const rel of allPaths) {
+      const bf = beforeFiles[rel] ?? null;
+      const af = afterFiles[rel] ?? null;
+      if (!bf && af) {
+        changedFiles.push({
+          path: rel,
+          change: 'added_dirty',
+          before_hash: null,
+          after_hash: af.hash ?? null,
+          before_status: null,
+          after_status: af.status ?? null,
+        });
+      } else if (bf && !af) {
+        changedFiles.push({
+          path: rel,
+          change: 'cleared_dirty',
+          before_hash: bf.hash ?? null,
+          after_hash: null,
+          before_status: bf.status ?? null,
+          after_status: null,
+        });
+      } else if (bf && af && (bf.hash !== af.hash || bf.status !== af.status)) {
+        changedFiles.push({
+          path: rel,
+          change: 'modified',
+          before_hash: bf.hash ?? null,
+          after_hash: af.hash ?? null,
+          before_status: bf.status ?? null,
+          after_status: af.status ?? null,
+        });
+      }
+    }
+    if (headChanged || stashChanged || changedFiles.length > 0) {
+      diffs.push({
+        repo: a.repo || b.repo,
+        head_before: b.head ?? null,
+        head_after: a.head ?? null,
+        head_changed: headChanged,
+        stash_before: b.stash_count ?? 0,
+        stash_after: a.stash_count ?? 0,
+        stash_changed: stashChanged,
+        files: changedFiles,
+      });
+    }
+  }
+  return diffs;
+}
+
+const MAIN_CHECKOUT_INSPECT_RE = /(?:主仓|主检出|原目录|原始目录|原始仓库|checkout_dirty_overlap|staged_changes|target_not_checked_out|未提交|脏文件|脏改动|main\s*(?:repo|checkout|worktree)|git\s+(?:status|diff|stash\s+list|worktree\s+list)|uncommitted|\bdirty\b)/iu;
+
+// 判断只读单（write=false 且显式传 cwd 指向主检出）是否是在排查主检出状态，若是则保留原 cwd 不改写进对话 worktree。
+export function isMainCheckoutInspectionTask(task, acceptance = []) {
+  const parts = [task, ...(Array.isArray(acceptance) ? acceptance : [])]
+    .filter(s => typeof s === 'string' && s.trim());
+  if (!parts.length) return false;
+  return MAIN_CHECKOUT_INSPECT_RE.test(parts.join('\n'));
 }
 
 export function ownerTag(owner) {
