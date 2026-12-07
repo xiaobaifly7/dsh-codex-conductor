@@ -117,7 +117,8 @@ function createPluginHarness({
       const payload = JSON.parse(opts.stdin || '{}');
       const cwdIdx = argv.indexOf('--cwd');
       const cwd = cwdIdx >= 0 ? argv[cwdIdx + 1] : (payload.cwd || repo);
-      const jobId = `20261206-1900${String(++seqBox.value).padStart(2, '0')}-r000${String(seqBox.value).padStart(2, '0')}`;
+      const todayStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const jobId = `${todayStamp}-1900${String(++seqBox.value).padStart(2, '0')}-r000${String(seqBox.value).padStart(2, '0')}`;
       const context = payload.context ?? {};
       const scope = payload.scope ?? [];
       const engineIdx = argv.indexOf('--engine');

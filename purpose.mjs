@@ -718,7 +718,7 @@ export async function buildWorkspaceOverview({
           id: sid,
           cwd: idObj.cwd || parsed?.record?.rows?.workingDirectory?.val || '',
           createdAt: idObj.createdAt || mtimeMs,
-          origin: parsed?.record?.rows?.subagent?.val ? 'subagent' : '',
+          origin: parsed?.record?.rows?.subagent?.val?.identity ? 'subagent' : '',
           _mtimeMs: mtimeMs,
         });
       }
@@ -1092,11 +1092,18 @@ export async function buildWorkspaceOverview({
     let blocked = 0;
     let waitingUser = 0;
     for (const conv of group.conversations) {
+      let convHasWaitingIntent = false;
       for (const item of conv.intents ?? []) {
         intentsCount += 1;
         if (item.state === 'ready_to_merge') readyToMerge += 1;
         else if (item.state === 'blocked') blocked += 1;
-        else if (item.state === 'waiting_user') waitingUser += 1;
+        else if (item.state === 'waiting_user') {
+          waitingUser += 1;
+          convHasWaitingIntent = true;
+        }
+      }
+      if (!convHasWaitingIntent && (conv.status === 'waiting' || (typeof conv.waiting_reason === 'string' && conv.waiting_reason.trim()))) {
+        waitingUser += 1;
       }
     }
     return {

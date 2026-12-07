@@ -1,8 +1,21 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 
-const { writeJsonAtomic } = await import(new URL(`./handover.mjs${new URL(import.meta.url).search}`, import.meta.url));
+function writeJsonAtomic(file, value) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n');
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+const BLOCKING_SLOT_STATUSES = new Set([
+  'in_use', 'start_unconfirmed', 'verifying', 'conflict', 'merge_blocked', 'merge_error', 'retained',
+]);
 
 export const INTENT_TAG_MAX_CHARS = 12;
 export const AUTO_RESOLVE_MAX_ATTEMPTS = 2;
@@ -1387,6 +1400,20 @@ export function computeIntentState(intent, facts = {}) {
         job_counts: inherited.job_counts ?? job_counts,
       };
     }
+    if (facts.pendingLegacyConv) {
+      const branch = typeof facts.pendingLegacyConv === 'string'
+        ? facts.pendingLegacyConv.trim()
+        : (typeof facts.pendingLegacyConv?.branch === 'string' ? facts.pendingLegacyConv.branch.trim() : '');
+      const reason = branch
+        ? `本对话旧分支 ${branch} 还有未合并改动，合并回主线后才能从主线开目的分支`
+        : '本对话旧分支还有未合并改动，合并回主线后才能从主线开目的分支';
+      return {
+        state: 'queued',
+        state_label: '排队（等旧分支合并）',
+        reason,
+        job_counts,
+      };
+    }
     return { state: 'queued', state_label: INTENT_STATE_LABELS.queued, job_counts };
   }
 
@@ -1674,14 +1701,14 @@ async function listInheritedJobs(conductor, inheritedFrom, inheritedJobIdSet, ex
 }
 
 export function formatInheritedIntentsSection(intents, { mode = 'handover' } = {}) {
-  const list = (Array.isArray(intents) ? intents : []).filter((i) => i && typeof i === 'object' && i.state !== 'done' && i.state !== 'dropped');
+  const list = (Array.isArray(intents) ? intents : []).filter((i) => i && typeof i === 'object' && i.state !== 'done' && i.state !== 'dropped' && i.lifecycle !== 'dropped');
   if (!list.length) return [];
   const lead = mode === 'derive'
     ? '以下未完成、未作废的目的已从原对话继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。'
     : '以下未完成、未作废的目的已随交接继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。';
   const lines = ['## 继承的目的清单（未完成、未作废）', lead, ''];
   for (const intent of list) {
-    const label = intent.state_label || INTENT_STATE_LABELS[intent.state] || intent.state || '排队';
+    const label = intent.state_label || INTENT_STATE_LABELS[intent.state] || intent.state || '状态未知';
     const parts = [`状态：${label}`];
     if (intent.reason) parts.push(`原因：${intent.reason}`);
     if (Array.isArray(intent.depends_on) && intent.depends_on.length) {
@@ -1715,6 +1742,7 @@ export async function buildSessionIntents({
   jobs: providedJobs = null,
   activeQuestions: providedQuestions = null,
   activeGeminiWrites = null,
+  pendingLegacyConvs = null,
   isCommitInBranchFn = isCommitInBranch,
   intentBranchAheadFn = intentBranchAheadCount,
   includeJobIds = false,
@@ -2074,6 +2102,76 @@ export async function buildSessionIntents({
     }
   }
 
+  // Detect unfinished legacy conv/<tag> branches without running git (zero git calls on dock refresh):
+  // uses caller-supplied cached findPendingLegacyConvs results + persisted session-worktrees / job-worktrees / merge-health / legacy jobs.
+  let pendingLegacyConv = null;
+  const openConvByRepo = new Map();
+  for (const [rk, wt] of wtByRepo) {
+    if (wt?.status === 'open' && wt.repo && wt.branch) openConvByRepo.set(rk, wt);
+  }
+  if (openConvByRepo.size > 0) {
+    if (Array.isArray(pendingLegacyConvs)) {
+      for (const item of pendingLegacyConvs) {
+        if (!item || typeof item !== 'object') continue;
+        const rk = item.repo ? normPathKey(item.repo) : '';
+        const matchingWt = (rk && openConvByRepo.get(rk)) || (item.branch ? [...openConvByRepo.values()].find((w) => w.branch === item.branch) : null);
+        if (!matchingWt) continue;
+        if (item.branch && item.branch !== matchingWt.branch) continue;
+        const lastMergedAt = matchingWt.last_merge?.status === 'merged' ? Date.parse(matchingWt.last_merge.at || 0) : 0;
+        const checkedAt = Number(item.checkedAt || item.at) || 0;
+        if (lastMergedAt && (!checkedAt || checkedAt <= lastMergedAt)) continue;
+        pendingLegacyConv = { repo: matchingWt.repo, branch: matchingWt.branch, reason: item.reason || 'ahead' };
+        break;
+      }
+    }
+    if (!pendingLegacyConv) {
+      for (const [rk, wt] of openConvByRepo) {
+        const hasBlockingSlot = jobSlots.some((s) =>
+          s.conv_branch === wt.branch &&
+          !s.intent_branch &&
+          BLOCKING_SLOT_STATUSES.has(s.status) &&
+          (!s.repo || normPathKey(s.repo) === rk));
+        if (hasBlockingSlot) {
+          pendingLegacyConv = { repo: wt.repo, branch: wt.branch, reason: 'legacy_slot' };
+          break;
+        }
+      }
+    }
+    if (!pendingLegacyConv) {
+      for (const [rk, wt] of openConvByRepo) {
+        if ((wt.last_merge && ['blocked', 'conflict', 'error'].includes(wt.last_merge.status)) || convIssuesByRepo.has(rk)) {
+          pendingLegacyConv = { repo: wt.repo, branch: wt.branch, reason: wt.last_merge?.status || 'merge_blocked' };
+          break;
+        }
+      }
+    }
+    if (!pendingLegacyConv) {
+      for (const job of jobs) {
+        if (!job || job.context?.verification_of || job.context?.write === false) continue;
+        const execSt = jobExecStatus(job);
+        if (execSt === 'cancelled') continue;
+        if (effectiveIntentOf(job)) continue;
+        const explicitIntentBranch = job.context?.routing?.worktree_intent_branch ?? job.context?.worktree_intent_branch;
+        if (explicitIntentBranch) continue;
+        const jobRepo = job.context?.routing?.worktree_repo ?? job.context?.worktree_repo ?? null;
+        const jobConvBranch = job.context?.routing?.worktree_conv_branch ?? job.context?.worktree_conv_branch ?? null;
+        const rk = jobRepo ? normPathKey(jobRepo) : '';
+        const wt = (rk && openConvByRepo.get(rk)) || (jobConvBranch ? [...openConvByRepo.values()].find((w) => w.branch === jobConvBranch) : null);
+        if (!wt) continue;
+        if (job.merged_to_main === true) continue;
+        const lastMergedAt = wt.last_merge?.status === 'merged' ? Date.parse(wt.last_merge.at || 0) : 0;
+        const jobAtMs = Number.isFinite(job.finished_at) ? job.finished_at * 1000 : (Number.isFinite(job.started_at) ? job.started_at * 1000 : 0);
+        const stillPending = execSt === 'running' ||
+          job.merged_to_main === false ||
+          (execSt === 'completed' && (!PASSING_VERIFICATION.has(job.verification_status) || !lastMergedAt || jobAtMs > lastMergedAt));
+        if (stillPending) {
+          pendingLegacyConv = { repo: wt.repo, branch: wt.branch, reason: 'legacy_job' };
+          break;
+        }
+      }
+    }
+  }
+
   // Match active user questions to intents
   const activeQuestions = Array.isArray(providedQuestions)
     ? providedQuestions
@@ -2094,6 +2192,7 @@ export async function buildSessionIntents({
       autoResolve: autoResolveByIntent.get(intent.id) ?? null,
       unansweredQuestions: qs,
       waitingUser: qs.length > 0,
+      ...(pendingLegacyConv ? { pendingLegacyConv } : {}),
     });
   }
   const computed = computeAllIntentStates(intents, factsByIntent);

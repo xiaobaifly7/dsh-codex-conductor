@@ -3,6 +3,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const { buildSessionIntents, formatInheritedIntentsSection } = await import(
+  new URL(`./intent.mjs${new URL(import.meta.url).search}`, import.meta.url),
+);
+
 export const validSessionId = (id) => typeof id === 'string' && id.length >= 1 && id.length <= 100 && !/[^A-Za-z0-9_-]/.test(id);
 
 export function writeTextAtomic(file, text) {
@@ -435,26 +439,7 @@ export function buildBrief({ from, to, at, cwd, goal, jobs, pending, since, note
     `- 目标开头：${clip(goal.objective, 200)}`];
   const instructions = context?.instructions ?? [];
   const items = fit(instructions.map((m) => `- ${m.at}：${m.text.replace(/\n/g, '\n  ')}`), 8000);
-  const activeInheritedIntents = (Array.isArray(inheritedIntents) ? inheritedIntents : [])
-    .filter((i) => i && typeof i === 'object' && i.state !== 'done' && i.state !== 'dropped');
-  const inheritedIntentLines = activeInheritedIntents.length ? [
-    '## 继承的目的清单（未完成、未作废）',
-    '以下目的已从原会话继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。',
-    '',
-    ...activeInheritedIntents.flatMap((intent) => {
-      const label = intent.state_label || intent.state || '排队';
-      const parts = [`状态：${label}`];
-      if (intent.reason) parts.push(`原因：${intent.reason}`);
-      if (Array.isArray(intent.depends_on) && intent.depends_on.length) {
-        parts.push(`依赖：${intent.depends_on.join('、')}`);
-      }
-      const head = `- **${intent.id}｜${intent.tag}** — ${parts.join('；')}`;
-      const quotes = (Array.isArray(intent.verbatim) ? intent.verbatim : [])
-        .filter((v) => v && typeof v.quote === 'string')
-        .map((v) => `  - ${v.u ? `用户原话（${v.u}）` : '用户原话'}：${v.quote}`);
-      return [head, ...quotes];
-    }),
-  ] : [];
+  const inheritedIntentLines = formatInheritedIntentsSection(inheritedIntents, { mode: 'handover' });
   const sections = [
     { priority: 1, title: '下一步', lines: ['## 下一步', note ? note
       : waitForUser ? '未指定。原会话没有在推进的目标，这次是自动交接：先完成“待收尾”，然后等用户指示，不要自行开始新工作。'
@@ -1005,7 +990,7 @@ export async function forwardRetiredNotices({ agent, messages, aliases, jobs, re
 export async function handOver(ctx, deps, request) {
   const { aliases, sessionJobs, pendingOf, since, directory, deliverWaitMs = 8_000, autoContinue,
     disableAutoContinue: turnOffAutoContinue = true, autoMessage, sessionRead = () => false, contextDeadlineMs, workspaces = () => undefined, withRunningJobs = false,
-    loopx, summaryMinutes, summaryOptions, allowed = () => true, purposeStore, intentStore, mergeHealthStore, conductor } = deps;
+    loopx, summaryMinutes, summaryOptions, allowed = () => true, purposeStore, intentStore, mergeHealthStore, autoResolveStore, activeGeminiWrites, conductor } = deps;
   const result = { status: 'refused', from: request.from ?? request.revert?.from, to: request.to ?? request.revert?.to ?? null, steps: {} };
   const refuse = (reason, extra = {}) => Object.assign(result, { status: 'refused', reason, ...extra });
   try { if (aliases.assertWritable) aliases.assertWritable(); else aliases.links(); }
@@ -1166,16 +1151,20 @@ export async function handOver(ctx, deps, request) {
   if (intentStore) {
     let inheritedIntents = null;
     try {
-      const { buildSessionIntents } = await import(new URL(`./intent.mjs${new URL(import.meta.url).search}`, import.meta.url));
+      const resolvedActiveGeminiWrites = typeof activeGeminiWrites === 'function'
+        ? activeGeminiWrites()
+        : activeGeminiWrites;
       const snap = await buildSessionIntents({
         sessionId: from,
         stateDirectory: directory ?? '',
         intentStore,
         mergeHealthStore,
+        autoResolveStore,
         aliases,
         ctx,
         conductor,
         jobs,
+        ...(Array.isArray(resolvedActiveGeminiWrites) ? { activeGeminiWrites: resolvedActiveGeminiWrites } : {}),
       });
       const statesById = new Map((snap.intents ?? []).map((i) => [i.id, i.state]));
       inheritedIntents = intentStore.inherit(from, to, { aliases, statesById, mode: 'handover' });
@@ -1187,7 +1176,28 @@ export async function handOver(ctx, deps, request) {
           depends_on: [...(keptById.get(i.id)?.depends_on ?? i.depends_on ?? [])],
         }));
     } catch {
-      try { inheritedIntents = intentStore.inherit(from, to, { aliases, mode: 'handover' }); } catch {}
+      try {
+        inheritedIntents = intentStore.inherit(from, to, { aliases, mode: 'handover' });
+        if (Array.isArray(inheritedIntents?.intents) && inheritedIntents.intents.length) {
+          inheritedIntentSnapshots = inheritedIntents.intents
+            .filter((i) => i && typeof i === 'object' && i.lifecycle !== 'dropped')
+            .map((i) => {
+              const knownState = i.inherited_state?.state && i.inherited_state.state !== 'done' && i.inherited_state.state !== 'dropped'
+                ? i.inherited_state.state
+                : null;
+              return {
+                id: i.id,
+                tag: i.tag,
+                ...(knownState
+                  ? { state: knownState, ...(i.inherited_state?.state_label ? { state_label: i.inherited_state.state_label } : {}) }
+                  : { state_label: '状态未知' }),
+                ...(i.inherited_state?.reason ? { reason: i.inherited_state.reason } : {}),
+                verbatim: Array.isArray(i.verbatim) ? i.verbatim.map((v) => ({ u: v.u, quote: v.quote, at: v.at })) : [],
+                depends_on: Array.isArray(i.depends_on) ? [...i.depends_on] : [],
+              };
+            });
+        }
+      } catch {}
     }
     if (inheritedIntents) result.steps.intents = 'inherited';
   }

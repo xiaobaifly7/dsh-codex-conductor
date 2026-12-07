@@ -2,7 +2,7 @@
 // 合并沿用 dsh-worktree-space 的做法：先试合并，冲突留在 worktree 里解决，原目录有重叠的未提交改动就不合并。
 // 被 .gitignore 忽略的资料不进 worktree：忽略的目录用目录联接（junction）接进来，忽略的单个文件用硬链接，都与原目录共用。
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as nodeFs from 'node:fs';
 import * as nodeFsPromises from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -1435,6 +1435,7 @@ const REUSABLE_RETAINED_STATUSES = new Set(['conflict', 'retained', 'merge_block
 export async function acquireJobWorktree({
   repo, root, convBranch, baseCommit, jobBranch, existingSlots = [],
   reuseSlot = null, expectedOwner = undefined, checkoutExistingBranch = false, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
+  ownerStateDir = '',
   _gitRun = gitRun,
 }) {
   if (reuseSlot) {
@@ -1451,6 +1452,7 @@ export async function acquireJobWorktree({
     if (!existsSync(current.path)) throw new Error(`保留槽位 ${current.path} 已不存在`);
     const head = (await git(current.path, ['rev-parse', 'HEAD'])).trim();
     const branch = (await gitRun(current.path, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim() || current.branch;
+    if (ownerStateDir) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
     return {
       slot_id: current.slot_id,
       path: current.path,
@@ -1503,6 +1505,7 @@ export async function acquireJobWorktree({
     }
     const synced = deferSync ? { links: pruned.links, needs_sync: true }
       : await syncIgnored(repo, candidate.path, pruned.links, { cacheMs, targetRef: base });
+    if (ownerStateDir) writeSlotOwnerMarker(candidate.path, ownerStateDir, candidate.slot_id);
     return {
       slot_id: candidate.slot_id,
       path: candidate.path,
@@ -1532,6 +1535,7 @@ export async function acquireJobWorktree({
     if (!checkoutExistingBranch) await gitRun(repo, ['branch', '-d', targetBranch]);
     throw new Error(`git worktree add 失败：${added.stderr || `退出码 ${added.code}`}`);
   }
+  if (ownerStateDir) writeSlotOwnerMarker(slotPath, ownerStateDir, slotId);
   const synced = deferSync ? { links: [], needs_sync: true }
     : await syncIgnored(repo, slotPath, [], { cacheMs, targetRef: base });
   return {
@@ -1548,6 +1552,7 @@ export async function acquireJobWorktree({
 // 为核验单准备固定在 commit 上的隔离只读槽位（快路径仅借 idle 且 HEAD===sha 槽位，慢路径借/建槽 detached checkout）。
 export async function checkoutVerifyWorktree({
   repo, root, commit, existingSlots = [], preferredSlot = null, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
+  ownerStateDir = '',
 }) {
   const sha = (await git(repo, ['rev-parse', '--verify', commit])).trim();
 
@@ -1566,6 +1571,7 @@ export async function checkoutVerifyWorktree({
     if (prunedPref.ok) {
       const st = await slotState(repo, preferred.path);
       if (st.exists && !st.unknown && !st.in_progress && st.dirty === 0 && st.head === sha) {
+        if (ownerStateDir) writeSlotOwnerMarker(preferred.path, ownerStateDir, preferred.slot_id);
         return {
           slot_id: preferred.slot_id,
           path: preferred.path,
@@ -1603,6 +1609,7 @@ export async function checkoutVerifyWorktree({
     if (candidate.branch) await gitRun(repo, ['branch', '-d', candidate.branch]);
     const synced = deferSync ? { links: pruned.links, needs_sync: true }
       : await syncIgnored(repo, candidate.path, pruned.links, { cacheMs, targetRef: sha });
+    if (ownerStateDir) writeSlotOwnerMarker(candidate.path, ownerStateDir, candidate.slot_id);
     return {
       slot_id: candidate.slot_id,
       path: candidate.path,
@@ -1623,6 +1630,7 @@ export async function checkoutVerifyWorktree({
   mkdirSync(parent, { recursive: true });
   const added = await gitRun(repo, ['worktree', 'add', '--detach', slotPath, sha], { timeout: 600_000 });
   if (added.code) throw new Error(`核验槽位检出失败：${added.stderr || `退出码 ${added.code}`}`);
+  if (ownerStateDir) writeSlotOwnerMarker(slotPath, ownerStateDir, slotId);
   const synced = deferSync ? { links: [], needs_sync: true }
     : await syncIgnored(repo, slotPath, [], { cacheMs, targetRef: sha });
   return {
@@ -1973,6 +1981,7 @@ export async function recycleJobWorktree({
           _rawFs, _rawFsp, _rawFsDegraded, _logger, _gitRun,
         });
         if (cleaned.status === 'cleaned') {
+          removeSlotOwnerMarker(slotPath, _rawFs);
           return {
             status: 'removed',
             moved_back: movedBack,
@@ -1999,6 +2008,7 @@ export async function recycleJobWorktree({
       return { status: 'retained', reason: 'remove_failed', message: removed.stderr || removed.stdout.trim() };
     }
   }
+  removeSlotOwnerMarker(slotPath, _rawFs);
   return { status: 'removed', moved_back: movedBack, ...(movedExamples.length ? { moved_examples: movedExamples } : {}), branch_deleted: branchDeleted };
 }
 
@@ -3433,6 +3443,7 @@ export async function cleanupBrokenHardlinkSlot({
     }
   }
 
+  removeSlotOwnerMarker(slotPath, _rawFs);
   return {
     status: 'cleaned',
     content_verified: true,
@@ -3442,6 +3453,75 @@ export async function cleanupBrokenHardlinkSlot({
     branch_deleted: branchDeleted,
     verified_counts: verifiedCounts,
   };
+}
+
+// 槽位归属标记文件：存放在 _j/ 目录下与槽位同级（<parent>/.dcc-owner-<n>.json），
+// 既不在槽位 .git 内、也不进入槽位工作区目录（不干扰 git status / git clean / 硬链接清理），
+// 记录创建该槽位的实例状态目录（state_dir / state_dir_key），用于防止共享 worktree.repos 的多实例互相认领或回收槽位。
+export function slotOwnerMarkerPath(slotPath) {
+  if (!slotPath || typeof slotPath !== 'string') return '';
+  const cleaned = path.resolve(slotPath);
+  const name = path.basename(cleaned);
+  const parent = path.dirname(cleaned);
+  if (!/^\d+$/.test(name) || !parent) return '';
+  return path.join(parent, `.dcc-owner-${name}.json`);
+}
+
+export function readSlotOwnerMarker(slotPath, fsOps = rawFs) {
+  const file = slotOwnerMarkerPath(slotPath);
+  if (!file) return null;
+  try {
+    if (!fsOps.existsSync(file)) return null;
+    const parsed = JSON.parse(fsOps.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const stateDir = typeof parsed.state_dir === 'string' && parsed.state_dir.trim() ? parsed.state_dir.trim() : '';
+    const stateDirKey = typeof parsed.state_dir_key === 'string' && parsed.state_dir_key.trim()
+      ? parsed.state_dir_key.trim()
+      : (stateDir ? pathKey(resolveRealPath(stateDir, fsOps)) : '');
+    if (!stateDir && !stateDirKey) return null;
+    return {
+      state_dir: stateDir,
+      state_dir_key: stateDirKey,
+      slot_id: typeof parsed.slot_id === 'string' ? parsed.slot_id : `_j/${path.basename(path.resolve(slotPath))}`,
+      updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeSlotOwnerMarker(slotPath, stateDir, slotId = null, fsOps = rawFs) {
+  const file = slotOwnerMarkerPath(slotPath);
+  if (!file || !stateDir || typeof stateDir !== 'string' || !stateDir.trim()) return false;
+  const resolvedStateDir = path.resolve(stateDir.trim());
+  const payload = {
+    state_dir: resolvedStateDir,
+    state_dir_key: pathKey(resolveRealPath(resolvedStateDir, fsOps)),
+    slot_id: slotId || `_j/${path.basename(path.resolve(slotPath))}`,
+    updated_at: new Date().toISOString(),
+  };
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fsOps.mkdirSync(path.dirname(file), { recursive: true });
+    fsOps.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n');
+    fsOps.renameSync(tmp, file);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try { fsOps.rmSync(tmp, { force: true }); } catch {}
+  }
+}
+
+export function removeSlotOwnerMarker(slotPath, fsOps = rawFs) {
+  const file = slotOwnerMarkerPath(slotPath);
+  if (!file) return false;
+  try {
+    fsOps.rmSync(file, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // 扫描 git 已登记的 _j/* 槽位（用于热重载/崩溃后的孤儿恢复；经 resolveRealPath 兼容 Windows 8.3 短路径）。
