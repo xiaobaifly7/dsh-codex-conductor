@@ -1195,60 +1195,225 @@ function toLocalPath(p) {
   return input;
 }
 
+function isRealDirectory(dirPath, fsOps = rawFs) {
+  try {
+    const st = (fsOps?.lstatSync ?? lstatSync)(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+  } catch {
+    return false;
+  }
+  return pathKey(resolveRealPath(dirPath, fsOps)) === pathKey(dirPath);
+}
+
+// 同步读取槽位的 conversation-links.exclude（不启子进程；仅在 cwd 落入主仓且调用方未传 links 时调用）。
+function readExcludeLinksSync(slotPath) {
+  const localSlot = toLocalPath(slotPath);
+  const gitMarker = path.join(localSlot, '.git');
+  let text;
+  try {
+    const st = lstatSync(gitMarker);
+    if (!st.isFile()) return null;
+    text = readFileSync(gitMarker, 'utf8').trim();
+  } catch {
+    return null;
+  }
+  if (!/^gitdir:\s*/i.test(text)) return null;
+  const rawGitDir = toLocalPath(text.replace(/^gitdir:\s*/i, '').trim());
+  const gitDir = /^(?:[A-Za-z]:[\\/]|\/)/.test(rawGitDir)
+    ? rawGitDir
+    : path.resolve(localSlot, rawGitDir);
+  try {
+    const raw = readFileSync(path.join(gitDir, 'conversation-links.exclude'), 'utf8');
+    return raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+      .map(line => cleanRel(line.replace(/^\//, '').replace(/\\([*?[\]\\ ])/g, '$1')))
+      .filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+// 以已 realpath 的 cwdReal（R）为基准，按 runner 实际解析方式求物理路径：
+// 含 `..` 时逐级展开已存在祖先的 realpath 后再折叠 `..`，防止穿过 junction/symlink 前被词法折叠。
+function resolvePhysicalFromRealCwd(cwdReal, raw, fsOps = rawFs) {
+  const local = toLocalPath(raw);
+  const isAbs = /^(?:[A-Za-z]:[\\/]|\/)/.test(local);
+  if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(local)) {
+    const joined = isAbs ? path.resolve(local) : path.resolve(cwdReal, local);
+    return resolveRealPath(joined, fsOps);
+  }
+  const norm = local.replace(/\\/g, '/');
+  let cur;
+  let rest;
+  if (isAbs) {
+    const winDrive = /^([A-Za-z]:)\/(.*)$/.exec(norm);
+    if (winDrive) {
+      cur = `${winDrive[1]}${path.sep}`;
+      rest = winDrive[2];
+    } else {
+      cur = path.sep;
+      rest = norm.replace(/^\/+/, '');
+    }
+  } else {
+    cur = cwdReal;
+    rest = norm;
+  }
+  const realFn = fsOps?.realpathSync?.native ?? fsOps?.realpathSync ?? realpathSync.native ?? realpathSync;
+  const lstatFn = fsOps?.lstatSync ?? lstatSync;
+  for (const seg of rest.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      cur = path.dirname(cur);
+      continue;
+    }
+    const next = path.join(cur, seg);
+    let exists = false;
+    try { lstatFn(next); exists = true; } catch { exists = false; }
+    if (exists) {
+      try { cur = realFn(next); } catch { cur = next; }
+    } else {
+      cur = next;
+    }
+  }
+  return resolveRealPath(cur, fsOps);
+}
+
+// 统一窄豁免判定（与 runner/codex_runner.py:_own_ignored_dir_exempt 语义完全一致）：
+// (1) R = realpath(cwd) 必须严格位于某条 link 在主仓中的目标目录 T 之下（R !== T），
+//     且 T 本身是真实目录（非 junction/symlink，realpath(T) === T），且 R 不在 lockBase（conv_wt）之内；
+// (2) 全部 scope / writable_roots 条目以 R 为基准解析出的物理路径（`..` 在 realpath 之后解析）都必须位于 R 之内。
+// R 与 T 的 realpath 每次调用各算一次，按 R 在主仓中的严格祖先前缀 O(目录深度) 查 link 集合，绝不对每条 link 调 realpath。
+function evaluateOwnIgnoredDirExemption({ repo, slotPath = null, cwd, links = null, paths = [], lockBase = null } = {}) {
+  const workDir = (typeof cwd === 'string' && cwd.trim()) ? cwd.trim() : null;
+  if (!workDir) return { exempt: false, cwdReal: null, repoReal: null, linkRel: null, targetDir: null, physicalPaths: [] };
+  const cwdReal = resolveRealPath(workDir);
+  const validPaths = Array.isArray(paths) ? paths.filter(p => typeof p === 'string' && p.trim()) : [];
+  const physicalPaths = validPaths.map(p => resolvePhysicalFromRealCwd(cwdReal, p));
+
+  if (typeof repo !== 'string' || !repo.trim()) {
+    return { exempt: false, cwdReal, repoReal: null, linkRel: null, targetDir: null, physicalPaths };
+  }
+  const repoReal = resolveRealPath(repo);
+  if (!within(cwdReal, repoReal) || pathKey(cwdReal) === pathKey(repoReal)) {
+    return { exempt: false, cwdReal, repoReal, linkRel: null, targetDir: null, physicalPaths };
+  }
+  if (typeof lockBase === 'string' && lockBase.trim()) {
+    const lockBaseReal = resolveRealPath(lockBase);
+    if (within(cwdReal, lockBaseReal)) {
+      return { exempt: false, cwdReal, repoReal, linkRel: null, targetDir: null, physicalPaths };
+    }
+  }
+
+  let linkKeySet = null;
+  if (Array.isArray(links)) {
+    linkKeySet = new Set(links.filter(r => typeof r === 'string' && r).map(relKey));
+  } else if (typeof slotPath === 'string' && slotPath.trim()) {
+    const excludeLinks = readExcludeLinksSync(slotPath);
+    if (excludeLinks !== null) linkKeySet = new Set(excludeLinks.map(relKey));
+  }
+
+  const relR = normalized(cwdReal).slice(normalized(repoReal).length).replace(/^\/+/, '');
+  const parts = relR.split('/').filter(Boolean);
+  let matchedRel = null;
+  let matchedTarget = null;
+  let prefix = '';
+  const localSlot = (typeof slotPath === 'string' && slotPath.trim()) ? toLocalPath(slotPath) : null;
+  for (let i = 0; i < parts.length - 1; i++) {
+    prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
+    const candidateT = path.join(repoReal, ...prefix.split('/'));
+    if (linkKeySet !== null) {
+      if (!linkKeySet.has(relKey(prefix))) continue;
+    } else if (localSlot) {
+      if (!isDirectSymlinkInRoot(localSlot, prefix)) continue;
+      if (pathKey(resolveRealPath(path.join(localSlot, ...prefix.split('/')))) !== pathKey(candidateT)) continue;
+    } else {
+      continue;
+    }
+    if (!isRealDirectory(candidateT)) continue;
+    matchedRel = prefix;
+    matchedTarget = candidateT;
+    break;
+  }
+
+  if (!matchedRel) {
+    return { exempt: false, cwdReal, repoReal, linkRel: null, targetDir: null, physicalPaths };
+  }
+  const allWithinR = physicalPaths.every(phys => within(phys, cwdReal));
+  return {
+    exempt: allWithinR,
+    cwdReal,
+    repoReal,
+    linkRel: allWithinR ? matchedRel : null,
+    targetDir: allWithinR ? matchedTarget : null,
+    physicalPaths,
+  };
+}
+
 // 低成本判断写单 scope 是否落入共享被忽略目录（junction 指向原仓库同一物理目录）。
-// 当工作目录（cwd / baseDir）本身已位于某个被忽略目录之下（如 .agents/worktrees/<id>）时，
-// 指向工作目录内部的路径只因祖先路径经过该目录，不算落入共享被忽略目录；指向工作目录之外该忽略目录的路径仍命中。
-export function sharedIgnoredOverlap(repo, baseDir, scope, links = [], { cwd } = {}) {
+// 先做词法短路，R/T 的 realpath 每次最多算一次，绝不在 links 循环内调 realpath。
+export function sharedIgnoredOverlap(repo, baseDir, scope, links = [], { cwd, lockBase, allPaths } = {}) {
   if (!Array.isArray(scope) || !scope.length || !Array.isArray(links) || !links.length) return [];
+  const validScope = scope.filter(p => typeof p === 'string' && p.trim());
+  if (!validScope.length) return [];
+
   const workDir = (typeof cwd === 'string' && cwd.trim()) ? cwd.trim() : baseDir;
-  const workDirReal = workDir ? resolveRealPath(workDir) : null;
-  const resolved = scope
-    .filter(p => typeof p === 'string' && p.trim())
-    .map(p => resolveUnderDir(p, workDir));
-  const inOwnWorkDir = (p) => Boolean(workDirReal) && within(resolveRealPath(p), workDirReal);
+  const baseNorm = pathKey(baseDir);
+  const repoNorm = pathKey(repo);
+  const workDirNorm = pathKey(workDir);
+  const needsExemptionCheck = workDirNorm !== baseNorm || within(workDir, repo);
+
+  let exemptKey = null;
+  let repoRealNorm = null;
+  const candidateKeys = validScope.map(p => pathKey(resolveUnderDir(p, workDir)));
+
+  if (needsExemptionCheck) {
+    const checkPaths = Array.isArray(allPaths) && allPaths.length ? allPaths : validScope;
+    const exemption = evaluateOwnIgnoredDirExemption({ repo, slotPath: baseDir, cwd: workDir, links, paths: checkPaths, lockBase });
+    if (exemption.repoReal) repoRealNorm = pathKey(exemption.repoReal);
+    if (exemption.exempt && exemption.linkRel) {
+      exemptKey = relKey(exemption.linkRel);
+    } else if (exemption.cwdReal) {
+      for (const raw of validScope) {
+        candidateKeys.push(pathKey(resolvePhysicalFromRealCwd(exemption.cwdReal, raw)));
+      }
+    }
+  }
+
+  const basePrefix = baseNorm.endsWith('/') ? baseNorm : `${baseNorm}/`;
+  const repoPrefix = repoNorm.endsWith('/') ? repoNorm : `${repoNorm}/`;
+  const repoRealPrefix = repoRealNorm && repoRealNorm !== repoNorm
+    ? (repoRealNorm.endsWith('/') ? repoRealNorm : `${repoRealNorm}/`)
+    : null;
+  const uniqueKeys = [...new Set(candidateKeys)];
+
   const hits = [];
   for (const rel of links) {
     if (typeof rel !== 'string' || !rel) continue;
-    const baseTarget = path.join(baseDir, ...rel.split('/'));
-    const repoTarget = path.join(repo, ...rel.split('/'));
-    const baseTargetIsAncestor = Boolean(workDir) && (within(workDir, baseTarget) || withinReal(workDir, baseTarget));
-    const repoTargetIsAncestor = Boolean(workDir) && (within(workDir, repoTarget) || withinReal(workDir, repoTarget));
-    const matched = resolved.some((p) => {
-      const own = inOwnWorkDir(p);
-      const hitBase = (within(p, baseTarget) || withinReal(p, baseTarget)) && !(baseTargetIsAncestor && own);
-      const hitRepo = (within(p, repoTarget) || withinReal(p, repoTarget)) && !(repoTargetIsAncestor && own);
-      return hitBase || hitRepo;
-    });
+    const rk = relKey(rel);
+    if (exemptKey && rk === exemptKey) continue;
+    const baseTarget = `${basePrefix}${rk}`;
+    const repoTarget = `${repoPrefix}${rk}`;
+    const repoRealTarget = repoRealPrefix ? `${repoRealPrefix}${rk}` : null;
+    const matched = uniqueKeys.some(pk =>
+      pk === baseTarget || pk.startsWith(`${baseTarget}/`) ||
+      pk === repoTarget || pk.startsWith(`${repoTarget}/`) ||
+      (repoRealTarget !== null && (pk === repoRealTarget || pk.startsWith(`${repoRealTarget}/`))),
+    );
     if (matched) hits.push(rel);
   }
   return [...new Set(hits)];
 }
 
 // 补充检测尚未建出目录、但已在 .gitignore 中忽略的常见共享依赖/缓存/构建目录（如 node_modules、dist、.cache）。
-// scope 位于工作目录（cwd / baseDir）之内时只检查工作目录以下的相对路径段，工作目录自身路径上的被忽略祖先段不计入。
-export async function checkSharedIgnoredScope(repo, baseDir, scope, links = [], { cwd } = {}) {
-  const hits = sharedIgnoredOverlap(repo, baseDir, scope, links, { cwd });
+export async function checkSharedIgnoredScope(repo, baseDir, scope, links = [], options = {}) {
+  const hits = sharedIgnoredOverlap(repo, baseDir, scope, links, options);
   if (hits.length || !Array.isArray(scope) || !scope.length) return hits;
-  const workDir = (typeof cwd === 'string' && cwd.trim()) ? cwd.trim() : baseDir;
-  const workDirReal = workDir ? resolveRealPath(workDir) : null;
   const suspects = [];
   for (const raw of scope) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
-    const abs = resolveUnderDir(raw, workDir);
-    const absReal = resolveRealPath(abs);
-    const ownReal = Boolean(workDirReal) && within(absReal, workDirReal);
+    const abs = /^(?:[A-Za-z]:[\\/]|\/)/.test(raw.trim()) ? raw.trim() : path.join(baseDir, raw.trim());
     let rel;
-    if (ownReal && workDir && within(abs, workDir)) {
-      rel = normalized(abs).slice(normalized(workDir).length).replace(/^\/+/, '');
-    } else if (ownReal) {
-      rel = normalized(absReal).slice(normalized(workDirReal).length).replace(/^\/+/, '');
-    } else if (within(abs, baseDir)) {
-      rel = normalized(abs).slice(normalized(baseDir).length).replace(/^\/+/, '');
-    } else if (within(abs, repo)) {
-      rel = normalized(abs).slice(normalized(repo).length).replace(/^\/+/, '');
-    } else if (within(absReal, repo)) {
-      rel = normalized(absReal).slice(normalized(repo).length).replace(/^\/+/, '');
-    }
+    if (within(abs, baseDir)) rel = normalized(abs).slice(normalized(baseDir).length).replace(/^\/+/, '');
+    else if (within(abs, repo)) rel = normalized(abs).slice(normalized(repo).length).replace(/^\/+/, '');
     if (!rel) continue;
     const parts = rel.split('/').filter(Boolean);
     const hitIndex = parts.findIndex(seg => SHARED_IGNORED_DIR_HINTS.has(seg.toLowerCase()));
@@ -1256,9 +1421,7 @@ export async function checkSharedIgnoredScope(repo, baseDir, scope, links = [], 
   }
   if (!suspects.length) return [];
   const unique = [...new Set(suspects)];
-  const checked = await gitRun(repo, ['check-ignore', '-z', '--stdin'], {
-    input: `${unique.map(item => `${item}/`).join('\0')}\0`,
-  });
+  const checked = await gitRun(repo, ['check-ignore', '-z', '--', ...unique]);
   if (checked.code !== 0) return [];
   return [...new Set(entries(checked.stdout).map(item => item.replace(/\/$/, '')))];
 }
@@ -1322,24 +1485,44 @@ function lexPassesThrough(lexPath, targetReal) {
 }
 
 // 检查词法上位于 slotPath 内的路径，经 realpath 解析后是否穿过 junction/符号链接落到槽位目录之外；返回逃逸后的物理路径。
-// 当工作目录 cwd 本身已通过祖先 junction 落在槽位之外（例如 .agents/worktrees/<id>），停留在 cwd 真实目录之内的路径不算逃逸。
-export function findJunctionEscapes(slotPath, paths = [], { cwd } = {}) {
+// 当工作目录 cwd 自身真实路径落在槽位之外时，仅当严格满足统一窄豁免条件（R=realpath(cwd) 严格位于主仓某条 link 指向的真实目录 T 之下，
+// 且全部路径按 R 解析的物理路径仍在 R 之内）时豁免；否则落到槽位之外的物理路径一律返回为逃逸并触发整锁。
+export function findJunctionEscapes(slotPath, paths = [], { cwd, repo, links, lockBase } = {}) {
   if (!slotPath || !Array.isArray(paths) || !paths.length) return [];
   const slotReal = resolveRealPath(slotPath);
-  const workDir = (typeof cwd === 'string' && cwd.trim()) ? path.resolve(toLocalPath(cwd)) : null;
-  const workDirReal = workDir ? resolveRealPath(workDir) : null;
-  const cwdOutsideSlot = Boolean(workDirReal) && !within(workDirReal, slotReal);
-  const relBase = workDir ?? slotReal;
+  const workDir = (typeof cwd === 'string' && cwd.trim()) ? cwd.trim() : null;
+  if (!workDir) {
+    const escapes = [];
+    for (const raw of paths) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const trimmed = raw.trim();
+      const lex = /^(?:[A-Za-z]:[\\/]|\/)/.test(trimmed) ? path.resolve(trimmed) : path.resolve(slotReal, trimmed);
+      if (!within(lex, slotPath) && !within(lex, slotReal) && !lexPassesThrough(lex, slotReal)) continue;
+      const real = resolveRealPath(lex);
+      if (!within(real, slotReal)) escapes.push(real);
+    }
+    return [...new Set(escapes)];
+  }
+
+  const cwdReal = resolveRealPath(workDir);
+  if (within(cwdReal, slotReal)) {
+    const escapes = [];
+    for (const raw of paths) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const local = toLocalPath(raw);
+      const lex = /^(?:[A-Za-z]:[\\/]|\/)/.test(local) ? path.resolve(local) : path.resolve(cwdReal, local);
+      if (!within(lex, slotPath) && !within(lex, slotReal) && !lexPassesThrough(lex, slotReal)) continue;
+      const phys = resolvePhysicalFromRealCwd(cwdReal, raw);
+      if (!within(phys, slotReal)) escapes.push(phys);
+    }
+    return [...new Set(escapes)];
+  }
+
+  const exemption = evaluateOwnIgnoredDirExemption({ repo, slotPath, cwd: workDir, links, paths, lockBase });
+  if (exemption.exempt) return [];
   const escapes = [];
-  for (const raw of paths) {
-    if (typeof raw !== 'string' || !raw.trim()) continue;
-    const trimmed = toLocalPath(raw);
-    const lex = /^(?:[A-Za-z]:[\\/]|\/)/.test(trimmed) ? path.resolve(trimmed) : path.resolve(relBase, trimmed);
-    if (!within(lex, slotPath) && !within(lex, slotReal) && !lexPassesThrough(lex, slotReal)) continue;
-    const real = resolveRealPath(lex);
-    if (within(real, slotReal)) continue;
-    if (cwdOutsideSlot && (within(lex, workDir) || within(lex, workDirReal)) && within(real, workDirReal)) continue;
-    escapes.push(real);
+  for (const phys of exemption.physicalPaths) {
+    if (!within(phys, slotReal)) escapes.push(phys);
   }
   return [...new Set(escapes)];
 }

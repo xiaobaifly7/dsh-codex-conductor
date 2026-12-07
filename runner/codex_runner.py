@@ -755,6 +755,150 @@ def _lex_passes_through(lex_str, wt_real, wt_lex):
     return False
 
 
+def _is_symlink_or_junction(p):
+    try:
+        if os.path.islink(p):
+            return True
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc) and is_junc(p):
+            return True
+        st = os.lstat(p)
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _is_real_directory(p):
+    try:
+        if _is_symlink_or_junction(p):
+            return False
+        st = os.lstat(p)
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    except OSError:
+        return False
+    return normalized_path(os.path.realpath(p)) == normalized_path(p)
+
+
+def _read_exclude_links(slot_path):
+    slot_local = local_path(slot_path)
+    git_marker = Path(slot_local) / ".git"
+    try:
+        if not git_marker.is_file():
+            return None
+        text = git_marker.read_text("utf-8", "replace").strip()
+    except OSError:
+        return None
+    if not text.lower().startswith("gitdir:"):
+        return None
+    raw_dir = text[7:].strip()
+    git_dir = local_path(raw_dir)
+    if not os.path.isabs(git_dir):
+        git_dir = os.path.normpath(os.path.join(slot_local, git_dir))
+    exclude_file = Path(git_dir) / "conversation-links.exclude"
+    try:
+        if not exclude_file.is_file():
+            return None
+        lines = exclude_file.read_text("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    out = set()
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        s = re.sub(r"^/+", "", s)
+        s = re.sub(r"\\([*?\[\]\\ ])", r"\1", s)
+        s = s.replace("\\", "/").strip("/")
+        if s:
+            out.add(s.lower() if IS_WIN else s)
+    return out
+
+
+def _resolve_physical_from_real_cwd(cwd_real_str, raw):
+    p = local_path(raw)
+    if not IS_WIN:
+        p = p.replace("\\", "/")
+    parts_raw = p.replace("\\", "/").split("/")
+    if ".." not in parts_raw:
+        return scope_path(cwd_real_str, raw)
+    is_abs = os.path.isabs(p) or bool(re.match(r"^[A-Za-z]:[\\/]", p))
+    if is_abs:
+        drive, tail = os.path.splitdrive(p)
+        cur = (drive + os.sep) if drive else os.sep
+        rest = tail.lstrip("\\/")
+    else:
+        cur = cwd_real_str
+        rest = p
+    for seg in rest.replace("\\", "/").split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            cur = os.path.dirname(cur)
+            continue
+        nxt = os.path.join(cur, seg)
+        if os.path.lexists(nxt):
+            try:
+                cur = os.path.realpath(nxt)
+            except OSError:
+                cur = nxt
+        else:
+            cur = nxt
+    return os.path.realpath(cur)
+
+
+def _own_ignored_dir_exempt(cwd_real_str, wt_path, lock_base_real, repo, physical_paths):
+    """Unified narrow exemption matching worktree.mjs:evaluateOwnIgnoredDirExemption.
+
+    Exempt only when BOTH hold:
+    (1) R = realpath(cwd) is strictly under a real (non-symlink/non-junction) main-repo link target T
+        (R != T, realpath(T) == T) and not inside conv_wt (lock_base_real);
+    (2) every scope / writable_roots physical path (resolved from R with `..` after realpath) stays inside R.
+    """
+    if not (isinstance(repo, str) and repo.strip()):
+        return False
+    repo_real_str = os.path.realpath(local_path(repo))
+    repo_real = Path(tree_key(repo_real_str))
+    cwd_real = Path(tree_key(cwd_real_str))
+    if cwd_real == repo_real or not cwd_real.is_relative_to(repo_real):
+        return False
+    if lock_base_real and cwd_real.is_relative_to(Path(tree_key(lock_base_real))):
+        return False
+
+    rel_parts = cwd_real.relative_to(repo_real).parts
+    if len(rel_parts) < 2:
+        return False
+
+    exclude_links = _read_exclude_links(wt_path)
+    slot_local = local_path(wt_path)
+    matched_t = None
+    for i in range(1, len(rel_parts)):
+        prefix_parts = rel_parts[:i]
+        rel_str = "/".join(prefix_parts)
+        rel_key = rel_str.lower() if IS_WIN else rel_str
+        candidate_t = os.path.join(repo_real_str, *prefix_parts)
+        if exclude_links is not None:
+            if rel_key not in exclude_links:
+                continue
+        else:
+            slot_link = os.path.join(slot_local, *prefix_parts)
+            if not _is_symlink_or_junction(slot_link):
+                continue
+            if tree_key(slot_link) != tree_key(candidate_t):
+                continue
+        if not _is_real_directory(candidate_t):
+            continue
+        matched_t = candidate_t
+        break
+
+    if matched_t is None:
+        return False
+
+    return all(Path(tree_key(phys)).is_relative_to(cwd_real) for phys in physical_paths)
+
+
 def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
     if not writer(sandbox, context):
         return {}
@@ -775,14 +919,19 @@ def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
         junction_escapes = []
         cwd_real_path = Path(tree_key(cwd_real_str))
         cwd_outside_wt = not cwd_real_path.is_relative_to(wt_real)
-        for p in (*raw_scope, *raw_writable):
-            lex_str = _lexical_path(cwd_real_str, p)
-            real_p = scope_path(cwd_real_str, p)
-            real_p_path = Path(tree_key(real_p))
-            if _lex_passes_through(lex_str, wt_real, wt_lex) and not real_p_path.is_relative_to(wt_real):
-                if cwd_outside_wt and real_p_path.is_relative_to(cwd_real_path):
-                    continue
-                junction_escapes.append(real_p)
+        all_paths = (*raw_scope, *raw_writable)
+        if cwd_outside_wt:
+            physical_paths = [_resolve_physical_from_real_cwd(cwd_real_str, p) for p in all_paths]
+            if not _own_ignored_dir_exempt(cwd_real_str, wt_path, lock_base_real, routing.get("worktree_repo"), physical_paths):
+                for phys in physical_paths:
+                    if not Path(tree_key(phys)).is_relative_to(wt_real):
+                        junction_escapes.append(phys)
+        else:
+            for p in all_paths:
+                lex_str = _lexical_path(cwd_real_str, p)
+                real_p = _resolve_physical_from_real_cwd(cwd_real_str, p)
+                if _lex_passes_through(lex_str, wt_real, wt_lex) and not Path(tree_key(real_p)).is_relative_to(wt_real):
+                    junction_escapes.append(real_p)
         if routing.get("worktree_lock_all") is True or junction_escapes:
             roots = [lock_base_real]
             for shared in routing.get("worktree_shared_ignored_roots") or []:

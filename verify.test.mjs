@@ -5758,3 +5758,112 @@ test('repo-root cwd with scope pointing into ignored .agents/... must still set 
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
+
+test('review counterexamples 1a/1b/1c/2 (plugin dispatch): junction-to-tracked, junction-to-conv_wt, exact ignored root cwd, and .. escape must all set worktree_lock_all=true', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-review-ce-');
+  let h;
+  try {
+    const { mkdirSync, realpathSync, symlinkSync } = await import('node:fs');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    writeFileSync(path.join(root, '.gitignore'), 'vm\n*.bin\n.agents\nsub_link\nconv_link\n');
+    git(root, 'add', '.gitignore');
+    git(root, 'commit', '-q', '-m', 'ignore .agents, sub_link, conv_link');
+
+    const ownWt = path.join(root, '.agents', 'worktrees', 'dsh-4a7562d3-b642');
+    const otherWt = path.join(root, '.agents', 'worktrees', 'dsh-other');
+    mkdirSync(path.join(ownWt, 'tools', 'a'), { recursive: true });
+    mkdirSync(path.join(otherWt, 'tools', 'b'), { recursive: true });
+    writeFileSync(path.join(ownWt, 'tools', 'a', 'seed.txt'), 'ok\n');
+    // 1a: ignored junction repo/sub_link -> repo/src (tracked directory!)
+    const repoSubLink = path.join(root, 'sub_link');
+    symlinkSync(path.join(root, 'src'), repoSubLink, linkType);
+
+    const { clearIgnoredCache } = await import('./worktree.mjs');
+    clearIgnoredCache(root);
+
+    const stateDir = path.join(base, 'state');
+    h = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+      hooks: {
+        onStart({ record }) {
+          const realCwd = realpathSync(record.cwd);
+          record.cwd = realCwd;
+          record.scope_paths = record.scope.map(s => (path.isAbsolute(s) ? realpathSync(s) : path.resolve(realCwd, s)));
+        },
+      },
+    });
+
+    // 1c: cwd is exact ignored root repo/.agents, scope writes to another session's dir -> MUST lock all!
+    const agentsRootCaller = { agent: { id: 'session-ce1c0001-0', session: { header: { cwd: path.join(root, '.agents') }, log: [] } } };
+    const r1c = await h.tools.codex_run.execute({
+      task: '修改 worktrees/dsh-other/tools/b',
+      acceptance,
+      write: true,
+      host_access: true,
+      scope: ['worktrees/dsh-other/tools/b'],
+    }, agentsRootCaller);
+    assert.equal(
+      h.stateJobs.get(r1c.job_id).context.routing.worktree_lock_all,
+      true,
+      '1c: cwd === repo/.agents writing worktrees/dsh-other must set worktree_lock_all=true',
+    );
+    h.stateJobs.get(r1c.job_id).status = 'completed';
+    h.stateJobs.get(r1c.job_id).execution_status = 'completed';
+
+    // 1a: cwd = repo/sub_link (junction -> tracked repo/src), scope = ['a.txt'] -> MUST lock all!
+    const subLinkCaller = { agent: { id: 'session-ce1a0001-0', session: { header: { cwd: repoSubLink }, log: [] } } };
+    const r1a = await h.tools.codex_run.execute({
+      task: '修改 sub_link 下的 a.txt 文件内容并核对',
+      acceptance,
+      write: true,
+      host_access: true,
+      scope: ['a.txt'],
+    }, subLinkCaller);
+    assert.equal(
+      h.stateJobs.get(r1a.job_id).context.routing.worktree_lock_all,
+      true,
+      '1a: cwd at ignored junction pointing to tracked repo/src must set worktree_lock_all=true',
+    );
+    h.stateJobs.get(r1a.job_id).status = 'completed';
+    h.stateJobs.get(r1a.job_id).execution_status = 'completed';
+
+    // 2: own cwd = repo/.agents/worktrees/dsh-4a7562d3-b642, scope = ['../../../src/a.txt'] -> MUST lock all!
+    const ownWtCaller = { agent: { id: 'session-ce020001-0', session: { header: { cwd: ownWt }, log: [] } } };
+    const r2 = await h.tools.codex_run.execute({
+      task: '修改 ../../../src/a.txt',
+      acceptance,
+      write: true,
+      host_access: true,
+      scope: ['../../../src/a.txt'],
+    }, ownWtCaller);
+    assert.equal(
+      h.stateJobs.get(r2.job_id).context.routing.worktree_lock_all,
+      true,
+      '2: ../../../src/a.txt escaping own cwd after realpath(cwd) must set worktree_lock_all=true',
+    );
+    const convPathFor1b = h.stateJobs.get(r2.job_id).context.routing.worktree_lock_base;
+    h.stateJobs.get(r2.job_id).status = 'completed';
+    h.stateJobs.get(r2.job_id).execution_status = 'completed';
+
+    // 1b: ignored junction repo/conv_link -> conv_wt, cwd = repo/conv_link, scope = ['src/a.txt'] -> MUST lock all!
+    const repoConvLink = path.join(root, 'conv_link');
+    symlinkSync(convPathFor1b, repoConvLink, linkType);
+    clearIgnoredCache(root);
+    const convLinkCaller = { agent: { id: 'session-ce1b0001-0', session: { header: { cwd: repoConvLink }, log: [] } } };
+    const r1b = await h.tools.codex_run.execute({
+      task: '修改 conv_link 下的 src/a.txt 文件内容并核对',
+      acceptance,
+      write: true,
+      host_access: true,
+      scope: ['src/a.txt'],
+    }, convLinkCaller);
+    assert.equal(
+      h.stateJobs.get(r1b.job_id).context.routing.worktree_lock_all,
+      true,
+      '1b: cwd at ignored junction pointing to conv_wt must set worktree_lock_all=true',
+    );
+  } finally {
+    h?.dispose();
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});

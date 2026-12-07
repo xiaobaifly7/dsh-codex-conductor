@@ -11309,7 +11309,8 @@ class PerJobWorktreeTests(unittest.TestCase):
             os.symlink(str(repo / ".agents"), str(link_path))
 
         ctx = {"owner": "s-own", "task": "own", "write": True,
-               "routing": {"worktree_path": str(slot1), "worktree_lock_base": str(conv), "worktree_job_id": "j-own"}}
+               "routing": {"worktree_path": str(slot1), "worktree_lock_base": str(conv),
+                           "worktree_repo": str(repo), "worktree_job_id": "j-own"}}
         relocated_own = str(slot1 / ".agents" / "worktrees" / "dsh-own" / "tools" / "a")
         roots_own = self.runner.write_lock_roots(str(own_wt), "danger-full-access", [], ctx, [relocated_own])
         keys_own = [self.runner.tree_key(p) for p in roots_own.values()]
@@ -11323,6 +11324,62 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertIn(self.runner.tree_key(str(conv)), keys_other,
                       "scope escaping own cwd into sibling worktree through slot junction must still lock conv_wt")
         self.assertIn(self.runner.tree_key(str(other_wt / "tools" / "b")), keys_other)
+
+    def _setup_review_counterexample_dirs(self, suffix):
+        repo = self.tmp / f"repo_ce_py_{suffix}"
+        src = repo / "src"
+        own_wt = repo / ".agents" / "worktrees" / "dsh-own"
+        other_wt = repo / ".agents" / "worktrees" / "dsh-other"
+        conv = self.tmp / "wt" / f"repo_ce_py_{suffix}" / "conv-ce"
+        slot1 = self.tmp / "wt" / f"repo_ce_py_{suffix}" / "_j" / "1"
+        for d in (src, own_wt / "tools", other_wt / "tools", conv, slot1):
+            d.mkdir(parents=True, exist_ok=True)
+        (src / "app.js").write_text("console.log(1)\n", encoding="utf-8")
+
+        def make_link(dst, target):
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(target)],
+                               check=True, capture_output=True)
+            else:
+                os.symlink(str(target), str(dst))
+
+        make_link(repo / "sub_link", src)
+        make_link(slot1 / "sub_link", repo / "sub_link")
+        make_link(slot1 / ".agents", repo / ".agents")
+        ctx = {"owner": f"s-ce-{suffix}", "task": "ce", "write": True,
+               "routing": {"worktree_path": str(slot1), "worktree_lock_base": str(conv),
+                           "worktree_repo": str(repo), "worktree_job_id": f"j-ce-{suffix}"}}
+        return repo, src, own_wt, conv, slot1, ctx
+
+    def test_review_counterexample_1a_junction_to_tracked_still_locks_all_in_runner(self):
+        repo, src, _own_wt, conv, slot1, ctx = self._setup_review_counterexample_dirs("1a")
+        roots_1a = self.runner.write_lock_roots(str(slot1 / "sub_link"), "danger-full-access", [], ctx, ["app.js"])
+        keys_1a = [self.runner.tree_key(p) for p in roots_1a.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_1a,
+                      "1a: junction-to-tracked-dir cwd must NOT be exempt and must lock conv_wt")
+        self.assertIn(self.runner.tree_key(str(src / "app.js")), keys_1a)
+
+    def test_review_counterexample_1c_exact_ignored_root_still_locks_all_in_runner(self):
+        repo, _src, _own_wt, conv, _slot1, ctx = self._setup_review_counterexample_dirs("1c")
+        roots_1c = self.runner.write_lock_roots(str(repo / ".agents"), "danger-full-access", [], ctx, ["worktrees/dsh-other/tools"])
+        keys_1c = [self.runner.tree_key(p) for p in roots_1c.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_1c,
+                      "1c: cwd equal to shared ignored root T must NOT be exempt and must lock conv_wt")
+
+    def test_review_counterexample_2_dotdot_escape_still_locks_all_in_runner(self):
+        _repo, src, own_wt, conv, slot1, ctx = self._setup_review_counterexample_dirs("2")
+        roots_2_rel = self.runner.write_lock_roots(str(own_wt), "danger-full-access", [], ctx, ["../../../src/app.js"])
+        keys_2_rel = [self.runner.tree_key(p) for p in roots_2_rel.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_2_rel,
+                      "2: relative ../../../src/app.js escaping own cwd must lock conv_wt")
+        self.assertIn(self.runner.tree_key(str(src / "app.js")), keys_2_rel)
+
+        abs_dotdot = str(slot1 / ".agents" / "worktrees" / "dsh-own" / ".." / ".." / ".." / "src" / "app.js")
+        roots_2_abs = self.runner.write_lock_roots(str(own_wt), "danger-full-access", [], ctx, [abs_dotdot])
+        keys_2_abs = [self.runner.tree_key(p) for p in roots_2_abs.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_2_abs,
+                      "2: absolute path with .. after junction must resolve .. after realpath and lock conv_wt")
+        self.assertIn(self.runner.tree_key(str(src / "app.js")), keys_2_abs)
 
     @unittest.skipUnless(os.name == "nt", "Windows 8.3 short path test")
     def test_r2_4a_windows_83_short_worktree_path_vs_long_cwd_detects_junction_escape(self):
