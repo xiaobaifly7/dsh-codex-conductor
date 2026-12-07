@@ -2629,3 +2629,33 @@ test('review counterexample 2: .. escape from relocated own cwd under .agents/wo
     `2 (absolute path with .. after junction) must resolve .. after junction realpath to repo/src/a.txt (got ${JSON.stringify(esc2Abs)})`,
   );
 });
+
+test('uppercase ignored dir name (MyIgnored/worktrees/x) with own-file scope is exempt consistently in JS', async () => {
+  const root = repo('own-cwd-uppercase-ignored');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\nMyIgnored\n');
+  commitAll(root, 'ignore MyIgnored');
+
+  const ownWt = path.join(root, 'MyIgnored', 'worktrees', 'dsh-own');
+  const ownTool = path.join(ownWt, 'tools', 'a');
+  mkdirSync(ownTool, { recursive: true });
+  writeFileSync(path.join(ownTool, 'note.md'), 'ok\n');
+  clearIgnoredCache(root);
+
+  const conv = await openWorktree({ repo: root, owner: 'session-upper001-0', maxUntracked: 10 });
+  const base = git(root, 'rev-parse', conv.branch).trim();
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: 'job/upper001/j1', existingSlots: [],
+  });
+  assert.ok(slot.links.includes('MyIgnored'), 'sanity: MyIgnored recorded with original case in slot.links');
+
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, slot.path, [ownTool], slot.links, { cwd: ownWt, lockBase: conv.path }),
+    [],
+    'JS must exempt own-file scope inside uppercase MyIgnored/worktrees/x',
+  );
+  assert.deepEqual(
+    findJunctionEscapes(slot.path, [ownTool], { cwd: ownWt, repo: root, links: slot.links, lockBase: conv.path }),
+    [],
+    'JS findJunctionEscapes must exempt own-file scope inside uppercase MyIgnored/worktrees/x',
+  );
+});

@@ -782,8 +782,14 @@ def _is_real_directory(p):
     return normalized_path(os.path.realpath(p)) == normalized_path(p)
 
 
-def _read_exclude_links(slot_path):
+def _is_windows_backed_path(p):
+    return not IS_WIN and bool(re.match(r"^/mnt/[A-Za-z](/|$)", os.path.normpath(p)))
+
+
+def _read_exclude_links(slot_path, *, case_insensitive=None):
     slot_local = local_path(slot_path)
+    if case_insensitive is None:
+        case_insensitive = IS_WIN or _is_windows_backed_path(slot_local)
     git_marker = Path(slot_local) / ".git"
     try:
         if not git_marker.is_file():
@@ -813,7 +819,7 @@ def _read_exclude_links(slot_path):
         s = re.sub(r"\\([*?\[\]\\ ])", r"\1", s)
         s = s.replace("\\", "/").strip("/")
         if s:
-            out.add(s.lower() if IS_WIN else s)
+            out.add(s.lower() if case_insensitive else s)
     return out
 
 
@@ -871,19 +877,27 @@ def _own_ignored_dir_exempt(cwd_real_str, wt_path, lock_base_real, repo, physica
     if len(rel_parts) < 2:
         return False
 
-    exclude_links = _read_exclude_links(wt_path)
+    case_insensitive = IS_WIN or _is_windows_backed_path(repo_real_str)
+    repo_norm_parts = Path(os.path.normpath(repo_real_str)).parts
+    cwd_norm_parts = Path(os.path.normpath(cwd_real_str)).parts
+    orig_rel_parts = cwd_norm_parts[len(repo_norm_parts):]
+    if len(orig_rel_parts) != len(rel_parts):
+        orig_rel_parts = rel_parts
+
+    exclude_links = _read_exclude_links(wt_path, case_insensitive=case_insensitive)
     slot_local = local_path(wt_path)
     matched_t = None
     for i in range(1, len(rel_parts)):
         prefix_parts = rel_parts[:i]
+        orig_prefix_parts = orig_rel_parts[:i]
         rel_str = "/".join(prefix_parts)
-        rel_key = rel_str.lower() if IS_WIN else rel_str
-        candidate_t = os.path.join(repo_real_str, *prefix_parts)
+        rel_key = rel_str.lower() if case_insensitive else rel_str
+        candidate_t = os.path.join(repo_real_str, *orig_prefix_parts)
         if exclude_links is not None:
             if rel_key not in exclude_links:
                 continue
         else:
-            slot_link = os.path.join(slot_local, *prefix_parts)
+            slot_link = os.path.join(slot_local, *orig_prefix_parts)
             if not _is_symlink_or_junction(slot_link):
                 continue
             if tree_key(slot_link) != tree_key(candidate_t):

@@ -11381,6 +11381,75 @@ class PerJobWorktreeTests(unittest.TestCase):
                       "2: absolute path with .. after junction must resolve .. after realpath and lock conv_wt")
         self.assertIn(self.runner.tree_key(str(src / "app.js")), keys_2_abs)
 
+    @unittest.skipIf(os.name == "nt", "WSL /mnt/<drive>/ case-folding only applies on POSIX")
+    def test_wsl_mnt_uppercase_ignored_dir_exempt_matches_js(self):
+        # Mirror WSL (IS_WIN=False) with /mnt/<drive>/... paths and uppercase dir name in conversation-links.exclude.
+        real_repo = self.tmp / "wsl_repo"
+        real_own = real_repo / "MyIgnored" / "worktrees" / "dsh-own"
+        real_tool = real_own / "tools" / "a"
+        real_conv = self.tmp / "wsl_conv"
+        real_slot = self.tmp / "wsl_slot"
+        slot_gitdir = self.tmp / "wsl_slot_gitdir"
+        for d in (real_tool, real_conv, real_slot, slot_gitdir):
+            d.mkdir(parents=True, exist_ok=True)
+        (real_slot / ".git").write_text(f"gitdir: {slot_gitdir}\n", encoding="utf-8")
+        (slot_gitdir / "conversation-links.exclude").write_text("/MyIgnored\n", encoding="utf-8")
+
+        wsl_repo = "/mnt/f/Project"
+        wsl_own = "/mnt/f/Project/MyIgnored/worktrees/dsh-own"
+        wsl_tool = "/mnt/f/Project/MyIgnored/worktrees/dsh-own/tools/a"
+        wsl_conv = "/mnt/f/conversation-worktrees/Project/conv-1"
+        wsl_slot = "/mnt/f/conversation-worktrees/Project/_j/1"
+
+        def to_real(p):
+            s = os.path.normpath(str(p))
+            for prefix, target in (
+                (wsl_repo, str(real_repo)),
+                (wsl_slot, str(real_slot)),
+                (wsl_conv, str(real_conv)),
+            ):
+                if s.lower() == prefix.lower():
+                    return target
+                if s.lower().startswith(prefix.lower() + "/"):
+                    return target + s[len(prefix):]
+            return s
+
+        orig_realpath = os.path.realpath
+        orig_is_real_dir = self.runner._is_real_directory
+        orig_read_exclude = self.runner._read_exclude_links
+
+        def fake_realpath(p):
+            s = os.path.normpath(str(p))
+            if s.lower().startswith("/mnt/f/"):
+                return s
+            return orig_realpath(p)
+
+        def fake_is_real_dir(p):
+            return orig_is_real_dir(to_real(p))
+
+        def fake_read_exclude(slot_path, *args, **kwargs):
+            return orig_read_exclude(to_real(slot_path), *args, **kwargs)
+
+        ctx = {
+            "owner": "s-wsl-upper",
+            "task": "wsl uppercase ignored dir",
+            "write": True,
+            "routing": {
+                "worktree_path": wsl_slot,
+                "worktree_lock_base": wsl_conv,
+                "worktree_repo": wsl_repo,
+                "worktree_job_id": "j-wsl-upper",
+            },
+        }
+        with mock.patch.object(os.path, "realpath", side_effect=fake_realpath), \
+             mock.patch.object(self.runner, "_is_real_directory", side_effect=fake_is_real_dir), \
+             mock.patch.object(self.runner, "_read_exclude_links", side_effect=fake_read_exclude):
+            roots = self.runner.write_lock_roots(wsl_own, "danger-full-access", [], ctx, [wsl_tool])
+        keys = [self.runner.tree_key(p) for p in roots.values()]
+        self.assertNotIn(self.runner.tree_key(wsl_conv), keys,
+                         "WSL /mnt/<drive>/ uppercase ignored dir (MyIgnored) must be exempt like JS")
+        self.assertIn(self.runner.tree_key(wsl_tool), keys)
+
     @unittest.skipUnless(os.name == "nt", "Windows 8.3 short path test")
     def test_r2_4a_windows_83_short_worktree_path_vs_long_cwd_detects_junction_escape(self):
         import ctypes
