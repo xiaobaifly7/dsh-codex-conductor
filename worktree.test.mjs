@@ -7,7 +7,7 @@ import path from 'node:path';
 import {
   acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, findJunctionEscapes, findUnexpectedDeletions, jobWorktreeStatus,
   loadRawFs, mainRepoGitWrite, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
-  sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
+  sameRealPath, sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
 const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-worktree-test-')));
@@ -2615,16 +2615,17 @@ test('review counterexample 1c: cwd equal to exact shared ignored root repo/.age
 test('review counterexample 2: .. escape from relocated own cwd under .agents/worktrees/x must resolve after realpath and lock all', async () => {
   const { root, conv, slot } = await makeCounterexampleFixture('ce-2');
   const relocatedOwn = path.join(slot.path, '.agents', 'worktrees', 'dsh-own');
+  const expectedTarget = path.join(root, 'src', 'a.txt');
   const esc2Rel = findJunctionEscapes(slot.path, ['../../../src/a.txt'], { cwd: relocatedOwn, repo: root, links: slot.links, lockBase: conv.path });
   assert.ok(
-    esc2Rel.some(p => path.resolve(p).toLowerCase() === path.resolve(root, 'src', 'a.txt').toLowerCase()),
+    esc2Rel.some(p => sameRealPath(p, expectedTarget)),
     `2 (relative ../../../src/a.txt from relocated own cwd) must escape to repo/src/a.txt (got ${JSON.stringify(esc2Rel)})`,
   );
   const esc2Abs = findJunctionEscapes(slot.path, [`${relocatedOwn}/../../../src/a.txt`], {
     cwd: relocatedOwn, repo: root, links: slot.links, lockBase: conv.path,
   });
   assert.ok(
-    esc2Abs.some(p => path.resolve(p).toLowerCase() === path.resolve(root, 'src', 'a.txt').toLowerCase()),
+    esc2Abs.some(p => sameRealPath(p, expectedTarget)),
     `2 (absolute path with .. after junction) must resolve .. after junction realpath to repo/src/a.txt (got ${JSON.stringify(esc2Abs)})`,
   );
 });
