@@ -461,11 +461,10 @@ test('item 3: before/after main checkout audit records main_checkout_touched, wr
   assert.equal(touchedB.stash_changed, true);
   assert.equal(touchedB.stash_before, 0);
   assert.equal(touchedB.stash_after, 1);
-  const segDiff = touchedB.files.find(f => f.path === 'resources/seg9.yaml');
-  assert.ok(segDiff, 'modified dirty file must be listed in main_checkout_touched');
-  assert.equal(segDiff.before_hash, beforeHash);
-  assert.equal(segDiff.after_hash, afterHash);
   assert.ok(touchedB.files.some(f => f.path === 'rogue-new.txt' && f.change === 'added_dirty'));
+  // 0.9.262: already-dirty file with content-only hash change (same status M->M) is weak signal -> info only, not in main_checkout_touched
+  assert.equal(touchedB.files.some(f => f.path === 'resources/seg9.yaml'), false,
+    'already-dirty content-only change must stay in info and not pollute strong main_checkout_touched');
 
   // 3) Planner receipt warning uses neutral concurrent-safe wording and instructs not to touch main checkout
   assert.match(statusRes.next, /本单期间这些主检出文件发生了变化/);
@@ -478,6 +477,11 @@ test('item 3: before/after main checkout audit records main_checkout_touched, wr
   const touchHealth = healthEntries.find(e => e.reason === 'main_checkout_touched' && e.job_id === started.job_id);
   assert.ok(touchHealth, 'merge-health.json must contain main_checkout_touched entry');
   assert.equal(touchHealth.status, 'warning');
+  const weakInfoHealth = healthEntries.find(e => e.reason === 'main_checkout_dirty_content_changed' && e.file === 'resources/seg9.yaml');
+  assert.ok(weakInfoHealth, 'merge-health.json must record already-dirty content-only change as info');
+  assert.equal(weakInfoHealth.status, 'info');
+  assert.equal(weakInfoHealth.before_hash, beforeHash);
+  assert.equal(weakInfoHealth.after_hash, afterHash);
 
   const intentStore = createIntentStore(stateDir);
   const intentSnap = await buildSessionIntents({

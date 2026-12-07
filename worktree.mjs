@@ -1218,6 +1218,17 @@ export async function snapshotMainCheckouts(repos, {
   return { at: new Date().toISOString(), repos: captured };
 }
 
+export function classifyMainCheckoutFileDiff(beforeFile, afterFile) {
+  // 强信号：干净文件变脏 / 新增未跟踪文件 / 脏文件变干净或被删除 / 状态码变化（如 M→D）
+  if (!beforeFile && afterFile) return 'strong';
+  if (beforeFile && !afterFile) return 'strong';
+  if (!beforeFile || !afterFile) return 'weak';
+  if ((beforeFile.status ?? null) !== (afterFile.status ?? null)) return 'strong';
+  if (beforeFile.hash !== 'missing' && afterFile.hash === 'missing') return 'strong';
+  // 弱信号：前后处于同一未提交状态、仅内容哈希变化（例如本就脏的常驻日志被追加）
+  return 'weak';
+}
+
 export function diffMainCheckoutSnapshots(before, after) {
   if (!before?.repos?.length || !after?.repos?.length) return [];
   const afterByKey = new Map(after.repos.map(r => [r.key, r]));
@@ -1238,6 +1249,7 @@ export function diffMainCheckoutSnapshots(before, after) {
         changedFiles.push({
           path: rel,
           change: 'added_dirty',
+          signal: 'strong',
           before_hash: null,
           after_hash: af.hash ?? null,
           before_status: null,
@@ -1247,15 +1259,19 @@ export function diffMainCheckoutSnapshots(before, after) {
         changedFiles.push({
           path: rel,
           change: 'cleared_dirty',
+          signal: 'strong',
           before_hash: bf.hash ?? null,
           after_hash: null,
           before_status: bf.status ?? null,
           after_status: null,
         });
       } else if (bf && af && (bf.hash !== af.hash || bf.status !== af.status)) {
+        const signal = classifyMainCheckoutFileDiff(bf, af);
+        const statusChanged = (bf.status ?? null) !== (af.status ?? null);
         changedFiles.push({
           path: rel,
-          change: 'modified',
+          change: statusChanged ? 'status_changed' : 'modified',
+          signal,
           before_hash: bf.hash ?? null,
           after_hash: af.hash ?? null,
           before_status: bf.status ?? null,
@@ -1264,8 +1280,12 @@ export function diffMainCheckoutSnapshots(before, after) {
       }
     }
     if (headChanged || stashChanged || changedFiles.length > 0) {
+      const strongFiles = changedFiles.filter(f => f.signal === 'strong');
+      const weakFiles = changedFiles.filter(f => f.signal === 'weak');
+      const signal = (headChanged || stashChanged || strongFiles.length > 0) ? 'strong' : 'weak';
       diffs.push({
         repo: a.repo || b.repo,
+        signal,
         head_before: b.head ?? null,
         head_after: a.head ?? null,
         head_changed: headChanged,
@@ -1273,6 +1293,8 @@ export function diffMainCheckoutSnapshots(before, after) {
         stash_after: a.stash_count ?? 0,
         stash_changed: stashChanged,
         files: changedFiles,
+        strong_files: strongFiles,
+        weak_files: weakFiles,
       });
     }
   }

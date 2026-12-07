@@ -2739,20 +2739,43 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const after = await snapshotMainCheckouts(snapshotRepos, { signal: exec?.signal }).catch(() => null);
       if (!after) return null;
       const rawTouched = diffMainCheckoutSnapshots(before, after);
-      // 过滤完全由插件自身合法合并（mergeIntentToMain / mergeWorktree）解释的 HEAD 变化，避免并发双目的误报。
+      // 两级主检出审计分流：
+      // - 强信号：非插件自身合并解释的 HEAD 变化 / stash 变化 / 未提交文件集合或状态码变化（写入 main_checkout_touched、warning、回执提醒）
+      // - 弱信号：前后同一未提交状态且仅内容哈希变化（只写入 merge-health 按仓+文件合并的 info，不写回执、不弹警告）
       const persistedAfter = mainCheckoutAuditFile ? readMainCheckoutAuditStore() : persisted;
-      const unexplained = [];
+      const unexplainedStrong = [];
+      const weakTouched = [];
       for (const item of rawTouched) {
         let headChanged = Boolean(item.head_changed);
         if (headChanged && isPluginExplainedHeadAdvance(item.repo, item.head_before, item.head_after, persistedAfter?.headAdvances)) {
           headChanged = false;
         }
-        if (headChanged || item.stash_changed || (Array.isArray(item.files) && item.files.length > 0)) {
-          unexplained.push({ ...item, head_changed: headChanged });
+        const allFiles = Array.isArray(item.files) ? item.files : [];
+        const strongFiles = allFiles.filter(f => f?.signal !== 'weak');
+        const weakFiles = allFiles.filter(f => f?.signal === 'weak');
+        if (headChanged || item.stash_changed || strongFiles.length > 0) {
+          unexplainedStrong.push({
+            repo: item.repo,
+            signal: 'strong',
+            head_before: item.head_before ?? null,
+            head_after: item.head_after ?? null,
+            head_changed: headChanged,
+            stash_before: item.stash_before ?? 0,
+            stash_after: item.stash_after ?? 0,
+            stash_changed: Boolean(item.stash_changed),
+            files: strongFiles,
+          });
+        }
+        if (weakFiles.length > 0) {
+          weakTouched.push({
+            repo: item.repo,
+            signal: 'weak',
+            files: weakFiles,
+          });
         }
       }
-      // 同一处主检出变化（repo+文件+变化后哈希，或 HEAD/stash 变化）在并发单间只报一次。
-      const { filtered: touched, newKeys } = deduplicateMainCheckoutTouched(unexplained, persistedAfter?.reportedChanges);
+      // 同一处强信号主检出变化（repo+文件+变化后哈希，或 HEAD/stash 变化）在并发单间只报一次。
+      const { filtered: touched, newKeys } = deduplicateMainCheckoutTouched(unexplainedStrong, persistedAfter?.reportedChanges);
       const line = formatMainCheckoutTouchedLine(touched);
       const entry = { touched, line };
       setBoundedMap(mainCheckoutAuditResults, jobId, entry, MAIN_CHECKOUT_AUDIT_MAX_ENTRIES);
@@ -2760,16 +2783,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (mainCheckoutAuditFile) {
         const nextData = readMainCheckoutAuditStore();
         delete nextData.before[jobId];
-        nextData.results[jobId] = { at: new Date().toISOString(), touched };
+        nextData.results[jobId] = {
+          at: new Date().toISOString(),
+          touched,
+          ...(weakTouched.length ? { weak: weakTouched } : {}),
+        };
         const now = Date.now();
         for (const sig of newKeys) nextData.reportedChanges[sig] = now;
         writeMainCheckoutAuditStore(nextData);
       }
-      if (touched.length) {
+      if (touched.length || weakTouched.length) {
         const owner = value.context?.owner ?? exec?.agent?.id ?? null;
         const intentId = canonicalIntentId(value.context?.routing?.intent_id ?? value.context?.intent_id)
           ?? (owner ? intentStore.resolveJobIntentId(owner, value, { aliases }) : null);
-        mergeHealthStore.recordMainCheckoutTouched?.(owner, jobId, intentId, touched);
+        if (touched.length) {
+          mergeHealthStore.recordMainCheckoutTouched?.(owner, jobId, intentId, touched);
+        }
+        if (weakTouched.length) {
+          mergeHealthStore.recordMainCheckoutInfo?.(owner, jobId, intentId, weakTouched);
+        }
       }
       return entry;
     })().finally(() => {
