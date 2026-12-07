@@ -145,6 +145,8 @@ export async function deriveSession({
   purposeStore,
   intentStore = null,
   mergeHealthStore = null,
+  autoResolveStore = null,
+  activeGeminiWrites = null,
   conductor = null,
   aliases,
   workspaces,
@@ -223,14 +225,19 @@ export async function deriveSession({
   const effectiveIntentStore = intentStore ?? (stateDirectory ? createIntentStore(stateDirectory) : null);
   if (effectiveIntentStore) {
     try {
+      const resolvedActiveGeminiWrites = typeof activeGeminiWrites === 'function'
+        ? activeGeminiWrites()
+        : activeGeminiWrites;
       const snap = await buildSessionIntents({
         sessionId: from,
         stateDirectory,
         intentStore: effectiveIntentStore,
         mergeHealthStore,
+        autoResolveStore,
         aliases,
         ctx,
         conductor,
+        ...(Array.isArray(resolvedActiveGeminiWrites) ? { activeGeminiWrites: resolvedActiveGeminiWrites } : {}),
         includeJobIds: true,
       });
       if (Array.isArray(snap?.intents) && snap.intents.length > 0) {

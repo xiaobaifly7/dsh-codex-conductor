@@ -2130,9 +2130,11 @@ window.__ModuleLoader__.load({
     }
 
     function overviewStateLabel(intent) {
+      const custom = typeof intent?.state_label === 'string' ? intent.state_label.trim() : '';
+      const defaultIntentLabel = Object.hasOwn(INTENT_STATE_META, intent?.state) ? INTENT_STATE_META[intent.state].label : '';
+      if (custom && custom !== defaultIntentLabel) return custom;
       const meta = overviewStateMeta(intent?.state);
       if (meta !== INTENT_STATE_FALLBACK) return meta.label;
-      const custom = typeof intent?.state_label === 'string' ? intent.state_label.trim() : '';
       if (custom) return custom;
       return typeof intent?.state === 'string' && intent.state.trim() ? intent.state.trim() : INTENT_STATE_FALLBACK.label;
     }
@@ -2152,11 +2154,18 @@ window.__ModuleLoader__.load({
       const convs = Array.isArray(project?.conversations) ? project.conversations : [];
       let intents = 0, ready_to_merge = 0, blocked = 0, waiting_user = 0;
       for (const conv of convs) {
+        let convHasWaitingIntent = false;
         for (const item of Array.isArray(conv?.intents) ? conv.intents : []) {
           intents += 1;
           if (item?.state === 'ready_to_merge') ready_to_merge += 1;
           else if (item?.state === 'blocked') blocked += 1;
-          else if (item?.state === 'waiting_user') waiting_user += 1;
+          else if (item?.state === 'waiting_user') {
+            waiting_user += 1;
+            convHasWaitingIntent = true;
+          }
+        }
+        if (!convHasWaitingIntent && (conv?.status === 'waiting' || (typeof conv?.waiting_reason === 'string' && conv.waiting_reason.trim()))) {
+          waiting_user += 1;
         }
       }
       return { conversations: convs.length, intents, ready_to_merge, blocked, waiting_user };
@@ -2295,10 +2304,14 @@ window.__ModuleLoader__.load({
                 const convTitle = String(conv?.purpose || conv?.title || '未命名对话');
                 const convTime = formatIntentTime(conv?.updated_at);
                 const intents = sortIntents(conv?.intents);
+                const hasWaitingIntent = intents.some((i) => i?.state === 'waiting_user');
+                const convWaitingReason = typeof conv?.waiting_reason === 'string' && conv.waiting_reason.trim()
+                  ? conv.waiting_reason.trim()
+                  : (conv?.status === 'waiting' && !hasWaitingIntent ? '等待你确认或回复' : '');
+                const convWaitingNote = !hasWaitingIntent && convWaitingReason ? `等你：${convWaitingReason}` : '';
                 const fallbackNote = !intents.length
-                  ? (conv?.waiting_reason
-                      ? `等你：${conv.waiting_reason}`
-                      : (conv?.merge_health && conv.merge_health.status && conv.merge_health.status !== 'ok' && conv.merge_health.message
+                  ? (convWaitingNote
+                      || (conv?.merge_health && conv.merge_health.status && conv.merge_health.status !== 'ok' && conv.merge_health.message
                           ? `合并异常：${conv.merge_health.message}` : ''))
                   : '';
                 return h('div', {
@@ -2311,6 +2324,9 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'dcc-ov-conv-title' }, convTitle),
                       isCurrent ? h('span', { className: 'dcc-ov-conv-current-tag' }, '当前对话') : null),
                     convTime ? h('time', { className: 'dcc-ov-conv-time' }, convTime) : null),
+                  intents.length && convWaitingNote
+                    ? h('div', { className: 'dcc-ov-intent-reason dcc-tone-warn', 'data-dcc-ov-conv-waiting': 'true' }, convWaitingNote)
+                    : null,
                   intents.length
                     ? h('ul', { className: 'dcc-ov-intent-list', 'aria-label': `${convTitle} 的目的清单` },
                         ...intents.map((intent, ii) => {

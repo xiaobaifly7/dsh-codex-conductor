@@ -2,6 +2,13 @@
 
 [English](#english)
 
+`0.9.258` 端到端审计与交接修复、跨实例槽位归属隔离：
+- 项目总览“等你”计数：对话级等待态（如目标阻塞但无活跃提问）计入项目总览“等你”计数并在卡片展示等待原因。
+- 降级扫描修复：`projcache` 降级扫描保留普通会话（`rows.subagent.val={}`），仅过滤含真实 `identity` 的子代理会话。
+- 交接兜底加固：`handOver` 在实时目的查询抛错时兜底注入继承目的清单（过滤已完/已作废项、标注“状态未知”与实时查询失败提示），并透传 `autoResolveStore` / `activeGeminiWrites`。
+- 跨实例槽位归属隔离与白名单校验：槽位旁写入 `_j/.dcc-owner-<n>.json` 归属标记（`resolveRealPath` 保留 `/mnt/<drive>` 路径），复写/回收/缩池/关闭仅操作本实例合法归属槽位，忽略他人实例或标记异常的槽位；桌面版复用历史未标记槽位时自动补写标记。
+- 等旧分支合并显示：零任务排队目的在旧 `conv/*` 分支有待合并提交时于目的栏显示“排队（等旧分支合并）”及原因，旧分支清理后自动恢复。
+
 `0.9.257` 本版包含 PR #211、PR #212、PR #213：
 - 写入单宽根守卫（PR #212，`broadScopeGuard`，默认 `true`）：复用 `writeLockRoots` 与 Windows/WSL 路径规范化（`normPath`/`under`），在同会话（含 `aliases` 交接链）已有在跑/排队（含 `lock_wait`）写入单且新写入单含宽根（等于 `cwd` 或其上级目录）重叠时拒绝派单，并在 `codex_run_batch` 内存在含宽根的重叠写入项时整批拒派；回执写明冲突 `job_id`/项号、宽目录、缩小 `scope` 或等待前单结束两种做法，以及不要用换路径写法绕过的提醒。单张宽根写单无冲突、非宽根重叠排队、跨会话重叠、只读单、`codex_continue` 及 `broadScopeGuard: false` 均保持原行为。
 - 任务依赖图（DAG）自动派单最小可用版本（PR #211，默认关闭）：
@@ -439,6 +446,13 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.258` E2E & handover audit fixes and cross-instance slot ownership isolation:
+- Project overview "waiting for you" count: counts conversation-level waiting states (e.g. blocked goal without active questions) once in project summaries and renders the waiting reason on cards.
+- Fallback scan fix: `projcache` fallback keeps regular sessions (`rows.subagent.val={}`) and only filters genuine subagents carrying `val.identity`.
+- Handover fallback hardening: `handOver` falls back to inherited intent checklists (filtering done/dropped intents, marking unknown live status with a warning notice) when `buildSessionIntents` throws, and forwards `autoResolveStore`/`activeGeminiWrites`.
+- Cross-instance slot ownership whitelist: writes `_j/.dcc-owner-<n>.json` alongside slots (preserving `/mnt/<drive>` paths via `resolveRealPath`) so reuse, reconcile, shrink, and close only operate on this instance's verified slots while backfilling legacy unmarked slots on reuse.
+- Legacy branch merge wait display: zero-job queued intents show "排队（等旧分支合并）" when a legacy `conv/*` branch is pending merge, clearing once clean.
 
 `0.9.257` Includes PR #211, PR #212, and PR #213:
 - Broad-scope write guard (PR #212, `broadScopeGuard`, default `true`): reuses `writeLockRoots` and Windows/WSL path normalization (`normPath`/`under`) to reject new write dispatches containing a broad lock root (equal to `cwd` or an ancestor of `cwd`) when an in-flight/queued (`lock_wait`) write job in the same session (including `aliases` handover chains) overlaps it, and rejects an entire `codex_run_batch` when two write items overlap with at least one broad root. Refusal receipts identify the conflicting job/items and directory, suggest narrowing `scope` (with per-job backup/temp directories) or waiting, and warn against path-rewriting workarounds. Single unconflicted broad-root writes, non-broad overlaps, cross-session overlaps, read-only jobs, `codex_continue`, and `broadScopeGuard: false` retain existing behavior.

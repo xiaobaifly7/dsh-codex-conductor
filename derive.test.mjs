@@ -357,12 +357,15 @@ test('codex_derive_session creates child with same cwd/agentPreset, records purp
   assert.equal(guardResult, undefined, 'derived child must be permitted to read parent transcript under products read scope');
 
   // 7. Workspace overview includes child with parentId under the same project, and follows parent handover tip
+  const dshHome = path.join(root, 'dsh-home');
+  mkdirSync(dshHome, { recursive: true });
   const purposeStore = createPurposeStore(stateDir);
   const overview = await buildWorkspaceOverview({
     stateDirectory: stateDir,
     purposeStore,
     aliases,
     ctx: host.ctx,
+    dshHome,
   });
   assert.equal(overview.projects.length, 1);
   const childRow = overview.projects[0].conversations.find((c) => c.session_id === receipt.session_id);
@@ -379,6 +382,7 @@ test('codex_derive_session creates child with same cwd/agentPreset, records purp
     purposeStore,
     aliases,
     ctx: host.ctx,
+    dshHome,
   });
   const childAfterHandover = overviewAfterHandover.projects[0].conversations.find((c) => c.session_id === receipt.session_id);
   assert.equal(childAfterHandover.parentId, parent2);
