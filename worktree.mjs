@@ -1166,33 +1166,89 @@ export async function syncIgnored(top, worktree, prevLinks = [], {
   return { links, hardlinks, skipped: skipped.length, skipped_examples: skipped.slice(0, 5) };
 }
 
+function collapseNormalized(p) {
+  const s = normalized(p);
+  if (/^[A-Za-z]:/.test(s)) {
+    const drive = s.slice(0, 2);
+    const rest = path.posix.normalize(s.slice(2) || '/');
+    const clean = rest.length > 1 ? rest.replace(/\/+$/, '') : rest;
+    return `${drive}${clean.startsWith('/') ? clean : `/${clean}`}`;
+  }
+  const clean = path.posix.normalize(s);
+  return clean.length > 1 ? clean.replace(/\/+$/, '') : clean;
+}
+
+function resolveUnderDir(raw, dir) {
+  const trimmed = raw.trim();
+  if (/^(?:[A-Za-z]:[\\/]|\/)/.test(trimmed)) return collapseNormalized(trimmed);
+  const base = collapseNormalized(dir);
+  const rel = trimmed.replace(/\\/g, '/');
+  return collapseNormalized(`${base.endsWith('/') ? base : `${base}/`}${rel}`);
+}
+
+function toLocalPath(p) {
+  let input = String(p).trim();
+  if (process.platform === 'win32') {
+    const mount = /^\/mnt\/([A-Za-z])(\/.*)?$/.exec(input.replace(/\\/g, '/'));
+    if (mount) input = `${mount[1]}:${mount[2] ?? '/'}`;
+  }
+  return input;
+}
+
 // 低成本判断写单 scope 是否落入共享被忽略目录（junction 指向原仓库同一物理目录）。
-export function sharedIgnoredOverlap(repo, baseDir, scope, links = []) {
+// 当工作目录（cwd / baseDir）本身已位于某个被忽略目录之下（如 .agents/worktrees/<id>）时，
+// 指向工作目录内部的路径只因祖先路径经过该目录，不算落入共享被忽略目录；指向工作目录之外该忽略目录的路径仍命中。
+export function sharedIgnoredOverlap(repo, baseDir, scope, links = [], { cwd } = {}) {
   if (!Array.isArray(scope) || !scope.length || !Array.isArray(links) || !links.length) return [];
+  const workDir = (typeof cwd === 'string' && cwd.trim()) ? cwd.trim() : baseDir;
+  const workDirReal = workDir ? resolveRealPath(workDir) : null;
   const resolved = scope
     .filter(p => typeof p === 'string' && p.trim())
-    .map(p => (/^(?:[A-Za-z]:[\\/]|\/)/.test(p.trim()) ? p.trim() : path.join(baseDir, p.trim())));
+    .map(p => resolveUnderDir(p, workDir));
+  const inOwnWorkDir = (p) => Boolean(workDirReal) && within(resolveRealPath(p), workDirReal);
   const hits = [];
   for (const rel of links) {
     if (typeof rel !== 'string' || !rel) continue;
     const baseTarget = path.join(baseDir, ...rel.split('/'));
     const repoTarget = path.join(repo, ...rel.split('/'));
-    if (resolved.some(p => within(p, baseTarget) || within(p, repoTarget))) hits.push(rel);
+    const baseTargetIsAncestor = Boolean(workDir) && (within(workDir, baseTarget) || withinReal(workDir, baseTarget));
+    const repoTargetIsAncestor = Boolean(workDir) && (within(workDir, repoTarget) || withinReal(workDir, repoTarget));
+    const matched = resolved.some((p) => {
+      const own = inOwnWorkDir(p);
+      const hitBase = (within(p, baseTarget) || withinReal(p, baseTarget)) && !(baseTargetIsAncestor && own);
+      const hitRepo = (within(p, repoTarget) || withinReal(p, repoTarget)) && !(repoTargetIsAncestor && own);
+      return hitBase || hitRepo;
+    });
+    if (matched) hits.push(rel);
   }
   return [...new Set(hits)];
 }
 
 // 补充检测尚未建出目录、但已在 .gitignore 中忽略的常见共享依赖/缓存/构建目录（如 node_modules、dist、.cache）。
-export async function checkSharedIgnoredScope(repo, baseDir, scope, links = []) {
-  const hits = sharedIgnoredOverlap(repo, baseDir, scope, links);
+// scope 位于工作目录（cwd / baseDir）之内时只检查工作目录以下的相对路径段，工作目录自身路径上的被忽略祖先段不计入。
+export async function checkSharedIgnoredScope(repo, baseDir, scope, links = [], { cwd } = {}) {
+  const hits = sharedIgnoredOverlap(repo, baseDir, scope, links, { cwd });
   if (hits.length || !Array.isArray(scope) || !scope.length) return hits;
+  const workDir = (typeof cwd === 'string' && cwd.trim()) ? cwd.trim() : baseDir;
+  const workDirReal = workDir ? resolveRealPath(workDir) : null;
   const suspects = [];
   for (const raw of scope) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
-    const abs = /^(?:[A-Za-z]:[\\/]|\/)/.test(raw.trim()) ? raw.trim() : path.join(baseDir, raw.trim());
+    const abs = resolveUnderDir(raw, workDir);
+    const absReal = resolveRealPath(abs);
+    const ownReal = Boolean(workDirReal) && within(absReal, workDirReal);
     let rel;
-    if (within(abs, baseDir)) rel = normalized(abs).slice(normalized(baseDir).length).replace(/^\/+/, '');
-    else if (within(abs, repo)) rel = normalized(abs).slice(normalized(repo).length).replace(/^\/+/, '');
+    if (ownReal && workDir && within(abs, workDir)) {
+      rel = normalized(abs).slice(normalized(workDir).length).replace(/^\/+/, '');
+    } else if (ownReal) {
+      rel = normalized(absReal).slice(normalized(workDirReal).length).replace(/^\/+/, '');
+    } else if (within(abs, baseDir)) {
+      rel = normalized(abs).slice(normalized(baseDir).length).replace(/^\/+/, '');
+    } else if (within(abs, repo)) {
+      rel = normalized(abs).slice(normalized(repo).length).replace(/^\/+/, '');
+    } else if (within(absReal, repo)) {
+      rel = normalized(absReal).slice(normalized(repo).length).replace(/^\/+/, '');
+    }
     if (!rel) continue;
     const parts = rel.split('/').filter(Boolean);
     const hitIndex = parts.findIndex(seg => SHARED_IGNORED_DIR_HINTS.has(seg.toLowerCase()));
@@ -1200,7 +1256,9 @@ export async function checkSharedIgnoredScope(repo, baseDir, scope, links = []) 
   }
   if (!suspects.length) return [];
   const unique = [...new Set(suspects)];
-  const checked = await gitRun(repo, ['check-ignore', '-z', '--', ...unique]);
+  const checked = await gitRun(repo, ['check-ignore', '-z', '--stdin'], {
+    input: `${unique.map(item => `${item}/`).join('\0')}\0`,
+  });
   if (checked.code !== 0) return [];
   return [...new Set(entries(checked.stdout).map(item => item.replace(/\/$/, '')))];
 }
@@ -1218,11 +1276,7 @@ function sameDrive(a, b) {
 // 沿父目录向上找到最深存在节点做 realpath（优先 realpathSync.native 以展开 Windows 8.3 短路径），再拼回尚不存在的后缀。
 export function resolveRealPath(targetPath, fsOps = rawFs) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return targetPath;
-  let input = targetPath.trim();
-  if (process.platform === 'win32') {
-    const mount = /^\/mnt\/([A-Za-z])(\/.*)?$/.exec(input.replace(/\\/g, '/'));
-    if (mount) input = `${mount[1]}:${mount[2] ?? '/'}`;
-  }
+  const input = toLocalPath(targetPath);
   const abs = path.resolve(input);
   const existsFn = fsOps?.existsSync ?? existsSync;
   const realFn = fsOps?.realpathSync?.native ?? fsOps?.realpathSync ?? realpathSync.native ?? realpathSync;
@@ -1268,17 +1322,24 @@ function lexPassesThrough(lexPath, targetReal) {
 }
 
 // 检查词法上位于 slotPath 内的路径，经 realpath 解析后是否穿过 junction/符号链接落到槽位目录之外；返回逃逸后的物理路径。
-export function findJunctionEscapes(slotPath, paths = []) {
+// 当工作目录 cwd 本身已通过祖先 junction 落在槽位之外（例如 .agents/worktrees/<id>），停留在 cwd 真实目录之内的路径不算逃逸。
+export function findJunctionEscapes(slotPath, paths = [], { cwd } = {}) {
   if (!slotPath || !Array.isArray(paths) || !paths.length) return [];
   const slotReal = resolveRealPath(slotPath);
+  const workDir = (typeof cwd === 'string' && cwd.trim()) ? path.resolve(toLocalPath(cwd)) : null;
+  const workDirReal = workDir ? resolveRealPath(workDir) : null;
+  const cwdOutsideSlot = Boolean(workDirReal) && !within(workDirReal, slotReal);
+  const relBase = workDir ?? slotReal;
   const escapes = [];
   for (const raw of paths) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
-    const trimmed = raw.trim();
-    const lex = /^(?:[A-Za-z]:[\\/]|\/)/.test(trimmed) ? path.resolve(trimmed) : path.resolve(slotReal, trimmed);
+    const trimmed = toLocalPath(raw);
+    const lex = /^(?:[A-Za-z]:[\\/]|\/)/.test(trimmed) ? path.resolve(trimmed) : path.resolve(relBase, trimmed);
     if (!within(lex, slotPath) && !within(lex, slotReal) && !lexPassesThrough(lex, slotReal)) continue;
     const real = resolveRealPath(lex);
-    if (!within(real, slotReal)) escapes.push(real);
+    if (within(real, slotReal)) continue;
+    if (cwdOutsideSlot && (within(lex, workDir) || within(lex, workDirReal)) && within(real, workDirReal)) continue;
+    escapes.push(real);
   }
   return [...new Set(escapes)];
 }

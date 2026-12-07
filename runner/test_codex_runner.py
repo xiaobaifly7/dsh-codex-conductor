@@ -11293,6 +11293,37 @@ class PerJobWorktreeTests(unittest.TestCase):
         shutil.rmtree(j_a)
         shutil.rmtree(j_b)
 
+    def test_own_cwd_under_ignored_agents_worktree_does_not_escalate_junction_escape(self):
+        repo = self.tmp / "repo_own_wt"
+        own_wt = repo / ".agents" / "worktrees" / "dsh-own"
+        other_wt = repo / ".agents" / "worktrees" / "dsh-other"
+        conv = self.tmp / "wt" / "repo_own_wt" / "conv-own"
+        slot1 = self.tmp / "wt" / "repo_own_wt" / "_j" / "1"
+        for d in (own_wt / "tools" / "a", other_wt / "tools" / "b", conv, slot1):
+            d.mkdir(parents=True, exist_ok=True)
+        link_path = slot1 / ".agents"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(repo / ".agents")],
+                           check=True, capture_output=True)
+        else:
+            os.symlink(str(repo / ".agents"), str(link_path))
+
+        ctx = {"owner": "s-own", "task": "own", "write": True,
+               "routing": {"worktree_path": str(slot1), "worktree_lock_base": str(conv), "worktree_job_id": "j-own"}}
+        relocated_own = str(slot1 / ".agents" / "worktrees" / "dsh-own" / "tools" / "a")
+        roots_own = self.runner.write_lock_roots(str(own_wt), "danger-full-access", [], ctx, [relocated_own])
+        keys_own = [self.runner.tree_key(p) for p in roots_own.values()]
+        self.assertNotIn(self.runner.tree_key(str(conv)), keys_own,
+                         "scope staying inside own cwd realpath must not escalate to worktree_lock_all")
+        self.assertIn(self.runner.tree_key(str(own_wt / "tools" / "a")), keys_own)
+
+        relocated_other = str(slot1 / ".agents" / "worktrees" / "dsh-other" / "tools" / "b")
+        roots_other = self.runner.write_lock_roots(str(own_wt), "danger-full-access", [], ctx, [relocated_other])
+        keys_other = [self.runner.tree_key(p) for p in roots_other.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_other,
+                      "scope escaping own cwd into sibling worktree through slot junction must still lock conv_wt")
+        self.assertIn(self.runner.tree_key(str(other_wt / "tools" / "b")), keys_other)
+
     @unittest.skipUnless(os.name == "nt", "Windows 8.3 short path test")
     def test_r2_4a_windows_83_short_worktree_path_vs_long_cwd_detects_junction_escape(self):
         import ctypes

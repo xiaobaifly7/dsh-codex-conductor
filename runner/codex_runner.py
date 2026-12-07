@@ -773,10 +773,15 @@ def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
         wt_real = Path(tree_key(wt_path))
         lock_base_real = os.path.realpath(local_path(routing["worktree_lock_base"]))
         junction_escapes = []
+        cwd_real_path = Path(tree_key(cwd_real_str))
+        cwd_outside_wt = not cwd_real_path.is_relative_to(wt_real)
         for p in (*raw_scope, *raw_writable):
             lex_str = _lexical_path(cwd_real_str, p)
             real_p = scope_path(cwd_real_str, p)
-            if _lex_passes_through(lex_str, wt_real, wt_lex) and not Path(tree_key(real_p)).is_relative_to(wt_real):
+            real_p_path = Path(tree_key(real_p))
+            if _lex_passes_through(lex_str, wt_real, wt_lex) and not real_p_path.is_relative_to(wt_real):
+                if cwd_outside_wt and real_p_path.is_relative_to(cwd_real_path):
+                    continue
                 junction_escapes.append(real_p)
         if routing.get("worktree_lock_all") is True or junction_escapes:
             roots = [lock_base_real]

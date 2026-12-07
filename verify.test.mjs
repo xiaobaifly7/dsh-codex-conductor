@@ -5604,3 +5604,155 @@ test('suggestion #8: canSkipRetainedUniqueBrokenSlotRescan invalidates cache whe
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
+
+test('own cwd in ignored .agents/worktrees/x: codex_continue and absolute-scope codex_run on own files must not set worktree_lock_all', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-own-cwd-agents-');
+  let h;
+  try {
+    const { mkdirSync, realpathSync } = await import('node:fs');
+    writeFileSync(path.join(root, '.gitignore'), 'vm\n*.bin\n.agents/\n');
+    git(root, 'add', '.gitignore');
+    git(root, 'commit', '-q', '-m', 'ignore .agents');
+
+    const ownWt = path.join(root, '.agents', 'worktrees', 'dsh-4a7562d3-b642');
+    const otherWt = path.join(root, '.agents', 'worktrees', 'other-session');
+    mkdirSync(path.join(ownWt, 'tools', 'optimization-ledger'), { recursive: true });
+    mkdirSync(path.join(ownWt, 'tools', 'ledger-vs-doc'), { recursive: true });
+    mkdirSync(path.join(otherWt, 'tools', 'x'), { recursive: true });
+    writeFileSync(path.join(ownWt, 'tools', 'optimization-ledger', 'report.md'), 'v1\n');
+    const { clearIgnoredCache } = await import('./worktree.mjs');
+    clearIgnoredCache(root);
+
+    const stateDir = path.join(base, 'state');
+    h = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+      hooks: {
+        // Mirror codex_runner.py:6765 which resolves args.cwd via os.path.realpath before saving args.json/result.json.
+        onStart({ record }) {
+          const realCwd = realpathSync(record.cwd);
+          record.cwd = realCwd;
+          record.scope_paths = record.scope.map(s => (path.isAbsolute(s) ? realpathSync(s) : path.join(realCwd, s.replace(/[\\/]+$/, ''))));
+        },
+      },
+    });
+
+    const wtCaller = { agent: { id: 'session-4a7562d3-0', session: { header: { cwd: ownWt }, log: [] } } };
+    const rParent = await h.tools.codex_run.execute({
+      task: '整理 tools/optimization-ledger 报告并核对数据',
+      acceptance,
+      write: true,
+      host_access: true,
+      scope: ['tools/optimization-ledger/'],
+    }, wtCaller);
+    const jParent = h.stateJobs.get(rParent.job_id);
+    assert.equal(jParent.context.routing.worktree_lock_all, undefined, 'initial relative-scope run must not lock all');
+
+    // Mark parent completed with not_met criterion and settle via codex_status so codex_continue reworks it
+    // carrying resolved absolute scope_paths under .agents/worktrees/dsh-4a7562d3-b642/tools/optimization-ledger.
+    jParent.status = 'completed';
+    jParent.execution_status = 'completed';
+    jParent.files_changed = [{ path: 'tools/optimization-ledger/report.md' }];
+    jParent.structured = {
+      summary: '初版完成',
+      criteria: acceptance.map((c, i) => ({ criterion: c, status: i === 0 ? 'met' : 'not_met', evidence: '报告数字有误' })),
+      files_changed: ['tools/optimization-ledger/report.md'],
+      deviations: [],
+      unresolved: [],
+      blockers: [],
+    };
+    await h.tools.codex_status.execute({ job_id: rParent.job_id }, wtCaller);
+
+    const rCont = await h.tools.codex_continue.execute({
+      job_id: rParent.job_id,
+      resolution: '按核验意见修正报告中的 3 处数字并更新校验值',
+    }, wtCaller);
+    assert.notEqual(rCont.job_id, rParent.job_id, `codex_continue must dispatch a new job (got: ${JSON.stringify(rCont)})`);
+    const jCont = h.stateJobs.get(rCont.job_id);
+    assert.equal(
+      jCont.context.routing.worktree_lock_all,
+      undefined,
+      'codex_continue on own files inside .agents/worktrees/x must NOT set worktree_lock_all',
+    );
+    assert.equal(
+      jCont.context.routing.worktree_shared_ignored_roots,
+      undefined,
+      'codex_continue on own files inside .agents/worktrees/x must NOT record .agents as shared ignored root',
+    );
+
+    // Fresh codex_run with absolute scope inside own cwd must also NOT set worktree_lock_all.
+    const rAbs = await h.tools.codex_run.execute({
+      task: '更新 tools/ledger-vs-doc 核对表',
+      acceptance,
+      write: true,
+      host_access: true,
+      scope: [path.join(ownWt, 'tools', 'ledger-vs-doc')],
+    }, wtCaller);
+    const jAbs = h.stateJobs.get(rAbs.job_id);
+    assert.equal(
+      jAbs.context.routing.worktree_lock_all,
+      undefined,
+      'fresh codex_run with absolute scope inside own cwd under .agents/worktrees/x must NOT set worktree_lock_all',
+    );
+
+    // Same conversation writing to a sibling worktree under .agents MUST still lock all.
+    const rCross = await h.tools.codex_run.execute({
+      task: `修改 ${path.join(otherWt, 'tools', 'x')}`,
+      acceptance,
+      write: true,
+      host_access: true,
+      scope: [path.join(otherWt, 'tools', 'x')],
+    }, wtCaller);
+    assert.equal(
+      h.stateJobs.get(rCross.job_id).context.routing.worktree_lock_all,
+      true,
+      'writing to sibling worktree outside own cwd under .agents must still set worktree_lock_all=true',
+    );
+  } finally {
+    h?.dispose();
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('repo-root cwd with scope pointing into ignored .agents/... must still set worktree_lock_all=true', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-root-agents-lock-');
+  let h;
+  try {
+    const { mkdirSync } = await import('node:fs');
+    writeFileSync(path.join(root, '.gitignore'), 'vm\n*.bin\n.agents/\n');
+    git(root, 'add', '.gitignore');
+    git(root, 'commit', '-q', '-m', 'ignore .agents');
+
+    const ownWt = path.join(root, '.agents', 'worktrees', 'dsh-4a7562d3-b642');
+    mkdirSync(path.join(ownWt, 'tools', 'optimization-ledger'), { recursive: true });
+    const { clearIgnoredCache } = await import('./worktree.mjs');
+    clearIgnoredCache(root);
+
+    const stateDir = path.join(base, 'state');
+    h = perJobHarness({
+      config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } },
+    });
+
+    const rootCaller = { agent: { id: 'session-root0001-0', session: { header: { cwd: root }, log: [] } } };
+    const rRootAgents = await h.tools.codex_run.execute({
+      task: `修改 ${path.join(root, '.agents', 'worktrees', 'dsh-4a7562d3-b642', 'tools', 'optimization-ledger')}`,
+      acceptance,
+      write: true,
+      host_access: true,
+      scope: ['.agents/worktrees/dsh-4a7562d3-b642/tools/optimization-ledger'],
+    }, rootCaller);
+    const jRootAgents = h.stateJobs.get(rRootAgents.job_id);
+    assert.equal(
+      jRootAgents.context.routing.worktree_lock_all,
+      true,
+      'repo-root session writing into ignored .agents/... must still set worktree_lock_all=true',
+    );
+    const sharedRoots = (jRootAgents.context.routing.worktree_shared_ignored_roots ?? []).map(p => normPath(p).toLowerCase());
+    assert.ok(
+      sharedRoots.some(p => p.includes(normPath(path.join(root, '.agents')).toLowerCase())),
+      'worktree_shared_ignored_roots must include repo/.agents',
+    );
+  } finally {
+    h?.dispose();
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
