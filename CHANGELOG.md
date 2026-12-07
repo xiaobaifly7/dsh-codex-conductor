@@ -2,6 +2,9 @@
 
 [English](#english)
 
+## Unreleased
+- 新增写入单宽根守卫（`broadScopeGuard`，默认 `true`）：复用 `writeLockRoots` 与 Windows/WSL 路径规范化（`normPath`/`under`），在同会话（含 `aliases` 交接链）已有在跑/排队（含 `lock_wait`）写入单且新写入单含宽根（等于 `cwd` 或其上级目录）重叠时拒绝派单，并在 `codex_run_batch` 内存在含宽根的重叠写入项时整批拒派；回执写明冲突 `job_id`/项号、宽目录、缩小 `scope` 或等待前单结束两种做法，以及不要用换路径写法绕过的提醒。单张宽根写单无冲突、非宽根重叠排队、跨会话重叠、只读单、`codex_continue` 及 `broadScopeGuard: false` 均保持原行为。
+
 `0.9.253` 只读项目总览、跨会话目的继承与按目的合并加固：
 - 只读项目总览与跨会话目的继承：
   - 客户端项目总览 UI：在输入框上方目的栏右侧新增“全部”按钮，点击按需打开只读项目总览弹窗（通过 `ReactDOM.createPortal` 挂载到 `document.body`，避免受宿主祖先 `transform`/`filter` 影响），在设置页内新增默认折叠的只读“项目总览”区块；按项目汇总 `待合并`、`受阻`、`等你` 计数，并展示受阻/等你原因与更新时间。
@@ -430,6 +433,9 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+### Unreleased
+- Add `broadScopeGuard` (default `true`): reuses `writeLockRoots` and Windows/WSL path normalization (`normPath`/`under`) to reject new write dispatches containing a broad lock root (equal to `cwd` or an ancestor of `cwd`) when an in-flight/queued (`lock_wait`) write job in the same session (including `aliases` handover chains) overlaps it, and rejects an entire `codex_run_batch` when two write items overlap with at least one broad root. Refusal receipts identify the conflicting job/items and directory, suggest narrowing `scope` (with per-job backup/temp directories) or waiting, and warn against path-rewriting workarounds. Single unconflicted broad-root writes, non-broad overlaps, cross-session overlaps, read-only jobs, `codex_continue`, and `broadScopeGuard: false` retain existing behavior.
 
 `0.9.253` Read-only project overview, cross-session intent inheritance, and per-intent merge hardening:
 - Read-only project overview & cross-session intent inheritance:
