@@ -50,6 +50,14 @@ function createTempRepo(name, extraFiles = {}) {
   return { base, repo, stateDir, wtRoot };
 }
 
+function formatJobId(seq, nowMs = Date.now()) {
+  const d = new Date(nowMs + seq * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  const ymd = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}`;
+  const hms = `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+  return `${ymd}-${hms}-r${String(seq).padStart(5, '0')}`;
+}
+
 function userEvent(text, time = Date.now()) {
   return {
     type: 'user/message',
@@ -111,14 +119,21 @@ function createPluginHarness({
     return { ...j, context: listedCtx };
   };
 
+  const normalizeCompletedJob = (j) => {
+    if ((j.execution_status ?? j.status) === 'completed' && !Number.isFinite(j.finished_at)) {
+      j.finished_at = Math.max(Math.ceil(Date.now() / 1000), (j.started_at ?? 0) + 1);
+    }
+    return j;
+  };
+
   const runner = async (_cfg, argv, opts = {}) => {
     const cmd = argv[0];
     if (cmd === 'start') {
       const payload = JSON.parse(opts.stdin || '{}');
       const cwdIdx = argv.indexOf('--cwd');
       const cwd = cwdIdx >= 0 ? argv[cwdIdx + 1] : (payload.cwd || repo);
-      const todayStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const jobId = `${todayStamp}-1900${String(++seqBox.value).padStart(2, '0')}-r000${String(seqBox.value).padStart(2, '0')}`;
+      const seq = ++seqBox.value;
+      const jobId = formatJobId(seq);
       const context = payload.context ?? {};
       const scope = payload.scope ?? [];
       const engineIdx = argv.indexOf('--engine');
@@ -175,7 +190,7 @@ function createPluginHarness({
       const jobId = argv[1];
       const found = jobs.get(jobId);
       if (!found) return { status: 'failed', error_kind: 'unknown_job', job_id: jobId };
-      return { ...found };
+      return { ...normalizeCompletedJob(found) };
     }
     if (cmd === 'review') {
       const jobId = argv[1];
@@ -198,7 +213,7 @@ function createPluginHarness({
         (!owner || j.context?.owner === owner) &&
         (!statusFilter || (j.execution_status ?? j.status) === statusFilter) &&
         (!verOfFilter || j.context?.verification_of === verOfFilter));
-      return { status: 'completed', jobs: list.map(toListedJob), total: list.length, next_offset: null, eof: true };
+      return { status: 'completed', jobs: list.map((j) => toListedJob(normalizeCompletedJob(j))), total: list.length, next_offset: null, eof: true };
     }
     if (cmd === 'events') return { status: 'completed', events: [] };
     return { status: 'completed', jobs: [], total: 0, next_offset: null, eof: true };

@@ -263,6 +263,8 @@ const DEFAULTS = {
   convergenceGuard: true,
   historicalGapReview: true,
   dispatchConsistency: true,
+  // 同会话已有写入单在跑/排队时，拒绝写入范围包含宽根（等于 cwd 或其上级目录）的新写单，及单次 codex_run_batch 内含宽根的重叠写单；false 关闭
+  broadScopeGuard: true,
   taskBriefGuard: 'block',
   redactLiterals: [],
   actionableReceipts: true,
@@ -902,6 +904,30 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
     ...extraWritable,
     ...externalScope,
   ])];
+}
+
+const rootsOverlap = (a, b) => Boolean(a && b) && (under(a, b) || under(b, a));
+
+// 计算写入单的写锁根与宽根（等于 cwd 或其上级目录）。
+// 复用 writeLockRoots 的路径规范化与逻辑映射；workspace-write 无 per-job worktree（或 worktree_lock_all）时
+// writeLockRoots 会固定锁整个 cwd，此时仅当未写 scope 或显式在 scope/writable_roots 写了宽路径才算宽根。
+function broadWriteLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
+  const cwdRoot = logicalLockPath(normPath(cwd), routing);
+  if (!cwdRoot) return { roots: [], broadRoots: [] };
+  const roots = writeLockRoots(cwd, sandbox, scope, writableRoots, routing);
+  const rawScope = (scope ?? []).filter(p => typeof p === 'string' && p.trim());
+  const rawWritable = (writableRoots ?? []).filter(p => typeof p === 'string' && p.trim());
+  const hasLockBase = Boolean(routing?.worktree_path && routing?.worktree_lock_base);
+  const declaredImplicitCwd = rawScope.length > 0 &&
+    ((sandbox === 'workspace-write' && !hasLockBase) || routing?.worktree_lock_all === true);
+  let broadRoots;
+  if (declaredImplicitCwd) {
+    const declared = [...rawScope, ...rawWritable].map(p => logicalLockPath(taskScopePath(cwd, p), routing));
+    broadRoots = roots.filter(r => r && under(cwdRoot, r) && declared.some(d => d && under(cwdRoot, d) && under(d, r)));
+  } else {
+    broadRoots = roots.filter(r => r && under(cwdRoot, r));
+  }
+  return { roots, broadRoots };
 }
 
 function widensOverlappingScope(previousCwd, original, cwd, requested) {
@@ -4884,10 +4910,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (cfg.repeatFailureGuard.enabled && repeat?.status === 'completed') standingLine = repeatStandingLine(repeat.standing);
       predispatch = [...predispatchWarnings(args, cwd, guard.parent ?? latestOnThread, repeat), ...lintWarnings, ...m4Warnings];
       if (args.rerun_after_change) routing = { ...routing, rerun_after_change: true };
-      // runningVerificationRefusal 放行 guard.autoResolve：
-      // 理由：自动解冲突单运行在独立 per-job worktree 槽位（_j/<n>），不会改写正在运行中的只读核验快照目录，避免与其他核验互相阻塞。
+      // 写单派前一次拉取在跑任务列表，供 broadScopeGuard 与 runningVerificationRefusal 共用，避免重复启动 runner。
+      // 两者均放行 guard.autoResolve（自动解冲突单使用独立 per-job 槽位且限定冲突文件 scope）。
       if (owner && args.write === true && !verificationOf && !guard.autoResolve) {
-        const refusal = await runningVerificationRefusal({ ...args, cwd }, exec, tool);
+        const running = await listRunningJobs(exec?.signal);
+        exec?.signal?.throwIfAborted();
+        // broadScopeGuard：新写单包含宽根（等于 cwd 或其上级目录）且与本会话（含 aliases 交接链）在跑/排队写单重叠时拒派。
+        // 只对写入单生效；codex_continue 不能改 scope，不拦；只读单不受影响。
+        if (cfg.broadScopeGuard !== false && !continuation) {
+          const broadRefusal = broadScopeRefusal(args, cwd, routing, exec, tool, running);
+          if (broadRefusal) throw reject(broadRefusal);
+        }
+        const refusal = await runningVerificationRefusal({ ...args, cwd }, exec, tool, running);
         exec?.signal?.throwIfAborted();
         if (refusal) throw reject(refusal);
       }
@@ -5471,6 +5505,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (!Array.isArray(args?.jobs) || args.jobs.length < 1 || args.jobs.length > BATCH_MAX_JOBS) {
         throw new Error(`codex_run_batch: jobs 必须是包含 1–${BATCH_MAX_JOBS} 项的非空数组`);
       }
+      const batchBroadRefusal = batchBroadScopeRefusal(args.jobs, exec);
+      if (batchBroadRefusal) throw new Error(batchBroadRefusal);
       const results = [];
       const dispatchedWriters = [];
       const queued = [];
@@ -5671,10 +5707,104 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     }
     return { done: verifyLimitReached(recent, source) };
   }
+  async function listRunningJobs(signal) {
+    const jobs = [];
+    try {
+      for (let offset = 0; offset !== null;) {
+        const page = await conductor.list({ status: 'running', limit: 100, offset }, signal);
+        signal?.throwIfAborted();
+        if (page?.error_kind || !Array.isArray(page?.jobs)) {
+          throw new Error(errorText(page?.error ?? page?.error_kind ?? '任务列表不可用'));
+        }
+        jobs.push(...page.jobs);
+        offset = page.next_offset ?? null;
+      }
+      return { jobs, error: null };
+    } catch (error) {
+      signal?.throwIfAborted();
+      return { jobs: [], error };
+    }
+  }
+
+  // 写单宽根守卫（a）：新写单含宽根且与本会话（含 aliases 交接链）在跑/排队（含 lock_wait）写单重叠时拒派。
+  function broadScopeRefusal(args, cwd, routing, exec, tool, running) {
+    if (cfg.broadScopeGuard === false || args.write !== true) return;
+    const owner = exec?.agent?.id;
+    if (!owner) return;
+    const hostAccess = cfg.allowHostAccess === true && (args.host_access ?? (cfg.defaultHostAccess === true));
+    const sandbox = hostAccess ? 'danger-full-access' : 'workspace-write';
+    const { broadRoots } = broadWriteLockRoots(cwd, sandbox, args.scope, args.writable_roots, routing);
+    if (!broadRoots.length) return;
+    if (running?.error) {
+      ctx.logger?.warn?.(`[codex-conductor] ${tool} 宽根写锁预检查询失败，已放行：${errorText(running.error)}`);
+      return;
+    }
+    const chainTip = lastSuccessor(aliases, owner) ?? owner;
+    const chainOwners = aliases.owners(chainTip);
+    const conflicts = [];
+    for (const job of running?.jobs ?? []) {
+      if ((job.execution_status ?? job.status) !== 'running' || job.context?.verification_of) continue;
+      if (!chainOwners.includes(job.context?.owner)) continue;
+      const isWrite = job.context?.write === true ||
+        (job.context?.write !== false && ['workspace-write', 'danger-full-access'].includes(job.sandbox));
+      if (!isWrite) continue;
+      const jobRoots = writeLockRoots(
+        job.cwd ?? cwd,
+        job.sandbox ?? 'workspace-write',
+        job.scope_paths ?? job.scope,
+        job.task_options?.writable_roots ?? job.writable_roots,
+        job.context?.routing ?? job.context,
+      );
+      const hitRoot = broadRoots.find(b => jobRoots.some(r => rootsOverlap(b, r)));
+      if (hitRoot) conflicts.push({ job_id: job.job_id, dir: hitRoot });
+    }
+    if (!conflicts.length) return;
+    const ids = [...new Set(conflicts.map(c => c.job_id).filter(Boolean))].join('、');
+    const dirs = [...new Set(conflicts.map(c => c.dir))].join('、');
+    return `${tool}: 拒绝派单——本单写入范围包含宽目录 ${dirs}，会与本会话仍在跑的写入单 ${ids} 写锁冲突并排队，未启动任务。\n` +
+      '两种做法：\n' +
+      '1. 要并行：把 scope 写细到本单实际改动的文件或独占子目录，备份目录和临时目录也要按单分开；\n' +
+      `2. 确实要写整个目录：等 ${ids} 结束后再派。\n` +
+      '不要用换路径写法绕过。';
+  }
+
+  // 写单宽根守卫（b）：同一次 codex_run_batch 里任意两张写单的写锁根重叠且至少一项是宽根时，整批拒派。
+  function batchBroadScopeRefusal(jobs, exec) {
+    if (cfg.broadScopeGuard === false) return;
+    const sessionBase = sessionCwd(exec);
+    const writers = [];
+    for (let index = 0; index < jobs.length; index++) {
+      const item = jobs[index];
+      if (!item || typeof item !== 'object' || Array.isArray(item) || item.write !== true) continue;
+      const itemCwd = taskCwd(item, sessionBase, cfg.workspaces);
+      if (!itemCwd) continue;
+      const hostAccess = cfg.allowHostAccess === true && (item.host_access ?? (cfg.defaultHostAccess === true));
+      const sandbox = hostAccess ? 'danger-full-access' : 'workspace-write';
+      const { roots, broadRoots } = broadWriteLockRoots(itemCwd, sandbox, item.scope, item.writable_roots);
+      if (!roots.length) continue;
+      writers.push({ index, roots, broadRoots });
+    }
+    for (let i = 0; i < writers.length; i++) {
+      for (let j = i + 1; j < writers.length; j++) {
+        const a = writers[i];
+        const b = writers[j];
+        const conflictDir = a.broadRoots.find(br => b.roots.some(r => rootsOverlap(br, r))) ??
+          b.broadRoots.find(br => a.roots.some(r => rootsOverlap(br, r)));
+        if (conflictDir) {
+          return `codex_run_batch: 拒绝整批派单——jobs 第 ${a.index} 项与第 ${b.index} 项在宽目录 ${conflictDir} 上写锁冲突，派出去只会排队，未启动任何任务。\n` +
+            '两种做法：\n' +
+            '1. 要并行：把各单 scope 写细到本单实际改动的文件或独占子目录，备份目录和临时目录也要按单分开；\n' +
+            '2. 确实要写整个目录：拆开来派，等前一单结束后再派下一单。\n' +
+            '不要用换路径写法绕过。';
+        }
+      }
+    }
+  }
+
   // 写单派出前：任何正在跑的核验（本会话和别的会话，与 0.9.214 核验前查写单对称）监控的产物或 scope 与这一单的写入范围重叠就不派，
   // 否则核验结束时报 verification_tree_changed 白跑一趟。11-30 只查了续接链上的核验：核验开始 14 秒后派出的写单正好写被核验任务的 3 个产物，
   // 核验跑了 342 秒后作废。
-  async function runningVerificationRefusal(args, exec, tool) {
+  async function runningVerificationRefusal(args, exec, tool, preloadedRunning = null) {
     const signal = exec?.signal;
     const warn = (error) => {
       signal?.throwIfAborted();
@@ -5691,24 +5821,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     };
     const checks = new Map();
     const mine = writeRoots(args, exec);
-    try {
-      for (let offset = 0; offset !== null;) {
-        const page = await conductor.list({ status: 'running', limit: 100, offset }, signal);
-        signal?.throwIfAborted();
-        if (page.error_kind || !Array.isArray(page.jobs)) throw new Error(errorText(page.error ?? page.error_kind ?? '任务列表不可用'));
-        for (const job of page.jobs) {
-          const id = job.context?.verification_of;
-          if (!id || (job.execution_status ?? job.status) !== 'running') continue;
-          // 粗筛：核验的目录和 scope（就是原单的目录和产物范围）与这一单的写入范围不沾边的，不用再读原单。
-          // per-job 隔离核验的 cwd 是 _j/<n>，先映射回逻辑 conv_wt 再粗筛，避免漏拦真正同文件重叠的写单。
-          const near = [job.cwd, ...(job.scope_paths ?? [])].filter(p => typeof p === 'string' && p).map(p => normPath(toLogicalPath(p, job)));
-          if (near.length && !mine.some(a => near.some(b => under(a, b) || under(b, a)))) continue;
-          if (!checks.has(id)) checks.set(id, []);
-          checks.get(id).push({ id: job.job_id, owner: job.context?.owner });
-        }
-        offset = page.next_offset ?? null;
+    const running = preloadedRunning ?? await listRunningJobs(signal);
+    if (running.error) {
+      warn(running.error);
+    } else {
+      for (const job of running.jobs) {
+        const id = job.context?.verification_of;
+        if (!id || (job.execution_status ?? job.status) !== 'running') continue;
+        // 粗筛：核验的目录和 scope（就是原单的目录和产物范围）与这一单的写入范围不沾边的，不用再读原单。
+        // per-job 隔离核验的 cwd 是 _j/<n>，先映射回逻辑 conv_wt 再粗筛，避免漏拦真正同文件重叠的写单。
+        const near = [job.cwd, ...(job.scope_paths ?? [])].filter(p => typeof p === 'string' && p).map(p => normPath(toLogicalPath(p, job)));
+        if (near.length && !mine.some(a => near.some(b => under(a, b) || under(b, a)))) continue;
+        if (!checks.has(id)) checks.set(id, []);
+        checks.get(id).push({ id: job.job_id, owner: job.context?.owner });
       }
-    } catch (error) { warn(error); }
+    }
     const callerOwner = exec?.agent?.id;
     // 原单和核验各起一次 wsl.exe，并行读。
     const hits = (await Promise.all([...checks].map(async ([id, verificationEntries]) => {
@@ -12146,7 +12273,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           excludeCount: cfg.autoAnswer.excludeSessions.length, riskyPatternEnabled: cfg.autoAnswer.riskyPattern !== '',
           customFreeText: cfg.autoAnswer.freeText !== AUTO_ANSWER_DEFAULTS.freeText, whenRisky: cfg.autoAnswer.whenRisky },
         plannerReads: cfg.plannerReads, plannerReadAllowCount: cfg.plannerReadAllow.length,
-        toolPolicy: cfg.toolPolicy, mcpWriteAllow: cfg.mcpWriteAllow, jobDiff: cfg.jobDiff !== false, closeoutGuard: cfg.closeoutGuard !== false,
+        toolPolicy: cfg.toolPolicy, mcpWriteAllow: cfg.mcpWriteAllow, jobDiff: cfg.jobDiff !== false, closeoutGuard: cfg.closeoutGuard !== false, broadScopeGuard: cfg.broadScopeGuard !== false,
         serviceTier: cfg.serviceTier || null, ...loadedGateway(cfg),
         plannerPromptFile: plannerFile, plannerPromptInjected: plannerInjected, executorPromptFile: cfg.executorPromptFile }, null, 1));
   } catch {}
