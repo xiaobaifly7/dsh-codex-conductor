@@ -884,7 +884,7 @@ test('item 4 (2/3): in-place reuse of retained:dirty slot sets supersedes_job_id
   const unverifiedMerge = await h.tools.get('codex_worktree').execute({ action: 'merge' }, h.exec);
   const unverifiedNote = JSON.stringify(unverifiedMerge);
   assert.match(unverifiedNote, /不可续接/);
-  assert.match(unverifiedNote, /原地复用/);
+  assert.match(unverifiedNote, /supersedes_job_id|重做/);
   assert.doesNotMatch(unverifiedNote, /codex_continue/);
 
   // Verify J2 via codex_review -> now J1 IS superseded, both gates clear, and I1 merges into main!
@@ -1305,4 +1305,551 @@ test('item 5b: inherited verbatim entries preserve source session so cross-sessi
   assert.equal(legacyAppended.verbatim.length, 2);
   assert.equal(legacyAppended.verbatim[0].quote, '旧版本写下的原话');
   assert.equal(legacyAppended.verbatim[1].session, legacySid);
+});
+
+test('review-259 M1: start failure before bindJobSlot (worker_start_failed) preserves retained slot job_id so retry still sets supersedes_job_id and unblocks merge', async (t) => {
+  const dir = makeTempDir(t, 'dcc-259-m1-');
+  const repo = path.join(dir, 'repo');
+  const wtRoot = path.join(dir, 'wts');
+  const stateDir = path.join(dir, 'state');
+  mkdirSync(stateDir, { recursive: true });
+  const git = initDirtyScenarioRepo(repo);
+
+  const sid = 'session-259m1001-1111';
+  const tools = new Map();
+  const stateJobs = new Map();
+  let seq = 0;
+  let failNextStart = false;
+  const run = async (_cfg, argv, options = {}) => {
+    const cmd = argv[0];
+    if (cmd === 'start') {
+      if (failNextStart) {
+        failNextStart = false;
+        return { status: 'failed', error_kind: 'worker_start_failed', retryable: false, error: 'simulated start fail' };
+      }
+      const payload = JSON.parse(options.stdin);
+      const cwdIdx = argv.indexOf('--cwd');
+      const cwd = cwdIdx >= 0 ? argv[cwdIdx + 1] : '';
+      const job_id = `20261208-01500${++seq}-m1000${seq}`;
+      const record = {
+        job_id,
+        status: 'running',
+        execution_status: 'running',
+        verification_status: 'unreviewed',
+        thread_id: `th-${job_id}`,
+        cwd,
+        sandbox: 'workspace-write',
+        log_dir: `/runner/jobs/${job_id}`,
+        context: payload.context,
+        prompt: payload.prompt,
+        started_at: Date.now() / 1000 + seq,
+      };
+      stateJobs.set(job_id, record);
+      return { job_id, status: 'running', thread_id: record.thread_id };
+    }
+    if (cmd === 'status') {
+      const rec = stateJobs.get(argv[1]);
+      return rec ? structuredClone(rec) : { status: 'failed', error_kind: 'unknown_job', job_id: argv[1] };
+    }
+    if (cmd === 'list') {
+      return { jobs: [...stateJobs.values()].map((r) => structuredClone(r)), total: stateJobs.size, eof: true };
+    }
+    if (cmd === 'review') {
+      const id = argv[1];
+      const body = JSON.parse(options.stdin || '{}');
+      const rec = stateJobs.get(id);
+      rec.verification_status = body.status || 'verified';
+      rec.review_status = rec.verification_status;
+      return { ...structuredClone(rec), appended: true };
+    }
+    return { status: 'ok' };
+  };
+
+  const log = [userEvent('完成演练并保存交付物')];
+  const sessionObj = { id: sid, header: { id: sid, cwd: repo }, log };
+  const agentObj = { id: sid, status: 'idle', session: sessionObj };
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    tools: {
+      register: (def) => { tools.set(def.name, def); return () => tools.delete(def.name); },
+      guard: () => () => {},
+    },
+    on: () => () => {},
+    onDispose: () => {},
+    inject: () => () => {},
+    plugin: () => {},
+    get: (name) => {
+      if (name === 'sessions') return new Map([[sid, sessionObj]]);
+      if (name === 'agents') return { get: (id) => (id === sid ? agentObj : undefined), list: () => [agentObj] };
+      if (name === 'sessionQuery') return { readSession: async () => ({ events: log }) };
+      return undefined;
+    },
+  };
+  apply(ctx, {
+    stateDir,
+    workspaces: [repo],
+    worktree: { repos: [repo], root: wtRoot, perJob: true },
+    closeoutGuard: false,
+    broadScopeGuard: false,
+    autoVerify: 'off',
+    taskBriefGuard: 'off',
+  }, run);
+  const exec = { agent: agentObj };
+  const readSlots = () => JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots;
+
+  await tools.get('codex_intent').execute({ action: 'open', quote: '完成演练并保存交付物', tag: '演练保存交付物' }, exec);
+  const r1 = await tools.get('codex_run').execute({
+    write: true, intent_id: 'I1', cwd: repo, task: '执行演练并生成三份交付物', acceptance: ['三份交付物保存'],
+  }, exec);
+  const j1 = stateJobs.get(r1.job_id);
+  const slot1Path = j1.context.routing.worktree_path;
+  create15DirtyEntries(slot1Path);
+
+  j1.status = 'failed';
+  j1.execution_status = 'failed';
+  j1.error_kind = 'model_refused';
+  j1.report_status = 'missing';
+  await tools.get('codex_status').execute({ job_id: j1.job_id, wait_seconds: 0 }, exec);
+
+  // First in-place reuse fails before bindJobSlot (worker_start_failed) -> releaseUnstartedSlot rolls back to retained
+  failNextStart = true;
+  await tools.get('codex_run').execute({
+    write: true, intent_id: 'I1', cwd: slot1Path, task: '第一次原地复用但启动失败', acceptance: ['保留现场'],
+  }, exec);
+  const slotAfterStartFail = Object.values(readSlots()).find((s) => s.slot_id === '_j/1');
+  assert.equal(slotAfterStartFail.status, 'retained');
+  assert.equal(slotAfterStartFail.job_id, j1.job_id, 'releaseUnstartedSlot must preserve/restore retained slot job_id');
+  assert.equal(readFileSync(path.join(slot1Path, 'deliverables', 'd1.txt'), 'utf8'), 'deliverable-1-keep\n');
+
+  // Second in-place reuse J3 must still receive routing.supersedes_job_id === J1.job_id and unblock merge after verification!
+  const r3 = await tools.get('codex_run').execute({
+    write: true, intent_id: 'I1', cwd: slot1Path, task: '第二次原地复用恢复误删并提交交付物', acceptance: ['交付物完整'],
+  }, exec);
+  const j3 = stateJobs.get(r3.job_id);
+  assert.equal(j3.context.routing.supersedes_job_id, j1.job_id, 'retry in-place reuse after start failure must still set supersedes_job_id');
+
+  execFileSync('git', ['checkout', '--', 'runtime'], { cwd: slot1Path, windowsHide: true });
+  execFileSync('git', ['add', '-A'], { cwd: slot1Path, windowsHide: true });
+  execFileSync('git', ['commit', '-q', '-m', 'restore runtime and commit deliverables'], { cwd: slot1Path, windowsHide: true });
+  const j3Sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: slot1Path, encoding: 'utf8', windowsHide: true }).trim();
+  j3.status = 'completed';
+  j3.execution_status = 'completed';
+  j3.worktree_commit = j3Sha;
+  j3.structured = {
+    summary: '已恢复并提交交付物',
+    criteria: [{ criterion: '交付物完整', status: 'met', evidence: 'ok' }],
+    files_changed: ['deliverables/d1.txt', 'deliverables/d2.txt', 'deliverables/d3.txt'],
+    blockers: [], unresolved: [], deviations: [],
+  };
+  await tools.get('codex_status').execute({ job_id: j3.job_id, wait_seconds: 0 }, exec);
+  await tools.get('codex_review').execute({
+    job_id: j3.job_id, status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核验通过' }],
+  }, exec);
+  if (!existsSync(path.join(repo, 'deliverables', 'd1.txt'))) {
+    await tools.get('codex_worktree').execute({ action: 'merge' }, exec);
+  }
+  assert.equal(readFileSync(path.join(repo, 'deliverables', 'd1.txt'), 'utf8'), 'deliverable-1-keep\n');
+  const slotIdle = Object.values(readSlots()).find((s) => s.slot_id === '_j/1');
+  assert.equal(slotIdle.status, 'idle');
+  assert.equal(slotIdle.retained_job_id ?? null, null, 'idle slot must never retain retained_job_id');
+  assert.ok(git('rev-parse', 'main').trim());
+});
+
+test('review-259 M2: non-owner session B observing session A exhausted auto-resolve job via codex_status must NOT swallow session A notification', async (t) => {
+  const dir = makeTempDir(t, 'dcc-259-m2-');
+  const repo = path.join(dir, 'repo');
+  const wtRoot = path.join(dir, 'wts');
+  const stateDir = path.join(dir, 'state');
+  mkdirSync(stateDir, { recursive: true });
+  const git = initGitRepo(repo);
+  const head = git('rev-parse', 'HEAD').trim();
+
+  const sidA = 'session-259m2aaa-aaaa';
+  const sidB = 'session-259m2bbb-bbbb';
+  const openedA = await openWorktree({ repo, root: wtRoot, owner: sidA });
+  const convBranch = openedA.branch;
+  const i2Branch = `intent/${convBranch.replace(/^conv\//, '')}/I2`;
+  git('branch', i2Branch, head);
+  writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+    [`${sidA}::${repo}`]: { status: 'open', repo, ...openedA, at: new Date().toISOString() },
+  }, null, 2));
+
+  const intentStore = createIntentStore(stateDir);
+  intentStore.open(sidA, { utterance: { u: 'u1', text: '把模块一做完', at: new Date().toISOString() }, quote: '把模块一做完', tag: '模块一做完' });
+  intentStore.open(sidA, { utterance: { u: 'u2', text: '把配置改成B', at: new Date().toISOString() }, quote: '把配置改成B', tag: '配置改成B' });
+
+  const arStore = createAutoResolveStore(stateDir);
+  const ar2JobId = '20261208-015500-m2ar20';
+  const ck = 'intent_to_main::src/a.txt';
+  arStore.beginAttempt({
+    sessionId: sidA, repo, convBranch, intentId: 'I2', intentBranch: i2Branch,
+    kind: 'intent_to_main', files: ['src/a.txt'], targetBranch: 'main', jobId: '20261208-015400-m2ar10', conflictKey: ck,
+  });
+  arStore.markAttemptFailed({ repo, convBranch, intentId: 'I2', conflictKey: ck, jobId: '20261208-015400-m2ar10', failureReason: '第1次失败' });
+  arStore.beginAttempt({
+    sessionId: sidA, repo, convBranch, intentId: 'I2', intentBranch: i2Branch,
+    kind: 'intent_to_main', files: ['src/a.txt'], targetBranch: 'main', jobId: ar2JobId, conflictKey: ck,
+  });
+
+  const slot = await acquireJobWorktree({
+    repo, root: wtRoot, convBranch, baseCommit: head, jobBranch: 'job/259m2aaa/ar2',
+    existingSlots: [], ownerStateDir: stateDir, deferSync: true,
+  });
+  const ownerToken = 'j-m2ar2001';
+  writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify({
+    slots: {
+      [`${pathKey(resolveRealPath(repo))}::${slot.slot_id}`]: {
+        slot_id: slot.slot_id,
+        path: slot.path,
+        repo,
+        status: 'in_use',
+        owner: ownerToken,
+        session_owner: sidA,
+        intent_id: 'I2',
+        intent_branch: i2Branch,
+        conv_branch: convBranch,
+        conv_path: openedA.path,
+        job_id: ar2JobId,
+        worktree_job_id: ownerToken,
+        branch: slot.branch,
+        base: slot.base,
+        auto_resolve: true,
+        auto_resolve_kind: 'intent_to_main',
+        updated_at: new Date().toISOString(),
+      },
+    },
+  }, null, 2));
+
+  const notificationsA = [];
+  const tools = new Map();
+  const stateJobs = new Map([[ar2JobId, {
+    job_id: ar2JobId,
+    status: 'failed',
+    execution_status: 'failed',
+    error: '自动解冲突第2次执行失败',
+    cwd: slot.path,
+    sandbox: 'workspace-write',
+    scope: ['src/a.txt'],
+    context: {
+      owner: sidA,
+      write: true,
+      task: '自动解冲突第2次',
+      acceptance: ['通过测试'],
+      routing: {
+        intent_id: 'I2',
+        worktree_repo: repo,
+        worktree_conv_branch: convBranch,
+        worktree_intent_branch: i2Branch,
+        worktree_job_id: ownerToken,
+        auto_resolve: true,
+        auto_resolve_kind: 'intent_to_main',
+        auto_resolve_attempt: 2,
+        auto_resolve_conflict_key: ck,
+        auto_resolve_target_branch: 'main',
+      },
+    },
+  }]]);
+
+  const run = async (_cfg, argv) => {
+    if (argv[0] === 'status') return structuredClone(stateJobs.get(argv[1]) ?? { status: 'failed', error_kind: 'unknown_job', job_id: argv[1] });
+    if (argv[0] === 'list') return { jobs: [...stateJobs.values()].map((r) => structuredClone(r)), total: stateJobs.size, eof: true };
+    return { status: 'ok' };
+  };
+
+  const sessionA = { id: sidA, header: { id: sidA, cwd: repo }, log: [] };
+  const sessionB = { id: sidB, header: { id: sidB, cwd: repo }, log: [] };
+  const agentA = { id: sidA, status: 'idle', session: sessionA, followup: (msg) => { notificationsA.push(msg); } };
+  const agentB = { id: sidB, status: 'running', session: sessionB, followup: () => {} };
+  const agentsMap = new Map([[sidA, agentA], [sidB, agentB]]);
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    tools: {
+      register: (def) => { tools.set(def.name, def); return () => tools.delete(def.name); },
+      guard: () => () => {},
+    },
+    on: () => () => {},
+    onDispose: () => {},
+    inject: () => () => {},
+    plugin: () => {},
+    get: (name) => {
+      if (name === 'sessions') return new Map([[sidA, sessionA], [sidB, sessionB]]);
+      if (name === 'agents') return { get: (id) => agentsMap.get(id), list: () => [...agentsMap.values()] };
+      if (name === 'sessionController') {
+        return {
+          resolveAgent: async (id) => (agentsMap.has(id) ? { agent: agentsMap.get(id) } : { error: { code: 'session/not-found' } }),
+        };
+      }
+      if (name === 'sessionQuery') return { readSession: async () => ({ events: [] }) };
+      return undefined;
+    },
+  };
+
+  apply(ctx, {
+    stateDir,
+    workspaces: [repo],
+    worktree: { repos: [repo], root: wtRoot, perJob: true },
+    closeoutGuard: false,
+    broadScopeGuard: false,
+    autoVerify: 'off',
+    taskBriefGuard: 'off',
+  }, run);
+
+  // Observer session B calls codex_status on session A's failed attempt-2 auto-resolve job
+  const bRes = await tools.get('codex_status').execute({ job_id: ar2JobId, wait_seconds: 0 }, { agent: agentB });
+  assert.match(bRes.next, /不再继续自动派单/);
+  assert.equal(
+    notificationsA.length,
+    1,
+    'observer session B reading codex_status must NOT swallow owning session A exhaustion notification',
+  );
+  assert.match(notificationsA[0]?.content?.[0]?.text ?? '', /^\[codex-conductor\].*I2/);
+});
+
+test('review-259 M3: zero-artifact model_refused failure (idle slot) can be superseded via explicit codex_run(supersedes_job_id), while invalid bypasses are rejected', async (t) => {
+  const dir = makeTempDir(t, 'dcc-259-m3-');
+  const repo = path.join(dir, 'repo');
+  const wtRoot = path.join(dir, 'wts');
+  const stateDir = path.join(dir, 'state');
+  mkdirSync(stateDir, { recursive: true });
+  const git = initGitRepo(repo);
+
+  const sid = 'session-259m3001-3333';
+  const h = createDirtySlotHarness({
+    repo,
+    wtRoot,
+    stateDir,
+    sessionId: sid,
+    log: [userEvent('先改 a.txt 内容，再补一份说明文档')],
+  });
+
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '先改 a.txt 内容', tag: '改a.txt内容' }, h.exec);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '再补一份说明文档', tag: '补说明文档' }, h.exec);
+
+  // J1 fails with model_refused BEFORE modifying any file -> 0 dirty, 0 commit -> slot _j/1 recycles cleanly to idle!
+  const r1 = await h.tools.get('codex_run').execute({
+    write: true, intent_id: 'I1', cwd: repo, task: '修改 a.txt 内容并提交', acceptance: ['a.txt 更新'],
+  }, h.exec);
+  const j1 = h.stateJobs.get(r1.job_id);
+  const oldSlot1Path = j1.context.routing.worktree_path;
+  j1.status = 'failed';
+  j1.execution_status = 'failed';
+  j1.error_kind = 'model_refused';
+  j1.report_status = 'missing';
+  await h.tools.get('codex_status').execute({ job_id: j1.job_id, wait_seconds: 0 }, h.exec);
+
+  const slot1Idle = Object.values(h.readJobWorktrees().slots).find((s) => s.slot_id === '_j/1');
+  assert.equal(slot1Idle.status, 'idle', 'zero-artifact failure must recycle _j/1 cleanly to idle');
+
+  // Gate 4 guidance must suggest codex_run(..., supersedes_job_id: J1) and must NOT point to recycled oldSlot1Path
+  const blockedRes = await h.tools.get('codex_worktree').execute({ action: 'merge' }, h.exec);
+  const blockedText = JSON.stringify(blockedRes);
+  assert.match(blockedText, new RegExp(`supersedes_job_id.*${j1.job_id}`));
+  assert.equal(blockedText.includes(oldSlot1Path), false, 'mergeIntentGate must NOT point to stale recycled worktree_path');
+  assert.doesNotMatch(blockedText, /codex_continue/);
+
+  // Guard 1: cross-intent supersedes_job_id (I2 trying to supersede I1's J1) is rejected
+  await assert.rejects(
+    () => h.tools.get('codex_run').execute({
+      write: true, intent_id: 'I2', supersedes_job_id: j1.job_id, cwd: repo,
+      task: '尝试跨目的替代 I1 的失败单', acceptance: ['被拒绝'],
+    }, h.exec),
+    /不一致|跨目的/,
+  );
+
+  // Guard 2: continuable failed job (timeout with valid report) cannot use supersedes_job_id
+  const rCont = await h.tools.get('codex_run').execute({
+    write: true, intent_id: 'I2', cwd: repo, task: '撰写说明文档并校验格式', acceptance: ['文档完成'],
+  }, h.exec);
+  const jCont = h.stateJobs.get(rCont.job_id);
+  jCont.status = 'failed';
+  jCont.execution_status = 'failed';
+  jCont.error_kind = 'timeout';
+  jCont.report_status = 'valid';
+  await h.tools.get('codex_status').execute({ job_id: jCont.job_id, wait_seconds: 0 }, h.exec);
+  await assert.rejects(
+    () => h.tools.get('codex_run').execute({
+      write: true, intent_id: 'I2', supersedes_job_id: jCont.job_id, cwd: repo,
+      task: '尝试用 supersedes_job_id 替代可续接超时单', acceptance: ['被拒绝'],
+    }, h.exec),
+    /可续接.*codex_continue/,
+  );
+
+  // Guard 3: failed job with an active retained:dirty slot cannot be bypassed via supersedes_job_id
+  const rDirty = await h.tools.get('codex_run').execute({
+    write: true, intent_id: 'I2', cwd: repo, task: '产生脏改动后模型拒绝的写单', acceptance: ['留脏槽位'],
+  }, h.exec);
+  const jDirty = h.stateJobs.get(rDirty.job_id);
+  writeFileSync(path.join(jDirty.context.routing.worktree_path, 'keep-me.txt'), 'valuable\n');
+  jDirty.status = 'failed';
+  jDirty.execution_status = 'failed';
+  jDirty.error_kind = 'model_refused';
+  jDirty.report_status = 'missing';
+  await h.tools.get('codex_status').execute({ job_id: jDirty.job_id, wait_seconds: 0 }, h.exec);
+  await assert.rejects(
+    () => h.tools.get('codex_run').execute({
+      write: true, intent_id: 'I2', supersedes_job_id: jDirty.job_id, cwd: repo,
+      task: '尝试用 supersedes_job_id 绕过仍保留的脏槽位', acceptance: ['被拒绝'],
+    }, h.exec),
+    /仍有保留\/占用槽位.*原地复用/,
+  );
+  assert.equal(readFileSync(path.join(jDirty.context.routing.worktree_path, 'keep-me.txt'), 'utf8'), 'valuable\n');
+
+  // Positive path: explicit supersedes_job_id for zero-artifact J1 succeeds, stays blocked until verified, then merges to main!
+  const r2 = await h.tools.get('codex_run').execute({
+    write: true, intent_id: 'I1', supersedes_job_id: j1.job_id, cwd: repo,
+    task: '重做并替代零产物失败单以更新 a.txt 内容', acceptance: ['a.txt 更新完成'],
+  }, h.exec);
+  const j2 = h.stateJobs.get(r2.job_id);
+  assert.equal(j2.context.routing.supersedes_job_id, j1.job_id);
+
+  const j2Path = j2.context.routing.worktree_path;
+  writeFileSync(path.join(j2Path, 'src', 'a.txt'), 'a-updated-by-j2\n');
+  execFileSync('git', ['add', '-A'], { cwd: j2Path, windowsHide: true });
+  execFileSync('git', ['commit', '-q', '-m', 'update a.txt via superseding job'], { cwd: j2Path, windowsHide: true });
+  const j2Sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: j2Path, encoding: 'utf8', windowsHide: true }).trim();
+  j2.status = 'completed';
+  j2.execution_status = 'completed';
+  j2.worktree_commit = j2Sha;
+  j2.structured = {
+    summary: '已更新 a.txt',
+    criteria: [{ criterion: 'a.txt 更新完成', status: 'met', evidence: 'ok' }],
+    files_changed: ['src/a.txt'],
+    blockers: [], unresolved: [], deviations: [],
+  };
+  await h.tools.get('codex_status').execute({ job_id: j2.job_id, wait_seconds: 0 }, h.exec);
+
+  // Before verification, I1 is still blocked
+  assert.equal(findUnsupersededFailedWriteJobs([j1, j2]).length, 1);
+
+  // After codex_review(verified), I1 unblocks and merges into main!
+  await h.tools.get('codex_review').execute({
+    job_id: j2.job_id, status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核验通过' }],
+  }, h.exec);
+  if (readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8') !== 'a-updated-by-j2\n') {
+    await h.tools.get('codex_worktree').execute({ action: 'merge' }, h.exec);
+  }
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-updated-by-j2\n');
+  const listed = await h.tools.get('codex_intent').execute({ action: 'list' }, h.exec);
+  assert.equal(listed.intents.find((i) => i.id === 'I1')?.state, 'done');
+  assert.ok(git('rev-parse', 'main').trim());
+});
+
+test('review-259 S1-S4: non-collision add failure stops immediately, auto-resolve dirty failure includes slot guidance, unmerged wording is accurate, and Go tag passes', async (t) => {
+  // S4: 'Go' is no longer rejected as a filler tag
+  assert.equal(validateIntentTag('Go', '把 Go 服务修一下'), 'Go');
+
+  // S1: non-collision git worktree add failure that leaves a partial dir must NOT retry 16x and must keep our marker
+  const dir = makeTempDir(t, 'dcc-259-s14-');
+  const repo = path.join(dir, 'repo');
+  const wtRoot = path.join(dir, 'wts');
+  const stateDir = path.join(dir, 'state');
+  mkdirSync(stateDir, { recursive: true });
+  const git = initGitRepo(repo);
+  const head = git('rev-parse', 'HEAD').trim();
+
+  let addCalls = 0;
+  let partialPath = '';
+  await assert.rejects(
+    () => acquireJobWorktree({
+      repo, root: wtRoot, convBranch: 'conv/s1fail01', baseCommit: head, jobBranch: 'job/s1fail01/j1',
+      existingSlots: [], ownerStateDir: stateDir, deferSync: true,
+      _gitRun: async (d, args, opts) => {
+        if (args[0] === 'worktree' && args[1] === 'add') {
+          addCalls += 1;
+          partialPath = args[4];
+          mkdirSync(partialPath, { recursive: true });
+          return { code: 128, spawnError: false, stdout: '', stderr: 'fatal: unable to checkout working tree (filename too long)' };
+        }
+        return gitRun(d, args, opts);
+      },
+    }),
+    /unable to checkout working tree/,
+  );
+  assert.equal(addCalls, 1, 'S1: non-collision worktree add failure must NOT loop 16 times');
+  assert.equal(readSlotOwnerMarker(partialPath).status, 'valid', 'S1: marker must stay on our half-created partial dir');
+
+  // S2 + S3: auto-resolve dirty failure includes slot reuse guidance on FIRST receipt; unmerged failure uses unmerged wording
+  const repo2 = path.join(dir, 'repo2');
+  const wtRoot2 = path.join(dir, 'wts2');
+  const stateDir2 = path.join(dir, 'state2');
+  mkdirSync(stateDir2, { recursive: true });
+  const git2 = initGitRepo(repo2);
+  const head2 = git2('rev-parse', 'HEAD').trim();
+  const sid = 'session-259s2301-2323';
+  const opened = await openWorktree({ repo: repo2, root: wtRoot2, owner: sid });
+  const convBranch = opened.branch;
+  const i1Branch = `intent/${convBranch.replace(/^conv\//, '')}/I1`;
+  git2('branch', i1Branch, head2);
+  writeFileSync(path.join(stateDir2, 'session-worktrees.json'), JSON.stringify({
+    [`${sid}::${repo2}`]: { status: 'open', repo: repo2, ...opened, at: new Date().toISOString() },
+  }, null, 2));
+
+  const h = createDirtySlotHarness({
+    repo: repo2, wtRoot: wtRoot2, stateDir: stateDir2, sessionId: sid,
+    log: [userEvent('处理冲突并完成提交')],
+  });
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '处理冲突并完成提交', tag: '处理冲突提交' }, h.exec);
+
+  // S3: failed job with an unmerged commit & clean tree -> retained:unmerged wording says 未并回的提交现场 (NOT 0 个未提交改动)
+  const rUnm = await h.tools.get('codex_run').execute({
+    write: true, intent_id: 'I1', cwd: repo2, task: '提交代码但随后失败触发 unmerged 保留', acceptance: ['触发 unmerged'],
+  }, h.exec);
+  const jUnm = h.stateJobs.get(rUnm.job_id);
+  const unmPath = jUnm.context.routing.worktree_path;
+  writeFileSync(path.join(unmPath, 'src', 'a.txt'), 'committed-before-fail\n');
+  execFileSync('git', ['add', '-A'], { cwd: unmPath, windowsHide: true });
+  execFileSync('git', ['commit', '-q', '-m', 'unmerged commit before failure'], { cwd: unmPath, windowsHide: true });
+  jUnm.status = 'failed';
+  jUnm.execution_status = 'failed';
+  jUnm.error_kind = 'model_refused';
+  jUnm.report_status = 'missing';
+  const stUnm = await h.tools.get('codex_status').execute({ job_id: jUnm.job_id, wait_seconds: 0 }, h.exec);
+  assert.match(stUnm.next, /未并回的提交现场/, 'S3: unmerged retained slot must describe unmerged commits');
+  assert.doesNotMatch(stUnm.next, /0 个未提交改动/, 'S3: unmerged retained slot must NOT say 0 个未提交改动');
+
+  // S2: auto-resolve job failing with dirty file in slot returns BOTH dirty-slot reuse guidance and exhaustion line on first receipt
+  const arStore = createAutoResolveStore(stateDir2);
+  const ck = 'intent_to_main::src/a.txt';
+  const ar2Id = '20261208-015800-s2ar20';
+  arStore.beginAttempt({
+    sessionId: sid, repo: repo2, convBranch, intentId: 'I1', intentBranch: i1Branch,
+    kind: 'intent_to_main', files: ['src/a.txt'], targetBranch: 'main', jobId: '20261208-015700-s2ar10', conflictKey: ck,
+  });
+  arStore.markAttemptFailed({ repo: repo2, convBranch, intentId: 'I1', conflictKey: ck, jobId: '20261208-015700-s2ar10', failureReason: '第1次失败' });
+  arStore.beginAttempt({
+    sessionId: sid, repo: repo2, convBranch, intentId: 'I1', intentBranch: i1Branch,
+    kind: 'intent_to_main', files: ['src/a.txt'], targetBranch: 'main', jobId: ar2Id, conflictKey: ck,
+  });
+  const arSlot = await acquireJobWorktree({
+    repo: repo2, root: wtRoot2, convBranch, baseCommit: head2, jobBranch: 'job/259s2301/ar2',
+    existingSlots: Object.values(h.readJobWorktrees().slots), ownerStateDir: stateDir2, deferSync: true,
+  });
+  writeFileSync(path.join(arSlot.path, 'dirty-ar.txt'), 'keep-ar-work\n');
+  const arToken = 'j-s2ar2001';
+  const curSlotsData = h.readJobWorktrees();
+  curSlotsData.slots[`${pathKey(resolveRealPath(repo2))}::${arSlot.slot_id}`] = {
+    slot_id: arSlot.slot_id, path: arSlot.path, repo: repo2, status: 'in_use',
+    owner: arToken, session_owner: sid, intent_id: 'I1', intent_branch: i1Branch,
+    conv_branch: convBranch, conv_path: opened.path, job_id: ar2Id, worktree_job_id: arToken,
+    branch: arSlot.branch, base: arSlot.base, auto_resolve: true, auto_resolve_kind: 'intent_to_main',
+    updated_at: new Date().toISOString(),
+  };
+  writeFileSync(path.join(stateDir2, 'job-worktrees.json'), JSON.stringify(curSlotsData, null, 2));
+  h.stateJobs.set(ar2Id, {
+    job_id: ar2Id, status: 'failed', execution_status: 'failed', error: '模型拒绝',
+    cwd: arSlot.path, sandbox: 'workspace-write', scope: ['src/a.txt'],
+    context: {
+      owner: sid, write: true, task: '自动解冲突第2次', acceptance: ['解决冲突'],
+      routing: {
+        intent_id: 'I1', worktree_repo: repo2, worktree_conv_branch: convBranch, worktree_intent_branch: i1Branch,
+        worktree_job_id: arToken, auto_resolve: true, auto_resolve_kind: 'intent_to_main',
+        auto_resolve_attempt: 2, auto_resolve_conflict_key: ck, auto_resolve_target_branch: 'main',
+      },
+    },
+  });
+  const stAr = await h.tools.get('codex_status').execute({ job_id: ar2Id, wait_seconds: 0 }, h.exec);
+  assert.ok(stAr.next.includes(arSlot.path), 'S2: first settlement receipt of dirty failed auto-resolve job must include slot path');
+  assert.match(stAr.next, /codex_run\(write: true/, 'S2: first receipt must include in-place slot reuse guidance');
+  assert.match(stAr.next, /不再继续自动派单/, 'S2: first receipt must still include exhaustion notice');
+  assert.equal(readFileSync(path.join(arSlot.path, 'dirty-ar.txt'), 'utf8'), 'keep-ar-work\n');
 });

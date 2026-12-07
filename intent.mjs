@@ -126,12 +126,12 @@ function describeFailedJob(job) {
   if (isUncontinuableFailedJob(job)) {
     const idPart = job.job_id ? ` ${job.job_id}` : '';
     if (kind === 'model_refused') {
-      return shortIntentReason(`任务${idPart}被模型拒绝（不可续接），需原地复用槽位派单收尾`);
+      return shortIntentReason(`任务${idPart}被模型拒绝（不可续接），需原地复用槽位或重派替代`);
     }
     if (job.report_status === 'missing' && kind !== 'executor_lost') {
-      return shortIntentReason(`任务${idPart}失败且缺报告（不可续接），需原地复用槽位派单收尾`);
+      return shortIntentReason(`任务${idPart}失败缺报告（不可续接），需原地复用槽位或重派替代`);
     }
-    return shortIntentReason(`任务${idPart}报告无效（不可续接），需原地复用槽位派单收尾`);
+    return shortIntentReason(`任务${idPart}报告无效（不可续接），需原地复用槽位或重派替代`);
   }
   if (kind === 'timeout' || kind === 'idle_timeout') return '执行任务超时失败，需拆分或重试';
   if (kind === 'quota' || kind === 'rate_limit') return '执行端额度受限导致任务失败';
@@ -328,7 +328,7 @@ const INVALID_FILLER_INTENT_TAGS = new Set([
   // 英文纯确认词/语气词/空泛推进词
   'ok', 'okay', 'k', 'yes', 'yep', 'yeah', 'yup', 'sure',
   'got it', 'gotit', 'thanks', 'thank you', 'thankyou', 'thx',
-  'continue', 'go', 'go ahead', 'goahead', 'proceed', 'start', 'do it', 'doit',
+  'continue', 'go ahead', 'goahead', 'proceed', 'start', 'do it', 'doit',
   'lgtm', 'nice', 'great', 'good', 'fine', 'done', 'next',
 ]);
 

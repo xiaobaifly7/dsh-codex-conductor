@@ -1551,9 +1551,12 @@ export async function acquireJobWorktree({
     let reservedMarker = false;
     if (ownerStateDir) {
       const reserved = reserveSlotOwnerMarker(slotPath, ownerStateDir, slotId);
-      if (!reserved.ok && reserved.exists) {
-        n++;
-        continue;
+      if (!reserved.ok) {
+        if (reserved.exists) {
+          n++;
+          continue;
+        }
+        throw new Error(`预占槽位 ${slotId} 归属标记失败：${reserved.error?.message || reserved.error?.code || 'unknown'}`);
       }
       reservedMarker = reserved.reserved;
       if (lexists(slotPath)) {
@@ -1568,9 +1571,12 @@ export async function acquireJobWorktree({
       : ['worktree', 'add', '-b', targetBranch, slotPath, base];
     const added = await _gitRun(repo, addArgs, { timeout: 600_000 });
     if (added.code) {
-      if (reservedMarker) removeSlotOwnerMarker(slotPath, rawFs, ownerStateDir);
+      const dirCollision = isSlotDirCollisionError(slotPath, added.stderr);
+      if (reservedMarker && (dirCollision || !lexists(slotPath))) {
+        removeSlotOwnerMarker(slotPath, rawFs, ownerStateDir);
+      }
       if (!checkoutExistingBranch) await _gitRun(repo, ['branch', '-d', targetBranch]);
-      if (isSlotDirCollisionError(slotPath, added.stderr) && attempt + 1 < COLD_SLOT_MAX_ATTEMPTS) {
+      if (dirCollision && attempt + 1 < COLD_SLOT_MAX_ATTEMPTS) {
         n++;
         continue;
       }
@@ -1700,9 +1706,12 @@ export async function checkoutVerifyWorktree({
     let reservedMarker = false;
     if (ownerStateDir) {
       const reserved = reserveSlotOwnerMarker(slotPath, ownerStateDir, slotId);
-      if (!reserved.ok && reserved.exists) {
-        n++;
-        continue;
+      if (!reserved.ok) {
+        if (reserved.exists) {
+          n++;
+          continue;
+        }
+        throw new Error(`预占核验槽位 ${slotId} 归属标记失败：${reserved.error?.message || reserved.error?.code || 'unknown'}`);
       }
       reservedMarker = reserved.reserved;
       if (lexists(slotPath)) {
@@ -1714,8 +1723,11 @@ export async function checkoutVerifyWorktree({
 
     const added = await _gitRun(repo, ['worktree', 'add', '--detach', slotPath, sha], { timeout: 600_000 });
     if (added.code) {
-      if (reservedMarker) removeSlotOwnerMarker(slotPath, rawFs, ownerStateDir);
-      if (isSlotDirCollisionError(slotPath, added.stderr) && attempt + 1 < COLD_SLOT_MAX_ATTEMPTS) {
+      const dirCollision = isSlotDirCollisionError(slotPath, added.stderr);
+      if (reservedMarker && (dirCollision || !lexists(slotPath))) {
+        removeSlotOwnerMarker(slotPath, rawFs, ownerStateDir);
+      }
+      if (dirCollision && attempt + 1 < COLD_SLOT_MAX_ATTEMPTS) {
         n++;
         continue;
       }
@@ -3616,10 +3628,10 @@ export function readSlotOwnerMarker(slotPath, fsOps = rawFs) {
   };
 }
 
-function isSlotDirCollisionError(slotPath, stderr = '') {
+function isSlotDirCollisionError(_slotPath, stderr = '') {
   const text = String(stderr || '');
   if (/a branch named .* already exists/i.test(text)) return false;
-  return lexists(slotPath) || /already exists/i.test(text);
+  return /(?:already exists|is already registered|not an empty directory)/i.test(text);
 }
 
 // 冷建槽位独占预占归属标记（O_CREAT | O_EXCL / flag: 'wx'），避免多实例同时冷建选中同一编号及崩溃产生无标记孤儿槽。
