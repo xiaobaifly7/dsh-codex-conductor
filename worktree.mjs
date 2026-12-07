@@ -572,7 +572,21 @@ export const within = (p, root) => {
 };
 
 export function repoFor(repos, paths) {
-  return repos.find(repo => paths.some(p => typeof p === 'string' && p && withinReal(p, repo)));
+  if (!Array.isArray(repos) || !repos.length || !Array.isArray(paths)) return undefined;
+  const validPaths = paths.filter(p => typeof p === 'string' && p);
+  if (!validPaths.length) return undefined;
+  let best = undefined;
+  let bestLen = -1;
+  for (const repo of repos) {
+    if (typeof repo !== 'string' || !repo.trim()) continue;
+    if (!validPaths.some(p => withinReal(p, repo))) continue;
+    const len = normalized(resolveRealPath(repo)).length;
+    if (len > bestLen) {
+      best = repo;
+      bestLen = len;
+    }
+  }
+  return best;
 }
 
 // 把原仓库下的路径换到 worktree 下，其余路径原样返回（兼容 Windows 8.3 短路径与长路径差异）。
@@ -613,40 +627,656 @@ export function relocateText(text, repo, worktree) {
   return out;
 }
 
-const GIT_WRITE_SUBCMDS = 'merge|checkout|switch|reset|commit|cherry-pick|rebase|pull|revert|am|apply|stash|clean|restore|add|rm|mv';
+const GIT_WRITE_SUBCMDS_SET = new Set([
+  'merge', 'checkout', 'switch', 'reset', 'commit', 'cherry-pick', 'rebase', 'pull',
+  'revert', 'am', 'apply', 'stash', 'clean', 'restore', 'add', 'rm', 'mv',
+  'update-index', 'checkout-index', 'read-tree', 'update-ref',
+]);
+const GIT_STASH_READONLY_SUBCMDS = new Set(['list', 'show']);
+const GIT_GLOBAL_VALUE_OPTS = new Set([
+  '-c', '--config-env', '--namespace', '--super-prefix', '--attr-source', '--list-cmds',
+]);
+const GIT_GLOBAL_BOOL_OPTS = new Set([
+  '--no-optional-locks', '--no-pager', '-p', '--paginate', '-P', '--bare',
+  '--no-replace-objects', '--literal-pathspecs', '--glob-pathspecs',
+  '--noglob-pathspecs', '--icase-pathspecs', '--no-lazy-fetch',
+  '--no-advice', '--no-git-fallback', '--exec-path', '--html-path',
+  '--man-path', '--info-path',
+]);
+const CD_CMD_SET = new Set(['cd', 'set-location', 'sl', 'pushd']);
+const CD_SKIP_FLAGS = new Set(['-literalpath', '-path', '/d', '-p', '-l', '--']);
+const PS_WRAPPER_BOOL_FLAGS = new Set(['-noprofile', '-noninteractive', '-nologo', '-sta', '-mta', '-nop', '-noni']);
+const PS_WRAPPER_VALUE_FLAGS = new Set(['-executionpolicy', '-ep', '-windowstyle', '-w', '-inputformat', '-outputformat']);
 const PROHIBITION_RE = /(?:禁止|不得|不许|严禁|不要|切勿|do\s+not|don't|never)/iu;
 
-// 检测任务书或验收里是否出现对主仓路径的 git 写操作（如 git -C <repo> merge/checkout/reset/commit/cherry-pick/rebase/pull）。
-export function mainRepoGitWrite(texts, repo) {
-  if (typeof repo !== 'string' || !repo.trim()) return null;
-  const forward = normalized(repo);
-  const variants = [...new Set([
-    forward.replace(/\//g, '\\'),
-    forward,
-    toMount(repo),
-  ].filter(Boolean))];
-  if (!variants.length) return null;
-  const repoAlt = variants.map(escape).join('|');
-  const boundary = String.raw`(?![^\s\\/"'` + '`' + String.raw`)\]}>,;:。，、；：）】」』])`;
-  const subpath = String.raw`(?:[\\/][^\s"'` + '`' + String.raw`;&|]*)?`;
-  const target = String.raw`(?:["']?(?:${repoAlt})${boundary}${subpath}["']?)`;
-  const gitGlobalOpts = String.raw`(?:\s+(?:-c\s+\S+|--no-pager|--paginate|--bare|--no-replace-objects))*`;
-  const patterns = [
-    new RegExp(String.raw`\bgit\b${gitGlobalOpts}\s+(?:-C\s*|-(?:-work-tree|-git-dir)(?:=|\s+))${target}${gitGlobalOpts}\s+(?:${GIT_WRITE_SUBCMDS})\b`, 'iu'),
-    new RegExp(String.raw`(?:^|[\s;&|])(?:cd|Set-Location|sl|pushd)\s+${target}\s*(?:&&|;)\s*git\b${gitGlobalOpts}\s+(?:${GIT_WRITE_SUBCMDS})\b`, 'iu'),
+function cmdBasename(raw) {
+  const s = String(raw || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = s.lastIndexOf('/');
+  return (idx >= 0 ? s.slice(idx + 1) : s).toLowerCase();
+}
+
+function tokenizeShellClause(clause) {
+  const tokens = [];
+  const n = clause.length;
+  let i = 0;
+  const isWhitespace = (ch) => /[\s`]/.test(ch);
+  const isResetPunct = (ch) => /[：，、（()）【】「」『』]/.test(ch);
+  while (i < n) {
+    const ch = clause[i];
+    if (isWhitespace(ch)) { i++; continue; }
+    if (isResetPunct(ch)) {
+      tokens.push({ sep: true, resetCd: ch !== '(', value: ch, start: i, end: i + 1 });
+      i++;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&') {
+      const start = i;
+      if ((ch === '&' || ch === '|') && clause[i + 1] === ch) i += 2;
+      else i += 1;
+      tokens.push({ sep: true, resetCd: false, value: clause.slice(start, i), start, end: i });
+      continue;
+    }
+    const start = i;
+    let value = '';
+    let quoted = false;
+    while (i < n) {
+      const c = clause[i];
+      if (c === '"' || c === "'") {
+        quoted = true;
+        const quote = c;
+        i++;
+        while (i < n && clause[i] !== quote) {
+          // 在双引号串内支持 \" 转义，仅当后续仍有未闭合双引号时视为转义引号，保留 Windows 尾斜杠如 "F:\repo\"。
+          if (quote === '"' && clause[i] === '\\' && clause[i + 1] === '"' && clause.indexOf('"', i + 2) !== -1) {
+            value += '"';
+            i += 2;
+            continue;
+          }
+          value += clause[i++];
+        }
+        if (i < n && clause[i] === quote) i++;
+        continue;
+      }
+      if (isWhitespace(c) || isResetPunct(c) || c === ';' || c === '|' || c === '&') break;
+      value += c;
+      i++;
+    }
+    if (value) tokens.push({ sep: false, value, quoted, start, end: i });
+  }
+  return tokens;
+}
+
+function isAbsPathLike(p) {
+  return typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/)/.test(p.trim());
+}
+
+function pickMostSpecificRepo(targetPath, repos, fsOps = rawFs) {
+  if (!targetPath || !Array.isArray(repos) || !repos.length) return null;
+  let best = null;
+  let bestLen = -1;
+  for (const repo of repos) {
+    if (typeof repo !== 'string' || !repo.trim()) continue;
+    if (!withinReal(targetPath, repo, fsOps)) continue;
+    const len = normalized(resolveRealPath(repo, fsOps)).length;
+    if (len > bestLen) {
+      best = repo;
+      bestLen = len;
+    }
+  }
+  return best;
+}
+
+function isLocalProhibition(clause, spanStart) {
+  const prefix = clause.slice(0, Math.max(0, spanStart));
+  const lastBreak = Math.max(
+    prefix.lastIndexOf('，'),
+    prefix.lastIndexOf(','),
+    prefix.lastIndexOf(';'),
+    prefix.lastIndexOf('。'),
+    prefix.lastIndexOf('；'),
+    prefix.lastIndexOf('&&'),
+    prefix.lastIndexOf('||'),
+  );
+  let start = 0;
+  if (lastBreak >= 0) {
+    start = lastBreak + ((prefix.slice(lastBreak, lastBreak + 2) === '&&' || prefix.slice(lastBreak, lastBreak + 2) === '||') ? 2 : 1);
+  }
+  return PROHIBITION_RE.test(prefix.slice(start));
+}
+
+// 派单前跨仓/主检出写入检查：
+// - 写入单（write=true）的 scope / writable_roots / required_writes 落入或覆盖另一个已配置 worktree.repos 仓时拒绝；
+// - 三者均为空时，把 cwd 本身纳入检查：cwd 若包含任何已配置仓（祖先目录且非 worktree/槽位）同样拒绝；
+// - 嵌套仓库配置下，对落在仓内的路径只取最具体（真实路径最长）的仓与当前仓比对，不再向祖先仓误报；包含子仓仍照常拦截；
+// - 若 cwd 已处于某仓的对话 worktree/槽位内，直接指向本仓主检出或经 junction + `..` 逃回主检出非共享区域时拒绝（同时兼容 cwd 为 worktree 符号链接/8.3 别名）。
+// 兼容 Windows 大小写、/mnt/<drive>、8.3 短路径、符号链接与尾斜杠；不影响只读单。
+export function findCrossRepoMainCheckoutWrite({
+  cwd = '',
+  scope = [],
+  writableRoots = [],
+  requiredWrites = [],
+  repos = [],
+  currentRepo = null,
+  worktreeRoots = [],
+  fsOps = rawFs,
+} = {}) {
+  const validRepos = (Array.isArray(repos) ? repos : [])
+    .filter(r => typeof r === 'string' && r.trim());
+  if (!validRepos.length) return null;
+
+  // 按真实路径长度降序检查，确保嵌套仓优先命中更具体的仓库。
+  const sortedRepos = [...validRepos].sort((a, b) =>
+    normalized(resolveRealPath(b, fsOps)).length - normalized(resolveRealPath(a, fsOps)).length,
+  );
+  const effectiveRepo = currentRepo || (cwd ? pickMostSpecificRepo(cwd, sortedRepos, fsOps) : null);
+  const wtRoots = (Array.isArray(worktreeRoots) ? worktreeRoots : [])
+    .filter(r => typeof r === 'string' && r.trim());
+  const cwdReal = cwd ? resolveRealPath(cwd, fsOps) : '';
+
+  const fields = [
+    ['scope', Array.isArray(scope) ? scope : []],
+    ['writable_roots', Array.isArray(writableRoots) ? writableRoots : []],
+    ['required_writes', Array.isArray(requiredWrites) ? requiredWrites : []],
   ];
-  for (const text of Array.isArray(texts) ? texts : [texts]) {
-    if (typeof text !== 'string' || !text) continue;
-    for (const clause of text.split(/[\r\n。；]/u)) {
-      for (const re of patterns) {
-        const match = re.exec(clause);
-        if (!match) continue;
-        if (PROHIBITION_RE.test(clause.slice(0, match.index))) continue;
-        return match[0].trim();
+  const hasExplicitPaths = fields.some(([, list]) => list.some(p => typeof p === 'string' && p.trim()));
+  if (!hasExplicitPaths && typeof cwd === 'string' && cwd.trim()) {
+    fields.push(['cwd', [cwd]]);
+  }
+
+  for (const [field, list] of fields) {
+    for (const rawPath of list) {
+      if (typeof rawPath !== 'string' || !rawPath.trim()) continue;
+      const lexPath = cwd ? resolveUnderDir(rawPath, cwd) : collapseNormalized(rawPath);
+      const lexPathNorm = (cwd && cwdReal && within(lexPath, cwd))
+        ? relocate(lexPath, cwd, cwdReal)
+        : lexPath;
+      const physPath = cwdReal
+        ? resolvePhysicalFromRealCwd(cwdReal, rawPath, fsOps)
+        : resolveRealPath(rawPath, fsOps);
+
+      // 1. 落在仓内（hitsRepo）：只取最具体（真实路径最长）的一个命中仓与 effectiveRepo 比对，不再向其祖先仓误报。
+      let hitRepo = null;
+      let hitRepoReal = null;
+      for (const repo of sortedRepos) {
+        const repoReal = resolveRealPath(repo, fsOps);
+        const hitsRepo = within(lexPath, repo) || within(physPath, repoReal) || withinReal(lexPath, repo, fsOps);
+        if (hitsRepo) {
+          hitRepo = repo;
+          hitRepoReal = repoReal;
+          break;
+        }
+      }
+
+      if (hitRepo) {
+        const isSameRepo = Boolean(effectiveRepo && sameRealPath(hitRepo, effectiveRepo, fsOps));
+        if (!isSameRepo) {
+          return { reason: 'other_repo', repo: hitRepo, path: rawPath, field, currentRepo: effectiveRepo };
+        }
+        if (wtRoots.length > 0) {
+          const lexInWt = wtRoots.some(wt => {
+            const wtReal = resolveRealPath(wt, fsOps);
+            return within(lexPath, wt) || within(lexPath, wtReal) || within(lexPathNorm, wt) || within(lexPathNorm, wtReal);
+          });
+          if (!lexInWt) {
+            return { reason: 'main_checkout', repo: hitRepo, path: rawPath, field, currentRepo: effectiveRepo };
+          }
+          // 必须修 4：在 worktree/槽位内经 junction + .. 解析出的物理路径与词法路径真实目标不一致且落回本仓主检出时拒绝。
+          const lexReal = resolveRealPath(lexPathNorm, fsOps);
+          if (within(physPath, hitRepoReal) && !sameRealPath(physPath, lexReal, fsOps)) {
+            return { reason: 'main_checkout', repo: hitRepo, path: rawPath, field, currentRepo: effectiveRepo };
+          }
+        }
+      }
+
+      // 2. 包含某子仓（enclosesRepo && !hitsRepo）：例如 cwd/scope 为包含已配置仓的父目录或外层仓覆盖嵌套子仓。
+      for (const repo of sortedRepos) {
+        if (hitRepo && sameRealPath(repo, hitRepo, fsOps)) continue;
+        const repoReal = resolveRealPath(repo, fsOps);
+        const enclosesRepo = within(repo, lexPath) || within(repoReal, physPath) || withinReal(repo, lexPath, fsOps);
+        if (!enclosesRepo) continue;
+        const isSameRepo = Boolean(effectiveRepo && sameRealPath(repo, effectiveRepo, fsOps));
+        if (!isSameRepo) {
+          return {
+            reason: field === 'cwd' ? 'cwd_encloses_repo' : 'other_repo',
+            repo,
+            path: rawPath,
+            field,
+            currentRepo: effectiveRepo,
+          };
+        }
       }
     }
   }
   return null;
+}
+
+// 检测任务书或验收里是否出现对任意已配置主仓路径的 git 写操作
+// （支持 --no-optional-locks、-c k=v、多个 -C、--git-dir、--work-tree、--literal-pathspecs 等全局选项，
+// 完整路径 git/git.exe、同命令前缀 GIT_DIR=/GIT_WORK_TREE=、cmd /c / powershell -Command / bash -c 嵌套命令，
+// 以及 cd/Set-Location/sl/pushd 后紧跟 git 写子命令；放行 stash list/show；支持传入单个 repo 或 repos 数组）。
+// 局限：静态文本解析无法拦住 shell 脚本内任意写文件或通过 git worktree list 动态求路径再写入的行为，
+// 因此需要由“写入单前后主检出审计（snapshotMainCheckouts / diffMainCheckoutSnapshots）”作为运行时兜底。
+export function mainRepoGitWrite(texts, repos, fsOps = rawFs) {
+  const repoList = (Array.isArray(repos) ? repos : [repos])
+    .filter(r => typeof r === 'string' && r.trim());
+  if (!repoList.length) return null;
+
+  const matchesAnyRepo = (targetPath) => {
+    if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
+    return repoList.some(repo => withinReal(targetPath, repo, fsOps));
+  };
+
+  const scanClause = (clause, depth = 0) => {
+    if (!clause || depth > 4) return null;
+    const tokens = tokenizeShellClause(clause);
+    let cdDir = null;
+    let cdStart = -1;
+    let cmdEnvDirs = [];
+    let cmdEnvStart = -1;
+    let atCmdPos = true;
+
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t.sep) {
+        if (t.resetCd) {
+          cdDir = null;
+          cdStart = -1;
+        }
+        cmdEnvDirs = [];
+        cmdEnvStart = -1;
+        atCmdPos = true;
+        continue;
+      }
+
+      const rawVal = t.value;
+      const baseLower = cmdBasename(rawVal);
+
+      // 中文/非 ASCII 说明词出现时重置 cdDir（防止跨自然语言说明残留前面 cd 的目录）
+      if (/[^\x00-\x7f]/.test(rawVal) && !isAbsPathLike(rawVal) && !/[\\/]/.test(rawVal)) {
+        if (atCmdPos) {
+          cdDir = null;
+          cdStart = -1;
+        }
+        cmdEnvDirs = [];
+        cmdEnvStart = -1;
+        atCmdPos = true;
+        continue;
+      }
+
+      // 识别同一命令前缀中的环境变量赋值（GIT_DIR=... / GIT_WORK_TREE=... 等）
+      if (atCmdPos && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawVal)) {
+        const envDir = /^GIT_(?:DIR|WORK_TREE)=(.+)$/i.exec(rawVal);
+        if (envDir) {
+          if (cmdEnvStart < 0) cmdEnvStart = t.start;
+          cmdEnvDirs.push(envDir[1]);
+        }
+        continue;
+      }
+      if (atCmdPos && baseLower === 'env') {
+        if (cmdEnvStart < 0) cmdEnvStart = t.start;
+        continue;
+      }
+
+      // Shell 包装器：cmd /c "..."、powershell/pwsh -Command/-c "..."、bash/sh/zsh -c/-lc "..."
+      if (baseLower === 'cmd' || baseLower === 'cmd.exe') {
+        let j = i + 1;
+        while (j < tokens.length && !tokens[j].sep) {
+          const fl = tokens[j].value.toLowerCase();
+          if (fl === '/c' || fl === '/k') {
+            if (j + 1 < tokens.length && !tokens[j + 1].sep && tokens[j + 1].quoted) {
+              const nested = scanClause(tokens[j + 1].value, depth + 1);
+              if (nested && !isLocalProhibition(clause, t.start)) return clause.slice(t.start, tokens[j + 1].end).trim();
+              i = j + 1;
+            }
+            break;
+          }
+          if (!fl.startsWith('/')) break;
+          j++;
+        }
+        cmdEnvDirs = [];
+        cmdEnvStart = -1;
+        atCmdPos = false;
+        continue;
+      }
+
+      if (baseLower === 'powershell' || baseLower === 'powershell.exe' || baseLower === 'pwsh' || baseLower === 'pwsh.exe') {
+        let j = i + 1;
+        while (j < tokens.length && !tokens[j].sep) {
+          const fl = tokens[j].value.toLowerCase();
+          if (fl === '-command' || fl === '-c') {
+            if (j + 1 < tokens.length && !tokens[j + 1].sep && tokens[j + 1].quoted) {
+              const nested = scanClause(tokens[j + 1].value, depth + 1);
+              if (nested && !isLocalProhibition(clause, t.start)) return clause.slice(t.start, tokens[j + 1].end).trim();
+              i = j + 1;
+            }
+            break;
+          }
+          if (PS_WRAPPER_BOOL_FLAGS.has(fl)) { j++; continue; }
+          if (PS_WRAPPER_VALUE_FLAGS.has(fl)) { j += 2; continue; }
+          break;
+        }
+        cmdEnvDirs = [];
+        cmdEnvStart = -1;
+        atCmdPos = false;
+        continue;
+      }
+
+      if (baseLower === 'bash' || baseLower === 'bash.exe' || baseLower === 'sh' || baseLower === 'sh.exe' || baseLower === 'zsh') {
+        let j = i + 1;
+        while (j < tokens.length && !tokens[j].sep) {
+          const fl = tokens[j].value;
+          if (/^-[a-z]*c[a-z]*$/i.test(fl)) {
+            if (j + 1 < tokens.length && !tokens[j + 1].sep && tokens[j + 1].quoted) {
+              const nested = scanClause(tokens[j + 1].value, depth + 1);
+              if (nested && !isLocalProhibition(clause, t.start)) return clause.slice(t.start, tokens[j + 1].end).trim();
+              i = j + 1;
+            }
+            break;
+          }
+          if (fl.startsWith('-')) { j++; continue; }
+          break;
+        }
+        cmdEnvDirs = [];
+        cmdEnvStart = -1;
+        atCmdPos = false;
+        continue;
+      }
+
+      if (CD_CMD_SET.has(baseLower)) {
+        let j = i + 1;
+        while (j < tokens.length && !tokens[j].sep && CD_SKIP_FLAGS.has(tokens[j].value.toLowerCase())) j++;
+        if (j < tokens.length && !tokens[j].sep) {
+          const target = tokens[j].value;
+          cdDir = (cdDir && !isAbsPathLike(target)) ? resolveUnderDir(target, cdDir) : target;
+          cdStart = t.start;
+          i = j;
+        }
+        cmdEnvDirs = [];
+        cmdEnvStart = -1;
+        atCmdPos = false;
+        continue;
+      }
+
+      if (baseLower !== 'git' && baseLower !== 'git.exe') {
+        cmdEnvDirs = [];
+        cmdEnvStart = -1;
+        atCmdPos = false;
+        continue;
+      }
+
+      const gitStart = cmdEnvStart >= 0 ? cmdEnvStart : t.start;
+      let cDir = null;
+      const explicitDirs = [...cmdEnvDirs];
+      cmdEnvDirs = [];
+      cmdEnvStart = -1;
+      atCmdPos = false;
+
+      let j = i + 1;
+      while (j < tokens.length && !tokens[j].sep) {
+        const val = tokens[j].value;
+        const valLower = val.toLowerCase();
+        if (val === '-C') {
+          if (j + 1 < tokens.length && !tokens[j + 1].sep) {
+            const dir = tokens[j + 1].value;
+            cDir = (cDir && !isAbsPathLike(dir)) ? resolveUnderDir(dir, cDir) : dir;
+            j += 2;
+            continue;
+          }
+          j += 1;
+          continue;
+        }
+        if (val.startsWith('-C') && val.length > 2) {
+          const dir = val.slice(2);
+          cDir = (cDir && !isAbsPathLike(dir)) ? resolveUnderDir(dir, cDir) : dir;
+          j += 1;
+          continue;
+        }
+        if (valLower === '--git-dir' || valLower === '--work-tree') {
+          if (j + 1 < tokens.length && !tokens[j + 1].sep) {
+            explicitDirs.push(tokens[j + 1].value);
+            j += 2;
+            continue;
+          }
+          j += 1;
+          continue;
+        }
+        const eqDir = /^--(?:git-dir|work-tree)=(.+)$/i.exec(val);
+        if (eqDir) {
+          explicitDirs.push(eqDir[1]);
+          j += 1;
+          continue;
+        }
+        if (GIT_GLOBAL_VALUE_OPTS.has(valLower)) {
+          j += (j + 1 < tokens.length && !tokens[j + 1].sep) ? 2 : 1;
+          continue;
+        }
+        if (val.startsWith('-c') && val.length > 2) {
+          j += 1;
+          continue;
+        }
+        if (/^--(?:config-env|namespace|super-prefix|exec-path|list-cmds|attr-source)=/i.test(val)) {
+          j += 1;
+          continue;
+        }
+        if (GIT_GLOBAL_BOOL_OPTS.has(valLower)) {
+          j += 1;
+          continue;
+        }
+        break;
+      }
+      if (j >= tokens.length || tokens[j].sep) continue;
+      const subcmdToken = tokens[j];
+      const subcmd = subcmdToken.value.toLowerCase();
+      if (!GIT_WRITE_SUBCMDS_SET.has(subcmd)) continue;
+      // 放行只读 stash list / stash show
+      if (subcmd === 'stash') {
+        const nextSub = (j + 1 < tokens.length && !tokens[j + 1].sep) ? tokens[j + 1].value.toLowerCase() : '';
+        if (GIT_STASH_READONLY_SUBCMDS.has(nextSub)) continue;
+      }
+
+      const baseDir = (cDir && !isAbsPathLike(cDir) && cdDir) ? resolveUnderDir(cDir, cdDir) : cDir;
+      const targets = [];
+      if (baseDir) targets.push(baseDir);
+      for (const d of explicitDirs) {
+        targets.push(!isAbsPathLike(d) && (baseDir || cdDir) ? resolveUnderDir(d, baseDir || cdDir) : d);
+      }
+      const matchedExplicit = targets.some(matchesAnyRepo);
+      const matchedCd = !matchedExplicit && !baseDir && !explicitDirs.length && cdDir && matchesAnyRepo(cdDir);
+      if (matchedExplicit || matchedCd) {
+        const spanStart = matchedCd && cdStart >= 0 ? cdStart : gitStart;
+        if (isLocalProhibition(clause, spanStart)) continue;
+        return clause.slice(spanStart, subcmdToken.end).trim();
+      }
+    }
+    return null;
+  };
+
+  for (const text of Array.isArray(texts) ? texts : [texts]) {
+    if (typeof text !== 'string' || !text) continue;
+    for (const clause of text.split(/[\r\n。；]/u)) {
+      const hit = scanClause(clause, 0);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+const MAIN_CHECKOUT_AUDIT_GIT_TIMEOUT_MS = 8_000;
+const MAIN_CHECKOUT_AUDIT_MAX_FILES = 2_000;
+const MAIN_CHECKOUT_AUDIT_MAX_FILE_BYTES = 8 * 1024 * 1024;
+const MAIN_CHECKOUT_AUDIT_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+const MAIN_CHECKOUT_AUDIT_YIELD_EVERY = 32;
+
+async function hashDirtyCheckoutEntryAsync(repoDir, relPath, budget, fsOps = rawFs) {
+  const localRepo = toLocalPath(repoDir);
+  const fullPath = path.join(localRepo, ...cleanRel(relPath).split('/'));
+  const fsp = (fsOps === rawFs ? rawFsp : fsOps?.promises) ?? null;
+  let st;
+  try {
+    st = fsp?.lstat ? await fsp.lstat(fullPath) : (fsOps?.lstatSync ?? lstatSync)(fullPath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      const target = fsp?.readlink ? await fsp.readlink(fullPath) : (fsOps?.readlinkSync ?? readlinkSync)(fullPath);
+      return `symlink:${createHash('sha256').update(String(target)).digest('hex')}`;
+    } catch {
+      return 'symlink:unreadable';
+    }
+  }
+  if (st.isDirectory()) return 'dir';
+  if (st.size > budget.maxFileHashBytes || (budget.hashedBytes + st.size) > budget.maxTotalHashBytes) {
+    budget.truncated = true;
+    return `meta:${st.size}:${Math.trunc(st.mtimeMs)}`;
+  }
+  try {
+    const buf = fsp?.readFile ? await fsp.readFile(fullPath) : (fsOps?.readFileSync ?? readFileSync)(fullPath);
+    budget.hashedBytes += buf.length;
+    return createHash('sha256').update(buf).digest('hex');
+  } catch {
+    return 'unreadable';
+  }
+}
+
+// 写入单前后主检出只读快照（短超时、透传 signal、文件数与总字节预算、异步哈希并分批让出事件循环；不修改/回滚任何文件，出错不阻断）。
+export async function snapshotMainCheckouts(repos, {
+  runGit = gitRun,
+  fsOps = rawFs,
+  signal,
+  gitTimeoutMs = MAIN_CHECKOUT_AUDIT_GIT_TIMEOUT_MS,
+  maxFiles = MAIN_CHECKOUT_AUDIT_MAX_FILES,
+  maxFileHashBytes = MAIN_CHECKOUT_AUDIT_MAX_FILE_BYTES,
+  maxTotalHashBytes = MAIN_CHECKOUT_AUDIT_MAX_TOTAL_BYTES,
+  yieldEvery = MAIN_CHECKOUT_AUDIT_YIELD_EVERY,
+} = {}) {
+  const repoList = (Array.isArray(repos) ? repos : [repos])
+    .filter(r => typeof r === 'string' && r.trim());
+  const existsFn = fsOps?.existsSync ?? existsSync;
+  const seen = new Set();
+  const captured = [];
+
+  for (const repo of repoList) {
+    if (signal?.aborted) break;
+    const key = realPathKey(repo, fsOps);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const localRepo = toLocalPath(repo);
+    if (!existsFn(localRepo)) continue;
+
+    try {
+      const gitOpts = { timeout: gitTimeoutMs, ...(signal ? { signal } : {}) };
+      const [headRes, stashRes, statusRes] = await Promise.all([
+        runGit(localRepo, ['--no-optional-locks', 'rev-parse', '--verify', '--quiet', 'HEAD'], gitOpts),
+        runGit(localRepo, ['--no-optional-locks', 'stash', 'list'], gitOpts),
+        runGit(localRepo, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], gitOpts),
+      ]);
+      if (signal?.aborted || statusRes.code !== 0) continue;
+      const head = headRes.code === 0 ? headRes.stdout.trim() || null : null;
+      const stashCount = stashRes.code === 0
+        ? stashRes.stdout.split(/\r?\n/).filter(line => line.trim()).length
+        : 0;
+      const parsed = [];
+      for (const raw of entries(statusRes.stdout)) {
+        if (raw.length < 4) continue;
+        const xy = raw.slice(0, 2);
+        const rel = cleanRel(raw.slice(3));
+        if (!rel) continue;
+        parsed.push({ xy, rel });
+      }
+      const budget = {
+        maxFileHashBytes,
+        maxTotalHashBytes,
+        hashedBytes: 0,
+        truncated: parsed.length > maxFiles,
+      };
+      const limit = Math.min(parsed.length, maxFiles);
+      const files = {};
+      for (let idx = 0; idx < limit; idx++) {
+        if (signal?.aborted) break;
+        const { xy, rel } = parsed[idx];
+        files[rel] = {
+          status: xy,
+          hash: await hashDirtyCheckoutEntryAsync(localRepo, rel, budget, fsOps),
+        };
+        if (yieldEvery > 0 && (idx + 1) % yieldEvery === 0) {
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      }
+      captured.push({
+        key,
+        repo: normalized(repo),
+        head,
+        stash_count: stashCount,
+        files,
+        ...(budget.truncated ? { truncated: true, total_dirty_files: parsed.length } : {}),
+      });
+    } catch {
+      // 审计是兜底观测，单个仓不可访问或超时时跳过、绝不阻断任务。
+    }
+  }
+  return { at: new Date().toISOString(), repos: captured };
+}
+
+export function diffMainCheckoutSnapshots(before, after) {
+  if (!before?.repos?.length || !after?.repos?.length) return [];
+  const afterByKey = new Map(after.repos.map(r => [r.key, r]));
+  const diffs = [];
+  for (const b of before.repos) {
+    const a = afterByKey.get(b.key);
+    if (!a) continue;
+    const headChanged = (b.head ?? null) !== (a.head ?? null);
+    const stashChanged = (b.stash_count ?? 0) !== (a.stash_count ?? 0);
+    const beforeFiles = b.files && typeof b.files === 'object' ? b.files : {};
+    const afterFiles = a.files && typeof a.files === 'object' ? a.files : {};
+    const allPaths = [...new Set([...Object.keys(beforeFiles), ...Object.keys(afterFiles)])].sort();
+    const changedFiles = [];
+    for (const rel of allPaths) {
+      const bf = beforeFiles[rel] ?? null;
+      const af = afterFiles[rel] ?? null;
+      if (!bf && af) {
+        changedFiles.push({
+          path: rel,
+          change: 'added_dirty',
+          before_hash: null,
+          after_hash: af.hash ?? null,
+          before_status: null,
+          after_status: af.status ?? null,
+        });
+      } else if (bf && !af) {
+        changedFiles.push({
+          path: rel,
+          change: 'cleared_dirty',
+          before_hash: bf.hash ?? null,
+          after_hash: null,
+          before_status: bf.status ?? null,
+          after_status: null,
+        });
+      } else if (bf && af && (bf.hash !== af.hash || bf.status !== af.status)) {
+        changedFiles.push({
+          path: rel,
+          change: 'modified',
+          before_hash: bf.hash ?? null,
+          after_hash: af.hash ?? null,
+          before_status: bf.status ?? null,
+          after_status: af.status ?? null,
+        });
+      }
+    }
+    if (headChanged || stashChanged || changedFiles.length > 0) {
+      diffs.push({
+        repo: a.repo || b.repo,
+        head_before: b.head ?? null,
+        head_after: a.head ?? null,
+        head_changed: headChanged,
+        stash_before: b.stash_count ?? 0,
+        stash_after: a.stash_count ?? 0,
+        stash_changed: stashChanged,
+        files: changedFiles,
+      });
+    }
+  }
+  return diffs;
 }
 
 export function ownerTag(owner) {
@@ -758,7 +1388,7 @@ export async function mergeWorktree(entry, deletionGuard = {}) {
   clearIgnoredCache(repo);
   // 合并后本对话的分支是目标分支的祖先，快进到最新，之后的单也能看到别的对话合并进来的改动。
   const synced = (await gitRun(worktree, ['merge', '--ff-only', '--quiet', target])).code === 0;
-  return { status: 'merged', commit, commits: ahead, synced };
+  return { status: 'merged', commit, before_head: head, commits: ahead, synced };
 }
 
 export async function worktreeStatus(entry) {
@@ -4751,5 +5381,5 @@ export async function mergeIntentToMain({
   }
   clearIgnoredCache(repo);
   const del = deleteBranch ? await gitRun(repo, ['branch', '-d', intentBranch]) : { code: 1 };
-  return { status: 'merged', commit, commits: ahead, branch_deleted: deleteBranch && del.code === 0 };
+  return { status: 'merged', commit, before_head: head, commits: ahead, branch_deleted: deleteBranch && del.code === 0 };
 }

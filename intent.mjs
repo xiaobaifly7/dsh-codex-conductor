@@ -75,6 +75,7 @@ const MERGE_REASON_LABELS = Object.freeze({
   history_rewritten: '任务分支历史被改写',
   commit_mismatch: '任务提交记录与分支不一致',
   intent_branch_conflict: '目的分支路由发生冲突',
+  main_checkout_touched: '本单期间主检出文件发生变化',
   merge_error: '合并过程出错',
 });
 
@@ -1190,11 +1191,17 @@ function jobStartOrder(job, index) {
   return index;
 }
 
+function isNonBlockingMergeWarning(issue) {
+  if (!issue || typeof issue !== 'object') return false;
+  return issue.status === 'warning' || issue.reason === 'main_checkout_touched';
+}
+
 function isExemptMergeIssue(issue) {
   if (!issue || typeof issue !== 'object') return true;
   if (issue.exempt === true) return true;
   if (issue.status === 'ok' || issue.status === 'idle') return true;
   if (issue.status === 'retained' && issue.reason === 'ignored_clash') return true;
+  if (isNonBlockingMergeWarning(issue)) return true;
   return false;
 }
 
@@ -1393,12 +1400,24 @@ export function computeIntentState(intent, facts = {}) {
     done: passedTipCount,
   };
 
+  const rawMergeIssues = Array.isArray(facts.mergeIssues) ? facts.mergeIssues : [];
+  const warnings = rawMergeIssues
+    .filter(isNonBlockingMergeWarning)
+    .map((issue) => ({
+      reason: issue.reason || 'main_checkout_touched',
+      message: describeMergeIssue(issue),
+      ...(issue.repo ? { repo: issue.repo } : {}),
+      ...(Array.isArray(issue.files) && issue.files.length ? { files: issue.files } : {}),
+      ...(issue.job_id ? { job_id: issue.job_id } : {}),
+    }));
+  const attachWarnings = (res) => (warnings.length ? { ...res, warnings } : res);
+
   // 1. dropped (作废)
   if (intent?.lifecycle === 'dropped') {
-    return { state: 'dropped', state_label: INTENT_STATE_LABELS.dropped, job_counts };
+    return attachWarnings({ state: 'dropped', state_label: INTENT_STATE_LABELS.dropped, job_counts });
   }
 
-  const activeMergeIssues = (Array.isArray(facts.mergeIssues) ? facts.mergeIssues : []).filter((i) => !isExemptMergeIssue(i));
+  const activeMergeIssues = rawMergeIssues.filter((i) => !isExemptMergeIssue(i));
   const hasUserOnlyMergeBlock = activeMergeIssues.some(isUserOnlyMergeIssue);
   const hasUnansweredQuestions = Array.isArray(facts.unansweredQuestions) && facts.unansweredQuestions.length > 0;
   const autoResolve = facts.autoResolve && typeof facts.autoResolve === 'object' ? facts.autoResolve : null;
@@ -1434,7 +1453,7 @@ export function computeIntentState(intent, facts = {}) {
         ? shortIntentReason(facts.waitingReason)
         : '等待你确认或回复';
     }
-    return { state: 'waiting_user', state_label: INTENT_STATE_LABELS.waiting_user, reason, job_counts };
+    return attachWarnings({ state: 'waiting_user', state_label: INTENT_STATE_LABELS.waiting_user, reason, job_counts });
   }
 
   // 3. blocked (受阻)
@@ -1470,22 +1489,22 @@ export function computeIntentState(intent, facts = {}) {
     } else {
       reason = describeFailedJob(failedTip);
     }
-    return { state: 'blocked', state_label: label, reason, job_counts };
+    return attachWarnings({ state: 'blocked', state_label: label, reason, job_counts });
   }
 
   // 4. reworking (返工中)
   if (hasUnsupersededNeedsChanges) {
-    return { state: 'reworking', state_label: INTENT_STATE_LABELS.reworking, job_counts };
+    return attachWarnings({ state: 'reworking', state_label: INTENT_STATE_LABELS.reworking, job_counts });
   }
 
   // 5. running (执行中)
   if (runningExecCount > 0) {
-    return { state: 'running', state_label: INTENT_STATE_LABELS.running, job_counts };
+    return attachWarnings({ state: 'running', state_label: INTENT_STATE_LABELS.running, job_counts });
   }
 
   // 6. verifying (核验中；含 #202 跳过自动核验但 verification_status 仍为 unreviewed 的写单)
   if (runningVerifyJobs.length > 0 || unreviewedTips.length > 0) {
-    return { state: 'verifying', state_label: INTENT_STATE_LABELS.verifying, job_counts };
+    return attachWarnings({ state: 'verifying', state_label: INTENT_STATE_LABELS.verifying, job_counts });
   }
 
   // 7. queued (排队：depends_on 未完成，或还没有任何单；派生继承且尚无实时单时沿用继承状态)
@@ -1502,17 +1521,17 @@ export function computeIntentState(intent, facts = {}) {
     return s !== 'done' && s !== 'dropped';
   });
   if (hasUnfinishedDep) {
-    return { state: 'queued', state_label: INTENT_STATE_LABELS.queued, job_counts };
+    return attachWarnings({ state: 'queued', state_label: INTENT_STATE_LABELS.queued, job_counts });
   }
   if (activeLineageCount === 0) {
     const inherited = cloneInheritedState(intent?.inherited_state);
     if (inherited && Object.hasOwn(INTENT_STATE_LABELS, inherited.state) && inherited.state !== 'done' && inherited.state !== 'dropped') {
-      return {
+      return attachWarnings({
         state: inherited.state,
         state_label: INTENT_STATE_LABELS[inherited.state],
         ...(inherited.reason ? { reason: inherited.reason } : {}),
         job_counts: inherited.job_counts ?? job_counts,
-      };
+      });
     }
     if (facts.pendingLegacyConv) {
       const branch = typeof facts.pendingLegacyConv === 'string'
@@ -1521,14 +1540,14 @@ export function computeIntentState(intent, facts = {}) {
       const reason = branch
         ? `本对话旧分支 ${branch} 还有未合并改动，合并回主线后才能从主线开目的分支`
         : '本对话旧分支还有未合并改动，合并回主线后才能从主线开目的分支';
-      return {
+      return attachWarnings({
         state: 'queued',
         state_label: '排队（等旧分支合并）',
         reason,
         job_counts,
-      };
+      });
     }
-    return { state: 'queued', state_label: INTENT_STATE_LABELS.queued, job_counts };
+    return attachWarnings({ state: 'queued', state_label: INTENT_STATE_LABELS.queued, job_counts });
   }
 
   // Determine whether write commits / intent branch are still not fully merged into main
@@ -1563,11 +1582,11 @@ export function computeIntentState(intent, facts = {}) {
 
   // 8. ready_to_merge (待合并)
   if (hasUnmergedCommits) {
-    return { state: 'ready_to_merge', state_label: INTENT_STATE_LABELS.ready_to_merge, job_counts };
+    return attachWarnings({ state: 'ready_to_merge', state_label: INTENT_STATE_LABELS.ready_to_merge, job_counts });
   }
 
   // 9. done (完成)
-  return { state: 'done', state_label: INTENT_STATE_LABELS.done, job_counts };
+  return attachWarnings({ state: 'done', state_label: INTENT_STATE_LABELS.done, job_counts });
 }
 
 export function computeAllIntentStates(intents, factsByIntent = {}) {
@@ -2037,6 +2056,7 @@ export async function buildSessionIntents({
 
   const mergeIssuesByIntent = new Map();
   const convIssuesByRepo = new Map();
+  const sessionWarnings = [];
   const pushMergeIssue = (iid, issue) => {
     if (!iid) return;
     if (!mergeIssuesByIntent.has(iid)) mergeIssuesByIntent.set(iid, []);
@@ -2066,6 +2086,14 @@ export async function buildSessionIntents({
       pushMergeIssue(canonicalIntentId(entry.intent_id), issue);
     } else if (entry.job_id && jobToIntent.has(entry.job_id)) {
       pushMergeIssue(jobToIntent.get(entry.job_id), issue);
+    } else if (inChain && isNonBlockingMergeWarning(issue)) {
+      sessionWarnings.push({
+        reason: issue.reason || 'main_checkout_touched',
+        message: describeMergeIssue(issue),
+        ...(issue.repo ? { repo: issue.repo } : {}),
+        ...(issue.files.length ? { files: issue.files } : {}),
+        ...(issue.job_id ? { job_id: issue.job_id } : {}),
+      });
     } else if (inChain && entry.source === 'conversation_merge' && entry.repo) {
       const rk = normPathKey(entry.repo);
       if (!convIssuesByRepo.has(rk)) convIssuesByRepo.set(rk, []);
@@ -2363,12 +2391,14 @@ export async function buildSessionIntents({
         state: c.state,
         state_label: c.state_label,
         ...(c.reason ? { reason: c.reason } : {}),
+        ...(Array.isArray(c.warnings) && c.warnings.length ? { warnings: c.warnings } : {}),
         verbatim: intent.verbatim.map(cloneVerbatimEntry).filter(Boolean),
         depends_on: [...intent.depends_on],
         job_counts: c.job_counts,
         updated_at: latestUpdatedAtIso(intent, iJobs),
       };
     }),
+    ...(sessionWarnings.length ? { warnings: sessionWarnings } : {}),
   };
   if (includeJobIds) {
     const jobIdsByIntent = {};

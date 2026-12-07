@@ -9,7 +9,7 @@ export const HANDOFF_PREFIX_RE = /^(?:\[(?:交接←|已交接→)[^\]]+\]\s*)+/
 export const WAITING_CRITERIA = "session_projcache: rows.userQuestions.val.questions.active 非空，或 rows.goal.val.current.goal.phase === 'blocked'（且无活跃回合与运行中后台单）";
 
 const SESSION_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,99}$/;
-const HEALTH_SEVERITY = { conflict: 4, blocked: 3, retained: 2, error: 1, ok: 0 };
+const HEALTH_SEVERITY = { conflict: 5, blocked: 4, retained: 3, error: 2, warning: 1, ok: 0 };
 const AUDIT_CWD_RE = /(?:pug-audit|\.session-cwd-)/i;
 const MAX_GOAL_PURPOSE_CHARS = 48;
 
@@ -132,10 +132,12 @@ function shortReasonText(status, reason, files, message, totalCount = null) {
     history_rewritten: '任务分支历史被改写（不含起始基线）',
     commit_mismatch: '任务分支提交与 worktree_commit 不一致',
     intent_branch_conflict: '槽位目的分支与任务路由冲突',
+    main_checkout_touched: `本单期间主检出发生变化${filePart}`,
     merge_error: '合并出错',
   };
   if (reason && map[reason]) return map[reason];
   if (status === 'conflict') return `合并冲突${filePart}`;
+  if (status === 'warning') return `主检出变化提醒${filePart}`;
   if (status === 'retained') return `槽位保留：${reason || '需人工确认'}${filePart}`;
   if (typeof message === 'string' && message.trim()) {
     const chars = Array.from(message.trim().replace(/\s+/g, ' '));
@@ -240,6 +242,90 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
   const convKey = (sessionId, repo) => `conv::${sessionId}::${canonPathKey(repo)}`;
   const intentKey = (sessionId, repo, intentId) => `intent::${sessionId}::${canonPathKey(repo)}::${intentId}`;
   const slotKey = (repo, slotId) => `slot::${canonPathKey(repo)}::${slotId}`;
+  const mainTouchKey = (repo, jobId) => `main_touch::${canonPathKey(repo)}::${jobId}`;
+  const MAIN_TOUCH_MAX_ENTRIES = 50;
+  const MAIN_TOUCH_TTL_MS = 24 * 60 * 60 * 1000;
+  const MAIN_TOUCH_MAX_FILES = 20;
+
+  const pruneMainTouchEntries = (entriesMap, nowMs = Date.now()) => {
+    let changed = false;
+    const active = [];
+    const keys = Object.keys(entriesMap);
+    for (let idx = 0; idx < keys.length; idx++) {
+      const key = keys[idx];
+      const entry = entriesMap[key];
+      if (!key.startsWith('main_touch::') && entry?.source !== 'main_checkout_audit') continue;
+      const ts = Date.parse(entry?.updatedAt || 0);
+      if (Number.isFinite(ts) && ts > 0 && (nowMs - ts) > MAIN_TOUCH_TTL_MS) {
+        delete entriesMap[key];
+        changed = true;
+        continue;
+      }
+      active.push({ key, ts: Number.isFinite(ts) ? ts : 0, idx });
+    }
+    if (active.length > MAIN_TOUCH_MAX_ENTRIES) {
+      active.sort((a, b) => (b.ts - a.ts) || (b.idx - a.idx));
+      for (const drop of active.slice(MAIN_TOUCH_MAX_ENTRIES)) {
+        delete entriesMap[drop.key];
+        changed = true;
+      }
+    }
+    return changed;
+  };
+
+  const recordMainCheckoutTouched = (sessionId, jobId, intentId, touchedList = [], message = '') => {
+    if (!jobId || !Array.isArray(touchedList) || !touchedList.length) return [];
+    const data = read();
+    const written = [];
+    const now = new Date().toISOString();
+    for (const item of touchedList) {
+      if (!item?.repo) continue;
+      const key = mainTouchKey(item.repo, jobId);
+      const rawDiffs = Array.isArray(item.files) ? item.files : [];
+      const allFiles = rawDiffs
+        .map((f) => (typeof f === 'string' ? f : f?.path))
+        .filter((p) => typeof p === 'string' && p.trim());
+      const files = allFiles.slice(0, MAIN_TOUCH_MAX_FILES);
+      const fileDiffs = rawDiffs.slice(0, MAIN_TOUCH_MAX_FILES);
+      const extraParts = [];
+      if (item.head_changed) extraParts.push(`HEAD ${String(item.head_before || '无').slice(0, 8)}→${String(item.head_after || '无').slice(0, 8)}`);
+      if (item.stash_changed) extraParts.push(`stash ${item.stash_before ?? 0}→${item.stash_after ?? 0}`);
+      const defaultMsg = shortReasonText('warning', 'main_checkout_touched', files, '', allFiles.length) +
+        (extraParts.length ? `（${extraParts.join('，')}）` : '');
+      const record = {
+        key,
+        source: 'main_checkout_audit',
+        sessionId: sessionId || null,
+        intent_id: intentId || null,
+        repo: normPath(item.repo),
+        branch: null,
+        base_branch: null,
+        status: 'warning',
+        reason: 'main_checkout_touched',
+        message: message || defaultMsg,
+        files,
+        count: allFiles.length,
+        slot_id: null,
+        job_id: jobId,
+        head_changed: Boolean(item.head_changed),
+        head_before: item.head_before ?? null,
+        head_after: item.head_after ?? null,
+        stash_changed: Boolean(item.stash_changed),
+        stash_before: item.stash_before ?? 0,
+        stash_after: item.stash_after ?? 0,
+        file_diffs: fileDiffs,
+        ...(allFiles.length > MAIN_TOUCH_MAX_FILES ? { truncated: true } : {}),
+        updatedAt: now,
+      };
+      // 重新插入保证最新记录位于对象尾部，配合 pruneMainTouchEntries 同毫秒序淘汰旧记录。
+      delete data.entries[key];
+      data.entries[key] = record;
+      written.push(record);
+    }
+    const pruned = pruneMainTouchEntries(data.entries);
+    if (written.length || pruned) write(data);
+    return written;
+  };
 
   const recordConversationMerge = (sessionId, entry, result, message = '') => {
     if (!sessionId || !entry?.repo || !result) return null;
@@ -453,6 +539,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
         changed = true;
       }
     }
+    if (pruneMainTouchEntries(data.entries)) changed = true;
     if (changed) write(data);
     return data.entries;
   };
@@ -479,16 +566,23 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       (!allowedRepos || allowedRepos.has(canonPathKey(entry.repo))));
   };
 
+  const readPrunedEntries = () => {
+    const data = read();
+    if (pruneMainTouchEntries(data.entries)) write(data);
+    return data.entries;
+  };
+
   return {
     file,
-    all: () => read().entries,
-    list: () => Object.values(read().entries),
+    all: () => readPrunedEntries(),
+    list: () => Object.values(readPrunedEntries()),
     recordConversationMerge,
     clearConversationMerge,
     recordIntentMerge,
     clearIntentMerge,
     syncJobSlot,
     clearJobSlot,
+    recordMainCheckoutTouched,
     syncFromJobWorktrees,
     retryableConversationEntries,
     retryableIntentEntries,
@@ -1039,13 +1133,14 @@ export async function buildWorkspaceOverview({
           signal,
           ...(isCommitInBranchFn ? { isCommitInBranchFn } : {}),
         });
-        intentsSummary = snapshot.intents.map(({ id, tag, state, state_label, updated_at, reason }) => ({
+        intentsSummary = snapshot.intents.map(({ id, tag, state, state_label, updated_at, reason, warnings }) => ({
           id,
           tag,
           state,
           state_label,
           updated_at,
           ...(reason ? { reason } : {}),
+          ...(Array.isArray(warnings) && warnings.length ? { warnings } : {}),
         }));
       } catch {}
     }
