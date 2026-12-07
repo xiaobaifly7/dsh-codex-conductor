@@ -669,19 +669,14 @@ test('autoresolve #3: auto-resolve fails verification twice -> intent becomes wa
   assert.deepEqual(health.files, ['src/shared.txt']);
   assert.match(health.message, /仍然破坏了测试/);
 
-  // Verify planner was notified via existing sessionController / agent.followup mechanism
-  assert.equal(h.notifications.length, 1, 'planner must be notified once on exhaustion');
-  const noticeText = h.notifications[0].content[0].text;
-  assert.match(noticeText, /^\[codex-conductor\]/);
-  assert.match(noticeText, /I2/);
-  assert.match(noticeText, /src\/shared\.txt/);
-  assert.match(noticeText, /仍然破坏了测试/);
-  assert.equal(h.notifications[0].source.via, 'codex-conductor');
+  // Item 5a: exhaustion was already delivered in codex_review's receipt (revFail2.next),
+  // so no redundant queued [codex-conductor] wakeup is injected into the session inbox.
+  assert.equal(h.notifications.length, 0, 'exhaustion already delivered in codex_review receipt must not inject a duplicate wakeup');
 
   // Retrying merge manually or via periodic reconcile must NOT dispatch a 3rd job or spam notifications
   await h.tools.get('codex_worktree').execute({ action: 'merge' }, h.exec);
   assert.equal(h.autoResolveStarts.length, 2, 'manual merge retry must not exceed max 2 auto-resolve attempts');
-  assert.equal(h.notifications.length, 1, 'exhaustion notification must not spam planner repeatedly');
+  assert.equal(h.notifications.length, 0, 'exhaustion notification must not spam planner repeatedly');
 });
 
 test('autoresolve #4: attempt count persists across plugin restart (re-apply) and attempt 2 passing verification supersedes attempt 1 needs_changes', async () => {

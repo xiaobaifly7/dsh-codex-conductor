@@ -3728,7 +3728,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       codexQuota = Math.max(codexQuota, codexQuotaUntil(value.error, value.finished_at));
     }
     const terminal = ['completed', 'failed', 'cancelled'].includes(value.status) && !unknownState(value);
-    const settled = terminal ? await settleJobWorktree(value, exec).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` })) : undefined;
+    const settled = terminal ? await settleJobWorktree(value, exec, { deliveredInReceipt: true }).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` })) : undefined;
     const blockLine = terminal && repeatBlockLine(value.repeat_guard?.blocks);
     const standingLine = terminal && repeatStandingLine(value.repeat_guard?.standing);
     const owner = value.context?.owner ?? exec?.agent?.id;
@@ -4022,7 +4022,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       try {
         current = await conductor.waitJob(id, 0, exec?.signal);
         settled = current && ['completed', 'failed', 'cancelled'].includes(current.status)
-          ? await settleJobWorktree(current, exec).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` }))
+          ? await settleJobWorktree(current, exec, { deliveredInReceipt: true }).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` }))
           : undefined;
         if (settled?.line) lines.push(settled.line);
         if (items.length) lines.push(...await laterRoundNotices(current, exec, items));
@@ -7759,6 +7759,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             : '核验未通过（needs_changes）',
           signal: exec?.signal,
           execAgent: exec?.agent,
+          deliveredInReceipt: true,
         }).catch(error => ({ line: `自动解冲突失败回退处理出错：${errorText(error)}` })))?.line
         : undefined;
       const downstream = appended && args.status === 'needs_changes' && cfg.closeoutGuard !== false ? await downstreamLine(owner, job_id, exec?.signal) : '';
@@ -9264,7 +9265,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   }
 
   // 任务终态幂等结算：严格按归属令牌 owner + status 核对，绝不按路径猜测或把 job_id===null 当成归属自己。
-  async function settleJobWorktree(value, exec, { fromReconcile = false } = {}) {
+  async function settleJobWorktree(value, exec, { fromReconcile = false, deliveredInReceipt = false } = {}) {
     if (!jobWorktreesFile || !value?.job_id) return undefined;
     if (!['completed', 'failed', 'cancelled'].includes(value.status) || isStartOutcomeUnknown(value)) return undefined;
     const jobId = value.job_id;
@@ -9588,6 +9589,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             sourceCommit: trig.sourceCommit,
             signal: exec?.signal,
             execAgent: exec?.agent,
+            deliveredInReceipt: deliveredInReceipt && !fromReconcile,
           }).catch(error => ({ line: `目的 ${trig.intentId} 自动解冲突派单失败：${errorText(error)}` }));
           if (ar?.line) {
             outcome = { skipAutoVerify: outcome.skipAutoVerify, line: ar.line };
@@ -9600,6 +9602,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             failureReason: outcome.autoResolveFailure,
             signal: exec?.signal,
             execAgent: exec?.agent,
+            deliveredInReceipt: deliveredInReceipt && !fromReconcile,
           }).catch(error => ({ line: `自动解冲突失败回退处理出错：${errorText(error)}` }));
           const mergedLine = [outcome.line, arFail?.line].filter(Boolean).join('\n');
           outcome = { ...(outcome.skipAutoVerify ? { skipAutoVerify: true } : {}), ...(mergedLine ? { line: mergedLine } : {}) };
@@ -10888,6 +10891,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     owner, entry, cid, intentBranch, kind = 'intent_to_main', targetBranch,
     files = [], sourceJobId = null, sourceSlotId = null, sourceCommit = null,
     prevAttemptJob = null, prevFailure = '', signal = undefined, execAgent = null,
+    deliveredInReceipt = false,
   }) {
     const resolved = intentStore.resolve(owner, { aliases });
     const intentObj = resolved.intents.find(i => i.id === cid) ?? null;
@@ -10995,14 +10999,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         message: exhaustedLine,
       }, exhaustedLine);
       if (!exhaustedRec?.notified_at) {
-        await notifyPlannerAutoResolveExhausted({
-          owner,
-          intentId: cid,
-          intentTag: intentObj?.tag || '',
-          files: cleanFiles,
-          attempts: shownAttempts,
-          failureReason: finalReason,
-        });
+        if (!deliveredInReceipt) {
+          await notifyPlannerAutoResolveExhausted({
+            owner,
+            intentId: cid,
+            intentTag: intentObj?.tag || '',
+            files: cleanFiles,
+            attempts: shownAttempts,
+            failureReason: finalReason,
+          });
+        }
         autoResolveStore.markNotified({ repo: entry.repo, convBranch: entry.branch, intentId: cid, conflictKey });
       }
       return {
@@ -11210,6 +11216,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     owner, entry, intentId, intentBranch, kind = 'intent_to_main', targetBranch,
     files = [], sourceJobId = null, sourceSlotId = null, sourceCommit = null,
     prevAttemptJob = null, prevFailure = '', signal = undefined, execAgent = null,
+    deliveredInReceipt = false,
   }) {
     const cid = canonicalIntentId(intentId);
     if (disposed || !cfg.worktree.perJob || !owner || !entry || entry.status !== 'open' || !cid || !intentBranch || !targetBranch) {
@@ -11233,6 +11240,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       owner, entry, cid, intentBranch, kind, targetBranch,
       files, sourceJobId, sourceSlotId, sourceCommit,
       prevAttemptJob, prevFailure, signal, execAgent,
+      deliveredInReceipt,
     });
     inFlightAutoResolves.set(lockKey, run);
     try {
@@ -11241,7 +11249,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (inFlightAutoResolves.get(lockKey) === run) inFlightAutoResolves.delete(lockKey);
     }
   }
-  async function onAutoResolveJobFailed(owner, job, { failureReason = '', signal = undefined, execAgent = null } = {}) {
+  async function onAutoResolveJobFailed(owner, job, { failureReason = '', signal = undefined, execAgent = null, deliveredInReceipt = false } = {}) {
     if (!owner || !job || !isAutoResolveJob(job)) return null;
     const routing = job.context?.routing ?? job.context ?? {};
     const cid = canonicalIntentId(routing.intent_id ?? job.context?.intent_id ?? intentStore.resolveJobIntentId(owner, job, { aliases }));
@@ -11301,6 +11309,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         prevFailure: failureReason || failedRec.last_failure || '自动解冲突未通过',
         signal,
         execAgent,
+        deliveredInReceipt,
       });
     })();
     inFlightAutoResolves.set(lockKey, run);
@@ -11641,6 +11650,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     mergedIntents = new Set(),
     mergedResults = null,
     execAgent = null,
+    deliveredInReceipt = false,
   } = {}) {
     const cid = canonicalIntentId(intentId);
     if (!cid || activeIntents.has(cid) || mergedIntents.has(cid)) return { line: '' };
@@ -11691,6 +11701,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           files: result.files ?? [],
           signal,
           execAgent,
+          deliveredInReceipt,
         });
         if (ar?.line) {
           return { result: { ...result, auto_resolve: ar }, line: ar.line };
@@ -11728,6 +11739,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               mergedIntents,
               mergedResults,
               execAgent,
+              deliveredInReceipt,
             }).catch(error => ({ line: `前置目的 ${cid} 并入后跟进合并目的 ${dep.id} 出错：${error.message}` }));
             if (depMerged?.line) lines.push(depMerged.line);
           }
@@ -11846,7 +11858,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             jobId: source.job_id,
           });
         }
-        return (await mergeIntent(owner, found, sourceIntentId, signal, { execAgent }).catch(error => ({ line: `目的 ${sourceIntentId} 自动合并出错：${error.message}` }))).line;
+        return (await mergeIntent(owner, found, sourceIntentId, signal, { execAgent, deliveredInReceipt: Boolean(execAgent) }).catch(error => ({ line: `目的 ${sourceIntentId} 自动合并出错：${error.message}` }))).line;
       }
     }
     return (await mergeConversation(owner, found, signal).catch(error => ({ line: `自动合并出错：${error.message}` }))).line;
@@ -11925,6 +11937,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             mergedIntents,
             mergedResults,
             execAgent: exec?.agent,
+            deliveredInReceipt: Boolean(exec?.agent),
           }).catch(error => ({ result: { status: 'error', message: error.message }, line: `目的 ${iid} 合并出错：${error.message}` }));
           intentMergeResults.push({ intent_id: cid, ...(im.result ?? {}), ...(im.line ? { note: im.line } : {}) });
         }
@@ -12101,7 +12114,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     name: 'codex_intent',
     description: '管理当前对话内的多个目的（严禁改写用户原话，所有目的都必须直接引用用户发言原话）：' +
       'open 新开一个目的（只收 source_utterance/quote/tag/depends_on，无自由正文参数；quote 必须是该条原话子串，tag ≤12 字且是 quote 的按序子序列）；' +
-      'append 向已有目的追加补充原话（只追加不改不删）；' +
+      'append 向已有目的追加补充原话（含用户回答针对某目的的提问或以“目的 N …”补充具体取值/要求时，先 append 再带 intent_id 派单；只追加不改不删）；' +
       'drop 引用用户说“不做了”的原话将目的标为作废；' +
       'relink 把某个 job_id 改挂到另一个目的；' +
       'list 查看本对话各目的及按真实任务和合并事实算出的状态。' +

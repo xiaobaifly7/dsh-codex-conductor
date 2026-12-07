@@ -399,13 +399,39 @@ function cloneInheritedState(state) {
   };
 }
 
+function shortSessionTag(sessionId) {
+  if (typeof sessionId !== 'string') return '';
+  const trimmed = sessionId.trim();
+  if (!trimmed) return '';
+  const body = trimmed.startsWith('session-') ? trimmed.slice('session-'.length) : trimmed;
+  return body.slice(0, 8);
+}
+
+function cloneVerbatimEntry(v) {
+  if (!v || typeof v !== 'object') return null;
+  const session = typeof v.session === 'string' && v.session.trim() ? v.session.trim() : '';
+  return {
+    u: v.u,
+    ...(session ? { session } : {}),
+    quote: v.quote,
+    at: v.at,
+  };
+}
+
+function formatVerbatimRef(v) {
+  const u = typeof v?.u === 'string' && v.u.trim() ? v.u.trim() : '';
+  const sess = shortSessionTag(v?.session);
+  if (sess && u) return `${sess}#${u}`;
+  return u || sess;
+}
+
 function cloneIntent(intent) {
   const inheritedState = cloneInheritedState(intent.inherited_state);
   return {
     id: intent.id,
     tag: intent.tag,
     verbatim: Array.isArray(intent.verbatim)
-      ? intent.verbatim.map((v) => ({ u: v.u, quote: v.quote, at: v.at }))
+      ? intent.verbatim.map(cloneVerbatimEntry).filter(Boolean)
       : [],
     depends_on: Array.isArray(intent.depends_on) ? [...intent.depends_on] : [],
     lifecycle: intent.lifecycle === 'dropped' ? 'dropped' : 'active',
@@ -595,7 +621,14 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
       throw new Error(`codex_intent: 目的 ${id}（${target.tag}）已作废，不能追加原话。`);
     }
     const now = new Date().toISOString();
-    target.verbatim.push({ u: utterance.u, quote: validQuote, at: utterance.at });
+    const isCrossSession = Boolean(entry.inherited_from) ||
+      target.verbatim.some((v) => Boolean(v?.session && v.session !== sessionId));
+    target.verbatim.push({
+      u: utterance.u,
+      ...(isCrossSession ? { session: sessionId } : {}),
+      quote: validQuote,
+      at: utterance.at,
+    });
     target.updated_at = now;
     entry.updatedAt = now;
     try {
@@ -622,7 +655,14 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
       throw new Error(`codex_intent: 目的 ${id}（${target.tag}）已是作废状态。`);
     }
     const now = new Date().toISOString();
-    target.verbatim.push({ u: utterance.u, quote: validQuote, at: utterance.at });
+    const isCrossSession = Boolean(entry.inherited_from) ||
+      target.verbatim.some((v) => Boolean(v?.session && v.session !== sessionId));
+    target.verbatim.push({
+      u: utterance.u,
+      ...(isCrossSession ? { session: sessionId } : {}),
+      quote: validQuote,
+      at: utterance.at,
+    });
     target.lifecycle = 'dropped';
     target.updated_at = now;
     entry.updatedAt = now;
@@ -710,6 +750,11 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
     const keptIds = new Set(kept.map((i) => i.id));
     const clonedIntents = kept.map((item) => {
       const cloned = cloneIntent(item);
+      // Tag inherited verbatim entries with their originating session so cross-session uN labels stay distinguishable.
+      cloned.verbatim = cloned.verbatim.map((v) => ({
+        ...v,
+        session: v.session || fromId,
+      }));
       // Drop already-finished/dropped dependencies so inherited intents aren't falsely trapped in queued.
       cloned.depends_on = cloned.depends_on.filter((depId) => !excludedIds.has(depId) && keptIds.has(depId));
       const snap = snapOf(item.id);
@@ -1792,7 +1837,8 @@ export function formatInheritedIntentsSection(intents, { mode = 'handover', fall
     lines.push(`- **${intent.id}｜${intent.tag}** — ${parts.join('；')}`);
     for (const v of Array.isArray(intent.verbatim) ? intent.verbatim : []) {
       if (!v || typeof v.quote !== 'string') continue;
-      const prefix = v.u ? `用户原话（${v.u}）` : '用户原话';
+      const ref = formatVerbatimRef(v);
+      const prefix = ref ? `用户原话（${ref}）` : '用户原话';
       lines.push(`  - ${prefix}：${v.quote}`);
     }
   }
@@ -2317,7 +2363,7 @@ export async function buildSessionIntents({
         state: c.state,
         state_label: c.state_label,
         ...(c.reason ? { reason: c.reason } : {}),
-        verbatim: intent.verbatim.map((v) => ({ u: v.u, quote: v.quote, at: v.at })),
+        verbatim: intent.verbatim.map(cloneVerbatimEntry).filter(Boolean),
         depends_on: [...intent.depends_on],
         job_counts: c.job_counts,
         updated_at: latestUpdatedAtIso(intent, iJobs),
