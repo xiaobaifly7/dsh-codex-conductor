@@ -5,6 +5,12 @@
 ## Unreleased
 - 新增写入单宽根守卫（`broadScopeGuard`，默认 `true`）：复用 `writeLockRoots` 与 Windows/WSL 路径规范化（`normPath`/`under`），在同会话（含 `aliases` 交接链）已有在跑/排队（含 `lock_wait`）写入单且新写入单含宽根（等于 `cwd` 或其上级目录）重叠时拒绝派单，并在 `codex_run_batch` 内存在含宽根的重叠写入项时整批拒派；回执写明冲突 `job_id`/项号、宽目录、缩小 `scope` 或等待前单结束两种做法，以及不要用换路径写法绕过的提醒。单张宽根写单无冲突、非宽根重叠排队、跨会话重叠、只读单、`codex_continue` 及 `broadScopeGuard: false` 均保持原行为。
 
+`0.9.257` 任务依赖图（DAG）自动派单最小可用版本（默认关闭）：
+- 新增 `codex_dag` 单工具（受 `cfg.dagDispatch.enabled` 控制，默认 `false`），支持 `action: submit | status | cancel | resume`；Schema 遵守 DeepSeek `strict` 规范（不含 `minItems`/`maxItems`，数量与非空校验在 JS 执行层完成）。
+- 图算法复用内置 vendored `@dagrejs/graphlib` `4.0.8`（MIT 许可，零传递依赖，来源 `https://www.npmjs.com/package/@dagrejs/graphlib` / `https://github.com/dagrejs/graphlib`，ESM 产物与 `LICENSE` 存放于 `vendor/graphlib/`，不依赖部署时 `npm install`），负责建图、环检测、拓扑排序与传递下游查询。
+- 完整复用 `codex_run` 派单管线与全部护栏（写锁重叠避让、收尾护栏暂缓与 `codex_review` 自动续派、作为下游前置条件的写节点默认不享受 `autoVerify.riskTier` 跳过核验、`mergeIntentGate` 同目的 DAG 未完检查、`update_goal(complete)` 与交接禁派拦截）。
+- 实现 12 项误派与丢单防护：两阶段落盘 + `dispatch_token` 重启认领防双派、用户叫停/交接停派、核验逐条全 `met` fail-closed 判定、worktree 并回冲突/自动解冲突阻断、暂停节点防重复手工派发提示、启动/定期/会话加载对账补推、容量/写锁暂缓定时重试、交接 `aliases` 归属迁移、`codex_continue`/`fallbackOnFailure` 与 `buildExecJobLineages` 最新轮次追踪、未加载会话保持 `ready`、单会话串行锁 + 单调递增 `revision` 原子落盘；失败/核验不过仅暂停下游，绝不自动返工。
+
 `0.9.253` 只读项目总览、跨会话目的继承与按目的合并加固：
 - 只读项目总览与跨会话目的继承：
   - 客户端项目总览 UI：在输入框上方目的栏右侧新增“全部”按钮，点击按需打开只读项目总览弹窗（通过 `ReactDOM.createPortal` 挂载到 `document.body`，避免受宿主祖先 `transform`/`filter` 影响），在设置页内新增默认折叠的只读“项目总览”区块；按项目汇总 `待合并`、`受阻`、`等你` 计数，并展示受阻/等你原因与更新时间。
@@ -436,6 +442,12 @@
 
 ### Unreleased
 - Add `broadScopeGuard` (default `true`): reuses `writeLockRoots` and Windows/WSL path normalization (`normPath`/`under`) to reject new write dispatches containing a broad lock root (equal to `cwd` or an ancestor of `cwd`) when an in-flight/queued (`lock_wait`) write job in the same session (including `aliases` handover chains) overlaps it, and rejects an entire `codex_run_batch` when two write items overlap with at least one broad root. Refusal receipts identify the conflicting job/items and directory, suggest narrowing `scope` (with per-job backup/temp directories) or waiting, and warn against path-rewriting workarounds. Single unconflicted broad-root writes, non-broad overlaps, cross-session overlaps, read-only jobs, `codex_continue`, and `broadScopeGuard: false` retain existing behavior.
+
+`0.9.257` Task DAG automatic dispatch MVP (disabled by default):
+- Adds the `codex_dag` tool (`action: submit | status | cancel | resume`) gated behind `cfg.dagDispatch.enabled` (default `false`), with a DeepSeek `strict`-compliant schema (no `minItems`/`maxItems`, JS-side bounds validation).
+- Vendors `@dagrejs/graphlib` `4.0.8` (MIT license, zero dependencies; source: `https://www.npmjs.com/package/@dagrejs/graphlib` / `https://github.com/dagrejs/graphlib`) ESM bundle and `LICENSE` under `vendor/graphlib/` for relative ESM import without runtime `npm install`.
+- Reuses `codex_run` and all guardrails (write-lock overlap avoidance, closeout-guard deferral & auto-resume on `codex_review`, upstream write nodes defaulting to `high_risk` to prevent `autoVerify.riskTier` skip, 3-line pending DAG check in `mergeIntentGate`, `update_goal(complete)` and retired-session guards).
+- Implements all 12 mis-dispatch and dropped-job protections (two-phase atomic persist with `dispatch_token` reconciliation, user-stop/handover gates, fail-closed all-`met` verification check, worktree conflict/auto-resolve gate, paused-node duplicate warning, restart/periodic/`agent/created` reconciliation, transient capacity/lock retry, handover alias migration, `codex_continue`/`fallbackOnFailure`/`buildExecJobLineages` tracking, `agent_unloaded` preservation, and per-owner lock + monotonic `revision`).
 
 `0.9.253` Read-only project overview, cross-session intent inheritance, and per-intent merge hardening:
 - Read-only project overview & cross-session intent inheritance:
