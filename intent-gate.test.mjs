@@ -156,6 +156,7 @@ function createHarness({
     stateDir,
     workspaces: workspaces ?? [workDir],
     closeoutGuard: false,
+    broadScopeGuard: false,
     autoVerify: 'off',
     taskBriefGuard: 'off',
     ...(worktree ? { worktree } : {}),
