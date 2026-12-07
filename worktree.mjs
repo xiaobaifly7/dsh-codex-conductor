@@ -1435,7 +1435,7 @@ const REUSABLE_RETAINED_STATUSES = new Set(['conflict', 'retained', 'merge_block
 export async function acquireJobWorktree({
   repo, root, convBranch, baseCommit, jobBranch, existingSlots = [],
   reuseSlot = null, expectedOwner = undefined, checkoutExistingBranch = false, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
-  ownerStateDir = '',
+  ownerStateDir = '', _logger = null,
   _gitRun = gitRun,
 }) {
   if (reuseSlot) {
@@ -1450,9 +1450,14 @@ export async function acquireJobWorktree({
       throw new Error(`保留槽位 ${reuseSlot.slot_id} 正在被核验任务占用，不可复用`);
     }
     if (!existsSync(current.path)) throw new Error(`保留槽位 ${current.path} 已不存在`);
+    const own = checkSlotOwnership({ slotPath: current.path, slot: current, stateDir: ownerStateDir, inRegistry: true });
+    if (!own.allowed) {
+      _logger?.warn?.(`[codex-conductor] acquireJobWorktree 拒绝复用保留槽位 ${current.slot_id}（${current.path}）：${formatOwnershipBlock(own)}。`);
+      throw new Error(`保留槽位 ${reuseSlot.slot_id} 归属校验未通过（${formatOwnershipBlock(own)}），拒绝复用或覆写标记`);
+    }
     const head = (await git(current.path, ['rev-parse', 'HEAD'])).trim();
     const branch = (await gitRun(current.path, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim() || current.branch;
-    if (ownerStateDir) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
+    if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
     return {
       slot_id: current.slot_id,
       path: current.path,
@@ -1474,6 +1479,11 @@ export async function acquireJobWorktree({
     .sort((a, b) => (Date.parse(a.updated_at || 0) || 0) - (Date.parse(b.updated_at || 0) || 0));
 
   for (const candidate of idleCandidates) {
+    const own = checkSlotOwnership({ slotPath: candidate.path, slot: candidate, stateDir: ownerStateDir, inRegistry: true });
+    if (!own.allowed) {
+      _logger?.warn?.(`[codex-conductor] acquireJobWorktree 跳过槽位 ${candidate.slot_id}（${candidate.path}）：${formatOwnershipBlock(own)}，不复用、不覆写标记。`);
+      continue;
+    }
     // checkout 之前先拆掉过期插件 junction 并恢复与 WORKTREE_HEAD 重叠的被跟踪文件；恢复失败则保守跳过此槽位。
     const pruned = await pruneStaleJunctions(repo, candidate.path, candidate.links ?? [], {
       targetRefs: [base, 'HEAD'],
@@ -1505,7 +1515,7 @@ export async function acquireJobWorktree({
     }
     const synced = deferSync ? { links: pruned.links, needs_sync: true }
       : await syncIgnored(repo, candidate.path, pruned.links, { cacheMs, targetRef: base });
-    if (ownerStateDir) writeSlotOwnerMarker(candidate.path, ownerStateDir, candidate.slot_id);
+    if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(candidate.path, ownerStateDir, candidate.slot_id);
     return {
       slot_id: candidate.slot_id,
       path: candidate.path,
@@ -1552,33 +1562,38 @@ export async function acquireJobWorktree({
 // 为核验单准备固定在 commit 上的隔离只读槽位（快路径仅借 idle 且 HEAD===sha 槽位，慢路径借/建槽 detached checkout）。
 export async function checkoutVerifyWorktree({
   repo, root, commit, existingSlots = [], preferredSlot = null, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
-  ownerStateDir = '',
+  ownerStateDir = '', _logger = null,
 }) {
   const sha = (await git(repo, ['rev-parse', '--verify', commit])).trim();
 
-  // 快路径：仅当原槽位在最新状态表中为 idle（无 owner 且无活跃核验）、磁盘干净、状态检查正常且 HEAD 正好是 commit 时才借用。
+  // 快路径：仅当原槽位在最新状态表中为 idle（无 owner 且无活跃核验）、通过归属白名单校验、磁盘干净且 HEAD 正好是 commit 时才借用。
   const preferred = preferredSlot
     ? (existingSlots.find(s => s && s.slot_id === preferredSlot.slot_id) ?? preferredSlot)
     : null;
   if (preferred && preferred.status === 'idle' && !preferred.owner &&
       !(Array.isArray(preferred.verify_job_ids) && preferred.verify_job_ids.length) &&
       preferred.path && existsSync(preferred.path)) {
-    const prunedPref = await pruneStaleJunctions(repo, preferred.path, preferred.links ?? [], {
-      targetRefs: [sha, 'HEAD'],
-      checkMainRepo: true,
-      cacheMs: 0,
-    });
-    if (prunedPref.ok) {
-      const st = await slotState(repo, preferred.path);
-      if (st.exists && !st.unknown && !st.in_progress && st.dirty === 0 && st.head === sha) {
-        if (ownerStateDir) writeSlotOwnerMarker(preferred.path, ownerStateDir, preferred.slot_id);
-        return {
-          slot_id: preferred.slot_id,
-          path: preferred.path,
-          commit: sha,
-          reused_in_place: true,
-          links: prunedPref.links,
-        };
+    const prefOwn = checkSlotOwnership({ slotPath: preferred.path, slot: preferred, stateDir: ownerStateDir, inRegistry: true });
+    if (!prefOwn.allowed) {
+      _logger?.warn?.(`[codex-conductor] checkoutVerifyWorktree 跳过优先槽位 ${preferred.slot_id}（${preferred.path}）：${formatOwnershipBlock(prefOwn)}，不复用、不覆写标记。`);
+    } else {
+      const prunedPref = await pruneStaleJunctions(repo, preferred.path, preferred.links ?? [], {
+        targetRefs: [sha, 'HEAD'],
+        checkMainRepo: true,
+        cacheMs: 0,
+      });
+      if (prunedPref.ok) {
+        const st = await slotState(repo, preferred.path);
+        if (st.exists && !st.unknown && !st.in_progress && st.dirty === 0 && st.head === sha) {
+          if (ownerStateDir && prefOwn.needsBackfill) writeSlotOwnerMarker(preferred.path, ownerStateDir, preferred.slot_id);
+          return {
+            slot_id: preferred.slot_id,
+            path: preferred.path,
+            commit: sha,
+            reused_in_place: true,
+            links: prunedPref.links,
+          };
+        }
       }
     }
   }
@@ -1589,6 +1604,11 @@ export async function checkoutVerifyWorktree({
     .sort((a, b) => (Date.parse(a.updated_at || 0) || 0) - (Date.parse(b.updated_at || 0) || 0));
 
   for (const candidate of idleCandidates) {
+    const own = checkSlotOwnership({ slotPath: candidate.path, slot: candidate, stateDir: ownerStateDir, inRegistry: true });
+    if (!own.allowed) {
+      _logger?.warn?.(`[codex-conductor] checkoutVerifyWorktree 跳过槽位 ${candidate.slot_id}（${candidate.path}）：${formatOwnershipBlock(own)}，不复用、不覆写标记。`);
+      continue;
+    }
     const pruned = await pruneStaleJunctions(repo, candidate.path, candidate.links ?? [], {
       targetRefs: [sha, 'HEAD'],
       checkMainRepo: true,
@@ -1609,7 +1629,7 @@ export async function checkoutVerifyWorktree({
     if (candidate.branch) await gitRun(repo, ['branch', '-d', candidate.branch]);
     const synced = deferSync ? { links: pruned.links, needs_sync: true }
       : await syncIgnored(repo, candidate.path, pruned.links, { cacheMs, targetRef: sha });
-    if (ownerStateDir) writeSlotOwnerMarker(candidate.path, ownerStateDir, candidate.slot_id);
+    if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(candidate.path, ownerStateDir, candidate.slot_id);
     return {
       slot_id: candidate.slot_id,
       path: candidate.path,
@@ -1787,6 +1807,7 @@ async function safeDeleteMergedJobBranch(repo, jobBranch, { baselineBranch = nul
 // 槽位回收（回池 idle 或物理删除 removed），强制校验 5 项安全不变量，任一不满足即中止并标 retained。
 export async function recycleJobWorktree({
   repo, slotPath, convPath, convBranch, targetBranch = null, jobBranch, baseBranch = null, keepCommit, links = [], isRunning = false, activeVerifications = [], remove = false,
+  ownerStateDir = '',
   _rawFs = rawFs, _rawFsp = rawFsp, _rawFsDegraded, _logger, _lstatSync, _readdirSync, _gitRun = gitRun,
 }) {
   const baselineBranch = targetBranch || convBranch;
@@ -1978,10 +1999,11 @@ export async function recycleJobWorktree({
       if (isDotGitConfirmedMissing(slotPath, _rawFs)) {
         const cleaned = await cleanupBrokenHardlinkSlot({
           repo, slotPath, convPath, convBranch, targetBranch: baselineBranch, jobBranch, baseBranch,
+          ownerStateDir,
           _rawFs, _rawFsp, _rawFsDegraded, _logger, _gitRun,
         });
         if (cleaned.status === 'cleaned') {
-          removeSlotOwnerMarker(slotPath, _rawFs);
+          removeSlotOwnerMarker(slotPath, _rawFs, ownerStateDir);
           return {
             status: 'removed',
             moved_back: movedBack,
@@ -2008,7 +2030,7 @@ export async function recycleJobWorktree({
       return { status: 'retained', reason: 'remove_failed', message: removed.stderr || removed.stdout.trim() };
     }
   }
-  removeSlotOwnerMarker(slotPath, _rawFs);
+  removeSlotOwnerMarker(slotPath, _rawFs, ownerStateDir);
   return { status: 'removed', moved_back: movedBack, ...(movedExamples.length ? { moved_examples: movedExamples } : {}), branch_deleted: branchDeleted };
 }
 
@@ -3151,6 +3173,7 @@ export async function verifyBrokenSlotContent({
 // 只要有任何文件不满足、文件状态读不出、original-fs 降级或分支仍有未并回提交，一律保持 retained 且不删任何文件。
 export async function cleanupBrokenHardlinkSlot({
   repo, slotId = '', slotPath, convPath = null, convBranch = null, targetBranch = null, jobBranch = null, baseBranch = null,
+  ownerStateDir = '',
   _rawFs = rawFs, _rawFsp = rawFsp, _rawFsDegraded = rawFsDegraded, _logger = console, _gitRun = gitRun,
 } = {}) {
   const baselineBranch = targetBranch || convBranch;
@@ -3443,7 +3466,7 @@ export async function cleanupBrokenHardlinkSlot({
     }
   }
 
-  removeSlotOwnerMarker(slotPath, _rawFs);
+  removeSlotOwnerMarker(slotPath, _rawFs, ownerStateDir);
   return {
     status: 'cleaned',
     content_verified: true,
@@ -3460,7 +3483,7 @@ export async function cleanupBrokenHardlinkSlot({
 // 记录创建该槽位的实例状态目录（state_dir / state_dir_key），用于防止共享 worktree.repos 的多实例互相认领或回收槽位。
 export function slotOwnerMarkerPath(slotPath) {
   if (!slotPath || typeof slotPath !== 'string') return '';
-  const cleaned = path.resolve(slotPath);
+  const cleaned = resolveRealPath(slotPath);
   const name = path.basename(cleaned);
   const parent = path.dirname(cleaned);
   if (!/^\d+$/.test(name) || !parent) return '';
@@ -3469,35 +3492,61 @@ export function slotOwnerMarkerPath(slotPath) {
 
 export function readSlotOwnerMarker(slotPath, fsOps = rawFs) {
   const file = slotOwnerMarkerPath(slotPath);
-  if (!file) return null;
-  try {
-    if (!fsOps.existsSync(file)) return null;
-    const parsed = JSON.parse(fsOps.readFileSync(file, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const stateDir = typeof parsed.state_dir === 'string' && parsed.state_dir.trim() ? parsed.state_dir.trim() : '';
-    const stateDirKey = typeof parsed.state_dir_key === 'string' && parsed.state_dir_key.trim()
-      ? parsed.state_dir_key.trim()
-      : (stateDir ? pathKey(resolveRealPath(stateDir, fsOps)) : '');
-    if (!stateDir && !stateDirKey) return null;
-    return {
-      state_dir: stateDir,
-      state_dir_key: stateDirKey,
-      slot_id: typeof parsed.slot_id === 'string' ? parsed.slot_id : `_j/${path.basename(path.resolve(slotPath))}`,
-      updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
-    };
-  } catch {
-    return null;
+  if (!file) {
+    return { status: 'missing', file: '', state_dir: '', state_dir_key: '', slot_id: null, updated_at: null, error: null };
   }
+  let raw;
+  try {
+    raw = fsOps.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { status: 'missing', file, state_dir: '', state_dir_key: '', slot_id: null, updated_at: null, error: null };
+    }
+    return {
+      status: 'corrupt',
+      file,
+      state_dir: '',
+      state_dir_key: '',
+      slot_id: null,
+      updated_at: null,
+      error: error?.code || error?.message || 'read_error',
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: 'corrupt', file, state_dir: '', state_dir_key: '', slot_id: null, updated_at: null, error: 'invalid_json' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { status: 'corrupt', file, state_dir: '', state_dir_key: '', slot_id: null, updated_at: null, error: 'invalid_shape' };
+  }
+  const stateDir = typeof parsed.state_dir === 'string' && parsed.state_dir.trim() ? parsed.state_dir.trim() : '';
+  const stateDirKey = stateDir
+    ? pathKey(resolveRealPath(stateDir, fsOps))
+    : (typeof parsed.state_dir_key === 'string' && parsed.state_dir_key.trim() ? parsed.state_dir_key.trim().toLowerCase() : '');
+  if (!stateDir || !stateDirKey) {
+    return { status: 'corrupt', file, state_dir: stateDir, state_dir_key: stateDirKey, slot_id: null, updated_at: null, error: 'missing_state_dir' };
+  }
+  return {
+    status: 'valid',
+    file,
+    state_dir: stateDir,
+    state_dir_key: stateDirKey,
+    slot_id: typeof parsed.slot_id === 'string' ? parsed.slot_id : `_j/${path.basename(resolveRealPath(slotPath, fsOps))}`,
+    updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
+    error: null,
+  };
 }
 
 export function writeSlotOwnerMarker(slotPath, stateDir, slotId = null, fsOps = rawFs) {
   const file = slotOwnerMarkerPath(slotPath);
   if (!file || !stateDir || typeof stateDir !== 'string' || !stateDir.trim()) return false;
-  const resolvedStateDir = path.resolve(stateDir.trim());
+  const resolvedStateDir = resolveRealPath(stateDir.trim(), fsOps);
   const payload = {
     state_dir: resolvedStateDir,
-    state_dir_key: pathKey(resolveRealPath(resolvedStateDir, fsOps)),
-    slot_id: slotId || `_j/${path.basename(path.resolve(slotPath))}`,
+    state_dir_key: pathKey(resolvedStateDir),
+    slot_id: slotId || `_j/${path.basename(resolveRealPath(slotPath, fsOps))}`,
     updated_at: new Date().toISOString(),
   };
   const tmp = `${file}.${randomUUID()}.tmp`;
@@ -3513,15 +3562,98 @@ export function writeSlotOwnerMarker(slotPath, stateDir, slotId = null, fsOps = 
   }
 }
 
-export function removeSlotOwnerMarker(slotPath, fsOps = rawFs) {
+export function removeSlotOwnerMarker(slotPath, fsOps = rawFs, expectedStateDir = '') {
   const file = slotOwnerMarkerPath(slotPath);
   if (!file) return false;
+  if (typeof expectedStateDir === 'string' && expectedStateDir.trim()) {
+    const marker = readSlotOwnerMarker(slotPath, fsOps);
+    const expectedKey = pathKey(resolveRealPath(expectedStateDir.trim(), fsOps));
+    if (marker.status === 'valid' && marker.state_dir_key !== expectedKey) return false;
+    if (marker.status === 'corrupt') return false;
+  }
   try {
     fsOps.rmSync(file, { force: true });
     return true;
   } catch {
     return false;
   }
+}
+
+// 判定槽位记录是否来自孤儿扫描认领（而非本实例正常建槽登记）：
+// 1. 显式孤儿字段：registered_via === 'orphan'、owner 匹配 /^(?:v-)?orphan-/、或 retained_reason 以 'orphan:' 开头；
+// 2. <= 0.9.256 孤儿扫描将他实例干净槽位回收到 idle 时写下的极简记录：缺少所有正常建槽来源字段
+//    （session_owner / conv_path / last_job_id / job_id / worktree_job_id / cwd / base / commit 均为空）。
+export function isOrphanRegisteredSlot(slot) {
+  if (!slot || typeof slot !== 'object') return true;
+  if (slot.registered_via === 'orphan') return true;
+  if (typeof slot.owner === 'string' && /^(?:v-)?orphan-/.test(slot.owner)) return true;
+  if (typeof slot.retained_reason === 'string' && slot.retained_reason.startsWith('orphan:')) return true;
+  const hasNormalProvenance = Boolean(
+    (typeof slot.session_owner === 'string' && slot.session_owner.trim()) ||
+    (typeof slot.conv_path === 'string' && slot.conv_path.trim()) ||
+    (typeof slot.last_job_id === 'string' && slot.last_job_id.trim()) ||
+    (typeof slot.job_id === 'string' && slot.job_id.trim()) ||
+    (typeof slot.worktree_job_id === 'string' && slot.worktree_job_id.trim()) ||
+    (typeof slot.cwd === 'string' && slot.cwd.trim()) ||
+    (typeof slot.base === 'string' && slot.base.trim()) ||
+    (typeof slot.commit === 'string' && slot.commit.trim()),
+  );
+  return !hasNormalProvenance;
+}
+
+// 槽位物理操作统一白名单校验（复用、写/覆写标记、回收、收缩、物理删除、close remove 均须通过）：
+// 仅当以下二选一成立时放行：
+//   (a) 归属标记有效且 marker.state_dir_key === selfStateKey；
+//   (b) 归属标记文件缺失（missing），且该槽位登记在本实例 job-worktrees.json 中且非孤儿扫描来源（首次复用时补写标记）。
+// 标记损坏、指向其他实例、或无标记且未登记/孤儿来源一律拒绝，绝不碰磁盘、不覆写标记。
+export function checkSlotOwnership({ slotPath, slot = null, stateDir = '', inRegistry = false, fsOps = rawFs } = {}) {
+  const marker = readSlotOwnerMarker(slotPath, fsOps);
+  const selfStateKey = (typeof stateDir === 'string' && stateDir.trim())
+    ? pathKey(resolveRealPath(stateDir.trim(), fsOps))
+    : '';
+
+  if (marker.status === 'corrupt') {
+    return { allowed: false, reason: 'corrupt_marker', needsBackfill: false, marker, selfStateKey };
+  }
+  if (marker.status === 'valid') {
+    if (selfStateKey && marker.state_dir_key === selfStateKey) {
+      return { allowed: true, reason: 'marker_match', needsBackfill: false, marker, selfStateKey };
+    }
+    return {
+      allowed: false,
+      reason: selfStateKey ? 'foreign_marker' : 'missing_self_state_dir',
+      needsBackfill: false,
+      marker,
+      selfStateKey,
+    };
+  }
+  // marker.status === 'missing'
+  if (!selfStateKey) {
+    // 无状态目录的低层单测直接调用 worktree.mjs 且磁盘无标记时保持兼容
+    return {
+      allowed: Boolean(inRegistry && slot),
+      reason: inRegistry && slot ? 'unmanaged_no_state_dir' : 'missing_self_state_dir',
+      needsBackfill: false,
+      marker,
+      selfStateKey,
+    };
+  }
+  if (!inRegistry || !slot) {
+    return { allowed: false, reason: 'unregistered_missing_marker', needsBackfill: false, marker, selfStateKey };
+  }
+  if (isOrphanRegisteredSlot(slot)) {
+    return { allowed: false, reason: 'orphan_missing_marker', needsBackfill: false, marker, selfStateKey };
+  }
+  return { allowed: true, reason: 'legacy_registered', needsBackfill: true, marker, selfStateKey };
+}
+
+export function formatOwnershipBlock(own) {
+  if (!own) return '归属校验未通过';
+  if (own.reason === 'corrupt_marker') return `归属标记损坏（${own.marker?.error || 'corrupt'}）`;
+  if (own.reason === 'foreign_marker') return `归属标记指向其他实例（${own.marker?.state_dir || own.marker?.state_dir_key}）`;
+  if (own.reason === 'orphan_missing_marker') return '无归属标记且登记来自孤儿扫描';
+  if (own.reason === 'unregistered_missing_marker') return '无归属标记且未在本实例 job-worktrees.json 登记';
+  return `归属校验未通过（${own.reason || 'unknown'}）`;
 }
 
 // 扫描 git 已登记的 _j/* 槽位（用于热重载/崩溃后的孤儿恢复；经 resolveRealPath 兼容 Windows 8.3 短路径）。

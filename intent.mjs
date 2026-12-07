@@ -1700,13 +1700,19 @@ async function listInheritedJobs(conductor, inheritedFrom, inheritedJobIdSet, ex
   return collected;
 }
 
-export function formatInheritedIntentsSection(intents, { mode = 'handover' } = {}) {
-  const list = (Array.isArray(intents) ? intents : []).filter((i) => i && typeof i === 'object' && i.state !== 'done' && i.state !== 'dropped' && i.lifecycle !== 'dropped');
+export function formatInheritedIntentsSection(intents, { mode = 'handover', fallbackNotice = '' } = {}) {
+  const list = (Array.isArray(intents) ? intents : []).filter((i) => i && typeof i === 'object' &&
+    i.state !== 'done' && i.state !== 'dropped' && i.lifecycle !== 'dropped' &&
+    i.inherited_state?.state !== 'done' && i.inherited_state?.state !== 'dropped');
   if (!list.length) return [];
   const lead = mode === 'derive'
     ? '以下未完成、未作废的目的已从原对话继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。'
     : '以下未完成、未作废的目的已随交接继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。';
-  const lines = ['## 继承的目的清单（未完成、未作废）', lead, ''];
+  const lines = ['## 继承的目的清单（未完成、未作废）', lead];
+  if (typeof fallbackNotice === 'string' && fallbackNotice.trim()) {
+    lines.push('', fallbackNotice.trim());
+  }
+  lines.push('');
   for (const intent of list) {
     const label = intent.state_label || INTENT_STATE_LABELS[intent.state] || intent.state || '状态未知';
     const parts = [`状态：${label}`];
@@ -2103,13 +2109,16 @@ export async function buildSessionIntents({
   }
 
   // Detect unfinished legacy conv/<tag> branches without running git (zero git calls on dock refresh):
-  // uses caller-supplied cached findPendingLegacyConvs results + persisted session-worktrees / job-worktrees / merge-health / legacy jobs.
+  // uses caller-supplied cached findPendingLegacyConvs results (including pending:false negative cache) +
+  // persisted session-worktrees / job-worktrees / merge-health / legacy jobs.
+  const isClearedMergeStatus = (st) => st === 'merged' || st === 'nothing';
   let pendingLegacyConv = null;
   const openConvByRepo = new Map();
   for (const [rk, wt] of wtByRepo) {
     if (wt?.status === 'open' && wt.repo && wt.branch) openConvByRepo.set(rk, wt);
   }
   if (openConvByRepo.size > 0) {
+    const cachedByConv = new Map();
     if (Array.isArray(pendingLegacyConvs)) {
       for (const item of pendingLegacyConvs) {
         if (!item || typeof item !== 'object') continue;
@@ -2117,34 +2126,56 @@ export async function buildSessionIntents({
         const matchingWt = (rk && openConvByRepo.get(rk)) || (item.branch ? [...openConvByRepo.values()].find((w) => w.branch === item.branch) : null);
         if (!matchingWt) continue;
         if (item.branch && item.branch !== matchingWt.branch) continue;
-        const lastMergedAt = matchingWt.last_merge?.status === 'merged' ? Date.parse(matchingWt.last_merge.at || 0) : 0;
+        const convKey = `${normPathKey(matchingWt.repo)}::${matchingWt.branch}`;
         const checkedAt = Number(item.checkedAt || item.at) || 0;
-        if (lastMergedAt && (!checkedAt || checkedAt <= lastMergedAt)) continue;
-        pendingLegacyConv = { repo: matchingWt.repo, branch: matchingWt.branch, reason: item.reason || 'ahead' };
+        const prev = cachedByConv.get(convKey);
+        if (!prev || checkedAt >= prev.checkedAt) {
+          cachedByConv.set(convKey, {
+            repo: matchingWt.repo,
+            branch: matchingWt.branch,
+            pending: item.pending !== false,
+            reason: item.reason || (item.pending === false ? 'clean' : 'ahead'),
+            checkedAt,
+          });
+        }
+      }
+    }
+
+    const cleanCachedConvs = new Set();
+    for (const [rk, wt] of openConvByRepo) {
+      const convKey = `${rk}::${wt.branch}`;
+      const hasBlockingSlot = jobSlots.some((s) =>
+        s.conv_branch === wt.branch &&
+        !s.intent_branch &&
+        BLOCKING_SLOT_STATUSES.has(s.status) &&
+        (!s.repo || normPathKey(s.repo) === rk));
+      if (hasBlockingSlot) {
+        pendingLegacyConv = { repo: wt.repo, branch: wt.branch, reason: 'legacy_slot' };
+        break;
+      }
+
+      const cached = cachedByConv.get(convKey);
+      const lastMergeAt = wt.last_merge?.at ? (Date.parse(wt.last_merge.at) || 0) : 0;
+      const clearedMergeAt = isClearedMergeStatus(wt.last_merge?.status) ? lastMergeAt : 0;
+
+      if (cached) {
+        if (cached.pending === true) {
+          if (!clearedMergeAt || (cached.checkedAt && cached.checkedAt > clearedMergeAt)) {
+            pendingLegacyConv = { repo: wt.repo, branch: wt.branch, reason: cached.reason || 'ahead' };
+            break;
+          }
+        } else if (!lastMergeAt || !cached.checkedAt || cached.checkedAt >= lastMergeAt) {
+          cleanCachedConvs.add(convKey);
+          continue;
+        }
+      }
+
+      if ((wt.last_merge && ['blocked', 'conflict', 'error'].includes(wt.last_merge.status)) || convIssuesByRepo.has(rk)) {
+        pendingLegacyConv = { repo: wt.repo, branch: wt.branch, reason: wt.last_merge?.status || 'merge_blocked' };
         break;
       }
     }
-    if (!pendingLegacyConv) {
-      for (const [rk, wt] of openConvByRepo) {
-        const hasBlockingSlot = jobSlots.some((s) =>
-          s.conv_branch === wt.branch &&
-          !s.intent_branch &&
-          BLOCKING_SLOT_STATUSES.has(s.status) &&
-          (!s.repo || normPathKey(s.repo) === rk));
-        if (hasBlockingSlot) {
-          pendingLegacyConv = { repo: wt.repo, branch: wt.branch, reason: 'legacy_slot' };
-          break;
-        }
-      }
-    }
-    if (!pendingLegacyConv) {
-      for (const [rk, wt] of openConvByRepo) {
-        if ((wt.last_merge && ['blocked', 'conflict', 'error'].includes(wt.last_merge.status)) || convIssuesByRepo.has(rk)) {
-          pendingLegacyConv = { repo: wt.repo, branch: wt.branch, reason: wt.last_merge?.status || 'merge_blocked' };
-          break;
-        }
-      }
-    }
+
     if (!pendingLegacyConv) {
       for (const job of jobs) {
         if (!job || job.context?.verification_of || job.context?.write === false) continue;
@@ -2158,12 +2189,17 @@ export async function buildSessionIntents({
         const rk = jobRepo ? normPathKey(jobRepo) : '';
         const wt = (rk && openConvByRepo.get(rk)) || (jobConvBranch ? [...openConvByRepo.values()].find((w) => w.branch === jobConvBranch) : null);
         if (!wt) continue;
-        if (job.merged_to_main === true) continue;
-        const lastMergedAt = wt.last_merge?.status === 'merged' ? Date.parse(wt.last_merge.at || 0) : 0;
+        const convKey = `${normPathKey(wt.repo)}::${wt.branch}`;
+        const cached = cachedByConv.get(convKey);
         const jobAtMs = Number.isFinite(job.finished_at) ? job.finished_at * 1000 : (Number.isFinite(job.started_at) ? job.started_at * 1000 : 0);
+        if (cleanCachedConvs.has(convKey) && execSt !== 'running' && (!cached?.checkedAt || cached.checkedAt >= jobAtMs)) {
+          continue;
+        }
+        if (job.merged_to_main === true) continue;
+        const lastClearedAt = isClearedMergeStatus(wt.last_merge?.status) ? (Date.parse(wt.last_merge.at || 0) || 0) : 0;
         const stillPending = execSt === 'running' ||
           job.merged_to_main === false ||
-          (execSt === 'completed' && (!PASSING_VERIFICATION.has(job.verification_status) || !lastMergedAt || jobAtMs > lastMergedAt));
+          (execSt === 'completed' && (!PASSING_VERIFICATION.has(job.verification_status) || !lastClearedAt || jobAtMs > lastClearedAt));
         if (stillPending) {
           pendingLegacyConv = { repo: wt.repo, branch: wt.branch, reason: 'legacy_job' };
           break;

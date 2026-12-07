@@ -63,7 +63,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
         'BROKEN_SLOT_VERIFY_CACHE_TTL_MS = 21600000, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES = 64, countSlotFilesUpTo = async () => ({ ok: true, count: 0, exceeded: false }), ' +
         'repoFor = () => undefined, within = () => false, relocate = (p) => p, relocateText = (t) => t, mainRepoGitWrite = () => null, pathKey = (p) => p, ' +
         'openWorktree = async () => ({}), mergeWorktree = async () => ({}), worktreeStatus = async () => ({}), closeWorktree = async () => ({}), ' +
-        'readSlotOwnerMarker = () => null, writeSlotOwnerMarker = () => false, removeSlotOwnerMarker = () => false, ' +
+        'readSlotOwnerMarker = () => ({ status: "missing" }), writeSlotOwnerMarker = () => false, removeSlotOwnerMarker = () => false, checkSlotOwnership = () => ({ allowed: true, reason: "marker_match", needsBackfill: false }), formatOwnershipBlock = () => "", ' +
         'cleanupBrokenHardlinkSlot = async () => ({ status: "not_broken" }), verifyBrokenSlotContent = async () => ({ ok: false, notBroken: true, files: [] }), rawFsStatus = () => ({ degraded: false, reason: null });\n');
       writeFileSync(path.join(dir, 'task-lint.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('task-lint-${version}');\n` +

@@ -42,8 +42,8 @@ const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnly
 const {
   repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
   acquireJobWorktree, auditIntentCommits, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, BROKEN_SLOT_VERIFY_CACHE_TTL_MS,
-  checkSharedIgnoredScope, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, countSlotFilesUpTo, ensureIntentBranch,
-  findJunctionEscapes, getRawFs, gitRun, intentBranchName, isDotGitConfirmedMissing, jobWorktreeStatus,
+  checkSharedIgnoredScope, checkSlotOwnership, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, countSlotFilesUpTo, ensureIntentBranch,
+  findJunctionEscapes, formatOwnershipBlock, getRawFs, gitRun, intentBranchName, isDotGitConfirmedMissing, jobWorktreeStatus,
   listIntentBranches, listRegisteredJobWorktrees, mergeIntentToMain, mergeJobToConv, mergeJobToIntent,
   pruneStaleJunctions, rawFs, rawFsp, rawFsStatus, readSlotOwnerMarker, realPathKey, recycleJobWorktree, removeSlotOwnerMarker, resolveRealPath, sameRealPath,
   slotState, syncIgnored, verifyBrokenSlotContent, withinReal, writeSlotOwnerMarker,
@@ -2498,8 +2498,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     for (const { entry } of opened) {
       if (!entry?.repo || !entry?.branch) continue;
       const rec = pendingLegacyConvCache.get(pendingLegacyConvKey(entry.repo, entry.branch));
-      if (rec?.pending) {
-        out.push({ repo: entry.repo, branch: entry.branch, reason: rec.reason, checkedAt: rec.checkedAt });
+      if (rec) {
+        out.push({
+          repo: entry.repo,
+          branch: entry.branch,
+          pending: Boolean(rec.pending),
+          reason: rec.reason,
+          checkedAt: rec.checkedAt,
+        });
       }
     }
     return out;
@@ -7707,7 +7713,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         repo, root: cfg.worktree.root, convBranch: convEntry.branch,
         ...(baseCommit ? { baseCommit } : {}),
         jobBranch: preferredBranch, existingSlots, reuseSlot, expectedOwner,
-        checkoutExistingBranch, deferSync: true, ownerStateDir: stateDirectory ?? '',
+        checkoutExistingBranch, deferSync: true, ownerStateDir: stateDirectory ?? '', _logger: ctx.logger,
       });
       if (acq.cross_volume_warning) ctx.logger?.warn?.(`[codex-conductor] ${acq.cross_volume_warning}`);
       const prev = existingSlots.find(s => s.slot_id === acq.slot_id);
@@ -7989,6 +7995,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       baseBranch: baseBranchForSlot(slot),
       links: slot.links ?? [],
       isRunning: false,
+      ownerStateDir: stateDirectory ?? '',
       ...extra,
     });
   }
@@ -8030,19 +8037,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const maxPool = cfg.worktree.maxJobPool ?? 6;
     if (idle.length <= maxPool) return;
     const now = Date.now();
-    const selfStateKey = stateDirectory ? pathKey(resolveRealPath(stateDirectory, currentRawFs())) : '';
     let excess = idle.length - maxPool;
     for (const slot of idle) {
-      if (excess <= 0) break;
+      if (disposed || excess <= 0) break;
       if (now - (Date.parse(slot.updated_at || 0) || 0) < IDLE_SHRINK_AGE_MS) continue;
       const cur = repoJobSlots(repo).find(s => s.slot_id === slot.slot_id);
       if (!cur || cur.status !== 'idle' || cur.owner || (Array.isArray(cur.verify_job_ids) && cur.verify_job_ids.length)) continue;
-      const marker = readSlotOwnerMarker?.(cur.path, currentRawFs());
-      const markerKey = marker?.state_dir
-        ? pathKey(resolveRealPath(marker.state_dir, currentRawFs()))
-        : (marker?.state_dir_key || '');
-      if (markerKey && selfStateKey && markerKey !== selfStateKey) {
-        ctx.logger?.warn?.(`[codex-conductor] shrinkIdlePool 跳过槽位 ${cur.slot_id}（${cur.path}）：归属标记指向其他实例（${marker.state_dir || markerKey}）。`);
+      const own = checkSlotOwnership({
+        slotPath: cur.path,
+        slot: cur,
+        stateDir: stateDirectory ?? '',
+        inRegistry: true,
+        fsOps: currentRawFs(),
+      });
+      if (!own.allowed) {
+        ctx.logger?.warn?.(`[codex-conductor] shrinkIdlePool 跳过槽位 ${cur.slot_id}（${cur.path}）：${formatOwnershipBlock(own)}，不删除磁盘目录。`);
+        if (own.reason === 'foreign_marker') deleteJobSlotRecord(cur.repo, cur.slot_id);
         continue;
       }
       const removed = await recycleSlotWorktree(cur, {
@@ -8052,7 +8062,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }).catch(error => ({ status: 'retained', reason: 'remove_failed', message: error?.message || String(error) }));
       if (removed.status === 'removed') {
         deleteJobSlotRecord(cur.repo, cur.slot_id);
-        removeSlotOwnerMarker?.(cur.path, currentRawFs());
         excess--;
       } else if (isDotGitConfirmedMissing(cur.path, currentRawFs())) {
         ctx.logger?.warn?.(`[codex-conductor] shrinkIdlePool 移除槽位 ${cur.slot_id}（${cur.path}）中途失败且 .git 已缺失（${removed.reason || 'remove_failed'}）：${removed.message || '未知错误'}`);
@@ -8080,6 +8089,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!repo || !effectiveIntentBranch || !sourceSlotId) return false;
     const srcSlot = repoJobSlots(repo).find(s => s.slot_id === sourceSlotId && s.status === 'conflict');
     if (!srcSlot || (srcSlot.intent_branch && srcSlot.intent_branch !== effectiveIntentBranch)) return false;
+    const srcOwn = checkSlotOwnership({
+      slotPath: srcSlot.path,
+      slot: srcSlot,
+      stateDir: stateDirectory ?? '',
+      inRegistry: true,
+      fsOps: currentRawFs(),
+    });
+    if (!srcOwn.allowed) {
+      ctx.logger?.warn?.(`[codex-conductor] recycleAutoResolveSourceSlot 跳过槽位 ${srcSlot.slot_id}（${srcSlot.path}）：${formatOwnershipBlock(srcOwn)}，不回收。`);
+      return false;
+    }
     const checkSha = sourceCommit || srcSlot.commit || srcSlot.branch;
     const anc = checkSha
       ? await gitRun(repo, ['merge-base', '--is-ancestor', checkSha, `refs/heads/${effectiveIntentBranch}`]).catch(() => ({ code: 1 }))
@@ -8526,7 +8546,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         ((routing.worktree_path && s.path && sameRealPath(s.path, routing.worktree_path)) || s.commit === source.worktree_commit));
       const res = await checkoutVerifyWorktree({
         repo, root: cfg.worktree.root, commit: source.worktree_commit,
-        existingSlots, preferredSlot, deferSync: true, ownerStateDir: stateDirectory ?? '',
+        existingSlots, preferredSlot, deferSync: true, ownerStateDir: stateDirectory ?? '', _logger: ctx.logger,
       });
       const prev = existingSlots.find(s => s.slot_id === res.slot_id);
       const sourceIntentId = canonicalIntentId(routing.intent_id ?? source.context?.intent_id ?? intentStore.resolveJobIntentId(source.context?.owner, source, { aliases })) || null;
@@ -8782,25 +8802,24 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           let didRecycle = false;
 
           // 1. 扫描未登记的 _j/* 孤儿目录（仅在 includeOrphans=true 时执行）：
-          // 只认领归属标记明确指向当前实例 stateDirectory 的孤儿槽位；
-          // 属于其他实例或无归属标记（含旧版本遗留且未在本实例登记）的目录一律跳过，不登记、不收缩、不删除，只记一行日志。
+          // 通过统一白名单 checkSlotOwnership 校验：未登记目录仅在归属标记有效且指向当前实例 stateDirectory 时才认领恢复；
+          // 属于其他实例、标记损坏或无归属标记的目录一律跳过，不登记、不收缩、不删除，只记一行日志。
           if (includeOrphans) {
             const registered = await listRegisteredJobWorktrees(repo, cfg.worktree.root).catch(() => []);
             const known = repoJobSlots(repo);
             const knownIds = new Set(known.map(s => s.slot_id));
-            const selfStateKey = stateDirectory ? pathKey(resolveRealPath(stateDirectory, currentRawFs())) : '';
             for (const orphan of registered) {
               if (knownIds.has(orphan.slot_id)) continue;
-              const marker = readSlotOwnerMarker?.(orphan.path, currentRawFs());
-              const markerKey = marker?.state_dir
-                ? pathKey(resolveRealPath(marker.state_dir, currentRawFs()))
-                : (marker?.state_dir_key || '');
-              if (!selfStateKey || !markerKey || markerKey !== selfStateKey) {
+              const own = checkSlotOwnership({
+                slotPath: orphan.path,
+                slot: null,
+                stateDir: stateDirectory ?? '',
+                inRegistry: false,
+                fsOps: currentRawFs(),
+              });
+              if (!own.allowed) {
                 ctx.logger?.info?.(
-                  `[codex-conductor] 跳过未登记槽位 ${orphan.slot_id}（${orphan.path}）：` +
-                  (marker?.state_dir
-                    ? `归属其他实例（${marker.state_dir}），不登记、不收缩、不删除。`
-                    : '无归属标记且未在本实例 job-worktrees.json 登记，不登记、不收缩、不删除。'),
+                  `[codex-conductor] 跳过未登记槽位 ${orphan.slot_id}（${orphan.path}）：${formatOwnershipBlock(own)}，不登记、不收缩、不删除。`,
                 );
                 continue;
               }
@@ -8808,7 +8827,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 ? `conv/${orphan.branch.split('/')[1]}` : null;
               if (!runnerRunningComplete) {
                 saveJobSlot({
-                  slot_id: orphan.slot_id, path: orphan.path, repo,
+                  slot_id: orphan.slot_id, path: orphan.path, repo, registered_via: 'orphan',
                   status: 'retained', owner: `orphan-${orphan.slot_id}`, session_owner: null,
                   conv_branch: convBranch, conv_path: null, job_id: null, worktree_job_id: null,
                   branch: orphan.branch || null, verify_job_ids: [], links: [], retained_reason: 'orphan:runner_unavailable',
@@ -8821,7 +8840,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 if (runningMatch.context?.verification_of) {
                   const vOwner = runningMatch.context?.worktree_verify_owner || runningMatch.context?.routing?.worktree_verify_owner || `v-orphan-${runningMatch.job_id}`;
                   saveJobSlot({
-                    slot_id: orphan.slot_id, path: orphan.path, repo,
+                    slot_id: orphan.slot_id, path: orphan.path, repo, registered_via: 'orphan',
                     status: 'verifying', owner: vOwner,
                     session_owner: runningMatch.context?.owner ?? null,
                     intent_id: meta.intent_id,
@@ -8834,7 +8853,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
                 } else {
                   const matchWj = runningMatch.context?.worktree_job_id || runningMatch.context?.routing?.worktree_job_id || null;
                   saveJobSlot({
-                    slot_id: orphan.slot_id, path: orphan.path, repo,
+                    slot_id: orphan.slot_id, path: orphan.path, repo, registered_via: 'orphan',
                     status: 'in_use', owner: matchWj || `orphan-${runningMatch.job_id}`,
                     session_owner: runningMatch.context?.owner ?? null,
                     intent_id: meta.intent_id,
@@ -8850,9 +8869,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               }
               const recycled = await recycleJobWorktree({
                 repo, slotPath: orphan.path, convBranch, jobBranch: orphan.branch || null, isRunning: false,
+                ownerStateDir: stateDirectory ?? '',
               }).catch(error => ({ status: 'retained', reason: error.message }));
               saveJobSlot({
-                slot_id: orphan.slot_id, path: orphan.path, repo,
+                slot_id: orphan.slot_id, path: orphan.path, repo, registered_via: 'orphan',
                 status: recycled.status === 'idle' ? 'idle' : 'retained',
                 owner: recycled.status === 'idle' ? null : `orphan-${orphan.slot_id}`,
                 session_owner: null, conv_branch: convBranch, conv_path: null, job_id: null, worktree_job_id: null,
@@ -8868,6 +8888,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
           const reconcileBrokenSlot = async (slot) => {
             const fsOps = currentRawFs();
+            const brokenOwn = checkSlotOwnership({
+              slotPath: slot.path,
+              slot,
+              stateDir: stateDirectory ?? '',
+              inRegistry: true,
+              fsOps,
+            });
+            if (!brokenOwn.allowed) {
+              ctx.logger?.warn?.(`[codex-conductor] reconcileBrokenSlot 跳过槽位 ${slot.slot_id}（${slot.path}）：${formatOwnershipBlock(brokenOwn)}，不删除。`);
+              if (brokenOwn.reason === 'foreign_marker') deleteJobSlotRecord(slot.repo, slot.slot_id);
+              return true;
+            }
             if (await canSkipRetainedUniqueBrokenSlotRescan(slot, fsOps)) {
               return true;
             }
@@ -8880,6 +8912,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               targetBranch: slot.intent_branch || slot.conv_branch,
               jobBranch: slot.branch,
               baseBranch: baseBranchForSlot(slot),
+              ownerStateDir: stateDirectory ?? '',
               _logger: ctx.logger,
             }).catch((error) => {
               const msg = `清理残缺槽位异常：${error?.message || String(error)}`;
@@ -8889,7 +8922,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             if (cleaned.status === 'not_broken') return false;
             if (cleaned.status === 'cleaned') {
               deleteJobSlotRecord(slot.repo, slot.slot_id);
-              removeSlotOwnerMarker?.(slot.path, currentRawFs());
               ctx.logger?.info?.(`[codex-conductor] 已清理残缺硬链接槽位 ${slot.slot_id}（${slot.path}）：删除 ${cleaned.removed_files ?? 0} 个硬链接、${cleaned.removed_dirs ?? 0} 个空目录${cleaned.metadata_removed ? '及对应 worktree 元数据' : ''}。`);
               didRecycle = true;
               return true;
@@ -8942,8 +8974,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           for (const slot of repoJobSlots(repo)) {
             if (disposed) return;
             if (slot.status === 'conflict') continue;
+            if (slot.status === 'idle' && !isBrokenIdleSlot(slot)) continue;
+            const slotOwn = checkSlotOwnership({
+              slotPath: slot.path,
+              slot,
+              stateDir: stateDirectory ?? '',
+              inRegistry: true,
+              fsOps: currentRawFs(),
+            });
+            if (!slotOwn.allowed) {
+              ctx.logger?.warn?.(`[codex-conductor] reconcileJobSlots 跳过槽位 ${slot.slot_id}（${slot.path}，status=${slot.status}）：${formatOwnershipBlock(slotOwn)}，不回收、不删除。`);
+              if (slotOwn.reason === 'foreign_marker') deleteJobSlotRecord(slot.repo, slot.slot_id);
+              continue;
+            }
             if (slot.status === 'idle') {
-              if (!isBrokenIdleSlot(slot)) continue;
               if (isSlotTouchedOrDispatching(slot)) continue;
               if (!runnerRunningComplete) continue;
               if (findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
@@ -10586,7 +10630,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const result = await withRepoLock(found.entry.repo, () => mergeWorktree(found.entry, { jobsById }))
       .catch(error => ({ status: 'error', message: error.message }));
     const line = mergeLine(found.entry, result);
-    if (result.status !== 'nothing') saveWorktree(found.key, { ...found.entry, last_merge: { ...result, at: new Date().toISOString() } });
+    const mergeAt = new Date().toISOString();
+    saveWorktree(found.key, {
+      ...found.entry,
+      last_merge: result.status === 'nothing'
+        ? { status: 'nothing', at: mergeAt }
+        : { ...result, at: mergeAt },
+    });
     if (['blocked', 'conflict', 'error'].includes(result.status)) {
       recordPendingLegacyConv(found.entry.repo, found.entry.branch, true, result.status);
       mergeHealthStore.recordConversationMerge(owner, found.entry, result, line);
@@ -10783,9 +10833,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (jobWorktreesFile) {
           const slotCloseCheck = await withRepoLock(entry.repo, async () => {
             const mineSlots = repoJobSlots(entry.repo).filter(s => s.conv_branch === entry.branch);
-            const busy = mineSlots.filter(s => BLOCKING_SLOT_STATUSES.has(s.status) || Boolean(s.owner) || (Array.isArray(s.verify_job_ids) && s.verify_job_ids.length > 0));
+            const ownChecks = mineSlots.map(s => ({
+              slot: s,
+              own: checkSlotOwnership({
+                slotPath: s.path,
+                slot: s,
+                stateDir: stateDirectory ?? '',
+                inRegistry: true,
+                fsOps: currentRawFs(),
+              }),
+            }));
+            for (const { slot: s, own } of ownChecks) {
+              if (!own.allowed) {
+                ctx.logger?.warn?.(`[codex-conductor] codex_worktree(close) 跳过槽位 ${s.slot_id}（${s.path}）：${formatOwnershipBlock(own)}，不执行物理删除。`);
+                if (own.reason === 'foreign_marker') deleteJobSlotRecord(s.repo, s.slot_id);
+              }
+            }
+            const ownedSlots = ownChecks.filter(x => x.own.allowed).map(x => x.slot);
+            const busy = ownedSlots.filter(s => BLOCKING_SLOT_STATUSES.has(s.status) || Boolean(s.owner) || (Array.isArray(s.verify_job_ids) && s.verify_job_ids.length > 0));
             if (busy.length) return { blocked: busy.map(s => `${s.slot_id}(${s.status})`) };
-            for (const s of mineSlots) {
+            for (const s of ownedSlots) {
               const rem = await recycleSlotWorktree(s, {
                 activeVerifications: s.verify_job_ids ?? [],
                 remove: true,

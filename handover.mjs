@@ -408,7 +408,7 @@ const truncated = (total, shown) => (shown < total ? [`（已截断，共 ${tota
 
 // 交接单除“旧会话写的交接摘要”一节外，都用插件和 runner 已有的记录、旧会话日志机械生成，不经模型。
 export function buildBrief({ from, to, at, cwd, goal, jobs, pending, since, note, origin = 'file', requestedAt = at, autoContinue,
-  successorGoal, context, instructionArchive, instructionError, transcripts, transcriptError, sessionRead = false, summary, waitForUser = false, inheritedIntents = [], limit = BRIEF_LIMIT }) {
+  successorGoal, context, instructionArchive, instructionError, transcripts, transcriptError, sessionRead = false, summary, waitForUser = false, inheritedIntents = [], inheritedIntentsFallback = false, limit = BRIEF_LIMIT }) {
   const running = jobs.filter((j) => (j.execution_status ?? j.status) === 'running');
   const open = (j) => (j.execution_status ?? j.status) === 'running' || pending.unreviewed.includes(j.job_id) || pending.needsChanges.includes(j.job_id);
   // 表里只放任务号（job_id）：续接、核验、验收都靠它。线程号只列给需要带 resume 返工的任务，免得被当成任务号。
@@ -439,7 +439,12 @@ export function buildBrief({ from, to, at, cwd, goal, jobs, pending, since, note
     `- 目标开头：${clip(goal.objective, 200)}`];
   const instructions = context?.instructions ?? [];
   const items = fit(instructions.map((m) => `- ${m.at}：${m.text.replace(/\n/g, '\n  ')}`), 8000);
-  const inheritedIntentLines = formatInheritedIntentsSection(inheritedIntents, { mode: 'handover' });
+  const inheritedIntentLines = formatInheritedIntentsSection(inheritedIntents, {
+    mode: 'handover',
+    ...(inheritedIntentsFallback ? {
+      fallbackNotice: '实时状态查询失败，以下清单可能包含已完成目的，请先调用 codex_intent(action="list") 核对',
+    } : {}),
+  });
   const sections = [
     { priority: 1, title: '下一步', lines: ['## 下一步', note ? note
       : waitForUser ? '未指定。原会话没有在推进的目标，这次是自动交接：先完成“待收尾”，然后等用户指示，不要自行开始新工作。'
@@ -1148,6 +1153,7 @@ export async function handOver(ctx, deps, request) {
     if (inheritedPurpose) result.steps.purpose = 'inherited';
   }
   let inheritedIntentSnapshots = [];
+  let inheritedIntentsFallback = false;
   if (intentStore) {
     let inheritedIntents = null;
     try {
@@ -1179,8 +1185,10 @@ export async function handOver(ctx, deps, request) {
       try {
         inheritedIntents = intentStore.inherit(from, to, { aliases, mode: 'handover' });
         if (Array.isArray(inheritedIntents?.intents) && inheritedIntents.intents.length) {
+          inheritedIntentsFallback = true;
           inheritedIntentSnapshots = inheritedIntents.intents
-            .filter((i) => i && typeof i === 'object' && i.lifecycle !== 'dropped')
+            .filter((i) => i && typeof i === 'object' && i.lifecycle !== 'dropped' &&
+              i.inherited_state?.state !== 'done' && i.inherited_state?.state !== 'dropped')
             .map((i) => {
               const knownState = i.inherited_state?.state && i.inherited_state.state !== 'done' && i.inherited_state.state !== 'dropped'
                 ? i.inherited_state.state
@@ -1252,6 +1260,7 @@ export async function handOver(ctx, deps, request) {
     successorGoal: existingGoal && existingGoal.phase !== 'complete' ? 'exists' : keptGoal ? 'kept' : undefined,
     context, summary: summary.status === 'off' ? undefined : summary, waitForUser: waitForUser && !followed,
     inheritedIntents: inheritedIntentSnapshots,
+    inheritedIntentsFallback,
     instructionArchive: result.instructions, instructionError: result.instructions ? undefined : result.steps.instructions.slice(7),
     transcripts: result.transcripts, transcriptError: result.transcripts ? undefined : result.steps.transcripts.slice(7),
     sessionRead: sessionRead() });
