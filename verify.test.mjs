@@ -5610,7 +5610,8 @@ test('own cwd in ignored .agents/worktrees/x: codex_continue and absolute-scope 
   let h;
   try {
     const { mkdirSync, realpathSync } = await import('node:fs');
-    writeFileSync(path.join(root, '.gitignore'), 'vm\n*.bin\n.agents/\n');
+    // Ignore .agents by name so POSIX symlinks match Windows junctions in worktreeStatus (cf. makeTempGitRepo).
+    writeFileSync(path.join(root, '.gitignore'), 'vm\n*.bin\n.agents\n');
     git(root, 'add', '.gitignore');
     git(root, 'commit', '-q', '-m', 'ignore .agents');
 
@@ -5718,7 +5719,8 @@ test('repo-root cwd with scope pointing into ignored .agents/... must still set 
   let h;
   try {
     const { mkdirSync } = await import('node:fs');
-    writeFileSync(path.join(root, '.gitignore'), 'vm\n*.bin\n.agents/\n');
+    // Ignore .agents by name so POSIX symlinks match Windows junctions in worktreeStatus (cf. makeTempGitRepo).
+    writeFileSync(path.join(root, '.gitignore'), 'vm\n*.bin\n.agents\n');
     git(root, 'add', '.gitignore');
     git(root, 'commit', '-q', '-m', 'ignore .agents');
 
