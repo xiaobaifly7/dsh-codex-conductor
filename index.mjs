@@ -5684,7 +5684,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const sandbox = hostAccess ? 'danger-full-access' : 'workspace-write';
     return itemCwd ? writeLockRoots(itemCwd, sandbox, node.spec.scope, node.spec.writable_roots, null) : [];
   }
-  function rootsOverlap(a, b) {
+  function rootListsOverlap(a, b) {
     return a.length > 0 && b.length > 0 && a.some(r => b.some(m => under(r, m) || under(m, r)));
   }
 
@@ -5764,7 +5764,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         for (const candidate of readyNodes) {
           if (candidate.spec?.write === true && !cfg.dagDispatch.queueOverlappingWrites) {
             const candRoots = nodeWriteLockRoots(candidate, dagExecBase);
-            if (localWriteRoots.some(w => rootsOverlap(w.roots, candRoots))) {
+            if (localWriteRoots.some(w => rootListsOverlap(w.roots, candRoots))) {
               if (candidate.blocked_reason !== 'write_lock_busy') {
                 candidate.blocked_reason = 'write_lock_busy';
                 blockedMutated = true;
