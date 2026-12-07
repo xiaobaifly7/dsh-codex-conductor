@@ -91,8 +91,8 @@ test('entry reload queries re-evaluate helper modules', async () => {
         'normalizeDagDispatch = () => ({ enabled: false }), buildDagToolSchema = () => ({}), validateDagActionKeys = () => "status", ' +
         'validateDagSubmit = () => ({}), createDagRecord = () => ({}), createDagStore = () => ({}), recomputeDagStates = () => ({}), ' +
         'applyExecutionSettled = () => ({}), applyVerificationSettled = () => ({}), applyReviewRecorded = () => ({}), ' +
-        'applyContinuationStarted = () => ({}), applyCancelDag = () => ({}), applyResumeDag = () => ({}), classifyDispatchError = () => "guard_refusal", ' +
-        'findNodeByJobId = () => null, findNodeByToken = () => null, formatDagStatus = () => "", formatDagCompactProgress = () => "";\n');
+        'applyContinuationStarted = () => ({}), applyVerificationFallbackStarted = () => ({}), applyCancelDag = () => ({}), applyResumeDag = () => ({}), classifyDispatchError = () => "guard_refusal", ' +
+        'findNodeByJobId = () => null, findExecNodeByJobId = () => null, findNodeByToken = () => null, formatDagStatus = () => "", formatDagCompactProgress = () => "";\n');
       const entry = pathToFileURL(path.join(dir, 'index.mjs'));
       entry.search = `?reload=${version}`;
       await import(entry.href);

@@ -15,7 +15,7 @@ const { apply } = await import('./index.mjs');
 const {
   validateDagSubmit, createDagRecord, createDagStore, isVerifyJobCleanPass,
   applyExecutionSettled, applyVerificationSettled, applyReviewRecorded,
-  formatDagCompactProgress, getDescendants,
+  formatDagCompactProgress, getDescendants, DISPATCH_GRACE_MS,
 } = await import('./dag.mjs');
 const { createAliases, writeJsonAtomic } = await import('./handover.mjs');
 
@@ -79,11 +79,36 @@ function makeJobsService() {
   };
 }
 
+function runnerListProjection(j, { includeDagFields = true } = {}) {
+  const routing = j.context?.routing ?? {};
+  const whitelist = [
+    'speculative_on', 'concurrent_with', 'worktree_conv_branch', 'worktree_intent_branch', 'worktree_lock_base',
+    'worktree_job_id', 'worktree_path', 'worktree_branch', 'worktree_repo', 'worktree_base', 'worktree_lock_all',
+    'verification_base', 'worktree_trusted_merge_refs',
+    'worktree_verify_owner', 'worktree_verify_slot', 'intent_id',
+    'auto_resolve', 'auto_resolve_conflict_key', 'auto_resolve_kind', 'auto_resolve_attempt',
+    'auto_resolve_target_branch', 'auto_resolve_source_job_id', 'auto_resolve_source_slot_id',
+    'auto_resolve_source_commit',
+    ...(includeDagFields ? ['dag_id', 'dag_node_id', 'dag_dispatch_token'] : []),
+  ];
+  const ctx = j.context ? {
+    owner: j.context.owner,
+    ...(Object.hasOwn(j.context, 'write') ? { write: j.context.write } : {}),
+    task: String(j.context.task ?? '').trim().split('\n')[0].slice(0, 160),
+    ...(j.context.verification_of ? { verification_of: j.context.verification_of } : {}),
+    ...(j.context.fallback_of ? { fallback_of: j.context.fallback_of } : {}),
+    ...Object.fromEntries(whitelist.filter(k => routing[k]).map(k => [k, routing[k]])),
+  } : null;
+  const { context: _drop, structured: _dropS, report: _dropR, ...rest } = j;
+  return { ...rest, context: ctx };
+}
+
 function makeHarness({
   stateDir,
   config = {},
   running = true,
   agents = null,
+  listProjection = null,
   onStart = null,
   onList = null,
   onStatus = null,
@@ -196,7 +221,11 @@ function makeHarness({
         const vid = argv[argv.indexOf('--verification-of') + 1];
         list = list.filter(j => j.context?.verification_of === vid);
       }
-      return { jobs: list.map(j => structuredClone(j)), total: list.length };
+      const mapped = list.map(j => {
+        const cloned = structuredClone(j);
+        return listProjection ? runnerListProjection(cloned, listProjection) : cloned;
+      });
+      return { jobs: mapped, total: mapped.length };
     }
     if (argv[0] === 'cancel') {
       const id = argv[1];
@@ -832,13 +861,13 @@ test('R9 (§4.2 #3): session handover migrates DAG ownership via aliases so succ
       links: { 'sess-S2': { from: 'sess-S1', at: new Date().toISOString() } },
     });
 
-    // S2 查询 status 应自动通过 aliases 迁移归属并看到图
+    // S2 查询 status 应自动通过 aliases 看到原图（只读查询不写盘）
     const stBefore = await h.tools.codex_dag.execute({ action: 'status' }, { agent: agentS2 });
     assert.equal(stBefore.dag_id, sub.dag_id);
-    assert.equal(existsSync(path.join(sharedStateDir, 'dags', 'sess-S2.json')), true);
 
-    // A 完成后，B 必须在继任会话 S2 名下派出，绝不归属已退休的 S1
+    // A 完成后，B 必须在继任会话 S2 名下派出，并把持久化文件迁移到 sess-S2.json
     await h.finishJob(jobA);
+    assert.equal(existsSync(path.join(sharedStateDir, 'dags', 'sess-S2.json')), true);
     const startB = h.starts.find(s => s.payload.context.routing?.dag_node_id === 'B');
     assert.ok(startB, '交接后下游 B 应自动派出');
     assert.equal(startB.payload.context.owner, 'sess-S2', '下游 B 必须归属继任会话 sess-S2');
@@ -1074,7 +1103,7 @@ test('mergeIntentGate defers merging an intent while an active DAG still has pen
       status: 'verified',
       criteria: acceptance.map((_, i) => ({ index: i + 1, status: 'met', evidence: '核验 A 通过' })),
     }, { agent });
-    assert.match(rev.next ?? '', /目的 I1 在活跃 DAG 中还有待派节点（B），暂不合并回 main/);
+    assert.match(rev.next ?? '', /目的 I1 在活跃 DAG 中还有未完成节点（B），暂不合并回 main/);
   } finally {
     h.dispose();
   }
@@ -1102,5 +1131,705 @@ test('update_goal(complete) is blocked while active DAG has unfinished nodes, an
     assert.deepEqual(h.cancels, [sub.dispatched[0].job_id]);
   } finally {
     h.dispose();
+  }
+});
+
+// ============================================================================
+// PR #211 审查必修回归测试（M1–M10 + S2）
+// ============================================================================
+
+test('M1: restart claim reads flattened runner list_jobs dag_dispatch_token and fail-closes unfound dispatching without double-dispatch', async () => {
+  // Part A: 真实 runner list_jobs 平铺投影（无 context.routing 子对象，仅 context.dag_dispatch_token）能准确认领 JOB-EXISTING，不双派
+  const dirA = mkdtempSync(path.join(rootTmp, 'm1a-'));
+  const agentA = makeAgent('m1a-sess');
+  const validatedA = validateDagSubmit({
+    dag_id: 'dag-m1a',
+    nodes: [{ id: 'A', task: '执行不可幂等的写盘迁移任务 A', acceptance, write: true, scope: ['src/a.mjs'] }],
+  });
+  const dagA = createDagRecord(validatedA, { owner: 'm1a-sess', now: Date.now() - DISPATCH_GRACE_MS - 5000 });
+  dagA.nodes[0].state = 'dispatching';
+  dagA.nodes[0].dispatch_token = 'tok-abc12345';
+  dagA.nodes[0].dispatch_attempt_at = Date.now() - DISPATCH_GRACE_MS - 1000;
+  mkdirSync(path.join(dirA, 'dags'), { recursive: true });
+  writeJsonAtomic(path.join(dirA, 'dags', 'm1a-sess.json'), { owner: 'm1a-sess', active: dagA, archived: [] });
+
+  const existingJob = {
+    job_id: 'JOB-EXISTING',
+    status: 'completed',
+    execution_status: 'completed',
+    report_status: 'valid',
+    started_at: Math.floor(Date.now() / 1000) - 35,
+    finished_at: Math.floor(Date.now() / 1000) - 5,
+    cwd: '/work/project',
+    context: {
+      owner: 'm1a-sess',
+      write: true,
+      task: '执行不可幂等的写盘迁移任务 A',
+      acceptance,
+      routing: { dag_id: 'dag-m1a', dag_node_id: 'A', dag_dispatch_token: 'tok-abc12345' },
+    },
+    structured: makeReport(acceptance, { files_changed: ['src/a.mjs'] }),
+    files_changed: [{ path: 'src/a.mjs', change: 'modified' }],
+  };
+
+  const hA = makeHarness({
+    stateDir: dirA,
+    agents: [agentA],
+    preSeedJobs: [existingJob],
+    listProjection: { includeDagFields: true },
+  });
+  try {
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(hA.starts.filter(s => !s.payload.context?.verification_of).length, 0, '必须通过平铺 dag_dispatch_token 认领已有写单，绝不双派');
+    const stA = await hA.tools.codex_dag.execute({ action: 'status' }, { agent: agentA });
+    assert.match(stA.summary, /JOB-EXISTING/);
+  } finally {
+    hA.dispose();
+  }
+
+  // Part B: 即使 runner 中查不到该 token（或旧版 runner 未投影），超时后也必须停在 dispatching(dispatch_unconfirmed)，绝不退回 ready 双派
+  const dirB = mkdtempSync(path.join(rootTmp, 'm1b-'));
+  const agentB = makeAgent('m1b-sess');
+  const dagB = createDagRecord(validatedA, { owner: 'm1b-sess', now: Date.now() - DISPATCH_GRACE_MS - 5000 });
+  dagB.nodes[0].state = 'dispatching';
+  dagB.nodes[0].dispatch_token = 'tok-unfound';
+  dagB.nodes[0].dispatch_attempt_at = Date.now() - DISPATCH_GRACE_MS - 1000;
+  mkdirSync(path.join(dirB, 'dags'), { recursive: true });
+  writeJsonAtomic(path.join(dirB, 'dags', 'm1b-sess.json'), { owner: 'm1b-sess', active: dagB, archived: [] });
+
+  const hB = makeHarness({
+    stateDir: dirB,
+    agents: [agentB],
+    preSeedJobs: [existingJob],
+    listProjection: { includeDagFields: false },
+  });
+  try {
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(hB.starts.length, 0, '查不到对应单时必须停在 dispatching 交规划端处理，绝不退回 ready 重复派单');
+    const stB = await hB.tools.codex_dag.execute({ action: 'status' }, { agent: agentB });
+    assert.match(stB.summary, /A \| dispatching .*dispatch_unconfirmed/);
+  } finally {
+    hB.dispose();
+  }
+});
+
+test('M2: periodic reconcile during slow Phase 2 never resets dispatching node and Phase 3 binds JOB-1 without double-dispatch', async () => {
+  let startCount = 0;
+  const dir = mkdtempSync(path.join(rootTmp, 'm2-'));
+  const agent = makeAgent('m2-sess');
+  const h = makeHarness({
+    stateDir: dir,
+    agents: [agent],
+    config: {
+      dagDispatch: { enabled: true, maxNodes: 32, maxConcurrency: 4, reconcileIntervalSeconds: 0.1, queueOverlappingWrites: true },
+    },
+    async onStart() {
+      startCount++;
+      if (startCount === 1) {
+        const file = path.join(dir, 'dags', 'm2-sess.json');
+        const doc = JSON.parse(readFileSync(file, 'utf8'));
+        doc.active.nodes[0].dispatch_attempt_at = Date.now() - DISPATCH_GRACE_MS - 5000;
+        writeJsonAtomic(file, doc);
+        await new Promise(r => setTimeout(r, 200));
+      }
+      return null;
+    },
+  });
+  try {
+    await h.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [{ id: 'A', task: '执行慢启动写任务验证并发双派竞态', acceptance, write: true, scope: ['src/a.mjs'] }],
+    }, { agent });
+    assert.equal(h.starts.length, 1, 'Phase 2 进行中对账不得重置节点，也不得触发重复派单');
+    const st = await h.tools.codex_dag.execute({ action: 'status' }, { agent });
+    assert.match(st.summary, new RegExp(`A \\| running \\| job=${h.starts[0].jobId}`));
+  } finally {
+    h.dispose();
+  }
+});
+
+test('M3: worktree merge gate blocks downstream across out-of-order verify, merge_blocked, codex_review, and retained slots', async () => {
+  // M3a: 核验单先于执行单结算到达 -> 不得提前置 passed，后续 worktree 冲突到达必须标记 failed 并暂停 B
+  const v3a = validateDagSubmit({
+    dag_id: 'dag-m3a',
+    nodes: [
+      { id: 'A', intent_id: 'I1', task: '修改文件 A 并在 worktree 中提交', acceptance, write: true, scope: ['src/a.mjs'] },
+      { id: 'B', intent_id: 'I1', depends_on: ['A'], task: '依赖 A 并回成功后再修改文件 B', acceptance, write: true, scope: ['src/b.mjs'] },
+    ],
+  });
+  const dag3a = createDagRecord(v3a, { owner: 'sess-m3a' });
+  dag3a.nodes[0].state = 'running';
+  dag3a.nodes[0].active_job_id = 'JOB-A';
+  dag3a.nodes[0].job_history = ['JOB-A'];
+  applyVerificationSettled(
+    dag3a,
+    'A',
+    { job_id: 'JOB-VA', status: 'completed', execution_status: 'completed', report_status: 'valid', report: makeReport(acceptance, { files_changed: [] }), context: { verification_of: 'JOB-A' } },
+    { job_id: 'JOB-A', status: 'completed', execution_status: 'completed', report_status: 'valid', report: makeReport(acceptance, { files_changed: ['src/a.mjs'] }) },
+    { hasActiveAutoResolve: false },
+  );
+  assert.notEqual(dag3a.nodes[0].state, 'passed', '执行单尚未完成并回结算前，核验单不得提前放行 A');
+  assert.equal(dag3a.nodes[1].state, 'pending');
+  applyExecutionSettled(
+    dag3a,
+    'A',
+    { job_id: 'JOB-A', status: 'completed', execution_status: 'completed', report_status: 'valid', report: makeReport(acceptance, { files_changed: ['src/a.mjs'] }) },
+    { settled: { skipAutoVerify: true, line: '任务 JOB-A 并回目的分支发生冲突' }, hasWorktreeConflict: true },
+  );
+  assert.equal(dag3a.nodes[0].state, 'failed');
+  assert.equal(dag3a.nodes[1].state, 'paused');
+
+  // M3b: merge_blocked 槽位下核验全 met 绝不能覆写 failed 放行下游 B
+  const dir3b = mkdtempSync(path.join(rootTmp, 'm3b-'));
+  const ag3b = makeAgent('m3b-sess');
+  const h3b = makeHarness({ stateDir: dir3b, agents: [ag3b] });
+  try {
+    const sub = await h3b.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', task: '写入模块 A 并在独立槽位提交更改', acceptance, write: true, scope: ['src/a.mjs'] },
+        { id: 'B', depends_on: ['A'], task: '依赖 A 已并回目标分支后执行 B', acceptance, write: true, scope: ['src/b.mjs'] },
+      ],
+    }, { agent: ag3b });
+    const jobA = sub.dispatched[0].job_id;
+    writeJsonAtomic(path.join(dir3b, 'job-worktrees.json'), {
+      slots: [{
+        slot_id: 'slot-1', repo: '/work/project', path: '/wt/slot-1', branch: 'job/s/1',
+        conv_branch: 'conv/s', job_id: jobA, owner: 'wj-1', status: 'merge_blocked', retained_reason: 'conv_writer_running',
+      }],
+    });
+    await h3b.finishJob(jobA);
+    const verifyA = h3b.starts.find(s => s.payload.context?.verification_of === jobA);
+    if (verifyA) await h3b.finishJob(verifyA.jobId);
+    assert.equal(h3b.starts.some(s => s.payload.context.routing?.dag_node_id === 'B'), false, 'merge_blocked 槽位未并回前绝不能派出 B');
+  } finally {
+    h3b.dispose();
+  }
+
+  // M3c: conflict 槽位下调用 codex_review(verified) 绝不能放行下游 B
+  const dir3c = mkdtempSync(path.join(rootTmp, 'm3c-'));
+  const ag3c = makeAgent('m3c-sess');
+  const h3c = makeHarness({ stateDir: dir3c, agents: [ag3c], config: { autoVerify: 'off' } });
+  try {
+    const sub = await h3c.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', task: '写入模块 A 发生 worktree 合并冲突', acceptance, write: true, scope: ['src/a.mjs'] },
+        { id: 'B', depends_on: ['A'], task: '依赖 A 并回成功后才能运行的下游 B', acceptance, write: true, scope: ['src/b.mjs'] },
+      ],
+    }, { agent: ag3c });
+    const jobA = sub.dispatched[0].job_id;
+    writeJsonAtomic(path.join(dir3c, 'job-worktrees.json'), {
+      slots: [{
+        slot_id: 'slot-1', repo: '/work/project', path: '/wt/slot-1', branch: 'job/s/1',
+        conv_branch: 'conv/s', job_id: jobA, owner: 'wj-1', status: 'conflict', retained_reason: 'conflict',
+      }],
+    });
+    await h3c.finishJob(jobA);
+    await h3c.tools.codex_review.execute({
+      job_id: jobA,
+      status: 'verified',
+      criteria: acceptance.map((_, i) => ({ index: i + 1, status: 'met', evidence: '复核通过' })),
+    }, { agent: ag3c });
+    assert.equal(h3c.starts.some(s => s.payload.context.routing?.dag_node_id === 'B'), false, 'conflict 槽位未解前 codex_review 绝不能放行下游 B');
+  } finally {
+    h3c.dispose();
+  }
+
+  // M3d: retained(unmerged) 槽位必须拦住下游 B
+  const dir3d = mkdtempSync(path.join(rootTmp, 'm3d-'));
+  const ag3d = makeAgent('m3d-sess');
+  const h3d = makeHarness({ stateDir: dir3d, agents: [ag3d] });
+  try {
+    const sub = await h3d.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', task: '执行前置任务 A 并在工作树留下 retained(unmerged) 槽位', acceptance, write: false },
+        { id: 'B', depends_on: ['A'], task: '下游单 B 不应在 A 槽位 retained 时派出', acceptance, write: true, scope: ['src/b.mjs'] },
+      ],
+    }, { agent: ag3d });
+    const jobA = sub.dispatched[0].job_id;
+    writeJsonAtomic(path.join(dir3d, 'job-worktrees.json'), {
+      slots: [{
+        slot_id: 'slot-1', repo: '/work/project', path: '/wt/slot-1', branch: 'job/s/1',
+        conv_branch: 'conv/s', job_id: jobA, owner: 'wj-1', status: 'retained', retained_reason: 'unmerged',
+      }],
+    });
+    await h3d.finishJob(jobA);
+    assert.equal(h3d.starts.some(s => s.payload.context.routing?.dag_node_id === 'B'), false, 'retained(unmerged) 槽位必须阻断下游 B');
+  } finally {
+    h3d.dispose();
+  }
+});
+
+test('M4: terminal nodes never resurrect, stale round reviews ignored, verification never overrides needs_changes, read-only status never corrupts failed', async () => {
+  // M4a: 取消节点 A 后原在跑 JOB-A 完成不得复活 A 或派出 B
+  const h4a = makeHarness();
+  const exec4a = { agent: h4a.agentMap.get('dag-session') };
+  try {
+    const sub = await h4a.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', task: '准备被取消的前置只读检查任务 A', acceptance, write: false },
+        { id: 'B', depends_on: ['A'], task: '依赖 A 的下游写单 B（A 取消后绝不应派出）', acceptance, write: true, scope: ['src/b.mjs'] },
+        { id: 'C', task: '独立分支节点 C 保持整图活跃', acceptance, write: false },
+      ],
+    }, exec4a);
+    const jobA = sub.dispatched.find(d => d.node_id === 'A').job_id;
+    await h4a.tools.codex_dag.execute({ action: 'cancel', node_ids: ['A'] }, exec4a);
+    await h4a.finishJob(jobA);
+    assert.equal(h4a.starts.some(s => s.payload.context.routing?.dag_node_id === 'B'), false, '已取消节点 A 绝不能复活并派出 B');
+    const st = await h4a.tools.codex_dag.execute({ action: 'status' }, exec4a);
+    assert.match(st.summary, /A \| cancelled/);
+  } finally {
+    h4a.dispose();
+  }
+
+  // M4b: 旧轮次 JOB-1 复核不得覆盖当前轮次 JOB-2
+  const v4b = validateDagSubmit({
+    nodes: [
+      { id: 'A', task: '执行前置写入任务 A（有两轮返工）', acceptance, write: true, scope: ['src/a.mjs'] },
+      { id: 'B', depends_on: ['A'], task: '等待最新轮次 A 通过后才执行的下游 B', acceptance, write: true, scope: ['src/b.mjs'] },
+    ],
+  });
+  const dag4b = createDagRecord(v4b, { owner: 'sess-m4b' });
+  dag4b.nodes[0].state = 'failed';
+  dag4b.nodes[0].active_job_id = 'JOB-2';
+  dag4b.nodes[0].job_history = ['JOB-1', 'JOB-2'];
+  dag4b.nodes[1].state = 'paused';
+  dag4b.nodes[1].blocked_reason = 'upstream_failed:A';
+  applyReviewRecorded(dag4b, 'JOB-1', 'verified');
+  assert.equal(dag4b.nodes[0].state, 'failed', '旧轮次 JOB-1 复核不得放行已失败的最新轮次 JOB-2');
+  assert.equal(dag4b.nodes[1].state, 'paused');
+
+  // M4c: 规划端记 needs_changes 后，在跑核验单全 met 完成不得覆盖 needs_changes
+  const h4c = makeHarness({ config: { closeoutGuard: false } });
+  const exec4c = { agent: h4c.agentMap.get('dag-session') };
+  try {
+    const sub = await h4c.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', task: '写入核心逻辑 A 并触发独立核验', acceptance, write: true, scope: ['src/a.mjs'] },
+        { id: 'B', depends_on: ['A'], task: '依赖 A 验收通过后的下游写单 B', acceptance, write: true, scope: ['src/b.mjs'] },
+      ],
+    }, exec4c);
+    const jobA = sub.dispatched[0].job_id;
+    await h4c.finishJob(jobA);
+    const verifyA = h4c.starts.find(s => s.payload.context?.verification_of === jobA);
+    await h4c.tools.codex_review.execute({
+      job_id: jobA,
+      status: 'needs_changes',
+      notes: '核心逻辑存在竞态缺陷',
+      criteria: [
+        { index: 1, status: 'not_met', evidence: '存在竞态缺陷' },
+        { index: 2, status: 'met', evidence: 'ok' },
+      ],
+    }, exec4c);
+    await h4c.finishJob(verifyA.jobId);
+    assert.equal(h4c.starts.some(s => s.payload.context.routing?.dag_node_id === 'B'), false, '核验结果绝不能覆盖规划端 needs_changes');
+    const st = await h4c.tools.codex_dag.execute({ action: 'status' }, exec4c);
+    assert.match(st.summary, /A \| failed/);
+  } finally {
+    h4c.dispose();
+  }
+
+  // M4d: 只读 codex_status 不得把已 failed 的节点覆盖回 verifying(running)
+  const h4d = makeHarness();
+  const exec4d = { agent: h4d.agentMap.get('dag-session') };
+  try {
+    const sub = await h4d.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', task: '写入代码模块 A 接受独立核验', acceptance, write: true, scope: ['src/a.mjs'] },
+        { id: 'B', depends_on: ['A'], task: '下游单 B 等待 A 通过', acceptance, write: false },
+      ],
+    }, exec4d);
+    const jobA = sub.dispatched[0].job_id;
+    await h4d.finishJob(jobA);
+    const verifyA = h4d.starts.find(s => s.payload.context?.verification_of === jobA);
+    await h4d.finishJob(verifyA.jobId, {
+      structured: makeReport(verifyA.payload.context.acceptance, {
+        criteria: [{ criterion: 'c1', status: 'not_met', evidence: '核验失败' }],
+        files_changed: [],
+      }),
+    });
+    await h4d.tools.codex_status.execute({ job_id: jobA, wait_seconds: 0 }, exec4d);
+    const stAfter = await h4d.tools.codex_dag.execute({ action: 'status' }, exec4d);
+    assert.match(stAfter.summary, /A \| failed/, '只读 codex_status 不得破坏已 failed 的节点状态');
+  } finally {
+    h4d.dispose();
+  }
+});
+
+test('M5: upstream write node ALWAYS forces independent verification even when planner passes high_risk=false', async () => {
+  const h = makeHarness({
+    onStart(_id, payload) {
+      return payload.context?.write ? { files_changed: [{ path: 'docs/spec.md', change: 'modified' }] } : null;
+    },
+  });
+  const exec = { agent: h.agentMap.get('dag-session') };
+  try {
+    const sub = await h.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', high_risk: false, task: '编写下游依赖的接口规范 docs/spec.md', acceptance, write: true, scope: ['docs/spec.md'] },
+        { id: 'B', depends_on: ['A'], task: '按规范实现业务代码 src/b.mjs', acceptance, write: true, scope: ['src/b.mjs'] },
+      ],
+    }, exec);
+    assert.equal(h.starts[0].payload.context.routing?.high_risk, true, '作为下游前置的写节点即使传 high_risk=false 也必须强制 high_risk=true');
+    await h.finishJob(sub.dispatched[0].job_id, {
+      files_changed: [{ path: 'docs/spec.md', change: 'modified' }],
+    });
+    assert.equal(h.starts.some(s => s.payload.context?.verification_of === sub.dispatched[0].job_id), true, '上游写节点必须触发独立核验，不能 riskTier 跳过');
+    assert.equal(h.starts.some(s => s.payload.context.routing?.dag_node_id === 'B'), false, '核验未完成前绝不能自动派出 B');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('M6: offline-completed write node before agent/created recovers and dispatches verification once agent/created fires', async () => {
+  const dir = mkdtempSync(path.join(rootTmp, 'm6-'));
+  const validated = validateDagSubmit({
+    dag_id: 'dag-m6',
+    nodes: [
+      { id: 'A', task: '离线期间完工的上游写单 A', acceptance, write: true, scope: ['src/a.mjs'] },
+      { id: 'B', depends_on: ['A'], task: '等待 A 自动核验通过后的下游单 B', acceptance, write: false },
+    ],
+  });
+  const dag = createDagRecord(validated, { owner: 'm6-sess' });
+  dag.nodes[0].state = 'running';
+  dag.nodes[0].active_job_id = 'JOB-A';
+  dag.nodes[0].job_history = ['JOB-A'];
+  mkdirSync(path.join(dir, 'dags'), { recursive: true });
+  writeJsonAtomic(path.join(dir, 'dags', 'm6-sess.json'), { owner: 'm6-sess', active: dag, archived: [] });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  writeJsonAtomic(path.join(dir, 'auto-verify-since.json'), { since: nowSec - 3600 });
+  const preSeedJobs = [{
+    job_id: 'JOB-A', status: 'completed', execution_status: 'completed', report_status: 'valid',
+    verification_status: 'unreviewed', started_at: nowSec - 30, finished_at: nowSec - 5,
+    cwd: '/work/project', log_dir: '/runner/jobs/JOB-A', sandbox: 'workspace-write', scope: ['src/a.mjs'], scope_paths: ['/work/project/src/a.mjs'],
+    context: { owner: 'm6-sess', write: true, acceptance, task: '离线期间完工的上游写单 A', routing: { dag_id: 'dag-m6', dag_node_id: 'A', high_risk: true } },
+    structured: makeReport(acceptance, { files_changed: ['src/a.mjs'] }),
+    files_changed: [{ path: 'src/a.mjs', change: 'modified' }],
+  }];
+
+  const h = makeHarness({ stateDir: dir, agents: [], preSeedJobs });
+  try {
+    await new Promise(r => setTimeout(r, 80));
+    await h.emitAgentCreated(makeAgent('m6-sess'));
+    const verifyA = h.starts.find(s => s.payload.context?.verification_of === 'JOB-A');
+    assert.ok(verifyA, 'agent/created 后必须为离线完工的上游写单补派独立核验');
+    await h.finishJob(verifyA.jobId);
+    const startB = h.starts.find(s => s.payload.context.routing?.dag_node_id === 'B');
+    assert.ok(startB, '补派核验全 met 通过后必须自动派出下游 B');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('M7: disposed old instance after hot-reload never writes to dags/<owner>.json', async () => {
+  const dir = mkdtempSync(path.join(rootTmp, 'm7-'));
+  const effects = [];
+  const tools = {};
+  const finishWaiters = new Map();
+  const startedJobs = new Map();
+  const jobsService = makeJobsService();
+  const ag = makeAgent('m7-sess');
+  const run = async (_cfg, argv, opts = {}) => {
+    if (argv[0] === 'start') {
+      const payload = JSON.parse(opts.stdin);
+      const id = 'JOB-HOT-1';
+      const rec = {
+        job_id: id, status: 'running', execution_status: 'running', verification_status: 'unreviewed',
+        started_at: Math.floor(Date.now() / 1000), engine: 'codex', cwd: '/work/project', sandbox: 'workspace-write',
+        log_dir: `/runner/${id}`, context: payload.context, scope: ['src/a.mjs'], scope_paths: ['/work/project/src/a.mjs'],
+        files_changed: [{ path: 'src/a.mjs', change: 'modified' }],
+      };
+      startedJobs.set(id, rec);
+      return structuredClone(rec);
+    }
+    if (argv[0] === 'status') {
+      const rec = startedJobs.get(argv[1]);
+      if (rec?.status === 'running' && argv.includes('--wait') && argv[argv.indexOf('--wait') + 1] !== '0') {
+        return new Promise(resolve => {
+          finishWaiters.set(argv[1], () => {
+            const done = {
+              ...rec, status: 'completed', execution_status: 'completed', report_status: 'valid',
+              finished_at: Math.floor(Date.now() / 1000) + 5,
+              structured: makeReport(acceptance, { files_changed: ['src/a.mjs'] }),
+            };
+            startedJobs.set(argv[1], done);
+            resolve(structuredClone(done));
+          });
+        });
+      }
+      return structuredClone(rec);
+    }
+    if (argv[0] === 'list') return { jobs: [...startedJobs.values()], total: startedJobs.size };
+    if (argv[0] === 'repeat-guard') return { status: 'completed', blocks: [], standing: [] };
+    if (argv[0] === 'products') return { status: 'completed', owner: argv[2], paths: [] };
+    return {};
+  };
+  apply({
+    tools: { register(t) { tools[t.name] = t; }, guard() {}, get(n) { return tools[n]; } },
+    logger: { warn() {}, info() {} },
+    on() {},
+    effect(fn) { const c = fn(); if (typeof c === 'function') effects.push(c); },
+    get(k) { return k === 'jobs' ? jobsService : k === 'agents' ? { get: () => ag, list: () => [ag] } : undefined; },
+  }, {
+    stateDir: dir, workspaces: ['/work'], allowHostAccess: true, waitSeconds: 0,
+    autoVerify: { mode: 'flagged', riskTier: true, riskTierSample: 0 },
+    dagDispatch: { enabled: true, maxNodes: 32, maxConcurrency: 4, reconcileIntervalSeconds: 0, queueOverlappingWrites: false },
+  }, run);
+
+  await tools.codex_dag.execute({
+    action: 'submit',
+    nodes: [
+      { id: 'A', task: '热重载前派出的上游写单 A', acceptance, write: true, scope: ['src/a.mjs'] },
+      { id: 'B', depends_on: ['A'], task: '等待 A 核验通过后的下游单 B', acceptance, write: false },
+    ],
+  }, { agent: ag });
+  while (!finishWaiters.has('JOB-HOT-1')) await new Promise(r => setTimeout(r, 10));
+
+  for (const fn of effects.splice(0)) fn();
+  const before = JSON.parse(readFileSync(path.join(dir, 'dags', 'm7-sess.json'), 'utf8'));
+
+  const bg = jobsService.list()[0];
+  finishWaiters.get('JOB-HOT-1')();
+  await bg.done;
+  await new Promise(r => setTimeout(r, 30));
+
+  const afterDoc = JSON.parse(readFileSync(path.join(dir, 'dags', 'm7-sess.json'), 'utf8'));
+  assert.equal(afterDoc.active.revision, before.active.revision, 'disposed 旧实例绝不能再写盘修改 revision');
+  assert.equal(afterDoc.active.nodes[0].state, 'running', 'disposed 旧实例绝不能篡改磁盘上的节点状态');
+});
+
+test('M8: verification fallback keeps active_job_id intact, codex_continue/fallback preserve high_risk, and sync-completed rework advances immediately', async () => {
+  // M8a: 核验单走 fallbackOnFailure 时只更新 verify_job_id，不得破坏 active_job_id，V2 通过后自动派出 B
+  const h8a = makeHarness({ config: { gemini: { command: 'C:\\tools\\agy.exe' }, geminiFallback: true } });
+  const exec8a = { agent: h8a.agentMap.get('dag-session') };
+  try {
+    const sub = await h8a.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', task: '上游写单 A 完成后由 Codex 核验并模拟核验单故障接替', acceptance, write: true, scope: ['src/a.mjs'] },
+        { id: 'B', depends_on: ['A'], task: '等待 A 核验通过后的下游单 B', acceptance, write: false },
+      ],
+    }, exec8a);
+    const jobA = sub.dispatched[0].job_id;
+    await h8a.finishJob(jobA);
+    const verify1 = h8a.starts.find(s => s.payload.context?.verification_of === jobA);
+    h8a.startedJobs.get(verify1.jobId).engine = 'codex';
+    await h8a.finishJob(verify1.jobId, {
+      engine: 'codex', status: 'failed', execution_status: 'failed',
+      error: 'upstream timeout', error_kind: 'upstream_timeout', fallback_safe: true,
+    });
+    const verify2 = h8a.starts.find(s => s.payload.context?.fallback_of === verify1.jobId || s.payload.context?.continuation?.parent_job_id === verify1.jobId);
+    assert.ok(verify2);
+    const stMid = await h8a.tools.codex_dag.execute({ action: 'status' }, exec8a);
+    assert.match(stMid.summary, new RegExp(`A \\| verifying \\| job=${jobA} \\| verify=${verify2.jobId}`), '核验单接替不得覆写 active_job_id');
+    await h8a.finishJob(verify2.jobId);
+    const startB = h8a.starts.find(s => s.payload.context.routing?.dag_node_id === 'B');
+    assert.ok(startB, '接替核验单 V2 全 met 后必须自动派出下游 B');
+  } finally {
+    h8a.dispose();
+  }
+
+  // M8b-1: codex_continue 必须保留 high_risk=true，使返工单自动触发独立核验并自动解锁下游 B
+  const h8b1 = makeHarness();
+  const exec8b1 = { agent: h8b1.agentMap.get('dag-session') };
+  try {
+    const sub = await h8b1.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', task: '实现模块 A 的核心功能并测试通过', acceptance, write: true, scope: ['src/a.mjs'] },
+        { id: 'B', depends_on: ['A'], task: '在 A 返工并通过核验后自动执行的下游 B', acceptance, write: false },
+      ],
+    }, exec8b1);
+    const jobA1 = sub.dispatched[0].job_id;
+    await h8b1.finishJob(jobA1, { status: 'failed', execution_status: 'failed', error: 'fail', error_kind: 'task_failed' });
+    const cont = await h8b1.tools.codex_continue.execute({ job_id: jobA1, resolution: '修复问题后重试' }, exec8b1);
+    const jobA2 = cont.job_id;
+    const startA2 = h8b1.starts.find(s => s.jobId === jobA2);
+    assert.equal(startA2.payload.context.routing?.high_risk, true, 'codex_continue 必须保留 routing.high_risk=true');
+    await h8b1.finishJob(jobA2);
+    const verifyA2 = h8b1.starts.find(s => s.payload.context?.verification_of === jobA2);
+    assert.ok(verifyA2, '返工单 A2 完工后必须自动派出独立核验');
+    await h8b1.finishJob(verifyA2.jobId);
+    assert.ok(h8b1.starts.find(s => s.payload.context.routing?.dag_node_id === 'B'), '返工单核验全 met 后自动解锁并派出 B');
+  } finally {
+    h8b1.dispose();
+  }
+
+  // M8b-2: 同步完工的 codex_continue 返工单不能卡在 running，必须立即推进并派出下游 B
+  let syncRework = false;
+  const h8b2 = makeHarness({
+    onStart(_id, payload) {
+      if (syncRework) {
+        return {
+          status: 'completed', execution_status: 'completed', report_status: 'valid',
+          finished_at: Math.floor(Date.now() / 1000) + 2,
+          structured: makeReport(payload.context.acceptance, { files_changed: [] }),
+        };
+      }
+      return null;
+    },
+  });
+  const exec8b2 = { agent: h8b2.agentMap.get('dag-session') };
+  try {
+    const sub = await h8b2.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'A', task: '执行只读检查单 A 验证同步返工竞态', acceptance, write: false },
+        { id: 'B', depends_on: ['A'], task: '等待 A 返工通过后的下游单 B', acceptance, write: false },
+      ],
+    }, exec8b2);
+    const jobA1 = sub.dispatched[0].job_id;
+    await h8b2.finishJob(jobA1, { status: 'failed', execution_status: 'failed', error: 'err', error_kind: 'task_failed' });
+    syncRework = true;
+    const cont = await h8b2.tools.codex_continue.execute({ job_id: jobA1, resolution: '同步完工的返工轮次' }, exec8b2);
+    assert.equal(cont.status, 'completed');
+    const st = await h8b2.tools.codex_dag.execute({ action: 'status' }, exec8b2);
+    assert.match(st.summary, new RegExp(`A \\| passed \\| job=${cont.job_id}`), '同步完工返工单绝不能卡在 running');
+    assert.ok(h8b2.starts.some(s => s.payload.context.routing?.dag_node_id === 'B'), '同步完工返工单通过后必须自动派出下游 B');
+  } finally {
+    h8b2.dispose();
+  }
+});
+
+test('M9: mergeIntentGate counts paused (and all non-terminal) DAG nodes as unfinished and blocks premature merge', async () => {
+  const repoDir = mkdtempSync(path.join(rootTmp, 'm9-repo-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+  writeFileSync(path.join(repoDir, 'a.txt'), 'init\n');
+  execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+  const dir = mkdtempSync(path.join(rootTmp, 'm9-state-'));
+  const agent = makeAgent('m9-sess', {
+    cwd: repoDir,
+    log: [{ type: 'user/message', time: Date.now() - 1000, data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '把模块 A 和模块 B 都改完再合并' }] } }],
+  });
+  const h = makeHarness({
+    stateDir: dir,
+    agents: [agent],
+    config: {
+      workspaces: [repoDir],
+      worktree: { repos: [repoDir], root: path.join(rootTmp, 'm9-wt'), maxUntracked: 200, perJob: true, maxJobPool: 4 },
+      autoVerify: 'off',
+    },
+  });
+  try {
+    await h.tools.codex_intent.execute({
+      action: 'open', source_utterance: 'u1', quote: '把模块 A 和模块 B 都改完再合并', tag: '模块A和模块B改完',
+    }, { agent });
+    const sub = await h.tools.codex_dag.execute({
+      action: 'submit',
+      intent_id: 'I1',
+      nodes: [
+        { id: 'A', task: '完成 I1 的前半部分改造 A', acceptance, write: true, scope: ['a.txt'] },
+        { id: 'X', task: '独立检查节点 X 失败将导致 B 暂停', acceptance, write: false },
+        { id: 'B', depends_on: ['A', 'X'], task: '完成 I1 的后半部分改造 B', acceptance, write: true, scope: ['b.txt'] },
+      ],
+    }, { agent });
+    const jobA = sub.dispatched.find(d => d.node_id === 'A').job_id;
+    const jobX = sub.dispatched.find(d => d.node_id === 'X').job_id;
+    await h.finishJob(jobX, { status: 'failed', execution_status: 'failed', error: 'check failed', error_kind: 'task_failed' });
+    await h.finishJob(jobA, { files_changed: [{ path: 'a.txt', change: 'modified' }] });
+
+    const rev = await h.tools.codex_review.execute({
+      job_id: jobA,
+      status: 'verified',
+      criteria: acceptance.map((_, i) => ({ index: i + 1, status: 'met', evidence: '核验 A 通过' })),
+    }, { agent });
+    assert.match(rev.next ?? '', /目的 I1 在活跃 DAG 中还有.*节点（.*B.*），暂不合并回 main/, 'paused 节点 B 必须拦住目的 I1 合并');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('M10: reconcileDagForOwner re-validates dag_id after await and read-only dagStore.load never mutates disk', async () => {
+  // M10a: 跨 await 校验 dag_id，防止旧图对账串写新图同名节点 A 并误派 B
+  const dirA = mkdtempSync(path.join(rootTmp, 'm10a-'));
+  const agA = makeAgent('m10a-sess');
+  const v1 = validateDagSubmit({
+    dag_id: 'dag-old',
+    nodes: [{ id: 'A', task: '旧图 dag-old 的节点 A 任务', acceptance, write: false }],
+  });
+  const dag1 = createDagRecord(v1, { owner: 'm10a-sess' });
+  dag1.nodes[0].state = 'running';
+  dag1.nodes[0].active_job_id = 'JOB-OLD';
+  dag1.nodes[0].job_history = ['JOB-OLD'];
+  mkdirSync(path.join(dirA, 'dags'), { recursive: true });
+  writeJsonAtomic(path.join(dirA, 'dags', 'm10a-sess.json'), { owner: 'm10a-sess', active: dag1, archived: [] });
+
+  let swapped = false;
+  const hA = makeHarness({
+    stateDir: dirA,
+    agents: [agA],
+    preSeedJobs: [{
+      job_id: 'JOB-OLD', status: 'completed', execution_status: 'completed', report_status: 'valid',
+      started_at: Math.floor(Date.now() / 1000) - 20, finished_at: Math.floor(Date.now() / 1000) - 5,
+      cwd: '/work/project', context: { owner: 'm10a-sess', write: false, acceptance, task: '旧图任务' },
+      structured: makeReport(acceptance, { files_changed: [] }), files_changed: [],
+    }],
+    async onStatus(id, _argv, jobs) {
+      if (id !== 'JOB-OLD') return undefined;
+      if (!swapped) {
+        swapped = true;
+        const v2 = validateDagSubmit({
+          dag_id: 'dag-new',
+          nodes: [
+            { id: 'PRE', task: '新图的前置门禁任务 PRE（尚未完成）', acceptance, write: false },
+            { id: 'A', depends_on: ['PRE'], task: '新图 dag-new 的节点 A（依赖 PRE，绝不能直接通过）', acceptance, write: false },
+            { id: 'B', depends_on: ['A'], task: '新图 dag-new 的下游写单 B', acceptance, write: true, scope: ['src/b.mjs'] },
+          ],
+        });
+        const d2 = createDagRecord(v2, { owner: 'm10a-sess' });
+        writeJsonAtomic(path.join(dirA, 'dags', 'm10a-sess.json'), { owner: 'm10a-sess', active: d2, archived: [dag1] });
+      }
+      return jobs.get(id);
+    },
+  });
+  try {
+    await new Promise(r => setTimeout(r, 100));
+    const st = await hA.tools.codex_dag.execute({ action: 'status' }, { agent: agA });
+    assert.equal(st.dag_id, 'dag-new');
+    assert.doesNotMatch(st.summary, /A \| passed \| job=JOB-OLD/, '旧图对账绝不能串写新图的同名节点 A');
+    assert.equal(hA.starts.some(s => s.payload.context.routing?.dag_id === 'dag-new' && s.payload.context.routing?.dag_node_id === 'B'), false, '绝不能绕过 PRE 误派新图下游 B');
+  } finally {
+    hA.dispose();
+  }
+
+  // M10b: 无锁只读 load() / pendingNodesForIntent() 绝不能写盘、删旧文件或递增 revision
+  const dirB = mkdtempSync(path.join(rootTmp, 'm10b-'));
+  const dagB = createDagRecord(validateDagSubmit({
+    dag_id: 'dag-m10b',
+    nodes: [{ id: 'A', task: '交接前 S1 提交的任务节点 A', acceptance, write: false }],
+  }), { owner: 'sess-old' });
+  mkdirSync(path.join(dirB, 'dags'), { recursive: true });
+  writeJsonAtomic(path.join(dirB, 'dags', 'sess-old.json'), { owner: 'sess-old', active: dagB, archived: [] });
+  writeJsonAtomic(path.join(dirB, 'handover.json'), {
+    links: { 'sess-new': { from: 'sess-old', at: new Date().toISOString() } },
+  });
+  const store = createDagStore({ directory: dirB, aliases: createAliases(dirB) });
+  store.pendingNodesForIntent('sess-new', 'I1');
+  assert.equal(existsSync(path.join(dirB, 'dags', 'sess-old.json')), true, '无锁只读查询不得删除旧文件');
+  assert.equal(existsSync(path.join(dirB, 'dags', 'sess-new.json')), false, '无锁只读查询不得写盘创建新文件');
+  const diskOld = JSON.parse(readFileSync(path.join(dirB, 'dags', 'sess-old.json'), 'utf8'));
+  assert.equal(diskOld.active.revision, 1, '无锁只读查询不得递增 revision');
+});
+
+test('S2: validateDagSubmit rejects Object.prototype property names like __proto__, constructor, toString as node IDs', () => {
+  for (const badId of ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty', 'prototype']) {
+    assert.throws(
+      () => validateDagSubmit({
+        nodes: [{ id: badId, task: `尝试使用原型键 ${badId} 作为节点 ID`, acceptance, write: false }],
+      }),
+      /保留关键字|无效/,
+      `节点 ID ${badId} 必须被拒绝`,
+    );
   }
 });

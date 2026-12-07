@@ -21,13 +21,13 @@ export const DAG_DISPATCH_DEFAULTS = {
 
 export const DISPATCH_GRACE_MS = 30_000;
 const MAX_ARCHIVED_DAGS = 5;
+const RESERVED_NODE_IDS = new Set(['__proto__', 'prototype', 'constructor']);
 const DAG_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
 const JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 export const ACTIVE_DAG_STATUSES = new Set(['active', 'paused']);
 export const TERMINAL_NODE_STATES = new Set(['passed', 'cancelled']);
-export const PENDING_INTENT_NODE_STATES = new Set(['pending', 'ready', 'dispatching']);
 export const UNFINISHED_GOAL_NODE_STATES = new Set(['pending', 'ready', 'dispatching', 'running', 'verifying', 'awaiting_review', 'failed', 'paused']);
 
 export function normalizeDagDispatch(raw, unknownConfig = [], logger = null) {
@@ -274,6 +274,9 @@ export function validateDagSubmit(args, { maxNodes = 32, allowHostAccess = false
     if (typeof raw.id !== 'string' || !NODE_ID_RE.test(raw.id)) {
       throw new Error(`codex_dag(submit): 第 ${i + 1} 个节点的 id 无效（须匹配 [A-Za-z0-9][A-Za-z0-9_-]{0,47}）。`);
     }
+    if (RESERVED_NODE_IDS.has(raw.id) || Object.prototype.hasOwnProperty.call(Object.prototype, raw.id)) {
+      throw new Error(`codex_dag(submit): 节点 id 不能使用保留关键字：${raw.id}。`);
+    }
     if (seenIds.has(raw.id)) {
       throw new Error(`codex_dag(submit): 节点 id 重复：${raw.id}。`);
     }
@@ -354,10 +357,10 @@ export function validateDagSubmit(args, { maxNodes = 32, allowHostAccess = false
   }
   const topoOrder = alg.topsort(graph);
 
-  // 作为下游前置条件的写节点，默认不享受风险分级跳过核验（除非显式 high_risk: false）。
+  // M5：作为下游前置条件的写节点一律强制独立核验，规划端传 high_risk=false 也不能关掉。
   for (const node of normalizedNodes) {
     const hasDownstream = (graph.successors(node.id) ?? []).length > 0;
-    node.force_high_risk = node.high_risk === true || (node.spec.write === true && hasDownstream && node.high_risk !== false);
+    node.force_high_risk = node.high_risk === true || (node.spec.write === true && hasDownstream);
   }
 
   return {
@@ -392,6 +395,7 @@ export function createDagRecord(validated, { owner, now = Date.now() } = {}) {
     last_error: null,
     dispatch_token: null,
     dispatch_attempt_at: null,
+    worktree_settled: false,
     source_has_attention: false,
     updated_at: now,
   }));
@@ -491,10 +495,15 @@ function nodeById(dag, id) {
   return dag?.nodes?.find(n => n.id === id) ?? null;
 }
 
+export function findExecNodeByJobId(dag, jobId) {
+  if (!dag || !jobId) return null;
+  return dag.nodes.find(n => n.active_job_id === jobId ||
+    (Array.isArray(n.job_history) && n.job_history.includes(jobId))) ?? null;
+}
+
 export function findNodeByJobId(dag, jobId) {
   if (!dag || !jobId) return null;
-  return dag.nodes.find(n => n.active_job_id === jobId || n.verify_job_id === jobId ||
-    (Array.isArray(n.job_history) && n.job_history.includes(jobId))) ?? null;
+  return findExecNodeByJobId(dag, jobId) ?? dag.nodes.find(n => n.verify_job_id === jobId) ?? null;
 }
 
 export function findNodeByToken(dag, token) {
@@ -614,6 +623,27 @@ export function recomputeDagStates(dag, now = Date.now()) {
   return dag;
 }
 
+function failNode(dag, node, reason, now = Date.now()) {
+  node.state = 'failed';
+  node.failure_reason = reason;
+  node.blocked_reason = null;
+  node.updated_at = now;
+  const paused = pauseDescendants(dag, node.id, `upstream_failed:${node.id}`, now);
+  recomputeDagStates(dag, now);
+  return { changed: true, paused };
+}
+
+function passNode(dag, node, passReason, now = Date.now()) {
+  node.state = 'passed';
+  node.pass_reason = passReason;
+  node.blocked_reason = null;
+  node.failure_reason = null;
+  node.updated_at = now;
+  const unlocked = unlockUpstreamPausedNodes(dag, node.id, now);
+  recomputeDagStates(dag, now);
+  return { changed: true, unlocked };
+}
+
 export function applyExecutionSettled(dag, nodeId, job, {
   settled = null,
   autoVerifyMode = 'flagged',
@@ -624,12 +654,31 @@ export function applyExecutionSettled(dag, nodeId, job, {
 } = {}) {
   const node = nodeById(dag, nodeId);
   if (!node) return { changed: false };
+  // M4a：终态节点（cancelled）绝不复活
+  if (node.state === 'cancelled') {
+    return { changed: false, ignored: 'terminal_cancelled' };
+  }
+  const parentId = job?.context?.continuation?.parent_job_id ?? job?.parent_job_id ?? null;
+  // M8b：同步完工的新返工轮次可能在 onDagContinuationStarted 之前到达，按父子链认领为新轮次
+  const isNewContinuation = Boolean(
+    job?.job_id && node.active_job_id && node.active_job_id !== job.job_id &&
+    !node.job_history.includes(job.job_id) && parentId &&
+    (parentId === node.active_job_id || node.job_history.includes(parentId)),
+  );
   // 忽略已被后续返工轮次替代的旧 job
-  if (node.active_job_id && job?.job_id && node.active_job_id !== job.job_id) {
+  if (node.active_job_id && job?.job_id && node.active_job_id !== job.job_id && !isNewContinuation) {
     return { changed: false, ignored: 'superseded_job' };
   }
-  if (node.state === 'passed' && node.active_job_id === job?.job_id) {
-    return { changed: false, ignored: 'already_passed' };
+  // M4a / M4d：同一轮次已过执行结算态（verifying / awaiting_review / passed / failed）后，重放事件不得回退或破坏状态
+  if (!isNewContinuation && node.active_job_id === job?.job_id &&
+      ['verifying', 'awaiting_review', 'passed', 'failed'].includes(node.state)) {
+    return { changed: false, ignored: node.state === 'passed' ? 'already_passed' : 'already_settled' };
+  }
+  if (isNewContinuation) {
+    node.verify_job_id = null;
+    node.verify_status = null;
+    node.reviewed_status = null;
+    node.worktree_settled = false;
   }
   if (job?.job_id) {
     node.active_job_id = job.job_id;
@@ -648,46 +697,42 @@ export function applyExecutionSettled(dag, nodeId, job, {
     return { changed: true, paused };
   }
   if (status === 'failed') {
-    // 若 fallbackOnFailure 已派出接替单，节点保持 running 等接替单（由 onDagContinuationStarted 接管）
     if (job?.fallback?.job_id) {
       return applyContinuationStarted(dag, job.job_id, job.fallback.job_id, now);
     }
-    node.state = 'failed';
-    node.failure_reason = String(job?.error_kind || job?.error || 'execution_failed');
-    const paused = pauseDescendants(dag, node.id, `upstream_failed:${node.id}`, now);
-    recomputeDagStates(dag, now);
-    return { changed: true, paused };
+    return failNode(dag, node, String(job?.error_kind || job?.error || 'execution_failed'), now);
   }
   if (status !== 'completed') {
     return { changed: false };
   }
 
-  // 防护 §4.1 #4：并回冲突 / 提交错误 / 合并错误 / 自动解冲突进行中，绝不放行下游！
+  // 防护 §4.1 #4 / M3：并回冲突 / 提交错误 / 合并错误 / 保留槽位 / 自动解冲突进行中，绝不放行下游！
   const settleBlocked = Boolean(hasWorktreeConflict) || Boolean(hasActiveAutoResolve) ||
     settled?.skipAutoVerify === true || Boolean(settled?.autoResolveTrigger) || Boolean(settled?.autoResolveFailure) ||
     Boolean(job?.worktree_commit_error) || Boolean(job?.needs_manual_review) ||
     (typeof settled?.line === 'string' && settled.line.includes('并回出错'));
   if (settleBlocked) {
-    node.state = 'failed';
-    node.failure_reason = hasActiveAutoResolve || settled?.autoResolveTrigger
+    node.worktree_settled = false;
+    const reason = hasActiveAutoResolve || settled?.autoResolveTrigger
       ? 'worktree_conflict_auto_resolving'
       : (job?.worktree_commit_error ? 'worktree_commit_error' : 'worktree_conflict');
-    const paused = pauseDescendants(dag, node.id, `upstream_failed:${node.id}`, now);
-    recomputeDagStates(dag, now);
-    return { changed: true, paused };
+    return failNode(dag, node, reason, now);
   }
+  node.worktree_settled = true;
 
   const report = job?.report ?? job?.structured;
   if (job?.report_status === 'invalid' || job?.report_status === 'missing' || !validReport(report)) {
-    node.state = 'failed';
-    node.failure_reason = `invalid_report:${job?.report_status ?? 'malformed'}`;
-    const paused = pauseDescendants(dag, node.id, `upstream_failed:${node.id}`, now);
-    recomputeDagStates(dag, now);
-    return { changed: true, paused };
+    return failNode(dag, node, `invalid_report:${job?.report_status ?? 'malformed'}`, now);
   }
 
   const attention = hasSourceAttention(job, outOfScopeFn);
   node.source_has_attention = attention;
+
+  // 若此前核验单已全 met 到达且在等待执行单并回结算（M3a 乱序），并回干净且原单干净时直接通过
+  if (node.verify_status === 'passed_awaiting_settle' && !attention && !job?.auto_verify?.job_id) {
+    node.verify_status = 'passed';
+    return passNode(dag, node, 'verify_passed', now);
+  }
 
   // 若已自动派出独立核验单，进入 verifying 等待核验结果
   if (job?.auto_verify?.job_id) {
@@ -703,13 +748,7 @@ export function applyExecutionSettled(dag, nodeId, job, {
   // 低风险分级跳过核验（仅当未标 force_high_risk、全局 autoVerify 未关闭且原单干净）
   if (job?.auto_verify?.risk_tier_skipped === true) {
     if (!node.force_high_risk && autoVerifyMode !== 'off' && !attention) {
-      node.state = 'passed';
-      node.pass_reason = 'risk_tier_skipped';
-      node.blocked_reason = null;
-      node.failure_reason = null;
-      const unlocked = unlockUpstreamPausedNodes(dag, node.id, now);
-      recomputeDagStates(dag, now);
-      return { changed: true, unlocked };
+      return passNode(dag, node, 'risk_tier_skipped', now);
     }
     node.state = 'awaiting_review';
     node.blocked_reason = 'awaiting_review';
@@ -720,43 +759,19 @@ export function applyExecutionSettled(dag, nodeId, job, {
   // 只读单：无 must_verify、无自标问题/阻塞即直接放行；有 flagged/blocker 则暂停下游
   if (node.spec.write === false) {
     const hasHardFlag = flaggedCriteria(job).length > 0 || (Array.isArray(report?.blockers) && report.blockers.length > 0);
-    if (hasHardFlag) {
-      node.state = 'failed';
-      node.failure_reason = 'readonly_flagged_or_blocked';
-      const paused = pauseDescendants(dag, node.id, `upstream_failed:${node.id}`, now);
-      recomputeDagStates(dag, now);
-      return { changed: true, paused };
-    }
-    if (Array.isArray(node.spec.must_verify) && node.spec.must_verify.length > 0) {
+    if (hasHardFlag) return failNode(dag, node, 'readonly_flagged_or_blocked', now);
+    if ((Array.isArray(node.spec.must_verify) && node.spec.must_verify.length > 0) || attention) {
       node.state = 'awaiting_review';
       node.blocked_reason = 'awaiting_review';
       recomputeDagStates(dag, now);
       return { changed: true };
     }
-    if (attention) {
-      node.state = 'awaiting_review';
-      node.blocked_reason = 'awaiting_review';
-      recomputeDagStates(dag, now);
-      return { changed: true };
-    }
-    node.state = 'passed';
-    node.pass_reason = 'readonly_completed';
-    node.blocked_reason = null;
-    node.failure_reason = null;
-    const unlocked = unlockUpstreamPausedNodes(dag, node.id, now);
-    recomputeDagStates(dag, now);
-    return { changed: true, unlocked };
+    return passNode(dag, node, 'readonly_completed', now);
   }
 
   // 写单但未派出核验单（如 autoVerify=off 或受阻无产物）：fail-closed，不自动放行下游
   const hasHardFlag = flaggedCriteria(job).length > 0 || (Array.isArray(report?.blockers) && report.blockers.length > 0);
-  if (hasHardFlag) {
-    node.state = 'failed';
-    node.failure_reason = 'needs_attention_or_blocked';
-    const paused = pauseDescendants(dag, node.id, `upstream_failed:${node.id}`, now);
-    recomputeDagStates(dag, now);
-    return { changed: true, paused };
-  }
+  if (hasHardFlag) return failNode(dag, node, 'needs_attention_or_blocked', now);
   node.state = 'awaiting_review';
   node.blocked_reason = 'awaiting_review';
   recomputeDagStates(dag, now);
@@ -765,28 +780,46 @@ export function applyExecutionSettled(dag, nodeId, job, {
 
 export function applyVerificationSettled(dag, nodeId, verifyJob, sourceJob, {
   hasActiveAutoResolve = false,
+  hasWorktreeConflict = false,
   outOfScopeFn = null,
   now = Date.now(),
 } = {}) {
   const node = nodeById(dag, nodeId);
   if (!node) return { changed: false };
+  // M4a / M4c：终态（cancelled / passed）、已 failed 或已记 needs_changes 的节点绝不被核验单覆盖
+  if (node.state === 'cancelled') return { changed: false, ignored: 'terminal_cancelled' };
+  if (node.state === 'passed') return { changed: false, ignored: 'already_passed' };
+  if (node.reviewed_status === 'needs_changes' || sourceJob?.verification_status === 'needs_changes') {
+    return { changed: false, ignored: 'review_needs_changes' };
+  }
+  if (node.state === 'failed') return { changed: false, ignored: 'node_already_failed' };
   const targetJobId = verifyJob?.context?.verification_of;
   if (targetJobId && node.active_job_id && targetJobId !== node.active_job_id) {
+    return { changed: false, ignored: 'stale_verification' };
+  }
+  if (node.verify_job_id && verifyJob?.job_id && node.verify_job_id !== verifyJob.job_id) {
     return { changed: false, ignored: 'stale_verification' };
   }
   if (verifyJob?.job_id) node.verify_job_id = verifyJob.job_id;
   node.updated_at = now;
 
+  // M3：任何 worktree 冲突/未并回/保留槽位或活跃自动解冲突均阻断放行
+  if (hasWorktreeConflict || hasActiveAutoResolve) {
+    node.verify_status = hasActiveAutoResolve ? 'blocked_auto_resolve' : 'blocked_worktree';
+    const reason = hasActiveAutoResolve ? 'worktree_conflict_auto_resolving' : 'worktree_conflict';
+    return { ...failNode(dag, node, reason, now), verdict: { ok: false, verifyClean: false, reason } };
+  }
+
   const verdict = isVerifyJobCleanPass(verifyJob, sourceJob, { hasActiveAutoResolve, outOfScopeFn });
   if (verdict.ok) {
-    node.state = 'passed';
-    node.pass_reason = 'verify_passed';
+    // M3a：写单尚未完成执行/并回结算（仍处 running 且 worktree_settled !== true）时，绝不提前放行下游
+    if (node.spec.write === true && node.state === 'running' && node.worktree_settled !== true) {
+      node.verify_status = 'passed_awaiting_settle';
+      node.updated_at = now;
+      return { changed: true, verdict, deferred: 'awaiting_worktree_settle' };
+    }
     node.verify_status = 'passed';
-    node.blocked_reason = null;
-    node.failure_reason = null;
-    const unlocked = unlockUpstreamPausedNodes(dag, node.id, now);
-    recomputeDagStates(dag, now);
-    return { changed: true, unlocked, verdict };
+    return { ...passNode(dag, node, 'verify_passed', now), verdict };
   }
   if (verdict.verifyClean && verdict.reason === 'source_needs_attention') {
     node.state = 'awaiting_review';
@@ -795,45 +828,35 @@ export function applyVerificationSettled(dag, nodeId, verifyJob, sourceJob, {
     recomputeDagStates(dag, now);
     return { changed: true, verdict };
   }
-  if (verdict.reason === 'auto_resolve_active') {
-    node.state = 'failed';
-    node.verify_status = 'blocked_auto_resolve';
-    node.failure_reason = 'worktree_conflict_auto_resolving';
-    const paused = pauseDescendants(dag, node.id, `upstream_failed:${node.id}`, now);
-    recomputeDagStates(dag, now);
-    return { changed: true, paused, verdict };
-  }
-  node.state = 'failed';
   node.verify_status = 'failed';
-  node.failure_reason = verdict.reason;
-  const paused = pauseDescendants(dag, node.id, `upstream_failed:${node.id}`, now);
-  recomputeDagStates(dag, now);
-  return { changed: true, paused, verdict };
+  return { ...failNode(dag, node, verdict.reason, now), verdict };
 }
 
-export function applyReviewRecorded(dag, jobId, status, now = Date.now()) {
-  const node = findNodeByJobId(dag, jobId);
+export function applyReviewRecorded(dag, jobId, status, optsOrNow = {}) {
+  const opts = typeof optsOrNow === 'number' ? { now: optsOrNow } : (optsOrNow ?? {});
+  const { hasWorktreeConflict = false, hasActiveAutoResolve = false, now = Date.now() } = opts;
+  const node = findExecNodeByJobId(dag, jobId);
   const unlocked = [];
   let changed = false;
 
-  if (node && ['verified', 'accepted_deviations'].includes(status)) {
-    // 只有对当前活跃轮次（或历史含该轮次且非已在跑新轮次）结案才转 passed
-    if (!node.active_job_id || node.active_job_id === jobId || !['running', 'dispatching'].includes(node.state)) {
-      node.state = 'passed';
-      node.pass_reason = 'reviewed';
+  // M4a / M4b：cancelled 节点不可复活；非当前活跃轮次（active_job_id !== jobId）的旧复核一律忽略
+  const activeMatch = Boolean(node && node.state !== 'cancelled' && (!node.active_job_id || node.active_job_id === jobId));
+
+  if (activeMatch && ['verified', 'accepted_deviations'].includes(status)) {
+    // M3c：存在 worktree 冲突/未并回/保留槽位或活跃自动解冲突时，codex_review 不得放行下游
+    if (hasWorktreeConflict || hasActiveAutoResolve) {
+      const reason = hasActiveAutoResolve ? 'worktree_conflict_auto_resolving' : 'worktree_conflict';
+      failNode(dag, node, reason, now);
+      changed = true;
+    } else {
       node.reviewed_status = status;
-      node.blocked_reason = null;
-      node.failure_reason = null;
-      node.updated_at = now;
-      unlocked.push(...unlockUpstreamPausedNodes(dag, node.id, now));
+      const res = passNode(dag, node, 'reviewed', now);
+      unlocked.push(...res.unlocked);
       changed = true;
     }
-  } else if (node && status === 'needs_changes') {
-    node.state = 'failed';
+  } else if (activeMatch && status === 'needs_changes') {
     node.reviewed_status = 'needs_changes';
-    node.failure_reason = 'review_needs_changes';
-    node.updated_at = now;
-    pauseDescendants(dag, node.id, `upstream_failed:${node.id}`, now);
+    failNode(dag, node, 'review_needs_changes', now);
     changed = true;
   }
 
@@ -857,18 +880,45 @@ export function applyReviewRecorded(dag, jobId, status, now = Date.now()) {
 
 export function applyContinuationStarted(dag, parentJobId, newJobId, now = Date.now()) {
   if (!dag || !parentJobId || !newJobId) return { changed: false };
-  const node = findNodeByJobId(dag, parentJobId);
+  // M8a：仅匹配执行单（active_job_id / job_history），绝不匹配 verify_job_id
+  const node = findExecNodeByJobId(dag, parentJobId);
   if (!node) return { changed: false };
+  if (node.state === 'cancelled') return { changed: false, ignored: 'terminal_cancelled' };
+  // M8b：若同步完工的返工单已先一步由 applyExecutionSettled 推进到终态/核验态，不得覆写回 running
+  if (node.active_job_id === newJobId && node.job_history.includes(newJobId) && !['running', 'dispatching'].includes(node.state)) {
+    return { changed: false, ignored: 'already_settled', nodeId: node.id };
+  }
   if (!node.job_history.includes(parentJobId)) node.job_history.push(parentJobId);
   if (!node.job_history.includes(newJobId)) node.job_history.push(newJobId);
   node.active_job_id = newJobId;
   node.state = 'running';
   node.verify_job_id = null;
   node.verify_status = null;
+  node.reviewed_status = null;
+  node.worktree_settled = false;
   node.failure_reason = null;
   node.blocked_reason = null;
   node.dispatch_token = null;
   node.dispatch_attempt_at = null;
+  node.updated_at = now;
+  dag.updated_at = now;
+  return { changed: true, nodeId: node.id };
+}
+
+export function applyVerificationFallbackStarted(dag, targetExecJobId, oldVerifyJobId, newVerifyJobId, now = Date.now()) {
+  if (!dag || !newVerifyJobId) return { changed: false };
+  const node = dag.nodes.find(n => (targetExecJobId && n.active_job_id === targetExecJobId) ||
+    (oldVerifyJobId && n.verify_job_id === oldVerifyJobId));
+  if (!node) return { changed: false };
+  if (node.state === 'cancelled' || node.state === 'passed') return { changed: false, ignored: 'terminal' };
+  if (targetExecJobId && node.active_job_id && node.active_job_id !== targetExecJobId) {
+    return { changed: false, ignored: 'stale_verification' };
+  }
+  node.verify_job_id = newVerifyJobId;
+  node.verify_status = 'running';
+  node.state = 'verifying';
+  node.failure_reason = null;
+  node.blocked_reason = null;
   node.updated_at = now;
   dag.updated_at = now;
   return { changed: true, nodeId: node.id };
@@ -1025,7 +1075,9 @@ export function formatDagCompactProgress(dag, { recentlyDispatched = [] } = {}) 
 /**
  * 持久化存储：`<stateDirectory>/dags/<owner>.json`，原子写盘 + 单会话串行内存锁 + 交接别名迁移 + revision 单调递增。
  */
-export function createDagStore({ directory, aliases, logger = null } = {}) {
+const MIGRATED_FROM = Symbol('dagMigratedFrom');
+
+export function createDagStore({ directory, aliases, logger = null, isDisposed = null } = {}) {
   const dagsDir = directory ? path.join(directory, 'dags') : null;
   const locks = new Map();
   const activeOwners = new Set();
@@ -1092,22 +1144,23 @@ export function createDagStore({ directory, aliases, logger = null } = {}) {
       const prevDoc = readFileSafe(prevFile);
       if (prevDoc) {
         if (prevDoc.active) prevDoc.active.owner = canon;
-        return {
-          owner: canon,
-          doc: { active: prevDoc.active ?? null, archived: Array.isArray(prevDoc.archived) ? prevDoc.archived : [] },
-          migratedFrom: prevFile,
-        };
+        const doc = { active: prevDoc.active ?? null, archived: Array.isArray(prevDoc.archived) ? prevDoc.archived : [] };
+        doc[MIGRATED_FROM] = prevFile;
+        return { owner: canon, doc, migratedFrom: prevFile };
       }
     }
     return { owner: canon, doc: { active: null, archived: [] }, migratedFrom: null };
   };
 
   const saveDoc = (owner, doc, { expectedRevision, migratedFrom = null } = {}) => {
+    // M7：已卸载旧实例绝不允许写盘
+    if (isDisposed?.()) return doc;
     const canon = canonicalOwner(owner);
     const file = fileFor(canon);
     if (!file) throw new Error('codex_dag: 缺少有效的会话 ID 或插件状态目录，无法持久化 DAG。');
+    const sourceFile = migratedFrom ?? doc?.[MIGRATED_FROM] ?? null;
     if (expectedRevision !== undefined && doc.active) {
-      const currentOnDisk = readFileSafe(file);
+      const currentOnDisk = readFileSafe(file) ?? (sourceFile ? readFileSafe(sourceFile) : null);
       const diskRev = currentOnDisk?.active?.revision;
       if (Number.isFinite(diskRev) && diskRev > expectedRevision) {
         throw new Error(`codex_dag: 检测到并发状态修订冲突（期望 rev ${expectedRevision}，磁盘已为 rev ${diskRev}）。`);
@@ -1120,26 +1173,21 @@ export function createDagStore({ directory, aliases, logger = null } = {}) {
     }
     fs.mkdirSync(dagsDir, { recursive: true });
     writeJsonAtomic(file, { owner: canon, active: doc.active ?? null, archived: (doc.archived ?? []).slice(-MAX_ARCHIVED_DAGS) });
-    if (migratedFrom && migratedFrom !== file) {
-      try { fs.rmSync(migratedFrom, { force: true }); } catch {}
+    if (sourceFile && sourceFile !== file) {
+      try { fs.rmSync(sourceFile, { force: true }); } catch {}
+      if (doc && Object.prototype.hasOwnProperty.call(doc, MIGRATED_FROM)) delete doc[MIGRATED_FROM];
     }
     if (doc.active && ACTIVE_DAG_STATUSES.has(doc.active.status)) {
       activeOwners.add(canon);
     } else {
       activeOwners.delete(canon);
+      for (const prev of aliases?.owners?.(canon) ?? []) activeOwners.delete(prev);
     }
     return doc;
   };
 
-  const load = (owner) => {
-    const { owner: canon, doc, migratedFrom } = loadRawForOwner(owner);
-    if (migratedFrom && canon) {
-      try { saveDoc(canon, doc, { migratedFrom }); } catch (error) {
-        logger?.warn?.(`[codex-conductor] 交接迁移 DAG 到 ${canon} 失败：${error.message}`);
-      }
-    }
-    return doc;
-  };
+  // M10b：纯只读 load() 绝不写盘、绝不删旧文件、绝不递增 revision；交接迁移只在持锁 saveDoc 时落盘。
+  const load = (owner) => loadRawForOwner(owner).doc;
 
   const getActive = (owner) => {
     const doc = load(owner);
@@ -1155,14 +1203,18 @@ export function createDagStore({ directory, aliases, logger = null } = {}) {
   };
 
   /**
-   * 同步检查：该会话活跃 DAG 中归属 intentId 且处于 pending/ready/dispatching 的节点 ID 列表（供 mergeIntentGate 使用）。
+   * M9：同步检查该会话活跃 DAG 中归属 intentId 的全部未终结节点（含 pending/ready/dispatching/running/verifying/awaiting_review/failed/paused），供 mergeIntentGate 使用。
    */
-  const pendingNodesForIntent = (owner, intentId) => {
+  const pendingNodesForIntent = (owner, intentId, jobs = null) => {
     if (!owner || !intentId) return [];
     const active = getActive(owner);
     if (!active) return [];
+    const reviewedIds = Array.isArray(jobs)
+      ? new Set(jobs.filter(j => ['verified', 'accepted_deviations'].includes(j?.verification_status)).map(j => j.job_id))
+      : null;
     return active.nodes
-      .filter(n => n.intent_id === intentId && PENDING_INTENT_NODE_STATES.has(n.state))
+      .filter(n => n.intent_id === intentId && UNFINISHED_GOAL_NODE_STATES.has(n.state) &&
+        !(n.state === 'awaiting_review' && n.active_job_id && reviewedIds?.has(n.active_job_id)))
       .map(n => n.id);
   };
 

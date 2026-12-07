@@ -71,9 +71,9 @@ const {
   DAG_DISPATCH_DEFAULTS, DISPATCH_GRACE_MS, normalizeDagDispatch, buildDagToolSchema,
   validateDagActionKeys, validateDagSubmit, createDagRecord, createDagStore,
   recomputeDagStates, applyExecutionSettled, applyVerificationSettled, applyReviewRecorded,
-  applyContinuationStarted, applyCancelDag, applyResumeDag, classifyDispatchError,
-  findNodeByJobId, findNodeByToken, formatDagStatus, formatDagCompactProgress,
-  ACTIVE_DAG_STATUSES,
+  applyContinuationStarted, applyVerificationFallbackStarted, applyCancelDag, applyResumeDag,
+  classifyDispatchError, findNodeByJobId, findExecNodeByJobId, findNodeByToken,
+  formatDagStatus, formatDagCompactProgress, ACTIVE_DAG_STATUSES,
 } = await import(new URL(`./dag.mjs${reloadQuery}`, import.meta.url));
 export { PS_SYNTAX, normPath, splitCommand, readOnlyCommand, decide };
 
@@ -2504,7 +2504,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const autoResolveStore = createAutoResolveStore(stateDirectory, { logger: ctx.logger });
   const mergeHealthStore = createMergeHealthStore(stateDirectory, { logger: ctx.logger });
   const dagStore = cfg.dagDispatch.enabled
-    ? createDagStore({ directory: stateDirectory, aliases, logger: ctx.logger })
+    ? createDagStore({ directory: stateDirectory, aliases, logger: ctx.logger, isDisposed: () => disposed })
     : null;
   // 进程内互斥表（lockKey -> in-flight Promise）：防止同一目的并发派出多张自动解冲突写单，
   // 并将 onAutoResolveJobFailed 纳入同一临界区避免迟到失败事件与重试派单竞态。
@@ -3738,20 +3738,34 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const task = [previousRoundBrief(source), `Codex 终止类别：${source.error_kind ?? '未知'}。runner 核对没有观察到原任务写入。`,
           ...continuation.answers.map(({ id, answer }) => `已有答复 ${id}：${answer}`), continuation.resolution].filter(Boolean).join('\n\n');
         const agent = context.owner === exec.agent.id ? exec.agent : { id: context.owner };
+        const srcRouting = context?.routing;
+        const fallbackRouting = !context.verification_of && (srcRouting?.high_risk || srcRouting?.dag_id || srcRouting?.dag_node_id)
+          ? {
+            ...(srcRouting.high_risk ? { high_risk: true } : {}),
+            ...(srcRouting.dag_id ? { dag_id: srcRouting.dag_id } : {}),
+            ...(srcRouting.dag_node_id ? { dag_node_id: srcRouting.dag_node_id } : {}),
+          }
+          : undefined;
         const child = await dispatch({
           engine: 'gemini', task, cwd: source.cwd, write: context.write, acceptance: context.acceptance,
           must_verify: context.must_verify, scope: source.scope_paths ?? source.scope ?? [],
           writable_roots: options?.writable_roots ?? [], host_access: sandbox === 'danger-full-access', wait_seconds: 0,
-        }, { agent }, continuation, context.task, context.verification_of, undefined, undefined, { parent: source, fallbackOf: parent, automaticSource: source });
+        }, { agent }, continuation, context.task, context.verification_of, undefined, fallbackRouting, { parent: source, fallbackOf: parent, automaticSource: source });
         if (!child.job_id || unknownState(child)) throw new Error(errorText(child.error ?? child.error_kind ?? child.status));
         if (child.error_kind === 'worker_start_failed') {
           return { receipt: { job_id: child.job_id, engine: 'gemini', status: child.status },
             line: `Gemini 接替任务 ${child.job_id} 未启动：${errorText(child.error)}。可重新查询原任务触发接替。` };
         }
-        if (cfg.dagDispatch.enabled) {
-          await onDagContinuationStarted(context.owner, parent, child.job_id).catch(error => {
-            ctx.logger?.warn?.(`[codex-conductor] DAG 记录接替单失败：${errorText(error)}`);
-          });
+        if (cfg.dagDispatch.enabled && !disposed) {
+          if (context.verification_of) {
+            await onDagVerificationFallbackStarted(context.owner, context.verification_of, parent, child.job_id).catch(error => {
+              ctx.logger?.warn?.(`[codex-conductor] DAG 记录核验接替单失败：${errorText(error)}`);
+            });
+          } else {
+            await onDagContinuationStarted(context.owner, parent, child.job_id, child, exec).catch(error => {
+              ctx.logger?.warn?.(`[codex-conductor] DAG 记录接替单失败：${errorText(error)}`);
+            });
+          }
         }
         return { receipt: { job_id: child.job_id, engine: 'gemini', status: child.status },
           line: `Codex 任务 ${parent} 因 ${source.error_kind ?? '上游失败'} 终止。已转交 Gemini 任务 ${child.job_id}。${waitForJob(child.job_id)}` };
@@ -5606,8 +5620,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // ============================================================================
   // 任务依赖图（DAG）自动派单（受 cfg.dagDispatch.enabled 控制，默认关闭）
   // ============================================================================
-  function dagPendingNodesForIntent(owner, intentId) {
-    return dagStore ? dagStore.pendingNodesForIntent(owner, intentId) : [];
+  function dagPendingNodesForIntent(owner, intentId, jobs = null) {
+    return dagStore ? dagStore.pendingNodesForIntent(owner, intentId, jobs) : [];
   }
   function dagGoalRefusal(owner) {
     return dagStore ? dagStore.goalRefusal(owner) : '';
@@ -5629,8 +5643,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!jobWorktreesFile || !jobId) return false;
     const slot = findSlotByJob(jobId);
     if (!slot) return false;
-    if (['conflict', 'merge_error', 'merge_blocked'].includes(slot.status)) return true;
-    return slot.status === 'retained' && ['commit_error', 'unexpected_deletions', 'conflict'].includes(slot.retained_reason);
+    // M3：fail-closed——凡该单槽位未进入 idle 或已并回的 verifying（含 in_use/start_unconfirmed/conflict/merge_error/merge_blocked/全部 retained），一律视为未干净并回
+    if (!['idle', 'verifying'].includes(slot.status)) return true;
+    if (slot.status === 'verifying' && !['merged', 'nothing'].includes(slot.merge_status)) return true;
+    return false;
+  }
+  function jobDagMeta(job) {
+    const ctx = job?.context;
+    const routing = ctx?.routing;
+    return {
+      dagId: ctx?.dag_id ?? routing?.dag_id ?? null,
+      nodeId: ctx?.dag_node_id ?? routing?.dag_node_id ?? null,
+      dispatchToken: ctx?.dag_dispatch_token ?? routing?.dag_dispatch_token ?? null,
+    };
   }
   function resolveDagAgent(owner, exec) {
     const canon = dagStore?.canonicalOwner(owner) ?? owner;
@@ -5786,6 +5811,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       });
 
       if (claimed.done) return { dispatched, dag: claimed.dag ?? dagStore.getActive(owner) };
+      // M7：Phase 1 放锁后、Phase 2 派单前再次确认未卸载
+      if (disposed) return { dispatched, dag: null };
 
       // Phase 2（无锁执行 I/O）：通过 runTool.execute 走完整现有派单与护栏管线。
       const runArgs = {
@@ -5816,15 +5843,43 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
 
       // Phase 3（持锁提交）：按 dispatch_token 核对并落盘结果；若同步返回终态，就地推进状态机。
       const commitOutcome = await dagStore.withLock(owner, () => {
+        if (disposed) return { continueLoop: false, dag: null };
         const doc = dagStore.load(owner);
         const dag = doc.active;
         if (!dag || dag.dag_id !== claimed.dagId) return { continueLoop: false, dag };
         const node = dag.nodes.find(n => n.id === claimed.nodeId);
         if (!node) return { continueLoop: false, dag };
-        // 若期间已被回调或取消改写，则保持幂等
-        if (node.state !== 'dispatching' || node.dispatch_token !== claimed.dispatchToken) {
+        const tokenMatched = node.state === 'dispatching' && node.dispatch_token === claimed.dispatchToken;
+        // M2：即使并发导致节点偏离 dispatching，只要已拿到真实 job_id，绝不丢弃该 job_id（终态节点仅补记历史，非终态节点强制绑定）
+        if (!tokenMatched) {
           if (!dispatchError && value?.job_id) {
             dispatched.push({ node_id: node.id, job_id: value.job_id, status: value.status });
+            if (node.state === 'cancelled' || node.state === 'passed') {
+              if (!node.job_history.includes(value.job_id)) {
+                node.job_history.push(value.job_id);
+                dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
+              }
+              return { continueLoop: true, dag };
+            }
+            if (node.active_job_id !== value.job_id && !node.job_history.includes(value.job_id)) {
+              node.active_job_id = value.job_id;
+              node.job_history.push(value.job_id);
+              node.dispatch_token = null;
+              node.dispatch_attempt_at = null;
+              node.blocked_reason = null;
+              node.updated_at = Date.now();
+              if (['completed', 'failed', 'cancelled'].includes(value.status)) {
+                applyExecutionSettled(dag, node.id, value, {
+                  autoVerifyMode: cfg.autoVerify.mode,
+                  hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, node.intent_id),
+                  hasWorktreeConflict: hasWorktreeConflictForJob(value.job_id, null),
+                  outOfScopeFn: jobOutOfScope,
+                });
+              } else {
+                node.state = 'running';
+              }
+              dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
+            }
           }
           return { continueLoop: true, dag };
         }
@@ -5895,7 +5950,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   }
 
   async function onDagJobSettled(rawOwner, completed, settled, exec, reviewSource) {
-    if (!dagStore || !completed?.job_id) return completed;
+    if (!dagStore || disposed || !completed?.job_id) return completed;
     const owner = dagStore.canonicalOwner(rawOwner ?? completed.context?.owner ?? exec?.agent?.id);
     if (!owner) return completed;
     const isVerify = Boolean(completed.context?.verification_of);
@@ -5903,7 +5958,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (isVerify && !sourceJob) {
       sourceJob = withReport(await conductor.waitJob(completed.context.verification_of, 0, exec?.signal).catch(() => null));
     }
+    if (disposed) return completed;
     const update = await dagStore.withLock(owner, () => {
+      if (disposed) return { matched: false };
       const doc = dagStore.load(owner);
       const dag = doc.active;
       if (!dag || !ACTIVE_DAG_STATUSES.has(dag.status)) return { matched: false };
@@ -5913,20 +5970,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         node = dag.nodes.find(n => n.verify_job_id === completed.job_id) ??
           dag.nodes.find(n => n.active_job_id === targetId || n.job_history.includes(targetId));
       } else {
-        const routing = completed.context?.routing;
-        if (routing?.dag_id === dag.dag_id && routing?.dag_node_id) {
-          node = dag.nodes.find(n => n.id === routing.dag_node_id) ?? null;
+        const meta = jobDagMeta(completed);
+        if (meta.dagId === dag.dag_id && meta.nodeId) {
+          node = dag.nodes.find(n => n.id === meta.nodeId) ?? null;
         }
-        node ??= findNodeByJobId(dag, completed.job_id);
-        if (!node && routing?.dag_dispatch_token) node = findNodeByToken(dag, routing.dag_dispatch_token);
+        node ??= findExecNodeByJobId(dag, completed.job_id);
+        if (!node && meta.dispatchToken) node = findNodeByToken(dag, meta.dispatchToken);
         const parentId = parentOf(completed);
-        if (!node && parentId) node = findNodeByJobId(dag, parentId);
+        if (!node && parentId) node = findExecNodeByJobId(dag, parentId);
       }
       if (!node) return { matched: false };
       const hasAr = hasActiveAutoResolveForIntent(owner, node.intent_id);
       const outcome = isVerify
         ? applyVerificationSettled(dag, node.id, completed, sourceJob, {
           hasActiveAutoResolve: hasAr,
+          hasWorktreeConflict: hasWorktreeConflictForJob(node.active_job_id ?? completed.context.verification_of, null),
           outOfScopeFn: jobOutOfScope,
         })
         : applyExecutionSettled(dag, node.id, completed, {
@@ -5939,7 +5997,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (outcome.changed) dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
       return { matched: true, dag };
     });
-    if (!update.matched) return completed;
+    if (!update.matched || disposed) return completed;
     const tick = await scheduleDagTick(owner, exec, { fromSettled: true });
     const latestDag = tick.dag ?? dagStore.getByIdOrActive(owner, update.dag?.dag_id);
     const progress = formatDagCompactProgress(latestDag, { recentlyDispatched: tick.dispatched });
@@ -5951,32 +6009,57 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     };
   }
 
-  async function onDagContinuationStarted(rawOwner, parentJobId, newJobId) {
-    if (!dagStore || !parentJobId || !newJobId) return;
+  async function onDagContinuationStarted(rawOwner, parentJobId, newJobId, newJob = null, exec = null) {
+    if (!dagStore || disposed || !parentJobId || !newJobId) return;
+    const owner = dagStore.canonicalOwner(rawOwner);
+    if (!owner) return;
+    const res = await dagStore.withLock(owner, () => {
+      if (disposed) return { changed: false };
+      const doc = dagStore.load(owner);
+      const dag = doc.active;
+      if (!dag || !ACTIVE_DAG_STATUSES.has(dag.status)) return { changed: false };
+      const outcome = applyContinuationStarted(dag, parentJobId, newJobId);
+      if (outcome.changed) dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
+      return outcome;
+    });
+    // M8b：若返工单同步返回终态且尚未被 onDagJobSettled 推进（例如刚绑定完 active_job_id），立即补一次结算推进
+    if (!disposed && res?.changed && newJob && ['completed', 'failed', 'cancelled'].includes(newJob.status)) {
+      await onDagJobSettled(owner, newJob, null, exec);
+    }
+  }
+
+  async function onDagVerificationFallbackStarted(rawOwner, targetExecJobId, oldVerifyJobId, newVerifyJobId) {
+    if (!dagStore || disposed || !newVerifyJobId) return;
     const owner = dagStore.canonicalOwner(rawOwner);
     if (!owner) return;
     await dagStore.withLock(owner, () => {
+      if (disposed) return;
       const doc = dagStore.load(owner);
       const dag = doc.active;
       if (!dag || !ACTIVE_DAG_STATUSES.has(dag.status)) return;
-      const res = applyContinuationStarted(dag, parentJobId, newJobId);
+      const res = applyVerificationFallbackStarted(dag, targetExecJobId, oldVerifyJobId, newVerifyJobId);
       if (res.changed) dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
     });
   }
 
   async function onDagReviewRecorded(rawOwner, jobId, status, exec) {
-    if (!dagStore || !jobId) return '';
+    if (!dagStore || disposed || !jobId) return '';
     const owner = dagStore.canonicalOwner(rawOwner);
     if (!owner) return '';
     const res = await dagStore.withLock(owner, () => {
+      if (disposed) return { changed: false };
       const doc = dagStore.load(owner);
       const dag = doc.active;
       if (!dag || !ACTIVE_DAG_STATUSES.has(dag.status)) return { changed: false };
-      const outcome = applyReviewRecorded(dag, jobId, status);
+      const node = findExecNodeByJobId(dag, jobId);
+      const outcome = applyReviewRecorded(dag, jobId, status, {
+        hasWorktreeConflict: hasWorktreeConflictForJob(jobId, null),
+        hasActiveAutoResolve: node ? hasActiveAutoResolveForIntent(owner, node.intent_id) : false,
+      });
       if (outcome.changed) dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
       return { ...outcome, dagId: dag.dag_id };
     });
-    if (!res.changed) return '';
+    if (!res.changed || disposed) return '';
     const tick = await scheduleDagTick(owner, exec);
     const latestDag = tick.dag ?? dagStore.getByIdOrActive(owner, res.dagId);
     return formatDagCompactProgress(latestDag, { recentlyDispatched: tick.dispatched });
@@ -5989,63 +6072,71 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (!owner || aliases.successor(owner)) return;
     const active = dagStore.getActive(owner);
     if (!active || active.status !== 'active') return;
+    const targetDagId = active.dag_id;
     const agent = typeof ownerOrAgent === 'object' && ownerOrAgent?.id === owner
       ? ownerOrAgent
       : ctx.get?.('agents')?.get?.(owner);
+    const agentLoaded = Boolean(agent && Array.isArray(agent?.session?.log));
     const exec = agent ? { agent } : undefined;
 
-    // 1. 认领 dispatching 节点（防护 §4.1 #1：先查 runner 按 dag_dispatch_token 认领，绝不双派）
+    // 1. 认领 dispatching 节点（M1/M2：兼容 runner 平铺 dag_dispatch_token；跳过正在 Phase 2 的会话；找不到时停在 dispatching(dispatch_unconfirmed)，绝不退回 ready 双派）
     const hasDispatching = active.nodes.some(n => n.state === 'dispatching');
-    const needsJobList = hasDispatching || active.nodes.some(n => ['running', 'verifying', 'failed'].includes(n.state));
+    const needsJobList = hasDispatching || active.nodes.some(n => ['running', 'verifying', 'failed', 'awaiting_review'].includes(n.state));
     let sessionList = null;
     if (needsJobList) {
-      const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), limit: 200 }).catch(() => null);
+      const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), limit: HISTORY_PAGE }).catch(() => null);
       if (Array.isArray(page?.jobs)) sessionList = page.jobs;
     }
+    if (disposed) return;
 
     if (hasDispatching && sessionList) {
       await dagStore.withLock(owner, () => {
+        if (disposed || inPhase2Owners.has(owner)) return;
         const doc = dagStore.load(owner);
         const dag = doc.active;
-        if (!dag || dag.status !== 'active') return;
+        if (!dag || dag.dag_id !== targetDagId || dag.status !== 'active') return;
         let changed = false;
         const now = Date.now();
         for (const node of dag.nodes) {
           if (node.state !== 'dispatching') continue;
-          const found = sessionList.find(j =>
-            (node.dispatch_token && j.context?.routing?.dag_dispatch_token === node.dispatch_token) ||
-            (j.context?.routing?.dag_id === dag.dag_id && j.context?.routing?.dag_node_id === node.id && !node.job_history.includes(j.job_id)));
+          const found = sessionList.find(j => {
+            const meta = jobDagMeta(j);
+            return (node.dispatch_token && meta.dispatchToken === node.dispatch_token) ||
+              (meta.dagId === dag.dag_id && meta.nodeId === node.id && !node.job_history.includes(j.job_id));
+          });
           if (found?.job_id) {
             node.active_job_id = found.job_id;
             if (!node.job_history.includes(found.job_id)) node.job_history.push(found.job_id);
             node.state = 'running';
             node.dispatch_token = null;
             node.dispatch_attempt_at = null;
+            node.blocked_reason = null;
             node.updated_at = now;
             changed = true;
           } else if (now - (node.dispatch_attempt_at ?? 0) >= DISPATCH_GRACE_MS) {
-            node.state = 'ready';
-            node.dispatch_token = null;
-            node.dispatch_attempt_at = null;
-            node.blocked_reason = 'reconcile_retry';
-            node.updated_at = now;
-            changed = true;
+            // M1：宁可停在 dispatching(dispatch_unconfirmed) 交规划端处理，绝不超时退回 ready 再次派单
+            if (node.blocked_reason !== 'dispatch_unconfirmed') {
+              node.blocked_reason = 'dispatch_unconfirmed';
+              node.updated_at = now;
+              changed = true;
+            }
           }
         }
         if (changed) dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
       });
     }
 
-    // 2. 用 buildExecJobLineages 对账多轮返工与 fallback 接替链（防护 §4.2 #4）
-    if (sessionList?.length) {
+    // 2. 用 buildExecJobLineages 对账多轮返工与 fallback 接替链（防护 §4.2 #4，M10a 校对 dag_id）
+    if (sessionList?.length && !disposed) {
       const { lineages } = buildExecJobLineages(sessionList);
       await dagStore.withLock(owner, () => {
+        if (disposed) return;
         const doc = dagStore.load(owner);
         const dag = doc.active;
-        if (!dag || dag.status !== 'active') return;
+        if (!dag || dag.dag_id !== targetDagId || dag.status !== 'active') return;
         let changed = false;
         for (const node of dag.nodes) {
-          if (!['running', 'failed', 'verifying'].includes(node.state)) continue;
+          if (!['running', 'failed', 'verifying', 'awaiting_review'].includes(node.state)) continue;
           const knownIds = new Set([...(node.job_history ?? []), ...(node.active_job_id ? [node.active_job_id] : [])]);
           if (!knownIds.size) continue;
           const chain = lineages.find(c => c.some(j => knownIds.has(j.job_id)));
@@ -6059,14 +6150,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       });
     }
 
-    // 3. 主动轮询 running / verifying 节点的真实终态，补跑结算/核验与状态推进（防护 §4.2 #1）
+    // 3. 主动轮询 running / awaiting_review 节点的真实终态，补跑结算/核验与状态推进（防护 §4.2 #1 & M6 & M10a）
     const snapshot = dagStore.getActive(owner);
-    if (!snapshot || snapshot.status !== 'active') return;
+    if (!snapshot || snapshot.dag_id !== targetDagId || snapshot.status !== 'active') return;
     for (const nodeSnap of snapshot.nodes) {
       if (disposed) return;
-      if (nodeSnap.state === 'running' && nodeSnap.active_job_id) {
+      if ((nodeSnap.state === 'running' || nodeSnap.state === 'awaiting_review') && nodeSnap.active_job_id) {
         const job = withReport(await conductor.waitJob(nodeSnap.active_job_id, 0).catch(() => ({ error_kind: 'bridge_error' })));
-        if (unknownState(job)) continue;
+        if (disposed || unknownState(job)) continue;
         if (job.status === 'running') {
           if (agent && !liveBackground(job.job_id, exec, true)) {
             background(job.job_id, exec, finishStatus, `Codex ${job.job_id}`);
@@ -6076,32 +6167,72 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         if (['completed', 'failed', 'cancelled'].includes(job.status)) {
           if (['verified', 'accepted_deviations'].includes(job.verification_status)) {
             await dagStore.withLock(owner, () => {
+              if (disposed) return;
               const doc = dagStore.load(owner);
-              if (!doc.active) return;
-              const r = applyReviewRecorded(doc.active, job.job_id, job.verification_status);
+              if (!doc.active || doc.active.dag_id !== targetDagId || doc.active.status !== 'active') return;
+              const cur = doc.active.nodes.find(n => n.id === nodeSnap.id);
+              if (!cur || cur.active_job_id !== nodeSnap.active_job_id || cur.state === 'cancelled') return;
+              const r = applyReviewRecorded(doc.active, job.job_id, job.verification_status, {
+                hasWorktreeConflict: hasWorktreeConflictForJob(job.job_id, null),
+                hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, cur.intent_id),
+              });
               if (r.changed) dagStore.saveDoc(owner, doc, { expectedRevision: doc.active.revision });
             });
             continue;
           }
           const settled = await settleJobWorktree(job, exec, { fromReconcile: true })
             .catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` }));
-          let enriched = settled?.skipAutoVerify ? job : await withAutoVerification(job, exec, { catchup: false }).catch(() => job);
-          if (!enriched.auto_verify?.job_id && sessionList) {
-            const existingVerify = sessionList
+          const conflictNow = hasWorktreeConflictForJob(job.job_id, settled);
+          const existingVerify = sessionList
+            ? sessionList
               .filter(j => j.context?.verification_of === job.job_id)
-              .sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0))[0];
-            if (existingVerify?.job_id) {
-              enriched = { ...enriched, auto_verify: { job_id: existingVerify.job_id, status: existingVerify.status } };
+              .sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0))[0]
+            : null;
+          // M6：会话尚未加载时，离线完工且需自动核验的写单若无冲突且尚无已有核验单，保持原态等待 agent/created 再补派核验，绝不打死成 awaiting_review！
+          if (!agentLoaded && nodeSnap.spec?.write === true && job.status === 'completed' &&
+              cfg.autoVerify.mode !== 'off' && !conflictNow && !existingVerify?.job_id) {
+            continue;
+          }
+          // 若节点是 awaiting_review（例如此前因瞬时容量满跳过核验或重载遗留），在会话已加载且 autoVerify 开启时补派核验
+          if (nodeSnap.state === 'awaiting_review') {
+            if (!agentLoaded || job.status !== 'completed' || cfg.autoVerify.mode === 'off' || conflictNow) continue;
+            let verifyId = existingVerify?.job_id ?? null;
+            if (!verifyId) {
+              const autoRes = await withAutoVerification(job, exec, { catchup: true }).catch(() => job);
+              verifyId = autoRes?.auto_verify?.job_id ?? null;
             }
+            if (verifyId) {
+              await dagStore.withLock(owner, () => {
+                if (disposed) return;
+                const doc = dagStore.load(owner);
+                if (!doc.active || doc.active.dag_id !== targetDagId || doc.active.status !== 'active') return;
+                const cur = doc.active.nodes.find(n => n.id === nodeSnap.id);
+                if (!cur || cur.state !== 'awaiting_review' || cur.active_job_id !== nodeSnap.active_job_id) return;
+                cur.state = 'verifying';
+                cur.verify_job_id = verifyId;
+                cur.verify_status = 'running';
+                cur.blocked_reason = null;
+                cur.updated_at = Date.now();
+                dagStore.saveDoc(owner, doc, { expectedRevision: doc.active.revision });
+              });
+            }
+            continue;
+          }
+          let enriched = settled?.skipAutoVerify ? job : await withAutoVerification(job, exec, { catchup: false }).catch(() => job);
+          if (!enriched.auto_verify?.job_id && existingVerify?.job_id) {
+            enriched = { ...enriched, auto_verify: { job_id: existingVerify.job_id, status: existingVerify.status } };
           }
           await dagStore.withLock(owner, () => {
+            if (disposed) return;
             const doc = dagStore.load(owner);
-            if (!doc.active) return;
+            if (!doc.active || doc.active.dag_id !== targetDagId || doc.active.status !== 'active') return;
+            const cur = doc.active.nodes.find(n => n.id === nodeSnap.id);
+            if (!cur || cur.state !== nodeSnap.state || cur.active_job_id !== nodeSnap.active_job_id) return;
             const r = applyExecutionSettled(doc.active, nodeSnap.id, enriched, {
               settled,
               autoVerifyMode: cfg.autoVerify.mode,
-              hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, nodeSnap.intent_id),
-              hasWorktreeConflict: hasWorktreeConflictForJob(job.job_id, settled),
+              hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, cur.intent_id),
+              hasWorktreeConflict: conflictNow,
               outOfScopeFn: jobOutOfScope,
             });
             if (r.changed) dagStore.saveDoc(owner, doc, { expectedRevision: doc.active.revision });
@@ -6110,14 +6241,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     }
 
-    // 紧接着检查 verifying 节点（含刚从离线 completed 转入 verifying 且已有离线核验完工的节点）
+    // 紧接着检查 verifying 节点（含刚从离线 completed / awaiting_review 转入 verifying 且已有离线核验完工的节点）
     const afterExec = dagStore.getActive(owner);
-    if (!afterExec || afterExec.status !== 'active') return;
+    if (!afterExec || afterExec.dag_id !== targetDagId || afterExec.status !== 'active') return;
     for (const nodeSnap of afterExec.nodes) {
       if (disposed) return;
       if (nodeSnap.state === 'verifying' && nodeSnap.verify_job_id) {
         const vJob = withReport(await conductor.waitJob(nodeSnap.verify_job_id, 0).catch(() => ({ error_kind: 'bridge_error' })));
-        if (unknownState(vJob)) continue;
+        if (disposed || unknownState(vJob)) continue;
         if (vJob.status === 'running') {
           if (agent && !liveBackground(vJob.job_id, exec, true)) {
             background(vJob.job_id, exec, finishStatus, `Codex ${vJob.job_id}`);
@@ -6129,10 +6260,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             ? withReport(await conductor.waitJob(nodeSnap.active_job_id, 0).catch(() => null))
             : null;
           await dagStore.withLock(owner, () => {
+            if (disposed) return;
             const doc = dagStore.load(owner);
-            if (!doc.active) return;
+            if (!doc.active || doc.active.dag_id !== targetDagId || doc.active.status !== 'active') return;
+            const cur = doc.active.nodes.find(n => n.id === nodeSnap.id);
+            if (!cur || cur.state !== 'verifying' || cur.verify_job_id !== nodeSnap.verify_job_id ||
+                cur.active_job_id !== nodeSnap.active_job_id) return;
             const r = applyVerificationSettled(doc.active, nodeSnap.id, vJob, srcJob, {
-              hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, nodeSnap.intent_id),
+              hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, cur.intent_id),
+              hasWorktreeConflict: hasWorktreeConflictForJob(cur.active_job_id, null),
               outOfScopeFn: jobOutOfScope,
             });
             if (r.changed) dagStore.saveDoc(owner, doc, { expectedRevision: doc.active.revision });
@@ -6141,7 +6277,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     }
 
-    await scheduleDagTick(owner, exec);
+    if (!disposed) await scheduleDagTick(owner, exec);
   }
 
   let dagReconcileInFlight = false;
@@ -6200,6 +6336,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             summary: formatDagStatus(dag, { verbose: args.verbose === true, nodeIds: args.node_ids }),
           };
         }
+        if (disposed) throw new Error('codex_dag: 插件实例已卸载，请重试。');
         if (action === 'submit') {
           const validated = validateDagSubmit(args, {
             maxNodes: cfg.dagDispatch.maxNodes,
@@ -6230,6 +6367,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             }
           }
           await dagStore.withLock(owner, () => {
+            if (disposed) throw new Error('codex_dag: 插件实例已卸载，请重试。');
             const doc = dagStore.load(owner);
             if (doc.active && ACTIVE_DAG_STATUSES.has(doc.active.status)) {
               throw new Error(
@@ -7358,9 +7496,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const thread = engine === 'codex' ? await continuationThread(plan, args, exec?.signal) : null;
         if (thread?.mode === 'fresh') delete plan.args.resume;
         const parentIntentId = intentStore.resolveJobIntentId(owner, source, { aliases });
+        const srcRouting = source.context?.routing;
         const continueBaseRouting = {
           ...(routingOf(thread, verifyPrevious ? args.verify_previous : undefined) ?? {}),
           ...(parentIntentId ? { intent_id: parentIntentId } : {}),
+          ...(srcRouting?.high_risk ? { high_risk: true } : {}),
+          ...(srcRouting?.dag_id ? { dag_id: srcRouting.dag_id } : {}),
+          ...(srcRouting?.dag_node_id ? { dag_node_id: srcRouting.dag_node_id } : {}),
         };
         const route = retainThreadModel(plan.args, engine === 'codex' && engine === sourceEngine ? source : undefined,
           Object.keys(continueBaseRouting).length ? continueBaseRouting : undefined);
@@ -7369,8 +7511,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           acceptance_needs: args.acceptance_needs, expect_blocked: args.expect_blocked,
           ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}) },
           exec, plan.continuation, plan.task, undefined, undefined, route.routing, { parent: source, quotaTakeover: quotaSwitch });
-        if (cfg.dagDispatch.enabled && value?.job_id) {
-          await onDagContinuationStarted(owner, source.job_id, value.job_id).catch(error => {
+        if (cfg.dagDispatch.enabled && !disposed && value?.job_id) {
+          await onDagContinuationStarted(owner, source.job_id, value.job_id, value, exec).catch(error => {
             ctx.logger?.warn?.(`[codex-conductor] DAG 绑定返工单失败：${errorText(error)}`);
           });
         }
@@ -11194,9 +11336,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (running.length) {
       return `目的 ${cid} 还有单在跑（${running.join('、')}），全部核验通过后自动合并回 ${entry.base_branch}。`;
     }
-    const pendingDagNodes = cfg.dagDispatch.enabled ? dagPendingNodesForIntent(owner, cid) : [];
+    const pendingDagNodes = cfg.dagDispatch.enabled ? dagPendingNodesForIntent(owner, cid, mine) : [];
     if (pendingDagNodes.length) {
-      return `目的 ${cid} 在活跃 DAG 中还有待派节点（${pendingDagNodes.join('、')}），暂不合并回 ${entry.base_branch}。`;
+      return `目的 ${cid} 在活跃 DAG 中还有未完成节点（${pendingDagNodes.join('、')}），暂不合并回 ${entry.base_branch}。`;
     }
 
     // 4. 本目的不能存在失败且尚未被后续成功续接单替代的写单（复用 intent.mjs 续接链判定）
