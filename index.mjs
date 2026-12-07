@@ -43,7 +43,7 @@ const {
   repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
   acquireJobWorktree, auditIntentCommits, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, BROKEN_SLOT_VERIFY_CACHE_TTL_MS,
   checkSharedIgnoredScope, checkSlotOwnership, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, countSlotFilesUpTo, diffMainCheckoutSnapshots, ensureIntentBranch,
-  findCrossRepoMainCheckoutWrite, findJunctionEscapes, formatOwnershipBlock, getRawFs, gitRun, intentBranchName, isDotGitConfirmedMissing, isMainCheckoutInspectionTask, isOrphanRegisteredSlot, jobWorktreeStatus,
+  findCrossRepoMainCheckoutWrite, findJunctionEscapes, formatOwnershipBlock, getRawFs, gitRun, intentBranchName, isDotGitConfirmedMissing, isOrphanRegisteredSlot, jobWorktreeStatus,
   listIntentBranches, listRegisteredJobWorktrees, mergeIntentToMain, mergeJobToConv, mergeJobToIntent,
   pruneStaleJunctions, rawFs, rawFsp, rawFsStatus, readSlotOwnerMarker, realPathKey, recycleJobWorktree, removeSlotOwnerMarker, resolveRealPath, sameRealPath,
   slotState, snapshotMainCheckouts, syncIgnored, verifyBrokenSlotContent, withinReal, writeSlotOwnerMarker,
@@ -2513,11 +2513,27 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const mainCheckoutBeforeSnapshots = new Map();
   const mainCheckoutAuditResults = new Map();
   const pendingMainCheckoutAudits = new Map();
+  const pluginMainHeadAdvances = [];
+  const reportedMainCheckoutChanges = new Map();
   const MAIN_CHECKOUT_AUDIT_MAX_ENTRIES = 200;
+  const PLUGIN_HEAD_ADVANCE_MAX_ENTRIES = 200;
+  const PLUGIN_HEAD_ADVANCE_TTL_MS = 2 * 60 * 60 * 1000;
+  const REPORTED_CHANGE_MAX_ENTRIES = 500;
+  const REPORTED_CHANGE_TTL_MS = 24 * 60 * 60 * 1000;
+
+  function setBoundedMap(map, key, val, max = MAIN_CHECKOUT_AUDIT_MAX_ENTRIES) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
 
   function readMainCheckoutAuditStore() {
     if (!mainCheckoutAuditFile || !existsSync(mainCheckoutAuditFile)) {
-      return { version: 1, before: {}, results: {} };
+      return { version: 1, before: {}, results: {}, headAdvances: [], reportedChanges: {} };
     }
     try {
       const raw = JSON.parse(readFileSync(mainCheckoutAuditFile, 'utf8'));
@@ -2526,10 +2542,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           version: 1,
           before: raw.before && typeof raw.before === 'object' ? raw.before : {},
           results: raw.results && typeof raw.results === 'object' ? raw.results : {},
+          headAdvances: Array.isArray(raw.headAdvances) ? raw.headAdvances : [],
+          reportedChanges: raw.reportedChanges && typeof raw.reportedChanges === 'object' ? raw.reportedChanges : {},
         };
       }
     } catch {}
-    return { version: 1, before: {}, results: {} };
+    return { version: 1, before: {}, results: {}, headAdvances: [], reportedChanges: {} };
   }
 
   function pruneAuditMap(obj, max = MAIN_CHECKOUT_AUDIT_MAX_ENTRIES) {
@@ -2541,6 +2559,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     return out;
   }
 
+  function pruneReportedChangesObj(obj, nowMs = Date.now()) {
+    const out = {};
+    const entriesList = Object.entries(obj || {}).filter(([, ts]) => {
+      const n = Number(ts);
+      return Number.isFinite(n) && (nowMs - n) <= REPORTED_CHANGE_TTL_MS;
+    });
+    for (const [k, v] of entriesList.slice(-REPORTED_CHANGE_MAX_ENTRIES)) out[k] = v;
+    return out;
+  }
+
+  function pruneHeadAdvancesList(list, nowMs = Date.now()) {
+    return (Array.isArray(list) ? list : [])
+      .filter(e => e && typeof e.repoKey === 'string' && e.before && e.after && (nowMs - (Number(e.at) || 0)) <= PLUGIN_HEAD_ADVANCE_TTL_MS)
+      .slice(-PLUGIN_HEAD_ADVANCE_MAX_ENTRIES);
+  }
+
   function writeMainCheckoutAuditStore(data) {
     if (!mainCheckoutAuditFile) return;
     try {
@@ -2549,17 +2583,109 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         version: 1,
         before: pruneAuditMap(data.before || {}),
         results: pruneAuditMap(data.results || {}),
+        headAdvances: pruneHeadAdvancesList(data.headAdvances),
+        reportedChanges: pruneReportedChangesObj(data.reportedChanges),
       });
     } catch {}
   }
 
+  function recordPluginMainHeadAdvance(repo, beforeHead, afterHead) {
+    if (!repo || !beforeHead || !afterHead || beforeHead === afterHead) return;
+    const repoKey = typeof realPathKey === 'function' ? realPathKey(repo) : pathKey(repo);
+    const now = Date.now();
+    const rec = { repoKey, before: beforeHead, after: afterHead, at: now };
+    pluginMainHeadAdvances.push(rec);
+    if (pluginMainHeadAdvances.length > PLUGIN_HEAD_ADVANCE_MAX_ENTRIES) {
+      pluginMainHeadAdvances.splice(0, pluginMainHeadAdvances.length - PLUGIN_HEAD_ADVANCE_MAX_ENTRIES);
+    }
+    if (mainCheckoutAuditFile) {
+      const data = readMainCheckoutAuditStore();
+      data.headAdvances = pruneHeadAdvancesList([...data.headAdvances, rec], now);
+      writeMainCheckoutAuditStore(data);
+    }
+  }
+
+  function isPluginExplainedHeadAdvance(repo, beforeHead, afterHead, persistedAdvances = null) {
+    if (!repo || !beforeHead || !afterHead) return false;
+    if (beforeHead === afterHead) return true;
+    const repoKey = typeof realPathKey === 'function' ? realPathKey(repo) : pathKey(repo);
+    const now = Date.now();
+    const all = pruneHeadAdvancesList([
+      ...pluginMainHeadAdvances,
+      ...(Array.isArray(persistedAdvances) ? persistedAdvances : []),
+    ], now).filter(e => e.repoKey === repoKey);
+    if (!all.length) return false;
+    const nextMap = new Map();
+    for (const edge of all) {
+      if (!nextMap.has(edge.before)) nextMap.set(edge.before, new Set());
+      nextMap.get(edge.before).add(edge.after);
+    }
+    const visited = new Set([beforeHead]);
+    const queue = [beforeHead];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const nxt of nextMap.get(cur) ?? []) {
+        if (nxt === afterHead) return true;
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    return false;
+  }
+
+  function deduplicateMainCheckoutTouched(touched, persistedReported = null) {
+    if (!Array.isArray(touched) || !touched.length) return { filtered: [], newKeys: [] };
+    const now = Date.now();
+    // 清理内存过期条目
+    for (const [k, ts] of reportedMainCheckoutChanges.entries()) {
+      if ((now - ts) > REPORTED_CHANGE_TTL_MS) reportedMainCheckoutChanges.delete(k);
+    }
+    const seenInDisk = pruneReportedChangesObj(persistedReported, now);
+    const isSeen = (sig) => reportedMainCheckoutChanges.has(sig) || Object.hasOwn(seenInDisk, sig);
+    const newKeys = [];
+    const filtered = [];
+
+    for (const item of touched) {
+      const rk = typeof realPathKey === 'function' ? realPathKey(item.repo) : pathKey(item.repo);
+      const newFiles = [];
+      for (const f of Array.isArray(item.files) ? item.files : []) {
+        const sig = `file::${rk}::${f.path}::${f.change}::${f.after_hash ?? 'null'}::${f.after_status ?? ''}`;
+        if (isSeen(sig)) continue;
+        newFiles.push(f);
+        newKeys.push(sig);
+      }
+      let headChanged = Boolean(item.head_changed);
+      if (headChanged) {
+        const sig = `head::${rk}::${item.head_after ?? 'null'}`;
+        if (isSeen(sig)) headChanged = false;
+        else newKeys.push(sig);
+      }
+      let stashChanged = Boolean(item.stash_changed);
+      if (stashChanged) {
+        const sig = `stash::${rk}::${item.stash_after ?? 0}`;
+        if (isSeen(sig)) stashChanged = false;
+        else newKeys.push(sig);
+      }
+      if (headChanged || stashChanged || newFiles.length > 0) {
+        filtered.push({
+          ...item,
+          head_changed: headChanged,
+          stash_changed: stashChanged,
+          files: newFiles,
+        });
+      }
+    }
+    for (const sig of newKeys) {
+      setBoundedMap(reportedMainCheckoutChanges, sig, now, REPORTED_CHANGE_MAX_ENTRIES);
+    }
+    return { filtered, newKeys };
+  }
+
   function saveMainCheckoutBeforeSnapshot(jobId, snapshot) {
     if (!jobId || !snapshot) return;
-    mainCheckoutBeforeSnapshots.set(jobId, snapshot);
-    if (mainCheckoutBeforeSnapshots.size > MAIN_CHECKOUT_AUDIT_MAX_ENTRIES) {
-      const oldest = mainCheckoutBeforeSnapshots.keys().next().value;
-      if (oldest) mainCheckoutBeforeSnapshots.delete(oldest);
-    }
+    setBoundedMap(mainCheckoutBeforeSnapshots, jobId, snapshot, MAIN_CHECKOUT_AUDIT_MAX_ENTRIES);
     if (!mainCheckoutAuditFile) return;
     const data = readMainCheckoutAuditStore();
     data.before[jobId] = snapshot;
@@ -2604,22 +2730,39 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const cached = persisted.results[jobId];
         const touched = Array.isArray(cached?.touched) ? cached.touched : [];
         const entry = { touched, line: formatMainCheckoutTouchedLine(touched) };
-        mainCheckoutAuditResults.set(jobId, entry);
+        setBoundedMap(mainCheckoutAuditResults, jobId, entry, MAIN_CHECKOUT_AUDIT_MAX_ENTRIES);
         return entry;
       }
       const before = mainCheckoutBeforeSnapshots.get(jobId) ?? persisted?.before?.[jobId] ?? null;
       if (!before) return null;
-      const after = await snapshotMainCheckouts(cfg.worktree.repos).catch(() => null);
+      const snapshotRepos = Array.isArray(before.repos) ? before.repos.map(r => r.repo).filter(Boolean) : cfg.worktree.repos;
+      const after = await snapshotMainCheckouts(snapshotRepos, { signal: exec?.signal }).catch(() => null);
       if (!after) return null;
-      const touched = diffMainCheckoutSnapshots(before, after);
+      const rawTouched = diffMainCheckoutSnapshots(before, after);
+      // 过滤完全由插件自身合法合并（mergeIntentToMain / mergeWorktree）解释的 HEAD 变化，避免并发双目的误报。
+      const persistedAfter = mainCheckoutAuditFile ? readMainCheckoutAuditStore() : persisted;
+      const unexplained = [];
+      for (const item of rawTouched) {
+        let headChanged = Boolean(item.head_changed);
+        if (headChanged && isPluginExplainedHeadAdvance(item.repo, item.head_before, item.head_after, persistedAfter?.headAdvances)) {
+          headChanged = false;
+        }
+        if (headChanged || item.stash_changed || (Array.isArray(item.files) && item.files.length > 0)) {
+          unexplained.push({ ...item, head_changed: headChanged });
+        }
+      }
+      // 同一处主检出变化（repo+文件+变化后哈希，或 HEAD/stash 变化）在并发单间只报一次。
+      const { filtered: touched, newKeys } = deduplicateMainCheckoutTouched(unexplained, persistedAfter?.reportedChanges);
       const line = formatMainCheckoutTouchedLine(touched);
       const entry = { touched, line };
-      mainCheckoutAuditResults.set(jobId, entry);
+      setBoundedMap(mainCheckoutAuditResults, jobId, entry, MAIN_CHECKOUT_AUDIT_MAX_ENTRIES);
       mainCheckoutBeforeSnapshots.delete(jobId);
       if (mainCheckoutAuditFile) {
         const nextData = readMainCheckoutAuditStore();
         delete nextData.before[jobId];
         nextData.results[jobId] = { at: new Date().toISOString(), touched };
+        const now = Date.now();
+        for (const sig of newKeys) nextData.reportedChanges[sig] = now;
         writeMainCheckoutAuditStore(nextData);
       }
       if (touched.length) {
@@ -4842,22 +4985,27 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const tool = continuation ? 'codex_continue' : 'codex_run';
     let worktreeLine;
     let placedWorktree;
+    let sharedAuditRepo = null;
     // 没配置 worktree 时不多 await 一拍：派单的调用时序和加载时的自动核验补派有先后约束。
     if (!verificationOf && cfg.worktree.repos.length) {
       const placed = await resolvePerJobBeforePreflight(args, cwd, originalTask, exec?.agent?.id, guard.parent, exec?.signal, tool);
       exec?.signal?.throwIfAborted();
       worktreeLine = placed?.line;
+      sharedAuditRepo = placed?.sharedRepo ?? null;
       if (placed?.worktree) {
         placedWorktree = placed;
         ({ args, cwd, originalTask } = placed);
         // runner 的 routing 只收字符串、数字、布尔和字符串列表，所以拆成三个字段。
         routing = { ...routing, worktree_path: placed.worktree.path, worktree_branch: placed.worktree.branch, worktree_repo: placed.repo };
-      } else if (placed?.parentSlotDeleted) {
-        placedWorktree = placed;
-        ({ args, cwd, originalTask } = placed);
-      } else if (args.write === true) {
-        rejectCrossRepoMainCheckoutWrite(args, cwd, { tool });
-        rejectMainRepoGitWrite(args, null, null, tool, { excludeSharedRepo: placed?.sharedRepo ?? null });
+      } else {
+        if (placed?.parentSlotDeleted) {
+          placedWorktree = placed;
+          ({ args, cwd, originalTask } = placed);
+        }
+        if (args.write === true) {
+          rejectCrossRepoMainCheckoutWrite(args, cwd, { tool });
+          rejectMainRepoGitWrite(args, null, null, tool, { excludeSharedRepo: sharedAuditRepo });
+        }
       }
     }
     // dispatchConsistency（writeContradictions）放行 guard.autoResolve：
@@ -5211,8 +5359,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           args = { ...args, task: `${previousRoundBrief(contParent)}\n\n## 本轮任务（规划端原文）\n${args.task}` };
         }
       }
-      const mainCheckoutBefore = (args.write === true && !verificationOf && cfg.worktree.repos.length && typeof snapshotMainCheckouts === 'function')
-        ? await snapshotMainCheckouts(cfg.worktree.repos).catch(() => null)
+      const auditRepos = sharedAuditRepo
+        ? cfg.worktree.repos.filter(r => !sameRealPath(r, sharedAuditRepo))
+        : cfg.worktree.repos;
+      const mainCheckoutBefore = (args.write === true && !verificationOf && auditRepos.length && typeof snapshotMainCheckouts === 'function')
+        ? await snapshotMainCheckouts(auditRepos, { signal: exec?.signal }).catch(() => null)
         : null;
       const dispatchedAt = Date.now();
       try {
@@ -8561,6 +8712,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       worktreeRoots,
     });
     if (!hit) return;
+    if (hit.reason === 'cwd_encloses_repo') {
+      throw new Error(`${tool}: 写入单未限定 scope 且 cwd（${hit.path}）包含已配置仓库（${hit.repo}）的主检出目录，已拒绝派单，未启动 Codex。` +
+        `要改那个仓，请把 cwd 设为具体目标仓（${hit.repo}）（它会在该仓自己的 worktree 里做、按目的合并）。`);
+    }
     if (hit.reason === 'main_checkout') {
       throw new Error(`${tool}: 写入单的 ${hit.field}（${hit.path}）直接指向已配置仓库 ${hit.repo} 的主检出目录本身` +
         '（而非该仓的对话 worktree/槽位），已拒绝派单，未启动 Codex。' +
@@ -10902,12 +11057,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       return line ? { line, sharedRepo } : (sharedRepo ? { sharedRepo } : undefined);
     }
     if (!rawExistsSync(entry.path)) return { line: `本对话的 worktree ${entry.path} 已不存在，本单在原目录执行；用 codex_worktree 查看。` };
-    if (args.write === false && typeof args.cwd === 'string' && args.cwd.trim() &&
-        withinReal(args.cwd, repo) && isMainCheckoutInspectionTask?.(args.task, args.acceptance)) {
-      return {
-        line: `本只读单明示排查原目录（主检出 ${repo}）状态，保留原 cwd 未重映射到对话 worktree（${entry.path}）。`,
-      };
-    }
     if (args.write === true && !line) {
       entry = await refreshConversationWorktreeLinks(found, owner);
     }
@@ -12026,6 +12175,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         return { result, line };
       }
       if (['merged', 'nothing'].includes(result.status)) {
+        if (result.status === 'merged' && result.before_head && result.commit) {
+          recordPluginMainHeadAdvance(found.entry.repo, result.before_head, result.commit);
+        }
         mergedIntents.add(cid);
         mergedResults?.set(cid, { result, line });
         mergeHealthStore.clearIntentMerge(owner, found.entry.repo, cid, aliases.predecessors(owner));
@@ -12085,6 +12237,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       recordPendingLegacyConv(found.entry.repo, found.entry.branch, true, result.status);
       mergeHealthStore.recordConversationMerge(owner, found.entry, result, line);
     } else if (['merged', 'nothing'].includes(result.status)) {
+      if (result.status === 'merged' && result.before_head && result.commit) {
+        recordPluginMainHeadAdvance(found.entry.repo, result.before_head, result.commit);
+      }
       recordPendingLegacyConv(found.entry.repo, found.entry.branch, false, result.status);
       mergeHealthStore.clearConversationMerge(owner, found.entry.repo, aliases.predecessors(owner));
     }
