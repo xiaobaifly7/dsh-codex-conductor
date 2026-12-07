@@ -11445,10 +11445,15 @@ class PerJobWorktreeTests(unittest.TestCase):
              mock.patch.object(self.runner, "_is_real_directory", side_effect=fake_is_real_dir), \
              mock.patch.object(self.runner, "_read_exclude_links", side_effect=fake_read_exclude):
             roots = self.runner.write_lock_roots(wsl_own, "danger-full-access", [], ctx, [wsl_tool])
+            wsl_sibling = "/mnt/f/Project/MyIgnored/worktrees/dsh-other/tools/b"
+            roots_sibling = self.runner.write_lock_roots(wsl_own, "danger-full-access", [], ctx, [wsl_sibling])
         keys = [self.runner.tree_key(p) for p in roots.values()]
         self.assertNotIn(self.runner.tree_key(wsl_conv), keys,
                          "WSL /mnt/<drive>/ uppercase ignored dir (MyIgnored) must be exempt like JS")
         self.assertIn(self.runner.tree_key(wsl_tool), keys)
+        keys_sibling = [self.runner.tree_key(p) for p in roots_sibling.values()]
+        self.assertIn(self.runner.tree_key(wsl_conv), keys_sibling,
+                      "WSL /mnt/<drive>/ scope escaping into sibling worktree under MyIgnored must still lock conv_wt")
 
     @unittest.skipUnless(os.name == "nt", "Windows 8.3 short path test")
     def test_r2_4a_windows_83_short_worktree_path_vs_long_cwd_detects_junction_escape(self):
