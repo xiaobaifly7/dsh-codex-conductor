@@ -879,7 +879,11 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
   if (hasLockBase) {
     const wtPath = routing.worktree_path;
     const wtReal = resolveRealPath(wtPath);
-    const escapes = findJunctionEscapes(wtPath, [...rawScope, ...rawWritable]);
+    const escapes = findJunctionEscapes(wtPath, [...rawScope, ...rawWritable], {
+      cwd,
+      repo: routing.worktree_repo,
+      lockBase: routing.worktree_lock_base,
+    });
     if (routing.worktree_lock_all === true || escapes.length > 0) {
       const roots = [
         normPath(routing.worktree_lock_base),
@@ -8895,8 +8899,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       relocateArgsPaths(args, cwd, originalTask, convEntry.path, acquired.path);
 
     // 共享被忽略目录 + junction 逃逸检测（第 8 条）：在 syncIgnored 完成后基于槽位实际 links 与 realpath 核对。
-    const sharedHits = await checkSharedIgnoredScope(repo, acquired.path, nextArgs.scope, finalSlot.links ?? []);
-    const junctionEscapes = findJunctionEscapes(acquired.path, [...(nextArgs.scope ?? []), ...(nextArgs.writable_roots ?? [])]);
+    const allLockPaths = [...(nextArgs.scope ?? []), ...(nextArgs.writable_roots ?? [])];
+    const sharedHits = await checkSharedIgnoredScope(repo, acquired.path, nextArgs.scope, finalSlot.links ?? [], {
+      cwd: nextCwd,
+      lockBase: convEntry.path,
+      allPaths: allLockPaths,
+    });
+    const junctionEscapes = findJunctionEscapes(acquired.path, allLockPaths, {
+      cwd: nextCwd,
+      repo,
+      links: finalSlot.links ?? [],
+      lockBase: convEntry.path,
+    });
     const sharedRoots = [...new Set([
       ...sharedHits.map(rel => path.join(repo, ...rel.split('/'))),
       ...junctionEscapes,

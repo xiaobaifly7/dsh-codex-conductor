@@ -11293,6 +11293,168 @@ class PerJobWorktreeTests(unittest.TestCase):
         shutil.rmtree(j_a)
         shutil.rmtree(j_b)
 
+    def test_own_cwd_under_ignored_agents_worktree_does_not_escalate_junction_escape(self):
+        repo = self.tmp / "repo_own_wt"
+        own_wt = repo / ".agents" / "worktrees" / "dsh-own"
+        other_wt = repo / ".agents" / "worktrees" / "dsh-other"
+        conv = self.tmp / "wt" / "repo_own_wt" / "conv-own"
+        slot1 = self.tmp / "wt" / "repo_own_wt" / "_j" / "1"
+        for d in (own_wt / "tools" / "a", other_wt / "tools" / "b", conv, slot1):
+            d.mkdir(parents=True, exist_ok=True)
+        link_path = slot1 / ".agents"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(repo / ".agents")],
+                           check=True, capture_output=True)
+        else:
+            os.symlink(str(repo / ".agents"), str(link_path))
+
+        ctx = {"owner": "s-own", "task": "own", "write": True,
+               "routing": {"worktree_path": str(slot1), "worktree_lock_base": str(conv),
+                           "worktree_repo": str(repo), "worktree_job_id": "j-own"}}
+        relocated_own = str(slot1 / ".agents" / "worktrees" / "dsh-own" / "tools" / "a")
+        roots_own = self.runner.write_lock_roots(str(own_wt), "danger-full-access", [], ctx, [relocated_own])
+        keys_own = [self.runner.tree_key(p) for p in roots_own.values()]
+        self.assertNotIn(self.runner.tree_key(str(conv)), keys_own,
+                         "scope staying inside own cwd realpath must not escalate to worktree_lock_all")
+        self.assertIn(self.runner.tree_key(str(own_wt / "tools" / "a")), keys_own)
+
+        relocated_other = str(slot1 / ".agents" / "worktrees" / "dsh-other" / "tools" / "b")
+        roots_other = self.runner.write_lock_roots(str(own_wt), "danger-full-access", [], ctx, [relocated_other])
+        keys_other = [self.runner.tree_key(p) for p in roots_other.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_other,
+                      "scope escaping own cwd into sibling worktree through slot junction must still lock conv_wt")
+        self.assertIn(self.runner.tree_key(str(other_wt / "tools" / "b")), keys_other)
+
+    def _setup_review_counterexample_dirs(self, suffix):
+        repo = self.tmp / f"repo_ce_py_{suffix}"
+        src = repo / "src"
+        own_wt = repo / ".agents" / "worktrees" / "dsh-own"
+        other_wt = repo / ".agents" / "worktrees" / "dsh-other"
+        conv = self.tmp / "wt" / f"repo_ce_py_{suffix}" / "conv-ce"
+        slot1 = self.tmp / "wt" / f"repo_ce_py_{suffix}" / "_j" / "1"
+        for d in (src, own_wt / "tools", other_wt / "tools", conv, slot1):
+            d.mkdir(parents=True, exist_ok=True)
+        (src / "app.js").write_text("console.log(1)\n", encoding="utf-8")
+
+        def make_link(dst, target):
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(target)],
+                               check=True, capture_output=True)
+            else:
+                os.symlink(str(target), str(dst))
+
+        make_link(repo / "sub_link", src)
+        make_link(slot1 / "sub_link", repo / "sub_link")
+        make_link(slot1 / ".agents", repo / ".agents")
+        ctx = {"owner": f"s-ce-{suffix}", "task": "ce", "write": True,
+               "routing": {"worktree_path": str(slot1), "worktree_lock_base": str(conv),
+                           "worktree_repo": str(repo), "worktree_job_id": f"j-ce-{suffix}"}}
+        return repo, src, own_wt, conv, slot1, ctx
+
+    def test_review_counterexample_1a_junction_to_tracked_still_locks_all_in_runner(self):
+        repo, src, _own_wt, conv, slot1, ctx = self._setup_review_counterexample_dirs("1a")
+        roots_1a = self.runner.write_lock_roots(str(slot1 / "sub_link"), "danger-full-access", [], ctx, ["app.js"])
+        keys_1a = [self.runner.tree_key(p) for p in roots_1a.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_1a,
+                      "1a: junction-to-tracked-dir cwd must NOT be exempt and must lock conv_wt")
+        self.assertIn(self.runner.tree_key(str(src / "app.js")), keys_1a)
+
+    def test_review_counterexample_1c_exact_ignored_root_still_locks_all_in_runner(self):
+        repo, _src, _own_wt, conv, _slot1, ctx = self._setup_review_counterexample_dirs("1c")
+        roots_1c = self.runner.write_lock_roots(str(repo / ".agents"), "danger-full-access", [], ctx, ["worktrees/dsh-other/tools"])
+        keys_1c = [self.runner.tree_key(p) for p in roots_1c.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_1c,
+                      "1c: cwd equal to shared ignored root T must NOT be exempt and must lock conv_wt")
+
+    def test_review_counterexample_2_dotdot_escape_still_locks_all_in_runner(self):
+        _repo, src, own_wt, conv, slot1, ctx = self._setup_review_counterexample_dirs("2")
+        roots_2_rel = self.runner.write_lock_roots(str(own_wt), "danger-full-access", [], ctx, ["../../../src/app.js"])
+        keys_2_rel = [self.runner.tree_key(p) for p in roots_2_rel.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_2_rel,
+                      "2: relative ../../../src/app.js escaping own cwd must lock conv_wt")
+        self.assertIn(self.runner.tree_key(str(src / "app.js")), keys_2_rel)
+
+        abs_dotdot = str(slot1 / ".agents" / "worktrees" / "dsh-own" / ".." / ".." / ".." / "src" / "app.js")
+        roots_2_abs = self.runner.write_lock_roots(str(own_wt), "danger-full-access", [], ctx, [abs_dotdot])
+        keys_2_abs = [self.runner.tree_key(p) for p in roots_2_abs.values()]
+        self.assertIn(self.runner.tree_key(str(conv)), keys_2_abs,
+                      "2: absolute path with .. after junction must resolve .. after realpath and lock conv_wt")
+        self.assertIn(self.runner.tree_key(str(src / "app.js")), keys_2_abs)
+
+    @unittest.skipIf(os.name == "nt", "WSL /mnt/<drive>/ case-folding only applies on POSIX")
+    def test_wsl_mnt_uppercase_ignored_dir_exempt_matches_js(self):
+        # Mirror WSL (IS_WIN=False) with /mnt/<drive>/... paths and uppercase dir name in conversation-links.exclude.
+        real_repo = self.tmp / "wsl_repo"
+        real_own = real_repo / "MyIgnored" / "worktrees" / "dsh-own"
+        real_tool = real_own / "tools" / "a"
+        real_conv = self.tmp / "wsl_conv"
+        real_slot = self.tmp / "wsl_slot"
+        slot_gitdir = self.tmp / "wsl_slot_gitdir"
+        for d in (real_tool, real_conv, real_slot, slot_gitdir):
+            d.mkdir(parents=True, exist_ok=True)
+        (real_slot / ".git").write_text(f"gitdir: {slot_gitdir}\n", encoding="utf-8")
+        (slot_gitdir / "conversation-links.exclude").write_text("/MyIgnored\n", encoding="utf-8")
+
+        wsl_repo = "/mnt/f/Project"
+        wsl_own = "/mnt/f/Project/MyIgnored/worktrees/dsh-own"
+        wsl_tool = "/mnt/f/Project/MyIgnored/worktrees/dsh-own/tools/a"
+        wsl_conv = "/mnt/f/conversation-worktrees/Project/conv-1"
+        wsl_slot = "/mnt/f/conversation-worktrees/Project/_j/1"
+
+        def to_real(p):
+            s = os.path.normpath(str(p))
+            for prefix, target in (
+                (wsl_repo, str(real_repo)),
+                (wsl_slot, str(real_slot)),
+                (wsl_conv, str(real_conv)),
+            ):
+                if s.lower() == prefix.lower():
+                    return target
+                if s.lower().startswith(prefix.lower() + "/"):
+                    return target + s[len(prefix):]
+            return s
+
+        orig_realpath = os.path.realpath
+        orig_is_real_dir = self.runner._is_real_directory
+        orig_read_exclude = self.runner._read_exclude_links
+
+        def fake_realpath(p):
+            s = os.path.normpath(str(p))
+            if s.lower().startswith("/mnt/f/"):
+                return s
+            return orig_realpath(p)
+
+        def fake_is_real_dir(p):
+            return orig_is_real_dir(to_real(p))
+
+        def fake_read_exclude(slot_path, *args, **kwargs):
+            return orig_read_exclude(to_real(slot_path), *args, **kwargs)
+
+        ctx = {
+            "owner": "s-wsl-upper",
+            "task": "wsl uppercase ignored dir",
+            "write": True,
+            "routing": {
+                "worktree_path": wsl_slot,
+                "worktree_lock_base": wsl_conv,
+                "worktree_repo": wsl_repo,
+                "worktree_job_id": "j-wsl-upper",
+            },
+        }
+        with mock.patch.object(os.path, "realpath", side_effect=fake_realpath), \
+             mock.patch.object(self.runner, "_is_real_directory", side_effect=fake_is_real_dir), \
+             mock.patch.object(self.runner, "_read_exclude_links", side_effect=fake_read_exclude):
+            roots = self.runner.write_lock_roots(wsl_own, "danger-full-access", [], ctx, [wsl_tool])
+            wsl_sibling = "/mnt/f/Project/MyIgnored/worktrees/dsh-other/tools/b"
+            roots_sibling = self.runner.write_lock_roots(wsl_own, "danger-full-access", [], ctx, [wsl_sibling])
+        keys = [self.runner.tree_key(p) for p in roots.values()]
+        self.assertNotIn(self.runner.tree_key(wsl_conv), keys,
+                         "WSL /mnt/<drive>/ uppercase ignored dir (MyIgnored) must be exempt like JS")
+        self.assertIn(self.runner.tree_key(wsl_tool), keys)
+        keys_sibling = [self.runner.tree_key(p) for p in roots_sibling.values()]
+        self.assertIn(self.runner.tree_key(wsl_conv), keys_sibling,
+                      "WSL /mnt/<drive>/ scope escaping into sibling worktree under MyIgnored must still lock conv_wt")
+
     @unittest.skipUnless(os.name == "nt", "Windows 8.3 short path test")
     def test_r2_4a_windows_83_short_worktree_path_vs_long_cwd_detects_junction_escape(self):
         import ctypes

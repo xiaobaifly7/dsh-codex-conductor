@@ -5,9 +5,9 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  acquireJobWorktree, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, findUnexpectedDeletions, jobWorktreeStatus,
+  acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, findJunctionEscapes, findUnexpectedDeletions, jobWorktreeStatus,
   loadRawFs, mainRepoGitWrite, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
-  sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
+  sameRealPath, sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
 const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-worktree-test-')));
@@ -2416,4 +2416,246 @@ test('suggestion #7: verifyBrokenSlotContent caches per-dir ancestor/realpath, t
   assert.equal(aborted.status, 'retained', 'TOCTOU mutation during unlink retry must abort cleanup');
   assert.equal(aborted.reason, 'broken_slot_non_hardlink');
   assert.equal(readFileSync(targetFile, 'utf8'), 'tampered-right-before-unlink\n');
+});
+
+test('own cwd inside ignored .agents/worktrees/x with own-file scope must not trigger shared ignored lock-all', async () => {
+  const root = repo('own-cwd-agents-safe');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n.agents\n');
+  commitAll(root, 'ignore .agents');
+
+  const ownWt = path.join(root, '.agents', 'worktrees', 'dsh-4a7562d3-b642');
+  const ownTool = path.join(ownWt, 'tools', 'optimization-ledger');
+  mkdirSync(ownTool, { recursive: true });
+  writeFileSync(path.join(ownTool, 'report.md'), 'ledger\n');
+  clearIgnoredCache(root);
+
+  const conv = await openWorktree({ repo: root, owner: 'session-4a7562d3-0', maxUntracked: 10 });
+  const base = git(root, 'rev-parse', conv.branch).trim();
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: 'job/4a7562d3/j1', existingSlots: [],
+  });
+  assert.ok(slot.links.includes('.agents'), 'sanity: .agents junction is recorded in slot.links');
+
+  // 1a. Direct baseDir = ownWt (absolute & relative own-file scope) must NOT match ancestor .agents.
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, ownWt, [ownTool], slot.links),
+    [],
+    'absolute scope under own baseDir inside .agents/worktrees/x must not hit .agents',
+  );
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, ownWt, ['tools/optimization-ledger/'], slot.links),
+    [],
+    'relative scope under own baseDir inside .agents/worktrees/x must not hit .agents',
+  );
+
+  // 1b. Per-job slot baseDir + { cwd: ownWt } (exact codex_continue scenario) must NOT match ancestor .agents.
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, slot.path, [ownTool], slot.links, { cwd: ownWt, lockBase: conv.path }),
+    [],
+    'codex_continue absolute scope under own cwd must not hit .agents',
+  );
+  assert.deepEqual(
+    findJunctionEscapes(slot.path, [ownTool], { cwd: ownWt, repo: root, links: slot.links, lockBase: conv.path }),
+    [],
+    'codex_continue absolute scope under own cwd must not be reported as junction escape',
+  );
+
+  // 1c. Relocated lexical cwd/scope through slot/.agents junction staying inside ownWt must NOT trigger hits or escapes.
+  const relocatedCwd = path.join(slot.path, '.agents', 'worktrees', 'dsh-4a7562d3-b642');
+  const relocatedTool = path.join(relocatedCwd, 'tools', 'optimization-ledger');
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, slot.path, [relocatedTool], slot.links, { cwd: relocatedCwd, lockBase: conv.path }),
+    [],
+    'relocated own-file scope through ancestor .agents junction must not hit .agents',
+  );
+  assert.deepEqual(
+    findJunctionEscapes(slot.path, [relocatedTool], { cwd: relocatedCwd, repo: root, links: slot.links, lockBase: conv.path }),
+    [],
+    'relocated own-file scope staying within own cwd realpath must not be reported as junction escape',
+  );
+});
+
+test('repo root or slot root with scope pointing into ignored .agents/... must still trigger shared ignored lock-all', async () => {
+  const root = repo('own-cwd-agents-root-guard');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n.agents\n');
+  commitAll(root, 'ignore .agents');
+
+  const ownWt = path.join(root, '.agents', 'worktrees', 'dsh-4a7562d3-b642');
+  mkdirSync(path.join(ownWt, 'tools'), { recursive: true });
+  clearIgnoredCache(root);
+
+  const conv = await openWorktree({ repo: root, owner: 'session-4a7562d3-1', maxUntracked: 10 });
+  const base = git(root, 'rev-parse', conv.branch).trim();
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: 'job/4a7562d3/j2', existingSlots: [],
+  });
+  assert.ok(slot.links.includes('.agents'));
+
+  // Repo root / slot root with scope pointing to .agents/... MUST still hit .agents.
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, root, ['.agents/worktrees/dsh-4a7562d3-b642/tools/a.txt'], slot.links),
+    ['.agents'],
+    'repo root writing into ignored .agents/... must still trigger lock-all',
+  );
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, slot.path, ['.agents/shared.txt'], slot.links, { cwd: slot.path, lockBase: conv.path }),
+    ['.agents'],
+    'slot root writing into ignored .agents/... must still trigger lock-all',
+  );
+});
+
+test('own cwd in .agents/worktrees/x escaping to sibling worktree or parent .. must still lock all', async () => {
+  const root = repo('own-cwd-agents-escape-guard');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n.agents\n');
+  commitAll(root, 'ignore .agents');
+
+  const ownWt = path.join(root, '.agents', 'worktrees', 'dsh-4a7562d3-b642');
+  const otherWt = path.join(root, '.agents', 'worktrees', 'other-session');
+  mkdirSync(path.join(ownWt, 'tools'), { recursive: true });
+  mkdirSync(path.join(otherWt, 'tools'), { recursive: true });
+  clearIgnoredCache(root);
+
+  const conv = await openWorktree({ repo: root, owner: 'session-4a7562d3-2', maxUntracked: 10 });
+  const base = git(root, 'rev-parse', conv.branch).trim();
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: 'job/4a7562d3/j3', existingSlots: [],
+  });
+  assert.ok(slot.links.includes('.agents'));
+
+  // Own cwd in .agents/worktrees/x writing to ANOTHER worktree or parent .agents MUST still hit .agents.
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, slot.path, [path.join(otherWt, 'tools', 'a.txt')], slot.links, { cwd: ownWt, lockBase: conv.path }),
+    ['.agents'],
+    'scope pointing to sibling worktree under .agents must still trigger lock-all',
+  );
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, slot.path, ['../../shared.txt'], slot.links, { cwd: ownWt, lockBase: conv.path }),
+    ['.agents'],
+    'relative .. escaping own cwd into parent .agents must still trigger lock-all',
+  );
+
+  // Relocated cwd under slot/.agents/worktrees/x writing to sibling worktree MUST still report junction escape.
+  const relocatedCwd = path.join(slot.path, '.agents', 'worktrees', 'dsh-4a7562d3-b642');
+  const relocatedOther = path.join(slot.path, '.agents', 'worktrees', 'other-session', 'tools', 'a.txt');
+  assert.ok(
+    findJunctionEscapes(slot.path, [relocatedOther], { cwd: relocatedCwd, repo: root, links: slot.links, lockBase: conv.path }).length > 0,
+    'relocated scope escaping own cwd into sibling worktree must still be detected as junction escape',
+  );
+});
+
+async function makeCounterexampleFixture(name) {
+  const { symlinkSync } = await import('node:fs');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const root = repo(name);
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\n.agents\nsub_link\nconv_link\n');
+  commitAll(root, 'ignore .agents, sub_link, conv_link');
+
+  const ownWt = path.join(root, '.agents', 'worktrees', 'dsh-own');
+  const otherWt = path.join(root, '.agents', 'worktrees', 'dsh-other');
+  mkdirSync(path.join(ownWt, 'tools'), { recursive: true });
+  mkdirSync(path.join(otherWt, 'tools'), { recursive: true });
+  writeFileSync(path.join(ownWt, 'tools', 'seed.txt'), 'ok\n');
+
+  const repoSubLink = path.join(root, 'sub_link');
+  symlinkSync(path.join(root, 'src'), repoSubLink, linkType);
+  clearIgnoredCache(root);
+
+  const conv = await openWorktree({ repo: root, owner: `session-${name}-0`, maxUntracked: 10 });
+  const base = git(root, 'rev-parse', conv.branch).trim();
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: `job/${name}/j1`, existingSlots: [],
+  });
+
+  const repoConvLink = path.join(root, 'conv_link');
+  symlinkSync(conv.path, repoConvLink, linkType);
+  const slotSubLink = path.join(slot.path, 'sub_link');
+  const slotConvLink = path.join(slot.path, 'conv_link');
+  if (!existsSync(slotSubLink)) symlinkSync(repoSubLink, slotSubLink, linkType);
+  if (!existsSync(slotConvLink)) symlinkSync(repoConvLink, slotConvLink, linkType);
+  const linksWithJunctions = [...new Set([...slot.links, 'sub_link', 'conv_link'])];
+  return { root, conv, slot, repoSubLink, repoConvLink, slotSubLink, slotConvLink, linksWithJunctions };
+}
+
+test('review counterexample 1a: ignored junction pointing to tracked repo/src must still lock all', async () => {
+  const { root, conv, slot, repoSubLink, slotSubLink, linksWithJunctions } = await makeCounterexampleFixture('ce-1a');
+  const hits1aSlot = await checkSharedIgnoredScope(root, slot.path, ['a.txt'], linksWithJunctions, { cwd: slotSubLink, lockBase: conv.path });
+  const esc1aSlot = findJunctionEscapes(slot.path, ['a.txt'], { cwd: slotSubLink, repo: root, links: linksWithJunctions, lockBase: conv.path });
+  assert.ok(
+    hits1aSlot.length > 0 && esc1aSlot.length > 0,
+    `1a (slot/sub_link -> repo/src) must lock all (hits=${JSON.stringify(hits1aSlot)}, esc=${JSON.stringify(esc1aSlot)})`,
+  );
+  const esc1aRepo = findJunctionEscapes(slot.path, ['a.txt'], { cwd: repoSubLink, repo: root, links: linksWithJunctions, lockBase: conv.path });
+  assert.ok(esc1aRepo.length > 0, '1a (repo/sub_link -> repo/src) must report escape and lock all');
+});
+
+test('review counterexample 1b: ignored junction pointing to conv_wt must still lock all', async () => {
+  const { root, conv, slot, slotConvLink, linksWithJunctions } = await makeCounterexampleFixture('ce-1b');
+  const hits1b = await checkSharedIgnoredScope(root, slot.path, ['src/a.txt'], linksWithJunctions, { cwd: slotConvLink, lockBase: conv.path });
+  const esc1b = findJunctionEscapes(slot.path, ['src/a.txt'], { cwd: slotConvLink, repo: root, links: linksWithJunctions, lockBase: conv.path });
+  assert.ok(
+    hits1b.length > 0 && esc1b.length > 0,
+    `1b (junction -> conv_wt) must lock all (hits=${JSON.stringify(hits1b)}, esc=${JSON.stringify(esc1b)})`,
+  );
+});
+
+test('review counterexample 1c: cwd equal to exact shared ignored root repo/.agents must still lock all', async () => {
+  const { root, conv, slot } = await makeCounterexampleFixture('ce-1c');
+  const agentsRoot = path.join(root, '.agents');
+  const slotAgentsRoot = path.join(slot.path, '.agents');
+  const hits1cRepo = await checkSharedIgnoredScope(root, slot.path, ['worktrees/dsh-other/tools/a.txt'], slot.links, { cwd: agentsRoot, lockBase: conv.path });
+  const esc1cRepo = findJunctionEscapes(slot.path, ['worktrees/dsh-other/tools/a.txt'], { cwd: agentsRoot, repo: root, links: slot.links, lockBase: conv.path });
+  assert.deepEqual(hits1cRepo, ['.agents'], '1c (cwd === repo/.agents) must still hit .agents');
+  assert.ok(esc1cRepo.length > 0, '1c (cwd === repo/.agents) must still report escape');
+  const hits1cSlot = await checkSharedIgnoredScope(root, slot.path, ['worktrees/dsh-other/tools/a.txt'], slot.links, { cwd: slotAgentsRoot, lockBase: conv.path });
+  const esc1cSlot = findJunctionEscapes(slot.path, ['worktrees/dsh-other/tools/a.txt'], { cwd: slotAgentsRoot, repo: root, links: slot.links, lockBase: conv.path });
+  assert.deepEqual(hits1cSlot, ['.agents'], '1c (cwd === slot/.agents) must still hit .agents');
+  assert.ok(esc1cSlot.length > 0, '1c (cwd === slot/.agents) must still report escape');
+});
+
+test('review counterexample 2: .. escape from relocated own cwd under .agents/worktrees/x must resolve after realpath and lock all', async () => {
+  const { root, conv, slot } = await makeCounterexampleFixture('ce-2');
+  const relocatedOwn = path.join(slot.path, '.agents', 'worktrees', 'dsh-own');
+  const expectedTarget = path.join(root, 'src', 'a.txt');
+  const esc2Rel = findJunctionEscapes(slot.path, ['../../../src/a.txt'], { cwd: relocatedOwn, repo: root, links: slot.links, lockBase: conv.path });
+  assert.ok(
+    esc2Rel.some(p => sameRealPath(p, expectedTarget)),
+    `2 (relative ../../../src/a.txt from relocated own cwd) must escape to repo/src/a.txt (got ${JSON.stringify(esc2Rel)})`,
+  );
+  const esc2Abs = findJunctionEscapes(slot.path, [`${relocatedOwn}/../../../src/a.txt`], {
+    cwd: relocatedOwn, repo: root, links: slot.links, lockBase: conv.path,
+  });
+  assert.ok(
+    esc2Abs.some(p => sameRealPath(p, expectedTarget)),
+    `2 (absolute path with .. after junction) must resolve .. after junction realpath to repo/src/a.txt (got ${JSON.stringify(esc2Abs)})`,
+  );
+});
+
+test('uppercase ignored dir name (MyIgnored/worktrees/x) with own-file scope is exempt consistently in JS', async () => {
+  const root = repo('own-cwd-uppercase-ignored');
+  writeFileSync(path.join(root, '.gitignore'), 'vm\nsrc/dump\n*.bin\nMyIgnored\n');
+  commitAll(root, 'ignore MyIgnored');
+
+  const ownWt = path.join(root, 'MyIgnored', 'worktrees', 'dsh-own');
+  const ownTool = path.join(ownWt, 'tools', 'a');
+  mkdirSync(ownTool, { recursive: true });
+  writeFileSync(path.join(ownTool, 'note.md'), 'ok\n');
+  clearIgnoredCache(root);
+
+  const conv = await openWorktree({ repo: root, owner: 'session-upper001-0', maxUntracked: 10 });
+  const base = git(root, 'rev-parse', conv.branch).trim();
+  const slot = await acquireJobWorktree({
+    repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: 'job/upper001/j1', existingSlots: [],
+  });
+  assert.ok(slot.links.includes('MyIgnored'), 'sanity: MyIgnored recorded with original case in slot.links');
+
+  assert.deepEqual(
+    await checkSharedIgnoredScope(root, slot.path, [ownTool], slot.links, { cwd: ownWt, lockBase: conv.path }),
+    [],
+    'JS must exempt own-file scope inside uppercase MyIgnored/worktrees/x',
+  );
+  assert.deepEqual(
+    findJunctionEscapes(slot.path, [ownTool], { cwd: ownWt, repo: root, links: slot.links, lockBase: conv.path }),
+    [],
+    'JS findJunctionEscapes must exempt own-file scope inside uppercase MyIgnored/worktrees/x',
+  );
 });
