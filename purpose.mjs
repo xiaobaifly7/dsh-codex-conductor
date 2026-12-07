@@ -9,7 +9,7 @@ export const HANDOFF_PREFIX_RE = /^(?:\[(?:交接←|已交接→)[^\]]+\]\s*)+/
 export const WAITING_CRITERIA = "session_projcache: rows.userQuestions.val.questions.active 非空，或 rows.goal.val.current.goal.phase === 'blocked'（且无活跃回合与运行中后台单）";
 
 const SESSION_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,99}$/;
-const HEALTH_SEVERITY = { conflict: 5, blocked: 4, retained: 3, error: 2, warning: 1, ok: 0 };
+const HEALTH_SEVERITY = { conflict: 5, blocked: 4, retained: 3, error: 2, warning: 1, info: 0, ok: 0 };
 const AUDIT_CWD_RE = /(?:pug-audit|\.session-cwd-)/i;
 const MAX_GOAL_PURPOSE_CHARS = 48;
 
@@ -133,11 +133,13 @@ function shortReasonText(status, reason, files, message, totalCount = null) {
     commit_mismatch: '任务分支提交与 worktree_commit 不一致',
     intent_branch_conflict: '槽位目的分支与任务路由冲突',
     main_checkout_touched: `本单期间主检出发生变化${filePart}`,
+    main_checkout_dirty_content_changed: `主检出已有脏文件内容更新${filePart}`,
     merge_error: '合并出错',
   };
   if (reason && map[reason]) return map[reason];
   if (status === 'conflict') return `合并冲突${filePart}`;
   if (status === 'warning') return `主检出变化提醒${filePart}`;
+  if (status === 'info') return `主检出脏文件变更记录${filePart}`;
   if (status === 'retained') return `槽位保留：${reason || '需人工确认'}${filePart}`;
   if (typeof message === 'string' && message.trim()) {
     const chars = Array.from(message.trim().replace(/\s+/g, ' '));
@@ -243,6 +245,11 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
   const intentKey = (sessionId, repo, intentId) => `intent::${sessionId}::${canonPathKey(repo)}::${intentId}`;
   const slotKey = (repo, slotId) => `slot::${canonPathKey(repo)}::${slotId}`;
   const mainTouchKey = (repo, jobId) => `main_touch::${canonPathKey(repo)}::${jobId}`;
+  const mainTouchInfoKey = (repo, filePath) => {
+    const normFile = String(filePath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    const fileKey = process.platform === 'win32' ? normFile.toLowerCase() : normFile;
+    return `main_touch_info::${canonPathKey(repo)}::${fileKey}`;
+  };
   const MAIN_TOUCH_MAX_ENTRIES = 50;
   const MAIN_TOUCH_TTL_MS = 24 * 60 * 60 * 1000;
   const MAIN_TOUCH_MAX_FILES = 20;
@@ -254,17 +261,18 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     for (let idx = 0; idx < keys.length; idx++) {
       const key = keys[idx];
       const entry = entriesMap[key];
-      if (!key.startsWith('main_touch::') && entry?.source !== 'main_checkout_audit') continue;
+      if (!key.startsWith('main_touch::') && !key.startsWith('main_touch_info::') && entry?.source !== 'main_checkout_audit') continue;
       const ts = Date.parse(entry?.updatedAt || 0);
       if (Number.isFinite(ts) && ts > 0 && (nowMs - ts) > MAIN_TOUCH_TTL_MS) {
         delete entriesMap[key];
         changed = true;
         continue;
       }
-      active.push({ key, ts: Number.isFinite(ts) ? ts : 0, idx });
+      const rank = entry?.status === 'info' ? 0 : 1;
+      active.push({ key, rank, ts: Number.isFinite(ts) ? ts : 0, idx });
     }
     if (active.length > MAIN_TOUCH_MAX_ENTRIES) {
-      active.sort((a, b) => (b.ts - a.ts) || (b.idx - a.idx));
+      active.sort((a, b) => (b.rank - a.rank) || (b.ts - a.ts) || (b.idx - a.idx));
       for (const drop of active.slice(MAIN_TOUCH_MAX_ENTRIES)) {
         delete entriesMap[drop.key];
         changed = true;
@@ -323,6 +331,63 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       written.push(record);
     }
     const pruned = pruneMainTouchEntries(data.entries);
+    if (written.length || pruned) write(data);
+    return written;
+  };
+
+  const recordMainCheckoutInfo = (sessionId, jobId, intentId, weakList = []) => {
+    if (!Array.isArray(weakList) || !weakList.length) return [];
+    const data = read();
+    const written = [];
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    for (const item of weakList) {
+      if (!item?.repo) continue;
+      const rawDiffs = Array.isArray(item.files) ? item.files : [];
+      for (const f of rawDiffs) {
+        const rel = typeof f === 'string' ? f.trim() : (typeof f?.path === 'string' ? f.path.trim() : '');
+        if (!rel) continue;
+        const key = mainTouchInfoKey(item.repo, rel);
+        const prev = data.entries[key];
+        const prevTs = Date.parse(prev?.updatedAt || 0);
+        const prevFresh = Boolean(prev && (!Number.isFinite(prevTs) || prevTs <= 0 || (nowMs - prevTs) <= MAIN_TOUCH_TTL_MS));
+        const occurrences = prevFresh ? ((Number.isInteger(prev.occurrences) ? prev.occurrences : 1) + 1) : 1;
+        const firstSeenAt = prevFresh ? (prev.firstSeenAt || prev.updatedAt || now) : now;
+        const fileStatus = typeof f === 'object' ? (f.after_status ?? f.before_status ?? null) : null;
+        const msg = shortReasonText('info', 'main_checkout_dirty_content_changed', [rel], '', 1) +
+          (occurrences > 1 ? `（累计 ${occurrences} 次）` : '');
+        const record = {
+          key,
+          source: 'main_checkout_audit',
+          signal: 'weak',
+          sessionId: sessionId || (prevFresh ? prev.sessionId : null) || null,
+          intent_id: intentId || (prevFresh ? prev.intent_id : null) || null,
+          repo: normPath(item.repo),
+          branch: null,
+          base_branch: null,
+          status: 'info',
+          reason: 'main_checkout_dirty_content_changed',
+          message: msg,
+          file: rel,
+          files: [rel],
+          count: occurrences,
+          occurrences,
+          slot_id: null,
+          job_id: jobId || (prevFresh ? prev.job_id : null) || null,
+          last_job_id: jobId || (prevFresh ? (prev.last_job_id || prev.job_id) : null) || null,
+          file_status: fileStatus,
+          before_hash: typeof f === 'object' ? (f.before_hash ?? null) : null,
+          after_hash: typeof f === 'object' ? (f.after_hash ?? null) : null,
+          file_diffs: typeof f === 'object' ? [f] : [],
+          firstSeenAt,
+          updatedAt: now,
+        };
+        delete data.entries[key];
+        data.entries[key] = record;
+        written.push(record);
+      }
+    }
+    const pruned = pruneMainTouchEntries(data.entries, nowMs);
     if (written.length || pruned) write(data);
     return written;
   };
@@ -583,6 +648,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     syncJobSlot,
     clearJobSlot,
     recordMainCheckoutTouched,
+    recordMainCheckoutInfo,
     syncFromJobWorktrees,
     retryableConversationEntries,
     retryableIntentEntries,
@@ -972,7 +1038,8 @@ export async function buildWorkspaceOverview({
     })();
     const hasOpenWt = wtList.some((w) => w.status === 'open');
     const issues = [...(healthByTip.get(sid) ?? [])];
-    if (isBlank && !recordedPurpose && !recordedIntentsEntry && !hasOpenWt && runningJobs === 0 && !liveRunning && issues.length === 0) {
+    const hasActionableIssues = issues.some((i) => i.status !== 'info' && i.status !== 'ok');
+    if (isBlank && !recordedPurpose && !recordedIntentsEntry && !hasOpenWt && runningJobs === 0 && !liveRunning && !hasActionableIssues) {
       continue;
     }
 
@@ -982,7 +1049,7 @@ export async function buildWorkspaceOverview({
     const intentsAt = Date.parse(recordedIntentsEntry?.updatedAt || 0) || 0;
     const headerAt = Number(header.createdAt) || Number(header._mtimeMs) || 0;
     const updatedAt = Math.max(lastPromptAt, purposeAt, intentsAt, headerAt);
-    if (cutoffMs && updatedAt > 0 && updatedAt < cutoffMs && runningJobs === 0 && !liveRunning && !hasOpenWt && issues.length === 0) {
+    if (cutoffMs && updatedAt > 0 && updatedAt < cutoffMs && runningJobs === 0 && !liveRunning && !hasOpenWt && !hasActionableIssues) {
       continue;
     }
 
@@ -1085,29 +1152,33 @@ export async function buildWorkspaceOverview({
       isGit = g.isGit;
     }
 
-    // Aggregate merge_health
+    // Aggregate merge_health (info 级弱信号保留在 issues 供总览详情展示，但不抬升 status 也不触发告警/attention)
     issues.sort((a, b) => (HEALTH_SEVERITY[b.status] ?? 0) - (HEALTH_SEVERITY[a.status] ?? 0));
-    const primaryIssue = issues[0] ?? null;
-    const allFiles = [...new Set(issues.flatMap((i) => Array.isArray(i.files) ? i.files : []))];
+    const actionableIssues = issues.filter((i) => i.status !== 'info' && i.status !== 'ok');
+    const primaryIssue = actionableIssues[0] ?? null;
+    const allFiles = [...new Set(actionableIssues.flatMap((i) => Array.isArray(i.files) ? i.files : []))];
+    const mappedIssues = issues.map((i) => ({
+      source: i.source,
+      repo: i.repo,
+      status: i.status,
+      reason: i.reason ?? null,
+      message: i.message || shortReasonText(i.status, i.reason, i.files, ''),
+      files: Array.isArray(i.files) ? i.files : [],
+      ...(i.intent_id ? { intent_id: i.intent_id } : {}),
+      ...(i.slot_id ? { slot_id: i.slot_id } : {}),
+      ...(i.job_id ? { job_id: i.job_id } : {}),
+      ...(Number.isInteger(i.occurrences) ? { occurrences: i.occurrences } : {}),
+      ...(i.updatedAt ? { updatedAt: i.updatedAt } : {}),
+    }));
     const mergeHealth = primaryIssue
       ? {
           status: primaryIssue.status,
           reason: primaryIssue.reason ?? null,
           message: primaryIssue.message || shortReasonText(primaryIssue.status, primaryIssue.reason, allFiles, ''),
           files: allFiles,
-          issues: issues.map((i) => ({
-            source: i.source,
-            repo: i.repo,
-            status: i.status,
-            reason: i.reason ?? null,
-            message: i.message || shortReasonText(i.status, i.reason, i.files, ''),
-            files: Array.isArray(i.files) ? i.files : [],
-            ...(i.intent_id ? { intent_id: i.intent_id } : {}),
-            ...(i.slot_id ? { slot_id: i.slot_id } : {}),
-            ...(i.job_id ? { job_id: i.job_id } : {}),
-          })),
+          issues: mappedIssues,
         }
-      : { status: 'ok', reason: null, message: null, files: [], issues: [] };
+      : { status: 'ok', reason: null, message: null, files: [], issues: mappedIssues };
 
     const rawParentId = recordedPurpose?.parentId ?? header.parentId ?? null;
     const resolvedParentId = rawParentId ? latestTipOf(rawParentId) : null;

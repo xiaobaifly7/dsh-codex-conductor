@@ -1964,6 +1964,24 @@ window.__ModuleLoader__.load({
         font-size: 12px;
         color: var(--dsw-alias-label-tertiary, #71717a);
       }
+      .dcc-ov-info-details {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--dsw-alias-label-tertiary, #71717a);
+      }
+      .dcc-ov-info-details summary {
+        cursor: pointer;
+        user-select: none;
+      }
+      .dcc-ov-info-list {
+        margin: 4px 0 0 14px;
+        padding: 0;
+        list-style: disc;
+      }
+      .dcc-ov-info-list li {
+        line-height: 1.45;
+        overflow-wrap: anywhere;
+      }
       @media (max-width: 600px) {
         .dcc-ov-backdrop {
           align-items: flex-end;
@@ -2319,9 +2337,12 @@ window.__ModuleLoader__.load({
                   : (conv?.status === 'waiting' && !hasWaitingIntent ? '等待你确认或回复' : '');
                 const convWaitingNote = !hasWaitingIntent && convWaitingReason ? `等你：${convWaitingReason}` : '';
                 const convMainCheckoutWarn = Array.isArray(conv?.merge_health?.issues)
-                  ? conv.merge_health.issues.find((x) => x?.reason === 'main_checkout_touched' && typeof x?.message === 'string' && x.message.trim())
-                  : (conv?.merge_health?.reason === 'main_checkout_touched' && typeof conv?.merge_health?.message === 'string' && conv.merge_health.message.trim()
+                  ? conv.merge_health.issues.find((x) => x?.status === 'warning' && x?.reason === 'main_checkout_touched' && typeof x?.message === 'string' && x.message.trim())
+                  : (conv?.merge_health?.status === 'warning' && conv?.merge_health?.reason === 'main_checkout_touched' && typeof conv?.merge_health?.message === 'string' && conv.merge_health.message.trim()
                       ? conv.merge_health : null);
+                const convMainCheckoutInfos = Array.isArray(conv?.merge_health?.issues)
+                  ? conv.merge_health.issues.filter((x) => x?.status === 'info' && typeof x?.message === 'string' && x.message.trim())
+                  : [];
                 const fallbackNote = !intents.length
                   ? (convWaitingNote
                       || (conv?.merge_health && conv.merge_health.status && conv.merge_health.status !== 'ok' && conv.merge_health.message
@@ -2369,7 +2390,17 @@ window.__ModuleLoader__.load({
                             reasonText ? h('div', { className: 'dcc-ov-intent-reason' }, `原因：${reasonText}`) : null,
                             ...intentWarnings.map((w, wi) => h('div', { key: `ov-warn-${wi}`, className: 'dcc-ov-intent-reason dcc-tone-warn', 'data-dcc-ov-intent-warning': w.reason || 'warning' }, `⚠ ${w.message}`)));
                         }))
-                    : h('div', { className: 'dcc-ov-empty' }, fallbackNote || '暂无目的记录'));
+                    : h('div', { className: 'dcc-ov-empty' }, fallbackNote || '暂无目的记录'),
+                  convMainCheckoutInfos.length
+                    ? h('details', { className: 'dcc-ov-info-details', 'data-dcc-ov-main-checkout-info': 'true' },
+                        h('summary', null, `主检出脏文件变更记录（${convMainCheckoutInfos.length} 项）`),
+                        h('ul', { className: 'dcc-ov-info-list' },
+                          ...convMainCheckoutInfos.map((info, ii) => {
+                            const infoTime = formatIntentTime(info.updatedAt);
+                            return h('li', { key: `ov-info-${ii}` },
+                              `${info.message}${info.repo ? ` · ${info.repo}` : ''}${infoTime ? ` · ${infoTime}` : ''}`);
+                          })))
+                    : null);
               })));
         }));
 

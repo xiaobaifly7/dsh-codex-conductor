@@ -2,6 +2,12 @@
 
 [English](#english)
 
+`0.9.262` 主检出审计差异强/弱信号分级消噪：
+- 审计差异两级分流（`worktree.mjs:classifyMainCheckoutFileDiff` / `diffMainCheckoutSnapshots`，`index.mjs:auditMainCheckoutForJob`）：
+  - **强信号**（沿用 0.9.261 完整提醒：写入 `main_checkout_touched`、`merge-health.json` 记 `warning`、给规划器回执附加主检出变化提醒）：非插件自身合并解释的 `HEAD` 变化、`stash` 数变化、未提交文件集合变化（干净文件变脏 `added_dirty`、新增未跟踪文件、脏文件变干净或被删除 `cleared_dirty`、状态码变化如 `M→D` `status_changed`）。
+  - **弱信号**（只记录、不打扰）：文件在写入单前后处于同一未提交状态且仅内容哈希变化（如本来就脏的常驻日志文件被后台进程追加）。仅写入 `merge-health.json` 的 `info` 级条目（`purpose.mjs:recordMainCheckoutInfo`，按“仓+文件”合并成单条 `main_touch_info::<repo>::<file>`，更新最近时间、最新单号/哈希与累计次数 `occurrences`，不按单重复记），不写入 `main_checkout_touched`、不附加规划器回执提醒、不进入目的栏 `warnings` 也不抬升总览 `merge_health.status` 或 `attention`；前端目的栏与项目总览不显示警告图标，仅在项目总览卡片折叠详情区可查阅。
+  - 上限、TTL 与截断规则保持不变（`main_checkout_audit` 条目总上限 50 条、24 小时 TTL，超限时保留强信号 `warning` 优先于弱信号 `info`，单条强信号文件清单仍截断至 20 条）；插件绝不自动修改主检出或槽位文件。
+
 `0.9.261` 主检出写保护加固、跨仓写入拦截与写入单前后主检出审计：
 - 跨仓写入拦截（`findCrossRepoMainCheckoutWrite` / `rejectCrossRepoMainCheckoutWrite` / `repoFor`）：写入单（`write=true`）的 `scope` / `writable_roots` / `required_writes` 任意一项落在另一个已配置 `worktree.repos` 仓、三者均空且 `cwd` 包含已配置仓、或在 `cwd` 已处于对话 worktree/槽位内时直接指向该仓主检出本身或经 junction + `..` 逃回主检出非共享区域，派单前直接拒绝并明确指引“要改那个仓，请另派一张 `cwd` 设为该仓的写入单（它会在该仓自己的 worktree 里做、按目的合并）”；嵌套仓按真实路径最长匹配，复用 `resolveRealPath`/`sameRealPath`/`withinReal` 兼容 Windows 大小写、`/mnt/<盘>`、8.3 短路径、符号链接（含 worktree 别名 `cwd`）与尾斜杠；不影响只读单。
 - 主检出 git 写保护补漏（`mainRepoGitWrite` / `rejectMainRepoGitWrite`）：改用 shell 分句分词与完整 git 全局选项解析，识别 `--no-optional-locks`、`-c k=v`、多个 `-C`、`--git-dir`、`--work-tree`、`--literal-pathspecs`、完整路径 `git`/`git.exe`、同命令前缀 `GIT_DIR=`/`GIT_WORK_TREE=`、`cmd /c` / `powershell -Command` / `bash -c` 引号内命令（支持 `\"` 转义）及 `cd`/`Set-Location`/`sl`/`pushd` 链式命令后的写子命令（含 `stash`、`checkout`、`reset`、`restore`、`clean`、`switch`、`merge`、`rebase`、`commit`、`add`、`rm`、`mv`、`apply`、`am`、`cherry-pick`、`update-index` 等；放行只读 `stash list`/`stash show`），覆盖所有已配置仓的主检出路径，并将禁止词豁免收窄至紧邻子句、在 `)`/中文标点后重置 `cd` 状态。
@@ -468,6 +474,12 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.262` Two-tier strong/weak signal classification for main checkout audit noise reduction:
+- Two-tier audit diff routing (`worktree.mjs:classifyMainCheckoutFileDiff` / `diffMainCheckoutSnapshots`, `index.mjs:auditMainCheckoutForJob`):
+  - **Strong signals** (full alert unchanged: written to `main_checkout_touched`, `warning` in `merge-health.json`, planner receipt reminder): unexplained (non-plugin) `HEAD` changes, stash count changes, and dirty file set/status changes (clean-to-dirty `added_dirty`, newly created untracked files, dirty-to-clean/deleted `cleared_dirty`, and git status code changes such as `M→D` `status_changed`).
+  - **Weak signals** (record-only, non-intrusive): files remaining in the same uncommitted status before and after the write job with only a content-hash change (e.g., an already-dirty background daemon log being appended). Recorded only as `status: 'info'` entries in `merge-health.json` (`purpose.mjs:recordMainCheckoutInfo`), merged per `(repo, file)` (`main_touch_info::<repo>::<file>`) updating latest timestamp, job/hash, and cumulative `occurrences` instead of creating per-job entries; omitted from `main_checkout_touched`, planner receipts, intent dock `warnings`, and overview `attention` / warning icons (viewable in collapsible overview details).
+  - Preserves existing bounds (max 50 `main_checkout_audit` entries, 24h TTL, prioritizing stronger warnings over weak info under cap, and 20-file truncation per strong entry) and never modifies main checkout or slot files.
 
 `0.9.261` Main checkout write guard hardening, cross-repo write rejection, and before/after main checkout audit:
 - Cross-repo write rejection (`findCrossRepoMainCheckoutWrite` / `rejectCrossRepoMainCheckoutWrite` / `repoFor`): rejects write dispatches (`write=true`) before start if any `scope` / `writable_roots` / `required_writes` entry targets another configured `worktree.repos` repo, if all three are empty while `cwd` encloses a configured repo, or if `cwd` is already inside a worktree/slot while targeting the main checkout directly or escaping via junction + `..`; picks the most-specific (longest realpath) repo for nested repos and handles Windows case folding, `/mnt/<drive>`, 8.3 short paths, symlinks (including worktree alias `cwd`), and trailing slashes via `resolveRealPath`/`sameRealPath`/`withinReal`; leaves read-only jobs unaffected.

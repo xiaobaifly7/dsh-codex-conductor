@@ -1191,15 +1191,21 @@ function jobStartOrder(job, index) {
   return index;
 }
 
+function isInformationalMergeIssue(issue) {
+  if (!issue || typeof issue !== 'object') return false;
+  return issue.status === 'info' || issue.reason === 'main_checkout_dirty_content_changed';
+}
+
 function isNonBlockingMergeWarning(issue) {
   if (!issue || typeof issue !== 'object') return false;
+  if (isInformationalMergeIssue(issue)) return false;
   return issue.status === 'warning' || issue.reason === 'main_checkout_touched';
 }
 
 function isExemptMergeIssue(issue) {
   if (!issue || typeof issue !== 'object') return true;
   if (issue.exempt === true) return true;
-  if (issue.status === 'ok' || issue.status === 'idle') return true;
+  if (issue.status === 'ok' || issue.status === 'idle' || isInformationalMergeIssue(issue)) return true;
   if (issue.status === 'retained' && issue.reason === 'ignored_clash') return true;
   if (isNonBlockingMergeWarning(issue)) return true;
   return false;
@@ -2065,6 +2071,8 @@ export async function buildSessionIntents({
 
   for (const entry of healthEntries) {
     if (!entry || typeof entry !== 'object') continue;
+    // 弱信号 info 级主检出脏文件内容更新仅记录供总览详情查阅，不进入目的栏警告也不阻断目的
+    if (isInformationalMergeIssue(entry)) continue;
     const inChain = entry.sessionId ? chainSet.has(entry.sessionId) : false;
     const matchesInheritedJob = isDerivedInheritance && Boolean(entry.job_id && inheritedJobIdSet.has(entry.job_id));
     const matchesInheritedIntent = isDerivedInheritance && entry.sessionId === resolved.inherited_from &&
