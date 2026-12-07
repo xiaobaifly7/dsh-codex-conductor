@@ -50,6 +50,14 @@ function commitAll(dir, msg) {
   return git(dir, 'rev-parse', 'HEAD');
 }
 
+function formatJobId(seq, nowMs = Date.now(), suffix = null) {
+  const d = new Date(nowMs + seq * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  const ymd = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}`;
+  const hms = `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+  return `${ymd}-${hms}-${suffix ?? `r${String(seq).padStart(5, '0')}`}`;
+}
+
 function userEvent(text, time = Date.now()) {
   return {
     type: 'user/message',
@@ -101,13 +109,21 @@ function createPluginHarness({
     return { ...j, context: listedCtx };
   };
 
+  const normalizeCompletedJob = (j) => {
+    if ((j.execution_status ?? j.status) === 'completed' && !Number.isFinite(j.finished_at)) {
+      j.finished_at = Math.max(Math.ceil(Date.now() / 1000), (j.started_at ?? 0) + 1);
+    }
+    return j;
+  };
+
   const runner = async (_cfg, argv, opts = {}) => {
     const cmd = argv[0];
     if (cmd === 'start') {
       const payload = JSON.parse(opts.stdin || '{}');
       const cwdIdx = argv.indexOf('--cwd');
       const cwd = cwdIdx >= 0 ? argv[cwdIdx + 1] : (payload.cwd || repo);
-      const jobId = `20261206-2100${String(++seqBox.value).padStart(2, '0')}-r000${String(seqBox.value).padStart(2, '0')}`;
+      const seq = ++seqBox.value;
+      const jobId = formatJobId(seq);
       const context = payload.context ?? {};
       const scope = Array.isArray(payload.scope) ? [...payload.scope] : [];
       for (let i = 0; i < argv.length - 1; i++) {
@@ -166,7 +182,7 @@ function createPluginHarness({
       }
       const found = jobs.get(jobId);
       if (!found) return { status: 'failed', error_kind: 'unknown_job', job_id: jobId };
-      return { ...found };
+      return { ...normalizeCompletedJob(found) };
     }
     if (cmd === 'review') {
       const jobId = argv[1];
@@ -189,7 +205,7 @@ function createPluginHarness({
         (!owner || j.context?.owner === owner) &&
         (!statusFilter || (j.execution_status ?? j.status) === statusFilter) &&
         (!verOfFilter || j.context?.verification_of === verOfFilter));
-      return { status: 'completed', jobs: list.map(toListedJob), total: list.length, next_offset: null, eof: true };
+      return { status: 'completed', jobs: list.map((j) => toListedJob(normalizeCompletedJob(j))), total: list.length, next_offset: null, eof: true };
     }
     if (cmd === 'events') return { status: 'completed', events: [] };
     return { status: 'completed', jobs: [], total: 0, next_offset: null, eof: true };
@@ -279,6 +295,7 @@ function createPluginHarness({
     job.worktree_commit = commitAll(job.cwd, `${job.job_id}: ${task}`);
     job.status = 'completed';
     job.execution_status = 'completed';
+    job.finished_at = Math.max(Math.ceil(Date.now() / 1000), job.started_at + 1);
     const settleRes = await tools.get('codex_status').execute({ job_id: job.job_id, wait_seconds: 0 }, exec);
     return { jobId: job.job_id, job, startRes, settleRes };
   };
@@ -983,7 +1000,7 @@ test('review #8: auto-resolve prompt isolates verbatim quotes as read-only refer
   );
   // Craft an auto-resolve job with empty files & scope that fails -> attemptAutoResolveConflict sees cleanFiles=[] -> must NOT dispatch unscoped job!
   const fakeArEmpty = {
-    job_id: '20261206-219999-empty1',
+    job_id: formatJobId(99, Date.now(), 'empty1'),
     cwd: jobC.job.cwd,
     status: 'completed',
     execution_status: 'completed',
