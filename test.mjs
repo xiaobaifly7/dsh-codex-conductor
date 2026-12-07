@@ -85,11 +85,19 @@ test('entry reload queries re-evaluate helper modules', async () => {
       writeFileSync(path.join(dir, 'derive.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('derive-${version}');\n` +
         'export const deriveSession = async () => ({}), steerDeriveSession = async () => ({});\n');
+      writeFileSync(path.join(dir, 'dag.mjs'),
+        `globalThis[${JSON.stringify(traceKey)}].push('dag-${version}');\n` +
+        'export const DAG_DISPATCH_DEFAULTS = { enabled: false }, DISPATCH_GRACE_MS = 30000, ACTIVE_DAG_STATUSES = new Set(["active", "paused"]), ' +
+        'normalizeDagDispatch = () => ({ enabled: false }), buildDagToolSchema = () => ({}), validateDagActionKeys = () => "status", ' +
+        'validateDagSubmit = () => ({}), createDagRecord = () => ({}), createDagStore = () => ({}), recomputeDagStates = () => ({}), ' +
+        'applyExecutionSettled = () => ({}), applyVerificationSettled = () => ({}), applyReviewRecorded = () => ({}), ' +
+        'applyContinuationStarted = () => ({}), applyVerificationFallbackStarted = () => ({}), applyCancelDag = () => ({}), applyResumeDag = () => ({}), classifyDispatchError = () => "guard_refusal", ' +
+        'findNodeByJobId = () => null, findExecNodeByJobId = () => null, findNodeByToken = () => null, formatDagStatus = () => "", formatDagCompactProgress = () => "";\n');
       const entry = pathToFileURL(path.join(dir, 'index.mjs'));
       entry.search = `?reload=${version}`;
       await import(entry.href);
     }
-    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'derive-new', 'derive-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'intent-new', 'intent-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'purpose-new', 'purpose-old', 'research-new', 'research-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
+    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'dag-new', 'dag-old', 'derive-new', 'derive-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'intent-new', 'intent-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'purpose-new', 'purpose-old', 'research-new', 'research-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
   } finally {
     delete globalThis[traceKey];
     rmSync(dir, { recursive: true, force: true });

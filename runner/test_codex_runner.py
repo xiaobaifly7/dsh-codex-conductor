@@ -11121,6 +11121,32 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertEqual(len(listed["jobs"]), 1)
         self.assertEqual(listed["jobs"][0]["context"].get("intent_id"), "I3")
 
+    def test_list_jobs_projects_dag_dispatch_fields(self):
+        slot1 = self.tmp / "slot_dag"
+        slot1.mkdir()
+        self._make_job("J-DAG-1", cwd=slot1, scope=["src/a.txt"], context={
+            "owner": "session-dag", "task": "dag node task", "write": True,
+            "routing": {
+                "dag_id": "dag-m1",
+                "dag_node_id": "A",
+                "dag_dispatch_token": "tok-abc12345",
+            },
+        }, result={
+            "job_id": "J-DAG-1", "status": "running", "cwd": str(slot1),
+            "started_at": 100.0,
+        })
+        args = argparse.Namespace(
+            cwd=None, owner="session-dag", also_owners=None, status=None, job_id=None, thread_id=None,
+            parent_job=None, needs_attention=False, scope_conflicts=False, started_between=None,
+            verification_of=None, task_key=None, offset=0, limit=20,
+        )
+        listed = self.runner.list_jobs(args)
+        self.assertEqual(len(listed["jobs"]), 1)
+        ctx = listed["jobs"][0]["context"]
+        self.assertEqual(ctx.get("dag_id"), "dag-m1")
+        self.assertEqual(ctx.get("dag_node_id"), "A")
+        self.assertEqual(ctx.get("dag_dispatch_token"), "tok-abc12345")
+
     def test_review_6_perjob_false_verification_version_matches_origin_main_and_detects_conv_changes(self):
         repo = self.tmp / "repo_r6"
         (repo / "src").mkdir(parents=True)
