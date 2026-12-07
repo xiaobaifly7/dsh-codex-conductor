@@ -6926,6 +6926,14 @@ class RunnerTests(unittest.TestCase):
         finally:
             codex_runner.listing_version.cache_clear()
 
+    def test_list_jobs_projects_supersedes_job_id_from_routing(self):
+        ctx = self.sample_context()
+        ctx["routing"] = {"intent_id": "I5", "supersedes_job_id": "20261207-232102-0967b3"}
+        self.stored_job("supersede-proj-1", {"status": "completed"}, context=ctx)
+        listed = self.control("list", "--job-id", "supersede-proj-1")
+        self.assertEqual(listed["total"], 1)
+        self.assertEqual(listed["jobs"][0]["context"].get("supersedes_job_id"), "20261207-232102-0967b3")
+
     def test_history_reuses_paths_only_within_one_query(self):
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner

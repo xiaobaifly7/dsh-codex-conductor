@@ -2,6 +2,16 @@
 
 [English](#english)
 
+`0.9.259` 审查建议收尾、目的标签质量改进与失败脏槽位死锁修复：
+- 失败/取消单 `retained:dirty` 槽位闭环（解除 `model_refused` 等不可续接失败单双重死锁）：
+  - 结算回执与幂等重查：失败/取消单落入 `retained:dirty`（或其他非豁免保留态）时，`settleJobWorktree` 首次结算与 `codex_status` 幂等重查均返回含槽位路径、真实脏文件总数、前 3 个样本、受阻目的与 `codex_run(write: true, intent_id, cwd: <槽位>)` 原地复用指引（要求保留有价值产物并恢复误删，插件绝不自动删除/重置）。
+  - 原地复用替代关系与严控口径：`prepareJobWorktree` 在原地复用保留槽位时写入 `routing.supersedes_job_id`（`codex_runner.py` `list_jobs` 同步投影）；`parentJobIdOf` 识别 `supersedes_job_id`，且 `findUnsupersededFailedWriteJobs` 严格要求后续替代写单已完成并通过核验（`verified`/`accepted_deviations`）才解除阻塞；另槽派单绝不解除保留槽位阻塞。
+  - 真实计数与不可续接文案：`merge-health.json`（`syncJobSlot`/`syncFromJobWorktrees`/`shortReasonText`）采用 `retained_detail.count` 的真实脏文件总数；`mergeIntentGate` 与目的状态对 `model_refused` / `report_status=missing` 等不可续接失败单不再建议 `codex_continue`，改为建议原地复用槽位派单。
+- 冷建槽位原子预占标记与碰撞换号重试：`acquireJobWorktree` 与 `checkoutVerifyWorktree` 在 `git worktree add` 前以 `wx` 独占预占 `_j/.dcc-owner-<n>.json` 归属标记并跳过已有他实例标记的槽号；`git worktree add` 失败时仅清理自己创建的标记，遇槽位目录并发碰撞自动递增换号重试。
+- 项目总览旧分支缓存透传与刷新：`buildWorkspaceOverview` 与 `listProjectConversations` 透传 `getCachedPendingLegacyConvs`，使项目总览与目的栏的“排队（等旧分支合并）”状态一致；为 `pendingLegacyConvCache` 增加 60 秒 TTL 过期，并在 `codex_worktree(action="status")` 时即时刷新缓存。
+- 目的标签质量规则与弱标签拦截：更新 `docs/planner-intents.md` 与 `codex_intent` 工具参数说明，明确 `quote` 选最直接说出“要做什么+对什么”的原话片段、`tag` 为覆盖动作和对象的有序子序列；`validateIntentTag` 在保持“逐字出自原话有序子序列”前提下低成本拒绝纯确认词/语气词/纯标点等明显无效标签（如“好的”“继续”“搞定”“全部搞定”）。
+- 补齐 review-255 边界回归测试（`-2` 后缀旧分支交接链、交接继承目的、非 git 目录 `codex_run` 完整生命周期、`gemini_write` `reuse_draft`、内层 `slots.register` 报错捕获与探针中止/报错卸载）。
+
 `0.9.258` 端到端审计与交接修复、跨实例槽位归属隔离：
 - 项目总览“等你”计数：对话级等待态（如目标阻塞但无活跃提问）计入项目总览“等你”计数并在卡片展示等待原因。
 - 降级扫描修复：`projcache` 降级扫描保留普通会话（`rows.subagent.val={}`），仅过滤含真实 `identity` 的子代理会话。
@@ -446,6 +456,16 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.259` Review follow-ups, intent tag quality improvements, and retained:dirty slot deadlock fix:
+- Failed/cancelled `retained:dirty` slot recovery (resolves deadlock with uncontinuable `model_refused` / missing-report failures):
+  - Planner receipt & idempotent re-query: when a failed/cancelled write job retains a dirty slot, `settleJobWorktree` (both on initial settlement and on idempotent `codex_status` queries) returns the slot path, real dirty count, top 3 sample files, blocked intent, and actionable `codex_run(write: true, intent_id, cwd: <slot>)` in-place reuse guidance (preserving valuable artifacts and restoring accidental deletions; conductor never auto-deletes/resets).
+  - In-place superseding & strict verification gating: `prepareJobWorktree` records `routing.supersedes_job_id` when reusing a retained slot (projected by `codex_runner.py` `list_jobs`); `parentJobIdOf` recognizes `supersedes_job_id`, and `findUnsupersededFailedWriteJobs` requires a subsequent completed write job with passing verification (`verified`/`accepted_deviations`) before unblocking; separate-slot dispatches never unblock a retained slot.
+  - Real counts & uncontinuable wording: `merge-health.json` uses real `retained_detail.count` for `count` and `"等 N 个"`; `mergeIntentGate` and intent state no longer suggest `codex_continue` for uncontinuable failures (`model_refused`, `report_status=missing`, `invalid`), guiding in-place slot reuse instead.
+- Atomic owner-marker reservation & collision retry on cold slot creation: `acquireJobWorktree` and `checkoutVerifyWorktree` exclusively pre-create `_j/.dcc-owner-<n>.json` (`flag: 'wx'`) before `git worktree add`, skip slots with existing foreign markers without overwriting, clean up only self-created markers on failure, and increment-retry on concurrent slot directory collisions.
+- Pending legacy conv cache forwarding & refresh: `buildWorkspaceOverview` and `listProjectConversations` now forward `getCachedPendingLegacyConvs` so workspace overview stays consistent with the dock; `pendingLegacyConvCache` adds a 60s TTL and refreshes immediately on `codex_worktree(action="status")`.
+- Intent tag quality rules & filler-tag rejection: updated `docs/planner-intents.md` and `codex_intent` schema descriptions to select verbatim snippets stating "what to do + on what" and action+object subsequence tags; `validateIntentTag` rejects obvious filler/acknowledgment/punctuation-only tags while preserving the strict verbatim ordered-subsequence rule.
+- Added remaining review-255 edge-case regression tests (`-2` suffix conv branch over handover chain, inherited intent, non-git `codex_run` full lifecycle, `gemini_write` `reuse_draft`, inner `slots.register` error capture, and offscreen dock probe unmount on abort/throw).
 
 `0.9.258` E2E & handover audit fixes and cross-instance slot ownership isolation:
 - Project overview "waiting for you" count: counts conversation-level waiting states (e.g. blocked goal without active questions) once in project summaries and renders the waiting reason on cards.

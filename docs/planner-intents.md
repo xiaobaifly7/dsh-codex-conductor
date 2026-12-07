@@ -1,7 +1,7 @@
 ## 多目的管理规则（追加进 `planner-prompt.md`）
 
 1. 一个对话代表“一件事”，`codex_purpose` 只用来记整场对话的一句话主题（侧栏标题），绝不用 `codex_purpose` 记具体目的。
-2. 用户提出新目的时，先调用 `codex_intent(action="open")` 引用用户原话（`source_utterance` 默认最新一条 `uN`）；`quote` 必须是用户原话子串、禁止改写，`tag` 限 12 字以内且必须是 `quote` 中按顺序出现的字。
+2. 用户提出新目的时，先调用 `codex_intent(action="open")` 引用用户原话（`source_utterance` 默认最新一条 `uN`）；`quote` 必须是用户原话子串、禁止改写，`tag` 限 12 字以内且必须是 `quote` 中按顺序出现的字。`quote` 选最直接说出“要做什么+对什么”的那句原话片段（若最新一条只是“好的”“继续”等确认词或空泛口头语，把 `source_utterance` 指回前面真正说明需求的那条 `uN`）；`tag` 从 `quote` 中按序抽取、尽量覆盖动作和对象（如“测试渗透能力”“做可视化面板”），不要挑纯语气词或只截半个空泛动作（如“搞定”“优化”）。本对话还没有任何目的时（包括老对话），派第一张写入单前也要先开目的。
 3. 每次通过 `codex_intent(action="open")` 记下新目的后，在回复用户的第一行直接回显工具返回的 `记为目的 N：<tag>`。
 4. 一句话里包含多个独立目的时，逐个调用 `codex_intent(action="open")`，每条用 `quote` 精确摘录对应片段；存在先后依赖时填 `depends_on`。
 5. 用户对已有目的做补充或微调时，用 `codex_intent(action="append", intent_id="I<N>", ...)` 追加原话，不新开目的，也不改写旧原话。

@@ -1526,26 +1526,63 @@ export async function acquireJobWorktree({
     };
   }
 
-  // 冷路径：创建新槽位 _j/<n>。
+  // 冷路径：创建新槽位 _j/<n>（先以 wx 独占预占归属标记，失败仅清理自己创建的标记，目录/标记碰撞时递增换号重试）。
   const parent = jobPoolParent(repo, root);
   const usedIds = new Set(existingSlots.map(s => s?.slot_id).filter(Boolean));
-  let n = 1;
-  while (usedIds.has(`_j/${n}`) || lexists(path.join(parent, String(n)))) n++;
-  const slotId = `_j/${n}`;
-  const slotPath = path.join(parent, String(n));
   mkdirSync(parent, { recursive: true });
   const crossVolumeWarning = !sameDrive(repo, parent)
     ? `worktree 目录 ${parent} 与原仓库 ${repo} 不在同一卷，被忽略文件的硬链接可能失败（EXDEV）。` : undefined;
 
-  const addArgs = checkoutExistingBranch
-    ? ['worktree', 'add', slotPath, targetBranch]
-    : ['worktree', 'add', '-b', targetBranch, slotPath, base];
-  const added = await gitRun(repo, addArgs, { timeout: 600_000 });
-  if (added.code) {
-    if (!checkoutExistingBranch) await gitRun(repo, ['branch', '-d', targetBranch]);
-    throw new Error(`git worktree add 失败：${added.stderr || `退出码 ${added.code}`}`);
+  const COLD_SLOT_MAX_ATTEMPTS = 16;
+  let n = 1;
+  let slotId = '';
+  let slotPath = '';
+  let created = false;
+  for (let attempt = 0; attempt < COLD_SLOT_MAX_ATTEMPTS; attempt++) {
+    while (
+      usedIds.has(`_j/${n}`) ||
+      lexists(path.join(parent, String(n))) ||
+      lexists(slotOwnerMarkerPath(path.join(parent, String(n))))
+    ) {
+      n++;
+    }
+    slotId = `_j/${n}`;
+    slotPath = path.join(parent, String(n));
+    let reservedMarker = false;
+    if (ownerStateDir) {
+      const reserved = reserveSlotOwnerMarker(slotPath, ownerStateDir, slotId);
+      if (!reserved.ok && reserved.exists) {
+        n++;
+        continue;
+      }
+      reservedMarker = reserved.reserved;
+      if (lexists(slotPath)) {
+        if (reservedMarker) removeSlotOwnerMarker(slotPath, rawFs, ownerStateDir);
+        n++;
+        continue;
+      }
+    }
+
+    const addArgs = checkoutExistingBranch
+      ? ['worktree', 'add', slotPath, targetBranch]
+      : ['worktree', 'add', '-b', targetBranch, slotPath, base];
+    const added = await _gitRun(repo, addArgs, { timeout: 600_000 });
+    if (added.code) {
+      if (reservedMarker) removeSlotOwnerMarker(slotPath, rawFs, ownerStateDir);
+      if (!checkoutExistingBranch) await _gitRun(repo, ['branch', '-d', targetBranch]);
+      if (isSlotDirCollisionError(slotPath, added.stderr) && attempt + 1 < COLD_SLOT_MAX_ATTEMPTS) {
+        n++;
+        continue;
+      }
+      throw new Error(`git worktree add 失败：${added.stderr || `退出码 ${added.code}`}`);
+    }
+    if (ownerStateDir && !reservedMarker) writeSlotOwnerMarker(slotPath, ownerStateDir, slotId);
+    created = true;
+    break;
   }
-  if (ownerStateDir) writeSlotOwnerMarker(slotPath, ownerStateDir, slotId);
+  if (!created) {
+    throw new Error(`git worktree add 失败：连续 ${COLD_SLOT_MAX_ATTEMPTS} 次冷建槽位碰撞，未能预占可用槽位`);
+  }
   const synced = deferSync ? { links: [], needs_sync: true }
     : await syncIgnored(repo, slotPath, [], { cacheMs, targetRef: base });
   return {
@@ -1562,7 +1599,7 @@ export async function acquireJobWorktree({
 // 为核验单准备固定在 commit 上的隔离只读槽位（快路径仅借 idle 且 HEAD===sha 槽位，慢路径借/建槽 detached checkout）。
 export async function checkoutVerifyWorktree({
   repo, root, commit, existingSlots = [], preferredSlot = null, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
-  ownerStateDir = '', _logger = null,
+  ownerStateDir = '', _logger = null, _gitRun = gitRun,
 }) {
   const sha = (await git(repo, ['rev-parse', '--verify', commit])).trim();
 
@@ -1640,17 +1677,57 @@ export async function checkoutVerifyWorktree({
     };
   }
 
-  // 冷路径：新建 detached 槽位。
+  // 冷路径：新建 detached 槽位（先以 wx 独占预占归属标记，失败仅清理自己创建的标记，目录/标记碰撞时递增换号重试）。
   const parent = jobPoolParent(repo, root);
   const usedIds = new Set(existingSlots.map(s => s?.slot_id).filter(Boolean));
-  let n = 1;
-  while (usedIds.has(`_j/${n}`) || lexists(path.join(parent, String(n)))) n++;
-  const slotId = `_j/${n}`;
-  const slotPath = path.join(parent, String(n));
   mkdirSync(parent, { recursive: true });
-  const added = await gitRun(repo, ['worktree', 'add', '--detach', slotPath, sha], { timeout: 600_000 });
-  if (added.code) throw new Error(`核验槽位检出失败：${added.stderr || `退出码 ${added.code}`}`);
-  if (ownerStateDir) writeSlotOwnerMarker(slotPath, ownerStateDir, slotId);
+
+  const COLD_SLOT_MAX_ATTEMPTS = 16;
+  let n = 1;
+  let slotId = '';
+  let slotPath = '';
+  let created = false;
+  for (let attempt = 0; attempt < COLD_SLOT_MAX_ATTEMPTS; attempt++) {
+    while (
+      usedIds.has(`_j/${n}`) ||
+      lexists(path.join(parent, String(n))) ||
+      lexists(slotOwnerMarkerPath(path.join(parent, String(n))))
+    ) {
+      n++;
+    }
+    slotId = `_j/${n}`;
+    slotPath = path.join(parent, String(n));
+    let reservedMarker = false;
+    if (ownerStateDir) {
+      const reserved = reserveSlotOwnerMarker(slotPath, ownerStateDir, slotId);
+      if (!reserved.ok && reserved.exists) {
+        n++;
+        continue;
+      }
+      reservedMarker = reserved.reserved;
+      if (lexists(slotPath)) {
+        if (reservedMarker) removeSlotOwnerMarker(slotPath, rawFs, ownerStateDir);
+        n++;
+        continue;
+      }
+    }
+
+    const added = await _gitRun(repo, ['worktree', 'add', '--detach', slotPath, sha], { timeout: 600_000 });
+    if (added.code) {
+      if (reservedMarker) removeSlotOwnerMarker(slotPath, rawFs, ownerStateDir);
+      if (isSlotDirCollisionError(slotPath, added.stderr) && attempt + 1 < COLD_SLOT_MAX_ATTEMPTS) {
+        n++;
+        continue;
+      }
+      throw new Error(`核验槽位检出失败：${added.stderr || `退出码 ${added.code}`}`);
+    }
+    if (ownerStateDir && !reservedMarker) writeSlotOwnerMarker(slotPath, ownerStateDir, slotId);
+    created = true;
+    break;
+  }
+  if (!created) {
+    throw new Error(`核验槽位检出失败：连续 ${COLD_SLOT_MAX_ATTEMPTS} 次冷建槽位碰撞，未能预占可用槽位`);
+  }
   const synced = deferSync ? { links: [], needs_sync: true }
     : await syncIgnored(repo, slotPath, [], { cacheMs, targetRef: sha });
   return {
@@ -3537,6 +3614,37 @@ export function readSlotOwnerMarker(slotPath, fsOps = rawFs) {
     updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
     error: null,
   };
+}
+
+function isSlotDirCollisionError(slotPath, stderr = '') {
+  const text = String(stderr || '');
+  if (/a branch named .* already exists/i.test(text)) return false;
+  return lexists(slotPath) || /already exists/i.test(text);
+}
+
+// 冷建槽位独占预占归属标记（O_CREAT | O_EXCL / flag: 'wx'），避免多实例同时冷建选中同一编号及崩溃产生无标记孤儿槽。
+export function reserveSlotOwnerMarker(slotPath, stateDir, slotId = null, fsOps = rawFs) {
+  const file = slotOwnerMarkerPath(slotPath);
+  if (!file || !stateDir || typeof stateDir !== 'string' || !stateDir.trim()) {
+    return { ok: true, reserved: false, exists: false, file: '' };
+  }
+  const resolvedStateDir = resolveRealPath(stateDir.trim(), fsOps);
+  const payload = {
+    state_dir: resolvedStateDir,
+    state_dir_key: pathKey(resolvedStateDir),
+    slot_id: slotId || `_j/${path.basename(resolveRealPath(slotPath, fsOps))}`,
+    updated_at: new Date().toISOString(),
+  };
+  try {
+    fsOps.mkdirSync(path.dirname(file), { recursive: true });
+    fsOps.writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', { flag: 'wx' });
+    return { ok: true, reserved: true, exists: false, file };
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      return { ok: false, reserved: false, exists: true, file, error };
+    }
+    return { ok: false, reserved: false, exists: false, file, error };
+  }
 }
 
 export function writeSlotOwnerMarker(slotPath, stateDir, slotId = null, fsOps = rawFs) {

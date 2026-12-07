@@ -1252,3 +1252,224 @@ test('edge cases: codex_run_batch mixed read/write, repo subdirectory cwd, git f
     assert.ok(ok.job_id, 'git failure on open worktree entry must fail-open');
   }
 });
+
+test('review-255 #5 coverage: non-matching conv (-2) via handover chain, inherited intent, non-git codex_run open->done, and gemini_write reuse_draft', async () => {
+  // 1) Non-matching conv branch name (-2 suffix) inherited via handover-aliases.json
+  {
+    const root = path.join(tmp, 'r255-conv-suffix2-handover');
+    const repo = path.join(root, 'repo');
+    const stateDir = path.join(root, 'state');
+    const wtRoot = path.join(root, 'wts');
+    mkdirSync(path.join(repo, 'src'), { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(path.join(repo, 'src', 'a.txt'), 'init\n');
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, 'config', 'core.autocrlf', 'false');
+    commitAll(repo, 'init');
+
+    const oldSid = 'session-cc112233-old';
+    const newSid = 'session-dd445566-new';
+    // Pre-create conv/cc112233 so openWorktree produces a -2 suffix branch (conv/cc112233-2)
+    git(repo, 'branch', 'conv/cc112233');
+    const openedWt = await openWorktree({ repo, root: wtRoot, owner: oldSid });
+    assert.match(openedWt.branch, /-2$/, 'branch name must have -2 suffix');
+    writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+      [`${oldSid}::${repo}`]: { status: 'open', repo, ...openedWt, at: new Date().toISOString() },
+    }));
+    writeFileSync(path.join(stateDir, 'handover.json'), JSON.stringify({
+      links: { [newSid]: { from: oldSid, at: new Date().toISOString() } },
+    }));
+
+    const h = createHarness({
+      workDir: repo,
+      stateDir,
+      sessionId: newSid,
+      log: [userEvent('把模块逻辑改一下')],
+      worktree: { repos: [repo], root: wtRoot, perJob: true },
+    });
+
+    // ahead === 0 on conv/cc112233-2 -> blocked
+    await assert.rejects(
+      () => h.tools.get('codex_run').execute({
+        task: '修改模块逻辑并跑通单测',
+        acceptance: ['单测通过'],
+        write: true,
+        cwd: repo,
+      }, h.exec),
+      /本对话还没有目的/,
+    );
+
+    // ahead === 1 on conv/cc112233-2 -> bypassed via handover alias chain
+    writeFileSync(path.join(openedWt.path, 'src', 'a.txt'), 'ahead-on-suffix2\n');
+    commitAll(openedWt.path, 'commit on -2 conv branch');
+    const ok = await h.tools.get('codex_run').execute({
+      task: '继续推进后缀 -2 的旧对话分支改动',
+      acceptance: ['改动落盘'],
+      write: true,
+      cwd: repo,
+    }, h.exec);
+    assert.ok(ok.job_id, 'ahead conv/*-2 branch via handover chain must bypass 0-intent gate');
+  }
+
+  // 2) Handover child session inheriting active intent auto-attaches I1 without hitting 0-intent gate
+  {
+    const root = path.join(tmp, 'r255-handover-inherited-intent');
+    const workDir = path.join(root, 'work');
+    const stateDir = path.join(root, 'state');
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    const oldSid = 'session-inh01-old';
+    const newSid = 'session-inh02-new';
+    writeFileSync(path.join(stateDir, 'handover.json'), JSON.stringify({
+      links: { [newSid]: { from: oldSid, at: new Date().toISOString() } },
+    }));
+    writeFileSync(path.join(stateDir, 'session-intents.json'), JSON.stringify({
+      [newSid]: {
+        intents: [{
+          id: 'I1',
+          tag: '优化脚本性能',
+          verbatim: [{ u: 'u1', quote: '把导出脚本性能再优化一下', at: new Date().toISOString() }],
+          depends_on: [],
+          lifecycle: 'active',
+          inherited_from: oldSid,
+          inherited_state: { state: 'queued', state_label: '排队' },
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }],
+        job_links: {},
+        max_intent_num: 1,
+      },
+    }));
+
+    const h = createHarness({
+      workDir,
+      stateDir,
+      sessionId: newSid,
+      log: [userEvent('按原计划继续把导出脚本改完')],
+    });
+    const res = await h.tools.get('codex_run').execute({
+      task: '继续优化导出脚本性能并补充基准',
+      acceptance: ['性能达标'],
+      write: true,
+      cwd: workDir,
+    }, h.exec);
+    assert.ok(res.job_id);
+    assert.equal(h.dispatched[0].context.routing?.intent_id, 'I1', 'handover child with 1 inherited working intent must auto-attach I1');
+  }
+
+  // 3) Non-git directory completes full codex_intent(open) -> codex_run(write=true) -> codex_review(verified) -> done lifecycle
+  {
+    const root = path.join(tmp, 'r255-nongit-codex-lifecycle');
+    const workDir = path.join(root, 'notes');
+    const stateDir = path.join(root, 'state');
+    const h = createHarness({
+      workDir,
+      stateDir,
+      sessionId: 'session-nongit-codex',
+      log: [userEvent('整理项目架构说明文档并补目录')],
+    });
+    const opened = await h.tools.get('codex_intent').execute({
+      action: 'open',
+      quote: '整理项目架构说明文档并补目录',
+      tag: '整理架构文档',
+    }, h.exec);
+    assert.equal(opened.intent.id, 'I1');
+
+    const queued = await h.tools.get('codex_intent').execute({ action: 'list' }, h.exec);
+    assert.equal(queued.intents[0].state, 'queued');
+
+    const runRes = await h.tools.get('codex_run').execute({
+      task: '整理项目架构说明文档并补充章节目录',
+      acceptance: ['目录完整'],
+      write: true,
+      cwd: workDir,
+      intent_id: 'I1',
+    }, h.exec);
+    const running = await h.tools.get('codex_intent').execute({ action: 'list' }, h.exec);
+    assert.equal(running.intents[0].state, 'running');
+
+    const job = h.jobsById.get(runRes.job_id);
+    job.status = 'completed';
+    job.execution_status = 'completed';
+    job.structured = {
+      summary: '已完成目录整理',
+      criteria: [{ criterion: '目录完整', status: 'met', evidence: '已补齐目录' }],
+      files_changed: ['README.md'],
+      blockers: [],
+      unresolved: [],
+      deviations: [],
+    };
+    await h.tools.get('codex_review').execute({
+      job_id: runRes.job_id,
+      status: 'verified',
+      criteria: [{ index: 1, status: 'met', evidence: '已核对目录和文档内容完整' }],
+    }, h.exec);
+
+    const done = await h.tools.get('codex_intent').execute({ action: 'list' }, h.exec);
+    assert.equal(done.intents[0].state, 'done', 'non-git codex_run + codex_review(verified) must reach done');
+
+    // Subsequent write without intent_id must be rejected because I1 is already done
+    await assert.rejects(
+      () => h.tools.get('codex_run').execute({
+        task: '再新增一份部署排查指南文档',
+        acceptance: ['指南完整'],
+        write: true,
+        cwd: workDir,
+      }, h.exec),
+      /用户提的新需求请先调用 codex_intent\(action="open"\) 新开目的/,
+    );
+  }
+
+  // 4) gemini_write with reuse_draft respects 0-intent gate and adopts saved draft cleanly once intent is opened
+  {
+    const root = path.join(tmp, 'r255-gemini-reuse-draft');
+    const workDir = path.join(root, 'notes');
+    const stateDir = path.join(root, 'state');
+    const draftsDir = path.join(stateDir, 'gemini-drafts');
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(draftsDir, { recursive: true });
+    writeFileSync(path.join(workDir, 'src.md'), '# 素材\n');
+    const draftFile = path.join(draftsDir, 'saved-ch1.md');
+    writeFileSync(draftFile, '# 已保存草稿\n这是复用的正文内容。\n');
+
+    const h = createHarness({
+      workDir,
+      stateDir,
+      sessionId: 'session-gem-reuse',
+      log: [userEvent('采用已有草稿生成第一章正文')],
+    });
+
+    await assert.rejects(
+      () => h.tools.get('gemini_write').execute({
+        prompt: '采用已有草稿输出第一章，不要编造事实。',
+        sources: ['src.md'],
+        output: 'chapter1.md',
+        reuse_draft: draftFile,
+        cwd: workDir,
+        background: false,
+      }, h.exec),
+      /本对话还没有目的/,
+    );
+    assert.equal(h.wasGeminiLaunched(), false, 'blocked reuse_draft gemini_write must not launch Gemini');
+
+    await h.tools.get('codex_intent').execute({
+      action: 'open',
+      quote: '采用已有草稿生成第一章正文',
+      tag: '生成第一章正文',
+    }, h.exec);
+    const res = await h.tools.get('gemini_write').execute({
+      prompt: '采用已有草稿输出第一章，不要编造事实。',
+      sources: ['src.md'],
+      output: 'chapter1.md',
+      reuse_draft: draftFile,
+      intent_id: 'I1',
+      cwd: workDir,
+      background: false,
+    }, h.exec);
+    assert.equal(h.wasGeminiLaunched(), false, 'reuse_draft must adopt saved draft without re-launching Gemini');
+    assert.equal(res.status, 'completed');
+    assert.match(readFileSync(path.join(workDir, 'chapter1.md'), 'utf8'), /这是复用的正文内容/);
+    const listed = await h.tools.get('codex_intent').execute({ action: 'list' }, h.exec);
+    assert.equal(listed.intents[0].state, 'done', 'completed reuse_draft gemini_write must transition intent to done');
+  }
+});

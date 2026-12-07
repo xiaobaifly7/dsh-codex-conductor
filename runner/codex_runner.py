@@ -5791,7 +5791,7 @@ def list_jobs(args):
                             "worktree_verify_owner", "worktree_verify_slot", "intent_id",
                             "auto_resolve", "auto_resolve_conflict_key", "auto_resolve_kind", "auto_resolve_attempt",
                             "auto_resolve_target_branch", "auto_resolve_source_job_id", "auto_resolve_source_slot_id",
-                            "auto_resolve_source_commit",
+                            "auto_resolve_source_commit", "supersedes_job_id",
                             "dag_id", "dag_node_id", "dag_dispatch_token")
                             if (j["context"].get("routing") or {}).get(key)}}
              if j.get("context") else None,

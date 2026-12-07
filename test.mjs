@@ -82,7 +82,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
         'export const createPurposeStore = () => ({}), createMergeHealthStore = () => ({}), buildWorkspaceOverview = async () => ({}), listProjectConversations = async () => ({}), findSameProjectConversation = async () => null, findGitRoot = () => ({ project: "", isGit: false }), normalizePurpose = (s) => s;\n');
       writeFileSync(path.join(dir, 'intent.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('intent-${version}');\n` +
-        'export const createIntentStore = () => ({ resolve: () => ({ intents: [], job_links: {} }), resolveJobIntentId: () => null }), readSessionUtterances = async () => [], buildSessionIntents = async () => ({ session_id: "", intents: [] }), canonicalIntentId = (s) => s, intentEchoLine = () => "", UTTERANCE_ID_RE = /^u([1-9]\\d*)$/i;\n');
+        'export const createIntentStore = () => ({ resolve: () => ({ intents: [], job_links: {} }), resolveJobIntentId: () => null }), readSessionUtterances = async () => [], buildSessionIntents = async () => ({ session_id: "", intents: [] }), canonicalIntentId = (s) => s, intentEchoLine = () => "", isUncontinuableFailedJob = () => false, UTTERANCE_ID_RE = /^u([1-9]\\d*)$/i;\n');
       writeFileSync(path.join(dir, 'derive.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('derive-${version}');\n` +
         'export const deriveSession = async () => ({}), steerDeriveSession = async () => ({});\n');
