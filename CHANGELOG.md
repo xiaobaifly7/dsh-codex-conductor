@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.260` 修复自身工作目录位于主仓被忽略普通目录内时误触发整锁（PR #216）：
+- 窄豁免判定与 JS/runner 统一：当对话工作目录（`R = realpath(cwd)`）严格位于主仓某个被忽略的真实普通目录 `T`（非 junction/symlink，且 `R` 不在 `conv_wt` 内）之下，且所有写入范围（`scope` / `writable_roots`）以 `R` 为基准解析物理路径（含逐级展开已存在祖先 `realpath` 与折叠 `..`）后全部位于 `R` 之内时，不再因共享被忽略目录触发 `worktree_lock_all` 整锁；JS 端（`worktree.mjs:evaluateOwnIgnoredDirExemption`）与 Python runner 端（`runner/codex_runner.py:_own_ignored_dir_exempt`）保持完全同口径，并在 WSL `/mnt/<盘符>/` 下统一大小写折叠规则（保留 `cwd` 原始大小写构造路径），确保含大写字母目录两边判定一致；不满足条件（如仓库根写入、逃逸至同级 worktree 或目标为符号链接/junction）时仍保持整锁。
+- 派单判定性能优化：`sharedIgnoredOverlap` 先做词法短路，`R` 与 `T` 的 `realpath` 每次派单最多计算一次，遍历 slot links 时零 `realpath` 系统调用，显著降低派单判定耗时（541 条 links 实测中位数由 4.14ms / 3.05ms 降至 1.55ms / 0.60ms）。
+- 审查反例与回归测试：在 `worktree.test.mjs`、`verify.test.mjs`、`runner/test_codex_runner.py` 补齐自身目录不整锁、仓库根写入仍整锁、同级 worktree 逃逸、审查反例（1a/1b/1c/2）以及含大写目录（WSL `/mnt/<drive>/`）的端到端与单元测试。
+
 `0.9.259` 审查建议收尾、目的标签质量改进与失败脏槽位死锁修复：
 - 失败/取消单 `retained:dirty` 槽位闭环（解除 `model_refused` 等不可续接失败单双重死锁）：
   - 结算回执与幂等重查：失败/取消单落入 `retained:dirty`（或其他非豁免保留态）时，`settleJobWorktree` 首次结算与 `codex_status` 幂等重查均返回含槽位路径、真实脏文件总数、前 3 个样本、受阻目的与 `codex_run(write: true, intent_id, cwd: <槽位>)` 原地复用指引（要求保留有价值产物并恢复误删，插件绝不自动删除/重置）。
@@ -457,6 +462,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.260` Fix false-positive full worktree lock when own cwd lives under a regular ignored directory (PR #216):
+- Narrow exemption unified across JS and runner: when a session's `R = realpath(cwd)` lies strictly beneath a real (non-junction/non-symlink) ignored directory `T` in the main repo (with `R` outside `conv_wt`), and all `scope` / `writable_roots` entries resolve physically within `R` (resolving existing ancestors' `realpath` before folding `..`), dispatch no longer triggers `worktree_lock_all`; `worktree.mjs:evaluateOwnIgnoredDirExemption` and `runner/codex_runner.py:_own_ignored_dir_exempt` share the exact same rule, including consistent WSL `/mnt/<drive>/` case-folding for uppercase ignored directories; non-qualifying cases (repo-root writes, sibling worktree escapes, symlink/junction targets) still lock all.
+- Dispatch check performance: `sharedIgnoredOverlap` applies lexical short-circuiting and computes `realpath` for `R` and `T` at most once per dispatch with zero `realpath` syscalls inside the slot-links loop (median check time on 541 links reduced from 4.14ms / 3.05ms to 1.55ms / 0.60ms).
+- Review counterexample & regression tests: expanded `worktree.test.mjs`, `verify.test.mjs`, and `runner/test_codex_runner.py` covering own-cwd exemption, repo-root writes, sibling worktree escapes, review counterexamples (1a/1b/1c/2), and uppercase directories under WSL `/mnt/<drive>/`.
 
 `0.9.259` Review follow-ups, intent tag quality improvements, and retained:dirty slot deadlock fix:
 - Failed/cancelled `retained:dirty` slot recovery (resolves deadlock with uncontinuable `model_refused` / missing-report failures):
