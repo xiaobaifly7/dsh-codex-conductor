@@ -429,8 +429,10 @@ test('scanner handles timeout and errors silently with one log line without thro
     now: () => nowMs,
     logger: { warn: (m) => logs.push(String(m)) },
   });
+  // 扫描器的超时计时器是 unref 的（不拖住宿主退出）；测试里没有别的句柄时 Linux 会先清空事件循环，这里撑住到扫描结束。
+  const keepAlive = setInterval(() => {}, 1_000);
   const started = Date.now();
-  const toRes = await timeoutScanner.scan();
+  const toRes = await timeoutScanner.scan().finally(() => clearInterval(keepAlive));
   const elapsed = Date.now() - started;
   assert.equal(toRes.ok, false);
   assert.equal(toRes.reason, 'error');
