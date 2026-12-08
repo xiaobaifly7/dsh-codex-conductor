@@ -1177,6 +1177,7 @@ test('suggestion #4 (job_to_intent copy): same-intent parallel write conflict pr
   assert.equal(arJob.context.routing.auto_resolve_kind, 'job_to_intent');
   const arTask = arJob.context.task;
   const arAcc = (arJob.context.acceptance || []).join('\n');
-  assert.doesNotMatch(arTask, /对方目的|两个目的|互相矛盾|AUTO_RESOLVE_CONTRADICTORY_INTENTS/, 'job_to_intent task must not mention cross-intent contradiction');
-  assert.doesNotMatch(arAcc, /对方目的|两个目的|互相矛盾|AUTO_RESOLVE_CONTRADICTORY_INTENTS/, 'job_to_intent acceptance must not mention cross-intent contradiction');
+  // 0.9.265 adds same-intent AUTO_RESOLVE_CONTRADICTORY_JOBS handling to job_to_intent while still omitting cross-intent wording/marker.
+  assert.doesNotMatch(arTask, /对方目的|两个目的|AUTO_RESOLVE_CONTRADICTORY_INTENTS/, 'job_to_intent task must not mention cross-intent contradiction');
+  assert.doesNotMatch(arAcc, /对方目的|两个目的|AUTO_RESOLVE_CONTRADICTORY_INTENTS/, 'job_to_intent acceptance must not mention cross-intent contradiction');
 });

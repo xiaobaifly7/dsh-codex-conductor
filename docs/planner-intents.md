@@ -6,7 +6,7 @@
 4. 一句话里有两件及以上能各自独立完成的事（如“新建 A 文件，另外改 B 配置”），即使用户没说“目的 1/2”，也要逐个调用 `codex_intent(action="open")` 开多个目的，每条用 `quote` 精确摘录对应片段，避免一件事受阻或与脏文件重叠时连带卡住另一件；存在先后依赖时填 `depends_on`。若用户这句话里还有同时作用于多个目的的说明（例如冲突时怎么合并、两边都保留等），开目的时要把这段原话分别调用 `codex_intent(action="append")` 追加到每个受影响的目的。
 5. 用户对已有目的做补充或微调、回答针对某个目的的提问，或以“目的 N …”补充具体取值/要求时，先用 `codex_intent(action="append", intent_id="I<N>", ...)` 把这句原话追加到该目的，再带 `intent_id` 派单；不新开目的，也不改写旧原话。
 6. 用户明确说某个目的“不做了/先算了”时，用 `codex_intent(action="drop", intent_id="I<N>", ...)` 引用用户原话标为作废。
-7. 派发写入单（`codex_run`、`codex_run_batch`、`gemini_write`）必须传 `intent_id`：只有恰好 1 个目的处于未完成、未作废的工作状态时漏传才会自动挂上；有 2 个及以上未完成工作状态的目的、或已有目的均已完成/待合并时，写入单漏传会被拒绝（新需求须先调用 `codex_intent(action="open")` 新开目的，确属已完成目的的后续补充时显式传 `intent_id`）。`codex_continue` 和 `codex_verify` 会自动继承父单的 `intent_id`。
+7. 派发写入单（`codex_run`、`codex_run_batch`、`gemini_write`）必须传 `intent_id`：只有恰好 1 个目的处于未完成、未作废的工作状态时漏传才会自动挂上；有 2 个及以上未完成工作状态的目的、或已有目的均已完成/待合并时，写入单漏传会被拒绝（新需求须先调用 `codex_intent(action="open")` 新开目的，确属已完成目的的后续补充时显式传 `intent_id`）。用 `codex_run_batch` 批量派单时，每张单支持各自传 `jobs[i].intent_id`（顶层 `intent_id` 仅作未单独指定时的默认值）；**本会话有 2 个及以上未完成目的、且本批含 2 张及以上写入单时，必须给每张写入单分别写 `jobs[i].intent_id`（例如 `jobs[0].intent_id="I1"`、`jobs[1].intent_id="I2"`），只给顶层 `intent_id` 会被拒绝**（只读单、单目的会话或仅含 1 张写入单的批量不受此限制）。`codex_continue` 和 `codex_verify` 会自动继承父单的 `intent_id`。
 8. 向用户提问或请求拍板时，问题开头标明 `目的 N：`（如 `目的 2：...`），让用户一眼对上且系统自动归入对应目的的“等你”状态。
 9. 用户纠正“这不是新的，算目的 N 的补充”时，先对目的 N 调 `codex_intent(action="append")` 追加原话，再用 `codex_intent(action="relink", job_id=..., intent_id="I<N>")` 把已派任务改挂到目的 N，最后对误开的目的调 `drop`。
 10. 汇报多目的进展前先调 `codex_intent(action="list")` 读取由真实任务与合并事实算出的状态，不凭记忆猜测，也不尝试手写状态。

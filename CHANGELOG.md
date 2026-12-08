@@ -2,6 +2,14 @@
 
 [English](#english)
 
+`0.9.265` `codex_run_batch` 按单 `intent_id` 守卫与同目的写单冲突（`job_to_intent`）双向任务书/矛盾转「等你」：
+- `codex_run_batch` 每单独立 `intent_id` 与多目的守卫（`index.mjs`、`docs/planner-intents.md`、`PLANNER_WORKFLOW`）：
+  - 明确支持每张单各自的 `jobs[i].intent_id`（沿用与 `codex_run` 相同的校验规则），顶层 `intent_id` 仍作为未单独指定时的默认值；同步更新工具描述、参数说明、`docs/planner-intents.md` 与 `PLANNER_WORKFLOW`。
+  - 新增守卫：同一会话有 2 个及以上未完成工作状态的目的、且本次批量含 2 张及以上写入单时，要求每张写入单都必须显式写 `jobs[i].intent_id`，只给顶层 `intent_id` 或漏写任一写入单的 `intent_id` 时整批拒绝并提示「本会话有多个目的，批量派单请给每张单分别写 intent_id（例如 jobs[0].intent_id="I1"、jobs[1].intent_id="I2"）」；只读单、单未完成目的会话与仅含 1 张写入单的批量不受影响。
+- 同目的写单冲突（`job_to_intent`）自动解冲突任务书与矛盾转「等你」（`index.mjs`、`intent.mjs`、`purpose.mjs`）：
+  - 新增 `resolveConflictingSameIntentJobs`，在 `job_to_intent` 冲突时除本目的原话外，于自动解冲突任务书附上两张冲突任务单（“本单”与“已合入的那张单”）各自的意图/验收原文只读参考块（同样接受 M2 敏感内容护栏扫描），要求同时保留两张单的有效改动。
+  - 若两张单对同一处的要求确实互相矛盾、且本目的原话未说明怎么合并时，不得只保留一边；执行端通过结构化报告 `blockers`（`kind: "task_conflict"`, `id: "AUTO_RESOLVE_CONTRADICTORY_JOBS"`）上报矛盾后，沿用 0.9.264 同一套丢弃槽位、结案、持久化矛盾终态及 `append` 原话后重置重试的机制进入「等你」，新增原因码 `auto_resolve_contradictory_jobs` 并区分文案为「同一目的里的两张任务单对同一处的要求互相矛盾，需你决定」；`mergeIntent` 在用户补充原话重置矛盾后自动重入该 `job_to_intent` 冲突的解冲突流程。
+
 `0.9.264` 自动解冲突附带对方目的原话、矛盾转「等你」与跨目的说明规则：
 - 自动解冲突任务书附带对方目的原话与可信归属校验（`index.mjs:resolveConflictingCounterpartIntents` / `buildAutoResolvePrompt` / `recordIntentCommits`、`worktree.mjs`）：
   - 当目的并入目标 `main` 发生冲突时，仅认插件自己写入 `intent-commits.json`（补记 `session_id`，旧记录按本会话任务登记确认、确认不了即排除）且确属本仓库 `baseline..target` 范围内改过冲突文件的 SHA 归属记录，不再凭提交主题或分支名猜测归属，也不回落已 `relink` 到作废目的的旧 `intent_branch`。
@@ -489,6 +497,14 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.265` Per-job `intent_id` guard in `codex_run_batch` and `job_to_intent` conflicting job briefs & contradictory-jobs waiting state:
+- Per-job `intent_id` & multi-intent batch guard (`index.mjs`, `docs/planner-intents.md`, `PLANNER_WORKFLOW`):
+  - Explicitly supports and documents `jobs[i].intent_id` on each batch item (validated with the same rules as `codex_run`), keeping top-level `intent_id` as the default when an item omits it.
+  - Rejects batches containing 2+ write jobs in a session with 2+ unfinished working intents unless every write job explicitly specifies `jobs[i].intent_id`, guiding the planner to assign `jobs[0].intent_id="I1"`, `jobs[1].intent_id="I2"`, etc.; read-only jobs, single-unfinished-intent sessions, and single-writer batches remain unaffected.
+- Same-intent (`job_to_intent`) auto-resolve job briefs & contradictory-jobs `waiting_user` (`index.mjs`, `intent.mjs`, `purpose.mjs`):
+  - Added `resolveConflictingSameIntentJobs` to attach a read-only reference block with both conflicting jobs' task/acceptance briefs (incoming job and already-merged job on the intent branch, screened by the M2 guard) alongside the intent's verbatim quotes, requiring both sides' changes to be preserved.
+  - Added reason code `auto_resolve_contradictory_jobs` (and blocker ID `AUTO_RESOLVE_CONTRADICTORY_JOBS`) next to `auto_resolve_contradictory_intents` with distinct copy (`同一目的里的两张任务单对同一处的要求互相矛盾，需你决定`), reusing the 0.9.264 slot-discard, closeout, contradictory terminal state, and post-`append` retry pipeline (resuming the `job_to_intent` conflict in `mergeIntent` once the user appends merge guidance).
 
 `0.9.264` Include counterpart intent verbatim quotes in auto-resolve prompts, transition contradictory intents to `waiting_user`, and append cross-intent instructions:
 - Counterpart verbatim reference block (`index.mjs:resolveConflictingCounterpartIntents` / `buildAutoResolvePrompt`): on `intent_to_main` conflicts, look up same-session intents merged into target `main` after the current intent's baseline whose commits touch the conflict files (via `intent-commits.json` and merge records, falling back to other merged same-session intents that touched the conflict files), attach their read-only verbatim quotes alongside the current intent's quotes, and screen all quotes through the M2 credential guard.
