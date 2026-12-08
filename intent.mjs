@@ -49,6 +49,7 @@ export const USER_ONLY_MERGE_REASONS = new Set([
   'needs_manual_review',
   'auto_resolve_exhausted',
   'auto_resolve_credential_blocked',
+  'auto_resolve_contradictory_intents',
   'user_required',
 ]);
 
@@ -66,6 +67,7 @@ const MERGE_REASON_LABELS = Object.freeze({
   needs_manual_review: '合并结果需要你人工复核',
   auto_resolve_exhausted: '自动解冲突次数已用完，需你介入处理',
   auto_resolve_credential_blocked: '自动解冲突命中敏感内容，需你介入处理',
+  auto_resolve_contradictory_intents: '两个目的对同一处的要求互相矛盾，需你决定',
   user_required: '合并受阻，需要你先处理',
   unverified_commits: '目的分支包含未通过核验的提交',
   unattributed_commits: '目的分支包含找不到归属任务的提交',

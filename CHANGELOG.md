@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.264` 自动解冲突附带对方目的原话、矛盾转「等你」与跨目的说明规则：
+- 自动解冲突任务书附带对方目的原话（`index.mjs:resolveConflictingCounterpartIntents` / `buildAutoResolvePrompt`）：当目的并入目标 `main` 发生冲突时，除本目的原话只读参考块外，通过 `intent-commits.json` / 合并记录（对应不上时退回同会话其他已合并且改过冲突文件的目的）查找在本单基线之后已合入 `main` 且改动涉及冲突文件的同会话对方目的，一并附上只读参考块并纳入 M2 敏感内容检测。
+- 冲突解决硬规则与矛盾转「等你」（`intent.mjs` / `purpose.mjs` / `index.mjs`）：任务书明确要求同时保留各方目的要求、任一方原话写了怎么合则照写、两边要求确实互相矛盾且原话未说明怎么合时不得只保留一边，须中止合并并以 `AUTO_RESOLVE_CONTRADICTORY_INTENTS` / `task_conflict` 明确失败结束；新增原因码 `auto_resolve_contradictory_intents`（文案“两个目的对同一处的要求互相矛盾，需你决定”），沿用现有 `USER_ONLY_MERGE_REASONS` → `waiting_user` 路径且不自动重试。
+- 规划端跨目的说明规则（`docs/planner-intents.md`、`PLANNER_WORKFLOW`、`codex_intent` 说明）：用户一句话里有同时作用于多个目的的说明（如冲突时怎么合并）时，开目的时要把这段原话分别 `append` 到每个受影响的目的。
+
 `0.9.263` `merge-health.json` 历史纯弱信号 `main_touch::` 告警自愈：
 - `purpose.mjs:pruneMainTouchEntries` / `isHealableWeakMainTouch` / `mergeWeakFileIntoInfoMap` 与 `index.mjs` 启动加载：在插件加载、读取（`all`/`list`/`syncFromJobWorktrees`）及写入（`recordMainCheckoutTouched`/`recordMainCheckoutInfo`）时，自动检查未过期的 `main_touch::` `warning` 条目；若 `head_changed` 与 `stash_changed` 均为假、未截断（`truncated !== true` 且 `count <= file_diffs.length`）、且 `file_diffs` 中每个文件均为同一未提交状态下的纯内容哈希变化（`change === 'modified'`、`before_status === after_status` 非空、`after_hash !== 'missing'`），则自动按 0.9.262 弱信号口径合并至对应的 `main_touch_info::<repo>::<file>`（累加 `occurrences`、保留最早 `firstSeenAt` 与最新 `updatedAt`/最新单哈希，不覆盖更新的 `info` 元数据）并删除原 `warning`。
 - 含任意强信号（`head_changed`/`stash_changed`/新增或消失文件/状态码变化如 `M→D`）以及旧格式缺 `file_diffs`、截断或无法判定的条目全部原样保留为 `warning`；旧闭包后续写入的同类纯弱信号 `warning` 在写入或读取时即时转为 `info`，不再在目的栏与项目总览挂假警告。
@@ -478,6 +483,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.264` Include counterpart intent verbatim quotes in auto-resolve prompts, transition contradictory intents to `waiting_user`, and append cross-intent instructions:
+- Counterpart verbatim reference block (`index.mjs:resolveConflictingCounterpartIntents` / `buildAutoResolvePrompt`): on `intent_to_main` conflicts, look up same-session intents merged into target `main` after the current intent's baseline whose commits touch the conflict files (via `intent-commits.json` and merge records, falling back to other merged same-session intents that touched the conflict files), attach their read-only verbatim quotes alongside the current intent's quotes, and screen all quotes through the M2 credential guard.
+- Contradictory-intents waiting state (`intent.mjs` / `purpose.mjs` / `index.mjs`): auto-resolve prompts require preserving all sides' requirements, following any explicit merge instruction written in either side's quote, and never keeping only one side when requirements genuinely contradict; added `auto_resolve_contradictory_intents` to `USER_ONLY_MERGE_REASONS` / `MERGE_REASON_LABELS` / `shortReasonText` / `retryableIntentEntries` so contradiction failures immediately transition the intent to `waiting_user` without dispatching a second attempt.
+- Planner cross-intent instruction rule (`docs/planner-intents.md`, `PLANNER_WORKFLOW`, `codex_intent` description): when a user utterance includes shared instructions applying to multiple intents (e.g. how to merge conflicts), append that verbatim snippet to every affected intent when opening them.
 
 `0.9.263` Self-heal legacy weak-only `main_touch::` warnings in `merge-health.json`:
 - `purpose.mjs:pruneMainTouchEntries` / `isHealableWeakMainTouch` / `mergeWeakFileIntoInfoMap` & plugin startup in `index.mjs`: on plugin load, reads (`all`/`list`/`syncFromJobWorktrees`), and writes (`recordMainCheckoutTouched`/`recordMainCheckoutInfo`), automatically converts unexpired `main_touch::` `warning` entries whose `head_changed` and `stash_changed` are both false, that are not truncated (`truncated !== true` and `count <= file_diffs.length`), and where every entry in `file_diffs` is a same-status content-hash-only edit (`change === 'modified'`, non-empty `before_status === after_status`, `after_hash !== 'missing'`) into the merged `main_touch_info::<repo>::<file>` `info` record (accumulating `occurrences`, preserving earliest `firstSeenAt` and latest `updatedAt`/latest job metadata) and removes the legacy `warning`.
