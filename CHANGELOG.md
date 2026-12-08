@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.263` `merge-health.json` 历史纯弱信号 `main_touch::` 告警自愈：
+- `purpose.mjs:pruneMainTouchEntries` / `isHealableWeakMainTouch` / `mergeWeakFileIntoInfoMap` 与 `index.mjs` 启动加载：在插件加载、读取（`all`/`list`/`syncFromJobWorktrees`）及写入（`recordMainCheckoutTouched`/`recordMainCheckoutInfo`）时，自动检查未过期的 `main_touch::` `warning` 条目；若 `head_changed` 与 `stash_changed` 均为假、未截断（`truncated !== true` 且 `count <= file_diffs.length`）、且 `file_diffs` 中每个文件均为同一未提交状态下的纯内容哈希变化（`change === 'modified'`、`before_status === after_status` 非空、`after_hash !== 'missing'`），则自动按 0.9.262 弱信号口径合并至对应的 `main_touch_info::<repo>::<file>`（累加 `occurrences`、保留最早 `firstSeenAt` 与最新 `updatedAt`/最新单哈希，不覆盖更新的 `info` 元数据）并删除原 `warning`。
+- 含任意强信号（`head_changed`/`stash_changed`/新增或消失文件/状态码变化如 `M→D`）以及旧格式缺 `file_diffs`、截断或无法判定的条目全部原样保留为 `warning`；旧闭包后续写入的同类纯弱信号 `warning` 在写入或读取时即时转为 `info`，不再在目的栏与项目总览挂假警告。
+
 `0.9.262` 主检出审计差异强/弱信号分级消噪：
 - 审计差异两级分流（`worktree.mjs:classifyMainCheckoutFileDiff` / `diffMainCheckoutSnapshots`，`index.mjs:auditMainCheckoutForJob`）：
   - **强信号**（沿用 0.9.261 完整提醒：写入 `main_checkout_touched`、`merge-health.json` 记 `warning`、给规划器回执附加主检出变化提醒）：非插件自身合并解释的 `HEAD` 变化、`stash` 数变化、未提交文件集合变化（干净文件变脏 `added_dirty`、新增未跟踪文件、脏文件变干净或被删除 `cleared_dirty`、状态码变化如 `M→D` `status_changed`）。
@@ -474,6 +478,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.263` Self-heal legacy weak-only `main_touch::` warnings in `merge-health.json`:
+- `purpose.mjs:pruneMainTouchEntries` / `isHealableWeakMainTouch` / `mergeWeakFileIntoInfoMap` & plugin startup in `index.mjs`: on plugin load, reads (`all`/`list`/`syncFromJobWorktrees`), and writes (`recordMainCheckoutTouched`/`recordMainCheckoutInfo`), automatically converts unexpired `main_touch::` `warning` entries whose `head_changed` and `stash_changed` are both false, that are not truncated (`truncated !== true` and `count <= file_diffs.length`), and where every entry in `file_diffs` is a same-status content-hash-only edit (`change === 'modified'`, non-empty `before_status === after_status`, `after_hash !== 'missing'`) into the merged `main_touch_info::<repo>::<file>` `info` record (accumulating `occurrences`, preserving earliest `firstSeenAt` and latest `updatedAt`/latest job metadata) and removes the legacy `warning`.
+- Preserves any warning containing genuine strong signals (`head_changed`/`stash_changed`/added/cleared/status-changed files) as well as legacy entries missing `file_diffs`, truncated, or otherwise unprovable; prevents stale in-flight closures or pre-0.9.262 entries from leaving false warnings in the dock/overview.
 
 `0.9.262` Two-tier strong/weak signal classification for main checkout audit noise reduction:
 - Two-tier audit diff routing (`worktree.mjs:classifyMainCheckoutFileDiff` / `diffMainCheckoutSnapshots`, `index.mjs:auditMainCheckoutForJob`):

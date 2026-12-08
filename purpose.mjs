@@ -254,10 +254,126 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
   const MAIN_TOUCH_TTL_MS = 24 * 60 * 60 * 1000;
   const MAIN_TOUCH_MAX_FILES = 20;
 
+  const isWeakOnlyFileDiff = (fd) => {
+    if (!fd || typeof fd !== 'object') return false;
+    if (typeof fd.path !== 'string' || !fd.path.trim()) return false;
+    if (fd.signal === 'strong') return false;
+    if (fd.change !== 'modified') return false;
+    if (typeof fd.before_status !== 'string' || !fd.before_status) return false;
+    if (typeof fd.after_status !== 'string' || !fd.after_status) return false;
+    if (fd.before_status !== fd.after_status) return false;
+    if (fd.after_hash === 'missing') return false;
+    return true;
+  };
+
+  const isHealableWeakMainTouch = (key, entry) => {
+    if (!entry || typeof entry !== 'object') return false;
+    if (!key.startsWith('main_touch::') && entry.source !== 'main_checkout_audit') return false;
+    if (entry.status !== 'warning') return false;
+    if (typeof entry.repo !== 'string' || !entry.repo.trim()) return false;
+    if (entry.head_changed || entry.stash_changed) return false;
+    if (entry.truncated === true) return false;
+    const diffs = Array.isArray(entry.file_diffs) ? entry.file_diffs : [];
+    if (!diffs.length) return false;
+    if (Number.isFinite(entry.count) && entry.count > diffs.length) return false;
+    return diffs.every(isWeakOnlyFileDiff);
+  };
+
+  const pickBoundaryIso = (values, pickMax) => {
+    let bestIso = null;
+    let bestMs = pickMax ? -Infinity : Infinity;
+    for (const v of values) {
+      if (typeof v !== 'string' || !v) continue;
+      const ms = Date.parse(v);
+      if (!Number.isFinite(ms) || ms <= 0) continue;
+      if (pickMax ? (ms >= bestMs) : (ms <= bestMs)) {
+        bestMs = ms;
+        bestIso = v;
+      }
+    }
+    return bestIso;
+  };
+
+  const mergeWeakFileIntoInfoMap = (entriesMap, {
+    repo,
+    fileDiff,
+    sessionId = null,
+    intentId = null,
+    jobId = null,
+    entryAt = null,
+    nowMs = Date.now(),
+  }) => {
+    const rel = typeof fileDiff === 'string'
+      ? fileDiff.trim()
+      : (typeof fileDiff?.path === 'string' ? fileDiff.path.trim() : '');
+    if (!repo || !rel) return null;
+    const key = mainTouchInfoKey(repo, rel);
+    const nowIso = new Date(nowMs).toISOString();
+    const incomingAt = (typeof entryAt === 'string' && Number.isFinite(Date.parse(entryAt)) && Date.parse(entryAt) > 0)
+      ? entryAt
+      : nowIso;
+    const incomingMs = Date.parse(incomingAt);
+    const prev = entriesMap[key];
+    const prevUpdatedMs = Date.parse(prev?.updatedAt || 0);
+    const prevFresh = Boolean(prev && (!Number.isFinite(prevUpdatedMs) || prevUpdatedMs <= 0 || (nowMs - prevUpdatedMs) <= MAIN_TOUCH_TTL_MS));
+    const occurrences = prevFresh ? ((Number.isInteger(prev.occurrences) ? prev.occurrences : 1) + 1) : 1;
+    const firstSeenAt = pickBoundaryIso(
+      prevFresh ? [prev.firstSeenAt, prev.updatedAt, incomingAt] : [incomingAt],
+      false,
+    ) || incomingAt;
+    const updatedAt = pickBoundaryIso(
+      prevFresh ? [prev.updatedAt, incomingAt] : [incomingAt],
+      true,
+    ) || incomingAt;
+    const incomingIsNewer = !prevFresh || !Number.isFinite(prevUpdatedMs) || prevUpdatedMs <= 0 || incomingMs >= prevUpdatedMs;
+    const normalizedDiff = typeof fileDiff === 'object'
+      ? { ...fileDiff, signal: 'weak' }
+      : null;
+    const incomingStatus = normalizedDiff ? (normalizedDiff.after_status ?? normalizedDiff.before_status ?? null) : null;
+    const msg = shortReasonText('info', 'main_checkout_dirty_content_changed', [rel], '', 1) +
+      (occurrences > 1 ? `（累计 ${occurrences} 次）` : '');
+    const record = {
+      key,
+      source: 'main_checkout_audit',
+      signal: 'weak',
+      sessionId: (incomingIsNewer ? (sessionId || (prevFresh ? prev.sessionId : null)) : ((prevFresh ? prev.sessionId : null) || sessionId)) || null,
+      intent_id: (incomingIsNewer ? (intentId || (prevFresh ? prev.intent_id : null)) : ((prevFresh ? prev.intent_id : null) || intentId)) || null,
+      repo: normPath(repo),
+      branch: null,
+      base_branch: null,
+      status: 'info',
+      reason: 'main_checkout_dirty_content_changed',
+      message: msg,
+      file: rel,
+      files: [rel],
+      count: occurrences,
+      occurrences,
+      slot_id: null,
+      job_id: (incomingIsNewer ? (jobId || (prevFresh ? prev.job_id : null)) : ((prevFresh ? prev.job_id : null) || jobId)) || null,
+      last_job_id: (incomingIsNewer ? (jobId || (prevFresh ? (prev.last_job_id || prev.job_id) : null)) : ((prevFresh ? (prev.last_job_id || prev.job_id) : null) || jobId)) || null,
+      file_status: incomingIsNewer ? (incomingStatus ?? (prevFresh ? prev.file_status ?? null : null)) : ((prevFresh ? prev.file_status ?? null : null) ?? incomingStatus),
+      before_hash: incomingIsNewer
+        ? (normalizedDiff ? (normalizedDiff.before_hash ?? null) : (prevFresh ? prev.before_hash ?? null : null))
+        : (prevFresh ? prev.before_hash ?? null : (normalizedDiff ? (normalizedDiff.before_hash ?? null) : null)),
+      after_hash: incomingIsNewer
+        ? (normalizedDiff ? (normalizedDiff.after_hash ?? null) : (prevFresh ? prev.after_hash ?? null : null))
+        : (prevFresh ? prev.after_hash ?? null : (normalizedDiff ? (normalizedDiff.after_hash ?? null) : null)),
+      file_diffs: incomingIsNewer
+        ? (normalizedDiff ? [normalizedDiff] : (prevFresh && Array.isArray(prev.file_diffs) ? prev.file_diffs : []))
+        : (prevFresh && Array.isArray(prev.file_diffs) && prev.file_diffs.length ? prev.file_diffs : (normalizedDiff ? [normalizedDiff] : [])),
+      firstSeenAt,
+      updatedAt,
+    };
+    delete entriesMap[key];
+    entriesMap[key] = record;
+    return record;
+  };
+
   const pruneMainTouchEntries = (entriesMap, nowMs = Date.now()) => {
     let changed = false;
-    const active = [];
     const keys = Object.keys(entriesMap);
+    const toHeal = [];
+    // 1) 先清理超过 24h TTL 的条目，并收集可自愈的纯弱信号历史 warning（如 0.9.261 遗留或旧闭包写入）。
     for (let idx = 0; idx < keys.length; idx++) {
       const key = keys[idx];
       const entry = entriesMap[key];
@@ -268,6 +384,37 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
         changed = true;
         continue;
       }
+      if (isHealableWeakMainTouch(key, entry)) {
+        toHeal.push({ key, entry, ts: Number.isFinite(ts) ? ts : 0, idx });
+      }
+    }
+    // 2) 将纯弱信号 warning 按时间顺序并入对应 main_touch_info::<repo>::<file> 并删除原 warning。
+    if (toHeal.length) {
+      toHeal.sort((a, b) => (a.ts - b.ts) || (a.idx - b.idx));
+      for (const { key, entry } of toHeal) {
+        delete entriesMap[key];
+        for (const fd of entry.file_diffs) {
+          mergeWeakFileIntoInfoMap(entriesMap, {
+            repo: entry.repo,
+            fileDiff: fd,
+            sessionId: entry.sessionId || null,
+            intentId: entry.intent_id || null,
+            jobId: entry.job_id || null,
+            entryAt: entry.updatedAt || null,
+            nowMs,
+          });
+        }
+        changed = true;
+      }
+    }
+    // 3) 强制 50 条总上限（warning 优先于 info，其次按最新时间与插入顺序）。
+    const active = [];
+    const remainingKeys = Object.keys(entriesMap);
+    for (let idx = 0; idx < remainingKeys.length; idx++) {
+      const key = remainingKeys[idx];
+      const entry = entriesMap[key];
+      if (!key.startsWith('main_touch::') && !key.startsWith('main_touch_info::') && entry?.source !== 'main_checkout_audit') continue;
+      const ts = Date.parse(entry?.updatedAt || 0);
       const rank = entry?.status === 'info' ? 0 : 1;
       active.push({ key, rank, ts: Number.isFinite(ts) ? ts : 0, idx });
     }
@@ -345,46 +492,16 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       if (!item?.repo) continue;
       const rawDiffs = Array.isArray(item.files) ? item.files : [];
       for (const f of rawDiffs) {
-        const rel = typeof f === 'string' ? f.trim() : (typeof f?.path === 'string' ? f.path.trim() : '');
-        if (!rel) continue;
-        const key = mainTouchInfoKey(item.repo, rel);
-        const prev = data.entries[key];
-        const prevTs = Date.parse(prev?.updatedAt || 0);
-        const prevFresh = Boolean(prev && (!Number.isFinite(prevTs) || prevTs <= 0 || (nowMs - prevTs) <= MAIN_TOUCH_TTL_MS));
-        const occurrences = prevFresh ? ((Number.isInteger(prev.occurrences) ? prev.occurrences : 1) + 1) : 1;
-        const firstSeenAt = prevFresh ? (prev.firstSeenAt || prev.updatedAt || now) : now;
-        const fileStatus = typeof f === 'object' ? (f.after_status ?? f.before_status ?? null) : null;
-        const msg = shortReasonText('info', 'main_checkout_dirty_content_changed', [rel], '', 1) +
-          (occurrences > 1 ? `（累计 ${occurrences} 次）` : '');
-        const record = {
-          key,
-          source: 'main_checkout_audit',
-          signal: 'weak',
-          sessionId: sessionId || (prevFresh ? prev.sessionId : null) || null,
-          intent_id: intentId || (prevFresh ? prev.intent_id : null) || null,
-          repo: normPath(item.repo),
-          branch: null,
-          base_branch: null,
-          status: 'info',
-          reason: 'main_checkout_dirty_content_changed',
-          message: msg,
-          file: rel,
-          files: [rel],
-          count: occurrences,
-          occurrences,
-          slot_id: null,
-          job_id: jobId || (prevFresh ? prev.job_id : null) || null,
-          last_job_id: jobId || (prevFresh ? (prev.last_job_id || prev.job_id) : null) || null,
-          file_status: fileStatus,
-          before_hash: typeof f === 'object' ? (f.before_hash ?? null) : null,
-          after_hash: typeof f === 'object' ? (f.after_hash ?? null) : null,
-          file_diffs: typeof f === 'object' ? [f] : [],
-          firstSeenAt,
-          updatedAt: now,
-        };
-        delete data.entries[key];
-        data.entries[key] = record;
-        written.push(record);
+        const record = mergeWeakFileIntoInfoMap(data.entries, {
+          repo: item.repo,
+          fileDiff: f,
+          sessionId,
+          intentId,
+          jobId,
+          entryAt: now,
+          nowMs,
+        });
+        if (record) written.push(record);
       }
     }
     const pruned = pruneMainTouchEntries(data.entries, nowMs);
