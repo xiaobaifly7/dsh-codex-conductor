@@ -9,7 +9,7 @@ import vm from 'node:vm';
 
 import { apply } from './index.mjs';
 import { buildSessionIntents, createIntentStore } from './intent.mjs';
-import { buildWorkspaceOverview, createMergeHealthStore, createPurposeStore } from './purpose.mjs';
+import { buildWorkspaceOverview, canonPathKey, createMergeHealthStore, createPurposeStore } from './purpose.mjs';
 import * as worktree from './worktree.mjs';
 
 const clientSource = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
@@ -592,13 +592,14 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
   const t3 = new Date(now - 60_000).toISOString();
   const weakSession = 'session-26300001';
   const strongSession = 'session-26300002';
+  const rk = canonPathKey('F:/渗透');
 
   writeFileSync(path.join(stateDir, 'merge-health.json'), JSON.stringify({
     version: 1,
     entries: {
       // Two 0.9.261-format weak-only warnings (same M->M status, only hash changed, no signal field)
-      'main_touch::f:/渗透::20261208-060110-ea7c03': {
-        key: 'main_touch::f:/渗透::20261208-060110-ea7c03',
+      [`main_touch::${rk}::20261208-060110-ea7c03`]: {
+        key: `main_touch::${rk}::20261208-060110-ea7c03`,
         source: 'main_checkout_audit',
         sessionId: weakSession,
         intent_id: 'I1',
@@ -621,8 +622,8 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
         }],
         updatedAt: t1,
       },
-      'main_touch::f:/渗透::20261208-060905-1b58cb': {
-        key: 'main_touch::f:/渗透::20261208-060905-1b58cb',
+      [`main_touch::${rk}::20261208-060905-1b58cb`]: {
+        key: `main_touch::${rk}::20261208-060905-1b58cb`,
         source: 'main_checkout_audit',
         sessionId: weakSession,
         intent_id: 'I1',
@@ -646,8 +647,8 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
         updatedAt: t2,
       },
       // Existing newer 0.9.262 info entry for the same repo+file
-      'main_touch_info::f:/渗透::626-work/logs/artex-stderr.log': {
-        key: 'main_touch_info::f:/渗透::626-work/logs/artex-stderr.log',
+      [`main_touch_info::${rk}::626-work/logs/artex-stderr.log`]: {
+        key: `main_touch_info::${rk}::626-work/logs/artex-stderr.log`,
         source: 'main_checkout_audit',
         signal: 'weak',
         sessionId: weakSession,
@@ -678,8 +679,8 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
         updatedAt: t3,
       },
       // Genuine strong warning (new untracked file)
-      'main_touch::f:/渗透::STRONG-ADDED': {
-        key: 'main_touch::f:/渗透::STRONG-ADDED',
+      [`main_touch::${rk}::STRONG-ADDED`]: {
+        key: `main_touch::${rk}::STRONG-ADDED`,
         source: 'main_checkout_audit',
         sessionId: strongSession,
         intent_id: 'I2',
@@ -702,8 +703,8 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
         updatedAt: t2,
       },
       // Genuine strong warning (status change M -> D)
-      'main_touch::f:/渗透::STRONG-STATUS': {
-        key: 'main_touch::f:/渗透::STRONG-STATUS',
+      [`main_touch::${rk}::STRONG-STATUS`]: {
+        key: `main_touch::${rk}::STRONG-STATUS`,
         source: 'main_checkout_audit',
         sessionId: strongSession,
         intent_id: 'I2',
@@ -726,8 +727,8 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
         updatedAt: t2,
       },
       // Genuine strong warning (stash_changed=true even if file_diffs looks weak)
-      'main_touch::f:/渗透::STRONG-STASH': {
-        key: 'main_touch::f:/渗透::STRONG-STASH',
+      [`main_touch::${rk}::STRONG-STASH`]: {
+        key: `main_touch::${rk}::STRONG-STASH`,
         source: 'main_checkout_audit',
         sessionId: strongSession,
         intent_id: 'I2',
@@ -752,8 +753,8 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
         updatedAt: t2,
       },
       // Legacy unprovable warning missing file_diffs -> must be retained untouched
-      'main_touch::f:/渗透::LEGACY-NO-DIFFS': {
-        key: 'main_touch::f:/渗透::LEGACY-NO-DIFFS',
+      [`main_touch::${rk}::LEGACY-NO-DIFFS`]: {
+        key: `main_touch::${rk}::LEGACY-NO-DIFFS`,
         source: 'main_checkout_audit',
         sessionId: strongSession,
         intent_id: 'I2',
@@ -768,8 +769,8 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
         updatedAt: t2,
       },
       // Truncated warning (cannot prove omitted files were weak) -> must be retained untouched
-      'main_touch::f:/渗透::LEGACY-TRUNCATED': {
-        key: 'main_touch::f:/渗透::LEGACY-TRUNCATED',
+      [`main_touch::${rk}::LEGACY-TRUNCATED`]: {
+        key: `main_touch::${rk}::LEGACY-TRUNCATED`,
         source: 'main_checkout_audit',
         sessionId: strongSession,
         intent_id: 'I2',
@@ -804,12 +805,12 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
   });
 
   const onDisk = JSON.parse(readFileSync(path.join(stateDir, 'merge-health.json'), 'utf8')).entries;
-  assert.equal(onDisk['main_touch::f:/渗透::20261208-060110-ea7c03'], undefined,
+  assert.equal(onDisk[`main_touch::${rk}::20261208-060110-ea7c03`], undefined,
     'legacy weak-only warning #1 must be healed and removed on plugin load');
-  assert.equal(onDisk['main_touch::f:/渗透::20261208-060905-1b58cb'], undefined,
+  assert.equal(onDisk[`main_touch::${rk}::20261208-060905-1b58cb`], undefined,
     'legacy weak-only warning #2 must be healed and removed on plugin load');
 
-  const healedInfo = onDisk['main_touch_info::f:/渗透::626-work/logs/artex-stderr.log'];
+  const healedInfo = onDisk[`main_touch_info::${rk}::626-work/logs/artex-stderr.log`];
   assert.ok(healedInfo, 'merged main_touch_info:: entry must exist after self-heal');
   assert.equal(healedInfo.status, 'info');
   assert.equal(healedInfo.occurrences, 5, 'occurrences must accumulate 3 existing + 2 healed = 5');
@@ -821,11 +822,11 @@ test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal in
 
   // Strong & unprovable warnings must all stay preserved as warning
   for (const keepKey of [
-    'main_touch::f:/渗透::STRONG-ADDED',
-    'main_touch::f:/渗透::STRONG-STATUS',
-    'main_touch::f:/渗透::STRONG-STASH',
-    'main_touch::f:/渗透::LEGACY-NO-DIFFS',
-    'main_touch::f:/渗透::LEGACY-TRUNCATED',
+    `main_touch::${rk}::STRONG-ADDED`,
+    `main_touch::${rk}::STRONG-STATUS`,
+    `main_touch::${rk}::STRONG-STASH`,
+    `main_touch::${rk}::LEGACY-NO-DIFFS`,
+    `main_touch::${rk}::LEGACY-TRUNCATED`,
   ]) {
     assert.equal(onDisk[keepKey]?.status, 'warning', `entry ${keepKey} must remain warning`);
   }
@@ -909,5 +910,5 @@ test('audit-263 (2): recordMainCheckoutTouched immediately converts incoming wea
     }],
   }]);
   const afterStrong = mhStore.all();
-  assert.equal(afterStrong['main_touch::f:/渗透::STRONG-JOB-1']?.status, 'warning');
+  assert.equal(afterStrong[`main_touch::${canonPathKey('F:/渗透')}::STRONG-JOB-1`]?.status, 'warning');
 });
