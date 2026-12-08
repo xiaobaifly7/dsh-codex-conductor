@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.266` Windows 计划任务指向临时工作区检测、告警与持久化规则：
+- Windows 计划任务巡检（`worktree.mjs:listWindowsScheduledTasks` / `deriveManagedWorktreeRoots` / `findPersistIntoWorktreeHits` / `createPersistIntoWorktreeScanner`、`index.mjs`）：仅在 `win32` 运行，基于插件现有 `worktree.repos`、`worktree.root` 与 `session-worktrees.json` / `job-worktrees.json` 动态推导对话工作区与 per-job `_j` 槽位根（不写死盘符，兼容中文路径、大小写与斜杠差异），每 10 分钟定期异步巡检并在写入单结案后触发一次（共用 10 分钟节流），总超时 10 秒，失败静默跳过并记一行日志。
+- `merge-health` 告警与规划端一次性回执提醒（`purpose.mjs:createMergeHealthStore`、`intent.mjs`、`client.js`、`index.mjs`）：命中的每个计划任务写入 `persist_into_worktree::<任务名>` `warning`（沿用现有 warning 展示与 24 小时 TTL），任务不再引用临时目录后自动清除；能定位到归属会话时，在该会话下一次 `codex_status` 回执里提示一次（同一任务不重复提示）。
+- 规划端与执行端规则同步（`docs/planner-intents.md`、`index.mjs:PLANNER_WORKFLOW`、`executor-agents.md`）：明确要求注册计划任务、服务、开机启动或其他长期运行项时使用主仓库路径，输出、日志、状态写到仓库外稳定目录，不得使用当前临时工作区或槽位路径。
+
 `0.9.265` `codex_run_batch` 按单 `intent_id` 守卫与同目的写单冲突（`job_to_intent`）双向任务书/矛盾转「等你」：
 - `codex_run_batch` 每单独立 `intent_id` 与多目的守卫（`index.mjs`、`docs/planner-intents.md`、`PLANNER_WORKFLOW`）：
   - 明确支持每张单各自的 `jobs[i].intent_id`（沿用与 `codex_run` 相同的校验规则），顶层 `intent_id` 仍作为未单独指定时的默认值；同步更新工具描述、参数说明、`docs/planner-intents.md` 与 `PLANNER_WORKFLOW`。

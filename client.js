@@ -2340,13 +2340,17 @@ window.__ModuleLoader__.load({
                   ? conv.merge_health.issues.find((x) => x?.status === 'warning' && x?.reason === 'main_checkout_touched' && typeof x?.message === 'string' && x.message.trim())
                   : (conv?.merge_health?.status === 'warning' && conv?.merge_health?.reason === 'main_checkout_touched' && typeof conv?.merge_health?.message === 'string' && conv.merge_health.message.trim()
                       ? conv.merge_health : null);
+                const convPersistWarns = Array.isArray(conv?.merge_health?.issues)
+                  ? conv.merge_health.issues.filter((x) => x?.status === 'warning' && x?.reason === 'persist_into_worktree' && typeof x?.message === 'string' && x.message.trim())
+                  : (conv?.merge_health?.status === 'warning' && conv?.merge_health?.reason === 'persist_into_worktree' && typeof conv?.merge_health?.message === 'string' && conv.merge_health.message.trim()
+                      ? [conv.merge_health] : []);
                 const convMainCheckoutInfos = Array.isArray(conv?.merge_health?.issues)
                   ? conv.merge_health.issues.filter((x) => x?.status === 'info' && typeof x?.message === 'string' && x.message.trim())
                   : [];
                 const fallbackNote = !intents.length
                   ? (convWaitingNote
                       || (conv?.merge_health && conv.merge_health.status && conv.merge_health.status !== 'ok' && conv.merge_health.message
-                          ? `合并异常：${conv.merge_health.message}` : ''))
+                          ? (conv.merge_health.status === 'warning' ? `⚠ ${conv.merge_health.message}` : `合并异常：${conv.merge_health.message}`) : ''))
                   : '';
                 return h('div', {
                   key: conv?.session_id || `conv-${ci}`,
@@ -2364,6 +2368,9 @@ window.__ModuleLoader__.load({
                   intents.length && convMainCheckoutWarn
                     ? h('div', { className: 'dcc-ov-intent-reason dcc-tone-warn', 'data-dcc-ov-main-checkout-warn': 'true' }, `⚠ ${convMainCheckoutWarn.message}`)
                     : null,
+                  ...(intents.length && convPersistWarns.length
+                    ? convPersistWarns.map((w, wi) => h('div', { key: `persist-warn-${wi}`, className: 'dcc-ov-intent-reason dcc-tone-warn', 'data-dcc-ov-persist-warn': 'true' }, `⚠ ${w.message}`))
+                    : []),
                   intents.length
                     ? h('ul', { className: 'dcc-ov-intent-list', 'aria-label': `${convTitle} 的目的清单` },
                         ...intents.map((intent, ii) => {

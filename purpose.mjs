@@ -136,6 +136,7 @@ function shortReasonText(status, reason, files, message, totalCount = null) {
     intent_branch_conflict: '槽位目的分支与任务路由冲突',
     main_checkout_touched: `本单期间主检出发生变化${filePart}`,
     main_checkout_dirty_content_changed: `主检出已有脏文件内容更新${filePart}`,
+    persist_into_worktree: '计划任务指向临时工作区',
     merge_error: '合并出错',
   };
   if (reason && map[reason]) return map[reason];
@@ -252,8 +253,12 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     const fileKey = process.platform === 'win32' ? normFile.toLowerCase() : normFile;
     return `main_touch_info::${canonPathKey(repo)}::${fileKey}`;
   };
+  const persistWorktreeKey = (taskName) => `persist_into_worktree::${String(taskName || '').trim()}`;
+  const isPersistWorktreeEntry = (key, entry) =>
+    key.startsWith('persist_into_worktree::') || entry?.source === 'persist_into_worktree';
   const MAIN_TOUCH_MAX_ENTRIES = 50;
   const MAIN_TOUCH_TTL_MS = 24 * 60 * 60 * 1000;
+  const PERSIST_WORKTREE_TTL_MS = MAIN_TOUCH_TTL_MS;
   const MAIN_TOUCH_MAX_FILES = 20;
 
   const isWeakOnlyFileDiff = (fd) => {
@@ -375,10 +380,18 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     let changed = false;
     const keys = Object.keys(entriesMap);
     const toHeal = [];
-    // 1) 先清理超过 24h TTL 的条目，并收集可自愈的纯弱信号历史 warning（如 0.9.261 遗留或旧闭包写入）。
+    // 1) 先清理超过 24h TTL 的条目（含 main_checkout_audit 与 persist_into_worktree），并收集可自愈的纯弱信号历史 warning（如 0.9.261 遗留或旧闭包写入）。
     for (let idx = 0; idx < keys.length; idx++) {
       const key = keys[idx];
       const entry = entriesMap[key];
+      if (isPersistWorktreeEntry(key, entry)) {
+        const ts = Date.parse(entry?.updatedAt || 0);
+        if (Number.isFinite(ts) && ts > 0 && (nowMs - ts) > PERSIST_WORKTREE_TTL_MS) {
+          delete entriesMap[key];
+          changed = true;
+        }
+        continue;
+      }
       if (!key.startsWith('main_touch::') && !key.startsWith('main_touch_info::') && entry?.source !== 'main_checkout_audit') continue;
       const ts = Date.parse(entry?.updatedAt || 0);
       if (Number.isFinite(ts) && ts > 0 && (nowMs - ts) > MAIN_TOUCH_TTL_MS) {
@@ -752,16 +765,109 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       (!allowedRepos || allowedRepos.has(canonPathKey(entry.repo))));
   };
 
-  const readPrunedEntries = () => {
+  const syncPersistIntoWorktree = (hits = [], { nowMs = Date.now() } = {}) => {
     const data = read();
-    if (pruneMainTouchEntries(data.entries)) write(data);
+    const nowIso = new Date(nowMs).toISOString();
+    const incomingByLower = new Map();
+    for (const hit of Array.isArray(hits) ? hits : []) {
+      const taskName = typeof hit?.taskName === 'string' ? hit.taskName.trim() : '';
+      const matchedPath = typeof hit?.matchedPath === 'string' ? hit.matchedPath.trim() : '';
+      if (!taskName || !matchedPath) continue;
+      const lower = taskName.toLowerCase();
+      if (!incomingByLower.has(lower)) incomingByLower.set(lower, { ...hit, taskName, matchedPath });
+    }
+
+    let changed = false;
+    const prevByLower = new Map();
+    for (const key of Object.keys(data.entries)) {
+      const entry = data.entries[key];
+      if (!isPersistWorktreeEntry(key, entry)) continue;
+      const rawName = typeof entry?.task_name === 'string' && entry.task_name.trim()
+        ? entry.task_name.trim()
+        : key.slice('persist_into_worktree::'.length).trim();
+      const lower = rawName.toLowerCase();
+      if (!incomingByLower.has(lower)) {
+        delete data.entries[key];
+        changed = true;
+      } else {
+        prevByLower.set(lower, { key, entry });
+      }
+    }
+
+    const written = [];
+    for (const [lower, hit] of incomingByLower.entries()) {
+      const key = persistWorktreeKey(hit.taskName);
+      const prevInfo = prevByLower.get(lower);
+      const prev = prevInfo?.entry;
+      const prevTs = Date.parse(prev?.updatedAt || 0);
+      const prevFresh = Boolean(prev && (!Number.isFinite(prevTs) || prevTs <= 0 || (nowMs - prevTs) <= PERSIST_WORKTREE_TTL_MS));
+      const notifiedSessions = prevFresh && Array.isArray(prev.notified_sessions)
+        ? [...new Set(prev.notified_sessions.filter((id) => typeof id === 'string' && id.trim()))]
+        : [];
+      const message = typeof hit.message === 'string' && hit.message.trim()
+        ? hit.message.trim()
+        : `计划任务 ${hit.taskName} 的命令指向临时工作区 ${hit.matchedPath}。工作区合并清理或复用后它会失效，或把文件写回工作区挡住合并。请把脚本改成主仓库路径、输出放到仓库外。`;
+      const record = {
+        key,
+        source: 'persist_into_worktree',
+        sessionId: hit.sessionId || null,
+        intent_id: hit.intent_id || null,
+        repo: hit.repo ? normPath(hit.repo) : null,
+        branch: null,
+        base_branch: null,
+        status: 'warning',
+        reason: 'persist_into_worktree',
+        message,
+        task_name: hit.taskName,
+        matched_path: hit.matchedPath,
+        matched_field: hit.matchedField || null,
+        files: [],
+        count: 0,
+        slot_id: hit.slotId || null,
+        job_id: null,
+        ...(notifiedSessions.length ? { notified_sessions: notifiedSessions } : {}),
+        updatedAt: nowIso,
+      };
+      if (prevInfo && prevInfo.key !== key) {
+        delete data.entries[prevInfo.key];
+      }
+      data.entries[key] = record;
+      written.push(record);
+      changed = true;
+    }
+
+    if (pruneMainTouchEntries(data.entries, nowMs)) changed = true;
+    if (changed) write(data);
+    return written;
+  };
+
+  const markPersistIntoWorktreeNotified = (keys = [], sessionId) => {
+    if (!sessionId || !Array.isArray(keys) || !keys.length) return false;
+    const data = read();
+    let changed = false;
+    for (const key of keys) {
+      const entry = data.entries[key];
+      if (!entry || !isPersistWorktreeEntry(key, entry)) continue;
+      const existing = Array.isArray(entry.notified_sessions) ? entry.notified_sessions : [];
+      if (!existing.includes(sessionId)) {
+        entry.notified_sessions = [...existing, sessionId];
+        changed = true;
+      }
+    }
+    if (changed) write(data);
+    return changed;
+  };
+
+  const readPrunedEntries = (nowMs = Date.now()) => {
+    const data = read();
+    if (pruneMainTouchEntries(data.entries, nowMs)) write(data);
     return data.entries;
   };
 
   return {
     file,
-    all: () => readPrunedEntries(),
-    list: () => Object.values(readPrunedEntries()),
+    all: (nowMs) => readPrunedEntries(nowMs),
+    list: (nowMs) => Object.values(readPrunedEntries(nowMs)),
     recordConversationMerge,
     clearConversationMerge,
     recordIntentMerge,
@@ -770,6 +876,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     clearJobSlot,
     recordMainCheckoutTouched,
     recordMainCheckoutInfo,
+    syncPersistIntoWorktree,
+    markPersistIntoWorktreeNotified,
     syncFromJobWorktrees,
     retryableConversationEntries,
     retryableIntentEntries,
@@ -1288,6 +1396,8 @@ export async function buildWorkspaceOverview({
       ...(i.intent_id ? { intent_id: i.intent_id } : {}),
       ...(i.slot_id ? { slot_id: i.slot_id } : {}),
       ...(i.job_id ? { job_id: i.job_id } : {}),
+      ...(i.task_name ? { task_name: i.task_name } : {}),
+      ...(i.matched_path ? { matched_path: i.matched_path } : {}),
       ...(Number.isInteger(i.occurrences) ? { occurrences: i.occurrences } : {}),
       ...(i.updatedAt ? { updatedAt: i.updatedAt } : {}),
     }));

@@ -5431,3 +5431,464 @@ export async function mergeIntentToMain({
   const del = deleteBranch ? await gitRun(repo, ['branch', '-d', intentBranch]) : { code: 1 };
   return { status: 'merged', commit, before_head: head, commits: ahead, branch_deleted: deleteBranch && del.code === 0 };
 }
+
+// ============================================================================
+// Windows 计划任务指向临时工作区检测（仅 win32，定期 + 写入单结案后低频异步巡检）
+// ============================================================================
+export const PERSIST_SCAN_INTERVAL_MS = 10 * 60_000;
+export const PERSIST_SCAN_TIMEOUT_MS = 10_000;
+
+const SCHEDULED_TASKS_PS_SCRIPT =
+  '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; ' +
+  '@(Get-ScheduledTask -ErrorAction SilentlyContinue | ForEach-Object { ' +
+  '$t=$_; foreach ($a in @($t.Actions)) { ' +
+  'if ($a.Execute -or $a.Arguments -or $a.WorkingDirectory) { ' +
+  '[pscustomobject]@{ TaskName=$t.TaskName; TaskPath=$t.TaskPath; Execute=$a.Execute; Arguments=$a.Arguments; WorkingDirectory=$a.WorkingDirectory } ' +
+  '} } }) | ConvertTo-Json -Compress -Depth 3';
+
+const PERSIST_ROOT_KIND_RANK = {
+  session_worktree: 5,
+  job_slot: 4,
+  job_slot_root: 3,
+  worktree_repo_root: 2,
+  worktree_root: 1,
+};
+
+export function formatPersistIntoWorktreeMessage(taskName, matchedPath) {
+  return `计划任务 ${taskName} 的命令指向临时工作区 ${matchedPath}。工作区合并清理或复用后它会失效，或把文件写回工作区挡住合并。请把脚本改成主仓库路径、输出放到仓库外。`;
+}
+
+function normalizePersistPath(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim().replace(/^["']+|["']+$/g, '').trim();
+  if (!s) return '';
+  s = s.replace(/\\/g, '/');
+  const wsl = /^\/mnt\/([A-Za-z])(\/.*)?$/.exec(s);
+  if (wsl) s = `${wsl[1]}:${wsl[2] || '/'}`;
+  const isUnc = s.startsWith('//');
+  s = (isUnc ? '//' : '') + s.slice(isUnc ? 2 : 0).replace(/\/{2,}/g, '/');
+  s = s.replace(/\/+$/, '');
+  return s.toLowerCase();
+}
+
+function isUsablePersistRoot(normKey) {
+  if (!normKey) return false;
+  if (/^[a-z]:$/.test(normKey)) return false;
+  if (normKey === '/' || normKey === '//') return false;
+  if (normKey.startsWith('//')) {
+    const parts = normKey.slice(2).split('/').filter(Boolean);
+    return parts.length >= 2;
+  }
+  const parts = normKey.split('/').filter(Boolean);
+  return parts.length >= 2;
+}
+
+function pathOpsFor(p) {
+  return /^[A-Za-z]:[\\/]/.test(String(p || '').trim()) || String(p || '').includes('\\')
+    ? path.win32
+    : path.posix;
+}
+
+function escapeRegExpLiteral(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildPersistRootRegex(normKey) {
+  const drive = /^([a-z]):\/(.+)$/.exec(normKey);
+  if (drive) {
+    const segs = drive[2].split('/').filter(Boolean).map(escapeRegExpLiteral);
+    if (!segs.length) return null;
+    return new RegExp(`(?:${drive[1]}:[\\\\/]+|\\/mnt\\/${drive[1]}[\\\\/]+)${segs.join('[\\\\/]+')}`, 'giu');
+  }
+  if (normKey.startsWith('//')) {
+    const segs = normKey.slice(2).split('/').filter(Boolean).map(escapeRegExpLiteral);
+    if (segs.length < 2) return null;
+    return new RegExp(`[\\\\/]{2}${segs.join('[\\\\/]+')}`, 'giu');
+  }
+  const segs = normKey.split('/').filter(Boolean).map(escapeRegExpLiteral);
+  if (!segs.length) return null;
+  return new RegExp(`\\/${segs.join('[\\\\/]+')}`, 'giu');
+}
+
+function isPersistLeftBoundary(text, index, matchedText) {
+  if (index <= 0) return true;
+  const prev = text[index - 1];
+  if (matchedText.startsWith('/mnt/')) {
+    return !/[A-Za-z0-9_\\/-]/.test(prev);
+  }
+  return !/[A-Za-z0-9_\\/]/.test(prev);
+}
+
+function isPersistRightBoundary(text, endIndex) {
+  if (endIndex >= text.length) return true;
+  const next = text[endIndex];
+  return next === '/' || next === '\\' || /[\s"'`;,)|&<>]/.test(next);
+}
+
+function extractMatchedToken(text, startIndex, endIndex) {
+  const quote = startIndex > 0 && (text[startIndex - 1] === '"' || text[startIndex - 1] === "'")
+    ? text[startIndex - 1]
+    : '';
+  let i = endIndex;
+  if (quote) {
+    while (i < text.length && text[i] !== quote) i += 1;
+    return text.slice(startIndex, i).trim();
+  }
+  while (i < text.length && !/[\s"'`;|&<>)]/.test(text[i])) i += 1;
+  return text.slice(startIndex, i).replace(/[,;)]+$/, '').trim();
+}
+
+function matchPersistPathInField(rawText, normKey, regex, { singlePathField = false } = {}) {
+  if (typeof rawText !== 'string' || !rawText.trim() || !regex) return null;
+  const trimmed = rawText.trim();
+  if (singlePathField) {
+    const unquoted = trimmed.replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1').trim();
+    const unquotedNorm = normalizePersistPath(unquoted);
+    if (unquotedNorm && (unquotedNorm === normKey || unquotedNorm.startsWith(`${normKey}/`))) {
+      return unquoted;
+    }
+  }
+  regex.lastIndex = 0;
+  let match;
+  while ((match = regex.exec(trimmed)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (!isPersistLeftBoundary(trimmed, start, match[0])) continue;
+    if (!isPersistRightBoundary(trimmed, end)) continue;
+    const extracted = extractMatchedToken(trimmed, start, end);
+    if (extracted) return extracted;
+  }
+  return null;
+}
+
+export function deriveManagedWorktreeRoots({
+  repos = [],
+  worktreeRoot = '',
+  sessionWorktrees = {},
+  jobSlots = [],
+  resolveSlotSession = null,
+} = {}) {
+  const byKey = new Map();
+  const addRoot = (rawPath, meta) => {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return;
+    const normKey = normalizePersistPath(rawPath);
+    if (!isUsablePersistRoot(normKey)) return;
+    if (meta?.repo) {
+      const repoNorm = normalizePersistPath(meta.repo);
+      if (repoNorm && normKey === repoNorm) return;
+    }
+    const candidate = {
+      path: rawPath.trim(),
+      normKey,
+      kind: meta.kind,
+      sessionId: meta.sessionId || null,
+      repo: meta.repo || null,
+      slotId: meta.slotId || null,
+    };
+    const prev = byKey.get(normKey);
+    if (!prev) {
+      byKey.set(normKey, candidate);
+      return;
+    }
+    const prevRank = PERSIST_ROOT_KIND_RANK[prev.kind] ?? 0;
+    const nextRank = PERSIST_ROOT_KIND_RANK[candidate.kind] ?? 0;
+    const preferNext = nextRank > prevRank || (nextRank === prevRank && !prev.sessionId && Boolean(candidate.sessionId));
+    if (preferNext) {
+      byKey.set(normKey, {
+        ...candidate,
+        sessionId: candidate.sessionId || prev.sessionId || null,
+        repo: candidate.repo || prev.repo || null,
+        slotId: candidate.slotId || prev.slotId || null,
+      });
+    } else if (!prev.sessionId && candidate.sessionId) {
+      prev.sessionId = candidate.sessionId;
+    } else if (!prev.repo && candidate.repo) {
+      prev.repo = candidate.repo;
+    }
+  };
+
+  const addDerivedRepoRoots = (repo) => {
+    if (typeof repo !== 'string' || !repo.trim()) return;
+    const ops = pathOpsFor(worktreeRoot || repo);
+    const repoClean = repo.trim().replace(/[\\/]+$/, '');
+    const repoBase = ops.basename(repoClean);
+    if (!repoBase) return;
+    const baseRoot = typeof worktreeRoot === 'string' && worktreeRoot.trim()
+      ? worktreeRoot.trim()
+      : ops.join(ops.dirname(repoClean), 'conversation-worktrees');
+    const convParent = ops.join(baseRoot, repoBase);
+    const slotParent = ops.join(convParent, '_j');
+    addRoot(convParent, { kind: 'worktree_repo_root', repo });
+    addRoot(slotParent, { kind: 'job_slot_root', repo });
+  };
+
+  if (sessionWorktrees && typeof sessionWorktrees === 'object') {
+    for (const [key, entry] of Object.entries(sessionWorktrees)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const sep = key.indexOf('::');
+      const sessionId = sep > 0 ? key.slice(0, sep) : null;
+      if (entry.repo) addDerivedRepoRoots(entry.repo);
+      if (typeof entry.path === 'string' && entry.path.trim()) {
+        const repoNorm = entry.repo ? normalizePersistPath(entry.repo) : '';
+        const wtNorm = normalizePersistPath(entry.path);
+        if (!repoNorm || wtNorm !== repoNorm) {
+          addRoot(entry.path, { kind: 'session_worktree', sessionId, repo: entry.repo || null });
+          const ops = pathOpsFor(entry.path);
+          const parent = ops.dirname(entry.path.trim().replace(/[\\/]+$/, ''));
+          addRoot(parent, { kind: 'worktree_repo_root', repo: entry.repo || null });
+        }
+      }
+    }
+  }
+
+  const slotList = Array.isArray(jobSlots)
+    ? jobSlots
+    : (jobSlots && typeof jobSlots === 'object' ? Object.values(jobSlots) : []);
+  for (const slot of slotList) {
+    if (!slot || typeof slot !== 'object') continue;
+    if (slot.repo) addDerivedRepoRoots(slot.repo);
+    if (typeof slot.path === 'string' && slot.path.trim()) {
+      const repoNorm = slot.repo ? normalizePersistPath(slot.repo) : '';
+      const slotNorm = normalizePersistPath(slot.path);
+      if (!repoNorm || slotNorm !== repoNorm) {
+        const sid = (typeof resolveSlotSession === 'function' ? resolveSlotSession(slot) : null)
+          || slot.session_owner || null;
+        addRoot(slot.path, {
+          kind: 'job_slot',
+          sessionId: sid,
+          repo: slot.repo || null,
+          slotId: slot.slot_id || null,
+        });
+        const ops = pathOpsFor(slot.path);
+        const slotParent = ops.dirname(slot.path.trim().replace(/[\\/]+$/, ''));
+        addRoot(slotParent, { kind: 'job_slot_root', repo: slot.repo || null });
+        if (ops.basename(slotParent).toLowerCase() === '_j') {
+          addRoot(ops.dirname(slotParent), { kind: 'worktree_repo_root', repo: slot.repo || null });
+        }
+      }
+    }
+  }
+
+  for (const repo of Array.isArray(repos) ? repos : []) {
+    addDerivedRepoRoots(repo);
+  }
+  if (typeof worktreeRoot === 'string' && worktreeRoot.trim()) {
+    addRoot(worktreeRoot, { kind: 'worktree_root' });
+  }
+
+  return [...byKey.values()].sort((a, b) =>
+    (b.normKey.length - a.normKey.length) ||
+    ((PERSIST_ROOT_KIND_RANK[b.kind] ?? 0) - (PERSIST_ROOT_KIND_RANK[a.kind] ?? 0)));
+}
+
+export function findPersistIntoWorktreeHits(tasks = [], roots = []) {
+  if (!Array.isArray(tasks) || !tasks.length || !Array.isArray(roots) || !roots.length) return [];
+  const compiled = roots
+    .map((root) => {
+      const normKey = root?.normKey || normalizePersistPath(root?.path || '');
+      if (!isUsablePersistRoot(normKey)) return null;
+      const regex = buildPersistRootRegex(normKey);
+      return regex ? { ...root, normKey, regex } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) =>
+      (b.normKey.length - a.normKey.length) ||
+      ((PERSIST_ROOT_KIND_RANK[b.kind] ?? 0) - (PERSIST_ROOT_KIND_RANK[a.kind] ?? 0)));
+  if (!compiled.length) return [];
+
+  const hitsByTask = new Map();
+  const fields = [
+    { key: 'Execute', singlePathField: true },
+    { key: 'Arguments', singlePathField: false },
+    { key: 'WorkingDirectory', singlePathField: true },
+  ];
+
+  for (const task of tasks) {
+    if (!task || typeof task !== 'object') continue;
+    const rawName = String(task.TaskName ?? task.taskName ?? task.name ?? '').trim();
+    if (!rawName) continue;
+    const rawTaskPath = String(task.TaskPath ?? task.taskPath ?? '').trim();
+    const cleanTaskPath = rawTaskPath.replace(/^[\\/]+|[\\/]+$/g, '').replace(/\//g, '\\');
+    const taskName = cleanTaskPath ? `${cleanTaskPath}\\${rawName}` : rawName;
+    const taskKey = taskName.toLowerCase();
+    if (hitsByTask.has(taskKey)) continue;
+
+    let matched = null;
+    for (const root of compiled) {
+      for (const field of fields) {
+        const val = task[field.key] ?? task[field.key[0].toLowerCase() + field.key.slice(1)];
+        const matchedPath = matchPersistPathInField(val, root.normKey, root.regex, { singlePathField: field.singlePathField });
+        if (matchedPath) {
+          matched = {
+            taskName,
+            matchedPath,
+            matchedField: field.key,
+            rootPath: root.path,
+            kind: root.kind,
+            sessionId: root.sessionId || null,
+            repo: root.repo || null,
+            slotId: root.slotId || null,
+            message: formatPersistIntoWorktreeMessage(taskName, matchedPath),
+          };
+          break;
+        }
+      }
+      if (matched) break;
+    }
+    if (matched) hitsByTask.set(taskKey, matched);
+  }
+  return [...hitsByTask.values()];
+}
+
+let realScheduledTasksCache = null; // { at, tasks }
+let realScheduledTasksInFlight = null;
+const REAL_SCHEDULED_TASKS_CACHE_MS = 10_000;
+
+export function listWindowsScheduledTasks({
+  timeoutMs = PERSIST_SCAN_TIMEOUT_MS,
+  signal,
+  platform = process.platform,
+  execFileFn = execFile,
+} = {}) {
+  if (platform !== 'win32') return Promise.resolve([]);
+  if (signal?.aborted) return Promise.reject(new Error('aborted'));
+  const isRealOsCall = execFileFn === execFile;
+  if (isRealOsCall) {
+    if (realScheduledTasksCache && (Date.now() - realScheduledTasksCache.at) < REAL_SCHEDULED_TASKS_CACHE_MS) {
+      return Promise.resolve(realScheduledTasksCache.tasks);
+    }
+    if (realScheduledTasksInFlight) {
+      if (!signal) return realScheduledTasksInFlight;
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(new Error('aborted'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        realScheduledTasksInFlight.then(
+          (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+          (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+        );
+      });
+    }
+  }
+  const run = new Promise((resolve, reject) => {
+    execFileFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', SCHEDULED_TASKS_PS_SCRIPT], {
+      timeout: timeoutMs,
+      windowsHide: true,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+      ...(signal && !isRealOsCall ? { signal } : {}),
+    }, (error, stdout, stderr) => {
+      if (error) {
+        const detail = String(stderr || error.message || error).trim();
+        return reject(new Error(detail || 'powershell.exe Get-ScheduledTask failed'));
+      }
+      const text = String(stdout ?? '').replace(/^\uFEFF/, '').trim();
+      if (!text) return resolve([]);
+      try {
+        const parsed = JSON.parse(text);
+        const list = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : []);
+        const normalized = list.map((item) => ({
+          TaskName: typeof item?.TaskName === 'string' ? item.TaskName : '',
+          TaskPath: typeof item?.TaskPath === 'string' ? item.TaskPath : '',
+          Execute: typeof item?.Execute === 'string' ? item.Execute : '',
+          Arguments: typeof item?.Arguments === 'string' ? item.Arguments : '',
+          WorkingDirectory: typeof item?.WorkingDirectory === 'string' ? item.WorkingDirectory : '',
+        }));
+        if (isRealOsCall) realScheduledTasksCache = { at: Date.now(), tasks: normalized };
+        resolve(normalized);
+      } catch (parseError) {
+        reject(new Error(`scheduled task JSON parse failed: ${parseError?.message ?? parseError}`));
+      }
+    });
+  });
+  if (!isRealOsCall) return run;
+  realScheduledTasksInFlight = run.finally(() => { realScheduledTasksInFlight = null; });
+  if (!signal) return realScheduledTasksInFlight;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error('aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    realScheduledTasksInFlight.then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
+}
+
+export function createPersistIntoWorktreeScanner({
+  platform = process.platform,
+  listTasks = listWindowsScheduledTasks,
+  getRoots = () => [],
+  mergeHealthStore = null,
+  throttleMs = PERSIST_SCAN_INTERVAL_MS,
+  timeoutMs = PERSIST_SCAN_TIMEOUT_MS,
+  now = () => Date.now(),
+  logger = null,
+  isDisposed = () => false,
+  signal = undefined,
+} = {}) {
+  let lastAttemptAt = -Infinity;
+  let inFlight = null;
+
+  const scan = ({ force = false } = {}) => {
+    if (platform !== 'win32') {
+      return Promise.resolve({ ok: true, skipped: true, reason: 'non_win32', hits: [] });
+    }
+    if (isDisposed() || signal?.aborted) {
+      return Promise.resolve({ ok: true, skipped: true, reason: 'disposed', hits: [] });
+    }
+    if (inFlight) return inFlight;
+
+    const currentMs = now();
+    if (!force && (currentMs - lastAttemptAt) < throttleMs) {
+      return Promise.resolve({ ok: true, skipped: true, reason: 'throttled', hits: [] });
+    }
+
+    const roots = typeof getRoots === 'function' ? getRoots() : [];
+    if (!Array.isArray(roots) || !roots.length) {
+      return Promise.resolve({ ok: true, skipped: true, reason: 'no_roots', hits: [] });
+    }
+
+    lastAttemptAt = currentMs;
+    const run = (async () => {
+      const localAbort = new AbortController();
+      const onParentAbort = () => localAbort.abort();
+      signal?.addEventListener?.('abort', onParentAbort, { once: true });
+      let timer;
+      try {
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            localAbort.abort();
+            reject(new Error(`timeout after ${timeoutMs}ms`));
+          }, timeoutMs);
+          timer.unref?.();
+        });
+        const tasks = await Promise.race([
+          Promise.resolve().then(() => listTasks({ timeoutMs, signal: localAbort.signal, platform })),
+          timeoutPromise,
+        ]);
+        if (isDisposed() || signal?.aborted) {
+          return { ok: false, skipped: true, reason: 'disposed', hits: [] };
+        }
+        const hits = findPersistIntoWorktreeHits(Array.isArray(tasks) ? tasks : [], roots);
+        mergeHealthStore?.syncPersistIntoWorktree?.(hits, { nowMs: now() });
+        return { ok: true, skipped: false, hits };
+      } catch (error) {
+        if (isDisposed() || signal?.aborted) {
+          return { ok: false, skipped: true, reason: 'disposed', hits: [] };
+        }
+        const msg = String(error?.message ?? error ?? 'unknown error').replace(/\s+/g, ' ').trim();
+        logger?.warn?.(`[codex-conductor] 计划任务临时工作区巡检失败（已跳过）：${msg}`);
+        return { ok: false, skipped: true, reason: 'error', error: msg, hits: [] };
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener?.('abort', onParentAbort);
+      }
+    })().finally(() => {
+      inFlight = null;
+    });
+
+    inFlight = run;
+    return run;
+  };
+
+  return { scan };
+}
