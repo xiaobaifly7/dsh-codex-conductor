@@ -56,6 +56,7 @@ const rawLstatSync = (...args) => (currentRawFs()?.lstatSync ?? lstatSync)(...ar
 const rawRealpathSync = (...args) => (currentRawFs()?.realpathSync ?? realpathSync)(...args);
 const rawReadFileSync = (...args) => (currentRawFs()?.readFileSync ?? readFileSync)(...args);
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
+const { evaluateDispatchGate, DISPATCH_GATE_COUNTERS } = await import(new URL(`./dispatch-gate.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
   createdSince, acceptedReports, RESEARCH_TASK_RULES } =
@@ -5105,6 +5106,46 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
     }
     const tool = continuation ? 'codex_continue' : 'codex_run';
+    if (!verificationOf && !guard.autoResolve) {
+      const gateInput = continuation
+        ? { answers: continuation.answers, resolution: continuation.resolution, rerun_after_change: args.rerun_after_change }
+        : { task: originalTask, acceptance: args.acceptance, rerun_after_change: args.rerun_after_change };
+      let gateRes;
+      try {
+        gateRes = evaluateDispatchGate(gateInput, {
+          tool, continuation: Boolean(continuation), gateCfg: cfg.dispatchGate ?? config?.dispatchGate,
+          plannerFile, stateDirectory, logger: ctx.logger,
+        });
+      } catch (gateError) {
+        ctx.logger?.error?.(`[codex-conductor] dispatch-gate 评估异常（fail-closed 拒绝派单）：${errorText(gateError)}`);
+        throw reject(`${tool}: [DG 派单门禁内部异常拦截] 门禁评估异常（${errorText(gateError)}）；未启动执行端。`);
+      }
+      if (gateRes.hits.length) {
+        Object.assign(PREDISPATCH_COUNTERS, DISPATCH_GATE_COUNTERS);
+        recordPredispatchHits(exec?.agent?.id, gateRes.hits, gateInput, tool);
+      }
+      if (gateRes.action === 'block') throw reject(gateRes.blocks.map(hit => hit.message).join('\n'));
+      if (gateRes.action === 'rewrite') {
+        if (continuation) {
+          const prevRes = continuation.resolution;
+          const prevAnsJson = continuation.answers?.length ? JSON.stringify(continuation.answers) : '';
+          continuation = { ...continuation, answers: gateRes.output.answers, resolution: gateRes.output.resolution };
+          let nextTask = args.task;
+          if (prevRes && gateRes.output.resolution !== prevRes) nextTask = nextTask.replaceAll(`规划端解决依据（仅补充信息）：${prevRes}`, `规划端解决依据（仅补充信息）：${gateRes.output.resolution}`);
+          if (prevAnsJson && gateRes.output.answers?.length) nextTask = nextTask.replaceAll(`规划端回答（仅补充信息）：${prevAnsJson}`, `规划端回答（仅补充信息）：${JSON.stringify(gateRes.output.answers)}`);
+          args = { ...args, task: nextTask, ...(gateRes.output.rerun_after_change !== undefined ? { rerun_after_change: gateRes.output.rerun_after_change } : {}) };
+        } else {
+          originalTask = gateRes.output.task;
+          args = { ...args, task: gateRes.output.task, acceptance: gateRes.output.acceptance, ...(gateRes.output.rerun_after_change !== undefined ? { rerun_after_change: gateRes.output.rerun_after_change } : {}) };
+        }
+        routing = { ...routing, dispatch_gate_rewritten: [...new Set(gateRes.rewrites.map(r => r.rule))] };
+        lintWarnings.push(`${tool}: [DG 自动改写放行] 已对本单 ${gateRes.rewrites.map(r => `${r.field}:L${r.line}(${r.rule})`).join('、')} 执行中性化/只留证自动改写。`);
+      }
+      if (gateRes.warnings.length) {
+        for (const w of gateRes.warnings) ctx.logger?.warn?.(`[codex-conductor] ${w.message}`);
+        lintWarnings.push(...gateRes.warnings.map(w => w.message));
+      }
+    }
     let worktreeLine;
     let placedWorktree;
     let sharedAuditRepo = null;
