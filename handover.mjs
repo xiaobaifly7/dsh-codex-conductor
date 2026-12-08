@@ -992,6 +992,10 @@ export async function forwardRetiredNotices({ agent, messages, aliases, jobs, re
     reject: notices.length === messages.length && notices.every(notice => consumedIds.has(notice.id)) };
 }
 
+// 会话日志 offset 之后有没有用户点停止结束的回合。
+const userStoppedSince = (log, offset) => Array.isArray(log) && log.slice(offset).some(event => event?.type === 'turn/end' &&
+  event.data?.reason?.kind === 'aborted' && event.data.reason.reason?.kind === 'user');
+
 export async function handOver(ctx, deps, request) {
   const { aliases, sessionJobs, pendingOf, since, directory, deliverWaitMs = 8_000, autoContinue,
     disableAutoContinue: turnOffAutoContinue = true, autoMessage, sessionRead = () => false, contextDeadlineMs, workspaces = () => undefined, withRunningJobs = false,
@@ -1082,10 +1086,8 @@ export async function handOver(ctx, deps, request) {
   if (request.origin === 'auto' && aliases.links(null) === null) return refuse('links_unreadable', { error: LINKS_UNREADABLE });
   let agentA;
   try { agentA = await agentOf(from); } catch (error) { return refuse(error.code === 'session/not-found' ? 'session_not_found' : 'session_unavailable', { error: error.message }); }
-  const stoppedSince = (agent, offset) => agent.session?.log?.slice(offset).some(event => event?.type === 'turn/end' &&
-    event.data?.reason?.kind === 'aborted' && event.data.reason.reason?.kind === 'user');
   const originalLogStart = agentA.session?.log?.length ?? 0;
-  const stopped = () => stoppedSince(agentA, originalLogStart) || (request.origin === 'auto' && !allowed(agentA));
+  const stopped = () => userStoppedSince(agentA.session?.log, originalLogStart) || (request.origin === 'auto' && !allowed(agentA));
   if (stopped()) return refuse('user_stopped');
   const taken = aliases.successor(from);
   if (taken) return refuse('already_handed_over', { successor: taken });
@@ -1288,7 +1290,7 @@ export async function handOver(ctx, deps, request) {
   if (stopped()) return rollbackStopped();
   Object.assign(result.steps, await deliver(controller, to, handoverMessage(from, result.briefPath, brief, followed, keptGoal, Boolean(result.transcripts), waitForUser), deliverWaitMs));
   if (stopped()) return rollbackStopped();
-  if (stoppedSince(agentB, successorLogStart)) result.steps.successorGoal = 'user_stopped';
+  if (userStoppedSince(agentB.session?.log, successorLogStart)) result.steps.successorGoal = 'user_stopped';
   else if (followed) result.steps.successorGoal = 'loopx';
   else if (keptGoal) result.steps.successorGoal = `kept_${goal.phase}`;
   else if (!stopped() && goal && goal.phase !== 'complete' && typeof goal.objective === 'string') {
@@ -1318,6 +1320,54 @@ export async function handOver(ctx, deps, request) {
   return result;
 }
 
+// handover-queue.json：{ sessions: { "<会话>": { note, origin, requestedAt, queuedAt, logStart } } }。
+// 面板在回合运行中点“交接”时记在这里；该会话这一回合结束、转为空闲后按原请求执行一次。存成文件，热重载后新实例接着处理。
+const queueFile = (directory) => path.join(directory, 'handover-queue.json');
+export function readHandoverQueue(directory) {
+  try {
+    const sessions = JSON.parse(fs.readFileSync(queueFile(directory), 'utf8')).sessions;
+    return sessions && typeof sessions === 'object' && !Array.isArray(sessions) ? sessions : {};
+  } catch { return {}; }
+}
+const writeHandoverQueue = (directory, sessions) => writeJsonAtomic(queueFile(directory), { sessions });
+
+// 只有面板发起的普通交接（不带 force）会排队；file 通道、自动交接、认领和撤回照旧直接拒绝 turn_running。
+// 面板请求这一次没撞上 turn_running：同一会话已排着的请求算是执行过了，清掉；别的通道把会话交接出去了也清掉。
+async function queuePanelRequest(ctx, directory, request, result) {
+  const panel = request.origin === 'panel' && !request.force && !request.to && !request.revert;
+  const queue = readHandoverQueue(directory);
+  const queued = request.from ? queue[request.from] : undefined;
+  if (!panel || result.status !== 'refused' || result.reason !== 'turn_running') {
+    if (queued && (panel || ['handed_over', 'handed_over_with_issues'].includes(result.status))) {
+      delete queue[request.from];
+      writeHandoverQueue(directory, queue);
+    }
+    return result;
+  }
+  let entry = queued;
+  if (!entry) {
+    // 记下此刻的日志长度：之后出现用户点停止结束的回合就取消排队。读不到会话就不排队，照旧回报 turn_running。
+    let log;
+    try { log = (await ctx.get('sessionController').resolveAgent(request.from)).agent?.session?.log; } catch {}
+    if (!Array.isArray(log)) return result;
+    entry = { note: request.note ?? '', origin: request.origin, requestedAt: request.requestedAt, queuedAt: new Date().toISOString(), logStart: log.length };
+    queue[request.from] = entry;
+    writeHandoverQueue(directory, queue);
+  }
+  const { reason, ...rest } = result;
+  return { ...rest, status: 'queued', queuedAt: entry.queuedAt, ...(queued ? { alreadyQueued: true } : {}) };
+}
+
+function reportHandover(directory, { action, origin, requestedAt }, result) {
+  result = { requestedAt, origin, ...result, completedAt: new Date().toISOString() };
+  try {
+    appendHandoverHistory(directory, { at: result.completedAt, action, from: result.from ?? null, to: result.to ?? null, origin,
+      status: result.status, ...(result.reason ? { reason: result.reason } : {}), ...(result.warning ? { warning: result.warning } : {}) });
+  } catch {} // 历史只是旁证，写不进去不影响交接结果。
+  writeJsonAtomic(path.join(directory, 'handover-result.json'), result);
+  return result;
+}
+
 export async function processHandoverRequest({ ctx, directory, ...deps }) {
   const claimed = path.join(directory, `handover-request.${randomUUID()}.processing.json`);
   try { fs.renameSync(path.join(directory, 'handover-request.json'), claimed); }
@@ -1329,16 +1379,11 @@ export async function processHandoverRequest({ ctx, directory, ...deps }) {
     ({ origin } = request);
     requestedAt = request.requestedAt ??= requestedAt;
     action = request.revert ? 'revert' : request.to ? 'adopt' : 'handover';
-    result = await handOver(ctx, { ...deps, directory }, request);
+    result = await queuePanelRequest(ctx, directory, request, await handOver(ctx, { ...deps, directory }, request));
   } catch (error) {
     result = { status: 'rejected', reason: 'invalid_request', error: String(error?.message ?? error) };
   }
-  result = { requestedAt, origin, ...result, completedAt: new Date().toISOString() };
-  try {
-    appendHandoverHistory(directory, { at: result.completedAt, action, from: result.from ?? null, to: result.to ?? null, origin,
-      status: result.status, ...(result.reason ? { reason: result.reason } : {}), ...(result.warning ? { warning: result.warning } : {}) });
-  } catch {} // 历史只是旁证，写不进去不影响交接结果。
-  writeJsonAtomic(path.join(directory, 'handover-result.json'), result);
+  result = reportHandover(directory, { action, origin, requestedAt }, result);
   // 结果写不出来时保留已认领的请求文件，不自动重放。
   fs.unlinkSync(claimed);
   // 自动交接据此在交接没成时恢复它提前暂停的目标。
@@ -1354,6 +1399,54 @@ export function registerHandoverRequests({ ctx, directory, ...deps }) {
     pending = pending.then(() => stopped ? undefined : processHandoverRequest({ ctx, directory, ...deps })).catch(warn);
     return pending;
   };
+  const running = new Set();
+  // 排队的面板交接执行一次（或因用户停止而取消），结果照常写 handover-result.json 和历史。
+  const runQueued = async (id, paused, cancel) => {
+    const entry = readHandoverQueue(directory)[id];
+    // 交接没成时恢复这里暂停的那一版目标；之后被用户或交接改动过的不动。
+    const resumePaused = () => {
+      if (!paused) return;
+      const goals = ctx.get('goals');
+      const goal = goals?.get?.(paused.agent);
+      if (goal?.id === paused.id && goal.phase === 'paused' && (paused.revision === undefined || goal.revision === paused.revision)) {
+        try { goals.resume(paused.agent, { id: goal.id, revision: goal.revision }); } catch (error) { warn(error); }
+      }
+    };
+    if (stopped || !entry) return resumePaused();
+    const meta = { action: 'handover', origin: entry.origin, requestedAt: entry.requestedAt };
+    let result;
+    if (cancel) {
+      const queue = readHandoverQueue(directory);
+      delete queue[id];
+      writeHandoverQueue(directory, queue);
+      result = { status: 'cancelled', reason: 'user_stopped', from: id, to: null, steps: {} };
+    } else {
+      const request = { from: id, note: entry.note ?? '', origin: entry.origin, requestedAt: entry.requestedAt, force: false,
+        ...(paused ? { pausedGoal: { id: paused.id } } : {}) };
+      running.add(id);
+      try { result = await queuePanelRequest(ctx, directory, request, await handOver(ctx, { ...deps, directory }, request)); }
+      finally { running.delete(id); }
+      if (!['handed_over', 'handed_over_with_issues'].includes(result.status) && result.reason !== 'user_stopped') resumePaused();
+    }
+    result = reportHandover(directory, meta, result);
+    try { deps.onResult?.(result); } catch {}
+  };
+  // 会话转为空闲时同步调用：用户在排队期间点了停止就取消；否则先同步暂停目标循环（抢在宿主排下一轮之前），再交接。
+  const onIdle = (agent) => {
+    const id = agent?.id;
+    const entry = stopped || running.has(id) || summarizing.has(id) ? undefined : readHandoverQueue(directory)[id];
+    if (!entry) return;
+    const cancel = userStoppedSince(agent.session?.log, Number.isSafeInteger(entry.logStart) ? entry.logStart : 0);
+    let paused;
+    const goals = cancel ? undefined : ctx.get('goals');
+    const goal = goals?.get?.(agent);
+    if (goal?.phase === 'active' && goal.activation === 'armed') {
+      try { paused = { agent, id: goal.id, revision: goals.pause(agent, { id: goal.id, revision: goal.revision })?.revision }; }
+      catch (error) { warn(error); }
+    }
+    pending = pending.then(() => runQueued(id, paused, cancel)).catch(warn);
+  };
+  ctx.on?.('agent/status', ({ agent, status }) => { if (status === 'idle') onIdle(agent); });
   ctx.effect(() => {
     let watcher;
     try {
@@ -1364,6 +1457,15 @@ export function registerHandoverRequests({ ctx, directory, ...deps }) {
       watcher.on('error', (error) => { warn(error); watcher.close(); });
     } catch (error) { warn(error); }
     void check();
+    // 热重载或重启前排着的交接：会话已经空闲就接着处理；找不到会话时照常回报 session_not_found 并清掉。
+    for (const id of Object.keys(readHandoverQueue(directory))) {
+      pending = pending.then(async () => {
+        let agent;
+        try { agent = (await ctx.get('sessionController').resolveAgent(id)).agent; } catch { return; }
+        if (!agent) return runQueued(id);
+        if (agent.status === 'idle') onIdle(agent);
+      }).catch(warn);
+    }
     return () => { stopped = true; watcher?.close(); };
   });
   return check;
@@ -1694,6 +1796,7 @@ export function createAutoHandover({ directory, settings, aliases, runningJobs, 
         prompts: Object.entries(sessions).filter(([id, r]) => openPrompt(r) && !aliases.successor(id, links))
           .map(([sessionId, r]) => ({ sessionId, kind: r.open, at: r.open === 'ask' ? r.askedAt : r.remindedAt, messages: r.open === 'ask' ? r.askedMessages : r.remindedMessages })),
         scheduled: Object.entries(sessions).filter(([id, r]) => r.approved && !aliases.successor(id, links)).map(([sessionId]) => sessionId),
+        queued: Object.entries(directory ? readHandoverQueue(directory) : {}).map(([sessionId, q]) => ({ sessionId, queuedAt: q.queuedAt ?? null })),
         links: Object.entries(links).map(([to, l]) => ({ from: l.from, to, at: l.at, origin: l.origin ?? null, autoContinue: l.autoContinue ?? null, ...group(to) })),
         result, recent: directory ? readHandoverHistory(directory, 10).map((entry) => ({ ...entry, ...group(entry.to) })) : [] };
     },

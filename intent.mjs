@@ -80,6 +80,7 @@ const MERGE_REASON_LABELS = Object.freeze({
   commit_mismatch: '任务提交记录与分支不一致',
   intent_branch_conflict: '目的分支路由发生冲突',
   main_checkout_touched: '本单期间主检出文件发生变化',
+  persist_into_worktree: '计划任务指向临时工作区',
   merge_error: '合并过程出错',
 });
 

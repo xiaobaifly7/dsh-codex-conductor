@@ -44,7 +44,8 @@ const {
   acquireJobWorktree, auditIntentCommits, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, BROKEN_SLOT_VERIFY_CACHE_TTL_MS,
   checkSharedIgnoredScope, checkSlotOwnership, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, countSlotFilesUpTo, diffMainCheckoutSnapshots, ensureIntentBranch,
   findCrossRepoMainCheckoutWrite, findJunctionEscapes, formatOwnershipBlock, getRawFs, gitRun, intentBranchName, isDotGitConfirmedMissing, isOrphanRegisteredSlot, jobWorktreeStatus,
-  listIntentBranches, listRegisteredJobWorktrees, mergeIntentToMain, mergeJobToConv, mergeJobToIntent,
+  listIntentBranches, listRegisteredJobWorktrees, listWindowsScheduledTasks, mergeIntentToMain, mergeJobToConv, mergeJobToIntent,
+  PERSIST_SCAN_INTERVAL_MS, PERSIST_SCAN_TIMEOUT_MS, createPersistIntoWorktreeScanner, deriveManagedWorktreeRoots,
   pruneStaleJunctions, rawFs, rawFsp, rawFsStatus, readSlotOwnerMarker, realPathKey, recycleJobWorktree, removeSlotOwnerMarker, resolveRealPath, sameRealPath,
   slotState, snapshotMainCheckouts, syncIgnored, verifyBrokenSlotContent, withinReal, writeSlotOwnerMarker,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
@@ -330,6 +331,8 @@ export function handoverPendingSessions(directory) {
     const sessions = JSON.parse(readFileSync(path.join(directory, 'auto-handover.json'), 'utf8')).sessions ?? {};
     for (const [id, record] of Object.entries(sessions)) if (record?.pending) ids.add(id);
   } catch {}
+  // 面板排队、等当前回合结束再执行的交接（handover-queue.json）。
+  try { for (const id of Object.keys(JSON.parse(readFileSync(path.join(directory, 'handover-queue.json'), 'utf8')).sessions ?? {})) ids.add(id); } catch {}
   let names = [];
   try { names = readdirSync(directory); } catch {}
   for (const name of names) {
@@ -1114,6 +1117,7 @@ const PLANNER_WORKFLOW = `## 并行派单与核验
 - 一句话里有两件及以上能各自独立完成的事（如“新建 A 文件，另外改 B 配置”），即使用户没说“目的 1/2”，也要分别调用 codex_intent(action="open") 开多个目的，避免一件事受阻连带卡住另一件；若同一句话里还有同时作用于多个目的的说明（例如冲突时怎么合并），开目的时要把这段原话分别调用 codex_intent(action="append") 追加到每个受影响的目的。
 - 本会话有 2 个及以上未完成目的、且用 codex_run_batch 一次派 2 张及以上写入单时，必须给每张写入单分别写 jobs[i].intent_id（例如 jobs[0].intent_id="I1"、jobs[1].intent_id="I2"），不得只给顶层 intent_id。
 - 目的因主检出未提交改动与合并重叠（checkout_dirty_overlap）等原因转为“等你”（waiting_user）时，严禁修改、stash、checkout、reset、clean 或提交主检出里的文件，严禁用 git worktree list 等方式找主仓路径去改；必须停下告诉用户哪些文件挡住了哪个目的，请用户自己提交或处理，处理后插件每 2 分钟自动重试合并。
+- 注册计划任务、服务、开机启动或其他长期运行项时，脚本必须使用主仓库路径（等本单合并后再注册，或另开一单在合并后注册），输出、日志、状态写到仓库外的稳定目录；不得使用当前临时工作区或槽位（_j/<n>）路径。
 - 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
 - 执行单结束后，按复核规则确需核验时，用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0}) 发起核验；must_verify、安全与数据完整性等强制核验仍须完成。回执标明「风险分级跳过核验」时，不手动补派 codex_verify，核对报告无误后直接用 codex_review 结案。普通条目证据充分时可直接用 codex_review 记录。不等核验结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。下一单用到上一单的结果时，在任务书里写明上一单的任务号或产物路径（或用 builds_on 声明），这样派出的单记为建立在未验收任务之上，最多叠 2 层；互不相关的单不受层数限制。
 - 核验判 not_met 或记 needs_changes 时，先用 codex_continue 返工原单，再看回执列出的下游任务是否用到了受影响的内容：用到的等原单返工通过后重新核验，没用到的在它的 codex_review notes 写「upstream:原单任务号: 理由」（不必等原单返工结束）。向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
@@ -2149,7 +2153,7 @@ const verifyMetaSymbol = Symbol('verifyMeta');
 const verifyContinueHint = (jobId) =>
   `核验 ${jobId} 已在后台运行，现在不要调 codex_status 干等。如果有不修改被核验文件或 scope 的下一棒或独立任务（包括只读调查、写新文件），立即用 codex_run（wait_seconds: 0）派出，有依赖就填 builds_on；确认本会话已经没有可派的任务时，再调 codex_status(${JSON.stringify({ job_id: jobId, wait_seconds: 3600 })})。`;
 
-export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
+export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, deps = {}) {
   const registerTool = (tool) => ctx.tools.register({ ...tool, execute(...args) {
     const withHandoverWarning = (value) => {
       const warning = aliases.warning();
@@ -3730,7 +3734,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   // 热重载后，旧实例里等任务结果的循环还在。它若自己派核验或接替，就按过时的配置派单：2026-11-22 配置改回 Neon Medium 后，
   // 旧实例仍按 High 自动派了一单核验。卸载后不再自动派单，核验由新实例的补扫（加载时和各会话下一次调用工具时）接上。
   let disposed = false;
-  ctx.effect?.(() => () => { disposed = true; });
+  const persistScanAbort = new AbortController();
+  ctx.effect?.(() => () => { disposed = true; persistScanAbort.abort(); });
   const autoVerifyCommonBase = (value) => Boolean(value.job_id && value.context?.owner && !value.context.verification_of &&
     (value.execution_status ?? value.status) === 'completed' &&
     !value.worktree_commit_error && !value.needs_manual_review &&
@@ -7582,6 +7587,44 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   }
   const appendLine = (shown, line) => typeof shown.rendered === 'string' ? { ...shown, rendered: `${shown.rendered}\n${line}` }
     : { ...shown, next: shown.next ? `${shown.next}\n${line}` : line };
+  const notifiedPersistTasks = new Set();
+  function consumePersistIntoWorktreeNotices(owner) {
+    if (!owner || typeof mergeHealthStore?.all !== 'function') return '';
+    const entries = Object.values(mergeHealthStore.all() || {});
+    const activeKeys = new Set();
+    for (const entry of entries) {
+      if (entry?.source === 'persist_into_worktree') {
+        const key = typeof entry.key === 'string' && entry.key ? entry.key : `persist_into_worktree::${entry.task_name ?? ''}`;
+        activeKeys.add(key.toLowerCase());
+      }
+    }
+    for (const k of notifiedPersistTasks) {
+      if (!activeKeys.has(k)) notifiedPersistTasks.delete(k);
+    }
+    const chain = new Set([owner, ...aliases.predecessors(owner)]);
+    const pending = [];
+    for (const entry of entries) {
+      if (!entry || entry.source !== 'persist_into_worktree') continue;
+      if (!entry.sessionId || !owns(owner, entry.sessionId)) continue;
+      const key = typeof entry.key === 'string' && entry.key ? entry.key : `persist_into_worktree::${entry.task_name ?? ''}`;
+      const taskKeyLower = key.toLowerCase();
+      if (notifiedPersistTasks.has(taskKeyLower)) continue;
+      const notified = Array.isArray(entry.notified_sessions) ? entry.notified_sessions : [];
+      if (notified.some((id) => chain.has(id))) continue;
+      if (typeof entry.message === 'string' && entry.message.trim()) {
+        pending.push({ key, taskKeyLower, message: entry.message.trim() });
+      }
+    }
+    if (!pending.length) return '';
+    for (const item of pending) notifiedPersistTasks.add(item.taskKeyLower);
+    mergeHealthStore.markPersistIntoWorktreeNotified?.(pending.map((p) => p.key), owner);
+    return pending.map((p) => p.message).join('\n');
+  }
+  function withPersistNotice(receipt, owner) {
+    const notice = consumePersistIntoWorktreeNotices(owner);
+    if (!notice || !receipt || typeof receipt !== 'object') return receipt;
+    return appendLine(receipt, notice);
+  }
   // 同时等本批多单：哪单先结束先返回，同时结束的一并返回，其余继续跑。先等后整理：撤销落选的观察不会打断
   // 已结束任务的核验补派；被撤销的观察没有领取结果，DSH 照常把它们的完成通知送回。
   // 并行后一次只等一单，别的单先结束也要等这单回来才验收：2026-11-24 一个会话 6 次因此晚验收，合计约 17 分钟。
@@ -7619,7 +7662,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
       const out = [rest.length && `本批 ${rest.length} 单到点仍都在跑：${rest.join('、')}。用 ${again} 接着等。`, errorLine].filter(Boolean).reduce(appendLine, shown);
       const idleLine = await geminiIdleSlotLine(exec?.signal);
-      return withIdleSlotLine(out, idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
+      return withIdleSlotLine(withPersistNotice(out, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
     }
     const restLine = rest.length ? `其余仍在跑：${rest.join('、')}。验收后用 ${again} 接着等。` : '';
     const shown = [];
@@ -7629,14 +7672,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (shown.length === 1) {
       const out = notes.reduce(appendLine, shown[0]);
       const idleLine = await geminiIdleSlotLine(exec?.signal);
-      return withIdleSlotLine(out, idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
+      return withIdleSlotLine(withPersistNotice(out, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
     }
     const text = (s) => render(s).map((part) => part.text).join('\n');
     const batchOut = { job_id: shown[0].job_id, status: shown[0].status, finished: shown.map((s) => s.job_id),
       rendered: [`本批有 ${shown.length} 单同时结束：${shown.map((s) => s.job_id).join('、')}，逐单列出。`,
         ...shown.map((s, i) => `=== ${i + 1}/${shown.length} · ${s.job_id} ===\n${text(s)}`), ...notes].join('\n\n') };
     const idleLine = await geminiIdleSlotLine(exec?.signal);
-    return withIdleSlotLine(batchOut, idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
+    return withIdleSlotLine(withPersistNotice(batchOut, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
   }
 
   registerTool({
@@ -7704,7 +7747,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const out = !threadNote ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${threadNote}\n${shown.rendered}` }
         : { ...shown, next: shown.next ? `${threadNote}\n${shown.next}` : threadNote };
       const idleLine = await geminiIdleSlotLine(exec?.signal);
-      return withIdleSlotLine(out, idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
+      return withIdleSlotLine(withPersistNotice(out, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
     },
   });
 
@@ -8209,6 +8252,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       const fixed = appended && prepared.fixed.length;
       const fixedLine = fixed ? `插件已按你的意图修正后写入：${prepared.fixed.join('；')}。` : '';
       const merged = closing ? await afterReview(owner, source, exec?.signal, exec?.agent) : undefined;
+      if (closing && source.context?.write === true && !source.context?.verification_of) {
+        triggerPersistIntoWorktreeScan();
+      }
       const autoResolveFailedLine = !closing && args.status === 'needs_changes' && isAutoResolveJob(source)
         ? (await onAutoResolveJobFailed(owner, source, {
           failureReason: typeof args.notes === 'string' && args.notes.trim()
@@ -8593,6 +8639,46 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     }
     return null;
+  };
+  let persistStateDirEverExisted = Boolean(stateDirectory && existsSync(stateDirectory));
+  const getManagedTempWorktreeRoots = () => {
+    if (stateDirectory && existsSync(stateDirectory)) persistStateDirEverExisted = true;
+    const sessionWorktrees = worktreesFile ? readWorktrees() : {};
+    const jobSlots = jobWorktreesFile ? allJobSlots() : [];
+    return typeof deriveManagedWorktreeRoots === 'function'
+      ? deriveManagedWorktreeRoots({
+        repos: cfg.worktree.repos,
+        worktreeRoot: cfg.worktree.root,
+        sessionWorktrees,
+        jobSlots,
+        resolveSlotSession: resolveSlotSessionId,
+      })
+      : [];
+  };
+  const persistScanPlatform = deps.persistScanPlatform ?? process.platform;
+  const persistScanThrottleMs = Number.isFinite(deps.persistScanThrottleMs) && deps.persistScanThrottleMs >= 0
+    ? deps.persistScanThrottleMs
+    : (PERSIST_SCAN_INTERVAL_MS ?? 10 * 60_000);
+  const persistScanTimeoutMs = Number.isFinite(deps.persistScanTimeoutMs) && deps.persistScanTimeoutMs > 0
+    ? deps.persistScanTimeoutMs
+    : (PERSIST_SCAN_TIMEOUT_MS ?? 10_000);
+  const persistScanner = typeof createPersistIntoWorktreeScanner === 'function'
+    ? createPersistIntoWorktreeScanner({
+      platform: persistScanPlatform,
+      listTasks: deps.listScheduledTasks ?? listWindowsScheduledTasks,
+      getRoots: getManagedTempWorktreeRoots,
+      mergeHealthStore,
+      throttleMs: persistScanThrottleMs,
+      timeoutMs: persistScanTimeoutMs,
+      now: typeof deps.persistScanNow === 'function' ? deps.persistScanNow : () => Date.now(),
+      logger: ctx.logger,
+      isDisposed: () => disposed || (persistStateDirEverExisted && Boolean(stateDirectory) && !existsSync(stateDirectory)),
+      signal: persistScanAbort.signal,
+    })
+    : null;
+  const triggerPersistIntoWorktreeScan = () => {
+    if (disposed || !persistScanner) return;
+    void persistScanner.scan();
   };
   const saveJobSlot = (slot) => {
     const data = readJobWorktrees();
@@ -14959,6 +15045,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }
       })();
     }, RECONCILE_INTERVAL_MS);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  });
+  // 仅 win32：低频定期（每 10 分钟）异步巡检 Windows 计划任务是否指向插件管理的临时工作区或槽位。
+  if (persistScanPlatform === 'win32' && stateDirectory && persistScanner && (cfg.worktree.repos.length || cfg.worktree.root || worktreesFile || jobWorktreesFile)) ctx.effect?.(() => {
+    const intervalMs = Math.max(100, persistScanThrottleMs || (10 * 60_000));
+    const timer = setInterval(() => {
+      if (disposed) return;
+      triggerPersistIntoWorktreeScan();
+    }, intervalMs);
     timer.unref?.();
     return () => clearInterval(timer);
   });
