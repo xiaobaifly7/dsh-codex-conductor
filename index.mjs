@@ -4800,8 +4800,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if ((!goal && cfg.closeoutGuard === false) || !owner) return '';
     try {
       if (plan) await scanParkedReviews(owner, signal).catch(parkedWarning);
-      const jobs = plan?.jobs ? await plan.jobs : await sessionJobs(owner, signal);
-      if (jobs instanceof Error) throw jobs;
+      const rawJobs = plan?.jobs ? await plan.jobs : await sessionJobs(owner, signal);
+      if (rawJobs instanceof Error) throw rawJobs;
+      const closedContradictionIds = autoResolveStore.getClosedContradictionJobIds();
+      const jobs = closedContradictionIds.size
+        ? rawJobs.filter(job => !job?.job_id || !closedContradictionIds.has(job.job_id))
+        : rawJobs;
       if (goal) goal.unreviewedWrites = jobs.filter(job => job?.context?.write === true && !job.context.verification_of &&
         job.execution_status === 'completed' && job.report_status === 'valid' && job.review_status === 'needs_verification' &&
         job.verification_status === 'unreviewed').map(job => job.job_id);
@@ -8431,7 +8435,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       ? bucket.commits
       : {};
   };
-  const recordIntentCommits = (repo, commits, { job_id, intent_id, intent_branch } = {}) => {
+  const recordIntentCommits = (repo, commits, { job_id, intent_id, intent_branch, session_id } = {}) => {
     if (!intentCommitsFile || !repo || !Array.isArray(commits) || !commits.length || !job_id) return;
     const data = readIntentCommits();
     const key = findRepoIntentCommitsKey(data, repo);
@@ -8445,6 +8449,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const map = data.repos[key].commits;
     const now = new Date().toISOString();
     const cleanIntentId = canonicalIntentId(intent_id) || null;
+    const cleanSessionId = typeof session_id === 'string' && session_id.trim() ? session_id.trim() : null;
     let changed = false;
     for (const rawSha of commits) {
       const sha = typeof rawSha === 'string' ? rawSha.trim() : '';
@@ -8455,6 +8460,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         job_id,
         intent_id: cleanIntentId,
         intent_branch: intent_branch || null,
+        ...(cleanSessionId ? { session_id: cleanSessionId } : {}),
         merged_at: now,
       };
       changed = true;
@@ -8475,6 +8481,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             job_id: entry.job_id,
             intent_id: entry.intent_id || null,
             intent_branch: entry.intent_branch || null,
+            session_id: entry.session_id || null,
             merged_at: entry.merged_at || null,
           });
         }
@@ -9444,11 +9451,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         ...slotMergeDeletionOpts(slot, jobValue),
       });
       if (res?.status === 'merged') {
+        const slotSessionId = resolveSlotSessionId(slot) || jobValue?.context?.owner || null;
         if (sourceJobId && Array.isArray(res.source_merged_commits) && res.source_merged_commits.length) {
           recordIntentCommits(slot.repo, res.source_merged_commits, {
             job_id: sourceJobId,
             intent_id: target.intentId,
             intent_branch: target.intentBranch,
+            session_id: slotSessionId,
           });
         }
         if (Array.isArray(res.merged_commits) && res.merged_commits.length && jobId) {
@@ -9456,6 +9465,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
             job_id: jobId,
             intent_id: target.intentId,
             intent_branch: target.intentBranch,
+            session_id: slotSessionId,
           });
         }
       }
@@ -9878,10 +9888,36 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
               line: `任务 ${jobId} 在独立 worktree（${cur.path}）提交失败：${value.worktree_commit_error}。槽位已保留，未并回 ${cur.intent_branch || cur.conv_branch}。`,
             };
           }
+          if (isAutoResolveJob(value) && !hasValidAutoResolveReport(value)) {
+            const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
+            const recycled = await recycleSlotWorktree(cur, { activeVerifications, discardAutoResolve: true })
+              .catch(error => ({ status: 'retained', reason: error.message }));
+            if (recycled.status === 'idle') {
+              saveJobSlot({
+                ...cur, status: 'idle', ...IDLE_SLOT_RESET_FIELDS,
+                last_job_id: jobId, verify_job_ids: activeVerifications,
+              });
+            } else if (recycled.reason === 'verifying') {
+              saveJobSlot({ ...cur, job_id: jobId, status: 'verifying', retained_reason: '', retained_detail: null, verify_job_ids: activeVerifications });
+            } else {
+              const retainedReason = recycled.reason || 'dirty';
+              const retainedFiles = Array.isArray(recycled.files) ? recycled.files : [];
+              saveJobSlot({
+                ...cur, job_id: jobId, status: 'retained', retained_reason: retainedReason,
+                conflict_files: retainedFiles, retained_detail: retainedDetailFrom(recycled), verify_job_ids: activeVerifications,
+              });
+            }
+            return {
+              skipAutoVerify: true,
+              autoResolveFailure: '解冲突写单未返回合法结构化报告（schema_invalid 或报告缺失），已放弃本单槽位改动且未并入目的分支',
+              line: `自动解冲突写单 ${jobId} 未返回合法结构化报告（report_status=${value.report_status || 'invalid'}），未并入 ${cur.intent_branch || cur.conv_branch}。`,
+            };
+          }
           const arContradiction = isAutoResolveJob(value) ? detectAutoResolveContradiction(value) : null;
           if (arContradiction) {
             const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
-            const recycled = await recycleSlotWorktree(cur, { activeVerifications }).catch(error => ({ status: 'retained', reason: error.message }));
+            const recycled = await recycleSlotWorktree(cur, { activeVerifications, discardAutoResolve: true })
+              .catch(error => ({ status: 'retained', reason: error.message }));
             if (recycled.status === 'idle') {
               saveJobSlot({
                 ...cur, status: 'idle', ...IDLE_SLOT_RESET_FIELDS,
@@ -10015,8 +10051,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         }
 
         // 失败 / 取消单：按 5 项安全不变量检查——若有未提交脏改动自动 retained(dirty)，零改动才安全回池。
+        // 例外：自动解冲突单报矛盾（或 schema_invalid 失败）时丢弃槽位里的临时提交与脏改动并回池，绝不合并、不卡死合并闸门。
         const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
-        const recycled = await recycleSlotWorktree(cur, { activeVerifications }).catch(error => ({ status: 'retained', reason: error.message }));
+        const failedArContradiction = isAutoResolveJob(value) ? detectAutoResolveContradiction(value) : null;
+        const discardFailedArSlot = Boolean(failedArContradiction || (isAutoResolveJob(value) && value.error_kind === 'schema_invalid'));
+        const recycled = await recycleSlotWorktree(cur, {
+          activeVerifications,
+          ...(discardFailedArSlot ? { discardAutoResolve: true } : {}),
+        }).catch(error => ({ status: 'retained', reason: error.message }));
         let retainedDirtyLine;
         if (recycled.status === 'idle') {
           saveJobSlot({
@@ -10043,14 +10085,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           }
         }
         if (isAutoResolveJob(value)) {
-          const arContradiction = detectAutoResolveContradiction(value);
           return {
             skipAutoVerify: true,
             ...(retainedDirtyLine ? { line: retainedDirtyLine } : {}),
-            autoResolveFailure: arContradiction
-              ? (arContradiction.detail ? `两个目的对同一处的要求互相矛盾，需你决定：${arContradiction.detail}` : '两个目的对同一处的要求互相矛盾，需你决定')
+            autoResolveFailure: failedArContradiction
+              ? (failedArContradiction.detail ? `两个目的对同一处的要求互相矛盾，需你决定：${failedArContradiction.detail}` : '两个目的对同一处的要求互相矛盾，需你决定')
               : `解冲突写单${value.status === 'cancelled' ? '已取消' : '执行失败'}${value.error ? `：${errorText(value.error)}` : ''}`,
-            ...(arContradiction ? { autoResolveContradiction: arContradiction } : {}),
+            ...(failedArContradiction ? { autoResolveContradiction: failedArContradiction } : {}),
           };
         }
         return retainedDirtyLine ? { skipAutoVerify: true, line: retainedDirtyLine } : undefined;
@@ -11313,40 +11354,116 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (cfg.taskBriefGuard === 'block') return allM2;
     return allM2.filter(hit => AUTO_RESOLVE_HARD_CREDENTIAL_SUBRULES.has(hit.subrule));
   }
-  const AUTO_RESOLVE_CONTRADICTION_MARKER_RE = /\bAUTO_RESOLVE_CONTRADICTORY_INTENTS\b/i;
-  const MERGE_INTENT_SUBJECT_RE = /^合并目的\s+(I[1-9]\d*)（([^，）]+)/;
-  const JOB_COMMIT_SUBJECT_RE = /^(\d{8}-\d{6}-[A-Za-z0-9]+):/;
+  const AUTO_RESOLVE_CONTRADICTION_CODE = 'AUTO_RESOLVE_CONTRADICTORY_INTENTS';
 
-  function detectAutoResolveContradiction(job, extraText = '') {
-    const report = job?.report ?? job?.structured ?? null;
+  function hasValidAutoResolveReport(job) {
+    if (!job || typeof job !== 'object') return false;
+    if (job.error_kind === 'schema_invalid' || job.report_status === 'invalid' || job.report_status === 'missing') {
+      return false;
+    }
+    const report = job.report ?? job.structured ?? null;
+    return validReport(report);
+  }
+
+  function detectAutoResolveContradiction(job) {
+    if (!job || typeof job !== 'object') return null;
+    const kind = job.context?.routing?.auto_resolve_kind ?? job.context?.auto_resolve_kind ?? null;
+    if (kind === 'job_to_intent') return null;
+    if (!hasValidAutoResolveReport(job)) return null;
+    const report = job.report ?? job.structured ?? null;
     const blockers = Array.isArray(report?.blockers) ? report.blockers : [];
-    const texts = [];
-    if (typeof extraText === 'string' && extraText.trim()) texts.push(extraText.trim());
-    if (typeof job?.error === 'string' && job.error.trim()) texts.push(job.error.trim());
-    if (typeof report?.summary === 'string' && report.summary.trim()) texts.push(report.summary.trim());
-    for (const u of Array.isArray(report?.unresolved) ? report.unresolved : []) {
-      if (typeof u === 'string' && u.trim()) texts.push(u.trim());
-    }
-    for (const b of blockers) {
-      if (!b || typeof b !== 'object') continue;
-      for (const f of [b.id, b.message, b.question, b.resolution]) {
-        if (typeof f === 'string' && f.trim()) texts.push(f.trim());
-      }
-    }
-    for (const c of Array.isArray(report?.criteria) ? report.criteria : []) {
-      if (typeof c?.evidence === 'string' && c.evidence.trim()) texts.push(c.evidence.trim());
-    }
-    const markerHit = texts.find(t => AUTO_RESOLVE_CONTRADICTION_MARKER_RE.test(t));
-    const taskConflictBlocker = blockers.find(b => b && b.kind === 'task_conflict');
-    if (!markerHit && !taskConflictBlocker) return null;
-    const rawDetail = (taskConflictBlocker?.message || taskConflictBlocker?.question || markerHit || '')
-      .replace(AUTO_RESOLVE_CONTRADICTION_MARKER_RE, '')
-      .replace(/^[\s:：—\-–]+/, '')
+    const contradictionBlocker = blockers.find((b) =>
+      b && typeof b === 'object' &&
+      b.kind === 'task_conflict' &&
+      typeof b.id === 'string' &&
+      b.id.trim() === AUTO_RESOLVE_CONTRADICTION_CODE);
+    if (!contradictionBlocker) return null;
+    const rawDetail = String(contradictionBlocker.message || contradictionBlocker.question || '')
+      .replace(/^AUTO_RESOLVE_CONTRADICTORY_INTENTS[\s:：—\-–]*/i, '')
       .replace(/\s+/g, ' ')
       .trim();
     const chars = Array.from(rawDetail);
     const detail = chars.length > 160 ? `${chars.slice(0, 159).join('')}…` : rawDetail;
     return { reason: 'auto_resolve_contradictory_intents', detail };
+  }
+
+  function extractIntentQuotes(item) {
+    if (!Array.isArray(item?.verbatim)) return [];
+    return item.verbatim.map(v => (typeof v?.quote === 'string' ? v.quote.trim() : '')).filter(Boolean);
+  }
+
+  function hashIntentQuotes(quotes) {
+    return createHash('sha256').update(quotes.join('\0')).digest('hex').slice(0, 16);
+  }
+
+  function computeIntentQuoteSnapshot(resolvedIntents, ownIntentId, counterpartIntentIds = []) {
+    const byId = new Map((Array.isArray(resolvedIntents) ? resolvedIntents : []).map(i => [i.id, i]));
+    const cid = canonicalIntentId(ownIntentId);
+    const ownQuotes = extractIntentQuotes(byId.get(cid));
+    const uniqueCpIds = [...new Set((Array.isArray(counterpartIntentIds) ? counterpartIntentIds : [])
+      .map(id => canonicalIntentId(id))
+      .filter(id => id && id !== cid))];
+    return {
+      own: { intent_id: cid, count: ownQuotes.length, digest: hashIntentQuotes(ownQuotes) },
+      counterparts: uniqueCpIds.map((id) => {
+        const cpQuotes = extractIntentQuotes(byId.get(id));
+        return { intent_id: id, count: cpQuotes.length, digest: hashIntentQuotes(cpQuotes) };
+      }),
+    };
+  }
+
+  function hasQuoteSnapshotChanged(resolvedIntents, snapshot) {
+    if (!snapshot || typeof snapshot !== 'object' || !snapshot.own?.intent_id) return true;
+    const byId = new Map((Array.isArray(resolvedIntents) ? resolvedIntents : []).map(i => [i.id, i]));
+    const checkOne = (snap) => {
+      const quotes = extractIntentQuotes(byId.get(snap.intent_id));
+      return quotes.length !== snap.count || hashIntentQuotes(quotes) !== snap.digest;
+    };
+    if (checkOne(snapshot.own)) return true;
+    for (const cp of Array.isArray(snapshot.counterparts) ? snapshot.counterparts : []) {
+      if (cp?.intent_id && checkOne(cp)) return true;
+    }
+    return false;
+  }
+
+  async function closeContradictionAutoResolveJob(owner, job, { entry = null, cid = null, detail = '', signal = undefined } = {}) {
+    if (!job?.job_id) return;
+    autoResolveStore.markClosedContradictionJob(job.job_id, {
+      intentId: cid,
+      repo: entry?.repo ?? null,
+      convBranch: entry?.branch ?? null,
+      detail,
+    });
+    const execStatus = job.execution_status ?? job.status;
+    if (['running', 'unknown'].includes(execStatus)) return;
+    if (['verified', 'accepted_deviations'].includes(job.verification_status)) return;
+    const acceptance = Array.isArray(job.context?.acceptance) && job.context.acceptance.length
+      ? job.context.acceptance
+      : (Array.isArray((job.report ?? job.structured)?.criteria) ? (job.report ?? job.structured).criteria : null);
+    if (!acceptance?.length) return;
+    const reasonText = detail
+      ? `双方目的要求互相矛盾（${detail}），已中止自动解冲突并丢弃本单槽位提交，等待用户补充合并规则`
+      : '双方目的要求互相矛盾，已中止自动解冲突并丢弃本单槽位提交，等待用户补充合并规则';
+    const report = job.report ?? job.structured ?? null;
+    const reportedDeviations = Array.isArray(report?.deviations) ? report.deviations : [];
+    const outside = Array.isArray(job.out_of_scope) ? job.out_of_scope : [];
+    const acceptedDeviations = [
+      ...reportedDeviations.map((_, idx) => ({ kind: 'reported', index: idx + 1, evidence: reasonText })),
+      ...outside.map((_, idx) => ({ kind: 'scope', index: idx + 1, evidence: reasonText })),
+    ];
+    const reviewPayload = {
+      status: 'accepted_deviations',
+      criteria: acceptance.map((_, idx) => ({
+        index: idx + 1,
+        status: 'blocked',
+        evidence: reasonText,
+        accepted: reasonText,
+      })),
+      notes: reasonText,
+      accepted_deviations: acceptedDeviations,
+      blockers: [],
+    };
+    await conductor.review(job.job_id, reviewPayload, owner || 'codex-conductor', signal).catch(() => null);
   }
 
   async function resolveConflictingCounterpartIntents({
@@ -11360,9 +11477,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const otherIntents = (sessionResolved?.intents ?? []).filter(i => i && i.id !== cid && i.lifecycle !== 'dropped');
     if (!otherIntents.length) return [];
     const intentById = new Map(otherIntents.map(i => [i.id, i]));
+    const jobLinks = sessionResolved?.job_links ?? {};
 
-    const sessionJobs = await ownerJobs(owner, signal).catch(() => []);
+    const sessionJobs = await ownerJobs(owner, signal).catch(() => null);
+    if (!Array.isArray(sessionJobs)) return [];
     const { jobToIntent } = resolveSessionJobIntentMap(owner, sessionJobs);
+    const sessionJobById = new Map(sessionJobs.filter(j => j?.job_id).map(j => [j.job_id, j]));
     const commitAttribution = repoIntentCommits(entry.repo);
     const matchedIds = new Set();
 
@@ -11371,158 +11491,127 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       ? verificationBase
       : (intentBranch.startsWith('refs/') ? intentBranch : `refs/heads/${intentBranch}`);
 
-    // 主路径：查本单基线之后已合进目标 main 且改动涉及冲突文件的提交，通过 intent-commits / 合并记录 / 任务提交说明对应回同会话目的。
-    // 分两条查询：
-    // 1) --no-merges：精确匹配实际改过冲突文件的普通提交（如 intent-commits 里的任务提交）；
-    // 2) --first-parent -m：仅沿主线第一父链按「相对合并前主线（parent 1）的改动」匹配合并提交，避免把只改其他文件的并行目的合并提交误判进来。
-    const [nonMergeLog, firstParentMergeLog] = await Promise.all([
-      gitRun(entry.repo, ['log', '--format=%H%x09%s', '--no-merges', `${baselineRef}..${targetRef}`, '--', ...cleanFiles])
-        .catch(() => ({ code: 1, stdout: '' })),
-      gitRun(entry.repo, ['log', '--format=%H%x09%s', '--first-parent', '-m', `${baselineRef}..${targetRef}`, '--', ...cleanFiles])
-        .catch(() => ({ code: 1, stdout: '' })),
+    // 严格核验目标分支、基线与共同祖先；任何引用缺失、浅历史或 git 报错立即返回空列表，绝不把目的全部纳入。
+    const [targetCheck, baseCheck, mbCheck] = await Promise.all([
+      gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]).catch(() => ({ code: -1, spawnError: true, stdout: '' })),
+      gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `${baselineRef}^{commit}`]).catch(() => ({ code: -1, spawnError: true, stdout: '' })),
+      gitRun(entry.repo, ['merge-base', baselineRef, targetRef]).catch(() => ({ code: -1, spawnError: true, stdout: '' })),
     ]);
-    const logLines = [
-      ...(nonMergeLog.code === 0 && nonMergeLog.stdout.trim() ? nonMergeLog.stdout.split(/\r?\n/) : []),
-      ...(firstParentMergeLog.code === 0 && firstParentMergeLog.stdout.trim() ? firstParentMergeLog.stdout.split(/\r?\n/) : []),
-    ];
-    if (logLines.length) {
-      for (const rawLine of logLines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        const tabIdx = line.indexOf('\t');
-        const sha = tabIdx >= 0 ? line.slice(0, tabIdx).trim() : line;
-        const subject = tabIdx >= 0 ? line.slice(tabIdx + 1).trim() : '';
+    if (
+      targetCheck.spawnError || targetCheck.code !== 0 || !targetCheck.stdout.trim() ||
+      baseCheck.spawnError || baseCheck.code !== 0 || !baseCheck.stdout.trim() ||
+      mbCheck.spawnError || mbCheck.code !== 0 || !mbCheck.stdout.trim()
+    ) {
+      return [];
+    }
 
-        // 1) 优先查 intent-commits.json（核对同会话归属：jobToIntent 或同对话 intent_branch）
-        const attr = sha ? commitAttribution[sha] : null;
-        if (attr) {
-          const fromJob = attr.job_id ? jobToIntent.get(attr.job_id) : null;
-          if (fromJob && intentById.has(fromJob)) {
-            matchedIds.add(fromJob);
-            continue;
-          }
-          const attrIid = canonicalIntentId(attr.intent_id);
-          const expectedBranch = attrIid ? intentBranchName(entry.branch, attrIid) : null;
-          if (attrIid && intentById.has(attrIid) && expectedBranch && attr.intent_branch === expectedBranch) {
-            matchedIds.add(attrIid);
-            continue;
-          }
-        }
+    // 主路径：只认插件自己写下的归属记录（intent-commits.json），绝不凭提交主题或分支名认定归属。
+    // 要求该 SHA 确实在本仓库 baseline..target 范围内、改过冲突文件，且所属任务属于本会话。
+    const [nonMergeLog, firstParentMergeLog] = await Promise.all([
+      gitRun(entry.repo, ['log', '--format=%H', '--no-merges', `${baselineRef}..${targetRef}`, '--', ...cleanFiles])
+        .catch(() => ({ code: -1, spawnError: true, stdout: '' })),
+      gitRun(entry.repo, ['log', '--format=%H', '--first-parent', '-m', `${baselineRef}..${targetRef}`, '--', ...cleanFiles])
+        .catch(() => ({ code: -1, spawnError: true, stdout: '' })),
+    ]);
+    if (nonMergeLog.spawnError || nonMergeLog.code !== 0 || firstParentMergeLog.spawnError || firstParentMergeLog.code !== 0) {
+      return [];
+    }
+    const touchedShas = [...new Set([
+      ...(nonMergeLog.stdout.trim() ? nonMergeLog.stdout.split(/\r?\n/) : []),
+      ...(firstParentMergeLog.stdout.trim() ? firstParentMergeLog.stdout.split(/\r?\n/) : []),
+    ].map(s => s.trim()).filter(Boolean))];
 
-        // 2) 合并提交记录：mergeIntentToMain 生成的「合并目的 I<N>（intent/<tag>/I<N>，...）」
-        const mergeMatch = MERGE_INTENT_SUBJECT_RE.exec(subject);
-        if (mergeMatch) {
-          const mIid = canonicalIntentId(mergeMatch[1]);
-          const mBranch = mergeMatch[2].trim();
-          const expectedBranch = mIid ? intentBranchName(entry.branch, mIid) : null;
-          if (mIid && intentById.has(mIid) && expectedBranch && mBranch === expectedBranch) {
-            matchedIds.add(mIid);
-            continue;
-          }
-        }
-
-        // 3) 提交说明前缀 <job_id>: 对应同会话任务
-        const jobMatch = JOB_COMMIT_SUBJECT_RE.exec(subject);
-        if (jobMatch) {
-          const fromJob = jobToIntent.get(jobMatch[1]);
-          if (fromJob && intentById.has(fromJob)) {
-            matchedIds.add(fromJob);
-          }
-        }
+    for (const sha of touchedShas) {
+      const attr = commitAttribution[sha];
+      if (!attr || typeof attr !== 'object') continue;
+      // 核对会话归属：优先认记录中的 session_id；旧记录缺 session_id 时用插件任务登记确认 job→会话，确认不了就排除。
+      if (typeof attr.session_id === 'string' && attr.session_id.trim()) {
+        if (!owns(owner, attr.session_id.trim())) continue;
+      } else {
+        const regJob = attr.job_id ? sessionJobById.get(attr.job_id) : null;
+        if (!regJob || (regJob.context?.owner && !owns(owner, regJob.context.owner))) continue;
+      }
+      // 归属目的以当前 relink/job 映射为准；若已 relink 到作废目的或本目的，直接跳过，绝不回落到旧 intent_branch/intent_id。
+      if (attr.job_id && Object.hasOwn(jobLinks, attr.job_id)) {
+        const linkedId = canonicalIntentId(jobLinks[attr.job_id]);
+        if (linkedId && intentById.has(linkedId)) matchedIds.add(linkedId);
+        continue;
+      }
+      if (attr.job_id && jobToIntent.has(attr.job_id)) {
+        const fromJob = jobToIntent.get(attr.job_id);
+        if (fromJob && intentById.has(fromJob)) matchedIds.add(fromJob);
+        continue;
+      }
+      const attrIid = canonicalIntentId(attr.intent_id);
+      if (attrIid && intentById.has(attrIid)) {
+        matchedIds.add(attrIid);
       }
     }
 
-    // 退回路径：若无法通过提交归属/合并记录对应回目的，则退回同会话其他已合并且改过冲突文件的目的。
+    // 退回路径：仅当主路径正常执行且无 intent-commits 命中时，按本仓库过滤并逐单校验正面合并证据：
+    // 必须正面证明同一张已核验写单的提交既是 targetRef 祖先、又不是 baselineRef 祖先，且真实改动文件命中冲突文件。
+    // 绝不以“目的分支不存在”推断已合并；遇任何 git 报错直接返回空列表。
     if (!matchedIds.size) {
       const normConflictKey = (p) => {
         const cleaned = String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
         return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
       };
       const conflictSet = new Set(cleanFiles.map(normConflictKey));
-      const repoReal = realPathKey(entry.repo);
-      const pathMatchesConflict = (rawPath, jobCwd) => {
-        if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
-        const trimmed = rawPath.trim();
-        if (!path.isAbsolute(trimmed)) {
-          return conflictSet.has(normConflictKey(trimmed));
+      const jobBelongsToRepo = (j) => {
+        const jobRepo = j.context?.routing?.worktree_repo ?? j.context?.worktree_repo ?? null;
+        if (typeof jobRepo === 'string' && jobRepo.trim()) {
+          return sameRealPath(jobRepo, entry.repo);
         }
-        const rawNorm = trimmed.replace(/\\/g, '/');
-        for (const baseDir of [jobCwd, entry.repo, entry.path].filter(Boolean)) {
-          const baseNorm = String(baseDir).replace(/\\/g, '/').replace(/\/+$/, '');
-          const baseKey = process.platform === 'win32' ? baseNorm.toLowerCase() : baseNorm;
-          const rawKey = process.platform === 'win32' ? rawNorm.toLowerCase() : rawNorm;
-          if (rawKey.startsWith(`${baseKey}/`)) {
-            const rel = rawNorm.slice(baseNorm.length + 1);
-            if (conflictSet.has(normConflictKey(rel))) return true;
-          }
+        if (typeof j.cwd === 'string' && j.cwd.trim()) {
+          return sameRealPath(j.cwd, entry.repo) ||
+            withinReal(j.cwd, entry.repo) ||
+            (entry.path ? withinReal(j.cwd, entry.path) : false);
         }
         return false;
       };
-      const healthEntries = Object.values(mergeHealthStore?.all?.() || {});
 
       for (const [otherId, otherIntent] of intentById.entries()) {
-        const writeJobs = sessionJobs.filter(j =>
-          j && !j.context?.verification_of && j.context?.write === true && jobToIntent.get(j.job_id) === otherId);
-        const passingJobs = writeJobs.filter(j =>
+        const passingJobs = sessionJobs.filter(j =>
+          j &&
+          !j.context?.verification_of &&
+          j.context?.write === true &&
+          jobToIntent.get(j.job_id) === otherId &&
+          jobBelongsToRepo(j) &&
           (j.execution_status ?? j.status) === 'completed' &&
           ['verified', 'accepted_deviations'].includes(j.verification_status));
         if (!passingJobs.length) continue;
 
-        // 确认该目的已合并进目标主线（提交是 targetRef 祖先，或目的分支已删除/无超前提交且无活跃合并受阻）
-        let isMerged = false;
-        let allInBaseline = true;
-        let checkedCommit = false;
+        let touchedConflictAfterBaseline = false;
         for (const j of passingJobs) {
           const sha = typeof j.worktree_commit === 'string' && j.worktree_commit.trim() ? j.worktree_commit.trim() : '';
           if (!sha) continue;
-          checkedCommit = true;
-          const inTarget = (await gitRun(entry.repo, ['merge-base', '--is-ancestor', sha, targetRef]).catch(() => ({ code: 1 }))).code === 0;
-          if (inTarget) isMerged = true;
-          const inBase = (await gitRun(entry.repo, ['merge-base', '--is-ancestor', sha, baselineRef]).catch(() => ({ code: 1 }))).code === 0;
-          if (!inBase) allInBaseline = false;
-        }
-        if (checkedCommit && allInBaseline) continue;
-        if (!isMerged) {
-          const otherBranch = intentBranchName(entry.branch, otherId);
-          const hasBlockingHealth = healthEntries.some(e =>
-            e && canonicalIntentId(e.intent_id) === otherId &&
-            e.repo && realPathKey(e.repo) === repoReal &&
-            ['blocked', 'conflict', 'error'].includes(e.status));
-          if (!hasBlockingHealth && otherBranch) {
-            const existsRes = await gitRun(entry.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${otherBranch}`]).catch(() => ({ code: 1 }));
-            if (existsRes.code !== 0) {
-              isMerged = true;
-            } else {
-              const aheadRes = await gitRun(entry.repo, ['rev-list', '--count', `${targetRef}..refs/heads/${otherBranch}`]).catch(() => ({ code: 1, stdout: '' }));
-              if (aheadRes.code === 0 && Number.parseInt(aheadRes.stdout.trim(), 10) === 0) isMerged = true;
-            }
+          const inTargetRes = await gitRun(entry.repo, ['merge-base', '--is-ancestor', sha, targetRef])
+            .catch(() => ({ code: -1, spawnError: true }));
+          if (inTargetRes.spawnError || (inTargetRes.code !== 0 && inTargetRes.code !== 1)) {
+            return [];
           }
-        }
-        if (!isMerged) continue;
+          if (inTargetRes.code !== 0) continue;
 
-        // 确认该目的改过冲突文件
-        let touchedConflict = false;
-        for (const j of passingJobs) {
-          const candidates = [
-            ...(Array.isArray(j.files_changed) ? j.files_changed : []),
-            ...(Array.isArray(j.scope) ? j.scope : []),
-            ...(Array.isArray(j.scope_paths) ? j.scope_paths : []),
-            ...(Array.isArray(j.context?.scope) ? j.context.scope : []),
-          ];
-          if (candidates.some(p => pathMatchesConflict(p, j.cwd))) {
-            touchedConflict = true;
+          const inBaseRes = await gitRun(entry.repo, ['merge-base', '--is-ancestor', sha, baselineRef])
+            .catch(() => ({ code: -1, spawnError: true }));
+          if (inBaseRes.spawnError || (inBaseRes.code !== 0 && inBaseRes.code !== 1)) {
+            return [];
+          }
+          if (inBaseRes.code === 0) continue;
+
+          // 优先取 git diff-tree -z 真实改动文件（不转义中文路径），绝不因为声明了宽 scope 就误收未改冲突文件的目的。
+          const diffRes = await gitRun(entry.repo, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-m', '-z', sha])
+            .catch(() => ({ code: -1, spawnError: true, stdout: '' }));
+          if (diffRes.spawnError || diffRes.code !== 0) {
+            return [];
+          }
+          const realFiles = diffRes.stdout.split('\0').map(s => s.trim()).filter(Boolean);
+          if (realFiles.some(f => conflictSet.has(normConflictKey(f)))) {
+            touchedConflictAfterBaseline = true;
             break;
           }
-          const sha = typeof j.worktree_commit === 'string' && j.worktree_commit.trim() ? j.worktree_commit.trim() : '';
-          if (sha) {
-            const diffRes = await gitRun(entry.repo, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-m', sha]).catch(() => ({ code: 1, stdout: '' }));
-            if (diffRes.code === 0 && diffRes.stdout.split(/\r?\n/).some(f => f.trim() && conflictSet.has(normConflictKey(f)))) {
-              touchedConflict = true;
-              break;
-            }
-          }
         }
-        if (touchedConflict) matchedIds.add(otherIntent.id);
+        if (touchedConflictAfterBaseline) matchedIds.add(otherIntent.id);
       }
     }
 
@@ -11538,19 +11627,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   }) {
     const cleanFiles = sanitizeAutoResolveConflictFiles(files);
     const filesText = cleanFiles.join('、');
-    const extractQuotes = (item) => (Array.isArray(item?.verbatim)
-      ? item.verbatim.map(v => (typeof v?.quote === 'string' ? v.quote.trim() : '')).filter(Boolean)
-      : []);
-    const ownQuotes = extractQuotes(intent);
+    const isSameIntentConflict = kind === 'job_to_intent';
+    const ownQuotes = extractIntentQuotes(intent);
     const quoteBlock = ownQuotes.length
       ? ownQuotes.map((q, idx) => `${idx + 1}. ${q}`).join('\n')
       : (intent?.tag ? `1. ${intent.tag}` : '（无原话记录）');
-    const counterparts = (Array.isArray(counterpartIntents) ? counterpartIntents : []).filter(Boolean);
+    const counterparts = isSameIntentConflict
+      ? []
+      : (Array.isArray(counterpartIntents) ? counterpartIntents : []).filter(Boolean);
     const counterpartQuotes = [];
+    const counterpartQuoteGroups = [];
     const counterpartLines = [];
     for (const cp of counterparts) {
-      const cpQuotes = extractQuotes(cp);
+      const cpQuotes = extractIntentQuotes(cp);
       counterpartQuotes.push(...cpQuotes);
+      counterpartQuoteGroups.push({ id: cp.id, quotes: cpQuotes });
       const cpHeader = `- 目的 ${cp.id}${cp.tag ? `（${cp.tag}）` : ''}：`;
       if (cpQuotes.length) {
         counterpartLines.push(cpHeader, ...cpQuotes.map((q, idx) => `  ${idx + 1}. ${q}`));
@@ -11559,7 +11650,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     }
     const quotes = [...ownQuotes, ...counterpartQuotes];
-    const mergeSourceDesc = kind === 'job_to_intent'
+    const mergeSourceDesc = isSameIntentConflict
       ? `同目的冲突任务的分支 ${targetBranch}`
       : `主线分支 ${targetBranch}`;
     const referenceSections = [
@@ -11581,43 +11672,59 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       ].join('\n'));
     }
     const referenceBlock = referenceSections.join('\n\n');
-    const mergeRulesBlock = [
-      '冲突解决硬规则：',
-      '- 合并结果必须同时保留各方目的的要求（保留双方的改动意图），不得悄悄丢掉主线已合入对方目的的要求，也不得丢掉本目的的要求。',
-      '- 若任何一方原话里写了怎么合（例如第 2 行写成 A+B、两边都保留等），必须严格照写。',
-      '- 若两边要求确实互相矛盾、且各方原话里又没说怎么合时，**不得只保留一边**，也不得提交单边覆盖的结果；请执行 `git merge --abort`（若处于合并中）保持工作区干净，并以明确的失败原因结束——在报告 `blockers` 中添加 `kind: "task_conflict"`，并在 `message` 和 `summary` 中写明 `AUTO_RESOLVE_CONTRADICTORY_INTENTS` 及双方具体矛盾点，让该目的进入「等你」由用户决定。',
-    ].join('\n');
+    const mergeRulesBlock = isSameIntentConflict
+      ? [
+        '冲突解决硬规则：',
+        `- 合并结果必须完整保留本目的 ${intentId} 下两张并行写单的有效改动，不得无故丢弃任一方已完成的改动。`,
+        `- 冲突块取舍严格以本目的 ${intentId} 的只读参考原话为准，严禁借此新增需求或修改冲突文件以外的文件。`,
+      ].join('\n')
+      : [
+        '冲突解决硬规则：',
+        '- 合并结果必须同时保留各方目的的要求（保留双方的改动意图），不得悄悄丢掉主线已合入对方目的的要求，也不得丢掉本目的的要求。',
+        '- 若任何一方原话里写了怎么合（例如第 2 行写成 A+B、两边都保留等），必须严格照写。',
+        `- 若两边要求确实互相矛盾、且各方原话里又没说怎么合时，**不得只保留一边**，也不得提交单边覆盖的结果；请执行 \`git merge --abort\`（若处于合并中）保持工作区干净，并在结构化报告 \`blockers\` 中添加一条 \`kind: "task_conflict"\` 且 \`id: "${AUTO_RESOLVE_CONTRADICTION_CODE}"\` 的阻塞项（\`message\` 写明双方具体矛盾点、\`question\` 写明需用户决定的选项、\`resolution\` 留空字符串），让该目的进入「等你」由用户决定。`,
+      ].join('\n');
     const counterpartIdsText = counterparts.length ? ` 及对方目的 ${counterparts.map(c => c.id).join('、')}` : '';
     const diffBaseHint = verificationBase ? `git diff ${verificationBase}..HEAD` : 'git diff HEAD~1..HEAD';
+    const commitContradictionTail = isSameIntentConflict
+      ? ''
+      : '（若因双方要求互相矛盾而中止，则不要提交单边结果，直接按上述矛盾失败格式回报）';
     const steps = targetAlreadyMerged
       ? [
         `为目的 ${intentId}${intent?.tag ? `（${intent.tag}）` : ''} 自动修正合并冲突结果（第 ${attempt}/${maxAttempts} 次尝试）。`,
         `当前工作区已从目的分支 ${intentBranch} 切出独立槽位分支，目的分支已包含${mergeSourceDesc}的提交（${targetBranch} 已是当前分支祖先，无需再执行会提示 Already up to date 的 git merge）。请直接核查并修正：`,
         `1. 先查看 \`git status\` 与累计改动 \`${diffBaseHint}\`（不要操作原主仓库目录，也不要重复执行 \`git merge ${targetBranch}\`）。`,
         `2. 冲突文件限定为：${filesText}。仅允许修改上述冲突文件（scope 内文件）；修正冲突块内容，确保保留双方的改动意图且完全清除所有冲突标记（<<<<<<<、=======、>>>>>>>）；若上一次尝试存在越界改动，必须一并还原，严禁修改、新增或删除冲突文件以外的文件。`,
-        `3. 严格遵守以下规则并参照下方只读参考块中的各方用户原话判断冲突块取舍：\n${mergeRulesBlock}\n\n${referenceBlock}`,
+        `3. 严格遵守以下规则并参照下方只读参考块中的用户原话判断冲突块取舍：\n${mergeRulesBlock}\n\n${referenceBlock}`,
         ...(prevFailure ? [`4. 上一次自动解冲突尝试失败原因（本次务必修正）：${prevFailure}`] : []),
         `${prevFailure ? 5 : 4}. 若仓库有测试，运行测试确认通过。`,
-        `${prevFailure ? 6 : 5}. 提交修正结果（\`git add\` 并 \`git commit\`），确保提交后工作区干净无残留冲突标记（若因双方要求互相矛盾而中止，则不要提交单边结果，直接按上述矛盾失败格式回报）。`,
+        `${prevFailure ? 6 : 5}. 提交修正结果（\`git add\` 并 \`git commit\`），确保提交后工作区干净无残留冲突标记${commitContradictionTail}。`,
       ]
       : [
         `为目的 ${intentId}${intent?.tag ? `（${intent.tag}）` : ''} 自动解决合并冲突（第 ${attempt}/${maxAttempts} 次尝试）。`,
         `当前工作区已从目的分支 ${intentBranch} 切出独立槽位分支，请在本工作区内将${mergeSourceDesc}合并进来并解决全部冲突：`,
         `1. 在当前工作区执行 \`git merge --no-edit ${targetBranch}\`（不要操作原主仓库目录）。`,
         `2. 冲突文件限定为：${filesText}。仅允许修改上述冲突文件（scope 内文件），严禁修改、新增或删除冲突文件以外的任何文件；解决冲突时必须保留双方的改动意图，确保完全清除所有冲突标记（<<<<<<<、=======、>>>>>>>）。`,
-        `3. 严格遵守以下规则并参照下方只读参考块中的各方用户原话判断冲突块取舍：\n${mergeRulesBlock}\n\n${referenceBlock}`,
+        `3. 严格遵守以下规则并参照下方只读参考块中的用户原话判断冲突块取舍：\n${mergeRulesBlock}\n\n${referenceBlock}`,
         ...(prevFailure ? [`4. 上一次自动解冲突尝试失败原因（本次务必修正）：${prevFailure}`] : []),
         `${prevFailure ? 5 : 4}. 若仓库有测试，运行测试确认通过。`,
-        `${prevFailure ? 6 : 5}. 提交合并解决结果（\`git add\` 并 \`git commit\`），确保提交后工作区干净无残留冲突标记（若因双方要求互相矛盾而中止，则不要提交单边结果，直接按上述矛盾失败格式回报）。`,
+        `${prevFailure ? 6 : 5}. 提交合并解决结果（\`git add\` 并 \`git commit\`），确保提交后工作区干净无残留冲突标记${commitContradictionTail}。`,
       ];
     const task = steps.join('\n');
-    const acceptance = [
-      targetAlreadyMerged
-        ? `已基于当前已合并 ${targetBranch} 的分支修正冲突文件（${filesText}），无冲突标记、无越界改动，同时保留各方目的的要求并与目的 ${intentId}${counterpartIdsText} 只读参考原话一致（任一方原话写了合并方式则已照写；若双方确实互相矛盾且未说明怎么合则未只保留一边，已以明确矛盾原因结束）`
-        : `已将 ${targetBranch} 合并入当前分支，冲突文件（${filesText}）已全部解决且不含冲突标记、无越界改动，同时保留各方目的的要求并与目的 ${intentId}${counterpartIdsText} 只读参考原话一致（任一方原话写了合并方式则已照写；若双方确实互相矛盾且未说明怎么合则未只保留一边，已以明确矛盾原因结束）`,
-      '仓库若有测试则已运行并通过，合并结果已提交且工作区干净（矛盾中止场景除外）',
-    ];
-    return { task, acceptance, quotes, cleanFiles };
+    const acceptance = isSameIntentConflict
+      ? [
+        targetAlreadyMerged
+          ? `已基于当前已合并 ${targetBranch} 的分支修正冲突文件（${filesText}），无冲突标记、无越界改动，完整保留本目的 ${intentId} 两张并行写单的有效改动并与本目的只读参考原话一致`
+          : `已将 ${targetBranch} 合并入当前分支，冲突文件（${filesText}）已全部解决且不含冲突标记、无越界改动，完整保留本目的 ${intentId} 两张并行写单的有效改动并与本目的只读参考原话一致`,
+        '仓库若有测试则已运行并通过，合并结果已提交且工作区干净',
+      ]
+      : [
+        targetAlreadyMerged
+          ? `已基于当前已合并 ${targetBranch} 的分支修正冲突文件（${filesText}），无冲突标记、无越界改动，同时保留各方目的的要求并与目的 ${intentId}${counterpartIdsText} 只读参考原话一致（任一方原话写了合并方式则已照写；若双方确实互相矛盾且未说明怎么合则未只保留一边，已以明确矛盾原因结束）`
+          : `已将 ${targetBranch} 合并入当前分支，冲突文件（${filesText}）已全部解决且不含冲突标记、无越界改动，同时保留各方目的的要求并与目的 ${intentId}${counterpartIdsText} 只读参考原话一致（任一方原话写了合并方式则已照写；若双方确实互相矛盾且未说明怎么合则未只保留一边，已以明确矛盾原因结束）`,
+        '仓库若有测试则已运行并通过，合并结果已提交且工作区干净（矛盾中止场景除外）',
+      ];
+    return { task, acceptance, quotes, ownQuotes, counterpartQuoteGroups, cleanFiles };
   }
 
   async function recordAutoResolveContradiction({
@@ -11731,10 +11838,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     if (activeRec?.active_job_id) {
       const live = await conductor.waitJob(activeRec.active_job_id, 0, signal).catch(() => null);
       const liveStatus = live ? (live.execution_status ?? live.status) : null;
+      const liveInvalidReport = Boolean(live && !unknownState(live) && liveStatus === 'completed' && !hasValidAutoResolveReport(live));
       const liveContradiction = live && !unknownState(live) ? detectAutoResolveContradiction(live) : null;
       const knownTerminal = Boolean(
         live && !unknownState(live) && (
           ['failed', 'cancelled'].includes(liveStatus) ||
+          liveInvalidReport ||
           Boolean(liveContradiction) ||
           (liveStatus === 'completed' && (
             Boolean(live.worktree_commit_error) ||
@@ -11752,13 +11861,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         return { status: 'already_running', attempt: attemptNum, job_id: activeRec.active_job_id, line };
       }
       if (liveContradiction) {
-        const failedRec = autoResolveStore.markAttemptFailed({
+        await closeContradictionAutoResolveJob(owner, live, {
+          entry,
+          cid,
+          detail: liveContradiction.detail,
+          signal,
+        });
+        const quoteSnapshot = computeIntentQuoteSnapshot(resolved.intents, cid, activeRec.counterpart_intent_ids ?? []);
+        const contraRec = autoResolveStore.markContradictory({
+          sessionId: owner,
           repo: entry.repo,
           convBranch: entry.branch,
           intentId: cid,
+          intentBranch,
+          kind: activeRec.kind || kind,
+          files: cleanFiles.length ? cleanFiles : sanitizeAutoResolveConflictFiles(activeRec.files ?? []),
+          targetBranch: activeRec.target_branch || targetBranch,
           conflictKey: activeRec.conflict_key,
           jobId: activeRec.active_job_id,
           failureReason: liveContradiction.detail || '两个目的对同一处的要求互相矛盾，需你决定',
+          quoteSnapshot,
         });
         return await recordAutoResolveContradiction({
           owner,
@@ -11772,16 +11894,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           deliveredInReceipt,
           execAgent,
           signal,
-          notifiedAt: failedRec?.notified_at ?? activeRec?.notified_at ?? null,
+          notifiedAt: contraRec?.notified_at ?? activeRec?.notified_at ?? null,
         });
       }
-      // 明确看到终态后才清理：失败/取消/提交出错/核验未通过 -> 标失败；核验已通过 -> 清理 active_job_id
-      if (['failed', 'cancelled'].includes(liveStatus) || live.worktree_commit_error || ['needs_changes', 'invalid'].includes(live.verification_status)) {
-        const derivedFail = live.worktree_commit_error
-          ? `提交失败：${live.worktree_commit_error}`
-          : (['needs_changes', 'invalid'].includes(live.verification_status)
-            ? `核验未通过（${live.verification_status}）`
-            : `解冲突写单${liveStatus === 'cancelled' ? '已取消' : '执行失败'}`);
+      // 明确看到终态后才清理：失败/取消/报告无效/提交出错/核验未通过 -> 标失败；核验已通过 -> 清理 active_job_id
+      if (['failed', 'cancelled'].includes(liveStatus) || liveInvalidReport || live.worktree_commit_error || ['needs_changes', 'invalid'].includes(live.verification_status)) {
+        const derivedFail = liveInvalidReport
+          ? '解冲突写单未返回合法结构化报告（schema_invalid 或报告缺失）'
+          : (live.worktree_commit_error
+            ? `提交失败：${live.worktree_commit_error}`
+            : (['needs_changes', 'invalid'].includes(live.verification_status)
+              ? `核验未通过（${live.verification_status}）`
+              : `解冲突写单${liveStatus === 'cancelled' ? '已取消' : '执行失败'}`));
         autoResolveStore.markAttemptFailed({
           repo: entry.repo,
           convBranch: entry.branch,
@@ -11800,9 +11924,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       }
     }
 
-    const existingRec = autoResolveStore.getConflict(entry.repo, entry.branch, cid, conflictKey);
+    let existingRec = autoResolveStore.getConflict(entry.repo, entry.branch, cid, conflictKey);
     if (!cleanFiles.length && Array.isArray(existingRec?.files)) {
       cleanFiles = sanitizeAutoResolveConflictFiles(existingRec.files);
+    }
+    if (existingRec?.status === 'contradictory') {
+      if (!hasQuoteSnapshotChanged(resolved.intents, existingRec.contradiction_quote_snapshot)) {
+        const detail = existingRec.last_failure || '';
+        const shownFiles = cleanFiles.length ? cleanFiles.join('、') : '未知';
+        const waitLine = `目的 ${cid}（${intentBranch}）仍处于“等你”（两个目的对同一处的要求互相矛盾，需你决定；冲突文件：${shownFiles}${detail ? `；详情：${detail}` : ''}），原话未新增补充前不再重复派单。`;
+        return {
+          status: 'contradictory_intents',
+          reason: 'auto_resolve_contradictory_intents',
+          files: cleanFiles,
+          detail,
+          line: waitLine,
+        };
+      }
+      autoResolveStore.resetContradiction({
+        repo: entry.repo,
+        convBranch: entry.branch,
+        intentId: cid,
+        conflictKey,
+      });
+      const latestOwnerForReset = lastSuccessor(aliases, owner) ?? owner;
+      mergeHealthStore.clearIntentMerge(latestOwnerForReset, entry.repo, cid, aliases.predecessors(latestOwnerForReset));
+      existingRec = autoResolveStore.getConflict(entry.repo, entry.branch, cid, conflictKey);
     }
     const currentAttempts = Number.isInteger(existingRec?.attempts) ? existingRec.attempts : 0;
     const totalAttempts = autoResolveStore.getTotalAttempts(entry.repo, entry.branch, cid);
@@ -11934,7 +12081,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       signal,
     }).catch(() => []);
 
-    const { task, acceptance, quotes } = buildAutoResolvePrompt({
+    const { task, acceptance, quotes, ownQuotes, counterpartQuoteGroups } = buildAutoResolvePrompt({
       intent: intentObj,
       intentId: cid,
       intentBranch,
@@ -11959,7 +12106,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     });
     if (m2Hits.length) {
       const ruleTags = [...new Set(m2Hits.map(h => h.subrule || h.rule))].join('、');
-      const blockedLine = `目的 ${cid}（${intentBranch}）合并发生冲突（冲突文件：${filesText}），但用户原话或失败上下文命中 M2 敏感内容护栏（${ruleTags}），未向执行端派发自动解冲突单，目的 ${cid} 已转为“等你”（waiting_user），请人工脱敏或手动处理。`;
+      const m2Sources = [];
+      if (ownQuotes.length && checkAutoResolveM2({ quotes: ownQuotes, cwd: entry.repo }).length) {
+        m2Sources.push(`本目的 ${cid} 的原话`);
+      }
+      for (const cpGroup of counterpartQuoteGroups) {
+        if (cpGroup.quotes.length && checkAutoResolveM2({ quotes: cpGroup.quotes, cwd: entry.repo }).length) {
+          m2Sources.push(`对方目的 ${cpGroup.id} 的原话`);
+        }
+      }
+      if (nextAttempt > 1 && lastFailure && checkAutoResolveM2({ prevFailure: lastFailure, cwd: entry.repo }).length) {
+        m2Sources.push('失败上下文');
+      }
+      const sourceText = m2Sources.length ? m2Sources.join('、') : `本目的 ${cid} 的用户原话或失败上下文`;
+      const blockedLine = `目的 ${cid}（${intentBranch}）合并发生冲突（冲突文件：${filesText}），但${sourceText}命中 M2 敏感内容护栏（${ruleTags}），未向执行端派发自动解冲突单，目的 ${cid} 已转为“等你”（waiting_user），请人工脱敏或手动处理。`;
       mergeHealthStore.recordIntentMerge(latestOwner, entry, cid, intentBranch, {
         status: 'blocked',
         reason: 'auto_resolve_credential_blocked',
@@ -12024,6 +12184,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         initialBase: recordedInitialBase,
         jobId: started.job_id,
         conflictKey,
+        counterpartIntentIds: counterpartIntents.map(c => c.id),
       });
     };
 
@@ -12141,24 +12302,35 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         // 过期事件（已被后续单接管或已清理）：直接忽略，不改状态、不重复派单。
         return null;
       }
-      const effectiveContradiction = contradiction || detectAutoResolveContradiction(job, failureReason);
-      const failedRec = autoResolveStore.markAttemptFailed({
-        repo: entry.repo,
-        convBranch: entry.branch,
-        intentId: cid,
-        conflictKey: currentRec.conflict_key,
-        jobId: job.job_id,
-        failureReason: effectiveContradiction
-          ? (effectiveContradiction.detail || '两个目的对同一处的要求互相矛盾，需你决定')
-          : (failureReason || '自动解冲突未通过'),
-      });
-      if (!failedRec || failedRec.active_job_id !== null) return null;
-      const files = Array.isArray(failedRec.files) && failedRec.files.length
-        ? failedRec.files
-        : (Array.isArray(job.scope) ? job.scope : []);
+      const effectiveContradiction = contradiction || detectAutoResolveContradiction(job);
       if (effectiveContradiction) {
         const resolved = intentStore.resolve(owner, { aliases });
         const intentObj = resolved.intents.find(i => i.id === cid) ?? null;
+        const files = Array.isArray(currentRec.files) && currentRec.files.length
+          ? currentRec.files
+          : (Array.isArray(job.scope) ? job.scope : []);
+        const cleanFiles = sanitizeAutoResolveConflictFiles(files);
+        await closeContradictionAutoResolveJob(owner, job, {
+          entry,
+          cid,
+          detail: effectiveContradiction.detail,
+          signal,
+        });
+        const quoteSnapshot = computeIntentQuoteSnapshot(resolved.intents, cid, currentRec.counterpart_intent_ids ?? []);
+        const contraRec = autoResolveStore.markContradictory({
+          sessionId: owner,
+          repo: entry.repo,
+          convBranch: entry.branch,
+          intentId: cid,
+          intentBranch,
+          kind: currentRec.kind || routing.auto_resolve_kind || 'intent_to_main',
+          files: cleanFiles,
+          targetBranch: currentRec.target_branch || routing.auto_resolve_target_branch || entry.base_branch,
+          conflictKey: currentRec.conflict_key,
+          jobId: job.job_id,
+          failureReason: effectiveContradiction.detail || '两个目的对同一处的要求互相矛盾，需你决定',
+          quoteSnapshot,
+        });
         return await recordAutoResolveContradiction({
           owner,
           entry,
@@ -12166,14 +12338,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           intentBranch,
           intentObj,
           conflictKey: currentRec.conflict_key,
-          cleanFiles: sanitizeAutoResolveConflictFiles(files),
+          cleanFiles,
           detail: effectiveContradiction.detail,
           deliveredInReceipt,
           execAgent,
           signal,
-          notifiedAt: failedRec?.notified_at ?? currentRec?.notified_at ?? null,
+          notifiedAt: contraRec?.notified_at ?? currentRec?.notified_at ?? null,
         });
       }
+      const failedRec = autoResolveStore.markAttemptFailed({
+        repo: entry.repo,
+        convBranch: entry.branch,
+        intentId: cid,
+        conflictKey: currentRec.conflict_key,
+        jobId: job.job_id,
+        failureReason: failureReason || '自动解冲突未通过',
+      });
+      if (!failedRec || failedRec.active_job_id !== null) return null;
+      const files = Array.isArray(failedRec.files) && failedRec.files.length
+        ? failedRec.files
+        : (Array.isArray(job.scope) ? job.scope : []);
       const kind = failedRec.kind || routing.auto_resolve_kind || 'intent_to_main';
       const targetBranch = failedRec.target_branch || routing.auto_resolve_target_branch || entry.base_branch;
       return await _attemptAutoResolveConflictUnlocked({
@@ -12223,7 +12407,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         const i1 = jobToIntent?.get(j1.job_id) ?? canonicalIntentId(j1.context?.routing?.intent_id ?? j1.context?.intent_id);
         const key1 = j1.context?.routing?.auto_resolve_conflict_key ?? j1.context?.auto_resolve_conflict_key ?? null;
         if (i1 !== i2 || (key1 && key2 && key1 !== key2)) break;
-        if (j1.verification_status === 'needs_changes') {
+        if (j1.verification_status === 'needs_changes' || j1.report_status === 'invalid' || j1.report_status === 'missing') {
           map.set(j1.job_id, j2);
         }
         curParentId = j1.parent_job_id ?? j1.context?.continuation?.parent_job_id ?? j1.context?.routing?.parent_job_id ?? null;
@@ -12292,6 +12476,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       return `目的 ${cid} 的前置依赖存在循环依赖（${cycleDesc}），已拒绝放行合并回 ${entry.base_branch}；请先解除循环依赖关系。`;
     }
 
+    const closedContradictionIds = autoResolveStore.getClosedContradictionJobIds();
     const unmergedDeps = [];
     for (const depId of transitiveDeps) {
       const depIntent = intentById.get(depId);
@@ -12313,7 +12498,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           continue;
         }
       }
-      const depJobs = jobs.filter(j => jobToIntent.get(j.job_id) === depId);
+      const depJobs = jobs.filter(j => jobToIntent.get(j.job_id) === depId && !closedContradictionIds.has(j.job_id));
       const depExecJobs = depJobs.filter(j => !j.context?.verification_of && (j.execution_status ?? j.status) !== 'cancelled');
       if (depExecJobs.length === 0) {
         unmergedDeps.push(depId);
@@ -12340,7 +12525,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
         unmergedDeps.push(depId);
         continue;
       }
-      const depFailedWrite = findUnsupersededFailedWriteJobs(depExecJobs).length > 0;
+      const depFailedWrite = findUnsupersededFailedWriteJobs(depExecJobs, { closedContradictionJobIds: closedContradictionIds }).length > 0;
       if (depFailedWrite) {
         unmergedDeps.push(depId);
         continue;
@@ -12386,8 +12571,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       return `目的 ${cid} 在活跃 DAG 中还有未完成节点（${pendingDagNodes.join('、')}），暂不合并回 ${entry.base_branch}。`;
     }
 
-    // 4. 本目的不能存在失败且尚未被后续成功续接/原地复用单替代的写单（复用 intent.mjs 续接链判定）
-    const failedWrites = findUnsupersededFailedWriteJobs(mine);
+    // 4. 本目的不能存在失败且尚未被后续成功续接/原地复用单替代的写单（复用 intent.mjs 续接链判定，排除已结案的矛盾解冲突单）
+    const failedWrites = findUnsupersededFailedWriteJobs(mine, { closedContradictionJobIds: closedContradictionIds });
     if (failedWrites.length) {
       const failedIds = failedWrites.map(j => j.job_id).join('、');
       const uncontinuable = failedWrites.filter(isUncontinuableFailedJob);
@@ -12427,7 +12612,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
     const verifiedSupersededIds = new Set();
     for (const [oldId, supJob] of supersededAr) {
       const oldJob = mine.find(j => j.job_id === oldId);
-      if (!oldJob?.worktree_commit) {
+      if (!oldJob?.worktree_commit || oldJob.report_status === 'invalid' || oldJob.report_status === 'missing') {
         verifiedSupersededIds.add(oldId);
         continue;
       }
@@ -12455,7 +12640,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
       j.context?.write === true &&
       (j.execution_status ?? j.status) === 'completed' &&
       !['verified', 'accepted_deviations'].includes(j.verification_status) &&
-      !verifiedSupersededIds.has(j.job_id));
+      !verifiedSupersededIds.has(j.job_id) &&
+      !closedContradictionIds.has(j.job_id));
     const ids = (isNc) => open.filter(j => (j.verification_status === 'needs_changes') === isNc).map(j => j.job_id);
     const [flagged, waiting] = [ids(true), ids(false)];
     return [
@@ -13088,6 +13274,34 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
           utterance,
           quote: args.quote,
         }, { aliases });
+        // 若本目的或将其列为对方目的的其他目的处于“矛盾等你”终态，原话新增后重置尝试次数并清除矛盾等待态，供下次合并重新自动解冲突。
+        const sessionIds = [owner, ...aliases.predecessors(owner)];
+        const contradictoryItems = autoResolveStore.findContradictoryForSession(sessionIds);
+        if (contradictoryItems.length) {
+          const resolvedAfterAppend = intentStore.resolve(owner, { aliases });
+          for (const { entry: arEntry, conflict } of contradictoryItems) {
+            const snap = conflict?.contradiction_quote_snapshot;
+            const referencesAppended = arEntry.intent_id === intent.id ||
+              (Array.isArray(snap?.counterparts) && snap.counterparts.some(cp => cp?.intent_id === intent.id)) ||
+              (Array.isArray(conflict?.counterpart_intent_ids) && conflict.counterpart_intent_ids.includes(intent.id));
+            if (!referencesAppended && !hasQuoteSnapshotChanged(resolvedAfterAppend.intents, snap)) continue;
+            autoResolveStore.resetContradiction({
+              repo: arEntry.repo,
+              convBranch: arEntry.conv_branch,
+              intentId: arEntry.intent_id,
+              conflictKey: conflict.conflict_key,
+            });
+            const latestOwnerForClear = lastSuccessor(aliases, owner) ?? owner;
+            const mhEntries = Object.values(mergeHealthStore?.all?.() || {});
+            const hasContraHealth = mhEntries.some(e =>
+              e && canonicalIntentId(e.intent_id) === arEntry.intent_id &&
+              e.repo && sameRealPath(e.repo, arEntry.repo) &&
+              e.reason === 'auto_resolve_contradictory_intents');
+            if (hasContraHealth) {
+              mergeHealthStore.clearIntentMerge(latestOwnerForClear, arEntry.repo, arEntry.intent_id, aliases.predecessors(latestOwnerForClear));
+            }
+          }
+        }
         const echo = intentEchoLine(intent);
         return { status: 'ok', action: 'append', session_id: owner, intent, echo };
       }

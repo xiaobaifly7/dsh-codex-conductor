@@ -3,8 +3,14 @@
 [English](#english)
 
 `0.9.264` 自动解冲突附带对方目的原话、矛盾转「等你」与跨目的说明规则：
-- 自动解冲突任务书附带对方目的原话（`index.mjs:resolveConflictingCounterpartIntents` / `buildAutoResolvePrompt`）：当目的并入目标 `main` 发生冲突时，除本目的原话只读参考块外，通过 `intent-commits.json` / 合并记录（对应不上时退回同会话其他已合并且改过冲突文件的目的）查找在本单基线之后已合入 `main` 且改动涉及冲突文件的同会话对方目的，一并附上只读参考块并纳入 M2 敏感内容检测。
-- 冲突解决硬规则与矛盾转「等你」（`intent.mjs` / `purpose.mjs` / `index.mjs`）：任务书明确要求同时保留各方目的要求、任一方原话写了怎么合则照写、两边要求确实互相矛盾且原话未说明怎么合时不得只保留一边，须中止合并并以 `AUTO_RESOLVE_CONTRADICTORY_INTENTS` / `task_conflict` 明确失败结束；新增原因码 `auto_resolve_contradictory_intents`（文案“两个目的对同一处的要求互相矛盾，需你决定”），沿用现有 `USER_ONLY_MERGE_REASONS` → `waiting_user` 路径且不自动重试。
+- 自动解冲突任务书附带对方目的原话与可信归属校验（`index.mjs:resolveConflictingCounterpartIntents` / `buildAutoResolvePrompt` / `recordIntentCommits`、`worktree.mjs`）：
+  - 当目的并入目标 `main` 发生冲突时，仅认插件自己写入 `intent-commits.json`（补记 `session_id`，旧记录按本会话任务登记确认、确认不了即排除）且确属本仓库 `baseline..target` 范围内改过冲突文件的 SHA 归属记录，不再凭提交主题或分支名猜测归属，也不回落已 `relink` 到作废目的的旧 `intent_branch`。
+  - 退回路径严格按仓库过滤、逐单要求正面 git 祖先证据（`inTarget && !inBase`，绝不以“目的分支不存在”推断已合并，也不跨单混算基线前已合与后续未合提交）；使用 `git diff-tree -z` 与 `git -c core.quotepath=false merge-tree` 优先按真实改动文件而非 `scope` 匹配（兼容中文路径）；遇 git 报错、超时、基线缺失或浅历史一律返回空列表。
+  - M2 敏感内容护栏拦截时在提示文案中指明具体触发的目的来源（本目的或对方目的 `I<N>`）；同目的并行写单冲突（`job_to_intent`）按 `kind` 区分文案，不输出“两个目的互相矛盾”规则与标记。
+- 结构化矛盾判定、防死锁闭环与矛盾终态（`intent.mjs` / `purpose.mjs` / `worktree.mjs` / `index.mjs`）：
+  - 矛盾判定仅认合法结构化报告中 `blockers` 存在 `kind === "task_conflict"` 且 `id === "AUTO_RESOLVE_CONTRADICTORY_INTENTS"` 的精确条目，不再对 `summary`、`evidence`、`notes` 等自由文本做正则扫描；自动解冲突单缺少合法报告（`schema_invalid`、仅有 `final_message` 等）时绝不合并槽位提交，丢弃槽位临时改动并走现有解冲突失败路径。
+  - 自动解冲突单报矛盾时（覆盖 `completed+unreviewed` 与 `failed` 两种退出），丢弃槽位内任何提交与脏改动并回收为 `idle`（绝不合并），同时将该单标为已结案并持久化至 `closed_contradiction_jobs`，解除对 `mergeIntentGate`、`findUnsupersededFailedWriteJobs`、`afterReview`、`closeoutCheck` 与 `computeIntentState` 的死锁。
+  - `autoResolveStore` 持久化矛盾终态（`status: 'contradictory'` 及本目的与对方目的原话条数/摘要快照）：原话未新增 `append` 前，任何合并遍历（如合并同会话其他目的）与 2 分钟周期重试均不再重派或覆写 `merge-health.json` 的矛盾原因；本目的或对方目的新增 `append` 原话后自动归零尝试次数并清除矛盾等待态，下次合并照常触发自动解冲突并带上新原话。
 - 规划端跨目的说明规则（`docs/planner-intents.md`、`PLANNER_WORKFLOW`、`codex_intent` 说明）：用户一句话里有同时作用于多个目的的说明（如冲突时怎么合并）时，开目的时要把这段原话分别 `append` 到每个受影响的目的。
 
 `0.9.263` `merge-health.json` 历史纯弱信号 `main_touch::` 告警自愈：

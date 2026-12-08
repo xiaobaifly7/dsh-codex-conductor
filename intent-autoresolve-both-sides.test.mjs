@@ -461,8 +461,9 @@ test('real-accept regression #2: fallback resolves counterpart merged intents to
   await h.reviewJob(jobI1.jobId, 'verified', 'I1 ok');
   await h.reviewJob(jobI3.jobId, 'verified', 'I3 ok');
 
-  // Remove only I1/I3 entries from intent-commits.json (keeping I2's commit attribution valid for auditIntentCommits)
-  // and squash main onto an unattributed commit message so commit-attribution and merge-message lookup cannot match I1
+  // Remove only I1/I3 entries from intent-commits.json (keeping I2's commit attribution valid for auditIntentCommits).
+  // Since commit-subject matching is no longer trusted, missing intent-commits attribution forces the fallback path,
+  // which verifies positive git ancestry (jobI1.worktree_commit in main and not in I2 baseline) and real changed files.
   const icFile = path.join(stateDir, 'intent-commits.json');
   const icData = JSON.parse(readFileSync(icFile, 'utf8'));
   for (const bucket of Object.values(icData.repos ?? {})) {
@@ -471,10 +472,6 @@ test('real-accept regression #2: fallback resolves counterpart merged intents to
     }
   }
   writeFileSync(icFile, JSON.stringify(icData, null, 2));
-  const baseSha = git(repo, 'rev-list', '--max-parents=0', 'HEAD').trim();
-  const mainTree = git(repo, 'rev-parse', 'HEAD^{tree}').trim();
-  const squashed = git(repo, 'commit-tree', mainTree, '-p', baseSha, '-m', 'external squashed commit').trim();
-  git(repo, 'reset', '--hard', squashed);
 
   const revI2 = await h.reviewJob(jobI2.jobId, 'verified', 'I2 ok');
   assert.match(revI2.next, /自动派出第 1\/2 次解冲突写单/);
@@ -532,9 +529,9 @@ test('real-accept regression #3: contradictory-intents failure reason puts inten
     deviations: [],
     unresolved: ['shared.txt 第 2 行 I1(A) 与 I2(B) 互相矛盾'],
     blockers: [{
-      id: 'b-contra',
+      id: 'AUTO_RESOLVE_CONTRADICTORY_INTENTS',
       kind: 'task_conflict',
-      message: 'AUTO_RESOLVE_CONTRADICTORY_INTENTS: I1 要求第 2 行改为 A，I2 要求改为 B，原话未写合并方式',
+      message: 'I1 要求第 2 行改为 A，I2 要求改为 B，原话未写合并方式',
       question: 'shared.txt 第 2 行请决定保留 A、保留 B 还是合并写法',
       resolution: '',
     }],
@@ -648,7 +645,22 @@ test('real-accept regression #6: auto-resolve job exiting failed with AUTO_RESOL
   const arJob = h.autoResolveStarts[0];
   arJob.status = 'failed';
   arJob.execution_status = 'failed';
-  arJob.error = 'AUTO_RESOLVE_CONTRADICTORY_INTENTS: I1 要求第 2 行为 A，I2 要求第 2 行为 B，无法同时保留';
+  arJob.error = 'I1 要求第 2 行为 A，I2 要求第 2 行为 B，无法同时保留';
+  arJob.report = {
+    summary: '双方要求矛盾，无法同时保留',
+    criteria: arJob.context.acceptance.map((c) => ({ criterion: c, status: 'blocked', evidence: '两边要求互相矛盾' })),
+    files_changed: [],
+    deviations: [],
+    unresolved: ['shared.txt 第 2 行 I1(A) 与 I2(B) 互相矛盾'],
+    blockers: [{
+      id: 'AUTO_RESOLVE_CONTRADICTORY_INTENTS',
+      kind: 'task_conflict',
+      message: 'I1 要求第 2 行为 A，I2 要求第 2 行为 B，无法同时保留',
+      question: 'shared.txt 第 2 行请决定保留 A、保留 B 还是合并写法',
+      resolution: '',
+    }],
+  };
+  arJob.structured = arJob.report;
 
   const settled = await h.tools.get('codex_status').execute({ job_id: arJob.job_id, wait_seconds: 0 }, h.exec);
   assert.match(settled.next, /两个目的对同一处的要求互相矛盾，需你决定/);
