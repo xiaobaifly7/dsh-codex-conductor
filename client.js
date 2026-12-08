@@ -268,6 +268,7 @@ window.__ModuleLoader__.load({
       const reason = result?.reason;
       return {
         turn_running: '当前有回合在运行，结束后再交接。',
+        user_stopped: '你停止了这个会话的回合，没有交接。',
         jobs_running: `当前有 ${result?.running?.length ?? '若干'} 个 Codex 任务在运行，结束后再交接。`,
         successor_active: `继任会话已有 ${result?.newTurns ?? '若干'} 个新回合${result?.successorRunning ? '且正在运行' : ''}，撤回会造成两个会话并行。`,
         successor_turn_running: '要接手的会话正在运行，结束后再交接。',
@@ -284,6 +285,10 @@ window.__ModuleLoader__.load({
         return `已交接：${result.from} → ${result.to}${from}。` + (result.status === 'handed_over_with_issues' ? '交接后自检有问题，见下方各项。' : '') +
           (result.steps?.autoContinue === 'manual_required' ? `请在界面把旧会话 ${result.from} 的“自动继续”开关关掉。` : '');
       }
+      if (result.status === 'queued') {
+        return `已排队：${result.from} 当前回复结束后自动交接${result.alreadyQueued ? '（已在排队，不重复排队）' : ''}${from}。期间点停止会取消这次交接。`;
+      }
+      if (result.status === 'cancelled') return `已取消排队的交接：${result.from}，${handoverReason(result)}`;
       if (result.status === 'rolled_back') {
         return `交接已自动撤回：${{ delivery_failed: '交接单没能送到新会话', successor_goal_failed: '新会话的目标没能建立' }[result.rollback?.reason] || '交接没有完成'}，` +
           `${result.from} 恢复原状，${result.to} 不再作为继任会话${from}。`;
@@ -1036,7 +1041,7 @@ window.__ModuleLoader__.load({
             ? '已记下，冷却期内不再询问。' : '已同意：会话停在两个回合之间时自动交接（目标循环会先暂停，交接没成会恢复）。' })));
           const result = handover?.result;
           return h('section', { 'aria-label': '会话交接' }, h('h3', null, '会话交接'),
-            h('p', { className: 'dcc-muted' }, '交接把目标和 Codex 任务转到一个新会话，原会话只读保留。提交后由插件在几秒内处理；有回合或 Codex 任务在跑时会被拒绝。'),
+            h('p', { className: 'dcc-muted' }, '交接把目标和 Codex 任务转到一个新会话，原会话只读保留。提交后由插件在几秒内处理；有回合在跑时先排队，回复结束后自动交接；有 Codex 任务在跑时会被拒绝。'),
             !handover ? h('p', null, errors.status ? '暂时读不到交接状态。' : '正在读取交接状态…') : h('div', null,
               h('small', null, `自动交接：${HANDOVER_MODES[handover.mode] || handover.mode}`),
               handover.prompts.length ? h('ul', { className: 'dcc-jobs', 'aria-label': '需要处理的交接提醒' }, ...handover.prompts.map((prompt) =>
@@ -1062,6 +1067,8 @@ window.__ModuleLoader__.load({
                       h(Button, { size: 'sm', variant: 'outline', disabled: !!busy, onClick: () => mutate('handover', '/handover/request',
                         { sessionId: item.sessionId, ...((session.handoverNote || '').trim() ? { note: session.handoverNote } : {}) }, submitted) }, '确认交接'),
                       h(Button, { size: 'sm', disabled: !!busy, onClick: () => setConfirmSession(null) }, '先不交接'))) : null))) : h('p', null, '暂无。'),
+              handover.queued?.length ? h('p', { 'aria-label': '排队中的交接' },
+                `已排队：${handover.queued.map((q) => q.sessionId).join('、')}，当前回复结束后自动交接。`) : null,
               h('h4', null, '当前交接'),
               handover.links.length ? h('ul', { className: 'dcc-jobs', 'aria-label': '当前交接' }, ...handover.links.map((link) => {
                 const blocked = result?.reason === 'successor_active' && result.from === link.from && result.to === link.to;

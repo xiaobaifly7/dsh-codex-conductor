@@ -331,6 +331,8 @@ export function handoverPendingSessions(directory) {
     const sessions = JSON.parse(readFileSync(path.join(directory, 'auto-handover.json'), 'utf8')).sessions ?? {};
     for (const [id, record] of Object.entries(sessions)) if (record?.pending) ids.add(id);
   } catch {}
+  // 面板排队、等当前回合结束再执行的交接（handover-queue.json）。
+  try { for (const id of Object.keys(JSON.parse(readFileSync(path.join(directory, 'handover-queue.json'), 'utf8')).sessions ?? {})) ids.add(id); } catch {}
   let names = [];
   try { names = readdirSync(directory); } catch {}
   for (const name of names) {
