@@ -50,6 +50,7 @@ export const USER_ONLY_MERGE_REASONS = new Set([
   'auto_resolve_exhausted',
   'auto_resolve_credential_blocked',
   'auto_resolve_contradictory_intents',
+  'auto_resolve_contradictory_jobs',
   'user_required',
 ]);
 
@@ -68,6 +69,7 @@ const MERGE_REASON_LABELS = Object.freeze({
   auto_resolve_exhausted: '自动解冲突次数已用完，需你介入处理',
   auto_resolve_credential_blocked: '自动解冲突命中敏感内容，需你介入处理',
   auto_resolve_contradictory_intents: '两个目的对同一处的要求互相矛盾，需你决定',
+  auto_resolve_contradictory_jobs: '同一目的里的两张任务单对同一处的要求互相矛盾，需你决定',
   user_required: '合并受阻，需要你先处理',
   unverified_commits: '目的分支包含未通过核验的提交',
   unattributed_commits: '目的分支包含找不到归属任务的提交',
@@ -1152,7 +1154,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   const markContradictory = ({
     sessionId, repo, convBranch, intentId, intentBranch, kind = 'intent_to_main',
     files = [], targetBranch = '', failureReason = '', sourceJobId = null, sourceSlotId = null,
-    conflictKey: explicitKey = null, jobId = null, quoteSnapshot = null,
+    sourceCommit = null, conflictKey: explicitKey = null, jobId = null, quoteSnapshot = null,
   }) => {
     const cid = canonicalIntentId(intentId);
     const key = entryKey(repo, convBranch, cid);
@@ -1188,14 +1190,18 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     }
     const cleanFiles = [...new Set((Array.isArray(files) ? files : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim()))];
     const prevJobIds = Array.isArray(prev?.job_ids) ? prev.job_ids : [];
+    const effectiveKind = prev?.kind || kind;
+    const defaultContradictionReason = effectiveKind === 'job_to_intent'
+      ? MERGE_REASON_LABELS.auto_resolve_contradictory_jobs
+      : MERGE_REASON_LABELS.auto_resolve_contradictory_intents;
     const next = {
       conflict_key: cKey,
-      kind: prev?.kind || kind,
+      kind: effectiveKind,
       files: cleanFiles.length ? cleanFiles : (prev?.files ?? []),
       target_branch: targetBranch || prev?.target_branch || '',
       source_job_id: sourceJobId ?? prev?.source_job_id ?? null,
       source_slot_id: sourceSlotId ?? prev?.source_slot_id ?? null,
-      source_commit: prev?.source_commit ?? null,
+      source_commit: sourceCommit ?? prev?.source_commit ?? null,
       initial_base: prev?.initial_base ?? null,
       counterpart_intent_ids: Array.isArray(prev?.counterpart_intent_ids) ? prev.counterpart_intent_ids : [],
       attempts: Number.isInteger(prev?.attempts) ? prev.attempts : (jobId ? 1 : 0),
@@ -1204,7 +1210,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
       status: 'contradictory',
       last_failure: typeof failureReason === 'string' && failureReason.trim()
         ? failureReason.trim()
-        : (prev?.last_failure || '两个目的对同一处的要求互相矛盾，需你决定'),
+        : (prev?.last_failure || defaultContradictionReason),
       job_ids: jobId && !prevJobIds.includes(jobId) ? [...prevJobIds, jobId] : prevJobIds,
       notified_at: prev?.notified_at ?? null,
       contradiction_quote_snapshot: quoteSnapshot ?? prev?.contradiction_quote_snapshot ?? null,
@@ -1624,7 +1630,10 @@ export function computeIntentState(intent, facts = {}) {
     } else if (hasAutoResolveContradictory) {
       const files = Array.isArray(autoResolve?.files) ? autoResolve.files.filter((f) => typeof f === 'string' && f.trim()) : [];
       const fileSuffix = files.length ? `（${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个` : ''}）` : '';
-      reason = shortIntentReason(`${MERGE_REASON_LABELS.auto_resolve_contradictory_intents}${fileSuffix}`);
+      const contraLabel = autoResolve?.kind === 'job_to_intent'
+        ? MERGE_REASON_LABELS.auto_resolve_contradictory_jobs
+        : MERGE_REASON_LABELS.auto_resolve_contradictory_intents;
+      reason = shortIntentReason(`${contraLabel}${fileSuffix}`);
     } else if (hasAutoResolveExhausted) {
       const files = Array.isArray(autoResolve?.files) ? autoResolve.files.filter((f) => typeof f === 'string' && f.trim()) : [];
       const fileSuffix = files.length ? `（${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个` : ''}）` : '';
@@ -2435,6 +2444,7 @@ export async function buildSessionIntents({
     if (contradictoryRec) {
       autoResolveByIntent.set(iid, {
         status: 'contradictory',
+        kind: contradictoryRec.kind || 'intent_to_main',
         attempt: contradictoryRec.attempts ?? 1,
         files: contradictoryRec.files ?? [],
         last_failure: contradictoryRec.last_failure ?? '',
