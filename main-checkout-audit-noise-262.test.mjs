@@ -9,7 +9,7 @@ import vm from 'node:vm';
 
 import { apply } from './index.mjs';
 import { buildSessionIntents, createIntentStore } from './intent.mjs';
-import { buildWorkspaceOverview, createMergeHealthStore, createPurposeStore } from './purpose.mjs';
+import { buildWorkspaceOverview, canonPathKey, createMergeHealthStore, createPurposeStore } from './purpose.mjs';
 import * as worktree from './worktree.mjs';
 
 const clientSource = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
@@ -577,4 +577,338 @@ test('audit-262 (3): merge-health info entries enforce 24h TTL and <=50 cap with
   const infoDetail = allNodes.find(n => n.props?.['data-dcc-ov-main-checkout-info']);
   assert.ok(infoDetail, 'overview details must expose weak info record via data-dcc-ov-main-checkout-info');
   assert.match(collectText(infoDetail), /logs\/artex\.log/);
+});
+
+test('audit-263 (1): legacy 0.9.261 weak-only main_touch:: warnings self-heal into merged main_touch_info:: on plugin load/read while preserving strong and unprovable warnings', async (t) => {
+  const root = makeTempDir(t, 'audit263-heal-');
+  const repoA = path.join(root, 'repo-a');
+  const stateDir = path.join(root, 'state');
+  initGitRepo(repoA, { 'src/a.txt': 'a\n' });
+  mkdirSync(stateDir, { recursive: true });
+
+  const now = Date.now();
+  const t1 = new Date(now - 3600_000).toISOString();
+  const t2 = new Date(now - 1800_000).toISOString();
+  const t3 = new Date(now - 60_000).toISOString();
+  const weakSession = 'session-26300001';
+  const strongSession = 'session-26300002';
+  const rk = canonPathKey('F:/渗透');
+
+  writeFileSync(path.join(stateDir, 'merge-health.json'), JSON.stringify({
+    version: 1,
+    entries: {
+      // Two 0.9.261-format weak-only warnings (same M->M status, only hash changed, no signal field)
+      [`main_touch::${rk}::20261208-060110-ea7c03`]: {
+        key: `main_touch::${rk}::20261208-060110-ea7c03`,
+        source: 'main_checkout_audit',
+        sessionId: weakSession,
+        intent_id: 'I1',
+        repo: 'F:/渗透',
+        status: 'warning',
+        reason: 'main_checkout_touched',
+        message: '本单期间主检出发生变化（626-work/logs/artex-stderr.log）',
+        files: ['626-work/logs/artex-stderr.log'],
+        count: 1,
+        job_id: '20261208-060110-ea7c03',
+        head_changed: false,
+        stash_changed: false,
+        file_diffs: [{
+          path: '626-work/logs/artex-stderr.log',
+          change: 'modified',
+          before_hash: 'h0',
+          after_hash: 'h1',
+          before_status: ' M',
+          after_status: ' M',
+        }],
+        updatedAt: t1,
+      },
+      [`main_touch::${rk}::20261208-060905-1b58cb`]: {
+        key: `main_touch::${rk}::20261208-060905-1b58cb`,
+        source: 'main_checkout_audit',
+        sessionId: weakSession,
+        intent_id: 'I1',
+        repo: 'F:/渗透',
+        status: 'warning',
+        reason: 'main_checkout_touched',
+        message: '本单期间主检出发生变化（626-work/logs/artex-stderr.log）',
+        files: ['626-work/logs/artex-stderr.log'],
+        count: 1,
+        job_id: '20261208-060905-1b58cb',
+        head_changed: false,
+        stash_changed: false,
+        file_diffs: [{
+          path: '626-work/logs/artex-stderr.log',
+          change: 'modified',
+          before_hash: 'h1',
+          after_hash: 'h2',
+          before_status: ' M',
+          after_status: ' M',
+        }],
+        updatedAt: t2,
+      },
+      // Existing newer 0.9.262 info entry for the same repo+file
+      [`main_touch_info::${rk}::626-work/logs/artex-stderr.log`]: {
+        key: `main_touch_info::${rk}::626-work/logs/artex-stderr.log`,
+        source: 'main_checkout_audit',
+        signal: 'weak',
+        sessionId: weakSession,
+        intent_id: 'I1',
+        repo: 'F:/渗透',
+        status: 'info',
+        reason: 'main_checkout_dirty_content_changed',
+        message: '主检出已有脏文件内容更新（626-work/logs/artex-stderr.log）（累计 3 次）',
+        file: '626-work/logs/artex-stderr.log',
+        files: ['626-work/logs/artex-stderr.log'],
+        count: 3,
+        occurrences: 3,
+        job_id: 'J-262-LATEST',
+        last_job_id: 'J-262-LATEST',
+        file_status: ' M',
+        before_hash: 'h2',
+        after_hash: 'h3',
+        file_diffs: [{
+          path: '626-work/logs/artex-stderr.log',
+          change: 'modified',
+          signal: 'weak',
+          before_hash: 'h2',
+          after_hash: 'h3',
+          before_status: ' M',
+          after_status: ' M',
+        }],
+        firstSeenAt: t3,
+        updatedAt: t3,
+      },
+      // Genuine strong warning (new untracked file)
+      [`main_touch::${rk}::STRONG-ADDED`]: {
+        key: `main_touch::${rk}::STRONG-ADDED`,
+        source: 'main_checkout_audit',
+        sessionId: strongSession,
+        intent_id: 'I2',
+        repo: 'F:/渗透',
+        status: 'warning',
+        reason: 'main_checkout_touched',
+        files: ['rogue.txt'],
+        count: 1,
+        job_id: 'STRONG-ADDED',
+        head_changed: false,
+        stash_changed: false,
+        file_diffs: [{
+          path: 'rogue.txt',
+          change: 'added_dirty',
+          before_hash: null,
+          after_hash: 'h-rogue',
+          before_status: null,
+          after_status: '??',
+        }],
+        updatedAt: t2,
+      },
+      // Genuine strong warning (status change M -> D)
+      [`main_touch::${rk}::STRONG-STATUS`]: {
+        key: `main_touch::${rk}::STRONG-STATUS`,
+        source: 'main_checkout_audit',
+        sessionId: strongSession,
+        intent_id: 'I2',
+        repo: 'F:/渗透',
+        status: 'warning',
+        reason: 'main_checkout_touched',
+        files: ['deleted.txt'],
+        count: 1,
+        job_id: 'STRONG-STATUS',
+        head_changed: false,
+        stash_changed: false,
+        file_diffs: [{
+          path: 'deleted.txt',
+          change: 'modified',
+          before_hash: 'hb',
+          after_hash: 'missing',
+          before_status: ' M',
+          after_status: ' D',
+        }],
+        updatedAt: t2,
+      },
+      // Genuine strong warning (stash_changed=true even if file_diffs looks weak)
+      [`main_touch::${rk}::STRONG-STASH`]: {
+        key: `main_touch::${rk}::STRONG-STASH`,
+        source: 'main_checkout_audit',
+        sessionId: strongSession,
+        intent_id: 'I2',
+        repo: 'F:/渗透',
+        status: 'warning',
+        reason: 'main_checkout_touched',
+        files: ['626-work/logs/artex-stderr.log'],
+        count: 1,
+        job_id: 'STRONG-STASH',
+        head_changed: false,
+        stash_changed: true,
+        stash_before: 0,
+        stash_after: 1,
+        file_diffs: [{
+          path: '626-work/logs/artex-stderr.log',
+          change: 'modified',
+          before_hash: 'h0',
+          after_hash: 'h1',
+          before_status: ' M',
+          after_status: ' M',
+        }],
+        updatedAt: t2,
+      },
+      // Legacy unprovable warning missing file_diffs -> must be retained untouched
+      [`main_touch::${rk}::LEGACY-NO-DIFFS`]: {
+        key: `main_touch::${rk}::LEGACY-NO-DIFFS`,
+        source: 'main_checkout_audit',
+        sessionId: strongSession,
+        intent_id: 'I2',
+        repo: 'F:/渗透',
+        status: 'warning',
+        reason: 'main_checkout_touched',
+        files: ['legacy.txt'],
+        count: 1,
+        job_id: 'LEGACY-NO-DIFFS',
+        head_changed: false,
+        stash_changed: false,
+        updatedAt: t2,
+      },
+      // Truncated warning (cannot prove omitted files were weak) -> must be retained untouched
+      [`main_touch::${rk}::LEGACY-TRUNCATED`]: {
+        key: `main_touch::${rk}::LEGACY-TRUNCATED`,
+        source: 'main_checkout_audit',
+        sessionId: strongSession,
+        intent_id: 'I2',
+        repo: 'F:/渗透',
+        status: 'warning',
+        reason: 'main_checkout_touched',
+        files: ['626-work/logs/artex-stderr.log'],
+        count: 25,
+        truncated: true,
+        job_id: 'LEGACY-TRUNCATED',
+        head_changed: false,
+        stash_changed: false,
+        file_diffs: [{
+          path: '626-work/logs/artex-stderr.log',
+          change: 'modified',
+          before_hash: 'h0',
+          after_hash: 'h1',
+          before_status: ' M',
+          after_status: ' M',
+        }],
+        updatedAt: t2,
+      },
+    },
+  }));
+
+  // Plugin startup (apply) must immediately self-heal legacy weak-only warnings on disk
+  createHarness({
+    sessionId: weakSession,
+    workDir: repoA,
+    log: [userEvent('查看状态')],
+    config: { stateDir, workspaces: [root] },
+  });
+
+  const onDisk = JSON.parse(readFileSync(path.join(stateDir, 'merge-health.json'), 'utf8')).entries;
+  assert.equal(onDisk[`main_touch::${rk}::20261208-060110-ea7c03`], undefined,
+    'legacy weak-only warning #1 must be healed and removed on plugin load');
+  assert.equal(onDisk[`main_touch::${rk}::20261208-060905-1b58cb`], undefined,
+    'legacy weak-only warning #2 must be healed and removed on plugin load');
+
+  const healedInfo = onDisk[`main_touch_info::${rk}::626-work/logs/artex-stderr.log`];
+  assert.ok(healedInfo, 'merged main_touch_info:: entry must exist after self-heal');
+  assert.equal(healedInfo.status, 'info');
+  assert.equal(healedInfo.occurrences, 5, 'occurrences must accumulate 3 existing + 2 healed = 5');
+  assert.equal(healedInfo.count, 5);
+  assert.equal(healedInfo.firstSeenAt, t1, 'firstSeenAt must preserve earliest timestamp');
+  assert.equal(healedInfo.updatedAt, t3, 'updatedAt must preserve latest timestamp');
+  assert.equal(healedInfo.job_id, 'J-262-LATEST', 'newer info job_id must not be overwritten by older healed warning');
+  assert.equal(healedInfo.after_hash, 'h3', 'newer info after_hash must not be overwritten by older healed warning');
+
+  // Strong & unprovable warnings must all stay preserved as warning
+  for (const keepKey of [
+    `main_touch::${rk}::STRONG-ADDED`,
+    `main_touch::${rk}::STRONG-STATUS`,
+    `main_touch::${rk}::STRONG-STASH`,
+    `main_touch::${rk}::LEGACY-NO-DIFFS`,
+    `main_touch::${rk}::LEGACY-TRUNCATED`,
+  ]) {
+    assert.equal(onDisk[keepKey]?.status, 'warning', `entry ${keepKey} must remain warning`);
+  }
+
+  // Dock & overview for weakSession must now have ZERO warning / attention
+  const intentStore = createIntentStore(stateDir);
+  intentStore.open(weakSession, { quote: '查看状态', tag: '查状态', utterance: { u: 'u1', text: '查看状态', at: t1 } });
+  const mergeHealthStore = createMergeHealthStore(stateDir);
+  const dock = await buildSessionIntents({ sessionId: weakSession, stateDirectory: stateDir, intentStore, mergeHealthStore });
+  assert.equal(dock.intents[0].warnings, undefined, 'dock must not show warnings after legacy warning self-heal');
+  assert.equal(dock.warnings, undefined);
+
+  const overview = await buildWorkspaceOverview({
+    stateDirectory: stateDir,
+    purposeStore: createPurposeStore(stateDir),
+    intentStore,
+    mergeHealthStore,
+    ctx: { get: (n) => (n === 'sessionQuery' ? { listSessions: async () => [{ header: { id: weakSession, cwd: repoA, createdAt: now } }] } : undefined) },
+  });
+  const conv = overview.projects.flatMap(p => p.conversations).find(c => c.session_id === weakSession);
+  assert.ok(conv);
+  assert.equal(conv.merge_health.status, 'ok');
+  assert.equal(overview.attention.some(a => a.session_id === weakSession), false);
+  assert.equal(conv.merge_health.issues.length, 1);
+  assert.equal(conv.merge_health.issues[0].status, 'info');
+  assert.equal(conv.merge_health.issues[0].occurrences, 5);
+});
+
+test('audit-263 (2): recordMainCheckoutTouched immediately converts incoming weak-only legacy warning writes into main_touch_info:: while retaining strong warnings', async (t) => {
+  const mhDir = makeTempDir(t, 'audit263-write-heal-');
+  const mhStore = createMergeHealthStore(mhDir);
+
+  mhStore.recordMainCheckoutTouched('session-263-w', 'OLD-CLOSURE-1', 'I1', [{
+    repo: 'F:/渗透',
+    head_changed: false,
+    stash_changed: false,
+    files: [{
+      path: '626-work/logs/artex-stderr.log',
+      change: 'modified',
+      before_hash: 'h10',
+      after_hash: 'h11',
+      before_status: ' M',
+      after_status: ' M',
+    }],
+  }]);
+  mhStore.recordMainCheckoutTouched('session-263-w', 'OLD-CLOSURE-2', 'I1', [{
+    repo: 'F:/渗透',
+    head_changed: false,
+    stash_changed: false,
+    files: [{
+      path: '626-work/logs/artex-stderr.log',
+      change: 'modified',
+      before_hash: 'h11',
+      after_hash: 'h12',
+      before_status: ' M',
+      after_status: ' M',
+    }],
+  }]);
+
+  const afterWeak = mhStore.all();
+  const warnAfterWeak = Object.values(afterWeak).filter(e => e.status === 'warning');
+  const infoAfterWeak = Object.values(afterWeak).filter(e => e.status === 'info');
+  assert.equal(warnAfterWeak.length, 0, 'weak-only recordMainCheckoutTouched writes must immediately convert to info, leaving 0 warnings');
+  assert.equal(infoAfterWeak.length, 1, 'consecutive weak-only warning writes must merge into 1 info entry');
+  assert.equal(infoAfterWeak[0].occurrences, 2);
+  assert.equal(infoAfterWeak[0].job_id, 'OLD-CLOSURE-2');
+  assert.equal(infoAfterWeak[0].after_hash, 'h12');
+
+  // Strong write still stays warning
+  mhStore.recordMainCheckoutTouched('session-263-w', 'STRONG-JOB-1', 'I1', [{
+    repo: 'F:/渗透',
+    head_changed: false,
+    stash_changed: false,
+    files: [{
+      path: 'new-file.txt',
+      change: 'added_dirty',
+      before_hash: null,
+      after_hash: 'h-new',
+      before_status: null,
+      after_status: '??',
+    }],
+  }]);
+  const afterStrong = mhStore.all();
+  assert.equal(afterStrong[`main_touch::${canonPathKey('F:/渗透')}::STRONG-JOB-1`]?.status, 'warning');
 });

@@ -2509,6 +2509,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn) {
   const intentStore = createIntentStore(stateDirectory, { logger: ctx.logger });
   const autoResolveStore = createAutoResolveStore(stateDirectory, { logger: ctx.logger });
   const mergeHealthStore = createMergeHealthStore(stateDirectory, { logger: ctx.logger });
+  // 加载时触发一次修剪与历史弱信号 warning 自愈（无变更时不写盘）。
+  mergeHealthStore.all();
   const mainCheckoutAuditFile = stateDirectory ? path.join(stateDirectory, 'main-checkout-audit.json') : '';
   const mainCheckoutBeforeSnapshots = new Map();
   const mainCheckoutAuditResults = new Map();
