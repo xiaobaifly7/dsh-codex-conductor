@@ -2,6 +2,17 @@
 
 [English](#english)
 
+`0.9.264` 自动解冲突附带对方目的原话、矛盾转「等你」与跨目的说明规则：
+- 自动解冲突任务书附带对方目的原话与可信归属校验（`index.mjs:resolveConflictingCounterpartIntents` / `buildAutoResolvePrompt` / `recordIntentCommits`、`worktree.mjs`）：
+  - 当目的并入目标 `main` 发生冲突时，仅认插件自己写入 `intent-commits.json`（补记 `session_id`，旧记录按本会话任务登记确认、确认不了即排除）且确属本仓库 `baseline..target` 范围内改过冲突文件的 SHA 归属记录，不再凭提交主题或分支名猜测归属，也不回落已 `relink` 到作废目的的旧 `intent_branch`。
+  - 退回路径严格按仓库过滤、逐单要求正面 git 祖先证据（`inTarget && !inBase`，绝不以“目的分支不存在”推断已合并，也不跨单混算基线前已合与后续未合提交）；使用 `git diff-tree -z` 与 `git -c core.quotepath=false merge-tree` 优先按真实改动文件而非 `scope` 匹配（兼容中文路径）；遇 git 报错、超时、基线缺失或浅历史一律返回空列表。
+  - M2 敏感内容护栏拦截时在提示文案中指明具体触发的目的来源（本目的或对方目的 `I<N>`）；同目的并行写单冲突（`job_to_intent`）按 `kind` 区分文案，不输出“两个目的互相矛盾”规则与标记。
+- 结构化矛盾判定、防死锁闭环与矛盾终态（`intent.mjs` / `purpose.mjs` / `worktree.mjs` / `index.mjs`）：
+  - 矛盾判定仅认合法结构化报告中 `blockers` 存在 `kind === "task_conflict"` 且 `id === "AUTO_RESOLVE_CONTRADICTORY_INTENTS"` 的精确条目，不再对 `summary`、`evidence`、`notes` 等自由文本做正则扫描；自动解冲突单缺少合法报告（`schema_invalid`、仅有 `final_message` 等）时绝不合并槽位提交，丢弃槽位临时改动并走现有解冲突失败路径。
+  - 自动解冲突单报矛盾时（覆盖 `completed+unreviewed` 与 `failed` 两种退出），丢弃槽位内任何提交与脏改动并回收为 `idle`（绝不合并），同时将该单标为已结案并持久化至 `closed_contradiction_jobs`，解除对 `mergeIntentGate`、`findUnsupersededFailedWriteJobs`、`afterReview`、`closeoutCheck` 与 `computeIntentState` 的死锁。
+  - `autoResolveStore` 持久化矛盾终态（`status: 'contradictory'` 及本目的与对方目的原话条数/摘要快照）：原话未新增 `append` 前，任何合并遍历（如合并同会话其他目的）与 2 分钟周期重试均不再重派或覆写 `merge-health.json` 的矛盾原因；本目的或对方目的新增 `append` 原话后自动归零尝试次数并清除矛盾等待态，下次合并照常触发自动解冲突并带上新原话。
+- 规划端跨目的说明规则（`docs/planner-intents.md`、`PLANNER_WORKFLOW`、`codex_intent` 说明）：用户一句话里有同时作用于多个目的的说明（如冲突时怎么合并）时，开目的时要把这段原话分别 `append` 到每个受影响的目的。
+
 `0.9.263` `merge-health.json` 历史纯弱信号 `main_touch::` 告警自愈：
 - `purpose.mjs:pruneMainTouchEntries` / `isHealableWeakMainTouch` / `mergeWeakFileIntoInfoMap` 与 `index.mjs` 启动加载：在插件加载、读取（`all`/`list`/`syncFromJobWorktrees`）及写入（`recordMainCheckoutTouched`/`recordMainCheckoutInfo`）时，自动检查未过期的 `main_touch::` `warning` 条目；若 `head_changed` 与 `stash_changed` 均为假、未截断（`truncated !== true` 且 `count <= file_diffs.length`）、且 `file_diffs` 中每个文件均为同一未提交状态下的纯内容哈希变化（`change === 'modified'`、`before_status === after_status` 非空、`after_hash !== 'missing'`），则自动按 0.9.262 弱信号口径合并至对应的 `main_touch_info::<repo>::<file>`（累加 `occurrences`、保留最早 `firstSeenAt` 与最新 `updatedAt`/最新单哈希，不覆盖更新的 `info` 元数据）并删除原 `warning`。
 - 含任意强信号（`head_changed`/`stash_changed`/新增或消失文件/状态码变化如 `M→D`）以及旧格式缺 `file_diffs`、截断或无法判定的条目全部原样保留为 `warning`；旧闭包后续写入的同类纯弱信号 `warning` 在写入或读取时即时转为 `info`，不再在目的栏与项目总览挂假警告。
@@ -478,6 +489,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.264` Include counterpart intent verbatim quotes in auto-resolve prompts, transition contradictory intents to `waiting_user`, and append cross-intent instructions:
+- Counterpart verbatim reference block (`index.mjs:resolveConflictingCounterpartIntents` / `buildAutoResolvePrompt`): on `intent_to_main` conflicts, look up same-session intents merged into target `main` after the current intent's baseline whose commits touch the conflict files (via `intent-commits.json` and merge records, falling back to other merged same-session intents that touched the conflict files), attach their read-only verbatim quotes alongside the current intent's quotes, and screen all quotes through the M2 credential guard.
+- Contradictory-intents waiting state (`intent.mjs` / `purpose.mjs` / `index.mjs`): auto-resolve prompts require preserving all sides' requirements, following any explicit merge instruction written in either side's quote, and never keeping only one side when requirements genuinely contradict; added `auto_resolve_contradictory_intents` to `USER_ONLY_MERGE_REASONS` / `MERGE_REASON_LABELS` / `shortReasonText` / `retryableIntentEntries` so contradiction failures immediately transition the intent to `waiting_user` without dispatching a second attempt.
+- Planner cross-intent instruction rule (`docs/planner-intents.md`, `PLANNER_WORKFLOW`, `codex_intent` description): when a user utterance includes shared instructions applying to multiple intents (e.g. how to merge conflicts), append that verbatim snippet to every affected intent when opening them.
 
 `0.9.263` Self-heal legacy weak-only `main_touch::` warnings in `merge-health.json`:
 - `purpose.mjs:pruneMainTouchEntries` / `isHealableWeakMainTouch` / `mergeWeakFileIntoInfoMap` & plugin startup in `index.mjs`: on plugin load, reads (`all`/`list`/`syncFromJobWorktrees`), and writes (`recordMainCheckoutTouched`/`recordMainCheckoutInfo`), automatically converts unexpired `main_touch::` `warning` entries whose `head_changed` and `stash_changed` are both false, that are not truncated (`truncated !== true` and `count <= file_diffs.length`), and where every entry in `file_diffs` is a same-status content-hash-only edit (`change === 'modified'`, non-empty `before_status === after_status`, `after_hash !== 'missing'`) into the merged `main_touch_info::<repo>::<file>` `info` record (accumulating `occurrences`, preserving earliest `firstSeenAt` and latest `updatedAt`/latest job metadata) and removes the legacy `warning`.

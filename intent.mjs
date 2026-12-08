@@ -49,6 +49,7 @@ export const USER_ONLY_MERGE_REASONS = new Set([
   'needs_manual_review',
   'auto_resolve_exhausted',
   'auto_resolve_credential_blocked',
+  'auto_resolve_contradictory_intents',
   'user_required',
 ]);
 
@@ -66,6 +67,7 @@ const MERGE_REASON_LABELS = Object.freeze({
   needs_manual_review: '合并结果需要你人工复核',
   auto_resolve_exhausted: '自动解冲突次数已用完，需你介入处理',
   auto_resolve_credential_blocked: '自动解冲突命中敏感内容，需你介入处理',
+  auto_resolve_contradictory_intents: '两个目的对同一处的要求互相矛盾，需你决定',
   user_required: '合并受阻，需要你先处理',
   unverified_commits: '目的分支包含未通过核验的提交',
   unattributed_commits: '目的分支包含找不到归属任务的提交',
@@ -837,9 +839,12 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   const read = () => {
     const raw = readJsonFile(file, null);
     if (raw && typeof raw === 'object' && raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)) {
-      return { version: 1, entries: raw.entries };
+      const closed = raw.closed_contradiction_jobs && typeof raw.closed_contradiction_jobs === 'object' && !Array.isArray(raw.closed_contradiction_jobs)
+        ? raw.closed_contradiction_jobs
+        : {};
+      return { version: 1, entries: raw.entries, closed_contradiction_jobs: closed };
     }
-    return { version: 1, entries: {} };
+    return { version: 1, entries: {}, closed_contradiction_jobs: {} };
   };
 
   const write = (data) => {
@@ -915,7 +920,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   const beginAttempt = ({
     sessionId, repo, convBranch, intentId, intentBranch, kind = 'intent_to_main',
     files = [], targetBranch = '', sourceJobId = null, sourceSlotId = null, sourceCommit = null,
-    initialBase = null, jobId, conflictKey: explicitKey = null,
+    initialBase = null, jobId, conflictKey: explicitKey = null, counterpartIntentIds = null,
   }) => {
     const cid = canonicalIntentId(intentId);
     const key = entryKey(repo, convBranch, cid);
@@ -940,6 +945,9 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     const cKey = explicitKey || autoResolveConflictKey(kind, files, { sourceJobId });
     const prev = existing.conflicts[cKey] && typeof existing.conflicts[cKey] === 'object' ? existing.conflicts[cKey] : null;
     const cleanFiles = [...new Set((Array.isArray(files) ? files : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim()))];
+    const cleanCounterparts = Array.isArray(counterpartIntentIds)
+      ? [...new Set(counterpartIntentIds.map((id) => canonicalIntentId(id)).filter(Boolean))]
+      : (Array.isArray(prev?.counterpart_intent_ids) ? prev.counterpart_intent_ids : []);
     const prevJobIds = Array.isArray(prev?.job_ids) ? prev.job_ids : [];
     const attempts = (Number.isInteger(prev?.attempts) ? prev.attempts : 0) + 1;
     const totalAttempts = computeTotalAttempts(existing) + 1;
@@ -953,6 +961,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
       source_slot_id: sourceSlotId ?? prev?.source_slot_id ?? null,
       source_commit: sourceCommit ?? prev?.source_commit ?? null,
       initial_base: prev?.initial_base ?? normInitialBase ?? null,
+      counterpart_intent_ids: cleanCounterparts,
       attempts,
       active_attempt: attempts,
       active_job_id: jobId,
@@ -960,6 +969,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
       last_failure: prev?.last_failure ?? '',
       job_ids: prevJobIds.includes(jobId) ? prevJobIds : [...prevJobIds, jobId],
       notified_at: prev?.notified_at ?? null,
+      contradiction_quote_snapshot: null,
       updated_at: now,
     };
     existing.session_id = sessionId || existing.session_id || null;
@@ -1139,6 +1149,163 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     return changed;
   };
 
+  const markContradictory = ({
+    sessionId, repo, convBranch, intentId, intentBranch, kind = 'intent_to_main',
+    files = [], targetBranch = '', failureReason = '', sourceJobId = null, sourceSlotId = null,
+    conflictKey: explicitKey = null, jobId = null, quoteSnapshot = null,
+  }) => {
+    const cid = canonicalIntentId(intentId);
+    const key = entryKey(repo, convBranch, cid);
+    if (!key) return null;
+    const data = read();
+    const now = new Date().toISOString();
+    const existing = data.entries[key] && typeof data.entries[key] === 'object'
+      ? data.entries[key]
+      : {
+        key,
+        session_id: sessionId || null,
+        repo,
+        conv_branch: convBranch,
+        intent_id: cid,
+        intent_branch: intentBranch || null,
+        total_attempts: 0,
+        conflicts: {},
+        active_conflict_key: null,
+        updated_at: now,
+      };
+    if (!existing.conflicts || typeof existing.conflicts !== 'object') existing.conflicts = {};
+    let cKey = explicitKey;
+    if (!cKey && jobId) {
+      cKey = Object.keys(existing.conflicts).find((k) => {
+        const r = existing.conflicts[k];
+        return r && (r.active_job_id === jobId || (Array.isArray(r.job_ids) && r.job_ids.includes(jobId)));
+      });
+    }
+    cKey = cKey || autoResolveConflictKey(kind, files, { sourceJobId });
+    const prev = existing.conflicts[cKey] && typeof existing.conflicts[cKey] === 'object' ? existing.conflicts[cKey] : null;
+    if (jobId && prev?.active_job_id && prev.active_job_id !== jobId) {
+      return prev;
+    }
+    const cleanFiles = [...new Set((Array.isArray(files) ? files : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim()))];
+    const prevJobIds = Array.isArray(prev?.job_ids) ? prev.job_ids : [];
+    const next = {
+      conflict_key: cKey,
+      kind: prev?.kind || kind,
+      files: cleanFiles.length ? cleanFiles : (prev?.files ?? []),
+      target_branch: targetBranch || prev?.target_branch || '',
+      source_job_id: sourceJobId ?? prev?.source_job_id ?? null,
+      source_slot_id: sourceSlotId ?? prev?.source_slot_id ?? null,
+      source_commit: prev?.source_commit ?? null,
+      initial_base: prev?.initial_base ?? null,
+      counterpart_intent_ids: Array.isArray(prev?.counterpart_intent_ids) ? prev.counterpart_intent_ids : [],
+      attempts: Number.isInteger(prev?.attempts) ? prev.attempts : (jobId ? 1 : 0),
+      active_attempt: Number.isInteger(prev?.active_attempt) ? prev.active_attempt : (jobId ? 1 : 0),
+      active_job_id: null,
+      status: 'contradictory',
+      last_failure: typeof failureReason === 'string' && failureReason.trim()
+        ? failureReason.trim()
+        : (prev?.last_failure || '两个目的对同一处的要求互相矛盾，需你决定'),
+      job_ids: jobId && !prevJobIds.includes(jobId) ? [...prevJobIds, jobId] : prevJobIds,
+      notified_at: prev?.notified_at ?? null,
+      contradiction_quote_snapshot: quoteSnapshot ?? prev?.contradiction_quote_snapshot ?? null,
+      updated_at: now,
+    };
+    existing.session_id = sessionId || existing.session_id || null;
+    existing.intent_branch = intentBranch || existing.intent_branch || null;
+    existing.conflicts[cKey] = next;
+    if (existing.active_conflict_key === cKey) {
+      const otherActive = Object.values(existing.conflicts).find((r) => r && r.conflict_key !== cKey && r.active_job_id);
+      existing.active_conflict_key = otherActive ? otherActive.conflict_key : null;
+    }
+    existing.updated_at = now;
+    data.entries[key] = existing;
+    if (jobId) {
+      data.closed_contradiction_jobs[jobId] = {
+        intent_id: cid,
+        repo,
+        conv_branch: convBranch,
+        detail: next.last_failure,
+        at: now,
+      };
+    }
+    write(data);
+    return next;
+  };
+
+  const markClosedContradictionJob = (jobId, { intentId = null, repo = null, convBranch = null, detail = '' } = {}) => {
+    if (typeof jobId !== 'string' || !jobId.trim()) return false;
+    const cleanId = jobId.trim();
+    const data = read();
+    const now = new Date().toISOString();
+    data.closed_contradiction_jobs[cleanId] = {
+      intent_id: canonicalIntentId(intentId) || null,
+      repo: repo || null,
+      conv_branch: convBranch || null,
+      detail: typeof detail === 'string' ? detail.trim() : '',
+      at: now,
+    };
+    write(data);
+    return true;
+  };
+
+  const getClosedContradictionJobIds = () => {
+    const data = read();
+    return new Set(Object.keys(data.closed_contradiction_jobs || {}));
+  };
+
+  const resetContradiction = ({ repo, convBranch, intentId, conflictKey = null }) => {
+    const cid = canonicalIntentId(intentId);
+    const key = entryKey(repo, convBranch, cid);
+    if (!key) return false;
+    const data = read();
+    const entry = data.entries[key];
+    if (!entry?.conflicts) return false;
+    const now = new Date().toISOString();
+    let changed = false;
+    let removedAttempts = 0;
+    for (const [cKey, rec] of Object.entries(entry.conflicts)) {
+      if (!rec || typeof rec !== 'object') continue;
+      if (conflictKey && cKey !== conflictKey) continue;
+      if (rec.status !== 'contradictory') continue;
+      const prevAttempts = Number.isInteger(rec.attempts) && rec.attempts > 0 ? rec.attempts : 0;
+      removedAttempts += prevAttempts;
+      entry.conflicts[cKey] = {
+        ...rec,
+        attempts: 0,
+        active_attempt: 0,
+        active_job_id: null,
+        status: 'reset',
+        last_failure: '',
+        notified_at: null,
+        contradiction_quote_snapshot: null,
+        updated_at: now,
+      };
+      if (entry.active_conflict_key === cKey) entry.active_conflict_key = null;
+      changed = true;
+    }
+    if (changed) {
+      entry.total_attempts = Math.max(0, computeTotalAttempts(entry) - removedAttempts);
+      entry.updated_at = now;
+      write(data);
+    }
+    return changed;
+  };
+
+  const findContradictoryForSession = (sessionIds) => {
+    const idSet = new Set(Array.isArray(sessionIds) ? sessionIds.filter(Boolean) : (sessionIds ? [sessionIds] : []));
+    const results = [];
+    for (const entry of Object.values(read().entries || {})) {
+      if (!entry || typeof entry !== 'object' || !entry.conflicts) continue;
+      if (idSet.size && entry.session_id && !idSet.has(entry.session_id)) continue;
+      for (const rec of Object.values(entry.conflicts)) {
+        if (rec && typeof rec === 'object' && rec.status === 'contradictory') {
+          results.push({ entry, conflict: rec });
+        }
+      }
+    }
+    return results;
+  };
+
   return {
     file,
     all: read,
@@ -1150,6 +1317,11 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     beginAttempt,
     markAttemptFailed,
     markExhausted,
+    markContradictory,
+    markClosedContradictionJob,
+    getClosedContradictionJobIds,
+    resetContradiction,
+    findContradictoryForSession,
     markNotified,
     clearActiveJob,
     clearIntent,
@@ -1275,8 +1447,14 @@ export function buildExecJobLineages(jobs) {
 /**
  * Returns failed write jobs that have not been superseded by a subsequent successful passing write continuation.
  */
-export function findUnsupersededFailedWriteJobs(jobs) {
-  const { lineages } = buildExecJobLineages(jobs);
+export function findUnsupersededFailedWriteJobs(jobs, { closedContradictionJobIds = null } = {}) {
+  const closedSet = closedContradictionJobIds instanceof Set
+    ? closedContradictionJobIds
+    : new Set(Array.isArray(closedContradictionJobIds) ? closedContradictionJobIds : []);
+  const filteredJobs = closedSet.size > 0 && Array.isArray(jobs)
+    ? jobs.filter((j) => !j?.job_id || !closedSet.has(j.job_id))
+    : jobs;
+  const { lineages } = buildExecJobLineages(filteredJobs);
   const failed = [];
   for (const chain of lineages) {
     const nonCancelled = chain.filter((j) => jobExecStatus(j) !== 'cancelled');
@@ -1314,7 +1492,12 @@ export function findUnsupersededFailedWriteJobs(jobs) {
  *   running(执行中) > verifying(核验中) > queued(排队) > ready_to_merge(待合并) > done(完成)
  */
 export function computeIntentState(intent, facts = {}) {
-  const jobs = Array.isArray(facts.jobs) ? facts.jobs.filter((j) => j && typeof j === 'object') : [];
+  const closedContradictionSet = facts.closedContradictionJobIds instanceof Set
+    ? facts.closedContradictionJobIds
+    : new Set(Array.isArray(facts.closedContradictionJobIds) ? facts.closedContradictionJobIds : []);
+  const jobs = Array.isArray(facts.jobs)
+    ? facts.jobs.filter((j) => j && typeof j === 'object' && (!j.job_id || !closedContradictionSet.has(j.job_id)))
+    : [];
   const verifyJobs = jobs.filter((j) => Boolean(j.context?.verification_of));
   const { execJobs, lineages } = buildExecJobLineages(jobs);
 
@@ -1427,16 +1610,21 @@ export function computeIntentState(intent, facts = {}) {
   const hasUserOnlyMergeBlock = activeMergeIssues.some(isUserOnlyMergeIssue);
   const hasUnansweredQuestions = Array.isArray(facts.unansweredQuestions) && facts.unansweredQuestions.length > 0;
   const autoResolve = facts.autoResolve && typeof facts.autoResolve === 'object' ? facts.autoResolve : null;
+  const hasAutoResolveContradictory = autoResolve?.status === 'contradictory';
   const hasAutoResolveExhausted = autoResolve?.status === 'exhausted';
   const hasAutoResolveResolving = autoResolve?.status === 'resolving';
 
   // 2. waiting_user (等你)
-  if (facts.waitingUser === true || hasUnansweredQuestions || hasUserOnlyMergeBlock || hasAutoResolveExhausted || hasUnsupersededManualReview || hasAwaitingUserJob) {
+  if (facts.waitingUser === true || hasUnansweredQuestions || hasUserOnlyMergeBlock || hasAutoResolveContradictory || hasAutoResolveExhausted || hasUnsupersededManualReview || hasAwaitingUserJob) {
     let reason = '';
     if (hasUnansweredQuestions) {
       reason = describeQuestion(facts.unansweredQuestions[0]);
     } else if (hasUserOnlyMergeBlock) {
       reason = describeMergeIssue(activeMergeIssues.find(isUserOnlyMergeIssue));
+    } else if (hasAutoResolveContradictory) {
+      const files = Array.isArray(autoResolve?.files) ? autoResolve.files.filter((f) => typeof f === 'string' && f.trim()) : [];
+      const fileSuffix = files.length ? `（${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个` : ''}）` : '';
+      reason = shortIntentReason(`${MERGE_REASON_LABELS.auto_resolve_contradictory_intents}${fileSuffix}`);
     } else if (hasAutoResolveExhausted) {
       const files = Array.isArray(autoResolve?.files) ? autoResolve.files.filter((f) => typeof f === 'string' && f.trim()) : [];
       const fileSuffix = files.length ? `（${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个` : ''}）` : '';
@@ -2131,6 +2319,15 @@ export async function buildSessionIntents({
     }
   }
 
+  const autoResolveData = autoResolveStore
+    ? (autoResolveStore.all() || { entries: {}, closed_contradiction_jobs: {} })
+    : readJsonFile(stateDirectory ? path.join(stateDirectory, 'intent-autoresolve.json') : '', { entries: {}, closed_contradiction_jobs: {} });
+  const closedContradictionJobIds = new Set(
+    Object.keys(autoResolveData?.closed_contradiction_jobs && typeof autoResolveData.closed_contradiction_jobs === 'object'
+      ? autoResolveData.closed_contradiction_jobs
+      : {}),
+  );
+
   // Check intent branches & commit ancestry for each intent's passing write jobs
   const gitCache = new Map();
   const branchCache = new Map();
@@ -2161,6 +2358,7 @@ export async function buildSessionIntents({
 
     for (const job of iJobs) {
       if (job.context?.verification_of || job.context?.write === false) continue;
+      if (job.job_id && closedContradictionJobIds.has(job.job_id)) continue;
       if (jobExecStatus(job) === 'cancelled') continue;
       const repo = job.context?.routing?.worktree_repo ?? job.context?.worktree_repo ?? null;
       const rk = repo ? normPathKey(repo) : '';
@@ -2223,9 +2421,7 @@ export async function buildSessionIntents({
     }
   }
 
-  const autoResolveEntries = autoResolveStore
-    ? Object.values(autoResolveStore.all()?.entries || {})
-    : Object.values(readJsonFile(stateDirectory ? path.join(stateDirectory, 'intent-autoresolve.json') : '', { entries: {} })?.entries || {});
+  const autoResolveEntries = Object.values(autoResolveData?.entries || {});
   const autoResolveByIntent = new Map();
   for (const entry of autoResolveEntries) {
     if (!entry || typeof entry !== 'object' || !entry.conflicts) continue;
@@ -2235,6 +2431,17 @@ export async function buildSessionIntents({
       (entry.conv_branch && [...wtByRepo.values()].some((wt) => wt?.branch === entry.conv_branch && (!entry.repo || normPathKey(wt.repo) === normPathKey(entry.repo))));
     if (!matchesSession) continue;
     const recs = Object.values(entry.conflicts).filter((r) => r && typeof r === 'object');
+    const contradictoryRec = recs.find((r) => r.status === 'contradictory');
+    if (contradictoryRec) {
+      autoResolveByIntent.set(iid, {
+        status: 'contradictory',
+        attempt: contradictoryRec.attempts ?? 1,
+        files: contradictoryRec.files ?? [],
+        last_failure: contradictoryRec.last_failure ?? '',
+      });
+      continue;
+    }
+    if (autoResolveByIntent.get(iid)?.status === 'contradictory') continue;
     const exhaustedRec = recs.find((r) => r.status === 'exhausted');
     if (exhaustedRec) {
       autoResolveByIntent.set(iid, {
@@ -2373,6 +2580,7 @@ export async function buildSessionIntents({
     const hasBranchAhead = intentBranchAheadByIntent.has(intent.id);
     factsByIntent.set(intent.id, {
       jobs: iJobs,
+      closedContradictionJobIds,
       ...(hasBranchAhead ? { intentBranchAhead: intentBranchAheadByIntent.get(intent.id) } : {}),
       unmergedCommits: unmergedByIntent.get(intent.id) ?? 0,
       mergeIssues: mergeIssuesByIntent.get(intent.id) ?? [],

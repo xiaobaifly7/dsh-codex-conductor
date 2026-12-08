@@ -113,6 +113,7 @@ function shortReasonText(status, reason, files, message, totalCount = null) {
     conflict: `合并冲突${filePart}`,
     auto_resolve_exhausted: `自动解冲突连续失败，等你处理${filePart}`,
     auto_resolve_credential_blocked: `自动解冲突命中敏感内容，等你处理${filePart}`,
+    auto_resolve_contradictory_intents: `两个目的对同一处的要求互相矛盾，需你决定${filePart}`,
     ignored_clash: '被忽略产物同名冲突（槽位保留）',
     broken_slot_non_hardlink: `残缺槽位存在非硬链接残留文件（未删除）${filePart}`,
     broken_slot_stat_failed: `残缺槽位无法读取文件 ID（未删除）${filePart}`,
@@ -744,6 +745,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       ['blocked', 'error'].includes(entry.status) &&
       entry.reason !== 'auto_resolve_exhausted' &&
       entry.reason !== 'auto_resolve_credential_blocked' &&
+      entry.reason !== 'auto_resolve_contradictory_intents' &&
       entry.reason !== 'user_required' &&
       (!allowedRepos || allowedRepos.has(canonPathKey(entry.repo))));
   };

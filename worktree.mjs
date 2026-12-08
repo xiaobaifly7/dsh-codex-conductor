@@ -1384,7 +1384,7 @@ export async function mergeWorktree(entry, deletionGuard = {}) {
     };
   }
   // 试合并：不动任何工作区；有冲突就把它放进本对话的 worktree 里解决。
-  const trial = await gitRun(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', head, tip]);
+  const trial = await gitRun(repo, ['-c', 'core.quotepath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', head, tip]);
   if (trial.code === 1) {
     const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
     const started = await gitRun(worktree, [...await identity(repo), 'merge', '--no-ff', '--no-commit', target]);
@@ -2742,7 +2742,7 @@ export async function mergeJobToConv({
   }
 
   // 并行分叉：在 repo 上只读试合并，绝不动 conv_wt 工作区。
-  const trial = await gitRun(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', convHead, jobTip]);
+  const trial = await gitRun(repo, ['-c', 'core.quotepath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', convHead, jobTip]);
   if (trial.code === 1) {
     const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
     if (jobPath && existsSync(jobPath)) {
@@ -2792,6 +2792,7 @@ async function safeDeleteMergedJobBranch(repo, jobBranch, { baselineBranch = nul
 // 槽位回收（回池 idle 或物理删除 removed），强制校验 5 项安全不变量，任一不满足即中止并标 retained。
 export async function recycleJobWorktree({
   repo, slotPath, convPath, convBranch, targetBranch = null, jobBranch, baseBranch = null, keepCommit, links = [], isRunning = false, activeVerifications = [], remove = false,
+  discardAutoResolve = false,
   ownerStateDir = '',
   _rawFs = rawFs, _rawFsp = rawFsp, _rawFsDegraded, _logger, _lstatSync, _readdirSync, _gitRun = gitRun,
 }) {
@@ -2822,15 +2823,32 @@ export async function recycleJobWorktree({
   const st = await slotState(repo, slotPath, { convBranch, targetBranch: baselineBranch, baseBranch, jobBranch });
   // 状态检查失败一律当成未知/不干净，严禁回收。
   if (st.unknown) return { status: 'retained', reason: 'status_error', message: st.error || 'git status 检查失败' };
-  // 不变量 3：工作区干净且非中间态（MERGE_HEAD / CHERRY_PICK_HEAD / REBASE_HEAD）
-  if (st.exists) {
-    if (st.in_progress) return { status: 'retained', reason: 'merging', merging: st.merging };
-    if (st.dirty !== 0) return { status: 'retained', reason: 'dirty', count: st.dirty, files: st.dirty_files };
-  }
-  // 不变量 4：无未并回提交（绝不使用 git branch -D）
-  if (jobBranch && st.branch_exists) {
-    if (!baselineBranch || st.ahead !== 0) {
-      return { status: 'retained', reason: 'unmerged', ahead: st.ahead };
+  const canDiscardAutoResolve = Boolean(discardAutoResolve === true && typeof jobBranch === 'string' && jobBranch.startsWith('job/'));
+  if (canDiscardAutoResolve && st.exists) {
+    if (st.in_progress) {
+      await retryOnBusy(() => _gitRun(slotPath, ['merge', '--abort'])).catch(() => {});
+      await retryOnBusy(() => _gitRun(slotPath, ['cherry-pick', '--abort'])).catch(() => {});
+      await retryOnBusy(() => _gitRun(slotPath, ['rebase', '--abort'])).catch(() => {});
+    }
+    const resetRes = await retryOnBusy(() => _gitRun(slotPath, ['reset', '--hard', 'HEAD']));
+    if (resetRes.code !== 0) {
+      return { status: 'retained', reason: 'discard_failed', message: resetRes.stderr || 'git reset --hard 失败' };
+    }
+    const cleanRes = await retryOnBusy(() => _gitRun(slotPath, ['clean', '-fd']));
+    if (cleanRes.code !== 0) {
+      return { status: 'retained', reason: 'discard_failed', message: cleanRes.stderr || 'git clean -fd 失败' };
+    }
+  } else {
+    // 不变量 3：工作区干净且非中间态（MERGE_HEAD / CHERRY_PICK_HEAD / REBASE_HEAD）
+    if (st.exists) {
+      if (st.in_progress) return { status: 'retained', reason: 'merging', merging: st.merging };
+      if (st.dirty !== 0) return { status: 'retained', reason: 'dirty', count: st.dirty, files: st.dirty_files };
+    }
+    // 不变量 4：无未并回提交（绝不使用 git branch -D）
+    if (jobBranch && st.branch_exists) {
+      if (!baselineBranch || st.ahead !== 0) {
+        return { status: 'retained', reason: 'unmerged', ahead: st.ahead };
+      }
     }
   }
   // 不变量 5：无被忽略新产物冲突（将新产生的非链接被忽略文件移回原仓库）
@@ -2892,14 +2910,22 @@ export async function recycleJobWorktree({
 
   let branchDeleted = false;
   if (jobBranch && st.branch_exists) {
-    branchDeleted = await safeDeleteMergedJobBranch(repo, jobBranch, {
-      baselineBranch: effectiveBaseline,
-      convPath,
-      slotPath: st.exists ? slotPath : null,
-      preferSlot: Boolean(targetBranch && targetBranch !== convBranch),
-      _gitRun,
-      _rawFs,
-    });
+    if (canDiscardAutoResolve) {
+      const jobRef = toFullHeadRef(jobBranch);
+      if (jobRef) {
+        const upd = await retryOnBusy(() => _gitRun(repo, ['update-ref', '-d', jobRef]));
+        branchDeleted = !isGitTransportError(upd) && upd.code === 0;
+      }
+    } else {
+      branchDeleted = await safeDeleteMergedJobBranch(repo, jobBranch, {
+        baselineBranch: effectiveBaseline,
+        convPath,
+        slotPath: st.exists ? slotPath : null,
+        preferSlot: Boolean(targetBranch && targetBranch !== convBranch),
+        _gitRun,
+        _rawFs,
+      });
+    }
   }
 
   if (!remove) {
@@ -4803,7 +4829,7 @@ export async function ensureIntentBranch({ repo, convBranch, intentId, baseBranc
         startSha = depSha;
         continue;
       }
-      const trial = await gitRun(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', startSha, depSha]);
+      const trial = await gitRun(repo, ['-c', 'core.quotepath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', startSha, depSha]);
       if (trial.code === 1) {
         const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
         throw new Error(`目的 ${intentId} 依赖的未合并前置目的分支存在冲突（${depBranch}，冲突文件：${files.slice(0, 10).join('、') || '未知'}），请先合并前置目的。`);
@@ -5007,7 +5033,7 @@ export async function mergeJobToIntent({
     };
   }
 
-  const trial = await gitRun(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', intentHead, jobTip]);
+  const trial = await gitRun(repo, ['-c', 'core.quotepath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', intentHead, jobTip]);
   if (trial.code === 1) {
     const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
     if (jobPath && existsSync(jobPath)) {
@@ -5369,7 +5395,7 @@ export async function mergeIntentToMain({
   }
 
   // 试合并：不动任何工作区；冲突时主仓保持原样，不自动解冲突。
-  const trial = await gitRun(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', head, tip]);
+  const trial = await gitRun(repo, ['-c', 'core.quotepath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', head, tip]);
   if (trial.code === 1) {
     const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
     return { status: 'conflict', files: files.slice(0, 20), count: files.length };
