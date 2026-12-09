@@ -13612,7 +13612,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           }
         }
         const hasUnmergedIntent = intentMergeResults.some(r => !r.status || !['merged', 'nothing'].includes(r.status));
-        if (args.action === 'merge' || !merged.result || !['merged', 'nothing'].includes(merged.result.status) || hasUnmergedIntent) {
+        const canRecoverBrokenClose = args.action === 'close' &&
+          merged.result?.status === 'error' &&
+          merged.result?.reason === 'missing_dot_git' &&
+          merged.result?.ahead === 0;
+        if (args.action === 'merge' || !merged.result || (!['merged', 'nothing'].includes(merged.result.status) && !canRecoverBrokenClose) || hasUnmergedIntent) {
           const notes = [merged.line, ...intentMergeResults.map(r => r.note)].filter(Boolean).join('\n');
           items.push({
             repo: entry.repo,
@@ -13670,12 +13674,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             continue;
           }
         }
-        const closed = await withRepoLock(entry.repo, () => closeWorktree(entry)).catch(error => ({ status: 'error', message: error.message }));
+        const closed = await withRepoLock(entry.repo, () => closeWorktree(entry, { _logger: ctx.logger })).catch(error => ({ status: 'error', message: error.message }));
         if (closed.status === 'closed') {
           saveWorktree(found.key, { ...entry, status: 'closed' });
           pendingLegacyConvCache.delete(pendingLegacyConvKey(entry.repo, entry.branch));
+          mergeHealthStore.clearConversationMerge(owner, entry.repo, [...ids]);
         }
-        items.push({ repo: entry.repo, action: 'close', merge: merged.line || '没有需要合并的提交。', ...closed });
+        items.push({ repo: entry.repo, action: 'close', merge: (canRecoverBrokenClose ? '' : merged.line) || '没有需要合并的提交。', ...closed });
       }
       return { status: 'ok', worktrees: items };
     },
