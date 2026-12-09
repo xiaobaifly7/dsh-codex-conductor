@@ -5108,7 +5108,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const tool = continuation ? 'codex_continue' : 'codex_run';
     if (!verificationOf && !guard.autoResolve) {
       const gateInput = continuation
-        ? { answers: continuation.answers, resolution: continuation.resolution, rerun_after_change: args.rerun_after_change }
+        ? { task: continuation.task ?? originalTask, answers: continuation.answers, resolution: continuation.resolution, rerun_after_change: args.rerun_after_change }
         : { task: originalTask, acceptance: args.acceptance, rerun_after_change: args.rerun_after_change };
       let gateRes;
       try {

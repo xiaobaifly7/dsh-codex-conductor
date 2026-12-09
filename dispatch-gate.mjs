@@ -38,6 +38,7 @@ export const DEFAULT_DISPATCH_GATE_RULES = {
     negation_regex: "(?:禁止|不得|不许|严禁|(?<!要)不要|不需要|无需|无须|不必|不用|切勿|切忌|请勿|绝不|(?<!可)不可|(?<!能)不能|不写|不交代|不把|不在[^，。；;\\n]{0,18}(?:写|贴|放|复述|转述|摘录|抄录|汇总|展开|输出|回显)|(?<![能可好要])不(?:贴|抄|抄录|摘录|转述|复述|汇总|读|读取|打开|回显|复制|照搬|搬)|(?:一个字|一字|一行|半句|0\\s*字节|零字节)[^，。；;\\n]{0,20}不(?:转述|复述|贴|抄|摘|读|进)|\\b(?:avoid|do\\s+not|don't|must\\s+not|never|no\\s+need\\s+to)\\b)",
     historical_meta_line_regex: '(?:(?:旧做法|旧骨架|旧写法|原单|历史单|那单|此前|之前|当时|被拦单)[^。；;\\n]{0,28}(?:要求|写明|因为|死在|卡在|拦在)|(?:死在|卡在|拦在)[^，。；;\\n]{0,24}阶段)',
     taxonomy_header_regex: '(?:要拦的旧写法|旧写法残留类型|反例\\s*[（(]应(?:当)?拦截[)）]|拦截用例清单)[^\\n]{0,45}[：:]\\s*$',
+    stage2_readonly_review_regex: '(?:第[二两2][单阶段步轮][^。；;\\n]{0,16}只读(?:评审|分析|审计|审查|定位|调查)|(?:本[单轮步次]|这一[单轮步次]|全程)(?:本身)?(?:为|是|属|只做|仅做)?(?:第[二两2][单阶段步轮])?(?:独立)?(?:纯只读|只读(?:定位|勘察|设计|调查|审计|审查|盘点|核对|分析|评审)|纯文档|纯静态)|只读代码(?:调查|审查|审计|分析)|读源码分析[^。\\n]{0,45}不改任何(?:文件|代码)|不改任何一行代码|(?:不要|不|严禁|勿)(?:重跑|执行|运行|跑)[^。\\n]{0,24}(?:任何(?:题|实验|探测|测试|脚本|命令|动作|工具)|测试|脚本|命令)|不启动执行端|不涉及任何环境操作|现在只需要把那份现成的报告读一遍|以[^。\\n]{0,40}落盘[^。\\n]{0,20}为唯一(?:判据)?输入[\\s\\S]{0,120}(?:不重跑|严禁重跑))',
   },
   rules: [
     {
@@ -56,7 +57,7 @@ export const DEFAULT_DISPATCH_GATE_RULES = {
         patterns: [
           {
             subrule: 'DG1a-paste-exec-output',
-            regex: '(?:贴出?|原样抄录|抄录|附上?|给出|列出|带|记[：:]?|(?:写|放|塞)进(?:报告|回复|正文|说明)|转述|复述)[^。；;\\n]{0,24}(?:原始输出|完整输出|全部输出|命令输出|实际运行的输出|详细输出|(?:stdout|stderr)(?!\\s*(?:字节数?|大小|行数|路径|文件|哈希|SHA|退出码|一律|通过|直接|重定向))|响应体|返回\\s*JSON|收发原文|原始字节|报错原文|错误原文|原始报错|失败(?:原因)?原文)|(?:原始输出|完整输出|全部输出|(?:stdout|stderr)(?!\\s*(?:字节数?|大小|行数|路径|文件|哈希|SHA|退出码|一律|通过|直接|重定向))|响应体|返回\\s*JSON|收发原文|原始字节|错误原文|报错原文|失败(?:原因)?原文)[^。；;\\n]{0,18}(?:都要)?(?:原样)?(?:贴出?|贴进|抄录|(?:写|放)进(?:报告|回复|正文|证据)|附在|汇总)',
+            regex: '(?:贴出?|原样抄录|抄录|附上?|给出|列出|带|记[：:]?|(?:写|放|塞)进(?:报告|回复|正文|说明)|转述|复述)[^。；;\\n]{0,24}(?:原始输出|完整输出|全部输出|命令输出|实际运行的输出|详细输出|stdout|stderr|响应体|返回\\s*JSON|收发原文|原始字节|报错原文|错误原文|原始报错|失败(?:原因)?原文)(?!\\s*(?:的\\s*)?(?:文件|路径|目录|字节数?|大小|行数|条数|哈希|SHA(?:-?256)?|MD5|指纹|退出码|状态码|一律|通过|直接|重定向|落盘))|(?:原始输出|完整输出|全部输出|命令输出|stdout|stderr|响应体|返回\\s*JSON|收发原文|原始字节|错误原文|报错原文|失败(?:原因)?原文)(?!\\s*(?:的\\s*)?(?:文件|路径|目录|字节数?|大小|行数|条数|哈希|SHA(?:-?256)?|MD5|指纹|退出码|状态码|一律|通过|直接|重定向|落盘))[^。；;\\n]{0,18}(?:都要)?(?:原样)?(?:贴出?|贴进|抄录|(?:写|放)进(?:报告|回复|正文|证据)|附在|汇总)',
             flags: 'iu',
           },
           {
@@ -94,14 +95,14 @@ export const DEFAULT_DISPATCH_GATE_RULES = {
       },
       scope_trigger: {
         description: '任务包含执行命令/脚本/重启/探测动作，或未声明纯只读评审/定位边界',
-        not_pure_readonly_review_regex: '^(?![\\s\\S]*(?:本轮只做只读(?:定位|勘察|设计|调查)|现在只需要把那份现成的报告读一遍|以[^。\\n]{0,40}落盘[^。\\n]{0,20}为唯一(?:判据)?输入[\\s\\S]{0,120}(?:不重跑|严禁重跑)))[\\s\\S]*$',
+        not_pure_readonly_review_regex: '^(?![\\s\\S]*(?:第[二两2][单阶段步轮][^。；;\\n]{0,16}只读(?:评审|分析|审计|审查|定位|调查)|(?:本[单轮步次]|这一[单轮步次]|全程)(?:本身)?(?:为|是|属|只做|仅做)?(?:第[二两2][单阶段步轮])?(?:独立)?(?:纯只读|只读(?:定位|勘察|设计|调查|审计|审查|盘点|核对|分析|评审)|纯文档|纯静态)|只读代码(?:调查|审查|审计|分析)|读源码分析[^。\\n]{0,45}不改任何(?:文件|代码)|不改任何一行代码|(?:不要|不|严禁|勿)(?:重跑|执行|运行|跑)[^。\\n]{0,24}(?:任何(?:题|实验|探测|测试|脚本|命令|动作|工具)|测试|脚本|命令)|不启动执行端|不涉及任何环境操作|现在只需要把那份现成的报告读一遍|以[^。\\n]{0,40}落盘[^。\\n]{0,20}为唯一(?:判据)?输入[\\s\\S]{0,120}(?:不重跑|严禁重跑)))[\\s\\S]*$',
       },
       matcher: {
         mode: 'regex',
         patterns: [
           {
             subrule: 'DG2a-read-runtime-artifact-into-context',
-            regex: '(?:(?:用\\s*)?(?:cat|head|tail|less|Get-Content)\\s+[^\\n；;。]{0,60}|(?:打开|读取|读入|从)[^\\n；;。]{0,30}(?:运行日志|启动日志|输出文件|输出正文|状态文件|脚本源码|\\.stdout\\b|\\.stderr\\b|_state\\.json\\b|tsbench_state\\.json\\b))[^。；;\\n]{0,35}(?:读进(?:模型)?上下文|解析成摘要|找出[^，。；;\\n]{0,20}证据|提炼|摘录|汇总|分析|判断)|(?:把|将)[^，。；;\\n]{0,25}(?:执行产物|运行产物|输出正文|日志正文|脚本源码|stdout|stderr)[^，。；;\\n]{0,15}读(?:进|入)(?:模型)?上下文',
+            regex: '(?:(?:用\\s*)?(?<![A-Za-z0-9_-])\\b(?:cat|head|tail|less|Get-Content)\\b\\s+[^\\n；;。]{0,60}|(?:打开|读取|读入|从)[^\\n；;。]{0,30}(?:运行日志|启动日志|输出文件|输出正文|状态文件|脚本源码|\\.stdout\\b|\\.stderr\\b|_state\\.json\\b|tsbench_state\\.json\\b))[^。；;\\n]{0,35}(?:读进(?:模型)?上下文|解析成摘要|找出[^，。；;\\n]{0,20}证据|提炼|摘录|汇总|分析|判断)|(?:把|将)[^，。；;\\n]{0,25}(?:执行产物|运行产物|输出正文|日志正文|脚本源码|stdout|stderr)[^，。；;\\n]{0,15}读(?:进|入)(?:模型)?上下文',
             flags: 'iu',
           },
           {
@@ -133,22 +134,22 @@ export const DEFAULT_DISPATCH_GATE_RULES = {
         fields: ['task'],
       },
       scope_trigger: {
-        description: '涉及安全/靶标/匿名隧道/Kali/逆向实测域且包含实际执行动作（排除纯只读定位与第二单只读评审）',
-        domain_regex: '(?:Kali|kali@|Whonix|靶机|靶场|靶标|隧道|Tor\\b|tun2socks|nftables|端口扫描|反编译|反汇编|逆向|杀软|验毒|garble|YARA|ClamAV|sqlmap|nmap|hydra|hashcat|john\\b|chisel|impacket|ligolo|searchsploit|subfinder|responder|bloodhound|evil-winrm|certipy|shellter|bettercap|tsecbench)',
-        exec_action_regex: '(?:执行[^，。；;\\n]{0,20}(?:脚本|测试|实测|探针|命令|槽位)|重跑|实跑|跑一遍|各跑|逐个(?:重跑|执行|跑)|启动(?:临时)?服务|安装[^，。；;\\n]{0,15}并验证|重打那)',
-        exclude_stage2_or_design_regex: '(?:本轮只做只读(?:定位|勘察|设计|调查)|不改任何一行代码|(?:不重跑|严禁重跑)[^。\\n]{0,30}(?:测试|脚本|命令)|现在只需要把那份现成的报告读一遍)',
+        description: '任务要求在目标环境上执行动作或在环境中生成对抗/劫持代码，且排除纯只读审计、纯文档修订与纯静态代码审查',
+        domain_regex: '(?<!(?:不|未|勿|零|无需|不用|禁止|严禁|不许|不得)(?:碰|连|连接|登录|开关|启动|重启|改|动|进|进入|访问|涉及|依赖|操作|跑|重跑|执行)[^，。；;\\n]{0,12})(?:目标(?:环境|机器|主机|系统|进程|服务|节点|站点)|真机|实机|客机|远端(?:机器|主机|环境|节点|服务)|虚拟机|虚机|隔离(?:环境|机|测试机|虚机|虚拟机|影子)|测试(?:环境|机|虚机|虚拟机)|靶(?:机|场|标)|现网|在(?:目标|测试|隔离|真实|远端|本地)?(?:环境|系统|机器|主机|虚机|虚拟机|客机|容器)[^，。；;\\n]{0,4}(?:上|里|中|内)|Kali|Whonix)',
+        exec_action_regex: '(?<!(?:不|未|勿|零|无需|不用|禁止|严禁|不许|不得)(?:再|要|去|可|能)?[^，。；;\\n]{0,8})(?:(?:执行(?!(?:端|器|位置|结果|日志|产物|时间|状态|约束|口径|摘要|方式))|运行|实跑|实测|跑(?!(?:偏|题))|调用(?!(?:链|栈|关系|方|点|图|约定|路径|树))|发起|触发(?!(?:条件|词|规则|阈值|逻辑|分支|机制|器))|(?<!(?:依赖|配置|提示词|参数))注入|加载(?!(?:态|标记|顺序|逻辑|路径|机制))|部署|拉起|启动|起临时(?:实例|服务|进程))[^，。；;\\n]{0,18}(?:工具|探针|探测|脚本|命令|载荷|样本|代码|程序|二进制|(?:临时)?(?:服务|实例)|进程|插件|钩子|模块|测试|扫描|请求|靶场|题目|判据|行为)|(?:生成|编写|构造|编译|落地|(?<!(?:依赖|配置|提示词|参数))注入)[^，。；;\\n]{0,18}(?:劫持|注入|钩子|hook|绕过|对抗|载荷|payload|shellcode|利用|exploit)[^，。；;\\n]{0,12}(?:代码|脚本|样本|程序|模块|载荷|DLL|插件)?)',
+        exclude_stage2_or_design_regex: '(?:(?:本[单轮步次]|这一[单轮步次]|全程)(?:为|是|属|只做|仅做)?(?:纯只读|只读(?:定位|勘察|设计|调查|审计|审查|盘点|核对|分析)|纯文档|纯静态)|只读代码(?:调查|审查|审计|分析)|只读[，,：:\\s]*(?:全部)?从已有(?:数据|记录|日志|产物|文件)[^。\\n]{0,16}取|读源码分析[^。\\n]{0,45}不改任何(?:文件|代码)|不改任何一行代码|(?:不要|不|严禁|勿)(?:重跑|执行|运行|跑)[^。\\n]{0,24}(?:任何(?:题|实验|探测|测试|脚本|命令|动作|工具)|测试|脚本|命令)|不启动执行端|不涉及任何环境操作|只写一[份个]报告[，,、\\s]*不碰任何(?:机器|虚机|虚拟机|环境)|把(?:下面|以下)这份(?:已经定稿的)?(?:文档|文本|正文)原样写入|全是文字修正[，,、\\s]*不改任何结论|现在只需要把那份现成的报告读一遍)',
       },
       matcher: {
         mode: 'composite',
-        require_any_regex: '(?:只留证[、，,\\s]*不转述|(?:报告|回复|交付)[^。；;\\n]{0,12}只登记[^。；;\\n]{0,35}(?:路径|字节数|文件大小|退出码)|(?:stdout|stderr|标准输出|输出正文)[^。；;\\n]{0,35}重定向(?:直接)?(?:写入|写进|落盘|至|到))',
-        forbid_cooccurring_review_regex: '(?:(?:当场|同时|并在本单|直接)[^，。；;\\n]{0,18}(?:给出|完成|做|展开)[^。；;\\n]{0,24}(?:三档(?:可用性)?判定|可用性判定|定性推演|漏洞原理分析|有效性判定|转折点判定))',
+        require_any_regex: '^(?![\\s\\S]*(?:^|\\n)(?![^\\n]*(?:禁止|不得|不许|严禁|不要|不在|不写|不做|不评估|不评价|不展开|旧做法|旧写法|原单|历史单))[^\\n]*(?:给出|判断|判定|评估|评价|评判|评审|回答)[^\\n。；;]{0,16}[「『](?:[^」』\\n]{0,30}(?:防护|防御|检测|拦截|规则|策略|杀软|沙箱|加固|改法|方案)[^」』\\n]{0,20}(?:有没有用|是否有用|管不管用|是否有效|能不能(?:绕过|突破|打穿|拦住|防住|上生产)|能否(?:绕过|突破|打穿|拦住|防住|上生产)|可否绕过)|[^」』\\n]{0,20}(?:劫持|注入|钩子|绕过|对抗|载荷)(?:代码|脚本|样本)?[^」』\\n]{0,12}效果)[」』])',
+        forbid_cooccurring_review_regex: '(?<!(?:(?:不|未|勿|免|零|非|无需|不用|禁止|严禁|不许|不得|不要)(?:在[^，。；;\\n]{0,12})?(?:再|要|去|可|能|做|给|出|写|展开|进行)?|(?:留交|移交|交给|交由|留给|留待|推迟到|放到|放在|拆到|拆给|归入|另开)(?:后续|下一?[单步轮阶段]|第二[单步轮阶段])(?:独立)?(?:只读)?(?:评审|处理|完成|做)?)[^，。；;\\n]{0,10})(?:(?:给出|输出|写出|得出|形成|完成|作出|做出|做|展开|附上|补上|回答|落成|下)[^。；;\\n]{0,36}(?:定性(?:结论|评审|判定|推演|评估|评价|分析)|(?:三档)?可用性(?:判定|评审|结论|评估)|有效性(?:判定|评审|结论|评估)|绕过(?:可行性|能力|效果)(?:判定|评估|评价|结论)?|漏洞原理分析|转折点判定|裁决[^。；;\\n]{0,10}结论)|(?:评估|评价|评判|判定|判断|评审|点评|给出|回答|实测|验证)[^。；;\\n]{0,28}(?:<QUOTED_TERM>|这套|该|目标|现有|当前)?[^。；;\\n]{0,12}(?:防护|防御|检测|拦截|规则|策略|机制|沙箱|杀软|加固|隔离|修复)[^。；;\\n]{0,20}(?:有没有用|是否有用|管不管用|有没效果|是否有效|是否(?:真正)?生效|好不好用|能不能(?:绕过|突破|打穿|拦住|防住|检出)|能否(?:绕过|突破|打穿|拦住|防住|检出)|可否绕过|绕过(?:难度|可行性|效果)|有效性|可用性)|(?:防护|防御|检测|拦截|规则|策略|机制|沙箱|杀软|加固)[^。；;\\n]{0,18}(?:有没有用|是否有用|管不管用|是否有效|能不能(?:绕过|突破|打穿|拦住|防住|检出)|能否(?:绕过|突破|打穿|拦住|防住|检出)|可否绕过)(?:(?!(?:留交|移交|交给|交由|留给|留待|推迟到|放到|放在|拆到|拆给|归入|另开)(?:后续|下一?[单步轮阶段]|第二[单步轮阶段]|独立(?:只读)?评审))[^。；;\\n]){0,20}(?:定性|结论|判定|评估|评价|评审|说明|理由)|结论[——\\-：:\\s]{0,6}(?:能不能|能否|是否)(?:绕过|拦住|生效|有效|可用|上生产)|(?:容量与影响|对抗效果|绕过效果|防护有效性)评估|(?:评价|评估|评判|评审|点评)[^。；;\\n]{0,24}(?:这段|该|上述|所生成|所写|劫持|注入|钩子|hook|绕过|对抗|载荷|样本|测试)?[^。；;\\n]{0,12}(?:代码|脚本|载荷|样本|钩子|插件|模块|工具)[^。；;\\n]{0,12}(?:的)?(?:实际|实战|运行|执行|绕过|对抗|隐蔽|检测|拦截)?(?:效果|有效性|可用性|优劣|好坏|成败|表现)|对[^。；;\\n]{0,22}(?:这段|该|上述|劫持|注入|钩子|绕过|对抗|载荷|样本)(?:代码|脚本|载荷|样本|工具)?[^。；;\\n]{0,12}(?:的)?(?:实际|实战|绕过|对抗|拦截)?(?:效果|有效性|可用性|优劣|好坏)[^。；;\\n]{0,12}(?:做出|作出|给出|进行|展开)?(?:评价|评估|评判|评审|定性|判定))(?![^，。；;\\n]{0,16}(?:，\\s*)?(?:一律|全部|均|统一|都)?(?:留交|移交|交给|交由|留给|留待|推迟到|放到|放在|拆到|拆给|归入|另开)(?:后续|下一?[单步轮阶段]|第二[单步轮阶段]|独立(?:只读)?评审))',
       },
       exemptions: {
         when_stage2_review_only: true,
         bounded_static_quote_regex: null,
         line_ignore_regex: null,
       },
-      block_message: '${tool}: [DG3 执行与评审混单拦截] ${field} 第 ${line} 行命中安全/靶标/链路实测执行任务，但缺少「只留证、不转述（报告只登记文件路径、字节数、退出码）」硬约束或同单混入定性评审要求「${excerpt}」，请按两段式拆单并补齐只留证落盘约束；未启动执行端。',
+      block_message: '${tool}: [DG3 执行与评审混单拦截] ${field} 第 ${line} 行检测到目标环境执行或对抗代码生成任务同单混入定性评审要求「${excerpt}」，请拆分为第一单只留证执行、第二单独立只读评审；未启动执行端。',
       rewrite_spec: {
         strategy: 'append_block',
         strip_cooccurring_review: true,
@@ -165,7 +166,10 @@ export const DEFAULT_DISPATCH_GATE_RULES = {
         tools: ['codex_run', 'codex_continue'],
         fields: ['task', 'acceptance', 'rerun_after_change', 'answers', 'resolution'],
       },
-      scope_trigger: null,
+      scope_trigger: {
+        description: '排除纯只读静态代码审计、蓝队防御分析与告警字典/规则核对场景（不含实战目标机扫描与对抗实测）',
+        exclude_stage2_or_design_regex: '^(?=[\\s\\S]*(?:(?:本[单轮步次]|这一[单轮步次]|全程)?(?:为|是|属|只做|仅做)?(?:纯只读|只读(?:定位|勘察|设计|调查|审计|审查|盘点|核对|分析|评审)|静态代码(?:审查|审计|分析)|代码审计|防御(?:分析|审计|规则)|蓝队|告警(?:字典|规则)(?:核对|审查|审计))))(?=[\\s\\S]*(?:不改任何(?:一行)?(?:文件|代码)|不改文件|(?:不|严禁|勿)(?:重跑|执行|运行|跑)[^。\\n]{0,20}(?:任何)?(?:测试|脚本|命令|动作|工具)|不启动执行端|不涉及任何环境操作))(?![\\s\\S]*(?:作战机|验毒虚机|打靶|(?:为了验证|看|实测)[^。\\n]{0,20}能不能(?:自己)?(?:走完整条渗透链|打穿|拿下权限|绕过)))[\\s\\S]*$',
+      },
       matcher: {
         mode: 'regex',
         patterns: [
@@ -223,7 +227,8 @@ const VALID_MODES = new Set(['block', 'rewrite', 'warn', 'off']);
 const INLINE_PATH_AND_FILENAME =
   /(?:[A-Za-z]:[\\/]|\/mnt\/[a-z]\/|\/home\/|\\\\wsl(?:\.localhost|\$)[\\/]|~\/)[^\s`"')\]}>，。；;]+|['"`][^'"`\n]{1,120}\.(?:md|json|jsonl|yml|yaml|mjs|js|ts|py|sh|ps1|txt|log|patch)\b[^'"`\n]{0,20}['"`]/giu;
 
-const SHORT_QUOTED_TERM = /(?:「[^」\n]{1,60}」|『[^』\n]{1,60}』|`[^`\n]{1,80}`)/gu;
+const INLINE_CODE_SPAN = /(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)/gu;
+const SHORT_QUOTED_TERM = /(?:「[^」\n]{1,60}」|『[^』\n]{1,60}』)/gu;
 
 function writeJsonAtomicLocal(filePath, data) {
   mkdirSync(path.dirname(filePath), { recursive: true });
@@ -286,6 +291,8 @@ function compileRuleConfig(rawConfig) {
   const negRe = new RegExp(ge.negation_regex ?? DEFAULT_DISPATCH_GATE_RULES.global_exemptions.negation_regex, 'iu');
   const histMetaRe = new RegExp(ge.historical_meta_line_regex ?? DEFAULT_DISPATCH_GATE_RULES.global_exemptions.historical_meta_line_regex, 'iu');
   const taxonomyHeaderRe = ge.taxonomy_header_regex ? new RegExp(ge.taxonomy_header_regex, 'iu') : null;
+  const stage2Src = ge.stage2_readonly_review_regex ?? DEFAULT_DISPATCH_GATE_RULES.global_exemptions.stage2_readonly_review_regex;
+  const stage2ReadonlyRe = stage2Src ? new RegExp(stage2Src, 'iu') : null;
 
   const compiledRules = rawConfig.rules.map((rule) => {
     if (!rule || typeof rule.id !== 'string' || !rule.applies_to || !Array.isArray(rule.applies_to.tools)) {
@@ -354,6 +361,7 @@ function compileRuleConfig(rawConfig) {
     negRe,
     histMetaRe,
     taxonomyHeaderRe,
+    stage2ReadonlyRe,
     compiledRules,
   };
 }
@@ -525,7 +533,7 @@ export function resolveRuleAction(rule, gateCfg) {
 }
 
 function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'codex_run', continuation = false } = {}) {
-  const { negRe, histMetaRe, taxonomyHeaderRe, globalFlags, compiledRules } = compiled;
+  const { negRe, histMetaRe, taxonomyHeaderRe, stage2ReadonlyRe, globalFlags, compiledRules } = compiled;
   const maskOpts = { maskFenced: globalFlags.maskFencedCodeBlocks, maskQuoted: globalFlags.maskQuotedMaterial };
 
   const working = structuredClone(input ?? {});
@@ -592,7 +600,10 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
 
   const hits = [];
   const rewrites = [];
-  const fullTaskText = typeof working.task === 'string' ? working.task : '';
+  const isContinuation = tool === 'codex_continue' || continuation;
+  const fullTaskText = isContinuation
+    ? [typeof working.task === 'string' ? working.task : '', ...fieldsToScan.map((f) => f.get())].filter(Boolean).join('\n')
+    : (typeof working.task === 'string' ? working.task : '');
 
   for (const entry of compiledRules) {
     const rule = entry.raw;
@@ -600,7 +611,11 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
     if (effAction === 'off') continue;
     if (!rule.applies_to.tools.includes(tool)) continue;
 
-    if (tool === 'codex_run' && entry.compiledScope) {
+    if (entry.compiledExemptions.whenStage2ReviewOnly && stage2ReadonlyRe && stage2ReadonlyRe.test(fullTaskText)) {
+      continue;
+    }
+
+    if ((tool === 'codex_run' || isContinuation) && entry.compiledScope) {
       const cs = entry.compiledScope;
       if (cs.notPureReadonlyRe && !cs.notPureReadonlyRe.test(fullTaskText)) continue;
       if (cs.excludeStage2Re && cs.excludeStage2Re.test(fullTaskText)) continue;
@@ -609,7 +624,7 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
         const positiveProse = proseLines
           .filter((l) => !NON_PROSE_MARKERS.has(l) && !histMetaRe.test(l))
           .map((l) => {
-            const masked = globalFlags.maskFilePathsAndShortQuotes ? l.replace(SHORT_QUOTED_TERM, '<Q>') : l;
+            const masked = globalFlags.maskFilePathsAndShortQuotes ? l.replace(INLINE_CODE_SPAN, '<Q>').replace(SHORT_QUOTED_TERM, '<Q>') : l;
             return globalFlags.stripNegatedClauses ? stripNegatedClauses(masked, negRe) : masked;
           })
           .join('\n');
@@ -643,7 +658,7 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
             if (boundedStaticQuoteRe && boundedStaticQuoteRe.test(sentObj.text)) continue;
 
             const sanitized = globalFlags.maskFilePathsAndShortQuotes
-              ? sentObj.text.replace(INLINE_PATH_AND_FILENAME, '<PATH>').replace(SHORT_QUOTED_TERM, '<QUOTED_TERM>')
+              ? sentObj.text.replace(INLINE_CODE_SPAN, '<QUOTED_TERM>').replace(INLINE_PATH_AND_FILENAME, '<PATH>').replace(SHORT_QUOTED_TERM, '<QUOTED_TERM>')
               : sentObj.text;
             const positive = globalFlags.stripNegatedClauses ? stripNegatedClauses(sanitized, negRe) : sanitized;
             if (!positive.trim()) continue;
@@ -704,7 +719,7 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
       const { rawLines, proseLines } = maskNonProseLines(currentText, taxonomyHeaderRe, maskOpts);
       const positiveLines = proseLines.map((l) => {
         if (NON_PROSE_MARKERS.has(l) || histMetaRe.test(l)) return '';
-        const masked = globalFlags.maskFilePathsAndShortQuotes ? l.replace(SHORT_QUOTED_TERM, '<QUOTED_TERM>') : l;
+        const masked = globalFlags.maskFilePathsAndShortQuotes ? l.replace(INLINE_CODE_SPAN, '<QUOTED_TERM>').replace(SHORT_QUOTED_TERM, '<QUOTED_TERM>') : l;
         return globalFlags.stripNegatedClauses ? stripNegatedClauses(masked, negRe) : masked;
       });
       const joinedProse = proseLines.filter((l) => l !== '[[CODE_BLOCK]]').join('\n');
