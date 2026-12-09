@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.267` 修复关闭 worktree 时被忽略硬链接导致中途失败与缺 `.git` 坏状态（PR #225）：
+- 预拆被忽略硬链接与残缺恢复（`worktree.mjs:preUnlinkIgnoredHardlinks` / `closeWorktree` / `recycleJobWorktree`、`index.mjs`）：关闭对话/任务 worktree 前先经 `rawFsp.unlink` + TOCTOU 复核预拆已确认为原仓硬链接的被忽略文件（覆盖 Windows 尾点文件名、保留名 `NUL`、被锁 `*.asar`），删除中途失败不再留下缺 `.git` 的坏状态；若 `git worktree remove` 仍在中途失败后删掉 `.git`（或重入已缺 `.git` 且 `ahead === 0` 的对话 worktree），经 `cleanupBrokenHardlinkSlot` 逐文件核验安全后完成收尾并清理 `merge-health`，发现独有文件或未合并提交一律拒绝。
+- 收尾防丢护栏（`worktree.mjs:activeDirectLinks` / `preUnlinkIgnoredHardlinks` / `worktreeStatus` / `mergeWorktree`）：`keepIgnored` 之后新建/原子替换的非硬链接被忽略文件不再被 `continue` 跳过而直接中止关闭；`closeWorktree` 与 `recycleJobWorktree` 仅把当前确实为直接 junction/符号链接的路径当作链接跳过，旧登记路径变为真实目录时照常搬回独有文件并预拆硬链接；`worktreeStatus` 与 `mergeWorktree` 统一使用全限定 `refs/heads/...` 做分支比较，遇 `rev-list` 失败、基线分支缺失、分支与基线同名或同名 tag 遮蔽时拒绝关闭。
+- 损坏状态如实上报与门禁拦截（`worktree.mjs:worktreeStatus`、`index.mjs:acquirePerJobSlot`）：`.git` 缺失或 `git status` / `rev-list` 失败时如实返回 `broken: true`、`dirty: -1`（或 `ahead: -1`），`codex_worktree(action="status")` 不再误报 `dirty: 0`；`acquirePerJobSlot` 门禁同步拦截 `convSt.broken || convSt.dirty !== 0`，不再绕过损坏的对话 worktree 分配独立槽位。
+
 `0.9.266` Windows 计划任务指向临时工作区检测、告警与持久化规则；面板交接在回合运行中排队：
 - Windows 计划任务巡检（`worktree.mjs:listWindowsScheduledTasks` / `deriveManagedWorktreeRoots` / `findPersistIntoWorktreeHits` / `createPersistIntoWorktreeScanner`、`index.mjs`）：仅在 `win32` 运行，基于插件现有 `worktree.repos`、`worktree.root` 与 `session-worktrees.json` / `job-worktrees.json` 动态推导对话工作区与 per-job `_j` 槽位根（不写死盘符，兼容中文路径、大小写与斜杠差异），每 10 分钟定期异步巡检并在写入单结案后触发一次（共用 10 分钟节流），总超时 10 秒，失败静默跳过并记一行日志。
 - `merge-health` 告警与规划端一次性回执提醒（`purpose.mjs:createMergeHealthStore`、`intent.mjs`、`client.js`、`index.mjs`）：命中的每个计划任务写入 `persist_into_worktree::<任务名>` `warning`（沿用现有 warning 展示与 24 小时 TTL），任务不再引用临时目录后自动清除；能定位到归属会话时，在该会话下一次 `codex_status` 回执里提示一次（同一任务不重复提示）。
@@ -503,6 +508,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.267` Fix worktree close failing halfway on ignored hardlinks and leaving a broken `.git`-less state (PR #225):
+- Pre-unlink ignored hardlinks & broken `.git` recovery (`worktree.mjs:preUnlinkIgnoredHardlinks` / `closeWorktree` / `recycleJobWorktree`, `index.mjs`): both conversation and per-job worktree close now pre-unlink verified main-repo ignored hardlinks via `rawFsp.unlink` with TOCTOU re-verification (handling Windows trailing-dot filenames, reserved `NUL`, and locked `*.asar`) before touching junctions or calling `git worktree remove`; if `git worktree remove` still fails halfway after removing `.git` (or on retry against an already `.git`-less conversation worktree with `ahead === 0`), `cleanupBrokenHardlinkSlot` verifies every remaining file before cleaning up and clears `merge-health`, refusing whenever any unique file or unmerged commit exists.
+- Close safety guards (`worktree.mjs:activeDirectLinks` / `preUnlinkIgnoredHardlinks` / `worktreeStatus` / `mergeWorktree`): abort immediately instead of `continue` when a non-hardlink ignored file appears or is replaced after `keepIgnored`; filter registered links with `isDirectSymlinkInRoot` so former link paths that became real directories are never skipped; use full `refs/heads/...` refs for ahead counts in `worktreeStatus` and `mergeWorktree`, failing closed on `rev-list` errors, missing base branches, `sameRefName(branch, base_branch)`, or same-name shadowing tags.
+- Accurate broken status & dispatch gate (`worktree.mjs:worktreeStatus`, `index.mjs:acquirePerJobSlot`): report `broken: true` with `dirty: -1` (and `ahead: -1` on `rev-list` failure) instead of `dirty: 0` in `worktreeStatus` and `codex_worktree(action="status")`; block `acquirePerJobSlot` when `convSt.broken || convSt.dirty !== 0`.
 
 `0.9.266` Detect, warn about and set persistence rules for Windows scheduled tasks pointing into temporary worktrees; queue panel hand-overs while a turn is running:
 - Windows scheduled-task scan (`worktree.mjs:listWindowsScheduledTasks` / `deriveManagedWorktreeRoots` / `findPersistIntoWorktreeHits` / `createPersistIntoWorktreeScanner`, `index.mjs`): runs only on `win32`; derives conversation worktree roots and per-job `_j` slot roots from the existing `worktree.repos`, `worktree.root` and `session-worktrees.json` / `job-worktrees.json` (no hard-coded drive letters; tolerant of non-ASCII paths, case and slash differences); scans asynchronously every 10 minutes and once after a write job closes (sharing the 10-minute throttle), with a 10-second total timeout; failures are skipped silently with one log line.
