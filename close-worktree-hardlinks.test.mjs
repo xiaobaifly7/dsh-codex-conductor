@@ -7,7 +7,7 @@ import path from 'node:path';
 
 import { apply } from './index.mjs';
 import {
-  closeWorktree, gitRun, mergeWorktree, openWorktree, rawFs, rawFsp, worktreeStatus,
+  acquireJobWorktree, closeWorktree, gitRun, mergeWorktree, openWorktree, rawFs, rawFsp, recycleJobWorktree, worktreeStatus,
 } from './worktree.mjs';
 
 const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-close-wt-hardlink-')));
@@ -236,4 +236,215 @@ test('worktreeStatus, mergeWorktree, and codex_worktree(action=close) handle an 
   assert.equal(existsSync(convAhead.path), true, 'broken worktree dir with unmerged commits must NOT be deleted');
   const branchStillThere = git(rootAhead, 'branch', '--list', convAhead.branch).trim();
   assert.ok(branchStillThere.includes(convAhead.branch), 'unmerged conv branch must NOT be deleted');
+});
+
+test('Review225 #1: preUnlinkIgnoredHardlinks aborts instead of deleting a unique/replaced ignored file created after keepIgnored', async () => {
+  const root = makeRepo('r225-non-hardlink-ignored');
+  const conv = await openWorktree({ repo: root, owner: 'session-r2250001-0000', maxUntracked: 10 });
+  const freshUnique = path.join(conv.path, '50-vm-template', 'opsec-mcp', 'late-unique.bin');
+  const replacedBin = path.join(conv.path, '50-vm-template', 'opsec-mcp', 'blob.bin');
+
+  // Inject a unique ignored file AND atomically replace an existing ignored hardlink right when preUnlink runs ls-files
+  let injected = false;
+  const raceGitRun = async (dir, args, opts) => {
+    if (!injected && args[0] === 'ls-files' && args.includes('--ignored') && !args.includes('--directory')) {
+      injected = true;
+      writeFileSync(freshUnique, 'must-not-be-lost-unique\n');
+      rmSync(replacedBin, { force: true });
+      writeFileSync(replacedBin, 'must-not-be-lost-replaced\n');
+    }
+    return gitRun(dir, args, opts);
+  };
+
+  const res = await closeWorktree(
+    { repo: root, ...conv },
+    { _gitRun: raceGitRun, _rawFs: rawFs, _rawFsp: rawFsp, _logger: { warn() {} } },
+  );
+  assert.equal(injected, true, 'race hook must have injected unique ignored files');
+  assert.equal(res.status, 'error', `closeWorktree must abort when non-hardlink ignored file appears after keepIgnored, got: ${JSON.stringify(res)}`);
+  assert.equal(existsSync(freshUnique), true, 'late unique ignored file MUST NOT be deleted');
+  assert.equal(readFileSync(freshUnique, 'utf8'), 'must-not-be-lost-unique\n');
+  assert.equal(existsSync(replacedBin), true, 'atomically replaced ignored file MUST NOT be deleted');
+  assert.equal(readFileSync(replacedBin, 'utf8'), 'must-not-be-lost-replaced\n');
+  assert.equal(existsSync(path.join(conv.path, '.git')), true, '.git must stay intact on pre-unlink abort');
+  assert.equal(lstatSync(path.join(conv.path, 'vm')).isSymbolicLink(), true, 'junction must stay intact on pre-unlink abort');
+});
+
+test('Review225 #2: closeWorktree and recycleJobWorktree do not skip files when a registered link path became a real directory', async () => {
+  // Sub-case A: closeWorktree with registered link `vm` replaced by a real dir containing a unique ignored file (and trailing-dot hardlink on win32)
+  const root1 = makeRepo('r225-stale-link-realdir-conv');
+  const dotInVmRepo = path.join(root1, 'vm', 'nested.bak-1.');
+  if (process.platform === 'win32') {
+    writeFileSync(extPath(dotInVmRepo), 'vm-trailing-dot\n');
+    cleanupExtendedFiles.push(dotInVmRepo);
+  }
+  const conv1 = await openWorktree({ repo: root1, owner: 'session-r2250002-0000', maxUntracked: 10 });
+  assert.ok(conv1.links.includes('vm'), 'sanity: vm is registered in conv1.links');
+
+  // Replace junction `vm` with a real directory holding a unique ignored file and (on win32) a trailing-dot hardlink
+  rmSync(path.join(conv1.path, 'vm'), { recursive: true, force: true });
+  mkdirSync(path.join(conv1.path, 'vm'), { recursive: true });
+  writeFileSync(path.join(conv1.path, 'vm', 'unique-in-realdir.txt'), 'unique-from-conv-realdir\n');
+  if (process.platform === 'win32') {
+    const dotInVmWt = path.join(conv1.path, 'vm', 'nested.bak-1.');
+    cleanupExtendedFiles.push(dotInVmWt);
+    rawFs.linkSync(extPath(dotInVmRepo), extPath(dotInVmWt));
+  }
+
+  const closed1 = await closeWorktree({ repo: root1, ...conv1 }, { _logger: { warn() {} } });
+  assert.equal(closed1.status, 'closed', `closeWorktree should handle realdir at former link path cleanly, got: ${JSON.stringify(closed1)}`);
+  assert.equal(existsSync(path.join(root1, 'vm', 'unique-in-realdir.txt')), true, 'unique ignored file inside former-link realdir MUST be moved back to main repo, not deleted');
+  assert.equal(readFileSync(path.join(root1, 'vm', 'unique-in-realdir.txt'), 'utf8'), 'unique-from-conv-realdir\n');
+  assert.equal(existsSync(conv1.path), false, 'conv worktree dir must be fully removed');
+
+  // Sub-case B: recycleJobWorktree(remove=true) with registered link `vm` replaced by a real dir containing a unique ignored file
+  const root2 = makeRepo('r225-stale-link-realdir-slot');
+  const conv2 = await openWorktree({ repo: root2, owner: 'session-r2250003-0000', maxUntracked: 10 });
+  const slot2 = await acquireJobWorktree({
+    repo: root2, convBranch: conv2.branch, jobBranch: 'job/r2250003/j1', existingSlots: [],
+  });
+  assert.ok(slot2.links.includes('vm'), 'sanity: vm is registered in slot2.links');
+  rmSync(path.join(slot2.path, 'vm'), { recursive: true, force: true });
+  mkdirSync(path.join(slot2.path, 'vm'), { recursive: true });
+  writeFileSync(path.join(slot2.path, 'vm', 'slot-unique.txt'), 'unique-from-slot-realdir\n');
+
+  const rem2 = await recycleJobWorktree({
+    repo: root2, slotPath: slot2.path, convPath: conv2.path, convBranch: conv2.branch, jobBranch: slot2.branch,
+    links: slot2.links, remove: true, _logger: { warn() {} },
+  });
+  assert.equal(rem2.status, 'removed', `recycleJobWorktree should move back unique file from former-link realdir and remove cleanly, got: ${JSON.stringify(rem2)}`);
+  assert.equal(existsSync(path.join(root2, 'vm', 'slot-unique.txt')), true, 'unique ignored file inside former-link realdir in slot MUST be moved back to main repo');
+  assert.equal(readFileSync(path.join(root2, 'vm', 'slot-unique.txt'), 'utf8'), 'unique-from-slot-realdir\n');
+});
+
+test('Review225 #3: worktreeStatus/mergeWorktree/closeWorktree fail-closed on rev-list error, use full refs/heads against same-name tag, and guard sameRefName', async () => {
+  // Sub-case A: missing base_branch / rev-list failure must mark broken and refuse close
+  const rootA = makeRepo('r225-revlist-fail');
+  const convA = await openWorktree({ repo: rootA, owner: 'session-r2250004-0000', maxUntracked: 10 });
+  writeFileSync(path.join(convA.path, 'unmerged-a.txt'), 'keep-me\n');
+  commitAll(convA.path, 'unmerged commit A');
+  const entryMissingBase = { repo: rootA, ...convA, base_branch: 'deleted-base-branch' };
+
+  const stA = await worktreeStatus(entryMissingBase);
+  assert.equal(stA.broken, true, `missing base branch must mark worktreeStatus broken, got: ${JSON.stringify(stA)}`);
+  assert.equal(stA.ahead, -1, `rev-list failure must report ahead=-1 (not 0), got: ${JSON.stringify(stA)}`);
+  const closeA = await closeWorktree(entryMissingBase, { _logger: { warn() {} } });
+  assert.equal(closeA.status, 'error', `closeWorktree must refuse when rev-list fails, got: ${JSON.stringify(closeA)}`);
+  assert.equal(existsSync(convA.path), true, 'worktree with unmerged commit must NOT be deleted when rev-list fails');
+
+  // Sub-case B: same-name tag `main` pointing at conv branch tip must NOT fool ahead calculation into 0
+  const rootB = makeRepo('r225-tag-shadow');
+  const convB = await openWorktree({ repo: rootB, owner: 'session-r2250005-0000', maxUntracked: 10 });
+  writeFileSync(path.join(convB.path, 'unmerged-b.txt'), 'important-unmerged\n');
+  commitAll(convB.path, 'unmerged commit B');
+  // Create a tag literally named `main` pointing at the conv branch tip!
+  git(rootB, 'tag', 'main', `refs/heads/${convB.branch}`);
+
+  const stB = await worktreeStatus({ repo: rootB, ...convB });
+  assert.equal(stB.ahead, 1, `same-name tag main must NOT mask unmerged commit (expected ahead=1), got: ${JSON.stringify(stB)}`);
+  const closeB = await closeWorktree({ repo: rootB, ...convB }, { _logger: { warn() {} } });
+  assert.equal(closeB.status, 'blocked', `closeWorktree must block with not_merged despite shadowing tag, got: ${JSON.stringify(closeB)}`);
+  assert.equal(closeB.reason, 'not_merged');
+  assert.equal(existsSync(convB.path), true, 'unmerged worktree must NOT be deleted when a tag shadows base_branch');
+
+  // Also verify mergeWorktree missing-.git path uses refs/heads/... and reports ahead=1 despite shadowing tag
+  rmSync(path.join(convB.path, '.git'), { force: true });
+  const mrB = await mergeWorktree({ repo: rootB, ...convB });
+  assert.equal(mrB.status, 'error');
+  assert.equal(mrB.reason, 'missing_dot_git');
+  assert.equal(mrB.ahead, 1, `mergeWorktree missing_dot_git must compute ahead=1 via refs/heads, got: ${JSON.stringify(mrB)}`);
+
+  // Sub-case C: sameRefName(branch, base_branch) guardrail on broken .git-less close
+  const rootC = makeRepo('r225-same-ref-guard');
+  const convC = await openWorktree({ repo: rootC, owner: 'session-r2250006-0000', maxUntracked: 10 });
+  rmSync(path.join(convC.path, '.git'), { force: true });
+  const closeSame = await closeWorktree(
+    { repo: rootC, ...convC, branch: 'main', base_branch: 'main' },
+    { _logger: { warn() {} } },
+  );
+  assert.equal(closeSame.status, 'error', `sameRefName(branch, base_branch) must refuse broken close, got: ${JSON.stringify(closeSame)}`);
+  assert.equal(closeSame.reason, 'invalid_branch');
+  assert.equal(existsSync(convC.path), true, 'directory must stay untouched when branch === base_branch');
+});
+
+test('Review225 #4: broken worktreeStatus reports dirty=-1, codex_worktree(status) hides dirty=0, and per-job gate blocks broken conv_wt', async () => {
+  const root = makeRepo('r225-broken-dirty-gate');
+  const conv = await openWorktree({ repo: root, owner: 'session-r2250007-0000', maxUntracked: 10 });
+  rmSync(path.join(conv.path, '.git'), { force: true });
+
+  // 1. worktreeStatus must report dirty: -1 (not 0)
+  const st = await worktreeStatus({ repo: root, ...conv });
+  assert.equal(st.broken, true);
+  assert.equal(st.reason, 'missing_dot_git');
+  assert.equal(st.dirty, -1, `broken worktreeStatus must report dirty=-1 (not 0), got: ${JSON.stringify(st)}`);
+
+  // 2. codex_worktree(action="status") must NOT report dirty: 0, AND codex_run per-job transition gate must NOT allocate a _j/1 slot
+  const stateDir = path.join(tmp, 'r225-broken-gate-state');
+  mkdirSync(stateDir, { recursive: true });
+  const sessionId = 'session-r2250007-0000';
+  const key = `${sessionId}::${root.replace(/\\/g, '/').toLowerCase()}`;
+  writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({
+    [key]: { status: 'open', repo: root, ...conv },
+  }, null, 2));
+
+  const tools = new Map();
+  const dispatchedCwds = [];
+  const sessionObj = { id: sessionId, cwd: root, log: [] };
+  const services = {
+    tools: { register: (t) => { tools.set(t.name, t); return () => tools.delete(t.name); }, guard: () => () => {} },
+    systemPrompt: { section: () => () => {} },
+    settings: { register: () => () => {} },
+    connection: { requestRejection: () => undefined },
+    sessions: { get: (id) => (id === sessionId ? sessionObj : undefined), list: () => [sessionObj] },
+    agents: { get: (id) => (id === sessionId ? { id, status: 'idle', session: sessionObj } : undefined), list: () => [{ id: sessionId, status: 'idle', session: sessionObj }] },
+    sessionQuery: { readSession: async () => ({ events: [] }), listSessions: async () => [{ header: { id: sessionId, cwd: root, createdAt: Date.now() } }] },
+  };
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    tools: services.tools,
+    get: (name) => services[name],
+    inject: () => {},
+    on: () => () => {},
+    effect: () => {},
+  };
+  const runStub = async (_cfg, argv, opts) => {
+    if (argv[0] === 'list') return { jobs: [], total: 0 };
+    if (argv[0] === 'start') {
+      const idx = argv.indexOf('--cwd');
+      dispatchedCwds.push(idx >= 0 ? argv[idx + 1] : '');
+      return { job_id: 'R225-1', status: 'running', execution_status: 'running' };
+    }
+    return { status: 'ok' };
+  };
+  apply(ctx, {
+    stateDir,
+    workspaces: [root],
+    worktree: { repos: [root], perJob: true },
+    autoVerify: 'off',
+    closeoutGuard: false,
+    taskBriefGuard: 'off',
+    dispatchConsistency: false,
+    convergenceGuard: false,
+    waitSeconds: 0,
+  }, runStub);
+
+  const wtTool = tools.get('codex_worktree');
+  const statusOut = await wtTool.execute({ action: 'status', repo: root }, { agent: { id: sessionId, cwd: root, session: sessionObj } });
+  const statusItem = statusOut.worktrees?.[0];
+  assert.equal(statusItem?.broken, true, `codex_worktree(status) must surface broken=true, got: ${JSON.stringify(statusOut)}`);
+  assert.equal(statusItem?.dirty, -1, `codex_worktree(status) must report dirty=-1 (not 0), got: ${JSON.stringify(statusOut)}`);
+
+  const runTool = tools.get('codex_run');
+  await runTool.execute({
+    task: 'Modify 10-before.txt safely',
+    cwd: root,
+    write: true,
+    scope: ['10-before.txt'],
+    acceptance: ['10-before.txt updated'],
+  }, { agent: { id: sessionId, cwd: root, session: sessionObj } });
+
+  const jobWtFile = path.join(stateDir, 'job-worktrees.json');
+  const slots = existsSync(jobWtFile) ? Object.values(JSON.parse(readFileSync(jobWtFile, 'utf8')).slots ?? {}) : [];
+  assert.equal(dispatchedCwds.length, 1, `codex_run must reach dispatch (not fail early), got dispatchedCwds=${JSON.stringify(dispatchedCwds)}`);
+  assert.equal(slots.length, 0, `per-job gate must NOT allocate a _j slot when conv_wt is broken, got slots: ${JSON.stringify(slots)} dispatchedCwds: ${JSON.stringify(dispatchedCwds)}`);
 });

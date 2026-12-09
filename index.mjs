@@ -9226,8 +9226,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 平滑在线过渡（设计 2.12）：仅对旧 conv 分支路径检查 conv_wt 脏/旧模式在跑；
     // 带 intent_id 的目的分支路径不依赖 conv_wt，不受 conv_wt 状态影响。
     if (!useIntentBranch && !explicitReuseTarget && !maybeParentRetained && !checkoutExistingBranch) {
-      const convSt = await worktreeStatus(convEntry).catch(() => ({ exists: true, dirty: 0, merging: false }));
-      if (!convSt.exists || convSt.merging || convSt.dirty > 0) return null;
+      const convSt = await worktreeStatus(convEntry).catch(() => ({ exists: true, broken: true, dirty: -1, merging: false }));
+      if (!convSt.exists || convSt.broken || convSt.merging || convSt.dirty !== 0) return null;
       const runningRes = await listAllRunnerJobs({ status: 'running' }, signal, { limit: 100 });
       const legacyRunning = runningRes.jobs.some(job =>
         (job.execution_status ?? job.status) === 'running' &&
