@@ -86,6 +86,8 @@ for (const reason of ['cancellation', 'timeout']) test(`268: unconfirmed ${reaso
   }
   await result.cleanup_done;
   assert.equal(readFileSync(output, 'utf8'), 'original');
+  assert.equal(typeof result.draft_path, 'string');
+  assert.equal(readFileSync(result.draft_path, 'utf8'), 'late surviving process write');
   const next = geminiWrite(cfg, { ...args(h.cwd), overwrite: true }, conductor, h.options, h.launch);
   await new Promise(setImmediate);
   writeFileSync(output, 'next completed result');

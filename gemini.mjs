@@ -404,6 +404,20 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
     files_changed: [], write_paths: [], unattributed_changes: [], rolled_back: false, attempts: 0, attempt_chars: [],
     reused_draft: false, stdout_bytes: 0, event_count: 0, event_types: {}, last_event_type: null,
     last_progress_s: 0, timeout_kind: null };
+  const saveDraft = () => {
+    if (draft !== undefined) try {
+      if (!stateDirectory) throw new Error('LOCALAPPDATA 未设置，无法保存失败稿');
+      const directory = path.join(stateDirectory, 'gemini-drafts');
+      mkdirSync(directory, { recursive: true });
+      const name = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.md`;
+      const file = path.join(directory, name);
+      writeFileSync(file, draft, { flag: 'wx' });
+      value.draft_path = file;
+      for (const old of readdirSync(directory).filter((entry) => entry.endsWith('.md') && entry !== name).sort().slice(0, -(DRAFT_LIMIT - 1))) {
+        unlinkSync(path.join(directory, old));
+      }
+    } catch (draftError) { value.draft_error = `保存或清理失败稿失败：${draftError.message}`; }
+  };
   try {
     if (typeof args?.prompt !== 'string' || args.prompt.trim().length < 10) throw new Error('prompt 必须是至少 10 个字符的写作要求');
     for (const key of ['cwd', 'output', 'model']) if ((key !== 'model' || args[key] !== undefined) &&
@@ -553,6 +567,15 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
           value.recovery_pending = { output: value.output, restore_to: original === null ? 'absent' : 'original_content' };
           const recovery = run.cleanup_done.then(async () => {
             try {
+              if (lstatSync(value.output, { throwIfNoEntry: false })?.isFile() && normPath(realPath(value.output)) === outputKey) {
+                const written = readFileSync(value.output);
+                if (original === null || !written.equals(original)) {
+                  draft = header + (header ? written.toString('utf8').replace(MODEL_FRONTMATTER, '') : written.toString('utf8'));
+                  saveDraft();
+                }
+              }
+            } catch (error) { value.draft_error = `读取失败稿失败：${error.message}`; }
+            try {
               restoreOutput();
               value.rolled_back = true;
               value.cleanup_pending = false;
@@ -648,18 +671,7 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
         value.before_rollback[key] = value[key];
         delete value[key];
       }
-      if (draft !== undefined) try {
-        if (!stateDirectory) throw new Error('LOCALAPPDATA 未设置，无法保存失败稿');
-        const directory = path.join(stateDirectory, 'gemini-drafts');
-        mkdirSync(directory, { recursive: true });
-        const name = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.md`;
-        const file = path.join(directory, name);
-        writeFileSync(file, draft, { flag: 'wx' });
-        value.draft_path = file;
-        for (const old of readdirSync(directory).filter((entry) => entry.endsWith('.md') && entry !== name).sort().slice(0, -(DRAFT_LIMIT - 1))) {
-          unlinkSync(path.join(directory, old));
-        }
-      } catch (draftError) { value.draft_error = `保存或清理失败稿失败：${draftError.message}`; }
+      saveDraft();
       try { restoreOutput(); value.rolled_back = true; }
       catch (restoreError) { message = `恢复 output 失败：${restoreError.message}；${message}`; }
       try { value.target_exists = !!lstatSync(value.output, { throwIfNoEntry: false }); }
