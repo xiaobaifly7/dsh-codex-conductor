@@ -2832,6 +2832,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 进程内互斥表（lockKey -> in-flight Promise）：防止同一目的并发派出多张自动解冲突写单，
   // 并将 onAutoResolveJobFailed 纳入同一临界区避免迟到失败事件与重试派单竞态。
   const inFlightAutoResolves = new Map();
+  const dispatchingAutoResolveJobs = new Set();
   const NON_WORKING_INTENT_STATES = new Set(['done', 'ready_to_merge', 'dropped']);
   // 安全检查（旧 conv/<tag> 分支未完时不强切按目的走）：
   // 1. 首次创建目的分支 intent/<conv>/<I> 时，ensureIntentBranch（worktree.mjs）在无未合并前置依赖时
@@ -7785,7 +7786,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       // 取消未确认时撤掉等待，免得吞掉任务之后真正结束时的通知。
       const stop = new AbortController();
       const settled = bg?.jobs.wait(bg.id, CANCEL_SETTLE_MS, bg.owner, stop.signal).catch(() => {});
-      const value = await conductor.cancel(args.job_id);
+      let value;
+      try {
+        value = await conductor.cancel(args.job_id);
+      } catch (error) {
+        stop.abort();
+        throw error;
+      }
       const unconfirmed = cancelUnconfirmed(value);
       if (unconfirmed) stop.abort();
       await settled;
@@ -12214,17 +12221,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       message: shortMsg,
     }, shortMsg);
     if (!notifiedAt) {
-      const deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
+      let deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
       if (!deliveredToOwner) {
-        await notifyPlannerAutoResolveBlocked({
+        const notice = await notifyPlannerAutoResolveBlocked({
           owner: latestOwner,
           intentId: cid,
           intentTag: intentObj?.tag || '',
           files: cleanFiles,
           message: `[codex-conductor] ${fullLine}`,
         });
+        deliveredToOwner = notice?.delivered === true;
       }
-      if (conflictKey) {
+      if (conflictKey && deliveredToOwner) {
         autoResolveStore.markNotified({ repo: entry.repo, convBranch: entry.branch, intentId: cid, conflictKey });
       }
     }
@@ -12255,12 +12263,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         try {
           mkdirSync(stateDirectory, { recursive: true });
           writeFileSync(tmpFile, JSON.stringify({ sessionId: targetSessionId, message, whenRunning: 'queue' }), { flag: 'wx' });
-          renameSync(tmpFile, targetFile);
+          fs.renameSync(tmpFile, targetFile);
           return { delivered: true, via: 'send-request' };
         } catch (error) {
           ctx.logger?.warn?.(`[codex-conductor] 写入 send-request.json 通知规划器失败（${targetSessionId}）：${errorText(error)}`);
         } finally {
-          rmSync(tmpFile, { force: true });
+          try { fs.rmSync(tmpFile, { force: true }); }
+          catch (error) { ctx.logger?.warn?.(`[codex-conductor] 清理通知临时文件失败：${errorText(error)}`); }
         }
       }
     }
@@ -12410,6 +12419,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const baseLabel = contradictionLabelFor(effectiveKind);
         const reason = contradictionReasonFor(effectiveKind);
         const detail = existingRec.last_failure || '';
+        if (!existingRec.notified_at) {
+          await recordAutoResolveContradiction({
+            owner, entry, cid, intentBranch, intentObj, conflictKey, cleanFiles, detail, kind: effectiveKind,
+            deliveredInReceipt, execAgent, signal,
+          });
+        }
         const shownFiles = cleanFiles.length ? cleanFiles.join('、') : '未知';
         const waitLine = `目的 ${cid}（${intentBranch}）仍处于“等你”（${baseLabel}；冲突文件：${shownFiles}${detail ? `；详情：${detail}` : ''}），原话未新增补充前不再重复派单。`;
         return {
@@ -12470,9 +12485,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         message: exhaustedLine,
       }, exhaustedLine);
       if (!exhaustedRec?.notified_at) {
-        const deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
+        let deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
         if (!deliveredToOwner) {
-          await notifyPlannerAutoResolveExhausted({
+          const notice = await notifyPlannerAutoResolveExhausted({
             owner,
             intentId: cid,
             intentTag: intentObj?.tag || '',
@@ -12480,8 +12495,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             attempts: shownAttempts,
             failureReason: finalReason,
           });
+          deliveredToOwner = notice?.delivered === true;
         }
-        autoResolveStore.markNotified({ repo: entry.repo, convBranch: entry.branch, intentId: cid, conflictKey });
+        if (deliveredToOwner) {
+          autoResolveStore.markNotified({ repo: entry.repo, convBranch: entry.branch, intentId: cid, conflictKey });
+        }
       }
       return {
         status: 'exhausted',
@@ -12668,6 +12686,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const recordOnStart = (started) => {
       if (!started?.job_id || unknownState(started) || recordedJobId) return;
       recordedJobId = started.job_id;
+      dispatchingAutoResolveJobs.add(recordedJobId);
       const recordedInitialBase = started?.context?.routing?.verification_base
         || started?.context?.routing?.worktree_base
         || intentHeadBefore
@@ -12735,6 +12754,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         message: fallbackLine,
       }, fallbackLine);
       return { status: 'dispatch_failed', error: errMsg, line: fallbackLine };
+    } finally {
+      dispatchingAutoResolveJobs.delete(recordedJobId);
     }
   }
   async function attemptAutoResolveConflict({
@@ -12793,6 +12814,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ? routing.auto_resolve_conflict_key.trim()
       : null;
     const lockKey = `${realPathKey(entry.repo)}::${entry.branch}::${cid}`;
+    const pendingDispatch = inFlightAutoResolves.get(lockKey);
+    if (pendingDispatch && dispatchingAutoResolveJobs.has(job.job_id)) {
+      // 内联结算不能等待正在等待它的派单；出锁后仍由本函数串行处理失败。
+      void pendingDispatch.catch(() => {}).then(() => disposed ? null : onAutoResolveJobFailed(owner, job, {
+        failureReason, contradiction, signal, execAgent, deliveredInReceipt: false,
+      })).catch(error => ctx.logger?.warn?.(`[codex-conductor] 延后处理自动解冲突失败：${errorText(error)}`));
+      return null;
+    }
     // 纳入与 attemptAutoResolveConflict 相同的 inFlightAutoResolves 临界区，串行化状态迁移并防过期事件覆写新单。
     while (inFlightAutoResolves.has(lockKey)) {
       await inFlightAutoResolves.get(lockKey).catch(() => {});

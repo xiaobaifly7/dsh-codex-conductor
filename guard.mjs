@@ -5,8 +5,8 @@ import { fileURLToPath } from 'node:url';
 const reloadQuery = new URL(import.meta.url).search;
 const { getRawFs } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const currentFs = () => getRawFs?.().fs ?? nodeFs;
-const realpathSync = (...args) => currentFs().realpathSync(...args);
-const statSync = (...args) => currentFs().statSync(...args);
+const rawRealpathSync = (...args) => currentFs().realpathSync(...args);
+const rawStatSync = (...args) => currentFs().statSync(...args);
 
 export function wslPath(p) {
   const m = /^([A-Za-z]):[\\/](.*)$/.exec(p);
@@ -819,17 +819,17 @@ export function readPath(file, cwd = '') {
   if (!absolute) return '';
   const native = process.platform === 'win32'
     ? absolute.replace(/^\/mnt\/([a-z])(?=\/|$)/i, (_, drive) => `${drive}:`) : absolute;
-  try { return normPath(realpathSync(native)); } catch { return normPath(absolute); }
+  try { return normPath(rawRealpathSync(native)); } catch { return normPath(absolute); }
 }
 
 // bili 0.1.216 uses os.tmpdir(), a sanitized block/range ID and crypto.randomUUID().
 function biliDecompressFile(file) {
   const native = process.platform === 'win32' ? file : file.replace(/^([a-z]):(?=\/|$)/i, '/mnt/$1');
   try {
-    const resolved = realpathSync(native);
-    return normPath(path.dirname(resolved)) === normPath(realpathSync(tmpdir())) &&
+    const resolved = rawRealpathSync(native);
+    return normPath(path.dirname(resolved)) === normPath(rawRealpathSync(tmpdir())) &&
       /^acp-decompress-[a-zA-Z0-9_-]+-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.txt$/.test(path.basename(resolved)) &&
-      statSync(resolved).isFile();
+      rawStatSync(resolved).isFile();
   } catch { return false; }
 }
 
@@ -1014,7 +1014,7 @@ function obsidianVaultRoot(allow) {
     let root = '';
     for (let ancestor = file; ancestor && ancestor !== '.'; ancestor = path.posix.dirname(ancestor)) {
       const native = process.platform === 'win32' ? ancestor : ancestor.replace(/^([a-z]):(?=\/|$)/i, '/mnt/$1');
-      try { if (statSync(`${native}/.obsidian`).isDirectory()) { root = ancestor; break; } } catch {}
+      try { if (rawStatSync(`${native}/.obsidian`).isDirectory()) { root = ancestor; break; } } catch {}
       if (path.posix.dirname(ancestor) === ancestor) break;
     }
     // A configured rule file under obsidian/study also identifies the vault without a local mount.
@@ -1086,7 +1086,7 @@ export function createProductReads(cfg, refresh, { now = Date.now, plannerFile =
     for (const file of paths) {
       const key = readPath(file);
       if (!key) continue;
-      try { if (statSync(process.platform === 'win32' ? key : file).isDirectory()) continue; } catch {}
+      try { if (rawStatSync(process.platform === 'win32' ? key : file).isDirectory()) continue; } catch {}
       if (state.paths.size >= limit && !state.paths.has(key)) state.paths.delete(state.paths.values().next().value);
       state.paths.add(key);
     }
@@ -1097,7 +1097,7 @@ export function createProductReads(cfg, refresh, { now = Date.now, plannerFile =
       const key = readPath(root);
       if (file === key) return true;
       const native = process.platform === 'win32' ? key : root;
-      try { return statSync(native).isDirectory() && under(file, key); } catch { return false; }
+      try { return rawStatSync(native).isDirectory() && under(file, key); } catch { return false; }
     });
   };
   const addGemini = (owner, paths) => {
