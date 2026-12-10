@@ -1440,6 +1440,33 @@ export async function mergeWorktree(entry, deletionGuard = {}) {
   return { status: 'merged', commit, before_head: head, commits: ahead, synced };
 }
 
+// Read-only close check for a vanished worktree; never delete its surviving conversation branch.
+export async function missingWorktreeCloseStatus(entry, { _gitRun = gitRun, _rawFs = rawFs } = {}) {
+  try {
+    _rawFs.lstatSync(entry.path);
+    return { status: 'blocked', reason: 'worktree_exists', message: '工作区目录仍存在，请按正常流程关闭。' };
+  } catch (error) {
+    if (error.code !== 'ENOENT') return { status: 'blocked', reason: 'path_check_failed', message: error.message };
+  }
+  const registered = await _gitRun(entry.repo, ['worktree', 'list', '--porcelain', '-z']);
+  if (isGitTransportError(registered) || registered.code !== 0) {
+    return { status: 'blocked', reason: 'worktree_list_failed', message: registered?.stderr || '无法确认 git worktree 登记。' };
+  }
+  if (registered.stdout.split('\0').some(field => field.startsWith('worktree ') && sameRealPath(field.slice(9), entry.path))) {
+    return { status: 'blocked', reason: 'worktree_registered', message: '目录已消失，但 git worktree 登记仍存在。' };
+  }
+  const base = toFullHeadRef(entry.base_branch);
+  const branch = toFullHeadRef(entry.branch);
+  if (!base || !branch || sameRefName(base, branch)) {
+    return { status: 'blocked', reason: 'invalid_branch', message: '无法确认对话分支及基线分支。' };
+  }
+  const count = await _gitRun(entry.repo, ['rev-list', '--count', `${base}..${branch}`]);
+  const ahead = !isGitTransportError(count) && count.code === 0 ? parseStrictNonNegativeInt(count.stdout) : null;
+  if (ahead === null) return { status: 'blocked', reason: 'branch_check_failed', message: count?.stderr || '无法核验对话分支的独有提交。' };
+  if (ahead > 0) return { status: 'blocked', reason: 'not_merged', ahead, message: `对话分支仍有 ${ahead} 个独有提交，拒绝关闭。` };
+  return { status: 'closed', reason: 'worktree_missing', ahead: 0, branch_deleted: false };
+}
+
 export async function worktreeStatus(entry, { _gitRun = gitRun, _rawFs = rawFs } = {}) {
   if (!rawExistsSync(entry.path)) return { exists: false };
   const missingDotGit = isDotGitConfirmedMissing(entry.path, _rawFs);

@@ -1236,12 +1236,19 @@ def windows_agy(command):
     return IS_WIN or (command or "").lower().endswith(".exe")
 
 
-def confirm_agy_stopped(run_dir):
+def confirm_agy_stopped(run_dir, *, recheck=False, diagnostics=None):
     import agy_runner
 
     confirm = getattr(agy_runner, "cancel", None)
-    with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    try:
+        if recheck and confirm is not None:
+            return confirm(run_dir, require_job=True, diagnostics=diagnostics) is True
         return confirm is not None and confirm(run_dir) is True
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        message = f"{type(error).__name__}: {error}"
+        if diagnostics is not None:
+            diagnostics["cleanup_diagnostic"] = message
+        print(message, file=sys.stderr)
     return False
 
 
@@ -5629,6 +5636,50 @@ def reconcile_lost_executor(job_dir, result_file, task, lost_after):
             runner_event(job_dir, attempts, "lost", value["error_kind"])
 
 
+CLEANUP_RECHECK_SECONDS = 30 * 60
+
+
+def recheck_terminal_cleanup(job_dir, value):
+    if value.get("error_kind") != "process_cleanup_failed" or value.get("status") not in ("failed", "cancelled"):
+        return value
+    value = {**value, "cleanup_pending": True}
+    # Never wait behind a live worker (or a cancel call already holding process.lock).
+    lock = acquire_file_lock(job_dir / "process.lock")
+    if lock is None:
+        return {**value, "cleanup_diagnostic": "Cleanup recheck deferred: process.lock is held"}
+    # Keep the original failure receipt immutable; persist the throttle across runner invocations/restarts.
+    with lock:
+        confirmation_file = job_dir / "cleanup-confirmation.json"
+        confirmation = json.loads(confirmation_file.read_text("utf-8")) if confirmation_file.exists() else {}
+        now = time.time()
+        if confirmation.get("cleanup_confirmed_at") or now - confirmation.get("cleanup_checked_at", 0) < CLEANUP_RECHECK_SECONDS:
+            return {**value, **confirmation}
+        confirmation = {"cleanup_checked_at": now}
+        task = task_record(job_dir)
+        try:
+            if task.get("engine") != "gemini" or not windows_agy(task.get("agy_command")):
+                raise ValueError("Terminal cleanup recheck requires a Windows Antigravity Job Object")
+            if confirm_agy_stopped(job_dir, recheck=True, diagnostics=confirmation):
+                # The provider Job is empty. Stop the identity-checked worker too, releasing its OS write locks.
+                if same_boot(job_dir):
+                    if IS_WIN:
+                        stop_windows_task(job_dir)
+                    else:
+                        for name in ("codex.pid", "worker.pid"):
+                            pid = recorded_pid(job_dir / name)
+                            if pid is not None:
+                                kill_tree(pid)
+                confirmation.update(cleanup_pending=False, cleanup_confirmed_at=time.time(),
+                                    cleanup_method="agy_job_object_and_process_tree")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            confirmation["cleanup_diagnostic"] = f"{type(error).__name__}: {error}"
+            print(confirmation["cleanup_diagnostic"], file=sys.stderr)
+        tmp = confirmation_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(confirmation), "utf-8")
+        os.replace(tmp, confirmation_file)
+        return {**value, **confirmation}
+
+
 def job_status(job_id, record=None, *, lost_after=LOST_AFTER):
     try:
         job_dir = job_directory(job_id)
@@ -5639,7 +5690,12 @@ def job_status(job_id, record=None, *, lost_after=LOST_AFTER):
         result = job_dir / "result.json"
         if result.exists():
             value = record["result"] if record is not None else None
-            return enriched_status(job_id, job_dir, value if value is not None else json.loads(result.read_text("utf-8")), record)
+            value = value if value is not None else json.loads(result.read_text("utf-8"))
+            try:
+                value = recheck_terminal_cleanup(job_dir, value)
+            except (OSError, ValueError, TypeError) as error:
+                value = {**value, "cleanup_pending": True, "cleanup_diagnostic": f"{type(error).__name__}: {error}"}
+            return enriched_status(job_id, job_dir, value, record)
         pid_file = job_dir / "worker.pid"
         if recorded_pid(pid_file) is not None:
             events = job_dir / "events.jsonl"
@@ -5795,6 +5851,8 @@ def load_listing(job_id, signature):
     details = {**data["value"], **data["changed"]}
     for key in data["dropped"]:
         details.pop(key, None)
+    if details.get("error_kind") == "process_cleanup_failed" and not details.get("cleanup_confirmed_at"):
+        return None  # Retry is time-based; a cached failure must not suppress the throttled recheck.
     return data["value"], details
 
 
@@ -6017,6 +6075,7 @@ def list_jobs(args):
              **({"final_message_repaired": j["final_message_repaired"]} if j.get("final_message_repaired") else {}),
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
              **{k: j[k] for k in ("conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",
+                                  "cleanup_pending", "cleanup_checked_at", "cleanup_confirmed_at", "cleanup_method", "cleanup_diagnostic",
                                   "verification_version", "verification_scope", "files_changed_total",
                                   "worktree_commit", "worktree_commit_error",
                                   "unexpected_deletions", "needs_manual_review", "manual_review_reason") if k in j},

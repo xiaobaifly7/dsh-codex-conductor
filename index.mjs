@@ -40,7 +40,7 @@ const { registerAutoAnswer, normalizeAutoAnswer, AUTO_ANSWER_DEFAULTS } = await 
 const { wslPath, PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnlyCommand, decide, knownTool, createProductReads, PRODUCT_DENY_HINT } =
   await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const {
-  repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, checkoutDirty, pathKey,
+  repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus, closeWorktree, missingWorktreeCloseStatus, checkoutDirty, pathKey,
   acquireJobWorktree, auditIntentCommits, BROKEN_SLOT_LIVE_RECHECK_MAX_FILES, BROKEN_SLOT_VERIFY_CACHE_TTL_MS,
   checkSharedIgnoredScope, checkSlotOwnership, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, countSlotFilesUpTo, diffMainCheckoutSnapshots, ensureIntentBranch,
   findCrossRepoMainCheckoutWrite, findJunctionEscapes, formatOwnershipBlock, getRawFs, gitRun, intentBranchName, isDotGitConfirmedMissing, isOrphanRegisteredSlot, jobWorktreeStatus,
@@ -577,7 +577,8 @@ const TASK_TIMEOUT_PARAMETER = { type: 'integer', minimum: 1, maximum: MAX_TASK_
 
 const unknownState = (value) => ['bridge_error', 'unknown_job', 'invalid_record'].includes(value.error_kind) ||
   ['monitor_failed', 'unknown'].includes(value.status);
-const cancelUnconfirmed = (value) => unknownState(value) || value.error_kind === 'process_cleanup_failed' ||
+const cancelUnconfirmed = (value) => unknownState(value) || value.cleanup_pending === true ||
+  (value.error_kind === 'process_cleanup_failed' && !value.cleanup_confirmed_at) ||
   !['cancelled', 'completed', 'failed'].includes(value.status);
 
 export function createConductor(cfg, run = runRunner, { warn } = {}) {
@@ -8670,14 +8671,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const activeDispatchSlots = new Map();
   let reconcileInFlight = null;
   let reconcileQueue = Promise.resolve();
-  const isStartOutcomeUnknown = (value) => !value || unknownState(value) ||
-    ['runner_timeout', 'query_timeout', 'process_cleanup_failed'].includes(value.error_kind);
-  const readJobWorktrees = () => {
+  const isStartOutcomeUnknown = (value) => !value || unknownState(value) || value.cleanup_pending === true ||
+    ['runner_timeout', 'query_timeout'].includes(value.error_kind) ||
+    (value.error_kind === 'process_cleanup_failed' && !value.cleanup_confirmed_at);
+  const readJobWorktrees = (strict = false) => {
     if (!jobWorktreesFile) return { slots: {} };
     try {
       const value = JSON.parse(readFileSync(jobWorktreesFile, 'utf8'));
+      if (strict && !(value && typeof value.slots === 'object' && value.slots && !Array.isArray(value.slots))) {
+        throw new Error('Invalid job worktree registry');
+      }
       return value && typeof value === 'object' && value.slots && typeof value.slots === 'object' ? value : { slots: {} };
-    } catch { return { slots: {} }; }
+    } catch (error) {
+      if (strict && error.code !== 'ENOENT') throw error;
+      return { slots: {} };
+    }
   };
   const writeJobWorktrees = (data) => {
     if (!jobWorktreesFile) return;
@@ -10389,7 +10397,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         // 例外：自动解冲突单报矛盾（或 schema_invalid 失败）时丢弃槽位里的临时提交与脏改动并回池，绝不合并、不卡死合并闸门。
         const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
         const failedArContradiction = isAutoResolveJob(value) ? detectAutoResolveContradiction(value) : null;
-        const discardFailedArSlot = Boolean(failedArContradiction || (isAutoResolveJob(value) && value.error_kind === 'schema_invalid'));
+        const discardFailedArSlot = value.error_kind !== 'process_cleanup_failed' &&
+          Boolean(failedArContradiction || (isAutoResolveJob(value) && value.error_kind === 'schema_invalid'));
         const recycled = await recycleSlotWorktree(cur, {
           activeVerifications,
           ...(discardFailedArSlot ? { discardAutoResolve: true } : {}),
@@ -13775,6 +13784,40 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             ...(intentBranches?.length ? { intent_branches: intentBranches } : {}),
             ...(jobSlots ? { job_slots: jobSlots } : {}),
             ...(entry.last_merge ? { last_merge: entry.last_merge } : {}) });
+          continue;
+        }
+        if (args.action === 'close' && !rawExistsSync(entry.path)) {
+          const closed = await withRepoLock(entry.repo, async () => {
+            let registry;
+            try { registry = readJobWorktrees(true); }
+            catch { return { status: 'blocked', reason: 'slots_unknown', message: '无法读取槽位登记，拒绝关闭。' }; }
+            const slots = Object.values(registry.slots).filter(s => s && sameRealPath(s.repo, entry.repo) &&
+              (s.conv_branch === entry.branch || (s.session_owner && ids.has(s.session_owner)) ||
+                (s.conv_path && sameRealPath(s.conv_path, entry.path))));
+            if (slots.length) return { status: 'blocked', reason: 'job_slots_retained', message: '仍有槽位归属该对话，拒绝关闭。' };
+            if ([...startingWrites].some(w => withinReal(w.cwd, entry.path)) ||
+                [...geminiWrites].some(cwd => withinReal(cwd, entry.path)) ||
+                [...activeGeminiWrites.values()].some(w => ids.has(w.session))) {
+              return { status: 'blocked', reason: 'active_jobs', message: '仍有启动中或清理未确认的写作任务，拒绝关闭。' };
+            }
+            const running = await listAllRunnerJobs({}, exec?.signal);
+            if (!running.ok || !running.complete) return { status: 'blocked', reason: 'jobs_unknown', message: '无法完整核验活动任务，拒绝关闭。' };
+            const unknownJob = running.jobs.find(job => isStartOutcomeUnknown(job) &&
+              !job.context?.owner && !job.cwd &&
+              !(job.context?.routing?.worktree_conv_branch ?? job.context?.worktree_conv_branch) &&
+              !(job.context?.routing?.worktree_repo ?? job.context?.worktree_repo));
+            if (unknownJob) return { status: 'blocked', reason: 'jobs_unknown',
+              message: `任务 ${unknownJob.job_id} 状态未知且无法判定归属，拒绝关闭。` };
+            const active = running.jobs.some(job => ((job.execution_status ?? job.status) === 'running' || isStartOutcomeUnknown(job)) &&
+              (ids.has(job.context?.owner) || (job.cwd && withinReal(job.cwd, entry.path)) ||
+                ((job.context?.routing?.worktree_conv_branch ?? job.context?.worktree_conv_branch) === entry.branch &&
+                  sameRealPath(job.context?.routing?.worktree_repo ?? job.context?.worktree_repo, entry.repo))));
+            if (active) return { status: 'blocked', reason: 'active_jobs', message: '仍有活动任务或清理未确认任务，拒绝关闭。' };
+            const result = await missingWorktreeCloseStatus(entry);
+            if (result.status === 'closed') saveWorktree(found.key, { ...entry, status: 'closed', reason: result.reason });
+            return result;
+          });
+          items.push({ repo: entry.repo, action: 'close', ...closed });
           continue;
         }
         const merged = await mergeConversation(owner, found, exec?.signal);
