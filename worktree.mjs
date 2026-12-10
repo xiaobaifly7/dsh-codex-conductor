@@ -2467,6 +2467,11 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
   let baselineBranch = targetBranch || convBranch;
   const exists = existsSync(slotPath);
   const errors = [];
+  if (!baselineBranch) {
+    const mainRes = await resolveMainBranchRef(repo, baseBranch);
+    if (!mainRes.ok || !mainRes.ref) errors.push(mainRes.error || '无法确定槽位的主线基线');
+    else baselineBranch = mainRes.ref;
+  }
   if (targetBranch && typeof targetBranch === 'string' && targetBranch.startsWith('intent/')) {
     const targetRef = toFullHeadRef(targetBranch);
     if (targetRef) {
@@ -2537,12 +2542,25 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
   let headAhead = -1;
   if (baselineBranch) {
     const baseRef = toFullHeadRef(baselineBranch);
-    const headCount = await gitRun(slotPath, ['rev-list', '--count', `${baseRef}..HEAD`]);
+    const headBases = [baseRef];
+    let headCount = await gitRun(slotPath, ['rev-list', '--count', 'HEAD', '--not', ...headBases]);
+    if (headCount.code === 0 && parseStrictNonNegativeInt(headCount.stdout) > 0) {
+      const mainRes = await resolveMainBranchRef(repo, baseBranch);
+      if (!mainRes.ok) errors.push(mainRes.error || '无法核验槽位主线基线');
+      else if (mainRes.ref && mainRes.ref !== baseRef) headBases.push(mainRes.ref);
+      // Orphans have lost their registry baseline; only surviving conversation/intent refs can protect their work.
+      if (!targetBranch && !convBranch && !jobBranch && !branch) {
+        const refs = await gitRun(slotPath, ['for-each-ref', '--contains=HEAD', '--format=%(refname)', 'refs/heads/conv/', 'refs/heads/intent/']);
+        if (refs.code !== 0) errors.push(refs.stderr || '无法核验孤儿槽位的合并引用');
+        else headBases.push(...refs.stdout.trim().split(/\r?\n/).filter(ref => /^refs\/heads\/(?:conv|intent)\//.test(ref)));
+      }
+      if (headBases.length > 1) headCount = await gitRun(slotPath, ['rev-list', '--count', 'HEAD', '--not', ...headBases]);
+    }
     const parsed = headCount.code === 0 ? parseStrictNonNegativeInt(headCount.stdout) : null;
     if (parsed !== null) headAhead = parsed;
     else errors.push(headCount.stderr || '无法核验槽位 HEAD 与基线的关系');
-    const count = await gitRun(slotPath, ['rev-list', '--count', `${baseRef}..HEAD`,
-      ...(branchExists ? [`${baseRef}..${toFullHeadRef(checkBranch)}`] : [])]);
+    const count = await gitRun(slotPath, ['rev-list', '--count', 'HEAD',
+      ...(branchExists ? [toFullHeadRef(checkBranch)] : []), '--not', ...headBases]);
     ahead = count.code === 0 ? (parseStrictNonNegativeInt(count.stdout) ?? -1) : -1;
     if (ahead < 0) errors.push(count.stderr || '无法统计槽位未合并提交');
   }
@@ -3077,7 +3095,12 @@ export async function recycleJobWorktree({
   ownerStateDir = '',
   _rawFs = rawFs, _rawFsp = rawFsp, _rawFsDegraded, _logger, _lstatSync, _readdirSync, _gitRun = gitRun,
 }) {
-  const baselineBranch = targetBranch || convBranch;
+  let baselineBranch = targetBranch || convBranch;
+  if (!baselineBranch) {
+    const mainRes = await resolveMainBranchRef(repo, baseBranch, _gitRun);
+    if (!mainRes.ok || !mainRes.ref) return { status: 'retained', reason: 'status_error', message: mainRes.error || '无法确定槽位的主线基线' };
+    baselineBranch = mainRes.ref;
+  }
   let effectiveBaseline = baselineBranch;
   if (targetBranch && typeof targetBranch === 'string' && targetBranch.startsWith('intent/')) {
     const targetRef = toFullHeadRef(targetBranch);
@@ -3101,7 +3124,7 @@ export async function recycleJobWorktree({
   if (Array.isArray(activeVerifications) && activeVerifications.length > 0) {
     return { status: 'retained', reason: 'verifying', verify_job_ids: [...activeVerifications] };
   }
-  const st = await slotState(repo, slotPath, { convBranch, targetBranch: baselineBranch, baseBranch, jobBranch });
+  const st = await slotState(repo, slotPath, { convBranch, targetBranch, baseBranch, jobBranch });
   // 状态检查失败一律当成未知/不干净，严禁回收。
   if (st.unknown) return { status: 'retained', reason: 'status_error', message: st.error || 'git status 检查失败' };
   const canDiscardAutoResolve = Boolean(discardAutoResolve === true && typeof jobBranch === 'string' && jobBranch.startsWith('job/'));
@@ -3164,8 +3187,9 @@ export async function recycleJobWorktree({
     if (!st.exists) return { ok: true };
     const preferred = !remove && keepCommit && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', keepCommit])).code === 0
       ? keepCommit : null;
-    const baseBranchRef = baselineBranch && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${baselineBranch}`])).code === 0
-      ? baselineBranch : null;
+    const baseRef = toFullHeadRef(effectiveBaseline);
+    const baseBranchRef = baseRef && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', baseRef])).code === 0
+      ? baseRef : null;
     const convBranchRef = !baseBranchRef && convBranch && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${convBranch}`])).code === 0
       ? convBranch : null;
     const targetRef = preferred || baseBranchRef || convBranchRef || 'HEAD';

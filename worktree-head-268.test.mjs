@@ -144,6 +144,27 @@ test('268 recycle still removes a merged job branch after its slot directory is 
   assert.equal(result.branch_deleted, true);
 });
 
+test('268 orphan slot without conversation metadata verifies HEAD against the main baseline', async t => {
+  for (const target of ['main', 'conv/268']) {
+    const { repo, slot, head } = await detachedSlot(t);
+    const unsafe = await recycleJobWorktree({ repo, slotPath: slot.path, baseBranch: 'main' });
+    assert.equal(unsafe.status, 'retained');
+    git(repo, 'update-ref', `refs/heads/${target}`, head);
+    const state = await slotState(repo, slot.path, { baseBranch: 'main' });
+    assert.equal(state.ahead, 0);
+    assert.equal(state.head_ahead, 0);
+    assert.equal((await recycleJobWorktree({ repo, slotPath: slot.path, baseBranch: 'main' })).status, 'idle');
+  }
+});
+
+test('268 slot HEAD merged into main remains recyclable when the conversation baseline is older', async t => {
+  const { repo, slot, head } = await detachedSlot(t);
+  git(repo, 'merge', '--ff-only', head);
+  const state = await slotState(repo, slot.path, { convBranch: 'conv/268', jobBranch: slot.branch });
+  assert.equal(state.ahead, 0);
+  assert.equal((await recycleJobWorktree({ repo, slotPath: slot.path, convBranch: 'conv/268', jobBranch: slot.branch })).status, 'idle');
+});
+
 test('268 read rejects execution-environment destinations including array options', () => {
   const commands = [
     'read PATH < paths.txt; git status', 'read name PATH < paths.txt; git status',
