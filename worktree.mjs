@@ -1442,6 +1442,7 @@ export async function mergeWorktree(entry, deletionGuard = {}) {
 
 export async function worktreeStatus(entry, { _gitRun = gitRun, _rawFs = rawFs } = {}) {
   if (!existsSync(entry.path)) return { exists: false };
+  const missingDotGit = isDotGitConfirmedMissing(entry.path, _rawFs);
   const baseRef = toFullHeadRef(entry.base_branch);
   const branchRef = toFullHeadRef(entry.branch);
   let ahead = -1;
@@ -1449,7 +1450,9 @@ export async function worktreeStatus(entry, { _gitRun = gitRun, _rawFs = rawFs }
   if (!baseRef || !branchRef) {
     aheadError = `worktree 分支或基线分支名非法（${entry.branch} / ${entry.base_branch}）`;
   } else {
-    const aheadRes = await _gitRun(entry.repo, ['rev-list', '--count', `${baseRef}..${branchRef}`]);
+    // Count the union: detached HEAD may contain work absent from the registered branch.
+    const aheadRes = await _gitRun(missingDotGit ? entry.repo : entry.path,
+      ['rev-list', '--count', `${baseRef}..${branchRef}`, ...(missingDotGit ? [] : [`${baseRef}..HEAD`])]);
     if (isGitTransportError(aheadRes) || aheadRes.code !== 0) {
       aheadError = aheadRes.stderr || aheadRes.stdout?.trim() || `git rev-list 退出码 ${aheadRes.code}`;
     } else {
@@ -1461,7 +1464,7 @@ export async function worktreeStatus(entry, { _gitRun = gitRun, _rawFs = rawFs }
       }
     }
   }
-  if (isDotGitConfirmedMissing(entry.path, _rawFs)) {
+  if (missingDotGit) {
     return {
       exists: true,
       broken: true,
@@ -2495,7 +2498,7 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
     return {
       exists: false, ok: !unknown, unknown, ...(unknown ? { error: errors.join('; ') } : {}),
       dirty: unknown ? -1 : 0, dirty_files: [], merging: false, cherry_picking: false, rebasing: false,
-      in_progress: false, head: '', branch: '', branch_exists: branchExists, ahead,
+      in_progress: false, head: '', branch: '', branch_exists: branchExists, ahead, branch_ahead: ahead, head_ahead: -1,
     };
   }
   const [statusRes, mergeCheck, cherryCheck, rebaseCheck, headRes, branchRes] = await Promise.all([
@@ -2524,10 +2527,24 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
     if (br.code === 0) branchExists = true;
     else if (br.code !== 1) errors.push(br.stderr || `rev-parse ${checkBranch} 退出码 ${br.code}`);
     if (branchExists && baselineBranch) {
-      const count = await gitRun(repo, ['rev-list', '--count', `${baselineBranch}..${checkBranch}`]);
-      if (count.code === 0) ahead = Number(count.stdout.trim()) || 0;
+      const count = await gitRun(repo, ['rev-list', '--count', `${toFullHeadRef(baselineBranch)}..${toFullHeadRef(checkBranch)}`]);
+      const parsed = count.code === 0 ? parseStrictNonNegativeInt(count.stdout) : null;
+      if (parsed !== null) ahead = parsed;
       else { ahead = -1; errors.push(count.stderr || `rev-list 退出码 ${count.code}`); }
     }
+  }
+  const branchAhead = ahead;
+  let headAhead = -1;
+  if (baselineBranch) {
+    const baseRef = toFullHeadRef(baselineBranch);
+    const headCount = await gitRun(slotPath, ['rev-list', '--count', `${baseRef}..HEAD`]);
+    const parsed = headCount.code === 0 ? parseStrictNonNegativeInt(headCount.stdout) : null;
+    if (parsed !== null) headAhead = parsed;
+    else errors.push(headCount.stderr || '无法核验槽位 HEAD 与基线的关系');
+    const count = await gitRun(slotPath, ['rev-list', '--count', `${baseRef}..HEAD`,
+      ...(branchExists ? [`${baseRef}..${toFullHeadRef(checkBranch)}`] : [])]);
+    ahead = count.code === 0 ? (parseStrictNonNegativeInt(count.stdout) ?? -1) : -1;
+    if (ahead < 0) errors.push(count.stderr || '无法统计槽位未合并提交');
   }
   const unknown = errors.length > 0;
   const merging = mergeCheck.present;
@@ -2548,7 +2565,13 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
     branch,
     branch_exists: branchExists,
     ahead,
+    branch_ahead: branchAhead,
+    head_ahead: headAhead,
   };
+}
+
+function slotHeadPreserved(state, borrowedCommit) {
+  return state.head_ahead === 0 || (!state.branch && /^[a-f0-9]{40,64}$/i.test(borrowedCommit || '') && state.head === borrowedCommit);
 }
 
 export async function jobWorktreeStatus(slot, { baseBranch = null } = {}) {
@@ -2650,7 +2673,8 @@ export async function acquireJobWorktree({
       jobBranch: candidate.branch,
     });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
-    if (candidate.branch && st.branch_exists && st.ahead !== 0) continue;
+    if (!slotHeadPreserved(st, candidate.commit)) continue;
+    if (candidate.branch && st.branch_exists && st.branch_ahead !== 0) continue;
 
     const checkoutArgs = checkoutExistingBranch
       ? ['checkout', '--quiet', targetBranch]
@@ -2816,7 +2840,8 @@ export async function checkoutVerifyWorktree({
       jobBranch: candidate.branch,
     });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
-    if (candidate.branch && st.branch_exists && st.ahead !== 0) continue;
+    if (!slotHeadPreserved(st, candidate.commit)) continue;
+    if (candidate.branch && st.branch_exists && st.branch_ahead !== 0) continue;
     const switched = await retryOnBusy(() => gitRun(candidate.path, ['checkout', '--quiet', '--detach', sha]));
     if (switched.code) continue;
     const cleaned = await retryOnBusy(() => gitRun(candidate.path, ['clean', '-fd', '--quiet']));
@@ -3080,6 +3105,11 @@ export async function recycleJobWorktree({
   // 状态检查失败一律当成未知/不干净，严禁回收。
   if (st.unknown) return { status: 'retained', reason: 'status_error', message: st.error || 'git status 检查失败' };
   const canDiscardAutoResolve = Boolean(discardAutoResolve === true && typeof jobBranch === 'string' && jobBranch.startsWith('job/'));
+  // A verifier may retain exactly its recorded borrowed commit, never later detached work.
+  if (st.exists && !slotHeadPreserved(st, jobBranch ? null : keepCommit) &&
+      !(canDiscardAutoResolve && st.branch === jobBranch)) {
+    return { status: 'retained', reason: 'unmerged', ahead: st.ahead };
+  }
   if (canDiscardAutoResolve && st.exists) {
     if (st.in_progress) {
       await retryOnBusy(() => _gitRun(slotPath, ['merge', '--abort'])).catch(() => {});
@@ -3102,7 +3132,7 @@ export async function recycleJobWorktree({
     }
     // 不变量 4：无未并回提交（绝不使用 git branch -D）
     if (jobBranch && st.branch_exists) {
-      if (!baselineBranch || st.ahead !== 0) {
+      if (!baselineBranch || st.branch_ahead !== 0) {
         return { status: 'retained', reason: 'unmerged', ahead: st.ahead };
       }
     }
