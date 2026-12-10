@@ -431,8 +431,15 @@ function formatVerbatimRef(v) {
   return u || sess;
 }
 
+function cloneGeminiWrites(records) {
+  return [...new Map((Array.isArray(records) ? records : [])
+    .filter(record => typeof record?.id === 'string' && record.id && typeof record.session === 'string' && record.session)
+    .map(({ id, session }) => [JSON.stringify([session, id]), { id, session }])).values()];
+}
+
 function cloneIntent(intent) {
   const inheritedState = cloneInheritedState(intent.inherited_state);
+  const inheritedGeminiWrites = cloneGeminiWrites(intent.inherited_gemini_writes);
   return {
     id: intent.id,
     tag: intent.tag,
@@ -444,6 +451,7 @@ function cloneIntent(intent) {
     created_at: intent.created_at,
     ...(intent.updated_at ? { updated_at: intent.updated_at } : {}),
     ...(inheritedState ? { inherited_state: inheritedState } : {}),
+    ...(inheritedGeminiWrites.length ? { inherited_gemini_writes: inheritedGeminiWrites } : {}),
   };
 }
 
@@ -764,6 +772,10 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
       // Drop already-finished/dropped dependencies so inherited intents aren't falsely trapped in queued.
       cloned.depends_on = cloned.depends_on.filter((depId) => !excludedIds.has(depId) && keptIds.has(depId));
       const snap = snapOf(item.id);
+      if (mode === 'derive') {
+        const geminiWrites = cloneGeminiWrites(snap?.gemini_writes ?? cloned.inherited_gemini_writes);
+        if (geminiWrites.length) cloned.inherited_gemini_writes = geminiWrites;
+      }
       if (mode === 'derive' && snap && snap.state && snap.state !== 'done' && snap.state !== 'dropped') {
         cloned.inherited_state = cloneInheritedState({
           state: snap.state,
@@ -2009,32 +2021,41 @@ function latestUpdatedAtIso(intent, jobs) {
   return maxMs > 0 ? new Date(maxMs).toISOString() : (intent.updated_at || intent.created_at || new Date().toISOString());
 }
 
-async function listInheritedJobs(conductor, inheritedFrom, inheritedJobIdSet, existingJobIds, signal) {
+async function listInheritedJobs(conductor, inheritedFrom, predecessors, inheritedJobIdSet, existingJobs, jobLinks, signal) {
   if (!conductor || typeof conductor.list !== 'function' || !inheritedJobIdSet.size) return [];
+  const existingJobIds = new Set(existingJobs.map((job) => job?.job_id).filter(Boolean));
   const missing = [...inheritedJobIdSet].filter((id) => !existingJobIds.has(id));
-  if (!missing.length) return [];
-  const collected = [];
-  const seen = new Set(existingJobIds);
-  const pushValid = (batch) => {
-    for (const job of Array.isArray(batch) ? batch : []) {
-      if (job?.job_id && inheritedJobIdSet.has(job.job_id) && !seen.has(job.job_id)) {
-        seen.add(job.job_id);
-        collected.push(job);
-      }
-    }
-  };
-  try {
-    const page = await conductor.list({ job_ids: missing, limit: Math.max(200, missing.length) }, signal);
-    pushValid(page?.jobs);
-  } catch {}
-  const stillMissing = [...inheritedJobIdSet].some((id) => !seen.has(id));
-  if (stillMissing && inheritedFrom) {
+  const candidates = [...existingJobs];
+  if (missing.length) {
     try {
-      const fromJobs = await listSessionJobsAll(conductor, inheritedFrom, [], signal);
-      pushValid(fromJobs);
+      const page = await conductor.list({ job_ids: missing, limit: Math.max(200, missing.length) }, signal);
+      if (Array.isArray(page?.jobs)) candidates.push(...page.jobs);
     } catch {}
   }
-  return collected;
+  // A retry can appear after every inherited ID was found, so always inspect the source chain.
+  try {
+    candidates.push(...await listSessionJobsAll(conductor, inheritedFrom, predecessors, signal));
+  } catch {}
+  const owners = new Set([inheritedFrom, ...predecessors]);
+  const selected = new Map(candidates.filter(job => job?.job_id && inheritedJobIdSet.has(job.job_id))
+    .map(job => [job.job_id, job]));
+  let added;
+  do {
+    added = false;
+    for (const job of candidates) {
+      if (!job?.job_id || selected.has(job.job_id) || !owners.has(job.context?.owner)) continue;
+      const parent = selected.get(parentJobIdOf(job));
+      if (!parent) continue;
+      const parentIntent = jobLinks[parent.job_id] ?? canonicalIntentId(parent.context?.routing?.intent_id ?? parent.context?.intent_id);
+      const explicitIntent = jobLinks[job.job_id] ?? canonicalIntentId(job.context?.routing?.intent_id ?? job.context?.intent_id);
+      if (!parentIntent || (explicitIntent && explicitIntent !== parentIntent)) continue;
+      selected.set(job.job_id, job);
+      inheritedJobIdSet.add(job.job_id);
+      jobLinks[job.job_id] = parentIntent;
+      added = true;
+    }
+  } while (added);
+  return [...selected.values()].filter(job => !existingJobIds.has(job.job_id));
 }
 
 export function formatInheritedIntentsSection(intents, { mode = 'handover', fallbackNotice = '' } = {}) {
@@ -2123,8 +2144,8 @@ export async function buildSessionIntents({
       jobs = await listSessionJobsAll(conductor, sessionId, predecessors, signal);
     } catch {}
     if (isDerivedInheritance && inheritedJobIdSet.size > 0) {
-      const existingIds = new Set(jobs.map((j) => j?.job_id).filter(Boolean));
-      const inheritedJobs = await listInheritedJobs(conductor, resolved.inherited_from, inheritedJobIdSet, existingIds, signal);
+      const inheritedPredecessors = readHandoverPredecessors(resolved.inherited_from, stateDirectory, aliases);
+      const inheritedJobs = await listInheritedJobs(conductor, resolved.inherited_from, inheritedPredecessors, inheritedJobIdSet, jobs, resolved.job_links, signal);
       if (inheritedJobs.length) jobs.push(...inheritedJobs);
     }
   }
@@ -2166,6 +2187,20 @@ export async function buildSessionIntents({
   // across the session handover chain so non-git gemini_write intents transition queued -> running -> blocked/done.
   const geminiEntries = [];
   const recordedGeminiIds = new Set();
+  const inheritedGeminiIntents = new Map(intents.flatMap(intent =>
+    (intent.inherited_gemini_writes ?? []).map(record => [JSON.stringify([record.session, record.id]), intent.id])));
+  const geminiIntentOf = entry => {
+    if (chainSet.has(entry.session)) return canonicalIntentId(entry.intent_id);
+    const inherited = inheritedGeminiIntents.get(JSON.stringify([entry.session, entry.id]));
+    if (inherited) return inherited;
+    // Pre-0.9.268 snapshots kept only the synthetic job ID and originating session.
+    if (isDerivedInheritance && entry.session === resolved.inherited_from && entry.id) {
+      for (const id of [`gemini-${entry.id}-run`, `gemini-${entry.id}`]) {
+        if (inheritedJobIdSet.has(id) && jobLinks[id]) return jobLinks[id];
+      }
+    }
+    return null;
+  };
   const geminiHistoryPath = stateDirectory ? path.join(stateDirectory, 'gemini-history.jsonl') : '';
   if (geminiHistoryPath && existsSync(geminiHistoryPath)) {
     try {
@@ -2174,10 +2209,10 @@ export async function buildSessionIntents({
         let rec;
         try { rec = JSON.parse(line); } catch { continue; }
         if (!rec || typeof rec !== 'object') continue;
-        if (!rec.session || !chainSet.has(rec.session)) continue;
-        const cid = canonicalIntentId(rec.intent_id);
+        if (!rec.session) continue;
+        const cid = geminiIntentOf(rec);
         if (!cid || !intentIdSet.has(cid)) continue;
-        if (typeof rec.id === 'string' && rec.id) recordedGeminiIds.add(rec.id);
+        if (typeof rec.id === 'string' && rec.id) recordedGeminiIds.add(JSON.stringify([rec.session, rec.id]));
         geminiEntries.push({ ...rec, _intentId: cid, _active: false });
       }
     } catch {}
@@ -2185,10 +2220,10 @@ export async function buildSessionIntents({
   if (Array.isArray(activeGeminiWrites)) {
     for (const item of activeGeminiWrites) {
       if (!item || typeof item !== 'object') continue;
-      if (!item.session || !chainSet.has(item.session)) continue;
-      const cid = canonicalIntentId(item.intent_id);
+      if (!item.session) continue;
+      const cid = geminiIntentOf(item);
       if (!cid || !intentIdSet.has(cid)) continue;
-      if (typeof item.id === 'string' && item.id && recordedGeminiIds.has(item.id)) continue;
+      if (typeof item.id === 'string' && item.id && recordedGeminiIds.has(JSON.stringify([item.session, item.id]))) continue;
       geminiEntries.push({ ...item, _intentId: cid, _active: true });
     }
   }
@@ -2621,6 +2656,10 @@ export async function buildSessionIntents({
         ...(Array.isArray(c.warnings) && c.warnings.length ? { warnings: c.warnings } : {}),
         verbatim: intent.verbatim.map(cloneVerbatimEntry).filter(Boolean),
         depends_on: [...intent.depends_on],
+        ...(includeJobIds ? { gemini_writes: cloneGeminiWrites([
+          ...(intent.inherited_gemini_writes ?? []),
+          ...geminiEntries.filter(entry => entry._intentId === intent.id),
+        ]) } : {}),
         job_counts: c.job_counts,
         updated_at: latestUpdatedAtIso(intent, iJobs),
       };
