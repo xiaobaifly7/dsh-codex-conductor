@@ -3,10 +3,10 @@ import path from 'node:path';
 const reloadQuery = new URL(import.meta.url).search;
 const { getRawFs } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const currentFs = () => getRawFs?.().fs ?? nodeFs;
-const lstatSync = (...args) => currentFs().lstatSync(...args);
-const readdirSync = (...args) => currentFs().readdirSync(...args);
-const readFileSync = (...args) => currentFs().readFileSync(...args);
-const statSync = (...args) => currentFs().statSync(...args);
+const rawLstatSync = (...args) => currentFs().lstatSync(...args);
+const rawReaddirSync = (...args) => currentFs().readdirSync(...args);
+const rawReadFileSync = (...args) => currentFs().readFileSync(...args);
+const rawStatSync = (...args) => currentFs().statSync(...args);
 
 // 调研采集单的识别规则（e2e5，11-30）：last30days 引擎单与社交补采单。改识别口径只改这里。
 export const RESEARCH_TASK_RULES = {
@@ -92,9 +92,9 @@ export function engineOutputPath(task, cwd) {
 export function readSourceStatus(file, maxBytes = RESEARCH_TASK_RULES.maxEngineBytes) {
   if (typeof file !== 'string' || !/^[A-Za-z]:[\\/]/.test(file)) return;
   try {
-    const stat = statSync(file);
+    const stat = rawStatSync(file);
     if (!stat.isFile() || stat.size > maxBytes) return;
-    return JSON.parse(readFileSync(file, 'utf8'))?.source_status;
+    return JSON.parse(rawReadFileSync(file, 'utf8'))?.source_status;
   } catch { return; }
 }
 
@@ -216,7 +216,7 @@ function quoteFileKey(file, { mtimeMs, size }) {
   const stamp = `${mtimeMs}:${size}`;
   const hit = quoteCache.get(file);
   if (hit?.stamp === stamp) return hit.key;
-  const raw = readFileSync(file, 'utf8');
+  const raw = rawReadFileSync(file, 'utf8');
   const text = /\.jsonl?$/i.test(file) ? unescapeJson(unescapeJson(raw)) : raw;
   const key = compareKey(text) + (/\.json$/i.test(file) ? subtitleText(raw) : '');
   if (hit) quoteCacheChars -= hit.key.length;
@@ -250,7 +250,7 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
   const read = (file) => {
     if (++files > quoteMaxFiles) throw new RangeError(`产物目录里的原话文件超过 ${quoteMaxFiles} 个`);
     try {
-      const stat = statSync(file);
+      const stat = rawStatSync(file);
       if (!stat.isFile() || Math.max(stat.mtimeMs, stat.birthtimeMs) < since) return;
       if (stat.size > quoteFileBytes) return void skipped.push({ file, why: `单个文件超过 ${quoteFileBytes} 字节` });
       if (bytes + stat.size > quoteMaxBytes) return void skipped.push({ file, why: `本次合计读入超过 ${quoteMaxBytes} 字节` });
@@ -260,7 +260,7 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
   };
   const walk = (dir, depth) => {
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = rawReaddirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       const file = path.win32.join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -271,7 +271,7 @@ export function readQuoteSources(dirs, { since = 0, files: extra = [] } = {}) {
   try {
     for (const file of singles) read(file);
     for (const dir of unique) {
-      try { if (lstatSync(dir).isSymbolicLink()) { skipped.push({ file: dir, why: '目录是 junction 或符号链接，不跟进' }); continue; } } catch { continue; }
+      try { if (rawLstatSync(dir).isSymbolicLink()) { skipped.push({ file: dir, why: '目录是 junction 或符号链接，不跟进' }); continue; } } catch { continue; }
       walk(dir, 0);
     }
   } catch (error) {
@@ -315,12 +315,12 @@ export function summaryReports(args, cwd) {
 // reports（runner 回报或 required_writes 里的 .md）加上 copies（scope 里写明的 .md）中和某份报告逐字节相同的副本；
 // 都只认 since 之后写过的文件。副本要和报告相同，免得 scope 里列的采集原始文件跟着放开。
 export function acceptedReports(job, since = 0) {
-  const stat = (f) => { try { const s = statSync(f); return s.isFile() && Math.max(s.mtimeMs, s.birthtimeMs) >= since ? s : undefined; } catch { return; } };
+  const stat = (f) => { try { const s = rawStatSync(f); return s.isFile() && Math.max(s.mtimeMs, s.birthtimeMs) >= since ? s : undefined; } catch { return; } };
   const reports = [...new Set(job?.reports ?? [])].filter(f => localPath(f) && stat(f));
   const copies = [...new Set(job?.copies ?? [])].filter(f => {
     if (!localPath(f) || reports.includes(f)) return false;
     const s = stat(f);
-    try { return s && reports.some(r => statSync(r).size === s.size && readFileSync(r).equals(readFileSync(f))); } catch { return false; }
+    try { return s && reports.some(r => rawStatSync(r).size === s.size && rawReadFileSync(r).equals(rawReadFileSync(f))); } catch { return false; }
   });
   return [...reports, ...copies];
 }
@@ -333,5 +333,5 @@ export function singleScopeDir(args, cwd) {
 }
 // 目录是 since（毫秒）之后建的，或还不存在（任务还没建）。
 export function createdSince(dir, since) {
-  try { return statSync(dir).birthtimeMs >= since; } catch (error) { return error?.code === 'ENOENT'; }
+  try { return rawStatSync(dir).birthtimeMs >= since; } catch (error) { return error?.code === 'ENOENT'; }
 }

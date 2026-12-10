@@ -71,6 +71,9 @@ test('entry reload queries re-evaluate helper modules', async () => {
         'lintContinuationDelta = () => ({ ok: true, blocked: false, hits: [], blocks: [], warnings: [], message: "" }), ' +
         'lintGeminiWrite = () => ({ ok: true, blocked: false, hits: [], blocks: [], warnings: [], message: "" }), ' +
         'normalizedTaskIdentity = () => "", GEMINI_WRITE_REFUSAL = /$^/;\n');
+      writeFileSync(path.join(dir, 'dispatch-gate.mjs'),
+        `globalThis[${JSON.stringify(traceKey)}].push('dispatch-gate-${version}');\n` +
+        readFileSync(new URL('./dispatch-gate.mjs', import.meta.url), 'utf8'));
       writeFileSync(path.join(dir, 'research.mjs'),
         `globalThis[${JSON.stringify(traceKey)}].push('research-${version}');\n` +
         readFileSync(new URL('./research.mjs', import.meta.url), 'utf8'));
@@ -98,7 +101,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
       entry.search = `?reload=${version}`;
       await import(entry.href);
     }
-    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'dag-new', 'dag-old', 'derive-new', 'derive-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'intent-new', 'intent-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'purpose-new', 'purpose-old', 'research-new', 'research-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
+    assert.deepEqual([...globalThis[traceKey]].sort(), ['autoanswer-new', 'autoanswer-old', 'closeout-new', 'closeout-old', 'dag-new', 'dag-old', 'derive-new', 'derive-old', 'dispatch-gate-new', 'dispatch-gate-old', 'engines-new', 'engines-old', 'gemini-new', 'gemini-old', 'guard-new', 'guard-old', 'handover-new', 'handover-old', 'intent-new', 'intent-old', 'offset-calc-new', 'offset-calc-old', 'panel-new', 'panel-old', 'purpose-new', 'purpose-old', 'research-new', 'research-old', 'resume-new', 'resume-old', 'runtime-new', 'runtime-old', 'task-lint-new', 'task-lint-old', 'workflow-new', 'workflow-old', 'worktree-new', 'worktree-old']);
   } finally {
     delete globalThis[traceKey];
     rmSync(dir, { recursive: true, force: true });
@@ -6885,7 +6888,7 @@ test('pipeline: dependencies are matched by folder, WSL path and file name, and 
   const A = write('a1b2c3d4', { product_paths: changed.slice(0, 50), product_dirs: ['evidence', 'findings'] });
   const D = write('e5f6a7b8', { product_paths: ['data.json'] });
   const jobs = [A, D];
-  const h = harness({ config: { closeoutGuard: true, startResult: { job_id: 'NEXT', status: 'running' },
+  const h = harness({ config: { dispatchGate: { mode: 'off' }, closeoutGuard: true, startResult: { job_id: 'NEXT', status: 'running' },
     listResult: (argv) => argv.includes('--started-between') ? { jobs, total: jobs.length } : { jobs: [], total: 0 } } });
   const routing = () => JSON.parse(h.requests.filter(({ argv }) => argv[0] === 'start').at(-1).stdin).context.routing ?? {};
   const send = (task, scope = ['fix']) => h.tools.codex_run.execute({ ...RUN, task, write: true, scope }, { agent: agentAt(cwd) });
@@ -11029,7 +11032,7 @@ const LEAKED = ['S3cret', 'abc123', 'Abc@12345', 'P@ssw0rd', 'Xyz789', 'ghx_abcd
 test('predispatch events never carry a credential from the brief, only the rule hit and Chinese context', async (t) => {
   const state = mkdtempSync(path.join(tmpdir(), 'predispatch-guard-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
-  const h = harness({ config: { stateDir: state, taskBriefGuard: 'warn', convergenceGuard: false,
+  const h = harness({ config: { dispatchGate: { mode: 'off' }, stateDir: state, taskBriefGuard: 'warn', convergenceGuard: false,
     startResult: { job_id: 'STARTED', status: 'completed' } } });
   const exec = { agent: agentAt('/work') };
   const briefs = [
@@ -11043,7 +11046,7 @@ test('predispatch events never carry a credential from the brief, only the rule 
   // 没有命中文字的事件（M5 整单重复熔断）：整单原文只留中文和短 ASCII。
   const refused = { job_id: 'REFUSED', status: 'failed', execution_status: 'failed', error_kind: 'model_refused',
     cwd: '/work', context: { owner: 'S1', task: briefs[0], acceptance: RUN.acceptance, write: false } };
-  const m5 = harness({ config: { stateDir: state, taskBriefGuard: 'off', listResult: { jobs: [refused], total: 1 }, statusResult: () => refused } });
+  const m5 = harness({ config: { stateDir: state, taskBriefGuard: 'off', dispatchGate: { mode: 'off' }, listResult: { jobs: [refused], total: 1 }, statusResult: () => refused } });
   await assert.rejects(m5.tools.codex_run.execute({ ...RUN, task: briefs[0] }, exec), /熔断拦截/);
   const journal = readFileSync(path.join(state, 'predispatch-events.jsonl'), 'utf8');
   const events = journal.trim().split('\n').filter(Boolean).map(JSON.parse).filter(event => event.rule);

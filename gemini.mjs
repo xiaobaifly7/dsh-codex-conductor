@@ -10,21 +10,22 @@ const { getRawFs } = await import(new URL(`./worktree.mjs${reloadQuery}`, import
 const { normPath, under, GEMINI_CHECK_HINT } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { lintGeminiWrite, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const currentFs = () => getRawFs?.().fs ?? nodeFs;
-const lstatSync = (...args) => currentFs().lstatSync(...args);
-const mkdirSync = (...args) => currentFs().mkdirSync(...args);
-const opendirSync = (...args) => currentFs().opendirSync(...args);
-const readFileSync = (...args) => currentFs().readFileSync(...args);
-const readdirSync = (...args) => currentFs().readdirSync(...args);
-const realpathSync = (...args) => currentFs().realpathSync(...args);
-const rmdirSync = (...args) => currentFs().rmdirSync(...args);
-const statSync = (...args) => currentFs().statSync(...args);
-const unlinkSync = (...args) => currentFs().unlinkSync(...args);
-const writeFileSync = (...args) => currentFs().writeFileSync(...args);
+const rawLstatSync = (...args) => currentFs().lstatSync(...args);
+const rawMkdirSync = (...args) => currentFs().mkdirSync(...args);
+const rawOpendirSync = (...args) => currentFs().opendirSync(...args);
+const rawReadFileSync = (...args) => currentFs().readFileSync(...args);
+const rawReaddirSync = (...args) => currentFs().readdirSync(...args);
+const rawRealpathSync = (...args) => currentFs().realpathSync(...args);
+const rawRmdirSync = (...args) => currentFs().rmdirSync(...args);
+const rawStatSync = (...args) => currentFs().statSync(...args);
+const rawUnlinkSync = (...args) => currentFs().unlinkSync(...args);
+const rawWriteFileSync = (...args) => currentFs().writeFileSync(...args);
 
 const SOURCE_LIMIT = 1024 * 1024;
 const SNAPSHOT_LIMIT = 1000;
 const DRAFT_LIMIT = 20;
 const KILL_GRACE_MS = 5000;
+const outputWriters = new Map();
 // 只有首块每行都是 YAML 键值或列表项才算模型自带的 frontmatter；以分隔线开头的正文原样保留。
 const YAML_KEY = /[A-Za-z_][\w.-]*[ \t]*:(?:[ \t][^\n]*)?\r?\n/.source;
 const MODEL_FRONTMATTER = new RegExp(String.raw`^\uFEFF?---[ \t]*\r?\n(?:${YAML_KEY}(?:${YAML_KEY}|[ \t]*-[ \t][^\n]*\n)*)?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)`);
@@ -61,7 +62,7 @@ function frontmatterHeader(input) {
 
 // 新文件也按已有父目录的真实路径核对，不能借目录链接写到任务目录外。
 function realPath(file) {
-  if (lstatSync(file, { throwIfNoEntry: false })) return realpathSync(file);
+  if (rawLstatSync(file, { throwIfNoEntry: false })) return rawRealpathSync(file);
   const parent = path.dirname(file);
   if (parent === file) throw new Error(`路径不存在：${file}`);
   return path.join(realPath(parent), path.basename(file));
@@ -72,14 +73,14 @@ function snapshot(directory) {
   const directories = [directory];
   let entries = 0;
   for (const folder of directories) {
-    const dir = opendirSync(folder);
+    const dir = rawOpendirSync(folder);
     try {
       for (let entry; (entry = dir.readSync());) {
         if (++entries > SNAPSHOT_LIMIT) return { files, truncated: true };
         const file = path.join(folder, entry.name);
         if (entry.isDirectory()) directories.push(file);
         else {
-          const info = lstatSync(file);
+          const info = rawLstatSync(file);
           files.set(file, { size: info.size, mtime: info.mtimeMs });
         }
       }
@@ -115,8 +116,8 @@ async function noCodexWriters(conductor, cwd, signal) {
 
 // NTFS file IDs exceed 2^53, so the Number ino of two files created back to back can compare equal.
 const sameFile = (a, b) => {
-  const x = statSync(a, { bigint: true });
-  const y = statSync(b, { bigint: true });
+  const x = rawStatSync(a, { bigint: true });
+  const y = rawStatSync(b, { bigint: true });
   return x.dev === y.dev && x.ino === y.ino;
 };
 
@@ -128,31 +129,48 @@ class LeaseUnavailable extends Error {}
 function linkPost(pool, route, body, timeoutMs, signal) {
   let url, token;
   try {
-    const endpoint = JSON.parse(readFileSync(path.join(path.dirname(pool), '.link-endpoint.json'), 'utf8'));
+    const endpoint = JSON.parse(rawReadFileSync(path.join(path.dirname(pool), '.link-endpoint.json'), 'utf8'));
     url = endpoint.url.replace(/\/+$/, '');
     token = endpoint.token;
   } catch (error) {
     return Promise.reject(new LeaseUnavailable(`没有 dsh-agy-link 地址文件（${error.message}）`));
   }
   return new Promise((resolve, reject) => {
+    let settled = false, deadlineTimer;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      if (error) reject(error);
+      else resolve(value);
+    };
     // node:http 不读 HTTP(S)_PROXY，回环请求不会走给 agy 的代理。
     // 旧版 dsh-agy-link 不写 token 也不校验，这时不带 authorization。
     const headers = { 'content-type': 'application/json', ...(typeof token === 'string' && token ? { authorization: `Bearer ${token}` } : {}) };
-    const request = http.request(`${url}/lease/${route}`, { method: 'POST', headers, timeout: timeoutMs, signal }, (response) => {
+    const request = http.request(`${url}/lease/${route}`, { method: 'POST', headers, signal }, (response) => {
       let text = '';
       response.setEncoding('utf8');
       response.on('data', (chunk) => { text += chunk; });
+      const interrupted = () => finish(new Error(`dsh-agy-link /lease/${route} 响应中断，租约状态未确认`));
+      response.on('aborted', interrupted);
+      response.on('error', interrupted);
+      response.on('close', () => { if (!response.complete) interrupted(); });
       response.on('end', () => {
+        if (!response.complete) return interrupted();
         let reply = null;
         try { reply = JSON.parse(text); } catch {}
-        if (reply && typeof reply === 'object' && 'ok' in reply) return resolve({ status: response.statusCode, reply });
-        reject(response.statusCode === 404 ? new LeaseUnavailable(`dsh-agy-link 没有租约接口（/lease/${route} 返回 404）`)
+        if (reply && typeof reply === 'object' && 'ok' in reply) return finish(null, { status: response.statusCode, reply });
+        finish(response.statusCode === 404 ? new LeaseUnavailable(`dsh-agy-link 没有租约接口（/lease/${route} 返回 404）`)
           : new Error(`dsh-agy-link /lease/${route} 返回 HTTP ${response.statusCode}，不是租约回复`));
       });
     });
-    request.on('timeout', () => request.destroy(Object.assign(new Error(`dsh-agy-link /lease/${route} ${timeoutMs / 1000} 秒内没有响应`), { known: true })));
-    request.on('error', (error) => reject(error.known ? error : error.name === 'AbortError' ? new Error('Gemini 调用已被中止')
-      : new LeaseUnavailable(`dsh-agy-link（${url}）连不上：${error.message}`)));
+    deadlineTimer = setTimeout(() => {
+      const error = new Error(`dsh-agy-link /lease/${route} 超过 ${timeoutMs / 1000} 秒，租约状态未确认`);
+      finish(error);
+      request.destroy(error);
+    }, timeoutMs);
+    request.on('error', (error) => finish(error.name === 'AbortError' ? new Error('Gemini 调用已被中止')
+      : new Error(`dsh-agy-link（${url}）请求失败，租约状态未确认：${error.message}`)));
     request.end(JSON.stringify(body));
   });
 }
@@ -162,7 +180,7 @@ function linkPost(pool, route, body, timeoutMs, signal) {
 export async function leaseAgyAccount(pool, { holder, model, proxy, waitMs = LEASE.waitMs, signal } = {}) {
   let primary = {};
   try {
-    const file = JSON.parse(readFileSync(pool, 'utf8'));
+    const file = JSON.parse(rawReadFileSync(pool, 'utf8'));
     const accounts = Array.isArray(file?.accounts) ? file.accounts : [];
     primary = accounts.find((a) => a?.id === file.primaryAccountId) ?? accounts.find((a) => a?.systemHome === true) ?? {};
   } catch {}
@@ -238,11 +256,13 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
     let child, lines, timer, killTimer, result;
     let stderr = '', responseText = '';
     let settled = false, stopping = '', timeoutKind = null;
+    let closed = false, treeStopped = false, confirmCleanup;
+    const cleanupDone = new Promise((resolve) => { confirmCleanup = resolve; });
     let stdoutBytes = 0, eventCount = 0, lastProgress = performance.now();
     let outputStarted = false, lastEventType = null;
     const eventTypes = new Map();
     const paths = new Set();
-    const finish = (error) => {
+    const finish = (error, cleanupPending = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -260,10 +280,16 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
         ? `agy 拒绝了请求：${(responseText.trim() || String(result?.response ?? '').trim() || stderr.trim()).slice(0, 1000)}`
         : null);
       resolve({ result, write_paths: [...paths], stdout_bytes: stdoutBytes, event_count: eventCount,
+        ...(cleanupPending ? { cleanup_pending: true, cleanup_done: cleanupDone } : {}),
         event_types: Object.fromEntries(eventTypes), last_event_type: lastEventType,
         last_progress_s: (performance.now() - lastProgress) / 1000, timeout_kind: timeoutKind,
         ...(isRefused ? { error_kind: 'model_refused' } : {}),
         ...(finalError ? { error: `${finalError}${error && stderr ? `：${stderr.trim().slice(-1400)}` : ''}`.slice(0, 2000) } : {}) });
+    };
+    const finishStopped = () => {
+      if (!closed || !treeStopped) return;
+      confirmCleanup();
+      finish(stopping);
     };
     const stop = (error) => {
       if (settled || stopping) return;
@@ -271,13 +297,21 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
       clearTimeout(timer);
       if (!child) return finish(error);
       const kill = () => { try { child.kill(); } catch {} };
-      // child.kill() 只结束 agy 本身；Windows 先让 taskkill 结束整棵进程树，再补一次 kill。
+      treeStopped = !child.pid;
+      // Close alone cannot confirm a whole process tree has stopped.
       if (process.platform === 'win32' && child.pid) {
         spawn(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/T', '/F', '/PID', String(child.pid)],
-          { windowsHide: true, stdio: 'ignore' }).on('error', kill).on('close', kill);
+          { windowsHide: true, stdio: 'ignore' }).on('error', kill).on('close', (code) => {
+            treeStopped = code === 0;
+            kill();
+            finishStopped();
+          });
+      } else if (child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); }
+        catch (error) { treeStopped = error.code === 'ESRCH'; kill(); }
       } else kill();
-      // 等 close 后才允许保稿/回滚，避免子进程继续覆盖已恢复的目标；迟迟不关就强制收尾，不让调用和目录占用挂死。
-      killTimer = setTimeout(() => finish(`${error}；子进程 ${KILL_GRACE_MS / 1000} 秒内未关闭，已强制收尾`), KILL_GRACE_MS);
+      // Only settle the receipt at the deadline; keep recovery and ownership until cleanup is confirmed.
+      killTimer = setTimeout(() => finish(`${error}；子进程 ${KILL_GRACE_MS / 1000} 秒内未关闭，已强制收尾回执；清理未确认`, true), KILL_GRACE_MS);
     };
     const onAbort = () => stop('Gemini 调用已被中止');
     const checkTimeout = () => {
@@ -305,7 +339,7 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
         '--print-timeout', `${Math.ceil(cfg.timeoutSeconds / 60)}m`, '--mode', 'accept-edits', '--model', cfg.model,
         // Suffixed model names such as gemini-4-carbon-high carry their own level; agy rejects --effort for some of them.
         ...(cfg.effort ? ['--effort', cfg.effort] : [])],
-      { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
       child.stdout.on('data', (data) => {
         stdoutBytes += Buffer.byteLength(data);
         lastProgress = performance.now();
@@ -338,8 +372,17 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
       });
       child.stderr.on('data', (data) => { stderr = (stderr + data.toString('utf8')).slice(-2000); });
       child.on('error', (error) => stop(`agy 启动失败：${error.message}`));
-      child.on('close', (code) => finish(stopping || (code !== 0 ? `agy exited ${code}` : !result ? 'agy 没有返回 result 事件'
-        : result.status !== 'SUCCESS' ? `agy result ${result.status ?? '无状态'}：${String(result.response ?? '').slice(-1000)}` : null)));
+      child.on('close', (code) => {
+        closed = true;
+        if (stopping) {
+          if (process.platform !== 'win32' && child.pid) {
+            try { process.kill(-child.pid, 0); }
+            catch (error) { treeStopped = error.code === 'ESRCH'; }
+          }
+          finishStopped();
+        } else finish(code !== 0 ? `agy exited ${code}` : !result ? 'agy 没有返回 result 事件'
+          : result.status !== 'SUCCESS' ? `agy result ${result.status ?? '无状态'}：${String(result.response ?? '').slice(-1000)}` : null);
+      });
       child.stdin.on('error', (error) => stop(`agy stdin 失败：${error.message}`));
       signal?.addEventListener('abort', onAbort, { once: true });
       if (signal?.aborted) return onAbort();
@@ -354,12 +397,27 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
   worktree = cfg?.worktree,
   stateDirectory = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'dsh-codex-conductor') } = {}, launch = spawn) {
   const started = performance.now();
-  let restoreOutput, draft;
+  let restoreOutput, draft, outputKey;
+  const owner = {};
   const value = { status: 'failed', output: typeof args?.output === 'string' ? args.output : '', chars: 0, cjk_chars: 0,
     over_limit: false, out_of_scope: [], duration_s: 0, usage: null, model: cfg.forceModel ? cfg.model : args?.model ?? cfg.model, effort: cfg.forceEffort ? cfg.effort : (args?.effort ?? cfg.effort),
     files_changed: [], write_paths: [], unattributed_changes: [], rolled_back: false, attempts: 0, attempt_chars: [],
     reused_draft: false, stdout_bytes: 0, event_count: 0, event_types: {}, last_event_type: null,
     last_progress_s: 0, timeout_kind: null };
+  const saveDraft = () => {
+    if (draft !== undefined) try {
+      if (!stateDirectory) throw new Error('LOCALAPPDATA 未设置，无法保存失败稿');
+      const directory = path.join(stateDirectory, 'gemini-drafts');
+      rawMkdirSync(directory, { recursive: true });
+      const name = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.md`;
+      const file = path.join(directory, name);
+      rawWriteFileSync(file, draft, { flag: 'wx' });
+      value.draft_path = file;
+      for (const old of rawReaddirSync(directory).filter((entry) => entry.endsWith('.md') && entry !== name).sort().slice(0, -(DRAFT_LIMIT - 1))) {
+        rawUnlinkSync(path.join(directory, old));
+      }
+    } catch (draftError) { value.draft_error = `保存或清理失败稿失败：${draftError.message}`; }
+  };
   try {
     if (typeof args?.prompt !== 'string' || args.prompt.trim().length < 10) throw new Error('prompt 必须是至少 10 个字符的写作要求');
     for (const key of ['cwd', 'output', 'model']) if ((key !== 'model' || args[key] !== undefined) &&
@@ -370,18 +428,18 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
     const header = frontmatterHeader(args.frontmatter);
     if (!Array.isArray(args.sources) || args.sources.length < 1 || args.sources.length > 20 ||
         args.sources.some((file) => typeof file !== 'string' || !file.trim())) throw new Error('sources 必须是 1 到 20 个非空文件路径');
-    const cwd = realpathSync(nativePath(args.cwd));
-    if (!statSync(cwd).isDirectory()) throw new Error('cwd 必须是已有目录');
+    const cwd = rawRealpathSync(nativePath(args.cwd));
+    if (!rawStatSync(cwd).isDirectory()) throw new Error('cwd 必须是已有目录');
     const resolve = (file) => realPath(path.resolve(cwd, nativePath(file)));
     value.output = resolve(args.output);
-    const outputKey = normPath(value.output);
+    outputKey = normPath(value.output);
     if (!under(outputKey, normPath(cwd))) throw new Error('output 必须落在任务目录内');
-    const outputInfo = lstatSync(value.output, { throwIfNoEntry: false });
+    const outputInfo = rawLstatSync(value.output, { throwIfNoEntry: false });
     if (outputInfo && !outputInfo.isFile()) throw new Error('output 必须是文件');
     let bytes = 0;
     const sources = args.sources.map((file) => {
       const source = resolve(file);
-      const info = statSync(source);
+      const info = rawStatSync(source);
       if (!info.isFile()) throw new Error(`素材必须是已有文件：${file}`);
       if (normPath(source) === outputKey || (outputInfo && sameFile(source, value.output))) {
         throw new Error('output 不能与 sources 相同');
@@ -398,9 +456,9 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       if (typeof args.reuse_draft !== 'string' || !args.reuse_draft.trim() || !stateDirectory) {
         throw new Error('reuse_draft 必须是插件草稿目录内的 .md 文件路径');
       }
-      const directory = realpathSync(path.join(stateDirectory, 'gemini-drafts'));
+      const directory = rawRealpathSync(path.join(stateDirectory, 'gemini-drafts'));
       const file = resolve(args.reuse_draft);
-      const info = statSync(file);
+      const info = rawStatSync(file);
       if (!under(normPath(file), normPath(directory)) || path.extname(file).toLowerCase() !== '.md' || !info.isFile()) {
         throw new Error('reuse_draft 只接受插件草稿目录内的 .md 文件');
       }
@@ -411,12 +469,14 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       reused = file;
     }
     if (busy) throw new Error(busy);
+    if (outputWriters.has(outputKey)) throw new Error('output 已被其他 gemini_write 占用，请先等它结束');
+    outputWriters.set(outputKey, owner);
     signal?.throwIfAborted();
     await noCodexWriters(conductor, cwd, signal);
     signal?.throwIfAborted();
     bytes = 0;
     for (const source of sources) {
-      const content = readFileSync(source.path);
+      const content = rawReadFileSync(source.path);
       bytes += content.length;
       if (bytes > SOURCE_LIMIT) throw new Error('sources 总大小超过 1 MiB 上限，请缩小素材后再写');
       source.content = content.toString('utf8');
@@ -446,24 +506,25 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       `\n## 内联素材\n${JSON.stringify(sources)}\n\n${constraint}`;
     const directory = path.dirname(value.output);
     const made = [];
-    for (let folder = directory; !lstatSync(folder, { throwIfNoEntry: false }); folder = path.dirname(folder)) made.push(folder);
-    mkdirSync(directory, { recursive: true });
+    for (let folder = directory; !rawLstatSync(folder, { throwIfNoEntry: false }); folder = path.dirname(folder)) made.push(folder);
+    rawMkdirSync(directory, { recursive: true });
     const before = snapshot(directory);
     const outputStamp = () => {
-      const info = lstatSync(value.output, { throwIfNoEntry: false });
+      const info = rawLstatSync(value.output, { throwIfNoEntry: false });
       return info && { size: info.size, mtime: info.mtimeMs };
     };
     if (outputInfo) before.files.set(value.output, outputStamp());
-    const original = outputInfo ? readFileSync(value.output) : null;
+    const original = outputInfo ? rawReadFileSync(value.output) : null;
     restoreOutput = () => {
-      const info = lstatSync(value.output, { throwIfNoEntry: false });
+      if (outputWriters.get(outputKey) !== owner) throw new Error('output 已不属于本次写作，拒绝回滚');
+      const info = rawLstatSync(value.output, { throwIfNoEntry: false });
       if (normPath(realPath(value.output)) !== outputKey || (info && !info.isFile())) {
         throw new Error('output 已被替换成其他路径或不是文件');
       }
-      if (original !== null) writeFileSync(value.output, original);
-      else if (info) unlinkSync(value.output);
+      if (original !== null) rawWriteFileSync(value.output, original);
+      else if (info) rawUnlinkSync(value.output);
       // 本次新建的父目录由深到浅删除；已有其他内容的目录保留。
-      for (const folder of made) try { rmdirSync(folder); } catch { break; }
+      for (const folder of made) try { rawRmdirSync(folder); } catch { break; }
       value.restored_to = original === null ? 'absent' : 'original_content';
     };
     const deadline = performance.now() + cfg.timeoutSeconds * 1000;
@@ -474,7 +535,7 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       }
       let run = { write_paths: [] };
       if (reused) {
-        writeFileSync(value.output, readFileSync(reused));
+        rawWriteFileSync(value.output, rawReadFileSync(reused));
         value.reused_draft = true;
       } else {
         value.attempts++;
@@ -488,8 +549,10 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
             { cwd, signal, deadline, prelinted: true }, launch);
           run = attempt;
         } finally {
-          await lease?.release(!attempt?.error && attempt?.result?.status === 'SUCCESS', attempt?.error ?? 'agy 没有正常结束')
-            .catch(() => {});
+          if (!attempt?.cleanup_pending) {
+            await lease?.release(!attempt?.error && attempt?.result?.status === 'SUCCESS', attempt?.error ?? 'agy 没有正常结束')
+              .catch(() => {});
+          }
         }
         value.stdout_bytes += run.stdout_bytes ?? 0;
         value.event_count += run.event_count ?? 0;
@@ -499,6 +562,32 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
         value.last_event_type = run.last_event_type ?? value.last_event_type;
         value.last_progress_s = run.last_progress_s ?? 0;
         value.timeout_kind = run.timeout_kind ?? null;
+        if (run.cleanup_pending) {
+          value.cleanup_pending = true;
+          value.recovery_pending = { output: value.output, restore_to: original === null ? 'absent' : 'original_content' };
+          const recovery = run.cleanup_done.then(async () => {
+            try {
+              if (rawLstatSync(value.output, { throwIfNoEntry: false })?.isFile() && normPath(realPath(value.output)) === outputKey) {
+                const written = rawReadFileSync(value.output);
+                if (original === null || !written.equals(original)) {
+                  draft = header + (header ? written.toString('utf8').replace(MODEL_FRONTMATTER, '') : written.toString('utf8'));
+                  saveDraft();
+                }
+              }
+            } catch (error) { value.draft_error = `读取失败稿失败：${error.message}`; }
+            try {
+              restoreOutput();
+              value.rolled_back = true;
+              value.cleanup_pending = false;
+              delete value.recovery_pending;
+              outputWriters.delete(outputKey);
+            } catch (error) { value.recovery_error = error.message; }
+            await lease?.release(false, run.error);
+            return !value.cleanup_pending;
+          });
+          Object.defineProperty(value, 'cleanup_done', { value: recovery });
+          throw new Error(run.error);
+        }
       }
       value.usage = run.result?.usage ?? null;
       value.write_paths = [...new Set([...value.write_paths, ...run.write_paths])];
@@ -538,15 +627,15 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       value.cjk_chars = 0;
       value.over_limit = false;
       try {
-        if (normPath(realPath(value.output)) !== outputKey || !statSync(value.output).isFile()) throw new Error('output 已被替换成其他路径或不是文件');
+        if (normPath(realPath(value.output)) !== outputKey || !rawStatSync(value.output).isFile()) throw new Error('output 已被替换成其他路径或不是文件');
         // With overwrite=true the old file is still there when Gemini fails before writing. One run saved that old
         // text as its draft, and reuse_draft then reported the unchanged chapter as freshly written by Gemini.
         if (!reused && original !== null && !eventKeys.has(outputKey) &&
             !value.files_changed.some((file) => normPath(file.path) === outputKey) &&
-            readFileSync(value.output).equals(original)) {
+            rawReadFileSync(value.output).equals(original)) {
           throw new Error('Gemini 没有改写 output，文件里仍是写作前的旧内容，不能当作本次草稿');
         }
-        content = readFileSync(value.output, 'utf8');
+        content = rawReadFileSync(value.output, 'utf8');
         if (header) content = content.replace(MODEL_FRONTMATTER, '');
         draft = header + content;
         value.chars = [...content].length;
@@ -565,7 +654,7 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       if (value.over_limit) errors.push(`output 超过 max_chars=${args.max_chars}`);
       if (errors.length) throw new Error(errors.join('；'));
       if (header) {
-        writeFileSync(value.output, header + content);
+        rawWriteFileSync(value.output, header + content);
         if (!value.files_changed.some((file) => file.path === value.output)) {
           value.files_changed.push({ path: value.output, change: original === null ? 'added' : 'modified' });
         }
@@ -576,36 +665,29 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
     }
   } catch (error) {
     let message = error?.message ?? error;
-    if (restoreOutput) {
+    if (restoreOutput && !value.cleanup_pending) {
       value.before_rollback = {};
       for (const key of ['chars', 'cjk_chars', 'over_limit', 'files_changed', 'unattributed_changes']) {
         value.before_rollback[key] = value[key];
         delete value[key];
       }
-      if (draft !== undefined) try {
-        if (!stateDirectory) throw new Error('LOCALAPPDATA 未设置，无法保存失败稿');
-        const directory = path.join(stateDirectory, 'gemini-drafts');
-        mkdirSync(directory, { recursive: true });
-        const name = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.md`;
-        const file = path.join(directory, name);
-        writeFileSync(file, draft, { flag: 'wx' });
-        value.draft_path = file;
-        for (const old of readdirSync(directory).filter((entry) => entry.endsWith('.md') && entry !== name).sort().slice(0, -(DRAFT_LIMIT - 1))) {
-          unlinkSync(path.join(directory, old));
-        }
-      } catch (draftError) { value.draft_error = `保存或清理失败稿失败：${draftError.message}`; }
+      saveDraft();
       try { restoreOutput(); value.rolled_back = true; }
       catch (restoreError) { message = `恢复 output 失败：${restoreError.message}；${message}`; }
-      try { value.target_exists = !!lstatSync(value.output, { throwIfNoEntry: false }); }
+      try { value.target_exists = !!rawLstatSync(value.output, { throwIfNoEntry: false }); }
       catch (stateError) {
         value.target_exists = null;
         message = `无法确认 output 是否存在：${stateError.message}；${message}`;
       }
     }
     value.error = (String(message).startsWith('gemini_write: ') ? String(message) : `gemini_write: ${message}`).slice(0, 2000);
+  } finally {
+    if (!value.cleanup_pending && outputWriters.get(outputKey) === owner) outputWriters.delete(outputKey);
   }
   value.duration_s = (performance.now() - started) / 1000;
-  if (restoreOutput && value.status === 'failed') {
+  if (value.cleanup_pending) {
+    value.next = '清理未确认，output 仍被占用，尚未回滚；进程树退出后自动恢复，请勿启动新的写作。';
+  } else if (restoreOutput && value.status === 'failed') {
     value.next = !value.rolled_back ? '恢复 output 失败，先处理 error 并确认目标状态。'
       : value.target_exists === null ? '目标已回滚，但无法确认当前是否存在，请先处理 error。'
         : value.target_exists ? '目标已恢复原内容，本次生成稿未写入。' : '目标未写入，回滚后不存在。';

@@ -12263,5 +12263,85 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertIn("shared.txt", patch_text)
 
 
+class GeminiFinishDeadline268Tests(unittest.TestCase):
+    def setUp(self):
+        import codex_runner
+        self.r = codex_runner
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.logs = self.root / "brain" / ".system_generated" / "logs"
+        self.logs.mkdir(parents=True)
+        self.transcript = self.logs / "transcript_full.jsonl"
+        self.transcript.write_text("")
+        self.args = argparse.Namespace(cwd=str(self.root), sandbox="read-only", engine="gemini",
+                                       agy_command="fake-agy", timeout=1.0, idle_timeout=1.0,
+                                       reconnect_timeout=1.0, exit_grace=10.0, agy_home=None)
+        with mock.patch.object(self.r, "agy_brain_dir", return_value=self.root / "brain"):
+            self.monitor = self.r.AgyBrainMonitor(self.args)
+            self.monitor.attach("test-conversation")
+        self.append({"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1,
+                     "tool_calls": [{"name": "finish", "id": "finish1", "args": {"summary": "finished"}}]},
+                    {"type": "GENERIC", "status": "DONE", "step_index": 2,
+                     "tool_call_id": "finish1", "content": "Task is complete."})
+
+    def append(self, *steps):
+        with self.transcript.open("a") as output:
+            for step in steps:
+                output.write(json.dumps(step) + "\n")
+
+    def test_finish_grace_is_not_extended_by_background_transcript_growth(self):
+        self.assertIsNotNone(self.monitor.finished_report(100.0))
+        for now in (100.5, 101.0, 101.5):
+            self.append({"type": "GENERIC", "status": "RUNNING", "step_index": 50,
+                         "content": "Tool is running as a background task"})
+            self.monitor.finished_report(now)
+        self.assertTrue(self.monitor.ready_for_forced_finish(101.5, 1.0))
+
+    def test_total_timeout_still_applies_after_finish_with_growing_transcript(self):
+        import agy_runner
+        import queue
+        clock = [100.0]
+        queued = queue.Queue()
+        testcase = self
+
+        class TimedQueue:
+            def put(self, item):
+                queued.put(item)
+
+            def get(self, timeout):
+                clock[0] += 0.5
+                if clock[0] > 104.0:
+                    testcase.fail("finish disabled the 1s total timeout for over 4s")
+                return queued.get_nowait()
+
+        real_poll = self.monitor.poll_activity
+
+        def poll(now):
+            self.append({"type": "GENERIC", "status": "RUNNING", "step_index": 50,
+                         "content": "Tool is running as a background task"})
+            return real_poll(now)
+
+        proc = mock.Mock(pid=987654321, stdin=io.BytesIO(), stdout=io.BytesIO())
+        run = self.root / "run"
+        run.mkdir()
+        with mock.patch.object(self.r, "IS_WIN", False), \
+                mock.patch.object(self.r, "acquire_file_lock", return_value=mock.MagicMock()), \
+                mock.patch.object(self.r, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0])), \
+                mock.patch.object(self.r, "stagger_agy_launch"), \
+                mock.patch.object(self.r, "AgyBrainMonitor", return_value=self.monitor), \
+                mock.patch.object(self.monitor, "poll_activity", side_effect=poll), \
+                mock.patch.object(agy_runner, "build_command", return_value=(["never-executed"], {})), \
+                mock.patch.object(self.r.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(self.r.threading, "Thread"), \
+                mock.patch.object(self.r.queue, "Queue", return_value=TimedQueue()), \
+                mock.patch.object(self.r, "record_pid"), \
+                mock.patch.object(self.r, "stop_attempt"), \
+                mock.patch.object(self.r, "clear_attempt_record"):
+            result = self.r.run_process(self.args, "test", run, "test-conversation")
+        self.assertEqual(result["end_reason"], "timeout")
+        self.assertFalse(result["completed"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

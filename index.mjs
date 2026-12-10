@@ -56,6 +56,7 @@ const rawLstatSync = (...args) => (currentRawFs()?.lstatSync ?? lstatSync)(...ar
 const rawRealpathSync = (...args) => (currentRawFs()?.realpathSync ?? realpathSync)(...args);
 const rawReadFileSync = (...args) => (currentRawFs()?.readFileSync ?? readFileSync)(...args);
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
+const { evaluateDispatchGate, DISPATCH_GATE_COUNTERS } = await import(new URL(`./dispatch-gate.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
   createdSince, acceptedReports, RESEARCH_TASK_RULES } =
@@ -2832,6 +2833,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 进程内互斥表（lockKey -> in-flight Promise）：防止同一目的并发派出多张自动解冲突写单，
   // 并将 onAutoResolveJobFailed 纳入同一临界区避免迟到失败事件与重试派单竞态。
   const inFlightAutoResolves = new Map();
+  const dispatchingAutoResolveJobs = new Set();
   const NON_WORKING_INTENT_STATES = new Set(['done', 'ready_to_merge', 'dropped']);
   // 安全检查（旧 conv/<tag> 分支未完时不强切按目的走）：
   // 1. 首次创建目的分支 intent/<conv>/<I> 时，ensureIntentBranch（worktree.mjs）在无未合并前置依赖时
@@ -3095,20 +3097,87 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return undefined;
   };
   const owns = (id, owner) => Boolean(id && owner) && aliases.owners(id).includes(owner);
+  const isExecutionOwner = (owner, agent) => Boolean(owner && agent?.id)
+    && agent.id === (lastSuccessor(aliases, owner) ?? owner);
+  async function resolveExecutionOwner(owner, candidate) {
+    if (isExecutionOwner(owner, candidate)) return candidate;
+    const target = lastSuccessor(aliases, owner) ?? owner;
+    const live = ctx.get?.('agents')?.get?.(target);
+    if (isExecutionOwner(owner, live)) return live;
+    try {
+      const resolved = await ctx.get?.('sessionController')?.resolveAgent?.(target);
+      if (isExecutionOwner(owner, resolved?.agent)) return resolved.agent;
+    } catch (error) {
+      ctx.logger?.warn?.(`[codex-conductor] 无法解析任务属主 ${target}：${errorText(error)}`);
+    }
+    return undefined;
+  }
   // 直接执行模式：用户在会话里用 /conductor direct on 打开后，该会话不受护栏、不注入规划要求，由 DeepSeek 自己动手。
   // 记在状态目录里，重启后保持；交接出的继任会话沿用前任的设置。
   const directFile = stateDirectory && path.join(stateDirectory, 'direct-sessions.json');
-  const directSessions = new Set((() => {
-    try { return JSON.parse(readFileSync(directFile, 'utf8')).sessions.filter(id => typeof id === 'string'); } catch { return []; }
-  })());
-  const directMode = (id) => Boolean(id) && aliases.owners(id).some(owner => directSessions.has(owner));
+  let directSessions = new Set();
+  let directReadError;
+  const readDirectSessions = () => {
+    if (!directFile) return { sessions: [...directSessions] };
+    try {
+      const value = JSON.parse(readFileSync(directFile, 'utf8'));
+      if (!Array.isArray(value.sessions) || !value.sessions.every(id => typeof id === 'string')) {
+        throw new Error('direct-sessions.json: invalid sessions');
+      }
+      return value;
+    } catch (error) {
+      if (error.code === 'ENOENT') return { sessions: [] };
+      throw error;
+    }
+  };
+  const directMode = (id) => {
+    if (!id) return false;
+    try {
+      directSessions = new Set(readDirectSessions().sessions);
+      directReadError = undefined;
+    } catch (error) {
+      const message = `${error.code ?? error.name}: ${errorText(error)}`;
+      if (message !== directReadError) {
+        directReadError = message;
+        ctx.logger?.warn?.(`[codex-conductor] 无法读取 direct-sessions.json，沿用上次成功读取的模式（首次失败保持护栏开启）：${message}`);
+      }
+    }
+    return aliases.owners(id).some(owner => directSessions.has(owner));
+  };
   const setDirectMode = (id, on) => {
-    const next = new Set(directSessions);
-    for (const owner of aliases.owners(id)) next.delete(owner);
-    if (on) next.add(id);
-    if (directFile) writeJsonAtomic(directFile, { sessions: [...next] });
-    directSessions.clear();
-    for (const owner of next) directSessions.add(owner);
+    let lock;
+    const lockFile = directFile && `${directFile}.lock`;
+    if (lockFile) {
+      const deadline = Date.now() + 1000;
+      let reclaimed = false;
+      for (;;) {
+        try { lock = openSync(lockFile, 'wx'); break; }
+        catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+          if (!reclaimed) {
+            try {
+              if (Date.now() - fs.statSync(lockFile).mtimeMs > 30_000) {
+                fs.unlinkSync(lockFile);
+                reclaimed = true;
+                continue;
+              }
+            } catch (error) { if (error.code !== 'ENOENT') throw error; }
+          }
+          if (Date.now() >= deadline) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        }
+      }
+    }
+    try {
+      const value = readDirectSessions();
+      const next = new Set(value.sessions);
+      for (const owner of aliases.owners(id)) next.delete(owner);
+      if (on) next.add(id);
+      if (directFile) writeJsonAtomic(directFile, { ...value, sessions: [...next] });
+      directSessions = next;
+    } finally {
+      if (lock !== undefined) { closeSync(lock); fs.unlinkSync(lockFile); }
+    }
   };
   // 中途切换时只换系统提示词不够：长对话里规划端会照着前面的做法继续。切换后的下一条用户消息附一条说明，只附一次。
   // shortcut: 待附的说明只记在内存里，切换后、下一条消息前重载插件就不附了（系统提示词仍按新模式），需要时再存进 direct-sessions.json。
@@ -4261,11 +4330,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 登记 DSH 后台任务（同一个 runner 任务只登记一个），结束后由 DSH 把结果送回会话；
   // 没有 jobs 服务、没有 agent 或登记失败时返回 undefined，调用方直接等待 runner。
   // label：任务表里这一行的标题，带上任务摘要才看得出是哪件事；codex_status 补登记时不知道任务，只用 job_id
-  function background(jobId, exec, finish, label = `Codex ${jobId}`) {
-    if (!exec?.agent) return undefined;
+  function background(jobId, exec, finish, label = `Codex ${jobId}`, jobOwner) {
+    if (!exec?.agent || (jobOwner && !isExecutionOwner(jobOwner, exec.agent))) return undefined;
     try {
       const live = liveBackground(jobId, exec);
       if (live) return live;
+      if (!isExecutionOwner(jobOwner, exec.agent)) return undefined;
       const jobs = ctx.get?.('jobs');
       if (!jobs) return undefined;
       const owner = exec.agent.id;
@@ -4412,7 +4482,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function notifyOnDone(value, exec, finish, { omitWait = false } = {}) {
     if (value.status !== 'running' || !value.job_id) return value;
     rememberDispatch(value.job_id, value.started_at * 1000);
-    const id = background(value.job_id, exec, finish)?.id;
+    const id = background(value.job_id, exec, finish, undefined, value.context?.owner ?? productJobs.get(value.job_id))?.id;
     if (id === undefined) return value;
     const outputCall = `job_output(${JSON.stringify({ job_id: id })})`;
     const wait = omitWait ? '' : waitForJob(value.job_id);
@@ -5036,6 +5106,46 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
     }
     const tool = continuation ? 'codex_continue' : 'codex_run';
+    if (!verificationOf && !guard.autoResolve) {
+      const gateInput = continuation
+        ? { task: continuation.task ?? originalTask, answers: continuation.answers, resolution: continuation.resolution, rerun_after_change: args.rerun_after_change }
+        : { task: originalTask, acceptance: args.acceptance, rerun_after_change: args.rerun_after_change };
+      let gateRes;
+      try {
+        gateRes = evaluateDispatchGate(gateInput, {
+          tool, continuation: Boolean(continuation), gateCfg: cfg.dispatchGate ?? config?.dispatchGate,
+          plannerFile, stateDirectory, logger: ctx.logger,
+        });
+      } catch (gateError) {
+        ctx.logger?.error?.(`[codex-conductor] dispatch-gate 评估异常（fail-closed 拒绝派单）：${errorText(gateError)}`);
+        throw reject(`${tool}: [DG 派单门禁内部异常拦截] 门禁评估异常（${errorText(gateError)}）；未启动执行端。`);
+      }
+      if (gateRes.hits.length) {
+        Object.assign(PREDISPATCH_COUNTERS, DISPATCH_GATE_COUNTERS);
+        recordPredispatchHits(exec?.agent?.id, gateRes.hits, gateInput, tool);
+      }
+      if (gateRes.action === 'block') throw reject(gateRes.blocks.map(hit => hit.message).join('\n'));
+      if (gateRes.action === 'rewrite') {
+        if (continuation) {
+          const prevRes = continuation.resolution;
+          const prevAnsJson = continuation.answers?.length ? JSON.stringify(continuation.answers) : '';
+          continuation = { ...continuation, answers: gateRes.output.answers, resolution: gateRes.output.resolution };
+          let nextTask = args.task;
+          if (prevRes && gateRes.output.resolution !== prevRes) nextTask = nextTask.replaceAll(`规划端解决依据（仅补充信息）：${prevRes}`, `规划端解决依据（仅补充信息）：${gateRes.output.resolution}`);
+          if (prevAnsJson && gateRes.output.answers?.length) nextTask = nextTask.replaceAll(`规划端回答（仅补充信息）：${prevAnsJson}`, `规划端回答（仅补充信息）：${JSON.stringify(gateRes.output.answers)}`);
+          args = { ...args, task: nextTask, ...(gateRes.output.rerun_after_change !== undefined ? { rerun_after_change: gateRes.output.rerun_after_change } : {}) };
+        } else {
+          originalTask = gateRes.output.task;
+          args = { ...args, task: gateRes.output.task, acceptance: gateRes.output.acceptance, ...(gateRes.output.rerun_after_change !== undefined ? { rerun_after_change: gateRes.output.rerun_after_change } : {}) };
+        }
+        routing = { ...routing, dispatch_gate_rewritten: [...new Set(gateRes.rewrites.map(r => r.rule))] };
+        lintWarnings.push(`${tool}: [DG 自动改写放行] 已对本单 ${gateRes.rewrites.map(r => `${r.field}:L${r.line}(${r.rule})`).join('、')} 执行中性化/只留证自动改写。`);
+      }
+      if (gateRes.warnings.length) {
+        for (const w of gateRes.warnings) ctx.logger?.warn?.(`[codex-conductor] ${w.message}`);
+        lintWarnings.push(...gateRes.warnings.map(w => w.message));
+      }
+    }
     let worktreeLine;
     let placedWorktree;
     let sharedAuditRepo = null;
@@ -5503,7 +5613,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         saveMainCheckoutBeforeSnapshot(started.job_id, mainCheckoutBefore);
       }
       await guard.onStarted?.(started);
-      if (cfg.plannerReads === 'products') rememberJob(started, owner);
+      rememberJob(started, owner);
     } finally {
       dispatching--;
       if (writer) startingWrites.delete(writer);
@@ -5567,7 +5677,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const label = `Codex ${started.job_id} · ${taskLine(args, 40)}`;
     let value;
     if (started.status === 'running' && started.job_id) {
-      const bg = background(started.job_id, exec, finish, label);
+      const bg = background(started.job_id, exec, finish, label, exec?.agent?.id);
       try {
         value = await collect(started.job_id, bg, bg ? 0 : (args.wait_seconds ?? cfg.waitSeconds), exec?.signal);
       } catch (error) {
@@ -6176,6 +6286,37 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (exec?.agent?.id === canon) return exec.agent;
     return ctx.get?.('agents')?.get?.(canon);
   }
+  const dagCancellationPending = dag => dag?.nodes.some(node => node.cancel_pending);
+  const dagStatusView = dag => dagCancellationPending(dag) ? { ...dag, status: 'cancelling' } : dag;
+  function confirmDagCancellation(dag, result) {
+    if (cancelUnconfirmed(result) || !['completed', 'failed', 'cancelled'].includes(result?.status)) return false;
+    let changed = false;
+    for (const node of dag.nodes) {
+      if (!node.cancel_job_ids?.includes(result.job_id)) continue;
+      node.cancel_job_ids = node.cancel_job_ids.filter(id => id !== result.job_id);
+      node.cancel_pending = node.cancel_job_ids.length > 0 || Boolean(node.dispatch_token);
+      node.blocked_reason = node.cancel_pending ? 'cancel_unconfirmed' : 'dag_cancelled';
+      changed = true;
+    }
+    return changed;
+  }
+  async function cancelDagJobs(owner, dagId) {
+    const dag = dagStore.getByIdOrActive(owner, dagId);
+    const ids = [...new Set((dag?.nodes ?? []).flatMap(node => node.cancel_job_ids ?? []))];
+    const results = [];
+    for (const jobId of ids) {
+      const result = await conductor.cancel(jobId).catch(error => ({ error: errorText(error) }));
+      results.push({ job_id: jobId, status: result?.status ?? 'error' });
+      await dagStore.withLock(owner, () => {
+        const doc = dagStore.load(owner);
+        if (doc.active?.dag_id !== dagId) return;
+        if (confirmDagCancellation(doc.active, { ...result, job_id: jobId })) {
+          dagStore.saveDoc(owner, doc, { expectedRevision: doc.active.revision });
+        }
+      });
+    }
+    return results;
+  }
   function activeWriteLockRootsFromJobs(jobs) {
     const list = [];
     for (const rj of Array.isArray(jobs) ? jobs : []) {
@@ -6370,9 +6511,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             if (node.state === 'cancelled' || node.state === 'passed') {
               if (!node.job_history.includes(value.job_id)) {
                 node.job_history.push(value.job_id);
-                dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
               }
-              return { continueLoop: true, dag };
+              if (node.cancel_pending) {
+                node.active_job_id = value.job_id;
+                node.dispatch_token = null;
+                node.dispatch_attempt_at = null;
+                node.cancel_job_ids = [...new Set([...(node.cancel_job_ids ?? []), value.job_id])];
+              }
+              dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
+              return { continueLoop: true, dag, cancelLate: node.cancel_pending };
             }
             if (node.active_job_id !== value.job_id && !node.job_history.includes(value.job_id)) {
               node.active_job_id = value.job_id;
@@ -6433,6 +6580,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
         return { continueLoop: true, dag };
       });
+      if (commitOutcome.cancelLate) await cancelDagJobs(owner, claimed.dagId);
       if (!commitOutcome.continueLoop) return { dispatched, dag: commitOutcome.dag };
     }
     return { dispatched, dag: dagStore.getActive(owner) };
@@ -6476,7 +6624,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (disposed) return { matched: false };
       const doc = dagStore.load(owner);
       const dag = doc.active;
-      if (!dag || !ACTIVE_DAG_STATUSES.has(dag.status)) return { matched: false };
+      if (!dag) return { matched: false };
+      if (confirmDagCancellation(dag, completed)) {
+        dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
+        return { matched: true, dag };
+      }
+      if (!ACTIVE_DAG_STATUSES.has(dag.status)) return { matched: false };
       let node = null;
       if (isVerify) {
         const targetId = completed.context.verification_of;
@@ -6673,7 +6826,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (disposed || unknownState(job)) continue;
         if (job.status === 'running') {
           if (agent && !liveBackground(job.job_id, exec, true)) {
-            background(job.job_id, exec, finishStatus, `Codex ${job.job_id}`);
+            background(job.job_id, exec, finishStatus, `Codex ${job.job_id}`, job.context?.owner);
           }
           continue;
         }
@@ -6765,7 +6918,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (disposed || unknownState(vJob)) continue;
         if (vJob.status === 'running') {
           if (agent && !liveBackground(vJob.job_id, exec, true)) {
-            background(vJob.job_id, exec, finishStatus, `Codex ${vJob.job_id}`);
+            background(vJob.job_id, exec, finishStatus, `Codex ${vJob.job_id}`, vJob.context?.owner);
           }
           continue;
         }
@@ -6843,7 +6996,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           throw new Error('codex_dag: 需要当前会话 ID 和插件状态目录。');
         }
         if (action === 'status') {
-          const dag = dagStore.getByIdOrActive(owner, args.dag_id ?? null);
+          const dag = dagStatusView(dagStore.getByIdOrActive(owner, args.dag_id ?? null));
           return {
             dag_id: dag?.dag_id ?? null,
             status: dag?.status ?? 'none',
@@ -6883,7 +7036,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           await dagStore.withLock(owner, () => {
             if (disposed) throw new Error('codex_dag: 插件实例已卸载，请重试。');
             const doc = dagStore.load(owner);
-            if (doc.active && ACTIVE_DAG_STATUSES.has(doc.active.status)) {
+            if (doc.active && (ACTIVE_DAG_STATUSES.has(doc.active.status) || dagCancellationPending(doc.active))) {
               throw new Error(
                 `codex_dag(submit): 当前会话已有活跃 DAG ${doc.active.dag_id}（状态 ${doc.active.status}）；` +
                 '请先用 codex_dag(action="status") 查看进度，或用 codex_dag(action="cancel") 取消旧图后再提交新图。',
@@ -6894,7 +7047,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             dagStore.saveDoc(owner, doc);
           });
           const tick = await scheduleDagTick(owner, exec);
-          const dag = tick.dag ?? dagStore.getByIdOrActive(owner, validated.dag_id);
+          const dag = dagStatusView(tick.dag ?? dagStore.getByIdOrActive(owner, validated.dag_id));
           const dispatched = tick.dispatched.length
             ? tick.dispatched
             : dag.nodes
@@ -6914,27 +7067,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           };
         }
         if (action === 'cancel') {
-          const { dagId, runningToCancel } = await dagStore.withLock(owner, () => {
+          const dagId = await dagStore.withLock(owner, () => {
             const doc = dagStore.load(owner);
             const dag = doc.active;
-            if (!dag || !ACTIVE_DAG_STATUSES.has(dag.status)) {
+            if (!dag || (!ACTIVE_DAG_STATUSES.has(dag.status) && !dagCancellationPending(dag))) {
               throw new Error('codex_dag(cancel): 当前会话没有活跃的任务依赖图。');
             }
             if (args.dag_id && dag.dag_id !== args.dag_id) {
               throw new Error(`codex_dag(cancel): 活跃图是 ${dag.dag_id}，与传入的 ${args.dag_id} 不符。`);
             }
-            const res = applyCancelDag(dag, args.node_ids ?? null);
-            dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
-            return { dagId: dag.dag_id, runningToCancel: res.runningToCancel };
-          });
-          const cancelledRunning = [];
-          if (args.cancel_running === true && runningToCancel.length) {
-            for (const jid of runningToCancel) {
-              const r = await conductor.cancel(jid).catch(error => ({ error: errorText(error) }));
-              cancelledRunning.push({ job_id: jid, status: r?.status ?? 'error' });
+            // 保存派单中的取消意图，runner 返回 job_id 后仍必须兑现。
+            const selected = dag.nodes.filter(node => !args.node_ids?.length || args.node_ids.includes(node.id));
+            applyCancelDag(dag, args.node_ids ?? null);
+            if (args.cancel_running === true) {
+              for (const node of selected) {
+                if (node.state !== 'cancelled') continue;
+                node.cancel_job_ids = [...new Set([...(node.cancel_job_ids ?? []),
+                  node.active_job_id, node.verify_job_id].filter(Boolean))];
+                node.cancel_pending = node.cancel_job_ids.length > 0 || Boolean(node.dispatch_token);
+                if (node.cancel_pending) node.blocked_reason = 'cancel_unconfirmed';
+              }
             }
-          }
-          const dag = dagStore.getByIdOrActive(owner, dagId);
+            dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
+            return dag.dag_id;
+          });
+          const cancelledRunning = args.cancel_running === true ? await cancelDagJobs(owner, dagId) : [];
+          const dag = dagStatusView(dagStore.getByIdOrActive(owner, dagId));
           return {
             status: dag?.status ?? 'cancelled',
             dag_id: dagId,
@@ -7785,7 +7943,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       // 取消未确认时撤掉等待，免得吞掉任务之后真正结束时的通知。
       const stop = new AbortController();
       const settled = bg?.jobs.wait(bg.id, CANCEL_SETTLE_MS, bg.owner, stop.signal).catch(() => {});
-      const value = await conductor.cancel(args.job_id);
+      let value;
+      try {
+        value = await conductor.cancel(args.job_id);
+      } catch (error) {
+        stop.abort();
+        throw error;
+      }
       const unconfirmed = cancelUnconfirmed(value);
       if (unconfirmed) stop.abort();
       await settled;
@@ -7863,7 +8027,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             !['running', 'completed', 'failed', 'cancelled'].includes(value.status)) continue;
         if (agents.get(owner) !== agent) return;
         rememberDispatch(value.job_id, value.started_at * 1000);
-        if (!liveBackground(value.job_id, exec, true)) background(value.job_id, exec, finishStatus, entry.label);
+        if (!liveBackground(value.job_id, exec, true)) background(value.job_id, exec, finishStatus, entry.label, value.context?.owner);
       }
       offset = history.next_offset ?? null;
     }
@@ -12214,17 +12378,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       message: shortMsg,
     }, shortMsg);
     if (!notifiedAt) {
-      const deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
+      let deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
       if (!deliveredToOwner) {
-        await notifyPlannerAutoResolveBlocked({
+        const notice = await notifyPlannerAutoResolveBlocked({
           owner: latestOwner,
           intentId: cid,
           intentTag: intentObj?.tag || '',
           files: cleanFiles,
           message: `[codex-conductor] ${fullLine}`,
         });
+        deliveredToOwner = notice?.delivered === true;
       }
-      if (conflictKey) {
+      if (conflictKey && deliveredToOwner) {
         autoResolveStore.markNotified({ repo: entry.repo, convBranch: entry.branch, intentId: cid, conflictKey });
       }
     }
@@ -12255,12 +12420,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         try {
           mkdirSync(stateDirectory, { recursive: true });
           writeFileSync(tmpFile, JSON.stringify({ sessionId: targetSessionId, message, whenRunning: 'queue' }), { flag: 'wx' });
-          renameSync(tmpFile, targetFile);
+          fs.renameSync(tmpFile, targetFile);
           return { delivered: true, via: 'send-request' };
         } catch (error) {
           ctx.logger?.warn?.(`[codex-conductor] 写入 send-request.json 通知规划器失败（${targetSessionId}）：${errorText(error)}`);
         } finally {
-          rmSync(tmpFile, { force: true });
+          try { fs.rmSync(tmpFile, { force: true }); }
+          catch (error) { ctx.logger?.warn?.(`[codex-conductor] 清理通知临时文件失败：${errorText(error)}`); }
         }
       }
     }
@@ -12271,8 +12437,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (signal?.aborted) return false;
     const callerId = typeof execAgent?.id === 'string' && execAgent.id.trim() ? execAgent.id.trim() : '';
     if (!callerId) return false;
-    const targetOwner = lastSuccessor(aliases, conflictOwner) ?? conflictOwner;
-    return owns(callerId, targetOwner);
+    return isExecutionOwner(conflictOwner, { id: callerId });
   };
   async function notifyPlannerAutoResolveExhausted({ owner, intentId, intentTag, files, attempts, failureReason }) {
     const filesText = Array.isArray(files) && files.length ? files.join('、') : '未知';
@@ -12410,6 +12575,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const baseLabel = contradictionLabelFor(effectiveKind);
         const reason = contradictionReasonFor(effectiveKind);
         const detail = existingRec.last_failure || '';
+        if (!existingRec.notified_at) {
+          await recordAutoResolveContradiction({
+            owner, entry, cid, intentBranch, intentObj, conflictKey, cleanFiles, detail, kind: effectiveKind,
+            deliveredInReceipt, execAgent, signal,
+          });
+        }
         const shownFiles = cleanFiles.length ? cleanFiles.join('、') : '未知';
         const waitLine = `目的 ${cid}（${intentBranch}）仍处于“等你”（${baseLabel}；冲突文件：${shownFiles}${detail ? `；详情：${detail}` : ''}），原话未新增补充前不再重复派单。`;
         return {
@@ -12470,9 +12641,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         message: exhaustedLine,
       }, exhaustedLine);
       if (!exhaustedRec?.notified_at) {
-        const deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
+        let deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
         if (!deliveredToOwner) {
-          await notifyPlannerAutoResolveExhausted({
+          const notice = await notifyPlannerAutoResolveExhausted({
             owner,
             intentId: cid,
             intentTag: intentObj?.tag || '',
@@ -12480,8 +12651,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             attempts: shownAttempts,
             failureReason: finalReason,
           });
+          deliveredToOwner = notice?.delivered === true;
         }
-        autoResolveStore.markNotified({ repo: entry.repo, convBranch: entry.branch, intentId: cid, conflictKey });
+        if (deliveredToOwner) {
+          autoResolveStore.markNotified({ repo: entry.repo, convBranch: entry.branch, intentId: cid, conflictKey });
+        }
       }
       return {
         status: 'exhausted',
@@ -12507,9 +12681,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
 
     const latestOwner = lastSuccessor(aliases, owner) ?? owner;
-    const liveAgent = (execAgent && execAgent.id === latestOwner ? execAgent : null)
-      ?? ctx.get?.('agents')?.get?.(latestOwner)
-      ?? execAgent;
+    const liveAgent = await resolveExecutionOwner(owner, execAgent);
+    if (!liveAgent) {
+      return { status: 'owner_unavailable',
+        line: `目的 ${cid}（${intentBranch}）合并发生冲突，任务属主 ${latestOwner} 暂不可用，自动解冲突已延后；未通过查询者派单。` };
+    }
     if (Array.isArray(liveAgent?.session?.log) && !automaticJobAllowed(liveAgent, prevAttemptJob)) {
       const stoppedLine = `目的 ${cid}（${intentBranch}）合并发生冲突（冲突文件：${filesText}），但用户已停止当前会话，未自动派出解冲突写单。`;
       mergeHealthStore.recordIntentMerge(owner, entry, cid, intentBranch, {
@@ -12663,11 +12839,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ...(effectiveSourceSlotId ? { auto_resolve_source_slot_id: effectiveSourceSlotId } : {}),
       ...(effectiveSourceCommit ? { auto_resolve_source_commit: effectiveSourceCommit } : {}),
     };
-    const dispatchAgent = liveAgent ?? { id: latestOwner, session: { header: { id: latestOwner, cwd: entry.repo } } };
+    const dispatchAgent = liveAgent;
     let recordedJobId = null;
     const recordOnStart = (started) => {
       if (!started?.job_id || unknownState(started) || recordedJobId) return;
       recordedJobId = started.job_id;
+      dispatchingAutoResolveJobs.add(recordedJobId);
       const recordedInitialBase = started?.context?.routing?.verification_base
         || started?.context?.routing?.worktree_base
         || intentHeadBefore
@@ -12735,6 +12912,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         message: fallbackLine,
       }, fallbackLine);
       return { status: 'dispatch_failed', error: errMsg, line: fallbackLine };
+    } finally {
+      dispatchingAutoResolveJobs.delete(recordedJobId);
     }
   }
   async function attemptAutoResolveConflict({
@@ -12793,6 +12972,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ? routing.auto_resolve_conflict_key.trim()
       : null;
     const lockKey = `${realPathKey(entry.repo)}::${entry.branch}::${cid}`;
+    const pendingDispatch = inFlightAutoResolves.get(lockKey);
+    if (pendingDispatch && dispatchingAutoResolveJobs.has(job.job_id)) {
+      // 内联结算不能等待正在等待它的派单；出锁后仍由本函数串行处理失败。
+      void pendingDispatch.catch(() => {}).then(() => disposed ? null : onAutoResolveJobFailed(owner, job, {
+        failureReason, contradiction, signal, execAgent, deliveredInReceipt: false,
+      })).catch(error => ctx.logger?.warn?.(`[codex-conductor] 延后处理自动解冲突失败：${errorText(error)}`));
+      return null;
+    }
     // 纳入与 attemptAutoResolveConflict 相同的 inFlightAutoResolves 临界区，串行化状态迁移并防过期事件覆写新单。
     while (inFlightAutoResolves.has(lockKey)) {
       await inFlightAutoResolves.get(lockKey).catch(() => {});
@@ -14405,6 +14592,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           });
         }
       }
+      let pendingCleanup;
       const write = (signal, extra = {}) => geminiWrite(gemini, { ...args, cwd,
         ...(args.max_chars === undefined && cfg.gemini.defaultMaxChars ? { max_chars: cfg.gemini.defaultMaxChars } : {}) }, conductor,
         { signal, stateDirectory: cfg.stateDir || undefined, busy,
@@ -14413,6 +14601,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(restrictedReads(exec) && !cfg.roots.includes('*')
             ? { sourceRoots: [...cfg.roots, ...cfg.plannerReadAllow.map(normPath)] } : {}) }, launchGemini)
         .then((value) => {
+          if (value.cleanup_pending) pendingCleanup = value.cleanup_done;
           if (value.status === 'completed') productReads.addGemini(owner, [value.output]);
           const isRefused = value.status === 'failed' && !value.write_paths?.length &&
             !value.before_rollback?.files_changed?.length &&
@@ -14433,8 +14622,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           recordGemini({ ...value, ...extra }, owner);
           return value;
         }).finally(() => {
-          if (!busy) geminiWrites.delete(key);
-          if (activeGeminiKey) activeGeminiWrites.delete(activeGeminiKey);
+          const release = () => {
+            if (!busy) geminiWrites.delete(key);
+            if (activeGeminiKey) activeGeminiWrites.delete(activeGeminiKey);
+          };
+          if (pendingCleanup) pendingCleanup.then((restored) => { if (restored) release(); });
+          else release();
         });
       // 默认后台：登记 DSH 后台任务后立即返回，写完由完成通知送回同样的回执；没有 jobs 服务或目录正忙时照常前台执行。
       const jobs = background !== false && !busy && owner ? ctx.get?.('jobs') : undefined;
@@ -14797,7 +14990,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。
-    if (['codex_run', 'codex_run_batch', 'codex_dag', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)) {
+    if (['codex_run', 'codex_run_batch', 'codex_dag', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)
+        || (exec.name === 'codex_worktree' && ['merge', 'close'].includes(goalArguments(exec.arguments)?.action))) {
       const successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps);
       if (successor) {
         const message = `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +
