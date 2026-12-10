@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.268` 仓库外绝对路径写入范围使用路径锁，减少无关任务互相阻塞（PR #227）：
+- 仓库外的绝对路径写入范围（如 `/opt/...`、`E:\...`）只添加规范化后的路径锁，不再把整个对话整锁。
+- 路径末尾带点或空格、带 `\\?\` 前缀的有歧义路径仍然整锁。
+- Windows runner 先把 `/mnt/<盘符>/` 转成盘符路径，再计算锁。
+
 `0.9.267` 修复关闭 worktree 时被忽略硬链接导致中途失败与缺 `.git` 坏状态（PR #225）：
 - 预拆被忽略硬链接与残缺恢复（`worktree.mjs:preUnlinkIgnoredHardlinks` / `closeWorktree` / `recycleJobWorktree`、`index.mjs`）：关闭对话/任务 worktree 前先经 `rawFsp.unlink` + TOCTOU 复核预拆已确认为原仓硬链接的被忽略文件（覆盖 Windows 尾点文件名、保留名 `NUL`、被锁 `*.asar`），删除中途失败不再留下缺 `.git` 的坏状态；若 `git worktree remove` 仍在中途失败后删掉 `.git`（或重入已缺 `.git` 且 `ahead === 0` 的对话 worktree），经 `cleanupBrokenHardlinkSlot` 逐文件核验安全后完成收尾并清理 `merge-health`，发现独有文件或未合并提交一律拒绝。
 - 收尾防丢护栏（`worktree.mjs:activeDirectLinks` / `preUnlinkIgnoredHardlinks` / `worktreeStatus` / `mergeWorktree`）：`keepIgnored` 之后新建/原子替换的非硬链接被忽略文件不再被 `continue` 跳过而直接中止关闭；`closeWorktree` 与 `recycleJobWorktree` 仅把当前确实为直接 junction/符号链接的路径当作链接跳过，旧登记路径变为真实目录时照常搬回独有文件并预拆硬链接；`worktreeStatus` 与 `mergeWorktree` 统一使用全限定 `refs/heads/...` 做分支比较，遇 `rev-list` 失败、基线分支缺失、分支与基线同名或同名 tag 遮蔽时拒绝关闭。
@@ -508,6 +513,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.268` Use path locks for absolute write scopes outside the repository, reducing contention between unrelated jobs (PR #227):
+- Absolute write scopes outside the repository (such as `/opt/...` and `E:\...`) acquire only normalized path locks instead of locking the entire conversation.
+- Ambiguous paths with trailing dots or spaces, or a `\\?\` prefix, still lock the entire conversation.
+- The Windows runner converts `/mnt/<drive>/` into a drive-letter path before computing locks.
 
 `0.9.267` Fix worktree close failing halfway on ignored hardlinks and leaving a broken `.git`-less state (PR #225):
 - Pre-unlink ignored hardlinks & broken `.git` recovery (`worktree.mjs:preUnlinkIgnoredHardlinks` / `closeWorktree` / `recycleJobWorktree`, `index.mjs`): both conversation and per-job worktree close now pre-unlink verified main-repo ignored hardlinks via `rawFsp.unlink` with TOCTOU re-verification (handling Windows trailing-dot filenames, reserved `NUL`, and locked `*.asar`) before touching junctions or calling `git worktree remove`; if `git worktree remove` still fails halfway after removing `.git` (or on retry against an already `.git`-less conversation worktree with `ahead === 0`), `cleanupBrokenHardlinkSlot` verifies every remaining file before cleaning up and clears `merge-health`, refusing whenever any unique file or unmerged commit exists.
