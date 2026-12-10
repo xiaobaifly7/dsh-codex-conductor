@@ -27,6 +27,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: npm run test:node
+      - run: node --test owner-gates-268.test.mjs
 
   codex:
     name: Codex runner (${{ matrix.os }})

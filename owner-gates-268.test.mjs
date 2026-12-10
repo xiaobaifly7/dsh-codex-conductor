@@ -1,0 +1,259 @@
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { apply } from './index.mjs';
+import { createAliases, lastSuccessor } from './handover.mjs';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'conductor-owner-gates-268-'));
+process.env.LOCALAPPDATA = root;
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+const stateDir = () => fs.mkdtempSync(path.join(root, 'state-'));
+const agent = id => ({ id, status: 'idle', session: { header: { cwd: root }, log: [] } });
+const report = { summary: 'ok', criteria: [{ criterion: 'result complete', status: 'met', evidence: 'fixture' }],
+  files_changed: [], deviations: [], unresolved: [], blockers: [] };
+function harness({ directory = stateDir(), config = {}, run, jobs } = {}) {
+  const tools = {}, commands = {}, handlers = {}, agents = new Map();
+  const ctx = { tools: { register(t) { tools[t.name] = t; }, guard() {} },
+    on(name, cb) { (handlers[name] ??= []).push(cb); return () => {}; },
+    get(name) { return { commands: { register(c) { commands[c.name] = c; } }, agents, jobs }[name]; },
+    logger: { warn() {}, info() {} } };
+  apply(ctx, { stateDir: directory, autoVerify: 'off', closeoutGuard: false, taskBriefGuard: 'off',
+    convergenceGuard: false, historicalGapReview: false, continueFreshAboveTokens: 0,
+    autoResume: { enabled: false }, autoHandover: { mode: 'off' }, ...config },
+  run ?? (async () => ({ status: 'completed', jobs: [], total: 0, groups: [] })));
+  return { tools, commands, handlers, agents, directory };
+}
+
+test('A1 direct mode updates preserve other instances and refresh live readers', () => {
+  const directory = stateDir();
+  const a = agent('A'), b = agent('B');
+  const command = (h, who, rawInput) => h.commands.conductor.handler({ agent: who, rawInput });
+  command(harness({ directory }), a, 'on');
+  const first = harness({ directory }), second = harness({ directory });
+  assert.equal(command(first, a, 'off').kind, 'success');
+  assert.equal(command(second, b, 'on').kind, 'success');
+  assert.match(command(harness({ directory }), a, 'status').text, /「规划」/);
+  assert.match(command(first, b, 'status').text, /「直接执行」/);
+});
+
+test('A1 direct mode waits for the cross-process lock before reading and writing', async () => {
+  const directory = stateDir(), h = harness({ directory });
+  const file = path.join(directory, 'direct-sessions.json');
+  fs.writeFileSync(file, JSON.stringify({ sessions: ['A'], retained: 'keep' }));
+  const writer = spawn(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    const file = process.argv[1], lock = file + '.lock';
+    const fd = fs.openSync(lock, 'wx');
+    process.stdout.write('locked');
+    setTimeout(() => {
+      fs.writeFileSync(file, JSON.stringify({ sessions: [], retained: 'keep' }));
+      fs.closeSync(fd); fs.unlinkSync(lock);
+    }, 150);
+  `, file], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const done = once(writer, 'exit');
+  await once(writer.stdout, 'data');
+  const result = h.commands.conductor.handler({ agent: agent('B'), rawInput: 'on' });
+  assert.deepEqual(await done, [0, null]);
+  assert.equal(result.kind, 'success');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { sessions: ['B'], retained: 'keep' });
+});
+
+test('A2 cancel during DAG dispatch cancels the late job and exposes unconfirmed cancellation', async () => {
+  let started, release;
+  const startReached = new Promise(resolve => { started = resolve; });
+  const startRelease = new Promise(resolve => { release = resolve; });
+  const cancellations = [], records = [];
+  const h = harness({ config: { dagDispatch: { enabled: true, maxNodes: 8, maxConcurrency: 2, reconcileIntervalSeconds: 0 }, waitSeconds: 0 },
+    run: async (_cfg, argv, options) => {
+      if (argv[0] === 'start') {
+        const job = { job_id: 'LATE-START', status: 'running', cwd: root, log_dir: root,
+          started_at: Date.now() / 1000, context: JSON.parse(options.stdin).context };
+        started(); await startRelease; records.push(job); return job;
+      }
+      if (argv[0] === 'cancel') {
+        cancellations.push(argv[1]);
+        return { job_id: argv[1], status: cancellations.length === 1 ? 'running' : 'cancelled' };
+      }
+      if (argv[0] === 'status') return records.find(j => j.job_id === argv[1]) ?? { status: 'failed', error_kind: 'unknown_job' };
+      return { jobs: [...records], total: records.length, groups: [] };
+    } });
+  const owner = agent('DAG-OWNER'); h.agents.set(owner.id, owner);
+  const exec = { agent: owner };
+  const submitted = h.tools.codex_dag.execute({ action: 'submit', dag_id: 'cancel-race',
+    nodes: [{ id: 'A', task: 'Read one fixture file and report the result', acceptance: ['result complete'], write: false }] }, exec);
+  await startReached;
+  const requested = await h.tools.codex_dag.execute({ action: 'cancel', cancel_running: true }, exec);
+  release(); await submitted;
+  assert.deepEqual(cancellations, ['LATE-START']);
+  assert.equal(requested.status, 'cancelling');
+  const pending = await h.tools.codex_dag.execute({ action: 'status', verbose: true }, exec);
+  assert.equal(pending.status, 'cancelling');
+  assert.match(pending.summary, /cancel_unconfirmed/);
+  await h.tools.codex_dag.execute({ action: 'cancel', cancel_running: true }, exec);
+  assert.deepEqual(cancellations, ['LATE-START', 'LATE-START']);
+  const after = await h.tools.codex_dag.execute({ action: 'status', verbose: true }, exec);
+  assert.equal(after.status, 'cancelled');
+  assert.match(after.summary, /LATE-START/);
+});
+
+test('A2 terminal receipt clears an unconfirmed DAG cancellation', async () => {
+  let job;
+  const h = harness({ config: { dagDispatch: { enabled: true, reconcileIntervalSeconds: 0 }, waitSeconds: 0 },
+    run: async (_cfg, argv, options) => {
+      if (argv[0] === 'start') return job = { job_id: 'FINISHED-LATER', status: 'running', cwd: root,
+        started_at: Date.now() / 1000, context: JSON.parse(options.stdin).context };
+      if (argv[0] === 'cancel') return { job_id: job.job_id, status: 'running' };
+      if (argv[0] === 'status') return job;
+      return { jobs: job ? [job] : [], total: job ? 1 : 0, groups: [] };
+    } });
+  const owner = agent('DAG-OWNER'); h.agents.set(owner.id, owner);
+  const exec = { agent: owner };
+  await h.tools.codex_dag.execute({ action: 'submit', dag_id: 'finished-later', nodes: [
+    { id: 'A', task: 'Read one fixture and report it', acceptance: ['result complete'], write: false },
+  ] }, exec);
+  assert.equal((await h.tools.codex_dag.execute({ action: 'cancel', cancel_running: true }, exec)).status, 'cancelling');
+  job = { ...job, status: 'cancelled' };
+  await h.tools.codex_status.execute({ job_id: job.job_id }, exec);
+  assert.equal((await h.tools.codex_dag.execute({ action: 'status' }, exec)).status, 'cancelled');
+});
+
+test('A3 open status reads never register observer cancellation or completion delivery', async () => {
+  const records = [], waiters = [], cancellations = [];
+  const source = { job_id: 'FOREIGN', status: 'running', cwd: root, log_dir: root,
+    started_at: Date.now() / 1000, context: { owner: 'OWNER', task: 'Read a fixture', acceptance: ['result complete'], write: false } };
+  const jobs = { list(owner) { return records.filter(r => r.owner === owner); }, start(spec) {
+    const record = { id: `bg${records.length}`, owner: spec.owner, kind: spec.kind, label: spec.label, status: 'running' };
+    records.push(record); record.active = spec.run({ append() {}, updateProgress() {} }); return record.id;
+  } };
+  const h = harness({ jobs, run: async (_cfg, argv) => {
+    if (argv[0] === 'status') {
+      if (Number(argv[argv.indexOf('--wait') + 1]) > 0) return new Promise(resolve => waiters.push(resolve));
+      return source;
+    }
+    if (argv[0] === 'cancel') { cancellations.push(argv[1]); return { job_id: argv[1], status: 'cancelled' }; }
+    return { status: 'completed', jobs: [], total: 0, groups: [] };
+  } });
+  const observer = agent('OBSERVER'), owner = agent('OWNER');
+  h.agents.set(observer.id, observer); h.agents.set(owner.id, owner);
+  try {
+    const seen = await h.tools.codex_status.execute({ job_id: source.job_id }, { agent: observer });
+    assert.equal(seen.status, 'running');
+    assert.equal(seen.background_job_id, undefined);
+    assert.deepEqual(records.map(r => r.owner), []);
+    const owned = await h.tools.codex_status.execute({ job_id: source.job_id }, { agent: owner });
+    assert.equal(typeof owned.background_job_id, 'string');
+    assert.deepEqual(records.map(r => r.owner), ['OWNER']);
+    await records[0].active.cancel();
+    assert.deepEqual(cancellations, ['FOREIGN']);
+  } finally {
+    for (const resolve of waiters) resolve({ ...source, status: 'completed', structured: report });
+    await Promise.all(records.map(r => r.active.done));
+  }
+});
+
+test('A3 handed-over owner can register only through its latest successor', async () => {
+  const directory = stateDir();
+  createAliases(directory).link('OWNER', 'NEXT');
+  const records = [], waiters = [];
+  const source = { job_id: 'INHERITED', status: 'running', started_at: Date.now() / 1000,
+    context: { owner: 'OWNER', task: 'Read a fixture', acceptance: ['result complete'], write: false } };
+  const h = harness({ directory, jobs: { list() { return []; }, start(spec) {
+    const record = { owner: spec.owner, active: spec.run({ append() {}, updateProgress() {} }) };
+    records.push(record); return 'bg-inherited';
+  } }, run: async (_cfg, argv) => argv[0] === 'status'
+    ? Number(argv[argv.indexOf('--wait') + 1]) > 0 ? new Promise(resolve => waiters.push(resolve)) : source
+    : { jobs: [], total: 0, groups: [] } });
+  try {
+    await h.tools.codex_status.execute({ job_id: source.job_id }, { agent: agent('OWNER') });
+    await h.tools.codex_status.execute({ job_id: source.job_id }, { agent: agent('NEXT') });
+    assert.deepEqual(records.map(r => r.owner), ['NEXT']);
+  } finally {
+    for (const resolve of waiters) resolve({ ...source, status: 'completed', structured: report });
+    await Promise.all(records.map(r => r.active.done));
+  }
+});
+
+// Exercise the internal conflict entry point without creating real merge conflicts or executor processes.
+function conflictHarness({ liveOwner, resolvedOwner, successor = false } = {}) {
+  const source = fs.readFileSync(new URL('./index.mjs', import.meta.url), 'utf8');
+  const directory = stateDir(), aliases = createAliases(directory);
+  if (successor) aliases.link('OWNER', 'NEXT');
+  const expectedOwner = successor ? 'NEXT' : 'OWNER';
+  const calls = [], recorded = [], resolutions = [];
+  const agents = new Map(liveOwner ? [[expectedOwner, agent(liveOwner)]] : []);
+  const ctx = { get: name => ({ agents, sessionController: { async resolveAgent(id) {
+    resolutions.push(id); return resolvedOwner ? { agent: agent(resolvedOwner) } : { error: { code: 'session/not-found' } };
+  } } }[name]), logger: { warn() {} } };
+  const deps = { aliases, lastSuccessor, ctx,
+    intentStore: { resolve: () => ({ intents: [{ id: 'I1', tag: 'test' }] }) },
+    autoResolveStore: { getConflict: () => null, findActiveForIntent: () => null, getTotalAttempts: () => 0,
+      beginAttempt: value => recorded.push(value) },
+    mergeHealthStore: { recordIntentMerge() {} }, automaticJobAllowed: () => true,
+    sanitizeAutoResolveConflictFiles: x => x, autoResolveConflictKey: () => 'conflict-1',
+    AUTO_RESOLVE_MAX_ATTEMPTS: 2, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS: 6,
+    gitRun: async () => ({ code: 0, stdout: 'abc123' }), resolveConflictingCounterpartIntents: async () => [],
+    buildAutoResolvePrompt: () => ({ task: 'resolve conflict', acceptance: ['keep both'], quotes: [], ownQuotes: [],
+      counterpartQuoteGroups: [], conflictingJobGroups: [] }), checkAutoResolveM2: () => [],
+    unknownState: () => false, errorText: e => e?.message ?? String(e),
+    dispatch: async (_args, exec) => { calls.push(exec.agent.id); return { job_id: 'child', status: 'running' }; } };
+  const ownershipStart = source.indexOf('  const isExecutionOwner =');
+  const ownership = ownershipStart < 0 ? '' : source.slice(ownershipStart, source.indexOf('  // 直接执行模式', ownershipStart));
+  const start = source.indexOf('  async function _attemptAutoResolveConflictUnlocked(');
+  const end = source.indexOf('  async function attemptAutoResolveConflict(', start);
+  const attempt = vm.runInNewContext(`${ownership}\n${source.slice(start, end)}\n_attemptAutoResolveConflictUnlocked`, deps);
+  const input = { owner: 'OWNER', entry: { repo: root, branch: 'conv-owner', base_branch: 'main', status: 'open' },
+    cid: 'I1', intentBranch: 'intent/owner/I1', targetBranch: 'main', files: ['file.js'], execAgent: agent('OBSERVER') };
+  return { attempt, input, calls, recorded, resolutions };
+}
+
+test('A4 auto-resolve defers when only an observer is available', async () => {
+  const h = conflictHarness();
+  const result = await h.attempt(h.input);
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.recorded, []);
+  assert.equal(result.status, 'owner_unavailable');
+  assert.deepEqual(h.resolutions, ['OWNER']);
+});
+
+test('A4 auto-resolve dispatches through the actual owner or resolved successor', async () => {
+  for (const options of [{ liveOwner: 'OWNER' }, { resolvedOwner: 'NEXT', successor: true }]) {
+    const h = conflictHarness(options);
+    const result = await h.attempt(h.input);
+    const owner = options.successor ? 'NEXT' : 'OWNER';
+    assert.equal(result.status, 'dispatched');
+    assert.deepEqual(h.calls, [owner]);
+    assert.equal(h.recorded[0].sessionId, owner);
+  }
+});
+
+test('A5 retired sessions cannot merge or close worktrees but can read status', async () => {
+  const directory = stateDir();
+  createAliases(directory).link('OWNER', 'NEXT');
+  const h = harness({ directory, config: { worktree: { repos: [root] } } });
+  const retired = agent('OWNER'), successor = agent('NEXT');
+  h.agents.set(retired.id, retired); h.agents.set(successor.id, successor);
+  const execute = async (who, action, serialize = false) => {
+    let reached = false;
+    const exec = { name: 'codex_worktree', arguments: serialize ? JSON.stringify({ action }) : { action }, agent: who };
+    let next = async () => { reached = true; return { status: 'read-or-mutate' }; };
+    for (const hook of [...h.handlers['tools/execute']].reverse()) {
+      const following = next; next = () => hook(exec, following);
+    }
+    return { result: await next(), reached };
+  };
+  for (const action of ['merge', 'close']) {
+    for (const serialize of [false, true]) {
+      const blocked = await execute(retired, action, serialize);
+      assert.equal(blocked.reached, false, `${action} must not reach worktree mutation`);
+      assert.equal(blocked.result.isError, true);
+      assert.match(blocked.result.error.message, /NEXT/);
+    }
+    assert.equal((await execute(successor, action)).reached, true);
+  }
+  assert.equal((await execute(retired, 'status')).reached, true);
+});
