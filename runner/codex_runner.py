@@ -1329,11 +1329,11 @@ class AgyBrainMonitor:
         self.last_activity = None
         self.transcript_offset = 0
         self.transcript_full_size = 0
-        self.transcript_full_quiet_since = None
         self.pending_finish = None
         self.pending_finish_step = None
         self.pending_finish_call_id = None
         self.finish_confirmed = False
+        self.finish_confirmed_at = None
         self.active_tool_steps = {}
         self.commands_completed = 0
         self.tools_seen = 0
@@ -1354,6 +1354,7 @@ class AgyBrainMonitor:
         self.pending_finish_step = None
         self.pending_finish_call_id = None
         self.finish_confirmed = False
+        self.finish_confirmed_at = None
 
     def attach(self, conversation_id, *, snapshot_existing=False):
         if self.degraded or not conversation_id or conversation_id == self.conversation_id:
@@ -1368,7 +1369,6 @@ class AgyBrainMonitor:
             self.initialized = False
             self.transcript_offset = 0
             self.transcript_full_size = 0
-            self.transcript_full_quiet_since = None
             self._clear_pending_finish()
             self.active_tool_steps = {}
             if snapshot_existing:
@@ -1472,7 +1472,6 @@ class AgyBrainMonitor:
                 end = f.tell()
                 if end > self.transcript_full_size:
                     self.transcript_full_size = end
-                    self.transcript_full_quiet_since = time.monotonic() if now is None else now
                 elif end < self.transcript_full_size:
                     self.transcript_full_size = end
                     self.transcript_offset = 0
@@ -1560,7 +1559,7 @@ class AgyBrainMonitor:
                     if matches_finish:
                         if status == "DONE" and "Task is complete." in content:
                             self.finish_confirmed = True
-                            self.transcript_full_quiet_since = ts
+                            self.finish_confirmed_at = ts
                         elif status in ("DONE", "ERROR", "FAILED", "CANCELLED"):
                             self._clear_pending_finish()
 
@@ -1588,9 +1587,9 @@ class AgyBrainMonitor:
             return False
         if self.has_unfinished_foreground_tools():
             return False
-        if self.transcript_full_quiet_since is None:
+        if self.finish_confirmed_at is None:
             return False
-        return now - self.transcript_full_quiet_since > exit_grace
+        return now - self.finish_confirmed_at > exit_grace
 
     def usage(self):
         if self.degraded or not any(self._usage.values()):
@@ -2092,7 +2091,16 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                         stop_attempt(proc, job)
                     # A successful Windows background child can still hold the stdout pipe.
                     break
-                if (not completed_at and brain_monitor is not None and finish_report is not None
+                if not completed_at and timeout_reason is None:
+                    reason = attempt_timeout(args, now, start, reconnecting_since, last_event, active_commands,
+                                             command_last_event=command_last_event)
+                    finishing = (finish_detected_at is not None and brain_monitor is not None
+                                 and not brain_monitor.has_unfinished_foreground_tools())
+                    if reason == "timeout" or (reason and not finishing):
+                        timeout_reason = reason
+                        # Honour a completion already queued without letting later output defer the timeout.
+                        lines.put(timeout_marker)
+                if (not completed_at and timeout_reason is None and brain_monitor is not None and finish_report is not None
                         and brain_monitor.ready_for_forced_finish(now, args.exit_grace)):
                     # First drain any events already queued in `lines` so a queued failure/result is never dropped.
                     stopped_early = False
@@ -2165,13 +2173,6 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                             event_log.write((json.dumps(synthetic, ensure_ascii=False) + "\n").encode("utf-8"))
                         event_log.flush()
                     break
-                if (not completed_at and timeout_reason is None and
-                        (finish_detected_at is None or (brain_monitor is not None and brain_monitor.has_unfinished_foreground_tools()))):
-                    timeout_reason = attempt_timeout(args, now, start, reconnecting_since, last_event, active_commands,
-                                                     command_last_event=command_last_event)
-                    if timeout_reason:
-                        # Honour a completion already queued without letting later output defer the timeout.
-                        lines.put(timeout_marker)
                 try:
                     line = lines.get(timeout=0.5)
                 except queue.Empty:
@@ -2179,8 +2180,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                 if IS_WIN and line is stdin_marker:
                     continue
                 if line is timeout_marker:
-                    if completed_at or (finish_detected_at is not None and
-                                        (brain_monitor is None or not brain_monitor.has_unfinished_foreground_tools())):
+                    if completed_at:
                         continue
                     state["end_reason"] = timeout_reason
                     if timeout_reason == "command_hung":

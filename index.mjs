@@ -14405,6 +14405,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           });
         }
       }
+      let pendingCleanup;
       const write = (signal, extra = {}) => geminiWrite(gemini, { ...args, cwd,
         ...(args.max_chars === undefined && cfg.gemini.defaultMaxChars ? { max_chars: cfg.gemini.defaultMaxChars } : {}) }, conductor,
         { signal, stateDirectory: cfg.stateDir || undefined, busy,
@@ -14413,6 +14414,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(restrictedReads(exec) && !cfg.roots.includes('*')
             ? { sourceRoots: [...cfg.roots, ...cfg.plannerReadAllow.map(normPath)] } : {}) }, launchGemini)
         .then((value) => {
+          if (value.cleanup_pending) pendingCleanup = value.cleanup_done;
           if (value.status === 'completed') productReads.addGemini(owner, [value.output]);
           const isRefused = value.status === 'failed' && !value.write_paths?.length &&
             !value.before_rollback?.files_changed?.length &&
@@ -14433,8 +14435,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           recordGemini({ ...value, ...extra }, owner);
           return value;
         }).finally(() => {
-          if (!busy) geminiWrites.delete(key);
-          if (activeGeminiKey) activeGeminiWrites.delete(activeGeminiKey);
+          const release = () => {
+            if (!busy) geminiWrites.delete(key);
+            if (activeGeminiKey) activeGeminiWrites.delete(activeGeminiKey);
+          };
+          if (pendingCleanup) pendingCleanup.then((restored) => { if (restored) release(); });
+          else release();
         });
       // 默认后台：登记 DSH 后台任务后立即返回，写完由完成通知送回同样的回执；没有 jobs 服务或目录正忙时照常前台执行。
       const jobs = background !== false && !busy && owner ? ctx.get?.('jobs') : undefined;
