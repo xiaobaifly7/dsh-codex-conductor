@@ -570,6 +570,7 @@ function testAllowed(args) {
 }
 
 function readAllowed(args) {
+  const safeTarget = (value) => safeSub(value) && !EXEC_ENV.test(value.split('[')[0]) && !/^npm_config_/i.test(value);
   let i = 0;
   for (; i < args.length && args[i].startsWith('-'); i++) {
     if (args[i] === '--') { i++; break; }
@@ -577,10 +578,10 @@ function readAllowed(args) {
     if (!option) return false;
     if (option[1]) {
       const value = option[2] || args[++i];
-      if (value === undefined || (option[1] === 'a' && !safeSub(value))) return false;
+      if (value === undefined || (option[1] === 'a' && !safeTarget(value))) return false;
     }
   }
-  return args.slice(i).every(safeSub);
+  return args.slice(i).every(safeTarget);
 }
 
 // 单个 ${...} 体是否不触发算术求值。放行普通 ${name}、默认值 :-/:=/:?/:+、长度 ${#..}、删减 %/#、

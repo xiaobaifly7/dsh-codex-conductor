@@ -1442,6 +1442,7 @@ export async function mergeWorktree(entry, deletionGuard = {}) {
 
 export async function worktreeStatus(entry, { _gitRun = gitRun, _rawFs = rawFs } = {}) {
   if (!existsSync(entry.path)) return { exists: false };
+  const missingDotGit = isDotGitConfirmedMissing(entry.path, _rawFs);
   const baseRef = toFullHeadRef(entry.base_branch);
   const branchRef = toFullHeadRef(entry.branch);
   let ahead = -1;
@@ -1449,7 +1450,9 @@ export async function worktreeStatus(entry, { _gitRun = gitRun, _rawFs = rawFs }
   if (!baseRef || !branchRef) {
     aheadError = `worktree 分支或基线分支名非法（${entry.branch} / ${entry.base_branch}）`;
   } else {
-    const aheadRes = await _gitRun(entry.repo, ['rev-list', '--count', `${baseRef}..${branchRef}`]);
+    // Count the union: detached HEAD may contain work absent from the registered branch.
+    const aheadRes = await _gitRun(missingDotGit ? entry.repo : entry.path,
+      ['rev-list', '--count', `${baseRef}..${branchRef}`, ...(missingDotGit ? [] : [`${baseRef}..HEAD`])]);
     if (isGitTransportError(aheadRes) || aheadRes.code !== 0) {
       aheadError = aheadRes.stderr || aheadRes.stdout?.trim() || `git rev-list 退出码 ${aheadRes.code}`;
     } else {
@@ -1461,7 +1464,7 @@ export async function worktreeStatus(entry, { _gitRun = gitRun, _rawFs = rawFs }
       }
     }
   }
-  if (isDotGitConfirmedMissing(entry.path, _rawFs)) {
+  if (missingDotGit) {
     return {
       exists: true,
       broken: true,
@@ -2495,6 +2498,11 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
   let baselineBranch = targetBranch || convBranch;
   const exists = existsSync(slotPath);
   const errors = [];
+  if (!baselineBranch) {
+    const mainRes = await resolveMainBranchRef(repo, baseBranch);
+    if (!mainRes.ok || !mainRes.ref) errors.push(mainRes.error || '无法确定槽位的主线基线');
+    else baselineBranch = mainRes.ref;
+  }
   if (targetBranch && typeof targetBranch === 'string' && targetBranch.startsWith('intent/')) {
     const targetRef = toFullHeadRef(targetBranch);
     if (targetRef) {
@@ -2526,7 +2534,7 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
     return {
       exists: false, ok: !unknown, unknown, ...(unknown ? { error: errors.join('; ') } : {}),
       dirty: unknown ? -1 : 0, dirty_files: [], merging: false, cherry_picking: false, rebasing: false,
-      in_progress: false, head: '', branch: '', branch_exists: branchExists, ahead,
+      in_progress: false, head: '', branch: '', branch_exists: branchExists, ahead, branch_ahead: ahead, head_ahead: -1,
     };
   }
   const [statusRes, mergeCheck, cherryCheck, rebaseCheck, headRes, branchRes] = await Promise.all([
@@ -2555,10 +2563,37 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
     if (br.code === 0) branchExists = true;
     else if (br.code !== 1) errors.push(br.stderr || `rev-parse ${checkBranch} 退出码 ${br.code}`);
     if (branchExists && baselineBranch) {
-      const count = await gitRun(repo, ['rev-list', '--count', `${baselineBranch}..${checkBranch}`]);
-      if (count.code === 0) ahead = Number(count.stdout.trim()) || 0;
+      const count = await gitRun(repo, ['rev-list', '--count', `${toFullHeadRef(baselineBranch)}..${toFullHeadRef(checkBranch)}`]);
+      const parsed = count.code === 0 ? parseStrictNonNegativeInt(count.stdout) : null;
+      if (parsed !== null) ahead = parsed;
       else { ahead = -1; errors.push(count.stderr || `rev-list 退出码 ${count.code}`); }
     }
+  }
+  const branchAhead = ahead;
+  let headAhead = -1;
+  if (baselineBranch) {
+    const baseRef = toFullHeadRef(baselineBranch);
+    const headBases = [baseRef];
+    let headCount = await gitRun(slotPath, ['rev-list', '--count', 'HEAD', '--not', ...headBases]);
+    if (headCount.code === 0 && parseStrictNonNegativeInt(headCount.stdout) > 0) {
+      const mainRes = await resolveMainBranchRef(repo, baseBranch);
+      if (!mainRes.ok) errors.push(mainRes.error || '无法核验槽位主线基线');
+      else if (mainRes.ref && mainRes.ref !== baseRef) headBases.push(mainRes.ref);
+      // Orphans have lost their registry baseline; only surviving conversation/intent refs can protect their work.
+      if (!targetBranch && !convBranch && !jobBranch && !branch) {
+        const refs = await gitRun(slotPath, ['for-each-ref', '--contains=HEAD', '--format=%(refname)', 'refs/heads/conv/', 'refs/heads/intent/']);
+        if (refs.code !== 0) errors.push(refs.stderr || '无法核验孤儿槽位的合并引用');
+        else headBases.push(...refs.stdout.trim().split(/\r?\n/).filter(ref => /^refs\/heads\/(?:conv|intent)\//.test(ref)));
+      }
+      if (headBases.length > 1) headCount = await gitRun(slotPath, ['rev-list', '--count', 'HEAD', '--not', ...headBases]);
+    }
+    const parsed = headCount.code === 0 ? parseStrictNonNegativeInt(headCount.stdout) : null;
+    if (parsed !== null) headAhead = parsed;
+    else errors.push(headCount.stderr || '无法核验槽位 HEAD 与基线的关系');
+    const count = await gitRun(slotPath, ['rev-list', '--count', 'HEAD',
+      ...(branchExists ? [toFullHeadRef(checkBranch)] : []), '--not', ...headBases]);
+    ahead = count.code === 0 ? (parseStrictNonNegativeInt(count.stdout) ?? -1) : -1;
+    if (ahead < 0) errors.push(count.stderr || '无法统计槽位未合并提交');
   }
   const unknown = errors.length > 0;
   const merging = mergeCheck.present;
@@ -2579,7 +2614,13 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
     branch,
     branch_exists: branchExists,
     ahead,
+    branch_ahead: branchAhead,
+    head_ahead: headAhead,
   };
+}
+
+function slotHeadPreserved(state, borrowedCommit) {
+  return state.head_ahead === 0 || (!state.branch && /^[a-f0-9]{40,64}$/i.test(borrowedCommit || '') && state.head === borrowedCommit);
 }
 
 export async function jobWorktreeStatus(slot, { baseBranch = null } = {}) {
@@ -2681,7 +2722,8 @@ export async function acquireJobWorktree({
       jobBranch: candidate.branch,
     });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
-    if (candidate.branch && st.branch_exists && st.ahead !== 0) continue;
+    if (!slotHeadPreserved(st, candidate.commit)) continue;
+    if (candidate.branch && st.branch_exists && st.branch_ahead !== 0) continue;
 
     const checkoutArgs = checkoutExistingBranch
       ? ['checkout', '--quiet', targetBranch]
@@ -2847,7 +2889,8 @@ export async function checkoutVerifyWorktree({
       jobBranch: candidate.branch,
     });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
-    if (candidate.branch && st.branch_exists && st.ahead !== 0) continue;
+    if (!slotHeadPreserved(st, candidate.commit)) continue;
+    if (candidate.branch && st.branch_exists && st.branch_ahead !== 0) continue;
     const switched = await retryOnBusy(() => gitRun(candidate.path, ['checkout', '--quiet', '--detach', sha]));
     if (switched.code) continue;
     const cleaned = await retryOnBusy(() => gitRun(candidate.path, ['clean', '-fd', '--quiet']));
@@ -3083,7 +3126,12 @@ export async function recycleJobWorktree({
   ownerStateDir = '',
   _rawFs = rawFs, _rawFsp = rawFsp, _rawFsDegraded, _logger, _lstatSync, _readdirSync, _gitRun = gitRun,
 }) {
-  const baselineBranch = targetBranch || convBranch;
+  let baselineBranch = targetBranch || convBranch;
+  if (!baselineBranch) {
+    const mainRes = await resolveMainBranchRef(repo, baseBranch, _gitRun);
+    if (!mainRes.ok || !mainRes.ref) return { status: 'retained', reason: 'status_error', message: mainRes.error || '无法确定槽位的主线基线' };
+    baselineBranch = mainRes.ref;
+  }
   let effectiveBaseline = baselineBranch;
   if (targetBranch && typeof targetBranch === 'string' && targetBranch.startsWith('intent/')) {
     const targetRef = toFullHeadRef(targetBranch);
@@ -3107,10 +3155,15 @@ export async function recycleJobWorktree({
   if (Array.isArray(activeVerifications) && activeVerifications.length > 0) {
     return { status: 'retained', reason: 'verifying', verify_job_ids: [...activeVerifications] };
   }
-  const st = await slotState(repo, slotPath, { convBranch, targetBranch: baselineBranch, baseBranch, jobBranch });
+  const st = await slotState(repo, slotPath, { convBranch, targetBranch, baseBranch, jobBranch });
   // 状态检查失败一律当成未知/不干净，严禁回收。
   if (st.unknown) return { status: 'retained', reason: 'status_error', message: st.error || 'git status 检查失败' };
   const canDiscardAutoResolve = Boolean(discardAutoResolve === true && typeof jobBranch === 'string' && jobBranch.startsWith('job/'));
+  // A verifier may retain exactly its recorded borrowed commit, never later detached work.
+  if (st.exists && !slotHeadPreserved(st, jobBranch ? null : keepCommit) &&
+      !(canDiscardAutoResolve && st.branch === jobBranch)) {
+    return { status: 'retained', reason: 'unmerged', ahead: st.ahead };
+  }
   if (canDiscardAutoResolve && st.exists) {
     if (st.in_progress) {
       await retryOnBusy(() => _gitRun(slotPath, ['merge', '--abort'])).catch(() => {});
@@ -3133,7 +3186,7 @@ export async function recycleJobWorktree({
     }
     // 不变量 4：无未并回提交（绝不使用 git branch -D）
     if (jobBranch && st.branch_exists) {
-      if (!baselineBranch || st.ahead !== 0) {
+      if (!baselineBranch || st.branch_ahead !== 0) {
         return { status: 'retained', reason: 'unmerged', ahead: st.ahead };
       }
     }
@@ -3165,8 +3218,9 @@ export async function recycleJobWorktree({
     if (!st.exists) return { ok: true };
     const preferred = !remove && keepCommit && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', keepCommit])).code === 0
       ? keepCommit : null;
-    const baseBranchRef = baselineBranch && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${baselineBranch}`])).code === 0
-      ? baselineBranch : null;
+    const baseRef = toFullHeadRef(effectiveBaseline);
+    const baseBranchRef = baseRef && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', baseRef])).code === 0
+      ? baseRef : null;
     const convBranchRef = !baseBranchRef && convBranch && (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${convBranch}`])).code === 0
       ? convBranch : null;
     const targetRef = preferred || baseBranchRef || convBranchRef || 'HEAD';
