@@ -1,7 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -2658,4 +2658,43 @@ test('uppercase ignored dir name (MyIgnored/worktrees/x) with own-file scope is 
     [],
     'JS findJunctionEscapes must exempt own-file scope inside uppercase MyIgnored/worktrees/x',
   );
+});
+
+
+for (const external of ['/opt/x/y.md', ...(process.platform === 'win32' ? ['F:\\some\\dir\\'] : [])]) {
+  test(`external scope ${external} does not turn own ignored worktree into lock-all`, async () => {
+    const root = repo(`external-${external.startsWith('/') ? 'posix' : 'windows'}`);
+    writeFileSync(path.join(root, '.gitignore'), '.agents\n');
+    commitAll(root, 'ignore .agents');
+    const own = path.join(root, '.agents', 'worktrees', 'own');
+    mkdirSync(path.join(own, 'src'), { recursive: true });
+    const conv = await openWorktree({ repo: root, owner: 'session-external1', maxUntracked: 10 });
+    const options = { cwd: own, repo: root, links: conv.links, lockBase: conv.path };
+    const scope = [external, 'src/a.js'];
+    assert.deepEqual(findJunctionEscapes(conv.path, scope, options), []);
+    assert.deepEqual(await checkSharedIgnoredScope(root, conv.path, scope, conv.links, options), []);
+    assert.deepEqual(await checkSharedIgnoredScope(root, conv.path, ['src/a.js'], conv.links,
+      { ...options, allPaths: scope }), []);
+    assert.ok(findJunctionEscapes(conv.path, ['../sibling/a.js', external], options).length > 0);
+    assert.ok(findJunctionEscapes(conv.path, [root, external], options).length > 0);
+    assert.ok(findJunctionEscapes(conv.path, ['../../../../escaped.js', external], options).length > 0);
+  });
+}
+
+
+test('external alias passing through slot junction still locks the conversation', async () => {
+  const root = repo('external-alias-guard');
+  const own = path.join(root, '.agents', 'worktrees', 'own');
+  const slot = path.join(tmp, 'external-alias-slot');
+  const shared = path.join(tmp, 'external-alias-shared');
+  const alias = path.join(tmp, 'external-alias');
+  for (const dir of [own, slot, shared]) mkdirSync(dir, { recursive: true });
+  const type = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(path.join(root, '.agents'), path.join(slot, '.agents'), type);
+  symlinkSync(slot, alias, type);
+  symlinkSync(shared, path.join(slot, 'shared'), type);
+  const scope = [path.join(alias, 'shared', 'a.txt')];
+  assert.deepEqual(findJunctionEscapes(slot, scope, {
+    cwd: own, repo: root, links: ['.agents'], lockBase: path.join(tmp, 'external-alias-conv'),
+  }), [path.join(shared, 'a.txt')]);
 });

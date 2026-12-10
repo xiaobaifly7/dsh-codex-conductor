@@ -877,7 +877,12 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
   const hasLockBase = Boolean(routing?.worktree_path && routing?.worktree_lock_base);
   const rawScope = (scope ?? []).filter(p => typeof p === 'string' && p.trim());
   const rawWritable = (writableRoots ?? []).filter(p => typeof p === 'string' && p.trim());
-  const extraWritable = rawWritable.map(p => logicalLockPath(taskScopePath(cwd, p), routing));
+  const lockPath = p => {
+    const absolute = taskScopePath(cwd, p);
+    const local = process.platform === 'win32' ? absolute : wslPath(absolute);
+    return logicalLockPath(normPath(resolveRealPath(local)), routing);
+  };
+  const extraWritable = rawWritable.map(lockPath);
 
   if (hasLockBase) {
     const wtPath = routing.worktree_path;
@@ -904,7 +909,7 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
   }
   if (rawScope.length && (sandbox === 'danger-full-access' || (sandbox === 'workspace-write' && hasLockBase))) {
     return [...new Set([
-      ...rawScope.map(p => logicalLockPath(taskScopePath(cwd, p), routing)),
+      ...rawScope.map(lockPath),
       ...extraWritable,
     ])];
   }

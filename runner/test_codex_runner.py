@@ -11293,6 +11293,63 @@ class PerJobWorktreeTests(unittest.TestCase):
         shutil.rmtree(j_a)
         shutil.rmtree(j_b)
 
+    def test_external_alias_through_slot_keeps_junction_lock(self):
+        repo, _src, own, conv, slot, ctx = self._setup_review_counterexample_dirs("external-alias")
+        alias = self.tmp / "alias"
+        shared = self.tmp / "shared"
+        shared.mkdir()
+        for dest, target in ((alias, slot), (slot / "shared", shared)):
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(dest), str(target)], check=True, capture_output=True)
+            else:
+                os.symlink(target, dest)
+        scope = [str(alias / "shared" / "a.txt")]
+        roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, scope)
+        self.assertIn(self.runner.write_lock_key(str(conv)), roots)
+        self.assertIn(self.runner.write_lock_key(str(shared / "a.txt")), roots)
+        self._make_job("alias-writer", cwd=own, scope=scope, context=ctx, pid=os.getpid())
+        waiter = self._make_job("unscoped-waiter", cwd=slot, scope=[], context=ctx)
+        roots = self.runner.write_lock_roots(str(slot), "workspace-write", [], ctx, [])
+        self.assertTrue(self.runner.earlier_writer_waiting(waiter, roots))
+
+    def test_external_scope_locks_paths_without_serializing_own_ignored_worktree(self):
+        repo, _src, own, conv, slot, ctx = self._setup_review_counterexample_dirs("external")
+        for external in ("/opt/x/y.md", "F:\\some\\dir\\"):
+            with self.subTest(external=external):
+                scope = [external, "src/a.js"]
+                roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, scope)
+                keys = set(roots)
+                self.assertNotIn(self.runner.write_lock_key(str(conv)), keys)
+                self.assertIn(self.runner.write_lock_key(self.runner.local_path(external)), keys)
+                self.assertIn(self.runner.write_lock_key(str(own / "src/a.js")), keys)
+                expected_path = "/opt/x/y.md" if external.startswith("/") else (r"F:\some\dir" if os.name == "nt" else "/mnt/f/some/dir")
+                self.assertIn(expected_path, roots.values())
+
+        external = str(self.tmp / "external" / "shared")
+        first = self._make_job("external-first", cwd=own, scope=[external, "src/a.js"], context=ctx, pid=os.getpid())
+        for name, other_scope, blocked in (
+            ("same", [external, "src/b.js"], True),
+            ("child", [external + "/child.txt", "src/b.js"], True),
+            ("parent", [str(self.tmp / "external"), "src/b.js"], True),
+            ("disjoint", [external + "-other", "src/b.js"], False),
+        ):
+            with self.subTest(name=name):
+                waiter = self._make_job("external-" + name, cwd=own, scope=other_scope, context=ctx)
+                roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, other_scope)
+                self.assertEqual(self.runner.earlier_writer_waiting(waiter, roots), blocked)
+                (waiter / "result.json").write_text('{"status":"completed"}', "utf-8")
+
+        for scope in ([str(repo)], ["../other/tools"], ["../../../src/app.js"]):
+            with self.subTest(protected_scope=scope):
+                roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, scope)
+                self.assertIn(self.runner.write_lock_key(str(conv)), roots)
+        for scope in (None, [], [None], [str(slot)]):
+            roots = self.runner.write_lock_roots(str(slot), "danger-full-access", [], ctx, scope)
+            self.assertIn(self.runner.write_lock_key(str(conv)), roots)
+        roots = self.runner.write_lock_roots(str(own), "danger-full-access", [external], ctx, ["src/b.js"])
+        self.assertNotIn(self.runner.write_lock_key(str(conv)), roots)
+        self.assertIn(self.runner.write_lock_key(external), roots)
+
     def test_own_cwd_under_ignored_agents_worktree_does_not_escalate_junction_escape(self):
         repo = self.tmp / "repo_own_wt"
         own_wt = repo / ".agents" / "worktrees" / "dsh-own"

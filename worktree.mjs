@@ -2146,7 +2146,7 @@ function resolvePhysicalFromRealCwd(cwdReal, raw, fsOps = rawFs) {
   const local = toLocalPath(raw);
   const isAbs = /^(?:[A-Za-z]:[\\/]|\/)/.test(local);
   if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(local)) {
-    const joined = isAbs ? path.resolve(local) : path.resolve(cwdReal, local);
+    const joined = isAbs ? local : path.resolve(cwdReal, local);
     return resolveRealPath(joined, fsOps);
   }
   const norm = local.replace(/\\/g, '/');
@@ -2188,19 +2188,27 @@ function resolvePhysicalFromRealCwd(cwdReal, raw, fsOps = rawFs) {
 // 统一窄豁免判定（与 runner/codex_runner.py:_own_ignored_dir_exempt 语义完全一致）：
 // (1) R = realpath(cwd) 必须严格位于某条 link 在主仓中的目标目录 T 之下（R !== T），
 //     且 T 本身是真实目录（非 junction/symlink，realpath(T) === T），且 R 不在 lockBase（conv_wt）之内；
-// (2) 全部 scope / writable_roots 条目以 R 为基准解析出的物理路径（`..` 在 realpath 之后解析）都必须位于 R 之内。
+// (2) 除独立的仓库外绝对路径外，scope / writable_roots 按 R 解析的物理路径（`..` 在 realpath 后解析）必须位于 R 之内。
 // R 与 T 的 realpath 每次调用各算一次，按 R 在主仓中的严格祖先前缀 O(目录深度) 查 link 集合，绝不对每条 link 调 realpath。
 function evaluateOwnIgnoredDirExemption({ repo, slotPath = null, cwd, links = null, paths = [], lockBase = null } = {}) {
   const workDir = (typeof cwd === 'string' && cwd.trim()) ? cwd.trim() : null;
   if (!workDir) return { exempt: false, cwdReal: null, repoReal: null, linkRel: null, targetDir: null, physicalPaths: [] };
   const cwdReal = resolveRealPath(workDir);
   const validPaths = Array.isArray(paths) ? paths.filter(p => typeof p === 'string' && p.trim()) : [];
-  const physicalPaths = validPaths.map(p => resolvePhysicalFromRealCwd(cwdReal, p));
+  let physicalPaths = validPaths.map(p => resolvePhysicalFromRealCwd(cwdReal, p));
 
   if (typeof repo !== 'string' || !repo.trim()) {
     return { exempt: false, cwdReal, repoReal: null, linkRel: null, targetDir: null, physicalPaths };
   }
   const repoReal = resolveRealPath(repo);
+  // Independent absolute paths get their own locks; paths through repository/slot boundaries keep the existing guards.
+  const boundaries = [repo, repoReal, slotPath, lockBase].filter(Boolean).flatMap(p => [p, resolveRealPath(p)]);
+  physicalPaths = physicalPaths.filter((phys, i) => {
+    const raw = validPaths[i].trim();
+    if (!/^(?:[A-Za-z]:[\\/]|\/)/.test(raw) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(raw)) return true;
+    const lex = collapseNormalized(raw);
+    return boundaries.some(root => [lex, phys].some(p => within(p, root) || within(root, p)) || lexPassesThrough(raw, root));
+  });
   if (!within(cwdReal, repoReal) || pathKey(cwdReal) === pathKey(repoReal)) {
     return { exempt: false, cwdReal, repoReal, linkRel: null, targetDir: null, physicalPaths };
   }
@@ -2348,6 +2356,8 @@ function sameDrive(a, b) {
 export function resolveRealPath(targetPath, fsOps = rawFs) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return targetPath;
   const input = toLocalPath(targetPath);
+  // Native WSL paths must not acquire the Windows process's current drive.
+  if (process.platform === 'win32' && /^\/(?!\/)/.test(input)) return path.posix.normalize(input);
   const abs = path.resolve(input);
   const existsFn = fsOps?.existsSync ?? existsSync;
   const realFn = fsOps?.realpathSync?.native ?? fsOps?.realpathSync ?? realpathSync.native ?? realpathSync;
@@ -2381,10 +2391,11 @@ export const sameRealPath = (a, b, fsOps = rawFs) => {
 };
 
 function lexPassesThrough(lexPath, targetReal) {
-  const targetKey = pathKey(targetReal);
-  let cur = path.resolve(lexPath);
+  const local = toLocalPath(lexPath);
+  if (process.platform === 'win32' && /^\/(?!\/)/.test(local)) return false;
+  let cur = path.resolve(local);
   for (let i = 0; i < 64; i++) {
-    if (pathKey(resolveRealPath(cur)) === targetKey) return true;
+    if (within(resolveRealPath(cur), targetReal)) return true;
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
