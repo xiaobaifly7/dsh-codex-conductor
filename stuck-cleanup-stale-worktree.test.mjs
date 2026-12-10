@@ -34,7 +34,7 @@ async function fixture(t) {
     autoVerify: 'off', closeoutGuard: false, taskBriefGuard: 'off', dispatchConsistency: false, convergenceGuard: false, waitSeconds: 0 },
   async (_cfg, argv) => {
     if (argv[0] === 'status' || argv[0] === 'cancel') return structuredClone(jobs.get(argv[1]));
-    if (argv[0] === 'list') return { jobs: [...jobs.values()].filter(j => !argv.includes('running') || j.status === 'running'), total: jobs.size };
+    if (argv[0] === 'list') return { jobs: [...jobs.values()].filter(j => !argv.includes('running') || j.status === 'running'), total: jobs.size, eof: true };
     throw new Error(`Unexpected runner call: ${argv}`);
   });
   return { root, repo, stateDir, git, owner, conv, key, registry, slotFile, tools, jobs, effects, exec: { agent },
@@ -172,6 +172,35 @@ test('a confirmed historical cleanup failure does not block closing a missing wo
   const f = await fixture(t);
   f.jobs.set('old', { job_id: 'old', status: 'failed', execution_status: 'failed', error_kind: 'process_cleanup_failed',
     cleanup_pending: false, cleanup_confirmed_at: 1796860800, context: { owner: f.owner }, cwd: f.conv.path });
+  f.git('worktree', 'remove', f.conv.path);
+  const result = await f.tools.get('codex_worktree').execute({ action: 'close' }, f.exec);
+  assert.equal(result.worktrees[0].status, 'closed');
+  assert.equal(f.saved().reason, 'worktree_missing');
+});
+
+for (const state of [
+  { status: 'failed', execution_status: 'unknown', error_kind: 'invalid_record' },
+  { status: 'failed', execution_status: 'failed', error_kind: 'process_cleanup_failed', cleanup_pending: true },
+]) test(`missing worktree refuses close when ${state.error_kind} has no ownership`, async t => {
+  const f = await fixture(t);
+  f.jobs.set('broken', { job_id: 'broken', ...state, context: null, cwd: null });
+  f.git('worktree', 'remove', f.conv.path);
+  const result = await f.tools.get('codex_worktree').execute({ action: 'close' }, f.exec);
+  assert.equal(result.worktrees[0].status, 'blocked');
+  assert.equal(result.worktrees[0].reason, 'jobs_unknown');
+  assert.match(result.worktrees[0].message, /broken/);
+  assert.equal(f.saved().status, 'open');
+});
+
+for (const [source, ownership] of [
+  ['owner', () => ({ context: { owner: 'other-session' } })],
+  ['cwd', f => ({ cwd: f.repo })],
+  ['routing', f => ({ context: { routing: { worktree_repo: f.repo, worktree_conv_branch: 'conv/other-session' } } })],
+  ['flattened routing', f => ({ context: { worktree_repo: f.repo, worktree_conv_branch: 'conv/other-session' } })],
+]) test(`missing worktree can close when an invalid record belongs elsewhere by ${source}`, async t => {
+  const f = await fixture(t);
+  f.jobs.set('other', { job_id: 'other', status: 'failed', execution_status: 'unknown', error_kind: 'invalid_record',
+    context: null, cwd: null, ...ownership(f) });
   f.git('worktree', 'remove', f.conv.path);
   const result = await f.tools.get('codex_worktree').execute({ action: 'close' }, f.exec);
   assert.equal(result.worktrees[0].status, 'closed');

@@ -13802,6 +13802,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             }
             const running = await listAllRunnerJobs({}, exec?.signal);
             if (!running.ok || !running.complete) return { status: 'blocked', reason: 'jobs_unknown', message: '无法完整核验活动任务，拒绝关闭。' };
+            const unknownJob = running.jobs.find(job => isStartOutcomeUnknown(job) &&
+              !job.context?.owner && !job.cwd &&
+              !(job.context?.routing?.worktree_conv_branch ?? job.context?.worktree_conv_branch) &&
+              !(job.context?.routing?.worktree_repo ?? job.context?.worktree_repo));
+            if (unknownJob) return { status: 'blocked', reason: 'jobs_unknown',
+              message: `任务 ${unknownJob.job_id} 状态未知且无法判定归属，拒绝关闭。` };
             const active = running.jobs.some(job => ((job.execution_status ?? job.status) === 'running' || isStartOutcomeUnknown(job)) &&
               (ids.has(job.context?.owner) || (job.cwd && withinReal(job.cwd, entry.path)) ||
                 ((job.context?.routing?.worktree_conv_branch ?? job.context?.worktree_conv_branch) === entry.branch &&
