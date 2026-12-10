@@ -1,16 +1,17 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import * as nodeFs from 'node:fs';
 import {
   acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, findJunctionEscapes, findUnexpectedDeletions, jobWorktreeStatus,
-  loadRawFs, mainRepoGitWrite, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
-  sameRealPath, sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
+  findCrossRepoMainCheckoutWrite, loadRawFs, mainRepoGitWrite, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
+  configureRawFs, realPathKey, sameRealPath, sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
-const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-worktree-test-')));
+const tmp = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'conductor-worktree-test-')));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
 const commitAll = (dir, message) => { git(dir, 'add', '-A'); git(dir, 'commit', '-q', '-m', message); };
@@ -56,6 +57,22 @@ test('self_blocked gate #3: mainRepoGitWrite detects git write commands on repo 
   assert.equal(mainRepoGitWrite(['git -C D:/work/opsec status', 'git -C D:/work/opsec log -n 5'], mainRepo), null);
   assert.equal(mainRepoGitWrite(['git -C D:/work/opsec2 merge main'], mainRepo), null);
   assert.equal(mainRepoGitWrite(['禁止执行 git -C D:/work/opsec merge'], mainRepo), null);
+});
+
+test('review: Windows drive-relative root paths retain main-checkout protections', { skip: process.platform !== 'win32' }, () => {
+  const root = repo('main-drive-root');
+  const driveRootPath = root.slice(2).replace(/\\/g, '/');
+  const previousCwd = process.cwd();
+  try {
+    // A drive-less root path belongs to the process's current drive, not the checkout's drive.
+    process.chdir(root);
+    assert.ok(sameRealPath(path.resolve(driveRootPath), root));
+    assert.ok(mainRepoGitWrite([`git -C "${driveRootPath}" commit -m x`], root));
+    assert.ok(findCrossRepoMainCheckoutWrite({ cwd: tmp, scope: [`${driveRootPath}/src/a.txt`],
+      repos: [root], currentRepo: path.join(tmp, 'other') }));
+  } finally {
+    process.chdir(previousCwd);
+  }
 });
 
 test('a conversation worktree shares ignored material, merges back after a trial merge, and closes without touching the material', async () => {
@@ -2658,4 +2675,81 @@ test('uppercase ignored dir name (MyIgnored/worktrees/x) with own-file scope is 
     [],
     'JS findJunctionEscapes must exempt own-file scope inside uppercase MyIgnored/worktrees/x',
   );
+});
+
+
+for (const external of ['/opt/x/y.md', ...(process.platform === 'win32' ? ['F:\\some\\dir\\'] : [])]) {
+  test(`external scope ${external} does not turn own ignored worktree into lock-all`, async () => {
+    const root = repo(`external-${external.startsWith('/') ? 'posix' : 'windows'}`);
+    writeFileSync(path.join(root, '.gitignore'), '.agents\n');
+    commitAll(root, 'ignore .agents');
+    const own = path.join(root, '.agents', 'worktrees', 'own');
+    mkdirSync(path.join(own, 'src'), { recursive: true });
+    const conv = await openWorktree({ repo: root, owner: 'session-external1', maxUntracked: 10 });
+    const options = { cwd: own, repo: root, links: conv.links, lockBase: conv.path };
+    const scope = [external, 'src/a.js'];
+    assert.deepEqual(findJunctionEscapes(conv.path, scope, options), []);
+    assert.deepEqual(await checkSharedIgnoredScope(root, conv.path, scope, conv.links, options), []);
+    assert.deepEqual(await checkSharedIgnoredScope(root, conv.path, ['src/a.js'], conv.links,
+      { ...options, allPaths: scope }), []);
+    assert.ok(findJunctionEscapes(conv.path, ['../sibling/a.js', external], options).length > 0);
+    assert.ok(findJunctionEscapes(conv.path, [root, external], options).length > 0);
+    assert.ok(findJunctionEscapes(conv.path, ['../../../../escaped.js', external], options).length > 0);
+  });
+}
+
+
+test('review: ambiguous Windows external paths retain the conversation lock', async () => {
+  const root = repo('external-windows-aliases');
+  const own = path.join(root, '.agents', 'worktrees', 'own');
+  const slot = path.join(tmp, 'alias-slot');
+  for (const dir of [own, slot]) mkdirSync(dir, { recursive: true });
+  symlinkSync(path.join(root, '.agents'), path.join(slot, '.agents'), process.platform === 'win32' ? 'junction' : 'dir');
+  const options = { cwd: own, repo: root, links: ['.agents'], lockBase: path.join(tmp, 'alias-conv') };
+  const canonical = 'C:\\external\\new.txt';
+  assert.deepEqual(findJunctionEscapes(slot, [canonical], options), []);
+  for (const alias of [canonical + '.', canonical + ' ', 'C:\\external.\\new.txt',
+    'C:\\external \\new.txt', '\\\\?\\' + canonical, '\\\\.\\' + canonical]) {
+    assert.ok(findJunctionEscapes(slot, [alias], options).length > 0, alias);
+  }
+  const external = path.join(tmp, 'ambiguous-junction-target');
+  mkdirSync(external);
+  symlinkSync(external, path.join(own, process.platform === 'win32' ? 'shared' : 'shared.'),
+    process.platform === 'win32' ? 'junction' : 'dir');
+  const throughJunction = process.platform === 'win32'
+    ? `${own}/shared/../victim.txt.` : `${own}/shared./../victim.txt`;
+  const junctionEscapes = findJunctionEscapes(slot, [throughJunction], options);
+  assert.ok(junctionEscapes.some(p => sameRealPath(p, path.join(tmp, process.platform === 'win32' ? 'victim.txt.' : 'victim.txt'))),
+    JSON.stringify(junctionEscapes));
+
+  // Model UNC resolution without contacting an actual network share.
+  const isUnc = p => String(p).startsWith('\\\\') || String(p).startsWith('//');
+  configureRawFs({ fs: { ...nodeFs,
+    existsSync: p => isUnc(p) || existsSync(p),
+    realpathSync: p => isUnc(p) ? path.win32.normalize(p) : realpathSync(p),
+  } });
+  try {
+    const escapes = findJunctionEscapes(slot, ['\\\\?\\UNC\\server\\share\\new.txt'], options);
+    const sharedRoot = process.platform === 'win32' ? '//server/share' : '/server/share';
+    assert.ok(escapes.some(p => p.replace(/\\/g, '/').replace(/\/$/, '') === sharedRoot), JSON.stringify(escapes));
+  } finally {
+    configureRawFs();
+  }
+});
+
+test('external alias passing through slot junction still locks the conversation', async () => {
+  const root = repo('external-alias-guard');
+  const own = path.join(root, '.agents', 'worktrees', 'own');
+  const slot = path.join(tmp, 'external-alias-slot');
+  const shared = path.join(tmp, 'external-alias-shared');
+  const alias = path.join(tmp, 'external-alias');
+  for (const dir of [own, slot, shared]) mkdirSync(dir, { recursive: true });
+  const type = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(path.join(root, '.agents'), path.join(slot, '.agents'), type);
+  symlinkSync(slot, alias, type);
+  symlinkSync(shared, path.join(slot, 'shared'), type);
+  const scope = [path.join(alias, 'shared', 'a.txt')];
+  assert.deepEqual(findJunctionEscapes(slot, scope, {
+    cwd: own, repo: root, links: ['.agents'], lockBase: path.join(tmp, 'external-alias-conv'),
+  }).map(p => realPathKey(p)), [realPathKey(path.join(shared, 'a.txt'))]);
 });

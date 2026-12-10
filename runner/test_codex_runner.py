@@ -3032,7 +3032,7 @@ class RunnerTests(unittest.TestCase):
         windows = r"F:\work\测试项目"
         expected = windows if os.name == "nt" else "/mnt/f/work/测试项目"
         self.assertEqual(codex_runner.local_path(windows), expected)
-        self.assertEqual(codex_runner.local_path("/mnt/f/x"), "/mnt/f/x")
+        self.assertEqual(codex_runner.local_path("/mnt/f/x"), "f:\\x" if os.name == "nt" else "/mnt/f/x")
 
     def test_running_status_reports_the_last_codex_activity(self):
         sys.path.insert(0, str(RUNNER.parent))
@@ -11292,6 +11292,155 @@ class PerJobWorktreeTests(unittest.TestCase):
                         "unscoped same-conversation writer B must serialize with junction-crossing writer A")
         shutil.rmtree(j_a)
         shutil.rmtree(j_b)
+
+    def test_external_alias_through_slot_keeps_junction_lock(self):
+        repo, _src, own, conv, slot, ctx = self._setup_review_counterexample_dirs("external-alias")
+        alias = self.tmp / "alias"
+        shared = self.tmp / "shared"
+        shared.mkdir()
+        for dest, target in ((alias, slot), (slot / "shared", shared)):
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(dest), str(target)], check=True, capture_output=True)
+            else:
+                os.symlink(target, dest)
+        scope = [str(alias / "shared" / "a.txt")]
+        roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, scope)
+        self.assertIn(self.runner.write_lock_key(str(conv)), roots)
+        self.assertIn(self.runner.write_lock_key(str(shared / "a.txt")), roots)
+        self._make_job("alias-writer", cwd=own, scope=scope, context=ctx, pid=os.getpid())
+        waiter = self._make_job("unscoped-waiter", cwd=slot, scope=[], context=ctx)
+        roots = self.runner.write_lock_roots(str(slot), "workspace-write", [], ctx, [])
+        self.assertTrue(self.runner.earlier_writer_waiting(waiter, roots))
+
+    def test_review_external_windows_aliases_keep_conversation_lock(self):
+        _repo, _src, own, conv, _slot, ctx = self._setup_review_counterexample_dirs("windows-alias")
+        external = self.tmp / "external"
+        external.mkdir()
+        target = external / "new.txt"
+        self.assertFalse(target.exists())
+        canonical = str(target)
+        if os.name != "nt":
+            canonical = "C:\\external\\" + self.tmp.name + "\\new.txt"
+        self._make_job("alias-first", cwd=own, scope=[canonical], context=ctx, pid=os.getpid())
+        first_roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, [canonical])
+        waiter = self._make_job("alias-waiter", cwd=own, scope=[canonical + "."], context=ctx)
+        for alias in (canonical + ".", canonical + " ", canonical.rsplit("\\", 1)[0] + ".\\new.txt",
+                      "\\\\?\\" + canonical, "\\\\.\\" + canonical):
+            with self.subTest(alias=alias):
+                roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, [alias])
+                self.assertIn(self.runner.write_lock_key(str(conv)), roots)
+                self.assertTrue(self.runner.earlier_writer_waiting(waiter, roots))
+        locks = [self.runner.acquire_write_lock(p) for p in first_roots.values()]
+        self.assertTrue(all(lock is not None for lock in locks))
+        try:
+            alias_roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, [canonical + "."])
+            # The scheduler blocks before locking; the literal aliases need not share an OS lock.
+            self.assertTrue(self.runner.earlier_writer_waiting(waiter, alias_roots))
+        finally:
+            for lock in locks:
+                if lock is not None:
+                    lock.close()
+        if os.name == "nt":
+            target.write_text("first", encoding="utf-8")
+            Path(canonical + ".").write_text("second", encoding="utf-8")
+            self.assertTrue(os.path.samefile(target, canonical + "."))
+
+    @unittest.skipUnless(os.name == "nt", "Windows native runner maps /mnt drive paths")
+    def test_review_external_mnt_path_shares_windows_lock(self):
+        _repo, _src, own, _conv, _slot, ctx = self._setup_review_counterexample_dirs("mnt-alias")
+        target = self.tmp / "external" / "shared.txt"
+        target.parent.mkdir()
+        canonical = str(target)
+        mounted = "/mnt/" + canonical[0].lower() + canonical[2:].replace("\\", "/")
+        self._make_job("mnt-first", cwd=own, scope=[canonical], context=ctx, pid=os.getpid())
+        waiter = self._make_job("mnt-waiter", cwd=own, scope=[mounted], context=ctx)
+        roots_a = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, [canonical])
+        roots_b = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, [mounted])
+        self.assertTrue(self.runner.earlier_writer_waiting(waiter, roots_b))
+        self.assertEqual(roots_a, roots_b)
+        lock_a = self.runner.acquire_write_lock(next(iter(roots_a.values())))
+        self.assertIsNotNone(lock_a)
+        lock_b = None
+        try:
+            lock_b = self.runner.acquire_write_lock(next(iter(roots_b.values())))
+            self.assertIsNone(lock_b)
+        finally:
+            lock_a.close()
+            if lock_b is not None:
+                lock_b.close()
+
+    def test_ambiguous_ancestor_keeps_full_junction_and_dotdot_checks(self):
+        _repo, _src, own, conv, _slot, ctx = self._setup_review_counterexample_dirs("ambiguous-junction")
+        external = self.tmp / "external-target"
+        external.mkdir()
+        link = own / ("shared" if os.name == "nt" else "shared.")
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(external)], check=True, capture_output=True)
+        else:
+            os.symlink(external, link)
+        victim = str(self.tmp / "victim.txt")
+        alias = str(own / "shared." / ".." / "victim.txt")
+        self._make_job("junction-first", cwd=own, scope=[victim], context=ctx, pid=os.getpid())
+        waiter = self._make_job("junction-waiter", cwd=own, scope=[alias], context=ctx)
+        roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, [alias])
+        self.assertIn(self.runner.write_lock_key(str(conv)), roots)
+        self.assertIn(self.runner.write_lock_key(victim), roots)
+        self.assertTrue(self.runner.earlier_writer_waiting(waiter, roots))
+
+    def test_extended_unc_scope_keeps_absolute_ancestor_lock(self):
+        _repo, _src, own, conv, _slot, ctx = self._setup_review_counterexample_dirs("unc-alias")
+        canonical, alias = r"\\server\share\new.txt", r"\\?\UNC\server\share\new.txt"
+        self.assertEqual(self.runner._ambiguous_external_lock_root(alias), "//server/share")
+        realpath = os.path.realpath
+        def resolve_without_network(p, *args, **kwargs):
+            if str(p).startswith(("\\\\", "//")):
+                return os.path.normpath(str(p).replace("\\", "/"))
+            return realpath(p, *args, **kwargs)
+        with mock.patch.object(os.path, "realpath", side_effect=resolve_without_network):
+            self._make_job("unc-first", cwd=own, scope=[canonical], context=ctx, pid=os.getpid())
+            waiter = self._make_job("unc-waiter", cwd=own, scope=[alias], context=ctx)
+            roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, [alias])
+            self.assertIn(self.runner.write_lock_key(str(conv)), roots)
+            self.assertIn(self.runner.write_lock_key("//server/share"), roots)
+            self.assertTrue(self.runner.earlier_writer_waiting(waiter, roots))
+
+    def test_external_scope_locks_paths_without_serializing_own_ignored_worktree(self):
+        repo, _src, own, conv, slot, ctx = self._setup_review_counterexample_dirs("external")
+        for external in ("/opt/x/y.md", "F:\\some\\dir\\"):
+            with self.subTest(external=external):
+                scope = [external, "src/a.js"]
+                roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, scope)
+                keys = set(roots)
+                self.assertNotIn(self.runner.write_lock_key(str(conv)), keys)
+                self.assertIn(self.runner.write_lock_key(self.runner.local_path(external)), keys)
+                self.assertIn(self.runner.write_lock_key(str(own / "src/a.js")), keys)
+                expected_path = "/opt/x/y.md" if external.startswith("/") else (r"F:\some\dir" if os.name == "nt" else "/mnt/f/some/dir")
+                self.assertIn(expected_path, roots.values())
+
+        external = str(self.tmp / "external" / "shared")
+        first = self._make_job("external-first", cwd=own, scope=[external, "src/a.js"], context=ctx, pid=os.getpid())
+        for name, other_scope, blocked in (
+            ("same", [external, "src/b.js"], True),
+            ("child", [external + "/child.txt", "src/b.js"], True),
+            ("parent", [str(self.tmp / "external"), "src/b.js"], True),
+            ("disjoint", [external + "-other", "src/b.js"], False),
+        ):
+            with self.subTest(name=name):
+                waiter = self._make_job("external-" + name, cwd=own, scope=other_scope, context=ctx)
+                roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, other_scope)
+                self.assertEqual(self.runner.earlier_writer_waiting(waiter, roots), blocked)
+                (waiter / "result.json").write_text('{"status":"completed"}', "utf-8")
+
+        for scope in ([str(repo)], ["../other/tools"], ["../../../src/app.js"]):
+            with self.subTest(protected_scope=scope):
+                roots = self.runner.write_lock_roots(str(own), "danger-full-access", [], ctx, scope)
+                self.assertIn(self.runner.write_lock_key(str(conv)), roots)
+        for scope in (None, [], [None], [str(slot)]):
+            roots = self.runner.write_lock_roots(str(slot), "danger-full-access", [], ctx, scope)
+            self.assertIn(self.runner.write_lock_key(str(conv)), roots)
+        roots = self.runner.write_lock_roots(str(own), "danger-full-access", [external], ctx, ["src/b.js"])
+        self.assertNotIn(self.runner.write_lock_key(str(conv)), roots)
+        self.assertIn(self.runner.write_lock_key(external), roots)
 
     def test_own_cwd_under_ignored_agents_worktree_does_not_escalate_junction_escape(self):
         repo = self.tmp / "repo_own_wt"

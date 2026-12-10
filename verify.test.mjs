@@ -5867,3 +5867,46 @@ test('review counterexamples 1a/1b/1c/2 (plugin dispatch): junction-to-tracked, 
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
+
+
+test('external scope stays path-locked after switching perJob off for an existing job', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-external-off-');
+  let seed, h;
+  try {
+    writeFileSync(path.join(root, '.gitignore'), '.agents\nvm\n');
+    git(root, 'add', '.gitignore'); git(root, 'commit', '-qm', 'ignore own worktrees');
+    const own = path.join(root, '.agents', 'worktrees', 'own');
+    mkdirSync(path.join(own, 'src'), { recursive: true });
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-extoff01-0', session: { header: { cwd: own }, log: [] } } };
+    const config = { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } };
+    seed = perJobHarness({ config });
+    const parent = await seed.tools.codex_run.execute({ task: '更新 src/a.js 和外部报告', acceptance,
+      write: true, host_access: true, scope: ['/opt/x/y.md', 'src/a.js'] }, caller);
+    const record = seed.stateJobs.get(parent.job_id);
+    record.status = 'completed'; record.execution_status = 'completed';
+    record.structured = report();
+    record.structured.criteria[1].status = 'not_met';
+    await seed.tools.codex_status.execute({ job_id: parent.job_id }, caller);
+    seed.dispose();
+    h = perJobHarness({ config: { ...config, worktree: { ...config.worktree, perJob: false } }, stateJobs: seed.stateJobs });
+    const continued = await h.tools.codex_continue.execute({ job_id: parent.job_id, resolution: '继续更新原范围内的文件' }, caller);
+    const child = h.stateJobs.get(continued.job_id);
+    assert.ok(child && child.job_id !== parent.job_id, JSON.stringify(continued));
+    assert.ok(child.scope.includes("/opt/x/y.md"), JSON.stringify(child.scope));
+    assert.equal(child.context.routing.worktree_lock_all, undefined);
+    assert.equal(child.context.routing.worktree_shared_ignored_roots, undefined);
+    record.status = 'completed'; record.execution_status = 'completed';
+    const run = scope => h.tools.codex_run.execute({ task: '更新独立范围内的报告', acceptance,
+      write: true, host_access: true, scope }, caller);
+    const overlap = await run(['/opt/x', 'src/b.js']);
+    assert.match(overlap.next, /写锁让这一单排在/);
+    const disjoint = await run(['/opt/another/y.md', 'src/c.js']);
+    assert.doesNotMatch(disjoint.next, /写锁让这一单排在/);
+    assert.equal(h.stateJobs.get(disjoint.job_id).context.routing.worktree_job_id, undefined,
+      'perJob=false must not allocate a slot for the new job');
+  } finally {
+    seed?.dispose(); h?.dispose();
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});

@@ -23,6 +23,7 @@ import json
 from math import isfinite
 import ntpath
 import os
+import posixpath
 import queue
 import random
 import re
@@ -738,8 +739,32 @@ def logical_lock_path(path, context):
     return base_local if rel == Path(".") else os.path.join(base_local, *rel.parts)
 
 
+def _native_posix_path(path):
+    return posixpath.normpath(path) if IS_WIN and re.match(r"^/(?!/)", path) else None
+
+
+def _ambiguous_external_lock_root(raw):
+    if not re.match(r"^(?:[A-Za-z]:[\\/]|[\\/])", raw):
+        return None
+    device = re.match(r"^[\\/]{2}[?.][\\/]", raw)
+    absolute = raw.replace("\\", "/")
+    if device and absolute[4:8].upper() == "UNC/":
+        absolute = "//" + absolute[8:]
+    elif device and re.match(r"^[A-Za-z]:/", absolute[4:]):
+        absolute = absolute[4:]
+    parts = absolute.split("/")
+    ambiguous = next((i for i, part in enumerate(parts) if part not in (".", "..") and part.endswith((".", " "))), None)
+    if ambiguous is None and not device:
+        return None
+    # The ancestor also conflicts with external-only writers that hold no conversation-relative lock.
+    root = "/".join(parts[:ambiguous if ambiguous is not None else -1])
+    return root + "/" if re.fullmatch(r"[A-Za-z]:", root) else root or "/"
+
+
 def _lexical_path(base, raw):
     p = local_path(raw)
+    if native := _native_posix_path(p):
+        return native
     if not IS_WIN:
         p = p.replace("\\", "/")
     return normalized_path(os.path.normpath(os.path.join(local_path(base), p)))
@@ -750,7 +775,7 @@ def _lex_passes_through(lex_str, wt_real, wt_lex):
     if lex_p.is_relative_to(wt_real) or lex_p.is_relative_to(wt_lex):
         return True
     for anc in (lex_p, *lex_p.parents):
-        if Path(tree_key(str(anc))) == wt_real:
+        if Path(tree_key(str(anc))).is_relative_to(wt_real):
             return True
     return False
 
@@ -825,6 +850,8 @@ def _read_exclude_links(slot_path, *, case_insensitive=None):
 
 def _resolve_physical_from_real_cwd(cwd_real_str, raw):
     p = local_path(raw)
+    if native := _native_posix_path(p):
+        return native
     if not IS_WIN:
         p = p.replace("\\", "/")
     parts_raw = p.replace("\\", "/").split("/")
@@ -861,7 +888,7 @@ def _own_ignored_dir_exempt(cwd_real_str, wt_path, lock_base_real, repo, physica
     Exempt only when BOTH hold:
     (1) R = realpath(cwd) is strictly under a real (non-symlink/non-junction) main-repo link target T
         (R != T, realpath(T) == T) and not inside conv_wt (lock_base_real);
-    (2) every scope / writable_roots physical path (resolved from R with `..` after realpath) stays inside R.
+    (2) every repository-related scope / writable_roots physical path stays inside R (independent external absolute paths are locked separately).
     """
     if not (isinstance(repo, str) and repo.strip()):
         return False
@@ -936,7 +963,22 @@ def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
         all_paths = (*raw_scope, *raw_writable)
         if cwd_outside_wt:
             physical_paths = [_resolve_physical_from_real_cwd(cwd_real_str, p) for p in all_paths]
-            if not _own_ignored_dir_exempt(cwd_real_str, wt_path, lock_base_real, routing.get("worktree_repo"), physical_paths):
+            repo = routing.get("worktree_repo")
+            if isinstance(repo, str) and repo.strip():
+                boundaries = [Path(tree_key(p)) for p in (repo, wt_path, lock_base_real)]
+                # Independent absolute paths still get locks below, but cannot invalidate the own-directory exemption.
+                physical_paths = [phys for raw, phys in zip(all_paths, physical_paths)
+                                  if not (os.path.isabs(local_path(raw)) or _native_posix_path(local_path(raw)))
+                                  or _ambiguous_external_lock_root(raw) is not None
+                                  or ".." in raw.replace("\\", "/").split("/")
+                                  or any(p.is_relative_to(root) or root.is_relative_to(p)
+                                         for p in (Path(_lexical_path(cwd_real_str, raw)), Path(tree_key(phys)))
+                                         for root in boundaries)
+                                  or any(_lex_passes_through(_lexical_path(cwd_real_str, raw), root, root)
+                                         for root in boundaries)]
+            physical_paths.extend(_resolve_physical_from_real_cwd(cwd_real_str, root)
+                                  for raw in all_paths if (root := _ambiguous_external_lock_root(raw)) is not None)
+            if not _own_ignored_dir_exempt(cwd_real_str, wt_path, lock_base_real, repo, physical_paths):
                 for phys in physical_paths:
                     if not Path(tree_key(phys)).is_relative_to(wt_real):
                         junction_escapes.append(phys)
@@ -1031,9 +1073,12 @@ def earlier_writer_waiting(run_dir, roots, lost_after=LOST_AFTER):
 
 
 def local_path(path):
-    """DeepSeek often passes Windows paths; inside WSL map X:\\... to /mnt/x/...."""
+    """Map Windows/WSL drive paths to the native platform before computing lock identities."""
+    if IS_WIN:
+        m = re.match(r"^/mnt/([A-Za-z])(?:/(.*))?$", path)
+        return m.group(1) + ":\\" + (m.group(2) or "").replace("/", "\\") if m else path
     m = re.match(r"^([A-Za-z]):[\\/]*(.*)$", path)
-    if IS_WIN or not m:
+    if not m:
         return path
     return f"/mnt/{m.group(1).lower()}/" + m.group(2).replace("\\", "/")
 
@@ -2584,7 +2629,8 @@ def too_big_trees():
 
 
 def tree_key(cwd, *, resolve=None):
-    return normalized_path((resolve or os.path.realpath)(local_path(cwd)))
+    local = local_path(cwd)
+    return _native_posix_path(local) or normalized_path((resolve or os.path.realpath)(local))
 
 
 def read_step_failures(path):
@@ -2894,6 +2940,8 @@ def thread_last_input_tokens(thread_id, tail=512 * 1024):
 
 def scope_path(cwd, scope, *, resolve=None):
     path = local_path(scope)
+    if native := _native_posix_path(path):
+        return native
     if not IS_WIN:
         path = path.replace("\\", "/")  # a relative Windows path such as src\lib, read as index.mjs normPath reads it
     path, base = os.path.normpath(os.path.join(cwd, path)), os.path.normpath(cwd)
