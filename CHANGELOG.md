@@ -7,7 +7,7 @@
 - 原话引用仍按空白归一化定位，但保存的是对应原消息片段，保留空格、换行和 Unicode；新建、追加、作废与后续继承均不改写原话。
 - `ownerDecisions: planner` 新增 `codex_intent(action="decide")`，独立记录选择与理由、携带决定重试解冲突，并在回执/目的面板说明代决；其他模式继续等用户。真实用户消息校验、冲突范围、核验、逐目的合并保持生效。
 - 修复继承的终态目的被直接派单或父任务续接重新激活：历史目的先追加新用户原话才可重开，完成状态优先于依赖；旧会话的目的变更及规划端决定在写入前校验最新属主，重试前保留属主不可用时的矛盾状态。
-- 见 #237。
+- 修复 Gemini 清理未确认的终态任务持续占用槽位：状态查询或周期对账可触发重新确认，失败保留诊断并按 30 分钟节流；清理确认后，有未提交产出的写入槽位保留为 retained(dirty)，不清除文件。目录与 Git worktree 登记均缺失的工作区，在确认无活动任务、归属槽位及独有提交后允许关闭；状态未知或无法核验则拒绝关闭（#237）。
 
 `0.9.269` 汇总审查修复并纳入派单门禁：
 - 修复交接、恢复与风险自动代答的竞态，刷新派生目的重试与 Gemini 完成状态。
@@ -532,7 +532,7 @@
 - Quote matching still normalizes whitespace for lookup, but persistence slices the original message to retain spaces, newlines, and Unicode across creation, append, drop, and inheritance.
 - With `ownerDecisions: planner`, `codex_intent(action="decide")` records a separate choice and rationale and retries conflict resolution with that decision. Receipts and intent panels explain the delegated decision; other modes keep waiting for real user input. Quote provenance checks, conflict scope, verification, and per-intent merging remain enforced.
 - Prevent inherited terminal history from being reactivated by direct dispatch, parent retries, or dependency changes; require new user words to reopen. Gate retired-session intent mutations and planner decisions before persistence, and leave contradictions intact when the retry owner is unavailable.
-- See #237.
+- Recover terminal Gemini jobs with unconfirmed cleanup through status queries or periodic reconciliation, retaining failure diagnostics with a 30-minute retry throttle. After cleanup is confirmed, write slots with uncommitted output become retained(dirty) without removing files. Workspaces missing both their directory and Git worktree registration may close only after confirming no active jobs, owned slots, or unique commits; unknown or unverifiable state blocks closure (#237).
 
 `0.9.269` Consolidate audit fixes and include dispatch gates:
 - Fix handover, resume and risk-answer races; refresh derived-intent retries and Gemini completion state.
