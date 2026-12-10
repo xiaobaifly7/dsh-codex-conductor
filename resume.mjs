@@ -276,12 +276,13 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
     // queue: a running agent's followup lands in next-turn, the same path as the UI's Queue mode.
     if (agent.status === 'running' && !queue) return skipped('running');
     // Resolve first: the host closes a crashed, unterminated turn as interrupted.
-    const events = (reload && agent.session?.log) || (await query.readSession(sessionId)).events;
+    let events = (reload && agent.session?.log) || (await query.readSession(sessionId)).events;
     if (signal?.aborted) return skipped('unloaded');
     if (agents.get(sessionId) !== agent) return skipped('session_changed');
     if (automatic) basis.agentStatus = agent.status;
     if (agent.status === 'running' && !queue) return skipped('running');
     if (!send) {
+      if (automatic || reload) events = agent.session?.log ?? events;
       const lastTurn = lastTurnEvent(reload ? agent.session?.log ?? events : events);
       const ended = lastTurn?.type === 'turn/end' ? lastTurn.data?.reason?.kind : undefined;
       if (reload) {
@@ -301,6 +302,12 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
         Object.assign(basis, { lastTurn: automatic.lastTurn, loadedLastTurn: ended ?? 'none',
           cancelCause: automatic.cancelCause, shutdownPending: automatic.shutdownPending,
           goalPhase: goal?.phase ?? null, goalActivation: goal?.activation ?? null });
+        if (userStopped(lastTurn)) return skipped('user_stopped');
+        const start = events.findLast(event => event.type === 'turn/start');
+        if (!reload && start && (!automatic.start || start.data?.turn !== automatic.start.data?.turn ||
+            (start.time !== undefined && automatic.start.time !== undefined && start.time !== automatic.start.time))) {
+          return skipped('resumed_after_start');
+        }
         if (automatic.lastTurn === 'aborted' && automatic.cancelCause === 'user') return skipped('user_stopped');
         if (goalHeld) basis.goalStoppedByUser = true;
         if (goal?.phase === 'paused' || goal?.phase === 'blocked') return skipped(`goal_${goal.phase}`);
@@ -509,7 +516,9 @@ export async function processAutoResume({ ctx, directory, autoResume, signal, de
               continue;
             }
             const lastTurn = lastTurnEvent(events);
+            const start = events.findLast(event => event.type === 'turn/start');
             const automatic = { lastTurn: lastTurn?.type === 'turn/start' ? 'unterminated' : lastTurn?.data?.reason?.kind ?? 'none',
+              start,
               cancelCause: lastTurn?.data?.reason?.reason?.kind ?? null,
               shutdownPending: shutdownPending?.includes(sessionId) ?? false };
             entry = await resumeSession(ctx, sessionId, autoResume.message, { automatic, signal });

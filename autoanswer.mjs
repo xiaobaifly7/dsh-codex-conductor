@@ -182,7 +182,7 @@ export function registerAutoAnswer({ ctx, settings, directory, now = Date.now, a
       const notice = immediate ? '（已按用户在面板的请求选择推荐项。）'
         : '（用户超过 ' + settings.afterMinutes + ' 分钟未回答，已自动选择推荐项；用户回来后可能会修正。）';
       // 一批里只有触发风险的那几问按「先不做」答，其余照常选推荐项。
-      const flagged = (q) => reason === 'owner_only' ? q.question?.startsWith('[owner_only]') : risky(q);
+      const flagged = (q) => q.question?.startsWith('[owner_only]') || risky(q);
       const choices = item.questions.map((q, i) => defer && flagged(q)
         ? { ...deferral(q, deferNotice(settings.afterMinutes), risk), reason: 'deferred_' + reason }
         : recommendation(q, settings.freeText, i === 0 ? notice : ''));
