@@ -247,6 +247,7 @@ export async function deriveSession({
         const inheritedJobIds = [];
         const inheritedJobLinks = {};
         for (const item of keptSnapshots) {
+          if (['done', 'dropped'].includes(item.state)) continue;
           for (const jid of snap.job_ids_by_intent?.[item.id] ?? []) {
             if (typeof jid === 'string' && jid) {
               inheritedJobIds.push(jid);

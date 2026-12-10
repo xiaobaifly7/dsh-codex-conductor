@@ -938,7 +938,8 @@ test('codex_derive_session inherits complete intent history with verbatim quotes
   assert.equal(childEntry.intents[3].verbatim[0].quote, q4);
   assert.deepEqual(childEntry.intents[3].depends_on, ['I1', 'I2']);
   assert.equal(childEntry.job_links['20261206-080800-run222'], 'I2');
-  assert.deepEqual(childEntry.inherited_job_ids, ['20261206-080100-done11', '20261206-080800-run222']);
+  assert.equal(childEntry.job_links[allJobs[0].job_id], undefined, 'completed I1 stays in history, not live tracking');
+  assert.deepEqual(childEntry.inherited_job_ids, [allJobs[1].job_id]);
 
   // 2. Opening a new intent in child gets I5 (does not collide with parent's I1..I4)
   const i5 = intentStore.open(childId, {
@@ -977,6 +978,8 @@ test('codex_derive_session inherits complete intent history with verbatim quotes
     },
   });
   const byId = new Map(childSnap.intents.map((x) => [x.id, x]));
+  assert.equal(byId.get('I1').state, 'done');
+  assert.equal(byId.get('I3').state, 'dropped');
   assert.equal(byId.get('I2').state, 'running', 'inherited running job keeps I2 running, ignoring later parent failure');
   assert.equal(byId.get('I2').job_counts.running, 1);
   assert.equal(byId.get('I4').state, 'queued');

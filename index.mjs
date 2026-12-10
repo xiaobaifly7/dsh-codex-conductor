@@ -65,7 +65,7 @@ const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-ca
 const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, listProjectConversations, findSameProjectConversation, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
 const {
   createIntentStore, createAutoResolveStore, readSessionUtterances, buildSessionIntents, buildExecJobLineages,
-  canonicalIntentId, intentNumber, intentEchoLine, findUnsupersededFailedWriteJobs, isUncontinuableFailedJob, autoResolveConflictKey,
+  canonicalIntentId, intentNumber, intentEchoLine, isInheritedHistoryIntent, findUnsupersededFailedWriteJobs, isUncontinuableFailedJob, autoResolveConflictKey,
   AUTO_RESOLVE_MAX_ATTEMPTS, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS, UTTERANCE_ID_RE,
 } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
 const { deriveSession, steerDeriveSession } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
@@ -2983,6 +2983,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const resolved = intentStore.resolve(owner, { aliases });
     const active = resolved.intents.filter((i) => i.lifecycle === 'active');
+    const requireExecutableIntent = target => {
+      if (isInheritedHistoryIntent(target)) {
+        throw new Error(`${tool}: 目的 ${target.id}（${target.tag}）是继承的已完成或作废历史，请先用 codex_intent(action="append") 补充用户原话再重开。`);
+      }
+    };
     const formatIntents = (list) => list.map((i) => `${i.id}（${i.tag}${i.state_label ? ` · ${i.state_label}` : ''}）`).join('、') || '无';
     if (intentId !== undefined) {
       const cid = canonicalIntentId(intentId);
@@ -2993,6 +2998,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           (active.length === 0 ? '请先调用 codex_intent(action="open") 新开目的，再传返回的 intent_id。' : ''),
         );
       }
+      requireExecutableIntent(target);
       if (target.lifecycle === 'dropped') {
         throw new Error(`${tool}: 目的 ${target.id}（${target.tag}）已作废，不能向其派单。当前未作废目的：${formatIntents(active)}。`);
       }
@@ -3019,7 +3025,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     if (parent) {
       const inherited = intentStore.resolveJobIntentId(owner, parent, { aliases });
-      if (inherited) return inherited;
+      if (inherited) {
+        requireExecutableIntent(resolved.intents.find(i => i.id === inherited));
+        return inherited;
+      }
     }
     if (write === true) {
       const pendingConvs = await findPendingLegacyConvs(owner, { cwd, scope, signal });
@@ -12617,6 +12626,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           line: waitLine,
         };
       }
+      // Recheck after waiting for the auto-resolve lock, before changing contradiction state.
+      if (decidedByPlanner && !await resolveExecutionOwner(owner, execAgent)) {
+        return { status: 'owner_unavailable',
+          line: `目的 ${cid} 的最新属主 ${lastSuccessor(aliases, owner) ?? owner} 暂不可用，保留待决定矛盾。` };
+      }
       autoResolveStore.resetContradiction({
         repo: entry.repo,
         convBranch: entry.branch,
@@ -14087,6 +14101,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         throw new Error(`codex_intent(${action}): 不接受参数 ${extraKeys.join('、')}；只允许 ${allowedKeys.join('、')}。`);
       }
 
+      if (action !== 'list') {
+        const executionOwner = await resolveExecutionOwner(owner, exec?.agent);
+        if (!executionOwner || executionOwner.id !== owner || !isExecutionOwner(owner, exec?.agent)) {
+          throw new Error(`codex_intent: 当前会话已交接或不是最新属主，不能修改目的；请到 ${lastSuccessor(aliases, owner) ?? owner} 继续。`);
+        }
+      }
+
       const resolveUtterance = async (sourceUtterance) => {
         const utterances = await readSessionUtterances({
           exec,
@@ -15089,7 +15110,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。
     if (['codex_run', 'codex_run_batch', 'codex_dag', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)
-        || (exec.name === 'codex_worktree' && ['merge', 'close'].includes(goalArguments(exec.arguments)?.action))) {
+        || (exec.name === 'codex_worktree' && ['merge', 'close'].includes(goalArguments(exec.arguments)?.action))
+        || (exec.name === 'codex_intent' && ['open', 'append', 'drop', 'relink', 'decide'].includes(goalArguments(exec.arguments)?.action))) {
       const successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps);
       if (successor) {
         const message = `${exec.name}: 本会话已交接给 ${successor}，任务改由新会话处理；这里只能查看记录。` +

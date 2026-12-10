@@ -645,8 +645,20 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
       const available = entry.intents.map((i) => `${i.id}(${i.tag})`).join('、') || '无';
       throw new Error(`codex_intent: 找不到目的 ${id}。当前目的：${available}`);
     }
-    if (target.lifecycle === 'dropped') {
+    const reopeningHistory = isInheritedHistoryIntent(target);
+    if (target.lifecycle === 'dropped' && !reopeningHistory) {
       throw new Error(`codex_intent: 目的 ${id}（${target.tag}）已作废，不能追加原话。`);
+    }
+    if (reopeningHistory) {
+      target.lifecycle = 'active';
+      delete target.inherited_state;
+      delete target.inherited_gemini_writes;
+      // Old inherited jobs must not become live again when new user words reopen the intent.
+      for (const [jid, iid] of Object.entries(entry.job_links)) {
+        if (iid !== id) continue;
+        delete entry.job_links[jid];
+        if (entry.inherited_job_ids) entry.inherited_job_ids = entry.inherited_job_ids.filter(jobId => jobId !== jid);
+      }
     }
     const now = new Date().toISOString();
     const isCrossSession = Boolean(entry.inherited_from) ||
@@ -692,6 +704,7 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
       at: utterance.at,
     });
     target.lifecycle = 'dropped';
+    delete target.inherited_state;
     target.updated_at = now;
     entry.updatedAt = now;
     try {
@@ -719,6 +732,9 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
     }
     if (target.lifecycle === 'dropped') {
       throw new Error(`codex_intent: 目的 ${id}（${target.tag}）已作废，不能把任务改挂到已作废目的。`);
+    }
+    if (isInheritedHistoryIntent(target)) {
+      throw new Error(`codex_intent: 目的 ${id}（${target.tag}）是继承的已完成或作废历史，请先用 append 补充用户原话再重开。`);
     }
     const previous = entry.job_links[cleanJobId] ?? null;
     const now = new Date().toISOString();
@@ -779,7 +795,6 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
     const kept = source.intents;
     let maxNum = source.max_intent_num ?? 0;
     for (const item of kept) maxNum = Math.max(maxNum, intentNumber(item.id) ?? 0);
-    const keptIds = new Set(kept.map((i) => i.id));
     const clonedIntents = kept.map((item) => {
       const cloned = cloneIntent(item);
       cloned.verbatim = cloned.verbatim.map((v) => ({ ...v, session: v.session || fromId }));
@@ -788,26 +803,28 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
         const geminiWrites = cloneGeminiWrites(snap?.gemini_writes ?? cloned.inherited_gemini_writes);
         if (geminiWrites.length) cloned.inherited_gemini_writes = geminiWrites;
       }
-      const state = stateOf(item.id);
+      const state = stateOf(item.id) ?? (item.lifecycle === 'dropped' ? 'dropped' : item.inherited_state?.state);
       if (state) {
         cloned.inherited_state = cloneInheritedState({
-          ...snap, state, from_session_id: fromId,
+          ...cloned.inherited_state, ...snap, state, from_session_id: fromId,
         });
       }
       return cloned;
     });
 
-    const mergedJobLinks = { ...source.job_links };
+    const liveIds = new Set(clonedIntents.filter(i => !isInheritedHistoryIntent(i)).map(i => i.id));
+    const mergedJobLinks = Object.fromEntries(Object.entries(source.job_links).filter(([, iid]) => liveIds.has(iid)));
     if (inheritedJobLinks && typeof inheritedJobLinks === 'object') {
       for (const [jid, iid] of Object.entries(inheritedJobLinks)) {
-        if (typeof jid === 'string' && jid && typeof iid === 'string' && keptIds.has(iid)) {
+        if (typeof jid === 'string' && jid && typeof iid === 'string' && liveIds.has(iid)) {
           mergedJobLinks[jid] = iid;
         }
       }
     }
-    const carryJobIds = Array.isArray(inheritedJobIds)
+    const carryJobIds = (Array.isArray(inheritedJobIds)
       ? [...new Set(inheritedJobIds.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))]
-      : (Array.isArray(source.inherited_job_ids) ? [...source.inherited_job_ids] : []);
+      : (Array.isArray(source.inherited_job_ids) ? [...source.inherited_job_ids] : []))
+      .filter(jid => liveIds.has(mergedJobLinks[jid]));
 
     const next = {
       intents: clonedIntents,
@@ -1517,6 +1534,10 @@ export function findUnsupersededFailedWriteJobs(jobs, { closedContradictionJobId
   return failed;
 }
 
+export function isInheritedHistoryIntent(intent) {
+  return ['done', 'dropped'].includes(intent?.inherited_state?.state);
+}
+
 /**
  * Pure state machine: derives intent state strictly from jobs, dependencies, merge facts and user questions.
  * Priority:
@@ -1524,6 +1545,16 @@ export function findUnsupersededFailedWriteJobs(jobs, { closedContradictionJobId
  *   running(执行中) > verifying(核验中) > queued(排队) > ready_to_merge(待合并) > done(完成)
  */
 export function computeIntentState(intent, facts = {}) {
+  if (isInheritedHistoryIntent(intent)) {
+    const inherited = intent.inherited_state;
+    const state = intent.lifecycle === 'dropped' ? 'dropped' : inherited.state;
+    return {
+      state,
+      state_label: INTENT_STATE_LABELS[state],
+      ...(inherited.reason ? { reason: inherited.reason } : {}),
+      job_counts: inherited.job_counts ?? { running: 0, verifying: 0, needs_changes: 0, done: 0 },
+    };
+  }
   const closedContradictionSet = facts.closedContradictionJobIds instanceof Set
     ? facts.closedContradictionJobIds
     : new Set(Array.isArray(facts.closedContradictionJobIds) ? facts.closedContradictionJobIds : []);
@@ -2147,12 +2178,12 @@ export async function buildSessionIntents({
       : { session_id: sessionId, intents: [] };
   }
 
-  const intentIdSet = new Set(intents.map((i) => i.id));
+  const intentIdSet = new Set(intents.filter(i => !isInheritedHistoryIntent(i)).map(i => i.id));
   const isDerivedInheritance = Boolean(resolved.inherited_from && !chainSet.has(resolved.inherited_from));
   const inheritedJobIdSet = new Set(
     isDerivedInheritance
       ? [
-          ...(Array.isArray(resolved.inherited_job_ids) ? resolved.inherited_job_ids : []),
+          ...(Array.isArray(resolved.inherited_job_ids) ? resolved.inherited_job_ids.filter(jid => intentIdSet.has(resolved.job_links?.[jid])) : []),
           ...Object.entries(resolved.job_links ?? {})
             .filter(([, iid]) => intentIdSet.has(iid))
             .map(([jid]) => jid),
@@ -2199,7 +2230,7 @@ export async function buildSessionIntents({
   };
   for (const job of jobs) {
     const iid = effectiveIntentOf(job);
-    if (!iid) continue;
+    if (!intentIdSet.has(iid)) continue;
     if (!jobsByIntent.has(iid)) jobsByIntent.set(iid, []);
     jobsByIntent.get(iid).push(job);
     if (job.job_id) jobToIntent.set(job.job_id, iid);
@@ -2209,7 +2240,7 @@ export async function buildSessionIntents({
   // across the session handover chain so non-git gemini_write intents transition queued -> running -> blocked/done.
   const geminiEntries = [];
   const recordedGeminiIds = new Set();
-  const inheritedGeminiIntents = new Map(intents.flatMap(intent =>
+  const inheritedGeminiIntents = new Map(intents.filter(i => !isInheritedHistoryIntent(i)).flatMap(intent =>
     (intent.inherited_gemini_writes ?? []).map(record => [JSON.stringify([record.session, record.id]), intent.id])));
   const geminiIntentOf = entry => {
     if (chainSet.has(entry.session)) return canonicalIntentId(entry.intent_id);

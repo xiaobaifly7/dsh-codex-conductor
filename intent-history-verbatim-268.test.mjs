@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { apply } from './index.mjs';
-import { createIntentStore, computeIntentState, formatInheritedIntentsSection, indexSessionUtterances, validateQuoteAgainstUtterance, USER_ONLY_MERGE_REASONS } from './intent.mjs';
+import { createAliases } from './handover.mjs';
+import { createIntentStore, createAutoResolveStore, buildSessionIntents, computeAllIntentStates, computeIntentState, formatInheritedIntentsSection, indexSessionUtterances, validateQuoteAgainstUtterance, USER_ONLY_MERGE_REASONS } from './intent.mjs';
 import { createMergeHealthStore, createPurposeStore } from './purpose.mjs';
 
 import { deriveSession } from './derive.mjs';
@@ -71,6 +72,7 @@ function createPluginHarness({
   taskBriefGuard = 'block',
 }) {
   const tools = new Map();
+  const handlers = {};
   const jobs = new Map();
   const intervals = [];
   const notifications = [];
@@ -223,7 +225,7 @@ function createPluginHarness({
         return () => {};
       },
     },
-    on: () => () => {},
+    on: (name, fn) => { (handlers[name] ??= []).push(fn); return () => {}; },
     effect: (fn) => {
       const d = fn();
       if (typeof d === 'function') disposers.push(d);
@@ -361,6 +363,8 @@ function createPluginHarness({
 
   return {
     tools,
+    handlers,
+    agentsMap,
     jobs,
     exec,
     agent,
@@ -393,7 +397,7 @@ function historyStore(name) {
 }
 
 for (const mode of ['handover', 'derive']) {
-  test(`A: ${mode} inherits complete history and appends to done exactly like same-session`, () => {
+  test(`A: ${mode} inherits complete history and reopens terminal history only with append`, () => {
     const { store, states, snapshots } = historyStore(mode);
     const parent = store.get('session-parent');
     const child = store.inherit('session-parent', 'session-child', { mode, statesById: states, snapshotById: snapshots });
@@ -411,9 +415,13 @@ for (const mode of ['handover', 'derive']) {
     assert.equal(computeIntentState(same, completedFacts).state, 'done');
     assert.equal(inherited.verbatim.at(-1).quote, same.verbatim.at(-1).quote);
     assert.equal(inherited.verbatim.at(-1).session, 'session-child');
-    assert.equal(computeIntentState(inherited).state, 'done');
+    assert.equal(computeIntentState({ ...child.intents[0], lifecycle: 'dropped' }).state, 'dropped');
+    assert.equal(computeIntentState(inherited).state, 'queued');
     assert.equal(computeIntentState(inherited, { jobs: [{ job_id: 'new', status: 'running', context: { write: true } }] }).state, 'running');
-    assert.throws(() => store.append('session-child', { ...args, intent_id: 'I3' }), /已作废/);
+    const reopened = store.append('session-child', { ...args, intent_id: 'I3' });
+    assert.equal(reopened.lifecycle, 'active');
+    assert.equal(computeIntentState(reopened).state, 'queued');
+    assert.throws(() => store.append('session-parent', { ...args, intent_id: 'I3' }), /已作废/);
     assert.equal(store.open('session-child', { utterance: args.utterance }).id, 'I4');
     const second = store.inherit('session-child', 'session-grandchild', { mode });
     assert.equal(second.intents[0].verbatim[0].session, 'session-parent');
@@ -604,4 +612,117 @@ test('C: planner decision waits for the in-flight failure callback before retryi
   assert.equal(calls.length, 1);
   assert.equal(calls[0].plannerDecision, plannerDecision);
   assert.equal(inFlightAutoResolves.size, 0);
+});
+
+
+test('review: inherited terminal intents require append and never track old live work', async t => {
+  await t.test('empty child cannot dispatch history; append enables only that intent', async () => {
+    const { repo, stateDir, wtRoot } = createTempRepo('review-history-dispatch');
+    const store = createIntentStore(stateDir);
+    for (const text of ['修复导出', '检查导出']) store.open('PARENT', { utterance: { u: 'u1', text } });
+    store.inherit('PARENT', 'CHILD', { mode: 'derive', statesById: new Map([['I1', 'done'], ['I2', 'done']]) });
+    const log = [];
+    const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'CHILD', log, taskBriefGuard: 'off' });
+    try {
+      const args = { intent_id: 'I1', write: true, task: '继续修改 shared.txt 的导出实现并检查结果', scope: ['shared.txt'], acceptance: ['修改准确'] };
+      await assert.rejects(h.tools.get('codex_run').execute(args, h.exec), /历史|继承.*完成|append/);
+      assert.equal(h.jobs.size, 0, 'rejection happens before creating a job');
+      log.push(userEvent('目的 1：继续修改导出'));
+      await h.tools.get('codex_intent').execute({ action: 'append', intent_id: 'I1' }, h.exec);
+      const started = await h.tools.get('codex_run').execute(args, h.exec);
+      assert.ok(started.job_id);
+      assert.equal((await h.tools.get('codex_intent').execute({ action: 'list' }, h.exec)).intents[0].state, 'running');
+    } finally { h.dispose(); }
+  });
+  await t.test('completed dependencies and old continuations remain historical through deriveSession', async () => {
+    const { repo, stateDir } = createTempRepo('review-history-tracking');
+    const store = createIntentStore(stateDir);
+    store.open('PARENT', { utterance: { u: 'u1', text: '修复基础功能' } });
+    store.open('PARENT', { utterance: { u: 'u2', text: '检查后续功能' }, depends_on: ['I1'] });
+    const jobs = ['I1', 'I2'].map((id, n) => ({ job_id: `old-${id}`, status: 'completed', verification_status: 'verified', started_at: n + 1, context: { owner: 'PARENT', intent_id: id, write: false } }));
+    const calls = [];
+    const conductor = { list: async args => { calls.push(args); return { eof: true, jobs: jobs.filter(j => args.owner ? j.context.owner === args.owner : args.job_ids?.includes(j.job_id)) }; } };
+    await deriveSession({ ctx: { get: name => name === 'sessionController' ? { create: async () => ({ sessionId: 'CHILD' }), prompt: async () => ({}) } : null },
+      from: 'PARENT', parentAgent: { id: 'PARENT', session: { header: { cwd: repo }, log: [] } },
+      args: { purpose: '查看历史', task: '检查完成结果', context: '不重跑任务' }, stateDirectory: stateDir,
+      intentStore: store, purposeStore: createPurposeStore(stateDir), conductor });
+    assert.deepEqual(store.get('CHILD').inherited_job_ids ?? [], [], 'completed task IDs must not seed live inheritance');
+    const legacy = store.all();
+    legacy.CHILD.inherited_job_ids = ['old-I1', 'old-I2'];
+    legacy.CHILD.job_links = { 'old-I1': 'I1', 'old-I2': 'I2' };
+    legacy.CHILD.intents[0].inherited_gemini_writes = [{ id: 'old-gemini', session: 'PARENT' }];
+    writeFileSync(store.file, JSON.stringify(legacy));
+    jobs.push({ job_id: 'retry-I1', status: 'running', context: { owner: 'PARENT', intent_id: 'I1', write: false, continuation: { parent_job_id: 'old-I1' } } });
+    calls.length = 0;
+    const result = await buildSessionIntents({ sessionId: 'CHILD', stateDirectory: stateDir, intentStore: store, conductor, includeJobIds: true, activeGeminiWrites: [{ id: 'old-gemini', session: 'PARENT', intent_id: 'I1' }] });
+    assert.deepEqual(result.intents.map(i => i.state), ['done', 'done']);
+    assert.deepEqual(result.job_ids_by_intent, { I1: [], I2: [] });
+    assert.equal(calls.some(c => c.owner === 'PARENT' || c.job_ids?.includes('old-I1')), false);
+    store.append('CHILD', { intent_id: 'I1', utterance: { u: 'u1', text: '目的 1：重新检查基础功能' } });
+    assert.equal(store.get('CHILD').job_links['old-I1'], undefined);
+    assert.equal(store.get('CHILD').intents[0].inherited_gemini_writes, undefined);
+    const computed = computeAllIntentStates(store.get('CHILD').intents, { I1: { jobs: [{ job_id: 'new', status: 'running', context: { write: false } }] } });
+    assert.equal(computed.get('I1').state, 'running');
+    assert.equal(computed.get('I2').state, 'done', 'completed I2 is not requeued by its restarted dependency');
+  });
+});
+
+test('review: retired intent mutations reject before touching either persisted store', async t => {
+  const { repo, stateDir, wtRoot } = createTempRepo('review-retired-mutations');
+  const store = createIntentStore(stateDir);
+  store.open('OLD', { utterance: { u: 'u1', text: '修复导出功能' } });
+  const ar = createAutoResolveStore(stateDir);
+  const entry = { repo, branch: 'conv-old', base_branch: 'main', path: repo, status: 'open' };
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'OLD', log: [userEvent('继续修改导出')] });
+  writeFileSync(path.join(stateDir, 'session-worktrees.json'), JSON.stringify({ 'OLD::fixture': entry }));
+  ar.markContradictory({ sessionId: 'OLD', repo, convBranch: entry.branch, intentId: 'I1', intentBranch: 'intent/old/I1', targetBranch: 'main', files: ['shared.txt'], conflictKey: 'conflict-old', ownerDecisions: 'planner' });
+  createAliases(stateDir).link('OLD', 'NEXT');
+  h.jobs.set('old-job', { job_id: 'old-job', status: 'completed', context: { owner: 'OLD', intent_id: 'I1', write: false } });
+  const files = [store.file, ar.file];
+  const before = files.map(file => readFileSync(file, 'utf8'));
+  const actions = [
+    { action: 'decide', intent_id: 'I1', decision: '保留双方', reason: '兼顾两个要求' },
+    { action: 'append', intent_id: 'I1' }, { action: 'drop', intent_id: 'I1' },
+    { action: 'relink', intent_id: 'I1', job_id: 'old-job' },
+  ];
+  try {
+    for (const args of actions) {
+      await t.test(`${args.action}: direct handler rejects old owner with zero writes`, async () => {
+        try {
+          await assert.rejects(h.tools.get('codex_intent').execute(args, h.exec), /交接|属主|NEXT/);
+          assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), before);
+        } finally { files.forEach((file, n) => writeFileSync(file, before[n])); }
+      });
+      await t.test(`${args.action}: handover middleware blocks before the tool body`, async () => {
+        let reached = false;
+        const exec = { ...h.exec, name: 'codex_intent', arguments: JSON.stringify(args) };
+        let next = async () => { reached = true; return {}; };
+        for (const hook of [...h.handlers['tools/execute']].reverse()) { const following = next; next = () => hook(exec, following); }
+        const res = await next();
+        assert.equal(reached, false);
+        assert.equal(res.isError, true);
+        assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), before);
+      });
+      h.agentsMap.set('NEXT', { id: 'NEXT', status: 'idle', session: { header: {}, log: [] } });
+    }
+    assert.equal((await h.tools.get('codex_intent').execute({ action: 'list' }, h.exec)).intents[0].id, 'I1');
+    await t.test('owner unavailable while waiting for retry leaves contradiction unchanged', async () => {
+      const source = readFileSync(new URL('./index.mjs', import.meta.url), 'utf8');
+      const start = source.indexOf('  async function _attemptAutoResolveConflictUnlocked(');
+      const end = source.indexOf('  async function attemptAutoResolveConflict(', start);
+      let resets = 0;
+      const context = {
+        cfg: { ownerDecisions: 'planner' }, aliases: {}, lastSuccessor: () => 'NEXT',
+        intentStore: { resolve: () => ({ intents: [{ id: 'I1', lifecycle: 'active' }] }) },
+        autoResolveStore: { findActiveForIntent: () => null, getConflict: () => ({ status: 'contradictory' }), resetContradiction: () => { resets++; } },
+        sanitizeAutoResolveConflictFiles: files => files, autoResolveConflictKey: () => 'conflict',
+        resolveExecutionOwner: async () => null,
+      };
+      const attempt = vm.runInNewContext(`${source.slice(start, end)}\n_attemptAutoResolveConflictUnlocked`, context);
+      const result = await attempt({ owner: 'OLD', entry, cid: 'I1', intentBranch: 'intent/old/I1', files: ['shared.txt'],
+        plannerDecision: { decision: '保留双方', reason: '兼顾要求' } });
+      assert.equal(result.status, 'owner_unavailable');
+      assert.equal(resets, 0);
+    });
+  } finally { h.dispose(); }
 });

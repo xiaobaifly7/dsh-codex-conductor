@@ -6,6 +6,7 @@
 - 交接与派生保留 done/dropped 在内的完整目的账本、原编号、标签、原话和来源；已完成目的沿用同会话追加行为。交接单仅展开待续目的，已完成/作废历史紧凑列出。
 - 原话引用仍按空白归一化定位，但保存的是对应原消息片段，保留空格、换行和 Unicode；新建、追加、作废与后续继承均不改写原话。
 - `ownerDecisions: planner` 新增 `codex_intent(action="decide")`，独立记录选择与理由、携带决定重试解冲突，并在回执/目的面板说明代决；其他模式继续等用户。真实用户消息校验、冲突范围、核验、逐目的合并保持生效。
+- 修复继承的终态目的被直接派单或父任务续接重新激活：历史目的先追加新用户原话才可重开，完成状态优先于依赖；旧会话的目的变更及规划端决定在写入前校验最新属主，重试前保留属主不可用时的矛盾状态。
 - 见 #237。
 
 `0.9.269` 汇总审查修复并纳入派单门禁：
@@ -530,6 +531,7 @@
 - Handover and derivation preserve the full intent ledger, including done/dropped IDs, tags, quotes, and provenance. Completed intents accept follow-ups just as in the original session; briefs expand only unfinished intents and list history compactly.
 - Quote matching still normalizes whitespace for lookup, but persistence slices the original message to retain spaces, newlines, and Unicode across creation, append, drop, and inheritance.
 - With `ownerDecisions: planner`, `codex_intent(action="decide")` records a separate choice and rationale and retries conflict resolution with that decision. Receipts and intent panels explain the delegated decision; other modes keep waiting for real user input. Quote provenance checks, conflict scope, verification, and per-intent merging remain enforced.
+- Prevent inherited terminal history from being reactivated by direct dispatch, parent retries, or dependency changes; require new user words to reopen. Gate retired-session intent mutations and planner decisions before persistence, and leave contradictions intact when the retry owner is unavailable.
 - See #237.
 
 `0.9.269` Consolidate audit fixes and include dispatch gates:
