@@ -271,6 +271,7 @@ function createPluginHarness({
   globalThis.clearInterval = () => {};
   try {
     apply(ctx, {
+      ownerDecisions: 'owner', // Existing contradiction cases exercise the owner-decision mode.
       stateDir,
       workspaces: repoList,
       worktree: { repos: repoList, root: wtRoot, perJob },

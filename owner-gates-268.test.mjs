@@ -231,7 +231,7 @@ test('A3 handed-over owner can register only through its latest successor', asyn
 });
 
 // Exercise the internal conflict entry point without creating real merge conflicts or executor processes.
-function conflictHarness({ liveOwner, resolvedOwner, successor = false } = {}) {
+function conflictHarness({ liveOwner, resolvedOwner, successor = false, ownerDecisions = 'owner' } = {}) {
   const source = fs.readFileSync(new URL('./index.mjs', import.meta.url), 'utf8');
   const directory = stateDir(), aliases = createAliases(directory);
   if (successor) aliases.link('OWNER', 'NEXT');
@@ -241,7 +241,7 @@ function conflictHarness({ liveOwner, resolvedOwner, successor = false } = {}) {
   const ctx = { get: name => ({ agents, sessionController: { async resolveAgent(id) {
     resolutions.push(id); return resolvedOwner ? { agent: agent(resolvedOwner) } : { error: { code: 'session/not-found' } };
   } } }[name]), logger: { warn() {} } };
-  const deps = { aliases, lastSuccessor, ctx, dispatchingAutoResolveJobs: new Set(),
+  const deps = { aliases, lastSuccessor, ctx, cfg: { ownerDecisions }, dispatchingAutoResolveJobs: new Set(),
     intentStore: { resolve: () => ({ intents: [{ id: 'I1', tag: 'test' }] }) },
     autoResolveStore: { getConflict: () => null, findActiveForIntent: () => null, getTotalAttempts: () => 0,
       beginAttempt: value => recorded.push(value) },
@@ -259,12 +259,14 @@ function conflictHarness({ liveOwner, resolvedOwner, successor = false } = {}) {
   const end = source.indexOf('  async function attemptAutoResolveConflict(', start);
   const attempt = vm.runInNewContext(`${ownership}\n${source.slice(start, end)}\n_attemptAutoResolveConflictUnlocked`, deps);
   const input = { owner: 'OWNER', entry: { repo: root, branch: 'conv-owner', base_branch: 'main', status: 'open' },
-    cid: 'I1', intentBranch: 'intent/owner/I1', targetBranch: 'main', files: ['file.js'], execAgent: agent('OBSERVER') };
+    cid: 'I1', intentBranch: 'intent/owner/I1', targetBranch: 'main', files: ['file.js'], execAgent: agent('OBSERVER'),
+    ...(ownerDecisions === 'planner' ? { plannerDecision: { decision: 'keep both', reason: 'preserve requirements' } } : {}) };
   return { attempt, input, calls, recorded, resolutions };
 }
 
-test('A4 auto-resolve defers when only an observer is available', async () => {
-  const h = conflictHarness();
+for (const ownerDecisions of ['owner', 'planner']) {
+test(`A4 ${ownerDecisions} auto-resolve defers when only an observer is available`, async () => {
+  const h = conflictHarness({ ownerDecisions });
   const result = await h.attempt(h.input);
   assert.deepEqual(h.calls, []);
   assert.deepEqual(h.recorded, []);
@@ -272,9 +274,9 @@ test('A4 auto-resolve defers when only an observer is available', async () => {
   assert.deepEqual(h.resolutions, ['OWNER']);
 });
 
-test('A4 auto-resolve dispatches through the actual owner or resolved successor', async () => {
+test(`A4 ${ownerDecisions} auto-resolve dispatches through the actual owner or resolved successor`, async () => {
   for (const options of [{ liveOwner: 'OWNER' }, { resolvedOwner: 'NEXT', successor: true }]) {
-    const h = conflictHarness(options);
+    const h = conflictHarness({ ...options, ownerDecisions });
     const result = await h.attempt(h.input);
     const owner = options.successor ? 'NEXT' : 'OWNER';
     assert.equal(result.status, 'dispatched');
@@ -282,6 +284,8 @@ test('A4 auto-resolve dispatches through the actual owner or resolved successor'
     assert.equal(h.recorded[0].sessionId, owner);
   }
 });
+
+}
 
 test('A5 retired sessions cannot merge or close worktrees but can read status', async () => {
   const directory = stateDir();

@@ -485,12 +485,12 @@ test('review-257 S5b: pendingLegacyConvCache expires via TTL and refreshes immed
     'codex_worktree(status) must clear stale pending:true cache after external manual git merge',
   );
 
-  // Part C: TTL expiry — add another manual commit on conv branch, cache pending:true with short TTL (40ms),
-  //   manually merge, wait 70ms without calling codex_worktree(status), and confirm stale cache expires!
+  // Part C: Control the TTL clock so slow Git/IO cannot expire it before the pre-expiry assertion.
   writeFileSync(path.join(opened.path, 'src', 'a.txt'), 'manual-commit-c\n');
   execFileSync('git', ['add', '-A'], { cwd: opened.path, windowsHide: true });
   execFileSync('git', ['commit', '-q', '-m', 'manual conv commit c'], { cwd: opened.path, windowsHide: true });
 
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const instTtl = createPanelHarness({
     config: {
       stateDir,
@@ -515,7 +515,7 @@ test('review-257 S5b: pendingLegacyConvCache expires via TTL and refreshes immed
   assert.equal(cachedBeforeTtl.intents[0]?.state_label, '排队（等旧分支合并）');
 
   git('merge', '--ff-only', opened.branch);
-  await new Promise((r) => setTimeout(r, 380));
+  t.mock.timers.tick(380);
   const afterTtl = await instTtl.tools.get('codex_intent').execute({ action: 'list' }, exec);
   assert.equal(
     afterTtl.intents[0]?.state_label,

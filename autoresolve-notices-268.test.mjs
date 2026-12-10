@@ -26,6 +26,7 @@ const input = { owner: 'A', entry, cid: 'I1', intentId: 'I1', intentBranch: 'con
 
 function autoContext(overrides = {}) {
   const context = vm.createContext({
+    cfg: { ownerDecisions: 'owner' },
     intentStore: { resolve: () => ({ intents: [{ id: 'I1', tag: 'test' }] }) },
     autoResolveStore: createAutoResolveStore(state('store')),
     mergeHealthStore: { recordIntentMerge() {} }, aliases, lastSuccessor,
@@ -56,12 +57,13 @@ function loadNotify(directory, overrides = {}) {
   return vm.runInContext(`(${section('  async function notifyPlannerAutoResolveBlocked(', '  const isDeliveredToConflictOwner =')})`, context);
 }
 
-test('F8: inline invalid-report settlement releases locks and exhausts retries', { timeout: 3000 }, async () => {
+for (const ownerDecisions of ['owner', 'planner']) {
+test(`F8: ${ownerDecisions} inline invalid-report settlement releases locks and exhausts retries`, { timeout: 3000 }, async () => {
   const slot = { ...entry, slot_id: 'slot-1', owner: 'token-1', status: 'in_use', conv_branch: entry.branch, intent_id: 'I1', intent_branch: input.intentBranch };
   let dispatches = 0;
   let notices = 0;
   const context = autoContext({
-    disposed: false, cfg: { worktree: { perJob: true } }, canonicalIntentId, realPathKey: x => x,
+    disposed: false, cfg: { worktree: { perJob: true }, ownerDecisions }, canonicalIntentId, realPathKey: x => x,
     isAutoResolveJob: () => true, openWorktrees: () => [{ entry }], sameRealPath: (a, b) => a === b,
     withinReal: () => false, intentBranchName: () => input.intentBranch,
     jobWorktreesFile: 'fixture-registry', settlingJobWorktrees: new Map(), isStartOutcomeUnknown: () => false,
@@ -87,7 +89,7 @@ test('F8: inline invalid-report settlement releases locks and exhausts retries',
   };
   let timer;
   const result = await Promise.race([
-    context.attemptAutoResolveConflict(input),
+    context.attemptAutoResolveConflict({ ...input, ...(ownerDecisions === 'planner' ? { plannerDecision: { decision: 'keep both', reason: 'preserve requirements' } } : {}) }),
     new Promise(resolve => { timer = setTimeout(() => resolve('deadlocked'), 500); }),
   ]);
   clearTimeout(timer);
@@ -101,6 +103,8 @@ test('F8: inline invalid-report settlement releases locks and exhausts retries',
   assert.equal(context.settlingJobWorktrees.size, 0);
   assert.equal(slot.status, 'idle');
 });
+
+}
 
 test('F8: independent failure callbacks stay serialized and ignore superseded jobs', async () => {
   const context = autoContext({
@@ -168,8 +172,9 @@ test('F1: every bare fs Sync call in packaged mjs sources has a named fs import'
   assert.deepEqual(violations, [], 'Add the matching named node:fs import, use fs.method(), or give a raw-fs wrapper its own non-fs name.');
 });
 
-function notificationContext(directory) {
+function notificationContext(directory, ownerDecisions = 'owner') {
   const context = autoContext({
+    cfg: { ownerDecisions },
     notifyPlannerAutoResolveBlocked: loadNotify(directory),
     hasQuoteSnapshotChanged: () => false,
     contradictionReasonFor: () => 'auto_resolve_contradictory_intents',
@@ -202,11 +207,12 @@ test('F2: exhausted notice retries after a busy channel without redispatch', asy
   assert.equal(fs.existsSync(pending), false, 'successful notice must not be queued twice');
 });
 
-test('F2: contradictory notice retries with unchanged quotes without redispatch', async () => {
+for (const ownerDecisions of ['owner', 'planner']) {
+test(`F2: ${ownerDecisions} contradictory notice retries with unchanged quotes without redispatch`, async () => {
   const directory = state('contradictory');
   const pending = path.join(directory, 'send-request.json');
   fs.writeFileSync(pending, '{"sessionId":"OTHER","message":"pending"}');
-  const context = notificationContext(directory);
+  const context = notificationContext(directory, ownerDecisions);
   context.autoResolveStore.markContradictory(recordInput);
   await context.recordAutoResolveContradiction(recordInput);
   assert.equal(conflictRecord(context).notified_at, null, 'unsent contradiction notice must remain retryable');
@@ -219,6 +225,8 @@ test('F2: contradictory notice retries with unchanged quotes without redispatch'
   await context._attemptAutoResolveConflictUnlocked(input);
   assert.equal(fs.existsSync(pending), false);
 });
+
+}
 
 test('F7: thrown cancellation aborts its waiter so later completion stays visible', async () => {
   let waitSignal;

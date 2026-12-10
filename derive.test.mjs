@@ -810,7 +810,7 @@ test('codex_purpose parent_session_id only works on first set and must belong to
   assert.equal(second.parentId, sSameParent);
 });
 
-test('codex_derive_session inherits unfinished non-dropped intents with verbatim quotes, IDs, job attribution, planner prompt, and /session/intents support', async (t) => {
+test('codex_derive_session inherits complete intent history with verbatim quotes, IDs, job attribution, planner prompt, and /session/intents support', async (t) => {
   const root = makeTempDir(t, 'conductor-derive-intents-');
   const repoDir = path.join(root, 'repo-derive-intents');
   const stateDir = path.join(root, 'state');
@@ -928,17 +928,18 @@ test('codex_derive_session inherits unfinished non-dropped intents with verbatim
 
   assert.equal(childRes.status, 'ok');
   const childId = childRes.session_id;
-  assert.deepEqual(childRes.inherited_intents.map((x) => x.id), ['I2', 'I4']);
+  assert.deepEqual(childRes.inherited_intents.map((x) => x.id), ['I1', 'I2', 'I3', 'I4']);
 
-  // 1. Child store inherits only unfinished, non-dropped intents with verbatim quotes & preserved IDs
+  // 1. Child store inherits complete intent history with verbatim quotes & preserved IDs
   const childEntry = intentStore.get(childId);
   assert.ok(childEntry);
-  assert.deepEqual(childEntry.intents.map((x) => x.id), ['I2', 'I4']);
-  assert.equal(childEntry.intents[0].verbatim[0].quote, q2);
-  assert.equal(childEntry.intents[1].verbatim[0].quote, q4);
-  assert.deepEqual(childEntry.intents[1].depends_on, ['I2']);
+  assert.deepEqual(childEntry.intents.map((x) => x.id), ['I1', 'I2', 'I3', 'I4']);
+  assert.equal(childEntry.intents[1].verbatim[0].quote, q2);
+  assert.equal(childEntry.intents[3].verbatim[0].quote, q4);
+  assert.deepEqual(childEntry.intents[3].depends_on, ['I1', 'I2']);
   assert.equal(childEntry.job_links['20261206-080800-run222'], 'I2');
-  assert.deepEqual(childEntry.inherited_job_ids, ['20261206-080800-run222']);
+  assert.equal(childEntry.job_links[allJobs[0].job_id], undefined, 'completed I1 stays in history, not live tracking');
+  assert.deepEqual(childEntry.inherited_job_ids, [allJobs[1].job_id]);
 
   // 2. Opening a new intent in child gets I5 (does not collide with parent's I1..I4)
   const i5 = intentStore.open(childId, {
@@ -950,14 +951,14 @@ test('codex_derive_session inherits unfinished non-dropped intents with verbatim
 
   // 3. First prompt to child planner includes inherited intents section with verbatim quotes & states
   const sentPrompt = host.promptCalls.at(-1).content[0].text;
-  assert.match(sentPrompt, /## 继承的目的清单（未完成、未作废）/);
+  assert.match(sentPrompt, /## 继承的目的清单/);
   assert.ok(sentPrompt.includes('I2｜导出接口提速'), sentPrompt);
   assert.ok(sentPrompt.includes('执行中'), sentPrompt);
   assert.ok(sentPrompt.includes(q2), 'derive prompt must include verbatim quote for I2');
   assert.ok(sentPrompt.includes('I4｜补总览单测'), sentPrompt);
   assert.ok(sentPrompt.includes(q4), 'derive prompt must include verbatim quote for I4');
-  assert.ok(!sentPrompt.includes('I1｜老日志统一'), 'done intent must not be inherited');
-  assert.ok(!sentPrompt.includes('I3｜旧弹窗样式'), 'dropped intent must not be inherited');
+  assert.ok(sentPrompt.includes('I1｜老日志统一'), 'done intent must be inherited compactly');
+  assert.ok(sentPrompt.includes('I3｜旧弹窗样式'), 'dropped intent must be inherited compactly');
 
   // 4. buildSessionIntents on derived child preserves I2=running via inherited job, and ignores future parent jobs!
   includeFutureParentJob = true;
@@ -977,6 +978,8 @@ test('codex_derive_session inherits unfinished non-dropped intents with verbatim
     },
   });
   const byId = new Map(childSnap.intents.map((x) => [x.id, x]));
+  assert.equal(byId.get('I1').state, 'done');
+  assert.equal(byId.get('I3').state, 'dropped');
   assert.equal(byId.get('I2').state, 'running', 'inherited running job keeps I2 running, ignoring later parent failure');
   assert.equal(byId.get('I2').job_counts.running, 1);
   assert.equal(byId.get('I4').state, 'queued');

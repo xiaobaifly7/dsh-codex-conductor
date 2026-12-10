@@ -492,9 +492,9 @@ test('codex_purpose tool records purpose + renames DSH title, and merge_health p
     assert.ok(reconcileTimer, 'periodic reconcile timer should be registered');
     reconcileTimer.fn();
 
-    // Wait briefly for async merge to finish
+    // Full-suite Git contention can exceed four seconds; still require the real merge to finish.
     let cleared = false;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 300; i++) {
       const h = JSON.parse(readFileSync(path.join(stateDir, 'merge-health.json'), 'utf8'));
       if (Object.keys(h.entries).length === 0) { cleared = true; break; }
       await new Promise((r) => setTimeout(r, 100));

@@ -156,12 +156,19 @@ test('gemini_write without the lease API runs on the primary only', async (t) =>
 test('the agy lease is renewed and re-acquired on the same account after DSH forgets it', async (t) => {
   proxied(t);
   const link = await fakeLink(t, { ttlMs: 30 });
+  let renew;
+  t.mock.method(globalThis, 'setInterval', (callback, ms) => {
+    assert.equal(ms, 10);
+    renew = callback;
+    return { unref() {} };
+  });
+  t.mock.method(globalThis, 'clearInterval', () => {});
   const lease = await leaseAgyAccount(link.pool, { holder: 'test', model: 'm' });
-  const until = async (check) => { for (let i = 0; i < 500 && !check(); i++) await new Promise((r) => setTimeout(r, 10)); };
-  await until(() => link.routes().includes('renew'));
+  await renew();
   assert.deepEqual(link.calls.find(([route]) => route === 'renew')[1], { leaseId: 'lease-1', ttlMs: 60_000 });
   link.leases.clear();
-  await until(() => link.leases.has('lease-2'));
+  await renew();
+  assert.ok(link.leases.has('lease-2'));
   assert.equal(link.calls.filter(([route]) => route === 'acquire')[1][1].accountDir, 'D:\\pool\\a');
   await lease.release(true);
   assert.equal(link.calls.at(-1)[1].leaseId, 'lease-2');

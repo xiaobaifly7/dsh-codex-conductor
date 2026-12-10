@@ -621,7 +621,7 @@ test('S1: writeSlotOwnerMarker preserves /mnt/<drive> paths via resolveRealPath 
 // ---------------------------------------------------------------------------
 // S3: handOver catch 兜底过滤 inherited_state.state 为 done/dropped 的目的，并加上实时状态查询失败提示句
 // ---------------------------------------------------------------------------
-test('S3: handOver catch fallback filters inherited_state done/dropped intents and prepends live-query-failed warning notice', async (t) => {
+test('S3: handOver catch fallback retains compact inherited_state done/dropped history and prepends live-query-failed warning notice', async (t) => {
   const root = makeTempDir(t, 'conductor-s3-');
   const stateDir = path.join(root, 'state');
   mkdirSync(stateDir, { recursive: true });
@@ -696,8 +696,8 @@ test('S3: handOver catch fallback filters inherited_state done/dropped intents a
     `fallback brief must include live-query-failed notice, got:\n${briefText}`,
   );
   assert.ok(briefText.includes('I1｜配置装好'), 'active I1 must appear');
-  assert.ok(!briefText.includes('I2｜回归测试'), 'intent with inherited_state.state="done" must be filtered out');
-  assert.ok(!briefText.includes('I3｜旧方案'), 'intent with inherited_state.state="dropped" must be filtered out');
+  assert.ok(briefText.includes('I2｜回归测试'), 'done intent must appear in compact history');
+  assert.ok(briefText.includes('I3｜旧方案'), 'dropped intent must appear in compact history');
 });
 
 // ---------------------------------------------------------------------------

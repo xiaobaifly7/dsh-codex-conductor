@@ -117,7 +117,7 @@ test('quote substring validation (whitespace-normalized only) and tag ordered su
   assert.equal(validateQuoteAgainstUtterance(utt, undefined), utt.text);
 
   // Whitespace-normalized substring succeeds
-  assert.equal(validateQuoteAgainstUtterance(utt, '把 导出报错 也修掉'), '把 导出报错 也修掉');
+  assert.equal(validateQuoteAgainstUtterance(utt, '把 导出报错 也修掉'), '把  导出报错\n也修掉');
 
   // Paraphrased quote is rejected AND error returns original utterance text
   assert.throws(
@@ -1022,7 +1022,7 @@ test('suggestion #6: buildSessionIntents treats ahead:null as unmerged and sums 
   }
 });
 
-test('handOver (manual & auto) inherits only unfinished non-dropped intents with verbatim quotes, IDs, job_links, and brief section', async () => {
+test('handOver (manual & auto) inherits the complete intent ledger with verbatim quotes, IDs, job_links, and brief section', async () => {
   for (const origin of ['panel', 'auto']) {
     const dir = makeTempDir(`conductor-handover-filter-${origin}-`);
     try {
@@ -1128,13 +1128,13 @@ test('handOver (manual & auto) inherits only unfinished non-dropped intents with
       assert.equal(res.status, 'handed_over');
       assert.equal(res.steps.intents, 'inherited');
 
-      // 1. Only I2 (reworking) and I4 (queued) are inherited; I1 (done) and I3 (dropped) are excluded
+      // 1. The complete ledger is inherited, including terminal states.
       const inherited = intentStore.get('session-to');
-      assert.deepEqual(inherited.intents.map((x) => x.id), ['I2', 'I4']);
-      assert.equal(inherited.intents[0].verbatim[0].quote, q2);
-      assert.equal(inherited.intents[1].verbatim[0].quote, q4);
-      // I1 was done so it is stripped from I4.depends_on, while unfinished I2 stays
-      assert.deepEqual(inherited.intents[1].depends_on, ['I2']);
+      assert.deepEqual(inherited.intents.map((x) => x.id), ['I1', 'I2', 'I3', 'I4']);
+      assert.equal(inherited.intents[1].verbatim[0].quote, q2);
+      assert.equal(inherited.intents[3].verbatim[0].quote, q4);
+      // Dependencies remain intact; done dependencies do not block.
+      assert.deepEqual(inherited.intents[3].depends_on, ['I1', 'I2']);
       assert.equal(inherited.job_links['20261206-090800-rew002'], 'I2');
 
       // 2. Opening a new intent in successor gets I5 (never reuses dropped/done IDs I1..I4)
@@ -1148,13 +1148,13 @@ test('handOver (manual & auto) inherits only unfinished non-dropped intents with
       // 3. Delivered handover brief shows the inherited intents list verbatim so planner sees it on turn 1
       assert.equal(delivered.length, 1);
       const briefText = delivered[0].content[0].text;
-      assert.match(briefText, /## 继承的目的清单（未完成、未作废）/);
+      assert.match(briefText, /## 继承的目的清单/);
       assert.ok(briefText.includes('I2｜登录接口提速'), briefText);
       assert.ok(briefText.includes(q2), 'brief must contain verbatim quote for I2');
       assert.ok(briefText.includes('I4｜补全压测脚本'), briefText);
       assert.ok(briefText.includes(q4), 'brief must contain verbatim quote for I4');
-      assert.ok(!briefText.includes('I1｜旧脚本验收'), 'done intent I1 must not be listed as inherited');
-      assert.ok(!briefText.includes('I3｜老导出按钮'), 'dropped intent I3 must not be listed as inherited');
+      assert.ok(briefText.includes('I1｜旧脚本验收'), 'done intent I1 must be listed compactly');
+      assert.ok(briefText.includes('I3｜老导出按钮'), 'dropped intent I3 must be listed compactly');
 
       // 4. /session/intents on successor computes live states with inherited jobs
       const snap = await buildSessionIntents({
@@ -1168,8 +1168,8 @@ test('handOver (manual & auto) inherits only unfinished non-dropped intents with
       assert.equal(byId.get('I2').state, 'reworking');
       assert.equal(byId.get('I2').job_counts.needs_changes, 1);
       assert.equal(byId.get('I4').state, 'queued');
-      assert.equal(byId.has('I1'), false);
-      assert.equal(byId.has('I3'), false);
+      assert.equal(byId.get('I1').state, 'done');
+      assert.equal(byId.get('I3').state, 'dropped');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

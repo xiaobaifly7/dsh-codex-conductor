@@ -1193,7 +1193,7 @@ export async function handOver(ctx, deps, request) {
         ...(Array.isArray(resolvedActiveGeminiWrites) ? { activeGeminiWrites: resolvedActiveGeminiWrites } : {}),
       });
       const statesById = new Map((snap.intents ?? []).map((i) => [i.id, i.state]));
-      inheritedIntents = intentStore.inherit(from, to, { aliases, statesById, mode: 'handover' });
+      inheritedIntents = intentStore.inherit(from, to, { aliases, statesById, snapshotById: new Map(snap.intents.map(i => [i.id, i])), mode: 'handover' });
       const keptById = new Map((inheritedIntents?.intents ?? []).map((i) => [i.id, i]));
       inheritedIntentSnapshots = (snap.intents ?? [])
         .filter((i) => keptById.has(i.id))
@@ -1207,12 +1207,9 @@ export async function handOver(ctx, deps, request) {
         if (Array.isArray(inheritedIntents?.intents) && inheritedIntents.intents.length) {
           inheritedIntentsFallback = true;
           inheritedIntentSnapshots = inheritedIntents.intents
-            .filter((i) => i && typeof i === 'object' && i.lifecycle !== 'dropped' &&
-              i.inherited_state?.state !== 'done' && i.inherited_state?.state !== 'dropped')
+            .filter((i) => i && typeof i === 'object')
             .map((i) => {
-              const knownState = i.inherited_state?.state && i.inherited_state.state !== 'done' && i.inherited_state.state !== 'dropped'
-                ? i.inherited_state.state
-                : null;
+              const knownState = i.lifecycle === 'dropped' ? 'dropped' : i.inherited_state?.state;
               return {
                 id: i.id,
                 tag: i.tag,
