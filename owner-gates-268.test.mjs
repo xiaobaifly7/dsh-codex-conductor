@@ -17,16 +17,16 @@ const agent = id => ({ id, status: 'idle', session: { header: { cwd: root }, log
 const report = { summary: 'ok', criteria: [{ criterion: 'result complete', status: 'met', evidence: 'fixture' }],
   files_changed: [], deviations: [], unresolved: [], blockers: [] };
 function harness({ directory = stateDir(), config = {}, run, jobs } = {}) {
-  const tools = {}, commands = {}, handlers = {}, agents = new Map();
+  const tools = {}, commands = {}, handlers = {}, agents = new Map(), warnings = [];
   const ctx = { tools: { register(t) { tools[t.name] = t; }, guard() {} },
     on(name, cb) { (handlers[name] ??= []).push(cb); return () => {}; },
     get(name) { return { commands: { register(c) { commands[c.name] = c; } }, agents, jobs }[name]; },
-    logger: { warn() {}, info() {} } };
+    logger: { warn(message) { warnings.push(message); }, info() {} } };
   apply(ctx, { stateDir: directory, autoVerify: 'off', closeoutGuard: false, taskBriefGuard: 'off',
     convergenceGuard: false, historicalGapReview: false, continueFreshAboveTokens: 0,
     autoResume: { enabled: false }, autoHandover: { mode: 'off' }, ...config },
   run ?? (async () => ({ status: 'completed', jobs: [], total: 0, groups: [] })));
-  return { tools, commands, handlers, agents, directory };
+  return { tools, commands, handlers, agents, directory, warnings };
 }
 
 test('A1 direct mode updates preserve other instances and refresh live readers', () => {
@@ -61,6 +61,58 @@ test('A1 direct mode waits for the cross-process lock before reading and writing
   assert.deepEqual(await done, [0, null]);
   assert.equal(result.kind, 'success');
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { sessions: ['B'], retained: 'keep' });
+});
+
+test('A1 corrupt direct mode state preserves tool access, guards and the last valid mode', async (t) => {
+  for (const invalid of ['{', '{"sessions":null}', '{}', '{"sessions":[1]}', 'null']) {
+    await t.test(invalid, async () => {
+      const h = harness({ config: { workspaces: ['*'], plannerReads: 'products' } });
+      const file = path.join(h.directory, 'direct-sessions.json');
+      const success = { isError: false, content: [] };
+      const execute = async (id, name, args) => {
+        const exec = { agent: agent(id), name, arguments: args };
+        let next = async () => success;
+        for (const hook of [...h.handlers['tools/execute']].reverse()) {
+          const following = next; next = () => hook(exec, following);
+        }
+        return next();
+      };
+      const read = id => execute(id, 'read', { path: path.join(root, 'raw.txt') });
+      const warnings = () => h.warnings.filter(message => message.includes('direct-sessions.json'));
+      fs.writeFileSync(file, invalid);
+      for (let i = 0; i < 2; i++) {
+        assert.equal(await execute('OWNER', 'web_fetch', { url: 'https://github.com/' }), success);
+        assert.equal((await read('OWNER')).isError, true, 'first failed read must keep guards enabled');
+      }
+      assert.equal(warnings().length, 1, 'repeated failed reads must warn only once');
+      assert.equal(h.commands.conductor.handler({ agent: agent('OWNER'), rawInput: 'on' }).kind, 'error');
+      assert.equal(fs.readFileSync(file, 'utf8'), invalid, 'failed writes must preserve the invalid file');
+      fs.writeFileSync(file, JSON.stringify({ sessions: ['OWNER'] }));
+      assert.equal(await read('OWNER'), success);
+      fs.writeFileSync(file, invalid);
+      for (let i = 0; i < 2; i++) {
+        assert.equal(await read('OWNER'), success, 'read failure must preserve the last successful mode');
+        assert.equal((await read('OBSERVER')).isError, true);
+      }
+      assert.equal(warnings().length, 2, 'a new failure after recovery is logged once');
+      fs.unlinkSync(file);
+      assert.equal((await read('OWNER')).isError, true, 'missing state resets to guarded mode');
+      assert.equal(warnings().length, 2, 'ENOENT is not a warning');
+    });
+  }
+});
+
+test('A1 direct mode recovers a stale lock before updating state', () => {
+  const h = harness();
+  const file = path.join(h.directory, 'direct-sessions.json'), lock = `${file}.lock`;
+  fs.writeFileSync(file, JSON.stringify({ sessions: ['OTHER'], retained: 'keep' }));
+  fs.writeFileSync(lock, '');
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, old, old);
+  const result = h.commands.conductor.handler({ agent: agent('OWNER'), rawInput: 'on' });
+  assert.equal(result.kind, 'success', result.text);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { sessions: ['OTHER', 'OWNER'], retained: 'keep' });
+  assert.equal(fs.existsSync(lock), false);
 });
 
 test('A2 cancel during DAG dispatch cancels the late job and exposes unconfirmed cancellation', async () => {

@@ -3105,6 +3105,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 记在状态目录里，重启后保持；交接出的继任会话沿用前任的设置。
   const directFile = stateDirectory && path.join(stateDirectory, 'direct-sessions.json');
   let directSessions = new Set();
+  let directReadError;
   const readDirectSessions = () => {
     if (!directFile) return { sessions: [...directSessions] };
     try {
@@ -3120,7 +3121,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   };
   const directMode = (id) => {
     if (!id) return false;
-    directSessions = new Set(readDirectSessions().sessions);
+    try {
+      directSessions = new Set(readDirectSessions().sessions);
+      directReadError = undefined;
+    } catch (error) {
+      const message = `${error.code ?? error.name}: ${errorText(error)}`;
+      if (message !== directReadError) {
+        directReadError = message;
+        ctx.logger?.warn?.(`[codex-conductor] 无法读取 direct-sessions.json，沿用上次成功读取的模式（首次失败保持护栏开启）：${message}`);
+      }
+    }
     return aliases.owners(id).some(owner => directSessions.has(owner));
   };
   const setDirectMode = (id, on) => {
@@ -3128,10 +3138,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const lockFile = directFile && `${directFile}.lock`;
     if (lockFile) {
       const deadline = Date.now() + 1000;
+      let reclaimed = false;
       for (;;) {
         try { lock = openSync(lockFile, 'wx'); break; }
         catch (error) {
-          if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error;
+          if (error.code !== 'EEXIST') throw error;
+          if (!reclaimed) {
+            try {
+              if (Date.now() - fs.statSync(lockFile).mtimeMs > 30_000) {
+                fs.unlinkSync(lockFile);
+                reclaimed = true;
+                continue;
+              }
+            } catch (error) { if (error.code !== 'ENOENT') throw error; }
+          }
+          if (Date.now() >= deadline) throw error;
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
         }
       }
