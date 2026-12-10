@@ -554,7 +554,7 @@ def mark_finish_stop(run_dir, pid):
         _record(Path(run_dir) / FINISH_STOP_RECORD, str(pid))
 
 
-def cancel(run_dir):
+def cancel(run_dir, *, require_job=False, diagnostics=None):
     """Gate Windows startup and verify job termination. Keep normal runner tree cleanup.
 
     Call under the same process lock as launch, before publishing cancellation
@@ -564,18 +564,28 @@ def cancel(run_dir):
     try:
         job_id = _read_record(run_dir / JOB_RECORD)
         if job_id is None:
+            if require_job:
+                raise ValueError("Missing Antigravity Job Object record; cannot confirm cleanup")
             return True
         if not re.fullmatch(r"[0-9a-f]{32}", job_id):
-            return False
+            raise ValueError("Invalid Antigravity Job Object record")
         _record(run_dir / CANCEL_RECORD, job_id)
-        if _read_record(run_dir / GO_RECORD) == "":
+        if not require_job and _read_record(run_dir / GO_RECORD) == "":
             return True
         stopped = subprocess.run(
             _powershell(), input=json.dumps({"cancel": True, "job": job_id}).encode("ascii") + b"\n",
             capture_output=True, timeout=15,
         )
-        return stopped.returncode == 0 and stopped.stdout.strip() == b"AGY_JOB_STOPPED"
-    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        if stopped.returncode == 0 and stopped.stdout.strip() == b"AGY_JOB_STOPPED":
+            return True
+        raise RuntimeError(f"Antigravity Job Object confirmation failed (exit {stopped.returncode}): "
+                           f"{stopped.stderr.decode('utf-8', 'replace').strip()}; "
+                           f"stdout={stopped.stdout.decode('utf-8', 'replace').strip()}")
+    except (OSError, UnicodeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        message = f"{type(error).__name__}: {error}"
+        if diagnostics is not None:
+            diagnostics["cleanup_diagnostic"] = message
+        print(message, file=sys.stderr)
         return False
 
 

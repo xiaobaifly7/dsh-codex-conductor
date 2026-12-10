@@ -12343,5 +12343,160 @@ class GeminiFinishDeadline268Tests(unittest.TestCase):
         self.assertFalse(result["completed"])
 
 
+class StuckCleanupTests(unittest.TestCase):
+    def setUp(self):
+        import codex_runner
+        import agy_runner
+        self.runner = codex_runner
+        self.agy = agy_runner
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.job = self.home / "jobs" / "20261210-120000-abc123"
+        self.job.mkdir(parents=True)
+        self.patch = mock.patch.object(codex_runner, "HOME", self.home)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        (self.job / "args.json").write_text(json.dumps({"engine": "gemini", "agy_command": "agy.exe",
+            "sandbox": "workspace-write", "context": {"owner": "test", "task": "test", "acceptance": ["done"], "write": True}}))
+        self.original = {"status": "failed", "execution_status": "failed", "error_kind": "process_cleanup_failed",
+                         "error": "original cleanup timeout", "retryable": False}
+        (self.job / "result.json").write_text(json.dumps(self.original))
+        (self.job / self.agy.JOB_RECORD).write_text("a" * 32)
+        (self.job / self.agy.GO_RECORD).write_text("a" * 32)
+
+    def test_status_rechecks_job_object_preserves_failure_and_is_idempotent(self):
+        completed = subprocess.CompletedProcess([], 0, b"AGY_JOB_STOPPED\n", b"")
+        with mock.patch.object(self.agy.subprocess, "run", return_value=completed) as ps, \
+                mock.patch.object(self.runner, "same_boot", return_value=True), \
+                mock.patch.object(self.runner, "stop_windows_task", return_value=False) as stop, \
+                mock.patch.object(self.runner, "acquire_file_lock", side_effect=lambda file: file.open("a+b")), \
+                mock.patch.object(self.runner, "IS_WIN", True):
+            value = self.runner.job_status(self.job.name)
+            again = self.runner.job_status(self.job.name)
+        self.assertEqual((value["execution_status"], value["error_kind"], value["error"]),
+                         ("failed", "process_cleanup_failed", self.original["error"]))
+        self.assertGreater(value["cleanup_confirmed_at"], 0)
+        self.assertFalse(value["cleanup_pending"])
+        self.assertEqual(value["cleanup_method"], "agy_job_object_and_process_tree")
+        self.assertEqual(again["cleanup_confirmed_at"], value["cleanup_confirmed_at"])
+        ps.assert_called_once()
+        stop.assert_called_once_with(self.job)
+        self.assertEqual(json.loads((self.job / "result.json").read_text()), self.original)
+
+    def test_failed_confirmation_has_diagnostic_and_persistent_throttle(self):
+        with mock.patch.object(self.agy.subprocess, "run", side_effect=PermissionError("access denied")) as ps:
+            value = self.runner.job_status(self.job.name)
+            again = self.runner.job_status(self.job.name)
+        self.assertNotIn("cleanup_confirmed_at", value)
+        self.assertTrue(value["cleanup_pending"])
+        self.assertIn("PermissionError", value["cleanup_diagnostic"])
+        self.assertIn("access denied", value["cleanup_diagnostic"])
+        self.assertEqual(again["cleanup_checked_at"], value["cleanup_checked_at"])
+        ps.assert_called_once()
+        with mock.patch.object(self.agy.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"job access denied")) as ps, \
+                mock.patch.object(self.runner.time, "time", return_value=value["cleanup_checked_at"] + 1801):
+            retried = self.runner.job_status(self.job.name)
+        ps.assert_called_once()
+        self.assertIn("job access denied", retried["cleanup_diagnostic"])
+        self.assertNotIn("cleanup_confirmed_at", retried)
+
+    def test_missing_job_record_does_not_use_absent_pid_as_confirmation(self):
+        (self.job / self.agy.JOB_RECORD).unlink()
+        with mock.patch.object(self.agy.subprocess, "run") as ps:
+            value = self.runner.job_status(self.job.name)
+        self.assertNotIn("cleanup_confirmed_at", value)
+        self.assertIn("Job", value["cleanup_diagnostic"])
+        ps.assert_not_called()
+
+    def test_normal_confirmation_records_swallowed_exception_in_stderr(self):
+        with mock.patch.object(self.agy, "cancel", side_effect=RuntimeError("broken supervisor")), \
+                mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
+            self.assertFalse(self.runner.confirm_agy_stopped(self.job))
+        self.assertIn("RuntimeError: broken supervisor", stderr.getvalue())
+
+    def test_busy_process_lock_defers_without_powershell_or_deadlock(self):
+        with mock.patch.object(self.runner, "acquire_file_lock", return_value=None), \
+                mock.patch.object(self.agy.subprocess, "run") as ps:
+            value = self.runner.job_status(self.job.name)
+        self.assertTrue(value["cleanup_pending"])
+        self.assertIn("process.lock", value["cleanup_diagnostic"])
+        ps.assert_not_called()
+
+    def test_recheck_io_error_preserves_original_failure(self):
+        with mock.patch.object(self.runner, "acquire_file_lock", side_effect=PermissionError("process.lock denied")):
+            value = self.runner.job_status(self.job.name)
+        self.assertEqual(value["error_kind"], "process_cleanup_failed")
+        self.assertEqual(value["error"], self.original["error"])
+        self.assertTrue(value["cleanup_pending"])
+        self.assertIn("PermissionError: process.lock denied", value["cleanup_diagnostic"])
+
+    def test_list_exposes_cleanup_state_and_does_not_cache_failed_recheck_forever(self):
+        args = argparse.Namespace(cwd=None, owner=None, also_owners=None, status=None, job_id=None, thread_id=None,
+            parent_job=None, needs_attention=False, scope_conflicts=False, started_between=None,
+            verification_of=None, task_key=None, offset=0, limit=20)
+        with mock.patch.object(self.agy.subprocess, "run", side_effect=PermissionError("denied")) as ps:
+            first = self.runner.list_jobs(args)["jobs"][0]
+            self.runner.list_jobs(args)
+            self.runner.list_jobs(args)
+        self.assertTrue(first["cleanup_pending"])
+        self.assertIn("PermissionError", first["cleanup_diagnostic"])
+        ps.assert_called_once()
+        with mock.patch.object(self.agy.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"AGY_JOB_STOPPED", b"")), \
+                mock.patch.object(self.runner, "same_boot", return_value=False), \
+                mock.patch.object(self.runner.time, "time", return_value=first["cleanup_checked_at"] + 1801):
+            recovered = self.runner.list_jobs(args)["jobs"][0]
+        self.assertFalse(recovered["cleanup_pending"])
+        self.assertGreater(recovered["cleanup_confirmed_at"], first["cleanup_checked_at"])
+        self.assertEqual(recovered["execution_status"], "failed")
+
+    def test_worker_stop_failure_does_not_release_cleanup_pending(self):
+        with mock.patch.object(self.agy.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"AGY_JOB_STOPPED", b"")), \
+                mock.patch.object(self.runner, "same_boot", return_value=True), \
+                mock.patch.object(self.runner, "stop_windows_task", side_effect=PermissionError("worker still owns write lock")), \
+                mock.patch.object(self.runner, "acquire_file_lock", side_effect=lambda file: file.open("a+b")), \
+                mock.patch.object(self.runner, "IS_WIN", True):
+            value = self.runner.job_status(self.job.name)
+        self.assertTrue(value["cleanup_pending"])
+        self.assertNotIn("cleanup_confirmed_at", value)
+        self.assertIn("worker still owns write lock", value["cleanup_diagnostic"])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows Antigravity Job Object")
+    def test_real_job_object_confirmation_releases_child_file_lock(self):
+        task_file = self.job / "args.json"
+        task = json.loads(task_file.read_text())
+        task["windows_job_containment"] = True
+        task_file.write_text(json.dumps(task))
+        lock_file = self.home / "writer.lock"
+        ready = self.home / "ready"
+        script = ("import msvcrt,os,time; from pathlib import Path; "
+                  f"f=open({str(lock_file)!r}, 'a+b'); f.write(b'0'); f.flush(); f.seek(0); "
+                  "msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1); "
+                  f"Path({str(ready)!r}).write_text(str(os.getpid())); time.sleep(60)")
+        process, finished = self.agy._windows_launch(self.job, "a" * 32, str(self.home),
+                                                    sys.executable, ["-c", script], b"")
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertTrue(ready.exists(), "contained child must acquire its lock")
+            self.assertIsNone(self.runner.acquire_file_lock(lock_file))
+            value = self.runner.job_status(self.job.name)
+            self.assertFalse(value["cleanup_pending"], value)
+            self.assertEqual(value["cleanup_method"], "agy_job_object_and_process_tree")
+            lock = self.runner.acquire_file_lock(lock_file)
+            self.assertIsNotNone(lock, "confirmed empty Job Object must release child-owned locks")
+            lock.close()
+        finally:
+            finished.set()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            for stream in (process.stdout, process.stderr):
+                stream.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
