@@ -10,16 +10,16 @@ const { getRawFs } = await import(new URL(`./worktree.mjs${reloadQuery}`, import
 const { normPath, under, GEMINI_CHECK_HINT } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { lintGeminiWrite, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const currentFs = () => getRawFs?.().fs ?? nodeFs;
-const lstatSync = (...args) => currentFs().lstatSync(...args);
-const mkdirSync = (...args) => currentFs().mkdirSync(...args);
-const opendirSync = (...args) => currentFs().opendirSync(...args);
-const readFileSync = (...args) => currentFs().readFileSync(...args);
-const readdirSync = (...args) => currentFs().readdirSync(...args);
-const realpathSync = (...args) => currentFs().realpathSync(...args);
-const rmdirSync = (...args) => currentFs().rmdirSync(...args);
-const statSync = (...args) => currentFs().statSync(...args);
-const unlinkSync = (...args) => currentFs().unlinkSync(...args);
-const writeFileSync = (...args) => currentFs().writeFileSync(...args);
+const rawLstatSync = (...args) => currentFs().lstatSync(...args);
+const rawMkdirSync = (...args) => currentFs().mkdirSync(...args);
+const rawOpendirSync = (...args) => currentFs().opendirSync(...args);
+const rawReadFileSync = (...args) => currentFs().readFileSync(...args);
+const rawReaddirSync = (...args) => currentFs().readdirSync(...args);
+const rawRealpathSync = (...args) => currentFs().realpathSync(...args);
+const rawRmdirSync = (...args) => currentFs().rmdirSync(...args);
+const rawStatSync = (...args) => currentFs().statSync(...args);
+const rawUnlinkSync = (...args) => currentFs().unlinkSync(...args);
+const rawWriteFileSync = (...args) => currentFs().writeFileSync(...args);
 
 const SOURCE_LIMIT = 1024 * 1024;
 const SNAPSHOT_LIMIT = 1000;
@@ -61,7 +61,7 @@ function frontmatterHeader(input) {
 
 // 新文件也按已有父目录的真实路径核对，不能借目录链接写到任务目录外。
 function realPath(file) {
-  if (lstatSync(file, { throwIfNoEntry: false })) return realpathSync(file);
+  if (rawLstatSync(file, { throwIfNoEntry: false })) return rawRealpathSync(file);
   const parent = path.dirname(file);
   if (parent === file) throw new Error(`路径不存在：${file}`);
   return path.join(realPath(parent), path.basename(file));
@@ -72,14 +72,14 @@ function snapshot(directory) {
   const directories = [directory];
   let entries = 0;
   for (const folder of directories) {
-    const dir = opendirSync(folder);
+    const dir = rawOpendirSync(folder);
     try {
       for (let entry; (entry = dir.readSync());) {
         if (++entries > SNAPSHOT_LIMIT) return { files, truncated: true };
         const file = path.join(folder, entry.name);
         if (entry.isDirectory()) directories.push(file);
         else {
-          const info = lstatSync(file);
+          const info = rawLstatSync(file);
           files.set(file, { size: info.size, mtime: info.mtimeMs });
         }
       }
@@ -115,8 +115,8 @@ async function noCodexWriters(conductor, cwd, signal) {
 
 // NTFS file IDs exceed 2^53, so the Number ino of two files created back to back can compare equal.
 const sameFile = (a, b) => {
-  const x = statSync(a, { bigint: true });
-  const y = statSync(b, { bigint: true });
+  const x = rawStatSync(a, { bigint: true });
+  const y = rawStatSync(b, { bigint: true });
   return x.dev === y.dev && x.ino === y.ino;
 };
 
@@ -128,7 +128,7 @@ class LeaseUnavailable extends Error {}
 function linkPost(pool, route, body, timeoutMs, signal) {
   let url, token;
   try {
-    const endpoint = JSON.parse(readFileSync(path.join(path.dirname(pool), '.link-endpoint.json'), 'utf8'));
+    const endpoint = JSON.parse(rawReadFileSync(path.join(path.dirname(pool), '.link-endpoint.json'), 'utf8'));
     url = endpoint.url.replace(/\/+$/, '');
     token = endpoint.token;
   } catch (error) {
@@ -162,7 +162,7 @@ function linkPost(pool, route, body, timeoutMs, signal) {
 export async function leaseAgyAccount(pool, { holder, model, proxy, waitMs = LEASE.waitMs, signal } = {}) {
   let primary = {};
   try {
-    const file = JSON.parse(readFileSync(pool, 'utf8'));
+    const file = JSON.parse(rawReadFileSync(pool, 'utf8'));
     const accounts = Array.isArray(file?.accounts) ? file.accounts : [];
     primary = accounts.find((a) => a?.id === file.primaryAccountId) ?? accounts.find((a) => a?.systemHome === true) ?? {};
   } catch {}
@@ -370,18 +370,18 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
     const header = frontmatterHeader(args.frontmatter);
     if (!Array.isArray(args.sources) || args.sources.length < 1 || args.sources.length > 20 ||
         args.sources.some((file) => typeof file !== 'string' || !file.trim())) throw new Error('sources 必须是 1 到 20 个非空文件路径');
-    const cwd = realpathSync(nativePath(args.cwd));
-    if (!statSync(cwd).isDirectory()) throw new Error('cwd 必须是已有目录');
+    const cwd = rawRealpathSync(nativePath(args.cwd));
+    if (!rawStatSync(cwd).isDirectory()) throw new Error('cwd 必须是已有目录');
     const resolve = (file) => realPath(path.resolve(cwd, nativePath(file)));
     value.output = resolve(args.output);
     const outputKey = normPath(value.output);
     if (!under(outputKey, normPath(cwd))) throw new Error('output 必须落在任务目录内');
-    const outputInfo = lstatSync(value.output, { throwIfNoEntry: false });
+    const outputInfo = rawLstatSync(value.output, { throwIfNoEntry: false });
     if (outputInfo && !outputInfo.isFile()) throw new Error('output 必须是文件');
     let bytes = 0;
     const sources = args.sources.map((file) => {
       const source = resolve(file);
-      const info = statSync(source);
+      const info = rawStatSync(source);
       if (!info.isFile()) throw new Error(`素材必须是已有文件：${file}`);
       if (normPath(source) === outputKey || (outputInfo && sameFile(source, value.output))) {
         throw new Error('output 不能与 sources 相同');
@@ -398,9 +398,9 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       if (typeof args.reuse_draft !== 'string' || !args.reuse_draft.trim() || !stateDirectory) {
         throw new Error('reuse_draft 必须是插件草稿目录内的 .md 文件路径');
       }
-      const directory = realpathSync(path.join(stateDirectory, 'gemini-drafts'));
+      const directory = rawRealpathSync(path.join(stateDirectory, 'gemini-drafts'));
       const file = resolve(args.reuse_draft);
-      const info = statSync(file);
+      const info = rawStatSync(file);
       if (!under(normPath(file), normPath(directory)) || path.extname(file).toLowerCase() !== '.md' || !info.isFile()) {
         throw new Error('reuse_draft 只接受插件草稿目录内的 .md 文件');
       }
@@ -416,7 +416,7 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
     signal?.throwIfAborted();
     bytes = 0;
     for (const source of sources) {
-      const content = readFileSync(source.path);
+      const content = rawReadFileSync(source.path);
       bytes += content.length;
       if (bytes > SOURCE_LIMIT) throw new Error('sources 总大小超过 1 MiB 上限，请缩小素材后再写');
       source.content = content.toString('utf8');
@@ -446,24 +446,24 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       `\n## 内联素材\n${JSON.stringify(sources)}\n\n${constraint}`;
     const directory = path.dirname(value.output);
     const made = [];
-    for (let folder = directory; !lstatSync(folder, { throwIfNoEntry: false }); folder = path.dirname(folder)) made.push(folder);
-    mkdirSync(directory, { recursive: true });
+    for (let folder = directory; !rawLstatSync(folder, { throwIfNoEntry: false }); folder = path.dirname(folder)) made.push(folder);
+    rawMkdirSync(directory, { recursive: true });
     const before = snapshot(directory);
     const outputStamp = () => {
-      const info = lstatSync(value.output, { throwIfNoEntry: false });
+      const info = rawLstatSync(value.output, { throwIfNoEntry: false });
       return info && { size: info.size, mtime: info.mtimeMs };
     };
     if (outputInfo) before.files.set(value.output, outputStamp());
-    const original = outputInfo ? readFileSync(value.output) : null;
+    const original = outputInfo ? rawReadFileSync(value.output) : null;
     restoreOutput = () => {
-      const info = lstatSync(value.output, { throwIfNoEntry: false });
+      const info = rawLstatSync(value.output, { throwIfNoEntry: false });
       if (normPath(realPath(value.output)) !== outputKey || (info && !info.isFile())) {
         throw new Error('output 已被替换成其他路径或不是文件');
       }
-      if (original !== null) writeFileSync(value.output, original);
-      else if (info) unlinkSync(value.output);
+      if (original !== null) rawWriteFileSync(value.output, original);
+      else if (info) rawUnlinkSync(value.output);
       // 本次新建的父目录由深到浅删除；已有其他内容的目录保留。
-      for (const folder of made) try { rmdirSync(folder); } catch { break; }
+      for (const folder of made) try { rawRmdirSync(folder); } catch { break; }
       value.restored_to = original === null ? 'absent' : 'original_content';
     };
     const deadline = performance.now() + cfg.timeoutSeconds * 1000;
@@ -474,7 +474,7 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       }
       let run = { write_paths: [] };
       if (reused) {
-        writeFileSync(value.output, readFileSync(reused));
+        rawWriteFileSync(value.output, rawReadFileSync(reused));
         value.reused_draft = true;
       } else {
         value.attempts++;
@@ -538,15 +538,15 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       value.cjk_chars = 0;
       value.over_limit = false;
       try {
-        if (normPath(realPath(value.output)) !== outputKey || !statSync(value.output).isFile()) throw new Error('output 已被替换成其他路径或不是文件');
+        if (normPath(realPath(value.output)) !== outputKey || !rawStatSync(value.output).isFile()) throw new Error('output 已被替换成其他路径或不是文件');
         // With overwrite=true the old file is still there when Gemini fails before writing. One run saved that old
         // text as its draft, and reuse_draft then reported the unchanged chapter as freshly written by Gemini.
         if (!reused && original !== null && !eventKeys.has(outputKey) &&
             !value.files_changed.some((file) => normPath(file.path) === outputKey) &&
-            readFileSync(value.output).equals(original)) {
+            rawReadFileSync(value.output).equals(original)) {
           throw new Error('Gemini 没有改写 output，文件里仍是写作前的旧内容，不能当作本次草稿');
         }
-        content = readFileSync(value.output, 'utf8');
+        content = rawReadFileSync(value.output, 'utf8');
         if (header) content = content.replace(MODEL_FRONTMATTER, '');
         draft = header + content;
         value.chars = [...content].length;
@@ -565,7 +565,7 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       if (value.over_limit) errors.push(`output 超过 max_chars=${args.max_chars}`);
       if (errors.length) throw new Error(errors.join('；'));
       if (header) {
-        writeFileSync(value.output, header + content);
+        rawWriteFileSync(value.output, header + content);
         if (!value.files_changed.some((file) => file.path === value.output)) {
           value.files_changed.push({ path: value.output, change: original === null ? 'added' : 'modified' });
         }
@@ -585,18 +585,18 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       if (draft !== undefined) try {
         if (!stateDirectory) throw new Error('LOCALAPPDATA 未设置，无法保存失败稿');
         const directory = path.join(stateDirectory, 'gemini-drafts');
-        mkdirSync(directory, { recursive: true });
+        rawMkdirSync(directory, { recursive: true });
         const name = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.md`;
         const file = path.join(directory, name);
-        writeFileSync(file, draft, { flag: 'wx' });
+        rawWriteFileSync(file, draft, { flag: 'wx' });
         value.draft_path = file;
-        for (const old of readdirSync(directory).filter((entry) => entry.endsWith('.md') && entry !== name).sort().slice(0, -(DRAFT_LIMIT - 1))) {
-          unlinkSync(path.join(directory, old));
+        for (const old of rawReaddirSync(directory).filter((entry) => entry.endsWith('.md') && entry !== name).sort().slice(0, -(DRAFT_LIMIT - 1))) {
+          rawUnlinkSync(path.join(directory, old));
         }
       } catch (draftError) { value.draft_error = `保存或清理失败稿失败：${draftError.message}`; }
       try { restoreOutput(); value.rolled_back = true; }
       catch (restoreError) { message = `恢复 output 失败：${restoreError.message}；${message}`; }
-      try { value.target_exists = !!lstatSync(value.output, { throwIfNoEntry: false }); }
+      try { value.target_exists = !!rawLstatSync(value.output, { throwIfNoEntry: false }); }
       catch (stateError) {
         value.target_exists = null;
         message = `无法确认 output 是否存在：${stateError.message}；${message}`;

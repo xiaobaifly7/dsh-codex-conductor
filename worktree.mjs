@@ -20,7 +20,7 @@ export function loadRawFs({ versions = process.versions, requireFn = createRequi
       if (ofs && typeof ofs.lstatSync === 'function' && ofs.promises) {
         return { fs: ofs, fsp: ofs.promises, degraded: false, reason: null };
       }
-      reason = 'original-fs 缺少 lstatSync 或 promises 接口';
+      reason = 'original-fs 缺少 rawLstatSync 或 promises 接口';
     } catch (error) {
       reason = error?.message || String(error);
     }
@@ -56,15 +56,15 @@ export function configureRawFs(override = null) {
   return rawFsStatus();
 }
 
-const existsSync = (...args) => rawFs.existsSync(...args);
-const lstatSync = (...args) => rawFs.lstatSync(...args);
-const mkdirSync = (...args) => rawFs.mkdirSync(...args);
-const readdirSync = (...args) => rawFs.readdirSync(...args);
-const readFileSync = (...args) => rawFs.readFileSync(...args);
-const readlinkSync = (...args) => rawFs.readlinkSync(...args);
-const realpathSync = (...args) => rawFs.realpathSync(...args);
-realpathSync.native = (...args) => (rawFs.realpathSync?.native ?? rawFs.realpathSync)(...args);
-const writeFileSync = (...args) => rawFs.writeFileSync(...args);
+const rawExistsSync = (...args) => rawFs.existsSync(...args);
+const rawLstatSync = (...args) => rawFs.lstatSync(...args);
+const rawMkdirSync = (...args) => rawFs.mkdirSync(...args);
+const rawReaddirSync = (...args) => rawFs.readdirSync(...args);
+const rawReadFileSync = (...args) => rawFs.readFileSync(...args);
+const rawReadlinkSync = (...args) => rawFs.readlinkSync(...args);
+const rawRealpathSync = (...args) => rawFs.realpathSync(...args);
+rawRealpathSync.native = (...args) => (rawFs.realpathSync?.native ?? rawFs.realpathSync)(...args);
+const rawWriteFileSync = (...args) => rawFs.writeFileSync(...args);
 const cp = (...args) => (rawFsp.cp ?? nodeFsPromises.cp)(...args);
 const link = (...args) => (rawFsp.link ?? nodeFsPromises.link)(...args);
 const readdir = (...args) => (rawFsp.readdir ?? nodeFsPromises.readdir)(...args);
@@ -122,7 +122,7 @@ const relKey = (p) => (process.platform === 'win32' ? cleanRel(p).toLowerCase() 
 
 // 严格不跟随任何父级或自身链接，判断 rootDir 下的 rel 本身是否是直接的符号链接/junction。
 function isDirectSymlinkInRoot(rootDir, rel, fsOps = rawFs) {
-  const lstat = (p) => (fsOps?.lstatSync ? fsOps.lstatSync(p) : lstatSync(p));
+  const lstat = (p) => (fsOps?.lstatSync ? fsOps.lstatSync(p) : rawLstatSync(p));
   const parts = cleanRel(rel).split('/').filter(Boolean);
   if (!parts.length) return false;
   let cur = rootDir;
@@ -159,7 +159,7 @@ function symlinkTargetInsideRepo(top, worktree, rel) {
   if (!isDirectSymlinkInRoot(worktree, rel)) return { ok: false, target: '' };
   const at = path.join(worktree, ...cleanRel(rel).split('/').filter(Boolean));
   let rawTarget;
-  try { rawTarget = readlinkSync(at); } catch { return { ok: false, target: '' }; }
+  try { rawTarget = rawReadlinkSync(at); } catch { return { ok: false, target: '' }; }
   const resolvedTarget = path.resolve(path.dirname(at), rawTarget);
   const ok = withinReal(resolvedTarget, top) && !sameRealPath(resolvedTarget, top);
   return { ok, target: resolvedTarget };
@@ -1120,13 +1120,13 @@ async function hashDirtyCheckoutEntryAsync(repoDir, relPath, budget, fsOps = raw
   const fsp = (fsOps === rawFs ? rawFsp : fsOps?.promises) ?? null;
   let st;
   try {
-    st = fsp?.lstat ? await fsp.lstat(fullPath) : (fsOps?.lstatSync ?? lstatSync)(fullPath);
+    st = fsp?.lstat ? await fsp.lstat(fullPath) : (fsOps?.lstatSync ?? rawLstatSync)(fullPath);
   } catch {
     return null;
   }
   if (st.isSymbolicLink()) {
     try {
-      const target = fsp?.readlink ? await fsp.readlink(fullPath) : (fsOps?.readlinkSync ?? readlinkSync)(fullPath);
+      const target = fsp?.readlink ? await fsp.readlink(fullPath) : (fsOps?.readlinkSync ?? rawReadlinkSync)(fullPath);
       return `symlink:${createHash('sha256').update(String(target)).digest('hex')}`;
     } catch {
       return 'symlink:unreadable';
@@ -1138,7 +1138,7 @@ async function hashDirtyCheckoutEntryAsync(repoDir, relPath, budget, fsOps = raw
     return `meta:${st.size}:${Math.trunc(st.mtimeMs)}`;
   }
   try {
-    const buf = fsp?.readFile ? await fsp.readFile(fullPath) : (fsOps?.readFileSync ?? readFileSync)(fullPath);
+    const buf = fsp?.readFile ? await fsp.readFile(fullPath) : (fsOps?.readFileSync ?? rawReadFileSync)(fullPath);
     budget.hashedBytes += buf.length;
     return createHash('sha256').update(buf).digest('hex');
   } catch {
@@ -1159,7 +1159,7 @@ export async function snapshotMainCheckouts(repos, {
 } = {}) {
   const repoList = (Array.isArray(repos) ? repos : [repos])
     .filter(r => typeof r === 'string' && r.trim());
-  const existsFn = fsOps?.existsSync ?? existsSync;
+  const existsFn = fsOps?.existsSync ?? rawExistsSync;
   const seen = new Set();
   const captured = [];
 
@@ -1317,7 +1317,7 @@ export function ownerTag(owner) {
 export async function openWorktree({ repo, root, owner, maxUntracked = 200 }) {
   const top = (await git(repo, ['rev-parse', '--show-toplevel'])).trim();
   // 比较真实路径：Windows 上同一目录可能写成 8.3 短名（C:\Users\RUNNER~1）或长名，字符串对不上。
-  const real = (p) => { try { return pathKey((realpathSync.native ?? realpathSync)(p)); } catch { return pathKey(p); } };
+  const real = (p) => { try { return pathKey((rawRealpathSync.native ?? rawRealpathSync)(p)); } catch { return pathKey(p); } };
   if (real(top) !== real(repo)) return { shared: `${repo} 不是 git 仓库的根目录（根目录是 ${top}）` };
   const branch = (await gitRun(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim();
   if (!branch) return { shared: '原目录处于分离 HEAD，没有当前分支可以合并回去' };
@@ -1332,11 +1332,11 @@ export async function openWorktree({ repo, root, owner, maxUntracked = 200 }) {
   const parent = path.join(root || path.join(path.dirname(repo), 'conversation-worktrees'), path.basename(repo));
   let worktree = path.join(parent, tag);
   let name = `conv/${tag}`;
-  for (let n = 2; existsSync(worktree) || (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`])).code === 0; n++) {
+  for (let n = 2; rawExistsSync(worktree) || (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`])).code === 0; n++) {
     worktree = path.join(parent, `${tag}-${n}`);
     name = `conv/${tag}-${n}`;
   }
-  mkdirSync(parent, { recursive: true });
+  rawMkdirSync(parent, { recursive: true });
   const added = await gitRun(repo, ['worktree', 'add', '-b', name, worktree, 'HEAD'], { timeout: 600_000 });
   if (added.code) {
     // 检出失败时 git 撤掉了 worktree，分支却留着；上面挑名字时它还不存在，删掉不会碰到别人的分支。
@@ -1351,7 +1351,7 @@ export async function openWorktree({ repo, root, owner, maxUntracked = 200 }) {
 // 合并回原分支。返回 status：merged | nothing | conflict | blocked | error。
 export async function mergeWorktree(entry, deletionGuard = {}) {
   const { repo, path: worktree, branch, base_branch: target } = entry;
-  if (!existsSync(worktree)) return { status: 'error', message: `worktree ${worktree} 不存在` };
+  if (!rawExistsSync(worktree)) return { status: 'error', message: `worktree ${worktree} 不存在` };
   if (isDotGitConfirmedMissing(worktree)) {
     const baseRef = toFullHeadRef(target);
     const branchRef = toFullHeadRef(branch);
@@ -1441,7 +1441,7 @@ export async function mergeWorktree(entry, deletionGuard = {}) {
 }
 
 export async function worktreeStatus(entry, { _gitRun = gitRun, _rawFs = rawFs } = {}) {
-  if (!existsSync(entry.path)) return { exists: false };
+  if (!rawExistsSync(entry.path)) return { exists: false };
   const baseRef = toFullHeadRef(entry.base_branch);
   const branchRef = toFullHeadRef(entry.branch);
   let ahead = -1;
@@ -1516,7 +1516,7 @@ function isSameHardlink(mine, theirs) {
 // 不跑 git worktree prune：在 Windows 上 prune 会把 WSL 那边建的 worktree 登记一起删掉。
 // git worktree remove 会把 worktree 里被忽略的文件一起删掉（实测）。对话在 worktree 里新产出的忽略文件（扫描结果、日志等）
 // 收尾前移回原目录同一位置；原目录那里已有另一份时不覆盖，整个收尾停下来交给用户。
-async function keepIgnored(entry, { rawFsDegradedOverride = rawFsDegraded, logger = console, lstatFn = lstatSync, readdirFn = readdirSync } = {}) {
+async function keepIgnored(entry, { rawFsDegradedOverride = rawFsDegraded, logger = console, lstatFn = rawLstatSync, readdirFn = rawReaddirSync } = {}) {
   const listed = entries(await git(entry.path, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { timeout: 600_000 }));
   const linked = new Set(entry.links ?? []);
   const moves = [];
@@ -1584,7 +1584,7 @@ async function keepIgnored(entry, { rawFsDegradedOverride = rawFsDegraded, logge
   }
   if (clashes.length) return { clashes };
   for (const { at, home } of moves) {
-    mkdirSync(path.dirname(home), { recursive: true });
+    rawMkdirSync(path.dirname(home), { recursive: true });
     await rename(at, home).catch(async (error) => {
       if (error.code !== 'EXDEV') throw error;
       await cp(at, home, { recursive: true, errorOnExist: true, force: false });
@@ -1737,7 +1737,7 @@ export async function closeWorktree(entry, {
   }
 
   let prunedLinks = null;
-  if (existsSync(entry.path)) {
+  if (rawExistsSync(entry.path)) {
     const pruned = await pruneStaleJunctions(entry.repo, entry.path, entry.links ?? [], {
       targetRefs: [entry.branch, entry.base_branch, 'HEAD', 'WORKTREE_HEAD'].filter(Boolean),
       checkMainRepo: true,
@@ -1857,14 +1857,14 @@ async function listIgnoredEntries(top, { cacheMs = DEFAULT_IGNORED_CACHE_MS } = 
 
 async function writeExcludeFile(worktreePath, links) {
   const gitDir = (await git(worktreePath, ['rev-parse', '--absolute-git-dir'])).trim();
-  writeFileSync(path.join(gitDir, 'conversation-links.exclude'),
+  rawWriteFileSync(path.join(gitDir, 'conversation-links.exclude'),
     [...new Set(links)].sort().map(rel => `/${rel.replace(/[*?[\\]/g, '\\$&').replace(/ $/, '\\ ')}\n`).join(''));
 }
 
 async function readExcludeLinks(worktreePath) {
   try {
     const gitDir = (await git(worktreePath, ['rev-parse', '--absolute-git-dir'])).trim();
-    const raw = readFileSync(path.join(gitDir, 'conversation-links.exclude'), 'utf8');
+    const raw = rawReadFileSync(path.join(gitDir, 'conversation-links.exclude'), 'utf8');
     return raw.split('\n').map(line => line.trim()).filter(Boolean)
       .map(line => line.replace(/^\//, '').replace(/\\([*?[\]\\ ])/g, '$1'));
   } catch {
@@ -1872,7 +1872,7 @@ async function readExcludeLinks(worktreePath) {
   }
 }
 
-const lexists = (p) => { try { lstatSync(p); return true; } catch { return false; } };
+const lexists = (p) => { try { rawLstatSync(p); return true; } catch { return false; } };
 
 // 拆除过期 junction：
 // - 只拆插件自己建的（在 prevLinks 或 conversation-links.exclude 中）、非 git 跟踪符号链接（120000）、且 readlink/realpath 目标落在原仓库 top 之内的 junction；
@@ -1897,7 +1897,7 @@ export async function pruneStaleJunctions(top, worktree, prevLinks = [], {
   for (const rel of known) {
     const target = path.join(top, ...rel.split('/'));
     const stale = overlapsTracked(rel, tracked) ||
-      (checkMainRepo && (!desiredDirs.has(relKey(rel)) || !existsSync(target)));
+      (checkMainRepo && (!desiredDirs.has(relKey(rel)) || !rawExistsSync(target)));
     if (!stale) continue;
     if (!isDirectSymlinkInRoot(worktree, rel)) continue;
     if (gitSymlinks.has(relKey(rel))) {
@@ -1981,12 +1981,12 @@ export async function pruneStaleJunctions(top, worktree, prevLinks = [], {
 async function expandOverlappedIgnoredDir(top, dirRel, tracked, outEntries, outAllowedDirs) {
   const dirAbs = path.join(top, ...dirRel.split('/'));
   let names;
-  try { names = readdirSync(dirAbs); } catch { return; }
+  try { names = rawReaddirSync(dirAbs); } catch { return; }
   for (const name of names) {
     const childRel = `${dirRel}/${name}`;
     const childAbs = path.join(dirAbs, name);
     let st;
-    try { st = lstatSync(childAbs); } catch { continue; }
+    try { st = rawLstatSync(childAbs); } catch { continue; }
     if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       if (overlapsTracked(childRel, tracked)) {
@@ -2046,7 +2046,7 @@ export async function syncIgnored(top, worktree, prevLinks = [], {
   const todo = effectiveEntries.map(entry => ({ entry, rel: entry.replace(/\/$/, '') }))
     .map(item => ({ ...item, target: path.join(top, ...item.rel.split('/')), at: path.join(worktree, ...item.rel.split('/')) }))
     .filter(item => !lexists(item.at));
-  for (const dir of new Set(todo.map(item => path.dirname(item.at)))) mkdirSync(dir, { recursive: true });
+  for (const dir of new Set(todo.map(item => path.dirname(item.at)))) rawMkdirSync(dir, { recursive: true });
 
   let next = 0;
   await Promise.all(Array.from({ length: 32 }, async () => {
@@ -2105,7 +2105,7 @@ function toLocalPath(p) {
 
 function isRealDirectory(dirPath, fsOps = rawFs) {
   try {
-    const st = (fsOps?.lstatSync ?? lstatSync)(dirPath);
+    const st = (fsOps?.lstatSync ?? rawLstatSync)(dirPath);
     if (!st.isDirectory() || st.isSymbolicLink()) return false;
   } catch {
     return false;
@@ -2119,9 +2119,9 @@ function readExcludeLinksSync(slotPath) {
   const gitMarker = path.join(localSlot, '.git');
   let text;
   try {
-    const st = lstatSync(gitMarker);
+    const st = rawLstatSync(gitMarker);
     if (!st.isFile()) return null;
-    text = readFileSync(gitMarker, 'utf8').trim();
+    text = rawReadFileSync(gitMarker, 'utf8').trim();
   } catch {
     return null;
   }
@@ -2131,7 +2131,7 @@ function readExcludeLinksSync(slotPath) {
     ? rawGitDir
     : path.resolve(localSlot, rawGitDir);
   try {
-    const raw = readFileSync(path.join(gitDir, 'conversation-links.exclude'), 'utf8');
+    const raw = rawReadFileSync(path.join(gitDir, 'conversation-links.exclude'), 'utf8');
     return raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
       .map(line => cleanRel(line.replace(/^\//, '').replace(/\\([*?[\]\\ ])/g, '$1')))
       .filter(Boolean);
@@ -2165,8 +2165,8 @@ function resolvePhysicalFromRealCwd(cwdReal, raw, fsOps = rawFs) {
     cur = cwdReal;
     rest = norm;
   }
-  const realFn = fsOps?.realpathSync?.native ?? fsOps?.realpathSync ?? realpathSync.native ?? realpathSync;
-  const lstatFn = fsOps?.lstatSync ?? lstatSync;
+  const realFn = fsOps?.realpathSync?.native ?? fsOps?.realpathSync ?? rawRealpathSync.native ?? rawRealpathSync;
+  const lstatFn = fsOps?.lstatSync ?? rawLstatSync;
   for (const seg of rest.split('/')) {
     if (!seg || seg === '.') continue;
     if (seg === '..') {
@@ -2344,13 +2344,13 @@ function sameDrive(a, b) {
   return !da || !db || da === db;
 }
 
-// 沿父目录向上找到最深存在节点做 realpath（优先 realpathSync.native 以展开 Windows 8.3 短路径），再拼回尚不存在的后缀。
+// 沿父目录向上找到最深存在节点做 realpath（优先 rawRealpathSync.native 以展开 Windows 8.3 短路径），再拼回尚不存在的后缀。
 export function resolveRealPath(targetPath, fsOps = rawFs) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return targetPath;
   const input = toLocalPath(targetPath);
   const abs = path.resolve(input);
-  const existsFn = fsOps?.existsSync ?? existsSync;
-  const realFn = fsOps?.realpathSync?.native ?? fsOps?.realpathSync ?? realpathSync.native ?? realpathSync;
+  const existsFn = fsOps?.existsSync ?? rawExistsSync;
+  const realFn = fsOps?.realpathSync?.native ?? fsOps?.realpathSync ?? rawRealpathSync.native ?? rawRealpathSync;
   const tail = [];
   let cur = abs;
   for (let i = 0; i < 64; i++) {
@@ -2453,7 +2453,7 @@ async function checkRebasing(worktreePath) {
   const gd = await gitRun(worktreePath, ['rev-parse', '--absolute-git-dir']);
   if (gd.code !== 0) return { present: false, failed: true, error: gd.stderr || `rev-parse --absolute-git-dir 退出码 ${gd.code}` };
   const dir = gd.stdout.trim();
-  return { present: existsSync(path.join(dir, 'rebase-merge')) || existsSync(path.join(dir, 'rebase-apply')), failed: false };
+  return { present: rawExistsSync(path.join(dir, 'rebase-merge')) || rawExistsSync(path.join(dir, 'rebase-apply')), failed: false };
 }
 
 async function isRebasing(worktreePath) {
@@ -2462,7 +2462,7 @@ async function isRebasing(worktreePath) {
 
 export async function slotState(repo, slotPath, { convBranch, targetBranch, baseBranch, jobBranch } = {}) {
   let baselineBranch = targetBranch || convBranch;
-  const exists = existsSync(slotPath);
+  const exists = rawExistsSync(slotPath);
   const errors = [];
   if (targetBranch && typeof targetBranch === 'string' && targetBranch.startsWith('intent/')) {
     const targetRef = toFullHeadRef(targetBranch);
@@ -2601,7 +2601,7 @@ export async function acquireJobWorktree({
     if (Array.isArray(current.verify_job_ids) && current.verify_job_ids.length > 0) {
       throw new Error(`保留槽位 ${reuseSlot.slot_id} 正在被核验任务占用，不可复用`);
     }
-    if (!existsSync(current.path)) throw new Error(`保留槽位 ${current.path} 已不存在`);
+    if (!rawExistsSync(current.path)) throw new Error(`保留槽位 ${current.path} 已不存在`);
     const own = checkSlotOwnership({ slotPath: current.path, slot: current, stateDir: ownerStateDir, inRegistry: true });
     if (!own.allowed) {
       _logger?.warn?.(`[codex-conductor] acquireJobWorktree 拒绝复用保留槽位 ${current.slot_id}（${current.path}）：${formatOwnershipBlock(own)}。`);
@@ -2627,7 +2627,7 @@ export async function acquireJobWorktree({
 
   // 热路径：按 updated_at 升序（LRU）尝试 idle 且无 owner/核验占用的槽位，把最近刚完单的槽位留给紧随其后的核验快路径。
   const idleCandidates = existingSlots
-    .filter(s => s && s.status === 'idle' && !s.owner && !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) && s.path && existsSync(s.path))
+    .filter(s => s && s.status === 'idle' && !s.owner && !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) && s.path && rawExistsSync(s.path))
     .sort((a, b) => (Date.parse(a.updated_at || 0) || 0) - (Date.parse(b.updated_at || 0) || 0));
 
   for (const candidate of idleCandidates) {
@@ -2681,7 +2681,7 @@ export async function acquireJobWorktree({
   // 冷路径：创建新槽位 _j/<n>（先以 wx 独占预占归属标记，失败仅清理自己创建的标记，目录/标记碰撞时递增换号重试）。
   const parent = jobPoolParent(repo, root);
   const usedIds = new Set(existingSlots.map(s => s?.slot_id).filter(Boolean));
-  mkdirSync(parent, { recursive: true });
+  rawMkdirSync(parent, { recursive: true });
   const crossVolumeWarning = !sameDrive(repo, parent)
     ? `worktree 目录 ${parent} 与原仓库 ${repo} 不在同一卷，被忽略文件的硬链接可能失败（EXDEV）。` : undefined;
 
@@ -2767,7 +2767,7 @@ export async function checkoutVerifyWorktree({
     : null;
   if (preferred && preferred.status === 'idle' && !preferred.owner &&
       !(Array.isArray(preferred.verify_job_ids) && preferred.verify_job_ids.length) &&
-      preferred.path && existsSync(preferred.path)) {
+      preferred.path && rawExistsSync(preferred.path)) {
     const prefOwn = checkSlotOwnership({ slotPath: preferred.path, slot: preferred, stateDir: ownerStateDir, inRegistry: true });
     if (!prefOwn.allowed) {
       _logger?.warn?.(`[codex-conductor] checkoutVerifyWorktree 跳过优先槽位 ${preferred.slot_id}（${preferred.path}）：${formatOwnershipBlock(prefOwn)}，不复用、不覆写标记。`);
@@ -2795,7 +2795,7 @@ export async function checkoutVerifyWorktree({
 
   // 慢路径：借 LRU idle 且无 owner/核验占用的槽位 detached 检出目标 commit。
   const idleCandidates = existingSlots
-    .filter(s => s && s.status === 'idle' && !s.owner && !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) && s.path && existsSync(s.path))
+    .filter(s => s && s.status === 'idle' && !s.owner && !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) && s.path && rawExistsSync(s.path))
     .sort((a, b) => (Date.parse(a.updated_at || 0) || 0) - (Date.parse(b.updated_at || 0) || 0));
 
   for (const candidate of idleCandidates) {
@@ -2838,7 +2838,7 @@ export async function checkoutVerifyWorktree({
   // 冷路径：新建 detached 槽位（先以 wx 独占预占归属标记，失败仅清理自己创建的标记，目录/标记碰撞时递增换号重试）。
   const parent = jobPoolParent(repo, root);
   const usedIds = new Set(existingSlots.map(s => s?.slot_id).filter(Boolean));
-  mkdirSync(parent, { recursive: true });
+  rawMkdirSync(parent, { recursive: true });
 
   const COLD_SLOT_MAX_ATTEMPTS = 16;
   let n = 1;
@@ -2910,11 +2910,11 @@ export async function mergeJobToConv({
   repo, convPath, convBranch, jobPath, jobBranch, jobId, jobBase, hasActiveConvWriter = false,
   jobLinks = [], convLinks = [], scope = [], writableRoots = [], cwd = undefined,
 }) {
-  if (!existsSync(convPath)) return { status: 'blocked', reason: 'conv_missing', message: `对话 worktree ${convPath} 不存在` };
+  if (!rawExistsSync(convPath)) return { status: 'blocked', reason: 'conv_missing', message: `对话 worktree ${convPath} 不存在` };
   if (!jobBranch || (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${jobBranch}`])).code !== 0) {
     return { status: 'merge_error', message: `任务分支 ${jobBranch || '（空）'} 不存在` };
   }
-  if (jobPath && existsSync(jobPath)) {
+  if (jobPath && rawExistsSync(jobPath)) {
     // mergeJobToConv 之前先重判并拆除槽位上的过期插件 junction 并恢复 WORKTREE_HEAD 被跟踪文件。
     const prunedJob = await pruneStaleJunctions(repo, jobPath, jobLinks, {
       targetRefs: [jobBranch, convBranch, 'HEAD', 'WORKTREE_HEAD'].filter(Boolean),
@@ -3001,7 +3001,7 @@ export async function mergeJobToConv({
   const trial = await gitRun(repo, ['-c', 'core.quotepath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', convHead, jobTip]);
   if (trial.code === 1) {
     const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
-    if (jobPath && existsSync(jobPath)) {
+    if (jobPath && rawExistsSync(jobPath)) {
       const started = await retryOnBusy(async () => gitRun(jobPath, [...await identity(repo), 'merge', '--no-ff', '--no-commit', convBranch]));
       if (started.code && !(await hasGitMarker(jobPath, 'MERGE_HEAD'))) {
         return { status: 'merge_error', files: files.slice(0, 20), count: files.length,
@@ -3024,7 +3024,7 @@ export async function mergeJobToConv({
 
 // 安全删除已确认并入 targetBranch（或已退回主线）的 job/* 分支（绝不使用 git branch -D）。
 async function safeDeleteMergedJobBranch(repo, jobBranch, { baselineBranch = null, convPath = null, slotPath = null, preferSlot = false, _gitRun = gitRun, _rawFs = rawFs } = {}) {
-  const existsFn = _rawFs?.existsSync ?? existsSync;
+  const existsFn = _rawFs?.existsSync ?? rawExistsSync;
   const delDir = preferSlot
     ? ((slotPath && existsFn(slotPath)) ? slotPath : ((convPath && existsFn(convPath)) ? convPath : repo))
     : ((convPath && existsFn(convPath)) ? convPath : ((slotPath && existsFn(slotPath)) ? slotPath : repo));
@@ -3118,8 +3118,8 @@ export async function recycleJobWorktree({
       {
         rawFsDegradedOverride: _rawFsDegraded ?? rawFsDegraded,
         logger: _logger ?? console,
-        lstatFn: _lstatSync ?? lstatSync,
-        readdirFn: _readdirSync ?? readdirSync,
+        lstatFn: _lstatSync ?? rawLstatSync,
+        readdirFn: _readdirSync ?? rawReaddirSync,
       },
     );
     if (kept.clashes) {
@@ -3295,7 +3295,7 @@ export function isDotGitConfirmedMissing(slotPath, fsOps = rawFs) {
 }
 
 function createSlotHardlinkVerifier({ slotPath, _rawFs = rawFs }) {
-  const rawRealFn = _rawFs.realpathSync?.native ?? _rawFs.realpathSync ?? realpathSync.native ?? realpathSync;
+  const rawRealFn = _rawFs.realpathSync?.native ?? _rawFs.realpathSync ?? rawRealpathSync.native ?? rawRealpathSync;
   let slotReal;
   try {
     slotReal = rawRealFn(slotPath);
@@ -5121,7 +5121,7 @@ export async function mergeJobToIntent({
   if (!jobBranch || (await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${jobBranch}`])).code !== 0) {
     return { status: 'merge_error', message: `任务分支 ${jobBranch || '（空）'} 不存在` };
   }
-  if (jobPath && existsSync(jobPath)) {
+  if (jobPath && rawExistsSync(jobPath)) {
     const prunedJob = await pruneStaleJunctions(repo, jobPath, jobLinks, {
       targetRefs: [jobBranch, intentBranch, 'HEAD', 'WORKTREE_HEAD'].filter(Boolean),
       checkMainRepo: true,
@@ -5252,7 +5252,7 @@ export async function mergeJobToIntent({
   const trial = await gitRun(repo, ['-c', 'core.quotepath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', intentHead, jobTip]);
   if (trial.code === 1) {
     const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
-    if (jobPath && existsSync(jobPath)) {
+    if (jobPath && rawExistsSync(jobPath)) {
       const started = await retryOnBusy(async () => gitRun(jobPath, [...await identity(repo), 'merge', '--no-ff', '--no-commit', intentBranch]));
       if (started.code && !(await hasGitMarker(jobPath, 'MERGE_HEAD'))) {
         return {
