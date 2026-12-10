@@ -25,13 +25,14 @@ const entry = { repo: path.join(tmp, 'repo'), branch: 'conv-A', base_branch: 'ma
 const input = { owner: 'A', entry, cid: 'I1', intentId: 'I1', intentBranch: 'conv-A-I1', targetBranch: 'main', files: ['file.js'], conflictKey: 'conflict-1' };
 
 function autoContext(overrides = {}) {
-  return vm.createContext({
+  const context = vm.createContext({
     intentStore: { resolve: () => ({ intents: [{ id: 'I1', tag: 'test' }] }) },
     autoResolveStore: createAutoResolveStore(state('store')),
     mergeHealthStore: { recordIntentMerge() {} }, aliases, lastSuccessor,
     sanitizeAutoResolveConflictFiles: x => x, autoResolveConflictKey: () => input.conflictKey,
     AUTO_RESOLVE_MAX_ATTEMPTS, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS,
-    ctx: { get: () => undefined, logger: { warn() {} } }, automaticJobAllowed: () => true,
+    ctx: { get: name => name === 'agents' ? new Map([['A', { id: 'A' }]]) : undefined,
+      logger: { warn() {} } }, automaticJobAllowed: () => true,
     gitRun: async () => ({ code: 0, stdout: 'abc123' }), resolveConflictingCounterpartIntents: async () => [],
     buildAutoResolvePrompt: () => ({ task: 'resolve conflict', acceptance: ['both changes retained'], quotes: [], ownQuotes: [], counterpartQuoteGroups: [], conflictingJobGroups: [] }),
     checkAutoResolveM2: () => [], unknownState: () => false, errorText: e => e.message ?? String(e),
@@ -39,6 +40,8 @@ function autoContext(overrides = {}) {
     isDeliveredToConflictOwner: () => false,
     ...overrides,
   });
+  vm.runInContext(section('  const isExecutionOwner =', '  // 直接执行模式'), context);
+  return context;
 }
 const loadAttempt = context => vm.runInContext(section('  async function _attemptAutoResolveConflictUnlocked(', '  async function attemptAutoResolveConflict('), context);
 

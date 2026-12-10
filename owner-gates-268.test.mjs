@@ -241,7 +241,7 @@ function conflictHarness({ liveOwner, resolvedOwner, successor = false } = {}) {
   const ctx = { get: name => ({ agents, sessionController: { async resolveAgent(id) {
     resolutions.push(id); return resolvedOwner ? { agent: agent(resolvedOwner) } : { error: { code: 'session/not-found' } };
   } } }[name]), logger: { warn() {} } };
-  const deps = { aliases, lastSuccessor, ctx,
+  const deps = { aliases, lastSuccessor, ctx, dispatchingAutoResolveJobs: new Set(),
     intentStore: { resolve: () => ({ intents: [{ id: 'I1', tag: 'test' }] }) },
     autoResolveStore: { getConflict: () => null, findActiveForIntent: () => null, getTotalAttempts: () => 0,
       beginAttempt: value => recorded.push(value) },

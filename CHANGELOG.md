@@ -2,6 +2,12 @@
 
 [English](#english)
 
+`0.9.269` 汇总审查修复并纳入派单门禁：
+- 修复交接、恢复与风险自动代答的竞态，刷新派生目的重试与 Gemini 完成状态。
+- 保留 detached HEAD 上的未合并工作，补齐环境目标读取限制、Gemini 输出归属与延迟清理，以及 runner 进程期限处理。
+- 修复自动解冲突死锁、通知重试和取消等待器清理；统一 raw 文件系统包装函数，并防止遗漏导入。
+- 加固直接模式状态、DAG 取消、任务归属、自动解冲突派单与已交接会话权限；纳入 DG1–DG4 派单门禁及其误报、漏报修复。
+
 `0.9.268` 仓库外绝对路径写入范围使用路径锁，减少无关任务互相阻塞（PR #227）：
 - 仓库外的绝对路径写入范围（如 `/opt/...`、`E:\...`）只添加规范化后的路径锁，不再把整个对话整锁。
 - 路径末尾带点或空格、带 `\\?\` 前缀的有歧义路径仍然整锁。
@@ -513,6 +519,12 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.269` Consolidate audit fixes and include dispatch gates:
+- Fix handover, resume and risk-answer races; refresh derived-intent retries and Gemini completion state.
+- Preserve unmerged detached-HEAD work; harden environment-target reads, Gemini output ownership and delayed cleanup, and runner process deadlines.
+- Fix auto-resolve deadlocks, notification retries and cancellation waiter cleanup; unify raw filesystem wrappers and guard missing imports.
+- Enforce direct-mode state, DAG cancellation, job ownership, auto-resolve dispatch and retired-session permissions; include DG1–DG4 dispatch gates and their false-positive/false-negative fixes.
 
 `0.9.268` Use path locks for absolute write scopes outside the repository, reducing contention between unrelated jobs (PR #227):
 - Absolute write scopes outside the repository (such as `/opt/...` and `E:\...`) acquire only normalized path locks instead of locking the entire conversation.
