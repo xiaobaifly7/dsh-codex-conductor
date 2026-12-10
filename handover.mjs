@@ -947,7 +947,7 @@ export async function handoverBlocker(ctx, aliases, id, deps = {}) {
 // 交接出去的会话收到 Codex 任务的结束通知时，在回合第一步之前把通知转给链路末端的继任会话；本回合只有这些通知时
 // 返回 reject，前任以 blocked 结束这一回合，不调用模型。撤回后前任不再有继任，通知照常留给它自己。
 export async function forwardRetiredNotices({ agent, messages, aliases, jobs, resolve, allowed = () => true, hold, archived = () => false }) {
-  const successor = lastSuccessor(aliases, agent?.id);
+  let successor = lastSuccessor(aliases, agent?.id);
   if (!successor || !Array.isArray(messages)) return undefined;
   const codex = new Map((jobs?.list?.(agent.id) ?? []).filter((job) => job.kind === 'codex' && /^Codex /.test(job.label ?? '')).map((job) => [job.id, job]));
   const notices = messages.filter((m) => m?.source?.kind === 'tool-jobs' && m.source.form === 'notice' &&
@@ -955,28 +955,42 @@ export async function forwardRetiredNotices({ agent, messages, aliases, jobs, re
   if (!notices.length) return undefined;
   let target, held = 0;
   const consumedIds = new Set(), deliveredIds = new Set();
-  try { if (!await archived(successor)) target = await resolve(successor); } catch {}
   for (const notice of notices) {
     if (consumedIds.has(notice.id)) continue;
     try {
-      if (!target) throw new Error('successor unavailable');
-      if (await archived(successor)) throw new Error('successor archived');
-      const queued = [...(target.inbox?.nextTurn ?? []), ...(target.inbox?.nextStep ?? [])];
-      if (queued.some(message => message.id === notice.id) || (target.session?.log ?? []).some(event =>
-        event.type === 'user/message' && event.data?.id === notice.id)) {
-        consumedIds.add(notice.id);
+      while (true) {
+        successor = lastSuccessor(aliases, agent.id);
+        target = undefined;
+        if (!successor) throw new Error('handover reverted');
+        const wasArchived = await archived(successor);
+        if (lastSuccessor(aliases, agent.id) !== successor) continue;
+        if (wasArchived) throw new Error('successor archived');
+        target = await resolve(successor);
+        const isArchived = await archived(successor);
+        if (lastSuccessor(aliases, agent.id) !== successor) continue;
+        if (!target) throw new Error('successor unavailable');
+        if (isArchived) throw new Error('successor archived');
+        const queued = [...(target.inbox?.nextTurn ?? []), ...(target.inbox?.nextStep ?? [])];
+        if (queued.some(message => message.id === notice.id) || (target.session?.log ?? []).some(event =>
+          event.type === 'user/message' && event.data?.id === notice.id)) {
+          consumedIds.add(notice.id);
+          deliveredIds.add(notice.id);
+          break;
+        }
+        const job = codex.get(/^background job (\S+)(?:\s|$)/.exec(textOf(notice.content))?.[1]);
+        const permitted = await allowed(target, job);
+        const archivedAfterCheck = await archived(successor);
+        if (lastSuccessor(aliases, agent.id) !== successor) continue;
+        if (!permitted) throw new Error('notice deferred');
+        if (archivedAfterCheck) throw new Error('successor archived');
+        const text = `[codex-conductor] 原会话 ${agent.id} 交接前派出的任务已结束，通知转到本会话；用 codex_status / codex_output 查看并验收：\n\n${textOf(notice.content)}`;
+        const message = { ...notice, content: [{ type: 'text', text }], source: { kind: 'plugin:codex-conductor' } };
+        if (target.status === 'idle') await target.followup(message);
+        else await target.inject(message);
         deliveredIds.add(notice.id);
-        continue;
+        consumedIds.add(notice.id);
+        break;
       }
-      const job = codex.get(/^background job (\S+)(?:\s|$)/.exec(textOf(notice.content))?.[1]);
-      if (!await allowed(target, job)) throw new Error('notice deferred');
-      if (await archived(successor)) throw new Error('successor archived');
-      const text = `[codex-conductor] 原会话 ${agent.id} 交接前派出的任务已结束，通知转到本会话；用 codex_status / codex_output 查看并验收：\n\n${textOf(notice.content)}`;
-      const message = { ...notice, content: [{ type: 'text', text }], source: { kind: 'plugin:codex-conductor' } };
-      if (target.status === 'idle') await target.followup(message);
-      else await target.inject(message);
-      deliveredIds.add(notice.id);
-      consumedIds.add(notice.id);
     } catch {
       // A memory-only hold is not durable enough to consume the host's claimed notice.
       try {
@@ -1100,20 +1114,24 @@ export async function handOver(ctx, deps, request) {
   if (stopped()) return refuse('user_stopped');
   const goal = goals?.get(agentA);
   // 只重建原会话正在推进的目标：用户暂停或受阻的目标不在继任会话复活（自动交接自己刚暂停的那一版除外）。
-  const pursued = goal?.phase === 'active' || (goal?.phase === 'paused' && goal.id === request.pausedGoal?.id);
+  const pursued = goal?.phase === 'active' || (goal?.phase === 'paused' && goal.id === request.pausedGoal?.id &&
+    (request.pausedGoal.revision === undefined || goal.revision === request.pausedGoal.revision));
   const keptGoal = Boolean(goal && !pursued && goal.phase !== 'complete');
   // 自动交接的会话没有在推进的目标（已完成或没设）：原会话本来停着等用户，继任会话也只收尾、不按交接单开新工作。
   const waitForUser = request.origin === 'auto' && !pursued && !keptGoal;
   const header = agentA.session?.header ?? {};
   // 先停原会话的目标，再写摘要、让新会话开工，避免两边同时推进。摘要写在建链接之前：
   // 等摘要时宿主若重启，旧会话只是目标暂停、历史都在，不会留下一个没收到交接单的继任会话。
+  let pausedRevision;
   if (goal?.phase === 'active') {
-    try { goals.pause(agentA, ref(goals.get(agentA))); result.steps.predecessorGoal = 'paused'; }
+    try { goals.pause(agentA, ref(goals.get(agentA))); pausedRevision = goals.get(agentA)?.revision; result.steps.predecessorGoal = 'paused'; }
     catch (error) { result.steps.predecessorGoal = `failed: ${error.message}`; }
   } else result.steps.predecessorGoal = goal ? `unchanged_${goal.phase}` : 'none';
   // 摘要之后没交接成：把这里暂停的目标恢复（自动交接提前暂停的那一版由 settled 恢复）。
   const giveBack = (reason, extra) => {
-    if (result.steps.predecessorGoal === 'paused' && !stopped()) {
+    const currentGoal = goals?.get(agentA);
+    if (result.steps.predecessorGoal === 'paused' && !stopped() && !aliases.successor(from) &&
+        currentGoal?.id === goal.id && currentGoal.phase === 'paused' && currentGoal.revision === pausedRevision) {
       try { goals.resume(agentA, ref(goals.get(agentA))); result.steps.predecessorGoal = 'resumed'; }
       catch (error) { result.steps.predecessorGoal = `failed: ${error.message}`; }
     }
@@ -1323,6 +1341,8 @@ export async function handOver(ctx, deps, request) {
 // handover-queue.json：{ sessions: { "<会话>": { note, origin, requestedAt, queuedAt, logStart } } }。
 // 面板在回合运行中点“交接”时记在这里；该会话这一回合结束、转为空闲后按原请求执行一次。存成文件，热重载后新实例接着处理。
 const queueFile = (directory) => path.join(directory, 'handover-queue.json');
+// A live execution keeps its claim across module reloads; after a process restart only the durable queue remains.
+const executingHandovers = globalThis[Symbol.for('dsh-codex-conductor.handover.executing')] ??= new Set();
 export function readHandoverQueue(directory) {
   try {
     const sessions = JSON.parse(fs.readFileSync(queueFile(directory), 'utf8')).sessions;
@@ -1401,50 +1421,68 @@ export function registerHandoverRequests({ ctx, directory, ...deps }) {
   };
   const running = new Set();
   // 排队的面板交接执行一次（或因用户停止而取消），结果照常写 handover-result.json 和历史。
-  const runQueued = async (id, paused, cancel) => {
+  const runQueued = async (id, paused, cancel, executionId) => {
     const entry = readHandoverQueue(directory)[id];
+    if (stopped || !entry || executingHandovers.has(entry.executionId) ||
+        (executionId && entry.executionId !== executionId)) return;
+    if (!executionId) {
+      executionId = randomUUID();
+      const queue = readHandoverQueue(directory);
+      queue[id] = { ...entry, executionId };
+      writeHandoverQueue(directory, queue);
+    }
+    const owns = () => readHandoverQueue(directory)[id]?.executionId === executionId;
     // 交接没成时恢复这里暂停的那一版目标；之后被用户或交接改动过的不动。
     const resumePaused = () => {
-      if (!paused) return;
+      if (!paused || !owns() || deps.aliases.successor(id) || userStoppedSince(paused.agent.session?.log, entry.logStart ?? 0)) return;
       const goals = ctx.get('goals');
       const goal = goals?.get?.(paused.agent);
       if (goal?.id === paused.id && goal.phase === 'paused' && (paused.revision === undefined || goal.revision === paused.revision)) {
         try { goals.resume(paused.agent, { id: goal.id, revision: goal.revision }); } catch (error) { warn(error); }
       }
     };
-    if (stopped || !entry) return resumePaused();
-    const meta = { action: 'handover', origin: entry.origin, requestedAt: entry.requestedAt };
-    let result;
-    if (cancel) {
-      const queue = readHandoverQueue(directory);
-      delete queue[id];
-      writeHandoverQueue(directory, queue);
-      result = { status: 'cancelled', reason: 'user_stopped', from: id, to: null, steps: {} };
-    } else {
-      const request = { from: id, note: entry.note ?? '', origin: entry.origin, requestedAt: entry.requestedAt, force: false,
-        ...(paused ? { pausedGoal: { id: paused.id } } : {}) };
-      running.add(id);
-      try { result = await queuePanelRequest(ctx, directory, request, await handOver(ctx, { ...deps, directory }, request)); }
-      finally { running.delete(id); }
-      if (!['handed_over', 'handed_over_with_issues'].includes(result.status) && result.reason !== 'user_stopped') resumePaused();
-    }
-    result = reportHandover(directory, meta, result);
-    try { deps.onResult?.(result); } catch {}
+    executingHandovers.add(executionId);
+    try {
+      const meta = { action: 'handover', origin: entry.origin, requestedAt: entry.requestedAt };
+      let result;
+      if (cancel) {
+        const queue = readHandoverQueue(directory);
+        delete queue[id];
+        writeHandoverQueue(directory, queue);
+        result = { status: 'cancelled', reason: 'user_stopped', from: id, to: null, steps: {} };
+      } else {
+        const request = { from: id, note: entry.note ?? '', origin: entry.origin, requestedAt: entry.requestedAt, force: false,
+          ...(paused ? { pausedGoal: { id: paused.id, revision: paused.revision } } : {}) };
+        running.add(id);
+        try {
+          result = await handOver(ctx, { ...deps, directory }, request);
+          if (!['handed_over', 'handed_over_with_issues'].includes(result.status) && result.reason !== 'user_stopped') resumePaused();
+          result = await queuePanelRequest(ctx, directory, request, result);
+        }
+        finally { running.delete(id); }
+      }
+      result = reportHandover(directory, meta, result);
+      try { deps.onResult?.(result); } catch {}
+    } finally { executingHandovers.delete(executionId); }
   };
   // 会话转为空闲时同步调用：用户在排队期间点了停止就取消；否则先同步暂停目标循环（抢在宿主排下一轮之前），再交接。
   const onIdle = (agent) => {
     const id = agent?.id;
     const entry = stopped || running.has(id) || summarizing.has(id) ? undefined : readHandoverQueue(directory)[id];
-    if (!entry) return;
+    if (!entry || executingHandovers.has(entry.executionId)) return;
     const cancel = userStoppedSince(agent.session?.log, Number.isSafeInteger(entry.logStart) ? entry.logStart : 0);
-    let paused;
+    let paused = entry.pausedGoal ? { agent, ...entry.pausedGoal } : undefined;
     const goals = cancel ? undefined : ctx.get('goals');
     const goal = goals?.get?.(agent);
     if (goal?.phase === 'active' && goal.activation === 'armed') {
       try { paused = { agent, id: goal.id, revision: goals.pause(agent, { id: goal.id, revision: goal.revision })?.revision }; }
       catch (error) { warn(error); }
     }
-    pending = pending.then(() => runQueued(id, paused, cancel)).catch(warn);
+    const executionId = randomUUID();
+    const queue = readHandoverQueue(directory);
+    queue[id] = { ...entry, executionId, ...(paused ? { pausedGoal: { id: paused.id, revision: paused.revision } } : {}) };
+    writeHandoverQueue(directory, queue);
+    pending = pending.then(() => runQueued(id, paused, cancel, executionId)).catch(warn);
   };
   ctx.on?.('agent/status', ({ agent, status }) => { if (status === 'idle') onIdle(agent); });
   ctx.effect(() => {
