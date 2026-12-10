@@ -8,10 +8,10 @@ import * as nodeFs from 'node:fs';
 import {
   acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, findJunctionEscapes, findUnexpectedDeletions, jobWorktreeStatus,
   findCrossRepoMainCheckoutWrite, loadRawFs, mainRepoGitWrite, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
-  configureRawFs, sameRealPath, sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
+  configureRawFs, realPathKey, sameRealPath, sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
-const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-worktree-test-')));
+const tmp = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'conductor-worktree-test-')));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
 const commitAll = (dir, message) => { git(dir, 'add', '-A'); git(dir, 'commit', '-q', '-m', message); };
@@ -62,9 +62,17 @@ test('self_blocked gate #3: mainRepoGitWrite detects git write commands on repo 
 test('review: Windows drive-relative root paths retain main-checkout protections', { skip: process.platform !== 'win32' }, () => {
   const root = repo('main-drive-root');
   const driveRootPath = root.slice(2).replace(/\\/g, '/');
-  assert.ok(mainRepoGitWrite([`git -C "${driveRootPath}" commit -m x`], root));
-  assert.ok(findCrossRepoMainCheckoutWrite({ cwd: tmp, scope: [`${driveRootPath}/src/a.txt`],
-    repos: [root], currentRepo: path.join(tmp, 'other') }));
+  const previousCwd = process.cwd();
+  try {
+    // A drive-less root path belongs to the process's current drive, not the checkout's drive.
+    process.chdir(root);
+    assert.ok(sameRealPath(path.resolve(driveRootPath), root));
+    assert.ok(mainRepoGitWrite([`git -C "${driveRootPath}" commit -m x`], root));
+    assert.ok(findCrossRepoMainCheckoutWrite({ cwd: tmp, scope: [`${driveRootPath}/src/a.txt`],
+      repos: [root], currentRepo: path.join(tmp, 'other') }));
+  } finally {
+    process.chdir(previousCwd);
+  }
 });
 
 test('a conversation worktree shares ignored material, merges back after a trial merge, and closes without touching the material', async () => {
@@ -2711,7 +2719,7 @@ test('review: ambiguous Windows external paths retain the conversation lock', as
   const throughJunction = process.platform === 'win32'
     ? `${own}/shared/../victim.txt.` : `${own}/shared./../victim.txt`;
   const junctionEscapes = findJunctionEscapes(slot, [throughJunction], options);
-  assert.ok(junctionEscapes.includes(path.join(tmp, process.platform === 'win32' ? 'victim.txt.' : 'victim.txt')),
+  assert.ok(junctionEscapes.some(p => sameRealPath(p, path.join(tmp, process.platform === 'win32' ? 'victim.txt.' : 'victim.txt'))),
     JSON.stringify(junctionEscapes));
 
   // Model UNC resolution without contacting an actual network share.
@@ -2743,5 +2751,5 @@ test('external alias passing through slot junction still locks the conversation'
   const scope = [path.join(alias, 'shared', 'a.txt')];
   assert.deepEqual(findJunctionEscapes(slot, scope, {
     cwd: own, repo: root, links: ['.agents'], lockBase: path.join(tmp, 'external-alias-conv'),
-  }), [path.join(shared, 'a.txt')]);
+  }).map(p => realPathKey(p)), [realPathKey(path.join(shared, 'a.txt'))]);
 });
