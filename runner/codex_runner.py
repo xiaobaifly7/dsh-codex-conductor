@@ -743,6 +743,24 @@ def _native_posix_path(path):
     return posixpath.normpath(path) if IS_WIN and re.match(r"^/(?!/)", path) else None
 
 
+def _ambiguous_external_lock_root(raw):
+    if not re.match(r"^(?:[A-Za-z]:[\\/]|[\\/])", raw):
+        return None
+    device = re.match(r"^[\\/]{2}[?.][\\/]", raw)
+    absolute = raw.replace("\\", "/")
+    if device and absolute[4:8].upper() == "UNC/":
+        absolute = "//" + absolute[8:]
+    elif device and re.match(r"^[A-Za-z]:/", absolute[4:]):
+        absolute = absolute[4:]
+    parts = absolute.split("/")
+    ambiguous = next((i for i, part in enumerate(parts) if part not in (".", "..") and part.endswith((".", " "))), None)
+    if ambiguous is None and not device:
+        return None
+    # The ancestor also conflicts with external-only writers that hold no conversation-relative lock.
+    root = "/".join(parts[:ambiguous if ambiguous is not None else -1])
+    return root + "/" if re.fullmatch(r"[A-Za-z]:", root) else root or "/"
+
+
 def _lexical_path(base, raw):
     p = local_path(raw)
     if native := _native_posix_path(p):
@@ -951,12 +969,15 @@ def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
                 # Independent absolute paths still get locks below, but cannot invalidate the own-directory exemption.
                 physical_paths = [phys for raw, phys in zip(all_paths, physical_paths)
                                   if not (os.path.isabs(local_path(raw)) or _native_posix_path(local_path(raw)))
+                                  or _ambiguous_external_lock_root(raw) is not None
                                   or ".." in raw.replace("\\", "/").split("/")
                                   or any(p.is_relative_to(root) or root.is_relative_to(p)
                                          for p in (Path(_lexical_path(cwd_real_str, raw)), Path(tree_key(phys)))
                                          for root in boundaries)
                                   or any(_lex_passes_through(_lexical_path(cwd_real_str, raw), root, root)
                                          for root in boundaries)]
+            physical_paths.extend(_resolve_physical_from_real_cwd(cwd_real_str, root)
+                                  for raw in all_paths if (root := _ambiguous_external_lock_root(raw)) is not None)
             if not _own_ignored_dir_exempt(cwd_real_str, wt_path, lock_base_real, repo, physical_paths):
                 for phys in physical_paths:
                     if not Path(tree_key(phys)).is_relative_to(wt_real):
@@ -1052,9 +1073,12 @@ def earlier_writer_waiting(run_dir, roots, lost_after=LOST_AFTER):
 
 
 def local_path(path):
-    """DeepSeek often passes Windows paths; inside WSL map X:\\... to /mnt/x/...."""
+    """Map Windows/WSL drive paths to the native platform before computing lock identities."""
+    if IS_WIN:
+        m = re.match(r"^/mnt/([A-Za-z])(?:/(.*))?$", path)
+        return m.group(1) + ":\\" + (m.group(2) or "").replace("/", "\\") if m else path
     m = re.match(r"^([A-Za-z]):[\\/]*(.*)$", path)
-    if IS_WIN or not m:
+    if not m:
         return path
     return f"/mnt/{m.group(1).lower()}/" + m.group(2).replace("\\", "/")
 

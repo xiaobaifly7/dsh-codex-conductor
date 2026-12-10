@@ -877,10 +877,16 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
   const hasLockBase = Boolean(routing?.worktree_path && routing?.worktree_lock_base);
   const rawScope = (scope ?? []).filter(p => typeof p === 'string' && p.trim());
   const rawWritable = (writableRoots ?? []).filter(p => typeof p === 'string' && p.trim());
-  const lockPath = p => {
+  const physicalLockPath = p => {
     const absolute = taskScopePath(cwd, p);
     const local = process.platform === 'win32' ? absolute : wslPath(absolute);
-    return logicalLockPath(normPath(resolveRealPath(local)), routing);
+    return process.platform === 'win32' && /^\/(?!\/)/.test(local)
+      ? normPath(local) : normPath(resolveRealPath(local));
+  };
+  const lockPath = p => {
+    const physical = physicalLockPath(p);
+    return process.platform === 'win32' && /^\/(?!\/)/.test(physical)
+      ? physical : logicalLockPath(physical, routing);
   };
   const extraWritable = rawWritable.map(lockPath);
 
@@ -899,8 +905,7 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
         ...escapes.map(normPath),
       ];
       for (const p of rawScope) {
-        const abs = taskScopePath(cwd, p);
-        const real = resolveRealPath(abs);
+        const real = physicalLockPath(p);
         if (!within(real, wtReal)) roots.push(normPath(real));
       }
       roots.push(...extraWritable);
@@ -916,8 +921,7 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
   const cwdReal = resolveRealPath(cwd);
   const externalScope = [];
   for (const p of rawScope) {
-    const abs = taskScopePath(cwd, p);
-    const real = resolveRealPath(abs);
+    const real = physicalLockPath(p);
     if (!within(real, cwdReal)) externalScope.push(logicalLockPath(normPath(real), routing));
   }
   return [...new Set([

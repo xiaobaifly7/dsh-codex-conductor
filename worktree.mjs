@@ -2185,6 +2185,20 @@ function resolvePhysicalFromRealCwd(cwdReal, raw, fsOps = rawFs) {
   return resolveRealPath(cur, fsOps);
 }
 
+function ambiguousExternalLockRoot(raw) {
+  if (!/^(?:[A-Za-z]:[\\/]|[\\/])/.test(raw)) return null;
+  const device = /^[\\/]{2}[?.][\\/]/.test(raw);
+  let absolute = raw.replace(/\\/g, '/');
+  if (device && /^UNC\//i.test(absolute.slice(4))) absolute = '//' + absolute.slice(8);
+  else if (device && /^[A-Za-z]:\//.test(absolute.slice(4))) absolute = absolute.slice(4);
+  const parts = absolute.split('/');
+  const ambiguous = parts.findIndex(part => part !== '.' && part !== '..' && /[. ]$/.test(part));
+  if (ambiguous < 0 && !device) return null;
+  // Lock the unambiguous ancestor too: an external-only writer has no lock beneath the conversation root.
+  const root = parts.slice(0, ambiguous < 0 ? -1 : ambiguous).join('/');
+  return /^[A-Za-z]:$/.test(root) ? root + '/' : root || '/';
+}
+
 // 统一窄豁免判定（与 runner/codex_runner.py:_own_ignored_dir_exempt 语义完全一致）：
 // (1) R = realpath(cwd) 必须严格位于某条 link 在主仓中的目标目录 T 之下（R !== T），
 //     且 T 本身是真实目录（非 junction/symlink，realpath(T) === T），且 R 不在 lockBase（conv_wt）之内；
@@ -2195,7 +2209,12 @@ function evaluateOwnIgnoredDirExemption({ repo, slotPath = null, cwd, links = nu
   if (!workDir) return { exempt: false, cwdReal: null, repoReal: null, linkRel: null, targetDir: null, physicalPaths: [] };
   const cwdReal = resolveRealPath(workDir);
   const validPaths = Array.isArray(paths) ? paths.filter(p => typeof p === 'string' && p.trim()) : [];
-  let physicalPaths = validPaths.map(p => resolvePhysicalFromRealCwd(cwdReal, p));
+  const physicalPath = p => {
+    const local = toLocalPath(p);
+    return process.platform === 'win32' && /^\/(?!\/)/.test(local)
+      ? path.posix.normalize(local) : resolvePhysicalFromRealCwd(cwdReal, p);
+  };
+  let physicalPaths = validPaths.map(physicalPath);
 
   if (typeof repo !== 'string' || !repo.trim()) {
     return { exempt: false, cwdReal, repoReal: null, linkRel: null, targetDir: null, physicalPaths };
@@ -2205,10 +2224,13 @@ function evaluateOwnIgnoredDirExemption({ repo, slotPath = null, cwd, links = nu
   const boundaries = [repo, repoReal, slotPath, lockBase].filter(Boolean).flatMap(p => [p, resolveRealPath(p)]);
   physicalPaths = physicalPaths.filter((phys, i) => {
     const raw = validPaths[i].trim();
+    // Windows aliases cannot safely claim an independent external path, even before the file exists.
+    if (ambiguousExternalLockRoot(validPaths[i]) !== null) return true;
     if (!/^(?:[A-Za-z]:[\\/]|\/)/.test(raw) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(raw)) return true;
     const lex = collapseNormalized(raw);
     return boundaries.some(root => [lex, phys].some(p => within(p, root) || within(root, p)) || lexPassesThrough(raw, root));
   });
+  physicalPaths.push(...validPaths.map(ambiguousExternalLockRoot).filter(p => p !== null).map(physicalPath));
   if (!within(cwdReal, repoReal) || pathKey(cwdReal) === pathKey(repoReal)) {
     return { exempt: false, cwdReal, repoReal, linkRel: null, targetDir: null, physicalPaths };
   }
@@ -2356,8 +2378,6 @@ function sameDrive(a, b) {
 export function resolveRealPath(targetPath, fsOps = rawFs) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return targetPath;
   const input = toLocalPath(targetPath);
-  // Native WSL paths must not acquire the Windows process's current drive.
-  if (process.platform === 'win32' && /^\/(?!\/)/.test(input)) return path.posix.normalize(input);
   const abs = path.resolve(input);
   const existsFn = fsOps?.existsSync ?? existsSync;
   const realFn = fsOps?.realpathSync?.native ?? fsOps?.realpathSync ?? realpathSync.native ?? realpathSync;
