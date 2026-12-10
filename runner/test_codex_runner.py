@@ -12351,7 +12351,7 @@ class StuckCleanupTests(unittest.TestCase):
         self.agy = agy_runner
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.home = Path(self.temp.name)
+        self.home = Path(self.temp.name).resolve()
         self.job = self.home / "jobs" / "20261210-120000-abc123"
         self.job.mkdir(parents=True)
         self.patch = mock.patch.object(codex_runner, "HOME", self.home)
