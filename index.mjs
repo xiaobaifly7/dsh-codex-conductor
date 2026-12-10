@@ -10160,7 +10160,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             const detailPart = contraRec.last_failure ? `（详情：${contraRec.last_failure}）` : '';
             return {
               skipAutoVerify: true,
-              line: `任务 ${jobId} 并回${targetBranchLabel}发生冲突（冲突文件：${fileList}）。同一目的 ${effectiveIntentId} 里的两张任务单对同一处的要求互相矛盾${detailPart}，目的 ${effectiveIntentId} 已转为“等你”（waiting_user），等待用户决定怎么合。原冲突现场已完整保留在独立 worktree ${cur.path}（分支 ${cur.branch}），请先向用户说明两张单的矛盾点，待用户回复后用 codex_intent(action="append") 补充原话再继续合并。`,
+              line: cfg.ownerDecisions === 'planner'
+                ? `任务 ${jobId} 的两张单要求互相矛盾${detailPart}，请规划端调用 codex_intent(action="decide", intent_id="${effectiveIntentId}", decision="选择", reason="理由") 后重试。`
+                : `任务 ${jobId} 并回${targetBranchLabel}发生冲突（冲突文件：${fileList}）。同一目的 ${effectiveIntentId} 里的两张任务单对同一处的要求互相矛盾${detailPart}，目的 ${effectiveIntentId} 已转为“等你”（waiting_user），等待用户决定怎么合。原冲突现场已完整保留在独立 worktree ${cur.path}（分支 ${cur.branch}），请先向用户说明两张单的矛盾点，待用户回复后用 codex_intent(action="append") 补充原话再继续合并。`,
             };
           }
           return {
@@ -12223,7 +12225,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function buildAutoResolvePrompt({
     intent, intentId, intentBranch, kind, targetBranch, files, attempt, maxAttempts,
     prevFailure, targetAlreadyMerged = false, verificationBase = null, counterpartIntents = [],
-    conflictingJobs = null,
+    conflictingJobs = null, plannerDecision = null,
   }) {
     const cleanFiles = sanitizeAutoResolveConflictFiles(files);
     const filesText = cleanFiles.join('、');
@@ -12308,18 +12310,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ].join('\n'));
     }
     const referenceBlock = referenceSections.join('\n\n');
-    const mergeRulesBlock = isSameIntentConflict
+    const mergeRulesBlock = plannerDecision
+      ? ['冲突解决硬规则：',
+        '- 用户原话中的明确合并规则优先，规划端决定不得覆盖用户的明确合并指示。',
+        '- 只在本次冲突范围内依照下列规划端决定取舍；未涉及的有效改动仍须保留，不得扩大范围。',
+        '### 规划端决定（单独记录，绝不是用户原话）',
+        `选择：${plannerDecision.decision}`, `理由：${plannerDecision.reason}`,
+      ].join('\n')
+      : isSameIntentConflict
       ? [
         '冲突解决硬规则：',
         `- 合并结果必须同时保留本目的 ${intentId} 下两张冲突任务单（本单与已合入的那张单）的要求与有效改动，不得悄悄丢掉任一方的要求，也不得无故覆盖已合入单的改动。`,
         `- 若本目的 ${intentId} 的只读参考原话里写了怎么合（例如两边都保留或具体合并方式），必须严格照写；严禁借此新增需求或修改冲突文件以外的文件。`,
-        `- 若两张任务单对同一处的要求确实互相矛盾、且本目的 ${intentId} 的用户原话里又没说怎么合时，**不得只保留一边**，也不得提交单边覆盖的结果；请执行 \`git merge --abort\`（若处于合并中）保持工作区干净，并在结构化报告 \`blockers\` 中添加一条 \`kind: "task_conflict"\` 且 \`id: "${AUTO_RESOLVE_JOB_CONTRADICTION_CODE}"\` 的阻塞项（\`message\` 写明两张单的具体矛盾点、\`question\` 写明需用户决定的选项、\`resolution\` 留空字符串），让该目的进入「等你」由用户决定。`,
+        `- 若两张任务单对同一处的要求确实互相矛盾、且本目的 ${intentId} 的用户原话里又没说怎么合时，**不得只保留一边**，也不得提交单边覆盖的结果；请执行 \`git merge --abort\`（若处于合并中）保持工作区干净，并在结构化报告 \`blockers\` 中添加一条 \`kind: "task_conflict"\` 且 \`id: "${AUTO_RESOLVE_JOB_CONTRADICTION_CODE}"\` 的阻塞项（\`message\` 写明两张单的具体矛盾点、\`question\` 写明需用户决定的选项、\`resolution\` 留空字符串），交回决定方处理。${cfg.ownerDecisions === 'planner' ? '由规划端调用 codex_intent(action="decide", intent_id="' + intentId + '", decision="选择", reason="理由")，不得补造用户原话。' : '让该目的进入「等你」由用户决定。'}`,
       ].join('\n')
       : [
         '冲突解决硬规则：',
         '- 合并结果必须同时保留各方目的的要求（保留双方的改动意图），不得悄悄丢掉主线已合入对方目的的要求，也不得丢掉本目的的要求。',
         '- 若任何一方原话里写了怎么合（例如第 2 行写成 A+B、两边都保留等），必须严格照写。',
-        `- 若两边要求确实互相矛盾、且各方原话里又没说怎么合时，**不得只保留一边**，也不得提交单边覆盖的结果；请执行 \`git merge --abort\`（若处于合并中）保持工作区干净，并在结构化报告 \`blockers\` 中添加一条 \`kind: "task_conflict"\` 且 \`id: "${AUTO_RESOLVE_CONTRADICTION_CODE}"\` 的阻塞项（\`message\` 写明双方具体矛盾点、\`question\` 写明需用户决定的选项、\`resolution\` 留空字符串），让该目的进入「等你」由用户决定。`,
+        `- 若两边要求确实互相矛盾、且各方原话里又没说怎么合时，**不得只保留一边**，也不得提交单边覆盖的结果；请执行 \`git merge --abort\`（若处于合并中）保持工作区干净，并在结构化报告 \`blockers\` 中添加一条 \`kind: "task_conflict"\` 且 \`id: "${AUTO_RESOLVE_CONTRADICTION_CODE}"\` 的阻塞项（\`message\` 写明双方具体矛盾点、\`question\` 写明需用户决定的选项、\`resolution\` 留空字符串），交回决定方处理。${cfg.ownerDecisions === 'planner' ? '由规划端调用 codex_intent(action="decide", intent_id="' + intentId + '", decision="选择", reason="理由")，不得补造用户原话。' : '让该目的进入「等你」由用户决定。'}`,
       ].join('\n');
     const counterpartIdsText = counterparts.length ? ` 及对方目的 ${counterparts.map(c => c.id).join('、')}` : '';
     const diffBaseHint = verificationBase ? `git diff ${verificationBase}..HEAD` : 'git diff HEAD~1..HEAD';
@@ -12348,7 +12357,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         `${prevFailure ? 6 : 5}. 提交合并解决结果（\`git add\` 并 \`git commit\`），确保提交后工作区干净无残留冲突标记${commitContradictionTail}。`,
       ];
     const task = steps.join('\n');
-    const acceptance = isSameIntentConflict
+    const acceptance = plannerDecision
+      ? [`冲突文件（${filesText}）已按规划端决定“${plannerDecision.decision}”（理由：${plannerDecision.reason}）解决；用户明确合并指示优先，保留其余有效改动，无冲突标记、无越界修改`,
+        '仓库若有测试则已运行并通过，合并结果已提交且工作区干净']
+      : isSameIntentConflict
       ? [
         targetAlreadyMerged
           ? `已基于当前已合并 ${targetBranch} 的分支修正冲突文件（${filesText}），无冲突标记、无越界改动，同时保留本目的 ${intentId} 两张冲突任务单的有效改动并与本目的只读参考原话一致（原话写了合并方式则已照写；若两张单要求确实互相矛盾且原话未说明怎么合则未只保留一边，已以明确矛盾原因结束）`
@@ -12371,17 +12383,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const latestOwner = lastSuccessor(aliases, owner) ?? owner;
     const isSameIntent = kind === 'job_to_intent';
     const reason = contradictionReasonFor(kind);
-    const baseLabel = contradictionLabelFor(kind);
+    const plannerDecides = cfg.ownerDecisions === 'planner';
+    const baseLabel = plannerDecides ? '要求互相矛盾，等待规划端代为决定' : contradictionLabelFor(kind);
     const shown = cleanFiles.slice(0, 2);
     const fileSuffix = shown.length
       ? `（${shown.join('、')}${cleanFiles.length > shown.length ? ` 等 ${cleanFiles.length} 个` : ''}）`
       : '';
     const shortMsg = `${baseLabel}${fileSuffix}${detail ? `：${detail}` : ''}`;
     const filesText = cleanFiles.length ? cleanFiles.join('、') : '未知';
-    const fullLine = `目的 ${cid}（${intentBranch}）自动解冲突中止：${baseLabel}（冲突文件：${filesText}${detail ? `；详情：${detail}` : ''}），未保留单边结果，目的 ${cid} 已转为“等你”（waiting_user），请通知用户拍板。`;
+    const fullLine = `目的 ${cid}（${intentBranch}）自动解冲突中止：${baseLabel}（冲突文件：${filesText}${detail ? `；详情：${detail}` : ''}），未保留单边结果，目的 ${cid} ${plannerDecides ? `已受阻，请规划端调用 codex_intent(action="decide", intent_id="${cid}", decision="选择", reason="理由") 记录决定并重试，不得补造用户原话。` : '已转为“等你”（waiting_user），请通知用户拍板。'}`;
     mergeHealthStore.recordIntentMerge(latestOwner, entry, cid, intentBranch, {
       status: 'blocked',
-      reason,
+      reason: plannerDecides ? 'auto_resolve_planner_decision' : reason,
       files: cleanFiles,
       count: cleanFiles.length,
       message: shortMsg,
@@ -12459,7 +12472,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     files = [], sourceJobId = null, sourceSlotId = null, sourceCommit = null,
     conflictKey: explicitConflictKey = null,
     prevAttemptJob = null, prevFailure = '', signal = undefined, execAgent = null,
-    deliveredInReceipt = false,
+    deliveredInReceipt = false, plannerDecision = null,
   }) {
     const resolved = intentStore.resolve(owner, { aliases });
     const intentObj = resolved.intents.find(i => i.id === cid) ?? null;
@@ -12530,6 +12543,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           jobId: activeRec.active_job_id,
           failureReason: liveContradiction.detail || contradictionLabelFor(effectiveKind),
           quoteSnapshot,
+          ownerDecisions: cfg.ownerDecisions,
         });
         return await recordAutoResolveContradiction({
           owner,
@@ -12579,7 +12593,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       cleanFiles = sanitizeAutoResolveConflictFiles(existingRec.files);
     }
     if (existingRec?.status === 'contradictory') {
-      if (!hasQuoteSnapshotChanged(resolved.intents, existingRec.contradiction_quote_snapshot)) {
+      const decidedByPlanner = plannerDecision && cfg.ownerDecisions === 'planner';
+      if (!decidedByPlanner && !hasQuoteSnapshotChanged(resolved.intents, existingRec.contradiction_quote_snapshot)) {
         const effectiveKind = existingRec.kind || kind;
         const baseLabel = contradictionLabelFor(effectiveKind);
         const reason = contradictionReasonFor(effectiveKind);
@@ -12591,7 +12606,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           });
         }
         const shownFiles = cleanFiles.length ? cleanFiles.join('、') : '未知';
-        const waitLine = `目的 ${cid}（${intentBranch}）仍处于“等你”（${baseLabel}；冲突文件：${shownFiles}${detail ? `；详情：${detail}` : ''}），原话未新增补充前不再重复派单。`;
+        const waitLine = cfg.ownerDecisions === 'planner'
+          ? `目的 ${cid} 要求互相矛盾（${shownFiles}），等待规划端调用 codex_intent(action="decide", intent_id="${cid}", decision="选择", reason="理由")，不得补造用户原话。`
+          : `目的 ${cid}（${intentBranch}）仍处于“等你”（${baseLabel}；冲突文件：${shownFiles}${detail ? `；详情：${detail}` : ''}），原话未新增补充前不再重复派单。`;
         return {
           status: effectiveKind === 'job_to_intent' ? 'contradictory_jobs' : 'contradictory_intents',
           reason,
@@ -12605,11 +12622,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         convBranch: entry.branch,
         intentId: cid,
         conflictKey,
+        plannerDecision: decidedByPlanner ? plannerDecision : null,
       });
       const latestOwnerForReset = lastSuccessor(aliases, owner) ?? owner;
       mergeHealthStore.clearIntentMerge(latestOwnerForReset, entry.repo, cid, aliases.predecessors(latestOwnerForReset));
       existingRec = autoResolveStore.getConflict(entry.repo, entry.branch, cid, conflictKey);
     }
+    plannerDecision ??= cfg.ownerDecisions === 'planner' ? existingRec?.planner_decision : null;
     const currentAttempts = Number.isInteger(existingRec?.attempts) ? existingRec.attempts : 0;
     const totalAttempts = autoResolveStore.getTotalAttempts(entry.repo, entry.branch, cid);
     const lastFailure = (typeof prevFailure === 'string' && prevFailure.trim())
@@ -12777,6 +12796,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       verificationBase,
       counterpartIntents,
       conflictingJobs,
+      plannerDecision,
     });
 
     // M2 门禁前置检测：原话、冲突单任务书或 prevFailure 命中未脱敏凭据/私钥/redactLiterals/M2 规则时，禁止自动派单，目的转为“等你”。
@@ -12874,6 +12894,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         jobId: started.job_id,
         conflictKey,
         counterpartIntentIds: counterpartIntents.map(c => c.id),
+        plannerDecision,
       });
     };
 
@@ -12930,7 +12951,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     files = [], sourceJobId = null, sourceSlotId = null, sourceCommit = null,
     conflictKey = null,
     prevAttemptJob = null, prevFailure = '', signal = undefined, execAgent = null,
-    deliveredInReceipt = false,
+    deliveredInReceipt = false, plannerDecision = null,
   }) {
     const cid = canonicalIntentId(intentId);
     if (disposed || !cfg.worktree.perJob || !owner || !entry || entry.status !== 'open' || !cid || !intentBranch || !targetBranch) {
@@ -12939,6 +12960,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const cleanFiles = sanitizeAutoResolveConflictFiles(files);
     const filesText = cleanFiles.length ? cleanFiles.join('、') : '未知';
     const lockKey = `${realPathKey(entry.repo)}::${entry.branch}::${cid}`;
+    // A decision must run after any failure/notification callback, not return without retrying.
+    while (plannerDecision && inFlightAutoResolves.has(lockKey)) {
+      await inFlightAutoResolves.get(lockKey).catch(() => {});
+      if (disposed) return null;
+    }
     if (inFlightAutoResolves.has(lockKey)) {
       const activeRec = autoResolveStore.findActiveForIntent(entry.repo, entry.branch, cid);
       const attemptNum = activeRec?.active_attempt || activeRec?.attempts || 1;
@@ -12954,7 +12980,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       owner, entry, cid, intentBranch, kind, targetBranch,
       files, sourceJobId, sourceSlotId, sourceCommit, conflictKey,
       prevAttemptJob, prevFailure, signal, execAgent,
-      deliveredInReceipt,
+      deliveredInReceipt, plannerDecision,
     });
     inFlightAutoResolves.set(lockKey, run);
     try {
@@ -13034,6 +13060,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           jobId: job.job_id,
           failureReason: effectiveContradiction.detail || contradictionLabelFor(effectiveKind),
           quoteSnapshot,
+          ownerDecisions: cfg.ownerDecisions,
         });
         return await recordAutoResolveContradiction({
           owner,
@@ -14010,6 +14037,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     append: ['action', 'intent_id', 'source_utterance', 'quote'],
     drop: ['action', 'intent_id', 'source_utterance', 'quote'],
     relink: ['action', 'job_id', 'intent_id'],
+    decide: ['action', 'intent_id', 'decision', 'reason', 'conflict_key'],
     list: ['action'],
   };
 
@@ -14020,6 +14048,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       'append 向已有目的追加补充原话（含用户回答针对某目的的提问、以“目的 N …”补充具体取值/要求，或同一句话中同时作用于多个目的的共用说明，先 append 再带 intent_id 派单；只追加不改不删）；' +
       'drop 引用用户说“不做了”的原话将目的标为作废；' +
       'relink 把某个 job_id 改挂到另一个目的；' +
+      'decide 仅 ownerDecisions=planner 时用：为当前矛盾记录规划端选择 decision 和理由 reason，自动重试；绝不写入用户原话。' +
       'list 查看本对话各目的及按真实任务和合并事实算出的状态。' +
       '开新目的后把回执里的“记为目的 N：<tag>”回显在回复第一行。',
     presentCall: (a) => ({
@@ -14031,12 +14060,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['open', 'append', 'drop', 'relink', 'list'], description: '操作类型：open / append / drop / relink / list。' },
+        action: { type: 'string', enum: ['open', 'append', 'drop', 'relink', 'decide', 'list'], description: '操作类型：open / append / drop / relink / decide / list。' },
         source_utterance: { type: 'string', description: 'open/append/drop 可选：用户原话编号（如 u1、u2），默认最新一条用户发言 uN；若最新一条只是“好的/继续”等确认词，把 source_utterance 指回前面真正说明需求的那条 uN。' },
         quote: { type: 'string', description: 'open/append/drop 可选：必须是 source_utterance 原话的字面子串（仅做空白归一化比较），选最直接说出“要做什么+对什么”的原话片段；不传则取整句。' },
         tag: { type: 'string', description: '仅 open 可选：≤12 字短标签，必须是 quote 中按先后顺序出现的字（子序列），尽量覆盖动作和对象（避免“好的/继续/搞定”等纯语气词或空泛词）；不传则取 quote 前 12 字。' },
         depends_on: { type: 'array', items: { type: 'string' }, description: '仅 open 可选：前置依赖的已有目的 ID 列表（如 ["I1"]）。' },
-        intent_id: { type: 'string', description: 'append/drop/relink 必填：目的 ID（如 I1）。' },
+        intent_id: { type: 'string', description: 'append/drop/relink/decide 必填：目的 ID（如 I1）。' },
+        decision: { type: 'string', description: 'decide 必填：规划端选定的具体合并方式，单独记录，不是用户原话。' },
+        reason: { type: 'string', description: 'decide 必填：选择理由。' },
+        conflict_key: { type: 'string', description: 'decide 可选：存在多个矛盾时指定冲突键。' },
         job_id: { type: 'string', description: 'relink 必填：要改挂归属目的的 runner job_id。' },
       },
       required: ['action'],
@@ -14047,7 +14079,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (!owner || !stateDirectory) throw new Error('codex_intent: 需要当前会话 ID 和插件状态目录');
       const action = args?.action;
       if (!Object.hasOwn(INTENT_ACTION_PARAMS, action)) {
-        throw new Error('codex_intent: action 必须是 open、append、drop、relink 或 list。');
+        throw new Error('codex_intent: action 必须是 open、append、drop、relink、decide 或 list。');
       }
       const allowedKeys = INTENT_ACTION_PARAMS[action];
       const extraKeys = Object.keys(args ?? {}).filter((k) => !allowedKeys.includes(k));
@@ -14077,6 +14109,29 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return found;
       };
 
+      if (action === 'decide') {
+        if (cfg.ownerDecisions !== 'planner') throw new Error('codex_intent: decide 仅支持 ownerDecisions=planner。');
+        const cid = canonicalIntentId(args.intent_id);
+        const matches = autoResolveStore.findContradictoryForSession([owner, ...aliases.predecessors(owner)])
+          .filter(({ entry, conflict }) => entry.intent_id === cid && (!args.conflict_key || conflict.conflict_key === args.conflict_key));
+        if (matches.length !== 1) throw new Error('codex_intent: 需要唯一待决定矛盾；多个矛盾请指定 conflict_key。');
+        const { entry: arEntry, conflict } = matches[0];
+        const liveEntry = openWorktrees(owner).find(({ entry }) => entry.branch === arEntry.conv_branch && sameRealPath(entry.repo, arEntry.repo))?.entry;
+        if (!liveEntry) throw new Error('codex_intent: 找不到当前矛盾对应的工作区。');
+        const plannerDecision = intentStore.decide(owner, {
+          intent_id: cid, decision: args.decision, reason: args.reason,
+          repo: arEntry.repo, conflict_key: conflict.conflict_key, kind: conflict.kind,
+        }, { aliases });
+        const retry = await attemptAutoResolveConflict({
+          owner, entry: liveEntry,
+          intentId: cid, intentBranch: arEntry.intent_branch, kind: conflict.kind, targetBranch: conflict.target_branch,
+          files: conflict.files, sourceJobId: conflict.source_job_id, sourceSlotId: conflict.source_slot_id,
+          sourceCommit: conflict.source_commit, conflictKey: conflict.conflict_key,
+          plannerDecision, execAgent: exec?.agent, signal: exec?.signal, deliveredInReceipt: true,
+        });
+        return { status: 'ok', action, session_id: owner, intent_id: cid, planner_decision: plannerDecision,
+          echo: `规划端已代你决定：${plannerDecision.decision}（${plannerDecision.reason}）`, retry };
+      }
       if (action === 'open') {
         const utterance = await resolveUtterance(args.source_utterance);
         const intent = intentStore.open(owner, {

@@ -302,21 +302,34 @@ export function validateQuoteAgainstUtterance(utterance, quote) {
   if (!utterance || typeof utterance.text !== 'string' || !utterance.text.trim()) {
     throw new Error('codex_intent: 找不到对应的用户原话。');
   }
-  if (quote === undefined) return utterance.text.trim();
+  if (quote === undefined) return utterance.text;
   if (typeof quote !== 'string') {
     throw new Error('codex_intent: quote 必须是字符串。');
   }
-  const normUtterance = normalizeWhitespace(utterance.text);
+  // Map normalized characters back to the source span; never persist the caller's whitespace.
+  const spans = [];
+  let normUtterance = '';
+  for (const match of utterance.text.matchAll(/\s+|\S/g)) {
+    const char = /\s/.test(match[0]) ? ' ' : match[0];
+    normUtterance += char;
+    spans.push([match.index, match.index + match[0].length]);
+  }
+  const leading = normUtterance.startsWith(' ') ? 1 : 0;
+  normUtterance = normUtterance.trim();
   const normQuote = normalizeWhitespace(quote);
   if (!normQuote) {
     throw new Error('codex_intent: quote 不能为空。');
   }
-  if (!normUtterance.includes(normQuote)) {
+  const start = normUtterance.indexOf(normQuote);
+  if (start < 0) {
     throw new Error(
       `codex_intent: quote 不是用户原话 ${utterance.u} 的子串（仅做空白归一化比较），系统不允许改写用户原话。原话 ${utterance.u} 内容如下：\n${utterance.text}`,
     );
   }
-  return quote.trim();
+  const from = start === 0 ? 0 : spans[start + leading][0];
+  const end = start + normQuote.length;
+  const to = end === normUtterance.length ? utterance.text.length : spans[end + leading - 1][1];
+  return utterance.text.slice(from, to);
 }
 
 const INVALID_FILLER_INTENT_TAGS = new Set([
@@ -452,6 +465,7 @@ function cloneIntent(intent) {
     ...(intent.updated_at ? { updated_at: intent.updated_at } : {}),
     ...(inheritedState ? { inherited_state: inheritedState } : {}),
     ...(inheritedGeminiWrites.length ? { inherited_gemini_writes: inheritedGeminiWrites } : {}),
+    ...(Array.isArray(intent.planner_decisions) ? { planner_decisions: intent.planner_decisions.map(d => ({ ...d })) } : {}),
   };
 }
 
@@ -720,6 +734,21 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
     return { job_id: cleanJobId, intent_id: target.id, previous_intent_id: previous, intent: cloneIntent(target) };
   };
 
+  const decide = (sessionId, { intent_id, decision, reason, ...context } = {}, opts = {}) => {
+    if (typeof decision !== 'string' || !decision.trim() || typeof reason !== 'string' || !reason.trim()) {
+      throw new Error('codex_intent: 规划端决定必须填写 decision 和理由 reason。');
+    }
+    const data = read();
+    const entry = ensureEntry(data, sessionId, opts);
+    const target = entry.intents.find(i => i.id === canonicalIntentId(intent_id));
+    if (!target || target.lifecycle === 'dropped') throw new Error('codex_intent: 找不到可决定的目的。');
+    const record = { ...context, decision: decision.trim(), reason: reason.trim(), session: sessionId, at: new Date().toISOString() };
+    (target.planner_decisions ??= []).push(record);
+    target.updated_at = entry.updatedAt = record.at;
+    write(data);
+    return record;
+  };
+
   const inherit = (fromId, toId, {
     aliases,
     statesById = null,
@@ -746,43 +775,23 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
     };
     const snapOf = (id) => (snapshotById instanceof Map ? snapshotById.get(id) : snapshotById?.[id]) ?? null;
 
-    // Only carry forward unfinished, non-dropped intents (preserve verbatim quote and IDs).
-    const kept = [];
-    const excludedIds = new Set();
+    // Preserve the complete ledger, including terminal history and original numbering.
+    const kept = source.intents;
     let maxNum = source.max_intent_num ?? 0;
-    for (const item of source.intents) {
-      const n = intentNumber(item.id);
-      if (n !== null && n > maxNum) maxNum = n;
-      const st = stateOf(item.id);
-      if (item.lifecycle === 'dropped' || st === 'done' || st === 'dropped') {
-        excludedIds.add(item.id);
-        continue;
-      }
-      kept.push(item);
-    }
-
+    for (const item of kept) maxNum = Math.max(maxNum, intentNumber(item.id) ?? 0);
     const keptIds = new Set(kept.map((i) => i.id));
     const clonedIntents = kept.map((item) => {
       const cloned = cloneIntent(item);
-      // Tag inherited verbatim entries with their originating session so cross-session uN labels stay distinguishable.
-      cloned.verbatim = cloned.verbatim.map((v) => ({
-        ...v,
-        session: v.session || fromId,
-      }));
-      // Drop already-finished/dropped dependencies so inherited intents aren't falsely trapped in queued.
-      cloned.depends_on = cloned.depends_on.filter((depId) => !excludedIds.has(depId) && keptIds.has(depId));
+      cloned.verbatim = cloned.verbatim.map((v) => ({ ...v, session: v.session || fromId }));
       const snap = snapOf(item.id);
       if (mode === 'derive') {
         const geminiWrites = cloneGeminiWrites(snap?.gemini_writes ?? cloned.inherited_gemini_writes);
         if (geminiWrites.length) cloned.inherited_gemini_writes = geminiWrites;
       }
-      if (mode === 'derive' && snap && snap.state && snap.state !== 'done' && snap.state !== 'dropped') {
+      const state = stateOf(item.id);
+      if (state) {
         cloned.inherited_state = cloneInheritedState({
-          state: snap.state,
-          state_label: snap.state_label,
-          reason: snap.reason,
-          job_counts: snap.job_counts,
-          from_session_id: fromId,
+          ...snap, state, from_session_id: fromId,
         });
       }
       return cloned;
@@ -829,6 +838,7 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
     append,
     drop,
     relink,
+    decide,
     inherit,
   };
 }
@@ -935,7 +945,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   const beginAttempt = ({
     sessionId, repo, convBranch, intentId, intentBranch, kind = 'intent_to_main',
     files = [], targetBranch = '', sourceJobId = null, sourceSlotId = null, sourceCommit = null,
-    initialBase = null, jobId, conflictKey: explicitKey = null, counterpartIntentIds = null,
+    initialBase = null, jobId, conflictKey: explicitKey = null, counterpartIntentIds = null, plannerDecision = null,
   }) => {
     const cid = canonicalIntentId(intentId);
     const key = entryKey(repo, convBranch, cid);
@@ -981,6 +991,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
       active_attempt: attempts,
       active_job_id: jobId,
       status: 'resolving',
+      planner_decision: plannerDecision ?? prev?.planner_decision ?? null,
       last_failure: prev?.last_failure ?? '',
       job_ids: prevJobIds.includes(jobId) ? prevJobIds : [...prevJobIds, jobId],
       notified_at: prev?.notified_at ?? null,
@@ -1167,7 +1178,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   const markContradictory = ({
     sessionId, repo, convBranch, intentId, intentBranch, kind = 'intent_to_main',
     files = [], targetBranch = '', failureReason = '', sourceJobId = null, sourceSlotId = null,
-    sourceCommit = null, conflictKey: explicitKey = null, jobId = null, quoteSnapshot = null,
+    sourceCommit = null, conflictKey: explicitKey = null, jobId = null, quoteSnapshot = null, ownerDecisions = 'owner',
   }) => {
     const cid = canonicalIntentId(intentId);
     const key = entryKey(repo, convBranch, cid);
@@ -1221,6 +1232,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
       active_attempt: Number.isInteger(prev?.active_attempt) ? prev.active_attempt : (jobId ? 1 : 0),
       active_job_id: null,
       status: 'contradictory',
+      decision_owner: ownerDecisions,
       last_failure: typeof failureReason === 'string' && failureReason.trim()
         ? failureReason.trim()
         : (prev?.last_failure || defaultContradictionReason),
@@ -1272,7 +1284,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     return new Set(Object.keys(data.closed_contradiction_jobs || {}));
   };
 
-  const resetContradiction = ({ repo, convBranch, intentId, conflictKey = null }) => {
+  const resetContradiction = ({ repo, convBranch, intentId, conflictKey = null, plannerDecision = null }) => {
     const cid = canonicalIntentId(intentId);
     const key = entryKey(repo, convBranch, cid);
     if (!key) return false;
@@ -1294,6 +1306,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
         active_attempt: 0,
         active_job_id: null,
         status: 'reset',
+        planner_decision: plannerDecision,
         last_failure: '',
         notified_at: null,
         contradiction_quote_snapshot: null,
@@ -1629,7 +1642,8 @@ export function computeIntentState(intent, facts = {}) {
   const hasUserOnlyMergeBlock = activeMergeIssues.some(isUserOnlyMergeIssue);
   const hasUnansweredQuestions = Array.isArray(facts.unansweredQuestions) && facts.unansweredQuestions.length > 0;
   const autoResolve = facts.autoResolve && typeof facts.autoResolve === 'object' ? facts.autoResolve : null;
-  const hasAutoResolveContradictory = autoResolve?.status === 'contradictory';
+  const plannerPending = autoResolve?.status === 'contradictory' && autoResolve.decision_owner === 'planner';
+  const hasAutoResolveContradictory = autoResolve?.status === 'contradictory' && !plannerPending;
   const hasAutoResolveExhausted = autoResolve?.status === 'exhausted';
   const hasAutoResolveResolving = autoResolve?.status === 'resolving';
 
@@ -1673,7 +1687,7 @@ export function computeIntentState(intent, facts = {}) {
   }
 
   // 3. blocked (受阻)
-  if (hasAutoResolveResolving || hasUnsupersededFailure || hasTwoConsecutiveNeedsChanges || hasUnsupersededInvalid || hasUnsupersededCommitError || activeMergeIssues.length > 0) {
+  if (plannerPending || hasAutoResolveResolving || hasUnsupersededFailure || hasTwoConsecutiveNeedsChanges || hasUnsupersededInvalid || hasUnsupersededCommitError || activeMergeIssues.length > 0) {
     const attempt = Number(autoResolve?.attempt);
     const label = hasAutoResolveResolving
       ? (Number.isInteger(attempt) && attempt >= 1
@@ -1681,7 +1695,9 @@ export function computeIntentState(intent, facts = {}) {
         : '受阻（自动解冲突中）')
       : INTENT_STATE_LABELS.blocked;
     let reason = '';
-    if (hasAutoResolveResolving) {
+    if (plannerPending) {
+      reason = '要求互相矛盾，等待规划端代为决定';
+    } else if (hasAutoResolveResolving) {
       const files = Array.isArray(autoResolve?.files) ? autoResolve.files.filter((f) => typeof f === 'string' && f.trim()) : [];
       const fileSuffix = files.length ? `（${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个` : ''}）` : '';
       reason = shortIntentReason(
@@ -1741,7 +1757,7 @@ export function computeIntentState(intent, facts = {}) {
   }
   if (activeLineageCount === 0) {
     const inherited = cloneInheritedState(intent?.inherited_state);
-    if (inherited && Object.hasOwn(INTENT_STATE_LABELS, inherited.state) && inherited.state !== 'done' && inherited.state !== 'dropped') {
+    if (inherited && Object.hasOwn(INTENT_STATE_LABELS, inherited.state) && inherited.state !== 'dropped') {
       return attachWarnings({
         state: inherited.state,
         state_label: INTENT_STATE_LABELS[inherited.state],
@@ -2059,14 +2075,20 @@ async function listInheritedJobs(conductor, inheritedFrom, predecessors, inherit
 }
 
 export function formatInheritedIntentsSection(intents, { mode = 'handover', fallbackNotice = '' } = {}) {
-  const list = (Array.isArray(intents) ? intents : []).filter((i) => i && typeof i === 'object' &&
-    i.state !== 'done' && i.state !== 'dropped' && i.lifecycle !== 'dropped' &&
-    i.inherited_state?.state !== 'done' && i.inherited_state?.state !== 'dropped');
-  if (!list.length) return [];
+  const all = (Array.isArray(intents) ? intents : []).filter((i) => i && typeof i === 'object');
+  const terminal = (i) => ['done', 'dropped'].includes(i.state ?? i.inherited_state?.state) || i.lifecycle === 'dropped';
+  const list = all.filter((i) => !terminal(i));
+  const history = all.filter(terminal);
+  if (!all.length) return [];
   const lead = mode === 'derive'
     ? '以下未完成、未作废的目的已从原对话继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。'
     : '以下未完成、未作废的目的已随交接继承到本会话（编号、状态、用户原话逐字保留，已派出的任务仍归属原目的）。沿用以下 `intent_id`，不要对已继承的目的重复 `codex_intent(action="open")`，也不要改写用户原话；实时状态可用 `codex_intent(action="list")` 查看。';
-  const lines = ['## 继承的目的清单（未完成、未作废）', lead];
+  const lines = ['## 继承的目的清单', '完整目的账本已继承，编号、标签、全部原话和来源保留；已完成目的可继续按原编号追加。'];
+  for (const [state, label] of [['done', '已完成'], ['dropped', '已作废']]) {
+    const items = history.filter(i => (i.lifecycle === 'dropped' ? 'dropped' : i.state ?? i.inherited_state?.state) === state);
+    if (items.length) lines.push(`${label}：${items.map(i => `${i.id}｜${i.tag}`).join('；')}`);
+  }
+  if (list.length) lines.push('', '### 待续（未完成、未作废）', lead);
   if (typeof fallbackNotice === 'string' && fallbackNotice.trim()) {
     lines.push('', fallbackNotice.trim());
   }
@@ -2481,6 +2503,7 @@ export async function buildSessionIntents({
       autoResolveByIntent.set(iid, {
         status: 'contradictory',
         kind: contradictoryRec.kind || 'intent_to_main',
+        decision_owner: contradictoryRec.decision_owner,
         attempt: contradictoryRec.attempts ?? 1,
         files: contradictoryRec.files ?? [],
         last_failure: contradictoryRec.last_failure ?? '',
@@ -2653,6 +2676,10 @@ export async function buildSessionIntents({
         state: c.state,
         state_label: c.state_label,
         ...(c.reason ? { reason: c.reason } : {}),
+        ...(intent.planner_decisions?.length ? {
+          planner_decisions: intent.planner_decisions.map(d => ({ ...d })),
+          reason: `${c.reason ? `${c.reason}；` : ''}规划端已代你决定：${intent.planner_decisions.at(-1).decision}（${intent.planner_decisions.at(-1).reason}）`,
+        } : {}),
         ...(Array.isArray(c.warnings) && c.warnings.length ? { warnings: c.warnings } : {}),
         verbatim: intent.verbatim.map(cloneVerbatimEntry).filter(Boolean),
         depends_on: [...intent.depends_on],

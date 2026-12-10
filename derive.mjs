@@ -220,7 +220,7 @@ export async function deriveSession({
     purposeError = String(error?.message ?? error);
   }
 
-  // Inherit unfinished, non-dropped intents from parent session without mutating or freezing parent.
+  // Inherit the complete intent ledger without mutating or freezing the parent.
   let inheritedIntents = [];
   const effectiveIntentStore = intentStore ?? (stateDirectory ? createIntentStore(stateDirectory) : null);
   if (effectiveIntentStore) {
@@ -243,7 +243,7 @@ export async function deriveSession({
       if (Array.isArray(snap?.intents) && snap.intents.length > 0) {
         const statesById = new Map(snap.intents.map((i) => [i.id, i.state]));
         const snapshotById = new Map(snap.intents.map((i) => [i.id, i]));
-        const keptSnapshots = snap.intents.filter((i) => i.state !== 'done' && i.state !== 'dropped');
+        const keptSnapshots = snap.intents;
         const inheritedJobIds = [];
         const inheritedJobLinks = {};
         for (const item of keptSnapshots) {

@@ -463,11 +463,11 @@ test('F3: handOver includes inherited intents checklist with fallback "状态未
   assert.equal(res.steps.intents, 'inherited');
   assert.equal(delivered.length, 1);
   const briefText = delivered[0].content[0].text;
-  assert.match(briefText, /## 继承的目的清单（未完成、未作废）/, 'handover brief must still include inherited intents section when buildSessionIntents throws');
+  assert.match(briefText, /## 继承的目的清单/, 'handover brief must still include inherited intents section when buildSessionIntents throws');
   assert.ok(briefText.includes('I1｜安装配置'), `brief must include I1, got:\n${briefText}`);
   assert.ok(briefText.includes('全部帮我安装配置好'), 'brief must preserve verbatim quote');
   assert.ok(briefText.includes('状态：状态未知'), `brief must label unknown state as "状态未知", got:\n${briefText}`);
-  assert.ok(!briefText.includes('I2｜旧功能'), 'dropped intent must not appear in fallback checklist');
+  assert.ok(briefText.includes('I2｜旧功能'), 'dropped intent must appear in compact history');
 
   // Verify formatInheritedIntentsSection fallback label directly
   const formatted = formatInheritedIntentsSection([{ id: 'I9', tag: '无状态项', verbatim: [{ u: 'u1', quote: '原话内容' }] }]).join('\n');
