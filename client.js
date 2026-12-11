@@ -2514,6 +2514,7 @@ window.__ModuleLoader__.load({
         }
         const controller = new AbortController();
         let timer;
+        let reading = false;
         const clearPending = () => {
           if (timer !== undefined) clearTimeout(timer);
           timer = undefined;
@@ -2524,11 +2525,12 @@ window.__ModuleLoader__.load({
         };
         async function read() {
           clearPending();
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || reading) return;
           if (!selftest && globalThis.document?.hidden) {
             schedule();
             return;
           }
+          reading = true;
           try {
             if (selftest) {
               const value = await selftest.read(`/session/intents?session_id=${encodeURIComponent(sessionId)}`, controller.signal);
@@ -2553,8 +2555,10 @@ window.__ModuleLoader__.load({
             }
           } catch (_) {
             if (!controller.signal.aborted) setData({ sessionId, intents: [], settled: Boolean(selftest) });
+          } finally {
+            reading = false;
+            schedule();
           }
-          schedule();
         }
         const doc = globalThis.document;
         const onVisibilityChange = () => {

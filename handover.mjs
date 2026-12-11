@@ -1037,16 +1037,19 @@ export async function handOver(ctx, deps, request) {
       error: `撤回保护计数 ${invalidCounts.join('、')} 无效；请核对后显式使用 force: true。` });
     // 继任会话交接后已经开工（交接单那一回合不算）时，撤回会让两个会话并行推进同一件事；默认拒绝，force 才执行。
     // 交接自身的自动回滚（rollback）只可能撞上交接单那一回合还在跑，不算开工。
-    let newTurns = 0, successorRunning = false;
+    let newTurns = 0, successorRunning = false, successor;
     if (deps.archivedRecovery) {
       // 与 unlink 之间不等待外部调用，重新确认整条链的归档和运行状态。
       const blocked = archivedSuccessorBlocker(ctx, aliases, from);
       if (blocked) return refuse('successor_unavailable', { successor: blocked });
+      successor = ctx.get('agents')?.get(to);
     } else try {
-      const agent = await agentOf(to);
-      newTurns = Math.max(0, logCounts(agent.session?.log).turns - (link.toTurns ?? 0) - (link.delivered === false ? 0 : 1));
-      successorRunning = agent.status === 'running' && !request.rollback;
-    } catch {} // 继任会话已不存在：不会并行。
+      successor = await agentOf(to);
+      newTurns = Math.max(0, logCounts(successor.session?.log).turns - (link.toTurns ?? 0) - (link.delivered === false ? 0 : 1));
+      successorRunning = successor.status === 'running' && !request.rollback;
+    } catch (error) {
+      if (error.code !== 'session/not-found') return refuse('successor_unavailable', { error: error.message });
+    }
     if (newTurns > 0 || successorRunning) {
       if (!request.force) {
         return refuse('successor_active', { status: 'rejected', newTurns, successorRunning,
@@ -1054,22 +1057,26 @@ export async function handOver(ctx, deps, request) {
       }
       result.warning = 'parallel_sessions';
     }
+    try {
+      const goal = successor && goals?.get(successor);
+      if (goal?.phase === 'active') {
+        goals.pause(successor, ref(goal));
+        result.steps.successorGoal = 'paused';
+      } else result.steps.successorGoal = goal ? `unchanged_${goal.phase}` : 'none';
+    } catch (error) {
+      return refuse('successor_unavailable', { error: error.message });
+    }
     aliases.unlink(from, to);
     result.status = 'reverted';
     result.steps.alias = 'removed';
-    // 回到原会话：暂停后继的目标、恢复原会话被暂停的目标；后继交接后派出的任务仍归后继。
-    for (const [id, key, want] of [[to, 'successorGoal', 'pause'], [from, 'predecessorGoal', 'resume']]) {
-      try {
-        const agent = await agentOf(id);
-        const goal = goals?.get(agent);
-        if (want === 'pause' && goal?.phase === 'active') { goals.pause(agent, ref(goal)); result.steps[key] = 'paused'; }
-        // 只恢复这次交接自己暂停的那个目标；用户暂停的不动（旧链接没有 goalPaused，照旧恢复）。
-        else if (want === 'resume' && (!request.rollback || allowed(agent)) && goal?.phase === 'paused' && (!Object.hasOwn(link, 'goalPaused') || link.goalPaused === goal.id)) {
-          goals.resume(agent, ref(goal)); result.steps[key] = 'resumed';
-        }
-        else result.steps[key] = goal ? `unchanged_${goal.phase}` : 'none';
-      } catch (error) { result.steps[key] = `failed: ${error.message}`; }
-    }
+    try {
+      const agent = await agentOf(from);
+      const goal = goals?.get(agent);
+      if ((!request.rollback || allowed(agent)) && goal?.phase === 'paused' && (!Object.hasOwn(link, 'goalPaused') || link.goalPaused === goal.id)) {
+        goals.resume(agent, ref(goal));
+        result.steps.predecessorGoal = 'resumed';
+      } else result.steps.predecessorGoal = goal ? `unchanged_${goal.phase}` : 'none';
+    } catch (error) { result.steps.predecessorGoal = `failed: ${error.message}`; }
     Object.assign(result.steps, await removeFromWorkspace(workspaces(), link, to));
     // 交接时挪给继任会话的 LoopX 绑定，撤回时挪回原会话。
     if (link.loopx && loopx) {

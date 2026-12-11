@@ -21,6 +21,18 @@ function makeTempDir(prefix) {
   return mkdtempSync(path.join(tmpdir(), prefix));
 }
 
+test('audit271: unknown ahead count retains merge issue', async (context) => {
+  const stateDirectory = makeTempDir('conductor-count-');
+  context.after(() => rmSync(stateDirectory, { recursive: true, force: true }));
+  writeFileSync(path.join(stateDirectory, 'session-worktrees.json'), JSON.stringify({
+    'session-check::repo': { status: 'open', repo: stateDirectory, branch: 'conv/missing', base_branch: 'main',
+      last_merge: { status: 'blocked', reason: 'checkout_dirty_overlap' } },
+  }));
+  const overview = await buildWorkspaceOverview({ stateDirectory, dshHome: stateDirectory });
+  const row = overview.projects[0].conversations[0];
+  assert.deepEqual([row.unmerged_commits, row.merge_health.status], [null, 'blocked']);
+});
+
 function initGitRepo(dir) {
   mkdirSync(dir, { recursive: true });
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
