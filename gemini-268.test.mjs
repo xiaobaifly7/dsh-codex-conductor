@@ -6,6 +6,8 @@ import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, rmSy
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { geminiWrite, leaseAgyAccount, LEASE } from './gemini.mjs';
 
 const cfg = { command: 'fake-agy', model: 'fake', timeoutSeconds: 30, taskBriefGuard: 'off' };
@@ -30,6 +32,47 @@ function done(child, code = 0) {
   child.stderr.end();
   child.emit('close', code);
 }
+
+test('271 A1: late taskkill failure releases output only after tree confirmation', { skip: process.platform !== 'win32' }, async (ctx) => {
+  ctx.mock.timers.enable({ apis: ['setTimeout'] });
+  const handles = [];
+  const mock = ctx.mock.method(childProcess, 'spawn', () => {
+    const handle = new EventEmitter();
+    handles.push(handle);
+    return handle;
+  });
+  syncBuiltinESMExports();
+  ctx.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  const harness = fixture(ctx);
+  const controller = new AbortController();
+  const pending = geminiWrite(cfg, args(harness.cwd), conductor, { ...harness.options, signal: controller.signal }, harness.launch);
+  await new Promise(setImmediate);
+  const child = harness.children[0];
+  child.pid = 2147483646;
+  const output = path.join(harness.cwd, 'chapter.md');
+  writeFileSync(output, 'partial');
+  controller.abort();
+  done(child, 1);
+  handles[0].emit('close', 128);
+  ctx.mock.timers.tick(5000);
+  const receipt = await pending;
+  assert.equal(receipt.cleanup_pending, true);
+  assert.equal(readFileSync(output, 'utf8'), 'partial');
+  assert.equal(handles.length, 2);
+  handles[1].emit('close', 2);
+  ctx.mock.timers.tick(5000);
+  handles[2].emit('close', 1);
+  ctx.mock.timers.tick(60000);
+  assert.equal(readFileSync(output, 'utf8'), 'partial');
+  handles[3].emit('close', 0);
+  assert.equal(await receipt.cleanup_done, true);
+  assert.equal(receipt.rolled_back, true);
+  const next = geminiWrite(cfg, args(harness.cwd), conductor, harness.options, harness.launch);
+  await new Promise(setImmediate);
+  assert.equal(harness.children.length, 2);
+  done(harness.children[1], 1);
+  await next;
+});
 
 test('268: overlapping real output paths cannot erase a completed writer', async (t) => {
   const h = fixture(t);

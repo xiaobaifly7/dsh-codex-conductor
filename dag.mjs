@@ -481,7 +481,8 @@ export function isVerifyJobCleanPass(verifyJob, sourceJob, { hasActiveAutoResolv
 }
 
 export function classifyDispatchError(message) {
-  const text = String(message ?? '');
+  if (message?.code === 'GEMINI_QUOTA_5H') return 'capacity_or_lock';
+  const text = String(message?.message ?? message ?? '');
   if (/codex_review|待收尾|未验收|层未验收|SPECULATIVE_DEPTH|needs_changes|收尾护栏|验收前|尚未验收/.test(text)) {
     return 'closeout_guard';
   }
@@ -789,7 +790,7 @@ export function applyVerificationSettled(dag, nodeId, verifyJob, sourceJob, {
   // M4a / M4c：终态（cancelled / passed）、已 failed 或已记 needs_changes 的节点绝不被核验单覆盖
   if (node.state === 'cancelled') return { changed: false, ignored: 'terminal_cancelled' };
   if (node.state === 'passed') return { changed: false, ignored: 'already_passed' };
-  if (node.reviewed_status === 'needs_changes' || sourceJob?.verification_status === 'needs_changes') {
+  if (node.reviewed_status === 'needs_changes') {
     return { changed: false, ignored: 'review_needs_changes' };
   }
   if (node.state === 'failed') return { changed: false, ignored: 'node_already_failed' };
@@ -799,6 +800,13 @@ export function applyVerificationSettled(dag, nodeId, verifyJob, sourceJob, {
   }
   if (node.verify_job_id && verifyJob?.job_id && node.verify_job_id !== verifyJob.job_id) {
     return { changed: false, ignored: 'stale_verification' };
+  }
+  if (!sourceJob || (sourceJob.execution_status ?? sourceJob.status) === 'unknown') {
+    return { changed: false, ignored: 'source_unavailable' };
+  }
+  if (sourceJob.job_id && sourceJob.job_id === node.active_job_id &&
+      ['verified', 'accepted_deviations', 'needs_changes'].includes(sourceJob.verification_status)) {
+    return applyReviewRecorded(dag, sourceJob.job_id, sourceJob.verification_status, { hasActiveAutoResolve, hasWorktreeConflict, now });
   }
   if (verifyJob?.job_id) node.verify_job_id = verifyJob.job_id;
   node.updated_at = now;
@@ -981,6 +989,11 @@ export function applyResumeDag(dag, nodeIds = null, { now = Date.now() } = {}) {
     : dag.nodes;
 
   for (const node of targets) {
+    if (node.state === 'ready' && node.retry_at) {
+      delete node.retry_at;
+      resumed.push(node.id);
+      continue;
+    }
     if (node.state !== 'paused') continue;
     if (String(node.blocked_reason ?? '').startsWith('upstream_failed:') ||
         String(node.blocked_reason ?? '').startsWith('upstream_cancelled:')) {

@@ -754,7 +754,53 @@ test('R6 (§4.1 #6): upstream write node defaults to force_high_risk (no riskTie
 // §4.2 丢单 / 卡死风险（R7–R12）反例测试
 // ============================================================================
 
-test('R7 (§4.2 #1): offline completion during restart is recovered by reconcileDags and dispatches downstream B', async () => {
+test('271 A2: stop during DAG preflight pauses the claimed node', async (ctx) => {
+  const agent = makeAgent();
+  const stateDir = mkdtempSync(path.join(rootTmp, 'claim-'));
+  const file = path.join(stateDir, 'dags', `${agent.id}.json`);
+  const harness = makeHarness({ agents: [agent], stateDir, onList() {
+    if (!existsSync(file) || agent.session.log.length) return;
+    if (JSON.parse(readFileSync(file, 'utf8')).active?.nodes[1]?.state === 'dispatching') {
+      agent.session.log.push({ type: 'turn/end', time: Date.now() + 50, data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+    }
+  } });
+  ctx.after(harness.dispose);
+  const sub = await harness.tools.codex_dag.execute({ action: 'submit', nodes: [
+    { id: 'A', task: '执行只读前期检查任务并汇报结论', acceptance, write: false },
+    { id: 'B', depends_on: ['A'], task: '执行下游检查并汇报结论', acceptance, write: false },
+  ] }, { agent });
+  await harness.finishJob(sub.dispatched[0].job_id);
+  assert.equal(agent.session.log.length, 1);
+  assert.equal(harness.starts.length, 1);
+  const { active } = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(active.paused_reason, 'user_stopped');
+  assert.equal(active.nodes[1].state, 'ready');
+  assert.equal(active.nodes[1].dispatch_token, null);
+});
+
+test('271 A3: Gemini 5h quota defers DAG until reset', async (ctx) => {
+  const agent = makeAgent();
+  const accountPool = path.join(rootTmp, 'quota.json');
+  const reset = Date.now() + 3600000;
+  writeJsonAtomic(accountPool, { accounts: [{ enabled: true, systemHome: true,
+    quotas: { google: { remainingFraction: 0, resetTime: new Date(reset).toISOString() } } }] });
+  const harness = makeHarness({ agents: [agent], config: { defaultEngine: 'gemini', lockEngine: true,
+    gemini: { command: 'C:\\tools\\agy.exe', accountPool } } });
+  ctx.after(harness.dispose);
+  const sub = await harness.tools.codex_dag.execute({ action: 'submit', nodes: [
+    { id: 'A', task: '执行只读检查任务并汇报结论', acceptance, write: false },
+  ] }, { agent });
+  assert.match(sub.summary, /A \| ready .*capacity_or_lock/);
+  assert.equal(harness.starts.length, 0);
+  writeJsonAtomic(accountPool, { accounts: [{ enabled: true, systemHome: true }] });
+  await harness.emitAgentCreated(agent);
+  assert.equal(harness.starts.length, 0);
+  ctx.mock.method(Date, 'now', () => reset + 1);
+  await harness.emitAgentCreated(agent);
+  assert.equal(harness.starts.length, 1);
+});
+
+function offlineVerification() {
   const sharedStateDir = mkdtempSync(path.join(rootTmp, 'r7-state-'));
   const agent = makeAgent('r7-session');
 
@@ -790,7 +836,46 @@ test('R7 (§4.2 #1): offline completion during restart is recovered by reconcile
     },
   ];
 
-  const h = makeHarness({ stateDir: sharedStateDir, agents: [agent], preSeedJobs });
+  return { stateDir: sharedStateDir, agents: [agent], preSeedJobs };
+}
+
+test('271 A4: source bridge error leaves verification retryable', async (ctx) => {
+  const setup = offlineVerification();
+  let offline = true;
+  const harness = makeHarness({ ...setup, onStatus(id) {
+    if (offline && id === 'JOB-A') return { error_kind: 'bridge_error' };
+  } });
+  ctx.after(harness.dispose);
+  const [agent] = setup.agents;
+  await harness.emitAgentCreated(agent);
+  const status = () => harness.tools.codex_dag.execute({ action: 'status' }, { agent });
+  assert.match((await status()).summary, /A \| verifying/);
+  offline = false;
+  await harness.emitAgentCreated(agent);
+  assert.match((await status()).summary, /A \| passed/);
+  assert.equal(harness.starts.length, 1);
+});
+
+for (const verdict of ['needs_changes', 'verified', 'accepted_deviations']) {
+  test(`271 A5: replay ${verdict} before stale verification`, async (ctx) => {
+    const setup = offlineVerification();
+    setup.preSeedJobs[0].verification_status = verdict;
+    setup.preSeedJobs[1].structured.criteria[0].status = 'not_met';
+    const harness = makeHarness(setup);
+    ctx.after(harness.dispose);
+    const [agent] = setup.agents;
+    await harness.emitAgentCreated(agent);
+    const { active } = JSON.parse(readFileSync(path.join(setup.stateDir, 'dags', `${agent.id}.json`), 'utf8'));
+    assert.equal(active.nodes[0].reviewed_status, verdict);
+    assert.equal(active.nodes[0].state, verdict === 'needs_changes' ? 'failed' : 'passed');
+    assert.equal(harness.starts.length, verdict === 'needs_changes' ? 0 : 1);
+  });
+}
+
+test('R7 (§4.2 #1): offline completion during restart is recovered by reconcileDags and dispatches downstream B', async () => {
+  const setup = offlineVerification();
+  const [agent] = setup.agents;
+  const h = makeHarness(setup);
   try {
     // 等待启动对账 Promise 完成
     await new Promise(r => setTimeout(r, 80));

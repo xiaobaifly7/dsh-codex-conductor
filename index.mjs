@@ -28,7 +28,7 @@ const { runtimeIdentity, loadedRecord, pidReused, registerRuntimeTool, queryWith
   REPEAT_FAILURE_DEFAULTS, validRepeatFailureField } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
 const { registerResumeRequests, registerAutoWake, createRestartQueueGuard, sendSessionMessage } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
 const { geminiWrite } = await import(new URL(`./gemini.mjs${reloadQuery}`, import.meta.url));
-const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, geminiQuotaCap, formatQuotaCapLine, codexQuotaUntil } =
+const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, geminiQuotaCap, quotaOptions, formatQuotaCapLine, codexQuotaUntil } =
   await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
 const { prepareReview, reviewRejection, reviewSkeleton, reviewTargets, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince, NO_PRODUCT_CLOSEOUT,
@@ -619,8 +619,7 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
       if (timeout > MAX_TASK_TIMEOUT_SECONDS) throw new Error(`timeout_seconds: 当前配置已超过 ${MAX_TASK_TIMEOUT_SECONDS} 秒，不能调小现有执行上限`);
     }
     const argv = ['start', '--cwd', cwd];
-    // Codex 额度用完改派 Gemini 的单，执行端锁定为 Codex 时也按 Gemini 起。
-    const engine = args.quota_takeover ? 'gemini' : runEngine(args, cfg, Boolean(context?.verification_of));
+    const engine = runEngine(args, cfg, Boolean(context?.verification_of));
     const repeat = cfg.repeatFailureGuard ?? REPEAT_FAILURE_DEFAULTS;
     argv.push('--repeat-guard', repeat.enabled ? 'on' : 'off', '--repeat-min-seconds', String(repeat.minSeconds),
       '--repeat-failures', String(repeat.failures), '--repeat-window-hours', String(repeat.windowHours));
@@ -661,7 +660,9 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
       ignore: cfg.ignoreChanges ?? [], fixed: cfg.executorPromptFile ? plannerPrompt(cfg.executorPromptFile) : '', mustVerify: args.must_verify,
       expectBlocked: args.expect_blocked, verification: Boolean(context?.verification_of), evidenceAvailable: engine !== 'gemini' || (hostAccess === true && args.write === true) });
     if (context !== undefined) argv.push('--context-json');
-    return run(cfg, argv, { stdin: context === undefined ? prompt : JSON.stringify({ prompt, context }), signal, timeoutMs: BRIDGE_TIMEOUT_MS });
+    const stdin = context === undefined ? prompt : JSON.stringify({ prompt, context });
+    hooks?.onStartAttempted?.();
+    return run(cfg, argv, { stdin, signal, timeoutMs: BRIDGE_TIMEOUT_MS });
   }
 
   async function cancel(jobId, signal) {
@@ -4179,7 +4180,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const { job_id: parent, context, task_options: options, sandbox } = source;
     if (disposed || !cfg.gemini?.command || cfg.geminiFallback === false || source.status !== 'failed' ||
         source.error_kind === 'model_refused' || source.fallback_safe !== true || jobEngine(source) !== 'codex' || !parent || !context?.owner ||
-        !owns(exec?.agent?.id, context.owner) || !automaticJobAllowed(exec.agent, source)) return;
+        context.fallback_of || !owns(exec?.agent?.id, context.owner) || !automaticJobAllowed(exec.agent, source)) return;
+    if (cfg.lockEngine) {
+      const error = '引擎已锁定，未启动自动接替任务。';
+      return { receipt: { error }, line: error };
+    }
     if (fallbacks.has(parent)) return fallbacks.get(parent);
     const attempt = (async () => {
       try {
@@ -4203,8 +4208,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }, { agent }, continuation, context.task, context.verification_of, undefined, fallbackRouting, { parent: source, fallbackOf: parent, automaticSource: source });
         if (!child.job_id || unknownState(child)) throw new Error(errorText(child.error ?? child.error_kind ?? child.status));
         if (child.error_kind === 'worker_start_failed') {
-          return { receipt: { job_id: child.job_id, engine: 'gemini', status: child.status },
-            line: `Gemini 接替任务 ${child.job_id} 未启动：${errorText(child.error)}。可重新查询原任务触发接替。` };
+          return { receipt: { job_id: child.job_id, engine: jobEngine(child), status: child.status },
+            line: `${engineName(jobEngine(child))} 接替任务 ${child.job_id} 未启动：${errorText(child.error)}。可重新查询原任务触发接替。` };
         }
         if (cfg.dagDispatch.enabled && !disposed) {
           if (context.verification_of) {
@@ -4217,8 +4222,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             });
           }
         }
-        return { receipt: { job_id: child.job_id, engine: 'gemini', status: child.status },
-          line: `Codex 任务 ${parent} 因 ${source.error_kind ?? '上游失败'} 终止。已转交 Gemini 任务 ${child.job_id}。${waitForJob(child.job_id)}` };
+        return { receipt: { job_id: child.job_id, engine: jobEngine(child), status: child.status },
+          line: `Codex 任务 ${parent} 因 ${source.error_kind ?? '上游失败'} 终止。已转交 ${engineName(jobEngine(child))} 任务 ${child.job_id}。${waitForJob(child.job_id)}` };
       } catch (error) {
         return { receipt: { error: errorText(error) }, line: `Gemini 接替未启动：${errorText(error)}。` };
       }
@@ -5024,7 +5029,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       .replace(/[，；]?\s*未启动执行端([。.]?)$/, '（taskBriefGuard=warn，本次仅预警放行）$1');
 
   // Codex 额度用完时能否改派 Gemini：agy 只在主机访问下能写文件和运行命令，任务目录还得在 Windows 盘符下；做不了的不改派，直接说明原因。
-  const geminiTakeover = (args, exec) => Boolean(cfg.gemini?.command && cfg.geminiFallback !== false && cfg.allowHostAccess === true &&
+  const geminiTakeover = (args, exec) => Boolean(!cfg.lockEngine && cfg.gemini?.command && cfg.geminiFallback !== false && cfg.allowHostAccess === true &&
     (args.host_access ?? cfg.defaultHostAccess) === true &&
     /^(?:[A-Za-z]:[\\/]|\/mnt\/[A-Za-z]\/)/.test(taskCwd(args, sessionCwd(exec), cfg.workspaces) ?? ''));
 
@@ -5040,22 +5045,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const inheritedIntent = intentStore.resolveJobIntentId(exec.agent.id, guard.parent, { aliases });
       if (inheritedIntent) routing = { ...routing, intent_id: inheritedIntent };
     }
-    // 续接因 Codex 额度用完改派 Gemini 时（codex_continue 已核对能接替），执行端锁定也按 Gemini 派。
-    let engine = guard.quotaTakeover ? 'gemini' : runEngine(args, cfg, Boolean(verificationOf));
-    if (guard.quotaTakeover) args = { ...args, quota_takeover: true };
+    let engine = runEngine(args, cfg, Boolean(verificationOf));
     let quotaLine;
     // 额度用完后的 40 分钟里规划端又派了 8 单同样失败的 Codex 任务；恢复时间前不再启动 Codex。
     if (engine === 'codex' && Date.now() < codexQuota) {
       const until = new Date(codexQuota).toLocaleString('zh-CN', { hour12: false });
       const takeover = geminiTakeover(args, exec);
       // A configured verifyEngine is not the planner's choice, so its verifications may still move to Gemini.
-      // 执行端锁定为 Codex 时显式 engine: "gemini" 也到这里，与自动改派同一条路放行（拒绝回执就是这样提示的）。
       if (!takeover || (args.engine !== undefined && args.engine !== 'gemini' && !(verificationOf && cfg.verifyEngine)) || args.resume) {
         throw reject(`${continuation ? 'codex_continue' : 'codex_run'}: Codex 额度已用完，预计 ${until} 恢复，这期间不再派 Codex，未启动任务。` +
-          (cfg.gemini?.command ? '改传 engine: "gemini" 交给 Gemini。' : '') + '额度提前恢复时，在“Codex 指挥”面板重新加载插件即可解除。');
+          (cfg.lockEngine ? '引擎已锁定，不能改派。' : cfg.gemini?.command ? '改传 engine: "gemini" 交给 Gemini。' : '') + '额度提前恢复时，在“Codex 指挥”面板重新加载插件即可解除。');
       }
       engine = 'gemini';
-      args = { ...args, engine, model: undefined, service_tier: undefined, use_user_config: undefined, quota_takeover: true };
+      args = { ...args, engine, model: undefined, service_tier: undefined, use_user_config: undefined };
       quotaLine = `Codex 额度已用完（预计 ${until} 恢复），本单已改派 Gemini。`;
     }
     const lockLine = cfg.lockEngine && args.engine !== undefined && args.engine !== engine
@@ -5498,9 +5500,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           if (!args.acceptance.length) throw reject(`${tool}: ${previous.job_id} 的验收项已全部作为不可补回的历史记录结案，无需派单。`);
         }
       }
-      if (guard.automaticSource && !automaticJobAllowed(exec.agent, guard.automaticSource)) {
-        throw new Error('用户已停止这项任务，不自动派出核验或接替；需要时由规划端按用户要求明确派单。');
-      }
+      const checkAutomatic = () => {
+        if (guard.automaticSource && !automaticJobAllowed(exec.agent, guard.automaticSource)) {
+          throw Object.assign(new Error('用户已停止这项任务，不自动派出核验或接替；需要时由规划端按用户要求明确派单。'), { code: 'USER_STOPPED' });
+        }
+      };
+      checkAutomatic();
       const verifySlot = guard.verifySlot ?? null;
       if (!verificationOf && args.write === true && placedWorktree?.worktree?.status === 'open') {
         const physical = await acquirePerJobSlot({
@@ -5539,8 +5544,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ? await snapshotMainCheckouts(auditRepos, { signal: exec?.signal }).catch(() => null)
         : null;
       const dispatchedAt = Date.now();
+      let startAttempted = false;
       try {
-        guard.onStartAttempted?.();
         started = await conductor.start(args, cwd, undefined, {
           owner: owner ?? null, task: originalTask, acceptance: args.acceptance, write: args.write,
           ...(args.must_verify?.length ? { must_verify: [...new Set(args.must_verify)] } : {}),
@@ -5549,13 +5554,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(verificationOf ? { verification_of: verificationOf } : {}),
           ...(guard.fallbackOf ? { fallback_of: guard.fallbackOf } : {}),
           ...(routing ? { routing } : {}),
-        }, { onQuotaCap: (info) => { quotaCap = info; } });
+        }, { onQuotaCap: (info) => { quotaCap = info; }, onStartAttempted() {
+          checkAutomatic();
+          startAttempted = true;
+          guard.onStartAttempted?.();
+        } });
       } catch (startError) {
-        if (acquiredSlot) {
-          // conductor.start 抛错时无法确认进程是否已在 runner 侧启动，标为 start_unconfirmed 保持占用，由后续对账确认。
+        if (acquiredSlot && !startAttempted) {
+          await releaseUnstartedSlot(acquiredSlot, { expectedOwner: acquiredSlot.owner, confirmedNotStarted: true });
+        } else if (acquiredSlot) {
           await markSlotStartUnconfirmed(acquiredSlot, { reason: startError?.code || 'start_error' });
         }
-        if (verifySlot) {
+        if (verifySlot && startAttempted) {
           // 核验单启动抛错同样无法确认进程是否已启动，保持占用并交由对账处理，绝不提前回收。
           await markVerifySlotStartUnconfirmed(verifySlot, { reason: startError?.code || 'start_error' });
         }
@@ -5716,6 +5726,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const renderedNext = [standingLine, ...predispatch].filter(Boolean).join('\n');
     const combined = [verifyContinueLine, shownBase, ...lines].filter(Boolean).join('\n');
     return { ...shown,
+      ...(guard.fallbackOf ? { engine: started.engine ?? started.task_options?.engine ?? shown.engine ?? shown.task_options?.engine ?? engine } : {}),
       ...(quotaCap ? { gemini_quota_cap: quotaCap } : {}),
       ...(shown.rendered && renderedNext ? { next: [shown.next, renderedNext].filter(Boolean).join('\n') } : {}),
       ...(combined !== shown[key] ? { [key]: combined } : {}) };
@@ -5925,6 +5936,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         explicitSupersedesJobId = supId;
       }
       const dagMeta = exec?.[dagDispatchSymbol];
+      if (dagMeta) guard.automaticSource = dagMeta.automaticSource;
       const baseRouting = {
         ...(routingOf(thread, verifyPrevious ? args.verify_previous : undefined) ?? {}),
         ...(resolvedIntentId ? { intent_id: resolvedIntentId } : {}),
@@ -6374,7 +6386,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (!dag || dag.status !== 'active') return { done: true, dag };
         const prevStatus = dag.status;
         recomputeDagStates(dag);
-        const readyNodes = dag.nodes.filter(n => n.state === 'ready').sort((a, b) => a.order - b.order);
+        const readyNodes = dag.nodes.filter(n => n.state === 'ready' && !(n.retry_at > Date.now())).sort((a, b) => a.order - b.order);
         if (!readyNodes.length) {
           if (dag.status !== prevStatus) dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
           return { done: true, dag };
@@ -6390,7 +6402,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           return { done: true, dag };
         }
         // 防护 §4.1 #2：用户叫停后绝不自动派单，整图转 paused(user_stopped)。
-        if (!automaticJobAllowed(agent, { started_at: (dag.resumed_at ?? dag.created_at) / 1000 })) {
+        const automaticSource = { started_at: (dag.resumed_at ?? dag.created_at) / 1000 };
+        if (!automaticJobAllowed(agent, automaticSource)) {
           dag.status = 'paused';
           dag.paused_reason = 'user_stopped';
           dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
@@ -6448,6 +6461,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         chosen.state = 'dispatching';
         chosen.dispatch_token = dispatchToken;
         chosen.dispatch_attempt_at = Date.now();
+        delete chosen.retry_at;
         chosen.blocked_reason = null;
         chosen.last_error = null;
         chosen.updated_at = Date.now();
@@ -6464,6 +6478,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           done: false,
           dagId: dag.dag_id,
           nodeId: chosen.id,
+          automaticSource,
           dispatchToken,
           forceHighRisk: Boolean(chosen.force_high_risk),
           intentId: chosen.intent_id,
@@ -6491,6 +6506,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           dagId: claimed.dagId,
           nodeId: claimed.nodeId,
           dispatchToken: claimed.dispatchToken,
+          automaticSource: claimed.automaticSource,
           forceHighRisk: claimed.forceHighRisk,
         },
       };
@@ -6500,7 +6516,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       try {
         value = await runTool.execute(runArgs, itemExec);
       } catch (error) {
-        dispatchError = errorText(error);
+        dispatchError = error;
       } finally {
         inPhase2Owners.delete(owner);
       }
@@ -6573,17 +6589,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
           return { continueLoop: true, dag };
         }
-        const msg = dispatchError || errorText(value?.error ?? value?.error_kind ?? value?.status ?? '未返回 job_id');
-        const kind = classifyDispatchError(msg);
+        const msg = errorText(dispatchError ?? value?.error ?? value?.error_kind ?? value?.status ?? '未返回 job_id');
+        const kind = classifyDispatchError(dispatchError ?? msg);
         node.dispatch_token = null;
         node.dispatch_attempt_at = null;
         node.last_error = msg;
         node.updated_at = Date.now();
+        if (dispatchError?.code === 'USER_STOPPED') {
+          node.state = 'ready';
+          dag.status = 'paused';
+          dag.paused_reason = 'user_stopped';
+          dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
+          return { continueLoop: false, dag };
+        }
         if (kind === 'capacity_or_lock') {
           node.state = 'ready';
           node.blocked_reason = 'capacity_or_lock';
+          if (dispatchError?.retryAt > Date.now()) node.retry_at = dispatchError.retryAt;
           dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
-          return { continueLoop: false, dag };
+          return { continueLoop: Boolean(node.retry_at), dag };
         }
         node.state = 'paused';
         node.blocked_reason = kind;
@@ -6620,6 +6644,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return next;
   }
 
+  async function readDagJob(jobId, signal) {
+    const job = await conductor.waitJob(jobId, 0, signal).catch(() => null);
+    return job?.status && !unknownState(job) && job.job_id === jobId ? withReport(job) : null;
+  }
+
   async function onDagJobSettled(rawOwner, completed, settled, exec, reviewSource) {
     if (!dagStore || disposed || !completed?.job_id) return completed;
     const owner = dagStore.canonicalOwner(rawOwner ?? completed.context?.owner ?? exec?.agent?.id);
@@ -6627,7 +6656,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const isVerify = Boolean(completed.context?.verification_of);
     let sourceJob = reviewSource ?? null;
     if (isVerify && !sourceJob) {
-      sourceJob = withReport(await conductor.waitJob(completed.context.verification_of, 0, exec?.signal).catch(() => null));
+      sourceJob = await readDagJob(completed.context.verification_of, exec?.signal);
     }
     if (disposed) return completed;
     const update = await dagStore.withLock(owner, () => {
@@ -6829,11 +6858,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 3. 主动轮询 running / awaiting_review 节点的真实终态，补跑结算/核验与状态推进（防护 §4.2 #1 & M6 & M10a）
     const snapshot = dagStore.getActive(owner);
     if (!snapshot || snapshot.dag_id !== targetDagId || snapshot.status !== 'active') return;
+    const verificationSources = new Map();
     for (const nodeSnap of snapshot.nodes) {
       if (disposed) return;
-      if ((nodeSnap.state === 'running' || nodeSnap.state === 'awaiting_review') && nodeSnap.active_job_id) {
-        const job = withReport(await conductor.waitJob(nodeSnap.active_job_id, 0).catch(() => ({ error_kind: 'bridge_error' })));
-        if (disposed || unknownState(job)) continue;
+      if (['running', 'awaiting_review', 'verifying'].includes(nodeSnap.state) && nodeSnap.active_job_id) {
+        const job = await readDagJob(nodeSnap.active_job_id);
+        if (nodeSnap.state === 'verifying') verificationSources.set(nodeSnap.active_job_id, job);
+        if (disposed || !job) continue;
         if (job.status === 'running') {
           if (agent && !liveBackground(job.job_id, exec, true)) {
             background(job.job_id, exec, finishStatus, `Codex ${job.job_id}`, job.context?.owner);
@@ -6841,13 +6872,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           continue;
         }
         if (['completed', 'failed', 'cancelled'].includes(job.status)) {
-          if (['verified', 'accepted_deviations'].includes(job.verification_status)) {
+          if (['verified', 'accepted_deviations', 'needs_changes'].includes(job.verification_status)) {
             await dagStore.withLock(owner, () => {
               if (disposed) return;
               const doc = dagStore.load(owner);
               if (!doc.active || doc.active.dag_id !== targetDagId || doc.active.status !== 'active') return;
               const cur = doc.active.nodes.find(n => n.id === nodeSnap.id);
-              if (!cur || cur.active_job_id !== nodeSnap.active_job_id || cur.state === 'cancelled') return;
+              if (!cur || cur.active_job_id !== job.job_id || !['running', 'awaiting_review', 'verifying'].includes(cur.state)) return;
               const r = applyReviewRecorded(doc.active, job.job_id, job.verification_status, {
                 hasWorktreeConflict: hasWorktreeConflictForJob(job.job_id, null),
                 hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, cur.intent_id),
@@ -6856,6 +6887,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             });
             continue;
           }
+          if (nodeSnap.state === 'verifying') continue;
           await auditMainCheckoutForJob(job, exec).catch(() => null);
           const settled = await settleJobWorktree(job, exec, { fromReconcile: true })
             .catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` }));
@@ -6924,8 +6956,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     for (const nodeSnap of afterExec.nodes) {
       if (disposed) return;
       if (nodeSnap.state === 'verifying' && nodeSnap.verify_job_id) {
-        const vJob = withReport(await conductor.waitJob(nodeSnap.verify_job_id, 0).catch(() => ({ error_kind: 'bridge_error' })));
-        if (disposed || unknownState(vJob)) continue;
+        const vJob = await readDagJob(nodeSnap.verify_job_id);
+        if (disposed || !vJob) continue;
         if (vJob.status === 'running') {
           if (agent && !liveBackground(vJob.job_id, exec, true)) {
             background(vJob.job_id, exec, finishStatus, `Codex ${vJob.job_id}`, vJob.context?.owner);
@@ -6933,9 +6965,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           continue;
         }
         if (['completed', 'failed', 'cancelled'].includes(vJob.status)) {
-          const srcJob = nodeSnap.active_job_id
-            ? withReport(await conductor.waitJob(nodeSnap.active_job_id, 0).catch(() => null))
-            : null;
+          const srcJob = verificationSources.has(nodeSnap.active_job_id)
+            ? verificationSources.get(nodeSnap.active_job_id)
+            : nodeSnap.active_job_id && await readDagJob(nodeSnap.active_job_id);
+          if (!srcJob) continue;
           await dagStore.withLock(owner, () => {
             if (disposed) return;
             const doc = dagStore.load(owner);
@@ -7591,7 +7624,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ...(exec[automaticVerification] ? { automaticSource: source } : {}),
       });
     } catch (error) {
-      // 只有在 conductor.start 尚未调用前失败时才确认未启动并回收；一旦进入 start，由 dispatch 保持占用交对账处理。
       if (verifySlot && !startAttempted) await releaseVerifySlot(verifySlot, { confirmedNotStarted: true });
       throw error;
     } finally {
@@ -8210,7 +8242,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const sourceEngine = jobEngine(source);
         let engine = cfg.lockEngine ? runEngine({}, cfg) : args.engine ?? sourceEngine;
         // Codex 额度用完时续接也像新任务一样改派 Gemini：开新会话，任务书带原任务和上一轮报告（下面换引擎的分支）。
-        // 显式传 engine 时与 codex_run 一致：engine: "codex" 不改派，由 dispatch 按额度拒绝；锁定为 Codex 时 engine: "gemini" 照样改派。
         const quotaSwitch = engine === 'codex' && (args.engine === undefined || args.engine === 'gemini') && Date.now() < codexQuota &&
           geminiTakeover(plan.args, exec);
         if (quotaSwitch) engine = 'gemini';
@@ -8236,7 +8267,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(cfg.dispatchConsistency ? { required_writes: source.context.routing?.required_writes } : {}),
           acceptance_needs: args.acceptance_needs, expect_blocked: args.expect_blocked,
           ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}) },
-          exec, plan.continuation, plan.task, undefined, undefined, route.routing, { parent: source, quotaTakeover: quotaSwitch });
+          exec, plan.continuation, plan.task, undefined, undefined, route.routing, { parent: source });
         if (cfg.dagDispatch.enabled && !disposed && value?.job_id) {
           await onDagContinuationStarted(owner, source.job_id, value.job_id, value, exec).catch(error => {
             ctx.logger?.warn?.(`[codex-conductor] DAG 绑定返工单失败：${errorText(error)}`);
@@ -9147,7 +9178,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ? quotaCapHint.cap
       : cfg.gemini.accountPool
         ? geminiQuotaCap(cfg.gemini.accountPool, cfg.gemini.executionModel ?? cfg.gemini.model, cfg.maxGeminiRunningJobs,
-            { warn: (msg) => ctx.logger?.warn?.(msg), quotaTierCap: cfg.gemini.quotaTierCap }).cap
+            { warn: (msg) => ctx.logger?.warn?.(msg), ...quotaOptions(cfg) }).cap
         : cfg.maxGeminiRunningJobs;
     if (!Number.isInteger(cap) || cap <= 0) return '';
     const running = await listAllRunnerJobs({ status: 'running' }, signal, { limit: 100 });
@@ -12432,7 +12463,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       line: fullLine,
     };
   }
-  async function notifyPlannerAutoResolveBlocked({ owner, intentId, intentTag, files, message }) {
+  async function notifyPlannerAutoResolveBlocked({ owner, intentId, intentTag, files, message, canNotify }) {
     const targetSessionId = lastSuccessor(aliases, owner) ?? owner;
     if (!targetSessionId) return { delivered: false, via: 'none' };
     const controller = ctx.get?.('sessionController');
@@ -12444,7 +12475,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ctx.logger?.warn?.(`[codex-conductor] 通过 sessionController 通知规划器失败（${targetSessionId}）：${errorText(error)}`);
       }
     }
-    if (stateDirectory) {
+    if (stateDirectory && (!canNotify || canNotify())) {
       const targetFile = path.join(stateDirectory, 'send-request.json');
       if (!existsSync(targetFile)) {
         const tmpFile = path.join(stateDirectory, `send-request.${randomUUID()}.tmp`);
@@ -12470,11 +12501,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!callerId) return false;
     return isExecutionOwner(conflictOwner, { id: callerId });
   };
-  async function notifyPlannerAutoResolveExhausted({ owner, intentId, intentTag, files, attempts, failureReason }) {
+  async function notifyPlannerAutoResolveExhausted({ owner, intentId, intentTag, files, attempts, failureReason, canNotify }) {
     const filesText = Array.isArray(files) && files.length ? files.join('、') : '未知';
     const message = `[codex-conductor] 目的 ${intentId}${intentTag ? `（${intentTag}）` : ''} 自动解冲突已连续失败 ${attempts} 次，状态已设为“等你”（waiting_user）。` +
       `冲突文件：${filesText}；失败原因：${failureReason || '自动解冲突核验未通过'}。请向用户说明情况并确认后续处理方案。`;
-    return notifyPlannerAutoResolveBlocked({ owner, intentId, intentTag, files, message });
+    return notifyPlannerAutoResolveBlocked({ owner, intentId, intentTag, files, message, canNotify });
   }
   async function _attemptAutoResolveConflictUnlocked({
     owner, entry, cid, intentBranch, kind = 'intent_to_main', targetBranch,
@@ -12684,8 +12715,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }, exhaustedLine);
       if (!exhaustedRec?.notified_at) {
         let deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
-        if (!deliveredToOwner) {
+        const recipient = !deliveredToOwner && await resolveExecutionOwner(owner, execAgent);
+        const canNotify = () => recipient && !signal?.aborted && automaticJobAllowed(recipient, prevAttemptJob);
+        if (canNotify()) {
           const notice = await notifyPlannerAutoResolveExhausted({
+            canNotify,
             owner,
             intentId: cid,
             intentTag: intentObj?.tag || '',
@@ -15208,7 +15242,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         : `结案验收：尚无记录；closeoutEvidence=${cfg.closeoutEvidence}，acceptOpenEvidence=${cfg.acceptOpenEvidence}`;
       const geminiCap = cfg.gemini?.accountPool
         ? geminiQuotaCap(cfg.gemini.accountPool, cfg.gemini.executionModel ?? cfg.gemini.model, cfg.maxGeminiRunningJobs,
-            { warn: (msg) => ctx.logger?.warn?.(msg), quotaTierCap: cfg.gemini.quotaTierCap })
+            { warn: (msg) => ctx.logger?.warn?.(msg), ...quotaOptions(cfg) })
         : null;
       const geminiCapLine = geminiCap ? `\n${formatQuotaCapLine(geminiCap)}` : '';
       const line = `本会话消息数 ${value.messages}（建议交接阈值 ${value.threshold || '已关闭'}）` +

@@ -188,6 +188,22 @@ function notificationContext(directory, ownerDecisions = 'owner') {
 const recordInput = { ...input, sessionId: 'A', repo: entry.repo, convBranch: entry.branch, failureReason: 'failed', cleanFiles: input.files };
 const conflictRecord = context => context.autoResolveStore.getConflict(entry.repo, entry.branch, 'I1', input.conflictKey);
 
+test('271 S2: exhausted notice stays pending after user stop', async () => {
+  const directory = state('stopped');
+  const context = notificationContext(directory);
+  context.autoResolveStore.markExhausted(recordInput);
+  context.automaticJobAllowed = () => false;
+  await context._attemptAutoResolveConflictUnlocked(input);
+  context.automaticJobAllowed = () => true;
+  context.notifyPlannerAutoResolveBlocked = loadNotify(directory, {
+    ctx: { get: () => ({ resolveAgent() {} }) },
+    sendSessionMessage: async () => { context.automaticJobAllowed = () => false; return { status: 'busy' }; },
+  });
+  await context._attemptAutoResolveConflictUnlocked(input);
+  assert.equal(conflictRecord(context).notified_at, null);
+  assert.equal(fs.existsSync(path.join(directory, 'send-request.json')), false);
+});
+
 test('F2: exhausted notice retries after a busy channel without redispatch', async () => {
   const directory = state('exhausted');
   const pending = path.join(directory, 'send-request.json');
