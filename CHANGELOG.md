@@ -2,6 +2,13 @@
 
 [English](#english)
 
+`0.9.271` 派单、合并与只读核验审查修复
+- 用户停止后，DAG 暂停已认领节点，自动解冲突在提交前复查停止状态，通知在确定接收会话后再检查，未送达的通知保留待处理。Gemini 五小时额度耗尽时延后调度，手动恢复可清除等待。源任务查询失败时保留重试，先回放已记录的通过、接受偏差或返工结论，再处理旧核验。
+- 引擎锁同时约束新单、续接、额度切换、失败接替和指定核验引擎，接替任务不再递归接替。按模型目录、冷却和固定账号统一计算可用性与并发上限。首次租号和轮询都遵守剩余等待时间。Gemini 延迟终止失败后需确认进程树已结束，预检失败释放未启动槽位。派单门禁只改命中片段，保留周边指令和排除文本，匹配有歧义时保留原文并拦截。
+- 合并和同步保护被忽略的文件，检查对话工作区及保留槽位实际签出的分支。回收时遇到读取失败或目标已存在就停止，文件用硬链接或排他复制转移。流式统计未跟踪文件，避免大型仓库超出缓冲区。
+- 状态文件损坏或不可读时拒绝覆盖。总览共享快照、任务和模型历史查询，按属主隔离结果，提交数未知时保留合并问题。启动续接读取原始事件，按需复用实时日志，并复查归档与交接。撤销交接前确认继任会话状态并暂停活动目标。自动代答尊重手动排除和否定措辞，面板避免轮询重叠。
+- Runner 保留清理失败及同时发现的核验改动，避免超时掩盖未清理进程。重试清除上次中断的输出，拒答终止后不再建议重派。合并检查已暂存的冲突标记。只读核验仅在原有字节可核实时豁免追加写入，仅为 SQLite WAL 数据库豁免对应的 `-shm` 文件。统计工具从任务目录和缓存独立补录迟到的评审并去重。
+
 `0.9.270` 完整目的历史、逐字原话及规划端矛盾决定：
 - 交接与派生保留 done/dropped 在内的完整目的账本、原编号、标签、原话和来源；已完成目的沿用同会话追加行为。交接单仅展开待续目的，已完成/作废历史紧凑列出。
 - 原话引用仍按空白归一化定位，但保存的是对应原消息片段，保留空格、换行和 Unicode；新建、追加、作废与后续继承均不改写原话。
@@ -526,6 +533,13 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.271` Dispatch, merge, and read-only verification audit fixes
+- Pause claimed DAG nodes after a user stop. Recheck automatic conflict resolution before dispatch and notices after recipient lookup, keeping undelivered notices pending. Defer work until the five-hour Gemini quota resets and clear delays on manual resume. Retry unavailable source jobs and replay recorded approvals, accepted deviations, or rework before processing stale verification.
+- Enforce engine locks on dispatch, continuation, quota fallback, takeover, and the configured verifier. Prevent recursive takeover. Align model compatibility, cooldowns, pinned accounts, and capacity. Bound initial leases and polling by the remaining wait budget. Confirm process-tree exit after late Gemini termination failures and release unstarted slots on preflight failure. Rewrite only matched spans, preserving surrounding instructions and excluded text, and block ambiguous matches with the original input intact.
+- Protect ignored files during merges and synchronization. Check the actual branches of conversation worktrees and retained slots. Stop recycling on read errors or destination collisions and transfer files with hard links or exclusive copies. Stream untracked file counts for large repositories.
+- Refuse to overwrite unreadable or corrupt state. Share overview snapshots and history queries while keeping owners separate. Preserve merge issues when commit counts are unknown. Read raw startup events, reuse live logs where available, and recheck archival and handover status. Confirm successor state and pause active goals before reverting a handover. Honor manual exclusions and negated recommendations in automatic answers and prevent overlapping panel polls.
+- Preserve runner cleanup failures across deadlines and report simultaneous verification changes. Discard stale output before retries and end refusals without redispatch advice. Check staged conflict markers. Require verified unchanged prefixes for append exemptions and restrict `-shm` exemptions to SQLite WAL databases. Backfill late reviews independently from job directories and caches without duplicates.
 
 `0.9.270` Complete intent history, verbatim quotes, and planner conflict decisions:
 - Handover and derivation preserve the full intent ledger, including done/dropped IDs, tags, quotes, and provenance. Completed intents accept follow-ups just as in the original session; briefs expand only unfinished intents and list history compactly.
