@@ -486,28 +486,84 @@ function splitNaturalSentencesWithOffsets(lineText) {
   return out;
 }
 
-function stripNegatedClauses(sentence, negRe) {
+function stripNegatedClauses(sentence, negRe, offsets) {
   const parts = sentence.split(/[；;，,]/u);
   const kept = [];
+  const source = offsets?.slice();
+  if (offsets) offsets.length = 0;
+  let cursor = 0;
+  const keep = (text, start) => {
+    if (offsets) {
+      if (kept.length) offsets.push(sentence[start - 1] === '，' ? source[start - 1] : -1);
+      for (let index = start; index < start + text.length; index++) offsets.push(source[index]);
+    }
+    kept.push(text);
+  };
   let suppressing = false;
   for (const part of parts) {
+    const start = cursor;
+    cursor += part.length + 1;
     const negMatch = negRe.exec(part);
     if (negMatch) {
       const prefix = part.slice(0, negMatch.index).trim();
-      if (prefix) kept.push(prefix);
+      if (prefix) keep(prefix, start + part.indexOf(prefix));
       suppressing = true;
       continue;
     }
     if (suppressing) {
       if (/^(?:并(?:在|把|将)|同时(?:把|贴)|但是?|而是|改为|必须|要求)/.test(part.trim())) {
         suppressing = false;
-        kept.push(part);
+        keep(part, start);
       }
       continue;
     }
-    kept.push(part);
+    keep(part, start);
   }
   return kept.join('，');
+}
+
+function positiveProse(raw, flags, negRe, maskPaths, rewrite) {
+  let text = raw;
+  let offsets = rewrite ? Array.from({ length: raw.length }, (_, index) => index) : null;
+  const mask = (regex, marker) => {
+    if (offsets) {
+      const next = [];
+      let cursor = 0;
+      for (const match of text.matchAll(regex)) {
+        while (cursor < match.index) next.push(offsets[cursor++]);
+        next.push(...Array(marker.length).fill(-1));
+        cursor += match[0].length;
+      }
+      while (cursor < text.length) next.push(offsets[cursor++]);
+      offsets = next;
+    }
+    text = text.replace(regex, marker);
+  };
+  if (flags.maskFilePathsAndShortQuotes) {
+    mask(INLINE_CODE_SPAN, '<QUOTED_TERM>');
+    if (maskPaths) mask(INLINE_PATH_AND_FILENAME, '<PATH>');
+    mask(SHORT_QUOTED_TERM, '<QUOTED_TERM>');
+  }
+  if (flags.stripNegatedClauses) text = stripNegatedClauses(text, negRe, offsets);
+  return { text, offsets };
+}
+
+function matchedEdit(raw, offsets, match, replacement, base = 0) {
+  const start = offsets[match.index];
+  if (!(start >= 0) || !match[0] || !raw.startsWith(match[0], start) || typeof replacement !== 'string') return null;
+  for (let index = 0; index < match[0].length; index++) {
+    if (offsets[match.index + index] !== start + index) return null;
+  }
+  return { start: base + start, end: base + start + match[0].length, replacement };
+}
+
+function applyLineEdits(text, edits) {
+  const parts = text.split(/(\r\n?|\n)/);
+  for (const { line, start, end, replacement } of edits.reverse()) {
+    const raw = parts[line * 2];
+    parts[line * 2] = raw.slice(0, start) + replacement + raw.slice(end);
+  }
+  return parts.join('');
 }
 
 function clipExcerpt(text, maxChars = 100) {
@@ -639,8 +695,7 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
         if (!rule.applies_to.fields.includes(f.key)) continue;
         const currentText = f.get();
         const { rawLines, proseLines } = maskNonProseLines(currentText, taxonomyHeaderRe, maskOpts);
-        const modifiedLines = [...rawLines];
-        let fieldMutated = false;
+        const edits = [];
 
         for (let i = 0; i < proseLines.length; i++) {
           const proseLine = proseLines[i];
@@ -650,17 +705,12 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
           if (lineIgnoreRe && lineIgnoreRe.test(rawLine)) continue;
 
           const sentences = splitNaturalSentencesWithOffsets(proseLine);
-          let lineReplacement = rawLine;
-          let lineMutated = false;
 
           for (const sentObj of sentences) {
             if (histMetaRe.test(sentObj.text)) continue;
             if (boundedStaticQuoteRe && boundedStaticQuoteRe.test(sentObj.text)) continue;
 
-            const sanitized = globalFlags.maskFilePathsAndShortQuotes
-              ? sentObj.text.replace(INLINE_CODE_SPAN, '<QUOTED_TERM>').replace(INLINE_PATH_AND_FILENAME, '<PATH>').replace(SHORT_QUOTED_TERM, '<QUOTED_TERM>')
-              : sentObj.text;
-            const positive = globalFlags.stripNegatedClauses ? stripNegatedClauses(sanitized, negRe) : sanitized;
+            const { text: positive, offsets } = positiveProse(sentObj.text, globalFlags, negRe, true, effAction === 'rewrite');
             if (!positive.trim()) continue;
 
             for (const pat of entry.compiledMatcher.patterns) {
@@ -674,21 +724,22 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
                 });
 
                 if (effAction === 'rewrite') {
-                  if (entry.compiledRewrite.strategy === 'replace_clause') {
-                    lineReplacement = lineReplacement.replace(
-                      rawSent,
-                      entry.compiledRewrite.replacement + (/[。！？!?]$/.test(rawSent) ? '。' : ''),
-                    );
-                    lineMutated = true;
-                  } else if (entry.compiledRewrite.strategy === 'replace_match') {
-                    let updatedSent = rawSent;
-                    for (const rep of entry.compiledRewrite.compiledReplacements) {
-                      updatedSent = updatedSent.replace(rep.re, rep.replacement);
+                  const spec = entry.compiledRewrite;
+                  const matches = positive.matchAll(new RegExp(pat.re.source, pat.re.flags + 'g'));
+                  let reliable = true;
+                  for (const match of matches) {
+                    let replacement = spec.replacement;
+                    if (spec.strategy === 'replace_match') {
+                      replacement = match[0];
+                      for (const rep of spec.compiledReplacements) replacement = replacement.replace(rep.re, rep.replacement);
                     }
-                    if (updatedSent !== rawSent) {
-                      lineReplacement = lineReplacement.replace(rawSent, updatedSent);
-                      lineMutated = true;
-                    }
+                    const edit = matchedEdit(sentObj.text, offsets, match, replacement, sentObj.start);
+                    if (!edit || replacement === match[0]) { reliable = false; break; }
+                    edits.push({ line: i, ...edit });
+                  }
+                  if (!reliable) {
+                    hits.push({ rule: rule.id, subrule: pat.subrule, severity: 'block', field: f.label, line: lineNo, excerpt, matched, message: msg });
+                    break;
                   }
                   rewrites.push({ rule: rule.id, subrule: pat.subrule, field: f.label, line: lineNo, before: excerpt });
                   hits.push({ rule: rule.id, subrule: pat.subrule, severity: 'rewrite', field: f.label, line: lineNo, excerpt, matched, message: msg });
@@ -703,25 +754,19 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
               }
             }
           }
-          if (lineMutated) {
-            modifiedLines[i] = lineReplacement;
-            fieldMutated = true;
-          }
         }
-        if (fieldMutated) {
-          f.set(modifiedLines.join('\n'));
-        }
+        if (edits.length) f.set(applyLineEdits(currentText, edits));
       }
     } else if (rule.kind === 'require') {
       const taskField = fieldsToScan.find((x) => x.key === 'task');
       if (!taskField) continue;
       const currentText = taskField.get();
       const { rawLines, proseLines } = maskNonProseLines(currentText, taxonomyHeaderRe, maskOpts);
-      const positiveLines = proseLines.map((l) => {
-        if (NON_PROSE_MARKERS.has(l) || histMetaRe.test(l)) return '';
-        const masked = globalFlags.maskFilePathsAndShortQuotes ? l.replace(INLINE_CODE_SPAN, '<QUOTED_TERM>').replace(SHORT_QUOTED_TERM, '<QUOTED_TERM>') : l;
-        return globalFlags.stripNegatedClauses ? stripNegatedClauses(masked, negRe) : masked;
+      const scanned = proseLines.map(line => {
+        if (NON_PROSE_MARKERS.has(line) || histMetaRe.test(line)) return { text: '', offsets: [] };
+        return positiveProse(line, globalFlags, negRe, false, effAction === 'rewrite');
       });
+      const positiveLines = scanned.map(item => item.text);
       const joinedProse = proseLines.filter((l) => l !== '[[CODE_BLOCK]]').join('\n');
       const joinedPositive = positiveLines.join('\n');
 
@@ -742,10 +787,23 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
         if (effAction === 'rewrite') {
           let nextTask = currentText;
           if (coMatch && entry.compiledRewrite.strip_cooccurring_review) {
-            nextTask = nextTask.replace(forbidCooccurringGlobalRe, '仅将原始执行记录落盘（定性判定留交后续只读评审单）');
+            const edits = [];
+            let line = 0;
+            let base = 0;
+            for (const match of joinedPositive.matchAll(forbidCooccurringGlobalRe)) {
+              while (match.index > base + positiveLines[line].length) base += positiveLines[line++].length + 1;
+              match.index -= base;
+              const edit = matchedEdit(rawLines[line], scanned[line].offsets, match, '仅将原始执行记录落盘（定性判定留交后续只读评审单）');
+              if (!edit) {
+                hits.push({ rule: rule.id, subrule: 'DG3-require-evidence-only', severity: 'block', field: 'task', line: line + 1, excerpt, matched: '', message: msg });
+                break;
+              }
+              edits.push({ line, ...edit });
+            }
+            nextTask = applyLineEdits(currentText, edits);
           }
           if (!hasRequired && entry.compiledRewrite.append_section) {
-            nextTask = `${nextTask.trimEnd()}${entry.compiledRewrite.append_section}`;
+            nextTask += entry.compiledRewrite.append_section;
           }
           taskField.set(nextTask);
           rewrites.push({ rule: rule.id, subrule: 'DG3-require-evidence-only', field: 'task', line: lineNo, before: excerpt });
@@ -769,7 +827,7 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
     blocks,
     warnings,
     rewrites,
-    output: working,
+    output: blocks.length ? input : working,
   };
 }
 

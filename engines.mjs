@@ -15,7 +15,7 @@ export function checkEngine(engine) {
 export const jobEngine = (job) => job?.engine ?? job?.task_options?.engine ?? 'codex';
 // lockEngine: every task, continuation and verification runs on defaultEngine, whatever the planner passes.
 // verifyEngine overrides it for verifications; their args.engine then only carries a Codex-quota takeover to Gemini.
-export const runEngine = (args, cfg, verification = false) => verification && cfg.verifyEngine ? args.engine ?? cfg.verifyEngine
+export const runEngine = (args, cfg, verification = false) => verification && cfg.verifyEngine ? (cfg.lockEngine ? cfg.verifyEngine : args.engine ?? cfg.verifyEngine)
   : cfg.lockEngine ? cfg.defaultEngine ?? 'codex' : args.engine ?? (args.resume ? 'codex' : cfg.defaultEngine ?? 'codex');
 
 // 未锁定时规划端看到的是实际生效的默认引擎；以前只给一般建议（“常规工程用 Codex”），默认改成 Gemini 后规划端仍显式传 engine: "codex" 覆盖了配置。
@@ -152,6 +152,20 @@ function modelInCatalog(model, entry) {
   return !key || entry.names.has(key) || entry.names.has(key.replace(/\./g, '-'));
 }
 
+function compatibleAccounts(accounts, catalog, model) {
+  if (!model || !catalog) return accounts;
+  return accounts.filter(account => {
+    const entry = catalogForAccount(catalog, account, accounts.length);
+    return !entry || modelInCatalog(model, entry);
+  });
+}
+
+export const quotaOptions = cfg => ({
+  maxWaitMs: (cfg.lockTimeoutSeconds ?? 600) * 1000,
+  modelCatalog: cfg.gemini.modelCatalog,
+  quotaTierCap: cfg.gemini.quotaTierCap,
+});
+
 // 只输出账号 alias/id，绝不访问或输出邮箱、令牌等凭据字段。
 function accountDisplay(account) {
   const alias = typeof account?.alias === 'string' ? account.alias.trim() : '';
@@ -181,7 +195,7 @@ export function poolAccount(file, model, home, { modelCatalog, maxWaitMs = 0 } =
     if (entry && !modelInCatalog(model, entry)) {
       throw new Error(`账号目录不匹配：模型 ${model} 不在原会话账号 ${accountDisplay(account)} 的模型目录中（目录里有：${entry.labels.join('、')}）；未入队。请换用该账号目录里的模型，或用 fresh: true 开新会话`);
     }
-    return account;
+    accounts = [account];
   }
   const family = quotaFamily(model);
   const now = Date.now();
@@ -193,8 +207,15 @@ export function poolAccount(file, model, home, { modelCatalog, maxWaitMs = 0 } =
     const listed = a.quotas?.[family]?.models;
     return !Array.isArray(listed) || !listed.length || listed.some((m) => base(m?.modelId) === base(model));
   };
-  const { candidates, benchStates, usable, coolingDown } = poolEligibility(accounts, family, now);
+  const compatible = home ? accounts : compatibleAccounts(accounts, catalog, model);
+  const { candidates, benchStates, usable, coolingDown } = poolEligibility(compatible, family, now);
   const pick = (list) => [pool.activeAccountIds?.[family], pool.lastActiveAccountId].map((id) => list.find((a) => a.id === id)).find(Boolean) ?? list[0];
+  if (!compatible.length && accounts.length) {
+    const selected = pick(accounts.filter(supports)) ?? pick(accounts);
+    const entry = catalogForAccount(catalog, selected, accounts.length);
+    const others = accounts.length > 1 ? `（其余 ${accounts.length - 1} 个账号目录同样不包含 ${model}）` : '';
+    throw new Error(`账号目录不匹配：模型 ${model} 不在选中账号 ${accountDisplay(selected)} 的模型目录中（目录里有：${entry.labels.join('、')}）${others}；未入队。请换用目录里的模型，或切换支持 ${model} 的账号`);
+  }
   let poolCandidates = usable;
   if (!usable.length && maxWaitMs > 0 && coolingDown.length) {
     const recoverable = coolingDown.filter((a) => a.cooldowns[family].cooldownUntil - now <= maxWaitMs);
@@ -202,23 +223,11 @@ export function poolAccount(file, model, home, { modelCatalog, maxWaitMs = 0 } =
       poolCandidates = [...recoverable].sort((a, b) => a.cooldowns[family].cooldownUntil - b.cooldowns[family].cooldownUntil);
     }
   }
-  if (model && catalog && poolCandidates.length) {
-    const compatible = poolCandidates.filter((a) => {
-      const entry = catalogForAccount(catalog, a, accounts.length);
-      return !entry || modelInCatalog(model, entry);
-    });
-    if (!compatible.length) {
-      const selected = pick(poolCandidates.filter(supports)) ?? pick(poolCandidates);
-      const entry = catalogForAccount(catalog, selected, accounts.length);
-      const others = poolCandidates.length > 1 ? `（其余 ${poolCandidates.length - 1} 个可用账号目录同样不包含 ${model}）` : '';
-      throw new Error(`账号目录不匹配：模型 ${model} 不在选中账号 ${accountDisplay(selected)} 的模型目录中（目录里有：${entry.labels.join('、')}）${others}；未入队。请换用目录里的模型，或切换支持 ${model} 的账号`);
-    }
-    poolCandidates = compatible;
-  }
   const account = !usable.length && poolCandidates.length
     ? (poolCandidates.find(supports) ?? poolCandidates[0])
     : (pick(poolCandidates.filter(supports)) ?? pick(poolCandidates));
   if (!account) {
+    const unavailable = home ? '原会话账号不可用' : 'DSH agy 账号池里没有可用账号';
     const only5hBenched = candidates.length > 0 && candidates.every((a) => {
       const state = benchStates.get(a);
       return state.benched5h && !state.benchedWeekly;
@@ -234,16 +243,18 @@ export function poolAccount(file, model, home, { modelCatalog, maxWaitMs = 0 } =
       const resetDisplay = Number.isFinite(earliestMs)
         ? `${new Date(earliestMs).toISOString()}（本地 ${new Date(earliestMs).toLocaleString('zh-CN', { hour12: false })}）`
         : '未知';
-      throw new Error(`DSH agy 账号池里没有可用账号：没有能用 ${model || 'Gemini'} 的账号（所有启用且已登录账号目前均只因 5 小时额度停用，最近一次 5 小时额度重置时间：${resetDisplay}）；请先做其他获准工作，等到重置时间再派单。`);
+      throw Object.assign(new Error(`${unavailable}：${home ? model || 'Gemini' : `没有能用 ${model || 'Gemini'} 的账号`}（${home ? '原会话账号目前' : '所有启用且已登录账号目前均'}只因 5 小时额度停用，最近一次 5 小时额度重置时间：${resetDisplay}）；请先做其他获准工作，等到重置时间再派单。`),
+        { code: 'GEMINI_QUOTA_5H', retryAt: Number.isFinite(earliestMs) ? earliestMs : null });
     }
-    throw new Error(`DSH agy 账号池里没有可用账号：没有能用 ${model || 'Gemini'} 的账号（已停用、需要重新登录、在冷却中或额度不足）；请先在 DSH 的 agy 插件里处理账号`);
+    if (home) throw new Error(`${unavailable}（已停用、需要重新登录、在冷却中或额度不足）；请等待原账号恢复，或用 fresh: true 开新会话`);
+    throw new Error(`${unavailable}：没有能用 ${model || 'Gemini'} 的账号（已停用、需要重新登录、在冷却中或额度不足）；请先在 DSH 的 agy 插件里处理账号`);
   }
   return account;
 }
 
 // 按 pool.json 中可用账号余量计算档位；quotaTierCap=false 时只报告档位，并发上限直接用配置值。
 // 读取 pool.json 失败时退回配置值并通过 warn 输出警告；绝不读取或输出 token / 凭据字段。
-export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.now(), quotaTierCap = true, maxWaitMs = 0 } = {}) {
+export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.now(), quotaTierCap = true, maxWaitMs = 0, modelCatalog } = {}) {
   const configured = configuredCap ?? null;
   if (!file) {
     return { tier: 'configured', label: '配置值', cap: configured, configured, tierCap: null, usableCount: null, quotaTierCap };
@@ -256,7 +267,8 @@ export function geminiQuotaCap(file, model, configuredCap, { warn, now = Date.no
     return { tier: 'fallback', label: '回退配置', cap: configured, configured, tierCap: null, usableCount: null, quotaTierCap };
   }
   const family = quotaFamily(model);
-  const { usable, coolingDown } = poolEligibility(accounts, family, now);
+  const catalog = model && readModelCatalog(modelCatalog || path.join(path.dirname(file), 'model-catalog.json'));
+  const { usable, coolingDown } = poolEligibility(compatibleAccounts(accounts, catalog, model), family, now);
   if (!usable.length) {
     if (maxWaitMs > 0 && coolingDown.some((a) => a.cooldowns[family].cooldownUntil - now <= maxWaitMs)) {
       const tierCap = QUOTA_CAP_CRITICAL;
@@ -334,13 +346,13 @@ export function geminiArgv(args, cfg, { warn, onQuotaCap } = {}) {
   // --agy-primary-home 是主账号的 HOME：没有租约时只用主账号，也在这里运行。
   const pool = cfg.gemini.accountPool;
   const modelCatalog = cfg.gemini.modelCatalog;
-  const maxWaitMs = (cfg.lockTimeoutSeconds ?? 600) * 1000;
   let pinned = null;
   let capInfo = null;
   if (pool) {
-    const account = poolAccount(pool, model ?? configured, args.conversation_id ? args.agy_home || homedir() : undefined, { modelCatalog, maxWaitMs });
+    const options = quotaOptions(cfg);
+    const account = poolAccount(pool, model ?? configured, args.conversation_id ? args.agy_home || homedir() : undefined, options);
     if (args.conversation_id) pinned = account.dir;
-    capInfo = geminiQuotaCap(pool, model ?? configured, cfg.maxGeminiRunningJobs, { warn, quotaTierCap: cfg.gemini.quotaTierCap, maxWaitMs });
+    capInfo = geminiQuotaCap(pool, model ?? configured, cfg.maxGeminiRunningJobs, { warn, ...options });
     onQuotaCap?.(capInfo);
   } else if (modelCatalog && (model ?? configured)) {
     const catalog = readModelCatalog(modelCatalog);

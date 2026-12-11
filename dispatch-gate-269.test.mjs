@@ -5,6 +5,28 @@ import { evaluateDispatchGate } from './dispatch-gate.mjs';
 
 const evaluate = (input, options = {}) => evaluateDispatchGate(input, { autoBootstrap: false, ...options });
 
+test('271 A8: rewrite preserves surrounding instructions and excluded text', () => {
+  const options = { gateCfg: { mode: 'rewrite' } };
+  const result = evaluate({ task: '先核对文件，贴出完整输出，不要删除文件。' }, options);
+  assert.equal(result.action, 'rewrite');
+  assert.match(result.output.task, /^先核对文件，.+，不要删除文件。$/);
+  const repeated = evaluate({ task: '「贴出完整输出」，贴出完整输出。不要贴出完整输出，必须贴出完整输出。' }, options);
+  assert.equal(repeated.action, 'rewrite');
+  assert.match(repeated.output.task, /^「贴出完整输出」，([^。]+)。不要贴出完整输出，必须\1。$/);
+  const excluded = '\r\n```\r\n给出定性结论\r\n```\r\n> 给出定性结论\r\n';
+  const mixed = evaluate({ task: '目标环境执行命令，给出定性结论。' + excluded }, options);
+  assert.equal(mixed.action, 'rewrite');
+  assert.ok(mixed.output.task.includes(excluded));
+  assert.doesNotMatch(mixed.output.task.split('\r')[0], /给出定性结论/);
+});
+
+test('271 A8: ambiguous masked match blocks with original input', () => {
+  const input = { task: '贴出完整输出。贴出 `保留原样` 完整输出。' };
+  const result = evaluate(input, { gateCfg: { mode: 'rewrite' } });
+  assert.equal(result.action, 'block');
+  assert.deepEqual(result.output, input);
+});
+
 test('dispatch gate is included in the published package', () => {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
   assert.ok(manifest.files.includes('dispatch-gate.mjs'));

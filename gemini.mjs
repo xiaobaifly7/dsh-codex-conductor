@@ -286,7 +286,25 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
         ...(isRefused ? { error_kind: 'model_refused' } : {}),
         ...(finalError ? { error: `${finalError}${error && stderr ? `：${stderr.trim().slice(-1400)}` : ''}`.slice(0, 2000) } : {}) });
     };
+    let checkTree = false;
     const finishStopped = () => {
+      if (closed && checkTree && !treeStopped) {
+        checkTree = false;
+        const probe = spawn(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+          ['-NoProfile', '-NonInteractive', '-Command',
+            `$live = Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid} OR ParentProcessId=${child.pid}" -ErrorAction Stop; if ($live) { exit 2 }; exit 0`],
+          { windowsHide: true, stdio: 'ignore', timeout: 15000 });
+        probe.on('error', () => {}).once('close', code => {
+          if (code === 0) {
+            treeStopped = true;
+            finishStopped();
+          } else {
+            checkTree = true;
+            setTimeout(finishStopped, code === 2 ? KILL_GRACE_MS : 60000).unref();
+          }
+        });
+        return;
+      }
       if (!closed || !treeStopped) return;
       confirmCleanup();
       finish(stopping);
@@ -303,7 +321,8 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
         spawn(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/T', '/F', '/PID', String(child.pid)],
           { windowsHide: true, stdio: 'ignore' }).on('error', kill).on('close', (code) => {
             treeStopped = code === 0;
-            kill();
+            checkTree = !treeStopped;
+            if (!closed) kill();
             finishStopped();
           });
       } else if (child.pid) {
