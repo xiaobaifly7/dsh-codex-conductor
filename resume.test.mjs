@@ -1685,6 +1685,37 @@ test('fallback auto resume waits for delaySeconds after host start; zero keeps t
 
 const timedTurn = (event, time, turn = 1) => ({ ...event, time, data: { ...event.data, turn } });
 
+test('audit271: startup reads raw events and reuses live log', async (context) => {
+  for (const delayed of [false, true]) {
+    const state = fixture(context, 'autoresume');
+    const agent = state.add('session-live');
+    agent.session = { log: state.events.get(agent.id) };
+    await processAutoResume({ ...state, delayed, hostStart: Date.now() + 60_000 });
+    assert.ok(state.calls.some(([operation]) => operation === 'rawRead'));
+    assert.ok(!state.calls.some(([operation]) => operation === 'queryRead'));
+    assert.equal(state.messages.length, 1);
+  }
+});
+
+test('audit271: startup rechecks retired and archived sessions', async (context) => {
+  for (const delayed of [false, true]) {
+    const fixtureState = fixture(context, 'autoresume');
+    fixtureState.add('session-old');
+    fixtureState.add('session-archived');
+    let retired = !delayed;
+    const resolve = fixtureState.services.sessionController.resolveAgent;
+    fixtureState.services.sessionController.resolveAgent = async id => {
+      const result = await resolve(id);
+      retired = true;
+      return result;
+    };
+    const result = await processAutoResume({ ...fixtureState, delayed, hostStart: Date.now() + 60_000,
+      retired: id => id === 'session-old' && retired, archived: id => id === 'session-archived' });
+    assert.deepEqual(result.sessions.map(entry => entry.reason), ['handed_over', 'archived']);
+    assert.equal(fixtureState.messages.length, 0);
+  }
+});
+
 function reloadFixture(t) {
   const boot = Math.ceil(performance.timeOrigin);
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: boot + 720_000 });

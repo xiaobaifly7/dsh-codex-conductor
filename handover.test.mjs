@@ -3,7 +3,23 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createAliases, instructionArchivePath } from './handover.mjs';
+import { createAliases, handOver, instructionArchivePath } from './handover.mjs';
+
+test('audit271: revert requires safe successor state', async () => {
+  for (const failLookup of [true, false]) {
+    let linked = true;
+    let resumed = false;
+    const services = {
+      sessionController: { resolveAgent: async id => id === 'new' && failLookup
+        ? { error: { code: 'session/unavailable' } } : { agent: { id, status: 'idle', session: { log: [] } } } },
+      goals: { get: agent => ({ id: 'goal', phase: agent.id === 'new' ? 'active' : 'paused' }),
+        pause() { throw new Error('busy'); }, resume() { resumed = true; } },
+    };
+    const aliases = { links: () => ({ new: { from: 'old', goalPaused: 'goal' } }), unlink() { linked = false; } };
+    const result = await handOver({ get: key => services[key] }, { aliases }, { revert: { from: 'old', to: 'new' } });
+    assert.deepEqual([result.reason, linked, resumed], ['successor_unavailable', true, false]);
+  }
+});
 
 const dir = (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'conductor-handover-'));

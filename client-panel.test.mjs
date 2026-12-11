@@ -1592,6 +1592,7 @@ test('IntentsDock hides on empty/404/error, renders collapsed and expanded read-
   assert.equal(host.requests.length, beforeHidden, 'hidden tab skips fetch');
   doc.hidden = false;
   listeners.get('visibilitychange')?.();
+  listeners.get('visibilitychange')?.();
   await host.flush();
   assert.equal(host.requests.length, beforeHidden + 1, 'visibilitychange triggers immediate refresh');
 

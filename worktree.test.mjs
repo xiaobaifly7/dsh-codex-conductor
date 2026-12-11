@@ -31,6 +31,57 @@ function repo(name) {
   return root;
 }
 
+test('audit271: merge preserves ignored main files', async () => {
+  const root = repo('ignored-merge');
+  const tree = await openWorktree({ repo: root, owner: 'session-aaaa1111-0000' });
+  const home = path.join(root, 'local.bin');
+  writeFileSync(home, 'original');
+  writeFileSync(path.join(tree.path, 'local.bin'), 'incoming');
+  git(tree.path, 'add', '-f', 'local.bin');
+  git(tree.path, 'commit', '-qm', 'incoming');
+  const result = await mergeWorktree({ ...tree, repo: root });
+  assert.deepEqual([result.status, readFileSync(home, 'utf8')], ['blocked', 'original']);
+});
+
+test('audit271: recycle stops on unreadable destination', async () => {
+  const root = repo('ignored-stat');
+  const slotPath = path.join(tmp, 'ignored-stat', 'slot');
+  git(root, 'worktree', 'add', '-q', '-b', 'job/test', slotPath, 'main');
+  const home = path.join(root, 'local.bin');
+  const incoming = path.join(slotPath, 'local.bin');
+  writeFileSync(home, 'original');
+  writeFileSync(incoming, 'incoming');
+  const result = await recycleJobWorktree({ repo: root, slotPath, convPath: root, convBranch: 'main', jobBranch: 'job/test',
+    _lstatSync(file, options) {
+      if (file === home) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      return lstatSync(file, options);
+    } });
+  assert.deepEqual([result.status, result.reason, readFileSync(home, 'utf8')], ['retained', 'ignored_clash', 'original']);
+  assert.equal(readFileSync(incoming, 'utf8'), 'incoming');
+});
+
+test('audit271: merge refuses switched conversation branch', async () => {
+  const root = repo('switched-conv');
+  const tree = await openWorktree({ repo: root, owner: 'session-aaaa1111-0000' });
+  git(tree.path, 'switch', '-q', '-c', 'other');
+  const before = git(root, 'rev-parse', 'other');
+  git(root, 'commit', '--allow-empty', '-qm', 'advance');
+  const result = await mergeWorktree({ ...tree, repo: root });
+  assert.equal(result.status, 'blocked');
+  assert.equal(git(root, 'rev-parse', 'other'), before);
+});
+
+test('audit271: retained slot requires registered branch', async () => {
+  const root = repo('switched-retained');
+  const slot = await acquireJobWorktree({ repo: root, convBranch: 'main', jobBranch: 'job/test' });
+  const reuseSlot = { ...slot, status: 'retained', owner: 'job-test' };
+  const reuse = () => acquireJobWorktree({ repo: root, reuseSlot, existingSlots: [reuseSlot], expectedOwner: reuseSlot.owner });
+  git(slot.path, 'switch', '-q', '-c', 'other');
+  await assert.rejects(reuse, /分支/);
+  git(slot.path, 'switch', '-q', '--detach');
+  await assert.rejects(reuse, /分支/);
+});
+
 test('paths and task text move from the repository into the worktree, and nothing else does', () => {
   assert.equal(repoFor(['D:\\work\\opsec'], ['d:/WORK/opsec/10-audit']), 'D:\\work\\opsec');
   assert.equal(repoFor(['D:\\work\\opsec'], ['D:\\work\\opsec2', '/mnt/d/work/other']), undefined);
