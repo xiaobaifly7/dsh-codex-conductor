@@ -155,7 +155,10 @@ FAKE_CODEX = textwrap.dedent(r"""
         finish()
     elif mode in ("sqlite_read", "sqlite_write"):
         # Reading a WAL database rewrites its -shm index; writing changes the database itself.
-        Path("data.db-shm" if mode == "sqlite_read" else "data.db").write_bytes(b"rewritten by the verifier\n")
+        if mode == "sqlite_read":
+            Path("data.db-shm").write_bytes(b"rewritten by the verifier\n")
+        else:
+            Path("data.db").write_bytes(b"SQLite format 3\0\x02\x02changed rows\n")
         finish()
     elif mode == "verification_overwrite_large":
         target = Path("a.txt")
@@ -1693,8 +1696,7 @@ class RunnerTests(unittest.TestCase):
                                                "question": "", "resolution": "mount the drive"}])
         self.assertIsNone(self.refusal_of(report=report))
 
-    def test_a_finished_turn_with_a_refusal_is_failed_and_carries_the_split(self):
-        # End to end through execute(): the result must stop claiming completed and offer the two-stage split.
+    def test_a_finished_turn_with_a_refusal_is_terminal_without_redispatch(self):
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner
 
@@ -1717,8 +1719,55 @@ class RunnerTests(unittest.TestCase):
             result = codex_runner.execute(args, "原任务", run_dir)
         self.assertEqual((result["status"], result["error_kind"], result["retryable"]), ("failed", "model_refused", False))
         self.assertEqual(result["refusal"]["reason"], "blocker")
-        self.assertIn("stage1", result["refusal"]["suggested_split"])
-        self.assertIn("不需要执行任何命令", result["refusal"]["suggested_split"]["stage2"])
+        self.assertNotIn("suggested_split", result["refusal"])
+
+    def test_retry_ignores_interrupted_attempt_output(self):
+        import codex_runner as runner
+
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="read-only", resume=None, timeout=60,
+                               schema=str(RUNNER.parents[1] / "report.v2.schema.json"), repeat_guard="off",
+                               context={"write": False}, backoff=0, retries=1, engine="codex")
+        report = self.sample_report()
+
+        def attempt(task, prompt, directory, thread, guard):
+            state = runner.attempt_state(None)
+            if task._attempt == 1:
+                (directory / "last_message.txt").write_text("{", encoding="utf-8")
+                state.update(end_reason="idle_timeout")
+            else:
+                state.update(completed=True, last_text=json.dumps(report), forced_exit=True)
+            return state
+
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(runner, "router_reachable", return_value=True), \
+                mock.patch.object(runner, "run_attempt", side_effect=attempt):
+            result = runner.execute(args, "retry", Path(self.tmp.name) / "retry")
+        self.assertEqual((result["attempts"], result["status"], result.get("error_kind")), (2, "completed", None))
+        self.assertEqual(result["structured"], report)
+
+    def test_cleanup_failure_survives_task_deadline(self):
+        import codex_runner as runner
+
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="read-only", resume=None, timeout=60, schema=None,
+                               repeat_guard="off", context={"write": False}, engine="gemini", agy_command="agy.exe",
+                               backoff=0, retries=0)
+        directory = Path(self.tmp.name) / "cleanup"
+        clock = [1000.0]
+
+        def attempt(*argv):
+            clock[0] += 61
+            return {**runner.attempt_state(None), "engine": "gemini", "end_reason": "process_cleanup_failed",
+                    "error": "cleanup unconfirmed"}
+
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(runner, "run_attempt", side_effect=attempt):
+            result = runner.execute(args, "cleanup", directory)
+        self.assertEqual(result["error_kind"], "process_cleanup_failed")
+        self.assertFalse(result["retryable"])
+        with mock.patch.object(runner, "acquire_file_lock", return_value=None) as lock:
+            self.assertTrue(runner.recheck_terminal_cleanup(directory, result)["cleanup_pending"])
+            lock.assert_called_once()
 
     def test_s1_cross_field_blocker_resolution_and_top_level_safety_boundary_are_refusals(self):
         # S1a: refusal action in message, safety reason in resolution, composite label on id (20261125-111408-f41784).
@@ -8938,6 +8987,53 @@ class RunnerTests(unittest.TestCase):
                     shutil.rmtree(Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / "SOURCE")
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_verification_rejects_growth_without_prefix_evidence(self):
+        import codex_runner as runner
+
+        _, project, _ = self.git_repo("large-log")
+        (project / "logs").mkdir()
+        target = project / "logs" / "watch.out"
+        target.write_bytes(b"a" * (runner.VERIFY_FILE_LIMIT + 1))
+        self.stored_job("SOURCE", {"status": "completed", "files_changed": [{"path": "a.txt"}]},
+                        cwd=str(project), scope=["logs"])
+        result = self.execute_host_verification(project, Path(self.tmp.name) / "run",
+                                                lambda: target.write_bytes(b"b" * (target.stat().st_size + 1)))
+        self.assertEqual((result["status"], result.get("error_kind")), ("failed", "verification_tree_changed"))
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_verification_checks_ordinary_shm_suffix(self):
+        _, project, _ = self.git_repo("ordinary-shm")
+        (project / "export").write_bytes(b"ordinary file")
+        target = project / "export-shm"
+        target.write_bytes(b"a")
+        self.stored_job("SOURCE", {"status": "completed", "files_changed": [{"path": target.name}]},
+                        cwd=str(project), scope=[target.name])
+        result = self.execute_host_verification(project, Path(self.tmp.name) / "run", lambda: target.write_bytes(b"bb"))
+        self.assertEqual((result["status"], result.get("error_kind")), ("failed", "verification_tree_changed"))
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_merge_rejects_already_staged_conflict_markers(self):
+        import codex_runner as runner
+
+        root, project, git = self.git_repo("staged-merge")
+        git("branch", "other")
+        (project / "a.txt").write_bytes(b"first\n")
+        git("commit", "-qam", "first")
+        first = git("rev-parse", "HEAD").strip()
+        git("switch", "-q", "other")
+        (project / "a.txt").write_bytes(b"second\n")
+        git("commit", "-qam", "second")
+        head = git("rev-parse", "HEAD")
+        with self.assertRaises(subprocess.CalledProcessError):
+            git("merge", first)
+        git("add", "sub/a.txt")
+        self.assertEqual(git("diff", "--name-only", "--diff-filter=U"), "")
+        result = {}
+        runner.commit_worktree({"routing": {"worktree_path": str(root)}}, Path(self.tmp.name), result)
+        self.assertIn("conflict markers remain in sub/a.txt", result.get("worktree_commit_error", ""))
+        self.assertEqual(git("rev-parse", "HEAD"), head)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_completed_write_job_commits_in_its_conversation_worktree_but_not_over_conflict_markers(self):
         root, _, git = self.git_repo("convwt")
         worktree = Path(self.tmp.name).resolve() / "convwt-space" / "w"
@@ -8994,7 +9090,7 @@ class RunnerTests(unittest.TestCase):
         for mode, expected in (("sqlite_read", ("completed", None)), ("sqlite_write", ("failed", ["sub/data.db"]))):
             with self.subTest(mode=mode):
                 _, project, _ = self.git_repo(f"verification-{mode}")
-                (project / "data.db").write_bytes(b"rows\n")
+                (project / "data.db").write_bytes(b"SQLite format 3\0\x02\x02")
                 (project / "data.db-shm").write_bytes(b"index\n")
                 self.stored_job("SOURCE", {"status": "completed", "files_changed": [{"path": "data.db"}, {"path": "data.db-shm"}]},
                                 cwd=str(project), scope=[])
@@ -9718,6 +9814,8 @@ class ProviderRetryTests(unittest.TestCase):
         import agy_runner
         import codex_runner as runner
 
+        requests = []
+
         def run_with_replies(replies, *, lock_timeout=10, budget=60):
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -9739,6 +9837,7 @@ class ProviderRetryTests(unittest.TestCase):
                 def fake_post(_self, route, body, timeout=5):
                     if route == "release":
                         return 200, {"ok": True}
+                    requests.append((clock[0] - 1000, body["waitMs"], timeout))
                     try:
                         return next(reply_iter)
                     except StopIteration:
@@ -9767,16 +9866,23 @@ class ProviderRetryTests(unittest.TestCase):
         leased = (200, {"ok": True, "leaseId": "L1", "ttlMs": 60000, "account": {"id": "acc1", "home": "/h1"}})
         ok_res, ok_sleeps, ok_events, ok_procs = run_with_replies([no_acct, no_acct, leased], lock_timeout=20)
         self.assertEqual((ok_res["status"], ok_procs), ("completed", 1))
+        for elapsed, wait_ms, timeout in requests:
+            self.assertLessEqual(wait_ms / 1000, 20 - elapsed)
+            self.assertLessEqual(timeout, 20 - elapsed)
         self.assertEqual(len(ok_sleeps), 2)
         self.assertTrue(any(e.get("phase") == "engine_wait" and e.get("reason") == "no_account" for e in ok_events))
 
         # 2. Persistent temporary no_account waits until lock_timeout, then fails with lock_timeout.
-        to_res, to_sleeps, to_events, to_procs = run_with_replies([no_acct], lock_timeout=5)
+        to_res, to_sleeps, to_events, to_procs = run_with_replies([no_acct], lock_timeout=7)
         self.assertEqual((to_res["status"], to_res["error_kind"], to_procs), ("failed", "lock_timeout", 0))
         self.assertEqual(to_res["lease_code"], "no_account")
         self.assertTrue(to_res["retry_budget_exhausted"])
         self.assertTrue(len(to_sleeps) >= 1)
         self.assertTrue(any(e.get("phase") == "engine_wait" for e in to_events))
+
+        requests.clear()
+        short, _, _, starts = run_with_replies([leased], lock_timeout=5)
+        self.assertEqual((short["error_kind"], starts, requests), ("lock_timeout", 0, []))
 
         # 3. Terminal no_account (model_unsupported / auth_required) fails immediately without waiting.
         term = (503, {"ok": False, "code": "no_account", "error": "model_unsupported", "reason": "model_unsupported"})

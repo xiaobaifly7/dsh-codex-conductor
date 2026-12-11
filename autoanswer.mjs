@@ -6,7 +6,8 @@ const { validSessionId, writeJsonAtomic, writeTextAtomic } = await import(new UR
 const MINUTE = 60_000;
 const RELOAD_GRACE = 30_000;
 const HISTORY_LIMIT = 300;
-const RECOMMENDED = /recommended|推荐/i;
+const RECOMMENDED = /\brecommended\b|推荐/i;
+const NOT_RECOMMENDED = /(?:不|非|勿|未)\s*推荐|\b(?:not|never)[\s-]+(?:\w+\s+)?recommended\b|\bunrecommended\b/i;
 // 用户不在时代答高风险提问：优先选这类「先不做」的选项。
 const DEFERRING = /跳过|暂不|先不|稍后|以后再|不执行|不要|保留|保持现状|取消|skip|later|defer|cancel|keep/i;
 const PRIVATE = /密码|密钥|口令|凭据|token|secret|passw[o]rd|credentials?|bearer|api[ _-]?key|PRIVATE KEY-----|\b(?:sk-|gh[pousr]_)[\w-]{12,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i;
@@ -52,7 +53,8 @@ export function normalizeAutoAnswer(value, unknownConfig, logger) {
 }
 
 function recommendation(question, freeText, notice) {
-  const options = question.options ?? [];
+  const options = (question.options ?? []).filter(option =>
+    !NOT_RECOMMENDED.test(option.label) && !NOT_RECOMMENDED.test(option.description ?? ''));
   const marked = options.filter((option) => RECOMMENDED.test(option.label) || RECOMMENDED.test(option.description ?? ''));
   const preferred = marked.length ? marked : options.slice(0, 1);
   const selected = (question.multiSelect ? preferred : preferred.slice(0, 1)).map((option) => option.label);
@@ -134,11 +136,11 @@ export function registerAutoAnswer({ ctx, settings, directory, now = Date.now, a
       ...(q.options ?? []).flatMap((o) => [o.label, o.description])].some((value) => value && risk.test(value));
     function block(item, immediate = false) {
       if (!immediate && !allowed(item.agent, item.askedAt)) return 'user_stopped';
-      if (item.questions.some(q => q.question?.startsWith('[owner_only]'))) return 'owner_only';
       if (item.manual || (item.key && (!manual || manual.has(item.key)))) return 'manual';
-      if (item.questions.some(risky)) return 'risky';
       if (settings.excludeSessions.includes(item.agent.id) || (settings.subagents === false && item.agent.session.header?.origin === 'subagent') ||
           item.questions.some((q) => q.intent)) return 'excluded';
+      if (item.questions.some(q => q.question?.startsWith('[owner_only]'))) return 'owner_only';
+      if (item.questions.some(risky)) return 'risky';
       return item.failed ? 'failed' : null;
     }
     function record(item, choices, skip) {

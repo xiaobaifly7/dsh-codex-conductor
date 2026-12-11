@@ -6578,7 +6578,6 @@ test('a continuation round that failed on infrastructure without doing anything 
   // 不用核验，也不能直接续接这一轮；回执指向父任务。
   await assert.rejects(h.tools.codex_verify.execute({ job_id: child.job_id }, exec), /因 permanent 失败，执行端没跑命令也没改文件，不必核验。对上一轮 PARENT 调 codex_continue/);
   await assert.rejects(h.tools.codex_continue.execute({ job_id: child.job_id, wait_seconds: 0 }, exec), /这一轮不算返工.*对上一轮 PARENT 调 codex_continue/);
-  // 执行端锁定为 Codex 时与 codex_run 一致：不传 engine 的续接改派 Gemini，显式要 Codex 的按额度拒绝。
   const locked = harness({ config: { gemini: GEMINI, allowHostAccess: true, defaultHostAccess: true, lockEngine: true, defaultEngine: 'codex',
     startResult: { job_id: 'LOCKED', status: 'running' },
     listResult: (argv) => argv.includes('--parent-job') ? { jobs: [child], total: 1 } : { jobs: [], total: 0 } } });
@@ -6586,18 +6585,11 @@ test('a continuation round that failed on infrastructure without doing anything 
   await locked.tools.codex_status.execute({ job_id: child.job_id }, exec);
   await assert.rejects(locked.tools.codex_continue.execute({ job_id: 'PARENT', engine: 'codex', resolution: 'x', wait_seconds: 0 }, exec), /Codex 额度已用完/);
   await assert.rejects(locked.tools.codex_run.execute({ ...RUN, cwd, engine: 'codex', host_access: true }, exec), /Codex 额度已用完/);
-  assert.equal((await locked.tools.codex_continue.execute({ job_id: 'PARENT', resolution: 'x', wait_seconds: 0 }, exec)).job_id, 'LOCKED');
-  const lockedStart = locked.requests.find(({ argv }) => argv[0] === 'start').argv;
-  assert.equal(lockedStart[lockedStart.indexOf('--engine') + 1], 'gemini');
-  // 拒绝回执让改传 engine: "gemini"：照做就与自动改派走同一条路放行，不再来回被拒。
-  for (const send of [() => locked.tools.codex_run.execute({ ...RUN, cwd, engine: 'gemini', host_access: true }, exec),
-    () => locked.tools.codex_continue.execute({ job_id: 'PARENT', engine: 'gemini', resolution: 'x', wait_seconds: 0 }, exec)]) {
-    const sent = await send();
-    assert.equal(sent.job_id, 'LOCKED');
-    assert.doesNotMatch(sent.next ?? '', /没有按 engine=gemini 执行/);
-    const argv = locked.requests.filter(({ argv }) => argv[0] === 'start').at(-1).argv;
-    assert.equal(argv[argv.indexOf('--engine') + 1], 'gemini');
+  for (const engine of [undefined, 'gemini']) {
+    await assert.rejects(locked.tools.codex_run.execute({ ...RUN, cwd, engine, host_access: true }, exec), /额度已用完.*锁定/);
+    await assert.rejects(locked.tools.codex_continue.execute({ job_id: 'PARENT', engine, resolution: 'x', wait_seconds: 0 }, exec), /额度已用完.*锁定/);
   }
+  assert.equal(locked.requests.some(({ argv }) => argv[0] === 'start'), false);
   // 对父任务续接：不再返回失败子轮；Codex 额度用完，改派 Gemini 新会话，任务书带原任务和上一轮报告。
   const value = await h.tools.codex_continue.execute({ job_id: 'PARENT', resolution: '上一轮只因额度失败', wait_seconds: 0 }, exec);
   assert.equal(value.job_id, 'NEXT');

@@ -22,6 +22,34 @@ const question = (options = [choice('方案 A'), choice('方案 B')], fields = {
 const humanAnswer = { answers: [{ id: 'choice', selected: ['方案 B'] }] };
 const flush = () => new Promise(setImmediate);
 
+test('audit271: defer respects manual exclusions', async (context) => {
+  const tick = clock(context);
+  const fixture = host(context, { allowSubagents: true, settings: { whenRisky: 'defer', excludeSessions: ['session-a'], subagents: false } });
+  const panel = fixture.load();
+  const risky = question(undefined, { detail: '删除' });
+  const pending = [
+    fixture.open([risky]),
+    fixture.open([risky], { owner: fixture.session('session-child', 'subagent') }),
+    fixture.open([{ ...risky, intent: { kind: 'approval' } }], { owner: fixture.session('session-approval') }),
+  ];
+  tick();
+  await flush();
+  assert.deepEqual(panel.snapshot().pending.map(item => item.reason), Array(3).fill('excluded'));
+  for (const request of pending) { request.submit(humanAnswer); await request.result; }
+});
+
+test('audit271: ignore negated recommendations', async (context) => {
+  const tick = clock(context);
+  const fixture = host(context);
+  fixture.load();
+  const pending = fixture.open([
+    question([choice('A', '不推荐'), choice('B', '推荐')]),
+    question([choice('C', 'not recommended'), choice('D', 'Recommended')], { id: 'multi', multiSelect: true }),
+  ]);
+  tick();
+  assert.deepEqual((await pending.result).answers.map(answer => answer.selected), [['B'], ['D']]);
+});
+
 function host(t, options = {}) {
   const { directory = fixtureDirectory(t), settings = {}, serviceAvailable = true, allowSubagents = false, allowed } = options;
   const listeners = new Map();

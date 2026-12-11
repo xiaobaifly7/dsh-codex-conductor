@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createAutoResolveStore, canonicalIntentId, AUTO_RESOLVE_MAX_ATTEMPTS, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS } from './intent.mjs';
 import { lastSuccessor } from './handover.mjs';
+import { sendSessionMessage } from './resume.mjs';
 
 const repo = path.dirname(fileURLToPath(import.meta.url));
 const source = fs.readFileSync(path.join(repo, 'index.mjs'), 'utf8');
@@ -187,6 +188,62 @@ function notificationContext(directory, ownerDecisions = 'owner') {
 }
 const recordInput = { ...input, sessionId: 'A', repo: entry.repo, convBranch: entry.branch, failureReason: 'failed', cleanFiles: input.files };
 const conflictRecord = context => context.autoResolveStore.getConflict(entry.repo, entry.branch, 'I1', input.conflictKey);
+
+test('271 S2: exhausted notice stays pending after user stop', async () => {
+  const directory = state('stopped');
+  const context = notificationContext(directory);
+  context.autoResolveStore.markExhausted(recordInput);
+  context.automaticJobAllowed = () => false;
+  await context._attemptAutoResolveConflictUnlocked(input);
+  context.automaticJobAllowed = () => true;
+  context.notifyPlannerAutoResolveBlocked = loadNotify(directory, {
+    ctx: { get: () => ({ resolveAgent() {} }) },
+    sendSessionMessage: async () => { context.automaticJobAllowed = () => false; return { status: 'busy' }; },
+  });
+  await context._attemptAutoResolveConflictUnlocked(input);
+  assert.equal(conflictRecord(context).notified_at, null);
+  assert.equal(fs.existsSync(path.join(directory, 'send-request.json')), false);
+});
+
+test('271: stop while loading the recipient cancels direct and queued notices', async () => {
+  const directory = state('stopped-direct');
+  const context = notificationContext(directory);
+  let sent = false;
+  const agent = { id: 'A', followup() { sent = true; } };
+  const services = {
+    agents: new Map([['A', agent]]),
+    sessionController: { resolveAgent: async () => ({ agent }) },
+    sessionQuery: { readSession: async () => { context.automaticJobAllowed = () => false; return { events: [] }; } },
+  };
+  context.notifyPlannerAutoResolveBlocked = loadNotify(directory, { ctx: { get: key => services[key] }, sendSessionMessage });
+  context.autoResolveStore.markExhausted(recordInput);
+  await context._attemptAutoResolveConflictUnlocked(input);
+  assert.equal(sent, false);
+  assert.equal(conflictRecord(context).notified_at, null);
+  assert.deepEqual(fs.readdirSync(directory), []);
+});
+
+test('271: user stop suppresses a contradiction notice', async () => {
+  const directory = state('stopped-contradiction');
+  const context = notificationContext(directory);
+  context.automaticJobAllowed = () => false;
+  await context.recordAutoResolveContradiction(recordInput);
+  assert.deepEqual(fs.readdirSync(directory), []);
+});
+
+test('271: auto-resolve keeps the stop guard through dispatch', async () => {
+  const context = notificationContext(state('dispatch-stop'));
+  context.dispatchingAutoResolveJobs = new Set();
+  const prevAttemptJob = { started_at: 123 };
+  let source;
+  context.dispatch = async (...args) => {
+    source = args.at(-1).automaticSource;
+    throw Object.assign(new Error('stopped'), { code: 'USER_STOPPED' });
+  };
+  const result = await context._attemptAutoResolveConflictUnlocked({ ...input, prevAttemptJob });
+  assert.equal(source, prevAttemptJob);
+  assert.equal(result.status, 'user_stopped');
+});
 
 test('F2: exhausted notice retries after a busy channel without redispatch', async () => {
   const directory = state('exhausted');

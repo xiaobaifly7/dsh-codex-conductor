@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 const { writeJsonAtomic } = await import(new URL(`./handover.mjs${new URL(import.meta.url).search}`, import.meta.url));
-const { createIntentStore, buildSessionIntents } = await import(new URL(`./intent.mjs${new URL(import.meta.url).search}`, import.meta.url));
+const { createIntentStore, buildSessionIntents, readStoreForUpdate, indexGeminiHistory, listSessionJobsAll } =
+  await import(new URL(`./intent.mjs${new URL(import.meta.url).search}`, import.meta.url));
 
 export const PURPOSE_MAX_CHARS = 18;
 export const HANDOFF_PREFIX_RE = /^(?:\[(?:交接←|已交接→)[^\]]+\]\s*)+/;
@@ -176,7 +177,7 @@ export function createPurposeStore(stateDirectory, { logger } = {}) {
       throw new Error('codex_purpose: 会话编号无效。');
     }
     const cleanPurpose = normalizePurpose(purpose);
-    const data = read();
+    const data = readStoreForUpdate(file);
     const prev = data[sessionId] && typeof data[sessionId] === 'object' ? data[sessionId] : {};
     const entry = {
       purpose: cleanPurpose,
@@ -226,7 +227,8 @@ export function createPurposeStore(stateDirectory, { logger } = {}) {
 export function createMergeHealthStore(stateDirectory, { logger } = {}) {
   const file = stateDirectory ? path.join(stateDirectory, 'merge-health.json') : '';
 
-  const read = () => {
+  const read = () => readStoreForUpdate(file, { version: 1, entries: {} });
+  const snapshot = () => {
     const raw = readJsonFile(file, null);
     if (raw && typeof raw === 'object' && raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)) {
       return { version: 1, entries: raw.entries };
@@ -743,7 +745,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
 
   const retryableConversationEntries = (repos = null) => {
     const allowedRepos = Array.isArray(repos) && repos.length ? new Set(repos.map(canonPathKey)) : null;
-    return Object.values(read().entries).filter((entry) =>
+    return Object.values(snapshot().entries).filter((entry) =>
       entry &&
       entry.source === 'conversation_merge' &&
       ['blocked', 'error'].includes(entry.status) &&
@@ -752,7 +754,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
 
   const retryableIntentEntries = (repos = null) => {
     const allowedRepos = Array.isArray(repos) && repos.length ? new Set(repos.map(canonPathKey)) : null;
-    return Object.values(read().entries).filter((entry) =>
+    return Object.values(snapshot().entries).filter((entry) =>
       entry &&
       entry.source === 'intent_merge' &&
       entry.intent_id &&
@@ -859,7 +861,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
   };
 
   const readPrunedEntries = (nowMs = Date.now()) => {
-    const data = read();
+    let data;
+    try { data = read(); } catch { return {}; }
     if (pruneMainTouchEntries(data.entries, nowMs)) write(data);
     return data.entries;
   };
@@ -918,21 +921,16 @@ export function extractWaitingState(rows, { liveRunning = false, runningJobs = 0
 }
 
 export function gitRevCount(repo, baseBranch, branch, cache = new Map(), signal = undefined) {
-  if (!repo || !baseBranch || !branch) return Promise.resolve(0);
+  if (!repo || !baseBranch || !branch) return Promise.resolve(null);
   const key = `${canonPathKey(repo)}::${baseBranch}..${branch}`;
   if (cache.has(key)) return cache.get(key);
-  if (!existsSync(repo)) {
-    const zero = Promise.resolve(0);
-    cache.set(key, zero);
-    return zero;
-  }
+  if (!existsSync(repo)) return Promise.resolve(null);
   const p = new Promise((resolve) => {
     execFile('git', ['-c', 'core.longpaths=true', '-C', repo, 'rev-list', '--count', `${baseBranch}..${branch}`],
       { timeout: 8_000, windowsHide: true, signal, maxBuffer: 64 * 1024 },
       (error, stdout) => {
-        if (error) return resolve(0);
-        const n = Number.parseInt(String(stdout || '').trim(), 10);
-        resolve(Number.isFinite(n) && n > 0 ? n : 0);
+        const count = String(stdout || '').trim();
+        resolve(!error && /^\d+$/.test(count) ? Number(count) : null);
       });
   });
   cache.set(key, p);
@@ -1134,7 +1132,8 @@ export async function buildWorkspaceOverview({
       sessionHeaders.set(sid, { id: sid, cwd: pEntry?.project || '', createdAt: Date.parse(pEntry?.updatedAt || 0) || 0 });
     }
   }
-  const allIntents = intentStore ? intentStore.all() : readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-intents.json') : '', {});
+  intentStore ??= createIntentStore(stateDirectory);
+  const allIntents = intentStore.all() ?? {};
   for (const [sid, iEntry] of Object.entries(allIntents || {})) {
     if (!sessionHeaders.has(sid) && SESSION_ID_RE.test(sid) && Array.isArray(iEntry?.intents) && iEntry.intents.length) {
       sessionHeaders.set(sid, { id: sid, cwd: '', createdAt: Date.parse(iEntry?.updatedAt || 0) || 0 });
@@ -1225,6 +1224,23 @@ export async function buildWorkspaceOverview({
     tipIds.add(sid);
   }
 
+  const jobsByTip = new Map();
+  const tipByOwner = new Map();
+  for (const id of tipIds) {
+    const chain = [id, ...predecessorsOf(id)];
+    if (!chain.some(owner => allIntents[owner]?.intents?.length) ||
+        chain.some(owner => allIntents[owner]?.inherited_from) || latestTipOf(id) !== id) continue;
+    for (const owner of chain) tipByOwner.set(owner, id);
+  }
+  if (new Set(tipByOwner.values()).size > 1 && conductor?.list) {
+    const owners = [...tipByOwner.keys()];
+    const jobs = await listSessionJobsAll(conductor, owners[0], owners.slice(1), signal, true).catch(() => null);
+    if (jobs?.every(job => tipByOwner.has(job?.context?.owner))) {
+      for (const tip of tipByOwner.values()) jobsByTip.set(tip, []);
+      for (const job of jobs) jobsByTip.get(tipByOwner.get(job.context.owner)).push(job);
+    }
+  }
+  let geminiHistory;
   const conversations = [];
   for (const sid of tipIds) {
     const header = sessionHeaders.get(sid) || { id: sid };
@@ -1287,15 +1303,17 @@ export async function buildWorkspaceOverview({
     for (const wt of wtList) {
       if (wt.status !== 'open' || !wt.repo || !wt.branch || !wt.base_branch) continue;
       const ahead = await revCountFn(wt.repo, wt.base_branch, wt.branch, revCache, signal);
-      let jobAhead = 0;
+      const counts = [ahead];
       for (const sl of jobSlots) {
         if (sl.status !== 'idle' && sl.conv_branch === wt.branch && sl.branch && canonPathKey(sl.repo) === canonPathKey(wt.repo)) {
-          jobAhead += await revCountFn(wt.repo, wt.branch, sl.branch, revCache, signal);
+          counts.push(await revCountFn(wt.repo, wt.branch, sl.branch, revCache, signal));
         }
       }
-      unmergedCommits += ahead + jobAhead;
+      for (const count of counts) {
+        unmergedCommits = count === null || unmergedCommits === null ? null : unmergedCommits + count;
+      }
       const lm = wt.last_merge;
-      if (lm && ['blocked', 'conflict', 'error'].includes(lm.status) && (ahead > 0 || lm.status === 'conflict')) {
+      if (lm && ['blocked', 'conflict', 'error'].includes(lm.status) && (ahead !== 0 || lm.status === 'conflict')) {
         const key = `conv::${sid}::${canonPathKey(wt.repo)}`;
         const already = issues.some((i) => i.source === 'conversation_merge' && canonPathKey(i.repo) === canonPathKey(wt.repo));
         if (!already) {
@@ -1424,9 +1442,12 @@ export async function buildWorkspaceOverview({
         const snapshot = await buildSessionIntents({
           sessionId: sid,
           stateDirectory,
-          intentStore: intentStore ?? createIntentStore(stateDirectory),
+          intentStore,
+          intentSnapshot: allIntents,
           mergeHealthStore,
-          aliases: { predecessors: () => preds },
+          aliases: { predecessors: predecessorsOf },
+          jobs: jobsByTip.get(sid),
+          geminiHistory: geminiHistory ??= indexGeminiHistory(stateDirectory),
           ctx,
           conductor,
           dshHome: home,

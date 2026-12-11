@@ -153,6 +153,23 @@ function describeFailedJob(job) {
 
 const PASSING_VERIFICATION = new Set(['verified', 'accepted_deviations']);
 
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export function readStoreForUpdate(file, initial = {}) {
+  if (!file) return initial;
+  let data;
+  try { data = JSON.parse(readFileSync(file, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return initial;
+    throw error;
+  }
+  if (!isRecord(data) || (initial.entries && !isRecord(data.entries)) ||
+      ('closed_contradiction_jobs' in initial && 'closed_contradiction_jobs' in data && !isRecord(data.closed_contradiction_jobs))) {
+    throw new Error(`${path.basename(file)} 结构无效，已停止写入`);
+  }
+  return { ...initial, ...data };
+}
+
 function readJsonFile(file, fallback) {
   if (!file) return fallback;
   try {
@@ -493,7 +510,8 @@ function normalizeSessionEntry(entry) {
 export function createIntentStore(stateDirectory, { logger } = {}) {
   const file = stateDirectory ? path.join(stateDirectory, 'session-intents.json') : '';
 
-  const read = () => {
+  const read = () => readStoreForUpdate(file);
+  const snapshot = () => {
     const raw = readJsonFile(file, null);
     return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   };
@@ -506,7 +524,7 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
 
   const get = (sessionId) => {
     if (typeof sessionId !== 'string' || !sessionId) return null;
-    return normalizeSessionEntry(read()[sessionId]);
+    return normalizeSessionEntry(snapshot()[sessionId]);
   };
 
   const resolveFromData = (data, sessionId, { aliases } = {}) => {
@@ -543,7 +561,7 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
     return { intents: [], job_links: mergedLinks, fromSessionId: null, updatedAt: null, inherited_from: null, inherited_job_ids: [], max_intent_num: maxNum };
   };
 
-  const resolve = (sessionId, opts = {}) => resolveFromData(read(), sessionId, opts);
+  const resolve = (sessionId, opts = {}) => resolveFromData(opts.snapshot ?? snapshot(), sessionId, opts);
 
   const ensureEntry = (data, sessionId, { aliases } = {}) => {
     if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) {
@@ -846,7 +864,7 @@ export function createIntentStore(stateDirectory, { logger } = {}) {
 
   return {
     file,
-    all: read,
+    all: snapshot,
     get,
     resolve,
     activeIntents,
@@ -878,7 +896,8 @@ export function autoResolveConflictKey(kind, files, { sourceJobId = null } = {})
 export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   const file = stateDirectory ? path.join(stateDirectory, 'intent-autoresolve.json') : '';
 
-  const read = () => {
+  const read = () => readStoreForUpdate(file, { version: 1, entries: {}, closed_contradiction_jobs: {} });
+  const snapshot = () => {
     const raw = readJsonFile(file, null);
     if (raw && typeof raw === 'object' && raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)) {
       const closed = raw.closed_contradiction_jobs && typeof raw.closed_contradiction_jobs === 'object' && !Array.isArray(raw.closed_contradiction_jobs)
@@ -910,7 +929,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   const get = (repo, convBranch, intentId) => {
     const key = entryKey(repo, convBranch, intentId);
     if (!key) return null;
-    const entry = read().entries[key];
+    const entry = snapshot().entries[key];
     return entry && typeof entry === 'object' ? entry : null;
   };
 
@@ -937,7 +956,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
     const cid = canonicalIntentId(intentId);
     if (!cid) return [];
     const idSet = new Set(Array.isArray(sessionIds) ? sessionIds.filter(Boolean) : (sessionIds ? [sessionIds] : []));
-    const allEntries = Object.values(read().entries);
+    const allEntries = Object.values(snapshot().entries);
     return allEntries.filter((entry) =>
       entry &&
       typeof entry === 'object' &&
@@ -1297,7 +1316,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   };
 
   const getClosedContradictionJobIds = () => {
-    const data = read();
+    const data = snapshot();
     return new Set(Object.keys(data.closed_contradiction_jobs || {}));
   };
 
@@ -1343,7 +1362,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
   const findContradictoryForSession = (sessionIds) => {
     const idSet = new Set(Array.isArray(sessionIds) ? sessionIds.filter(Boolean) : (sessionIds ? [sessionIds] : []));
     const results = [];
-    for (const entry of Object.values(read().entries || {})) {
+    for (const entry of Object.values(snapshot().entries || {})) {
       if (!entry || typeof entry !== 'object' || !entry.conflicts) continue;
       if (idSet.size && entry.session_id && !idSet.has(entry.session_id)) continue;
       for (const rec of Object.values(entry.conflicts)) {
@@ -1357,7 +1376,7 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
 
   return {
     file,
-    all: read,
+    all: snapshot,
     get,
     getConflict,
     getTotalAttempts,
@@ -2031,7 +2050,7 @@ function loadActiveQuestions(sessionId, { ctx, stateDirectory, dshHome } = {}) {
   return [];
 }
 
-async function listSessionJobsAll(conductor, sessionId, predecessors, signal) {
+export async function listSessionJobsAll(conductor, sessionId, predecessors, signal, requireComplete = false) {
   if (!conductor || typeof conductor.list !== 'function') return [];
   const all = [];
   let offset = 0;
@@ -2044,10 +2063,28 @@ async function listSessionJobsAll(conductor, sessionId, predecessors, signal) {
     }, signal);
     const batch = Array.isArray(page?.jobs) ? page.jobs : [];
     all.push(...batch);
+    if (page?.eof === true && Array.isArray(page.jobs)) return all;
     if (page?.eof !== false || !Number.isFinite(page?.next_offset) || batch.length === 0) break;
     offset = page.next_offset;
   }
-  return all;
+  return requireComplete ? null : all;
+}
+
+export function indexGeminiHistory(stateDirectory) {
+  const bySession = new Map();
+  if (!stateDirectory) return bySession;
+  let lines;
+  try { lines = readFileSync(path.join(stateDirectory, 'gemini-history.jsonl'), 'utf8').split('\n'); }
+  catch { return bySession; }
+  for (const [index, line] of lines.entries()) {
+    if (!line) continue;
+    let record;
+    try { record = JSON.parse(line); } catch { continue; }
+    if (!record?.session) continue;
+    if (!bySession.has(record.session)) bySession.set(record.session, []);
+    bySession.get(record.session).push({ index, record });
+  }
+  return bySession;
 }
 
 function latestUpdatedAtIso(intent, jobs) {
@@ -2158,6 +2195,8 @@ export async function buildSessionIntents({
   dshHome = '',
   signal = undefined,
   jobs: providedJobs = null,
+  intentSnapshot = null,
+  geminiHistory = null,
   activeQuestions: providedQuestions = null,
   activeGeminiWrites = null,
   pendingLegacyConvs = null,
@@ -2169,7 +2208,7 @@ export async function buildSessionIntents({
   const predecessors = readHandoverPredecessors(sessionId, stateDirectory, aliases);
   const chain = [sessionId, ...predecessors];
   const chainSet = new Set(chain);
-  const resolved = store.resolve(sessionId, { aliases: { predecessors: () => predecessors } });
+  const resolved = store.resolve(sessionId, { aliases: { predecessors: () => predecessors }, snapshot: intentSnapshot });
   const intents = resolved.intents;
 
   if (!intents.length) {
@@ -2254,21 +2293,18 @@ export async function buildSessionIntents({
     }
     return null;
   };
-  const geminiHistoryPath = stateDirectory ? path.join(stateDirectory, 'gemini-history.jsonl') : '';
-  if (geminiHistoryPath && existsSync(geminiHistoryPath)) {
-    try {
-      const rawLines = readFileSync(geminiHistoryPath, 'utf8').split('\n').filter(Boolean);
-      for (const line of rawLines) {
-        let rec;
-        try { rec = JSON.parse(line); } catch { continue; }
-        if (!rec || typeof rec !== 'object') continue;
-        if (!rec.session) continue;
-        const cid = geminiIntentOf(rec);
-        if (!cid || !intentIdSet.has(cid)) continue;
-        if (typeof rec.id === 'string' && rec.id) recordedGeminiIds.add(JSON.stringify([rec.session, rec.id]));
-        geminiEntries.push({ ...rec, _intentId: cid, _active: false });
-      }
-    } catch {}
+  const history = geminiHistory ?? indexGeminiHistory(stateDirectory);
+  const historyOwners = new Set(chain);
+  if (isDerivedInheritance) historyOwners.add(resolved.inherited_from);
+  for (const intent of intents) {
+    for (const write of intent.inherited_gemini_writes ?? []) historyOwners.add(write.session);
+  }
+  const records = [...historyOwners].flatMap(owner => history.get(owner) ?? []).sort((left, right) => left.index - right.index);
+  for (const { record: rec } of records) {
+    const cid = geminiIntentOf(rec);
+    if (!cid || !intentIdSet.has(cid)) continue;
+    if (typeof rec.id === 'string' && rec.id) recordedGeminiIds.add(JSON.stringify([rec.session, rec.id]));
+    geminiEntries.push({ ...rec, _intentId: cid, _active: false });
   }
   if (Array.isArray(activeGeminiWrites)) {
     for (const item of activeGeminiWrites) {

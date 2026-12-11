@@ -242,7 +242,7 @@ function resumePendingInbox(agent, sessionId) {
   }
 }
 
-async function resumeSession(ctx, sessionId, message, { send = false, queue = false, automatic, reload, signal } = {}) {
+async function resumeSession(ctx, sessionId, message, { send = false, queue = false, automatic, reload, signal, canNotify } = {}) {
   let method = null;
   const basis = {};
   const result = (status, reason, method = null) => ({ sessionId, status, reason,
@@ -276,18 +276,21 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
     // queue: a running agent's followup lands in next-turn, the same path as the UI's Queue mode.
     if (agent.status === 'running' && !queue) return skipped('running');
     // Resolve first: the host closes a crashed, unterminated turn as interrupted.
-    let events = (reload && agent.session?.log) || (await query.readSession(sessionId)).events;
+    const useLiveLog = reload || automatic?.delayed ||
+      (automatic?.lastTurn === 'unterminated' && lastTurnEvent(agent.session?.log)?.type === 'turn/end');
+    let events = (useLiveLog && agent.session?.log) || (await query.readSession(sessionId)).events;
     if (signal?.aborted) return skipped('unloaded');
     if (agents.get(sessionId) !== agent) return skipped('session_changed');
+    if (canNotify && !canNotify(agent)) return skipped('user_stopped');
     if (automatic) basis.agentStatus = agent.status;
     if (agent.status === 'running' && !queue) return skipped('running');
     if (!send) {
       if (automatic || reload) events = agent.session?.log ?? events;
       const lastTurn = lastTurnEvent(reload ? agent.session?.log ?? events : events);
       const ended = lastTurn?.type === 'turn/end' ? lastTurn.data?.reason?.kind : undefined;
+      const reason = reload?.skip() ?? automatic?.skip?.();
+      if (reason) return skipped(reason);
       if (reload) {
-        const reason = reload.skip();
-        if (reason) return skipped(reason);
         if (userStopped(lastTurn)) return skipped('user_stopped');
         if (ended !== 'interrupted' || turnKey(lastTurn) !== reload.turn) return skipped('resumed_after_reload');
       }
@@ -415,8 +418,8 @@ async function processRequest({ ctx, directory }, kind) {
   return result;
 }
 
-export function sendSessionMessage(ctx, sessionId, message, { queue = true, signal } = {}) {
-  return resumeSession(ctx, sessionId, message, { send: true, queue, signal });
+export function sendSessionMessage(ctx, sessionId, message, { queue = true, signal, canNotify } = {}) {
+  return resumeSession(ctx, sessionId, message, { send: true, queue, signal, canNotify });
 }
 
 export function processResumeRequest(options) {
@@ -482,8 +485,8 @@ export async function processAutoResume({ ctx, directory, autoResume, signal, de
         else if (autoResume.exclude.includes(sessionId)) entry = skipped('excluded', { excluded: true });
         else if (!sessionId.startsWith('session-')) entry = skipped('fork', { mainSession: false });
         else if (ctx.get('agents').get(sessionId)?.status === 'running') entry = skipped('running', { agentStatus: 'running' });
-        else if (delayed && retired(sessionId)) entry = skipped('handed_over', { handedOver: true });
-        else if (delayed && archived(sessionId)) entry = skipped('archived', { archived: true });
+        else if (retired(sessionId)) entry = skipped('handed_over', { handedOver: true });
+        else if (archived(sessionId)) entry = skipped('archived', { archived: true });
         else if (checkNewTurns && startedAfterBoot(ctx.get('agents').get(sessionId)?.session?.log)) entry = skipped('resumed_after_start', { live: true });
         else {
           // listSessions has no update time; stat avoids decompressing old JSONL logs.
@@ -518,7 +521,7 @@ export async function processAutoResume({ ctx, directory, autoResume, signal, de
             const lastTurn = lastTurnEvent(events);
             const start = events.findLast(event => event.type === 'turn/start');
             const automatic = { lastTurn: lastTurn?.type === 'turn/start' ? 'unterminated' : lastTurn?.data?.reason?.kind ?? 'none',
-              start,
+              start, delayed, skip: () => retired(sessionId) ? 'handed_over' : archived(sessionId) ? 'archived' : null,
               cancelCause: lastTurn?.data?.reason?.reason?.kind ?? null,
               shutdownPending: shutdownPending?.includes(sessionId) ?? false };
             entry = await resumeSession(ctx, sessionId, autoResume.message, { automatic, signal });

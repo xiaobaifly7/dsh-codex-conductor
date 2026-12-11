@@ -11,7 +11,7 @@ after(() => {
   rmSync(localAppData, { recursive: true, force: true });
 });
 const { apply, nextStep, normPath, productPaths } = await import('./index.mjs');
-const { defaultEngineLine } = await import('./engines.mjs');
+const { defaultEngineLine, poolAccount, geminiQuotaCap } = await import('./engines.mjs');
 const schema = JSON.parse(readFileSync(new URL('./report.v2.schema.json', import.meta.url), 'utf8'));
 const exec = { agent: { id: 'verify-session', session: { header: { cwd: '/work/planner' }, log: [] } } };
 const acceptance = ['核对原任务书及产物', '逐条核实结论的原始出处'];
@@ -387,7 +387,9 @@ test('Gemini leases its account from dsh-agy-link and continues under the same o
     await h.tools.codex_continue.execute({ job_id: source.job_id, ...input }, exec);
     return h.start().argv;
   };
-  // The conversation lives under acc_a's HOME, so continuing pins it there even while it cools down.
+  await assert.rejects(resume({ fresh: false }), /原会话账号不可用/);
+  pool.accounts[2].cooldowns.google.cooldownUntil = Date.now() + 30000;
+  writeFileSync(accountPool, JSON.stringify(pool));
   argv = await resume({ fresh: false });
   assert.equal(option(argv, '--resume'), 'conversation-a');
   assert.equal(option(argv, '--agy-home'), 'D:\pool\a');
@@ -567,14 +569,59 @@ test('codex_continue retains the native session and settings or starts fresh on 
   }
 });
 
+test('271 A6: compatible cooling account determines selection and runtime cap', async () => {
+  const accountPool = path.join(localAppData, 'pool271.json');
+  const modelCatalog = path.join(localAppData, 'catalog271.json');
+  writeFileSync(accountPool, JSON.stringify({ accounts: [
+    { id: 'a', dir: 'D:/one', enabled: true },
+    { id: 'b', dir: 'D:/two', enabled: true, cooldowns: { google: { cooldownUntil: Date.now() + 30000 } } },
+  ] }));
+  writeFileSync(modelCatalog, JSON.stringify({ accounts: {
+    a: { models: [{ id: 'other' }] }, b: { models: [{ id: gemini.model }] },
+  } }));
+  const options = { modelCatalog, maxWaitMs: 60000 };
+  assert.equal(poolAccount(accountPool, gemini.model, undefined, options).id, 'b');
+  assert.equal(geminiQuotaCap(accountPool, gemini.model, 18, options).tier, 'cooling_down');
+  const runtime = harness({ config: { gemini: { ...gemini, accountPool, modelCatalog }, lockTimeoutSeconds: 60, maxGeminiRunningJobs: 18 } });
+  const result = await runtime.execute({ name: 'codex_runtime', arguments: {}, agent: exec.agent }, async () => ({ value: {}, content: [] }));
+  assert.equal(result.value.gemini_quota_cap.cap, 3);
+});
+
+test('271 S1: pinned account cannot borrow another account eligibility', () => {
+  const pool = path.join(localAppData, 'pinned271.json');
+  for (const flags of [{ enabled: false }, { authRequired: true }, { quotas: { google: { remainingFraction: 0 } } },
+    { cooldowns: { google: { cooldownUntil: Date.now() + 30000 } } }]) {
+    writeFileSync(pool, JSON.stringify({ accounts: [{ dir: 'D:/one', enabled: true, ...flags }, { dir: 'D:/two', enabled: true }] }));
+    assert.throws(() => poolAccount(pool, gemini.model, 'D:/one'), /原会话账号不可用/);
+  }
+  assert.equal(poolAccount(pool, gemini.model, 'D:/one', { maxWaitMs: 60000 }).dir, 'D:/one');
+});
+
+test('271 A7: locked engine refuses fallback and a takeover never recurses', async () => {
+  const source = { ...sourceJob(), status: 'failed', error_kind: 'upstream_rejected', fallback_safe: true };
+  for (const locked of [true, false]) {
+    const parent = locked ? source : { ...source, context: { ...source.context, fallback_of: 'parent' } };
+    const runner = harness({ source: parent, config: { gemini, lockEngine: locked, defaultEngine: 'codex' } });
+    const value = await runner.tools.codex_status.execute({ job_id: source.job_id }, exec);
+    assert.equal(Boolean(runner.start()), false);
+    if (locked) assert.match(value.fallback.error, /锁定/);
+    else assert.equal(value.fallback, undefined);
+  }
+  const runner = harness({ source, config: { gemini }, verificationResult: { engine: 'codex' } });
+  const value = await runner.tools.codex_status.execute({ job_id: source.job_id }, exec);
+  assert.equal(value.fallback.engine, 'codex');
+  assert.match(value.next, /已转交 Codex 任务 VERIFY-1/);
+});
+
 test('terminal Codex failure starts Gemini only on a runner-confirmed no-write result', async () => {
-  for (const [fallbackSafe, enabled] of [[true, true], [false, true], [true, false]]) {
+  for (const [fallbackSafe, enabled, lockEngine = false] of [[true, true], [false, true], [true, false], [true, true, true]]) {
     const source = { ...sourceJob(), status: 'failed', error_kind: 'upstream_rejected', fallback_safe: fallbackSafe };
-    const h = harness({ source, config: { gemini, geminiFallback: enabled } });
+    const h = harness({ source, config: { gemini, geminiFallback: enabled, lockEngine } });
     const value = await h.tools.codex_status.execute({ job_id: source.job_id }, exec);
-    if (!fallbackSafe || !enabled) {
+    if (!fallbackSafe || !enabled || lockEngine) {
       assert.equal(h.start(), undefined);
-      assert.equal(value.fallback, undefined);
+      if (lockEngine) assert.match(value.fallback.error, /引擎已锁定/);
+      else assert.equal(value.fallback, undefined);
       continue;
     }
     assert.equal(option(h.start().argv, '--engine'), 'gemini');
@@ -584,6 +631,7 @@ test('terminal Codex failure starts Gemini only on a runner-confirmed no-write r
     assert.deepEqual(h.payload().context.acceptance, acceptance);
     assert.match(h.payload().prompt, /上一轮报告摘要/);
     assert.equal(value.fallback.job_id, 'VERIFY-1');
+    assert.equal(value.fallback.engine, 'gemini');
     assert.match(value.next, /已转交 Gemini 任务 VERIFY-1/);
   }
 });
@@ -1455,10 +1503,13 @@ test('verifyEngine sends verifications to Codex with verifyServiceTier while loc
   await run.tools.codex_run.execute({ task: 'Inspect the project layout.', acceptance, write: false }, exec);
   assert.deepEqual(codexOnly(run.start().argv), ['gemini', 'gemini-4-neon-high', undefined, undefined]);
 
-  // Once Codex reports its quota spent, the next verification moves to Gemini instead of being refused.
   const limited = { status: 'failed', error_kind: 'permanent', structured: undefined,
     error: 'You’ve hit your usage limit. Visit the usage page or try again at Jan 2nd, 2099 1:00 AM.' };
-  const spent = harness({ source: geminiSource(), config, verificationResult: limited });
+  const lockedVerify = harness({ source: geminiSource(), config, verificationResult: limited });
+  await lockedVerify.verify();
+  await assert.rejects(lockedVerify.verify(), /额度已用完.*锁定/);
+  assert.equal(lockedVerify.calls.filter(call => call.argv[0] === 'start').length, 1);
+  const spent = harness({ source: geminiSource(), config: { ...config, lockEngine: false }, verificationResult: limited });
   await spent.verify();
   const moved = await spent.verify();
   const starts = spent.calls.filter(call => call.argv[0] === 'start');
@@ -3691,6 +3742,20 @@ test('R2 #2d: verify conductor.start throwing error must NOT recycle slot premat
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
+});
+
+test('271 S3: Gemini local preflight failure releases per-job slot', async (ctx) => {
+  const { base, root } = await makeTempGitRepo('conductor-271-');
+  ctx.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }));
+  const stateDir = path.join(base, 'state');
+  const accountPool = path.join(base, 'pool.json');
+  writeFileSync(accountPool, '{"accounts":[]}');
+  const runner = perJobHarness({ config: { stateDir, workspaces: [base], defaultEngine: 'gemini', gemini: { ...gemini, accountPool },
+    worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+  const caller = { agent: { id: 'session-271', session: { header: { cwd: root }, log: [] } } };
+  await assert.rejects(runner.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller), /没有可用账号/);
+  const { slots } = JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8'));
+  assert.equal(Object.values(slots)[0].status, 'idle');
 });
 
 test('R2 #3a: start_unconfirmed with job_id=null recovers during runtime and across > 500 paginated jobs', async () => {

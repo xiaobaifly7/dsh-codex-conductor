@@ -9,6 +9,7 @@ import {
   validateQuoteAgainstUtterance,
   validateIntentTag,
   createIntentStore,
+  createAutoResolveStore,
   computeIntentState,
   computeAllIntentStates,
   buildSessionIntents,
@@ -22,6 +23,55 @@ import { apply } from './index.mjs';
 function makeTempDir(prefix = 'conductor-intent-') {
   return mkdtempSync(path.join(tmpdir(), prefix));
 }
+
+test('audit271: overview shares history without mixing owners', async (context) => {
+  const stateDirectory = makeTempDir();
+  context.after(() => rmSync(stateDirectory, { recursive: true, force: true }));
+  const intentStore = createIntentStore(stateDirectory);
+  const owners = ['session-first', 'session-second'];
+  for (const owner of owners) intentStore.open(owner, { utterance: { u: 1, text: 'fixture' } });
+  const history = path.join(stateDirectory, 'gemini-history.jsonl');
+  writeFileSync(history, JSON.stringify({ session: owners[0], id: 'write', intent_id: 'I1', status: 'completed' }));
+  let calls = 0, incomplete = false;
+  const conductor = { async list(options) {
+    if (options.status) return { jobs: [] };
+    calls++;
+    if (options.also_owners && incomplete) return { eof: false, jobs: [] };
+    if (![options.owner, ...(options.also_owners ?? [])].includes(owners[1])) return { eof: true, jobs: [] };
+    return { eof: true, jobs: [{ job_id: 'pending', status: 'running', context: { owner: owners[1], intent_id: 'I1', write: true } }] };
+  } };
+  for (const expectedCalls of [1, 3]) {
+    const result = await buildWorkspaceOverview({ stateDirectory, intentStore, dshHome: stateDirectory, conductor });
+    const states = Object.fromEntries(result.projects.flatMap(project =>
+      project.conversations.map(row => [row.session_id, row.intents[0].state])));
+    assert.equal(calls, expectedCalls);
+    assert.deepEqual(states, { 'session-first': 'done', 'session-second': 'running' });
+    incomplete = true;
+    calls = 0;
+  }
+});
+
+test('audit271: unreadable state cannot be replaced', (context) => {
+  const directory = makeTempDir();
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const intents = createIntentStore(directory);
+  const purposes = createPurposeStore(directory);
+  const health = createMergeHealthStore(directory);
+  const attempts = createAutoResolveStore(directory);
+  for (const [store, save] of [
+    [intents, () => intents.open('session-new', { utterance: { u: 'u1', text: 'fixture' } })],
+    [purposes, () => purposes.set('session-new', { purpose: 'fixture' })],
+    [health, () => health.recordConversationMerge('session-new', { repo: directory }, { status: 'blocked' })],
+    [attempts, () => attempts.beginAttempt({ repo: directory, convBranch: 'conv/test', intentId: 'I1', jobId: 'job' })],
+  ]) {
+    for (const partial of ['{"session-old":{', '[]']) {
+      writeFileSync(store.file, partial);
+      assert.throws(save);
+      assert.doesNotThrow(() => store.all());
+      assert.equal(readFileSync(store.file, 'utf8'), partial);
+    }
+  }
+});
 
 function userEvent(text, opts = {}) {
   const source = Object.hasOwn(opts, 'source') ? opts.source : { kind: 'user' };

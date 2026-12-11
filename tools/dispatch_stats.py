@@ -469,6 +469,10 @@ def _build_record_from_job_dir(job_dir: Path) -> tuple[dict | None, list[dict]]:
         "usage_scope": result.get("usage_scope"),
     }
 
+    return job_record, _reviews_from_job_dir(job_dir)
+
+
+def _reviews_from_job_dir(job_dir: Path) -> list[dict]:
     reviews = []
     reviews_data = _safe_read_json(job_dir / "reviews.json")
     if isinstance(reviews_data, dict):
@@ -486,7 +490,7 @@ def _build_record_from_job_dir(job_dir: Path) -> tuple[dict | None, list[dict]]:
                     "status": entry.get("status"),
                     "review_index": idx,
                 })
-    return job_record, reviews
+    return reviews
 
 
 def _build_record_from_listing_cache(cache_file: Path) -> tuple[dict | None, list[dict]]:
@@ -696,6 +700,8 @@ def run_backfill(
             if not entry.is_dir() or entry.is_symlink():
                 continue
             if entry.name in existing_job_ids:
+                if revs := _reviews_from_job_dir(entry):
+                    reviews_by_job[entry.name] = revs
                 skipped_existing += 1
                 continue
             rec, revs = _build_record_from_job_dir(entry)
@@ -705,26 +711,20 @@ def run_backfill(
                     reviews_by_job[rec["job_id"]] = revs
                 from_jobs += 1
 
-    # 2. Scan listing-cache/ for jobs not already covered by jobs/ or existing ledger
     if cache_dir and cache_dir.is_dir():
         for entry in sorted(cache_dir.iterdir()):
             if not entry.is_file() or entry.suffix != ".json" or entry.name.startswith("."):
                 continue
-            stem = entry.stem
-            if stem in existing_job_ids:
-                skipped_existing += 1
-                continue
-            if stem in jobs_by_id:
-                continue
             rec, revs = _build_record_from_listing_cache(entry)
             if rec is not None:
                 jid = rec["job_id"]
-                if jid in existing_job_ids or jid in jobs_by_id:
-                    continue
-                jobs_by_id[jid] = rec
                 if revs:
-                    reviews_by_job[jid] = revs
-                from_cache += 1
+                    reviews_by_job.setdefault(jid, []).extend(revs)
+                if jid in existing_job_ids:
+                    skipped_existing += 1
+                elif jid not in jobs_by_id:
+                    jobs_by_id[jid] = rec
+                    from_cache += 1
 
     job_buckets: dict[str, list[dict]] = defaultdict(list)
     for jid in sorted(jobs_by_id.keys()):
@@ -2267,7 +2267,8 @@ def run_selftest() -> None:
             "type": "runner.phase", "attempt": 1, "phase": "gemini_running", "time": t_b - 50.0,
         }) + "\n", encoding="utf-8")
         bf_cache_dir.mkdir()
-        (bf_cache_dir / "20261204-080000-222222.json").write_text(json.dumps({
+        cache_file = bf_cache_dir / "20261204-080000-222222.json"
+        cache_file.write_text(json.dumps({
             "value": {"status": "completed", "duration_s": 80.0, "context": {"owner": "s1", "write": True}},
             "changed": {"job_id": "20261204-080000-222222", "started_at": t_a - 80.0, "finished_at": t_a},
             "dropped": [],
@@ -2282,6 +2283,17 @@ def run_selftest() -> None:
         assert by_id["20261204-080000-222222"]["source"] == "backfill"
         assert by_id["20261204-080000-222222"]["exec_duration_s"] is None
         assert by_id["20261204-080000-222222"]["lock_wait_s"] is None
+        (j1 / "reviews.json").write_text(json.dumps({
+            "history": [{"time": t_b, "reviewer": "tester", "status": "verified"}],
+        }), encoding="utf-8")
+        late = run_backfill(bf_jobs_dir, bf_cache_dir, bf_out_dir)
+        assert late["jobs_total_new"] == 0 and late["reviews_total_new"] == 1
+        cached = _safe_read_json(cache_file)
+        cached["changed"]["verification"] = {"time": t_b, "reviewer": "tester", "status": "verified"}
+        cache_file.write_text(json.dumps(cached), encoding="utf-8")
+        late = run_backfill(bf_jobs_dir, bf_cache_dir, bf_out_dir)
+        assert late["jobs_total_new"] == 0 and late["reviews_total_new"] == 1
+        assert run_backfill(bf_jobs_dir, bf_cache_dir, bf_out_dir)["reviews_total_new"] == 0
 
     print("selftest OK: quantiles, throughput, concurrency, rework, queue, failures, compare (version & time), and backfill verified.")
 
