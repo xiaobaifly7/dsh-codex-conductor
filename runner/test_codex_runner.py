@@ -9866,19 +9866,23 @@ class ProviderRetryTests(unittest.TestCase):
         leased = (200, {"ok": True, "leaseId": "L1", "ttlMs": 60000, "account": {"id": "acc1", "home": "/h1"}})
         ok_res, ok_sleeps, ok_events, ok_procs = run_with_replies([no_acct, no_acct, leased], lock_timeout=20)
         self.assertEqual((ok_res["status"], ok_procs), ("completed", 1))
-        for elapsed, wait_ms, timeout in requests[1:]:
+        for elapsed, wait_ms, timeout in requests:
             self.assertLessEqual(wait_ms / 1000, 20 - elapsed)
             self.assertLessEqual(timeout, 20 - elapsed)
         self.assertEqual(len(ok_sleeps), 2)
         self.assertTrue(any(e.get("phase") == "engine_wait" and e.get("reason") == "no_account" for e in ok_events))
 
         # 2. Persistent temporary no_account waits until lock_timeout, then fails with lock_timeout.
-        to_res, to_sleeps, to_events, to_procs = run_with_replies([no_acct], lock_timeout=5)
+        to_res, to_sleeps, to_events, to_procs = run_with_replies([no_acct], lock_timeout=7)
         self.assertEqual((to_res["status"], to_res["error_kind"], to_procs), ("failed", "lock_timeout", 0))
         self.assertEqual(to_res["lease_code"], "no_account")
         self.assertTrue(to_res["retry_budget_exhausted"])
         self.assertTrue(len(to_sleeps) >= 1)
         self.assertTrue(any(e.get("phase") == "engine_wait" for e in to_events))
+
+        requests.clear()
+        short, _, _, starts = run_with_replies([leased], lock_timeout=5)
+        self.assertEqual((short["error_kind"], starts, requests), ("lock_timeout", 0, []))
 
         # 3. Terminal no_account (model_unsupported / auth_required) fails immediately without waiting.
         term = (503, {"ok": False, "code": "no_account", "error": "model_unsupported", "reason": "model_unsupported"})

@@ -614,13 +614,14 @@ test('271 A7: locked engine refuses fallback and a takeover never recurses', asy
 });
 
 test('terminal Codex failure starts Gemini only on a runner-confirmed no-write result', async () => {
-  for (const [fallbackSafe, enabled] of [[true, true], [false, true], [true, false]]) {
+  for (const [fallbackSafe, enabled, lockEngine = false] of [[true, true], [false, true], [true, false], [true, true, true]]) {
     const source = { ...sourceJob(), status: 'failed', error_kind: 'upstream_rejected', fallback_safe: fallbackSafe };
-    const h = harness({ source, config: { gemini, geminiFallback: enabled } });
+    const h = harness({ source, config: { gemini, geminiFallback: enabled, lockEngine } });
     const value = await h.tools.codex_status.execute({ job_id: source.job_id }, exec);
-    if (!fallbackSafe || !enabled) {
+    if (!fallbackSafe || !enabled || lockEngine) {
       assert.equal(h.start(), undefined);
-      assert.equal(value.fallback, undefined);
+      if (lockEngine) assert.match(value.fallback.error, /引擎已锁定/);
+      else assert.equal(value.fallback, undefined);
       continue;
     }
     assert.equal(option(h.start().argv, '--engine'), 'gemini');

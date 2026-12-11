@@ -1778,13 +1778,17 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     wait_deadline = None if wait_budget is None else min(lease_started + wait_budget, lease_started + args.timeout)
     waited_for_account = False
     while True:
-        remaining_total = args.timeout if not waited_for_account else wait_deadline - time.monotonic()
+        remaining_total = args.timeout if wait_deadline is None else wait_deadline - time.monotonic()
         try:
             home, proxy = lease.acquire(thread_id, getattr(args, "agy_home", None), args.agy_proxy,
                                         getattr(args, "agy_primary_home", None), timeout=remaining_total)
             break
         except agy_runner.LeaseError as error:
             remaining_wait = 0.0 if wait_deadline is None else wait_deadline - time.monotonic()
+            if error.kind == "timeout" and wait_budget is not None and wait_budget < args.timeout:
+                return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
+                        "lease_error": True, "end_reason": "lock_timeout", "retry_budget_exhausted": True,
+                        **provider_failure_fields(vars(error))}
             if _no_account_waitable(error, remaining_wait):
                 if not waited_for_account:
                     runner_event(run_dir, getattr(args, "_attempt", 0), "engine_wait", "no_account",

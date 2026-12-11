@@ -12417,7 +12417,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   async function recordAutoResolveContradiction({
-    owner, entry, cid, intentBranch, intentObj, conflictKey, cleanFiles, detail = '',
+    owner, entry, cid, intentBranch, intentObj, conflictKey, cleanFiles, detail = '', prevAttemptJob,
     kind = 'intent_to_main', deliveredInReceipt = false, execAgent = null, signal = undefined, notifiedAt = null,
   }) {
     const latestOwner = lastSuccessor(aliases, owner) ?? owner;
@@ -12442,7 +12442,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!notifiedAt) {
       let deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
       if (!deliveredToOwner) {
+        const recipient = await resolveExecutionOwner(owner, execAgent);
         const notice = await notifyPlannerAutoResolveBlocked({
+          canNotify: (agent = recipient) => agent && !signal?.aborted && automaticJobAllowed(agent, prevAttemptJob),
           owner: latestOwner,
           intentId: cid,
           intentTag: intentObj?.tag || '',
@@ -12466,10 +12468,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function notifyPlannerAutoResolveBlocked({ owner, intentId, intentTag, files, message, canNotify }) {
     const targetSessionId = lastSuccessor(aliases, owner) ?? owner;
     if (!targetSessionId) return { delivered: false, via: 'none' };
+    if (canNotify && !canNotify()) return { delivered: false, via: 'unavailable' };
     const controller = ctx.get?.('sessionController');
     if (controller && typeof controller.resolveAgent === 'function') {
       try {
-        const res = await sendSessionMessage(ctx, targetSessionId, message, { queue: true });
+        const res = await sendSessionMessage(ctx, targetSessionId, message, { queue: true, canNotify });
+        if (res?.reason === 'user_stopped') return { delivered: false, via: 'unavailable' };
         if (res?.status === 'sent') return { delivered: true, via: 'sessionController', result: res };
       } catch (error) {
         ctx.logger?.warn?.(`[codex-conductor] 通过 sessionController 通知规划器失败（${targetSessionId}）：${errorText(error)}`);
@@ -12564,6 +12568,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           entry,
           cid,
           detail: liveContradiction.detail,
+          prevAttemptJob,
           signal,
         });
         const quoteSnapshot = computeIntentQuoteSnapshot(resolved.intents, cid, activeRec.counterpart_intent_ids ?? []);
@@ -12642,7 +12647,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (!existingRec.notified_at) {
           await recordAutoResolveContradiction({
             owner, entry, cid, intentBranch, intentObj, conflictKey, cleanFiles, detail, kind: effectiveKind,
-            deliveredInReceipt, execAgent, signal,
+            deliveredInReceipt, execAgent, signal, prevAttemptJob,
           });
         }
         const shownFiles = cleanFiles.length ? cleanFiles.join('、') : '未知';
@@ -12716,7 +12721,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (!exhaustedRec?.notified_at) {
         let deliveredToOwner = isDeliveredToConflictOwner(owner, { deliveredInReceipt, execAgent, signal });
         const recipient = !deliveredToOwner && await resolveExecutionOwner(owner, execAgent);
-        const canNotify = () => recipient && !signal?.aborted && automaticJobAllowed(recipient, prevAttemptJob);
+        const canNotify = (agent = recipient) => agent && !signal?.aborted && automaticJobAllowed(agent, prevAttemptJob);
         if (canNotify()) {
           const notice = await notifyPlannerAutoResolveExhausted({
             canNotify,
@@ -12762,7 +12767,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return { status: 'owner_unavailable',
         line: `目的 ${cid}（${intentBranch}）合并发生冲突，任务属主 ${latestOwner} 暂不可用，自动解冲突已延后；未通过查询者派单。` };
     }
-    if (Array.isArray(liveAgent?.session?.log) && !automaticJobAllowed(liveAgent, prevAttemptJob)) {
+    const userStopped = () => {
       const stoppedLine = `目的 ${cid}（${intentBranch}）合并发生冲突（冲突文件：${filesText}），但用户已停止当前会话，未自动派出解冲突写单。`;
       mergeHealthStore.recordIntentMerge(owner, entry, cid, intentBranch, {
         status: 'conflict',
@@ -12772,7 +12777,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         message: stoppedLine,
       }, stoppedLine);
       return { status: 'user_stopped', line: stoppedLine };
-    }
+    };
+    if (Array.isArray(liveAgent?.session?.log) && !automaticJobAllowed(liveAgent, prevAttemptJob)) return userStopped();
 
     const nextAttempt = currentAttempts + 1;
     const prevJobIds = Array.isArray(existingRec?.job_ids) ? existingRec.job_ids : [];
@@ -12884,6 +12890,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         message: blockedLine,
       }, blockedLine);
       await notifyPlannerAutoResolveBlocked({
+        canNotify: (agent = liveAgent) => !signal?.aborted && automaticJobAllowed(agent, prevAttemptJob),
         owner: latestOwner,
         intentId: cid,
         intentTag: intentObj?.tag || '',
@@ -12958,6 +12965,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         wait_seconds: 0,
       }, { agent: dispatchAgent, signal }, undefined, task, undefined, undefined, routing, {
         autoResolve: true,
+        automaticSource: prevAttemptJob ?? {},
         onStarted: recordOnStart,
       });
       if (!child?.job_id || unknownState(child)) {
@@ -12978,6 +12986,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }, line);
       return { status: 'dispatched', attempt: nextAttempt, job_id: child.job_id, line };
     } catch (error) {
+      if (error?.code === 'USER_STOPPED') return userStopped();
       const errMsg = errorText(error);
       ctx.logger?.warn?.(`[codex-conductor] 目的 ${cid} 自动派出解冲突写单失败：${errMsg}`);
       const fallbackLine = `目的 ${cid}（${intentBranch}）合并回 ${entry.base_branch} 发生冲突（冲突文件：${filesText}），原目录未动，目的 ${cid} 已标为受阻；` +
@@ -13089,6 +13098,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           entry,
           cid,
           detail: effectiveContradiction.detail,
+          prevAttemptJob: job,
           signal,
         });
         const quoteSnapshot = computeIntentQuoteSnapshot(resolved.intents, cid, currentRec.counterpart_intent_ids ?? []);

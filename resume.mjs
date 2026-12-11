@@ -242,7 +242,7 @@ function resumePendingInbox(agent, sessionId) {
   }
 }
 
-async function resumeSession(ctx, sessionId, message, { send = false, queue = false, automatic, reload, signal } = {}) {
+async function resumeSession(ctx, sessionId, message, { send = false, queue = false, automatic, reload, signal, canNotify } = {}) {
   let method = null;
   const basis = {};
   const result = (status, reason, method = null) => ({ sessionId, status, reason,
@@ -281,6 +281,7 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
     let events = (useLiveLog && agent.session?.log) || (await query.readSession(sessionId)).events;
     if (signal?.aborted) return skipped('unloaded');
     if (agents.get(sessionId) !== agent) return skipped('session_changed');
+    if (canNotify && !canNotify(agent)) return skipped('user_stopped');
     if (automatic) basis.agentStatus = agent.status;
     if (agent.status === 'running' && !queue) return skipped('running');
     if (!send) {
@@ -417,8 +418,8 @@ async function processRequest({ ctx, directory }, kind) {
   return result;
 }
 
-export function sendSessionMessage(ctx, sessionId, message, { queue = true, signal } = {}) {
-  return resumeSession(ctx, sessionId, message, { send: true, queue, signal });
+export function sendSessionMessage(ctx, sessionId, message, { queue = true, signal, canNotify } = {}) {
+  return resumeSession(ctx, sessionId, message, { send: true, queue, signal, canNotify });
 }
 
 export function processResumeRequest(options) {
