@@ -1,16 +1,17 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import * as nodeFs from 'node:fs';
 import { apply } from './index.mjs';
 import { computeIntentState, buildSessionIntents } from './intent.mjs';
 import {
-  auditIntentCommits, ensureIntentBranch, intentBranchName, mergeIntentToMain, mergeJobToIntent, openWorktree, acquireJobWorktree, realPathKey,
+  auditIntentCommits, configureRawFs, ensureIntentBranch, intentBranchName, mergeIntentToMain, mergeJobToIntent, openWorktree, acquireJobWorktree, realPathKey,
 } from './worktree.mjs';
 
-const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-intent-merge-test-')));
+const tmp = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'conductor-intent-merge-test-')));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 const git = (dir, ...args) =>
@@ -93,6 +94,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   const tools = new Map();
   const jobs = new Map();
   const intervals = [];
+  const disposers = [];
   let seq = 0;
 
   // Map of job_id -> callback ({ job, cwd, commit }) or queued handler for next dispatched write job
@@ -198,7 +200,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       guard: () => () => {},
     },
     on: () => () => {},
-    effect: (fn) => { const d = fn(); return () => d?.(); },
+    effect: (fn) => { const dispose = fn(); disposers.push(dispose); return dispose; },
     inject: () => () => {},
     logger: { info: () => {}, warn: () => {} },
     get: (name) => {
@@ -266,6 +268,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     jobs,
     exec,
     intervals,
+    dispose: () => { for (const dispose of disposers.splice(0).reverse()) dispose?.(); },
     pendingHandlers,
     runAndCompleteWrite,
     reviewJob,
@@ -736,6 +739,221 @@ for (const perJob of [true, false]) {
     assert.equal(readFileSync(source, 'utf8'), 'owner');
   });
 }
+
+async function checkLegacyHistory(variant) {
+  const { repo, stateDir, wtRoot } = createTempRepo(`legacy-dirty-${variant}`);
+  const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcde123-history', log: [userEvent('整理资料')] });
+  await harness.tools.get('codex_intent').execute({ action: 'open', quote: '整理资料', tag: '整理' }, harness.exec);
+  writeFileSync(path.join(repo, 'src/.gitignore'), '*.dat\n');
+  writeFileSync(path.join(repo, 'src/input.dat'), 'old input');
+  harness.pendingHandlers.push(({ job, cwd, commit }) => {
+    linkSync(path.join(repo, 'src/input.dat'), path.join(cwd, 'src/input.dat'));
+    writeFileSync(path.join(cwd, 'src/report.txt'), 'job result');
+    job.worktree_commit = commit();
+    writeFileSync(path.join(cwd, 'src/pending.txt'), 'pending');
+    job.status = job.execution_status = 'completed';
+  });
+  const started = await harness.tools.get('codex_run').execute({
+    write: true, cwd: repo, intent_id: 'I1', task: '整理资料到 src/report.txt', scope: ['src'], acceptance: ['生成报告'],
+  }, harness.exec);
+  await harness.tools.get('codex_status').execute({ job_id: started.job_id, wait_seconds: 0 }, harness.exec);
+  const registry = harness.readJobWorktrees();
+  const [slot] = Object.values(registry.slots);
+  assert.equal(slot.retained_reason, 'job_dirty');
+  assert.equal(git(repo, 'show', `${slot.branch}:src/input.dat`), 'old input');
+  delete slot.input_isolation_version;
+  if (variant === 'missing') delete slot.copy_paths;
+  else slot.copy_paths = [];
+  delete slot.copy_baselines;
+  delete slot.worktree_head;
+  if (variant === 'merge_error' || variant === 'in_use') {
+    slot.status = variant;
+    slot.retained_reason = variant === 'merge_error' ? 'merge_error' : '';
+  }
+  const originalCommit = slot.commit;
+  if (variant === 'in_use') slot.commit = null;
+  writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify(registry));
+  rmSync(path.join(slot.path, 'src/pending.txt'));
+  let active = harness;
+  if (variant === 'in_use') {
+    harness.dispose();
+    active = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcde123-history', log: [userEvent('整理资料')] });
+    active.jobs.set(started.job_id, harness.jobs.get(started.job_id));
+  }
+  const reconcile = () => active.tools.get('codex_worktree').execute({ action: 'status', repo }, active.exec);
+  if (variant === 'retryBlockedMerges') {
+    await active.runAndCompleteWrite({ intent_id: 'I1', task: '修改 src/b.txt', scope: ['src/b.txt'] },
+      ({ cwd }) => writeFileSync(path.join(cwd, 'src/b.txt'), 'other job'));
+    assert.equal(git(repo, 'show', `${slot.intent_branch}:src/b.txt`), 'other job');
+  } else {
+    await reconcile();
+  }
+  assert.equal(git(repo, 'ls-tree', '--name-only', slot.intent_branch, 'src/input.dat'), '');
+  const head = git(repo, 'rev-parse', slot.intent_branch).trim();
+  if (variant !== 'retryBlockedMerges') assert.equal(head, slot.base);
+  await reconcile();
+  assert.equal(git(repo, 'rev-parse', slot.intent_branch).trim(), head);
+  assert.equal(git(repo, 'rev-parse', slot.branch).trim(), originalCommit);
+  assert.equal(git(repo, 'show', `${slot.branch}:src/report.txt`), 'job result');
+  const held = Object.values(active.readJobWorktrees().slots).find(item => item.slot_id === slot.slot_id);
+  assert.equal(held.status, 'merge_blocked');
+  assert.equal(held.retained_reason, 'legacy_inputs_unverified');
+  assert.ok(Object.values(active.readMergeHealth().entries).some(entry =>
+    entry.slot_id === slot.slot_id && entry.reason === held.retained_reason));
+  await assert.rejects(active.tools.get('codex_run').execute({
+    write: true, cwd: slot.path, intent_id: 'I1', task: '继续整理资料到 src/report.txt', scope: ['src'], acceptance: ['核对报告'],
+  }, active.exec), /旧版.*人工复核/);
+}
+
+test('reconciliation keeps committed legacy inputs out of the intent after job_dirty clears', () => checkLegacyHistory('missing'));
+for (const variant of ['empty copy_paths', 'merge_error', 'in_use', 'retryBlockedMerges']) {
+  test(`unversioned slot cannot merge via ${variant}`, () => checkLegacyHistory(variant));
+}
+
+test('a versioned job with no inputs merges and recycles', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('no-inputs');
+  const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcde124-empty', log: [userEvent('整理资料')] });
+  await harness.tools.get('codex_intent').execute({ action: 'open', quote: '整理资料', tag: '整理' }, harness.exec);
+  let dispatched;
+  await harness.runAndCompleteWrite({ intent_id: 'I1', task: '修改 src/a.txt', scope: ['src/a.txt'] }, ({ cwd }) => {
+    [dispatched] = Object.values(harness.readJobWorktrees().slots);
+    writeFileSync(path.join(cwd, 'src/a.txt'), 'result');
+  });
+  assert.deepEqual(dispatched.copy_paths, []);
+  assert.equal(dispatched.input_isolation_version, 1);
+  assert.equal(git(repo, 'show', `${dispatched.intent_branch}:src/a.txt`), 'result');
+  assert.equal(Object.values(harness.readJobWorktrees().slots)[0].status, 'idle');
+});
+
+for (const change of ['dispose', 'owner', 'status', 'job_id']) {
+  test(`verification recycle drops stale writes after ${change}`, async context => {
+    const { repo, stateDir, wtRoot } = createTempRepo(`reload-${change}`);
+    const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcde125-reload', log: [] });
+    const started = await harness.tools.get('codex_run').execute({
+      write: true, cwd: repo, task: '核对 src/a.txt', scope: ['src'], acceptance: ['核对文件'],
+    }, harness.exec);
+    const registry = harness.readJobWorktrees();
+    const [slot] = Object.values(registry.slots);
+    const job = harness.jobs.get(started.job_id);
+    job.status = job.execution_status = 'completed';
+    Object.assign(slot, { status: 'verifying', verify_job_ids: [job.job_id], commit: slot.base });
+    const save = () => writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify(registry));
+    save();
+    writeFileSync(path.join(repo, '.git/info/exclude'), '*.bin\n');
+    for (let index = 0; index < 110; index++) {
+      const original = path.join(repo, `${index}.bin`);
+      writeFileSync(original, 'ignore');
+      linkSync(original, path.join(slot.path, `${index}.bin`));
+    }
+    let scheduled = false;
+    let changed = false;
+    configureRawFs({ fs: {
+      ...nodeFs,
+      lstatSync(file, options) {
+        if (!scheduled && options?.bigint && String(file).endsWith('.bin')) {
+          scheduled = true;
+          setImmediate(() => {
+            if (change === 'dispose') {
+              harness.dispose();
+              Object.assign(slot, { status: 'in_use', owner: 'new-owner', job_id: 'j-new', verify_job_ids: [] });
+            } else {
+              slot[change] = { owner: 'new-owner', status: 'in_use', job_id: 'j-new' }[change];
+            }
+            save();
+            changed = true;
+          });
+        }
+        return lstatSync(file, options);
+      },
+    } });
+    context.after(() => configureRawFs(null));
+    await harness.tools.get('codex_worktree').execute({ action: 'status', repo }, harness.exec);
+    assert.equal(changed, true);
+    const [current] = Object.values(harness.readJobWorktrees().slots);
+    assert.deepEqual([current.status, current.owner, current.job_id], [slot.status, slot.owner, slot.job_id]);
+    if (change === 'dispose') assert.equal(git(slot.path, 'branch', '--show-current').trim(), slot.branch);
+  });
+}
+
+test('intent dispatch isolates fresh inputs, commits only edits and recycles the slot', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('legacy-input-handoff');
+  const inputs = ['src/edit.dat', 'src/read.dat', 'src/replace.dat'];
+  writeFileSync(path.join(repo, 'src/.gitignore'), '*.dat\n');
+  for (const rel of inputs) writeFileSync(path.join(repo, rel), 'old');
+  const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcdef02-input', log: [userEvent('修订资料')] });
+  await harness.tools.get('codex_intent').execute({ action: 'open', quote: '修订资料', tag: '修订' }, harness.exec);
+  const dispatch = async (cwd, task, scope) => {
+    const started = await harness.tools.get('codex_run').execute({
+      write: true, cwd, intent_id: 'I1', task, scope, acceptance: ['不改动原件'],
+    }, harness.exec);
+    await harness.tools.get('codex_status').execute({ job_id: started.job_id, wait_seconds: 0 }, harness.exec);
+    return Object.values(harness.readJobWorktrees().slots).find(slot => slot.path === harness.jobs.get(started.job_id).cwd);
+  };
+  const id = file => lstatSync(file, { bigint: true }).ino;
+  let intentBranch;
+  harness.pendingHandlers.push(({ job, cwd }) => {
+    intentBranch = job.context.routing.worktree_intent_branch;
+    assert.deepEqual(job.context.routing.worktree_copy_paths, inputs);
+    for (const rel of inputs) {
+      assert.notEqual(id(path.join(repo, rel)), id(path.join(cwd, rel)));
+      assert.equal(readFileSync(path.join(cwd, rel), 'utf8'), 'old');
+    }
+    const result = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-B', '-c', `
+import json, sys, time
+from pathlib import Path
+import codex_runner as runner
+job = json.load(sys.stdin)
+root = Path(job["cwd"])
+baseline = runner.worktree_commit_baseline(str(root), job["context"])
+before = runner.snapshot(str(root), scope=job["scope_paths"])
+delivery = {"inputs": runner.worktree_inputs(root, job["context"]["routing"], baseline[1]), "patches": {}, "commands": []}
+(root / "src/edit.dat").write_bytes(b"new")
+(root / "temp").write_bytes(b"old")
+(root / "temp").replace(root / "src/replace.dat")
+delivery["commands"].append((None, time.time_ns(), "edit src/edit.dat src/replace.dat"))
+result = runner.files_changed(str(root), before, [], scope=job["scope_paths"], delivery=delivery)
+result.update(cwd=job["cwd"], scope_paths=job["scope_paths"], worktree_delivery_paths=delivery["created"])
+runner.commit_worktree(job["context"], runner.HOME / job["job_id"], result, baseline=baseline, delivery=delivery)
+print(json.dumps(result))
+`], { cwd: new URL('./runner/', import.meta.url), input: JSON.stringify(job), encoding: 'utf8', windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1', CODEX_RUNNER_HOME: stateDir } });
+    Object.assign(job, JSON.parse(result));
+    assert.ok(job.worktree_commit, job.worktree_commit_error);
+    assert.deepEqual(job.worktree_preserved_untracked, ['src/read.dat']);
+    job.status = job.execution_status = 'completed';
+  });
+  const settled = await dispatch(repo, '读取 src/read.dat、src/edit.dat、src/replace.dat 后修订资料', inputs.filter(rel => rel !== 'src/read.dat'));
+  assert.equal(settled.status, 'idle', settled.retained_reason);
+  assert.equal(settled.merge_status, 'merged');
+  assert.equal(git(repo, 'show', `${intentBranch}:src/edit.dat`), 'new');
+  assert.equal(git(repo, 'show', `${intentBranch}:src/replace.dat`), 'old');
+  assert.equal(git(repo, 'ls-tree', '--name-only', intentBranch, 'src/read.dat'), '');
+  assert.equal(existsSync(path.join(settled.path, 'src/read.dat')), false);
+  for (const rel of inputs) assert.equal(readFileSync(path.join(repo, rel), 'utf8'), 'old');
+});
+
+test('delivery recycles an unchanged private input when only the runner lists it as untracked', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('input-views', { '.gitignore': '*.tmp\n' });
+  const rel = 'src/input.tmp';
+  const source = path.join(repo, rel);
+  writeFileSync(source, 'original');
+  const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcdef01-input', log: [] });
+  harness.pendingHandlers.push(async ({ job, cwd }) => {
+    assert.deepEqual(job.context.routing.worktree_copy_paths, [rel]);
+    assert.equal(readFileSync(path.join(cwd, rel), 'utf8'), 'original');
+    job.worktree_preserved_untracked = [rel];
+    job.worktree_head = git(cwd, 'rev-parse', 'HEAD').trim();
+    job.status = job.execution_status = 'completed';
+  });
+  const started = await harness.tools.get('codex_run').execute({
+    write: true, cwd: repo, task: '读取 src/input.tmp', scope: ['src'], acceptance: ['保留原件'],
+  }, harness.exec);
+  await harness.tools.get('codex_status').execute({ job_id: started.job_id, wait_seconds: 0 }, harness.exec);
+  const [slot] = Object.values(harness.readJobWorktrees().slots);
+  assert.equal(slot.status, 'idle', slot.retained_reason);
+  assert.equal(existsSync(path.join(slot.path, rel)), false);
+  assert.equal(readFileSync(source, 'utf8'), 'original');
+});
 
 for (const variant of ['intent', 'empty', 'conversation', 'late']) {
   test(`delivery #14: preserve previous untracked files through ${variant} settlement`, async () => {

@@ -853,6 +853,7 @@ test('M1 regression: per-job retained slot cwd (_j/n) with relative scope and bl
         repo,
         status: 'merge_blocked',
         owner: 'j-m1legacy',
+        input_isolation_version: 1,
         session_owner: sessionId,
         intent_id: null,
         intent_branch: null,

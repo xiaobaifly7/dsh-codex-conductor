@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
-  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { recycleJobWorktree, syncIgnored } from './worktree.mjs';
+import { mergeJobToConv, mergeJobToIntent, recycleJobWorktree, slotState, syncIgnored } from './worktree.mjs';
 
 const git = (dir, ...args) => execFileSync(process.platform === 'win32' ? 'git.exe' : 'git',
   ['-C', dir, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' }).trim();
@@ -74,6 +74,7 @@ test('P0 #10 legacy hardlinks are detached even outside scope and local output s
   assert.deepEqual([read(original), read(other)], ['original', 'other']);
   assert.equal(read(path.join(slot, 'src/result.tmp')), 'previous job');
   assert.deepEqual(synced.copyPaths, ['src/旧稿.tmp']);
+  assert.deepEqual(synced.copyBaselines, {});
 });
 
 test('P0 #10 old junctions from both records are detached and only requested leaves are copied', async context => {
@@ -137,8 +138,127 @@ test('P0 #10 an untracked hardlink outside ignore rules cannot be claimed as a l
   const manual = path.join(slot, 'src/manual.txt');
   linkSync(original, manual);
   await assert.rejects(syncIgnored(repo, slot), /manual\.txt/);
+  await assert.rejects(syncIgnored(repo, slot, [], { inputPaths: ['src/manual.txt'] }), /manual\.txt/);
   assert.equal(lstatSync(manual, { bigint: true }).ino, lstatSync(original, { bigint: true }).ino);
   assert.equal(read(original), 'user');
+});
+
+test('redispatch cannot bless a rewritten job-created hardlink', async context => {
+  const { repo, slot } = fixture(context);
+  const rel = 'src/edit.dat';
+  put(repo, 'src/.gitignore', '*.dat\n');
+  const home = put(repo, rel, 'old');
+  const file = path.join(slot, rel);
+  linkSync(home, file);
+  writeFileSync(file, 'NEW');
+  const job = { repo, slotPath: slot, convBranch: 'main' };
+  assert.equal((await recycleJobWorktree(job)).reason, 'dirty');
+  await assert.rejects(syncIgnored(repo, slot, [], { inputPaths: [file], scope: ['src'] }), /ignored_link_unverified/);
+  assert.equal(read(file), 'NEW');
+  assert.equal(lstatSync(file, { bigint: true }).ino, lstatSync(home, { bigint: true }).ino);
+  assert.deepEqual((await slotState(repo, slot, job)).dirty_files, [rel]);
+});
+
+test('recycle retains an input with only its executable bit changed', async context => {
+  const { repo, slot } = fixture(context);
+  const rel = 'src/run.tmp';
+  const original = put(repo, rel, 'script');
+  chmodSync(original, 0o644);
+  const synced = await syncIgnored(repo, slot, [], { inputPaths: [rel] });
+  const file = path.join(slot, rel);
+  chmodSync(file, 0o755);
+  if ((lstatSync(original).mode & 0o777) !== 0o644 || (lstatSync(file).mode & 0o777) !== 0o755) {
+    return context.skip('filesystem lacks executable bits');
+  }
+  const result = await recycleJobWorktree({ repo, slotPath: slot, convBranch: 'main', ...synced });
+  assert.deepEqual([result.status, result.reason], ['retained', 'dirty']);
+  assert.equal(lstatSync(file).mode & 0o777, 0o755);
+});
+
+test('Windows mixed-case baseline retains an equal-byte replacement', { skip: process.platform !== 'win32' }, async context => {
+  const { repo, slot } = fixture(context);
+  const rel = 'src/input.tmp';
+  put(repo, rel, 'original');
+  const synced = await syncIgnored(repo, slot, [], { inputPaths: ['SRC/input.tmp'] });
+  const file = path.join(slot, rel);
+  const original = lstatSync(file, { bigint: true });
+  renameSync(put(slot, 'replacement', 'original'), file);
+  assert.notEqual(lstatSync(file, { bigint: true }).ino, original.ino);
+  assert.equal(git(slot, 'ls-files', '--others', '--ignored', '--exclude-standard'), rel);
+  const result = await recycleJobWorktree({ repo, slotPath: slot, convBranch: 'main', ...synced });
+  assert.deepEqual([result.status, result.reason], ['retained', 'dirty']);
+  assert.equal(read(file), 'original');
+});
+
+test('a copy receipt without a baseline never authorizes cleanup', async context => {
+  const { repo, slot } = fixture(context);
+  const rel = 'src/input.tmp';
+  put(repo, rel, 'same');
+  const file = put(slot, rel, 'same');
+  const result = await recycleJobWorktree({ repo, slotPath: slot, convBranch: 'main', copyPaths: [rel] });
+  assert.deepEqual([result.status, result.reason], ['retained', 'dirty']);
+  assert.equal(read(file), 'same');
+});
+
+test('an isolated input visible as untracked only in the job does not block merge or recycle', async context => {
+  const { base, repo, slot } = fixture(context);
+  const convPath = path.join(base, 'conversation');
+  git(repo, 'worktree', 'add', '-q', '-b', 'conv/test', convPath);
+  const rel = 'src/本地 input.txt';
+  put(repo, 'src/.gitignore', '*.txt\n');
+  const original = put(repo, rel, 'input');
+  git(slot, 'switch', '-qc', 'job/input');
+  const synced = await syncIgnored(repo, slot, [], { inputPaths: [rel] });
+  const input = path.join(slot, rel);
+  assert.equal(read(input), 'input');
+  assert.notEqual(lstatSync(input, { bigint: true }).ino, lstatSync(original, { bigint: true }).ino);
+  assert.equal(git(slot, 'ls-files', '-z', '--others', '--exclude-standard'), `${rel}\0`);
+  put(slot, 'src/result.md', 'delivered');
+  git(slot, 'add', 'src/result.md');
+  git(slot, 'commit', '-qm', 'job: report');
+  const job = { repo, convBranch: 'conv/test', convPath, jobBranch: 'job/input', jobPath: slot,
+    scope: ['src/result.md'], ...synced };
+  const merged = await mergeJobToConv(job);
+  assert.equal(merged.status, 'merged', JSON.stringify(merged));
+  assert.equal(read(path.join(convPath, 'src/result.md')), 'delivered');
+  const recycled = await recycleJobWorktree({ ...job, slotPath: slot, preservedUntracked: [rel], remove: true });
+  assert.equal(recycled.status, 'removed', JSON.stringify(recycled));
+  assert.equal(read(original), 'input');
+});
+
+test('a path-only receipt cannot hide changed or replaced inputs, new files or an unproven hardlink', async context => {
+  const { repo, slot } = fixture(context);
+  const changed = 'src/changed.txt';
+  const replaced = 'src/replaced.txt';
+  const legacy = 'src/legacy.txt';
+  put(repo, 'src/.gitignore', '*.txt\n');
+  for (const rel of [changed, replaced, legacy]) put(repo, rel, 'old');
+  git(slot, 'switch', '-qc', 'job/input');
+  git(repo, 'branch', 'intent/test/I1');
+  const synced = await syncIgnored(repo, slot, [], { inputPaths: [changed, replaced] });
+  put(slot, changed, 'new');
+  renameSync(put(slot, 'replacement', 'old'), path.join(slot, replaced));
+  linkSync(path.join(repo, legacy), path.join(slot, legacy));
+  const added = 'src/added.md';
+  put(slot, added, 'unique');
+  const job = { repo, convBranch: 'main', jobBranch: 'job/input', jobPath: slot,
+    preservedUntracked: [changed, replaced, legacy], ...synced };
+  const expected = [added, changed, legacy, replaced];
+  const merged = await mergeJobToIntent({ ...job, intentBranch: 'intent/test/I1' });
+  assert.equal(merged.reason, 'job_dirty');
+  assert.deepEqual(merged.files, expected);
+  assert.deepEqual((await slotState(repo, slot, job)).dirty_files, expected);
+  assert.equal((await recycleJobWorktree({ ...job, slotPath: slot, remove: true })).reason, 'dirty');
+  await assert.rejects(syncIgnored(repo, slot, [], synced), /legacy\.txt/);
+  await assert.rejects(syncIgnored(repo, slot, [], { ...synced, scope: [legacy] }), /legacy\.txt/);
+  unlinkSync(path.join(slot, legacy));
+  linkSync(path.join(repo, changed), path.join(slot, legacy));
+  await assert.rejects(syncIgnored(repo, slot, [], { ...synced, inputPaths: [legacy] }), /legacy\.txt/);
+  assert.equal(read(path.join(slot, legacy)), 'old');
+  renameSync(put(slot, 'replacement', 'old'), path.join(slot, legacy));
+  assert.deepEqual((await slotState(repo, slot, job)).dirty_files, expected);
+  assert.equal(read(path.join(slot, changed)), 'new');
+  assert.equal(read(path.join(repo, changed)), 'old');
 });
 
 test('P0 #10 stale metadata cannot authorize detaching a tracked link', async context => {
@@ -159,12 +279,12 @@ test('P0 #10 a new scoped file in an existing ignored directory is delivered onl
   const original = put(repo, 'data/keep.txt', 'keep');
   const input = put(repo, 'input.tmp', 'input');
   const scope = ['data/report.txt'];
-  const { copyPaths } = await syncIgnored(repo, slot, [], { inputPaths: ['input.tmp'], scope });
+  const synced = await syncIgnored(repo, slot, [], { inputPaths: ['input.tmp'], scope });
   assert.equal(read(path.join(slot, 'input.tmp')), 'input');
   writeFileSync(path.join(slot, 'data/report.txt'), 'report');
   assert.equal(existsSync(path.join(repo, 'data/report.txt')), false);
   const result = await recycleJobWorktree({
-    repo, slotPath: slot, convBranch: 'main', cwd: slot, scope, deliveryPaths: scope, copyPaths, remove: true,
+    repo, slotPath: slot, convBranch: 'main', cwd: slot, scope, deliveryPaths: scope, ...synced, remove: true,
   });
   assert.deepEqual([result.status, result.moved_back], ['removed', 1]);
   assert.deepEqual([read(input), read(original), read(path.join(repo, 'data/report.txt'))], ['input', 'keep', 'report']);
@@ -174,10 +294,10 @@ test('P0 #10 a reported out-of-scope file stays in the slot without creating a h
   const { repo, slot } = fixture(context);
   const original = put(repo, 'data/keep.txt', 'keep');
   const scope = ['data/report.txt'];
-  const { copyPaths } = await syncIgnored(repo, slot, [], { inputPaths: ['data/keep.txt'], scope });
+  const synced = await syncIgnored(repo, slot, [], { inputPaths: ['data/keep.txt'], scope });
   const outside = put(slot, 'data/outside.txt', 'outside');
   const result = await recycleJobWorktree({
-    repo, slotPath: slot, convBranch: 'main', cwd: slot, scope, deliveryPaths: ['data/outside.txt'], copyPaths, remove: true,
+    repo, slotPath: slot, convBranch: 'main', cwd: slot, scope, deliveryPaths: ['data/outside.txt'], ...synced, remove: true,
   });
   assert.equal(existsSync(path.join(repo, 'data/outside.txt')), false);
   assert.equal(result.status, 'retained');

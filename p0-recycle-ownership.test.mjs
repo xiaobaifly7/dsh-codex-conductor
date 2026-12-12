@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { closeWorktree, recycleJobWorktree } from './worktree.mjs';
+import { closeWorktree, recycleJobWorktree, skipIgnoredPath, syncIgnored } from './worktree.mjs';
 
 function fixture(context) {
   const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'conductor-recycle-')));
@@ -38,6 +38,56 @@ function fixture(context) {
   const close = options => closeWorktree({ repo, path: slotPath, branch: jobBranch, base_branch: 'main', ...options });
   return { repo, slotPath, cwd, write, recycle, close, head: git(['rev-parse', 'HEAD']) };
 }
+
+test('ignored paths match the original keep and cleanup decisions at exact directory boundaries', () => {
+  const linked = new Set(['a/b', 'Case', 'x\\y', 'file.bin']);
+  const paths = [
+    '', '/', '/a/b', '//child', 'a', 'a/b', 'a/b/', 'a/b/c/deep.bin', 'a/bc', 'a/bc/d', 'a/b\\c', 'a\\b/c',
+    'Case', 'Case/file', 'case/file', 'x\\y/z', 'x/y/z', 'x\\y\\z', 'file.bin', 'file.bin.old',
+    'moved', 'moved/child', 'moved-sibling/file', 'nested/dir', 'nested/dir/file',
+  ];
+  for (const added of [[], ['moved', 'nested/dir'], [''], ['/']]) {
+    const skip = new Set([...linked, ...added]);
+    const oldSkip = rel => linked.has(rel) || [...skip].some(dir => rel.startsWith(`${dir}/`));
+    assert.deepEqual(paths.filter(rel => skipIgnoredPath(rel, linked, skip)), paths.filter(oldSkip));
+    assert.deepEqual(paths.filter(rel => !skipIgnoredPath(rel, linked, skip)), paths.filter(rel => !oldSkip(rel)));
+  }
+});
+
+test('ignored file checks yield before a large slot finishes and retain unowned files', async context => {
+  const { write, recycle } = fixture(context);
+  const files = Array.from({ length: 125 }, (_, index) => write(`src/ignored/entry-${index}.bin`, 'local'));
+  let inspected = 0;
+  let atCallback;
+  const result = await recycle({
+    _lstatSync(file, options) {
+      const stat = lstatSync(file, options);
+      if (++inspected === 1) setImmediate(() => { atCallback = inspected; });
+      return stat;
+    },
+  });
+  assert.deepEqual([result.status, result.reason, result.count], ['retained', 'ignored_clash', files.length]);
+  assert.ok(atCallback > 0 && atCallback < files.length, `yielded after ${atCallback} of ${files.length}`);
+  for (const file of files) assert.equal(readFileSync(file, 'utf8'), 'local');
+});
+
+test('an ignored delivery replaced while the scan yields stays in the slot', async context => {
+  const { repo, write, recycle } = fixture(context);
+  const rel = 'src/ignored/first.bin';
+  const first = write(rel, 'report');
+  for (let index = 0; index < 110; index++) write(`src/ignored/other-${index}.bin`, 'local');
+  const result = await recycle({
+    deliveryPaths: [rel],
+    _lstatSync(file, options) {
+      const stat = lstatSync(file, options);
+      if (file === first) setImmediate(() => writeFileSync(first, 'unrelated work'));
+      return stat;
+    },
+  });
+  assert.deepEqual([result.status, result.reason], ['retained', 'ignored_clash']);
+  assert.equal(existsSync(path.join(repo, rel)), false);
+  assert.equal(readFileSync(first, 'utf8'), 'unrelated work');
+});
 
 test('#11 collapsed ignored directory keeps out-of-scope siblings', async context => {
   const { repo, write, recycle } = fixture(context);
@@ -109,13 +159,13 @@ test('#11 ignored delivery refuses a junction in the destination', async context
 });
 
 test('#11 unchanged copy permits confirmed ignored delivery', async context => {
-  const { repo, write, recycle } = fixture(context);
+  const { repo, slotPath, write, recycle } = fixture(context);
   const copy = 'src/ignored/input.bin';
   const output = 'src/ignored/report.bin';
   const home = write(copy, 'original', repo);
-  write(copy, 'original');
+  const synced = await syncIgnored(repo, slotPath, [], { inputPaths: [copy] });
   write(output, 'report');
-  const result = await recycle({ copyPaths: [copy], deliveryPaths: [output], remove: true });
+  const result = await recycle({ ...synced, deliveryPaths: [output], remove: true });
   assert.equal(result.status, 'removed');
   assert.equal(result.moved_back, 1);
   assert.equal(readFileSync(home, 'utf8'), 'original');
@@ -128,7 +178,7 @@ test('#11 changed copy never replaces its original', async context => {
   const home = write(copy, 'old', repo);
   const incoming = write(copy, 'new');
   const result = await recycle({ copyPaths: [copy], deliveryPaths: [copy], remove: true });
-  assert.deepEqual([result.status, result.reason], ['retained', 'ignored_clash']);
+  assert.deepEqual([result.status, result.reason], ['retained', 'dirty']);
   assert.equal(readFileSync(home, 'utf8'), 'old');
   assert.equal(readFileSync(incoming, 'utf8'), 'new');
 });
@@ -143,13 +193,13 @@ test('#11 session close with an empty delivery list keeps unclaimed files', asyn
 });
 
 test('#11 session close delivers authorized output beside an unchanged copy', async context => {
-  const { repo, write, close } = fixture(context);
+  const { repo, slotPath, write, close } = fixture(context);
   const copy = 'src/ignored/input.bin';
   const output = 'src/ignored/result.bin';
   const home = write(copy, 'original', repo);
-  write(copy, 'original');
+  const synced = await syncIgnored(repo, slotPath, [], { inputPaths: [copy] });
   write(output, 'report');
-  const result = await close({ delivery_paths: [output], copy_paths: [copy] });
+  const result = await close({ delivery_paths: [output], copy_paths: synced.copyPaths, copy_baselines: synced.copyBaselines });
   assert.deepEqual([result.status, result.moved_back], ['closed', 1]);
   assert.equal(readFileSync(home, 'utf8'), 'original');
   assert.equal(readFileSync(path.join(repo, output), 'utf8'), 'report');

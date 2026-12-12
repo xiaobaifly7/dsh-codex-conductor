@@ -3470,6 +3470,38 @@ def delivery_changes(root, changes, reported, delivery):
     return owned
 
 
+def input_fingerprint(path, original=None):
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+            return None
+        if original is not None and (info.st_nlink < 2 or not os.path.samestat(info, original.lstat()) or first_link(original)):
+            return None
+        if first_link(path):
+            return None
+        with path.open("rb") as stream:
+            return info.st_dev, info.st_ino, info.st_mode & stat.S_IXUSR, hashlib.file_digest(stream, "sha256").digest()
+    except OSError:
+        return None
+
+
+def worktree_inputs(worktree, routing, initial):
+    repo = routing.get("worktree_repo")
+    if not repo:
+        return {}
+    home = Path(local_path(repo))
+    copies = set(routing.get("worktree_copy_paths") or ())
+    inputs = {}
+    for name in copies | {name for name, code in initial.items() if code == b"??"}:
+        if Path(name).anchor or ".." in Path(name).parts:
+            continue
+        path = Path(worktree) / name
+        fingerprint = input_fingerprint(path, None if name in copies else home / name)
+        if fingerprint:
+            inputs[path] = fingerprint
+    return inputs
+
+
 def files_changed(root, before, event_changes, scope=None, ignore=None, own_roots=None, foreign_roots=None,
                   reported=(), scope_paths=None, delivery=None):
     """What a writer touched: a snapshot diff catches shell writes too; events only cover Codex's patch tool.
@@ -3504,6 +3536,14 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
     else:
         changes = list(events.values())
         source = "codex_events"
+    if delivery and delivery.get("inputs"):
+        inputs = {}
+        for path, baseline in delivery["inputs"].items():
+            current = input_fingerprint(path)
+            if current is not None:
+                inputs[rel(str(path))] = current != baseline
+        changes = [(name, kind) for name, kind in changes if name not in inputs]
+        changes.extend((name, "modified") for name, changed in inputs.items() if changed)
     patterns, warnings = ignore_patterns(ignore)
     changes = [(p, k) for p, k in changes if not any(rx.search(p) for rx in patterns)]
     explicit = {full: name for full, (name, _) in events.items()}
@@ -4884,6 +4924,8 @@ def execute(args, prompt, run_dir):
         if writes:
             # Jobs queued before --scope existed have no scope in args.json.
             commit_baseline = worktree_commit_baseline(worktree, context)
+            if commit_baseline:
+                delivery["inputs"] = worktree_inputs(worktree, context["routing"], commit_baseline[1])
             snapshot_at = time.time()
             if IS_WIN and worktree:
                 short_names = ShortNames(worktree)
