@@ -9774,6 +9774,8 @@ class ProviderRetryTests(unittest.TestCase):
                 mock.patch.object(runner, "note_model_ran"), \
                 mock.patch.object(runner, "run_process", return_value=done) as process:
             runner.run_attempt(args, "test", Path(directory), None)
+            events = (Path(directory) / "events.jsonl").read_text("utf-8").splitlines()
+            self.assertEqual(json.loads(events[-1])["lease_wait_s"], 6)
         self.assertEqual(lease.acquire.call_args.kwargs["timeout"], 20)
         self.assertEqual(process.call_args.args[0].timeout, 14)
         lease.release.assert_called_once_with(True, None)
@@ -10439,7 +10441,7 @@ class MetricsLedgerTests(unittest.TestCase):
                 events=[
                     {"type": "runner.phase", "attempt": 0, "phase": "lock_wait", "time": base_ts + 0.0},
                     {"type": "runner.phase", "attempt": 0, "phase": "engine_wait", "time": base_ts + 5.0},
-                    {"type": "runner.phase", "attempt": 1, "phase": "gemini_running", "time": base_ts + 15.0},
+                    {"type": "runner.phase", "attempt": 1, "phase": "gemini_running", "time": base_ts + 15.0, "lease_wait_s": 2.5},
                     {"type": "agy.progress", "event": "step_update", "tool": "update_steps"},
                     {"type": "agy.progress", "event": "step_update", "tool": "update_steps"},
                     {"type": "runner.phase", "attempt": 1, "phase": "account_switch", "reason": "provider_permanent", "time": base_ts + 35.0},
@@ -10447,6 +10449,7 @@ class MetricsLedgerTests(unittest.TestCase):
                     {"type": "runner.phase", "attempt": 2, "phase": "gemini_running", "time": base_ts + 46.0},
                     {"type": "agy.progress", "event": "step_update", "tool": "update_steps"},
                     {"type": "runner.phase", "attempt": 2, "phase": "finalizing", "time": base_ts + 86.0},
+                    {"type": "runner.phase", "attempt": 2, "phase": "cleanup_wait", "time": base_ts + 87.0},
                 ],
             )
             os.utime(completed_dir / "args.json", (base_ts, base_ts))
@@ -10569,6 +10572,7 @@ class MetricsLedgerTests(unittest.TestCase):
         self.assertNotIn("very long prompt text", json.dumps(c))
         self.assertAlmostEqual(c["lock_wait_s"], 5.0, places=2)
         self.assertAlmostEqual(c["engine_wait_s"], 10.0, places=2)
+        self.assertAlmostEqual(c["lease_wait_s"], 2.5, places=2)
         self.assertAlmostEqual(c["retry_wait_s"], 10.0, places=2)
         self.assertAlmostEqual(c["running_s"], 60.0, places=2)
         self.assertEqual(c["account_switches"], 1)
@@ -10582,7 +10586,8 @@ class MetricsLedgerTests(unittest.TestCase):
         self.assertEqual(c["total_tokens"], 1200)
         self.assertAlmostEqual(c["wall_duration_s"], 90.0, places=2)
         self.assertAlmostEqual(c["exec_duration_s"], 65.0, places=2)
-        self.assertAlmostEqual(c["finalizing_s"], 4.0, places=2)
+        self.assertAlmostEqual(c["finalizing_s"], 1.0, places=2)
+        self.assertAlmostEqual(c["cleanup_wait_s"], 3.0, places=2)
 
         f = by_id["20261205-101000-bbb222"]
         self.assertEqual(f["status"], "failed")

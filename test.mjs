@@ -1306,7 +1306,7 @@ test('Test-PsSyntax.ps1 reports parse results and exit codes', { skip: pwshMissi
 });
 
 // 用假的 runner 和假的 jobs 服务装上插件；后台循环的 `status --wait 20` 由测试逐个应答
-function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGemini, plugin = apply, services = {} } = {}) {
+function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGemini, plugin = apply, services = {}, disposers, info } = {}) {
   const tools = {};
   const handlers = {};
   const calls = [];
@@ -1346,7 +1346,8 @@ function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGe
   // 插件注册了两个 agent/pre-step 中间件：按注册顺序串起来，先注册的在外层；其他事件仍只保留最后一个处理函数。
   const ctx = { tools: { register: (t) => { tools[t.name] = t; }, guard: (g) => guards.push(g) },
     on: (ev, fn) => { const outer = ev === 'agent/pre-step' && handlers[ev]; handlers[ev] = outer ? (arg, next) => outer(arg, (...rest) => fn(arg, next, ...rest)) : fn; },
-    logger: { warn: (text) => warnings.push(text) },
+    logger: { warn: (text) => warnings.push(text), info },
+    ...(disposers && { effect(setup) { const dispose = setup(); if (dispose) disposers.push(dispose); } }),
     ...(get ? { get: (key) => ({ jobs, agents, sessionQuery, ...services })[key] } : {}) };
   // 收尾护栏会多一次 list 调用；只有专门测它的用例才打开。
   plugin(ctx, { workspaces: ['F:\\work\\项目'], closeoutGuard: false, autoVerify: 'off', continueFreshAboveTokens: 0, ...pluginConfig }, run, launchGemini);
@@ -2064,9 +2065,8 @@ test('plannerAnswers skips scope history preflight for a new write task', async 
   const value = await h.tools.codex_run.execute({ ...RUN, cwd: source.cwd, scope: ['src', 'extra.csv'], write: true },
     { agent: agentAt('/work/current') });
   assert.equal(value.job_id, 'NEXT');
-  // 第一次 list 是写单派出前查运行中的核验。
   assert.deepEqual(h.calls.map(argv => argv[0]), ['repeat-guard', 'list', 'list', 'start']);
-  assert.ok(h.calls[1].includes('--status') && h.calls[2].includes('--task-key'));
+  assert.ok(h.calls[1].includes('--task-key') && h.calls[2].includes('--status'));
   assert.ok(!h.calls.some(argv => argv.includes('--scope-conflicts')));
 });
 
@@ -5568,7 +5568,7 @@ test('pending tasks with explicitly null scope retain unrestricted dispatch sema
     const value = await h.tools.codex_run.execute({ ...RUN, scope, write: true }, { agent: agentAt(prior.cwd) });
     assert.equal(value.job_id, 'J');
     assert.deepEqual(h.calls.map(argv => argv[0]), ['list', 'repeat-guard', 'list', 'list', 'start']);
-    assert.ok(h.calls[2].includes('--status') && h.calls[3].includes('--task-key'));
+    assert.ok(h.calls[2].includes('--task-key') && h.calls[3].includes('--status'));
   }
 });
 
@@ -8876,6 +8876,122 @@ function autoVerifyFixture(t) {
 }
 
 const settleAutoVerify = async () => { for (let i = 0; i < 12; i++) await tick(); };
+
+test('latency: pending verification survives reload and retries on account recovery exactly once', async t => {
+  const fixture = autoVerifyFixture(t);
+  fixture.completed('WAITING');
+  const pool = path.join(fixture.state, 'pool.json');
+  const setLogin = authRequired => writeFileSync(pool, JSON.stringify({
+    accounts: [{ id: 'one', enabled: true, dir: '/example', authRequired }],
+  }));
+  setLogin(true);
+  const pending = () => JSON.parse(readFileSync(path.join(fixture.state, 'auto-verify-since.json'), 'utf8')).pending;
+  const config = { verifyEngine: 'gemini', gemini: { command: 'C:\\tools\\agy.exe', model: 'example', accountPool: pool } };
+  const disposers = [];
+  const unload = () => disposers.splice(0).forEach(dispose => dispose());
+  t.after(unload);
+  let changed;
+  t.mock.method(fs, 'watchFile', (file, options, listener) => { if (file === pool) changed = listener; });
+  const first = fixture.load(config, { disposers });
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 0);
+  const waiting = pending()?.[0];
+  assert.equal(waiting?.job_id, 'WAITING');
+  assert.match(waiting.reason, /login/, first.warnings.join('\n'));
+  assert.ok(waiting.retry_at > waiting.waiting_since && waiting.waiting_since > 0);
+  unload();
+  fixture.load(config, { disposers });
+  await settleAutoVerify();
+  assert.equal(pending()[0].waiting_since, waiting.waiting_since);
+  setLogin(false);
+  changed();
+  changed();
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['WAITING']);
+  assert.deepEqual(pending(), []);
+});
+
+test('latency: workspace changes retry a pending verification without bypassing a running writer', async t => {
+  const fixture = autoVerifyFixture(t);
+  const source = fixture.completed('SOURCE');
+  const writer = fixture.completed('WRITER', { status: 'running', execution_status: 'running', cwd: source.cwd });
+  const disposers = [];
+  t.after(() => disposers.forEach(dispose => dispose()));
+  let changed;
+  t.mock.method(fs, 'watchFile', (file, options, listener) => {
+    if (file === path.join(fixture.state, 'session-worktrees.json')) changed = listener;
+  });
+  fixture.load({ worktree: { repos: [fixture.state] } }, { disposers });
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 0);
+  assert.equal(typeof changed, 'function');
+  changed();
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 0);
+  writer.execution_status = writer.status = 'completed';
+  changed();
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['SOURCE']);
+});
+
+test('latency: reconciliation rescues a stalled watch only on confirmed terminal status', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const jobs = fakeJobs();
+  const disposers = [];
+  const logs = [];
+  t.after(() => disposers.forEach(dispose => dispose()));
+  const finished = { job_id: 'J1', status: 'completed', context: { owner: 'S1' } };
+  const host = harness({ jobs, disposers, info: line => logs.push(line), config: {
+    listResult: argv => argv.includes('--job-id') ? { jobs: [finished], total: 1 } : { jobs: [], total: 0 },
+  } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  const advance = async () => { t.mock.timers.tick(15_000); await settleAutoVerify(); };
+  for (const status of [{ status: 'running' }, { status: 'failed', error_kind: 'bridge_error' }]) {
+    host.finals.J1 = { ...finished, ...status };
+    await advance();
+    assert.equal(jobs.started[0].status, 'running');
+  }
+  host.finals.J1 = finished;
+  await advance();
+  assert.equal(jobs.started[0].status, 'completed');
+  await host.answer('J1', finished);
+  await advance();
+  assert.deepEqual(jobs.unawaited, ['bg1']);
+  assert.equal(jobs.started.length, 1);
+  assert.equal(logs.filter(line => /J1.*detected_at.*republished_at/.test(line)).length, 1);
+});
+
+test('latency: independent reads overlap and a newly full runner still refuses admission', async () => {
+  const gate = Promise.withResolvers();
+  let full = false;
+  const host = harness({ config: {
+    closeoutGuard: true, maxRunningJobs: 1, convergenceGuard: true,
+    repeatGuardResult: () => gate.promise,
+    listResult: argv => ({ jobs: [], total: argv.includes('--status') && full ? 1 : 0 }),
+    startResult: { job_id: 'UNEXPECTED', status: 'completed' },
+  } });
+  const running = host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  await tick();
+  const reads = host.calls.slice();
+  full = true;
+  gate.resolve({ status: 'completed', standing: [] });
+  const outcome = await running.catch(error => error);
+  assert.ok(reads.some(argv => argv[0] === 'repeat-guard'));
+  assert.ok(reads.some(argv => argv.includes('--started-between')));
+  assert.ok(reads.some(argv => argv.includes('--task-key')), 'convergence blocked behind repeat-guard');
+  assert.match(outcome.message, /maxRunningJobs/);
+  assert.ok(!host.calls.some(argv => argv[0] === 'start'));
+});
+
+test('latency: dispatch logs the four stage durations', async () => {
+  const logs = [];
+  const host = harness({ info: line => logs.push(line), config: { startResult: { job_id: 'TIMED', status: 'completed' } } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  const line = logs.find(text => text.includes('dispatch_timing') && text.includes('TIMED'));
+  for (const field of ['gate_ms', 'workspace_ms', 'account_ms', 'wsl_ms']) {
+    assert.match(line ?? '', new RegExp(`"${field}":\\d+`));
+  }
+});
 
 function parkedReviewFixture(t) {
   const { source, make, state, cutoff } = acceptedFixtureHarness(t);

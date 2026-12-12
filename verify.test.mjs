@@ -2148,6 +2148,39 @@ test('when all usable accounts are benched only by 5h quota, rejection states th
   );
 });
 
+test('latency: refusal reports the first usable account after all its gates clear', async t => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'conductor-recovery-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const accountPool = path.join(directory, 'pool.json');
+  const model = 'example-neon-high';
+  const now = Date.now();
+  const reset = new Date(now + 200_000).toISOString();
+  const accounts = [
+    { id: 'both', enabled: true, dir: '/both', quotas: { google: { remainingFraction: 0, weeklyFraction: 0,
+      resetTime: new Date(now + 100_000).toISOString(), weeklyResetTime: reset } } },
+    { id: 'cool', enabled: true, dir: '/cool', cooldowns: { google: { cooldownUntil: now + 900_000 } } },
+    { id: 'login', enabled: true, dir: '/login', authRequired: true },
+  ];
+  writeFileSync(accountPool, JSON.stringify({ accounts }));
+  const host = harness({ config: { defaultEngine: 'gemini', gemini: { ...gemini, model, accountPool } } });
+  const run = () => host.tools.codex_run.execute({ task: 'Check files.', acceptance, write: false }, exec);
+  await assert.rejects(run(), error => {
+    assert.equal(error.retryAt, now + 200_000);
+    assert.ok(error.message.includes(reset));
+    for (const hint of [/每周的额度/, /冷却/, /用户本人.*登录/, /再试/]) assert.match(error.message, hint);
+    return true;
+  });
+  writeFileSync(path.join(directory, 'model-catalog.json'), JSON.stringify({ accounts: Object.fromEntries(
+    accounts.map(account => [account.id, { models: [{ id: 'hydrogen' }] }])) }));
+  await assert.rejects(run(), error => {
+    assert.match(error.message, /没有支持.*example-neon-high/);
+    assert.match(error.message, /用户本人.*再试/);
+    assert.equal(error.retryAt, null);
+    return true;
+  });
+  assert.equal(host.start(), undefined);
+});
+
 test('account model catalog mismatch fails fast in preflight with model, account, and catalog list before enqueueing', async (t) => {
   const { poolAccount } = await import('./engines.mjs');
   const dir = mkdtempSync(path.join(tmpdir(), 'conductor-catalog-mismatch-'));

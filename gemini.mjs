@@ -417,7 +417,7 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
   });
 }
 
-export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sourceRoots,
+export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sourceRoots, logger,
   taskBriefGuard = cfg?.taskBriefGuard ?? 'block', redactLiterals = cfg?.redactLiterals,
   roots = cfg?.roots, workspaces = cfg?.workspaces, plannerReadAllow = cfg?.plannerReadAllow,
   worktree = cfg?.worktree,
@@ -565,12 +565,16 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
         value.reused_draft = true;
       } else {
         value.attempts++;
+        const requested = performance.now();
         const lease = cfg.accountPool ? await leaseAgyAccount(cfg.accountPool, { holder: 'dsh-codex-conductor/gemini_write',
           model: value.model, modelCatalog: cfg.modelCatalog, proxy: cfg.proxy, waitMs: Math.max(0, Math.min(LEASE.waitMs, deadline - performance.now())), signal }) : null;
         if (lease?.note) value.lease_note = lease.note;
         // runGemini 不会 reject（出错也带 error resolve）；归还仍只看这一次的结果，且不让归还的错误盖掉原来的错误。
         let attempt;
         try {
+          if (lease?.account) logger?.info?.(`[codex-conductor] gemini_write ${JSON.stringify({
+            attempt: value.attempts, lease_wait_s: Math.round(performance.now() - requested) / 1000,
+          })}`);
           attempt = await runGemini({ ...cfg, model: value.model, effort: value.effort, ...(lease ? { env: lease.env } : {}) }, prompt,
             { cwd, signal, deadline, prelinted: true }, launch);
           run = attempt;

@@ -1817,15 +1817,17 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
                     "gemini_quota_kind": error.kind, "lease_error": True,
                     **({"end_reason": "timeout"} if error.kind == "timeout" else {}),
                     **provider_failure_fields(vars(error))}
-    if waited_for_account:
-        runner_event(run_dir, getattr(args, "_attempt", 0), "gemini_running")
     # The account that ran is the one a continuation must return to, the primary's home included.
     args.agy_home = home
     account = lease.account.get("id") if isinstance(lease.account, dict) else None
     ran_key = f"{account or home}|{args.model}"
     state = None
     try:
-        remaining = args.timeout - (time.monotonic() - lease_started)
+        lease_wait = time.monotonic() - lease_started
+        remaining = args.timeout - lease_wait
+        if lease.account is not None or waited_for_account:
+            runner_event(run_dir, getattr(args, "_attempt", 0), "gemini_running",
+                         lease_wait_s=round(lease_wait, 3) if lease.account is not None else None)
         if remaining <= 0:
             state = {**attempt_state(thread_id), "engine": "gemini", "end_reason": "timeout",
                      "provider_not_started": True, "error": "Task budget exhausted while acquiring the agy lease"}
@@ -4658,6 +4660,7 @@ def extract_phase_timings(events_path, finished_at=None):
     update_steps_events = 0
     step_indices = set()
     account_switches = 0
+    lease_wait_s = 0.0
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for order, raw in enumerate(handle):
             if not raw.strip():
@@ -4675,6 +4678,8 @@ def extract_phase_timings(events_path, finished_at=None):
                 if isinstance(phase, str):
                     if phase == "account_switch":
                         account_switches += 1
+                    if phase == "gemini_running" and isinstance(ev.get("lease_wait_s"), (int, float)):
+                        lease_wait_s += ev["lease_wait_s"]
                     if isinstance(ts, (int, float)) and not isinstance(ts, bool):
                         phases.append((float(ts), order, phase))
             elif (ev_type == "agy.progress" and ev.get("event") == "step_update"
@@ -4690,6 +4695,7 @@ def extract_phase_timings(events_path, finished_at=None):
     retry_wait_s = 0.0
     running_s = 0.0
     finalizing_s = 0.0
+    cleanup_wait_s = 0.0
     first_running_at = None
 
     for i, (t_start, _, phase) in enumerate(phases):
@@ -4705,7 +4711,9 @@ def extract_phase_timings(events_path, finished_at=None):
             retry_wait_s += dt
         elif phase in ("codex_running", "gemini_running", "codex_reconnecting"):
             running_s += dt
-        elif phase in ("finalizing", "cleanup_wait"):
+        elif phase == "cleanup_wait":
+            cleanup_wait_s += dt
+        elif phase == "finalizing":
             finalizing_s += dt
 
     return {
@@ -4715,6 +4723,8 @@ def extract_phase_timings(events_path, finished_at=None):
         "retry_wait_s": round(retry_wait_s, 3),
         "running_s": round(running_s, 3),
         "finalizing_s": round(finalizing_s, 3),
+        "cleanup_wait_s": round(cleanup_wait_s, 3),
+        "lease_wait_s": round(lease_wait_s, 3),
         "account_switches": account_switches,
         "update_steps_events": update_steps_events,
         "update_steps_calls": len(step_indices) if step_indices else None,
@@ -4891,6 +4901,8 @@ def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
         "retry_wait_s": timings["retry_wait_s"] if timings is not None else None,
         "running_s": timings["running_s"] if timings is not None else None,
         "finalizing_s": timings["finalizing_s"] if timings is not None else None,
+        "cleanup_wait_s": timings["cleanup_wait_s"] if timings is not None else None,
+        "lease_wait_s": timings["lease_wait_s"] if timings is not None else None,
         "exec_duration_s": exec_duration_s,
         "status": status,
         "error_kind": error_kind,

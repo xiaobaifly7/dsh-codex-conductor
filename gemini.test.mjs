@@ -119,7 +119,9 @@ test('gemini_write leases its account from dsh-agy-link, runs with the lease env
   proxied(t);
   const link = await fakeLink(t);
   const h = fixture(t, undefined, { ...CFG, accountPool: link.pool, proxy: 'http://configured.invalid:3' });
-  assert.equal((await h.execute()).status, 'completed');
+  const logs = [];
+  assert.equal((await h.execute({}, { logger: { info: message => logs.push(message) } })).status, 'completed');
+  assert.match(logs[0] ?? '', /gemini_write.*"lease_wait_s":\d+/);
   const { env } = h.spawns[0];
   for (const [key, value] of Object.entries(link.env)) assert.equal(env[key], value, key);
   assert.deepEqual(link.routes(), ['acquire', 'release']);
