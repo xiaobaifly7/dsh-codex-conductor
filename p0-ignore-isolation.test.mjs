@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
-  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { recycleJobWorktree, syncIgnored } from './worktree.mjs';
+import { mergeJobToConv, mergeJobToIntent, recycleJobWorktree, slotState, syncIgnored } from './worktree.mjs';
 
 const git = (dir, ...args) => execFileSync(process.platform === 'win32' ? 'git.exe' : 'git',
   ['-C', dir, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' }).trim();
@@ -139,6 +139,63 @@ test('P0 #10 an untracked hardlink outside ignore rules cannot be claimed as a l
   await assert.rejects(syncIgnored(repo, slot), /manual\.txt/);
   assert.equal(lstatSync(manual, { bigint: true }).ino, lstatSync(original, { bigint: true }).ino);
   assert.equal(read(original), 'user');
+});
+
+test('an isolated input visible as untracked only in the job does not block merge or recycle', async context => {
+  const { base, repo, slot } = fixture(context);
+  const convPath = path.join(base, 'conversation');
+  git(repo, 'worktree', 'add', '-q', '-b', 'conv/test', convPath);
+  const rel = 'src/本地 input.txt';
+  put(repo, 'src/.gitignore', '*.txt\n');
+  const original = put(repo, rel, 'input');
+  git(slot, 'switch', '-qc', 'job/input');
+  const synced = await syncIgnored(repo, slot, [], { inputPaths: [rel] });
+  const input = path.join(slot, rel);
+  assert.equal(read(input), 'input');
+  assert.notEqual(lstatSync(input, { bigint: true }).ino, lstatSync(original, { bigint: true }).ino);
+  assert.equal(git(slot, 'ls-files', '-z', '--others', '--exclude-standard'), `${rel}\0`);
+  put(slot, 'src/result.md', 'delivered');
+  git(slot, 'add', 'src/result.md');
+  git(slot, 'commit', '-qm', 'job: report');
+  const job = { repo, convBranch: 'conv/test', convPath, jobBranch: 'job/input', jobPath: slot,
+    scope: ['src/result.md'], ...synced };
+  const merged = await mergeJobToConv(job);
+  assert.equal(merged.status, 'merged', JSON.stringify(merged));
+  assert.equal(read(path.join(convPath, 'src/result.md')), 'delivered');
+  const recycled = await recycleJobWorktree({ ...job, slotPath: slot, preservedUntracked: [rel], remove: true });
+  assert.equal(recycled.status, 'removed', JSON.stringify(recycled));
+  assert.equal(read(original), 'input');
+});
+
+test('a path-only receipt cannot hide changed or replaced inputs, new files or an unproven hardlink', async context => {
+  const { repo, slot } = fixture(context);
+  const changed = 'src/changed.txt';
+  const replaced = 'src/replaced.txt';
+  const legacy = 'src/legacy.txt';
+  put(repo, 'src/.gitignore', '*.txt\n');
+  for (const rel of [changed, replaced, legacy]) put(repo, rel, 'old');
+  git(slot, 'switch', '-qc', 'job/input');
+  git(repo, 'branch', 'intent/test/I1');
+  const synced = await syncIgnored(repo, slot, [], { inputPaths: [changed, replaced] });
+  put(slot, changed, 'new');
+  renameSync(put(slot, 'replacement', 'old'), path.join(slot, replaced));
+  linkSync(path.join(repo, legacy), path.join(slot, legacy));
+  const added = 'src/added.md';
+  put(slot, added, 'unique');
+  const job = { repo, convBranch: 'main', jobBranch: 'job/input', jobPath: slot,
+    preservedUntracked: [changed, replaced, legacy], ...synced };
+  const expected = [added, changed, legacy, replaced];
+  const merged = await mergeJobToIntent({ ...job, intentBranch: 'intent/test/I1' });
+  assert.equal(merged.reason, 'job_dirty');
+  assert.deepEqual(merged.files, expected);
+  assert.deepEqual((await slotState(repo, slot, job)).dirty_files, expected);
+  assert.equal((await recycleJobWorktree({ ...job, slotPath: slot, remove: true })).reason, 'dirty');
+  await assert.rejects(syncIgnored(repo, slot, [], synced), /legacy\.txt/);
+  assert.equal(read(path.join(slot, legacy)), 'old');
+  renameSync(put(slot, 'replacement', 'old'), path.join(slot, legacy));
+  assert.deepEqual((await slotState(repo, slot, job)).dirty_files, expected);
+  assert.equal(read(path.join(slot, changed)), 'new');
+  assert.equal(read(path.join(repo, changed)), 'old');
 });
 
 test('P0 #10 stale metadata cannot authorize detaching a tracked link', async context => {

@@ -737,6 +737,29 @@ for (const perJob of [true, false]) {
   });
 }
 
+test('delivery recycles an unchanged private input when only the runner lists it as untracked', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('input-views', { '.gitignore': '*.tmp\n' });
+  const rel = 'src/input.tmp';
+  const source = path.join(repo, rel);
+  writeFileSync(source, 'original');
+  const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcdef01-input', log: [] });
+  harness.pendingHandlers.push(async ({ job, cwd }) => {
+    assert.deepEqual(job.context.routing.worktree_copy_paths, [rel]);
+    assert.equal(readFileSync(path.join(cwd, rel), 'utf8'), 'original');
+    job.worktree_preserved_untracked = [rel];
+    job.worktree_head = git(cwd, 'rev-parse', 'HEAD').trim();
+    job.status = job.execution_status = 'completed';
+  });
+  const started = await harness.tools.get('codex_run').execute({
+    write: true, cwd: repo, task: '读取 src/input.tmp', scope: ['src'], acceptance: ['保留原件'],
+  }, harness.exec);
+  await harness.tools.get('codex_status').execute({ job_id: started.job_id, wait_seconds: 0 }, harness.exec);
+  const [slot] = Object.values(harness.readJobWorktrees().slots);
+  assert.equal(slot.status, 'idle', slot.retained_reason);
+  assert.equal(existsSync(path.join(slot.path, rel)), false);
+  assert.equal(readFileSync(source, 'utf8'), 'original');
+});
+
 for (const variant of ['intent', 'empty', 'conversation', 'late']) {
   test(`delivery #14: preserve previous untracked files through ${variant} settlement`, async () => {
     const { repo, stateDir, wtRoot } = createTempRepo(`preserved-${variant}`);

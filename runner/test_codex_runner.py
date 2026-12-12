@@ -10111,6 +10111,46 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(git("ls-files", "--others", "--exclude-standard").splitlines()), 1354)
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_untracked_input_uses_content_and_file_identity(self):
+        root, sub, git = self.git_repo("input-identity")
+        home = root.parent / "original"
+        (home / "sub").mkdir(parents=True)
+        for name in ("touch.txt", "edit.txt", "replace.txt", "private.txt"):
+            source = home / "sub" / name
+            source.write_bytes(b"old")
+            if name == "private.txt":
+                shutil.copyfile(source, sub / name)
+            else:
+                os.link(source, sub / name)
+        stamp = (sub / "touch.txt").stat().st_mtime_ns - 10_000_000_000
+        for name in ("edit.txt", "replace.txt", "private.txt"):
+            os.utime(sub / name, ns=(stamp, stamp))
+
+        def edit():
+            os.utime(sub / "touch.txt", ns=(stamp, stamp))
+            (sub / "edit.txt").write_bytes(b"new")
+            (sub / "private.txt").write_bytes(b"new")
+            (sub / "temp").write_bytes(b"old")
+            (sub / "temp").replace(sub / "replace.txt")
+            for name in ("edit.txt", "replace.txt", "private.txt"):
+                os.utime(sub / name, ns=(stamp, stamp))
+            (sub / "added.txt").write_bytes(b"new")
+
+        repo = home.as_posix()
+        if os.name == "nt":
+            repo = "/mnt/" + repo[0].lower() + repo[2:]
+        result = self.delivery_job(root, git, edit, cwd=sub, scope=["."],
+                                   routing={"worktree_repo": repo, "worktree_copy_paths": ["sub/private.txt"]},
+                                   patches=["touch.txt", "edit.txt", "replace.txt", "private.txt", "added.txt"])
+        self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(),
+                         ["sub/added.txt", "sub/edit.txt", "sub/private.txt", "sub/replace.txt"])
+        self.assertEqual(git("show", "HEAD:sub/edit.txt"), "new")
+        self.assertEqual(git("diff", "--cached", "--name-only"), "")
+        self.assertEqual(result["worktree_preserved_untracked"], ["sub/touch.txt"])
+        self.assertEqual((home / "sub/private.txt").read_bytes(), b"old")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
     @unittest.skipUnless(os.name == "nt", "Windows short paths")
     def test_delivery_windows_short_patch_commits_scoped_file_once(self):
         import ctypes

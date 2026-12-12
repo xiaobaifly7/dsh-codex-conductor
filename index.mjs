@@ -3655,9 +3655,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 isDotGitConfirmedMissing(entry.path, currentRawFs())) return;
             const synced = await syncIgnored(entry.repo, entry.path, found.entry.links ?? [], {
               cwd, scope: args.scope, inputPaths: ignoredInputs(args, cwd, entry.repo, entry.path),
-              copyPaths: found.entry.copy_paths ?? [],
+              copyPaths: found.entry.copy_paths ?? [], copyBaselines: found.entry.copy_baselines,
             });
-            saveWorktree(found.key, { ...found.entry, links: synced.links, hardlinks: 0, copy_paths: synced.copyPaths });
+            saveWorktree(found.key, { ...found.entry, links: synced.links, hardlinks: 0,
+              copy_paths: synced.copyPaths, copy_baselines: synced.copyBaselines });
+            if (synced.copyPaths.length) routing.worktree_copy_paths = synced.copyPaths;
           });
         }
       }
@@ -7166,7 +7168,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ? jobValue.task_options.writable_roots
       : (Array.isArray(slot?.writable_roots) ? slot.writable_roots : []);
     const cwd = jobValue?.cwd || slot?.cwd || slot?.path;
-    return { scope, writableRoots, cwd,
+    return { scope, writableRoots, cwd, copyPaths: slot?.copy_paths, copyBaselines: slot?.copy_baselines,
       preservedUntracked: jobValue?.worktree_preserved_untracked ?? slot?.worktree_preserved_untracked };
   };
   // 仅当槽位唯一保留原因是 ignored_clash，且同时满足全部实时 git 不变量时，才不阻塞对话分支并回 main；
@@ -7199,6 +7201,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const st = await slotState(slot.repo, slot.path, { convBranch: slot.conv_branch, targetBranch: effectiveBaseline,
       baseBranch: baseBranchForSlot(slot), jobBranch: slot.branch,
+      copyPaths: slot.copy_paths, copyBaselines: slot.copy_baselines,
       preservedUntracked: preserved ? slot.worktree_preserved_untracked : undefined }).catch(() => null);
     if (!st || !st.exists || !st.ok || st.unknown) return false;
     if (st.in_progress || st.dirty !== 0) return false;
@@ -7824,6 +7827,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         commit: reuseSlot?.commit ?? null,
         worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
         copy_paths: reuseSlot?.copy_paths ?? [],
+        copy_baselines: reuseSlot?.copy_baselines,
         verify_job_ids: [],
         links: acq.links ?? [],
         cwd: relocate(cwd, convEntry.path, acq.path),
@@ -7860,12 +7864,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const synced = await syncIgnored(repo, acquired.path, acquired.links ?? [], {
           targetRef: acquired.base, cwd: slotRecord.cwd, scope: slotRecord.scope, convPath: convEntry.path,
           inputPaths: ignoredInputs(args, slotRecord.cwd, repo, acquired.path, convEntry.path),
-          copyPaths: slotRecord.copy_paths,
+          copyPaths: slotRecord.copy_paths, copyBaselines: slotRecord.copy_baselines,
         });
         finalSlot = await withRepoLock(repo, () => {
           const cur = repoJobSlots(repo).find(s => s.slot_id === slotRecord.slot_id);
           if (!cur || cur.owner !== wjId || cur.status !== 'in_use') return slotRecord;
-          return saveJobSlot({ ...cur, links: synced.links, copy_paths: synced.copyPaths });
+          return saveJobSlot({ ...cur, links: synced.links, copy_paths: synced.copyPaths, copy_baselines: synced.copyBaselines });
         });
       } catch (error) {
         await releaseUnstartedSlot(slotRecord, { expectedOwner: wjId, confirmedNotStarted: true });
@@ -7911,6 +7915,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       worktree_lock_base: convEntry.path,
       worktree_base: acquired.base,
       worktree_job_id: wjId,
+      ...(finalSlot.copy_paths?.length ? { worktree_copy_paths: finalSlot.copy_paths } : {}),
       ...(explicitTrustedRefs ? { worktree_trusted_merge_refs: explicitTrustedRefs } : {}),
       ...(supersededJobId && !routing?.supersedes_job_id ? { supersedes_job_id: supersededJobId } : {}),
       ...(lockAll ? { worktree_lock_all: true, worktree_shared_ignored_roots: sharedRoots } : {}),
@@ -7951,7 +7956,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const IDLE_SLOT_RESET_FIELDS = {
     owner: null, previous_owner: null, worktree_job_id: null, job_id: null, retained_job_id: null, branch: null,
     worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
-    copy_paths: [],
+    copy_paths: [], copy_baselines: {},
     intent_id: null, intent_branch: null,
     auto_resolve: false, auto_resolve_kind: null,
     auto_resolve_source_job_id: null, auto_resolve_source_slot_id: null, auto_resolve_source_commit: null,
@@ -8110,6 +8115,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       deliveryPaths: slot.worktree_delivery_paths ?? [],
       preservedUntracked: slot.worktree_preserved_untracked ?? [],
       copyPaths: slot.copy_paths ?? [],
+      copyBaselines: slot.copy_baselines,
       expectedCommit: slot.worktree_head || (slot.branch && slot.commit) || undefined,
       isRunning: false,
       ownerStateDir: stateDirectory ?? '',
@@ -8877,7 +8883,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         await withRepoLock(repo, () => {
           const cur = repoJobSlots(repo).find(s => s.slot_id === slotRecord.slot_id);
           if (!cur || cur.owner !== verifyOwner || cur.status !== 'verifying') return;
-          saveJobSlot({ ...cur, links: synced.links, copy_paths: synced.copyPaths });
+          saveJobSlot({ ...cur, links: synced.links, copy_paths: synced.copyPaths, copy_baselines: synced.copyBaselines });
         });
       } catch (error) {
         await releaseVerifySlot({ repo, slot_id: slotRecord.slot_id, path: checked.path, verifyOwner, pendingToken }, { confirmedNotStarted: true });
