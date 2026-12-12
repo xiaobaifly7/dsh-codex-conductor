@@ -15,6 +15,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 import errno
+import filecmp
 from functools import cache
 import hashlib
 import http.client
@@ -3498,7 +3499,15 @@ def _command_effect(words):
 def observe_command(args, state, began, completed, command):
     if began is None or began > completed:
         return
-    scope = {reported_path(args.cwd, path) for path in getattr(args, "scope", None) or ()}
+    declared = getattr(args, "scope", None) or ()
+    scope = {reported_path(args.cwd, path) for path in declared}
+    evidence = getattr(args, "evidence_dir", None)
+    if (getattr(args, "engine", None) == "gemini" and evidence and command.endswith("…")
+            and re.search(r"""@['"]\r?\n""", command) and os.fspath(evidence).replace("\\", "/") in command):
+        literals = {token.rstrip("/") for token in re.findall(r"""['"]([^'"\r\n]+)['"]""", command)}
+        destinations = {reported_path(args.cwd, path) for path in declared if path.replace("\\", "/").rstrip("/") in literals}
+        if destinations:
+            state.setdefault("command_evidence", []).append((began, completed, "evidence_copy", command, destinations))
     for words in _command_steps(command):
         if not (effect := _command_effect(words)):
             continue
@@ -3563,7 +3572,17 @@ def delivery_changes(root, changes, delivery):
                 continue
             if not deleted and not began <= changed <= completed:
                 continue
-            if full in identities:
+            if effect == "evidence_copy":
+                if (kind != "added" or patch or full not in delivery["reported"] or os.path.dirname(full) not in identities
+                        or not stat.S_ISREG(info.st_mode) or first_link(full)):
+                    continue
+                source = Path(delivery["evidence_dir"]) / os.path.basename(path)
+                try:
+                    if first_link(source) or not source.is_file() or not filecmp.cmp(source, full, shallow=False):
+                        continue
+                except OSError:
+                    continue
+            elif full in identities:
                 if identities[full] != current:
                     continue
             elif effect != "script" or patch:
@@ -3643,6 +3662,12 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
         delivery.update(actions=actions, reported={reported_path(root, path) for path in reported})
         eligible = ((path, kind) for path, kind in changes if normalized_path(os.path.join(root, path)) not in through_links)
         owned = delivery_changes(root, eligible, delivery)
+        if required := delivery.get("required_roots"):
+            delivery["required_changes"] = {}
+            for path, kind in changes:
+                full = reported_path(root, path)
+                if not outside_paths(required, [(full, path)]):
+                    delivery["required_changes"][full] = (path, kind)
         delivery.update(changed=owned, through_links=through_links, ignore=patterns,
                         peer={reported_path(root, item["path"]) for item in elsewhere},
                         before=before, created=[path for path, kind in changes
@@ -4201,6 +4226,26 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                 result["files_changed"] = sorted(result["files_changed"], key=lambda item: item["path"])[:300]
                 result["files_changed_total"] += len(skipped)
                 result["files_changed_source"] += "+git_status"
+            if required := delivery.get("required_changes"):
+                manifest = {normalized_path(top / path) for path in result["worktree_delivery_paths"]}
+                staged_or_committed = {normalized_path(top / path) for path in candidates | (committed - current.keys())}
+                dirty = {normalized_path(top / path) for path in current}
+                missing = []
+                clean = []
+                for full, (path, kind) in required.items():
+                    if kind == "added":
+                        if full not in manifest:
+                            missing.append(path)
+                    elif full not in staged_or_committed:
+                        if full in dirty:
+                            missing.append(path)
+                        else:
+                            clean.append(os.path.relpath(os.path.join(cwd, path), top).replace(os.sep, "/"))
+                missing.extend(_filter_absent_in_tree(query, head_sha, clean))
+                if missing:
+                    message = f"交付缺口：{len(missing)} 个必写文件有变动但未纳入交付：" + ", ".join(missing[:10])
+                    return {**review("delivery_gap", message), "status": "failed", "retryable": False,
+                            "error_kind": "delivery_gap", "error": message}
         if not shared and initial_head != head_sha:
             actions = delivery["actions"].copy() if delivery is not None else Counter(
                 (reported_path(cwd, item["path"]), item["change"] in ("delete", "deleted"))
@@ -5053,6 +5098,11 @@ def execute(args, prompt, run_dir):
     event_changes = []
     commands_seen = 0
     delivery = {"commands": [], "patches": {}} if worktree else None
+    if delivery is not None:
+        delivery["evidence_dir"] = base.get("evidence_dir")
+        required = context["routing"].get("required_writes") or ()
+        delivery["required_roots"] = [reported_path(args.cwd, path) for path in required
+                                      if isinstance(path, str) and path.strip()]
     observed_links = set()
     short_names = None
     roots = {}

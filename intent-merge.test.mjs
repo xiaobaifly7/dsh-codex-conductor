@@ -824,6 +824,19 @@ test('intent-merge #5: two intents editing same file conflict; later intent mark
   assert.equal(readFileSync(path.join(repoStageB, 'src', 'shared.txt'), 'utf8'), 'line1-initial\nline2-initial\n', 'main must remain untouched');
 });
 
+test('45244b absolute required writes follow the scope into the job slot', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('required-slot');
+  const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abc12345-required', log: [] });
+  const report = path.join(repo, 'src', 'report.md');
+  harness.pendingHandlers.push(async () => {});
+  const started = await harness.tools.get('codex_run').execute({
+    write: true, cwd: repo, task: '写入 src/report.md', scope: [report], required_writes: [report], acceptance: ['正文齐全'],
+  }, harness.exec);
+  const job = harness.jobs.get(started.job_id);
+  assert.ok(job.context.routing.worktree_job_id);
+  assert.deepEqual(job.context.routing.required_writes, [path.join(job.context.routing.worktree_path, 'src', 'report.md')]);
+});
+
 for (const perJob of [true, false]) {
   test(`delivery #10: explicit ignored inputs are independent for perJob=${perJob}`, async () => {
     const { repo, stateDir, wtRoot } = createTempRepo(`ignored-copy-${perJob}`, { '.gitignore': '*.tmp\n' });

@@ -740,6 +740,27 @@ class AdapterTests(unittest.TestCase):
             "step_type": "tool", "tool_name": "view_file", "step_index": 3, "state": "ACTIVE"}}))
         self.assertEqual(events, [{"type": "agy.progress", "event": "step_update", "tool": "view_file"}])
 
+    def test_edit_file_records_only_a_successful_completion_with_a_target(self):
+        adapter = agy_runner.EventAdapter()
+        for index, outcome in enumerate(("success", "active_path", "missing", "failed")):
+            with self.subTest(outcome=outcome):
+                params = {"Path": r"D:\job\report.md"}
+                step = {"step_type": "tool", "step_index": index, "tool_name": "edit_file", "state": "ACTIVE",
+                        "tool_info": {"parameters": {} if outcome == "missing" else params}}
+                event = {"event": "step_update", "step_update": step}
+                self.assertEqual(list(adapter.events(event))[0]["type"], "agy.progress")
+                step["state"] = "DONE"
+                if outcome == "active_path":
+                    step["tool_info"] = {}
+                if outcome == "failed":
+                    step["error"] = {"message": "edit failed"}
+                done, = adapter.events(event)
+                if outcome in ("failed", "missing"):
+                    self.assertEqual(done["type"], "agy.progress")
+                else:
+                    self.assertEqual(done.get("item"), {"type": "file_change", "changes": [
+                        {"path": params["Path"], "kind": "modified"}]})
+
     def test_structured_permission_denial_is_terminal(self):
         adapter = agy_runner.EventAdapter()
         denied = list(adapter.events({"event": "step_update", "step_update": {

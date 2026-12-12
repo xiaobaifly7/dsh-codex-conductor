@@ -7931,6 +7931,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         : null);
     const nextRouting = {
       ...routing,
+      ...(routing?.required_writes ? { required_writes: nextArgs.required_writes } : {}),
       worktree_path: acquired.path,
       worktree_branch: acquired.branch,
       worktree_repo: repo,
@@ -8566,7 +8567,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
         if (!['in_use', 'start_unconfirmed', 'merge_blocked'].includes(cur.status)) return undefined;
 
-        if (value.status === 'completed') {
+        if (value.status === 'completed' || (value.error_kind === 'delivery_gap' && value.worktree_commit_error)) {
           if (value.worktree_commit_error) {
             const deletions = Array.isArray(value.unexpected_deletions) ? value.unexpected_deletions : [];
             const changes = value.manual_review_reason === 'unexpected_changes' && Array.isArray(value.unexpected_changes);

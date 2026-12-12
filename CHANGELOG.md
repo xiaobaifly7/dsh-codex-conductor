@@ -4,6 +4,8 @@
 
 `0.9.274.1` 交付和持久记录保护
 
+- Gemini 的 `edit_file` 成功后记录目标文件。截断命令生成的证据副本须与本单证据逐字节相同。`required_writes` 随任务迁入槽位，必写文件已有变动却缺少交付依据时报告“交付缺口”，保留槽位，停止自动提交和并回。
+- #244 派单无可用账号时说明原因及已知的最早恢复时间。分别记录派单四阶段耗时、租号等待、引擎执行和清理等待。核验上限统计所有已完成的核验，非阻塞核验满 3 次或含阻塞累计满 5 次即停止补派。
 - 自动解冲突完成后保留源槽的冲突现场，不再执行 `git merge --abort`。只有分支、提交、冲突索引和工作区仍与原现场一致，且源提交已并入目的分支、没有核验占用时，才允许继续合并。
 - 写单和核验借用空闲槽位前检查忽略文件，取消切换后的整树清理。超时、取消或待人工复核的产物留在槽位，后续对账也不搬回原仓。
 - runner 用 `git commit-tree` 固定暂存树和父提交，在登记分支的引用锁内核对原提交和检出状态。这条自动提交路径不会执行普通 `git commit` 的提交钩子。主线允许干净的受跟踪文件与目录互换，遇到用户未结束的合并或重叠的本地内容就停止。
@@ -14,9 +16,9 @@
 
 **从 0.9.274 首次热加载的切换条件**
 
-1. 暂停新派单、评审、手动交接、通知发送入口及面板设置写入。等旧实例的启动、评审、清理、通知路由、发送和保存请求逐个返回，确认没有待处理的设置保存。只看运行作业数无法排除尚未登记的启动。
-2. 确认运行状态中 `active_tasks` 和 `active_sessions` 均为零，查询无报错。核对 `job-worktrees.json` 无正在启动、结果待确认或核验占用的槽位，交接队列及在途交接为空。确认无待发送或处理中的 `send-request*.json`，最后一份 `send-result.json` 对应最后一次发送。记下 `held-notices.json` 的通知 ID、已确认的设置和宿主 PID。
-3. 保持入口暂停并复查以上条件，任一条件无法确认就推迟整次切换，不清空队列或删除状态文件。热加载后核对 `loaded.json` 的版本、模块路径及原 PID，确认暂存通知、发送回执、槽位归属和已保存设置一致，再恢复入口。
+1. 选择夜间无人使用面板的时段。从磁盘上的会话记录确认所有会话连续至少 3 分钟没有进行中的回合。期间如有新回合，重新计时。
+2. 核对 runner 作业记录与进程，确认没有存活的作业。`job-worktrees.json` 中没有 `in_use`、`start_unconfirmed` 或 `verifying` 槽位。确认没有 `send-request*` 文件、交接请求或待保存的设置。记下宿主 PID、暂存通知、最后的发送回执、槽位归属和已保存的设置。
+3. 条件同时满足时立即热加载。任一条件无法确认就推迟切换，保留队列和状态文件。加载后核对 `loaded.json` 的版本、模块路径和宿主 PID，确认进程未重启，复核暂存通知、发送回执、槽位归属和设置。
 
 `0.9.274` 派单、用量、恢复和总览优化
 
@@ -612,6 +614,8 @@
 ## English
 
 `0.9.274.1` Delivery and persistent records
+- Record successful Gemini `edit_file` targets. Require byte-identical evidence for copies made by truncated commands. Relocate `required_writes` into the job slot. If a changed required output lacks delivery evidence, report a delivery gap and retain the slot without committing or merging.
+- #244 Explain account unavailability and the earliest known recovery time. Record four dispatch stages and separate lease, execution and cleanup times. Count all completed verifications and stop after three unblocked checks or five checks including blocked ones.
 - Keep the source conflict intact after automatic resolution. Recheck the source and its ancestry before allowing the resolved result through. Keep late ignored files and incomplete outputs in their original slots.
 - Bind updates to the registered branch, staged tree and parent commits. Runner auto-commits use `git commit-tree`, which does not run ordinary `git commit` hooks.
 - Preserve each verified delivery across continuations, including acceptance-only runs and conflict resolution. Recheck inherited ignored files before delivery and restore the original slot if a continuation never started.
@@ -622,9 +626,9 @@
 
 **First reload from 0.9.274**
 
-1. Hold new dispatches, reviews, handovers, notice sends and panel writes. Wait for outstanding starts, reviews, cleanup, notice routing, sends and settings saves to finish. Confirm no settings save is pending.
-2. Require error-free runtime counts of zero active tasks and sessions. Check for unregistered starts, unconfirmed slots, verification leases, pending handovers and `send-request*.json` files. Confirm the latest send receipt. Record the host PID, held notice IDs, slot owners and saved settings.
-3. Keep the inputs paused, recheck all conditions and defer the reload if any are uncertain. Preserve the queue and state files. After reload, verify the version, module and unchanged PID in `loaded.json`. Reconcile notices, receipt, owners and settings before reopening inputs.
+1. Choose a nighttime window when no one is using the panel. Check the on-disk session records for at least three continuous minutes without an active turn in any session. Start the clock again if a turn begins.
+2. Check runner records and processes for live jobs. Require no live jobs and no `in_use`, `start_unconfirmed` or `verifying` entries in `job-worktrees.json`. Confirm there are no `send-request*` files, handover requests or pending settings. Record the host PID, held notices, last send receipt, slot owners and saved settings.
+3. Reload immediately when all conditions hold. Defer if any condition is uncertain and preserve queues and state files. Check the version, module path and unchanged host PID in `loaded.json`, then recheck notices, the send receipt, slot owners and settings.
 
 `0.9.274` Dispatch, accounting, recovery and workspace overview
 - Expand Windows 8.3 names in file events, concurrent attribution and delivery lists while preserving junctions. This prevents duplicate changes, false scope violations and missed patches. On Linux, identify the offending link when Git rejects a path below it.
