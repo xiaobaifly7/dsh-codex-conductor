@@ -220,12 +220,16 @@ def build_command(args, run_dir, conversation_id, scratch=None):
         tmp.mkdir(parents=True, exist_ok=True)
         env.update(TMP=temp, TEMP=temp, TMPDIR=temp)
         exported.extend(("TMP", "TEMP", "TMPDIR"))
+    run_dir = Path(run_dir).absolute()
+    if windows:
+        env["PSModuleAnalysisCachePath"] = str(run_dir / "ModuleAnalysisCache")
+        exported.append("PSModuleAnalysisCachePath/p")
     if exported and windows and os.name != "nt":
+        replaced = {name.split("/")[0].upper() for name in exported}
         existing = [entry for entry in env.get("WSLENV", "").split(":")
-                    if entry and entry.split("/")[0].upper() not in exported]
+                    if entry and entry.split("/")[0].upper() not in replaced]
         env["WSLENV"] = ":".join([*existing, *exported])
 
-    run_dir = Path(run_dir).absolute()
     if windows:
         job_id = uuid.uuid4().hex
         _record(run_dir / JOB_RECORD, job_id)
