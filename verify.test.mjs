@@ -2148,6 +2148,39 @@ test('when all usable accounts are benched only by 5h quota, rejection states th
   );
 });
 
+test('latency: refusal reports the first usable account after all its gates clear', async t => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'conductor-recovery-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const accountPool = path.join(directory, 'pool.json');
+  const model = 'example-neon-high';
+  const now = Date.now();
+  const reset = new Date(now + 200_000).toISOString();
+  const accounts = [
+    { id: 'both', enabled: true, dir: '/both', quotas: { google: { remainingFraction: 0, weeklyFraction: 0,
+      resetTime: new Date(now + 100_000).toISOString(), weeklyResetTime: reset } } },
+    { id: 'cool', enabled: true, dir: '/cool', cooldowns: { google: { cooldownUntil: now + 900_000 } } },
+    { id: 'login', enabled: true, dir: '/login', authRequired: true },
+  ];
+  writeFileSync(accountPool, JSON.stringify({ accounts }));
+  const host = harness({ config: { defaultEngine: 'gemini', gemini: { ...gemini, model, accountPool } } });
+  const run = () => host.tools.codex_run.execute({ task: 'Check files.', acceptance, write: false }, exec);
+  await assert.rejects(run(), error => {
+    assert.equal(error.retryAt, now + 200_000);
+    assert.ok(error.message.includes(reset));
+    for (const hint of [/每周的额度/, /冷却/, /用户本人.*登录/, /再试/]) assert.match(error.message, hint);
+    return true;
+  });
+  writeFileSync(path.join(directory, 'model-catalog.json'), JSON.stringify({ accounts: Object.fromEntries(
+    accounts.map(account => [account.id, { models: [{ id: 'hydrogen' }] }])) }));
+  await assert.rejects(run(), error => {
+    assert.match(error.message, /没有支持.*example-neon-high/);
+    assert.match(error.message, /用户本人.*再试/);
+    assert.equal(error.retryAt, null);
+    return true;
+  });
+  assert.equal(host.start(), undefined);
+});
+
 test('account model catalog mismatch fails fast in preflight with model, account, and catalog list before enqueueing', async (t) => {
   const { poolAccount } = await import('./engines.mjs');
   const dir = mkdtempSync(path.join(tmpdir(), 'conductor-catalog-mismatch-'));
@@ -5630,6 +5663,47 @@ test('review-fix #3 (mergeGate fail-closed >64 & live checks without cache): >64
       wt.configureRawFs(null);
     }
   } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
+test('recovery: slot reconciliation waits for a writer still registering across reload', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-pending-writer-');
+  const config = { stateDir: path.join(base, 'state'), workspaces: [base], worktree: { repos: [root], perJob: true } };
+  const caller = { agent: { id: 'session-88880099-0', session: { header: { cwd: root }, log: [] } } };
+  const write = (host, file) => host.tools.codex_run.execute({
+    task: `修改 ${path.join(root, file)}`, acceptance, write: true, scope: [file],
+  }, caller);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const old = perJobHarness({ config, hooks: { onStart({ record }) {
+    entered.resolve(record);
+    return release.promise;
+  } } });
+  let replacement;
+  try {
+    const pending = write(old, 'src/a.txt');
+    const first = await entered.promise;
+    old.dispose();
+    replacement = perJobHarness({ config, stateJobs: old.stateJobs, hooks: { onStart({ stateJobs, record }) {
+      record.job_id = 'PJ-2';
+      stateJobs.set(record.job_id, record);
+      return { job_id: record.job_id, status: 'running' };
+    } } });
+    const slotFile = path.join(config.stateDir, 'job-worktrees.json');
+    const recycled = await waitUntilCond(() => Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots)
+      .some(slot => slot.status === 'idle'), 1500);
+    release.resolve();
+    await pending;
+    const second = await write(replacement, 'src/b.txt');
+    assert.equal(recycled, false, 'unregistered writer lost its in_use slot');
+    assert.notEqual(old.stateJobs.get(second.job_id).cwd, first.cwd);
+    const branch = first.context.routing.worktree_branch;
+    assert.ok(git(root, 'branch', '--list', branch).includes(branch));
+  } finally {
+    release.resolve();
+    old.dispose();
+    replacement?.dispose();
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
