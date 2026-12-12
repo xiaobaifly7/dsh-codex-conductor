@@ -9,7 +9,7 @@ import { Graph, alg } from './vendor/graphlib/graphlib.esm.mjs';
 const reloadQuery = new URL(import.meta.url).search;
 const { writeJsonAtomic, lastSuccessor, validSessionId } = await import(new URL(`./handover.mjs${reloadQuery}`, import.meta.url));
 const { validReport } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
-const { flaggedCriteria } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
+const { CLOSED, PAUSED_REVIEW, flaggedCriteria, reportRowOf } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
 
 export const DAG_DISPATCH_DEFAULTS = {
   enabled: false,
@@ -520,7 +520,7 @@ export function findNodeByLineage(dag, jobIds) {
 }
 
 function isNodeReviewed(node) {
-  return node?.pass_reason === 'reviewed' || node?.reviewed_status === 'verified' || node?.reviewed_status === 'accepted_deviations';
+  return node?.pass_reason === 'reviewed' || node?.pass_reason === 'report_accepted' || CLOSED.includes(node?.reviewed_status);
 }
 
 function pauseDescendants(dag, sourceNodeId, reason, now = Date.now()) {
@@ -597,7 +597,6 @@ export function recomputeDagStates(dag, now = Date.now()) {
       continue;
     }
     if (!deps.every(d => d.state === 'passed')) continue;
-    // 跨目的依赖收严（§3.4 #4 ③）：B 与前置 A 归属不同目的时，要求 A 已 codex_review 结案才放行 B。
     const crossIntentUnreviewed = deps.find(d =>
       d.intent_id && node.intent_id && d.intent_id !== node.intent_id && !isNodeReviewed(d));
     if (crossIntentUnreviewed) {
@@ -648,6 +647,7 @@ function passNode(dag, node, passReason, now = Date.now()) {
 export function applyExecutionSettled(dag, nodeId, job, {
   settled = null,
   autoVerifyMode = 'flagged',
+  verifyPaused = false,
   hasActiveAutoResolve = false,
   hasWorktreeConflict = false,
   outOfScopeFn = null,
@@ -671,7 +671,7 @@ export function applyExecutionSettled(dag, nodeId, job, {
     return { changed: false, ignored: 'superseded_job' };
   }
   // M4a / M4d：同一轮次已过执行结算态（verifying / awaiting_review / passed / failed）后，重放事件不得回退或破坏状态
-  if (!isNewContinuation && node.active_job_id === job?.job_id &&
+  if (!isNewContinuation && node.active_job_id === job?.job_id && !(verifyPaused && node.state === 'awaiting_review') &&
       ['verifying', 'awaiting_review', 'passed', 'failed'].includes(node.state)) {
     return { changed: false, ignored: node.state === 'passed' ? 'already_passed' : 'already_settled' };
   }
@@ -728,6 +728,15 @@ export function applyExecutionSettled(dag, nodeId, job, {
 
   const attention = hasSourceAttention(job, outOfScopeFn);
   node.source_has_attention = attention;
+
+  if (verifyPaused && !job.auto_verify?.job_id) {
+    node.verify_status = PAUSED_REVIEW;
+    const acceptance = job.context?.acceptance ?? node.spec.acceptance;
+    if (attention || !acceptance.every((_, index) => reportRowOf(acceptance, report.criteria, index + 1)?.status === 'met')) {
+      return failNode(dag, node, 'needs_attention_or_blocked', now);
+    }
+    return passNode(dag, node, 'report_accepted', now);
+  }
 
   // 若此前核验单已全 met 到达且在等待执行单并回结算（M3a 乱序），并回干净且原单干净时直接通过
   if (node.verify_status === 'passed_awaiting_settle' && !attention && !job?.auto_verify?.job_id) {
@@ -805,7 +814,7 @@ export function applyVerificationSettled(dag, nodeId, verifyJob, sourceJob, {
     return { changed: false, ignored: 'source_unavailable' };
   }
   if (sourceJob.job_id && sourceJob.job_id === node.active_job_id &&
-      ['verified', 'accepted_deviations', 'needs_changes'].includes(sourceJob.verification_status)) {
+      [...CLOSED, 'needs_changes'].includes(sourceJob.verification_status)) {
     return applyReviewRecorded(dag, sourceJob.job_id, sourceJob.verification_status, { hasActiveAutoResolve, hasWorktreeConflict, now });
   }
   if (verifyJob?.job_id) node.verify_job_id = verifyJob.job_id;
@@ -850,7 +859,7 @@ export function applyReviewRecorded(dag, jobId, status, optsOrNow = {}) {
   // M4a / M4b：cancelled 节点不可复活；非当前活跃轮次（active_job_id !== jobId）的旧复核一律忽略
   const activeMatch = Boolean(node && node.state !== 'cancelled' && (!node.active_job_id || node.active_job_id === jobId));
 
-  if (activeMatch && ['verified', 'accepted_deviations'].includes(status)) {
+  if (activeMatch && CLOSED.includes(status)) {
     // M3c：存在 worktree 冲突/未并回/保留槽位或活跃自动解冲突时，codex_review 不得放行下游
     if (hasWorktreeConflict || hasActiveAutoResolve) {
       const reason = hasActiveAutoResolve ? 'worktree_conflict_auto_resolving' : 'worktree_conflict';
@@ -858,6 +867,7 @@ export function applyReviewRecorded(dag, jobId, status, optsOrNow = {}) {
       changed = true;
     } else {
       node.reviewed_status = status;
+      if (status === 'report_accepted') node.verify_status = PAUSED_REVIEW;
       const res = passNode(dag, node, 'reviewed', now);
       unlocked.push(...res.unlocked);
       changed = true;
@@ -869,7 +879,7 @@ export function applyReviewRecorded(dag, jobId, status, optsOrNow = {}) {
   }
 
   // 规划端完成任意 codex_review（含图外旧单）都可能解除 closeout_guard / SPECULATIVE_DEPTH 暂停
-  if (['verified', 'accepted_deviations'].includes(status)) {
+  if (CLOSED.includes(status)) {
     for (const candidate of dag.nodes) {
       if (candidate.state === 'paused' && candidate.blocked_reason === 'closeout_guard') {
         candidate.state = 'pending';
@@ -1027,7 +1037,8 @@ export function formatDagStatus(dag, { verbose = false, nodeIds = null } = {}) {
   for (const n of selected) {
     const deps = n.depends_on.length ? `deps=[${n.depends_on.join(',')}]` : 'root';
     const jobPart = n.active_job_id ? `job=${n.active_job_id}` : '-';
-    const verifyPart = n.verify_job_id ? `verify=${n.verify_job_id}(${n.verify_status ?? 'running'})` : (n.pass_reason ? `via=${n.pass_reason}` : '-');
+    const verifyPart = n.verify_status === PAUSED_REVIEW ? PAUSED_REVIEW :
+      n.verify_job_id ? `verify=${n.verify_job_id}(${n.verify_status ?? 'running'})` : (n.pass_reason ? `via=${n.pass_reason}` : '-');
     const reason = n.blocked_reason || n.failure_reason || '';
     const extra = verbose && n.job_history.length > 1 ? ` history=[${n.job_history.join('→')}]` : '';
     const errPart = verbose && n.last_error ? ` err=${n.last_error.slice(0, 120)}` : '';
@@ -1223,7 +1234,7 @@ export function createDagStore({ directory, aliases, logger = null, isDisposed =
     const active = getActive(owner);
     if (!active) return [];
     const reviewedIds = Array.isArray(jobs)
-      ? new Set(jobs.filter(j => ['verified', 'accepted_deviations'].includes(j?.verification_status)).map(j => j.job_id))
+      ? new Set(jobs.filter(j => CLOSED.includes(j?.verification_status)).map(j => j.job_id))
       : null;
     return active.nodes
       .filter(n => n.intent_id === intentId && UNFINISHED_GOAL_NODE_STATES.has(n.state) &&

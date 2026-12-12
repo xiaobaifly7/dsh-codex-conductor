@@ -5303,7 +5303,7 @@ def blocking_summary(value):
     verification = value.get("verification")
     verification = verification if isinstance(verification, dict) else {}
     status = value.get("verification_status") or verification.get("status")
-    closed = status in ("verified", "accepted_deviations")
+    closed = status in ("verified", "report_accepted", "accepted_deviations")
     review_blockers = "blockers" in verification
     invalid_blockers = review_blockers and not valid_blockers(verification["blockers"])
     if closed or status == "needs_changes":
@@ -5345,11 +5345,14 @@ def validate_review(review, value, submitting=False):
     fields = {"status", "criteria", "notes", "accepted_deviations"}
     if (not isinstance(review, dict) or not fields <= set(review) or set(review) - fields - {"blockers", "report_rows"} or
             not isinstance(review["status"], str) or
-            review["status"] not in ("verified", "needs_changes", "accepted_deviations") or
+            review["status"] not in ("verified", "report_accepted", "needs_changes", "accepted_deviations") or
             not isinstance(review["notes"], str) or not valid_blockers(review.get("blockers", []))):
         raise ValueError("Invalid review fields, status, notes or blockers")
     report = value.get("structured")
     context = value.get("context")
+    if review["status"] == "report_accepted" and (
+            not valid_report(report) or "未核验（核验已暂停）" not in review["notes"]):
+        raise ValueError("Report-only acceptance requires an execution report and a verification pause notice")
     acceptance = context["acceptance"] if isinstance(context, dict) else (
         report["criteria"] if valid_report(report) else None)
     if acceptance is None:
@@ -6268,7 +6271,7 @@ def summarize_jobs(args):
         report = latest.get("structured")
         report = report if valid_report(report) else {}
         verification = latest.get("verification")
-        closed = latest.get("verification_status") in ("verified", "accepted_deviations")
+        closed = latest.get("verification_status") in ("verified", "report_accepted", "accepted_deviations")
         criteria = verification["criteria"] if verification else report.get("criteria", [])
         finished = [j for j in rounds if j.get("finished_at") is not None]
         durations = [j.get("duration_s") for j in finished]

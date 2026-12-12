@@ -151,7 +151,7 @@ function describeFailedJob(job) {
   return job.job_id ? `执行任务 ${job.job_id} 失败，需排查后重试` : '执行任务失败，需排查后重试';
 }
 
-const PASSING_VERIFICATION = new Set(['verified', 'accepted_deviations']);
+const PASSING_VERIFICATION = new Set(['verified', 'report_accepted', 'accepted_deviations']);
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 

@@ -5126,7 +5126,7 @@ export async function listRegisteredJobWorktrees(repo, root) {
 
 const CONDUCTOR_MERGE_SUBJECT_RE = /^合并(?:任务|前置目的|对话 worktree|目的)\s+/;
 const CONDUCTOR_JOB_MERGE_RE = /^合并任务\s+([A-Za-z0-9][A-Za-z0-9_.-]{1,80})/;
-const PASSING_VERIFICATION = new Set(['verified', 'accepted_deviations']);
+const PASSING_VERIFICATION = new Set(['verified', 'report_accepted', 'accepted_deviations']);
 
 export function intentBranchName(convBranch, intentId) {
   const convTag = String(convBranch || '').replace(/^conv\//, '').trim();

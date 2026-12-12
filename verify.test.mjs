@@ -107,6 +107,93 @@ test('codex_run validates, stores and prompts for must_verify indices', async ()
 
 const option = (argv, flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined;
 
+function pausedSource() {
+  const source = sourceJob();
+  source.context.must_verify = [1];
+  return { ...source, execution_status: 'completed', report_status: 'valid', verification_status: 'unreviewed',
+    review_status: 'needs_verification', finished_at: Date.now() / 1000 + 60 };
+}
+
+test('verifyPaused suppresses automatic verification and points the planner to report review', async () => {
+  const check = harness({ source: pausedSource(), config: { verifyPaused: true, autoVerify: 'flagged', plannerReads: 'products' } });
+  const value = await check.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
+  assert.equal(check.start(), undefined);
+  assert.equal(value.auto_verify, undefined);
+  assert.match(value.next, /核验已按用户要求暂停/);
+  assert.match(value.next, /codex_review/);
+  assert.doesNotMatch(value.next, /codex_verify|核验后填写/);
+});
+
+test('verifyPaused refuses codex_verify and verify_previous before querying or starting a job', async () => {
+  const check = harness({ config: { verifyPaused: true } });
+  const run = { task: 'Inspect project layout', acceptance, write: false, verify_previous: 'SOURCE-1' };
+  await assert.rejects(check.verify(), /核验已按用户要求暂停/);
+  await assert.rejects(check.tools.codex_run.execute(run, exec), /核验已按用户要求暂停/);
+  await assert.rejects(check.tools.codex_run_batch.execute({ jobs: [run] }, exec), /核验已按用户要求暂停/);
+  await assert.rejects(check.tools.codex_continue.execute({ job_id: 'SOURCE-1', verify_previous: 'OTHER' }, exec), /核验已按用户要求暂停/);
+  assert.equal(check.calls.length, 0);
+});
+
+test('verifyPaused prevents an old verification from being continued as a work order', async () => {
+  const source = sourceJob();
+  source.context.verification_of = 'PARENT';
+  source.context.write = false;
+  const check = harness({ source, config: { verifyPaused: true } });
+  await assert.rejects(check.tools.codex_continue.execute({ job_id: source.job_id, resolution: 'Recheck the source report' }, exec),
+    /核验已按用户要求暂停/);
+  assert.equal(check.start(), undefined);
+});
+
+test('verifyPaused closes must_verify from a met report with a durable unverified label', async () => {
+  const check = harness({ source: pausedSource(), config: { verifyPaused: true } });
+  const criteria = acceptance.map((criterion, index) => ({ index: index + 1, status: 'met', evidence: `报告 ${criterion}` }));
+  await check.tools.codex_review.execute({ job_id: 'SOURCE-1', status: 'verified', criteria, notes: '保留原注' }, exec);
+  const saved = JSON.parse(check.calls.find(call => call.argv[0] === 'review').stdin);
+  assert.equal(saved.status, 'report_accepted');
+  assert.match(saved.notes, /保留原注/);
+  assert.match(saved.notes, /未核验（核验已暂停）/);
+  const closed = { ...pausedSource(), verification_status: saved.status, verification: saved };
+  assert.match(nextStep(closed), /未核验（核验已暂停）/);
+  assert.doesNotMatch(nextStep(closed), /已核验|核验通过/);
+});
+
+test('verifyPaused preserves unmet criteria and does not accept a missing execution report', async () => {
+  for (const missing of [false, true]) {
+    const source = pausedSource();
+    if (missing) delete source.structured;
+    else source.structured.criteria[0].status = 'not_met';
+    const check = harness({ source, config: { verifyPaused: true, closeoutEvidence: 'off' } });
+    const criteria = acceptance.map((criterion, index) => ({ index: index + 1, status: 'met', evidence: criterion }));
+    await assert.rejects(check.tools.codex_review.execute({ job_id: source.job_id, status: 'verified', criteria }, exec), /执行报告/);
+    assert.ok(!check.calls.some(call => call.argv[0] === 'review'));
+    if (!missing) {
+      criteria[0].status = 'not_met';
+      await check.tools.codex_review.execute({ job_id: source.job_id, status: 'needs_changes', criteria }, exec);
+      const saved = JSON.parse(check.calls.find(call => call.argv[0] === 'review').stdin);
+      assert.equal(saved.criteria[0].status, 'not_met');
+      assert.equal(saved.status, 'needs_changes');
+    }
+  }
+});
+
+test('verifyPaused overrides mandatory planner rules at runtime and leaves the prompt file intact', () => {
+  const plannerPromptFile = path.join(localAppData, 'paused-planner.md');
+  const text = '必须先派 codex_verify。';
+  writeFileSync(plannerPromptFile, text);
+  for (const verifyPaused of [true, false]) {
+    const sections = [];
+    harness({ sections, config: { plannerPromptFile, verifyPaused, autoVerify: 'flagged' } });
+    const prompt = sections[0].text();
+    assert.equal(prompt.includes('核验已按用户要求暂停'), verifyPaused);
+    if (verifyPaused) assert.match(prompt, /执行报告.*codex_review/);
+    else assert.ok(prompt.includes(text));
+    assert.equal(readFileSync(plannerPromptFile, 'utf8'), text);
+    const loaded = JSON.parse(readFileSync(path.join(localAppData, 'dsh-codex-conductor', 'loaded.json'), 'utf8'));
+    assert.equal(loaded.verifyPaused, verifyPaused);
+    assert.equal(loaded.autoVerify.mode, verifyPaused ? 'off' : 'flagged');
+  }
+});
+
 const receiptSkeleton = value => {
   const line = (value.next ?? value.rendered ?? '').split('\n').find(line => line.startsWith('codex_review {'));
   assert.ok(line, 'completion receipt must carry a codex_review skeleton');
