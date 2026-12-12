@@ -10,7 +10,7 @@ import {
   auditIntentCommits, ensureIntentBranch, intentBranchName, mergeIntentToMain, mergeJobToIntent, openWorktree, acquireJobWorktree, realPathKey,
 } from './worktree.mjs';
 
-const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), 'conductor-intent-merge-test-')));
+const tmp = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'conductor-intent-merge-test-')));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 const git = (dir, ...args) =>
