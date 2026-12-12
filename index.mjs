@@ -6911,6 +6911,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const IDLE_SHRINK_AGE_MS = 30 * 60_000;
   const RECONCILE_INTERVAL_MS = 2 * 60_000;
   const REUSABLE_RETAINED_STATUSES = new Set(['conflict', 'retained', 'merge_blocked', 'merge_error']);
+  const unverifiedLegacyInputs = slot => slot.status === 'merge_blocked' && slot.commit &&
+    !Array.isArray(slot.copy_paths) && ['job_dirty', 'legacy_inputs_unverified'].includes(slot.retained_reason);
+  const legacyInputMessage = '旧版槽位缺少输入记录，提交可能夹带原仓文件。已保留作业分支，需人工复核。';
   const BLOCKING_SLOT_STATUSES = new Set(['in_use', 'start_unconfirmed', 'verifying', 'conflict', 'merge_blocked', 'merge_error', 'retained']);
   const settlingJobWorktrees = new Map();
   let slotMutationSeq = 0;
@@ -7727,6 +7730,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       let resolvedIntentId;
       let resolvedIntentBranch;
       if (reuseSlot) {
+        if (unverifiedLegacyInputs(reuseSlot)) throw new Error(`${dispatchTool}: ${reuseSlot.slot_id} ${legacyInputMessage}`);
         // 锁内校验保留槽位所属目的与本次派单目的严格一致：
         // - 旧 conv 路径保留槽位（无 intent_branch）拒绝被带 intent_id（含自动归属）的写单复用；
         // - 目的保留槽位拒绝跨目的复用，也拒绝一方有目的、另一方没有的混用。
@@ -7990,6 +7994,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   async function mergeSlotToTarget(slot, jobValue = null, signal = undefined) {
+    if (unverifiedLegacyInputs(slot)) {
+      return { status: 'blocked', reason: 'legacy_inputs_unverified', message: legacyInputMessage };
+    }
     const target = resolveSlotIntentTarget(slot, jobValue);
     if (target.conflict) {
       return {
