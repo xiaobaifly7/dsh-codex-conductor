@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 
 const reloadQuery = new URL(import.meta.url).search;
 const { checkEngine } = await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
+const { under } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
+const { taskScopePath } = await import(new URL(`./task-prompts.mjs${reloadQuery}`, import.meta.url));
 
 // 外部看门狗通过 send-request 补发的固定话术。
 const AUTOMATIC_TEXTS = new Set(['继续']);
@@ -36,11 +38,10 @@ export function userNamedModel(text, model) {
   return words.length > 0 && words.every(word => (EFFORT_WORDS[word] ?? [word]).some(form => said.includes(form)));
 }
 export function hasUserReply(log, job, owner, autoMessage) {
-  const text = (e) => (Array.isArray(e.data?.content) ? e.data.content : []).filter(c => c?.type === 'text').map(c => c.text).join('\n');
   // autoResume submits its restart notice with the user source; nobody answered anything.
   // 插件自己代发的续接、看门狗补发的“继续”都不是用户回复（宿主提问的自动代答 kind 是 user-question-reply，本来就不算）。
   const user = log.findLastIndex(e => e.type === 'user/message' && e.data?.source?.kind === 'user' &&
-    !e.data.source.via?.startsWith('codex-conductor') && !(autoMessage && text(e) === autoMessage) && !AUTOMATIC_TEXTS.has(text(e).trim()));
+    !e.data.source.via?.startsWith('codex-conductor') && !(autoMessage && messageText(e) === autoMessage) && !AUTOMATIC_TEXTS.has(messageText(e).trim()));
   if (user < 0) return false;
   const replyAt = log[user].at ?? log[user].time;
   const review = job.verification;
@@ -52,6 +53,31 @@ export function hasUserReply(log, job, owner, autoMessage) {
   const settled = native?.data?.jobId && log.findLastIndex(e => e.type === 'job/settled' && e.data?.jobId === native.data.jobId);
   return Number.isInteger(settled) && settled >= 0 ? user > settled :
     Number.isFinite(replyAt) && Number.isFinite(job.finished_at) && replyAt > job.finished_at * 1000;
+}
+
+const writeAction = /新增|新建|创建|添加|加入|修改|改动|写入|改写|扩[大展]范围|写|改|\b(?:add|create|modify|write|edit)\b/iu;
+function namedPaths(cwd, text) {
+  const words = text.replace(writeAction, '$& ').matchAll(/["“`']([^"”`']+)["”`']|[^\s"'`“”‘’「」【】（），,、。；;：?!？！]+/gu);
+  return new Set(Array.from(words, match => taskScopePath(cwd, match[1] ?? match[0])));
+}
+
+export function scopeApprovalMissing(job, scope, cwd, requested, overlaps, reply) {
+  if (!scope?.length) return false;
+  const previous = scope.map(name => taskScopePath(job.cwd, name));
+  const added = (requested?.length ? requested : ['.']).map(name => taskScopePath(cwd, name))
+    .filter(target => !previous.some(root => under(target, root)));
+  if (!added.length) return overlaps;
+  if (!overlaps) {
+    const pending = job.blocking.blockers.filter(item => item.kind === 'task_conflict')
+      .flatMap(item => [item.question, item.message]).map(text => namedPaths(job.cwd, text ?? ''));
+    if (!added.some(target => pending.some(paths => paths.has(target)))) return false;
+  }
+  const grant = /^\s*(?:我)?(?:明确)?(?:同意|允许|授权|批准|确认|可以|请|approve\b|allow\b|yes\b)/iu;
+  const approvals = reply.split(/[。！；;\n]/u)
+    .filter(line => grant.test(line) && !/[?？]|不|别|禁止|拒绝|取消|暂缓|再议|\b(?:no|not|never|don't)\b/iu.test(line))
+    .flatMap(line => line.split(/[，,]/u)).filter(clause => writeAction.test(clause))
+    .map(clause => namedPaths(job.cwd, clause));
+  return added.some(target => !approvals.some(paths => paths.has(target)));
 }
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];

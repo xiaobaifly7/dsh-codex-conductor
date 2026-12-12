@@ -2066,8 +2066,28 @@ function loadActiveQuestions(sessionId, { ctx, stateDirectory, dshHome } = {}) {
   return [];
 }
 
-export async function listRunnerJobs(conductor, filters, signal) {
+export function runnerJobPages() {
   const jobs = [];
+  const seen = new Set();
+  let total;
+  return {
+    jobs,
+    append(page) {
+      total ??= page.total;
+      if (page.total != null && page.total !== total) return false;
+      for (const job of page.jobs) {
+        if (job?.job_id && seen.has(job.job_id)) return false;
+        if (job?.job_id) seen.add(job.job_id);
+        jobs.push(job);
+      }
+      return true;
+    },
+    matchesTotal: () => total == null || jobs.length === total,
+  };
+}
+
+export async function listRunnerJobs(conductor, filters, signal) {
+  const { jobs, append, matchesTotal } = runnerJobPages();
   if (typeof conductor?.list !== 'function') return { jobs, complete: false };
   let offset = 0;
   for (;;) {
@@ -2081,8 +2101,8 @@ export async function listRunnerJobs(conductor, filters, signal) {
     }
     if (!Array.isArray(page?.jobs) || (page.status != null && page.status !== 'completed') || page.error_kind ||
         (page.offset != null && page.offset !== offset) || page.jobs.some(job => !job?.job_id)) break;
-    jobs.push(...page.jobs);
-    if (page.eof === true) return { jobs, complete: page.total == null || page.total === jobs.length };
+    if (!append(page)) break;
+    if (page.eof === true) return { jobs, complete: matchesTotal() };
     if (page.eof !== false || !page.jobs.length || page.next_offset !== offset + page.jobs.length) break;
     offset = page.next_offset;
   }

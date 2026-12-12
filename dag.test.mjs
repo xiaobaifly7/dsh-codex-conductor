@@ -820,6 +820,52 @@ test('271 A3: Gemini 5h quota defers DAG until reset', async (ctx) => {
   assert.equal(harness.starts.length, 1);
 });
 
+for (const legacy of [false, true]) {
+  test(`nonp0 #9 reload clears only a different engine's ${legacy ? 'legacy cooldown' : 'quota wait'}`, async (ctx) => {
+    const agent = makeAgent();
+    const stateDir = mkdtempSync(path.join(rootTmp, 'quota-reload-'));
+    const file = path.join(stateDir, 'dags', `${agent.id}.json`);
+    const accountPool = path.join(stateDir, 'pool.json');
+    const reset = Date.now() + 86400000;
+    const limit = legacy ? { cooldowns: { google: { cooldownUntil: reset } } }
+      : { quotas: { google: { remainingFraction: 0, resetTime: new Date(reset).toISOString() } } };
+    writeJsonAtomic(accountPool, { accounts: [{ enabled: true, systemHome: true, ...limit }] });
+    const gemini = { command: 'C:\\tools\\agy.exe', accountPool };
+    const old = makeHarness({ stateDir, agents: [agent], config: { gemini, defaultEngine: 'gemini', lockEngine: true } });
+    ctx.after(old.dispose);
+    await old.tools.codex_dag.execute({ action: 'submit', nodes: [
+      { id: 'A', engine: 'gemini', task: '执行只读检查任务并汇报结论', acceptance, write: false },
+      { id: 'B', task: '独立核对测试结果并汇报结论', acceptance, write: false },
+    ] }, { agent });
+    old.dispose();
+    const read = () => JSON.parse(readFileSync(file, 'utf8'));
+    const doc = read();
+    const [waiting, other] = doc.active.nodes;
+    assert.equal(waiting.retry_at, reset);
+    if (legacy) delete waiting.quota_retry_engine;
+    delete other.quota_retry_engine;
+    other.last_error = '写锁冲突';
+    writeJsonAtomic(file, doc);
+    writeJsonAtomic(accountPool, { accounts: [{ enabled: true, systemHome: true }] });
+
+    const same = makeHarness({ stateDir, agents: [agent], config: { gemini, defaultEngine: 'codex' } });
+    ctx.after(same.dispose);
+    await same.emitAgentCreated(agent);
+    assert.equal(same.starts.length, 0);
+    same.dispose();
+
+    const current = makeHarness({ stateDir, agents: legacy ? [] : [agent], config: { gemini, defaultEngine: 'codex', lockEngine: true } });
+    ctx.after(current.dispose);
+    await current.emitAgentCreated(agent);
+    await current.emitAgentCreated(agent);
+    assert.deepEqual(current.starts.map(start => [start.payload.context.routing.dag_node_id, start.record.engine]), [['A', 'codex']]);
+    const [started, blocked] = read().active.nodes;
+    assert.equal(started.retry_at, undefined);
+    assert.equal(started.quota_retry_engine, undefined);
+    assert.equal(blocked.retry_at, reset);
+  });
+}
+
 function offlineVerification() {
   const sharedStateDir = mkdtempSync(path.join(rootTmp, 'r7-state-'));
   const agent = makeAgent('r7-session');

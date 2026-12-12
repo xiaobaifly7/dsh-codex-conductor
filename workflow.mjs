@@ -203,6 +203,23 @@ export const ownerBlockerIds = (blockers) => [...new Set((Array.isArray(blockers
 export const resolvedBlockerIds = (ids, { answers, resolution } = {}) => nonempty(resolution) ? ids :
   ids.filter(id => Array.isArray(answers) && answers.some(answer => answer?.id === id && nonempty(answer.answer)));
 
+export function continuationDecisions(ids, continuation, reply) {
+  const answers = new Map(continuation.answers.map(({ id, answer }) => [id, answer.trim()]));
+  const response = reply.trim();
+  const quotes = new Set(response.split(/\r?\n|(?<=。)/u).map(line => line.trim()).filter(Boolean));
+  const resolved = resolvedBlockerIds(ids, continuation);
+  const planner = [];
+  const ambiguous = [];
+  const quoted = new Set();
+  for (const id of resolved) {
+    const text = answers.get(id) ?? continuation.resolution.trim();
+    if (text !== response && !quotes.has(text)) planner.push(id);
+    else if (quoted.has(text) || quoted.has(response) || (text === response && quoted.size)) ambiguous.push(id);
+    else quoted.add(text);
+  }
+  return { planner, ambiguous };
+}
+
 export function prepareContinuation(value, { answers = [], resolution = '' } = {}, owner, plannerDecides = false) {
   value = object(value) ? value : {};
   const blocking = blockingState(value);

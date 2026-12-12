@@ -100,7 +100,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
-from codex_runner import usage_delta
+from codex_runner import usage_delta, usage_thread_id
 sys.path.pop(0)
 
 try:
@@ -439,6 +439,7 @@ def _build_record_from_job_dir(job_dir: Path) -> tuple[dict | None, list[dict]]:
         "verification_version_reason": result.get("verification_version_reason"),
         "fallback_of": context.get("fallback_of"),
         "thread_id": result.get("conversation_id") or result.get("thread_id") or task.get("resume"),
+        **({"usage_thread_id": result["usage_thread_id"]} if "usage_thread_id" in result else {}),
         "speculative_on": speculative_on,
         "ab": bool(routing.get("ab") is True),
         "risk_tier_sampled": bool(routing.get("risk_tier_sampled") is True or context.get("risk_tier_sampled") is True),
@@ -594,6 +595,7 @@ def _build_record_from_listing_cache(cache_file: Path) -> tuple[dict | None, lis
         "verification_version_reason": details.get("verification_version_reason"),
         "fallback_of": context.get("fallback_of"),
         "thread_id": details.get("conversation_id") or details.get("thread_id"),
+        **({"usage_thread_id": details["usage_thread_id"]} if "usage_thread_id" in details else {}),
         "speculative_on": speculative_on,
         "ab": bool(routing.get("ab") is True),
         "risk_tier_sampled": bool(routing.get("risk_tier_sampled") is True or context.get("risk_tier_sampled") is True),
@@ -666,12 +668,12 @@ TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_
 
 
 def normalize_thread_usage(jobs: list[dict]) -> None:
-    """Convert legacy cumulative rows once, in thread order before window filtering."""
+    """Convert cumulative rows before filtering. Sparse snapshot differences bound known turn usage."""
     previous = {}
     for row in jobs:
         if row.get("engine", "codex") != "codex":
             continue
-        thread = row.get("thread_id")
+        thread = usage_thread_id(row)
         scope = row.get("usage_scope")
         if not thread and scope != "thread_total":
             continue
@@ -689,6 +691,10 @@ def normalize_thread_usage(jobs: list[dict]) -> None:
             row.update(usage_scope="turn", thread_usage=snapshot or None)
             for key in TOKEN_FIELDS:
                 row[key] = delta.get(key)
+        elif scope == "turn" and row.get("source") == "backfill" and counts:
+            for key, amount in (usage_delta(counts, previous.get(thread)) or {}).items():
+                if type(row.get(key)) is not int or row[key] > amount:
+                    row[key] = amount
         if thread:
             previous[thread] = counts
 

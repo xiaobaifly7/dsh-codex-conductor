@@ -83,7 +83,7 @@ test('Q6 mandatory and flagged criteria appear once with their original indices'
   assert.match(context.acceptance.at(-1), /^原验收第 1 条（原报告标 not_met）/);
 });
 
-function harness({ source = sourceJob(), config = {}, running = false, jobs, verificationResult = {}, disposers, others = {}, listed, sections } = {}) {
+function harness({ source = sourceJob(), config = {}, running = false, jobs, verificationResult = {}, disposers, others = {}, listed, onStart, sections } = {}) {
   const tools = {};
   const handlers = {};
   const calls = [];
@@ -100,6 +100,7 @@ function harness({ source = sourceJob(), config = {}, running = false, jobs, ver
     calls.push({ argv, ...options });
     if (argv[0] === 'start') {
       payload = JSON.parse(options.stdin);
+      if (onStart) await onStart();
       return running ? { job_id: 'VERIFY-1', status: 'running' } : final();
     }
     if (argv[0] === 'status' && argv[1] === 'SOURCE-1') return structuredClone(source);
@@ -228,6 +229,58 @@ test('verifyPaused suppresses automatic verification and points the planner to r
   assert.match(value.next, /核验已按用户要求暂停/);
   assert.match(value.next, /codex_review/);
   assert.doesNotMatch(value.next, /codex_verify|核验后填写/);
+});
+
+for (const stage of ['later round', 'verification preflight', 'explicit verification']) {
+  test(`nonp0 #1 reload during ${stage}`, async () => {
+    const source = pausedSource();
+    const jobs = backgroundJobs();
+    const config = { autoVerify: 'flagged' };
+    const disposers = [];
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const old = harness({ source, jobs, config, disposers, async listed(argv, listing) {
+      if (stage === 'later round' ? argv.includes('--parent-job') : argv.includes('--verification-of')) {
+        entered.resolve();
+        await release.promise;
+      }
+      return listing();
+    } });
+    const status = instance => instance.tools.codex_status.execute({ job_id: source.job_id }, exec);
+    const explicit = stage === 'explicit verification';
+    const pending = explicit ? old.verify() : status(old);
+    await entered.promise;
+    disposers.forEach(dispose => dispose());
+    const paused = stage !== 'verification preflight';
+    const current = harness({ source, jobs, config: { ...config, verifyPaused: paused } });
+    const takeover = paused ? status(current) : Promise.all([status(current), status(current)]);
+    await new Promise(resolve => setImmediate(resolve));
+    release.resolve();
+    const [result] = await Promise.all([pending, takeover]);
+    assert.equal(old.calls.filter(call => call.argv[0] === 'start').length, explicit ? 1 : 0);
+    assert.equal(current.calls.filter(call => call.argv[0] === 'start').length, paused ? 0 : 1);
+    if (explicit) assert.equal(result.job_id, 'VERIFY-1');
+    else assert.equal(result.auto_verify, undefined);
+  });
+}
+
+test('nonp0 #1 reload shares an automatic start already sent to the runner', async () => {
+  const shared = { source: pausedSource(), jobs: backgroundJobs(), config: { autoVerify: 'flagged' } };
+  const disposers = [];
+  const sent = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const old = harness({ ...shared, disposers, onStart() { sent.resolve(); return reply.promise; } });
+  const status = instance => instance.tools.codex_status.execute({ job_id: shared.source.job_id }, exec);
+  const first = status(old);
+  await sent.promise;
+  disposers.forEach(dispose => dispose());
+  const current = harness(shared);
+  const second = status(current);
+  await new Promise(resolve => setImmediate(resolve));
+  reply.resolve();
+  const receipts = await Promise.all([first, second]);
+  assert.deepEqual(receipts.map(value => value.auto_verify?.job_id), ['VERIFY-1', 'VERIFY-1']);
+  assert.equal(current.start(), undefined);
 });
 
 test('verifyPaused refuses codex_verify and verify_previous before querying or starting a job', async () => {

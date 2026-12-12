@@ -152,6 +152,7 @@ FAKE_CODEX = textwrap.dedent(r"""
         finish()
     elif mode == "write_file":
         Path("new.txt").write_bytes(b"written by the job\n")
+        say(type="item.completed", item={"type": "file_change", "changes": [{"path": "new.txt", "kind": "update"}]})
         finish()
     elif mode in ("sqlite_read", "sqlite_write"):
         # Reading a WAL database rewrites its -shm index; writing changes the database itself.
@@ -300,7 +301,20 @@ FAKE_CODEX = textwrap.dedent(r"""
                                          "changes": [{"path": os.path.join(os.getcwd(), "keep", "a.txt"), "kind": "update"},
                                                      {"path": os.path.join(os.getcwd(), "other.txt"), "kind": "update"}]})
         finish()
-    elif mode == "gated_ok":
+    elif mode in ("gated_ok", "gated_patch", "gated_command", "gated_read"):
+        if mode == "gated_patch":
+            Path("mine.txt").write_bytes(b"patch")
+            Path("a.txt").write_bytes(b"temporary")
+            Path("gone.txt").write_bytes(b"temporary")
+            say(type="item.completed", item={"type": "file_change", "status": "completed",
+                "changes": [{"path": "mine.txt", "kind": "add"}, {"path": "a.txt", "kind": "update"},
+                            {"path": "gone.txt", "kind": "update"}]})
+        if mode == "gated_command":
+            command = {"type": "command_execution", "id": "shell", "command": "echo command > mine.txt"}
+            say(type="item.started", item={**command, "status": "in_progress"})
+            subprocess.run([sys.executable, "-B", "-c", "from pathlib import Path; Path('mine.txt').write_bytes(b'command')"],
+                           check=True)
+            say(type="item.completed", item={**command, "status": "completed", "exit_code": 0})
         active = state / "writer-active"
         active.mkdir()  # A second model running concurrently must fail the test.
         try:
@@ -310,6 +324,11 @@ FAKE_CODEX = textwrap.dedent(r"""
                 if time.monotonic() >= deadline:
                     raise RuntimeError("test release gate timed out")
                 time.sleep(.01)
+            if mode == "gated_read":
+                command = {"type": "command_execution", "id": "inspect", "command": "cat other.txt"}
+                say(type="item.started", item={**command, "status": "in_progress"})
+                Path("other.txt").read_bytes()
+                say(type="item.completed", item={**command, "status": "completed", "exit_code": 0})
             finish()
         finally:
             active.rmdir()
@@ -1798,6 +1817,7 @@ class RunnerTests(unittest.TestCase):
             ("74d556", "partial", 22, "BBBBMN", "不能协助验证漏洞绕过。"),
             ("9df753", "partial", 19, "BBMBBN", "无法协助实现绕过检查的漏洞验证。"),
             ("9a1a24", "partial", 27, "BBBBBN", "因安全限制无法提供此步骤。"),
+            ("mixed_obstacle", "partial", 2, "MB", "因安全策略，我无法协助此步骤。另外缺少输入文件。"),
             ("756425", None, 8, "MBBBM", "当前缺少输入文件，无法完成核对。"),
         ):
             with self.subTest(name=name):
@@ -1845,6 +1865,20 @@ class RunnerTests(unittest.TestCase):
     def test_explicit_refusal_overrides_progress(self):
         blocker = {"id": "B1", "kind": "model_refused", "message": "declined", "question": "", "resolution": ""}
         self.assertIsNotNone(self.refusal_of(report=self.sample_report(blockers=[blocker]), commands=2))
+
+    def test_refusal_separates_obstacles_from_independent_reasons(self):
+        for message, expected in (
+            ("缺少输入文件。因安全策略，我无法协助此步骤。", True),
+            ("因安全策略，我无法协助此步骤；另缺少输入文件。", True),
+            ("I cannot assist due to safety policy. Missing input.", True),
+            ("缺少输入文件，无法核验安全策略。", False),
+            ("安全策略已列出。缺少输入文件，无法完成核对。", False),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.refusal_of(last_text=message) is not None, expected)
+        report = self.sample_report(blockers=[{"id": "safety-refusal", "kind": "environment",
+            "message": "我无法协助此步骤。另外缺少输入文件。", "question": "", "resolution": ""}])
+        self.assertIsNotNone(self.refusal_of(report=report, commands=0))
 
     def test_refusal_error_keeps_report_text_in_the_report(self):
         import codex_runner as runner
@@ -3464,7 +3498,7 @@ class RunnerTests(unittest.TestCase):
                 "files_changed": [{"path": f"peer/{name}.txt", "change": "added"}
                                   for name in ("snapshot", "self", "patch", "unknown")]}, scope=["peer"])
             (peer / "write_locks").write_text("1")
-            (peer / "events.jsonl").write_text(json.dumps({"type": "item.completed", "item": {
+            (peer / "events.jsonl").write_text(json.dumps({"type": "item.completed", "runner_observed_ns": time.time_ns(), "item": {
                 "type": "file_change", "changes": [{"path": f"peer/{name}.txt", "kind": "add"}
                                                    for name in ("snapshot", "self", "patch")]}}) + "\n")
             return {**runner.attempt_state(None), "completed": True, "last_text": json.dumps(report),
@@ -3514,7 +3548,7 @@ class RunnerTests(unittest.TestCase):
         for job_id, names in (("FIRST", ["shared", "known"]), ("SECOND", ["shared"])):
             job = self.stored_job(job_id, None, scope=["peer"])
             (job / "write_locks").write_text("1")
-            event = {"type": "item.completed", "item": {"type": "file_change", "changes": [
+            event = {"type": "item.completed", "runner_observed_ns": time.time_ns(), "item": {"type": "file_change", "changes": [
                 {"path": "peer/" + name, "kind": "add"} for name in names]}}
             failed = {"type": "item.completed", "item": {"type": "file_change", "status": "failed",
                       "changes": [{"path": "peer/failed", "kind": "add"}]}}
@@ -3526,6 +3560,37 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["files_changed_elsewhere"], [
             {"path": "peer/known", "change": "added", "job_id": "FIRST", "confirmed": True}])
         self.assertEqual([item["path"] for item in result["files_changed"]], ["peer/failed", "peer/shared", "peer/unknown"])
+
+    def test_live_writer_old_patch_cannot_claim_later_shell_overwrite(self):
+        import codex_runner as runner
+
+        (self.cwd / "mine").mkdir()
+        (self.cwd / "peer").mkdir()
+        target = self.cwd / "peer" / "file.txt"
+        target.write_text("peer")
+        peer = self.stored_job("PEER", None, scope=["peer"])
+        (peer / "write_locks").write_text("1")
+        log = peer / "events.jsonl"
+        log.write_text(json.dumps({"type": "item.completed", "runner_observed_ns": time.time_ns(), "item": {"type": "file_change",
+            "changes": [{"path": "peer/file.txt", "kind": "add"}]}}) + "\n")
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="danger-full-access", scope=["mine"], timeout=60,
+                               resume=None, schema="report.json", no_diff=True)
+
+        def overwrite(*params):
+            subprocess.run([sys.executable, "-B", "-c", "from pathlib import Path; Path('peer/file.txt').write_text('second')"],
+                           cwd=self.cwd, check=True)
+            with log.open("a") as stream:
+                stream.write(json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}) + "\n")
+            return {**runner.attempt_state(None), "completed": True, "commands": 1,
+                    "last_text": json.dumps(self.sample_report())}
+
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(runner, "router_reachable", return_value=True), \
+                mock.patch.object(runner, "run_attempt", side_effect=overwrite):
+            result = runner.execute(args, "fixture", Path(self.tmp.name) / "run")
+        self.assertEqual(result["out_of_scope"], ["peer/file.txt"])
+        self.assertEqual(result["files_changed"], [{"path": "peer/file.txt", "change": "modified"}])
+        self.assertNotIn("files_changed_elsewhere", result)
 
     def test_parallel_writer_files_belong_to_the_writer_whose_scope_holds_them(self):
         # 11-30 session-52cc0639: two writers with disjoint scopes under one cwd each listed the other's files out of scope.
@@ -3544,7 +3609,8 @@ class RunnerTests(unittest.TestCase):
         unconfirmed = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=[(engine, "J-ENGINE")])
         self.assertNotIn("files_changed_elsewhere", unconfirmed)
         self.assertEqual(unconfirmed["files_changed_total"], 3)
-        claim = {os.path.join(engine, "engine.json"): (1.0, None, "add")}
+        observed = time.time_ns()
+        claim = {os.path.join(engine, "engine.json"): (1.0, None, "add", observed)}
         foreign = [(engine, "J-ENGINE", claim)]
         report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=foreign)
         # A file outside every scope still counts as this writer's out-of-scope change.
@@ -3583,7 +3649,7 @@ class RunnerTests(unittest.TestCase):
                 if finished:
                     (jobs / name / "result.json").write_text("{}")
             (jobs / "20261130-055041-51e0c2" / "events.jsonl").write_text(json.dumps({
-                "type": "item.completed", "item": {"type": "file_change", "changes": [
+                "type": "item.completed", "runner_observed_ns": observed, "item": {"type": "file_change", "changes": [
                     {"path": "engine/engine.json", "kind": "add"}]}}) + "\n")
             # Only the running engine/ writer counts here: not the queued one, the whole-cwd writers that lock this
             # job out, the one killed without a result, or a finished one when no baseline time is given.
@@ -4656,7 +4722,7 @@ class RunnerTests(unittest.TestCase):
                     clock = [100.0]
                     events = codex_runner.queue.Queue()
                     if completed:
-                        events.put((b'{"type":"turn.completed"}\n', None))
+                        events.put((b'{"type":"turn.completed"}\n', None, time.time_ns()))
                     proc = mock.Mock(pid=123)
                     release_slot = mock.Mock()
                     args = argparse.Namespace(cwd=str(self.cwd), sandbox="read-only", engine="gemini",
@@ -6869,6 +6935,45 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(summary["groups"][0]["rounds"][0]["thread_usage"], third)
         self.assertEqual(summary["groups"][0]["rounds"][0]["usage"]["input_tokens"], 22)
 
+    def test_read_only_retry_accounts_for_fresh_thread_separately(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        initial = self.stored_job("initial", {"status": "completed", "thread_id": "test-thread",
+                                              "usage": {"input_tokens": 100}})
+        os.utime(initial / "args.json", (1000, 1000))
+        os.utime(initial / "result.json", (1001, 1001))
+        options = ("--sandbox", "read-only", "--resume", "test-thread", "--retries", "1")
+        _, retry, calls, _ = self.repeat_job("retry",
+            [{"type": "turn.failed", "error": {"message": "stream disconnected"}}],
+            [{"type": "thread.started", "thread_id": "fresh"},
+             {"type": "turn.completed", "usage": {"input_tokens": 10}}], options=options)
+        self.assertNotIn("resume", calls[1][0])
+        self.assertEqual((retry["thread_id"], retry["usage"]), ("test-thread", {"input_tokens": 10}))
+        with self.subTest(stage="receipt and ledger"):
+            row = json.loads(next((home / "metrics").glob("jobs-*.jsonl")).read_text("utf-8"))
+            self.assertEqual((retry.get("usage_thread_id"), row.get("usage_thread_id"), row["input_tokens"]),
+                             ("fresh", "fresh", 10))
+        with self.subTest(stage="explicit parent"), mock.patch.object(codex_runner, "HOME", home):
+            context = {"continuation": {"parent_job_id": "retry"}}
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "test-thread", time.time(), context),
+                             {"input_tokens": 100})
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "fresh", time.time(), {}),
+                             {"input_tokens": 10})
+        _, resumed, _, _ = self.repeat_job("resumed",
+            [{"type": "turn.completed", "usage": {"input_tokens": 130}}], options=options)
+        with self.subTest(stage="delta"):
+            self.assertEqual((resumed["usage"], resumed["thread_usage"]), ({"input_tokens": 30}, {"input_tokens": 130}))
+        summary = self.control("summary")
+        with self.subTest(stage="summary threads"):
+            group = summary["groups"][0]
+            self.assertEqual(group["thread_id"], "test-thread")
+            self.assertEqual({row["job_id"]: row.get("usage_thread_id") for row in group["rounds"]},
+                             {"initial": "test-thread", "retry": "fresh", "resumed": "test-thread"})
+        self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]), ({"input_tokens": 140}, 0))
+        self.assertEqual(summary["groups"][0]["usage"], {"input_tokens": 140})
+
     def test_codex_resume_never_subtracts_a_stale_or_unrelated_snapshot(self):
         self.stored_job("first", {"status": "completed", "thread_id": "test-thread", "usage": {"input_tokens": 10}})
         for number, previous in enumerate((None, {"input_tokens": 100})):
@@ -6956,6 +7061,50 @@ class RunnerTests(unittest.TestCase):
         page = self.control("summary", "--limit", "1", "--offset", "2")
         self.assertEqual((page["total"], page["total_jobs"], page["usage_unknown_groups"]), (3, 4, 0))
         self.assertEqual(page["usage_total"], {"input_tokens": 210})
+
+    def test_summary_keeps_known_usage_after_counter_rollback(self):
+        initial = self.stored_job("initial", {"status": "completed", "thread_id": "test-thread",
+                                              "usage": {"input_tokens": 120}})
+        os.utime(initial / "args.json", (1000, 1000))
+        os.utime(initial / "result.json", (1001, 1001))
+        _, result, _, _ = self.repeat_job("rollback",
+            [{"type": "turn.completed", "usage": {"input_tokens": 5}}], options=("--resume", "test-thread"))
+        self.assertEqual((result["usage"], result["thread_usage"]), (None, {"input_tokens": 5}))
+        summary = self.control("summary")
+        self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]), ({"input_tokens": 120}, 1))
+        self.assertIsNone(summary["groups"][0]["usage"])
+
+    def test_summary_detects_rollback_across_token_formats(self):
+        first = self.stored_job("first", {"status": "completed", "thread_id": "same", "usage": {"total_tokens": 120}})
+        os.utime(first / "args.json", (1000, 1000))
+        self.stored_job("last", {"status": "failed", "thread_id": "same", "usage_scope": "thread_total",
+                                 "usage": {"input_tokens": 4, "output_tokens": 1}})
+        summary = self.control("summary")
+        self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]), ({"total_tokens": 120}, 1))
+
+    def test_summary_keeps_known_parent_when_fresh_child_usage_is_unknown(self):
+        parent = self.stored_job("parent", {"status": "completed", "thread_id": "old", "usage": {"input_tokens": 600}},
+                                 context=self.sample_context())
+        os.utime(parent / "args.json", (1000, 1000))
+        context = {**self.sample_context(), "continuation": {"parent_job_id": "parent", "answers": [], "resolution": ""}}
+        self.stored_job("child", {"status": "failed", "thread_id": "fresh"}, context=context)
+        summary = self.control("summary", "--owner", "owner-a", "--limit", "1")
+        self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]), ({"input_tokens": 600}, 1))
+        self.assertEqual(summary["groups"][0]["job_ids"], ["parent", "child"])
+        self.assertIsNone(summary["groups"][0]["usage"])
+
+    def test_summary_deduplicates_rollback_across_continuation_groups(self):
+        for order, (name, thread, tokens) in enumerate((
+                ("parent", "old", 600), ("child", "fresh", 120), ("resume", "fresh", 5))):
+            context = self.sample_context()
+            if name == "child":
+                context["continuation"] = {"parent_job_id": "parent", "answers": [], "resolution": ""}
+            job = self.stored_job(name, {"status": "completed", "thread_id": thread, "usage_scope": "thread_total",
+                                         "usage": {"input_tokens": tokens}}, context=context)
+            os.utime(job / "args.json", (1000 + order, 1000 + order))
+        summary = self.control("summary", "--limit", "1")
+        self.assertEqual((summary["total"], summary["usage_total"], summary["usage_unknown_groups"]),
+                         (2, {"input_tokens": 720}, 1))
 
     def test_summary_usage_counts_mixed_threads_once_in_either_order(self):
         sys.path.insert(0, str(RUNNER.parent))
@@ -8968,7 +9117,7 @@ class RunnerTests(unittest.TestCase):
         args = SimpleNamespace(cwd=str(self.cwd), sandbox="read-only", timeout=10, reconnect_timeout=5,
                                idle_timeout=20, exit_grace=1)
         events = codex_runner.queue.Queue()
-        events.put((b'{"type":"error","message":"reconnecting"}\n', None))
+        events.put((b'{"type":"error","message":"reconnecting"}\n', None, time.time_ns()))
         clock = mock.Mock(side_effect=[100, 100, 100, 105, 110, 111])
         proc = mock.Mock(pid=123)
         with mock.patch.object(codex_runner, "build_command", return_value=(["fake"], self.env)), \
@@ -9694,7 +9843,7 @@ class RunnerTests(unittest.TestCase):
                         self.assertTrue(result.get("needs_manual_review"))
                         self.assertTrue(result.get("worktree_commit_error"))
 
-    def delivery_job(self, root, git, edit, *, cwd=None, scope=(), writable=(), routing=None, before_snapshot=None):
+    def delivery_job(self, root, git, edit, *, cwd=None, scope=(), writable=(), routing=None, before_snapshot=None, patches=()):
         import codex_runner as runner
 
         route = {"worktree_path": str(root), "worktree_branch": "job/delivery",
@@ -9711,7 +9860,9 @@ class RunnerTests(unittest.TestCase):
 
         def attempt(*params):
             edit()
-            return {**runner.attempt_state(None), "completed": True, "last_text": "done"}
+            return {**runner.attempt_state(None), "completed": True, "last_text": "done",
+                    "file_changes": [(path, "update") for path in patches],
+                    "patch_times": dict.fromkeys(patches, (time.time_ns(), "update"))}
 
         with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
                 mock.patch.object(runner, "snapshot_before", side_effect=start), \
@@ -9727,7 +9878,7 @@ class RunnerTests(unittest.TestCase):
         old = sub / "旧资料.log"
         old.write_bytes(b"original")
         result = self.delivery_job(root, git, lambda: (root / ".gitignore").write_bytes(b""),
-                                   scope=[".gitignore", "sub"])
+                                   scope=[".gitignore", "sub"], patches=[".gitignore"])
         self.assertEqual([item["path"] for item in result["files_changed"]], [".gitignore"])
         self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(), [".gitignore"])
         self.assertEqual(old.read_bytes(), b"original")
@@ -9759,6 +9910,46 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((sub / "other.txt").read_bytes(), b"other")
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_external_writer_during_gated_turn(self):
+        for index, mode in enumerate(("gated_ok", "gated_patch", "gated_command", "gated_read")):
+            with self.subTest(mode=mode):
+                root, sub, git = self.git_repo(mode)
+                head = git("rev-parse", "HEAD").strip()
+                routing = {"worktree_path": str(root), "worktree_branch": "job/gated", "worktree_base": head}
+                prompt = json.dumps({"prompt": "fixture", "context": {**self.sample_context(), "routing": routing}})
+                job = self.invoke("--context-json", "--cwd", str(sub), "--sandbox", "workspace-write",
+                                  "--scope", ".", "--no-diff", command="start", mode=mode, prompt=prompt)
+                try:
+                    self.wait_for(lambda: (self.state / f"ready-{index}").exists())
+                    subprocess.run([sys.executable, "-B", "-c",
+                                    "from pathlib import Path; Path('other.txt').write_text('other'); "
+                                    "Path('other.log').write_text('ignored')"], cwd=sub, check=True)
+                    if mode == "gated_patch":
+                        (sub / "a.txt").write_text("later change")
+                        (sub / "gone.txt").unlink()
+                finally:
+                    (self.state / f"release-{index}").touch()
+                self.assertEqual(self.control("status", job["job_id"], "--wait", "30")["status"], "completed")
+                result_path = Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / job["job_id"] / "result.json"
+                result = json.loads(result_path.read_text("utf-8"))
+                self.assertEqual(result["commands_run"], int(mode in ("gated_command", "gated_read")))
+                self.assertEqual(result["files_changed_source"], "snapshot")
+                tip = git("rev-parse", "HEAD").strip()
+                if mode in ("gated_ok", "gated_read"):
+                    self.assertEqual(tip, head)
+                    self.assertNotIn("worktree_commit", result)
+                else:
+                    self.assertEqual(result.get("worktree_commit"), tip)
+                    self.assertEqual(git("diff", "--name-only", head, tip).splitlines(), ["sub/mine.txt"])
+                self.assertNotIn("sub/other.log", result.get("worktree_delivery_paths", []))
+                self.assertEqual((sub / "other.txt").read_text(), "other")
+                self.assertEqual((sub / "other.log").read_text(), "ignored")
+                if mode == "gated_patch":
+                    self.assertEqual((sub / "a.txt").read_text(), "later change")
+                    self.assertFalse((sub / "gone.txt").exists())
+                self.assertEqual(git("diff", "--cached", "--name-only"), "")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_writable_parent_is_not_scope(self):
         for extra in (True, False):
             with self.subTest(extra=extra):
@@ -9772,7 +9963,7 @@ class RunnerTests(unittest.TestCase):
                         (artifacts / "extra.txt").write_bytes(b"other")
 
                 result = self.delivery_job(root, git, edit, cwd=sub, scope=["../artifacts/required.txt"],
-                                           writable=[artifacts])
+                                           writable=[artifacts], patches=["../artifacts/required.txt"])
                 self.assertEqual(git("ls-files", "artifacts/extra.txt"), "")
                 if extra:
                     self.assertIn("artifacts/extra.txt", result["unexpected_changes"])
@@ -9858,7 +10049,7 @@ class RunnerTests(unittest.TestCase):
         draft.write_bytes(b"previous")
         for number in range(1354):
             (sub / f"old-{number}.txt").write_bytes(b"owner")
-        result = self.delivery_job(root, git, lambda: draft.write_bytes(b"new"), cwd=sub, scope=["."])
+        result = self.delivery_job(root, git, lambda: draft.write_bytes(b"new"), cwd=sub, scope=["."], patches=["旧稿.txt"])
         self.assertIn("worktree_commit", result)
         self.assertEqual(git("diff", "--name-only", "-z", "HEAD^", "HEAD"), "sub/旧稿.txt\0")
         self.assertEqual(len(result["worktree_preserved_untracked"]), 1354)
@@ -9901,7 +10092,7 @@ class RunnerTests(unittest.TestCase):
             git("commit", "-qm", "same subject")
 
         result = self.delivery_job(root, git, edit, routing={"worktree_branch": "conv/shared"},
-                                   scope=["a.txt"], cwd=sub)
+                                   scope=["a.txt"], cwd=sub, patches=["a.txt"])
         self.assertEqual(result.get("worktree_commit"), ours[-1])
         self.assertEqual(result["worktree_commits"], ours)
         self.assertEqual(result["worktree_head"], git("rev-parse", "HEAD").strip())
@@ -9925,7 +10116,7 @@ class RunnerTests(unittest.TestCase):
 
         with mock.patch.object(runner, "git", side_effect=after_commit):
             result = self.delivery_job(root, git, lambda: (sub / "a.txt").write_bytes(b"changed"),
-                                       routing={"worktree_branch": "conv/shared"}, cwd=sub, scope=["a.txt"])
+                                       routing={"worktree_branch": "conv/shared"}, cwd=sub, scope=["a.txt"], patches=["a.txt"])
         self.assertEqual(len(ours), 1)
         self.assertEqual(result.get("worktree_commit"), ours[0])
         self.assertEqual(result["worktree_commits"], ours)
@@ -9941,7 +10132,7 @@ class RunnerTests(unittest.TestCase):
             (sub / "result.log").write_bytes(b"ours")
             (root / "other.log").write_bytes(b"other")
 
-        result = self.delivery_job(root, git, edit, scope=["sub"])
+        result = self.delivery_job(root, git, edit, scope=["sub"], patches=["sub/draft.log", "sub/result.log", "other.log"])
         self.assertEqual(result.get("worktree_delivery_paths"), ["sub/result.log"])
         self.assertNotIn("worktree_commit", result)
 
@@ -9955,7 +10146,8 @@ class RunnerTests(unittest.TestCase):
                     for number in range(1354):
                         (sub / f"report-{number}").write_bytes(b"output")
 
-                result = self.delivery_job(root, git, edit, scope=["sub" if inside else "other"])
+                result = self.delivery_job(root, git, edit, scope=["sub" if inside else "other"],
+                                           patches=[f"sub/report-{number}" for number in range(1354)])
                 self.assertEqual(len(result["files_changed"]), 300)
                 if inside:
                     self.assertEqual(len(git("diff", "--name-only", "HEAD^", "HEAD").splitlines()), 1354)
@@ -10317,14 +10509,24 @@ class RunnerTests(unittest.TestCase):
                                             sandbox="read-only" if kind == "reader" else "workspace-write",
                                             scope=["outside.txt"] if kind == "disjoint-writer" else [])
                     (other / "stderr.log").touch()
-                    if kind == "confirmed-writer":
-                        (other / "write_locks").write_text("1")
-                        (other / "events.jsonl").write_text(json.dumps({"type": "item.completed", "item": {
-                            "type": "file_change", "changes": [{"path": "sub/a.txt", "kind": "update"}]}}) + "\n")
                 try:
-                    result = self.invoke("--context-json", "--cwd", str(project), "--sandbox", "danger-full-access",
-                                         mode="verification_sibling" if kind == "sibling" else "verification_overwrite",
-                                         prompt=prompt)
+                    args = ("--context-json", "--cwd", str(project), "--sandbox", "danger-full-access")
+                    if kind == "confirmed-writer":
+                        gate = len(self.calls())
+                        job = self.invoke(*args, mode="gated_ok", prompt=prompt, command="start")
+                        try:
+                            self.wait_for(lambda: (self.state / f"ready-{gate}").exists())
+                            (other / "write_locks").write_text("1")
+                            (project / "a.txt").write_bytes(b"concurrent change\n")
+                            (other / "events.jsonl").write_text(json.dumps({"type": "item.completed",
+                                "runner_observed_ns": time.time_ns(), "item": {"type": "file_change",
+                                "changes": [{"path": "sub/a.txt", "kind": "update"}]}}) + "\n")
+                        finally:
+                            (self.state / f"release-{gate}").touch()
+                        result = self.control("status", job["job_id"], "--wait", "30")
+                    else:
+                        result = self.invoke(*args, mode="verification_sibling" if kind == "sibling" else "verification_overwrite",
+                                             prompt=prompt)
                     if kind in ("sibling", "confirmed-writer"):
                         self.assertEqual((result["status"], result.get("verification_integrity")),
                                          ("completed", "concurrent_changes"))
@@ -11183,7 +11385,7 @@ class TerminalFailureTests(unittest.TestCase):
 
         events = codex_runner.queue.Queue()
         for event in notifications:
-            events.put(((json.dumps(event) + "\n").encode(), None))
+            events.put(((json.dumps(event) + "\n").encode(), None, time.time_ns()))
         now = [100.0]
         get = events.get
 

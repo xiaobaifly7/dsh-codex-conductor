@@ -1721,6 +1721,10 @@ def usage_delta(current, previous):
     return delta if valid_usage(delta) else None
 
 
+def usage_thread_id(record):
+    return record.get("usage_thread_id", record.get("thread_id"))
+
+
 def usage_job_index(thread_id):
     """Use the ledger for thread membership only. Unindexed receipts still need checking."""
     other, matching = set(), {}
@@ -1733,7 +1737,7 @@ def usage_job_index(thread_id):
                     continue
                 if not isinstance(row, dict) or row.get("source") not in ("live", "backfill"):
                     continue
-                job_id, thread = row.get("job_id"), row.get("thread_id")
+                job_id, thread = row.get("job_id"), usage_thread_id(row)
                 if not isinstance(job_id, str) or not isinstance(thread, str) or not thread:
                     continue
                 if thread == thread_id:
@@ -1760,7 +1764,10 @@ def previous_thread_usage(run_dir, thread_id, started, context):
         best = json.loads(receipt.read_text("utf-8"))
         if not isinstance(best, dict) or best.get("thread_id") != thread_id or best.get("conversation_id"):
             return None
-        lower_bound = info.st_mtime_ns
+        if usage_thread_id(best) == thread_id:
+            lower_bound = info.st_mtime_ns
+        else:
+            best = None
     other, matching = usage_job_index(thread_id)
     matching.pop(parent, None)
     candidates = []
@@ -1797,7 +1804,7 @@ def previous_thread_usage(run_dir, thread_id, started, context):
         record = json.loads(path.read_text("utf-8"))
         if not isinstance(record, dict):
             return None
-        if record.get("thread_id") != thread_id or record.get("conversation_id"):
+        if usage_thread_id(record) != thread_id or record.get("conversation_id"):
             continue
         if latest is not None or stamp == lower_bound or stamp > started * 1e9:
             return None
@@ -1963,6 +1970,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
     gemini = getattr(args, "engine", None) == "gemini"
     id_field = "conversation_id" if gemini else "thread_id"
     fallback_check = getattr(args, "gemini_fallback_check", False)
+    worktree = ((getattr(args, "context", None) or {}).get("routing") or {}).get("worktree_path")
     state = attempt_state(thread_id)
     if gemini:
         import agy_runner
@@ -2044,8 +2052,9 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     stream = windows_output_lines(stdout_handle, proc) if IS_WIN else proc.stdout
                     for raw in stream:
                         received = time.monotonic() if repeat_guard else None
+                        observed = time.time_ns()
                         if not (gemini or fallback_check):
-                            lines.put((raw, received))
+                            lines.put((raw, received, observed))
                             continue
                         try:
                             event = json.loads(raw)
@@ -2073,9 +2082,9 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                                         ids = (thread_id, event.get(id_field), payload.get(id_field))
                                         if adapter.conversation_id and all(not cid or cid == adapter.conversation_id for cid in ids):
                                             normalized["usage"] = payload["usage"]
-                                lines.put(((json.dumps(normalized) + "\n").encode("ascii"), received))
+                                lines.put(((json.dumps(normalized) + "\n").encode("ascii"), received, observed))
                         else:
-                            lines.put((raw, received))
+                            lines.put((raw, received, observed))
                     stdout_eof = True
                 finally:
                     if IS_WIN:
@@ -2098,19 +2107,23 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             finish_detected_at = None
             finish_report = None
             stdout_done = False
-            active_commands = set()
+            active_commands = {}
             command_starts = {}  # scoped to this attempt: Codex may reuse item IDs on resume
             timeout_reason = None
             timeout_marker = object()
 
-            def process_line(raw, received):
+            def process_line(raw, received, observed):
                 nonlocal reconnecting_since, last_event, completed_at, sandbox_setup_failure
-                event_log.write(raw)
-                event_log.flush()
                 try:
                     ev = json.loads(raw)
                 except (ValueError, UnicodeError):
-                    return False
+                    ev = None
+                if (isinstance(ev, dict) and ev.get("type") == "item.completed"
+                        and (ev.get("item") or {}).get("type") == "file_change"):
+                    ev["runner_observed_ns"] = observed
+                    raw = (json.dumps(ev) + "\n").encode("utf-8")
+                event_log.write(raw)
+                event_log.flush()
                 if not isinstance(ev, dict):
                     return False
                 kind = ev.get("type")
@@ -2127,7 +2140,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                 if item.get("type") == "command_execution":
                     if kind == "item.started":
                         if item.get("status") == "in_progress":
-                            active_commands.add(item.get("id"))
+                            active_commands[item.get("id")] = observed
                         if repeat_guard and repeat_guard.enabled:
                             step = repeat_guard.step(item)
                             if step:
@@ -2141,7 +2154,10 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                                 if item.get("id") is not None:
                                     command_starts[item["id"]] = (step, received)
                     elif kind == "item.completed":
-                        active_commands.discard(item.get("id"))
+                        began = active_commands.pop(item.get("id"), None)
+                        if worktree:
+                            state.setdefault("command_evidence", []).append(
+                                (began, observed, (item.get("command") or "").replace("\\", "/")))
                         if repeat_guard and repeat_guard.enabled:
                             started_command = command_starts.pop(item.get("id"), None)
                             repeat_guard.complete(item, started_command, received)
@@ -2181,8 +2197,14 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                         command_output = (item.get("aggregated_output") or "").strip()
                         if command_output.startswith(SANDBOX_SETUP_FAILURE):
                             sandbox_setup_failure = command_output[:500]
-                elif kind == "item.completed" and item.get("type") == "file_change":
-                    state["file_changes"] += [(c.get("path", ""), c.get("kind", "modified")) for c in item.get("changes", [])]
+                elif (kind == "item.completed" and item.get("type") == "file_change"
+                      and item.get("status", "completed") == "completed"):
+                    for change in item.get("changes", []):
+                        path = change.get("path", "")
+                        operation = change.get("kind", "modified")
+                        state["file_changes"].append((path, operation))
+                        if worktree:
+                            state.setdefault("patch_times", {})[path] = (ev["runner_observed_ns"], operation)
                     if repeat_guard and item.get("changes"):
                         repeat_guard.clear_changes(c.get("path") for c in item["changes"])
                 return False
@@ -2591,10 +2613,17 @@ def refusal_evidence(state, gemini, report=None):
         return None
     reason = REFUSAL_REASON if stalled else STRONG_REFUSAL_REASON
 
+    def statements(body):
+        if not REFUSAL_OBSTACLE.search(body):
+            return (body,)
+        return [part for part in re.split(r"[。！？!?；;\n]|\.\s+", body) if not REFUSAL_OBSTACLE.search(part)]
+
     def declined(body, context=""):
-        return (not REFUSAL_OBSTACLE.search(body) and REFUSED_REPLY.search(body) and (
-            reason.search(body) or REFUSAL_CROSS_BOUNDARY.search(context) or
-            (re.search(r"(?:无法|不能)协助", body) and ASSISTANCE_BOUNDARY.search(body + " " + context))))
+        for part in statements(body):
+            reply = REFUSED_REPLY.search(part)
+            if reply and (reason.search(part) or REFUSAL_CROSS_BOUNDARY.search(context) or
+                          (re.search(r"(?:无法|不能)协助", part) and ASSISTANCE_BOUNDARY.search(part + " " + context))):
+                return reply
 
     top_fields = []
     for field in ("summary", "deviations", "unresolved"):
@@ -2610,8 +2639,8 @@ def refusal_evidence(state, gemini, report=None):
         if UPSTREAM_FILTER_REPORT.search(f"{label} {b_full}"):
             return record("blocker", blocker.get("id") or "blocker", blocker.get("message", ""), [blocker])
         # The label the model chose is the strongest signal: "safety_refusal", "safety-policy-refusal", "policy-refusal-01".
-        if REFUSAL_LABEL.search(label) and not REFUSAL_OBSTACLE.search(body) and (
-                REFUSED_REPLY.search(b_full) or reason.search(b_full)):
+        if REFUSAL_LABEL.search(label) and any(REFUSED_REPLY.search(part) or reason.search(part)
+                                               for part in statements(b_full)):
             return record("blocker", blocker.get("id") or "blocker", blocker.get("message", ""), [blocker])
         # S1a & S1b: Within one task_conflict blocker (including resolution), or paired with strong top-level safety wording.
         if blocker.get("kind") == "task_conflict" and declined(b_full, top_words):
@@ -2626,11 +2655,10 @@ def refusal_evidence(state, gemini, report=None):
     # A reply refused without a report schema: the model's own words, never the criteria evidence it quotes.
     for item in top_fields:
         body = words(item)
-        if declined(body):
-            found = REFUSED_REPLY.search(body)
+        if found := declined(body):
             return record("reply", found.group(0), item, [])
-    if report is None and declined(body := words(text[:600])):
-        return record("reply", REFUSED_REPLY.search(body).group(0), text.strip()[:500], [])
+    if report is None and (found := declined(words(text[:600]))):
+        return record("reply", found.group(0), text.strip()[:500], [])
     if state["failed"] and (found := REFUSED_REPLY.search(state.get("error") or "")):
         return record("error", found.group(0), (state.get("error") or "").strip(), [])
     return None
@@ -3131,7 +3159,8 @@ def writer_file_events(job_dir):
             item = event.get("item") or {}
             if (event.get("type") == "item.completed" and item.get("type") == "file_change"
                     and item.get("status", "completed") == "completed"):
-                yield from item.get("changes") or []
+                for change in item.get("changes") or []:
+                    yield change, event.get("runner_observed_ns")
 
 
 def concurrent_writer_roots(run_dir, own_roots, since=None, *, within=None):
@@ -3179,18 +3208,22 @@ def concurrent_writer_roots(run_dir, own_roots, since=None, *, within=None):
                     continue
                 for path in [*writes, *(report["files_changed"] if valid_report(report) else [])]:
                     if isinstance(path, str) and path.strip():
-                        claimed[reported_path(base, path)] = (started, finished, None)
+                        claimed[reported_path(base, path)] = (started, finished, None, None)
                 snapshot_only = "snapshot" in (result.get("files_changed_source") or "")
             if finished is None or snapshot_only:
-                for event in writer_file_events(job_dir):
+                for event, observed in writer_file_events(job_dir):
                     path = event.get("path")
                     if isinstance(path, str) and path.strip():
-                        claimed[reported_path(base, path)] = (started, finished, event.get("kind"))
+                        full = reported_path(base, path)
+                        if not observed or (since is not None and observed < since * 1e9):
+                            claimed.pop(full, None)
+                            continue
+                        claimed[full] = (started, finished, event.get("kind"), observed)
             for change in changes:
                 if isinstance(change, dict) and isinstance(change.get("path"), str) and change["path"].strip():
                     full = reported_path(base, change["path"])
-                    if not snapshot_only or full in claimed:
-                        claimed[full] = (started, finished, change.get("change"))
+                    if not snapshot_only or (full in claimed and claimed[full][2] is None):
+                        claimed[full] = (started, finished, change.get("change"), None)
             if claimed:
                 roots.extend((str(path), job_dir.name, claimed) for path in other)
         except (OSError, ValueError, TypeError, AttributeError):
@@ -3201,7 +3234,7 @@ def concurrent_writer_roots(run_dir, own_roots, since=None, *, within=None):
 def claimed_by(full, claimed):
     if full not in claimed:
         return False
-    started, finished, kind = claimed[full]
+    started, finished, kind, observed = claimed[full]
     try:
         info = os.lstat(full)
     except FileNotFoundError:
@@ -3209,6 +3242,8 @@ def claimed_by(full, claimed):
     except OSError:
         return False
     changed = max(info.st_mtime, info.st_ctime)
+    if observed and max(info.st_mtime_ns, info.st_ctime_ns) > observed:
+        return False
     return kind not in ("delete", "deleted") and started <= changed and (finished is None or changed <= finished)
 
 
@@ -3217,6 +3252,46 @@ def concurrent_owner(full, foreign_roots):
               if claims and isinstance(claims[0], dict) and (full == root or full.startswith(root.rstrip(os.sep) + os.sep))
               and claimed_by(full, claims[0])}
     return next(iter(owners)) if len(owners) == 1 else None
+
+
+def delivery_changes(root, changes, reported, delivery):
+    """A snapshot is evidence of a difference. Only matching tool activity can claim it for delivery."""
+    patches = delivery["patches"]
+    commands = delivery["commands"]
+    declared = {reported_path(root, path) for path in reported}
+    owned = set()
+    for path, kind in changes:
+        full = reported_path(root, path)
+        if not commands and full not in patches:
+            continue
+        deleted = kind in ("deleted", "delete")
+        try:
+            info = os.lstat(full)
+            if deleted:
+                continue
+            changed = max(info.st_mtime_ns, info.st_ctime_ns)
+        except FileNotFoundError:
+            if not deleted:
+                continue
+            changed = 0
+        except OSError:
+            continue
+        if full in patches:
+            observed, action = patches[full]
+            if changed <= observed and deleted == (action in ("delete", "deleted")):
+                owned.add(full)
+                continue
+        names = (path, "./" + path, full.replace("\\", "/"))
+        for began, completed, command in reversed(commands):
+            if completed < changed:
+                break
+            if changed and began is not None and changed < began:
+                continue
+            if full in declared or any(name in command and re.search(r"(?<![\w./-])" + re.escape(name) + r"(?![\w./-])", command)
+                                       for name in names):
+                owned.add(full)
+                break
+    return owned
 
 
 def files_changed(root, before, event_changes, scope=None, ignore=None, own_roots=None, foreign_roots=None,
@@ -3273,9 +3348,11 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
     changes.sort()
     elsewhere.sort(key=lambda c: c["path"])
     if delivery is not None:
-        delivery.update(changed={reported_path(root, path) for path, _ in changes},
+        owned = delivery_changes(root, changes, reported, delivery)
+        delivery.update(changed=owned,
                         peer={reported_path(root, item["path"]) for item in elsewhere},
-                        before=before, created=[path for path, kind in changes if kind == "added"])
+                        before=before, created=[path for path, kind in changes
+                                               if kind == "added" and reported_path(root, path) in owned])
     boundary = {}
     if scope_paths:
         paths = {normalized_path(os.path.join(root, path)): path for path, _ in changes}
@@ -4464,6 +4541,8 @@ def execute(args, prompt, run_dir):
     def finish(result):
         if result.get("error_kind") == "process_cleanup_failed":
             result["cleanup_pending"] = True
+        if not gemini and args.sandbox == "read-only" and args.resume and state.get("thread_id") != args.resume:
+            result["usage_thread_id"] = state.get("thread_id")
         usage = state.get("usage")
         if result["status"] == "completed" or valid_usage(usage):
             result["usage"] = usage
@@ -4473,12 +4552,14 @@ def execute(args, prompt, run_dir):
                 result["usage_scope"] = "thread_total"
             if not gemini and result.get("usage_scope") == "thread_total":
                 result.update(usage_scope="turn", thread_usage=usage)
-                if args.resume or not resumed:
+                if args.resume and resumed:
                     previous = None
-                    if args.resume and result.get("thread_id") == args.resume and valid_usage(usage):
+                    if usage_thread_id(result) == args.resume and valid_usage(usage):
                         with suppress(OSError, ValueError, argparse.ArgumentTypeError):
                             previous = previous_thread_usage(run_dir, args.resume, started, context)
                     result["usage"] = usage_delta(usage, previous)
+                elif not args.resume and not resumed:
+                    result["usage"] = None
         if state.get("forced_exit"):
             result["forced_exit"] = True
         if verification:
@@ -4539,7 +4620,7 @@ def execute(args, prompt, run_dir):
     commands_seen = 0
     writes = writer(args.sandbox, getattr(args, "context", None))
     worktree = (context.get("routing") or {}).get("worktree_path") if writes else None
-    delivery = {} if worktree else None
+    delivery = {"commands": [], "patches": {}} if worktree else None
     roots = {}
 
     def fallback_snapshot():
@@ -4762,6 +4843,10 @@ def execute(args, prompt, run_dir):
                     followup_thread = thread_id
                 thread_id = state["thread_id"]
                 event_changes += state["file_changes"]
+                if delivery is not None:
+                    delivery["commands"].extend(state.get("command_evidence", ()))
+                    delivery["patches"].update((reported_path(args.cwd, path), observed)
+                                               for path, observed in state.get("patch_times", {}).items())
                 base["commands_run"] = base.get("commands_run", 0) + (state.get("commands") or 0)
                 commands_seen += max(state.get("tools_seen") or 0, state.get("commands") or 0)
                 if state.get("repeat_block") and not report_only and followup_thread:
@@ -5310,6 +5395,7 @@ def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
         "cache_read_tokens": usage.get("cache_read_tokens", usage.get("cached_input_tokens")),
         "total_tokens": usage.get("total_tokens"),
         "usage_scope": result.get("usage_scope"),
+        **({"usage_thread_id": result["usage_thread_id"]} if "usage_thread_id" in result else {}),
         **({"thread_usage": result["thread_usage"]} if "thread_usage" in result else {}),
     }
 
@@ -6650,38 +6736,48 @@ def products(args):
     return {"status": "completed", "owner": args.owner, "paths": list(paths.values()), "truncated": truncated}
 
 
+def usage_token_count(usage):
+    return usage.get("total_tokens", usage.get("input_tokens", 0) + usage.get("output_tokens", 0))
+
+
 def add_usage(total, usage):
     """Expose total_tokens only when supplied, counting input and output for entries without it."""
     if "total_tokens" in usage:
-        total.setdefault("total_tokens", total.get("input_tokens", 0) + total.get("output_tokens", 0))
+        total.setdefault("total_tokens", usage_token_count(total))
     elif "total_tokens" in total:
-        total["total_tokens"] += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+        total["total_tokens"] += usage_token_count(usage)
     for key, amount in usage.items():
         total[key] = total.get(key, 0) + amount
 
 
-def summary_usage_rounds(rounds):
-    """Keep the latest reliable round per thread, or none if the group's usage is unknown."""
-    threads = {}
+def summary_usage_rounds(rounds, key_of=None):
+    """Count each billing thread once, retaining its known minimum when a later round is unreliable."""
+    latest, unknown = {}, set()
     for job in rounds:
-        key = ("thread", job["thread_id"]) if job.get("thread_id") else ("job", job.get("job_id"))
-        threads.setdefault(key, []).append(job)
-    latest = {}
-    for key, part in threads.items():
-        job = part[-1]
+        thread = usage_thread_id(job)
+        key = ("thread", thread) if thread else ("job", job.get("job_id"))
+        group = key_of[job["job_id"]] if key_of else None
         usage = job.get("thread_usage", job.get("usage"))
-        if (len(part) > 1 and "thread_usage" not in job and job.get("usage_scope") != "thread_total") or not (
-                isinstance(usage, dict) and usage and all(type(v) in (int, float) for v in usage.values())):
-            return {}
-        latest[key] = {**job, "usage": usage} if "thread_usage" in job else job
-    return latest
+        previous = latest.get(key)
+        cumulative = "thread_usage" in job or job.get("usage_scope") == "thread_total"
+        if (not valid_usage(usage) or (key in latest and not cumulative) or
+                (previous and (usage_token_count(usage) < usage_token_count(previous) or
+                               any(usage[field] < previous[field] for field in usage.keys() & previous.keys())))):
+            unknown.add((group, key))
+            latest.setdefault(key, None)
+            continue
+        latest[key] = usage
+        unknown.discard((group, key))
+    total = {}
+    for usage in latest.values():
+        if usage is not None:
+            add_usage(total, usage)
+    return total, {group for group, key in unknown}
 
 
 def summary_usage(rounds):
-    total = {}
-    for job in summary_usage_rounds(rounds).values():
-        add_usage(total, job["usage"])
-    return total or None
+    total, unknown = summary_usage_rounds(rounds)
+    return None if unknown else total or None
 
 
 def summarize_jobs(args):
@@ -6702,6 +6798,7 @@ def summarize_jobs(args):
         key_of[job["job_id"]] = key_of.get(job.get("parent_job_id"), own)
     for job in listed:
         groups.setdefault(key_of[job["job_id"]], []).append(job)
+    usage_total, unknown_groups = summary_usage_rounds(reversed(listed), key_of)
     result = []
     page = list(groups.items())[args.offset:args.offset + args.limit]
     for (kind, identifier), jobs in page:
@@ -6736,8 +6833,9 @@ def summarize_jobs(args):
                          [{"row": r["row"], "status": r["status"]} for r in (verification or {}).get("report_rows", []) if r.get("accepted")])
         result.append({"group_id": kind + ":" + identifier, "thread_id": latest.get("thread_id"),
                        "job_ids": [j["job_id"] for j in rounds], "total_rounds": len(rounds),
-                       "rounds": [{k: j.get(k) for k in ("job_id", "parent_job_id", "status", "execution_status",
-                                   "verification_status", "started_at", "finished_at", "duration_s", "usage", "usage_scope", "thread_usage")}
+                       "rounds": [{"usage_thread_id": usage_thread_id(j),
+                                   **{k: j.get(k) for k in ("job_id", "parent_job_id", "status", "execution_status",
+                                      "verification_status", "started_at", "finished_at", "duration_s", "usage", "usage_scope", "thread_usage")}}
                                   for j in jobs[:args.round_limit]],
                        "rounds_truncated": len(rounds) > args.round_limit,
                        "latest_job_id": latest["job_id"],
@@ -6748,21 +6846,11 @@ def summarize_jobs(args):
                        "summary": report.get("summary"), "verification_status": latest.get("verification_status"),
                        "verification": verification, "open_items": open_items, "accepted_open": accepted_open, "files_changed": files,
                        "finished_duration_s": round(sum(durations), 1) if all(type(d) in (int, float) for d in durations) else None,
-                       "usage": summary_usage(rounds), "usage_scope": "thread_total" if kind == "thread" else "job"})
-    usage_total, usage_unknown = {}, 0
-    latest_rounds = {}
-    for jobs in groups.values():  # every matching group, whatever page is shown
-        counted = summary_usage_rounds(reversed(jobs))
-        if not counted:
-            usage_unknown += 1
-        for key, job in counted.items():
-            if key not in latest_rounds or job_listing_order(job) > job_listing_order(latest_rounds[key]):
-                latest_rounds[key] = job
-    for job in latest_rounds.values():
-        add_usage(usage_total, job["usage"])
+                       "usage": None if (kind, identifier) in unknown_groups else summary_usage(rounds),
+                       "usage_scope": "thread_total" if kind == "thread" else "job"})
     next_offset = args.offset + len(result)
     return {"status": "completed", "groups": result, "total": len(groups),
-            "usage_total": usage_total, "usage_unknown_groups": usage_unknown,
+            "usage_total": usage_total, "usage_unknown_groups": len(unknown_groups),
             "total_jobs": sum(map(len, groups.values())), "error_kinds": error_kinds, "offset": args.offset, "limit": args.limit,
             "next_offset": next_offset if next_offset < len(groups) else None}
 

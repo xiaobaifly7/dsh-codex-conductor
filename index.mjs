@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 // helper 继承入口的重载 query，避免入口刷新后仍复用旧依赖。
 const reloadQuery = new URL(import.meta.url).search;
 const {
-  validReport, blockingState, prepareContinuation, previousRoundBrief, ownerBlockerIds, resolvedBlockerIds,
+  validReport, blockingState, prepareContinuation, previousRoundBrief, ownerBlockerIds, resolvedBlockerIds, continuationDecisions,
   repeatedOutcome, writeContradictions, withoutVerificationProduct, continuationSubmission,
 } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
 const { runtimeIdentity, loadedRecord, pidReused, registerRuntimeTool, queryWithTimeout, QUERY_TIMEOUT_MS } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
@@ -71,7 +71,7 @@ const { researchEngineTask, researchSocialTask, researchTask, missingResearchHea
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, listProjectConversations, findSameProjectConversation, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
 const {
-  createIntentStore, createAutoResolveStore, readSessionUtterances, buildSessionIntents, buildExecJobLineages,
+  createIntentStore, createAutoResolveStore, readSessionUtterances, buildSessionIntents, buildExecJobLineages, runnerJobPages,
   canonicalIntentId, intentNumber, intentEchoLine, isInheritedHistoryIntent, findUnsupersededFailedWriteJobs, isUncontinuableFailedJob, autoResolveConflictKey,
   AUTO_RESOLVE_MAX_ATTEMPTS, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS, UTTERANCE_ID_RE,
 } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
@@ -100,7 +100,7 @@ const {
   taskScopePath, pathText, mentionsPath, verificationTask, confirmedPeerChanges, promptText, composePrompt,
 } = await import(new URL(`./task-prompts.mjs${reloadQuery}`, import.meta.url));
 const {
-  hasUserReply, lastUserText, messageText, validateRun, defaultEffort, EFFORT_REASONS, EFFORTS,
+  hasUserReply, lastUserText, messageText, scopeApprovalMissing, validateRun, defaultEffort, EFFORT_REASONS, EFFORTS,
   catalogModels, userNamedModel,
 } = await import(new URL(`./dispatch-validation.mjs${reloadQuery}`, import.meta.url));
 const {
@@ -1766,9 +1766,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       text: (context) => {
         try { if (directMode(context?.scope?.id)) return DIRECT_SECTION; } catch {}
         const log = context?.scope?.session?.log;
-        const writing = !Array.isArray(log) || !/代码|单元测试|编译|部署|调试|重构|修复|code review|debug|refactor|deploy/i.test(lastUserText(log)) || log.some(event =>
+        const actions = Array.isArray(log) ? lastUserText(log).split(/[，,。；;、！!\n]|并且?|然后|再|同时|以及|\band\b/iu)
+          .map(part => part.trim()).filter(Boolean) : [];
+        const codeOnly = actions.length && actions.every(part =>
+          /^(?:请|帮我|继续|只需|仅需|先)?(?:修复|修改|调整|优化|重构|审查|调试|编写|补充|补|运行|执行|跑)?\s*(?:代码(?:错误|问题|缺陷)?|单元测试|单测|编译(?:错误)?|部署|调试|重构|bug|code review|debug|refactor|deploy)$/iu.test(part));
+        const writing = !codeOnly || log.some(event =>
           (event.type === 'tool/call' && event.data?.name === 'gemini_write') ||
-          (event.type === 'user/message' && /教程|课程|文档|写作|笔记|文章|章节|正文|教材|大纲|手册|指南|说明|撰写|稿件|gemini_write|readme|\.md\b|tutorial|documentation|course|chapter|obsidian/i.test(messageText(event))));
+          (event.type === 'user/message' && /教程|课程|文档|写作|笔记|文章|章节|正文|教材|大纲|手册|指南|说明|撰写|稿件|报告|邮件|起草|gemini_write|readme|\.md\b|tutorial|documentation|course|chapter|obsidian|\b(?:report|email)\b/i.test(messageText(event))));
         return [PLANNER_WORKFLOW, plannerSection([engineGuide(), plannerPrompt(plannerFile, { writing })].filter(Boolean).join('\n\n')),
           cfg.verifyPaused && PAUSED_GUIDANCE].filter(Boolean).join('\n\n');
       } });
@@ -1881,7 +1885,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 旧实例仍按 High 自动派了一单核验。卸载后不再自动派单，核验由新实例的补扫（加载时和各会话下一次调用工具时）接上。
   let disposed = false;
   const persistScanAbort = new AbortController();
-  ctx.effect?.(() => () => { disposed = true; persistScanAbort.abort(); });
+  const preparingAutoVerifications = new Map();
+  ctx.effect?.(() => () => {
+    disposed = true;
+    persistScanAbort.abort();
+    for (const [id, { pending, start }] of preparingAutoVerifications) {
+      if (autoVerifications.get(id) === pending) autoVerifications.delete(id);
+      if (start && verificationStarts.get(id) === start) verificationStarts.delete(id);
+    }
+    preparingAutoVerifications.clear();
+  });
   const autoVerifyCommonBase = (value) => Boolean(value.job_id && value.context?.owner && !value.context.verification_of &&
     (value.execution_status ?? value.status) === 'completed' &&
     !value.worktree_commit_error && !value.needs_manual_review &&
@@ -1911,6 +1924,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (catchup) return value;
       const line = `风险分级跳过核验（${riskReason}）：本单为低风险且未命中抽检，无需手动补派 codex_verify，核对报告无误后直接用 codex_review ${id} 结案。`;
       await recordRiskTierSkip(id, riskReason);
+      if (disposed) return value;
       const skipReceipt = {
         auto_verify: { skipped: riskReason, risk_tier: 'low', risk_tier_skipped: true },
         line,
@@ -1923,6 +1937,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     if (!sampledByRiskTier && !eligibleForAutoVerification(value) && !riskTierMandatoryAutoVerify(value)) return value;
     if (!flaggedCriteria(value).length && await verifiedUnchangedParent(value, exec?.signal)) return value;
+    if (disposed) return value;
     const owner = lastSuccessor(aliases, value.context.owner) ?? value.context.owner;
     const ownerAgent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
     // Catch-up cannot infer a stop boundary from an unloaded owner's ID alone.
@@ -1930,12 +1945,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let pending = autoVerifications.get(id);
     if (catchup && pending) {
       const receipt = await pending;
-      if (receipt?.auto_verify.job_id || receipt?.auto_verify?.risk_tier_skipped ||
+      if (disposed || receipt?.auto_verify.job_id || receipt?.auto_verify?.risk_tier_skipped ||
           verificationRetryAt.get(receipt) > Date.now() || autoVerifications.get(id) !== pending) return value;
       // 满额或启动失败的回执可在下次扫描时重试。
       pending = undefined;
     }
     if (!pending) {
+      const preparation = {};
       pending = (async () => {
         const originalOwner = value.context.owner;
         let owner = lastSuccessor(aliases, originalOwner) ?? originalOwner;
@@ -1949,11 +1965,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             const reason = `任务 ${id} 受阻，未记录改动或可核验结果。先解除阻塞。`;
             return { auto_verify: { skipped: reason }, line: reason };
           }
-          if (await hasLaterRound(value)) {
+          const later = await hasLaterRound(value);
+          if (disposed) return;
+          if (later) {
             return catchup ? undefined : skipped('已有后续轮次');
           }
           // 派单前再查一次最新状态，避免复用过时的终态快照给已人工复核的原单重复派核验。
           const current = await conductor.waitJob(id, 0);
+          if (disposed) return;
           if (unknownState(current)) return skipped(current.error ?? current.error_kind ?? current.status, 'error');
           const refreshed = withReport(current);
           const refreshedSampled = cfg.autoVerify.riskTier === true && autoVerifyCommonBase(refreshed) &&
@@ -1967,7 +1986,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const agent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
           if (!Array.isArray(agent?.session?.log) || !automaticJobAllowed(agent, current)) return;
           const verifyMeta = { otherRunningExec: false, riskTierSampled: refreshedSampled };
-          const result = await verifyTool.execute({ job_id: id, wait_seconds: 0 }, { agent, [automaticVerification]: current, [verifyMetaSymbol]: verifyMeta });
+          const alreadyStarting = verificationStarts.has(id);
+          const verification = verifyTool.execute({ job_id: id, wait_seconds: 0 }, { agent, [automaticVerification]: current, [verifyMetaSymbol]: verifyMeta });
+          if (!alreadyStarting) preparation.start = verificationStarts.get(id);
+          const result = await verification;
           if (result.existing_verification) return catchup ? undefined : skipped(`已存在核验 ${result.job_id}（${result.status}）`);
           if (!result.job_id || unknownState(result)) return skipped(result.error ?? result.error_kind ?? result.status, 'error');
           countCloseout(owner, 'auto_verify_started');
@@ -1987,14 +2009,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const line = prepend ? `${verifyContinueHint(result.job_id)}\n${autoLine}` : autoLine;
           return { auto_verify: { job_id: result.job_id, status: result.status, ...(refreshedSampled ? { risk_tier_sampled: true } : {}) }, line, prepend };
         } catch (error) {
+          if (disposed && !preparation.attempted) return;
           const receipt = skipped(errorText(error));
           if (error?.retryAt > Date.now()) verificationRetryAt.set(receipt, error.retryAt);
           return receipt;
         }
       })();
+      preparation.pending = pending;
+      preparingAutoVerifications.set(id, preparation);
       autoVerifications.set(id, pending);
     }
     const receipt = await pending;
+    if (preparingAutoVerifications.get(id)?.pending === pending) preparingAutoVerifications.delete(id);
     if (!receipt) {
       if (autoVerifications.get(id) === pending) autoVerifications.delete(id);
       return value;
@@ -2610,9 +2636,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       /(?:只|仅).{0,8}(?:重算|快照|归属|核实|核对|核算|复核)/u.test(request) &&
       /(?:不得|禁止|不要|无需|不)(?:再)?(?:修改|改动|写入|修复)/u.test(request) &&
       gaps.length && gaps.every(item => /范围|越界|改动|快照|归属|scope|变更/iu.test(item.criterion + item.evidence));
-    const actions = request.replace(/(?:不得|禁止|不要|无需|不)(?:再)?(?:修改|改动|写入|修复|重跑)/gu, '');
-    return Boolean(limited || snapshotOnly) &&
-      !/(?:^|[\s，,。；;：:]|请|并|然后|先|再|继续|需|必须|顺便|重新|同时)修复|重跑|修改|写入|补跑|补测|更改|实现|部署|提交代码|运行测试|pytest|删除|清理|发布|新增|生成文件/iu.test(actions);
+    if (!limited && !snapshotOnly) return false;
+    const actions = request.split(/[，,。；;、\n]|并且|并(?!发)|然后|同时|以及/u).map(part => part.trim()).filter(Boolean);
+    return actions.every((part, index) =>
+      /^(?:(?:只|仅)(?:需|做|限)?|再)?(?:重算(?:快照|差异)|快照重算|(?:复核|核对|核实|核算)(?:快照(?:和(?:改动|文件|并发)?归属)?|(?:改动|文件|并发)?归属|差异)|归属核对)$/u.test(part) ||
+      /^(?:不得|禁止|不要|无需|不)(?:再)?(?:修改|改动?|写入?|修复|重跑|落盘)(?:任何)?(?:文件|代码|原任务|测试)?$/u.test(part) ||
+      (index === 0 && snapshotOnly && /^(?:对照|依据|根据)(?:原单|上轮|已有|门槛|修复|验收|快照|改动|差异)*(?:记录|报告|证据)$/u.test(part)));
   }
 
   async function continuationThread(plan, args, signal, source) {
@@ -3438,15 +3467,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           exec?.signal?.throwIfAborted();
           if (!Array.isArray(history.jobs)) throw preflightUnavailable('无法核对已有写入范围', history);
           for (const job of history.jobs) {
-            if (job.blocking?.next_action !== 'ask_user' || !job.blocking.blockers?.some(b => b.kind === 'task_conflict') ||
-                canAnswer(log, job, owner)) continue;
+            if (job.blocking?.next_action !== 'ask_user' || !job.blocking.blockers?.some(b => b.kind === 'task_conflict')) continue;
             const scope = job.scope_paths ?? job.scope;
             if (unknownState(job) || typeof job.cwd !== 'string' || !job.cwd.trim() ||
                 (scope !== null && (!Array.isArray(scope) || scope.some(p => typeof p !== 'string' || !p.trim())))) {
               throw preflightUnavailable(`无法核对原任务 ${job.job_id} 的写入范围`, job);
             }
-            if (widensOverlappingScope(job.cwd, scope, cwd, args.scope)) {
-              throw new Error(`codex_run: 原任务 ${job.job_id} 的范围冲突仍需用户回答，未启动 ${engineName(engine)}。请先向用户确认新增写入路径。`);
+            const overlaps = widensOverlappingScope(job.cwd, scope, cwd, args.scope);
+            if (scopeApprovalMissing(job, scope, cwd, args.scope, overlaps, answerText(log, job, owner))) {
+              throw new Error(`codex_run: 原任务 ${job.job_id} 的范围冲突仍需用户回答，未启动 ${engineName(engine)}。请先向用户确认允许写入哪些新增路径。`);
             }
           }
           offset = history.next_offset ?? null;
@@ -3590,9 +3619,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           if (!args.acceptance.length) throw reject(`${tool}: ${previous.job_id} 的验收项已全部作为不可补回的历史记录结案，无需派单。`);
         }
       }
-      const checkAutomatic = () => {
-        if (guard.automaticSource && !automaticJobAllowed(exec.agent, guard.automaticSource)) {
+      const checkAutomatic = (starting = false) => {
+        if (!guard.automaticSource) return;
+        if (disposed) throw new Error('插件实例已卸载，不再自动派单。');
+        if (!automaticJobAllowed(exec.agent, guard.automaticSource)) {
           throw Object.assign(new Error('用户已停止这项任务，不自动派出核验或接替；需要时由规划端按用户要求明确派单。'), { code: 'USER_STOPPED' });
+        }
+        if (starting && exec[automaticVerification]) {
+          const preparation = preparingAutoVerifications.get(verificationOf);
+          if (preparation) preparation.attempted = true;
+          preparingAutoVerifications.delete(verificationOf);
         }
       };
       checkAutomatic();
@@ -3663,7 +3699,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(guard.fallbackOf ? { fallback_of: guard.fallbackOf } : {}),
           ...(routing ? { routing } : {}),
         }, { onQuotaCap: (info) => { quotaCap = info; }, onStartAttempted() {
-          checkAutomatic();
+          checkAutomatic(true);
           startAttempted = true;
           guard.onStartAttempted?.();
         } });
@@ -4481,6 +4517,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const dagTickQueues = new Map();
   const inPhase2Owners = new Set();
   const pendingTickOwners = new Set();
+  const quotaRetryEngine = message => /^DSH agy 账号池里没有可用账号.*(?:5 小时额度停用|冷却中或额度不足)/.test(message) ? 'gemini' : undefined;
 
   async function runDagTickLoop(owner, exec) {
     const dispatched = [];
@@ -4500,12 +4537,28 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (!dag || dag.status !== 'active') return { done: true, dag };
         const prevStatus = dag.status;
         recomputeDagStates(dag);
-        const readyNodes = dag.nodes.filter(n => n.state === 'ready' && !(n.retry_at > Date.now())).sort((a, b) => a.order - b.order);
+        const agent = resolveDagAgent(owner, exec);
+        const readyNodes = [];
+        for (const node of dag.nodes) {
+          if (node.state !== 'ready') continue;
+          if (node.retry_at > Date.now()) {
+            const waitingFor = node.quota_retry_engine ?? quotaRetryEngine(node.last_error);
+            if (!waitingFor) continue;
+            const engine = runEngine(node.spec, cfg);
+            const takeover = engine === 'codex' && codexQuota > Date.now() && !node.spec.engine && geminiTakeover(node.spec, { agent });
+            if (waitingFor === (takeover ? 'gemini' : engine)) continue;
+            delete node.retry_at;
+            delete node.quota_retry_engine;
+            node.blocked_reason = null;
+            node.last_error = null;
+          }
+          readyNodes.push(node);
+        }
+        readyNodes.sort((a, b) => a.order - b.order);
         if (!readyNodes.length) {
           if (dag.status !== prevStatus) dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
           return { done: true, dag };
         }
-        const agent = resolveDagAgent(owner, exec);
         // 防护 §4.2 #5：会话未加载时保持 ready，绝不标失败。
         if (!agent || !Array.isArray(agent?.session?.log)) {
           let changed = false;
@@ -4576,6 +4629,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         chosen.dispatch_token = dispatchToken;
         chosen.dispatch_attempt_at = Date.now();
         delete chosen.retry_at;
+        delete chosen.quota_retry_engine;
         chosen.blocked_reason = null;
         chosen.last_error = null;
         chosen.updated_at = Date.now();
@@ -4719,7 +4773,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (kind === 'capacity_or_lock') {
           node.state = 'ready';
           node.blocked_reason = 'capacity_or_lock';
-          if (dispatchError?.retryAt > Date.now()) node.retry_at = dispatchError.retryAt;
+          if (dispatchError?.retryAt > Date.now()) {
+            node.retry_at = dispatchError.retryAt;
+            node.quota_retry_engine = quotaRetryEngine(msg);
+          }
           dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
           return { continueLoop: Boolean(node.retry_at), dag };
         }
@@ -6345,19 +6402,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const plannerDecides = cfg.ownerDecisions === 'planner';
         const plan = prepareContinuation(source, args, source.context.owner, plannerDecides);
         const log = exec.agent.session?.log ?? [];
-        const needsReply = plan.ready && plan.blocking.questions.length > 0 &&
-          !plannerDecides && !canAnswer(log, source, owner);
-        if (!plan.ready || needsReply) return { ...source, continuation_ready: false, blocking: plan.blocking,
+        const refuse = (remaining_questions, next) => ({ ...source, continuation_ready: false, blocking: plan.blocking,
           ...(cfg.actionableReceipts && plan.blocking.questions.length ? { resubmit: continuationSubmission(source, args.answers) } : {}),
-          remaining_questions: needsReply ? plan.blocking.questions : plan.remaining_questions,
-          next: cfg.plannerAnswers && plan.blocking.questions.length ? plan.next + PLANNER_ANSWERS : needsReply
-            ? '原会话尚未收到这些问题产生后的用户回复。先向用户确认，等实际回答后再用 codex_continue 提交 answers。' : plan.next };
+          remaining_questions, next });
+        if (!plan.ready) return refuse(plan.remaining_questions,
+          cfg.plannerAnswers && plan.blocking.questions.length ? plan.next + PLANNER_ANSWERS : plan.next);
         const blockerIds = ownerBlockerIds([...(source.report?.blockers ?? []), ...plan.blocking.blockers]);
-        const resolves = resolvedBlockerIds(blockerIds, plan.continuation);
-        const response = plannerDecides && resolves.length ? answerText(log, source, owner).trim() : '';
-        const ownerAnswered = response && (plan.continuation.resolution.trim() === response ||
-          plan.continuation.answers.length && plan.continuation.answers.every(item => item.answer.trim() === response));
-        if (plannerDecides && resolves.length && !ownerAnswered) {
+        const { planner: resolves, ambiguous } = continuationDecisions(blockerIds, plan.continuation,
+          blockerIds.length ? answerText(log, source, owner) : '');
+        const unanswered = plan.blocking.questions.filter(({ id }) => ambiguous.includes(id) ||
+          (!plannerDecides && !cfg.plannerAnswers && resolves.includes(id)));
+        if (unanswered.length) return refuse(unanswered,
+          '缺少逐项对应的用户回复。请按问题编号在 answers 中分别填写用户原话，同一条回复不能重复用于多个问题。');
+        if (plannerDecides && resolves.length) {
           Object.assign(plan.continuation, { decided_by: 'planner', decision_basis: 'standing_authorization',
             decided_at: Date.now() / 1000, resolves });
         }
@@ -6375,8 +6432,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (args.fresh === true) delete plan.args.conversation_id;
         const thread = engine === 'codex' ? await continuationThread(plan, args, exec?.signal, source) : null;
         if (thread?.reason === 'mechanical_recheck') {
+          const constraints = plan.task.split(/(?<=[。；;！!])|\r?\n/u).filter(part =>
+            /禁止|严禁|不(?:得|许|要|可|能|准|允许|落盘|写|联网|外发)|勿|只读|仅限|(?:只|仅)允许|只能|必须|务必|\b(?:must|never|do not|read[- ]only)\b/iu.test(part));
           plan.args.task = [
-            `仅复核原任务 ${source.job_id} 的快照或改动归属，不得修改文件、重跑原任务或扩大授权。原任务的限制仍有效。`,
+            `仅复核原任务 ${source.job_id} 的快照或改动归属，不得修改文件、重跑原任务或扩大授权。只用已有证据，禁止落盘（含证据目录），证据不足标 blocked。原任务的限制仍有效。`,
+            ...constraints,
             `上轮报告（仅作证据线索）：${JSON.stringify(source.report)}`,
             `证据目录：${evidenceDirectory(source)}`,
             source.log_dir && `仅按需核对 ${source.log_dir}/result.json 的改动记录和 prompt.txt 的原始约束。`,
@@ -7357,14 +7417,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   async function listAllRunnerJobs(filter = {}, signal, { limit = 500, maxPages = 100 } = {}) {
-    const jobs = [];
+    const { jobs, append, matchesTotal } = runnerJobPages();
     let offset = 0;
     for (let page = 0; page < maxPages; page++) {
       const res = await conductor.list({ ...filter, limit, offset }, signal).catch(() => undefined);
       if (res?.error_kind || res?.status === 'failed' || !Array.isArray(res?.jobs)) return { ok: false, complete: false, jobs };
-      jobs.push(...res.jobs);
+      if ((res.offset != null && res.offset !== offset) || !append(res)) break;
       if (res.next_offset === undefined || res.next_offset === null) {
-        return { ok: true, complete: res.eof !== false && (res.total == null || res.total === jobs.length), jobs };
+        return { ok: true, complete: res.eof !== false && matchesTotal(), jobs };
       }
       const nextOffset = Number(res.next_offset);
       if (!res.jobs.length || nextOffset !== offset + res.jobs.length) {

@@ -2060,7 +2060,8 @@ test('a new write task cannot widen an overlapping pending scope before a real u
     status: prior.status, blocking: withReport(prior).blocking, finished_at: 10 };
   const registered = { type: 'job/registered', data: { kind: 'codex', owner: 'S1', jobId: 'bg1', label: 'Codex PARENT · test' } };
   const settled = { type: 'job/settled', data: { jobId: 'bg1' } };
-  const human = { type: 'user/message', at: 11_000, data: { source: { kind: 'user' } } };
+  const human = { type: 'user/message', at: 11_000, data: { source: { kind: 'user' },
+    content: [{ type: 'text', text: '同意新增 step.ps1。' }] } };
   const notice = { type: 'user/message', at: 11_000, data: { source: { kind: 'tool-jobs' } } };
   const expansion = ['candidate.vhdx', 'step.ps1'];
   for (const { cwd = prior.cwd, scope, events, denied } of [
@@ -2073,9 +2074,12 @@ test('a new write task cannot widen an overlapping pending scope before a real u
     { scope: ['candidate.vhdx'], events: [registered, settled], denied: false },
     { scope: expansion, events: [registered, settled, human], denied: false },
   ]) {
-    const h = harness({ config: { listResult: { jobs: [row] }, startResult: { job_id: 'J', status: 'completed' } } });
+    const h = harness({ config: { stateDir: mkdtempSync(path.join(localAppData, 'pending-scope-')),
+      listResult: { jobs: [row] }, startResult: { job_id: 'J', status: 'completed' } } });
     h.finals.PARENT = prior;
-    const pending = h.tools.codex_run.execute({ ...RUN, cwd, scope, write: true }, { agent: agentAt(cwd, events) });
+    const exec = { agent: agentAt(cwd, events) };
+    const opened = events.includes(human) && await h.tools.codex_intent.execute({ action: 'open', quote: '新增 step.ps1', tag: '新增step' }, exec);
+    const pending = h.tools.codex_run.execute({ ...RUN, cwd, scope, write: true, intent_id: opened.intent?.id }, exec);
     if (denied) await assert.rejects(pending, /PARENT.*范围冲突.*用户回答/);
     else assert.equal((await pending).job_id, 'J');
     assert.equal(h.calls.filter(argv => argv[0] === 'start').length, denied ? 0 : 1);
@@ -2240,7 +2244,8 @@ test('codex_continue requires a real reply after the report or review raised que
     assert.equal(denied.continuation_ready, false);
     assert.deepEqual(denied.remaining_questions.map(q => q.id), ['format', 'columns']);
     assert.equal(h.calls.filter(argv => argv[0] === 'start').length, 0);
-    const replied = { agent: agentAt('/work/current', [...log, { ...human, time: 13_000 }]) };
+    const replied = { agent: agentAt('/work/current', [...log, { ...human, time: 13_000,
+      data: { ...human.data, content: [{ type: 'text', text: '保留旧格式\n保留旧列' }] } }]) };
     assert.equal((await h.tools.codex_continue.execute(args, replied)).job_id, 'CHILD');
     assert.equal(h.calls.filter(argv => argv[0] === 'start').length, 1);
     assert.equal(JSON.parse(h.requests.find(({ argv }) => argv[0] === 'start').stdin).context.continuation.decided_by, undefined);
@@ -9457,6 +9462,23 @@ test('R3 catch-up will not verify from an explicitly incomplete last page', asyn
   await settleAutoVerify();
   assert.equal(fixture.starts.length, 0);
 });
+
+for (const drift of ['duplicate', 'total']) {
+  test(`P1/R3 catch-up skips histories with a moving page (${drift})`, async context => {
+    const fixture = autoVerifyFixture(context);
+    const first = fixture.completed('EXISTING');
+    const second = drift === 'duplicate' ? first : fixture.completed('SECOND');
+    let pages = 0;
+    fixture.load({ listResult: argv => {
+      if (!argv.includes('--started-between')) return { jobs: [], total: 0 };
+      if (++pages === 1) return { jobs: [first], total: drift === 'total' ? 3 : 2, next_offset: 1 };
+      return { jobs: [second], total: 2, eof: true };
+    } });
+    await settleAutoVerify();
+    assert.equal(pages, 2);
+    assert.equal(fixture.starts.length, 0);
+  });
+}
 
 test('Q8 catch-up skips a quota refusal until the recorded reset', async (context) => {
   const fixture = autoVerifyFixture(context);

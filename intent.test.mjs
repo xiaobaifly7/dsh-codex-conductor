@@ -13,6 +13,7 @@ import {
   computeIntentState,
   computeAllIntentStates,
   buildSessionIntents,
+  listRunnerJobs,
   listSessionJobsAll,
   intentEchoLine,
 } from './intent.mjs';
@@ -30,6 +31,41 @@ test('P1 overview shares one runner query across 3247 jobs and follows larger hi
     } }, 'session-a', ['session-b'], undefined, true);
     assert.deepEqual(calls, size > 5000 ? [0, 5000] : [0]);
     assert.equal(result.length, size);
+  }
+});
+
+test('P1/R3 concurrent insert cannot turn a failed intent into done', async context => {
+  const root = makeTempDir();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const intentStore = createIntentStore(root);
+  intentStore.open('owner', { utterance: { u: 1, text: 'fixture' } });
+  const jobs = Array.from({ length: 5001 }, (_, index) => ({
+    job_id: `job-${index}`, status: 'completed', verification_status: 'verified',
+    context: { owner: 'owner', intent_id: 'I1', write: true },
+  }));
+  const conductor = { async list({ offset, limit }) {
+    const total = jobs.length;
+    const page = { jobs: jobs.slice(offset, offset + limit), offset, total, next_offset: offset + limit, eof: offset + limit >= total };
+    if (!offset && total === 5001) jobs.unshift({ job_id: 'latest', status: 'failed', context: jobs[0].context });
+    return page;
+  } };
+  const snapshot = () => buildSessionIntents({ stateDirectory: root, dshHome: root, sessionId: 'owner', intentStore, conductor });
+  const moving = await snapshot();
+  assert.equal(moving.intents[0].state, 'unknown');
+  assert.equal(moving.runner_complete, false);
+  const stable = await snapshot();
+  assert.equal(stable.intents[0].state, 'blocked');
+  assert.equal(stable.runner_complete, true);
+});
+
+test('P1/R3 duplicate IDs and changing totals each invalidate a page', async () => {
+  for (const duplicate of [true, false]) {
+    const list = async ({ offset }) => offset
+      ? { jobs: [{ job_id: duplicate ? 'first' : 'second' }], total: 2, eof: true }
+      : { jobs: [{ job_id: 'first' }], total: duplicate ? 2 : 3, eof: false, next_offset: 1 };
+    const { jobs, complete } = await listRunnerJobs({ list }, {});
+    assert.equal(complete, false);
+    assert.equal(jobs.length, new Set(jobs.map(job => job.job_id)).size);
   }
 });
 import { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview } from './purpose.mjs';

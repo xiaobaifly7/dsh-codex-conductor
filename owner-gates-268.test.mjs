@@ -11,7 +11,7 @@ import { createAliases, lastSuccessor } from './handover.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'conductor-owner-gates-268-'));
 process.env.LOCALAPPDATA = root;
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }));
 const stateDir = () => fs.mkdtempSync(path.join(root, 'state-'));
 const agent = id => ({ id, status: 'idle', session: { header: { cwd: root }, log: [] } });
 const report = { summary: 'ok', criteria: [{ criterion: 'result complete', status: 'met', evidence: 'fixture' }],

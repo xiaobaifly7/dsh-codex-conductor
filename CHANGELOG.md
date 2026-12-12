@@ -4,10 +4,10 @@
 
 `0.9.274` 派单、用量、恢复和总览优化
 
-- P1 总览按属主合并查询，每页最多 5,000 条。3,247 条作业一次取完，更长历史继续分页。
+- P1 总览按属主合并查询，每页最多 5,000 条。3,247 条作业一次取完，更长历史继续分页。跨页 ID 重复或总数变化时，目的状态待确认，暂缓自动补验。
 - Q1 派单、批量派单和验收参数给出 JSON 数组示例，字符串误传时只纠错，不启动作业。
 - Q2 首次退回完整验收模板。同一会话、任务、报告和错误再次出现时，只列纠错项和未填字段。验收规则不变。
-- Q3 混合引擎和续接链按实际线程汇总，跨组只计一次最新可靠累计用量。保留原任务分组和用量未知标记。
+- Q3 混合引擎和续接链按实际计费线程去重。计数回退或子单用量未知时保留已知下限并标记不完整，已知用量仍计入会话上限。
 - Q4 没有可用 Gemini 账号时，即使设置固定并发上限，也不再提示还有空闲名额。
 - T1 规划按独立成果、依赖和写入范围拆单。相同交付和验收范围合为一单，减少重复指令。
 - U1 面板按实际执行和核验路由分别显示引擎、模型、推理档位与速度，历史任务以记录为准。
@@ -15,16 +15,16 @@
 - Q6 核验任务只展开一次必验项和报告自标缺口，沿用原编号，抽查覆盖其余内容。
 - R1 保留槽位的文件样本不变时也更新总数。相同的自动合并阻塞缩短提示，手动合并保留完整收尾办法。不会自动清理有改动的现场。
 - Q7 记录能归属到本次尝试的失败用量，实时台账和回填统一识别缓存及推理字段。缺失用量保持未知。
-- Q8 根据冷却和各额度窗口的已知恢复时间延后 DAG 调度及自动补验。热加载不继承旧路由的失败等待，保留在途和成功派单防重。未知恢复时间不猜测。
+- Q8 根据冷却和各额度窗口的已知恢复时间延后 DAG 调度及自动补验。切换执行引擎时解除原引擎的额度等待，保留同路由及其他原因的等待。实例卸载后停止尚未发出的自动核验，已发出的请求继续防重。
 - R2 热加载续接时，读取超时和确定未提交的请求留待下次重载核对。结果不明的请求保留防重标记，不直接重发。
 - P2 一次总览共享投影和工作区、槽位、合并状态及解冲突快照，下一次请求重新取数。
 - P3 补验扫描使用 `list --verification-scan`，只传判断所需状态、时间和关联字段。列表不完整时暂缓补派。
 - T2 明确自动核验、手动补派及暂停的优先级。证据按授权留存，报告引用可核对位置，明确禁止落盘时也不写证据目录。
-- T3 规划提示词可用 `conductor:writing` 注释对隔离写作要求。明确的纯代码任务跳过，混合任务和不确定场景保留。
+- T3 规划提示词可用 `conductor:writing` 注释对隔离写作要求。逐段确认是纯代码任务才跳过，含交付报告、客户邮件等写作的混合任务和不确定场景保留。
 - U2 面板兼容 `autoVerify` 标量及分行对象，只编辑 `mode`，保留风险分级、抽样和注释。暂停时禁用该设置。
 - U3 面板和文档说明首次执行与重试共享任务总超时。达到共用上限或等待写锁时提示实际目标引擎。
 - P4 面板使用状态接口返回的设置，提示词和写作记录按文件变化刷新。保留手动刷新、自检和未保存草稿。
-- M1 两个重载等待测试改用受控时间推进，保留超时、等待和触发次数断言。
+- M1 两个重载等待测试改用受控时间推进，保留超时、等待和触发次数断言。`owner-gates` 在 Windows 临时目录短暂被占用时有限次重试清理。
 - P5 没有暂存通知时跳过宿主任务枚举。执行锁定 Codex 时省去 Gemini 空闲名额查询。
 - Q9 仅在原提交、实际核验槽位和范围相符时记录可复用版本。缺少提交、工作树有改动或查询失败时记录原因，不放宽核验。
 - Q10 `gemini_write` 按次记录用量，覆盖重写、失败和草稿复用，面板注明部分未知。会话标识冲突的用量不计。跳过插件无法可靠归属的子代理、外部翻译和预热计费，未改外部服务。
@@ -35,18 +35,19 @@
 - P6 验收模板缓存只保留最近 64 条摘要。淘汰后重新展示完整模板，不淘汰用户停止和在途派单依据。
 - M3 删除三个未被引用的内部 DAG 查询函数。Node 测试按根目录文件名发现，包含 `test.mjs`。
 - M4 运行时、面板与配置校验共用自动核验模式和默认值，路由显示复用实际派单规则。未批量重写其他配置或迁移现有配置文件。
-- N1 只扣除有唯一归属证据且本单没有写入的并发改动。保留归属不明、自己越界和展示上限以外的越界记录，不自动改写验收结论。暂停核验时合并提示按执行报告验收。
+- N1 只扣除有唯一归属证据且本单没有写入的并发改动。其他作业的旧补丁、无时间证据的事件和补丁后的覆写不能豁免越界。保留展示上限以外的越界记录。暂停核验时合并提示按执行报告验收。
 - N2 在派单和续接前核对测试所需的临时写入目录、`scope`、`writable_roots` 和回环监听限制。冲突时说明缺口，不自动放宽权限。
-- N3 Codex 续接按 `usage` 记录本轮增量，`thread_usage` 保存线程累计。`dispatch_stats` 在按时间筛选前换算旧记录，缺少可信基线时标为未知。
-- N4 只重算快照或核对改动归属的返工可开新线程，带原报告、证据位置和复核要求。保留原授权、验收条件与父单关联，回答阻塞问题和混合返工仍按原续接规则处理。
+- N3 Codex 续接按 `usage` 记录本轮增量，`thread_usage` 保存线程累计。只读重试另开线程时用 `usage_thread_id` 区分计费和续接。`dispatch_stats` 在时间筛选前按累计值重算分批回填的后继增量，缺少可信基线时标为未知。
+- N4 仅重算快照或核对改动归属时可开短线程，保留原报告、证据位置、禁止落盘等具体约束、验收条件与父单关联。混有改代码、补测试等工作时继续使用完整上下文。
 - N5 大段命令输出按授权留存原始证据，只把相关行、计数和失败摘要带入上下文，保留命令退出码和禁止落盘限制。
 - N6 启动 runner 前核对任务书和验收引用的输入。对明确引用的忽略文件准备独立副本，其余缺失输入列出相对路径，退回规划方并释放未启动的槽位。
 - A1 交付归属（复审 1、2、3、4、13、14）对照开工时的 Git 状态和未截断的本轮变动记录。只改忽略规则、开工前已有的文件、未归属写入均不自动带入。获准修改的旧稿可照常提交。旧未跟踪文件原地保留，正常提交和空作业不再被这些旧文件拦住。`scope` 留空按 `cwd` 计算，可写根和新建链接不能扩大范围。
 - A1 合并（复审 5、6、7、8、9、15、16）逐笔核对待合入历史和解冲突索引，按可信源和主线的合并树扣除已有变更。核对与合并使用同一个提交。共享会话只认唯一归属且成功验收的提交，保留本单实际提交清单和观察到的分支头。
 - A1 原件保护（复审 10、11、12）取消共享硬链接和目录联接，按需复制被忽略的输入。仅交付有本轮新建证据的授权文件，不覆盖原件。解冲突失败不再全目录清理。保留历史分支和无法确认归属的文件。
 - A1 回执（复审 17）保留具体原因、总数和最多 50 个样本。重复提示收短，空作业不声称已保留提交，内部交付清单不进入模型回执。
-- A2 逐项确认绑定作业号、验收项或报告行，区分确认已满足与接受未满足。普通跟进消息不再作为确认依据，台账分开记录用户和规划端的决定。
-- A3 区分整体拒绝、部分拒绝和无末答过滤。保留有效报告的原始状态与实际命令数，标明未验收，不自动提交或通过。
+- A1 自动交付核对本单命令和成功文件工具事件。快照中的不明改动保留供检查，不随本单提交或搬回。零命令的合法补丁照常交付。
+- A2 逐项确认绑定作业号、验收项或报告行，区分确认已满足与接受未满足。扩大待确认的写入范围须有对应路径的明确授权。混合回答只把规划端实际决定的阻塞项写入代决台账。
+- A3 区分整体拒绝、部分拒绝和无末答过滤。独立的环境障碍说明不会掩盖明确拒绝。保留有效报告的原始状态与实际命令数，标明未验收，不自动提交或通过。
 - A4 核验暂停时，复核报错、待收尾、下游和失败提示只提供当前可用的操作。证据要求不变。
 - A5 按报告验收的摘要、详情和回执统一标注核验暂停及记录人。独立核验仍显示核验人。
 - A6 DG1 保留分句边界，区分字段清单、输出统计、摘要和全文。旧内置规则在内存中适配，保留磁盘文件及自定义规则。
@@ -593,15 +594,15 @@
 ## English
 
 `0.9.274` Dispatch, accounting, recovery and workspace overview
-- Stage only evidenced changes within the original scope. Edits to existing untracked files remain deliverable. Preserve untouched inputs and unrelated files. Audit individual commits, merge resolutions and shared-job ownership, then merge the inspected SHA. Report the reason and total on subsequent attempts.
-- Tie acceptance to explicit job and item decisions. Preserve partial results and command counts when an executor declines a request. Distinguish report-based reviews during a pause and omit unavailable actions.
+- Stage changes supported by the job's commands or successful file edits within the original scope. Patch-only jobs and edits to existing untracked files remain deliverable. Preserve unrelated changes. Audit individual commits, merge resolutions and shared-job ownership, then merge the inspected SHA. Report the reason and total on subsequent attempts.
+- Require explicit path approval for pending scope expansions and attribute mixed answers per blocker. A separate environmental issue no longer hides a partial refusal. Preserve partial results and command counts. Distinguish report-based reviews during a pause and omit unavailable actions.
 - DG1 distinguishes summaries and field lists from raw output. Optional `verifyModel` and `verifyEffort` overrides apply only to Codex verification jobs.
 - Copy explicitly requested ignored files independently and report unavailable inputs before execution. Only confirmed new outputs may be delivered. Preserve originals and unrelated files during cleanup.
-- Scope checks exclude changes attributed to a single peer with supporting evidence. Dispatch checks temporary writes and loopback listeners against the effective permissions. Mechanical scope rechecks can start with a short evidence brief, and large command outputs stay in authorized evidence storage.
-- Resumed Codex jobs report per-turn deltas and retain cumulative thread counters. The statistics tool converts legacy totals before filtering by time and leaves uncertain deltas unknown.
-- The overview shares request-local snapshots, pages through full histories and marks incomplete results. Verification scans use a compact runner response. Review corrections and recurring merge blockers use shorter follow-ups.
+- Scope checks exclude only confirmed peer edits and keep later overwrites visible. Dispatch checks temporary writes and loopback listeners against the effective permissions. Mechanical rechecks retain explicit task restrictions. Mixed requests retain the full instructions and applicable writing rules. Large command outputs stay in authorized evidence storage.
+- Resumed Codex jobs retain cumulative counters and per-turn deltas. Fresh retries bill the actual thread. Session limits retain known usage when a counter falls or a child job has unknown cost. Statistics adjust subsequent backfilled deltas before filtering by time.
+- The overview shares request-local snapshots and marks duplicate IDs or shifting page totals as incomplete. Automatic verification waits for a consistent scan. Review corrections and recurring merge blockers use shorter follow-ups.
 - Usage reports distinguish per-attempt and cumulative counters across retries and threads. Writing history includes known attempt costs. Failed jobs keep completed command counts. Lock timing excludes snapshot preparation for new jobs.
-- Reload recovery retains known unsent requests and avoids replaying ambiguous submissions. Verification reuse checks the actual slot. The pause switch still takes precedence over automatic, catch-up and manual verification.
+- Reload recovery retains known unsent requests and avoids replaying ambiguous submissions. Unloading stops pending automatic verification before dispatch and preserves in-flight deduplication. DAG recovery releases quota waits tied to a previous engine. Verification reuse checks the actual slot. The pause switch still takes precedence over automatic, catch-up and manual verification.
 - The panel reflects effective routes and preserves nested verification settings. Unchanged prompt files and history no longer need a full transfer on every refresh. The entry module delegates to seven helpers while retaining the public API.
 - External translation, warm-up and subagent billing remain outside the available accounting data. No changes to account pools, routing defaults, task deadlines or lock ownership.
 

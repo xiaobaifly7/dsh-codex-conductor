@@ -982,6 +982,7 @@ export function applyResumeDag(dag, nodeIds = null, { now = Date.now() } = {}) {
   for (const node of targets) {
     if (node.state === 'ready' && node.retry_at) {
       delete node.retry_at;
+      delete node.quota_retry_engine;
       resumed.push(node.id);
       continue;
     }
