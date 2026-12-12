@@ -7814,6 +7814,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         repo, root: cfg.worktree.root, convBranch: convEntry.branch,
         ...(baseCommit ? { baseCommit } : {}),
         jobBranch: preferredBranch, existingSlots, reuseSlot, expectedOwner,
+        continuationJob: parent && continuation && !routing?.auto_resolve ? (mayDeliver(parent) ? parent : null) : undefined,
         checkoutExistingBranch, deferSync: true, ownerStateDir: stateDirectory ?? '', _logger: ctx.logger,
       });
       if (acq.cross_volume_warning) ctx.logger?.warn?.(`[codex-conductor] ${acq.cross_volume_warning}`);
@@ -7843,6 +7844,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         worktree_job_id: wjId,
         branch: acq.branch,
         base: acq.base,
+        inherited_commits: acq.inherited_commits,
         commit: reuseSlot?.commit ?? null,
         worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
         copy_paths: reuseSlot?.copy_paths ?? [],
@@ -7974,6 +7976,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   const IDLE_SLOT_RESET_FIELDS = {
     owner: null, previous_owner: null, worktree_job_id: null, job_id: null, retained_job_id: null, branch: null,
+    inherited_commits: undefined,
     worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
     copy_paths: [],
     intent_id: null, intent_branch: null,
@@ -8076,6 +8079,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       if (res?.status === 'merged') {
         const slotSessionId = resolveSlotSessionId(slot) || jobValue?.context?.owner || null;
+        for (const prior of slot.inherited_commits ?? []) {
+          recordIntentCommits(slot.repo, prior.commits, {
+            job_id: prior.job_id, intent_id: target.intentId, intent_branch: target.intentBranch, session_id: slotSessionId,
+          });
+        }
         if (sourceJobId && Array.isArray(res.source_merged_commits) && res.source_merged_commits.length) {
           recordIntentCommits(slot.repo, res.source_merged_commits, {
             job_id: sourceJobId,

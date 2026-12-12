@@ -181,10 +181,12 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       if (onList) await onList({ argv, jobs });
       const ownerIdx = argv.indexOf('--owner');
       const owner = ownerIdx >= 0 ? argv[ownerIdx + 1] : null;
+      const parentIdx = argv.indexOf('--parent-job');
       const statusIdx = argv.indexOf('--status');
       const statusFilter = statusIdx >= 0 ? argv[statusIdx + 1] : null;
       const list = [...jobs.values()].filter((j) =>
         (!owner || j.context?.owner === owner) &&
+        (parentIdx < 0 || j.parent_job_id === argv[parentIdx + 1]) &&
         (!statusFilter || (j.execution_status ?? j.status) === statusFilter));
       return { status: 'completed', jobs: list.map(toListedJob), total: list.length, next_offset: null, eof: true };
     }
@@ -290,6 +292,58 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       writeFileSync(f, JSON.stringify(data, null, 2));
     },
   };
+}
+
+for (const mismatch of [false, true]) {
+  test(`retained continuation c23140: ${mismatch ? 'reject a mismatched parent delivery' : 'start at the verified parent commit and keep both owners'}`, async () => {
+    const { repo, stateDir, wtRoot } = createTempRepo(`retained-parent-${mismatch}`);
+    const quote = '分两轮生成报告并修订结果';
+    const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-aca019ab-retained', log: [userEvent(quote)] });
+    const invoke = (name, args) => harness.tools.get(name).execute(args, harness.exec);
+    await invoke('codex_intent', { action: 'open', quote, tag: '生成报告' });
+    const started = await invoke('codex_run', { task: quote, acceptance: ['报告包含修订结果'], intent_id: 'I1',
+      cwd: repo, write: true, scope: ['src', 'reports'] });
+    const parent = harness.jobs.get(started.job_id);
+    const { cwd, context: { routing } } = parent;
+    mkdirSync(path.join(cwd, 'reports'));
+    writeFileSync(path.join(cwd, 'reports', 'first.txt'), 'first\n');
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'edited\n');
+    const tip = commitAll(cwd, 'first delivery');
+    Object.assign(parent, { status: 'completed', execution_status: 'completed', sandbox: 'workspace-write',
+      worktree_commit: tip, worktree_head: tip, report_status: 'valid', out_of_scope: [],
+      files_changed: [{ path: 'reports/first.txt', change: 'added' }, { path: 'src/a.txt', change: 'modified' }],
+      worktree_delivery_paths: [mismatch ? 'reports/wrong.txt' : 'reports/first.txt'] });
+    parent.structured = parent.report;
+    parent.structured.criteria[0].status = 'not_met';
+    const registry = harness.readJobWorktrees();
+    const slot = Object.values(registry.slots)[0];
+    Object.assign(slot, { status: 'merge_blocked', retained_reason: 'job_dirty', commit: tip, worktree_head: tip,
+      worktree_delivery_paths: parent.worktree_delivery_paths });
+    writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify(registry));
+    const resume = () => invoke('codex_continue', { job_id: parent.job_id, resolution: '保留首轮报告，补齐修订结果' });
+    if (mismatch) {
+      await assert.rejects(resume, /前单交付/);
+      assert.equal(harness.jobs.size, 1);
+      assert.equal(Object.values(harness.readJobWorktrees().slots)[0].owner, slot.owner);
+      assert.equal(git(repo, 'rev-parse', routing.worktree_intent_branch).trim(), routing.worktree_base);
+      return;
+    }
+    const child = harness.jobs.get((await resume()).job_id);
+    assert.equal(harness.jobs.size, 2);
+    assert.equal(child.parent_job_id, parent.job_id);
+    assert.equal(child.cwd, cwd);
+    assert.equal(child.context.routing.worktree_base, tip);
+    assert.equal(child.context.routing.supersedes_job_id, parent.job_id);
+    writeFileSync(path.join(cwd, 'reports', 'second.txt'), 'second\n');
+    const next = commitAll(cwd, 'second delivery');
+    Object.assign(child, { status: 'completed', execution_status: 'completed', worktree_head: next, worktree_commit: next,
+      files_changed: [{ path: 'reports/second.txt', change: 'added' }], worktree_delivery_paths: ['reports/second.txt'] });
+    await invoke('codex_status', { job_id: child.job_id, wait_seconds: 0 });
+    assert.equal(git(repo, 'rev-parse', routing.worktree_intent_branch).trim(), next);
+    const { commits } = harness.readIntentCommits().repos[realPathKey(repo)];
+    assert.equal(commits[tip].job_id, parent.job_id);
+    assert.equal(commits[next].job_id, child.job_id);
+  });
 }
 
 test('intent-merge #1: intent A verified auto-merges into main while intent B is needs_changes; main excludes B until B is fixed and verified', async () => {

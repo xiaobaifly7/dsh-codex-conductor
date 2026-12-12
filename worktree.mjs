@@ -2921,11 +2921,58 @@ async function uniqueJobBranch(repo, preferred) {
 
 const REUSABLE_RETAINED_STATUSES = new Set(['conflict', 'retained', 'merge_blocked', 'merge_error']);
 
+async function retainedDeliveryCommits(slot, parent, head) {
+  const routing = parent.context?.routing ?? {};
+  if (!parent.job_id || parent.job_id !== slot.job_id || routing.worktree_job_id !== slot.owner ||
+      parent.context?.write !== true || parent.context.owner !== slot.session_owner || isOrphanRegisteredSlot(slot) ||
+      routing.worktree_branch !== slot.branch || routing.worktree_base !== slot.base || !HEX_OID_RE.test(slot.base) ||
+      (routing.worktree_intent_branch || null) !== (slot.intent_branch || null) ||
+      pathKey(routing.worktree_path) !== pathKey(slot.path) || pathKey(routing.worktree_repo) !== pathKey(slot.repo) ||
+      parent.worktree_commit !== head || slot.commit !== head || parent.worktree_head !== head || slot.worktree_head !== head ||
+      parent.out_of_scope?.length || !Array.isArray(parent.worktree_delivery_paths) || !Array.isArray(parent.files_changed)) return null;
+  const allowed = resolveJobScope(slot.repo, { worktreePath: slot.path, convPath: slot.conv_path,
+    cwd: parent.cwd, scope: parent.scope_paths?.length ? parent.scope_paths : parent.scope });
+  const delivered = new Set(parent.worktree_delivery_paths.map(file => relKey(ignoredRelativePath(file))));
+  if (slot.worktree_delivery_paths && (slot.worktree_delivery_paths.length !== delivered.size ||
+      slot.worktree_delivery_paths.some(file => !delivered.has(relKey(file))))) return null;
+  const reported = new Map(parent.files_changed.map(item => [
+    relKey(path.relative(slot.path, path.resolve(toLocalPath(parent.cwd), toLocalPath(item.path)))), item.change,
+  ]));
+  const additions = new Set();
+  const history = await git(slot.repo, ['rev-list', '--parents', `${slot.base}..${head}`]);
+  const commits = [];
+  let expected = head;
+  for (const line of history.trim().split('\n')) {
+    const [commit, previous, other] = line.split(' ');
+    if (commit !== expected || !previous || other) return null;
+    const changes = entries(await git(slot.repo, ['diff-tree', '-r', '--name-status', '--no-renames', '-z', previous, commit, '--']));
+    for (let index = 0; index < changes.length; index += 2) {
+      const kind = changes[index];
+      const file = relKey(changes[index + 1]);
+      if (!matchesAnySubpath(file, allowed) && (kind === 'D' || !allowed.includes('.'))) return null;
+      if (kind === 'A') {
+        if (!delivered.has(file) && reported.get(file) !== 'modified') return null;
+        additions.add(file);
+      } else if (!reported.has(file)) return null;
+    }
+    commits.push(commit);
+    expected = previous;
+  }
+  if (expected !== slot.base) return null;
+  const extra = [...delivered].filter(file => !additions.has(file));
+  if (extra.length) {
+    if (extra.some(file => !reported.has(file) || (!allowed.includes('.') && !matchesAnySubpath(file, allowed)))) return null;
+    const ignored = await gitRun(slot.path, ['check-ignore', '-z', '--stdin'], { input: extra.join('\0') + '\0' });
+    if (ignored.code !== 0 || entries(ignored.stdout).length !== extra.length) return null;
+  }
+  return commits;
+}
+
 // 分配一个物理槽位（热复用 LRU idle 槽位，或冷建 _j/<n>）。应在 withRepoLock(repo) 内调用；
 // 若传 deferSync: true，调用方在释放 repo 锁后单独对独占槽位调用 syncIgnored。
 export async function acquireJobWorktree({
   repo, root, convBranch, baseCommit, jobBranch, existingSlots = [],
-  reuseSlot = null, expectedOwner = undefined, checkoutExistingBranch = false, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
+  reuseSlot = null, expectedOwner = undefined, continuationJob, checkoutExistingBranch = false, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
   ownerStateDir = '', _logger = null,
   _gitRun = gitRun,
 }) {
@@ -2949,12 +2996,21 @@ export async function acquireJobWorktree({
     const head = (await git(current.path, ['rev-parse', 'HEAD'])).trim();
     const branch = current.branch;
     if (!await onRegisteredBranch(current.path, branch)) throw new Error(`保留槽位 ${current.slot_id} 未签出登记分支 ${branch}，拒绝复用`);
+    let inherited = current.inherited_commits ?? [];
+    let base = current.base || head;
+    if (continuationJob !== undefined && (head !== current.base || continuationJob?.worktree_commit)) {
+      const commits = continuationJob && await retainedDeliveryCommits(current, continuationJob, head);
+      if (!commits) throw new Error(`保留槽位 ${current.slot_id} 的前单交付提交、清单或授权范围不符，未启动续接，需人工复核`);
+      inherited = [...inherited, { job_id: continuationJob.job_id, commits }];
+      base = head;
+    }
     if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
     return {
       slot_id: current.slot_id,
       path: current.path,
       branch,
-      base: current.base || head,
+      base,
+      inherited_commits: inherited,
       reused: true,
       reused_retained: true,
       links: current.links ?? [],

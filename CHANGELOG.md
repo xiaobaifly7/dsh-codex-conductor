@@ -7,6 +7,7 @@
 - 自动解冲突完成后，核对源槽位的分支、提交、冲突索引、工作区内容和核验占用。手工稿及无法核实的现场留在原槽位。
 - 写单和核验借用空闲槽位前检查忽略文件，取消切换后的整树清理。超时、取消或待人工复核的产物留在槽位，后续对账也不搬回原仓。
 - runner 在开工和提交前复核登记分支及提交。会话和目的合并锁定目标引用及原提交，确认目标更新后才报告成功和清理来源。
+- 原地续接时，对照槽位登记、前单交付清单和授权范围逐笔核对历史。核对通过后从前单交付提交继续，并保留每笔提交的作业归属。若证据不符，插件会在派单前提示人工复核，原槽位保持不变。
 - WSL 核对短名对应的文件，POSIX 核对文件身份。保留写入后被移除的链接的越界证据，核对快照跳过目录中已跟踪文件的删除和命令改动。
 - 同一状态目录的实例共享启动占位、暂存通知和发送队列。旧实例卸载后不能覆盖或撤销新面板保存的设置。
 - 作业和评审账本在残缺末行后另起一行。写入失败会告警并标记待补记，补记成功前保留作业目录。
@@ -607,6 +608,7 @@
 `0.9.274.1` Delivery and persistent records
 - Preserve manual conflict drafts and late ignored files. Leave incomplete or unconfirmed outputs in their original slots during settlement and reconciliation.
 - Check the registered branch before work and before committing. Bind main updates to the expected branch and revision, then verify the result before removing the source.
+- Resume a retained slot at the previous delivery commit after checking its history against the registered slot, delivery manifest and scope. Preserve commit attribution and stop before dispatch if the evidence disagrees.
 - Check short names on WSL and file identity on POSIX. Retain evidence of writes through removed links and account for tracked changes in directories omitted from snapshots.
 - Keep slot reservations, held notices and send order across reloads. Prevent a disposed panel from overwriting newer settings.
 - Separate ledger entries from truncated tails. Report failed appends and preserve job records until pending entries can be written.
