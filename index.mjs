@@ -2183,6 +2183,8 @@ export function riskTierSampled(jobId, sampleRate) {
 }
 
 const hostRunnerStates = globalThis[Symbol.for('dsh-codex-conductor.runnerStates')] ??= new Map();
+const AUTO_VERIFY_BATCH = 2;
+const UNLOADED_VERIFY_TTL_MS = 7 * 86_400_000;
 const automaticVerification = Symbol('automaticVerification');
 const verifyMetaSymbol = Symbol('verifyMeta');
 const verifyContinueHint = (jobId) =>
@@ -3837,7 +3839,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   const jobService = ctx.get?.('jobs');
   const runnerKey = JSON.stringify([stateDirectory, cfg.runnerMode, cfg.distro, cfg.runner, cfg.runnerHome, cfg.codexHome]);
-  const runnerState = hostRunnerStates.get(runnerKey) ?? { starts: new Map(), watches: new Map(), scans: new Map() };
+  const runnerState = hostRunnerStates.get(runnerKey) ?? { starts: new Map(), watches: new Map(), scans: new Map(), admissions: new Set() };
   hostRunnerStates.set(runnerKey, runnerState);
   const { starts: verificationStarts, watches: activeWatches, scans: lastAutoVerifyScan } = runnerState;
   const previous = hostVerifications.get(jobService);
@@ -3896,7 +3898,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   // 热重载后，旧实例里等任务结果的循环还在。它若自己派核验或接替，就按过时的配置派单：2026-11-22 配置改回 Neon Medium 后，
-  // 旧实例仍按 High 自动派了一单核验。卸载后不再自动派单，核验由新实例的补扫（加载时和各会话下一次调用工具时）接上。
+  // 旧实例仍按 High 自动派了一单核验。卸载后不再自动派单。
   let disposed = false;
   const persistScanAbort = new AbortController();
   ctx.effect?.(() => {
@@ -3924,32 +3926,43 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const retryQueue = new Set();
   let retryingVerifications = false;
   async function retryVerifications(matches) {
-    if (disposed || cfg.autoVerify.mode === 'off') return;
+    if (disposed || cfg.autoVerify.mode === 'off') return 0;
     for (const entry of waitingVerifications.values()) {
       if (matches(entry)) retryQueue.add(entry.job_id);
     }
-    if (retryingVerifications) return;
+    if (retryingVerifications) return 0;
     retryingVerifications = true;
+    let started = 0;
     try {
       for (const id of retryQueue) {
-        if (disposed) break;
+        if (disposed || started >= AUTO_VERIFY_BATCH) break;
         const entry = waitingVerifications.get(id);
         try {
           if (!entry) continue;
           const owner = lastSuccessor(aliases, entry.owner) ?? entry.owner;
-          const agent = ctx.get?.('agents')?.get?.(owner);
-          if (!Array.isArray(agent?.session?.log)) continue;
           const source = await conductor.waitJob(id, 0);
           if (disposed) break;
-          if (source.error_kind === 'unknown_job') {
+          const agent = ctx.get?.('agents')?.get?.(owner);
+          const unloaded = !Array.isArray(agent?.session?.log);
+          if (source.error_kind === 'unknown_job' || (unloaded && Date.now() - entry.waiting_since >= UNLOADED_VERIFY_TTL_MS)) {
             recordVerificationWait(id);
+            ctx.logger?.info?.(`[codex-conductor] auto_verify_removed ${JSON.stringify({
+              job_id: id, reason: source.error_kind === 'unknown_job' ? 'unknown_job' : 'owner_unloaded_expired',
+            })}`);
+            continue;
+          }
+          if (unloaded) {
+            recordVerificationWait(id, owner, 'owner_unloaded');
             continue;
           }
           if (unknownState(source) || source.status === 'running') {
             recordVerificationWait(id, owner, 'status_unavailable');
             continue;
           }
-          if (owns(owner, source.context?.owner)) await withAutoVerification(withReport(source), { agent }, { catchup: true });
+          if (owns(owner, source.context?.owner)) {
+            const result = await withAutoVerification(withReport(source), { agent }, { catchup: true });
+            if (result.auto_verify?.job_id) started++;
+          }
           if (waitingVerifications.get(id) === entry) recordVerificationWait(id);
         } catch (error) {
           autoVerifyWarning(error);
@@ -3957,6 +3970,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         } finally { retryQueue.delete(id); }
       }
     } finally { retryingVerifications = false; }
+    return started;
   }
   const autoVerifyCommonBase = (value) => Boolean(value.job_id && value.context?.owner && !value.context.verification_of &&
     (value.execution_status ?? value.status) === 'completed' &&
@@ -4445,7 +4459,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const page = await conductor.list({ job_ids: [...snapshot.keys()], limit: 100 });
       if (disposed || !Array.isArray(page.jobs) || page.error_kind) return;
       const terminal = job => !cancelUnconfirmed(job) && !job.residual_codex_pid && !job.residual_provider_pid &&
-        (job.execution_status ?? job.status) === job.status;
+        ((job.execution_status ?? job.status) === job.status ||
+          (job.error_kind === 'schema_invalid' && job.status === 'failed' && job.execution_status === 'completed'));
       await Promise.all(page.jobs.filter(terminal).map(async row => {
         const id = row.job_id;
         const observer = snapshot.get(id);
@@ -4813,6 +4828,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const mine = writeRoots(args, exec);
     const { paths: theirs } = verificationMonitoredPaths(source);
     return mine.filter((a) => theirs.some((b) => under(a, b) || under(b, a)));
+  }
+  function trackAdmission(paths, verification) {
+    const peers = runnerState.admissions;
+    const overlaps = other => other.verification !== verification &&
+      paths.some(root => other.paths.some(target => under(root, target) || under(target, root)));
+    const entry = { paths, verification, blocked: [...peers].some(peer => peer.submitted && overlaps(peer)) };
+    peers.add(entry);
+    return {
+      submit() {
+        if (entry.blocked) throw new Error('派单检查期间已启动路径重叠的写任务或核验，未派出这一单。等它结束后再派。');
+        entry.submitted = true;
+        for (const peer of peers) if (overlaps(peer)) peer.blocked = true;
+      },
+      release: () => peers.delete(entry),
+    };
   }
   function runningReworkWriteOverlap(source, args, exec) {
     const mine = writeRoots(args, exec);
@@ -5486,6 +5516,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 取得 job_id 后才响应中止，避免留下已启动却无人管理的 Codex。
     exec?.signal?.throwIfAborted();
     let started;
+    let writeAdmission;
     let quotaCap;
     let overrideSlot;
     let acquiredSlot;
@@ -5680,7 +5711,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
       }
       const checkAutomatic = () => {
-        if (guard.automaticSource && ((verificationOf && disposed) || !automaticJobAllowed(exec.agent, guard.automaticSource))) {
+        if (disposed) throw new Error(`${tool}: 插件已卸载，未启动任务。请在重载后重新派单。`);
+        if (guard.automaticSource && !automaticJobAllowed(exec.agent, guard.automaticSource)) {
           throw Object.assign(new Error('用户已停止这项任务，不自动派出核验或接替；需要时由规划端按用户要求明确派单。'), { code: 'USER_STOPPED' });
         }
       };
@@ -5729,6 +5761,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       let startAttempted = false;
       let dispatchedAt;
       try {
+        if (logicalWrite) writeAdmission = trackAdmission(writeRoots({ ...logicalWrite.args, cwd: logicalWrite.cwd }, exec), false);
         const running = logicalWrite ? await listRunningJobs(exec?.signal)
           : cfg.maxRunningJobs != null ? await conductor.list({ status: 'running', limit: 1 }, exec?.signal) : null;
         exec?.signal?.throwIfAborted();
@@ -5764,6 +5797,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(routing ? { routing } : {}),
         }, { timing, onQuotaCap: (info) => { quotaCap = info; }, onStartAttempted() {
           checkAutomatic();
+          writeAdmission?.submit();
+          guard.verifyAdmission?.submit();
           startAttempted = true;
           guard.onStartAttempted?.();
         } });
@@ -5844,6 +5879,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       rememberJob(started, owner);
     } finally {
       dispatching--;
+      writeAdmission?.release();
       if (writer) startingWrites.delete(writer);
       if (overrideSlot) hostConvergenceStarts.delete(overrideSlot);
       if (acquiredSlot && !exec?.signal?.aborted) clearActiveDispatchSlot(acquiredSlot.repo, acquiredSlot.slot_id, acquiredSlot.owner);
@@ -7472,15 +7508,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function verificationReuseCheck(source, args, owner, automatic, signal) {
     const scope = verificationScope(source, args, historicalIndexes(source));
     let completed;
-    const recent = [];
+    const checks = [];
     const filters = { owner, also_owners: aliases.predecessors(owner), verification_of: source.job_id };
     for await (const page of verificationPages(filters, signal)) {
-      // Keep the existing limit check's first 20 rows from the same ordered query.
-      if (!automatic && recent.length < 20) recent.push(...page.slice(0, 20 - recent.length));
       for (const job of page) {
         if (job.context?.verification_of !== source.job_id || !owns(owner, job.context.owner) || workerNotStarted(job)) continue;
         const status = job.execution_status ?? job.status;
         if (automatic || status === 'running') return { existing: { job_id: job.job_id, status } };
+        if (status === 'completed') checks.push(job);
         if (!completed && status === 'completed' && job.report_status === 'valid' && job.verification_version && job.verification_scope === scope) completed = job;
       }
     }
@@ -7494,7 +7529,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         { code: 'VERIFICATION_UNNEEDED' });
       }
     }
-    return { done: verifyLimitReached(recent, source) };
+    return { done: verifyLimitReached(checks, source) };
   }
   async function listRunningJobs(signal) {
     const jobs = [];
@@ -7736,7 +7771,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       const receipt = Promise.withResolvers();
       verificationStarts.set(id, receipt.promise);
-      const release = () => { if (verificationStarts.get(id) === receipt.promise) verificationStarts.delete(id); };
+      let verifyAdmission;
+      const release = () => {
+        verifyAdmission?.release();
+        if (verificationStarts.get(id) === receipt.promise) verificationStarts.delete(id);
+      };
       try {
         const { existing, done } = cfg.verificationReuse ? await verificationReuseCheck(source, args, owner, automatic, exec?.signal)
           : { existing: await findVerification(id, owner, automatic, exec?.signal) };
@@ -7749,6 +7788,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           throw new Error(`codex_verify: ${id} 已完成 ${done.length} 次独立核验（${done.map(job => job.job_id).join('、')}），不再派第 ${done.length + 1} 次。` +
             '按已有核验结论用 codex_review 记录：仍缺依据的条目改记 needs_changes，或用 accepted_deviations 保留原状态并写明原因；向用户如实说明哪一条没核验成。');
         }
+        verifyAdmission = trackAdmission(verificationMonitoredPaths(source).paths, true);
         const { writers, otherRunningExec } = await verificationPreflight(source, owner, exec?.signal);
         if (exec?.[verifyMetaSymbol]) exec[verifyMetaSymbol].otherRunningExec = otherRunningExec;
         if (writers.length) {
@@ -7761,7 +7801,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           if (started?.job_id && !unknownState(started) && !workerNotStarted(started)) recordVerificationWait(id);
           receipt.resolve({ value: started });
           release();
-        }, otherRunningExec);
+        }, otherRunningExec, verifyAdmission);
       } catch (error) {
         receipt.resolve({ error });
         throw error;
@@ -7786,7 +7826,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       `它的报告已自动算作原任务的独立依据。直接用 codex_review 记录原任务 ${root}；对核验结论有疑问时，对 ${root} 再派 codex_verify 并在 focus 写明要复查哪条结论。`;
   }
 
-  async function dispatchVerification(source, args, exec, onStarted, otherRunningExec = false) {
+  async function dispatchVerification(source, args, exec, onStarted, otherRunningExec, verifyAdmission) {
     source = withReport(source);
     rememberProducts(source);
     const samples = args.samples ?? 8;
@@ -7842,6 +7882,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         workspaceMs,
         onStartAttempted: () => { startAttempted = true; },
         verifySlot,
+        verifyAdmission,
         otherRunningExec,
         verificationSource: source,
         ...(exec[automaticVerification] ? { automaticSource: source } : {}),
@@ -15703,8 +15744,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const queued = new Set(waitingVerifications.keys());
     return Promise.all([
       scanParkedReviews().catch(parkedWarning),
-      retryVerifications(() => true),
-      cfg.autoVerify.mode !== 'off' && scanAutoVerifications(2, undefined, queued).catch(autoVerifyWarning),
+      cfg.autoVerify.mode !== 'off' && retryVerifications(() => true).then(started =>
+        !disposed && started < AUTO_VERIFY_BATCH && scanAutoVerifications(AUTO_VERIFY_BATCH - started, undefined, queued)
+      ).catch(autoVerifyWarning),
       jobWorktreesFile && cfg.worktree.repos.length && reconcileJobSlots({ includeOrphans: true }).catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 启动对账失败：${errorText(error)}`)),
       !jobWorktreesFile && worktreesFile && cfg.worktree.repos.length && retryBlockedConversationMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻合并启动重试失败：${errorText(error)}`)),
       !jobWorktreesFile && worktreesFile && cfg.worktree.repos.length && retryBlockedIntentMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻目的合并启动重试失败：${errorText(error)}`)),

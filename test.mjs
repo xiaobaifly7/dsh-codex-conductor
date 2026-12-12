@@ -9028,6 +9028,173 @@ test('reload: a bridge error on the first startup status read is retried by the 
   assert.deepEqual(fixture.pending(), []);
 });
 
+for (const first of ['write', 'verify']) test(`admission: overlapping ${first} cannot start from a stale running list`, async () => {
+  const captured = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const cwd = '/work/original';
+  const scope = ['a.py'];
+  const running = [];
+  let pause = true;
+  const host = harness({ jobs: fakeJobs(), config: {
+    verificationReuse: true, maxRunningJobs: 26, workspaces: [cwd],
+    listResult: async argv => {
+      if (!argv.includes('--status') || !argv.includes('running')) return { jobs: [], total: 0 };
+      const jobs = running.slice();
+      if (pause && argv.includes('100') && !argv.includes('--owner')) {
+        pause = false;
+        captured.resolve();
+        await release.promise;
+      }
+      return { jobs, total: jobs.length };
+    },
+    startResult: (argv, { stdin }) => {
+      const { context } = JSON.parse(stdin);
+      const job_id = context.verification_of ? 'VERIFY' : 'WRITE';
+      const row = { job_id, status: 'running', execution_status: 'running', context, cwd, scope };
+      running.push(row);
+      return host.finals[job_id] = row;
+    },
+  } });
+  host.finals.SOURCE = { ...workflowSource('implementation'), job_id: 'SOURCE', log_dir: '/logs/SOURCE', cwd, scope, scope_paths: [`${cwd}/a.py`] };
+  const exec = { agent: agentAt(cwd) };
+  const calls = {
+    write: () => host.tools.codex_run.execute({ ...RUN, write: true, cwd, scope }, exec),
+    verify: () => host.tools.codex_verify.execute({ job_id: 'SOURCE', wait_seconds: 0 }, exec),
+  };
+  const pending = calls[first]();
+  await captured.promise;
+  const second = first === 'write' ? 'verify' : 'write';
+  await calls[second]();
+  release.resolve();
+  const result = await pending.catch(error => error);
+  assert.deepEqual(running.map(row => row.job_id), [second.toUpperCase()]);
+  assert.match(result.message ?? result.error, /重叠/);
+});
+
+for (const limit of [3, 5]) test(`admission: cancelled checks cannot hide the ${limit}-verification limit`, async t => {
+  const fixture = autoVerifyFixture(t);
+  const source = fixture.completed('SOURCE');
+  for (let index = 0; index < 21; index++) {
+    const status = index < limit - 1 || index === 20 ? 'completed' : 'cancelled';
+    fixture.completed(`CHECK-${index}`, { status, execution_status: status, finished_at: source.finished_at + 21 - index,
+      criteria_counts: { blocked: Number(limit === 5 && index < 4) } }, { verification_of: 'SOURCE', write: false });
+  }
+  const host = fixture.load({ autoVerify: 'off', verificationReuse: true });
+  await assert.rejects(host.tools.codex_verify.execute({ job_id: 'SOURCE', focus: 'changed', wait_seconds: 0 },
+    { agent: agentAt(source.cwd) }), new RegExp(`已完成 ${limit} 次`));
+  assert.equal(fixture.starts.length, 0);
+});
+
+test('admission: a disposed writer cannot consume the last slot after a replacement starts', async t => {
+  const fixture = reloadFixture(t);
+  const captured = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const cwd = '/work/original';
+  const checking = { job_id: 'CHECK', status: 'running', cwd, context: { owner: 'S1', verification_of: 'SOURCE' } };
+  let total = 25;
+  const config = { autoVerify: 'off', maxRunningJobs: 26, workspaces: [cwd],
+    listResult: argv => argv.includes('running') ? { jobs: [checking], total } : { jobs: [], total: 0 },
+    statusResult: argv => {
+      if (argv[1] === 'SOURCE') {
+        captured.resolve();
+        return release.promise;
+      }
+    },
+    startResult: () => ({ job_id: `JOB-${++total}`, status: 'running' }),
+  };
+  const exec = { agent: agentAt(cwd) };
+  const pending = fixture.load(config).tools.codex_run.execute({ ...RUN, write: true, scope: ['a.py'] }, exec);
+  await captured.promise;
+  fixture.unload();
+  await fixture.load(config).tools.codex_run.execute(RUN, exec);
+  assert.equal(total, 26);
+  release.resolve({ ...workflowSource(), job_id: 'SOURCE', scope_paths: [`${cwd}/b.py`] });
+  const result = await pending.catch(error => error);
+  assert.equal(total, 26);
+  assert.match(result.message, /卸载|重载/);
+});
+
+test('admission: reconciliation settles schema_invalid only when execution has completed', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const failed = { job_id: 'J1', status: 'failed', error_kind: 'schema_invalid', execution_status: 'completed',
+    report_status: 'invalid', context: { owner: 'S1' } };
+  const host = fixture.load({ startResult: { job_id: 'J1', status: 'running' }, listResult: { jobs: [failed], total: 1 } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  for (const execution_status of ['running', 'completed', 'completed']) {
+    host.finals.J1 = { ...failed, execution_status };
+    t.mock.timers.tick(15_000);
+    await settleAutoVerify();
+    assert.equal(fixture.jobs.started[0].status, execution_status);
+  }
+  assert.match(fixture.jobs.started[0].result, /schema_invalid|报告格式|JSON 格式/);
+  assert.deepEqual(fixture.jobs.unawaited, ['bg1']);
+});
+
+test('admission: reload and timer retries drain a recovered backlog two at a time', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const pool = path.join(fixture.state, 'pool.json');
+  const login = authRequired => writeFileSync(pool, JSON.stringify({
+    accounts: [{ id: 'one', enabled: true, dir: '/example', authRequired }],
+  }));
+  const config = { verifyEngine: 'gemini', gemini: { command: 'C:\\tools\\agy.exe', model: 'example', accountPool: pool } };
+  for (let index = 1; index <= 5; index++) fixture.completed(`SOURCE-${index}`);
+  login(true);
+  fixture.load(config);
+  await settleAutoVerify();
+  assert.equal(fixture.pending().length, 5);
+  fixture.unload();
+  login(false);
+  fixture.load(config);
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 2);
+  for (const count of [4, 5]) {
+    t.mock.timers.tick(10_000);
+    await settleAutoVerify();
+    assert.equal(fixture.starts.length, count);
+  }
+  assert.equal(new Set(fixture.starts.map(job => job.verification_of)).size, 5);
+  assert.deepEqual(fixture.pending(), []);
+});
+
+test('admission: an unloaded owner loses only missing or expired waits and can recover a live source', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = autoVerifyFixture(t);
+  const marker = path.join(fixture.state, 'auto-verify-since.json');
+  const pendingIds = () => JSON.parse(readFileSync(marker, 'utf8')).pending.map(entry => entry.job_id);
+  fixture.completed('MISSING');
+  fixture.completed('LIVE');
+  fixture.completed('OLD', {}, { owner: 'S2' });
+  const logs = [];
+  const agents = new Map();
+  const disposers = [];
+  t.after(() => disposers.forEach(dispose => dispose()));
+  let removed = false;
+  const host = fixture.load({ statusResult: argv => removed && argv[1] === 'MISSING'
+    ? { status: 'unknown', error_kind: 'unknown_job' } : undefined }, { agents, disposers, info: line => logs.push(line) });
+  await settleAutoVerify();
+  assert.deepEqual(pendingIds(), ['MISSING', 'LIVE', 'OLD']);
+  removed = true;
+  now += 86_400_000;
+  t.mock.timers.tick(10_000);
+  await settleAutoVerify();
+  assert.deepEqual(pendingIds(), ['LIVE', 'OLD']);
+  assert.ok(logs.some(line => line.includes('MISSING') && line.includes('unknown_job')));
+  const agent = agentAt('/work/original');
+  agents.set(agent.id, agent);
+  host.handlers['agent/created']({ agent });
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['LIVE']);
+  now += 7 * 86_400_000;
+  t.mock.timers.tick(10_000);
+  await settleAutoVerify();
+  assert.deepEqual(pendingIds(), []);
+  assert.ok(logs.some(line => line.includes('OLD') && line.includes('expired')));
+});
+
 test('latency: pending verification survives reload and retries on account recovery exactly once', async t => {
   const fixture = autoVerifyFixture(t);
   fixture.completed('WAITING');
