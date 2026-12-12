@@ -304,6 +304,11 @@ FAKE_CODEX = textwrap.dedent(r"""
     elif mode == "delivery_patch":
         target = Path(os.environ["FAKE_PATCH"])
         action = os.environ["FAKE_ACTION"]
+        if action == "delete_gated":
+            (state / "ready").touch()
+            deadline = time.monotonic() + 30
+            while not (state / "release").exists() and time.monotonic() < deadline:
+                time.sleep(.01)
         if action.startswith("delete"):
             target.unlink()
             if action == "delete_parent":
@@ -10142,7 +10147,7 @@ class RunnerTests(unittest.TestCase):
         route = {"worktree_path": str(root), "worktree_branch": "job/patch"}
         prompt = json.dumps({"prompt": "fixture", "context": {**self.sample_context(), "routing": route}})
         return self.invoke("--context-json", "--cwd", str(cwd), "--sandbox", "workspace-write",
-                           "--scope", scope, "--no-diff", command="start" if action == "gated" else "run",
+                           "--scope", scope, "--no-diff", command="start" if action.endswith("gated") else "run",
                            mode="delivery_patch", prompt=prompt, env={"FAKE_PATCH": str(path), "FAKE_ACTION": action})
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
@@ -10197,6 +10202,47 @@ class RunnerTests(unittest.TestCase):
         for scope in (None, [str(link)], [str(link / "new.log")]):
             with self.subTest(scope=scope):
                 self.assertEqual(set(runner.snapshot(str(sub), scope=scope)) & {"linked", "linked/new.log"}, {"linked"})
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_long_delete_with_tilde_digit_is_not_a_short_name(self):
+        root, sub, git = self.git_repo("tilde")
+        target = sub / "Meeting notes~1.txt"
+        target.write_bytes(b"before")
+        git("add", "sub")
+        git("commit", "-qm", "input")
+        result = self.invoke_delivery_patch(root, sub, target.name, action="delete")
+        self.assertEqual((result["status"], result.get("error_kind")), ("completed", None))
+        self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(), ["sub/" + target.name])
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_delete_reused_before_event_requires_review(self):
+        root, sub, git = self.git_repo("reuse-delete")
+        original = sub / "Meeting notes original.txt"
+        original.write_bytes(b"before")
+        alias = self.short_path(original)
+        git("add", "sub")
+        git("commit", "-qm", "input")
+        head = git("rev-parse", "HEAD")
+        replacement = root.parent / "Meeting notes peer.txt"
+        replacement.write_bytes(b"external")
+        job = self.invoke_delivery_patch(root, sub, alias, action="delete_gated")
+        try:
+            self.wait_for(lambda: (self.state / "ready").exists())
+            moved = original.rename(root.parent / "moved.txt")
+            peer = replacement.rename(sub / replacement.name)
+            self.assertEqual(self.short_path(peer), alias)
+        finally:
+            (self.state / "release").touch()
+        self.control("status", job["job_id"], "--wait", "30")
+        directory = Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / job["job_id"]
+        result = json.loads((directory / "result.json").read_text("utf-8"))
+        self.assertFalse(peer.exists())
+        self.assertEqual(moved.read_bytes(), b"before")
+        self.assertEqual((result["status"], result.get("manual_review_reason")), ("failed", "unresolved_short_delete"))
+        self.assertTrue(result["needs_manual_review"])
+        self.assertEqual((git("rev-parse", "HEAD"), result.get("worktree_commit")), (head, None))
+        self.assertEqual(git("diff", "--name-only").splitlines(), ["sub/" + original.name])
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
     def test_delivery_short_delete_uses_baseline_for_missing_file_and_parent(self):

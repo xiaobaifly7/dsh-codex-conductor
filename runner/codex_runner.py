@@ -235,9 +235,17 @@ def launcher():
 
 
 if IS_WIN:
+    import _overlapped
     import _winapi
     import ctypes
+    import struct
     from ctypes import wintypes
+
+    FILE_NOTIFY_EXTENDED_HEADER = struct.Struct("<II56xQ8xI")
+    FILE_NOTIFY_CHANGE_FILE_NAME = 1
+    FILE_NOTIFY_EXTENDED_INFORMATION = 2
+    FILE_ACTION_REMOVED = 2
+    ERROR_IO_INCOMPLETE = 996
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
@@ -2698,6 +2706,65 @@ def first_link(path):
     return next((str(part) for part in (*reversed(parts.parents), parts) if _is_symlink_or_junction(part)), None)
 
 
+class ShortNames:
+    """A vanished alias is safe to restore only if Windows saw that alias remove the recorded file ID."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.aliases = {}
+        self.identities = {}
+        self.removed = {}
+        self.handle = None
+        self.pending = False
+        if not hasattr(kernel, "ReadDirectoryChangesExW"):
+            return
+        self.buffer = ctypes.create_string_buffer(65536)
+        self.count = wintypes.DWORD()
+        with suppress(OSError):
+            flags = 0x02000000 | _winapi.FILE_FLAG_OVERLAPPED
+            self.handle = wintypes.HANDLE(_winapi.CreateFile(root, 1, 7, 0, _winapi.OPEN_EXISTING, flags, 0))
+            self.watch()
+
+    def watch(self):
+        self.operation = _overlapped.Overlapped()
+        self.pointer = ctypes.c_void_p(self.operation.address)
+        self.pending = kernel.ReadDirectoryChangesExW(
+            self.handle, self.buffer, len(self.buffer), True, FILE_NOTIFY_CHANGE_FILE_NAME,
+            None, self.pointer, None, FILE_NOTIFY_EXTENDED_INFORMATION)
+
+    def confirms_delete(self, original, full):
+        """Match FILE_NOTIFY_EXTENDED_INFORMATION by the name used for deletion, not an earlier move out."""
+        expected = self.identities.get(normalized_path(full))
+        if not expected or not Path(full).is_relative_to(self.root) or os.path.lexists(original):
+            return False
+        relative = Path(*Path(original).parts[len(self.root.parts):])
+        while self.pending:
+            if not kernel.GetOverlappedResult(self.handle, self.pointer, ctypes.byref(self.count), False):
+                return ctypes.get_last_error() == ERROR_IO_INCOMPLETE and self.removed.get(relative) == expected
+            self.pending = False
+            if not self.count.value:
+                return False
+            offset = 0
+            while offset < self.count.value:
+                step, action, file_id, size = FILE_NOTIFY_EXTENDED_HEADER.unpack_from(self.buffer, offset)
+                if action == FILE_ACTION_REMOVED:
+                    start = offset + FILE_NOTIFY_EXTENDED_HEADER.size
+                    name = self.buffer[start:start + size].decode("utf-16le", "surrogatepass")
+                    self.removed[Path(name)] = file_id
+                if not step:
+                    break
+                offset += step
+            self.watch()
+        return False
+
+    def close(self):
+        if self.handle:
+            if self.pending:
+                kernel.CancelIoEx(self.handle, self.pointer)
+                kernel.GetOverlappedResult(self.handle, self.pointer, ctypes.byref(self.count), True)
+            _winapi.CloseHandle(self.handle.value)
+
+
 def capture_short_names(pattern, names, deadline):
     parent = os.path.dirname(pattern)
     data = wintypes.WIN32_FIND_DATAW()
@@ -2708,7 +2775,7 @@ def capture_short_names(pattern, names, deadline):
         while time.monotonic() <= deadline:
             short = data.cAlternateFileName or data.cFileName
             if "~" in short:
-                names[normalized_path(os.path.join(parent, short))] = data.cFileName
+                names.aliases[normalized_path(os.path.join(parent, short))] = data.cFileName
             if not kernel.FindNextFileW(handle, ctypes.byref(data)):
                 break
     finally:
@@ -2733,6 +2800,8 @@ def snapshot(root, budget=SNAPSHOT_BUDGET, scope=None, slow=None, *, strict=Fals
                 raise
             return
         fingerprint = (st.st_size, st.st_mtime_ns, st.st_mode)
+        if short_names is not None:
+            short_names.identities[normalized_path(path)] = st.st_ino
         if strict:
             fingerprint += (st.st_ctime_ns, st.st_ino)
         files[os.path.relpath(path, root).replace(os.sep, "/")] = fingerprint
@@ -3201,7 +3270,7 @@ def bind_short_path(path, names, deleted):
     expanded = parts if deleted else Path(expand_short_path(path)).parts
     full = expanded[0]
     for alias, actual in zip(parts[1:], expanded[1:]):
-        if re.search(r"~\d+(?:\.[^.]*)?$", alias):
+        if re.fullmatch(r"(?=[^.]{1,8}(?:\.|$))[^\s.]+~[0-9]+(?:\.[^\s.]{1,3})?", alias):
             key = normalized_path(os.path.join(full, alias))
             if deleted:
                 actual = names.get(key)
@@ -3218,10 +3287,12 @@ def observe_patch(args, state, change, observed):
     operation = change.get("kind", "modified")
     deleted = operation in ("delete", "deleted")
     identity = None
+    names = getattr(args, "_short_names", None)
     if IS_WIN and "~" in path:
         original = os.path.abspath(os.path.join(args.cwd, local_path(path)))
-        path = bind_short_path(original, getattr(args, "_short_names", {}), deleted)
-        if path is None:
+        path = bind_short_path(original, names.aliases if names else {}, deleted)
+        if path is None or (deleted and normalized_path(original) != normalized_path(path)
+                            and not names.confirms_delete(original, path)):
             state["unresolved_short_delete"] = original
             return
         change["path"] = path
@@ -3234,6 +3305,8 @@ def observe_patch(args, state, change, observed):
         except OSError:
             return
         identity = (info.st_dev, info.st_ino)
+        if names:
+            names.identities[full] = info.st_ino
     state.setdefault("patch_times", {})[full] = (observed, operation, identity)
 
 
@@ -4730,6 +4803,7 @@ def execute(args, prompt, run_dir):
     event_changes = []
     commands_seen = 0
     delivery = {"commands": [], "patches": {}} if worktree else None
+    short_names = None
     roots = {}
 
     def fallback_snapshot():
@@ -4807,7 +4881,8 @@ def execute(args, prompt, run_dir):
             # Jobs queued before --scope existed have no scope in args.json.
             commit_baseline = worktree_commit_baseline(worktree, context)
             snapshot_at = time.time()
-            short_names = {} if IS_WIN and worktree else None
+            if IS_WIN and worktree:
+                short_names = ShortNames(worktree)
             before, scope = snapshot_before(args.cwd, scope_args, short_names)
             if worktree and before is not None and not scope:
                 external = [path for path in scope_args if not Path(path).is_relative_to(args.cwd)
@@ -5121,13 +5196,15 @@ def execute(args, prompt, run_dir):
         result.update(changes(result.get("structured")))
         result.update(diff())
         if result["status"] == "completed" and delivery and delivery.get("unresolved_short_delete"):
-            message = f"删除事件的短名无法从开工快照还原：{delivery['unresolved_short_delete']}，未自动提交，需人工复核"
+            message = f"删除事件的短名无法确认对应原文件：{delivery['unresolved_short_delete']}，未自动提交，需人工复核"
             result.update(status="failed", retryable=False, error_kind="unresolved_short_delete", error=message,
                           worktree_commit_error=message, needs_manual_review=True, manual_review_reason="unresolved_short_delete")
         if result["status"] == "completed" and writer(args.sandbox, context):
             commit_worktree(context, run_dir, result, args=args, baseline=commit_baseline, delivery=delivery)
         return finish(result)
     finally:
+        if short_names:
+            short_names.close()
         for lock in reversed(locks):
             lock.close()
         if slot is not None:
