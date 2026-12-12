@@ -1771,6 +1771,11 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     if not pool:
         return run_process(args, prompt, run_dir, thread_id, repeat_guard)
     import agy_runner
+    account_ids = getattr(args, "agy_account_ids", None)
+    if not account_ids and re.search(r"(?:^|-)neon(?:-|$)", (args.model or "").strip(), re.I):
+        return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "lease_error": True,
+                "gemini_quota_kind": "provider_permanent", "provider_not_started": True,
+                "error": "Neon requires a prechecked account; agy was not started"}
     lease = agy_runner.AccountLease(local_path(pool), f"dsh-codex-conductor/{Path(run_dir).name}", args.model,
                                     Path(run_dir) / "stderr.log")
     lease_started = time.monotonic()
@@ -1781,7 +1786,8 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
         remaining_total = args.timeout if wait_deadline is None else wait_deadline - time.monotonic()
         try:
             home, proxy = lease.acquire(thread_id, getattr(args, "agy_home", None), args.agy_proxy,
-                                        getattr(args, "agy_primary_home", None), timeout=remaining_total)
+                                        getattr(args, "agy_primary_home", None), timeout=remaining_total,
+                                        account_id=account_ids[0] if account_ids else None)
             break
         except agy_runner.LeaseError as error:
             remaining_wait = 0.0 if wait_deadline is None else wait_deadline - time.monotonic()
@@ -4418,12 +4424,18 @@ def execute(args, prompt, run_dir):
             # A fresh job whose leased account ran out of quota starts over on the next account: dsh-agy-link cooled
             # this one down on release. A continuation cannot, its conversation lives in this account's HOME; neither
             # can a run without a lease, nor a refused lease (no_account ends the job here).
+            account_ids = getattr(args, "agy_account_ids", None)
+            unsupported = (account_ids and not model_known(state) and not commands_seen and not event_changes
+                           and AGY_MODEL_UNRESOLVED.search(state.get("error") or ""))
             if (gemini and getattr(args, "agy_pool", None) and not args.resume and not report_only
-                    and kind == "provider_permanent" and state.get("gemini_quota_kind") == "provider_permanent"
+                    and (not account_ids or len(account_ids) > 1)
+                    and kind == "provider_permanent" and (unsupported or state.get("gemini_quota_kind") == "provider_permanent")
                     and state.get("agy_leased") and not state.get("lease_error") and switches < ACCOUNT_SWITCHES):
+                if account_ids:
+                    account_ids.pop(0)
                 switches += 1
                 runner_event(run_dir, attempt, "account_switch", kind)
-                prompt = (ACCOUNT_SWITCH_NOTE + original_prompt) if state["prompt_delivered"] else original_prompt
+                prompt = (ACCOUNT_SWITCH_NOTE + original_prompt) if state["prompt_delivered"] and not unsupported else original_prompt
                 thread_id = None
                 args.agy_home = None
                 continue
@@ -4559,6 +4571,7 @@ def add_task_arguments(p):
     p.add_argument("--agy-proxy", help="Proxy for Antigravity")
     p.add_argument("--agy-home", help="Windows directory used as HOME/USERPROFILE for Antigravity (one pooled account)")
     p.add_argument("--agy-pool", help="DSH agy-link pool.json: lease the agy sign-in from dsh-agy-link for every agy run")
+    p.add_argument("--agy-account-id", action="append", dest="agy_account_ids", help="Prechecked agy pool account, in preference order")
     p.add_argument("--agy-primary-home", help="The DSH host's home directory: the primary account's HOME for agy")
     p.add_argument("--gemini-fallback-check", action="store_true", help="Check whether a failed Codex task left its worktree untouched")
     # danger-full-access is for host-access runs: the Codex sandbox blocks WSL interop, so Windows programs need it.
@@ -7052,6 +7065,8 @@ def main():
         if fallback_of and (args.command != "start" or args.engine != "gemini" or args.resume or
                             (context.get("continuation") or {}).get("parent_job_id", fallback_of) != fallback_of):
             parser.error("fallback_of requires a fresh Gemini start linked to the same parent")
+        if args.agy_account_ids and not args.agy_pool:
+            parser.error("--agy-account-id requires --agy-pool")
         if args.engine == "gemini":
             if not args.agy_command:
                 parser.error("--engine gemini requires --agy-command")

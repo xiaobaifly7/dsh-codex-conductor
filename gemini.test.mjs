@@ -98,6 +98,23 @@ function proxied(t) {
   t.after(() => { if (saved === undefined) delete process.env.HTTP_PROXY; else process.env.HTTP_PROXY = saved; });
 }
 
+test('Neon writing prefers catalog matches and excludes known incompatible accounts', async (context) => {
+  const link = await fakeLink(context);
+  const modelCatalog = path.join(path.dirname(link.pool), 'model-catalog.json');
+  const options = { holder: 'test', model: 'gemini-4-neon-high', modelCatalog };
+  const hydrogen = { models: [{ id: 'gemini-4-hydrogen' }] };
+  writeFileSync(modelCatalog, JSON.stringify({ accounts: { acc_a: hydrogen, acc_primary: hydrogen } }));
+  await assert.rejects(leaseAgyAccount(link.pool, options), /目录/);
+  assert.equal(link.calls.length, 0);
+  writeFileSync(modelCatalog, JSON.stringify({ accounts: { acc_a: { models: [{ id: options.model }] } } }));
+  const lease = await leaseAgyAccount(link.pool, options);
+  await lease.release(true);
+  assert.equal(link.calls[0][1].accountId, 'acc_a');
+  writeFileSync(modelCatalog, JSON.stringify({ accounts: { acc_primary: { models: [{ id: options.model }] } } }));
+  await assert.rejects(leaseAgyAccount(link.pool, options), /账号/);
+  assert.equal(link.leases.size, 0);
+});
+
 test('gemini_write leases its account from dsh-agy-link, runs with the lease env and releases with the outcome', async (t) => {
   proxied(t);
   const link = await fakeLink(t);

@@ -218,6 +218,7 @@ const DEFAULTS = {
   // 核验单的引擎（codex/gemini），lockEngine 时也生效；留空按 lockEngine / crossEngineVerify
   verifyEngine: '',
   maxGeminiRunningJobs: 2,
+  agyAskPerHour: 5,
   modelAB: { enabled: false, models: ['codex/gpt-6.1-sol', 'codex/gpt-6.2-sol'], share: 0.5 },
   // 对话 worktree：repos 里的仓库，新对话的写入单放进本对话专用的 git worktree，核验通过后合并回原分支。
   // root 留空时 worktree 建在仓库旁的 conversation-worktrees 目录；原目录未纳入也未忽略的文件超过 maxUntracked 时不开 worktree。
@@ -1857,6 +1858,7 @@ function settings(config, logger) {
       ? value === null || (Number.isFinite(value) && (key === 'retries' ? Number.isInteger(value) && value >= 0
         : counts.includes(key) ? Number.isInteger(value) && value > 0 : value > 0))
       : key === 'stateDir' ? typeof value === 'string' && path.isAbsolute(value)
+      : key === 'agyAskPerHour' ? Number.isSafeInteger(value) && value > 0
       : key === 'runnerMode' ? ['native', 'wsl'].includes(value)
       : key === 'plannerReads' ? ['open', 'products'].includes(value)
       : key === 'toolPolicy' ? ['denylist', 'allowlist'].includes(value)
@@ -3155,9 +3157,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     return aliases.owners(id).some(owner => directSessions.has(owner));
   };
-  const setDirectMode = (id, on) => {
+  const withStateLock = (file, update) => {
     let lock;
-    const lockFile = directFile && `${directFile}.lock`;
+    const lockFile = file && `${file}.lock`;
     if (lockFile) {
       const deadline = Date.now() + 1000;
       let reclaimed = false;
@@ -3179,16 +3181,40 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
       }
     }
-    try {
-      const value = readDirectSessions();
-      const next = new Set(value.sessions);
-      for (const owner of aliases.owners(id)) next.delete(owner);
-      if (on) next.add(id);
-      if (directFile) writeJsonAtomic(directFile, { ...value, sessions: [...next] });
-      directSessions = next;
-    } finally {
+    try { return update(); } finally {
       if (lock !== undefined) { closeSync(lock); fs.unlinkSync(lockFile); }
     }
+  };
+  const setDirectMode = (id, on) => withStateLock(directFile, () => {
+    const value = readDirectSessions();
+    const next = new Set(value.sessions);
+    for (const owner of aliases.owners(id)) next.delete(owner);
+    if (on) next.add(id);
+    if (directFile) writeJsonAtomic(directFile, { ...value, sessions: [...next] });
+    directSessions = next;
+  });
+  const admitAgyAsk = agent => {
+    const subagents = ctx.get?.('subagents');
+    const root = subagents ? subagents.rootOf(agent).id : agent?.session?.header?.origin === 'subagent' ? null : agent?.id;
+    if (!root || !stateDirectory) throw new Error('无法确定根对话或状态目录');
+    const file = path.join(stateDirectory, 'agy-ask.json');
+    return withStateLock(file, () => {
+      let calls = [];
+      try { calls = JSON.parse(readFileSync(file, 'utf8')); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (!Array.isArray(calls) || !calls.every(call => typeof call?.root === 'string' && call.root && Number.isSafeInteger(call.at) && call.at > 0)) {
+        throw new Error('agy-ask.json 格式错误');
+      }
+      const now = Date.now();
+      const recent = calls.filter(call => call.at > now - 3_600_000);
+      const mine = recent.filter(call => call.root === root);
+      if (mine.length >= cfg.agyAskPerHour) {
+        const minutes = Math.ceil((mine.at(-cfg.agyAskPerHour).at + 3_600_000 - now) / 60_000);
+        return `本小时 agy_ask 次数已用完，${minutes} 分钟后恢复。长任务请用 codex_run 派单。`;
+      }
+      recent.push({ root, at: now });
+      writeJsonAtomic(file, recent);
+    });
   };
   // 中途切换时只换系统提示词不够：长对话里规划端会照着前面的做法继续。切换后的下一条用户消息附一条说明，只附一次。
   // shortcut: 待附的说明只记在内存里，切换后、下一条消息前重载插件就不附了（系统提示词仍按新模式），需要时再存进 direct-sessions.json。
@@ -15209,6 +15235,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (goal && denied === undefined) denied = parkedGoalRefusal(exec.agent?.id) || undefined;
       if (denied !== undefined) return { isError: true, error: { message: denied },
         content: [{ type: 'text', text: `Error: ${denied}` }] };
+    }
+    if (exec.name === 'agy_ask') {
+      let message;
+      try { message = admitAgyAsk(exec.agent); }
+      catch (error) {
+        ctx.logger?.warn?.(`[codex-conductor] agy_ask 计数失败（${error.code ?? error.name}）`);
+        message = '无法核实根对话或读写 agy_ask 计数，本次调用已拒绝。长任务请用 codex_run 派单。';
+      }
+      if (message) return { isError: true, error: { message }, content: [{ type: 'text', text: message }] };
     }
     if ((parkedFile || cfg.autoVerify.mode !== 'off') && exec.name?.startsWith('codex_')) {
       // 先让验收或续接落盘，补派时才能看到这次调用的结果。
