@@ -2265,7 +2265,10 @@ export async function syncIgnored(top, worktree, prevLinks = [], {
   if (paths.size || legacy.length) {
     const candidates = new Set([...paths, ...legacy.map(item => item.rel)]);
     const result = await _gitRun(top, ['check-ignore', '-z', '--stdin'], { input: [...candidates].join('\0') + '\0' });
-    if (result.code !== 0 && result.code !== 1) throw new Error(`git check-ignore 失败：${result.stderr}`);
+    if (result.code !== 0 && result.code !== 1) {
+      for (const rel of candidates) ignoredPathStat(top, rel);
+      throw new Error(`git check-ignore 失败：${result.stderr}`);
+    }
     const ignored = new Set(entries(result.stdout).map(relKey));
     if (legacy.length) {
       const verifier = createSlotHardlinkVerifier({ slotPath: worktree });

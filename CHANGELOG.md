@@ -4,6 +4,8 @@
 
 `0.9.274` 派单、用量、恢复和总览优化
 
+- Windows 原生 runner 将文件事件、并发归属及交付清单中的 8.3 短名展开为长名，保留目录联接本身，避免重复计数、误报越界或漏交补丁。Linux 上 Git 拒绝检查链接子路径时，插件核对后给出具体链接错误。
+- 续接计费用整数纳秒比较回执时间与本轮开始时间，避免浮点取整把同一时刻的回执误判为未来记录。
 - P1 总览按属主合并查询，每页最多 5,000 条。3,247 条作业一次取完，更长历史继续分页。跨页 ID 重复或总数变化时，目的状态待确认，暂缓自动补验。
 - Q1 派单、批量派单和验收参数给出 JSON 数组示例，字符串误传时只纠错，不启动作业。
 - Q2 首次退回完整验收模板。同一会话、任务、报告和错误再次出现时，只列纠错项和未填字段。验收规则不变。
@@ -594,6 +596,8 @@
 ## English
 
 `0.9.274` Dispatch, accounting, recovery and workspace overview
+- Expand Windows 8.3 names in file events, concurrent attribution and delivery lists while preserving junctions. This prevents duplicate changes, false scope violations and missed patches. On Linux, identify the offending link when Git rejects a path below it.
+- Compare receipt and resume timestamps in integer nanoseconds so rounding cannot discard a usage baseline recorded at the start tick.
 - Stage changes supported by the job's commands or successful file edits within the original scope. Patch-only jobs and edits to existing untracked files remain deliverable. Preserve unrelated changes. Audit individual commits, merge resolutions and shared-job ownership, then merge the inspected SHA. Report the reason and total on subsequent attempts.
 - Require explicit path approval for pending scope expansions and attribute mixed answers per blocker. A separate environmental issue no longer hides a partial refusal. Preserve partial results and command counts. Distinguish report-based reviews during a pause and omit unavailable actions.
 - DG1 distinguishes summaries and field lists from raw output. Optional `verifyModel` and `verifyEffort` overrides apply only to Codex verification jobs.

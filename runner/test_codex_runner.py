@@ -3995,6 +3995,26 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(report["files_changed"], [{"path": "keep/a.txt", "change": "modified"},
                                                    {"path": "other.txt", "change": "update"}])
 
+    @unittest.skipUnless(os.name == "nt", "Windows short paths")
+    def test_windows_short_events_keep_missing_leaves_and_junction_names(self):
+        import ctypes
+        runner, root = self.big_tree()
+        folder = root.resolve() / "long directory name"
+        folder.mkdir()
+        alias = folder / "junction"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(root / "keep")],
+                       check=True, capture_output=True)
+        short = ctypes.create_unicode_buffer(1024)
+        self.assertTrue(ctypes.windll.kernel32.GetShortPathNameW(str(folder), short, len(short)))
+        if Path(short.value) == folder:
+            self.skipTest("8.3 short names unavailable")
+        events = [(str(Path(short.value) / "gone.txt"), "delete"),
+                  (str(Path(short.value) / "junction" / "a.txt"), "update")]
+        result = runner.files_changed(str(root), None, events, scope_paths=[str(root.resolve() / "keep")])
+        expected = ["long directory name/gone.txt", "long directory name/junction/a.txt"]
+        self.assertEqual([item["path"] for item in result["files_changed"]], expected)
+        self.assertEqual(result["out_of_scope"], expected)
+
     def test_full_snapshot_merges_events_outside_cwd_and_keeps_snapshot_precedence(self):
         codex_runner, root = self.big_tree()
         extra = Path(self.tmp.name) / "extra-output"
@@ -6957,9 +6977,9 @@ class RunnerTests(unittest.TestCase):
                              ("fresh", "fresh", 10))
         with self.subTest(stage="explicit parent"), mock.patch.object(codex_runner, "HOME", home):
             context = {"continuation": {"parent_job_id": "retry"}}
-            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "test-thread", time.time(), context),
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "test-thread", time.time_ns(), context),
                              {"input_tokens": 100})
-            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "fresh", time.time(), {}),
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "fresh", time.time_ns(), {}),
                              {"input_tokens": 10})
         _, resumed, _, _ = self.repeat_job("resumed",
             [{"type": "turn.completed", "usage": {"input_tokens": 130}}], options=options)
@@ -6987,6 +7007,17 @@ class RunnerTests(unittest.TestCase):
                 self.assertIsNone(result.get("usage"))
                 self.assertEqual(result["thread_usage"], {"input_tokens": 50})
 
+    def test_resume_usage_keeps_receipt_at_exact_start_tick(self):
+        prior = self.stored_job("prior", {"status": "completed", "thread_id": "test-thread",
+                                          "usage": {"input_tokens": 20}})
+        stamp = 1_800_000_000_000_000_100
+        os.utime(prior / "result.json", ns=(stamp, stamp))
+        event = {"type": "turn.completed", "usage": {"input_tokens": 35}}
+        with mock.patch.object(time, "time", return_value=stamp / 1_000_000_000), \
+                mock.patch.object(time, "time_ns", return_value=stamp):
+            _, result, _, _ = self.repeat_job("next", [event], options=("--resume", "test-thread"))
+        self.assertEqual(result["usage"], {"input_tokens": 15})
+
     def test_usage_lookup_skips_older_and_indexed_foreign_jobs_but_finds_later_resume(self):
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner
@@ -7011,16 +7042,16 @@ class RunnerTests(unittest.TestCase):
             return original(path, *args, **kwargs)
 
         with mock.patch.object(codex_runner, "HOME", home), mock.patch.object(Path, "stat", checked_stat):
-            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "same", time.time(), context),
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "same", time.time_ns(), context),
                              {"input_tokens": 20})
             self.stored_job(later, {"status": "completed", "thread_id": "same", "usage_scope": "thread_total",
                                     "usage": {"input_tokens": 35}})
-            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "same", time.time(), context),
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "same", time.time_ns(), context),
                              {"input_tokens": 35})
             with (metrics / "jobs-202612.jsonl").open("a", encoding="utf-8") as ledger:
                 ledger.write(json.dumps({"job_id": "missing", "source": "live", "thread_id": "same",
                                          "finished_at": time.time()}) + "\n")
-            self.assertIsNone(codex_runner.previous_thread_usage(home / "current", "same", time.time(), context))
+            self.assertIsNone(codex_runner.previous_thread_usage(home / "current", "same", time.time_ns(), context))
 
     def test_codex_resume_uses_legacy_total_but_not_an_unfinished_predecessor(self):
         self.stored_job("legacy", {"status": "completed", "thread_id": "test-thread",
@@ -9312,7 +9343,7 @@ class RunnerTests(unittest.TestCase):
         (root / ".gitignore").write_bytes(b"*.log\n")
         git = lambda *argv: subprocess.run(
             ["git", "-C", str(root), "-c", "user.name=test", "-c", "user.email=test@example.invalid",
-             "-c", "commit.gpgsign=false", *argv], check=True, capture_output=True, text=True).stdout
+             "-c", "commit.gpgsign=false", *argv], check=True, capture_output=True, encoding="utf-8").stdout
         git("init", "-q")
         git("config", "core.autocrlf", "false")
         if commit:
@@ -9594,7 +9625,7 @@ class RunnerTests(unittest.TestCase):
                 def query(directory, *argv, **kwargs):
                     if argv == ("rev-parse", "--verify", commit + "^{tree}"):
                         return b"b" * 40 + b"\n"
-                    self.assertEqual(directory, str(slot))
+                    self.assertEqual(Path(directory), slot.resolve())
                     current = after if check.called else before
                     if current == "error":
                         raise ValueError("unavailable")
@@ -10054,6 +10085,31 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(git("diff", "--name-only", "-z", "HEAD^", "HEAD"), "sub/旧稿.txt\0")
         self.assertEqual(len(result["worktree_preserved_untracked"]), 1354)
         self.assertEqual(len(git("ls-files", "--others", "--exclude-standard").splitlines()), 1354)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    @unittest.skipUnless(os.name == "nt", "Windows short paths")
+    def test_delivery_windows_short_patch_commits_scoped_file_once(self):
+        import ctypes
+        import codex_runner
+
+        root, sub, git = self.git_repo("long worktree name")
+        short = ctypes.create_unicode_buffer(1024)
+        self.assertTrue(ctypes.windll.kernel32.GetShortPathNameW(str(root), short, len(short)))
+        if Path(short.value) == root:
+            self.skipTest("8.3 short names unavailable")
+        def edit():
+            (sub / "a.txt").write_bytes(b"done")
+            (sub / "result.log").write_bytes(b"evidence")
+
+        files = ["a.txt", "result.log"]
+        result = self.delivery_job(root, git, edit, cwd=sub, scope=files, routing={"worktree_path": short.value},
+                                   patches=[str(Path(short.value) / "sub" / name) for name in files])
+        self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD"), "sub/a.txt\n")
+        self.assertEqual(result["worktree_delivery_paths"], ["sub/result.log"])
+        self.assertEqual(result["files_changed"], [{"path": "a.txt", "change": "modified"},
+                                                   {"path": "result.log", "change": "added"}])
+        self.assertEqual(codex_runner.out_of_scope_paths(result), [])
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_clean_trusted_merge_keeps_main_additions(self):

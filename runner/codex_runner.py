@@ -1747,7 +1747,7 @@ def usage_job_index(thread_id):
     return other - matching.keys(), matching
 
 
-def previous_thread_usage(run_dir, thread_id, started, context):
+def previous_thread_usage(run_dir, thread_id, started_ns, context):
     """Use the immediately preceding receipt, including resumes without a parent link."""
     parent = (context.get("continuation") or {}).get("parent_job_id") or (context.get("routing") or {}).get("parent_job_id")
     lower_bound, best = None, None
@@ -1759,7 +1759,7 @@ def previous_thread_usage(run_dir, thread_id, started, context):
             info = receipt.stat(follow_symlinks=False)
         except FileNotFoundError:
             return None
-        if not stat.S_ISREG(info.st_mode) or info.st_mtime_ns > started * 1e9:
+        if not stat.S_ISREG(info.st_mode) or info.st_mtime_ns > started_ns:
             return None
         best = json.loads(receipt.read_text("utf-8"))
         if not isinstance(best, dict) or best.get("thread_id") != thread_id or best.get("conversation_id"):
@@ -1806,7 +1806,7 @@ def previous_thread_usage(run_dir, thread_id, started, context):
             return None
         if usage_thread_id(record) != thread_id or record.get("conversation_id"):
             continue
-        if latest is not None or stamp == lower_bound or stamp > started * 1e9:
+        if latest is not None or stamp == lower_bound or stamp > started_ns:
             return None
         latest, best = stamp, record
     if latest is None:
@@ -3143,8 +3143,21 @@ def evidence_event_path(cwd, path, root, windows_root=None):
         return False
 
 
+def expand_short_path(path):
+    """Expand existing Windows 8.3 names without replacing a junction by its target."""
+    if IS_WIN and "~" in path:
+        parts = Path(os.path.normpath(path)).parts
+        buffer = ctypes.create_unicode_buffer(32768)
+        for end in range(len(parts), 0, -1):
+            if "~" in parts[end - 1]:
+                size = kernel.GetLongPathNameW(os.path.join(*parts[:end]), buffer, len(buffer))
+                if 0 < size < len(buffer):
+                    return os.path.join(buffer.value, *parts[end:])
+    return path
+
+
 def reported_path(cwd, path):
-    return normalized_path(os.path.join(cwd, local_path(path).replace("\\", os.sep)))
+    return normalized_path(expand_short_path(os.path.join(cwd, local_path(path).replace("\\", os.sep))))
 
 
 def writer_file_events(job_dir):
@@ -3300,13 +3313,13 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
     Paths matching an ignore regex (files other processes keep writing) are dropped before the 300-entry cap.
     Keep own events and reported writes. Only a unique peer claim moves to files_changed_elsewhere."""
     root = os.path.realpath(root)
-    scope = [os.path.abspath(s) for s in scope] if scope else scope
+    scope = [expand_short_path(os.path.abspath(s)) for s in scope] if scope else scope
     try:
         after = snapshot(root, scope=scope) if before is not None else None
     except OSError:
         after = None
     # agy on Windows reports X:\ paths; unmapped, every one of them read as a change outside the scope (2026-11-22).
-    rel = lambda p: os.path.relpath(os.path.join(root, local_path(p)), root).replace(os.sep, "/")
+    rel = lambda p: os.path.relpath(expand_short_path(os.path.join(root, local_path(p))), root).replace(os.sep, "/")
     events = {}
     for p, k in event_changes:
         if p:
@@ -4426,7 +4439,8 @@ def execute(args, prompt, run_dir):
         base["context"] = args.context
     if scope_args:
         base.update(scope=getattr(args, "scope", None), scope_paths=scope_args)
-    started = time.time()
+    started_ns = time.time_ns()
+    started = started_ns / 1_000_000_000
     args._task_timeout = args.timeout
     context = getattr(args, "context", None) or {}
     if gemini:
@@ -4556,7 +4570,7 @@ def execute(args, prompt, run_dir):
                     previous = None
                     if usage_thread_id(result) == args.resume and valid_usage(usage):
                         with suppress(OSError, ValueError, argparse.ArgumentTypeError):
-                            previous = previous_thread_usage(run_dir, args.resume, started, context)
+                            previous = previous_thread_usage(run_dir, args.resume, started_ns, context)
                     result["usage"] = usage_delta(usage, previous)
                 elif not args.resume and not resumed:
                     result["usage"] = None
@@ -4735,7 +4749,7 @@ def execute(args, prompt, run_dir):
             result = files_changed(args.cwd, before, events, scope, ignore, list(own.values()), foreign,
                                    reported, scope_args if writes else None, delivery=delivery)
             if delivery is not None:
-                top = Path(os.path.abspath(local_path(worktree)))
+                top = Path(expand_short_path(os.path.abspath(local_path(worktree))))
                 created = [Path(os.path.abspath(os.path.join(args.cwd, path))) for path in delivery["created"]]
                 result["worktree_delivery_paths"] = [path.relative_to(top).as_posix() for path in created
                                                      if path.is_relative_to(top) and not outside_paths(
