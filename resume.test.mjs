@@ -499,6 +499,22 @@ test('send: running sessions skip before reading history or submitting', async (
   assert.deepEqual(f.messages, []);
 });
 
+test('send: idle and queued delivery with a live log skip readSession', async (t) => {
+  const setup = fixture(t, 'send');
+  const agent = setup.add('A', [start(), end()]);
+  agent.session = { log: setup.events.get('A') };
+  const idle = await setup.run({ sessionId: 'A', message: 'Next task' });
+  assert.equal(idle.reason, 'message_submitted');
+
+  agent.status = 'running';
+  agent.session.log.push(start(), { type: 'tool/call', data: { name: 'ask_user_question', callId: 'q' } });
+  const queued = await setup.run({ sessionId: 'A', message: 'Wrap up', whenRunning: 'queue' });
+  assert.equal(queued.reason, 'message_queued');
+  assert.equal(queued.waiting, 'user_question');
+  assert.equal(setup.messages.length, 2);
+  assert.deepEqual(setup.calls, [['resolve', 'A'], ['resolve', 'A']]);
+});
+
 test('send: whenRunning queue submits once to a running session, including one that starts running mid-read', async (t) => {
   for (const when of ['before', 'after']) await t.test(when, async (t) => {
     const f = fixture(t, 'send'), agent = f.add('A', [start(), end()]);
