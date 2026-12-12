@@ -628,7 +628,12 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     if (args.rerun_after_change) argv.push('--allow-rerun');
     const hostAccess = args.host_access ?? (cfg.defaultHostAccess === true);
     if (engine === 'gemini') {
-      argv.push(...geminiArgv(args, cfg, { warn, onQuotaCap: hooks?.onQuotaCap }));
+      const checking = performance.now();
+      try {
+        argv.push(...geminiArgv(args, cfg, { warn, onQuotaCap: hooks?.onQuotaCap }));
+      } finally {
+        if (hooks?.timing) hooks.timing.account_ms = Math.round(performance.now() - checking);
+      }
     } else {
       const effort = args.effort ?? (context?.verification_of ? undefined : defaultEffort(cfg, args.write));
       if (effort) argv.push('--effort', effort);
@@ -664,7 +669,12 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     if (context !== undefined) argv.push('--context-json');
     const stdin = context === undefined ? prompt : JSON.stringify({ prompt, context });
     hooks?.onStartAttempted?.();
-    return run(cfg, argv, { stdin, signal, timeoutMs: BRIDGE_TIMEOUT_MS });
+    const launching = performance.now();
+    try {
+      return await run(cfg, argv, { stdin, signal, timeoutMs: BRIDGE_TIMEOUT_MS });
+    } finally {
+      if (hooks?.timing) hooks.timing[cfg.runnerMode === 'native' ? 'native_ms' : 'wsl_ms'] = Math.round(performance.now() - launching);
+    }
   }
 
   async function cancel(jobId, signal) {
@@ -5073,6 +5083,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     /^(?:[A-Za-z]:[\\/]|\/mnt\/[A-Za-z]\/)/.test(taskCwd(args, sessionCwd(exec), cfg.workspaces) ?? ''));
 
   async function dispatch(args, exec, continuation, originalTask = args.task, verificationOf, fresh, routing, guard = {}) {
+    const entered = performance.now();
+    const timing = { gate_ms: 0, workspace_ms: guard.workspaceMs ?? 0, account_ms: 0, wsl_ms: 0 };
     const reject = message => continuation ? continuationError(message) : new Error(message);
     if (cfg.verifyPaused && verificationOf) throw reject(VERIFY_PAUSED);
     try { validateRun(verificationOf && args.effort === '' ? { ...args, effort: undefined } : args); }
@@ -5093,8 +5105,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const takeover = geminiTakeover(args, exec);
       // A configured verifyEngine is not the planner's choice, so its verifications may still move to Gemini.
       if (!takeover || (args.engine !== undefined && args.engine !== 'gemini' && !(verificationOf && cfg.verifyEngine)) || args.resume) {
-        throw reject(`${continuation ? 'codex_continue' : 'codex_run'}: Codex 额度已用完，预计 ${until} 恢复，这期间不再派 Codex，未启动任务。` +
-          (cfg.lockEngine ? '引擎已锁定，不能改派。' : cfg.gemini?.command ? '改传 engine: "gemini" 交给 Gemini。' : '') + '额度提前恢复时，在“Codex 指挥”面板重新加载插件即可解除。');
+        throw Object.assign(reject(`${continuation ? 'codex_continue' : 'codex_run'}: Codex 额度已用完，预计 ${until} 恢复，这期间不再派 Codex，未启动任务。` +
+          (cfg.lockEngine ? '引擎已锁定，不能改派。' : cfg.gemini?.command ? '改传 engine: "gemini" 交给 Gemini。' : '') + '额度提前恢复时，在“Codex 指挥”面板重新加载插件即可解除。'),
+          { accountReason: 'codex_quota', retryAt: codexQuota });
       }
       engine = 'gemini';
       args = { ...args, engine, model: undefined, service_tier: undefined, use_user_config: undefined };
@@ -5201,6 +5214,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let worktreeLine;
     let placedWorktree;
     let sharedAuditRepo = null;
+    const preparing = performance.now();
     // 没配置 worktree 时不多 await 一拍：派单的调用时序和加载时的自动核验补派有先后约束。
     if (!verificationOf && cfg.worktree.repos.length) {
       const placed = await resolvePerJobBeforePreflight(args, cwd, originalTask, exec?.agent?.id, guard.parent, exec?.signal, tool);
@@ -5223,6 +5237,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
       }
     }
+    const placementMs = performance.now() - preparing;
+    timing.workspace_ms += Math.round(placementMs);
     // dispatchConsistency（writeContradictions）放行 guard.autoResolve：
     // 理由：该检查面向规划器手写任务书的读写语义矛盾（如正文写只读却开 write=true）；自动解冲突任务书由插件模板固定生成，
     // 固定 write=true 且严格限定冲突文件 scope，正文内嵌的“只读参考”原话隔离块会误触只读措辞启发式规则。
@@ -5547,6 +5563,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       };
       checkAutomatic();
       const verifySlot = guard.verifySlot ?? null;
+      const slotStarted = performance.now();
       if (!verificationOf && args.write === true && placedWorktree?.worktree?.status === 'open') {
         const physical = await acquirePerJobSlot({
           args, cwd, originalTask, owner, placed: placedWorktree,
@@ -5583,6 +5600,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const mainCheckoutBefore = (args.write === true && !verificationOf && auditRepos.length && typeof snapshotMainCheckouts === 'function')
         ? await snapshotMainCheckouts(auditRepos, { signal: exec?.signal }).catch(() => null)
         : null;
+      const slotMs = performance.now() - slotStarted;
+      timing.workspace_ms += Math.round(slotMs);
+      timing.gate_ms = Math.round(performance.now() - entered - placementMs - slotMs);
       const dispatchedAt = Date.now();
       let startAttempted = false;
       try {
@@ -5594,7 +5614,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(verificationOf ? { verification_of: verificationOf } : {}),
           ...(guard.fallbackOf ? { fallback_of: guard.fallbackOf } : {}),
           ...(routing ? { routing } : {}),
-        }, { onQuotaCap: (info) => { quotaCap = info; }, onStartAttempted() {
+        }, { timing, onQuotaCap: (info) => { quotaCap = info; }, onStartAttempted() {
           checkAutomatic();
           startAttempted = true;
           guard.onStartAttempted?.();
@@ -5680,6 +5700,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (overrideSlot) hostConvergenceStarts.delete(overrideSlot);
       if (acquiredSlot && !exec?.signal?.aborted) clearActiveDispatchSlot(acquiredSlot.repo, acquiredSlot.slot_id, acquiredSlot.owner);
       if (guard.verifySlot && !exec?.signal?.aborted) clearActiveDispatchSlot(guard.verifySlot.repo, guard.verifySlot.slot_id, guard.verifySlot.verifyOwner);
+      ctx.logger?.info?.(`[codex-conductor] dispatch_timing ${JSON.stringify({
+        job_id: started?.job_id, verification_of: verificationOf, tool: verificationOf ? 'codex_verify' : tool, ...timing,
+      })}`);
     }
     if (exec?.signal?.aborted) {
       const verifySlot = guard.verifySlot ?? null;
@@ -7301,15 +7324,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function verificationReuseCheck(source, args, owner, automatic, signal) {
     const scope = verificationScope(source, args, historicalIndexes(source));
     let completed;
-    const recent = [];
+    const checks = [];
     const filters = { owner, also_owners: aliases.predecessors(owner), verification_of: source.job_id };
     for await (const page of verificationPages(filters, signal)) {
-      // Keep the existing limit check's first 20 rows from the same ordered query.
-      if (!automatic && recent.length < 20) recent.push(...page.slice(0, 20 - recent.length));
       for (const job of page) {
         if (job.context?.verification_of !== source.job_id || !owns(owner, job.context.owner)) continue;
         const status = job.execution_status ?? job.status;
         if (automatic || status === 'running') return { existing: { job_id: job.job_id, status } };
+        if (status === 'completed') checks.push(job);
         if (!completed && status === 'completed' && job.report_status === 'valid' && job.verification_version && job.verification_scope === scope) completed = job;
       }
     }
@@ -7323,7 +7345,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         { code: 'VERIFICATION_UNNEEDED' });
       }
     }
-    return { done: verifyLimitReached(recent, source) };
+    return { done: verifyLimitReached(checks, source) };
   }
   async function listRunningJobs(signal) {
     const jobs = [];
@@ -7624,7 +7646,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const engine = verifyEngine(args.engine, source, cfg);
     const same = engine === jobEngine(source);
     const options = source.task_options ?? {};
+    const preparing = performance.now();
     const verifySlot = await prepareVerifySlot(source);
+    const workspaceMs = Math.round(performance.now() - preparing);
     const verifyCwd = verifySlot?.cwd ?? source.cwd;
     const sourceIntentId = intentStore.resolveJobIntentId(exec?.agent?.id ?? source.context?.owner, source, { aliases });
     const verifyRouting = {
@@ -7661,6 +7685,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       Object.keys(verifyRouting).length ? verifyRouting : undefined,
       {
         onStarted: wrappedOnStarted,
+        workspaceMs,
         onStartAttempted: () => { startAttempted = true; },
         verifySlot,
         otherRunningExec,
@@ -14807,7 +14832,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       let pendingCleanup;
       const write = (signal, extra = {}) => geminiWrite(gemini, { ...args, cwd,
         ...(args.max_chars === undefined && cfg.gemini.defaultMaxChars ? { max_chars: cfg.gemini.defaultMaxChars } : {}) }, conductor,
-        { signal, stateDirectory: cfg.stateDir || undefined, busy,
+        { signal, stateDirectory: cfg.stateDir || undefined, busy, logger: ctx.logger,
           taskBriefGuard: cfg.taskBriefGuard, redactLiterals: cfg.redactLiterals,
           // products 模式下规划端不能读原料，也就不能把工作区外的文件当素材发给 Gemini。
           ...(restrictedReads(exec) && !cfg.roots.includes('*')

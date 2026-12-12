@@ -72,11 +72,10 @@ const quotaPending = (time, now) => !time || !(Date.parse(time) <= now);
 // 只读取额度和登录/冷却状态字段，绝不访问或输出 token、email 或其他凭据字段。
 function accountBenchState(account, family, now) {
   const q = quotaEntry(account, family);
-  if (!q || quotaCleared(account, family, q)) return { benched5h: false, benchedWeekly: false, resetTime: null };
+  if (!q || quotaCleared(account, family, q)) return { benched5h: false, benchedWeekly: false };
   const benched5h = typeof q.remainingFraction === 'number' && q.remainingFraction <= QUOTA_BENCH_5H && quotaPending(q.resetTime, now);
   const benchedWeekly = typeof q.weeklyFraction === 'number' && q.weeklyFraction <= QUOTA_BENCH_WEEKLY && quotaPending(q.weeklyResetTime, now);
-  const resetTime = typeof q.resetTime === 'string' && q.resetTime ? q.resetTime : null;
-  return { benched5h, benchedWeekly, resetTime };
+  return { benched5h, benchedWeekly };
 }
 
 function readPoolAccounts(file) {
@@ -88,9 +87,8 @@ function readPoolAccounts(file) {
 
 function poolEligibility(accounts, family, now) {
   const candidates = accounts.filter((a) => a.enabled === true && !a.authRequired && !(a.cooldowns?.[family]?.cooldownUntil > now));
-  const benchStates = new Map(candidates.map((a) => [a, accountBenchState(a, family, now)]));
   const usable = candidates.filter((a) => {
-    const state = benchStates.get(a);
+    const state = accountBenchState(a, family, now);
     return !state.benched5h && !state.benchedWeekly;
   });
   const coolingDown = accounts.filter((a) => {
@@ -100,7 +98,7 @@ function poolEligibility(accounts, family, now) {
     const state = accountBenchState(a, family, now);
     return !state.benched5h && !state.benchedWeekly;
   });
-  return { candidates, benchStates, usable, coolingDown };
+  return { usable, coolingDown };
 }
 
 function readModelCatalog(file) {
@@ -175,6 +173,46 @@ function accountDisplay(account) {
   return alias ? `${alias}（${id}）` : id;
 }
 
+function modelMismatch(message) {
+  return Object.assign(new Error(`${message}。请用户本人确认模型或切换账号后再试，不要原样重派。`),
+    { code: 'MODEL_UNAVAILABLE', accountReason: 'model', retryAt: null });
+}
+
+function accountRecovery(accounts, family, now) {
+  const reasons = new Map();
+  let earliest = Infinity;
+  for (const account of accounts) {
+    if (account.enabled !== true) {
+      reasons.set('disabled', '账号已停用，请用户本人启用');
+      continue;
+    }
+    if (account.authRequired) {
+      reasons.set('login', '需要用户本人重新登录');
+      continue;
+    }
+    const { benched5h, benchedWeekly } = accountBenchState(account, family, now);
+    const quota = quotaEntry(account, family);
+    const until = account.cooldowns?.[family]?.cooldownUntil;
+    const waits = [];
+    if (until > now) {
+      reasons.set('cooldown', '账号冷却中');
+      waits.push(Number(until));
+    }
+    if (benched5h) {
+      reasons.set('quota_5h', '5 小时额度耗尽或已到停用阈值');
+      waits.push(Date.parse(quota.resetTime));
+    }
+    if (benchedWeekly) {
+      reasons.set('quota_weekly', '每周的额度耗尽或已到停用阈值');
+      waits.push(Date.parse(quota.weeklyResetTime));
+    }
+    const ready = Math.max(...waits);
+    if (ready > now && Number.isFinite(new Date(ready).getTime())) earliest = Math.min(earliest, ready);
+  }
+  if (!accounts.length) reasons.set('empty', '没有已配置的账号，请用户本人添加账号');
+  return { reasons, retryAt: Number.isFinite(earliest) ? earliest : null };
+}
+
 // 只读 DSH agy 插件的账号池：每个账号有自己的 HOME 目录和代理，换号、冷却和额度由 DSH 插件维护，这里不写回。
 // home 是续接原会话时原账号的目录：agy 会话按 HOME 分开保存，续接只能回到原账号。
 // 选号按 DSH agy-link 的 isAccountEligible：启用、未要求重新登录、未冷却，额度组剩余不到 10% 或本周不到 5% 时等它重置。
@@ -195,7 +233,7 @@ function poolCandidatesForModel(file, model, home, { modelCatalog, maxWaitMs = 0
     if (!account) throw new Error('原 Gemini 会话所在的 agy 账号已不在 DSH 账号池里，无法续接；请用 fresh: true 开新会话');
     const entry = catalogForAccount(catalog, account, accounts.length, model);
     if (entry && !modelInCatalog(model, entry)) {
-      throw new Error(`账号目录不匹配：模型 ${model} 不在原会话账号 ${accountDisplay(account)} 的模型目录中（目录里有：${entry.labels.join('、')}）；未入队。请换用该账号目录里的模型，或用 fresh: true 开新会话`);
+      throw modelMismatch(`账号目录不匹配：模型 ${model} 不在原会话账号 ${accountDisplay(account)} 的模型目录中（目录里有：${entry.labels.join('、')}）；未入队。请换用该账号目录里的模型，或用 fresh: true 开新会话`);
     }
     accounts = [account];
   }
@@ -210,13 +248,13 @@ function poolCandidatesForModel(file, model, home, { modelCatalog, maxWaitMs = 0
     return !Array.isArray(listed) || !listed.length || listed.some((m) => base(m?.modelId) === base(model));
   };
   const compatible = home ? accounts : compatibleAccounts(accounts, catalog, model);
-  const { candidates, benchStates, usable, coolingDown } = poolEligibility(compatible, family, now);
+  const { usable, coolingDown } = poolEligibility(compatible, family, now);
   const pick = (list) => [pool.activeAccountIds?.[family], pool.lastActiveAccountId].map((id) => list.find((a) => a.id === id)).find(Boolean) ?? list[0];
   if (!compatible.length && accounts.length) {
     const selected = pick(accounts.filter(supports)) ?? pick(accounts);
     const entry = catalogForAccount(catalog, selected, accounts.length, model);
     const others = accounts.length > 1 ? `（其余 ${accounts.length - 1} 个账号目录同样不包含 ${model}）` : '';
-    throw new Error(`账号目录不匹配：模型 ${model} 不在选中账号 ${accountDisplay(selected)} 的模型目录中（目录里有：${entry.labels.join('、')}）${others}；未入队。请换用目录里的模型，或切换支持 ${model} 的账号`);
+    throw modelMismatch(`账号目录不匹配：没有支持 ${model} 的账号。模型 ${model} 不在选中账号 ${accountDisplay(selected)} 的模型目录中（目录里有：${entry.labels.join('、')}）${others}；未入队。请换用目录里的模型，或切换支持 ${model} 的账号`);
   }
   let poolCandidates = usable;
   if (!usable.length && maxWaitMs > 0 && coolingDown.length) {
@@ -230,26 +268,21 @@ function poolCandidatesForModel(file, model, home, { modelCatalog, maxWaitMs = 0
     : (pick(poolCandidates.filter(supports)) ?? pick(poolCandidates));
   if (!account) {
     const unavailable = home ? '原会话账号不可用' : 'DSH agy 账号池里没有可用账号';
-    const only5hBenched = candidates.length > 0 && candidates.every((a) => {
-      const state = benchStates.get(a);
-      return state.benched5h && !state.benchedWeekly;
-    });
-    if (only5hBenched) {
-      const resetTimestamps = candidates
-        .map((a) => benchStates.get(a).resetTime)
-        .filter(Boolean)
-        .map((t) => Date.parse(t))
-        .filter((ms) => Number.isFinite(ms));
-      const futureResets = resetTimestamps.filter((ms) => ms > now);
-      const earliestMs = futureResets.length ? Math.min(...futureResets) : (resetTimestamps.length ? Math.min(...resetTimestamps) : NaN);
+    const { reasons, retryAt } = accountRecovery(compatible, family, now);
+    const accountReason = [...reasons.keys()].join(',');
+    if (reasons.has('quota_5h') && !reasons.has('quota_weekly') && !reasons.has('cooldown')) {
+      const earliestMs = retryAt;
       const resetDisplay = Number.isFinite(earliestMs)
         ? `${new Date(earliestMs).toISOString()}（本地 ${new Date(earliestMs).toLocaleString('zh-CN', { hour12: false })}）`
         : '未知';
-      throw Object.assign(new Error(`${unavailable}：${home ? model || 'Gemini' : `没有能用 ${model || 'Gemini'} 的账号`}（${home ? '原会话账号目前' : '所有启用且已登录账号目前均'}只因 5 小时额度停用，最近一次 5 小时额度重置时间：${resetDisplay}）；请先做其他获准工作，等到重置时间再派单。`),
+      throw Object.assign(new Error(`${unavailable}：${home ? model || 'Gemini' : `没有能用 ${model || 'Gemini'} 的账号`}（${home ? '原会话账号目前' : '所有启用且已登录账号目前均'}只因 5 小时额度停用，最近一次 5 小时额度重置时间：${resetDisplay}）；请先做其他获准工作，等到重置时间再派单。${[reasons.get('login'), reasons.get('disabled')].filter(Boolean).join('、')}`),
+        { accountReason },
         { code: 'GEMINI_QUOTA_5H', retryAt: Number.isFinite(earliestMs) ? earliestMs : null });
     }
-    if (home) throw new Error(`${unavailable}（已停用、需要重新登录、在冷却中或额度不足）；请等待原账号恢复，或用 fresh: true 开新会话`);
-    throw new Error(`${unavailable}：没有能用 ${model || 'Gemini'} 的账号（已停用、需要重新登录、在冷却中或额度不足）；请先在 DSH 的 agy 插件里处理账号`);
+    const when = retryAt ? `预计最早 ${new Date(retryAt).toISOString()} 恢复，届时再试` : '恢复时间未知，等账号状态变化后再试';
+    throw Object.assign(new Error(`${unavailable}：没有能用 ${model || 'Gemini'} 的账号（${[...reasons.values()].join('、')}）。${when}，不要原样重派。` +
+      (home ? '请等待原账号恢复，或用 fresh: true 开新会话。' : '')),
+      { code: 'NO_ACCOUNT', accountReason, retryAt });
   }
   if (!isNeon(model)) return [account];
   const rank = candidate => {
@@ -378,7 +411,7 @@ export function geminiArgv(args, cfg, { warn, onQuotaCap } = {}) {
     const entry = accountCatalogEntry(catalog?.current);
     const requested = model ?? configured;
     if (entry && !modelInCatalog(requested, entry)) {
-      throw new Error(`账号目录不匹配：模型 ${requested} 不在当前默认账号的模型目录中（目录里有：${entry.labels.join('、')}）；未入队。请换用目录里的模型`);
+      throw modelMismatch(`账号目录不匹配：模型 ${requested} 不在当前默认账号的模型目录中（目录里有：${entry.labels.join('、')}）；未入队。请换用目录里的模型`);
     }
   }
   const effectiveCap = capInfo ? capInfo.cap : cfg.maxGeminiRunningJobs;

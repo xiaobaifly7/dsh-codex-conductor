@@ -1306,7 +1306,7 @@ test('Test-PsSyntax.ps1 reports parse results and exit codes', { skip: pwshMissi
 });
 
 // 用假的 runner 和假的 jobs 服务装上插件；后台循环的 `status --wait 20` 由测试逐个应答
-function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGemini, plugin = apply, services = {} } = {}) {
+function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGemini, plugin = apply, services = {}, info } = {}) {
   const tools = {};
   const handlers = {};
   const calls = [];
@@ -1346,7 +1346,7 @@ function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGe
   // 插件注册了两个 agent/pre-step 中间件：按注册顺序串起来，先注册的在外层；其他事件仍只保留最后一个处理函数。
   const ctx = { tools: { register: (t) => { tools[t.name] = t; }, guard: (g) => guards.push(g) },
     on: (ev, fn) => { const outer = ev === 'agent/pre-step' && handlers[ev]; handlers[ev] = outer ? (arg, next) => outer(arg, (...rest) => fn(arg, next, ...rest)) : fn; },
-    logger: { warn: (text) => warnings.push(text) },
+    logger: { warn: (text) => warnings.push(text), info },
     ...(get ? { get: (key) => ({ jobs, agents, sessionQuery, ...services })[key] } : {}) };
   // 收尾护栏会多一次 list 调用；只有专门测它的用例才打开。
   plugin(ctx, { workspaces: ['F:\\work\\项目'], closeoutGuard: false, autoVerify: 'off', continueFreshAboveTokens: 0, ...pluginConfig }, run, launchGemini);
@@ -8876,6 +8876,30 @@ function autoVerifyFixture(t) {
 }
 
 const settleAutoVerify = async () => { for (let i = 0; i < 12; i++) await tick(); };
+
+for (const limit of [3, 5]) test(`admission: cancelled checks cannot hide the ${limit}-verification limit`, async t => {
+  const fixture = autoVerifyFixture(t);
+  const source = fixture.completed('SOURCE');
+  for (let index = 0; index < 21; index++) {
+    const status = index < limit - 1 || index === 20 ? 'completed' : 'cancelled';
+    fixture.completed(`CHECK-${index}`, { status, execution_status: status, finished_at: source.finished_at + 21 - index,
+      criteria_counts: { blocked: Number(limit === 5 && index < 4) } }, { verification_of: 'SOURCE', write: false });
+  }
+  const host = fixture.load({ autoVerify: 'off', verificationReuse: true });
+  await assert.rejects(host.tools.codex_verify.execute({ job_id: 'SOURCE', focus: 'changed', wait_seconds: 0 },
+    { agent: agentAt(source.cwd) }), new RegExp(`已完成 ${limit} 次`));
+  assert.equal(fixture.starts.length, 0);
+});
+
+test('latency: dispatch logs the four stage durations', async () => {
+  const logs = [];
+  const host = harness({ info: line => logs.push(line), config: { startResult: { job_id: 'TIMED', status: 'completed' } } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  const line = logs.find(text => text.includes('dispatch_timing') && text.includes('TIMED'));
+  for (const field of ['gate_ms', 'workspace_ms', 'account_ms', 'wsl_ms']) {
+    assert.match(line ?? '', new RegExp(`"${field}":\\d+`));
+  }
+});
 
 function parkedReviewFixture(t) {
   const { source, make, state, cutoff } = acceptedFixtureHarness(t);
