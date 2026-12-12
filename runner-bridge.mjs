@@ -275,7 +275,12 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     if (args.rerun_after_change) argv.push('--allow-rerun');
     const hostAccess = args.host_access ?? (cfg.defaultHostAccess === true);
     if (engine === 'gemini') {
-      argv.push(...geminiArgv(args, cfg, { warn, onQuotaCap: hooks?.onQuotaCap }));
+      const checking = performance.now();
+      try {
+        argv.push(...geminiArgv(args, cfg, { warn, onQuotaCap: hooks?.onQuotaCap }));
+      } finally {
+        if (hooks?.timing) hooks.timing.account_ms = Math.round(performance.now() - checking);
+      }
     } else {
       const effort = args.effort ?? (context?.verification_of ? undefined : defaultEffort(cfg, args.write));
       if (effort) argv.push('--effort', effort);
@@ -311,7 +316,12 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     if (context !== undefined) argv.push('--context-json');
     const stdin = context === undefined ? prompt : JSON.stringify({ prompt, context });
     hooks?.onStartAttempted?.();
-    return run(cfg, argv, { stdin, signal, timeoutMs: BRIDGE_TIMEOUT_MS });
+    const launching = performance.now();
+    try {
+      return await run(cfg, argv, { stdin, signal, timeoutMs: BRIDGE_TIMEOUT_MS });
+    } finally {
+      if (hooks?.timing) hooks.timing[cfg.runnerMode === 'native' ? 'native_ms' : 'wsl_ms'] = Math.round(performance.now() - launching);
+    }
   }
 
   async function cancel(jobId, signal) {
