@@ -3547,10 +3547,13 @@ def delivery_changes(root, changes, delivery):
     patches = delivery["patches"]
     commands = delivery["commands"]
     private = delivery.get("private_root")
+    required = delivery.get("required_roots") or ()
     owned = set()
     for path, kind in changes:
         full = reported_path(root, path)
-        declared = private and full in delivery["reported"] and Path(full).is_relative_to(private)
+        # a513b5 reported 78 evidence files as one directory line: a required directory declares its files too.
+        declared = (private and Path(full).is_relative_to(private)
+                    and (full in delivery["reported"] or not outside_paths(required, [(full, path)])))
         if not commands and full not in patches and not declared:
             continue
         deleted = kind in ("deleted", "delete")
@@ -3573,6 +3576,7 @@ def delivery_changes(root, changes, delivery):
                 owned.add(full)
                 continue
         # Nothing else writes to a job's own worktree. 0.9.274 delivered every reported file a command window covered;
+        # files the report omits outside the required paths stay undelivered, as before.
         # requiring a parsed write step lost heredoc, pipeline and truncated-script outputs (70-job replay, 2026-12-13).
         if declared and not deleted and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not first_link(full):
             owned.add(full)

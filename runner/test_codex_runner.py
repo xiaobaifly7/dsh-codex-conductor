@@ -10008,6 +10008,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(set(result["worktree_delivery_paths"]), {"sub/proof/deep/renamed.txt", "sub/proof/second.txt"})
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_private_required_directory_a513b5_delivers_unlisted_outputs(self):
+        root, sub, git = self.git_repo("private-required-directory")
+        names = ["audit/report.md", "audit/evidence/1.txt", "audit/evidence/2.txt"]
+
+        def edit():
+            (sub / "audit/evidence").mkdir(parents=True)
+            for name in [*names, "other.txt"]:
+                (sub / name).write_bytes(b"result")
+
+        self.delivery_job(root, git, edit, cwd=sub, gemini=True, scope=["audit", "other.txt"], command="Get-Content a.txt",
+                          reported=["audit/report.md", "audit/evidence/ (2 files)"],
+                          routing={"worktree_job_id": "job", "required_writes": ["audit/"]})
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(), sorted("sub/" + name for name in names))
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_private_gemini_reported_edit_without_path_excludes_shared_file(self):
         root, sub, git = self.git_repo("private-edit")
         original = root.parent / "original"
