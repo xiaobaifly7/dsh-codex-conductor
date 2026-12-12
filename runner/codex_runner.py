@@ -5597,7 +5597,9 @@ def enriched_status(job_id, job_dir, value, record=None):
     if activity["attempt"] is None:
         activity["attempt"] = result.get("attempts")
     activity["last_error_kind"] = result.get("error_kind") or activity["last_error_kind"]
-    if result.get("error_kind") == "worker_died":
+    if result.get("residual_codex_pid") or result.get("residual_provider_pid"):
+        activity.update(phase="cleanup_wait", retry_at=None)
+    elif result.get("error_kind") == "worker_died":
         activity.update(phase="interrupted", retry_at=None)
     elif activity["phase"] == "codex_running" and result.get("last_activity") == "reconnecting":
         activity["phase"] = "codex_reconnecting"
@@ -6119,7 +6121,8 @@ def list_jobs(args):
              **({"final_message_repaired": j["final_message_repaired"]} if j.get("final_message_repaired") else {}),
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
              **{k: j[k] for k in ("conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",
-                                  "cleanup_pending", "cleanup_checked_at", "cleanup_confirmed_at", "cleanup_method", "cleanup_diagnostic",
+                                  "residual_codex_pid", "residual_provider_pid", "cleanup_pending", "cleanup_checked_at",
+                                  "cleanup_confirmed_at", "cleanup_method", "cleanup_diagnostic",
                                   "verification_version", "verification_scope", "files_changed_total",
                                   "worktree_commit", "worktree_commit_error",
                                   "unexpected_deletions", "needs_manual_review", "manual_review_reason") if k in j},
@@ -6487,7 +6490,8 @@ def worker_died(job_id, job_dir, task=None):
               "sandbox": task.get("sandbox"), id_field: provider_id, "log_dir": str(job_dir)}
     pid = recorded_pid(job_dir / "codex.pid")
     if pid is not None:
-        result.update({"residual_provider_pid" if gemini else "residual_codex_pid": pid}, retryable=False)
+        result.update({"residual_provider_pid" if gemini else "residual_codex_pid": pid},
+                      status="running", cleanup_pending=True, retryable=False)
         result["error"] += f" {'Gemini' if gemini else 'Codex'} PID {pid} is still present. Do not retry until the residual process is stopped."
     if interrupted_windows_finalization(job_dir):
         result.update(worker_finalization_failure())

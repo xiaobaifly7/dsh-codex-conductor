@@ -5667,6 +5667,47 @@ test('review-fix #3 (mergeGate fail-closed >64 & live checks without cache): >64
   }
 });
 
+test('recovery: slot reconciliation waits for a writer still registering across reload', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-pending-writer-');
+  const config = { stateDir: path.join(base, 'state'), workspaces: [base], worktree: { repos: [root], perJob: true } };
+  const caller = { agent: { id: 'session-88880099-0', session: { header: { cwd: root }, log: [] } } };
+  const write = (host, file) => host.tools.codex_run.execute({
+    task: `修改 ${path.join(root, file)}`, acceptance, write: true, scope: [file],
+  }, caller);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const old = perJobHarness({ config, hooks: { onStart({ record }) {
+    entered.resolve(record);
+    return release.promise;
+  } } });
+  let replacement;
+  try {
+    const pending = write(old, 'src/a.txt');
+    const first = await entered.promise;
+    old.dispose();
+    replacement = perJobHarness({ config, stateJobs: old.stateJobs, hooks: { onStart({ stateJobs, record }) {
+      record.job_id = 'PJ-2';
+      stateJobs.set(record.job_id, record);
+      return { job_id: record.job_id, status: 'running' };
+    } } });
+    const slotFile = path.join(config.stateDir, 'job-worktrees.json');
+    const recycled = await waitUntilCond(() => Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots)
+      .some(slot => slot.status === 'idle'), 1500);
+    release.resolve();
+    await pending;
+    const second = await write(replacement, 'src/b.txt');
+    assert.equal(recycled, false, 'unregistered writer lost its in_use slot');
+    assert.notEqual(old.stateJobs.get(second.job_id).cwd, first.cwd);
+    const branch = first.context.routing.worktree_branch;
+    assert.ok(git(root, 'branch', '--list', branch).includes(branch));
+  } finally {
+    release.resolve();
+    old.dispose();
+    replacement?.dispose();
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
 test('hot-reload dispose stops in-flight reconcileJobSlots from mutating job-worktrees.json', async () => {
   const { base, root } = await makeTempGitRepo('conductor-perjob-dispose-reconcile-');
   const stateDir = path.join(base, 'state');

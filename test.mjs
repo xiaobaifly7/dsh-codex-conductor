@@ -9264,6 +9264,73 @@ for (const pid of ['residual_codex_pid', 'residual_provider_pid']) test(`handoff
   assert.deepEqual(fixture.jobs.unawaited, ['bg1']);
 });
 
+test('recovery: a live residual process keeps the runner verification reusable and counted', async t => {
+  const fixture = autoVerifyFixture(t);
+  const source = fixture.completed('SOURCE');
+  const check = path.join(fixture.state, 'jobs', 'CHECK1');
+  mkdirSync(check, { recursive: true });
+  writeFileSync(path.join(check, 'args.json'), JSON.stringify({ cwd: source.cwd, sandbox: 'read-only',
+    context: { owner: 'S1', task: 'check', acceptance: ['check'], write: false, verification_of: 'SOURCE' } }));
+  writeFileSync(path.join(check, 'worker.pid'), String(process.pid));
+  writeFileSync(path.join(check, 'worker.start'), 'exited');
+  writeFileSync(path.join(check, 'codex.pid'), String(process.pid));
+  const python = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const runner = fileURLToPath(new URL('./runner/codex_runner.py', import.meta.url));
+  const query = argv => runProcess(python, ['-I', '-B', runner, ...argv], {
+    env: { ...process.env, CODEX_HOME: path.join(fixture.state, 'codex'), CODEX_RUNNER_HOME: fixture.state },
+  });
+  const host = fixture.load({ autoVerify: 'off', verificationReuse: true, listResult: query });
+  const receipt = await host.tools.codex_verify.execute({ job_id: 'SOURCE', wait_seconds: 0 }, { agent: agentAt(source.cwd) });
+  assert.deepEqual([receipt.job_id, receipt.existing_verification, fixture.starts.length], ['CHECK1', true, 0]);
+  const status = await query(['status', 'CHECK1']);
+  const { jobs } = await query(['list', '--status', 'running']);
+  assert.equal(jobs.length, 1);
+  for (const value of [status, jobs[0]]) {
+    assert.deepEqual([value.status, value.execution_status, value.phase], ['running', 'running', 'cleanup_wait']);
+  }
+  writeFileSync(path.join(check, 'codex.start'), 'exited');
+  assert.equal((await query(['status', 'CHECK1'])).status, 'failed');
+  assert.equal((await query(['list', '--status', 'running'])).total, 0);
+});
+
+test('recovery: agent creation during load preserves the startup verification scan', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  fixture.completed('RETRY');
+  fixture.completed('MISSED');
+  writeFileSync(fixture.marker, JSON.stringify({ since: fixture.since, pending: [
+    { job_id: 'RETRY', owner: 'S1', reason: 'owner_unloaded', waiting_since: Date.now(), retry_at: Date.now() },
+  ] }));
+  const host = fixture.load();
+  host.handlers['agent/created']({ agent: agentAt('/work/original') });
+  await settleAutoVerify();
+  for (let round = 0; round < 3; round++) {
+    t.mock.timers.tick(10_000);
+    await settleAutoVerify();
+  }
+  assert.deepEqual(fixture.starts.map(row => row.verification_of), ['RETRY', 'MISSED']);
+  assert.equal(host.calls.filter(argv => argv.includes('--started-between')).length, 1);
+  assert.deepEqual(fixture.pending(), []);
+});
+
+test('recovery: residual cleanup times out with a warning without finishing the runner job', async t => {
+  const fixture = reloadFixture(t);
+  const host = fixture.load({ startResult: { job_id: 'J1', status: 'running' } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const residual = { job_id: 'J1', status: 'failed', error_kind: 'worker_died', residual_provider_pid: 234 };
+  await host.answer('J1', residual);
+  await settleAutoVerify();
+  t.mock.timers.tick(1000);
+  await settleAutoVerify();
+  t.mock.timers.tick(599_000);
+  await host.answer('J1', residual);
+  await settleAutoVerify();
+  assert.match(host.warnings.join('\n'), /J1.*234.*超时/);
+  assert.match(fixture.jobs.started[0].result, /^monitor_failed[\s\S]*残留进程[\s\S]*不要重派/);
+  assert.ok(!host.calls.some(argv => argv[0] === 'cancel'));
+});
+
 test('handoff: a corrupt cutoff recovers recent jobs without reopening old history', async t => {
   const fixture = reloadFixture(t);
   const now = Date.now() / 1000;

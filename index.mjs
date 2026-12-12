@@ -2072,6 +2072,7 @@ function settings(config, logger) {
 
 // 后台状态更新间隔；最终结果写好后立即返回。
 const BG_WAIT = 20;
+const RESIDUAL_CLEANUP_TIMEOUT_MS = 10 * 60_000;
 // runner 取消后会立即写下结果，后台循环一秒内就能看到，这里只是上限
 const CANCEL_SETTLE_MS = 30_000;
 // 前任会话产物清单的缓存时长：交接时仍在跑的单结束后，最迟这么久就能读到它的产物。
@@ -3939,18 +3940,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const retryQueue = new Set();
   runnerState.batch = { remaining: AUTO_VERIFY_BATCH };
   let retryingVerifications = false;
+  let startupScanPending = false;
   async function retryVerifications(matches, startup = false) {
     if (disposed || cfg.autoVerify.mode === 'off') return;
+    startupScanPending ||= startup;
     for (const entry of waitingVerifications.values()) {
       if (matches(entry)) retryQueue.add(entry.job_id);
     }
     if (retryingVerifications) return;
     retryingVerifications = true;
-    const queued = startup && new Set(waitingVerifications.keys());
+    const queued = startupScanPending && new Set(waitingVerifications.keys());
     try {
       if (previousStarts) await previousStarts;
-      for (const id of retryQueue) {
+      for (const id of [...retryQueue]) {
         if (disposed || !runnerState.batch.remaining) break;
+        retryQueue.delete(id);
         const entry = waitingVerifications.get(id);
         try {
           if (!entry) continue;
@@ -3979,9 +3983,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         } catch (error) {
           autoVerifyWarning(error);
           recordVerificationWait(id, entry.owner, 'status_unavailable');
-        } finally { retryQueue.delete(id); }
+        }
       }
-      if (startup && !disposed && runnerState.batch.remaining) await scanAutoVerifications(undefined, queued);
+      if (queued && !disposed && runnerState.batch.remaining) {
+        startupScanPending = false;
+        await scanAutoVerifications(undefined, queued);
+      }
     } finally { retryingVerifications = false; }
   }
   const autoVerifyCommonBase = (value) => Boolean(value.job_id && value.context?.owner && !value.context.verification_of &&
@@ -4505,6 +4512,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   });
 
   async function watch(jobId, handle, finish, state, exec) {
+    const follow = new AbortController();
+    let cleanupTimer;
     const publish = (value) => {
       const warning = value.status === 'monitor_failed' && state.cancelNotice ? `\n${state.cancelNotice}` : '';
       const lookup = value.status === 'monitor_failed'
@@ -4518,6 +4527,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let bridgeErrors = 0;
     const progress = (value) => {
       bridgeErrors = 0;
+      const pid = residualProcess(value);
+      if (pid && !cleanupTimer) {
+        cleanupTimer = setTimeout(() => {
+          const message = `${jobId} 残留进程 PID ${pid} 清理等待超时（10 分钟），已保留槽位。请检查并处理残留进程，确认退出前不要重派。`;
+          ctx.logger?.warn?.(`[codex-conductor] ${message}`);
+          follow.abort(new Error(message));
+        }, RESIDUAL_CLEANUP_TIMEOUT_MS);
+      }
       if (value.log_dir) state.logDir = value.log_dir;
       const phase = { lock_wait: '排队等待目录写锁', engine_wait: '排队等待 Gemini 名额', router_check: '检查路由', codex_running: 'Codex 执行中', codex_reconnecting: 'Codex 正在重连模型服务', retry_wait: '等待重试', cleanup_wait: '等待进程清理', finalizing: '整理最终结果' }[value.phase] ?? value.phase;
       const stage = [phase, value.attempt > 0 && `第 ${value.attempt} 轮`,
@@ -4537,7 +4554,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       for (;;) {
         const observer = { ...Promise.withResolvers(), owner: exec.agent.id };
         activeWatches.set(jobId, observer);
-        const follow = new AbortController();
         let value;
         try {
           value = withReport(await Promise.race([conductor.waitJob(jobId, BG_WAIT, follow.signal, progress), observer.promise]));
@@ -4571,6 +4587,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       lost.next = nextStep(lost, undefined, undefined, cfg);
       return publish(lost);
     } finally {
+      clearTimeout(cleanupTimer);
       state.settled = true;
     }
   }
@@ -11003,6 +11020,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 防竞态：记录对账开始时的变更序号 reconcileStartSeq、时间戳 reconcileStartedAt，以及进程内 activeDispatchSlots；
   // 锁内判定时，凡是对账开始后被改写或正在派发中的槽位一律跳过，绝不与派单抢槽位。
   async function reconcileJobSlots({ repos = null, includeOrphans = false, signal = undefined } = {}) {
+    if (previousStarts) await previousStarts;
     if (disposed || !jobWorktreesFile || !cfg.worktree.repos.length) return;
     const targetRepos = (repos ?? cfg.worktree.repos).filter(r => r && rawExistsSync(r));
     if (!targetRepos.length) return;

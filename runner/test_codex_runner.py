@@ -2737,10 +2737,13 @@ class RunnerTests(unittest.TestCase):
                         mock.patch.object(sys, "argv", [str(RUNNER), "cancel", jd.name]), \
                         mock.patch.object(codex_runner, "emit") as emit:
                     status = codex_runner.job_status(jd.name)
-                    self.assertEqual(status["status"], "failed" if reused == 123 else "running")
+                    self.assertEqual(status["status"], "running")
+                    self.assertEqual(status.get("residual_codex_pid"), 456 if reused == 123 else None)
+                    if reused == 123:
+                        self.assertEqual(status["phase"], "cleanup_wait")
                     codex_runner.main()
                     self.assertEqual([call.args[0] for call in kill.call_args_list], [456 if reused == 123 else 123])
-                    self.assertEqual(emit.call_args.args[0]["status"], "failed" if reused == 123 else "cancelled")
+                    self.assertEqual(emit.call_args.args[0]["status"], "running" if reused == 123 else "cancelled")
 
     def test_cancel_during_retry_wait_has_no_stale_codex_pid(self):
         job = self.invoke("--sandbox", "workspace-write", "--backoff", "30", command="start", mode="transient_then_ok")
