@@ -3,6 +3,7 @@ import path from 'node:path';
 
 // codex_review 提交前的机械修补与一次性问题清单：只改无歧义的形状，不替规划端判定结论、补证据或接受偏差。
 const STATUSES = ['verified', 'needs_changes', 'accepted_deviations'];
+export const PAUSED_REVIEW = '未核验（核验已暂停）';
 const MARKS = ['met', 'not_met', 'blocked'];
 const BLOCKER_KINDS = ['user_input', 'task_conflict', 'environment', 'implementation'];
 export const OWNER_ONLY_REASONS = ['irreversible_data', 'outward_action', 'spending', 'credentials', 'security_boundary'];
@@ -228,12 +229,18 @@ export function prepareReview(args, source) {
   problems.push(...missing);
   const missingMeasured = ['verified', 'accepted_deviations'].includes(review.status)
     ? mustVerifyCriteria(source).filter(({ index, key }) => Array.isArray(review.criteria) &&
-      review.criteria.some(c => c?.index === index && c.status === 'met') && !source.support?.[key]?.includes('must_verify'))
+      review.criteria.some(c => c?.index === index && c.status === 'met') && (source.verifyPaused
+        ? reportRowOf(acceptance, source.structured?.criteria, index)?.status !== 'met'
+        : !source.support?.[key]?.includes('must_verify')))
     : [];
   const unmapped = (source?.unmappedVerifications ?? []).map(v => `${v.job_id}（报告 ${v.rows} 行、核验清单 ${v.items} 条）`).join('、');
   // 核验已到上限时 codex_verify 会拒绝，这里给同样的出路，一轮就能改对（PR #144 审查）。
   const capped = source.noVerification && source.verifyLimit?.length;
   for (const { index } of missingMeasured) {
+    if (source.verifyPaused) {
+      problems.push(`执行报告未确认必验第 ${index} 条已满足，不能记 met。请按实际缺口记录或返工。`);
+      continue;
+    }
     problems.push(`验收第 ${index} 条（must_verify）记 met 缺少独立实测依据。` + (capped
       ? `${source.job_id} 已完成 ${source.verifyLimit.length} 次独立核验（${source.verifyLimit.map(job => job.job_id).join('、')}），不再接受 codex_verify` +
         (unmapped ? `；其中 ${unmapped}没有按核验清单逐条回报，这一条对不上` : '') +
@@ -285,6 +292,12 @@ export function prepareReview(args, source) {
       [...review.criteria, ...(Array.isArray(review.report_rows) ? review.report_rows : [])].every((c) => c?.status === 'met' || c?.historical_gap) && !(review.blockers ?? []).length) {
     problems.push('所有验收项都 met 且无阻塞、无偏差时不能记 needs_changes：被审对象的缺陷写进 notes 并记 verified；确有执行缺口就把对应条目标 not_met' +
       (extraRows.length ? `（对不上验收清单的报告第 ${extraRows.map((f) => f.row).join('、')} 行在 report_rows 标）` : '') + ' 或加 blocker');
+  }
+  if (source.verifyPaused) {
+    if (review.status === 'verified') review.status = 'report_accepted';
+    if (typeof review.notes === 'string' && !review.notes.includes(PAUSED_REVIEW)) {
+      review.notes = [review.notes, PAUSED_REVIEW].filter(Boolean).join('\n');
+    }
   }
   return { review, fixed, fieldProblems, problems: [...fieldProblems, ...problems], unsupported: (level === 'independent' ? missing.length : 0) + missingMeasured.length,
     inferred, acceptedOpen, openUnsupported };
@@ -404,7 +417,7 @@ function pendingRework(job, rounds) {
   for (const other of rounds) {
     if (other.job_id === job.job_id ||
         !(ids.has(other.parent_job_id) || other.started_at > threads.get(other.thread_id))) continue;
-    if (other.execution_status === 'completed' && ['verified', 'accepted_deviations'].includes(other.verification_status)) return null;
+    if (other.execution_status === 'completed' && CLOSED.includes(other.verification_status)) return null;
     ids.add(other.job_id);
     if (other.thread_id && !threads.has(other.thread_id)) threads.set(other.thread_id, other.started_at);
     if (!infraFailed(other)) latest = other;
@@ -478,7 +491,7 @@ export const deferralPath = (ids) => `先对 ${ids.join('、')} 派 codex_verify
 // 流水线最多叠两层未验收：下一棒建立在上一单之上，再下一棒建立在这两单之上。再叠就是在没验收的结果上继续猜，
 // 上游一条 not_met 要连带重核的下游太多（11-30 长链核验约 34% 有 not_met）。不做成配置项。
 export const SPECULATIVE_DEPTH = 2;
-const CLOSED = ['verified', 'accepted_deviations'];
+export const CLOSED = ['verified', 'report_accepted', 'accepted_deviations'];
 
 // 一个任务的整条返工链：沿 parent_job_id 和同一线程里后开的轮次往后找（与 pendingRework 同一口径）。基础设施失败轮留在链里
 // （Gemini 接替单的 parent_job_id 指向它），但不算最后一轮；建立在链上任务之上的下游不算返工。rows 按 started_at 升序。

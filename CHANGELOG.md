@@ -2,6 +2,9 @@
 
 [English](#english)
 
+`0.9.273` 暂停核验
+- `verifyPaused` 默认关闭。开启后暂停自动核验、补派和手动核验，规划端按执行报告逐条验收。通过的报告记为 `report_accepted`，附注“未核验（核验已暂停）”。报告完整且无阻塞的 DAG 节点可以放行下游，未完成项、偏差和合并冲突仍须处理。
+
 `0.9.272` 根对话共享 agy_ask 次数与 Neon 账号选择
 - 主对话和所有层级子代理滚动一小时共用 5 次 `agy_ask`，直接模式同样生效。可用正整数 `agyAskPerHour` 调整上限。计数随状态目录保留，无法确认归属或读写计数时拒绝调用。
 - Neon 派单和写作排除独立目录明确不支持的账号。缺缓存的账号仍可用，优先选择目录匹配、其次额度说明包含 Neon 的账号。租号时核对预检账号，新单遇到明确的模型拒绝可换到下一候选，续接固定原账号。
@@ -537,6 +540,9 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.273` Pause verification
+- The optional `verifyPaused` switch suspends automatic, catch-up and manual verification. Planners still review execution reports. Report-only acceptance is recorded as `report_accepted` and marked unverified. Clean DAG nodes can advance while gaps, blockers and merge conflicts still require attention.
 
 `0.9.272` Shared agy_ask limits and Neon account selection
 - A root conversation and all its subagents share five `agy_ask` calls per rolling hour, including in direct mode. Set `agyAskPerHour` to a positive integer to override the limit. Counts survive reloads. Calls fail closed if ownership or counter storage is unavailable.

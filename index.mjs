@@ -31,7 +31,7 @@ const { geminiWrite } = await import(new URL(`./gemini.mjs${reloadQuery}`, impor
 const { ENGINE_GUIDANCE, ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine, geminiArgv, poolAccount, geminiQuotaCap, quotaOptions, formatQuotaCapLine, codexQuotaUntil } =
   await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
-const { prepareReview, reviewRejection, reviewSkeleton, reviewTargets, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince, NO_PRODUCT_CLOSEOUT,
+const { CLOSED, PAUSED_REVIEW, prepareReview, reviewRejection, reviewSkeleton, reviewTargets, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince, NO_PRODUCT_CLOSEOUT,
   flaggedCriteria, mustVerifyCriteria, verifyCriterionItem, verificationItemKey, reportRowOf, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf, downstreamAdvice, roundChain, chainRoot,
   SPECULATIVE_DEPTH, QUEUED_PHASES } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
@@ -217,6 +217,7 @@ const DEFAULTS = {
   crossEngineVerify: true,
   // 核验单的引擎（codex/gemini），lockEngine 时也生效；留空按 lockEngine / crossEngineVerify
   verifyEngine: '',
+  verifyPaused: false,
   maxGeminiRunningJobs: 2,
   agyAskPerHour: 5,
   modelAB: { enabled: false, models: ['codex/gpt-6.1-sol', 'codex/gpt-6.2-sol'], share: 0.5 },
@@ -1123,6 +1124,10 @@ const PLANNER_ANSWERS = '按用户原始目标和已有事实自行回答，并�
 const USER_REPORT = '向用户汇报时先用大白话说明完成情况、核对结果和剩余问题，不必带任务号和内部状态名。';
 const WAIT_GUIDANCE = '同一步用 wait_seconds: 0 派齐已就绪、写入不重叠的独立任务；核验期间可派只读其产物、写入不与之重叠的下一单（最多叠 2 层未验收），仍须通过收尾护栏；改变同一真机、虚拟机、服务状态的任务须串行。' +
   '留在本轮，先验收已收到的报告，再用 codex_status（wait_seconds: 3600，job_id 与 job_ids 用 runner 任务号）等任意一单完成。';
+const VERIFY_PAUSED = '核验已按用户要求暂停';
+const PAUSED_GUIDANCE = `${VERIFY_PAUSED}。本条优先于所有要求派核验、等待核验或补派核验的提示、工具说明和回执。不要调用 codex_verify 或传 verify_previous。` +
+  `执行端仍须实测 must_verify 项。按执行报告逐条验收，用 codex_review 记录证据，全部满足时提交 verified，系统按 report_accepted 记录“${PAUSED_REVIEW}”。` +
+  '未完成、阻塞和偏差照实记录，该返工时用 needs_changes。不得声称已独立核验。';
 const PLANNER_WORKFLOW = `## 并行派单与核验
 
 - 派写入单前，本对话还没有目的就先调用 codex_intent(action="open") 引用用户原话；旧分支还有未合并改动时，先把旧单结案合并，再开新目的。
@@ -1244,8 +1249,12 @@ function stripProductsVerifyNudge(text) {
 
 // resumed：这次是否带了 resume；codex_status 不知道时传 undefined，按 runner 有没有给 thread_id 判断
 // readOnly：这次是不是只读任务；host_access=true、write=false 的任务沙箱是 danger-full-access，只能由调用方告知
-export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false } = {}) {
+export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false, verifyPaused = false } = {}) {
   const blocking = blockingState(value);
+  if (blocking.next_action === 'done' && reportOnly(value)) {
+    return `${PAUSED_REVIEW}。已按执行报告结案，完整依据可用 codex_output artifact=review 重读。` +
+      (emptyResult(value) ? '结果为空，须如实说明缺少的内容。' : '');
+  }
   if (blocking.next_action === 'done') return `独立核验已记录（${value.verification_status}）。本轮已关闭；完整依据可用 codex_output artifact=review 重读。` +
     (emptyResult(value) ? `注意：这一单交付的是空结果（报告：「${String(emptyResult(value)).slice(0, 80)}」），核验确认的是空结果属实，不是取到了内容。` +
       '向用户汇报写“核验通过但结果为空”，并说明缺了什么，不要说成验收全部通过。'
@@ -1334,13 +1343,13 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
   const noProduct = ['completed', 'failed'].includes(value.status) && withoutVerificationProduct(value) &&
     (value.report ?? value.structured)?.criteria?.some(c => c.status === 'blocked');
   const productNotice = noProduct ? '本单无可核验产出，不要 codex_verify，也不要 verify_previous。\n' : '';
-  if (plannerReads === 'products' && !noProduct) return nextStep(value, acceptance, resumed, { readOnly, plannerAnswers, ownerDecisions })
+  if (!verifyPaused && plannerReads === 'products' && !noProduct) return nextStep(value, acceptance, resumed, { readOnly, plannerAnswers, ownerDecisions })
     .replace('用只读检查逐条核验', '先对产物做机械核对，逐条检查')
     .replace('先用 git status 或对比文件确认现状', '先用 git status 核对文件列表，内容核对交给 codex_verify')
     .replace('再用 git status 或对比文件核对已有产物', '再用 git status 核对产物列表，内容核对交给 codex_verify') +
     `\n${PRODUCTS_VERIFY_NUDGE}`;
   acceptance ??= value.acceptance ?? value.context?.acceptance;
-  const recordReview = plannerAnswers
+  const recordReview = verifyPaused ? `${VERIFY_PAUSED}。按执行报告逐条用 codex_review 记录验收结果和缺口。` : plannerAnswers
     ? RECORD_REVIEW.replace('用户明确接受已列出的偏差时', '已列出的偏差符合用户原始目标和已有事实时') + PLANNER_ANSWERS : RECORD_REVIEW;
   if (!value.job_id && unknownState(value)) {
     return productNotice + '这次未取得任务编号，无法确认 Codex 是否已经启动。先用 codex_jobs 按相同任务目录和原任务核对近期记录，找回 job_id 后再查状态，不要直接重派。';
@@ -1387,7 +1396,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     return productNotice + `任务 ${value.job_id ?? ''} 检测到超出范围的被跟踪文件删除（${delList}），runner 已拒绝自动提交并标记为需要人工复核。` +
       '请先向用户确认这些删除是否符合预期、或恢复误删文件后再提交并合并，切勿盲目自动提交或合并。';
   }
-  if (value.status === 'completed' || blocking.blockers.length || ['verified', 'accepted_deviations', 'needs_changes', 'invalid'].includes(value.verification_status)) {
+  if (value.status === 'completed' || blocking.blockers.length || [...CLOSED, 'needs_changes', 'invalid'].includes(value.verification_status)) {
     if (blocking.next_action === 'ask_user') {
       const environment = blocking.blockers.some((b) => b.kind === 'environment');
       const guidance = ownerDecisions === 'planner'
@@ -1460,11 +1469,12 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
   ].filter(Boolean);
   const where = original ? '上面逐条汇报里的验收标准' : list ? '下面的验收标准' : '验收标准';
   return productNotice + (alerts.length ? `${alerts.join('\n')}\n${plannerAnswers ? PLANNER_ANSWERS : '偏离或冲突需要用户取舍的，先向用户说明，不要替用户选。'}\n` : '') +
-    `Codex 的答复不是完成证据。用只读检查逐条核验${where}，给出每条的证据；` +
+    (verifyPaused ? '' : `Codex 的答复不是完成证据。用只读检查逐条核验${where}，给出每条的证据；`) +
     recordReview +
     `有差距时先记录 needs_changes，再用 codex_continue 在原权限内修正。${list ? `\n${list}` : ''}`;
 }
 
+const reportOnly = value => value.verification_status === 'report_accepted' || value.verification?.notes?.includes(PAUSED_REVIEW);
 const MARK = { met: '✓', not_met: '✗', blocked: '⛔' };
 // 每条证据最多显示的字数：Codex 的答复本来就不是完成证据，全文留在 runner 任务目录的 last_message.txt
 const EVIDENCE_LIMIT = 800;
@@ -1556,9 +1566,9 @@ export function summaryLine(value) {
   const done = value.status === 'completed';
   const summary = [String(value.status), done ? counts : value.error_kind, done && files !== undefined && `${files} files`,
     typeof value.duration_s === 'number' && `${Math.round(value.duration_s)} s`,
-    ['verified', 'accepted_deviations'].includes(value.verification_status) && `已核验 ${value.verification_status}${emptyResult(value) ? '（结果为空）' : ''}`,
-    done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_attention' && '待关注',
-    done && !['verified', 'accepted_deviations'].includes(value.verification_status) && value.review_status === 'needs_verification' && '待核验',
+    CLOSED.includes(value.verification_status) && `${reportOnly(value) ? PAUSED_REVIEW : '已核验'} ${value.verification_status}${emptyResult(value) ? '（结果为空）' : ''}`,
+    done && !CLOSED.includes(value.verification_status) && value.review_status === 'needs_attention' && '待关注',
+    done && !CLOSED.includes(value.verification_status) && value.review_status === 'needs_verification' && '待核验',
     done && value.verification_status === 'needs_changes' && '核验待修',
     done && value.report_status === 'invalid' && '报告异常'].filter(Boolean).join(' · ');
   return value.continuation_ready === false
@@ -1900,6 +1910,7 @@ function settings(config, logger) {
       return [key, valid ? value : fallback];
     }));
   }
+  if (config.verifyPaused) config.autoVerify.mode = 'off';
   const autoResume = config.autoResume;
   config.autoResume = Object.fromEntries(Object.entries(DEFAULTS.autoResume).map(([key, fallback]) => {
     const value = autoResume[key];
@@ -2264,7 +2275,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!parentId || !required.length || !changedNothing(job)) return false;
     const parent = await conductor.waitJob(parentId, 0, signal).catch(() => undefined);
     const review = parent?.verification;
-    if (!review || !['verified', 'accepted_deviations'].includes(review.status) || unknownState(parent) ||
+    if (!review || reportOnly(parent) || !['verified', 'accepted_deviations'].includes(review.status) || unknownState(parent) ||
         !owns(job.context?.owner, parent.context?.owner) || !Array.isArray(parent.context?.acceptance) || !Array.isArray(review.criteria)) return false;
     // 沿父链一直走到根，核对链上每一单写过的产物（PR #141 第二轮、PR #144 审查）；走不到根就判断不了。
     const chain = [parent];
@@ -3740,7 +3751,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     ctx.get?.('systemPrompt')?.section({ name: 'codex-conductor:planner', order: 10100, interpolate: false,
       text: (context) => {
         try { if (directMode(context?.scope?.id)) return DIRECT_SECTION; } catch {}
-        return [PLANNER_WORKFLOW, plannerSection([engineGuide(), plannerPrompt(plannerFile)].filter(Boolean).join('\n\n'))].filter(Boolean).join('\n\n');
+        return [PLANNER_WORKFLOW, plannerSection([engineGuide(), plannerPrompt(plannerFile)].filter(Boolean).join('\n\n')),
+          cfg.verifyPaused && PAUSED_GUIDANCE].filter(Boolean).join('\n\n');
       } });
     plannerInjected = Boolean(ctx.get?.('systemPrompt'));
   } catch (error) {
@@ -4083,7 +4095,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       try {
         source = original ?? await conductor.waitJob(verification.context.verification_of, 0, exec?.signal);
         if (!source || unknownState(source) || !owns(owner, source.context?.owner) ||
-            ['verified', 'accepted_deviations'].includes(source.verification_status)) return value;
+            CLOSED.includes(source.verification_status)) return value;
         source = withReport(source);
         [supports, sample, undecided] = await Promise.all([
           criterionSupport({ ...source, structured: source.report }, owner, log, exec?.signal, false),
@@ -4122,7 +4134,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const report = source.report ?? source.structured;
     if (!['completed', 'failed'].includes(source.status) || !source.job_id || source.context?.verification_of ||
-        ['verified', 'accepted_deviations'].includes(source.verification_status)) return value;
+        CLOSED.includes(source.verification_status)) return value;
     if (!verification && (source.status !== 'completed' || source.verification_status === 'needs_changes' || !validReport(report))) return value;
     if (!verification && !report.deviations?.length && !source.out_of_scope?.length && !source.context?.must_verify?.length &&
         !flaggedCriteria(source).length && !report.unresolved?.length && !report.blockers?.length) return value;
@@ -4133,7 +4145,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ? `任务 ${source.job_id} 的验收结构未变，可沿用之前的 reviewSkeleton 模板。`
       : '--- 验收说明 ---\n' +
         (withoutProduct ? `${NO_PRODUCT_CLOSEOUT}\n` :
-          (verification ? '按核验依据填写下方 codex_review，替换占位。' :
+          (cfg.verifyPaused ? `${VERIFY_PAUSED}。按执行报告填写下方 codex_review，未完成项照实记录。` :
+            verification ? '按核验依据填写下方 codex_review，替换占位。' :
             '核验后填写 reviewSkeleton：status 选 verified、needs_changes 或 accepted_deviations；逐条填写结论和 evidence，替换所有 <待填>。') +
           (!verification || canAcceptDeviations ? '保留 not_met/blocked 且接受未满足时，在该条加 accepted 原因；' : '') +
           '记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。' +
@@ -4848,7 +4861,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const [latest, earlier] = rounds;
     if (!latest) return {};
     if (latest.error_kind === 'model_refused' &&
-        !['verified', 'accepted_deviations'].includes(latest.verification_status ?? latest.verification?.status) &&
+        !CLOSED.includes(latest.verification_status ?? latest.verification?.status) &&
         latest.cwd && candidate.cwd && normPath(latest.cwd) === normPath(candidate.cwd) &&
         typeof latest.context?.task === 'string' && typeof candidate.context?.task === 'string' &&
         taskIdentity(latest.context.task) === taskIdentity(candidate.context.task) &&
@@ -5061,6 +5074,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   async function dispatch(args, exec, continuation, originalTask = args.task, verificationOf, fresh, routing, guard = {}) {
     const reject = message => continuation ? continuationError(message) : new Error(message);
+    if (cfg.verifyPaused && verificationOf) throw reject(VERIFY_PAUSED);
     try { validateRun(verificationOf && args.effort === '' ? { ...args, effort: undefined } : args); }
     catch (error) { throw continuation ? continuationError(error.message) : error; }
     if (args.expect_blocked !== undefined) {
@@ -5809,7 +5823,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         task: { type: 'string', description: '完整任务：目标、相关文件路径、约束和背景。Codex 看不到本对话，必须写全。' },
         acceptance: { type: 'array', minItems: 1, items: { type: 'string' }, description: '至少 1 条，每条去除首尾空白后至少 4 个字符。只写结果、正常观测入口和预期值，只要求本轮可取得的证据。' +
           '哈希、校验和、逐文件枚举、纳秒时间戳、过程进度文件及全程零写入或零外发的证明，仅在涉及数据完整性、身份真实性、备份恢复或安全边界时要求，并写明用途。' },
-        must_verify: { type: 'array', items: { type: 'integer', minimum: 1 }, description: '必须实测的验收条目编号（从 1 起）；记 met 前用 codex_verify 独立核验。' },
+        must_verify: { type: 'array', items: { type: 'integer', minimum: 1 }, description: cfg.verifyPaused
+          ? '执行端必须实测并在报告中写明依据的验收条目编号（从 1 起）。' : '必须实测的验收条目编号（从 1 起）；记 met 前用 codex_verify 独立核验。' },
         acceptance_needs: ACCEPTANCE_NEEDS,
         expect_blocked: EXPECT_BLOCKED,
         ...(cfg.dispatchConsistency ? { required_writes: { type: 'array', items: { type: 'string' },
@@ -6052,6 +6067,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
   const runExecute = runTool.execute;
   runTool.execute = async function (args, exec) {
+    if (cfg.verifyPaused && args?.verify_previous !== undefined) throw new Error(VERIFY_PAUSED);
     const owner = exec?.agent?.id;
     const started = Date.now();
     const value = await runExecute.call(this, args, exec);
@@ -6095,7 +6111,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       next.written = [...new Set([...(job.written ?? []), ...written])].slice(-200);
       if (job.summary && next.written.some(f => /\.md$/i.test(f))) next.reports = next.written.filter(f => /\.md$/i.test(f));
     }
-    if (job.summary && ['verified', 'accepted_deviations'].includes(status)) {
+    if (job.summary && CLOSED.includes(status)) {
       next.accepted = true;
       // 验收过的报告规划端直接读（e2e11 必须修 1）：记在条目里（重载后照样认），也登记进本会话的产物（答复交完、条目清掉后照样认）。
       next.readable = acceptedReports(next, entry.since ?? 0);
@@ -6131,6 +6147,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
     output: BATCH_OUTPUT,
     async execute(args, exec) {
+      if (cfg.verifyPaused && Array.isArray(args?.jobs) && args.jobs.some(job => job?.verify_previous !== undefined)) throw new Error(VERIFY_PAUSED);
       const unknown = Object.keys(args ?? {}).filter(key => key !== 'jobs' && key !== 'intent_id');
       if (unknown.length) throw new Error(`codex_run_batch: 未知参数 ${unknown.join(', ')}；顶层只接受 jobs 数组和可选默认 intent_id（每张单自己的目的编号请写在 jobs[i].intent_id）`);
       if (args?.intent_id !== undefined && (typeof args.intent_id !== 'string' || !args.intent_id.trim())) {
@@ -6495,7 +6512,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const byId = new Map(dag.nodes.map(n => [n.id, n]));
         const unreviewedDeps = chosen.depends_on
           .map(id => byId.get(id))
-          .filter(d => d?.active_job_id && d.pass_reason !== 'reviewed' && !['verified', 'accepted_deviations'].includes(d.reviewed_status))
+          .filter(d => d?.active_job_id && !['reviewed', 'report_accepted'].includes(d.pass_reason) && !CLOSED.includes(d.reviewed_status))
           .map(d => d.active_job_id);
         const buildsOn = [...new Set([...unreviewedDeps, ...(chosen.external_builds_on ?? [])])];
 
@@ -6582,7 +6599,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               node.updated_at = Date.now();
               if (['completed', 'failed', 'cancelled'].includes(value.status)) {
                 applyExecutionSettled(dag, node.id, value, {
-                  autoVerifyMode: cfg.autoVerify.mode,
+                  autoVerifyMode: cfg.autoVerify.mode, verifyPaused: cfg.verifyPaused,
                   hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, node.intent_id),
                   hasWorktreeConflict: hasWorktreeConflictForJob(value.job_id, null),
                   outOfScopeFn: jobOutOfScope,
@@ -6604,7 +6621,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           dispatched.push({ node_id: node.id, job_id: value.job_id, status: value.status });
           if (['completed', 'failed', 'cancelled'].includes(value.status)) {
             applyExecutionSettled(dag, node.id, value, {
-              autoVerifyMode: cfg.autoVerify.mode,
+              autoVerifyMode: cfg.autoVerify.mode, verifyPaused: cfg.verifyPaused,
               hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, node.intent_id),
               hasWorktreeConflict: hasWorktreeConflictForJob(value.job_id, null),
               outOfScopeFn: jobOutOfScope,
@@ -6720,7 +6737,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         })
         : applyExecutionSettled(dag, node.id, completed, {
           settled,
-          autoVerifyMode: cfg.autoVerify.mode,
+          autoVerifyMode: cfg.autoVerify.mode, verifyPaused: cfg.verifyPaused,
           hasActiveAutoResolve: hasAr,
           hasWorktreeConflict: hasWorktreeConflictForJob(completed.job_id, settled),
           outOfScopeFn: jobOutOfScope,
@@ -6898,7 +6915,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           continue;
         }
         if (['completed', 'failed', 'cancelled'].includes(job.status)) {
-          if (['verified', 'accepted_deviations', 'needs_changes'].includes(job.verification_status)) {
+          if ([...CLOSED, 'needs_changes'].includes(job.verification_status)) {
             await dagStore.withLock(owner, () => {
               if (disposed) return;
               const doc = dagStore.load(owner);
@@ -6929,7 +6946,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             continue;
           }
           // 若节点是 awaiting_review（例如此前因瞬时容量满跳过核验或重载遗留），在会话已加载且 autoVerify 开启时补派核验
-          if (nodeSnap.state === 'awaiting_review') {
+          if (nodeSnap.state === 'awaiting_review' && !cfg.verifyPaused) {
             if (!agentLoaded || job.status !== 'completed' || cfg.autoVerify.mode === 'off' || conflictNow) continue;
             let verifyId = existingVerify?.job_id ?? null;
             if (!verifyId) {
@@ -6965,7 +6982,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             if (!cur || cur.state !== nodeSnap.state || cur.active_job_id !== nodeSnap.active_job_id) return;
             const r = applyExecutionSettled(doc.active, nodeSnap.id, enriched, {
               settled,
-              autoVerifyMode: cfg.autoVerify.mode,
+              autoVerifyMode: cfg.autoVerify.mode, verifyPaused: cfg.verifyPaused,
               hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, cur.intent_id),
               hasWorktreeConflict: conflictNow,
               outOfScopeFn: jobOutOfScope,
@@ -7492,7 +7509,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   const verifyTool = {
     name: 'codex_verify',
-    description: '独立核验本会话一个已结束的任务：新会话、只读，沿用原目录和主机访问。核验只做一层，核验任务本身不能再核验。' +
+    description: cfg.verifyPaused ? VERIFY_PAUSED : '独立核验本会话一个已结束的任务：新会话、只读，沿用原目录和主机访问。核验只做一层，核验任务本身不能再核验。' +
       verifyEngineGuide +
       (cfg.verificationReuse ? '没有可核验产出的受阻任务不派核验。文件和核验范围都未变时复用上一份核验。' : '') +
       '回到出处抽查产物中的结论；结束后用 codex_review 记录原任务的验收。' + WAIT_GUIDANCE,
@@ -7506,6 +7523,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }, required: ['job_id'] },
     output: OUTPUT,
     async execute(args, exec) {
+      if (cfg.verifyPaused) throw new Error(VERIFY_PAUSED);
       checkEngine(args?.engine);
       if (typeof args?.job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args.job_id)) throw new Error('codex_verify: job_id 无效；请用 codex_jobs 找回 runner 任务编号');
       if (args.focus !== undefined && typeof args.focus !== 'string') throw new Error('codex_verify: focus 必须是字符串');
@@ -8206,6 +8224,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }, required: ['job_id'] },
     output: OUTPUT,
     async execute(args, exec) {
+      if (cfg.verifyPaused && args?.verify_previous !== undefined) throw new Error(VERIFY_PAUSED);
       checkEngine(args?.engine);
       // 未声明的参数以前被静默丢弃：11-30 规划端传 task 要执行端贴回正文、传 write:false 当只读，续接却按原任务书重做了一遍。
       const unknown = Object.keys(args ?? {}).filter(key => !CONTINUE_PARAMS.includes(key));
@@ -8225,6 +8244,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const source = withReport(await conductor.waitJob(args.job_id, 0));
         exec?.signal?.throwIfAborted();
         if (!owns(owner, source.context?.owner)) throw continuationError('codex_continue: 原任务归属未知或不属于当前会话');
+        if (cfg.verifyPaused && source.context.verification_of) throw continuationError(VERIFY_PAUSED);
         // 已有后续轮次时复用最新的那一轮。基础设施失败、没干活的轮次跳过（11-30 两次续接都返回了 usage limit 失败的子轮），
         // 但它下面已有的轮次（例如 parent_job_id 指向它的 Gemini 接替单）照样复用，免得同一轮返工派两次。
         let successor;
@@ -8332,7 +8352,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const appended = result?.verification_status === review.status &&
       Number.isFinite(result.verification?.time) && result.verification.time > previousTime && !unknownState(result);
     let ledger = {};
-    if (appended && ['verified', 'accepted_deviations'].includes(review.status)) {
+    if (appended && CLOSED.includes(review.status)) {
       // 自标未满足的条目在 planner / off 级别下记成 met，单独计数，不混进有依据的 all_met。
       const flaggedMet = flaggedCriteria(source).some((f) => (f.row ? review.report_rows ?? [] : review.criteria)
         .some((c) => (f.row ? c?.row === f.row : c?.index === f.index) && c.status === 'met'));
@@ -8413,6 +8433,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const checkOpen = openLevel !== 'off' && args.status === 'accepted_deviations';
       let supports;
       const closing = ['verified', 'accepted_deviations'].includes(args.status);
+      if (cfg.verifyPaused && args.status === 'verified' && (source.status !== 'completed' || !validReport(source.structured))) {
+        throw new Error('核验暂停期间须有完整的执行报告才能按报告结案。');
+      }
       const log = exec.agent.session?.log ?? [];
       // 抽查行与复核依据互不依赖，各自要起几次 wsl.exe（列表、读核验），并行查，少等几轮。
       const sampling = args.status === 'verified' ? sampleNotMet(source, owner, exec?.signal).catch(() => undefined) : undefined;
@@ -8438,7 +8461,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           }
         }
       }
-      const prepared = prepareReview(args, { ...source, evidenceLevel: level, openLevel, historicalGapReview: cfg.historicalGapReview, ...supports,
+      const prepared = prepareReview(args, { ...source, verifyPaused: cfg.verifyPaused, evidenceLevel: level, openLevel, historicalGapReview: cfg.historicalGapReview, ...supports,
         ...(openSupport ? { openSupport } : {}),
         noVerification: cfg.verificationReuse && (withoutVerificationProduct(source) || supports?.verifyLimit) });
       if (args.status === 'verified') {
@@ -8511,7 +8534,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         : undefined;
       const downstream = appended && args.status === 'needs_changes' && cfg.closeoutGuard !== false ? await downstreamLine(owner, job_id, exec?.signal) : '';
       const dagReviewLine = appended && cfg.dagDispatch.enabled
-        ? await onDagReviewRecorded(owner, job_id, args.status, exec).catch(error => {
+        ? await onDagReviewRecorded(owner, job_id, review.status, exec).catch(error => {
           ctx.logger?.warn?.(`[codex-conductor] DAG 复核推进失败：${errorText(error)}`);
           return '';
         })
@@ -11664,7 +11687,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const running = mine.filter(job => job.status === 'running').map(job => job.job_id);
     if (running.length) return `本对话 worktree 里还有单在跑（${running.join('、')}），全部核验通过后自动合并。`;
     const open = mine.filter(job => job.context?.write === true && job.status === 'completed' &&
-      !['verified', 'accepted_deviations'].includes(job.verification_status));
+      !CLOSED.includes(job.verification_status));
     const ids = (status) => open.filter(job => (job.verification_status === 'needs_changes') === status).map(job => job.job_id);
     const [flagged, waiting] = [ids(true), ids(false)];
     // 11-26 d70d85ff：几单记了 needs_changes 后改派新单补，原单一直挡着合并，规划端看不出要做什么。
@@ -11883,7 +11906,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     });
     const execStatus = job.execution_status ?? job.status;
     if (['running', 'unknown'].includes(execStatus)) return;
-    if (['verified', 'accepted_deviations'].includes(job.verification_status)) return;
+    if (CLOSED.includes(job.verification_status)) return;
     const acceptance = Array.isArray(job.context?.acceptance) && job.context.acceptance.length
       ? job.context.acceptance
       : (Array.isArray((job.report ?? job.structured)?.criteria) ? (job.report ?? job.structured).criteria : null);
@@ -12027,7 +12050,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           jobToIntent.get(j.job_id) === otherId &&
           jobBelongsToRepo(j) &&
           (j.execution_status ?? j.status) === 'completed' &&
-          ['verified', 'accepted_deviations'].includes(j.verification_status));
+          CLOSED.includes(j.verification_status));
         if (!passingJobs.length) continue;
 
         let touchedConflictAfterBaseline = false;
@@ -12575,7 +12598,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           Boolean(liveContradiction) ||
           (liveStatus === 'completed' && (
             Boolean(live.worktree_commit_error) ||
-            ['verified', 'accepted_deviations', 'needs_changes', 'invalid'].includes(live.verification_status)
+            [...CLOSED, 'needs_changes', 'invalid'].includes(live.verification_status)
           ))
         ),
       );
@@ -13212,7 +13235,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     for (const j2 of byId.values()) {
       if (!isAutoResolveJob(j2)) continue;
       if ((j2.execution_status ?? j2.status) !== 'completed') continue;
-      if (!['verified', 'accepted_deviations'].includes(j2.verification_status)) continue;
+      if (!CLOSED.includes(j2.verification_status)) continue;
       const i2 = jobToIntent?.get(j2.job_id) ?? canonicalIntentId(j2.context?.routing?.intent_id ?? j2.context?.intent_id);
       const key2 = j2.context?.routing?.auto_resolve_conflict_key ?? j2.context?.auto_resolve_conflict_key ?? null;
       let curParentId = j2.parent_job_id ?? j2.context?.continuation?.parent_job_id ?? j2.context?.routing?.parent_job_id ?? null;
@@ -13337,7 +13360,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const depUnverifiedWrite = depExecJobs.some(j =>
         j.context?.write === true &&
         (j.execution_status ?? j.status) === 'completed' &&
-        !['verified', 'accepted_deviations'].includes(j.verification_status));
+        !CLOSED.includes(j.verification_status));
       if (depUnverifiedWrite) {
         unmergedDeps.push(depId);
         continue;
@@ -13456,7 +13479,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       !j.context?.verification_of &&
       j.context?.write === true &&
       (j.execution_status ?? j.status) === 'completed' &&
-      !['verified', 'accepted_deviations'].includes(j.verification_status) &&
+      !CLOSED.includes(j.verification_status) &&
       !verifiedSupersededIds.has(j.job_id) &&
       !closedContradictionIds.has(j.job_id));
     const ids = (isNc) => open.filter(j => (j.verification_status === 'needs_changes') === isNc).map(j => j.job_id);
@@ -14580,7 +14603,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 if (mode === 'attention' && ['running', 'stopping'].includes(item.status)) continue;
                 // 当前查询有界完成后再退出观察；不取消正在执行的 Codex。
                 const value = withReport(await conductor.waitJob(item.job_id, 0));
-                const closed = ['verified', 'accepted_deviations'].includes(value.verification_status);
+                const closed = CLOSED.includes(value.verification_status);
                 const attention = !closed && (!['running', 'completed', 'cancelled'].includes(value.status) ||
                   (value.status === 'completed' && (value.review_status === 'needs_attention' ||
                     ['needs_changes', 'invalid'].includes(value.verification_status))));
@@ -15388,7 +15411,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           customFreeText: cfg.autoAnswer.freeText !== AUTO_ANSWER_DEFAULTS.freeText, whenRisky: cfg.autoAnswer.whenRisky },
         plannerReads: cfg.plannerReads, plannerReadAllowCount: cfg.plannerReadAllow.length,
         toolPolicy: cfg.toolPolicy, mcpWriteAllow: cfg.mcpWriteAllow, jobDiff: cfg.jobDiff !== false, closeoutGuard: cfg.closeoutGuard !== false, broadScopeGuard: cfg.broadScopeGuard !== false,
-        serviceTier: cfg.serviceTier || null, ...loadedGateway(cfg),
+        defaultEngine: cfg.defaultEngine, lockEngine: cfg.lockEngine, model: cfg.model, effort: cfg.effort,
+        readOnlyEffort: cfg.readOnlyEffort, serviceTier: cfg.serviceTier || null, ...loadedGateway(cfg),
+        verifyPaused: cfg.verifyPaused, autoVerify: cfg.autoVerify, verifyEngine: cfg.verifyEngine,
         plannerPromptFile: plannerFile, plannerPromptInjected: plannerInjected, executorPromptFile: cfg.executorPromptFile }, null, 1));
   } catch {}
   // 每 2 秒把排队或进行中的交接写进 handover-pending.json（只在变化时写），看门狗据此不去打扰这些会话。

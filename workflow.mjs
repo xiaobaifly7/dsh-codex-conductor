@@ -5,7 +5,7 @@ const nonempty = (value) => typeof value === 'string' && value.trim().length > 0
 const strings = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string');
 const questionKind = (blocker) => ['user_input', 'task_conflict'].includes(blocker.kind);
 const activeBlockers = (blockers, verificationStatus) =>
-  ['verified', 'accepted_deviations'].includes(verificationStatus) ? [] : blockers;
+  ['verified', 'report_accepted', 'accepted_deviations'].includes(verificationStatus) ? [] : blockers;
 
 export function validBlockers(blockers) {
   const fields = ['id', 'kind', 'message', 'question', 'resolution'];
@@ -47,7 +47,7 @@ export function sameCriteria(report, acceptance) {
 
 export function repeatedOutcome(value) {
   if (!object(value) || !['completed', 'failed'].includes(executionOf(value)) ||
-      ['verified', 'accepted_deviations', 'invalid'].includes(verificationOf(value))) return;
+      ['verified', 'report_accepted', 'accepted_deviations', 'invalid'].includes(verificationOf(value))) return;
   if (value.error_kind === 'model_refused') {
     const taskKey = nonempty(value.context?.task) ? normalizedTaskIdentity(value.context.task) : undefined;
     return { criteria: [], blockers: ['model_refused'], ...(taskKey ? { task_key: taskKey } : {}) };
@@ -172,9 +172,9 @@ export function blockingState(value) {
   const valid = validReport(report);
   let blockers = valid ? report.blockers ?? [] : [];
   const reviewBlockers = object(verification) && Object.hasOwn(verification, 'blockers');
-  if (['verified', 'accepted_deviations', 'needs_changes'].includes(status)) blockers = [];
+  if (['verified', 'report_accepted', 'accepted_deviations', 'needs_changes'].includes(status)) blockers = [];
   // Kept identical to the runner's blocking_summary; runner/fixtures/blocking_cases.json checks both.
-  if (reviewBlockers && validBlockers(verification.blockers) && !['verified', 'accepted_deviations'].includes(status)) blockers = verification.blockers;
+  if (reviewBlockers && validBlockers(verification.blockers) && !['verified', 'report_accepted', 'accepted_deviations'].includes(status)) blockers = verification.blockers;
   const active = activeBlockers(blockers, status);
   const result = (state, next_action) => ({ state, blockers,
     questions: active.filter(questionKind).map(({ id, question }) => ({ id, question })), next_action });
@@ -183,7 +183,7 @@ export function blockingState(value) {
       ['unknown', 'invalid'].includes(status) || (reviewBlockers && !validBlockers(verification.blockers))) {
     return result('unclassified', 'inspect_report');
   }
-  if (['verified', 'accepted_deviations'].includes(status)) return result('clear', 'done');
+  if (['verified', 'report_accepted', 'accepted_deviations'].includes(status)) return result('clear', 'done');
   if (!valid || value.report_status === 'invalid') return result('unclassified', 'inspect_report');
   if (active.some(questionKind)) return result('needs_input', 'ask_user');
   if (active.some((blocker) => blocker.kind === 'environment')) return result('waiting_environment', 'wait_condition');

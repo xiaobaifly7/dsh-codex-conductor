@@ -6057,6 +6057,18 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(self.invoke("--context-json", prompt=json.dumps({"prompt": "x", "context": bad}))["error_kind"],
                              "bad_arguments")
 
+    def test_report_accepted_is_closed_but_not_verified(self):
+        job = self.stored_job("report-only", {"status": "completed", "structured": self.sample_report()},
+                              context=self.sample_context())
+        review = self.sample_review(status="report_accepted", notes="未核验（核验已暂停）")
+        value = self.submit_review(job.name, review)
+        self.assertEqual(value.get("verification_status"), "report_accepted")
+        self.assertEqual(value["blocking"]["state"], "clear")
+        self.assertEqual(self.control("status", job.name)["verification"]["notes"], review["notes"])
+        self.assertEqual(self.control("list")["jobs"][0]["verification_status"], "report_accepted")
+        review["criteria"][0]["status"] = "not_met"
+        self.assertEqual(self.submit_review(job.name, review)["error_kind"], "bad_arguments")
+
     def test_independent_reviews_preserve_reports_and_close_attention(self):
         report = self.sample_report(deviations=["Used another implementation"])
         jd = self.stored_job("reviewed", {"status": "completed", "structured": report}, context=self.sample_context(),

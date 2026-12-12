@@ -703,7 +703,7 @@ window.__ModuleLoader__.load({
         too_large: '改动太大，没有记录 diff' };
       const executionText = { running: '运行中', completed: '已结束', failed: '执行失败', cancelled: '已取消', unknown: '状态待确认' };
       const pageJobs = jobs?.jobs ?? [];
-      const verificationText = { unreviewed: '未核验', verified: '已通过', needs_changes: '待修正', accepted_deviations: '已接受偏差', invalid: '记录异常' };
+      const verificationText = { unreviewed: '未核验', verified: '已通过', report_accepted: '未核验（核验已暂停）', needs_changes: '待修正', accepted_deviations: '已接受偏差', invalid: '记录异常' };
       const phaseText = { lock_wait: '排队等待目录写锁', engine_wait: '排队等待 Gemini 名额', codex_running: 'Codex 执行中', codex_reconnecting: '正在重连' };
       const when = (value) => new Date(value).toLocaleString('zh-CN');
 
@@ -949,7 +949,8 @@ window.__ModuleLoader__.load({
               job.duration_s != null && `耗时 ${Math.round(job.duration_s)} 秒`,
               !running && counts && `验收 ${counts.met} 通过 / ${counts.not_met} 未通过 / ${counts.blocked} 受阻`,
               job.error_kind && `失败原因 ${job.error_kind}`,
-              job.verification_status && `独立核验 ${verificationText[job.verification_status] || job.verification_status}`,
+              job.verification_status === 'report_accepted' ? verificationText.report_accepted :
+                job.verification_status && `独立核验 ${verificationText[job.verification_status] || job.verification_status}`,
               running && job.phase && `当前阶段 ${job.engine === 'gemini' && job.phase === 'codex_running' ? 'Gemini 执行中' : phaseText[job.phase] || job.phase}${job.attempt ? `（第 ${job.attempt} 轮）` : ''}`,
               running && (job.last_activity ? `最近活动 ${job.last_activity}` : job.updated_at && `最近活动 ${when(job.updated_at * 1000)}`),
               job.diff_status === 'captured' ? `改动 diff ${job.diff_files != null ? `${job.diff_files} 个文件` : '已记录'}` : diffText[job.diff_status],

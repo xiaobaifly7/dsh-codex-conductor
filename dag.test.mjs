@@ -1572,6 +1572,60 @@ test('M5: upstream write node ALWAYS forces independent verification even when p
   }
 });
 
+test('verifyPaused releases only clean settled DAG writes, including previously awaiting nodes', () => {
+  const validated = validateDagSubmit({ nodes: [
+    { id: 'A', task: 'Write the report', acceptance, must_verify: [1], write: true, scope: ['src/a.mjs'] },
+    { id: 'B', depends_on: ['A'], task: 'Use the report', acceptance, write: false },
+  ] });
+  for (const scenario of ['clean', 'awaiting_review', 'cross_intent', 'blocked', 'invalid', 'conflict', 'failed']) {
+    const dag = createDagRecord(validated, { owner: 'paused-dag' });
+    const [first, second] = dag.nodes;
+    if (scenario === 'cross_intent') {
+      first.intent_id = 'I1';
+      second.intent_id = 'I2';
+    }
+    first.state = scenario === 'awaiting_review' ? scenario : 'running';
+    first.active_job_id = 'JOB-A';
+    const report = makeReport();
+    if (scenario === 'blocked') report.criteria[0].status = 'blocked';
+    const job = { job_id: 'JOB-A', status: scenario === 'failed' ? 'failed' : 'completed',
+      report: scenario === 'invalid' ? null : report, context: { acceptance, must_verify: [1] } };
+    applyExecutionSettled(dag, 'A', job, { verifyPaused: true, autoVerifyMode: 'off', hasWorktreeConflict: scenario === 'conflict' });
+    if (['clean', 'awaiting_review', 'cross_intent'].includes(scenario)) {
+      assert.equal(first.state, 'passed', scenario);
+      assert.equal(first.verify_status, '未核验（核验已暂停）');
+      assert.equal(second.state, 'ready');
+    } else {
+      assert.equal(first.state, 'failed', scenario);
+      assert.notEqual(second.state, 'ready');
+    }
+  }
+});
+
+test('verifyPaused skips DAG catch-up verification and dispatches the dependent task', async () => {
+  const dir = mkdtempSync(path.join(rootTmp, 'paused-'));
+  const owner = 'paused-session';
+  const dag = createDagRecord(validateDagSubmit({ dag_id: 'dag-paused', nodes: [
+    { id: 'A', task: 'Write the report', acceptance, write: true, scope: ['src/a.mjs'] },
+    { id: 'B', depends_on: ['A'], task: 'Use the report', acceptance, write: false },
+  ] }), { owner });
+  Object.assign(dag.nodes[0], { state: 'awaiting_review', active_job_id: 'JOB-A', job_history: ['JOB-A'] });
+  mkdirSync(path.join(dir, 'dags'), { recursive: true });
+  writeJsonAtomic(path.join(dir, 'dags', `${owner}.json`), { owner, active: dag, archived: [] });
+  const preSeedJobs = [{ job_id: 'JOB-A', status: 'completed', execution_status: 'completed', report_status: 'valid',
+    verification_status: 'unreviewed', cwd: '/work/project', sandbox: 'workspace-write', finished_at: Date.now() / 1000 + 60,
+    context: { owner, write: true, acceptance, must_verify: [1], task: 'Write the report', routing: { dag_id: dag.dag_id, dag_node_id: 'A' } },
+    structured: makeReport() }];
+  const check = makeHarness({ stateDir: dir, agents: [], config: { verifyPaused: true, autoVerify: 'flagged' }, preSeedJobs });
+  try {
+    await check.emitAgentCreated(makeAgent(owner));
+    assert.deepEqual(check.starts.map(start => start.payload.context.routing?.dag_node_id), ['B']);
+    assert.ok(!check.starts.some(start => start.payload.context.verification_of));
+  } finally {
+    check.dispose();
+  }
+});
+
 test('M6: offline-completed write node before agent/created recovers and dispatches verification once agent/created fires', async () => {
   const dir = mkdtempSync(path.join(rootTmp, 'm6-'));
   const validated = validateDagSubmit({
