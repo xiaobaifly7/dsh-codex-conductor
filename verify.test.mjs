@@ -1586,6 +1586,34 @@ test('lockEngine runs every task, continuation and verification on Gemini with t
   assert.deepEqual(geminiOnly(verified.start().argv), ['gemini', 'gemini-4-neon-medium', undefined, undefined]);
 });
 
+test('Neon requires a matching account catalog and pins the approved account for the runner', async () => {
+  const { geminiArgv } = await import('./engines.mjs');
+  const accountPool = path.join(localAppData, 'neon-pool.json');
+  const modelCatalog = path.join(localAppData, 'neon-catalog.json');
+  const model = 'gemini-4-neon-high';
+  const config = { gemini: { ...gemini, executionModel: model, accountPool, modelCatalog } };
+  writeFileSync(accountPool, JSON.stringify({ activeAccountIds: { google: 'unknown' },
+    accounts: ['unknown', 'hydro', 'full'].map(id => ({ id, dir: `D:/pool/${id}`, enabled: true })) }));
+  const accounts = { hydro: { models: [{ id: 'gemini-4-hydrogen', efforts: ['high'] }] } };
+  assert.throws(() => geminiArgv({}, config), /目录/);
+  writeFileSync(modelCatalog, JSON.stringify({ accounts }));
+  assert.throws(() => geminiArgv({}, config), /目录/);
+  assert.equal(geminiQuotaCap(accountPool, model, 10, { modelCatalog }).usableCount, 0);
+  accounts.full = { models: [{ id: 'gemini-4-neon', efforts: ['high'] }] };
+  writeFileSync(modelCatalog, JSON.stringify({ accounts }));
+  assert.equal(option(geminiArgv({}, config), '--agy-account-id'), 'full');
+  assert.equal(geminiQuotaCap(accountPool, model, 10, { modelCatalog }).usableCount, 1);
+  assert.throws(() => geminiArgv({ conversation_id: 'old', agy_home: 'D:/pool/unknown' }, config), /目录/);
+  assert.throws(() => geminiArgv({ conversation_id: 'old', agy_home: 'D:/pool/hydro' }, config), /目录/);
+});
+
+function writeQuotaCatalog(dir, ids) {
+  const models = [{ id: 'gemini-4-neon', efforts: ['medium', 'high'] }, { id: 'gemini-2.5-pro' }];
+  writeFileSync(path.join(dir, 'model-catalog.json'), JSON.stringify({
+    accounts: Object.fromEntries(ids.map(id => [id, { models }])),
+  }));
+}
+
 test('the agy pool account must support the model and have quota left', async (t) => {
   const { poolAccount } = await import('./engines.mjs');
   const dir = mkdtempSync(path.join(tmpdir(), 'conductor-pool-model-'));
@@ -1596,6 +1624,7 @@ test('the agy pool account must support the model and have quota left', async (t
   const pool = (quota) => ({ activeAccountIds: { google: 'old' }, accounts: [
     { id: 'old', dir: 'D:\pool\old', enabled: true, quotas: { google: { remainingFraction: 1, models: [{ modelId: 'gemini-2.5-pro' }] } } },
     { id: 'new', dir: 'D:\pool\new', enabled: true, quotas: { google: quota } }] });
+  writeQuotaCatalog(dir, ['old', 'new', 'acc_primary', 'other']);
   writeFileSync(file, JSON.stringify(pool(neon)));
   // The pinned account has no Gemini 4, so a Neon task goes to the one whose quota lists it (any effort variant).
   assert.equal(poolAccount(file, 'gemini-4-neon-medium').id, 'new');
@@ -1793,6 +1822,7 @@ test('quota-aware Gemini concurrency cap adjusts by pool tier, respects smaller 
   const later5h = new Date(Date.now() + 3600e3).toISOString();
   const laterWeek = new Date(Date.now() + 5 * 86400e3).toISOString();
   const secretToken = 'sk-secret-pool-token-999';
+  writeQuotaCatalog(dir, ['a1', 'a2', 'acc_auth_req', 'acc_disabled']);
   const makePool = (accounts) => ({
     version: 1,
     activeAccountIds: { google: accounts[0]?.id },
@@ -1971,6 +2001,7 @@ test('gemini.quotaTierCap false preserves account quota prechecks', async (t) =>
 test('when all usable accounts are benched only by 5h quota, rejection states the earliest resetTime and advises waiting until reset', async (t) => {
   const { poolAccount } = await import('./engines.mjs');
   const dir = mkdtempSync(path.join(tmpdir(), 'conductor-5h-reset-'));
+  writeQuotaCatalog(dir, ['a1', 'a2', 'acc_primary']);
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'pool.json');
   const earlierReset = new Date(Date.now() + 3600e3).toISOString();

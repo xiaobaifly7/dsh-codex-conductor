@@ -152,11 +152,13 @@ function modelInCatalog(model, entry) {
   return !key || entry.names.has(key) || entry.names.has(key.replace(/\./g, '-'));
 }
 
+export const isNeon = model => /(?:^|-)neon(?:-|$)/i.test(String(model ?? '').trim());
+
 function compatibleAccounts(accounts, catalog, model) {
-  if (!model || !catalog) return accounts;
+  if (!model) return accounts;
   return accounts.filter(account => {
     const entry = catalogForAccount(catalog, account, accounts.length);
-    return !entry || modelInCatalog(model, entry);
+    return entry ? modelInCatalog(model, entry) : !isNeon(model);
   });
 }
 
@@ -176,7 +178,7 @@ function accountDisplay(account) {
 // 只读 DSH agy 插件的账号池：每个账号有自己的 HOME 目录和代理，换号、冷却和额度由 DSH 插件维护，这里不写回。
 // home 是续接原会话时原账号的目录：agy 会话按 HOME 分开保存，续接只能回到原账号。
 // 选号按 DSH agy-link 的 isAccountEligible：启用、未要求重新登录、未冷却，额度组剩余不到 10% 或本周不到 5% 时等它重置。
-// 额度组列了这个模型的账号优先；没列的仍可用作后备：主账号的额度列表里没有 Gemini 4，agy 实际却能用它跑 Neon。
+// 额度列表仅用于排序，Neon 必须先由模型目录确认。
 // 若 model-catalog.json 已记录该账号的可用模型目录且不包含请求模型，则在预检（入队前）直接拒绝并列出目录内模型。
 // 主账号用系统用户目录（systemHome，没有 dir），HOME 取本机用户目录；此前它被整个漏掉，池里只剩一个号。
 export function poolAccount(file, model, home, { modelCatalog, maxWaitMs = 0 } = {}) {
@@ -192,6 +194,7 @@ export function poolAccount(file, model, home, { modelCatalog, maxWaitMs = 0 } =
     const account = accounts.find((a) => samePath(a.dir, home));
     if (!account) throw new Error('原 Gemini 会话所在的 agy 账号已不在 DSH 账号池里，无法续接；请用 fresh: true 开新会话');
     const entry = catalogForAccount(catalog, account, accounts.length);
+    if (!entry && isNeon(model)) throw new Error(`原会话账号的模型目录无法确认支持 ${model}，未入队。`);
     if (entry && !modelInCatalog(model, entry)) {
       throw new Error(`账号目录不匹配：模型 ${model} 不在原会话账号 ${accountDisplay(account)} 的模型目录中（目录里有：${entry.labels.join('、')}）；未入队。请换用该账号目录里的模型，或用 fresh: true 开新会话`);
     }
@@ -211,6 +214,7 @@ export function poolAccount(file, model, home, { modelCatalog, maxWaitMs = 0 } =
   const { candidates, benchStates, usable, coolingDown } = poolEligibility(compatible, family, now);
   const pick = (list) => [pool.activeAccountIds?.[family], pool.lastActiveAccountId].map((id) => list.find((a) => a.id === id)).find(Boolean) ?? list[0];
   if (!compatible.length && accounts.length) {
+    if (isNeon(model)) throw new Error(`没有账号的模型目录确认支持 ${model}，未入队。请先刷新账号模型目录。`);
     const selected = pick(accounts.filter(supports)) ?? pick(accounts);
     const entry = catalogForAccount(catalog, selected, accounts.length);
     const others = accounts.length > 1 ? `（其余 ${accounts.length - 1} 个账号目录同样不包含 ${model}）` : '';
@@ -342,15 +346,20 @@ export function geminiArgv(args, cfg, { warn, onQuotaCap } = {}) {
   const model = cfg.gemini.forceModel ? configured : args.model ?? (args.conversation_id ? undefined : configured);
   if (effort !== undefined && !GEMINI_EFFORTS.includes(effort)) throw new Error(`Gemini effort 必须是 ${GEMINI_EFFORTS.join('、')}`);
   // Windows 上 agy 的登录是全机一个凭据，换 HOME 换不了号：账号由 runner 每次启动 agy 前向 dsh-agy-link 租用（--agy-pool）。
-  // 这里只预检池里还有可用账号；续接把原会话的账号目录传过去钉住，没记 agy_home 的会话在主账号的目录（本机用户目录）里。
+  // Neon 租号固定到通过目录预检的账号。续接仍使用原会话的 HOME。
   // --agy-primary-home 是主账号的 HOME：没有租约时只用主账号，也在这里运行。
   const pool = cfg.gemini.accountPool;
   const modelCatalog = cfg.gemini.modelCatalog;
   let pinned = null;
+  let accountId;
   let capInfo = null;
   if (pool) {
     const options = quotaOptions(cfg);
     const account = poolAccount(pool, model ?? configured, args.conversation_id ? args.agy_home || homedir() : undefined, options);
+    if (isNeon(model ?? configured)) {
+      if (!account.id) throw new Error('Neon 账号缺少 ID，无法锁定租约，未入队。');
+      accountId = account.id;
+    }
     if (args.conversation_id) pinned = account.dir;
     capInfo = geminiQuotaCap(pool, model ?? configured, cfg.maxGeminiRunningJobs, { warn, ...options });
     onQuotaCap?.(capInfo);
@@ -368,6 +377,7 @@ export function geminiArgv(args, cfg, { warn, onQuotaCap } = {}) {
     ...(effort ? ['--effort', effort] : []),
     ...(model ? ['--model', model] : []),
     ...(pool ? ['--agy-pool', pool, '--agy-primary-home', homedir()] : []),
+    ...(accountId ? ['--agy-account-id', accountId] : []),
     ...(pinned ? ['--agy-home', pinned] : []),
     ...(proxy ? ['--agy-proxy', proxy] : []),
     ...(effectiveCap == null ? [] : ['--max-engine-running', String(effectiveCap)])];

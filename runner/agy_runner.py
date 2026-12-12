@@ -433,20 +433,22 @@ class AccountLease:
                 kind = _retry_kind(delay / 1000)
         raise LeaseError(message, kind, **metadata)
 
-    def acquire(self, conversation, home, proxy, primary_home=None, wait_ms=LEASE_WAIT_MS, timeout=None):
+    def acquire(self, conversation, home, proxy, primary_home=None, wait_ms=LEASE_WAIT_MS, timeout=None, account_id=None):
         """Return (home, proxy) for agy. A held lease also sets self.env.
 
         timeout optionally bounds acquisition in seconds, including connect and response waits.
 
         primary_home is the DSH host's home directory, where the primary keeps its conversations. A conversation lives
         under its account's HOME, so a continuation pins that account (no home, or the primary's: the primary); a fresh
-        run lets dsh-agy-link choose. Without the lease API a run goes to the primary in primary_home unleased, and a
+        run lets dsh-agy-link choose unless pinned by catalog. Without the lease API an unpinned run uses the primary, and a
         secondary's conversation fails rather than run as the wrong identity."""
         started = time.monotonic()
         primary = self.primary()
         secondary = bool(home) and not (primary_home and _same_dir(home, primary_home))
         pin = {}
-        if conversation:
+        if account_id:
+            pin = {"accountId": account_id}
+        elif conversation:
             pin = ({"accountDir": home} if secondary else {"accountId": primary["id"]} if primary.get("id")
                    else {"accountDir": home} if home else None)
         try:
@@ -455,7 +457,14 @@ class AccountLease:
                                  provider_not_started=True)
             remaining = None if timeout is None else timeout - (time.monotonic() - started)
             self.lease_id, self.account, ttl, self.env = self._acquire(pin, wait_ms, remaining)
+            if account_id and self.account.get("id") != account_id:
+                self.release(True)
+                raise LeaseError("lease differed from the catalog-approved account; agy was not started",
+                                 provider_not_started=True)
         except LeaseUnavailable as error:
+            if account_id:
+                raise LeaseError("catalog-approved account requires a lease; agy was not started",
+                                 provider_not_started=True) from None
             if conversation and secondary:
                 raise LeaseError(f"cannot continue a conversation of the agy account at {home} without a dsh-agy-link "
                                  f"lease, it would run as the wrong account: {error}", provider_not_started=True) from None

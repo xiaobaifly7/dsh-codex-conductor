@@ -16,11 +16,11 @@ const stateDir = () => fs.mkdtempSync(path.join(root, 'state-'));
 const agent = id => ({ id, status: 'idle', session: { header: { cwd: root }, log: [] } });
 const report = { summary: 'ok', criteria: [{ criterion: 'result complete', status: 'met', evidence: 'fixture' }],
   files_changed: [], deviations: [], unresolved: [], blockers: [] };
-function harness({ directory = stateDir(), config = {}, run, jobs } = {}) {
+function harness({ directory = stateDir(), config = {}, run, jobs, subagents } = {}) {
   const tools = {}, commands = {}, handlers = {}, agents = new Map(), warnings = [];
   const ctx = { tools: { register(t) { tools[t.name] = t; }, guard() {} },
     on(name, cb) { (handlers[name] ??= []).push(cb); return () => {}; },
-    get(name) { return { commands: { register(c) { commands[c.name] = c; } }, agents, jobs }[name]; },
+    get(name) { return { commands: { register(c) { commands[c.name] = c; } }, agents, jobs, subagents }[name]; },
     logger: { warn(message) { warnings.push(message); }, info() {} } };
   apply(ctx, { stateDir: directory, autoVerify: 'off', closeoutGuard: false, taskBriefGuard: 'off',
     convergenceGuard: false, historicalGapReview: false, continueFreshAboveTokens: 0,
@@ -28,6 +28,49 @@ function harness({ directory = stateDir(), config = {}, run, jobs } = {}) {
   run ?? (async () => ({ status: 'completed', jobs: [], total: 0, groups: [] })));
   return { tools, commands, handlers, agents, directory, warnings };
 }
+
+test('agy_ask shares a rolling hour across descendants, direct mode and reloads', async (context) => {
+  const directory = stateDir();
+  const lead = agent('lead'), child = agent('child'), nested = agent('nested'), other = agent('other');
+  for (const [member, parent] of [[child, lead], [nested, child]]) {
+    Object.assign(member.session.header, { origin: 'subagent', parentSession: parent.id });
+  }
+  const subagents = { rootOf: member => [child, nested].includes(member) ? lead : member };
+  const load = () => harness({ directory, subagents, config: { workspaces: [root] } });
+  let plugin = load();
+  const invoke = (member, name = 'agy_ask') => plugin.handlers['tools/execute'][0](
+    { name, agent: member, arguments: {} }, async () => 'called');
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  assert.equal(await invoke(lead), 'called');
+  now += 90_000;
+  assert.deepEqual(await Promise.all([child, nested, lead, child].map(member => invoke(member))), Array(4).fill('called'));
+  plugin = load();
+  assert.match((await invoke(nested)).error?.message ?? '', /本小时 agy_ask 次数已用完.*59 分钟后恢复.*codex_run/);
+  assert.equal(plugin.commands.conductor.handler({ agent: lead, rawInput: 'on' }).kind, 'success');
+  assert.equal((await invoke(lead)).isError, true);
+  assert.equal(await invoke(other), 'called');
+  for (const name of ['codex_run', 'codex_review', 'agy_status']) assert.equal(await invoke(lead, name), 'called');
+  now += 3_510_000;
+  assert.equal(await invoke(nested), 'called');
+  assert.equal((await invoke(child)).isError, true);
+});
+
+test('agy_ask fails closed on unreadable counts or unresolved subagent ownership', async () => {
+  const plugin = harness({ config: { agyAskPerHour: 1 } });
+  const invoke = member => plugin.handlers['tools/execute'][0]({ name: 'agy_ask', agent: member }, async () => 'called');
+  const child = agent('child');
+  child.session.header.origin = 'subagent';
+  assert.equal((await invoke(child)).isError, true);
+  assert.equal(await invoke(agent('root')), 'called');
+  assert.equal((await invoke(agent('root'))).isError, true);
+  const file = path.join(plugin.directory, 'agy-ask.json');
+  for (const invalid of ['{', '{}', '[{"root":"root","at":null}]']) {
+    fs.writeFileSync(file, invalid);
+    assert.equal((await invoke(agent('other'))).isError, true);
+    assert.equal(fs.readFileSync(file, 'utf8'), invalid);
+  }
+});
 
 test('A1 direct mode updates preserve other instances and refresh live readers', () => {
   const directory = stateDir();

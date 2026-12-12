@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.272` 根对话共享 agy_ask 次数与 Neon 账号选择
+- 主对话和所有层级子代理滚动一小时共用 5 次 `agy_ask`，直接模式同样生效。可用正整数 `agyAskPerHour` 调整上限。计数随状态目录保留，无法确认归属或读写计数时拒绝调用。
+- 使用账号池的 Neon 派单和写作仅租用模型目录明确支持目标型号的账号。无兼容账号时不入队，租约不可用或账号不符时不启动 agy。
+
 `0.9.271` 派单、合并与只读核验审查修复
 - 用户停止后，DAG 暂停已认领节点，自动解冲突在提交前复查停止状态，通知在确定接收会话后再检查，未送达的通知保留待处理。Gemini 五小时额度耗尽时延后调度，手动恢复可清除等待。源任务查询失败时保留重试，先回放已记录的通过、接受偏差或返工结论，再处理旧核验。
 - 引擎锁同时约束新单、续接、额度切换、失败接替和指定核验引擎，接替任务不再递归接替。按模型目录、冷却和固定账号统一计算可用性与并发上限。首次租号和轮询都遵守剩余等待时间。Gemini 延迟终止失败后需确认进程树已结束，预检失败释放未启动槽位。派单门禁只改命中片段，保留周边指令和排除文本，匹配有歧义时保留原文并拦截。
@@ -533,6 +537,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.272` Shared agy_ask limits and Neon account selection
+- A root conversation and all its subagents share five `agy_ask` calls per rolling hour, including in direct mode. Set `agyAskPerHour` to a positive integer to override the limit. Counts survive reloads. Calls fail closed if ownership or counter storage is unavailable.
+- Pooled Neon jobs and writing requests require a catalog match. Dispatch rejects jobs with no compatible account. A missing or mismatched lease prevents agy from starting.
 
 `0.9.271` Dispatch, merge, and read-only verification audit fixes
 - Pause claimed DAG nodes after a user stop. Recheck automatic conflict resolution before dispatch and notices after recipient lookup, keeping undelivered notices pending. Defer work until the five-hour Gemini quota resets and clear delays on manual resume. Retry unavailable source jobs and replay recorded approvals, accepted deviations, or rework before processing stale verification.
