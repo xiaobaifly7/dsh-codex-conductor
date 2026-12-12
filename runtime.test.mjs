@@ -53,6 +53,30 @@ test('panel settings preserve comments, quotes, nested fields, other entries and
   assert.deepEqual(readFileSync(f.profileFile), Buffer.concat([before.subarray(0, 3), Buffer.from(expected)]));
 });
 
+test('panel autoVerify saves only the mode in nested YAML and still edits scalar modes', (t) => {
+  const fixtureFiles = fixture(t);
+  const base = profile(fixtureFiles.moduleUrl).replace('    config:\n', '    config:\n      verifyPaused: false\n      autoVerify:');
+  const risk = '        riskTier: false # keep\n        riskTierSample: 0.12\n';
+  for (const [before, after, mode] of [
+    [" # policy\n        mode: 'flagged' # keep\n" + risk, " # policy\n        mode: 'off' # keep\n" + risk, 'off'],
+    ['\n' + risk, '\n        mode: "off"\n' + risk, 'off'],
+    [' "off" # legacy\n', ' "flagged" # legacy\n', 'flagged'],
+  ]) {
+    const original = base.replace('autoVerify:', `autoVerify:${before}`);
+    writeFileSync(fixtureFiles.profileFile, original);
+    saveRuntimeSettings({ ...fixtureFiles, changes: { autoVerify: mode } });
+    assert.equal(readFileSync(fixtureFiles.profileFile, 'utf8'), original.replace(before, after));
+  }
+  const duplicate = base.replace('autoVerify:', 'autoVerify:\n        mode: flagged\n        mode: "off"\n');
+  writeFileSync(fixtureFiles.profileFile, duplicate);
+  assert.throws(() => saveRuntimeSettings({ ...fixtureFiles, changes: { autoVerify: 'flagged' } }), /重复/);
+  assert.equal(readFileSync(fixtureFiles.profileFile, 'utf8'), duplicate);
+});
+
+test('panel timeout validation identifies the shared task budget', () => {
+  assert.throws(() => validatePanelSettings({ timeoutSeconds: 0 }), /任务总超时秒数/);
+});
+
 test('panel settings insert absent fields/config using surrounding indentation without touching other scalars', (t) => {
   const f = fixture(t);
   for (const config of ['', '      config:\n        unrelated: keep\n',
@@ -574,6 +598,7 @@ const runtimeExec = { agent: { id: 'runtime-owner' } };
 
 test('idle reload waits for all running session turns even with no Codex tasks, including turns starting during listing', async (t) => {
   const f = fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const original = profile(f.moduleUrl);
   writeFileSync(f.profileFile, original);
   const sessions = [{ id: 'model-request', status: 'idle' }, { id: 'subagent', status: 'running' }, { id: 'finished', status: 'idle' }];
@@ -595,15 +620,24 @@ test('idle reload waits for all running session turns even with no Codex tasks, 
   assert.match(observer.progress.at(-1), /等 2 个会话的当前一轮结束/);
   assert.equal(readFileSync(f.profileFile, 'utf8'), original);
   sessions[0].status = 'idle';
-  await delay(5200);
+  t.mock.timers.tick(4999);
+  await new Promise(setImmediate);
+  assert.equal(lists, 1);
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  assert.equal(lists, 2);
   assert.equal(readFileSync(f.profileFile, 'utf8'), original);
-  const status = await tool.execute({ action: 'status' });
-  assert.equal(status.active_sessions, 1);
-  assert.ok(status.idle_wait.remaining_seconds < waiting.idle_wait.remaining_seconds);
+  const observed = await tool.execute({ action: 'status' });
+  assert.equal(observed.active_sessions, 1);
+  assert.equal(observed.idle_wait.remaining_seconds, waiting.idle_wait.remaining_seconds - 5);
   assert.match(observer.progress.at(-1), /等 1 个会话的当前一轮结束/);
   sessions[1].status = 'idle';
-  const expected = await requestedModule(f);
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  const expected = status(f).profile_module;
+  assert.ok(expected && expected !== f.moduleUrl);
   marker(f, { ...runtimeIdentity(f.moduleUrl), module: expected });
+  t.mock.timers.tick(50);
   const result = JSON.parse((await observer.done).result);
   assert.equal(result.status, 'reloaded');
   assert.equal(result.active_sessions, 0);
@@ -664,12 +698,11 @@ test('timed out pending settings remain saved with a visible error and do not re
   const original = profile(f.moduleUrl);
   writeFileSync(f.profileFile, original);
   const session = { status: 'running' };
-  let now = Date.now();
-  t.mock.method(Date, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const tool = runtimeTool(f, { agents: { list: () => [session] } });
   await tool.execute({ action: 'reload' }, { panel: true }, { model: 'still-pending' });
-  now += 10 * 60 * 1000 + 1000;
-  await delay(5200);
+  t.mock.timers.tick(10 * 60 * 1000 + 1000);
+  await new Promise(setImmediate);
   const status = await tool.execute({ action: 'status' });
   assert.equal(status.idle_wait.status, 'timed_out');
   assert.deepEqual(status.pending_settings.changes, { model: 'still-pending' });

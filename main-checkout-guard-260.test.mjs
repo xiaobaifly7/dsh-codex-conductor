@@ -185,6 +185,60 @@ function windowsShortPath(p) {
   }
 }
 
+test('N6 missing input detection handles nested cwd, incomplete snapshots, shared files and explicit outputs', context => {
+  const root = makeTempDir(context, 'conductor-input-refs-');
+  const repo = path.join(root, 'source');
+  const target = path.join(root, 'slot');
+  const cwd = path.join(target, 'reports');
+  const routing = { worktree_repo: repo, worktree_path: target };
+  for (const base of [repo, target]) mkdirSync(path.join(base, 'reports'), { recursive: true });
+  for (const name of ['v49.json', 'shared.json', 'output.md', '基线 报告.md']) writeFileSync(path.join(repo, 'reports', name), 'data');
+  writeFileSync(path.join(cwd, 'shared.json'), 'shared');
+  const check = (task, extra = {}) => worktree.missingWorktreeInputs({ task, acceptance: [], ...extra }, cwd, routing);
+  assert.deepEqual(check('先读取 ./v49.json 和 shared.json，再输出结果。'), ['reports/v49.json']);
+  assert.deepEqual(check('读取 `基线 报告.md` 后给出判断。'), ['reports/基线 报告.md']);
+  assert.deepEqual(check(`请参考 ${toWslMount(path.join(target, 'reports', 'v49.json'))}。`), ['reports/v49.json']);
+  assert.deepEqual(check('写入 output.md，禁止读取 v49.json。', { scope: ['output.md'] }), []);
+  assert.deepEqual(check('读取 https://example.org/reports/v49.json 中的内容。'), []);
+  assert.deepEqual(check('读取 shared.json。', { acceptance: ['核对 v49.json'], expect_blocked: [1] }), []);
+});
+
+test('N6 unavailable original inputs stop both conversation and per-job dispatch before start and release the slot', async context => {
+  for (const perJob of [true, false]) {
+    const root = makeTempDir(context, 'conductor-missing-input-');
+    const repo = path.join(root, 'project name');
+    const stateDir = path.join(root, 'state');
+    const git = initGitRepo(repo, { 'src/main.txt': 'base', 'data/known.json': '{}', '.gitignore': 'cache/\n' });
+    const report = 'data/基线 v49.md';
+    const data = 'data/v49.json';
+    const output = 'data/v50.md';
+    for (const file of [report, data, output, 'data/other.json']) writeFileSync(path.join(repo, file), 'local only');
+    git('add', '--', report);
+    const harness = createHarness({ sessionId: 'session-01234567', workDir: repo, log: [userEvent('核对数据并写报告')],
+      config: { stateDir, dispatchConsistency: true, workspaces: [root], worktree: { repos: [repo], root: path.join(root, 'trees'), perJob } } });
+    await harness.tools.get('codex_intent').execute({ action: 'open', quote: '核对数据并写报告', tag: '核对数据' }, harness.exec);
+    const dispatch = (task, acceptance) => harness.tools.get('codex_run').execute({ task, acceptance, write: true, intent_id: 'I1',
+      cwd: repo, scope: [output], required_writes: [output] }, harness.exec);
+    await assert.rejects(dispatch(`读取 "${path.join(repo, report)}"，在 ${output} 写报告。`, [`根据 ${data} 复算结果`]), error => {
+      assert.match(error.message, /worktree.*缺少输入/);
+      assert.ok(error.message.includes(report) && error.message.includes(data));
+      assert.doesNotMatch(error.message, /other\.json|v50\.md|local only/);
+      assert.match(error.message, /未启动/);
+      return true;
+    });
+    assert.equal(harness.dispatched.length, 0);
+    if (perJob) {
+      const slots = Object.values(JSON.parse(readFileSync(path.join(stateDir, 'job-worktrees.json'), 'utf8')).slots);
+      assert.ok(slots.length > 0 && slots.every(slot => slot.status === 'idle' && !slot.owner));
+      assert.equal(existsSync(path.join(slots[0].path, data)), false);
+    }
+    const success = await dispatch(`读取 data/known.json，写入 ${output}。不要读取 data/other.json。`, ['复算结果完整']);
+    assert.ok(success.job_id);
+    assert.equal(harness.dispatched.length, 1);
+    assert.equal(readFileSync(path.join(repo, output), 'utf8'), 'local only');
+  }
+});
+
 test('item 1: cross-repo write and direct main-checkout write are rejected before dispatch, while read-only and dedicated-cwd writes succeed', async (t) => {
   const root = makeTempDir(t, 'guard260-item1-');
   const repoA = path.join(root, 'repo-a');
@@ -809,6 +863,7 @@ test('review-261 must-fix #4 & sug #3: junction + .. escape into main checkout i
   const opened = await worktree.openWorktree({ repo: repoA, root: wtRoot, owner: 'session-77773333' });
   assert.ok(opened.path, 'worktree must open');
   const slotDir = opened.path;
+  symlinkSync(path.join(repoA, 'ignored_dir'), path.join(slotDir, 'ignored_dir'), process.platform === 'win32' ? 'junction' : 'dir');
 
   // Must-fix #4: junction + .. escaping back into tracked main checkout file MUST be rejected
   const escapeHit = worktree.findCrossRepoMainCheckoutWrite({

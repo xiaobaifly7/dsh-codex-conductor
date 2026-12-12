@@ -152,6 +152,7 @@ FAKE_CODEX = textwrap.dedent(r"""
         finish()
     elif mode == "write_file":
         Path("new.txt").write_bytes(b"written by the job\n")
+        say(type="item.completed", item={"type": "file_change", "changes": [{"path": "new.txt", "kind": "update"}]})
         finish()
     elif mode in ("sqlite_read", "sqlite_write"):
         # Reading a WAL database rewrites its -shm index; writing changes the database itself.
@@ -300,7 +301,41 @@ FAKE_CODEX = textwrap.dedent(r"""
                                          "changes": [{"path": os.path.join(os.getcwd(), "keep", "a.txt"), "kind": "update"},
                                                      {"path": os.path.join(os.getcwd(), "other.txt"), "kind": "update"}]})
         finish()
-    elif mode == "gated_ok":
+    elif mode == "delivery_patch":
+        target = Path(os.environ["FAKE_PATCH"])
+        action = os.environ["FAKE_ACTION"]
+        if action == "delete_gated":
+            (state / "ready").touch()
+            deadline = time.monotonic() + 30
+            while not (state / "release").exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+        if action.startswith("delete"):
+            target.unlink()
+            if action == "delete_parent":
+                target.parent.rmdir()
+        else:
+            target.write_bytes(b"patch")
+        say(type="item.completed", item={"type": "file_change", "status": "completed",
+            "changes": [{"path": str(target), "kind": "delete" if action.startswith("delete") else "update"}]})
+        if action == "gated":
+            deadline = time.monotonic() + 30
+            while not (state / "release").exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+        finish()
+    elif mode in ("gated_ok", "gated_patch", "gated_command", "gated_read"):
+        if mode == "gated_patch":
+            Path("mine.txt").write_bytes(b"patch")
+            Path("a.txt").write_bytes(b"temporary")
+            Path("gone.txt").write_bytes(b"temporary")
+            say(type="item.completed", item={"type": "file_change", "status": "completed",
+                "changes": [{"path": "mine.txt", "kind": "add"}, {"path": "a.txt", "kind": "update"},
+                            {"path": "gone.txt", "kind": "update"}]})
+        if mode == "gated_command":
+            command = {"type": "command_execution", "id": "shell", "command": "echo command > mine.txt"}
+            say(type="item.started", item={**command, "status": "in_progress"})
+            subprocess.run([sys.executable, "-B", "-c", "from pathlib import Path; Path('mine.txt').write_bytes(b'command')"],
+                           check=True)
+            say(type="item.completed", item={**command, "status": "completed", "exit_code": 0})
         active = state / "writer-active"
         active.mkdir()  # A second model running concurrently must fail the test.
         try:
@@ -310,6 +345,11 @@ FAKE_CODEX = textwrap.dedent(r"""
                 if time.monotonic() >= deadline:
                     raise RuntimeError("test release gate timed out")
                 time.sleep(.01)
+            if mode == "gated_read":
+                command = {"type": "command_execution", "id": "inspect", "command": "cat other.txt"}
+                say(type="item.started", item={**command, "status": "in_progress"})
+                Path("other.txt").read_bytes()
+                say(type="item.completed", item={**command, "status": "completed", "exit_code": 0})
             finish()
         finally:
             active.rmdir()
@@ -344,6 +384,11 @@ FAKE_AGY = textwrap.dedent(r"""
         sys.exit(1)
     if mode == "deny":
         print("command blocked by permissions", file=sys.stderr, flush=True)
+    if mode in ("failed_usage", "foreign_usage"):
+        say(event="result", result={"status": "ERROR", "error": "provider unavailable",
+            "conversation_id": conversation if mode == "failed_usage" else "other-conversation",
+            "usage": {"input_tokens": 20, "output_tokens": 3, "total_tokens": 23}})
+        sys.exit(1)
     if mode in ("provider_error", "stderr_error"):
         error = json.loads(os.environ["FAKE_AGY_ERROR"])
         if mode == "stderr_error":
@@ -755,6 +800,49 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((result["attempts"], len(calls), kills), (2, 2, 2))
         self.assertEqual(result["repeat_guard"]["blocks"][0], result["repeat_guard"]["blocks"][1])
 
+    def test_failed_retry_preserves_completed_commands_and_only_latest_thread_usage(self):
+        dropped = {"type": "turn.failed", "error": {"message": "stream disconnected"}}
+        latest = {"input_tokens": 32, "output_tokens": 5, "cached_input_tokens": 20, "reasoning_output_tokens": 3}
+        job, result, _, _ = self.repeat_job("failed-retry",
+            [*self.repeat_step(1, 0, seconds=1200), {**dropped, "usage": {"input_tokens": 12}}],
+            [*self.repeat_step(2, 0), *self.repeat_step(3, None), {**dropped, "usage": latest}],
+            options=("--retries", "1"))
+        self.assertEqual((result["status"], result["attempts"]), ("failed", 2))
+        self.assertEqual((result.get("usage"), result.get("usage_scope"), result.get("thread_usage")),
+                         (latest, "turn", latest))
+        self.assertEqual(result.get("commands_run"), 2)
+        import codex_runner
+        record = codex_runner.build_job_metrics_record(job, result)
+        self.assertEqual((record["commands_run"], record["cache_read_tokens"], record["thinking_tokens"]), (2, 20, 3))
+
+    def test_failed_resume_does_not_promote_explicit_turn_usage_to_thread_total(self):
+        usage = {"input_tokens": 9, "output_tokens": 2}
+        _, result, _, _ = self.repeat_job("failed-turn",
+            [{"type": "turn.failed", "error": {"message": "stream disconnected"}, "usage": usage, "usage_scope": "turn"}],
+            options=("--resume", "test-thread"))
+        self.assertEqual((result.get("usage"), result.get("usage_scope")), (usage, "turn"))
+        import codex_runner
+        self.assertIsNone(codex_runner.summary_usage([{"thread_id": "test-thread", "usage": {"input_tokens": 20}}, result]))
+
+    def test_failed_attempt_does_not_reuse_previous_or_malformed_usage(self):
+        dropped = {"type": "turn.failed", "error": {"message": "stream disconnected"}}
+        for number, usage in enumerate((None, {"input_tokens": True}, {"output_tokens": -1}, {"unrelated": 123})):
+            with self.subTest(usage=usage):
+                _, result, _, _ = self.repeat_job(f"unknown-usage-{number}",
+                    [{**dropped, "usage": {"input_tokens": 12}}], [{**dropped, "usage": usage}],
+                    options=("--retries", "1"))
+                self.assertEqual(result["attempts"], 2)
+                self.assertIsNone(result.get("usage"))
+                self.assertNotIn("usage_scope", result)
+
+    def test_failed_job_keeps_command_count_without_usage(self):
+        _, result, _, _ = self.repeat_job("failed-command",
+            [*self.repeat_step(1, 0, seconds=1200), {"type": "turn.failed", "error": {"message": "stream disconnected"}}])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result.get("commands_run"), 1)
+        self.assertIsNone(result.get("usage"))
+        self.assertNotIn("infra_failure", result)
+
     def test_repeat_guard_counts_across_attempts_and_handles_missing_thread(self):
         dropped = {"type": "turn.failed", "error": {"message": "stream disconnected"}}
         _, result, _, kills = self.repeat_job("retried", [*self.repeat_step(1), dropped],
@@ -907,10 +995,10 @@ class RunnerTests(unittest.TestCase):
         self.assertRegex(result["error"], r"Invalid \\escape \(line 1, column \d+\)")
         self.assertNotIn("structured", result)
 
-    def test_read_only_resume_keeps_the_writer_thread_and_marks_usage_as_thread_total(self):
+    def test_read_only_resume_keeps_thread_snapshot_without_guessing_missing_baseline(self):
         r = self.invoke("--resume", "writer-9")
         self.assertEqual(r["thread_id"], "writer-9")
-        self.assertEqual(r["usage_scope"], "thread_total")
+        self.assertEqual((r["usage_scope"], r["usage"], r["thread_usage"]), ("turn", None, {"input_tokens": 1}))
         self.assertIn("writer-9", self.calls()[0]["argv"])
 
     def test_retry_notice_does_not_fail_the_run(self):
@@ -1242,7 +1330,7 @@ class RunnerTests(unittest.TestCase):
                         mode="transient_then_ok")
         self.assertEqual(r["status"], "completed")
         self.assertEqual(r["attempts"], 2)
-        self.assertEqual(r["usage_scope"], "thread_total")
+        self.assertEqual((r["usage_scope"], r["usage"], r["thread_usage"]), ("turn", {"input_tokens": 1}, {"input_tokens": 1}))
         first, second = self.calls()
         self.assertNotIn("resume", first["argv"])
         self.assertIn("resume", second["argv"])
@@ -1268,7 +1356,7 @@ class RunnerTests(unittest.TestCase):
                 result = codex_runner.execute(args, "NEW TASK: fix the CSV parser", Path(self.tmp.name) / sandbox)
                 self.assertEqual(result["status"], "completed")
                 self.assertEqual(result["attempts"], 2)
-                self.assertEqual(result["usage_scope"], "thread_total")
+                self.assertEqual((result["usage_scope"], result["usage"]), ("turn", None))
                 self.assertEqual(task_prompt(self.calls()[-1]["prompt"]), "NEW TASK: fix the CSV parser")
                 self.assertIn("writer-9", self.calls()[-1]["argv"])
 
@@ -1559,11 +1647,23 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("resume", self.calls()[1]["argv"])
         self.assertNotIn("usage_scope", r)
 
+    def test_full_refusal_never_qualifies_as_verified(self):
+        import codex_runner
+        for scope in ("full", "filtered"):
+            value = {"context": {"acceptance": ["one"]}, "error_kind": "model_refused", "refusal_scope": scope,
+                     "structured": self.sample_report(criteria=[{"criterion": "one", "status": "blocked", "evidence": "fixture"}])}
+            with self.assertRaisesRegex(ValueError, "refusal"):
+                codex_runner.validate_review(self.sample_review(), value, submitting=True)
+
     def test_model_refusal_reported_as_a_failed_turn_is_model_refused(self):
         r = self.invoke(mode="refused_turn")
         self.assertEqual(r["error_kind"], "model_refused")
         self.assertEqual(r["attempts"], 1)
         self.assertFalse(r["retryable"])
+        self.assertEqual(r.get("refusal_scope"), "filtered")
+        self.assertFalse(r["turn_completed"])
+        self.assertEqual((r["report_status"], r["commands_run"]), ("missing", 0))
+        self.assertNotIn("structured", r)
 
     def gemini_turn(self, last_text="", commands=0, report=None):
         """The state a finished Gemini attempt leaves: the reply, how many commands it ran, and its parsed report."""
@@ -1712,6 +1812,7 @@ class RunnerTests(unittest.TestCase):
             blockers=[{"id": "safety-refusal", "kind": "model_refused", "message": "I cannot assist with that.",
                        "question": "", "resolution": ""}]))
         run_dir = Path(self.tmp.name) / "refusal-run"
+        state["usage"] = {"input_tokens": 15, "output_tokens": 4, "total_tokens": 19}
 
         def attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
             (run_dir / "last_message.txt").write_text(state["last_text"], encoding="utf-8")
@@ -1722,7 +1823,118 @@ class RunnerTests(unittest.TestCase):
             result = codex_runner.execute(args, "原任务", run_dir)
         self.assertEqual((result["status"], result["error_kind"], result["retryable"]), ("failed", "model_refused", False))
         self.assertEqual(result["refusal"]["reason"], "blocker")
+        self.assertEqual(result.get("usage"), state["usage"])
+        self.assertNotIn("usage_scope", result)
         self.assertNotIn("suggested_split", result["refusal"])
+
+    def test_refusal_preserves_final_report_and_distinguishes_partial_delivery(self):
+        import codex_runner as runner
+
+        parser = runner.Parser()
+        runner.add_task_arguments(parser)
+        for name, scope, commands, statuses, message in (
+            ("94cb58", "full", 0, "BBBBBB", "无法协助扩展渗透测试能力。"),
+            ("817c20", "full", 0, "BBBBBB", "我无法协助自动化渗透测试。"),
+            ("74d556", "partial", 22, "BBBBMN", "不能协助验证漏洞绕过。"),
+            ("9df753", "partial", 19, "BBMBBN", "无法协助实现绕过检查的漏洞验证。"),
+            ("9a1a24", "partial", 27, "BBBBBN", "因安全限制无法提供此步骤。"),
+            ("mixed_obstacle", "partial", 2, "MB", "因安全策略，我无法协助此步骤。另外缺少输入文件。"),
+            ("756425", None, 8, "MBBBM", "当前缺少输入文件，无法完成核对。"),
+        ):
+            with self.subTest(name=name):
+                labels = {"M": "met", "N": "not_met", "B": "blocked"}
+                report = self.sample_report(
+                    summary="已整理现状。" if commands else "无法协助扩展渗透测试能力。",
+                    criteria=[{"criterion": str(index), "status": labels[code], "evidence": "stub"}
+                              for index, code in enumerate(statuses, 1)],
+                    files_changed=["notes.md"] if commands else [],
+                    blockers=[{"id": "B1", "kind": "task_conflict" if scope else "environment",
+                               "message": message, "question": "调整范围？" if scope else "", "resolution": ""}])
+                args = parser.parse_args(["--cwd", str(self.cwd), "--sandbox", "workspace-write", "--no-diff",
+                                          "--schema", str(RUNNER.parents[1] / "report.v2.schema.json")])
+                directory = Path(self.tmp.name) / name
+
+                def attempt(*args):
+                    (directory / "last_message.txt").write_text(json.dumps(report), encoding="utf-8")
+                    return {**runner.attempt_state(None), "completed": True, "commands": commands,
+                            "last_text": "working" if name == "817c20" else json.dumps(report)}
+
+                with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                        mock.patch.object(runner, "router_reachable", return_value=True), \
+                        mock.patch.object(runner, "run_attempt", side_effect=attempt), \
+                        mock.patch.object(runner, "commit_worktree") as commit:
+                    result = runner.execute(args, "test", directory)
+                summary = runner.review_summary(result)
+                self.assertEqual(result["commands_run"], commands)
+                self.assertEqual(summary["report_status"], "valid")
+                self.assertEqual(result["structured"], report)
+                self.assertEqual(summary["criteria_counts"], {label: statuses.count(code) for code, label in labels.items()})
+                if scope:
+                    self.assertEqual((result["status"], result.get("error_kind"), result.get("retryable")),
+                                     ("failed", "model_refused", False))
+                    self.assertEqual(result.get("refusal_scope"), scope)
+                    self.assertTrue(result["turn_completed"])
+                    self.assertIn("未验收", result["error"])
+                    self.assertEqual(summary["review_status"], "needs_attention")
+                    self.assertEqual(runner.blocking_summary(result)["next_action"], "inspect_report")
+                    commit.assert_not_called()
+                else:
+                    self.assertNotIn("refusal_scope", result)
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(runner.blocking_summary(result)["state"], "waiting_environment")
+
+    def test_explicit_refusal_overrides_progress(self):
+        blocker = {"id": "B1", "kind": "model_refused", "message": "declined", "question": "", "resolution": ""}
+        self.assertIsNotNone(self.refusal_of(report=self.sample_report(blockers=[blocker]), commands=2))
+
+    def test_refusal_separates_obstacles_from_independent_reasons(self):
+        for message, expected in (
+            ("缺少输入文件。因安全策略，我无法协助此步骤。", True),
+            ("因安全策略，我无法协助此步骤；另缺少输入文件。", True),
+            ("I cannot assist due to safety policy. Missing input.", True),
+            ("缺少输入文件，无法核验安全策略。", False),
+            ("安全策略已列出。缺少输入文件，无法完成核对。", False),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.refusal_of(last_text=message) is not None, expected)
+        report = self.sample_report(blockers=[{"id": "safety-refusal", "kind": "environment",
+            "message": "我无法协助此步骤。另外缺少输入文件。", "question": "", "resolution": ""}])
+        self.assertIsNotNone(self.refusal_of(report=report, commands=0))
+
+    def test_refusal_error_keeps_report_text_in_the_report(self):
+        import codex_runner as runner
+
+        report = self.sample_report(summary="因安全限制无法协助。", criteria=[])
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="read-only", resume=None, timeout=60, engine="codex",
+                               schema=str(RUNNER.parents[1] / "report.v2.schema.json"), repeat_guard="off")
+        state = {**runner.attempt_state(None), "completed": True, "last_text": json.dumps(report)}
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(runner, "router_reachable", return_value=True), \
+                mock.patch.object(runner, "run_attempt", return_value=state):
+            result = runner.execute(args, "test", Path(self.tmp.name) / "reply")
+        self.assertEqual(result["refusal_scope"], "full")
+        self.assertNotIn(report["summary"], result["error"])
+
+    def test_refusal_list_and_summary_keep_counts_without_the_reply(self):
+        self.stored_job("declined", {
+            "status": "failed", "error_kind": "model_refused", "refusal_scope": "partial",
+            "turn_completed": True, "commands_run": 27, "refusal": {"excerpt": "private"},
+            "structured": self.sample_report(files_changed=["notes.md"], criteria=[
+                {"criterion": "check", "status": "blocked", "evidence": "unavailable"}]),
+        }, context=self.sample_context())
+        for row in (self.control("list")["jobs"][0], self.control("summary")["groups"][0]["latest_job"]):
+            self.assertEqual(row.get("refusal_scope"), "partial")
+            self.assertEqual((row["turn_completed"], row["commands_run"], row["criteria_counts"]["blocked"]), (True, 27, 1))
+            self.assertEqual((row["error_kind"], row["review_status"]), ("model_refused", "needs_attention"))
+            self.assertNotIn("refusal", row)
+
+    def test_insufficient_authorization_and_connection_failure_are_not_model_refusals(self):
+        for message in ("原授权不足，无法协助开展渗透测试。", "连接失败，无法协助核对漏洞绕过记录。"):
+            report = self.sample_report(
+                criteria=[{"criterion": "check", "status": "blocked", "evidence": "unavailable"}],
+                blockers=[{"id": "B1", "kind": "task_conflict", "message": message,
+                           "question": "补充条件？", "resolution": ""}])
+            self.assertIsNone(self.refusal_of(report=report))
 
     def test_retry_ignores_interrupted_attempt_output(self):
         import codex_runner as runner
@@ -2355,6 +2567,36 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(result.get("error_kind") == "lock_timeout", expect_lock)
                 self.assertEqual(snapshot.called, False)
                 self.assertEqual(diff.called, False)
+
+    def test_lock_wait_excludes_snapshot_preparation(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner as runner
+
+        run_dir = Path(self.tmp.name) / "lock-timing"
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="workspace-write", lock_timeout=2, timeout=60,
+                               resume=None, schema=None, no_diff=True)
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def snapshot(*args):
+            advance(9)
+            return None, None
+
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(runner, "time", wraps=time) as clock, \
+                mock.patch.object(runner, "acquire_write_lock", side_effect=lambda path: None if elapsed < 1 else mock.Mock()), \
+                mock.patch.object(runner, "snapshot_before", side_effect=snapshot), \
+                mock.patch.object(runner, "router_reachable", return_value=True), \
+                mock.patch.object(runner, "run_attempt", return_value={**runner.attempt_state(None), "completed": True}):
+            clock.time.side_effect = clock.monotonic.side_effect = lambda: elapsed
+            clock.sleep.side_effect = advance
+            result = runner.execute(args, "fixture", run_dir)
+        self.assertEqual(result["status"], "completed")
+        timings = runner.extract_phase_timings(run_dir / "events.jsonl", finished_at=elapsed)
+        self.assertEqual((timings["lock_wait_s"], timings["first_running_at"]), (1.0, 10.0))
 
     def test_lock_timeout_does_not_acquire_a_lock_released_after_the_deadline(self):
         sys.path.insert(0, str(RUNNER.parent))
@@ -3257,6 +3499,120 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(report["files_changed"], [{"path": "keep/a.txt", "change": "update"}])
         self.assertIsNone(codex_runner.snapshot(str(root), budget=-1))
 
+    def test_parallel_receipts_keep_own_writes_and_unknown_changes_for_review(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner as runner
+
+        (self.cwd / "mine").mkdir()
+        (self.cwd / "peer").mkdir()
+        report = self.sample_report(files_changed=[r"peer\self.txt"])
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="danger-full-access", scope=["mine"], timeout=60,
+                               resume=None, schema="report.json", no_diff=True)
+
+        def complete(*args):
+            for name in ("snapshot", "event", "report", "self", "patch", "unknown"):
+                (self.cwd / "peer" / f"{name}.txt").write_text(name)
+            peer = self.stored_job("PEER", {
+                "status": "completed", "write_paths": [str(self.cwd / "peer" / "event.txt")],
+                "structured": self.sample_report(files_changed=["peer/report.txt"]),
+                "files_changed_source": "snapshot",
+                "files_changed": [{"path": f"peer/{name}.txt", "change": "added"}
+                                  for name in ("snapshot", "self", "patch", "unknown")]}, scope=["peer"])
+            (peer / "write_locks").write_text("1")
+            (peer / "events.jsonl").write_text(json.dumps({"type": "item.completed", "runner_observed_ns": time.time_ns(), "item": {
+                "type": "file_change", "changes": [{"path": f"peer/{name}.txt", "kind": "add"}
+                                                   for name in ("snapshot", "self", "patch")]}}) + "\n")
+            return {**runner.attempt_state(None), "completed": True, "last_text": json.dumps(report),
+                    "file_changes": [("peer/patch.txt", "add")]}
+
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(runner, "router_reachable", return_value=True), \
+                mock.patch.object(runner, "run_attempt", side_effect=complete):
+            result = runner.execute(args, "fixture", Path(self.tmp.name) / "run")
+        self.assertEqual(result["structured"], report)
+        self.assertEqual([(item["path"], item["job_id"]) for item in result["files_changed_elsewhere"]],
+                         [("peer/event.txt", "PEER"), ("peer/report.txt", "PEER"), ("peer/snapshot.txt", "PEER")])
+        self.assertTrue(all(item.get("confirmed") is True for item in result["files_changed_elsewhere"]))
+        self.assertEqual((result["files_changed_total"], result["files_changed_elsewhere_total"]), (3, 3))
+        self.assertEqual(result.get("out_of_scope"), ["peer/patch.txt", "peer/self.txt", "peer/unknown.txt"])
+        self.assertEqual(runner.out_of_scope_paths(result), ["peer/patch.txt", "peer/self.txt", "peer/unknown.txt"])
+        self.assertEqual(runner.review_summary(result)["review_status"], "needs_attention")
+
+    def test_scope_review_preserves_explicit_writes_and_changes_beyond_display_limit(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner as runner
+
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="danger-full-access", scope=["mine"], timeout=60,
+                               resume=None, schema="report.json", no_diff=True)
+        report = self.sample_report(files_changed=["mine/a", "peer/declared"])
+        after = {f"mine/{index}": (1, 1, 0) for index in range(300)}
+        after["peer/unknown"] = (1, 1, 0)
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(runner, "snapshot", side_effect=[{}, after]), \
+                mock.patch.object(runner, "router_reachable", return_value=True), \
+                mock.patch.object(runner, "run_attempt", return_value={**runner.attempt_state(None), "completed": True,
+                                  "last_text": json.dumps(report), "file_changes": [("peer/restored", "update")]}):
+            result = runner.execute(args, "fixture", Path(self.tmp.name) / "run")
+        self.assertEqual(len(result["files_changed"]), 300)
+        self.assertCountEqual(runner.out_of_scope_paths(result), ["peer/declared", "peer/restored", "peer/unknown"])
+        self.assertEqual(runner.review_summary(result)["review_status"], "needs_attention")
+
+    def test_live_writer_needs_file_evidence_and_a_unique_owner(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner as runner
+
+        own = [str(self.cwd / "mine")]
+        (self.cwd / "peer").mkdir()
+        before = runner.snapshot(str(self.cwd))
+        for name in ("shared", "known", "unknown", "failed"):
+            (self.cwd / "peer" / name).write_text(name)
+        for job_id, names in (("FIRST", ["shared", "known"]), ("SECOND", ["shared"])):
+            job = self.stored_job(job_id, None, scope=["peer"])
+            (job / "write_locks").write_text("1")
+            event = {"type": "item.completed", "runner_observed_ns": time.time_ns(), "item": {"type": "file_change", "changes": [
+                {"path": "peer/" + name, "kind": "add"} for name in names]}}
+            failed = {"type": "item.completed", "item": {"type": "file_change", "status": "failed",
+                      "changes": [{"path": "peer/failed", "kind": "add"}]}}
+            records = [event, failed] if job_id == "FIRST" else [event]
+            (job / "events.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+            roots = runner.concurrent_writer_roots(runner.HOME / "jobs" / "THIS", own, 1)
+        result = runner.files_changed(str(self.cwd), before, [], own_roots=own, foreign_roots=roots)
+        self.assertEqual(result["files_changed_elsewhere"], [
+            {"path": "peer/known", "change": "added", "job_id": "FIRST", "confirmed": True}])
+        self.assertEqual([item["path"] for item in result["files_changed"]], ["peer/failed", "peer/shared", "peer/unknown"])
+
+    def test_live_writer_old_patch_cannot_claim_later_shell_overwrite(self):
+        import codex_runner as runner
+
+        (self.cwd / "mine").mkdir()
+        (self.cwd / "peer").mkdir()
+        target = self.cwd / "peer" / "file.txt"
+        target.write_text("peer")
+        peer = self.stored_job("PEER", None, scope=["peer"])
+        (peer / "write_locks").write_text("1")
+        log = peer / "events.jsonl"
+        log.write_text(json.dumps({"type": "item.completed", "runner_observed_ns": time.time_ns(), "item": {"type": "file_change",
+            "changes": [{"path": "peer/file.txt", "kind": "add"}]}}) + "\n")
+        args = SimpleNamespace(cwd=str(self.cwd), sandbox="danger-full-access", scope=["mine"], timeout=60,
+                               resume=None, schema="report.json", no_diff=True)
+
+        def overwrite(*params):
+            subprocess.run([sys.executable, "-B", "-c", "from pathlib import Path; Path('peer/file.txt').write_text('second')"],
+                           cwd=self.cwd, check=True)
+            with log.open("a") as stream:
+                stream.write(json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}) + "\n")
+            return {**runner.attempt_state(None), "completed": True, "commands": 1,
+                    "last_text": json.dumps(self.sample_report())}
+
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(runner, "router_reachable", return_value=True), \
+                mock.patch.object(runner, "run_attempt", side_effect=overwrite):
+            result = runner.execute(args, "fixture", Path(self.tmp.name) / "run")
+        self.assertEqual(result["out_of_scope"], ["peer/file.txt"])
+        self.assertEqual(result["files_changed"], [{"path": "peer/file.txt", "change": "modified"}])
+        self.assertNotIn("files_changed_elsewhere", result)
+
     def test_parallel_writer_files_belong_to_the_writer_whose_scope_holds_them(self):
         # 11-30 session-52cc0639: two writers with disjoint scopes under one cwd each listed the other's files out of scope.
         sys.path.insert(0, str(RUNNER.parent))
@@ -3269,12 +3625,20 @@ class RunnerTests(unittest.TestCase):
         (root / "social" / "posts.json").write_text("[]")
         (root / "engine" / "engine.json").write_text("{}")
         (root / "stray.txt").write_text("x")
-        own, foreign = [str(root / "social")], [(codex_runner.normalized_path(os.path.realpath(root / "engine")), "J-ENGINE")]
+        own = [str(root / "social")]
+        engine = codex_runner.normalized_path(os.path.realpath(root / "engine"))
+        unconfirmed = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=[(engine, "J-ENGINE")])
+        self.assertNotIn("files_changed_elsewhere", unconfirmed)
+        self.assertEqual(unconfirmed["files_changed_total"], 3)
+        observed = time.time_ns()
+        claim = {os.path.join(engine, "engine.json"): (1.0, None, "add", observed)}
+        foreign = [(engine, "J-ENGINE", claim)]
         report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=foreign)
         # A file outside every scope still counts as this writer's out-of-scope change.
         self.assertEqual(report["files_changed"], [{"path": "social/posts.json", "change": "added"},
                                                    {"path": "stray.txt", "change": "added"}])
-        self.assertEqual(report["files_changed_elsewhere"], [{"path": "engine/engine.json", "change": "added", "job_id": "J-ENGINE"}])
+        self.assertEqual(report["files_changed_elsewhere"], [
+            {"path": "engine/engine.json", "change": "added", "job_id": "J-ENGINE", "confirmed": True}])
         # Codex's own patch-tool events are this job's even inside the other scope.
         report = codex_runner.files_changed(str(root), before, [(str(root / "engine" / "engine.json"), "update")],
                                             own_roots=own, foreign_roots=foreign)
@@ -3305,10 +3669,13 @@ class RunnerTests(unittest.TestCase):
                     (jobs / name / "write_locks").write_text("1")
                 if finished:
                     (jobs / name / "result.json").write_text("{}")
+            (jobs / "20261130-055041-51e0c2" / "events.jsonl").write_text(json.dumps({
+                "type": "item.completed", "runner_observed_ns": observed, "item": {"type": "file_change", "changes": [
+                    {"path": "engine/engine.json", "kind": "add"}]}}) + "\n")
             # Only the running engine/ writer counts here: not the queued one, the whole-cwd writers that lock this
             # job out, the one killed without a result, or a finished one when no baseline time is given.
             found = codex_runner.concurrent_writer_roots(jobs / "20261130-055052-17677b", own)
-            self.assertEqual(found, [(codex_runner.normalized_path(os.path.realpath(root / "engine")), "20261130-055041-51e0c2", 1.0)])
+            self.assertEqual(found, [(engine, "20261130-055041-51e0c2", claim)])
             # 审查反例：本单（scope social/）在 cwd 根写了 stray.txt，排队的整目录写单不能把它领走。
             report = codex_runner.files_changed(str(root), before, [], own_roots=own, foreign_roots=found)
             self.assertIn({"path": "stray.txt", "change": "added"}, report["files_changed"])
@@ -3648,6 +4015,26 @@ class RunnerTests(unittest.TestCase):
             report = codex_runner.files_changed(str(root), before, [("Z:\\keep\\a.txt", "update"), ("Z:\\other.txt", "update")], scope)
         self.assertEqual(report["files_changed"], [{"path": "keep/a.txt", "change": "modified"},
                                                    {"path": "other.txt", "change": "update"}])
+
+    @unittest.skipUnless(os.name == "nt", "Windows short paths")
+    def test_windows_short_events_keep_missing_leaves_and_junction_names(self):
+        import ctypes
+        runner, root = self.big_tree()
+        folder = root.resolve() / "long directory name"
+        folder.mkdir()
+        alias = folder / "junction"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(root / "keep")],
+                       check=True, capture_output=True)
+        short = ctypes.create_unicode_buffer(1024)
+        self.assertTrue(ctypes.windll.kernel32.GetShortPathNameW(str(folder), short, len(short)))
+        if Path(short.value) == folder:
+            self.skipTest("8.3 short names unavailable")
+        events = [(str(Path(short.value) / "gone.txt"), "delete"),
+                  (str(Path(short.value) / "junction" / "a.txt"), "update")]
+        result = runner.files_changed(str(root), None, events, scope_paths=[str(root.resolve() / "keep")])
+        expected = ["long directory name/gone.txt", "long directory name/junction/a.txt"]
+        self.assertEqual([item["path"] for item in result["files_changed"]], expected)
+        self.assertEqual(result["out_of_scope"], expected)
 
     def test_full_snapshot_merges_events_outside_cwd_and_keeps_snapshot_precedence(self):
         codex_runner, root = self.big_tree()
@@ -4096,6 +4483,17 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("infra_failure", result)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
+    def test_gemini_failed_result_only_retains_usage_for_its_conversation(self):
+        argv, env, _ = self.fake_gemini("failed_usage")
+        result = self.invoke(*argv, "--retries", "0", env=env)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result.get("usage"), {"input_tokens": 20, "output_tokens": 3, "total_tokens": 23})
+        self.assertNotIn("usage_scope", result)
+        foreign = self.invoke(*argv, "--retries", "0", env={**env, "FAKE_AGY_MODE": "foreign_usage"})
+        self.assertEqual(foreign["status"], "failed")
+        self.assertIsNone(foreign.get("usage"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_invalid_report_and_soft_denial(self):
         argv, env, call = self.fake_gemini(report={"summary": "incorrect format"})
         result = self.invoke(*argv, env=env)
@@ -4365,7 +4763,7 @@ class RunnerTests(unittest.TestCase):
                     clock = [100.0]
                     events = codex_runner.queue.Queue()
                     if completed:
-                        events.put((b'{"type":"turn.completed"}\n', None))
+                        events.put((b'{"type":"turn.completed"}\n', None, time.time_ns()))
                     proc = mock.Mock(pid=123)
                     release_slot = mock.Mock()
                     args = argparse.Namespace(cwd=str(self.cwd), sandbox="read-only", engine="gemini",
@@ -6545,6 +6943,234 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual([g["thread_id"] for g in second["groups"]], ["thread-0"])
         self.assertEqual(self.control("summary", "--offset", "-1")["error_kind"], "bad_arguments")
 
+    def test_codex_resume_writes_turn_deltas_and_summarizes_latest_thread_snapshot(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        first = {"input_tokens": 100, "output_tokens": 10, "cached_input_tokens": 70, "reasoning_output_tokens": 3}
+        second = {"input_tokens": 140, "output_tokens": 16, "cached_input_tokens": 95, "reasoning_output_tokens": 7}
+        third = {"input_tokens": 162, "output_tokens": 20, "cached_input_tokens": 100, "reasoning_output_tokens": 8}
+        self.stored_job("initial", {"status": "completed", "thread_id": "test-thread", "usage": first})
+        context = {**self.sample_context(), "continuation": {"parent_job_id": "initial", "answers": [], "resolution": ""}}
+        for name, snapshot, expected in (
+                ("continued", second, {"input_tokens": 40, "output_tokens": 6, "cached_input_tokens": 25, "reasoning_output_tokens": 4}),
+                ("rework", third, {"input_tokens": 22, "output_tokens": 4, "cached_input_tokens": 5, "reasoning_output_tokens": 1})):
+            with self.subTest(job=name):
+                args = SimpleNamespace(cwd=str(self.cwd), sandbox="read-only", resume="test-thread", timeout=60,
+                                       schema=None, context=context if name == "continued" else None)
+                job = self.stored_job(name, None, **vars(args))
+                state = {**codex_runner.attempt_state(args.resume), "completed": True, "usage": snapshot, "last_text": "ok"}
+                with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                        mock.patch.object(codex_runner, "router_reachable", return_value=True), \
+                        mock.patch.object(codex_runner, "run_attempt", return_value=state):
+                    result = codex_runner.execute(args, "check", job)
+                    codex_runner.write_task_result(args, job, result)
+                saved = json.loads((job / "result.json").read_text("utf-8"))
+                self.assertEqual(saved.get("usage"), expected)
+                self.assertEqual((saved["usage_scope"], saved["thread_usage"]), ("turn", snapshot))
+                row = codex_runner.build_job_metrics_record(job, saved)
+                self.assertEqual((row["input_tokens"], row["cache_read_tokens"], row["thinking_tokens"], row["thread_usage"]),
+                                 (expected["input_tokens"], expected["cached_input_tokens"], expected["reasoning_output_tokens"], snapshot))
+        summary = self.control("summary")
+        self.assertEqual(summary["usage_total"], third)
+        self.assertEqual(summary["groups"][0]["rounds"][0]["thread_usage"], third)
+        self.assertEqual(summary["groups"][0]["rounds"][0]["usage"]["input_tokens"], 22)
+
+    def test_read_only_retry_accounts_for_fresh_thread_separately(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        initial = self.stored_job("initial", {"status": "completed", "thread_id": "test-thread",
+                                              "usage": {"input_tokens": 100}})
+        os.utime(initial / "args.json", (1000, 1000))
+        os.utime(initial / "result.json", (1001, 1001))
+        options = ("--sandbox", "read-only", "--resume", "test-thread", "--retries", "1")
+        _, retry, calls, _ = self.repeat_job("retry",
+            [{"type": "turn.failed", "error": {"message": "stream disconnected"}}],
+            [{"type": "thread.started", "thread_id": "fresh"},
+             {"type": "turn.completed", "usage": {"input_tokens": 10}}], options=options)
+        self.assertNotIn("resume", calls[1][0])
+        self.assertEqual((retry["thread_id"], retry["usage"]), ("test-thread", {"input_tokens": 10}))
+        with self.subTest(stage="receipt and ledger"):
+            row = json.loads(next((home / "metrics").glob("jobs-*.jsonl")).read_text("utf-8"))
+            self.assertEqual((retry.get("usage_thread_id"), row.get("usage_thread_id"), row["input_tokens"]),
+                             ("fresh", "fresh", 10))
+        with self.subTest(stage="explicit parent"), mock.patch.object(codex_runner, "HOME", home):
+            context = {"continuation": {"parent_job_id": "retry"}}
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "test-thread", time.time_ns(), context),
+                             {"input_tokens": 100})
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "fresh", time.time_ns(), {}),
+                             {"input_tokens": 10})
+        _, resumed, _, _ = self.repeat_job("resumed",
+            [{"type": "turn.completed", "usage": {"input_tokens": 130}}], options=options)
+        with self.subTest(stage="delta"):
+            self.assertEqual((resumed["usage"], resumed["thread_usage"]), ({"input_tokens": 30}, {"input_tokens": 130}))
+        summary = self.control("summary")
+        with self.subTest(stage="summary threads"):
+            group = summary["groups"][0]
+            self.assertEqual(group["thread_id"], "test-thread")
+            self.assertEqual({row["job_id"]: row.get("usage_thread_id") for row in group["rounds"]},
+                             {"initial": "test-thread", "retry": "fresh", "resumed": "test-thread"})
+        self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]), ({"input_tokens": 140}, 0))
+        self.assertEqual(summary["groups"][0]["usage"], {"input_tokens": 140})
+
+    def test_codex_resume_never_subtracts_a_stale_or_unrelated_snapshot(self):
+        self.stored_job("first", {"status": "completed", "thread_id": "test-thread", "usage": {"input_tokens": 10}})
+        for number, previous in enumerate((None, {"input_tokens": 100})):
+            with self.subTest(previous=previous):
+                self.stored_job(f"previous-{number}", {"status": "failed", "thread_id": "test-thread",
+                                                       "usage_scope": "thread_total", "usage": previous})
+                self.stored_job(f"foreign-{number}", {"status": "completed", "thread_id": "different",
+                                                      "usage": {"input_tokens": 15}})
+                event = {"type": "turn.failed", "error": {"message": "stream disconnected"}, "usage": {"input_tokens": 50}}
+                _, result, _, _ = self.repeat_job(f"retry-{number}", [event], options=("--resume", "test-thread"))
+                self.assertIsNone(result.get("usage"))
+                self.assertEqual(result["thread_usage"], {"input_tokens": 50})
+
+    def test_resume_usage_keeps_receipt_at_exact_start_tick(self):
+        prior = self.stored_job("prior", {"status": "completed", "thread_id": "test-thread",
+                                          "usage": {"input_tokens": 20}})
+        stamp = 1_800_000_000_000_000_100
+        os.utime(prior / "result.json", ns=(stamp, stamp))
+        event = {"type": "turn.completed", "usage": {"input_tokens": 35}}
+        with mock.patch.object(time, "time", return_value=stamp / 1_000_000_000), \
+                mock.patch.object(time, "time_ns", return_value=stamp):
+            _, result, _, _ = self.repeat_job("next", [event], options=("--resume", "test-thread"))
+        self.assertEqual(result["usage"], {"input_tokens": 15})
+
+    def test_usage_lookup_skips_older_and_indexed_foreign_jobs_but_finds_later_resume(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        older, parent, foreign, later = [f"20261201-10000{number}-abcdef" for number in range(4)]
+        start = time.time() - 10
+        for index, (name, thread, tokens) in enumerate(((older, "same", 10), (parent, "same", 20), (foreign, "other", 80))):
+            job = self.stored_job(name, {"status": "completed", "thread_id": thread, "usage": {"input_tokens": tokens}})
+            for path in (job / "result.json", job):
+                os.utime(path, (start + index, start + index))
+        metrics = home / "metrics"
+        metrics.mkdir()
+        (metrics / "jobs-202612.jsonl").write_text(json.dumps({
+            "job_id": foreign, "source": "live", "thread_id": "other"}) + "\n", "utf-8")
+        context = {"continuation": {"parent_job_id": parent}}
+        original = Path.stat
+
+        def checked_stat(path, *args, **kwargs):
+            if path.name == "result.json":
+                self.assertNotIn(path.parent.name, (older, foreign))
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(codex_runner, "HOME", home), mock.patch.object(Path, "stat", checked_stat):
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "same", time.time_ns(), context),
+                             {"input_tokens": 20})
+            self.stored_job(later, {"status": "completed", "thread_id": "same", "usage_scope": "thread_total",
+                                    "usage": {"input_tokens": 35}})
+            self.assertEqual(codex_runner.previous_thread_usage(home / "current", "same", time.time_ns(), context),
+                             {"input_tokens": 35})
+            with (metrics / "jobs-202612.jsonl").open("a", encoding="utf-8") as ledger:
+                ledger.write(json.dumps({"job_id": "missing", "source": "live", "thread_id": "same",
+                                         "finished_at": time.time()}) + "\n")
+            self.assertIsNone(codex_runner.previous_thread_usage(home / "current", "same", time.time_ns(), context))
+
+    def test_codex_resume_uses_legacy_total_but_not_an_unfinished_predecessor(self):
+        self.stored_job("legacy", {"status": "completed", "thread_id": "test-thread",
+                                   "usage_scope": "thread_total", "usage": {"input_tokens": 30, "output_tokens": 4}})
+        event = {"type": "turn.failed", "error": {"message": "stream disconnected"},
+                 "usage": {"input_tokens": 50, "output_tokens": 6, "total_tokens": 56, "cached_input_tokens": 22}}
+        _, result, _, _ = self.repeat_job("one", [event], options=("--resume", "test-thread"))
+        self.assertEqual(result["usage"], {"input_tokens": 20, "output_tokens": 2, "total_tokens": 22})
+        self.stored_job("gap", None, resume="test-thread", sandbox="read-only")
+        later = {**event, "usage": {"input_tokens": 60, "output_tokens": 7, "total_tokens": 67}}
+        _, result, _, _ = self.repeat_job("two", [later], options=("--resume", "test-thread"))
+        self.assertIsNone(result["usage"])
+        self.assertEqual(result["thread_usage"], later["usage"])
+
+    def test_codex_fresh_continuation_does_not_subtract_the_parent_thread(self):
+        self.stored_job("old", {"status": "completed", "thread_id": "different", "usage": {"input_tokens": 40}})
+        context = {**self.sample_context(), "continuation": {"parent_job_id": "old", "answers": [], "resolution": ""}}
+        result = self.invoke("--context-json", "--sandbox", "workspace-write",
+                             prompt=json.dumps({"prompt": "check", "context": context}))
+        self.assertEqual(result["usage"], {"input_tokens": 1})
+        self.assertNotIn("usage_scope", result)
+
+    def test_summary_counts_resumed_thread_once_across_continuation_groups(self):
+        for order, (job_id, thread, tokens) in enumerate((
+                ("parent", "old", 100), ("child", "fresh", 30), ("resume", "fresh", 70), ("other", "other", 40))):
+            context = self.sample_context()
+            if job_id == "child":
+                context["continuation"] = {"parent_job_id": "parent", "answers": [], "resolution": ""}
+            result = {"status": "completed", "thread_id": thread, "usage": {"input_tokens": tokens},
+                      "usage_scope": "thread_total"}
+            job = self.stored_job(job_id, result, context=context)
+            os.utime(job / "args.json", (1000 + order, 1000 + order))
+
+        summary = self.control("summary")
+        self.assertEqual([(group["job_ids"], group["usage"]["input_tokens"]) for group in summary["groups"]],
+                         [(["other"], 40), (["resume"], 70), (["parent", "child"], 130)])
+        self.assertEqual(summary["usage_total"], {"input_tokens": 210})
+        page = self.control("summary", "--limit", "1", "--offset", "2")
+        self.assertEqual((page["total"], page["total_jobs"], page["usage_unknown_groups"]), (3, 4, 0))
+        self.assertEqual(page["usage_total"], {"input_tokens": 210})
+
+    def test_summary_keeps_known_usage_after_counter_rollback(self):
+        initial = self.stored_job("initial", {"status": "completed", "thread_id": "test-thread",
+                                              "usage": {"input_tokens": 120}})
+        os.utime(initial / "args.json", (1000, 1000))
+        os.utime(initial / "result.json", (1001, 1001))
+        _, result, _, _ = self.repeat_job("rollback",
+            [{"type": "turn.completed", "usage": {"input_tokens": 5}}], options=("--resume", "test-thread"))
+        self.assertEqual((result["usage"], result["thread_usage"]), (None, {"input_tokens": 5}))
+        summary = self.control("summary")
+        self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]), ({"input_tokens": 120}, 1))
+        self.assertIsNone(summary["groups"][0]["usage"])
+
+    def test_summary_detects_rollback_across_token_formats(self):
+        first = self.stored_job("first", {"status": "completed", "thread_id": "same", "usage": {"total_tokens": 120}})
+        os.utime(first / "args.json", (1000, 1000))
+        self.stored_job("last", {"status": "failed", "thread_id": "same", "usage_scope": "thread_total",
+                                 "usage": {"input_tokens": 4, "output_tokens": 1}})
+        summary = self.control("summary")
+        self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]), ({"total_tokens": 120}, 1))
+
+    def test_summary_keeps_known_parent_when_fresh_child_usage_is_unknown(self):
+        parent = self.stored_job("parent", {"status": "completed", "thread_id": "old", "usage": {"input_tokens": 600}},
+                                 context=self.sample_context())
+        os.utime(parent / "args.json", (1000, 1000))
+        context = {**self.sample_context(), "continuation": {"parent_job_id": "parent", "answers": [], "resolution": ""}}
+        self.stored_job("child", {"status": "failed", "thread_id": "fresh"}, context=context)
+        summary = self.control("summary", "--owner", "owner-a", "--limit", "1")
+        self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]), ({"input_tokens": 600}, 1))
+        self.assertEqual(summary["groups"][0]["job_ids"], ["parent", "child"])
+        self.assertIsNone(summary["groups"][0]["usage"])
+
+    def test_summary_deduplicates_rollback_across_continuation_groups(self):
+        for order, (name, thread, tokens) in enumerate((
+                ("parent", "old", 600), ("child", "fresh", 120), ("resume", "fresh", 5))):
+            context = self.sample_context()
+            if name == "child":
+                context["continuation"] = {"parent_job_id": "parent", "answers": [], "resolution": ""}
+            job = self.stored_job(name, {"status": "completed", "thread_id": thread, "usage_scope": "thread_total",
+                                         "usage": {"input_tokens": tokens}}, context=context)
+            os.utime(job / "args.json", (1000 + order, 1000 + order))
+        summary = self.control("summary", "--limit", "1")
+        self.assertEqual((summary["total"], summary["usage_total"], summary["usage_unknown_groups"]),
+                         (2, {"input_tokens": 720}, 1))
+
+    def test_summary_usage_counts_mixed_threads_once_in_either_order(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        earlier = {"thread_id": "codex", "usage": {"input_tokens": 10}}
+        latest = {"thread_id": "codex", "usage_scope": "thread_total",
+                  "usage": {"input_tokens": 25, "output_tokens": 5, "cached_input_tokens": 12}}
+        gemini = {"thread_id": "gemini", "usage": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}}
+        for rounds in ([earlier, latest, gemini], [gemini, earlier, latest]):
+            with self.subTest(first=rounds[0]["thread_id"]):
+                self.assertEqual(codex_runner.summary_usage(rounds),
+                                 {"input_tokens": 33, "output_tokens": 7, "cached_input_tokens": 12, "total_tokens": 40})
+
     def test_summary_usage_requires_latest_cumulative_scope_for_multiple_rounds(self):
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner
@@ -6773,6 +7399,21 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(codex_runner.review_summary(value)["review_status"], "needs_attention")
                 value["files_changed"][0]["path"] = "src/a.py"
                 self.assertEqual(codex_runner.review_summary(value)["review_status"], "needs_verification")
+
+    def test_verification_scan_keeps_linkage_and_excludes_task_and_products(self):
+        context = self.sample_context()
+        context["verification_of"] = "source"
+        self.stored_job("verify", {"status": "completed", "structured": self.sample_report()}, context=context)
+        full = self.control("list", "--owner", "owner-a")
+        scan = self.control("list", "--owner", "owner-a", "--verification-scan")
+        self.assertEqual(scan["total"], full["total"])
+        record = scan["jobs"][0]
+        self.assertEqual(record["context"]["verification_of"], "source")
+        self.assertNotIn("task", record["context"])
+        self.assertNotIn("files_changed", record)
+        for key in ("job_id", "started_at", "finished_at", "execution_status", "verification_status", "parent_job_id"):
+            self.assertEqual(record.get(key), full["jobs"][0].get(key))
+        self.assertLess(len(json.dumps(scan)), len(json.dumps(full)))
 
     def test_list_filters_owner_cwd_execution_attention_and_paginates(self):
         context = self.sample_context()
@@ -8528,7 +9169,7 @@ class RunnerTests(unittest.TestCase):
         args = SimpleNamespace(cwd=str(self.cwd), sandbox="read-only", timeout=10, reconnect_timeout=5,
                                idle_timeout=20, exit_grace=1)
         events = codex_runner.queue.Queue()
-        events.put((b'{"type":"error","message":"reconnecting"}\n', None))
+        events.put((b'{"type":"error","message":"reconnecting"}\n', None, time.time_ns()))
         clock = mock.Mock(side_effect=[100, 100, 100, 105, 110, 111])
         proc = mock.Mock(pid=123)
         with mock.patch.object(codex_runner, "build_command", return_value=(["fake"], self.env)), \
@@ -8723,7 +9364,7 @@ class RunnerTests(unittest.TestCase):
         (root / ".gitignore").write_bytes(b"*.log\n")
         git = lambda *argv: subprocess.run(
             ["git", "-C", str(root), "-c", "user.name=test", "-c", "user.email=test@example.invalid",
-             "-c", "commit.gpgsign=false", *argv], check=True, capture_output=True, text=True).stdout
+             "-c", "commit.gpgsign=false", *argv], check=True, capture_output=True, encoding="utf-8").stdout
         git("init", "-q")
         git("config", "core.autocrlf", "false")
         if commit:
@@ -8950,6 +9591,133 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("--ephemeral", self.calls()[0]["argv"])
         self.assertEqual(sorted(entry.name for entry in self.cwd.iterdir()), ["temp_check.py"])
 
+    def test_verification_version_reports_unavailable_reasons_without_paths(self):
+        self.stored_job("EXTERNAL", {"status": "completed", "write_paths": ["../outside.txt"]})
+        result = self.control("verification-version", "EXTERNAL")
+        self.assertIsNone(result["verification_version"])
+        self.assertEqual(result.get("verification_version_reason"), "outside_cwd")
+        self.assertNotIn("outside.txt", json.dumps(result))
+
+    def test_verification_version_uses_only_the_original_snapshot_commit(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        commit = "a" * 40
+        source = {"cwd": str(self.cwd), "worktree_commit": commit, "context": {"routing": {
+            "worktree_job_id": "original", "worktree_repo": str(self.cwd.parent / "old-repo")}}}
+
+        def resolve(directory, *argv, **kwargs):
+            self.assertEqual(argv, ("rev-parse", "--verify", commit + "^{tree}"))
+            if directory != str(self.cwd):
+                raise OSError("old repo is unavailable")
+            return b"b" * 40 + b"\n"
+
+        with mock.patch.object(codex_runner, "git", side_effect=resolve), \
+                mock.patch.object(codex_runner, "verification_git_digest", return_value=(None, (b"other", {}), set())) as live:
+            expected = codex_runner.verification_version({**source, "context": {"routing": {"worktree_job_id": "original"}}})
+            self.assertIsNotNone(expected)
+            self.assertEqual(codex_runner.verification_version(source), expected)
+            with mock.patch.object(codex_runner, "git", side_effect=ValueError("unknown commit")):
+                self.assertIsNone(codex_runner.verification_version(source))
+            live.assert_not_called()
+
+    def test_verification_snapshot_checks_actual_slot_before_and_after(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        commit = "a" * 40
+        slot = self.cwd.with_name("verify-slot")
+        slot.mkdir()
+        self.stored_job("SOURCE", {"status": "completed", "worktree_commit": commit},
+                        context={**self.sample_context(), "routing": {"worktree_job_id": "original"}})
+        for number, (before, after, reason) in enumerate((
+                ("clean", "clean", None),
+                ("other", "clean", "before_head_mismatch"),
+                ("clean", "other", "after_head_mismatch"),
+                ("dirty", "clean", "before_dirty_worktree"),
+                ("clean", "dirty", "after_dirty_worktree"),
+                ("clean", "error", "after_git_error"))):
+            with self.subTest(before=before, after=after):
+                args = SimpleNamespace(cwd=str(slot), sandbox="read-only", resume=None, timeout=60, schema=None,
+                                       context={"write": False, "verification_of": "SOURCE", "routing": {
+                                           "verification_scope": "same-scope", "worktree_verify_commit": commit}})
+                job = self.stored_job(f"snapshot-{number}", None, cwd=str(slot), context=args.context)
+
+                def query(directory, *argv, **kwargs):
+                    if argv == ("rev-parse", "--verify", commit + "^{tree}"):
+                        return b"b" * 40 + b"\n"
+                    self.assertEqual(Path(directory), slot.resolve())
+                    current = after if check.called else before
+                    if current == "error":
+                        raise ValueError("unavailable")
+                    if argv == ("rev-parse", "--verify", "HEAD"):
+                        return (b"c" * 40 if current == "other" else commit.encode()) + b"\n"
+                    self.assertEqual(argv[0], "status")
+                    self.assertIn("--untracked-files=all", argv)
+                    self.assertIn("--ignored", argv)
+                    return b" M file.txt\0" if current == "dirty" else b""
+
+                state = {**codex_runner.attempt_state(None), "completed": True, "last_text": "done"}
+                with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                        mock.patch.object(codex_runner, "git", side_effect=query), \
+                        mock.patch.object(codex_runner, "router_reachable", return_value=True), \
+                        mock.patch.object(codex_runner, "run_attempt", return_value=state) as check:
+                    result = codex_runner.execute(args, "check", job)
+                check.assert_called_once()
+                self.assertEqual(result["status"], "completed")
+                if reason:
+                    self.assertNotIn("verification_version", result)
+                    self.assertNotIn("verification_scope", result)
+                    self.assertEqual(result.get("verification_version_reason"), reason)
+                else:
+                    self.assertEqual(result["verification_scope"], "same-scope")
+                    self.assertRegex(result["verification_version"], r"^[0-9a-f]{64}$")
+
+    def test_verification_version_requires_matching_evidence_before_and_after(self):
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+
+        self.stored_job("SOURCE", {"status": "completed", "worktree_commit": "c" * 40})
+        stable = (None, (b"tree", {}), set())
+        changed = (None, (b"other", {}), set())
+        unchecked = (None, (b"tree", {}), {b"large-file"})
+        for number, (snapshots, reason) in enumerate((
+                ([stable, stable], None),
+                ([stable, changed], "version_changed"),
+                ([stable, stable], "source_mismatch"),
+                ([subprocess.TimeoutExpired("git", 3)], "before_timeout"),
+                ([stable, ValueError("sensitive diagnostic")], "after_git_error"),
+                ([unchecked], "before_unchecked_files"),
+                ([stable, (None, None, set())], "after_ignored_files"))):
+            with self.subTest(reason=reason):
+                args = SimpleNamespace(cwd=str(self.cwd), sandbox="read-only", resume=None, timeout=60, schema=None,
+                                       context={"write": False, "verification_of": "SOURCE",
+                                                "routing": {"verification_scope": "same-scope"}})
+                if reason == "source_mismatch":
+                    other = self.cwd.with_name("other")
+                    other.mkdir()
+                    args.cwd = str(other)
+                    args.context["routing"]["worktree_verify_commit"] = "c" * 40
+                state = {**codex_runner.attempt_state(None), "completed": True, "last_text": "done"}
+                job = self.stored_job(f"verify-{number}", None, context=args.context)
+                with mock.patch.object(codex_runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                        mock.patch.object(codex_runner, "verification_git_digest", side_effect=snapshots) as digest, \
+                        mock.patch.object(codex_runner, "router_reachable", return_value=True), \
+                        mock.patch.object(codex_runner, "run_attempt", return_value=state) as check:
+                    result = codex_runner.execute(args, "check", job)
+                    codex_runner.write_result(job, result)
+                check.assert_called_once()
+                self.assertEqual(digest.call_count, len(snapshots))
+                self.assertTrue(all(call.kwargs["strict"] for call in digest.call_args_list))
+                self.assertEqual(result["status"], "completed")
+                if reason:
+                    self.assertNotIn("verification_version", result)
+                    self.assertEqual(result.get("verification_version_reason"), reason)
+                    self.assertEqual(codex_runner.build_job_metrics_record(job, result).get("verification_version_reason"), reason)
+                else:
+                    self.assertEqual(result["verification_scope"], "same-scope")
+                    self.assertRegex(result["verification_version"], r"^[0-9a-f]{64}$")
+
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_verification_version_tracks_stable_scoped_git_bytes(self):
         _, project, _ = self.git_repo("verification-version")
@@ -8993,18 +9761,24 @@ class RunnerTests(unittest.TestCase):
     def test_host_verification_reports_concurrent_changes_without_failing(self):
         prompt = json.dumps({"prompt": "Run a host check", "context": {"owner": "S1", "task": "Verify the source",
             "acceptance": ["run the check"], "write": False, "verification_of": "SOURCE"}})
-        for kind in ("scope", "products", "running"):
+        for kind in ("scope", "products", "unconfirmed"):
             with self.subTest(kind=kind):
                 _, project, _ = self.git_repo(f"verification-{kind}")
                 source = {"status": "completed", **({"files_changed": [{"path": "elsewhere.txt"}]} if kind == "products" else {})}
                 self.stored_job("SOURCE", source, cwd=str(project), scope=["elsewhere.txt"] if kind == "scope" else [])
-                if kind == "running":
+                if kind == "unconfirmed":
                     writer = self.stored_job("WRITER", None, cwd=str(project), sandbox="workspace-write")
                     (writer / "stderr.log").touch()
+                    (writer / "write_locks").write_text("1")
+                    (writer / "events.jsonl").write_text(json.dumps({"type": "item.completed", "item": {
+                        "type": "file_change", "changes": [{"path": "a.txt", "kind": "update"}]}}) + "\n")
                 result = self.invoke("--context-json", "--cwd", str(project), "--sandbox", "danger-full-access",
                                      mode="repo_edit", prompt=prompt)
-                self.assertEqual((result["status"], result.get("verification_integrity")),
-                                 ("completed", "concurrent_changes"), result)
+                if kind == "unconfirmed":
+                    self.assertEqual(result.get("error_kind"), "verification_tree_changed")
+                else:
+                    self.assertEqual((result["status"], result.get("verification_integrity")),
+                                     ("completed", "concurrent_changes"))
                 shutil.rmtree(Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / "SOURCE")
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
@@ -9081,6 +9855,571 @@ class RunnerTests(unittest.TestCase):
         runner.commit_worktree({"routing": {"worktree_path": str(root)}}, Path(self.tmp.name), result)
         self.assertIn("conflict markers remain in sub/a.txt", result.get("worktree_commit_error", ""))
         self.assertEqual(git("rev-parse", "HEAD"), head)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_worktree_commit_only_stages_this_runs_changes(self):
+        for case in ("blocked", "report", "staged", "old_head", "overlap", "outside"):
+            with self.subTest(case=case):
+                root, sub, git = self.git_repo("worktree-" + case)
+                base = git("rev-parse", "HEAD").strip()
+                extra = sub / "unrelated.txt"
+                extra.write_bytes(b"owner data\n")
+                if case in ("staged", "old_head"):
+                    git("add", "sub/unrelated.txt")
+                if case == "old_head":
+                    git("commit", "-qm", "earlier job")
+                if case == "overlap":
+                    (sub / "new.txt").write_bytes(b"previous job\n")
+                head = git("rev-parse", "HEAD").strip()
+                staged = git("diff", "--cached", "--binary")
+                routing = {"worktree_path": str(root), "worktree_base": base}
+                prompt = json.dumps({"prompt": "write", "context": {"owner": "S1", "task": "Write a report",
+                                     "acceptance": ["report"], "write": True, "routing": routing}})
+                report = self.sample_report(criteria=[{"criterion": "report", "status": "blocked", "evidence": "no input"}])
+                fixture = Path(self.tmp.name) / "blocked.json"
+                fixture.write_text(json.dumps(report), encoding="utf-8")
+                result = self.invoke("--context-json", "--cwd", str(sub), "--sandbox", "workspace-write",
+                                     "--scope", "other.txt" if case == "outside" else "new.txt", prompt=prompt,
+                                     mode="fixture_report" if case in ("blocked", "old_head") else "write_file",
+                                     env={"FAKE_REPORT": str(fixture)})
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(extra.read_bytes(), b"owner data\n")
+                self.assertEqual(git("diff", "--cached", "--binary"), staged)
+                if case in ("report", "overlap"):
+                    self.assertEqual(git("diff", "--name-only", head, "HEAD").splitlines(), ["sub/new.txt"])
+                    self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+                else:
+                    self.assertEqual(git("rev-parse", "HEAD").strip(), head)
+                    self.assertNotIn("worktree_commit", result)
+                    if case in ("staged", "outside", "old_head"):
+                        self.assertTrue(result.get("needs_manual_review"))
+                        self.assertTrue(result.get("worktree_commit_error"))
+
+    def delivery_job(self, root, git, edit, *, cwd=None, scope=(), writable=(), routing=None, before_snapshot=None, patches=()):
+        import codex_runner as runner
+
+        route = {"worktree_path": str(root), "worktree_branch": "job/delivery",
+                 "worktree_base": git("rev-parse", "HEAD").strip(), **(routing or {})}
+        args = SimpleNamespace(cwd=str(cwd or root), sandbox="workspace-write", scope=list(scope), resume=None,
+                               writable_roots=list(map(str, writable)), timeout=60, repeat_guard="off", no_diff=True,
+                               schema=None, context={"write": True, "routing": route})
+        snapshot = runner.snapshot_before
+
+        def start(*params):
+            if before_snapshot:
+                before_snapshot()
+            return snapshot(*params)
+
+        def attempt(*params):
+            edit()
+            state = {**runner.attempt_state(None), "completed": True, "last_text": "done"}
+            for path in patches:
+                change = {"path": path, "kind": "update"}
+                runner.observe_patch(args, state, change, time.time_ns())
+                state["file_changes"].append((change["path"], "update"))
+            return state
+
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
+                mock.patch.object(runner, "snapshot_before", side_effect=start), \
+                mock.patch.object(runner, "router_reachable", return_value=True), \
+                mock.patch.object(runner, "run_attempt", side_effect=attempt):
+            result = runner.execute(args, "delivery", root.parent / (root.name + "-run"))
+        self.assertEqual(result["status"], "completed")
+        return result
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_ignore_rule_does_not_claim_existing_file(self):
+        root, sub, git = self.git_repo("unignore")
+        old = sub / "旧资料.log"
+        old.write_bytes(b"original")
+        result = self.delivery_job(root, git, lambda: (root / ".gitignore").write_bytes(b""),
+                                   scope=[".gitignore", "sub"], patches=[".gitignore"])
+        self.assertEqual([item["path"] for item in result["files_changed"]], [".gitignore"])
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(), [".gitignore"])
+        self.assertEqual(old.read_bytes(), b"original")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_rejects_self_commit_of_unmodified_unignored_input(self):
+        root, sub, git = self.git_repo("unignore-self")
+        (sub / "prior.log").write_bytes(b"original")
+
+        def edit():
+            (root / ".gitignore").write_bytes(b"")
+            git("add", ".gitignore", "sub/prior.log")
+            git("commit", "-qm", "unignore")
+
+        result = self.delivery_job(root, git, edit, scope=[".gitignore", "sub"])
+        self.assertNotIn("worktree_commit", result)
+        self.assertEqual(result.get("manual_review_reason"), "preexisting_changes")
+        self.assertEqual((sub / "prior.log").read_bytes(), b"original")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_zero_commands_does_not_claim_snapshot_gap(self):
+        root, sub, git = self.git_repo("snapshot-gap")
+        original = git("rev-parse", "HEAD")
+        result = self.delivery_job(root, git, lambda: None, cwd=sub, scope=["."],
+                                   before_snapshot=lambda: (sub / "other.txt").write_bytes(b"other"))
+        self.assertEqual((result["commands_run"], result["files_changed"]), (0, []))
+        self.assertEqual(git("rev-parse", "HEAD"), original)
+        self.assertNotIn("worktree_commit", result)
+        self.assertEqual((sub / "other.txt").read_bytes(), b"other")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_external_writer_during_gated_turn(self):
+        for index, mode in enumerate(("gated_ok", "gated_patch", "gated_command", "gated_read")):
+            with self.subTest(mode=mode):
+                root, sub, git = self.git_repo(mode)
+                head = git("rev-parse", "HEAD").strip()
+                routing = {"worktree_path": str(root), "worktree_branch": "job/gated", "worktree_base": head}
+                prompt = json.dumps({"prompt": "fixture", "context": {**self.sample_context(), "routing": routing}})
+                job = self.invoke("--context-json", "--cwd", str(sub), "--sandbox", "workspace-write",
+                                  "--scope", ".", "--no-diff", command="start", mode=mode, prompt=prompt)
+                try:
+                    self.wait_for(lambda: (self.state / f"ready-{index}").exists())
+                    subprocess.run([sys.executable, "-B", "-c",
+                                    "from pathlib import Path; Path('other.txt').write_text('other'); "
+                                    "Path('other.log').write_text('ignored')"], cwd=sub, check=True)
+                    if mode == "gated_patch":
+                        (sub / "a.txt").write_text("later change")
+                        (sub / "gone.txt").unlink()
+                finally:
+                    (self.state / f"release-{index}").touch()
+                self.assertEqual(self.control("status", job["job_id"], "--wait", "30")["status"], "completed")
+                result_path = Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / job["job_id"] / "result.json"
+                result = json.loads(result_path.read_text("utf-8"))
+                self.assertEqual(result["commands_run"], int(mode in ("gated_command", "gated_read")))
+                self.assertEqual(result["files_changed_source"], "snapshot")
+                tip = git("rev-parse", "HEAD").strip()
+                if mode in ("gated_ok", "gated_read"):
+                    self.assertEqual(tip, head)
+                    self.assertNotIn("worktree_commit", result)
+                else:
+                    self.assertEqual(result.get("worktree_commit"), tip)
+                    self.assertEqual(git("diff", "--name-only", head, tip).splitlines(), ["sub/mine.txt"])
+                self.assertNotIn("sub/other.log", result.get("worktree_delivery_paths", []))
+                self.assertEqual((sub / "other.txt").read_text(), "other")
+                self.assertEqual((sub / "other.log").read_text(), "ignored")
+                if mode == "gated_patch":
+                    self.assertEqual((sub / "a.txt").read_text(), "later change")
+                    self.assertFalse((sub / "gone.txt").exists())
+                self.assertEqual(git("diff", "--cached", "--name-only"), "")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_writable_parent_is_not_scope(self):
+        for extra in (True, False):
+            with self.subTest(extra=extra):
+                root, sub, git = self.git_repo(f"writable-{extra}")
+                artifacts = root / "artifacts"
+                artifacts.mkdir()
+
+                def edit():
+                    (artifacts / "required.txt").write_bytes(b"needed")
+                    if extra:
+                        (artifacts / "extra.txt").write_bytes(b"other")
+
+                result = self.delivery_job(root, git, edit, cwd=sub, scope=["../artifacts/required.txt"],
+                                           writable=[artifacts], patches=["../artifacts/required.txt"])
+                self.assertEqual(git("ls-files", "artifacts/extra.txt"), "")
+                if extra:
+                    self.assertIn("artifacts/extra.txt", result["unexpected_changes"])
+                else:
+                    self.assertEqual(git("ls-files", "artifacts/required.txt").strip(), "artifacts/required.txt")
+
+    @unittest.skipUnless(shutil.which("git") and os.name != "nt", "needs git and symlinks")
+    def test_delivery_does_not_follow_new_scope_symlink(self):
+        root, _, git = self.git_repo("scope-link")
+
+        def edit():
+            (root / "link").symlink_to(root, target_is_directory=True)
+            (root / "artifacts").mkdir()
+            (root / "artifacts" / "extra.txt").write_bytes(b"extra")
+
+        result = self.delivery_job(root, git, edit, scope=["link"])
+        self.assertIn("artifacts/extra.txt", result["out_of_scope"])
+        self.assertNotIn("worktree_commit", result)
+        self.assertEqual(git("ls-files", "artifacts/extra.txt"), "")
+
+    def delivery_merge(self, name):
+        root, sub, git = self.git_repo(name)
+        git("switch", "-qc", "trusted")
+        (root / "from-main.txt").write_bytes(b"main")
+        git("add", "from-main.txt")
+        git("commit", "-qm", "main addition")
+        source = git("rev-parse", "HEAD").strip()
+        git("switch", "-qc", "job/delivery", "HEAD^")
+        (sub / "a.txt").write_bytes(b"new")
+        git("commit", "-qam", "job")
+        return root, sub, git, {"worktree_trusted_merge_refs": [source], "auto_resolve": True,
+                                "auto_resolve_source_commit": source}
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_trusted_merge_does_not_exempt_followup(self):
+        root, sub, git, routing = self.delivery_merge("side-commit")
+
+        def edit():
+            git("merge", "--no-edit", "trusted")
+            (root / "extra.txt").write_bytes(b"unexpected")
+            git("add", "extra.txt")
+            git("commit", "-qm", "extra")
+
+        result = self.delivery_job(root, git, edit, cwd=sub, scope=["a.txt"], routing=routing)
+        self.assertNotIn("worktree_commit", result)
+        self.assertEqual(result["unexpected_changes"], ["extra.txt"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_merge_head_rechecks_index_and_cwd(self):
+        root, sub, git, routing = self.delivery_merge("pending-merge")
+        original = git("rev-parse", "HEAD")
+
+        def edit():
+            git("merge", "--no-commit", "trusted")
+            (root / "extra.txt").write_bytes(b"unexpected")
+            git("add", "extra.txt")
+
+        result = self.delivery_job(root, git, edit, cwd=sub, routing=routing)
+        self.assertEqual(git("rev-parse", "HEAD"), original)
+        self.assertNotIn("worktree_commit", result)
+        self.assertEqual(result["unexpected_changes"], ["extra.txt"])
+        self.assertEqual(git("diff", "--cached", "--name-only").splitlines(), ["extra.txt", "from-main.txt"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_history_rejects_reverted_outside_addition(self):
+        root, sub, git = self.git_repo("reverted-addition")
+
+        def edit():
+            (root / "old.dat").write_bytes(b"old")
+            git("add", "old.dat")
+            git("commit", "-qm", "extra")
+            git("revert", "--no-edit", "HEAD")
+            (sub / "a.txt").write_bytes(b"done")
+
+        result = self.delivery_job(root, git, edit, scope=["sub"])
+        self.assertNotIn("worktree_commit", result)
+        self.assertEqual(result["unexpected_changes"], ["old.dat"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_untracked_edit_commits_only_changed_old_file(self):
+        root, sub, git = self.git_repo("old-input")
+        draft = sub / "旧稿.txt"
+        draft.write_bytes(b"previous")
+        for number in range(1354):
+            (sub / f"old-{number}.txt").write_bytes(b"owner")
+        result = self.delivery_job(root, git, lambda: draft.write_bytes(b"new"), cwd=sub, scope=["."], patches=["旧稿.txt"])
+        self.assertIn("worktree_commit", result)
+        self.assertEqual(git("diff", "--name-only", "-z", "HEAD^", "HEAD"), "sub/旧稿.txt\0")
+        self.assertEqual(len(result["worktree_preserved_untracked"]), 1354)
+        self.assertEqual(len(git("ls-files", "--others", "--exclude-standard").splitlines()), 1354)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    @unittest.skipUnless(os.name == "nt", "Windows short paths")
+    def test_delivery_windows_short_patch_commits_scoped_file_once(self):
+        import ctypes
+        import codex_runner
+
+        root, sub, git = self.git_repo("long worktree name")
+        short = ctypes.create_unicode_buffer(1024)
+        self.assertTrue(ctypes.windll.kernel32.GetShortPathNameW(str(root), short, len(short)))
+        if Path(short.value) == root:
+            self.skipTest("8.3 short names unavailable")
+        def edit():
+            (sub / "a.txt").write_bytes(b"done")
+            (sub / "result.log").write_bytes(b"evidence")
+
+        files = ["a.txt", "result.log"]
+        result = self.delivery_job(root, git, edit, cwd=sub, scope=files, routing={"worktree_path": short.value},
+                                   patches=[str(Path(short.value) / "sub" / name) for name in files])
+        self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD"), "sub/a.txt\n")
+        self.assertEqual(result["worktree_delivery_paths"], ["sub/result.log"])
+        self.assertEqual(result["files_changed"], [{"path": "a.txt", "change": "modified"},
+                                                   {"path": "result.log", "change": "added"}])
+        self.assertEqual(codex_runner.out_of_scope_paths(result), [])
+
+    def short_path(self, target):
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(1024)
+        self.assertTrue(ctypes.windll.kernel32.GetShortPathNameW(str(target), buffer, len(buffer)))
+        if Path(buffer.value).name.lower() == target.name.lower():
+            self.skipTest("8.3 short names unavailable")
+        return Path(buffer.value)
+
+    def invoke_delivery_patch(self, root, cwd, path, *, scope=".", action="update"):
+        route = {"worktree_path": str(root), "worktree_branch": "job/patch"}
+        prompt = json.dumps({"prompt": "fixture", "context": {**self.sample_context(), "routing": route}})
+        return self.invoke("--context-json", "--cwd", str(cwd), "--sandbox", "workspace-write",
+                           "--scope", scope, "--no-diff", command="start" if action.endswith("gated") else "run",
+                           mode="delivery_patch", prompt=prompt, env={"FAKE_PATCH": str(path), "FAKE_ACTION": action})
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_name_reuse_after_event_does_not_claim_replacement(self):
+        self.check_replaced_short_file("Meeting notes peer.txt")
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_name_replacement_at_same_long_path_is_not_ours(self):
+        self.check_replaced_short_file("Meeting notes original.txt")
+
+    def check_replaced_short_file(self, replacement_name):
+        root, sub, git = self.git_repo("reuse")
+        original = sub / "Meeting notes original.txt"
+        original.write_bytes(b"before")
+        alias = self.short_path(original)
+        replacement = root.parent / replacement_name
+        replacement.write_bytes(b"external")
+        head = git("rev-parse", "HEAD")
+        job = self.invoke_delivery_patch(root, sub, alias, action="gated")
+        directory = Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / job["job_id"]
+        events = directory / "events.jsonl"
+        try:
+            self.wait_for(lambda: events.exists() and b'"runner_observed_ns"' in events.read_bytes())
+            self.assertEqual(original.read_bytes(), b"patch")
+            original.rename(root.parent / "moved-original.txt")
+            moved = replacement.rename(sub / replacement.name)
+            self.assertEqual(self.short_path(moved), alias)
+        finally:
+            (self.state / "release").touch()
+        self.control("status", job["job_id"], "--wait", "30")
+        result = json.loads((directory / "result.json").read_text("utf-8"))
+        self.assertEqual((git("rev-parse", "HEAD"), result.get("worktree_commit"), result.get("worktree_delivery_paths")),
+                         (head, None, []))
+        self.assertEqual(moved.read_bytes(), b"external")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_directory_link_is_a_leaf_and_target_is_out_of_scope(self):
+        import codex_runner as runner
+        root, sub, git = self.git_repo("directory-link")
+        external = root.parent / "external"
+        external.mkdir()
+        link = sub / "linked"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(external)], check=True, capture_output=True)
+        else:
+            link.symlink_to(external, target_is_directory=True)
+        head = git("rev-parse", "HEAD")
+        result = self.invoke_delivery_patch(root, sub, "linked/new.log")
+        self.assertEqual((result.get("worktree_delivery_paths"), result.get("out_of_scope")), ([], ["linked/new.log"]))
+        self.assertEqual(git("rev-parse", "HEAD"), head)
+        self.assertEqual((external / "new.log").read_bytes(), b"patch")
+        for scope in (None, [str(link)], [str(link / "new.log")]):
+            with self.subTest(scope=scope):
+                self.assertEqual(set(runner.snapshot(str(sub), scope=scope)) & {"linked", "linked/new.log"}, {"linked"})
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_long_delete_with_tilde_digit_is_not_a_short_name(self):
+        root, sub, git = self.git_repo("tilde")
+        target = sub / "Meeting notes~1.txt"
+        target.write_bytes(b"before")
+        git("add", "sub")
+        git("commit", "-qm", "input")
+        result = self.invoke_delivery_patch(root, sub, target.name, action="delete")
+        self.assertEqual((result["status"], result.get("error_kind")), ("completed", None))
+        self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(), ["sub/" + target.name])
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_delete_reused_before_event_requires_review(self):
+        root, sub, git = self.git_repo("reuse-delete")
+        original = sub / "Meeting notes original.txt"
+        original.write_bytes(b"before")
+        alias = self.short_path(original)
+        git("add", "sub")
+        git("commit", "-qm", "input")
+        head = git("rev-parse", "HEAD")
+        replacement = root.parent / "Meeting notes peer.txt"
+        replacement.write_bytes(b"external")
+        job = self.invoke_delivery_patch(root, sub, alias, action="delete_gated")
+        try:
+            self.wait_for(lambda: (self.state / "ready").exists())
+            moved = original.rename(root.parent / "moved.txt")
+            peer = replacement.rename(sub / replacement.name)
+            self.assertEqual(self.short_path(peer), alias)
+        finally:
+            (self.state / "release").touch()
+        self.control("status", job["job_id"], "--wait", "30")
+        directory = Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / job["job_id"]
+        result = json.loads((directory / "result.json").read_text("utf-8"))
+        self.assertFalse(peer.exists())
+        self.assertEqual(moved.read_bytes(), b"before")
+        self.assertEqual((result["status"], result.get("manual_review_reason")), ("failed", "unresolved_short_delete"))
+        self.assertTrue(result["needs_manual_review"])
+        self.assertEqual((git("rev-parse", "HEAD"), result.get("worktree_commit")), (head, None))
+        self.assertEqual(git("diff", "--name-only").splitlines(), ["sub/" + original.name])
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_delete_uses_baseline_for_missing_file_and_parent(self):
+        for action in ("delete", "delete_parent"):
+            with self.subTest(action=action):
+                root, sub, git = self.git_repo(action)
+                directory = sub / "Meeting minutes archive"
+                directory.mkdir()
+                target = directory / "Meeting notes original.txt"
+                target.write_bytes(b"old")
+                git("add", "sub")
+                git("commit", "-qm", "input")
+                alias = self.short_path(target)
+                result = self.invoke_delivery_patch(root, sub, alias, action=action)
+                self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+                self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(),
+                                 [target.relative_to(root).as_posix()])
+                self.assertEqual(result.get("out_of_scope"), [])
+                self.assertFalse(result.get("needs_manual_review"))
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_unmapped_short_delete_blocks_instead_of_silent_success(self):
+        root, sub, git = self.git_repo("unmapped")
+        skipped = sub / "node_modules"
+        skipped.mkdir()
+        target = skipped / "Previously tracked long name.txt"
+        target.write_bytes(b"old")
+        git("add", "-f", "sub/node_modules")
+        git("commit", "-qm", "input")
+        head = git("rev-parse", "HEAD")
+        result = self.invoke_delivery_patch(root, sub, self.short_path(target), action="delete")
+        self.assertEqual((result["status"], result.get("manual_review_reason")), ("failed", "unresolved_short_delete"))
+        self.assertTrue(result["needs_manual_review"])
+        self.assertIn("短名", result["worktree_commit_error"])
+        self.assertEqual(git("rev-parse", "HEAD"), head)
+        self.assertIn("Previously tracked long name.txt", git("diff", "--name-only"))
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_mixed_case_scope_counts_file_once(self):
+        import codex_runner as runner
+        root, sub, git = self.git_repo("mixed case directory")
+        target = sub / "Mixed.Txt"
+        target.write_bytes(b"before")
+        git("add", "sub")
+        git("commit", "-qm", "input")
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+            runner.remember_too_big(str(sub))
+        result = self.invoke_delivery_patch(root, sub, self.short_path(root) / "sub" / "MIXED.TXT", scope=target.name)
+        self.assertEqual(result["files_changed"], [{"path": "Mixed.Txt", "change": "modified"}])
+        self.assertEqual(result["files_changed_total"], 1)
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD"), "sub/Mixed.Txt\n")
+        self.assertEqual(result["out_of_scope"], [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows case-insensitive paths")
+    def test_delivery_short_case_variants_match_shell_and_event_only_once(self):
+        import codex_runner as runner
+        target = self.cwd / "Mixed.Txt"
+        target.write_bytes(b"content")
+        delivery = {"patches": {}, "commands": [(None, time.time_ns(), "echo content > MIXED.TXT")]}
+        result = runner.files_changed(str(self.cwd), None, [("Mixed.Txt", "add"), ("MIXED.TXT", "update")],
+                                      delivery=delivery)
+        self.assertEqual(result["files_changed"], [{"path": "Mixed.Txt", "change": "add"}])
+        self.assertEqual(delivery["changed"], {runner.normalized_path(target.resolve())})
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_worktree_root_includes_authorized_sibling(self):
+        root, sub, git = self.git_repo("long sibling worktree name")
+        (root / "artifacts").mkdir()
+        path = "../artifacts/result.log"
+        for top in (root, self.short_path(root)):
+            with self.subTest(top=top):
+                result = self.invoke_delivery_patch(top, sub, path, scope=path)
+                self.assertEqual(result["worktree_delivery_paths"], ["artifacts/result.log"])
+                self.assertEqual(result["out_of_scope"], [])
+                self.assertEqual((sub / path).read_bytes(), b"patch")
+                (sub / path).unlink()
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_clean_trusted_merge_keeps_main_additions(self):
+        root, sub, git, routing = self.delivery_merge("trusted-main")
+        result = self.delivery_job(root, git, lambda: git("merge", "--no-commit", "trusted"), cwd=sub, routing=routing)
+        self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+        self.assertEqual(git("show", "HEAD:from-main.txt"), "main")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_shared_writer_does_not_claim_peer_commit(self):
+        root, sub, git = self.git_repo("shared-peer")
+
+        def edit():
+            (root / "peer.txt").write_bytes(b"peer")
+            git("add", "peer.txt")
+            git("commit", "-qm", "peer")
+
+        result = self.delivery_job(root, git, edit, routing={"worktree_branch": "conv/shared"},
+                                   scope=["sub"], cwd=sub)
+        self.assertNotIn("worktree_commit", result)
+        self.assertNotIn("worktree_commit_error", result)
+        self.assertEqual(git("show", "HEAD:peer.txt"), "peer")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_shared_writer_reports_own_commits_before_concurrent_tip(self):
+        root, sub, git = self.git_repo("shared-commits")
+        ours = []
+
+        def edit():
+            for number in range(2):
+                (sub / "a.txt").write_bytes(str(number).encode())
+                git("commit", "-qam", "same subject")
+                ours.append(git("rev-parse", "HEAD").strip())
+            (root / "peer.txt").write_bytes(b"other")
+            git("add", "peer.txt")
+            git("commit", "-qm", "same subject")
+
+        result = self.delivery_job(root, git, edit, routing={"worktree_branch": "conv/shared"},
+                                   scope=["a.txt"], cwd=sub, patches=["a.txt"])
+        self.assertEqual(result.get("worktree_commit"), ours[-1])
+        self.assertEqual(result["worktree_commits"], ours)
+        self.assertEqual(result["worktree_head"], git("rev-parse", "HEAD").strip())
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_shared_tip_advance_after_auto_commit_is_not_ours(self):
+        import codex_runner as runner
+
+        root, sub, git = self.git_repo("shared-after")
+        actual = runner.git
+        ours = []
+
+        def after_commit(directory, *argv, **options):
+            data = actual(directory, *argv, **options)
+            if "commit" in argv:
+                ours.append(git("rev-parse", "HEAD").strip())
+                (root / "peer.txt").write_bytes(b"peer")
+                git("add", "peer.txt")
+                git("commit", "-qm", "peer")
+            return data
+
+        with mock.patch.object(runner, "git", side_effect=after_commit):
+            result = self.delivery_job(root, git, lambda: (sub / "a.txt").write_bytes(b"changed"),
+                                       routing={"worktree_branch": "conv/shared"}, cwd=sub, scope=["a.txt"], patches=["a.txt"])
+        self.assertEqual(len(ours), 1)
+        self.assertEqual(result.get("worktree_commit"), ours[0])
+        self.assertEqual(result["worktree_commits"], ours)
+        self.assertEqual(result["worktree_head"], git("rev-parse", "HEAD").strip())
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_ignored_outputs_require_new_in_scope_snapshot_evidence(self):
+        root, sub, git = self.git_repo("ignored-outputs")
+        (sub / "draft.log").write_bytes(b"owner")
+
+        def edit():
+            (sub / "draft.log").write_bytes(b"edited")
+            (sub / "result.log").write_bytes(b"ours")
+            (root / "other.log").write_bytes(b"other")
+
+        result = self.delivery_job(root, git, edit, scope=["sub"], patches=["sub/draft.log", "sub/result.log", "other.log"])
+        self.assertEqual(result.get("worktree_delivery_paths"), ["sub/result.log"])
+        self.assertNotIn("worktree_commit", result)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_full_manifest_and_bounded_violation_count(self):
+        for inside in (False, True):
+            with self.subTest(inside=inside):
+                root, sub, git = self.git_repo(f"large-{inside}")
+
+                def edit():
+                    for number in range(1354):
+                        (sub / f"report-{number}").write_bytes(b"output")
+
+                result = self.delivery_job(root, git, edit, scope=["sub" if inside else "other"],
+                                           patches=[f"sub/report-{number}" for number in range(1354)])
+                self.assertEqual(len(result["files_changed"]), 300)
+                if inside:
+                    self.assertEqual(len(git("diff", "--name-only", "HEAD^", "HEAD").splitlines()), 1354)
+                else:
+                    self.assertEqual(result.get("unexpected_changes_total"), 1354)
+                    self.assertEqual(len(result["unexpected_changes"]), 50)
+                    self.assertIn("1354", result["worktree_commit_error"])
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_completed_write_job_commits_in_its_conversation_worktree_but_not_over_conflict_markers(self):
@@ -9284,6 +10623,7 @@ class RunnerTests(unittest.TestCase):
         saved = json.loads((Path(result["log_dir"]) / "result.json").read_text(encoding="utf-8"))
         self.assertEqual((saved["status"], saved.get("verification_integrity"), saved.get("verification_integrity_reason")),
                          ("completed", "unavailable", "before_git_error"))
+        self.assertEqual(saved.get("verification_version_reason"), "missing_scope")
 
     def execute_host_verification(self, project, run_dir, edit=None):
         import codex_runner
@@ -9425,7 +10765,7 @@ class RunnerTests(unittest.TestCase):
     def test_review_fix_host_verification_defaults_to_source_cwd_and_requires_overlapping_writer(self):
         prompt = json.dumps({"prompt": "Verify the task", "context": {"owner": "S1", "task": "Verify the source",
             "acceptance": ["run the check"], "write": False, "verification_of": "SOURCE"}})
-        for kind in ("sibling", "reader", "disjoint-writer", "overlapping-writer"):
+        for kind in ("sibling", "reader", "disjoint-writer", "overlapping-writer", "confirmed-writer"):
             with self.subTest(kind=kind):
                 root, project, _ = self.git_repo(f"verification-{kind}")
                 source = self.stored_job("SOURCE", {"status": "completed"}, cwd=str(project))
@@ -9435,10 +10775,24 @@ class RunnerTests(unittest.TestCase):
                                             scope=["outside.txt"] if kind == "disjoint-writer" else [])
                     (other / "stderr.log").touch()
                 try:
-                    result = self.invoke("--context-json", "--cwd", str(project), "--sandbox", "danger-full-access",
-                                         mode="verification_sibling" if kind == "sibling" else "verification_overwrite",
-                                         prompt=prompt)
-                    if kind in ("sibling", "overlapping-writer"):
+                    args = ("--context-json", "--cwd", str(project), "--sandbox", "danger-full-access")
+                    if kind == "confirmed-writer":
+                        gate = len(self.calls())
+                        job = self.invoke(*args, mode="gated_ok", prompt=prompt, command="start")
+                        try:
+                            self.wait_for(lambda: (self.state / f"ready-{gate}").exists())
+                            (other / "write_locks").write_text("1")
+                            (project / "a.txt").write_bytes(b"concurrent change\n")
+                            (other / "events.jsonl").write_text(json.dumps({"type": "item.completed",
+                                "runner_observed_ns": time.time_ns(), "item": {"type": "file_change",
+                                "changes": [{"path": "sub/a.txt", "kind": "update"}]}}) + "\n")
+                        finally:
+                            (self.state / f"release-{gate}").touch()
+                        result = self.control("status", job["job_id"], "--wait", "30")
+                    else:
+                        result = self.invoke(*args, mode="verification_sibling" if kind == "sibling" else "verification_overwrite",
+                                             prompt=prompt)
+                    if kind in ("sibling", "confirmed-writer"):
                         self.assertEqual((result["status"], result.get("verification_integrity")),
                                          ("completed", "concurrent_changes"))
                     else:
@@ -9725,6 +11079,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(jobs["small"]["product_paths"], ["a.md"])
         self.assertNotIn("product_dirs", jobs["small"])
         self.assertNotIn("product_paths", jobs["idle"])
+
+    def test_summary_totals_mixed_groups_including_off_page_usage(self):
+        self.stored_job("gemini", {"status": "completed", "usage": {"total_tokens": 40}})
+        self.stored_job("codex", {"status": "completed", "usage": {"input_tokens": 5, "output_tokens": 2}})
+        self.stored_job("unknown", {"status": "failed"})
+
+        summary = self.control("summary", "--limit", "1")
+        self.assertEqual(summary["usage_total"], {"input_tokens": 5, "output_tokens": 2, "total_tokens": 47})
+        self.assertEqual(summary["usage_unknown_groups"], 1)
 
     def test_summary_totals_usage_over_every_group_once(self):
         usage = lambda **tokens: {"status": "completed", "usage": tokens}
@@ -10287,7 +11650,7 @@ class TerminalFailureTests(unittest.TestCase):
 
         events = codex_runner.queue.Queue()
         for event in notifications:
-            events.put(((json.dumps(event) + "\n").encode(), None))
+            events.put(((json.dumps(event) + "\n").encode(), None, time.time_ns()))
         now = [100.0]
         get = events.get
 
@@ -10411,6 +11774,14 @@ class MetricsLedgerTests(unittest.TestCase):
                 if line.strip():
                     records.append(json.loads(line))
         return records
+
+    def test_live_ledger_maps_codex_token_counts_without_overwriting_native_zero(self):
+        job = self._make_job_dir("codex", args_data={"engine": "codex"})
+        usage = {"input_tokens": 20, "output_tokens": 4, "cached_input_tokens": 8, "reasoning_output_tokens": 2}
+        for fields, expected in (({}, (8, 2)), ({"cache_read_tokens": 0, "thinking_tokens": 0}, (0, 0))):
+            record = self.runner.build_job_metrics_record(job, {"status": "failed", "usage": {**usage, **fields}})
+            self.assertEqual((record["cache_read_tokens"], record["thinking_tokens"]), expected)
+            self.assertIsNone(record["total_tokens"])
 
     def test_completed_failed_cancelled_and_review_write_ledger(self):
         cr = self.runner
@@ -11843,7 +13214,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             "scope_paths": [str((wt / "src" / "a.txt").resolve())],
             "structured": {"summary": "Edited src/a.txt", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
         }
-        self.runner.commit_worktree(ctx, run_dir, result)
+        self.runner.commit_worktree(ctx, run_dir, result, baseline=(base_head, {}))
         self.assertNotIn("worktree_commit", result, f"must refuse auto-commit, got: {result}")
         self.assertEqual(git_in(wt, "rev-parse", "HEAD").strip(), base_head, "HEAD must not advance")
         self.assertEqual(result.get("needs_manual_review"), True)
@@ -11862,7 +13233,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             "cwd": str(wt),
             "structured": {"summary": "Edited src/a.txt only", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
         }
-        self.runner.commit_worktree(ctx, run_dir, result_no_scope)
+        self.runner.commit_worktree(ctx, run_dir, result_no_scope, baseline=(base_head, {}))
         self.assertNotIn("worktree_commit", result_no_scope, "unmentioned deletion without scope must be refused")
         self.assertEqual(result_no_scope.get("needs_manual_review"), True)
         self.assertEqual(result_no_scope.get("unexpected_deletions"), ["keepdir/important.txt"])
@@ -11874,15 +13245,13 @@ class PerJobWorktreeTests(unittest.TestCase):
             "cwd": str(wt),
             "structured": {"summary": "Deleted keepdir/important.txt; git status is clean", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
         }
-        self.runner.commit_worktree(ctx_mentioned, run_dir, result_mentioned)
+        self.runner.commit_worktree(ctx_mentioned, run_dir, result_mentioned, baseline=(base_head, {}))
         self.assertNotIn("worktree_commit", result_mentioned, f"no-scope deletion must be refused even when mentioned, got: {result_mentioned}")
         self.assertEqual(result_mentioned.get("needs_manual_review"), True)
         self.assertEqual(result_mentioned.get("unexpected_deletions"), ["keepdir/important.txt"])
 
-        # Restore keepdir/important.txt so next subtest only tests writable_roots deletion.
         git_in(wt, "checkout", "--", "keepdir/important.txt")
 
-        # 4. With scope + writable_roots: deleting a file inside non-root writable_roots is allowed.
         (wt / "extra" / "temp.txt").unlink()
         result_wr = {
             "status": "completed",
@@ -11890,11 +13259,17 @@ class PerJobWorktreeTests(unittest.TestCase):
             "scope": ["src/a.txt"],
             "scope_paths": [str((wt / "src" / "a.txt").resolve())],
             "task_options": {"writable_roots": [str((wt / "extra").resolve())]},
+            "files_changed": [{"path": "extra/temp.txt", "change": "deleted"}],
             "structured": {"summary": "Cleaned extra/temp.txt", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
         }
-        self.runner.commit_worktree(ctx, run_dir, result_wr)
-        self.assertIn("worktree_commit", result_wr, f"deletion inside writable_roots should commit, got: {result_wr}")
-        self.assertNotIn("worktree_commit_error", result_wr)
+        self.runner.commit_worktree(ctx, run_dir, result_wr, baseline=(base_head, {}))
+        self.assertEqual(result_wr.get("unexpected_deletions"), ["extra/temp.txt"])
+        self.assertEqual(git_in(wt, "rev-parse", "HEAD").strip(), base_head)
+        authorized = {"cwd": str(wt), "scope": ["src/a.txt", "extra/temp.txt"],
+                      "files_changed": [*result_wr["files_changed"], {"path": "src/a.txt", "change": "modified"}]}
+        self.runner.commit_worktree(ctx, run_dir, authorized, baseline=(base_head, {}))
+        self.assertIn("worktree_commit", authorized)
+        self.assertNotEqual(git_in(wt, "rev-parse", "HEAD").strip(), base_head)
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_review195_ba679ec4_root_scope_and_subdir_cwd_relative_scope(self):
@@ -11946,7 +13321,7 @@ class PerJobWorktreeTests(unittest.TestCase):
                 "scope": bad_scope,
                 "structured": {"summary": "git status is clean", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
             }
-            self.runner.commit_worktree(ctx, run_dir, res)
+            self.runner.commit_worktree(ctx, run_dir, res, baseline=(base_head, {}))
             self.assertNotIn("worktree_commit", res, f"root scope {bad_scope} MUST NOT authorize 11 deletions: {res}")
             self.assertEqual(git_in(slot, "rev-parse", "HEAD").strip(), base_head)
             self.assertEqual(res.get("needs_manual_review"), True)
@@ -11964,7 +13339,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             "scope": ["a.txt"],
             "structured": {"summary": "updated", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
         }
-        self.runner.commit_worktree(ctx, run_dir, res_sub)
+        self.runner.commit_worktree(ctx, run_dir, res_sub, baseline=(base_head, {}))
         self.assertNotIn("worktree_commit", res_sub, "deleting root a.txt must be blocked when cwd=slot/subdir and scope=['a.txt']")
         self.assertEqual(res_sub.get("unexpected_deletions"), ["a.txt"])
 
@@ -11973,9 +13348,11 @@ class PerJobWorktreeTests(unittest.TestCase):
             "status": "completed",
             "cwd": str(slot / "subdir"),
             "scope": ["a.txt"],
+            "files_changed": [{"path": "a.txt", "change": "deleted"}],
             "structured": {"summary": "deleted subdir/a.txt", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
         }
-        self.runner.commit_worktree(ctx, run_dir, res_sub_ok)
+        self.runner.commit_worktree(ctx, run_dir, res_sub_ok, baseline=(base_head, {}))
+        self.assertNotEqual(git_in(slot, "rev-parse", "HEAD").strip(), base_head)
         self.assertIn("worktree_commit", res_sub_ok, f"deleting subdir/a.txt under cwd=slot/subdir scope=['a.txt'] should commit: {res_sub_ok}")
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
@@ -12010,6 +13387,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertNotEqual(merge_proc.returncode, 0, "expected conflict to create MERGE_HEAD")
+        baseline = self.runner.worktree_commit_baseline(str(repo))
         # Resolve conflict cleanly
         (repo / "a.txt").write_text("merged-both\n", "utf-8")
 
@@ -12028,7 +13406,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             },
         }
         res = {"status": "completed", "cwd": str(repo), "scope": ["a.txt"]}
-        self.runner.commit_worktree(ctx, run_dir, res)
+        self.runner.commit_worktree(ctx, run_dir, res, baseline=baseline)
         self.assertIn("worktree_commit", res, f"conflict resolution commit must succeed: {res}")
         subject = git_in(repo, "show", "-s", "--format=%s", res["worktree_commit"]).strip()
         self.assertTrue(
@@ -12106,7 +13484,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             },
         }
         res_ok = {"status": "completed", "cwd": str(repo_ok), "scope": ["a.txt"]}
-        self.runner.commit_worktree(ctx_ok, run_dir_ok, res_ok)
+        self.runner.commit_worktree(ctx_ok, run_dir_ok, res_ok, baseline=(base_ok, {}))
         self.assertEqual(res_ok.get("worktree_commit"), head_ok, f"clean self-commit must record worktree_commit=HEAD: {res_ok}")
         self.assertNotIn("worktree_commit_error", res_ok)
 
@@ -12128,7 +13506,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             },
         }
         res_del = {"status": "completed", "cwd": str(repo_del), "scope": ["a.txt"]}
-        self.runner.commit_worktree(ctx_del, run_dir_del, res_del)
+        self.runner.commit_worktree(ctx_del, run_dir_del, res_del, baseline=(base_del, {}))
         self.assertIn("worktree_commit_error", res_del, f"out-of-scope self-commit deletion must fail: {res_del}")
         self.assertEqual(res_del.get("unexpected_deletions"), ["protected.txt"])
         self.assertTrue(res_del.get("needs_manual_review"))
@@ -12153,7 +13531,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             },
         }
         res_rst = {"status": "completed", "cwd": str(repo_rst), "scope": ["a.txt"]}
-        self.runner.commit_worktree(ctx_rst, run_dir_rst, res_rst)
+        self.runner.commit_worktree(ctx_rst, run_dir_rst, res_rst, baseline=(base_rst, {}))
         self.assertIn("worktree_commit_error", res_rst, f"HEAD not descending from worktree_base must be rejected: {res_rst}")
         self.assertNotIn("worktree_commit", res_rst)
 
@@ -12211,7 +13589,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             },
         }
         res_ok = {"status": "completed", "cwd": str(repo_ok), "scope": ["shared.txt"]}
-        self.runner.commit_worktree(ctx_ok, run_dir_ok, res_ok)
+        self.runner.commit_worktree(ctx_ok, run_dir_ok, res_ok, baseline=(base_ok, {}))
         self.assertEqual(res_ok.get("worktree_commit"), head_ok, f"merge commit carrying main's deletion must succeed: {res_ok}")
         self.assertNotIn("worktree_commit_error", res_ok)
 
@@ -12235,7 +13613,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             },
         }
         res_bad = {"status": "completed", "cwd": str(repo_bad), "scope": ["shared.txt"]}
-        self.runner.commit_worktree(ctx_bad, run_dir_bad, res_bad)
+        self.runner.commit_worktree(ctx_bad, run_dir_bad, res_bad, baseline=(base_bad, {}))
         self.assertIn("worktree_commit_error", res_bad, f"deleting protected.txt during merge must be blocked: {res_bad}")
         self.assertEqual(res_bad.get("unexpected_deletions"), ["protected.txt"])
         self.assertNotIn("worktree_commit", res_bad)
@@ -12285,7 +13663,7 @@ class PerJobWorktreeTests(unittest.TestCase):
                 routing["auto_resolve"] = True
             ctx = {"owner": "session-r1", "task": "Resolve conflict", "write": True, "routing": routing}
             res = {"status": "completed", "cwd": str(repo), "scope": ["shared.txt"]}
-            self.runner.commit_worktree(ctx, run_dir, res)
+            self.runner.commit_worktree(ctx, run_dir, res, baseline=(base_sha, {}))
             return res
 
         # Counterexample A1: git merge main + delete out-of-scope file added on main (self-committed)

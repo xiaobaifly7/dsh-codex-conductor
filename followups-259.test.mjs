@@ -80,7 +80,7 @@ function createPanelHarness({ config, dshHome, sessions = new Map(), stateJobs =
       return stateJobs.get(argv[1]) ?? { status: 'failed', job_id: argv[1] };
     }
     if (argv[0] === 'list') {
-      return { jobs: [...stateJobs.values()] };
+      return { jobs: [...stateJobs.values()], total: stateJobs.size, eof: true, next_offset: null };
     }
     return { status: 'ok' };
   };

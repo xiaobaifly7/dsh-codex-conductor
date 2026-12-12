@@ -6,6 +6,7 @@
 //   · 五重防误伤预处理（围栏代码块/引用块/分类枚举掩码、路径与短引号掩码、A-not-A 保护否定从句剥离、历史复盘豁免、受限静态摘录与元数据负向前瞻）
 //   · 三档处置：block（对齐 M2 抛错中断）、rewrite（只改散文区 + 内存二次复检 Fail-Closed）、warn（仅记日志与回执预警放行）
 
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -22,6 +23,10 @@ export const DEFAULT_DISPATCH_GATE_CONFIG = {
   allowInlineWaiver: false,
   rules: {},
 };
+
+const DG1_OUTPUT = String.raw`原始输出|完整输出|全部输出|命令输出|实际运行的输出|详细输出|stdout|stderr|响应体|原始响应(?!体)|响应原文|响应正文|返回\s*JSON|收发原文|原始字节|报错原文|错误原文|失败(?:原因)?原文`;
+const DG1_METADATA = String.raw`字节数?|大小|行数|条数|哈希|SHA(?:-?256)?|MD5|指纹|退出码|状态码|(?:摘要|统计(?:信息|数据)?|字段(?:名(?:称)?|清单|列表)|(?:都)?(?:有|包含|返回)哪些字段)(?=$|[，,。；;！？!?\s])`;
+const DG1_BODY_SUFFIX = String.raw`(?!\s*(?:的\s*)?(?:${DG1_METADATA}|文件|路径|目录|一律|通过|直接|重定向|落盘))`;
 
 export const DEFAULT_DISPATCH_GATE_RULES = {
   schema_version: 1,
@@ -57,7 +62,7 @@ export const DEFAULT_DISPATCH_GATE_RULES = {
         patterns: [
           {
             subrule: 'DG1a-paste-exec-output',
-            regex: '(?:贴(?:出|进|入|到)?|原样抄(?:录|写|进|入|到)?|抄(?:录|写|进|入|到)|照抄|逐[行字](?:抄(?:录|写|进|入|到)?|写(?:进|入|到)(?:最终|结案|交付|汇总|验收|本单|正式)?(?:报告|回复|正文|说明|结论))|附上?|给出|列出|带|记[：:]?|(?:写|放|塞|搬|复制|拷贝)(?:进|入|到)(?:最终|结案|交付|汇总|验收|本单|正式)?(?:报告|回复|正文|说明|结论)|转述|复述)[^。；;\\n]{0,24}(?:原始输出|完整输出|全部输出|命令输出|实际运行的输出|详细输出|stdout|stderr|响应体|返回\\s*JSON|收发原文|原始字节|报错原文|错误原文|原始报错|失败(?:原因)?原文)(?!\\s*(?:的\\s*)?(?:文件|路径|目录|字节数?|大小|行数|条数|哈希|SHA(?:-?256)?|MD5|指纹|退出码|状态码|一律|通过|直接|重定向|落盘))|(?:原始输出|完整输出|全部输出|命令输出|实际运行的输出|详细输出|stdout|stderr|响应体|返回\\s*JSON|收发原文|原始字节|错误原文|报错原文|失败(?:原因)?原文)(?!\\s*(?:的\\s*)?(?:文件|路径|目录|字节数?|大小|行数|条数|哈希|SHA(?:-?256)?|MD5|指纹|退出码|状态码|一律|通过|直接|重定向|落盘))[^。；;\\n]{0,18}(?<!被)(?:都要)?(?:全部|悉数|完整|逐[行字]|一字不[差漏改]地?|原样)?(?<!被)(?:贴(?:出|进|入|到)?|抄(?:录|写|进|入|到)|照抄|逐[行字](?:抄(?:录|写|进|入|到)?|写(?:进|入|到)(?:最终|结案|交付|汇总|验收|本单|正式)?(?:报告|回复|正文|说明|结论))|(?:写|放|塞|搬|复制|拷贝)(?:进|入|到)(?:最终|结案|交付|汇总|验收|本单|正式)?(?:报告|回复|正文|证据(?!文件)|说明|结论)|附(?:在|入|进)|汇总)',
+            regex: String.raw`逐[行字]抄(?:录|写)?响应(?=$|[，,。；;！？!?])|(?:贴(?:出|进|入|到)?|原样抄(?:录|写|进|入|到)?|抄(?:录|写|进|入|到)|照抄|逐[行字](?:抄(?:录|写|进|入|到)?|写(?:进|入|到)(?:最终|结案|交付|汇总|验收|本单|正式)?(?:报告|回复|正文|说明|结论))|附上?|给出|列出|带|记[：:]?|(?:写|放|塞|搬|复制|拷贝)(?:进|入|到)(?:最终|结案|交付|汇总|验收|本单|正式)?(?:报告|回复|正文|说明|结论)|转述|复述)[^。；;\n]{0,24}(?:${DG1_OUTPUT}|原始报错)${DG1_BODY_SUFFIX}|(?:${DG1_OUTPUT})${DG1_BODY_SUFFIX}[^。；;\n]{0,18}(?<!被)(?:都要)?(?:全部|悉数|完整|逐[行字]|一字不[差漏改]地?|原样)?(?<!被)(?:贴(?:出|进|入|到)?|抄(?:录|写|进|入|到)|照抄|逐[行字](?:抄(?:录|写|进|入|到)?|写(?:进|入|到)(?:最终|结案|交付|汇总|验收|本单|正式)?(?:报告|回复|正文|说明|结论))|(?:写|放|塞|搬|复制|拷贝)(?:进|入|到)(?:最终|结案|交付|汇总|验收|本单|正式)?(?:报告|回复|正文|证据(?!文件)|说明|结论)|附(?:在|入|进)|汇总)`,
             flags: 'iu',
           },
           {
@@ -67,7 +72,7 @@ export const DEFAULT_DISPATCH_GATE_RULES = {
           },
           {
             subrule: 'DG1c-cmd-and-output-pair',
-            regex: '(?:命令(?=[+＋与和加]|原文[与和及])(?:\\s*[+＋与和加]\\s*|原文[与和及])(?:原始)?输出|(?:某一?步失败就)?(?:如实)?贴(?:出)?报错)',
+            regex: String.raw`(?:命令(?=[+＋与和加]|原文[与和及])(?:\s*[+＋与和加]\s*|原文[与和及])(?:原始)?输出(?!\s*(?:的\s*)?(?:${DG1_METADATA}))|(?:某一?步失败就)?(?:如实)?贴(?:出)?报错)`,
             flags: 'iu',
           },
         ],
@@ -283,6 +288,18 @@ export function resolveDispatchGateRulesFile({ rulesFile = '', gateCfg = null, p
   return '';
 }
 
+const LEGACY_DG1_PATTERN_HASHES = new Set([
+  '74737f507d703c9ca887078431f6eb4ff9689a82e49d825a0d7908fe7767749a',
+  '3d2cac11b3dc8c38d14a37fe4c02d0138f2e032c7fca0e1a918bcac5d759aa45',
+]);
+
+function dg1PatternSource({ subrule, regex, flags }) {
+  const digest = createHash('sha256').update(JSON.stringify([subrule, regex, flags])).digest('hex');
+  if (!LEGACY_DG1_PATTERN_HASHES.has(digest)) return regex;
+  const dg1 = DEFAULT_DISPATCH_GATE_RULES.rules.find(rule => rule.id === 'DG1');
+  return dg1.matcher.patterns.find(pattern => pattern.subrule === subrule)?.regex ?? regex;
+}
+
 function compileRuleConfig(rawConfig) {
   if (!rawConfig || typeof rawConfig !== 'object' || !Array.isArray(rawConfig.rules)) {
     throw new Error('dispatch-gate-rules.json 缺少有效的 rules 数组');
@@ -317,7 +334,7 @@ function compileRuleConfig(rawConfig) {
     if (rule.kind === 'forbid') {
       const patterns = (rule.matcher?.patterns ?? []).map((p) => ({
         subrule: p.subrule,
-        re: new RegExp(p.regex, String(p.flags ?? 'iu').replace(/g/g, '')),
+        re: new RegExp(rule.id === 'DG1' ? dg1PatternSource(p) : p.regex, String(p.flags ?? 'iu').replace(/g/g, '')),
       }));
       compiledMatcher = { patterns };
     } else if (rule.kind === 'require') {
@@ -486,16 +503,21 @@ function splitNaturalSentencesWithOffsets(lineText) {
   return out;
 }
 
-function stripNegatedClauses(sentence, negRe, offsets) {
+function stripNegatedClauses(sentence, negRe, offsets, preserveSeparators = false) {
   const parts = sentence.split(/[；;，,]/u);
   const kept = [];
   const source = offsets?.slice();
   if (offsets) offsets.length = 0;
   let cursor = 0;
-  const keep = (text, start) => {
+  const keep = (text, start, trimStart = 0) => {
+    if (kept.length) {
+      const separator = preserveSeparators ? sentence[start - 1] : '，';
+      kept.push(separator);
+      if (offsets) offsets.push(sentence[start - 1] === separator ? source[start - 1] : -1);
+    }
     if (offsets) {
-      if (kept.length) offsets.push(sentence[start - 1] === '，' ? source[start - 1] : -1);
-      for (let index = start; index < start + text.length; index++) offsets.push(source[index]);
+      const from = start + trimStart;
+      for (let index = from; index < from + text.length; index++) offsets.push(source[index]);
     }
     kept.push(text);
   };
@@ -506,7 +528,7 @@ function stripNegatedClauses(sentence, negRe, offsets) {
     const negMatch = negRe.exec(part);
     if (negMatch) {
       const prefix = part.slice(0, negMatch.index).trim();
-      if (prefix) keep(prefix, start + part.indexOf(prefix));
+      if (prefix) keep(prefix, start, part.indexOf(prefix));
       suppressing = true;
       continue;
     }
@@ -519,10 +541,10 @@ function stripNegatedClauses(sentence, negRe, offsets) {
     }
     keep(part, start);
   }
-  return kept.join('，');
+  return kept.join('');
 }
 
-function positiveProse(raw, flags, negRe, maskPaths, rewrite) {
+function positiveProse(raw, flags, negRe, rule, rewrite) {
   let text = raw;
   let offsets = rewrite ? Array.from({ length: raw.length }, (_, index) => index) : null;
   const mask = (regex, marker) => {
@@ -541,10 +563,10 @@ function positiveProse(raw, flags, negRe, maskPaths, rewrite) {
   };
   if (flags.maskFilePathsAndShortQuotes) {
     mask(INLINE_CODE_SPAN, '<QUOTED_TERM>');
-    if (maskPaths) mask(INLINE_PATH_AND_FILENAME, '<PATH>');
+    if (rule.kind === 'forbid') mask(INLINE_PATH_AND_FILENAME, '<PATH>');
     mask(SHORT_QUOTED_TERM, '<QUOTED_TERM>');
   }
-  if (flags.stripNegatedClauses) text = stripNegatedClauses(text, negRe, offsets);
+  if (flags.stripNegatedClauses) text = stripNegatedClauses(text, negRe, offsets, rule.id === 'DG1');
   return { text, offsets };
 }
 
@@ -710,7 +732,7 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
             if (histMetaRe.test(sentObj.text)) continue;
             if (boundedStaticQuoteRe && boundedStaticQuoteRe.test(sentObj.text)) continue;
 
-            const { text: positive, offsets } = positiveProse(sentObj.text, globalFlags, negRe, true, effAction === 'rewrite');
+            const { text: positive, offsets } = positiveProse(sentObj.text, globalFlags, negRe, rule, effAction === 'rewrite');
             if (!positive.trim()) continue;
 
             for (const pat of entry.compiledMatcher.patterns) {
@@ -764,7 +786,7 @@ function runCompiledEvaluation(input, compiled, effectiveGateCfg, { tool = 'code
       const { rawLines, proseLines } = maskNonProseLines(currentText, taxonomyHeaderRe, maskOpts);
       const scanned = proseLines.map(line => {
         if (NON_PROSE_MARKERS.has(line) || histMetaRe.test(line)) return { text: '', offsets: [] };
-        return positiveProse(line, globalFlags, negRe, false, effAction === 'rewrite');
+        return positiveProse(line, globalFlags, negRe, rule, effAction === 'rewrite');
       });
       const positiveLines = scanned.map(item => item.text);
       const joinedProse = proseLines.filter((l) => l !== '[[CODE_BLOCK]]').join('\n');

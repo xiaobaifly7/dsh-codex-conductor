@@ -1,6 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -141,6 +141,38 @@ function makeHarness({ config = {}, running = false, jobs, listed, statuses = {}
 // ============================================================================
 // Item 1: codex_run_batch
 // ============================================================================
+test('Q1 array mistakes get a native JSON example without starting any work', async () => {
+  const { tools, starts } = makeHarness();
+  assert.match(tools.codex_run_batch.parameters.properties.jobs.description, /"jobs":\[\{/);
+  await assert.rejects(tools.codex_run_batch.execute({ jobs: '[{}]' }, exec), /不要.*字符串.*"jobs":\[\{/);
+  await assert.rejects(tools.codex_run.execute({ task: '检查本地输出是否包含指定字段', write: false, acceptance: '["检查输出字段"]' }, exec), /"acceptance":\[/);
+  await assert.rejects(tools.codex_status.execute({ job_id: 'JOB-1', job_ids: '["JOB-2"]' }, exec), /"job_ids":\[/);
+  assert.equal(starts.length, 0);
+});
+
+test('P5 engine locked to Codex skips Gemini capacity queries', async () => {
+  const { tools, calls } = makeHarness({ config: { gemini: geminiCfg, defaultEngine: 'codex', lockEngine: true } });
+  const result = await tools.codex_run.execute({ task: '只读核对当前任务输出清单及来源', acceptance, write: false }, exec);
+  assert.doesNotMatch(result.next, /当前 Gemini 在跑/);
+  assert.equal(calls.filter(({ argv }) => argv[0] === 'list' && argv.includes('running') && argv.includes('100')).length, 0);
+});
+
+test('U3 Gemini dispatch refusal names the actual engine and shared limit', async () => {
+  const { tools } = makeHarness({ config: { gemini: geminiCfg, defaultEngine: 'gemini', maxSessionJobs: 1 } });
+  const request = { task: '只读核对当前任务输出清单及来源', acceptance, write: false };
+  await tools.codex_run.execute(request, exec);
+  await assert.rejects(tools.codex_run.execute({ ...request, task: '只读核对其他目录的清单和来源' }, exec), /maxSessionJobs=1.*未启动 Gemini/);
+});
+
+test('Q4 zero usable accounts suppresses the fixed-cap batch nudge', async () => {
+  const accountPool = path.join(localAppData, 'empty-pool.json');
+  writeFileSync(accountPool, '{"accounts":[]}');
+  const { tools } = makeHarness({ config: { gemini: { ...geminiCfg, accountPool, quotaTierCap: false }, maxGeminiRunningJobs: 18 } });
+  const result = await tools.codex_run.execute({ task: '只读核对当前任务输出清单及来源', acceptance, write: false }, exec);
+  assert.doesNotMatch(result.next, /空闲 18 个/);
+  assert.match(result.next, /无可用账号/);
+});
+
 test('Item 1: codex_run_batch validates jobs count (1..8), documents batch preference, and dispatches through codex_run guards', async () => {
   const h = makeHarness();
   assert.ok(h.tools.codex_run_batch, 'codex_run_batch tool must be registered');

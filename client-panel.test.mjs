@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { validReport } from './workflow.mjs';
+import { panelSettings } from './panel.mjs';
 
 const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
 const sample = () => ({
@@ -640,35 +641,72 @@ test('reload without pending settings refreshes waiting and timed out states, th
   assert.ok(!text(host.tree).includes('等 2 个会话'));
 });
 
-test('polling reads status every round and the other routes on load, after a change and every fourth round', async (t) => {
+test('polling footprint reuses status settings, unchanged prompts and Gemini history across refreshes', async (t) => {
   const service = panelService();
+  service.status.resourceVersions = { prompt: 'p1', executor: 'e1', gemini: 'g1' };
   let jobs = [];
   const host = clientHost((path, body) => path.startsWith('/jobs') ? { total: jobs.length, jobs } : service.handle(path, body));
   t.after(() => host.dispose());
-  const counts = () => ['/status', '/settings', '/jobs', '/prompt', '/attention']
+  const routes = ['/status', '/settings', '/jobs', '/prompt', '/prompt?kind=executor', '/gemini', '/attention'];
+  const counts = () => routes
     .map((route) => host.requests.filter((request) => !request.body &&
       (route === '/jobs' ? request.path.startsWith(route) : request.path === route)).length);
   const poll = async () => { host.poll(); await host.flush(); };
   host.mount(host.exports.Panel); await host.flush();
-  assert.deepEqual(counts(), [1, 1, 1, 1, 1]);
   assert.deepEqual([...host.timers.values()].map(({ ms }) => ms), [7000]);
   for (let n = 0; n < 3; n++) await poll();
-  assert.deepEqual(counts(), [4, 1, 1, 1, 1], 'three rounds read only the status');
+  const beforeFull = counts();
   await poll();
-  assert.deepEqual(counts(), [5, 2, 2, 2, 2], 'the fourth round reads everything again');
+  t.diagnostic(`initial + 4 idle polls: ${host.requests.length} GETs (${routes.map((route, index) => `${route}=${counts()[index]}`).join(', ')})`);
+  assert.deepEqual(beforeFull, [4, 0, 1, 1, 1, 1, 1], 'three rounds read only the status');
+  assert.deepEqual(counts(), [5, 0, 2, 1, 1, 1, 2], 'the fourth round refreshes jobs and attention');
   jobs = [{ job_id: 'J', title: 'task', status: 'running', execution_status: 'running', started_at: 0 }];
   await click(host, '待关注');
-  assert.deepEqual(counts(), [6, 3, 3, 3, 3], 'a filter change reads everything at once');
+  assert.deepEqual(counts(), [6, 0, 3, 1, 1, 1, 3], 'a filter change refreshes jobs and attention');
   await poll();
-  assert.deepEqual(counts(), [7, 3, 4, 3, 3], 'a running task keeps the task list on every round');
+  assert.deepEqual(counts(), [7, 0, 4, 1, 1, 1, 3], 'a running task keeps the task list on every round');
   jobs = [];
   await poll();
-  assert.deepEqual(counts(), [8, 3, 5, 3, 3]);
+  assert.deepEqual(counts(), [8, 0, 5, 1, 1, 1, 3]);
   await poll();
-  assert.deepEqual(counts(), [9, 3, 5, 3, 3], 'once nothing runs the task list returns to the slow cadence');
+  assert.deepEqual(counts(), [9, 0, 5, 1, 1, 1, 3], 'once nothing runs the task list returns to the slow cadence');
   await change(host, 'Codex 模型', 'new-model');
   await click(host, '等当前任务结束后自动生效');
-  assert.deepEqual(counts(), [10, 4, 6, 4, 4], 'a save reads everything at once');
+  assert.deepEqual(counts(), [10, 0, 6, 1, 1, 1, 4], 'a settings save need not reload unchanged prompts or history');
+});
+
+test('polling updates only changed files, keeps drafts and allows a manual refresh', async (t) => {
+  const service = panelService();
+  const versions = service.status.resourceVersions = { prompt: 'p1', executor: 'e1', gemini: 'g1' };
+  const host = clientHost(path => path === '/prompt' ? { text: versions.prompt } : service.handle(path));
+  t.after(() => host.dispose());
+  const reads = path => host.requests.filter(request => request.path === path).length;
+  host.mount(host.exports.Panel); await host.flush();
+  await change(host, '给 DeepSeek 的具体要求', '草稿');
+  versions.prompt = 'p2';
+  versions.gemini = 'g2';
+  for (let round = 0; round < 4; round++) { host.poll(); await host.flush(); }
+  assert.deepEqual(['/prompt', '/prompt?kind=executor', '/gemini'].map(reads), [2, 1, 2]);
+  assert.equal(field(host, '给 DeepSeek 的具体要求').props.value, '草稿');
+  await click(host, '放弃提示词更改');
+  assert.equal(field(host, '给 DeepSeek 的具体要求').props.value, 'p2');
+  await click(host, '刷新状态');
+  assert.deepEqual(['/prompt', '/prompt?kind=executor', '/gemini'].map(reads), [3, 2, 3]);
+});
+
+test('polling falls back to settings only when missing and skips unconfigured Gemini history', async (t) => {
+  const service = panelService();
+  service.cfg.gemini = null;
+  delete service.status.settings;
+  const host = clientHost(service.handle); t.after(() => host.dispose());
+  host.mount(host.exports.Panel); await host.flush();
+  assert.equal(field(host, 'Codex 模型').props.value, 'old-model');
+  assert.equal(host.requests.some(request => request.path === '/gemini'), false);
+  service.status.settings = { ...settings(), model: 'active' };
+  for (let round = 0; round < 4; round++) { host.poll(); await host.flush(); }
+  assert.equal(field(host, 'Codex 模型').props.value, 'active');
+  assert.equal(host.requests.filter(request => request.path === '/settings').length, 1);
+  assert.equal(host.requests.filter(request => request.path === '/gemini').length, 1);
 });
 
 test('status polls carry applied settings into the form between full reads', async (t) => {
@@ -676,7 +714,7 @@ test('status polls carry applied settings into the form between full reads', asy
   host.mount(host.exports.Panel); await host.flush();
   service.status.settings.model = 'applied-model';
   host.poll(); await host.flush();
-  assert.equal(host.requests.filter((request) => request.path === '/settings').length, 1);
+  assert.equal(host.requests.filter((request) => request.path === '/settings').length, 0);
   assert.equal(field(host, 'Codex 模型').props.value, 'applied-model');
 });
 
@@ -804,18 +842,94 @@ test('the auto-answer section shows waiting time, human-only questions and both 
   ]);
 });
 
+test('panel routing separates locked Gemini execution from fixed Codex verification and ignores pending edits', async (t) => {
+  const service = panelService(), host = clientHost(service.handle);
+  t.after(() => host.dispose());
+  service.cfg = service.status.settings = panelSettings({ defaultEngine: 'gemini', lockEngine: true,
+    gemini: { command: 'agy', model: 'writing', executionModel: 'run-model', executionEffort: 'medium', forceModel: true, forceEffort: true },
+    model: 'check-model', effort: 'high', readOnlyEffort: 'low', serviceTier: 'default', verifyEngine: 'codex', verifyServiceTier: 'fast' });
+  service.status.runtime.pending_settings = { changes: { model: 'next-model' } };
+  host.mount(host.exports.Panel); await host.flush();
+  const rows = nodes(host.tree).filter(node => node.props?.className === 'dcc-status').map(text);
+  const row = label => rows.find(value => value.startsWith(`${label}：`)) || '';
+  assert.match(row('当前模型'), /run-model.*锁定/);
+  assert.match(row('思考程度'), /中.*锁定/);
+  assert.match(row('速度档'), /不适用/);
+  assert.match(row('Gemini 任务核验'), /Codex.*check-model.*low.*fast/);
+  assert.doesNotMatch(rows.join(' '), /next-model|writing/);
+  assert.match(row('核验换另一引擎'), /不生效.*固定.*Codex/);
+  assert.match(row('Codex 失败转 Gemini'), /不可用.*锁定/);
+  const toggle = label => nodes(host.tree).find(node => node.type === 'checkbox' && node.props.label === label);
+  assert.equal(toggle('核验换另一引擎').props.disabled, true);
+  assert.equal(toggle('Codex 失败转 Gemini').props.disabled, true);
+  toggle('锁定执行引擎').props.onChange(false); await host.flush();
+  assert.equal(toggle('核验换另一引擎').props.disabled, true);
+  assert.equal(toggle('Codex 失败转 Gemini').props.disabled, false);
+  await click(host, '等当前任务结束后自动生效');
+  assert.deepEqual(host.requests.find(request => request.body).body, { model: 'next-model', lockEngine: false });
+});
+
+test('panel routing distinguishes same-engine inheritance, cross-engine defaults and quota eligibility', () => {
+  const { Status } = clientHost().exports;
+  const gemini = { command: 'agy', model: 'writing-default' };
+  const cfg = { gemini, model: 'codex-default', effort: 'xhigh', serviceTier: 'fast', autoVerify: { mode: 'off' } };
+  const view = changes => text(Status({ status: { settings: panelSettings({ ...cfg, ...changes }) } }));
+  const cross = view({});
+  assert.match(cross, /Codex 任务核验： Gemini · 模型由 agy 决定/);
+  assert.match(cross, /Gemini 任务核验： Codex · codex-default · 思考 xhigh · 速度 fast/);
+  assert.match(cross, /自动核验： 已关闭.*手动/);
+  assert.match(cross, /Codex 失败转 Gemini： 已开启/);
+  assert.match(cross, /Codex 额度用尽转 Gemini： 不可用.*主机访问/);
+  const same = view({ crossEngineVerify: false, allowHostAccess: true });
+  assert.match(same, /Codex 任务核验： Codex · 模型沿用原单 · 思考沿用原单 · 速度沿用原单/);
+  assert.match(same, /Gemini 任务核验： Gemini · 模型沿用原单/);
+  assert.match(same, /Codex 额度用尽转 Gemini： 有条件可用.*Windows/);
+  const overrides = { verifyModel: 'codex/check', verifyEffort: 'high', readOnlyEffort: 'low' };
+  assert.match(view({ ...overrides, crossEngineVerify: false }), /Codex 任务核验： Codex · codex\/check · 思考 high · 速度沿用原单/);
+  assert.match(view(overrides), /Gemini 任务核验： Codex · codex\/check · 思考 high · 速度 fast/);
+  assert.match(view(overrides), /Codex 任务核验： Gemini · 模型由 agy 决定 · 思考 由 agy 决定/);
+  const split = view({ modelAB: { enabled: true, models: ['first', 'second'], share: 0.5 }, lockEngine: true });
+  assert.match(split, /当前模型： A\/B.*first.*second/);
+  assert.match(split, /Codex 任务核验： Codex · codex-default/);
+  assert.match(split, /核验换另一引擎： 不生效.*锁定/);
+  assert.match(view({ gemini: null, verifyEngine: 'gemini' }), /Codex 任务核验： Gemini.*未配置/);
+  assert.match(view({ gemini: null }), /Codex 失败转 Gemini： 不可用.*未配置/);
+  assert.match(view({ geminiFallback: false, allowHostAccess: true }), /Codex 额度用尽转 Gemini： 不可用.*关闭/);
+});
+
+test('panel routing makes paused verification read-only and retains unverified report labels and historical job settings', async (t) => {
+  const service = panelService();
+  service.cfg = service.status.settings = panelSettings({ verifyPaused: true, verifyEngine: 'gemini', autoVerify: { mode: 'flagged' },
+    model: 'today', gemini: { command: 'agy', executionModel: 'unused' } });
+  const jobs = [{ job_id: 'run', status: 'completed', started_at: 0, model: 'yesterday', effort: 'high', service_tier: 'fast',
+    verification_status: 'report_accepted' }, { job_id: 'check', status: 'completed', started_at: 1, engine: 'gemini',
+    verification_of: 'other', model: 'previous-check', effort: 'low' }];
+  const host = clientHost((path, body) => path.startsWith('/jobs') ? { total: jobs.length, jobs } : service.handle(path, body));
+  t.after(() => host.dispose());
+  host.mount(host.exports.Panel); await host.flush();
+  const shown = text(host.tree);
+  assert.match(shown, /核验已暂停.*自动.*补派.*手动.*执行报告/);
+  assert.doesNotMatch(shown, /任务核验：|核验换另一引擎： 已开启/);
+  assert.equal(field(host, '完成后自动核验').props.disabled, true);
+  assert.equal(nodes(host.tree).find(node => node.props?.label === '核验换另一引擎').props.disabled, true);
+  const records = nodes(host.tree).filter(node => node.props?.className === 'dcc-job').map(text);
+  assert.match(records[0], /Codex 执行.*yesterday.*high.*fast.*未核验（核验已暂停）/);
+  assert.match(records[1], /Gemini 核验 other.*previous-check.*low/);
+  assert.doesNotMatch(records.join(' '), /today|unused|已通过/);
+});
+
 test('the panel covers the Gemini engine switches, the account pool and who ran each job', async (t) => {
   const { Status } = clientHost().exports, service = panelService();
   const engine = { ...settings(), gemini: { model: 'gemini-4-carbon-high', effort: '', accountPool: true }, defaultEngine: 'gemini',
     crossEngineVerify: false, geminiFallback: true, maxGeminiRunningJobs: 2 };
   const view = (value, extra = {}) => text(Status({ status: { settings: value, runtime: service.status.runtime, ...extra } }));
   let shown = view(engine, { geminiAccount: { id: 'acc_1', alias: 'work' } });
-  for (const value of ['新任务默认执行端： Gemini', '核验换另一引擎： 已关闭', 'Codex 失败转 Gemini： 已开启',
+  for (const value of ['新任务默认引擎： Gemini', '核验换另一引擎： 已关闭', 'Codex 失败转 Gemini： 已开启',
     'Gemini 同时运行： 最多 2 单', 'Gemini 账号： pool.json 首选：work']) assert.ok(shown.includes(value), value);
   shown = view(engine, { geminiAccount: { error: 'DSH agy 账号池里没有可用账号' } });
   assert.ok(shown.includes('Gemini 账号： 账号池不可用') && shown.includes('没有可用账号'));
   assert.ok(view({ ...engine, gemini: { ...engine.gemini, accountPool: false } }).includes('Gemini 账号： 本机默认登录'));
-  assert.ok(!view({ ...engine, gemini: null }).includes('新任务默认执行端'));
+  assert.ok(view({ ...engine, gemini: null }).includes('新任务默认引擎： Gemini（未配置'));
 
   service.cfg = structuredClone(engine);
   service.status.settings = structuredClone(engine);
@@ -829,7 +943,7 @@ test('the panel covers the Gemini engine switches, the account pool and who ran 
   assert.equal(report.props.executor, 'Gemini');
   assert.ok(text(host.exports.ReadableReport({ report: sample(), executor: 'Gemini' })).includes('逐条验收（Gemini 自述）'));
   assert.ok(nodes(field(host, 'Gemini 思考程度')).some((node) => node.type === 'option' && node.props.value === '' && text(node) === '不设置（由模型名决定）'));
-  await change(host, '新任务默认执行端', 'codex');
+  await change(host, '新任务默认引擎', 'codex');
   await change(host, 'Gemini 同时运行的任务数上限', '');
   nodes(host.tree).find((node) => node.type === 'checkbox' && node.props.label === '核验换另一引擎').props.onChange(true);
   nodes(host.tree).find((node) => node.type === 'checkbox' && node.props.label === 'Codex 失败转 Gemini').props.onChange(false);
@@ -888,6 +1002,19 @@ test('the environment check runs only on click and shows a missing codex_auth as
   assert.equal(nodes(selftest.tree).some((node) => node.type === 'button' && text(node) === '环境自检'), false);
 });
 
+test('panel autoVerify edits the active mode without sending risk fields or the pause switch', async (t) => {
+  const service = panelService(), host = clientHost(service.handle);
+  t.after(() => host.dispose());
+  service.cfg = service.status.settings = panelSettings({ autoVerify: { mode: 'off', riskTier: false, riskTierSample: 0.2 } });
+  host.mount(host.exports.Panel); await host.flush();
+  assert.equal(field(host, '完成后自动核验').props.value, 'off');
+  await change(host, '完成后自动核验', 'flagged');
+  await click(host, '等当前任务结束后自动生效');
+  assert.deepEqual(host.requests.find(request => request.body).body, { autoVerify: 'flagged' });
+  assert.equal(field(host, '完成后自动核验').props.value, 'flagged');
+  assert.ok(text(host.tree).includes('自动核验： 已关闭'));
+});
+
 test('limits clear to null, retries accept zero, and automatic resume saves as a nested patch', async (t) => {
   const service = panelService();
   Object.assign(service.cfg, { timeoutSeconds: 900, idleTimeoutSeconds: null, retries: 2, maxRunningJobs: null, lockTimeoutSeconds: 30,
@@ -895,13 +1022,14 @@ test('limits clear to null, retries accept zero, and automatic resume saves as a
   service.status.settings = structuredClone(service.cfg);
   const host = clientHost(service.handle); t.after(() => host.dispose());
   host.mount(host.exports.Panel); await host.flush();
-  for (const label of ['每次尝试的总超时秒数', '空闲超时秒数', '自动重试次数', '同时运行的任务数上限', '等待其他任务的秒数', '任务记录占用空间上限']) {
+  for (const label of ['任务总超时秒数', '空闲超时秒数', '自动重试次数', '同时运行的任务数上限', '等待其他任务的秒数', '任务记录占用空间上限']) {
     assert.equal(field(host, label).props.type, 'number', label);
     assert.match(text(nodes(host.tree).find((node) => node.type === 'label' && text(node).startsWith(label))), /留空表示(不限制|沿用默认)/);
   }
-  assert.equal(field(host, '每次尝试的总超时秒数').props.value, '900');
+  assert.match(text(host.tree), /首次尝试.*重试.*共用.*重试.*不重置/);
+  assert.equal(field(host, '任务总超时秒数').props.value, '900');
   assert.equal(field(host, '空闲超时秒数').props.value, '');
-  await change(host, '每次尝试的总超时秒数', '');
+  await change(host, '任务总超时秒数', '');
   await change(host, '空闲超时秒数', '120');
   await change(host, '自动重试次数', '0');
   await change(host, '同时运行的任务数上限', '3');
@@ -913,7 +1041,7 @@ test('limits clear to null, retries accept zero, and automatic resume saves as a
   await click(host, '等当前任务结束后自动生效');
   assert.deepEqual(host.requests.find((request) => request.body), { path: '/settings', body: { timeoutSeconds: null, idleTimeoutSeconds: 120,
     retries: 0, maxRunningJobs: 3, lockTimeoutSeconds: null, autoResume: { enabled: false } } });
-  assert.equal(field(host, '每次尝试的总超时秒数').props.value, '', 'a pending cleared limit shows as empty');
+  assert.equal(field(host, '任务总超时秒数').props.value, '', 'a pending cleared limit shows as empty');
   assert.equal(resume().props.checked, false);
 
   const { settingsPatch, pendingPatch } = host.exports, current = structuredClone(service.cfg);
@@ -934,6 +1062,7 @@ test('recent tasks show what the runner recorded and search by task or session n
       updated_at: 60, criteria_counts: { met: 0, not_met: 0, blocked: 0 } },
     { job_id: 'J3', title: '失败的任务', status: 'failed', execution_status: 'failed', started_at: 0, error_kind: 'timeout' },
     { job_id: 'J4', title: '旧记录', status: 'completed', execution_status: 'completed', started_at: 0 },
+    { job_id: 'J5', title: '已拿到锁', status: 'running', execution_status: 'running', started_at: 0, phase: 'preparing' },
   ];
   const host = clientHost((path, body) => path.startsWith('/jobs') ? { total: jobs.length, jobs } : service.handle(path, body));
   t.after(() => host.dispose());
@@ -944,6 +1073,7 @@ test('recent tasks show what the runner recorded and search by task or session n
   }
   assert.ok(!row('完成的任务').includes('当前阶段') && !row('完成的任务').includes('最近活动'));
   for (const value of ['当前阶段 排队等待目录写锁（第 2 轮）', '最近活动 ']) assert.ok(row('在跑的任务').includes(value), value);
+  assert.match(row('已拿到锁'), /当前阶段 准备任务环境/);
   assert.ok(!row('在跑的任务').includes('验收 '), 'a running task has no acceptance result yet');
   assert.ok(row('失败的任务').includes('失败原因 timeout'));
   for (const absent of ['会话 ', '目录 ', '耗时 ', '验收 ', '失败原因', '独立核验', '当前阶段', '最近活动']) assert.ok(!row('旧记录').includes(absent), absent);
@@ -989,14 +1119,28 @@ test('the report view switches to the task context, review history and error log
   assert.match(text(host.tree), /概述.*逐条验收/s);
 });
 
+test('R4 shows counts for pending notices and incomplete selftests without sending anything', async context => {
+  const service = panelService();
+  service.status.pending = { previousSelftests: 1, heldNotices: 4 };
+  const host = clientHost(service.handle);
+  context.after(() => host.dispose());
+  host.mount(host.exports.Panel);
+  await host.flush();
+  assert.match(text(host.tree), /暂存通知 4 条.*上次加载前未完成的自检 1 项/);
+});
+
 test('Gemini writing records appear only when Gemini is configured', async (t) => {
   const service = panelService();
   const entries = [{ at: '2026-11-14T01:02:03Z', output: 'D:\\docs\\第二章.md', status: 'failed', chars: 5200, error: 'output 超过 max_chars=4000',
     draft_path: 'C:\\drafts\\a.md' }, { at: '2026-11-14T00:00:00Z', output: 'D:\\docs\\第一章.md', status: 'completed', chars: 2400, error: null, draft_path: null }];
+  entries[0].attempts = 2;
+  entries[0].usage = { total_tokens: 58 };
+  entries[0].attempt_usage = [{ total_tokens: 58 }, null];
   const handler = (path, body) => path === '/gemini' ? { entries } : service.handle(path, body);
   const host = clientHost(handler); t.after(() => host.dispose());
   host.mount(host.exports.Panel); await host.flush();
   const section = (h) => nodes(h.tree).find((node) => node.type === 'section' && node.props['aria-label'] === 'Gemini 写作记录');
+  assert.match(text(section(host)), /尝试 2 次.*已记录 58 token.*部分用量未知/);
   for (const value of ['D:\\docs\\第二章.md', '失败', '5200 字', '失败原因：output 超过 max_chars=4000', '草稿：C:\\drafts\\a.md',
     'D:\\docs\\第一章.md', '成功', '2400 字']) assert.ok(text(section(host)).includes(value), value);
   assert.ok(text(section(host)).indexOf('第二章') < text(section(host)).indexOf('第一章'), 'newest first as returned');
@@ -1079,14 +1223,14 @@ test('a hidden page skips its reads but keeps the timer; the next visible round 
   page.hidden = false;
   host.poll(); await host.flush();
   assert.deepEqual(host.requests.map((request) => request.path).sort(),
-    ['/attention', '/gemini', '/jobs?filter=all&offset=0', '/prompt', '/prompt?kind=executor', '/settings', '/status'],
+    ['/attention', '/gemini', '/jobs?filter=all&offset=0', '/prompt', '/prompt?kind=executor', '/status'],
     'the first visible round is a full read');
   page.hidden = true;
   host.poll(); await host.flush();
-  assert.equal(host.requests.length, 7);
+  assert.equal(host.requests.length, 6);
   page.hidden = false;
   host.poll(); await host.flush();
-  assert.deepEqual(host.requests.slice(7).map((request) => request.path), ['/status']);
+  assert.deepEqual(host.requests.slice(6).map((request) => request.path), ['/status']);
 
   const reads = [];
   const selftest = clientHost(undefined, { document: { hidden: true } }); t.after(() => selftest.dispose());
@@ -1734,6 +1878,7 @@ test('IntentsDock "全部" button opens read-only project overview modal on dema
     ],
   };
 
+  overviewPayload.projects[0].conversations[0].runner_complete = false;
   let overviewCalls = 0;
   const host = clientHost((path) => {
     if (path.startsWith('/session/intents')) {
@@ -1770,6 +1915,7 @@ test('IntentsDock "全部" button opens read-only project overview modal on dema
   const dialog = nodes(host.tree).find((n) => n.props?.role === 'dialog');
   assert.ok(dialog, 'dialog renders when opened');
   const content = text(dialog);
+  assert.match(content, /任务列表不完整，进度待确认/);
   for (const snippet of [
     '项目总览', '只读 · 共 2 个项目 · 3 个对话',
     'dsh-codex-conductor', 'Git 仓库', '待合并 1', '受阻 1', '等你 1',

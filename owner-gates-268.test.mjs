@@ -11,7 +11,7 @@ import { createAliases, lastSuccessor } from './handover.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'conductor-owner-gates-268-'));
 process.env.LOCALAPPDATA = root;
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }));
 const stateDir = () => fs.mkdtempSync(path.join(root, 'state-'));
 const agent = id => ({ id, status: 'idle', session: { header: { cwd: root }, log: [] } });
 const report = { summary: 'ok', criteria: [{ criterion: 'result complete', status: 'met', evidence: 'fixture' }],
@@ -284,7 +284,7 @@ function conflictHarness({ liveOwner, resolvedOwner, successor = false, ownerDec
   const ctx = { get: name => ({ agents, sessionController: { async resolveAgent(id) {
     resolutions.push(id); return resolvedOwner ? { agent: agent(resolvedOwner) } : { error: { code: 'session/not-found' } };
   } } }[name]), logger: { warn() {} } };
-  const deps = { aliases, lastSuccessor, ctx, cfg: { ownerDecisions }, dispatchingAutoResolveJobs: new Set(),
+  const deps = { aliases, lastSuccessor, ctx, cfg: { ownerDecisions }, mergeAcceptance: '核验通过', dispatchingAutoResolveJobs: new Set(),
     intentStore: { resolve: () => ({ intents: [{ id: 'I1', tag: 'test' }] }) },
     autoResolveStore: { getConflict: () => null, findActiveForIntent: () => null, getTotalAttempts: () => 0,
       beginAttempt: value => recorded.push(value) },
@@ -322,7 +322,7 @@ test(`A4 ${ownerDecisions} auto-resolve dispatches through the actual owner or r
     const h = conflictHarness({ ...options, ownerDecisions });
     const result = await h.attempt(h.input);
     const owner = options.successor ? 'NEXT' : 'OWNER';
-    assert.equal(result.status, 'dispatched');
+    assert.equal(result.status, 'dispatched', result.error);
     assert.deepEqual(h.calls, [owner]);
     assert.equal(h.recorded[0].sessionId, owner);
   }

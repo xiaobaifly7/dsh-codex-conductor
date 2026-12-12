@@ -177,6 +177,22 @@ test('selftest without a request neither creates files nor calls the panel servi
   assert.deepEqual(readdirSync(f.root), before);
 });
 
+test('R4 panel reports inherited selftests and held notifications as counts only', async context => {
+  const previous = fixture(context);
+  const stale = path.join(previous.root, 'panel-selftest-request.abc123.processing.json');
+  writeFileSync(stale, '{"id":"previous-claim"}');
+  writeFileSync(path.join(previous.root, 'panel-selftest-request.json'), '{"id":"current-claim"}');
+  let held = 4;
+  const current = fixture(context, { api: { selftestDirectory: previous.root, pendingNotices: () => held } });
+  await current.request('GET', '/selftest/request');
+  const { body } = await current.request('GET', '/status');
+  assert.deepEqual(body.pending, { previousSelftests: 1, heldNotices: 4 });
+  assert.doesNotMatch(JSON.stringify(body), /previous-claim|current-claim/);
+  assert.ok(existsSync(stale));
+  held = 0;
+  assert.equal((await current.request('GET', '/status')).body.pending.heldNotices, 0);
+});
+
 test('selftest atomically claims each request once and atomically replaces the last result', async (t) => {
   const f = fixture(t);
   for (const input of [{}, { id: 'desktop-🙂' }]) {
@@ -235,7 +251,9 @@ test('panel settings expose editable fields and read scope counts while redactin
     lockTimeoutSeconds: 1.5, maxStorageMb: 256, token: 'secret', runner: 'secret',
     gemini: { model: 'gemini', effort: 'low', command: 'secret' } };
   const expected = { acceptOpenEvidence: 'strict', ownerDecisions: 'planner', model: 'model', effort: 'high', readOnlyEffort: '', serviceTier: '', plannerAnswers: true,
-    lockTimeoutSeconds: 1.5, maxStorageMb: 256, plannerReads: 'open', plannerReadAllowCount: 0, gemini: { model: 'gemini', effort: 'low', accountPool: false },
+    lockTimeoutSeconds: 1.5, maxStorageMb: 256, plannerReads: 'open', plannerReadAllowCount: 0,
+    gemini: { model: 'gemini', effort: 'low', accountPool: false, executionModel: '', executionEffort: '', forceModel: false, forceEffort: false },
+    verifyEngine: '', verifyModel: '', verifyEffort: '', verifyServiceTier: '', verifyPaused: false, verificationEngines: { codex: 'gemini', gemini: 'codex' },
     defaultEngine: 'codex', lockEngine: false, crossEngineVerify: true, geminiFallback: true, maxGeminiRunningJobs: null,
     timeoutSeconds: null, idleTimeoutSeconds: null, retries: null, maxRunningJobs: null, autoResume: { enabled: true },
     roots: [], allowHostAccess: false, defaultHostAccess: false, unknownConfig: [], autoVerify: 'flagged',
@@ -256,10 +274,70 @@ test('panel settings expose editable fields and read scope counts while redactin
   assert.deepEqual(panelSettings({ ...cfg, gemini: { ...cfg.gemini, accountPool: 'D:\\private\\pool.json' }, defaultEngine: 'gemini',
     crossEngineVerify: false, geminiFallback: false, maxGeminiRunningJobs: 3 }),
   { ...expected, gemini: { ...expected.gemini, accountPool: true }, defaultEngine: 'gemini', crossEngineVerify: false,
-    geminiFallback: false, maxGeminiRunningJobs: 3 }, 'the pool path itself is not shown');
+    verificationEngines: { codex: 'codex', gemini: 'gemini' }, geminiFallback: false, maxGeminiRunningJobs: 3 }, 'the pool path itself is not shown');
   assert.equal(panelSettings({ ...cfg, gemini: undefined }).gemini, null);
   assert.deepEqual(panelSettings({ ...cfg, plannerReads: 'products', plannerReadAllow: ['C:\\private', '/mnt/e/allowed'] }),
     { ...expected, plannerReads: 'products', plannerReadAllowCount: 2, plannerReadAllow: ['C:\\private', '/mnt/e/allowed'] });
+});
+
+test('M4 scalar and nested verification modes share validation and a single default', async () => {
+  const { AUTO_VERIFY_DEFAULTS, AUTO_VERIFY_MODES, validatePanelSettings } = await import('./runtime.mjs');
+  for (const mode of AUTO_VERIFY_MODES) {
+    assert.doesNotThrow(() => validatePanelSettings({ autoVerify: mode }));
+    assert.equal(panelSettings({ autoVerify: mode }).autoVerify, mode);
+    assert.equal(panelSettings({ autoVerify: { mode } }).autoVerify, mode);
+    assert.equal(panelSettings({ verifyPaused: true, autoVerify: { mode } }).autoVerify, 'off');
+  }
+  assert.equal(panelSettings({ autoVerify: { mode: 'unsupported' } }).autoVerify, AUTO_VERIFY_DEFAULTS.mode);
+  assert.throws(() => validatePanelSettings({ autoVerify: 'unsupported' }));
+});
+
+test('panel routing follows fixed verification before engine lock and suppresses all routes when paused', async (t) => {
+  const { cfg, request } = fixture(t);
+  Object.assign(cfg.gemini, { executionModel: 'gemini-run', executionEffort: 'low', forceModel: true, forceEffort: true });
+  Object.assign(cfg, { defaultEngine: 'gemini', lockEngine: true, verifyEngine: 'codex', verifyServiceTier: 'ultrafast',
+    verifyModel: 'codex/check', verifyEffort: 'high',
+    autoVerify: { mode: 'flagged', riskTier: true } });
+  const { settings: active } = (await request('GET', '/status')).body;
+  assert.equal(active.verifyEngine, 'codex');
+  assert.equal(active.verifyModel, 'codex/check');
+  assert.equal(active.verifyEffort, 'high');
+  assert.equal(active.verifyServiceTier, 'ultrafast');
+  assert.equal(active.autoVerify, 'flagged');
+  assert.equal(panelSettings({ autoVerify: { riskTier: false } }).autoVerify, 'flagged');
+  assert.equal(panelSettings({ autoVerify: 'off' }).autoVerify, 'off');
+  assert.deepEqual(active.verificationEngines, { codex: 'codex', gemini: 'codex' });
+  assert.deepEqual(active.gemini, { model: 'gemini-4', effort: 'medium', accountPool: false,
+    executionModel: 'gemini-run', executionEffort: 'low', forceModel: true, forceEffort: true });
+  assert.deepEqual(panelSettings({ ...cfg, verifyEngine: '' }).verificationEngines, { codex: 'gemini', gemini: 'gemini' });
+  assert.equal(panelSettings({ gemini: null }).verificationEngines.codex, 'codex');
+  cfg.verifyPaused = true;
+  const paused = (await request('GET', '/settings')).body;
+  assert.equal(paused.verifyPaused, true);
+  assert.equal(paused.autoVerify, 'off');
+  assert.equal(paused.verificationEngines, null);
+  assert.equal(cfg.autoVerify.mode, 'flagged');
+  for (const [route, body] of [['/settings', { autoVerify: 'flagged' }], ['/settings/apply', { changes: { autoVerify: 'off' }, confirm: true }]]) {
+    const response = await request('POST', route, body);
+    rejected(response, 400, /核验已暂停/);
+  }
+  for (const changes of [{ verifyPaused: false }, { verifyEngine: 'gemini' }, { verifyModel: 'other' }, { verifyEffort: 'low' },
+    { verifyServiceTier: 'fast' }, { gemini: { forceModel: false } }]) {
+    assert.equal((await request('POST', '/settings', changes)).status, 400);
+  }
+});
+
+test('panel routing exposes only recorded job model, effort, tier and verification link from runner options', async (t) => {
+  const { jobs, request } = fixture(t);
+  jobs.push({ job_id: 'check', started_at: 124, status: 'completed', context: { verification_of: 'source' },
+    task_options: { model: 'recorded', effort: 'xhigh', service_tier: 'fast', agy_home: 'hidden', writable_roots: ['hidden'] } });
+  jobs.push({ job_id: 'inherited', task_options: { effort: null } });
+  const [original, verification, inherited] = (await request('GET', '/jobs')).body.jobs;
+  assert.equal(original.model, undefined);
+  assert.equal(inherited.engine, 'codex');
+  assert.equal(inherited.model, undefined);
+  assert.deepEqual(verification, { job_id: 'check', started_at: 124, status: 'completed', title: '', needs_attention: false,
+    verification_of: 'source', engine: 'codex', model: 'recorded', effort: 'xhigh', service_tier: 'fast' });
 });
 
 test('panel read scope switch uses existing save and confirmed apply routes and reports the extra readable paths', async (t) => {
@@ -361,6 +439,26 @@ test('panel reads the current connection on every request as authentication appe
   assert.equal(f.unregister.mock.callCount(), 0);
 });
 
+test('panel resource versions track prompt and history changes without sending paths or bodies', async (t) => {
+  const files = fixture(t);
+  const executorFile = path.join(files.root, 'executor.md');
+  const geminiHistoryFile = path.join(files.root, 'history.jsonl');
+  const { request } = fixture(t, { api: { executorFile, geminiHistoryFile, plannerFile: files.plannerFile } });
+  const versions = async () => (await request('GET', '/status')).body.resourceVersions;
+  const first = await versions();
+  assert.equal(typeof first?.prompt, 'string');
+  assert.deepEqual(await versions(), first);
+  let previous = first;
+  for (const [key, file] of [['prompt', files.plannerFile], ['executor', executorFile], ['gemini', geminiHistoryFile]]) {
+    writeFileSync(file, 'new fixture contents');
+    const current = await versions();
+    assert.notEqual(current[key], previous[key]);
+    assert.deepEqual(current, { ...previous, [key]: current[key] });
+    assert.doesNotMatch(JSON.stringify(current), /fixture|conductor-panel-test|\.md|\.jsonl/);
+    previous = current;
+  }
+});
+
 test('panel status names the pooled Gemini account and the job list marks Gemini runs', async (t) => {
   const f = fixture(t);
   const pool = path.join(f.root, 'pool.json');
@@ -383,7 +481,10 @@ test('panel status names the pooled Gemini account and the job list marks Gemini
 test('panel HTTP implements every valid route using only stub runtime/conductor', async (t) => {
   const f = fixture(t);
   const status = await f.request('GET', '/status');
-  assert.deepEqual(status, { status: 200, body: { runtime: f.state, settings: panelSettings(f.cfg), history: null, handover: null } });
+  const { resourceVersions, ...body } = status.body;
+  assert.equal(status.status, 200);
+  assert.equal(typeof resourceVersions.prompt, 'string');
+  assert.deepEqual(body, { runtime: f.state, settings: panelSettings(f.cfg), history: null, handover: null });
   assert.deepEqual(f.runtime.execute.mock.calls[0].arguments[0], { action: 'status' });
   assert.equal(f.runtime.execute.mock.calls[0].arguments[1].panel, true, 'status polls are marked as panel reads');
   assert.ok(f.runtime.execute.mock.calls[0].arguments[1].signal instanceof AbortSignal);
@@ -1025,6 +1126,16 @@ test('panel output serves the other artifacts as raw pages and rejects unknown o
     rejected(await f.request('GET', `/output?job_id=job-1&artifact=${encodeURIComponent(artifact)}`), 400);
   }
   assert.equal(f.conductor.output.mock.callCount(), 3);
+});
+
+test('Q10 Gemini history exposes numeric token counters only', async context => {
+  const file = path.join(fixture(context).root, 'gemini-history.jsonl');
+  const current = fixture(context, { api: { geminiHistoryFile: file } });
+  writeFileSync(file, JSON.stringify({ attempts: 2, usage: { total_tokens: 58, extra: 'private', unsupported: 999 },
+    attempt_usage: [{ total_tokens: 58 }, null] }));
+  const [entry] = (await current.request('GET', '/gemini')).body.entries;
+  assert.deepEqual(entry.usage, { total_tokens: 58 });
+  assert.deepEqual(entry.attempt_usage, [{ total_tokens: 58 }, null]);
 });
 
 test('panel gemini history returns the newest twenty records and tolerates a missing file or bad lines', async (t) => {

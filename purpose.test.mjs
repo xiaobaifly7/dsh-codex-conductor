@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -14,6 +15,7 @@ import {
   stripHandoverPrefix,
 } from './purpose.mjs';
 import { createAliases, handOver } from './handover.mjs';
+import { createIntentStore } from './intent.mjs';
 import { createPanelApi, PANEL_PATH, registerPanel } from './panel.mjs';
 import { apply } from './index.mjs';
 
@@ -43,6 +45,125 @@ function initGitRepo(dir) {
   execFileSync('git', ['add', 'app.txt'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
 }
+
+test('P2 overview reads each disk projection and shared state once per request, keeping owners separate', async context => {
+  const root = makeTempDir('conductor-reads-');
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const intentStore = createIntentStore(root);
+  const sessions = ['tip', 'other', 'third'];
+  for (const id of sessions) {
+    intentStore.open(id, { utterance: { u: 1, text: 'fixture' } });
+    writeProjcache(root, id, { unused: { val: 'x'.repeat(65536) } });
+  }
+  writeProjcache(root, 'prior', { title: { val: 'prior title' } });
+  const save = (name, value) => writeFileSync(path.join(root, name), JSON.stringify(value));
+  save('handover.json', { links: { tip: { from: 'prior' } } });
+  save('session-worktrees.json', { 'prior::repo': { repo: root, branch: 'conv/prior' } });
+  save('job-worktrees.json', { slots: {} });
+  save('merge-health.json', { entries: { issue: { sessionId: 'other', intent_id: 'I1', status: 'conflict' } } });
+  save('intent-autoresolve.json', { entries: { resolving: {
+    conv_branch: 'conv/prior', repo: root, intent_id: 'I1', conflicts: { one: { status: 'resolving' } },
+  } } });
+  const tracked = ['session-worktrees.json', 'job-worktrees.json', 'merge-health.json', 'intent-autoresolve.json',
+    'prior.json', 'tip.json', 'other.json', 'third.json'];
+  const reads = new Map();
+  const originalRead = fs.readFileSync;
+  const counter = context.mock.method(fs, 'readFileSync', (file, ...args) => {
+    const name = path.basename(file);
+    if (tracked.includes(name)) reads.set(name, (reads.get(name) ?? 0) + 1);
+    return originalRead(file, ...args);
+  });
+  syncBuiltinESMExports();
+  context.after(() => { counter.mock.restore(); syncBuiltinESMExports(); });
+  const overview = async mergeHealthStore => {
+    reads.clear();
+    const result = await buildWorkspaceOverview({
+      stateDirectory: root, dshHome: root, intentStore, mergeHealthStore,
+      conductor: { list: async () => ({ jobs: [], eof: true }) },
+    });
+    assert.deepEqual(Object.fromEntries(reads), Object.fromEntries(tracked.map(name => [name, 1])));
+    return Object.fromEntries(result.projects.flatMap(project => project.conversations.map(row => [row.session_id, row])));
+  };
+  const first = await overview(createMergeHealthStore(root));
+  assert.equal(first.tip.purpose, 'prior title');
+  assert.match(first.tip.intents[0].state_label, /自动解冲突/);
+  assert.equal(first.other.intents[0].state, 'blocked');
+  assert.equal(first.third.intents[0].state, 'queued');
+  save('intent-autoresolve.json', { entries: {} });
+  save('handover.json', { links: { tip: { from: 'prior' }, other: { from: 'prior' } } });
+  writeProjcache(root, 'third', { userQuestions: { val: { questions: { active: [{ header: 'fixture' }] } } } });
+  const second = await overview(null);
+  assert.equal(second.tip.intents[0].state, 'queued');
+  assert.equal(second.other.purpose, 'prior title');
+  assert.equal(second.other.intents[0].state, 'blocked');
+  assert.equal(second.third.intents[0].state, 'waiting_user');
+});
+
+test('P2 live projection supplies both overview and intent questions without a second lookup', async context => {
+  const root = makeTempDir('conductor-live-');
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const intentStore = createIntentStore(root);
+  intentStore.open('live', { utterance: { u: 1, text: 'fixture' } });
+  let reads = 0;
+  const services = {
+    sessionQuery: { listSessions: async () => [{ header: { id: 'live' } }] },
+    sessionProjectionCache: { cachedSnapshot() {
+      reads++;
+      return { values: { userQuestions: { active: [{ header: 'fixture' }] } } };
+    } },
+  };
+  const result = await buildWorkspaceOverview({ stateDirectory: root, dshHome: root, intentStore,
+    ctx: { get: name => services[name] }, conductor: { list: async () => ({ jobs: [], eof: true }) } });
+  const row = result.projects[0].conversations[0];
+  assert.deepEqual([reads, row.status, row.intents[0].state], [1, 'waiting', 'waiting_user']);
+  const active = [{ questions: [{ header: 'from disk' }] }];
+  writeProjcache(root, 'live', { userQuestions: { val: { questions: { active } } } });
+  services.sessionProjectionCache.cachedSnapshot = () => ({ values: { title: 'live title', userQuestions: {} } });
+  const fallback = await buildWorkspaceOverview({ stateDirectory: root, dshHome: root, intentStore,
+    ctx: { get: name => services[name] }, conductor: { list: async () => ({ jobs: [], eof: true }) } });
+  const mixed = fallback.projects[0].conversations[0];
+  assert.deepEqual([mixed.title, mixed.waiting_reason, mixed.intents[0].state], ['live title', 'from disk', 'waiting_user']);
+});
+
+test('R3 overview distinguishes interrupted running queries from confirmed zero and follows remaining pages', async context => {
+  const root = makeTempDir('conductor-running-');
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeProjcache(root, 'owner', { goal: { val: { current: { goal: { phase: 'complete' } } } } });
+  const rowFor = async list => {
+    const result = await buildWorkspaceOverview({ stateDirectory: root, dshHome: root, conductor: { list } });
+    return result.projects[0].conversations[0];
+  };
+  const failed = await rowFor(async () => { throw new Error('offline'); });
+  assert.deepEqual([failed.status, failed.status_label, failed.running_jobs], ['unknown', '待确认', null]);
+  const empty = await rowFor(async () => ({ jobs: [], eof: true }));
+  assert.deepEqual([empty.status, empty.running_jobs, empty.runner_complete], ['done', 0, true]);
+  const offline = await buildWorkspaceOverview({ stateDirectory: root, dshHome: root });
+  const local = offline.projects[0].conversations[0];
+  assert.deepEqual([local.running_jobs, local.runner_complete], [null, null]);
+  const paged = await rowFor(async ({ offset }) => ({
+    jobs: [{ job_id: `job-${offset}`, context: { owner: offset ? 'owner' : 'other' }, status: 'running' }],
+    eof: offset === 1, next_offset: offset + 1,
+  }));
+  assert.deepEqual([paged.status, paged.running_jobs], ['running', 1]);
+});
+
+test('R3 overview retries incomplete bulk history per owner and preserves confirmed states', async context => {
+  const root = makeTempDir('conductor-partial-');
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const intentStore = createIntentStore(root);
+  for (const id of ['first', 'second']) intentStore.open(id, { utterance: { u: 1, text: 'fixture' } });
+  const result = await buildWorkspaceOverview({
+    stateDirectory: root, dshHome: root, intentStore,
+    conductor: { async list({ status, owner, also_owners }) {
+      if (!status && (also_owners || owner === 'second')) return { jobs: [], eof: false };
+      return { jobs: [], eof: true };
+    } },
+  });
+  const rows = Object.fromEntries(result.projects[0].conversations.map(row => [row.session_id, row]));
+  assert.equal(rows.first.intents[0].state, 'queued');
+  assert.equal(rows.second.intents[0].state_label, '待确认');
+  assert.equal(rows.second.runner_complete, false);
+});
 
 function writeProjcache(dshHome, sessionId, rows, identity = {}) {
   const dir = path.join(dshHome, 'storages', 'session_projcache', 'sessions');
@@ -226,6 +347,7 @@ test('buildWorkspaceOverview groups by project, folds handover chains, resolves 
     const conductor = {
       list: async () => ({
         total: 2,
+        eof: true,
         jobs: [
           { job_id: 'j1', status: 'running', context: { owner: 'session-old1' } },
           { job_id: 'j2', status: 'running', context: { owner: 'session-new1' } },
@@ -414,6 +536,7 @@ test('codex_purpose tool records purpose + renames DSH title, and merge_health p
     writeFileSync(path.join(wtPath, 'app.txt'), 'v2 from worktree\n');
     execFileSync('git', ['add', 'app.txt'], { cwd: wtPath, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'worktree change'], { cwd: wtPath, stdio: 'ignore' });
+    const worktreeCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wtPath, encoding: 'utf8' }).trim();
 
     mkdirSync(stateDir, { recursive: true });
     const wtKey = `session-conv1::${repo.toLowerCase().replace(/\\/g, '/')}`;
@@ -463,7 +586,11 @@ test('codex_purpose tool records purpose + renames DSH title, and merge_health p
         stateDir,
         workspaces: [repo],
         worktree: { repos: [repo], root: wtRoot, perJob: false },
-      }, async () => ({ total: 0, next_offset: null, jobs: [] }));
+      }, async () => ({ total: 1, next_offset: null, jobs: [{
+        job_id: 'purpose-1', status: 'completed', cwd: wtPath, scope: ['app.txt'],
+        verification_status: 'verified', worktree_commit: worktreeCommit,
+        context: { owner: 'session-conv1', write: true, worktree_repo: repo, worktree_path: wtPath, worktree_branch: 'conv/conv1' },
+      }] }));
     } finally {
       globalThis.setInterval = origSetInterval;
       globalThis.clearInterval = origClearInterval;

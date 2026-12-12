@@ -112,14 +112,12 @@ function unsubscribeListener(handle, event, handler) {
   else if (typeof handle?.removeListener === 'function') handle.removeListener(event, handler);
 }
 
-function submitAheadOfQueue(ctx, agent, message) {
+function submitAheadOfQueue(ctx, agent, message, reload) {
+  const followup = () => reload ? reload.submit(agent.followup.bind(agent, message)) : agent.followup(message);
   const canReorder = Array.isArray(agent?.inbox?.nextTurn) && agent.inbox.nextTurn.length > 0 &&
     typeof agent.inbox?.remove === 'function' &&
     (typeof agent.inbox?.prepend === 'function' || typeof agent.inbox?.splice === 'function');
-  if (!canReorder) {
-    agent.followup(message);
-    return;
-  }
+  if (!canReorder) return followup();
   const moveAhead = () => {
     const nextTurn = agent.inbox?.nextTurn;
     if (!Array.isArray(nextTurn)) return;
@@ -137,7 +135,7 @@ function submitAheadOfQueue(ctx, agent, message) {
   };
   const sub = typeof ctx?.on === 'function' ? ctx.on('agent/inbox/inserted', handler) : undefined;
   try {
-    agent.followup(message);
+    return followup();
   } finally {
     const pendingMove = moving;
     moving = false;
@@ -280,7 +278,8 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
       (automatic?.lastTurn === 'unterminated' && lastTurnEvent(agent.session?.log)?.type === 'turn/end');
     let events = (useLiveLog && agent.session?.log) || (await query.readSession(sessionId)).events;
     if (signal?.aborted) return skipped('unloaded');
-    if (agents.get(sessionId) !== agent || (send && agent.lifetimeSignal?.aborted)) return skipped('session_changed');
+    if (agents.get(sessionId) !== agent || (send && agent.lifetimeSignal?.aborted) ||
+        (reload && agent.id !== sessionId)) return skipped('session_changed');
     if (canNotify && !canNotify(agent)) return skipped('user_stopped');
     if (automatic) basis.agentStatus = agent.status;
     if (agent.status === 'running' && !queue) return skipped('running');
@@ -327,8 +326,11 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
           (goal.phase !== 'active' || goal.activation === 'disarmed') && goal.roundsStarted < goal.maxGoalRounds) {
         method = 'goal';
         // The native goal driver submits the next round; a user prompt here would duplicate it.
-        reload?.claim();
-        goals.resume(agent, { id: goal.id, revision: goal.revision });
+        const reference = { id: goal.id, revision: goal.revision };
+        if (reload) {
+          const failure = await reload.submit(goals.resume.bind(goals, agent, reference));
+          if (failure) return result('skipped', failure, method);
+        } else goals.resume(agent, reference);
         return result('resumed', 'goal_resumed', method);
       }
       // A rejected turn alone says nothing was cut short, so it never justifies sending a prompt.
@@ -340,12 +342,14 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
     const questions = send && agent.session && ctx.get('sessionProjections')?.snapshot?.(agent.session, ['userQuestions'])?.values?.userQuestions;
     const waiting = send && (Boolean(questions?.active?.length) || (queued && waitingForUserQuestion(agent.session?.log ?? events)));
     const messageId = randomUUID();
-    reload?.claim();
     // via 标出这是插件代发的消息（续接、send-request），不当作用户回复。
     const followupMessage = { id: messageId, role: 'user', content: [{ type: 'text', text: message }], source: { kind: 'user', via: automatic || reload ? 'codex-conductor-auto-resume' : 'codex-conductor' } };
     // 只对本插件的重启/重载/手动续接插队，send-request 可带任意业务消息，维持原队尾顺序。
-    if (!send) submitAheadOfQueue(ctx, agent, followupMessage);
-    else agent.followup(followupMessage);
+    if (!send) {
+      const delivery = submitAheadOfQueue(ctx, agent, followupMessage, reload);
+      const failure = reload && await delivery;
+      if (failure) return result('skipped', failure, method);
+    } else agent.followup(followupMessage);
     return { ...result(send ? 'sent' : 'resumed', queued ? 'message_queued' : 'message_submitted', method),
       ...(send ? { message_id: messageId, delivery_state: queued ? 'queued' : 'submitted',
         ...(waiting ? { waiting: 'user_question' } : {}) } : {}) };
@@ -551,9 +555,28 @@ export async function processAutoResume({ ctx, directory, autoResume, signal, de
 function updateReloadState(directory, change) {
   const state = readAutoState(directory) ?? {};
   const reload = state.reload?.hostProcess === HOST_PROCESS ? state.reload : { hostProcess: HOST_PROCESS, pending: {}, submitted: {} };
-  change(reload, state);
+  if (change(reload, state) === false) return;
   writeJson(directory, 'autoresume-state', { ...state, reload });
   return reload;
+}
+
+async function submitReload(directory, loadId, sessionId, turn, candidate, submit) {
+  const claimed = updateReloadState(directory, state => {
+    if (state.loadId !== loadId || state.submitted[sessionId] === turn) return false;
+    state.submitted[sessionId] = turn;
+  });
+  if (!claimed) return 'already_resumed';
+  try {
+    await submit();
+  } catch (error) {
+    if (error?.submitted !== false) return 'submission_unknown';
+    updateReloadState(directory, state => {
+      if (state.submitted[sessionId] !== turn) return false;
+      delete state.submitted[sessionId];
+      state.pending[sessionId] ??= candidate;
+    });
+    return 'not_submitted';
+  }
 }
 
 async function processReloadResume({ ctx, directory, autoResume, plan, signal, retired = () => false, archived = () => false }) {
@@ -567,11 +590,11 @@ async function processReloadResume({ ctx, directory, autoResume, plan, signal, r
     if (plan.fallback) {
       for (const { header } of await ctx.get('sessionQuery').listSessions(signal)) {
         if (validSessionId(header.id) && header.id.startsWith('session-') && !candidates.has(header.id)) {
-          candidates.set(header.id, { at: plan.fallback.at, header });
+          candidates.set(header.id, { ...plan.fallback, header });
         }
       }
     }
-    for (const [sessionId, candidate] of candidates) {
+    for (const [sessionId, { header, ...candidate }] of candidates) {
       if (signal.aborted) return;
       const skipped = (reason) => ({ sessionId, status: 'skipped', reason, method: null });
       const skip = () => !validSessionId(sessionId) || !sessionId.startsWith('session-') ? 'fork'
@@ -583,32 +606,30 @@ async function processReloadResume({ ctx, directory, autoResume, plan, signal, r
         if (reason) entry = skipped(reason);
         else if (agents.get(sessionId)?.status === 'running') entry = skipped('running');
         else {
-          const from = candidate.header ? plan.fallback.from : candidate.at - RELOAD_WINDOW_MS;
+          const from = candidate.from ?? candidate.at - RELOAD_WINDOW_MS;
           const liveLog = agents.get(sessionId)?.session?.log;
-          if (candidate.header && !liveLog && (await fs.promises.stat(persistence.locate(candidate.header).path)).mtimeMs < from) continue;
+          if (header && !liveLog && (await fs.promises.stat(persistence.locate(header).path)).mtimeMs < from) continue;
           if (signal.aborted) return;
           readSignal = liveLog ? undefined : AbortSignal.any([signal, AbortSignal.timeout(FALLBACK_READ_LIMIT_MS)]);
           const events = liveLog ?? await readRawSession(persistence, sessionId, readSignal);
           if (signal.aborted) return;
           const end = lastTurnEvent(events);
           const start = events.findLast(event => event.type === 'turn/start');
-          const newerTurn = start?.time > candidate.at || (candidate.header && start?.time === candidate.at);
+          const newerTurn = start?.time > candidate.at || (candidate.from !== undefined && start?.time === candidate.at);
           if (userStopped(end)) entry = skipped('user_stopped');
           else if (newerTurn || (candidate.turn !== undefined && end?.data?.turn !== candidate.turn)) {
             entry = skipped('resumed_after_reload');
           } else if (end?.type !== 'turn/end' || end.data?.reason?.kind !== 'interrupted') entry = skipped('not_interrupted');
           else if (!Number.isFinite(end.time) || end.time < from || end.time > candidate.at + RELOAD_WINDOW_MS ||
-              (candidate.header && !(start?.time >= performance.timeOrigin))) {
+              (candidate.from !== undefined && !(start?.time >= performance.timeOrigin))) {
             entry = skipped('interruption_outside_reload_window');
           } else {
             const turn = turnKey(end);
-            if (plan.submitted[sessionId] === turn) entry = skipped('already_resumed');
-            else entry = await resumeSession(ctx, sessionId, autoResume.message, {
+            if (plan.submitted[sessionId] === turn && readAutoState(directory)?.reload?.submitted[sessionId] === turn) {
+              entry = skipped('already_resumed');
+            } else entry = await resumeSession(ctx, sessionId, autoResume.message, {
               signal, automatic: { lastTurn: 'interrupted', cancelCause: null, shutdownPending: false },
-              reload: { skip, turn, claim: () => {
-                // Record before submission so another reload can never send the same turn twice.
-                updateReloadState(directory, state => { state.submitted[sessionId] = turn; });
-              } },
+              reload: { skip, turn, submit: action => submitReload(directory, plan.loadId, sessionId, turn, candidate, action) },
             });
           }
         }
@@ -621,11 +642,17 @@ async function processReloadResume({ ctx, directory, autoResume, plan, signal, r
   } catch {
     result.status = 'error';
   }
-  if (signal.aborted) return;
+  if (signal.aborted || readAutoState(directory)?.reload?.loadId !== plan.loadId) return;
   result.completedAt = new Date().toISOString();
   writeJson(directory, 'autoresume-result', result);
   if (result.status === 'processed') updateReloadState(directory, state => {
-    state.pending = {};
+    for (const { sessionId, reason } of result.sessions) {
+      if (['error', 'read_timeout', 'not_submitted'].includes(reason)) {
+        state.pending[sessionId] ??= plan.pending[sessionId] ?? plan.fallback;
+      } else if (reason !== 'already_resumed' || state.submitted[sessionId]) {
+        delete state.pending[sessionId];
+      }
+    }
     delete state.fallback;
   });
 }
@@ -688,6 +715,7 @@ export function registerResumeRequests({ ctx, directory, autoResume, retired, ar
     try {
       fs.mkdirSync(directory, { recursive: true });
       if (reloadEnabled) plan = updateReloadState(directory, (reload, state) => {
+        reload.loadId = randomUUID();
         // Upgrades from older plugins may only have the startup scan or loaded.json marker.
         const sameProcess = state.reload?.hostProcess === HOST_PROCESS || state.hostProcess === HOST_PROCESS ||
           (previousLoad?.pid === process.pid && previousLoad.at >= performance.timeOrigin && previousLoad.at <= loadedAt);

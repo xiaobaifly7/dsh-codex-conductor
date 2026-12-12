@@ -230,7 +230,8 @@ function poolCandidatesForModel(file, model, home, { modelCatalog, maxWaitMs = 0
     : (pick(poolCandidates.filter(supports)) ?? pick(poolCandidates));
   if (!account) {
     const unavailable = home ? '原会话账号不可用' : 'DSH agy 账号池里没有可用账号';
-    const only5hBenched = candidates.length > 0 && candidates.every((a) => {
+    const enabled = compatible.filter(candidate => candidate.enabled === true && !candidate.authRequired);
+    const only5hBenched = candidates.length > 0 && candidates.length === enabled.length && candidates.every((a) => {
       const state = benchStates.get(a);
       return state.benched5h && !state.benchedWeekly;
     });
@@ -247,6 +248,16 @@ function poolCandidatesForModel(file, model, home, { modelCatalog, maxWaitMs = 0
         : '未知';
       throw Object.assign(new Error(`${unavailable}：${home ? model || 'Gemini' : `没有能用 ${model || 'Gemini'} 的账号`}（${home ? '原会话账号目前' : '所有启用且已登录账号目前均'}只因 5 小时额度停用，最近一次 5 小时额度重置时间：${resetDisplay}）；请先做其他获准工作，等到重置时间再派单。`),
         { code: 'GEMINI_QUOTA_5H', retryAt: Number.isFinite(earliestMs) ? earliestMs : null });
+    }
+    const recoveries = enabled.map(candidate => {
+      const state = benchStates.get(candidate) ?? accountBenchState(candidate, family, now);
+      return Math.max(candidate.cooldowns?.[family]?.cooldownUntil ?? 0,
+        state.benched5h ? Date.parse(state.resetTime) : 0,
+        state.benchedWeekly ? Date.parse(quotaEntry(candidate, family).weeklyResetTime) : 0);
+    }).filter(time => Number.isFinite(time) && time > now);
+    if (recoveries.length) {
+      const retryAt = Math.min(...recoveries);
+      throw Object.assign(new Error(`${unavailable}（冷却中或额度不足），预计最早 ${new Date(retryAt).toISOString()} 恢复。请先处理其他获准工作，届时再试。`), { retryAt });
     }
     if (home) throw new Error(`${unavailable}（已停用、需要重新登录、在冷却中或额度不足）；请等待原账号恢复，或用 fresh: true 开新会话`);
     throw new Error(`${unavailable}：没有能用 ${model || 'Gemini'} 的账号（已停用、需要重新登录、在冷却中或额度不足）；请先在 DSH 的 agy 插件里处理账号`);

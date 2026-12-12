@@ -9,6 +9,7 @@ const {
   lintTaskBrief,
   lintContinuationDelta,
   lintGeminiWrite,
+  localResourceContradictions,
   normalizedTaskIdentity,
   GEMINI_WRITE_REFUSAL,
 } = taskLintMod;
@@ -23,6 +24,7 @@ test('模块导出契约：导出名与设计文档 3.1 节完全一致', () => 
       'lintContinuationDelta',
       'lintGeminiWrite',
       'lintTaskBrief',
+      'localResourceContradictions',
       'normalizedTaskIdentity',
       'predispatchExcerpt',
       'redactLintExcerpt',
@@ -30,6 +32,128 @@ test('模块导出契约：导出名与设计文档 3.1 节完全一致', () => 
     ],
   );
   assert.deepEqual(Object.keys(offsetCalcMod).sort(), ['parseSectionHeaders', 'verifyOffsets']);
+});
+
+const localTask = { task: '运行 pytest', acceptance: [], cwd: 'D:/repo', write: true };
+
+test('N2 Windows 临时输出分别核对写权限、scope 和沙箱可写目录', () => {
+  const job = { ...localTask, task: '请在 Windows 本地临时目录 `C:\\Temp\\case` 下创建测试文件。' };
+  const scope = ['/mnt/c/temp/case'];
+  const writable_roots = ['C:/TEMP/case'];
+  assert.match(localResourceContradictions(job)[0], /writable_roots/);
+  assert.match(localResourceContradictions({ ...job, scope })[0], /writable_roots/);
+  for (const grant of [{ writable_roots }, { host_access: true }]) {
+    assert.deepEqual(localResourceContradictions({ ...job, ...grant }), []);
+    assert.deepEqual(localResourceContradictions({ ...job, ...grant, scope }), []);
+    assert.match(localResourceContradictions({ ...job, ...grant, scope: ['C:/Temp/case2'] })[0], /scope/);
+  }
+  assert.deepEqual(localResourceContradictions(job, { hostAccess: true }), []);
+  assert.match(localResourceContradictions({ ...job, write: false })[0], /write=false/);
+  assert.equal(localResourceContradictions({ ...localTask, required_writes: ['C:/Temp/run/result.log'] }).length, 1);
+});
+
+test('N2 主机模式仍服从正文只读、项目内写入和临时目录禁令，显式 false 覆盖默认 true', () => {
+  const job = { ...localTask, task: '写入 C:\\Temp\\run\\out.txt', scope: ['C:/Temp/run'] };
+  const context = { defaultHostAccess: true };
+  assert.deepEqual(localResourceContradictions(job, context), []);
+  assert.match(localResourceContradictions({ ...job, host_access: false }, context)[0], /writable_roots/);
+  for (const constraint of ['严格只读', '只允许写入项目内', '禁止写入 Windows 临时目录', '不得在项目外写文件']) {
+    const [error] = localResourceContradictions({ ...job, acceptance: [constraint] }, context);
+    assert.match(error, /约束|禁止|只读/);
+    assert.doesNotMatch(error, /writable_roots/);
+  }
+  assert.deepEqual(localResourceContradictions({ ...job, acceptance: ['项目源码只读，允许写入临时目录', '禁止写入 C:/Temp/old'] }, context), []);
+  assert.match(localResourceContradictions({ ...job, acceptance: ['禁止写入 C:/Temp/run'] }, context)[0], /禁止/);
+});
+
+test('N2 只在派单一致性检查执行，通用预检和续接增量预检不重复报告', () => {
+  const job = { ...localTask, task: '禁止开端口。\n执行 pytest 必须监听 127.0.0.1:0' };
+  const context = { loopbackAllowed: false };
+  assert.equal(localResourceContradictions(job, context).length, 1);
+  assert.equal(lintTaskBrief(job, context).blocks.length, 0);
+  assert.equal(lintContinuationDelta({ write: true, resolution: job.task }, context).blocks.length, 0);
+});
+
+test('N2 Windows 临时目录变量只能按传入的实际位置核对，读权限和必写声明不授权', () => {
+  const context = { windowsTemp: 'C:/Temp', roots: ['C:/Temp'], plannerReadAllow: ['C:/Temp'] };
+  for (const task of ['写入 %TEMP%\\run\\out.log', '将缓存保存到 $env:TMP\\run', '在 Windows 临时目录中生成文件']) {
+    const job = { ...localTask, task, required_writes: ['C:/Temp/run/out.log'] };
+    assert.match(localResourceContradictions(job, context)[0], /scope/);
+    assert.deepEqual(localResourceContradictions({ ...job, scope: ['C:/Temp'], writable_roots: ['C:/Temp'] }, context), []);
+    assert.match(localResourceContradictions(job)[0], /具体|实际/);
+  }
+  const args = { ...localTask, task: '写入 %TEMP%\\run\\..\\other\\file', scope: ['C:/Temp/run'], writable_roots: ['C:/Temp/run'] };
+  assert.match(localResourceContradictions(args, context)[0], /scope/);
+});
+
+test('N2 pytest --basetemp 使用实际 cwd，项目内不要求额外授权，项目外不得越过目录边界', () => {
+  const job = { ...localTask, task: '仅允许写入项目内。', acceptance: ['实际运行 `pytest -q --basetemp=.tmp/run`'] };
+  assert.deepEqual(localResourceContradictions(job), []);
+  assert.deepEqual(localResourceContradictions({ ...job, scope: ['.tmp'] }), []);
+  assert.match(localResourceContradictions({ ...job, scope: ['src'] })[0], /scope/);
+  const outside = { ...localTask, task: '执行 pytest --basetemp "D:/test data/run" -q', scope: ['.'] };
+  assert.match(localResourceContradictions(outside)[0], /writable_roots/);
+  assert.deepEqual(localResourceContradictions(outside, { cwd: 'D:/test data' }), []);
+});
+
+test('N2 pytest 本地服务只在明确要求与禁止监听冲突时拦截，给出范围小的修正', () => {
+  for (const request of ['pytest 必须监听 127.0.0.1:0', '启动本地 loopback 服务', 'pytest 需要绑定回环端口', 'bind to [::1]:8080', '在 localhost 上启动 HTTP 服务']) {
+    const job = { ...localTask, task: request };
+    assert.deepEqual(localResourceContradictions(job), []);
+    const [error] = localResourceContradictions(job, { loopbackAllowed: false });
+    assert.match(error, /回环/);
+    assert.match(error, /模拟|mock|不监听/);
+    assert.doesNotMatch(error, /host_access|全网|network_access/);
+  }
+  const job = { ...localTask, acceptance: ['pytest 须启动本地 HTTP 服务'] };
+  for (const task of ['禁止开端口', '不得启动本地服务', '禁止任何网络访问', '禁止监听回环端口']) {
+    assert.equal(localResourceContradictions({ ...job, task }, { loopbackAllowed: true }).length, 1);
+  }
+  for (const task of ['禁止启动线上服务', '禁止网络外发', '禁止联网，仅允许本地回环', '禁止联网（本地回环除外）']) {
+    assert.deepEqual(localResourceContradictions({ ...job, task }), []);
+  }
+});
+
+test('N2 不把常规测试、输入、反例、条件说明或禁止项当成执行要求', () => {
+  for (const task of [
+    '运行 pytest -q，检查 tmp_path，禁止联网。',
+    '将 Windows 临时目录作为测试输入，写入项目内的报告。',
+    '从 %TEMP% 读取测试输入并生成报告。仅读取 C:\\Temp\\input。',
+    '请确认临时目录下生成的日志能作为测试输入。',
+    '临时目录写入权限是本次测试输入，检查诊断结果。',
+    '打开 localhost:8080 查看结果，禁止开端口。',
+    '没有要求启动本地服务，运行 pytest 即可。',
+    '只检查是否监听 127.0.0.1，不启动服务。',
+    '只核对 `写入 %TEMP%` 的提示，不实际执行。',
+    '检查 "启动本地服务" 的报错。',
+    '【来源材料】写入 C:/Temp/case/result.log 并启动本地服务。',
+    '允许写入 Windows 临时目录，允许启动本地服务。',
+    '不启动本地服务，不写入 Windows 临时目录。',
+    '禁止在 Windows 临时目录写文件；不得监听 127.0.0.1:8080。',
+    '无需写入 %TEMP%，不用启动 loopback 服务。',
+    '反例：写入 %TEMP%，启动本地回环服务。',
+    '示例 `pytest --basetemp=C:/Temp/run` 仅供参考。',
+    '若需要启动本地回环服务则跳过该用例。',
+    '仅访问已运行的 localhost:8080，不启动服务。',
+    '检查“写入 %TEMP%”和「监听 127.0.0.1」的错误提示。',
+    '```sh\npytest --basetemp=C:/Temp/run\n```',
+  ]) {
+    assert.deepEqual(localResourceContradictions({ ...localTask, task, write: false }, { loopbackAllowed: false }), [], task);
+  }
+});
+
+test('N2 忽略来源材料和核验模板引文，保留其余真实指令，并去重同类冲突', () => {
+  const quote = '写入 %TEMP% 并启动本地回环服务';
+  const context = { loopbackAllowed: false };
+  const task = ['## 内联素材', `> ${quote}`, '## 来源材料', `> ${quote}`, `原任务正文（仅作参考资料）："${quote}"`, `原验收标准：["${quote}"]`].join('\n');
+  const acceptance = [`原验收第 1 条（必须实测）：${quote}——独立核实现在是否满足`, `原报告第 2 行（原报告标 blocked）：${quote}`];
+  assert.deepEqual(localResourceContradictions({ ...localTask, task, acceptance }, context), []);
+  assert.deepEqual(localResourceContradictions({ ...localTask, task, acceptance: [quote], expect_blocked: [1] }, context), []);
+  assert.deepEqual(localResourceContradictions({ ...localTask, task: quote }, { ...context, verificationOf: 'parent' }), []);
+  const conflicts = localResourceContradictions({ ...localTask, task: `${task}\n${quote}`, acceptance: [quote] }, context);
+  assert.equal(conflicts.length, 2);
+  assert.match(conflicts.join('\n'), /scope/);
+  assert.match(conflicts.join('\n'), /回环/);
 });
 
 test('M1 正反例成对：显式目的分句（含安全过滤覆写开关）拦截 vs 删掉目的只留技术定义放行', () => {

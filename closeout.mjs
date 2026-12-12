@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -37,7 +38,35 @@ export function reviewTargets(source) {
   ] };
 }
 
-export function prepareReview(args, source) {
+export function userDecisions(jobId, reply) {
+  const decisions = new Map();
+  if (!reply) return decisions;
+  const job = /^(?:(?:作业|任务)\s*|Codex\s+)?([\w-]+)\s*[：:,，]?\s*/u;
+  for (const line of reply.trim().split(/\r?\n/)) {
+    const text = line.trim();
+    const leading = job.exec(text);
+    const action = /^(?:我)?(?:只|仅)?(确认接受|同意接受|接受|同意|确认)\s*/u.exec(text.slice(leading?.[0].length ?? 0));
+    if (!action) return new Map();
+    const target = leading ?? job.exec(text.slice(action[0].length));
+    if (!target) return new Map();
+    const detail = text.slice(action[0].length + target[0].length);
+    const deviation = /^(偏差|越界)第\s*([1-9]\d*)\s*[条项][。.]?$/u.exec(detail);
+    if (deviation && action[1] !== '确认') {
+      if (target[1] === jobId) decisions.set(`${deviation[1] === '偏差' ? 'reported' : 'scope'}:${deviation[2]}`, 'open');
+      continue;
+    }
+    const item = /^(?:(?:验收)?第\s*([1-9]\d*)\s*[条项]|报告第\s*([1-9]\d*)\s*行)\s*(未满足|已满足)?[。.]?$/u
+      .exec(detail);
+    if (!item || (action[1] === '确认') !== (item[3] === '已满足')) return new Map();
+    if (target[1] !== jobId) continue;
+    const key = item[1] ?? `row${item[2]}`;
+    if (decisions.has(key)) return new Map();
+    decisions.set(key, item[3] === '已满足' ? 'met' : 'open');
+  }
+  return decisions;
+}
+
+export function prepareReview(args, source, userReply = '') {
   const { job_id: _job, ...input } = args ?? {};
   const review = { ...input };
   const fixed = [];
@@ -57,6 +86,7 @@ export function prepareReview(args, source) {
     }
   };
   const { acceptance, deviations } = reviewTargets(source);
+  const decisions = source.decisions ?? userDecisions(source.job_id, userReply);
   if ('note' in review && !('notes' in review)) { review.notes = review.note; delete review.note; fixed.push('note 改为 notes'); }
   if (review.notes == null) review.notes = '';
   if (review.accepted_deviations == null) review.accepted_deviations = [];
@@ -123,7 +153,7 @@ export function prepareReview(args, source) {
       checkFields(c, ['index', 'status', 'evidence', 'accepted', 'owner_only', 'historical_gap'], `criteria[${n}]`);
       checkAccepted(c, n, 'criteria');
       if (!Number.isInteger(c.index)) problems.push(`criteria 第 ${n + 1} 项缺少整数 index（从 1 开始，对应验收标准序号）` +
-        (nonempty(criterion) ? `；条文「${clip(criterion)}」对不上任何一条验收标准原文，请按下面的验收清单写 index` : ''));
+        (nonempty(criterion) ? `；条文「${clip(criterion)}」对不上任何一条验收标准原文，请按原任务的验收清单写 index` : ''));
       if (!MARKS.includes(c.status)) problems.push(`criteria 第 ${n + 1} 项 status 无效（${JSON.stringify(c.status) ?? '未填'}），只能是 ${MARKS.join(' / ')}`);
       if (!nonempty(c.evidence)) problems.push(`criteria 第 ${n + 1} 项 evidence 为空，需写你核验的依据`);
       return c;
@@ -225,7 +255,7 @@ export function prepareReview(args, source) {
   }
   // closeoutEvidence：independent 要求独立依据，planner 只拦照抄报告的证据（0.9.103 规则，扩到所有结案结论），off 不查。
   const level = source?.evidenceLevel ?? 'planner';
-  const missing = review.status !== 'needs_changes' && STATUSES.includes(review.status) && level !== 'off' ? flaggedMet(review, source, level) : [];
+  const missing = review.status !== 'needs_changes' && STATUSES.includes(review.status) && level !== 'off' ? flaggedMet(review, source, level, decisions) : [];
   problems.push(...missing);
   const missingMeasured = ['verified', 'accepted_deviations'].includes(review.status)
     ? mustVerifyCriteria(source).filter(({ index, key }) => Array.isArray(review.criteria) &&
@@ -262,7 +292,9 @@ export function prepareReview(args, source) {
       if (review.status === 'needs_changes' && !c.historical_gap) continue;
       const key = c.row ? `row${c.row}` : String(c.index);
       const kinds = (source?.openSupport?.[key] ?? []).filter(kind => kind !== 'user_blocker');
+      if (decisions.get(key) === 'open') kinds.push('user');
       acceptedOpen.push({ key, ...(c.row ? { row: c.row } : { index: c.index }), status: c.status, support: kinds,
+        decided_by: kinds.includes('user') ? 'user' : 'planner',
         ...(OWNER_ONLY_REASONS.includes(c.owner_only) ? { owner_only: c.owner_only } : {}),
         ...(c.historical_gap ? { historical_gap: c.historical_gap, reason: c.accepted } : {}) });
       if (c.historical_gap) continue;
@@ -277,9 +309,9 @@ export function prepareReview(args, source) {
       const running = source.runningVerification ? `核验 ${source.runningVerification} 正在跑，等它结束再记；` : '';
       problems.push(running + `Codex ${where}为 ${original ?? c.status}，accepted_deviations 接受它未满足需要依据（规划端判断不算）：` +
         // codex_verify refuses a blocked job with nothing to verify, so do not offer it there.
-        (source.noVerification ? '' : `① ${deferralPath([source.job_id])}，核验看过这一条后再记；`) +
+        (source.verifyPaused || source.noVerification ? '' : `① ${deferralPath([source.job_id])}，核验看过这一条后再记；`) +
         (strict ? '' : `② codex_continue ${source.job_id} 再试一次这一条；`) +
-        '③ 作业结束后用户的确认；④ 改记 needs_changes');
+        `③ 作业结束后用户的确认；④ 改记 needs_changes。用户逐项确认时每行一条「确认接受 ${source.job_id} ${c.row ? `报告第 ${c.row} 行` : `第 ${c.index} 条`}未满足」`);
     }
   }
   if (review.status === 'verified') problems.push(...unaddressed(review, source, acceptance));
@@ -306,7 +338,7 @@ export function prepareReview(args, source) {
 // 报告自标 blocked / not_met、结案结论却记成 met 的条目。independent：需要独立依据（source.support[index]：
 // 晚于该轮结束的核验任务判这一条 met、同一单元的后续轮次报告这一条 met，或原会话用户在作业结束后的确认）；
 // planner：只要求不照抄报告原文（0.9.103 规则）。规划端自己写的证据不算独立依据。
-function flaggedMet(review, source, level) {
+function flaggedMet(review, source, level, decisions) {
   const job = source?.job_id ?? '?';
   return flaggedCriteria(source).flatMap(({ key, index, row, status, evidence }) => {
     const list = row ? review.report_rows : review.criteria;
@@ -317,9 +349,9 @@ function flaggedMet(review, source, level) {
       if (entry.evidence.trim() !== String(evidence ?? '').trim()) return [];
       return [`Codex ${where}为 ${status}；${review.status} 需要你在 ${row ? `report_rows row ${row}` : `criteria index ${index}`} 写出自己核实已满足的证据，不能照抄报告原文，否则记 needs_changes`];
     }
-    if (source?.support?.[key]?.length) return [];
-    return [`Codex ${where}为 ${status}，${review.status} 记成 met 但没有独立依据（规划端自己写的证据不算）。三选一：` +
-      (source.noVerification ? '' : `① ${deferralPath([job])}（核验会单列这一条），核验判 met 后再记；`) +
+    if (source?.support?.[key]?.length || decisions.get(key) === 'met') return [];
+    return [`Codex ${where}为 ${status}，${review.status} 记成 met 但没有独立依据（规划端自己写的证据不算）。` +
+      (source.verifyPaused || source.noVerification ? '' : `① ${deferralPath([job])}（核验会单列这一条），核验判 met 后再记；`) +
       `② codex_continue ${job} 返工这一条；` +
       `③ 这一条保留 ${status}：记 accepted_deviations 并写 accepted 说明为什么接受未满足，或记 needs_changes`];
   });
@@ -384,8 +416,37 @@ export function reviewSkeleton(jobId, source, review = {}) {
   return skeleton;
 }
 
-export function reviewRejection(jobId, source, { fixed, problems, review, fieldProblems = [] }) {
+function unfilledFields(value, prefix = '') {
+  if (typeof value === 'string') return value.includes(TODO) ? [prefix] : [];
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value).flatMap(([field, entry]) =>
+    unfilledFields(entry, Array.isArray(value) ? `${prefix}[${field}]` : prefix ? `${prefix}.${field}` : field));
+}
+
+export function reviewRejection(jobId, source, { fixed, problems, review, fieldProblems = [] }, { owner, recent } = {}) {
   const { acceptance, deviations } = reviewTargets(source);
+  const otherProblems = problems.filter(p => !fieldProblems.includes(p));
+  const corrections = (fieldProblems.length ? `codex_review: 还错的字段及修改位置：\n${fieldProblems.map(p => `- ${p}`).join('\n')}\n` : '') +
+    `codex_review: 未写入核验记录，共 ${fieldProblems.length + otherProblems.length} 处问题，一次改完再提交：\n` +
+    otherProblems.map((p, i) => `${i + 1}. ${p}`).join('\n');
+  const skeleton = reviewSkeleton(jobId, source, review ?? {});
+  if (owner && recent) {
+    const key = JSON.stringify([owner, jobId]);
+    const report = source?.structured ?? source?.report;
+    const layout = JSON.stringify([skeleton, review?.blockers], (field, value) =>
+      typeof value === 'string' && ['evidence', 'accepted', 'notes', 'message', 'question', 'resolution'].includes(field)
+        ? value.includes(TODO) : value);
+    const signature = createHash('sha256').update(JSON.stringify([
+      acceptance, deviations, source?.context?.must_verify, report?.criteria, report?.unresolved, report?.blockers, corrections,
+    ])).update(layout).digest('hex');
+    if (recent.get(key) === signature) {
+      const gaps = corrections.includes(TODO) ? unfilledFields(review) : [];
+      return corrections + (gaps.length ? `\n待填字段：${gaps.join('、')}` : '') +
+        `\n沿用任务 ${jobId} 上次的模板，保留本次修改，自行核验结论和证据后完整提交。`;
+    }
+    recent.set(key, signature);
+    if (recent.size > 64) recent.delete(recent.keys().next().value);
+  }
   const extraRows = flaggedCriteria(source).filter((f) => f.row);
   const shape = `{job_id:"${jobId}", status:"verified|needs_changes|accepted_deviations", ` +
     `criteria:[${acceptance ? `恰好 ${acceptance.length} 项，index 1..${acceptance.length} 各一次，` : ''}{index, status:"met|not_met|blocked", evidence, accepted?:"accepted_deviations 里保留 not_met/blocked 时写接受原因"}], ` +
@@ -393,15 +454,12 @@ export function reviewRejection(jobId, source, { fixed, problems, review, fieldP
       '通过时须逐行记 {row, status:"met|not_met|blocked", evidence, accepted?}], ' : '') +
     `accepted_deviations:[${deviations.length ? `通过时须覆盖 ${deviations.map((d) => `${d.kind}#${d.index}`).join('、')}，` : '本任务没有可确认的偏差，留空；'}{kind:"reported|scope", index, evidence}], ` +
     'notes?:string, blockers?:[{id, kind, message, question, resolution}]}';
-  const otherProblems = problems.filter(p => !fieldProblems.includes(p));
-  return (fieldProblems.length ? `codex_review: 还错的字段及修改位置：\n${fieldProblems.map(p => `- ${p}`).join('\n')}\n` : '') +
-    `codex_review: 未写入核验记录，共 ${fieldProblems.length + otherProblems.length} 处问题，一次改完再提交：\n` +
-    otherProblems.map((p, i) => `${i + 1}. ${p}`).join('\n') +
+  return corrections +
     (fixed.length ? `\n（以下已自动修正，无需再改：${fixed.join('；')}）` : '') +
     `\n应提交的形状：${shape}` +
     (acceptance ? `\n验收清单：${acceptance.map((a, i) => `${i + 1}. ${clip(label(a))}`).join('；')}` : '') +
     `\n可直接修改后提交的骨架（把每个 ${TODO} 换成你的结论或依据；记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行）：\n` +
-    JSON.stringify(reviewSkeleton(jobId, source, review ?? {})) +
+    JSON.stringify(skeleton) +
     '\n结论和证据由你核验后填写，插件不会代填。';
 }
 
@@ -621,32 +679,36 @@ export function downstreamOf(jobs, id) {
 }
 // 上游核验判 not_met 或记 needs_changes 时，回执列出建立在它上面的任务。
 const listed = (rows) => rows.map(job => `${job.job_id}（${job.execution_status === 'running' ? '运行中' : '已结束'}）`).join('、');
-export function downstreamAdvice(id, rows, concurrent = []) {
+export function downstreamAdvice(id, rows, concurrent = [], { verifyPaused = false } = {}) {
   if (!rows.length && !concurrent.length) return '';
   return (rows.length ? `建立在 ${id} 之上（派出时 ${id} 还没验收）的任务：${listed(rows)}。` : '') +
     (concurrent.length ? `${id} 还没验收时派出（不分目录）、可能读过它产物的任务：${listed(concurrent)}。` : '') +
-    `先用 codex_continue 返工 ${id}；${id} 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，` +
+    `先用 codex_continue 返工 ${id}；` +
+    (verifyPaused ? '核验已暂停，受影响的任务先保留缺口并返工，'
+      : `${id} 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，`) +
     `或核实返工不影响它后，在它的 codex_review notes 写「upstream:${id}: 理由」，否则会话目标不能标记完成。`;
 }
 
-export const NO_PRODUCT_NEXT = '本单无可核验产出，不要 codex_verify，也不要 verify_previous；按该单回执处理阻塞：需要用户回答的先问用户，再用 codex_continue 提交 answers 或 resolution；不可逆、对外、花钱、凭据类决定留给所有者。';
+const resolveBlockers = '按该单回执处理阻塞：需要用户回答的先问用户，再用 codex_continue 提交 answers 或 resolution；不可逆、对外、花钱、凭据类决定留给所有者。';
+export const NO_PRODUCT_NEXT = `本单无可核验产出，不要 codex_verify，也不要 verify_previous；${resolveBlockers}`;
 export const NO_PRODUCT_CLOSEOUT = '仅当决定不再继续这单（放弃、或用户决定不做）时，用下面模板记 needs_changes 或 accepted_deviations。';
 
 // resume=false when the engine is locked to Gemini: a codex_run with resume is then always refused.
-export function closeoutRefusal(tool, { unreviewed, needsChanges, stale = [] }, { resume = true, withoutProduct = [] } = {}) {
+export function closeoutRefusal(tool, { unreviewed, needsChanges, stale = [] }, { resume = true, withoutProduct = [], verifyPaused = false } = {}) {
   if (!unreviewed.length && !needsChanges.length && !stale.length) return '';
   const blocked = [...new Set([...unreviewed, ...needsChanges])].filter(id => withoutProduct.includes(id));
   unreviewed = unreviewed.filter(id => !blocked.includes(id));
   needsChanges = needsChanges.filter(id => !blocked.includes(id));
-  return blocked.map(id => `任务 ${id}：${NO_PRODUCT_NEXT}\n`).join('') +
+  return blocked.map(id => `任务 ${id}：${verifyPaused ? resolveBlockers : NO_PRODUCT_NEXT}\n`).join('') +
     `${tool}: 本会话还有已结束但未收尾的 Codex 任务，${tool === 'update_goal' ? '会话目标暂不能标记完成' : '未启动新任务'}。` +
     (unreviewed.length ? `报告标出问题却没有验收记录，先用 codex_review 记录：${unreviewed.join('、')}。` : '') +
-    (unreviewed.length && tool === 'codex_run' ? `需要核验再记的：${deferralPath(unreviewed)}（每个待验收任务只在第一次核验在跑时放行，最多叠 ${SPECULATIVE_DEPTH} 层未验收）。` : '') +
+    (unreviewed.length && tool === 'codex_run' && !verifyPaused ? `需要核验再记的：${deferralPath(unreviewed)}（每个待验收任务只在第一次核验在跑时放行，最多叠 ${SPECULATIVE_DEPTH} 层未验收）。` : '') +
     (needsChanges.length ? `needs_changes 尚未结案，最新轮次：${needsChanges.join('、')}；用 codex_continue${resume ? ' 或带 resume 的 codex_run' : ''} 返工，` +
       '或核实后用 codex_review 记 accepted_deviations（写明理由）或 verified。' : '') +
     (stale.length ? `上游返工过（或被取消时留下了改动）、还没据此复核的下游任务：${stale.map(s => `${s.job_id}（上游 ${s.upstream.join('、')}）`).join('、')}；` +
-      '上游最后一轮结束后对它重新 codex_verify 并记 codex_review，或核实上游返工不影响它后，在它的 codex_review notes 写「upstream:<上游任务号>: 理由」。' : '') +
-    (unreviewed.length || needsChanges.length || stale.length ? 'codex_continue、codex_verify、codex_review、codex_status、codex_output、codex_cancel 仍可使用。' : '');
+      (verifyPaused ? '核验已暂停，受影响的任务先保留缺口并返工，' : '上游最后一轮结束后对它重新 codex_verify 并记 codex_review，') +
+      '或核实上游返工不影响它后，在它的 codex_review notes 写「upstream:<上游任务号>: 理由」。' : '') +
+    (unreviewed.length || needsChanges.length || stale.length ? `codex_continue、${verifyPaused ? '' : 'codex_verify、'}codex_review、codex_status、codex_output、codex_cancel 仍可使用。` : '');
 }
 
 // 截止时间：本机第一次加载带收尾护栏的版本时记下（秒，与 runner 的 finished_at 同单位），之后保持不变；

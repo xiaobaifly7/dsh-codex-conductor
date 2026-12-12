@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-const { validatePanelSettings, writeBackedUpFile, queryWithTimeout, REPEAT_FAILURE_DEFAULTS } = await import(new URL(`./runtime.mjs${new URL(import.meta.url).search}`, import.meta.url));
+const { validatePanelSettings, writeBackedUpFile, queryWithTimeout, AUTO_VERIFY_DEFAULTS, AUTO_VERIFY_MODES, REPEAT_FAILURE_DEFAULTS } = await import(new URL(`./runtime.mjs${new URL(import.meta.url).search}`, import.meta.url));
 const { validateRequest, validateSendRequest, validateGoalRequest } = await import(new URL(`./resume.mjs${new URL(import.meta.url).search}`, import.meta.url));
 const { validateHandoverRequest, submitHandoverRequest } = await import(new URL(`./handover.mjs${new URL(import.meta.url).search}`, import.meta.url));
-const { jobEngine, poolAccount } = await import(new URL(`./engines.mjs${new URL(import.meta.url).search}`, import.meta.url));
+const { jobEngine, poolAccount, runEngine, verifyEngine } = await import(new URL(`./engines.mjs${new URL(import.meta.url).search}`, import.meta.url));
+const { tokenUsage } = await import(new URL(`./gemini.mjs${new URL(import.meta.url).search}`, import.meta.url));
 const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
 export const PANEL_PATH = '/dsh-codex-conductor';
@@ -146,11 +147,20 @@ function runnerResult(value, output = false) {
 }
 
 export function panelSettings(cfg) {
+  const { gemini, verifyPaused = false, autoVerify } = cfg;
+  const verifyMode = typeof autoVerify === 'string' ? autoVerify : autoVerify?.mode;
   return Object.fromEntries(['model', 'effort', 'readOnlyEffort', 'serviceTier', 'plannerAnswers', 'lockTimeoutSeconds', 'maxStorageMb']
     .map((key) => [key, cfg[key]]).concat([['plannerReads', cfg.plannerReads ?? 'open'],
       ['plannerReadAllowCount', cfg.plannerReadAllow?.length ?? 0],
-      ['gemini', cfg.gemini ? { model: cfg.gemini.model, effort: cfg.gemini.effort, accountPool: Boolean(cfg.gemini.accountPool) } : null],
-      ['defaultEngine', cfg.defaultEngine ?? 'codex'], ['lockEngine', cfg.lockEngine === true], ['crossEngineVerify', cfg.crossEngineVerify !== false],
+      ['gemini', gemini?.command ? { model: gemini.model, effort: gemini.effort, accountPool: Boolean(gemini.accountPool),
+        executionModel: gemini.executionModel ?? '', executionEffort: gemini.executionEffort ?? '',
+        forceModel: gemini.forceModel === true, forceEffort: gemini.forceEffort === true } : null],
+      ['defaultEngine', runEngine({}, cfg)], ['lockEngine', cfg.lockEngine === true], ['crossEngineVerify', cfg.crossEngineVerify !== false],
+      ['verifyPaused', verifyPaused], ['verifyEngine', cfg.verifyEngine ?? ''],
+      ['verifyModel', cfg.verifyModel ?? ''], ['verifyEffort', cfg.verifyEffort ?? ''], ['verifyServiceTier', cfg.verifyServiceTier ?? ''],
+      ['verificationEngines', verifyPaused ? null : { codex: verifyEngine(undefined, { engine: 'codex' }, cfg),
+        gemini: verifyEngine(undefined, { engine: 'gemini' }, cfg) }],
+      ...(cfg.modelAB?.enabled ? [['modelAB', { models: [...cfg.modelAB.models], share: cfg.modelAB.share }]] : []),
       ['geminiFallback', cfg.geminiFallback !== false], ['maxGeminiRunningJobs', cfg.maxGeminiRunningJobs ?? null],
       ...['timeoutSeconds', 'idleTimeoutSeconds', 'retries', 'maxRunningJobs'].map((key) => [key, cfg[key] ?? null]),
       ['autoResume', { enabled: cfg.autoResume?.enabled !== false }],
@@ -163,7 +173,7 @@ export function panelSettings(cfg) {
       ['continueFreshAboveTokens', cfg.continueFreshAboveTokens ?? 100000], ['closeoutEvidence', cfg.closeoutEvidence ?? 'independent'],
       ['acceptOpenEvidence', cfg.acceptOpenEvidence ?? 'strict'],
       ['ownerDecisions', cfg.ownerDecisions ?? 'planner'],
-      ['autoVerify', cfg.autoVerify ?? 'flagged'],
+      ['autoVerify', verifyPaused ? 'off' : AUTO_VERIFY_MODES.includes(verifyMode) ? verifyMode : AUTO_VERIFY_DEFAULTS.mode],
       ['effortOverride', cfg.effortOverride ?? 'planner'],
       ['repeatFailureGuard', cfg.repeatFailureGuard ?? REPEAT_FAILURE_DEFAULTS],
       ['closeoutGuard', cfg.closeoutGuard !== false],
@@ -183,12 +193,28 @@ function geminiAccount(cfg) {
   }
 }
 
+function fileVersion(file) {
+  if (!file) return null;
+  try {
+    const { mtimeMs, size } = statSync(file);
+    return `${mtimeMs}:${size}`;
+  } catch { return null; }
+}
+
 // No runner commands come from HTTP input; file names from HTTP are only matched against fixed directory listings.
-export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerInjected = false, executorFile, geminiHistoryFile,
+export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerInjected = false, executorFile, geminiHistoryFile, pendingNotices,
   history = () => null, handover = () => null, answerHandover, autoAnswer, overview = null, sessionIntents = null, deriveSession = null,
   selftestDirectory = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'dsh-codex-conductor') }) {
   let saving = false;
   const selftests = new Map();
+  let previousSelftests = 0;
+  if (selftestDirectory) {
+    try {
+      previousSelftests = readdirSync(selftestDirectory).filter(name => /^panel-selftest-request\.[\da-f-]+\.processing\.json$/i.test(name)).length;
+    } catch (error) {
+      if (error.code !== 'ENOENT') previousSelftests = null;
+    }
+  }
   const promptFile = (kind = 'planner') => {
     if (kind !== 'planner' && kind !== 'executor') throw bad('提示词类型不正确，请刷新面板后重试。');
     const file = kind === 'planner' ? plannerFile : executorFile;
@@ -257,7 +283,11 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       return { saved: true };
     }
     if (route === '/status') {
+      const heldNotices = pendingNotices?.() ?? 0;
       return { runtime: await runtime.execute({ action: 'status' }, { signal, panel: true }), settings: panelSettings(cfg),
+        ...(previousSelftests !== 0 || heldNotices ? { pending: { previousSelftests, heldNotices } } : {}),
+        resourceVersions: { prompt: `${fileVersion(plannerFile)}:${plannerInjected}`, executor: fileVersion(executorFile),
+          gemini: cfg.gemini ? fileVersion(geminiHistoryFile) : null },
         history: history(), handover: handover(), ...(autoAnswer && { autoAnswer: autoAnswer.snapshot() }),
         ...(cfg.gemini?.accountPool ? { geminiAccount: geminiAccount(cfg) } : {}) };
     }
@@ -294,6 +324,7 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       if (route === '/settings' || route === '/settings/apply') {
         try { validatePanelSettings(changes, Boolean(cfg.gemini)); }
         catch (error) { throw bad(error.message); }
+        if (cfg.verifyPaused && Object.hasOwn(changes, 'autoVerify')) throw bad('核验已暂停，请恢复核验后再调整自动核验。');
       }
       if (saving) throw bad('正在保存或请求重载，请稍等', 409);
       saving = true;
@@ -322,7 +353,10 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
             (job.verification_status === 'unreviewed' && job.review_status === 'needs_attention'),
           // 只转交 runner 实际给出的字段。
           ...(job.context?.owner != null ? { owner: job.context.owner } : {}),
-          ...(jobEngine(job) === 'gemini' ? { engine: 'gemini' } : {}),
+          ...(job.engine || job.task_options ? { engine: jobEngine(job) } : {}),
+          ...(job.context?.verification_of != null ? { verification_of: job.context.verification_of } : {}),
+          ...Object.fromEntries(['model', 'effort', 'service_tier'].filter(key => typeof job.task_options?.[key] === 'string')
+            .map(key => [key, job.task_options[key]])),
           ...(job.context?.fallback_of != null ? { fallback_of: job.context.fallback_of } : {}),
           ...Object.fromEntries(['cwd', 'duration_s', 'error_kind', 'verification_status', 'phase', 'attempt', 'updated_at',
             'diff_status', 'diff_files', 'rolled_back_at', 'last_activity']
@@ -394,6 +428,8 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
         entries.push({ ...Object.fromEntries(['at', 'session', 'output', 'status', 'chars', 'attempts', 'error', 'draft_path', 'duration_s']
           .map((key) => [key, entry[key] ?? null])),
+        ...(entry.usage ? { usage: tokenUsage(entry.usage) } : {}),
+        ...(Array.isArray(entry.attempt_usage) ? { attempt_usage: entry.attempt_usage.map(usage => tokenUsage(usage)) } : {}),
         // 较新的记录才有这两项。
         ...(entry.id != null ? { id: entry.id } : {}), ...(typeof entry.background === 'boolean' ? { background: entry.background } : {}) });
       }

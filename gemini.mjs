@@ -260,7 +260,8 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
     }
   }
   return new Promise((resolve) => {
-    let child, lines, timer, killTimer, result;
+    let child, lines, timer, killTimer, result, conversationId;
+    let conflictingUsage = false;
     let stderr = '', responseText = '';
     let settled = false, stopping = '', timeoutKind = null;
     let closed = false, treeStopped = false, confirmCleanup;
@@ -286,6 +287,7 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
       const finalError = error || (isRefused
         ? `agy 拒绝了请求：${(responseText.trim() || String(result?.response ?? '').trim() || stderr.trim()).slice(0, 1000)}`
         : null);
+      if (conflictingUsage && result?.usage) result = { ...result, usage: null };
       resolve({ result, write_paths: [...paths], stdout_bytes: stdoutBytes, event_count: eventCount,
         ...(cleanupPending ? { cleanup_pending: true, cleanup_done: cleanupDone } : {}),
         event_types: Object.fromEntries(eventTypes), last_event_type: lastEventType,
@@ -378,6 +380,11 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
         eventCount++;
         if (event?.event === 'result') result = event.result;
         const step = event?.step_update;
+        for (const id of [event?.conversation_id, step?.conversation_id, event?.result?.conversation_id]) {
+          if (typeof id !== 'string' || !id) continue;
+          conversationId ??= id;
+          if (id !== conversationId) conflictingUsage = true;
+        }
         lastEventType = typeof event?.event === 'string' ? event.event : 'unknown';
         if (event?.event === 'step_update' && typeof step?.step_type === 'string') lastEventType += `:${step.step_type}`;
         eventTypes.set(lastEventType, (eventTypes.get(lastEventType) ?? 0) + 1);
@@ -417,6 +424,19 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
   });
 }
 
+export function tokenUsage(...attempts) {
+  if (!attempts.length || attempts.some(usage => usage == null)) return null;
+  const totals = {};
+  for (const field of ['input_tokens', 'output_tokens', 'total_tokens', 'thinking_tokens', 'cache_read_tokens',
+    'cached_input_tokens', 'cache_write_input_tokens', 'reasoning_output_tokens']) {
+    const counts = attempts.map(usage => usage[field]);
+    if (counts.every(count => Number.isSafeInteger(count) && count >= 0)) {
+      totals[field] = counts.reduce((sum, count) => sum + count);
+    }
+  }
+  return Object.keys(totals).length ? totals : null;
+}
+
 export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sourceRoots,
   taskBriefGuard = cfg?.taskBriefGuard ?? 'block', redactLiterals = cfg?.redactLiterals,
   roots = cfg?.roots, workspaces = cfg?.workspaces, plannerReadAllow = cfg?.plannerReadAllow,
@@ -427,7 +447,7 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
   const owner = {};
   const value = { status: 'failed', output: typeof args?.output === 'string' ? args.output : '', chars: 0, cjk_chars: 0,
     over_limit: false, out_of_scope: [], duration_s: 0, usage: null, model: cfg.forceModel ? cfg.model : args?.model ?? cfg.model, effort: cfg.forceEffort ? cfg.effort : (args?.effort ?? cfg.effort),
-    files_changed: [], write_paths: [], unattributed_changes: [], rolled_back: false, attempts: 0, attempt_chars: [],
+    files_changed: [], write_paths: [], unattributed_changes: [], rolled_back: false, attempts: 0, attempt_chars: [], attempt_usage: [],
     reused_draft: false, stdout_bytes: 0, event_count: 0, event_types: {}, last_event_type: null,
     last_progress_s: 0, timeout_kind: null };
   const saveDraft = () => {
@@ -564,7 +584,6 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
         rawWriteFileSync(value.output, rawReadFileSync(reused));
         value.reused_draft = true;
       } else {
-        value.attempts++;
         const lease = cfg.accountPool ? await leaseAgyAccount(cfg.accountPool, { holder: 'dsh-codex-conductor/gemini_write',
           model: value.model, modelCatalog: cfg.modelCatalog, proxy: cfg.proxy, waitMs: Math.max(0, Math.min(LEASE.waitMs, deadline - performance.now())), signal }) : null;
         if (lease?.note) value.lease_note = lease.note;
@@ -580,6 +599,8 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
               .catch(() => {});
           }
         }
+        value.attempt_usage.push(tokenUsage(run.result?.usage));
+        value.attempts = value.attempt_usage.length;
         value.stdout_bytes += run.stdout_bytes ?? 0;
         value.event_count += run.event_count ?? 0;
         for (const [type, count] of Object.entries(run.event_types ?? {})) {
@@ -615,7 +636,6 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
           throw new Error(run.error);
         }
       }
-      value.usage = run.result?.usage ?? null;
       value.write_paths = [...new Set([...value.write_paths, ...run.write_paths])];
       const errors = run.error ? [run.error] : [];
       if (!run.error && performance.now() >= deadline) {
@@ -710,6 +730,7 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
   } finally {
     if (!value.cleanup_pending && outputWriters.get(outputKey) === owner) outputWriters.delete(outputKey);
   }
+  value.usage = tokenUsage(...value.attempt_usage);
   value.duration_s = (performance.now() - started) / 1000;
   if (value.cleanup_pending) {
     value.next = '清理未确认，output 仍被占用，尚未回滚；进程树退出后自动恢复，请勿启动新的写作。';
