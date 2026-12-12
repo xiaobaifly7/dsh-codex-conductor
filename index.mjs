@@ -3932,7 +3932,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           if (waitingVerifications.get(id) === entry) recordVerificationWait(id);
         } catch (error) {
           autoVerifyWarning(error);
-          if (entry) recordVerificationWait(id, entry.owner, 'status_unavailable');
+          recordVerificationWait(id, entry.owner, 'status_unavailable');
         } finally { retryQueue.delete(id); }
       }
     } finally { retryingVerifications = false; }
