@@ -9896,7 +9896,7 @@ class RunnerTests(unittest.TestCase):
                         self.assertTrue(result.get("worktree_commit_error"))
 
     def delivery_job(self, root, git, edit, *, cwd=None, scope=(), writable=(), routing=None, before_snapshot=None,
-                     patches=(), expected_status="completed", failure=None):
+                     patches=(), expected_status="completed", failure=None, after_patches=None, command=None):
         import codex_runner as runner
 
         route = {"worktree_path": str(root), "worktree_branch": git("branch", "--show-current").strip(),
@@ -9912,12 +9912,17 @@ class RunnerTests(unittest.TestCase):
             return snapshot(*params)
 
         def attempt(*params):
+            began = time.time_ns()
             edit()
             state = {**runner.attempt_state(None), "completed": True, "last_text": "done"}
+            if command:
+                state["command_evidence"] = [(began, time.time_ns(), command)]
             for path in patches:
                 change = path if isinstance(path, dict) else {"path": path, "kind": "update"}
                 runner.observe_patch(args, state, change, time.time_ns())
                 state["file_changes"].append((change["path"], change["kind"]))
+            if after_patches:
+                after_patches()
             if failure:
                 state.update(completed=False, end_reason=failure)
             return state
@@ -10206,6 +10211,51 @@ class RunnerTests(unittest.TestCase):
                            "--scope", scope, "--no-diff", command="start" if action.endswith("gated") else "run",
                            mode="delivery_patch", prompt=prompt, env={"FAKE_PATCH": str(path), "FAKE_ACTION": action})
 
+    @unittest.skipUnless(os.name != "nt" and shutil.which("git") and os.access("/mnt/c/Windows/Temp", os.W_OK),
+                         "needs WSL with a writable Windows volume")
+    def test_delivery_wsl_short_patch_binds_only_unique_live_names(self):
+        for case in ("update", "delete", "ambiguous"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir="/mnt/c/Windows/Temp") as directory:
+                root, sub, git = self.git_repo(str(Path(directory) / "repo"))
+                target = sub / "Meeting minutes archive" / "Meeting notes original.txt"
+                target.parent.mkdir()
+                target.write_bytes(b"before")
+                alias = sub / "MEETIN~1" / "MEETIN~1.TXT"
+                if not alias.exists():
+                    self.skipTest("8.3 short names unavailable")
+                self.assertTrue(alias.samefile(target))
+                if case == "ambiguous":
+                    (target.parent / "peer.txt").hardlink_to(target)
+                git("add", "sub")
+                git("commit", "-qm", "input")
+                head = git("rev-parse", "HEAD").strip()
+                relative = target.relative_to(sub).as_posix()
+                result = self.invoke_delivery_patch(root, sub, alias, scope=relative,
+                                                    action="delete" if case == "delete" else "update")
+                if case == "update":
+                    self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+                    self.assertEqual(git("diff", "--name-only", head, "HEAD"), "sub/" + relative + "\n")
+                    self.assertEqual(result["out_of_scope"], [])
+                else:
+                    reason = "unresolved_short_delete" if case == "delete" else "unresolved_short_path"
+                    self.assertTrue(result.get("needs_manual_review"))
+                    self.assertEqual(result.get("manual_review_reason"), reason)
+                    self.assertEqual(git("rev-parse", "HEAD").strip(), head)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "POSIX file identity")
+    def test_delivery_posix_replacement_within_same_timestamp_is_not_ours(self):
+        root, sub, git = self.git_repo("replacement")
+        target = sub / "a.txt"
+        peer = root.parent / "peer.txt"
+        peer.write_bytes(b"external")
+        head = git("rev-parse", "HEAD")
+        with mock.patch("time.time_ns", return_value=time.time_ns() + 10**9):
+            result = self.delivery_job(root, git, lambda: target.write_bytes(b"patch"), cwd=sub, scope=["a.txt"],
+                                       patches=["a.txt"], after_patches=lambda: peer.replace(target))
+        self.assertNotIn("worktree_commit", result)
+        self.assertEqual(git("rev-parse", "HEAD"), head)
+        self.assertEqual(target.read_bytes(), b"external")
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
     def test_delivery_short_name_reuse_after_event_does_not_claim_replacement(self):
         self.check_replaced_short_file("Meeting notes peer.txt")
@@ -10258,6 +10308,54 @@ class RunnerTests(unittest.TestCase):
         for scope in (None, [str(link)], [str(link / "new.log")]):
             with self.subTest(scope=scope):
                 self.assertEqual(set(runner.snapshot(str(sub), scope=scope)) & {"linked", "linked/new.log"}, {"linked"})
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_removed_parent_link_still_reports_escape(self):
+        root, sub, git = self.git_repo("removed-link")
+        external = root.parent / "external"
+        (external / "inner").mkdir(parents=True)
+        link = sub / "linked"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(external)], check=True, capture_output=True)
+        else:
+            link.symlink_to(external, target_is_directory=True)
+        path = "linked/inner/new.log"
+        result = self.delivery_job(root, git, lambda: (sub / path).write_bytes(b"patch"), cwd=sub, scope=["."],
+                                   patches=[path], after_patches=link.rmdir if os.name == "nt" else link.unlink)
+        self.assertEqual(result["out_of_scope"], [path])
+        self.assertEqual(result["worktree_delivery_paths"], [])
+        self.assertNotIn("worktree_commit", result)
+        self.assertEqual((external / "inner" / "new.log").read_bytes(), b"patch")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_tracked_changes_in_snapshot_skip_require_ownership(self):
+        for case in ("delete", "command", "unknown"):
+            with self.subTest(case=case):
+                root, sub, git = self.git_repo("skipped-" + case)
+                path = "node_modules/normal.txt"
+                target = sub / path
+                target.parent.mkdir()
+                target.write_bytes(b"tracked")
+                git("add", "-f", "sub/" + path)
+                git("commit", "-qm", "input")
+                head = git("rev-parse", "HEAD").strip()
+                (target.parent / "old.txt").write_bytes(b"owner")
+                if case == "delete":
+                    result = self.invoke_delivery_patch(root, sub, path, scope=path, action="delete")
+                elif case == "command":
+                    result = self.delivery_job(root, git, lambda: target.write_bytes(b"new"), cwd=sub,
+                                               scope=["node_modules"], command="echo new > " + path)
+                else:
+                    result = self.delivery_job(root, git, target.unlink, cwd=sub, scope=[path])
+                if case != "unknown":
+                    self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+                    self.assertEqual(git("diff", "--name-only", head, "HEAD"), "sub/" + path + "\n")
+                    kind = "deleted" if case == "delete" else "modified"
+                    self.assertEqual(result["files_changed"], [{"path": path, "change": kind}])
+                else:
+                    self.assertTrue(result.get("needs_manual_review"))
+                    self.assertEqual(git("rev-parse", "HEAD").strip(), head)
+                    self.assertEqual(git("diff", "--name-only"), "sub/" + path + "\n")
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
     def test_delivery_long_delete_with_tilde_digit_is_not_a_short_name(self):

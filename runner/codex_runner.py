@@ -3280,8 +3280,20 @@ def bind_short_path(path, names, deleted):
                 actual = names.get(key)
                 if actual is None:
                     return None
-            else:
+            elif IS_WIN:
                 names[key] = actual
+            else:
+                try:
+                    info = os.lstat(os.path.join(full, alias))
+                    with os.scandir(full) as entries:
+                        matches = [entry.name for entry in entries if entry.inode() == info.st_ino]
+                    if not info.st_ino or len(matches) != 1:
+                        return None
+                    actual = matches[0]
+                    if not os.path.samestat(info, os.lstat(os.path.join(full, actual))):
+                        return None
+                except OSError:
+                    return None
         full = os.path.join(full, actual)
     return full
 
@@ -3292,18 +3304,20 @@ def observe_patch(args, state, change, observed):
     deleted = operation in ("delete", "deleted")
     identity = None
     names = getattr(args, "_short_names", None)
-    if IS_WIN and "~" in path:
-        original = os.path.abspath(os.path.join(args.cwd, local_path(path)))
+    full = _lexical_path(args.cwd, path)
+    if first_link(os.path.dirname(full)):
+        state.setdefault("through_links", set()).add(full)
+        return
+    if "~" in path and (IS_WIN or _is_windows_backed_path(full)):
+        original = os.path.abspath(os.path.join(args.cwd, local_path(path).replace("\\", os.sep)))
         path = bind_short_path(original, names.aliases if names else {}, deleted)
         if path is None or (deleted and normalized_path(original) != normalized_path(path)
-                            and not names.confirms_delete(original, path)):
-            state["unresolved_short_delete"] = original
+                            and not (names and names.confirms_delete(original, path))):
+            state["unresolved_short"] = ("unresolved_short_delete" if deleted else "unresolved_short_path", original)
             return
         change["path"] = path
-    full = _lexical_path(args.cwd, path)
-    if IS_WIN and not deleted:
-        if first_link(os.path.dirname(full)):
-            return
+        full = normalized_path(path)
+    if not deleted:
         try:
             info = os.lstat(full)
         except OSError:
@@ -3449,8 +3463,10 @@ def delivery_changes(root, changes, reported, delivery):
             continue
         if full in patches:
             observed, action, identity = patches[full]
-            if (changed <= observed and deleted == (action in ("delete", "deleted"))
-                    and (identity is None or identity == (info.st_dev, info.st_ino))):
+            patch_deleted = action in ("delete", "deleted")
+            if not deleted and not patch_deleted and identity != (info.st_dev, info.st_ino):
+                continue
+            if changed <= observed and deleted == patch_deleted:
                 owned.add(full)
                 continue
         insensitive = IS_WIN or _is_windows_backed_path(full)
@@ -3512,6 +3528,8 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
             explicit.setdefault(reported_path(root, path), path.replace("\\", "/"))
     linked_parents = {parent for parent in {os.path.dirname(full) for full in explicit} if first_link(parent)}
     through_links = {full for full in explicit if os.path.dirname(full) in linked_parents}
+    if delivery is not None:
+        through_links.update(delivery.get("through_links", ()))
     elsewhere = []
     if foreign_roots and own_roots:
         inside = lambda path, base: path == base or path.startswith(base.rstrip(os.sep) + os.sep)
@@ -3530,7 +3548,7 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
     if delivery is not None:
         eligible = ((path, kind) for path, kind in changes if normalized_path(os.path.join(root, path)) not in through_links)
         owned = delivery_changes(root, eligible, reported, delivery)
-        delivery.update(changed=owned,
+        delivery.update(changed=owned, through_links=through_links, reported=reported, ignore=patterns,
                         peer={reported_path(root, item["path"]) for item in elsewhere},
                         before=before, created=[path for path, kind in changes
                                                if kind == "added" and reported_path(root, path) in owned])
@@ -3873,6 +3891,19 @@ def _worktree_base_matches(query, routing, base, head):
     return base == head or _shared_worktree(routing) or (routing.get("auto_resolve") and _is_ancestor(query, base, head))
 
 
+def skipped_tracked_changes(top, cwd, paths, current, delivery):
+    skipped = {}
+    for path in paths:
+        if current[path] not in (b" M", b" D", b" T", b"M ", b"T "):
+            continue
+        if SNAPSHOT_SKIP.isdisjoint(path.split("/")[:-1]):
+            continue
+        relative = os.path.relpath(top / path, cwd).replace(os.sep, "/")
+        if not any(pattern.search(relative) for pattern in delivery["ignore"]):
+            skipped[path] = (relative, "deleted" if current[path] == b" D" else "modified")
+    return skipped
+
+
 def worktree_commit_baseline(worktree, context=None):
     if not worktree:
         return None
@@ -4009,6 +4040,22 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
         violations = outside(pending | committed)
         if violations:
             return refuse_changes(violations)
+        if delivery is not None:
+            skipped = skipped_tracked_changes(top, cwd, pending - candidates, current, delivery)
+            if skipped:
+                eligible = (change for path, change in skipped.items()
+                            if normalized_path(top / path) not in delivery["through_links"]
+                            and not first_link((top / path).parent))
+                matched = delivery_changes(cwd, eligible, delivery["reported"], delivery)
+                unknown = sorted(path for path in skipped if normalized_path(top / path) not in matched)
+                if unknown:
+                    return review("unattributed_changes", "快照跳过的已跟踪改动无法归属本单：" + ", ".join(unknown[:10]))
+                changed.update(matched)
+                candidates.update(skipped)
+                result["files_changed"].extend({"path": path, "change": kind} for path, kind in skipped.values())
+                result["files_changed"] = sorted(result["files_changed"], key=lambda item: item["path"])[:300]
+                result["files_changed_total"] += len(skipped)
+                result["files_changed_source"] += "+git_status"
         if merging:
             if candidates:
                 stage(candidates)
@@ -5078,8 +5125,9 @@ def execute(args, prompt, run_dir):
                 if delivery is not None:
                     delivery["commands"].extend(state.get("command_evidence", ()))
                     delivery["patches"].update(state.get("patch_times", {}))
-                    if state.get("unresolved_short_delete"):
-                        delivery["unresolved_short_delete"] = state["unresolved_short_delete"]
+                    delivery.setdefault("through_links", set()).update(state.get("through_links", ()))
+                    if state.get("unresolved_short"):
+                        delivery["unresolved_short"] = state["unresolved_short"]
                 base["commands_run"] = base.get("commands_run", 0) + (state.get("commands") or 0)
                 commands_seen += max(state.get("tools_seen") or 0, state.get("commands") or 0)
                 if state.get("repeat_block") and not report_only and followup_thread:
@@ -5240,10 +5288,11 @@ def execute(args, prompt, run_dir):
         runner_event(run_dir, attempt, "finalizing", "model_refused" if filtered or refused else last_error_kind)
         result.update(changes(result.get("structured")))
         result.update(diff())
-        if result["status"] == "completed" and delivery and delivery.get("unresolved_short_delete"):
-            message = f"删除事件的短名无法确认对应原文件：{delivery['unresolved_short_delete']}，未自动提交，需人工复核"
-            result.update(status="failed", retryable=False, error_kind="unresolved_short_delete", error=message,
-                          worktree_commit_error=message, needs_manual_review=True, manual_review_reason="unresolved_short_delete")
+        if result["status"] == "completed" and delivery and delivery.get("unresolved_short"):
+            reason, original = delivery["unresolved_short"]
+            message = f"文件事件的短名无法唯一确认对应原文件：{original}，未自动提交，需人工复核"
+            result.update(status="failed", retryable=False, error_kind=reason, error=message,
+                          worktree_commit_error=message, needs_manual_review=True, manual_review_reason=reason)
         if result["status"] == "completed" and writer(args.sandbox, context):
             commit_worktree(context, run_dir, result, args=args, baseline=commit_baseline, delivery=delivery)
         return finish(result)
