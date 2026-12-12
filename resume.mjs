@@ -276,11 +276,11 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
     // queue: a running agent's followup lands in next-turn, the same path as the UI's Queue mode.
     if (agent.status === 'running' && !queue) return skipped('running');
     // Resolve first: the host closes a crashed, unterminated turn as interrupted.
-    const useLiveLog = reload || automatic?.delayed ||
+    const useLiveLog = send || reload || automatic?.delayed ||
       (automatic?.lastTurn === 'unterminated' && lastTurnEvent(agent.session?.log)?.type === 'turn/end');
     let events = (useLiveLog && agent.session?.log) || (await query.readSession(sessionId)).events;
     if (signal?.aborted) return skipped('unloaded');
-    if (agents.get(sessionId) !== agent) return skipped('session_changed');
+    if (agents.get(sessionId) !== agent || (send && agent.lifetimeSignal?.aborted)) return skipped('session_changed');
     if (canNotify && !canNotify(agent)) return skipped('user_stopped');
     if (automatic) basis.agentStatus = agent.status;
     if (agent.status === 'running' && !queue) return skipped('running');
