@@ -52,6 +52,26 @@ function createTempRepo(name, extraFiles = {}) {
   return { base, repo, stateDir, wtRoot };
 }
 
+test('P0: a clean legacy job branch cannot merge additions outside the job scope', async () => {
+  const { repo } = createTempRepo('old-unrelated-additions');
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  git(repo, 'branch', 'intent/test/I1', base);
+  git(repo, 'switch', '-qc', 'job/test/report');
+  writeFileSync(path.join(repo, 'src', 'report.txt'), 'report\n');
+  writeFileSync(path.join(repo, 'unrelated.txt'), 'earlier work\n');
+  const commit = commitAll(repo, 'report: include unrelated work');
+  const result = await mergeJobToIntent({
+    repo, intentBranch: 'intent/test/I1', jobBranch: 'job/test/report', jobId: 'report',
+    jobPath: repo, jobBase: base, expectedCommit: commit, requireExpectedCommit: true,
+    cwd: path.join(repo, 'src'), scope: ['report.txt'],
+  });
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.reason, 'unexpected_changes');
+  assert.deepEqual(result.files, ['unrelated.txt']);
+  assert.equal(git(repo, 'rev-parse', 'intent/test/I1').trim(), base);
+  assert.equal(git(repo, 'rev-parse', 'job/test/report').trim(), commit);
+});
+
 function userEvent(text, time = Date.now()) {
   return {
     type: 'user/message',
@@ -692,6 +712,79 @@ test('intent-merge #5: two intents editing same file conflict; later intent mark
   assert.match(readFileSync(path.join(s2.path, 'src', 'shared.txt'), 'utf8'), /^<{7} /m, 'conflict markers must be left in slot s2');
   assert.equal(readFileSync(path.join(repoStageB, 'src', 'shared.txt'), 'utf8'), 'line1-initial\nline2-initial\n', 'main must remain untouched');
 });
+
+for (const perJob of [true, false]) {
+  test(`delivery #10: explicit ignored inputs are independent for perJob=${perJob}`, async () => {
+    const { repo, stateDir, wtRoot } = createTempRepo(`ignored-copy-${perJob}`, { '.gitignore': '*.tmp\n' });
+    const source = path.join(repo, 'src/旧稿.tmp');
+    writeFileSync(source, 'owner');
+    const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abc12345-copy', log: [], perJob });
+    let seen;
+    harness.pendingHandlers.push(async ({ job, cwd }) => {
+      const draft = path.join(cwd, 'src/旧稿.tmp');
+      seen = readFileSync(draft, 'utf8');
+      writeFileSync(draft, 'revision');
+      job.worktree_delivery_paths = [];
+      job.worktree_head = git(cwd, 'rev-parse', 'HEAD').trim();
+      job.status = job.execution_status = 'completed';
+    });
+    const started = await harness.tools.get('codex_run').execute({
+      write: true, cwd: repo, task: '读取 src/旧稿.tmp 再修订', scope: ['src'], acceptance: ['保留原件'],
+    }, harness.exec);
+    await harness.tools.get('codex_status').execute({ job_id: started.job_id, wait_seconds: 0 }, harness.exec);
+    assert.equal(seen, 'owner');
+    assert.equal(readFileSync(source, 'utf8'), 'owner');
+  });
+}
+
+for (const variant of ['intent', 'empty', 'conversation', 'late']) {
+  test(`delivery #14: preserve previous untracked files through ${variant} settlement`, async () => {
+    const { repo, stateDir, wtRoot } = createTempRepo(`preserved-${variant}`);
+    const sessionId = 'session-77778888-ownership';
+    const intent = variant !== 'conversation';
+    const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log: intent ? [userEvent('修订文件')] : [] });
+    if (intent) await harness.tools.get('codex_intent').execute({ action: 'open', quote: '修订文件', tag: '修订' }, harness.exec);
+    let slotPath;
+    harness.pendingHandlers.push(async ({ job, cwd }) => {
+      slotPath = cwd;
+      job.worktree_preserved_untracked = Array.from({ length: variant === 'intent' ? 1354 : 1 },
+        (_, index) => `src/old-${index}.txt`);
+      for (const file of job.worktree_preserved_untracked) writeFileSync(path.join(cwd, file), 'owner');
+      if (variant !== 'empty') {
+        writeFileSync(path.join(cwd, 'src/a.txt'), 'delivered\n');
+        git(cwd, 'commit', '-qm', `${job.job_id}: edit`, '--', 'src/a.txt');
+        job.worktree_commit = git(cwd, 'rev-parse', 'HEAD').trim();
+      }
+      if (variant === 'late') writeFileSync(path.join(cwd, 'src/late.txt'), 'unknown');
+      job.worktree_head = git(cwd, 'rev-parse', 'HEAD').trim();
+      job.worktree_delivery_paths = [];
+      job.status = job.execution_status = 'completed';
+    });
+    const started = await harness.tools.get('codex_run').execute({
+      write: true, cwd: repo, ...(intent ? { intent_id: 'I1' } : {}),
+      task: '修订 src/a.txt', scope: ['src/a.txt'], acceptance: ['修订生效'],
+    }, harness.exec);
+    const receipt = await harness.tools.get('codex_status').execute({ job_id: started.job_id, wait_seconds: 0 }, harness.exec);
+    assert.equal(receipt.worktree_preserved_untracked, undefined, 'keep the full baseline out of the model receipt');
+    assert.equal(receipt.worktree_delivery_paths, undefined);
+    const slot = Object.values(harness.readJobWorktrees().slots).find(item => item.job_id === started.job_id);
+    assert.equal(readFileSync(path.join(slotPath, 'src/old-0.txt'), 'utf8'), 'owner');
+    if (variant === 'late') {
+      assert.equal(slot.retained_reason, 'job_dirty');
+      assert.deepEqual(slot.conflict_files, ['src/late.txt']);
+      return;
+    }
+    assert.equal(slot.merge_status, variant === 'empty' ? 'nothing' : 'merged');
+    assert.equal(slot.status, 'retained');
+    assert.equal(slot.worktree_preserved_untracked.length, variant === 'intent' ? 1354 : 1);
+    if (variant !== 'empty') {
+      await harness.reviewJob(started.job_id);
+      assert.equal(readFileSync(path.join(repo, 'src/a.txt'), 'utf8'), 'delivered\n');
+      assert.equal(git(repo, 'ls-files', 'src/old-*'), '');
+      assert.equal(readFileSync(path.join(slotPath, 'src/old-0.txt'), 'utf8'), 'owner');
+    }
+  });
+}
 
 test('intent-merge #6: legacy path without intent_id keeps conv/<tag> behavior unchanged, and computeIntentState tracks intentBranchAhead', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('case6-legacy');

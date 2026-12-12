@@ -45,6 +45,13 @@ function makeRepo(name) {
   return root;
 }
 
+function addLegacyLinks(root, conv) {
+  const blob = path.join('50-vm-template', 'opsec-mcp', 'blob.bin');
+  rawFs.linkSync(path.join(root, blob), path.join(conv.path, blob));
+  rawFs.symlinkSync(path.join(root, 'vm'), path.join(conv.path, 'vm'), 'junction');
+  conv.links.push('vm');
+}
+
 test('closeWorktree pre-unlinks ignored hardlinks (incl. Windows trailing-dot filenames) before git worktree remove', async (t) => {
   if (process.platform !== 'win32') {
     t.skip('Windows trailing-dot filename reproduction only applies on win32');
@@ -59,6 +66,7 @@ test('closeWorktree pre-unlinks ignored hardlinks (incl. Windows trailing-dot fi
   const conv = await openWorktree({ repo: root, owner: 'session-6d3da873-0000', maxUntracked: 10 });
   const wtDot = path.join(conv.path, dotRel);
   cleanupExtendedFiles.push(wtDot);
+  rawFs.linkSync(extPath(repoDot), extPath(wtDot));
 
   assert.equal(existsSync(extPath(wtDot)), true, 'trailing-dot ignored file should be hardlinked into conv worktree');
   assert.equal(
@@ -78,6 +86,7 @@ test('closeWorktree pre-unlinks ignored hardlinks (incl. Windows trailing-dot fi
 test('closeWorktree aborts before unlinking junctions or .git when ignored hardlink pre-unlink fails', async () => {
   const root = makeRepo('preunlink-abort');
   const conv = await openWorktree({ repo: root, owner: 'session-ab000001-0000', maxUntracked: 10 });
+  addLegacyLinks(root, conv);
   const wtBin = path.join(conv.path, '50-vm-template', 'opsec-mcp', 'blob.bin');
   assert.equal(existsSync(wtBin), true);
 
@@ -241,6 +250,7 @@ test('worktreeStatus, mergeWorktree, and codex_worktree(action=close) handle an 
 test('Review225 #1: preUnlinkIgnoredHardlinks aborts instead of deleting a unique/replaced ignored file created after keepIgnored', async () => {
   const root = makeRepo('r225-non-hardlink-ignored');
   const conv = await openWorktree({ repo: root, owner: 'session-r2250001-0000', maxUntracked: 10 });
+  addLegacyLinks(root, conv);
   const freshUnique = path.join(conv.path, '50-vm-template', 'opsec-mcp', 'late-unique.bin');
   const replacedBin = path.join(conv.path, '50-vm-template', 'opsec-mcp', 'blob.bin');
 
@@ -279,10 +289,7 @@ test('Review225 #2: closeWorktree and recycleJobWorktree do not skip files when 
     cleanupExtendedFiles.push(dotInVmRepo);
   }
   const conv1 = await openWorktree({ repo: root1, owner: 'session-r2250002-0000', maxUntracked: 10 });
-  assert.ok(conv1.links.includes('vm'), 'sanity: vm is registered in conv1.links');
-
-  // Replace junction `vm` with a real directory holding a unique ignored file and (on win32) a trailing-dot hardlink
-  rmSync(path.join(conv1.path, 'vm'), { recursive: true, force: true });
+  conv1.links = ['vm'];
   mkdirSync(path.join(conv1.path, 'vm'), { recursive: true });
   writeFileSync(path.join(conv1.path, 'vm', 'unique-in-realdir.txt'), 'unique-from-conv-realdir\n');
   if (process.platform === 'win32') {
@@ -303,14 +310,13 @@ test('Review225 #2: closeWorktree and recycleJobWorktree do not skip files when 
   const slot2 = await acquireJobWorktree({
     repo: root2, convBranch: conv2.branch, jobBranch: 'job/r2250003/j1', existingSlots: [],
   });
-  assert.ok(slot2.links.includes('vm'), 'sanity: vm is registered in slot2.links');
-  rmSync(path.join(slot2.path, 'vm'), { recursive: true, force: true });
   mkdirSync(path.join(slot2.path, 'vm'), { recursive: true });
   writeFileSync(path.join(slot2.path, 'vm', 'slot-unique.txt'), 'unique-from-slot-realdir\n');
 
   const rem2 = await recycleJobWorktree({
     repo: root2, slotPath: slot2.path, convPath: conv2.path, convBranch: conv2.branch, jobBranch: slot2.branch,
-    links: slot2.links, remove: true, _logger: { warn() {} },
+    cwd: slot2.path, scope: ['vm'], deliveryPaths: ['vm/slot-unique.txt'],
+    links: ['vm'], remove: true, _logger: { warn() {} },
   });
   assert.equal(rem2.status, 'removed', `recycleJobWorktree should move back unique file from former-link realdir and remove cleanly, got: ${JSON.stringify(rem2)}`);
   assert.equal(existsSync(path.join(root2, 'vm', 'slot-unique.txt')), true, 'unique ignored file inside former-link realdir in slot MUST be moved back to main repo');

@@ -194,7 +194,8 @@ bili `decompress` 把大块原文写入临时文件后，规划端可直接 read
 
 ### 0.9.110：续接开新线程、已交接会话的开场说明、写任务起步更快
 
-- 续接开新线程：`codex_continue` 不带 `answers`、且原线程上一次请求超过 `continueFreshAboveTokens`（默认 100000 输入 token，0 表示总是沿用原线程）时，改开新的 Codex 线程，只带上轮交接内容（原任务、验收标准、上轮未满足项和证据、偏差与未决项、独立核验意见、阻塞、上轮改动文件），不再每个请求重发旧线程的整段历史。线程大小由 runner 的只读命令 `thread-size` 从该线程的 rollout 读取；读不到时沿用原线程。`fresh: true` / `false` 可逐次指定；带 `answers` 的续接（回答阻塞问题）始终沿用原线程。新任务仍以 `parent_job_id` 挂在原任务下：收尾护栏、交接自检、`codex_jobs` 的 `parent_job` 和 `codex_summary` 的分组都照旧（summary 把续接放进父任务所在的组，用量按线程分别累加）。`codex_run` 带 `resume` 仍沿用原线程。
+- `codex_continue` 不带 `answers` 时，用 `thread-size` 读取上次请求的输入量。超过 `continueFreshAboveTokens`（默认 100000）就开新线程，附原任务、验收、缺口、阻塞和改动记录。读不到大小或带回答时默认沿用原线程。`fresh: true` 或 `false` 可逐次指定。新任务通过 `parent_job_id` 关联原任务，`codex_summary` 按实际线程核算用量。
+- 只需重算快照或核对归属时，`resolution` 以“只重算快照”或“仅核对改动归属”开头。原报告和证据目录可用、没有待回答问题及阻塞时，默认开新线程，只附原报告、证据位置和本次复核要求。原权限和验收不变。需要改代码、重跑测试时按普通返工处理。
 - 已交接的会话收到用户消息时，第一步之前插一条说明：本会话已于何时交接给哪个会话、这里的 Codex 工具已停用、请告诉用户到新会话继续；同一条消息只说明一次。被拒的工具调用也写明新会话 ID 和这句说明。
 - 写任务起步：在 `/mnt/...` 这类很大的任务目录里，scope 中单独一项遍历超过 5 秒、或用光 20 秒快照预算时，记为太大（与任务目录同样保留 7 天），之后的任务跳过这一项快照、只靠 Codex 的改文件事件；其他 scope 项照常快照。`forget-too-big` 会一并清掉任务目录下的这些记录。
 - 验收标准条数：新派活的验收标准超过 `acceptanceWarnAbove`（默认 8，0 关闭）条时，回执提醒下次按共同前置拆单，把偏好写进 task 正文。提醒不拦截，条数累计在状态目录的 `acceptance-stats.json`，`codex_runtime` 会显示。
@@ -286,6 +287,8 @@ bili `decompress` 把大块原文写入临时文件后，规划端可直接 read
 | `crossEngineVerify` | `true` | 已配置 Gemini 时用另一引擎独立只读核验，`codex_verify` 的显式引擎优先 |
 | `verifyEngine` | 空 | `codex` 或 `gemini`：核验单一律用这个引擎，`lockEngine` 时也生效，规划端传的 `engine` 不生效；Codex 额度用完时核验改派 Gemini。留空按 `lockEngine` / `crossEngineVerify` |
 | `verifyServiceTier` | 空 | Codex 核验单的 service tier，例如 `fast`；留空同 `serviceTier` |
+| `verifyModel` | 空 | 仅覆盖 Codex 核验模型。全局模型带提供方前缀时也须带前缀。留空沿用原核验选择。 |
+| `verifyEffort` | 空 | 仅覆盖 Codex 核验的推理档，支持 `low`、`medium`、`high`、`xhigh`、`max`。留空沿用原核验推理档，与速度档独立。 |
 | `geminiFallback` | `true` | Codex 因模型或上游问题失败且 runner 确认无写入时，启动关联的 Gemini 任务 |
 | `maxGeminiRunningJobs` | `2` | 同时运行的 Gemini 任务配置上限；超出的任务排队（`phase: engine_wait`）直到有名额，最多等 `lockTimeoutSeconds`。`null` 表示不设配置上限 |
 | `gemini.quotaTierCap` | `true` | 配置了 `gemini.accountPool` 时，默认按可用账号余量分档收紧 Gemini 并发：健康（最高 5h >40% 且周余量合计 >60%）用配置值；偏紧（最高 5h 在 20%–40% 或周合计在 25%–60%）上限 8；临近停用（最高 5h 在 10%–20% 或周合计 <25%）上限 3，与配置上限取较小值。读取 `pool.json` 失败时退回配置值并记警告。设为 `false` 时不按额度收紧，`--max-engine-running` 直接使用 `maxGeminiRunningJobs`，配置为 `null` 时省略该参数。派单回执和 `codex_runtime` 明确标注未启用额度档位限流，并展示实际配置上限（`null` 为无单独上限）；开启时展示当前档位和实际上限 |
@@ -344,7 +347,7 @@ Gemini 的工作目录和报告 Schema 需要位于 Windows 本地驱动器。�
 
 - 任务在 WSL 后台运行，DSH 这边断开等待不影响任务；重试、超时、断线检测和目录写锁由随包的 [`runner/codex_runner.py`](runner/codex_runner.py) 处理。路由不可用时的重试保留尚未发送的任务提示；启动与取消同步，PID 或事件日志写入失败也会结束并回收子进程。即使 Codex 提前关闭标准输出但进程仍存活，超时、空闲和断线预算仍然生效。
 
-- `timeoutSeconds`、`idleTimeoutSeconds`、`retries` 可在插件配置中设置；留空时不传对应参数，沿用 runner 的每次尝试总超时 3600 秒、空闲超时 600 秒和最多重试 2 次。超时、重连、退出宽限、查询等待和快照预算使用单调时钟，事件时间、重试时间和显示耗时仍使用墙上时钟。未完成的 `command_execution` 按 item ID 配对，在命令完成前暂停空闲超时，仍受总超时及重连预算限制；命令完成后恢复空闲计时。
+- `timeoutSeconds`、`idleTimeoutSeconds`、`retries` 留空时沿用 runner 默认值。首次执行和重试共用 3600 秒，等待写锁另计。空闲超时 600 秒，最多重试 2 次。超时、重连、退出宽限、查询等待和快照预算使用单调时钟，事件时间、重试时间和显示耗时仍使用墙上时钟。未完成的 `command_execution` 按 item ID 配对，在命令完成前暂停空闲超时，仍受总超时及重连预算限制。命令完成后恢复空闲计时。
 
 - 路由失败不丢弃只读任务已有的 resume 线程。写任务自动重试时，只有本轮收到命令、文件改动或助手消息的实际工作事件，才改用“检查现状并完成原任务”的提示；仅启动线程、开始 turn 或出现配置警告时保留完整提示，避免丢掉用户续接回答。失败分类只读取本轮新增的 stderr，完整日志仍跨尝试保留。
 
@@ -376,6 +379,10 @@ Gemini 的工作目录和报告 Schema 需要位于 Windows 本地驱动器。�
 原生 `job_output` 先照常执行归属校验与消费读取；仅对本插件自己的运行中 Codex job，在没有新模型输出且状态不变时应用同样的短回执，`wait: true` 不缩短；短回执同样引导本轮长等，中止读取只停止观察。`codex_jobs` / `job_list` 的列表和 `codex_output` 的产物分页保持完整。去重记录只在当前插件实例内，重载后首次查询返回完整状态；它减少回执内容量，外部推进提示产生的模型回合仍由宿主控制。
 
 ### 权限
+
+工作树隔离时，任务书和验收标准应写出具体输入路径。原目录有而实际工作树缺少的文件会在启动前提示，规划方可按已有授权准备可读副本或等输入进入任务基线。插件不自动复制，不扩大读取范围。检查只针对能够识别的文件路径，不比较同名文件内容。
+
+测试需要向 Windows 临时目录写入时，按授权在 `scope` 中列出目标。工作区沙箱写到 `cwd` 外还需提供 `writable_roots`。任务明确需要回环监听而有效权限或正文禁止监听时，`dispatchConsistency` 在派单前提示冲突，不自动开启主机或网络权限。只提到 pytest 不会触发端口检查。
 
 - 交接时自动附加执行约束：不扩大范围；只改 `scope` 里的路径；任务与现状不符或验收标准互相冲突时不自行取舍，标为 `blocked` 并说明；不为通过验收去改验收脚本或判据。`scope` 只接受具体文件或目录，不展开通配符；动态命名的备份须在派活前确定具体文件名并列入。
 
@@ -417,7 +424,7 @@ Gemini 的工作目录和报告 Schema 需要位于 Windows 本地驱动器。�
 
 - 一行摘要：任务结束后，任务表那一行和结果的第一行都以一行摘要开头，如 `completed · 12 met / 1 blocked · 3 files · 148 s`（状态、按 met / not_met / blocked 计的验收条数、改动文件数、用时；只读任务没有文件数），失败或取消时是 `failed · timeout · 30 s` 这样的状态、错误类型和用时；结果第一行在摘要后照旧带 `job_id` 和 `thread_id`。结束的行留在任务表里，摘要就在那里看。任务表那一行的标题是 `Codex <job_id> · <任务第一行>`；聊天里 `codex_run` 的卡片进行中显示 `Codex · <任务第一行>`（返工、带 host_access 时会注明），结束后标题换成同一行摘要。被取消的任务不按失败处理：提示先问用户，并提醒可写任务可能已改了一半、没有改动清单。
 
-- 续跑（`resume`）时 Codex 报的用量是整个线程的累计值，结果里在 `usage` 旁加 `usage_scope: "thread_total"`（不换算成本次增量）；只读任务实际启动后失败重试时放弃续跑、从头开始，这时的用量只算本次，不加这个标记。路由检查失败时尚未启动 Codex，仍保留原线程。
+- Codex 续跑返回线程累计值时，`thread_usage` 保留原始累计，`usage_scope: "turn"` 对应的 `usage` 只记本轮增量。找不到可信上轮记录或计数回退时增量留空。`dispatch_stats` 先按线程换算历史 `thread_total`，再筛选时间。只读任务实际启动后失败重试会开新线程，路由检查失败仍保留原线程。
 
 ### 存储
 
@@ -429,7 +436,8 @@ Gemini 的工作目录和报告 Schema 需要位于 Windows 本地驱动器。�
 
 - 运行阶段原子保存在小文件 `phase.json` 中，状态查询直接读取；旧任务缺少该文件时回退扫描事件日志。历史查询复用已读参数和结果，合并筛选条件；不需要执行状态或待关注筛选时，仅对所选页的已结束记录补齐完整状态；汇总无结果任务的错误时仍核对其实际存活状态。`/mnt/<盘符>` 路径在写锁、快照缓存、历史目录筛选和范围比较中统一忽略大小写，原生 Linux 路径仍区分大小写；历史范围比较不会跟随后来创建的符号链接。
 
-- 可写任务前后对任务目录做快照，列出新增、修改（包括文件权限变化）、删除的文件（`files_changed_source` 为 `snapshot`）。快照也会记下同时段其他进程写的文件（如定期日志），所以“超出 scope”的清单里可能有它们；提示里会说明：不在 Codex 自报 `files_changed` 里、明显来自其他进程的文件只需一句说明，不算 Codex 越界，也不用请用户决定。完整快照成功时也会合并 `cwd` 外已收到的 Codex 文件事件（`snapshot+codex_events`），目录内以快照为准；权限或 IO 错误导致快照读取失败时退回文件事件，不把不完整扫描当成删除依据。事件只覆盖 Codex 自己的改文件工具，不包含 shell 写入，也不会为补全清单而扫描额外目录。并行写单按派单记录归属：只出现在快照里、在本单锁定范围外、却落在另一写单锁定范围内的文件，移到 `files_changed_elsewhere`（带归属任务号），不算本单超出 scope，结果里另列给规划端。运行中的写单只认它拍基线之后的改动；已结束的写单只认它 result.json 自报过、且它结束后没再被改的文件（被删的文件只有它自报过删除才算它的）；排队中、被杀、锁范围与本单嵌套的写单不算。Codex 补丁事件报告的改动始终算本单。
+- 可写任务前后对任务目录做快照，列出新增、修改（包括文件权限变化）、删除的文件（`files_changed_source` 为 `snapshot`）。完整快照成功时也会合并 `cwd` 外已收到的 Codex 文件事件（`snapshot+codex_events`），目录内以快照为准；权限或 IO 错误导致快照读取失败时退回文件事件，不把不完整扫描当成删除依据。事件只覆盖 Codex 自己的改文件工具，不包含 shell 写入，也不会为补全清单而扫描额外目录。
+- 并发改动只有在本单锁定范围外、本单无写入事件或自报、且唯一其他写单有对应文件和时间证据时，才移到 `files_changed_elsewhere`，标记 `confirmed: true` 和归属任务号。旧记录缺标记时仍需核实。归属不明或本单越界的改动保留在检查中，检查覆盖展示上限之外的路径。
 
 - 总是由其他进程写的文件可以写进配置 `ignoreChanges`：按 Python `re` 方言验证和匹配，不能使用 JavaScript 专属语法；无效模式跳过，并在任务结果中明确警告。runner 在截取前 300 条之前就去掉匹配的文件，它们不计入改动清单、改动数和超出 `scope` 的检查（`result.json` 里也不再记录）；交接提示里会告诉 Codex 这些文件可能被其他进程改动，不要因此判定现状不符或标 `blocked`，任务本身要求处理它们时照常处理。
 
@@ -546,7 +554,7 @@ dsh plugin --profile <profile> add github:xiaobaifly7/dsh-codex-conductor
 | `handoverSuggestMessages` | `5000` | 会话消息数超过此值时标记“建议交接”；0 关闭（`autoHandover` 的提醒、询问和自动交接随之关闭）。这也是 `autoHandover` 的触发阈值 |
 | `handoverContextTokens` | `0` | 最近 20 次请求的窗口内有模型 `compress` 成功回执或原生 `compaction/end` 成功事件（bili 发送前强制压缩不写宿主事件，不计入）、且上下文（输入加缓存命中 token）都不低于此值时也标记“建议交接”，`autoHandover` 照常处理；继任会话不必先涨满消息阈值。用于压缩后仍降不下来的会话，它们的消息数可能还不多；子代理会话不计；0 关闭 |
 | `acceptanceWarnAbove` | `8` | 新派活验收标准超过此条数时在回执里提醒（不拦截）；0 关闭 |
-| `continueFreshAboveTokens` | `100000` | 不带 answers 的续接，原线程上次请求超过此输入 token 时开新线程；0 总是沿用原线程 |
+| `continueFreshAboveTokens` | `100000` | 不带回答的普通续接超过该输入量时开新线程。0 关闭按大小切换，不影响显式选择或机械复核 |
 | `closeoutEvidence` | `independent` | 结案时自标未满足的条目记成满足所需的依据：`independent` 独立依据，`planner` 规划端自己的非照抄证据，`off` 不查 |
 | `acceptOpenEvidence` | `strict` | 自标未完成或列为 `must_verify` 的条目以未完成结案时，需有独立核验、后续轮次仍未完成或作业结束后的真实用户回复。`strict` 对 `not_met` 只接受独立核验和用户回复。`relaxed` 接受以上三类，`off` 关闭检查。原报告标 `met` 的条目免查，截止点之前结束的任务沿用旧规则。 |
 | `ownerDecisions` | `planner` | 设置面板可编辑。`planner` 按常设授权决定并续接，保留明确标注的 `owner_only` 事项。`owner` 沿用 `plannerAnswers` 控制的确认流程。 |
@@ -663,10 +671,10 @@ worktree:
 ```
 
 - 新对话第一次往这些仓库派写入单时，插件从原目录当前分支开一个 worktree（分支 `conv/<会话号>`），之后本对话的单都在那里执行和核验。任务书照常写原仓库路径，插件把 cwd、scope、writable_roots 和任务书里的路径换成 worktree 路径。只读单不会开 worktree；已经在原目录里派过写入单的对话先留在原目录；原目录提交干净（没有未提交的改动、没有未纳入 git 的文件）且它在原目录没有写入单在跑时，它的下一张写入单自动换到 worktree（之前写的都在 HEAD 里，看得到）。留在原目录的对话最多每 5 分钟重新判断一次，因未纳入的文件过多等原因没开成的也一样。只在原目录读过东西的对话第一次写入时照样开 worktree。判断看的是任务实际的 cwd 和 scope，与对话挂在 DSH 哪个工作区无关。
-- 被 `.gitignore` 忽略的资料不进 worktree：忽略的目录用目录联接（junction）、忽略的单个文件用硬链接接进来，与原目录共用、不复制。WSL 里的 git 把联接看成符号链接，`vm/` 这种目录规则不忽略它，插件因此把建的联接列进本 worktree 自己的排除文件（git 目录下的 `conversation-links.exclude`），runner 让 WSL 里的 git（含执行器自己跑的 git）都读它，联接不会被提交。所以先把工具、虚拟机磁盘、数据库、依赖和大件产出写进 `.gitignore`，再把要协作的代码和笔记提交进 git。
-- 写入单成功后，runner 在 worktree 里自动提交。Codex 在 WSL 里核验时，runner 设好 `GIT_DIR` 和 `GIT_WORK_TREE`，WSL 的 git 才认得 Windows 建的 worktree。
+- 工作树与原目录各自保存文件。需要被 `.gitignore` 忽略的输入时，在任务书中写明具体文件路径。插件按需准备独立副本，不链接整个目录。普通未跟踪输入仍须先准备好，派单时若缺失会列出路径。
+- `scope` 决定可交付的路径，留空时按 `cwd` 计算。`writable_roots` 只提供沙箱写权限。runner 把开工前的 Git 状态与本轮文件快照、写入事件对照，只提交范围内有本轮变动依据的文件。旧未跟踪文件有明确修改时可以交付，未动的旧文件原地保留。如有原先的暂存内容、无法归属的改动或越界写入，插件会保留现场并提示复核。并回前按提交逐笔核对，实际合并固定使用核对过的提交。共享会话的每笔提交还须有唯一且已验收的作业归属。WSL runner 用 `GIT_DIR` 和 `GIT_WORK_TREE` 识别 Windows 建的 worktree。
 - 本对话在这个 worktree 里没有在跑的单、完成的写入单都记为 verified 或 accepted_deviations 后，`codex_review` 结案时自动合并回原分支：先用 `git merge-tree` 试合并；有冲突就把冲突放进本对话的 worktree，派单解决后再核验、再合并，原目录不动；原目录不在原分支、暂存区有改动，或有与这次合并重叠的未提交文件时不合并，回执说明怎么处理。合并留下一个真正的合并提交（用试合并得到的树建好，原目录快进过去，同样不覆盖本地改动），合并后 worktree 快进到最新。
-- 收尾用 `codex_worktree action=close`：先合并，再把只在 worktree 里的被忽略文件（扫描结果、日志等，`git worktree remove` 会连它们一起删）移回原目录同一位置，再拆链接、`git worktree remove`（不加 `--force`）、`git branch -d`。原目录同一位置已有另一份时不覆盖，收尾停下并列出这些文件（`ignored_clash`）。只因文件规则（如 `*.bin`）被忽略的目录整个接成联接。插件从不运行 `git worktree prune`，也不替用户放弃改动。
+- `codex_worktree action=close` 先检查合并结果，再处理本轮明确新建且获准交付的忽略文件。目标已存在、无法确认归属或副本内容不同，会保留现场并提示 `ignored_clash`。回收失败的自动解冲突单时只清理可确认归属的产物，未跟踪的旧文件留在原处。插件不运行 `git worktree prune`。
 
 ## 单独使用 runner
 
@@ -700,11 +708,13 @@ python3 runner/codex_runner.py rollback JOB_ID [--check]
 ## 测试
 
 ```text
-node --test test.mjs workflow.test.mjs runtime.test.mjs panel.test.mjs client-panel.test.mjs resume.test.mjs planner.test.mjs verify.test.mjs guard.test.mjs gemini.test.mjs safeguards.test.mjs
+node --test --test-concurrency=6
 python3 runner/test_codex_runner.py
+python3 runner/test_agy_runner.py
+python3 tools/dispatch_stats.py selftest
 ```
 
-两组测试都不需要 DSH 或真实的 Codex：runner 的测试使用模拟的 Codex，不消耗模型额度，在 Windows 上用 `python` 运行时，Linux 专用用例会按条件跳过；JS 测试中的 Bash/WSL、`pwsh` 命令探针在对应工具不可用时跳过。
+这些测试使用模拟的模型调用，不需 DSH 或真实模型额度。Windows 用 `python` 运行时会跳过 Linux 专用用例。JS 测试中的 Bash/WSL、`pwsh` 命令探针在对应工具不可用时跳过。
 
 [`.github/workflows/test.yml`](.github/workflows/test.yml) 在 push 和 pull request 时，于 `ubuntu-latest` 与 `windows-latest` 上（Node 22、Python 3.12）运行这两组测试。
 
@@ -900,7 +910,8 @@ Of the 13 real automatic hand-overs from 11-17 to 11-25, 9 cut a running turn sh
 
 ### 0.9.110: Fresh-thread continuations, a notice in handed-over sessions, faster write-job startup
 
-- Fresh continuations: when `codex_continue` carries no `answers` and the parent thread's last request exceeded `continueFreshAboveTokens` (default 100000 input tokens, 0 = always resume), the job starts a new Codex thread with the previous round's brief only (original task, acceptance list, unmet criteria with evidence, deviations and unresolved items, the independent review, blockers, files changed) instead of re-sending the old thread on every request. The runner's read-only `thread-size` reads the size from the thread's rollout; when it is unknown the thread is resumed. `fresh: true` / `false` overrides per call; continuations with `answers` (answering blocking questions) always resume. The new job is still linked by `parent_job_id`, so the close-out guard, the hand-over self-check, `codex_jobs parent_job` and `codex_summary` grouping are unchanged (summary keeps the continuation in its parent's group and sums usage per thread). `codex_run` with `resume` still resumes.
+- `codex_continue` checks the last request size with `thread-size`. Above `continueFreshAboveTokens` (default 100000), it starts a new thread with a brief covering the prior task, acceptance criteria, outstanding issues and changes. Unknown sizes and replies to blocking questions normally resume. Set `fresh` to override the default. `parent_job_id` preserves the original task group.
+- For a snapshot recalculation or attribution check, begin `resolution` with “只重算快照” or “仅核对改动归属”. With an available report, evidence directory and no outstanding blockers, the new thread receives the report, evidence locations and recheck request. Permissions and acceptance criteria stay unchanged.
 - A handed-over session that receives a user message gets one notice before its first step: when and to which session it was handed over, that Codex tools are disabled there, and that the user should continue in the new session. Refused tool calls name the successor too.
 - Write-job startup: in large task directories such as `/mnt/...`, a scope entry whose walk alone takes over 5 s, or that exhausts the 20 s snapshot budget, is remembered as too big (7 days, like the task directory) and skipped by later jobs, which then rely on Codex's file events for it; other scope entries are still snapshotted. `forget-too-big` clears these entries under the task directory.
 - A new dispatch with more than `acceptanceWarnAbove` (default 8, 0 = off) items gets a reminder to split future work by shared prerequisites and put preferences in the task text. The reminder never blocks dispatch. Counts accumulate in `acceptance-stats.json` in the state directory and appear in `codex_runtime`.
@@ -1050,10 +1061,10 @@ worktree:
 ```
 
 - A new conversation's first write job in one of these repositories opens a worktree from the checked-out branch (branch `conv/<session>`); the conversation's later jobs run and are verified there. Task text keeps naming the repository; the plugin moves cwd, scope, writable_roots and the paths in the task text into the worktree. Read-only jobs open no worktree; a conversation that already dispatched a write job in the main checkout stays there until the checkout is committed clean (no uncommitted changes, no untracked files) and it has no write job running there; then its next write job moves into a worktree, since all it wrote is in HEAD. Conversations left in the main checkout, for this or another reason such as too many untracked files, are re-evaluated at most every 5 minutes. One that only read there still opens a worktree at its first write. What counts is the job's own cwd and scope, not the DSH workspace the conversation sits in.
-- Material ignored by `.gitignore` is not copied: ignored directories are linked in with directory junctions and ignored single files with hard links, shared with the main checkout. git in WSL sees a junction as a symlink, which a directory rule such as `vm/` does not ignore, so the plugin lists its junctions in the worktree's own exclude file (`conversation-links.exclude` in its git directory) and the runner has git in WSL, the executors' included, read it; the junctions are never committed. So put tools, VM disks, databases, dependencies and bulky output in `.gitignore` first, and commit the code and notes you work on together.
-- After a write job completes, the runner commits in the worktree. When Codex verifies from WSL, the runner sets `GIT_DIR` and `GIT_WORK_TREE`, because WSL git cannot follow a worktree that Windows git created.
+- Name individual ignored inputs in the task. The plugin creates independent copies on demand. It does not share directories with the original working tree. Prepare other untracked inputs before dispatch. Missing inputs are reported to the planner.
+- `scope` defines the deliverables and defaults to `cwd`. `writable_roots` grants sandbox access only. The runner compares the initial Git state with the full file snapshot and write events. It can commit edits to pre-existing untracked files while leaving untouched files in place. Ambiguous edits and pre-existing staged content require review. Merge checks inspect individual commits and use the exact reviewed SHA. Every shared-worktree commit must belong to a single accepted job. The WSL runner sets `GIT_DIR` and `GIT_WORK_TREE` for worktrees created by Windows Git.
 - Once the conversation has no running job in the worktree and its completed write jobs are recorded verified or accepted_deviations, closing a `codex_review` merges back automatically. It trial-merges with `git merge-tree` first. A conflict goes into the conversation's worktree to be resolved by a job, verified and merged again, leaving the main checkout untouched. The merge does not happen while the main checkout is on another branch, has staged changes, or has uncommitted files that overlap the merge; the receipt says what to do. The merge leaves a real merge commit, built from the trial tree and fast-forwarded to in the main checkout, which still refuses to overwrite local changes; the worktree fast-forwards afterwards.
-- `codex_worktree action=close` finishes: merge, move ignored files that exist only in the worktree (scan output, logs; `git worktree remove` deletes them) back to the same place in the main checkout, remove the links, `git worktree remove` (no `--force`), `git branch -d`. When the main checkout already holds a different copy there, nothing is overwritten and close stops with the list (`ignored_clash`). A directory ignored only by a file rule (such as `*.bin`) is linked whole. The plugin never runs `git worktree prune` and never discards changes for the user.
+- `codex_worktree action=close` checks the merge and delivers only authorized ignored outputs created by the job. An existing destination, an edited input copy or uncertain ownership leaves the worktree intact for review. Failed conflict-resolution jobs keep unrelated untracked files. The plugin never runs `git worktree prune`.
 
 ### Task lifecycle
 
@@ -1081,7 +1092,7 @@ Writers lock `cwd`; `workspace-write` also locks explicitly supplied `writable_r
 
 Each `wsl.exe` call is bounded: `start`/`cancel` 120 seconds, `status` its wait plus 60 seconds. One-second ticks avoid false timeouts after host sleep. Hung WSL returns `bridge_error`; query a known `job_id` before redispatching. Monitoring tolerates occasional transient bridge errors.
 
-Plugin settings `timeoutSeconds`, `idleTimeoutSeconds` and `retries` map to runner `--timeout`, `--idle-timeout` and `--retries`. Omitted, empty or null settings pass no flag and retain runner defaults of 3600 seconds per attempt, 600 idle seconds and two retries. Timeouts accept positive finite numbers, including fractions; retries accepts nonnegative integers (`0` disables retries). These are configuration settings only. Invalid setting types warn with the key and default only that entry. See the [configuration table](#配置).
+Plugin settings `timeoutSeconds`, `idleTimeoutSeconds` and `retries` map to runner `--timeout`, `--idle-timeout` and `--retries`. Omitted, empty or null settings retain the runner defaults. The initial attempt and up to two retries share 3600 seconds. Write-lock waits are timed separately. The idle timeout is 600 seconds. Timeouts accept positive finite numbers, including fractions. Retries accepts nonnegative integers (`0` disables retries). Invalid setting types warn with the key and default only that entry. See the [configuration table](#配置).
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -1109,7 +1120,7 @@ Plugin settings `timeoutSeconds`, `idleTimeoutSeconds` and `retries` map to runn
 | `handoverSuggestMessages` | `5000` | Flag a session for hand-over once it has more messages than this; 0 switches it off, together with `autoHandover`'s reminders, questions and automatic hand-overs. It is also `autoHandover`'s threshold |
 | `handoverContextTokens` | `0` | Also flag a session only when its last 20 requests include a successful model `compress` receipt or a successful native `compaction/end` event (bili preflight forced compression emits no host event and does not count) and each carried at least this many context tokens (input plus cache reads); `autoHandover` acts on it as usual, and a successor need not first grow by the message threshold. Meant for sessions that compression can no longer shrink, which may still have few messages; subagent sessions are not counted; 0 switches it off |
 | `acceptanceWarnAbove` | `8` | One reminder line on a new-work dispatch with more acceptance items than this (never blocks); 0 = off |
-| `continueFreshAboveTokens` | `100000` | A continuation without answers starts a fresh thread when the parent thread's last request exceeded this many input tokens; 0 = always resume |
+| `continueFreshAboveTokens` | `100000` | Start a fresh thread for ordinary continuations without answers above this input count. Zero disables size-based switching. |
 | `closeoutEvidence` | `independent` | What supports recording a criterion the report marked unmet as met when closing: `independent` sources, `planner` own non-copied evidence, `off` no check |
 | `acceptOpenEvidence` | `strict` | Accepting a flagged or `must_verify` item as open takes a mapped verification, a later round that still reports it open, or a real user reply after completion. `strict` accepts only verification or a user reply for `not_met`. `relaxed` accepts all three kinds and `off` disables the check. Items originally reported `met` are exempt. Jobs finished before the cutoff keep the old rules. |
 | `ownerDecisions` | `planner` | Editable in the settings panel. `planner` acts under standing authorization and escalates reserved `owner_only` items. `owner` uses the original confirmation flow governed by `plannerAnswers`. |
@@ -1158,6 +1169,10 @@ When the profile points at a different module path, status can show the single t
 
 ### Permissions
 
+Name concrete input files in the task or acceptance criteria. If a referenced file exists only in the original project directory, the planner receives the missing path before execution. Provide an authorized copy or wait for the input to reach the task baseline. This check does not copy files or compare same-name contents.
+
+Include Windows temporary output in the authorized scope and add `writable_roots` for directories outside a workspace sandbox. `dispatchConsistency` checks explicit loopback listener requirements against effective permissions and task restrictions. It never enables host or network access.
+
 The hand-off forbids scope expansion and changing acceptance scripts/criteria to pass. Conflicting requirements produce `blocked`. Scope accepts concrete paths, not globs; determine backup names before dispatch. For prohibited access/state changes, inspect scripts read-only before running and stop when conflicting or uncertain.
 
 Codex's read-only and `workspace-write` sandboxes block WSL interop, including Windows programs and Hyper-V commands; the planning agent runs Windows-only checks by default. With `allowHostAccess: true` (off by default), `host_access=true` uses `danger-full-access`: no sandbox, full machine access and Windows interoperability. Unrelated VMs, files and networking must remain untouched. `write=false` then relies only on prompts; the runner still uses writer locks, snapshots and resumable threads. Passing host access without enabling it is an error.
@@ -1180,7 +1195,9 @@ Rows/results start with a summary such as `completed · 12 met / 1 blocked · 3 
 
 The plugin rejects `needs_changes` when all criteria are `met`, no active blockers remain and there are no reported deviations or out-of-scope changes, without changing the verdict automatically; put defects in the audited prose or product in `notes` / conclusions, record the completed audit as `verified`, and mark real execution gaps as `not_met` / `blocked` or add a blocker with evidence.
 
-`codex_summary` groups actual threads, separating unthreaded jobs; default selection is the current session, with `cwd`/`thread_id` filters. It returns 10 groups per page by default; keep the same filters and `limit`, and pass `next_offset` as `offset` to continue. Group and round totals cover all matches. Top-level `error_kinds` and one rendered line count each error kind across all matching jobs, including separate rounds in the same thread, independent of the displayed page; no new filter is added. It shows files, open items and finished-round durations while keeping execution and verification separate, without claiming permanent project-wide correctness. Resumed usage is `usage_scope: "thread_total"`: take the latest cumulative value, never sum it repeatedly. Mixed/unknown accounting is marked; read-only retries after an actual Codex failure start fresh and omit that cumulative mark, while route-check failures preserve the resumed thread.
+`codex_summary` groups actual threads, separating unthreaded jobs; default selection is the current session, with `cwd`/`thread_id` filters. It returns 10 groups per page by default; keep the same filters and `limit`, and pass `next_offset` as `offset` to continue. Group and round totals cover all matches. Top-level `error_kinds` and one rendered line count each error kind across all matching jobs, including separate rounds in the same thread, independent of the displayed page; no new filter is added. It shows files, open items and finished-round durations while keeping execution and verification separate, without claiming permanent project-wide correctness.
+
+When Codex returns a cumulative counter on resume, `thread_usage` keeps that counter. `usage` with `usage_scope: "turn"` records the increment, or remains unknown if a reliable predecessor is missing or a counter decreased. `dispatch_stats` converts legacy `thread_total` rows before filtering by time. Read-only retries after an execution failure start fresh. Route-check failures preserve the resumed thread.
 
 ### Storage
 
@@ -1194,7 +1211,7 @@ Runner phases are atomically saved in the small `phase.json` file for direct sta
 
 Snapshots detect additions, modifications (including permissions) and deletions in `cwd` (`snapshot`). Successful full snapshots merge received outside events (`snapshot+codex_events`), retaining snapshot precedence inside. Permission/IO failures fall back to events instead of inferring deletion from incomplete scans. Events cover Codex's file-edit tools, not shell writes; extra directories are not scanned. Unreported host/Windows/VM changes require direct checks.
 
-Snapshots may catch other processes' writes, such as logs. Clearly unrelated files absent from Codex's own list need only an explanation. `ignoreChanges` uses Python `re` on relative `/`-separated paths; `(?P<log>^logs/)` works, JavaScript's `(?<log>^logs/)` does not. Invalid patterns are skipped with explicit `ignore_warnings` in results/output. Matches are removed before the 300-entry cap from lists, counts and scope checks. The hand-off explains that independently changing files are not grounds for `blocked`; explicit task requirements still apply.
+Snapshots may catch concurrent writes. Only files outside this job’s lock roots with a unique peer claim, matching timing and no local write evidence move to `files_changed_elsewhere` with `confirmed: true`. Check older claims separately. Unknown and self-authored changes remain in scope checks, including paths beyond the display limit. `ignoreChanges` uses Python `re` on relative `/`-separated paths; `(?P<log>^logs/)` works, JavaScript's `(?<log>^logs/)` does not. Invalid patterns are skipped with explicit `ignore_warnings` in results/output. Matches are removed before the 300-entry cap from lists, counts and scope checks. The hand-off explains that independently changing files are not grounds for `blocked`; explicit task requirements still apply.
 
 Trees exceeding the 20-second snapshot budget are remembered for seven days: snapshot supplied scope paths plus events elsewhere (`scope_snapshot+codex_events`), or events alone without scope (`codex_events`). Only actual budget exhaustion enters that cache; permission/IO failures fall back to events without marking the tree too large. `start` prunes finished `jobs`/`runs` with results saved over 30 days ago. Unfinished directories are pruned only when neither worker nor Codex remains and their latest internal/directory modification is over 30 days old; running/queued records remain regardless of directory age.
 
@@ -1230,7 +1247,7 @@ Since `0.9.100` a word-initial `#` is a bash comment (refused inside `$(...)`), 
 
 `executorPromptFile` (default `executor-prompt.md` next to the planner prompt) holds fixed requirements for Codex: its content, minus HTML comments, is appended after the execution constraints of every handoff, grants no permission and yields to the task, acceptance criteria and constraints on conflict. The control panel edits it, shows prompt lengths and backups, guarded workspaces, host access, unknown configuration keys and an environment check, adds timeout, retry, running-job and auto-resume settings, richer job rows with search and extra report artifacts, a Gemini write history, and session operations that go through the local request files.
 
-Requires Windows/WSL2, Codex CLI, Python 3.11+ in WSL, and DSH `>=0.2.1-rc.2 <0.3.0`. Install `github:xiaobaifly7/dsh-codex-conductor`; see [installation](#安装). Tests: `node --test test.mjs workflow.test.mjs runtime.test.mjs panel.test.mjs client-panel.test.mjs resume.test.mjs` and `python3 runner/test_codex_runner.py`; mocks need no DSH/real Codex. Platform/tool-specific cases skip when unavailable. CI runs both on Ubuntu/Windows with Node 22/Python 3.12.
+Requires Windows/WSL2, Codex CLI, Python 3.11+ in WSL, and DSH `>=0.2.1-rc.2 <0.3.0`. Install `github:xiaobaifly7/dsh-codex-conductor`. See [installation](#安装) and [test commands](#测试). Tests use mock model calls. Platform-specific cases skip when unavailable. CI runs on Ubuntu and Windows with Node 22 and Python 3.12.
 
 ## License
 

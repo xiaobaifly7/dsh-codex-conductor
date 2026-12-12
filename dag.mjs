@@ -198,18 +198,6 @@ export function getDescendants(dagOrNodes, nodeId) {
   return alg.preorder(g, [nodeId]).slice(1);
 }
 
-export function getPredecessors(dagOrNodes, nodeId) {
-  const nodes = Array.isArray(dagOrNodes) ? dagOrNodes : (dagOrNodes?.nodes ?? []);
-  const g = buildGraph(nodes);
-  return g.predecessors(nodeId) ?? [];
-}
-
-export function getSuccessors(dagOrNodes, nodeId) {
-  const nodes = Array.isArray(dagOrNodes) ? dagOrNodes : (dagOrNodes?.nodes ?? []);
-  const g = buildGraph(nodes);
-  return g.successors(nodeId) ?? [];
-}
-
 const ACTION_ALLOWED_KEYS = {
   submit: ['action', 'dag_id', 'title', 'max_concurrency', 'intent_id', 'nodes'],
   status: ['action', 'dag_id', 'verbose', 'node_ids'],
@@ -510,13 +498,6 @@ export function findNodeByJobId(dag, jobId) {
 export function findNodeByToken(dag, token) {
   if (!dag || !token) return null;
   return dag.nodes.find(n => n.dispatch_token === token) ?? null;
-}
-
-export function findNodeByLineage(dag, jobIds) {
-  if (!dag || !Array.isArray(jobIds) || !jobIds.length) return null;
-  const set = new Set(jobIds);
-  return dag.nodes.find(n => (n.active_job_id && set.has(n.active_job_id)) ||
-    (Array.isArray(n.job_history) && n.job_history.some(id => set.has(id)))) ?? null;
 }
 
 function isNodeReviewed(node) {
@@ -1001,6 +982,7 @@ export function applyResumeDag(dag, nodeIds = null, { now = Date.now() } = {}) {
   for (const node of targets) {
     if (node.state === 'ready' && node.retry_at) {
       delete node.retry_at;
+      delete node.quota_retry_engine;
       resumed.push(node.id);
       continue;
     }

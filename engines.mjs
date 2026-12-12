@@ -279,8 +279,9 @@ function poolCandidatesForModel(file, model, home, { modelCatalog, maxWaitMs = 0
         { accountReason },
         { code: 'GEMINI_QUOTA_5H', retryAt: Number.isFinite(earliestMs) ? earliestMs : null });
     }
+    const category = retryAt ? '（冷却中或额度不足）' : '';
     const when = retryAt ? `预计最早 ${new Date(retryAt).toISOString()} 恢复，届时再试` : '恢复时间未知，等账号状态变化后再试';
-    throw Object.assign(new Error(`${unavailable}：没有能用 ${model || 'Gemini'} 的账号（${[...reasons.values()].join('、')}）。${when}，不要原样重派。` +
+    throw Object.assign(new Error(`${unavailable}${category}：没有能用 ${model || 'Gemini'} 的账号（${[...reasons.values()].join('、')}）。${when}，不要原样重派。` +
       (home ? '请等待原账号恢复，或用 fresh: true 开新会话。' : '')),
       { code: 'NO_ACCOUNT', accountReason, retryAt });
   }

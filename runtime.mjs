@@ -4,7 +4,7 @@ import { closeSync, fsyncSync, openSync, readFileSync, renameSync, lstatSync, mk
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
-import { setTimeout as delay, setImmediate as yieldTurn } from 'node:timers/promises';
+import timers, { setImmediate as yieldTurn } from 'node:timers/promises';
 
 export const QUERY_TIMEOUT_MS = 10_000;
 
@@ -253,6 +253,8 @@ export function runtimeStatus({ moduleUrl, loadedIdentity = null, loadedFile, pr
     ...(profile_error ? { profile_error_status } : {}), active_tasks: activeTasks, state, can_reload };
 }
 
+export const AUTO_VERIFY_MODES = ['off', 'flagged'];
+export const AUTO_VERIFY_DEFAULTS = { mode: 'flagged', riskTier: true, riskTierSample: 0.34 };
 export const REPEAT_FAILURE_DEFAULTS = { enabled: true, minSeconds: 60, failures: 2, windowHours: 24 };
 export function validRepeatFailureField(key, value) {
   if (!Object.hasOwn(REPEAT_FAILURE_DEFAULTS, key)) return false;
@@ -263,7 +265,7 @@ export function validRepeatFailureField(key, value) {
 const settingLabels = { model: 'Codex 模型', effort: '执行时的思考程度', readOnlyEffort: '只读任务的思考程度',
   serviceTier: '速度档', plannerAnswers: '自动回答 Codex 的问题', lockTimeoutSeconds: '等待其他任务写完的秒数',
   maxStorageMb: '任务记录上限', plannerReads: '规划端读取范围', gemini: 'Gemini 设置',
-  timeoutSeconds: '每次尝试的总超时秒数', idleTimeoutSeconds: '空闲超时秒数', retries: '自动重试次数',
+  timeoutSeconds: '任务总超时秒数', idleTimeoutSeconds: '空闲超时秒数', retries: '自动重试次数',
   maxRunningJobs: '同时运行的任务数上限', autoResume: '重启后自动续接', maxSessionJobs: '每个会话的任务数上限', handoverSuggestMessages: '建议交接的消息数', handoverContextTokens: '建议交接的上下文地板', acceptanceWarnAbove: '验收标准条数提醒', continueFreshAboveTokens: '续接开新线程的阈值', closeoutEvidence: '结案依据要求',
   maxSessionTokens: '每个会话的用量上限', jobDiff: '记录每单的改动', closeoutGuard: '未收尾时拒绝开新任务', toolPolicy: '工具放行方式', allowTools: '白名单工具',
   acceptOpenEvidence: '接受未完成项的依据',
@@ -306,7 +308,7 @@ export function validatePanelSettings(value, geminiConfigured = false) {
     else if (key === 'closeoutEvidence') valid = ['independent', 'planner', 'off'].includes(v);
     else if (key === 'acceptOpenEvidence') valid = ['strict', 'relaxed', 'off'].includes(v);
     else if (key === 'ownerDecisions') valid = ['planner', 'owner'].includes(v);
-    else if (key === 'autoVerify') valid = ['off', 'flagged'].includes(v);
+    else if (key === 'autoVerify') valid = AUTO_VERIFY_MODES.includes(v);
     else if (key === 'taskBriefGuard') valid = ['block', 'warn', 'off'].includes(v);
     else if (key === 'effortOverride') valid = ['planner', 'raise-only-listed', 'config'].includes(v);
     else if (['jobDiff', 'closeoutGuard', 'crossEngineVerify', 'geminiFallback', 'lockEngine'].includes(key)) valid = typeof v === 'boolean';
@@ -377,12 +379,13 @@ function settingsEdits(profile, changes) {
   validatePanelSettings(changes, gemini.length === 1 && new RegExp('^' + fieldPad + 'gemini:[ \\t]*(?:#.*)?$').test(gemini[0].text));
   let additions = '';
   for (const [key, value] of Object.entries(changes)) {
-    if (key === 'gemini' || key === 'autoResume' || key === 'repeatFailureGuard') {
-      const parents = children.filter((line) => line.text.startsWith(fieldPad + key + ':'));
-      if (parents.length > 1) throw new Error(`${key} 配置重复，未保存`);
-      if (!parents.length) { additions += fresh(key, value, fieldPad); continue; }
-      const parent = parents[0];
-      if (!new RegExp('^' + fieldPad + key + ':[ \\t]*(?:#.*)?$').test(parent.text)) throw new Error(`${key} 必须使用分行 YAML，未保存`);
+    const hits = children.filter((line) => line.text.startsWith(fieldPad + key + ':'));
+    if (hits.length > 1) throw new Error(`${key} 配置重复，未保存`);
+    const parent = hits[0];
+    const block = parent && /^[ \t]*(?:#.*)?$/.test(parent.text.slice((fieldPad + key + ':').length));
+    if (key === 'gemini' || key === 'autoResume' || key === 'repeatFailureGuard' || (key === 'autoVerify' && block)) {
+      if (!parent) { additions += fresh(key, value, fieldPad); continue; }
+      if (!block) throw new Error(`${key} 必须使用分行 YAML，未保存`);
       const nested = [];
       for (const line of children.slice(children.indexOf(parent) + 1)) {
         if (line.text.search(/\S/) <= fieldPad.length) break;
@@ -390,7 +393,7 @@ function settingsEdits(profile, changes) {
       }
       const nestedPad = /^ */.exec(nested[0]?.text ?? '')[0] || fieldPad + '  ';
       let added = '';
-      for (const [k, item] of Object.entries(value)) {
+      for (const [k, item] of Object.entries(key === 'autoVerify' ? { mode: value } : value)) {
         const hits = nested.filter((line) => line.text.startsWith(nestedPad + k + ':'));
         if (hits.length > 1) throw new Error(`${key}.${k} 配置重复，未保存`);
         if (hits.length) replace(hits[0], k, nestedPad, item);
@@ -399,14 +402,11 @@ function settingsEdits(profile, changes) {
       if (added) insert(endOfLine(parent), added);
       continue;
     }
-    const hits = children.filter((line) => line.text.startsWith(fieldPad + key + ':'));
-    if (hits.length > 1) throw new Error(`${key} 配置重复，未保存`);
-    if (hits.length && (Array.isArray(value) || Object.hasOwn(listSettings, key))) {
+    if (parent && (Array.isArray(value) || Object.hasOwn(listSettings, key))) {
       // shortcut: the whole list is rewritten, so comments inside it are dropped; a flow list must fit on its own line.
-      const parent = hits[0];
       const rest = parent.text.slice((fieldPad + key + ':').length);
       const items = [];
-      if (/^[ \t]*(?:#.*)?$/.test(rest)) {
+      if (block) {
         for (const line of children.slice(children.indexOf(parent) + 1)) {
           const depth = line.text.search(/\S/);
           if (depth < fieldPad.length || (depth === fieldPad.length && !/^-(?:[ \t]|$)/.test(line.text.slice(depth)))) break;
@@ -417,11 +417,11 @@ function settingsEdits(profile, changes) {
       }
       const end = endOfLine(items.at(-1) ?? parent);
       edits.push([{ start: parent.start, length: end - parent.start, render: () => fresh(key, value, fieldPad).slice(newline.length) }, null]);
-    } else if (hits.length) {
-      if (key === 'taskBriefGuard' && /^[ \t]*(?:#.*)?$/.test(hits[0].text.slice((fieldPad + key + ':').length))) {
+    } else if (parent) {
+      if (key === 'taskBriefGuard' && block) {
         throw new Error(`不支持 ${key} 的 YAML 写法，未保存`);
       }
-      replace(hits[0], key, fieldPad, value);
+      replace(parent, key, fieldPad, value);
     }
     else additions += fresh(key, value, fieldPad);
   }
@@ -493,7 +493,7 @@ export async function waitForRuntimeLoad({ loadedFile, expectedModule, timeoutMs
     if (confirmed || remaining <= 0) {
       return { confirmed, timed_out: !confirmed, expected_module: expectedModule, loaded, error };
     }
-    await delay(Math.min(50, remaining), undefined, { signal });
+    await timers.setTimeout(Math.min(50, remaining), undefined, { signal });
   }
 }
 
@@ -623,7 +623,7 @@ export function registerRuntimeTool({ ctx, conductor, moduleUrl, loadedIdentity,
         // Submit synchronously after the final session check: another turn must not start in an await gap.
         if (!busy(observed, generation)) return apply(observed);
         progress?.(`等待 ${observed.active_tasks} 个 Codex 任务结束；等 ${observed.active_sessions} 个会话的当前一轮结束（最多再等 ${Math.ceil((deadline - Date.now()) / 1000)} 秒）`);
-        await delay(Math.min(5000, deadline - Date.now()), undefined, { signal });
+        await timers.setTimeout(Math.min(5000, deadline - Date.now()), undefined, { signal });
         const active = await activeCount(signal);
         observed = snapshot(active.count);
         generation = active.generation;

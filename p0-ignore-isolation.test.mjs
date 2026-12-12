@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
+  symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { recycleJobWorktree, syncIgnored } from './worktree.mjs';
+
+const git = (dir, ...args) => execFileSync(process.platform === 'win32' ? 'git.exe' : 'git',
+  ['-C', dir, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' }).trim();
+const read = file => readFileSync(file, 'utf8');
+function put(root, rel, content) {
+  const file = path.join(root, rel);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, content);
+  return file;
+}
+
+function fixture(context) {
+  const base = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'p0-ignore-')));
+  context.after(() => rmSync(base, { recursive: true, force: true }));
+  const repo = path.join(base, 'repo');
+  const slot = path.join(base, 'slot');
+  put(repo, '.gitignore', '*.tmp\ndata/\nnode_modules/\n');
+  put(repo, 'src/tracked.txt', 'tracked');
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'add', '.gitignore', 'src/tracked.txt');
+  git(repo, 'commit', '-qm', 'fixture');
+  git(repo, 'worktree', 'add', '-q', '--detach', slot);
+  return { base, repo, slot };
+}
+
+test('P0 #10 scoped edits and new files never reach the originals through syncIgnored', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, '旧稿.tmp', 'original');
+  const other = put(repo, '范围外.tmp', 'outside');
+  const synced = await syncIgnored(repo, slot, [], { scope: ['旧稿.tmp', '新稿.tmp'] });
+  assert.equal(read(path.join(slot, '旧稿.tmp')), 'original');
+  put(slot, '旧稿.tmp', 'edit');
+  put(slot, '新稿.tmp', 'new');
+  put(slot, '范围外.tmp', 'outside edit');
+  assert.deepEqual([read(original), read(other), existsSync(path.join(repo, '新稿.tmp'))], ['original', 'outside', false]);
+  assert.deepEqual(synced.copyPaths, ['旧稿.tmp']);
+  assert.equal(synced.hardlinks, 0);
+});
+
+test('P0 #10 a cold slot does not expose ignored material without requested inputs', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, '旧稿.tmp', 'original');
+  put(repo, 'node_modules/dep/index.js', 'dependency');
+  put(repo, 'data/deep/item.txt', 'ignored');
+  const synced = await syncIgnored(repo, slot);
+  put(slot, '旧稿.tmp', 'write');
+  assert.equal(read(original), 'original');
+  assert.equal(existsSync(path.join(slot, 'node_modules')), false);
+  assert.equal(existsSync(path.join(slot, 'data')), false);
+  assert.deepEqual([synced.links, synced.copyPaths], [[], []]);
+});
+
+test('P0 #10 legacy hardlinks are detached even outside scope and local output stays local', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, 'src/旧稿.tmp', 'original');
+  const other = put(repo, 'other.tmp', 'other');
+  linkSync(original, path.join(slot, 'src/旧稿.tmp'));
+  linkSync(other, path.join(slot, 'other.tmp'));
+  put(slot, 'src/result.tmp', 'previous job');
+  const synced = await syncIgnored(repo, slot, [], { cwd: path.join(slot, 'src'), scope: ['旧稿.tmp'] });
+  assert.equal(read(path.join(slot, 'src/旧稿.tmp')), 'original');
+  put(slot, 'src/旧稿.tmp', 'edit');
+  put(slot, 'other.tmp', 'outside');
+  assert.deepEqual([read(original), read(other)], ['original', 'other']);
+  assert.equal(read(path.join(slot, 'src/result.tmp')), 'previous job');
+  assert.deepEqual(synced.copyPaths, ['src/旧稿.tmp']);
+});
+
+test('P0 #10 old junctions from both records are detached and only requested leaves are copied', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, 'data/输入.txt', 'input');
+  put(repo, 'data/private.txt', 'unrequested');
+  put(repo, 'node_modules/package/wanted.js', 'dependency');
+  for (let index = 0; index < 128; index++) put(repo, `node_modules/unused/${index}.js`, 'unused');
+  for (const dir of ['data', 'node_modules']) symlinkSync(path.join(repo, dir), path.join(slot, dir), 'junction');
+  const exclude = path.join(git(slot, 'rev-parse', '--absolute-git-dir'), 'conversation-links.exclude');
+  writeFileSync(exclude, '/node_modules\n');
+  const synced = await syncIgnored(repo, slot, ['data'], {
+    scope: ['data/'], inputPaths: [path.join(repo, 'data/输入.txt'), 'node_modules/package/wanted.js'],
+  });
+  assert.equal(read(path.join(slot, 'data/输入.txt')), 'input');
+  put(slot, 'data/输入.txt', 'edit');
+  put(slot, 'data/out.txt', 'result');
+  assert.deepEqual([read(original), existsSync(path.join(repo, 'data/out.txt'))], ['input', false]);
+  assert.equal(read(path.join(slot, 'node_modules/package/wanted.js')), 'dependency');
+  assert.equal(existsSync(path.join(slot, 'node_modules/unused')), false);
+  assert.equal(existsSync(path.join(slot, 'data/private.txt')), false);
+  assert.deepEqual([synced.links, read(exclude)], [[], '']);
+  assert.deepEqual(synced.copyPaths, ['data/输入.txt', 'node_modules/package/wanted.js']);
+});
+
+test('P0 #10 repeat sync preserves edits, prior copy identity and unrelated slot files', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, 'input.tmp', 'initial');
+  put(repo, 'conflict.tmp', 'home');
+  put(slot, 'conflict.tmp', 'local');
+  const first = await syncIgnored(repo, slot, [], { inputPaths: ['input.tmp'] });
+  put(slot, 'input.tmp', 'edited');
+  assert.equal(read(original), 'initial');
+  unlinkSync(original);
+  put(slot, 'new.tmp', 'output');
+  put(repo, 'second.tmp', 'second');
+  const again = await syncIgnored(repo, slot, first.links, {
+    copyPaths: first.copyPaths, inputPaths: ['input.tmp', 'second.tmp', 'conflict.tmp'],
+  });
+  assert.deepEqual(again.copyPaths, ['input.tmp', 'second.tmp']);
+  assert.deepEqual(['input.tmp', 'new.tmp', 'conflict.tmp', 'second.tmp'].map(rel => read(path.join(slot, rel))),
+    ['edited', 'output', 'local', 'second']);
+  assert.equal(existsSync(original), false);
+});
+
+test('P0 #10 an unowned parent junction blocks sync without touching its target or the link', async context => {
+  const { base, repo, slot } = fixture(context);
+  const elsewhere = path.join(base, 'elsewhere');
+  put(elsewhere, 'keep.txt', 'safe');
+  put(repo, 'nested/draft.tmp', 'original');
+  symlinkSync(elsewhere, path.join(slot, 'nested'), 'junction');
+  await assert.rejects(syncIgnored(repo, slot, [], { scope: ['nested/draft.tmp'] }), /nested/);
+  assert.equal(existsSync(path.join(elsewhere, 'draft.tmp')), false);
+  assert.equal(read(path.join(elsewhere, 'keep.txt')), 'safe');
+  assert.ok(lstatSync(path.join(slot, 'nested')).isSymbolicLink());
+});
+
+test('P0 #10 an untracked hardlink outside ignore rules cannot be claimed as a legacy link', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, 'src/manual.txt', 'user');
+  const manual = path.join(slot, 'src/manual.txt');
+  linkSync(original, manual);
+  await assert.rejects(syncIgnored(repo, slot), /manual\.txt/);
+  assert.equal(lstatSync(manual, { bigint: true }).ino, lstatSync(original, { bigint: true }).ino);
+  assert.equal(read(original), 'user');
+});
+
+test('P0 #10 stale metadata cannot authorize detaching a tracked link', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, 'data/keep.txt', 'user');
+  const target = path.join(slot, 'data');
+  symlinkSync(path.join(repo, 'data'), target, 'junction');
+  const blob = git(slot, 'hash-object', '-w', 'src/tracked.txt');
+  git(slot, 'update-index', '--add', '--cacheinfo', `120000,${blob},data`);
+  git(slot, 'commit', '-qm', 'tracked link');
+  await assert.rejects(syncIgnored(repo, slot, ['data'], { logger: { warn() {} } }), /data/);
+  assert.ok(lstatSync(target).isSymbolicLink());
+  assert.equal(read(original), 'user');
+});
+
+test('P0 #10 a new scoped file in an existing ignored directory is delivered only at recycle', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, 'data/keep.txt', 'keep');
+  const input = put(repo, 'input.tmp', 'input');
+  const scope = ['data/report.txt'];
+  const { copyPaths } = await syncIgnored(repo, slot, [], { inputPaths: ['input.tmp'], scope });
+  assert.equal(read(path.join(slot, 'input.tmp')), 'input');
+  writeFileSync(path.join(slot, 'data/report.txt'), 'report');
+  assert.equal(existsSync(path.join(repo, 'data/report.txt')), false);
+  const result = await recycleJobWorktree({
+    repo, slotPath: slot, convBranch: 'main', cwd: slot, scope, deliveryPaths: scope, copyPaths, remove: true,
+  });
+  assert.deepEqual([result.status, result.moved_back], ['removed', 1]);
+  assert.deepEqual([read(input), read(original), read(path.join(repo, 'data/report.txt'))], ['input', 'keep', 'report']);
+});
+
+test('P0 #10 a reported out-of-scope file stays in the slot without creating a home file', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, 'data/keep.txt', 'keep');
+  const scope = ['data/report.txt'];
+  const { copyPaths } = await syncIgnored(repo, slot, [], { inputPaths: ['data/keep.txt'], scope });
+  const outside = put(slot, 'data/outside.txt', 'outside');
+  const result = await recycleJobWorktree({
+    repo, slotPath: slot, convBranch: 'main', cwd: slot, scope, deliveryPaths: ['data/outside.txt'], copyPaths, remove: true,
+  });
+  assert.equal(existsSync(path.join(repo, 'data/outside.txt')), false);
+  assert.equal(result.status, 'retained');
+  assert.deepEqual([read(original), read(outside)], ['keep', 'outside']);
+});
+
+test('P0 #10 an ignored working directory remains private when scope only names a sibling', async context => {
+  const { repo, slot } = fixture(context);
+  const original = put(repo, 'data/own/keep.txt', 'private');
+  const cwd = path.join(slot, 'data/own');
+  const synced = await syncIgnored(repo, slot, [], { cwd, scope: ['../other/report.txt'] });
+  writeFileSync(path.join(cwd, 'keep.txt'), 'edit');
+  assert.equal(read(original), 'private');
+  assert.deepEqual(synced.copyPaths, []);
+});
