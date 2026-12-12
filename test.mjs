@@ -30,6 +30,9 @@ test('entry reload queries re-evaluate helper modules', async () => {
   globalThis[traceKey] = [];
   try {
     writeFileSync(path.join(dir, 'index.mjs'), readFileSync(new URL('./index.mjs', import.meta.url)));
+    for (const file of ['job-scope.mjs', 'runner-bridge.mjs', 'closeout-stats.mjs', 'settings.mjs', 'task-prompts.mjs', 'dispatch-validation.mjs', 'receipts.mjs']) {
+      writeFileSync(path.join(dir, file), readFileSync(new URL(`./${file}`, import.meta.url)));
+    }
     writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
     for (const version of ['old', 'new']) {
       writeFileSync(path.join(dir, 'workflow.mjs'),

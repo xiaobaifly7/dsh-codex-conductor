@@ -12,6 +12,13 @@
   },
   "files": [
     "index.mjs",
+    "job-scope.mjs",
+    "runner-bridge.mjs",
+    "closeout-stats.mjs",
+    "settings.mjs",
+    "task-prompts.mjs",
+    "dispatch-validation.mjs",
+    "receipts.mjs",
     "dispatch-gate.mjs",
     "guard.mjs",
     "workflow.mjs",
