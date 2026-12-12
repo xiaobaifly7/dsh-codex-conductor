@@ -59,7 +59,6 @@ export function configureRawFs(override = null) {
 const rawExistsSync = (...args) => rawFs.existsSync(...args);
 const rawLstatSync = (...args) => rawFs.lstatSync(...args);
 const rawMkdirSync = (...args) => rawFs.mkdirSync(...args);
-const rawReaddirSync = (...args) => rawFs.readdirSync(...args);
 const rawReadFileSync = (...args) => rawFs.readFileSync(...args);
 const rawReadlinkSync = (...args) => rawFs.readlinkSync(...args);
 const rawRealpathSync = (...args) => rawFs.realpathSync(...args);
@@ -116,7 +115,26 @@ async function git(dir, args, options) {
 }
 
 const entries = (text) => text.split('\0').filter(Boolean);
-const inside = (rel, dirs) => dirs.some(dir => rel.startsWith(`${dir}/`));
+export function skipIgnoredPath(rel, linked, dirs = linked) {
+  if (linked.has(rel)) return true;
+  for (let slash = rel.indexOf('/'); slash !== -1; slash = rel.indexOf('/', slash + 1)) {
+    if (dirs.has(rel.slice(0, slash))) return true;
+  }
+  return false;
+}
+
+function hasListedChild(sorted, rel) {
+  const prefix = `${rel}/`;
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (sorted[middle] < prefix) low = middle + 1;
+    else high = middle;
+  }
+  return sorted[low]?.startsWith(prefix) ?? false;
+}
+
 const cleanRel = (p) => String(p || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
 const relKey = (p) => (process.platform === 'win32' ? cleanRel(p).toLowerCase() : cleanRel(p));
 
@@ -1697,7 +1715,7 @@ function recycleOwnership({ deliveryPaths, preservedUntracked, copyPaths, allowe
 // 不跑 git worktree prune：在 Windows 上 prune 会把 WSL 那边建的 worktree 登记一起删掉。
 // git worktree remove 会把 worktree 里被忽略的文件一起删掉（实测）。对话在 worktree 里新产出的忽略文件（扫描结果、日志等）
 // 收尾前移回原目录同一位置；原目录那里已有另一份时不覆盖，整个收尾停下来交给用户。
-async function keepIgnored(entry, { ownership, rawFsDegradedOverride = rawFsDegraded, logger = console, lstatFn = rawLstatSync, readdirFn = rawReaddirSync } = {}) {
+async function keepIgnored(entry, { ownership, rawFsDegradedOverride = rawFsDegraded, logger = console, lstatFn = rawLstatSync, readdirFn = readdir } = {}) {
   const listed = entries(await git(entry.path, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', ...(ownership ? [] : ['--directory'])], { timeout: 600_000 }));
   const linked = new Set(entry.links ?? []);
   const moves = [];
@@ -1710,31 +1728,41 @@ async function keepIgnored(entry, { ownership, rawFsDegradedOverride = rawFsDegr
     listed.push(...visible.filter(rel => Object.hasOwn(baselines, rel)));
   }
   const all = listed.map(item => item.replace(/\/$/, '')).sort();
-  const skip = [...linked];
+  const skip = new Set(linked);
+  const yieldBudget = { filesSinceYield: 0, bytesSinceYield: 0 };
   if (ownership?.preserved.size) {
-    const dirty = all.filter(rel => ownership.preserved.has(relKey(rel)) && !Object.hasOwn(baselines, rel));
+    const dirty = [];
+    for (const rel of all) {
+      await maybeYieldBudget(yieldBudget, 1);
+      if (ownership.preserved.has(relKey(rel)) && !Object.hasOwn(baselines, rel)) dirty.push(rel);
+    }
     if (dirty.length) return { dirty };
   }
   if (rawFsDegradedOverride) {
-    const affected = all.filter(rel => !linked.has(rel) && !inside(rel, skip));
+    const affected = [];
+    for (const rel of all) {
+      await maybeYieldBudget(yieldBudget, 1);
+      if (!skipIgnoredPath(rel, linked)) affected.push(rel);
+    }
     const warnMsg = `[codex-conductor] Electron 环境下 original-fs 不可用${rawFsDegradedReason ? `（${rawFsDegradedReason}）` : ''}，` +
       `跳过被忽略文件搬移并按 ignored_clash 保留工作区 ${entry.path}。`;
     if (logger?.warn) logger.warn(warnMsg);
     else console.warn(warnMsg);
     return { clashes: affected.length ? affected : ['original-fs-unavailable'], degraded: true };
   }
-  const inspectCollapsedDir = (dirRel) => {
+  const inspectCollapsedDir = async (dirRel) => {
     const dirAt = path.join(entry.path, ...dirRel.split('/'));
     let names;
     try {
-      names = readdirFn(dirAt);
+      names = await readdirFn(dirAt);
     } catch {
       clashes.push(dirRel);
       return;
     }
     for (const name of names) {
+      await maybeYieldBudget(yieldBudget, 1);
       const childRel = `${dirRel}/${name}`;
-      if (linked.has(childRel) || inside(childRel, skip)) continue;
+      if (skipIgnoredPath(childRel, linked, skip)) continue;
       const childAt = path.join(entry.path, ...childRel.split('/'));
       const childHome = path.join(entry.repo, ...childRel.split('/'));
       let cMine;
@@ -1743,21 +1771,22 @@ async function keepIgnored(entry, { ownership, rawFsDegradedOverride = rawFsDegr
       let cTheirs;
       try { cTheirs = lstatFn(childHome, { bigint: true }); } catch (error) {
         if (error.code !== 'ENOENT') { clashes.push(childRel); continue; }
-        moves.push({ rel: childRel, at: childAt, home: childHome, directory: cMine.isDirectory() });
-        skip.push(childRel);
+        moves.push({ rel: childRel, at: childAt, home: childHome, expected: cMine });
+        skip.add(childRel);
         continue;
       }
       if (isSameHardlink(cMine, cTheirs)) continue;
       if (cMine.isDirectory() && cTheirs.isDirectory()) {
-        inspectCollapsedDir(childRel);
+        await inspectCollapsedDir(childRel);
         continue;
       }
       clashes.push(childRel);
     }
   };
   for (const rel of all) {
+    await maybeYieldBudget(yieldBudget, 1);
     // 联接里的东西本来就在原目录；整个移走的目录，里面的不再单独处理。
-    if (linked.has(rel) || inside(rel, skip)) continue;
+    if (skipIgnoredPath(rel, linked, skip)) continue;
     const at = path.join(entry.path, ...rel.split('/'));
     const home = path.join(entry.repo, ...rel.split('/'));
     if (ownership) {
@@ -1778,8 +1807,8 @@ async function keepIgnored(entry, { ownership, rawFsDegradedOverride = rawFsDegr
     try { theirs = lstatFn(home, { bigint: true }); } catch (error) {
       if (error.code !== 'ENOENT') { clashes.push(rel); continue; }
       if (ownership && !ownership.deliver(rel)) { unowned.push(rel); continue; }
-      moves.push({ rel, at, home, directory: mine.isDirectory() });
-      if (mine.isDirectory()) skip.push(rel);
+      moves.push({ rel, at, home, expected: mine });
+      if (mine.isDirectory()) skip.add(rel);
       continue;
     }
     if (Object.hasOwn(baselines, rel)) {
@@ -1790,27 +1819,32 @@ async function keepIgnored(entry, { ownership, rawFsDegradedOverride = rawFsDegr
     // 开 worktree 时建的硬链接没被替换过，原目录就是同一份（dev/ino 为 0n 时视为确认不了，按冲突处理）。
     if (isSameHardlink(mine, theirs)) continue;
     if (copied && theirs.isFile() && mine.size === theirs.size) {
-      copies.push({ rel, at, home });
+      copies.push({ rel, at, home, expected: mine, expectedHome: theirs });
       continue;
     }
     // 两边都是目录：git 已列出内部文件时跳过目录由子项逐个处理；被 --directory 折叠时递归核对每个子文件硬链接。
     if (mine.isDirectory() && theirs.isDirectory()) {
-      if (all.some(other => other.startsWith(`${rel}/`))) continue;
-      inspectCollapsedDir(rel);
+      if (hasListedChild(all, rel)) continue;
+      await inspectCollapsedDir(rel);
       continue;
     }
     clashes.push(rel);
   }
   if (clashes.length) return { clashes };
   for (const { rel, at, home } of copies) {
-    const compared = await filesByteEqual(at, home);
+    const compared = await filesByteEqual(at, home, { yieldBudget });
     if (!compared.ok || !compared.equal) return { clashes: [rel] };
   }
-  for (const { rel, at, home, directory } of moves) {
+  for (const { rel, at, home, expected } of moves) {
     try {
+      const current = rawLstatSync(at, { bigint: true, throwIfNoEntry: false });
+      if (!current || current.isSymbolicLink() || current.dev !== expected.dev || current.ino !== expected.ino ||
+          current.size !== expected.size || current.mtimeNs !== expected.mtimeNs) return { clashes: [rel] };
+      const directory = current.isDirectory();
       if (ownership) {
         if (!ignoredPathStat(entry.path, rel)?.isFile() || ignoredPathStat(entry.repo, rel, true)) return { clashes: [rel] };
       } else {
+        if (rawLstatSync(home, { throwIfNoEntry: false })) return { clashes: [rel] };
         rawMkdirSync(path.dirname(home), { recursive: true });
       }
       try {
@@ -1831,9 +1865,8 @@ async function keepIgnored(entry, { ownership, rawFsDegradedOverride = rawFsDegr
   }
   const verifier = copies.length && createSlotHardlinkVerifier({ slotPath: entry.path });
   for (const item of copies) {
-    if (item.expected && (!verifier.ok || !verifier.verifyUnchangedSlotFile({ ...item, homePath: item.home }).ok)) {
-      return { clashes: [item.rel] };
-    }
+    const checked = verifier.ok && verifier.verifyUnchangedSlotFile({ ...item, homePath: item.home });
+    if (!checked.ok || checked.missing) return { clashes: [item.rel] };
     try { await unlink(item.at); } catch { return { clashes: [item.rel] }; }
   }
   return { moved: moves.map(item => item.rel), ...(unowned.length ? { clashes: unowned } : {}) };
@@ -1863,6 +1896,7 @@ async function preUnlinkIgnoredHardlinks({
   }
   if (!listedIgnored.stdout) return { ok: true };
   const linkedSet = new Set(allLinks);
+  const yieldBudget = { filesSinceYield: 0, bytesSinceYield: 0 };
   const ignoredRels = entries(listedIgnored.stdout).map(item => cleanRel(item)).filter(Boolean);
   const verifier = createSlotHardlinkVerifier({ slotPath: worktreePath, _rawFs });
   if (!verifier.ok) {
@@ -1872,7 +1906,8 @@ async function preUnlinkIgnoredHardlinks({
     };
   }
   for (const rel of ignoredRels) {
-    if (linkedSet.has(rel) || inside(rel, allLinks)) continue;
+    await maybeYieldBudget(yieldBudget, 1);
+    if (skipIgnoredPath(rel, linkedSet)) continue;
     const at = path.join(worktreePath, ...rel.split('/'));
     const home = path.join(repo, ...rel.split('/'));
     const initial = verifier.verifyHardlinkFile({ rel, at, homePath: home });
@@ -2017,7 +2052,7 @@ export async function closeWorktree(entry, {
         rawFsDegradedOverride: _rawFsDegraded,
         logger: _logger,
         lstatFn: (p, opts) => _rawFs.lstatSync(p, opts),
-        readdirFn: (p, opts) => _rawFs.readdirSync(p, opts),
+        readdirFn: _rawFs === rawFs ? readdir : dir => _rawFs.readdirSync(dir),
       },
     );
     if (dirty) return { status: 'blocked', reason: 'worktree_dirty', files: dirty, count: dirty.length };
@@ -3576,7 +3611,7 @@ export async function recycleJobWorktree({
         rawFsDegradedOverride: _rawFsDegraded ?? rawFsDegraded,
         logger: _logger ?? console,
         lstatFn: _lstatSync ?? rawLstatSync,
-        readdirFn: _readdirSync ?? rawReaddirSync,
+        readdirFn: _readdirSync ?? readdir,
       },
     );
     if (kept.dirty) return { status: 'retained', reason: 'dirty', count: kept.dirty.length, files: kept.dirty.slice(0, 20) };
