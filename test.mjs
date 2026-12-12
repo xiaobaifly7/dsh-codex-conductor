@@ -1306,7 +1306,7 @@ test('Test-PsSyntax.ps1 reports parse results and exit codes', { skip: pwshMissi
 });
 
 // 用假的 runner 和假的 jobs 服务装上插件；后台循环的 `status --wait 20` 由测试逐个应答
-function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGemini, plugin = apply, services = {} } = {}) {
+function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGemini, plugin = apply, services = {}, disposers, info } = {}) {
   const tools = {};
   const handlers = {};
   const calls = [];
@@ -1346,7 +1346,8 @@ function harness({ config = {}, jobs, agents, sessionQuery, get = true, launchGe
   // 插件注册了两个 agent/pre-step 中间件：按注册顺序串起来，先注册的在外层；其他事件仍只保留最后一个处理函数。
   const ctx = { tools: { register: (t) => { tools[t.name] = t; }, guard: (g) => guards.push(g) },
     on: (ev, fn) => { const outer = ev === 'agent/pre-step' && handlers[ev]; handlers[ev] = outer ? (arg, next) => outer(arg, (...rest) => fn(arg, next, ...rest)) : fn; },
-    logger: { warn: (text) => warnings.push(text) },
+    logger: { warn: (text) => warnings.push(text), info },
+    ...(disposers && { effect(setup) { const dispose = setup(); if (dispose) disposers.push(dispose); } }),
     ...(get ? { get: (key) => ({ jobs, agents, sessionQuery, ...services })[key] } : {}) };
   // 收尾护栏会多一次 list 调用；只有专门测它的用例才打开。
   plugin(ctx, { workspaces: ['F:\\work\\项目'], closeoutGuard: false, autoVerify: 'off', continueFreshAboveTokens: 0, ...pluginConfig }, run, launchGemini);
@@ -2064,9 +2065,8 @@ test('plannerAnswers skips scope history preflight for a new write task', async 
   const value = await h.tools.codex_run.execute({ ...RUN, cwd: source.cwd, scope: ['src', 'extra.csv'], write: true },
     { agent: agentAt('/work/current') });
   assert.equal(value.job_id, 'NEXT');
-  // 第一次 list 是写单派出前查运行中的核验。
   assert.deepEqual(h.calls.map(argv => argv[0]), ['repeat-guard', 'list', 'list', 'start']);
-  assert.ok(h.calls[1].includes('--status') && h.calls[2].includes('--task-key'));
+  assert.ok(h.calls[1].includes('--task-key') && h.calls[2].includes('--status'));
   assert.ok(!h.calls.some(argv => argv.includes('--scope-conflicts')));
 });
 
@@ -5568,7 +5568,7 @@ test('pending tasks with explicitly null scope retain unrestricted dispatch sema
     const value = await h.tools.codex_run.execute({ ...RUN, scope, write: true }, { agent: agentAt(prior.cwd) });
     assert.equal(value.job_id, 'J');
     assert.deepEqual(h.calls.map(argv => argv[0]), ['list', 'repeat-guard', 'list', 'list', 'start']);
-    assert.ok(h.calls[2].includes('--status') && h.calls[3].includes('--task-key'));
+    assert.ok(h.calls[2].includes('--task-key') && h.calls[3].includes('--status'));
   }
 });
 
@@ -8876,6 +8876,440 @@ function autoVerifyFixture(t) {
 }
 
 const settleAutoVerify = async () => { for (let i = 0; i < 12; i++) await tick(); };
+
+function reloadFixture(t) {
+  const fixture = autoVerifyFixture(t);
+  const marker = path.join(fixture.state, 'auto-verify-since.json');
+  const pending = () => JSON.parse(readFileSync(marker, 'utf8')).pending ?? [];
+  const disposers = [];
+  const unload = () => disposers.splice(0).forEach(dispose => dispose());
+  t.after(unload);
+  const jobs = fakeJobs();
+  const load = (config, service = jobs, barrier) => fixture.load(config, { jobs: service, disposers }, barrier);
+  return { ...fixture, marker, pending, unload, jobs, load };
+}
+
+test('reload: a replacement jobs service joins a verification start before runner registration', async t => {
+  const fixture = reloadFixture(t);
+  fixture.completed('SOURCE');
+  const pool = path.join(fixture.state, 'pool.json');
+  const login = authRequired => writeFileSync(pool, JSON.stringify({
+    accounts: [{ id: 'one', enabled: true, dir: '/example', authRequired }],
+  }));
+  const config = { verifyEngine: 'gemini', gemini: { command: 'C:\\tools\\agy.exe', model: 'example', accountPool: pool } };
+  let changed;
+  t.mock.method(fs, 'watchFile', (file, options, listener) => { if (file === pool) changed = listener; });
+  const barrier = Promise.withResolvers();
+  login(true);
+  fixture.load(config, fixture.jobs, barrier.promise);
+  await settleAutoVerify();
+  assert.match(fixture.pending()[0].reason, /login/);
+  login(false);
+  changed();
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 1);
+  fixture.unload();
+  fixture.load(config, fakeJobs());
+  await settleAutoVerify();
+  barrier.resolve();
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['SOURCE']);
+  assert.deepEqual(fixture.pending(), []);
+});
+
+test('reload: disposal during the second status read leaves the retry to the current instance', async t => {
+  const fixture = reloadFixture(t);
+  fixture.completed('SOURCE');
+  const barrier = Promise.withResolvers();
+  let reads = 0;
+  writeFileSync(fixture.marker, JSON.stringify({ since: fixture.since, pending: [
+    { job_id: 'SOURCE', owner: 'S1', reason: 'status_unavailable', waiting_since: 1, retry_at: 2 },
+  ] }));
+  fixture.load({ statusResult: () => ++reads === 2 ? barrier.promise : undefined });
+  await settleAutoVerify();
+  assert.equal(reads, 2);
+  fixture.unload();
+  fixture.load();
+  await settleAutoVerify();
+  barrier.resolve(fixture.runner.SOURCE);
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['SOURCE']);
+  assert.deepEqual(fixture.pending(), []);
+});
+
+test('reload: a write completed after the startup scan is verified by the current instance', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const old = fixture.load({ startResult: { job_id: 'WRITE', status: 'running' } });
+  await settleAutoVerify();
+  await old.tools.codex_run.execute({ ...RUN, write: true, scope: ['a.py'] }, { agent: agentAt('/work/original') });
+  const source = fixture.completed('WRITE', { status: 'running', execution_status: 'running' });
+  fixture.unload();
+  fixture.load();
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 0);
+  source.status = source.execution_status = 'completed';
+  t.mock.timers.tick(15_000);
+  await settleAutoVerify();
+  assert.equal(fixture.jobs.started[0].status, 'completed');
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['WRITE']);
+});
+
+test('reload: another runner cannot settle a watch with an ownerless same-id result', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const old = fixture.load({ runnerHome: '/runner-a', startResult: { job_id: 'J1', status: 'running' } });
+  await old.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  fixture.unload();
+  const other = { job_id: 'J1', status: 'completed' };
+  fixture.load({ runnerHome: '/runner-b', listResult: { jobs: [other], total: 1 }, statusResult: () => other });
+  t.mock.timers.tick(15_000);
+  await settleAutoVerify();
+  assert.equal(fixture.jobs.started[0].status, 'running');
+  await old.answer('J1', { job_id: 'J1', status: 'completed', context: { owner: 'S1' } });
+  await settleAutoVerify();
+  assert.deepEqual(fixture.jobs.unawaited, ['bg1']);
+});
+
+test('reload: reconciliation waits for residual Codex and Gemini processes to exit', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const failed = { job_id: 'J1', status: 'failed', error_kind: 'worker_died', context: { owner: 'S1' } };
+  const host = fixture.load({ startResult: { job_id: 'J1', status: 'running' }, listResult: { jobs: [failed], total: 1 } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  for (const residual of [{ residual_codex_pid: 123 }, { residual_provider_pid: 234 }, {}]) {
+    host.finals.J1 = { ...failed, ...residual };
+    t.mock.timers.tick(15_000);
+    await settleAutoVerify();
+    assert.equal(fixture.jobs.started[0].status, Object.keys(residual).length ? 'running' : 'failed');
+  }
+  assert.deepEqual(fixture.jobs.unawaited, ['bg1']);
+});
+
+test('reload: a truncated pending marker cannot advance the cutoff past a missed source', async t => {
+  const fixture = reloadFixture(t);
+  fixture.completed('MISSED');
+  writeFileSync(fixture.marker, '{"since":');
+  fixture.load();
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['MISSED']);
+  assert.ok(JSON.parse(readFileSync(fixture.marker, 'utf8')).since <= fixture.since);
+});
+
+test('reload: a zero-attempt worker spawn failure stays pending and never counts as a verification', async t => {
+  const fixture = reloadFixture(t);
+  fixture.completed('SOURCE');
+  const failed = { job_id: 'FAILED', status: 'failed', execution_status: 'failed', error_kind: 'worker_start_failed',
+    attempts: 0, context: { owner: 'S1', write: false, verification_of: 'SOURCE' } };
+  fixture.load({ startResult: () => fixture.runner.FAILED = failed });
+  await settleAutoVerify();
+  const waiting = fixture.pending().map(entry => entry.job_id);
+  fixture.unload();
+  delete failed.attempts;
+  fixture.load();
+  await settleAutoVerify();
+  assert.deepEqual({ waiting, started: fixture.starts.map(job => job.verification_of) },
+    { waiting: ['SOURCE'], started: ['SOURCE'] });
+  assert.deepEqual(fixture.pending(), []);
+});
+
+test('reload: a bridge error on the first startup status read is retried by the timer', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
+  const fixture = reloadFixture(t);
+  fixture.completed('MISSED');
+  let outage = true;
+  fixture.load({ statusResult: () => outage ? { status: 'failed', error_kind: 'bridge_error' } : undefined });
+  await settleAutoVerify();
+  assert.equal(fixture.pending()[0]?.reason, 'status_unavailable');
+  outage = false;
+  t.mock.timers.tick(60_000);
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['MISSED']);
+  assert.deepEqual(fixture.pending(), []);
+});
+
+for (const first of ['write', 'verify']) test(`admission: overlapping ${first} cannot start from a stale running list`, async () => {
+  const captured = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const cwd = '/work/original';
+  const scope = ['a.py'];
+  const running = [];
+  let pause = true;
+  const host = harness({ jobs: fakeJobs(), config: {
+    verificationReuse: true, maxRunningJobs: 26, workspaces: [cwd],
+    listResult: async argv => {
+      if (!argv.includes('--status') || !argv.includes('running')) return { jobs: [], total: 0 };
+      const jobs = running.slice();
+      if (pause && argv.includes('100') && !argv.includes('--owner')) {
+        pause = false;
+        captured.resolve();
+        await release.promise;
+      }
+      return { jobs, total: jobs.length };
+    },
+    startResult: (argv, { stdin }) => {
+      const { context } = JSON.parse(stdin);
+      const job_id = context.verification_of ? 'VERIFY' : 'WRITE';
+      const row = { job_id, status: 'running', execution_status: 'running', context, cwd, scope };
+      running.push(row);
+      return host.finals[job_id] = row;
+    },
+  } });
+  host.finals.SOURCE = { ...workflowSource('implementation'), job_id: 'SOURCE', log_dir: '/logs/SOURCE', cwd, scope, scope_paths: [`${cwd}/a.py`] };
+  const exec = { agent: agentAt(cwd) };
+  const calls = {
+    write: () => host.tools.codex_run.execute({ ...RUN, write: true, cwd, scope }, exec),
+    verify: () => host.tools.codex_verify.execute({ job_id: 'SOURCE', wait_seconds: 0 }, exec),
+  };
+  const pending = calls[first]();
+  await captured.promise;
+  const second = first === 'write' ? 'verify' : 'write';
+  await calls[second]();
+  release.resolve();
+  const result = await pending.catch(error => error);
+  assert.deepEqual(running.map(row => row.job_id), [second.toUpperCase()]);
+  assert.match(result.message ?? result.error, /重叠/);
+});
+
+for (const limit of [3, 5]) test(`admission: cancelled checks cannot hide the ${limit}-verification limit`, async t => {
+  const fixture = autoVerifyFixture(t);
+  const source = fixture.completed('SOURCE');
+  for (let index = 0; index < 21; index++) {
+    const status = index < limit - 1 || index === 20 ? 'completed' : 'cancelled';
+    fixture.completed(`CHECK-${index}`, { status, execution_status: status, finished_at: source.finished_at + 21 - index,
+      criteria_counts: { blocked: Number(limit === 5 && index < 4) } }, { verification_of: 'SOURCE', write: false });
+  }
+  const host = fixture.load({ autoVerify: 'off', verificationReuse: true });
+  await assert.rejects(host.tools.codex_verify.execute({ job_id: 'SOURCE', focus: 'changed', wait_seconds: 0 },
+    { agent: agentAt(source.cwd) }), new RegExp(`已完成 ${limit} 次`));
+  assert.equal(fixture.starts.length, 0);
+});
+
+test('admission: a disposed writer cannot consume the last slot after a replacement starts', async t => {
+  const fixture = reloadFixture(t);
+  const captured = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const cwd = '/work/original';
+  const checking = { job_id: 'CHECK', status: 'running', cwd, context: { owner: 'S1', verification_of: 'SOURCE' } };
+  let total = 25;
+  const config = { autoVerify: 'off', maxRunningJobs: 26, workspaces: [cwd],
+    listResult: argv => argv.includes('running') ? { jobs: [checking], total } : { jobs: [], total: 0 },
+    statusResult: argv => {
+      if (argv[1] === 'SOURCE') {
+        captured.resolve();
+        return release.promise;
+      }
+    },
+    startResult: () => ({ job_id: `JOB-${++total}`, status: 'running' }),
+  };
+  const exec = { agent: agentAt(cwd) };
+  const pending = fixture.load(config).tools.codex_run.execute({ ...RUN, write: true, scope: ['a.py'] }, exec);
+  await captured.promise;
+  fixture.unload();
+  await fixture.load(config).tools.codex_run.execute(RUN, exec);
+  assert.equal(total, 26);
+  release.resolve({ ...workflowSource(), job_id: 'SOURCE', scope_paths: [`${cwd}/b.py`] });
+  const result = await pending.catch(error => error);
+  assert.equal(total, 26);
+  assert.match(result.message, /卸载|重载/);
+});
+
+test('admission: reconciliation settles schema_invalid only when execution has completed', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const failed = { job_id: 'J1', status: 'failed', error_kind: 'schema_invalid', execution_status: 'completed',
+    report_status: 'invalid', context: { owner: 'S1' } };
+  const host = fixture.load({ startResult: { job_id: 'J1', status: 'running' }, listResult: { jobs: [failed], total: 1 } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  for (const execution_status of ['running', 'completed', 'completed']) {
+    host.finals.J1 = { ...failed, execution_status };
+    t.mock.timers.tick(15_000);
+    await settleAutoVerify();
+    assert.equal(fixture.jobs.started[0].status, execution_status);
+  }
+  assert.match(fixture.jobs.started[0].result, /schema_invalid|报告格式|JSON 格式/);
+  assert.deepEqual(fixture.jobs.unawaited, ['bg1']);
+});
+
+test('admission: reload and timer retries drain a recovered backlog two at a time', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const pool = path.join(fixture.state, 'pool.json');
+  const login = authRequired => writeFileSync(pool, JSON.stringify({
+    accounts: [{ id: 'one', enabled: true, dir: '/example', authRequired }],
+  }));
+  const config = { verifyEngine: 'gemini', gemini: { command: 'C:\\tools\\agy.exe', model: 'example', accountPool: pool } };
+  for (let index = 1; index <= 5; index++) fixture.completed(`SOURCE-${index}`);
+  login(true);
+  fixture.load(config);
+  await settleAutoVerify();
+  assert.equal(fixture.pending().length, 5);
+  fixture.unload();
+  login(false);
+  fixture.load(config);
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 2);
+  for (const count of [4, 5]) {
+    t.mock.timers.tick(10_000);
+    await settleAutoVerify();
+    assert.equal(fixture.starts.length, count);
+  }
+  assert.equal(new Set(fixture.starts.map(job => job.verification_of)).size, 5);
+  assert.deepEqual(fixture.pending(), []);
+});
+
+test('admission: an unloaded owner loses only missing or expired waits and can recover a live source', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = autoVerifyFixture(t);
+  const marker = path.join(fixture.state, 'auto-verify-since.json');
+  const pendingIds = () => JSON.parse(readFileSync(marker, 'utf8')).pending.map(entry => entry.job_id);
+  fixture.completed('MISSING');
+  fixture.completed('LIVE');
+  fixture.completed('OLD', {}, { owner: 'S2' });
+  const logs = [];
+  const agents = new Map();
+  const disposers = [];
+  t.after(() => disposers.forEach(dispose => dispose()));
+  let removed = false;
+  const host = fixture.load({ statusResult: argv => removed && argv[1] === 'MISSING'
+    ? { status: 'unknown', error_kind: 'unknown_job' } : undefined }, { agents, disposers, info: line => logs.push(line) });
+  await settleAutoVerify();
+  assert.deepEqual(pendingIds(), ['MISSING', 'LIVE', 'OLD']);
+  removed = true;
+  now += 86_400_000;
+  t.mock.timers.tick(10_000);
+  await settleAutoVerify();
+  assert.deepEqual(pendingIds(), ['LIVE', 'OLD']);
+  assert.ok(logs.some(line => line.includes('MISSING') && line.includes('unknown_job')));
+  const agent = agentAt('/work/original');
+  agents.set(agent.id, agent);
+  host.handlers['agent/created']({ agent });
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['LIVE']);
+  now += 7 * 86_400_000;
+  t.mock.timers.tick(10_000);
+  await settleAutoVerify();
+  assert.deepEqual(pendingIds(), []);
+  assert.ok(logs.some(line => line.includes('OLD') && line.includes('expired')));
+});
+
+test('latency: pending verification survives reload and retries on account recovery exactly once', async t => {
+  const fixture = autoVerifyFixture(t);
+  fixture.completed('WAITING');
+  const pool = path.join(fixture.state, 'pool.json');
+  const setLogin = authRequired => writeFileSync(pool, JSON.stringify({
+    accounts: [{ id: 'one', enabled: true, dir: '/example', authRequired }],
+  }));
+  setLogin(true);
+  const pending = () => JSON.parse(readFileSync(path.join(fixture.state, 'auto-verify-since.json'), 'utf8')).pending;
+  const config = { verifyEngine: 'gemini', gemini: { command: 'C:\\tools\\agy.exe', model: 'example', accountPool: pool } };
+  const disposers = [];
+  const unload = () => disposers.splice(0).forEach(dispose => dispose());
+  t.after(unload);
+  let changed;
+  t.mock.method(fs, 'watchFile', (file, options, listener) => { if (file === pool) changed = listener; });
+  const first = fixture.load(config, { disposers });
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 0);
+  const waiting = pending()?.[0];
+  assert.equal(waiting?.job_id, 'WAITING');
+  assert.match(waiting.reason, /login/, first.warnings.join('\n'));
+  assert.ok(waiting.retry_at > waiting.waiting_since && waiting.waiting_since > 0);
+  unload();
+  fixture.load(config, { disposers });
+  await settleAutoVerify();
+  assert.equal(pending()[0].waiting_since, waiting.waiting_since);
+  setLogin(false);
+  changed();
+  changed();
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['WAITING']);
+  assert.deepEqual(pending(), []);
+});
+
+test('latency: workspace changes retry a pending verification without bypassing a running writer', async t => {
+  const fixture = autoVerifyFixture(t);
+  const source = fixture.completed('SOURCE');
+  const writer = fixture.completed('WRITER', { status: 'running', execution_status: 'running', cwd: source.cwd });
+  const disposers = [];
+  t.after(() => disposers.forEach(dispose => dispose()));
+  let changed;
+  t.mock.method(fs, 'watchFile', (file, options, listener) => {
+    if (file === path.join(fixture.state, 'session-worktrees.json')) changed = listener;
+  });
+  fixture.load({ worktree: { repos: [fixture.state] } }, { disposers });
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 0);
+  assert.equal(typeof changed, 'function');
+  changed();
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 0);
+  writer.execution_status = writer.status = 'completed';
+  changed();
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['SOURCE']);
+});
+
+test('latency: reconciliation rescues a stalled watch only on confirmed terminal status', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const jobs = fakeJobs();
+  const disposers = [];
+  const logs = [];
+  t.after(() => disposers.forEach(dispose => dispose()));
+  const finished = { job_id: 'J1', status: 'completed', context: { owner: 'S1' } };
+  const host = harness({ jobs, disposers, info: line => logs.push(line), config: {
+    listResult: argv => argv.includes('--job-id') ? { jobs: [finished], total: 1 } : { jobs: [], total: 0 },
+  } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  const advance = async () => { t.mock.timers.tick(15_000); await settleAutoVerify(); };
+  for (const status of [{ status: 'running' }, { status: 'failed', error_kind: 'bridge_error' }]) {
+    host.finals.J1 = { ...finished, ...status };
+    await advance();
+    assert.equal(jobs.started[0].status, 'running');
+  }
+  host.finals.J1 = finished;
+  await advance();
+  assert.equal(jobs.started[0].status, 'completed');
+  await host.answer('J1', finished);
+  await advance();
+  assert.deepEqual(jobs.unawaited, ['bg1']);
+  assert.equal(jobs.started.length, 1);
+  assert.equal(logs.filter(line => /J1.*detected_at.*republished_at/.test(line)).length, 1);
+});
+
+test('latency: independent reads overlap and a newly full runner still refuses admission', async () => {
+  const gate = Promise.withResolvers();
+  let full = false;
+  const host = harness({ config: {
+    closeoutGuard: true, maxRunningJobs: 1, convergenceGuard: true,
+    repeatGuardResult: () => gate.promise,
+    listResult: argv => ({ jobs: [], total: argv.includes('--status') && full ? 1 : 0 }),
+    startResult: { job_id: 'UNEXPECTED', status: 'completed' },
+  } });
+  const running = host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  await tick();
+  const reads = host.calls.slice();
+  full = true;
+  gate.resolve({ status: 'completed', standing: [] });
+  const outcome = await running.catch(error => error);
+  assert.ok(reads.some(argv => argv[0] === 'repeat-guard'));
+  assert.ok(reads.some(argv => argv.includes('--started-between')));
+  assert.ok(reads.some(argv => argv.includes('--task-key')), 'convergence blocked behind repeat-guard');
+  assert.match(outcome.message, /maxRunningJobs/);
+  assert.ok(!host.calls.some(argv => argv[0] === 'start'));
+});
+
+test('latency: dispatch logs the four stage durations', async () => {
+  const logs = [];
+  const host = harness({ info: line => logs.push(line), config: { startResult: { job_id: 'TIMED', status: 'completed' } } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  const line = logs.find(text => text.includes('dispatch_timing') && text.includes('TIMED'));
+  for (const field of ['gate_ms', 'workspace_ms', 'account_ms', 'wsl_ms']) {
+    assert.match(line ?? '', new RegExp(`"${field}":\\d+`));
+  }
+});
 
 function parkedReviewFixture(t) {
   const { source, make, state, cutoff } = acceptedFixtureHarness(t);
