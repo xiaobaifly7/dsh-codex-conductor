@@ -301,6 +301,22 @@ FAKE_CODEX = textwrap.dedent(r"""
                                          "changes": [{"path": os.path.join(os.getcwd(), "keep", "a.txt"), "kind": "update"},
                                                      {"path": os.path.join(os.getcwd(), "other.txt"), "kind": "update"}]})
         finish()
+    elif mode == "delivery_patch":
+        target = Path(os.environ["FAKE_PATCH"])
+        action = os.environ["FAKE_ACTION"]
+        if action.startswith("delete"):
+            target.unlink()
+            if action == "delete_parent":
+                target.parent.rmdir()
+        else:
+            target.write_bytes(b"patch")
+        say(type="item.completed", item={"type": "file_change", "status": "completed",
+            "changes": [{"path": str(target), "kind": "delete" if action.startswith("delete") else "update"}]})
+        if action == "gated":
+            deadline = time.monotonic() + 30
+            while not (state / "release").exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+        finish()
     elif mode in ("gated_ok", "gated_patch", "gated_command", "gated_read"):
         if mode == "gated_patch":
             Path("mine.txt").write_bytes(b"patch")
@@ -9891,9 +9907,12 @@ class RunnerTests(unittest.TestCase):
 
         def attempt(*params):
             edit()
-            return {**runner.attempt_state(None), "completed": True, "last_text": "done",
-                    "file_changes": [(path, "update") for path in patches],
-                    "patch_times": dict.fromkeys(patches, (time.time_ns(), "update"))}
+            state = {**runner.attempt_state(None), "completed": True, "last_text": "done"}
+            for path in patches:
+                change = {"path": path, "kind": "update"}
+                runner.observe_patch(args, state, change, time.time_ns())
+                state["file_changes"].append((change["path"], "update"))
+            return state
 
         with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
                 mock.patch.object(runner, "snapshot_before", side_effect=start), \
@@ -10110,6 +10129,150 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["files_changed"], [{"path": "a.txt", "change": "modified"},
                                                    {"path": "result.log", "change": "added"}])
         self.assertEqual(codex_runner.out_of_scope_paths(result), [])
+
+    def short_path(self, target):
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(1024)
+        self.assertTrue(ctypes.windll.kernel32.GetShortPathNameW(str(target), buffer, len(buffer)))
+        if Path(buffer.value).name.lower() == target.name.lower():
+            self.skipTest("8.3 short names unavailable")
+        return Path(buffer.value)
+
+    def invoke_delivery_patch(self, root, cwd, path, *, scope=".", action="update"):
+        route = {"worktree_path": str(root), "worktree_branch": "job/patch"}
+        prompt = json.dumps({"prompt": "fixture", "context": {**self.sample_context(), "routing": route}})
+        return self.invoke("--context-json", "--cwd", str(cwd), "--sandbox", "workspace-write",
+                           "--scope", scope, "--no-diff", command="start" if action == "gated" else "run",
+                           mode="delivery_patch", prompt=prompt, env={"FAKE_PATCH": str(path), "FAKE_ACTION": action})
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_name_reuse_after_event_does_not_claim_replacement(self):
+        self.check_replaced_short_file("Meeting notes peer.txt")
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_name_replacement_at_same_long_path_is_not_ours(self):
+        self.check_replaced_short_file("Meeting notes original.txt")
+
+    def check_replaced_short_file(self, replacement_name):
+        root, sub, git = self.git_repo("reuse")
+        original = sub / "Meeting notes original.txt"
+        original.write_bytes(b"before")
+        alias = self.short_path(original)
+        replacement = root.parent / replacement_name
+        replacement.write_bytes(b"external")
+        head = git("rev-parse", "HEAD")
+        job = self.invoke_delivery_patch(root, sub, alias, action="gated")
+        directory = Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / job["job_id"]
+        events = directory / "events.jsonl"
+        try:
+            self.wait_for(lambda: events.exists() and b'"runner_observed_ns"' in events.read_bytes())
+            self.assertEqual(original.read_bytes(), b"patch")
+            original.rename(root.parent / "moved-original.txt")
+            moved = replacement.rename(sub / replacement.name)
+            self.assertEqual(self.short_path(moved), alias)
+        finally:
+            (self.state / "release").touch()
+        self.control("status", job["job_id"], "--wait", "30")
+        result = json.loads((directory / "result.json").read_text("utf-8"))
+        self.assertEqual((git("rev-parse", "HEAD"), result.get("worktree_commit"), result.get("worktree_delivery_paths")),
+                         (head, None, []))
+        self.assertEqual(moved.read_bytes(), b"external")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_directory_link_is_a_leaf_and_target_is_out_of_scope(self):
+        import codex_runner as runner
+        root, sub, git = self.git_repo("directory-link")
+        external = root.parent / "external"
+        external.mkdir()
+        link = sub / "linked"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(external)], check=True, capture_output=True)
+        else:
+            link.symlink_to(external, target_is_directory=True)
+        head = git("rev-parse", "HEAD")
+        result = self.invoke_delivery_patch(root, sub, "linked/new.log")
+        self.assertEqual((result.get("worktree_delivery_paths"), result.get("out_of_scope")), ([], ["linked/new.log"]))
+        self.assertEqual(git("rev-parse", "HEAD"), head)
+        self.assertEqual((external / "new.log").read_bytes(), b"patch")
+        for scope in (None, [str(link)], [str(link / "new.log")]):
+            with self.subTest(scope=scope):
+                self.assertEqual(set(runner.snapshot(str(sub), scope=scope)) & {"linked", "linked/new.log"}, {"linked"})
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_delete_uses_baseline_for_missing_file_and_parent(self):
+        for action in ("delete", "delete_parent"):
+            with self.subTest(action=action):
+                root, sub, git = self.git_repo(action)
+                directory = sub / "Meeting minutes archive"
+                directory.mkdir()
+                target = directory / "Meeting notes original.txt"
+                target.write_bytes(b"old")
+                git("add", "sub")
+                git("commit", "-qm", "input")
+                alias = self.short_path(target)
+                result = self.invoke_delivery_patch(root, sub, alias, action=action)
+                self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+                self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(),
+                                 [target.relative_to(root).as_posix()])
+                self.assertEqual(result.get("out_of_scope"), [])
+                self.assertFalse(result.get("needs_manual_review"))
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_unmapped_short_delete_blocks_instead_of_silent_success(self):
+        root, sub, git = self.git_repo("unmapped")
+        skipped = sub / "node_modules"
+        skipped.mkdir()
+        target = skipped / "Previously tracked long name.txt"
+        target.write_bytes(b"old")
+        git("add", "-f", "sub/node_modules")
+        git("commit", "-qm", "input")
+        head = git("rev-parse", "HEAD")
+        result = self.invoke_delivery_patch(root, sub, self.short_path(target), action="delete")
+        self.assertEqual((result["status"], result.get("manual_review_reason")), ("failed", "unresolved_short_delete"))
+        self.assertTrue(result["needs_manual_review"])
+        self.assertIn("短名", result["worktree_commit_error"])
+        self.assertEqual(git("rev-parse", "HEAD"), head)
+        self.assertIn("Previously tracked long name.txt", git("diff", "--name-only"))
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_mixed_case_scope_counts_file_once(self):
+        import codex_runner as runner
+        root, sub, git = self.git_repo("mixed case directory")
+        target = sub / "Mixed.Txt"
+        target.write_bytes(b"before")
+        git("add", "sub")
+        git("commit", "-qm", "input")
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+            runner.remember_too_big(str(sub))
+        result = self.invoke_delivery_patch(root, sub, self.short_path(root) / "sub" / "MIXED.TXT", scope=target.name)
+        self.assertEqual(result["files_changed"], [{"path": "Mixed.Txt", "change": "modified"}])
+        self.assertEqual(result["files_changed_total"], 1)
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD"), "sub/Mixed.Txt\n")
+        self.assertEqual(result["out_of_scope"], [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows case-insensitive paths")
+    def test_delivery_short_case_variants_match_shell_and_event_only_once(self):
+        import codex_runner as runner
+        target = self.cwd / "Mixed.Txt"
+        target.write_bytes(b"content")
+        delivery = {"patches": {}, "commands": [(None, time.time_ns(), "echo content > MIXED.TXT")]}
+        result = runner.files_changed(str(self.cwd), None, [("Mixed.Txt", "add"), ("MIXED.TXT", "update")],
+                                      delivery=delivery)
+        self.assertEqual(result["files_changed"], [{"path": "Mixed.Txt", "change": "add"}])
+        self.assertEqual(delivery["changed"], {runner.normalized_path(target.resolve())})
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("git"), "Windows short paths")
+    def test_delivery_short_worktree_root_includes_authorized_sibling(self):
+        root, sub, git = self.git_repo("long sibling worktree name")
+        (root / "artifacts").mkdir()
+        path = "../artifacts/result.log"
+        for top in (root, self.short_path(root)):
+            with self.subTest(top=top):
+                result = self.invoke_delivery_patch(top, sub, path, scope=path)
+                self.assertEqual(result["worktree_delivery_paths"], ["artifacts/result.log"])
+                self.assertEqual(result["out_of_scope"], [])
+                self.assertEqual((sub / path).read_bytes(), b"patch")
+                (sub / path).unlink()
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_clean_trusted_merge_keeps_main_additions(self):

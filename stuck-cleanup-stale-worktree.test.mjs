@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { apply } from './index.mjs';
@@ -9,7 +10,7 @@ import { acquireJobWorktree, openWorktree, pathKey, resolveRealPath } from './wo
 
 async function fixture(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'dcc-stuck-'));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }));
   const repo = path.join(root, 'repo');
   const stateDir = path.join(root, 'state');
   mkdirSync(repo); mkdirSync(stateDir);

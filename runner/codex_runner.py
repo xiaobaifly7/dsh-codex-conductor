@@ -243,6 +243,9 @@ if IS_WIN:
     kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
     kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.FindFirstFileW.restype = wintypes.HANDLE
+    kernel.FindNextFileW.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.WIN32_FIND_DATAW)]
+    kernel.FindClose.argtypes = [wintypes.HANDLE]
 
     class ProcessEntry(ctypes.Structure):
         _fields_ = [
@@ -2121,6 +2124,9 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                 if (isinstance(ev, dict) and ev.get("type") == "item.completed"
                         and (ev.get("item") or {}).get("type") == "file_change"):
                     ev["runner_observed_ns"] = observed
+                    if worktree and ev["item"].get("status", "completed") == "completed":
+                        for change in ev["item"].get("changes", []):
+                            observe_patch(args, state, change, observed)
                     raw = (json.dumps(ev) + "\n").encode("utf-8")
                 event_log.write(raw)
                 event_log.flush()
@@ -2203,8 +2209,6 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                         path = change.get("path", "")
                         operation = change.get("kind", "modified")
                         state["file_changes"].append((path, operation))
-                        if worktree:
-                            state.setdefault("patch_times", {})[path] = (ev["runner_observed_ns"], operation)
                     if repeat_guard and item.get("changes"):
                         repeat_guard.clear_changes(c.get("path") for c in item["changes"])
                 return False
@@ -2689,7 +2693,29 @@ GIT_DIFF = ("-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c"
             "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--submodule=short")
 
 
-def snapshot(root, budget=SNAPSHOT_BUDGET, scope=None, slow=None, *, strict=False, exclude_tree=None):
+def first_link(path):
+    parts = Path(os.path.abspath(path))
+    return next((str(part) for part in (*reversed(parts.parents), parts) if _is_symlink_or_junction(part)), None)
+
+
+def capture_short_names(pattern, names, deadline):
+    parent = os.path.dirname(pattern)
+    data = wintypes.WIN32_FIND_DATAW()
+    handle = kernel.FindFirstFileW(pattern, ctypes.byref(data))
+    if handle == wintypes.HANDLE(-1).value:
+        return
+    try:
+        while time.monotonic() <= deadline:
+            short = data.cAlternateFileName or data.cFileName
+            if "~" in short:
+                names[normalized_path(os.path.join(parent, short))] = data.cFileName
+            if not kernel.FindNextFileW(handle, ctypes.byref(data)):
+                break
+    finally:
+        kernel.FindClose(handle)
+
+
+def snapshot(root, budget=SNAPSHOT_BUDGET, scope=None, slow=None, *, strict=False, exclude_tree=None, short_names=None):
     """Map path relative to root -> (size, mtime_ns, mode) under root, or only under the scope files/directories;
     None when the walk exceeds the budget. With scope, entries that took over SCOPE_SLOW_S to walk, or that were being
     walked when the budget ran out, are appended to slow; when only the whole scoped walk took over SCOPE_SLOW_S, its
@@ -2718,6 +2744,13 @@ def snapshot(root, budget=SNAPSHOT_BUDGET, scope=None, slow=None, *, strict=Fals
     for top in scope or [root]:
         if time.monotonic() > deadline:
             return None
+        if link := first_link(top):
+            add(link)
+            continue
+        if short_names is not None:
+            for part in (Path(top), *Path(top).parents):
+                if part.name:
+                    capture_short_names(str(part), short_names, deadline)
         if not os.path.isdir(top):
             add(top)  # a scoped file, or one that does not exist yet
             continue
@@ -2731,9 +2764,14 @@ def snapshot(root, budget=SNAPSHOT_BUDGET, scope=None, slow=None, *, strict=Fals
                 dirnames[:] = [name for name in dirnames if normalized_path(os.path.join(dirpath, name)) != exclude_tree]
             if strict:
                 add(dirpath)
-                filenames.extend(name for name in dirnames if os.path.islink(os.path.join(dirpath, name)))
             else:
                 dirnames[:] = [d for d in dirnames if d not in SNAPSHOT_SKIP]
+            if short_names is not None:
+                capture_short_names(os.path.join(dirpath, "*"), short_names, deadline)
+            for name in dirnames.copy():
+                if _is_symlink_or_junction(os.path.join(dirpath, name)):
+                    dirnames.remove(name)
+                    filenames.append(name)
             for name in filenames:
                 if time.monotonic() > deadline:
                     if slow is not None and scope:
@@ -3086,13 +3124,13 @@ def scope_path(cwd, scope, *, resolve=None):
     return (resolve or os.path.realpath)(path)
 
 
-def snapshot_before(cwd, scope_args):
+def snapshot_before(cwd, scope_args, short_names=None):
     """Snapshot cwd, or only the --scope paths when cwd is too big. Returns (before, scope); scope is None
     for a full snapshot, and before is None when only Codex's events can be used."""
     cwd = os.path.realpath(cwd)
     if tree_key(cwd) not in too_big_trees():
         try:
-            before = snapshot(cwd)
+            before = snapshot(cwd, short_names=short_names)
         except OSError:
             return None, None
         if before is not None:
@@ -3101,10 +3139,11 @@ def snapshot_before(cwd, scope_args):
     # A scope directory that once ran the walk out of budget is skipped for the too-big TTL; the other scope entries
     # are still snapshotted, and changes inside the skipped directory come from Codex's events, as when the walk fails.
     known = too_big_trees()
-    scope = [p for p in (scope_path(cwd, s) for s in scope_args or []) if SCOPE_TOO_BIG + tree_key(p) not in known]
+    scope = [p for p in (scope_path(cwd, s, resolve=expand_short_path) for s in scope_args or [])
+             if SCOPE_TOO_BIG + tree_key(p) not in known]
     slow = []
     try:
-        before = snapshot(cwd, scope=scope, slow=slow) if scope else None
+        before = snapshot(cwd, scope=scope, slow=slow, short_names=short_names) if scope else None
     except OSError:
         return None, scope
     for path in slow:
@@ -3154,6 +3193,48 @@ def expand_short_path(path):
                 if 0 < size < len(buffer):
                     return os.path.join(buffer.value, *parts[end:])
     return path
+
+
+def bind_short_path(path, names, deleted):
+    """Resolve a live patch once. A deleted component can only be identified by an earlier observation."""
+    parts = Path(path).parts
+    expanded = parts if deleted else Path(expand_short_path(path)).parts
+    full = expanded[0]
+    for alias, actual in zip(parts[1:], expanded[1:]):
+        if re.search(r"~\d+(?:\.[^.]*)?$", alias):
+            key = normalized_path(os.path.join(full, alias))
+            if deleted:
+                actual = names.get(key)
+                if actual is None:
+                    return None
+            else:
+                names[key] = actual
+        full = os.path.join(full, actual)
+    return full
+
+
+def observe_patch(args, state, change, observed):
+    path = change.get("path", "")
+    operation = change.get("kind", "modified")
+    deleted = operation in ("delete", "deleted")
+    identity = None
+    if IS_WIN and "~" in path:
+        original = os.path.abspath(os.path.join(args.cwd, local_path(path)))
+        path = bind_short_path(original, getattr(args, "_short_names", {}), deleted)
+        if path is None:
+            state["unresolved_short_delete"] = original
+            return
+        change["path"] = path
+    full = _lexical_path(args.cwd, path)
+    if IS_WIN and not deleted:
+        if first_link(os.path.dirname(full)):
+            return
+        try:
+            info = os.lstat(full)
+        except OSError:
+            return
+        identity = (info.st_dev, info.st_ino)
+    state.setdefault("patch_times", {})[full] = (observed, operation, identity)
 
 
 def reported_path(cwd, path):
@@ -3290,16 +3371,21 @@ def delivery_changes(root, changes, reported, delivery):
         except OSError:
             continue
         if full in patches:
-            observed, action = patches[full]
-            if changed <= observed and deleted == (action in ("delete", "deleted")):
+            observed, action, identity = patches[full]
+            if (changed <= observed and deleted == (action in ("delete", "deleted"))
+                    and (identity is None or identity == (info.st_dev, info.st_ino))):
                 owned.add(full)
                 continue
-        names = (path, "./" + path, full.replace("\\", "/"))
+        insensitive = IS_WIN or _is_windows_backed_path(full)
+        name = path.lower() if insensitive else path
+        names = (name, "./" + name, full.replace("\\", "/"))
         for began, completed, command in reversed(commands):
             if completed < changed:
                 break
             if changed and began is not None and changed < began:
                 continue
+            if insensitive:
+                command = command.lower()
             if full in declared or any(name in command and re.search(r"(?<![\w./-])" + re.escape(name) + r"(?![\w./-])", command)
                                        for name in names):
                 owned.add(full)
@@ -3323,32 +3409,36 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
     events = {}
     for p, k in event_changes:
         if p:
-            key = rel(p)
-            if k != "update" or events.get(key) != "add":
-                events[key] = k
+            name = rel(p)
+            key = normalized_path(os.path.join(root, name))
+            if k != "update" or key not in events or events[key][1] != "add":
+                events[key] = (name, k)
     if after is not None:
         changes = [(p, "added") for p in after.keys() - before.keys()]
         changes += [(p, "deleted") for p in before.keys() - after.keys()]
         changes += [(p, "modified") for p in before.keys() & after.keys() if before[p] != after[p]]
         source = "snapshot"
-        inside = [rel(s) for s in scope] if scope else ["."]
-        outside = [(p, k) for p, k in events.items() if not any(
-            (s == "." and p != ".." and not p.startswith("../")) or s == p or p.startswith(s + "/") for s in inside)]
+        outside = outside_paths(scope or [root], events.items())
         changes += outside
         if scope:
             source = "scope_snapshot+codex_events"
         elif outside:
             source = "snapshot+codex_events"
     else:
-        changes = list(events.items())
+        changes = list(events.values())
         source = "codex_events"
     patterns, warnings = ignore_patterns(ignore)
     changes = [(p, k) for p, k in changes if not any(rx.search(p) for rx in patterns)]
+    explicit = {full: name for full, (name, _) in events.items()}
+    for path in reported:
+        if path.strip():
+            explicit.setdefault(reported_path(root, path), path.replace("\\", "/"))
+    linked_parents = {parent for parent in {os.path.dirname(full) for full in explicit} if first_link(parent)}
+    through_links = {full for full in explicit if os.path.dirname(full) in linked_parents}
     elsewhere = []
     if foreign_roots and own_roots:
         inside = lambda path, base: path == base or path.startswith(base.rstrip(os.sep) + os.sep)
         own = [normalized_path(os.path.realpath(r)) for r in own_roots]
-        explicit = {reported_path(root, path) for path in (*events, *reported)}
         kept = []
         for p, k in changes:
             full = normalized_path(os.path.join(root, p))
@@ -3361,18 +3451,20 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
     changes.sort()
     elsewhere.sort(key=lambda c: c["path"])
     if delivery is not None:
-        owned = delivery_changes(root, changes, reported, delivery)
+        eligible = ((path, kind) for path, kind in changes if normalized_path(os.path.join(root, path)) not in through_links)
+        owned = delivery_changes(root, eligible, reported, delivery)
         delivery.update(changed=owned,
                         peer={reported_path(root, item["path"]) for item in elsewhere},
                         before=before, created=[path for path, kind in changes
                                                if kind == "added" and reported_path(root, path) in owned])
     boundary = {}
-    if scope_paths:
+    if scope_paths or through_links:
         paths = {normalized_path(os.path.join(root, path)): path for path, _ in changes}
-        for path in (*events, *reported):
-            if path.strip() and not any(rx.search(path) for rx in patterns):
-                paths.setdefault(reported_path(root, path), path.replace("\\", "/"))
-        boundary["out_of_scope"] = outside_paths(scope_paths, paths.items())
+        for full, path in explicit.items():
+            if not any(rx.search(path) for rx in patterns):
+                paths.setdefault(full, path)
+        outside = outside_paths(scope_paths, paths.items()) if scope_paths else []
+        boundary["out_of_scope"] = list(dict.fromkeys(outside + [name for full, name in paths.items() if full in through_links]))
     return {"files_changed": [{"path": p, "change": c} for p, c in changes[:300]],
             "files_changed_total": len(changes), "files_changed_source": source,
             **boundary,
@@ -4427,7 +4519,13 @@ def execute(args, prompt, run_dir):
         args.schema = scope_path(args.cwd, args.schema)
     gemini = getattr(args, "engine", None) == "gemini"
     id_field = "conversation_id" if gemini else "thread_id"
-    scope_args = [scope_path(args.cwd, s) for s in getattr(args, "scope", None) or []]
+    context = getattr(args, "context", None) or {}
+    writes = writer(args.sandbox, context)
+    worktree = (context.get("routing") or {}).get("worktree_path") if writes else None
+    if worktree:
+        worktree = expand_short_path(os.path.abspath(local_path(worktree)))
+    scope_args = [scope_path(args.cwd, s, resolve=expand_short_path if worktree else None)
+                  for s in getattr(args, "scope", None) or []]
     base = {"cwd": args.cwd, "sandbox": args.sandbox, "log_dir": str(run_dir)}
     fallback_check = getattr(args, "gemini_fallback_check", False)
     if fallback_check:
@@ -4442,7 +4540,6 @@ def execute(args, prompt, run_dir):
     started_ns = time.time_ns()
     started = started_ns / 1_000_000_000
     args._task_timeout = args.timeout
-    context = getattr(args, "context", None) or {}
     if gemini:
         args.context = context or None
         base["task_options"] = task_options(vars(args))
@@ -4632,8 +4729,6 @@ def execute(args, prompt, run_dir):
     before = scope = snapshot_at = None
     event_changes = []
     commands_seen = 0
-    writes = writer(args.sandbox, getattr(args, "context", None))
-    worktree = (context.get("routing") or {}).get("worktree_path") if writes else None
     delivery = {"commands": [], "patches": {}} if worktree else None
     roots = {}
 
@@ -4712,13 +4807,14 @@ def execute(args, prompt, run_dir):
             # Jobs queued before --scope existed have no scope in args.json.
             commit_baseline = worktree_commit_baseline(worktree, context)
             snapshot_at = time.time()
-            before, scope = snapshot_before(args.cwd, scope_args)
+            short_names = {} if IS_WIN and worktree else None
+            before, scope = snapshot_before(args.cwd, scope_args, short_names)
             if worktree and before is not None and not scope:
                 external = [path for path in scope_args if not Path(path).is_relative_to(args.cwd)
-                            and Path(path).is_relative_to(local_path(worktree))]
+                            and Path(path).is_relative_to(worktree)]
                 if external:
                     with suppress(OSError):
-                        extra = snapshot(args.cwd, scope=external)
+                        extra = snapshot(args.cwd, scope=external, short_names=short_names)
                         if extra is not None:
                             before.update(extra)
                             scope = [args.cwd, *external]
@@ -4749,7 +4845,7 @@ def execute(args, prompt, run_dir):
             result = files_changed(args.cwd, before, events, scope, ignore, list(own.values()), foreign,
                                    reported, scope_args if writes else None, delivery=delivery)
             if delivery is not None:
-                top = Path(expand_short_path(os.path.abspath(local_path(worktree))))
+                top = Path(worktree)
                 created = [Path(os.path.abspath(os.path.join(args.cwd, path))) for path in delivery["created"]]
                 result["worktree_delivery_paths"] = [path.relative_to(top).as_posix() for path in created
                                                      if path.is_relative_to(top) and not outside_paths(
@@ -4842,9 +4938,11 @@ def execute(args, prompt, run_dir):
                     )
                 try:
                     (run_dir / "last_message.txt").unlink(missing_ok=True)
+                    if IS_WIN and worktree:
+                        args._short_names = short_names
                     state = run_attempt(args, prompt, run_dir, thread_id, repeat_guard)
                 finally:
-                    for attr in ("_release_slot", "_has_write_locks"):
+                    for attr in ("_release_slot", "_has_write_locks", "_short_names"):
                         if hasattr(args, attr):
                             delattr(args, attr)
                 if gemini:
@@ -4859,8 +4957,9 @@ def execute(args, prompt, run_dir):
                 event_changes += state["file_changes"]
                 if delivery is not None:
                     delivery["commands"].extend(state.get("command_evidence", ()))
-                    delivery["patches"].update((reported_path(args.cwd, path), observed)
-                                               for path, observed in state.get("patch_times", {}).items())
+                    delivery["patches"].update(state.get("patch_times", {}))
+                    if state.get("unresolved_short_delete"):
+                        delivery["unresolved_short_delete"] = state["unresolved_short_delete"]
                 base["commands_run"] = base.get("commands_run", 0) + (state.get("commands") or 0)
                 commands_seen += max(state.get("tools_seen") or 0, state.get("commands") or 0)
                 if state.get("repeat_block") and not report_only and followup_thread:
@@ -5021,6 +5120,10 @@ def execute(args, prompt, run_dir):
         runner_event(run_dir, attempt, "finalizing", "model_refused" if filtered or refused else last_error_kind)
         result.update(changes(result.get("structured")))
         result.update(diff())
+        if result["status"] == "completed" and delivery and delivery.get("unresolved_short_delete"):
+            message = f"删除事件的短名无法从开工快照还原：{delivery['unresolved_short_delete']}，未自动提交，需人工复核"
+            result.update(status="failed", retryable=False, error_kind="unresolved_short_delete", error=message,
+                          worktree_commit_error=message, needs_manual_review=True, manual_review_reason="unresolved_short_delete")
         if result["status"] == "completed" and writer(args.sandbox, context):
             commit_worktree(context, run_dir, result, args=args, baseline=commit_baseline, delivery=delivery)
         return finish(result)
