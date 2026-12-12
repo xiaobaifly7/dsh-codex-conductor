@@ -10111,6 +10111,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(git("ls-files", "--others", "--exclude-standard").splitlines()), 1354)
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_input_executable_only_change_is_committed(self):
+        root, sub, git = self.git_repo("input-mode")
+        script = sub / "run.sh"
+        script.write_bytes(b"echo ok\n")
+        script.chmod(0o644)
+        if script.stat().st_mode & 0o777 != 0o644 or git("config", "--get", "core.filemode").strip() != "true":
+            self.skipTest("executable bits are not tracked")
+        result = self.delivery_job(root, git, lambda: script.chmod(0o755), cwd=sub, scope=["."],
+                                   routing={"worktree_repo": str(root.parent), "worktree_copy_paths": ["sub/run.sh"]},
+                                   patches=["run.sh"])
+        self.assertEqual([item["path"] for item in result["files_changed"]], ["run.sh"])
+        self.assertTrue(git("ls-tree", "HEAD", "sub/run.sh").startswith("100755 "))
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_untracked_input_uses_content_and_file_identity(self):
         root, sub, git = self.git_repo("input-identity")
         home = root.parent / "original"

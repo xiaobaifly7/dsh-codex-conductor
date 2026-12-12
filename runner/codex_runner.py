@@ -3476,7 +3476,7 @@ def input_fingerprint(path, original=None):
         if first_link(path):
             return None
         with path.open("rb") as stream:
-            return info.st_dev, info.st_ino, hashlib.file_digest(stream, "sha256").digest()
+            return info.st_dev, info.st_ino, info.st_mode & stat.S_IXUSR, hashlib.file_digest(stream, "sha256").digest()
     except OSError:
         return None
 

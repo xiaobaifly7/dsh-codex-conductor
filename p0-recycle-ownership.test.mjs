@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { closeWorktree, recycleJobWorktree, skipIgnoredPath } from './worktree.mjs';
+import { closeWorktree, recycleJobWorktree, skipIgnoredPath, syncIgnored } from './worktree.mjs';
 
 function fixture(context) {
   const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'conductor-recycle-')));
@@ -159,13 +159,13 @@ test('#11 ignored delivery refuses a junction in the destination', async context
 });
 
 test('#11 unchanged copy permits confirmed ignored delivery', async context => {
-  const { repo, write, recycle } = fixture(context);
+  const { repo, slotPath, write, recycle } = fixture(context);
   const copy = 'src/ignored/input.bin';
   const output = 'src/ignored/report.bin';
   const home = write(copy, 'original', repo);
-  write(copy, 'original');
+  const synced = await syncIgnored(repo, slotPath, [], { inputPaths: [copy] });
   write(output, 'report');
-  const result = await recycle({ copyPaths: [copy], deliveryPaths: [output], remove: true });
+  const result = await recycle({ ...synced, deliveryPaths: [output], remove: true });
   assert.equal(result.status, 'removed');
   assert.equal(result.moved_back, 1);
   assert.equal(readFileSync(home, 'utf8'), 'original');
@@ -178,7 +178,7 @@ test('#11 changed copy never replaces its original', async context => {
   const home = write(copy, 'old', repo);
   const incoming = write(copy, 'new');
   const result = await recycle({ copyPaths: [copy], deliveryPaths: [copy], remove: true });
-  assert.deepEqual([result.status, result.reason], ['retained', 'ignored_clash']);
+  assert.deepEqual([result.status, result.reason], ['retained', 'dirty']);
   assert.equal(readFileSync(home, 'utf8'), 'old');
   assert.equal(readFileSync(incoming, 'utf8'), 'new');
 });
@@ -193,13 +193,13 @@ test('#11 session close with an empty delivery list keeps unclaimed files', asyn
 });
 
 test('#11 session close delivers authorized output beside an unchanged copy', async context => {
-  const { repo, write, close } = fixture(context);
+  const { repo, slotPath, write, close } = fixture(context);
   const copy = 'src/ignored/input.bin';
   const output = 'src/ignored/result.bin';
   const home = write(copy, 'original', repo);
-  write(copy, 'original');
+  const synced = await syncIgnored(repo, slotPath, [], { inputPaths: [copy] });
   write(output, 'report');
-  const result = await close({ delivery_paths: [output], copy_paths: [copy] });
+  const result = await close({ delivery_paths: [output], copy_paths: synced.copyPaths, copy_baselines: synced.copyBaselines });
   assert.deepEqual([result.status, result.moved_back], ['closed', 1]);
   assert.equal(readFileSync(home, 'utf8'), 'original');
   assert.equal(readFileSync(path.join(repo, output), 'utf8'), 'report');
