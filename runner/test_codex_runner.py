@@ -339,6 +339,9 @@ FAKE_AGY = textwrap.dedent(r"""
     }), encoding="utf-8")
     if mode == "hang":
         time.sleep(300)
+    if mode == "unknown_first" and os.environ["HOME"] == os.environ["UNKNOWN_ACCOUNT_HOME"]:
+        print("invalid model selection: model gemini-4-neon-high is not recognized as a known model", file=sys.stderr)
+        sys.exit(1)
     if mode == "deny":
         print("command blocked by permissions", file=sys.stderr, flush=True)
     if mode in ("provider_error", "stderr_error"):
@@ -3892,6 +3895,19 @@ class RunnerTests(unittest.TestCase):
         # The loopback lease calls must bypass the proxy agy is given.
         env = {**env, "HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9"}
         return (*argv, "--agy-proxy", "http://configured.invalid:3", "--agy-primary-home", str(primary_home)), env, call, primary, second
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
+    def test_neon_switches_only_to_next_prechecked_account_on_model_rejection(self):
+        argv, env, call, primary, second = self.pooled_gemini("unknown_first")
+        pool, link = self.lease_link([primary, second], choice="acc_primary")
+        env["UNKNOWN_ACCOUNT_HOME"] = primary["home"]
+        result = self.invoke(*argv, "--agy-pool", str(pool), "--model", "gemini-4-neon-high",
+                             "--agy-account-id", "acc_primary", "--agy-account-id", "acc_b", env=env)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([body["accountId"] for route, body in link.calls if route == "acquire"], ["acc_primary", "acc_b"])
+        self.assertIn("not recognized as a known model", link.calls[1][1]["error"])
+        self.assertEqual(json.loads(call.read_text("utf-8"))["home"], [second["home"]] * 2)
+        self.assertEqual(link.leases, {})
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_neon_pins_catalog_account_and_rejects_wrong_or_missing_lease(self):
@@ -9717,7 +9733,7 @@ class ProviderRetryTests(unittest.TestCase):
         import agy_runner
         import codex_runner as runner
         with tempfile.TemporaryDirectory() as directory:
-            args = SimpleNamespace(engine="gemini", agy_pool=str(Path(directory) / "pool.json"), model="Neon", agy_account_id="test-account",
+            args = SimpleNamespace(engine="gemini", agy_pool=str(Path(directory) / "pool.json"), model="Neon", agy_account_ids=["test-account"],
                                    agy_home=None, agy_proxy=None, timeout=60)
             reply = {"ok": False, "code": "no_account", "error": "token refresh failed",
                      "details": {"reason": "token_refresh_failed"}, "retryAfterMs": 45000}
@@ -9734,7 +9750,7 @@ class ProviderRetryTests(unittest.TestCase):
     def test_run_attempt_deducts_lease_time_from_process_budget(self):
         import agy_runner
         import codex_runner as runner
-        args = SimpleNamespace(engine="gemini", agy_pool="pool.json", model="Neon", agy_account_id="test-account",
+        args = SimpleNamespace(engine="gemini", agy_pool="pool.json", model="Neon", agy_account_ids=["test-account"],
                                agy_home=None, agy_proxy=None, timeout=20)
         lease = mock.Mock(account={"id": "test-account"}, env={})
         lease.acquire.return_value = ("test-home", None)
@@ -9958,7 +9974,7 @@ class ProviderReworkTests(unittest.TestCase):
         import codex_runner as runner
         with tempfile.TemporaryDirectory() as directory:
             options = SimpleNamespace(engine="gemini", agy_pool=str(Path(directory) / "pool.json"),
-                                      model="Neon", agy_account_id="test-account", agy_home=None, agy_proxy=None, timeout=2)
+                                      model="Neon", agy_account_ids=["test-account"], agy_home=None, agy_proxy=None, timeout=2)
             with mock.patch.object(agy_runner.AccountLease, "_post", return_value=(400, {
                     "ok": False, "code": "invalid_request", "error": "waitMs must be positive"})) as post, \
                     mock.patch.object(runner, "run_process") as process:

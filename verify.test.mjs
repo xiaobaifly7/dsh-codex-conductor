@@ -1586,25 +1586,40 @@ test('lockEngine runs every task, continuation and verification on Gemini with t
   assert.deepEqual(geminiOnly(verified.start().argv), ['gemini', 'gemini-4-neon-medium', undefined, undefined]);
 });
 
-test('Neon requires a matching account catalog and pins the approved account for the runner', async () => {
+test('Neon accepts uncached Ultra after reset and excludes a Hydrogen-only account even when active', async () => {
   const { geminiArgv } = await import('./engines.mjs');
   const accountPool = path.join(localAppData, 'neon-pool.json');
   const modelCatalog = path.join(localAppData, 'neon-catalog.json');
   const model = 'gemini-4-neon-high';
   const config = { gemini: { ...gemini, executionModel: model, accountPool, modelCatalog } };
-  writeFileSync(accountPool, JSON.stringify({ activeAccountIds: { google: 'unknown' },
-    accounts: ['unknown', 'hydro', 'full'].map(id => ({ id, dir: `D:/pool/${id}`, enabled: true })) }));
+  const pool = { activeAccountIds: { google: 'hydro' }, accounts: [
+    { id: 'hydro', dir: 'D:/pool/hydro', enabled: true },
+    { id: 'ultra', dir: 'D:/pool/ultra', enabled: true, quotas: { google: { weeklyFraction: 0.04,
+      weeklyResetTime: new Date(Date.now() + 3600_000).toISOString(), description: 'Gemini 4 Neon, Hydrogen' } } },
+  ] };
+  writeFileSync(accountPool, JSON.stringify(pool));
   const accounts = { hydro: { models: [{ id: 'gemini-4-hydrogen', efforts: ['high'] }] } };
-  assert.throws(() => geminiArgv({}, config), /目录/);
   writeFileSync(modelCatalog, JSON.stringify({ accounts }));
-  assert.throws(() => geminiArgv({}, config), /目录/);
+  assert.throws(() => geminiArgv({}, config), /没有可用账号/);
   assert.equal(geminiQuotaCap(accountPool, model, 10, { modelCatalog }).usableCount, 0);
+  pool.accounts[1].quotas.google.weeklyResetTime = new Date(Date.now() - 1000).toISOString();
+  writeFileSync(accountPool, JSON.stringify(pool));
+  const candidates = (args = {}) => {
+    const argv = geminiArgv(args, config);
+    return argv.filter((value, index) => argv[index - 1] === '--agy-account-id');
+  };
+  assert.deepEqual(candidates(), ['ultra']);
+  assert.equal(geminiQuotaCap(accountPool, model, 10, { modelCatalog }).usableCount, 1);
+  assert.deepEqual(candidates({ conversation_id: 'old', agy_home: 'D:/pool/ultra' }), ['ultra']);
+  assert.throws(() => candidates({ conversation_id: 'old', agy_home: 'D:/pool/hydro' }), /目录/);
+  pool.accounts.push({ id: 'full', dir: 'D:/pool/full', enabled: true });
+  writeFileSync(accountPool, JSON.stringify(pool));
   accounts.full = { models: [{ id: 'gemini-4-neon', efforts: ['high'] }] };
   writeFileSync(modelCatalog, JSON.stringify({ accounts }));
-  assert.equal(option(geminiArgv({}, config), '--agy-account-id'), 'full');
-  assert.equal(geminiQuotaCap(accountPool, model, 10, { modelCatalog }).usableCount, 1);
-  assert.throws(() => geminiArgv({ conversation_id: 'old', agy_home: 'D:/pool/unknown' }, config), /目录/);
-  assert.throws(() => geminiArgv({ conversation_id: 'old', agy_home: 'D:/pool/hydro' }, config), /目录/);
+  assert.deepEqual(candidates(), ['full', 'ultra']);
+  assert.deepEqual(candidates({ conversation_id: 'old', agy_home: 'D:/pool/ultra' }), ['ultra']);
+  rmSync(modelCatalog);
+  assert.equal(candidates()[0], 'ultra');
 });
 
 function writeQuotaCatalog(dir, ids) {
