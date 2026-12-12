@@ -3857,11 +3857,34 @@ def worktree_status(query):
     return {os.fsdecode(entry[3:]): entry[:2] for entry in raw.split(b"\0") if entry}
 
 
+def _worktree_branch_matches(query, routing):
+    branch = routing.get("worktree_branch")
+    if branch is None:
+        return not routing.get("worktree_job_id")
+    current = os.fsdecode(query("symbolic-ref", "--quiet", "HEAD", ok_codes=(0, 1))).rstrip("\r\n")
+    return current == f"refs/heads/{branch}"
+
+
+def _shared_worktree(routing):
+    return str(routing.get("worktree_branch", "")).startswith("conv/") and not routing.get("worktree_job_id")
+
+
+def _worktree_base_matches(query, routing, base, head):
+    return base == head or _shared_worktree(routing) or (routing.get("auto_resolve") and _is_ancestor(query, base, head))
+
+
 def worktree_commit_baseline(worktree, context=None):
     if not worktree:
         return None
+    routing = (context or {}).get("routing") or {}
+
     def capture(query):
         head = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
+        if not _worktree_branch_matches(query, routing):
+            return None
+        base = routing.get("worktree_base")
+        if base and routing.get("worktree_branch") and not _worktree_base_matches(query, routing, base, head):
+            return None
         merge = os.fsdecode(query("rev-parse", "--verify", "--quiet", "MERGE_HEAD", ok_codes=(0, 1))).strip()
         return head, worktree_status(query), merge, _resolve_trusted_merge_refs(query, context)
     return git_on_tree(local_path(worktree), time.monotonic() + 30, capture)
@@ -3893,11 +3916,13 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                 "unexpected_changes": listed[:50], "unexpected_changes_total": len(listed)}
 
     def commit(query):
+        if not _worktree_branch_matches(query, routing):
+            return review("worktree_branch_changed", "工作树已不在登记分支")
         top = Path(local_path(os.fsdecode(query("rev-parse", "--show-toplevel")).strip()))
         cwd = local_path(result.get("cwd") or getattr(args, "cwd", None) or str(top))
         scope = result.get("scope_paths") or result.get("scope") or getattr(args, "scope", None) or [cwd]
         roots = [scope_path(cwd, path, resolve=os.path.abspath) for path in scope]
-        shared = str(routing.get("worktree_branch", "")).startswith("conv/") and not routing.get("worktree_job_id")
+        shared = _shared_worktree(routing)
 
         def outside(names):
             return outside_paths(roots, ((normalized_path(top / name), name) for name in names))
@@ -3928,9 +3953,8 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
         base_sha = os.fsdecode(query("rev-parse", "--verify", worktree_base)).strip() if worktree_base else initial_head
         if initial_head != head_sha and not _is_ancestor(query, initial_head, head_sha):
             return review("history_rewritten", "开工时的 HEAD 不在当前分支历史中")
-        if base_sha != initial_head and not shared:
-            if not routing.get("auto_resolve") or not _is_ancestor(query, base_sha, initial_head):
-                return review("preexisting_commits", "开工时 HEAD 已偏离任务基线，不能归属给本单")
+        if not _worktree_base_matches(query, routing, base_sha, initial_head):
+            return review("preexisting_commits", "开工时 HEAD 已偏离任务基线，不能归属给本单")
         if not initial_merge and any(code[:1] not in (b" ", b"?") for code in initial.values()):
             return review("preexisting_index", "开工前已有暂存内容，保留原索引")
         current = worktree_status(query)
@@ -4022,11 +4046,13 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
             named = False
         identity = () if named else ("-c", "user.name=codex-conductor", "-c", "user.email=codex-conductor@localhost")
         msg = f"{run_dir.name}: {title}" if title else (f"{run_dir.name}: merge conflict resolved" if merging else run_dir.name)
+        if merging and os.fsdecode(query("write-tree")).strip() != staged_tree:
+            return review("index_changed", "合并索引在检查后已变化")
         if os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip() != head_sha:
             return review("index_changed", "提交前 HEAD 已变化")
+        if not _worktree_branch_matches(query, routing):
+            return review("worktree_branch_changed", "提交前工作树已不在登记分支")
         if merging:
-            if os.fsdecode(query("write-tree")).strip() != staged_tree:
-                return review("index_changed", "合并索引在检查后已变化")
             query(*identity, "commit", "-q", "--no-edit", "-m", msg)
         else:
             query(*identity, "--literal-pathspecs", "commit", "-q", "-m", msg, "--only",
@@ -4589,6 +4615,12 @@ def parse_final_message(final):
         return report, repaired
 
 
+def _withhold_unsafe_delivery(result):
+    if result.get("worktree_delivery_paths") and (
+            result.get("status") != "completed" or result.get("needs_manual_review") or result.get("worktree_commit_error")):
+        result["worktree_delivery_paths"] = []
+
+
 def execute(args, prompt, run_dir):
     run_dir.mkdir(parents=True, exist_ok=True)
     args.cwd = os.path.realpath(args.cwd)
@@ -4727,6 +4759,7 @@ def execute(args, prompt, run_dir):
         result["verification_version_reason"] = reason
 
     def finish(result):
+        _withhold_unsafe_delivery(result)
         if result.get("error_kind") == "process_cleanup_failed":
             result["cleanup_pending"] = True
         if not gemini and args.sandbox == "read-only" and args.resume and state.get("thread_id") != args.resume:
@@ -4884,6 +4917,11 @@ def execute(args, prompt, run_dir):
         if writes:
             # Jobs queued before --scope existed have no scope in args.json.
             commit_baseline = worktree_commit_baseline(worktree, context)
+            if worktree and commit_baseline is None:
+                message = "开工时无法确认工作树的登记分支和 HEAD，未启动任务，需人工复核"
+                return {**base, "status": "failed", "error_kind": "missing_baseline", "error": message,
+                        "worktree_commit_error": message, "needs_manual_review": True, "manual_review_reason": "missing_baseline",
+                        "retryable": False, "attempts": 0, "duration_s": round(time.time() - started, 1)}
             snapshot_at = time.time()
             if IS_WIN and worktree:
                 short_names = ShortNames(worktree)
@@ -5307,6 +5345,7 @@ def read_prompt(strict=False):
 
 
 def stage_result(job_dir, result, *, activity=None):
+    _withhold_unsafe_delivery(result)
     tmp = job_dir / "result.json.tmp"
     if activity is None:
         activity = runner_activity(job_dir / "events.jsonl")
@@ -5427,11 +5466,11 @@ def _metrics_dir_for(job_dir):
 
 
 def _append_metrics_line(metrics_dir, filename, record):
+    append_metrics_rows(metrics_dir, filename, (record,))
+
+
+def append_metrics_rows(metrics_dir, filename, rows):
     metrics_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    except UnicodeEncodeError:
-        line = (json.dumps(record, separators=(",", ":")) + "\n").encode("ascii")
     lock_path = metrics_dir / "ledger.lock"
     deadline = time.monotonic() + 2.0
     lock = None
@@ -5442,10 +5481,17 @@ def _append_metrics_line(metrics_dir, filename, record):
         if time.monotonic() >= deadline:
             raise TimeoutError("Timed out waiting for metrics ledger lock")
         time.sleep(0.005)
-    with lock:
-        with open(metrics_dir / filename, "ab") as handle:
-            handle.write(line)
-            handle.flush()
+    with lock, open(metrics_dir / filename, "a+b") as handle:
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                handle.write(b"\n")
+        for record in rows:
+            try:
+                line = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            except UnicodeEncodeError:
+                line = json.dumps(record, separators=(",", ":")).encode("ascii")
+            handle.write(line + b"\n")
 
 
 def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
@@ -5614,8 +5660,27 @@ def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
     }
 
 
+def _mark_metrics_pending(job_dir, key, error):
+    pending = Path(job_dir) / "metrics.pending"
+    detail = type(error).__name__
+    if isinstance(error, TimeoutError):
+        detail += " waiting for metrics ledger lock"
+    elif isinstance(error, OSError):
+        detail += f" errno={error.errno}"
+    try:
+        pending.mkdir(exist_ok=True)
+        if not pending.resolve().is_relative_to(pending.parent.resolve()):
+            raise OSError("metrics pending directory outside job")
+        with suppress(FileExistsError), (pending / key).open("x", encoding="utf-8") as marker:
+            marker.write(detail)
+    except OSError as failure:
+        detail += f"; pending marker failed: {type(failure).__name__} errno={failure.errno}"
+    with suppress(OSError, ValueError):
+        print(f"metrics pending {pending.parent.name}/{key}: {detail}", file=sys.stderr)
+
+
 def append_job_metrics(job_dir, result, *, activity=None):
-    with suppress(Exception):
+    try:
         metrics_dir = _metrics_dir_for(job_dir)
         if metrics_dir is None:
             return
@@ -5623,6 +5688,10 @@ def append_job_metrics(job_dir, result, *, activity=None):
         ts = record.get("finished_at") if isinstance(record.get("finished_at"), (int, float)) else time.time()
         month = time.strftime("%Y%m", time.localtime(ts))
         _append_metrics_line(metrics_dir, f"jobs-{month}.jsonl", record)
+        return True
+    except Exception as error:
+        _mark_metrics_pending(job_dir, "job", error)
+        return False
 
 
 def record_risk_skip_job(job_id, reason=""):
@@ -5666,7 +5735,7 @@ def record_risk_skip_job(job_id, reason=""):
 
 
 def append_review_metrics(job_dir, job_id, entry, review_index):
-    with suppress(Exception):
+    try:
         metrics_dir = _metrics_dir_for(job_dir)
         if metrics_dir is None:
             return
@@ -5682,6 +5751,10 @@ def append_review_metrics(job_dir, job_id, entry, review_index):
         }
         month = time.strftime("%Y%m", time.localtime(reviewed_at))
         _append_metrics_line(metrics_dir, f"reviews-{month}.jsonl", record)
+        return True
+    except Exception as error:
+        _mark_metrics_pending(job_dir, f"review-{review_index}", error)
+        return False
 
 
 def write_result(job_dir, result, *, activity=None):
@@ -6199,7 +6272,7 @@ def review_job(args, review):
         tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
         os.replace(tmp, job_dir / "reviews.json")
         review_index = len(data["history"])
-    append_review_metrics(job_dir, args.job_id, entry, review_index)
+        append_review_metrics(job_dir, args.job_id, entry, review_index)
     return job_status(args.job_id)
 
 
@@ -6266,6 +6339,7 @@ def enriched_status(job_id, job_dir, value, record=None):
                                                                          conversation_id=value.get("conversation_id"),
                                                                          agy_home=(value.get("task_options") or {}).get("agy_home"))
     result = {**metadata, **diff_fields(job_dir), **value, "job_id": job_id}
+    _withhold_unsafe_delivery(result)
     if finished is None and "repeat_guard" not in result:
         result["repeat_guard"] = job_repeat_guard(job_dir)
     # Same timestamps as the job listing: a review needs to know when this round finished.
@@ -7360,6 +7434,40 @@ def keep_fallback_child(job_dir, result=None):
     return False
 
 
+def _retry_pending_metrics(job_dir, *, deleting):
+    pending = job_dir / "metrics.pending"
+    lock_path = job_dir / "reviews.lock"
+    if not pending.exists() and not (deleting and lock_path.exists()):
+        return True
+    if not all(path.resolve().is_relative_to(job_dir.resolve()) for path in (pending, lock_path)):
+        return False
+    lock = acquire_file_lock(lock_path)
+    if lock is None:
+        return False
+    with lock:
+        if not pending.exists():
+            return True
+        try:
+            result = json.loads((job_dir / "result.json").read_text("utf-8"))
+            job = pending / "job"
+            if job.exists():
+                if not append_job_metrics(job_dir, result):
+                    return False
+                job.unlink()
+            if any(pending.iterdir()):
+                value = {**job_metadata(job_dir), **result}
+                for index, entry in enumerate(read_reviews(job_dir, value)["history"], 1):
+                    marker = pending / f"review-{index}"
+                    if marker.exists():
+                        if not append_review_metrics(job_dir, job_dir.name, entry, index):
+                            return False
+                        marker.unlink()
+            pending.rmdir()
+            return True
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+
+
 def prune_old(subdir):
     """仅尽力清理过期结果，以及已无进程且长期没有活动的未完成任务。"""
     root = HOME / subdir
@@ -7377,6 +7485,8 @@ def prune_old(subdir):
                 expired = result.stat().st_mtime < cutoff
             else:
                 expired = max(p.stat().st_mtime for p in [d, *d.rglob("*")]) < cutoff
+            if subdir == "jobs" and not _retry_pending_metrics(d, deleting=expired):
+                continue
             if expired and not (subdir == "jobs" and keep_fallback_child(d)):
                 shutil.rmtree(d, ignore_errors=True)
         except (OSError, ValueError):
@@ -7517,6 +7627,8 @@ def prune_storage(max_storage_mb, keep=()):
             continue
         try:
             if (d / "result.json").stat().st_mtime >= time.time() - PRUNE_FINISH_GRACE:
+                continue
+            if kind == "jobs" and not _retry_pending_metrics(HOME / "jobs" / d.name, deleting=True):
                 continue
             size = storage_size(d)
             shutil.rmtree(d, ignore_errors=True)

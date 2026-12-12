@@ -506,6 +506,9 @@ export function registerRuntimeTool({ ctx, conductor, moduleUrl, loadedIdentity,
   let pendingController;
   let disposed = false;
   let idleWait = null;
+  function requireActive() {
+    if (disposed) throw Object.assign(new Error('运行实例已卸载，请刷新面板后重试。'), { status: 409 });
+  }
   function readPending() {
     if (!pendingFile) return null;
     try {
@@ -537,7 +540,7 @@ export function registerRuntimeTool({ ctx, conductor, moduleUrl, loadedIdentity,
   function pendingView() {
     const value = readPending();
     if (value?.expected_module === moduleUrl || (value?.expected_module && loadedRecord(loadedFile).record?.module === value.expected_module)) {
-      clearPending(value.id);
+      if (!disposed) clearPending(value.id);
       return null;
     }
     return value && { changes: value.changes, saved_at: value.saved_at, error: value.error,
@@ -644,13 +647,13 @@ export function registerRuntimeTool({ ctx, conductor, moduleUrl, loadedIdentity,
       const profile = profileRecord(profileFile, moduleUrl);
       settingsEdits(profile, pending.changes);
       const result = await reload(current, signal, pending.changes, pending);
-      if (readPending()?.id === pending.id) {
+      if (!disposed && readPending()?.id === pending.id) {
         if (result.confirmed) clearPending(pending.id);
         else writePending({ ...readPending(), error: '设置已写入，但尚未确认生效。请刷新运行状态；无需重复保存。' });
       }
       return { ...result, pending_settings: pendingView() };
     } catch (error) {
-      if (!signal?.aborted && readPending()?.id === pending.id) {
+      if (!disposed && !signal?.aborted && readPending()?.id === pending.id) {
         writePending({ ...readPending(), error: `设置未能生效：${error.message} 请修改后重新保存，或撤销这次修改。` });
       }
       if (signal?.aborted) throw error;
@@ -708,6 +711,7 @@ export function registerRuntimeTool({ ctx, conductor, moduleUrl, loadedIdentity,
     output: { schema: { type: 'object', additionalProperties: true },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }] },
     cancelPending() {
+      requireActive();
       const pending = readPending();
       if (pending?.expected_module && pendingView()) throw Object.assign(new Error('设置已写入，不能撤销。请等待加载后再保存新的设置。'), { status: 409 });
       clearPending();
@@ -757,6 +761,7 @@ export function registerRuntimeTool({ ctx, conductor, moduleUrl, loadedIdentity,
         }
         current = snapshot(count, active_error, action === 'status' && exec?.panel === true);
         if (action === 'status') return { ...current, status: 'status' };
+        requireActive();
         if (when === 'idle' && current.sessions_error && !pendingReload(current) && (changes || current.state !== 'synchronized')) {
           return { ...current, status: 'failed', error_kind: 'session_status_unavailable', error_status: 503, error: current.sessions_error };
         }

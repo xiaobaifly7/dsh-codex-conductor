@@ -78,13 +78,15 @@ function createPluginHarness({
   log,
   configOverrides = {},
   statusOverride = null,
+  beforeStart,
+  jobs = new Map(),
+  loadPlugin = apply,
+  seqBox = { value: 0 },
 }) {
   const tools = new Map();
-  const jobs = new Map();
   const autoResolveStarts = [];
   const verifyStarts = [];
   const notifications = [];
-  const seqBox = { value: 0 };
   const disposers = [];
 
   const toListedJob = (j) => {
@@ -119,6 +121,7 @@ function createPluginHarness({
   const runner = async (_cfg, argv, opts = {}) => {
     const cmd = argv[0];
     if (cmd === 'start') {
+      await beforeStart?.();
       const payload = JSON.parse(opts.stdin || '{}');
       const cwdIdx = argv.indexOf('--cwd');
       const cwd = cwdIdx >= 0 ? argv[cwdIdx + 1] : (payload.cwd || repo);
@@ -252,7 +255,7 @@ function createPluginHarness({
   globalThis.setInterval = () => ({ unref: () => {} });
   globalThis.clearInterval = () => {};
   try {
-    apply(ctx, {
+    loadPlugin(ctx, {
       stateDir,
       workspaces: [repo],
       defaultEngine: 'codex',
@@ -327,6 +330,93 @@ function createPluginHarness({
     dispose: () => { for (const d of disposers) { try { d(); } catch {} } },
   };
 }
+
+async function deliveryHarness(context, name, overrides = {}) {
+  const quote = '实现并行任务X和任务Y';
+  const options = { ...createTempRepo(name), sessionId: 'session-777bb111-case', log: [userEvent(quote)], seqBox: { value: 0 } };
+  const harness = createPluginHarness({ ...options, ...overrides });
+  context.after(harness.dispose);
+  await harness.tools.get('codex_intent').execute({ action: 'open', quote, tag: '并行XY' }, harness.exec);
+  const start = async (file, task, instance = harness) => {
+    const result = await instance.tools.get('codex_run').execute({
+      write: true, cwd: options.repo, intent_id: 'I1', task: `在 ${file} 实现任务 ${task}`, scope: [file], acceptance: [`任务 ${task} 生效`],
+    }, instance.exec);
+    return instance.jobs.get(result.job_id);
+  };
+  const settle = job => harness.tools.get('codex_status').execute({ job_id: job.job_id, wait_seconds: 0 }, harness.exec);
+  return { options, harness, start, settle };
+}
+
+test('auto-resolve preserves an unstaged manual conflict draft in the source slot', async context => {
+  const { harness, start, settle } = await deliveryHarness(context, 'manual');
+  const file = 'src/shared.txt';
+  const first = await start(file, 'X'), second = await start(file, 'Y');
+  for (const [job, text] of [[first, 'X'], [second, 'Y']]) {
+    writeFileSync(path.join(job.cwd, file), `${text}\nline2-initial\n`);
+    job.worktree_commit = commitAll(job.cwd, `${job.job_id}: ${text}`);
+    job.status = job.execution_status = 'completed';
+    await settle(job);
+  }
+  const resolve = harness.autoResolveStarts[0];
+  assert.ok(resolve);
+  const draft = path.join(second.cwd, file);
+  writeFileSync(draft, 'manual draft\n');
+  assert.match(git(second.cwd, 'status', '--porcelain'), /UU/);
+  assert.throws(() => git(resolve.cwd, 'merge', '--no-edit', second.context.routing.worktree_branch));
+  writeFileSync(path.join(resolve.cwd, file), 'X\nY\nline2-initial\n');
+  resolve.worktree_commit = commitAll(resolve.cwd, `${resolve.job_id}: resolve`);
+  resolve.status = resolve.execution_status = 'completed';
+  await settle(resolve);
+  assert.equal(readFileSync(draft, 'utf8'), 'manual draft\n');
+  assert.match(git(second.cwd, 'status', '--porcelain'), /UU/);
+  assert.notEqual(Object.values(harness.readJobWorktrees().slots).find(slot => slot.path === second.cwd).status, 'idle');
+});
+
+test('timeout delivery paths never move incomplete ignored files, including during reconciliation', async context => {
+  const { options, harness, start, settle } = await deliveryHarness(context, 'timeout');
+  const file = 'src/result.json';
+  writeFileSync(path.join(options.repo, '.gitignore'), `${file}\n`);
+  commitAll(options.repo, 'ignore');
+  const job = await start(file, 'X');
+  writeFileSync(path.join(job.cwd, file), '{"incomplete":');
+  Object.assign(job, { status: 'failed', execution_status: 'failed', error_kind: 'timeout',
+    files_changed: [{ path: file, change: 'added' }], files_changed_total: 1,
+    worktree_delivery_paths: [file], worktree_head: git(job.cwd, 'rev-parse', 'HEAD') });
+  await settle(job);
+  await harness.tools.get('codex_worktree').execute({ action: 'status' }, harness.exec);
+  assert.equal(existsSync(path.join(options.repo, file)), false);
+  assert.equal(readFileSync(path.join(job.cwd, file), 'utf8'), '{"incomplete":');
+  assert.equal(Object.values(harness.readJobWorktrees().slots).find(slot => slot.path === job.cwd).status, 'retained');
+});
+
+test('reload never lends an unregistered start slot to a second writer', async context => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const { options, harness, start } = await deliveryHarness(context, 'reload', {
+    beforeStart() { entered.resolve(); return release.promise; },
+  });
+  const pending = start('src/one.txt', 'X');
+  await entered.promise;
+  const [slot] = Object.values(harness.readJobWorktrees().slots);
+  assert.equal(slot.status, 'in_use');
+  assert.equal(slot.job_id, null);
+  harness.dispose();
+  const current = createPluginHarness({ ...options, jobs: harness.jobs, loadPlugin: (await import('./index.mjs?reload-slot')).apply });
+  context.after(current.dispose);
+  let second, during;
+  try {
+    await current.tools.get('codex_worktree').execute({ action: 'status' }, current.exec);
+    during = Object.values(current.readJobWorktrees().slots).find(item => item.path === slot.path);
+    second = await start('src/two.txt', 'Y', current);
+  } finally { release.resolve(); }
+  const first = await pending;
+  assert.equal(during.status, 'in_use');
+  assert.notEqual(first.cwd, second.cwd);
+  const slots = Object.values(current.readJobWorktrees().slots);
+  for (const job of [first, second]) {
+    assert.equal(slots.find(item => item.path === job.cwd)?.job_id, job.job_id);
+    assert.equal(git(job.cwd, 'symbolic-ref', '--short', 'HEAD'), job.context.routing.worktree_branch);
+  }
+});
 
 // ============================================================================
 // Review #1: Merge commit deletion bypass (Counterexamples A, B, C + positive)

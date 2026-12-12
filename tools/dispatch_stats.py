@@ -100,7 +100,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
-from codex_runner import usage_delta, usage_thread_id
+from codex_runner import append_metrics_rows, usage_delta, usage_thread_id
 sys.path.pop(0)
 
 try:
@@ -772,18 +772,9 @@ def run_backfill(
 
     if not dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
-        for month, rows in sorted(job_buckets.items()):
-            path = out_dir / f"jobs-{month}.jsonl"
-            with open(path, "ab") as handle:
-                for row in rows:
-                    line = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                    handle.write(line)
-        for month, rows in sorted(review_buckets.items()):
-            path = out_dir / f"reviews-{month}.jsonl"
-            with open(path, "ab") as handle:
-                for row in rows:
-                    line = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                    handle.write(line)
+        for kind, buckets in (("jobs", job_buckets), ("reviews", review_buckets)):
+            for month, rows in sorted(buckets.items()):
+                append_metrics_rows(out_dir, f"{kind}-{month}.jsonl", rows)
 
     return {
         "out_dir": str(out_dir),

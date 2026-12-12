@@ -2,6 +2,15 @@
 
 [English](#english)
 
+`0.9.274.1` 交付和持久记录保护
+
+- 自动解冲突完成后，核对源槽位的分支、提交、冲突索引、工作区内容和核验占用。手工稿及无法核实的现场留在原槽位。
+- 写单和核验借用空闲槽位前检查忽略文件，取消切换后的整树清理。超时、取消或待人工复核的产物留在槽位，后续对账也不搬回原仓。
+- runner 在开工和提交前复核登记分支及提交。会话和目的合并锁定目标引用及原提交，确认目标更新后才报告成功和清理来源。
+- WSL 核对短名对应的文件，POSIX 核对文件身份。保留写入后被移除的链接的越界证据，核对快照跳过目录中已跟踪文件的删除和命令改动。
+- 同一状态目录的实例共享启动占位、暂存通知和发送队列。旧实例卸载后不能覆盖或撤销新面板保存的设置。
+- 作业和评审账本在残缺末行后另起一行。写入失败会告警并标记待补记，补记成功前保留作业目录。
+
 `0.9.274` 派单、用量、恢复和总览优化
 
 - Windows 原生 runner 将文件事件、并发归属及交付清单中的 8.3 短名展开为长名，保留目录联接本身，避免重复计数、误报越界或漏交补丁。Linux 上 Git 拒绝检查链接子路径时，插件核对后给出具体链接错误。
@@ -594,6 +603,13 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.274.1` Delivery and persistent records
+- Preserve manual conflict drafts and late ignored files. Leave incomplete or unconfirmed outputs in their original slots during settlement and reconciliation.
+- Check the registered branch before work and before committing. Bind main updates to the expected branch and revision, then verify the result before removing the source.
+- Check short names on WSL and file identity on POSIX. Retain evidence of writes through removed links and account for tracked changes in directories omitted from snapshots.
+- Keep slot reservations, held notices and send order across reloads. Prevent a disposed panel from overwriting newer settings.
+- Separate ledger entries from truncated tails. Report failed appends and preserve job records until pending entries can be written.
 
 `0.9.274` Dispatch, accounting, recovery and workspace overview
 - Expand Windows 8.3 names in file events, concurrent attribution and delivery lists while preserving junctions. This prevents duplicate changes, false scope violations and missed patches. On Linux, identify the offending link when Git rejects a path below it.

@@ -9895,14 +9895,15 @@ class RunnerTests(unittest.TestCase):
                         self.assertTrue(result.get("needs_manual_review"))
                         self.assertTrue(result.get("worktree_commit_error"))
 
-    def delivery_job(self, root, git, edit, *, cwd=None, scope=(), writable=(), routing=None, before_snapshot=None, patches=()):
+    def delivery_job(self, root, git, edit, *, cwd=None, scope=(), writable=(), routing=None, before_snapshot=None,
+                     patches=(), expected_status="completed", failure=None):
         import codex_runner as runner
 
-        route = {"worktree_path": str(root), "worktree_branch": "job/delivery",
+        route = {"worktree_path": str(root), "worktree_branch": git("branch", "--show-current").strip(),
                  "worktree_base": git("rev-parse", "HEAD").strip(), **(routing or {})}
         args = SimpleNamespace(cwd=str(cwd or root), sandbox="workspace-write", scope=list(scope), resume=None,
                                writable_roots=list(map(str, writable)), timeout=60, repeat_guard="off", no_diff=True,
-                               schema=None, context={"write": True, "routing": route})
+                               schema=None, retries=0, backoff=0, context={"write": True, "routing": route})
         snapshot = runner.snapshot_before
 
         def start(*params):
@@ -9914,9 +9915,11 @@ class RunnerTests(unittest.TestCase):
             edit()
             state = {**runner.attempt_state(None), "completed": True, "last_text": "done"}
             for path in patches:
-                change = {"path": path, "kind": "update"}
+                change = path if isinstance(path, dict) else {"path": path, "kind": "update"}
                 runner.observe_patch(args, state, change, time.time_ns())
-                state["file_changes"].append((change["path"], "update"))
+                state["file_changes"].append((change["path"], change["kind"]))
+            if failure:
+                state.update(completed=False, end_reason=failure)
             return state
 
         with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])), \
@@ -9924,8 +9927,60 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(runner, "router_reachable", return_value=True), \
                 mock.patch.object(runner, "run_attempt", side_effect=attempt):
             result = runner.execute(args, "delivery", root.parent / (root.name + "-run"))
-        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["status"], expected_status)
         return result
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_rejects_changed_slot_base_before_start(self):
+        root, sub, git = self.git_repo("changed-slot-base")
+        git("switch", "-qc", "job/case/1")
+        base = git("rev-parse", "HEAD").strip()
+        git("commit", "--allow-empty", "-qm", "other job")
+        result = self.delivery_job(root, git, lambda: (sub / "a.txt").write_bytes(b"changed"),
+                                   routing={"worktree_base": base}, patches=["sub/a.txt"], expected_status="failed")
+        self.assertEqual(result["attempts"], 0)
+        self.assertTrue(result["needs_manual_review"])
+        self.assertEqual((sub / "a.txt").read_bytes(), b"original\n")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_requires_registered_branch_even_at_same_commit(self):
+        import codex_runner as runner
+
+        for when in ("before", "during", "detached", "staged"):
+            with self.subTest(when=when):
+                root, sub, git = self.git_repo("branch-" + when)
+                git("switch", "-qc", "job/case/1")
+                git("branch", "other")
+                initial = git("rev-parse", "HEAD").strip()
+                if when == "before":
+                    git("switch", "-q", "other")
+
+                def edit():
+                    if when == "during":
+                        git("switch", "-q", "other")
+                    elif when == "detached":
+                        git("switch", "-q", "--detach")
+                    (sub / "a.txt").write_bytes(b"changed")
+
+                actual = runner.git
+
+                def switch_after_stage(directory, *argv, **options):
+                    data = actual(directory, *argv, **options)
+                    if when == "staged" and argv == ("write-tree",):
+                        git("switch", "-q", "other")
+                    return data
+
+                with mock.patch.object(runner, "git", side_effect=switch_after_stage):
+                    result = self.delivery_job(root, git, edit, routing={"worktree_branch": "job/case/1"},
+                                               patches=["sub/a.txt"], expected_status="failed" if when == "before" else "completed")
+                self.assertTrue(result.get("needs_manual_review"))
+                self.assertIn("worktree_commit_error", result)
+                self.assertNotIn("worktree_commit", result)
+                for ref in ("HEAD", "other", "job/case/1"):
+                    self.assertEqual(git("rev-parse", ref).strip(), initial)
+                self.assertEqual((sub / "a.txt").read_bytes(), b"original\n" if when == "before" else b"changed")
+                if when == "during":
+                    self.assertEqual(git("diff", "--cached", "--name-only"), "")
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_ignore_rule_does_not_claim_existing_file(self):
@@ -9970,7 +10025,7 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 root, sub, git = self.git_repo(mode)
                 head = git("rev-parse", "HEAD").strip()
-                routing = {"worktree_path": str(root), "worktree_branch": "job/gated", "worktree_base": head}
+                routing = {"worktree_path": str(root), "worktree_branch": git("branch", "--show-current").strip(), "worktree_base": head}
                 prompt = json.dumps({"prompt": "fixture", "context": {**self.sample_context(), "routing": routing}})
                 job = self.invoke("--context-json", "--cwd", str(sub), "--sandbox", "workspace-write",
                                   "--scope", ".", "--no-diff", command="start", mode=mode, prompt=prompt)
@@ -10144,7 +10199,8 @@ class RunnerTests(unittest.TestCase):
         return Path(buffer.value)
 
     def invoke_delivery_patch(self, root, cwd, path, *, scope=".", action="update"):
-        route = {"worktree_path": str(root), "worktree_branch": "job/patch"}
+        branch = subprocess.check_output(["git", "-C", str(root), "branch", "--show-current"], text=True).strip()
+        route = {"worktree_path": str(root), "worktree_branch": branch}
         prompt = json.dumps({"prompt": "fixture", "context": {**self.sample_context(), "routing": route}})
         return self.invoke("--context-json", "--cwd", str(cwd), "--sandbox", "workspace-write",
                            "--scope", scope, "--no-diff", command="start" if action.endswith("gated") else "run",
@@ -10330,6 +10386,7 @@ class RunnerTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_shared_writer_does_not_claim_peer_commit(self):
         root, sub, git = self.git_repo("shared-peer")
+        git("switch", "-qc", "conv/shared")
 
         def edit():
             (root / "peer.txt").write_bytes(b"peer")
@@ -10345,6 +10402,7 @@ class RunnerTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_shared_writer_reports_own_commits_before_concurrent_tip(self):
         root, sub, git = self.git_repo("shared-commits")
+        git("switch", "-qc", "conv/shared")
         ours = []
 
         def edit():
@@ -10367,6 +10425,7 @@ class RunnerTests(unittest.TestCase):
         import codex_runner as runner
 
         root, sub, git = self.git_repo("shared-after")
+        git("switch", "-qc", "conv/shared")
         actual = runner.git
         ours = []
 
@@ -10386,6 +10445,43 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result.get("worktree_commit"), ours[0])
         self.assertEqual(result["worktree_commits"], ours)
         self.assertEqual(result["worktree_head"], git("rev-parse", "HEAD").strip())
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_withholds_ignored_output_on_timeout_or_manual_review(self):
+        for case in ("timeout", "review", "success"):
+            with self.subTest(case=case):
+                root, sub, git = self.git_repo("ignored-" + case)
+                if case == "review":
+                    (sub / "a.txt").write_bytes(b"prior")
+                    git("add", "sub/a.txt")
+                target = sub / "result.log"
+                result = self.delivery_job(root, git, lambda: target.write_bytes(b"incomplete"), scope=["sub/result.log"],
+                                           patches=[{"path": "sub/result.log", "kind": "add"}],
+                                           expected_status="failed" if case == "timeout" else "completed",
+                                           failure="timeout" if case == "timeout" else None)
+                if case == "timeout":
+                    self.assertEqual(result["error_kind"], "timeout")
+                if case == "review":
+                    self.assertTrue(result.get("needs_manual_review"))
+                self.assertEqual(target.read_bytes(), b"incomplete")
+                self.assertIn("sub/result.log", [entry["path"] for entry in result["files_changed"]])
+                self.assertEqual(result.get("worktree_delivery_paths", []), ["sub/result.log"] if case == "success" else [])
+
+    def test_delivery_withholds_stale_paths_on_publish_and_status(self):
+        import codex_runner as runner
+
+        for index, state in enumerate(({"status": "cancelled"}, {"status": "failed", "error_kind": "timeout"},
+                                       {"status": "completed", "needs_manual_review": True},
+                                       {"status": "completed", "worktree_commit_error": "conflict"})):
+            with self.subTest(state=state):
+                value = {**state, "worktree_delivery_paths": ["result.log"]}
+                directory = self.stored_job(f"stale-{index}", value)
+                with mock.patch.object(runner, "HOME", directory.parent.parent):
+                    status = runner.job_status(directory.name)
+                    runner.write_result(directory, value)
+                saved = json.loads((directory / "result.json").read_text("utf-8"))
+                self.assertFalse(status.get("worktree_delivery_paths"))
+                self.assertFalse(saved.get("worktree_delivery_paths"))
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_ignored_outputs_require_new_in_scope_snapshot_evidence(self):
@@ -12074,6 +12170,93 @@ class MetricsLedgerTests(unittest.TestCase):
                 status = cr.review_job(review_args, {"status": "verified"})
             self.assertEqual(status["verification_status"], "verified")
 
+    def submit_metrics_review(self, args, status):
+        mark = "met" if status == "verified" else "not_met"
+        return self.runner.review_job(args, {"status": status, "notes": "", "accepted_deviations": [],
+                                             "criteria": [{"index": 1, "status": mark, "evidence": "checked"}]})
+
+    def test_metrics_lock_timeout_defers_pruning_until_job_and_reviews_are_recorded(self):
+        runner = self.runner
+        original_lock = runner.acquire_file_lock
+
+        def busy_ledger(path, blocking=False):
+            if path.name == "ledger.lock":
+                return None
+            return original_lock(path, blocking=blocking)
+
+        for cleanup in ("age", "storage"):
+            with self.subTest(cleanup=cleanup), mock.patch.object(runner, "HOME", self.home):
+                directory = self._make_job_dir("pending-" + cleanup)
+                args = SimpleNamespace(job_id=directory.name, reviewer="owner")
+                messages = io.StringIO()
+                with mock.patch.object(runner, "acquire_file_lock", side_effect=busy_ledger), \
+                        mock.patch.object(runner.time, "monotonic", side_effect=[0, 2.1] * 3), \
+                        mock.patch.object(sys, "stderr", messages):
+                    runner.write_result(directory, {"status": "completed", "duration_s": 10, "context": {"acceptance": ["item"]}})
+                    self.submit_metrics_review(args, "needs_changes")
+                    reviewed = self.submit_metrics_review(args, "verified")
+                self.assertEqual(reviewed["verification_status"], "verified")
+                self.assertEqual(json.loads((directory / "result.json").read_text("utf-8"))["status"], "completed")
+                self.assertEqual(messages.getvalue().count("TimeoutError"), 3)
+                pending = directory / "metrics.pending"
+                self.assertEqual(sorted(marker.name for marker in pending.iterdir()), ["job", "review-1", "review-2"])
+                self.assertTrue(all("TimeoutError" in marker.read_text("utf-8") for marker in pending.iterdir()))
+                old = time.time() - runner.PRUNE_TTL - 86400
+                os.utime(directory / "result.json", (old, old))
+
+                def prune():
+                    if cleanup == "age":
+                        runner.prune_old("jobs")
+                    else:
+                        runner.prune_storage(0)
+
+                with mock.patch.object(runner, "acquire_file_lock", side_effect=busy_ledger), \
+                        mock.patch.object(runner.time, "monotonic", side_effect=[0, 2.1]), \
+                        mock.patch.object(sys, "stderr", io.StringIO()):
+                    prune()
+                self.assertTrue((directory / "reviews.json").is_file())
+                prune()
+                self.assertFalse(directory.exists())
+                jobs = [row for row in self._read_ledger("jobs") if row["job_id"] == directory.name]
+                reviews = [row for row in self._read_ledger("reviews") if row["job_id"] == directory.name]
+                self.assertEqual([row["status"] for row in jobs], ["completed"])
+                self.assertEqual([(row["review_index"], row["status"]) for row in reviews],
+                                 [(1, "needs_changes"), (2, "verified")])
+
+    def test_metrics_pruning_waits_for_unsettled_review(self):
+        runner = self.runner
+        with mock.patch.object(runner, "HOME", self.home):
+            for cleanup in ("age", "storage"):
+                with self.subTest(cleanup=cleanup):
+                    directory = self._make_job_dir("reviewing-" + cleanup)
+                    runner.write_result(directory, {"status": "completed"})
+                    old = time.time() - runner.PRUNE_TTL - 86400
+                    os.utime(directory / "result.json", (old, old))
+                    with runner.acquire_file_lock(directory / "reviews.lock", blocking=True):
+                        if cleanup == "age":
+                            runner.prune_old("jobs")
+                        else:
+                            runner.prune_storage(0)
+                        self.assertTrue((directory / "result.json").is_file())
+
+    def test_metrics_retry_recovers_earlier_review_without_repeating_successes(self):
+        runner = self.runner
+        directory = self._make_job_dir("partial-review", args_data={
+            "cwd": str(self.home), "context": {"owner": "owner", "task": "verify the item", "acceptance": ["item"], "write": True}})
+        args = SimpleNamespace(job_id=directory.name, reviewer="owner")
+        with mock.patch.object(runner, "HOME", self.home):
+            runner.write_result(directory, {"status": "completed"})
+            with mock.patch.object(runner, "_append_metrics_line", side_effect=TimeoutError("ledger lock")), \
+                    mock.patch.object(sys, "stderr", io.StringIO()):
+                self.submit_metrics_review(args, "needs_changes")
+            self.submit_metrics_review(args, "verified")
+            runner.prune_old("jobs")
+            runner.prune_old("jobs")
+        self.assertTrue(directory.is_dir())
+        self.assertFalse((directory / "metrics.pending").exists())
+        self.assertEqual(len(self._read_ledger("jobs")), 1)
+        self.assertEqual(sorted(row["review_index"] for row in self._read_ledger("reviews")), [1, 2])
+
     def test_concurrent_metrics_append_produces_valid_lines(self):
         cr = self.runner
         count = 32
@@ -13424,6 +13607,7 @@ class PerJobWorktreeTests(unittest.TestCase):
         (repo / "a.txt").write_text("from-main\n", "utf-8")
         git_in(repo, "add", "-A")
         git_in(repo, "commit", "-q", "-m", "main-job: main edit")
+        git_in(repo, "switch", "-qc", "job/intent1/res123")
 
         merge_proc = subprocess.run(
             ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-ff", "--no-commit", "side"],
@@ -13510,6 +13694,7 @@ class PerJobWorktreeTests(unittest.TestCase):
 
         # 4a: Executor self-committed an in-scope edit leaving a clean working tree -> must record worktree_commit == HEAD
         repo_ok, base_ok = init_repo("mf4-self-commit-ok")
+        git_in(repo_ok, "switch", "-qc", "job/mf4/ok")
         (repo_ok / "a.txt").write_text("a-self-committed\n", "utf-8")
         git_in(repo_ok, "add", "-A")
         git_in(repo_ok, "commit", "-q", "-m", "executor manual commit")
@@ -13533,6 +13718,7 @@ class PerJobWorktreeTests(unittest.TestCase):
 
         # 4b: Executor self-committed an out-of-scope deletion leaving a clean working tree -> must reject with unexpected_deletions
         repo_del, base_del = init_repo("mf4-self-commit-del")
+        git_in(repo_del, "switch", "-qc", "job/mf4/del")
         (repo_del / "protected.txt").unlink()
         git_in(repo_del, "add", "-A")
         git_in(repo_del, "commit", "-q", "-m", "executor self-commit deleting protected")
@@ -13557,6 +13743,7 @@ class PerJobWorktreeTests(unittest.TestCase):
 
         # 4c: Executor rewrote history (git reset --hard HEAD~1 + new commit) so HEAD is NOT descendant of worktree_base -> must error
         repo_rst, base_rst = init_repo("mf4-self-commit-reset")
+        git_in(repo_rst, "switch", "-qc", "job/mf4/rst")
         git_in(repo_rst, "reset", "--hard", "HEAD~1")
         (repo_rst / "a.txt").write_text("a-rewritten\n", "utf-8")
         git_in(repo_rst, "add", "-A")

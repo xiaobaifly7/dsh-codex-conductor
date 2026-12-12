@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks';
 
 // Stable across module reloads; timeOrigin distinguishes reused PIDs.
 const HOST_PROCESS = `${process.pid}:${performance.timeOrigin}`;
+const sendQueues = globalThis[Symbol.for('dsh-codex-conductor.sendQueues')] ??= new Map();
 // 兜底或热重载续接读一个会话的原始日志最多等这么久，宿主没有只读尾部的接口。
 const FALLBACK_READ_LIMIT_MS = 60_000;
 const RELOAD_WINDOW_MS = 60_000;
@@ -431,7 +432,16 @@ export function processResumeRequest(options) {
 }
 
 export function processSendRequest(options) {
-  return processRequest(options, 'send');
+  const directory = path.resolve(options.directory);
+  const key = process.platform === 'win32' ? directory.toLowerCase() : directory;
+  const previous = sendQueues.get(key);
+  const claim = () => options.isStopped?.() ? undefined : processRequest(options, 'send');
+  const pending = previous ? previous.then(claim, claim) : claim();
+  if (!pending) return;
+  sendQueues.set(key, pending);
+  return pending.finally(() => {
+    if (sendQueues.get(key) === pending) sendQueues.delete(key);
+  });
 }
 
 export function processGoalRequest(options) {
@@ -704,7 +714,11 @@ export function registerResumeRequests({ ctx, directory, autoResume, retired, ar
   }
   const check = () => {
     for (const kind of ['resume', 'send', 'goal']) {
-      pending = pending.then(() => stopped ? undefined : processRequest({ ctx, directory }, kind)).catch(warn);
+      pending = pending.then(() => {
+        if (stopped) return;
+        if (kind === 'send') return processSendRequest({ ctx, directory, isStopped: () => stopped });
+        return processRequest({ ctx, directory }, kind);
+      }).catch(warn);
     }
     return pending;
   };

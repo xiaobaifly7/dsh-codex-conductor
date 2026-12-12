@@ -4,9 +4,41 @@ import tempfile
 import unittest
 
 import dispatch_stats as stats
+import codex_runner as runner
 
 
 class DispatchUsageTest(unittest.TestCase):
+    def test_live_and_backfill_separate_unterminated_ledger_records(self):
+        timestamp = 1_800_000_000
+        month = stats._month_for_ts(timestamp)
+        for live in (True, False):
+            for complete in (False, True):
+                with self.subTest(live=live, complete=complete), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    metrics = root / "metrics"
+                    metrics.mkdir()
+                    tail = b'{"job_id":"prior"}' if complete else b'{"job_id":"unfinished'
+                    for kind in ("jobs", "reviews"):
+                        (metrics / f"{kind}-{month}.jsonl").write_bytes(tail)
+                    job = root / "jobs" / "next"
+                    job.mkdir(parents=True)
+                    result = {"job_id": job.name, "status": "completed", "finished_at": timestamp}
+                    review = {"status": "verified", "time": timestamp}
+                    if live:
+                        runner.append_job_metrics(job, result)
+                        runner.append_review_metrics(job, job.name, review, 1)
+                    else:
+                        (job / "result.json").write_text(json.dumps(result), encoding="utf-8")
+                        (job / "reviews.json").write_text(json.dumps({"history": [review]}), encoding="utf-8")
+                        stats.run_backfill(job.parent, None, metrics)
+                    jobs, reviews, info = stats.load_metrics(metrics)
+                    expected = ["prior", "next"] if complete else ["next"]
+                    self.assertEqual([row["job_id"] for row in jobs], expected)
+                    self.assertEqual([row["job_id"] for row in reviews], expected)
+                    self.assertEqual(info["malformed_lines"], 0 if complete else 2)
+                    for kind in ("jobs", "reviews"):
+                        self.assertTrue((metrics / f"{kind}-{month}.jsonl").read_bytes().startswith(tail + b"\n"))
+
     def test_fresh_retry_keeps_original_thread_baseline_in_metrics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -7,6 +7,7 @@ import * as nodeFs from 'node:fs';
 import * as nodeFsPromises from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 
 // Electron 对 node:fs 打了 ASAR 补丁，会把仓库中忽略的 *.asar 文件伪装成虚拟目录并分配自增假 inode，
 // 还会把打开的归档句柄长期缓存在进程内导致 Windows 上删除硬链接报 EBUSY。
@@ -104,7 +105,8 @@ export function gitRun(dir, args, { timeout = GIT_TIMEOUT_MS, input, signal } = 
     });
     if (input !== undefined && child.stdin) {
       child.stdin.on('error', () => {});
-      child.stdin.end(input);
+      if (typeof input === 'function') input(child);
+      else child.stdin.end(input);
     }
   });
 }
@@ -1412,20 +1414,47 @@ async function onRegisteredBranch(directory, branch) {
   return head.code === 0 && head.stdout.trim() === toFullHeadRef(branch);
 }
 
-async function advanceMain(repo, commit, incoming) {
-  const merged = await gitRun(repo, ['merge', '--ff-only', '--no-overwrite-ignore', '--quiet', commit]);
-  if (!merged.code) {
-    clearIgnoredCache(repo);
-    return null;
+async function applyMainTree(repo, target, ref, head, commit) {
+  const current = await gitRun(repo, ['symbolic-ref', '--quiet', 'HEAD']);
+  if (current.code || current.stdout.trim() !== ref) {
+    return { status: 'blocked', reason: 'target_not_checked_out', target,
+      current: current.stdout.trim().replace(/^refs\/heads\//, '') || '（分离 HEAD）' };
   }
-  if (merged.code === 1 && incoming.size) {
-    const ignored = await gitRun(repo, ['check-ignore', '-z', '--stdin'], { input: [...incoming].join('\0') + '\0' });
-    const overlap = entries(ignored.stdout).filter(file => rawExistsSync(path.join(repo, file)));
-    if (!ignored.code && overlap.length) {
-      return { status: 'blocked', reason: 'checkout_dirty_overlap', files: overlap.slice(0, 10), count: overlap.length };
-    }
+  const added = entries(await git(repo, ['diff', '--diff-filter=A', '--no-renames', '--name-only', '-z', head, commit]));
+  const overlap = added.filter(file => {
+    try { return Boolean(ignoredPathStat(repo, file)); }
+    catch { return true; }
+  });
+  if (overlap.length) return { status: 'blocked', reason: 'checkout_dirty_overlap', files: overlap.slice(0, 10), count: overlap.length };
+  await git(repo, ['read-tree', '-u', '-m', head, commit]);
+  return null;
+}
+
+async function advanceMain(repo, target, head, commit) {
+  const ref = toFullHeadRef(target);
+  let failure;
+  const updated = await gitRun(repo, ['update-ref', '--stdin', '--no-deref', '-m', `merge ${commit}`], {
+    input(child) {
+      const replies = createInterface({ input: child.stdout });
+      replies.on('line', async line => {
+        if (line !== 'prepare: ok') return;
+        failure = await applyMainTree(repo, target, ref, head, commit)
+          .catch(error => ({ status: 'error', message: `合并没有完成，来源分支已保留：${error.message}` }));
+        child.stdin.end(failure ? 'abort\n' : 'commit\n');
+      });
+      child.stdin.write(`start\nupdate ${ref} ${commit} ${head}\nprepare\n`);
+    },
+  });
+  if (failure) return failure;
+  if (updated.code || failure !== null) {
+    return { status: 'error', message: `合并没有完成，来源分支已保留：${updated.stderr || '无法更新目标分支'}` };
   }
-  return { status: 'error', message: `合并没有完成，原目录没动：${merged.stderr || merged.stdout.trim()}` };
+  clearIgnoredCache(repo);
+  const after = await gitRun(repo, ['rev-parse', '--verify', ref]);
+  if (after.code || after.stdout.trim() !== commit || !await onRegisteredBranch(repo, target)) {
+    return { status: 'blocked', reason: 'ref_update_failed', message: `无法确认 ${target} 已更新到 ${commit}，来源分支已保留。` };
+  }
+  return null;
 }
 
 function sharedCommitOwners(jobsById, commits) {
@@ -1559,7 +1588,7 @@ export async function mergeWorktree(entry, deletionGuard = {}) {
   const tree = trial.stdout.split('\n')[0].trim();
   const commit = (await git(repo, [...await identity(repo), 'commit-tree', tree, '-p', head, '-p', tip,
     '-m', `合并对话 worktree ${branch}（${ahead} 个提交）`])).trim();
-  const failure = await advanceMain(repo, commit, incoming);
+  const failure = await advanceMain(repo, target, head, commit);
   if (failure) return failure;
   // 合并后本对话的分支是目标分支的祖先，快进到最新，之后的单也能看到别的对话合并进来的改动。
   const synced = (await gitRun(worktree, ['merge', '--ff-only', '--no-overwrite-ignore', '--quiet', commit])).code === 0;
@@ -2239,8 +2268,9 @@ function ignoredPathStat(root, rel, createParents = false) {
     const stat = rawLstatSync(current, { throwIfNoEntry: false });
     if (stat?.isSymbolicLink()) throw new Error(`ignored_link_unverified: ${rel}`);
     if (index === parts.length - 1) return stat;
+    if (stat && !stat.isDirectory()) throw new Error(`ignored_parent_not_directory: ${rel}`);
     if (!stat && createParents) rawMkdirSync(current);
-    else if (!stat?.isDirectory()) return null;
+    else if (!stat) return null;
   }
 }
 
@@ -2722,7 +2752,7 @@ function pendingJobFiles(status, preservedUntracked) {
   return files.filter(item => !item.startsWith('?? ') || !preserved.has(item.slice(3)));
 }
 
-export async function slotState(repo, slotPath, { convBranch, targetBranch, baseBranch, jobBranch, preservedUntracked } = {}) {
+export async function slotState(repo, slotPath, { convBranch, targetBranch, baseBranch, jobBranch, preservedUntracked, idleLinks } = {}) {
   let baselineBranch = targetBranch || convBranch;
   const exists = rawExistsSync(slotPath);
   const errors = [];
@@ -2766,7 +2796,7 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
     };
   }
   const [statusRes, mergeCheck, cherryCheck, rebaseCheck, headRes, branchRes] = await Promise.all([
-    gitRun(slotPath, ['status', '--porcelain', '-z', '--untracked-files=all']),
+    gitRun(slotPath, ['status', '--porcelain', '-z', '--untracked-files=all', ...(idleLinks ? ['--ignored'] : [])]),
     checkGitMarker(slotPath, 'MERGE_HEAD'),
     checkGitMarker(slotPath, 'CHERRY_PICK_HEAD'),
     checkRebasing(slotPath),
@@ -2780,7 +2810,9 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
   if (headRes.code !== 0) errors.push(headRes.stderr || `rev-parse HEAD 退出码 ${headRes.code}`);
   if (branchRes.code !== 0 && branchRes.code !== 1) errors.push(branchRes.stderr || `symbolic-ref HEAD 退出码 ${branchRes.code}`);
 
-  const dirtyEntries = statusRes.code === 0 ? pendingJobFiles(statusRes.stdout, preservedUntracked) : null;
+  const liveLinks = idleLinks && new Set(activeDirectLinks(slotPath, idleLinks).map(relKey));
+  const dirtyEntries = statusRes.code === 0 ? pendingJobFiles(statusRes.stdout, preservedUntracked)
+    .filter(item => !item.startsWith('!! ') || !liveLinks?.has(relKey(item.slice(3)))) : null;
   const head = headRes.code === 0 ? headRes.stdout.trim() : '';
   const branch = branchRes.code === 0 ? branchRes.stdout.trim() : '';
   const checkBranch = jobBranch || branch;
@@ -2949,20 +2981,17 @@ export async function acquireJobWorktree({
       convBranch: candidate.conv_branch || convBranch,
       targetBranch: candidate.intent_branch || candidate.conv_branch || convBranch,
       jobBranch: candidate.branch,
+      idleLinks: pruned.links,
     });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
     if (!slotHeadPreserved(st, candidate.commit)) continue;
     if (candidate.branch && st.branch_exists && st.branch_ahead !== 0) continue;
 
     const checkoutArgs = checkoutExistingBranch
-      ? ['checkout', '--quiet', targetBranch]
-      : ['checkout', '--quiet', '-B', targetBranch, base];
+      ? ['checkout', '--no-overwrite-ignore', '--quiet', targetBranch]
+      : ['checkout', '--no-overwrite-ignore', '--quiet', '-B', targetBranch, base];
     const switched = await retryOnBusy(() => gitRun(candidate.path, checkoutArgs));
     if (switched.code) continue;
-
-    // 严禁 -x：绝不能清除槽位内已有的 junction 和硬链接。
-    const cleaned = await retryOnBusy(() => gitRun(candidate.path, ['clean', '-fd', '--quiet']));
-    if (cleaned.code) continue;
 
     if (candidate.branch && candidate.branch !== targetBranch) {
       await gitRun(repo, ['branch', '-d', candidate.branch]);
@@ -3080,7 +3109,7 @@ export async function checkoutVerifyWorktree({
         cacheMs: 0,
       });
       if (prunedPref.ok) {
-        const st = await slotState(repo, preferred.path);
+        const st = await slotState(repo, preferred.path, { idleLinks: prunedPref.links });
         if (st.exists && !st.unknown && !st.in_progress && st.dirty === 0 && st.head === sha) {
           if (ownerStateDir && prefOwn.needsBackfill) writeSlotOwnerMarker(preferred.path, ownerStateDir, preferred.slot_id);
           return {
@@ -3116,14 +3145,13 @@ export async function checkoutVerifyWorktree({
       convBranch: candidate.conv_branch,
       targetBranch: candidate.intent_branch || candidate.conv_branch,
       jobBranch: candidate.branch,
+      idleLinks: pruned.links,
     });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
     if (!slotHeadPreserved(st, candidate.commit)) continue;
     if (candidate.branch && st.branch_exists && st.branch_ahead !== 0) continue;
-    const switched = await retryOnBusy(() => gitRun(candidate.path, ['checkout', '--quiet', '--detach', sha]));
+    const switched = await retryOnBusy(() => gitRun(candidate.path, ['checkout', '--no-overwrite-ignore', '--quiet', '--detach', sha]));
     if (switched.code) continue;
-    const cleaned = await retryOnBusy(() => gitRun(candidate.path, ['clean', '-fd', '--quiet']));
-    if (cleaned.code) continue;
     if (candidate.branch) await gitRun(repo, ['branch', '-d', candidate.branch]);
     const synced = deferSync ? { links: pruned.links, needs_sync: true }
       : await syncIgnored(repo, candidate.path, pruned.links, { cacheMs, targetRef: sha });
@@ -5646,7 +5674,7 @@ export async function mergeJobToIntent({
         };
       }
     }
-    return { status: 'conflict', files: files.slice(0, 20), count: files.length };
+    return { status: 'conflict', files: files.slice(0, 20), count: files.length, merge_head: intentHead };
   }
   if (trial.code) return { status: 'merge_error', message: `试合并失败：${trial.stderr || `退出码 ${trial.code}`}` };
 
@@ -5954,7 +5982,7 @@ export async function mergeIntentToMain({
     return { status: 'nothing', branch_deleted: deleteBranch && del.code === 0 };
   }
 
-  const head = (await git(repo, ['rev-parse', 'HEAD'])).trim();
+  const head = (await git(repo, ['rev-parse', '--verify', `refs/heads/${baseBranch}`])).trim();
   const tip = (await git(repo, ['rev-parse', '--verify', `refs/heads/${intentBranch}`])).trim();
 
   // 硬闸 1：提交级血缘与核验审计
@@ -6022,7 +6050,7 @@ export async function mergeIntentToMain({
     'commit-tree', tree, '-p', head, '-p', tip,
     '-m', `合并目的 ${label}`,
   ])).trim();
-  const failure = await advanceMain(repo, commit, incoming);
+  const failure = await advanceMain(repo, baseBranch, head, commit);
   if (failure) return failure;
   const del = deleteBranch ? await gitRun(repo, ['branch', '-d', intentBranch]) : { code: 1 };
   return { status: 'merged', commit, before_head: head, commits: ahead, branch_deleted: deleteBranch && del.code === 0 };

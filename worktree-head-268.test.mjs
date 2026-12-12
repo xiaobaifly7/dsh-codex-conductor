@@ -98,6 +98,38 @@ test('268 slot recycle preserves detached work with or without a registered job 
   }
 });
 
+for (const mode of ['writer', 'verifier', 'preferred verifier']) {
+  test(`idle slot keeps late ignored files before reuse by ${mode}`, async context => {
+    const { repo, root } = fixture(context);
+    const ignore = path.join(repo, '.gitignore');
+    writeFileSync(ignore, 'local.dat\n');
+    git(repo, 'add', '.gitignore');
+    git(repo, 'commit', '-qm', 'ignore');
+    git(repo, 'branch', 'conv/late');
+    const options = { repo, root, convBranch: 'conv/late', deferSync: true };
+    const slot = await acquireJobWorktree({ ...options, jobBranch: 'job/late/one' });
+    const retired = await recycleJobWorktree({ ...options, slotPath: slot.path, jobBranch: slot.branch, links: slot.links });
+    assert.equal(retired.status, 'idle');
+    const late = path.join(slot.path, 'local.dat');
+    writeFileSync(late, 'only copy');
+    assert.match(git(slot.path, 'status', '--porcelain', '--ignored'), /!! local.dat/);
+    if (mode !== 'preferred verifier') {
+      writeFileSync(ignore, '');
+      git(repo, 'commit', '-qam', 'unignore');
+    }
+    const head = git(repo, 'rev-parse', 'HEAD');
+    const idle = { ...slot, branch: null, status: 'idle', owner: null };
+    const existingSlots = [idle];
+    const next = mode === 'writer'
+      ? await acquireJobWorktree({ ...options, existingSlots, jobBranch: 'job/late/two', baseCommit: head })
+      : await checkoutVerifyWorktree({ ...options, existingSlots, commit: head, preferredSlot: mode === 'preferred verifier' ? idle : null });
+    assert.equal(existsSync(late), true);
+    assert.equal(readFileSync(late, 'utf8'), 'only copy');
+    assert.equal(existsSync(path.join(repo, 'local.dat')), false);
+    assert.notEqual(next.path, slot.path);
+  });
+}
+
 test('268 idle slot reuse by writers and verifiers preserves unexpected detached commits', async t => {
   for (const verify of [false, true]) {
     const { repo, root, slot, head } = await detachedSlot(t);

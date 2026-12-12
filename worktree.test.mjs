@@ -59,6 +59,23 @@ test('audit271: merge preserves ignored main files', async () => {
   assert.deepEqual([result.status, readFileSync(home, 'utf8')], ['blocked', 'original']);
 });
 
+test('main update refuses to replace an ignored parent file with a directory', async () => {
+  const root = repo('ignored-parent');
+  const tree = await openWorktree({ repo: root, owner: 'session-aaaa1111-0000' });
+  const head = git(root, 'rev-parse', 'HEAD');
+  const file = path.join(root, 'local.bin');
+  writeFileSync(file, 'only copy');
+  mkdirSync(path.join(tree.path, 'local.bin'));
+  writeFileSync(path.join(tree.path, 'local.bin', 'new'), 'incoming');
+  git(tree.path, 'add', '-f', 'local.bin/new');
+  git(tree.path, 'commit', '-qm', 'incoming');
+  const result = await mergeWorktree({ ...tree, repo: root });
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.reason, 'checkout_dirty_overlap');
+  assert.equal(git(root, 'rev-parse', 'HEAD'), head);
+  assert.equal(readFileSync(file, 'utf8'), 'only copy');
+});
+
 test('audit271: recycle stops on unreadable destination', async () => {
   const root = repo('ignored-stat');
   const slotPath = path.join(tmp, 'ignored-stat', 'slot');

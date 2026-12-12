@@ -761,6 +761,63 @@ test('send watcher: startup and filename notifications share one watcher that cl
   assert.equal(f.messages.length, 2);
 });
 
+test('send watcher: a module reload preserves delivery order and the newer receipt', async (context) => {
+  const host = fixture(context, 'send');
+  const reloaded = await import(`./resume.mjs?send-reload=${path.basename(host.directory)}`);
+  const agent = host.add('session-send');
+  agent.status = 'running';
+  agent.session = { log: [] };
+  const deliveries = [];
+  agent.followup = message => deliveries.push({ sequence: Number(message.content[0].text), id: message.id });
+  const claimed = Promise.withResolvers(), release = Promise.withResolvers();
+  host.services.sessionController.resolveAgent = async () => {
+    claimed.resolve();
+    return release.promise;
+  };
+  host.write({ sessionId: agent.id, message: '1', whenRunning: 'queue' });
+  const old = watchFixture(context, host);
+  await claimed.promise;
+  old.dispose();
+  host.services.sessionController.resolveAgent = async () => ({ agent });
+  host.write({ sessionId: agent.id, message: '2', whenRunning: 'queue' });
+  const check = reloaded.registerResumeRequests(host);
+  await new Promise(setImmediate);
+  release.resolve({ agent });
+  await Promise.all([old.check(), check()]);
+  const receipt = host.verify(host.saved());
+  assert.deepEqual({
+    order: deliveries.map(entry => entry.sequence),
+    lastReceipt: deliveries.find(entry => entry.id === receipt.message_id)?.sequence,
+  }, { order: [1, 2], lastReceipt: 2 });
+  assert.equal(receipt.reason, 'message_queued');
+});
+
+test('send watcher: unloading while waiting for a previous claim leaves the next request untouched', async (context) => {
+  const host = fixture(context, 'send');
+  const first = host.add('A'), second = host.add('B');
+  first.session = second.session = { log: [] };
+  const delivered = [];
+  first.followup = () => delivered.push(first.id);
+  second.followup = () => delivered.push(second.id);
+  const claimed = Promise.withResolvers(), release = Promise.withResolvers();
+  host.services.sessionController.resolveAgent = async id => {
+    if (id === first.id) { claimed.resolve(); await release.promise; }
+    return { agent: host.agents.get(id) };
+  };
+  host.write({ sessionId: first.id, message: '1' });
+  const sending = processSendRequest(host);
+  await claimed.promise;
+  host.write({ sessionId: second.id, message: '2' });
+  const waiting = watchFixture(context, host);
+  await new Promise(setImmediate);
+  waiting.dispose();
+  release.resolve();
+  await Promise.all([sending, waiting.check()]);
+  assert.deepEqual(delivered, ['A']);
+  assert.equal(fs.existsSync(host.file('send-request.json')), true);
+  assert.equal(host.saved().sessionId, 'A');
+});
+
 test('goal: objective, round budget or both edit active, paused and blocked goals with the current ID/revision', async (t) => {
   const f = fixture(t, 'goal'), agent = f.add('session-edit');
   const changes = [{ objective: '完成当前任务' }, { maxGoalRounds: 1 },
