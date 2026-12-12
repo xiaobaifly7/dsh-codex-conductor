@@ -151,7 +151,8 @@ test('gemini_write leases its account from dsh-agy-link, runs with the lease env
 
   link.replies.acquire = [[503, { ok: false, code: 'no_account', error: 'every account is cooling down', retryAfterMs: 3600e3 }]];
   const refused = fixture(t, undefined, { ...CFG, accountPool: link.pool });
-  const value = await refused.execute();
+  const value = await refused.execute({}, { logger: { info: message => logs.push(message) } });
+  assert.match(logs[1] ?? '', /gemini_write.*"lease_wait_s":\d+/);
   assert.equal(value.status, 'failed');
   assert.match(value.error, /no_account：every account is cooling down/);
   assert.equal(refused.spawns.length, 0);

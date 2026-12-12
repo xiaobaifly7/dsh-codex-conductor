@@ -9759,6 +9759,43 @@ class ProviderRetryTests(unittest.TestCase):
             self.assertEqual(state["retry_after_ms"], 45000)
             self.assertIsInstance(state["recovery_at"], (int, float))
 
+    def test_lease_wait_is_separate_from_running_even_on_acquisition_failure(self):
+        import agy_runner
+        import codex_runner as runner
+        for refused in (False, True):
+            with self.subTest(refused=refused), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                parser = runner.Parser()
+                runner.add_task_arguments(parser)
+                args = parser.parse_args(["--cwd", directory, "--engine", "gemini", "--agy-command", "agy.exe",
+                                          "--agy-pool", str(root / "pool.json"), "--no-diff", "--retries", "0"])
+                clock = [1000.0]
+
+                def acquire(*args, **kwargs):
+                    clock[0] += 10
+                    if refused:
+                        raise agy_runner.LeaseError("login required", provider_not_started=True)
+                    return "home", None
+
+                def process(*args):
+                    clock[0] += 2
+                    return {**runner.attempt_state(None), "engine": "gemini", "completed": True, "last_text": "ok"}
+
+                lease = mock.Mock(account={"id": "one"}, env={})
+                lease.acquire.side_effect = acquire
+                with mock.patch.object(runner, "HOME", root / "home"), \
+                        mock.patch.object(agy_runner, "AccountLease", return_value=lease), \
+                        mock.patch.object(runner, "run_process", side_effect=process), \
+                        mock.patch.object(runner, "model_ran_recently", return_value=False), \
+                        mock.patch.object(runner, "note_model_ran"), \
+                        mock.patch.object(runner, "time", wraps=time) as timer:
+                    timer.time.side_effect = timer.monotonic.side_effect = lambda: clock[0]
+                    result = runner.execute(args, "task", root / "run")
+                self.assertEqual(result["status"], "failed" if refused else "completed")
+                metrics = runner.extract_phase_timings(root / "run" / "events.jsonl", clock[0])
+                self.assertEqual((metrics["lease_wait_s"], metrics["running_s"]), (10, 0 if refused else 2))
+                self.assertEqual(metrics["first_running_at"], None if refused else 1010)
+
     def test_run_attempt_deducts_lease_time_from_process_budget(self):
         import agy_runner
         import codex_runner as runner
@@ -10441,6 +10478,7 @@ class MetricsLedgerTests(unittest.TestCase):
                 events=[
                     {"type": "runner.phase", "attempt": 0, "phase": "lock_wait", "time": base_ts + 0.0},
                     {"type": "runner.phase", "attempt": 0, "phase": "engine_wait", "time": base_ts + 5.0},
+                    {"type": "runner.phase", "attempt": 1, "phase": "lease_wait", "time": base_ts + 12.5},
                     {"type": "runner.phase", "attempt": 1, "phase": "gemini_running", "time": base_ts + 15.0, "lease_wait_s": 2.5},
                     {"type": "agy.progress", "event": "step_update", "tool": "update_steps"},
                     {"type": "agy.progress", "event": "step_update", "tool": "update_steps"},
@@ -10571,7 +10609,7 @@ class MetricsLedgerTests(unittest.TestCase):
         self.assertNotIn("HUGE DIFF", json.dumps(c))
         self.assertNotIn("very long prompt text", json.dumps(c))
         self.assertAlmostEqual(c["lock_wait_s"], 5.0, places=2)
-        self.assertAlmostEqual(c["engine_wait_s"], 10.0, places=2)
+        self.assertAlmostEqual(c["engine_wait_s"], 7.5, places=2)
         self.assertAlmostEqual(c["lease_wait_s"], 2.5, places=2)
         self.assertAlmostEqual(c["retry_wait_s"], 10.0, places=2)
         self.assertAlmostEqual(c["running_s"], 60.0, places=2)

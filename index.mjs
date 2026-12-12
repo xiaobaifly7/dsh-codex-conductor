@@ -2182,7 +2182,7 @@ export function riskTierSampled(jobId, sampleRate) {
   return fraction < sampleRate;
 }
 
-const hostAutoVerifyScans = globalThis[Symbol.for('dsh-codex-conductor.autoVerifyScans')] ??= new Map();
+const hostRunnerStates = globalThis[Symbol.for('dsh-codex-conductor.runnerStates')] ??= new Map();
 const automaticVerification = Symbol('automaticVerification');
 const verifyMetaSymbol = Symbol('verifyMeta');
 const verifyContinueHint = (jobId) =>
@@ -2233,8 +2233,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const pipelineFrom = closeoutSince(stateDirectory, Date.now() / 1000, 'pipeline-since.json');
   const acceptOpenFrom = closeoutSince(stateDirectory,
     Date.now() / 1000, 'accept-open-evidence-since.json');
-  const autoVerifyFrom = closeoutSince(stateDirectory,
-    Date.now() / 1000, 'auto-verify-since.json');
+  const verificationFile = stateDirectory && path.join(stateDirectory, 'auto-verify-since.json');
+  const autoVerifyWarning = (error) => ctx.logger?.warn?.(`[codex-conductor] 补派自动核验失败：${errorText(error)}`);
+  const waitingVerifications = new Map();
+  let autoVerifyFrom = Date.now() / 1000;
+  if (verificationFile) {
+    try {
+      const marker = JSON.parse(readFileSync(verificationFile, 'utf8'));
+      autoVerifyFrom = Number.isFinite(marker?.since) ? marker.since : 0;
+      for (const entry of marker.pending ?? []) waitingVerifications.set(entry.job_id, entry);
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        autoVerifyWarning(error);
+        autoVerifyFrom = 0;
+      }
+      if (error.code === 'ENOENT' || error instanceof SyntaxError) {
+        try { writeJsonAtomic(verificationFile, { since: autoVerifyFrom }); }
+        catch (writeError) { autoVerifyWarning(writeError); }
+      }
+    }
+  }
   const beforeCutoff = (source, since) => {
     if (Number.isFinite(source.finished_at)) return source.finished_at < since;
     // 拿不到结束时间时看任务号里的开始时间（runner 所在系统的本地时间，时区不定，按 ±14 小时取界）：
@@ -3818,9 +3836,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   const jobService = ctx.get?.('jobs');
-  const verificationState = hostVerifications.get(jobService) ?? { starts: new Map(), automatic: new Map() };
+  const runnerKey = JSON.stringify([stateDirectory, cfg.runnerMode, cfg.distro, cfg.runner, cfg.runnerHome, cfg.codexHome]);
+  const runnerState = hostRunnerStates.get(runnerKey) ?? { starts: new Map(), watches: new Map(), scans: new Map() };
+  hostRunnerStates.set(runnerKey, runnerState);
+  const { starts: verificationStarts, watches: activeWatches, scans: lastAutoVerifyScan } = runnerState;
+  const previous = hostVerifications.get(jobService);
+  const verificationState = previous?.runnerKey === runnerKey ? previous : { runnerKey, automatic: new Map() };
   if (jobService) hostVerifications.set(jobService, verificationState);
-  const { starts: verificationStarts, automatic: autoVerifications } = verificationState;
+  const autoVerifications = verificationState.automatic;
   const riskTierSkips = verificationState.riskTierSkips ??= new Map();
   const recordRiskTierSkip = (id, reason) => {
     if (!id) return Promise.resolve();
@@ -3844,7 +3867,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const eligibleForAutoVerification = (value) => automaticCandidate(value) && value.verification_status === 'unreviewed' &&
     !beforeCutoff(value, autoVerifyFrom) && validReport(value.report) && (flaggedCriteria(value).length || value.context.must_verify?.length) &&
     !(cfg.autoVerifySkipQuestions && awaitingAnswers(value));
-  const autoVerifyWarning = (error) => ctx.logger?.warn?.(`[codex-conductor] 补派自动核验失败：${errorText(error)}`);
+  const workerNotStarted = job => job?.error_kind === 'worker_start_failed' && !job.attempts;
 
   async function hasLaterRound(source) {
     const id = source.job_id;
@@ -3876,15 +3899,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 旧实例仍按 High 自动派了一单核验。卸载后不再自动派单，核验由新实例的补扫（加载时和各会话下一次调用工具时）接上。
   let disposed = false;
   const persistScanAbort = new AbortController();
-  ctx.effect?.(() => () => { disposed = true; persistScanAbort.abort(); });
-  const verificationFile = stateDirectory && path.join(stateDirectory, 'auto-verify-since.json');
-  const waitingVerifications = new Map();
-  if (verificationFile && cfg.autoVerify.mode !== 'off') {
-    try {
-      const { pending } = JSON.parse(readFileSync(verificationFile, 'utf8'));
-      for (const entry of pending ?? []) waitingVerifications.set(entry.job_id, entry);
-    } catch (error) { autoVerifyWarning(error); }
-  }
+  ctx.effect?.(() => {
+    runnerState.verify = withAutoVerification;
+    return () => {
+      disposed = true;
+      persistScanAbort.abort();
+      if (runnerState.verify === withAutoVerification) delete runnerState.verify;
+    };
+  });
   function recordVerificationWait(id, owner, reason, retryAt) {
     if (disposed) return;
     if (reason) {
@@ -3895,8 +3917,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     } else if (!waitingVerifications.delete(id)) return;
     if (!verificationFile) return;
     try {
-      const marker = JSON.parse(readFileSync(verificationFile, 'utf8'));
-      writeJsonAtomic(verificationFile, { ...marker, pending: [...waitingVerifications.values()] });
+      writeJsonAtomic(verificationFile, { since: autoVerifyFrom, pending: [...waitingVerifications.values()] });
     } catch (error) { autoVerifyWarning(error); }
   }
 
@@ -3989,7 +4010,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let pending = autoVerifications.get(id);
     if (catchup && pending) {
       const receipt = await pending;
-      if (receipt?.auto_verify.job_id || receipt?.auto_verify?.risk_tier_skipped || autoVerifications.get(id) !== pending) return value;
+      if (receipt?.auto_verify.job_id || receipt?.auto_verify?.risk_tier_skipped ||
+          (autoVerifications.has(id) && autoVerifications.get(id) !== pending)) return value;
       // 满额或启动失败的回执可在下次扫描时重试。
       pending = undefined;
     }
@@ -4032,7 +4054,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const verifyMeta = { otherRunningExec: false, riskTierSampled: refreshedSampled };
           const result = await verifyTool.execute({ job_id: id, wait_seconds: 0 }, { agent, [automaticVerification]: current, [verifyMetaSymbol]: verifyMeta });
           if (result.existing_verification) return catchup ? undefined : skipped(`已存在核验 ${result.job_id}（${result.status}）`);
-          if (!result.job_id || unknownState(result)) return skipped(result.error ?? result.error_kind ?? result.status, 'error',
+          if (!result.job_id || unknownState(result) || workerNotStarted(result)) return skipped(result.error ?? result.error_kind ?? result.status, 'error',
             result.error_kind ?? 'start_unconfirmed');
           countCloseout(owner, 'auto_verify_started');
           if (catchup) countCloseout(owner, 'auto_verify_catchup');
@@ -4269,7 +4291,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const notMet = terminal && cfg.closeoutGuard !== false && value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) &&
       (value.report ?? value.structured)?.criteria?.some(item => item?.status === 'not_met');
     const [result, notices, parked, fallback, downstream, idleLine] = await Promise.all([
-      settled?.skipAutoVerify ? value : withAutoVerification(value, exec), laterRoundNotices(value, exec),
+      settled?.skipAutoVerify ? value : disposed ? runnerState.verify?.(value) ?? value : withAutoVerification(value, exec),
+      laterRoundNotices(value, exec),
       value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) ? observeParkedReview(value).catch(parkedWarning) : undefined,
       allowFallback ? fallbackOnFailure(value, exec) : undefined,
       notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '',
@@ -4378,7 +4401,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return currentOwners.get(id);
     };
     const threadKey = job => cfg.verificationReuse ? JSON.stringify([currentOwner(job), job.thread_id]) : job.thread_id;
-    const linked = new Set(jobs.flatMap(job => [parentOf(job), job.context?.verification_of].filter(id =>
+    const linked = new Set(jobs.flatMap(job => [parentOf(job), !workerNotStarted(job) && job.context?.verification_of].filter(id =>
       id && (!cfg.verificationReuse || (byId.has(id) && currentOwner(job) === currentOwner(byId.get(id)))))));
     const latestStart = new Map();
     for (const job of jobs) {
@@ -4394,6 +4417,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       // 列表行不带 must_verify 和原报告，完整状态也供后续派单使用。
       const source = await conductor.waitJob(job.job_id, 0);
       if (unknownState(source)) {
+        recordVerificationWait(job.job_id, currentOwner(job), 'status_unavailable');
         autoVerifyWarning(`${job.job_id}：${errorText(source.error ?? source.error_kind ?? source.status)}`);
         continue;
       }
@@ -4402,8 +4426,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
   }
 
-  const lastAutoVerifyScan = hostAutoVerifyScans.get(stateDirectory) ?? new Map();
-  hostAutoVerifyScans.set(stateDirectory, lastAutoVerifyScan);
   async function catchUpAutoVerifications(owner) {
     if (!owner) return;
     const parkedScan = scanParkedReviews(owner).catch(parkedWarning);
@@ -4414,7 +4436,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   // log 通道只供原生面板观察，job_output 过滤它，模型只收到一次最终 result。
-  const activeWatches = verificationState.activeWatches ??= new Map();
   let checkingWatches = false;
   async function reconcileWatches() {
     if (disposed || checkingWatches || !activeWatches.size) return;
@@ -4423,7 +4444,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const snapshot = new Map(activeWatches);
       const page = await conductor.list({ job_ids: [...snapshot.keys()], limit: 100 });
       if (disposed || !Array.isArray(page.jobs) || page.error_kind) return;
-      const terminal = job => !cancelUnconfirmed(job) && (job.execution_status ?? job.status) === job.status;
+      const terminal = job => !cancelUnconfirmed(job) && !job.residual_codex_pid && !job.residual_provider_pid &&
+        (job.execution_status ?? job.status) === job.status;
       await Promise.all(page.jobs.filter(terminal).map(async row => {
         const id = row.job_id;
         const observer = snapshot.get(id);
@@ -7434,7 +7456,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function findVerification(jobId, owner, automatic, signal) {
     const filters = automatic ? {} : { owner, also_owners: aliases.predecessors(owner), status: 'running' };
     for await (const page of verificationPages(filters, signal)) {
-      const job = page.find(job => job.context?.verification_of === jobId &&
+      const job = page.find(job => job.context?.verification_of === jobId && !workerNotStarted(job) &&
         (automatic || (job.execution_status ?? job.status) === 'running'));
       if (job) return { job_id: job.job_id, status: job.execution_status ?? job.status };
     }
@@ -7456,7 +7478,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       // Keep the existing limit check's first 20 rows from the same ordered query.
       if (!automatic && recent.length < 20) recent.push(...page.slice(0, 20 - recent.length));
       for (const job of page) {
-        if (job.context?.verification_of !== source.job_id || !owns(owner, job.context.owner)) continue;
+        if (job.context?.verification_of !== source.job_id || !owns(owner, job.context.owner) || workerNotStarted(job)) continue;
         const status = job.execution_status ?? job.status;
         if (automatic || status === 'running') return { existing: { job_id: job.job_id, status } };
         if (!completed && status === 'completed' && job.report_status === 'valid' && job.verification_version && job.verification_scope === scope) completed = job;
@@ -7708,6 +7730,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const { value, error, existing } = await pending;
         exec?.signal?.throwIfAborted();
         if (error) throw error;
+        if (workerNotStarted(value)) return value;
         if (existing && value.status !== 'running' && !automatic) return verifyTool.execute(args, exec);
         return reuseVerification(id, value);
       }
@@ -7735,7 +7758,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           return value;
         }
         return await dispatchVerification(source, args, exec, started => {
-          if (started?.job_id && !unknownState(started)) recordVerificationWait(id);
+          if (started?.job_id && !unknownState(started) && !workerNotStarted(started)) recordVerificationWait(id);
           receipt.resolve({ value: started });
           release();
         }, otherRunningExec);

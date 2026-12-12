@@ -8877,6 +8877,157 @@ function autoVerifyFixture(t) {
 
 const settleAutoVerify = async () => { for (let i = 0; i < 12; i++) await tick(); };
 
+function reloadFixture(t) {
+  const fixture = autoVerifyFixture(t);
+  const marker = path.join(fixture.state, 'auto-verify-since.json');
+  const pending = () => JSON.parse(readFileSync(marker, 'utf8')).pending ?? [];
+  const disposers = [];
+  const unload = () => disposers.splice(0).forEach(dispose => dispose());
+  t.after(unload);
+  const jobs = fakeJobs();
+  const load = (config, service = jobs, barrier) => fixture.load(config, { jobs: service, disposers }, barrier);
+  return { ...fixture, marker, pending, unload, jobs, load };
+}
+
+test('reload: a replacement jobs service joins a verification start before runner registration', async t => {
+  const fixture = reloadFixture(t);
+  fixture.completed('SOURCE');
+  const pool = path.join(fixture.state, 'pool.json');
+  const login = authRequired => writeFileSync(pool, JSON.stringify({
+    accounts: [{ id: 'one', enabled: true, dir: '/example', authRequired }],
+  }));
+  const config = { verifyEngine: 'gemini', gemini: { command: 'C:\\tools\\agy.exe', model: 'example', accountPool: pool } };
+  let changed;
+  t.mock.method(fs, 'watchFile', (file, options, listener) => { if (file === pool) changed = listener; });
+  const barrier = Promise.withResolvers();
+  login(true);
+  fixture.load(config, fixture.jobs, barrier.promise);
+  await settleAutoVerify();
+  assert.match(fixture.pending()[0].reason, /login/);
+  login(false);
+  changed();
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 1);
+  fixture.unload();
+  fixture.load(config, fakeJobs());
+  await settleAutoVerify();
+  barrier.resolve();
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['SOURCE']);
+  assert.deepEqual(fixture.pending(), []);
+});
+
+test('reload: disposal during the second status read leaves the retry to the current instance', async t => {
+  const fixture = reloadFixture(t);
+  fixture.completed('SOURCE');
+  const barrier = Promise.withResolvers();
+  let reads = 0;
+  writeFileSync(fixture.marker, JSON.stringify({ since: fixture.since, pending: [
+    { job_id: 'SOURCE', owner: 'S1', reason: 'status_unavailable', waiting_since: 1, retry_at: 2 },
+  ] }));
+  fixture.load({ statusResult: () => ++reads === 2 ? barrier.promise : undefined });
+  await settleAutoVerify();
+  assert.equal(reads, 2);
+  fixture.unload();
+  fixture.load();
+  await settleAutoVerify();
+  barrier.resolve(fixture.runner.SOURCE);
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['SOURCE']);
+  assert.deepEqual(fixture.pending(), []);
+});
+
+test('reload: a write completed after the startup scan is verified by the current instance', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const old = fixture.load({ startResult: { job_id: 'WRITE', status: 'running' } });
+  await settleAutoVerify();
+  await old.tools.codex_run.execute({ ...RUN, write: true, scope: ['a.py'] }, { agent: agentAt('/work/original') });
+  const source = fixture.completed('WRITE', { status: 'running', execution_status: 'running' });
+  fixture.unload();
+  fixture.load();
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 0);
+  source.status = source.execution_status = 'completed';
+  t.mock.timers.tick(15_000);
+  await settleAutoVerify();
+  assert.equal(fixture.jobs.started[0].status, 'completed');
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['WRITE']);
+});
+
+test('reload: another runner cannot settle a watch with an ownerless same-id result', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const old = fixture.load({ runnerHome: '/runner-a', startResult: { job_id: 'J1', status: 'running' } });
+  await old.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  fixture.unload();
+  const other = { job_id: 'J1', status: 'completed' };
+  fixture.load({ runnerHome: '/runner-b', listResult: { jobs: [other], total: 1 }, statusResult: () => other });
+  t.mock.timers.tick(15_000);
+  await settleAutoVerify();
+  assert.equal(fixture.jobs.started[0].status, 'running');
+  await old.answer('J1', { job_id: 'J1', status: 'completed', context: { owner: 'S1' } });
+  await settleAutoVerify();
+  assert.deepEqual(fixture.jobs.unawaited, ['bg1']);
+});
+
+test('reload: reconciliation waits for residual Codex and Gemini processes to exit', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = reloadFixture(t);
+  const failed = { job_id: 'J1', status: 'failed', error_kind: 'worker_died', context: { owner: 'S1' } };
+  const host = fixture.load({ startResult: { job_id: 'J1', status: 'running' }, listResult: { jobs: [failed], total: 1 } });
+  await host.tools.codex_run.execute(RUN, { agent: agentAt('/work/original') });
+  for (const residual of [{ residual_codex_pid: 123 }, { residual_provider_pid: 234 }, {}]) {
+    host.finals.J1 = { ...failed, ...residual };
+    t.mock.timers.tick(15_000);
+    await settleAutoVerify();
+    assert.equal(fixture.jobs.started[0].status, Object.keys(residual).length ? 'running' : 'failed');
+  }
+  assert.deepEqual(fixture.jobs.unawaited, ['bg1']);
+});
+
+test('reload: a truncated pending marker cannot advance the cutoff past a missed source', async t => {
+  const fixture = reloadFixture(t);
+  fixture.completed('MISSED');
+  writeFileSync(fixture.marker, '{"since":');
+  fixture.load();
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['MISSED']);
+  assert.ok(JSON.parse(readFileSync(fixture.marker, 'utf8')).since <= fixture.since);
+});
+
+test('reload: a zero-attempt worker spawn failure stays pending and never counts as a verification', async t => {
+  const fixture = reloadFixture(t);
+  fixture.completed('SOURCE');
+  const failed = { job_id: 'FAILED', status: 'failed', execution_status: 'failed', error_kind: 'worker_start_failed',
+    attempts: 0, context: { owner: 'S1', write: false, verification_of: 'SOURCE' } };
+  fixture.load({ startResult: () => fixture.runner.FAILED = failed });
+  await settleAutoVerify();
+  const waiting = fixture.pending().map(entry => entry.job_id);
+  fixture.unload();
+  delete failed.attempts;
+  fixture.load();
+  await settleAutoVerify();
+  assert.deepEqual({ waiting, started: fixture.starts.map(job => job.verification_of) },
+    { waiting: ['SOURCE'], started: ['SOURCE'] });
+  assert.deepEqual(fixture.pending(), []);
+});
+
+test('reload: a bridge error on the first startup status read is retried by the timer', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
+  const fixture = reloadFixture(t);
+  fixture.completed('MISSED');
+  let outage = true;
+  fixture.load({ statusResult: () => outage ? { status: 'failed', error_kind: 'bridge_error' } : undefined });
+  await settleAutoVerify();
+  assert.equal(fixture.pending()[0]?.reason, 'status_unavailable');
+  outage = false;
+  t.mock.timers.tick(60_000);
+  await settleAutoVerify();
+  assert.deepEqual(fixture.starts.map(job => job.verification_of), ['MISSED']);
+  assert.deepEqual(fixture.pending(), []);
+});
+
 test('latency: pending verification survives reload and retries on account recovery exactly once', async t => {
   const fixture = autoVerifyFixture(t);
   fixture.completed('WAITING');

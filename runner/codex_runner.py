@@ -1791,11 +1791,8 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
             break
         except agy_runner.LeaseError as error:
             remaining_wait = 0.0 if wait_deadline is None else wait_deadline - time.monotonic()
-            if error.kind == "timeout" and wait_budget is not None and wait_budget < args.timeout:
-                return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
-                        "lease_error": True, "end_reason": "lock_timeout", "retry_budget_exhausted": True,
-                        **provider_failure_fields(vars(error))}
-            if _no_account_waitable(error, remaining_wait):
+            timed_out = error.kind == "timeout" and wait_budget is not None and wait_budget < args.timeout
+            if not timed_out and _no_account_waitable(error, remaining_wait):
                 if not waited_for_account:
                     runner_event(run_dir, getattr(args, "_attempt", 0), "engine_wait", "no_account",
                                  **provider_failure_fields(vars(error)))
@@ -1806,6 +1803,12 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
                 time.sleep(min(poll, max(0.0, remaining_wait)))
                 if wait_deadline - time.monotonic() > agy_runner.LINK_TIMEOUT:
                     continue
+            runner_event(run_dir, getattr(args, "_attempt", 0), "lease_failed",
+                         lease_wait_s=round(time.monotonic() - lease_started, 3))
+            if timed_out:
+                return {**attempt_state(thread_id), "engine": "gemini", "failed": True, "error": str(error),
+                        "lease_error": True, "end_reason": "lock_timeout", "retry_budget_exhausted": True,
+                        **provider_failure_fields(vars(error))}
             if waited_for_account and getattr(error, "lease_code", None) == "no_account" and not NO_ACCOUNT_TERMINAL_REASONS.search(
                     json.dumps({"error": str(error), "reason": getattr(error, "lease_reason", None)})):
                 return {**attempt_state(thread_id), "engine": "gemini", "failed": True,
@@ -1825,9 +1828,8 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     try:
         lease_wait = time.monotonic() - lease_started
         remaining = args.timeout - lease_wait
-        if lease.account is not None or waited_for_account:
-            runner_event(run_dir, getattr(args, "_attempt", 0), "gemini_running",
-                         lease_wait_s=round(lease_wait, 3) if lease.account is not None else None)
+        runner_event(run_dir, getattr(args, "_attempt", 0), "gemini_running" if remaining > 0 else "lease_failed",
+                     lease_wait_s=round(lease_wait, 3))
         if remaining <= 0:
             state = {**attempt_state(thread_id), "engine": "gemini", "end_reason": "timeout",
                      "provider_not_started": True, "error": "Task budget exhausted while acquiring the agy lease"}
@@ -4351,7 +4353,10 @@ def execute(args, prompt, run_dir):
                     baseline = None
             else:
                 resumed = bool(thread_id)  # a read-only retry drops the resumed thread and starts fresh
-                runner_event(run_dir, attempt, "gemini_running" if gemini else "codex_running", last_error_kind)
+                phase = "gemini_running" if gemini else "codex_running"
+                if gemini and getattr(args, "agy_pool", None):
+                    phase = "lease_wait"
+                runner_event(run_dir, attempt, phase, last_error_kind)
                 args._release_slot = release_slot
                 args._has_write_locks = bool(locks)
                 args._attempt = attempt
@@ -4678,7 +4683,9 @@ def extract_phase_timings(events_path, finished_at=None):
                 if isinstance(phase, str):
                     if phase == "account_switch":
                         account_switches += 1
-                    if phase == "gemini_running" and isinstance(ev.get("lease_wait_s"), (int, float)):
+                    if phase == "engine_wait" and ev.get("reason") == "no_account":
+                        phase = "lease_wait"
+                    if phase in ("gemini_running", "lease_failed") and isinstance(ev.get("lease_wait_s"), (int, float)):
                         lease_wait_s += ev["lease_wait_s"]
                     if isinstance(ts, (int, float)) and not isinstance(ts, bool):
                         phases.append((float(ts), order, phase))
@@ -4801,7 +4808,8 @@ def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
     timings = extract_phase_timings(job_dir / "events.jsonl", finished_at=finished_at)
     if timings is not None and wall_duration_s is not None:
         exec_duration_s = round(
-            max(0.0, wall_duration_s - timings["lock_wait_s"] - timings["engine_wait_s"] - timings["retry_wait_s"]),
+            max(0.0, wall_duration_s - timings["lock_wait_s"] - timings["engine_wait_s"]
+                - timings["lease_wait_s"] - timings["retry_wait_s"]),
             3,
         )
     else:
