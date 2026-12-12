@@ -45,9 +45,10 @@ async function fixture(t) {
 
 async function stuckSlot(f, { verify = false, confirmed = true, dirty = false } = {}) {
   const slot = await acquireJobWorktree({ repo: f.repo, root: path.join(f.root, 'wts'), convBranch: f.conv.branch,
-    baseCommit: f.git('rev-parse', 'HEAD'), jobBranch: 'job/d104e7fe/1', existingSlots: [], ownerStateDir: f.stateDir, deferSync: true });
+    baseCommit: f.git('rev-parse', 'HEAD'), jobBranch: 'job/d104e7fe/1', existingSlots: [], ownerStateDir: f.stateDir });
   const jobId = '20261210-120000-abc123';
   const row = { ...slot, repo: f.repo, owner: 'slot-owner', session_owner: f.owner, conv_branch: f.conv.branch,
+    input_isolation_version: 1, copy_paths: slot.copyPaths, copy_baselines: slot.copyBaselines,
     conv_path: f.conv.path, status: verify ? 'verifying' : 'in_use', job_id: verify ? 'source' : jobId,
     verify_job_ids: verify ? [jobId] : [] };
   writeFileSync(f.slotFile, JSON.stringify({ slots: { [`${pathKey(resolveRealPath(f.repo))}::${slot.slot_id}`]: row } }));
