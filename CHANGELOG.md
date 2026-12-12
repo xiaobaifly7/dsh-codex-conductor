@@ -2,6 +2,18 @@
 
 [English](#english)
 
+`0.9.275` 工作树输入隔离、历史分支保护与回收停顿
+
+- 派单按需复制输入，记录文件身份、SHA-256 和可执行位。未改动的输入不再阻塞合并和回收，也不会被提交进作业分支。原地改写、同内容替换和只改可执行权限都算作业改动，只改时间戳不算。
+- 新作业同步完输入后记录 `input_isolation_version: 1`，无输入的作业同样记录。合并、启动恢复、重试合并、原地续派和冲突自动处理都检查该版本。缺少标记的槽位保留作业分支并标记 `legacy_inputs_unverified`，等待人工复核。升级前派出、尚未回收的作业也按此保留。
+- 任务提到路径不再为既有硬链接授权。仅主仓忽略的遗留链接让续派以 `ignored_link_unverified` 停止，不为旧内容补建基线。
+- Windows 上基线、复制记录和 Git 输出统一用规范化路径键。有复制记录但缺基线的文件按脏文件保留，不再凭字节相同删除。
+- 实例卸载会取消进行中的回收。写回或删除槽位记录前重新核对 `owner`、`status` 和 `job_id`，归属已变则放弃。
+- 回收时的忽略文件检查改为按目录边界查集合、异步读取折叠目录，并按 10 ms 或 100 项让出事件循环。搬移或删除副本前再核对文件状态。
+- 账号拒绝回执区分额度、冷却、登录、停用和模型不匹配，给出可计算的最早恢复时间和重试建议。
+- 日志和事件分别记录派单门禁、工作区准备、账号检查和 runner 调用耗时。执行时间扣除租约等待，清理等待与普通收尾分开统计。
+- 核验复用遍历同一源单的全部分页记录，正常完成最多 3 次，含受阻完成合计最多 5 次。取消记录不占名额。
+
 `0.9.274` 派单、用量、恢复和总览优化
 
 - Windows 原生 runner 将文件事件、并发归属及交付清单中的 8.3 短名展开为长名，保留目录联接本身，避免重复计数、误报越界或漏交补丁。Linux 上 Git 拒绝检查链接子路径时，插件核对后给出具体链接错误。
@@ -594,6 +606,17 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.275` Worktree input isolation, legacy branch protection and recycle pauses
+- Copy dispatch inputs on demand and record file identity, SHA-256 and the executable bit. Unchanged inputs no longer block merging or recycling and are never committed to the job branch. In-place rewrites, equal-content replacements and executable-bit changes count as job changes. Timestamp-only changes do not.
+- Record `input_isolation_version: 1` once a new job has synced its inputs, including jobs with none. Merging, startup recovery, merge retries, in-place redispatch and automatic conflict resolution all check it. Slots without the marker keep their job branch, are marked `legacy_inputs_unverified` and wait for manual review. Jobs dispatched before the upgrade and not yet recycled are retained the same way.
+- A path mentioned in a task no longer authorizes an existing hardlink. A legacy link ignored only by the main repository stops redispatch with `ignored_link_unverified`, and no baseline is created for its old content.
+- On Windows, baselines, copy receipts and Git output share one normalized path key. A file with a copy receipt but no baseline is retained as dirty instead of being deleted for having equal bytes.
+- Unloading an instance cancels its in-flight recycling. Slot records are rewritten or deleted only after `owner`, `status` and `job_id` are confirmed unchanged.
+- Ignored-file checks during recycling look up directory sets at path boundaries, read collapsed directories asynchronously and yield to the event loop every 10 ms or 100 entries. File state is rechecked before a copy is moved or deleted.
+- Account refusal receipts distinguish quota, cooldown, sign-in, disabled accounts and model mismatch, with the earliest computable recovery time and a retry hint.
+- Logs and events record dispatch gate, workspace preparation, account check and runner call durations separately. Execution time excludes lease waits, and cleanup waits are counted apart from ordinary settling.
+- Verification reuse walks every page of records for the same source job, allowing at most 3 clean completions and 5 including blocked ones. Cancelled records do not use a slot.
 
 `0.9.274` Dispatch, accounting, recovery and workspace overview
 - Expand Windows 8.3 names in file events, concurrent attribution and delivery lists while preserving junctions. This prevents duplicate changes, false scope violations and missed patches. On Linux, identify the offending link when Git rejects a path below it.
