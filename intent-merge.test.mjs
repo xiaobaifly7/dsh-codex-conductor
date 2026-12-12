@@ -89,7 +89,7 @@ function userEvent(text, time = Date.now()) {
  * (mirroring codex_runner.py's commit_worktree subject format `<job_id>: <title>`) and supports codex_run,
  * codex_continue, codex_status, codex_review, codex_intent, and codex_worktree.
  */
-function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true, onList = null }) {
+function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true, onList = null, declineStart }) {
   const tools = new Map();
   const jobs = new Map();
   const intervals = [];
@@ -120,6 +120,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   const runner = async (_cfg, argv, opts = {}) => {
     const cmd = argv[0];
     if (cmd === 'start') {
+      if (declineStart?.()) return { status: 'failed', execution_status: 'failed', error_kind: 'quota', error: 'declined' };
       const payload = JSON.parse(opts.stdin || '{}');
       const cwdIdx = argv.indexOf('--cwd');
       const cwd = cwdIdx >= 0 ? argv[cwdIdx + 1] : (payload.cwd || repo);
@@ -294,39 +295,70 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   };
 }
 
-for (const mismatch of [false, true]) {
-  test(`retained continuation c23140: ${mismatch ? 'reject a mismatched parent delivery' : 'start at the verified parent commit and keep both owners'}`, async () => {
-    const { repo, stateDir, wtRoot } = createTempRepo(`retained-parent-${mismatch}`);
+for (const [scenario, description] of Object.entries({
+  normal: 'start at the verified parent commit and keep both owners',
+  mismatch: 'reject a mismatched parent delivery',
+  foreign: 'reject a snapshot containing another terminal’s commit',
+  multiple: 'keep all proven parent commits',
+  operation: 'reject a reported deletion in place of a committed edit',
+  acceptance: 'deliver verified parent when child only repeats acceptance',
+  unexpected: 'refuse unreported child commits on an acceptance-only continuation',
+  ignored: 'deliver unchanged inherited ignored output',
+  replaced: 'retain replaced inherited ignored output',
+  retry: 'restore the entire retained slot on a declined start and allow retry',
+})) {
+  test(`retained continuation c23140: ${description}`, async () => {
+    const withLog = ['ignored', 'replaced'].includes(scenario);
+    const { repo, stateDir, wtRoot } = createTempRepo(`retained-parent-${scenario}`, withLog ? { '.gitignore': 'reports/parent.log\n' } : {});
     const quote = '分两轮生成报告并修订结果';
-    const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-aca019ab-retained', log: [userEvent(quote)] });
+    let decline = false;
+    const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-aca019ab-retained', log: [userEvent(quote)],
+      declineStart: () => decline });
     const invoke = (name, args) => harness.tools.get(name).execute(args, harness.exec);
     await invoke('codex_intent', { action: 'open', quote, tag: '生成报告' });
     const started = await invoke('codex_run', { task: quote, acceptance: ['报告包含修订结果'], intent_id: 'I1',
       cwd: repo, write: true, scope: ['src', 'reports'] });
     const parent = harness.jobs.get(started.job_id);
     const { cwd, context: { routing } } = parent;
+    const separate = scenario === 'foreign' || scenario === 'multiple';
+    writeFileSync(path.join(cwd, 'src', 'a.txt'), scenario === 'foreign' ? 'foreign\n' : 'edited\n');
+    const earlier = separate && commitAll(cwd, scenario === 'foreign' ? 'another terminal' : 'author edit');
     mkdirSync(path.join(cwd, 'reports'));
     writeFileSync(path.join(cwd, 'reports', 'first.txt'), 'first\n');
-    writeFileSync(path.join(cwd, 'src', 'a.txt'), 'edited\n');
+    const logFile = path.join(cwd, 'reports', 'parent.log');
+    if (withLog) writeFileSync(logFile, 'valid output');
     const tip = commitAll(cwd, 'first delivery');
     Object.assign(parent, { status: 'completed', execution_status: 'completed', sandbox: 'workspace-write',
       worktree_commit: tip, worktree_head: tip, report_status: 'valid', out_of_scope: [],
       files_changed: [{ path: 'reports/first.txt', change: 'added' }, { path: 'src/a.txt', change: 'modified' }],
-      worktree_delivery_paths: [mismatch ? 'reports/wrong.txt' : 'reports/first.txt'] });
+      worktree_delivery_paths: [scenario === 'mismatch' ? 'reports/wrong.txt' : 'reports/first.txt'] });
+    if (withLog) {
+      parent.files_changed.push({ path: 'reports/parent.log', change: 'added' });
+      parent.worktree_delivery_paths.push('reports/parent.log');
+    }
+    if (scenario === 'multiple') parent.worktree_commits = [earlier, tip];
+    if (scenario === 'operation') parent.files_changed[1].change = 'deleted';
     parent.structured = parent.report;
     parent.structured.criteria[0].status = 'not_met';
-    const registry = harness.readJobWorktrees();
-    const slot = Object.values(registry.slots)[0];
-    Object.assign(slot, { status: 'merge_blocked', retained_reason: 'job_dirty', commit: tip, worktree_head: tip,
-      worktree_delivery_paths: parent.worktree_delivery_paths });
-    writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify(registry));
+    writeFileSync(path.join(cwd, 'peer.txt'), 'untracked');
+    await invoke('codex_status', { job_id: parent.job_id, wait_seconds: 0 });
+    const readSlot = () => Object.values(harness.readJobWorktrees().slots)[0];
+    const slot = readSlot();
+    assert.equal(slot.retained_reason, 'job_dirty');
+    rmSync(path.join(cwd, 'peer.txt'));
     const resume = () => invoke('codex_continue', { job_id: parent.job_id, resolution: '保留首轮报告，补齐修订结果' });
-    if (mismatch) {
+    if (['mismatch', 'foreign', 'operation'].includes(scenario)) {
       await assert.rejects(resume, /前单交付/);
       assert.equal(harness.jobs.size, 1);
       assert.equal(Object.values(harness.readJobWorktrees().slots)[0].owner, slot.owner);
       assert.equal(git(repo, 'rev-parse', routing.worktree_intent_branch).trim(), routing.worktree_base);
       return;
+    }
+    if (scenario === 'retry') {
+      decline = true;
+      assert.equal((await resume()).status, 'failed');
+      decline = false;
+      assert.deepEqual(readSlot(), { ...slot, updated_at: readSlot().updated_at });
     }
     const child = harness.jobs.get((await resume()).job_id);
     assert.equal(harness.jobs.size, 2);
@@ -334,6 +366,24 @@ for (const mismatch of [false, true]) {
     assert.equal(child.cwd, cwd);
     assert.equal(child.context.routing.worktree_base, tip);
     assert.equal(child.context.routing.supersedes_job_id, parent.job_id);
+    if (scenario === 'acceptance' || scenario === 'unexpected') {
+      if (scenario === 'unexpected') {
+        writeFileSync(path.join(cwd, 'reports', 'unknown.txt'), 'other process');
+        commitAll(cwd, 'external change');
+      }
+      Object.assign(child, { status: 'completed', execution_status: 'completed', worktree_head: tip,
+        files_changed: [], worktree_delivery_paths: [] });
+      await invoke('codex_status', { job_id: child.job_id, wait_seconds: 0 });
+      if (scenario === 'unexpected') {
+        assert.equal(readSlot().retained_reason, 'commit_mismatch');
+        assert.equal(git(repo, 'rev-parse', routing.worktree_intent_branch).trim(), routing.worktree_base);
+        return;
+      }
+      assert.equal(git(repo, 'rev-parse', routing.worktree_intent_branch).trim(), tip);
+      assert.equal(harness.readIntentCommits().repos[realPathKey(repo)].commits[tip].job_id, parent.job_id);
+      return;
+    }
+    if (scenario === 'replaced') writeFileSync(logFile, 'other output');
     writeFileSync(path.join(cwd, 'reports', 'second.txt'), 'second\n');
     const next = commitAll(cwd, 'second delivery');
     Object.assign(child, { status: 'completed', execution_status: 'completed', worktree_head: next, worktree_commit: next,
@@ -341,8 +391,15 @@ for (const mismatch of [false, true]) {
     await invoke('codex_status', { job_id: child.job_id, wait_seconds: 0 });
     assert.equal(git(repo, 'rev-parse', routing.worktree_intent_branch).trim(), next);
     const { commits } = harness.readIntentCommits().repos[realPathKey(repo)];
+    if (scenario === 'multiple') assert.equal(commits[earlier].job_id, parent.job_id);
     assert.equal(commits[tip].job_id, parent.job_id);
     assert.equal(commits[next].job_id, child.job_id);
+    if (scenario === 'ignored') assert.equal(readFileSync(path.join(repo, 'reports', 'parent.log'), 'utf8'), 'valid output');
+    if (scenario === 'replaced') {
+      assert.equal(existsSync(path.join(repo, 'reports', 'parent.log')), false);
+      assert.equal(readFileSync(logFile, 'utf8'), 'other output');
+      assert.equal(readSlot().retained_reason, 'ignored_clash');
+    }
   });
 }
 

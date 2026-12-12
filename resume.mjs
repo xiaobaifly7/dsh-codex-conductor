@@ -432,10 +432,12 @@ export function processResumeRequest(options) {
 }
 
 export function processSendRequest(options) {
-  const directory = path.resolve(options.directory);
+  let directory;
+  try { directory = fs.realpathSync.native(options.directory); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
   const key = process.platform === 'win32' ? directory.toLowerCase() : directory;
   const previous = sendQueues.get(key);
-  const claim = () => options.isStopped?.() ? undefined : processRequest(options, 'send');
+  const claim = () => options.isStopped?.() ? undefined : processRequest({ ...options, directory }, 'send');
   const pending = previous ? previous.then(claim, claim) : claim();
   if (!pending) return;
   sendQueues.set(key, pending);

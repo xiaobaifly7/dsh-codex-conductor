@@ -1414,18 +1414,51 @@ async function onRegisteredBranch(directory, branch) {
   return head.code === 0 && head.stdout.trim() === toFullHeadRef(branch);
 }
 
+async function mainCheckoutOverlaps(repo, head, commit) {
+  const changes = entries(await git(repo, ['diff', '--diff-filter=AD', '--no-renames', '--name-status', '-z', head, commit]));
+  const added = [], removed = new Set(), removedDirs = new Set();
+  for (let index = 0; index < changes.length; index += 2) {
+    const file = changes[index + 1];
+    if (changes[index] === 'A') added.push(file);
+    else {
+      removed.add(file);
+      for (let dir = path.posix.dirname(file); dir !== '.'; dir = path.posix.dirname(dir)) removedDirs.add(dir);
+    }
+  }
+  const replacements = new Set();
+  const overlap = added.filter(file => {
+    try {
+      for (let dir = path.posix.dirname(file); dir !== '.'; dir = path.posix.dirname(dir)) {
+        if (!removed.has(dir)) continue;
+        if (!ignoredPathStat(repo, dir)?.isFile()) return true;
+        replacements.add(dir);
+        return false;
+      }
+      const existing = ignoredPathStat(repo, file);
+      if (!existing) return false;
+      if (!existing.isDirectory() || !removedDirs.has(file)) return true;
+      replacements.add(file);
+      return false;
+    } catch { return true; }
+  });
+  for (const rel of replacements) {
+    const local = await git(repo, ['--literal-pathspecs', 'status', '--porcelain', '-z', '--ignored', '--untracked-files=all', '--', rel]);
+    if (local) overlap.push(rel);
+  }
+  return overlap;
+}
+
 async function applyMainTree(repo, target, ref, head, commit) {
   const current = await gitRun(repo, ['symbolic-ref', '--quiet', 'HEAD']);
   if (current.code || current.stdout.trim() !== ref) {
     return { status: 'blocked', reason: 'target_not_checked_out', target,
       current: current.stdout.trim().replace(/^refs\/heads\//, '') || '（分离 HEAD）' };
   }
-  const added = entries(await git(repo, ['diff', '--diff-filter=A', '--no-renames', '--name-only', '-z', head, commit]));
-  const overlap = added.filter(file => {
-    try { return Boolean(ignoredPathStat(repo, file)); }
-    catch { return true; }
-  });
+  const overlap = await mainCheckoutOverlaps(repo, head, commit);
   if (overlap.length) return { status: 'blocked', reason: 'checkout_dirty_overlap', files: overlap.slice(0, 10), count: overlap.length };
+  const merge = await checkGitMarker(repo, 'MERGE_HEAD');
+  if (merge.failed) return { status: 'error', message: merge.error };
+  if (merge.present) return { status: 'blocked', reason: 'main_merging', target };
   await git(repo, ['read-tree', '-u', '-m', head, commit]);
   return null;
 }
@@ -1703,8 +1736,15 @@ function recyclePathSet(paths) {
     .map(relKey));
 }
 
-function recycleOwnership({ deliveryPaths, preservedUntracked, copyPaths, allowed = ['.'] }) {
+async function fileSha256(file) {
+  const digest = createHash('sha256');
+  for await (const bytes of rawFs.createReadStream(file)) digest.update(bytes);
+  return digest.digest('hex');
+}
+
+function recycleOwnership({ deliveryPaths, inheritedCommits, preservedUntracked, copyPaths, allowed = ['.'] }) {
   const deliveries = recyclePathSet(deliveryPaths);
+  const inherited = new Map((inheritedCommits ?? []).flatMap(prior => Object.entries(prior.ignored ?? {})));
   const preserved = recyclePathSet(preservedUntracked);
   const copies = recyclePathSet(copyPaths);
   const deliver = rel => {
@@ -1712,7 +1752,7 @@ function recycleOwnership({ deliveryPaths, preservedUntracked, copyPaths, allowe
     return deliveries.has(key) && !preserved.has(key) && !copies.has(key) &&
       (allowed.includes('.') || matchesAnySubpath(key, allowed));
   };
-  return { deliver, copies, preserved };
+  return { deliver, copies, preserved, inherited };
 }
 
 // 收尾：先拆联接（rmdir 对联接只删链接本身；对真目录只会删空目录），再 git worktree remove（不加 --force），最后 branch -d。
@@ -1794,7 +1834,8 @@ async function keepIgnored(entry, { ownership, rawFsDegradedOverride = rawFsDegr
     let theirs;
     try { theirs = lstatFn(home, { bigint: true }); } catch (error) {
       if (error.code !== 'ENOENT') { clashes.push(rel); continue; }
-      if (ownership && !ownership.deliver(rel)) { unowned.push(rel); continue; }
+      if (ownership && !ownership.deliver(rel) &&
+          (!ownership.inherited.has(relKey(rel)) || copied)) { unowned.push(rel); continue; }
       moves.push({ rel, at, home, directory: mine.isDirectory() });
       if (mine.isDirectory()) skip.push(rel);
       continue;
@@ -1821,7 +1862,10 @@ async function keepIgnored(entry, { ownership, rawFsDegradedOverride = rawFsDegr
   for (const { rel, at, home, directory } of moves) {
     try {
       if (ownership) {
-        if (!ignoredPathStat(entry.path, rel)?.isFile() || ignoredPathStat(entry.repo, rel, true)) return { clashes: [rel] };
+        if (!ignoredPathStat(entry.path, rel)?.isFile()) return { clashes: [rel] };
+        const expected = ownership.inherited.get(relKey(rel));
+        if (expected && await fileSha256(at) !== expected) return { clashes: [rel] };
+        if (ignoredPathStat(entry.repo, rel, true)) return { clashes: [rel] };
       } else {
         rawMkdirSync(path.dirname(home), { recursive: true });
       }
@@ -2940,32 +2984,42 @@ async function retainedDeliveryCommits(slot, parent, head) {
   ]));
   const additions = new Set();
   const history = await git(slot.repo, ['rev-list', '--parents', `${slot.base}..${head}`]);
+  const claimed = parent.worktree_commits ?? [parent.worktree_commit];
+  if (!Array.isArray(claimed)) return null;
   const commits = [];
   let expected = head;
   for (const line of history.trim().split('\n')) {
     const [commit, previous, other] = line.split(' ');
-    if (commit !== expected || !previous || other) return null;
+    if (commit !== expected || commit !== claimed.at(-1 - commits.length) || !previous || other) return null;
     const changes = entries(await git(slot.repo, ['diff-tree', '-r', '--name-status', '--no-renames', '-z', previous, commit, '--']));
     for (let index = 0; index < changes.length; index += 2) {
       const kind = changes[index];
       const file = relKey(changes[index + 1]);
       if (!matchesAnySubpath(file, allowed) && (kind === 'D' || !allowed.includes('.'))) return null;
+      const change = reported.get(file);
       if (kind === 'A') {
-        if (!delivered.has(file) && reported.get(file) !== 'modified') return null;
+        if (!((delivered.has(file) && ['added', 'add'].includes(change)) || change === 'modified')) return null;
         additions.add(file);
-      } else if (!reported.has(file)) return null;
+      } else if (kind === 'D') {
+        if (!['deleted', 'delete'].includes(change)) return null;
+      } else if (!['modified', 'update'].includes(change) && !(delivered.has(file) && ['added', 'add'].includes(change))) return null;
     }
     commits.push(commit);
     expected = previous;
   }
-  if (expected !== slot.base) return null;
+  if (expected !== slot.base || commits.length !== claimed.length) return null;
   const extra = [...delivered].filter(file => !additions.has(file));
+  const ignored = new Map();
   if (extra.length) {
-    if (extra.some(file => !reported.has(file) || (!allowed.includes('.') && !matchesAnySubpath(file, allowed)))) return null;
-    const ignored = await gitRun(slot.path, ['check-ignore', '-z', '--stdin'], { input: extra.join('\0') + '\0' });
-    if (ignored.code !== 0 || entries(ignored.stdout).length !== extra.length) return null;
+    if (extra.some(file => !['added', 'add'].includes(reported.get(file)) || (!allowed.includes('.') && !matchesAnySubpath(file, allowed)))) return null;
+    const checked = await gitRun(slot.path, ['check-ignore', '-z', '--stdin'], { input: extra.join('\0') + '\0' });
+    if (checked.code !== 0 || entries(checked.stdout).length !== extra.length) return null;
+    for (const file of extra) {
+      if (!ignoredPathStat(slot.path, file)?.isFile()) return null;
+      ignored.set(file, await fileSha256(path.join(slot.path, file)));
+    }
   }
-  return commits;
+  return { job_id: parent.job_id, commits, ...(ignored.size ? { ignored: Object.fromEntries(ignored) } : {}) };
 }
 
 // 分配一个物理槽位（热复用 LRU idle 槽位，或冷建 _j/<n>）。应在 withRepoLock(repo) 内调用；
@@ -2999,9 +3053,9 @@ export async function acquireJobWorktree({
     let inherited = current.inherited_commits ?? [];
     let base = current.base || head;
     if (continuationJob !== undefined && (head !== current.base || continuationJob?.worktree_commit)) {
-      const commits = continuationJob && await retainedDeliveryCommits(current, continuationJob, head);
-      if (!commits) throw new Error(`保留槽位 ${current.slot_id} 的前单交付提交、清单或授权范围不符，未启动续接，需人工复核`);
-      inherited = [...inherited, { job_id: continuationJob.job_id, commits }];
+      const prior = continuationJob && await retainedDeliveryCommits(current, continuationJob, head);
+      if (!prior) throw new Error(`保留槽位 ${current.slot_id} 的前单交付提交、清单或授权范围不符，未启动续接，需人工复核`);
+      inherited = [...inherited, prior];
       base = head;
     }
     if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
@@ -3492,7 +3546,7 @@ export function retainedFilesChanged(slot, outcome) {
 // 槽位回收（回池 idle 或物理删除 removed），强制校验 5 项安全不变量，任一不满足即中止并标 retained。
 export async function recycleJobWorktree({
   repo, slotPath, convPath, convBranch, targetBranch = null, jobBranch, baseBranch = null, keepCommit, links = [], isRunning = false, activeVerifications = [], remove = false,
-  discardAutoResolve = false, scope, cwd, deliveryPaths, preservedUntracked, copyPaths, expectedCommit,
+  discardAutoResolve = false, scope, cwd, deliveryPaths, inheritedCommits, preservedUntracked, copyPaths, expectedCommit,
   ownerStateDir = '',
   _rawFs = rawFs, _rawFsp = rawFsp, _rawFsDegraded, _logger, _lstatSync, _readdirSync, _gitRun = gitRun,
 }) {
@@ -3538,7 +3592,7 @@ export async function recycleJobWorktree({
   }
   if (st.in_progress) return { status: 'retained', reason: 'merging', merging: st.merging };
   const ownership = recycleOwnership({
-    deliveryPaths, preservedUntracked, copyPaths,
+    deliveryPaths, inheritedCommits, preservedUntracked, copyPaths,
     allowed: resolveJobScope(repo, { worktreePath: slotPath, convPath, cwd, scope }),
   });
   let retained;

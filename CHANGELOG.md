@@ -4,13 +4,19 @@
 
 `0.9.274.1` 交付和持久记录保护
 
-- 自动解冲突完成后，核对源槽位的分支、提交、冲突索引、工作区内容和核验占用。手工稿及无法核实的现场留在原槽位。
+- 自动解冲突完成后保留源槽的冲突现场，不再执行 `git merge --abort`。只有分支、提交、冲突索引和工作区仍与原现场一致，且源提交已并入目的分支、没有核验占用时，才允许继续合并。
 - 写单和核验借用空闲槽位前检查忽略文件，取消切换后的整树清理。超时、取消或待人工复核的产物留在槽位，后续对账也不搬回原仓。
-- runner 在开工和提交前复核登记分支及提交。会话和目的合并锁定目标引用及原提交，确认目标更新后才报告成功和清理来源。
-- 原地续接时，对照槽位登记、前单交付清单和授权范围逐笔核对历史。核对通过后从前单交付提交继续，并保留每笔提交的作业归属。若证据不符，插件会在派单前提示人工复核，原槽位保持不变。
+- runner 用 `git commit-tree` 固定暂存树和父提交，在登记分支的引用锁内核对原提交和检出状态。这条自动提交路径不会执行普通 `git commit` 的提交钩子。主线允许干净的受跟踪文件与目录互换，遇到用户未结束的合并或重叠的本地内容就停止。
+- 原地续接逐笔核对前单的提交、交付清单和授权范围，保留各自归属。只补验收和自动解冲突也沿用前单归属。继承的忽略产物搬回前复核内容，续接确认未启动时恢复原登记。
 - WSL 核对短名对应的文件，POSIX 核对文件身份。保留写入后被移除的链接的越界证据，核对快照跳过目录中已跟踪文件的删除和命令改动。
-- 同一状态目录的实例共享启动占位、暂存通知和发送队列。旧实例卸载后不能覆盖或撤销新面板保存的设置。
-- 作业和评审账本在残缺末行后另起一行。写入失败会告警并标记待补记，补记成功前保留作业目录。
+- 同一物理状态目录的实例共享启动占位、暂存通知和发送队列，包括通过目录联接访问的实例。旧实例卸载后不能覆盖或撤销新面板保存的设置。
+- 作业和评审账本在残缺末行后另起一行。评审写入和目录清理互斥，清理前按成功回执或账本逐项核对。补记失败保留原件，同一轮启动只等一次账本锁超时。
+
+**从 0.9.274 首次热加载的切换条件**
+
+1. 暂停新派单、评审、手动交接、通知发送入口及面板设置写入。等旧实例的启动、评审、清理、通知路由、发送和保存请求逐个返回，确认没有待处理的设置保存。只看运行作业数无法排除尚未登记的启动。
+2. 确认运行状态中 `active_tasks` 和 `active_sessions` 均为零，查询无报错。核对 `job-worktrees.json` 无正在启动、结果待确认或核验占用的槽位，交接队列及在途交接为空。确认无待发送或处理中的 `send-request*.json`，最后一份 `send-result.json` 对应最后一次发送。记下 `held-notices.json` 的通知 ID、已确认的设置和宿主 PID。
+3. 保持入口暂停并复查以上条件，任一条件无法确认就推迟整次切换，不清空队列或删除状态文件。热加载后核对 `loaded.json` 的版本、模块路径及原 PID，确认暂存通知、发送回执、槽位归属和已保存设置一致，再恢复入口。
 
 `0.9.274` 派单、用量、恢复和总览优化
 
@@ -606,12 +612,19 @@
 ## English
 
 `0.9.274.1` Delivery and persistent records
-- Preserve manual conflict drafts and late ignored files. Leave incomplete or unconfirmed outputs in their original slots during settlement and reconciliation.
-- Check the registered branch before work and before committing. Bind main updates to the expected branch and revision, then verify the result before removing the source.
-- Resume a retained slot at the previous delivery commit after checking its history against the registered slot, delivery manifest and scope. Preserve commit attribution and stop before dispatch if the evidence disagrees.
+- Keep the source conflict intact after automatic resolution. Recheck the source and its ancestry before allowing the resolved result through. Keep late ignored files and incomplete outputs in their original slots.
+- Bind updates to the registered branch, staged tree and parent commits. Runner auto-commits use `git commit-tree`, which does not run ordinary `git commit` hooks.
+- Preserve each verified delivery across continuations, including acceptance-only runs and conflict resolution. Recheck inherited ignored files before delivery and restore the original slot if a continuation never started.
+- Allow clean tracked file and directory replacements. Leave unfinished user merges and conflicting local changes untouched.
 - Check short names on WSL and file identity on POSIX. Retain evidence of writes through removed links and account for tracked changes in directories omitted from snapshots.
 - Keep slot reservations, held notices and send order across reloads. Prevent a disposed panel from overwriting newer settings.
-- Separate ledger entries from truncated tails. Report failed appends and preserve job records until pending entries can be written.
+- Serialize review writes with cleanup. Check receipts or ledger entries before removal and defer retries after the first ledger lock timeout per launch.
+
+**First reload from 0.9.274**
+
+1. Hold new dispatches, reviews, handovers, notice sends and panel writes. Wait for outstanding starts, reviews, cleanup, notice routing, sends and settings saves to finish. Confirm no settings save is pending.
+2. Require error-free runtime counts of zero active tasks and sessions. Check for unregistered starts, unconfirmed slots, verification leases, pending handovers and `send-request*.json` files. Confirm the latest send receipt. Record the host PID, held notice IDs, slot owners and saved settings.
+3. Keep the inputs paused, recheck all conditions and defer the reload if any are uncertain. Preserve the queue and state files. After reload, verify the version, module and unchanged PID in `loaded.json`. Reconcile notices, receipt, owners and settings before reopening inputs.
 
 `0.9.274` Dispatch, accounting, recovery and workspace overview
 - Expand Windows 8.3 names in file events, concurrent attribution and delivery lists while preserving junctions. This prevents duplicate changes, false scope violations and missed patches. On Linux, identify the offending link when Git rejects a path below it.

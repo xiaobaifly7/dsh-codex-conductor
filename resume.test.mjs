@@ -761,7 +761,7 @@ test('send watcher: startup and filename notifications share one watcher that cl
   assert.equal(f.messages.length, 2);
 });
 
-test('send watcher: a module reload preserves delivery order and the newer receipt', async (context) => {
+for (const alias of [false, true]) test(`send watcher: a module reload preserves delivery order and the newer receipt${alias ? ' through a directory alias' : ''}`, async (context) => {
   const host = fixture(context, 'send');
   const reloaded = await import(`./resume.mjs?send-reload=${path.basename(host.directory)}`);
   const agent = host.add('session-send');
@@ -780,7 +780,12 @@ test('send watcher: a module reload preserves delivery order and the newer recei
   old.dispose();
   host.services.sessionController.resolveAgent = async () => ({ agent });
   host.write({ sessionId: agent.id, message: '2', whenRunning: 'queue' });
-  const check = reloaded.registerResumeRequests(host);
+  const directory = alias ? `${host.directory}-alias` : host.directory;
+  if (alias) {
+    fs.symlinkSync(host.directory, directory, 'junction');
+    context.after(() => fs.unlinkSync(directory));
+  }
+  const check = reloaded.registerResumeRequests({ ...host, directory });
   await new Promise(setImmediate);
   release.resolve({ agent });
   await Promise.all([old.check(), check()]);
