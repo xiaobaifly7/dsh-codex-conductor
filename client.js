@@ -165,8 +165,8 @@ window.__ModuleLoader__.load({
     const displayValue = (value) => value == null ? '' : String(value);
     // 留空提交 null，表示恢复默认；check 之外的输入给出 message。
     const NUMBERS = {
-      timeoutSeconds: [(v) => v > 0, '超时秒数请填大于 0 的数字，或留空。'],
-      idleTimeoutSeconds: [(v) => v > 0, '超时秒数请填大于 0 的数字，或留空。'],
+      timeoutSeconds: [(v) => v > 0, '任务总超时秒数请填大于 0 的数字，或留空。'],
+      idleTimeoutSeconds: [(v) => v > 0, '空闲超时秒数请填大于 0 的数字，或留空。'],
       retries: [(v) => Number.isInteger(v) && v >= 0, '自动重试次数请填 0 或正整数，或留空。'],
       'repeatFailureGuard.minSeconds': [(v) => v > 0, '计入失败的最短秒数请填大于 0 的数字。'],
       'repeatFailureGuard.failures': [(v) => Number.isSafeInteger(v) && v > 0, '触发拦截的失败次数请填正整数。'],
@@ -300,6 +300,30 @@ window.__ModuleLoader__.load({
       return `${result.from || '会话'}${result.to ? ` → ${result.to}` : ''} 没有执行：${handoverReason(result)}`;
     }
 
+    const engineName = engine => engine === 'gemini' ? 'Gemini' : 'Codex';
+    const codexDefault = '跟随 Codex 配置';
+    const pausedHint = '自动核验、补派和手动核验均已暂停。规划端仍须按执行报告逐条验收，通过后标记为未核验。';
+    const crossEngineBlock = settings => settings.verifyPaused ? '核验已暂停'
+      : settings.verifyEngine ? `核验引擎固定为 ${engineName(settings.verifyEngine)}`
+      : settings.lockEngine ? '执行引擎已锁定' : !settings.gemini ? '未配置 Gemini' : '';
+
+    function verificationRoute(settings, source) {
+      const engine = settings.verificationEngines[source];
+      const same = source === engine;
+      if (engine === 'gemini') {
+        const { gemini } = settings;
+        if (!gemini) return 'Gemini（未配置，无法派单）';
+        const model = gemini.executionModel || '模型由 agy 决定';
+        const effort = gemini.executionEffort || '由 agy 决定';
+        return ['Gemini', same && !gemini.forceModel ? `模型沿用原单（未指定时${gemini.executionModel ? `用 ${model}` : '由 agy 决定'}）` : model,
+          same && !gemini.forceEffort ? `思考沿用原单（未指定时${gemini.executionEffort ? `用 ${effort}` : effort}）` : `思考 ${effort}`].join(' · ');
+      }
+      const effort = settings.verifyEffort || settings.readOnlyEffort;
+      return ['Codex', settings.verifyModel || (same && !settings.modelAB ? '模型沿用原单' : settings.model || codexDefault),
+        same && !effort ? '思考沿用原单' : `思考 ${effort || settings.effort || codexDefault}`,
+        same && !settings.verifyServiceTier ? '速度沿用原单' : `速度 ${settings.verifyServiceTier || settings.serviceTier || codexDefault}`].join(' · ');
+    }
+
     function Status({ status, attention, errors = {}, messages = {}, busy = '', doctor, onRefresh, onReload, onCancel, onDoctor }) {
       const runtime = status?.runtime;
       const pending = runtime?.pending_settings;
@@ -311,6 +335,43 @@ window.__ModuleLoader__.load({
       function statusRow(label, value, hint) {
         return h('div', { className: 'dcc-status', key: label }, h('div', null, h('strong', null, `${label}：`), value), h('small', null, hint));
       }
+      function routingRows(settings) {
+        const { gemini, lockEngine, modelAB, verifyEngine, verifyPaused } = settings;
+        const useGemini = settings.defaultEngine === 'gemini';
+        const missing = useGemini && !gemini;
+        const model = useGemini ? gemini?.executionModel || '由 agy 决定'
+          : modelAB ? `A/B ${modelAB.models.join(' / ')}（首个占 ${Number((modelAB.share * 100).toFixed(2))}%）` : settings.model || codexDefault;
+        const effort = useGemini ? gemini?.executionEffort : settings.effort;
+        const crossBlock = crossEngineBlock(settings);
+        const fallbackBlock = lockEngine ? '执行引擎已锁定' : !gemini ? '未配置 Gemini' : settings.geminiFallback === false ? '接替已关闭'
+          : status.geminiAccount?.error ? '默认模型账号池预检未通过' : '';
+        const quotaBlock = fallbackBlock || (!settings.allowHostAccess && '未开启主机访问');
+        return h('div', null,
+          statusRow('新任务默认引擎', engineName(settings.defaultEngine) + (missing ? '（未配置，无法派单）' : ''),
+            '以下是当前生效的新任务默认值。单次指定、对话设置和接替后的实际参数见最近任务。'),
+          statusRow('当前模型', missing ? '不可用' : model, useGemini
+            ? `${gemini?.forceModel ? '已锁定，忽略规划端指定的模型' : '规划端可逐单指定模型'}。对话指定的 Gemini 模型可替换执行默认值。`
+            : modelAB ? '未指定模型的新单按任务编号分配，核验不参与分流。' : '规划端可逐单指定 Codex 模型。'),
+          statusRow('思考程度', missing ? '不可用' : EFFORTS.find(([value]) => value === effort)?.[1] || effort || (useGemini ? '由 agy 决定' : codexDefault),
+            useGemini ? `${gemini?.forceEffort ? '档位已锁定，续接也使用配置。' : ''}Gemini 新单忽略规划端指定的档位。`
+              : `写入 ${effort || codexDefault}，只读 ${settings.readOnlyEffort || effort || codexDefault}。` +
+                ({ config: '已配置的档位锁定。', 'raise-only-listed': '提高已配置的档位需说明指定原因。' }[settings.effortOverride] || '规划端可逐单调整。')),
+          statusRow('速度档', useGemini ? '不适用' : settings.serviceTier || codexDefault, '速度档仅用于 Codex。'),
+          statusRow('锁定执行引擎', lockEngine ? `已锁定为 ${engineName(settings.defaultEngine)}` : '未锁定',
+            lockEngine ? '新任务和续接忽略规划端指定的引擎。固定核验引擎优先于此锁。' : '新任务可指定引擎，续接默认沿用原单引擎。'),
+          verifyPaused ? statusRow('核验状态', '核验已暂停', pausedHint)
+            : statusRow('自动核验', settings.autoVerify === 'off' ? '已关闭' : '按规则触发', '关闭自动核验后仍可手动核验。'),
+          !verifyPaused && settings.verificationEngines ? ['codex', ...(gemini ? ['gemini'] : [])].map(source =>
+            statusRow(`${engineName(source)} 任务核验`, verificationRoute(settings, source),
+              verifyEngine ? `固定核验引擎为 ${engineName(verifyEngine)}，规划端不能改选。`
+                : lockEngine ? '核验使用锁定的执行引擎。' : '按原单引擎选择默认核验路线，规划端可指定核验引擎。')) : null,
+          statusRow('核验换另一引擎', crossBlock ? `不生效（${crossBlock}）` : settings.crossEngineVerify === false ? '已关闭' : '已开启',
+            '生效时，Codex 与 Gemini 默认互相核验。'),
+          statusRow('Codex 失败转 Gemini', fallbackBlock ? `不可用（${fallbackBlock}）` : '已开启（有条件）',
+            '仅限符合接替条件且确认没有写入的失败任务。模型拒答和接替单不再接替。'),
+          statusRow('Codex 额度用尽转 Gemini', quotaBlock ? `不可用（${quotaBlock}）` : '有条件可用',
+            '任务须使用主机访问和 Windows 盘符目录。显式指定 Codex 的新单和原线程 resume 不改派。'));
+      }
       const runtimeState = pending ? ['有修改等待生效', '当前任务仍使用下方显示的运行设置。'] : {
         synchronized: ['已生效', '当前运行的版本与已保存的版本一致。'],
         pending: ['等待生效', '已保存的版本还没有完全用于当前运行。'],
@@ -319,31 +380,27 @@ window.__ModuleLoader__.load({
       return h('section', { 'aria-label': '运行状态' },
           h('div', { className: 'dcc-row' }, h('h3', null, '运行状态'),
             h(Button, { size: 'sm', disabled: !!busy, onClick: onRefresh }, '刷新状态')),
-          h('p', { className: 'dcc-muted' }, '每 7 秒自动查看运行状态；任务、关注数和提示词约每 28 秒刷新，有任务在跑时任务列表每 7 秒刷新。未保存的输入会保留。'),
+          h('p', { className: 'dcc-muted' }, '每 7 秒查看运行状态和在跑的任务。约每 28 秒刷新任务、关注数及有变化的提示词和写作记录。保留未保存的输入。'),
           h(Message, { text: errors.status, error: true }),
           errors.status && status ? h('small', null, '下面保留的是上次成功读取的状态。') : null,
           !status ? h('p', null, errors.status ? '暂时读不到运行状态。' : '正在读取运行状态…') : null,
           status ? h('div', null,
             statusRow('生效情况', runtimeState[0], runtimeState[1]),
             statusRow('正在运行的版本', runtime?.loaded?.version || '未读到', '这是本次运行实际使用的插件版本。'),
-            statusRow('当前模型', activeSettings ? activeSettings.model || '跟随 Codex 配置' : '未读到', '这是当前正在使用的模型，不包含待生效或未保存的修改。'),
-            statusRow('思考程度', activeSettings ? EFFORTS.find(([value]) => value === activeSettings.effort)?.[1] || activeSettings.effort || '跟随 Codex 配置' : '未读到', '控制 Codex 做任务时思考得多深入。'),
-            statusRow('速度档', activeSettings ? activeSettings.serviceTier || '跟随 Codex 配置' : '未读到', '使用 Codex 配置或账号支持的 fast、ultrafast 档位。'),
+            activeSettings ? routingRows(activeSettings) : statusRow('任务路由', '未读到', '请刷新状态。'),
             statusRow('自动回答 Codex 的问题', activeSettings ? activeSettings.plannerAnswers ? '已开启' : '已关闭' : '未读到', '打开后 DeepSeek 会替你回答 Codex 的问题并继续干活，不再等你'),
             statusRow('规划端读取范围', activeSettings ? activeSettings.plannerReads === 'products' ? '只读 Codex 的产物' : '不限制读取' : '未读到', '这是当前正在生效的读取范围。'),
             statusRow('额外允许读取的路径', activeSettings ? `${activeSettings.plannerReadAllowCount ?? 0} 条` : '未读到', '这里只显示数量，需要修改时请编辑插件配置。'),
             statusRow('Gemini', activeSettings ? activeSettings.gemini ? '已配置' : '未配置' : '未读到',
               '配置后可以让 Gemini 写教程和文档，也可以按单把任务交给 Gemini 执行。'),
             activeSettings?.gemini ? h('div', null,
-              statusRow('新任务默认执行端', activeSettings.defaultEngine === 'gemini' ? 'Gemini' : 'Codex', '规划端派单时没有指定执行端就用它。'),
-              statusRow('锁定执行端', activeSettings.lockEngine ? '已锁定' : '未锁定', '锁定后新任务、续接和核验都用默认执行端，规划端指定的引擎不生效。'),
-              statusRow('核验换另一引擎', activeSettings.crossEngineVerify ? '已开启' : '已关闭', '开启后 Codex 做的任务交给 Gemini 核验，Gemini 做的交给 Codex 核验。'),
-              statusRow('Codex 失败转 Gemini', activeSettings.geminiFallback ? '已开启' : '已关闭', '开启后 Codex 失败且确认没有写入文件时，自动交给 Gemini 接着做。'),
               statusRow('Gemini 同时运行', activeSettings.maxGeminiRunningJobs ? `最多 ${activeSettings.maxGeminiRunningJobs} 单` : '不限制', '同时在跑的 Gemini 任务超过这个数时，新任务排队。'),
               statusRow('Gemini 账号', !activeSettings.gemini.accountPool ? '本机默认登录' : status.geminiAccount?.error ? '账号池不可用'
                 : status.geminiAccount ? `pool.json 首选：${status.geminiAccount.alias || status.geminiAccount.id}` : '未读到',
                 activeSettings.gemini.accountPool ? 'pool.json 里当前激活、可用的账号，只作参考：每单实际用哪个账号由 DSH 的 dsh-agy-link 在启动时租出；续接原会话时回到原来的账号。' : '使用本机默认用户目录里登录的 agy 账号。'),
               status.geminiAccount?.error ? h(Message, { error: true, text: status.geminiAccount.error }) : null) : null,
+            status.pending ? statusRow('待处理记录', `暂存通知 ${status.pending.heldNotices} 条，上次加载前未完成的自检 ${status.pending.previousSelftests ?? '未知'} 项`,
+              '暂存通知等待原会话接收。旧自检可重新发起，原记录保留。') : null,
             statusRow('建议交接的会话', !status.history ? '未读到' : !status.history.threshold ? '提示已关闭'
               : status.history.sessions.filter((s) => s.suggest).map((s) => `${s.sessionId}（${s.messages} 条消息）`).join('、') || '暂无',
               `消息数超过 ${status.history?.threshold || '设定值'} 条的会话每一步都会变慢，可以在下方“会话交接”里交接到新会话。`),
@@ -475,6 +532,14 @@ window.__ModuleLoader__.load({
           !readable && page?.eof ? h('small', null, '已到当前输出末尾；任务运行中可刷新报告。') : null));
     }
 
+    function writingUsage(entry) {
+      const counts = (entry.attempt_usage ?? [entry.usage]).map(usage => usage?.total_tokens ??
+        (usage?.input_tokens != null && usage?.output_tokens != null ? usage.input_tokens + usage.output_tokens : null));
+      const known = counts.filter(Number.isFinite);
+      if (!known.length) return entry.attempts > 0 ? '用量未知' : '';
+      return `已记录 ${known.reduce((sum, count) => sum + count, 0)} token${known.length < counts.length ? '（部分用量未知）' : ''}`;
+    }
+
     function Panel({ selftest } = {}) {
       const [status, setStatus] = useState(null);
       const [attention, setAttention] = useState(null);
@@ -513,6 +578,7 @@ window.__ModuleLoader__.load({
       const life = useRef(null);
       const mutation = useRef(false);
       const generation = useRef(0);
+      const loadedVersions = useRef({});
       const selftestCandidates = useRef(null);
       const selftestCandidateIndex = useRef(0);
 
@@ -537,29 +603,51 @@ window.__ModuleLoader__.load({
                 if (!fresh()) return;
                 update(value);
                 setErrors((old) => ({ ...old, [key]: '' }));
+                return value;
               } catch (error) {
                 if (fresh()) setErrors((old) => ({ ...old, [key]: userError(error.message) }));
               }
             }
             // /jobs 和 /attention 各启动一次 wsl.exe：只有状态每轮读，其余首轮读、之后每 4 轮读一次；有任务在跑时任务列表每轮读。
             const full = round++ % 4 === 0;
+            const readPlanner = (value) => {
+              setPrompts((old) => ({ ...old, planner: value.text }));
+              setInjected(value.injected ?? null);
+            };
+            const statusRead = read('status', '/status', (value) => {
+              setStatus(value);
+              if (value.settings && !selftest) {
+                setSettings(value.settings);
+                setErrors((old) => old.settings ? { ...old, settings: '' } : old);
+              }
+            });
             const reads = [
-              // /status 自带当前设置，表单不必等下一次完整读取。
-              read('status', '/status', (value) => { setStatus(value); if (value.settings) setSettings(value.settings); }),
-              full && read('settings', '/settings', setSettings),
+              statusRead,
               (full || running) && read('jobs', `/jobs?filter=${filter}&offset=${jobOffset}${search ? `&q=${encodeURIComponent(search)}` : ''}`, (value) => {
                 running = value.jobs.some((job) => (job.execution_status || job.status) === 'running');
                 setJobs(value);
               }),
-              full && read('prompt', '/prompt', (value) => {
-                setPrompts((old) => ({ ...old, planner: value.text }));
-                setInjected(value.injected ?? null);
-              }),
               full && read('attention', '/attention', (value) => setAttention(value.total)),
-              // 自检只读原有的五个接口。
-              full && !selftest && read('executor', '/prompt?kind=executor', (value) => setPrompts((old) => ({ ...old, executor: value.text }))),
-              full && !selftest && read('gemini', '/gemini', (value) => setGemini(value.entries || [])),
             ];
+            if (selftest) {
+              reads.push(read('settings', '/settings', setSettings), read('prompt', '/prompt', readPlanner));
+            } else if (full) {
+              const latest = await statusRead;
+              if (!fresh()) return;
+              const current = latest?.settings ?? await read('settings', '/settings', setSettings);
+              if (!fresh()) return;
+              function readChanged(key, path, update) {
+                const stamp = latest?.resourceVersions?.[key];
+                if (Object.hasOwn(loadedVersions.current, key) && loadedVersions.current[key] === stamp) return;
+                reads.push(read(key, path, (value) => {
+                  update(value);
+                  loadedVersions.current[key] = stamp;
+                }));
+              }
+              readChanged('prompt', '/prompt', readPlanner);
+              readChanged('executor', '/prompt?kind=executor', (value) => setPrompts((old) => ({ ...old, executor: value.text })));
+              if (current?.gemini) readChanged('gemini', '/gemini', (value) => setGemini(value.entries || []));
+            }
             await Promise.all(reads);
           }
           if (!controller.signal.aborted && !selftest) timer = setTimeout(refresh, 7000);
@@ -650,6 +738,8 @@ window.__ModuleLoader__.load({
       const runtime = status?.runtime;
       const pending = runtime?.pending_settings;
       const editingSettings = mergeSettings(settings, pending?.changes);
+      const lockEngine = edits.lockEngine ?? editingSettings.lockEngine;
+      const crossBlock = crossEngineBlock({ ...editingSettings, lockEngine });
       let patch = {};
       let validation = '';
       let dirty = false;
@@ -680,10 +770,10 @@ window.__ModuleLoader__.load({
         setMessages((old) => ({ ...old, settingsSave: '' }));
         setErrors((old) => ({ ...old, settingsSave: '' }));
       };
-      function field(key, label, hint, options) {
+      function field(key, label, hint, options, disabled = false) {
         const value = Object.hasOwn(edits, key) ? edits[key] : fieldValue(editingSettings, key);
         const control = options
-          ? h('select', { value: displayValue(value), disabled: !!busy, onChange: (event) => edit(key, event.target.value) },
+          ? h('select', { value: displayValue(value), disabled: !!busy || disabled, onChange: (event) => edit(key, event.target.value) },
             !options.some(([v]) => v === displayValue(value)) ? h('option', { value: displayValue(value), disabled: true }, value ? '当前值不在列表中，请重新选择' : '请选择') : null,
             ...options.map(([v, label]) => h('option', { key: v, value: v }, label)))
           : h(Input, { value: displayValue(value), disabled: !!busy,
@@ -704,7 +794,7 @@ window.__ModuleLoader__.load({
       const executionText = { running: '运行中', completed: '已结束', failed: '执行失败', cancelled: '已取消', unknown: '状态待确认' };
       const pageJobs = jobs?.jobs ?? [];
       const verificationText = { unreviewed: '未核验', verified: '已通过', report_accepted: '未核验（核验已暂停）', needs_changes: '待修正', accepted_deviations: '已接受偏差', invalid: '记录异常' };
-      const phaseText = { lock_wait: '排队等待目录写锁', engine_wait: '排队等待 Gemini 名额', codex_running: 'Codex 执行中', codex_reconnecting: '正在重连' };
+      const phaseText = { lock_wait: '排队等待目录写锁', preparing: '准备任务环境', engine_wait: '排队等待 Gemini 名额', codex_running: 'Codex 执行中', codex_reconnecting: '正在重连' };
       const when = (value) => new Date(value).toLocaleString('zh-CN');
 
       // 规划提示词和给 Codex 的固定要求共用这一段界面；planner 沿用原有的请求体。
@@ -791,7 +881,7 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'dcc-panel' },
         h('style', null, CSS + OVERVIEW_CSS),
-        h(Status, { status, attention, errors, messages, busy, doctor, onRefresh: () => setRevision((v) => v + 1),
+        h(Status, { status, attention, errors, messages, busy, doctor, onRefresh: () => { loadedVersions.current = {}; setRevision((v) => v + 1); },
           onDoctor: selftest ? undefined : () => fetchOnce('doctor', '/doctor', setDoctor),
           onCancel: () => cancelPending(), onReload: () => mutate('reload', '/reload', {}, (value) => {
             setStatus((old) => ({ ...old, runtime: { ...old?.runtime, ...value } }));
@@ -823,13 +913,13 @@ window.__ModuleLoader__.load({
           h(Message, { text: errors.settings, error: true }),
           settings ? h('div', null,
             h('div', { className: 'dcc-grid' },
-              field('model', 'Codex 模型', '填写要使用的模型名；留空则沿用 Codex 配置。'),
-              field('effort', '执行时的思考程度', '越高通常想得越久，也可能花更多时间。', [['', '跟随 Codex 配置'], ...EFFORTS]),
-              field('readOnlyEffort', '只读任务的思考程度', '用于查看代码、分析和复核。', [['', '跟随执行设置'], ...EFFORTS]),
-              field('effortOverride', '单次推理强度覆盖', '控制 codex_run 能否覆盖写入或只读任务的默认强度。', [['planner', '由规划端指定（默认）'], ['raise-only-listed', '提高强度须填写列明的原因'], ['config', '使用配置强度']]),
-              field('serviceTier', '速度档', '跟随 Codex 配置、固定用标准档，或使用账号支持的加速档位。', [['', '跟随 Codex 配置'], ['default', '标准档（default）'], ['fast', 'fast'], ['ultrafast', 'ultrafast']]),
-              field('timeoutSeconds', '每次尝试的总超时秒数', 'Codex 的一次尝试最多跑多久；留空表示沿用默认。'),
-              field('idleTimeoutSeconds', '空闲超时秒数', 'Codex 多久没有动静就判定卡住；留空表示沿用默认。'),
+              field('model', 'Codex 模型', '用于 Codex 默认执行。未单独指定核验模型时，也用于核验 Gemini 任务。留空沿用 Codex 配置。'),
+              field('effort', '执行时的思考程度', 'Codex 写入任务的默认档位。', [['', '跟随 Codex 配置'], ...EFFORTS]),
+              field('readOnlyEffort', '只读任务的思考程度', '用于 Codex 只读任务。未单独指定核验档位时，Codex 核验也用此档。两项均留空时，核验 Codex 任务沿用原单档位。', [['', '跟随执行设置'], ...EFFORTS]),
+              field('effortOverride', '单次推理强度覆盖', '控制 Codex 新单能否覆盖写入或只读任务的默认强度。', [['planner', '由规划端指定（默认）'], ['raise-only-listed', '提高强度须填写列明的原因'], ['config', '使用配置强度']]),
+              field('serviceTier', '速度档', settings.verifyServiceTier ? `仅用于 Codex 执行，Codex 核验另用 ${settings.verifyServiceTier}。` : '仅用于 Codex。同引擎核验默认沿用原单速度。', [['', '跟随 Codex 配置'], ['default', '标准档（default）'], ['fast', 'fast'], ['ultrafast', 'ultrafast']]),
+              field('timeoutSeconds', '任务总超时秒数', '首次尝试、重试和重试间的等待共用整个任务的执行时间，重试不重置计时。留空表示沿用默认。'),
+              field('idleTimeoutSeconds', '空闲超时秒数', '单次尝试中，连续多久没有活动才判定卡住。留空表示沿用默认。'),
               field('retries', '自动重试次数', '连接出问题时最多自动重试几次，可填 0；留空表示沿用默认。'),
               field('repeatFailureGuard.minSeconds', '计入失败的最短秒数', '用时达到此值的失败步骤才计数。'),
               field('repeatFailureGuard.failures', '触发拦截的失败次数', '同一步骤达到该次数后，再次运行会被拦下。'),
@@ -845,15 +935,17 @@ window.__ModuleLoader__.load({
               field('closeoutEvidence', '结案依据要求', '原报告自标未满足的条目要记成满足时需要什么依据。', [['independent', '需要独立依据（默认）'], ['planner', '规划端自己的证据即可'], ['off', '不检查']]),
               field('acceptOpenEvidence', '接受未完成项的依据', '保留原报告标出的未完成项时需要什么依据。', [['strict', '未满足须核验或用户确认（默认）'], ['relaxed', '也接受后续轮次仍未完成的结果'], ['off', '不检查']]),
               field('ownerDecisions', '待所有者事项由谁决定', '不可逆数据变更、对外动作、花钱、账号凭据及扩大安全边界由所有者决定。', [['planner', '规划端按常设授权决定（默认）'], ['owner', '沿用原有确认流程']]),
-              field('autoVerify', '完成后自动核验', '写任务完成且报告有未完成项或任务有 must_verify 时，自动派出只读核验。', [['flagged', '自动核验（默认）'], ['off', '关闭']]),
+              field('autoVerify', '完成后自动核验', settings.verifyPaused ? pausedHint : '符合条件的写任务完成后自动派出只读核验。关闭后仍可手动核验。',
+                [['flagged', '自动核验（默认）'], ['off', settings.verifyPaused ? '核验已暂停' : '关闭']], settings.verifyPaused),
               field('taskBriefGuard', '任务书预检护栏', '派发任务或 Gemini 写作前检查目的交代、未脱敏凭据与悬空指代。',
                 [['block', '拦截（默认）'], ['warn', '仅预警放行'], ['off', '关闭']]),
               field('toolPolicy', '工具放行方式', '决定受护栏会话里规划端能用哪些工具。',
                 [['denylist', '按拒绝名单（默认）'], ['allowlist', '只放行白名单内的工具']]),
-              settings.gemini ? field('gemini.model', 'Gemini 模型', 'Gemini 写作和交给 Gemini 执行的任务都用它；填 agy models 列出的完整 ID。') : null,
-              settings.gemini ? field('gemini.effort', 'Gemini 思考程度', '模型名已带档位（如 gemini-4-carbon-high）时选“不设置”。',
+              settings.gemini ? field('gemini.model', 'Gemini 模型', (settings.gemini.executionModel ? 'Gemini 写作与执行的默认模型。' : '当前仅为写作默认值，执行未指定模型时由 agy 决定。') +
+                (settings.gemini.forceModel ? '已锁定，规划端指定的模型不生效。' : '')) : null,
+              settings.gemini ? field('gemini.effort', 'Gemini 思考程度', '新任务忽略规划端指定的档位。' + (settings.gemini.forceEffort ? '已锁定，续接也使用此设置。' : '续接可沿用原单档位。'),
                 [['', '不设置（由模型名决定）'], ...EFFORTS.slice(0, 3)]) : null,
-              settings.gemini ? field('defaultEngine', '新任务默认执行端', '规划端派单时没有指定执行端就用它。', [['codex', 'Codex（默认）'], ['gemini', 'Gemini']]) : null,
+              settings.gemini ? field('defaultEngine', '新任务默认引擎', lockEngine ? '已锁定，新任务和续接都用此引擎。' : '规划端未指定引擎时使用。', [['codex', 'Codex（默认）'], ['gemini', 'Gemini']]) : null,
               settings.gemini ? field('maxGeminiRunningJobs', 'Gemini 同时运行的任务数上限', '超过时新的 Gemini 任务排队；留空表示不限制。') : null),
             h('div', { className: 'dcc-actions' },
               h(Checkbox, { label: '自动回答 Codex 的问题', checked: Object.hasOwn(edits, 'plannerAnswers') ? edits.plannerAnswers : editingSettings.plannerAnswers === true,
@@ -882,17 +974,17 @@ window.__ModuleLoader__.load({
                 disabled: !!busy, onChange: (value) => edit('closeoutGuard', value) }),
               h('small', null, '还有报告标出问题却没验收、或判为需修改却没返工的任务时，DeepSeek 不能开新任务，要先收尾。')),
             settings.gemini ? h('div', { className: 'dcc-actions' },
-              h(Checkbox, { label: '锁定执行端', checked: (Object.hasOwn(edits, 'lockEngine') ? edits.lockEngine : editingSettings.lockEngine) === true,
+              h(Checkbox, { label: '锁定执行引擎', checked: lockEngine === true,
                 disabled: !!busy, onChange: (value) => edit('lockEngine', value) }),
-              h('small', null, '新任务、续接和核验一律用上面的默认执行端，规划端传的引擎不生效；续接另一引擎的任务时附上轮交接开新会话。')) : null,
+              h('small', null, '锁定后，新任务和续接使用默认引擎，禁止自动接替。核验优先遵循暂停和固定核验引擎设置。')) : null,
             settings.gemini ? h('div', { className: 'dcc-actions' },
               h(Checkbox, { label: '核验换另一引擎', checked: (Object.hasOwn(edits, 'crossEngineVerify') ? edits.crossEngineVerify : editingSettings.crossEngineVerify) !== false,
-                disabled: !!busy, onChange: (value) => edit('crossEngineVerify', value) }),
-              h('small', null, 'Codex 做的任务交给 Gemini 核验，Gemini 做的交给 Codex 核验；关闭后由原执行端核验。Gemini 只读核验不能运行命令。')) : null,
+                disabled: !!busy || !!crossBlock, onChange: (value) => edit('crossEngineVerify', value) }),
+              h('small', null, crossBlock ? `${crossBlock}，此设置不生效。` : '开启时 Codex 和 Gemini 默认互相核验，关闭时默认由原引擎核验。')) : null,
             settings.gemini ? h('div', { className: 'dcc-actions' },
               h(Checkbox, { label: 'Codex 失败转 Gemini', checked: (Object.hasOwn(edits, 'geminiFallback') ? edits.geminiFallback : editingSettings.geminiFallback) !== false,
-                disabled: !!busy, onChange: (value) => edit('geminiFallback', value) }),
-              h('small', null, 'Codex 失败且确认没有写入文件时，自动交给 Gemini 接着做。')) : null,
+                disabled: !!busy || !!lockEngine, onChange: (value) => edit('geminiFallback', value) }),
+              h('small', null, lockEngine ? '执行引擎已锁定，此设置不生效。' : '允许 Gemini 接替符合条件的 Codex 失败任务或在额度用尽时改派。')) : null,
             (Object.hasOwn(edits, 'toolPolicy') ? edits.toolPolicy : editingSettings.toolPolicy) === 'allowlist' ? h('p', { className: 'dcc-warn', role: 'status' },
               '白名单模式下，未列入白名单的工具在受护栏会话里会被拒绝。') : null,
             h('div', { className: 'dcc-grid dcc-actions' },
@@ -944,8 +1036,11 @@ window.__ModuleLoader__.load({
             const canRollback = ['completed', 'failed', 'cancelled'].includes(job.execution_status || job.status) &&
               job.diff_status === 'captured' && !job.rolled_back_at;
             // 只显示任务记录里实际有的信息。
+            const engine = engineName(job.engine);
             const facts = [job.owner && `会话 ${job.owner}`,
-              job.engine === 'gemini' && (job.fallback_of ? `Gemini 接替 ${job.fallback_of}` : '由 Gemini 执行'), job.cwd && `目录 ${job.cwd}`,
+              job.verification_of ? `${engine} 核验 ${job.verification_of}` : !job.fallback_of && (job.engine || job.model || job.effort || job.service_tier) && `由 ${engine} 执行`,
+              job.fallback_of && `${engine} 接替 ${job.fallback_of}`, job.model && `模型 ${job.model}`,
+              job.effort && `思考 ${job.effort}`, job.service_tier && `速度 ${job.service_tier}`, job.cwd && `目录 ${job.cwd}`,
               job.duration_s != null && `耗时 ${Math.round(job.duration_s)} 秒`,
               !running && counts && `验收 ${counts.met} 通过 / ${counts.not_met} 未通过 / ${counts.blocked} 受阻`,
               job.error_kind && `失败原因 ${job.error_kind}`,
@@ -1026,7 +1121,8 @@ window.__ModuleLoader__.load({
             : h('ul', { className: 'dcc-jobs' }, ...gemini.map((entry, i) => h('li', { key: i, className: 'dcc-job' },
               h('strong', null, entry.output || '未记录目标文件'),
               h('small', null, [entry.status === 'completed' ? '成功' : '失败', entry.at && when(entry.at),
-                entry.chars != null && `${entry.chars} 字`, entry.background && '后台'].filter(Boolean).join(' · ')),
+                entry.chars != null && `${entry.chars} 字`, entry.background && '后台',
+                entry.attempts > 0 && `尝试 ${entry.attempts} 次`, writingUsage(entry)].filter(Boolean).join(' · ')),
               entry.error ? h('p', { className: 'dcc-error' }, `失败原因：${entry.error}`) : null,
               entry.draft_path ? h('small', null, `草稿：${entry.draft_path}`) : null)))) : null,
 
@@ -2370,6 +2466,9 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'dcc-ov-conv-title' }, convTitle),
                       isCurrent ? h('span', { className: 'dcc-ov-conv-current-tag' }, '当前对话') : null),
                     convTime ? h('time', { className: 'dcc-ov-conv-time' }, convTime) : null),
+                  conv?.runner_complete === false
+                    ? h('div', { className: 'dcc-ov-intent-reason dcc-tone-warn' }, '任务列表不完整，进度待确认。请稍后刷新。')
+                    : null,
                   intents.length && convWaitingNote
                     ? h('div', { className: 'dcc-ov-intent-reason dcc-tone-warn', 'data-dcc-ov-conv-waiting': 'true' }, convWaitingNote)
                     : null,

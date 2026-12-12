@@ -184,7 +184,7 @@ export function blockingState(value) {
     return result('unclassified', 'inspect_report');
   }
   if (['verified', 'report_accepted', 'accepted_deviations'].includes(status)) return result('clear', 'done');
-  if (!valid || value.report_status === 'invalid') return result('unclassified', 'inspect_report');
+  if (value.error_kind === 'model_refused' || !valid || value.report_status === 'invalid') return result('unclassified', 'inspect_report');
   if (active.some(questionKind)) return result('needs_input', 'ask_user');
   if (active.some((blocker) => blocker.kind === 'environment')) return result('waiting_environment', 'wait_condition');
   if (active.length || status === 'needs_changes') return result('needs_fix', 'resume_fix');

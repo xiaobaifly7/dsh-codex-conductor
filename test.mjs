@@ -1885,6 +1885,32 @@ test('a successor re-queries its predecessors\' products only after their cache 
   assert.deepEqual(queried().slice(3).sort(), [predecessor, successor].sort());
 });
 
+test('A3 refusal receipts preserve item statuses, command count and unaccepted state', async () => {
+  const host = harness();
+  for (const [scope, label, count] of [['full', '整体拒绝', 0], ['partial', '部分拒绝', 22], ['filtered', '无末答', 0]]) {
+    const raw = { ...workflowSource('model_refused'), status: 'failed', error_kind: 'model_refused',
+      refusal_scope: scope, commands_run: count, turn_completed: scope !== 'filtered', verification_status: 'unreviewed' };
+    if (scope === 'filtered') delete raw.structured;
+    if (scope === 'partial') raw.structured.criteria.push({ criterion: 'Second', status: 'met', evidence: 'fixture' });
+    const value = withReport(raw);
+    assert.equal(value.review_status, 'needs_attention');
+    assert.equal(value.blocking.next_action, 'inspect_report');
+    assert.equal(value.report_status, scope === 'filtered' ? 'missing' : 'valid');
+    const text = host.tools.codex_status.output.render({}, value)[0].text;
+    assert.ok(text.includes(label));
+    assert.match(text.split('\n')[0], /未验收/);
+    assert.ok(text.includes(`${count} 条命令`));
+    if (scope !== 'filtered') assert.match(text, /1 blocked/);
+    if (scope === 'partial') assert.match(text, /1 met/);
+    assert.doesNotMatch(nextStep(value), /codex_continue|codex_verify/);
+    if (scope === 'full') {
+      host.finals.PARENT = raw;
+      await assert.rejects(host.tools.codex_review.execute({ job_id: 'PARENT', status: 'verified',
+        criteria: [{ index: 1, status: 'met', evidence: 'fixture' }] }, { agent: agentAt('/work') }), /拒绝.*未验收/);
+    }
+  }
+});
+
 function workflowSource(kind = 'user_input') {
   return { job_id: 'PARENT', status: 'completed', thread_id: 'THREAD', cwd: '/work/original', sandbox: 'workspace-write',
     scope: ['src'], scope_paths: ['/work/original/src'],
@@ -2290,8 +2316,11 @@ test('codex_continue dispatches 22 original criteria with original context, perm
     const durableTask = `${source.context.task}\n\n规划端解决依据（仅补充信息）：历史处理记录`;
     const { convergence_task, ...routing } = taskContext.routing;
     assert.match(convergence_task, /^[a-f0-9]{64}$/);
+    const { decided_at } = taskContext.continuation;
+    assert.ok(Number.isFinite(decided_at));
     assert.deepEqual({ ...taskContext, routing }, { owner: 'S1', task: durableTask, acceptance: source.context.acceptance,
-      write: source.context.write, continuation: { parent_job_id: 'PARENT', answers, resolution },
+      write: source.context.write, continuation: { parent_job_id: 'PARENT', answers, resolution,
+        decided_by: 'planner', decision_basis: 'standing_authorization', decided_at, resolves: [' format '] },
       routing: { continuation_mode: 'resume', continuation_reason: 'answers', parent_thread_id: source.thread_id } });
     assert.match(envelope.prompt, /保留旧 CSV 格式/);
     assert.ok(envelope.prompt.includes(source.context.acceptance.map((item, i) => `${i + 1}. ${item}`).join('\n')));
@@ -2445,7 +2474,10 @@ test('codex_review cannot record accepted deviations before the user replies', a
     await assert.rejects(h.tools.codex_review.execute({ ...args, status }, exec), /用户确认.*未写入核验/);
   }
   assert.equal(h.calls.filter(argv => argv[0] === 'review').length, 0);
-  const value = await h.tools.codex_review.execute(args, { agent: agentAt('/work/current', [...answeredParent, notice]) });
+  const answer = text => ({ ...human, data: { ...human.data, content: [{ type: 'text', text }] } });
+  const submit = text => h.tools.codex_review.execute(args, { agent: agentAt('/work/current', [registered, settled, answer(text), notice]) });
+  await assert.rejects(submit('确认 PARENT 第 1 条已满足'), /用户确认.*未写入核验/);
+  const value = await submit('确认 PARENT 第 1 条已满足\n接受 PARENT 偏差第 1 条');
   assert.equal(value.verification_status, 'accepted_deviations');
   assert.deepEqual(JSON.parse(h.requests.find(({ argv }) => argv[0] === 'review').stdin).accepted_deviations, accepted_deviations);
 });
@@ -3015,6 +3047,7 @@ test('additional writable roots reach the runner while retaining the workspace s
 
 test('composePrompt adds the host-access lines only with host_access, the read-only line only without write', () => {
   const prompt = (opts) => composePrompt('做事情做事情', ['甲条件成立'], ['src'], opts);
+  assert.match(prompt({ hostAccess: true }), /明确禁止落盘.*证据目录.*不得写入/);
   const base = composePrompt('做事情做事情', ['甲条件成立'], ['src']);
   assert.equal(prompt({ write: true }), base);
   assert.doesNotMatch(base, /沙箱外|只读调查/);
@@ -3742,6 +3775,13 @@ test('native cancellation failures stay visible while stopping and allow another
   }
 });
 
+test('Q12 overlapping speculative writers identify the pending upstream and discourage more overlapping writes', () => {
+  const queued = { job_id: 'J2', status: 'running', phase: 'lock_wait', engine: 'gemini', context: { routing: { speculative_on: ['J1'] } } };
+  assert.match(nextStep(queued), /尚未启动 Gemini.*上游 J1.*避免继续派入相同写入范围/);
+  assert.doesNotMatch(nextStep({ ...queued, context: {} }), /上游 J1/);
+  assert.match(nextStep({ ...queued, status: 'failed', error_kind: 'lock_timeout' }), /等待写锁超时，尚未启动 Gemini/);
+});
+
 test('directory lock queue tells the planner to wait and distinguishes cancellation from partial execution', () => {
   const queued = { job_id: 'J1', status: 'running', phase: 'lock_wait', attempt: 0 };
   assert.match(nextStep(queued), /等待写锁（写入范围与在跑的写任务重叠）[\s\S]*尚未启动 Codex[\s\S]*先派齐本批获准的独立任务，再留在本轮等结果[\s\S]*codex_status\(\{"job_id":"J1","wait_seconds":3600\}\)[\s\S]*codex_cancel[\s\S]*只取消本任务[\s\S]*不要重复派活/);
@@ -3761,6 +3801,9 @@ test('directory lock queue is visible in native progress and cancelling it targe
   await tick();
   assert.match(jobs.get('bg1', 'S1').progress, /排队等待目录写锁/);
   assert.doesNotMatch(jobs.get('bg1', 'S1').progress, /第 0 轮|Codex 执行中/);
+  await answer('J1', { status: 'running', phase: 'preparing', attempt: 0 });
+  await tick();
+  assert.match(jobs.get('bg1', 'S1').progress, /准备任务环境/);
   const stopping = tools.codex_cancel.execute({ job_id: 'J1' }, exec);
   await answer('J1', { status: 'cancelled', phase: 'lock_wait', attempt: 0 });
   const result = await stopping;
@@ -5636,6 +5679,7 @@ test('gemini_write writes one file, counts Unicode from disk and preserves usage
   assert.deepEqual(value.attempt_chars, [10]);
   assert.equal(readFileSync(value.output, 'utf8'), '正文汉字𠀀😀abc\n');
   assert.deepEqual(value.usage, { input_tokens: 10, output_tokens: 20 });
+  assert.deepEqual(value.attempt_usage, [{ input_tokens: 10, output_tokens: 20 }]);
   assert.equal(value.model, 'gemini-4-argon');
   assert.equal(value.effort, '');
   assert.ok(value.duration_s >= 0);
@@ -5821,14 +5865,20 @@ test('gemini.forceEffort makes the configured effort override the caller', async
 
 test('gemini_write automatically compresses the previous draft once within the hard limit', async (t) => {
   const drafts = ['第一稿：事实来自素材[1]。\n', '事实[1]。\n'];
+  const usage = [
+    { input_tokens: 10, output_tokens: 20, thinking_tokens: 0, cache_read_tokens: 3, total_tokens: 30 },
+    { input_tokens: 7, output_tokens: 4, thinking_tokens: 1, cache_read_tokens: 0, total_tokens: 11 },
+  ];
   let attempt = 0;
   const h = geminiFixture(t, { action: ({ child, options }) => {
-    writeFileSync(path.join(options.cwd, 'chapter.md'), drafts[attempt++]);
-    geminiDone(child);
+    writeFileSync(path.join(options.cwd, 'chapter.md'), drafts[attempt]);
+    geminiDone(child, 0, { status: 'SUCCESS', usage: { ...usage[attempt++], duration_ms: 42, metadata: { count: 3 }, note: 'omit' } });
   } });
   const value = await h.execute({ max_chars: 10 });
   assert.equal(value.status, 'completed', value.error);
   assert.equal(value.attempts, 2);
+  assert.deepEqual(value.usage, { input_tokens: 17, output_tokens: 24, thinking_tokens: 1, cache_read_tokens: 3, total_tokens: 41 });
+  assert.deepEqual(value.attempt_usage, usage);
   assert.deepEqual(value.attempt_chars, drafts.map((draft) => [...draft].length));
   assert.deepEqual(value.event_types, { result: 2 });
   assert.equal(value.last_event_type, 'result');
@@ -5865,7 +5915,8 @@ test('gemini_write detects max_chars from the file instead of the model response
   assert.deepEqual(value.attempt_chars, [6, 6]);
   assert.equal(value.model, 'test-model');
   assert.equal(value.effort, 'low');
-  assert.deepEqual(value.usage, { total_tokens: 99 });
+  assert.deepEqual(value.usage, { total_tokens: 198 });
+  assert.deepEqual(value.attempt_usage, [{ total_tokens: 99 }, { total_tokens: 99 }]);
   assert.match(value.next, /自动压缩后仍超过 max_chars：这一稿 6 个码点，上限 5。/);
   assert.match(value.next, /reuse_draft 传入 draft_path、max_chars 设为至少 6，直接采用这一稿.*拆成更小的章节/);
   assert.match(value.next, /不存在/);
@@ -5878,8 +5929,41 @@ test('gemini_write detects max_chars from the file instead of the model response
   const reused = await h.execute({ reuse_draft: value.draft_path, max_chars: 6, overwrite: true });
   assert.equal(reused.status, 'completed');
   assert.equal(reused.reused_draft, true);
+  assert.equal(reused.attempts, 0);
+  assert.deepEqual(reused.attempt_usage, []);
+  assert.equal(reused.usage, null);
   assert.equal(h.spawns.length, 2);
   assert.equal(readFileSync(reused.output, 'utf8'), '汉字😀abc');
+});
+
+test('gemini_write includes failed rewrite usage and sums only counters present on both attempts', async (context) => {
+  let first = true;
+  const fixture = geminiFixture(context, { action: ({ child, options }) => {
+    writeFileSync(path.join(options.cwd, 'chapter.md'), '12345');
+    if (first) geminiDone(child, 0, { status: 'SUCCESS', usage: { input_tokens: 5, output_tokens: 4 } });
+    else geminiDone(child, 1, { status: 'ERROR', usage: { input_tokens: '8', output_tokens: 0, thinking_tokens: -1, cache_read_tokens: 2 } });
+    first = false;
+  } });
+  const value = await fixture.execute({ max_chars: 3 });
+  assert.equal(value.status, 'failed');
+  assert.deepEqual(value.attempt_usage, [{ input_tokens: 5, output_tokens: 4 }, { output_tokens: 0, cache_read_tokens: 2 }]);
+  assert.deepEqual(value.usage, { output_tokens: 4 });
+  for (const [outer, inner, expected] of [
+    ['one', 'one', { total_tokens: 23 }], ['two', 'two', null], ['one', 'two', null], ['two', 'one', null],
+  ]) {
+    const failed = geminiFixture(context, { action: ({ child }) => {
+      geminiEvent(child, { event: 'step_update', step_update: { conversation_id: 'one', step_type: 'tool' } });
+      geminiEvent(child, { event: 'result', conversation_id: outer, result: {
+        conversation_id: inner, status: 'ERROR', usage: { total_tokens: 23 },
+      } });
+      child.stdout.end();
+      child.emit('close', 1);
+    } });
+    const result = await failed.execute();
+    assert.equal(result.status, 'failed');
+    assert.deepEqual(result.attempt_usage, [expected]);
+    assert.deepEqual(result.usage, expected);
+  }
 });
 
 test('gemini_write restores the original output bytes when both attempts exceed max_chars', async (t) => {
@@ -6139,6 +6223,8 @@ test('gemini_write returns failed for CLI, protocol and missing or empty file er
     assert.match(value.error, reason, mode);
     assert.ok(value.error.length <= 2000);
     assert.equal(value.attempts, 1);
+    assert.deepEqual(value.attempt_usage, [null]);
+    assert.equal(value.usage, null);
     if (mode === 'missing') {
       assert.deepEqual(value.write_paths, []);
       assert.equal(value.draft_path, undefined);
@@ -6206,6 +6292,8 @@ test('gemini_write shares the timeout budget across both attempts and restores t
   assert.match(value.error, /超过 2 秒未结束/);
   assert.equal(value.attempts, 2);
   assert.deepEqual(value.attempt_chars, [21, 7]);
+  assert.deepEqual(value.attempt_usage, [{ input_tokens: 10, output_tokens: 20 }, null]);
+  assert.equal(value.usage, null);
   assert.match(h.tools.gemini_write.output.render({}, value)[0].text.split('\n')[0], /^Gemini 写作失败（total），目标已回滚；草稿已保留在 /);
   assert.equal(h.spawns[1].child.killed, true);
   assert.equal(readFileSync(output, 'utf8'), '调用前原文');
@@ -7233,6 +7321,70 @@ test('a new-work codex_run with too many acceptance items gets one soft line and
   assert.match(runtime.content.at(-1).text, /新派活验收标准：\d+ 单，平均/);
 });
 
+test('N1 scope retains runner findings beyond the display cap and only excludes proved peers', () => {
+  const source = { status: 'completed', cwd: '/work', scope_paths: ['/work/src'],
+    out_of_scope: ['late.log', 'self.log'], files_changed_total: 302,
+    files_changed: [{ path: 'src/a' }, { path: 'self.log' }, { path: 'unknown.log' }],
+    files_changed_elsewhere: [{ path: 'peer.log', job_id: 'OTHER', confirmed: true }] };
+  assert.deepEqual(withReport(source).out_of_scope, ['late.log', 'self.log', 'unknown.log']);
+});
+
+test('N2 dispatch checks effective test permissions before start, including on continuations', async () => {
+  const check = harness({ config: { allowHostAccess: true, defaultHostAccess: true,
+    startResult: { job_id: 'LOCAL', status: 'completed' } } });
+  const exec = { agent: agentAt('/work/current') };
+  const request = { ...RUN, task: '执行本地 pytest，写入 C:/Temp/case/result.log。', write: true,
+    scope: ['src', 'C:/Temp/case'], host_access: false };
+  await assert.rejects(check.tools.codex_run.execute(request, exec), /writable_roots/);
+  await assert.rejects(check.tools.codex_run.execute({ ...request, task: '执行 pytest 必须监听 127.0.0.1:0' }, exec), /回环/);
+  check.finals.PARENT = workflowSource('implementation');
+  await assert.rejects(check.tools.codex_continue.execute({ job_id: 'PARENT', resolution: '执行 pytest 必须监听 127.0.0.1:0' }, exec), /回环/);
+  assert.equal(check.calls.some(argv => argv[0] === 'start'), false);
+  await check.tools.codex_run.execute({ ...request, writable_roots: ['C:/Temp/case'] }, exec);
+  const argv = check.calls.find(call => call[0] === 'start');
+  assert.equal(argv[argv.indexOf('--writable-root') + 1], 'C:/Temp/case');
+  assert.equal(argv[argv.indexOf('--sandbox') + 1], 'workspace-write');
+  await check.tools.codex_run.execute({ ...request, host_access: undefined, task: '执行 pytest 必须监听 127.0.0.1:0' }, exec);
+  assert.equal(check.calls.filter(call => call[0] === 'start').length, 2);
+});
+
+test('N4 only a mechanical recheck gets a fresh report and evidence without replaying the task', async () => {
+  const run = async (resolution, options = {}) => {
+    const source = workflowSource('implementation');
+    source.context.task += '旧任务细节'.repeat(2000);
+    source.structured.blockers = [];
+    source.structured.criteria[0] = { criterion: 'CSV 解析测试通过', status: 'not_met', evidence: '快照出现未知归属' };
+    source.evidence_dir = '/runner/jobs/PARENT/evidence';
+    source.log_dir = '/runner/jobs/PARENT';
+    const check = harness({ config: { continueFreshAboveTokens: 0, startResult: { job_id: 'RECHECK', status: 'completed' } } });
+    check.finals.PARENT = source;
+    const value = await check.tools.codex_continue.execute({ job_id: 'PARENT', resolution, wait_seconds: 0, ...options }, { agent: agentAt('/work/current') });
+    const request = check.requests.find(({ argv }) => argv[0] === 'start');
+    return { value, argv: request.argv, ...JSON.parse(request.stdin) };
+  };
+  for (const resolution of ['只重算快照，核对并发归属，不得修改文件。', '仅核对改动归属。',
+    '对照门槛修复记录，只复核快照和改动归属，重算差异，不得写入文件。']) {
+    const result = await run(resolution);
+    assert.equal(result.value.continuation_thread.reason, 'mechanical_recheck');
+    assert.equal(result.argv.includes('--resume'), false);
+    assert.ok(result.argv.includes('/work/original/src') && result.argv.includes('/work/cache'));
+    assert.equal(result.context.continuation.parent_job_id, 'PARENT');
+    assert.match(result.context.task, /旧任务细节/);
+    assert.doesNotMatch(result.prompt, /旧任务细节/);
+    assert.match(result.prompt, /待确认 CSV 格式|等待确认 CSV 格式/);
+    assert.match(result.prompt, /快照出现未知归属/);
+    assert.match(result.prompt, /\/runner\/jobs\/PARENT\/evidence/);
+    assert.match(result.prompt, /不得修改/);
+    assert.ok(result.prompt.includes(resolution));
+  }
+  for (const [resolution, options] of [['重算快照并修复实现，再执行测试。'], ['只核对归属，然后修复代码。'],
+    ['只重算快照，然后删除旧目录。'], ['仅核对改动归属。', { fresh: false }]]) {
+    const result = await run(resolution, options);
+    assert.ok(result.argv.includes('--resume'));
+    assert.match(result.prompt, /旧任务细节/);
+  }
+});
+
 test('codex_continue opens a fresh thread for a large thread unless answers are given, and keeps the parent link', async () => {
   const start = (h) => h.calls.find((argv) => argv[0] === 'start');
   const payload = (h) => JSON.parse(h.requests.find(({ argv }) => argv[0] === 'start').stdin);
@@ -7615,7 +7767,7 @@ test('codex_review finds independent support in a later verification, a later ro
     structured: { summary: 's', criteria: [{ criterion: 'CSV 解析测试通过', status: 'met', evidence: 'ok' }], files_changed: [], deviations: [], unresolved: [], blockers: [] } };
   assert.equal((await run({ jobs: [child], finals: { C1: childFull } })).verification_status, 'verified');
   // 作业结束后原会话用户有真实回复。
-  const reply = { type: 'user/message', time: (now + 500) * 1000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这条我确认过了' }] } };
+  const reply = { type: 'user/message', time: (now + 500) * 1000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认 PARENT 第 1 条已满足' }] } };
   assert.equal((await run({ log: [reply] })).verification_status, 'verified');
   // 未满足但接受：保留 blocked 并写 accepted；plannerAnswers 关闭且没有用户回复时，与接受偏差同一道确认拦下。
   const acceptOpen = { job_id: 'PARENT', status: 'accepted_deviations', criteria: [{ index: 1, status: 'blocked', evidence: '仍缺权限', accepted: '本期不做' }] };
@@ -7808,6 +7960,13 @@ const acceptedFixture = () => runnerFixture('runner-status-c0874f');
 const fixtureReview = ({ job_id, verification: { criteria, status, notes, accepted_deviations } }) =>
   ({ job_id, criteria, status, notes, accepted_deviations });
 
+function confirmGaps({ job_id, criteria, accepted_deviations }) {
+  return [
+    ...criteria.filter(item => item.status !== 'met').map(item => `确认接受 ${job_id} 第 ${item.index} 条未满足`),
+    ...(accepted_deviations ?? []).map(item => `接受 ${job_id} ${item.kind === 'reported' ? '偏差' : '越界'}第 ${item.index} 条`),
+  ].join('\n');
+}
+
 function acceptedFixtureHarness(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'conductor-accepted-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -7877,7 +8036,7 @@ test('owner decisions gate nine accepted-open items independently of plannerAnsw
   const file = path.join(state, 'accepted-open.json');
   const items = () => JSON.parse(readFileSync(file, 'utf8')).items;
   const human = { type: 'user/message', time: (source.finished_at + 1) * 1000,
-    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '接受偏差' }] } };
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: confirmGaps(review) }] } };
   await owner.tools.codex_review.execute(review, { agent: agentAt('/work', [human]) });
   assert.deepEqual(items().map(item => item.support), Array.from({ length: 9 }, () => ['user']));
   const summary = await owner.tools.codex_summary.execute({}, exec);
@@ -8423,7 +8582,7 @@ test('release A: strict and relaxed distinguish verification, later rounds and r
   await assert.rejects(run({ config: { acceptOpenEvidence: 'relaxed' } }), /第 1 条为 not_met/);
   await assert.rejects(run(), /第 1 条为 not_met/);
   const human = { type: 'user/message', time: (finished_at + 60) * 1000,
-    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认接受这几项' }] } };
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: confirmGaps(review) }] } };
   assert.equal((await run({ log: [human], config: { plannerAnswers: false } })).verification_status, 'accepted_deviations');
   // must_verify 上原报告标 met，规划端降级时免查。
   source.context.must_verify = [1];
@@ -8450,8 +8609,8 @@ test('release B: accepted items stay visible across handover and require acknowl
   const at = source.verification.time + 1;
   const reviewResult = { ...source, verification: { ...source.verification, time: at } };
   const listResult = { jobs: [listed], total: 1 };
-  const reply = (time) => ({ type: 'user/message', time: time * 1000,
-    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认接受未完成项' }] } });
+  const reply = (time, text = confirmGaps(fixtureReview(source))) => ({ type: 'user/message', time: time * 1000,
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } });
   const h = make({ listResult, reviewResult });
   await h.tools.codex_review.execute(fixtureReview(source), { agent: agentAt('/work', [reply(at - 0.5)]) });
   const file = path.join(state, 'accepted-open.json');
@@ -8460,7 +8619,7 @@ test('release B: accepted items stay visible across handover and require acknowl
   assert.equal(since, source.finished_at - 1);
   assert.equal(items.length, 4);
   assert.deepEqual(items[0], { session: 'S1', job_id: listed.job_id, key: '1', index: 1, status: 'blocked',
-    blocker_kinds: ['implementation'], support: ['user'], at });
+    blocker_kinds: ['implementation'], support: ['user'], decided_by: 'user', at });
   assert.ok(!JSON.stringify(persisted()).includes('<text-'));
   const stale = make({ plannerAnswers: true, acceptOpenEvidence: 'off', listResult, reviewResult: source });
   await stale.tools.codex_review.execute(fixtureReview(source), { agent: agentAt('/work') });
@@ -8493,6 +8652,8 @@ test('release B: accepted items stay visible across handover and require acknowl
   assert.match(refused.error.message, /4 项.*c0874f（blocked）.*acknowledge_open_items: true/);
   assert.match(refused.error.message, /原任务的核验或后续轮次确认条目已满足时，用 codex_review 重记原任务/);
   assert.match((await goal(h, true, [reply(at - 0.5)])).error.message, /由用户确认这些未完成项/);
+  assert.match((await goal(h, true, [reply(at + 1, '关闭核验')])).error.message, /由用户确认这些未完成项/);
+  assert.match((await goal(h, true, [reply(at + 1, `确认接受 ${source.job_id} 第 1 条未满足`)])).error.message, /由用户确认这些未完成项/);
   assert.equal(calls, 0);
   assert.equal((await goal(planner, true, [], true)).isError, true);
   assert.deepEqual(persisted().completions, []);
@@ -9267,6 +9428,58 @@ test('parked review: an unreadable parked file blocks the goal, an unreadable re
   assert.equal((await f.status(h)).parked_review, undefined);
   assert.equal(f.parked().length, 1);
   assert.deepEqual(f.writes, []);
+});
+
+test('P3 catch-up uses the compact projection and stops on an incomplete page', async (context) => {
+  const fixture = autoVerifyFixture(context);
+  const job = fixture.completed('BRIEF');
+  const queries = [];
+  fixture.load({ listResult: argv => {
+    if (!argv.includes('--started-between')) return { total: 0, jobs: [] };
+    queries.push(argv);
+    return queries.length === 1 ? { jobs: [job], total: 2, next_offset: 0 } : { jobs: [], total: 0 };
+  } });
+  await settleAutoVerify();
+  assert.ok(queries[0].includes('--verification-scan'));
+  assert.equal(queries.length, 1);
+  assert.equal(fixture.starts.length, 0);
+});
+
+test('R3 catch-up will not verify from an explicitly incomplete last page', async context => {
+  const fixture = autoVerifyFixture(context);
+  const job = fixture.completed('UNCONFIRMED');
+  fixture.load({ listResult: argv => argv.includes('--started-between')
+    ? { jobs: [job], total: 2, eof: false }
+    : { jobs: [], total: 0 } });
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 0);
+});
+
+test('Q8 catch-up skips a quota refusal until the recorded reset', async (context) => {
+  const fixture = autoVerifyFixture(context);
+  const services = { jobs: { list: () => [] } };
+  const reset = Date.now() + 7200000;
+  fixture.completed('DEFER');
+  let attempts = 0;
+  const loaded = fixture.load({ startResult: () => {
+    attempts++;
+    throw Object.assign(new Error('等待额度恢复'), { retryAt: reset + (attempts - 1) * 7200000 });
+  } }, services);
+  await settleAutoVerify();
+  assert.equal(attempts, 1);
+  await fixture.call(loaded);
+  await settleAutoVerify();
+  assert.equal(attempts, 1);
+  context.mock.method(Date, 'now', () => reset + 1);
+  await fixture.call(loaded);
+  await settleAutoVerify();
+  assert.equal(attempts, 2);
+  fixture.load({ verifyEngine: 'codex' }, services);
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 1, 'a fresh route must not inherit a failed dispatch delay');
+  fixture.load({ verifyEngine: 'codex' }, services);
+  await settleAutoVerify();
+  assert.equal(fixture.starts.length, 1, 'successful dispatch is still shared across reloads');
 });
 
 test('auto catch-up starts two on load and one per session scan through handover', async (t) => {
@@ -10679,7 +10892,7 @@ test('source quotes rewritten in the chat answer are sent back, sharing the two-
       await h.tools.codex_run.execute({ ...researchRun(SOCIAL_TASK), scope: [reddit] }, { agent });
       // 采集单之后派的综述单不是采集单，记下它 required_writes 所在目录；改代码的单只有 scope，不记（0.9.225 审查建议 4）。
       await h.tools.codex_run.execute({ ...RUN, task: '按已核验的原话写综述报告', write: true, scope: [synth],
-        required_writes: [path.join(synth, 'report.md')] }, { agent });
+        writable_roots: [synth], required_writes: [path.join(synth, 'report.md')] }, { agent });
       // 改代码的单 scope 是早就有的目录（这里用临时目录的上一级），不算本会话新建。
       await h.tools.codex_run.execute({ ...RUN, task: '在 a.py 里修好 bug', write: true, scope: [path.dirname(dir)] }, { agent });
       // 产物在派单之后写出：核对只读第一次派调研单之后改过的文件（0.9.226）。

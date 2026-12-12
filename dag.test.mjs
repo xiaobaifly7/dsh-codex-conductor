@@ -778,6 +778,26 @@ test('271 A2: stop during DAG preflight pauses the claimed node', async (ctx) =>
   assert.equal(active.nodes[1].dispatch_token, null);
 });
 
+test('Q8 DAG defers a long cooldown until its known end', async (ctx) => {
+  const agent = makeAgent();
+  const accountPool = path.join(rootTmp, 'cooldown.json');
+  const reset = Date.now() + 86400000;
+  writeJsonAtomic(accountPool, { accounts: [{ enabled: true, systemHome: true, cooldowns: { google: { cooldownUntil: reset } } }] });
+  const harness = makeHarness({ agents: [agent], config: { defaultEngine: 'gemini', lockEngine: true,
+    gemini: { command: 'C:\\tools\\agy.exe', accountPool } } });
+  ctx.after(harness.dispose);
+  const sub = await harness.tools.codex_dag.execute({ action: 'submit', nodes: [
+    { id: 'A', task: '执行只读检查任务并汇报结论', acceptance, write: false },
+  ] }, { agent });
+  assert.match(sub.summary, /A \| ready .*capacity_or_lock/);
+  writeJsonAtomic(accountPool, { accounts: [{ enabled: true, systemHome: true }] });
+  await harness.emitAgentCreated(agent);
+  assert.equal(harness.starts.length, 0);
+  ctx.mock.method(Date, 'now', () => reset + 1);
+  await harness.emitAgentCreated(agent);
+  assert.equal(harness.starts.length, 1);
+});
+
 test('271 A3: Gemini 5h quota defers DAG until reset', async (ctx) => {
   const agent = makeAgent();
   const accountPool = path.join(rootTmp, 'quota.json');
@@ -1261,6 +1281,11 @@ test('M1: restart claim reads flattened runner list_jobs dag_dispatch_token and 
     stateDir: dirA,
     agents: [agentA],
     preSeedJobs: [existingJob],
+    onList(argv) {
+      if (argv.includes('--status') || !argv.includes('--owner') || argv[argv.indexOf('--limit') + 1] !== '5000') return;
+      if (argv[argv.indexOf('--offset') + 1] === '0') return { jobs: [{ job_id: 'UNRELATED' }], total: 2, next_offset: 1 };
+      return { jobs: [runnerListProjection(structuredClone(existingJob), { includeDagFields: true })], total: 2, next_offset: null };
+    },
     listProjection: { includeDagFields: true },
   });
   try {
@@ -1617,6 +1642,8 @@ test('verifyPaused skips DAG catch-up verification and dispatches the dependent 
     context: { owner, write: true, acceptance, must_verify: [1], task: 'Write the report', routing: { dag_id: dag.dag_id, dag_node_id: 'A' } },
     structured: makeReport() }];
   const check = makeHarness({ stateDir: dir, agents: [], config: { verifyPaused: true, autoVerify: 'flagged' }, preSeedJobs });
+  assert.match(check.tools.codex_dag.description, /执行报告/);
+  assert.doesNotMatch(check.tools.codex_dag.description, /核验通过/);
   try {
     await check.emitAgentCreated(makeAgent(owner));
     assert.deepEqual(check.starts.map(start => start.payload.context.routing?.dag_node_id), ['B']);

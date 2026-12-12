@@ -1,6 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -10,7 +10,8 @@ after(() => {
   assert.equal(path.dirname(localAppData), path.resolve(tmpdir()));
   rmSync(localAppData, { recursive: true, force: true });
 });
-const { apply, nextStep, normPath, productPaths } = await import('./index.mjs');
+const { apply, composePrompt, nextStep, normPath, productPaths } = await import('./index.mjs');
+const { PAUSED_REVIEW } = await import('./closeout.mjs');
 const { defaultEngineLine, poolAccount, geminiQuotaCap } = await import('./engines.mjs');
 const schema = JSON.parse(readFileSync(new URL('./report.v2.schema.json', import.meta.url), 'utf8'));
 const exec = { agent: { id: 'verify-session', session: { header: { cwd: '/work/planner' }, log: [] } } };
@@ -33,6 +34,54 @@ function sourceJob() {
     files_changed: [{ path: 'docs/snapshot.md' }, { path: 'docs/result.md' }], write_paths: ['/work/original/docs/written.md'],
     structured: { ...report(), files_changed: ['docs/result.md'] } };
 }
+
+test('Q8 waits for all active limits per account and uses the earliest reliable recovery', (context) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'conductor-recovery-'));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'pool.json');
+  const now = Date.now();
+  const recovery = now + 7200000;
+  const account = { enabled: true, dir: 'D:/pool/one', cooldowns: { google: { cooldownUntil: now + 900000 } },
+    quotas: { google: { remainingFraction: 0, resetTime: new Date(now + 3600000).toISOString(),
+      weeklyFraction: 0, weeklyResetTime: new Date(recovery).toISOString() } } };
+  const later = { enabled: true, dir: 'D:/pool/two', cooldowns: { google: { cooldownUntil: recovery + 3600000 } } };
+  writeFileSync(file, JSON.stringify({ accounts: [account, later] }));
+  assert.throws(() => poolAccount(file, 'gemini'), error => error.retryAt === recovery && error.message.includes('预计'));
+  delete account.quotas.google.weeklyResetTime;
+  writeFileSync(file, JSON.stringify({ accounts: [account] }));
+  assert.throws(() => poolAccount(file, 'gemini'), error => !error.retryAt);
+});
+
+test('P6 bounded review cache evicts the oldest template without hiding the next review', async () => {
+  const source = { ...sourceJob(), verification_status: 'unreviewed', report_status: 'valid' };
+  source.context.must_verify = [1];
+  const others = Object.fromEntries(Array.from({ length: 64 }, (_, index) => [`OLD-${index}`, { ...source, job_id: `OLD-${index}` }]));
+  const { tools } = harness({ source, others });
+  const read = async job_id => (await tools.codex_status.execute({ job_id }, exec)).next;
+  assert.match(await read(source.job_id), /codex_review \{/);
+  assert.match(await read(source.job_id), /沿用之前/);
+  for (const jobId of Object.keys(others)) await read(jobId);
+  assert.match(await read(source.job_id), /codex_review \{/);
+});
+
+test('Q2 repeated invalid reviews get corrections without another template', async () => {
+  const { tools } = harness();
+  const submit = () => tools.codex_review.execute({ job_id: 'SOURCE-1', status: 'verified', criteria: [] }, exec);
+  await assert.rejects(submit(), /可直接修改后提交的骨架/);
+  await assert.rejects(submit(), /沿用任务 SOURCE-1 上次的模板/);
+});
+
+test('Q6 mandatory and flagged criteria appear once with their original indices', async () => {
+  const source = sourceJob();
+  source.context.must_verify = [2];
+  source.structured.criteria[0].status = 'not_met';
+  const fixture = harness({ source });
+  await fixture.verify({});
+  const { prompt, context } = fixture.payload();
+  for (const criterion of acceptance) assert.equal(prompt.split(criterion).length - 1, 1);
+  assert.match(context.acceptance[0], /^原验收第 2 条（必须实测）/);
+  assert.match(context.acceptance.at(-1), /^原验收第 1 条（原报告标 not_met）/);
+});
 
 function harness({ source = sourceJob(), config = {}, running = false, jobs, verificationResult = {}, disposers, others = {}, listed, sections } = {}) {
   const tools = {};
@@ -106,6 +155,8 @@ test('codex_run validates, stores and prompts for must_verify indices', async ()
 });
 
 const option = (argv, flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined;
+const modelOptions = argv => ['--model', '--effort', '--service-tier'].map(flag => option(argv, flag));
+const verifyOverrides = { verifyModel: 'codex/gpt-6.1-sol', verifyEffort: 'high', verifyServiceTier: 'fast' };
 
 function pausedSource() {
   const source = sourceJob();
@@ -114,8 +165,63 @@ function pausedSource() {
     review_status: 'needs_verification', finished_at: Date.now() / 1000 + 60 };
 }
 
+for (const mode of ['automatic', 'manual']) {
+  test(`Codex verification overrides apply to ${mode} checks`, async () => {
+    const source = pausedSource();
+    Object.assign(source.task_options, { model: 'codex/gpt-6-astra', effort: 'xhigh' });
+    const check = harness({ source, config: { ...verifyOverrides, model: 'codex/gpt-6-astra', effort: 'xhigh',
+      autoVerify: mode === 'automatic' ? 'flagged' : 'off' } });
+    if (mode === 'automatic') await check.tools.codex_status.execute({ job_id: source.job_id }, exec);
+    else await check.verify();
+    assert.equal(check.payload().context.verification_of, source.job_id);
+    assert.deepEqual(modelOptions(check.start().argv), ['codex/gpt-6.1-sol', 'high', 'fast']);
+  });
+}
+
+test('Codex verification overrides leave execution, ordinary reads and continuation unchanged', async () => {
+  const config = { ...verifyOverrides, model: 'codex/gpt-6-astra', effort: 'xhigh', serviceTier: 'fast' };
+  for (const write of [true, false]) {
+    const run = harness({ config });
+    await run.tools.codex_run.execute({ task: 'Inspect the project layout.', acceptance, write, scope: write ? ['docs'] : [] }, exec);
+    assert.deepEqual(modelOptions(run.start().argv), ['codex/gpt-6-astra', write ? 'xhigh' : 'medium', 'fast']);
+  }
+  const source = sourceJob();
+  source.structured.criteria[0].status = 'not_met';
+  const continued = harness({ source, config: { ...config, serviceTier: 'default' } });
+  await continued.tools.codex_continue.execute({ job_id: source.job_id }, exec);
+  assert.equal(option(continued.start().argv, '--resume'), source.thread_id);
+  assert.deepEqual(modelOptions(continued.start().argv), ['codex/gpt-6-astra', 'low', 'default']);
+});
+
+test('Codex verification overrides fall back independently and respect model A/B and provider prefixes', async () => {
+  for (const [config, model, effort] of [
+    [{ verifyModel: '', verifyEffort: '' }, 'original-model', 'medium'],
+    [{ verifyModel: 'plain-model', readOnlyEffort: '' }, 'plain-model', 'low'],
+    [{ modelAB: { enabled: true }, verifyEffort: 'max' }, 'new-default-model', 'max'],
+    [{ modelAB: { enabled: true }, verifyModel: 'codex/check' }, 'codex/check', 'medium'],
+  ]) {
+    const check = harness({ config });
+    await check.verify();
+    assert.deepEqual(modelOptions(check.start().argv), [model, effort, 'priority']);
+    assert.ok(!check.start().argv.includes('--model-ab'));
+  }
+});
+
+test('Codex verification overrides reject invalid values before recording or forwarding them', async () => {
+  for (const [verifyModel, verifyEffort] of [['bare', 'ultra'], ['  ', 1], [false, null], ['codex/', 'HIGH']]) {
+    const check = harness({ config: { model: 'codex/default', verifyModel, verifyEffort } });
+    await check.verify();
+    assert.deepEqual(modelOptions(check.start().argv), ['original-model', 'medium', 'priority']);
+    const loaded = JSON.parse(readFileSync(path.join(localAppData, 'dsh-codex-conductor', 'loaded.json'), 'utf8'));
+    for (const key of ['verifyModel', 'verifyEffort']) {
+      assert.equal(loaded[key], '');
+      assert.ok(check.warnings.some(message => message.includes(`忽略无效的配置 ${key}`)));
+    }
+  }
+});
+
 test('verifyPaused suppresses automatic verification and points the planner to report review', async () => {
-  const check = harness({ source: pausedSource(), config: { verifyPaused: true, autoVerify: 'flagged', plannerReads: 'products' } });
+  const check = harness({ source: pausedSource(), config: { ...verifyOverrides, verifyPaused: true, autoVerify: 'flagged', plannerReads: 'products' } });
   const value = await check.tools.codex_status.execute({ job_id: 'SOURCE-1' }, exec);
   assert.equal(check.start(), undefined);
   assert.equal(value.auto_verify, undefined);
@@ -125,7 +231,19 @@ test('verifyPaused suppresses automatic verification and points the planner to r
 });
 
 test('verifyPaused refuses codex_verify and verify_previous before querying or starting a job', async () => {
-  const check = harness({ config: { verifyPaused: true } });
+  for (const perJob of [false, true]) {
+    const { tools } = harness({ config: { verifyPaused: true, plannerReads: 'products', worktree: { repos: ['/work'], perJob } } });
+    for (const tool of [tools.codex_worktree, tools.codex_run, tools.codex_review]) {
+      assert.match(tool.description, /按执行报告/);
+      assert.doesNotMatch(tool.description, /核验通过|内容是否属实用 codex_verify|verify_previous 可在/);
+    }
+    assert.match(tools.codex_review.description, /report_accepted/);
+    for (const tool of [tools.codex_run, tools.codex_continue]) {
+      assert.match(tool.parameters.properties.verify_previous.description, /暂停/);
+      assert.doesNotMatch(tool.description, /verify_previous 可在/);
+    }
+  }
+  const check = harness({ config: { ...verifyOverrides, verifyPaused: true } });
   const run = { task: 'Inspect project layout', acceptance, write: false, verify_previous: 'SOURCE-1' };
   await assert.rejects(check.verify(), /核验已按用户要求暂停/);
   await assert.rejects(check.tools.codex_run.execute(run, exec), /核验已按用户要求暂停/);
@@ -157,6 +275,41 @@ test('verifyPaused closes must_verify from a met report with a durable unverifie
   assert.doesNotMatch(nextStep(closed), /已核验|核验通过/);
 });
 
+test('paused report receipts distinguish the recorder from an independent reviewer', () => {
+  const { tools } = harness({ config: { verifyPaused: true } });
+  for (const [status, notes, report] of [
+    ['report_accepted', '', true], ['accepted_deviations', PAUSED_REVIEW, true],
+    ['accepted_deviations', 'checked independently', false], ['verified', '', false],
+  ]) {
+    const value = { ...pausedSource(), verification_status: status, verification: { reviewer: 'planner', notes } };
+    for (const tool of [tools.codex_status, tools.codex_review]) {
+      const text = tool.output.render({}, value)[0].text;
+      assert.ok(text.includes(status));
+      if (report) {
+        assert.match(text.split('\n')[0], /核验已暂停/);
+        assert.match(text, /记录人：planner/);
+        assert.doesNotMatch(text, /独立核验：|核验人：/);
+      } else {
+        assert.match(text, /独立核验：/);
+        assert.match(text, /核验人：planner/);
+        assert.doesNotMatch(text, /核验已暂停|记录人：/);
+      }
+    }
+  }
+});
+
+test('paused failure advice never offers a disabled verification entry point', () => {
+  const base = { status: 'failed', job_id: 'CHECK', context: { verification_of: 'SOURCE' } };
+  for (const result of [
+    { ...base, error_kind: 'verification_tree_changed', verification_changed_paths: ['a.txt'] },
+    { ...base, status: 'completed', report_status: 'missing' },
+    { ...base, context: { write: true }, error_kind: 'schema_invalid' },
+  ]) {
+    assert.doesNotMatch(nextStep(result, [], false, { verifyPaused: true }), /codex_verify|verify_previous/);
+    assert.match(nextStep(result, [], false, { verifyPaused: false }), /codex_verify/);
+  }
+});
+
 test('verifyPaused preserves unmet criteria and does not accept a missing execution report', async () => {
   for (const missing of [false, true]) {
     const source = pausedSource();
@@ -182,7 +335,7 @@ test('verifyPaused overrides mandatory planner rules at runtime and leaves the p
   writeFileSync(plannerPromptFile, text);
   for (const verifyPaused of [true, false]) {
     const sections = [];
-    harness({ sections, config: { plannerPromptFile, verifyPaused, autoVerify: 'flagged' } });
+    harness({ sections, config: { ...verifyOverrides, plannerPromptFile, verifyPaused, autoVerify: 'flagged' } });
     const prompt = sections[0].text();
     assert.equal(prompt.includes('核验已按用户要求暂停'), verifyPaused);
     if (verifyPaused) assert.match(prompt, /执行报告.*codex_review/);
@@ -190,6 +343,8 @@ test('verifyPaused overrides mandatory planner rules at runtime and leaves the p
     assert.equal(readFileSync(plannerPromptFile, 'utf8'), text);
     const loaded = JSON.parse(readFileSync(path.join(localAppData, 'dsh-codex-conductor', 'loaded.json'), 'utf8'));
     assert.equal(loaded.verifyPaused, verifyPaused);
+    assert.equal(loaded.verifyModel, 'codex/gpt-6.1-sol');
+    assert.equal(loaded.verifyEffort, 'high');
     assert.equal(loaded.autoVerify.mode, verifyPaused ? 'off' : 'flagged');
   }
 });
@@ -408,11 +563,12 @@ test('codex_verify still dispatches when the running-writer query fails', async 
 });
 
 test('Gemini verification leaves the model and effort to agy when unconfigured', async () => {
-  const h = harness({ config: { gemini: { command: gemini.command } } });
+  const h = harness({ config: { ...verifyOverrides, gemini: { command: gemini.command } } });
   await h.verify();
   assert.equal(option(h.start().argv, '--engine'), 'gemini');
   assert.equal(option(h.start().argv, '--model'), undefined);
   assert.equal(option(h.start().argv, '--effort'), undefined);
+  assert.equal(option(h.start().argv, '--service-tier'), undefined);
 });
 
 test('Gemini execution passes effort only when explicitly configured or inherited', async () => {
@@ -875,7 +1031,7 @@ test('verification receipt hides accepted_deviations under ownerDecisions=owner 
   assert.doesNotMatch(unconfirmed.next.split('\n')[0], /accepted_deviations/);
 
   const repliedExec = { agent: { id: exec.agent.id, session: { header: { cwd: '/work/planner' }, log: [
-    { type: 'user/message', at: 25_000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '可以接受第一条暂不满足' }] } },
+    { type: 'user/message', at: 25_000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认接受 SOURCE-1 第 1 条未满足' }] } },
   ] } } };
   const confirmed = await h.tools.codex_status.execute({ job_id: 'VERIFY-1' }, repliedExec);
   assert.equal(confirmed.next.split('\n')[0], '原任务 SOURCE-1 · 核验 VERIFY-1 · 当前可用 status：needs_changes、accepted_deviations。');
@@ -1596,13 +1752,15 @@ test('verifyEngine sends verifications to Codex with verifyServiceTier while loc
   await lockedVerify.verify();
   await assert.rejects(lockedVerify.verify(), /额度已用完.*锁定/);
   assert.equal(lockedVerify.calls.filter(call => call.argv[0] === 'start').length, 1);
-  const spent = harness({ source: geminiSource(), config: { ...config, lockEngine: false }, verificationResult: limited });
+  const spent = harness({ source: geminiSource(), config: { ...config, ...verifyOverrides, model: 'codex/gpt-6-astra',
+    gemini: { ...locked, forceEffort: false }, lockEngine: false }, verificationResult: limited });
   await spent.verify();
   const moved = await spent.verify();
   const starts = spent.calls.filter(call => call.argv[0] === 'start');
   assert.equal(starts.length, 2);
+  assert.deepEqual(modelOptions(starts[0].argv), ['codex/gpt-6.1-sol', 'high', 'fast']);
   assert.equal(option(starts[1].argv, '--engine'), 'gemini');
-  assert.ok(!starts[1].argv.includes('--service-tier'));
+  assert.deepEqual(modelOptions(starts[1].argv), [locked.model, 'medium', undefined]);
   assert.match(JSON.stringify(moved), /本单已改派 Gemini/);
 });
 
@@ -1831,7 +1989,9 @@ test('conversation worktree: a new conversation writes in its own worktree and m
     writeFileSync(path.join(wt, 'src', 'a.txt'), 'changed in the worktree\n');
     git(wt, 'add', '-A');
     git(wt, 'commit', '-q', '-m', 'job work');
-    const job = (extra) => ({ jobs: [{ job_id: 'W-1', cwd: wt, context: { owner: 'session-0a0a0a0a-1', write: true }, ...extra }], total: 1 });
+    const worktreeCommit = git(wt, 'rev-parse', 'HEAD').trim();
+    const job = (extra) => ({ jobs: [{ job_id: 'W-1', cwd: wt, scope: ['src'], worktree_commit: worktreeCommit,
+      context: { owner: 'session-0a0a0a0a-1', write: true, ...h.payload().context.routing }, ...extra }], total: 1 });
     const merge = (listed) => harness({ config, listed }).tools.codex_worktree.execute({ action: 'merge' }, as('session-0a0a0a0a-1'));
     assert.match((await merge(() => job({ status: 'running' }))).worktrees[0].note, /还有单在跑（W-1）/);
     assert.match((await merge(() => job({ status: 'completed', verification_status: 'unreviewed' }))).worktrees[0].note, /没核验通过（W-1）/);
@@ -1848,6 +2008,28 @@ test('conversation worktree: a new conversation writes in its own worktree and m
     assert.equal(harness({ config: {} }).tools.codex_worktree, undefined);
   } finally {
     rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('N1 confirmed peer changes are excluded from scope checks without overriding a failed report', async () => {
+  const source = { ...sourceJob(), files_changed_elsewhere: [{ path: 'peer.md', change: 'modified', job_id: 'OTHER', confirmed: true }],
+    files_changed_elsewhere_total: 1 };
+  const check = harness({ source });
+  await check.verify();
+  assert.match(check.payload().prompt, /已确认归属其他作业.*peer\.md.*OTHER/);
+  assert.match(check.payload().prompt, /无法归属.*本单越界/);
+  const report = { summary: 'scope', criteria: [{ criterion: 'scope', status: 'not_met', evidence: 'check scope' }], files_changed: [], deviations: [], unresolved: [] };
+  const rendered = check.tools.codex_run.output.render({}, { ...source, report, structured: report })[0].text;
+  assert.match(rendered, /已确认归属其他作业/);
+  assert.match(rendered, /not_met/);
+});
+
+test('N5 large outputs stay in authorized evidence with only relevant lines and counts in context', () => {
+  for (const options of [{}, { verification: true }, { evidenceAvailable: false }]) {
+    const prompt = composePrompt('执行检查并保存可复查证据。', acceptance, [], options);
+    assert.match(prompt, /相关行、计数和失败摘要/);
+    if (options.verification || options.evidenceAvailable === false) assert.doesNotMatch(prompt, /\{\{CONDUCTOR_EVIDENCE_DIR\}\}/);
+    else assert.match(prompt, /禁止落盘时，证据目录也不得写入/);
   }
 });
 
@@ -2798,9 +2980,11 @@ test('perJob T1 & T7: perJob=true runs disjoint writes in separate _j slots and 
     assert.equal(j1.context.routing.worktree_conv_branch, 'conv/88880001');
     assert.ok(j1.context.routing.worktree_job_id);
 
-    // Shared ignored dir scope marks worktree_lock_all=true.
     const rShared = await h.tools.codex_run.execute({ task: `写入 ${path.join(root, 'vm', 'out.log')}`, acceptance, write: true, scope: ['vm/out.log'] }, caller);
-    assert.equal(h.stateJobs.get(rShared.job_id).context.routing.worktree_lock_all, true);
+    const isolated = h.stateJobs.get(rShared.job_id);
+    assert.equal(isolated.context.routing.worktree_lock_all, undefined);
+    writeFileSync(path.join(isolated.cwd, 'vm', 'out.log'), 'isolated');
+    assert.equal(existsSync(path.join(root, 'vm', 'out.log')), false);
 
     // Simulate both disjoint jobs committing independently in their slots.
     writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'line1\nA-parallel\n');
@@ -3296,7 +3480,7 @@ test('Review #6b: perJob=false productPaths must NOT allow original repo path (m
   }
 });
 
-test('Review #7c & #8b: plugin queueLine locks writable_roots and post-conv ignored junction triggers worktree_lock_all', async () => {
+test('Review #7c & #8b: plugin queueLine locks writable_roots and isolates new ignored directories', async () => {
   const { base, root, git } = await makeTempGitRepo('conductor-perjob-r78-');
   try {
     const { mkdirSync } = await import('node:fs');
@@ -3331,13 +3515,11 @@ test('Review #7c & #8b: plugin queueLine locks writable_roots and post-conv igno
       scope: ['data/out.json'],
     }, caller);
     const jData = h.stateJobs.get(rData.job_id);
-    assert.equal(jData.context.routing.worktree_lock_all, true,
-      'scope crossing newly-created ignored junction data/ must set worktree_lock_all=true');
-    const sharedRoots = (jData.context.routing.worktree_shared_ignored_roots ?? []).map(p => normPath(p).toLowerCase());
-    assert.ok(
-      sharedRoots.some(p => p.includes(normPath(path.join(root, 'data')).toLowerCase())),
-      'worktree_shared_ignored_roots must include physical target under repo/data',
-    );
+    assert.equal(jData.context.routing.worktree_lock_all, undefined);
+    assert.equal(jData.context.routing.worktree_shared_ignored_roots, undefined);
+    writeFileSync(path.join(jData.cwd, 'data', 'out.json'), '{}');
+    assert.equal(existsSync(path.join(root, 'data', 'out.json')), false);
+    assert.equal(existsSync(path.join(jData.cwd, 'data', 'seed.txt')), false);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
@@ -4497,7 +4679,6 @@ test('Review190 #1: failed/cancelled slot or verify slot modifying ignored file 
     const caller = { agent: { id: 'session-r1900001-0', session: { header: { cwd: root }, log: [] } } };
     const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
 
-    // Dispatch a write job that replaces hardlinked src/blob.bin via temp+rename, then fails/cancels with clean tracked files.
     const r1 = await h.tools.codex_run.execute({ task: `编辑 ${path.join(root, 'src', 'a.txt')}`, acceptance, write: true, scope: ['src/a.txt'] }, caller);
     const j1 = h.stateJobs.get(r1.job_id);
     writeFileSync(path.join(j1.cwd, 'src', 'blob.bin.tmp'), 'CORRUPTED-BY-CANCELLED-JOB\n');
@@ -4741,6 +4922,13 @@ test('review195 #2 (ba679ec4 & conv/d70d85ff): mergeConversation checks each del
   }
 });
 
+function legacyAsarLinks(root, slot, ...dirs) {
+  for (const dir of dirs) {
+    const rel = path.join('409-work', dir, 'app.asar');
+    linkSync(path.join(root, rel), path.join(slot, rel));
+  }
+}
+
 test('perJob broken slot (all hardlinks): reconcileJobSlots cleans missing-.git slot, keeps repo originals & sibling worktree intact, clears merge_health, and unblocks conv->main merge', async () => {
   const { base, root, git } = await makeTempGitRepo('conductor-perjob-broken-hl-');
   try {
@@ -4786,6 +4974,7 @@ test('perJob broken slot (all hardlinks): reconcileJobSlots cleans missing-.git 
     const k2 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/2');
     const slot1Path = data.slots[k1].path;
     const slot2Path = data.slots[k2].path;
+    legacyAsarLinks(root, slot1Path, 'gates-before', 'gates-before-r2');
     const meta1 = path.join(root, '.git', 'worktrees', '1');
     const meta2 = path.join(root, '.git', 'worktrees', '2');
     assert.equal(existsSync(meta1), true);
@@ -4930,6 +5119,7 @@ test('perJob broken slot (non-hardlink file): reconcileJobSlots keeps retained, 
     const meta1 = path.join(root, '.git', 'worktrees', '1');
     const slotAsar1 = path.join(slot1Path, '409-work', 'gates-before', 'app.asar');
     const slotAsar2 = path.join(slot1Path, '409-work', 'gates-before-r2', 'app.asar');
+    legacyAsarLinks(root, slot1Path, 'gates-before', 'gates-before-r2');
 
     rmSync(path.join(slot1Path, '.git'), { force: true });
     rmSync(path.join(slot1Path, '.gitignore'), { force: true });
@@ -5070,6 +5260,7 @@ test('narrowing #4 (retained slot with finished job_id but active runner job in 
     const data = JSON.parse(readFileSync(slotFile, 'utf8'));
     const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
     const slot1Path = data.slots[k1].path;
+    legacyAsarLinks(root, slot1Path, 'gates-before');
     rmSync(path.join(slot1Path, '.git'), { force: true });
     rmSync(path.join(slot1Path, '.gitignore'), { force: true });
     rmSync(path.join(slot1Path, 'src'), { recursive: true, force: true });
@@ -5188,6 +5379,7 @@ test('slot-reclaim #4 (_j/1 merge_blocked/job_dirty broken slot): reconcileJobSl
     j1.structured = report();
 
     // Break _j/1: remove .git & leave hardlink app.asar + non-hardlink same-bytes config.yaml.
+    legacyAsarLinks(root, slot1.path, 'gates-before');
     rmSync(path.join(slot1.path, '.git'), { force: true });
     rmSync(path.join(slot1.path, '.gitignore'), { force: true });
     rmSync(path.join(slot1.path, 'src'), { recursive: true, force: true });
@@ -5253,6 +5445,7 @@ test('slot-reclaim #5 (mergeGate broken_slot_remove_failed vs unique file): EBUS
     const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
     const slot1Path = data.slots[k1].path;
     const lockedAsar = path.join(slot1Path, '409-work', 'gates-before', 'app.asar');
+    legacyAsarLinks(root, slot1Path, 'gates-before');
 
     // Break _j/1: remove .git & src; keep hardlinked app.asar + same-bytes config.yaml + a unique file.
     rmSync(path.join(slot1Path, '.git'), { force: true });
@@ -5356,6 +5549,7 @@ test('slot-reclaim #7 (retained cache & large remove_failed cache): second recon
     const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
     const slot1Path = data.slots[k1].path;
     const lockedAsar = path.join(slot1Path, '409-work', 'gates-before', 'app.asar');
+    legacyAsarLinks(root, slot1Path, 'gates-before');
 
     rmSync(path.join(slot1Path, '.git'), { force: true });
     rmSync(path.join(slot1Path, '.gitignore'), { force: true });
@@ -5505,6 +5699,7 @@ test('review-fix #3 (mergeGate fail-closed >64 & live checks without cache): >64
     const k1 = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
     const slot1Path = data.slots[k1].path;
     const convBranch = data.slots[k1].conv_branch;
+    legacyAsarLinks(root, slot1Path, 'gates-before');
 
     rmSync(path.join(slot1Path, '.git'), { force: true });
     rmSync(path.join(slot1Path, '.gitignore'), { force: true });
@@ -5893,7 +6088,6 @@ test('own cwd in ignored .agents/worktrees/x: codex_continue and absolute-scope 
       'fresh codex_run with absolute scope inside own cwd under .agents/worktrees/x must NOT set worktree_lock_all',
     );
 
-    // Same conversation writing to a sibling worktree under .agents MUST still lock all.
     const rCross = await h.tools.codex_run.execute({
       task: `修改 ${path.join(otherWt, 'tools', 'x')}`,
       acceptance,
@@ -5901,18 +6095,18 @@ test('own cwd in ignored .agents/worktrees/x: codex_continue and absolute-scope 
       host_access: true,
       scope: [path.join(otherWt, 'tools', 'x')],
     }, wtCaller);
-    assert.equal(
-      h.stateJobs.get(rCross.job_id).context.routing.worktree_lock_all,
-      true,
-      'writing to sibling worktree outside own cwd under .agents must still set worktree_lock_all=true',
-    );
+    const cross = h.stateJobs.get(rCross.job_id);
+    assert.equal(cross.context.routing.worktree_lock_all, undefined);
+    assert.equal(realpathSync(cross.cwd), path.join(cross.context.routing.worktree_path, path.relative(root, ownWt)));
+    writeFileSync(path.join(cross.scope_paths[0], 'local.txt'), 'slot');
+    assert.equal(existsSync(path.join(otherWt, 'tools', 'x', 'local.txt')), false);
   } finally {
     h?.dispose();
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
 
-test('repo-root cwd with scope pointing into ignored .agents/... must still set worktree_lock_all=true', async () => {
+test('repo-root cwd with scope pointing into ignored .agents/... keeps writes inside the slot', async () => {
   const { base, root, git } = await makeTempGitRepo('conductor-root-agents-lock-');
   let h;
   try {
@@ -5941,23 +6135,18 @@ test('repo-root cwd with scope pointing into ignored .agents/... must still set 
       scope: ['.agents/worktrees/dsh-4a7562d3-b642/tools/optimization-ledger'],
     }, rootCaller);
     const jRootAgents = h.stateJobs.get(rRootAgents.job_id);
-    assert.equal(
-      jRootAgents.context.routing.worktree_lock_all,
-      true,
-      'repo-root session writing into ignored .agents/... must still set worktree_lock_all=true',
-    );
-    const sharedRoots = (jRootAgents.context.routing.worktree_shared_ignored_roots ?? []).map(p => normPath(p).toLowerCase());
-    assert.ok(
-      sharedRoots.some(p => p.includes(normPath(path.join(root, '.agents')).toLowerCase())),
-      'worktree_shared_ignored_roots must include repo/.agents',
-    );
+    assert.equal(jRootAgents.context.routing.worktree_lock_all, undefined);
+    assert.equal(jRootAgents.context.routing.worktree_shared_ignored_roots, undefined);
+    const output = path.join(ownWt, 'tools', 'optimization-ledger', 'local.txt');
+    writeFileSync(path.join(jRootAgents.cwd, path.relative(root, output)), 'slot');
+    assert.equal(existsSync(output), false);
   } finally {
     h?.dispose();
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 });
 
-test('review counterexamples 1a/1b/1c/2 (plugin dispatch): junction-to-tracked, junction-to-conv_wt, exact ignored root cwd, and .. escape must all set worktree_lock_all=true', async () => {
+test('review counterexamples 1a/1b/1c/2 (plugin dispatch): reject source junctions and resolve ignored cwd and .. inside the slot', async () => {
   const { base, root, git } = await makeTempGitRepo('conductor-review-ce-');
   let h;
   try {
@@ -5991,7 +6180,6 @@ test('review counterexamples 1a/1b/1c/2 (plugin dispatch): junction-to-tracked, 
       },
     });
 
-    // 1c: cwd is exact ignored root repo/.agents, scope writes to another session's dir -> MUST lock all!
     const agentsRootCaller = { agent: { id: 'session-ce1c0001-0', session: { header: { cwd: path.join(root, '.agents') }, log: [] } } };
     const r1c = await h.tools.codex_run.execute({
       task: '修改 worktrees/dsh-other/tools/b',
@@ -6000,32 +6188,22 @@ test('review counterexamples 1a/1b/1c/2 (plugin dispatch): junction-to-tracked, 
       host_access: true,
       scope: ['worktrees/dsh-other/tools/b'],
     }, agentsRootCaller);
-    assert.equal(
-      h.stateJobs.get(r1c.job_id).context.routing.worktree_lock_all,
-      true,
-      '1c: cwd === repo/.agents writing worktrees/dsh-other must set worktree_lock_all=true',
-    );
+    const job1c = h.stateJobs.get(r1c.job_id);
+    assert.equal(job1c.context.routing.worktree_lock_all, undefined);
+    writeFileSync(path.join(job1c.scope_paths[0], 'local.txt'), 'slot');
+    assert.equal(existsSync(path.join(otherWt, 'tools', 'b', 'local.txt')), false);
     h.stateJobs.get(r1c.job_id).status = 'completed';
     h.stateJobs.get(r1c.job_id).execution_status = 'completed';
 
-    // 1a: cwd = repo/sub_link (junction -> tracked repo/src), scope = ['a.txt'] -> MUST lock all!
     const subLinkCaller = { agent: { id: 'session-ce1a0001-0', session: { header: { cwd: repoSubLink }, log: [] } } };
-    const r1a = await h.tools.codex_run.execute({
+    await assert.rejects(h.tools.codex_run.execute({
       task: '修改 sub_link 下的 a.txt 文件内容并核对',
       acceptance,
       write: true,
       host_access: true,
       scope: ['a.txt'],
-    }, subLinkCaller);
-    assert.equal(
-      h.stateJobs.get(r1a.job_id).context.routing.worktree_lock_all,
-      true,
-      '1a: cwd at ignored junction pointing to tracked repo/src must set worktree_lock_all=true',
-    );
-    h.stateJobs.get(r1a.job_id).status = 'completed';
-    h.stateJobs.get(r1a.job_id).execution_status = 'completed';
+    }, subLinkCaller), /ignored_link_unverified.*sub_link/);
 
-    // 2: own cwd = repo/.agents/worktrees/dsh-4a7562d3-b642, scope = ['../../../src/a.txt'] -> MUST lock all!
     const ownWtCaller = { agent: { id: 'session-ce020001-0', session: { header: { cwd: ownWt }, log: [] } } };
     const r2 = await h.tools.codex_run.execute({
       task: '修改 ../../../src/a.txt',
@@ -6034,32 +6212,24 @@ test('review counterexamples 1a/1b/1c/2 (plugin dispatch): junction-to-tracked, 
       host_access: true,
       scope: ['../../../src/a.txt'],
     }, ownWtCaller);
-    assert.equal(
-      h.stateJobs.get(r2.job_id).context.routing.worktree_lock_all,
-      true,
-      '2: ../../../src/a.txt escaping own cwd after realpath(cwd) must set worktree_lock_all=true',
-    );
+    const job2 = h.stateJobs.get(r2.job_id);
+    assert.equal(job2.context.routing.worktree_lock_all, undefined);
+    assert.equal(job2.scope_paths[0], path.join(job2.context.routing.worktree_path, 'src', 'a.txt'));
     const convPathFor1b = h.stateJobs.get(r2.job_id).context.routing.worktree_lock_base;
     h.stateJobs.get(r2.job_id).status = 'completed';
     h.stateJobs.get(r2.job_id).execution_status = 'completed';
 
-    // 1b: ignored junction repo/conv_link -> conv_wt, cwd = repo/conv_link, scope = ['src/a.txt'] -> MUST lock all!
     const repoConvLink = path.join(root, 'conv_link');
     symlinkSync(convPathFor1b, repoConvLink, linkType);
     clearIgnoredCache(root);
     const convLinkCaller = { agent: { id: 'session-ce1b0001-0', session: { header: { cwd: repoConvLink }, log: [] } } };
-    const r1b = await h.tools.codex_run.execute({
+    await assert.rejects(h.tools.codex_run.execute({
       task: '修改 conv_link 下的 src/a.txt 文件内容并核对',
       acceptance,
       write: true,
       host_access: true,
       scope: ['src/a.txt'],
-    }, convLinkCaller);
-    assert.equal(
-      h.stateJobs.get(r1b.job_id).context.routing.worktree_lock_all,
-      true,
-      '1b: cwd at ignored junction pointing to conv_wt must set worktree_lock_all=true',
-    );
+    }, convLinkCaller), /ignored_link_unverified.*conv_link/);
   } finally {
     h?.dispose();
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });

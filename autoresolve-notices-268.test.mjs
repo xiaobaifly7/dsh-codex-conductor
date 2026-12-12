@@ -28,6 +28,7 @@ const input = { owner: 'A', entry, cid: 'I1', intentId: 'I1', intentBranch: 'con
 function autoContext(overrides = {}) {
   const context = vm.createContext({
     cfg: { ownerDecisions: 'owner' },
+    mergeAcceptance: '核验通过',
     intentStore: { resolve: () => ({ intents: [{ id: 'I1', tag: 'test' }] }) },
     autoResolveStore: createAutoResolveStore(state('store')),
     mergeHealthStore: { recordIntentMerge() {} }, aliases, lastSuccessor,
@@ -77,6 +78,7 @@ test(`F8: ${ownerDecisions} inline invalid-report settlement releases locks and 
   });
   vm.runInContext(section('  const inFlightAutoResolves =', '  const NON_WORKING_INTENT_STATES ='), context);
   vm.runInContext(section('  async function _attemptAutoResolveConflictUnlocked(', '  function computeSupersededAutoResolveMap('), context);
+  vm.runInContext(section('  const deliveryEvidence =', '  const slotMergeDeletionOpts ='), context);
   vm.runInContext(section('  async function settleJobWorktree(', '  async function '), context);
   context.dispatch = async (_args, exec, _a, _b, _c, _d, routing, hooks) => {
     const id = `child-${++dispatches}`;

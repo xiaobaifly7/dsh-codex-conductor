@@ -131,7 +131,9 @@ test('criteria without index are aligned by text, by position only when they car
   assert.deepEqual(result.review.criteria.map((c) => c.index), [undefined, undefined]);
   assert.ok(result.problems.some((p) => p.includes('第 1 项缺少整数 index') && p.includes('Docs are updated')));
   assert.ok(!result.fixed.some((f) => f.includes('按顺序')));
-  assert.match(reviewRejection('J1', src, result), /验收清单：1\. tests pass；2\. docs updated/);
+  const state = { owner: 'a', recent: new Map() };
+  assert.match(reviewRejection('J1', src, result, state), /验收清单：1\. tests pass；2\. docs updated/);
+  assert.doesNotMatch(reviewRejection('J1', src, result, state), /下面的验收清单|验收清单：/);
   // 没有条文且条数相符：按位置补。
   const plain = prepareReview({ status: 'verified', criteria: [{ status: 'met', evidence: 'a' }, { status: 'met', evidence: 'b' }] }, src);
   assert.deepEqual([plain.problems, plain.review.criteria.map((c) => c.index)], [[], [1, 2]]);
@@ -159,6 +161,80 @@ test('a rejection carries a pre-filled review skeleton that only leaves the miss
   // needs_changes 的骨架不要求确认偏差或标记。
   const nc = reviewSkeleton('J1', src, { status: 'needs_changes', criteria: [met(1)] });
   assert.deepEqual(Object.keys(nc), ['job_id', 'status', 'criteria']);
+});
+
+test('repeat rejection keeps every correction without echoing the template or filled text', () => {
+  const src = source();
+  const recent = new Map();
+  const args = { status: 'verified', criteria: [{ index: 1, status: 'met', evidence_note: '合成依据' }, met(2)], note: '合成备注' };
+  const prepared = prepareReview(args, src);
+  const reject = (result, owner) => reviewRejection('J1', src, result, { owner, recent });
+  const full = reviewRejection('J1', src, prepared);
+  assert.match(full, /"index":1,"status":"met","evidence":"<待填>"/);
+  assert.equal(reject(prepared, 'a'), full);
+  assert.equal(reject(prepared, 'b'), full);
+  assert.equal(reject(prepared), full);
+  assert.equal(reviewRejection('J1', src, prepared), full);
+
+  const updated = { ...args, criteria: [args.criteria[0], { ...met(2), evidence: '合成新依据' }] };
+  const retry = prepareReview(updated, src);
+  const short = reject(retry, 'a');
+  assert.doesNotMatch(short, /应提交的形状|验收清单：|\{"job_id"|已自动修正|合成/);
+  assert.match(short, /criteria\[0\]\.evidence_note 不存在，依据写进 criteria\[0\]\.evidence/);
+  assert.match(short, /未写入核验记录.*2 处问题/);
+  assert.match(short, /criteria 第 1 项 evidence 为空/);
+  assert.match(short, /沿用.*模板.*完整.*提交/);
+  assert.equal(reject(retry, 'a'), short);
+  assert.doesNotMatch(JSON.stringify([...recent]), /合成|第一条|evidence_note/);
+  assert.deepEqual(retry, prepareReview(updated, src));
+  assert.equal(retry.review.criteria[0].evidence, undefined);
+});
+
+test('repeat rejection locates unfilled fields in submission order', () => {
+  const src = source();
+  const state = { owner: 'a', recent: new Map() };
+  const reject = criteria => reviewRejection('J1', src, prepareReview({ status: 'verified', criteria }, src), state);
+  for (const position of [0, 1]) {
+    const pending = [met(2), met(1)];
+    pending[position].evidence = TODO;
+    assert.match(reject(pending), /\{"job_id"/);
+    assert.ok(reject(pending).includes(`criteria[${position}].evidence`));
+  }
+});
+
+test('repeat rejection refreshes the template when targets, verdict or rejection grounds change', () => {
+  const state = { owner: 'a', recent: new Map() };
+  const args = { status: 'verified', criteria: [met(1), met(2)], task_note: '说明' };
+  const reject = (src, input, problem) => {
+    const prepared = prepareReview(input, src);
+    if (problem) prepared.problems = [problem];
+    return reviewRejection('J1', src, prepared, state);
+  };
+  const renamed = source({ context: { owner: 'a', acceptance: ['第一条', '新条文'] } });
+  const changed = { ...args, status: 'accepted_deviations' };
+  const alias = { ...changed, evidence_note: '依据' };
+  for (const attempt of [
+    [source(), args], [renamed, args], [renamed, changed], [renamed, changed, '缺用户确认'],
+    [renamed, alias, '缺用户确认'], [renamed, alias, '缺独立依据'],
+    [source({}, { deviations: ['新偏差'] }), alias, '缺独立依据'],
+  ]) {
+    assert.match(reject(...attempt), /\n\{"job_id":"J1"/);
+    const short = reject(...attempt);
+    assert.doesNotMatch(short, /\{"job_id"/);
+    assert.match(short, /task_note 不存在/);
+    if (attempt[2]) assert.ok(short.includes(attempt[2]));
+  }
+});
+
+test('rejection history is bounded and an evicted job gets its full template again', () => {
+  const state = { owner: 'a', recent: new Map() };
+  const src = source();
+  const prepared = prepareReview({ status: 'verified', criteria: [met(1)] }, src);
+  const reject = job => reviewRejection(job, { ...src, job_id: job }, prepared, state);
+  for (let index = 1; index <= 65; index++) assert.match(reject(`J${index}`), /\{"job_id"/);
+  assert.ok(state.recent.size <= 64);
+  assert.doesNotMatch(reject('J65'), /\{"job_id"/);
+  assert.match(reject('J1'), /\{"job_id":"J1"/);
 });
 
 test('closing verdicts need independent support for criteria the report marked blocked, at the chosen level', () => {

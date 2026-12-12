@@ -1896,6 +1896,154 @@ test('reload resume carries unfinished nominations across another reload and nev
   third.dispose();
 });
 
+test('reload resume retries only definite rejections on the next load, never uncertain deliveries', async (context) => {
+  const fixtureState = reloadFixture(context);
+  const first = fixtureState.load();
+  const [message, target, uncertainMessage, uncertainGoal] = ['message', 'goal', 'unknown-message', 'unknown-goal']
+    .map(name => fixtureState.begin(name));
+  for (const agent of [target, uncertainGoal]) fixtureState.goalViews.set(agent, goal({ phase: 'active' }));
+  first.dispose();
+  for (const agent of fixtureState.agents.values()) fixtureState.finish(agent);
+  const { resume } = fixtureState.services.goals;
+  const followup = message.followup;
+  const reject = () => { throw Object.assign(new Error('rejected'), { submitted: false }); };
+  message.followup = reject;
+  const accept = uncertainMessage.followup;
+  uncertainMessage.followup = value => { accept(value); throw new Error('ambiguous'); };
+  fixtureState.services.goals.resume = (agent, reference) => {
+    if (agent === target) reject();
+    resume(agent, reference);
+    throw new Error('ambiguous');
+  };
+  const second = fixtureState.load();
+  fixtureState.advance(20_000);
+  await second.check();
+  const { pending, submitted } = fixtureState.state().reload;
+  assert.deepEqual(Object.keys(pending), [message.id, target.id]);
+  assert.deepEqual(Object.keys(submitted), [uncertainMessage.id, uncertainGoal.id]);
+  assert.deepEqual(fixtureState.reasons(), {
+    [message.id]: 'not_submitted', [target.id]: 'not_submitted',
+    [uncertainMessage.id]: 'submission_unknown', [uncertainGoal.id]: 'submission_unknown',
+  });
+  second.dispose();
+  message.followup = followup;
+  uncertainMessage.followup = accept;
+  fixtureState.services.goals.resume = resume;
+  const state = fixtureState.state();
+  delete state.reload.unloadedAt;
+  fixtureState.saveState(state);
+  const third = fixtureState.load();
+  fixtureState.advance(20_000);
+  await third.check();
+  assert.deepEqual(fixtureState.messages.map(entry => entry.id), [uncertainMessage.id, message.id]);
+  assert.deepEqual(fixtureState.resumes.map(entry => entry.agent.id), [uncertainGoal.id, target.id]);
+  assert.deepEqual(fixtureState.state().reload.pending, {});
+  third.dispose();
+});
+
+test('reload resume retains read timeouts with the original snapshot or fallback window', async (context) => {
+  for (const fallback of [false, true]) await context.test(fallback ? 'fallback' : 'snapshot', async child => {
+    const fixtureState = reloadFixture(child);
+    const first = fixtureState.load();
+    const agent = fixtureState.begin('cold', 200);
+    if (fallback) fixtureState.finish(agent, interrupted(), Date.now() - 180_000);
+    first.dispose();
+    if (fallback) fixtureState.saveState({ hostProcess, resumed: [] });
+    else fixtureState.finish(agent);
+    delete agent.session;
+    const { open } = fixtureState.services.sessionPersistence;
+    const timeout = child.mock.method(AbortSignal, 'timeout', () => AbortSignal.abort());
+    fixtureState.services.sessionPersistence.open = async (id, mode, { signal }) => signal.throwIfAborted();
+    const second = fixtureState.load();
+    fixtureState.advance(20_000);
+    await second.check();
+    assert.equal(fixtureState.reasons()[agent.id], 'read_timeout');
+    assert.deepEqual(Object.keys(fixtureState.state().reload.pending), [agent.id]);
+    second.dispose();
+    timeout.mock.restore();
+    fixtureState.services.sessionPersistence.open = open;
+    const third = fixtureState.load();
+    fixtureState.advance(20_000);
+    await third.check();
+    assert.deepEqual(fixtureState.messages.map(entry => entry.id), [agent.id]);
+    assert.deepEqual(fixtureState.state().reload.pending, {});
+    third.dispose();
+  });
+});
+
+test('reload resume rechecks stops, archive, handover and newer turns after a pre-submit failure', async (context) => {
+  const fixtureState = reloadFixture(context);
+  const first = fixtureState.load();
+  const candidates = ['stopped', 'archived', 'retired', 'newer', 'alias'].map(name => fixtureState.begin(name));
+  first.dispose();
+  for (const agent of candidates) fixtureState.finish(agent);
+  const resolve = fixtureState.services.sessionController.resolveAgent;
+  fixtureState.services.sessionController.resolveAgent = async () => { throw new Error('unavailable'); };
+  const second = fixtureState.load();
+  fixtureState.advance(20_000);
+  await second.check();
+  assert.deepEqual(Object.keys(fixtureState.state().reload.pending), candidates.map(agent => agent.id));
+  second.dispose();
+  fixtureState.services.sessionController.resolveAgent = resolve;
+  const [stopped, archived, retired, newer, alias] = candidates;
+  fixtureState.finish(stopped, aborted('user'));
+  fixtureState.record(newer, [...newer.session.log, timedTurn(start(), Date.now(), 2), timedTurn(interrupted(), Date.now(), 2)]);
+  fixtureState.agents.set(alias.id, { ...alias, id: 'session-other' });
+  const third = fixtureState.load({ archived: id => id === archived.id, retired: id => id === retired.id });
+  fixtureState.advance(20_000);
+  await third.check();
+  assert.deepEqual(fixtureState.reasons(), { [stopped.id]: 'user_stopped', [archived.id]: 'archived',
+    [retired.id]: 'handed_over', [newer.id]: 'resumed_after_reload', [alias.id]: 'session_changed' });
+  assert.equal(fixtureState.messages.length + fixtureState.resumes.length, 0);
+  assert.deepEqual(fixtureState.state().reload.pending, {});
+  third.dispose();
+});
+
+test('reload resume checks the live claim when two instances planned the same turn', async (context) => {
+  const fixtureState = reloadFixture(context);
+  const first = fixtureState.load();
+  const agent = fixtureState.begin('overlap');
+  first.dispose();
+  fixtureState.finish(agent);
+  const older = fixtureState.load();
+  const newer = fixtureState.load();
+  fixtureState.advance(20_000);
+  await older.check();
+  await newer.check();
+  assert.deepEqual(fixtureState.messages.map(entry => entry.id), [agent.id]);
+  newer.dispose();
+});
+
+test('reload resume leaves an in-flight turn alone and restores a late rejection after disposal', async (context) => {
+  const fixtureState = reloadFixture(context);
+  const first = fixtureState.load();
+  const agent = fixtureState.begin('late');
+  first.dispose();
+  fixtureState.finish(agent);
+  const { followup } = agent;
+  const entered = Promise.withResolvers(), delivery = Promise.withResolvers();
+  agent.followup = () => { entered.resolve(); return delivery.promise; };
+  const second = fixtureState.load();
+  fixtureState.advance(20_000);
+  await entered.promise;
+  second.dispose();
+  agent.followup = followup;
+  const third = fixtureState.load();
+  fixtureState.advance(20_000);
+  await third.check();
+  delivery.reject(Object.assign(new Error('rejected'), { submitted: false }));
+  await second.check();
+  assert.equal(fixtureState.calls.filter(([operation]) => operation === 'resolve').length, 1);
+  assert.equal(fixtureState.messages.length, 0);
+  assert.deepEqual(Object.keys(fixtureState.state().reload.pending), [agent.id]);
+  third.dispose();
+  const fourth = fixtureState.load();
+  fixtureState.advance(20_000);
+  await fourth.check();
+  assert.deepEqual(fixtureState.messages.map(entry => entry.id), [agent.id]);
+  fourth.dispose();
+});
+
 test('reload resume does nothing when off, leaving the startup schedule alone', async (t) => {
   for (const setting of [{ reloadDelaySeconds: 0 }, { enabled: false }]) await t.test(JSON.stringify(setting), async (t) => {
     const f = reloadFixture(t);

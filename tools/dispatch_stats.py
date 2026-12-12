@@ -99,6 +99,10 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
+from codex_runner import usage_delta
+sys.path.pop(0)
+
 try:
     from rich.console import Console
     from rich.table import Table
@@ -432,6 +436,7 @@ def _build_record_from_job_dir(job_dir: Path) -> tuple[dict | None, list[dict]]:
         "max_engine_running": task.get("max_engine_running"),
         "parent_job_id": continuation.get("parent_job_id") or routing.get("parent_job_id") or result.get("parent_job_id"),
         "verification_of": verification_of,
+        "verification_version_reason": result.get("verification_version_reason"),
         "fallback_of": context.get("fallback_of"),
         "thread_id": result.get("conversation_id") or result.get("thread_id") or task.get("resume"),
         "speculative_on": speculative_on,
@@ -463,10 +468,11 @@ def _build_record_from_job_dir(job_dir: Path) -> tuple[dict | None, list[dict]]:
         "update_steps_calls": timings["update_steps_calls"] if timings is not None else None,
         "input_tokens": usage.get("input_tokens"),
         "output_tokens": usage.get("output_tokens"),
-        "thinking_tokens": usage.get("thinking_tokens"),
-        "cache_read_tokens": usage.get("cache_read_tokens"),
+        "thinking_tokens": usage.get("thinking_tokens", usage.get("reasoning_output_tokens")),
+        "cache_read_tokens": usage.get("cache_read_tokens", usage.get("cached_input_tokens")),
         "total_tokens": usage.get("total_tokens"),
         "usage_scope": result.get("usage_scope"),
+        **({"thread_usage": result["thread_usage"]} if "thread_usage" in result else {}),
     }
 
     return job_record, _reviews_from_job_dir(job_dir)
@@ -585,6 +591,7 @@ def _build_record_from_listing_cache(cache_file: Path) -> tuple[dict | None, lis
         "max_engine_running": None,
         "parent_job_id": continuation.get("parent_job_id") or routing.get("parent_job_id") or details.get("parent_job_id"),
         "verification_of": verification_of,
+        "verification_version_reason": details.get("verification_version_reason"),
         "fallback_of": context.get("fallback_of"),
         "thread_id": details.get("conversation_id") or details.get("thread_id"),
         "speculative_on": speculative_on,
@@ -625,10 +632,11 @@ def _build_record_from_listing_cache(cache_file: Path) -> tuple[dict | None, lis
         "update_steps_calls": None,
         "input_tokens": usage.get("input_tokens"),
         "output_tokens": usage.get("output_tokens"),
-        "thinking_tokens": usage.get("thinking_tokens"),
-        "cache_read_tokens": usage.get("cache_read_tokens"),
+        "thinking_tokens": usage.get("thinking_tokens", usage.get("reasoning_output_tokens")),
+        "cache_read_tokens": usage.get("cache_read_tokens", usage.get("cached_input_tokens")),
         "total_tokens": usage.get("total_tokens"),
         "usage_scope": details.get("usage_scope"),
+        **({"thread_usage": details["thread_usage"]} if "thread_usage" in details else {}),
     }
 
     reviews = []
@@ -654,6 +662,37 @@ def _month_for_ts(ts: float | None, job_id: str | None = None) -> str:
     return time.strftime("%Y%m", time.localtime())
 
 
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens", "total_tokens")
+
+
+def normalize_thread_usage(jobs: list[dict]) -> None:
+    """Convert legacy cumulative rows once, in thread order before window filtering."""
+    previous = {}
+    for row in jobs:
+        if row.get("engine", "codex") != "codex":
+            continue
+        thread = row.get("thread_id")
+        scope = row.get("usage_scope")
+        if not thread and scope != "thread_total":
+            continue
+        snapshot = row.get("thread_usage")
+        if "thread_usage" not in row and scope in (None, "thread_total"):
+            snapshot = {key: row[key] for key in TOKEN_FIELDS if row.get(key) is not None}
+        counts = {}
+        if isinstance(snapshot, dict):
+            counts = {key: snapshot[key] for key in TOKEN_FIELDS if snapshot.get(key) is not None}
+            for raw, field in (("cached_input_tokens", "cache_read_tokens"), ("reasoning_output_tokens", "thinking_tokens")):
+                if raw in snapshot:
+                    counts.setdefault(field, snapshot[raw])
+        if scope == "thread_total":
+            delta = usage_delta(counts, previous.get(thread)) or {}
+            row.update(usage_scope="turn", thread_usage=snapshot or None)
+            for key in TOKEN_FIELDS:
+                row[key] = delta.get(key)
+        if thread:
+            previous[thread] = counts
+
+
 def run_backfill(
     jobs_dir: Path | None,
     cache_dir: Path | None,
@@ -662,31 +701,10 @@ def run_backfill(
     dry_run: bool = False,
 ) -> dict:
     """Backfill metrics ledger JSONL files from existing jobs/ and listing-cache/."""
-    existing_job_ids = set()
-    existing_review_keys = set()
-    if out_dir.is_dir():
-        for p in sorted(out_dir.glob("jobs-*.jsonl")):
-            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(rec, dict) and rec.get("job_id"):
-                    existing_job_ids.add(rec["job_id"])
-        for p in sorted(out_dir.glob("reviews-*.jsonl")):
-            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(rec, dict) and rec.get("job_id"):
-                    existing_review_keys.add((
-                        rec.get("job_id"), rec.get("reviewed_at"), rec.get("status"), rec.get("reviewer")
-                    ))
+    existing_jobs, existing_reviews, _ = load_metrics(out_dir)
+    existing_job_ids = {row["job_id"] for row in existing_jobs}
+    existing_review_keys = {(row["job_id"], row.get("reviewed_at"), row.get("status"), row.get("reviewer"))
+                            for row in existing_reviews}
 
     jobs_by_id: dict[str, dict] = {}
     reviews_by_job: dict[str, list[dict]] = {}
@@ -726,6 +744,8 @@ def run_backfill(
                     jobs_by_id[jid] = rec
                     from_cache += 1
 
+    if jobs_by_id:
+        normalize_thread_usage(sorted([*existing_jobs, *jobs_by_id.values()], key=metric_order))
     job_buckets: dict[str, list[dict]] = defaultdict(list)
     for jid in sorted(jobs_by_id.keys()):
         rec = jobs_by_id[jid]
@@ -775,6 +795,10 @@ def run_backfill(
 # ---------------------------------------------------------------------------
 # Ledger loading & pool alias resolution
 # ---------------------------------------------------------------------------
+
+def metric_order(row: dict):
+    return (row.get("finished_at") or row.get("started_at") or 0.0, row["job_id"])
+
 
 def load_metrics(metrics_dir: Path) -> tuple[list[dict], list[dict], dict]:
     """Load and deduplicate jobs-*.jsonl and reviews-*.jsonl, skipping corrupted lines."""
@@ -826,7 +850,8 @@ def load_metrics(metrics_dir: Path) -> tuple[list[dict], list[dict], dict]:
                 if prev is None or (prev.get("source") != "live" and rec.get("source") == "live"):
                     reviews_map[key] = rec
 
-    jobs = sorted(jobs_map.values(), key=lambda r: (r.get("finished_at") or r.get("started_at") or 0.0, r["job_id"]))
+    jobs = sorted(jobs_map.values(), key=metric_order)
+    normalize_thread_usage(jobs)
     reviews = sorted(reviews_map.values(), key=lambda r: (r.get("reviewed_at") or 0.0, r.get("review_index") or 0, r["job_id"]))
     return jobs, reviews, {"malformed_lines": malformed_lines}
 
@@ -1265,6 +1290,15 @@ def compute_queue_section(win_jobs: list[dict]) -> dict:
             "p90_s": round(quantile_type7(triggered, 0.9), 2) if triggered else None,
         }
 
+    speculative = [job["lock_wait_s"] for job in win_jobs if job.get("speculative_on")
+                   and isinstance(job.get("lock_wait_s"), (int, float))]
+    speculative_wait = sum(wait for wait in speculative if wait > 0)
+    total_lock = sum(job["lock_wait_s"] for job in win_jobs
+                     if isinstance(job.get("lock_wait_s"), (int, float)) and job["lock_wait_s"] > 0)
+    out["speculative_lock"] = {
+        "covered_n": len(speculative), "triggered_n": sum(wait > 0 for wait in speculative),
+        "total_wait_s": round(speculative_wait, 2), "share": speculative_wait / total_lock if total_lock else None,
+    }
     out["any_wait"] = {
         "covered_n": any_covered,
         "triggered_n": any_triggered,
@@ -1473,10 +1507,23 @@ def compute_window_summary(
     rework = compute_rework_section(all_jobs, win_jobs, reviews)
     conc = compute_concurrency_section(all_jobs, win_jobs, win_start, win_end)
     usteps = compute_update_steps_section(win_jobs)
+    total_tokens = unknown_usage = 0
+    for job in win_jobs:
+        total = job.get("total_tokens")
+        if total is None:
+            parts = [job[key] for key in ("input_tokens", "output_tokens") if job.get(key) is not None]
+            if parts and all(type(value) is int and value >= 0 for value in parts):
+                total = sum(parts)
+        if type(total) is int and total >= 0:
+            total_tokens += total
+        else:
+            unknown_usage += 1
 
     return {
         "label": label,
         "total": len(win_jobs),
+        "total_tokens": total_tokens,
+        "usage_unknown_jobs": unknown_usage,
         "completed": len(completed),
         "failed": len(failed),
         "cancelled": len(cancelled),
@@ -1756,6 +1803,8 @@ def render_report(report: dict, *, plain: bool = False) -> None:
     w = report["window"]
     print(f"Dispatch Stats | Window: {w['start_local']} .. {w['end_local']} | "
           f"Window jobs: {w['jobs_in_window']} (loaded: {w['jobs_total_loaded']}, reviews: {w['reviews_total_loaded']})")
+    usage = report["window_summary"]
+    print(f"Known tokens {usage['total_tokens']:,} | Jobs with unknown usage {usage['usage_unknown_jobs']}")
     print("Note: * marks groups with n < 10 (p90 has high variance); '-' means metric unavailable (e.g., cache backfill).")
 
     # 1. Rolling overviews (1h / 6h / 24h / 7d)
@@ -1879,6 +1928,10 @@ def render_report(report: dict, *, plain: bool = False) -> None:
         ],
         plain=plain,
     )
+
+    speculative = q["speculative_lock"]
+    print(f"Speculative jobs waiting on locks: {speculative['triggered_n']}/{speculative['covered_n']} "
+          f"({speculative['total_wait_s']} s, {fmt_pct(speculative['share'])} of all lock wait)")
 
     # 6. Failures by error_kind
     f = report["failures"]
@@ -2018,6 +2071,13 @@ def render_report(report: dict, *, plain: bool = False) -> None:
 
 def run_selftest() -> None:
     """Verify quantile p50/p90, throughput, concurrency, rework, queue, compare, and backfill."""
+    speculative = compute_queue_section([
+        {"lock_wait_s": 3, "speculative_on": ["upstream"]},
+        {"lock_wait_s": 0, "speculative_on": ["upstream"]},
+        {"lock_wait_s": 1}, {"lock_wait_s": None, "speculative_on": ["other"]},
+    ])["speculative_lock"]
+    assert speculative == {"covered_n": 2, "triggered_n": 1, "total_wait_s": 3, "share": 0.75}
+    assert compute_queue_section([])["speculative_lock"]["share"] is None
     # 1. Quantile Type 7
     assert abs(quantile_type7([10, 20, 30, 40], 0.5) - 25.0) < 1e-9
     assert abs(quantile_type7([10, 20, 30, 40], 0.9) - 37.0) < 1e-9
@@ -2033,6 +2093,40 @@ def run_selftest() -> None:
         # Window B: 2026-12-05 10:00..11:00 (v0.9.243)
         t_a = parse_local_ts("2026-12-04T10:00:00")
         t_b = parse_local_ts("2026-12-05T10:00:00")
+
+        history = tmp / "usage-history"
+        history.mkdir()
+        base = {"thread_id": "same", "engine": "codex", "status": "completed", "source": "live"}
+        rows = [
+            {**base, "job_id": "first", "finished_at": t_a, "input_tokens": 100, "output_tokens": 10,
+             "cache_read_tokens": 40, "thinking_tokens": 3},
+            {**base, "job_id": "old", "finished_at": t_b, "usage_scope": "thread_total", "input_tokens": 140,
+             "output_tokens": 16, "cache_read_tokens": 50, "thinking_tokens": 4},
+            {**base, "job_id": "new", "finished_at": t_b + 1, "usage_scope": "turn", "input_tokens": 20,
+             "output_tokens": 3, "thread_usage": {"input_tokens": 160, "output_tokens": 19}},
+            {**base, "job_id": "drop", "finished_at": t_b + 2, "usage_scope": "thread_total", "input_tokens": 2},
+            {**base, "job_id": "missing", "finished_at": t_b + 3},
+            {**base, "job_id": "gap", "finished_at": t_b + 4, "usage_scope": "thread_total", "input_tokens": 90},
+            {**base, "job_id": "fresh", "finished_at": t_b + 5, "thread_id": "different", "parent_job_id": "new",
+             "input_tokens": 4, "output_tokens": 1},
+        ]
+        (history / "jobs-202612.jsonl").write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)), "utf-8")
+        normalized, _, _ = load_metrics(history)
+        assert [row.get("input_tokens") for row in normalized] == [100, 40, 20, None, None, None, 4]
+        assert (normalized[1]["cache_read_tokens"], normalized[1]["thinking_tokens"]) == (10, 1)
+        assert normalized[1]["thread_usage"]["input_tokens"] == 140
+        window = build_report(normalized, [], {}, since_ts=t_b, now_ts=t_b + 10)["window_summary"]
+        assert (window["total_tokens"], window["usage_unknown_jobs"]) == (74, 3)
+        resume_dir = tmp / "resumes" / "after-gap"
+        resume_dir.mkdir(parents=True)
+        (resume_dir / "result.json").write_text(json.dumps({
+            **base, "started_at": t_b + 6, "finished_at": t_b + 7,
+            "usage_scope": "thread_total", "usage": {"input_tokens": 110},
+        }), "utf-8")
+        run_backfill(resume_dir.parent, None, history)
+        appended = json.loads((history / "jobs-202612.jsonl").read_text("utf-8").splitlines()[-1])
+        assert (appended["input_tokens"], appended["thread_usage"]) == (20, {"input_tokens": 110})
+        assert load_metrics(history)[0][-1]["input_tokens"] == 20
 
         jobs_fixture = [
             # Window A: 2 overlapping exec jobs for session-1 -> [0, 200] & [100, 300]:
@@ -2262,6 +2356,8 @@ def run_selftest() -> None:
         }), encoding="utf-8")
         (j1 / "result.json").write_text(json.dumps({
             "status": "completed", "duration_s": 50.0, "started_at": t_b - 50.0, "finished_at": t_b,
+            "usage": {"input_tokens": 12, "output_tokens": 4, "cache_read_tokens": 0, "thinking_tokens": 0,
+                      "cached_input_tokens": 6, "reasoning_output_tokens": 3},
         }), encoding="utf-8")
         (j1 / "events.jsonl").write_text(json.dumps({
             "type": "runner.phase", "attempt": 1, "phase": "gemini_running", "time": t_b - 50.0,
@@ -2270,7 +2366,10 @@ def run_selftest() -> None:
         cache_file = bf_cache_dir / "20261204-080000-222222.json"
         cache_file.write_text(json.dumps({
             "value": {"status": "completed", "duration_s": 80.0, "context": {"owner": "s1", "write": True}},
-            "changed": {"job_id": "20261204-080000-222222", "started_at": t_a - 80.0, "finished_at": t_a},
+            "changed": {"job_id": "20261204-080000-222222", "started_at": t_a - 80.0, "finished_at": t_a,
+                        "verification_version_reason": "after_timeout", "usage_scope": "turn", "thread_id": "cache-thread",
+                        "thread_usage": {"input_tokens": 52, "output_tokens": 12},
+                        "usage": {"input_tokens": 12, "output_tokens": 4, "cached_input_tokens": 6, "reasoning_output_tokens": 3}},
             "dropped": [],
         }), encoding="utf-8")
         bf_res = run_backfill(bf_jobs_dir, bf_cache_dir, bf_out_dir)
@@ -2279,6 +2378,19 @@ def run_selftest() -> None:
         by_id = {j["job_id"]: j for j in bf_jobs}
         assert by_id["20261205-090000-111111"]["source"] == "backfill"
         assert by_id["20261205-090000-111111"]["exec_duration_s"] == 50.0
+        original = by_id["20261205-090000-111111"]
+        assert (original["cache_read_tokens"], original["thinking_tokens"]) == (0, 0)
+        recovered = by_id["20261204-080000-222222"]
+        assert (recovered["cache_read_tokens"], recovered["thinking_tokens"], recovered["usage_scope"]) == (6, 3, "turn")
+        assert recovered["thread_usage"] == {"input_tokens": 52, "output_tokens": 12}
+        assert recovered["verification_version_reason"] == "after_timeout"
+        (j1 / "result.json").write_text(json.dumps({
+            "status": "failed", "commands_run": 3, "verification_version_reason": "before_git_error",
+            "usage": {"input_tokens": 12, "output_tokens": 4, "cached_input_tokens": 6, "reasoning_output_tokens": 3},
+        }), encoding="utf-8")
+        failed, _ = _build_record_from_job_dir(j1)
+        assert (failed["commands_run"], failed["cache_read_tokens"], failed["thinking_tokens"]) == (3, 6, 3)
+        assert failed["verification_version_reason"] == "before_git_error"
         # Cache-only record must NOT fabricate exec_duration_s or lock_wait_s
         assert by_id["20261204-080000-222222"]["source"] == "backfill"
         assert by_id["20261204-080000-222222"]["exec_duration_s"] is None

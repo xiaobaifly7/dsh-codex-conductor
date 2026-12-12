@@ -1,4 +1,15 @@
 import test from 'node:test';
+
+test('Q5 and T3 optional prompt sections retain defaults and keep mandatory instructions', async () => {
+  const { promptText } = await import('./index.mjs');
+  const source = '授权范围\n<!-- conductor:verify -->核验细则<!-- /conductor:verify -->\n<!-- conductor:writing -->写作细则<!-- /conductor:writing -->\n<!--hidden-->\n不可扩大范围';
+  assert.match(promptText(source), /核验细则[\s\S]*写作细则/);
+  assert.doesNotMatch(promptText(source, { verification: false }), /核验细则|hidden/);
+  assert.match(promptText(source, { verification: true }), /核验细则/);
+  assert.doesNotMatch(promptText(source, { writing: false }), /写作细则/);
+  assert.match(promptText(source, { writing: true }), /授权范围[\s\S]*写作细则[\s\S]*不可扩大范围/);
+  assert.match(promptText('<!-- conductor:verify -->不完整标记仍保留规则', { verification: false }), /仍保留规则/);
+});
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -353,6 +364,30 @@ test('products keeps runner reports and history within the session and caches ar
     }
     return { tools, hooks, sections, state: path.join(root, 'dsh-codex-conductor') };
   }
+
+  test('P5 pre-step does not enumerate host jobs without held notices', async context => {
+    let reads = 0;
+    const { hooks } = fixture(context, {}, undefined, { jobs: { list() { reads++; return []; } } });
+    await preStep(hooks, { agent: { id: 'none', session: { log: [] } }, messages: [] });
+    assert.equal(reads, 0);
+  });
+
+  test('T3 planner keeps writing rules for mixed work and drops them for code-only requests', context => {
+    const root = mkdtempSync(path.join(tmpdir(), 'planner-sections-'));
+    context.after(() => rmSync(root, { recursive: true, force: true }));
+    const plannerPromptFile = path.join(root, 'planner.md');
+    writeFileSync(plannerPromptFile, '常规规则\n<!-- conductor:writing -->专用写作规则<!-- /conductor:writing -->');
+    const { sections } = fixture(context, { plannerPromptFile });
+    const prompt = sections.find(section => section.name === 'codex-conductor:planner');
+    const render = (...messages) => prompt.text({ scope: { session: { log: messages.map(text =>
+      ({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })) } } });
+    assert.match(render('继续'), /专用写作规则/);
+    assert.match(render('写教程', '继续修改代码'), /专用写作规则/);
+    assert.match(render('重构代码并撰写 README'), /专用写作规则/);
+    assert.match(render('给 README 写部署说明'), /专用写作规则/);
+    assert.doesNotMatch(render('修复代码并运行单元测试'), /专用写作规则/);
+    assert.match(render('修复代码并运行单元测试'), /常规规则/);
+  });
 
   test('planner workflow permits evidence-backed direct review and retains mandatory verification', t => {
     const { sections } = fixture(t);

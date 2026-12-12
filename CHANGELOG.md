@@ -2,6 +2,57 @@
 
 [English](#english)
 
+`0.9.274` 派单、用量、恢复和总览优化
+
+- P1 总览按属主合并查询，每页最多 5,000 条。3,247 条作业一次取完，更长历史继续分页。
+- Q1 派单、批量派单和验收参数给出 JSON 数组示例，字符串误传时只纠错，不启动作业。
+- Q2 首次退回完整验收模板。同一会话、任务、报告和错误再次出现时，只列纠错项和未填字段。验收规则不变。
+- Q3 混合引擎和续接链按实际线程汇总，跨组只计一次最新可靠累计用量。保留原任务分组和用量未知标记。
+- Q4 没有可用 Gemini 账号时，即使设置固定并发上限，也不再提示还有空闲名额。
+- T1 规划按独立成果、依赖和写入范围拆单。相同交付和验收范围合为一单，减少重复指令。
+- U1 面板按实际执行和核验路由分别显示引擎、模型、推理档位与速度，历史任务以记录为准。
+- Q5 执行提示词可把独立核验专用要求放在 `conductor:verify` 注释对内。普通执行跳过该段，通用取证和只读要求仍然保留。
+- Q6 核验任务只展开一次必验项和报告自标缺口，沿用原编号，抽查覆盖其余内容。
+- R1 保留槽位的文件样本不变时也更新总数。相同的自动合并阻塞缩短提示，手动合并保留完整收尾办法。不会自动清理有改动的现场。
+- Q7 记录能归属到本次尝试的失败用量，实时台账和回填统一识别缓存及推理字段。缺失用量保持未知。
+- Q8 根据冷却和各额度窗口的已知恢复时间延后 DAG 调度及自动补验。热加载不继承旧路由的失败等待，保留在途和成功派单防重。未知恢复时间不猜测。
+- R2 热加载续接时，读取超时和确定未提交的请求留待下次重载核对。结果不明的请求保留防重标记，不直接重发。
+- P2 一次总览共享投影和工作区、槽位、合并状态及解冲突快照，下一次请求重新取数。
+- P3 补验扫描使用 `list --verification-scan`，只传判断所需状态、时间和关联字段。列表不完整时暂缓补派。
+- T2 明确自动核验、手动补派及暂停的优先级。证据按授权留存，报告引用可核对位置，明确禁止落盘时也不写证据目录。
+- T3 规划提示词可用 `conductor:writing` 注释对隔离写作要求。明确的纯代码任务跳过，混合任务和不确定场景保留。
+- U2 面板兼容 `autoVerify` 标量及分行对象，只编辑 `mode`，保留风险分级、抽样和注释。暂停时禁用该设置。
+- U3 面板和文档说明首次执行与重试共享任务总超时。达到共用上限或等待写锁时提示实际目标引擎。
+- P4 面板使用状态接口返回的设置，提示词和写作记录按文件变化刷新。保留手动刷新、自检和未保存草稿。
+- M1 两个重载等待测试改用受控时间推进，保留超时、等待和触发次数断言。
+- P5 没有暂存通知时跳过宿主任务枚举。执行锁定 Codex 时省去 Gemini 空闲名额查询。
+- Q9 仅在原提交、实际核验槽位和范围相符时记录可复用版本。缺少提交、工作树有改动或查询失败时记录原因，不放宽核验。
+- Q10 `gemini_write` 按次记录用量，覆盖重写、失败和草稿复用，面板注明部分未知。会话标识冲突的用量不计。跳过插件无法可靠归属的子代理、外部翻译和预热计费，未改外部服务。
+- Q11 失败单保留跨尝试已完成的命令数。未缩短执行时限或强制中止长任务，避免丢失有效工作。
+- Q12 从取得全部写锁开始单列准备阶段。按未验收上游统计锁等待占比并提示避免相同范围堆单。未放宽互斥或强制改派，旧事件无法精确回溯准备耗时。
+- R3 DAG 恢复查完整分页，列表不全时不据此判定作业缺失。总览及目的显示进度待确认，保留已有进度。
+- R4 面板显示上次加载前未完成的自检和当前暂存通知数量，不删除原记录、不重放消息。
+- P6 验收模板缓存只保留最近 64 条摘要。淘汰后重新展示完整模板，不淘汰用户停止和在途派单依据。
+- M3 删除三个未被引用的内部 DAG 查询函数。Node 测试按根目录文件名发现，包含 `test.mjs`。
+- M4 运行时、面板与配置校验共用自动核验模式和默认值，路由显示复用实际派单规则。未批量重写其他配置或迁移现有配置文件。
+- N1 只扣除有唯一归属证据且本单没有写入的并发改动。保留归属不明、自己越界和展示上限以外的越界记录，不自动改写验收结论。暂停核验时合并提示按执行报告验收。
+- N2 在派单和续接前核对测试所需的临时写入目录、`scope`、`writable_roots` 和回环监听限制。冲突时说明缺口，不自动放宽权限。
+- N3 Codex 续接按 `usage` 记录本轮增量，`thread_usage` 保存线程累计。`dispatch_stats` 在按时间筛选前换算旧记录，缺少可信基线时标为未知。
+- N4 只重算快照或核对改动归属的返工可开新线程，带原报告、证据位置和复核要求。保留原授权、验收条件与父单关联，回答阻塞问题和混合返工仍按原续接规则处理。
+- N5 大段命令输出按授权留存原始证据，只把相关行、计数和失败摘要带入上下文，保留命令退出码和禁止落盘限制。
+- N6 启动 runner 前核对任务书和验收引用的输入。对明确引用的忽略文件准备独立副本，其余缺失输入列出相对路径，退回规划方并释放未启动的槽位。
+- A1 交付归属（复审 1、2、3、4、13、14）对照开工时的 Git 状态和未截断的本轮变动记录。只改忽略规则、开工前已有的文件、未归属写入均不自动带入。获准修改的旧稿可照常提交。旧未跟踪文件原地保留，正常提交和空作业不再被这些旧文件拦住。`scope` 留空按 `cwd` 计算，可写根和新建链接不能扩大范围。
+- A1 合并（复审 5、6、7、8、9、15、16）逐笔核对待合入历史和解冲突索引，按可信源和主线的合并树扣除已有变更。核对与合并使用同一个提交。共享会话只认唯一归属且成功验收的提交，保留本单实际提交清单和观察到的分支头。
+- A1 原件保护（复审 10、11、12）取消共享硬链接和目录联接，按需复制被忽略的输入。仅交付有本轮新建证据的授权文件，不覆盖原件。解冲突失败不再全目录清理。保留历史分支和无法确认归属的文件。
+- A1 回执（复审 17）保留具体原因、总数和最多 50 个样本。重复提示收短，空作业不声称已保留提交，内部交付清单不进入模型回执。
+- A2 逐项确认绑定作业号、验收项或报告行，区分确认已满足与接受未满足。普通跟进消息不再作为确认依据，台账分开记录用户和规划端的决定。
+- A3 区分整体拒绝、部分拒绝和无末答过滤。保留有效报告的原始状态与实际命令数，标明未验收，不自动提交或通过。
+- A4 核验暂停时，复核报错、待收尾、下游和失败提示只提供当前可用的操作。证据要求不变。
+- A5 按报告验收的摘要、详情和回执统一标注核验暂停及记录人。独立核验仍显示核验人。
+- A6 DG1 保留分句边界，区分字段清单、输出统计、摘要和全文。旧内置规则在内存中适配，保留磁盘文件及自定义规则。
+- A7 新增可选 `verifyModel` 和 `verifyEffort`，仅用于实际由 Codex 执行的核验单。各项留空独立回退，不改变执行单、Gemini 和速度档设置。
+- M2 将配置、runner 接口、提示词、派单校验、作用域和风险判断、回执、收尾统计移出入口，保留入口导出和热加载行为。
+
 `0.9.273` 暂停核验
 - `verifyPaused` 默认关闭。开启后暂停自动核验、补派和手动核验，规划端按执行报告逐条验收。通过的报告记为 `report_accepted`，附注“未核验（核验已暂停）”。报告完整且无阻塞的 DAG 节点可以放行下游，未完成项、偏差和合并冲突仍须处理。
 
@@ -540,6 +591,19 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.274` Dispatch, accounting, recovery and workspace overview
+- Stage only evidenced changes within the original scope. Edits to existing untracked files remain deliverable. Preserve untouched inputs and unrelated files. Audit individual commits, merge resolutions and shared-job ownership, then merge the inspected SHA. Report the reason and total on subsequent attempts.
+- Tie acceptance to explicit job and item decisions. Preserve partial results and command counts when an executor declines a request. Distinguish report-based reviews during a pause and omit unavailable actions.
+- DG1 distinguishes summaries and field lists from raw output. Optional `verifyModel` and `verifyEffort` overrides apply only to Codex verification jobs.
+- Copy explicitly requested ignored files independently and report unavailable inputs before execution. Only confirmed new outputs may be delivered. Preserve originals and unrelated files during cleanup.
+- Scope checks exclude changes attributed to a single peer with supporting evidence. Dispatch checks temporary writes and loopback listeners against the effective permissions. Mechanical scope rechecks can start with a short evidence brief, and large command outputs stay in authorized evidence storage.
+- Resumed Codex jobs report per-turn deltas and retain cumulative thread counters. The statistics tool converts legacy totals before filtering by time and leaves uncertain deltas unknown.
+- The overview shares request-local snapshots, pages through full histories and marks incomplete results. Verification scans use a compact runner response. Review corrections and recurring merge blockers use shorter follow-ups.
+- Usage reports distinguish per-attempt and cumulative counters across retries and threads. Writing history includes known attempt costs. Failed jobs keep completed command counts. Lock timing excludes snapshot preparation for new jobs.
+- Reload recovery retains known unsent requests and avoids replaying ambiguous submissions. Verification reuse checks the actual slot. The pause switch still takes precedence over automatic, catch-up and manual verification.
+- The panel reflects effective routes and preserves nested verification settings. Unchanged prompt files and history no longer need a full transfer on every refresh. The entry module delegates to seven helpers while retaining the public API.
+- External translation, warm-up and subagent billing remain outside the available accounting data. No changes to account pools, routing defaults, task deadlines or lock ownership.
 
 `0.9.273` Pause verification
 - The optional `verifyPaused` switch suspends automatic, catch-up and manual verification. Planners still review execution reports. Report-only acceptance is recorded as `report_accepted` and marked unverified. Clean DAG nodes can advance while gaps, blockers and merge conflicts still require attention.

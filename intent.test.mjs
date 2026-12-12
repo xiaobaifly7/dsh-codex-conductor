@@ -13,9 +13,25 @@ import {
   computeIntentState,
   computeAllIntentStates,
   buildSessionIntents,
+  listSessionJobsAll,
   intentEchoLine,
 } from './intent.mjs';
 import { createAliases, handOver } from './handover.mjs';
+
+test('P1 overview shares one runner query across 3247 jobs and follows larger histories', async () => {
+  for (const size of [3247, 5001]) {
+    const calls = [];
+    const jobs = Array.from({ length: size }, (_, index) => ({ job_id: String(index) }));
+    const result = await listSessionJobsAll({ list: async ({ owner, also_owners, limit, offset }) => {
+      assert.equal(owner, 'session-a');
+      assert.deepEqual(also_owners, ['session-b']);
+      calls.push(offset);
+      return { jobs: jobs.slice(offset, offset + limit), eof: offset + limit >= size, next_offset: offset + limit };
+    } }, 'session-a', ['session-b'], undefined, true);
+    assert.deepEqual(calls, size > 5000 ? [0, 5000] : [0]);
+    assert.equal(result.length, size);
+  }
+});
 import { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview } from './purpose.mjs';
 import { createPanelApi, PANEL_PATH } from './panel.mjs';
 import { apply } from './index.mjs';
@@ -34,7 +50,7 @@ test('audit271: overview shares history without mixing owners', async (context) 
   writeFileSync(history, JSON.stringify({ session: owners[0], id: 'write', intent_id: 'I1', status: 'completed' }));
   let calls = 0, incomplete = false;
   const conductor = { async list(options) {
-    if (options.status) return { jobs: [] };
+    if (options.status) return { jobs: [], eof: true };
     calls++;
     if (options.also_owners && incomplete) return { eof: false, jobs: [] };
     if (![options.owner, ...(options.also_owners ?? [])].includes(owners[1])) return { eof: true, jobs: [] };
@@ -48,6 +64,70 @@ test('audit271: overview shares history without mixing owners', async (context) 
     assert.deepEqual(states, { 'session-first': 'done', 'session-second': 'running' });
     incomplete = true;
     calls = 0;
+  }
+});
+
+test('R3 incomplete runner history stays unconfirmed while complete empty and verified results remain distinct', async context => {
+  const root = makeTempDir();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const intentStore = createIntentStore(root);
+  intentStore.open('owner', { utterance: { u: 1, text: 'fixture' } });
+  const job = { job_id: 'done', status: 'completed', verification_status: 'verified', context: { owner: 'owner', intent_id: 'I1' } };
+  const options = { stateDirectory: root, dshHome: root, sessionId: 'owner', intentStore, includeJobIds: true };
+  const snapshot = list => buildSessionIntents({ ...options, conductor: { list } });
+  for (const list of [
+    async () => { throw new Error('offline'); },
+    async () => ({ status: 'failed', error_kind: 'bridge_error', jobs: [], eof: true }),
+    async () => ({ eof: true }),
+    async () => ({ jobs: [] }),
+    async () => ({ jobs: [job], eof: false, next_offset: 0 }),
+    async () => ({ jobs: [job], eof: true, total: 2 }),
+    async () => ({ jobs: [{ ...job, execution_status: 'unknown' }], eof: true }),
+    async () => ({ jobs: [{ ...job, context: { owner: 'foreign', intent_id: 'I1' } }], eof: true }),
+    undefined,
+  ]) {
+    const result = await snapshot(list);
+    assert.equal(result.intents[0].state, 'unknown');
+    assert.equal(result.intents[0].state_label, '待确认');
+    assert.match(result.intents[0].reason, /任务/);
+    assert.equal(result.runner_complete, false);
+  }
+  const partial = await snapshot(async ({ offset }) => {
+    if (offset) throw new Error('offline');
+    return { jobs: [job], eof: false, next_offset: 1 };
+  });
+  assert.equal(partial.intents[0].state, 'unknown');
+  assert.deepEqual(partial.job_ids_by_intent.I1, ['done']);
+  const verifying = await snapshot(async () => ({ jobs: [{ ...job, verification_status: 'unreviewed' }] }));
+  assert.equal(verifying.intents[0].state, 'verifying');
+  assert.match(verifying.intents[0].state_label, /待确认/);
+  assert.equal(verifying.runner_complete, false);
+  const empty = await snapshot(async () => ({ jobs: [], eof: true }));
+  assert.equal(empty.intents[0].state, 'queued');
+  assert.equal(empty.runner_complete, true);
+  assert.equal((await buildSessionIntents(options)).runner_complete, null);
+  assert.equal((await snapshot(async () => ({ jobs: [job], eof: true }))).intents[0].state, 'done');
+  assert.equal((await buildSessionIntents({ ...options, jobs: [] })).intents[0].state, 'queued');
+});
+
+test('R3 incomplete inherited runner lookup affects only the linked live intent', async context => {
+  const root = makeTempDir();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const intentStore = createIntentStore(root);
+  for (const index of [1, 2]) intentStore.open('source', { utterance: { u: index, text: `fixture ${index}` } });
+  intentStore.inherit('source', 'child', {
+    mode: 'derive', inheritedJobIds: ['original'], inheritedJobLinks: { original: 'I1' },
+    snapshotById: { I1: { state: 'running' } },
+  });
+  for (const failed of ['source', 'ids', null]) {
+    const result = await buildSessionIntents({
+      sessionId: 'child', stateDirectory: root, dshHome: root, intentStore,
+      conductor: { async list({ owner, job_ids }) {
+        if (owner === failed || (job_ids && failed === 'ids')) throw new Error('offline');
+        return { jobs: [], eof: true };
+      } },
+    });
+    assert.deepEqual(result.intents.map(item => item.state), [failed ? 'unknown' : 'running', 'queued']);
   }
 });
 

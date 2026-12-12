@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 const { writeJsonAtomic } = await import(new URL(`./handover.mjs${new URL(import.meta.url).search}`, import.meta.url));
-const { createIntentStore, buildSessionIntents, readStoreForUpdate, indexGeminiHistory, listSessionJobsAll } =
+const { createIntentStore, buildSessionIntents, readStoreForUpdate, indexGeminiHistory, listSessionJobsAll,
+  readWorktreeSnapshot, readIntentWorkspace, listRunnerJobs, INTENT_STATE_LABELS } =
   await import(new URL(`./intent.mjs${new URL(import.meta.url).search}`, import.meta.url));
 
 export const PURPOSE_MAX_CHARS = 18;
@@ -887,12 +888,30 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
   };
 }
 
-export function extractWaitingState(rows, { liveRunning = false, runningJobs = 0 } = {}) {
-  const activeQuestions = rows?.userQuestions?.val?.questions?.active;
-  const hasActiveQuestion = Array.isArray(activeQuestions) && activeQuestions.length > 0;
-  const goal = rows?.goal?.val?.current?.goal ?? null;
-  const goalPhase = typeof goal?.phase === 'string' ? goal.phase : null;
-  const openTurn = rows?.turnBoundary?.val?.openTurnStartSeq != null;
+function projectionFields(rows, fallbackQuestions) {
+  const goal = rows?.goal?.val?.current?.goal;
+  const questions = rows?.userQuestions?.val;
+  const active = questions?.questions?.active ?? questions?.active;
+  return {
+    title: typeof rows?.title?.val === 'string' ? rows.title.val : '',
+    cwd: rows?.workingDirectory?.val,
+    blank: rows?.sessionListMetadata?.val?.blank === true,
+    lastPromptAt: Number(rows?.sessionListMetadata?.val?.lastPromptAt) || 0,
+    activeQuestions: Array.isArray(active) ? active : fallbackQuestions?.() ?? [],
+    goalPhase: typeof goal?.phase === 'string' ? goal.phase : null,
+    goalObjective: typeof goal?.objective === 'string' ? goal.objective : null,
+    blockedReason: goal?.blockedReason?.message || goal?.blockedReason?.code,
+    openTurn: rows?.turnBoundary?.val?.openTurnStartSeq != null,
+  };
+}
+
+export function extractWaitingState(rows, options) {
+  return projectionWaitingState(projectionFields(rows), options);
+}
+
+function projectionWaitingState({ activeQuestions, goalPhase, goalObjective, blockedReason, openTurn },
+  { liveRunning = false, runningJobs = 0 } = {}) {
+  const hasActiveQuestion = activeQuestions.length > 0;
   const turnRunning = Boolean(liveRunning || openTurn);
   const isGoalBlocked = goalPhase === 'blocked' && !turnRunning && runningJobs === 0;
 
@@ -904,7 +923,7 @@ export function extractWaitingState(rows, { liveRunning = false, runningJobs = 0
     const chars = Array.from(String(text).replace(/\s+/g, ' ').trim());
     reason = chars.length > 48 ? `${chars.slice(0, 47).join('')}…` : chars.join('');
   } else if (isGoalBlocked) {
-    const msg = goal?.blockedReason?.message || goal?.blockedReason?.code || '目标阻塞，等待你处理';
+    const msg = blockedReason || '目标阻塞，等待你处理';
     const chars = Array.from(String(msg).replace(/\s+/g, ' ').trim());
     reason = chars.length > 48 ? `${chars.slice(0, 47).join('')}…` : chars.join('');
   }
@@ -913,7 +932,7 @@ export function extractWaitingState(rows, { liveRunning = false, runningJobs = 0
     waiting: hasActiveQuestion || isGoalBlocked,
     reason,
     goalPhase,
-    goalObjective: typeof goal?.objective === 'string' ? goal.objective : null,
+    goalObjective,
     turnRunning,
     hasActiveQuestion,
     isGoalBlocked,
@@ -949,7 +968,10 @@ function resolveDshHome({ dshHome, stateDirectory, ctx } = {}) {
   return '';
 }
 
-function loadProjcacheRows(sessionId, { header, projectionCache, projcacheDir } = {}) {
+function loadOverviewProjection(sessionId, { header, projectionCache, projcacheDir, diskProjection }) {
+  const readDisk = () => diskProjection ?? projectionFields(projcacheDir
+    ? readJsonFile(path.join(projcacheDir, `${sessionId}.json`), null)?.record?.rows
+    : null);
   if (projectionCache && header && typeof projectionCache.cachedSnapshot === 'function') {
     try {
       const snap = projectionCache.cachedSnapshot(header, [
@@ -958,21 +980,11 @@ function loadProjcacheRows(sessionId, { header, projectionCache, projcacheDir } 
       if (snap?.values && typeof snap.values === 'object') {
         const rows = {};
         for (const [k, v] of Object.entries(snap.values)) rows[k] = { val: v };
-        // cachedSnapshot returns wire view for userQuestions: { active, settled } instead of { questions: { active, settled } }
-        if (rows.userQuestions?.val && !rows.userQuestions.val.questions && Array.isArray(rows.userQuestions.val.active)) {
-          rows.userQuestions = { val: { questions: rows.userQuestions.val } };
-        }
-        return rows;
+        return projectionFields(rows, () => readDisk().activeQuestions);
       }
     } catch {}
   }
-  if (projcacheDir) {
-    const fp = path.join(projcacheDir, `${sessionId}.json`);
-    const parsed = readJsonFile(fp, null);
-    const rows = parsed?.record?.rows;
-    if (rows && typeof rows === 'object') return rows;
-  }
-  return null;
+  return readDisk();
 }
 
 function readHandoverLinks(stateDirectory, aliases) {
@@ -1057,14 +1069,12 @@ export async function buildWorkspaceOverview({
   };
 
   // Load stateDir worktree metadata
-  const sessionWorktreesRaw = readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-worktrees.json') : '', {});
-  const jobWorktreesRaw = readJsonFile(stateDirectory ? path.join(stateDirectory, 'job-worktrees.json') : '', { slots: {} });
-  const jobSlots = Object.values(jobWorktreesRaw?.slots && typeof jobWorktreesRaw.slots === 'object' ? jobWorktreesRaw.slots : {})
-    .filter((s) => s && typeof s === 'object');
+  const worktrees = readWorktreeSnapshot(stateDirectory);
+  const { jobSlots } = worktrees;
 
   const swBySession = new Map();
   const branchToSession = new Map();
-  for (const [key, entry] of Object.entries(sessionWorktreesRaw || {})) {
+  for (const [key, entry] of worktrees.sessionWorktrees) {
     const sep = key.indexOf('::');
     if (sep <= 0 || !entry || typeof entry !== 'object') continue;
     const sid = key.slice(0, sep);
@@ -1085,10 +1095,11 @@ export async function buildWorkspaceOverview({
   // Sync persisted merge_health with live job-worktrees.json slots
   const healthEntries = mergeHealthStore
     ? mergeHealthStore.syncFromJobWorktrees(jobSlots, resolveSlotSession)
-    : {};
+    : null;
 
   // Discover sessions: prefer live sessionQuery, supplement with projcache / purposes / worktrees
   const sessionHeaders = new Map();
+  const projections = new Map();
   const sessionQuery = ctx?.get?.('sessionQuery');
   if (sessionQuery && typeof sessionQuery.listSessions === 'function') {
     try {
@@ -1114,9 +1125,11 @@ export async function buildWorkspaceOverview({
         try { mtimeMs = statSync(fp).mtimeMs; } catch {}
         const parsed = readJsonFile(fp, null);
         const idObj = parsed?.record?.identity || {};
+        const projection = projectionFields(parsed?.record?.rows);
+        projections.set(sid, projection);
         sessionHeaders.set(sid, {
           id: sid,
-          cwd: idObj.cwd || parsed?.record?.rows?.workingDirectory?.val || '',
+          cwd: idObj.cwd || projection.cwd || '',
           createdAt: idObj.createdAt || mtimeMs,
           origin: parsed?.record?.rows?.subagent?.val?.identity ? 'subagent' : '',
           _mtimeMs: mtimeMs,
@@ -1145,21 +1158,14 @@ export async function buildWorkspaceOverview({
     }
   }
 
-  // Query running runner jobs (best-effort)
   const runningJobsByTip = new Map();
-  if (conductor && typeof conductor.list === 'function') {
-    try {
-      const page = await conductor.list({ status: 'running', limit: 200 }, signal);
-      if (Array.isArray(page?.jobs)) {
-        for (const job of page.jobs) {
-          const owner = job?.context?.owner;
-          if (typeof owner === 'string' && owner) {
-            const tip = latestTipOf(owner);
-            runningJobsByTip.set(tip, (runningJobsByTip.get(tip) ?? 0) + 1);
-          }
-        }
-      }
-    } catch {}
+  const running = conductor ? await listRunnerJobs(conductor, { status: 'running' }, signal) : { jobs: [], complete: null };
+  for (const job of running.jobs) {
+    const owner = job.context?.owner;
+    if (typeof owner === 'string' && owner) {
+      const tip = latestTipOf(owner);
+      runningJobsByTip.set(tip, (runningJobsByTip.get(tip) ?? 0) + 1);
+    }
   }
 
   // Group merge_health entries by latest tip sessionId
@@ -1234,23 +1240,32 @@ export async function buildWorkspaceOverview({
   }
   if (new Set(tipByOwner.values()).size > 1 && conductor?.list) {
     const owners = [...tipByOwner.keys()];
-    const jobs = await listSessionJobsAll(conductor, owners[0], owners.slice(1), signal, true).catch(() => null);
+    const jobs = await listSessionJobsAll(conductor, owners[0], owners.slice(1), signal, true);
     if (jobs?.every(job => tipByOwner.has(job?.context?.owner))) {
       for (const tip of tipByOwner.values()) jobsByTip.set(tip, []);
       for (const job of jobs) jobsByTip.get(tipByOwner.get(job.context.owner)).push(job);
     }
   }
-  let geminiHistory;
+  const predecessorTitles = new Map();
+  const projectionFor = id => {
+    const projection = loadOverviewProjection(id, {
+      header: sessionHeaders.get(id), projectionCache, projcacheDir, diskProjection: projections.get(id),
+    });
+    projections.delete(id);
+    if (forwardMap.has(id)) predecessorTitles.set(id, projection.title);
+    return projection;
+  };
+  let geminiHistory, workspaceSnapshot;
   const conversations = [];
   for (const sid of tipIds) {
     const header = sessionHeaders.get(sid) || { id: sid };
     const preds = predecessorsOf(sid);
     const chain = [sid, ...preds];
-    const rows = loadProjcacheRows(sid, { header, projectionCache, projcacheDir });
+    const projection = projectionFor(sid);
 
     const liveAgent = agents?.get?.(sid);
     const liveRunning = liveAgent?.status === 'running';
-    const runningJobs = runningJobsByTip.get(sid) ?? 0;
+    const runningJobs = runningJobsByTip.get(sid) ?? (running.complete === false ? null : 0);
 
     // Collect open/shared worktrees across handover chain (deduped by repo)
     const wtList = [];
@@ -1265,8 +1280,7 @@ export async function buildWorkspaceOverview({
     }
 
     // Determine blank / empty session filtering
-    const meta = rows?.sessionListMetadata?.val;
-    const isBlank = meta?.blank === true;
+    const isBlank = projection.blank;
     const recordedPurpose = (() => {
       for (const cid of chain) {
         const p = allPurposes?.[cid];
@@ -1284,17 +1298,17 @@ export async function buildWorkspaceOverview({
     const hasOpenWt = wtList.some((w) => w.status === 'open');
     const issues = [...(healthByTip.get(sid) ?? [])];
     const hasActionableIssues = issues.some((i) => i.status !== 'info' && i.status !== 'ok');
-    if (isBlank && !recordedPurpose && !recordedIntentsEntry && !hasOpenWt && runningJobs === 0 && !liveRunning && !hasActionableIssues) {
+    if (isBlank && !recordedPurpose && !recordedIntentsEntry && !hasOpenWt && !runningJobs && !liveRunning && !hasActionableIssues) {
       continue;
     }
 
     // Updated timestamp
-    const lastPromptAt = Number(meta?.lastPromptAt) || 0;
+    const lastPromptAt = projection.lastPromptAt;
     const purposeAt = Date.parse(recordedPurpose?.updatedAt || 0) || 0;
     const intentsAt = Date.parse(recordedIntentsEntry?.updatedAt || 0) || 0;
     const headerAt = Number(header.createdAt) || Number(header._mtimeMs) || 0;
     const updatedAt = Math.max(lastPromptAt, purposeAt, intentsAt, headerAt);
-    if (cutoffMs && updatedAt > 0 && updatedAt < cutoffMs && runningJobs === 0 && !liveRunning && !hasOpenWt && !hasActionableIssues) {
+    if (cutoffMs && updatedAt > 0 && updatedAt < cutoffMs && !runningJobs && !liveRunning && !hasOpenWt && !hasActionableIssues) {
       continue;
     }
 
@@ -1340,7 +1354,7 @@ export async function buildWorkspaceOverview({
     }
 
     // Waiting / running / done / handed_over / idle
-    const waitInfo = extractWaitingState(rows, { liveRunning, runningJobs });
+    const waitInfo = projectionWaitingState(projection, { liveRunning, runningJobs });
     const isOrphanHandedOver = forwardMap.has(sid);
     let status = 'idle';
     if (waitInfo.waiting) status = 'waiting';
@@ -1349,7 +1363,7 @@ export async function buildWorkspaceOverview({
     else if (isOrphanHandedOver) status = 'handed_over';
 
     // Purpose priority: 1) codex_purpose, 2) DSH Goal objective, 3) title without [交接←...] prefix
-    const rawTitle = typeof rows?.title?.val === 'string' ? rows.title.val : '';
+    const rawTitle = projection.title;
     let purpose = '';
     let purposeSource = 'fallback';
     if (recordedPurpose?.purpose) {
@@ -1369,8 +1383,7 @@ export async function buildWorkspaceOverview({
         purposeSource = 'title';
       } else {
         for (const pid of preds) {
-          const pRows = loadProjcacheRows(pid, { header: sessionHeaders.get(pid), projectionCache, projcacheDir });
-          const pTitle = stripHandoverPrefix(pRows?.title?.val || '');
+          const pTitle = stripHandoverPrefix(predecessorTitles.get(pid) ?? projectionFor(pid).title);
           if (pTitle) {
             purpose = pTitle;
             purposeSource = 'title';
@@ -1382,7 +1395,7 @@ export async function buildWorkspaceOverview({
     if (!purpose) purpose = '未命名对话';
 
     // Project grouping: git root (from worktree repo, recorded project, or cwd) else cwd
-    const rawCwd = normPath(rows?.workingDirectory?.val || header.cwd || recordedPurpose?.project || '');
+    const rawCwd = normPath(projection.cwd || header.cwd || recordedPurpose?.project || '');
     const openWtRepo = wtList.find((w) => w.repo)?.repo;
     let project = '';
     let isGit = false;
@@ -1433,6 +1446,7 @@ export async function buildWorkspaceOverview({
     const resolvedParentId = rawParentId ? latestTipOf(rawParentId) : null;
     const parentId = resolvedParentId && resolvedParentId !== sid ? resolvedParentId : null;
 
+    let runnerComplete = running.complete;
     let intentsSummary = [];
     if (recordedIntentsEntry) {
       try {
@@ -1444,7 +1458,8 @@ export async function buildWorkspaceOverview({
           stateDirectory,
           intentStore,
           intentSnapshot: allIntents,
-          mergeHealthStore,
+          workspaceSnapshot: workspaceSnapshot ??= readIntentWorkspace(stateDirectory, { worktrees, healthEntries }),
+          activeQuestions: projection.activeQuestions,
           aliases: { predecessors: predecessorsOf },
           jobs: jobsByTip.get(sid),
           geminiHistory: geminiHistory ??= indexGeminiHistory(stateDirectory),
@@ -1456,6 +1471,7 @@ export async function buildWorkspaceOverview({
           signal,
           ...(isCommitInBranchFn ? { isCommitInBranchFn } : {}),
         });
+        if (snapshot.runner_complete === false) runnerComplete = false;
         intentsSummary = snapshot.intents.map(({ id, tag, state, state_label, updated_at, reason, warnings }) => ({
           id,
           tag,
@@ -1465,16 +1481,21 @@ export async function buildWorkspaceOverview({
           ...(reason ? { reason } : {}),
           ...(Array.isArray(warnings) && warnings.length ? { warnings } : {}),
         }));
-      } catch {}
+      } catch {
+        signal?.throwIfAborted();
+      }
     }
 
+    if (runnerComplete === false && (status === 'idle' || status === 'done')) status = 'unknown';
     conversations.push({
       session_id: sid,
       purpose,
       purpose_source: purposeSource,
       title: rawTitle || purpose,
       status,
-      running_jobs: runningJobs,
+      ...(status === 'unknown' ? { status_label: INTENT_STATE_LABELS.unknown } : {}),
+      runner_complete: runnerComplete,
+      running_jobs: running.complete ? runningJobs : null,
       turn_running: waitInfo.turnRunning,
       waiting_reason: waitInfo.waiting ? waitInfo.reason : null,
       goal_phase: waitInfo.goalPhase,
@@ -1509,7 +1530,7 @@ export async function buildWorkspaceOverview({
     group.conversations.push(conv);
   }
 
-  const statusRank = { waiting: 0, running: 1, idle: 2, done: 3, handed_over: 4 };
+  const statusRank = { waiting: 0, running: 1, unknown: 2, idle: 3, done: 4, handed_over: 5 };
   const compareConv = (a, b) => {
     const ha = HEALTH_SEVERITY[a.merge_health.status] ?? 0;
     const hb = HEALTH_SEVERITY[b.merge_health.status] ?? 0;

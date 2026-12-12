@@ -36,6 +36,7 @@ export const INTENT_STATE_LABELS = Object.freeze({
   reworking: '返工中',
   running: '执行中',
   verifying: '核验中',
+  unknown: '待确认',
   queued: '排队',
   ready_to_merge: '待合并',
   done: '完成',
@@ -1681,7 +1682,12 @@ export function computeIntentState(intent, facts = {}) {
       ...(Array.isArray(issue.files) && issue.files.length ? { files: issue.files } : {}),
       ...(issue.job_id ? { job_id: issue.job_id } : {}),
     }));
-  const attachWarnings = (res) => (warnings.length ? { ...res, warnings } : res);
+  const attachWarnings = (res) => {
+    if (facts.runnerComplete === false && !['unknown', 'dropped'].includes(res.state)) {
+      res.state_label += '（任务列表待确认）';
+    }
+    return warnings.length ? { ...res, warnings } : res;
+  };
 
   // 1. dropped (作废)
   if (intent?.lifecycle === 'dropped') {
@@ -1734,6 +1740,16 @@ export function computeIntentState(intent, facts = {}) {
         : '等待你确认或回复';
     }
     return attachWarnings({ state: 'waiting_user', state_label: INTENT_STATE_LABELS.waiting_user, reason, job_counts });
+  }
+
+  const hasKnownActivity = runningExecCount || verifyingCount || activeMergeIssues.length || plannerPending || hasAutoResolveResolving;
+  const hasUnknownJob = jobs.some(job =>
+    !['running', 'completed', 'failed', 'cancelled'].includes(jobExecStatus(job)) ||
+    ['bridge_error', 'unknown_job', 'invalid_record'].includes(job.error_kind));
+  if (hasUnknownJob || (facts.runnerComplete === false && !hasKnownActivity)) {
+    return attachWarnings({
+      state: 'unknown', state_label: INTENT_STATE_LABELS.unknown, reason: '后台任务查询结果不完整，状态待确认', job_counts,
+    });
   }
 
   // 3. blocked (受阻)
@@ -1807,7 +1823,7 @@ export function computeIntentState(intent, facts = {}) {
   }
   if (activeLineageCount === 0) {
     const inherited = cloneInheritedState(intent?.inherited_state);
-    if (inherited && Object.hasOwn(INTENT_STATE_LABELS, inherited.state) && inherited.state !== 'dropped') {
+    if (inherited && Object.hasOwn(INTENT_STATE_LABELS, inherited.state) && !['dropped', 'unknown'].includes(inherited.state)) {
       return attachWarnings({
         state: inherited.state,
         state_label: INTENT_STATE_LABELS[inherited.state],
@@ -2050,24 +2066,39 @@ function loadActiveQuestions(sessionId, { ctx, stateDirectory, dshHome } = {}) {
   return [];
 }
 
-export async function listSessionJobsAll(conductor, sessionId, predecessors, signal, requireComplete = false) {
-  if (!conductor || typeof conductor.list !== 'function') return [];
-  const all = [];
+export async function listRunnerJobs(conductor, filters, signal) {
+  const jobs = [];
+  if (typeof conductor?.list !== 'function') return { jobs, complete: false };
   let offset = 0;
-  for (let pageNo = 0; pageNo < 5; pageNo++) {
-    const page = await conductor.list({
-      owner: sessionId,
-      ...(predecessors.length ? { also_owners: predecessors } : {}),
-      limit: 200,
-      offset,
-    }, signal);
-    const batch = Array.isArray(page?.jobs) ? page.jobs : [];
-    all.push(...batch);
-    if (page?.eof === true && Array.isArray(page.jobs)) return all;
-    if (page?.eof !== false || !Number.isFinite(page?.next_offset) || batch.length === 0) break;
+  for (;;) {
+    signal?.throwIfAborted();
+    let page;
+    try {
+      page = await conductor.list({ ...filters, limit: 5000, offset }, signal);
+    } catch {
+      signal?.throwIfAborted();
+      break;
+    }
+    if (!Array.isArray(page?.jobs) || (page.status != null && page.status !== 'completed') || page.error_kind ||
+        (page.offset != null && page.offset !== offset) || page.jobs.some(job => !job?.job_id)) break;
+    jobs.push(...page.jobs);
+    if (page.eof === true) return { jobs, complete: page.total == null || page.total === jobs.length };
+    if (page.eof !== false || !page.jobs.length || page.next_offset !== offset + page.jobs.length) break;
     offset = page.next_offset;
   }
-  return requireComplete ? null : all;
+  return { jobs, complete: false };
+}
+
+function readSessionJobs(conductor, sessionId, predecessors, signal) {
+  return listRunnerJobs(conductor, {
+    owner: sessionId,
+    ...(predecessors.length ? { also_owners: predecessors } : {}),
+  }, signal);
+}
+
+export async function listSessionJobsAll(conductor, sessionId, predecessors, signal, requireComplete = false) {
+  const { jobs, complete } = await readSessionJobs(conductor, sessionId, predecessors, signal);
+  return requireComplete && !complete ? null : jobs;
 }
 
 export function indexGeminiHistory(stateDirectory) {
@@ -2106,23 +2137,19 @@ function latestUpdatedAtIso(intent, jobs) {
 }
 
 async function listInheritedJobs(conductor, inheritedFrom, predecessors, inheritedJobIdSet, existingJobs, jobLinks, signal) {
-  if (!conductor || typeof conductor.list !== 'function' || !inheritedJobIdSet.size) return [];
   const existingJobIds = new Set(existingJobs.map((job) => job?.job_id).filter(Boolean));
   const missing = [...inheritedJobIdSet].filter((id) => !existingJobIds.has(id));
-  const candidates = [...existingJobs];
-  if (missing.length) {
-    try {
-      const page = await conductor.list({ job_ids: missing, limit: Math.max(200, missing.length) }, signal);
-      if (Array.isArray(page?.jobs)) candidates.push(...page.jobs);
-    } catch {}
-  }
+  const byId = missing.length ? await listRunnerJobs(conductor, { job_ids: missing }, signal) : { jobs: [], complete: true };
   // A retry can appear after every inherited ID was found, so always inspect the source chain.
-  try {
-    candidates.push(...await listSessionJobsAll(conductor, inheritedFrom, predecessors, signal));
-  } catch {}
+  const source = await readSessionJobs(conductor, inheritedFrom, predecessors, signal);
+  const candidates = [...existingJobs, ...byId.jobs, ...source.jobs];
   const owners = new Set([inheritedFrom, ...predecessors]);
   const selected = new Map(candidates.filter(job => job?.job_id && inheritedJobIdSet.has(job.job_id))
     .map(job => [job.job_id, job]));
+  const incompleteIntents = new Set();
+  for (const id of inheritedJobIdSet) {
+    if (!source.complete || (!byId.complete && !selected.has(id))) incompleteIntents.add(jobLinks[id]);
+  }
   let added;
   do {
     added = false;
@@ -2139,7 +2166,7 @@ async function listInheritedJobs(conductor, inheritedFrom, predecessors, inherit
       added = true;
     }
   } while (added);
-  return [...selected.values()].filter(job => !existingJobIds.has(job.job_id));
+  return { jobs: [...selected.values()].filter(job => !existingJobIds.has(job.job_id)), incompleteIntents };
 }
 
 export function formatInheritedIntentsSection(intents, { mode = 'handover', fallbackNotice = '' } = {}) {
@@ -2183,6 +2210,31 @@ export function formatInheritedIntentsSection(intents, { mode = 'handover', fall
  * Builds the API/tool response for a session's intents, aggregating jobs, merge health,
  * worktree commits, and user questions across the handover chain.
  */
+export function readWorktreeSnapshot(stateDirectory) {
+  const worktrees = readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-worktrees.json') : '', {});
+  const slots = readJsonFile(stateDirectory ? path.join(stateDirectory, 'job-worktrees.json') : '', {})?.slots;
+  return {
+    sessionWorktrees: Object.entries(worktrees || {}),
+    jobSlots: Object.values(slots && typeof slots === 'object' ? slots : {}).filter(slot => slot && typeof slot === 'object'),
+  };
+}
+
+export function readIntentWorkspace(stateDirectory, { worktrees, healthEntries, mergeHealthStore, autoResolveStore } = {}) {
+  const health = healthEntries ?? (mergeHealthStore
+    ? mergeHealthStore.all()
+    : readJsonFile(stateDirectory ? path.join(stateDirectory, 'merge-health.json') : '', {})?.entries);
+  const autoResolveData = autoResolveStore
+    ? autoResolveStore.all()
+    : readJsonFile(stateDirectory ? path.join(stateDirectory, 'intent-autoresolve.json') : '', {});
+  const closed = autoResolveData?.closed_contradiction_jobs;
+  return {
+    ...(worktrees ?? readWorktreeSnapshot(stateDirectory)),
+    healthEntries: Object.values(health || {}),
+    autoResolveEntries: Object.values(autoResolveData?.entries || {}),
+    closedContradictionJobIds: new Set(Object.keys(closed && typeof closed === 'object' ? closed : {})),
+  };
+}
+
 export async function buildSessionIntents({
   sessionId,
   stateDirectory = '',
@@ -2196,6 +2248,7 @@ export async function buildSessionIntents({
   signal = undefined,
   jobs: providedJobs = null,
   intentSnapshot = null,
+  workspaceSnapshot = null,
   geminiHistory = null,
   activeQuestions: providedQuestions = null,
   activeGeminiWrites = null,
@@ -2230,15 +2283,18 @@ export async function buildSessionIntents({
       : [],
   );
 
-  let jobs = Array.isArray(providedJobs) ? [...providedJobs] : [];
+  let jobs = Array.isArray(providedJobs) ? providedJobs : [];
+  let runnerComplete = Array.isArray(providedJobs) ? true : null;
+  let incompleteIntents;
   if (!Array.isArray(providedJobs) && conductor) {
-    try {
-      jobs = await listSessionJobsAll(conductor, sessionId, predecessors, signal);
-    } catch {}
+    const historyResult = await readSessionJobs(conductor, sessionId, predecessors, signal);
+    jobs = historyResult.jobs.filter(job => chainSet.has(job.context?.owner));
+    runnerComplete = historyResult.complete && jobs.length === historyResult.jobs.length;
     if (isDerivedInheritance && inheritedJobIdSet.size > 0) {
       const inheritedPredecessors = readHandoverPredecessors(resolved.inherited_from, stateDirectory, aliases);
-      const inheritedJobs = await listInheritedJobs(conductor, resolved.inherited_from, inheritedPredecessors, inheritedJobIdSet, jobs, resolved.job_links, signal);
-      if (inheritedJobs.length) jobs.push(...inheritedJobs);
+      const inherited = await listInheritedJobs(conductor, resolved.inherited_from, inheritedPredecessors, inheritedJobIdSet, jobs, resolved.job_links, signal);
+      jobs.push(...inherited.jobs);
+      incompleteIntents = inherited.incompleteIntents;
     }
   }
 
@@ -2358,10 +2414,11 @@ export async function buildSessionIntents({
   }
 
   // Worktrees & merge health across the handover chain
-  const sessionWorktreesRaw = readJsonFile(stateDirectory ? path.join(stateDirectory, 'session-worktrees.json') : '', {});
+  const { sessionWorktrees, jobSlots, healthEntries, autoResolveEntries, closedContradictionJobIds } = workspaceSnapshot ??
+    readIntentWorkspace(stateDirectory, { mergeHealthStore, autoResolveStore });
   const wtByRepo = new Map();
   const inheritedWtByRepo = new Map();
-  for (const [key, entry] of Object.entries(sessionWorktreesRaw || {})) {
+  for (const [key, entry] of sessionWorktrees) {
     const sep = key.indexOf('::');
     if (sep <= 0 || !entry || typeof entry !== 'object') continue;
     const sid = key.slice(0, sep);
@@ -2373,14 +2430,6 @@ export async function buildSessionIntents({
       if (!inheritedWtByRepo.has(rk)) inheritedWtByRepo.set(rk, entry);
     }
   }
-
-  const healthEntries = mergeHealthStore
-    ? Object.values(mergeHealthStore.all() || {})
-    : Object.values(readJsonFile(stateDirectory ? path.join(stateDirectory, 'merge-health.json') : '', { entries: {} })?.entries || {});
-
-  const jobWorktreesRaw = readJsonFile(stateDirectory ? path.join(stateDirectory, 'job-worktrees.json') : '', { slots: {} });
-  const jobSlots = Object.values(jobWorktreesRaw?.slots && typeof jobWorktreesRaw.slots === 'object' ? jobWorktreesRaw.slots : {})
-    .filter((s) => s && typeof s === 'object');
 
   const mergeIssuesByIntent = new Map();
   const convIssuesByRepo = new Map();
@@ -2452,15 +2501,6 @@ export async function buildSessionIntents({
       pushMergeIssue(iid, { status: mapped, reason, message: detail || null, files, repo: slot.repo, job_id: slot.job_id ?? null });
     }
   }
-
-  const autoResolveData = autoResolveStore
-    ? (autoResolveStore.all() || { entries: {}, closed_contradiction_jobs: {} })
-    : readJsonFile(stateDirectory ? path.join(stateDirectory, 'intent-autoresolve.json') : '', { entries: {}, closed_contradiction_jobs: {} });
-  const closedContradictionJobIds = new Set(
-    Object.keys(autoResolveData?.closed_contradiction_jobs && typeof autoResolveData.closed_contradiction_jobs === 'object'
-      ? autoResolveData.closed_contradiction_jobs
-      : {}),
-  );
 
   // Check intent branches & commit ancestry for each intent's passing write jobs
   const gitCache = new Map();
@@ -2555,7 +2595,6 @@ export async function buildSessionIntents({
     }
   }
 
-  const autoResolveEntries = Object.values(autoResolveData?.entries || {});
   const autoResolveByIntent = new Map();
   for (const entry of autoResolveEntries) {
     if (!entry || typeof entry !== 'object' || !entry.conflicts) continue;
@@ -2716,6 +2755,7 @@ export async function buildSessionIntents({
     const hasBranchAhead = intentBranchAheadByIntent.has(intent.id);
     factsByIntent.set(intent.id, {
       jobs: iJobs,
+      runnerComplete: runnerComplete && !incompleteIntents?.has(intent.id),
       closedContradictionJobIds,
       ...(hasBranchAhead ? { intentBranchAhead: intentBranchAheadByIntent.get(intent.id) } : {}),
       unmergedCommits: unmergedByIntent.get(intent.id) ?? 0,
@@ -2730,6 +2770,8 @@ export async function buildSessionIntents({
 
   const result = {
     session_id: sessionId,
+    runner_complete: incompleteIntents?.size || [...computed.values()].some(item => item.state === 'unknown')
+      ? false : runnerComplete,
     intents: intents.map((intent) => {
       const iJobs = jobsByIntent.get(intent.id) ?? [];
       const c = computed.get(intent.id) ?? {

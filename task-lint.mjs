@@ -467,6 +467,120 @@ function sanitizeClauseForIntent(text) {
     .replace(INLINE_PATH, '<PATH>');
 }
 
+const TEMP_VARIABLE = /^(?:%(?:TEMP|TMP)%|\$env:(?:TEMP|TMP)\b)/iu;
+const TEMP_FOLDER = /(?:^|[\\/])(?:temp|tmp|\.tmp)(?:[\\/]|$)/iu;
+const TEMP_LABEL = /(?:Windows\s*)?(?:本地|系统)?临时(?:目录|文件夹)/iu;
+const LOOPBACK = /127\.0\.0\.1\b|\[?::1\b\]?|\blocalhost\b|\bloopback\b|回环|本地\s*(?:(?:临时|HTTP[S]?|TCP|UDP)\s*)?(?:端口|服务)/iu;
+const OPEN_LISTENER = /监听|绑定|(?:启动|开启|开设|打开|运行|搭建|拉起|开)[^，。；]{0,18}(?:端口|服务)|\b(?:bind|listen|(?:start|launch|open)\b.{0,24}\b(?:server|port|service))\b/iu;
+const PROHIBITED = /(?:禁止|不得|严禁|不能|不许|不可|不要|请勿|不允许|未授权|不准|禁用)\s*(?:任何|所有|一切|使用|进行)?\s*/u;
+const NO_NETWORK = /^(?:网络(?:访问|连接|通信)?$|联网|监听|回环|loopback|(?:开(?:启)?|打开|绑定|启动|拉起|运行)\s*(?:任何|本地|回环|临时|loopback|TCP|UDP|HTTP[S]?|\s)*(?:端口|服务|127\.0\.0\.1|localhost|\[?::1))/iu;
+const NO_TEMP_WRITES = /^(?:全程|严格|完全)?只读$|^(?:禁止|不得|不允许|严禁)(?:写入|修改|创建)(?:任何)?文件$|^(?:不写|不改动)任何文件$/u;
+const ONLY_PROJECT = /(?:只|仅)(?:允许|能)?(?:在)?(?:写入?|修改|改动)?(?:当前)?(?:项目|仓库|工作区|任务目录|cwd)(?:内|下)|(?:禁止|不得|不允许)(?:在|写入)(?:项目|仓库|工作区|任务目录|cwd)外(?:写|创建|生成|$)/iu;
+
+function* resourceClauses(text) {
+  if (!text || /^\s*原(?:验收第\s*\d+\s*条|报告第\s*\d+\s*行)（/u.test(text)) return;
+  for (const line of maskNonProseLines(text).proseLines) {
+    if (/^\s*(?:>|原任务(?:正文|摘要)|原验收标准|【?(?:来源材料|原文|引文|内联素材|待审材料原文)[】：:])/u.test(line)) continue;
+    const prose = line.replace(/“[^”]*”|「[^」]*」|『[^』]*』|["'`][^"'`]*(?:监听|启动|写入|绑定)[^"'`]*["'`]/gu, '')
+      .replace(/(?:禁止|不得)(?:联网|网络访问)[，,]\s*(?:仅)?允许(?:本地)?(?:回环|loopback|localhost)/giu, '');
+    for (const sentence of prose.split(/[。！？!?]|\.\s+/u)) {
+      if (/(?:反例|示例|例如|举例|仅供参考|假设|若需|如需|如果需要|for example|e\.g\.)/iu.test(sentence)) continue;
+      for (const part of sentence.split(/[，,；;]/u)) {
+        const clause = part.trim().replace(/^(?:[-*+]|\d+[.)、])\s*/u, '');
+        if (!clause || /(?:是否|没有要求|无需实际|模拟监听|仅作为测试输入|写入权限)/u.test(clause)) continue;
+        yield clause;
+      }
+    }
+  }
+}
+
+function* temporaryOutputs(clause) {
+  if (/\bpytest\b/iu.test(clause)) {
+    const base = /(?:^|\s)--basetemp(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s`"']+))/u.exec(clause);
+    if (base) yield base[1] ?? base[2] ?? base[3];
+  }
+  const targets = /(?:Windows\s*)?(?:本地|系统)?临时(?:目录|文件夹)|[`"']([^`"']+)[`"']|(?:%(?:TEMP|TMP)%|\$env:(?:TEMP|TMP)\b|[a-z]:[\\/]|\/mnt\/[a-z]\/)[^\s`"',，。；;、\p{Script=Han}]*/giu;
+  for (const match of clause.matchAll(targets)) {
+    const target = match[1] ?? match[0];
+    const label = TEMP_LABEL.test(target);
+    const before = clause.slice(0, match.index).trimEnd();
+    const after = clause.slice(match.index + match[0].length);
+    const prefix = before.replace(/(?:Windows\s*)?(?:本地|系统)?临时(?:目录|文件夹)[：:]?$/iu, '');
+    if (prefix === before && !label && !TEMP_VARIABLE.test(target) && !TEMP_FOLDER.test(target)) continue;
+    const destination = /(?:写[入到至进]?|新建|创建|保存到|保存至|输出到|输出至|放到|放在|落盘到|write to|save to)\s*$/iu.test(prefix);
+    const createInside = /^\s*(?:中|里|下|内)?\s*(?:写入|写出|写文件|创建|新建|生成|保存|落盘)(?!的)/u.test(after);
+    if (!destination && !createInside) continue;
+    if (label && /^[：:]?\s*(?:[`"']|[a-z]:[\\/]|\/mnt\/|%|\$env:)/iu.test(after)) continue;
+    yield label ? '' : target;
+  }
+}
+
+function temporaryConflict(output, args, context, restrictions) {
+  const cwd = context.cwd ?? args.cwd;
+  const hostAccess = (context.hostAccess ?? args.host_access ?? context.defaultHostAccess) === true;
+  if (args.write === false) return '临时目录写入与 write=false 冲突。改用无需写入的检查，或先确认用户授权的具体写入目录。';
+  if (restrictions.noTemp) return '临时文件写入与正文只读或禁止写临时目录的约束冲突。请改用无需写入的检查或核实授权。';
+  if ((!output || TEMP_VARIABLE.test(output)) && !context.windowsTemp) {
+    if (hostAccess && !args.scope?.length && !restrictions.onlyProject) return;
+    return `请指明临时目录的实际路径，以核对 scope${hostAccess ? '' : ' 和 cwd 外的 writable_roots'}，或改用已授权的项目内子目录。`;
+  }
+  const resolve = file => {
+    const expanded = context.windowsTemp ? file.replace(TEMP_VARIABLE, () => context.windowsTemp) : file;
+    return normPath(/^(?:[a-z]:[\\/]|\/)/iu.test(expanded) ? expanded : `${cwd}/${expanded}`);
+  };
+  const target = resolve(output || context.windowsTemp);
+  if (restrictions.forbiddenPaths.some(root => under(target, resolve(root)))) return '临时文件目标位于正文禁止写入的目录。请改用已授权的临时子目录。';
+  const outside = !under(target, normPath(cwd));
+  if (outside && restrictions.onlyProject) return '临时目录在项目外，与正文仅允许项目内写入的约束冲突。请改用已授权的项目内子目录。';
+  const covered = roots => roots?.some(root => under(target, resolve(root)));
+  const missing = [];
+  if (args.scope?.length && !covered(args.scope)) missing.push('scope');
+  if (outside && !hostAccess && !covered(args.writable_roots)) missing.push('writable_roots');
+  if (missing.length) {
+    return `临时目录未被 ${missing.join(' 和 ')} 覆盖。请改用已授权的项目内子目录，或按已有授权补齐具体目录，指定 scope 时也须覆盖该目录。`;
+  }
+}
+
+export function localResourceContradictions(args, context = {}) {
+  if (context.verificationOf || args.verificationOf) return [];
+  const acceptance = (args.acceptance ?? []).filter((_, index) => !args.expect_blocked?.includes(index + 1));
+  const outputs = new Set((args.required_writes ?? []).filter(file => TEMP_VARIABLE.test(file) || TEMP_FOLDER.test(file)));
+  const restrictions = { noTemp: false, forbiddenPaths: [], onlyProject: false, noListener: context.loopbackAllowed === false };
+  let listener = false;
+  for (const text of [args.task, ...acceptance]) {
+    for (const clause of resourceClauses(text)) {
+      const ban = PROHIBITED.exec(clause);
+      const denied = ban ? clause.slice(ban.index + ban[0].length) : '';
+      if (NO_TEMP_WRITES.test(clause)) restrictions.noTemp = true;
+      if (denied) {
+        for (const target of temporaryOutputs(denied)) {
+          if (target) restrictions.forbiddenPaths.push(target);
+          else restrictions.noTemp = true;
+        }
+      }
+      if (ONLY_PROJECT.test(clause)) restrictions.onlyProject = true;
+      if ((NO_NETWORK.test(denied) || /\b(?:no|never|do not|must not)\s+(?:network|listen|bind|open ports|start (?:a )?(?:local )?server)\b/iu.test(clause))
+          && !/(?:回环|loopback|localhost).{0,4}除外/iu.test(clause)) restrictions.noListener = true;
+      const positive = stripNegatedClauses(ban ? clause.slice(0, ban.index) : clause)
+        .split(/(?:允许|可以|可选|不启动|不开启|不监听|不绑定|不运行|无需|不需要)/u, 1)[0];
+      if (LOOPBACK.test(positive) && OPEN_LISTENER.test(positive)) listener = true;
+      for (const output of temporaryOutputs(positive)) outputs.add(output);
+    }
+  }
+  const errors = [];
+  for (const output of outputs) {
+    const message = temporaryConflict(output, args, context, restrictions);
+    if (message) {
+      errors.push(message);
+      break;
+    }
+  }
+  if (listener && restrictions.noListener) {
+    errors.push('本地回环监听与授权或禁令冲突。请改用不监听端口的模拟测试，或先确认仅限本地回环的测试授权并修正约束。');
+  }
+  return errors;
+}
+
 function buildLineStarts(text) {
   const starts = [0];
   for (let i = 0; i < text.length; i++) {

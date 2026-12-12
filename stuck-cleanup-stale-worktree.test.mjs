@@ -110,6 +110,34 @@ test('cancel also settles a cleanup-confirmed failure without reporting cancella
   assert.match(result.next, /保留[\s\S]*收尾/);
 });
 
+test('R1 repeated slot blockers keep a short reason until the count or ownership changes', async () => {
+  const { slotBlockerMessage } = await import('./worktree.mjs');
+  const slot = { slot_id: 'S1', status: 'retained', retained_reason: 'dirty', path: '/tmp/project', retained_detail: { count: 17 } };
+  const recent = new Map();
+  const line = (owner, delivered = true) => slotBlockerMessage([slot], {
+    owner, repo: '/tmp/repo', intentId: 'I1', intentBranch: 'intent/1', baseBranch: 'main', verifyPaused: true, recent, delivered,
+  });
+  assert.match(line('first', false), /codex_run/);
+  const initial = line('first');
+  assert.match(initial, /17 个文件.*codex_run.*codex_review/);
+  assert.doesNotMatch(initial, /核验通过/);
+  assert.match(line('first'), /仍有.*S1.*暂不合并/);
+  assert.doesNotMatch(line('first'), /codex_run/);
+  assert.match(line('other'), /codex_run/);
+  slot.retained_detail.count = 3;
+  assert.match(line('first'), /3 个文件.*codex_run/);
+});
+
+test('R1 retained dirty count changes even with the same ten sample files', async () => {
+  const { retainedFilesChanged } = await import('./worktree.mjs');
+  const files = Array.from({ length: 10 }, (_, index) => `document-${index}.md`);
+  const slot = { retained_reason: 'dirty', retained_detail: { files, count: 1943 } };
+  assert.equal(retainedFilesChanged(slot, { reason: 'dirty', files, count: 1915 }), true);
+  assert.equal(retainedFilesChanged(slot, { reason: 'dirty', files, count: 1943 }), false);
+  assert.equal(retainedFilesChanged(slot, { reason: 'dirty', files: [...files.slice(1), 'added'], count: 1943 }), true);
+  assert.equal(retainedFilesChanged(slot, { reason: 'unavailable' }), false);
+});
+
 test('periodic reconciliation settles cleanup-confirmed jobs, and the owner sees retained output next status', async t => {
   const f = await fixture(t);
   const { jobId } = await stuckSlot(f, { dirty: true });
