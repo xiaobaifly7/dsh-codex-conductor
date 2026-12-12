@@ -9946,6 +9946,102 @@ class RunnerTests(unittest.TestCase):
         return result
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_required_external_f4187c_is_not_a_git_path(self):
+        root, sub, git = self.git_repo("outside-required")
+        external = root.parent / "external.txt"
+        external.write_bytes(b"before")
+        paths = ["report.md", str(external)]
+
+        def edit():
+            external.write_bytes(b"after")
+            (sub / "report.md").write_bytes(b"done")
+
+        result = self.delivery_job(root, git, edit, cwd=sub, gemini=True, scope=paths, writable=[external.parent],
+                                   patches=paths, reported=paths, routing={"required_writes": paths})
+        self.assertEqual(result["files_changed_total"], 2)
+        self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(), ["sub/report.md"])
+        self.assertEqual(external.read_bytes(), b"after")
+
+    def test_delivery_bash_escapes_survive_process_stream(self):
+        import codex_runner as runner
+
+        command = r"""bash -lc 'printf "it'\''s done" > report.txt'"""
+        item = {"type": "command_execution", "id": "shell", "command": command}
+        events = [{"type": "item.started", "item": dict(item, status="in_progress")},
+                  {"type": "item.completed", "item": dict(item, status="completed", exit_code=0)},
+                  {"type": "turn.completed"}]
+        program = "import sys;sys.stdin.read();print(" + repr("\n".join(map(json.dumps, events))) + ")"
+        args = SimpleNamespace(engine="codex", sandbox="workspace-write", cwd=str(self.cwd), scope=["report.txt"],
+                               timeout=30, idle_timeout=20, reconnect_timeout=10, exit_grace=2,
+                               context={"routing": {"worktree_path": str(self.cwd)}})
+        with mock.patch.object(runner, "build_command", return_value=([sys.executable, "-B", "-c", program], self.env)):
+            state = runner.run_process(args, "fixture", Path(self.tmp.name), None)
+        self.assertTrue(state["completed"])
+        self.assertIn("output", [entry[2] for entry in state.get("command_evidence", [])])
+        self.assertEqual(list(runner._command_steps(r"C:\Python314\python.exe -X utf8 tools\gen.py")),
+                         [["C:/Python314/python.exe", "-X", "utf8", "tools/gen.py"]])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_private_codex_heredoc_output_is_delivered(self):
+        root, sub, git = self.git_repo("private-heredoc")
+        command = "/bin/bash -lc \"cat > report.md <<'EOF'\ndone\nEOF\""
+        result = self.delivery_job(root, git, lambda: (sub / "report.md").write_bytes(b"done"), cwd=sub, scope=["."],
+                                   command=command, reported=["report.md"],
+                                   routing={"worktree_job_id": "job", "required_writes": ["report.md"]})
+        self.assertEqual(result["worktree_delivery_paths"], ["sub/report.md"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_private_gemini_nested_renamed_and_modified_outputs(self):
+        root, sub, git = self.git_repo("private-truncated")
+        names = ["proof/deep/renamed.txt", "proof/second.txt", "a.txt"]
+        command = "@'\nfrom shutil import copyfile\ncopyfile('src', 'proof/deep/renamed.txt')\n".ljust(512) + "…"
+
+        def edit():
+            (sub / "proof/deep").mkdir(parents=True)
+            for name in [*names, "proof/unreported.txt"]:
+                (sub / name).write_bytes(b"result")
+
+        result = self.delivery_job(root, git, edit, cwd=sub, gemini=True, scope=["proof", "a.txt"], command=command,
+                                   reported=names, routing={"worktree_job_id": "job", "required_writes": ["a.txt"]})
+        self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(), sorted("sub/" + path for path in names))
+        self.assertEqual(set(result["worktree_delivery_paths"]), {"sub/proof/deep/renamed.txt", "sub/proof/second.txt"})
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_private_gemini_reported_edit_without_path_excludes_shared_file(self):
+        root, sub, git = self.git_repo("private-edit")
+        original = root.parent / "original"
+        original.write_bytes(b"outside")
+
+        def edit():
+            (sub / "report.md").write_bytes(b"edited")
+            os.link(original, sub / "shared.txt")
+
+        result = self.delivery_job(root, git, edit, cwd=sub, gemini=True, scope=["."], command="Get-Content a.txt",
+                                   after_patches=lambda: (sub / "report.md").write_bytes(b"final"),
+                                   reported=["report.md", "shared.txt"],
+                                   routing={"worktree_job_id": "job", "required_writes": ["report.md"]})
+        self.assertEqual(git("show", "HEAD:sub/report.md"), "final")
+        self.assertEqual(result["worktree_delivery_paths"], ["sub/report.md"])
+        self.assertEqual(original.read_bytes(), b"outside")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_gemini_truncated_listing_is_not_an_evidence_copy(self):
+        root, sub, git = self.git_repo("shared-list")
+        evidence = root.parent / (root.name + "-run") / "evidence"
+        command = f"@'\nfrom pathlib import Path\nsrc=Path('{evidence.as_posix()}')\ndst=Path('proof')\nprint(list(src.iterdir()))\n".ljust(512) + "…"
+
+        def edit():
+            (sub / "proof").mkdir()
+            (sub / "proof/peer.txt").write_bytes(b"same")
+            (evidence / "peer.txt").write_bytes(b"same")
+
+        result = self.delivery_job(root, git, edit, cwd=sub, gemini=True, scope=["proof"], command=command,
+                                   reported=["proof/peer.txt"])
+        self.assertNotIn("worktree_commit", result)
+        self.assertEqual(result["worktree_delivery_paths"], [])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_required_gap_45244b_keeps_all_outputs_and_head(self):
         root, sub, git = self.git_repo("required-gap")
         head = git("rev-parse", "HEAD")

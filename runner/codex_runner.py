@@ -2176,8 +2176,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     elif kind == "item.completed":
                         began = active_commands.pop(item.get("id"), None)
                         if worktree and item.get("status", "completed") == "completed" and not item.get("exit_code"):
-                            command = (item.get("command") or "").replace("\\", "/")
-                            observe_command(args, state, began, observed, command)
+                            observe_command(args, state, began, observed, item.get("command") or "")
                         if repeat_guard and repeat_guard.enabled:
                             started_command = command_starts.pop(item.get("id"), None)
                             repeat_guard.complete(item, started_command, received)
@@ -3444,6 +3443,9 @@ def concurrent_owner(full, foreign_roots):
 
 
 def _command_steps(command):
+    # A backslash escapes in a POSIX shell and separates path parts in PowerShell and cmd.
+    if not re.match(r"""\s*["']?(?:[^\s"'\\]*/)?(?:bash|sh|zsh)["']?\s""", command):
+        command = command.replace("\\", "/")
     try:
         words = shlex.split(command)
         if words and re.search(r"(?i)(?:^|/)(?:bash|sh|zsh|pwsh|powershell|cmd)(?:\.exe)?$", words[0]):
@@ -3456,7 +3458,7 @@ def _command_steps(command):
     start = 0
     for index, word in enumerate([*words, "&&"]):
         if word == "&&":
-            yield words[start:index]
+            yield [part.replace("\\", "/") for part in words[start:index]]
             start = index + 1
 
 
@@ -3502,12 +3504,16 @@ def observe_command(args, state, began, completed, command):
     declared = getattr(args, "scope", None) or ()
     scope = {reported_path(args.cwd, path) for path in declared}
     evidence = getattr(args, "evidence_dir", None)
-    if (getattr(args, "engine", None) == "gemini" and evidence and command.endswith("…")
-            and re.search(r"""@['"]\r?\n""", command) and os.fspath(evidence).replace("\\", "/") in command):
-        literals = {token.rstrip("/") for token in re.findall(r"""['"]([^'"\r\n]+)['"]""", command)}
+    text = command.replace("\\", "/")
+    # The visible part of a truncated script that only lists files is no evidence of a copy.
+    listing = (re.search(r"(?i)\b(?:get-childitem|ls|dir|print\s*\(|listdir\s*\(|iterdir\s*\()", text)
+               and not re.search(r"(?i)\b(?:copy\w*|copy-item|move-item|write\w*|set-content|cp|mv)\b|\.\s*read_bytes\(\)", text))
+    if (getattr(args, "engine", None) == "gemini" and evidence and text.endswith("…") and not listing
+            and re.search(r"""@['"]\r?\n""", text) and os.fspath(evidence).replace("\\", "/") in text):
+        literals = {token.rstrip("/") for token in re.findall(r"""['"]([^'"\r\n]+)['"]""", text)}
         destinations = {reported_path(args.cwd, path) for path in declared if path.replace("\\", "/").rstrip("/") in literals}
         if destinations:
-            state.setdefault("command_evidence", []).append((began, completed, "evidence_copy", command, destinations))
+            state.setdefault("command_evidence", []).append((began, completed, "evidence_copy", text, destinations))
     for words in _command_steps(command):
         if not (effect := _command_effect(words)):
             continue
@@ -3540,10 +3546,12 @@ def delivery_changes(root, changes, delivery):
     """A snapshot is evidence of a difference. Only matching tool activity can claim it for delivery."""
     patches = delivery["patches"]
     commands = delivery["commands"]
+    private = delivery.get("private_root")
     owned = set()
     for path, kind in changes:
         full = reported_path(root, path)
-        if not commands and full not in patches:
+        declared = private and full in delivery["reported"] and Path(full).is_relative_to(private)
+        if not commands and full not in patches and not declared:
             continue
         deleted = kind in ("deleted", "delete")
         try:
@@ -3564,6 +3572,10 @@ def delivery_changes(root, changes, delivery):
             if changed <= observed and deleted == (action in ("delete", "deleted")) and identity == current:
                 owned.add(full)
                 continue
+        # Nothing else writes to a job's own worktree. 0.9.274 delivered every reported file a command window covered;
+        # requiring a parsed write step lost heredoc, pipeline and truncated-script outputs (70-job replay, 2026-12-13).
+        if declared and not deleted and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not first_link(full):
+            owned.add(full)
         insensitive = IS_WIN or _is_windows_backed_path(full)
         name = path.lower() if insensitive else path
         names = (name, "./" + name, full.replace("\\", "/"))
@@ -4232,7 +4244,10 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                 dirty = {normalized_path(top / path) for path in current}
                 missing = []
                 clean = []
+                tree_root = normalized_path(top)
                 for full, (path, kind) in required.items():
+                    if not Path(full).is_relative_to(tree_root):
+                        continue
                     if kind == "added":
                         if full not in manifest:
                             missing.append(path)
@@ -5100,6 +5115,8 @@ def execute(args, prompt, run_dir):
     delivery = {"commands": [], "patches": {}} if worktree else None
     if delivery is not None:
         delivery["evidence_dir"] = base.get("evidence_dir")
+        if context["routing"].get("worktree_job_id"):
+            delivery["private_root"] = normalized_path(worktree)
         required = context["routing"].get("required_writes") or ()
         delivery["required_roots"] = [reported_path(args.cwd, path) for path in required
                                       if isinstance(path, str) and path.strip()]

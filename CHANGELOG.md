@@ -5,6 +5,7 @@
 `0.9.274.1` 交付和持久记录保护
 
 - Gemini 的 `edit_file` 成功后记录目标文件。截断命令生成的证据副本须与本单证据逐字节相同。`required_writes` 随任务迁入槽位，必写文件已有变动却缺少交付依据时报告“交付缺口”，保留槽位，停止自动提交和并回。
+- 作业独占的工作树（带 `worktree_job_id`）里，执行报告列出的普通文件只要没有与工作树外共享硬链接，就归本单交付，不再要求解析出对应的写入命令。0.9.274 能交付的 heredoc、管道和截断脚本产物不再漏交。bash、sh、zsh 的命令按反斜杠转义解析，PowerShell 和 cmd 的命令仍把反斜杠当路径分隔符。只列目录的截断命令不再当作证据复制。已授权的仓外必写路径不参与交付缺口检查。agy 把 PowerShell 模块分析缓存放进运行目录：账号目录缺少 `AppData\Local` 时，缓存原先会落进工作树并拦下提交。依据 12-12 至 12-13 的 70 单离线重放：0.9.274 交付 153 至 175 个文件，上一候选 14 至 83 个并报 5 至 21 个交付缺口，本版四种重放方式均为 175 个，逐单包含 0.9.274 的交付。
 - #244 派单无可用账号时说明原因及已知的最早恢复时间。分别记录派单四阶段耗时、租号等待、引擎执行和清理等待。核验上限统计所有已完成的核验，非阻塞核验满 3 次或含阻塞累计满 5 次即停止补派。
 - 自动解冲突完成后保留源槽的冲突现场，不再执行 `git merge --abort`。只有分支、提交、冲突索引和工作区仍与原现场一致，且源提交已并入目的分支、没有核验占用时，才允许继续合并。
 - 写单和核验借用空闲槽位前检查忽略文件，取消切换后的整树清理。超时、取消或待人工复核的产物留在槽位，后续对账也不搬回原仓。
@@ -13,6 +14,13 @@
 - WSL 核对短名对应的文件，POSIX 核对文件身份。保留写入后被移除的链接的越界证据，核对快照跳过目录中已跟踪文件的删除和命令改动。
 - 同一物理状态目录的实例共享启动占位、暂存通知和发送队列，包括通过目录联接访问的实例。旧实例卸载后不能覆盖或撤销新面板保存的设置。
 - 作业和评审账本在残缺末行后另起一行。评审写入和目录清理互斥，清理前按成功回执或账本逐项核对。补记失败保留原件，同一轮启动只等一次账本锁超时。
+
+**留给 0.9.275**
+
+- 作业独占的工作树不区分“另一个进程写入、又被执行报告列出”的文件，与 0.9.274 相同。共享工作树仍按命令和文件事件归属。
+- 执行报告没列、只在命令里出现的文件仍须解析出写入步骤。`cat > 文件 <<EOF`、管道和分号之后的写入目前认不出。
+- 以 Windows 路径启动的 `bash.exe` 和不带外壳的 POSIX 命令仍把反斜杠当路径分隔符。
+- 共享工作树里 Gemini 截断脚本的复制仍靠证据副本逐字节比对，截断处之后才列目录的脚本无法识别。
 
 **从 0.9.274 首次热加载的切换条件**
 
@@ -615,6 +623,7 @@
 
 `0.9.274.1` Delivery and persistent records
 - Record successful Gemini `edit_file` targets. Require byte-identical evidence for copies made by truncated commands. Relocate `required_writes` into the job slot. If a changed required output lacks delivery evidence, report a delivery gap and retain the slot without committing or merging.
+- In a job's own worktree (`worktree_job_id`), deliver every regular file the report lists unless it shares a hard link outside the worktree, without requiring a parsed write command. Heredoc, pipeline and truncated-script outputs that 0.9.274 delivered are delivered again. Parse bash, sh and zsh commands with backslash escapes and keep backslashes as path separators for PowerShell and cmd. A truncated command that only lists files is no longer an evidence copy. Authorized required paths outside the repository are left out of the delivery-gap check. Keep agy's PowerShell module analysis cache in the run directory: with no `AppData\Local` under the account home it landed in the worktree and blocked the commit. Basis: an offline replay of 70 jobs from 12-12 to 12-13, where 0.9.274 delivers 153 to 175 files, the previous candidate 14 to 83 with 5 to 21 delivery gaps, and this version 175 in all four replay modes, each job a superset of 0.9.274.
 - #244 Explain account unavailability and the earliest known recovery time. Record four dispatch stages and separate lease, execution and cleanup times. Count all completed verifications and stop after three unblocked checks or five checks including blocked ones.
 - Keep the source conflict intact after automatic resolution. Recheck the source and its ancestry before allowing the resolved result through. Keep late ignored files and incomplete outputs in their original slots.
 - Bind updates to the registered branch, staged tree and parent commits. Runner auto-commits use `git commit-tree`, which does not run ordinary `git commit` hooks.
@@ -623,6 +632,13 @@
 - Check short names on WSL and file identity on POSIX. Retain evidence of writes through removed links and account for tracked changes in directories omitted from snapshots.
 - Keep slot reservations, held notices and send order across reloads. Prevent a disposed panel from overwriting newer settings.
 - Serialize review writes with cleanup. Check receipts or ledger entries before removal and defer retries after the first ledger lock timeout per launch.
+
+**Left for 0.9.275**
+
+- A job's own worktree does not tell apart a file another process wrote and the report lists, as in 0.9.274. Shared worktrees still attribute by commands and file events.
+- A file the report omits and only a command names still needs a parsed write step. `cat > file <<EOF` and writes after a pipe or semicolon are not recognized.
+- `bash.exe` started by a Windows path and POSIX commands without a shell wrapper still treat backslashes as path separators.
+- In shared worktrees, copies made by truncated Gemini scripts still rely on byte-identical evidence, and a script that lists files only after the cut cannot be told apart.
 
 **First reload from 0.9.274**
 
