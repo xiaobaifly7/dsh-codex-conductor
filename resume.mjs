@@ -280,7 +280,7 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
       (automatic?.lastTurn === 'unterminated' && lastTurnEvent(agent.session?.log)?.type === 'turn/end');
     let events = (useLiveLog && agent.session?.log) || (await query.readSession(sessionId)).events;
     if (signal?.aborted) return skipped('unloaded');
-    if (agents.get(sessionId) !== agent) return skipped('session_changed');
+    if (agents.get(sessionId) !== agent || (send && agent.lifetimeSignal?.aborted)) return skipped('session_changed');
     if (canNotify && !canNotify(agent)) return skipped('user_stopped');
     if (automatic) basis.agentStatus = agent.status;
     if (agent.status === 'running' && !queue) return skipped('running');

@@ -515,6 +515,25 @@ test('send: idle and queued delivery with a live log skip readSession', async (t
   assert.deepEqual(setup.calls, [['resolve', 'A'], ['resolve', 'A']]);
 });
 
+for (const change of ['aborted', 'replaced', 'removed']) {
+  test(`send: skips delivery with a live log when the agent is ${change}`, async (context) => {
+    const setup = fixture(context, 'send');
+    const agent = setup.add('A', [start(), end()]);
+    agent.session = { log: setup.events.get('A') };
+    if (change === 'aborted') agent.lifetimeSignal = AbortSignal.abort();
+
+    const pending = setup.run({ sessionId: 'A', message: 'Next task' });
+    if (change === 'replaced') setup.agents.set('A', { ...agent });
+    if (change === 'removed') setup.agents.delete('A');
+
+    const result = await pending;
+    assert.equal(result.reason, 'session_changed');
+    assert.equal(result.status, 'skipped');
+    assert.deepEqual(setup.messages, []);
+    assert.deepEqual(setup.calls, [['resolve', 'A']]);
+  });
+}
+
 test('send: whenRunning queue submits once to a running session, including one that starts running mid-read', async (t) => {
   for (const when of ['before', 'after']) await t.test(when, async (t) => {
     const f = fixture(t, 'send'), agent = f.add('A', [start(), end()]);
