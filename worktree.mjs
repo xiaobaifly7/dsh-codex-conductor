@@ -637,7 +637,7 @@ export function relocateText(text, repo, worktree) {
   return out;
 }
 
-export function missingWorktreeInputs(args, cwd, routing, snapshot) {
+export function missingWorktreeInputs(args, cwd, routing, snapshot, { includeHardlinks = false } = {}) {
   const { worktree_repo: repo, worktree_path: target, worktree_lock_base: conversation } = routing ?? {};
   if (!repo || !target || pathKey(repo) === pathKey(target)) return [];
   const roots = [...new Set([target, conversation, repo].filter(Boolean).map(normalized))];
@@ -669,7 +669,12 @@ export function missingWorktreeInputs(args, cwd, routing, snapshot) {
   for (const file of candidates) {
     if (/[\0:*?]/u.test(file) || file.split('/').some(part => !part || part === '..' || part.toLowerCase() === '.git')) continue;
     const dest = path.join(toLocalPath(target), file);
-    if (outputs.has(pathKey(dest)) || rawExistsSync(dest)) continue;
+    if (outputs.has(pathKey(dest))) continue;
+    if (rawExistsSync(dest)) {
+      if (!includeHardlinks) continue;
+      const local = rawLstatSync(dest);
+      if (!local.isFile() || local.nlink < 2) continue;
+    }
     const source = path.join(toLocalPath(repo), file);
     if (rawExistsSync(source) && rawLstatSync(source, { throwIfNoEntry: false })?.isFile()) missing.push(file);
   }
@@ -2295,8 +2300,10 @@ export async function syncIgnored(top, worktree, prevLinks = [], {
   if (pruned.links.length) throw new Error(`ignored_link_unverified: ${pruned.links[0]}`);
   const copies = new Map(copyPaths.map(ignoredRelativePath).map(rel => [relKey(rel), rel]));
   const baselines = new Map(Object.entries(copyBaselines));
-  const requested = resolveJobScope(top, { worktreePath: worktree, cwd, convPath, scope: ['.', ...(scope ?? []), ...inputPaths] });
-  const paths = new Set(requested.filter(rel => rel !== '.' && !overlapsTracked(rel, pruned.tracked)).map(ignoredRelativePath));
+  const requested = scope => resolveJobScope(top, { worktreePath: worktree, cwd, convPath, scope })
+    .filter(rel => rel !== '.' && !overlapsTracked(rel, pruned.tracked)).map(ignoredRelativePath);
+  const inputs = inputPaths.length ? requested(inputPaths) : [];
+  const paths = new Set([...requested(['.', ...(scope ?? [])]), ...inputs]);
   const legacy = await legacyHardlinks(top, worktree);
   if (paths.size || legacy.length) {
     const candidates = new Set([...paths, ...legacy.map(item => item.rel)]);
@@ -2310,12 +2317,18 @@ export async function syncIgnored(top, worktree, prevLinks = [], {
       const local = await _gitRun(worktree, ['check-ignore', '-z', '--stdin'], { input: legacy.map(item => item.rel).join('\0') + '\0' });
       if (local.code !== 0 && local.code !== 1) throw new Error(`git check-ignore 失败：${local.stderr}`);
       const localIgnored = new Set(entries(local.stdout).map(relKey));
+      const explicitInputs = new Set(inputs.map(relKey));
       const verifier = createSlotHardlinkVerifier({ slotPath: worktree });
       if (!verifier.ok) throw new Error(`ignored_link_unverified: ${verifier.error}`);
       for (const item of legacy) {
+        const key = relKey(item.rel);
+        if (!ignored.has(key) || (!localIgnored.has(key) && !explicitInputs.has(key)) || copies.has(key)) {
+          throw new Error(`ignored_link_unverified: ${item.rel}`);
+        }
+      }
+      for (const item of legacy) {
         const checked = verifier.verifyHardlinkFile(item);
-        if (!ignored.has(relKey(item.rel)) || !localIgnored.has(relKey(item.rel)) || copies.has(relKey(item.rel)) ||
-            !checked.ok || checked.missing || !ignoredPathStat(top, item.rel)?.isFile()) {
+        if (!checked.ok || checked.missing || !ignoredPathStat(top, item.rel)?.isFile()) {
           throw new Error(`ignored_link_unverified: ${item.rel}`);
         }
         await unlink(item.at);

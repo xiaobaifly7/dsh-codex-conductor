@@ -137,6 +137,7 @@ test('P0 #10 an untracked hardlink outside ignore rules cannot be claimed as a l
   const manual = path.join(slot, 'src/manual.txt');
   linkSync(original, manual);
   await assert.rejects(syncIgnored(repo, slot), /manual\.txt/);
+  await assert.rejects(syncIgnored(repo, slot, [], { inputPaths: ['src/manual.txt'] }), /manual\.txt/);
   assert.equal(lstatSync(manual, { bigint: true }).ino, lstatSync(original, { bigint: true }).ino);
   assert.equal(read(original), 'user');
 });
@@ -191,6 +192,10 @@ test('a path-only receipt cannot hide changed or replaced inputs, new files or a
   assert.deepEqual((await slotState(repo, slot, job)).dirty_files, expected);
   assert.equal((await recycleJobWorktree({ ...job, slotPath: slot, remove: true })).reason, 'dirty');
   await assert.rejects(syncIgnored(repo, slot, [], synced), /legacy\.txt/);
+  await assert.rejects(syncIgnored(repo, slot, [], { ...synced, scope: [legacy] }), /legacy\.txt/);
+  unlinkSync(path.join(slot, legacy));
+  linkSync(path.join(repo, changed), path.join(slot, legacy));
+  await assert.rejects(syncIgnored(repo, slot, [], { ...synced, inputPaths: [legacy] }), /legacy\.txt/);
   assert.equal(read(path.join(slot, legacy)), 'old');
   renameSync(put(slot, 'replacement', 'old'), path.join(slot, legacy));
   assert.deepEqual((await slotState(repo, slot, job)).dirty_files, expected);

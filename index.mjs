@@ -7577,7 +7577,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function ignoredInputs(args, cwd, repo, target, conversation) {
     return missingWorktreeInputs(args, cwd, {
       worktree_repo: repo, worktree_path: target, worktree_lock_base: conversation,
-    }).map(file => path.join(target, file));
+    }, undefined, { includeHardlinks: true }).map(file => path.join(target, file));
   }
 
   async function acquirePerJobSlot({ args, cwd, originalTask, owner: sessionOwner, placed, parent, continuation, fresh, routing, signal }) {

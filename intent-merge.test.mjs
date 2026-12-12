@@ -1,7 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { apply } from './index.mjs';
@@ -736,6 +736,74 @@ for (const perJob of [true, false]) {
     assert.equal(readFileSync(source, 'utf8'), 'owner');
   });
 }
+
+test('intent dispatch isolates requested legacy hardlinks, commits only edits and recycles the slot', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('legacy-input-handoff');
+  const inputs = ['src/edit.dat', 'src/read.dat', 'src/replace.dat'];
+  writeFileSync(path.join(repo, 'src/.gitignore'), '*.dat\n');
+  for (const rel of inputs) writeFileSync(path.join(repo, rel), 'old');
+  const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcdef02-input', log: [userEvent('修订资料')] });
+  await harness.tools.get('codex_intent').execute({ action: 'open', quote: '修订资料', tag: '修订' }, harness.exec);
+  const dispatch = async (cwd, task, scope) => {
+    const started = await harness.tools.get('codex_run').execute({
+      write: true, cwd, intent_id: 'I1', task, scope, acceptance: ['不改动原件'],
+    }, harness.exec);
+    await harness.tools.get('codex_status').execute({ job_id: started.job_id, wait_seconds: 0 }, harness.exec);
+    return Object.values(harness.readJobWorktrees().slots).find(slot => slot.path === harness.jobs.get(started.job_id).cwd);
+  };
+  harness.pendingHandlers.push(({ job, cwd }) => {
+    for (const rel of inputs) linkSync(path.join(repo, rel), path.join(cwd, rel));
+    job.worktree_preserved_untracked = inputs;
+    job.worktree_head = git(cwd, 'rev-parse', 'HEAD').trim();
+    job.status = job.execution_status = 'completed';
+  });
+  const held = await dispatch(repo, '核对 src/a.txt', ['src/a.txt']);
+  assert.equal(held.status, 'merge_blocked');
+  assert.equal(held.retained_reason, 'job_dirty');
+  assert.deepEqual(held.conflict_files, inputs);
+  const id = file => lstatSync(file, { bigint: true }).ino;
+  for (const rel of inputs) assert.equal(id(path.join(repo, rel)), id(path.join(held.path, rel)));
+
+  harness.pendingHandlers.push(({ job, cwd }) => {
+    assert.equal(cwd, held.path);
+    assert.deepEqual(job.context.routing.worktree_copy_paths, inputs);
+    for (const rel of inputs) {
+      assert.notEqual(id(path.join(repo, rel)), id(path.join(cwd, rel)));
+      assert.equal(readFileSync(path.join(cwd, rel), 'utf8'), 'old');
+    }
+    const result = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-B', '-c', `
+import json, sys, time
+from pathlib import Path
+import codex_runner as runner
+job = json.load(sys.stdin)
+root = Path(job["cwd"])
+baseline = runner.worktree_commit_baseline(str(root), job["context"])
+before = runner.snapshot(str(root), scope=job["scope_paths"])
+delivery = {"inputs": runner.worktree_inputs(root, job["context"]["routing"], baseline[1]), "patches": {}, "commands": []}
+(root / "src/edit.dat").write_bytes(b"new")
+(root / "temp").write_bytes(b"old")
+(root / "temp").replace(root / "src/replace.dat")
+delivery["commands"].append((None, time.time_ns(), "edit src/edit.dat src/replace.dat"))
+result = runner.files_changed(str(root), before, [], scope=job["scope_paths"], delivery=delivery)
+result.update(cwd=job["cwd"], scope_paths=job["scope_paths"], worktree_delivery_paths=delivery["created"])
+runner.commit_worktree(job["context"], runner.HOME / job["job_id"], result, baseline=baseline, delivery=delivery)
+print(json.dumps(result))
+`], { cwd: new URL('./runner/', import.meta.url), input: JSON.stringify(job), encoding: 'utf8', windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1', CODEX_RUNNER_HOME: stateDir } });
+    Object.assign(job, JSON.parse(result));
+    assert.ok(job.worktree_commit, job.worktree_commit_error);
+    assert.deepEqual(job.worktree_preserved_untracked, ['src/read.dat']);
+    job.status = job.execution_status = 'completed';
+  });
+  const settled = await dispatch(held.path, '读取 src/read.dat、src/edit.dat、src/replace.dat 后修订资料', inputs.filter(rel => rel !== 'src/read.dat'));
+  assert.equal(settled.status, 'idle', settled.retained_reason);
+  assert.equal(settled.merge_status, 'merged');
+  assert.equal(git(repo, 'show', `${held.intent_branch}:src/edit.dat`), 'new');
+  assert.equal(git(repo, 'show', `${held.intent_branch}:src/replace.dat`), 'old');
+  assert.equal(git(repo, 'ls-tree', '--name-only', held.intent_branch, 'src/read.dat'), '');
+  assert.equal(existsSync(path.join(held.path, 'src/read.dat')), false);
+  for (const rel of inputs) assert.equal(readFileSync(path.join(repo, rel), 'utf8'), 'old');
+});
 
 test('delivery recycles an unchanged private input when only the runner lists it as untracked', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('input-views', { '.gitignore': '*.tmp\n' });
