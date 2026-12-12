@@ -2265,7 +2265,7 @@ function ignoredPathStat(root, rel, createParents = false) {
   const parts = rel.split('/');
   for (const [index, part] of parts.entries()) {
     current = path.join(current, part);
-    const stat = rawLstatSync(current, { throwIfNoEntry: false });
+    const stat = rawLstatSync(current, { throwIfNoEntry: false, bigint: true });
     if (stat?.isSymbolicLink()) throw new Error(`ignored_link_unverified: ${rel}`);
     if (index === parts.length - 1) return stat;
     if (stat && !stat.isDirectory()) throw new Error(`ignored_parent_not_directory: ${rel}`);
@@ -2752,7 +2752,7 @@ function pendingJobFiles(status, preservedUntracked) {
   return files.filter(item => !item.startsWith('?? ') || !preserved.has(item.slice(3)));
 }
 
-export async function slotState(repo, slotPath, { convBranch, targetBranch, baseBranch, jobBranch, preservedUntracked, idleLinks } = {}) {
+export async function slotState(repo, slotPath, { convBranch, targetBranch, baseBranch, jobBranch, preservedUntracked, idleReuse } = {}) {
   let baselineBranch = targetBranch || convBranch;
   const exists = rawExistsSync(slotPath);
   const errors = [];
@@ -2796,7 +2796,7 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
     };
   }
   const [statusRes, mergeCheck, cherryCheck, rebaseCheck, headRes, branchRes] = await Promise.all([
-    gitRun(slotPath, ['status', '--porcelain', '-z', '--untracked-files=all', ...(idleLinks ? ['--ignored'] : [])]),
+    gitRun(slotPath, ['status', '--porcelain', '-z', '--untracked-files=all', ...(idleReuse ? ['--ignored'] : [])]),
     checkGitMarker(slotPath, 'MERGE_HEAD'),
     checkGitMarker(slotPath, 'CHERRY_PICK_HEAD'),
     checkRebasing(slotPath),
@@ -2810,9 +2810,16 @@ export async function slotState(repo, slotPath, { convBranch, targetBranch, base
   if (headRes.code !== 0) errors.push(headRes.stderr || `rev-parse HEAD 退出码 ${headRes.code}`);
   if (branchRes.code !== 0 && branchRes.code !== 1) errors.push(branchRes.stderr || `symbolic-ref HEAD 退出码 ${branchRes.code}`);
 
-  const liveLinks = idleLinks && new Set(activeDirectLinks(slotPath, idleLinks).map(relKey));
+  const liveLinks = idleReuse && new Set(activeDirectLinks(slotPath, idleReuse.links).map(relKey));
   const dirtyEntries = statusRes.code === 0 ? pendingJobFiles(statusRes.stdout, preservedUntracked)
-    .filter(item => !item.startsWith('!! ') || !liveLinks?.has(relKey(item.slice(3)))) : null;
+    .filter(item => {
+      if (!item.startsWith('!! ')) return true;
+      const rel = item.slice(3);
+      if (liveLinks?.has(relKey(rel))) return false;
+      if (!idleReuse?.sync) return true;
+      try { return !isSameHardlink(ignoredPathStat(slotPath, rel), ignoredPathStat(repo, rel)); }
+      catch { return true; }
+    }) : null;
   const head = headRes.code === 0 ? headRes.stdout.trim() : '';
   const branch = branchRes.code === 0 ? branchRes.stdout.trim() : '';
   const checkBranch = jobBranch || branch;
@@ -2981,7 +2988,7 @@ export async function acquireJobWorktree({
       convBranch: candidate.conv_branch || convBranch,
       targetBranch: candidate.intent_branch || candidate.conv_branch || convBranch,
       jobBranch: candidate.branch,
-      idleLinks: pruned.links,
+      idleReuse: { links: pruned.links, sync: true },
     });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
     if (!slotHeadPreserved(st, candidate.commit)) continue;
@@ -3109,7 +3116,7 @@ export async function checkoutVerifyWorktree({
         cacheMs: 0,
       });
       if (prunedPref.ok) {
-        const st = await slotState(repo, preferred.path, { idleLinks: prunedPref.links });
+        const st = await slotState(repo, preferred.path, { idleReuse: { links: prunedPref.links, sync: false } });
         if (st.exists && !st.unknown && !st.in_progress && st.dirty === 0 && st.head === sha) {
           if (ownerStateDir && prefOwn.needsBackfill) writeSlotOwnerMarker(preferred.path, ownerStateDir, preferred.slot_id);
           return {
@@ -3145,7 +3152,7 @@ export async function checkoutVerifyWorktree({
       convBranch: candidate.conv_branch,
       targetBranch: candidate.intent_branch || candidate.conv_branch,
       jobBranch: candidate.branch,
-      idleLinks: pruned.links,
+      idleReuse: { links: pruned.links, sync: true },
     });
     if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
     if (!slotHeadPreserved(st, candidate.commit)) continue;
