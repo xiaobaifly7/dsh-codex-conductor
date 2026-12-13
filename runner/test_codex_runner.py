@@ -11048,14 +11048,16 @@ class RunnerTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows case-insensitive paths")
     def test_delivery_short_case_variants_match_shell_and_event_only_once(self):
         import codex_runner as runner
-        target = self.cwd / "Mixed.Txt"
+        # This test is about case variants; expand an 8.3 temp dir (CI's RUNNER~1) to its long name first.
+        cwd = Path(os.path.realpath(self.cwd))
+        target = cwd / "Mixed.Txt"
         began = time.time_ns()
         target.write_bytes(b"content")
         state = {}
-        args = SimpleNamespace(cwd=str(self.cwd), scope=["Mixed.Txt"])
+        args = SimpleNamespace(cwd=str(cwd), scope=["Mixed.Txt"])
         runner.observe_command(args, state, began, time.time_ns(), "echo content > MIXED.TXT")
         delivery = {"patches": {}, "commands": state["command_evidence"]}
-        result = runner.files_changed(str(self.cwd), None, [("Mixed.Txt", "add"), ("MIXED.TXT", "update")],
+        result = runner.files_changed(str(cwd), None, [("Mixed.Txt", "add"), ("MIXED.TXT", "update")],
                                       delivery=delivery)
         self.assertEqual(result["files_changed"], [{"path": "Mixed.Txt", "change": "add"}])
         self.assertEqual(delivery["changed"], {runner.normalized_path(target.resolve())})
