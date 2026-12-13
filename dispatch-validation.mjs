@@ -38,21 +38,25 @@ export function userNamedModel(text, model) {
   return words.length > 0 && words.every(word => (EFFORT_WORDS[word] ?? [word]).some(form => said.includes(form)));
 }
 export function hasUserReply(log, job, owner, autoMessage) {
+  return Boolean(userReplyEvent(log, job, owner, autoMessage));
+}
+export function userReplyEvent(log, job, owner, autoMessage) {
   // autoResume submits its restart notice with the user source; nobody answered anything.
   // 插件自己代发的续接、看门狗补发的“继续”都不是用户回复（宿主提问的自动代答 kind 是 user-question-reply，本来就不算）。
   const user = log.findLastIndex(e => e.type === 'user/message' && e.data?.source?.kind === 'user' &&
     !e.data.source.via?.startsWith('codex-conductor') && !(autoMessage && messageText(e) === autoMessage) && !AUTOMATIC_TEXTS.has(messageText(e).trim()));
-  if (user < 0) return false;
+  if (user < 0) return;
   const replyAt = log[user].at ?? log[user].time;
   const review = job.verification;
   if (review?.blockers?.length && Number.isFinite(review.time) &&
-      (!Number.isFinite(replyAt) || replyAt <= review.time * 1000)) return false;
+      (!Number.isFinite(replyAt) || replyAt <= review.time * 1000)) return;
   const label = `Codex ${job.job_id}`;
   const native = log.findLast(e => e.type === 'job/registered' && e.data?.kind === 'codex' && e.data.owner === owner &&
     (e.data.label === label || e.data.label?.startsWith(`${label} · `)));
   const settled = native?.data?.jobId && log.findLastIndex(e => e.type === 'job/settled' && e.data?.jobId === native.data.jobId);
-  return Number.isInteger(settled) && settled >= 0 ? user > settled :
+  const later = Number.isInteger(settled) && settled >= 0 ? user > settled :
     Number.isFinite(replyAt) && Number.isFinite(job.finished_at) && replyAt > job.finished_at * 1000;
+  if (later) return log[user];
 }
 
 const writeAction = /新增|新建|创建|添加|加入|修改|改动|写入|改写|扩[大展]范围|写|改|\b(?:add|create|modify|write|edit)\b/iu;

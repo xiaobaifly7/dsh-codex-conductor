@@ -38,31 +38,97 @@ export function reviewTargets(source) {
   ] };
 }
 
-export function userDecisions(jobId, reply) {
-  const decisions = new Map();
-  if (!reply) return decisions;
-  const job = /^(?:(?:作业|任务)\s*|Codex\s+)?([\w-]+)\s*[：:,，]?\s*/u;
-  for (const line of reply.trim().split(/\r?\n/)) {
-    const text = line.trim();
-    const leading = job.exec(text);
-    const action = /^(?:我)?(?:只|仅)?(确认接受|同意接受|接受|同意|确认)\s*/u.exec(text.slice(leading?.[0].length ?? 0));
-    if (!action) return new Map();
-    const target = leading ?? job.exec(text.slice(action[0].length));
-    if (!target) return new Map();
-    const detail = text.slice(action[0].length + target[0].length);
-    const deviation = /^(偏差|越界)第\s*([1-9]\d*)\s*[条项][。.]?$/u.exec(detail);
-    if (deviation && action[1] !== '确认') {
-      if (target[1] === jobId) decisions.set(`${deviation[1] === '偏差' ? 'reported' : 'scope'}:${deviation[2]}`, 'open');
-      continue;
-    }
-    const item = /^(?:(?:验收)?第\s*([1-9]\d*)\s*[条项]|报告第\s*([1-9]\d*)\s*行)\s*(未满足|已满足)?[。.]?$/u
-      .exec(detail);
-    if (!item || (action[1] === '确认') !== (item[3] === '已满足')) return new Map();
-    if (target[1] !== jobId) continue;
-    const key = item[1] ?? `row${item[2]}`;
-    if (decisions.has(key)) return new Map();
-    decisions.set(key, item[3] === '已满足' ? 'met' : 'open');
+export const CONFIRM_GUIDANCE = '用任务名和条目内容询问用户，允许用户用自己的话回答，系统会自动对应作业和条目。禁止要求用户复制作业号或格式行。' +
+  '区分接受未满足和确认已满足。报告行、报告偏差和范围外改动须分别确认。';
+
+export function decisionTitle(job) {
+  return [job.title, job.context?.title, job.context?.task].find(nonempty)?.trim().split('\n')[0].slice(0, 160) || job.job_id;
+}
+
+export function confirmationHint(jobs) {
+  return (jobs.length > 1 ? `待确认的任务有${jobs.map(job => `「${decisionTitle(job)}」`).join('、')}，先问用户指的是哪个任务。` : '') +
+    CONFIRM_GUIDANCE;
+}
+
+function decisionNumber(text) {
+  if (/^[1-9]\d*$/.test(text)) return Number(text);
+  const digits = '一二三四五六七八九';
+  const value = text.replace('两', '二');
+  if (value.length === 1 && digits.includes(value)) return digits.indexOf(value) + 1;
+  const tens = /^([一二三四五六七八九]?)十([一二三四五六七八九]?)$/u.exec(value);
+  if (tens) return (tens[1] ? digits.indexOf(tens[1]) + 1 : 1) * 10 + (tens[2] ? digits.indexOf(tens[2]) + 1 : 0);
+}
+
+const jobNumber = /^(?:J\d+|\d{8}-\d{6}-[\w-]+)$/u;
+function decisionTarget(name, jobId, candidates) {
+  const token = name.replace(/的$/u, '').replace(/^(?:作业|任务|Codex)/u, '').replace(/(?:作业|任务)$/u, '');
+  if (name === jobId || token === jobId) return jobId;
+  // 明确点了其他作业时，不能回退到唯一待确认作业，也不能把 J10 当 J1。
+  if (jobNumber.test(token) || candidates.some(job => job.job_id === token)) return token;
+  if (/^(?:报告|偏差|报告偏差|范围外改动|越界|验收项)$/u.test(token)) return;
+  const matches = candidates.filter(job => [job.title, job.context?.title, job.context?.task].some(text =>
+    nonempty(text) && (text.trim() === name || (token.length >= 2 && text.replace(/\s+/g, '').includes(token)))));
+  if (matches.length === 1) return matches[0].job_id;
+}
+
+const decisionVerb = /(?:我)?(?:只|仅)?(确认接受|同意接受|不接受|不同意|继续做|继续处理|取消确认|取消|撤销|除了|接受|同意|确认)/u;
+
+// 逗号也可以分隔动词和宾语。只有两边各有决定时才拆开，避免将“第 1 条，接受”扩大到全部。
+function decisionClauses(line) {
+  const text = line.replace(/\s+/g, '').replace(/(?<=\d)[，,](?=\d)/gu, '、').replace(/[，,]放弃这一环[。.!！]?$/u, '');
+  const clauses = [];
+  for (const part of text.split(/[，,]/u)) {
+    if (clauses.length && !(decisionVerb.test(clauses.at(-1)) && decisionVerb.test(part))) clauses[clauses.length - 1] += part;
+    else clauses.push(part);
   }
+  return clauses;
+}
+
+// 数量和前后顺序只取自本轮原报告中待决定的验收项，不能从规划端提交的 review 推断。
+export function userDecisions(jobId, reply, candidates = [], indexes = []) {
+  const decisions = new Map();
+  if (!reply || /(?:^|[\n，,。；;])\s*(?:取消|撤销|收回)(?:全部|之前的)?(?:确认|决定|接受)?\s*(?:$|[\n，,。；;])/u.test(reply)) return decisions;
+  const record = (key, value) => {
+    if (decisions.has(key) && decisions.get(key) !== value) decisions.set(key, 'conflict');
+    else decisions.set(key, value);
+  };
+  let target = candidates.length === 1 ? candidates[0].job_id : undefined;
+  for (const line of reply.split(/[\n。；;]/u)) {
+    if (/[?？吗么]|是否|如果|假如|要是|只要|除非|前提|条件|的话|但要|才(?:能|可)?接受/u.test(line)) continue;
+    for (const part of decisionClauses(line)) {
+      const text = part.replace(/^(?:但是?|不过)/u, '').replace(/[.!！]$/u, '');
+      if (/^[^：:]+[：:]$/u.test(text) || jobNumber.test(text)) {
+        target = decisionTarget(text.replace(/[：:]$/u, ''), jobId, candidates);
+        continue;
+      }
+      const action = decisionVerb.exec(text);
+      if (!action) continue;
+      const verb = action[1];
+      const detail = text.replace(decisionVerb, '').replace(/[：:]/gu, '');
+      const item = /(报告偏差|偏差|越界|范围外改动|报告|验收)?第([\d一二三四五六七八九十两、]+)(条|项|行)(未满足|已满足)?$/u.exec(detail);
+      const group = /(?:(这|前|后)(几|[\d一二三四五六七八九十两]+)[条项]|这些(?:条目|验收项)?)?(?:全部|全都|都)?$/u.exec(detail);
+      const value = /^(?:不|继续|取消|撤销|除了)/u.test(verb) ? 'deny' : verb === '确认' ? 'met' : 'open';
+      if ((value === 'met') !== (item?.[4] === '已满足')) continue;
+      const name = detail.slice(0, (item ?? group).index);
+      if (name) target = decisionTarget(name, jobId, candidates);
+      if (!jobId || target !== jobId) continue;
+      if (item) {
+        const [, kind, list, unit, status] = item;
+        if ((kind === '报告') !== (unit === '行')) continue;
+        const prefix = { 报告: 'row', 报告偏差: 'reported:', 偏差: 'reported:', 越界: 'scope:', 范围外改动: 'scope:' }[kind] ?? '';
+        if (prefix.endsWith(':') && status) continue;
+        const numbers = list.split('、').map(decisionNumber);
+        if (numbers.every(Boolean)) for (const n of numbers) record(`${prefix}${n}`, value);
+        continue;
+      }
+      if (group[2] === '几' && group[1] !== '这') continue;
+      const count = !group[2] || group[2] === '几' ? indexes.length : decisionNumber(group[2]);
+      if (!count || count > indexes.length || (group[1] === '这' && count !== indexes.length)) continue;
+      const selected = group[1] === '后' ? indexes.slice(-count) : indexes.slice(0, count);
+      for (const index of selected) record(String(index), value);
+    }
+  }
+  for (const [key, value] of decisions) if (value === 'deny' || value === 'conflict') decisions.delete(key);
   return decisions;
 }
 
@@ -311,7 +377,7 @@ export function prepareReview(args, source, userReply = '') {
         // codex_verify refuses a blocked job with nothing to verify, so do not offer it there.
         (source.verifyPaused || source.noVerification ? '' : `① ${deferralPath([source.job_id])}，核验看过这一条后再记；`) +
         (strict ? '' : `② codex_continue ${source.job_id} 再试一次这一条；`) +
-        `③ 作业结束后用户的确认；④ 改记 needs_changes。用户逐项确认时每行一条「确认接受 ${source.job_id} ${c.row ? `报告第 ${c.row} 行` : `第 ${c.index} 条`}未满足」`);
+        `③ 作业结束后用户的确认；④ 改记 needs_changes。${c.row ? '报告行' : '验收项'}「${clip(flag?.criterion ?? label(acceptance?.[c.index - 1]))}」`);
     }
   }
   if (review.status === 'verified') problems.push(...unaddressed(review, source, acceptance));
@@ -423,12 +489,13 @@ function unfilledFields(value, prefix = '') {
     unfilledFields(entry, Array.isArray(value) ? `${prefix}[${field}]` : prefix ? `${prefix}.${field}` : field));
 }
 
-export function reviewRejection(jobId, source, { fixed, problems, review, fieldProblems = [] }, { owner, recent } = {}) {
+export function reviewRejection(jobId, source, { fixed, problems, review, fieldProblems = [], openUnsupported }, { owner, recent, candidates = [] } = {}) {
   const { acceptance, deviations } = reviewTargets(source);
   const otherProblems = problems.filter(p => !fieldProblems.includes(p));
   const corrections = (fieldProblems.length ? `codex_review: 还错的字段及修改位置：\n${fieldProblems.map(p => `- ${p}`).join('\n')}\n` : '') +
     `codex_review: 未写入核验记录，共 ${fieldProblems.length + otherProblems.length} 处问题，一次改完再提交：\n` +
-    otherProblems.map((p, i) => `${i + 1}. ${p}`).join('\n');
+    otherProblems.map((p, i) => `${i + 1}. ${p}`).join('\n') +
+    (openUnsupported ? `\n任务「${decisionTitle(source)}」：${confirmationHint(candidates)}` : '');
   const skeleton = reviewSkeleton(jobId, source, review ?? {});
   if (owner && recent) {
     const key = JSON.stringify([owner, jobId]);

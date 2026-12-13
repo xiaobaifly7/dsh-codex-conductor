@@ -35,7 +35,7 @@ const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, impo
 const {
   CLOSED, prepareReview, reviewRejection, reviewSkeleton, reviewTargets, pendingCloseout, closeoutRefusal,
   closeoutDeferral, closeoutSince, NO_PRODUCT_CLOSEOUT, flaggedCriteria, mustVerifyCriteria,
-  verifyCriterionItem, verificationItemKey, reportRowOf, userDecisions, OWNER_ONLY_REASONS,
+  verifyCriterionItem, verificationItemKey, reportRowOf, userDecisions, decisionTitle, confirmationHint, CONFIRM_GUIDANCE, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf,
   downstreamAdvice, roundChain, chainRoot, SPECULATIVE_DEPTH, QUEUED_PHASES,
 } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
@@ -72,7 +72,7 @@ const { researchEngineTask, researchSocialTask, researchTask, missingResearchHea
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
 const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, listProjectConversations, findSameProjectConversation, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
 const {
-  createIntentStore, createAutoResolveStore, readSessionUtterances, buildSessionIntents, buildExecJobLineages, runnerJobPages,
+  createIntentStore, createAutoResolveStore, readSessionUtterances, isHumanUserEvent, buildSessionIntents, buildExecJobLineages, runnerJobPages,
   canonicalIntentId, intentNumber, intentEchoLine, isInheritedHistoryIntent, findUnsupersededFailedWriteJobs, isUncontinuableFailedJob, autoResolveConflictKey,
   AUTO_RESOLVE_MAX_ATTEMPTS, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS, UTTERANCE_ID_RE,
 } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
@@ -101,7 +101,7 @@ const {
   taskScopePath, pathText, mentionsPath, verificationTask, confirmedPeerChanges, promptText, composePrompt,
 } = await import(new URL(`./task-prompts.mjs${reloadQuery}`, import.meta.url));
 const {
-  hasUserReply, lastUserText, messageText, scopeApprovalMissing, validateRun, defaultEffort, EFFORT_REASONS, EFFORTS,
+  hasUserReply, userReplyEvent, lastUserText, messageText, scopeApprovalMissing, validateRun, defaultEffort, EFFORT_REASONS, EFFORTS,
   catalogModels, userNamedModel,
 } = await import(new URL(`./dispatch-validation.mjs${reloadQuery}`, import.meta.url));
 const {
@@ -228,7 +228,67 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const reply = lastUserText(log);
     return reply === cfg.autoResume.message ? '' : reply;
   };
-  const decisionsFor = (log, job, owner) => userDecisions(job.job_id, answerText(log, job, owner));
+  const decisionReply = (log, job, owner) => {
+    const event = userReplyEvent(log, job, owner, cfg.autoResume.message);
+    if (!isHumanUserEvent(event, { autoMessage: cfg.autoResume.message })) return;
+    const at = event.at ?? event.time;
+    if (Number.isFinite(at) && at <= job.finished_at * 1000) return;
+    return event;
+  };
+  const decisionSnapshot = job => createHash('sha256').update(JSON.stringify([
+    job.job_id, job.started_at, job.finished_at, job.attempt, job.thread_id, job.conversation_id,
+    job.context?.acceptance, job.context?.must_verify, (job.structured ?? job.report)?.criteria,
+    (job.structured ?? job.report)?.deviations, job.out_of_scope ?? [],
+  ])).digest('hex');
+  // 每个会话只保留最近一条回复的用途及确认对象，防止剩余任务减少后重新解释原话。
+  const decisionBindings = store.decisionBindings ??= new Map();
+  function bindReply(owner, event, purpose, targets) {
+    const identity = createHash('sha256').update(JSON.stringify([event.data.id, event.seq, event.at ?? event.time, messageText(event)])).digest('hex');
+    let binding = decisionBindings.get(owner);
+    if (binding?.identity !== identity) {
+      binding = { identity, purpose, targets, jobs: new Map() };
+      decisionBindings.set(owner, binding);
+    }
+    if (binding.purpose === purpose) return binding;
+  }
+  async function decisionsFor(log, source, owner, signal) {
+    const event = decisionReply(log, source, owner);
+    const reply = event && messageText(event);
+    const empty = { decisions: new Map(), candidates: [] };
+    if (!reply || !/同意|接受|确认/u.test(reply)) return empty;
+    const indexes = [...new Set(flaggedCriteria(source).filter(item => item.index).map(item => item.index))].sort((a, b) => a - b);
+    const candidates = [];
+    try {
+      // 按整个会话消歧，不能用 criterionSupport 从本轮开始截取的列表。
+      const rows = (await sessionJobs(owner, signal, 0)).filter(job =>
+        job.job_id !== source.job_id && owns(owner, job.context?.owner) && !job.context.verification_of);
+      rows.push(source);
+      rows.sort((a, b) => a.started_at - b.started_at);
+      for (const job of rows) {
+        if (!['completed', 'failed'].includes(job.execution_status ?? job.status) ||
+            CLOSED.includes(job.verification_status) || job.review_status === 'needs_verification' ||
+            roundChain(job, rows).latest !== job) continue;
+        if (job.criteria_counts?.not_met || job.criteria_counts?.blocked) {
+          candidates.push(job);
+          continue;
+        }
+        // 列表的 needs_attention 也可能只是未决事项，偏差和越界需看完整报告。
+        const full = job.structured || job.report ? job : requireJobStatus(await conductor.waitJob(job.job_id, 0, signal), job.job_id);
+        if (flaggedCriteria(full).length || (full.structured ?? full.report)?.deviations?.length || full.out_of_scope?.length) candidates.push(full);
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      ctx.logger?.warn?.(`[codex-conductor] 不能确认待验收任务列表：${errorText(error)}`);
+      candidates.length = 0;
+    }
+    const ids = candidates.map(job => job.job_id).sort().join(',');
+    const binding = bindReply(owner, event, 'review', ids);
+    if (!binding) return empty;
+    const snapshot = decisionSnapshot(source);
+    if (!binding.jobs.has(source.job_id)) binding.jobs.set(source.job_id, snapshot);
+    if (binding.jobs.get(source.job_id) !== snapshot) return empty;
+    return { decisions: userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes), candidates };
+  }
   const confirmedDeviations = (deviations, decisions) => (deviations ?? []).every(
     item => decisions.get(`${item.kind}:${item.index}`) === 'open');
   const conductor = createConductor(cfg, run, { warn: (msg) => ctx.logger?.warn?.(msg) });
@@ -1545,7 +1605,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
   }
 
-  async function acceptedOpenLedger(owner, signal) {
+  async function acceptedOpenLedger(owner, signal, jobs = new Map()) {
     const scope = aliases.owners(owner);
     const laterMet = new Map();
     const view = ({ since, items, completions, cleared = [], historical }) => ({ since,
@@ -1564,7 +1624,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     for (const item of snapshot) byJob.get(item.job_id).push(item);
     const resolved = new Set();
     try {
-      const jobs = new Map();
       for (let offset = 0; offset !== null;) {
         const page = await conductor.list({ owner, also_owners: scope.slice(1), limit: HISTORY_PAGE, offset }, signal);
         if (page.error_kind || !Array.isArray(page.jobs)) throw new Error(errorText(page.error ?? page.error_kind ?? '任务列表不可用'));
@@ -1780,7 +1839,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const writing = !codeOnly || log.some(event =>
           (event.type === 'tool/call' && event.data?.name === 'gemini_write') ||
           (event.type === 'user/message' && /教程|课程|文档|写作|笔记|文章|章节|正文|教材|大纲|手册|指南|说明|撰写|稿件|报告|邮件|起草|gemini_write|readme|\.md\b|tutorial|documentation|course|chapter|obsidian|\b(?:report|email)\b/i.test(messageText(event))));
-        return [PLANNER_WORKFLOW, plannerSection([engineGuide(), plannerPrompt(plannerFile, { writing })].filter(Boolean).join('\n\n')),
+        // 部署只切换插件目录，旧版提示文件仍可能保留逐行抄号的指令。只在注入时去掉这句。
+        const custom = plannerPrompt(plannerFile, { writing }).replace(
+          '用户确认每行写一项，区分“确认接受 JOB 第 1 条未满足”和“确认 JOB 第 1 条已满足”。将 JOB 换成完整作业号。', '');
+        return [PLANNER_WORKFLOW, CONFIRM_GUIDANCE, plannerSection([engineGuide(), custom].filter(Boolean).join('\n\n')),
           cfg.verifyPaused && PAUSED_GUIDANCE].filter(Boolean).join('\n\n');
       } });
     plannerInjected = Boolean(ctx.get?.('systemPrompt'));
@@ -2007,7 +2069,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             out_of_scope: current.out_of_scope ?? outOfScope(current, current.cwd, current.scope_paths) });
           const canReviewNow = !mustVerifyCriteria(current).length && !flaggedCriteria(current).length &&
             !report?.blockers?.length && (!deviations.length || cfg.plannerAnswers ||
-              confirmedDeviations(deviations, decisionsFor(agent?.session?.log ?? [], current, owner)));
+              confirmedDeviations(deviations, (await decisionsFor(agent?.session?.log ?? [], current, owner)).decisions));
           const samplePrefix = refreshedSampled ? '风险分级抽检：本单照常核验。' : '';
           const autoLine = `${samplePrefix}插件已自动派出对 ${id} 的只读核验 ${result.job_id}` + (result.status === 'running'
             ? `，正在跑。如果有写入不重叠的下一单或独立任务，立刻用 codex_run（wait_seconds: 0）派出（有依赖就填 builds_on，收尾护栏照常核对），不必等核验` +
@@ -2097,7 +2159,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (owned && !(source.verification?.time > at)) {
       const supports = await criterionSupport(source, owner, undefined, true, true);
       const openSupport = { ...supports.openSupport };
-      for (const [key, kinds] of Object.entries(park_support)) openSupport[key] = [...new Set([...kinds, ...(openSupport[key] ?? [])])];
+      const sameDecision = entry.decision_snapshot === decisionSnapshot(source);
+      for (const [key, kinds] of Object.entries(park_support)) {
+        const current = kinds.filter(kind => kind !== 'user' || sameDecision);
+        openSupport[key] = [...new Set([...current, ...(openSupport[key] ?? [])])];
+      }
       prepared = prepareReview(review, { ...source, verifyPaused: cfg.verifyPaused,
         evidenceLevel: evidenceLevel(source), openLevel: openEvidenceLevel(source), ...supports, openSupport });
       const ownerProblem = await ownerReviewProblem(source, prepared, owner);
@@ -2168,7 +2234,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return value;
       }
       const required = mustVerifyCriteria(source);
-      const decisions = decisionsFor(log, source, owner);
+      const { decisions } = await decisionsFor(log, source, owner, exec?.signal);
       const missing = required.filter(({ key }) => !supports.support?.[key]?.includes('must_verify'));
       const reasons = [
         ...missing
@@ -3000,11 +3066,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   // 本会话（含交接前任）在收尾截止时间之后开始的全部任务；runner 每页最多 100 条，逐页取全。
-  async function sessionJobs(owner, signal) {
+  async function sessionJobs(owner, signal, since = closeoutFrom) {
     const jobs = [];
     const until = Date.now() / 1000 + 86_400;
     for (let offset = 0; offset !== null;) {
-      const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), started_between: [closeoutFrom, until], limit: HISTORY_PAGE, offset }, signal);
+      const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), started_between: [since, until], limit: HISTORY_PAGE, offset }, signal);
       if (!Array.isArray(page.jobs)) throw new Error(errorText(page.error ?? page.error_kind ?? '任务列表不可用'));
       jobs.push(...page.jobs);
       offset = page.next_offset ?? null;
@@ -6638,7 +6704,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           }
         }
       }
-      const decisions = decisionsFor(log, source, owner);
+      const { decisions, candidates } = await decisionsFor(log, source, owner, exec?.signal);
       const prepared = prepareReview(args, { ...source, decisions, verifyPaused: cfg.verifyPaused, evidenceLevel: level, openLevel, historicalGapReview: cfg.historicalGapReview, ...supports,
         ...(openSupport ? { openSupport } : {}),
         noVerification: cfg.verifyPaused || (cfg.verificationReuse && (withoutVerificationProduct(source) || supports?.verifyLimit)) });
@@ -6661,7 +6727,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const mayClose = confirmed || (plannerDecides && !review.accepted_deviations?.length && opened.length > 0 &&
         (ownerBlockerIds(source.structured?.blockers).length > 0 || opened.every(entry => entry.owner_only || entry.historical_gap)));
       if (!prepared.openUnsupported && (review.accepted_deviations?.length || openAccepted(review)) && !mayClose) {
-        const message = `原会话尚未收到作业结束后的用户确认，未写入核验记录。需逐项说明，例「确认接受 ${job_id} 第 1 条未满足」「接受 ${job_id} 偏差第 1 条」「接受 ${job_id} 越界第 1 条」，每行一项。不要替用户接受偏差。`;
+        const pending = reviewTargets(source).deviations.filter(item => !confirmedDeviations([item], decisions));
+        const details = pending.map(item => `${item.kind === 'reported' ? '报告偏差' : '范围外改动'}第 ${item.index} 项「${item.text}」`);
+        const message = `原会话尚未收到作业结束后的用户确认，未写入核验记录。任务「${decisionTitle(source)}」` +
+          (details.length ? `待确认${details.join('、')}` : '仍有未满足项待确认') + `。${confirmationHint(candidates)}`;
         throw new Error(cfg.actionableReceipts ? reviewRejection(job_id, source, { ...prepared, problems: [...prepared.problems, message] }, { owner, recent: recentRejections })
           : `codex_review: ${message}`);
       }
@@ -6676,6 +6745,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             const park_support = { ...supports.openSupport };
             for (const item of opened) if (item.decided_by === 'user') park_support[item.key] = item.support;
             const entry = { job_id, owner, verification_id, review, park_support, at: Date.now() / 1000 };
+            if (opened.some(item => item.decided_by === 'user')) entry.decision_snapshot = decisionSnapshot(source);
             writeJsonAtomic(parkedFile, [...entries.filter(e => e.job_id !== job_id), entry]);
             countCloseout(owner, 'review_parked');
             const verification = await conductor.waitJob(verification_id, 0).catch(parkedWarning);
@@ -6690,7 +6760,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (prepared.unsupported) countCloseout(owner, 'rejected_unsupported');
         if (prepared.openUnsupported) countCloseout(owner, 'rejected_open_unsupported');
         const running = verification_id && prepared.unsupported && !prepared.openUnsupported ? `核验 ${verification_id} 正在跑，等它结束再记；` : '';
-        throw new Error(reviewRejection(job_id, source, prepared, { owner, recent: recentRejections }) + (running ? `\n${running}` : ''));
+        throw new Error(reviewRejection(job_id, source, prepared, { owner, recent: recentRejections, candidates }) + (running ? `\n${running}` : ''));
       }
       const { appended, result, ledgerWarning, askOwner } = await submitReview(job_id, source, prepared, level, owner, exec?.signal);
       const value = withReport(result);
@@ -13629,22 +13699,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const parked = parkedGoalRefusal(owner) || (cfg.dagDispatch.enabled ? dagGoalRefusal(owner) : '');
       let refusal = parked || (usedConductor(exec.agent)
         ? await closeoutCheck(owner, 'update_goal', exec.signal, undefined, goal) : '');
-      const ledger = parked ? undefined : await acceptedOpenLedger(owner, exec.signal);
+      const goalJobs = new Map();
+      const ledger = parked ? undefined : await acceptedOpenLedger(owner, exec.signal, goalJobs);
       refusal = parked || parkedGoalRefusal(owner) || refusal;
       const items = ledger?.items;
       if (!refusal) {
         goal.ledgerUnreadable = ledger === null;
         if (items?.length) {
           const jobIds = ledgerJobIds(items);
-          const listing = jobIds.map(id => `${id}（${[...new Set(items.filter(item => item.job_id === id).map(item => item.status))].join('、')}）`);
-          const reply = answerText(exec.agent.session?.log ?? [], { finished_at: Math.max(...items.map(item => item.at)) }, owner);
+          const candidates = jobIds.map(job_id => goalJobs.get(job_id) ?? { job_id });
+          const listing = candidates.map(job => {
+            const title = decisionTitle(job);
+            const statuses = new Set(items.filter(item => item.job_id === job.job_id).map(item => item.status));
+            return `${title === job.job_id ? '' : `「${title}」`}${job.job_id}（${[...statuses].join('、')}）`;
+          });
+          const event = decisionReply(exec.agent.session?.log ?? [], { finished_at: Math.max(...items.map(item => item.at)) }, owner);
+          const targets = JSON.stringify(items.map(itemId).sort());
+          const reply = event && bindReply(owner, event, 'goal', targets)?.targets === targets && messageText(event);
           const userConfirmed = cfg.plannerAnswers || jobIds.every(id => {
-            const decisions = userDecisions(id, reply);
-            return items.filter(item => item.job_id === id).every(item => decisions.get(item.key) === 'open');
+            const open = items.filter(item => item.job_id === id);
+            const indexes = open.filter(item => item.index).map(item => item.index).sort((a, b) => a - b);
+            const decisions = userDecisions(id, reply, candidates, indexes);
+            return open.every(item => decisions.get(item.key) === 'open');
           });
           if (!userConfirmed || acknowledge_open_items !== true) {
             refusal = `update_goal: 本会话含前任仍有 ${items.length} 项未完成但接受的条目：${listing.join('、')}。` +
-              (userConfirmed ? '' : `请先由用户确认这些未完成项，每行写一项，如「确认接受 ${items[0].job_id} ${items[0].row ? `报告第 ${items[0].row} 行` : `第 ${items[0].index} 条`}未满足」。`) +
+              (userConfirmed ? '' : `请先由用户确认这些未完成项，单独询问是否接受带着这些缺口完成目标。${confirmationHint(candidates)}`) +
               '原任务的核验或后续轮次确认条目已满足时，用 codex_review 重记原任务即可销项；否则请在 update_goal(action=complete) 中传 acknowledge_open_items: true。';
           } else {
             goal.completion = { session: owner, open_count: items.length, job_ids: jobIds,
