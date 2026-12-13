@@ -13153,7 +13153,9 @@ class MetricsLedgerTests(unittest.TestCase):
                 elapsed += 2.001
             return handle
 
-        with mock.patch.object(runner, "HOME", self.home):
+        # Windows native start refuses a missing or online CODEX_HOME before reaching start_job.
+        with mock.patch.object(runner, "HOME", self.home), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(Path(self.tmp.name) / "codex-home")}):
             for limit in ([], ["--max-storage-mb", "0.000001"]):
                 elapsed = 0
                 argv = ["codex_runner.py", "start", "--cwd", str(self.home), "--sandbox", "read-only", *limit]
