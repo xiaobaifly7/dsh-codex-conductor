@@ -321,7 +321,7 @@ FAKE_CODEX = textwrap.dedent(r"""
             deadline = time.monotonic() + 30
             while not (state / "release").exists() and time.monotonic() < deadline:
                 time.sleep(.01)
-        finish()
+        finish(os.environ.get("FAKE_REPORT_TEXT", "done"))
     elif mode in ("gated_ok", "gated_patch", "gated_command", "gated_read"):
         if mode == "gated_patch":
             Path("mine.txt").write_bytes(b"patch")
@@ -350,7 +350,7 @@ FAKE_CODEX = textwrap.dedent(r"""
                 say(type="item.started", item={**command, "status": "in_progress"})
                 Path("other.txt").read_bytes()
                 say(type="item.completed", item={**command, "status": "completed", "exit_code": 0})
-            finish()
+            finish(os.environ.get("FAKE_REPORT_TEXT", "done"))
         finally:
             active.rmdir()
     elif mode == "slow_ok":
@@ -10186,7 +10186,7 @@ class RunnerTests(unittest.TestCase):
 
                 patches = ["a.txt"] if action in ("same-path", "earlier-delete") else []
                 result = self.delivery_job(root, git, edit, cwd=sub, scope=["a.txt"], patches=patches,
-                                           command="cat a.txt", routing={"worktree_job_id": "job1"})
+                                           command="cat a.txt", reported=["a.txt"], routing={"worktree_job_id": "job1"})
                 self.assertNotIn("worktree_commit", result.keys())
                 self.assertNotIn("worktree_commits", result.keys())
                 self.assertTrue(result.get("needs_manual_review"))
@@ -10214,7 +10214,7 @@ class RunnerTests(unittest.TestCase):
                 if pending:
                     patches.append({"path": "report.txt", "kind": "add"})
                 result = self.delivery_job(root, git, edit, cwd=sub, scope=["a.txt", "gone.txt", "report.txt"],
-                                           patches=patches, routing={"worktree_job_id": "job1"})
+                                           patches=patches, reported=["a.txt", "gone.txt"], routing={"worktree_job_id": "job1"})
                 if pending:
                     commits.append(git("rev-parse", "HEAD").strip())
                 self.assertEqual(result.get("worktree_commits"), commits)
@@ -10302,7 +10302,7 @@ class RunnerTests(unittest.TestCase):
                            cwd=sub, check=True)
 
         result = self.delivery_job(root, git, (sub / path).read_bytes, cwd=sub, scope=[path],
-                                   command="cat " + path, after_patches=external_delete)
+                                   command="cat " + path, reported=[path], after_patches=external_delete)
         self.assertEqual(result["commands_run"], 1)
         self.assertNotIn("worktree_commit", result.keys())
         self.assertEqual(git("rev-parse", "HEAD"), head)
@@ -10385,7 +10385,8 @@ class RunnerTests(unittest.TestCase):
 
                 with mock.patch.object(runner, "observe_command", side_effect=capture):
                     result = self.delivery_job(root, git, lambda: target.write_bytes(b"produced"), cwd=sub, scope=["."],
-                                               command=command, after_patches=afterwards)
+                                               command=command, after_patches=afterwards,
+                                               reported=[path] if case == "still-present" else [])
                 self.assertNotIn("worktree_commit", result.keys())
                 self.assertEqual(git("rev-parse", "HEAD"), head)
 
@@ -10415,13 +10416,203 @@ class RunnerTests(unittest.TestCase):
                     subprocess.run(command.split(), cwd=sub, check=True, capture_output=True)
                     self.assertEqual(git("status", "--porcelain"), "D  sub/" + path + "\n")
 
-                result = self.delivery_job(root, git, remove, cwd=sub, scope=[path], command=command)
+                result = self.delivery_job(root, git, remove, cwd=sub, scope=[path], command=command, reported=[path])
                 self.assertEqual(result["commands_run"], 1)
                 self.assertNotIn("worktree_commit_error", result.keys())
                 self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
                 self.assertEqual(git("diff", "--name-status", head, "HEAD"), "D\tsub/" + path + "\n")
                 self.assertEqual(git("status", "--porcelain"), "")
                 self.assertEqual(result["files_changed"], [{"path": path, "change": "deleted"}])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_7e12b5_requires_each_deleted_file_in_the_report(self):
+        removed = ["proof/01.txt", "proof/02.txt", "proof/03.txt", "proof/05.txt"]
+        kept = ["report.md", *[f"proof/output-{i}.txt" for i in range(10)]]
+        commands = " && ".join(f'{tool} "{path}"' for tool, path in
+                               zip(("rm", "del", "Remove-Item", "git rm --"), removed))
+        for case in ("script", "omitted", "declared", "self-omitted", "self-declared"):
+            with self.subTest(case=case):
+                root, sub, git = self.git_repo("report-deletes-" + case)
+                (sub / "proof").mkdir()
+                for path in removed + kept[:5]:
+                    (sub / path).write_bytes(b"previous job")
+                git("add", "sub")
+                git("commit", "-qm", "previous delivery")
+                start = git("rev-parse", "HEAD").strip()
+                heads = []
+
+                def edit():
+                    for path in removed:
+                        (sub / path).unlink()
+                    if case.startswith("self-"):
+                        git("commit", "-qam", "remove evidence")
+                    heads.append(git("rev-parse", "HEAD").strip())
+                    for path in kept:
+                        (sub / path).write_bytes(b"output")
+
+                declared = case.endswith("declared")
+                result = self.delivery_job(
+                    root, git, edit, cwd=sub, scope=["proof", "report.md"], gemini=True,
+                    routing={"worktree_job_id": "job", "required_writes": ["proof", "report.md"]},
+                    reported=kept + (removed if declared else []),
+                    command="python script.py" if case == "script" else commands,
+                    expected_status="completed" if declared else "failed")
+                self.assertEqual(result["files_changed_total"], 15)
+                if declared:
+                    self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+                    self.assertEqual(set(git("diff", "--name-only", "--no-renames", start, "HEAD").splitlines()),
+                                     {"sub/" + path for path in kept + removed})
+                else:
+                    self.assertEqual(git("rev-parse", "HEAD").strip(), heads[0])
+                    self.assertEqual(git("diff", "--cached", "--name-only"), "")
+                    self.assertNotIn("worktree_commit", result)
+                    self.assertNotIn("worktree_commits", result)
+                    self.assertTrue(result["needs_manual_review"])
+                    self.assertIn("未声明", result["worktree_commit_error"])
+                    for path in removed:
+                        self.assertIn(path, result["worktree_commit_error"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_checks_deletions_in_each_claimed_commit(self):
+        for case in ("private", "shared", "mixed", "declared"):
+            with self.subTest(case=case):
+                shared = case == "shared"
+                declared = case == "declared"
+                root, sub, git = self.git_repo("restore-" + case)
+                git("switch", "-qc", "conv/fixture" if shared else "job/fixture")
+                heads = []
+
+                def edit():
+                    (sub / "a.txt").unlink()
+                    git("commit", "-qam", "remove")
+                    heads.append(git("rev-parse", "HEAD").strip())
+                    (sub / "a.txt").write_bytes(b"replacement")
+                    git("add", "sub/a.txt")
+                    if shared:
+                        (root / "peer.txt").write_bytes(b"peer")
+                        git("add", "peer.txt")
+                    git("commit", "-qm", "restore")
+                    heads.append(git("rev-parse", "HEAD").strip())
+                    if case == "mixed":
+                        (sub / "gone.txt").unlink()
+
+                patches = [{"path": "a.txt", "kind": kind} for kind in ("delete", "add")]
+                if case == "mixed":
+                    patches.append({"path": "gone.txt", "kind": "delete"})
+                result = self.delivery_job(
+                    root, git, edit, cwd=sub, scope=["."], routing={} if shared else {"worktree_job_id": "job"},
+                    patches=patches, reported=["report.txt"] if case == "mixed" else ["a.txt" if declared else "gone.txt"],
+                    expected_status="completed" if declared else "failed")
+                self.assertEqual(git("rev-parse", "HEAD").strip(), heads[-1])
+                if declared:
+                    self.assertEqual(result["worktree_commits"], heads)
+                else:
+                    self.assertEqual(result["error_kind"], "delivery_gap")
+                    self.assertIn("sub/a.txt", result["worktree_commit_error"])
+                    if case == "mixed":
+                        self.assertIn("sub/gone.txt", result["worktree_commit_error"])
+                    self.assertNotIn("worktree_commit", result)
+                    self.assertNotIn("worktree_commits", result)
+
+    @unittest.skipUnless(shutil.which("git") and os.access("/mnt/c/Windows/Temp", os.W_OK), "needs WSL on Windows")
+    def test_delivery_case_only_rename_requires_the_old_git_name(self):
+        for declared in (False, True):
+            with self.subTest(declared=declared), tempfile.TemporaryDirectory(dir="/mnt/c/Windows/Temp") as directory:
+                root, sub, git = self.git_repo(str(Path(directory) / "repo"))
+                head = git("rev-parse", "HEAD")
+
+                def edit():
+                    git("mv", "sub/a.txt", "sub/temp.txt")
+                    git("mv", "sub/temp.txt", "sub/A.txt")
+                    (sub / "A.txt").write_bytes(b"renamed")
+                    git("add", "sub/A.txt")
+
+                result = self.delivery_job(
+                    root, git, edit, scope=["sub"], routing={"worktree_job_id": "job", "required_writes": ["sub"]},
+                    reported=["sub/A.txt", "sub/a.txt"] if declared else ["sub/A.txt"],
+                    expected_status="completed" if declared else "failed")
+                if declared:
+                    self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+                    self.assertEqual(set(git("diff", "--name-status", "--no-renames", "HEAD^", "HEAD").splitlines()),
+                                     {"D\tsub/a.txt", "A\tsub/A.txt"})
+                else:
+                    self.assertEqual(git("rev-parse", "HEAD"), head)
+                    self.assertIn("sub/a.txt", result["worktree_commit_error"])
+                    self.assertEqual(result["error_kind"], "delivery_gap")
+
+    @unittest.skipUnless(shutil.which("git") and os.access("/mnt/c/Windows/Temp", os.W_OK), "needs WSL on Windows")
+    def test_delivery_ignores_invalid_report_paths_and_keeps_unambiguous_case(self):
+        for declared in (False, True):
+            with self.subTest(declared=declared), tempfile.TemporaryDirectory(dir="/mnt/c/Windows/Temp") as directory:
+                root, sub, git = self.git_repo(str(Path(directory) / "repo"))
+                reported = ["sub/\ud800~1/gone.txt"]
+                if declared:
+                    reported.append("sub/GONE.txt")
+                result = self.delivery_job(root, git, (sub / "gone.txt").unlink, scope=["sub"], reported=reported,
+                                           command="rm sub/gone.txt", expected_status="completed" if declared else "failed")
+                if declared:
+                    self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+                else:
+                    self.assertEqual(result["error_kind"], "delivery_gap")
+                    self.assertIn("sub/gone.txt", result["worktree_commit_error"])
+                    self.assertNotIn("worktree_commit", result)
+
+    @unittest.skipUnless(shutil.which("git") and os.access("/mnt/c/Windows/Temp", os.W_OK), "needs WSL on Windows")
+    def test_delivery_short_directory_report_requires_a_verifiable_parent(self):
+        for live in (True, False):
+            with self.subTest(live=live), tempfile.TemporaryDirectory(dir="/mnt/c/Windows/Temp") as directory:
+                root, sub, git = self.git_repo(str(Path(directory) / "repo"))
+                target = sub / "Meeting minutes archive" / "notes.txt"
+                target.parent.mkdir()
+                target.write_bytes(b"previous job")
+                alias = sub / "MEETIN~1"
+                if not alias.exists():
+                    self.skipTest("8.3 short names unavailable")
+                self.assertTrue(alias.samefile(target.parent))
+                git("add", "sub")
+                git("commit", "-qm", "input")
+                head = git("rev-parse", "HEAD")
+
+                def edit():
+                    target.unlink()
+                    if live:
+                        self.assertTrue(alias.samefile(target.parent))
+                    else:
+                        target.parent.rmdir()
+                        self.assertFalse(alias.exists())
+
+                result = self.delivery_job(
+                    root, git, edit, scope=["sub"], routing={"worktree_job_id": "job", "required_writes": ["sub"]},
+                    reported=["sub/MEETIN~1/notes.txt"], command='rm "sub/Meeting minutes archive/notes.txt"',
+                    expected_status="completed" if live else "failed")
+                if live:
+                    self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
+                    self.assertEqual(git("diff", "--name-status", "HEAD^", "HEAD"),
+                                     "D\tsub/Meeting minutes archive/notes.txt\n")
+                else:
+                    self.assertEqual(git("rev-parse", "HEAD"), head)
+                    self.assertEqual(result["error_kind"], "delivery_gap")
+                    self.assertIn("sub/Meeting minutes archive/notes.txt", result["worktree_commit_error"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_delivery_reported_deletion_still_needs_ownership(self):
+        for case in ("mention", "prior"):
+            with self.subTest(case=case):
+                root, sub, git = self.git_repo("delete-owner-" + case)
+                head = git("rev-parse", "HEAD")
+                target = sub / "gone.txt"
+                if case == "prior":
+                    target.write_bytes(b"uncommitted previous job")
+                result = self.delivery_job(
+                    root, git, target.unlink if case == "prior" else target.read_bytes, cwd=sub, scope=["gone.txt"],
+                    gemini=True, routing={"worktree_job_id": "job", "required_writes": ["gone.txt"]},
+                    reported=["gone.txt"], command="rm gone.txt" if case == "prior" else "cat gone.txt",
+                    after_patches=target.unlink if case == "mention" else None,
+                    expected_status="completed" if case == "prior" else "failed")
+                self.assertEqual(result.get("manual_review_reason"),
+                                 "preexisting_changes" if case == "prior" else "delivery_gap")
+                self.assertNotIn("worktree_commit", result)
+                self.assertEqual(git("rev-parse", "HEAD"), head)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "POSIX atomic save")
     def test_delivery_review_own_atomic_save_after_patch(self):
@@ -10573,8 +10764,10 @@ class RunnerTests(unittest.TestCase):
                 head = git("rev-parse", "HEAD").strip()
                 routing = {"worktree_path": str(root), "worktree_branch": git("branch", "--show-current").strip(), "worktree_base": head}
                 prompt = json.dumps({"prompt": "fixture", "context": {**self.sample_context(), "routing": routing}})
+                report = self.sample_report(files_changed=["mine.txt", "a.txt", "gone.txt"] if mode == "gated_patch" else [])
                 job = self.invoke("--context-json", "--cwd", str(sub), "--sandbox", "workspace-write",
-                                  "--scope", ".", "--no-diff", command="start", mode=mode, prompt=prompt)
+                                  "--scope", ".", "--no-diff", "--schema", str(RUNNER.parents[1] / "report.v2.schema.json"),
+                                  command="start", mode=mode, prompt=prompt, env={"FAKE_REPORT_TEXT": json.dumps(report)})
                 try:
                     self.wait_for(lambda: (self.state / f"ready-{index}").exists())
                     subprocess.run([sys.executable, "-B", "-c",
@@ -10798,13 +10991,18 @@ class RunnerTests(unittest.TestCase):
             self.skipTest("8.3 short names unavailable")
         return Path(buffer.value)
 
-    def invoke_delivery_patch(self, root, cwd, path, *, scope=".", action="update"):
+    def invoke_delivery_patch(self, root, cwd, path, *, scope=".", action="update", reported=None):
         branch = subprocess.check_output(["git", "-C", str(root), "branch", "--show-current"], text=True).strip()
         route = {"worktree_path": str(root), "worktree_branch": branch}
         prompt = json.dumps({"prompt": "fixture", "context": {**self.sample_context(), "routing": route}})
+        env = {"FAKE_PATCH": str(path), "FAKE_ACTION": action}
+        schema = ()
+        if action.startswith("delete"):
+            schema = ("--schema", str(RUNNER.parents[1] / "report.v2.schema.json"))
+            env["FAKE_REPORT_TEXT"] = json.dumps(self.sample_report(files_changed=[str(reported or path)]))
         return self.invoke("--context-json", "--cwd", str(cwd), "--sandbox", "workspace-write",
-                           "--scope", scope, "--no-diff", command="start" if action.endswith("gated") else "run",
-                           mode="delivery_patch", prompt=prompt, env={"FAKE_PATCH": str(path), "FAKE_ACTION": action})
+                           "--scope", scope, "--no-diff", *schema, command="start" if action.endswith("gated") else "run",
+                           mode="delivery_patch", prompt=prompt, env=env)
 
     @unittest.skipUnless(os.name != "nt" and shutil.which("git") and os.access("/mnt/c/Windows/Temp", os.W_OK),
                          "needs WSL with a writable Windows volume")
@@ -10941,7 +11139,7 @@ class RunnerTests(unittest.TestCase):
                     result = self.delivery_job(root, git, lambda: target.write_bytes(b"new"), cwd=sub,
                                                scope=["node_modules"], command="echo new > " + path)
                 else:
-                    result = self.delivery_job(root, git, target.unlink, cwd=sub, scope=[path])
+                    result = self.delivery_job(root, git, target.unlink, cwd=sub, scope=[path], reported=[path])
                 if case != "unknown":
                     self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
                     self.assertEqual(git("diff", "--name-only", head, "HEAD"), "sub/" + path + "\n")
@@ -11005,7 +11203,7 @@ class RunnerTests(unittest.TestCase):
                 git("add", "sub")
                 git("commit", "-qm", "input")
                 alias = self.short_path(target)
-                result = self.invoke_delivery_patch(root, sub, alias, action=action)
+                result = self.invoke_delivery_patch(root, sub, alias, action=action, reported=target)
                 self.assertEqual(result.get("worktree_commit"), git("rev-parse", "HEAD").strip())
                 self.assertEqual(git("diff", "--name-only", "HEAD^", "HEAD").splitlines(),
                                  [target.relative_to(root).as_posix()])
@@ -14409,6 +14607,7 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertEqual(result_wr.get("unexpected_deletions"), ["extra/temp.txt"])
         self.assertEqual(git_in(wt, "rev-parse", "HEAD").strip(), base_head)
         authorized = {"cwd": str(wt), "scope": ["src/a.txt", "extra/temp.txt"],
+                      "structured": RunnerTests().sample_report(files_changed=["src/a.txt", "extra/temp.txt"]),
                       "files_changed": [*result_wr["files_changed"], {"path": "src/a.txt", "change": "modified"}]}
         self.runner.commit_worktree(ctx, run_dir, authorized, baseline=(base_head, {}))
         self.assertIn("worktree_commit", authorized)
@@ -14492,7 +14691,7 @@ class PerJobWorktreeTests(unittest.TestCase):
             "cwd": str(slot / "subdir"),
             "scope": ["a.txt"],
             "files_changed": [{"path": "a.txt", "change": "deleted"}],
-            "structured": {"summary": "deleted subdir/a.txt", "criteria": [{"criterion": "c1", "status": "met", "evidence": "ok"}]},
+            "structured": RunnerTests().sample_report(files_changed=["a.txt"]),
         }
         self.runner.commit_worktree(ctx, run_dir, res_sub_ok, baseline=(base_head, {}))
         self.assertNotEqual(git_in(slot, "rev-parse", "HEAD").strip(), base_head)
