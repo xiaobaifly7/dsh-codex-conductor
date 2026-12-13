@@ -61,7 +61,8 @@ function decisionNumber(text) {
 
 const jobNumber = /^(?:J\d+|\d{8}-\d{6}-[\w-]+)$/u;
 function decisionTarget(name, jobId, candidates) {
-  const token = name.replace(/的$/u, '').replace(/^(?:作业|任务|Codex)/u, '').replace(/(?:作业|任务)$/u, '');
+  const token = name.replace(/的$/u, '').replace(/^(?:作业|任务|Codex)/u, '').replace(/(?:作业|任务)$/u, '')
+    .replace(/^(?:「([^」]+)」|“([^”]+)”|"([^"]+)")$/u, '$1$2$3');
   if (name === jobId || token === jobId) return jobId;
   // 明确点了其他作业时，不能回退到唯一待确认作业，也不能把 J10 当 J1。
   if (jobNumber.test(token) || candidates.some(job => job.job_id === token)) return token;
@@ -72,12 +73,39 @@ function decisionTarget(name, jobId, candidates) {
 }
 
 const decisionVerb = /(?:我)?(?:只|仅)?(确认接受|同意接受|不接受|不同意|继续做|继续处理|取消确认|取消|撤销|除了|接受|同意|确认)/u;
+const decisionItem = /(报告偏差|偏差|越界|范围外改动|报告|验收)?第([\d一二三四五六七八九十两、]+)(条|项|行)(未满足|已满足)?$/u;
+const decisionGroup = /(?:(这|前|后)(几|[\d一二三四五六七八九十两]+)[条项]|这些(?:条目|验收项)?)?(?:全部|全都|都)?$/u;
+
+// 先把明确点名的任务换成作业号，避免把标题里的“条件”“确认”等字样当成用户的语气或决定。
+function resolveDecisionName(part, jobId, candidates) {
+  const text = part.replace(/[.!！]$/u, '');
+  const title = text.replace(/[：:]$/u, '');
+  // 单独一段只认完整标题或引号标出的名称，任务书里也可能写着“如果通过测试”或“全部接受”。
+  const fullTitle = name => candidates.some(job => decisionTitle(job).replace(/\s+/g, '') === name);
+  if (fullTitle(title) || /^[「“"]/u.test(title) && /[」”"]$/u.test(title)) {
+    const named = decisionTarget(title, jobId, candidates);
+    if (named) return part.replace(title, named);
+  }
+  for (const action of text.matchAll(new RegExp(decisionVerb.source, 'gu'))) {
+    const before = text.slice(0, action.index);
+    const after = text.slice(action.index + action[0].length);
+    const detail = before + after;
+    const subject = detail.slice(0, (decisionItem.exec(detail) ?? decisionGroup.exec(detail)).index).replace(/[：:]$/u, '');
+    if (!subject || !(before || after).startsWith(subject)) continue;
+    if (/^(?:如果|假如|要是|只要|除非|前提|是否)/u.test(subject) && !fullTitle(subject)) continue;
+    const id = decisionTarget(subject, jobId, candidates);
+    if (id) return before ? id + part.slice(subject.length) : action[0] + id + part.slice(action[0].length + subject.length);
+  }
+  return part;
+}
 
 // 逗号也可以分隔动词和宾语。只有两边各有决定时才拆开，避免将“第 1 条，接受”扩大到全部。
-function decisionClauses(line) {
+function decisionClauses(line, jobId, candidates) {
   const text = line.replace(/\s+/g, '').replace(/(?<=\d)[，,](?=\d)/gu, '、').replace(/[，,]放弃这一环[。.!！]?$/u, '');
+  const parts = text.split(/[，,]/u).map(part => resolveDecisionName(part, jobId, candidates));
+  if (parts.some(part => /[?？吗么]|是否|如果|假如|要是|只要|除非|前提|条件|的话|但要|才(?:能|可)?接受/u.test(part))) return [];
   const clauses = [];
-  for (const part of text.split(/[，,]/u)) {
+  for (const part of parts) {
     if (clauses.length && !(decisionVerb.test(clauses.at(-1)) && decisionVerb.test(part))) clauses[clauses.length - 1] += part;
     else clauses.push(part);
   }
@@ -94,8 +122,7 @@ export function userDecisions(jobId, reply, candidates = [], indexes = []) {
   };
   let target = candidates.length === 1 ? candidates[0].job_id : undefined;
   for (const line of reply.split(/[\n。；;]/u)) {
-    if (/[?？吗么]|是否|如果|假如|要是|只要|除非|前提|条件|的话|但要|才(?:能|可)?接受/u.test(line)) continue;
-    for (const part of decisionClauses(line)) {
+    for (const part of decisionClauses(line, jobId, candidates)) {
       const text = part.replace(/^(?:但是?|不过)/u, '').replace(/[.!！]$/u, '');
       if (/^[^：:]+[：:]$/u.test(text) || jobNumber.test(text)) {
         target = decisionTarget(text.replace(/[：:]$/u, ''), jobId, candidates);
@@ -105,8 +132,8 @@ export function userDecisions(jobId, reply, candidates = [], indexes = []) {
       if (!action) continue;
       const verb = action[1];
       const detail = text.replace(decisionVerb, '').replace(/[：:]/gu, '');
-      const item = /(报告偏差|偏差|越界|范围外改动|报告|验收)?第([\d一二三四五六七八九十两、]+)(条|项|行)(未满足|已满足)?$/u.exec(detail);
-      const group = /(?:(这|前|后)(几|[\d一二三四五六七八九十两]+)[条项]|这些(?:条目|验收项)?)?(?:全部|全都|都)?$/u.exec(detail);
+      const item = decisionItem.exec(detail);
+      const group = decisionGroup.exec(detail);
       const value = /^(?:不|继续|取消|撤销|除了)/u.test(verb) ? 'deny' : verb === '确认' ? 'met' : 'open';
       if ((value === 'met') !== (item?.[4] === '已满足')) continue;
       const name = detail.slice(0, (item ?? group).index);

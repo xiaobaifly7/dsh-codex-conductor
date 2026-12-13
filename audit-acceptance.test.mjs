@@ -111,12 +111,59 @@ test('natural confirmation: partial, unrecognized and conflicting clauses stay i
   await assert.rejects(submit([message('确认第 1 条已满足')]), /第 1 条为 not_met/);
 });
 
-test('natural confirmation: ambiguous replies name both jobs, explicit replies authorize only one', async context => {
-  const { source, jobs, submit } = ruleEngine(context);
+function twoPendingJobs(context, title) {
+  const f = ruleEngine(context);
+  const { source, jobs } = f;
+  if (title) source.context.task = title;
   const other = structuredClone(source);
   other.job_id = 'J2';
   other.context.task = '账单导出';
   jobs.push(source, other);
+  return { ...f, other };
+}
+
+for (const [title, text] of [
+  ['筛选条件', '筛选条件全部接受'],
+  ['筛选条件', [1, 2, 3, 4, 5].map(i => `确认接受筛选条件任务 第 ${i} 条未满足`).join('\n')],
+  ['确认弹窗', '确认弹窗全部接受'],
+  ['规则引擎', '「规则引擎」全部接受'],
+  ['规则引擎', '“规则引擎”全部接受'],
+  ['规则引擎', '"规则引擎"全部接受'],
+]) {
+  test(`named confirmation: ${text.split('\n')[0]}`, async context => {
+    const { source, other, submit, writes, read } = twoPendingJobs(context, title);
+    const log = [message(text)];
+    await assert.rejects(submit(log, undefined, '', other), /第 1 条为 not_met/);
+    await submit(log);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(read('accepted-open').items.map(item => [item.job_id, item.index, item.status, item.support, item.decided_by]),
+      [1, 2, 3, 4, 5].map(i => [source.job_id, i, 'not_met', ['user'], 'user']));
+  });
+}
+
+test('named confirmation: questions, conditions, denials and ambiguous titles grant nothing', async context => {
+  const { submit, other, writes } = twoPendingJobs(context, '筛选条件');
+  for (const text of ['筛选条件全部接受吗？', '如果筛选条件符合要求，全部接受', '「筛选条件」全部接受，前提是能回滚',
+    '筛选条件不接受', '不接受“筛选条件”', '确认接受筛选条件任务 第 1 条未满足？']) {
+    await assert.rejects(submit([message(text)]), /第 1 条为 not_met/);
+  }
+  other.context.task = '筛选条件导出';
+  for (const text of ['筛选条件全部接受', '「筛选条件」全部接受']) {
+    await assert.rejects(submit([message(text)]), /指的是哪个任务/);
+  }
+  assert.equal(writes.length, 0);
+});
+
+test('named confirmation: wording in the task brief cannot hide a real condition or decision', async context => {
+  const { source, submit } = ruleEngine(context);
+  source.context.task = '确认弹窗中如果通过测试，显示全部接受按钮';
+  await assert.rejects(submit([message('如果通过测试，接受第 1 条')]), /第 1 条为 not_met/);
+  await assert.rejects(submit([message('如果通过测试全部接受')]), /第 1 条为 not_met/);
+  await submit([message('全部接受')]);
+});
+
+test('natural confirmation: ambiguous replies name both jobs, explicit replies authorize only one', async context => {
+  const { source, jobs, submit, other } = twoPendingJobs(context);
   for (const text of ['同意', '确认接受这几项', '全部接受']) {
     for (const job of jobs) {
       await assert.rejects(submit([message(text)], undefined, '', job), error =>
