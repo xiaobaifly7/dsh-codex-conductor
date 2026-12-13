@@ -78,7 +78,7 @@ test(`F8: ${ownerDecisions} inline invalid-report settlement releases locks and 
   });
   vm.runInContext(section('  const inFlightAutoResolves =', '  const NON_WORKING_INTENT_STATES ='), context);
   vm.runInContext(section('  async function _attemptAutoResolveConflictUnlocked(', '  function computeSupersededAutoResolveMap('), context);
-  vm.runInContext(section('  const deliveryEvidence =', '  const slotMergeDeletionOpts ='), context);
+  vm.runInContext(section('  const mayDeliver =', '  const slotMergeDeletionOpts ='), context);
   vm.runInContext(section('  async function settleJobWorktree(', '  async function '), context);
   context.dispatch = async (_args, exec, _a, _b, _c, _d, routing, hooks) => {
     const id = `child-${++dispatches}`;

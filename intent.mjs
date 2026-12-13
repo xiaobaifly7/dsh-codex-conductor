@@ -60,6 +60,8 @@ const MERGE_REASON_LABELS = Object.freeze({
   worktree_dirty: '工作区有未提交改动',
   staged_changes: '原目录暂存区有未提交改动',
   target_not_checked_out: '原目录当前不在目标分支',
+  main_merging: '原目录的合并尚未结束',
+  merged_conflict: '已合并，原冲突现场留在槽位',
   conflict: '合并到主线时发生代码冲突',
   ignored_clash: '被忽略文件同名冲突',
   commit_error: '执行单改动自动提交失败',
@@ -1447,7 +1449,7 @@ function isExemptMergeIssue(issue) {
   if (!issue || typeof issue !== 'object') return true;
   if (issue.exempt === true) return true;
   if (issue.status === 'ok' || issue.status === 'idle' || isInformationalMergeIssue(issue)) return true;
-  if (issue.status === 'retained' && issue.reason === 'ignored_clash') return true;
+  if (issue.status === 'retained' && ['ignored_clash', 'merged_conflict'].includes(issue.reason)) return true;
   if (isNonBlockingMergeWarning(issue)) return true;
   return false;
 }

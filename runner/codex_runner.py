@@ -15,6 +15,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 import errno
+import filecmp
 from functools import cache
 import hashlib
 import http.client
@@ -27,6 +28,7 @@ import posixpath
 import queue
 import random
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -2136,7 +2138,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                 if (isinstance(ev, dict) and ev.get("type") == "item.completed"
                         and (ev.get("item") or {}).get("type") == "file_change"):
                     ev["runner_observed_ns"] = observed
-                    if worktree and ev["item"].get("status", "completed") == "completed":
+                    if args.sandbox != "read-only" and ev["item"].get("status", "completed") == "completed":
                         for change in ev["item"].get("changes", []):
                             observe_patch(args, state, change, observed)
                     raw = (json.dumps(ev) + "\n").encode("utf-8")
@@ -2173,9 +2175,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                                     command_starts[item["id"]] = (step, received)
                     elif kind == "item.completed":
                         began = active_commands.pop(item.get("id"), None)
-                        if worktree:
-                            state.setdefault("command_evidence", []).append(
-                                (began, observed, (item.get("command") or "").replace("\\", "/")))
+                        if worktree and item.get("status", "completed") == "completed" and not item.get("exit_code"):
+                            observe_command(args, state, began, observed, item.get("command") or "")
                         if repeat_guard and repeat_guard.enabled:
                             started_command = command_starts.pop(item.get("id"), None)
                             repeat_guard.complete(item, started_command, received)
@@ -3280,8 +3281,20 @@ def bind_short_path(path, names, deleted):
                 actual = names.get(key)
                 if actual is None:
                     return None
-            else:
+            elif IS_WIN:
                 names[key] = actual
+            else:
+                try:
+                    info = os.lstat(os.path.join(full, alias))
+                    with os.scandir(full) as entries:
+                        matches = [entry.name for entry in entries if entry.inode() == info.st_ino]
+                    if not info.st_ino or len(matches) != 1:
+                        return None
+                    actual = matches[0]
+                    if not os.path.samestat(info, os.lstat(os.path.join(full, actual))):
+                        return None
+                except OSError:
+                    return None
         full = os.path.join(full, actual)
     return full
 
@@ -3292,18 +3305,22 @@ def observe_patch(args, state, change, observed):
     deleted = operation in ("delete", "deleted")
     identity = None
     names = getattr(args, "_short_names", None)
-    if IS_WIN and "~" in path:
-        original = os.path.abspath(os.path.join(args.cwd, local_path(path)))
+    full = _lexical_path(args.cwd, path)
+    if first_link(os.path.dirname(full)):
+        state.setdefault("through_links", set()).add(full)
+        return
+    if not ((getattr(args, "context", None) or {}).get("routing") or {}).get("worktree_path"):
+        return
+    if "~" in path and (IS_WIN or _is_windows_backed_path(full)):
+        original = os.path.abspath(os.path.join(args.cwd, local_path(path).replace("\\", os.sep)))
         path = bind_short_path(original, names.aliases if names else {}, deleted)
         if path is None or (deleted and normalized_path(original) != normalized_path(path)
-                            and not names.confirms_delete(original, path)):
-            state["unresolved_short_delete"] = original
+                            and not (names and names.confirms_delete(original, path))):
+            state["unresolved_short"] = ("unresolved_short_delete" if deleted else "unresolved_short_path", original)
             return
         change["path"] = path
-    full = _lexical_path(args.cwd, path)
-    if IS_WIN and not deleted:
-        if first_link(os.path.dirname(full)):
-            return
+        full = normalized_path(path)
+    if not deleted:
         try:
             info = os.lstat(full)
         except OSError:
@@ -3425,15 +3442,119 @@ def concurrent_owner(full, foreign_roots):
     return next(iter(owners)) if len(owners) == 1 else None
 
 
-def delivery_changes(root, changes, reported, delivery):
+def _command_steps(command):
+    # A backslash escapes in a POSIX shell and separates path parts in PowerShell and cmd.
+    if not re.match(r"""\s*["']?(?:[^\s"'\\]*/)?(?:bash|sh|zsh)["']?\s""", command):
+        command = command.replace("\\", "/")
+    try:
+        words = shlex.split(command)
+        if words and re.search(r"(?i)(?:^|/)(?:bash|sh|zsh|pwsh|powershell|cmd)(?:\.exe)?$", words[0]):
+            for index, option in enumerate(words):
+                if option.lower() in ("-c", "-lc", "-command", "/c"):
+                    words = shlex.split(" ".join(words[index + 1:]))
+                    break
+    except ValueError:
+        return
+    start = 0
+    for index, word in enumerate([*words, "&&"]):
+        if word == "&&":
+            yield [part.replace("\\", "/") for part in words[start:index]]
+            start = index + 1
+
+
+def _command_effect(words):
+    """Distinguish removal, explicit output and ordinary scripts from read-only operations."""
+    if not words or any(option.lower() in ("--dry-run", "-whatif") for option in words):
+        return None
+    tool = words[0].rsplit("/", 1)[-1].lower().removesuffix(".exe")
+    if tool == "git":
+        parts = words[1:]
+        base = ""
+        while parts and parts[0].startswith("-"):
+            if parts[0] == "-C" and len(parts) > 1:
+                base = os.path.join(base, parts[1])
+            parts = parts[2:] if parts[0] in ("-C", "-c") else parts[1:]
+        if not parts or parts[0] in ("log", "diff", "show", "status", "grep", "ls-files", "ls-tree", "rev-parse",
+                                     "rev-list", "blame", "cat-file", "branch", "show-ref", "add", "commit"):
+            return None
+        if parts[0] == "apply" and any(option in parts for option in ("--check", "--stat", "--numstat", "--summary", "--cached")):
+            return None
+        if parts[0] == "rm":
+            if "--cached" in parts or any(re.fullmatch(r"-[a-z]*n[a-z]*", word) for word in parts):
+                return None
+            return "delete", [os.path.join(base, path) for path in parts[1:] if not path.startswith("-")]
+    if tool in ("rm", "del", "remove-item", "unlink"):
+        return "delete", words[1:]
+    if tool in ("mv", "cp", "move-item", "copy-item") and len(words) >= 3:
+        return "output", words[-1:]
+    if (tool in ("cat", "type", "head", "tail", "less", "more", "echo", "printf", "grep", "rg", "ls", "dir", "stat",
+                 "find", "wc", "get-content", "get-childitem", "get-item", "select-string", "write-output", "get-filehash")
+            or (tool == "sed" and not any(word.startswith(("-i", "--in-place")) for word in words))):
+        if len(words) >= 3 and words[-2] in (">", ">>"):
+            return "output", words[-1:]
+        return ("output", [words[-1].lstrip(">")]) if words[-1].startswith(">") else None
+    if tool.startswith("python") and "-c" in words and ".read" in " ".join(words) and ".write" not in " ".join(words):
+        return None
+    return "script", words[1:]
+
+
+def observe_command(args, state, began, completed, command):
+    if began is None or began > completed:
+        return
+    declared = getattr(args, "scope", None) or ()
+    scope = {reported_path(args.cwd, path) for path in declared}
+    evidence = getattr(args, "evidence_dir", None)
+    text = command.replace("\\", "/")
+    # The visible part of a truncated script that only lists files is no evidence of a copy.
+    listing = (re.search(r"(?i)\b(?:get-childitem|ls|dir|print\s*\(|listdir\s*\(|iterdir\s*\()", text)
+               and not re.search(r"(?i)\b(?:copy\w*|copy-item|move-item|write\w*|set-content|cp|mv)\b|\.\s*read_bytes\(\)", text))
+    if (getattr(args, "engine", None) == "gemini" and evidence and text.endswith("…") and not listing
+            and re.search(r"""@['"]\r?\n""", text) and os.fspath(evidence).replace("\\", "/") in text):
+        literals = {token.rstrip("/") for token in re.findall(r"""['"]([^'"\r\n]+)['"]""", text)}
+        destinations = {reported_path(args.cwd, path) for path in declared if path.replace("\\", "/").rstrip("/") in literals}
+        if destinations:
+            state.setdefault("command_evidence", []).append((began, completed, "evidence_copy", text, destinations))
+    for words in _command_steps(command):
+        if not (effect := _command_effect(words)):
+            continue
+        kind, operands = effect
+        known = set()
+        for operand in operands:
+            if not operand or operand.startswith("-") or "\0" in operand:
+                continue
+            full = _lexical_path(args.cwd, operand)
+            if Path(full).is_relative_to(normalized_path(args.cwd)) or full in scope:
+                known.add(full)
+        if kind == "script":
+            known.update(state.get("patch_times", ()))
+            known.update(scope)
+        identities = {}
+        for full in known:
+            if first_link(os.path.dirname(full)):
+                continue
+            try:
+                info = os.lstat(full)
+                identities[full] = (info.st_dev, info.st_ino)
+            except FileNotFoundError:
+                identities[full] = None
+            except OSError:
+                continue
+        state.setdefault("command_evidence", []).append((began, completed, kind, " ".join(words), identities))
+
+
+def delivery_changes(root, changes, delivery):
     """A snapshot is evidence of a difference. Only matching tool activity can claim it for delivery."""
     patches = delivery["patches"]
     commands = delivery["commands"]
-    declared = {reported_path(root, path) for path in reported}
+    private = delivery.get("private_root")
+    required = delivery.get("required_roots") or ()
     owned = set()
     for path, kind in changes:
         full = reported_path(root, path)
-        if not commands and full not in patches:
+        # a513b5 reported 78 evidence files as one directory line: a required directory declares its files too.
+        declared = (private and Path(full).is_relative_to(private)
+                    and (full in delivery["reported"] or not outside_paths(required, [(full, path)])))
+        if not commands and full not in patches and not declared:
             continue
         deleted = kind in ("deleted", "delete")
         try:
@@ -3447,25 +3568,47 @@ def delivery_changes(root, changes, reported, delivery):
             changed = 0
         except OSError:
             continue
-        if full in patches:
-            observed, action, identity = patches[full]
-            if (changed <= observed and deleted == (action in ("delete", "deleted"))
-                    and (identity is None or identity == (info.st_dev, info.st_ino))):
+        patch = patches.get(full)
+        current = None if deleted else (info.st_dev, info.st_ino)
+        if patch:
+            observed, action, identity = patch
+            if changed <= observed and deleted == (action in ("delete", "deleted")) and identity == current:
                 owned.add(full)
                 continue
+        # Nothing else writes to a job's own worktree. 0.9.274 delivered every reported file a command window covered;
+        # files the report omits outside the required paths stay undelivered, as before.
+        # requiring a parsed write step lost heredoc, pipeline and truncated-script outputs (70-job replay, 2026-12-13).
+        if declared and not deleted and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not first_link(full):
+            owned.add(full)
         insensitive = IS_WIN or _is_windows_backed_path(full)
         name = path.lower() if insensitive else path
         names = (name, "./" + name, full.replace("\\", "/"))
-        for began, completed, command in reversed(commands):
-            if completed < changed:
-                break
-            if changed and began is not None and changed < began:
+        for began, completed, effect, text, identities in reversed(commands):
+            if deleted != (effect == "delete") or (patch and began < patch[0]):
+                continue
+            if not deleted and not began <= changed <= completed:
+                continue
+            if effect == "evidence_copy":
+                if (kind != "added" or patch or full not in delivery["reported"] or os.path.dirname(full) not in identities
+                        or not stat.S_ISREG(info.st_mode) or first_link(full)):
+                    continue
+                source = Path(delivery["evidence_dir"]) / os.path.basename(path)
+                try:
+                    if first_link(source) or not source.is_file() or not filecmp.cmp(source, full, shallow=False):
+                        continue
+                except OSError:
+                    continue
+            elif full in identities:
+                if identities[full] != current:
+                    continue
+            elif effect != "script" or patch:
                 continue
             if insensitive:
-                command = command.lower()
-            if full in declared or any(name in command and re.search(r"(?<![\w./-])" + re.escape(name) + r"(?![\w./-])", command)
-                                       for name in names):
+                text = text.lower()
+            if (effect != "script" or full in delivery["reported"] or
+                    any(name in text and re.search(r"(?<![\w./-])" + re.escape(name) + r"(?![\w./-])", text) for name in names)):
                 owned.add(full)
+                delivery["actions"][full, deleted] += 1
                 break
     return owned
 
@@ -3503,7 +3646,7 @@ def worktree_inputs(worktree, routing, initial):
 
 
 def files_changed(root, before, event_changes, scope=None, ignore=None, own_roots=None, foreign_roots=None,
-                  reported=(), scope_paths=None, delivery=None):
+                  reported=(), scope_paths=None, delivery=None, observed_links=()):
     """What a writer touched: a snapshot diff catches shell writes too; events only cover Codex's patch tool.
     Paths matching an ignore regex (files other processes keep writing) are dropped before the 300-entry cap.
     Keep own events and reported writes. Only a unique peer claim moves to files_changed_elsewhere."""
@@ -3516,10 +3659,13 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
     # agy on Windows reports X:\ paths; unmapped, every one of them read as a change outside the scope (2026-11-22).
     rel = lambda p: os.path.relpath(expand_short_path(os.path.join(root, local_path(p))), root).replace(os.sep, "/")
     events = {}
+    actions = Counter()
     for p, k in event_changes:
         if p:
             name = rel(p)
             key = normalized_path(os.path.join(root, name))
+            if delivery is not None:
+                actions[key, k in ("delete", "deleted")] += 1
             if k != "update" or key not in events or events[key][1] != "add":
                 events[key] = (name, k)
     if after is not None:
@@ -3552,6 +3698,7 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
             explicit.setdefault(reported_path(root, path), path.replace("\\", "/"))
     linked_parents = {parent for parent in {os.path.dirname(full) for full in explicit} if first_link(parent)}
     through_links = {full for full in explicit if os.path.dirname(full) in linked_parents}
+    through_links.update(observed_links)
     elsewhere = []
     if foreign_roots and own_roots:
         inside = lambda path, base: path == base or path.startswith(base.rstrip(os.sep) + os.sep)
@@ -3568,9 +3715,16 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
     changes.sort()
     elsewhere.sort(key=lambda c: c["path"])
     if delivery is not None:
+        delivery.update(actions=actions, reported={reported_path(root, path) for path in reported})
         eligible = ((path, kind) for path, kind in changes if normalized_path(os.path.join(root, path)) not in through_links)
-        owned = delivery_changes(root, eligible, reported, delivery)
-        delivery.update(changed=owned,
+        owned = delivery_changes(root, eligible, delivery)
+        if required := delivery.get("required_roots"):
+            delivery["required_changes"] = {}
+            for path, kind in changes:
+                full = reported_path(root, path)
+                if not outside_paths(required, [(full, path)]):
+                    delivery["required_changes"][full] = (path, kind)
+        delivery.update(changed=owned, through_links=through_links, ignore=patterns,
                         peer={reported_path(root, item["path"]) for item in elsewhere},
                         before=before, created=[path for path, kind in changes
                                                if kind == "added" and reported_path(root, path) in owned])
@@ -3589,14 +3743,37 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
             **({"ignore_warnings": warnings} if warnings else {})}
 
 
-def git(cwd, *argv, deadline, env=None, program="git", ok_codes=(0,), input_bytes=None):
+def _git_ref_transaction(command, options, request, prepared, timeout):
+    """Check HEAD under the prepared branch lock. Git rejects verifying HEAD and updating its referent together."""
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as proc:
+        timer = threading.Timer(timeout, proc.kill)
+        timer.start()
+        try:
+            proc.stdin.write(request)
+            proc.stdin.flush()
+            if proc.stdout.readline().strip() != b"start: ok" or proc.stdout.readline().strip() != b"prepare: ok":
+                raise ValueError("git update-ref prepare failed")
+            publish = prepared()
+            stdout, stderr = proc.communicate(b"commit\n" if publish else b"abort\n")
+            if not publish or stdout.strip() != b"commit: ok":
+                raise ValueError("git update-ref did not commit")
+            return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+        finally:
+            timer.cancel()
+
+
+def git(cwd, *argv, deadline, env=None, program="git", ok_codes=(0,), input_bytes=None, prepared=None):
     # Diff, digest and commit all go through here, so a worktree Windows git created works for every one of them.
     linked = linked_worktree_git_env(os.fsdecode(cwd)) if program == "git" else {}
     longpaths = ("-c", "core.longpaths=true") if program != "git" or IS_WIN else ()
-    p = subprocess.run([program, "-C", cwd, *longpaths, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", *argv],
-                       stdin=subprocess.DEVNULL if input_bytes is None else None, input=input_bytes,
-                       capture_output=True, timeout=max(0.1, deadline - time.monotonic()),
-                       creationflags=NO_WINDOW, env={**os.environ, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", **linked, **(env or {})})
+    command = [program, "-C", cwd, *longpaths, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", *argv]
+    options = dict(creationflags=NO_WINDOW, env={**os.environ, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", **linked, **(env or {})})
+    timeout = max(0.1, deadline - time.monotonic())
+    if prepared is not None:
+        p = _git_ref_transaction(command, options, input_bytes, prepared, timeout)
+    else:
+        p = subprocess.run(command, stdin=subprocess.DEVNULL if input_bytes is None else None, input=input_bytes,
+                           capture_output=True, timeout=timeout, **options)
     if p.returncode not in ok_codes:
         raise ValueError(p.stderr.decode("utf-8", "replace").strip() or f"git exited {p.returncode}")
     return p.stdout
@@ -3604,11 +3781,12 @@ def git(cwd, *argv, deadline, env=None, program="git", ok_codes=(0,), input_byte
 
 def git_on_tree(cwd, deadline, operation, *, raise_errors=False):
     def run(directory, program):
-        def query(*argv, at=directory, until=None, ok_codes=(0,), input_bytes=None):
+        def query(*argv, at=directory, until=None, ok_codes=(0,), input_bytes=None, prepared=None):
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(argv, 0)
             return git(at, *argv, deadline=min(deadline, until or deadline), program=program, ok_codes=ok_codes,
-                       **({"input_bytes": input_bytes} if input_bytes is not None else {}))
+                       **({"input_bytes": input_bytes} if input_bytes is not None else {}),
+                       **({"prepared": prepared} if prepared is not None else {}))
         result = operation(query)
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(program, 0)
@@ -3798,6 +3976,30 @@ def _shared_commits(query, base, head, top, changed, trusted_refs):
     return owned
 
 
+def _job_commits(query, base, head, top, changed, actions, trusted_refs):
+    """Match each non-trusted change to a distinct write or deletion observed for this job."""
+    owned = []
+    history = query("rev-list", "--reverse", "--topo-order", "--parents", head, "--not", base, *trusted_refs, "--")
+    for line in os.fsdecode(history).splitlines():
+        commit, *parents = line.split()
+        if len(parents) > 1:
+            files = [(path, False) for path in _merge_writes(query, parents, commit, trusted_refs)]
+            files.extend((path, True) for path in _merge_baseline_deletions(query, commit, parents))
+        else:
+            raw = query("diff-tree", "--root", "-r", "--no-commit-id", "--name-status", "--no-renames", "-z", commit, "--")
+            entries = raw.rstrip(b"\0").split(b"\0")
+            files = [(os.fsdecode(path), kind == b"D") for kind, path in zip(entries[::2], entries[1::2])]
+            if not files:
+                return None
+        for path, deleted in files:
+            full = normalized_path(top / path)
+            if full not in changed or actions[full, deleted] <= 0:
+                return None
+            actions[full, deleted] -= 1
+        owned.append(commit)
+    return owned
+
+
 def _filter_absent_in_tree(query, tree_ref, paths):
     unique = sorted({p for p in paths if p})
     if not unique:
@@ -3897,11 +4099,47 @@ def worktree_status(query):
     return {os.fsdecode(entry[3:]): entry[:2] for entry in raw.split(b"\0") if entry}
 
 
+def _worktree_branch_ref(query, routing):
+    branch = routing.get("worktree_branch")
+    current = os.fsdecode(query("symbolic-ref", "--quiet", "HEAD", ok_codes=(0, 1))).rstrip("\r\n")
+    if branch is None and not routing.get("worktree_job_id"):
+        return current if current.startswith("refs/heads/") else None
+    return current if branch and current == f"refs/heads/{branch}" else None
+
+
+def _shared_worktree(routing):
+    return str(routing.get("worktree_branch", "")).startswith("conv/") and not routing.get("worktree_job_id")
+
+
+def _worktree_base_matches(query, routing, base, head):
+    return base == head or _shared_worktree(routing) or (routing.get("auto_resolve") and _is_ancestor(query, base, head))
+
+
+def skipped_tracked_changes(top, cwd, paths, current, delivery):
+    skipped = {}
+    for path in paths:
+        if current[path] not in (b" M", b" D", b" T", b"M ", b"D ", b"T "):
+            continue
+        if SNAPSHOT_SKIP.isdisjoint(path.split("/")[:-1]):
+            continue
+        relative = os.path.relpath(top / path, cwd).replace(os.sep, "/")
+        if not any(pattern.search(relative) for pattern in delivery["ignore"]):
+            skipped[path] = (relative, "deleted" if b"D" in current[path] else "modified")
+    return skipped
+
+
 def worktree_commit_baseline(worktree, context=None):
     if not worktree:
         return None
+    routing = (context or {}).get("routing") or {}
+
     def capture(query):
         head = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
+        if not _worktree_branch_ref(query, routing):
+            return None
+        base = routing.get("worktree_base")
+        if base and routing.get("worktree_branch") and not _worktree_base_matches(query, routing, base, head):
+            return None
         merge = os.fsdecode(query("rev-parse", "--verify", "--quiet", "MERGE_HEAD", ok_codes=(0, 1))).strip()
         return head, worktree_status(query), merge, _resolve_trusted_merge_refs(query, context)
     return git_on_tree(local_path(worktree), time.monotonic() + 30, capture)
@@ -3918,8 +4156,9 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
     worktree_base = raw_base.strip() if isinstance(raw_base, str) and raw_base.strip() else None
     title = " ".join(str((context or {}).get("task") or "").split())[:72]
 
-    def review(reason, message):
-        return {"worktree_commit_error": f"{reason}: {message}，未自动提交，需人工复核",
+    def review(reason, message, *, attempted=False):
+        outcome = "" if attempted else "，未自动提交"
+        return {"worktree_commit_error": f"{reason}: {message}{outcome}，需人工复核",
                 "needs_manual_review": True, "manual_review_reason": reason}
 
     def refuse_deletions(unexpected):
@@ -3933,19 +4172,22 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                 "unexpected_changes": listed[:50], "unexpected_changes_total": len(listed)}
 
     def commit(query):
+        target = _worktree_branch_ref(query, routing)
+        if not target:
+            return review("worktree_branch_changed", "工作树已不在登记分支")
         top = Path(local_path(os.fsdecode(query("rev-parse", "--show-toplevel")).strip()))
         cwd = local_path(result.get("cwd") or getattr(args, "cwd", None) or str(top))
         scope = result.get("scope_paths") or result.get("scope") or getattr(args, "scope", None) or [cwd]
         roots = [scope_path(cwd, path, resolve=os.path.abspath) for path in scope]
-        shared = str(routing.get("worktree_branch", "")).startswith("conv/") and not routing.get("worktree_job_id")
+        shared = _shared_worktree(routing)
 
         def outside(names):
             return outside_paths(roots, ((normalized_path(top / name), name) for name in names))
 
         def stage(paths):
-            data = b"".join(os.fsencode(name) + b"\0" for name in sorted(paths))
-            query("--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", input_bytes=data)
-            return data
+            data = b"".join(os.fsencode(name) + b"\0" for name in sorted(paths) if current[name] != b"D ")
+            if data:
+                query("--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", input_bytes=data)
 
         merge_head = os.fsdecode(query("rev-parse", "--quiet", "--verify", "MERGE_HEAD", ok_codes=(0, 1))).strip()
         merging = bool(merge_head)
@@ -3968,9 +4210,8 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
         base_sha = os.fsdecode(query("rev-parse", "--verify", worktree_base)).strip() if worktree_base else initial_head
         if initial_head != head_sha and not _is_ancestor(query, initial_head, head_sha):
             return review("history_rewritten", "开工时的 HEAD 不在当前分支历史中")
-        if base_sha != initial_head and not shared:
-            if not routing.get("auto_resolve") or not _is_ancestor(query, base_sha, initial_head):
-                return review("preexisting_commits", "开工时 HEAD 已偏离任务基线，不能归属给本单")
+        if not _worktree_base_matches(query, routing, base_sha, initial_head):
+            return review("preexisting_commits", "开工时 HEAD 已偏离任务基线，不能归属给本单")
         if not initial_merge and any(code[:1] not in (b" ", b"?") for code in initial.values()):
             return review("preexisting_index", "开工前已有暂存内容，保留原索引")
         current = worktree_status(query)
@@ -4025,6 +4266,55 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
         violations = outside(pending | committed)
         if violations:
             return refuse_changes(violations)
+        if delivery is not None:
+            skipped = skipped_tracked_changes(top, cwd, pending - candidates, current, delivery)
+            if skipped:
+                eligible = (change for path, change in skipped.items()
+                            if normalized_path(top / path) not in delivery["through_links"]
+                            and not first_link((top / path).parent))
+                matched = delivery_changes(cwd, eligible, delivery)
+                unknown = sorted(path for path in skipped if normalized_path(top / path) not in matched)
+                if unknown:
+                    return review("unattributed_changes", "快照跳过的已跟踪改动无法归属本单：" + ", ".join(unknown[:10]))
+                changed.update(matched)
+                candidates.update(skipped)
+                result["files_changed"].extend({"path": path, "change": kind} for path, kind in skipped.values())
+                result["files_changed"] = sorted(result["files_changed"], key=lambda item: item["path"])[:300]
+                result["files_changed_total"] += len(skipped)
+                result["files_changed_source"] += "+git_status"
+            if required := delivery.get("required_changes"):
+                manifest = {normalized_path(top / path) for path in result["worktree_delivery_paths"]}
+                staged_or_committed = {normalized_path(top / path) for path in candidates | (committed - current.keys())}
+                dirty = {normalized_path(top / path) for path in current}
+                missing = []
+                clean = []
+                tree_root = normalized_path(top)
+                for full, (path, kind) in required.items():
+                    if not Path(full).is_relative_to(tree_root):
+                        continue
+                    if kind == "added":
+                        if full not in manifest:
+                            missing.append(path)
+                    elif full not in staged_or_committed:
+                        if full in dirty:
+                            missing.append(path)
+                        else:
+                            clean.append(os.path.relpath(os.path.join(cwd, path), top).replace(os.sep, "/"))
+                missing.extend(_filter_absent_in_tree(query, head_sha, clean))
+                if missing:
+                    message = f"交付缺口：{len(missing)} 个必写文件有变动但未纳入交付：" + ", ".join(missing[:10])
+                    return {**review("delivery_gap", message), "status": "failed", "retryable": False,
+                            "error_kind": "delivery_gap", "error": message}
+        if not shared and initial_head != head_sha:
+            actions = delivery["actions"].copy() if delivery is not None else Counter(
+                (reported_path(cwd, item["path"]), item["change"] in ("delete", "deleted"))
+                for item in result.get("files_changed", [])
+                if result.get("files_changed_source") in ("codex_events", "gemini_events"))
+            for path in candidates:
+                actions[normalized_path(top / path), b"D" in current[path]] -= 1
+            owned = _job_commits(query, initial_head, head_sha, top, changed, actions, trusted_refs)
+            if owned is None:
+                return review("unattributed_history", "开工后新增的提交缺少本单对应的写入或删除证据")
         if merging:
             if candidates:
                 stage(candidates)
@@ -4044,12 +4334,12 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                     return {"worktree_commit": owned[-1], "worktree_commits": owned} if owned else {}
                 if initial_head == head_sha or not (committed or committed_deletions or (routing.get("auto_resolve") and not shared)):
                     return {}
-                return {"worktree_commit": head_sha}
-            paths = stage(candidates)
-            staged = set(_clean_git_paths(query("diff", "--cached", "--no-renames", "--name-only", "-z")))
+                return {"worktree_commit": head_sha, **({"worktree_commits": owned} if len(owned) > 1 else {})}
+            stage(candidates)
+            staged_tree = os.fsdecode(query("write-tree")).strip()
+            staged = set(_clean_git_paths(query("diff", "--no-renames", "--name-only", "-z", head_sha, staged_tree, "--")))
             if staged != candidates:
                 return review("index_changed", "提交前暂存清单或 HEAD 与本单预期不一致")
-            staged_tree = os.fsdecode(query("write-tree")).strip()
         unexpected = _unexpected_staged_deletions(
             query, top, context, run_dir, result, args=args, merging=merging,
             base_ref=head_sha if shared else base_sha, trusted_refs=trusted_refs,
@@ -4062,23 +4352,36 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
             named = False
         identity = () if named else ("-c", "user.name=codex-conductor", "-c", "user.email=codex-conductor@localhost")
         msg = f"{run_dir.name}: {title}" if title else (f"{run_dir.name}: merge conflict resolved" if merging else run_dir.name)
-        if os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip() != head_sha:
-            return review("index_changed", "提交前 HEAD 已变化")
-        if merging:
-            if os.fsdecode(query("write-tree")).strip() != staged_tree:
-                return review("index_changed", "合并索引在检查后已变化")
-            query(*identity, "commit", "-q", "--no-edit", "-m", msg)
-        else:
-            query(*identity, "--literal-pathspecs", "commit", "-q", "-m", msg, "--only",
-                  "--pathspec-from-file=-", "--pathspec-file-nul", input_bytes=paths)
-        history = os.fsdecode(query("log", "--first-parent", "--format=%H %T %P", f"{head_sha}..HEAD", "--")).splitlines()
         parents = [head_sha, merge_head] if merging else [head_sha]
-        matches = [line.split()[0] for line in history if line.split()[1:] == [staged_tree, *parents]]
-        if len(matches) != 1:
-            return review("commit_mismatch", "提交后未能确认与本单暂存树和父提交完全匹配的版本")
-        committed_head = matches[0]
-        return {"worktree_commit": committed_head, "worktree_head": history[0].split()[0],
-                **({"worktree_commits": [*owned, committed_head]} if shared else {})}
+        parent_args = [arg for parent in parents for arg in ("-p", parent)]
+        committed_head = os.fsdecode(query(*identity, "commit-tree", staged_tree, *parent_args, "-m", msg)).strip()
+
+        def same_merge():
+            return os.fsdecode(query("rev-parse", "--quiet", "--verify", "MERGE_HEAD", ok_codes=(0, 1))).strip() == merge_head
+
+        def prepared():
+            return (_worktree_branch_ref(query, routing) == target and same_merge()
+                    and os.fsdecode(query("write-tree")).strip() == staged_tree)
+
+        try:
+            request = os.fsencode(f"start\nupdate {target} {committed_head} {head_sha}\nprepare\n")
+            query(*identity, "update-ref", "--stdin", "--no-deref", "-m", f"commit: {msg}", input_bytes=request, prepared=prepared)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return review("ref_update_failed", "无法确认登记分支、原提交和暂存树符合更新条件", attempted=True)
+        try:
+            tip = os.fsdecode(query("rev-parse", "--verify", target)).strip()
+            result["worktree_head"] = tip
+            if _worktree_branch_ref(query, routing) != target or (tip != committed_head and (
+                    not shared or merging or not _is_ancestor(query, committed_head, tip))):
+                return review("commit_mismatch", "更新后无法确认登记分支仍在本单提交上", attempted=True)
+            if merging:
+                if not same_merge():
+                    return review("merge_changed", "更新后合并状态已变化，保留现场", attempted=True)
+                query("merge", "--quit")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return review("commit_mismatch", "引用已更新，未能完成提交核对或合并状态清理", attempted=True)
+        return {"worktree_commit": committed_head, "worktree_head": tip,
+                **({"worktree_commits": [*owned, committed_head]} if shared or owned else {})}
 
     try:
         result.update(git_on_tree(local_path(worktree), time.monotonic() + 120, commit, raise_errors=True) or {})
@@ -4629,6 +4932,12 @@ def parse_final_message(final):
         return report, repaired
 
 
+def _withhold_unsafe_delivery(result):
+    if result.get("worktree_delivery_paths") and (
+            result.get("status") != "completed" or result.get("needs_manual_review") or result.get("worktree_commit_error")):
+        result["worktree_delivery_paths"] = []
+
+
 def execute(args, prompt, run_dir):
     run_dir.mkdir(parents=True, exist_ok=True)
     args.cwd = os.path.realpath(args.cwd)
@@ -4767,6 +5076,7 @@ def execute(args, prompt, run_dir):
         result["verification_version_reason"] = reason
 
     def finish(result):
+        _withhold_unsafe_delivery(result)
         if result.get("error_kind") == "process_cleanup_failed":
             result["cleanup_pending"] = True
         if not gemini and args.sandbox == "read-only" and args.resume and state.get("thread_id") != args.resume:
@@ -4847,6 +5157,14 @@ def execute(args, prompt, run_dir):
     event_changes = []
     commands_seen = 0
     delivery = {"commands": [], "patches": {}} if worktree else None
+    if delivery is not None:
+        delivery["evidence_dir"] = base.get("evidence_dir")
+        if context["routing"].get("worktree_job_id"):
+            delivery["private_root"] = normalized_path(worktree)
+        required = context["routing"].get("required_writes") or ()
+        delivery["required_roots"] = [reported_path(args.cwd, path) for path in required
+                                      if isinstance(path, str) and path.strip()]
+    observed_links = set()
     short_names = None
     roots = {}
 
@@ -4924,6 +5242,11 @@ def execute(args, prompt, run_dir):
         if writes:
             # Jobs queued before --scope existed have no scope in args.json.
             commit_baseline = worktree_commit_baseline(worktree, context)
+            if worktree and commit_baseline is None:
+                message = "开工时无法确认工作树的登记分支和 HEAD，未启动任务，需人工复核"
+                return {**base, "status": "failed", "error_kind": "missing_baseline", "error": message,
+                        "worktree_commit_error": message, "needs_manual_review": True, "manual_review_reason": "missing_baseline",
+                        "retryable": False, "attempts": 0, "duration_s": round(time.time() - started, 1)}
             if commit_baseline:
                 delivery["inputs"] = worktree_inputs(worktree, context["routing"], commit_baseline[1])
             snapshot_at = time.time()
@@ -4964,7 +5287,7 @@ def execute(args, prompt, run_dir):
             reported = [path for path in report["files_changed"] if not evidence_event_path(
                 args.cwd, path, base.get("evidence_dir"), base.get("evidence_dir_windows"))] if valid_report(report) else []
             result = files_changed(args.cwd, before, events, scope, ignore, list(own.values()), foreign,
-                                   reported, scope_args if writes else None, delivery=delivery)
+                                   reported, scope_args if writes else None, delivery=delivery, observed_links=observed_links)
             if delivery is not None:
                 top = Path(worktree)
                 created = [Path(os.path.abspath(os.path.join(args.cwd, path))) for path in delivery["created"]]
@@ -5079,11 +5402,12 @@ def execute(args, prompt, run_dir):
                     followup_thread = thread_id
                 thread_id = state["thread_id"]
                 event_changes += state["file_changes"]
+                observed_links.update(state.get("through_links", ()))
                 if delivery is not None:
                     delivery["commands"].extend(state.get("command_evidence", ()))
                     delivery["patches"].update(state.get("patch_times", {}))
-                    if state.get("unresolved_short_delete"):
-                        delivery["unresolved_short_delete"] = state["unresolved_short_delete"]
+                    if state.get("unresolved_short"):
+                        delivery["unresolved_short"] = state["unresolved_short"]
                 base["commands_run"] = base.get("commands_run", 0) + (state.get("commands") or 0)
                 commands_seen += max(state.get("tools_seen") or 0, state.get("commands") or 0)
                 if state.get("repeat_block") and not report_only and followup_thread:
@@ -5244,10 +5568,11 @@ def execute(args, prompt, run_dir):
         runner_event(run_dir, attempt, "finalizing", "model_refused" if filtered or refused else last_error_kind)
         result.update(changes(result.get("structured")))
         result.update(diff())
-        if result["status"] == "completed" and delivery and delivery.get("unresolved_short_delete"):
-            message = f"删除事件的短名无法确认对应原文件：{delivery['unresolved_short_delete']}，未自动提交，需人工复核"
-            result.update(status="failed", retryable=False, error_kind="unresolved_short_delete", error=message,
-                          worktree_commit_error=message, needs_manual_review=True, manual_review_reason="unresolved_short_delete")
+        if result["status"] == "completed" and delivery and delivery.get("unresolved_short"):
+            reason, original = delivery["unresolved_short"]
+            message = f"文件事件的短名无法唯一确认对应原文件：{original}，未自动提交，需人工复核"
+            result.update(status="failed", retryable=False, error_kind=reason, error=message,
+                          worktree_commit_error=message, needs_manual_review=True, manual_review_reason=reason)
         if result["status"] == "completed" and writer(args.sandbox, context):
             commit_worktree(context, run_dir, result, args=args, baseline=commit_baseline, delivery=delivery)
         return finish(result)
@@ -5349,6 +5674,7 @@ def read_prompt(strict=False):
 
 
 def stage_result(job_dir, result, *, activity=None):
+    _withhold_unsafe_delivery(result)
     tmp = job_dir / "result.json.tmp"
     if activity is None:
         activity = runner_activity(job_dir / "events.jsonl")
@@ -5469,11 +5795,11 @@ def _metrics_dir_for(job_dir):
 
 
 def _append_metrics_line(metrics_dir, filename, record):
+    append_metrics_rows(metrics_dir, filename, (record,))
+
+
+def append_metrics_rows(metrics_dir, filename, rows):
     metrics_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    except UnicodeEncodeError:
-        line = (json.dumps(record, separators=(",", ":")) + "\n").encode("ascii")
     lock_path = metrics_dir / "ledger.lock"
     deadline = time.monotonic() + 2.0
     lock = None
@@ -5484,10 +5810,17 @@ def _append_metrics_line(metrics_dir, filename, record):
         if time.monotonic() >= deadline:
             raise TimeoutError("Timed out waiting for metrics ledger lock")
         time.sleep(0.005)
-    with lock:
-        with open(metrics_dir / filename, "ab") as handle:
-            handle.write(line)
-            handle.flush()
+    with lock, open(metrics_dir / filename, "a+b") as handle:
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                handle.write(b"\n")
+        for record in rows:
+            try:
+                line = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            except UnicodeEncodeError:
+                line = json.dumps(record, separators=(",", ":")).encode("ascii")
+            handle.write(line + b"\n")
 
 
 def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
@@ -5656,15 +5989,69 @@ def build_job_metrics_record(job_dir, result, *, activity=None, source="live"):
     }
 
 
-def append_job_metrics(job_dir, result, *, activity=None):
-    with suppress(Exception):
+def _mark_metrics_pending(job_dir, key, error):
+    pending = Path(job_dir) / "metrics.pending"
+    detail = type(error).__name__
+    if isinstance(error, TimeoutError):
+        detail += " waiting for metrics ledger lock"
+    elif isinstance(error, OSError):
+        detail += f" errno={error.errno}"
+    try:
+        pending.mkdir(exist_ok=True)
+        if not pending.resolve().is_relative_to(pending.parent.resolve()):
+            raise OSError("metrics pending directory outside job")
+        with suppress(FileExistsError), (pending / key).open("x", encoding="utf-8") as marker:
+            marker.write(detail)
+    except OSError as failure:
+        detail += f"; pending marker failed: {type(failure).__name__} errno={failure.errno}"
+    with suppress(OSError, ValueError):
+        print(f"metrics pending {pending.parent.name}/{key}: {detail}", file=sys.stderr)
+
+
+def _metrics_key(record):
+    return json.dumps((record["job_id"], record["status"], record.get("review_index"), record.get("reviewed_at"),
+                       record.get("reviewer"), bool(record.get("risk_tier_skipped")), record.get("risk_tier_skip_reason")))
+
+
+def _store_metrics(job_dir, metrics_dir, filename, record, prune, *, inferred_month=False):
+    key = _metrics_key(record)
+    if prune is not None:
+        if key in prune.receipts:
+            return True
+        if prune.busy:
+            return False
+        if prune.recorded(metrics_dir / filename, key):
+            return True
+        if inferred_month and not (job_dir / "metrics.pending" / "job").exists():
+            if any(prune.recorded(path, key) for path in sorted(metrics_dir.glob("jobs-*.jsonl"), reverse=True)):
+                return True
+    try:
+        _append_metrics_line(metrics_dir, filename, record)
+    except TimeoutError:
+        if prune is not None:
+            prune.busy = True
+        raise
+    receipt = Path(job_dir) / "metrics.recorded"
+    with suppress(OSError):
+        if not receipt.is_symlink():
+            with receipt.open("a", encoding="ascii") as handle:
+                handle.write(key + "\n")
+    return True
+
+
+def append_job_metrics(job_dir, result, *, activity=None, prune=None):
+    try:
         metrics_dir = _metrics_dir_for(job_dir)
         if metrics_dir is None:
             return
         record = build_job_metrics_record(job_dir, result, activity=activity, source="live")
         ts = record.get("finished_at") if isinstance(record.get("finished_at"), (int, float)) else time.time()
         month = time.strftime("%Y%m", time.localtime(ts))
-        _append_metrics_line(metrics_dir, f"jobs-{month}.jsonl", record)
+        return _store_metrics(job_dir, metrics_dir, f"jobs-{month}.jsonl", record, prune,
+                              inferred_month=not isinstance(result.get("finished_at"), (int, float)))
+    except Exception as error:
+        _mark_metrics_pending(job_dir, "job", error)
+        return False
 
 
 def record_risk_skip_job(job_id, reason=""):
@@ -5707,8 +6094,8 @@ def record_risk_skip_job(job_id, reason=""):
     }
 
 
-def append_review_metrics(job_dir, job_id, entry, review_index):
-    with suppress(Exception):
+def append_review_metrics(job_dir, job_id, entry, review_index, *, prune=None):
+    try:
         metrics_dir = _metrics_dir_for(job_dir)
         if metrics_dir is None:
             return
@@ -5723,7 +6110,10 @@ def append_review_metrics(job_dir, job_id, entry, review_index):
             "review_index": review_index,
         }
         month = time.strftime("%Y%m", time.localtime(reviewed_at))
-        _append_metrics_line(metrics_dir, f"reviews-{month}.jsonl", record)
+        return _store_metrics(job_dir, metrics_dir, f"reviews-{month}.jsonl", record, prune)
+    except Exception as error:
+        _mark_metrics_pending(job_dir, f"review-{review_index}", error)
+        return False
 
 
 def write_result(job_dir, result, *, activity=None):
@@ -6219,10 +6609,22 @@ def verification_summary(job_dir, value):
         return {"verification_status": "invalid", "verification": None, "verification_error": str(e)}
 
 
+def _review_guard(job_dir, *, blocking=False):
+    locks = HOME / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    bucket = hashlib.sha1(job_dir.name.lower().encode("utf-8")).hexdigest()[:2]
+    return acquire_file_lock(locks / f"reviews-{bucket}.lock", blocking=blocking)
+
+
 def review_job(args, review):
     job_dir = job_directory(args.job_id)
+    with _review_guard(job_dir, blocking=True):
+        return _review_locked(job_dir, args, review)
+
+
+def _review_locked(job_dir, args, review):
     value = job_status(args.job_id)
-    if value["execution_status"] in ("running", "unknown"):
+    if value.get("execution_status") in (None, "running", "unknown") or not job_dir.is_dir():
         raise ValueError("Cannot review a running or unknown job")
     if not isinstance(args.reviewer, str) or not args.reviewer.strip():
         raise ValueError("reviewer must be nonempty")
@@ -6241,8 +6643,8 @@ def review_job(args, review):
         tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
         os.replace(tmp, job_dir / "reviews.json")
         review_index = len(data["history"])
-    append_review_metrics(job_dir, args.job_id, entry, review_index)
-    return job_status(args.job_id)
+        append_review_metrics(job_dir, args.job_id, entry, review_index)
+        return job_status(args.job_id)
 
 
 PROVIDER_FAILURE_FIELDS = ("provider_not_started", "lease_code", "lease_reason", "retry_after_ms", "recovery_at",
@@ -6308,6 +6710,7 @@ def enriched_status(job_id, job_dir, value, record=None):
                                                                          conversation_id=value.get("conversation_id"),
                                                                          agy_home=(value.get("task_options") or {}).get("agy_home"))
     result = {**metadata, **diff_fields(job_dir), **value, "job_id": job_id}
+    _withhold_unsafe_delivery(result)
     if finished is None and "repeat_guard" not in result:
         result["repeat_guard"] = job_repeat_guard(job_dir)
     # Same timestamps as the job listing: a review needs to know when this round finished.
@@ -7402,11 +7805,88 @@ def keep_fallback_child(job_dir, result=None):
     return False
 
 
-def prune_old(subdir):
+class _MetricsPrune:
+    def __init__(self):
+        self.busy = False
+        self.indexes = {}
+        self.receipts = set()
+
+    def recorded(self, path, key):
+        if path not in self.indexes:
+            keys = set()
+            with suppress(FileNotFoundError), path.open("rb") as ledger:
+                for line in ledger:
+                    with suppress(ValueError, TypeError, KeyError):
+                        keys.add(_metrics_key(json.loads(line)))
+            self.indexes[path] = keys
+        return key in self.indexes[path]
+
+
+def _retry_pending_metrics(job_dir, *, deleting, prune):
+    pending = job_dir / "metrics.pending"
+    lock_path = job_dir / "reviews.lock"
+    receipt = job_dir / "metrics.recorded"
+    if not all(path.resolve().is_relative_to(job_dir.resolve()) for path in (pending, lock_path, receipt)):
+        return False
+    lock = acquire_file_lock(lock_path)
+    if lock is None:
+        return False
+    with lock:
+        try:
+            result_file = job_dir / "result.json"
+            if not result_file.is_file():
+                return not pending.exists() and not (job_dir / "reviews.json").exists()
+            result = json.loads(result_file.read_text("utf-8"))
+            if not isinstance(result, dict) or not result.get("status"):
+                return not pending.exists() and not (job_dir / "reviews.json").exists()
+            prune.receipts = set()
+            with suppress(FileNotFoundError):
+                prune.receipts.update(receipt.read_text("ascii").splitlines())
+            job = pending / "job"
+            status = result.get("execution_status") or result["status"]
+            confirmed = (_metrics_key({"job_id": job_dir.name, "status": status}) in prune.receipts
+                         and not (job_dir / "risk_tier_skip.json").exists())
+            if not confirmed and (deleting or job.exists()):
+                if not append_job_metrics(job_dir, result, prune=prune):
+                    return False
+            if job.exists():
+                job.unlink(missing_ok=True)
+            if (job_dir / "reviews.json").exists():
+                value = {**job_metadata(job_dir), **result}
+                for index, entry in enumerate(read_reviews(job_dir, value)["history"], 1):
+                    marker = pending / f"review-{index}"
+                    if deleting or marker.exists():
+                        if not append_review_metrics(job_dir, job_dir.name, entry, index, prune=prune):
+                            return False
+                        marker.unlink(missing_ok=True)
+            if pending.exists():
+                pending.rmdir()
+            return True
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+
+
+def _prune_job(directory, *, deleting, prune):
+    job_dir = HOME / "jobs" / directory.name
+    pending = (job_dir / "metrics.pending").exists()
+    if (not deleting and not pending) or (prune.busy and pending):
+        return
+    if job_dir.resolve().parent != job_dir.parent.resolve():
+        return
+    guard = _review_guard(job_dir)
+    if guard is None:
+        return
+    with guard:
+        if _retry_pending_metrics(job_dir, deleting=deleting, prune=prune) and deleting:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+def prune_old(subdir, *, prune=None):
     """仅尽力清理过期结果，以及已无进程且长期没有活动的未完成任务。"""
     root = HOME / subdir
     if not root.is_dir():
         return
+    prune = prune or _MetricsPrune()
     cutoff = time.time() - PRUNE_TTL
     for d in root.iterdir():
         try:
@@ -7419,7 +7899,9 @@ def prune_old(subdir):
                 expired = result.stat().st_mtime < cutoff
             else:
                 expired = max(p.stat().st_mtime for p in [d, *d.rglob("*")]) < cutoff
-            if expired and not (subdir == "jobs" and keep_fallback_child(d)):
+            if subdir == "jobs":
+                _prune_job(d, deleting=expired and not keep_fallback_child(d), prune=prune)
+            elif expired:
                 shutil.rmtree(d, ignore_errors=True)
         except (OSError, ValueError):
             pass
@@ -7494,8 +7976,9 @@ def history_keep(context):
     return keep
 
 
-def prune_storage(max_storage_mb, keep=()):
+def prune_storage(max_storage_mb, keep=(), *, prune=None):
     """keep: job ids the task being started still refers to (its verification target and continuation parent)."""
+    prune = prune or _MetricsPrune()
     total, finished = 0, []
     protected = set(keep)
     isjunction = getattr(os.path, "isjunction", None) if IS_WIN else None
@@ -7561,7 +8044,10 @@ def prune_storage(max_storage_mb, keep=()):
             if (d / "result.json").stat().st_mtime >= time.time() - PRUNE_FINISH_GRACE:
                 continue
             size = storage_size(d)
-            shutil.rmtree(d, ignore_errors=True)
+            if kind == "jobs":
+                _prune_job(d, deleting=True, prune=prune)
+            else:
+                shutil.rmtree(d, ignore_errors=True)
             total -= size - storage_size(d)
         except OSError:
             pass
@@ -7876,11 +8362,12 @@ def main():
             if not context or args.model is not None or args.resume or context.get("continuation") or context.get("verification_of"):
                 parser.error("--model-ab requires a new contextual task without a model override")
         if args.command == "start" or args.max_storage_mb is not None:
-            prune_old("jobs")
+            prune = _MetricsPrune()
+            prune_old("jobs", prune=prune)
             prune_old("runs")
             prune_diff_index()
         if args.max_storage_mb is not None and (args.command != "start" or args.engine != "gemini"):
-            prune_storage(args.max_storage_mb, history_keep(context))
+            prune_storage(args.max_storage_mb, history_keep(context), prune=prune)
 
     if args.command == "run":
         run_dir = HOME / "runs" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
@@ -7909,7 +8396,7 @@ def main():
                 result = gemini_admission(args)
                 if result is None:
                     if args.max_storage_mb is not None:
-                        prune_storage(args.max_storage_mb, history_keep(context))
+                        prune_storage(args.max_storage_mb, history_keep(context), prune=prune)
                     result = start_job(args, prompt)
         else:
             result = start_job(args, prompt)

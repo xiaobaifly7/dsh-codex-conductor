@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { apply } from './index.mjs';
-import { pathKey } from './worktree.mjs';
+import { mergeIntentToMain, pathKey } from './worktree.mjs';
 
 function git(cwd, args, input) {
   return execFileSync(process.platform === 'win32' ? 'git.exe' : 'git', args, {
@@ -202,6 +202,48 @@ test('dirty main original survives a reviewed overlapping change', async context
   await blocked('checkout_dirty_overlap');
   assert.equal(readFileSync(path.join(repo, 'original'), 'utf8'), 'local\n');
 });
+
+for (const mode of ['conversation', 'intent']) {
+  test(`${mode} merge refuses a branch switch at the final main update`, async context => {
+    const { repo, worktree, base, record, writer, merge } = fixture(context);
+    git(repo, ['branch', 'other']);
+    const tip = record({ 'ok.txt': 'delivered' });
+    const intentBranch = 'intent/case/I1';
+    const job = writer(tip, ['ok.txt']);
+    if (mode === 'intent') {
+      git(repo, ['branch', intentBranch, tip]);
+      job.context.intent_id = 'I1';
+    }
+    const original = childProcess.execFile;
+    let switched = false;
+    const hook = context.mock.method(childProcess, 'execFile', (command, args, ...rest) => {
+      if (!switched && args.includes(repo) && (args.includes('--ff-only') || args.includes('update-ref'))) {
+        git(repo, ['switch', '-q', 'other']);
+        switched = true;
+      }
+      return original(command, args, ...rest);
+    });
+    syncBuiltinESMExports();
+    let result;
+    try {
+      result = mode === 'conversation' ? await merge() : await mergeIntentToMain({
+        repo, intentBranch, baseBranch: 'main', intentId: 'I1', jobsById: new Map([[job.job_id, job]]),
+        commitAttribution: { [tip]: { job_id: job.job_id, intent_id: 'I1' } },
+      });
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.ok(switched);
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.reason, 'target_not_checked_out');
+    assert.equal(git(repo, ['rev-parse', 'main']), base);
+    assert.equal(git(repo, ['rev-parse', 'other']), base);
+    assert.equal(git(repo, ['status', '--porcelain']), '');
+    assert.equal(git(worktree, ['rev-parse', 'HEAD']), tip);
+    if (mode === 'intent') assert.equal(git(repo, ['rev-parse', intentBranch]), tip);
+  });
+}
 
 test('a branch advance during trial cannot change the audited merge parent', async context => {
   const { repo, worktree, record, writer, merge } = fixture(context);

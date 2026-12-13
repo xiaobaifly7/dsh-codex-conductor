@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -78,13 +79,15 @@ function createPluginHarness({
   log,
   configOverrides = {},
   statusOverride = null,
+  beforeStart,
+  jobs = new Map(),
+  loadPlugin = apply,
+  seqBox = { value: 0 },
 }) {
   const tools = new Map();
-  const jobs = new Map();
   const autoResolveStarts = [];
   const verifyStarts = [];
   const notifications = [];
-  const seqBox = { value: 0 };
   const disposers = [];
 
   const toListedJob = (j) => {
@@ -119,6 +122,7 @@ function createPluginHarness({
   const runner = async (_cfg, argv, opts = {}) => {
     const cmd = argv[0];
     if (cmd === 'start') {
+      await beforeStart?.();
       const payload = JSON.parse(opts.stdin || '{}');
       const cwdIdx = argv.indexOf('--cwd');
       const cwd = cwdIdx >= 0 ? argv[cwdIdx + 1] : (payload.cwd || repo);
@@ -201,7 +205,9 @@ function createPluginHarness({
       const statusFilter = statusIdx >= 0 ? argv[statusIdx + 1] : null;
       const verOfIdx = argv.indexOf('--verification-of');
       const verOfFilter = verOfIdx >= 0 ? argv[verOfIdx + 1] : null;
+      const parentIdx = argv.indexOf('--parent-job');
       const list = [...jobs.values()].filter((j) =>
+        (parentIdx < 0 || j.parent_job_id === argv[parentIdx + 1]) &&
         (!owner || j.context?.owner === owner) &&
         (!statusFilter || (j.execution_status ?? j.status) === statusFilter) &&
         (!verOfFilter || j.context?.verification_of === verOfFilter));
@@ -252,7 +258,7 @@ function createPluginHarness({
   globalThis.setInterval = () => ({ unref: () => {} });
   globalThis.clearInterval = () => {};
   try {
-    apply(ctx, {
+    loadPlugin(ctx, {
       stateDir,
       workspaces: [repo],
       defaultEngine: 'codex',
@@ -327,6 +333,160 @@ function createPluginHarness({
     dispose: () => { for (const d of disposers) { try { d(); } catch {} } },
   };
 }
+
+async function deliveryHarness(context, name, overrides = {}) {
+  const quote = '实现并行任务X和任务Y';
+  const options = { ...createTempRepo(name), sessionId: 'session-777bb111-case', log: [userEvent(quote)], seqBox: { value: 0 } };
+  const harness = createPluginHarness({ ...options, ...overrides });
+  context.after(harness.dispose);
+  await harness.tools.get('codex_intent').execute({ action: 'open', quote, tag: '并行XY' }, harness.exec);
+  const start = async (file, task, instance = harness) => {
+    const result = await instance.tools.get('codex_run').execute({
+      write: true, cwd: options.repo, intent_id: 'I1', task: `在 ${file} 实现任务 ${task}`, scope: [file], acceptance: [`任务 ${task} 生效`],
+    }, instance.exec);
+    return instance.jobs.get(result.job_id);
+  };
+  const settle = job => harness.tools.get('codex_status').execute({ job_id: job.job_id, wait_seconds: 0 }, harness.exec);
+  return { options, harness, start, settle };
+}
+
+test('auto-resolve preserves an unstaged manual conflict draft in the source slot', context => checkSourceDraft(context, false));
+test('2741 #6 auto-resolve preserves a manual edit saved immediately before source abort', context => checkSourceDraft(context, true));
+
+async function checkSourceDraft(context, saveAtAbort) {
+  const { harness, start, settle } = await deliveryHarness(context, 'manual');
+  const file = 'src/shared.txt';
+  const first = await start(file, 'X'), second = await start(file, 'Y');
+  for (const [job, text] of [[first, 'X'], [second, 'Y']]) {
+    writeFileSync(path.join(job.cwd, file), `${text}\nline2-initial\n`);
+    job.worktree_commit = commitAll(job.cwd, `${job.job_id}: ${text}`);
+    job.status = job.execution_status = 'completed';
+    await settle(job);
+  }
+  const resolve = harness.autoResolveStarts[0];
+  assert.ok(resolve);
+  const draft = path.join(second.cwd, file);
+  const manual = Buffer.from('manual draft\n');
+  if (!saveAtAbort) writeFileSync(draft, manual);
+  assert.match(git(second.cwd, 'status', '--porcelain'), /UU/);
+  assert.throws(() => git(resolve.cwd, 'merge', '--no-edit', second.context.routing.worktree_branch));
+  writeFileSync(path.join(resolve.cwd, file), 'X\nY\nline2-initial\n');
+  resolve.worktree_commit = commitAll(resolve.cwd, `${resolve.job_id}: resolve`);
+  resolve.status = resolve.execution_status = 'completed';
+  const sourceSlot = () => Object.values(harness.readJobWorktrees().slots).find(slot => slot.path === second.cwd);
+  const target = sourceSlot().intent_branch;
+  let saved = !saveAtAbort;
+  if (saveAtAbort) {
+    const original = childProcess.execFile;
+    const hook = context.mock.method(childProcess, 'execFile', (command, args, ...rest) => {
+      if (!saved && args.includes(second.cwd) && args.includes('diff') && args.includes('--quiet') && args.includes('--no-ext-diff')) {
+        const done = rest.pop();
+        return original(command, args, ...rest, (error, ...outputs) => {
+          if (!error) {
+            writeFileSync(draft, manual);
+            saved = true;
+          }
+          done(error, ...outputs);
+        });
+      }
+      return original(command, args, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      await settle(resolve);
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+  } else {
+    await settle(resolve);
+  }
+  assert.equal(git(second.cwd, 'merge-base', resolve.worktree_commit, target), resolve.worktree_commit);
+  assert.equal(saved, true);
+  assert.deepEqual(readFileSync(draft), manual);
+  assert.match(git(second.cwd, 'status', '--porcelain'), /UU/);
+  assert.notEqual(sourceSlot().status, 'idle');
+}
+
+test('auto-resolve retains both owners when a continued job conflicts', async context => {
+  const { harness, start, settle } = await deliveryHarness(context, 'inherited-conflict');
+  const file = 'src/shared.txt';
+  const first = await start(file, 'X'), parent = await start(file, 'Y');
+  const finish = async (job, text) => {
+    writeFileSync(path.join(job.cwd, file), `${text}\nline2-initial\n`);
+    job.worktree_commit = job.worktree_head = commitAll(job.cwd, job.job_id);
+    job.status = job.execution_status = 'completed';
+    await settle(job);
+  };
+  Object.assign(parent, { report_status: 'valid', out_of_scope: [], files_changed: [{ path: file, change: 'modified' }],
+    worktree_delivery_paths: [] });
+  parent.structured.criteria[0].status = parent.report.criteria[0].status = 'not_met';
+  writeFileSync(path.join(parent.cwd, 'peer.txt'), 'untracked');
+  writeFileSync(path.join(parent.cwd, file), 'Y0\nline2-initial\n');
+  git(parent.cwd, 'add', '--', file);
+  git(parent.cwd, 'commit', '-q', '-m', 'parent');
+  parent.worktree_commit = parent.worktree_head = git(parent.cwd, 'rev-parse', 'HEAD').trim();
+  parent.status = parent.execution_status = 'completed';
+  await settle(parent);
+  unlinkSync(path.join(parent.cwd, 'peer.txt'));
+  const resumed = await harness.tools.get('codex_continue').execute({ job_id: parent.job_id, resolution: '补上遗漏的任务要求' }, harness.exec);
+  const child = harness.jobs.get(resumed.job_id);
+  assert.equal(child.cwd, parent.cwd);
+  assert.equal(child.context.routing.worktree_base, parent.worktree_commit);
+  await finish(first, 'X');
+  await finish(child, 'Y');
+  const resolve = harness.autoResolveStarts[0];
+  assert.throws(() => git(resolve.cwd, 'merge', '--no-edit', child.context.routing.worktree_branch));
+  await finish(resolve, 'X\nY');
+  const { commits } = Object.values(harness.readIntentCommits().repos)[0];
+  for (const job of [parent, child, resolve]) assert.equal(commits[job.worktree_commit].job_id, job.job_id);
+});
+
+test('timeout delivery paths never move incomplete ignored files, including during reconciliation', async context => {
+  const { options, harness, start, settle } = await deliveryHarness(context, 'timeout');
+  const file = 'src/result.json';
+  writeFileSync(path.join(options.repo, '.gitignore'), `${file}\n`);
+  commitAll(options.repo, 'ignore');
+  const job = await start(file, 'X');
+  writeFileSync(path.join(job.cwd, file), '{"incomplete":');
+  Object.assign(job, { status: 'failed', execution_status: 'failed', error_kind: 'timeout',
+    files_changed: [{ path: file, change: 'added' }], files_changed_total: 1,
+    worktree_delivery_paths: [file], worktree_head: git(job.cwd, 'rev-parse', 'HEAD') });
+  await settle(job);
+  await harness.tools.get('codex_worktree').execute({ action: 'status' }, harness.exec);
+  assert.equal(existsSync(path.join(options.repo, file)), false);
+  assert.equal(readFileSync(path.join(job.cwd, file), 'utf8'), '{"incomplete":');
+  assert.equal(Object.values(harness.readJobWorktrees().slots).find(slot => slot.path === job.cwd).status, 'retained');
+});
+
+test('reload never lends an unregistered start slot to a second writer', async context => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const { options, harness, start } = await deliveryHarness(context, 'reload', {
+    beforeStart() { entered.resolve(); return release.promise; },
+  });
+  const pending = start('src/one.txt', 'X');
+  await entered.promise;
+  const [slot] = Object.values(harness.readJobWorktrees().slots);
+  assert.equal(slot.status, 'in_use');
+  assert.equal(slot.job_id, null);
+  harness.dispose();
+  const current = createPluginHarness({ ...options, jobs: harness.jobs, loadPlugin: (await import('./index.mjs?reload-slot')).apply });
+  context.after(current.dispose);
+  let second, during;
+  try {
+    await current.tools.get('codex_worktree').execute({ action: 'status' }, current.exec);
+    during = Object.values(current.readJobWorktrees().slots).find(item => item.path === slot.path);
+    second = await start('src/two.txt', 'Y', current);
+  } finally { release.resolve(); }
+  const first = await pending;
+  assert.equal(during.status, 'in_use');
+  assert.notEqual(first.cwd, second.cwd);
+  const slots = Object.values(current.readJobWorktrees().slots);
+  for (const job of [first, second]) {
+    assert.equal(slots.find(item => item.path === job.cwd)?.job_id, job.job_id);
+    assert.equal(git(job.cwd, 'symbolic-ref', '--short', 'HEAD'), job.context.routing.worktree_branch);
+  }
+});
 
 // ============================================================================
 // Review #1: Merge commit deletion bypass (Counterexamples A, B, C + positive)
@@ -556,7 +716,7 @@ test('review #2: attempt 2 anchors verification_base to pre-attempt-1 baseline, 
 // ============================================================================
 // Review #3: Slot persistence of auto_resolve_source_* + retryBlockedMerges + fail-closed
 // ============================================================================
-test('review #3: retryBlockedMerges preserves j2 commit attribution and recycles j2 conflict slot from persisted slot metadata, and missing metadata fails closed', async () => {
+test('review #3: retryBlockedMerges preserves j2 attribution and the conflict slot, and missing metadata fails closed', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('r3-slot-meta');
   const sessionId = 'session-rev3-meta';
   const log = [userEvent('实现并行任务X和任务Y')];
@@ -617,9 +777,8 @@ test('review #3: retryBlockedMerges preserves j2 commit attribution and recycles
   assert.ok(j2Attr, 'j2.worktree_commit must be recorded in intent-commits.json');
   assert.equal(j2Attr[1].job_id, j2.job_id, `j2 commit must be attributed to ${j2.job_id}, not ${j2Attr[1].job_id}`);
 
-  // Check source conflict slot was recycled to idle by retryBlockedMerges!
   const slotsAfter = Object.values(h.readJobWorktrees().slots);
-  assert.equal(slotsAfter.some((s) => s.status === 'conflict'), false, 'retryBlockedMerges must recycle source conflict slot');
+  assert.equal(slotsAfter.find(slot => slot.job_id === j2.job_id)?.retained_reason, 'merged_conflict');
 
   // Fail-closed test: a merge_blocked job_to_intent auto-resolve slot missing source metadata must NOT merge!
   const s4 = await h.tools.get('codex_run').execute({ write: true, cwd: repo, intent_id: 'I1', task: '准备缺失元数据 fail-closed 测试提交', scope: ['src/missing.txt'], acceptance: ['测试文件已提交'] }, h.exec);

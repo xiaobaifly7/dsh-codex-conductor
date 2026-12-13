@@ -526,7 +526,7 @@ test('autoresolve #1: two intents edit same file -> later intent auto-resolves u
   ]);
 });
 
-test('autoresolve #2: mergeJobToIntent (intra-intent) conflict auto-dispatches resolution job from intent branch merging conflicting job branch, cleans source slot, and merges to main', async () => {
+test('autoresolve #2: mergeJobToIntent (intra-intent) preserves the conflict slot and merges the resolution to main', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('ar2-job-to-intent');
   const sessionId = 'session-bb22cc33-ar2';
   const log = [userEvent('重构共享模块支持特性X和特性Y')];
@@ -584,9 +584,12 @@ test('autoresolve #2: mergeJobToIntent (intra-intent) conflict auto-dispatches r
 
   await h.tools.get('codex_status').execute({ job_id: arJob.job_id, wait_seconds: 0 }, h.exec);
 
-  // Conflicted J2 slot must be safely recycled to idle now that J2's commit is an ancestor of intent/bb22cc33/I1
   const slotsAfter = Object.values(h.readJobWorktrees().slots);
-  assert.equal(slotsAfter.some((s) => s.status === 'conflict'), false, 'source conflict slot must be recycled once merged into intent branch');
+  const source = slotsAfter.find(slot => slot.job_id === j2.job_id);
+  assert.equal(source.status, 'retained');
+  assert.equal(source.retained_reason, 'merged_conflict');
+  assert.equal(source.merge_status, 'merged');
+  assert.match(git(j2.cwd, 'status', '--porcelain'), /UU/);
 
   // Verify J1, J2, and arJob -> I1 merges cleanly to main with both X and Y!
   await h.reviewJob(j1.job_id, 'verified', 'J1 verified');

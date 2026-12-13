@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { acquireJobWorktree, checkoutVerifyWorktree, closeWorktree, openWorktree, recycleJobWorktree, slotState, worktreeStatus } from './worktree.mjs';
+import { acquireJobWorktree, checkoutVerifyWorktree, closeWorktree, mergeWorktree, openWorktree, recycleJobWorktree, slotState, worktreeStatus } from './worktree.mjs';
 import { readOnlyCommand, decide } from './guard.mjs';
 
 const git = (dir, ...args) => execFileSync(process.platform === 'win32' ? 'git.exe' : 'git',
@@ -33,6 +33,87 @@ function commit(dir, name = 'precious.txt') {
   git(dir, 'commit', '-qm', name);
   return git(dir, 'rev-parse', 'HEAD');
 }
+
+async function mergeVerifiedWriter(repo, worktree, edit) {
+  const base = git(repo, 'rev-parse', 'HEAD');
+  const branch = 'conv/verified';
+  git(repo, 'worktree', 'add', '-q', '-b', branch, worktree, 'main');
+  edit(worktree);
+  git(worktree, 'add', '-A');
+  git(worktree, 'commit', '-qm', 'writer');
+  const tip = git(worktree, 'rev-parse', 'HEAD');
+  const job = {
+    job_id: 'writer', status: 'completed', execution_status: 'completed', verification_status: 'verified',
+    write: true, cwd: worktree, worktreePath: worktree, convPath: worktree, worktree_commit: tip, worktree_commits: [tip],
+    context: { write: true, worktree_branch: branch }, scope: ['src'], scope_paths: [path.join(worktree, 'src')],
+  };
+  const result = await mergeWorktree({ repo, path: worktree, branch, base_branch: 'main', base, status: 'open' },
+    { scope: ['src'], perJob: false, jobsById: new Map([[job.job_id, job]]) });
+  return { result, tip };
+}
+
+function replaceTrackedPath(worktree, before, after) {
+  git(worktree, 'rm', '-q', before);
+  mkdirSync(path.dirname(path.join(worktree, after)), { recursive: true });
+  writeFileSync(path.join(worktree, after), 'replacement\n');
+}
+
+for (const [before, after] of [['src/mod', 'src/mod/index.txt'], ['src/mod/old.txt', 'src/mod']]) {
+  test(`2741 #8 clean tracked replacement ${before} to ${after}`, async context => {
+    const { repo, root } = fixture(context);
+    mkdirSync(path.dirname(path.join(repo, before)), { recursive: true });
+    commit(repo, before);
+    assert.equal(git(repo, 'status', '--porcelain', '--ignored'), '');
+    const { result, tip } = await mergeVerifiedWriter(repo, root, worktree => replaceTrackedPath(worktree, before, after));
+    assert.equal(result.status, 'merged', result.reason);
+    assert.equal(git(repo, 'merge-base', tip, 'main'), tip);
+    assert.equal(readFileSync(path.join(repo, after), 'utf8'), 'replacement\n');
+    assert.equal(git(repo, 'status', '--porcelain'), '');
+  });
+}
+
+for (const local of ['ignored', 'untracked', 'modified']) {
+  test(`2741 #8 directory replacement preserves ${local} content`, async context => {
+    const { repo, root } = fixture(context);
+    mkdirSync(path.join(repo, 'src/mod'), { recursive: true });
+    const head = commit(repo, 'src/mod/old.txt');
+    if (local === 'ignored') writeFileSync(path.join(repo, '.git/info/exclude'), 'src/mod/local.txt\n');
+    const file = path.join(repo, 'src/mod', local === 'modified' ? 'old.txt' : 'local.txt');
+    writeFileSync(file, 'local\n');
+    const { result } = await mergeVerifiedWriter(repo, root,
+      worktree => replaceTrackedPath(worktree, 'src/mod/old.txt', 'src/mod'));
+    assert.equal(result.reason, 'checkout_dirty_overlap');
+    assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+    assert.equal(readFileSync(file, 'utf8'), 'local\n');
+  });
+}
+
+test('2741 #9 main with a resolved but uncommitted merge keeps its original parents', async context => {
+  const { repo, root } = fixture(context);
+  git(repo, 'switch', '-qc', 'other');
+  const other = commit(repo, 'base.txt');
+  git(repo, 'switch', '-q', 'main');
+  writeFileSync(path.join(repo, 'base.txt'), 'main\n');
+  git(repo, 'commit', '-qam', 'main');
+  const head = git(repo, 'rev-parse', 'HEAD');
+  assert.throws(() => git(repo, 'merge', '--no-commit', 'other'));
+  git(repo, 'restore', '--ours', 'base.txt');
+  git(repo, 'add', 'base.txt');
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+  assert.equal(git(repo, 'rev-parse', 'MERGE_HEAD'), other);
+  const { result } = await mergeVerifiedWriter(repo, root, worktree => {
+    mkdirSync(path.join(worktree, 'src'));
+    writeFileSync(path.join(worktree, 'src/delivered.txt'), 'delivery\n');
+  });
+  assert.deepEqual({
+    merged: result.status === 'merged', sameHead: git(repo, 'rev-parse', 'HEAD') === head,
+    sameMergeHead: git(repo, 'rev-parse', 'MERGE_HEAD') === other,
+    delivered: existsSync(path.join(repo, 'src/delivered.txt')),
+  }, { merged: false, sameHead: true, sameMergeHead: true, delivered: false });
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.reason, 'main_merging');
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+});
 
 test('268 conversation status counts actual detached HEAD and registered branch without double counting', async t => {
   const f = fixture(t);
@@ -97,6 +178,38 @@ test('268 slot recycle preserves detached work with or without a registered job 
     assert.equal(readFileSync(path.join(slot.path, 'precious.txt'), 'utf8'), 'unique committed work\n');
   }
 });
+
+for (const mode of ['writer', 'verifier', 'preferred verifier']) {
+  test(`idle slot keeps late ignored files before reuse by ${mode}`, async context => {
+    const { repo, root } = fixture(context);
+    const ignore = path.join(repo, '.gitignore');
+    writeFileSync(ignore, 'local.dat\n');
+    git(repo, 'add', '.gitignore');
+    git(repo, 'commit', '-qm', 'ignore');
+    git(repo, 'branch', 'conv/late');
+    const options = { repo, root, convBranch: 'conv/late', deferSync: true };
+    const slot = await acquireJobWorktree({ ...options, jobBranch: 'job/late/one' });
+    const retired = await recycleJobWorktree({ ...options, slotPath: slot.path, jobBranch: slot.branch, links: slot.links });
+    assert.equal(retired.status, 'idle');
+    const late = path.join(slot.path, 'local.dat');
+    writeFileSync(late, 'only copy');
+    assert.match(git(slot.path, 'status', '--porcelain', '--ignored'), /!! local.dat/);
+    if (mode !== 'preferred verifier') {
+      writeFileSync(ignore, '');
+      git(repo, 'commit', '-qam', 'unignore');
+    }
+    const head = git(repo, 'rev-parse', 'HEAD');
+    const idle = { ...slot, branch: null, status: 'idle', owner: null };
+    const existingSlots = [idle];
+    const next = mode === 'writer'
+      ? await acquireJobWorktree({ ...options, existingSlots, jobBranch: 'job/late/two', baseCommit: head })
+      : await checkoutVerifyWorktree({ ...options, existingSlots, commit: head, preferredSlot: mode === 'preferred verifier' ? idle : null });
+    assert.equal(existsSync(late), true);
+    assert.equal(readFileSync(late, 'utf8'), 'only copy');
+    assert.equal(existsSync(path.join(repo, 'local.dat')), false);
+    assert.notEqual(next.path, slot.path);
+  });
+}
 
 test('268 idle slot reuse by writers and verifiers preserves unexpected detached commits', async t => {
   for (const verify of [false, true]) {

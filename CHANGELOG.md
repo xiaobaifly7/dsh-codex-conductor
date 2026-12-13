@@ -2,6 +2,32 @@
 
 [English](#english)
 
+`0.9.276` 交付归属、原地续接和持久记录保护（原 0.9.274.1 热修，叠加在 0.9.275 之上）
+
+- 本版把原 0.9.274.1 热修并到 0.9.275 的工作树输入隔离之上，两边的保护同时生效。缺少 `input_isolation_version` 的旧槽即使前单交付已核验，也不原地续接、不借槽、不做自动解冲突收尾，按 `legacy_inputs_unverified` 保留，等待人工复核。自动解冲突完成后保留源槽的冲突现场，写回槽位记录前再核对 `owner`、`status` 和 `job_id`。未改动的派单输入不进入交付清单，也不触发交付缺口。
+- Gemini 的 `edit_file` 成功后记录目标文件。截断命令生成的证据副本须与本单证据逐字节相同。`required_writes` 随任务迁入槽位，必写文件已有变动却缺少交付依据时报告“交付缺口”，保留槽位，停止自动提交和并回。
+- 作业独占的工作树（带 `worktree_job_id`）里，执行报告列出的普通文件和必写路径下有变动的普通文件，只要没有与工作树外共享硬链接，就归本单交付，不再要求解析出对应的写入命令。0.9.274 能交付的 heredoc、管道和截断脚本产物不再漏交。bash、sh、zsh 的命令按反斜杠转义解析，PowerShell 和 cmd 的命令仍把反斜杠当路径分隔符。只列目录的截断命令不再当作证据复制。已授权的仓外必写路径不参与交付缺口检查。agy 把 PowerShell 模块分析缓存放进运行目录：账号目录缺少 `AppData\Local` 时，缓存原先会落进工作树并拦下提交。依据 12-12 至 12-13 的 88 单离线重放（70 单加其后完成的 18 单）：0.9.274 交付 236 至 265 个文件，上一候选 40 至 91 个并报 12 至 29 个交付缺口，本版四种重放方式均为 343 个，逐单包含 0.9.274 的交付，没有交付缺口。
+- 自动解冲突完成后保留源槽的冲突现场，不再执行 `git merge --abort`。只有分支、提交、冲突索引和工作区仍与原现场一致，且源提交已并入目的分支、没有核验占用时，才允许继续合并。
+- 写单和核验借用空闲槽位前检查忽略文件，取消切换后的整树清理。超时、取消或待人工复核的产物留在槽位，后续对账也不搬回原仓。
+- runner 用 `git commit-tree` 固定暂存树和父提交，在登记分支的引用锁内核对原提交和检出状态。这条自动提交路径不会执行普通 `git commit` 的提交钩子。主线允许干净的受跟踪文件与目录互换，遇到用户未结束的合并或重叠的本地内容就停止。
+- 原地续接逐笔核对前单的提交、交付清单和授权范围，保留各自归属。只补验收和自动解冲突也沿用前单归属。继承的忽略产物搬回前复核内容，续接确认未启动时恢复原登记。
+- WSL 核对短名对应的文件，POSIX 核对文件身份。保留写入后被移除的链接的越界证据，核对快照跳过目录中已跟踪文件的删除和命令改动。
+- 同一物理状态目录的实例共享启动占位、暂存通知和发送队列，包括通过目录联接访问的实例。旧实例卸载后不能覆盖或撤销新面板保存的设置。
+- 作业和评审账本在残缺末行后另起一行。评审写入和目录清理互斥，清理前按成功回执或账本逐项核对。补记失败保留原件，同一轮启动只等一次账本锁超时。
+
+**留给后续版本**
+
+- 作业独占的工作树不区分“另一个进程写入、又被执行报告列出”的文件，与 0.9.274 相同。共享工作树仍按命令和文件事件归属。
+- 执行报告没列、也不在必写路径下的文件仍须解析出写入步骤，`cat > 文件 <<EOF`、管道和分号之后的写入目前认不出。这类文件留在槽位里不提交，也不报错，例如 f4187c 范围内的 38 个证据文件。
+- 以 Windows 路径启动的 `bash.exe` 和不带外壳的 POSIX 命令仍把反斜杠当路径分隔符。
+- 共享工作树里 Gemini 截断脚本的复制仍靠证据副本逐字节比对，截断处之后才列目录的脚本无法识别。
+
+**从 0.9.275 首次热加载的切换条件**
+
+1. 选择夜间无人使用面板的时段。从磁盘上的会话记录确认所有会话连续至少 3 分钟没有进行中的回合。期间如有新回合，重新计时。
+2. 核对 runner 作业记录与进程，确认没有存活的作业。`job-worktrees.json` 中没有 `in_use`、`start_unconfirmed` 或 `verifying` 槽位。确认没有 `send-request*` 文件、交接请求或待保存的设置。记下宿主 PID、暂存通知、最后的发送回执、槽位归属和已保存的设置。
+3. 条件同时满足时立即热加载。任一条件无法确认就推迟切换，保留队列和状态文件。加载后核对 `loaded.json` 的版本、模块路径和宿主 PID，确认进程未重启，复核暂存通知、发送回执、槽位归属和设置。
+
 `0.9.275` 工作树输入隔离、历史分支保护与回收停顿
 
 - 派单按需复制输入，记录文件身份、SHA-256 和可执行位。未改动的输入不再阻塞合并和回收，也不会被提交进作业分支。原地改写、同内容替换和只改可执行权限都算作业改动，只改时间戳不算。
@@ -606,6 +632,31 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.276` Delivery attribution, in-place continuation and persistent records (the former 0.9.274.1 hotfix on top of 0.9.275)
+- This version layers the former 0.9.274.1 hotfix on the 0.9.275 input isolation, and both sets of safeguards apply. A slot without `input_isolation_version` is never continued in place, lent or finished by automatic conflict resolution, even when its previous delivery was verified: it stays as `legacy_inputs_unverified` for manual review. After automatic resolution the source conflict stays intact, and `owner`, `status` and `job_id` are rechecked before the slot record is written. Unchanged dispatch inputs are neither delivered nor counted as a delivery gap.
+- Record successful Gemini `edit_file` targets. Require byte-identical evidence for copies made by truncated commands. Relocate `required_writes` into the job slot. If a changed required output lacks delivery evidence, report a delivery gap and retain the slot without committing or merging.
+- In a job's own worktree (`worktree_job_id`), deliver every regular file the report lists and every changed regular file under a required path unless it shares a hard link outside the worktree, without requiring a parsed write command. Heredoc, pipeline and truncated-script outputs that 0.9.274 delivered are delivered again. Parse bash, sh and zsh commands with backslash escapes and keep backslashes as path separators for PowerShell and cmd. A truncated command that only lists files is no longer an evidence copy. Authorized required paths outside the repository are left out of the delivery-gap check. Keep agy's PowerShell module analysis cache in the run directory: with no `AppData\Local` under the account home it landed in the worktree and blocked the commit. Basis: an offline replay of 88 jobs from 12-12 to 12-13 (70 plus the 18 finished after them), where 0.9.274 delivers 236 to 265 files, the previous candidate 40 to 91 with 12 to 29 delivery gaps, and this version 343 in all four replay modes, each job a superset of 0.9.274 with no delivery gap.
+- Keep the source conflict intact after automatic resolution. Recheck the source and its ancestry before allowing the resolved result through. Keep late ignored files and incomplete outputs in their original slots.
+- Bind updates to the registered branch, staged tree and parent commits. Runner auto-commits use `git commit-tree`, which does not run ordinary `git commit` hooks.
+- Preserve each verified delivery across continuations, including acceptance-only runs and conflict resolution. Recheck inherited ignored files before delivery and restore the original slot if a continuation never started.
+- Allow clean tracked file and directory replacements. Leave unfinished user merges and conflicting local changes untouched.
+- Check short names on WSL and file identity on POSIX. Retain evidence of writes through removed links and account for tracked changes in directories omitted from snapshots.
+- Keep slot reservations, held notices and send order across reloads. Prevent a disposed panel from overwriting newer settings.
+- Serialize review writes with cleanup. Check receipts or ledger entries before removal and defer retries after the first ledger lock timeout per launch.
+
+**Left for later versions**
+
+- A job's own worktree does not tell apart a file another process wrote and the report lists, as in 0.9.274. Shared worktrees still attribute by commands and file events.
+- A file the report omits outside the required paths still needs a parsed write step, and `cat > file <<EOF` or a write after a pipe or semicolon is not recognized. Such files stay in the slot uncommitted without an error, like the 38 evidence files in f4187c's scope.
+- `bash.exe` started by a Windows path and POSIX commands without a shell wrapper still treat backslashes as path separators.
+- In shared worktrees, copies made by truncated Gemini scripts still rely on byte-identical evidence, and a script that lists files only after the cut cannot be told apart.
+
+**First reload from 0.9.275**
+
+1. Choose a nighttime window when no one is using the panel. Check the on-disk session records for at least three continuous minutes without an active turn in any session. Start the clock again if a turn begins.
+2. Check runner records and processes for live jobs. Require no live jobs and no `in_use`, `start_unconfirmed` or `verifying` entries in `job-worktrees.json`. Confirm there are no `send-request*` files, handover requests or pending settings. Record the host PID, held notices, last send receipt, slot owners and saved settings.
+3. Reload immediately when all conditions hold. Defer if any condition is uncertain and preserve queues and state files. Check the version, module path and unchanged host PID in `loaded.json`, then recheck notices, the send receipt, slot owners and settings.
 
 `0.9.275` Worktree input isolation, legacy branch protection and recycle pauses
 - Copy dispatch inputs on demand and record file identity, SHA-256 and the executable bit. Unchanged inputs no longer block merging or recycling and are never committed to the job branch. In-place rewrites, equal-content replacements and executable-bit changes count as job changes. Timestamp-only changes do not.

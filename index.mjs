@@ -181,6 +181,7 @@ const hostVerifications = globalThis[Symbol.for('dsh-codex-conductor.verificatio
 const hostConvergenceStarts = globalThis[Symbol.for('dsh-codex-conductor.convergenceStarts')] ??= new Set();
 const hostParkedReviews = globalThis[Symbol.for('dsh-codex-conductor.parkedReviews')] ??= new Map();
 const hostAutoVerifyScans = globalThis[Symbol.for('dsh-codex-conductor.autoVerifyScans')] ??= new Map();
+const hostStores = globalThis[Symbol.for('dsh-codex-conductor.stores')] ??= new Map();
 const automaticVerification = Symbol('automaticVerification');
 const verifyMetaSymbol = Symbol('verifyMeta');
 const verifyContinueHint = (jobId) =>
@@ -215,6 +216,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const cfg = settings(config, ctx.logger);
   const mergeAcceptance = cfg.verifyPaused ? '按执行报告验收结案' : '核验通过';
   const stateDirectory = cfg.stateDir || (process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'dsh-codex-conductor'));
+  const storeKey = stateDirectory && realPathKey(stateDirectory);
+  const store = hostStores.get(storeKey) ?? {
+    repoLocks: new Map(), activeDispatchSlots: new Map(), slotSeqByKey: new Map(), slotMutationSeq: 0,
+  };
+  if (storeKey) hostStores.set(storeKey, store);
   const canAnswer = (log, job, owner) => cfg.plannerAnswers === true || hasUserReply(log, job, owner, cfg.autoResume.message);
   const answerText = (log, job, owner) => {
     if (!hasUserReply(log, job, owner, cfg.autoResume.message)) return '';
@@ -4453,7 +4459,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!jobWorktreesFile || !jobId) return false;
     const slot = findSlotByJob(jobId);
     if (!slot) return false;
-    // M3：fail-closed——凡该单槽位未进入 idle 或已并回的 verifying（含 in_use/start_unconfirmed/conflict/merge_error/merge_blocked/全部 retained），一律视为未干净并回
+    if (slot.status === 'retained' && slot.merge_status === 'merged' && slot.retained_reason === 'merged_conflict') return false;
     if (!['idle', 'verifying'].includes(slot.status)) return true;
     if (slot.status === 'verifying' && !['merged', 'nothing'].includes(slot.merge_status)) return true;
     return false;
@@ -6906,7 +6912,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return Object.entries(all).filter(([key, entry]) => ids.has(key.slice(0, key.indexOf('::'))) && entry.status === 'open')
       .map(([key, entry]) => ({ key, entry }));
   }
-  const repoLocks = new Map();
+  const { repoLocks, activeDispatchSlots, slotSeqByKey } = store;
   // 同一仓库的建 worktree 与合并在本进程里串行，免得两个对话同时动原目录的 index（按规范化 realpath 建键，兼容 8.3 短路径）。
   function withRepoLock(repo, work) {
     const key = realPathKey(repo);
@@ -6931,9 +6937,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const legacyInputMessage = '旧版槽位缺少输入记录，提交可能夹带原仓文件。已保留作业分支，需人工复核。';
   const BLOCKING_SLOT_STATUSES = new Set(['in_use', 'start_unconfirmed', 'verifying', 'conflict', 'merge_blocked', 'merge_error', 'retained']);
   const settlingJobWorktrees = new Map();
-  let slotMutationSeq = 0;
-  const slotSeqByKey = new Map();
-  const activeDispatchSlots = new Map();
   let reconcileInFlight = null;
   let reconcileQueue = Promise.resolve();
   const isStartOutcomeUnknown = (value) => !value || unknownState(value) || value.cleanup_pending === true ||
@@ -7138,9 +7141,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (existingKey) key = existingKey;
     }
     const next = { ...slot, updated_at: new Date().toISOString() };
+    if (next.job_id || next.status === 'idle') delete next.previous_slot;
     data.slots[key] = next;
     writeJobWorktrees(data);
-    slotSeqByKey.set(canonicalSlotKey(slot.repo, slot.slot_id), ++slotMutationSeq);
+    slotSeqByKey.set(canonicalSlotKey(slot.repo, slot.slot_id), ++store.slotMutationSeq);
     mergeHealthStore.syncJobSlot(next, resolveSlotSessionId(next));
     return next;
   };
@@ -7156,7 +7160,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
     }
     if (changed) writeJobWorktrees(data);
-    slotSeqByKey.set(canonicalSlotKey(repo, slotId), ++slotMutationSeq);
+    slotSeqByKey.set(canonicalSlotKey(repo, slotId), ++store.slotMutationSeq);
     mergeHealthStore.clearJobSlot(repo, slotId);
   };
   if (rawFsStatus().degraded) {
@@ -7171,11 +7175,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return {
       ...(files.length ? { files, count } : {}),
       ...(message ? { message } : {}),
+      ...(outcome.conflictState ? { conflictState: outcome.conflictState } : {}),
     };
   };
+  const mayDeliver = value => value?.status === 'completed' && (value.execution_status ?? value.status) === 'completed' &&
+    !value.worktree_commit_error && !value.needs_manual_review;
   const deliveryEvidence = (value) => ({
     ...(Array.isArray(value?.worktree_preserved_untracked) ? { worktree_preserved_untracked: value.worktree_preserved_untracked } : {}),
-    ...(Array.isArray(value?.worktree_delivery_paths) ? { worktree_delivery_paths: value.worktree_delivery_paths } : {}),
+    ...(value && !mayDeliver(value) ? { worktree_delivery_paths: [] } :
+      Array.isArray(value?.worktree_delivery_paths) ? { worktree_delivery_paths: value.worktree_delivery_paths } : {}),
     ...(value?.worktree_head ? { worktree_head: value.worktree_head } : {}),
   });
   function canFinishRecycle(slot) {
@@ -7338,6 +7346,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 合并闸门（mergeGate 与 mergeIntentGate）共用的阻塞槽位豁免判断：
   // 纯 ignored_clash 保留槽位，或已实时内容核验通过但因文件句柄锁定暂时删不掉的 broken_slot_remove_failed 槽位。
   async function isExemptBlockingSlot(slot, baseBranch = null) {
+    if (slot.status === 'retained' && slot.retained_reason === 'merged_conflict' && slot.merge_status === 'merged') {
+      return unchangedMergedConflict(slot);
+    }
     if (await isIgnoredClashOnlySlot(slot)) return true;
     return isVerifiedBrokenRemoveFailedSlot(slot, baseBranch);
   }
@@ -7826,6 +7837,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         repo, root: cfg.worktree.root, convBranch: convEntry.branch,
         ...(baseCommit ? { baseCommit } : {}),
         jobBranch: preferredBranch, existingSlots, reuseSlot, expectedOwner,
+        continuationJob: parent && continuation && !routing?.auto_resolve ? (mayDeliver(parent) ? parent : null) : undefined,
         checkoutExistingBranch, deferSync: true, ownerStateDir: stateDirectory ?? '', _logger: ctx.logger,
       });
       if (acq.cross_volume_warning) ctx.logger?.warn?.(`[codex-conductor] ${acq.cross_volume_warning}`);
@@ -7844,6 +7856,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         status: 'in_use',
         owner: wjId,
         previous_owner: reuseSlot?.owner ?? null,
+        previous_slot: reuseSlot ?? undefined,
         session_owner: sessionOwner ?? null,
         intent_id: resolvedIntentId,
         intent_branch: resolvedIntentBranch,
@@ -7855,6 +7868,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         worktree_job_id: wjId,
         branch: acq.branch,
         base: acq.base,
+        inherited_commits: acq.inherited_commits,
         commit: reuseSlot?.commit ?? null,
         worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
         copy_paths: reuseSlot?.copy_paths ?? [],
@@ -7938,6 +7952,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         : null);
     const nextRouting = {
       ...routing,
+      ...(routing?.required_writes ? { required_writes: nextArgs.required_writes } : {}),
       worktree_path: acquired.path,
       worktree_branch: acquired.branch,
       worktree_repo: repo,
@@ -7965,10 +7980,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!slot || !started?.job_id) return;
     await withRepoLock(slot.repo, () => {
       const cur = repoJobSlots(slot.repo).find(s => s.slot_id === slot.slot_id);
-      if (!cur || cur.owner !== slot.owner || !['in_use', 'start_unconfirmed'].includes(cur.status)) return;
+      if (!cur || cur.owner !== slot.owner || !['in_use', 'start_unconfirmed'].includes(cur.status)) {
+        throw new Error(`任务 ${started.job_id} 已启动，但槽位 ${slot.slot_id} 归属已变更，未覆盖登记，请核对作业状态。`);
+      }
       saveJobSlot({ ...cur, job_id: started.job_id, retained_job_id: null, status: 'in_use' });
       clearActiveDispatchSlot(slot.repo, slot.slot_id, slot.owner);
-    }).catch(() => {});
+    });
   }
 
   async function markSlotStartUnconfirmed(slot, { jobId = null, reason = 'start_unconfirmed' } = {}) {
@@ -7988,6 +8005,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   const IDLE_SLOT_RESET_FIELDS = {
     owner: null, previous_owner: null, worktree_job_id: null, job_id: null, retained_job_id: null, branch: null,
+    inherited_commits: undefined,
     worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
     copy_paths: [], copy_baselines: {}, input_isolation_version: null,
     intent_id: null, intent_branch: null,
@@ -8042,7 +8060,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         message: `槽位或任务记录了目的 ${target.intentId}，但缺少目的分支（intent_branch），拒绝并回对话分支 ${slot.conv_branch || 'conv'}，已保留槽位。`,
       };
     }
-    const expectedCommit = jobValue ? (jobValue.worktree_commit || null) : (slot.commit || null);
+    const inheritedHead = slot.inherited_commits?.at(-1)?.commits?.[0];
+    const verifiedBase = inheritedHead && inheritedHead === slot.base && jobValue?.worktree_head === inheritedHead && mayDeliver(jobValue);
+    const expectedCommit = jobValue ? (jobValue.worktree_commit || (verifiedBase ? inheritedHead : null)) : (slot.commit || null);
     if (target.intentBranch) {
       const jobId = jobValue?.job_id ?? slot.job_id;
       const jobBase = slot.base || jobValue?.context?.routing?.worktree_base || jobValue?.context?.worktree_base || null;
@@ -8089,10 +8109,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         jobLinks: slot.links ?? [],
         ...slotMergeDeletionOpts(slot, jobValue),
       });
+      if (res.status === 'conflict' && !res.pending) {
+        res.conflictState = await sourceConflictState(slot, expectedCommit, res.merge_head);
+      }
       if (res?.status === 'merged') {
         const slotSessionId = resolveSlotSessionId(slot) || jobValue?.context?.owner || null;
+        for (const prior of slot.inherited_commits ?? []) {
+          recordIntentCommits(slot.repo, prior.commits, {
+            job_id: prior.job_id, intent_id: target.intentId, intent_branch: target.intentBranch, session_id: slotSessionId,
+          });
+        }
         if (sourceJobId && Array.isArray(res.source_merged_commits) && res.source_merged_commits.length) {
-          recordIntentCommits(slot.repo, res.source_merged_commits, {
+          const source = repoJobSlots(slot.repo).find(item => item.slot_id === sourceSlotId &&
+            item.job_id === sourceJobId && item.commit === sourceCommit && item.intent_branch === target.intentBranch);
+          const remaining = new Set(res.source_merged_commits);
+          for (const prior of source?.inherited_commits ?? []) {
+            recordIntentCommits(slot.repo, prior.commits.filter(sha => remaining.delete(sha)), {
+              job_id: prior.job_id, intent_id: target.intentId, intent_branch: target.intentBranch, session_id: slotSessionId,
+            });
+          }
+          recordIntentCommits(slot.repo, [...remaining], {
             job_id: sourceJobId,
             intent_id: target.intentId,
             intent_branch: target.intentBranch,
@@ -8154,6 +8190,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       scope: slot.scope ?? [],
       cwd: slot.cwd || slot.path,
       deliveryPaths: slot.worktree_delivery_paths ?? [],
+      inheritedCommits: slot.inherited_commits,
       preservedUntracked: slot.worktree_preserved_untracked ?? [],
       copyPaths: slot.copy_paths ?? [],
       copyBaselines: slot.copy_baselines,
@@ -8178,6 +8215,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     await withRepoLock(slot.repo, async () => {
       const cur = repoJobSlots(slot.repo).find(s => s.slot_id === slot.slot_id);
       if (!cur || cur.owner !== expectedOwner || !['in_use', 'start_unconfirmed'].includes(cur.status)) return;
+      if (confirmedNotStarted && cur.previous_slot && !cur.job_id) {
+        saveJobSlot(cur.previous_slot);
+        clearActiveDispatchSlot(slot.repo, slot.slot_id, expectedOwner);
+        return;
+      }
       const activeVerifications = Array.isArray(cur.verify_job_ids) ? cur.verify_job_ids : [];
       const recycled = await recycleSlotWorktree(cur, { activeVerifications }).catch(error => ({ status: 'retained', reason: error.message }));
       if (!canFinishRecycle(cur)) return;
@@ -8260,10 +8302,33 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
   }
 
-  async function recycleAutoResolveSourceSlot(repo, effectiveIntentBranch, sourceSlotId, sourceCommit) {
+  async function sourceConflictState(slot, commit, mergeHead) {
+    if (!slot.path || !slot.branch || !commit || !mergeHead) return null;
+    const [branch, refs, index] = await Promise.all([
+      gitRun(slot.path, ['symbolic-ref', '--quiet', 'HEAD']),
+      gitRun(slot.path, ['rev-parse', 'HEAD', 'MERGE_HEAD', 'AUTO_MERGE']),
+      gitRun(slot.path, ['ls-files', '--stage', '-z']),
+    ]);
+    if (branch.code || refs.code || index.code || branch.stdout.trim() !== `refs/heads/${slot.branch}`) return null;
+    const [head, other, tree] = refs.stdout.trim().split(/\r?\n/);
+    if (head !== commit || other !== mergeHead || !tree) return null;
+    return { mergeHead, tree, index: createHash('sha256').update(index.stdout).digest('hex') };
+  }
+
+  async function unchangedMergedConflict(slot) {
+    const original = slot.retained_detail?.conflictState;
+    if (!slot.commit || !slot.intent_branch || !original || slot.verify_job_ids?.length) return false;
+    const current = await sourceConflictState(slot, slot.commit, original.mergeHead);
+    if (!current || current.tree !== original.tree || current.index !== original.index) return false;
+    const anc = await gitRun(slot.repo, ['merge-base', '--is-ancestor', slot.commit, `refs/heads/${slot.intent_branch}`]);
+    return anc.code === 0 && (await gitRun(slot.path, ['diff', '--quiet', '--no-ext-diff', current.tree, '--'])).code === 0;
+  }
+
+  async function retainAutoResolveSourceSlot(repo, effectiveIntentBranch, sourceSlotId, sourceCommit) {
     if (!repo || !effectiveIntentBranch || !sourceSlotId) return false;
     const srcSlot = repoJobSlots(repo).find(s => s.slot_id === sourceSlotId && s.status === 'conflict');
-    if (!srcSlot || unverifiedLegacyInputs(srcSlot) || (srcSlot.intent_branch && srcSlot.intent_branch !== effectiveIntentBranch)) return false;
+    if (!srcSlot || unverifiedLegacyInputs(srcSlot) || srcSlot.intent_branch !== effectiveIntentBranch ||
+        srcSlot.commit !== sourceCommit) return false;
     const srcOwn = checkSlotOwnership({
       slotPath: srcSlot.path,
       slot: srcSlot,
@@ -8272,36 +8337,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       fsOps: currentRawFs(),
     });
     if (!srcOwn.allowed) {
-      ctx.logger?.warn?.(`[codex-conductor] recycleAutoResolveSourceSlot 跳过槽位 ${srcSlot.slot_id}（${srcSlot.path}）：${formatOwnershipBlock(srcOwn)}，不回收。`);
+      ctx.logger?.warn?.(`[codex-conductor] 跳过原冲突槽位 ${srcSlot.slot_id}（${srcSlot.path}）：${formatOwnershipBlock(srcOwn)}。`);
       return false;
     }
-    const checkSha = sourceCommit || srcSlot.commit || srcSlot.branch;
-    const anc = checkSha
-      ? await gitRun(repo, ['merge-base', '--is-ancestor', checkSha, `refs/heads/${effectiveIntentBranch}`]).catch(() => ({ code: 1 }))
-      : { code: 1 };
-    if (anc.code !== 0) return false;
-    if (srcSlot.path && rawExistsSync(srcSlot.path)) {
-      const mh = await gitRun(srcSlot.path, ['rev-parse', '--quiet', '--verify', 'MERGE_HEAD']).catch(() => ({ code: 1 }));
-      if (mh.code === 0) {
-        await gitRun(srcSlot.path, ['merge', '--abort']).catch(() => {});
-      }
-    }
-    const srcActiveVer = Array.isArray(srcSlot.verify_job_ids) ? srcSlot.verify_job_ids : [];
-    const srcRecycled = await recycleSlotWorktree(srcSlot, {
-      keepCommit: srcSlot.commit || checkSha,
-      activeVerifications: srcActiveVer,
-      targetBranch: effectiveIntentBranch,
-    }).catch(error => ({ status: 'retained', reason: error.message }));
+    if (!await unchangedMergedConflict(srcSlot)) return false;
     if (!canFinishRecycle(srcSlot)) return false;
-    saveJobSlot({
-      ...srcSlot,
-      merge_status: 'merged',
-      verify_job_ids: srcActiveVer,
-      status: srcRecycled.status === 'idle' ? 'idle' : (srcRecycled.reason === 'verifying' ? 'verifying' : 'retained'),
-      ...(srcRecycled.status === 'idle'
-        ? { ...IDLE_SLOT_RESET_FIELDS, last_job_id: srcSlot.job_id }
-        : { retained_reason: srcRecycled.reason || 'recycle_blocked', conflict_files: srcRecycled.files ?? [], retained_detail: retainedDetailFrom(srcRecycled) }),
-    });
+    saveJobSlot({ ...srcSlot, merge_status: 'merged', status: 'retained', retained_reason: 'merged_conflict' });
     return true;
   }
 
@@ -8380,7 +8421,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           : { retained_reason: recycled.reason || 'recycle_blocked', conflict_files: recycled.files ?? [], retained_detail: retainedDetailFrom(recycled) }),
       });
       if (isAr && effectiveIntentBranch && sourceSlotId) {
-        await recycleAutoResolveSourceSlot(repo, effectiveIntentBranch, sourceSlotId, sourceCommit);
+        await retainAutoResolveSourceSlot(repo, effectiveIntentBranch, sourceSlotId, sourceCommit);
       }
       if (isAr && effectiveIntentBranch && sourceJobId) {
         sourceJobsToVerify.push(sourceJobId);
@@ -8441,8 +8482,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const legacyRepo = routing.worktree_repo || value.context?.worktree_repo;
         const legacyBranch = routing.worktree_branch || value.context?.worktree_branch;
         if (legacyRepo) settledRepo = legacyRepo;
-        if (legacyRepo && !wjId && value.context?.owner && value.status === 'completed' &&
-            !value.worktree_commit_error && !value.needs_manual_review && value.worktree_delivery_paths?.length) {
+        if (legacyRepo && !wjId && value.context?.owner && mayDeliver(value) && value.worktree_delivery_paths?.length) {
           await withRepoLock(legacyRepo, () => {
             const found = findWorktree(value.context.owner, legacyRepo);
             if (!found || found.entry.branch !== legacyBranch || found.entry.status !== 'open') return;
@@ -8565,7 +8605,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
         if (!['in_use', 'start_unconfirmed', 'merge_blocked'].includes(cur.status)) return undefined;
 
-        if (value.status === 'completed') {
+        if (value.status === 'completed' || (value.error_kind === 'delivery_gap' && value.worktree_commit_error)) {
           if (value.worktree_commit_error) {
             const deletions = Array.isArray(value.unexpected_deletions) ? value.unexpected_deletions : [];
             const changes = value.manual_review_reason === 'unexpected_changes' && Array.isArray(value.unexpected_changes);
@@ -8663,14 +8703,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 ? { ...IDLE_SLOT_RESET_FIELDS, last_job_id: jobId }
                 : { job_id: jobId, retained_reason: recycled.reason || 'recycle_blocked' }),
             });
-            // 若本单是 job_to_intent 自动解冲突单且已成功并入目的分支，核验原冲突提交已成为目的分支祖先后再安全中止残留冲突标记并回收原冲突槽位。
             const sourceSlotId = merged.auto_resolve_source_slot_id || routing.auto_resolve_source_slot_id || value.context?.auto_resolve_source_slot_id || cur.auto_resolve_source_slot_id || null;
             const sourceCommit = merged.auto_resolve_source_commit || routing.auto_resolve_source_commit || value.context?.auto_resolve_source_commit || cur.auto_resolve_source_commit || null;
             const sourceJobId = merged.auto_resolve_source_job_id || routing.auto_resolve_source_job_id || value.context?.auto_resolve_source_job_id || cur.auto_resolve_source_job_id || null;
             const isAr = isAutoResolveJob(value) || cur.auto_resolve === true;
             const sourceJobsToVerify = [];
             if (isAr && effectiveIntentBranch && sourceSlotId) {
-              await recycleAutoResolveSourceSlot(cur.repo, effectiveIntentBranch, sourceSlotId, sourceCommit);
+              await retainAutoResolveSourceSlot(cur.repo, effectiveIntentBranch, sourceSlotId, sourceCommit);
             }
             if (isAr && effectiveIntentBranch && sourceJobId) {
               sourceJobsToVerify.push(sourceJobId);
@@ -9042,7 +9081,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
     const executePass = async () => {
       if (disposed) return;
-      const reconcileStartSeq = slotMutationSeq;
+      const reconcileStartSeq = store.slotMutationSeq;
       const reconcileStartedAt = Date.now();
       const isSlotTouchedOrDispatching = (slot) => {
         const key = canonicalSlotKey(slot.repo, slot.slot_id);
@@ -9412,6 +9451,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                     saveJobSlot({ ...slot, ...intentPatch, job_id: matched.job_id });
                   }
                 } else if (runnerRunningComplete && runnerAllComplete) {
+                  if (slot.previous_slot) {
+                    saveJobSlot(slot.previous_slot);
+                    continue;
+                  }
                   const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                   const recycled = await recycleSlotWorktree(slot, { activeVerifications })
                     .catch(error => ({ status: 'retained', reason: error.message }));
@@ -9559,7 +9602,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 const srcJobId = merged.auto_resolve_source_job_id || slot.auto_resolve_source_job_id || null;
                 const effIntentBranch = merged.effective_intent_branch || slot.intent_branch || null;
                 if ((merged.auto_resolve || slot.auto_resolve || srcSlotId) && effIntentBranch && srcSlotId) {
-                  await recycleAutoResolveSourceSlot(repo, effIntentBranch, srcSlotId, srcCommit);
+                  await retainAutoResolveSourceSlot(repo, effIntentBranch, srcSlotId, srcCommit);
                 }
                 if ((merged.auto_resolve || slot.auto_resolve || srcJobId) && effIntentBranch && srcJobId && !reconciledSourceJobsToVerify.includes(srcJobId)) {
                   reconciledSourceJobsToVerify.push(srcJobId);
@@ -9638,7 +9681,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                   const srcJobId = merged.auto_resolve_source_job_id || slot.auto_resolve_source_job_id || null;
                   const effIntentBranch = merged.effective_intent_branch || slot.intent_branch || null;
                   if ((merged.auto_resolve || slot.auto_resolve || srcSlotId) && effIntentBranch && srcSlotId) {
-                    await recycleAutoResolveSourceSlot(repo, effIntentBranch, srcSlotId, srcCommit);
+                    await retainAutoResolveSourceSlot(repo, effIntentBranch, srcSlotId, srcCommit);
                   }
                   if ((merged.auto_resolve || slot.auto_resolve || srcJobId) && effIntentBranch && srcJobId && !reconciledSourceJobsToVerify.includes(srcJobId)) {
                     reconciledSourceJobsToVerify.push(srcJobId);
@@ -9900,7 +9943,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       line: line ?? `本单在本对话的 worktree ${entry.path} 里执行。` };
   }
   const mergeLine = (entry, result) => {
-    const files = (r) => `${r.files.join('、')}${r.count > r.files.length ? ` 等 ${r.count} 个` : ''}`;
+    const files = (r) => `${(r.files ?? []).join('、')}${r.count > r.files?.length ? ` 等 ${r.count} 个` : ''}`;
     switch (result.status) {
       case 'merged': return `已把本对话 worktree 的 ${result.commits} 个提交合并回 ${entry.repo}（${entry.base_branch}，合并提交 ${result.commit.slice(0, 8)}）` +
         (result.synced ? '；worktree 已同步到合并后的最新状态。' : '；worktree 没能快进到最新，下次合并时一并处理。');
@@ -9908,6 +9951,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       case 'conflict': return `合并回 ${entry.base_branch} 有冲突：${files(result)}。冲突已放在本对话的 worktree ${entry.path} 里，原目录没动。` +
         `派一单 codex_run 在 worktree 里解决冲突（保留双方意图、去掉冲突标记），runner 成功后会提交。${mergeAcceptance}后自动再合并。`;
       case 'blocked': return {
+        main_merging: `原目录有尚未结束的合并，已保留 ${entry.branch}。请等用户处理完当前合并后再重试。`,
         worktree_dirty: `worktree ${entry.path} 里有 ${result.count} 个未提交的改动（${files(result)}），没有合并：多半来自失败或中断的单。处理后用 codex_worktree action=merge 重试。`,
         target_not_checked_out: `原目录当前在 ${result.current}，不是 ${result.target}，没有合并；请用户切回 ${result.target} 后用 codex_worktree action=merge 重试。`,
         staged_changes: '原目录暂存区有未提交的改动，git 不允许这时合并，没有合并；不得修改、stash、checkout 或提交原目录里的文件，请停下告诉用户，由用户自己提交或撤下暂存后插件每 2 分钟自动重试合并（或用 codex_worktree action=merge 重试）。',
@@ -9929,6 +9973,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return `目的 ${intentId}（${intentBranch}）合并回 ${entry.base_branch} 发生冲突（冲突文件：${files(result)}），原目录未动，目的 ${intentId} 已标为受阻。` +
           `请为目的 ${intentId} 派一张解冲突写单（带同一 intent_id: ${JSON.stringify(intentId)}，在独立 worktree 中合并 ${entry.base_branch} 解决冲突、保留双方意图并清除冲突标记），完成后经核验会自动重新并回 ${entry.base_branch}。`;
       case 'blocked': return {
+        main_merging: `目的 ${intentId} 已保留。原目录有尚未结束的合并，请等用户处理完当前合并后再重试。`,
         unverified_commits: result.message || `目的 ${intentId}（${intentBranch}）包含未核验通过的提交，提交审计已拒绝并入 ${entry.base_branch}，目的已标为受阻。`,
         unattributed_commits: result.message || `目的 ${intentId}（${intentBranch}）包含找不到归属任务的提交，提交审计已拒绝并入 ${entry.base_branch}，目的已标为受阻。`,
         audit_failed: result.message || `目的 ${intentId}（${intentBranch}）提交审计未通过，已拒绝并入 ${entry.base_branch}，目的已标为受阻。`,
@@ -13256,7 +13301,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   ctx.on('agent/pre-step', (step, next) => restartQueue.onPreStep(step, next));
   // Reject consumes the host's claimed inbox messages, so retain notices until a human turn enters.
   const heldFile = stateDirectory && path.join(stateDirectory, 'held-notices.json');
-  const heldNotices = new Map((() => {
+  const heldNotices = store.heldNotices ??= new Map((() => {
     try { return Object.entries(JSON.parse(readFileSync(heldFile, 'utf8'))); }
     catch (error) {
       if (heldFile && error.code !== 'ENOENT') ctx.logger?.warn?.(`[codex-conductor] 读取暂存通知失败：${error.message}`);
