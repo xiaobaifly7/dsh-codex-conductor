@@ -2,6 +2,13 @@
 
 [English](#english)
 
+`0.9.277` 人工释放保留槽位，卸载后的实例不再结算
+
+- 在 Windows 侧用 `git worktree remove` 移除槽位目录，成为释放不能自动合并的保留槽位的受支持方式。定时对账时，状态为 `merge_blocked`、`merge_error` 或 `retained`、原因属于确定性拒绝（`legacy_inputs_unverified`、`unexpected_deletions`、`unexpected_changes`、`history_rewritten`、`commit_mismatch`、`intent_branch_conflict`、`missing_intent_branch`、`missing_auto_resolve_source`）的槽位，同时满足三条才删记录：git 已不登记这个 worktree；目录已不存在，或 `.git` 已缺失且只剩联接和空目录；作业已结束且没有在跑的核验。只删槽位记录和对应的 merge-health 条目，不合并、不回收、不删作业分支，也不碰残留的联接骨架。孤儿扫描不会把它重新登记。
+- `ref_update_failed`、`conv_writer_running` 等暂时性阻塞不算释放，对账继续从作业分支重试并回。`in_use`、`start_unconfirmed`、`verifying` 槽位目录丢失不算释放；只删目录、git 登记还在的也不算；`.git` 和登记都没了但还有普通文件的，照旧走残缺槽位核验。
+- 实例卸载后，后台等待循环立即停止，任务以 `monitor_failed` 结束，说明写明任务未被取消、由新实例结算，会话再调 `codex_status` 即可继续。已经在路上的 `codex_status`、`codex_run` 等待不再回执“并回出错”。
+- 卸载后不再开始新的并回步骤：并入目的分支前、在作业 worktree 里开始冲突合并前、对话分支检出合并前都检查实例的中止信号，更新目的分支引用遇到“忙”时，重试之间也检查。已经开始的检出合并不在中途打断。
+
 `0.9.276` 交付归属、原地续接和持久记录保护（原 0.9.274.1 热修，叠加在 0.9.275 之上）
 
 - 本版把原 0.9.274.1 热修并到 0.9.275 的工作树输入隔离之上，两边的保护同时生效。缺少 `input_isolation_version` 的旧槽即使前单交付已核验，也不原地续接、不借槽、不做自动解冲突收尾，按 `legacy_inputs_unverified` 保留，等待人工复核。自动解冲突完成后保留源槽的冲突现场，写回槽位记录前再核对 `owner`、`status` 和 `job_id`。未改动的派单输入不进入交付清单，也不触发交付缺口。
@@ -654,6 +661,12 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.277` Operator release of retained slots; unloaded instances stop settling
+- Removing a slot with `git worktree remove` on Windows is now the supported way to release a retained slot that cannot merge automatically. On reconcile, a `merge_blocked`, `merge_error` or `retained` slot whose reason is a deterministic refusal (`legacy_inputs_unverified`, `unexpected_deletions`, `unexpected_changes`, `history_rewritten`, `commit_mismatch`, `intent_branch_conflict`, `missing_intent_branch`, `missing_auto_resolve_source`) loses its record only when git no longer lists the worktree, the directory is gone or has lost `.git` and holds only junctions and empty directories, and the job has finished with no verification running. Only the slot record and its merge-health entry are removed: nothing is merged or recycled, the job branch and any junction skeleton stay, and the orphan scan does not re-register it.
+- Transient blocks such as `ref_update_failed` or `conv_writer_running` are not released; reconcile keeps retrying the merge from the job branch. A missing directory of an `in_use`, `start_unconfirmed` or `verifying` slot is not a release, nor is a deleted directory git still lists. A slot that lost `.git` and its registration but still holds files goes through the broken-slot check as before.
+- After an instance unloads, its background wait stops at once and the task ends as `monitor_failed`, saying the job was not cancelled and the next instance settles it; call `codex_status` again to keep waiting. In-flight `codex_status` and `codex_run` waits no longer report a merge error.
+- An unloaded instance starts no further merge step: the abort signal is checked before moving the intent branch, before starting a conflict merge in the job worktree and before a checkout merge into the conversation branch, and between busy retries of the intent ref update. A checkout merge already under way is not interrupted.
 
 `0.9.276` Delivery attribution, in-place continuation and persistent records (the former 0.9.274.1 hotfix on top of 0.9.275)
 - This version layers the former 0.9.274.1 hotfix on the 0.9.275 input isolation, and both sets of safeguards apply. A slot without `input_isolation_version` is never continued in place, lent or finished by automatic conflict resolution, even when its previous delivery was verified: it stays as `legacy_inputs_unverified` for manual review. After automatic resolution the source conflict stays intact, and `owner`, `status` and `job_id` are rechecked before the slot record is written. Unchanged dispatch inputs are neither delivered nor counted as a delivery gap.
