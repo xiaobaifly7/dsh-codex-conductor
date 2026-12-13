@@ -481,6 +481,9 @@ test('reload never lends an unregistered start slot to a second writer', async c
   const first = await pending;
   assert.equal(during.status, 'in_use');
   assert.notEqual(first.cwd, second.cwd);
+  // 0.9.275: an unloaded instance no longer writes slot records, so the reloaded one registers the job on its next reconcile.
+  assert.equal(Object.values(current.readJobWorktrees().slots).find(item => item.path === slot.path).job_id, null);
+  await current.tools.get('codex_worktree').execute({ action: 'status' }, current.exec);
   const slots = Object.values(current.readJobWorktrees().slots);
   for (const job of [first, second]) {
     assert.equal(slots.find(item => item.path === job.cwd)?.job_id, job.job_id);

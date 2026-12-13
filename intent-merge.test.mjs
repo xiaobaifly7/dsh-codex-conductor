@@ -309,6 +309,7 @@ for (const [scenario, description] of Object.entries({
   ignored: 'deliver unchanged inherited ignored output',
   replaced: 'retain replaced inherited ignored output',
   retry: 'restore the entire retained slot on a declined start and allow retry',
+  legacy: 'leave an unversioned slot untouched even when its parent delivery is verified',
 })) {
   test(`retained continuation c23140: ${description}`, async () => {
     const withLog = ['ignored', 'replaced'].includes(scenario);
@@ -350,6 +351,17 @@ for (const [scenario, description] of Object.entries({
     assert.equal(slot.retained_reason, 'job_dirty');
     rmSync(path.join(cwd, 'peer.txt'));
     const resume = () => invoke('codex_continue', { job_id: parent.job_id, resolution: '保留首轮报告，补齐修订结果' });
+    if (scenario === 'legacy') {
+      const registry = harness.readJobWorktrees();
+      delete Object.values(registry.slots)[0].input_isolation_version;
+      writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify(registry));
+      await assert.rejects(resume, /旧版槽位缺少输入记录/);
+      assert.equal(harness.jobs.size, 1);
+      assert.deepEqual(readSlot(), Object.values(registry.slots)[0]);
+      assert.equal(git(cwd, 'rev-parse', 'HEAD').trim(), tip);
+      assert.equal(git(repo, 'rev-parse', routing.worktree_intent_branch).trim(), routing.worktree_base);
+      return;
+    }
     if (['mismatch', 'foreign', 'operation'].includes(scenario)) {
       await assert.rejects(resume, /前单交付/);
       assert.equal(harness.jobs.size, 1);
@@ -1034,7 +1046,7 @@ delivery = {"inputs": runner.worktree_inputs(root, job["context"]["routing"], ba
 (root / "src/edit.dat").write_bytes(b"new")
 (root / "temp").write_bytes(b"old")
 (root / "temp").replace(root / "src/replace.dat")
-delivery["commands"].append((None, time.time_ns(), "edit src/edit.dat src/replace.dat"))
+delivery["commands"].append((0, time.time_ns(), "script", "edit src/edit.dat src/replace.dat", {}))
 result = runner.files_changed(str(root), before, [], scope=job["scope_paths"], delivery=delivery)
 result.update(cwd=job["cwd"], scope_paths=job["scope_paths"], worktree_delivery_paths=delivery["created"])
 runner.commit_worktree(job["context"], runner.HOME / job["job_id"], result, baseline=baseline, delivery=delivery)
