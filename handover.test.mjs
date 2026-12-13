@@ -1759,6 +1759,49 @@ test('after the user stops a session, job notices alone do not wake it; they rea
   assert.equal((await preStep(idle, [notice])).kind, 'enter');
 });
 
+test('reload preserves notices held by both instances while a successor is resolving', async t => {
+  const stateDir = dir(t);
+  createAliases(stateDir).link('A', 'B');
+  const resolving = Promise.withResolvers(), release = Promise.withResolvers();
+  const agent = id => ({ id, status: 'idle', session: { header: { cwd: '/work' }, log: id === 'A' ? [] : [
+    { type: 'turn/start', time: 1 }, { type: 'turn/end', time: 2, data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+  ] } });
+  const services = {
+    jobs: { list: () => [{ id: 'job1', kind: 'codex', owner: 'A', label: 'Codex J1', startedAt: 1 }] },
+    sessionController: { async resolveAgent(id) { resolving.resolve(); await release.promise; return { agent: agent(id) }; } },
+  };
+  const load = async version => {
+    const { apply } = await import(`./index.mjs?held=${version}`);
+    const hooks = [], disposers = [];
+    apply({ tools: { register() {}, guard() {} }, get: key => services[key],
+      on(name, handler) { if (name === 'agent/pre-step') hooks.push(handler); },
+      effect(start) { disposers.push(start()); },
+    }, { stateDir, autoVerify: 'off', closeoutGuard: false }, async () => ({ jobs: [], total: 0 }));
+    const dispose = () => { for (const stop of disposers.splice(0)) if (typeof stop === 'function') stop(); };
+    t.after(dispose);
+    return { dispose, step(id, message) {
+      const step = { agent: agent(id), step: 1, messages: [message] };
+      const run = index => hooks[index] ? hooks[index](step, () => run(index + 1)) : { kind: 'enter', messages: step.messages };
+      return run(0);
+    } };
+  };
+  const notice = id => ({ id, role: 'user', source: { kind: 'tool-jobs', form: 'notice' },
+    content: [{ type: 'text', text: `background job ${id === 'n1' ? 'job1' : 'job2'} completed` }] });
+  const old = await load('old');
+  const late = old.step('A', notice('n1'));
+  await resolving.promise;
+  old.dispose();
+  const current = await load('current');
+  try { assert.equal((await current.step('C', notice('n2'))).kind, 'reject'); }
+  finally { release.resolve(); }
+  assert.equal((await late).kind, 'reject');
+  const held = JSON.parse(readFileSync(path.join(stateDir, 'held-notices.json'), 'utf8'));
+  assert.deepEqual([held.B?.[0].id, held.C?.[0].id], ['n1', 'n2']);
+  const human = { id: 'human', source: { kind: 'user' }, content: [] };
+  assert.deepEqual((await current.step('B', human)).messages.map(item => item.id), ['human', 'n1']);
+  assert.deepEqual((await (await load('next')).step('C', human)).messages.map(item => item.id), ['human', 'n2']);
+});
+
 test('the transcript keeps every word of the conversation and leaves out what the host injects', async () => {
   const { renderTranscript } = await import('./handover.mjs');
   const at = (time, type, data) => ({ type, time, data });

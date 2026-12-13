@@ -452,6 +452,31 @@ class LeaseTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_windows_analysis_cache_stays_in_run_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            profile = base / "profile"
+            profile.mkdir()
+            run = base / "run"
+            run.mkdir()
+            cwd = base / "repo"
+            cwd.mkdir()
+            with mock.patch.dict(os.environ, {"USERPROFILE": str(profile), "WSLENV": "KEEP/u:PSModuleAnalysisCachePath"}):
+                _, env = agy_runner.build_command(args(str(cwd) if os.name == "nt" else r"D:\repo",
+                                                       agy_command=r"C:\tools\agy.exe"), run, None)
+            self.assertEqual(env.get("PSModuleAnalysisCachePath"), str(run / "ModuleAnalysisCache"))
+            if os.name != "nt":
+                entries = env["WSLENV"].split(":")
+                self.assertIn("PSModuleAnalysisCachePath/p", entries)
+                self.assertNotIn("PSModuleAnalysisCachePath", entries)
+                self.assertIn("KEEP/u", entries)
+            else:
+                code = ("$t=[psobject].Assembly.GetType('System.Management.Automation.AnalysisCacheData');"
+                        "$f=$t.GetField('cacheStoreLocation','NonPublic,Static,Instance');"
+                        "if ($f.GetValue($null) -ne $env:PSModuleAnalysisCachePath) {exit 1}")
+                subprocess.run([agy_runner.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", code],
+                               cwd=cwd, env=env, capture_output=True, check=True)
+
     def test_retry_info_delay_is_preserved_on_failure_events(self):
         for delay, expected in (("1.25s", 1250), ("250ms", 250), ("0s", 0), ("301s", 301_000)):
             problem = {"code": 429, "message": "Too many requests", "details": [
@@ -739,6 +764,27 @@ class AdapterTests(unittest.TestCase):
         events = list(agy_runner.EventAdapter().events({"event": "step_update", "step_update": {
             "step_type": "tool", "tool_name": "view_file", "step_index": 3, "state": "ACTIVE"}}))
         self.assertEqual(events, [{"type": "agy.progress", "event": "step_update", "tool": "view_file"}])
+
+    def test_edit_file_records_only_a_successful_completion_with_a_target(self):
+        adapter = agy_runner.EventAdapter()
+        for index, outcome in enumerate(("success", "active_path", "missing", "failed")):
+            with self.subTest(outcome=outcome):
+                params = {"Path": r"D:\job\report.md"}
+                step = {"step_type": "tool", "step_index": index, "tool_name": "edit_file", "state": "ACTIVE",
+                        "tool_info": {"parameters": {} if outcome == "missing" else params}}
+                event = {"event": "step_update", "step_update": step}
+                self.assertEqual(list(adapter.events(event))[0]["type"], "agy.progress")
+                step["state"] = "DONE"
+                if outcome == "active_path":
+                    step["tool_info"] = {}
+                if outcome == "failed":
+                    step["error"] = {"message": "edit failed"}
+                done, = adapter.events(event)
+                if outcome in ("failed", "missing"):
+                    self.assertEqual(done["type"], "agy.progress")
+                else:
+                    self.assertEqual(done.get("item"), {"type": "file_change", "changes": [
+                        {"path": params["Path"], "kind": "modified"}]})
 
     def test_structured_permission_denial_is_terminal(self):
         adapter = agy_runner.EventAdapter()

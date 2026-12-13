@@ -2,6 +2,54 @@
 
 [English](#english)
 
+`0.9.276` 交付归属、原地续接和持久记录保护（原 0.9.274.1 热修，叠加在 0.9.275 之上）
+
+- 本版把原 0.9.274.1 热修并到 0.9.275 的工作树输入隔离之上，两边的保护同时生效。缺少 `input_isolation_version` 的旧槽即使前单交付已核验，也不原地续接、不借槽、不做自动解冲突收尾，按 `legacy_inputs_unverified` 保留，等待人工复核。自动解冲突完成后保留源槽的冲突现场，写回槽位记录前再核对 `owner`、`status` 和 `job_id`。未改动的派单输入不进入交付清单，也不触发交付缺口。
+- Gemini 的 `edit_file` 成功后记录目标文件。截断命令生成的证据副本须与本单证据逐字节相同。`required_writes` 随任务迁入槽位，必写文件已有变动却缺少交付依据时报告“交付缺口”，保留槽位，停止自动提交和并回。
+- 作业独占的工作树（带 `worktree_job_id`）里，执行报告列出的普通文件和必写路径下有变动的普通文件，只要没有与工作树外共享硬链接，就归本单交付，不再要求解析出对应的写入命令。0.9.274 能交付的 heredoc、管道和截断脚本产物不再漏交。bash、sh、zsh 的命令按反斜杠转义解析，PowerShell 和 cmd 的命令仍把反斜杠当路径分隔符。只列目录的截断命令不再当作证据复制。已授权的仓外必写路径不参与交付缺口检查。agy 把 PowerShell 模块分析缓存放进运行目录：账号目录缺少 `AppData\Local` 时，缓存原先会落进工作树并拦下提交。依据 12-12 至 12-13 的 106 单离线重放：0.9.274 和 0.9.275 逐单相同，各交付 279 至 310 个文件，本版四种重放方式均为 388 个，逐单包含两版的交付，没有交付缺口。
+- 自动解冲突完成后保留源槽的冲突现场，不再执行 `git merge --abort`。只有分支、提交、冲突索引和工作区仍与原现场一致，且源提交已并入目的分支、没有核验占用时，才允许继续合并。
+- 开工时 HEAD 已偏离登记基线的槽位，runner 不启动执行端，直接报 `missing_baseline`，槽位原样保留。0.9.275 会让任务跑完再报 `preexisting_commits`。要接着前单已核验的提交做，用 `codex_continue` 续接前单。执行端在作业里自行提交时，提交里每个文件都对得上本单的写入或删除证据才归本单，连同剩余改动一起交付。提交里带着前单留下的未提交改动报 `preexisting_changes`，带着范围外文件报 `unexpected_changes`，都保留槽位等人工复核。
+- 实例卸载后不再写槽位记录。启动途中遇到热加载的写单，槽位保持占用，不会借给别的写单，由新实例在下一次对账时按归属令牌登记作业。
+- 写单和核验借用空闲槽位前检查忽略文件，取消切换后的整树清理。超时、取消或待人工复核的产物留在槽位，后续对账也不搬回原仓。
+- runner 用 `git commit-tree` 固定暂存树和父提交，在登记分支的引用锁内核对原提交和检出状态。这条自动提交路径不会执行普通 `git commit` 的提交钩子。主线允许干净的受跟踪文件与目录互换，遇到用户未结束的合并或重叠的本地内容就停止。
+- 原地续接逐笔核对前单的提交、交付清单和授权范围，保留各自归属。只补验收和自动解冲突也沿用前单归属。继承的忽略产物搬回前复核内容，续接确认未启动时恢复原登记。
+- WSL 核对短名对应的文件，POSIX 核对文件身份。保留写入后被移除的链接的越界证据，核对快照跳过目录中已跟踪文件的删除和命令改动。
+- 同一物理状态目录的实例共享启动占位、暂存通知和发送队列，包括通过目录联接访问的实例。旧实例卸载后不能覆盖或撤销新面板保存的设置。
+- 作业和评审账本在残缺末行后另起一行。评审写入和目录清理互斥，清理前按成功回执或账本逐项核对。补记失败保留原件，同一轮启动只等一次账本锁超时。
+
+**留给后续版本**
+
+- 作业独占的工作树不区分“另一个进程写入、又被执行报告列出”的文件，与 0.9.274 相同。共享工作树仍按命令和文件事件归属。
+- 执行报告没列、也不在必写路径下的文件仍须解析出写入步骤，`cat > 文件 <<EOF`、管道和分号之后的写入目前认不出。这类文件留在槽位里不提交，也不报错，例如 f4187c 范围内的 38 个证据文件。
+- 以 Windows 路径启动的 `bash.exe` 和不带外壳的 POSIX 命令仍把反斜杠当路径分隔符。
+- 共享工作树里 Gemini 截断脚本的复制仍靠证据副本逐字节比对，截断处之后才列目录的脚本无法识别。
+- `codex_run` 把 `cwd` 指向保留槽位原地复用时，不沿用前单已核验的提交。前单提交过的槽位这样派单会以 `missing_baseline` 停在开工前，改用 `codex_continue`。
+- 前单漏交、留在槽里的已跟踪改动，没有工具动作能补认领。0.9.275 线上的 551ef9 和 cf91ce 就是这样留下脏槽，随后派去“只提交”的 2ed044 和 71a513 被拦下。本版在前单那一步就把这些文件交付，不再留下脏槽。已经留下的需人工处理。
+
+**旧槽缺少版本标记（`legacy_inputs_unverified`）时的人工复核和解除**
+
+`job-worktrees.json` 里槽位记录的 `input_isolation_version` 不是 1，且槽位带作业分支和 `job_id`，就按旧槽保留。0.9.275 之前派出、升级时尚未回收的槽位都属于这种。插件对它不合并、不回收、不续接、不借出，也没有解除它的工具动作，`codex_worktree` 的 `merge` 和 `close` 都不会放行。
+
+复核只读，主控或用户都可以做：
+
+1. 用 `codex_worktree action=status` 找到槽位路径、作业分支和登记基线 `base`。
+2. 列出作业分支比基线多出的内容：`git log --oneline <base>..<作业分支>`、`git diff --stat <base> <作业分支>`，再看槽内 `git status --porcelain -uall`。
+3. 逐个文件对照这一单的执行报告和授权范围。报告没列，主仓里又有同名同内容的未跟踪或被忽略文件，就是夹带进来的输入，不能进目的分支。
+4. 槽里的输入如果是指向主仓的硬链接（`fsutil hardlink list <文件>` 列出多个路径），作业原地改过它，主仓的原件也跟着变了，一并核对。
+
+解除由用户决定。先确认没有在跑的作业，也没有 `in_use`、`start_unconfirmed`、`verifying` 槽位，备份 `job-worktrees.json`，再二选一：
+
+- 提交干净、槽里没有未提交文件：把这条槽位记录的 `input_isolation_version` 改成 1。下一次对账会把作业提交并入目的分支并回收槽位。槽里还有未提交文件时先备份到槽外并移走，否则补了标记也会按 `job_dirty` 继续保留。
+- 提交里有夹带，或不要这一单的产出：不要补标记。需要的文件由用户自己从作业分支取，然后在主仓用创建该槽位的那一侧的 git 执行 `git worktree remove <槽位路径>`，再删掉这条槽位记录。作业分支保留，确认不要后再删。
+
+这两种做法在临时仓上用本版手工验证过，没有自动测试。
+
+**从 0.9.275 首次热加载的切换条件**
+
+1. 选择夜间无人使用面板的时段。从磁盘上的会话记录确认所有会话连续至少 3 分钟没有进行中的回合。期间如有新回合，重新计时。
+2. 核对 runner 作业记录与进程，确认没有存活的作业。`job-worktrees.json` 中没有 `in_use`、`start_unconfirmed` 或 `verifying` 槽位。确认没有 `send-request*` 文件、交接请求或待保存的设置。记下宿主 PID、暂存通知、最后的发送回执、槽位归属和已保存的设置。
+3. 条件同时满足时立即热加载。任一条件无法确认就推迟切换，保留队列和状态文件。加载后核对 `loaded.json` 的版本、模块路径和宿主 PID，确认进程未重启，复核暂存通知、发送回执、槽位归属和设置。
+
 `0.9.275` 工作树输入隔离、历史分支保护与回收停顿
 
 - 派单按需复制输入，记录文件身份、SHA-256 和可执行位。未改动的输入不再阻塞合并和回收，也不会被提交进作业分支。原地改写、同内容替换和只改可执行权限都算作业改动，只改时间戳不算。
@@ -606,6 +654,53 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.276` Delivery attribution, in-place continuation and persistent records (the former 0.9.274.1 hotfix on top of 0.9.275)
+- This version layers the former 0.9.274.1 hotfix on the 0.9.275 input isolation, and both sets of safeguards apply. A slot without `input_isolation_version` is never continued in place, lent or finished by automatic conflict resolution, even when its previous delivery was verified: it stays as `legacy_inputs_unverified` for manual review. After automatic resolution the source conflict stays intact, and `owner`, `status` and `job_id` are rechecked before the slot record is written. Unchanged dispatch inputs are neither delivered nor counted as a delivery gap.
+- Record successful Gemini `edit_file` targets. Require byte-identical evidence for copies made by truncated commands. Relocate `required_writes` into the job slot. If a changed required output lacks delivery evidence, report a delivery gap and retain the slot without committing or merging.
+- In a job's own worktree (`worktree_job_id`), deliver every regular file the report lists and every changed regular file under a required path unless it shares a hard link outside the worktree, without requiring a parsed write command. Heredoc, pipeline and truncated-script outputs that 0.9.274 delivered are delivered again. Parse bash, sh and zsh commands with backslash escapes and keep backslashes as path separators for PowerShell and cmd. A truncated command that only lists files is no longer an evidence copy. Authorized required paths outside the repository are left out of the delivery-gap check. Keep agy's PowerShell module analysis cache in the run directory: with no `AppData\Local` under the account home it landed in the worktree and blocked the commit. Basis: an offline replay of 106 jobs from 12-12 to 12-13, where 0.9.274 and 0.9.275 match job by job at 279 to 310 files and this version delivers 388 in all four replay modes, each job a superset of both with no delivery gap.
+- Keep the source conflict intact after automatic resolution. Recheck the source and its ancestry before allowing the resolved result through. Keep late ignored files and incomplete outputs in their original slots.
+- When a slot's HEAD has already left its registered base, the runner reports `missing_baseline` without starting the executor and leaves the slot as it is. 0.9.275 ran the job and then reported `preexisting_commits`. To build on a verified commit of the previous job, continue that job with `codex_continue`. A commit the executor makes itself belongs to the job only when every file in it matches a write or deletion observed for this job; it is then delivered with the remaining changes. A self-made commit that carries uncommitted changes left by the previous job reports `preexisting_changes`, one that carries files outside the scope reports `unexpected_changes`, and both keep the slot for manual review.
+- A disposed instance no longer writes slot records. A write job whose start overlaps a reload keeps its slot occupied, never lent to another writer, and the new instance registers the job by its owner token on the next reconcile.
+- Bind updates to the registered branch, staged tree and parent commits. Runner auto-commits use `git commit-tree`, which does not run ordinary `git commit` hooks.
+- Preserve each verified delivery across continuations, including acceptance-only runs and conflict resolution. Recheck inherited ignored files before delivery and restore the original slot if a continuation never started.
+- Allow clean tracked file and directory replacements. Leave unfinished user merges and conflicting local changes untouched.
+- Check short names on WSL and file identity on POSIX. Retain evidence of writes through removed links and account for tracked changes in directories omitted from snapshots.
+- Keep slot reservations, held notices and send order across reloads. Prevent a disposed panel from overwriting newer settings.
+- Serialize review writes with cleanup. Check receipts or ledger entries before removal and defer retries after the first ledger lock timeout per launch.
+
+**Left for later versions**
+
+- A job's own worktree does not tell apart a file another process wrote and the report lists, as in 0.9.274. Shared worktrees still attribute by commands and file events.
+- A file the report omits outside the required paths still needs a parsed write step, and `cat > file <<EOF` or a write after a pipe or semicolon is not recognized. Such files stay in the slot uncommitted without an error, like the 38 evidence files in f4187c's scope.
+- `bash.exe` started by a Windows path and POSIX commands without a shell wrapper still treat backslashes as path separators.
+- In shared worktrees, copies made by truncated Gemini scripts still rely on byte-identical evidence, and a script that lists files only after the cut cannot be told apart.
+- `codex_run` with `cwd` inside a retained slot does not build on the previous job's verified commit. On a slot the previous job committed to, such a dispatch stops before the start with `missing_baseline`; use `codex_continue` instead.
+- No tool action claims tracked changes a previous job left undelivered in its slot. On 0.9.275, 551ef9 and cf91ce left dirty slots this way, and the commit-only jobs 2ed044 and 71a513 sent after them were held. This version delivers those files in the first job, so no dirty slot is left. Slots already left need manual handling.
+
+**Reviewing and releasing a slot held as `legacy_inputs_unverified`**
+
+A slot is held as legacy when its record in `job-worktrees.json` has an `input_isolation_version` other than 1 and carries a job branch and a `job_id`. Slots dispatched before 0.9.275 and not yet recycled at the upgrade are in this state. The plugin does not merge, recycle, continue or lend such a slot, and no tool action releases it; `merge` and `close` of `codex_worktree` do not let it through.
+
+The review is read-only and either the planner or the user can do it:
+
+1. Use `codex_worktree action=status` to find the slot path, the job branch and the registered `base`.
+2. List what the job branch adds to the base with `git log --oneline <base>..<job branch>` and `git diff --stat <base> <job branch>`, then run `git status --porcelain -uall` in the slot.
+3. Compare each file with the job's report and scope. A file the report omits that also exists with the same content as an untracked or ignored file in the main repository is a carried-in input and must not reach the target branch.
+4. If an input in the slot is a hard link to the main repository (`fsutil hardlink list <file>` shows several paths) and the job edited it in place, the original changed too; check it as well.
+
+The release is the user's decision. Confirm that no job is running and no slot is `in_use`, `start_unconfirmed` or `verifying`, back up `job-worktrees.json`, then do one of the following:
+
+- Clean commits and no uncommitted files in the slot: set `input_isolation_version` of that slot record to 1. The next reconcile merges the job commit into the target branch and recycles the slot. Move uncommitted files out of the slot first, with a backup; otherwise the slot stays retained as `job_dirty` even with the marker.
+- Carried-in files in the commits, or output that is not wanted: do not add the marker. The user takes the wanted files from the job branch, then runs `git worktree remove <slot path>` in the main repository with the git on the side that created the slot and deletes that slot record. Keep the job branch until it is confirmed unneeded.
+
+Both paths were checked by hand on a temporary repository with this version; there is no automated test for them.
+
+**First reload from 0.9.275**
+
+1. Choose a nighttime window when no one is using the panel. Check the on-disk session records for at least three continuous minutes without an active turn in any session. Start the clock again if a turn begins.
+2. Check runner records and processes for live jobs. Require no live jobs and no `in_use`, `start_unconfirmed` or `verifying` entries in `job-worktrees.json`. Confirm there are no `send-request*` files, handover requests or pending settings. Record the host PID, held notices, last send receipt, slot owners and saved settings.
+3. Reload immediately when all conditions hold. Defer if any condition is uncertain and preserve queues and state files. Check the version, module path and unchanged host PID in `loaded.json`, then recheck notices, the send receipt, slot owners and settings.
 
 `0.9.275` Worktree input isolation, legacy branch protection and recycle pauses
 - Copy dispatch inputs on demand and record file identity, SHA-256 and the executable bit. Unchanged inputs no longer block merging or recycling and are never committed to the job branch. In-place rewrites, equal-content replacements and executable-bit changes count as job changes. Timestamp-only changes do not.

@@ -872,6 +872,39 @@ test('busy panel saves persist, replace and cancel without changing the profile;
   assert.equal(readFileSync(f.profileFile, 'utf8'), original);
 });
 
+test('a disposed panel cannot overwrite or cancel settings saved by a same-directory reload', async (t) => {
+  const { createPanelApi, PANEL_PATH } = await import('./panel.mjs');
+  const files = fixture(t);
+  writeFileSync(files.profileFile, profile(files.moduleUrl));
+  const entered = Promise.withResolvers();
+  const listing = Promise.withResolvers();
+  const first = runtimeTool(files, { conductor: { list() { entered.resolve(); return listing.promise; } } });
+  const oldPanel = createPanelApi({ cfg: {}, runtime: first, selftestDirectory: files.root });
+  const saving = oldPanel('POST', `${PANEL_PATH}/settings`, {}, { model: 'old-edit' });
+  await entered.promise;
+  first.dispose();
+
+  const next = { ...files, moduleUrl: pathToFileURL(files.entry).href + '?v=next' };
+  const current = profile(next.moduleUrl);
+  writeFileSync(files.profileFile, current);
+  const busy = { jobs: [{ job_id: 'J' }], total: 1 };
+  const second = runtimeTool(next, { conductor: { list: async () => busy } });
+  const newPanel = createPanelApi({ cfg: {}, runtime: second, selftestDirectory: files.root });
+  const saved = await newPanel('POST', `${PANEL_PATH}/settings`, {}, { model: 'new-edit' });
+  assert.equal(saved.runtime.status, 'waiting_for_idle');
+  const pending = path.join(files.root, 'pending-settings.json');
+  const expected = readFileSync(pending, 'utf8');
+  assert.equal(JSON.parse(expected).changes.model, 'new-edit');
+  listing.resolve(busy);
+  const late = await saving.catch(error => error);
+  assert.equal(JSON.parse(readFileSync(pending, 'utf8')).changes.model, 'new-edit');
+  assert.equal(late.status, 409);
+  assert.equal(late.saved, false);
+  await assert.rejects(oldPanel('POST', `${PANEL_PATH}/settings/cancel`, {}, {}), { status: 409 });
+  assert.equal(readFileSync(pending, 'utf8'), expected);
+  assert.equal(readFileSync(files.profileFile, 'utf8'), current);
+});
+
 test('pending settings survive a fresh runtime registration and automatically apply the latest save at idle', async (t) => {
   const f = fixture(t);
   const original = profile(f.moduleUrl);
