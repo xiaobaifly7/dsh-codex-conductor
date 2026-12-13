@@ -3335,6 +3335,26 @@ def reported_path(cwd, path):
     return normalized_path(expand_short_path(os.path.join(cwd, local_path(path).replace("\\", os.sep))))
 
 
+def _reported_files(report):
+    if not valid_report(report):
+        return []
+    return [path for path in report["files_changed"] if not re.search(r"[\0\ud800-\udfff]", path)]
+
+
+def _deletion_declarations(cwd, reported):
+    for name in reported:
+        full = os.path.normpath(os.path.join(cwd, local_path(name).replace("\\", os.sep)))
+        parent, leaf = os.path.split(full)
+        if "~" in parent and (IS_WIN or _is_windows_backed_path(parent)):
+            # Only the parent can still prove a short name after the file has gone.
+            if first_link(parent):
+                continue
+            parent = bind_short_path(parent, {}, deleted=False)
+            if parent is None:
+                continue
+        yield os.path.join(parent, leaf)
+
+
 def writer_file_events(job_dir):
     events = job_dir / "events.jsonl"
     if not events.is_file():
@@ -3715,7 +3735,7 @@ def files_changed(root, before, event_changes, scope=None, ignore=None, own_root
     changes.sort()
     elsewhere.sort(key=lambda c: c["path"])
     if delivery is not None:
-        delivery.update(actions=actions, reported={reported_path(root, path) for path in reported})
+        delivery.update(actions=actions, reported={reported_path(root, path) for path in reported}, reported_files=reported)
         eligible = ((path, kind) for path, kind in changes if normalized_path(os.path.join(root, path)) not in through_links)
         owned = delivery_changes(root, eligible, delivery)
         if required := delivery.get("required_roots"):
@@ -3960,43 +3980,46 @@ def _history_writes(query, base, heads, trusted_refs):
     return changes
 
 
-def _shared_commits(query, base, head, top, changed, trusted_refs):
+def _commit_changes(query, commit, parents, trusted_refs):
+    if len(parents) > 1:
+        files = [(path, False) for path in _merge_writes(query, parents, commit, trusted_refs)]
+        files.extend((path, True) for path in _merge_baseline_deletions(query, commit, parents))
+        return files
+    raw = query("diff-tree", "--root", "-r", "--no-commit-id", "--name-status", "--no-renames", "-z", commit, "--")
+    entries = raw.rstrip(b"\0").split(b"\0")
+    return [(os.fsdecode(path), kind == b"D") for kind, path in zip(entries[::2], entries[1::2])]
+
+
+def _shared_commits(query, base, head, top, changed, trusted_refs, deletions):
     owned = []
     history = query("rev-list", "--reverse", "--first-parent", "--parents", f"{base}..{head}", "--")
     for line in os.fsdecode(history).splitlines():
         commit, *parents = line.split()
         if not parents:
             continue
-        if len(parents) == 1:
-            files = _clean_git_paths(query("diff", "--name-only", "--no-renames", "-z", parents[0], commit, "--"))
-        else:
-            files = _merge_writes(query, parents, commit, trusted_refs) + _merge_baseline_deletions(query, commit, parents)
-        if files and all(normalized_path(top / path) in changed for path in files):
+        files = _commit_changes(query, commit, parents, trusted_refs)
+        if files and all(normalized_path(top / path) in changed for path, _ in files):
             owned.append(commit)
+            deletions.update(path for path, deleted in files if deleted)
     return owned
 
 
-def _job_commits(query, base, head, top, changed, actions, trusted_refs):
+def _job_commits(query, base, head, top, changed, actions, trusted_refs, deletions):
     """Match each non-trusted change to a distinct write or deletion observed for this job."""
     owned = []
     history = query("rev-list", "--reverse", "--topo-order", "--parents", head, "--not", base, *trusted_refs, "--")
     for line in os.fsdecode(history).splitlines():
         commit, *parents = line.split()
-        if len(parents) > 1:
-            files = [(path, False) for path in _merge_writes(query, parents, commit, trusted_refs)]
-            files.extend((path, True) for path in _merge_baseline_deletions(query, commit, parents))
-        else:
-            raw = query("diff-tree", "--root", "-r", "--no-commit-id", "--name-status", "--no-renames", "-z", commit, "--")
-            entries = raw.rstrip(b"\0").split(b"\0")
-            files = [(os.fsdecode(path), kind == b"D") for kind, path in zip(entries[::2], entries[1::2])]
-            if not files:
-                return None
+        files = _commit_changes(query, commit, parents, trusted_refs)
+        if not files and len(parents) <= 1:
+            return None
         for path, deleted in files:
             full = normalized_path(top / path)
             if full not in changed or actions[full, deleted] <= 0:
                 return None
             actions[full, deleted] -= 1
         owned.append(commit)
+        deletions.update(path for path, deleted in files if deleted)
     return owned
 
 
@@ -4062,8 +4085,7 @@ def _collect_commit_range_deletions(query, base_sha, head_sha, trusted_refs, fin
     return _filter_absent_in_tree(query, target_ref, candidates)
 
 
-def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None, merging=False, base_ref=None,
-                                 trusted_refs=()):
+def _staged_deletions(query, merging=False, base_ref=None, trusted_refs=()):
     if merging:
         staged_tree = os.fsdecode(query("write-tree")).strip()
         head_sha = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
@@ -4089,9 +4111,7 @@ def _unexpected_staged_deletions(query, top, context, run_dir, result, args=None
     else:
         raw_deleted = query("diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--no-renames")
         deleted = _clean_git_paths(raw_deleted)
-    if not deleted:
-        return []
-    return _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=args)
+    return deleted
 
 
 def worktree_status(query):
@@ -4161,10 +4181,9 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
         return {"worktree_commit_error": f"{reason}: {message}{outcome}，需人工复核",
                 "needs_manual_review": True, "manual_review_reason": reason}
 
-    def refuse_deletions(unexpected):
-        listed = ", ".join(unexpected[:20]) + (f" 等 {len(unexpected)} 个" if len(unexpected) > 20 else "")
-        return {**review("unexpected_deletions", f"包含超出范围的被跟踪文件删除：{listed}"),
-                "unexpected_deletions": unexpected}
+    def delivery_gap(message):
+        return {**review("delivery_gap", message), "status": "failed", "retryable": False,
+                "error_kind": "delivery_gap", "error": message}
 
     def refuse_changes(paths):
         listed = sorted(paths)
@@ -4183,6 +4202,28 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
 
         def outside(names):
             return outside_paths(roots, ((normalized_path(top / name), name) for name in names))
+
+        def check_deletions(deleted, additions=()):
+            if not deleted:
+                return
+            unexpected = _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=args)
+            if unexpected:
+                listed = ", ".join(unexpected[:20]) + (f" 等 {len(unexpected)} 个" if len(unexpected) > 20 else "")
+                return {**review("unexpected_deletions", f"包含超出范围的被跟踪文件删除：{listed}"),
+                        "unexpected_deletions": unexpected}
+            reported = delivery["reported_files"] if delivery is not None else _reported_files(result.get("structured"))
+            exact = set(_deletion_declarations(cwd, reported))
+            folded = {normalized_path(path) for path in exact}
+            # Git can record both D a.txt and A A.txt even on a case-insensitive volume.
+            names = current.keys() | committed | set(deleted) | set(additions)
+            counts = Counter(normalized_path(top / path) for path in names)
+            missing = []
+            for path in sorted(set(deleted)):
+                key = normalized_path(top / path)
+                if key not in folded or (counts[key] > 1 and str(top / path) not in exact):
+                    missing.append(path)
+            if missing:
+                return delivery_gap(f"执行报告未声明 {len(missing)} 项删除：" + ", ".join(missing))
 
         def stage(paths):
             data = b"".join(os.fsencode(name) + b"\0" for name in sorted(paths) if current[name] != b"D ")
@@ -4226,6 +4267,7 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
             result["worktree_preserved_untracked"] = sorted(preserved)
         committed = set()
         owned = []
+        claimed_deletions = set()
         history_heads = [head_sha] if head_sha != base_sha else []
         if merging and not any(_is_ancestor(query, merge_head, ref) for ref in trusted_refs):
             history_heads.append(merge_head)
@@ -4234,7 +4276,7 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
         if shared:
             committed = {path for path in committed if normalized_path(top / path) in changed}
             if initial_head != head_sha:
-                owned = _shared_commits(query, initial_head, head_sha, top, changed, trusted_refs)
+                owned = _shared_commits(query, initial_head, head_sha, top, changed, trusted_refs, claimed_deletions)
         unchanged = [path for path in committed if normalized_path(top / path) not in changed
                      and os.path.relpath(top / path, cwd).replace(os.sep, "/") in before]
         if unchanged and _filter_absent_in_tree(query, initial_head, unchanged):
@@ -4260,13 +4302,9 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                 if shared:
                     committed_deletions = [path for path in committed_deletions if normalized_path(top / path) in changed]
                 deleted += committed_deletions
-        unexpected = _filter_unexpected_deletions(deleted, top, context, run_dir, result, args=args)
-        if unexpected:
-            return refuse_deletions(unexpected)
         violations = outside(pending | committed)
-        if violations:
-            return refuse_changes(violations)
-        if delivery is not None:
+        unknown = []
+        if delivery is not None and not violations:
             skipped = skipped_tracked_changes(top, cwd, pending - candidates, current, delivery)
             if skipped:
                 eligible = (change for path, change in skipped.items()
@@ -4274,17 +4312,33 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                             and not first_link((top / path).parent))
                 matched = delivery_changes(cwd, eligible, delivery)
                 unknown = sorted(path for path in skipped if normalized_path(top / path) not in matched)
-                if unknown:
-                    return review("unattributed_changes", "快照跳过的已跟踪改动无法归属本单：" + ", ".join(unknown[:10]))
+            if skipped and not unknown:
                 changed.update(matched)
                 candidates.update(skipped)
                 result["files_changed"].extend({"path": path, "change": kind} for path, kind in skipped.values())
                 result["files_changed"] = sorted(result["files_changed"], key=lambda item: item["path"])[:300]
                 result["files_changed_total"] += len(skipped)
                 result["files_changed_source"] += "+git_status"
+        if not shared and initial_head != head_sha:
+            actions = delivery["actions"].copy() if delivery is not None else Counter(
+                (reported_path(cwd, item["path"]), item["change"] in ("delete", "deleted"))
+                for item in result.get("files_changed", [])
+                if result.get("files_changed_source") in ("codex_events", "gemini_events"))
+            for path in candidates:
+                actions[normalized_path(top / path), b"D" in current[path]] -= 1
+            owned = _job_commits(query, initial_head, head_sha, top, changed, actions, trusted_refs, claimed_deletions)
+        # A later recreation hides earlier deletions from the base-to-HEAD diff.
+        if failure := check_deletions(sorted(set(deleted) | claimed_deletions)):
+            return failure
+        if violations:
+            return refuse_changes(violations)
+        if unknown:
+            return review("unattributed_changes", "快照跳过的已跟踪改动无法归属本单：" + ", ".join(unknown[:10]))
+        if delivery is not None:
             if required := delivery.get("required_changes"):
                 manifest = {normalized_path(top / path) for path in result["worktree_delivery_paths"]}
-                staged_or_committed = {normalized_path(top / path) for path in candidates | (committed - current.keys())}
+                clean_commits = (committed | claimed_deletions) - current.keys()
+                staged_or_committed = {normalized_path(top / path) for path in candidates | clean_commits}
                 dirty = {normalized_path(top / path) for path in current}
                 missing = []
                 clean = []
@@ -4302,19 +4356,9 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                             clean.append(os.path.relpath(os.path.join(cwd, path), top).replace(os.sep, "/"))
                 missing.extend(_filter_absent_in_tree(query, head_sha, clean))
                 if missing:
-                    message = f"交付缺口：{len(missing)} 个必写文件有变动但未纳入交付：" + ", ".join(missing[:10])
-                    return {**review("delivery_gap", message), "status": "failed", "retryable": False,
-                            "error_kind": "delivery_gap", "error": message}
-        if not shared and initial_head != head_sha:
-            actions = delivery["actions"].copy() if delivery is not None else Counter(
-                (reported_path(cwd, item["path"]), item["change"] in ("delete", "deleted"))
-                for item in result.get("files_changed", [])
-                if result.get("files_changed_source") in ("codex_events", "gemini_events"))
-            for path in candidates:
-                actions[normalized_path(top / path), b"D" in current[path]] -= 1
-            owned = _job_commits(query, initial_head, head_sha, top, changed, actions, trusted_refs)
-            if owned is None:
-                return review("unattributed_history", "开工后新增的提交缺少本单对应的写入或删除证据")
+                    return delivery_gap(f"交付缺口：{len(missing)} 个必写文件有变动但未纳入交付：" + ", ".join(missing[:10]))
+        if owned is None:
+            return review("unattributed_history", "开工后新增的提交缺少本单对应的写入或删除证据")
         if merging:
             if candidates:
                 stage(candidates)
@@ -4340,12 +4384,10 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
             staged = set(_clean_git_paths(query("diff", "--no-renames", "--name-only", "-z", head_sha, staged_tree, "--")))
             if staged != candidates:
                 return review("index_changed", "提交前暂存清单或 HEAD 与本单预期不一致")
-        unexpected = _unexpected_staged_deletions(
-            query, top, context, run_dir, result, args=args, merging=merging,
-            base_ref=head_sha if shared else base_sha, trusted_refs=trusted_refs,
-        )
-        if unexpected:
-            return refuse_deletions(unexpected)
+        staged_deletions = _staged_deletions(query, merging=merging, base_ref=head_sha if shared else base_sha,
+                                             trusted_refs=trusted_refs)
+        if failure := check_deletions(staged_deletions, additions if merging else staged):
+            return failure
         try:
             named = bool(query("config", "user.email").strip())
         except ValueError:
@@ -5284,8 +5326,8 @@ def execute(args, prompt, run_dir):
                     if own and before is not None else []
             except OSError:
                 foreign = []
-            reported = [path for path in report["files_changed"] if not evidence_event_path(
-                args.cwd, path, base.get("evidence_dir"), base.get("evidence_dir_windows"))] if valid_report(report) else []
+            reported = [path for path in _reported_files(report) if not evidence_event_path(
+                args.cwd, path, base.get("evidence_dir"), base.get("evidence_dir_windows"))]
             result = files_changed(args.cwd, before, events, scope, ignore, list(own.values()), foreign,
                                    reported, scope_args if writes else None, delivery=delivery, observed_links=observed_links)
             if delivery is not None:
