@@ -4006,6 +4006,10 @@ test('the planner prompt file starts as a template and is injected as a system p
   assert.match(workflow, /向用户报告完成前，所需核验必须通过并用 codex_review 记录/);
   assert.match(workflow, /job_ids: \["J2", "J3"\].*等任意一单完成/);
   assert.match(workflow, /用户叫停后不靠通知自动续跑/);
+  assert.match(workflow, /任务名.*条目内容.*自己的话.*禁止.*复制作业号/);
+  writeFileSync(file, '用户确认每行写一项，区分“确认接受 JOB 第 1 条未满足”和“确认 JOB 第 1 条已满足”。将 JOB 换成完整作业号。\n保留自定义指引');
+  assert.doesNotMatch(sections[0].text(), /用户确认每行写一项|换成完整作业号/);
+  assert.match(sections[0].text(), /保留自定义指引/);
   // 改完文件下一次组装就生效；注释去掉，{{…}} 原样保留
   writeFileSync(file, '<!-- 说明 -->\n先列依赖，一次派一件。\n{{literal}}');
   assert.match(sections[0].text(), /## 派活给 Codex 前的规划要求（用户设定）\n按下列要求写 task 和 acceptance，派单前核对授权与本轮可取证性。不要原样抄给 Codex。\n\n先列依赖，一次派一件。\n\{\{literal\}\}$/);
@@ -8681,13 +8685,26 @@ test('release B: accepted items stay visible across handover and require acknowl
   assert.match((await goal(h, true, [reply(at - 0.5)])).error.message, /由用户确认这些未完成项/);
   assert.match((await goal(h, true, [reply(at + 1, '关闭核验')])).error.message, /由用户确认这些未完成项/);
   assert.match((await goal(h, true, [reply(at + 1, `确认接受 ${source.job_id} 第 1 条未满足`)])).error.message, /由用户确认这些未完成项/);
+  assert.match((await goal(h, true, [reply(at - 0.5, '全部接受')])).error.message, /由用户确认这些未完成项/);
+  assert.match((await goal(h, false, [reply(at + 1, '全部接受')])).error.message, /acknowledge_open_items: true/);
+  // 同一条话已回答另一单的复核，即使那单后来通过核验，也不能用于带缺口完成目标。
+  const second = finishedRound(source, 'J2', ['导出'], [resultRow('导出', 'not_met')], at);
+  second.structured.deviations = ['导出文件名变化'];
+  h.finals.J2 = second;
+  const answer = [reply(at + 3, '全部接受')];
+  await assert.rejects(h.tools.codex_review.execute({ job_id: 'J2', status: 'accepted_deviations',
+    criteria: [{ index: 1, status: 'not_met', evidence: '缺失' }],
+    accepted_deviations: [{ kind: 'reported', index: 1, evidence: '核对过' }] }, { agent: successor(answer) }), /报告偏差/);
+  assert.match((await goal(h, true, answer)).error.message, /由用户确认这些未完成项/);
   assert.equal(calls, 0);
   assert.equal((await goal(planner, true, [], true)).isError, true);
   assert.deepEqual(persisted().completions, []);
   assert.equal((await goal(planner, true)).content.at(-1).text, `目标以 4 项未完成项完成：${listed.job_id}`);
   await goal(h, true, [reply(at + 1)]);
+  assert.match((await goal(h, true, [reply(at + 2, '这四条都接受')])).content.at(-1).text, /目标以 4 项未完成项完成/);
   assert.deepEqual(persisted().completions.map(({ at: time, ...entry }) => [Number.isFinite(time), entry]), [
     [true, { session: 'S2', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'planner' }],
+    [true, { session: 'S2', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
     [true, { session: 'S2', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
   ]);
   const value = await planner.tools.codex_run.execute(RUN, { agent: successor() });
