@@ -2,9 +2,15 @@
 
 [English](#english)
 
+`0.9.278` 卸载与并回交界处的两处卡死
+
+- 更新目的分支引用成功后，即使实例恰在此时卸载，也照常返回并回结果并记下提交归属（续接继承的提交、解冲突源单的提交和本单提交）。此前会先查中止信号再判结果，引用已经前移却抛出中止，归属一条没记；新实例再结算只得到 `nothing`，不会补记，目的分支并回主线时被 `unattributed_commits` 一直拦住。“忙”重试之间仍检查中止，不再开始新的重试。
+- 新实例结算时，槽位里已有旧实例留下的冲突合并（`MERGE_HEAD`）而记录未写，现在会补出冲突摘要：要求 `AUTO_MERGE` 与重新试合并的树一致、未合并文件与冲突文件一致、工作区没有改动，不满足就不补。此前这种情况拿不到摘要，解冲突单并入后原冲突槽不会转成 `merged_conflict`，一直停在 `conflict`，目的分支被拦住，也无法人工释放。进程崩溃留下的同一现场也按此处理。
+- 更正 0.9.277 和 0.9.276 说明里的人工释放步骤：先只拆联接，再列出并备份未跟踪和被忽略的文件，清理后执行不带 `--force` 的 `git worktree remove`。直接 `git worktree remove` 会静默删掉被忽略的文件。
+
 `0.9.277` 人工释放保留槽位，卸载后的实例不再结算
 
-- 在 Windows 侧用 `git worktree remove` 移除槽位目录，成为释放不能自动合并的保留槽位的受支持方式。定时对账时，状态为 `merge_blocked`、`merge_error` 或 `retained`、原因属于确定性拒绝（`legacy_inputs_unverified`、`unexpected_deletions`、`unexpected_changes`、`history_rewritten`、`commit_mismatch`、`intent_branch_conflict`、`missing_intent_branch`、`missing_auto_resolve_source`）的槽位，同时满足三条才删记录：git 已不登记这个 worktree；目录已不存在，或 `.git` 已缺失且只剩联接和空目录；作业已结束且没有在跑的核验。只删槽位记录和对应的 merge-health 条目，不合并、不回收、不删作业分支，也不碰残留的联接骨架。孤儿扫描不会把它重新登记。
+- 按下面的步骤在 Windows 侧移除槽位 worktree，成为释放不能自动合并的保留槽位的受支持方式。只用 Windows 的 git，不加 `--force`，不执行 `git worktree prune`，不递归删目录，不手改 `job-worktrees.json`，不删 `refs/backup/conductor/*` 和 `slot-recovery` 记录，也不删作业分支。① 先只拆联接：逐个 `cmd /c rmdir "<联接>"`（不带 `/s`），只删联接本身；联接没拆之前不要用 `git status -uall`、`--ignored` 或 `git ls-files -o` 列文件，它们会钻进联接，把主仓的文件列成槽里的文件。② 再用 `git status --porcelain --untracked-files=all --ignored=matching` 列出未跟踪（`??`）和被忽略（`!!`）的文件，逐个拷到槽外并核对哈希；出现已跟踪文件的改动就停。③ 逐个删掉这些文件，status 必须为空。④ 最后执行不带 `--force` 的 `git worktree remove <槽位路径>`，被拒绝就停。不带 `--force` 的 remove 也会静默删掉被忽略的文件，所以第②步不能省。定时对账时，状态为 `merge_blocked`、`merge_error` 或 `retained`、原因属于确定性拒绝（`legacy_inputs_unverified`、`unexpected_deletions`、`unexpected_changes`、`history_rewritten`、`commit_mismatch`、`intent_branch_conflict`、`missing_intent_branch`、`missing_auto_resolve_source`）的槽位，同时满足三条才删记录：git 已不登记这个 worktree；目录已不存在，或 `.git` 已缺失且只剩联接和空目录；作业已结束且没有在跑的核验。只删槽位记录和对应的 merge-health 条目，不合并、不回收、不删作业分支，也不碰残留的联接骨架。孤儿扫描不会把它重新登记。
 - `ref_update_failed`、`conv_writer_running` 等暂时性阻塞不算释放，对账继续从作业分支重试并回。`in_use`、`start_unconfirmed`、`verifying` 槽位目录丢失不算释放；只删目录、git 登记还在的也不算；`.git` 和登记都没了但还有普通文件的，照旧走残缺槽位核验。
 - 实例卸载后，后台等待循环立即停止，任务以 `monitor_failed` 结束，说明写明任务未被取消、由新实例结算，会话再调 `codex_status` 即可继续。已经在路上的 `codex_status`、`codex_run` 等待不再回执“并回出错”。
 - 卸载后不再开始新的并回步骤：并入目的分支前、在作业 worktree 里开始冲突合并前、对话分支检出合并前都检查实例的中止信号，更新目的分支引用遇到“忙”时，重试之间也检查。已经开始的检出合并不在中途打断。
@@ -47,7 +53,7 @@
 解除由用户决定。先确认没有在跑的作业，也没有 `in_use`、`start_unconfirmed`、`verifying` 槽位，备份 `job-worktrees.json`，再二选一：
 
 - 提交干净、槽里没有未提交文件：把这条槽位记录的 `input_isolation_version` 改成 1。下一次对账会把作业提交并入目的分支并回收槽位。槽里还有未提交文件时先备份到槽外并移走，否则补了标记也会按 `job_dirty` 继续保留。
-- 提交里有夹带，或不要这一单的产出：不要补标记。需要的文件由用户自己从作业分支取，然后在主仓用创建该槽位的那一侧的 git 执行 `git worktree remove <槽位路径>`，再删掉这条槽位记录。作业分支保留，确认不要后再删。
+- 提交里有夹带，或不要这一单的产出：不要补标记。需要的文件由用户自己从作业分支取，然后按 0.9.277 第一条的步骤（先拆联接，再列出并备份未跟踪和被忽略的文件，清理后执行不带 `--force` 的 `git worktree remove`）移除槽位。从 0.9.277 起槽位记录由插件在对账时删除，不要手改 `job-worktrees.json`。作业分支、`refs/backup/conductor/*` 和 `slot-recovery` 记录都保留。
 
 这两种做法在临时仓上用本版手工验证过，没有自动测试。
 
@@ -662,8 +668,13 @@
 
 ## English
 
+`0.9.278` Two stuck states where unloading meets merging
+- Once the intent branch ref has been updated, the merge result is returned and its commit attribution recorded (inherited continuation commits, auto-resolve source commits and the job's own commits) even if the instance unloads at that moment. Before, the abort signal was checked before the result: the ref had moved but an abort was thrown and nothing was attributed; the next instance only got `nothing` and never recorded it, so merging the intent into main was blocked by `unattributed_commits` for good. Busy retries still check the abort signal before starting another attempt.
+- When the next instance settles a slot that already holds a conflict merge (`MERGE_HEAD`) left by an unloaded instance without a slot record, it now rebuilds the conflict summary, but only if `AUTO_MERGE` equals a fresh trial merge, the unmerged files equal the conflicting files and the working tree is unchanged. Before, the summary was missing, so after the auto-resolve job merged the source slot never became `merged_conflict`; it stayed `conflict`, blocking the intent and refusing manual release. The same state left by a crash is handled the same way.
+- Correct the manual release steps in the 0.9.277 and 0.9.276 notes: remove junctions first, list and back up untracked and ignored files, clean them out, then run `git worktree remove` without `--force`. A plain `git worktree remove` silently deletes ignored files.
+
 `0.9.277` Operator release of retained slots; unloaded instances stop settling
-- Removing a slot with `git worktree remove` on Windows is now the supported way to release a retained slot that cannot merge automatically. On reconcile, a `merge_blocked`, `merge_error` or `retained` slot whose reason is a deterministic refusal (`legacy_inputs_unverified`, `unexpected_deletions`, `unexpected_changes`, `history_rewritten`, `commit_mismatch`, `intent_branch_conflict`, `missing_intent_branch`, `missing_auto_resolve_source`) loses its record only when git no longer lists the worktree, the directory is gone or has lost `.git` and holds only junctions and empty directories, and the job has finished with no verification running. Only the slot record and its merge-health entry are removed: nothing is merged or recycled, the job branch and any junction skeleton stay, and the orphan scan does not re-register it.
+- Removing the slot worktree on Windows with the steps below is now the supported way to release a retained slot that cannot merge automatically. Use only the Windows git, never `--force`, never `git worktree prune`, no recursive directory deletes, no hand edits to `job-worktrees.json`, and keep `refs/backup/conductor/*`, the `slot-recovery` records and the job branch. (1) Remove the junctions first and only them: `cmd /c rmdir "<junction>"` one by one, without `/s`. Until they are gone, do not list files with `git status -uall`, `--ignored` or `git ls-files -o`: they walk into junctions and list main-repository files as slot files. (2) List untracked (`??`) and ignored (`!!`) files with `git status --porcelain --untracked-files=all --ignored=matching`, copy each out of the slot and compare hashes; stop on any change to a tracked file. (3) Delete those files one by one until status is empty. (4) Run `git worktree remove <slot path>` without `--force`; stop if git refuses. `git worktree remove` deletes ignored files silently even without `--force`, so step (2) cannot be skipped. On reconcile, a `merge_blocked`, `merge_error` or `retained` slot whose reason is a deterministic refusal (`legacy_inputs_unverified`, `unexpected_deletions`, `unexpected_changes`, `history_rewritten`, `commit_mismatch`, `intent_branch_conflict`, `missing_intent_branch`, `missing_auto_resolve_source`) loses its record only when git no longer lists the worktree, the directory is gone or has lost `.git` and holds only junctions and empty directories, and the job has finished with no verification running. Only the slot record and its merge-health entry are removed: nothing is merged or recycled, the job branch and any junction skeleton stay, and the orphan scan does not re-register it.
 - Transient blocks such as `ref_update_failed` or `conv_writer_running` are not released; reconcile keeps retrying the merge from the job branch. A missing directory of an `in_use`, `start_unconfirmed` or `verifying` slot is not a release, nor is a deleted directory git still lists. A slot that lost `.git` and its registration but still holds files goes through the broken-slot check as before.
 - After an instance unloads, its background wait stops at once and the task ends as `monitor_failed`, saying the job was not cancelled and the next instance settles it; call `codex_status` again to keep waiting. In-flight `codex_status` and `codex_run` waits no longer report a merge error.
 - An unloaded instance starts no further merge step: the abort signal is checked before moving the intent branch, before starting a conflict merge in the job worktree and before a checkout merge into the conversation branch, and between busy retries of the intent ref update. A checkout merge already under way is not interrupted.
@@ -705,7 +716,7 @@ The review is read-only and either the planner or the user can do it:
 The release is the user's decision. Confirm that no job is running and no slot is `in_use`, `start_unconfirmed` or `verifying`, back up `job-worktrees.json`, then do one of the following:
 
 - Clean commits and no uncommitted files in the slot: set `input_isolation_version` of that slot record to 1. The next reconcile merges the job commit into the target branch and recycles the slot. Move uncommitted files out of the slot first, with a backup; otherwise the slot stays retained as `job_dirty` even with the marker.
-- Carried-in files in the commits, or output that is not wanted: do not add the marker. The user takes the wanted files from the job branch, then runs `git worktree remove <slot path>` in the main repository with the git on the side that created the slot and deletes that slot record. Keep the job branch until it is confirmed unneeded.
+- Carried-in files in the commits, or output that is not wanted: do not add the marker. The user takes the wanted files from the job branch, then removes the slot with the steps in the first 0.9.277 item (junctions first, then list and back up untracked and ignored files, clean them out, then `git worktree remove` without `--force`). From 0.9.277 the plugin deletes the slot record on reconcile; do not edit `job-worktrees.json` by hand. Keep the job branch, `refs/backup/conductor/*` and the `slot-recovery` records.
 
 Both paths were checked by hand on a temporary repository with this version; there is no automated test for them.
 

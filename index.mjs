@@ -8120,8 +8120,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ...slotMergeDeletionOpts(slot, jobValue),
         signal: lifetime.signal,
       });
-      if (res.status === 'conflict' && !res.pending) {
-        res.conflictState = await sourceConflictState(slot, expectedCommit, res.merge_head);
+      if (res.status === 'conflict') {
+        res.conflictState = res.pending
+          ? slot.retained_detail?.conflictState ?? await pendingConflictState(slot, expectedCommit)
+          : await sourceConflictState(slot, expectedCommit, res.merge_head);
       }
       if (res?.status === 'merged') {
         const slotSessionId = resolveSlotSessionId(slot) || jobValue?.context?.owner || null;
@@ -8325,6 +8327,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const [head, other, tree] = refs.stdout.trim().split(/\r?\n/);
     if (head !== commit || other !== mergeHead || !tree) return null;
     return { mergeHead, tree, index: createHash('sha256').update(index.stdout).digest('hex') };
+  }
+
+  // 冲突已落进槽位、但登记没写上（旧实例卸载或崩溃）：现场与重新试合并完全一致、工作区未动过时，补出冲突摘要。
+  async function pendingConflictState(slot, commit) {
+    const mergeHead = (await gitRun(slot.path, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])).stdout.trim();
+    const state = await sourceConflictState(slot, commit, mergeHead);
+    if (!state) return null;
+    const [trial, unmerged, worktreeDiff] = await Promise.all([
+      gitRun(slot.path, ['-c', 'core.quotepath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', 'HEAD', mergeHead]),
+      gitRun(slot.path, ['-c', 'core.quotepath=false', 'diff', '--name-only', '-z', '--diff-filter=U']),
+      gitRun(slot.path, ['diff', '--quiet', '--no-ext-diff', state.tree, '--']),
+    ]);
+    if (trial.code !== 1 || worktreeDiff.code !== 0 || unmerged.code !== 0) return null;
+    const [tree, ...files] = trial.stdout.split('\n').map(s => s.trim()).filter(Boolean);
+    const unmergedFiles = unmerged.stdout.split('\0').filter(Boolean);
+    const sameFiles = new Set(files).size === unmergedFiles.length && unmergedFiles.every(f => files.includes(f));
+    return tree === state.tree && sameFiles ? state : null;
   }
 
   async function unchangedMergedConflict(slot) {

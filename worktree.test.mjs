@@ -7,7 +7,7 @@ import path from 'node:path';
 import * as nodeFs from 'node:fs';
 import {
   acquireJobWorktree, checkSharedIgnoredScope, checkoutVerifyWorktree, clearIgnoredCache, closeWorktree, findJunctionEscapes, findUnexpectedDeletions, jobWorktreeStatus,
-  findCrossRepoMainCheckoutWrite, loadRawFs, mainRepoGitWrite, mergeJobToConv, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
+  findCrossRepoMainCheckoutWrite, loadRawFs, mainRepoGitWrite, mergeJobToConv, mergeJobToIntent, mergeWorktree, openWorktree, pruneStaleJunctions, recycleJobWorktree, relocate, relocateText, repoFor,
   configureRawFs, realPathKey, sameRealPath, sharedIgnoredOverlap, slotState, syncIgnored, worktreeStatus,
 } from './worktree.mjs';
 
@@ -67,6 +67,41 @@ for (const kind of ['fast-forward', 'merge commit']) {
     await assert.rejects(merge(kind === 'merge commit' ? slot2 : slot1, { signal: AbortSignal.abort() }), { name: 'AbortError' });
     assert.equal(git(root, 'rev-parse', conv.branch).trim(), before, 'the conversation branch is not moved');
     assert.equal(git(conv.path, 'status', '--porcelain').trim(), '');
+  });
+}
+
+for (const kind of ['fast-forward', 'merge commit']) {
+  test(`review278 M1: disposal landing during the intent update-ref still returns merged with merged_commits (${kind})`, async () => {
+    const root = repo(`abort-after-ref-${kind.replace(' ', '-')}`);
+    const base = git(root, 'rev-parse', 'HEAD').trim();
+    git(root, 'branch', 'intent/3333cccc/I1', base);
+    if (kind === 'merge commit') {
+      const other = path.join(tmp, `abort-after-ref-${kind.replace(' ', '-')}`, 'intent');
+      git(root, 'worktree', 'add', '-q', other, 'intent/3333cccc/I1');
+      writeFileSync(path.join(other, 'src', 'intent.txt'), 'intent side\n');
+      commitAll(other, 'intent side');
+    }
+    const intentBefore = git(root, 'rev-parse', 'intent/3333cccc/I1').trim();
+    const job = path.join(tmp, `abort-after-ref-${kind.replace(' ', '-')}`, 'job');
+    git(root, 'worktree', 'add', '-q', '-b', 'job/3333cccc/j1', job, base);
+    writeFileSync(path.join(job, 'src', 'b.txt'), 'job\n');
+    commitAll(job, 'job');
+    const tip = git(job, 'rev-parse', 'HEAD').trim();
+    // The abort lands right after git moved the intent ref.
+    const signal = { aborted: false, throwIfAborted() {
+      if (git(root, 'rev-parse', 'intent/3333cccc/I1').trim() !== intentBefore) {
+        this.aborted = true;
+        throw new DOMException('aborted', 'AbortError');
+      }
+    } };
+    const result = await mergeJobToIntent({
+      repo: root, intentBranch: 'intent/3333cccc/I1', baseBranch: 'main', jobPath: job, jobBranch: 'job/3333cccc/j1',
+      jobId: 'j1', jobBase: base, expectedCommit: tip, requireExpectedCommit: true, scope: [], cwd: job, signal,
+    });
+    assert.equal(result.status, 'merged');
+    assert.deepEqual(result.merged_commits, [tip]);
+    assert.equal(git(root, 'rev-parse', 'intent/3333cccc/I1').trim(), result.commit);
+    assert.equal(signal.aborted, false, 'the moved ref is reported, not swallowed by the abort');
   });
 }
 
