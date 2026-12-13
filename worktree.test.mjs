@@ -47,6 +47,29 @@ function repo(name) {
   return root;
 }
 
+for (const kind of ['fast-forward', 'merge commit']) {
+  test(`an aborted conversation merge does not start the checkout merge (${kind})`, async () => {
+    const root = repo(`abort-conv-${kind.replace(' ', '-')}`);
+    const conv = await openWorktree({ repo: root, owner: 'session-2222bbbb-0', maxUntracked: 10 });
+    const base = git(root, 'rev-parse', conv.branch).trim();
+    const slot1 = await acquireJobWorktree({ repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: 'job/2222bbbb/j1', existingSlots: [] });
+    const slot2 = await acquireJobWorktree({ repo: root, convBranch: conv.branch, baseCommit: base, jobBranch: 'job/2222bbbb/j2', existingSlots: [slot1] });
+    writeFileSync(path.join(slot1.path, 'src', 'a.txt'), 'one\nA-edit\n');
+    commitAll(slot1.path, 'job1');
+    writeFileSync(path.join(slot2.path, 'src', 'b.txt'), 'B-new\n');
+    commitAll(slot2.path, 'job2');
+    const merge = (slot, extra = {}) => mergeJobToConv({
+      repo: root, convPath: conv.path, convBranch: conv.branch,
+      jobPath: slot.path, jobBranch: slot.branch, jobId: slot.branch, jobBase: slot.base, ...extra,
+    });
+    if (kind === 'merge commit') assert.equal((await merge(slot1)).status, 'merged');
+    const before = git(root, 'rev-parse', conv.branch).trim();
+    await assert.rejects(merge(kind === 'merge commit' ? slot2 : slot1, { signal: AbortSignal.abort() }), { name: 'AbortError' });
+    assert.equal(git(root, 'rev-parse', conv.branch).trim(), before, 'the conversation branch is not moved');
+    assert.equal(git(conv.path, 'status', '--porcelain').trim(), '');
+  });
+}
+
 test('audit271: merge preserves ignored main files', async () => {
   const root = repo('ignored-merge');
   const tree = await openWorktree({ repo: root, owner: 'session-aaaa1111-0000' });

@@ -6934,6 +6934,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const legacyInputMessage = '旧版槽位缺少输入记录，提交可能夹带原仓文件。已保留作业分支，需人工复核。';
   const BLOCKING_SLOT_STATUSES = new Set(['in_use', 'start_unconfirmed', 'verifying', 'conflict', 'merge_blocked', 'merge_error', 'retained']);
   const OPERATOR_RELEASABLE_STATUSES = new Set(['merge_blocked', 'merge_error', 'retained']);
+  // 人工释放只放行确定性的拒绝：这些原因只看槽位/作业元数据和分支内容，重试结果不变。其余原因（ref_update_failed、
+  // conv_writer_running 等暂时性阻塞）由对账（C）/（D）重试并回，删记录会让作业悄悄漏交付。
+  const OPERATOR_RELEASABLE_REASONS = new Set([
+    'legacy_inputs_unverified', 'unexpected_deletions', 'unexpected_changes', 'history_rewritten',
+    'commit_mismatch', 'intent_branch_conflict', 'missing_intent_branch', 'missing_auto_resolve_source',
+  ]);
   const settlingJobWorktrees = new Map();
   let slotMutationSeq = 0;
   const slotSeqByKey = new Map();
@@ -8139,6 +8145,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       jobLinks: slot.links ?? [],
       ...slotMergeDeletionOpts(slot, jobValue),
       hasActiveConvWriter: () => hasRunningConvWriter(slot.conv_path, jobValue?.job_id ?? slot.job_id, signal),
+      signal: lifetime.signal,
     });
   }
 
@@ -9353,7 +9360,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             if (slot.status === 'idle' && !isBrokenIdleSlot(slot)) continue;
             // 人工释放：不能自动并回的保留槽位，worktree 已被人用 `git worktree remove` 移除且作业已结束时，只删槽位记录。
             // 不并回、不回收、不删作业分支，也不碰残留的联接骨架；in_use / verifying 槽位不走这里，目录丢了也不当成释放。
-            if (OPERATOR_RELEASABLE_STATUSES.has(slot.status) && !isSlotTouchedOrDispatching(slot) &&
+            if (OPERATOR_RELEASABLE_STATUSES.has(slot.status) && OPERATOR_RELEASABLE_REASONS.has(slot.retained_reason) &&
+                !isSlotTouchedOrDispatching(slot) &&
                 await operatorRemovedSlot(slot) && canFinishRecycle(slot)) {
               deleteJobSlotRecord(slot.repo, slot.slot_id);
               // 目录已经不在时顺手收掉本实例的归属标记，槽位号才能再用。

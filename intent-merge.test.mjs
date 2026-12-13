@@ -934,6 +934,106 @@ test('operator release: a retained slot whose directory was only deleted stays r
   assert.equal(git(repo, 'rev-parse', slot.branch).trim(), jobTip);
 });
 
+// 人工释放只放行确定性的拒绝。暂时性阻塞由对账（C）重试并回，worktree 被移除后也不能把记录删掉，否则作业悄悄漏交付。
+for (const [status, reason, released] of [
+  ['merge_blocked', 'ref_update_failed', false],
+  ['merge_blocked', 'conv_writer_running', false],
+  ['merge_error', 'commit_mismatch', true],
+]) {
+  test(`operator release: git worktree remove on a ${status}/${reason} slot ${released ? 'releases it' : 'keeps retrying the merge'}`, async () => {
+    const { repo, stateDir, wtRoot } = createTempRepo(`release-${reason}`);
+    const harness = createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcde128-transient', log: [userEvent('整理资料')] });
+    await harness.tools.get('codex_intent').execute({ action: 'open', quote: '整理资料', tag: '整理' }, harness.exec);
+    const started = await harness.tools.get('codex_run').execute({
+      write: true, cwd: repo, intent_id: 'I1', task: '修改 src/a.txt', scope: ['src/a.txt'], acceptance: ['文件内容已改好'],
+    }, harness.exec);
+    const registry = harness.readJobWorktrees();
+    const [key, slot] = Object.entries(registry.slots)[0];
+    const job = harness.jobs.get(started.job_id);
+    writeFileSync(path.join(slot.path, 'src/a.txt'), 'result');
+    job.worktree_commit = commitAll(slot.path, `${job.job_id}: edit`);
+    registry.slots[key] = { ...slot, status, retained_reason: reason, merge_status: 'blocked', commit: job.worktree_commit };
+    writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify(registry));
+    const reconcile = () => harness.tools.get('codex_worktree').execute({ action: 'status', repo }, harness.exec);
+    const record = () => Object.values(harness.readJobWorktrees().slots).find(item => item.slot_id === slot.slot_id);
+    const warned = () => Object.values(harness.readMergeHealth().entries).some(entry => entry.slot_id === slot.slot_id);
+    const intentHead = git(repo, 'rev-parse', slot.intent_branch).trim();
+
+    // 作业还在跑时对账只登记警示、不重试。
+    await reconcile();
+    assert.equal(record().retained_reason, reason);
+    assert.equal(warned(), true, 'the blocked slot is shown to the session');
+
+    // 目的分支被锁住，重试并回仍会暂时失败。
+    const lock = `${path.join(repo, '.git', 'refs', 'heads', ...slot.intent_branch.split('/'))}.lock`;
+    mkdirSync(path.dirname(lock), { recursive: true });
+    writeFileSync(lock, '');
+    job.status = job.execution_status = 'completed';
+    git(repo, 'worktree', 'remove', '--force', slot.path);
+    await reconcile();
+    assert.equal(git(repo, 'rev-parse', slot.branch).trim(), job.worktree_commit, 'the job branch is kept');
+    if (released) {
+      assert.equal(record(), undefined, 'a deterministic refusal is released');
+      assert.equal(warned(), false);
+      rmSync(lock);
+      await reconcile();
+      assert.equal(git(repo, 'rev-parse', slot.intent_branch).trim(), intentHead, 'a released slot is never merged');
+      return;
+    }
+    assert.equal(record()?.status, 'merge_blocked', 'a transient block keeps its slot record');
+    assert.equal(warned(), true, 'the warning stays visible');
+
+    rmSync(lock);
+    await reconcile();
+    assert.equal(git(repo, 'show', `${slot.intent_branch}:src/a.txt`), 'result', 'the retry delivers the job');
+  });
+}
+
+async function twoIntentJobs(name, secondFile) {
+  const { repo } = createTempRepo(name);
+  const conv = await openWorktree({ repo, owner: 'session-dddd4444-0', maxUntracked: 10 });
+  const ensured = await ensureIntentBranch({ repo, convBranch: conv.branch, intentId: 'I1', baseBranch: 'main' });
+  const slot1 = await acquireJobWorktree({ repo, convBranch: conv.branch, baseCommit: ensured.head, jobBranch: 'job/dddd4444/j1', existingSlots: [] });
+  const slot2 = await acquireJobWorktree({ repo, convBranch: conv.branch, baseCommit: ensured.head, jobBranch: 'job/dddd4444/j2', existingSlots: [slot1] });
+  writeFileSync(path.join(slot1.path, 'src', 'shared.txt'), 'from-j1\n');
+  commitAll(slot1.path, 'j1');
+  writeFileSync(path.join(slot2.path, 'src', secondFile), 'from-j2\n');
+  commitAll(slot2.path, 'j2');
+  const merge = (slot, extra = {}) => mergeJobToIntent({
+    repo, intentBranch: ensured.branch, jobPath: slot.path, jobBranch: slot.branch, jobId: slot.branch, jobBase: slot.base,
+    scope: ['src'], ...extra,
+  });
+  return { repo, intentBranch: ensured.branch, slot1, slot2, merge };
+}
+
+test('a merge stops before starting the conflict merge in the job worktree once aborted', async () => {
+  const { slot1, slot2, merge } = await twoIntentJobs('abort-before-no-commit', 'shared.txt');
+  assert.equal((await merge(slot1)).status, 'merged');
+  // 第一次检查（动目的分支前）放行，之后中止：模拟卸载发生在试合并期间。
+  let calls = 0;
+  const signal = { throwIfAborted() { if (++calls > 1) throw new DOMException('aborted', 'AbortError'); } };
+  await assert.rejects(merge(slot2, { signal }), { name: 'AbortError' });
+  assert.equal(gitOk(slot2.path, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'), false, 'no half-started merge is left in the job worktree');
+});
+
+for (const kind of ['fast-forward', 'merge commit']) {
+  test(`a busy intent ref update is not retried after abort (${kind})`, async () => {
+    const { repo, intentBranch, slot1, slot2, merge } = await twoIntentJobs(`abort-busy-ref-${kind.replace(' ', '-')}`, 'b.txt');
+    if (kind === 'merge commit') assert.equal((await merge(slot1)).status, 'merged');
+    const target = kind === 'merge commit' ? slot2 : slot1;
+    const before = git(repo, 'rev-parse', intentBranch).trim();
+    // 第一次更新 ref 报“忙”，之后成功；中止信号在第一次失败后生效。
+    const marker = path.join(repo, 'busy-once').replaceAll('\\', '/');
+    writeFileSync(path.join(repo, '.git', 'hooks', 'reference-transaction'),
+      `#!/bin/sh\n[ "$1" = prepared ] || exit 0\n[ -e "${marker}" ] && exit 0\n: > "${marker}"\necho "Device or resource busy" >&2\nexit 1\n`,
+      { mode: 0o755 });
+    const signal = { throwIfAborted() { if (existsSync(marker)) throw new DOMException('aborted', 'AbortError'); } };
+    await assert.rejects(merge(target, { signal }), { name: 'AbortError' });
+    assert.equal(existsSync(marker), true, 'the ref update was attempted once');
+    assert.equal(git(repo, 'rev-parse', intentBranch).trim(), before, 'the aborted merge must not move the intent branch');
+  });
+}
+
 // 卸载后的旧实例：已经在路上的 codex_status 不再结算，也不报“并回出错”；槽位留给新实例。
 async function completedJobOnOldInstance(name) {
   const { repo, stateDir, wtRoot } = createTempRepo(name);

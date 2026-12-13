@@ -3353,6 +3353,7 @@ export async function mergeJobToConv({
   repo, convPath, convBranch, jobPath, jobBranch, jobId, jobBase, hasActiveConvWriter = false,
   expectedCommit = undefined, requireExpectedCommit = false,
   jobLinks = [], convLinks = [], scope = [], cwd = undefined, preservedUntracked = [], copyPaths, copyBaselines,
+  signal,
 }) {
   if (!rawExistsSync(convPath)) return { status: 'blocked', reason: 'conv_missing', message: `对话 worktree ${convPath} 不存在` };
   const jobRef = jobBranch && await gitRun(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${jobBranch}`]);
@@ -3451,6 +3452,8 @@ export async function mergeJobToConv({
   const isAncestor = convHead === jobBase || (await gitRun(repo, ['merge-base', '--is-ancestor', convHead, jobTip])).code === 0;
 
   if (isAncestor) {
+    // 实例卸载后不再开始检出合并；已开始的合并不在中途打断，避免留下半截现场。
+    signal?.throwIfAborted();
     const ff = await retryOnBusy(() => gitRun(convPath, ['merge', '--ff-only', '--no-overwrite-ignore', '--quiet', jobTip]));
     if (ff.code) {
       return { status: 'blocked', reason: 'ff_failed', message: ff.stderr || ff.stdout.trim() };
@@ -3476,6 +3479,7 @@ export async function mergeJobToConv({
   const tree = trial.stdout.split('\n')[0].trim();
   const commit = (await git(repo, [...await identity(repo), 'commit-tree', tree, '-p', convHead, '-p', jobTip,
     '-m', `合并任务 ${jobId || jobBranch}（${jobBranch}）`])).trim();
+  signal?.throwIfAborted();
   const merged = await retryOnBusy(() => gitRun(convPath, ['merge', '--ff-only', '--no-overwrite-ignore', '--quiet', commit]));
   if (merged.code) {
     return { status: 'blocked', reason: 'ff_failed', commit, message: merged.stderr || merged.stdout.trim() };
@@ -5855,7 +5859,7 @@ export async function mergeJobToIntent({
   // 实例卸载后，已经开始的并回停在动目的分支和任务槽位之前，由新实例重做。
   signal?.throwIfAborted();
   if (isAncestor) {
-    const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, jobTip, intentHead]));
+    const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, jobTip, intentHead]), signal);
     if (upd.code !== 0) {
       return { status: 'blocked', reason: 'ref_update_failed', message: upd.stderr || upd.stdout.trim() };
     }
@@ -5869,6 +5873,7 @@ export async function mergeJobToIntent({
   if (trial.code === 1) {
     const files = trial.stdout.split('\n').slice(1).map(s => s.trim()).filter(Boolean);
     if (jobPath && rawExistsSync(jobPath)) {
+      signal?.throwIfAborted();
       const started = await retryOnBusy(async () => gitRun(jobPath, [...await identity(repo), 'merge', '--no-overwrite-ignore', '--no-ff', '--no-commit', intentHead]));
       if (started.code && !(await hasGitMarker(jobPath, 'MERGE_HEAD'))) {
         return {
@@ -5890,7 +5895,7 @@ export async function mergeJobToIntent({
     '-m', `合并任务 ${jobId || jobBranch}（${jobBranch} -> ${intentBranch}）`,
   ])).trim();
   signal?.throwIfAborted();
-  const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, commit, intentHead]));
+  const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, commit, intentHead]), signal);
   if (upd.code !== 0) {
     return { status: 'blocked', reason: 'ref_update_failed', commit, message: upd.stderr || upd.stdout.trim() };
   }
