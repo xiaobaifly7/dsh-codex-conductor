@@ -3309,6 +3309,25 @@ test('executor_lost can resume its recovered thread under the original task sett
   assert.match(prompt, /执行环境中断[\s\S]*未生成报告/);
 });
 
+test('a disposed instance stops waiting for the job and reports the reload instead of settling', async () => {
+  const jobs = fakeJobs();
+  const disposers = [];
+  const { tools, requests, answer } = harness({ jobs,
+    plugin: (ctx, ...rest) => apply({ ...ctx, effect: (fn) => { disposers.push(fn()); } }, ...rest) });
+  await tools.codex_run.execute(RUN, { agent: agentAt('F:\\work\\项目') });
+  const waits = () => requests.filter(r => r.argv[0] === 'status' && r.argv[1] === 'J1' && r.argv[3] === '20');
+  for (let i = 0; !waits().length; i++) {
+    assert.ok(i < 1000, '后台循环没有开始等待');
+    await tick();
+  }
+  for (const dispose of disposers) dispose?.();
+  assert.equal(waits()[0].signal?.aborted, true, 'the wait is tied to the instance lifetime');
+  await answer('J1', { status: 'completed' });
+  const done = await jobs.started[0].done;
+  assert.match(done.result, /^monitor_failed[\s\S]*插件实例已卸载[\s\S]*codex_status/);
+  assert.equal(waits().length, 1, 'the disposed instance does not wait again');
+});
+
 test('background job maps cancel, failure and lost monitoring', async () => {
   const jobs = fakeJobs();
   const { tools, handlers, calls, answer } = harness({ jobs });
