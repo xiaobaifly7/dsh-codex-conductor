@@ -220,12 +220,16 @@ def build_command(args, run_dir, conversation_id, scratch=None):
         tmp.mkdir(parents=True, exist_ok=True)
         env.update(TMP=temp, TEMP=temp, TMPDIR=temp)
         exported.extend(("TMP", "TEMP", "TMPDIR"))
+    run_dir = Path(run_dir).absolute()
+    if windows:
+        env["PSModuleAnalysisCachePath"] = str(run_dir / "ModuleAnalysisCache")
+        exported.append("PSModuleAnalysisCachePath/p")
     if exported and windows and os.name != "nt":
+        replaced = {name.split("/")[0].upper() for name in exported}
         existing = [entry for entry in env.get("WSLENV", "").split(":")
-                    if entry and entry.split("/")[0].upper() not in exported]
+                    if entry and entry.split("/")[0].upper() not in replaced]
         env["WSLENV"] = ":".join([*existing, *exported])
 
-    run_dir = Path(run_dir).absolute()
     if windows:
         job_id = uuid.uuid4().hex
         _record(run_dir / JOB_RECORD, job_id)
@@ -872,6 +876,7 @@ class EventAdapter:
         self.conversation_id = None
         self.finished = False
         self.commands = {}
+        self.edits = {}
 
     def _failed(self, message, problem=None):
         self.finished = True
@@ -962,6 +967,12 @@ class EventAdapter:
         params = params if isinstance(params, dict) else {}
         command = params.get("CommandLine")
         path = params.get("Path") or params.get("TargetFile")
+        if name == "edit_file" and isinstance(index, int):
+            if state == "ACTIVE" and isinstance(path, str) and path:
+                self.edits[index] = path
+            elif state == "DONE":
+                started = self.edits.pop(index, None)
+                path = None if started and path and path != started else path or started
         if isinstance(index, int) and state == "DONE" and index in self.commands:
             command = self.commands.pop(index)
             name = "run_command"
@@ -977,8 +988,8 @@ class EventAdapter:
                     aggregated_output=error or info.get("output") or "", exit_code=info.get("exit_code"),
                 )}
                 return
-        if (state == "DONE" and not error and isinstance(path, str)
-                and name in ("write_file", "write_to_file", "replace_file_content", "multi_replace_file_content")):
+        if (state == "DONE" and not error and isinstance(path, str) and path
+                and name in ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content")):
             yield {"type": "item.completed", "item": {"type": "file_change", "changes": [
                 {"path": path, "kind": "modified"},
             ]}}

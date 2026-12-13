@@ -29,9 +29,22 @@ function fixture(merged) {
     resolveSlotIntentTarget: () => ({}), isAutoResolveJob: () => false, retainedFilesChanged,
     saveJobSlot: row => Object.assign(slot, row), mergeSlotToTarget: async () => merged,
     reconcileJobSlots: async () => {}, retryBlockedConversationMerges: async () => {}, retryBlockedIntentMerges: async () => {},
+    recycleSlotWorktree: () => assert.fail('a delivery gap must retain the original job slot'),
   });
   return { slot, receipt: fields => settle({ job_id: 'J1', status: 'completed', ...fields }, {}, { deliveredInReceipt: true }) };
 }
+
+test('45244b delivery gap retains the failed slot and repeats the missing path', async () => {
+  const { slot, receipt } = fixture();
+  const fields = { status: 'failed', error_kind: 'delivery_gap', needs_manual_review: true,
+    worktree_commit_error: '交付缺口，未交付 report.md' };
+  const first = await receipt(fields);
+  assert.equal(slot.status, 'retained');
+  assert.equal(slot.retained_reason, 'commit_error');
+  assert.equal(first.skipAutoVerify, true);
+  assert.match(first.line, /交付缺口.*report\.md/);
+  assert.match((await receipt(fields)).line, /交付缺口.*report\.md/);
+});
 
 test('#17 repeated slot blocker keeps reason and total without the recovery instructions', () => {
   const slot = { slot_id: 'S1', status: 'retained', retained_reason: 'dirty', path: tmpdir(),
