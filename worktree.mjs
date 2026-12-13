@@ -2205,13 +2205,13 @@ async function retryOnBusy(fn, signal) {
   signal?.throwIfAborted();
   let result = await fn();
   for (const delay of BUSY_DELAYS_MS) {
-    signal?.throwIfAborted();
+    // 先判结果再查中止：git 已经生效（如 update-ref 已前移目的分支）时必须把结果交回调用方记账，不能因卸载丢掉。
     if (!result.code || !BUSY_ERROR.test(`${result.stderr}\n${result.stdout}`)) return result;
+    signal?.throwIfAborted();
     await sleep(delay);
     signal?.throwIfAborted();
     result = await fn();
   }
-  signal?.throwIfAborted();
   return result;
 }
 

@@ -600,6 +600,89 @@ test('autoresolve #2: mergeJobToIntent (intra-intent) preserves the conflict slo
   assert.equal(Object.keys(h.readAutoResolve().entries).length, 0);
 });
 
+test('review278 M2: a conflict an unloaded instance left in the slot still ends as merged_conflict after the new instance settles it', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('ar2-pending-conflict');
+  const sessionId = 'session-cc33dd44-ar2p';
+  const log = [userEvent('重构共享模块支持特性X和特性Y')];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '重构共享模块支持特性X和特性Y', tag: '共享模块XY' }, h.exec);
+  const run = task => h.tools.get('codex_run').execute({
+    write: true, cwd: repo, intent_id: 'I1', task, scope: ['src/shared.txt'], acceptance: ['共享特性生效'],
+  }, h.exec);
+  const j1 = h.jobs.get((await run('在 src/shared.txt 实现特性X')).job_id);
+  const j2 = h.jobs.get((await run('在 src/shared.txt 实现特性Y')).job_id);
+  writeFileSync(path.join(j1.cwd, 'src', 'shared.txt'), 'featureX=1\nline2-initial\n');
+  j1.worktree_commit = commitAll(j1.cwd, `${j1.job_id}: add feature X`);
+  j1.status = j1.execution_status = 'completed';
+  await h.tools.get('codex_status').execute({ job_id: j1.job_id, wait_seconds: 0 }, h.exec);
+
+  writeFileSync(path.join(j2.cwd, 'src', 'shared.txt'), 'featureY=1\nline2-initial\n');
+  j2.worktree_commit = commitAll(j2.cwd, `${j2.job_id}: add feature Y`);
+  j2.status = j2.execution_status = 'completed';
+  // The old instance started the conflicting merge in the slot, then was unloaded before writing the slot record.
+  const intentHead = git(repo, 'rev-parse', 'refs/heads/intent/cc33dd44/I1').trim();
+  try {
+    git(j2.cwd, 'merge', '--no-overwrite-ignore', '--no-ff', '--no-commit', intentHead);
+  } catch {
+    // Expected conflict
+  }
+  const settleJ2 = await h.tools.get('codex_status').execute({ job_id: j2.job_id, wait_seconds: 0 }, h.exec);
+  assert.match(settleJ2.next, /发生冲突/);
+  const pendingSlot = Object.values(h.readJobWorktrees().slots).find(slot => slot.job_id === j2.job_id);
+  assert.equal(pendingSlot.status, 'conflict');
+  assert.ok(pendingSlot.retained_detail?.conflictState, 'the new instance records the conflict state from MERGE_HEAD');
+
+  const arJob = h.autoResolveStarts[0];
+  try {
+    git(arJob.cwd, 'merge', '--no-edit', j2.context.routing.worktree_branch);
+  } catch {
+    // Expected conflict
+  }
+  writeFileSync(path.join(arJob.cwd, 'src', 'shared.txt'), 'featureX=1\nfeatureY=1\nline2-initial\n');
+  arJob.worktree_commit = commitAll(arJob.cwd, `${arJob.job_id}: merge feature Y into intent I1`);
+  arJob.status = arJob.execution_status = 'completed';
+  await h.tools.get('codex_status').execute({ job_id: arJob.job_id, wait_seconds: 0 }, h.exec);
+
+  const source = Object.values(h.readJobWorktrees().slots).find(slot => slot.job_id === j2.job_id);
+  assert.equal(source.status, 'retained');
+  assert.equal(source.retained_reason, 'merged_conflict');
+  await h.reviewJob(j1.job_id, 'verified', 'J1 verified');
+  await h.reviewJob(j2.job_id, 'verified', 'J2 verified');
+  const revAr = await h.reviewJob(arJob.job_id, 'verified', 'auto-resolve verified');
+  assert.match(revAr.next, /自动合并回/);
+});
+
+test('review278 M2: a slot edited after the conflict landed gets no conflict state', async () => {
+  const { repo, stateDir, wtRoot } = createTempRepo('ar2-pending-conflict-edited');
+  const sessionId = 'session-dd44ee55-ar2e';
+  const log = [userEvent('重构共享模块支持特性X和特性Y')];
+  const h = createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob: true });
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '重构共享模块支持特性X和特性Y', tag: '共享模块XY' }, h.exec);
+  const run = task => h.tools.get('codex_run').execute({
+    write: true, cwd: repo, intent_id: 'I1', task, scope: ['src/shared.txt'], acceptance: ['共享特性生效'],
+  }, h.exec);
+  const j1 = h.jobs.get((await run('在 src/shared.txt 实现特性X')).job_id);
+  const j2 = h.jobs.get((await run('在 src/shared.txt 实现特性Y')).job_id);
+  writeFileSync(path.join(j1.cwd, 'src', 'shared.txt'), 'featureX=1\nline2-initial\n');
+  j1.worktree_commit = commitAll(j1.cwd, `${j1.job_id}: add feature X`);
+  j1.status = j1.execution_status = 'completed';
+  await h.tools.get('codex_status').execute({ job_id: j1.job_id, wait_seconds: 0 }, h.exec);
+  writeFileSync(path.join(j2.cwd, 'src', 'shared.txt'), 'featureY=1\nline2-initial\n');
+  j2.worktree_commit = commitAll(j2.cwd, `${j2.job_id}: add feature Y`);
+  j2.status = j2.execution_status = 'completed';
+  const intentHead = git(repo, 'rev-parse', 'refs/heads/intent/dd44ee55/I1').trim();
+  try {
+    git(j2.cwd, 'merge', '--no-overwrite-ignore', '--no-ff', '--no-commit', intentHead);
+  } catch {
+    // Expected conflict
+  }
+  writeFileSync(path.join(j2.cwd, 'src', 'shared.txt'), 'hand edited\n');
+  await h.tools.get('codex_status').execute({ job_id: j2.job_id, wait_seconds: 0 }, h.exec);
+  const slot = Object.values(h.readJobWorktrees().slots).find(item => item.job_id === j2.job_id);
+  assert.equal(slot.status, 'conflict');
+  assert.equal(slot.retained_detail?.conflictState, undefined);
+});
+
 test('autoresolve #3: auto-resolve fails verification twice -> intent becomes waiting_user ("等你"), notifies planner, and stops dispatching further jobs', async () => {
   const { repo, stateDir, wtRoot } = createTempRepo('ar3-fail-twice-waiting-user');
   const sessionId = 'session-cc33dd44-ar3';
