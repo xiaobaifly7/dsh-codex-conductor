@@ -825,6 +825,172 @@ test('a versioned job with no inputs merges and recycles', async () => {
   assert.equal(Object.values(harness.readJobWorktrees().slots)[0].status, 'idle');
 });
 
+// 升级前派出的写单：槽位没有 input_isolation_version，作业还在跑。finish() 让它提交并结束。
+async function legacySlotFixture(name) {
+  const { repo, stateDir, wtRoot } = createTempRepo(name);
+  const open = () => createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcde126-release', log: [userEvent('整理资料')] });
+  const harness = open();
+  await harness.tools.get('codex_intent').execute({ action: 'open', quote: '整理资料', tag: '整理' }, harness.exec);
+  const started = await harness.tools.get('codex_run').execute({
+    write: true, cwd: repo, intent_id: 'I1', task: '整理资料到 src/report.txt', scope: ['src'], acceptance: ['生成报告'],
+  }, harness.exec);
+  const registry = harness.readJobWorktrees();
+  const [slot] = Object.values(registry.slots);
+  delete slot.input_isolation_version;
+  writeFileSync(path.join(stateDir, 'job-worktrees.json'), JSON.stringify(registry));
+  const job = harness.jobs.get(started.job_id);
+  const reconcile = (h = harness) => h.tools.get('codex_worktree').execute({ action: 'status', repo }, h.exec);
+  const record = (h = harness) => Object.values(h.readJobWorktrees().slots).find(item => item.slot_id === slot.slot_id);
+  const finish = async () => {
+    writeFileSync(path.join(slot.path, 'src/report.txt'), 'job result');
+    job.worktree_commit = commitAll(slot.path, `${job.job_id}: report`);
+    job.status = job.execution_status = 'completed';
+    await harness.tools.get('codex_status').execute({ job_id: job.job_id, wait_seconds: 0 }, harness.exec);
+    assert.equal(record().status, 'merge_blocked');
+    assert.equal(record().retained_reason, 'legacy_inputs_unverified');
+    return job.worktree_commit;
+  };
+  return { repo, harness, open, slot, job, reconcile, record, finish };
+}
+
+test('operator release: git worktree remove frees a legacy slot, keeps its job branch and is not undone by the orphan scan', async () => {
+  const { repo, harness, open, slot, job, reconcile, record, finish } = await legacySlotFixture('release-legacy');
+  const jobTip = await finish();
+  const intentHead = git(repo, 'rev-parse', slot.intent_branch).trim();
+  git(repo, 'worktree', 'remove', '--force', slot.path);
+
+  await reconcile();
+  assert.equal(record(), undefined, 'the slot record is released');
+  assert.equal(git(repo, 'rev-parse', slot.branch).trim(), jobTip, 'the job branch is kept');
+  assert.equal(git(repo, 'rev-parse', slot.intent_branch).trim(), intentHead, 'the job branch is not merged');
+  assert.ok(!Object.values(harness.readMergeHealth().entries).some(entry => entry.slot_id === slot.slot_id));
+
+  // 正常新作业照常并回、回收，并且可以重建同一个槽位。
+  await harness.runAndCompleteWrite({ intent_id: 'I1', task: '修改 src/b.txt', scope: ['src/b.txt'] },
+    ({ cwd }) => writeFileSync(path.join(cwd, 'src/b.txt'), 'other job'));
+  assert.equal(git(repo, 'show', `${slot.intent_branch}:src/b.txt`), 'other job');
+  assert.deepEqual(Object.values(harness.readJobWorktrees().slots).map(item => item.status), ['idle']);
+
+  // 新实例启动时带孤儿扫描的对账不会把它登记回来。
+  harness.dispose();
+  const next = open();
+  next.jobs.set(job.job_id, job);
+  await reconcile(next);
+  assert.ok(!Object.values(next.readJobWorktrees().slots).some(item => item.branch === slot.branch || item.job_id === job.job_id));
+  assert.equal(git(repo, 'rev-parse', slot.branch).trim(), jobTip);
+  assert.equal(git(repo, 'ls-tree', '--name-only', slot.intent_branch, 'src/report.txt'), '');
+});
+
+test('operator release: the junction skeleton git leaves behind on Windows still releases the slot and is not touched', async () => {
+  const { repo, slot, reconcile, record, finish } = await legacySlotFixture('release-junctions');
+  const jobTip = await finish();
+  // 旧版槽位里有指向主仓未入库目录的联接；`git worktree remove --force` 在 Windows 上删不掉它们，只留下联接骨架。
+  const original = path.join(path.dirname(repo), 'original');
+  mkdirSync(original);
+  writeFileSync(path.join(original, 'keep.txt'), 'only copy');
+  mkdirSync(path.join(slot.path, 'work'));
+  nodeFs.symlinkSync(original, path.join(slot.path, 'work', 'isolated'), 'junction');
+  git(repo, 'worktree', 'remove', '--force', slot.path);
+
+  await reconcile();
+  assert.equal(record(), undefined, 'the slot record is released');
+  assert.equal(readFileSync(path.join(original, 'keep.txt'), 'utf8'), 'only copy', 'the junction target is untouched');
+  if (existsSync(slot.path)) assert.equal(lstatSync(path.join(slot.path, 'work', 'isolated')).isSymbolicLink(), true);
+  assert.equal(git(repo, 'rev-parse', slot.branch).trim(), jobTip);
+});
+
+test('operator release: a slot that lost .git and its git registration but still holds files is not released', async () => {
+  const { repo, slot, reconcile, record, finish } = await legacySlotFixture('release-files-left');
+  const jobTip = await finish();
+  const gitdir = readFileSync(path.join(slot.path, '.git'), 'utf8').replace(/^gitdir:\s*/, '').trim();
+  rmSync(path.join(slot.path, '.git'));
+  rmSync(gitdir, { recursive: true, force: true });
+  assert.doesNotMatch(git(repo, 'worktree', 'list', '--porcelain'), /_j/);
+  await reconcile();
+  await reconcile();
+  assert.equal(record().retained_reason, 'legacy_inputs_unverified');
+  assert.equal(readFileSync(path.join(slot.path, 'src/report.txt'), 'utf8'), 'job result');
+  assert.equal(git(repo, 'rev-parse', slot.branch).trim(), jobTip);
+});
+
+test('operator release: a running in_use slot whose worktree vanished is not released', async () => {
+  const { repo, slot, reconcile, record } = await legacySlotFixture('release-in-use');
+  git(repo, 'worktree', 'remove', '--force', slot.path);
+  await reconcile();
+  await reconcile();
+  assert.equal(record().status, 'in_use');
+  assert.equal(record().job_id, slot.job_id);
+  assert.equal(gitOk(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${slot.branch}`), true);
+});
+
+test('operator release: a retained slot whose directory was only deleted stays registered', async () => {
+  const { repo, slot, reconcile, record, finish } = await legacySlotFixture('release-rm-only');
+  const jobTip = await finish();
+  rmSync(slot.path, { recursive: true, force: true });
+  await reconcile();
+  await reconcile();
+  assert.equal(record().status, 'merge_blocked');
+  assert.equal(record().retained_reason, 'legacy_inputs_unverified');
+  assert.equal(git(repo, 'rev-parse', slot.branch).trim(), jobTip);
+});
+
+// 卸载后的旧实例：已经在路上的 codex_status 不再结算，也不报“并回出错”；槽位留给新实例。
+async function completedJobOnOldInstance(name) {
+  const { repo, stateDir, wtRoot } = createTempRepo(name);
+  const open = () => createPluginHarness({ repo, stateDir, wtRoot, sessionId: 'session-abcde127-unload', log: [userEvent('整理资料')] });
+  const old = open();
+  await old.tools.get('codex_intent').execute({ action: 'open', quote: '整理资料', tag: '整理' }, old.exec);
+  const started = await old.tools.get('codex_run').execute({
+    write: true, cwd: repo, intent_id: 'I1', task: '修改 src/a.txt', scope: ['src/a.txt'], acceptance: ['文件内容已改好'],
+  }, old.exec);
+  const [slot] = Object.values(old.readJobWorktrees().slots);
+  const job = old.jobs.get(started.job_id);
+  writeFileSync(path.join(slot.path, 'src/a.txt'), 'result');
+  job.worktree_commit = commitAll(slot.path, `${job.job_id}: edit`);
+  job.status = job.execution_status = 'completed';
+  const status = () => old.tools.get('codex_status').execute({ job_id: job.job_id, wait_seconds: 0 }, old.exec);
+  const takeOver = async () => {
+    const next = open();
+    next.jobs.set(job.job_id, job);
+    await next.tools.get('codex_worktree').execute({ action: 'status', repo }, next.exec);
+    assert.equal(git(repo, 'show', `${slot.intent_branch}:src/a.txt`), 'result', 'the next instance settles the job');
+  };
+  return { repo, old, slot, job, status, takeOver };
+}
+
+test('a disposed instance leaves settlement to the next instance instead of reporting a merge error', async () => {
+  const { repo, old, slot, status, takeOver } = await completedJobOnOldInstance('disposed-settle');
+  const before = old.readJobWorktrees();
+  old.dispose();
+  const receipt = JSON.stringify(await status());
+  assert.doesNotMatch(receipt, /并回[^"]*出错/);
+  assert.match(receipt, /插件实例已卸载[^"]*由新实例结算/);
+  assert.equal(git(repo, 'rev-parse', slot.intent_branch).trim(), slot.base);
+  assert.deepEqual(old.readJobWorktrees(), before, 'the disposed instance leaves the slot record alone');
+  await takeOver();
+});
+
+test('a merge already under way stops before moving the intent branch once its instance is disposed', async context => {
+  const { repo, old, slot, status, takeOver } = await completedJobOnOldInstance('disposed-mid-merge');
+  let disposedInMerge = false;
+  configureRawFs({ fs: {
+    ...nodeFs,
+    existsSync(file) {
+      if (!disposedInMerge && new Error().stack.includes('mergeJobToIntent')) {
+        disposedInMerge = true;
+        old.dispose();
+      }
+      return existsSync(file);
+    },
+  } });
+  context.after(() => configureRawFs(null));
+  await status();
+  configureRawFs(null);
+  assert.equal(disposedInMerge, true, 'the instance was disposed inside mergeJobToIntent');
+  assert.equal(git(repo, 'rev-parse', slot.intent_branch).trim(), slot.base, 'the disposed instance must not move the intent branch');
+  await takeOver();
+});
+
 for (const change of ['dispose', 'owner', 'status', 'job_id']) {
   test(`verification recycle drops stale writes after ${change}`, async context => {
     const { repo, stateDir, wtRoot } = createTempRepo(`reload-${change}`);

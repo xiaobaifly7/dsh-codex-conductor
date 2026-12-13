@@ -56,10 +56,11 @@ const {
   checkSlotOwnership, checkoutVerifyWorktree, cleanupBrokenHardlinkSlot, countSlotFilesUpTo,
   diffMainCheckoutSnapshots, ensureIntentBranch, findCrossRepoMainCheckoutWrite, findJunctionEscapes,
   formatOwnershipBlock, gitRun, intentBranchName, isDotGitConfirmedMissing, isOrphanRegisteredSlot,
+  isSlotDirConfirmedGone, isSlotWorktreeRemoved,
   jobWorktreeStatus, listIntentBranches, listRegisteredJobWorktrees, listWindowsScheduledTasks,
   mergeIntentToMain, mergeJobToConv, mergeJobToIntent, PERSIST_SCAN_INTERVAL_MS, PERSIST_SCAN_TIMEOUT_MS,
   createPersistIntoWorktreeScanner, deriveManagedWorktreeRoots, pruneStaleJunctions, rawFsStatus,
-  realPathKey, recycleJobWorktree, retainedFilesChanged, slotBlockerMessage, sameRealPath, slotState,
+  realPathKey, recycleJobWorktree, removeSlotOwnerMarker, retainedFilesChanged, slotBlockerMessage, sameRealPath, slotState,
   snapshotMainCheckouts, missingWorktreeInputs, syncIgnored, verifyBrokenSlotContent, withinReal,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, localResourceContradictions, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
@@ -2405,7 +2406,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     };
     try {
       for (;;) {
-        const value = withReport(await conductor.waitJob(jobId, BG_WAIT, undefined, progress));
+        const value = withReport(await conductor.waitJob(jobId, BG_WAIT, lifetime.signal, progress));
         if (value.log_dir) state.logDir = value.log_dir;
         if (unknownState(value) && value.error_kind !== 'bridge_error') {
           throw new Error([value.error_kind ?? value.status, value.error].filter(Boolean).map(errorText).join(': '));
@@ -2423,7 +2424,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return publish(await finish(value, exec));
       }
     } catch (error) {
-      const lost = withReport({ job_id: jobId, status: 'monitor_failed', error: errorText(error) });
+      // 卸载后旧实例不再等结果、不结算：任务没有被取消，并回和回收由新实例的对账接手。
+      const lost = withReport({ job_id: jobId, status: 'monitor_failed',
+        error: disposed ? '插件实例已卸载（重载或退出），不再等待这个任务的结果；任务未被取消，工作区结算由新实例接手。' : errorText(error) });
       lost.next = nextStep(lost, undefined, undefined, cfg);
       return publish(lost);
     } finally {
@@ -6930,6 +6933,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const unverifiedLegacyInputs = slot => slot.input_isolation_version !== INPUT_ISOLATION_VERSION;
   const legacyInputMessage = '旧版槽位缺少输入记录，提交可能夹带原仓文件。已保留作业分支，需人工复核。';
   const BLOCKING_SLOT_STATUSES = new Set(['in_use', 'start_unconfirmed', 'verifying', 'conflict', 'merge_blocked', 'merge_error', 'retained']);
+  const OPERATOR_RELEASABLE_STATUSES = new Set(['merge_blocked', 'merge_error', 'retained']);
   const settlingJobWorktrees = new Map();
   let slotMutationSeq = 0;
   const slotSeqByKey = new Map();
@@ -8088,6 +8092,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         requireExpectedCommit: true,
         jobLinks: slot.links ?? [],
         ...slotMergeDeletionOpts(slot, jobValue),
+        signal: lifetime.signal,
       });
       if (res?.status === 'merged') {
         const slotSessionId = resolveSlotSessionId(slot) || jobValue?.context?.owner || null;
@@ -8639,6 +8644,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             };
           }
           const merged = await mergeSlotToTarget(cur, value).catch(error => ({ status: 'merge_error', message: error.message }));
+          // 卸载后这个实例写不了槽位状态，也不该报“并回出错”：槽位原样留着，由新实例对账时结算。
+          if (disposed) return { line: `插件实例已卸载，任务 ${jobId} 的工作区（${cur.path}，分支 ${cur.branch}）由新实例结算，本次回执不含并回结果。` };
 
           if (merged.status === 'merged' || merged.status === 'nothing') {
             const commit = value.worktree_commit || merged.commit || cur.commit;
@@ -9085,7 +9092,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           needRunningList = true;
         }
         if (s.status === 'retained' || isBrokenIdleSlot(s) ||
-            (['merge_blocked', 'merge_error'].includes(s.status) && isDotGitConfirmedMissing(s.path, currentRawFs()))) {
+            (['merge_blocked', 'merge_error'].includes(s.status) &&
+              (isDotGitConfirmedMissing(s.path, currentRawFs()) || isSlotDirConfirmedGone(s.path, currentRawFs())))) {
           needRunningList = true;
         }
       }
@@ -9132,6 +9140,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             pathMatchesSlot(j.context?.worktree_path, slotPath) ||
             pathMatchesSlot(j.context?.routing?.worktree_path, slotPath)
           ));
+      };
+
+      const operatorRemovedSlot = async (slot) => {
+        if (!isSlotDirConfirmedGone(slot.path, currentRawFs()) && !isDotGitConfirmedMissing(slot.path, currentRawFs())) return false;
+        if (Array.isArray(slot.verify_job_ids) && slot.verify_job_ids.length) return false;
+        if (slot.job_id) {
+          const st = jobStatusById.get(slot.job_id);
+          if (!st) return false;
+          if (st.error_kind !== 'unknown_job' && ((st.execution_status ?? st.status) === 'running' ||
+              !['completed', 'failed', 'cancelled'].includes(st.status) || isStartOutcomeUnknown(st))) return false;
+        }
+        if (!runnerRunningComplete || findRunningForSlot(slot.path, slot.owner, slot.job_id)) return false;
+        return isSlotWorktreeRemoved(slot.repo, slot.path, { fsOps: currentRawFs() });
       };
 
       const extractJobIntentMeta = (job) => {
@@ -9330,6 +9351,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             if (disposed) return;
             if (slot.status === 'conflict') continue;
             if (slot.status === 'idle' && !isBrokenIdleSlot(slot)) continue;
+            // 人工释放：不能自动并回的保留槽位，worktree 已被人用 `git worktree remove` 移除且作业已结束时，只删槽位记录。
+            // 不并回、不回收、不删作业分支，也不碰残留的联接骨架；in_use / verifying 槽位不走这里，目录丢了也不当成释放。
+            if (OPERATOR_RELEASABLE_STATUSES.has(slot.status) && !isSlotTouchedOrDispatching(slot) &&
+                await operatorRemovedSlot(slot) && canFinishRecycle(slot)) {
+              deleteJobSlotRecord(slot.repo, slot.slot_id);
+              // 目录已经不在时顺手收掉本实例的归属标记，槽位号才能再用。
+              if (!rawExistsSync(slot.path)) removeSlotOwnerMarker(slot.path, currentRawFs(), stateDirectory ?? '');
+              ctx.logger?.info?.(`[codex-conductor] 槽位 ${slot.slot_id}（${slot.path}，${slot.status}/${slot.retained_reason || ''}）的 worktree 已被人工移除，已删除槽位记录${slot.branch ? `，作业分支 ${slot.branch} 保留` : ''}。`);
+              continue;
+            }
             const slotOwn = checkSlotOwnership({
               slotPath: slot.path,
               slot,

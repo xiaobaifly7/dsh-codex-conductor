@@ -3851,6 +3851,44 @@ export function isDotGitConfirmedMissing(slotPath, fsOps = rawFs) {
   }
 }
 
+// 槽位目录明确不存在（lstat 返回 ENOENT）；EACCES/EBUSY 等瞬时错误一律不算。
+export function isSlotDirConfirmedGone(slotPath, fsOps = rawFs) {
+  if (!slotPath) return false;
+  try {
+    fsOps.lstatSync(slotPath);
+    return false;
+  } catch (error) {
+    return error?.code === 'ENOENT';
+  }
+}
+
+// 目录里只剩符号链接/联接和空目录（不跟随链接）；有任何普通文件或读不出来都返回 false。
+function onlyLinksLeft(dir, fsOps) {
+  try {
+    return fsOps.readdirSync(dir).every((name) => {
+      const st = fsOps.lstatSync(path.join(dir, name));
+      return st.isSymbolicLink() || (st.isDirectory() && onlyLinksLeft(path.join(dir, name), fsOps));
+    });
+  } catch {
+    return false;
+  }
+}
+
+// 人工释放判据：git 已不再登记这个 worktree（即 `git worktree remove` 之后的状态），并且槽位目录明确不存在，
+// 或者 .git 已缺失且只剩联接骨架（Windows 上 `git worktree remove --force` 删不掉目录联接，会把它们留下）。
+// 只是目录没了（误删、盘符掉线）时 git 登记还在，不算；目录里还有普通文件不算；git 查询失败也不算。
+export async function isSlotWorktreeRemoved(repo, slotPath, { fsOps = rawFs, _gitRun = gitRun } = {}) {
+  if (!repo || !slotPath) return false;
+  const gone = isSlotDirConfirmedGone(slotPath, fsOps);
+  if (!gone && !isDotGitConfirmedMissing(slotPath, fsOps)) return false;
+  const res = await _gitRun(repo, ['worktree', 'list', '--porcelain']);
+  if (res.code) return false;
+  const key = pathKey(resolveRealPath(slotPath, fsOps));
+  if (res.stdout.split(/\r?\n/).some(line =>
+    line.startsWith('worktree ') && pathKey(resolveRealPath(line.slice(9).trim(), fsOps)) === key)) return false;
+  return gone || onlyLinksLeft(slotPath, fsOps);
+}
+
 function createSlotHardlinkVerifier({ slotPath, _rawFs = rawFs }) {
   const rawRealFn = _rawFs.realpathSync?.native ?? _rawFs.realpathSync ?? rawRealpathSync.native ?? rawRealpathSync;
   let slotReal;
@@ -5658,6 +5696,7 @@ export async function mergeJobToIntent({
   sourceCommit = null,
   expectedCommit = undefined, requireExpectedCommit = false,
   jobLinks = [], scope = [], cwd = undefined, preservedUntracked = [], copyPaths, copyBaselines,
+  signal,
 }) {
   const intentRef = toFullHeadRef(intentBranch);
   if (!intentBranch || !intentRef) {
@@ -5813,6 +5852,8 @@ export async function mergeJobToIntent({
   }
   const isAncestor = ancRes.code === 0;
 
+  // 实例卸载后，已经开始的并回停在动目的分支和任务槽位之前，由新实例重做。
+  signal?.throwIfAborted();
   if (isAncestor) {
     const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, jobTip, intentHead]));
     if (upd.code !== 0) {
@@ -5848,6 +5889,7 @@ export async function mergeJobToIntent({
     'commit-tree', tree, '-p', intentHead, '-p', jobTip,
     '-m', `合并任务 ${jobId || jobBranch}（${jobBranch} -> ${intentBranch}）`,
   ])).trim();
+  signal?.throwIfAborted();
   const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, commit, intentHead]));
   if (upd.code !== 0) {
     return { status: 'blocked', reason: 'ref_update_failed', commit, message: upd.stderr || upd.stdout.trim() };

@@ -24,7 +24,7 @@ function fixture(merged) {
     section('  async function settleJobWorktree(', '  async function '),
     'settleJobWorktree',
   ].join('\n'), {
-    jobWorktreesFile: 'fixture', settlingJobWorktrees: new Map(), isStartOutcomeUnknown: () => false,
+    jobWorktreesFile: 'fixture', settlingJobWorktrees: new Map(), isStartOutcomeUnknown: () => false, disposed: false,
     findSlotByJob: () => slot, repoJobSlots: () => [slot], withRepoLock: (_repo, run) => run(),
     resolveSlotIntentTarget: () => ({}), isAutoResolveJob: () => false, retainedFilesChanged,
     saveJobSlot: row => Object.assign(slot, row), mergeSlotToTarget: async () => merged,
