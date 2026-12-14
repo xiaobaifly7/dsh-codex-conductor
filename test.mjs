@@ -4007,6 +4007,7 @@ test('the planner prompt file starts as a template and is injected as a system p
   assert.match(workflow, /job_ids: \["J2", "J3"\].*等任意一单完成/);
   assert.match(workflow, /用户叫停后不靠通知自动续跑/);
   assert.match(workflow, /任务名.*条目内容.*自己的话.*禁止.*复制作业号/);
+  assert.match(workflow, /自动对应仅适用于用户的回答。规划端调用 codex_review、codex_status 等工具时必须显式传入顶层 job_id/);
   writeFileSync(file, '用户确认每行写一项，区分“确认接受 JOB 第 1 条未满足”和“确认 JOB 第 1 条已满足”。将 JOB 换成完整作业号。\n保留自定义指引');
   assert.doesNotMatch(sections[0].text(), /用户确认每行写一项|换成完整作业号/);
   assert.match(sections[0].text(), /保留自定义指引/);
