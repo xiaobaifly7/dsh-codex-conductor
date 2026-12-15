@@ -101,9 +101,10 @@ const {
 const { PREDISPATCH_COUNTERS, readCloseoutStats, closeoutStatsReads } = await import(new URL(`./closeout-stats.mjs${reloadQuery}`, import.meta.url));
 const { name, settings } = await import(new URL(`./settings.mjs${reloadQuery}`, import.meta.url));
 const {
-  productPaths, PLANNER_TEMPLATE, EXECUTOR_TEMPLATE, plannerPrompt, plannerSection, evidenceDirectory,
+  productPaths, PLANNER_TEMPLATE, PLANNER_GEMINI_FALLBACK, EXECUTOR_TEMPLATE, plannerPrompt, plannerSection, evidenceDirectory,
   taskScopePath, pathText, mentionsPath, verificationTask, confirmedPeerChanges, promptText, composePrompt,
 } = await import(new URL(`./task-prompts.mjs${reloadQuery}`, import.meta.url));
+Object.assign(PREDISPATCH_COUNTERS, DISPATCH_GATE_COUNTERS);
 const {
   hasUserReply, userReplyEvent, lastUserText, messageText, scopeApprovalMissing, validateRun, defaultEffort, EFFORT_REASONS, EFFORTS,
   catalogModels, userNamedModel,
@@ -1959,10 +1960,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const writing = !codeOnly || log.some(event =>
           (event.type === 'tool/call' && event.data?.name === 'gemini_write') ||
           (event.type === 'user/message' && /教程|课程|文档|写作|笔记|文章|章节|正文|教材|大纲|手册|指南|说明|撰写|稿件|报告|邮件|起草|gemini_write|readme|\.md\b|tutorial|documentation|course|chapter|obsidian|\b(?:report|email)\b/i.test(messageText(event))));
+        const gemini = cfg.defaultEngine === 'gemini' || (Boolean(cfg.gemini) && Date.now() < codexQuota);
         // 部署只切换插件目录，旧版提示文件仍可能保留逐行抄号的指令。只在注入时去掉这句。
-        const custom = plannerPrompt(plannerFile, { writing }).replace(
+        const custom = plannerPrompt(plannerFile, { writing, gemini }).replace(
           '用户确认每行写一项，区分“确认接受 JOB 第 1 条未满足”和“确认 JOB 第 1 条已满足”。将 JOB 换成完整作业号。', '');
-        return [PLANNER_WORKFLOW, CONFIRM_GUIDANCE, plannerSection([engineGuide(), custom].filter(Boolean).join('\n\n')),
+        const fallback = gemini && (!/只留证[、，,\s]*不转述/.test(custom) || !/流外投递/.test(custom)) ? PLANNER_GEMINI_FALLBACK : '';
+        return [PLANNER_WORKFLOW, CONFIRM_GUIDANCE, plannerSection([engineGuide(), custom, fallback].filter(Boolean).join('\n\n')),
           cfg.verifyPaused && PAUSED_GUIDANCE].filter(Boolean).join('\n\n');
       } });
     plannerInjected = Boolean(ctx.get?.('systemPrompt'));

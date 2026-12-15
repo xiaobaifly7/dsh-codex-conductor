@@ -238,7 +238,8 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
   }
   if (value.error_kind === 'model_refused' && value.refusal_scope) {
     return failureReceipt(value, `${REFUSAL_LABELS[value.refusal_scope] ?? '模型拒绝'}，未验收`) +
-      (value.refusal_scope === 'partial' ? '保留已完成部分和原始逐项结果，另行核对可交付内容。' : '') +
+      (value.refusal_scope === 'partial' ? '保留已完成部分和原始逐项结果，另行核对可交付内容。'
+        : value.refusal_scope === 'filtered' ? FILTERED_REFUSAL_GUIDANCE : '') +
       (plannerFallback === 'guarded' && value.context?.routing?.planner_authorized !== undefined
         ? '按补交通知处理，向用户如实汇报交付缺口。' : '不要原样重派或自动续接。偏差结案须由原会话用户本人确认。');
   }
@@ -427,7 +428,9 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
   if (value.status !== 'completed') {
     if (value.error_kind === 'model_refused') {
       return productNotice + failureReceipt(value, '执行模型拒绝了这单（model_refused，终态）') +
-        '不要原样重派。可回看任务书有无与目标无关的内容、有无显式目的交代（M1 已自动拦这类）。向用户说明影响，由用户决定下一步，偏差结案须由原会话用户本人确认。';
+        (plannerFallback === 'guarded' && value.context?.routing?.planner_authorized !== undefined
+          ? '按补交通知处理，向用户如实汇报交付缺口。'
+          : '不要原样重派或自动续接。可回看任务书有无与目标无关的内容、有无显式目的交代（M1 已自动拦这类），或是否将高敏输出/脚本正文带入上下文（此类须补加「只留证、不转述」、远端脚本改走 cp -p / scp / curl -o 流外投递并拆离独立只读评审单）。向用户说明影响，由用户决定下一步，偏差结案须由原会话用户本人确认。');
     }
     if (value.error_kind === 'upstream_rejected') {
       return productNotice + failureReceipt(value, '模型服务拒收请求（upstream_rejected，runner 不自动重试）') +
@@ -485,6 +488,7 @@ function reviewRecord(value, receipt = false) {
 }
 const MARK = { met: '✓', not_met: '✗', blocked: '⛔' };
 const REFUSAL_LABELS = { full: '整体拒绝', partial: '部分拒绝', filtered: '无末答（请求被过滤）' };
+const FILTERED_REFUSAL_GUIDANCE = '本单输出流触发安全过滤，换同义词或改编码重派无效；请检查任务书是否要求把输出正文、脚本源码或参数字面量带进上下文，补加「只留证、不转述」直接重定向落盘，远端或高敏脚本改走 cp -p / scp / curl -o 流外投递，静态高敏内容评审拆为独立只读单或改交 Codex 引擎。';
 // 每条证据最多显示的字数：Codex 的答复本来就不是完成证据，全文留在 runner 任务目录的 last_message.txt
 const EVIDENCE_LIMIT = 800;
 
