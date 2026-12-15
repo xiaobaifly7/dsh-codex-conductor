@@ -228,9 +228,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const reply = lastUserText(log);
     return reply === cfg.autoResume.message ? '' : reply;
   };
+  const humanReply = event => isHumanUserEvent(event, { autoMessage: cfg.autoResume.message });
   const decisionReply = (log, job, owner) => {
     const event = userReplyEvent(log, job, owner, cfg.autoResume.message);
-    if (!isHumanUserEvent(event, { autoMessage: cfg.autoResume.message })) return;
+    if (!humanReply(event)) return;
     const at = event.at ?? event.time;
     if (Number.isFinite(at) && at <= job.finished_at * 1000) return;
     return event;
@@ -242,11 +243,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   ])).digest('hex');
   // 每个会话只保留最近一条回复的用途及确认对象，防止剩余任务减少后重新解释原话。
   const decisionBindings = store.decisionBindings ??= new Map();
-  function bindReply(owner, event, purpose, targets) {
+  const decisionFocus = store.decisionFocus ??= new Map();
+  function takeDecisionFocus(owner, log, event) {
+    const focus = decisionFocus.get(owner);
+    if (!focus) return;
+    // 用日志位置区分同毫秒的先后。取消或其他真人消息也会结束这次等待。
+    const first = log.slice(focus.from, log.lastIndexOf(event) + 1).find(humanReply);
+    if (!first) return;
+    decisionFocus.delete(owner);
+    const at = event.at ?? event.time;
+    if (first === event && Number.isFinite(at) && at >= focus.at) return focus.job_id;
+  }
+  function bindReply(owner, event, purpose, targets, log) {
     const identity = createHash('sha256').update(JSON.stringify([event.data.id, event.seq, event.at ?? event.time, messageText(event)])).digest('hex');
     let binding = decisionBindings.get(owner);
     if (binding?.identity !== identity) {
       binding = { identity, purpose, targets, jobs: new Map() };
+      if (purpose === 'review') binding.focusJobId = takeDecisionFocus(owner, log, event);
       decisionBindings.set(owner, binding);
     }
     if (binding.purpose === purpose) return binding;
@@ -282,12 +295,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       candidates.length = 0;
     }
     const ids = candidates.map(job => job.job_id).sort().join(',');
-    const binding = bindReply(owner, event, 'review', ids);
+    const binding = bindReply(owner, event, 'review', ids, log);
     if (!binding) return empty;
     const snapshot = decisionSnapshot(source);
     if (!binding.jobs.has(source.job_id)) binding.jobs.set(source.job_id, snapshot);
     if (binding.jobs.get(source.job_id) !== snapshot) return empty;
-    return { decisions: userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes), candidates };
+    const focusJobId = binding.focusJobId === source.job_id ? source.job_id : undefined;
+    return { decisions: userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes, focusJobId), candidates };
   }
   const confirmedDeviations = (deviations, decisions) => (deviations ?? []).every(
     item => decisions.get(`${item.kind}:${item.index}`) === 'open');
@@ -6592,6 +6606,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       Number.isFinite(result.verification?.time) && result.verification.time > previousTime && !unknownState(result);
     let ledger = {};
     if (appended && CLOSED.includes(review.status)) {
+      if (decisionFocus.get(owner)?.job_id === job_id) decisionFocus.delete(owner);
+      const binding = decisionBindings.get(owner);
+      if (binding?.focusJobId === job_id) delete binding.focusJobId;
       // 自标未满足的条目在 planner / off 级别下记成 met，单独计数，不混进有依据的 all_met。
       const flaggedMet = flaggedCriteria(source).some((f) => (f.row ? review.report_rows ?? [] : review.criteria)
         .some((c) => (f.row ? c?.row === f.row : c?.index === f.index) && c.status === 'met'));
@@ -6726,11 +6743,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         confirmedDeviations(review.accepted_deviations, decisions));
       const mayClose = confirmed || (plannerDecides && !review.accepted_deviations?.length && opened.length > 0 &&
         (ownerBlockerIds(source.structured?.blockers).length > 0 || opened.every(entry => entry.owner_only || entry.historical_gap)));
+      const requestConfirmation = () => decisionFocus.set(owner, { job_id: source.job_id, at: Date.now(), from: log.length });
       if (!prepared.openUnsupported && (review.accepted_deviations?.length || openAccepted(review)) && !mayClose) {
         const pending = reviewTargets(source).deviations.filter(item => !confirmedDeviations([item], decisions));
         const details = pending.map(item => `${item.kind === 'reported' ? '报告偏差' : '范围外改动'}第 ${item.index} 项「${item.text}」`);
         const message = `原会话尚未收到作业结束后的用户确认，未写入核验记录。任务「${decisionTitle(source)}」` +
           (details.length ? `待确认${details.join('、')}` : '仍有未满足项待确认') + `。${confirmationHint(candidates)}`;
+        requestConfirmation();
         throw new Error(cfg.actionableReceipts ? reviewRejection(job_id, source, { ...prepared, problems: [...prepared.problems, message] }, { owner, recent: recentRejections })
           : `codex_review: ${message}`);
       }
@@ -6758,7 +6777,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           }
         }
         if (prepared.unsupported) countCloseout(owner, 'rejected_unsupported');
-        if (prepared.openUnsupported) countCloseout(owner, 'rejected_open_unsupported');
+        if (prepared.openUnsupported) {
+          countCloseout(owner, 'rejected_open_unsupported');
+          requestConfirmation();
+        }
         const running = verification_id && prepared.unsupported && !prepared.openUnsupported ? `核验 ${verification_id} 正在跑，等它结束再记；` : '';
         throw new Error(reviewRejection(job_id, source, prepared, { owner, recent: recentRejections, candidates }) + (running ? `\n${running}` : ''));
       }

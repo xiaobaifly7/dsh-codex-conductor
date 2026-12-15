@@ -8029,6 +8029,157 @@ function finishedRound(source, job_id, acceptance, criteria, after, extra = {}) 
 const verifiedReview = ({ job_id, context }) => ({ job_id, status: 'verified',
   criteria: context.acceptance.map((_item, i) => ({ index: i + 1, status: 'met', evidence: '已核对' })) });
 
+function reviewFocusFixture(t, beforeWrite) {
+  const { source, make, state } = acceptedFixtureHarness(t);
+  let now = Math.ceil(source.finished_at + 60) * 1000;
+  t.mock.method(Date, 'now', () => now);
+  const acceptance = ['解析', '匹配', '执行', '记录', '回放'];
+  const criteria = acceptance.map(text => resultRow(text, text === '回放' ? 'not_met' : 'met'));
+  const jobs = ['J1', 'J2'].map(id => finishedRound(source, id, acceptance, criteria, source.finished_at,
+    { title: '执行器报告', criteria_counts: { met: 4, not_met: 1, blocked: 0 } }));
+  const item = '原验收第 5 条（原报告标 not_met）：回放';
+  const checks = jobs.map(job => finishedRound(source, `V-${job.job_id}`, [item], [resultRow(item, 'not_met')],
+    job.finished_at, { context: { owner: 'S1', verification_of: job.job_id, acceptance: [item] } }));
+  const rows = [...jobs, ...checks];
+  const h = make({ plannerAnswers: false, acceptOpenEvidence: 'strict', listResult: { jobs: rows },
+    reviewResult: async ([, id], { stdin }) => {
+      await beforeWrite?.(id);
+      const review = JSON.parse(stdin);
+      return { ...h.finals[id], verification_status: review.status, verification: { ...review, time: Date.now() / 1000 } };
+    } });
+  for (const job of rows) h.finals[job.job_id] = job;
+  const agent = agentAt('/work/币');
+  const review = id => {
+    const args = verifiedReview(h.finals[id]);
+    args.status = 'accepted_deviations';
+    args.criteria[4].status = 'not_met';
+    return h.tools.codex_review.execute(args, { agent });
+  };
+  const reply = (text, source = { kind: 'user' }) => agent.session.log.push({
+    type: 'user/message', time: ++now, data: { source, content: [{ type: 'text', text }] } });
+  const ledger = () => JSON.parse(readFileSync(path.join(state, 'accepted-open.json'), 'utf8'));
+  const expectPending = async id => {
+    now++;
+    await assert.rejects(review(id), /原会话尚未收到作业结束后的用户确认/);
+  };
+  return { h, agent, review, expectPending, reply, ledger, rows };
+}
+
+test('review focus: a fresh reply accepts only the fifth criterion of the last requested job', async t => {
+  const { expectPending, review, reply, ledger } = reviewFocusFixture(t);
+  await expectPending('J2');
+  await expectPending('J1');
+  reply('J2 第五条接受');
+  await expectPending('J1');
+  reply('第五条接受');
+  assert.equal((await review('J1')).verification_status, 'accepted_deviations');
+  assert.deepEqual(ledger().items.map(({ job_id, key, status, decided_by, support }) =>
+    [job_id, key, status, decided_by, support]), [['J1', '5', 'not_met', 'user', ['verification', 'user']]]);
+  await expectPending('J2');
+});
+
+test('review focus: an earlier reply and automated answers cannot authorize a review', async t => {
+  const { h, expectPending, reply } = reviewFocusFixture(t);
+  reply('第五条接受');
+  await expectPending('J1');
+  await expectPending('J1'); // 再次提交时已有聚焦，原话早于第一次拒绝。
+  for (const source of [{ kind: 'user-question-reply' }, { kind: 'user', via: 'codex-conductor-auto-resume' }]) {
+    reply('第五条接受', source);
+    await expectPending('J1');
+  }
+  assert.equal(h.calls.some(argv => argv[0] === 'review'), false);
+});
+
+test('review focus regression: same-millisecond retries cannot transfer a reply while the first write is pending', async t => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { expectPending, reply, review, ledger } = reviewFocusFixture(t, id => {
+    if (id === 'J1') {
+      started.resolve();
+      return release.promise;
+    }
+  });
+  await expectPending('J1');
+  reply('第五条接受');
+  const first = review('J1');
+  await Promise.race([started.promise, first]);
+  try {
+    await assert.rejects(review('J2'), /原会话尚未收到/);
+    await assert.rejects(review('J2'), /原会话尚未收到/);
+  } finally {
+    release.resolve();
+    await first;
+  }
+  assert.deepEqual(ledger().items.map(item => [item.job_id, item.key, item.decided_by]), [['J1', '5', 'user']]);
+  reply('第五条接受');
+  assert.equal((await review('J2')).verification_status, 'accepted_deviations');
+});
+
+for (const text of ['取消确认', '先看看报告']) {
+  test(`review focus regression: the next human message ends the wait even when it says ${text}`, async t => {
+    const { expectPending, reply, review, h } = reviewFocusFixture(t);
+    await expectPending('J1');
+    reply(text);
+    reply('第五条接受');
+    await expectPending('J1');
+    assert.equal(h.calls.some(argv => argv[0] === 'review'), false);
+    reply('自动代答', { kind: 'user-question-reply' });
+    reply('第五条接受');
+    assert.equal((await review('J1')).verification_status, 'accepted_deviations');
+  });
+}
+
+for (const closed of [true, false]) {
+  test(`review focus regression: a ${closed ? 'closed' : 'superseded'} job loses eligibility before the reply`, async t => {
+    const { h, rows, expectPending, reply } = reviewFocusFixture(t);
+    await expectPending('J1');
+    if (closed) h.finals.J1.verification_status = 'verified';
+    const third = { ...h.finals.J2, job_id: 'J3', parent_job_id: closed ? null : 'J1' };
+    rows.push(third);
+    reply('第五条接受');
+    await expectPending('J1');
+    assert.equal(h.calls.some(argv => argv[0] === 'review'), false);
+  });
+}
+
+test('review focus regression: successful closeout clears focus even if the runner still lists the job as pending', async t => {
+  const { expectPending, reply, review, h } = reviewFocusFixture(t);
+  await expectPending('J1');
+  reply('第五条接受');
+  await review('J1');
+  await expectPending('J1');
+  assert.equal(h.calls.filter(argv => argv[0] === 'review').length, 1);
+});
+
+test('review focus regression: a strict evidence rejection redirects the next reply to that job', async t => {
+  const { h, expectPending, review, reply, ledger } = reviewFocusFixture(t);
+  h.finals['V-J2'].execution_status = 'failed';
+  await expectPending('J1');
+  await assert.rejects(review('J2'), /接受它未满足需要依据.*作业结束后用户的确认/);
+  reply('第五条接受');
+  await expectPending('J1');
+  assert.equal((await review('J2')).verification_status, 'accepted_deviations');
+  assert.deepEqual(ledger().items.map(item => [item.job_id, item.key, item.decided_by]), [['J2', '5', 'user']]);
+});
+
+test('review focus: update_goal still needs explicit consent for each job with a fifth criterion', async t => {
+  const { h, agent, expectPending, review, reply, ledger } = reviewFocusFixture(t);
+  await expectPending('J1');
+  reply('J1 第五条接受\nJ2 第五条接受');
+  await review('J1');
+  await review('J2');
+  const goal = () => h.handlers['tools/execute']({ name: 'update_goal', agent,
+    arguments: { action: 'complete', acknowledge_open_items: true } }, async () => ({ value: 'completed' }));
+  for (const text of ['第五条接受', 'J1 第五条接受', '第五条接受\nJ2 第五条接受']) {
+    reply(text);
+    assert.match((await goal()).error.message, /2 项.*J1.*J2.*由用户确认这些未完成项/);
+  }
+  assert.deepEqual(ledger().completions, []);
+  reply('J1 第五条接受\nJ2 第五条接受');
+  assert.equal((await goal()).value, 'completed');
+  assert.deepEqual(ledger().completions[0].job_ids, ['J1', 'J2']);
+});
+
 function decisionFixture(t, kind = 'task_conflict') {
   const { source, make, state } = acceptedFixtureHarness(t);
   const acceptance = Array.from({ length: 9 }, (_, i) => `验收项目 ${i + 1}`);
@@ -9082,6 +9233,35 @@ function autoVerifyFixture(t) {
 }
 
 const settleAutoVerify = async () => { for (let i = 0; i < 12; i++) await tick(); };
+
+test('review focus: auto verification and review skeletons apply a fresh decision only to the focused job', async t => {
+  const f = autoVerifyFixture(t);
+  const h = f.load({ autoVerify: { mode: 'flagged', riskTier: true }, plannerAnswers: false,
+    startResult: (_, { stdin }) => ({ job_id: `V-${JSON.parse(stdin).context.verification_of}`, status: 'running' }) });
+  await settleAutoVerify();
+  const agent = agentAt('/work/original');
+  const report = { summary: '核对结果', criteria: [resultRow('格式', 'met')], files_changed: [], unresolved: [], blockers: [] };
+  for (const id of ['J1', 'J2']) {
+    h.finals[id] = f.completed(id, { structured: { ...report, deviations: ['交付格式有变化'] },
+      criteria_counts: { met: 1, not_met: 0, blocked: 0 }, files_changed: [] }, { acceptance: ['格式'] });
+  }
+  const review = { ...verifiedReview(h.finals.J1), status: 'accepted_deviations',
+    accepted_deviations: [{ kind: 'reported', index: 1, evidence: '已核对格式' }] };
+  const at = Date.now();
+  t.mock.method(Date, 'now', () => at);
+  await assert.rejects(h.tools.codex_review.execute(review, { agent }), /原会话尚未收到/);
+  agent.session.log.push({ type: 'user/message', at,
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '接受偏差第一条' }] } });
+  for (const id of ['J2', 'J1']) {
+    const value = await queryStatus(h, id, agent);
+    assert.match(value.next, id === 'J1' ? /也可以现在就记 codex_review J1/ : /核验结束后再按结论记 codex_review J2/);
+    const check = `V-${id}`;
+    h.finals[check] = f.completed(check, { structured: { ...report, deviations: [] } },
+      { write: false, verification_of: id, acceptance: ['格式'] });
+    const receipt = await queryStatus(h, check, agent);
+    assert.match(receipt.next, id === 'J1' ? /当前可用 status：verified、needs_changes、accepted_deviations/ : /偏差 reported#1 待原会话用户确认/);
+  }
+});
 
 for (const limit of [3, 5]) test(`admission: cancelled checks cannot hide the ${limit}-verification limit`, async t => {
   const fixture = autoVerifyFixture(t);
