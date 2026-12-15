@@ -27,7 +27,7 @@ const MCP_WRITE = new RegExp('(^|_)(write|edit|replace|insert|delete|remove|rena
   '(^|_)git_(commit|reset|checkout|push|pull|add|merge|rebase|stash|clean|revert|restore|rm|mv|cherry_pick)(_|$)|' +
   '(^|_)(run|start|spawn)_(command|cmd|script|code|process|shell|terminal)(_|$)|(^|_)send_(terminal_)?keys(_|$)|' +
   '^(shell|bash|sh|pwsh|powershell|cmd|terminal|seep_r2_cmd)$');
-const mcpAction = (tool) => tool.slice(tool.lastIndexOf('__') + 2)
+const toolAction = (tool) => tool.split('__').at(-1)
   .replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/-/g, '_').toLowerCase();
 // shell 类工具只放行只读命令；这些参数一出现就拒绝
 const SHELL_ARGS = ['env', 'stdin', 'asRoot', 'allowDangerous', 'script_path'];
@@ -39,6 +39,53 @@ const READ_TOOL = /^(?:ops_)?(?:read|read_file|read_files|read_many_files|read_m
 const OBSIDIAN_READS = ['obsidian_read', 'obsidian_search', 'obsidian_frontmatter'];
 // 白名单模式下另外认识的只读入口：目录列表、引用查询、Seep 的结构化查询。
 const KNOWN_ACTIONS = new Set(['glob', 'ops_glob', 'obsidian_list', ...OBSIDIAN_READS, 'find_referencing_symbols', 'seep_r2_info', 'seep_status']);
+const CONDUCTOR_TOOLS = new Set(['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel',
+  'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_model', 'codex_offset_check',
+  'codex_worktree', 'codex_purpose', 'codex_intent', 'codex_derive_session', 'codex_conversations', 'codex_watch',
+  'codex_runtime', 'codex_dag', 'codex_planner_fallback']);
+const DYNAMIC_TOOL = /^(?:dev_)?(?:stage|(?:register|install|load|replace|promote|invoke|create)_(?:tool|plugin)|(?:tool|plugin)_(?:register|install|load|replace|promote|invoke|create)|elevate|sudo)(?:_|$)/;
+
+// 注册表只用于核对。可信引用来自本插件注册前的函数或宿主策略持有的原生实现。
+export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTools) {
+  if (cfg.plannerFallback !== 'guarded') return;
+  const pinned = new Map(registered);
+  for (const name of ['tool_call', 'read', 'glob', 'grep',
+    'ask_user_question', 'get_goal', 'update_goal', 'job_output', 'job_list', 'todo_write', 'tool_search', 'tool_describe']) {
+    const execute = trustedTools?.get?.(name);
+    if (typeof execute === 'function') pinned.set(name, execute);
+  }
+  cfg.plannerToolAllowed = name => pinned.has(name) && pinned.get(name) === tools.get?.(name)?.execute;
+}
+
+const restrictedTarget = name => toolAction(name) === 'dev_stage_call' ||
+  (name.toLowerCase().startsWith('codex_') && !CONDUCTOR_TOOLS.has(name.toLowerCase()));
+const parsed = value => typeof value === 'string' ? JSON.parse(value) : value;
+
+// 未接手时仍按宿主原有顺序审查每个子调用，仅提前挡住受限入口。
+function restrictedProxy(args) {
+  try {
+    let child = parsed(args);
+    while (typeof child?.name === 'string' && child.name.toLowerCase() === 'tool_call') child = parsed(child.arguments);
+    return typeof child?.name === 'string' && (restrictedTarget(child.name) ||
+      (child.name.toLowerCase() === 'update_goal' && parsed(child.arguments)?.action === 'complete'));
+  } catch {
+    return false;
+  }
+}
+
+// DSH 既可能在 tool_call 中传对象，也可能传序列化的 JSON。产品读取和执行护栏核对同一个目标。
+function expandedCall(exec) {
+  const child = parsed(exec.arguments);
+  if (typeof child?.name !== 'string' || !child.name || ['tool_call', 'codex_planner_fallback'].includes(child.name.toLowerCase()) ||
+      Object.keys(child).some(key => !['name', 'arguments'].includes(key))) {
+    throw new Error('工具代理未展开或需要直接调用');
+  }
+  const args = parsed(child.arguments);
+  if (child.name.toLowerCase() === 'update_goal' && args?.action === 'complete') {
+    throw new Error('目标完成须直接调用 update_goal');
+  }
+  return { ...exec, name: child.name, arguments: args };
+}
 
 function matchesTool(lower, patterns) {
   return (patterns ?? []).some((entry) => {
@@ -51,7 +98,7 @@ function matchesTool(lower, patterns) {
 export function knownTool(name, cfg = {}) {
   const lower = String(name ?? '').toLowerCase();
   const operation = lower.split('__').at(-1).replace(/^wsl-/, '');
-  return lower.startsWith('codex_') || (lower === 'gemini_write' && Boolean(cfg.gemini)) || lower === 'tool_call' ||
+  return CONDUCTOR_TOOLS.has(lower) || (lower === 'gemini_write' && Boolean(cfg.gemini)) || lower === 'tool_call' ||
     Object.hasOwn(SHELL_TOOLS, lower) || KNOWN_ACTIONS.has(operation) || SEARCH_TOOL.test(operation) || READ_TOOL.test(operation) ||
     (lower.startsWith('mcp__') && matchesTool(lower, cfg.mcpWriteAllow)) || matchesTool(lower, cfg.allowTools);
 }
@@ -1130,6 +1177,7 @@ export function createProductReads(cfg, refresh, { now = Date.now, plannerFile =
   };
   // null 仅表示须由异步 tools/execute 等待恢复，不能直接作为宿主 guard 的返回值。
   const checkSync = (exec, cwd, directories = []) => {
+    if (cfg.plannerFallback === 'guarded' && String(exec?.name).toLowerCase() === 'tool_call') exec = expandedCall(exec);
     const owner = exec?.agent?.id;
     const state = owner ? stateFor(owner) : undefined;
     if (state) recoverGemini(state, exec);
@@ -1188,19 +1236,41 @@ export function createProductReads(cfg, refresh, { now = Date.now, plannerFile =
 export function decide(exec, cfg) {
   if (!inWorkspace(exec?.agent?.session?.header?.cwd, cfg.roots)) return undefined;
   const tool = String(exec?.name ?? '');
-  if (tool === 'gemini_write' && cfg.gemini) return undefined;
   const deny = (reason) => cfg.plannerReads === 'products' ? `[codex-conductor] ${PRODUCT_DENY_HINT}` :
     `[codex-conductor] 本工作区按「你规划 → Codex 执行 → 你验收」运行，${reason}。${HINT}` +
     (cfg.gemini ? '教程/文档正文可用 gemini_write，一章一章做。' : '');
   // 工具名不区分大小写：Write / WSL 与 write / wsl 是同一个入口。
   const lower = tool.toLowerCase();
+  const action = toolAction(tool);
+  const guarded = cfg.plannerFallback === 'guarded';
+  if (restrictedTarget(tool) || (guarded && DYNAMIC_TOOL.test(action))) {
+    return deny(`${tool} 可动态执行或注册工具，已拒绝`);
+  }
+  if (guarded && !cfg.plannerToolAllowed?.(tool)) {
+    return deny(`${tool} 未绑定到可信实现，已拒绝`);
+  }
+  if (guarded && lower === 'codex_runtime' && exec.arguments?.action === 'reload') {
+    return deny('受管规划端不能重载插件，已拒绝');
+  }
+  if (lower === 'codex_planner_fallback' && (!guarded || exec.parent)) {
+    return deny('补交工具只允许在 guarded 模式下直接调用，已拒绝');
+  }
+  if (tool === 'gemini_write' && cfg.gemini) return undefined;
   if (DENY_TOOLS.has(lower) || [...cfg.denyTools].some((name) => String(name).toLowerCase() === lower)) {
     // ops-ptc 预设只能经 run_code 调工具：说明派单为什么也被拒、该怎么办；products 模式下也不折叠成通用文案。
     if (lower === 'run_code' && /\b(?:codex_\w+|gemini_write)\b/.test(JSON.stringify(exec.arguments ?? ''))) return RUN_CODE_DENY;
     return deny(`${tool} 会直接改动文件或执行任意代码，已拒绝`);
   }
+  if (lower === 'tool_call') {
+    if (!guarded) return restrictedProxy(exec.arguments) ? deny('代理不能调用该受限工具，已拒绝') : undefined;
+    try {
+      return decide(expandedCall(exec), cfg);
+    } catch {
+      return deny('无法核对代理的真实调用，已拒绝');
+    }
+  }
   if (frontmatterWrite(exec)) return deny(`${tool} 请求修改 frontmatter，已拒绝`);
-  if (lower.startsWith('mcp__') && MCP_WRITE.test(mcpAction(tool)) && !matchesTool(lower, cfg.mcpWriteAllow)) {
+  if (lower.startsWith('mcp__') && MCP_WRITE.test(action) && !matchesTool(lower, cfg.mcpWriteAllow)) {
     return deny(`${tool} 会改动文件或执行命令，已拒绝`);
   }
   if (cfg.toolPolicy === 'allowlist' && !knownTool(tool, cfg)) {

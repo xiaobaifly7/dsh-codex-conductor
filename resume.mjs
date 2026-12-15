@@ -29,6 +29,31 @@ const isContinuationMessage = (message) => Boolean(message && (
 const isRestartInterruptedReason = (reason) =>
   reason?.kind === 'interrupted' || (reason?.kind === 'aborted' && ['disposed', 'parent'].includes(reason.reason?.kind));
 
+// goals.resume can start a round without appending a user message or a goal event first.
+const goalResumeOffsets = globalThis[Symbol.for('dsh-codex-conductor.goalResumeOffsets')] ??= new WeakMap();
+export function resumeGoal(goals, agent, goal) {
+  let offset;
+  try { offset = agent.session?.log?.length; } catch { /* The host can resume without a readable log. */ }
+  goalResumeOffsets.set(agent, offset ?? Infinity);
+  return goals.resume(agent, { id: goal.id, revision: goal.revision });
+}
+
+export function plannerOwnerEvent(agent) {
+  // A queued withdrawal can precede its user/message event in the session log.
+  if ([agent.inbox?.nextStep, agent.inbox?.nextTurn].some(queue => Array.isArray(queue) && queue.some(isUserAuthoredMessage))) return;
+  const log = agent.session.log;
+  if (goalResumeOffsets.get(agent) === Infinity) {
+    // Only messages appended after this first readable snapshot are known to be new.
+    goalResumeOffsets.set(agent, log.length);
+    return;
+  }
+  const index = log.findLastIndex(event =>
+    (event.type === 'user/message' && event.data?.source?.kind !== 'tool-jobs') ||
+    (event.type === 'goal/change' && event.data?.operation === 'resume') ||
+    (event.type === 'turn/end' && (isRestartInterruptedReason(event.data?.reason) || userStopped(event))));
+  if (index >= (goalResumeOffsets.get(agent) ?? 0) && log[index].type === 'user/message') return log[index];
+}
+
 function interruptedTurnInfo(events, currentTurn) {
   if (!Array.isArray(events) || !events.length) return { interrupted: false, endIdx: -1, turn: undefined, reason: undefined };
   let beforeIdx = events.length;
@@ -268,7 +293,7 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
       const goal = goals?.get(agent);
       if (goal?.phase === 'active' && goal.activation === 'disarmed' && goal.roundsStarted < goal.maxGoalRounds) {
         method = 'goal';
-        goals.resume(agent, { id: goal.id, revision: goal.revision });
+        resumeGoal(goals, agent, goal);
         return result('resumed', 'goal_resumed', method);
       }
     }
@@ -327,11 +352,10 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
           (goal.phase !== 'active' || goal.activation === 'disarmed') && goal.roundsStarted < goal.maxGoalRounds) {
         method = 'goal';
         // The native goal driver submits the next round; a user prompt here would duplicate it.
-        const reference = { id: goal.id, revision: goal.revision };
         if (reload) {
-          const failure = await reload.submit(goals.resume.bind(goals, agent, reference));
+          const failure = await reload.submit(() => resumeGoal(goals, agent, goal));
           if (failure) return result('skipped', failure, method);
-        } else goals.resume(agent, reference);
+        } else resumeGoal(goals, agent, goal);
         return result('resumed', 'goal_resumed', method);
       }
       // A rejected turn alone says nothing was cut short, so it never justifies sending a prompt.
@@ -674,6 +698,17 @@ export function registerResumeRequests({ ctx, directory, autoResume, retired, ar
   let pending = Promise.resolve();
   const controller = new AbortController();
   const warn = (error) => ctx.logger?.warn?.(`[codex-conductor] local request: ${error?.message ?? error}`);
+  // A live reply can establish the boundary before the first planner inspection.
+  ctx.on?.('session/event', (session, event) => {
+    if (stopped || event.type !== 'user/message' || !isUserAuthoredMessage(event.data)) return;
+    const agent = ctx.get('agents').get(session.id);
+    if (goalResumeOffsets.get(agent) !== Infinity) return;
+    try {
+      if (agent.session !== session) return;
+      const index = session.log.lastIndexOf(event);
+      if (index >= 0) goalResumeOffsets.set(agent, index);
+    } catch (error) { warn(error); }
+  });
   const reloadEnabled = autoResume?.enabled && autoResume.reloadDelaySeconds > 0;
   const rootFiber = autoResume?.enabled ? ctx.root.fiber : undefined;
   let snapshotTaken = false;

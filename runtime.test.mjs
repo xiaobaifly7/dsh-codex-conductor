@@ -10,12 +10,54 @@ import { deflateSync } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { settings } from './settings.mjs';
+import { checkEngine, runEngine } from './engines.mjs';
 import { runtimeIdentity, runtimeStatus, requestRuntimeReload, waitForRuntimeLoad, registerRuntimeTool,
   saveRuntimeSettings, validatePanelSettings, writeBackedUpFile } from './runtime.mjs';
 
 const runtimeUrl = new URL('./runtime.mjs', import.meta.url).href;
 const oldId = 'codex-conductor-runtime-5e86941';
 const windowsModule = 'file:///C:/Users/Example%20User/dsh-codex-conductor/index.mjs?v=literal-parameters-5e86941';
+
+test('planner fallback recognizes only configured modes and keeps planner outside public engine selection', async (t) => {
+  const warnings = [];
+  const logger = { warn: text => warnings.push(text) };
+  assert.equal(settings({}, logger).plannerFallback, 'off');
+  for (const plannerFallback of ['off', 'observe', 'guarded']) {
+    assert.equal(settings({ plannerFallback }, logger).plannerFallback, plannerFallback);
+  }
+  assert.deepEqual(warnings, []);
+  for (const plannerFallback of ['on', '', null, true]) {
+    assert.equal(settings({ plannerFallback }, logger).plannerFallback, 'off');
+    assert.match(warnings.pop(), /无效.*plannerFallback/);
+  }
+  assert.throws(() => checkEngine('planner'), /engine/);
+  assert.equal(runEngine({ engine: 'planner' }, { lockEngine: true, defaultEngine: 'gemini' }), 'gemini');
+  const { apply } = await import('./index.mjs');
+  const { root, loadedFile } = fixture(t);
+  const ctx = { tools: { register() {}, guard() {} }, on() {}, logger };
+  apply(ctx, { stateDir: root, plannerFallback: 'observe', autoVerify: 'off' },
+    () => assert.fail('observe cannot start a runner job'));
+  assert.equal(JSON.parse(readFileSync(loadedFile, 'utf8')).plannerFallback, 'observe');
+});
+
+test('plannerFallback off preserves the baseline load record and ordinary Gemini report notes', async t => {
+  const { apply } = await import('./index.mjs');
+  const { withReport } = await import('./receipts.mjs');
+  const { root, loadedFile } = fixture(t);
+  const tools = new Map();
+  const ctx = { tools: { register(tool) { tools.set(tool.name, tool); }, guard() {} }, on() {}, logger: { info() {} } };
+  apply(ctx, { stateDir: root, plannerFallback: 'off', autoVerify: 'off' });
+  assert.doesNotMatch(tools.get('codex_review').description, /补交/);
+  const loaded = JSON.parse(readFileSync(loadedFile, 'utf8'));
+  const task_options = { engine: 'gemini' };
+  assert.deepEqual([Object.hasOwn(loaded, 'plannerFallback'), loaded.tools.includes('codex_planner_fallback'),
+    fs.existsSync(path.join(root, 'refusal-confirmation-since.json')),
+    withReport({ status: 'failed', error_kind: 'schema_invalid', task_options }).report_note,
+    withReport({ status: 'completed', structured: [], task_options }).report_note],
+  [false, false, false, 'Codex 没按 JSON 格式逐条汇报，核验时以 final_message 和实际文件为准。',
+    'Codex 汇报字段格式不正确，核验时以 final_message 和实际文件为准。']);
+});
 
 function fixture(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'conductor-runtime-test-'));

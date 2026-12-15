@@ -29,6 +29,99 @@ function harness({ directory = stateDir(), config = {}, run, jobs, subagents } =
   return { tools, commands, handlers, agents, directory, warnings };
 }
 
+async function completeGoal(h, who) {
+  const exec = { name: 'update_goal', arguments: { action: 'complete', acknowledge_open_items: true }, agent: who };
+  let next = async () => 'called';
+  for (const hook of [...h.handlers['tools/execute']].reverse()) {
+    const following = next;
+    next = () => hook(exec, following);
+  }
+  return next();
+}
+
+test('plannerFallback off keeps stale downstream checks inside the original closeout window', async () => {
+  const directory = stateDir();
+  fs.writeFileSync(path.join(directory, 'closeout-since.json'), JSON.stringify({ since: 100 }));
+  const who = agent('S');
+  who.session.log.push({ type: 'tool/call', time: 101000, data: { name: 'codex_run' } });
+  const job = (job_id, started_at, status, extra = {}) => ({
+    job_id, started_at, finished_at: started_at + 1, status: 'completed', execution_status: 'completed',
+    context: { owner: 'S', write: true }, verification_status: status, verification: { status, time: started_at + 2 }, ...extra,
+  });
+  const jobs = [job('A', 1, 'needs_changes'), job('B', 3, 'verified', { context: { owner: 'S', speculative_on: ['A'] } }),
+    job('A2', 6, 'verified', { parent_job_id: 'A' }), job('N', 101, 'accepted_deviations')];
+  const windows = [];
+  const h = harness({ directory, config: { workspaces: ['*'], plannerFallback: 'off', closeoutGuard: true },
+    run: async (_cfg, argv) => {
+      const window = argv.indexOf('--started-between');
+      const since = Number(argv[window + 1]);
+      const until = Number(argv[window + 2]);
+      windows.push(since);
+      const matches = jobs.filter(row => row.started_at >= since && row.started_at <= until);
+      return { status: 'completed', jobs: matches, total: matches.length };
+    } });
+  assert.equal(await completeGoal(h, who), 'called');
+  assert.deepEqual(windows, [100]);
+  who.session.log.unshift({ type: 'tool/call', time: 1000, data: { name: 'codex_run' } });
+  jobs.push(job('REFUSED', 9, 'unreviewed', { status: 'failed', execution_status: 'failed', error_kind: 'model_refused' }));
+  assert.match((await completeGoal(h, who)).error?.message ?? '', /REFUSED.*本人/);
+});
+
+test('plannerFallback off skips runner lookups in unused managed sessions', async () => {
+  let queries = 0;
+  const h = harness({ config: { workspaces: ['*'], plannerFallback: 'off', closeoutGuard: true },
+    run: async () => { queries++; throw new Error('runner unavailable'); } });
+  assert.equal(await completeGoal(h, agent('S')), 'called');
+  assert.equal(queries, 0);
+});
+
+for (const lookup of ['current', 'earlier']) {
+  test(`plannerFallback off allows ordinary goal completion when the ${lookup} list fails`, async () => {
+    const directory = stateDir();
+    fs.writeFileSync(path.join(directory, 'closeout-since.json'), JSON.stringify({ since: 100 }));
+    const who = agent('S');
+    who.session.log.push({ type: 'tool/call', time: 101000, data: { name: 'codex_run' } });
+    if (lookup === 'earlier') who.session.log.unshift({ type: 'tool/call', time: 1000, data: { name: 'codex_run' } });
+    const job = { job_id: 'N', started_at: 101, finished_at: 102, status: 'completed', execution_status: 'completed',
+      context: { owner: 'S', write: true }, verification_status: 'verified', verification: { status: 'verified', time: 103 } };
+    const windows = [];
+    const h = harness({ directory, config: { workspaces: ['*'], plannerFallback: 'off', closeoutGuard: true },
+      run: async (_cfg, argv) => {
+        const since = Number(argv[argv.indexOf('--started-between') + 1]);
+        windows.push(since);
+        if (lookup === 'current' || since === 0) throw new Error('runner unavailable');
+        return { status: 'completed', jobs: [job], total: 1 };
+      } });
+    assert.equal(await completeGoal(h, who), 'called');
+    assert.deepEqual(windows, lookup === 'current' ? [100] : [100, 0]);
+    if (lookup === 'earlier') {
+      Object.assign(job, { status: 'failed', execution_status: 'failed', error_kind: 'model_refused', verification_status: 'unreviewed' });
+      assert.match((await completeGoal(h, who)).error?.message ?? '', /N.*本人/);
+    }
+  });
+}
+
+test('plannerFallback goal still checks a missing-report refusal and a passing replacement after restart', async () => {
+  const context = { owner: 'S', write: true };
+  const jobs = [
+    { job_id: 'J1', status: 'failed', error_kind: 'model_refused', context, report_status: 'missing', verification_status: 'unreviewed' },
+    { job_id: 'J2', status: 'completed', context, parent_job_id: 'J1', verification_status: 'verified' },
+  ];
+  const h = harness({ config: { workspaces: ['*'], plannerAnswers: true, ownerDecisions: 'planner' },
+    run: async () => ({ status: 'completed', jobs, total: jobs.length }) });
+  const who = agent('S');
+  who.session.log.push({ type: 'tool/call', data: { name: 'codex_run' } });
+  const complete = () => completeGoal(h, who);
+  assert.match((await complete()).error?.message ?? '', /J1.*本人/);
+  jobs[0].verification_status = 'accepted_deviations';
+  jobs[0].verification = { time: Date.now() / 1000 + 1, reviewer: 'S', confirmed: true };
+  assert.match((await complete()).error?.message ?? '', /J1.*本人/);
+  jobs[0].verification.time = Date.now() / 1000 - 600;
+  assert.equal(await complete(), 'called', 'previously closed historical jobs stay closed');
+  jobs[1].context = { ...context, planner_parent_job_id: 'J1', supersedes_job_id: 'J1' };
+  assert.match((await complete()).error?.message ?? '', /J2.*核验|J1.*本人/);
+});
+
 test('agy_ask shares a rolling hour across descendants, direct mode and reloads', async (context) => {
   const directory = stateDir();
   const lead = agent('lead'), child = agent('child'), nested = agent('nested'), other = agent('other');

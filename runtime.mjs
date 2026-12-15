@@ -501,7 +501,8 @@ export async function waitForRuntimeLoad({ loadedFile, expectedModule, timeoutMs
 const IDLE_WAIT_MS = 10 * 60 * 1000;
 const IDLE_TIMEOUT = '等待空闲已超过 10 分钟，未请求重载；请重新保存设置、重新请求等空闲，或确认立即生效。';
 
-export function registerRuntimeTool({ ctx, conductor, moduleUrl, loadedIdentity, profileFile, loadedFile, activeDispatches, dispatchGeneration }) {
+export function registerRuntimeTool({ ctx, conductor, moduleUrl, loadedIdentity, profileFile, loadedFile, activeDispatches, dispatchGeneration,
+  register = tool => ctx.tools.register(tool) }) {
   const pendingFile = loadedFile ? path.join(path.dirname(loadedFile), 'pending-settings.json') : '';
   let pendingController;
   let disposed = false;
@@ -829,6 +830,6 @@ export function registerRuntimeTool({ ctx, conductor, moduleUrl, loadedIdentity,
       }
     },
   };
-  ctx.tools.register(tool);
+  register(tool);
   return tool;
 }

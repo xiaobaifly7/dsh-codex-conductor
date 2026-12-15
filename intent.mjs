@@ -1400,7 +1400,9 @@ export function createAutoResolveStore(stateDirectory, { logger } = {}) {
 }
 
 function parentJobIdOf(job) {
-  return job?.parent_job_id
+  return job?.context?.routing?.planner_parent_job_id
+    ?? job?.context?.planner_parent_job_id
+    ?? job?.parent_job_id
     ?? job?.context?.continuation?.parent_job_id
     ?? job?.context?.fallback_of
     ?? job?.context?.routing?.supersedes_job_id
@@ -1744,6 +1746,12 @@ export function computeIntentState(intent, facts = {}) {
     return attachWarnings({ state: 'waiting_user', state_label: INTENT_STATE_LABELS.waiting_user, reason, job_counts });
   }
 
+  // 通过的后代不能替原拒答结案。失败仍未得到修复时保留原有的槽位和返工提示。
+  if (!hasUnsupersededFailure && !runningExecCount && !verifyingCount) {
+    const refusal = execJobs.find(job => job.error_kind === 'model_refused' && !PASSING_VERIFICATION.has(job.verification_status));
+    if (refusal) return attachWarnings({ state: 'waiting_user', state_label: INTENT_STATE_LABELS.waiting_user,
+      reason: `任务 ${refusal.job_id} 原拒答待用户本人确认`, job_counts });
+  }
   const hasKnownActivity = runningExecCount || verifyingCount || activeMergeIssues.length || plannerPending || hasAutoResolveResolving;
   const hasUnknownJob = jobs.some(job =>
     !['running', 'completed', 'failed', 'cancelled'].includes(jobExecStatus(job)) ||

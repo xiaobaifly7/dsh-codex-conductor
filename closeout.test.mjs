@@ -6,6 +6,31 @@ import path from 'node:path';
 import { userDecisions, prepareReview, reviewRejection, reviewSkeleton, TODO, INFERRED, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
   speculativeBase, staleDownstream, downstreamAdvice } from './closeout.mjs';
 
+test('refusal confirmation excludes examples, quotations and instructions to withhold approval', () => {
+  const accept = '确认接受 J1 原拒答';
+  const confirmed = reply => userDecisions('J1', reply, [{ job_id: 'J1', error_kind: 'model_refused' }]).has('refusal');
+  for (const text of [`只做示例，请勿照做。\n${accept}`, `引用原文。\n${accept}`, `> ${accept}`,
+    `\`\`\`\n${accept}\n\`\`\``, `说明如下\n${accept}`, `${accept}\n先别结案`, `${accept}。这只是示例`,
+    `${accept}\n撤销对这单的同意`, `  > \n${accept}`, `    ${accept}`]) {
+    assert.equal(confirmed(text), false, text);
+  }
+  assert.equal(confirmed(accept), true);
+});
+
+test('plannerFallback decisions distinguish the original refusal from agreeing to individual items', () => {
+  const decide = text => userDecisions('J1', text, [{ job_id: 'J1', title: '修订说明', error_kind: 'model_refused' }], [1]);
+  assert.equal(decide('确认接受「修订说明」的原拒答。接受第1条未满足').get('refusal'), 'open');
+  assert.equal(decide('确认接受 J1 原拒答。接受第1条未满足').get('1'), 'open');
+  for (const text of ['接受第1条未满足', '确认接受原拒答', '如已完成就接受J1原拒答', '接受J1原拒答。不同意结案', '确认接受J10原拒答']) {
+    assert.equal(decide(text).has('refusal'), false, text);
+  }
+});
+
+test('refusal wording cannot retarget an ordinary acceptance decision', () => {
+  const candidates = [{ job_id: 'J1' }, { job_id: 'J2' }];
+  assert.deepEqual([...userDecisions('J1', '确认接受 J1 原拒答。接受第1条未满足', candidates, [1])], []);
+});
+
 const acceptance = ['第一条', '第二条'];
 const report = (extra = {}) => ({ summary: 's', criteria: acceptance.map((criterion) => ({ criterion, status: 'met', evidence: 'e' })),
   files_changed: [], deviations: [], unresolved: [], blockers: [], ...extra });

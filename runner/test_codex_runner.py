@@ -5982,6 +5982,48 @@ class RunnerTests(unittest.TestCase):
         return {"status": "verified", "criteria": [{"index": 1, "status": "met", "evidence": "independently checked"}],
                 "notes": "checked", "accepted_deviations": [], **fields}
 
+    def signed_request(self, action, payload):
+        import hmac
+        import uuid
+
+        directory = Path(self.env["CODEX_RUNNER_HOME"]) / "host-grants"
+        directory.mkdir(exist_ok=True, mode=0o700)
+        grant_id = str(uuid.uuid4())
+        key = os.urandom(32)
+        (directory / grant_id).write_bytes(key)
+        expires = int(time.time() * 1000) + 120000
+        body = {k: v for k, v in payload.items() if k != "host_grant"}
+        text = json.dumps([action, expires, body], ensure_ascii=False, separators=(",", ":"))
+        mac = hmac.digest(key, text.encode(), "sha256").hex()
+        return {**body, "host_grant": dict(id=grant_id, expires=expires, mac=mac)}
+
+    def test_refusal_requires_host_confirmation_even_for_empty_deviations(self):
+        import codex_runner
+
+        self.stored_job("refused", {"status": "failed", "error_kind": "model_refused"}, context=self.sample_context())
+        review = self.sample_review(status="accepted_deviations")
+        for fields in ({}, {"confirmed": True}, {"owner_confirmation": True}):
+            with self.subTest(fields=fields):
+                result = self.submit_review("refused", {**review, **fields}, "owner-a")
+                self.assertEqual(result.get("error_kind"), "bad_arguments", result)
+        pending = self.sample_review(status="needs_changes", blockers=[self.blocker()])
+        job = self.submit_review("refused", pending)
+        self.assertEqual(job["verification_status"], "needs_changes")
+        proof = dict(owner="owner-a", job_id="refused", event_at=time.time(), event_id="f" * 64,
+                     snapshot=codex_runner.refusal_snapshot(job))
+        for wrong in ({"owner": "other"}, {"job_id": "other"}, {"event_at": job["finished_at"]}, {"snapshot": "0" * 64}):
+            invalid = self.signed_request("review", {**review, "owner_confirmation": {**proof, **wrong}})
+            self.assertEqual(self.submit_review("refused", invalid, "owner-a")["error_kind"], "bad_arguments")
+        accepted = {**review, "owner_confirmation": proof}
+        self.assertEqual(self.submit_review("refused", accepted, "owner-a")["error_kind"], "bad_arguments")
+        self.assertEqual(self.control("status", "refused")["verification_status"], "needs_changes")
+        accepted = self.signed_request("review", accepted)
+        forged = {**accepted, "owner_confirmation": {**proof, "event_id": "1" * 64}}
+        self.assertEqual(self.submit_review("refused", forged, "owner-a")["error_kind"], "bad_arguments")
+        self.assertEqual(self.submit_review("refused", {**accepted, "notes": "changed"}, "owner-a")["error_kind"], "bad_arguments")
+        self.assertEqual(self.submit_review("refused", accepted, "owner-a")["verification_status"], "accepted_deviations")
+        self.assertEqual(self.submit_review("refused", accepted, "owner-a")["error_kind"], "bad_arguments")
+
     def blocker(self, kind="user_input", **fields):
         return {"id": "b1", "kind": kind, "message": "A decision is needed", "question": "Which option?",
                 "resolution": "", **fields}
@@ -7452,6 +7494,17 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(last["next_offset"])
         for extra in (("--limit", "5001"), ("--offset", "-1")):
             self.assertEqual(self.control("list", *extra)["error_kind"], "bad_arguments")
+
+    def test_list_flags_only_older_deliveries_needing_independent_review(self):
+        for owner, refused in (("owner-a", True), ("owner-b", False)):
+            old = self.stored_job(f"old-{owner}", {"status": "failed", "error_kind": "model_refused" if refused else "timeout"},
+                                  context=self.sample_context(owner))
+            for name in ("args.json", "result.json"):
+                os.utime(old / name, (100, 100))
+            self.stored_job(f"new-{owner}", {"status": "completed"}, context=self.sample_context(owner))
+            page = self.control("list", "--owner", owner, "--limit", "1")
+            self.assertEqual(page["jobs"][0]["job_id"], f"new-{owner}")
+            self.assertEqual("older_delivery_review" in page, refused)
 
     def test_list_and_summary_also_owner_adds_handed_over_sessions(self):
         for job_id, owner in (("mine", "owner-b"), ("predecessor", "owner-a"), ("unrelated", "owner-c")):
@@ -9371,6 +9424,306 @@ class RunnerTests(unittest.TestCase):
             git("add", "-A")
             git("commit", "-q", "-m", "base")
         return root, sub, git
+
+    def planner_fixture(self, name="parent", refused=False, *, sign=True):
+        repo, _, git = self.git_repo(name)
+        slot = Path(self.tmp.name) / f"{name}-slot"
+        old = Path(self.tmp.name) / f"{name}-old"
+        base = git("rev-parse", "HEAD").strip()
+        git("branch", "intent/test", base)
+        git("worktree", "add", "-q", "-b", "job/test/12345678", str(slot), base)
+        names = ["sub/a.txt", "sub/b.txt"]
+        shared = dict(worktree_repo=str(repo), worktree_base=base, worktree_conv_branch="conv/test",
+                      worktree_intent_branch="intent/test", intent_id="test", worktree_lock_base=str(repo))
+        context = {**self.sample_context(), "routing": {**shared, "worktree_path": str(old),
+                   "worktree_branch": "job/test/00000000", "worktree_job_id": "j-00000000",
+                   "planner_authorized": True, "required_writes": [str(old / n) for n in names]}}
+        report = self.sample_report(criteria=[{"criterion": "Criterion one", "status": "blocked", "evidence": "gap"}],
+                                    blockers=[self.blocker("model_refused" if refused else "implementation")])
+        result = dict(files_changed=[], files_changed_total=0, diff_status="empty", structured=report, status="completed")
+        if refused:
+            result.update(status="failed", error_kind="model_refused", refusal_scope="full",
+                          refusal={"reason": "blocker", "excerpt": "无法完成文案"})
+        parent = self.stored_job(name, result, engine="gemini", cwd=str(old), context=context, scope=[str(old / "sub")])
+        routing = {**shared, "worktree_path": str(slot), "worktree_job_id": "j-12345678",
+                   "worktree_branch": "job/test/12345678", "required_writes": [str(slot / n) for n in names],
+                   "planner_parent_job_id": name, "planner_policy_version": "fixture-1",
+                   "planner_actor": "deepseek-test", "planner_base": base,
+                   "planner_reason": "model_refused" if refused else "no_product"}
+        request = dict(owner="owner-a", parent_job_id=name, actor="deepseek-test", base=base, cwd=str(slot),
+                       reason=routing["planner_reason"], routing=routing,
+                       changes=[{"path": n, "text": f"{n}\n"} for n in names], criteria=self.sample_review()["criteria"])
+        if sign:
+            request = self.signed_request("start-planner-patch", request)
+        return request, slot, parent, git
+
+    def start_planner(self, request):
+        process = subprocess.run([sys.executable, "-B", str(RUNNER), "start-planner-patch"],
+                                 input=json.dumps(request).encode(), capture_output=True, timeout=30, env=self.env)
+        receipt = self.command_json(process)
+        if receipt.get("job_id") and not receipt.get("deduplicated"):
+            self.started_jobs.add(Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / receipt["job_id"])
+        return receipt
+
+    def run_planner_bridge(self, request, *, revoke=False):
+        # The test runs inside WSL, so only replace the wsl.exe transport.
+        script = """
+            import { readFileSync, existsSync } from 'node:fs';
+            import { runRunner, runProcess } from './runner-bridge.mjs';
+            const [python, runner, mode] = process.argv.slice(1);
+            const cfg = { runnerMode: 'wsl', python, runner, runnerHome: process.env.CODEX_RUNNER_HOME };
+            const invoke = (args, stdin) => runProcess(python, ['-B', runner, ...args], { stdin, timeoutMs: 20000 });
+            let checks = 0, revoked = false, results, grant;
+            const approval = { check() {
+              checks++;
+              if (revoked) throw new Error('policy revoked');
+            } };
+            const started = await runRunner(cfg, ['start-planner-patch'], { stdin: readFileSync(0, 'utf8'), approval },
+              async (_, argv, { stdin }) => {
+                grant = JSON.parse(stdin).host_grant.id;
+                revoked = mode === 'revoke';
+                const start = () => invoke(['start-planner-patch'], stdin);
+                results = await Promise.all(revoked ? [start()] : [start(), start()]);
+                return results.find(row => !row.deduplicated);
+              });
+            const job = await invoke(['status', started.job_id, '--wait', '15']);
+            const active = existsSync(cfg.runnerHome + '/host-grants/' + grant);
+            console.log(JSON.stringify({ job, results, checks, active }));
+        """
+        invocation = subprocess.run(["node", "--input-type=module", "-e", script, sys.executable, str(RUNNER),
+                                     "revoke" if revoke else "allow"], cwd=RUNNER.parent.parent, env=self.env,
+                                    input=json.dumps(request).encode(), capture_output=True, timeout=40)
+        self.assertEqual(invocation.returncode, 0, invocation.stderr.decode())
+        result = json.loads(invocation.stdout)
+        for row in result["results"]:
+            self.assertIn("job_id", row, row)
+            self.started_jobs.add(Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / row["job_id"])
+        return result
+
+    @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
+    def test_planner_bridge_rechecks_revocation_before_worker_commit(self):
+        request, slot, _, git = self.planner_fixture(sign=False)
+        outcome = self.run_planner_bridge(request, revoke=True)
+        self.assertEqual(git("rev-parse", "job/test/12345678").strip(), request["base"], outcome)
+        self.assertEqual(outcome["job"]["status"], "failed")
+        self.assertTrue(outcome["job"]["needs_manual_review"])
+        self.assertNotIn("worktree_commit", outcome["job"])
+        self.assertGreaterEqual(outcome["checks"], 2)
+        self.assertFalse(outcome["active"])
+        self.assertEqual((slot / "sub/a.txt").read_text(), "sub/a.txt\n")
+
+    @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
+    def test_planner_patch_creates_only_one_child_and_commits_without_hooks(self):
+        for refused in (False, True):
+            request, slot, parent, git = self.planner_fixture(f"parent-{refused}", refused, sign=False)
+            # The preflight read can update atime on a Windows volume mounted in WSL.
+            target = slot / "sub/a.txt"
+            os.utime(target, (100, target.stat().st_mtime))
+            marker = slot.parent / "hook-fired"
+            hook = Path(request["routing"]["worktree_repo"]) / ".git/hooks/reference-transaction"
+            hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+            hook.chmod(0o755)
+            outcome = self.run_planner_bridge(request)
+            results = outcome["results"]
+            self.assertTrue(all(r.get("job_id") for r in results), results)
+            self.assertEqual(results[0]["job_id"], results[1]["job_id"])
+            self.assertEqual(sum(bool(r.get("deduplicated")) for r in results), 1)
+            job = outcome["job"]
+            self.assertEqual(job["status"], "completed", job)
+            self.assertGreaterEqual(outcome["checks"], 2)
+            self.assertFalse(outcome["active"])
+            self.assertEqual(job["task_options"]["engine"], "planner")
+            self.assertEqual(job["worktree_commit"], git("rev-parse", "job/test/12345678").strip())
+            self.assertEqual(git("rev-parse", "intent/test").strip(), request["base"])
+            self.assertEqual(job["files_changed_total"], 2)
+            self.assertEqual((slot / "sub/b.txt").read_text(), "sub/b.txt\n")
+            self.assertFalse(marker.exists())
+            self.assertFalse(self.calls())
+            row, = self.control("list", "--parent-job", parent.name)["jobs"]
+            self.assertEqual(row["context"]["planner_parent_job_id"], parent.name)
+            if refused:
+                self.assertEqual(row["context"]["supersedes_job_id"], parent.name)
+                self.assertEqual(self.submit_review(job["job_id"], self.sample_review(), "owner-a")["error_kind"],
+                                 "bad_arguments")
+                import codex_runner as runner
+                version = self.control("verification-version", job["job_id"])["verification_version"]
+                check = {**self.sample_context(), "write": False, "verification_of": job["job_id"],
+                         "routing": {"worktree_verify_commit": job["worktree_commit"], "planner_verify_parent": parent.name,
+                                     "intent_id": "test"}}
+                verify_args = argparse.Namespace(context=check, engine="codex", model="codex/gpt-6.3-astra")
+                with (mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])),
+                      mock.patch.object(runner, "start_job") as launch,
+                      mock.patch.object(runner, "matching_jobs", return_value=[{"job_id": "inflight"}])):
+                    self.assertEqual(runner.start_planner_verification(verify_args, "")["error_kind"], "verification_running")
+                    verify_args.engine = "gemini"
+                    self.assertEqual(runner.start_planner_verification(verify_args, "")["error_kind"], "bad_arguments")
+                    launch.assert_not_called()
+                self.stored_job("verified", {"status": "completed", "verification_version": version,
+                                             "structured": self.sample_report()}, engine="codex", context=check,
+                                sandbox="read-only", model="codex/gpt-6.3-astra")
+                self.assertEqual(self.submit_review(job["job_id"], self.sample_review(), "owner-a")["error_kind"],
+                                 "bad_arguments")
+                original = self.control("status", parent.name)
+                delivery = dict(child_id=job["job_id"], commit=job["worktree_commit"], verification_id="verified",
+                                verification_version=version, verified_at=self.control("status", "verified")["finished_at"])
+                proof = dict(owner="owner-a", job_id=parent.name, event_at=time.time(), event_id="1" * 64,
+                             snapshot=runner.refusal_snapshot(original), delivery=delivery)
+                review = self.sample_review(status="accepted_deviations", owner_confirmation=proof)
+                accepted = self.submit_review(parent.name, self.signed_request("review", review), "owner-a")
+                self.assertEqual(accepted.get("verification_status"), "accepted_deviations", accepted)
+                self.assertEqual(self.submit_review(job["job_id"], self.sample_review(), "owner-a")["verification_status"],
+                                 "verified")
+            else:
+                self.assertEqual(job["context"]["continuation"]["parent_job_id"], parent.name)
+                self.assertNotIn("supersedes_job_id", row["context"])
+
+    @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
+    def test_planner_patch_preflights_all_targets_and_rejects_spoofed_authority(self):
+        for case in ("symlink", "hardlink", "case", "directory", "extra_root", "wrong_base", "wrong_owner",
+                     "filtered", "policy", "outside_scope", "git", "traversal", "alternate_stream", "binary", "filter"):
+            with self.subTest(case=case):
+                request, slot, parent, git = self.planner_fixture(case, True)
+                outside = slot.parent / f"{case}-outside"
+                outside.write_text("private")
+                second = slot / "sub/b.txt"
+                if case == "hardlink":
+                    os.link(outside, second)
+                elif case == "symlink":
+                    second.symlink_to(outside)
+                elif case == "directory":
+                    second.mkdir()
+                elif case == "extra_root":
+                    request["writable_roots"] = [str(outside)]
+                elif case == "wrong_base":
+                    request["base"] = "e" * 40
+                elif case == "wrong_owner":
+                    request["owner"] = "owner-b"
+                elif case in ("filtered", "policy"):
+                    record = parent / "result.json"
+                    extra = {"refusal_scope": "filtered"} if case == "filtered" else {"error": "safety policy"}
+                    record.write_text(json.dumps({**json.loads(record.read_text()), **extra}))
+                elif case == "outside_scope":
+                    record = parent / "args.json"
+                    record.write_text(json.dumps({**json.loads(record.read_text()), "scope": ["sub/a.txt"]}))
+                elif case == "binary":
+                    request["changes"][1]["text"] = "\x00binary"
+                elif case == "filter":
+                    git("config", "filter.host.clean", f"touch '{outside}.executed'")
+                    (slot / ".gitattributes").write_text("*.txt filter=host\n")
+                else:
+                    request["changes"][1]["path"] = dict(case="sub/B.txt", git=".git/config", traversal="../p",
+                                                         alternate_stream="sub/a.txt:ads")[case]
+                result = self.start_planner(self.signed_request("start-planner-patch", request))
+                if result.get("job_id"):
+                    result = self.control("status", result["job_id"], "--wait", "10")
+                self.assertIn(result.get("error_kind"), ("invalid_planner_patch", "planner_patch_failed"), result)
+                self.assertEqual((slot / "sub/a.txt").read_text(), "original\n")
+                self.assertEqual(outside.read_text(), "private")
+                self.assertFalse(Path(str(outside) + ".executed").exists())
+                self.assertEqual(git("rev-parse", "job/test/12345678").strip(), request["routing"]["worktree_base"])
+
+    @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
+    def test_planner_patch_preserves_editor_save_at_publication(self):
+        import codex_runner as runner
+
+        replace = os.replace
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+            for when in ("before", "after", "in-place"):
+                with self.subTest(when=when):
+                    request, slot, parent, git = self.planner_fixture(when)
+                    with mock.patch.object(runner.subprocess, "Popen", return_value=SimpleNamespace(pid=os.getpid())):
+                        child = runner.start_planner_patch(request)["job_id"]
+                    job = parent.parent / child
+                    args = argparse.Namespace(**runner.task_record(job))
+                    editor = slot.parent / f"editor-{when}"
+                    editor.write_text("my edits\n")
+                    target = slot / "sub/a.txt"
+
+                    def save(src, dst, **kwargs):
+                        if target.name not in (src, dst):
+                            return replace(src, dst, **kwargs)
+                        if when == "before":
+                            replace(editor, target)
+                        if when == "in-place":
+                            before = target.stat()
+                            target.write_bytes(editor.read_bytes())
+                            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+                            editor.unlink()
+                        replace(src, dst, **kwargs)
+                        if when == "after":
+                            replace(editor, target)
+
+                    with mock.patch.object(runner.os, "replace", side_effect=save):
+                        result = runner.execute_planner_patch(args, json.dumps(request), job)
+                    self.assertFalse(editor.exists(), "editor save hook was never reached")
+                    self.assertEqual(target.read_text(), "my edits\n")
+                    self.assertEqual(target.stat().st_nlink, 1)
+                    self.assertTrue(result.get("needs_manual_review"), result)
+                    self.assertFalse((slot / "sub/b.txt").exists())
+                    self.assertEqual(git("rev-parse", "job/test/12345678").strip(), request["base"])
+
+    @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
+    def test_planner_patch_revoked_after_start_aborts_prepared_commit(self):
+        import codex_runner as runner
+
+        request, slot, parent, git = self.planner_fixture()
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+            with mock.patch.object(runner.subprocess, "Popen", return_value=SimpleNamespace(pid=os.getpid())):
+                child = runner.start_planner_patch(request)["job_id"]
+            job = parent.parent / child
+            args = argparse.Namespace(**runner.task_record(job))
+            transaction = runner._git_ref_transaction
+
+            def revoke(*arguments):
+                for grant in (runner.HOME / "host-grants").glob("*"):
+                    grant.unlink()
+                return transaction(*arguments)
+
+            with mock.patch.object(runner, "_git_ref_transaction", side_effect=revoke) as prepared:
+                result = runner.execute_planner_patch(args, json.dumps(request), job)
+            prepared.assert_called_once()
+            self.assertTrue(result.get("needs_manual_review"), result)
+            self.assertNotIn("worktree_commit", result)
+            self.assertEqual(git("rev-parse", "job/test/12345678").strip(), request["base"])
+            self.assertEqual((slot / "sub/a.txt").read_text(), "sub/a.txt\n")
+
+    @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
+    def test_planner_patch_crash_keeps_one_child_for_manual_review_and_no_replay(self):
+        import codex_runner as runner
+
+        request, slot, parent, git = self.planner_fixture()
+        continuation = {**self.sample_context(), "continuation": {"parent_job_id": parent.name}}
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+            with mock.patch.object(runner.subprocess, "Popen", return_value=SimpleNamespace(pid=os.getpid())):
+                child = runner.start_planner_patch(request)["job_id"]
+            self.assertFalse(runner.claim_continuation(continuation))
+            job = parent.parent / child
+            args = argparse.Namespace(**runner.task_record(job))
+            write = runner.planner_write
+
+            def interrupted(directory, leaf, original, data):
+                if leaf == "b.txt":
+                    raise OSError("test interrupted")
+                return write(directory, leaf, original, data)
+
+            with mock.patch.object(runner, "planner_write", side_effect=interrupted):
+                result = runner.execute_planner_patch(args, json.dumps(request), job)
+            self.assertTrue(result.get("needs_manual_review"), result)
+            self.assertFalse(result["retryable"])
+            self.assertEqual((slot / "sub/a.txt").read_text(), "sub/a.txt\n")
+            self.assertFalse((slot / "sub/b.txt").exists())
+            self.assertEqual(git("rev-parse", "job/test/12345678").strip(), request["base"])
+            runner.write_result(job, result)
+            self.assertEqual(runner.start_planner_patch(request), {"status": "failed", "job_id": child, "deduplicated": True})
+            self.assertTrue(runner.claim_continuation(continuation))
+            (parent / "planner-alternative").unlink()
+            (parent / "planner-child.json").write_text('{"owner":"owner-a","job_id":"lost"}')
+            self.assertEqual(runner.start_planner_patch(request)["error_kind"], "start_unconfirmed")
+            other, _, _, _ = self.planner_fixture("continued")
+            continuation["continuation"]["parent_job_id"] = "continued"
+            self.assertTrue(runner.claim_continuation(continuation))
+            with self.assertRaisesRegex(ValueError, "continuation"):
+                runner.start_planner_patch(other)
 
     def test_execution_evidence_is_external_and_replaces_prompt_placeholder(self):
         for sandbox in ("read-only", "workspace-write", "danger-full-access"):

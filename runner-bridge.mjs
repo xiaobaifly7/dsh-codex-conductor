@@ -1,8 +1,9 @@
 import { inspect } from 'node:util';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
-import { realpathSync, lstatSync } from 'node:fs';
+import { realpathSync, lstatSync, mkdirSync, renameSync, rmSync, unwatchFile, watchFile, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 
 const reloadQuery = new URL(import.meta.url).search;
@@ -193,7 +194,70 @@ function validateNativeState(cfg) {
   return directories;
 }
 
+// Only the trusted host writes these one-use keys, outside job data and the worktree.
+async function grantDirectory(cfg) {
+  if (cfg.runnerMode === 'native') return validateNativeState(cfg).runnerHome;
+  if (process.platform !== 'win32') return cfg.runnerHome || path.join(homedir(), '.local/state/codex-runner');
+  return new Promise((resolve, reject) => {
+    const args = [...(cfg.distro ? ['-d', cfg.distro] : []), '-e', 'sh', '-c',
+      'exec wslpath -w "${1:-$HOME/.local/state/codex-runner}"', 'sh', cfg.runnerHome || ''];
+    execFile('wsl.exe', args, { windowsHide: true, timeout: QUERY_TIMEOUT_MS, env: { ...process.env, WSL_UTF8: '1' } },
+      (err, stdout) => err || !path.isAbsolute(stdout.trim()) ? reject(err || new Error('runner 状态目录无效')) : resolve(stdout.trim()));
+  });
+}
+
+async function authorizedCall(cfg, args, { approval, ...options }, exec) {
+  const directory = path.join(await grantDirectory(cfg), 'host-grants');
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (lstatSync(directory).isSymbolicLink()) throw new Error('runner 授权目录不能是链接。');
+  const id = randomUUID();
+  const file = path.join(directory, id);
+  const key = randomBytes(32);
+  const expires = Date.now() + BRIDGE_TIMEOUT_MS;
+  const payload = JSON.parse(options.stdin);
+  const mac = createHmac('sha256', key).update(JSON.stringify([args[0], expires, payload])).digest('hex');
+  options.stdin = JSON.stringify({ ...payload, host_grant: { id, expires, mac } });
+  const signal = approval.signal;
+  const patch = args[0] === 'start-planner-patch';
+  const pending = `${file}.check`;
+  signal?.throwIfAborted();
+  if (patch) await approval.check();
+  else approval.check();
+  signal?.throwIfAborted();
+  writeFileSync(file, key, { flag: 'wx', mode: 0o600 });
+  const revoke = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', revoke);
+    if (patch) unwatchFile(pending);
+    rmSync(file, { force: true });
+  };
+  const timer = setTimeout(revoke, BRIDGE_TIMEOUT_MS);
+  timer.unref();
+  signal?.addEventListener('abort', revoke, { once: true });
+  let running = false;
+  try {
+    // The detached worker asks again while Git holds the prepared branch lock.
+    if (patch) watchFile(pending, { persistent: false, interval: 50 }, async stat => {
+      if (!stat.nlink) return;
+      unwatchFile(pending);
+      try {
+        await approval.check();
+        signal?.throwIfAborted();
+        renameSync(pending, `${file}.approved`);
+      } catch {
+        revoke();
+      }
+    });
+    const result = await runRunner(cfg, args, options, exec);
+    running = patch && result.status === 'running' && !result.deduplicated;
+    return result;
+  } finally {
+    if (!running) revoke();
+  }
+}
+
 export function runRunner(cfg, args, opts = {}, exec = runProcess) {
+  if (opts.approval) return authorizedCall(cfg, args, opts, exec);
   const options = { ...opts, singleResult: bundledRunner(cfg) };
   if (cfg.runnerMode === 'native') {
     try {
@@ -324,6 +388,11 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     }
   }
 
+  function startPlannerPatch(payload, signal, approval) {
+    if (cfg.runnerMode !== 'wsl') throw new Error('补交只支持 WSL runner。');
+    return run(cfg, ['start-planner-patch'], { stdin: JSON.stringify(payload), signal, approval, timeoutMs: BRIDGE_TIMEOUT_MS });
+  }
+
   async function cancel(jobId, signal) {
     const value = await run(cfg, ['cancel', jobId], { timeoutMs: BRIDGE_TIMEOUT_MS });
     if (signal?.aborted && cancelUnconfirmed(value)) {
@@ -351,9 +420,10 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     return query(['output', jobId, '--artifact', artifact, '--offset', String(offset), '--limit', String(limit)], signal);
   }
 
-  async function review(jobId, review, reviewer, signal) {
+  async function review(jobId, review, reviewer, signal, confirmation, approval) {
+    const payload = confirmation ? { ...review, owner_confirmation: confirmation } : review;
     return run(cfg, ['review', jobId, '--reviewer', reviewer],
-      { stdin: JSON.stringify(review), signal, timeoutMs: BRIDGE_TIMEOUT_MS });
+      { stdin: JSON.stringify(payload), signal, timeoutMs: BRIDGE_TIMEOUT_MS, ...(approval ? { approval } : {}) });
   }
 
   async function summary(filters = {}, signal) {
@@ -389,7 +459,7 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     if (reason) argv.push('--reason', String(reason));
     return query(argv, signal);
   };
-  return { start, waitJob, cancel, list, output, review, summary, products, doctor, rollback, threadSize, repeatGuard, verificationVersion, recordRiskTierSkip };
+  return { start, startPlannerPatch, waitJob, cancel, list, output, review, summary, products, doctor, rollback, threadSize, repeatGuard, verificationVersion, recordRiskTierSkip };
 }
 
 export {

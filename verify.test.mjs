@@ -140,6 +140,32 @@ function harness({ source = sourceJob(), config = {}, running = false, jobs, ver
     finishBackground: () => { assert.ok(finishBackground, 'background watcher must be running'); finishBackground(); } };
 }
 
+test('plannerFallback requires a matching independent Astra snapshot with evidence for every item', async () => {
+  const { plannerVerificationMatches } = await import('./index.mjs');
+  assert.equal(typeof plannerVerificationMatches, 'function');
+  const source = sourceJob();
+  source.worktree_commit = '1'.repeat(40);
+  source.context.routing = { planner_parent_job_id: 'P', intent_id: 'I1' };
+  const { mustVerifyCriteria, verifyCriterionItem } = await import('./closeout.mjs');
+  const required = mustVerifyCriteria({ context: { acceptance, must_verify: [1, 2] } }).map(verifyCriterionItem);
+  const items = [...required, '范围', '抽查', '结论', '只读'];
+  const check = { job_id: 'V', status: 'completed', report_status: 'valid', verification_version: 'snapshot-1',
+    task_options: { engine: 'codex', model: 'codex/gpt-6.3-astra' }, structured: report(items),
+    context: { owner: source.context.owner, verification_of: source.job_id, write: false, acceptance: items,
+      routing: { worktree_verify_commit: source.worktree_commit, intent_id: 'I1' } } };
+  const matches = value => plannerVerificationMatches(source, value, 'snapshot-1');
+  assert.equal(matches(check), true);
+  for (const patch of [
+    { status: 'failed', error_kind: 'model_refused', refusal_scope: 'full' },
+    { refusal_scope: 'partial' }, { verification_version: 'stale' }, { verification_integrity: 'changed' },
+    { context: { ...check.context, owner: 'other' } }, { task_options: { engine: 'gemini' } },
+    { context: { ...check.context, routing: { ...check.context.routing, worktree_verify_commit: '2'.repeat(40) } } },
+    { structured: report(items.slice(1)) }, { structured: { ...check.structured, deviations: ['something left'] } },
+  ]) assert.equal(matches({ ...check, ...patch }), false);
+  check.structured.criteria[0].evidence = '';
+  assert.equal(matches(check), false);
+});
+
 test('codex_run validates, stores and prompts for must_verify indices', async () => {
   const input = { task: 'Inspect the project layout.', acceptance, write: false };
   for (const must_verify of [[0], [3], [1.5], ['1'], '1']) {

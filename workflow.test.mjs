@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { validBlockers, validReport, blockingState, prepareContinuation, writeContradictions, repeatedOutcome } from './workflow.mjs';
 import { normPath, under } from './guard.mjs';
+import * as workflow from './workflow.mjs';
+import * as receipts from './receipts.mjs';
 
 const blocker = (id, kind, extra = {}) => ({ id, kind, message: `处理 ${id}`,
   question: ['user_input', 'task_conflict'].includes(kind) ? `请决定 ${id}` : '', resolution: '', ...extra });
@@ -15,6 +17,76 @@ function job(blockers = [], status = 'blocked') {
       files_changed: [], deviations: [], unresolved: [], blockers } };
 }
 const plan = (value, input = {}, owner = 'owner-a') => prepareContinuation(value, input, owner);
+
+function fallbackJob() {
+  const value = job([blocker('fix', 'implementation')]);
+  value.context.routing = {
+    worktree_path: value.cwd, worktree_repo: '/repo', worktree_job_id: 'slot-a', worktree_branch: 'job/a',
+    worktree_base: 'a'.repeat(40), worktree_intent_branch: 'intent/a', intent_id: 'I1', required_writes: ['src/csv.js'],
+  };
+  return { ...value, task_options: { engine: 'gemini' }, files_changed: [], files_changed_total: 0, diff_status: 'empty' };
+}
+
+test('planner fallback separates full refusals from filtering, partial delivery and infrastructure errors', () => {
+  const value = { ...fallbackJob(), status: 'failed', error_kind: 'model_refused', refusal_scope: 'full',
+    refusal: { reason: 'reply', excerpt: '无法完成这项修改' } };
+  const decide = (changes = {}, options = {}) =>
+    workflow.plannerFallbackDecision({ ...value, ...changes }, { mode: 'guarded', ...options });
+  assert.equal(decide().action, 'assess');
+  const allow = { boundaryAllowed: true };
+  assert.equal(decide({}, allow).action, 'inspect');
+  assert.equal(decide({ refusal_scope: 'filtered' }, allow).action, 'assess');
+  assert.equal(decide({ refusal_scope: undefined }, allow).action, 'assess');
+  assert.equal(decide({ refusal: { reason: 'reply', excerpt: '触发安全策略' } }, allow).action, 'assess');
+  assert.equal(decide({ refusal_scope: 'partial' }, allow).action, 'review');
+  assert.equal(decide({ worktree_delivery_paths: ['src/csv.js'] }, allow).action, 'review');
+  assert.equal(decide({ report: { ...value.report, items_obtained: 1 } }, allow).action, 'review');
+  assert.equal(decide({ error_kind: 'upstream_rejected' }, allow).action, 'skip');
+  assert.equal(decide({ verification_status: 'accepted_deviations' }, allow).action, 'skip');
+  assert.equal(decide({ context: { ...value.context, verification_of: 'other' } }, allow).action, 'skip');
+  assert.equal(decide({ task_options: { engine: 'planner' } }, allow).action, 'skip');
+  assert.equal(decide({}, { ...allow, mode: 'off' }).action, 'skip');
+  const observed = decide({}, { ...allow, mode: 'observe' });
+  assert.equal(observed.action, 'observe');
+  assert.doesNotMatch(receipts.plannerFallbackNotice(observed), /codex_planner_fallback/);
+  assert.match(receipts.plannerFallbackNotice(decide({}, allow)), /job-123.*codex_planner_fallback/);
+});
+
+test('planner fallback checks missing targets, evidence, baseline, products and unresolved blockers', () => {
+  const value = fallbackJob();
+  const decide = (changes = {}, options = {}) =>
+    workflow.plannerFallbackDecision({ ...value, ...changes }, { mode: 'guarded', targetMissing: true, ...options });
+  assert.equal(decide().action, 'inspect');
+  assert.equal(decide({}, { targetMissing: false }).action, 'review');
+  for (const changes of [
+    { report: { ...value.report, criteria: [{ ...value.report.criteria[0], evidence: '  ' }] } },
+    { report: { ...value.report, criteria: [{ ...value.report.criteria[0], status: 'met' }] } },
+    { worktree_commit: 'a'.repeat(40) }, { worktree_commit_error: 'conflict' }, { diff_status: 'skipped' },
+    { files_changed_total: undefined }, { files_changed_elsewhere_total: 1 }, { write_paths: ['src/csv.js'] },
+    { out_of_scope: ['outside'] }, { needs_manual_review: true },
+    { context: { ...value.context, routing: { ...value.context.routing, worktree_base: undefined } } },
+  ]) assert.equal(decide(changes).action, 'review', JSON.stringify(changes));
+  for (const kind of ['environment', 'task_conflict', 'user_input']) {
+    assert.equal(decide({ report: { ...value.report, blockers: [blocker('b', kind)] } }).action, 'wait');
+  }
+  assert.equal(decide({ task_options: { ...value.task_options, writable_roots: ['/outside'] } }).action, 'skip');
+  assert.equal(decide({ context: { ...value.context, write: false } }).action, 'skip');
+  assert.equal(decide({ context: { ...value.context, routing: { ...value.context.routing, dag_id: 'active' } } }).action, 'skip');
+});
+
+test('planner fallback receipts retain the actual actor and parent and never retry failed children', () => {
+  const value = fallbackJob();
+  value.task_options.engine = 'planner';
+  Object.assign(value.context.routing, { planner_parent_job_id: 'parent-1', planner_reason: 'model_refused' });
+  const [receipt] = receipts.render(value);
+  assert.match(receipt.text, /engine: planner/);
+  assert.match(receipt.text, /DeepSeek.*parent-1/);
+  assert.doesNotMatch(receipt.text, /Codex 逐条汇报/);
+  assert.match(receipts.nextStep(value), /Astra/);
+  const failed = receipts.nextStep({ ...value, status: 'failed', error_kind: 'worker_died' });
+  assert.match(failed, /人工复核/);
+  assert.doesNotMatch(failed, /codex_run|codex_continue|codex_planner_fallback/);
+});
 
 test('blocker validation enforces exact fields, kinds, unique IDs and required questions', () => {
   assert.equal(validBlockers([]), true);
