@@ -40,6 +40,7 @@ const DEFAULTS = {
   lockEngine: false,
   geminiFallback: true,
   plannerFallback: 'off',
+  firstPartyTools: [],
   crossEngineVerify: true,
   // 核验单的引擎（codex/gemini），lockEngine 时也生效；留空按 lockEngine / crossEngineVerify
   verifyEngine: '',
@@ -169,7 +170,7 @@ function settings(config, logger) {
       : key === 'effortOverride' ? ['planner', 'raise-only-listed', 'config'].includes(value)
       : ['handoverSuggestMessages', 'handoverContextTokens', 'acceptanceWarnAbove', 'continueFreshAboveTokens'].includes(key) ? Number.isInteger(value) && value >= 0
       : key === 'runnerAgentsMd' ? typeof value === 'string' && (['none', 'bundled'].includes(value) || /^(?:[A-Za-z]:[\\/]|\/)[^\r\n]*$/.test(value))
-      : key === 'allowTools' ? Array.isArray(value) && value.every(name => typeof name === 'string' && name.trim())
+      : ['allowTools', 'firstPartyTools'].includes(key) ? Array.isArray(value) && value.every(name => typeof name === 'string' && name.trim())
       : key === 'mcpWriteAllow' ? Array.isArray(value) && value.every(name => typeof name === 'string' && /^mcp__/i.test(name.trim()))
       : key === 'plannerReadAllow' ? Array.isArray(value) && value.every(p => typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(p))
       : ['autoResume', 'autoHandover', 'autoAnswer', 'modelAB', 'repeatFailureGuard', 'worktree', 'dagDispatch'].includes(key) ? value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -337,6 +338,7 @@ function settings(config, logger) {
     allowCommands: patterns('allowCommands'),
     ignoreChanges: Array.isArray(config.ignoreChanges) ? config.ignoreChanges.map(String) : [],
     allowTools: config.allowTools.map(name => name.trim()),
+    firstPartyTools: config.firstPartyTools.map(name => name.trim()),
     mcpWriteAllow: config.mcpWriteAllow.map(name => name.trim()),
     seenTools: new Set(),
     unknownConfig,

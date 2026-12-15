@@ -2,12 +2,17 @@
 
 [English](#english)
 
-`0.9.284` 独立核验分级与自动返工上限
+`0.9.286` 独立核验分级与自动返工上限
 
 - 独立核验给每条 `not_met` 标注 `substantive` 或 `minor`。回执分列实质问题和小问题。缺少分级的旧条目按实质问题处理，`blocked` 继续按阻塞处理。
-- 最新核验只有小问题时，按「通过（附小问题）」结案并把问题写入回执。核验后收到本人消息，才可再要求修改、续作或替换原单。
+- 普通执行单的最新核验只有小问题时，按「通过（附小问题）」结案并把问题写入回执。核验后收到本人消息，才可再要求修改、续作或替换原单。规划端补交核验仍须全部 `met`。
 - `maxReworkRounds` 默认 3。按原单串起续作、替换和补交，计入历史返工。满额后仍有实质问题时，列出剩余问题和已返工轮数，请用户决定继续返工、接受偏差结案或放弃。
 - 本人消息后的首轮续作或替换免计。满额后收到本人消息，再允许最多 `maxReworkRounds` 轮自动返工。自动续接、重启恢复和夜间代答均不算本人授权。
+
+`0.9.285` 完整拒答交由 DeepSeek 补交
+
+- 宿主缺少 `plannerFallbackPolicy` 时，通过本地检查的 Gemini 完整拒答进入 `inspect`。移除因缺少服务直接按偏差结案的路径。宿主提供裁决时仍须明确授权。空提交、子单失败和核验未通过仍记录未交付偏差。
+- `guarded` 可通过 `firstPartyTools` 绑定 bili 的 `compress`、宿主读工具和 Goal 等工具的实现。支持迟注册及恢复，继续核对实际执行函数和读范围。
 
 `0.9.283` 自动续接回合补交与拒答自动结案
 
@@ -700,6 +705,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.285` Send eligible full refusals to DeepSeek
+
+- When the host lacks `plannerFallbackPolicy`, eligible full Gemini refusals now lead to `inspect`. Removed automatic deviation closure for a missing service. An installed service must approve the request. Empty submissions, failed children and failed verification still record delivery gaps.
+- `guarded` can use `firstPartyTools` to pin bili compression, host readers and Goal tools. Late registration and restoration preserve implementation and read scope checks.
 
 `0.9.283` Automatic continuation and refusal closeout
 

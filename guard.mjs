@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import * as nodeFs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -39,22 +40,97 @@ const READ_TOOL = /^(?:ops_)?(?:read|read_file|read_files|read_many_files|read_m
 const OBSIDIAN_READS = ['obsidian_read', 'obsidian_search', 'obsidian_frontmatter'];
 // 白名单模式下另外认识的只读入口：目录列表、引用查询、Seep 的结构化查询。
 const KNOWN_ACTIONS = new Set(['glob', 'ops_glob', 'obsidian_list', ...OBSIDIAN_READS, 'find_referencing_symbols', 'seep_r2_info', 'seep_status']);
+const BILI_TOOLS = new Set(['compress', 'decompress', 'search_context', 'acp_status', 'acp_cache',
+  'absorb', 'acp_rule', 'acp_retrieve', 'acp_read_original_image', 'acp_retire', 'acp_restore', 'acp_rewrite']);
+const SESSION_TOOLS = new Set([...BILI_TOOLS, 'ask_user_question', 'get_goal', 'update_goal']);
+const PLANNER_TOOLS = new Set([...SESSION_TOOLS, 'tool_call', 'read', 'glob', 'grep',
+  'job_output', 'job_list', 'todo_write', 'tool_search', 'tool_describe']);
+function knownReader(name) {
+  const operation = name.split('__').at(-1).replace(/^wsl-/, '');
+  return KNOWN_ACTIONS.has(operation) || SEARCH_TOOL.test(operation) || READ_TOOL.test(operation);
+}
 const CONDUCTOR_TOOLS = new Set(['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel',
   'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_model', 'codex_offset_check',
   'codex_worktree', 'codex_purpose', 'codex_intent', 'codex_derive_session', 'codex_conversations', 'codex_watch',
   'codex_runtime', 'codex_dag', 'codex_planner_fallback']);
 const DYNAMIC_TOOL = /^(?:dev_)?(?:stage|(?:register|install|load|replace|promote|invoke|create)_(?:tool|plugin)|(?:tool|plugin)_(?:register|install|load|replace|promote|invoke|create)|elevate|sudo)(?:_|$)/;
 
-// 注册表只用于核对。可信引用来自本插件注册前的函数或宿主策略持有的原生实现。
-export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTools) {
+// dsh-ops 在 agent 创建后才发布工具。只有同一份 registrar 的私有 WeakMap 能证明当前定义归属。
+function opsOwner(ctx) {
+  const profile = ctx?.get?.('profileContext');
+  if (!profile?.startedBundles?.includes('dsh-ops') || typeof profile.dir !== 'string' || !path.isAbsolute(profile.dir)) return;
+  try {
+    return createRequire(import.meta.url)(path.join(profile.dir, 'node_modules/dsh-ops/lib/publication/registrar.js')).ownsPublication;
+  } catch (error) {
+    ctx.logger?.warn?.(`[codex-conductor] 无法核对 dsh-ops 工具归属：${error.message}`);
+  }
+}
+
+// 只有配置指定的第一方工具能从 profile 注册表取得信任。MCP 别名、通配符和自定义工具不参与。
+function bindFirstParty(firstParty, tools, ctx) {
+  if (!firstParty.size) return;
+  const ownsOps = opsOwner(ctx);
+  const published = new WeakMap();
+  const ops = new Set([...firstParty].filter(name => ownsOps && name.startsWith('ops_')));
+  const globalPins = new Map();
+  const presets = new WeakMap();
+  const agents = () => ctx?.get?.('agents')?.list?.() ?? [];
+  function capture(agent, names = firstParty) {
+    // DSH 每次 get 都会重新合成视图，批量读取只需合成一次。
+    const definitions = tools.definitions?.(agent);
+    const view = definitions && new Map(definitions.map(tool => [tool.name, tool]));
+    const pins = agent ? presets.get(agent) : globalPins;
+    for (const name of names) {
+      if (agent && (globalPins.has(name) || BILI_TOOLS.has(name))) continue;
+      const tool = view ? view.get(name) : tools.get?.(name, agent);
+      // bili 恢复时复用原对象，dsh-ops 授权轮换时发布新对象。每个对象只认初次注册的函数。
+      if (tool && !published.has(tool) && (!ops.has(name) || ownsOps(ctx, tool))) published.set(tool, tool.execute);
+      if (ops.has(name)) continue;
+      if (!tool) pins.delete(name);
+      else if (!pins.has(name)) pins.set(name, published.get(tool));
+    }
+  }
+  // 注销和注册各发一次同步事件。先于 bili 的恢复监听器看到空位，避免无关事件给事后替换的函数重新授权。
+  ctx?.on('tools/change', () => {
+    capture();
+    if (ops.size) for (const agent of agents()) capture(agent, ops);
+  }, { global: true, prepend: true });
+  capture();
+  // 原生问答和目标等预设在 agent/created 前装好，之后的局部同名注册不能遮蔽可信实现。
+  function capturePreset(agent) {
+    presets.set(agent, new Map());
+    capture(agent);
+  }
+  ctx?.on('agent/created', ({ agent }) => capturePreset(agent), { global: true });
+  for (const agent of agents()) capturePreset(agent);
+  return (name, agent, tool) => {
+    if (ops.has(name)) return tool?.name === name && ownsOps(ctx, tool) && published.get(tool);
+    return globalPins.get(name) ?? presets.get(agent)?.get(name);
+  };
+}
+
+export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTools, ctx) {
   if (cfg.plannerFallback !== 'guarded') return;
   const pinned = new Map(registered);
-  for (const name of ['tool_call', 'read', 'glob', 'grep',
-    'ask_user_question', 'get_goal', 'update_goal', 'job_output', 'job_list', 'todo_write', 'tool_search', 'tool_describe']) {
+  // 显式宿主策略和 conductor 自身的可信引用优先，重新注册也不能覆盖。
+  function pin(name) {
+    if (pinned.has(name) || !(PLANNER_TOOLS.has(name) || knownReader(name))) return;
     const execute = trustedTools?.get?.(name);
     if (typeof execute === 'function') pinned.set(name, execute);
   }
-  cfg.plannerToolAllowed = name => pinned.has(name) && pinned.get(name) === tools.get?.(name)?.execute;
+  for (const name of PLANNER_TOOLS) pin(name);
+  for (const name of trustedTools?.keys?.() ?? []) pin(name);
+  const firstParty = new Set((cfg.firstPartyTools ?? []).filter(name =>
+    PLANNER_TOOLS.has(name) || (!name.includes('__') && !name.startsWith('wsl-') && knownReader(name))));
+  const profilePin = bindFirstParty(firstParty, tools, ctx);
+  // DSH 的 agent 局部注册能遮蔽全局同名工具，按本步骤实际可执行的定义核对。
+  cfg.plannerToolAllowed = (name, exec) => {
+    pin(name);
+    if (!pinned.has(name) && !firstParty.has(name)) return false;
+    const tool = tools.get?.(name, exec.agent, exec.toolSet);
+    const expected = pinned.get(name) ?? profilePin(name, exec.agent, tool);
+    return typeof expected === 'function' && expected === tool?.execute;
+  };
 }
 
 const restrictedTarget = name => toolAction(name) === 'dev_stage_call' ||
@@ -97,9 +173,8 @@ function matchesTool(lower, patterns) {
 // 白名单模式下，已知工具和两份工具名单都可通过这一关，仍须遵循其他护栏规则。
 export function knownTool(name, cfg = {}) {
   const lower = String(name ?? '').toLowerCase();
-  const operation = lower.split('__').at(-1).replace(/^wsl-/, '');
   return CONDUCTOR_TOOLS.has(lower) || (lower === 'gemini_write' && Boolean(cfg.gemini)) || lower === 'tool_call' ||
-    Object.hasOwn(SHELL_TOOLS, lower) || KNOWN_ACTIONS.has(operation) || SEARCH_TOOL.test(operation) || READ_TOOL.test(operation) ||
+    Object.hasOwn(SHELL_TOOLS, lower) || (cfg.plannerFallback === 'guarded' && SESSION_TOOLS.has(lower)) || knownReader(lower) ||
     (lower.startsWith('mcp__') && matchesTool(lower, cfg.mcpWriteAllow)) || matchesTool(lower, cfg.allowTools);
 }
 
@@ -1071,14 +1146,15 @@ function obsidianVaultRoot(allow) {
   return roots.size === 1 ? [...roots][0] : '';
 }
 
-export function plannerReadTargets(exec, cwd = exec?.agent?.session?.header?.cwd, plannerReadAllow = [], allowCommands = []) {
+export function plannerReadTargets(exec, cwd = exec?.agent?.session?.header?.cwd, plannerReadAllow = [], allowCommands = [], plannerFallback) {
   const name = String(exec?.name ?? '').split('__').at(-1).toLowerCase();
   const args = exec.arguments ?? {};
   if (name === 'obsidian_list') return [];
   if (OBSIDIAN_READS.includes(name)) {
     if (frontmatterWrite(exec)) return null;
-    // No host schema is present: check every supplied alias rather than guessing its precedence.
+    // 只有 guarded 可单凭 dir 限定搜索。与 path 并存时始终核对两者。
     const values = OBSIDIAN_PATH_KEYS.filter(key => args[key] !== undefined).map(key => args[key]);
+    if (name === 'obsidian_search' && args.dir !== undefined && (plannerFallback === 'guarded' || values.length)) values.push(args.dir);
     if (!values.length || values.some(value => Array.isArray(value) && !value.length)) return null;
     const inputs = values.flat(); // An unscoped search may read the entire vault.
     const root = obsidianVaultRoot(plannerReadAllow);
@@ -1181,7 +1257,8 @@ export function createProductReads(cfg, refresh, { now = Date.now, plannerFile =
     const owner = exec?.agent?.id;
     const state = owner ? stateFor(owner) : undefined;
     if (state) recoverGemini(state, exec);
-    const targets = plannerReadTargets(exec, cwd, [...cfg.plannerReadAllow ?? [], ...state?.gemini ?? []], cfg.allowCommands);
+    const targets = plannerReadTargets(exec, cwd, [...cfg.plannerReadAllow ?? [], ...state?.gemini ?? []],
+      cfg.allowCommands, cfg.plannerFallback);
     if (targets?.length === 0) return undefined;
     if (state?.gemini.size && targets?.some(file => [...state.gemini].some(body => under(body, file)))) return GEMINI_READ_DENY;
     if (state?.gemini.size && !targets) {
@@ -1243,17 +1320,19 @@ export function decide(exec, cfg) {
   const lower = tool.toLowerCase();
   const action = toolAction(tool);
   const guarded = cfg.plannerFallback === 'guarded';
+  const unavailable = reason => `[codex-conductor] ${tool} 在本会话的受管模式下不可用（${reason}），重试不会成功。` +
+    '如果当前步骤离不开它，请结束本轮，告诉用户卡在哪里、需要用户做什么。';
   if (restrictedTarget(tool) || (guarded && DYNAMIC_TOOL.test(action))) {
-    return deny(`${tool} 可动态执行或注册工具，已拒绝`);
+    return unavailable('禁止动态执行或注册工具');
   }
-  if (guarded && !cfg.plannerToolAllowed?.(tool)) {
-    return deny(`${tool} 未绑定到可信实现，已拒绝`);
+  if (guarded && !cfg.plannerToolAllowed?.(tool, exec)) {
+    return unavailable('未绑定可信实现或实现已变更');
   }
   if (guarded && lower === 'codex_runtime' && exec.arguments?.action === 'reload') {
-    return deny('受管规划端不能重载插件，已拒绝');
+    return unavailable('受管规划端不能重载插件');
   }
   if (lower === 'codex_planner_fallback' && (!guarded || exec.parent)) {
-    return deny('补交工具只允许在 guarded 模式下直接调用，已拒绝');
+    return unavailable('补交工具只允许在 guarded 模式下直接调用');
   }
   if (tool === 'gemini_write' && cfg.gemini) return undefined;
   if (DENY_TOOLS.has(lower) || [...cfg.denyTools].some((name) => String(name).toLowerCase() === lower)) {
@@ -1262,11 +1341,11 @@ export function decide(exec, cfg) {
     return deny(`${tool} 会直接改动文件或执行任意代码，已拒绝`);
   }
   if (lower === 'tool_call') {
-    if (!guarded) return restrictedProxy(exec.arguments) ? deny('代理不能调用该受限工具，已拒绝') : undefined;
+    if (!guarded) return restrictedProxy(exec.arguments) ? unavailable('代理不能调用该受限工具') : undefined;
     try {
       return decide(expandedCall(exec), cfg);
     } catch {
-      return deny('无法核对代理的真实调用，已拒绝');
+      return unavailable('无法核对代理的真实调用');
     }
   }
   if (frontmatterWrite(exec)) return deny(`${tool} 请求修改 frontmatter，已拒绝`);
