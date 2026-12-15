@@ -38,7 +38,8 @@ export function reviewTargets(source) {
   ] };
 }
 
-export const CONFIRM_GUIDANCE = '用任务名和条目内容询问用户，允许用户用自己的话回答，系统会自动对应作业和条目。禁止要求用户复制作业号或格式行。' +
+export const CONFIRM_GUIDANCE = '用任务名和条目内容询问用户，请用户直接在对话里打字回复，例如“第 5 条接受”。问答卡片的选择不算确认。' +
+  '用户可以用自己的话回答，系统会自动对应作业和条目。禁止要求用户复制作业号或格式行。' +
   '自动对应仅适用于用户的回答。规划端调用 codex_review、codex_status 等工具时必须显式传入顶层 job_id，编号不明时先用 codex_jobs 查找。codex_review 还必须传入顶层 status 和 criteria。' +
   '区分接受未满足和确认已满足。报告行、报告偏差和范围外改动须分别确认。';
 
