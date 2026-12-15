@@ -20,6 +20,118 @@ const contextTools = ['compress', 'decompress', 'search_context', 'acp_status', 
   'absorb', 'acp_rule', 'acp_retrieve', 'acp_read_original_image', 'acp_retire', 'acp_restore', 'acp_rewrite'];
 const sessionTools = [...contextTools, 'ask_user_question', 'get_goal', 'update_goal'];
 
+async function firstPartyHost(t, firstPartyTools) {
+  const { apply } = await import('./index.mjs');
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-profile-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const global = new Map(), local = new Map(), bili = new Map();
+  // bili 可以先于 conductor 加载，在注销通知里同步恢复缺失的工具。
+  const listeners = [() => {
+    for (const name of bili.keys()) if (!global.has(name)) register(name);
+  }];
+  const agent = call('read', {}).agent;
+  const change = () => listeners.forEach(listener => listener());
+  function register(name, entries = global) {
+    assert.ok(!entries.has(name));
+    entries.set(name, bili.get(name) ?? { name, execute() {} });
+    change();
+    return () => { entries.delete(name); change(); };
+  }
+  register('obsidian_read');
+  register('ask_user_question', local);
+  register('acp_cache', local);
+  let guard, execute;
+  apply({
+    tools: {
+      register(tool) { global.set(tool.name, tool); change(); },
+      definitions(scope) { return [...global.values(), ...(scope === agent ? local.values() : [])]; },
+      get(name, scope, step) { return step?.get(name) ?? (scope === agent ? local.get(name) : undefined) ?? global.get(name); },
+      guard(fn) { guard = fn; },
+    },
+    get(key) { if (key === 'agents') return { list: () => [agent] }; },
+    on(event, listener, options) {
+      if (event === 'tools/change') listeners[options?.prepend ? 'unshift' : 'push'](listener);
+      if (event === 'tools/execute') execute = listener;
+    },
+  }, { stateDir, firstPartyTools, plannerFallback: 'guarded', plannerReads: 'products',
+    workspaces: ['/repo'], autoVerify: 'off', allowTools: ['*'] },
+  async (_cfg, argv) => ({ status: 'completed', owner: argv[2], paths: ['/repo/report.md'] }));
+  async function check(name, denied, args = { path: '/repo/report.md' }, toolSet) {
+    const exec = { agent, name, arguments: args, toolSet };
+    const reason = guard(exec);
+    const result = await execute(exec, async () => ({ value: 'ok' }));
+    if (denied) {
+      assert.match(reason, denied, name);
+      assert.equal(result.error?.message, reason, name);
+    } else {
+      assert.equal(reason, undefined, name);
+      assert.equal(result.value, 'ok', name);
+    }
+  }
+  return { global, local, register, change, bili, check };
+}
+
+test('first-party tools capture profile and asynchronous bili registrations, including restoration on change', async t => {
+  const readers = ['ops_inspect_local_file', 'ops_grep', 'ops_glob', 'obsidian_read', 'obsidian_search', 'obsidian_list', 'obsidian_frontmatter'];
+  const { global, local, register, change, bili, check } = await firstPartyHost(t, [...sessionTools, ...readers]);
+  await check('compress', /可信实现/);
+  await check('acp_cache', /可信实现/);
+  local.delete('acp_cache');
+  await tick();
+  const unregister = register('compress');
+  for (const name of [...sessionTools, ...readers]) {
+    if (!['compress', 'obsidian_read', 'ask_user_question'].includes(name)) register(name);
+    await check(name);
+  }
+  await check('ops_grep', /原料/, { path: '/repo/raw.txt' });
+  const before = global.get('compress');
+  bili.set('compress', before);
+  unregister();
+  assert.equal(global.get('compress'), before);
+  await check('compress');
+  before.execute = () => {};
+  global.delete('compress');
+  change();
+  await check('compress', /可信实现/);
+  bili.set('compress', { name: 'compress', execute() {} });
+  global.delete('compress');
+  change();
+  await check('compress');
+});
+
+test('first-party pins reject in-place and whole-definition swaps, including during execution', async t => {
+  const { global, local, register, change, check } = await firstPartyHost(t, ['compress', 'obsidian_read', 'ask_user_question']);
+  const unregister = register('compress');
+  await check('compress');
+  global.get('compress').execute = () => {};
+  change();
+  await check('compress', /可信实现/);
+  global.set('obsidian_read', { name: 'obsidian_read', execute() {} });
+  register('unrelated');
+  await check('obsidian_read', /可信实现/);
+  local.get('ask_user_question').execute = () => {};
+  await check('ask_user_question', /可信实现/);
+  unregister();
+  await check('compress', /可信实现/);
+  register('compress');
+  await check('compress');
+  await check('compress', /可信实现/, {}, new Map([['compress', { execute() {} }]]));
+});
+
+test('first-party trust cannot authorize planner registrations, agent shadows or unlisted tools', async t => {
+  const forbidden = ['workflow', 'send_message', 'subagent', 'register_tool', 'dev_stage_call', 'custom', 'mcp__custom__read'];
+  const { local, register, check } = await firstPartyHost(t, ['acp_status', ...forbidden, '*']);
+  register('acp_status');
+  await check('acp_status');
+  register('acp_status', local);
+  await check('acp_status', /可信实现/);
+  for (const name of [...forbidden, 'compress', 'read']) {
+    register(name);
+    await check(name, /可信实现|动态/);
+  }
+  await check('obsidian_read', /可信实现/);
+});
+
 test('session housekeeping works in products, guarded and allowlist with pinned implementations', () => {
   const trusted = new Map(sessionTools.map(name => [name, () => {}]));
   const tools = new Map([...trusted].map(([name, execute]) => [name, { execute }]));
@@ -100,13 +212,20 @@ test('guarded authenticates late dsh-ops publications per agent through the prof
   writeFileSync(path.join(publication, 'registrar.js'),
     'exports.ownsPublication = (ctx, definition) => ctx.owned.has(definition)');
   const definitions = new Map(), owned = new WeakSet();
-  let guard, execute;
-  apply({
-    owned, on(name, handler) { if (name === 'tools/execute') execute = handler; },
-    get: key => key === 'profileContext' ? { dir, startedBundles: ['dsh-ops'] } : undefined,
-    tools: { register() {}, guard(check) { guard = check; }, get: (name, agent) => definitions.get(agent.id)?.get(name) },
-  }, { stateDir: dir, plannerFallback: 'guarded', workspaces: ['/repo'], plannerReads: 'products', autoVerify: 'off' });
   const exec = call('ops_glob', {});
+  let guard, execute, change;
+  apply({
+    owned, on(name, handler) {
+      if (name === 'tools/execute') execute = handler;
+      if (name === 'tools/change') change = handler;
+    },
+    get(key) {
+      if (key === 'profileContext') return { dir, startedBundles: ['dsh-ops'] };
+      if (key === 'agents') return { list: () => [exec.agent] };
+    },
+    tools: { register() {}, guard(check) { guard = check; }, get: (name, agent) => definitions.get(agent?.id)?.get(name) },
+  }, { stateDir: dir, plannerFallback: 'guarded', workspaces: ['/repo'], plannerReads: 'products', autoVerify: 'off',
+    firstPartyTools: ['ops_inspect_local_file'], plannerReadAllow: ['/repo/report.md'] });
   const original = { name: 'ops_glob', execute() {} };
   definitions.set('S1', new Map([['ops_glob', original]]));
   assert.ok(guard(exec));
@@ -122,6 +241,25 @@ test('guarded authenticates late dsh-ops publications per agent through the prof
   assert.equal(guard(call('ops_glob', {}, 'S2')), undefined);
   definitions.get('S1').set('ops_glob', other);
   assert.ok(guard(exec));
+  const inspect = { ...exec, name: 'ops_inspect_local_file', arguments: { path: '/repo/report.md' } };
+  for (let grant = 0; grant < 2; grant++) {
+    const tool = { name: inspect.name, execute() {} };
+    definitions.get('S1').set(inspect.name, tool);
+    assert.ok(guard(inspect));
+    owned.add(tool);
+    change?.();
+    const registered = tool.execute;
+    tool.execute = () => {};
+    change?.();
+    assert.ok(guard(inspect));
+    assert.equal((await execute(inspect, () => assert.fail())).isError, true);
+    tool.execute = registered;
+    assert.equal(guard(inspect), undefined);
+    assert.equal(await execute(inspect, async () => 'dispatched'), 'dispatched');
+    tool.execute = () => {};
+    assert.ok(guard(inspect));
+    owned.delete(tool);
+  }
 });
 
 test('structural denials name the cause and stop retries even in products mode', () => {

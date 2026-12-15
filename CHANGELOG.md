@@ -4,6 +4,7 @@
 
 `0.9.284` 会话工具与旧任务暂缓
 
+- 新增 `firstPartyTools`，默认空名单。`guarded` 可绑定 profile 提供的指定工具，支持 bili 异步注册和注销后恢复。事后改写函数或用会话局部工具遮蔽仍会被拒。
 - `guarded` 按会话和当前步骤核对可信工具实现，支持 bili 上下文工具、原生问答和目标工具，以及已有读工具。`products` 继续检查内容读取范围。动态工具和缺少可信实现的工具会说明拒绝原因。
 - `codex_run` 遇到只能由用户处置的未交付任务时，提示列出清单，询问放弃结案、返工或暂缓。插件可从升级前的拒绝记录和用户原话恢复暂缓。暂缓后允许派新单，`codex_status` 和 `update_goal` 完成检查仍列出该状态。
 
@@ -701,6 +702,7 @@
 
 `0.9.284` Session tools and deferred jobs
 
+- `firstPartyTools` defaults to an empty list. `guarded` can pin selected profile tools at registration, including late bili registrations and restores after removal. Function swaps and scoped shadows stay blocked.
 - `guarded` checks trusted implementations in the actual agent and step scope, including bili context tools, questions, goals and known readers. `products` still checks read targets. Unavailable tools report the reason.
 - When only the owner can resolve undelivered jobs, `codex_run` asks the planner to present the list and offer abandonment, rework or deferral. Earlier refusals and human replies can restore deferrals after upgrade. Deferred jobs allow new dispatches and remain visible in `codex_status` and goal completion checks.
 

@@ -40,9 +40,9 @@ const READ_TOOL = /^(?:ops_)?(?:read|read_file|read_files|read_many_files|read_m
 const OBSIDIAN_READS = ['obsidian_read', 'obsidian_search', 'obsidian_frontmatter'];
 // 白名单模式下另外认识的只读入口：目录列表、引用查询、Seep 的结构化查询。
 const KNOWN_ACTIONS = new Set(['glob', 'ops_glob', 'obsidian_list', ...OBSIDIAN_READS, 'find_referencing_symbols', 'seep_r2_info', 'seep_status']);
-const SESSION_TOOLS = new Set(['compress', 'decompress', 'search_context', 'acp_status', 'acp_cache',
-  'absorb', 'acp_rule', 'acp_retrieve', 'acp_read_original_image', 'acp_retire', 'acp_restore', 'acp_rewrite',
-  'ask_user_question', 'get_goal', 'update_goal']);
+const BILI_TOOLS = new Set(['compress', 'decompress', 'search_context', 'acp_status', 'acp_cache',
+  'absorb', 'acp_rule', 'acp_retrieve', 'acp_read_original_image', 'acp_retire', 'acp_restore', 'acp_rewrite']);
+const SESSION_TOOLS = new Set([...BILI_TOOLS, 'ask_user_question', 'get_goal', 'update_goal']);
 const PLANNER_TOOLS = new Set([...SESSION_TOOLS, 'tool_call', 'read', 'glob', 'grep',
   'job_output', 'job_list', 'todo_write', 'tool_search', 'tool_describe']);
 function knownReader(name) {
@@ -66,10 +66,52 @@ function opsOwner(ctx) {
   }
 }
 
+// 只有配置指定的第一方工具能从 profile 注册表取得信任。MCP 别名、通配符和自定义工具不参与。
+function bindFirstParty(firstParty, tools, ctx, ownsOps) {
+  if (!firstParty.size) return;
+  const published = new WeakMap();
+  const ops = new Set([...firstParty].filter(name => ownsOps && name.startsWith('ops_')));
+  const globalPins = new Map();
+  const presets = new WeakMap();
+  const agents = () => ctx?.get?.('agents')?.list?.() ?? [];
+  function capture(agent, names = firstParty) {
+    // DSH 每次 get 都会重新合成视图，批量读取只需合成一次。
+    const definitions = tools.definitions?.(agent);
+    const view = definitions && new Map(definitions.map(tool => [tool.name, tool]));
+    const pins = agent ? presets.get(agent) : globalPins;
+    for (const name of names) {
+      if (agent && (globalPins.has(name) || BILI_TOOLS.has(name))) continue;
+      const tool = view ? view.get(name) : tools.get?.(name, agent);
+      // bili 恢复时复用原对象，dsh-ops 授权轮换时发布新对象。每个对象只认初次注册的函数。
+      if (tool && !published.has(tool) && (!ops.has(name) || ownsOps(ctx, tool))) published.set(tool, tool.execute);
+      if (ops.has(name)) continue;
+      if (!tool) pins.delete(name);
+      else if (!pins.has(name)) pins.set(name, published.get(tool));
+    }
+  }
+  // 注销和注册各发一次同步事件。先于 bili 的恢复监听器看到空位，避免无关事件给事后替换的函数重新授权。
+  ctx?.on('tools/change', () => {
+    capture();
+    if (ops.size) for (const agent of agents()) capture(agent, ops);
+  }, { global: true, prepend: true });
+  capture();
+  // 原生问答和目标等预设在 agent/created 前装好，之后的局部同名注册不能遮蔽可信实现。
+  function capturePreset(agent) {
+    presets.set(agent, new Map());
+    capture(agent);
+  }
+  ctx?.on('agent/created', ({ agent }) => capturePreset(agent), { global: true });
+  for (const agent of agents()) capturePreset(agent);
+  return (name, agent, tool) => {
+    if (ops.has(name)) return tool?.name === name && ownsOps(ctx, tool) && published.get(tool);
+    return globalPins.get(name) ?? presets.get(agent)?.get(name);
+  };
+}
+
 export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTools, ctx) {
   if (cfg.plannerFallback !== 'guarded') return;
   const pinned = new Map(registered);
-  // bili 异步发布。策略可以稍后补齐可信引用，注册表始终只作比对，已经绑定的函数禁止重绑。
+  // 显式宿主策略和 conductor 自身的可信引用优先，重新注册也不能覆盖。
   function pin(name) {
     if (pinned.has(name) || !(PLANNER_TOOLS.has(name) || knownReader(name))) return;
     const execute = trustedTools?.get?.(name);
@@ -78,6 +120,9 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
   for (const name of PLANNER_TOOLS) pin(name);
   for (const name of trustedTools?.keys?.() ?? []) pin(name);
   const ownsOps = opsOwner(ctx);
+  const firstParty = new Set((cfg.firstPartyTools ?? []).filter(name =>
+    PLANNER_TOOLS.has(name) || (!name.includes('__') && !name.startsWith('wsl-') && knownReader(name))));
+  const profilePin = bindFirstParty(firstParty, tools, ctx, ownsOps);
   const scoped = new WeakMap();
   // DSH 的 agent 局部注册能遮蔽全局同名工具，按本步骤实际可执行的定义核对。
   cfg.plannerToolAllowed = (name, exec) => {
@@ -85,7 +130,11 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
     const local = bindings?.get(name);
     if (!local) {
       pin(name);
-      if (pinned.has(name)) return pinned.get(name) === tools.get?.(name, exec.agent, exec.toolSet)?.execute;
+      if (pinned.has(name) || firstParty.has(name)) {
+        const tool = tools.get?.(name, exec.agent, exec.toolSet);
+        const expected = pinned.get(name) ?? profilePin(name, exec.agent, tool);
+        return typeof expected === 'function' && expected === tool?.execute;
+      }
       if (!exec.agent || !ownsOps || !name.startsWith('ops_') || !knownReader(name)) return false;
     }
     const definition = tools.get?.(name, exec.agent, exec.toolSet);

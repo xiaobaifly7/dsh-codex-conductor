@@ -19,7 +19,48 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 升级后，`guarded` 会重新检查 `0.9.282` 标记为 `planner_authorized: false` 的作业。旧版对自动续接和 `observe` 作业使用同一标记。派单时为 `off` 的作业缺少该字段，无法补交。
 
-`guarded` 在同步护栏和执行前都核对当前会话、当前步骤实际使用的 `execute` 函数。宿主通过 `plannerFallbackPolicy.trustedTools` 提供工具名到可信函数的映射，通过 `authorize` 独立裁决拒答补交。bili 异步注册的 `compress`、`acp_status` 等上下文工具可在可信表补齐后绑定。问答、目标、`obsidian_*` 中的只读工具和其他已知读取工具同样需要可信引用。`dsh-ops` 的读取工具还可由当前配置加载的发布模块证明归属。绑定后替换实现、缺少可信来源或动态注册工具都会收到具体原因和停止重试提示。`products` 继续限定可读内容，目录枚举沿用原规则。
+### 第一方可信工具名单
+
+`firstPartyTools` 默认 `[]`，仅在 `plannerFallback: guarded` 下生效。把以下字段放在 conductor 插件的 `config` 里，按该 profile 实际加载的工具删减。使用精确工具名，通配符、MCP 别名和任意自定义工具无效。
+
+```yaml
+plannerFallback: guarded
+plannerReads: products
+firstPartyTools:
+  - compress
+  - decompress
+  - search_context
+  - acp_status
+  - acp_cache
+  - absorb
+  - acp_rule
+  - acp_retrieve
+  - acp_read_original_image
+  - acp_retire
+  - acp_restore
+  - acp_rewrite
+  - ops_inspect_local_file
+  - ops_grep
+  - ops_glob
+  - ops_read_files
+  - ops_read_table
+  - ops_read_docx
+  - ops_read_pdf
+  - ops_diff
+  - obsidian_read
+  - obsidian_search
+  - obsidian_list
+  - obsidian_frontmatter
+  - ask_user_question
+  - get_goal
+  - update_goal
+```
+
+只列由 profile 中可信插件独占的名称。DSH 的 `tools/change` 只报告注册表有变化，无法识别抢先注册或在注销后冒名注册的其他插件。
+
+插件启动后会保存现有工具的 `execute` 引用，并监听注册事件。bili 异步加载后即可使用。注销时先释放名称，再接收 bili 在同一事件中恢复的注册。原对象只认首次记录的函数，新对象可在空位上重新绑定。原生问答和目标等会话预设在会话创建时绑定。`dsh-ops` 提供归属证明时，授权轮换后的新发布也要通过归属检查。
+
+同步护栏和执行中间件都核对当前会话和步骤实际使用的函数。单独替换 `execute`、同名遮蔽或触发无关变更事件都不能取得信任。规划端动态注册入口仍受拦截，`products` 继续检查读取范围。宿主提供的 `plannerFallbackPolicy.trustedTools` 引用优先。该名单只授权工具，完整拒答后的补交仍需要 `plannerFallbackPolicy.authorize`。缺少独立裁决时，符合上文条件的原单按偏差自动结案，无需本人确认。
 
 ### 暂缓旧任务
 
@@ -766,7 +807,13 @@ For eligible full Gemini refusals, `guarded` closes the parent automatically wit
 
 After an upgrade, `guarded` rechecks `0.9.282` jobs marked `planner_authorized: false`. That release used the same flag for automatic continuation and `observe`. Jobs dispatched with `off` lack the field and remain ineligible.
 
-Both the synchronous guard and the execution middleware check the `execute` function visible to the current agent and step. The host supplies a map of names to trusted functions through `plannerFallbackPolicy.trustedTools` and independently authorizes refusal fallback through `authorize`. The map can supply bili tools such as `compress` and `acp_status` after asynchronous registration. Questions, goals and known readers including `obsidian_read` also require trusted references. The active profile's `dsh-ops` registrar can authenticate its own readers. A changed function, missing trusted reference or dynamic registration produces a specific reason and a request to stop retrying. `products` continues to restrict content reads and permits directory discovery.
+### Trusted first-party tools
+
+`firstPartyTools` defaults to `[]` and applies only to `plannerFallback: guarded`. Add exact tool names to the plugin's `config`, for example `firstPartyTools: [compress, acp_status, ops_grep, obsidian_read, ask_user_question, get_goal, update_goal]`. The [desktop example](#第一方可信工具名单) lists the default bili names and supported desktop readers. Wildcards, MCP aliases and arbitrary custom names are ignored.
+
+Reserve listed names for trusted plugins in the profile. DSH emits `tools/change` without identifying the publisher. Conductor pins existing functions at startup and captures late registrations synchronously. Removal frees the name before bili restores it during the same event. A restored object must retain its original function. A fresh registration can supply a new object. Agent presets are captured at creation. Where available, the `dsh-ops` registrar authenticates new publications when grants rotate.
+
+The synchronous guard and execution middleware compare the function visible to the agent and step. Function swaps, scoped shadows and unrelated change events cannot grant trust. Dynamic registration by the planner stays blocked and `products` checks read targets. Explicit `plannerFallbackPolicy.trustedTools` references take precedence. A full refusal still requires `plannerFallbackPolicy.authorize` for submission. If that service is absent, eligible parent jobs close automatically with deviations and require no owner confirmation.
 
 ### Deferring earlier jobs
 
