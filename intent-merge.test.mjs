@@ -260,7 +260,8 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       reviewEvidenceGuard: 'off',
       convergenceGuard: false,
       historicalGapReview: false,
-      ...(planner ? { plannerFallback: planner.mode ?? 'guarded', verifyEngine: 'codex', verifyModel: 'codex/gpt-6.3-astra' } : {}),
+      ...(planner ? { plannerFallback: planner.mode ?? 'guarded', gemini: { command: 'C:/fixture/agy.exe' },
+        verifyEngine: 'codex', verifyModel: 'codex/gpt-6.3-astra' } : {}),
     }, runner);
   } finally {
     globalThis.setInterval = origSetInterval;
@@ -329,7 +330,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
 }
 
 for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-after-start', 'evidence', 'invalid',
-  'auto-handover-resume', 'revoke-policy', 'withdraw-inbox',
+  'auto-resume', 'goal-round', 'legacy-resume', 'auto-handover-resume', 'revoke-policy', 'withdraw-inbox',
   'repair-after-off', 'declined', 'unapproved', 'interrupted', 'after-merge', 'no-record', 'no-product', 'restart']) {
   test(`plannerFallback ${scenario} confines the child to the authorized intent and checkout`, async t => {
     const fixture = createTempRepo(`planner-${scenario}`);
@@ -373,10 +374,23 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     const run = (tool, args) => h.tools.get(tool).execute(args, h.exec);
     assert.ok(h.tools.has('codex_planner_fallback'));
     await run('codex_intent', { action: 'open', quote, tag: '修订文案' });
-    const { job_id } = await run('codex_run', { task: quote, acceptance: ['文案已修订'], intent_id: 'I1',
+    if (['auto-resume', 'legacy-resume', 'stop'].includes(scenario)) {
+      const resume = userEvent('继续');
+      resume.data.source = { kind: 'user', via: 'codex-conductor-auto-resume' };
+      log.push(resume);
+    }
+    if (scenario === 'goal-round') {
+      const round = userEvent('目标续轮');
+      round.data.source = { kind: 'goal', goalId: 'G', revision: 1, round: 2 };
+      log.push(round);
+    }
+    const { job_id } = await run('codex_run', { engine: 'gemini', task: quote, acceptance: ['文案已修订'], intent_id: 'I1',
       cwd: fixture.repo, write: true, scope: ['src'], required_writes: ['src/a.txt'] });
     const parent = h.jobs.get(job_id);
-    parent.context.routing.planner_authorized = true;
+    if (scenario === 'legacy-resume') {
+      parent.context.dispatcher.version = '0.9.282';
+      parent.context.routing.planner_authorized = false;
+    } else assert.equal(parent.context.routing.planner_authorized, true);
     Object.assign(parent, { status: 'failed', execution_status: 'failed', sandbox: 'workspace-write',
       task_options: { engine: 'gemini' }, error_kind: 'model_refused', refusal_scope: 'full', report_status: 'missing',
       refusal: { reason: 'reply', excerpt: '无法完成该文案修订' },
@@ -391,6 +405,14 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     await run('codex_status', { job_id, wait_seconds: 0 });
     const fallback = args => run('codex_planner_fallback', args);
     const inspect = () => fallback({ action: 'inspect', job_id, paths: ['src/a.txt'] });
+    if (scenario === 'legacy-resume') {
+      delete parent.context.routing.planner_authorized;
+      await assert.rejects(inspect(), /缺少原会话授权/);
+      parent.context.routing.planner_authorized = false;
+      parent.context.dispatcher.version = '0.9.283';
+      await assert.rejects(inspect(), /缺少原会话授权/);
+      parent.context.dispatcher.version = '0.9.282';
+    }
     if (scenario === 'auto-handover-resume') {
       const { createAutoHandover, createAliases, AUTO_HANDOVER_DEFAULTS } = await import('./handover.mjs');
       const agent = h.exec.agent;
@@ -412,25 +434,12 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       auto.settled({ from: agent.id, requestedAt: request.requestedAt, status: 'refused', reason: 'turn_running' });
       assert.equal(goal.revision, 3);
       log.push({ type: 'turn/start', time: Date.now(), data: { turn: 2 } });
-      await assert.rejects(inspect(), /自动续接无补交权限/);
-      log.push(userEvent(quote));
       assert.deepEqual((await inspect()).allowed_files, ['src/a.txt']);
       return;
     }
     if (scenario === 'unapproved') {
       await assert.rejects(inspect(), /裁决|授权/);
       return;
-    }
-    log.push({ type: 'user/message', time: Date.now(), data: { ...userEvent(quote).data,
-      source: { kind: 'user', via: 'codex-conductor-auto-resume' } } });
-    await assert.rejects(inspect(), /自动|本人/);
-    log.pop();
-    if (scenario === 'stop') {
-      const auto = userEvent(quote);
-      auto.data.source.rpcId = 'night-reply';
-      log.push(auto);
-      await assert.rejects(inspect(), /自动|本人/);
-      log.pop();
     }
     await assert.rejects(fallback({ action: 'inspect', job_id, paths: ['src/protected.txt'] }), /范围|必写/);
     const view = await inspect();
@@ -477,7 +486,7 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
         parent.context.routing.intent_id = 'I1';
       }
       await assert.rejects(fallback(scenario === 'invalid' ? { ...request, branch: 'main' } : request));
-      await assert.rejects(inspect());
+      await assert.rejects(inspect(), scenario === 'stop' ? /原单已停止/ : undefined);
       assert.equal(attempts, 0);
       return;
     }

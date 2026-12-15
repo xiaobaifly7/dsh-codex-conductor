@@ -9457,6 +9457,25 @@ class RunnerTests(unittest.TestCase):
             request = self.signed_request("start-planner-patch", request)
         return request, slot, parent, git
 
+    def test_planner_282_rechecks_flagged_parent_and_reserves_continuations(self):
+        import codex_runner as runner
+
+        request, _, parent, _ = self.planner_fixture(sign=False)
+        record = parent / "args.json"
+        args = json.loads(record.read_text("utf-8"))
+        context = args["context"]
+        context["dispatcher"] = {"version": "0.9.282", "revision": None, "pid": 1}
+        del context["routing"]["planner_authorized"]
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+            record.write_text(json.dumps(args), "utf-8")
+            with self.assertRaisesRegex(ValueError, "eligible"):
+                runner.planner_parent(parent.name, request["owner"], request["reason"])
+            context["routing"]["planner_authorized"] = False
+            record.write_text(json.dumps(args), "utf-8")
+            runner.planner_parent(parent.name, request["owner"], request["reason"])
+            self.assertTrue(runner.claim_continuation({**self.sample_context(), "continuation": {"parent_job_id": parent.name}}))
+            self.assertTrue((parent / "planner-alternative").exists())
+
     def start_planner(self, request):
         process = subprocess.run([sys.executable, "-B", str(RUNNER), "start-planner-patch"],
                                  input=json.dumps(request).encode(), capture_output=True, timeout=30, env=self.env)

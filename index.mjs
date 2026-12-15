@@ -2424,11 +2424,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function plannerIdentity(exec) {
     const agent = exec?.agent;
     if (!agent?.id || ctx.get?.('agents')?.get?.(agent.id) !== agent || directMode(agent.id) ||
-        !inWorkspace(sessionCwd(exec), cfg.roots) || !Array.isArray(agent.session.log)) return;
-    const latest = plannerOwnerEvent(agent);
-    if (!isHumanUserEvent(latest, { autoMessage: cfg.autoResume?.message }) || !ownerSource(latest.data.source)) return;
+        !inWorkspace(sessionCwd(exec), cfg.roots) || !Array.isArray(agent.session?.log)) return;
     const model = agent.model?.id ?? agent.model;
     if (typeof model === 'string' && /^(?:deepseek\/)?deepseek(?:[-.:][\w.-]+)?$/i.test(model)) return model;
+  }
+
+  function plannerCandidate(context) {
+    const flag = context?.routing?.planner_authorized;
+    // 0.9.282 marked automatic rounds and observe jobs false. Off omitted the field.
+    return flag === true || (flag === false && context.dispatcher?.version === '0.9.282');
   }
 
   const plannerDirectory = stateDirectory && path.join(stateDirectory, 'planner-fallback');
@@ -2444,7 +2448,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   // An exhausted attempt prevents automatic fallback only. Normal rework depends on the runner's child.
   async function plannerBlocksRework(source, signal) {
-    if (!plannerDirectory || !source.context?.routing?.planner_authorized) return false;
+    if (!plannerDirectory || !plannerCandidate(source.context)) return false;
     const file = plannerRecord(source.context.owner, source.job_id);
     if (!existsSync(file)) return false;
     const record = JSON.parse(readFileSync(file, 'utf8'));
@@ -2471,12 +2475,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (disposed || cfg.plannerFallback !== 'guarded' || !plannerDirectory || !actor || exec.parent ||
         summarizing.has(exec.agent.id) || aliases.successor(exec.agent.id) ||
         cfg.runnerMode !== 'wsl' || !cfg.worktree.perJob) {
-      throw new Error('仅支持本人发起的受管 DeepSeek 会话和 WSL 独立槽，自动续接无补交权限。');
+      throw new Error('补交需要启用 guarded 的受管 DeepSeek 原会话和 WSL 独立槽。');
     }
     const owner = exec.agent.id;
     const source = await conductor.waitJob(jobId, 0, exec.signal);
     const route = source.context?.routing;
-    if (source.job_id !== jobId || source.context?.owner !== owner || route?.planner_authorized !== true ||
+    if (source.job_id !== jobId || source.context?.owner !== owner || !plannerCandidate(source.context) ||
         !automaticJobAllowed(exec.agent, source) || !source.context.acceptance?.length ||
         continuations.has(`${owner}:${jobId}`) ||
         (!reserved && existsSync(plannerRecord(owner, jobId)))) throw new Error('原单已停止、已接手或缺少原会话授权。');
@@ -2599,7 +2603,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function plannerNotice(value, exec) {
     const route = value?.context?.routing;
     const owner = value?.context?.owner;
-    const recordFile = plannerDirectory && owner && route?.planner_authorized && plannerRecord(owner, value.job_id);
+    const recordFile = plannerDirectory && owner && plannerCandidate(value.context) && plannerRecord(owner, value.job_id);
     const parentRecord = recordFile && existsSync(recordFile);
     if (route?.planner_verify_parent || parentRecord) {
       const parent = route.planner_verify_parent ?? value.job_id;

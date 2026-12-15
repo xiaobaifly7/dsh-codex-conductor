@@ -2,11 +2,17 @@
 
 [English](#english)
 
+`0.9.283` 自动续接回合可补交
+
+- `guarded` 允许受管的 DeepSeek 原会话在自动续接、Goal 续轮、重启或热重载恢复后直接检查并补交符合条件的 Gemini 作业。恢复时日志位置未知也无需等新消息。用户停止仍会阻止此前作业补交。
+- 重新核验 `0.9.282` 显式标记 `planner_authorized: false` 的作业，包括旧版使用同一标记的 `observe` 作业。派单时为 `off` 的作业仍排除在外。
+- 补交仍须遵守原单范围和必写清单，通过 Astra 独立核验并逐单复核。原拒答结案仍须本人确认。
+
 `0.9.282` 规划端补交与原拒答确认
 
 - 新增 `plannerFallback`，默认 `off`。`observe` 只记录和提示补交机会。`guarded` 允许受管的 DeepSeek 会话在原作业授权范围内补交指定文件，补交结果须通过独立核验和逐单复核。
 - 原拒答结案在三种模式下都需要原会话用户本人明确确认。引用、示例和自动续接消息均不能代替确认，复核写入前会再次检查撤销。多单待确认时，用户省略作业号的首次回复只对应最近询问的作业。带未完成项完成目标时将确认绑定到目标及其版本，成功后即失效。
-- 自动恢复、指定会话恢复和热重载恢复遇到日志位置读取失败时，仍调用宿主恢复目标。位置无法确认时，补交须等到新的本人消息。
+- 自动恢复、指定会话恢复和热重载恢复遇到日志位置读取失败时，仍调用宿主恢复目标。
 
 `0.9.281` 明确复核和查询时必须传入作业号
 
@@ -686,6 +692,12 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.283` Planner submissions during automatic continuation
+
+- With `guarded`, the original managed DeepSeek session can inspect and submit eligible Gemini work during automatic continuation, goal rounds, and recovery after a restart or hot reload. An unknown recovery offset requires no new message. A user stop still blocks earlier jobs.
+- Recheck `0.9.282` jobs explicitly marked `planner_authorized: false`, including `observe` jobs that shared the flag. Jobs dispatched with `off` remain ineligible.
+- Submissions still require the original scope and required files, independent Astra verification and individual reviews. Closing the original refusal requires explicit owner confirmation.
 
 `0.9.278` Two stuck states where unloading meets merging
 - Once the intent branch ref has been updated, the merge result is returned and its commit attribution recorded (inherited continuation commits, auto-resolve source commits and the job's own commits) even if the instance unloads at that moment. Before, the abort signal was checked before the result: the ref had moved but an abort was thrown and nothing was attributed; the next instance only got `nothing` and never recorded it, so merging the intent into main was blocked by `unattributed_commits` for good. Busy retries still check the abort signal before starting another attempt.

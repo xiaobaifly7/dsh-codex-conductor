@@ -7983,6 +7983,12 @@ def planner_relative(path, cwd, root, *, scope=False):
     return relative if scope and relative == "." else planner_path(relative)
 
 
+def planner_candidate(context):
+    flag = context.get("routing", {}).get("planner_authorized")
+    # Match the host's 0.9.282 recheck, excluding dispatches with fallback off.
+    return flag is True or (flag is False and context.get("dispatcher", {}).get("version") == "0.9.282")
+
+
 def planner_parent(parent_id, owner, reason):
     directory = job_directory(parent_id)
     source = task_record(directory)
@@ -7990,7 +7996,7 @@ def planner_parent(parent_id, owner, reason):
     routing = context["routing"]
     if (not owner or owner != context["owner"] or source.get("engine") != "gemini" or not context["write"] or
             context.get("verification_of") or not source.get("scope") or source.get("writable_roots") or
-            routing.get("planner_authorized") is not True or not routing.get("worktree_job_id") or not routing.get("required_writes") or
+            not planner_candidate(context) or not routing.get("worktree_job_id") or not routing.get("required_writes") or
             any(routing.get(k) for k in ("worktree_lock_all", "worktree_shared_ignored_roots", "auto_resolve",
                                          "dag_id", "dag_node_id", "planner_parent_job_id"))):
         raise ValueError("an eligible, owned Gemini writer with a private slot is required")
@@ -8316,7 +8322,7 @@ def claim_continuation(context):
     if not (parent / "args.json").is_file():
         return True
     source = task_record(parent).get("context") or {}
-    if source.get("owner") != context["owner"] or not source.get("routing", {}).get("planner_authorized"):
+    if source.get("owner") != context["owner"] or not planner_candidate(source):
         return True
     with acquire_file_lock(parent / "planner-child.lock", blocking=True):
         reservation = parent / "planner-child.json"
