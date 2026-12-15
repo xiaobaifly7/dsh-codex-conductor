@@ -351,7 +351,7 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     let attempts = 0;
     const planner = {
       childId, closures: 0,
-      policy: { trustedTools: new Map([['update_goal', () => {}]]), authorize: async () => scenario === 'unapproved' ? undefined :
+      policy: { trustedTools: new Map([['update_goal', () => {}]]), authorize: async () => scenario === 'unapproved' ? { allowed: false, version: 'policy-1' } :
         { allowed: true, version: 'policy-1', targetMissing: scenario === 'no-product' } },
       start(payload, jobs, approval) {
         planner.approval = approval;
@@ -435,14 +435,14 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       assert.match(receipt.next, /向用户如实汇报/);
       assert.equal(planner.closures, 1);
       assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
-      if (scenario !== 'no-policy') assert.match((await complete()).content[0].text, /拒答未补成、已按偏差结案/);
+      assert.match((await complete()).content[0].text, /拒答未补成、已按偏差结案/);
     };
     const initial = await status(job_id);
     if (scenario === 'no-policy') {
-      assert.equal(initial.verification_status, 'accepted_deviations');
-      await gap(initial, /独立裁决/);
+      assert.match(initial.next, /codex_planner_fallback\(action="inspect"\)/);
+      assert.notEqual(initial.verification_status, 'accepted_deviations');
+      assert.equal(planner.closures, 0);
       assert.equal(attempts, 0);
-      return;
     }
     const fallback = args => run('codex_planner_fallback', args);
     const inspect = () => fallback({ action: 'inspect', job_id, paths: ['src/a.txt'] });
@@ -480,6 +480,7 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     }
     if (scenario === 'unapproved') {
       await assert.rejects(inspect(), /裁决|授权/);
+      assert.equal(planner.closures, 0);
       return;
     }
     await assert.rejects(fallback({ action: 'inspect', job_id, paths: ['src/protected.txt'] }), /范围|必写/);
@@ -560,6 +561,12 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     assert.equal(attempts, 1);
     const child = h.jobs.get(childId);
     const route = child.context.routing;
+    if (scenario === 'no-policy') {
+      await planner.approval.check();
+      assert.equal(route.planner_reason, 'model_refused');
+      assert.equal(planner.closures, 0);
+      return;
+    }
     if (scenario === 'failed-child') {
       Object.assign(child, { status: 'failed', execution_status: 'failed', error_kind: 'planner_patch_failed',
         error: '写入失败', needs_manual_review: true });

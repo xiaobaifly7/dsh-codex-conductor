@@ -6676,7 +6676,7 @@ def check_planner_resolution(value, review, resolution):
             row["status"] == "met" or not row.get("accepted") for row in review["criteria"])):
         raise ValueError("a delivery gap must record the unmet criteria and reason")
     if not reservation.exists():
-        if outcome in ("empty", "unavailable") and not resolution.get("child_id"):
+        if outcome == "empty" and not resolution.get("child_id"):
             return
         raise ValueError("missing reserved planner child")
     record = json.loads(reservation.read_text("utf-8"))

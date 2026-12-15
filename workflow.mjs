@@ -156,7 +156,7 @@ export function withoutVerificationProduct(value) {
     (value.context?.write === false || Array.isArray(value.files_changed));
 }
 
-// boundaryAllowed 和 targetMissing 由宿主独立核实，不能从报告、工具入参或用户结案答复推导。
+// 授权边界和交付缺口由插件核实，宿主提供裁决服务时还需通过裁决。
 export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMissing } = {}) {
   const result = (action, reason) => ({
     action: mode === 'observe' && action !== 'skip' ? 'observe' : action, reason, parent_job_id: value?.job_id,

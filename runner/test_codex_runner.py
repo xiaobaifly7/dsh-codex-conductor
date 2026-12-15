@@ -9496,6 +9496,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(submit(review)["error_kind"], "bad_arguments")
         review["criteria"] = [dict(index=1, status="blocked", evidence="提交为空", accepted="无交付")]
         self.assertEqual(self.submit_review(parent.name, review, "owner-a")["error_kind"], "bad_arguments")
+        unavailable = {**review, "planner_resolution": {**resolution, "outcome": "unavailable"}}
+        self.assertEqual(submit(unavailable)["error_kind"], "bad_arguments")
         result = submit(review)
         self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
         self.assertEqual(result["verification"]["planner_resolution"], resolution)

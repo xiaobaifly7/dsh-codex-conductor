@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.285` 完整拒答交由 DeepSeek 补交
+
+- 宿主缺少 `plannerFallbackPolicy` 时，通过本地检查的 Gemini 完整拒答进入 `inspect`。移除因缺少服务直接按偏差结案的路径。宿主提供裁决时仍须明确授权。空提交、子单失败和核验未通过仍记录未交付偏差。
+- `guarded` 可通过 `firstPartyTools` 绑定 bili 的 `compress`、宿主读工具和 Goal 等工具的实现。支持迟注册及恢复，继续核对实际执行函数和读范围。
+
 `0.9.283` 自动续接回合补交与拒答自动结案
 
 - `guarded` 允许受管的 DeepSeek 原会话在自动续接、Goal 续轮、重启或热重载恢复后直接检查并补交符合条件的 Gemini 作业。恢复时日志位置未知也无需等新消息。用户停止仍会阻止此前作业补交。
@@ -693,6 +698,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.285` Send eligible full refusals to DeepSeek
+
+- When the host lacks `plannerFallbackPolicy`, eligible full Gemini refusals now lead to `inspect`. Removed automatic deviation closure for a missing service. An installed service must approve the request. Empty submissions, failed children and failed verification still record delivery gaps.
+- `guarded` can use `firstPartyTools` to pin bili compression, host readers and Goal tools. Late registration and restoration preserve implementation and read scope checks.
 
 `0.9.283` Automatic continuation and refusal closeout
 

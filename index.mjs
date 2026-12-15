@@ -2510,16 +2510,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         r?.planner_parent_job_id === jobId || job.context?.continuation?.parent_job_id === jobId ||
         (source.thread_id && source.thread_id === job.thread_id && job.started_at > source.started_at));
     })) throw new Error('无法排除已有替代或续接单。');
-    // 拒答必须由独立宿主策略判定。模型参数、回执文本和用户结案消息都不能充当判定。
+    // 本地条件已通过。宿主提供裁决服务时，plannerRuling 还会要求明确授权。
     const ruling = await plannerRuling({ source, owner, actor, base, files });
     const targetMissing = source.status === 'completed' && (ruling?.targetMissing ||
       (await plannerSnapshot(repo, base, files, files, exec.signal)).every(item => item.text === null));
-    const decision = plannerFallbackDecision(source, { mode: cfg.plannerFallback, boundaryAllowed: Boolean(ruling), targetMissing });
-    if (decision.reason === 'refusal_boundary' && !ruling) {
-      throw Object.assign(new Error('宿主缺少独立裁决，无法授权补交。'), { unavailableParent: source });
-    }
-    if (decision.action !== 'inspect') throw new Error(`原单待独立裁决（${decision.reason}），授权不足。`);
-    const version = ruling?.version ?? 'missing-implementation-v1';
+    const decision = plannerFallbackDecision(source, { mode: cfg.plannerFallback, boundaryAllowed: true, targetMissing });
+    if (decision.action !== 'inspect') throw new Error(`原单待复查（${decision.reason}），授权不足。`);
+    const version = ruling?.version ?? 'local-eligibility-v1';
     const binding = JSON.stringify([actor, owner, source.context, source.scope, source.finished_at, source.verification,
       source.refusal, source.structured, decision.reason, intent, base, version]);
     return { owner, actor, base, cwd, source, files, repo, worktree, reason: decision.reason, binding, version, ruling };
@@ -2699,9 +2696,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const request = await withPlannerGit(() => authorizePlanner(value.job_id, exec));
         return plannerFallbackNotice({ ...decision, reason: request.reason, action: 'inspect' });
       } catch (error) {
-        if (error.unavailableParent) {
-          return closePlannerRefusal(error.unavailableParent, exec, 'unavailable', error.message);
-        }
         return `Gemini 父单 ${value.job_id}（${decision.reason}）。${errorText(error)}`;
       }
     }
@@ -14637,7 +14631,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   if (cfg.roots.length) {
     if (cfg.plannerFallback === 'guarded') {
-      bindPlannerTools(cfg, ctx.tools, plannerTools, ctx.get?.('plannerFallbackPolicy')?.trustedTools);
+      bindPlannerTools(cfg, ctx.tools, plannerTools, ctx.get?.('plannerFallbackPolicy')?.trustedTools, ctx);
     }
     ctx.tools.guard((exec) => {
       try {
