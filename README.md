@@ -21,7 +21,9 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 ### 第一方可信工具名单
 
-`firstPartyTools` 默认 `[]`，仅在 `plannerFallback: guarded` 下生效。把以下字段放在 conductor 插件的 `config` 里，按该 profile 实际加载的工具删减。使用精确工具名，通配符、MCP 别名和任意自定义工具无效。
+`firstPartyTools` 默认 `[]`，仅在 `plannerFallback: guarded` 下生效。把以下字段放在 conductor 插件的 `config` 里，按该 profile 实际加载的工具删减。使用精确工具名，通配符、MCP 别名和任意自定义工具无效。`dsh-ops` 读工具也需要列入名单或由宿主显式提供可信引用。
+
+`off` 和 `observe` 沿用原有工具策略。使用 `toolPolicy: allowlist` 时，需在 `allowTools` 中明确放行所需的 bili、问答和目标工具。`products` 下，仅 `guarded` 支持通过 `dir` 单独指定 `obsidian_search` 的搜索范围。同时提供 `path` 和 `dir` 时会核对两个范围。
 
 ```yaml
 plannerFallback: guarded
@@ -64,9 +66,11 @@ firstPartyTools:
 
 ### 暂缓旧任务
 
-当 `codex_run` 只被需用户决定的无交付任务挡住时，规划端应立即用 `ask_user_question` 列出任务，提供放弃结案、返工、暂缓三个选项。暂缓请由用户本人在对话中直接发消息，例如“暂缓「整理报告」”或“这些旧任务先不管”。未点名时按发言前同会话最近一次 `codex_run` 拒绝清单绑定。升级前的原话和回执也有效。问答代答、`plannerAnswers` 和自动续接消息均无效。
+当 `codex_run` 只被需用户决定的无交付任务挡住时，规划端应立即用 `ask_user_question` 列出任务，提供放弃结案、返工、暂缓三个选项。暂缓请由用户本人在已登录的 DSH 桌面或网页原会话输入框直接发消息，例如“暂缓「整理报告」”或“这些旧任务先不管”。未点名时按发言前同会话最近一次 `codex_run` 拒绝清单绑定，支持升级前的回执。
 
-插件在状态目录的 `deferred-closeouts.json` 记录会话、用户消息 ID、消息时间和任务号，保留原验收状态。暂缓后可派新单，拒绝回执、唤醒和续轮提示跳过这些任务。`codex_status` 和 `update_goal(action=complete)` 的收尾检查仍显示“已暂缓”，目标须等这些任务处理完才能完成。
+插件核对宿主认证的浏览器提交、入队消息和最终会话记录。仅有 `rpcId`、`owner` 字段或历史消息不能证明本人提交。缺少原生提交凭据的旧消息和旧暂缓记录需要本人重新确认。问答代答、`plannerAnswers` 和自动续接消息均无效。
+
+插件在状态目录的 `deferred-closeouts.json` 记录会话、浏览器提交 ID、用户消息 ID、消息时间和任务号，保留原验收状态。暂缓后可派新单，拒绝回执、唤醒和续轮提示跳过这些任务。`codex_status` 和 `update_goal(action=complete)` 的收尾检查仍显示“已暂缓”，目标须等这些任务处理完才能完成。
 
 `0.9.239`：原会话恢复派活前，若整条后继链都在本宿主归档列表中，且已加载的后继没有运行中或未知状态，插件自动撤回原会话到直接后继的交接，恢复任务归属和通知路由，并在交接历史记录原因“后继已归档，前任恢复工作”。不加载冷会话，也不把 `session/not-found` 当作放行依据；条件不满足时保留交接，并提示到插件面板手动撤回。后继会话不因前任活动而被阻挡。
 
@@ -811,15 +815,19 @@ After an upgrade, `guarded` rechecks `0.9.282` jobs marked `planner_authorized: 
 
 `firstPartyTools` defaults to `[]` and applies only to `plannerFallback: guarded`. Add exact tool names to the plugin's `config`, for example `firstPartyTools: [compress, acp_status, ops_grep, obsidian_read, ask_user_question, get_goal, update_goal]`. The [desktop example](#第一方可信工具名单) lists the default bili names and supported desktop readers. Wildcards, MCP aliases and arbitrary custom names are ignored.
 
+`dsh-ops` readers also require a listing or an explicit trusted reference from the host. In `off` and `observe` with `toolPolicy: allowlist`, include the desired bili, question and goal tools in `allowTools`. Only `guarded` accepts `dir` alone to scope `obsidian_search` in `products` mode. When both `path` and `dir` are supplied, both must be within scope.
+
 Reserve listed names for trusted plugins in the profile. DSH emits `tools/change` without identifying the publisher. Conductor pins existing functions at startup and captures late registrations synchronously. Removal frees the name before bili restores it during the same event. A restored object must retain its original function. A fresh registration can supply a new object. Agent presets are captured at creation. Where available, the `dsh-ops` registrar authenticates new publications when grants rotate.
 
 The synchronous guard and execution middleware compare the function visible to the agent and step. Function swaps, scoped shadows and unrelated change events cannot grant trust. Dynamic registration by the planner stays blocked and `products` checks read targets. Explicit `plannerFallbackPolicy.trustedTools` references take precedence. A full refusal still requires `plannerFallbackPolicy.authorize` for submission. If that service is absent, eligible parent jobs close automatically with deviations and require no owner confirmation.
 
 ### Deferring earlier jobs
 
-When only the owner can resolve jobs with missing deliverables, `codex_run` asks the planner to list them via `ask_user_question` and offer abandonment, rework or deferral. The owner can send “暂缓「整理报告」” for a named task or “这些旧任务先不管” for the last `codex_run` refusal in that session before the message. This also works with pre-upgrade messages and receipts. Proxy answers, `plannerAnswers` and automatic continuation messages cannot grant deferral.
+When only the owner can resolve jobs with missing deliverables, `codex_run` asks the planner to list them via `ask_user_question` and offer abandonment, rework or deferral. In the original DSH desktop or browser session, the owner can send “暂缓「整理报告」” for a named task or “这些旧任务先不管” for the last `codex_run` refusal before the message, including pre-upgrade receipts.
 
-`deferred-closeouts.json` in the state directory stores the session, user message ID, message time and job IDs. Deferred jobs retain their review state and allow new dispatches. Refusals, wake notifications and continuation prompts omit them. `codex_status` and `update_goal(action=complete)` still show “已暂缓” and the goal stays open until the jobs are resolved.
+Conductor matches the authenticated owner browser submission to the queued and delivered messages. Older messages and deferrals without this evidence require a fresh owner confirmation. Message fields alone, proxy answers, `plannerAnswers` and automatic continuation messages cannot grant deferral.
+
+`deferred-closeouts.json` in the state directory stores the session, browser request ID, user message ID, message time and job IDs. Deferred jobs retain their review state and allow new dispatches. Refusals, wake notifications and continuation prompts omit them. `codex_status` and `update_goal(action=complete)` still show “已暂缓” and the goal stays open until the jobs are resolved.
 
 `0.9.239`: Before restoring dispatch in a predecessor session, the plugin automatically reverts its direct hand-over only when every successor is archived in this host and no loaded successor is running or has an unknown status. This restores task ownership and notice routing and records the reason in hand-over history. It neither loads cold sessions nor treats `session/not-found` as permission to proceed. Otherwise, the link stays in place and the refusal points to manual reversion in the plugin panel. Successors are never blocked by predecessor activity.
 

@@ -67,8 +67,9 @@ function opsOwner(ctx) {
 }
 
 // 只有配置指定的第一方工具能从 profile 注册表取得信任。MCP 别名、通配符和自定义工具不参与。
-function bindFirstParty(firstParty, tools, ctx, ownsOps) {
+function bindFirstParty(firstParty, tools, ctx) {
   if (!firstParty.size) return;
+  const ownsOps = opsOwner(ctx);
   const published = new WeakMap();
   const ops = new Set([...firstParty].filter(name => ownsOps && name.startsWith('ops_')));
   const globalPins = new Map();
@@ -119,29 +120,16 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
   }
   for (const name of PLANNER_TOOLS) pin(name);
   for (const name of trustedTools?.keys?.() ?? []) pin(name);
-  const ownsOps = opsOwner(ctx);
   const firstParty = new Set((cfg.firstPartyTools ?? []).filter(name =>
     PLANNER_TOOLS.has(name) || (!name.includes('__') && !name.startsWith('wsl-') && knownReader(name))));
-  const profilePin = bindFirstParty(firstParty, tools, ctx, ownsOps);
-  const scoped = new WeakMap();
+  const profilePin = bindFirstParty(firstParty, tools, ctx);
   // DSH 的 agent 局部注册能遮蔽全局同名工具，按本步骤实际可执行的定义核对。
   cfg.plannerToolAllowed = (name, exec) => {
-    const bindings = scoped.get(exec.agent);
-    const local = bindings?.get(name);
-    if (!local) {
-      pin(name);
-      if (pinned.has(name) || firstParty.has(name)) {
-        const tool = tools.get?.(name, exec.agent, exec.toolSet);
-        const expected = pinned.get(name) ?? profilePin(name, exec.agent, tool);
-        return typeof expected === 'function' && expected === tool?.execute;
-      }
-      if (!exec.agent || !ownsOps || !name.startsWith('ops_') || !knownReader(name)) return false;
-    }
-    const definition = tools.get?.(name, exec.agent, exec.toolSet);
-    if (definition?.name !== name || typeof definition.execute !== 'function' || !ownsOps(ctx, definition)) return false;
-    if (local) return local === definition.execute;
-    scoped.set(exec.agent, (bindings ?? new Map()).set(name, definition.execute));
-    return true;
+    pin(name);
+    if (!pinned.has(name) && !firstParty.has(name)) return false;
+    const tool = tools.get?.(name, exec.agent, exec.toolSet);
+    const expected = pinned.get(name) ?? profilePin(name, exec.agent, tool);
+    return typeof expected === 'function' && expected === tool?.execute;
   };
 }
 
@@ -186,7 +174,7 @@ function matchesTool(lower, patterns) {
 export function knownTool(name, cfg = {}) {
   const lower = String(name ?? '').toLowerCase();
   return CONDUCTOR_TOOLS.has(lower) || (lower === 'gemini_write' && Boolean(cfg.gemini)) || lower === 'tool_call' ||
-    Object.hasOwn(SHELL_TOOLS, lower) || SESSION_TOOLS.has(lower) || knownReader(lower) ||
+    Object.hasOwn(SHELL_TOOLS, lower) || (cfg.plannerFallback === 'guarded' && SESSION_TOOLS.has(lower)) || knownReader(lower) ||
     (lower.startsWith('mcp__') && matchesTool(lower, cfg.mcpWriteAllow)) || matchesTool(lower, cfg.allowTools);
 }
 
@@ -1158,15 +1146,15 @@ function obsidianVaultRoot(allow) {
   return roots.size === 1 ? [...roots][0] : '';
 }
 
-export function plannerReadTargets(exec, cwd = exec?.agent?.session?.header?.cwd, plannerReadAllow = [], allowCommands = []) {
+export function plannerReadTargets(exec, cwd = exec?.agent?.session?.header?.cwd, plannerReadAllow = [], allowCommands = [], plannerFallback) {
   const name = String(exec?.name ?? '').split('__').at(-1).toLowerCase();
   const args = exec.arguments ?? {};
   if (name === 'obsidian_list') return [];
   if (OBSIDIAN_READS.includes(name)) {
     if (frontmatterWrite(exec)) return null;
-    // dsh-obsidian scopes search by dir. Check it alongside any paths supplied by other adapters.
+    // 只有 guarded 可单凭 dir 限定搜索。与 path 并存时始终核对两者。
     const values = OBSIDIAN_PATH_KEYS.filter(key => args[key] !== undefined).map(key => args[key]);
-    if (name === 'obsidian_search' && args.dir !== undefined) values.push(args.dir);
+    if (name === 'obsidian_search' && args.dir !== undefined && (plannerFallback === 'guarded' || values.length)) values.push(args.dir);
     if (!values.length || values.some(value => Array.isArray(value) && !value.length)) return null;
     const inputs = values.flat(); // An unscoped search may read the entire vault.
     const root = obsidianVaultRoot(plannerReadAllow);
@@ -1269,7 +1257,8 @@ export function createProductReads(cfg, refresh, { now = Date.now, plannerFile =
     const owner = exec?.agent?.id;
     const state = owner ? stateFor(owner) : undefined;
     if (state) recoverGemini(state, exec);
-    const targets = plannerReadTargets(exec, cwd, [...cfg.plannerReadAllow ?? [], ...state?.gemini ?? []], cfg.allowCommands);
+    const targets = plannerReadTargets(exec, cwd, [...cfg.plannerReadAllow ?? [], ...state?.gemini ?? []],
+      cfg.allowCommands, cfg.plannerFallback);
     if (targets?.length === 0) return undefined;
     if (state?.gemini.size && targets?.some(file => [...state.gemini].some(body => under(body, file)))) return GEMINI_READ_DENY;
     if (state?.gemini.size && !targets) {

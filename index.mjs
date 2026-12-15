@@ -12,6 +12,7 @@
 //
 // 护栏 fail-closed：范围内判定出错就拒绝并给出原因；范围外的会话完全不受影响。
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs, { readFileSync, readdirSync, existsSync, mkdirSync, openSync, closeSync, writeFileSync } from 'node:fs';
@@ -3531,24 +3532,58 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   const deferredFile = stateDirectory && path.join(stateDirectory, 'deferred-closeouts.json');
   const deferralReplies = new WeakMap();
+  // DSH 对浏览器本人和进程内代发都可能省略 principal。仅在本人浏览器提交原生 prompt 时核对入队消息。
+  if (cfg.closeoutGuard !== false) ctx.inject?.(['connection'], scope => {
+    const connection = scope.get('connection');
+    if (connection?.browserPeer?.principal?.kind !== 'owner' || typeof connection.admit !== 'function') return;
+    const promptBody = new AsyncLocalStorage();
+    scope.on('connection/request', async (req, _res, next) => {
+      if (req.method !== 'POST' || req.url !== '/api/session/prompt' ||
+          connection.admit(req).peer !== connection.browserPeer) return next();
+      const chunks = [];
+      const collect = chunk => chunks.push(chunk);
+      // 仍由宿主 bridge 的异步迭代器拉取数据，监听器只在本请求内借用已读的块。
+      req.pause();
+      req.on('data', collect);
+      try { return await promptBody.run(chunks, next); }
+      finally {
+        req.off('data', collect);
+        chunks.length = 0;
+      }
+    });
+    scope.on('agent/inbox/inserted', ({ agent, message }) => {
+      const chunks = promptBody.getStore();
+      if (!chunks?.length || !message.id || message.source?.kind !== 'user' || message.source.principal !== undefined) return;
+      const reply = messageText({ data: message });
+      if (!/暂缓|不管|不处理/u.test(reply)) return;
+      let request;
+      try { request = JSON.parse(Buffer.concat(chunks).toString('utf8')).payload?.args?.request; }
+      catch { return; }
+      if (request?.sessionId !== agent.id || request.requestId !== message.source.rpcId ||
+          !THREAD_ID.test(request.requestId) || messageText({ data: request }) !== reply) return;
+      const log = agent.session.log;
+      let cursor = deferralReplies.get(log);
+      if (!cursor) {
+        cursor = { length: log.length, inputs: new Map(), replies: [] };
+        deferralReplies.set(log, cursor);
+      }
+      cursor.inputs.set(message.id, { rpcId: request.requestId, reply });
+    });
+    return () => promptBody.disable();
+  });
   function ownerDeferrals(log) {
-    // 长会话的历史日志只扫一次，后续只检查追加的事件。
-    let cursor = deferralReplies.get(log);
-    if (!cursor || log[cursor.length - 1] !== cursor.last) {
-      cursor = { length: 0, replies: [] };
-      deferralReplies.set(log, cursor);
-    }
+    const cursor = deferralReplies.get(log);
+    if (!cursor) return [];
     for (; cursor.length < log.length; cursor.length++) {
       const event = log[cursor.length];
-      if (event?.type !== 'user/message' || !event.data?.id || !humanReply(event)) continue;
-      const source = event.data.source;
-      // 旧桌面客户端不写 principal，原生输入有 UUID rpcId。
-      if (!ownerSource(source) && (source.principal !== undefined || !THREAD_ID.test(source.rpcId))) continue;
-      const reply = messageText(event);
+      if (event?.type !== 'user/message') continue;
+      const input = cursor.inputs.get(event.data?.id);
+      if (!input) continue;
+      cursor.inputs.delete(event.data.id);
       const at = event.at ?? event.time;
-      if (Number.isFinite(at) && /暂缓|不管|不处理/u.test(reply)) cursor.replies.push({ event, at, reply });
+      if (Number.isFinite(at) && humanReply(event) && event.data.source.rpcId === input.rpcId &&
+          messageText(event) === input.reply) cursor.replies.push({ event, at, ...input });
     }
-    cursor.last = log.at(-1);
     return cursor.replies;
   }
   function ownerDeferredIds(agent, jobs = [], pending) {
@@ -3572,14 +3607,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       };
       const seen = new Set();
       for (const record of store.deferredRecords) {
-        if (!owns(owner, record.session)) continue;
+        if (!record.browser_prompt_id || !owns(owner, record.session)) continue;
         seen.add(record.message_id);
         for (const id of record.job_ids) if (active(id, record.at)) ids.add(id);
       }
       const log = agent.session?.log;
       if (!Array.isArray(log)) return ids;
       let receipts;
-      for (const { event, at, reply } of ownerDeferrals(log)) {
+      for (const { event, at, reply, rpcId } of ownerDeferrals(log)) {
         if (seen.has(event.data.id)) continue;
         if (!receipts) {
           let lines = [];
@@ -3596,7 +3631,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (!targets.length) continue;
         const key = targets.join(',');
         if (bindReply(owner, event, 'defer', key, log)?.targets !== key) continue;
-        const record = { session: owner, message_id: event.data.id, at, job_ids: targets };
+        const record = { session: owner, message_id: event.data.id, browser_prompt_id: rpcId, at, job_ids: targets };
         const updated = [...store.deferredRecords, record];
         if (deferredFile) writeJsonAtomic(deferredFile, updated);
         store.deferredRecords = updated;

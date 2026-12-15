@@ -132,18 +132,37 @@ test('first-party trust cannot authorize planner registrations, agent shadows or
   await check('obsidian_read', /可信实现/);
 });
 
-test('session housekeeping works in products, guarded and allowlist with pinned implementations', () => {
+test('off preserves the empty allowlist for all 15 session tools and guarded admits pinned implementations', () => {
   const trusted = new Map(sessionTools.map(name => [name, () => {}]));
   const tools = new Map([...trusted].map(([name, execute]) => [name, { execute }]));
-  const failures = [];
-  for (const [plannerFallback, toolPolicy] of [['off', 'denylist'], ['guarded', 'denylist'], ['off', 'allowlist'], ['guarded', 'allowlist']]) {
-    const cfg = { ...config('products'), plannerFallback, toolPolicy };
+  for (const [plannerFallback, toolPolicy] of [['off', 'denylist'], ['guarded', 'denylist'], ['off', 'allowlist'],
+    ['observe', 'allowlist'], ['guarded', 'allowlist']]) {
+    const cfg = { ...config('products'), plannerFallback, toolPolicy, allowTools: [] };
     bindPlannerTools(cfg, tools, new Map(), trusted);
-    for (const name of sessionTools) {
-      if (decide(call(name, { action: 'progress' }), cfg)) failures.push(`${plannerFallback}/${toolPolicy}/${name}`);
-    }
+    const denied = sessionTools.filter(name => decide(call(name, { action: 'progress' }), cfg));
+    const expected = toolPolicy === 'allowlist' && plannerFallback !== 'guarded' ? sessionTools : [];
+    assert.deepEqual(denied, expected, `${plannerFallback}/${toolPolicy}`);
   }
-  assert.deepEqual(failures, []);
+});
+
+test('off keeps dir-only obsidian_search outside products, guarded checks dir and conflicting paths', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'guard-search-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(path.join(root, '.obsidian'));
+  const reports = path.join(root, 'reports');
+  mkdirSync(reports);
+  const search = args => call('obsidian_search', { query: 'title', ...args });
+  for (const plannerFallback of ['off', 'observe', 'guarded']) {
+    const scope = createProductReads({ ...config('products'), plannerFallback, plannerReadAllow: [reports] }, completed);
+    assert.equal(await scope.check(search({ path: 'reports' })), undefined);
+    const dirOnly = search({ dir: 'reports' });
+    if (plannerFallback === 'guarded') assert.equal(await scope.check(dirOnly), undefined);
+    else {
+      assert.match(scope.checkSync(dirOnly), /内容搜索不得无范围/);
+      assert.match(await scope.check(dirOnly), /内容搜索不得无范围/);
+    }
+    assert.ok(await scope.check(search({ path: 'reports', dir: 'raw' })));
+  }
 });
 
 test('guarded keeps synchronous and execution checks aligned for session tools and scoped product readers', async t => {
@@ -203,7 +222,7 @@ test('guarded keeps synchronous and execution checks aligned for session tools a
   }
 });
 
-test('guarded authenticates late dsh-ops publications per agent through the profile registrar', async t => {
+test('guarded rejects unlisted dsh-ops even with registrar ownership and pins listed publications before first use', async t => {
   const { apply } = await import('./index.mjs');
   const dir = mkdtempSync(path.join(tmpdir(), 'conductor-ops-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -226,21 +245,17 @@ test('guarded authenticates late dsh-ops publications per agent through the prof
     tools: { register() {}, guard(check) { guard = check; }, get: (name, agent) => definitions.get(agent?.id)?.get(name) },
   }, { stateDir: dir, plannerFallback: 'guarded', workspaces: ['/repo'], plannerReads: 'products', autoVerify: 'off',
     firstPartyTools: ['ops_inspect_local_file'], plannerReadAllow: ['/repo/report.md'] });
-  const original = { name: 'ops_glob', execute() {} };
-  definitions.set('S1', new Map([['ops_glob', original]]));
-  assert.ok(guard(exec));
-  owned.add(original);
-  assert.equal(guard(exec), undefined);
-  assert.equal(await execute(exec, async () => 'dispatched'), 'dispatched');
-  original.execute = () => {};
-  assert.ok(guard(exec));
-  assert.equal((await execute(exec, () => assert.fail())).isError, true);
-  const other = { name: 'ops_glob', execute() {} };
-  owned.add(other);
-  definitions.set('S2', new Map([['ops_glob', other]]));
-  assert.equal(guard(call('ops_glob', {}, 'S2')), undefined);
-  definitions.get('S1').set('ops_glob', other);
-  assert.ok(guard(exec));
+  for (const request of [exec, call('ops_glob', {}, 'S2')]) {
+    const tool = { name: 'ops_glob', execute() {} };
+    owned.add(tool);
+    definitions.set(request.agent.id, new Map([[tool.name, tool]]));
+    change();
+    if (request === exec) tool.execute = () => {};
+    const denied = guard(request);
+    const result = await execute(request, async () => 'dispatched');
+    assert.match(denied, /可信实现/);
+    assert.equal(result.error.message, denied);
+  }
   const inspect = { ...exec, name: 'ops_inspect_local_file', arguments: { path: '/repo/report.md' } };
   for (let grant = 0; grant < 2; grant++) {
     const tool = { name: inspect.name, execute() {} };
