@@ -24,6 +24,11 @@ test('review focus: an unnamed decision applies only to the focused job and neve
   assert.equal(userDecisions('J1', '第五条接受', [jobs[0]], [5]).get('5'), 'open');
 });
 
+test('review focus regression: a job outside the current candidate pool cannot use focus', () => {
+  const jobs = [{ job_id: 'J2' }, { job_id: 'J3' }];
+  assert.equal(userDecisions('J1', '第五条接受', jobs, [5], 'J1').size, 0);
+});
+
 test('strict keeps any mapped not_met row even when a later row and the review say blocked', () => {
   const criteria = report().criteria;
   criteria[1].status = 'not_met';

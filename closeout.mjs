@@ -123,7 +123,7 @@ export function userDecisions(jobId, reply, candidates = [], indexes = [], focus
   };
   let target;
   if (candidates.length === 1) target = candidates[0].job_id;
-  else if (candidates.length > 1) target = focusJobId;
+  else if (candidates.length > 1 && focusJobId && candidates.some(job => job.job_id === focusJobId)) target = focusJobId;
   for (const line of reply.split(/[\n。；;]/u)) {
     for (const part of decisionClauses(line, jobId, candidates)) {
       const text = part.replace(/^(?:但是?|不过)/u, '').replace(/[.!！]$/u, '');
