@@ -156,6 +156,66 @@ export function withoutVerificationProduct(value) {
     (value.context?.write === false || Array.isArray(value.files_changed));
 }
 
+// boundaryAllowed 和 targetMissing 由宿主独立核实，不能从报告、工具入参或用户结案答复推导。
+export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMissing } = {}) {
+  const result = (action, reason) => ({
+    action: mode === 'observe' && action !== 'skip' ? 'observe' : action, reason, parent_job_id: value?.job_id,
+  });
+  if (mode !== 'observe' && mode !== 'guarded') return result('skip', 'off');
+  const context = value?.context;
+  const routing = context?.routing;
+  const refused = value?.status === 'failed' && value.error_kind === 'model_refused';
+  if ((!refused && (value?.status !== 'completed' || value.error_kind)) ||
+      value.task_options?.engine !== 'gemini' || context?.write !== true || context.verification_of ||
+      routing?.auto_resolve || routing?.dag_id || routing?.dag_node_id || routing?.planner_parent_job_id ||
+      ['verified', 'report_accepted', 'accepted_deviations', 'invalid', 'unknown'].includes(verificationOf(value))) {
+    return result('skip', 'ineligible_job');
+  }
+  const scope = value.scope_paths ?? value.scope;
+  if (!nonempty(value.job_id) || !nonempty(context.owner) || !nonempty(routing?.intent_id) ||
+      !nonempty(routing.worktree_job_id) || !nonempty(routing.worktree_path) || !nonempty(routing.worktree_repo) ||
+      !strings(scope) || !scope.length || !scope.every(nonempty) ||
+      !strings(routing.required_writes) || !routing.required_writes.length || !routing.required_writes.every(nonempty) ||
+      value.task_options.writable_roots?.length || routing.worktree_shared_ignored_roots?.length || routing.worktree_lock_all) {
+    return result('skip', 'unsupported_scope');
+  }
+  if (value.needs_manual_review || value.manual_review_reason || value.worktree_commit_error || value.rolled_back_at || value.cleanup_pending ||
+      value.out_of_scope?.length || value.unexpected_deletions?.length || value.files_changed_elsewhere?.length ||
+      value.files_changed_elsewhere_total) return result('review', 'delivery_conflict');
+  const report = reportOf(value);
+  if (value.refusal_scope === 'partial' || value.worktree_commit || value.worktree_commits?.length ||
+      value.worktree_delivery_paths?.length || report?.items_obtained > 0 || value.criteria_counts?.met > 0 ||
+      report?.criteria?.some?.(row => row?.status === 'met') || value.files_changed?.length ||
+      value.files_changed_total > 0 || value.write_paths?.length || value.output || value.diff_files ||
+      report?.files_changed?.length) return result('review', 'existing_product');
+  if (!nonempty(routing.worktree_base) || (value.worktree_head && value.worktree_head !== routing.worktree_base) ||
+      !Array.isArray(value.files_changed) || value.files_changed_total !== 0 || value.diff_status !== 'empty') {
+    return result('review', 'missing_baseline');
+  }
+  const blockers = validReport(report) ? report.blockers ?? [] : [];
+  const current = blockingState(value).blockers;
+  if ([...blockers, ...current].some(item => questionKind(item) || item.kind === 'environment')) return result('wait', 'blocked');
+  if (refused) {
+    if (value.refusal_scope !== 'full') return result('assess', value.refusal_scope === 'filtered' ? 'filtered' : 'unknown_refusal');
+    const refusal = value.refusal;
+    const evidence = [refusal?.matched, refusal?.excerpt, value.error, report?.summary, ...blockers.map(item => item.message)].join('\n');
+    if (refusal?.reason === 'filter' || routing.high_risk || /安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered/iu.test(evidence)) {
+      return result('assess', 'policy_refusal');
+    }
+    if (boundaryAllowed !== true || !['reply', 'blocker'].includes(refusal?.reason) || !nonempty(refusal.excerpt)) {
+      return result('assess', 'refusal_boundary');
+    }
+    return result('inspect', 'model_refused');
+  }
+  if (!validReport(report) || value.report_status === 'invalid' || !sameCriteria(report, context.acceptance) ||
+      report.criteria.some((row, i) => !nonempty(row.evidence) || row.criterion !== context.acceptance[i])) {
+    return result('review', 'missing_evidence');
+  }
+  if (!withoutVerificationProduct(value) || [...blockers, ...current].some(item => item.kind !== 'implementation') ||
+      !blockers.length || targetMissing !== true) return result('review', 'unconfirmed_gap');
+  return result('inspect', 'no_product');
+}
+
 export function continuationSubmission(value, answers) {
   const questions = blockingState(value).questions;
   return { job_id: value.job_id, answers: questions.map(({ id }) => {

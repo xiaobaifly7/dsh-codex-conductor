@@ -6,6 +6,7 @@ import path from 'node:path';
 const { buildSessionIntents, formatInheritedIntentsSection } = await import(
   new URL(`./intent.mjs${new URL(import.meta.url).search}`, import.meta.url),
 );
+const { resumeGoal } = await import(new URL(`./resume.mjs${new URL(import.meta.url).search}`, import.meta.url));
 
 export const validSessionId = (id) => typeof id === 'string' && id.length >= 1 && id.length <= 100 && !/[^A-Za-z0-9_-]/.test(id);
 
@@ -1073,7 +1074,7 @@ export async function handOver(ctx, deps, request) {
       const agent = await agentOf(from);
       const goal = goals?.get(agent);
       if ((!request.rollback || allowed(agent)) && goal?.phase === 'paused' && (!Object.hasOwn(link, 'goalPaused') || link.goalPaused === goal.id)) {
-        goals.resume(agent, ref(goal));
+        resumeGoal(goals, agent, goal);
         result.steps.predecessorGoal = 'resumed';
       } else result.steps.predecessorGoal = goal ? `unchanged_${goal.phase}` : 'none';
     } catch (error) { result.steps.predecessorGoal = `failed: ${error.message}`; }
@@ -1139,7 +1140,7 @@ export async function handOver(ctx, deps, request) {
     const currentGoal = goals?.get(agentA);
     if (result.steps.predecessorGoal === 'paused' && !stopped() && !aliases.successor(from) &&
         currentGoal?.id === goal.id && currentGoal.phase === 'paused' && currentGoal.revision === pausedRevision) {
-      try { goals.resume(agentA, ref(goals.get(agentA))); result.steps.predecessorGoal = 'resumed'; }
+      try { resumeGoal(goals, agentA, goals.get(agentA)); result.steps.predecessorGoal = 'resumed'; }
       catch (error) { result.steps.predecessorGoal = `failed: ${error.message}`; }
     }
     return refuse(reason, extra);
@@ -1442,7 +1443,7 @@ export function registerHandoverRequests({ ctx, directory, ...deps }) {
       const goals = ctx.get('goals');
       const goal = goals?.get?.(paused.agent);
       if (goal?.id === paused.id && goal.phase === 'paused' && (paused.revision === undefined || goal.revision === paused.revision)) {
-        try { goals.resume(paused.agent, { id: goal.id, revision: goal.revision }); } catch (error) { warn(error); }
+        try { resumeGoal(goals, paused.agent, goal); } catch (error) { warn(error); }
       }
     };
     executingHandovers.add(executionId);
@@ -1710,12 +1711,12 @@ export function createAutoHandover({ directory, settings, aliases, runningJobs, 
     }
   };
   // 只恢复这次暂停的那一版目标；之后被用户或交接改动过的不动。
-  const resumeGoal = (agent, paused) => {
+  const restorePausedGoal = (agent, paused) => {
     const service = goals();
     const goal = agent && paused ? service?.get?.(agent) : undefined;
     if (!goal || goal.id !== paused.id || goal.phase !== 'paused' || (paused.revision !== undefined && goal.revision !== paused.revision)) return false;
     try {
-      service.resume(agent, { id: goal.id, revision: goal.revision });
+      resumeGoal(service, agent, goal);
       return true;
     } catch (error) {
       logger?.warn?.(`[codex-conductor] 恢复自动交接前暂停的目标失败 ${agent.id}：${error?.message ?? error}`);
@@ -1723,7 +1724,7 @@ export function createAutoHandover({ directory, settings, aliases, runningJobs, 
     }
   };
   const giveUp = (agent, record, paused, why, turn = false) => {
-    const resumed = allowed(agent) && resumeGoal(agent, paused);
+    const resumed = allowed(agent) && restorePausedGoal(agent, paused);
     const wait = turn ? TURN_RETRY_COOLDOWN_MS : RETRY_COOLDOWN_MS;
     record.retryAfter = new Date(now() + wait).toISOString();
     delete record.pending;

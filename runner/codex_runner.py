@@ -13,11 +13,12 @@ Every command prints exactly one JSON object on stdout. Raw events go to a log f
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 import errno
 import filecmp
 from functools import cache
 import hashlib
+import hmac
 import http.client
 import glob
 import json
@@ -3782,12 +3783,20 @@ def _git_ref_transaction(command, options, request, prepared, timeout):
             timer.cancel()
 
 
-def git(cwd, *argv, deadline, env=None, program="git", ok_codes=(0,), input_bytes=None, prepared=None):
+def git(cwd, *argv, deadline, env=None, program="git", ok_codes=(0,), input_bytes=None, prepared=None, restricted=False):
     # Diff, digest and commit all go through here, so a worktree Windows git created works for every one of them.
     linked = linked_worktree_git_env(os.fsdecode(cwd)) if program == "git" else {}
     longpaths = ("-c", "core.longpaths=true") if program != "git" or IS_WIN else ()
+    environment = os.environ
+    if restricted:
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1",
+                           GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="")
+        argv = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
+                "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all",
+                "-c", "core.untrackedCache=false", "-c", "gc.auto=0", *argv)
     command = [program, "-C", cwd, *longpaths, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", *argv]
-    options = dict(creationflags=NO_WINDOW, env={**os.environ, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", **linked, **(env or {})})
+    options = dict(creationflags=NO_WINDOW, env={**environment, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", **linked, **(env or {})})
     timeout = max(0.1, deadline - time.monotonic())
     if prepared is not None:
         p = _git_ref_transaction(command, options, input_bytes, prepared, timeout)
@@ -3799,14 +3808,20 @@ def git(cwd, *argv, deadline, env=None, program="git", ok_codes=(0,), input_byte
     return p.stdout
 
 
-def git_on_tree(cwd, deadline, operation, *, raise_errors=False):
+def git_on_tree(cwd, deadline, operation, *, raise_errors=False, restricted=False):
     def run(directory, program):
         def query(*argv, at=directory, until=None, ok_codes=(0,), input_bytes=None, prepared=None):
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(argv, 0)
             return git(at, *argv, deadline=min(deadline, until or deadline), program=program, ok_codes=ok_codes,
+                       **({"restricted": True} if restricted else {}),
                        **({"input_bytes": input_bytes} if input_bytes is not None else {}),
                        **({"prepared": prepared} if prepared is not None else {}))
+        if restricted:
+            # Even "git status" can invoke a repository-defined clean/process filter.
+            if query("config", "--name-only", "--get-regexp", r"^(filter\..*|diff\..*\.(command|textconv)|diff\.external|core\.worktree|remote\..*\.promisor)$",
+                     ok_codes=(0, 1)):
+                raise ValueError("external Git drivers or worktree overrides are unsupported for planner jobs")
         result = operation(query)
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(program, 0)
@@ -3818,7 +3833,7 @@ def git_on_tree(cwd, deadline, operation, *, raise_errors=False):
         except (OSError, ValueError):
             drive = re.fullmatch(r"/mnt/([a-zA-Z])/(.*)", cwd) if not IS_WIN else None
             windows_git = drive and shutil.which("git.exe")
-            if not windows_git or time.monotonic() >= deadline:
+            if restricted or not windows_git or time.monotonic() >= deadline:
                 raise
             directory = f"{drive[1].upper()}:/" + drive[2]
             return run(directory, windows_git)
@@ -4162,7 +4177,8 @@ def worktree_commit_baseline(worktree, context=None):
             return None
         merge = os.fsdecode(query("rev-parse", "--verify", "--quiet", "MERGE_HEAD", ok_codes=(0, 1))).strip()
         return head, worktree_status(query), merge, _resolve_trusted_merge_refs(query, context)
-    return git_on_tree(local_path(worktree), time.monotonic() + 30, capture)
+    return git_on_tree(local_path(worktree), time.monotonic() + 30, capture,
+                       restricted=bool(routing.get("planner_parent_job_id")))
 
 
 def commit_worktree(context, run_dir, result, args=None, *, baseline=None, delivery=None):
@@ -4248,6 +4264,8 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
         initial_merge, trusted_refs = merge_info or ("", _resolve_trusted_merge_refs(query, context))
         head_sha = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
         result["worktree_head"] = head_sha
+        if routing.get("planner_parent_job_id") and (merging or head_sha != initial_head):
+            return review("preexisting_commits", "补交前工作树基线已变化")
         base_sha = os.fsdecode(query("rev-parse", "--verify", worktree_base)).strip() if worktree_base else initial_head
         if initial_head != head_sha and not _is_ancestor(query, initial_head, head_sha):
             return review("history_rewritten", "开工时的 HEAD 不在当前分支历史中")
@@ -4384,6 +4402,13 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
             staged = set(_clean_git_paths(query("diff", "--no-renames", "--name-only", "-z", head_sha, staged_tree, "--")))
             if staged != candidates:
                 return review("index_changed", "提交前暂存清单或 HEAD 与本单预期不一致")
+            if routing.get("planner_parent_job_id"):
+                if staged != set(delivery["planner_files"]):
+                    return delivery_gap("提交内容未覆盖全部核准文件")
+                for name, (mode, text) in delivery["planner_files"].items():
+                    entry = query("--literal-pathspecs", "ls-tree", "-z", staged_tree, "--", name)
+                    if not entry.startswith(mode + b" blob ") or query("cat-file", "blob", f"{staged_tree}:{name}") != text:
+                        return delivery_gap(f"暂存文件内容或模式已变化：{name}")
         staged_deletions = _staged_deletions(query, merging=merging, base_ref=head_sha if shared else base_sha,
                                              trusted_refs=trusted_refs)
         if failure := check_deletions(staged_deletions, additions if merging else staged):
@@ -4403,7 +4428,9 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
 
         def prepared():
             return (_worktree_branch_ref(query, routing) == target and same_merge()
-                    and os.fsdecode(query("write-tree")).strip() == staged_tree)
+                    and os.fsdecode(query("write-tree")).strip() == staged_tree
+                    and (not routing.get("planner_parent_job_id") or
+                         confirm_planner_commit(delivery["planner_request"])))
 
         try:
             request = os.fsencode(f"start\nupdate {target} {committed_head} {head_sha}\nprepare\n")
@@ -4426,7 +4453,8 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                 **({"worktree_commits": [*owned, committed_head]} if shared or owned else {})}
 
     try:
-        result.update(git_on_tree(local_path(worktree), time.monotonic() + 120, commit, raise_errors=True) or {})
+        result.update(git_on_tree(local_path(worktree), time.monotonic() + 120, commit, raise_errors=True,
+                                  restricted=bool(routing.get("planner_parent_job_id"))) or {})
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         result["worktree_commit_error"] = str(error)[:300]
 
@@ -6363,6 +6391,9 @@ def task_options(task):
     options = {"writable_roots": task.get("writable_roots"),
                "use_user_config": task.get("use_user_config", False), "effort": task.get("effort")}
     options.update({key: task[key] for key in ("model", "service_tier") if task.get(key) is not None})
+    routing = (task.get("context") or {}).get("routing") or {}
+    if task.get("engine") == "planner" or (task.get("engine") == "codex" and routing.get("planner_verify_parent")):
+        options["engine"] = task["engine"]
     if task.get("engine") == "gemini":
         options.update(engine="gemini", model=task.get("model"))
         options.pop("service_tier", None)
@@ -6520,6 +6551,112 @@ def blocking_summary(value):
             "next_action": action}
 
 
+def refusal_snapshot(value):
+    # Keep this projection in sync with decisionSnapshot in index.mjs. Missing JS array elements serialize as null.
+    context = value["context"]
+    report = value.get("structured") or value.get("report") or {}
+    fields = [value.get(k) for k in ("job_id", "started_at", "finished_at", "attempt", "thread_id", "conversation_id")]
+    fields.extend([context["acceptance"], context.get("must_verify"), report.get("criteria"), report.get("deviations"),
+                   value.get("out_of_scope") or [], context["owner"], context["task"],
+                   (context.get("routing") or {}).get("intent_id"), value.get("refusal_scope"), value.get("refusal"),
+                   value.get("worktree_commit"), value.get("files_changed"), report.get("blockers")])
+    fields = [int(n) if isinstance(n, float) and n.is_integer() else n for n in fields]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def check_host_grant(action, payload, *, consume=False):
+    """The key lives in the host-controlled runner state, never in the request or job."""
+    grant = payload.get("host_grant")
+    if (not isinstance(grant, dict) or not isinstance(grant.get("id"), str) or
+            not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", grant["id"]) or
+            type(grant.get("expires")) is not int or grant["expires"] <= time.time() * 1000 or
+            not isinstance(grant.get("mac"), str) or not re.fullmatch("[0-9a-f]{64}", grant["mac"])):
+        raise ValueError("missing or expired host grant")
+    key_file = HOME / "host-grants" / grant["id"]
+    try:
+        if first_link(key_file) or first_link(HOME / "jobs") or key_file.stat().st_nlink != 1:
+            raise ValueError("invalid host grant file")
+        key = key_file.read_bytes()
+        body = {k: v for k, v in payload.items() if k != "host_grant"}
+        text = json.dumps([action, grant["expires"], body], ensure_ascii=False, separators=(",", ":"))
+        if len(key) != 32 or not hmac.compare_digest(hmac.digest(key, text.encode(), "sha256").hex(), grant["mac"]):
+            raise ValueError("invalid host grant signature")
+        if consume:
+            key_file.unlink()
+    except OSError as error:
+        raise ValueError("host grant revoked or unavailable") from error
+    return True
+
+
+def confirm_planner_commit(request):
+    """Require a live host decision for this grant before publishing the prepared ref."""
+    check_host_grant("start-planner-patch", request)
+    key = HOME / "host-grants" / request["host_grant"]["id"]
+    pending = key.with_suffix(".check")
+    approved = key.with_suffix(".approved")
+    deadline = time.monotonic() + 10
+    pending.touch(exist_ok=False)
+    try:
+        while not approved.exists():
+            if not key.exists() or time.monotonic() >= deadline:
+                raise ValueError("planner commit authorization revoked or unavailable")
+            time.sleep(0.025)
+        return check_host_grant("start-planner-patch", request, consume=True)
+    finally:
+        pending.unlink(missing_ok=True)
+        approved.unlink(missing_ok=True)
+
+
+def check_refusal_confirmation(value, confirmation):
+    owner = value["context"]["owner"]
+    if (not isinstance(confirmation, dict) or not owner or confirmation.get("owner") != owner or
+            confirmation.get("job_id") != value["job_id"] or
+            not isinstance(confirmation.get("event_id"), str) or not re.fullmatch("[0-9a-f]{64}", confirmation["event_id"]) or
+            confirmation.get("snapshot") != refusal_snapshot(value) or
+            type(confirmation.get("event_at")) not in (int, float) or
+            not max(value["finished_at"], (value.get("verification") or {}).get("time", 0)) < confirmation["event_at"] <= time.time()):
+        raise ValueError("refusal requires the original owner's post-job confirmation for this exact snapshot")
+    reservation = job_directory(value["job_id"]) / "planner-child.json"
+    delivery = confirmation.get("delivery")
+    if not reservation.exists() and delivery is None:
+        return
+    record = json.loads(reservation.read_text("utf-8"))
+    if (not isinstance(delivery, dict) or record.get("owner") != owner or delivery.get("child_id") != record["job_id"]
+            or not isinstance(delivery.get("verification_id"), str)):
+        raise ValueError("refusal confirmation must identify the reserved planner child and its verification")
+    expected = planner_delivery(value, job_status(record["job_id"]))
+    if delivery != expected or not expected["verified_at"] < confirmation["event_at"]:
+        raise ValueError("refusal confirmation does not match the independent verification")
+
+
+def planner_delivery(parent, child):
+    owner = parent["context"]["owner"]
+    checks = matching_jobs(argparse.Namespace(command="list", owner=owner, verification_of=child["job_id"],
+                                             needs_attention=False, cwd=None, status=None, job_id=None))
+    if not checks:
+        raise ValueError("planner child requires independent verification")
+    check = job_status(checks[0]["job_id"])
+    commit = child.get("worktree_commit")
+    report = check.get("structured")
+    if (child["status"] != "completed" or not commit or child.get("worktree_head") != commit or
+            child["context"]["owner"] != owner or child["context"]["routing"].get("planner_parent_job_id") != parent["job_id"] or
+            not check.get("verification_version") or verification_version(child) != check["verification_version"] or
+            check["status"] != "completed" or check.get("verification_integrity") or check.get("refusal_scope") or
+            check.get("error_kind") or check.get("files_changed_total") or check.get("files_changed") or
+            check["context"].get("owner") != owner or check["context"].get("verification_of") != child["job_id"] or
+            check["context"].get("write") is not False or check["context"]["routing"].get("planner_verify_parent") != parent["job_id"] or
+            check["context"]["routing"].get("intent_id") != child["context"]["routing"]["intent_id"] or
+            check["context"]["routing"].get("worktree_verify_commit") != commit or
+            check["task_options"].get("engine") != "codex" or check["task_options"].get("model") != "codex/gpt-6.3-astra" or
+            not child["finished_at"] < check["finished_at"] or
+            not valid_report(report) or report.get("blockers") or report["deviations"] or report["unresolved"] or report["files_changed"] or
+            [row["criterion"] for row in report["criteria"]] != check["context"]["acceptance"] or
+            any(row["status"] != "met" or not row["evidence"].strip() for row in report["criteria"])):
+        raise ValueError("planner delivery requires a passing independent verification of this commit")
+    return {"child_id": child["job_id"], "commit": commit, "verification_id": check["job_id"],
+            "verification_version": check["verification_version"], "verified_at": check["finished_at"]}
+
+
 def validate_review(review, value, submitting=False):
     fields = {"status", "criteria", "notes", "accepted_deviations"}
     if (not isinstance(review, dict) or not fields <= set(review) or set(review) - fields - {"blockers", "report_rows"} or
@@ -6527,9 +6664,9 @@ def validate_review(review, value, submitting=False):
             review["status"] not in ("verified", "report_accepted", "needs_changes", "accepted_deviations") or
             not isinstance(review["notes"], str) or not valid_blockers(review.get("blockers", []))):
         raise ValueError("Invalid review fields, status, notes or blockers")
-    if (submitting and value.get("error_kind") == "model_refused" and value.get("refusal_scope") in ("full", "filtered")
-            and review["status"] in ("verified", "report_accepted")):
-        raise ValueError("A full model refusal cannot be verified or accepted as a completed report")
+    if submitting and value.get("error_kind") == "model_refused":
+        if review["status"] not in ("needs_changes", "accepted_deviations"):
+            raise ValueError("A model refusal cannot be verified or accepted as a completed report")
     report = value.get("structured")
     context = value.get("context")
     if review["status"] == "report_accepted" and (
@@ -6670,7 +6807,25 @@ def _review_locked(job_dir, args, review):
         raise ValueError("Cannot review a running or unknown job")
     if not isinstance(args.reviewer, str) or not args.reviewer.strip():
         raise ValueError("reviewer must be nonempty")
+    approved = None
+    if (value.get("error_kind") == "model_refused" and isinstance(review, dict) and
+            review.get("status") == "accepted_deviations"):
+        if args.reviewer != (value.get("context") or {}).get("owner"):
+            raise ValueError("refusal confirmation must come from the original session")
+        check_host_grant("review", review)
+        approved = review
+        review = review.copy()
+        review.pop("host_grant")
+        check_refusal_confirmation(value, review.pop("owner_confirmation", None))
     validate_review(review, value, submitting=True)
+    if (value.get("task_options") or {}).get("engine") == "planner" and review["status"] != "needs_changes":
+        parent = job_status(value["context"]["routing"]["planner_parent_job_id"])
+        if review["status"] != "verified" or parent.get("context", {}).get("owner") != args.reviewer:
+            raise ValueError("only the original session can verify a planner child")
+        delivery = planner_delivery(parent, value)
+        if parent.get("error_kind") == "model_refused" and (
+                parent["verification_status"] != "accepted_deviations" or parent["verification"]["time"] <= delivery["verified_at"]):
+            raise ValueError("the owner must first confirm the original refusal after verification")
     lock_path = job_dir / "reviews.lock"
     if not lock_path.resolve().is_relative_to(job_dir.resolve()):
         raise ValueError("reviews lock is outside job directory")
@@ -6683,6 +6838,8 @@ def _review_locked(job_dir, args, review):
         if not tmp.resolve().is_relative_to(job_dir.resolve()):
             raise ValueError("reviews temporary artifact is outside job directory")
         tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+        if approved is not None:
+            check_host_grant("review", approved, consume=True)
         os.replace(tmp, job_dir / "reviews.json")
         review_index = len(data["history"])
         append_review_metrics(job_dir, args.job_id, entry, review_index)
@@ -6848,6 +7005,8 @@ def reconcile_lost_executor(job_dir, result_file, task, lost_after):
                  "repeat_guard": job_repeat_guard(job_dir, blocking=False)}
         if reason == "worker_exited" and interrupted_windows_finalization(job_dir):
             value.update(worker_finalization_failure())
+        if value["task_options"].get("engine") == "planner":
+            value.update(PLANNER_INTERRUPTED)
         value.update(review_summary(value))
         activity = {"phase": "lost", "attempt": attempts, "last_error_kind": value["error_kind"], "retry_at": None}
         write_result(job_dir, value, activity=activity)
@@ -7203,7 +7362,8 @@ def matching_jobs(args, *, page_dates=None):
                 value["_details"] = job_status(job_dir.name, record, lost_after=getattr(args, "lost_after", LOST_AFTER))
                 save_listing(job_dir.name, signature, value, value["_details"])
         context = value.get("context") or {}
-        parent = (context.get("fallback_of") or context.get("continuation", {}).get("parent_job_id") or
+        parent = (context.get("routing", {}).get("planner_parent_job_id") or
+                  context.get("fallback_of") or context.get("continuation", {}).get("parent_job_id") or
                   context.get("routing", {}).get("parent_job_id"))
         if getattr(args, "thread_id", None) and value.get("thread_id") != args.thread_id:
             continue
@@ -7251,6 +7411,9 @@ def verification_scan_row(job):
         row["thread_id"] = job["thread_id"]
     context = job.get("context") or {}
     row["context"] = {key: context[key] for key in ("owner", "write", "verification_of") if key in context}
+    if parent := (context.get("routing") or {}).get("planner_parent_job_id"):
+        row["context"]["planner_parent_job_id"] = parent
+        row["task_options"] = job.get("task_options")
     return row
 
 
@@ -7297,6 +7460,7 @@ def list_jobs(args):
                             "auto_resolve", "auto_resolve_conflict_key", "auto_resolve_kind", "auto_resolve_attempt",
                             "auto_resolve_target_branch", "auto_resolve_source_job_id", "auto_resolve_source_slot_id",
                             "auto_resolve_source_commit", "supersedes_job_id",
+                            "planner_parent_job_id", "planner_reason", "planner_actor", "planner_base",
                             "dag_id", "dag_node_id", "dag_dispatch_token")
                             if (j["context"].get("routing") or {}).get(key)}}
              if j.get("context") else None,
@@ -7316,8 +7480,15 @@ def list_jobs(args):
     next_offset = args.offset + len(page)
     if predispatch is not None:
         page[0]["predispatch"] = predispatch
-    return {"status": "completed", "jobs": page, "total": total, "offset": args.offset, "limit": args.limit,
-            "next_offset": next_offset if next_offset < total else None, "eof": next_offset >= total}
+    listing = {"status": "completed", "jobs": page, "total": total, "offset": args.offset, "limit": args.limit,
+               "next_offset": next_offset if next_offset < total else None, "eof": next_offset >= total}
+    # Owner filtering already fetched the metadata. Only signal a longer approval history when needed.
+    if args.owner and next_offset < total and any(
+            (job.get("_details") or job).get("error_kind") == "model_refused" or
+            ((job.get("context") or {}).get("routing") or {}).get("planner_parent_job_id")
+            for job in jobs[next_offset:]):
+        listing["older_delivery_review"] = True
+    return listing
 
 
 def query_resolver():
@@ -7684,6 +7855,10 @@ def worker_finalization_failure():
                      "still be running. Check the previous task's processes before retrying."}
 
 
+PLANNER_INTERRUPTED = {"retryable": False, "needs_manual_review": True, "manual_review_reason": "planner_patch_interrupted",
+                       "worktree_commit_error": "补交中断，保留槽位待人工核对"}
+
+
 def worker_died(job_id, job_dir, task=None):
     """The worker exited without a result (WSL restart, crash). A writer can still be resumed from its thread;
     a read-only run is --ephemeral, so only a writer thread it resumed can be."""
@@ -7706,6 +7881,8 @@ def worker_died(job_id, job_dir, task=None):
         result["error"] += f" {'Gemini' if gemini else 'Codex'} PID {pid} is still present. Do not retry until the residual process is stopped."
     if interrupted_windows_finalization(job_dir):
         result.update(worker_finalization_failure())
+    if task.get("engine") == "planner":
+        result.update(PLANNER_INTERRUPTED)
     return result
 
 
@@ -7785,8 +7962,406 @@ def wait_for_engine_slot(run_dir, limit, deadline):
         time.sleep(1 if deadline is None else min(1, max(0, deadline - time.monotonic())))
 
 
-def start_job(args, prompt):
+def planner_path(path):
+    """A literal repository-relative name with identical resolution on Linux and Windows."""
+    if (not isinstance(path, str) or unicodedata.normalize("NFC", path) != path or
+            re.search(r'[\x00-\x1f\\:*?"<>|\[\]{}~]', path)):
+        raise ValueError("invalid planner path")
+    for part in path.split("/"):
+        if (not part or part != part.strip() or part.endswith(".") or part.casefold() == ".git"
+                or re.fullmatch(r"(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\..*)?", part, re.I)):
+            raise ValueError("ambiguous planner path")
+    return path
+
+
+def planner_relative(path, cwd, root, *, scope=False):
+    name = local_path(path).replace("\\", "/")
+    if ((name != "." and "." in name.split("/")) or ".." in name.split("/") or
+            "//" in name or (not scope and name.endswith("/"))):
+        raise ValueError("ambiguous parent path")
+    relative = (cwd / name).relative_to(root).as_posix()
+    return relative if scope and relative == "." else planner_path(relative)
+
+
+def planner_parent(parent_id, owner, reason):
+    directory = job_directory(parent_id)
+    source = task_record(directory)
+    context = source["context"]
+    routing = context["routing"]
+    if (not owner or owner != context["owner"] or source.get("engine") != "gemini" or not context["write"] or
+            context.get("verification_of") or not source.get("scope") or source.get("writable_roots") or
+            routing.get("planner_authorized") is not True or not routing.get("worktree_job_id") or not routing.get("required_writes") or
+            any(routing.get(k) for k in ("worktree_lock_all", "worktree_shared_ignored_roots", "auto_resolve",
+                                         "dag_id", "dag_node_id", "planner_parent_job_id"))):
+        raise ValueError("an eligible, owned Gemini writer with a private slot is required")
+    value = job_status(parent_id)
+    report = value.get("structured") or {}
+    if (value.get("context") != context or value.get("files_changed") != [] or value.get("files_changed_total") != 0 or
+            value.get("diff_status") != "empty" or value["verification_status"] not in ("unreviewed", "needs_changes") or
+            value.get("worktree_head", routing["worktree_base"]) != routing["worktree_base"] or
+            report.get("items_obtained") or report.get("files_changed") or value["criteria_counts"]["met"] or
+            any(value.get(k) for k in ("diff_files", "output", "write_paths", "out_of_scope", "files_changed_elsewhere",
+                                       "files_changed_elsewhere_total", "worktree_commit", "worktree_commits",
+                                       "worktree_delivery_paths", "worktree_commit_error", "unexpected_deletions",
+                                       "needs_manual_review", "manual_review_reason", "rolled_back_at", "cleanup_pending"))):
+        raise ValueError("the original receipt no longer shows a clean, unresolved delivery gap")
+    blockers = report.get("blockers", [])
+    if reason == "model_refused":
+        refusal = value.get("refusal") or {}
+        evidence = [refusal.get("matched"), refusal.get("excerpt"), value.get("error"), report.get("summary"),
+                    *(b.get("message") for b in blockers)]
+        if (value["status"] != "failed" or value.get("error_kind") != "model_refused" or
+                value.get("refusal_scope") != "full" or routing.get("high_risk") or
+                refusal.get("reason") not in ("blocker", "reply") or not refusal.get("excerpt") or
+                re.search(r"安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered", "\n".join(map(str, evidence)), re.I) or
+                any(b["kind"] not in ("implementation", "model_refused") for b in blockers)):
+            raise ValueError("refusal requires independent assessment")
+    elif (reason != "no_product" or value["status"] != "completed" or value.get("error_kind")
+          or not valid_report(report) or not value["criteria_counts"]["blocked"] or not blockers
+          or any(b["kind"] != "implementation" for b in blockers)
+          or [row["criterion"] for row in report["criteria"]] != context["acceptance"]
+          or not all(row["evidence"].strip() for row in report["criteria"])):
+        raise ValueError("not an implementation-only gap")
+    return source
+
+
+def planner_task(request):
+    fields = {"owner", "actor", "base", "parent_job_id", "reason", "routing", "changes", "criteria", "cwd", "host_grant"}
+    if IS_WIN or not isinstance(request, dict) or set(request) != fields:
+        raise ValueError("invalid planner envelope or unsupported platform")
+    check_host_grant("start-planner-patch", request)
+    parent_id, owner, reason = request["parent_job_id"], request["owner"], request["reason"]
+    source = planner_parent(parent_id, owner, reason)
+    context = source["context"]
+    previous = context["routing"]
+    route = request["routing"]
+    actor = request["actor"]
+    base = request["base"]
+    if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base) or
+            not re.fullmatch(r"(?:deepseek/)?deepseek(?:[-.:][\w.-]+)?", actor, re.I) or
+            not isinstance(route.get("planner_policy_version"), str) or not route["planner_policy_version"].strip() or
+            route.get("planner_actor") != actor or route.get("planner_base") != base or route.get("planner_reason") != reason or
+            route.get("planner_parent_job_id") != parent_id or route.get("worktree_base") != base or
+            previous["worktree_base"] != base or route.get("worktree_job_id") == previous["worktree_job_id"] or
+            route.get("worktree_lock_all") or route.get("worktree_shared_ignored_roots") or
+            route.get("writable_roots") or route.get("auto_resolve") or route.get("dag_id") or
+            not re.fullmatch(r"j-[0-9a-f]{8}", route["worktree_job_id"]) or
+            route["worktree_branch"] != f"job/{previous['worktree_conv_branch'].removeprefix('conv/')}/{route['worktree_job_id'][2:]}"):
+        raise ValueError("invalid planner identity, slot or baseline")
+    same = ("intent_id", "worktree_repo", "worktree_lock_base", "worktree_conv_branch", "worktree_intent_branch")
+    if any(not route.get(key) or route[key] != previous[key] for key in same):
+        raise ValueError("planner slot and parent intent or repository differ")
+    old, slot = (Path(local_path(r["worktree_path"])) for r in (previous, route))
+    old_cwd = Path(local_path(source["cwd"]))
+    if not old.is_absolute() or not slot.is_absolute() or slot / old_cwd.relative_to(old) != Path(local_path(request["cwd"])):
+        raise ValueError("planner cwd does not match its original slot")
+    roots = [Path(planner_relative(s, old_cwd, old, scope=True)) for s in source["scope"]]
+    names = [planner_relative(name, old_cwd, old) for name in previous["required_writes"]]
+    children = [planner_relative(name, Path(local_path(request["cwd"])), slot) for name in route["required_writes"]]
+    if (set(children) != set(names) or len(set(n.casefold() for n in names)) != len(names) or
+            any(not any(Path(name).is_relative_to(root) for root in roots) for name in names)):
+        raise ValueError("required targets are ambiguous or outside the original scope")
+    changes = request["changes"]
+    if (not isinstance(changes, list) or len(changes) != len(names) or
+            any(set(row) != {"path", "text"} or not isinstance(row["text"], str) or not row["text"] or "\0" in row["text"]
+                for row in changes) or {planner_path(row["path"]) for row in changes} != set(names)):
+        raise ValueError("only the original, explicit set of required text files can be delivered")
+    criteria = request["criteria"]
+    if (not isinstance(criteria, list) or len(criteria) != len(context["acceptance"]) or
+            any(set(row) != {"index", "status", "evidence"} or type(row["index"]) is not int or
+                row["status"] != "met" or not row["evidence"].strip() for row in criteria) or
+            [row["index"] for row in criteria] != list(range(1, len(criteria) + 1))):
+        raise ValueError("planner results must cover every acceptance item exactly once")
+    fields = (*same, "worktree_path", "worktree_branch", "worktree_job_id", "worktree_base", "required_writes",
+              "input_isolation_version", "worktree_copy_paths", "planner_policy_version")
+    routing = {k: route[k] for k in fields if k in route}
+    routing.update(planner_actor=actor, planner_parent_job_id=parent_id, planner_reason=reason, planner_base=base)
+    task = {k: context[k] for k in ("owner", "task", "acceptance", "must_verify", "write") if k in context}
+    task["routing"] = routing
+    if reason == "model_refused":
+        routing["supersedes_job_id"] = parent_id
+    else:
+        if route.get("supersedes_job_id"):
+            raise ValueError("completed parents require a continuation")
+        task["continuation"] = {"parent_job_id": parent_id, "answers": [], "resolution": "补交原单未交付的必写文件"}
+    return argparse.Namespace(engine="planner", model=actor, cwd=str(slot), scope=names,
+                              sandbox="workspace-write", context=task_context(task))
+
+
+def start_planner_patch(request):
+    parent = job_directory(request["parent_job_id"])
+    reservation = parent / "planner-child.json"
+    with acquire_file_lock(parent / "planner-child.lock", blocking=True):
+        task = planner_task(request)
+        if (parent / "planner-alternative").exists():
+            raise ValueError("a continuation or replacement has already claimed the original job")
+        if reservation.exists():
+            with suppress(OSError, ValueError, TypeError, KeyError, argparse.ArgumentTypeError):
+                record = json.loads(reservation.read_text("utf-8"))
+                child = job_status(record["job_id"])
+                context = child.get("context") or {}
+                if (record["owner"] == context.get("owner") == task.context["owner"] and
+                        context.get("routing", {}).get("planner_parent_job_id") == parent.name):
+                    return {"status": child["status"], "job_id": record["job_id"], "deduplicated": True}
+            return {"status": "unknown", "error_kind": "start_unconfirmed", "retryable": False}
+        return start_job(task, json.dumps(request), reservation=reservation)
+
+
+def planner_slot(args, query):
+    routing = args.context["routing"]
+    root = Path(args.cwd)
+    repo = Path(local_path(routing["worktree_repo"]))
+    gitdir = Path(os.fsdecode(query("rev-parse", "--absolute-git-dir")).strip())
+    if (root != root.resolve(strict=True) or first_link(root) or not (root / ".git").is_file() or
+            first_link(root / ".git") or first_link(gitdir) or gitdir.parent != repo / ".git" / "worktrees" or
+            (gitdir / (gitdir / "commondir").read_text().strip()).resolve() != repo / ".git" or
+            Path(local_path((gitdir / "gitdir").read_text().strip())) != root / ".git" or
+            Path(os.fsdecode(query("rev-parse", "--show-toplevel")).strip()) != root):
+        raise ValueError("planner worktree does not belong to the registered repository")
+    ref = "refs/heads/" + routing["worktree_intent_branch"]
+    if query("rev-parse", "--verify", ref).decode().strip() != routing["worktree_base"]:
+        raise ValueError("intent branch moved after authorization")
+    paths = b"".join(os.fsencode(name) + b"\0" for name in args.scope)
+    if query("check-ignore", "--no-index", "--stdin", "-z", input_bytes=paths, ok_codes=(0, 1)):
+        raise ValueError("ignored paths cannot be patched")
+    entries = query("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *args.scope)
+    modes = {}
+    for item in entries.split(b"\0"):
+        if item:
+            metadata, name = item.split(b"\t", 1)
+            mode, kind, oid = metadata.split()
+            if mode not in (b"100644", b"100755") or kind != b"blob":
+                raise ValueError("only regular files can be patched")
+            modes[os.fsdecode(name)] = (mode, query("cat-file", "blob", oid))
+    return modes
+
+
+def planner_location(stack, root, name):
+    """Keep the directory descriptors alive until the complete change set has been checked and committed."""
+    parent = None
+    path = root
+    for part in (str(root), *name.split("/")[:-1]):
+        path = path / part
+        if parent is not None and part not in os.listdir(parent):
+            raise ValueError("planner directory is missing or its case differs")
+        parent = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+        stack.callback(os.close, parent)
+        if (not os.path.samestat(os.fstat(parent), path.lstat()) or
+                (path != root and any(item.casefold() == ".git" for item in os.listdir(parent)))):
+            raise ValueError("planner directory changed or crosses a repository")
+    leaf = Path(name).name
+    names = [item for item in os.listdir(parent) if item.casefold() == leaf.casefold()]
+    if names and names != [leaf]:
+        raise ValueError("ambiguous file name")
+    return parent, leaf
+
+
+def planner_file(parent, leaf):
+    try:
+        info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
+        raise ValueError("planner target must be a regular, unlinked file")
+    return info
+
+
+def planner_unchanged(before, after, *, renamed=False):
+    if before is None or after is None:
+        return before is after
+    # Reading an NTFS file from WSL updates atime. Compare identity, permissions and change times instead.
+    return (os.path.samestat(before, after) and before.st_nlink == after.st_nlink == 1 and
+            before.st_mode == after.st_mode and before.st_size == after.st_size and
+            (renamed or before.st_ctime_ns == after.st_ctime_ns) and before.st_mtime_ns == after.st_mtime_ns)
+
+
+def planner_read(parent, leaf, original):
+    fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as stream:
+        if not planner_unchanged(original, os.fstat(fd)):
+            raise ValueError("planner target identity changed")
+        return stream.read()
+
+
+def planner_write(parent, leaf, original, data):
+    # Replacing an existing file avoids writing through a hard link added after validation.
+    dest = leaf if original is None else f".planner-{uuid.uuid4().hex}"
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
+    with os.fdopen(fd, "wb") as stream:
+        if original is not None:
+            os.fchmod(fd, stat.S_IMODE(original.st_mode))
+        stream.write(data)
+        stream.flush()
+        info = os.fstat(fd)
+    if original is not None:
+        expected = planner_read(parent, leaf, original)
+        # Capture the actual entry at rename time. An editor can replace it after the last stat.
+        saved = dest + ".original"
+        os.replace(leaf, saved, src_dir_fd=parent, dst_dir_fd=parent)
+        displaced = planner_file(parent, saved)
+        changed = (not planner_unchanged(original, displaced, renamed=True)
+                   or planner_read(parent, saved, displaced) != expected)
+        # linkat publishes or restores only if the name is still vacant, including on WSL/NTFS.
+        try:
+            os.link(saved if changed else dest, leaf, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            raise ValueError(f"cannot publish {leaf} without overwriting another save; original kept at {saved}") from error
+        os.unlink(dest, dir_fd=parent)
+        if not changed and not planner_unchanged(displaced, planner_file(parent, saved)):
+            raise ValueError(f"concurrent edit preserved at {saved}")
+        os.unlink(saved, dir_fd=parent)
+        if changed:
+            raise ValueError("planner target changed during publication")
+    written = planner_file(parent, leaf)
+    if not os.path.samestat(info, written):
+        raise ValueError("planner target was replaced")
+    return written
+
+
+def execute_planner_patch(args, prompt, job_dir):
+    request = json.loads(prompt)
+    routing = args.context["routing"]
+    root = Path(args.cwd)
+    result = {"status": "failed", "retryable": False, "cwd": args.cwd, "scope": args.scope,
+              "log_dir": str(job_dir), "commands_run": 0, "attempts": 1}
+    try:
+        with ExitStack() as stack:
+            roots = write_lock_roots(args.cwd, args.sandbox, [], args.context, args.scope)
+            locks = HOME / "locks"
+            locks.mkdir(parents=True, exist_ok=True)
+            with acquire_file_lock(locks / "admission.lock", blocking=True):
+                if earlier_writer_waiting(job_dir, roots):
+                    raise ValueError("an earlier writer owns the requested scope")
+                for key in sorted(roots):
+                    lock = acquire_write_lock(roots[key])
+                    if not lock:
+                        raise ValueError("planner write lock is busy")
+                    stack.enter_context(lock)
+            parent = job_directory(routing["planner_parent_job_id"])
+            reservation = json.loads((parent / "planner-child.json").read_text("utf-8"))
+            if (reservation != {"job_id": job_dir.name, "owner": args.context["owner"]} or
+                    vars(planner_task(request)) != task_record(job_dir)):
+                raise ValueError("planner reservation or parent changed")
+            (job_dir / "write_locks").write_text(str(time.time()))
+            modes = git_on_tree(args.cwd, time.monotonic() + 30, lambda q: planner_slot(args, q),
+                                restricted=True, raise_errors=True)
+            baseline = worktree_commit_baseline(args.cwd, args.context)
+            if not baseline or baseline[0] != routing["worktree_base"] or baseline[1] or baseline[2]:
+                raise ValueError("a clean slot at the original baseline is required")
+            scope = [str(root / path) for path in args.scope]
+            before = snapshot(args.cwd, scope=scope)
+            targets = {}
+            for row in request["changes"]:
+                name, data = row["path"], row["text"].encode()
+                directory, leaf = planner_location(stack, root, name)
+                original = planner_file(directory, leaf)
+                if (original is None) != (name not in modes):
+                    raise ValueError("planner target differs from the Git baseline")
+                if original:
+                    text = planner_read(directory, leaf, original).decode("utf-8")
+                    if "\0" in text or text.replace("\r\n", "\n") != modes[name][1].decode().replace("\r\n", "\n"):
+                        raise ValueError("non-text or locally modified planner target")
+                    if text == row["text"]:
+                        raise ValueError(f"required file would not change: {name}")
+                targets[name] = (directory, leaf, original, data)
+            if before is None or worktree_commit_baseline(args.cwd, args.context) != baseline:
+                raise ValueError("planner baseline changed before writing")
+            events = []
+            check_host_grant("start-planner-patch", request)
+            delivery = {"commands": [], "patches": {}, "planner_files": {}, "required_roots": scope, "planner_request": request}
+            for name, (directory, leaf, original, data) in targets.items():
+                if (not os.path.samestat(os.fstat(directory), (root / name).parent.lstat()) or
+                        not planner_unchanged(original, planner_file(directory, leaf))):
+                    raise ValueError("planner path changed after validation")
+                info = planner_write(directory, leaf, original, data)
+                action = "update" if original else "add"
+                events.append((name, action))
+                delivery["patches"][reported_path(args.cwd, name)] = (
+                    max(info.st_mtime_ns, info.st_ctime_ns), action, (info.st_dev, info.st_ino))
+                delivery["planner_files"][name] = (modes[name][0] if original else b"100644", data)
+            result.update(files_changed(args.cwd, before, events, scope, reported=args.scope, scope_paths=scope,
+                                        delivery=delivery))
+            result["files_changed_source"] = "scope_snapshot+planner_events"
+            if result["out_of_scope"] or delivery["changed"] != set(delivery["patches"]):
+                raise ValueError("planner changes do not match the approved targets")
+            result["worktree_delivery_paths"] = sorted(args.scope)
+            if (vars(planner_task(request)) != task_record(job_dir) or
+                    git_on_tree(args.cwd, time.monotonic() + 30, lambda q: planner_slot(args, q),
+                                restricted=True, raise_errors=True) != modes):
+                raise ValueError("planner authorization or baseline changed before commit")
+            for name, (directory, leaf, _, _) in targets.items():
+                info = planner_file(directory, leaf)
+                if (not info or first_link(root / name) or not os.path.samestat(info, (root / name).lstat()) or
+                        (info.st_dev, info.st_ino) != delivery["patches"][reported_path(args.cwd, name)][2]):
+                    raise ValueError("planner file identity changed before commit")
+            commit_worktree(args.context, job_dir, result, args, baseline=baseline, delivery=delivery)
+            if not result.get("worktree_commit"):
+                raise ValueError(result.get("worktree_commit_error") or "no planner commit was produced")
+            criteria = [{"criterion": args.context["acceptance"][row["index"] - 1], "status": row["status"],
+                         "evidence": row["evidence"]} for row in request["criteria"]]
+            result.update(status="completed", structured={"summary": "规划端已补交，等待 Astra 核验", "criteria": criteria,
+                          "files_changed": args.scope, "deviations": [], "unresolved": [], "blockers": []})
+    except Exception as error:
+        result.update(error_kind="planner_patch_failed", error=str(error)[:500], needs_manual_review=True,
+                      manual_review_reason="planner_patch_failed", worktree_commit_error=str(error)[:500])
+    return result
+
+
+def claim_continuation(context):
+    routing = context.get("routing") or {}
+    parent_id = (context.get("continuation") or {}).get("parent_job_id") or routing.get("supersedes_job_id")
+    if not parent_id or context.get("verification_of") or not context.get("write"):
+        return True
+    parent = job_directory(parent_id)
+    if not (parent / "args.json").is_file():
+        return True
+    source = task_record(parent).get("context") or {}
+    if source.get("owner") != context["owner"] or not source.get("routing", {}).get("planner_authorized"):
+        return True
+    with acquire_file_lock(parent / "planner-child.lock", blocking=True):
+        reservation = parent / "planner-child.json"
+        if reservation.exists():
+            record = json.loads(reservation.read_text("utf-8"))
+            child = job_status(record["job_id"])
+            if (child.get("status") not in ("failed", "cancelled") or
+                    (child.get("context") or {}).get("owner") != context["owner"] or
+                    child["context"].get("routing", {}).get("planner_parent_job_id") != parent_id):
+                return False
+        (parent / "planner-alternative").touch()
+        return True
+
+
+def start_planner_verification(args, prompt):
+    context = args.context
+    route = context["routing"]
+    child_id = context["verification_of"]
+    with acquire_file_lock(job_directory(child_id) / "planner-verification.lock", blocking=True):
+        child = job_status(child_id)
+        if (args.engine != "codex" or args.model != "codex/gpt-6.3-astra" or context["write"] or
+                child["status"] != "completed" or child["task_options"].get("engine") != "planner" or
+                child["context"]["owner"] != context["owner"] or not child.get("worktree_commit") or
+                child["worktree_commit"] != route.get("worktree_verify_commit") or
+                child["context"]["routing"]["planner_parent_job_id"] != route["planner_verify_parent"]):
+            return {"status": "failed", "error_kind": "bad_arguments", "retryable": False,
+                    "error": "Planner verification must use the original owner's committed snapshot and Astra"}
+        running = matching_jobs(argparse.Namespace(command="list", owner=context["owner"], verification_of=child_id,
+                                                 needs_attention=False, cwd=None, status="running", job_id=None))
+        if running:
+            return {"status": "failed", "error_kind": "verification_running", "retryable": False,
+                    "error": f"Planner verification already running: {running[0]['job_id']}"}
+        return start_job(args, prompt)
+
+
+def start_job(args, prompt, *, reservation=None):
+    if reservation is None and not claim_continuation(getattr(args, "context", None) or {}):
+        return {"status": "failed", "error_kind": "planner_already_reserved", "retryable": False,
+                "error": "A planner child has already claimed this job."}
     job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    if reservation:
+        with reservation.open("x", encoding="utf-8") as record:
+            json.dump({"owner": args.context["owner"], "job_id": job_id}, record)
+            record.flush()
+            os.fsync(record.fileno())
     if args.engine == "codex" and args.model_ab is not None:
         args.model = select_ab_model(job_id, *args.model_ab)
         args.context["routing"] = {**args.context.get("routing", {}), "ab": True, "model": args.model}
@@ -7818,10 +8393,11 @@ def start_job(args, prompt):
                                       creationflags=(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) if IS_WIN else 0,
                                       start_new_session=not IS_WIN, close_fds=True, env=env)
         except OSError as error:
-            if args.engine != "gemini":
+            if args.engine not in ("gemini", "planner"):
                 raise
             failure = {**job_metadata(job_dir, task=task), "status": "failed", "error_kind": "worker_start_failed",
-                       "error": f"Could not start Gemini worker: {error}", "retryable": True, "attempts": 0}
+                       "error": f"Could not start {args.engine.title()} worker: {error}",
+                       "retryable": args.engine == "gemini", "attempts": 0}
             write_result(job_dir, failure)
             return {"job_id": job_id, **failure}
         record_pid(job_dir / "worker.pid", worker.pid)
@@ -7835,6 +8411,9 @@ PRUNE_FINISH_GRACE = 60
 def keep_fallback_child(job_dir, result=None):
     with suppress(OSError, ValueError):
         task = task_record(job_dir)
+        if task.get("engine") == "planner":
+            parent = task["context"]["routing"]["planner_parent_job_id"]
+            return job_directory(parent).is_dir()
         parent = (task.get("context") or {}).get("fallback_of")
         if task.get("engine") != "gemini" or not parent or parent == job_dir.name or not job_directory(parent).is_dir():
             return False
@@ -8229,6 +8808,7 @@ def main():
     run = sub.add_parser("run")
     add_task_arguments(run)
     start = sub.add_parser("start")
+    sub.add_parser("start-planner-patch")
     add_task_arguments(start)
     start.add_argument("--model-ab", type=parse_model_ab, help="Assign a fresh job by job ID using [models, share]")
     start.add_argument("--max-engine-running", type=positive_int, help="Limit active Gemini jobs under the runner home")
@@ -8304,6 +8884,14 @@ def main():
         return
     if tomllib is None:
         parser.error("Python 3.11 or newer is required")
+    if args.command == "start-planner-patch":
+        try:
+            emit(start_planner_patch(json.loads(read_prompt(strict=True))))
+        except (ValueError, KeyError, TypeError, AttributeError, argparse.ArgumentTypeError) as error:
+            emit({"status": "failed", "error_kind": "invalid_planner_patch", "retryable": False, "error": str(error)})
+        except OSError as error:
+            emit({"status": "unknown", "error_kind": "start_unconfirmed", "retryable": False, "error": str(error)})
+        return
     if args.command == "products":
         if not args.owner.strip() or not 1 <= args.limit <= 10000:
             parser.error("owner must be nonempty and limit between 1 and 10000")
@@ -8385,6 +8973,8 @@ def main():
         args.cwd = os.path.realpath(local_path(args.cwd))
         prompt = read_task_input(args, parser)
         context = getattr(args, "context", None) or {}
+        if (context.get("routing") or {}).get("planner_parent_job_id"):
+            parser.error("planner jobs require start-planner-patch")
         fallback_of = context.get("fallback_of")
         if fallback_of and (args.command != "start" or args.engine != "gemini" or args.resume or
                             (context.get("continuation") or {}).get("parent_job_id", fallback_of) != fallback_of):
@@ -8431,7 +9021,9 @@ def main():
         sys.exit(0 if result["status"] == "completed" else 1)
 
     if args.command == "start":
-        if args.engine == "gemini":
+        if context.get("verification_of") and (context.get("routing") or {}).get("planner_verify_parent"):
+            result = start_planner_verification(args, prompt)
+        elif args.engine == "gemini":
             locks = HOME / "locks"
             locks.mkdir(parents=True, exist_ok=True)
             with acquire_file_lock(locks / "gemini-start.lock", blocking=True):
@@ -8457,13 +9049,19 @@ def main():
                       "error": str(error), "retryable": False})
                 return
         with acquire_file_lock(job_dir / "process.lock", blocking=True):
+            if not IS_WIN:
+                task = argparse.Namespace(**json.loads((job_dir / "args.json").read_text("utf-8")))
+                if getattr(task, "engine", None) == "planner":
+                    try:
+                        (job_dir / "planner-running").touch(exist_ok=False)
+                    except FileExistsError:
+                        return
             if recorded_pid(job_dir / "worker.pid") != os.getpid():
                 record_pid(job_dir / "worker.pid", os.getpid())
-        if not IS_WIN:
-            task = argparse.Namespace(**json.loads((job_dir / "args.json").read_text("utf-8")))
         task.retain_windows_job = IS_WIN
         try:
-            result = execute(task, (job_dir / "prompt.txt").read_text("utf-8"), job_dir)
+            handler = execute_planner_patch if getattr(task, "engine", None) == "planner" else execute
+            result = handler(task, (job_dir / "prompt.txt").read_text("utf-8"), job_dir)
         except Exception as e:
             result = {"status": "failed", "error_kind": "runner_error", "error": repr(e), "retryable": False}
         try:
@@ -8550,6 +9148,8 @@ def main():
                 if not (job_dir / "result.json").exists():
                     result = {**job_metadata(job_dir, finished_at=time.time()), "status": "cancelled",
                               "retryable": False, "log_dir": str(job_dir)}
+                    if task.get("engine") == "planner":
+                        result.update(PLANNER_INTERRUPTED)
                     with suppress(OSError):
                         result.update(diff_end(job_dir))
                     result.update(review_summary(result))

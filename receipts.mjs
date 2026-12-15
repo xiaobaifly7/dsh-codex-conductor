@@ -11,6 +11,7 @@ const { jobEngine } = await import(new URL(`./engines.mjs${reloadQuery}`, import
 const { confirmedPeerChanges } = await import(new URL(`./task-prompts.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask } = await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { name } = await import(new URL(`./settings.mjs${reloadQuery}`, import.meta.url));
+const executorName = value => ({ gemini: 'Gemini', planner: 'DeepSeek 规划端' })[jobEngine(value)] ?? 'Codex';
 
 // 执行完成不等于独立验收通过；模型自报全 met 仍需规划端核验。
 export function reviewState(value) {
@@ -196,6 +197,20 @@ function stripProductsVerifyNudge(text) {
   return text.split('\n').filter(line => line.trim() !== PRODUCTS_VERIFY_NUDGE).join('\n');
 }
 
+export function plannerFallbackNotice(decision) {
+  if (!decision || decision.action === 'skip') return '';
+  const { action, reason, parent_job_id, child_job_id } = decision;
+  const hint = {
+    observe: '只计入观察统计。',
+    assess: '等待独立裁决，保留拒答范围和原因。',
+    review: '先复查原槽、已有产物和证据，保留交付缺口。',
+    wait: '等待输入、约束或环境发生变化。',
+    inspect: '由当前 DeepSeek 调用 codex_planner_fallback(action="inspect") 核对可补交文件。',
+    pending_confirmation: '补交通过，原拒答待确认。请原会话用户本人确认偏差。',
+  }[action];
+  return `Gemini 父单 ${parent_job_id}${child_job_id ? `，DeepSeek 补交单 ${child_job_id}` : ''}（${reason}）。${hint ?? ''}`;
+}
+
 // resumed：这次是否带了 resume；codex_status 不知道时传 undefined，按 runner 有没有给 thread_id 判断
 // readOnly：这次是不是只读任务；host_access=true、write=false 的任务沙箱是 danger-full-access，只能由调用方告知
 export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false, verifyPaused = false } = {}) {
@@ -209,10 +224,19 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       '向用户汇报写“核验通过但结果为空”，并说明缺了什么，不要说成验收全部通过。'
       : emptyState(value)?.unclear ? `注意：报告概述里既有取到 0 的说法又有其他计数（「${emptyState(value).unclear.slice(0, 80)}」），插件判断不了这一单是不是空结果；` +
         '向用户汇报前先核对产物里实际取到的条数。' : '');
+  if (jobEngine(value) === 'planner') {
+    const relation = `DeepSeek 补交单 ${value.job_id}，原单 ${value.context?.routing?.planner_parent_job_id}。`;
+    if (value.status === 'running') return relation + waitForJob(value.job_id);
+    if (value.status !== 'completed' || value.worktree_commit_error || value.needs_manual_review) {
+      return relation + '补交未完成，保留现场，转人工复核。';
+    }
+    return relation + (verifyPaused ? '等待恢复独立 Astra 核验。' : '核对该提交的独立 Astra 核验结果，再复核父子单。') +
+      (value.context?.routing?.planner_reason === 'model_refused' ? '原拒答须由原会话用户本人确认。' : '');
+  }
   if (value.error_kind === 'model_refused' && value.refusal_scope) {
     return failureReceipt(value, `${REFUSAL_LABELS[value.refusal_scope] ?? '模型拒绝'}，未验收`) +
       (value.refusal_scope === 'partial' ? '保留已完成部分和原始逐项结果，另行核对可交付内容。' : '') +
-      '不要原样重派或自动续接。';
+      '不要原样重派或自动续接。偏差结案须由原会话用户本人确认。';
   }
   if (verifyPaused && value.context?.verification_of && (value.status === 'failed' ||
       (value.status === 'completed' && ['invalid', 'missing'].includes(value.report_status)))) {
@@ -231,7 +255,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
         (value.provider_not_started === true || value.retry_after_ms != null || value.recovery_at)) || value.lease_code ||
         (value.error_kind === 'transient' && (value.provider_not_started || value.retry_after_ms != null || value.recovery_at))))) {
     const engine = jobEngine(value);
-    const label = engine === 'gemini' ? 'Gemini' : 'Codex';
+    const label = executorName(value);
     const model = value.task_options?.model ?? value.context?.routing?.model ?? value.context?.model;
     const target = value.context?.verification_of;
     const waiting = value.status === 'running';
@@ -399,7 +423,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
   if (value.status !== 'completed') {
     if (value.error_kind === 'model_refused') {
       return productNotice + failureReceipt(value, '执行模型拒绝了这单（model_refused，终态）') +
-        '不要原样重派。可回看任务书有无与目标无关的内容、有无显式目的交代（M1 已自动拦这类），或把影响告诉用户，由用户决定下一步。';
+        '不要原样重派。可回看任务书有无与目标无关的内容、有无显式目的交代（M1 已自动拦这类）。向用户说明影响，由用户决定下一步，偏差结案须由原会话用户本人确认。';
     }
     if (value.error_kind === 'upstream_rejected') {
       return productNotice + failureReceipt(value, '模型服务拒收请求（upstream_rejected，runner 不自动重试）') +
@@ -629,10 +653,11 @@ function render(value) {
   if (typeof value?.rendered === 'string') return [{ type: 'text', text: value.rendered }];
   // acceptance 已在逐条汇报或下一步里列出，continuation_ready=false 已在首行。
   const { final_message: answer, report, next, acceptance, resubmit, continuation_ready, ...rest } = value ?? {};
-  const executor = jobEngine(rest) === 'gemini' ? 'Gemini' : 'Codex';
+  const executor = executorName(rest);
   const blockers = value?.blocking ?? blockingState(value);
   const header = `${summaryLine(value ?? {})}${rest.job_id ? `  job_id: ${rest.job_id}` : ''}${rest.thread_id ? `  thread_id: ${rest.thread_id}` : ''}` +
-    (executor === 'Gemini' ? `  engine: gemini${rest.conversation_id ? `  conversation_id: ${rest.conversation_id}` : ''}` : '');
+    (executor === 'Gemini' ? `  engine: gemini${rest.conversation_id ? `  conversation_id: ${rest.conversation_id}` : ''}` : '') +
+    (jobEngine(rest) === 'planner' ? `  engine: planner  DeepSeek 补交，父单 ${rest.context?.routing?.planner_parent_job_id}（${rest.context?.routing?.planner_reason}）` : '');
   // 续接被拒回执：规划端已看过原报告，不再重复整份逐条汇报与完成态明细，只留状态、错误、路径、阻塞、重提模板和下一步。
   if (continuation_ready === false) {
     const errorLine = rest.error_kind || rest.error

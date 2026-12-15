@@ -22,10 +22,10 @@ import { fileURLToPath } from 'node:url';
 const reloadQuery = new URL(import.meta.url).search;
 const {
   validReport, blockingState, prepareContinuation, previousRoundBrief, ownerBlockerIds, resolvedBlockerIds, continuationDecisions,
-  repeatedOutcome, writeContradictions, withoutVerificationProduct, continuationSubmission,
+  repeatedOutcome, writeContradictions, withoutVerificationProduct, continuationSubmission, plannerFallbackDecision,
 } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
 const { runtimeIdentity, loadedRecord, pidReused, registerRuntimeTool, queryWithTimeout, QUERY_TIMEOUT_MS } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
-const { registerResumeRequests, registerAutoWake, createRestartQueueGuard, sendSessionMessage } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
+const { registerResumeRequests, registerAutoWake, createRestartQueueGuard, sendSessionMessage, plannerOwnerEvent } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
 const { geminiWrite } = await import(new URL(`./gemini.mjs${reloadQuery}`, import.meta.url));
 const {
   ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine,
@@ -47,7 +47,7 @@ const {
 const { registerAutoAnswer, AUTO_ANSWER_DEFAULTS } = await import(new URL(`./autoanswer.mjs${reloadQuery}`, import.meta.url));
 const {
   PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnlyCommand, decide, knownTool,
-  createProductReads, PRODUCT_DENY_HINT,
+  bindPlannerTools, createProductReads, PRODUCT_DENY_HINT,
 } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const {
   repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus,
@@ -61,8 +61,11 @@ const {
   mergeIntentToMain, mergeJobToConv, mergeJobToIntent, PERSIST_SCAN_INTERVAL_MS, PERSIST_SCAN_TIMEOUT_MS,
   createPersistIntoWorktreeScanner, deriveManagedWorktreeRoots, pruneStaleJunctions, rawFsStatus,
   realPathKey, recycleJobWorktree, removeSlotOwnerMarker, retainedFilesChanged, slotBlockerMessage, sameRealPath, slotState,
-  snapshotMainCheckouts, missingWorktreeInputs, syncIgnored, verifyBrokenSlotContent, withinReal,
+  snapshotMainCheckouts, missingWorktreeInputs, syncIgnored, verifyBrokenSlotContent, withinReal, withPlannerGit,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
+const { plannerTool, plannerFiles, plannerSnapshot, plannerChild, plannerVerificationMatches, allPlannerCriteria, ASTRA } =
+  await import(new URL(`./planner-fallback.mjs${reloadQuery}`, import.meta.url));
+export { plannerVerificationMatches };
 const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, localResourceContradictions, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { evaluateDispatchGate, DISPATCH_GATE_COUNTERS } = await import(new URL(`./dispatch-gate.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
@@ -107,7 +110,7 @@ const {
 const {
   SAMPLE_VERDICT, changedNothing, reportOnly, productsUntouchedSince, verifyLimitReached, waitForJob,
   details, minutes, PLANNER_WORKFLOW, PAUSED_GUIDANCE, awaitingAnswers, stripProductsVerifyNudge, withReport,
-  VERIFY_PAUSED, repeatBlockLine, repeatStandingLine, render, summaryLine, nextStep, continuationError,
+  VERIFY_PAUSED, repeatBlockLine, repeatStandingLine, render, summaryLine, nextStep, continuationError, plannerFallbackNotice,
   reviewState, PLANNER_ANSWERS, predispatchWarnings, taskLine, WAIT_GUIDANCE, PRESENT, ACCEPTANCE_NEEDS,
   EXPECT_BLOCKED, RERUN_AFTER_CHANGE, OUTPUT, sameStepEngine, BATCH_OUTPUT, DATA_OUTPUT, listedJob,
   REVIEW_OUTPUT, turnText, turnSummary, READBACK_TASK, beyondReadback, TASK_PATH, emptyState, emptyResult,
@@ -189,7 +192,12 @@ const verifyContinueHint = (jobId) =>
   `核验 ${jobId} 已在后台运行，现在不要调 codex_status 干等。如果有不修改被核验文件或 scope 的下一棒或独立任务（包括只读调查、写新文件），立即用 codex_run（wait_seconds: 0）派出，有依赖就填 builds_on；确认本会话已经没有可派的任务时，再调 codex_status(${JSON.stringify({ job_id: jobId, wait_seconds: 3600 })})。`;
 
 export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, deps = {}) {
-  const registerTool = (tool) => ctx.tools.register({ ...tool, execute(...args) {
+  const plannerTools = new Map();
+  const register = tool => {
+    if (cfg.plannerFallback === 'guarded') plannerTools.set(tool.name, tool.execute);
+    return ctx.tools.register(tool);
+  };
+  const registerTool = (tool) => register({ ...tool, execute(...args) {
     const withHandoverWarning = (value) => {
       const warning = aliases.warning();
       if (!warning || !value || typeof value !== 'object') return value;
@@ -239,11 +247,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     job.job_id, job.started_at, job.finished_at, job.attempt, job.thread_id, job.conversation_id,
     job.context?.acceptance, job.context?.must_verify, (job.structured ?? job.report)?.criteria,
     (job.structured ?? job.report)?.deviations, job.out_of_scope ?? [],
+    ...(job.error_kind === 'model_refused' ? [job.context.owner, job.context.task, job.context.routing?.intent_id,
+      job.refusal_scope, job.refusal, job.worktree_commit, job.files_changed, (job.structured ?? job.report)?.blockers] : []),
   ])).digest('hex');
   // 每个会话只保留最近一条回复的用途及确认对象，防止剩余任务减少后重新解释原话。
   const decisionBindings = store.decisionBindings ??= new Map();
+  const replyIdentity = event => createHash('sha256').update(JSON.stringify(
+    [event.data.id, event.seq, event.at ?? event.time, messageText(event)])).digest('hex');
   function bindReply(owner, event, purpose, targets) {
-    const identity = createHash('sha256').update(JSON.stringify([event.data.id, event.seq, event.at ?? event.time, messageText(event)])).digest('hex');
+    const identity = replyIdentity(event);
     let binding = decisionBindings.get(owner);
     if (binding?.identity !== identity) {
       binding = { identity, purpose, targets, jobs: new Map() };
@@ -251,11 +263,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     if (binding.purpose === purpose) return binding;
   }
+  const ownerSource = source => source?.principal?.kind === 'owner' &&
+    !/^(?:auto[-_]?|night[-_]?|forward[-_]?|resume[-_]?)/i.test(source.rpcId ?? '');
   async function decisionsFor(log, source, owner, signal) {
     const event = decisionReply(log, source, owner);
     const reply = event && messageText(event);
     const empty = { decisions: new Map(), candidates: [] };
     if (!reply || !/同意|接受|确认/u.test(reply)) return empty;
+    const refused = source.error_kind === 'model_refused';
+    const at = event.at ?? event.time;
+    if (refused && (source.context?.owner !== owner || !ownerSource(event.data.source) ||
+        event !== log.findLast(e => e.type === 'user/message') || !Number.isFinite(at) ||
+        !(at > 1000 * Math.max(source.finished_at, source.verification?.time ?? 0)))) return empty;
     const indexes = [...new Set(flaggedCriteria(source).filter(item => item.index).map(item => item.index))].sort((a, b) => a - b);
     const candidates = [];
     try {
@@ -265,6 +284,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       rows.push(source);
       rows.sort((a, b) => a.started_at - b.started_at);
       for (const job of rows) {
+        if (refused && job.error_kind === 'model_refused' && (!CLOSED.includes(job.verification_status) || job === source)) {
+          candidates.push(job);
+          continue;
+        }
         if (!['completed', 'failed'].includes(job.execution_status ?? job.status) ||
             CLOSED.includes(job.verification_status) || job.review_status === 'needs_verification' ||
             roundChain(job, rows).latest !== job) continue;
@@ -279,6 +302,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     } catch (error) {
       signal?.throwIfAborted();
       ctx.logger?.warn?.(`[codex-conductor] 不能确认待验收任务列表：${errorText(error)}`);
+      if (refused) return empty;
       candidates.length = 0;
     }
     const ids = candidates.map(job => job.job_id).sort().join(',');
@@ -287,7 +311,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const snapshot = decisionSnapshot(source);
     if (!binding.jobs.has(source.job_id)) binding.jobs.set(source.job_id, snapshot);
     if (binding.jobs.get(source.job_id) !== snapshot) return empty;
-    return { decisions: userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes), candidates };
+    const decisions = userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes);
+    const confirmation = refused && binding.targets === ids && decisions.get('refusal') === 'open'
+      ? { owner, job_id: source.job_id, event_at: at / 1000, event_id: binding.identity, snapshot } : undefined;
+    return { decisions, candidates, confirmation };
   }
   const confirmedDeviations = (deviations, decisions) => (deviations ?? []).every(
     item => decisions.get(`${item.kind}:${item.index}`) === 'open');
@@ -298,6 +325,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const activeGeminiWrites = new Map();
   const startingWrites = new Set();
   const closeoutFrom = closeoutSince(stateDirectory);
+  const loadedAt = Date.now() / 1000;
+  let refusalFrom;
+  const refusalCutoff = () => refusalFrom ??= closeoutSince(stateDirectory, loadedAt, 'refusal-confirmation-since.json');
   // 独立依据规则从本机第一次加载这一版起生效；之前结束的任务按 planner 规则（0.9.103）结案，不会因升级变难收尾。
   const evidenceFrom = closeoutSince(stateDirectory,
     Date.now() / 1000, 'closeout-evidence-since.json');
@@ -1866,7 +1896,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (value !== 'status') {
           const before = directMode(id);
           try { setDirectMode(id, value === 'on'); } catch (error) { return { kind: 'error', text: `没能保存设置，模式未改：${errorText(error)}` }; }
-          if (directMode(id) !== before) modeNotices.set(id, value);
+          if (directMode(id) !== before) {
+            modeNotices.set(id, value);
+            planner.invalidate(id);
+          }
         }
         return { kind: 'success', text: directMode(id)
           ? '本会话现在是「直接执行」模式：DeepSeek 可以自己读写文件、运行命令，不再注入“只做规划”的要求，派 Codex / Gemini 的工具照样能用。从下一条消息起生效；/conductor off 恢复只做规划。'
@@ -1924,7 +1957,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     !job.worktree_commit_error && !job.needs_manual_review &&
     (job.verification_status == null || job.verification_status === 'unreviewed') && job.report_status !== 'invalid';
   const eligibleForAutoVerification = (value) => automaticCandidate(value) && value.verification_status === 'unreviewed' &&
-    !beforeCutoff(value, autoVerifyFrom) && validReport(value.report) && (flaggedCriteria(value).length || value.context.must_verify?.length) &&
+    (!beforeCutoff(value, autoVerifyFrom) || plannerChild(value)) && validReport(value.report) &&
+    (plannerChild(value) || flaggedCriteria(value).length || value.context.must_verify?.length) &&
     !(cfg.autoVerifySkipQuestions && awaitingAnswers(value));
   const autoVerifyWarning = (error) => ctx.logger?.warn?.(`[codex-conductor] 补派自动核验失败：${errorText(error)}`);
 
@@ -1985,9 +2019,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     );
   };
   async function withAutoVerification(value, exec, { catchup = false } = {}) {
-    if (cfg.autoVerify.mode === 'off' || disposed) return value;
+    const plannerPatch = plannerChild(value);
+    if ((cfg.autoVerify.mode === 'off' && !plannerPatch) || disposed) return value;
     const id = value.job_id;
-    const riskReason = cfg.autoVerify.riskTier === true && autoVerifyCommonBase(value) ? autoVerifyRiskSkipReason(value) : '';
+    const riskReason = !plannerPatch && cfg.autoVerify.riskTier === true && autoVerifyCommonBase(value) ? autoVerifyRiskSkipReason(value) : '';
     const sampledByRiskTier = Boolean(riskReason) && riskTierSampled(id, cfg.autoVerify.riskTierSample);
     if (riskReason && !sampledByRiskTier) {
       if (catchup) return value;
@@ -2005,7 +2040,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         next: [baseNext, line].filter(Boolean).join('\n') };
     }
     if (!sampledByRiskTier && !eligibleForAutoVerification(value) && !riskTierMandatoryAutoVerify(value)) return value;
-    if (!flaggedCriteria(value).length && await verifiedUnchangedParent(value, exec?.signal)) return value;
+    if (!plannerPatch && !flaggedCriteria(value).length && await verifiedUnchangedParent(value, exec?.signal)) return value;
     if (disposed) return value;
     const owner = lastSuccessor(aliases, value.context.owner) ?? value.context.owner;
     const ownerAgent = exec?.agent?.id === owner ? exec.agent : ctx.get?.('agents')?.get?.(owner);
@@ -2067,7 +2102,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const report = current.structured ?? current.report;
           const { deviations } = reviewTargets({ ...current, structured: report,
             out_of_scope: current.out_of_scope ?? outOfScope(current, current.cwd, current.scope_paths) });
-          const canReviewNow = !mustVerifyCriteria(current).length && !flaggedCriteria(current).length &&
+          const canReviewNow = current.error_kind !== 'model_refused' && !plannerChild(current) &&
+            !mustVerifyCriteria(current).length && !flaggedCriteria(current).length &&
             !report?.blockers?.length && (!deviations.length || cfg.plannerAnswers ||
               confirmedDeviations(deviations, (await decisionsFor(agent?.session?.log ?? [], current, owner)).decisions));
           const samplePrefix = refreshedSampled ? '风险分级抽检：本单照常核验。' : '';
@@ -2168,6 +2204,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         evidenceLevel: evidenceLevel(source), openLevel: openEvidenceLevel(source), ...supports, openSupport });
       const ownerProblem = await ownerReviewProblem(source, prepared, owner);
       if (ownerProblem) prepared.problems = [ownerProblem];
+      if (source.error_kind === 'model_refused' || plannerChild(source)) {
+        prepared.problems.push('补交核验与原拒答本人确认必须按最新作业重新检查，请重新提交复核。');
+      }
       // 依据查询期间可能已有人工复核。读到确定状态之后再认领。
       source = await conductor.waitJob(job_id, 0);
       if (unavailable(source)) return;
@@ -2234,7 +2273,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return value;
       }
       const required = mustVerifyCriteria(source);
-      const { decisions } = await decisionsFor(log, source, owner, exec?.signal);
+      const { decisions, confirmation } = await decisionsFor(log, source, owner, exec?.signal);
       const missing = required.filter(({ key }) => !supports.support?.[key]?.includes('must_verify'));
       const reasons = [
         ...missing
@@ -2244,15 +2283,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ...(sample ? [`核验 ${sample.job_id} 的抽查结论一行（第 ${sample.row} 条）判 not_met，须处理 sample:${sample.job_id}`] : []),
       ];
       const { deviations } = reviewTargets({ ...source, structured: source.report ?? source.structured });
+      const refused = source.error_kind === 'model_refused';
       const confirmed = cfg.plannerAnswers || [...decisions.values()].includes('open');
-      const needsConfirmation = !cfg.plannerAnswers && !confirmedDeviations(deviations, decisions);
-      canAcceptDeviations = !needsConfirmation && (confirmed || cfg.ownerDecisions !== 'owner');
-      const statuses = [!reasons.length && !needsConfirmation && 'verified', 'needs_changes',
+      const needsConfirmation = refused ? !confirmation || !confirmedDeviations(deviations, decisions)
+        : !cfg.plannerAnswers && !confirmedDeviations(deviations, decisions);
+      canAcceptDeviations = !plannerChild(source) && !needsConfirmation && (confirmed || cfg.ownerDecisions !== 'owner');
+      const statuses = [!refused && !reasons.length && !needsConfirmation && 'verified', 'needs_changes',
         canAcceptDeviations && 'accepted_deviations'].filter(Boolean).join('、');
       const measured = required.filter(item => !missing.includes(item));
       availability = `原任务 ${source.job_id} · 核验 ${verification.job_id} · 当前可用 status：${statuses}。` +
         (reasons.length ? `\n不能记 verified：${reasons.join('；')}。` : '') +
-        (needsConfirmation ? `\n偏差 ${deviations.map(d => `${d.kind}#${d.index}`).join('、')} 待原会话用户确认后才能结案。` : '') +
+        (needsConfirmation && refused ? `\n${source.job_id} 原拒答及相关偏差待原会话用户本人确认后才能结案。`
+          : needsConfirmation ? `\n偏差 ${deviations.map(d => `${d.kind}#${d.index}`).join('、')} 待原会话用户确认后才能结案。` : '') +
         (!needsConfirmation && !canAcceptDeviations ? '\n未满足项需原会话用户在作业结束后确认后才能记 accepted_deviations。' : '') +
         (measured.length ? `\n已匹配独立实测依据：原验收第 ${measured.map(({ index }) => index).join('、')} 条。` : '') +
         (undecided.length ? `\n待决定的阻塞：${undecided.join('、')}。如需接受未满足项，先按常设授权对原单用 codex_continue 提交 answers 或 resolution；` +
@@ -2290,6 +2332,230 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return { ...value, rendered: at < 0 ? [value.rendered, '--- 下一步 ---', first].join('\n')
       : `${value.rendered.slice(0, at + marker.length)}${first}\n${value.rendered.slice(at + marker.length)}` };
   }
+  function plannerIdentity(exec) {
+    const agent = exec?.agent;
+    if (!agent?.id || ctx.get?.('agents')?.get?.(agent.id) !== agent || directMode(agent.id) ||
+        !inWorkspace(sessionCwd(exec), cfg.roots) || !Array.isArray(agent.session.log)) return;
+    const latest = plannerOwnerEvent(agent);
+    if (!isHumanUserEvent(latest, { autoMessage: cfg.autoResume?.message }) || !ownerSource(latest.data.source)) return;
+    const model = agent.model?.id ?? agent.model;
+    if (typeof model === 'string' && /^(?:deepseek\/)?deepseek(?:[-.:][\w.-]+)?$/i.test(model)) return model;
+  }
+
+  const plannerDirectory = stateDirectory && path.join(stateDirectory, 'planner-fallback');
+  const plannerRecord = (owner, jobId) => path.join(plannerDirectory,
+    `${createHash('sha256').update(JSON.stringify([owner, jobId])).digest('hex')}.json`);
+  function claimAttempt(request, reason) {
+    const { owner, source: { job_id } } = request;
+    mkdirSync(plannerDirectory, { recursive: true });
+    const file = plannerRecord(owner, job_id);
+    writeFileSync(file, JSON.stringify({ owner, job_id, reason }), { flag: 'wx' });
+    return file;
+  }
+
+  // An exhausted attempt prevents automatic fallback only. Normal rework depends on the runner's child.
+  async function plannerBlocksRework(source, signal) {
+    if (!plannerDirectory || !source.context?.routing?.planner_authorized) return false;
+    const file = plannerRecord(source.context.owner, source.job_id);
+    if (!existsSync(file)) return false;
+    const record = JSON.parse(readFileSync(file, 'utf8'));
+    if (!record.child_id && record.reason !== 'reserved') return false;
+    const page = await listAllRunnerJobs({ owner: source.context.owner, parent_job: source.job_id }, signal);
+    if (!page.ok || !page.complete) throw new Error('无法核实原单的补交状态。');
+    return page.jobs.some(job => plannerParentId(job) === source.job_id &&
+      ['running', 'completed'].includes(job.execution_status ?? job.status));
+  }
+
+  async function plannerRuling({ source, owner, actor, base, files }) {
+    const policy = ctx.get?.('plannerFallbackPolicy');
+    if (!policy) return;
+    const ruling = await policy.authorize?.({ source: structuredClone(source), owner, actor, base, files: [...files] });
+    if (ruling?.allowed !== true || typeof ruling.version !== 'string' || !ruling.version.trim()) {
+      throw new Error('独立裁决未授权补交。');
+    }
+    return { version: ruling.version, targetMissing: ruling.targetMissing === true };
+  }
+
+  async function authorizePlanner(jobId, exec, reserved = false) {
+    exec.signal?.throwIfAborted();
+    const actor = plannerIdentity(exec);
+    if (disposed || cfg.plannerFallback !== 'guarded' || !plannerDirectory || !actor || exec.parent ||
+        summarizing.has(exec.agent.id) || aliases.successor(exec.agent.id) ||
+        cfg.runnerMode !== 'wsl' || !cfg.worktree.perJob) {
+      throw new Error('仅支持本人发起的受管 DeepSeek 会话和 WSL 独立槽，自动续接无补交权限。');
+    }
+    const owner = exec.agent.id;
+    const source = await conductor.waitJob(jobId, 0, exec.signal);
+    const route = source.context?.routing;
+    if (source.job_id !== jobId || source.context?.owner !== owner || route?.planner_authorized !== true ||
+        !automaticJobAllowed(exec.agent, source) || !source.context.acceptance?.length ||
+        continuations.has(`${owner}:${jobId}`) ||
+        (!reserved && existsSync(plannerRecord(owner, jobId)))) throw new Error('原单已停止、已接手或缺少原会话授权。');
+    const initial = plannerFallbackDecision(source, { mode: 'guarded', boundaryAllowed: true, targetMissing: true });
+    if (initial.action !== 'inspect') throw new Error(`原单待裁决或复查（${initial.reason}）。`);
+    const repo = cfg.worktree.repos.find(item => sameRealPath(item, route.worktree_repo));
+    const worktree = repo && findWorktree(owner, repo)?.entry;
+    const intent = intentStore.resolve(owner, { aliases }).intents.find(item => item.id === route.intent_id);
+    if (!repo || worktree?.status !== 'open' || worktree.branch !== route.worktree_conv_branch ||
+        !sameRealPath(worktree.path, route.worktree_lock_base) || intent?.lifecycle !== 'active' || isInheritedHistoryIntent(intent) ||
+        intentStore.resolveJobIntentId(owner, source, { aliases }) !== route.intent_id ||
+        intentBranchName(worktree.branch, intent.id) !== route.worktree_intent_branch ||
+        findSlotByOwner(route.worktree_job_id, repo)) throw new Error('父单工作区未结算或原目的已变化。');
+    const { files, cwd } = plannerFiles(source);
+    const base = route.worktree_base;
+    const drivers = await gitRun(repo, ['config', '--includes', '--name-only', '--get-regexp',
+      '^(filter\\..*|diff\\..*\\.(command|textconv)|diff\\.external|core\\.worktree|remote\\..*\\.promisor)$'], { signal: exec.signal });
+    if (drivers.code !== 1) throw new Error('仓库 Git 外部驱动或工作树配置无法安全用于补交。');
+    const tip = await gitRun(repo, ['rev-parse', '--verify', `refs/heads/${route.worktree_intent_branch}`], { signal: exec.signal });
+    if (tip.code || tip.stdout.trim() !== base) throw new Error('目的分支基线已变化，保留缺口待复查。');
+    const linked = await listAllRunnerJobs({ owner }, exec.signal);
+    if (!linked.ok || !linked.complete || linked.jobs.some(job => {
+      const r = job.context?.routing ?? job.context;
+      return job.job_id !== jobId && (job.parent_job_id === jobId || r?.supersedes_job_id === jobId ||
+        r?.planner_parent_job_id === jobId || job.context?.continuation?.parent_job_id === jobId ||
+        (source.thread_id && source.thread_id === job.thread_id && job.started_at > source.started_at));
+    })) throw new Error('无法排除已有替代或续接单。');
+    // 拒答必须由独立宿主策略判定。模型参数、回执文本和用户结案消息都不能充当判定。
+    const ruling = await plannerRuling({ source, owner, actor, base, files });
+    const targetMissing = source.status === 'completed' && (ruling?.targetMissing ||
+      (await plannerSnapshot(repo, base, files, files, exec.signal)).every(item => item.text === null));
+    const decision = plannerFallbackDecision(source, { mode: cfg.plannerFallback, boundaryAllowed: Boolean(ruling), targetMissing });
+    if (decision.action !== 'inspect') throw new Error(`原单待独立裁决（${decision.reason}），授权不足。`);
+    const version = ruling?.version ?? 'missing-implementation-v1';
+    const binding = JSON.stringify([actor, owner, source.context, source.scope, source.finished_at, source.verification,
+      source.refusal, source.structured, decision.reason, intent, base, version]);
+    return { owner, actor, base, cwd, source, files, repo, worktree, reason: decision.reason, binding, version, ruling };
+  }
+
+  async function startPlanner(request, { changes, criteria }, exec, lease, expires) {
+    const { source, owner, actor, base, reason, repo, worktree, files } = request;
+    const parent = source.job_id;
+    const record = claimAttempt(request, 'reserved');
+    const cwd = path.join(worktree.path, request.cwd);
+    const required = files.map(file => path.join(worktree.path, file));
+    const routing = { intent_id: source.context.routing.intent_id, required_writes: required,
+      planner_parent_job_id: parent, planner_actor: actor, planner_reason: reason, planner_base: base,
+      planner_policy_version: request.version, ...(source.status === 'failed' ? { supersedes_job_id: parent } : {}) };
+    let physical;
+    let attempted = false;
+    try {
+      physical = await acquirePerJobSlot({
+        args: { task: source.context.task, acceptance: source.context.acceptance, scope: required, required_writes: required, write: true },
+        cwd, originalTask: source.context.task, owner, placed: { repo, worktree }, routing, signal: exec.signal,
+      });
+      if (!physical || physical.routing.worktree_base !== base || physical.routing.worktree_lock_all ||
+          physical.routing.worktree_intent_branch !== source.context.routing.worktree_intent_branch ||
+          (await authorizePlanner(parent, exec, true)).binding !== request.binding) {
+        throw new Error('补交基线、授权或独立槽失效。');
+      }
+      const signal = AbortSignal.any([lease.signal, lifetime.signal, exec.signal].filter(Boolean));
+      const checkSession = () => {
+        signal.throwIfAborted();
+        if (expires <= Date.now() || disposed || cfg.plannerFallback !== 'guarded' ||
+            actor !== plannerIdentity(exec) || !automaticJobAllowed(exec.agent, source)) throw new Error('补交授权已撤销。');
+      };
+      checkSession();
+      const check = async () => {
+        try {
+          signal.throwIfAborted();
+          const current = await plannerRuling(request);
+          checkSession();
+          if (current?.version !== request.ruling?.version ||
+              (reason === 'no_product' && request.ruling?.targetMissing && !current?.targetMissing)) {
+            throw new Error('补交授权已变化。');
+          }
+        } catch (error) {
+          lease.abort(error);
+          throw error;
+        }
+      };
+      attempted = true;
+      const started = await conductor.startPlannerPatch({ owner, actor, base, parent_job_id: parent, reason,
+        cwd: physical.cwd, routing: physical.routing, changes, criteria }, signal, { signal, check });
+      if (isStartOutcomeUnknown(started) || !started.job_id) {
+        if (started.error_kind === 'invalid_planner_patch') attempted = false;
+        throw new Error(started.error || '补交启动状态待核对。');
+      }
+      if (started.deduplicated) {
+        const same = await conductor.waitJob(started.job_id, 0, exec.signal);
+        if (same.context?.owner !== owner || same.context?.routing?.planner_parent_job_id !== parent) throw new Error('补交归属待核对。');
+        if (same.context.routing.worktree_job_id !== physical.slot.owner) {
+          await releaseUnstartedSlot(physical.slot, { expectedOwner: physical.slot.owner, confirmedNotStarted: true });
+          return started;
+        }
+      }
+      await bindJobSlot(physical.slot, started);
+      writeJsonAtomic(record, { owner, job_id: parent, child_id: started.job_id });
+      rememberDispatch(started.job_id, Date.now());
+      return notifyOnDone({ ...started, parent_job_id: parent, next: `补交子单 ${started.job_id}，提交后由 Astra 独立核验。` }, exec, finishStatus);
+    } catch (error) {
+      if (physical?.slot) {
+        if (attempted) await markSlotStartUnconfirmed(physical.slot);
+        else await releaseUnstartedSlot(physical.slot, { expectedOwner: physical.slot.owner, confirmedNotStarted: true });
+      }
+      if (!attempted) writeJsonAtomic(record, { owner, job_id: parent, reason: errorText(error) });
+      throw error;
+    } finally {
+      if (physical?.slot) clearActiveDispatchSlot(repo, physical.slot.slot_id, physical.slot.owner);
+    }
+  }
+  const planner = plannerTool({ authorize: authorizePlanner, start: startPlanner, endAttempt: claimAttempt });
+  if (cfg.plannerFallback === 'guarded') ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    if (agent?.id && message?.source?.kind === 'user' && ownerSource(message.source)) planner.invalidate(agent.id);
+  });
+  if (cfg.plannerFallback === 'guarded') registerTool({ ...planner.tool, output: DATA_OUTPUT,
+    execute: (args, exec) => withPlannerGit(() => planner.tool.execute(args, exec)) });
+
+  const observedPlannerJobs = new Map();
+  async function plannerNotice(value, exec) {
+    const route = value?.context?.routing;
+    const owner = value?.context?.owner;
+    const recordFile = plannerDirectory && owner && route?.planner_authorized && plannerRecord(owner, value.job_id);
+    const parentRecord = recordFile && existsSync(recordFile);
+    if (route?.planner_verify_parent || parentRecord) {
+      const parent = route.planner_verify_parent ?? value.job_id;
+      const record = parentRecord ? JSON.parse(readFileSync(recordFile, 'utf8')) : null;
+      let childId = record?.child_id ?? value.context.verification_of;
+      if (record && !childId) {
+        if (record.reason !== 'reserved') return cfg.plannerFallback === 'off' ? '' : `父单 ${parent} 补交已结束，${record.reason}`;
+        const page = await conductor.list({ owner, parent_job: parent }, exec?.signal);
+        childId = page.jobs?.find(job => job.context.owner === owner && plannerParentId(job) === parent)?.job_id;
+        if (!childId) return `父单 ${parent} 已预留补交，启动状态待核对，保留原槽。`;
+      }
+      const child = await conductor.waitJob(childId, 0, exec?.signal);
+      if (child.context?.owner !== owner || plannerParentId(child) !== parent) return `父单 ${parent} 的补交归属待核对。`;
+      if (child.status === 'running') return `父单 ${parent} 已有补交单 ${childId} 正在运行。`;
+      if (child.status !== 'completed') return `父单 ${parent} 的补交单 ${childId} 未交付，保留现场待人工复核。`;
+      const original = parentRecord ? value : await conductor.waitJob(parent, 0, exec?.signal);
+      const checks = await conductor.list({ owner, verification_of: childId }, exec?.signal);
+      const proof = await checkedDelivery(original, child, checks.jobs ?? [], exec?.signal);
+      if (!proof) return `补交单 ${child.job_id} 的 Astra 核验存在缺口，保留原单 ${parent} 待处理。`;
+      if (original.error_kind === 'model_refused' && !matchesConfirmation(original, proof)) {
+        return plannerFallbackNotice({ action: 'pending_confirmation', reason: 'model_refused',
+          parent_job_id: parent, child_job_id: child.job_id });
+      }
+      if (CLOSED.includes(original.verification_status) && child.verification_status === 'verified') return '';
+      return `补交单 ${child.job_id} 的 Astra 核验通过，请按原验收逐项复核父单 ${parent} 和子单。`;
+    }
+    if (cfg.plannerFallback === 'off' || route?.planner_authorized === undefined ||
+        !value.context?.owner || !(value.error_kind === 'model_refused' || (value.status === 'completed' && value.files_changed_total === 0))) return '';
+    const decision = plannerFallbackDecision(value, { mode: cfg.plannerFallback });
+    if (decision.action === 'skip') return '';
+    if (decision.action === 'observe') {
+      observedPlannerJobs.set(value.job_id, decision.reason);
+      return `${plannerFallbackNotice(decision)}本次加载累计 ${observedPlannerJobs.size} 单。`;
+    }
+    if (['refusal_boundary', 'unconfirmed_gap'].includes(decision.reason)) {
+      try {
+        const request = await withPlannerGit(() => authorizePlanner(value.job_id, exec));
+        return plannerFallbackNotice({ ...decision, reason: request.reason, action: 'inspect' });
+      } catch (error) {
+        return `Gemini 父单 ${value.job_id}（${decision.reason}）。${errorText(error)}`;
+      }
+    }
+    return plannerFallbackNotice(decision);
+  }
+
   async function withCompletionNotices(value, exec, { allowFallback = true, reviewSource } = {}) {
     if (!value.context?.verification_of) value = await withReviewSkeleton(value, value, exec);
     // 只认配置的那个模型通道报的额度：单次指定的其他通道用完，不该停掉所有 Codex。
@@ -2300,6 +2566,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const terminal = ['completed', 'failed', 'cancelled'].includes(value.status) && !unknownState(value);
     const mainAudit = terminal ? await auditMainCheckoutForJob(value, exec).catch(() => null) : null;
     const settled = terminal ? await settleJobWorktree(value, exec, { deliveredInReceipt: true }).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` })) : undefined;
+    if (terminal && value.error_kind === 'model_refused') refusalCutoff();
+    if (terminal && (value.context?.routing?.planner_authorized !== undefined || value.context?.routing?.planner_verify_parent)) {
+      const hint = await plannerNotice(value, exec).catch(error => `补交待核对：${errorText(error)}`);
+      if (hint) value = { ...value, next: [value.next, hint].filter(Boolean).join('\n') };
+    }
     const blockLine = terminal && repeatBlockLine(value.repeat_guard?.blocks);
     const standingLine = terminal && repeatStandingLine(value.repeat_guard?.standing);
     const owner = value.context?.owner ?? exec?.agent?.id;
@@ -2346,7 +2617,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function fallbackOnFailure(source, exec) {
     const { job_id: parent, context, task_options: options, sandbox } = source;
     if (disposed || !cfg.gemini?.command || cfg.geminiFallback === false || source.status !== 'failed' ||
-        source.error_kind === 'model_refused' || source.fallback_safe !== true || jobEngine(source) !== 'codex' || !parent || !context?.owner ||
+        source.error_kind === 'model_refused' || context?.routing?.planner_verify_parent || source.fallback_safe !== true || jobEngine(source) !== 'codex' || !parent || !context?.owner ||
         context.fallback_of || !owns(exec?.agent?.id, context.owner) || !automaticJobAllowed(exec.agent, source)) return;
     if (cfg.lockEngine) {
       const error = '引擎已锁定，未启动自动接替任务。';
@@ -2441,7 +2712,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!owner) return;
     const parkedScan = scanParkedReviews(owner).catch(parkedWarning);
     const now = Date.now();
-    if (cfg.autoVerify.mode === 'off' || now - (lastAutoVerifyScan.get(owner) ?? -Infinity) < 60_000) return parkedScan;
+    if ((cfg.autoVerify.mode === 'off' && cfg.plannerFallback !== 'guarded') || now - (lastAutoVerifyScan.get(owner) ?? -Infinity) < 60_000) return parkedScan;
     lastAutoVerifyScan.set(owner, now);
     await Promise.all([parkedScan, scanAutoVerifications(1, owner).catch(autoVerifyWarning)]);
   }
@@ -2597,7 +2868,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let mainAudit;
     const maybePerJob = Boolean(jobWorktreesFile && (findSlotByJob(id) || findSlotByVerifyJob(id)));
     const maybeMainAudit = Boolean(cfg.worktree.repos.length && (mainCheckoutBeforeSnapshots.has(id) || mainCheckoutAuditResults.has(id) || mainCheckoutAuditFile));
-    if (auto || items.length || checkParked || needsSkeleton || maybePerJob || maybeMainAudit || cfg.dagDispatch.enabled) {
+    if (auto || items.length || checkParked || needsSkeleton || maybePerJob || maybeMainAudit || cfg.dagDispatch.enabled || cfg.plannerFallback !== 'off') {
       try {
         current = await conductor.waitJob(id, 0, exec?.signal);
         if (current && ['completed', 'failed', 'cancelled'].includes(current.status)) {
@@ -2608,9 +2879,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ? await settleJobWorktree(current, exec, { deliveredInReceipt: true }).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` }))
           : undefined;
         if (settled?.line) lines.push(settled.line);
+        if (current?.error_kind === 'model_refused') refusalCutoff();
+        if (current?.context?.routing?.planner_authorized !== undefined || current?.context?.routing?.planner_verify_parent) {
+          const hint = await plannerNotice(current, exec);
+          if (hint) lines.push(hint);
+        }
         if (items.length) lines.push(...await laterRoundNotices(current, exec, items));
         if (checkParked) parked = await observeParkedReview(current).catch(parkedWarning);
-        if (auto && !settled?.skipAutoVerify) {
+        if ((auto || plannerChild(current)) && !settled?.skipAutoVerify) {
           const autoRes = await withAutoVerification(withReport(current), exec);
           receipt = await autoVerifications.get(id) ?? (autoRes?.auto_verify?.risk_tier === 'low'
             ? { auto_verify: autoRes.auto_verify, line: autoRes.next?.split('\n').at(-1), stripProductsVerifyNudge: true } : undefined);
@@ -2675,10 +2951,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 只有用过 conductor 的会话才查收尾：本实例加载后派过单，或会话记录里有派单调用；记录读不到时照查。
   const dispatchedSessions = new Set();
   const DISPATCH_TOOLS = /\b(?:codex_run|codex_run_batch|codex_continue|codex_verify)\b/;
+  const dispatchCall = e => e?.type === 'tool/call' && (DISPATCH_TOOLS.test(e.data?.name ?? '') ||
+    (e.data?.name === 'tool_call' && DISPATCH_TOOLS.test(String(e.data.arguments))));
   const usedConductor = (agent) => {
     const log = agent?.session?.log;
-    return dispatchedSessions.has(agent?.id) || !Array.isArray(log) || log.some((e) => e?.type === 'tool/call' &&
-      (DISPATCH_TOOLS.test(e.data?.name ?? '') || (e.data?.name === 'tool_call' && DISPATCH_TOOLS.test(String(e.data.arguments)))));
+    return dispatchedSessions.has(agent?.id) || !Array.isArray(log) || log.some(dispatchCall);
   };
   const goalArguments = (value) => {
     try { return typeof value === 'string' ? JSON.parse(value) : value; } catch { return undefined; }
@@ -3082,10 +3359,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // plan.jobs 是派单时已在取的本会话任务列表（流水线层数也用它），出错时是那个错误。
   async function closeoutCheck(owner, tool, signal, plan, goal) {
     if ((!goal && cfg.closeoutGuard === false) || !owner) return '';
+    let requireDeliveryCheck = goal && cfg.plannerFallback !== 'off';
     try {
       if (plan) await scanParkedReviews(owner, signal).catch(parkedWarning);
       const rawJobs = plan?.jobs ? await plan.jobs : await sessionJobs(owner, signal);
       if (rawJobs instanceof Error) throw rawJobs;
+      if (goal) {
+        // 旧拒答仍需本人确认，但旧单不能进入普通收尾和上下游返工检查。
+        const earlier = goal.earlierDispatch ? await reviewJobs(owner, signal, { status: 'failed', started_between: [0, closeoutFrom] }) : [];
+        if (!earlier && requireDeliveryCheck) return `${tool}: 无法核对旧拒答的本人确认，暂不能完成目标。`;
+        if (!earlier) ctx.logger?.warn?.(`[codex-conductor] ${tool}: 旧拒答查询失败，继续核对当前收尾窗口。`);
+        const approvals = rawJobs.concat((earlier ?? []).filter(job => job.started_at < closeoutFrom && job.error_kind === 'model_refused'));
+        requireDeliveryCheck ||= approvals.some(needsDeliveryReview);
+        const blocked = await deliveryReviewBlock(approvals, approvals, signal);
+        if (blocked) return `${tool}: ${blocked}`;
+        if (goal.onlyDelivery) return '';
+      }
       const closedContradictionIds = autoResolveStore.getClosedContradictionJobIds();
       const jobs = closedContradictionIds.size
         ? rawJobs.filter(job => !job?.job_id || !closedContradictionIds.has(job.job_id))
@@ -3151,6 +3440,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return refusal;
     } catch (error) {
       // 从不抛出：派单可能先于这里的结果结束；中止由调用方在等待后处理。
+      if (requireDeliveryCheck) return `${tool}: 无法核对拒答确认和补交核验，暂不能完成目标。${errorText(error)}`;
       if (!signal?.aborted) ctx.logger?.warn?.(`[codex-conductor] 收尾检查失败，已放行：${errorText(error)}`);
       return '';
     }
@@ -3238,7 +3528,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 额度用完后的 40 分钟里规划端又派了 8 单同样失败的 Codex 任务；恢复时间前不再启动 Codex。
     if (engine === 'codex' && Date.now() < codexQuota) {
       const until = new Date(codexQuota).toLocaleString('zh-CN', { hour12: false });
-      const takeover = geminiTakeover(args, exec);
+      const takeover = !plannerChild(guard.verificationSource) && geminiTakeover(args, exec);
       // A configured verifyEngine is not the planner's choice, so its verifications may still move to Gemini.
       if (!takeover || (args.engine !== undefined && args.engine !== 'gemini' && !(verificationOf && cfg.verifyEngine)) || args.resume) {
         throw Object.assign(reject(`${continuation ? 'codex_continue' : 'codex_run'}: Codex 额度已用完，预计 ${until} 恢复，这期间不再派 Codex，未启动任务。` +
@@ -3777,6 +4067,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             '请先在授权范围内准备本单可读的输入副本并改用对应路径，或等输入并入任务基线后再派。未启动执行器，不要让执行器越界回原目录读取。');
         }
         timing.gate_ms = Math.round(performance.now() - entered - placementMs - slotMs);
+        if (engine === 'gemini' && !verificationOf && args.write && routing?.worktree_job_id &&
+            cfg.plannerFallback !== 'off' && !directMode(owner)) {
+          routing = { ...routing, planner_authorized: cfg.plannerFallback === 'guarded' && Boolean(plannerIdentity(exec)) };
+        }
         started = await conductor.start(args, cwd, undefined, {
           owner: owner ?? null, task: originalTask, acceptance: args.acceptance, write: args.write,
           ...(args.must_verify?.length ? { must_verify: [...new Set(args.must_verify)] } : {}),
@@ -4140,6 +4434,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (!callerOwner || !supOwner || !owns(callerOwner, supOwner)) {
           throw new Error(`codex_run: supersedes_job_id（${supId}）不属于当前会话（含交接链），拒绝跨会话替代。`);
         }
+        if (await plannerBlocksRework(supJob, exec.signal)) throw new Error('原单已有补交任务，请先核对补交单。');
         if (supJob.context?.verification_of || supJob.context?.write !== true) {
           throw new Error(`codex_run: supersedes_job_id（${supId}）不是写入执行单，不能替代。`);
         }
@@ -5832,23 +6127,30 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     source = withReport(source);
     rememberProducts(source);
     const samples = args.samples ?? 8;
-    const required = mustVerifyCriteria(source);
-    const excluded = historicalIndexes(source);
+    const patch = plannerChild(source);
+    const required = patch ? allPlannerCriteria(source) : mustVerifyCriteria(source);
+    const excluded = patch ? [] : historicalIndexes(source);
     const historicalRows = cfg.historicalGapReview && ['accepted_deviations', 'needs_changes'].includes(source.verification?.status)
       ? new Set((source.verification.report_rows ?? []).filter(item => item.historical_gap).map(item => item.row)) : new Set();
     if (excluded.length === source.context.acceptance.length && !required.length) {
       throw new Error(`codex_verify: 原任务 ${source.job_id} 的验收全是已结案的不可补回历史证据，无需核验。`);
     }
     const engine = verifyEngine(args.engine, source, cfg);
+    if (patch && (engine !== 'codex' || cfg.verifyModel !== ASTRA || !source.worktree_commit || source.needs_manual_review ||
+        source.worktree_commit_error || repoIntentCommits(source.context.routing.worktree_repo)[source.worktree_commit]?.job_id !== source.job_id)) {
+      throw new Error('补交需要可信的交付记录及独立 Codex Astra 核验，当前待核对。');
+    }
     const same = engine === jobEngine(source);
     const options = source.task_options ?? {};
     const preparing = performance.now();
-    const verifySlot = await prepareVerifySlot(source);
+    const verifySlot = patch ? await withPlannerGit(() => prepareVerifySlot(source)) : await prepareVerifySlot(source);
+    if (patch && !verifySlot) throw new Error('无法为补交提交建立独立核验槽。');
     const workspaceMs = Math.round(performance.now() - preparing);
     const verifyCwd = verifySlot?.cwd ?? source.cwd;
     const sourceIntentId = intentStore.resolveJobIntentId(exec?.agent?.id ?? source.context?.owner, source, { aliases });
     const verifyRouting = {
-      ...(cfg.verificationReuse ? { verification_scope: verificationScope(source, args, excluded) } : {}),
+      ...(cfg.verificationReuse || patch ? { verification_scope: verificationScope(source, args, excluded) } : {}),
+      ...(patch ? { planner_verify_parent: source.context.routing.planner_parent_job_id } : {}),
       ...(exec?.[verifyMetaSymbol]?.riskTierSampled === true ? { risk_tier_sampled: true } : {}),
       ...(verifySlot?.routing ?? {}),
       ...(sourceIntentId ? { intent_id: sourceIntentId } : {}),
@@ -6467,6 +6769,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const source = withReport(await conductor.waitJob(args.job_id, 0));
         exec?.signal?.throwIfAborted();
         if (!owns(owner, source.context?.owner)) throw continuationError('codex_continue: 原任务归属未知或不属于当前会话');
+        if (plannerChild(source) || await plannerBlocksRework(source, exec.signal)) {
+          throw continuationError('补交已接手，请核对原单和补交记录，禁止反向重派。');
+        }
         if (cfg.verifyPaused && source.context.verification_of) throw continuationError(VERIFY_PAUSED);
         // 已有后续轮次时复用最新的那一轮。基础设施失败、没干活的轮次跳过（11-30 两次续接都返回了 usage limit 失败的子轮），
         // 但它下面已有的轮次（例如 parent_job_id 指向它的 Gemini 接替单）照样复用，免得同一轮返工派两次。
@@ -6475,6 +6780,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const children = await conductor.list({ owner, also_owners: aliases.predecessors(owner), parent_job: id, limit: 1 }, exec?.signal);
           if (!Array.isArray(children.jobs)) throw continuationError(`codex_continue: 无法核对已有续接：${errorText(children.error ?? children.status)}`);
           if (!children.jobs.length) break;
+          if (plannerChild(children.jobs[0]) && ['failed', 'cancelled'].includes(children.jobs[0].status)) break;
           if (infraFailed(children.jobs[0])) id = children.jobs[0].job_id;
           else successor = children.jobs[0];
         }
@@ -6582,16 +6888,130 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const OWNER_ONLY_FIELD = { type: 'string', enum: OWNER_ONLY_REASONS, description: '只用于有 accepted 的未满足条目，注明须由所有者决定的原因。' };
   const historicalGapField = cfg.historicalGapReview ? { historical_gap: { type: 'string', enum: HISTORICAL_GAP_KINDS,
     description: '原报告未满足、客观无法补回的历史记录。在 accepted 写原因。must_verify、安全及数据完整性项不得使用。' } } : {};
-  async function submitReview(job_id, source, prepared, level, owner, signal) {
+  async function reviewJobs(owner, signal, filters = {}) {
+    const page = await listAllRunnerJobs({ owner, also_owners: aliases.predecessors(owner), ...filters }, signal);
+    if (page.ok && page.complete) return page.jobs;
+  }
+  const plannerParentId = job => job.context?.routing?.planner_parent_job_id ?? job.context?.planner_parent_job_id;
+  const proofFile = job => path.join(stateDirectory, 'review-confirmations',
+    createHash('sha256').update(JSON.stringify([job.context.owner, job.job_id])).digest('hex') + '.json');
+  const reviewDigest = review => createHash('sha256').update(JSON.stringify(review)).digest('hex');
+  const confirmationNeeded = id => `任务 ${id} 原拒答待原会话用户本人确认。请明确指明任务名并接受原拒答，未满足项和偏差需逐项确认。`;
+
+  // 只认当前提交、原验收清单的独立核验。核验作业完成本身不构成通过。
+  async function checkedDelivery(parent, child, jobs, signal) {
+    const route = child?.context?.routing;
+    if (!parent?.context?.owner || !route || !child.worktree_commit) return;
+    const refused = parent.error_kind === 'model_refused';
+    const attribution = repoIntentCommits(route?.worktree_repo)[child.worktree_commit];
+    const check = jobs.filter(job => job.context?.verification_of === child.job_id)
+      .sort((a, b) => b.started_at - a.started_at)[0];
+    if (!check || child.status !== 'completed' || child.task_options?.engine !== 'planner' ||
+        !attribution || attribution.job_id !== child.job_id || attribution.session_id !== parent.context.owner ||
+        attribution.intent_id !== route.intent_id || attribution.intent_branch !== route.worktree_intent_branch ||
+        child.context?.owner !== parent.context.owner || route?.planner_parent_job_id !== parent.job_id ||
+        route.intent_id !== parent.context.routing?.intent_id ||
+        route.worktree_intent_branch !== parent.context.routing?.worktree_intent_branch ||
+        child.worktree_commit !== child.worktree_head || child.worktree_commit_error || child.needs_manual_review ||
+        (refused ? route.supersedes_job_id !== parent.job_id
+          : parent.status !== 'completed' || route.supersedes_job_id || child.context.continuation?.parent_job_id !== parent.job_id) ||
+        JSON.stringify(parent.context.acceptance) !== JSON.stringify(child.context.acceptance) ||
+        JSON.stringify(parent.context.must_verify ?? []) !== JSON.stringify(child.context.must_verify ?? [])) return;
+    const [full, current] = await Promise.all([
+      conductor.waitJob(check.job_id, 0, signal), conductor.verificationVersion(child.job_id, signal),
+    ]);
+    if (full?.job_id !== check.job_id || !(full.finished_at > child.finished_at) ||
+        !plannerVerificationMatches(child, full, current?.verification_version)) return;
+    return { child_id: child.job_id, commit: child.worktree_commit, verification_id: full.job_id,
+      verification_version: current.verification_version, verified_at: full.finished_at };
+  }
+
+  function matchesConfirmation(source, delivery) {
+    if (source.verification_status !== 'accepted_deviations' || !source.verification) return false;
+    try {
+      const proof = JSON.parse(readFileSync(proofFile(source), 'utf8'));
+      return proof.job_id === source.job_id && proof.owner === source.context.owner &&
+        proof.event_at > Math.max(source.finished_at, delivery?.verified_at ?? 0) &&
+        proof.snapshot === decisionSnapshot(source) && proof.review === reviewDigest(source.verification) &&
+        JSON.stringify(proof.delivery) === JSON.stringify(delivery);
+    } catch { return false; }
+  }
+
+  // 另查原单和补交单。链尾通过、改挂目的或自动解冲突的关闭标记都不能替代这项检查。
+  const needsDeliveryReview = job => job?.error_kind === 'model_refused' || plannerChild(job);
+  async function deliveryReviewBlock(jobs, selected, signal) {
+    if (!jobs.some(needsDeliveryReview)) return;
+    const ids = new Set(selected.map(job => job.job_id));
+    const { lineages } = buildExecJobLineages(jobs);
+    for (const chain of lineages) {
+      if (!chain.some(job => ids.has(job.job_id))) continue;
+      for (const job of chain) {
+        const refused = job.error_kind === 'model_refused';
+        if (!refused && !plannerChild(job)) continue;
+        if (refused) refusalCutoff();
+        const child = refused ? chain.find(item => plannerParentId(item) === job.job_id) : job;
+        if (refused && !child && CLOSED.includes(job.verification_status) &&
+            Number.isFinite(job.verification?.time) && job.verification.time < refusalFrom) continue;
+        const parent = refused ? job : chain.find(item => item.job_id === plannerParentId(job));
+        if (refused && job.verification_status !== 'accepted_deviations') return confirmationNeeded(job.job_id);
+        if (child && refused) continue; // 由同链的子单分支验证绑定的父单凭据。
+        const pending = `补交子单 ${child?.job_id} 尚未通过独立 Astra 核验及逐单复核。`;
+        if (!parent || (child && (child.verification_status !== 'verified' || !CLOSED.includes(parent.verification_status)))) return pending;
+        const original = await conductor.waitJob(parent.job_id, 0, signal);
+        if (original?.job_id !== parent.job_id || original.context?.owner !== parent.context?.owner ||
+            original.verification_status !== parent.verification_status) return confirmationNeeded(parent.job_id);
+        let delivery;
+        if (child) {
+          const full = await conductor.waitJob(child.job_id, 0, signal);
+          if (full?.job_id !== child.job_id || full.verification_status !== 'verified' ||
+              !(delivery = await checkedDelivery(original, full, jobs, signal))) return pending;
+          if (original.error_kind !== 'model_refused') continue;
+        }
+        if (!matchesConfirmation(original, delivery)) return confirmationNeeded(parent.job_id);
+      }
+    }
+  }
+
+  async function submitReview(job_id, source, prepared, level, owner, signal, confirmation, agent) {
     const { review } = prepared;
     const previousTime = source.verification?.time ?? -Infinity;
     const unit = prepared.acceptedOpen.some(entry => entry.owner_only) ? await ownerUnit(source, owner, signal) : undefined;
-    const result = await conductor.review(job_id, review, owner, signal);
+    const check = () => {
+      approval.signal.throwIfAborted();
+      const latest = agent.session.log.findLast(event => event.type === 'user/message');
+      if (disposed || agent.id !== owner || !isHumanUserEvent(latest, { autoMessage: cfg.autoResume.message }) ||
+          plannerOwnerEvent(agent) !== latest || !ownerSource(latest.data.source) || replyIdentity(latest) !== confirmation.event_id ||
+          decisionSnapshot(source) !== confirmation.snapshot) throw new Error(confirmationNeeded(job_id));
+    };
+    let approval, unsubscribe;
+    if (confirmation) {
+      refusalCutoff();
+      const revoked = new AbortController();
+      approval = { signal: AbortSignal.any([lifetime.signal, signal, revoked.signal].filter(Boolean)), check };
+      check();
+      unsubscribe = ctx.on('agent/inbox/inserted', event => {
+        if (event?.agent?.id === owner && event.message?.source?.kind === 'user') {
+          revoked.abort(new Error(confirmationNeeded(job_id)));
+        }
+      });
+    }
+    let result;
+    try {
+      result = await conductor.review(job_id, review, owner, signal, confirmation, approval);
+    } finally {
+      unsubscribe?.();
+    }
     // runner 返回作业状态，执行时的错误会和新写入的复核一起返回。
     const appended = result?.verification_status === review.status &&
       Number.isFinite(result.verification?.time) && result.verification.time > previousTime && !unknownState(result);
     let ledger = {};
     if (appended && CLOSED.includes(review.status)) {
+      if (confirmation) {
+        check();
+        const file = proofFile(source);
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeJsonAtomic(file, { ...confirmation, review: reviewDigest(result.verification) });
+      }
       // 自标未满足的条目在 planner / off 级别下记成 met，单独计数，不混进有依据的 all_met。
       const flaggedMet = flaggedCriteria(source).some((f) => (f.row ? review.report_rows ?? [] : review.criteria)
         .some((c) => (f.row ? c?.row === f.row : c?.index === f.index) && c.status === 'met'));
@@ -6619,6 +7039,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       : '规划端独立检查后记录逐条验收证据，保留 Codex 原报告。verified=全部核验通过，') + 'needs_changes=仍需修正，' +
       (cfg.plannerAnswers ? 'accepted_deviations=逐条通过且规划端按用户原始目标和已有事实接受原报告偏差或范围外改动。' + PLANNER_ANSWERS
         : 'accepted_deviations=逐条通过且原会话用户已明确接受原报告偏差或范围外改动。') +
+      (cfg.plannerFallback === 'guarded' ? '原拒答结案始终须原会话用户本人明确接受本次拒答和具体偏差。补交须先通过独立 Astra 核验，再复核原单和子单。' : '') +
       '不能把 Codex 自报 met 当作独立核验。审计/核对类任务逐项判断是否完成核对：已完成记 met；被审正文的缺陷写入 notes/结论，不因此记 needs_changes。' +
       '全 met、无活动 blocker 且无报告偏差或范围外改动时，拒绝 needs_changes。' +
       '被拒时回执附一份可直接修改提交的骨架，只需替换其中的占位。' +
@@ -6685,7 +7106,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (closing && (checkOpen || level === 'independent' || source.context?.must_verify?.length)) {
         try { supports = await criterionSupport(source, owner, exec?.signal, checkOpen); } catch { exec?.signal?.throwIfAborted(); }
       }
-      const plannerDecides = cfg.ownerDecisions === 'planner' && ['accepted_deviations', 'needs_changes'].includes(args.status);
+      const refused = source.error_kind === 'model_refused';
+      const plannerDecides = !refused && cfg.ownerDecisions === 'planner' && ['accepted_deviations', 'needs_changes'].includes(args.status);
       let openSupport = supports?.openSupport;
       if (plannerDecides && args.status === 'accepted_deviations' && ownerBlockerIds(source.structured?.blockers).length > 0) {
         const preReview = {
@@ -6704,7 +7126,31 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           }
         }
       }
-      const { decisions, candidates } = await decisionsFor(log, source, owner, exec?.signal);
+      const { decisions, candidates, confirmation } = await decisionsFor(log, source, owner, exec?.signal);
+      if (closing && refused && !stateDirectory) throw new Error('codex_review: 无法保存原拒答的本人确认凭据。');
+      if (closing && refused && (args.status !== 'accepted_deviations' || !confirmation)) {
+        throw new Error(`codex_review: ${confirmationNeeded(job_id)}`);
+      }
+      if (closing && (refused || plannerChild(source))) {
+        const jobs = await reviewJobs(owner, exec.signal);
+        if (!jobs) throw new Error('codex_review: 无法核对补交与核验记录。');
+        const parent = refused ? source : await conductor.waitJob(plannerParentId(source), 0, exec.signal);
+        const children = jobs.filter(job => plannerParentId(job) === parent.job_id);
+        if (children.length > 1 || (!refused && (children.length !== 1 || args.status !== 'verified'))) {
+          throw new Error('codex_review: 补交关系异常或未按独立 Astra 核验结果记 verified。');
+        }
+        if (children.length) {
+          const child = refused ? await conductor.waitJob(children[0].job_id, 0, exec.signal) : source;
+          const delivery = await checkedDelivery(parent, child, jobs, exec.signal);
+          if (cfg.verifyPaused || !delivery) throw new Error('codex_review: 补交尚未通过当前提交的独立 Astra 核验。');
+          if (refused) {
+            if (!(confirmation.event_at > delivery.verified_at)) throw new Error(confirmationNeeded(job_id));
+            confirmation.delivery = delivery;
+          } else if (parent.error_kind === 'model_refused' && !matchesConfirmation(parent, delivery)) {
+            throw new Error(confirmationNeeded(parent.job_id));
+          }
+        }
+      }
       const prepared = prepareReview(args, { ...source, decisions, verifyPaused: cfg.verifyPaused, evidenceLevel: level, openLevel, historicalGapReview: cfg.historicalGapReview, ...supports,
         ...(openSupport ? { openSupport } : {}),
         noVerification: cfg.verifyPaused || (cfg.verificationReuse && (withoutVerificationProduct(source) || supports?.verifyLimit)) });
@@ -6722,7 +7168,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (ownerProblem) throw new Error(reviewRejection(job_id, source, { ...prepared, problems: [ownerProblem] }, { owner, recent: recentRejections }));
       const { review } = prepared;
       const opened = prepared.acceptedOpen;
-      const confirmed = cfg.plannerAnswers === true || (opened.every(entry => entry.decided_by === 'user') &&
+      const confirmed = (!refused && cfg.plannerAnswers === true) || (opened.every(entry => entry.decided_by === 'user') &&
         confirmedDeviations(review.accepted_deviations, decisions));
       const mayClose = confirmed || (plannerDecides && !review.accepted_deviations?.length && opened.length > 0 &&
         (ownerBlockerIds(source.structured?.blockers).length > 0 || opened.every(entry => entry.owner_only || entry.historical_gap)));
@@ -6737,7 +7183,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (prepared.problems.length) {
         const verification_id = supports?.runningVerification;
         // 只有结案复核仅缺保留开放项的依据、没有缺依据的 met，且用户确认已过关，才挂起等待本任务正在跑的核验。
-        if (parkedFile && closing && verification_id && prepared.problems.length === prepared.openUnsupported &&
+        if (parkedFile && closing && !refused && !plannerChild(source) && verification_id && prepared.problems.length === prepared.openUnsupported &&
             prepared.unsupported === 0 && mayClose) {
           exec?.signal?.throwIfAborted();
           const entries = readParkedReviews();
@@ -6762,7 +7208,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const running = verification_id && prepared.unsupported && !prepared.openUnsupported ? `核验 ${verification_id} 正在跑，等它结束再记；` : '';
         throw new Error(reviewRejection(job_id, source, prepared, { owner, recent: recentRejections, candidates }) + (running ? `\n${running}` : ''));
       }
-      const { appended, result, ledgerWarning, askOwner } = await submitReview(job_id, source, prepared, level, owner, exec?.signal);
+      const { appended, result, ledgerWarning, askOwner } = await submitReview(job_id, source, prepared, level, owner, exec?.signal,
+        closing ? confirmation : undefined, exec.agent);
       const value = withReport(result);
       const fixed = appended && prepared.fixed.length;
       const fixedLine = fixed ? `插件已按你的意图修正后写入：${prepared.fixed.join('；')}。` : '';
@@ -7946,6 +8393,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         retained_job_id: supersededJobId,
         last_job_id: supersededJobId ?? prev?.last_job_id ?? null,
         worktree_job_id: wjId,
+        planner_parent_job_id: routing?.planner_parent_job_id,
+        planner_pending: undefined,
         branch: acq.branch,
         base: acq.base,
         inherited_commits: acq.inherited_commits,
@@ -8084,6 +8533,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   const IDLE_SLOT_RESET_FIELDS = {
+    planner_parent_job_id: undefined, planner_pending: undefined,
     owner: null, previous_owner: null, worktree_job_id: null, job_id: null, retained_job_id: null, branch: null,
     inherited_commits: undefined,
     worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
@@ -8174,6 +8624,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           effective_intent_id: target.intentId,
         };
       }
+      // 补交只有一个由 runner 生成的直接后继。先记下集合，崩溃后仅在原槽和目的仍精确匹配时补登记。
+      const patch = slot.planner_parent_job_id || routing.planner_parent_job_id;
+      const pending = slot.planner_pending;
+      if (patch) {
+        const blocked = { status: 'merge_error', reason: 'planner_evidence', message: '补交槽、基线或提交归属不一致，已保留现场。' };
+        if (!expectedCommit || !jobBase || !rawExistsSync(slot.path) || jobValue?.task_options?.engine !== 'planner' ||
+            jobValue.context.owner !== slot.session_owner || jobId !== slot.job_id || routing.worktree_job_id !== slot.owner ||
+            routing.planner_parent_job_id !== slot.planner_parent_job_id || routing.worktree_branch !== slot.branch ||
+            routing.worktree_base !== jobBase || jobValue.worktree_head !== expectedCommit ||
+            routing.worktree_intent_branch !== target.intentBranch || routing.intent_id !== target.intentId ||
+            !sameRealPath(routing.worktree_path, slot.path) || !sameRealPath(routing.worktree_repo, slot.repo)) return blocked;
+        const [parents, tip, head] = await Promise.all([
+          gitRun(slot.repo, ['rev-list', '--parents', '-1', expectedCommit]),
+          gitRun(slot.repo, ['rev-parse', '--verify', `refs/heads/${target.intentBranch}`]),
+          gitRun(slot.path, ['rev-parse', '--verify', 'HEAD']),
+        ]);
+        if (parents.code || tip.code || head.code || head.stdout.trim() !== expectedCommit ||
+            parents.stdout.trim() !== `${expectedCommit} ${jobBase}`) return blocked;
+        const expected = { job_id: jobId, base: jobBase, commit: expectedCommit, branch: target.intentBranch, slot: slot.owner };
+        if (pending && JSON.stringify(pending) !== JSON.stringify(expected)) return blocked;
+        if (tip.stdout.trim() !== jobBase && (!pending || tip.stdout.trim() !== expectedCommit)) return blocked;
+        if (!pending) {
+          slot.planner_pending = expected;
+          saveJobSlot(slot);
+        }
+      }
       const res = await mergeJobToIntent({
         repo: slot.repo,
         intentBranch: target.intentBranch,
@@ -8183,6 +8659,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         jobBranch: slot.branch,
         jobId,
         jobBase,
+        ...(patch ? { plannerBase: jobBase } : {}),
         sourceCommit,
         expectedCommit,
         requireExpectedCommit: true,
@@ -8195,7 +8672,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ? slot.retained_detail?.conflictState ?? await pendingConflictState(slot, expectedCommit)
           : await sourceConflictState(slot, expectedCommit, res.merge_head);
       }
-      if (res?.status === 'merged') {
+      if (patch && ['merged', 'nothing'].includes(res.status)) {
+        if (res.job_tip !== expectedCommit || (res.status === 'nothing' ? !pending :
+            !res.fast_forward || res.merged_commits?.length !== 1 || res.merged_commits[0] !== expectedCommit)) {
+          return { status: 'merge_error', reason: 'planner_evidence', message: '补交实际并入集合待核对。' };
+        }
+        recordIntentCommits(slot.repo, [expectedCommit], { job_id: jobId, intent_id: target.intentId,
+          intent_branch: target.intentBranch, session_id: slot.session_owner });
+        const attribution = repoIntentCommits(slot.repo)[expectedCommit];
+        if (attribution?.job_id !== jobId || attribution.session_id !== slot.session_owner ||
+            attribution.intent_id !== target.intentId || attribution.intent_branch !== target.intentBranch) {
+          return { status: 'merge_error', reason: 'planner_evidence', message: '补交提交归属登记失败，保留槽位。' };
+        }
+      } else if (res?.status === 'merged') {
         const slotSessionId = resolveSlotSessionId(slot) || jobValue?.context?.owner || null;
         for (const prior of slot.inherited_commits ?? []) {
           recordIntentCommits(slot.repo, prior.commits, {
@@ -8540,7 +9029,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (pending) return pending;
 
     let settledRepo = null;
-    const run = (async () => {
+    const settle = async () => {
       // 1. 核验单结束：进锁重读槽位，核对 verify_job_ids 包含 jobId 后解除占用并尝试安全回池。
       if (value.context?.verification_of) {
         const vSlot = findSlotByVerifyJob(jobId);
@@ -8611,6 +9100,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           if (!cur.job_id || cur.job_id !== jobId) return undefined;
         }
         if (cur.job_id && cur.job_id !== jobId) return undefined;
+        if (cur.planner_parent_job_id && ['failed', 'cancelled'].includes(value.status) &&
+            (value.needs_manual_review || value.worktree_commit_error || value.files_changed_total || value.error_kind === 'worker_died')) {
+          saveJobSlot({ ...cur, job_id: jobId, status: 'retained', retained_reason: 'planner_interrupted' });
+          return { skipAutoVerify: true, line: `补交单 ${jobId} 中断，已保留槽位，等待人工复核。` };
+        }
         Object.assign(cur, deliveryEvidence(value));
         const resolvedTarget = resolveSlotIntentTarget(cur, value);
         const effectiveIntentBranch = resolvedTarget.conflict ? cur.intent_branch : resolvedTarget.intentBranch;
@@ -8940,8 +9434,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
         return retainedDirtyLine ? { skipAutoVerify: true, line: retainedDirtyLine } : undefined;
       });
-    })();
-
+    };
+    const route = value.context?.routing;
+    const run = route?.planner_parent_job_id || route?.planner_verify_parent ? withPlannerGit(settle) : settle();
     settlingJobWorktrees.set(jobId, run);
     try {
       let outcome = await run;
@@ -9525,6 +10020,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 const st = jobStatusById.get(slot.job_id);
                 if (!st) continue;
                 if (st.error_kind === 'unknown_job') {
+                  if (slot.planner_parent_job_id) continue;
                   const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                   const recycled = await recycleSlotWorktree(slot, { activeVerifications })
                     .catch(error => ({ status: 'retained', reason: error.message }));
@@ -9546,6 +10042,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 continue;
               }
               // slot.job_id 为 null：先查运行列表，再查全量分页历史。
+              if (slot.planner_parent_job_id) {
+                const matched = allJobs.find(job => {
+                  const route = job.context?.routing ?? job.context;
+                  return job.context?.owner === slot.session_owner && route.worktree_job_id === slot.owner &&
+                    route.planner_parent_job_id === slot.planner_parent_job_id && route.intent_id === slot.intent_id;
+                });
+                if (!matched) continue;
+                saveJobSlot({ ...slot, job_id: matched.job_id, status: 'in_use' });
+                if (matched.status === 'running') {
+                  const agent = ctx.get?.('agents')?.get?.(slot.session_owner);
+                  if (agent && !liveBackground(matched.job_id, { agent }, true)) background(matched.job_id, { agent }, finishStatus);
+                } else toSettle.push(matched);
+                continue;
+              }
               const runningMatch = findRunningForSlot(slot.path, slot.owner, null);
               if (runningMatch) {
                 const meta = extractJobIntentMeta(runningMatch);
@@ -9743,6 +10253,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             if (slot.status === 'merge_error') {
               const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
               if (st && (st.execution_status ?? st.status) === 'running') continue;
+              if (slot.planner_parent_job_id && (!slot.planner_pending || st?.status !== 'completed' ||
+                  !slot.branch || isDotGitConfirmedMissing(slot.path, currentRawFs()))) continue;
               if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                 if (activeVerifications.length) continue;
@@ -9758,7 +10270,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               }
               const disk = await jobWorktreeStatus(slot, { baseBranch: baseBranchForSlot(slot) }).catch(() => null);
               if (!disk || disk.unknown || disk.in_progress || disk.dirty !== 0) continue;
-              const protectedMergeError = ['history_rewritten', 'commit_mismatch', 'intent_branch_conflict', 'missing_intent_branch'].includes(slot.retained_reason);
+              const protectedMergeError = slot.planner_parent_job_id ||
+                ['history_rewritten', 'commit_mismatch', 'intent_branch_conflict', 'missing_intent_branch'].includes(slot.retained_reason);
               const fallbackIntentBranch = st?.context?.routing?.worktree_intent_branch || st?.context?.worktree_intent_branch || null;
               if (!slot.branch || (disk.ahead === 0 && !protectedMergeError)) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
@@ -9821,6 +10334,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
             // (E) retained：覆盖 orphan:runner_unavailable、owner===null 干净槽位（close 瞬时失败残留）以及已清理干净的保留槽位。
             if (slot.status === 'retained') {
+              if (slot.retained_reason === 'planner_interrupted') continue;
               const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
               if (activeVerifications.length) continue;
               if (slot.job_id) {
@@ -9924,7 +10438,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           if (disposed) return;
           const target = full && !isStartOutcomeUnknown(full) ? full : st;
           await auditMainCheckoutForJob(target, undefined).catch(() => null);
-          await settleJobWorktree(target, undefined, { fromReconcile: true }).catch(() => {});
+          const settled = await settleJobWorktree(target, undefined, { fromReconcile: true }).catch(() => ({ skipAutoVerify: true }));
+          if (plannerChild(target) && !settled?.skipAutoVerify) {
+            await withAutoVerification(withReport(target), undefined, { catchup: true }).catch(autoVerifyWarning);
+          }
         }
       }
       if (disposed) return;
@@ -9945,15 +10462,24 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return run;
   }
   const recoverJobWorktrees = () => reconcileJobSlots({ includeOrphans: true });
-  async function ownerJobs(owner, signal, pages = 5) {
+  async function ownerHistory(owner, signal) {
     const jobs = [];
-    for (let offset = 0, page = 0; offset !== null && page < pages; page++) {
+    let olderReviews = false;
+    for (let offset = 0, page = 0; offset !== null && page < 5; page++) {
       const history = await conductor.list({ owner, also_owners: aliases.predecessors(owner), limit: 100, offset }, signal);
-      if (!Array.isArray(history.jobs)) return undefined;
+      if (!Array.isArray(history.jobs)) return {};
       jobs.push(...history.jobs);
       offset = history.next_offset ?? null;
+      olderReviews = offset !== null && (history.older_delivery_review || jobs.some(needsDeliveryReview));
     }
-    return jobs;
+    return { jobs, olderReviews };
+  }
+  const ownerJobs = async (owner, signal) => (await ownerHistory(owner, signal)).jobs;
+  // 普通合并只取五页，拒答和补交另查完整的复核记录。
+  async function mergeHistory(owner, signal) {
+    const { jobs, olderReviews } = await ownerHistory(owner, signal);
+    const approvals = olderReviews ? await reviewJobs(owner, signal) : jobs;
+    return approvals ? { jobs, approvals } : {};
   }
   // 对话 worktree 复用前重判并拆除过期插件 junction，并立刻用 git checkout HEAD -- 恢复重叠的被跟踪文件；
   // 恢复失败时停止这次复用，把对话 worktree 标为 needs_manual_review 并记入 merge-health。
@@ -10134,7 +10660,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return { line: `本对话还有未并回或存在冲突/保留现场的独立 worktree 槽位（${details}），暂不合并回 ${entry.base_branch}；先用 codex_worktree action=status 查看并处理。` };
       }
     }
-    const jobs = await ownerJobs(owner, signal);
+    const { approvals, jobs } = await mergeHistory(owner, signal);
     if (!jobs) return { line: '查不到本对话的派单记录，暂不合并；稍后用 codex_worktree action=merge 重试。' };
     const belongsToConv = (job) => !job.context?.verification_of &&
       !(job.context?.worktree_intent_branch || job.context?.routing?.worktree_intent_branch) && (
@@ -10143,6 +10669,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       job.context?.routing?.worktree_conv_branch === entry.branch
     );
     const mine = jobs.filter(belongsToConv);
+    const approvalBlock = await deliveryReviewBlock(approvals, approvals.filter(belongsToConv), signal);
+    if (approvalBlock) return { line: approvalBlock };
     const running = mine.filter(job => job.status === 'running' || job.execution_status === 'running').map(job => job.job_id);
     if (running.length) return { line: `本对话 worktree 里还有单在跑（${running.join('、')}），全部${mergeAcceptance}后自动合并。` };
     const open = mine.filter(job => job.context?.write === true && job.status === 'completed' &&
@@ -10358,7 +10886,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   async function closeContradictionAutoResolveJob(owner, job, { entry = null, cid = null, detail = '', signal = undefined } = {}) {
-    if (!job?.job_id) return;
+    if (!job?.job_id || job.error_kind === 'model_refused' || plannerChild(job)) return;
     autoResolveStore.markClosedContradictionJob(job.job_id, {
       intentId: cid,
       repo: entry?.repo ?? null,
@@ -11725,7 +12253,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const cid = canonicalIntentId(intentId);
     if (!cid) return `目的编号 ${intentId} 无效，暂不合并。`;
     const intentBranch = intentBranchName(entry.branch, cid);
-    const jobs = await ownerJobs(owner, signal);
+    const { approvals, jobs } = await mergeHistory(owner, signal);
     if (!jobs) return `查不到本对话的派单记录，目的 ${cid} 暂不合并；稍后会自动重试。`;
     const { resolved, jobToIntent } = resolveSessionJobIntentMap(owner, jobs);
     const intentById = new Map(resolved.intents.map(i => [i.id, i]));
@@ -11903,6 +12431,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return `目的 ${cid} 有失败且尚未被成功续接单替代的写入单（${failedIds}），暂不合并回 ${entry.base_branch}。` +
         `解除方式：① 对失败单用 codex_continue 续接修复并${mergeAcceptance}；② 若该失败单实际属于其他目的且未并入目的分支，可用 codex_intent action=relink 改挂；③ 若决定放弃本目的，可用 codex_intent action=drop 作废。`;
     }
+
+    const reviewIntents = approvals === jobs ? jobToIntent : resolveSessionJobIntentMap(owner, approvals).jobToIntent;
+    const approvalBlock = await deliveryReviewBlock(approvals, approvals.filter(j =>
+      reviewIntents.get(j.job_id) === cid || visitedDeps.has(reviewIntents.get(j.job_id))), signal);
+    if (approvalBlock) return approvalBlock;
 
     // 5. 本目的所有已完成写单都是 verified 或 accepted_deviations（#202 跳核的 unreviewed 单必须先被 codex_review 结案）
     const supersededAr = computeSupersededAutoResolveMap(mine, jobToIntent);
@@ -13096,7 +13629,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
   });
 
-  const runtime = registerRuntimeTool({ ctx, conductor, moduleUrl: import.meta.url, loadedIdentity,
+  const runtime = registerRuntimeTool({ ctx, register, conductor, moduleUrl: import.meta.url, loadedIdentity,
     profileFile: cfg.runtimeProfileFile,
     loadedFile: stateDirectory ? path.join(stateDirectory, 'loaded.json') : '',
     activeDispatches: () => dispatching, dispatchGeneration: () => dispatchGeneration });
@@ -13574,6 +14107,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   ctx.on('agent/turn-stopping', ({ agent, turn }) => {
     try {
       if (history.observe(agent)?.userStopped) {
+        planner.invalidate(agent.id);
         if (researchPending.delete(agent?.id)) saveResearch();
         return;
       }
@@ -13675,7 +14209,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。
-    if (['codex_run', 'codex_run_batch', 'codex_dag', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write'].includes(exec.name)
+    if (['codex_run', 'codex_run_batch', 'codex_dag', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write', 'codex_planner_fallback'].includes(exec.name)
         || (exec.name === 'codex_worktree' && ['merge', 'close'].includes(goalArguments(exec.arguments)?.action))
         || (exec.name === 'codex_intent' && ['open', 'append', 'drop', 'relink', 'decide'].includes(goalArguments(exec.arguments)?.action))) {
       const successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps);
@@ -13697,7 +14231,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       const owner = exec.agent?.id;
       const parked = parkedGoalRefusal(owner) || (cfg.dagDispatch.enabled ? dagGoalRefusal(owner) : '');
-      let refusal = parked || (usedConductor(exec.agent)
+      const log = exec.agent?.session?.log;
+      const inherited = aliases.predecessors(owner).length > 0;
+      goal.onlyDelivery = !usedConductor(exec.agent);
+      goal.earlierDispatch = inherited || !Array.isArray(log) ||
+        log.some(event => dispatchCall(event) && (event.at ?? event.time) < closeoutFrom * 1000);
+      let refusal = parked || (!goal.onlyDelivery || inherited
         ? await closeoutCheck(owner, 'update_goal', exec.signal, undefined, goal) : '');
       const goalJobs = new Map();
       const ledger = parked ? undefined : await acceptedOpenLedger(owner, exec.signal, goalJobs);
@@ -13739,7 +14278,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     if (inWorkspace(sessionCwd(exec), cfg.roots) && !directMode(exec.agent?.id)) {
       let denied;
-      try { denied = await productReads.check(exec, ...productReadLocation(exec)); }
+      try {
+        if (cfg.plannerFallback === 'guarded' || String(exec.name).toLowerCase() === 'tool_call') denied = decide(exec, cfg);
+        denied ??= await productReads.check(exec, ...productReadLocation(exec));
+        // 恢复产物权限期间，工具注册可能已经变更。
+        if (denied === undefined && cfg.plannerFallback === 'guarded') denied = decide(exec, cfg);
+      }
       catch (error) { denied = guardError(exec, error); }
       if (goal && denied === undefined) denied = parkedGoalRefusal(exec.agent?.id) || undefined;
       if (denied !== undefined) return { isError: true, error: { message: denied },
@@ -13854,6 +14398,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   });
 
   if (cfg.roots.length) {
+    if (cfg.plannerFallback === 'guarded') {
+      bindPlannerTools(cfg, ctx.tools, plannerTools, ctx.get?.('plannerFallbackPolicy')?.trustedTools);
+    }
     ctx.tools.guard((exec) => {
       try {
         if (directMode(exec?.agent?.id)) return undefined;
@@ -13882,11 +14429,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       JSON.stringify({ ...loadedIdentity, loadedAt: new Date().toISOString(), pid: process.pid, module: import.meta.url, workspaces: cfg.roots,
         ...(cfg.unknownConfig.length ? { unknownConfig: cfg.unknownConfig } : {}),
         tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_purpose', 'codex_intent', 'codex_derive_session', 'codex_conversations', 'codex_watch', 'codex_runtime',
+          ...(cfg.plannerFallback === 'guarded' ? ['codex_planner_fallback'] : []),
           ...(cfg.dagDispatch.enabled ? ['codex_dag'] : []),
           ...(cfg.gemini ? ['gemini_write', 'codex_model'] : []), ...(cfg.worktree.repos.length ? ['codex_worktree'] : [])],
         allowHostAccess: cfg.allowHostAccess === true, defaultHostAccess: cfg.defaultHostAccess === true,
         plannerAnswers: cfg.plannerAnswers === true,
         ownerDecisions: cfg.ownerDecisions,
+        ...(cfg.plannerFallback !== 'off' ? { plannerFallback: cfg.plannerFallback } : {}),
         autoWakeBlockedInbox: cfg.autoWakeBlockedInbox,
         statusWake: cfg.statusWake,
         autoResume: { enabled: cfg.autoResume.enabled, maxAgeHours: cfg.autoResume.maxAgeHours, excludeCount: cfg.autoResume.exclude.length,
@@ -13990,7 +14539,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (disposed) return;
     return Promise.all([
       scanParkedReviews().catch(parkedWarning),
-      cfg.autoVerify.mode !== 'off' && scanAutoVerifications(2).catch(autoVerifyWarning),
+      (cfg.autoVerify.mode !== 'off' || cfg.plannerFallback === 'guarded') && scanAutoVerifications(2).catch(autoVerifyWarning),
       jobWorktreesFile && cfg.worktree.repos.length && reconcileJobSlots({ includeOrphans: true }).catch(error => ctx.logger?.warn?.(`[codex-conductor] per-job worktree 启动对账失败：${errorText(error)}`)),
       !jobWorktreesFile && worktreesFile && cfg.worktree.repos.length && retryBlockedConversationMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻合并启动重试失败：${errorText(error)}`)),
       !jobWorktreesFile && worktreesFile && cfg.worktree.repos.length && retryBlockedIntentMerges().catch(error => ctx.logger?.warn?.(`[codex-conductor] 受阻目的合并启动重试失败：${errorText(error)}`)),

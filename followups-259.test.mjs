@@ -52,6 +52,12 @@ function userEvent(text, at = Date.now()) {
   };
 }
 
+async function confirmOriginalRefusal(tools, exec, original) {
+  exec.agent.session.log.push(userEvent(`确认接受 ${original.job_id} 原拒答`));
+  await tools.get('codex_review').execute({ job_id: original.job_id, status: 'accepted_deviations',
+    criteria: [{ index: 1, status: 'met', evidence: '替代单已交付并验收' }] }, exec);
+}
+
 function createPanelHarness({ config, dshHome, sessions = new Map(), stateJobs = new Map() }) {
   const tools = new Map();
   let webHandler = null;
@@ -644,6 +650,7 @@ function createDirtySlotHarness({ repo, wtRoot, stateDir, sessionId, log }) {
       if (!rec) return { status: 'failed', error_kind: 'unknown_job', job_id: id };
       rec.verification_status = body.status || 'verified';
       rec.review_status = rec.verification_status;
+      rec.verification = { ...body, time: Date.now() / 1000 };
       return { ...structuredClone(rec), appended: true };
     }
     return { status: 'ok' };
@@ -780,7 +787,7 @@ test('item 4 (1/3): retained:dirty failure returns planner receipt (idempotent o
   assert.equal(readFileSync(path.join(slot1Path, 'deliverables', 'd3.txt'), 'utf8'), 'deliverable-3-keep\n');
 });
 
-test('item 4 (2/3): in-place reuse of retained:dirty slot sets supersedes_job_id, stays blocked until verified, then unblocks both gates and merges deliverables to main', async (t) => {
+test('item 4 (2/3): in-place reuse stays blocked until the replacement passes and the owner accepts the refusal', async (t) => {
   const dir = makeTempDir(t, 'dcc-259-item4-2-');
   const repo = path.join(dir, 'repo');
   const wtRoot = path.join(dir, 'wts');
@@ -814,6 +821,7 @@ test('item 4 (2/3): in-place reuse of retained:dirty slot sets supersedes_job_id
   const slot1Path = j1.context.routing.worktree_path;
   create15DirtyEntries(slot1Path);
 
+  j1.finished_at = Date.now() / 1000;
   j1.status = 'failed';
   j1.execution_status = 'failed';
   j1.error_kind = 'model_refused';
@@ -887,13 +895,15 @@ test('item 4 (2/3): in-place reuse of retained:dirty slot sets supersedes_job_id
   assert.match(unverifiedNote, /supersedes_job_id|重做/);
   assert.doesNotMatch(unverifiedNote, /codex_continue/);
 
-  // Verify J2 via codex_review -> now J1 IS superseded, both gates clear, and I1 merges into main!
+  // 验收 J2 解除失败链阻塞，J1 仍需本人确认。
   await h.tools.get('codex_review').execute({
     job_id: j2.job_id,
     status: 'verified',
     criteria: [{ index: 1, status: 'met', evidence: '交付物与恢复文件均已核验' }],
   }, h.exec);
   assert.deepEqual(findUnsupersededFailedWriteJobs([j1, h.stateJobs.get(j2.job_id)]), []);
+  assert.equal(existsSync(path.join(repo, 'deliverables', 'd1.txt')), false);
+  await confirmOriginalRefusal(h.tools, h.exec, j1);
 
   // Ensure merged to main (codex_review auto-merges or codex_worktree(merge) completes it)
   if (!existsSync(path.join(repo, 'deliverables', 'd1.txt'))) {
@@ -1360,6 +1370,7 @@ test('review-259 M1: start failure before bindJobSlot (worker_start_failed) pres
       const rec = stateJobs.get(id);
       rec.verification_status = body.status || 'verified';
       rec.review_status = rec.verification_status;
+      rec.verification = { ...body, time: Date.now() / 1000 };
       return { ...structuredClone(rec), appended: true };
     }
     return { status: 'ok' };
@@ -1405,6 +1416,7 @@ test('review-259 M1: start failure before bindJobSlot (worker_start_failed) pres
   const slot1Path = j1.context.routing.worktree_path;
   create15DirtyEntries(slot1Path);
 
+  j1.finished_at = Date.now() / 1000;
   j1.status = 'failed';
   j1.execution_status = 'failed';
   j1.error_kind = 'model_refused';
@@ -1445,6 +1457,8 @@ test('review-259 M1: start failure before bindJobSlot (worker_start_failed) pres
   await tools.get('codex_review').execute({
     job_id: j3.job_id, status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核验通过' }],
   }, exec);
+  assert.equal(existsSync(path.join(repo, 'deliverables', 'd1.txt')), false);
+  await confirmOriginalRefusal(tools, exec, j1);
   if (!existsSync(path.join(repo, 'deliverables', 'd1.txt'))) {
     await tools.get('codex_worktree').execute({ action: 'merge' }, exec);
   }
@@ -1631,6 +1645,7 @@ test('review-259 M3: zero-artifact model_refused failure (idle slot) can be supe
   }, h.exec);
   const j1 = h.stateJobs.get(r1.job_id);
   const oldSlot1Path = j1.context.routing.worktree_path;
+  j1.finished_at = Date.now() / 1000;
   j1.status = 'failed';
   j1.execution_status = 'failed';
   j1.error_kind = 'model_refused';
@@ -1721,10 +1736,12 @@ test('review-259 M3: zero-artifact model_refused failure (idle slot) can be supe
   // Before verification, I1 is still blocked
   assert.equal(findUnsupersededFailedWriteJobs([j1, j2]).length, 1);
 
-  // After codex_review(verified), I1 unblocks and merges into main!
+  // 显式替代同样需要原拒答确认。
   await h.tools.get('codex_review').execute({
     job_id: j2.job_id, status: 'verified', criteria: [{ index: 1, status: 'met', evidence: '核验通过' }],
   }, h.exec);
+  assert.equal(readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8'), 'a-init\n');
+  await confirmOriginalRefusal(h.tools, h.exec, j1);
   if (readFileSync(path.join(repo, 'src', 'a.txt'), 'utf8') !== 'a-updated-by-j2\n') {
     await h.tools.get('codex_worktree').execute({ action: 'merge' }, h.exec);
   }

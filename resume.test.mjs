@@ -934,6 +934,87 @@ test('goal: concurrent consumers and a failed result publication never replay an
   });
 });
 
+for (const mode of ['auto', 'named', 'reload']) test(`${mode} resume: a throwing log position getter cannot block goals.resume`, async t => {
+  const f = mode === 'reload' ? reloadFixture(t) : fixture(t, mode === 'auto' ? 'autoresume' : 'resume');
+  const old = mode === 'reload' && f.load();
+  const agent = old ? f.begin('goal') : f.add('session-goal', [start(), end()]);
+  // Earlier recovery checks can read the log. Only the offset read after goal selection fails.
+  f.services.goals.get = () => {
+    if (mode === 'named') Object.defineProperty(agent, 'session', { get() { throw new Error('session unavailable'); } });
+    else agent.session = { get log() { throw new Error('log unavailable'); } };
+    return goal({ phase: 'active' });
+  };
+  if (old) {
+    old.unloading();
+    f.finish(agent);
+    old.dispose();
+    const active = f.load();
+    f.advance(20_000);
+    await active.check();
+  } else if (mode === 'auto') await processAutoResume(f);
+  else await f.run({ sessions: [agent.id] });
+  const result = f.saved();
+  assert.equal(result.status, 'processed');
+  assert.deepEqual(result.sessions.map(({ basis, ...entry }) => entry), [row(agent.id, 'goal_resumed', 'goal')]);
+  assert.deepEqual(f.resumes, [{ agent, value: { id: 'goal-1', revision: 7 } }]);
+  assert.deepEqual(f.messages, []);
+});
+
+test('plannerFallback native goals.resume cannot reuse the owner message before recovery', async t => {
+  const { apply } = await import('./index.mjs');
+  const f = fixture(t, 'autoresume');
+  const ownerMessage = () => ({ type: 'user/message', time: Date.now(), data: {
+    role: 'user', source: { kind: 'user', principal: { kind: 'owner' } }, content: [{ type: 'text', text: '修订原文' }],
+  } });
+  for (const finish of [interrupted, end]) {
+    const agent = f.add(`session-${finish.name}`, [start(), ownerMessage(), finish()]);
+    agent.model = 'deepseek-chat';
+    agent.session = { header: { id: agent.id, cwd: f.directory }, log: f.events.get(agent.id) };
+    f.goalViews.set(agent, goal({ phase: 'active' }));
+  }
+  const unknown = f.add('session-unknown', [start(), ownerMessage(), end()]);
+  unknown.model = 'deepseek-chat';
+  f.goalViews.set(unknown, goal({ phase: 'active' }));
+  f.services.goals.get = agent => {
+    if (agent === unknown) agent.session = { get log() { throw new Error('log unavailable'); } };
+    return f.goalViews.get(agent);
+  };
+  const tools = new Map();
+  let queries = 0;
+  apply({ tools: { register: def => tools.set(def.name, def), get: name => tools.get(name), guard() {} },
+    on() {}, get: name => name === 'agents' ? f.agents : undefined },
+  { stateDir: f.directory, workspaces: [f.directory], plannerFallback: 'guarded', worktree: { perJob: true } },
+  async (_cfg, argv) => {
+    if (argv[0] === 'list') return { status: 'completed', jobs: [], total: 0 };
+    assert.equal(argv[0], 'status');
+    queries++;
+    throw new Error('reached parent lookup');
+  });
+  const inspect = agent => tools.get('codex_planner_fallback').execute({ action: 'inspect', job_id: 'J1' }, { agent });
+  await processAutoResume(f);
+  unknown.session = { header: { id: unknown.id, cwd: f.directory }, log: f.events.get(unknown.id) };
+  assert.deepEqual(f.messages, []);
+  for (const agent of f.agents.values()) {
+    agent.session.log.push(start());
+    await assert.rejects(inspect(agent), /自动续接无补交权限/);
+    agent.session.log.push(ownerMessage());
+    await assert.rejects(inspect(agent), /reached parent lookup/);
+  }
+  assert.equal(f.resumes.length, 3);
+  assert.equal(queries, 3);
+  // A fresh reply can arrive before the first inspect after recovery.
+  registerResumeRequests(f);
+  const session = unknown.session;
+  unknown.session = undefined;
+  resumeMod.resumeGoal({ resume() {} }, unknown, goal());
+  unknown.session = session;
+  session.id = unknown.id;
+  const fresh = ownerMessage();
+  session.log.push(fresh);
+  f.bus.emit('session/event', session, fresh);
+  await assert.rejects(inspect(unknown), /reached parent lookup/);
+});
+
 test('auto resume: raw interrupted is a manual stop; only error, unterminated and disarmed active work resume', async (t) => {
   const f = fixture(t, 'autoresume');
   for (const [name, history] of [['interrupted', [start(), interrupted()]],

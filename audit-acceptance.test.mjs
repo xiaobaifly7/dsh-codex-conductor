@@ -11,7 +11,7 @@ const message = (text, time = finished + 1, kind = 'user') => ({ type: 'user/mes
   data: { source: { kind }, content: [{ type: 'text', text }] } });
 const disabled = /codex_verify|verify_previous/;
 
-function fixture(context, config = {}) {
+function fixture(context, config = {}, onList) {
   const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-audit-acceptance-'));
   context.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const acceptance = ['first', 'second'];
@@ -22,10 +22,14 @@ function fixture(context, config = {}) {
   const tools = {};
   const writes = [];
   const jobs = [];
+  const inbox = { nextStep: [], nextTurn: [] };
   apply({ tools: { register(tool) { tools[tool.name] = tool; }, guard() {} }, on() {}, get() {}, logger: { warn() {}, info() {} } },
     { stateDir, autoVerify: 'off', verificationReuse: false, ...config }, async (_config, argv, options) => {
       if (argv[0] === 'status') return structuredClone(argv[1] === source.job_id ? source : jobs.find(job => job.job_id === argv[1]));
-      if (argv[0] === 'list') return { jobs, total: jobs.length };
+      if (argv[0] === 'list') {
+        onList?.();
+        return { jobs, total: jobs.length };
+      }
       if (argv[0] !== 'review') throw new Error(`Unexpected ${argv[0]}`);
       const review = JSON.parse(options.stdin);
       writes.push(review);
@@ -34,10 +38,61 @@ function fixture(context, config = {}) {
   const submit = (log, status = 'accepted_deviations', notes = '', job = source, extra = {}) => tools.codex_review.execute({ job_id: job.job_id, status, notes,
     criteria: job.context.acceptance.map((_, offset) => ({ index: offset + 1, evidence: 'checked',
       status: status === 'verified' ? 'met' : job.structured.criteria[offset].status })), ...extra },
-  { agent: { id: 'S1', session: { header: { cwd: stateDir }, log } } });
+  { agent: { id: 'S1', session: { header: { cwd: stateDir }, log }, inbox } });
   const read = name => JSON.parse(readFileSync(path.join(stateDir, `${name}.json`), 'utf8'));
-  return { source, submit, writes, jobs, read };
+  return { source, submit, writes, jobs, read, inbox };
 }
+
+test('refusal review rechecks a withdrawal during the job lookup before writing', async context => {
+  const owner = text => {
+    const event = message(text);
+    event.data.source.principal = { kind: 'owner' };
+    return event;
+  };
+  const log = [owner('确认接受 J1 原拒答')];
+  let lookups = 0;
+  const { source, submit, writes, inbox } = fixture(context, { plannerFallback: 'off', plannerAnswers: true,
+    ownerDecisions: 'planner', closeoutEvidence: 'planner' }, () => {
+    if (++lookups === 2) log.push(owner('撤销确认，先别结案'));
+  });
+  Object.assign(source, { status: 'failed', error_kind: 'model_refused', refusal_scope: 'full' });
+  source.structured.criteria.forEach(row => { row.status = 'met'; });
+  await assert.rejects(submit(log), /本人|撤销/);
+  assert.equal(log.length, 2);
+  const withdrawal = log.pop().data;
+  for (const queue of [inbox.nextStep, inbox.nextTurn]) {
+    queue.push(withdrawal);
+    await assert.rejects(submit(log), /本人|撤销/);
+    queue.pop();
+  }
+  assert.equal(writes.length, 0);
+});
+
+test('plannerFallback refusal requires the owner even for empty deviations under planner delegation', async context => {
+  const { source, submit, writes } = fixture(context, { plannerAnswers: true, ownerDecisions: 'planner', plannerFallback: 'off' });
+  Object.assign(source, { status: 'failed', execution_status: 'failed', error_kind: 'model_refused', refusal_scope: 'full' });
+  source.structured.criteria.forEach(row => { row.status = 'met'; });
+  const criteria = [1, 2].map(index => ({ index, status: 'met', evidence: '独立检查通过' }));
+  const review = reply => submit([reply], 'accepted_deviations', '接受拒答偏差', source, { criteria });
+  const accept = '确认接受 J1 原拒答';
+  function event(text = accept, extra = {}, time = finished + 1) {
+    const e = message(text, time);
+    e.data.role = 'user';
+    e.data.source = { kind: 'user', principal: { kind: 'owner' }, ...extra };
+    return e;
+  }
+  for (const reply of [event('继续'), event('全部接受'), event('确认接受 J10 原拒答'), event('不接受 J1 原拒答'),
+    event('确认接受 J1 原拒答？'), event(accept, {}, finished), event(accept, { principal: { kind: 'share-viewer' } }),
+    event(accept, { rpcId: 'handover-1' }), event(accept, { via: 'autoanswer' }), message(accept)]) {
+    await assert.rejects(review(reply), /本人/);
+  }
+  assert.equal(writes.length, 0);
+  await submit([], 'needs_changes', '仍有缺口', source, { criteria: criteria.map(c => ({ ...c, status: 'blocked' })) });
+  await review(event());
+  assert.equal(writes.length, 2);
+  source.context.acceptance[0] = '已变更';
+  await assert.rejects(review(event()), /本人|快照/);
+});
 
 test('A2 only a real post-job decision for this job and item can support accepting a gap', async context => {
   const { submit, writes, read } = fixture(context);

@@ -39,6 +39,7 @@ const DEFAULTS = {
   defaultEngine: 'codex',
   lockEngine: false,
   geminiFallback: true,
+  plannerFallback: 'off',
   crossEngineVerify: true,
   // 核验单的引擎（codex/gemini），lockEngine 时也生效；留空按 lockEngine / crossEngineVerify
   verifyEngine: '',
@@ -144,7 +145,7 @@ function settings(config, logger) {
     const value = config[key];
     const counts = ['maxRunningJobs', 'maxSessionJobs', 'maxSessionTokens', 'maxGeminiRunningJobs'];
     const optionalBudget = ['timeoutSeconds', 'idleTimeoutSeconds', 'retries', 'lockTimeoutSeconds', 'maxStorageMb', ...counts].includes(key);
-    if (value === undefined || (value === '' && (typeof fallback === 'string' || optionalBudget))) return [key, fallback];
+    if (value === undefined || (value === '' && key !== 'plannerFallback' && (typeof fallback === 'string' || optionalBudget))) return [key, fallback];
     const valid = optionalBudget
       ? value === null || (Number.isFinite(value) && (key === 'retries' ? Number.isInteger(value) && value >= 0
         : counts.includes(key) ? Number.isInteger(value) && value > 0 : value > 0))
@@ -152,6 +153,7 @@ function settings(config, logger) {
       : key === 'agyAskPerHour' ? Number.isSafeInteger(value) && value > 0
       : key === 'runnerMode' ? ['native', 'wsl'].includes(value)
       : key === 'plannerReads' ? ['open', 'products'].includes(value)
+      : key === 'plannerFallback' ? ['off', 'observe', 'guarded'].includes(value)
       : key === 'toolPolicy' ? ['denylist', 'allowlist'].includes(value)
       : key === 'closeoutEvidence' ? ['independent', 'planner', 'off'].includes(value)
       : key === 'acceptOpenEvidence' ? ['strict', 'relaxed', 'off'].includes(value)

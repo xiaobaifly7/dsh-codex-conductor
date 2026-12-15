@@ -122,7 +122,28 @@ export function userDecisions(jobId, reply, candidates = [], indexes = []) {
     else decisions.set(key, value);
   };
   let target = candidates.length === 1 ? candidates[0].job_id : undefined;
-  for (const line of reply.split(/[\n。；;]/u)) {
+  const lines = reply.split(/[\n。；;]/u);
+  // 原拒答必须是整条指令的开头。后续只允许同单逐项确认，不能从说明、引文或代码块中摘取一句。
+  const refusal = candidates.some(job => job.job_id === jobId && job.error_kind === 'model_refused') &&
+    /^(?:我)?(?:确认接受|同意接受|接受)(.+?)的?(?:原|本次)?拒答(?:偏差|结案)?[.!！]?$/u.exec(lines[0].replace(/\s+/g, ''));
+  if (refusal && !/^(?: {4}|\t)/mu.test(reply)) {
+    const name = refusal[1].replace(/^(?:任务|作业)/u, '').replace(/^[「“"]|[」”"]$/gu, '');
+    const matches = candidates.filter(job => decisionTitle(job).replace(/\s+/g, '') === name);
+    const id = jobNumber.test(name) || name === jobId ? name : matches.length === 1 ? matches[0].job_id : undefined;
+    const explicit = lines.slice(1).every(line => {
+      const text = line.replace(/\s+/g, '').replace(/[.!！]$/u, '');
+      if (!text) return true;
+      const item = decisionItem.exec(text);
+      const action = item && /^(?:我)?(?:确认接受|同意接受|接受)(.*)$/u.exec(text.slice(0, item.index));
+      return action && (!action[1] || action[1] === jobId);
+    });
+    if (id === jobId && explicit) {
+      target = jobId;
+      record('refusal', 'open');
+      lines.shift();
+    }
+  }
+  for (const line of lines) {
     for (const part of decisionClauses(line, jobId, candidates)) {
       const text = part.replace(/^(?:但是?|不过)/u, '').replace(/[.!！]$/u, '');
       if (/^[^：:]+[：:]$/u.test(text) || jobNumber.test(text)) {

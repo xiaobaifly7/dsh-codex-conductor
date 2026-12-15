@@ -90,11 +90,12 @@ function userEvent(text, time = Date.now()) {
  * (mirroring codex_runner.py's commit_worktree subject format `<job_id>: <title>`) and supports codex_run,
  * codex_continue, codex_status, codex_review, codex_intent, and codex_worktree.
  */
-function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true, onList = null, declineStart }) {
+function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true, onList = null, declineStart, planner }) {
   const tools = new Map();
   const jobs = new Map();
   const intervals = [];
   const disposers = [];
+  const inboxListeners = new Set();
   let seq = 0;
 
   // Map of job_id -> callback ({ job, cwd, commit }) or queued handler for next dispatched write job
@@ -113,6 +114,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       'speculative_on', 'concurrent_with', 'worktree_conv_branch', 'worktree_intent_branch',
       'worktree_lock_base', 'worktree_job_id', 'worktree_path', 'worktree_branch',
       'worktree_repo', 'worktree_base', 'worktree_lock_all', 'worktree_verify_owner', 'worktree_verify_slot', 'intent_id',
+      'planner_parent_job_id', 'planner_reason', 'supersedes_job_id',
     ]) {
       if (routing[key]) listedCtx[key] = routing[key];
     }
@@ -121,13 +123,20 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
 
   const runner = async (_cfg, argv, opts = {}) => {
     const cmd = argv[0];
+    if (cmd === 'start-planner-patch') return planner.start(JSON.parse(opts.stdin), jobs, opts.approval);
+    if (cmd === 'verification-version' && planner) return { status: 'completed', verification_version: 'child-tree-v1' };
     if (cmd === 'start') {
       if (declineStart?.()) return { status: 'failed', execution_status: 'failed', error_kind: 'quota', error: 'declined' };
       const payload = JSON.parse(opts.stdin || '{}');
       const cwdIdx = argv.indexOf('--cwd');
       const cwd = cwdIdx >= 0 ? argv[cwdIdx + 1] : (payload.cwd || repo);
-      const jobId = `20261206-18000${++seq}-a0000${seq}`;
+      let jobId;
+      do { jobId = `20261206-18000${++seq}-a0000${seq}`; } while (jobs.has(jobId));
       const context = payload.context ?? {};
+      if (planner && context.verification_of) {
+        assert.equal(argv[argv.indexOf('--model') + 1], 'codex/gpt-6.3-astra');
+        assert.equal(context.write, false);
+      }
       const scope = payload.scope ?? [];
       const job = {
         job_id: jobId,
@@ -178,6 +187,11 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       if (!found) return { status: 'failed', error_kind: 'unknown_job', job_id: jobId };
       found.verification_status = newStatus;
       found.review_status = newStatus;
+      if (planner) {
+        const { owner_confirmation, ...review } = reviewPayload;
+        if (found.error_kind === 'model_refused') assert.equal(owner_confirmation?.delivery?.child_id, planner.childId);
+        found.verification = { ...review, time: Date.now() / 1000 };
+      }
       return { ...found, appended: true };
     }
     if (cmd === 'list') {
@@ -189,24 +203,40 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       const statusFilter = statusIdx >= 0 ? argv[statusIdx + 1] : null;
       const list = [...jobs.values()].filter((j) =>
         (!owner || j.context?.owner === owner) &&
-        (parentIdx < 0 || j.parent_job_id === argv[parentIdx + 1]) &&
+        (parentIdx < 0 || (j.context?.routing?.planner_parent_job_id ?? j.parent_job_id) === argv[parentIdx + 1]) &&
         (!statusFilter || (j.execution_status ?? j.status) === statusFilter));
-      return { status: 'completed', jobs: list.map(toListedJob), total: list.length, next_offset: null, eof: true };
+      const offset = Number(argv[argv.indexOf('--offset') + 1]);
+      const end = offset + Number(argv[argv.indexOf('--limit') + 1]);
+      const more = end < list.length;
+      return { status: 'completed', jobs: list.slice(offset, end).map(toListedJob), total: list.length,
+        next_offset: more ? end : null, eof: !more,
+        ...(list.slice(end).some(j => j.error_kind === 'model_refused') ? { older_delivery_review: true } : {}) };
     }
     if (cmd === 'events') return { status: 'completed', events: [] };
     return { status: 'completed', jobs: [], total: 0, next_offset: null, eof: true };
   };
 
+  const exec = { agent: { id: sessionId, session: { header: { id: sessionId, cwd: repo }, log } } };
+  if (planner) exec.agent.model = { id: 'deepseek-chat' };
   const ctx = {
     tools: {
       register: (def) => { tools.set(def.name, def); return () => tools.delete(def.name); },
       guard: () => () => {},
     },
-    on: () => () => {},
+    on(name, handler) {
+      if (planner && name === 'agent/turn-stopping') planner.stopping = handler;
+      if (planner && name === 'agent/inbox/inserted') {
+        inboxListeners.add(handler);
+        return () => inboxListeners.delete(handler);
+      }
+      return () => {};
+    },
     effect: (fn) => { const dispose = fn(); disposers.push(dispose); return dispose; },
     inject: () => () => {},
     logger: { info: () => {}, warn: () => {} },
     get: (name) => {
+      if (name === 'agents' && planner) return new Map([[sessionId, exec.agent]]);
+      if (name === 'plannerFallbackPolicy') return planner?.policy;
       if (name === 'sessions') return new Map([[sessionId, { header: { id: sessionId, cwd: repo } }]]);
       return undefined;
     },
@@ -230,13 +260,12 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       reviewEvidenceGuard: 'off',
       convergenceGuard: false,
       historicalGapReview: false,
+      ...(planner ? { plannerFallback: planner.mode ?? 'guarded', verifyEngine: 'codex', verifyModel: 'codex/gpt-6.3-astra' } : {}),
     }, runner);
   } finally {
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
   }
-
-  const exec = { agent: { id: sessionId, session: { header: { id: sessionId, cwd: repo }, log } } };
 
   const runAndCompleteWrite = async (runArgs, editFn) => {
     pendingHandlers.push(async ({ job, cwd, commit }) => {
@@ -270,6 +299,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     tools,
     jobs,
     exec,
+    inboxListeners,
     intervals,
     dispose: () => { for (const dispose of disposers.splice(0).reverse()) dispose?.(); },
     pendingHandlers,
@@ -296,6 +326,269 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       writeFileSync(f, JSON.stringify(data, null, 2));
     },
   };
+}
+
+for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-after-start', 'evidence', 'invalid',
+  'auto-handover-resume', 'revoke-policy', 'withdraw-inbox',
+  'repair-after-off', 'declined', 'unapproved', 'interrupted', 'after-merge', 'no-record', 'no-product', 'restart']) {
+  test(`plannerFallback ${scenario} confines the child to the authorized intent and checkout`, async t => {
+    const fixture = createTempRepo(`planner-${scenario}`);
+    const quote = '修订 src/a.txt 文案';
+    const log = [userEvent(quote)];
+    const childId = '20261209-180000-a00002';
+    let attempts = 0;
+    const planner = {
+      childId,
+      policy: { authorize: async () => scenario === 'unapproved' ? undefined :
+        { allowed: true, version: 'policy-1', targetMissing: scenario === 'no-product' } },
+      start(payload, jobs, approval) {
+        planner.approval = approval;
+        attempts++;
+        const { routing, owner, changes, parent_job_id } = payload;
+        const parent = jobs.get(parent_job_id);
+        assert.equal(owner, parent.context.owner);
+        assert.equal(routing.planner_parent_job_id, parent.job_id);
+        assert.equal(routing.intent_id, 'I1');
+        assert.notEqual(routing.worktree_job_id, parent.context.routing.worktree_job_id);
+        assert.equal(routing.supersedes_job_id, scenario === 'no-product' ? undefined : parent.job_id);
+        assert.deepEqual(changes, [{ path: 'src/a.txt', text: '修订\n' }]);
+        if (scenario === 'declined') return { status: 'failed', error_kind: 'invalid_planner_patch', error: '补交基线失效' };
+        const cwd = routing.worktree_path;
+        writeFileSync(path.join(cwd, 'src/a.txt'), changes[0].text);
+        const sha = commitAll(cwd, `${childId}: 修订`);
+        const child = { ...parent, job_id: childId, context: { ...parent.context, routing }, cwd,
+          status: 'running', execution_status: 'running', error_kind: undefined, refusal_scope: undefined,
+          task_options: { engine: 'planner' }, worktree_commit: sha, worktree_head: sha, files_changed_total: 1,
+          files_changed: [{ path: 'src/a.txt', change: 'modified' }], worktree_delivery_paths: ['src/a.txt'],
+          structured: { summary: '已修订', criteria: [{ criterion: '文案已修订', status: 'met', evidence: 'src/a.txt:1' }],
+            files_changed: ['src/a.txt'], deviations: [], blockers: [], unresolved: [] }, log_dir: '/jobs/child' };
+        jobs.set(childId, child);
+        if (scenario === 'no-product') child.context.continuation = { parent_job_id };
+        if (scenario === 'lost') throw new Error('bridge disconnected');
+        return { status: 'running', job_id: childId };
+      },
+    };
+    const h = createPluginHarness({ ...fixture, sessionId: 'session-1122aa33-planner', log, planner });
+    t.after(h.dispose);
+    const run = (tool, args) => h.tools.get(tool).execute(args, h.exec);
+    assert.ok(h.tools.has('codex_planner_fallback'));
+    await run('codex_intent', { action: 'open', quote, tag: '修订文案' });
+    const { job_id } = await run('codex_run', { task: quote, acceptance: ['文案已修订'], intent_id: 'I1',
+      cwd: fixture.repo, write: true, scope: ['src'], required_writes: ['src/a.txt'] });
+    const parent = h.jobs.get(job_id);
+    parent.context.routing.planner_authorized = true;
+    Object.assign(parent, { status: 'failed', execution_status: 'failed', sandbox: 'workspace-write',
+      task_options: { engine: 'gemini' }, error_kind: 'model_refused', refusal_scope: 'full', report_status: 'missing',
+      refusal: { reason: 'reply', excerpt: '无法完成该文案修订' },
+      files_changed: [], files_changed_total: 0, scope: ['src'], scope_paths: [path.join(parent.cwd, 'src')],
+      diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
+    delete parent.report;
+    if (scenario === 'no-product') Object.assign(parent, { status: 'completed', execution_status: 'completed',
+      error_kind: undefined, refusal_scope: undefined, refusal: undefined, report_status: 'valid',
+      structured: { summary: '文案未交付', files_changed: [], deviations: [], unresolved: [],
+        criteria: [{ criterion: '文案已修订', status: 'blocked', evidence: '没有交付文案' }],
+        blockers: [{ id: '1', kind: 'implementation', message: '尚未完成', question: '', resolution: '' }] } });
+    await run('codex_status', { job_id, wait_seconds: 0 });
+    const fallback = args => run('codex_planner_fallback', args);
+    const inspect = () => fallback({ action: 'inspect', job_id, paths: ['src/a.txt'] });
+    if (scenario === 'auto-handover-resume') {
+      const { createAutoHandover, createAliases, AUTO_HANDOVER_DEFAULTS } = await import('./handover.mjs');
+      const agent = h.exec.agent;
+      agent.status = 'idle';
+      const aliases = createAliases(fixture.stateDir);
+      writeFileSync(aliases.file, '{"links":{}}');
+      let goal = { id: 'G', phase: 'active', activation: 'armed', revision: 1 };
+      const service = {
+        get: () => goal,
+        pause() { return goal = { ...goal, phase: 'paused', activation: 'disarmed', revision: 2 }; },
+        resume() { return goal = { ...goal, phase: 'active', activation: 'armed', revision: 3 }; },
+      };
+      let request;
+      const auto = createAutoHandover({ directory: fixture.stateDir, aliases, agentOf: () => agent, goals: () => service,
+        uptime: () => 3600000, settings: () => ({ ...AUTO_HANDOVER_DEFAULTS, mode: 'auto' }), runningJobs: async () => 0,
+        submit: value => { request = value; } });
+      await auto.observe(agent, { messages: 6000, threshold: 5000, suggest: true });
+      assert.equal(goal.phase, 'paused');
+      auto.settled({ from: agent.id, requestedAt: request.requestedAt, status: 'refused', reason: 'turn_running' });
+      assert.equal(goal.revision, 3);
+      log.push({ type: 'turn/start', time: Date.now(), data: { turn: 2 } });
+      await assert.rejects(inspect(), /自动续接无补交权限/);
+      log.push(userEvent(quote));
+      assert.deepEqual((await inspect()).allowed_files, ['src/a.txt']);
+      return;
+    }
+    if (scenario === 'unapproved') {
+      await assert.rejects(inspect(), /裁决|授权/);
+      return;
+    }
+    log.push({ type: 'user/message', time: Date.now(), data: { ...userEvent(quote).data,
+      source: { kind: 'user', via: 'codex-conductor-auto-resume' } } });
+    await assert.rejects(inspect(), /自动|本人/);
+    log.pop();
+    if (scenario === 'stop') {
+      const auto = userEvent(quote);
+      auto.data.source.rpcId = 'night-reply';
+      log.push(auto);
+      await assert.rejects(inspect(), /自动|本人/);
+      log.pop();
+    }
+    await assert.rejects(fallback({ action: 'inspect', job_id, paths: ['src/protected.txt'] }), /范围|必写/);
+    const view = await inspect();
+    assert.deepEqual(view.files, [{ path: 'src/a.txt', text: 'a-initial\n' }]);
+    const request = { action: 'submit', handle: view.handle, changes: [{ path: 'src/a.txt', text: '修订\n' }],
+      criteria: [{ index: 1, status: 'met', evidence: 'src/a.txt 第 1 行' }] };
+    if (scenario === 'repair-after-off') {
+      await assert.rejects(fallback({ ...request, changes: [] }), /缺少必写/);
+      await assert.rejects(inspect());
+      h.dispose();
+      const off = createPluginHarness({ ...fixture, sessionId: h.exec.agent.id, log, planner: { ...planner, mode: 'off' } });
+      t.after(off.dispose);
+      off.jobs.set(job_id, parent);
+      const status = await off.tools.get('codex_status').execute({ job_id, wait_seconds: 0 }, off.exec);
+      assert.doesNotMatch(status.next, /补交已结束|补交已接手/);
+      const continuation = await off.tools.get('codex_continue').execute({ job_id }, off.exec);
+      assert.match(continuation.next, /model_refused/);
+      const retry = await off.tools.get('codex_run').execute({ task: '仅修复另行明确的 src/a.txt 排版',
+        acceptance: ['文案排版已核对'], intent_id: 'I1', cwd: fixture.repo, write: true, scope: ['src/a.txt'],
+        supersedes_job_id: job_id }, off.exec);
+      assert.equal(off.jobs.get(retry.job_id).context.routing.supersedes_job_id, job_id);
+      assert.equal(attempts, 0);
+      return;
+    }
+    if (scenario === 'restart') {
+      h.dispose();
+      const disabled = createPluginHarness({ ...fixture, sessionId: h.exec.agent.id, log, planner: { ...planner, mode: 'off' } });
+      assert.equal(disabled.tools.has('codex_planner_fallback'), false);
+      disabled.dispose();
+      const fresh = createPluginHarness({ ...fixture, sessionId: h.exec.agent.id, log, planner });
+      t.after(fresh.dispose);
+      fresh.jobs.set(job_id, parent);
+      await assert.rejects(fresh.tools.get('codex_planner_fallback').execute(request, fresh.exec), /句柄/);
+      assert.equal(attempts, 0);
+      return;
+    }
+    await assert.rejects(h.tools.get('codex_planner_fallback').execute(request, { agent: { ...h.exec.agent, id: 'other' } }));
+    if (scenario === 'stop' || scenario === 'invalid') {
+      if (scenario === 'stop') log.push({ type: 'turn/end', time: Date.now() + 1000,
+        data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+      if (scenario === 'invalid') {
+        parent.context.routing.intent_id = 'I2';
+        await assert.rejects(inspect(), /原目的/);
+        parent.context.routing.intent_id = 'I1';
+      }
+      await assert.rejects(fallback(scenario === 'invalid' ? { ...request, branch: 'main' } : request));
+      await assert.rejects(inspect());
+      assert.equal(attempts, 0);
+      return;
+    }
+    if (scenario === 'lost') {
+      await assert.rejects(fallback(request), /bridge disconnected|启动/);
+      assert.ok(Object.values(h.readJobWorktrees().slots).some(s => s.status === 'start_unconfirmed' && s.planner_parent_job_id === job_id));
+      await assert.rejects(inspect());
+      assert.equal(attempts, 1);
+      return;
+    }
+    if (scenario === 'declined') {
+      await assert.rejects(fallback(request), /补交基线失效/);
+      const status = await run('codex_status', { job_id, wait_seconds: 0 });
+      assert.match(status.next, /补交已结束.*补交基线失效/);
+      await assert.rejects(inspect());
+      assert.equal(attempts, 1);
+      return;
+    }
+    const [a, b] = await Promise.all([fallback(request), fallback(request)]);
+    assert.equal(a.job_id, childId);
+    assert.equal(b.job_id, childId);
+    assert.equal((await fallback(request)).job_id, childId);
+    assert.equal(attempts, 1);
+    const child = h.jobs.get(childId);
+    const route = child.context.routing;
+    if (scenario === 'revoke-policy') {
+      planner.policy.authorize = async () => ({ allowed: false, version: 'policy-1' });
+      await assert.rejects(async () => planner.approval.check(), /授权/);
+      assert.equal(planner.approval.signal.aborted, true);
+      return;
+    }
+    if (scenario === 'withdraw-inbox') {
+      const message = userEvent('撤销补交，停止写入').data;
+      h.exec.agent.inbox = { nextStep: [message] };
+      for (const handler of h.inboxListeners) handler({ agent: h.exec.agent, message });
+      assert.equal(planner.approval.signal.aborted, true);
+      return;
+    }
+    if (scenario === 'stop-after-start' || scenario === 'dispose-after-start') {
+      assert.equal(planner.approval.signal.aborted, false);
+      if (scenario === 'stop-after-start') {
+        log.push({ type: 'turn/end', time: Date.now() + 1000, data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+        planner.stopping(h.exec);
+      } else h.dispose();
+      assert.equal(planner.approval.signal.aborted, true);
+      return;
+    }
+    if (scenario === 'interrupted') {
+      Object.assign(child, { status: 'failed', execution_status: 'failed', error_kind: 'worker_died', needs_manual_review: true });
+      await run('codex_status', { job_id: childId, wait_seconds: 0 });
+      const slot = Object.values(h.readJobWorktrees().slots).find(s => s.owner === route.worktree_job_id);
+      assert.equal(slot?.status, 'retained');
+      assert.equal(slot.retained_reason, 'planner_interrupted');
+      assert.equal(git(fixture.repo, 'rev-parse', route.worktree_intent_branch).trim(), route.worktree_base);
+      return;
+    }
+    if (['after-merge', 'no-record'].includes(scenario)) {
+      if (scenario === 'after-merge') {
+        const data = h.readJobWorktrees();
+        const slot = Object.values(data.slots).find(s => s.owner === route.worktree_job_id);
+        slot.planner_pending = { job_id: childId, base: slot.base, commit: child.worktree_commit, branch: slot.intent_branch, slot: slot.owner };
+        writeFileSync(path.join(fixture.stateDir, 'job-worktrees.json'), JSON.stringify(data));
+      }
+      git(fixture.repo, 'update-ref', `refs/heads/${route.worktree_intent_branch}`, child.worktree_commit, route.worktree_base);
+    }
+    if (scenario === 'evidence') {
+      writeFileSync(path.join(child.cwd, 'src/b.txt'), 'unattributed\n');
+      commitAll(child.cwd, `${childId}: fake`);
+    }
+    Object.assign(child, { status: 'completed', execution_status: 'completed', report_status: 'valid', finished_at: Date.now() / 1000 });
+    await run('codex_status', { job_id: childId, wait_seconds: 0 });
+    const entry = h.readIntentCommits().repos[realPathKey(fixture.repo)]?.commits?.[child.worktree_commit];
+    if (scenario === 'evidence' || scenario === 'no-record') {
+      assert.equal(entry, undefined);
+      assert.ok(Object.values(h.readJobWorktrees().slots).some(s => s.owner === child.context.routing.worktree_job_id));
+      return;
+    }
+    assert.equal(entry?.job_id, childId);
+    assert.equal(entry?.intent_id, 'I1');
+    assert.equal(entry?.session_id, h.exec.agent.id);
+    assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
+    const checks = [...h.jobs.values()].filter(j => j.context.verification_of === childId);
+    assert.equal(checks.length, 1);
+    assert.equal(checks[0].context.routing.worktree_verify_commit, child.worktree_commit);
+    assert.match(checks[0].context.acceptance[0], /原验收第 1 条/);
+    if (scenario !== 'submit') return;
+    await assert.rejects(h.reviewJob(childId), /独立 Astra/);
+    const check = checks[0];
+    Object.assign(check, { status: 'completed', execution_status: 'completed', report_status: 'valid', finished_at: child.finished_at + 1,
+      verification_version: 'child-tree-v1', task_options: { engine: 'codex', model: 'codex/gpt-6.3-astra' },
+      structured: check.report, files_changed: [], files_changed_total: 0 });
+    const outcome = await run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+    assert.match(outcome.next, /补交通过，原拒答待确认/);
+    await assert.rejects(h.reviewJob(childId), /本人/);
+    const accept = () => h.reviewJob(job_id, 'accepted_deviations', '保留原拒答及补交核验记录');
+    await assert.rejects(accept(), /本人/);
+    log.push(userEvent(`确认接受 ${job_id} 原拒答`, (check.finished_at + 1) * 1000));
+    await accept();
+    assert.equal(parent.verification_status, 'accepted_deviations');
+    assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
+    h.dispose();
+    const restored = createPluginHarness({ ...fixture, sessionId: h.exec.agent.id, log, planner: { ...planner, mode: 'off' } });
+    t.after(restored.dispose);
+    for (const [id, job] of h.jobs) restored.jobs.set(id, job);
+    check.verification_version = 'changed';
+    await assert.rejects(restored.reviewJob(childId), /独立 Astra/);
+    check.verification_version = 'child-tree-v1';
+    await restored.reviewJob(childId);
+    assert.equal(child.verification_status, 'verified');
+    assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), '修订\n');
+  });
 }
 
 for (const [scenario, description] of Object.entries({
@@ -1718,6 +2011,62 @@ test('must-fix #5: mergeIntentGate checks transitive depends_on (I3->I2->I1) and
   const revI1Cycle = await h.reviewJob(jobI1.jobId, 'verified', 'I1 verified under cycle');
   assert.match(revI1Cycle.next, /循环依赖/, `cyclic depends_on must be rejected with clear reason, got: ${revI1Cycle.next}`);
   assert.equal(git(repo, 'rev-parse', 'main').trim(), initialMainHead, 'main must NOT advance on cyclic depends_on');
+});
+
+function addReadOnlyHistory(h, count) {
+  for (let n = 0; n < count; n++) {
+    const job_id = `read-${n}`;
+    h.jobs.set(job_id, { job_id, context: { owner: h.exec.agent.id, write: false }, status: 'completed',
+      execution_status: 'completed', verification_status: 'verified' });
+  }
+}
+
+test('plannerFallback off keeps the five-page merge window for ordinary jobs', async t => {
+  const fixture = createTempRepo('ordinary-merge-window');
+  const sessionId = 'session-9999aaaa-ordinary';
+  const offsets = [];
+  const h = createPluginHarness({ ...fixture, sessionId, log: [userEvent('修订说明')],
+    onList({ argv }) {
+      if (argv.includes('--owner') && argv[argv.indexOf('--limit') + 1] === '100') {
+        offsets.push(Number(argv[argv.indexOf('--offset') + 1]));
+      }
+    } });
+  t.after(h.dispose);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '修订说明', tag: '修订说明' }, h.exec);
+  const delivery = await h.runAndCompleteWrite({ intent_id: 'I1', task: '修订说明 src/a.txt', scope: ['src/a.txt'] },
+    ({ cwd }) => writeFileSync(path.join(cwd, 'src', 'a.txt'), '已修订\n'));
+  addReadOnlyHistory(h, 500);
+  await h.reviewJob(delivery.jobId);
+  assert.ok(offsets.includes(400));
+  assert.ok(!offsets.includes(500));
+  assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), '已修订\n');
+});
+
+test('plannerFallback merge checks original refusal independently of verified descendants', async t => {
+  const fixture = createTempRepo('refused-parent-merge');
+  const log = [userEvent('修订说明')];
+  const h = createPluginHarness({ ...fixture, sessionId: 'session-9999aaaa-refused', log });
+  t.after(h.dispose);
+  await h.tools.get('codex_intent').execute({ action: 'open', quote: '修订说明', tag: '修订说明' }, h.exec);
+  const base = git(fixture.repo, 'rev-parse', 'main').trim();
+  const replacement = await h.runAndCompleteWrite({ intent_id: 'I1', task: '修订说明 src/a.txt', scope: ['src/a.txt'] },
+    ({ job, cwd }) => {
+      const context = { ...job.context, task: '原任务' };
+      addReadOnlyHistory(h, 499);
+      h.jobs.set('J1', { job_id: 'J1', context, started_at: 1, finished_at: 2, status: 'failed', execution_status: 'failed',
+        error_kind: 'model_refused', verification_status: 'unreviewed' });
+      h.jobs.set('J2', { job_id: 'J2', context, started_at: 3, finished_at: 4, status: 'completed', execution_status: 'completed',
+        parent_job_id: 'J1', verification_status: 'verified' });
+      job.parent_job_id = 'J2';
+      writeFileSync(path.join(cwd, 'src', 'a.txt'), '修订完成\n');
+    });
+  const review = await h.reviewJob(replacement.jobId);
+  assert.match(review.next, /J1.*本人/);
+  assert.equal(git(fixture.repo, 'rev-parse', 'main').trim(), base);
+  const parent = h.jobs.get('J1');
+  Object.assign(parent, { verification_status: 'accepted_deviations', verification: { time: Date.now() / 1000 + 1, reviewer: h.exec.agent.id } });
+  await h.tools.get('codex_worktree').execute({ action: 'merge' }, h.exec);
+  assert.equal(git(fixture.repo, 'rev-parse', 'main').trim(), base);
 });
 
 test('must-fix #6: mergeIntentGate blocks unsuperseded failed write job on current intent and unblocks after continuation passes or relink', async () => {

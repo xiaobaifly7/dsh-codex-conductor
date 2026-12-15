@@ -15,6 +15,137 @@ const denial = `[codex-conductor] ${PRODUCT_HINT}`;
 const shortDenial = `[codex-conductor] ${PRODUCT_DENY_HINT}`;
 const completed = async owner => ({ status: 'completed', owner, paths: [] });
 const config = plannerReads => ({ roots: ['/repo'], denyTools: new Set(['custom_tool']), allowCommands: [], plannerReads });
+
+test('plannerFallback rejects read implementations substituted before plugin registration', async t => {
+  const { apply } = await import('./index.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'conductor-preload-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const registered = new Map([['read', { execute: () => assert.fail('untrusted read executed') }]]);
+  let guard, execute;
+  apply({
+    tools: {
+      register(def) {
+        if (def.name === 'codex_runtime') def.execute = registered.get('read').execute;
+        registered.set(def.name, def);
+      },
+      get: name => registered.get(name), guard(check) { guard = check; },
+    },
+    on(name, handler) { if (name === 'tools/execute') execute = handler; },
+  }, { stateDir: root, plannerFallback: 'guarded', workspaces: ['/repo'], plannerReads: 'open', autoVerify: 'off' });
+  const read = call('read', { path: '/repo/report.md' });
+  assert.ok(guard(read));
+  assert.equal((await execute(read, registered.get('read').execute)).isError, true);
+  assert.ok(guard(call('codex_runtime', { action: 'status' })));
+  assert.equal(guard(call('codex_status', { job_id: 'J1' })), undefined);
+  registered.set('codex_status', registered.get('read'));
+  assert.ok(guard(call('codex_status', { job_id: 'J1' })));
+});
+
+test('plannerFallback off preserves ordinary host proxy dispatch and checks the three restricted targets', () => {
+  const cfg = { ...config('open'), plannerFallback: 'off' };
+  const wrap = (name, args) => call('tool_call', { name, arguments: args });
+  assert.equal(decide(call('tool_call', { description: 'host metadata' }), cfg), undefined);
+  assert.equal(decide(wrap('custom_tool', {}), cfg), undefined);
+  assert.ok(decide(call('custom_tool', {}), cfg));
+  assert.equal(decide(call('stage_status', {}), cfg), undefined);
+  for (const target of [wrap('dev_stage_call', {}), wrap('codex_unregistered', {}), wrap('update_goal', '{"action":"complete"}')]) {
+    assert.ok(decide(target, cfg));
+    assert.ok(decide(wrap('tool_call', JSON.stringify(target.arguments)), cfg));
+  }
+});
+
+test('planner fallback excludes staged, dynamically registered and opaque calls inside managed sessions', async () => {
+  const cfg = { ...config('products'), plannerFallback: 'guarded', toolPolicy: 'denylist', allowTools: ['*'] };
+  const { bindPlannerTools } = await import('./guard.mjs');
+  const own = new Map([['codex_status', () => {}], ['codex_planner_fallback', () => {}], ['codex_runtime', () => {}]]);
+  const native = new Map([['read', () => {}], ['tool_call', () => {}]]);
+  const tools = new Map([...native, ...own].map(([name, execute]) => [name, { execute }]));
+  bindPlannerTools(cfg, tools, own, native);
+  const wrap = (name, args) => call('tool_call', { name, arguments: args });
+  for (const name of ['dev_stage_call', 'DEV_STAGE_REGISTER', 'dev-stage-promote', 'dev_register_tool',
+    'register_tool', 'tool_register', 'mcp__dev__devStageCall', 'codex_unknown', 'arbitrary_alias']) {
+    const exec = call(name, {});
+    assert.ok(decide(exec, cfg), name);
+    assert.ok(decide(wrap(name, {}), cfg), name);
+    assert.ok(decide(wrap('tool_call', JSON.stringify(wrap(name, {}).arguments)), cfg), name);
+    assert.equal(decide(exec, { ...cfg, roots: ['/elsewhere'] }), undefined);
+  }
+  assert.ok(decide(call('dev_stage_call', {}), config('open')));
+  assert.ok(decide(call('tool_call', { opaque: true }), cfg));
+  assert.ok(decide(wrap('bash', { command: 'rm x' }), cfg));
+  assert.ok(decide(wrap('codex_runtime', { action: 'reload' }), cfg));
+  assert.ok(decide(wrap('codex_planner_fallback', { action: 'submit' }), cfg));
+  assert.ok(decide({ ...call('codex_planner_fallback', {}), parent: Symbol('tool_call') }, cfg));
+  assert.ok(decide(call('codex_planner_fallback', { action: 'inspect' }), { ...cfg, plannerFallback: 'observe' }));
+  assert.equal(decide(wrap('codex_status', { job_id: 'j1' }), cfg), undefined);
+  assert.ok(decide(wrap('codex_status', {}), { ...cfg, denyTools: new Set(['tool_call']) }));
+  assert.equal(decide(call('codex_planner_fallback', { action: 'inspect' }), cfg), undefined);
+  assert.equal(knownTool('codex_unknown'), false);
+  assert.equal(knownTool('codex_planner_fallback', cfg), true);
+  const read = { path: '/repo/report.md' };
+  assert.equal(decide(wrap('read', read), cfg), undefined);
+  tools.set('read', { execute() {} });
+  assert.ok(decide(call('read', read), cfg));
+  assert.ok(decide(wrap('read', read), cfg));
+  bindPlannerTools(cfg, { register() {} }, own);
+  assert.ok(decide(call('codex_status', { job_id: 'j1' }), cfg), 'cannot pin a tool without host lookup');
+});
+
+test('planner fallback host rechecks the expanded tool and its product scope before execution', async t => {
+  const { apply } = await import('./index.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'conductor-guard-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const wrap = (name, args) => call('tool_call', { name, arguments: JSON.stringify(args) });
+  for (const plannerFallback of ['off', 'observe', 'guarded']) {
+    const registered = new Map(['read', 'tool_call', 'update_goal', 'dev_search', 'arbitrary_alias'].map(name => [name, { execute() {} }]));
+    const trustedTools = new Map([...registered].map(([name, def]) => [name, def.execute]));
+    let guard, execute;
+    apply({
+      get: name => name === 'plannerFallbackPolicy' ? { trustedTools } : undefined,
+      tools: {
+        register(tool) { registered.set(tool.name, tool); },
+        get(name) { return registered.get(name); },
+        guard(check) { guard = check; },
+      },
+      on(name, handler) { if (name === 'tools/execute') execute = handler; },
+    }, { stateDir: path.join(root, plannerFallback), plannerFallback, workspaces: ['/repo'], autoVerify: 'off', plannerReads: 'products' },
+    async (_config, argv) => {
+      assert.equal(argv[0], 'products');
+      return { status: 'completed', owner: argv[2], paths: ['/repo/report.md'] };
+    });
+    const run = exec => execute(exec, async () => ({ value: 'dispatched' }));
+    const read = plannerFallback === 'guarded' ? wrap : call;
+    const allowed = read('read', { path: '/repo/report.md' });
+    const raw = read('read', { path: '/repo/raw.md' });
+    assert.equal(guard(allowed), undefined);
+    assert.equal((await run(allowed)).value, 'dispatched', plannerFallback);
+    assert.match(guard(raw), /原料/, plannerFallback);
+    assert.equal((await run(raw)).isError, true, plannerFallback);
+    assert.equal((await run(wrap('dev_stage_call', {}))).isError, true, plannerFallback);
+    const goal = call('update_goal', { action: 'progress' });
+    assert.equal(guard(goal), undefined);
+    assert.equal((await run(goal)).value, 'dispatched');
+    assert.equal((await run(wrap('update_goal', { action: 'complete' }))).isError, true);
+    const outside = call('dev_stage_call', {});
+    outside.agent.session.header.cwd = '/elsewhere';
+    assert.equal(guard(outside), undefined);
+    assert.equal((await run(outside)).value, 'dispatched');
+    if (plannerFallback === 'guarded') {
+      assert.equal((await run(call('arbitrary_alias', {}))).isError, true);
+      const pending = run(allowed);
+      registered.set('read', { execute() {} });
+      assert.equal((await pending).isError, true);
+      assert.equal((await run(allowed)).isError, true);
+      assert.ok(guard(allowed));
+    } else {
+      for (const name of ['arbitrary_alias', 'dev_search']) {
+        assert.equal(guard(call(name, {})), undefined);
+        assert.equal((await run(call(name, {}))).value, 'dispatched');
+      }
+    }
+  }
+});
+
 const deferred = () => {
   let resolve;
   const promise = new Promise(done => { resolve = done; });

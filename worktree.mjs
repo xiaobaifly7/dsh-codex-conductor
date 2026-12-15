@@ -2,6 +2,7 @@
 // 合并沿用 dsh-worktree-space 的做法：先试合并，冲突留在 worktree 里解决，原目录有重叠的未提交改动就不合并。
 // 被 .gitignore 忽略的资料不进 worktree：忽略的目录用目录联接（junction）接进来，忽略的单个文件用硬链接，都与原目录共用。
 import { execFile, spawn } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import * as nodeFs from 'node:fs';
 import * as nodeFsPromises from 'node:fs/promises';
@@ -75,6 +76,15 @@ const symlink = (...args) => (rawFsp.symlink ?? nodeFsPromises.symlink)(...args)
 const unlink = (...args) => (rawFsp.unlink ?? nodeFsPromises.unlink)(...args);
 
 const GIT_TIMEOUT_MS = 120_000;
+// 槽位创建、切换和回收同样可能触发 Git 钩子。限制只随本次补交的异步调用传播。
+const plannerGit = new AsyncLocalStorage();
+export function withPlannerGit(work) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  return plannerGit.run({ ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+    GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' }, work);
+}
+const plannerGitOptions = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+  '-c', 'submodule.recurse=false', '-c', 'gc.auto=0', '-c', 'commit.gpgSign=false'];
 
 // git -C <dir> ...：返回 { code, spawnError, stdout, stderr }，不抛错，由调用方判断。
 // 超时、信号终止或进程启动失败等非数字退出错误返回 code: -1 且 spawnError: true，避免与 git 正常退出码 1（如引用不存在）混淆。
@@ -84,7 +94,9 @@ export function gitRun(dir, args, { timeout = GIT_TIMEOUT_MS, input, signal } = 
       return resolve({ code: -1, spawnError: true, stdout: '', stderr: 'aborted' });
     }
     // DSH 给的 HOME 不是用户目录，读不到全局的 core.longpaths；worktree 路径更深，不开它会因 260 字符上限检出失败。
-    const child = execFile('git', ['-c', 'core.longpaths=true', '-C', dir, ...args], {
+    const env = plannerGit.getStore();
+    const child = execFile('git', ['-c', 'core.longpaths=true', ...(env ? plannerGitOptions : []), '-C', dir, ...args], {
+      env,
       timeout,
       maxBuffer: 256 * 1024 * 1024,
       windowsHide: true,
@@ -5842,7 +5854,7 @@ export async function ensureIntentBranch({ repo, convBranch, intentId, baseBranc
 // 使用 merge-tree --write-tree + commit-tree + 带旧值校验的 git update-ref；冲突时将现场留在任务槽位 jobPath。
 export async function mergeJobToIntent({
   repo, intentBranch, baseBranch = null, convPath = null, jobPath, jobBranch, jobId, jobBase,
-  sourceCommit = null,
+  sourceCommit = null, plannerBase = null,
   expectedCommit = undefined, requireExpectedCommit = false,
   jobLinks = [], scope = [], cwd = undefined, preservedUntracked = [], copyPaths, copyBaselines,
   signal,
@@ -5856,6 +5868,7 @@ export async function mergeJobToIntent({
     return { status: 'merge_error', message: `无法核验目的分支 ${intentBranch}：${intentCheck.error}` };
   }
   if (!intentCheck.exists) {
+    if (plannerBase) return { status: 'merge_error', message: '补交目的分支已删除。' };
     if (!intentBranch.startsWith('intent/')) {
       return { status: 'merge_error', message: `目的分支 ${intentBranch} 不存在` };
     }
@@ -5888,6 +5901,9 @@ export async function mergeJobToIntent({
   }
   const jobTip = jobRef.stdout.trim();
   const intentHead = (await git(repo, ['rev-parse', '--verify', intentRef])).trim();
+  if (plannerBase && intentHead !== plannerBase && intentHead !== expectedCommit) {
+    return { status: 'merge_error', message: '补交目的基线已变化。' };
+  }
   if (jobPath && rawExistsSync(jobPath)) {
     const prunedJob = await pruneStaleJunctions(repo, jobPath, jobLinks, {
       targetRefs: [jobTip, intentHead, 'HEAD', 'WORKTREE_HEAD'],
@@ -6004,7 +6020,8 @@ export async function mergeJobToIntent({
   // 实例卸载后，已经开始的并回停在动目的分支和任务槽位之前，由新实例重做。
   signal?.throwIfAborted();
   if (isAncestor) {
-    const upd = await retryOnBusy(() => gitRun(repo, ['update-ref', `refs/heads/${intentBranch}`, jobTip, intentHead]), signal);
+    const opts = plannerBase ? ['-c', 'core.hooksPath=/dev/null'] : [];
+    const upd = await retryOnBusy(() => gitRun(repo, [...opts, 'update-ref', `refs/heads/${intentBranch}`, jobTip, intentHead]), signal);
     if (upd.code !== 0) {
       return { status: 'blocked', reason: 'ref_update_failed', message: upd.stderr || upd.stdout.trim() };
     }

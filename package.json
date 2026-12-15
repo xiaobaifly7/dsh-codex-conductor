@@ -22,6 +22,7 @@
     "dispatch-gate.mjs",
     "guard.mjs",
     "workflow.mjs",
+    "planner-fallback.mjs",
     "runtime.mjs",
     "resume.mjs",
     "panel.mjs",
