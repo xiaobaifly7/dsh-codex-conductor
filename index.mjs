@@ -1463,7 +1463,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return result;
     });
   }
-  function claimGoalConfirmation(owner, goalId, items, event, candidates, acknowledge) {
+  function claimGoalConfirmation(owner, args, current, items, event, candidates, acknowledge) {
+    const { goal_id: goalId, revision } = args;
     const targets = JSON.stringify(items.map(itemId).sort());
     // bindReply 仍负责与 codex_review 互斥，目标和消费状态只认文件。
     const binding = event && bindReply(owner, event, 'goal', targets);
@@ -1477,27 +1478,41 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     });
     return updateGoalConfirmations(({ pending, confirmations }) => {
       const request = pending[owner];
-      // 回复属于发问时的目标，即使下一次工具调用已经切换到另一目标。
-      if (accepted && !Object.hasOwn(confirmations, id) && request?.targets === targets &&
-          id !== request.previous && (event.at ?? event.time) >= request.at) {
-        confirmations[id] = { session: owner, goal_id: request.goal_id, targets, status: 'bound' };
+      // 旧记录的 previous 是单个 ID。替换请求时保留所有已排除的回复。
+      const previous = new Set([].concat(request?.previous ?? []));
+      const fresh = request?.goal_id && id && !previous.has(id) && (event.at ?? event.time) > request.at;
+      if (id) previous.add(id);
+      const conflict = 'update_goal: 多个目标同时在等确认，请一次只问一个目标，并重新发起确认请求。';
+      if (request?.multiple && fresh) {
+        pending[owner] = { previous: [...previous] };
+        return { refusal: conflict };
+      }
+      // 回复只授权发问时的目标及版本。原生拒绝旧版本后，重试也不能换版本。
+      if (fresh && accepted && !Object.hasOwn(confirmations, id) && request.targets === targets && request.revision) {
+        confirmations[id] = { session: owner, goal_id: request.goal_id, revision: request.revision, targets, status: 'bound' };
         delete pending[owner];
       }
       const record = confirmations[id];
       if (!accepted || record?.status !== 'bound' || record.session !== owner ||
-          record.goal_id !== goalId || record.targets !== targets) {
-        pending[owner] = { goal_id: goalId, targets, at: Date.now(), previous: id };
-        return;
+          record.goal_id !== goalId || record.targets !== targets || !record.revision ||
+          (revision !== undefined && revision !== record.revision)) {
+        const requestedRevision = revision ?? (current?.id === goalId ? current.revision : undefined);
+        if (!Number.isSafeInteger(requestedRevision) || requestedRevision < 1) {
+          return { refusal: 'update_goal: 无法确定目标版本，请传入当前目标的 revision。' };
+        }
+        const multiple = request?.goal_id && !fresh && (request.multiple || request.goal_id !== goalId);
+        pending[owner] = { goal_id: goalId, revision: requestedRevision, targets, at: Date.now(), previous: [...previous], multiple };
+        return multiple ? { refusal: conflict } : {};
       }
       if (acknowledge) record.status = 'claimed';
-      return id;
+      return { id, revision: record.revision };
     });
   }
   function finishGoalConfirmation(id, success) {
     updateGoalConfirmations(({ confirmations }) => {
       const record = confirmations[id];
       if (record?.status !== 'claimed') throw new Error('找不到已占用的目标确认');
-      if (success) confirmations[id] = { goal_id: record.goal_id, status: 'consumed' };
+      if (success) confirmations[id] = { goal_id: record.goal_id, revision: record.revision, status: 'consumed' };
       else record.status = 'bound';
     });
   }
@@ -13867,11 +13882,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         goal.completion = { session: owner, open_count: items.length, job_ids: jobIds,
           acknowledged_by: cfg.plannerAnswers ? 'planner' : 'user' };
         if (!cfg.plannerAnswers) {
-          if (nativeArgs.goal_id === undefined) {
-            let current;
+          let current;
+          if (nativeArgs.goal_id === undefined || nativeArgs.revision === undefined) {
             try { current = ctx.get?.('goals')?.get?.(exec.agent); } catch {}
-            nativeArgs.goal_id = current?.id;
-            nativeArgs.revision ??= current?.revision;
+            if (nativeArgs.goal_id === undefined) nativeArgs.goal_id = current?.id;
           }
           const goalId = nativeArgs.goal_id;
           if (typeof goalId !== 'string' || !goalId || goalId.trim() !== goalId) {
@@ -13880,7 +13894,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const event = decisionReply(exec.agent.session?.log ?? [], { finished_at: Math.max(...items.map(item => item.at)) }, owner);
           goal.completion.goal_id = goalId;
           try {
-            goal.completion.confirmation_id = claimGoalConfirmation(owner, goalId, items, event, candidates, acknowledge_open_items === true);
+            const claim = claimGoalConfirmation(owner, nativeArgs, current, items, event, candidates, acknowledge_open_items === true);
+            if (claim.refusal) return goalError(claim.refusal);
+            goal.completion.confirmation_id = claim.id;
+            nativeArgs.revision = claim.revision;
           } catch (error) {
             return goalError(`update_goal: 无法读写目标确认状态，已拒绝本次调用：${errorText(error)}`);
           }
