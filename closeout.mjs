@@ -114,14 +114,16 @@ function decisionClauses(line, jobId, candidates) {
 }
 
 // 数量和前后顺序只取自本轮原报告中待决定的验收项，不能从规划端提交的 review 推断。
-export function userDecisions(jobId, reply, candidates = [], indexes = []) {
+export function userDecisions(jobId, reply, candidates = [], indexes = [], focusJobId) {
   const decisions = new Map();
   if (!reply || /(?:^|[\n，,。；;])\s*(?:取消|撤销|收回)(?:全部|之前的)?(?:确认|决定|接受)?\s*(?:$|[\n，,。；;])/u.test(reply)) return decisions;
   const record = (key, value) => {
     if (decisions.has(key) && decisions.get(key) !== value) decisions.set(key, 'conflict');
     else decisions.set(key, value);
   };
-  let target = candidates.length === 1 ? candidates[0].job_id : undefined;
+  let target;
+  if (candidates.length === 1) target = candidates[0].job_id;
+  else if (candidates.length > 1) target = focusJobId;
   for (const line of reply.split(/[\n。；;]/u)) {
     for (const part of decisionClauses(line, jobId, candidates)) {
       const text = part.replace(/^(?:但是?|不过)/u, '').replace(/[.!！]$/u, '');

@@ -242,6 +242,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   ])).digest('hex');
   // 每个会话只保留最近一条回复的用途及确认对象，防止剩余任务减少后重新解释原话。
   const decisionBindings = store.decisionBindings ??= new Map();
+  const decisionFocus = store.decisionFocus ??= new Map();
   function bindReply(owner, event, purpose, targets) {
     const identity = createHash('sha256').update(JSON.stringify([event.data.id, event.seq, event.at ?? event.time, messageText(event)])).digest('hex');
     let binding = decisionBindings.get(owner);
@@ -287,7 +288,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const snapshot = decisionSnapshot(source);
     if (!binding.jobs.has(source.job_id)) binding.jobs.set(source.job_id, snapshot);
     if (binding.jobs.get(source.job_id) !== snapshot) return empty;
-    return { decisions: userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes), candidates };
+    // 只有最近一次复核要求确认的原单能用此后的未点名回复，目标账本逐单确认时不使用聚焦。
+    const focus = decisionFocus.get(owner);
+    const replyAt = event.at ?? event.time;
+    const focusJobId = focus && focus.job_id === source.job_id && Number.isFinite(replyAt) && replyAt >= focus.at
+      ? source.job_id : undefined;
+    return { decisions: userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes, focusJobId), candidates };
   }
   const confirmedDeviations = (deviations, decisions) => (deviations ?? []).every(
     item => decisions.get(`${item.kind}:${item.index}`) === 'open');
@@ -6731,6 +6737,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const details = pending.map(item => `${item.kind === 'reported' ? '报告偏差' : '范围外改动'}第 ${item.index} 项「${item.text}」`);
         const message = `原会话尚未收到作业结束后的用户确认，未写入核验记录。任务「${decisionTitle(source)}」` +
           (details.length ? `待确认${details.join('、')}` : '仍有未满足项待确认') + `。${confirmationHint(candidates)}`;
+        decisionFocus.set(owner, { job_id: source.job_id, at: Date.now() });
         throw new Error(cfg.actionableReceipts ? reviewRejection(job_id, source, { ...prepared, problems: [...prepared.problems, message] }, { owner, recent: recentRejections })
           : `codex_review: ${message}`);
       }
