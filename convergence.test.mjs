@@ -300,7 +300,11 @@ test('turning off convergence, historical gaps and verification reuse preserves 
   const writerQuery = ([argv]) => argv[0] === 'list' && !argv.includes('--owner') && argv.includes('--status');
   // 核验前查写单一次，可写续接派出前查运行中的核验一次。
   assert.equal(actual.filter(writerQuery).length, 2);
-  const baselineTrace = actual.filter(call => !writerQuery(call));
+  // 关闭收尾查询时，续作只有子单和线程查询，needs_changes 只有原单状态。各补一次跨线程返工历史。
+  const traceWithRework = actual.filter(call => !writerQuery(call));
+  const reworkQuery = ([argv]) => argv.includes('--rework-for');
+  assert.deepEqual(traceWithRework.filter(reworkQuery).map(([argv]) => argv[argv.indexOf('--rework-for') + 1]), ['source', 'source']);
+  const baselineTrace = traceWithRework.filter(call => !reworkQuery(call));
   // 核验 needs_changes 原单后的只读查询属于 reviewSkeleton 刷新，不受这三个功能开关影响。
   const beforeReceipt = baselineTrace.slice(0, baselineTrace.findLastIndex(([argv]) => argv[0] === 'start') + 1);
   const baselineEntry = process.env.CONDUCTOR_BASELINE_ENTRY;
@@ -308,9 +312,9 @@ test('turning off convergence, historical gaps and verification reuse preserves 
     const baseline = await import(pathToFileURL(baselineEntry));
     assert.deepEqual(beforeReceipt, await trace(baseline.apply, {}));
   }
-  assert.deepEqual(baselineTrace.map(([argv]) => argv[0]), [
-    'repeat-guard', 'start', 'status', 'list', 'list', 'repeat-guard', 'start',
-    'status', 'review', 'status', 'list', 'repeat-guard', 'start',
+  assert.deepEqual(traceWithRework.map(call => reworkQuery(call) ? `${call[0][0]} --rework-for` : call[0][0]), [
+    'repeat-guard', 'start', 'status', 'list', 'list', 'repeat-guard', 'list --rework-for', 'start',
+    'status', 'list --rework-for', 'review', 'status', 'list', 'repeat-guard', 'start',
     'list', 'list', 'status', 'status', 'status',
   ]);
   assert.ok(actual.every(([argv]) => !argv.includes('--task-key')));

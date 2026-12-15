@@ -1014,6 +1014,189 @@ test('a verified closeout looks up the sample verdict and the criterion support 
   assert.equal(most, 2);
 });
 
+function reworkHistory(rounds, severity, config = {}) {
+  const records = [];
+  let source, check;
+  for (let i = 0; i <= rounds; i++) {
+    const parent = source?.job_id;
+    source = { ...sourceJob(), job_id: i === rounds ? 'SOURCE-1' : `R${i}`, thread_id: undefined,
+      execution_status: 'completed', started_at: 10 * i + 1, finished_at: 10 * i + 2, verification_status: 'unreviewed' };
+    if (i === 1) source.context.supersedes_job_id = parent;
+    else if (i === 2) source.context.planner_parent_job_id = parent;
+    else if (parent) source.parent_job_id = parent;
+    check = { job_id: `CHECK-${i}`, status: 'completed', execution_status: 'completed', report_status: 'valid',
+      started_at: 10 * i + 3, finished_at: 10 * i + 4,
+      context: { owner: exec.agent.id, acceptance, write: false, verification_of: source.job_id }, structured: report() };
+    const row = check.structured.criteria[0];
+    row.status = 'not_met';
+    row.evidence = '重算只有 224 次';
+    if (i === rounds && severity) row.severity = severity;
+    records.push(source, check);
+  }
+  const others = Object.fromEntries(records.map(job => [job.job_id, job]));
+  const fixture = harness({ source, others, running: true,
+    config: { closeoutGuard: false, convergenceGuard: false, ...config },
+    listed(argv) {
+      const filter = key => argv[argv.indexOf(key) + 1];
+      const jobs = records.filter(job => (!argv.includes('--parent-job') || job.parent_job_id === filter('--parent-job')) &&
+        (!argv.includes('--verification-of') || job.context.verification_of === filter('--verification-of')) &&
+        !argv.includes('--status')).reverse();
+      return { jobs, total: jobs.length };
+    } });
+  const caller = { agent: { ...exec.agent, session: { ...exec.agent.session, log: [] } } };
+  const reply = (text, time, source = { kind: 'user', principal: { kind: 'owner' } }) =>
+    caller.agent.session.log.push({ type: 'user/message', time, data: { source, content: [{ type: 'text', text }] } });
+  const review = () => fixture.tools.codex_review.execute({ job_id: source.job_id, status: 'needs_changes',
+    criteria: acceptance.map((_, i) => ({ index: i + 1, status: i ? 'met' : 'not_met', evidence: '复查报告数字和出处' })) }, caller);
+  const resume = () => fixture.tools.codex_continue.execute({ job_id: source.job_id, resolution: '按核对结果修正报告' }, caller);
+  return { ...fixture, source, check, records, others, caller, review, resume, reply };
+}
+
+test('severity: minor passes, mixed fails, missing severity remains substantive', async () => {
+  const { withReport, render } = await import('./receipts.mjs');
+  const { check } = reworkHistory(0, 'minor');
+  const receipt = () => {
+    const value = withReport(check);
+    assert.equal(value.report_status, 'valid');
+    return render({ ...value, next: nextStep(value) })[0].text;
+  };
+  check.structured.criteria[0].evidence = '证据表多三列';
+  assert.match(receipt(), /通过（附小问题）[\s\S]*小问题[\s\S]*证据表多三列[\s\S]*按通过结案/);
+  assert.equal(withReport(check).blocking.state, 'clear');
+  const second = check.structured.criteria[1];
+  Object.assign(second, { status: 'not_met', severity: 'substantive', evidence: '实测仍有四处缺口' });
+  assert.match(receipt(), /不通过[\s\S]*实质问题[\s\S]*实测仍有四处缺口[\s\S]*小问题[\s\S]*证据表多三列/);
+  delete second.severity;
+  assert.match(receipt(), /不通过[\s\S]*实质问题[\s\S]*实测仍有四处缺口/);
+  second.status = 'blocked';
+  assert.doesNotMatch(receipt(), /按通过结案/);
+  assert.equal(withReport(check).blocking.state, 'unclassified');
+});
+
+test('severity: legacy receipt keeps original rows and needs_fix', async () => {
+  const { withReport, render } = await import('./receipts.mjs');
+  const { check } = reworkHistory(0);
+  const value = withReport(check);
+  assert.equal(value.report_status, 'valid');
+  assert.equal(value.blocking.state, 'needs_fix');
+  assert.deepEqual(value.report, check.structured);
+  const text = render(value)[0].text;
+  assert.match(text, /completed · 1 met \/ 1 not_met · 待关注/);
+  assert.match(text, /✗ 1\. 核对原任务书及产物 —— 重算只有 224 次\n✓ 2\./);
+  assert.doesNotMatch(text, /附小问题|实质问题/);
+});
+
+test('severity: latest minor stops review, continue and replacement until an owner message', async () => {
+  const h = reworkHistory(0, 'minor');
+  h.records.push({ ...structuredClone(h.check), job_id: 'OLDER', finished_at: 3,
+    structured: { ...report(), criteria: [{ criterion: '数字', status: 'not_met', evidence: '错误' }] } });
+  h.check.structured.criteria[0].evidence = '证据表多三列';
+  const denied = /没有实质问题.*按通过结案.*回执.*不要返工/;
+  await assert.rejects(h.review(), denied);
+  await assert.rejects(h.resume(), denied);
+  await assert.rejects(h.tools.codex_run.execute({ task: h.source.context.task, acceptance, write: true,
+    scope: ['docs'], supersedes_job_id: h.source.job_id }, h.caller), denied);
+  h.reply('请修改报告', 3900);
+  h.reply('请修改报告', 4900, { kind: 'user', via: 'bark-ring-night' });
+  await assert.rejects(h.review(), denied);
+  h.reply('现在进度如何？', 5000);
+  h.reply('继续', 6000, { kind: 'plugin:dsh-client-auto-continue' });
+  assert.equal((await h.review()).verification_status, 'needs_changes');
+  assert.ok((await h.resume()).job_id);
+});
+
+test('severity: clean and blocked checks keep the original review behavior', async () => {
+  const h = reworkHistory(0, 'substantive');
+  h.check.structured = report();
+  assert.equal((await h.review()).verification_status, 'needs_changes');
+  h.check.structured.criteria[0].status = 'blocked';
+  assert.equal((await h.review()).verification_status, 'needs_changes');
+});
+
+test('rework: unavailable history or unreadable check warns and falls back to ordinary review', async () => {
+  const source = { ...sourceJob(), started_at: 1, finished_at: 2 };
+  const target = { job_id: 'V', execution_status: 'completed', finished_at: 3,
+    context: { owner: exec.agent.id, verification_of: source.job_id } };
+  for (const response of [{ error_kind: 'bridge_error' }, { jobs: [target] }]) {
+    const h = harness({ source, listed: () => response });
+    const criteria = acceptance.map((_, i) => ({ index: i + 1, status: 'not_met', evidence: '检查有缺口' }));
+    const result = await h.tools.codex_review.execute({ job_id: source.job_id, status: 'needs_changes', criteria }, exec);
+    assert.equal(result.verification_status, 'needs_changes');
+    assert.equal(h.calls.filter(({ argv }) => argv[0] === 'list').length, 1);
+    assert.equal(h.calls.filter(({ argv }) => argv[0] === 'status').length, 1);
+    assert.ok(h.warnings.some(line => line.includes('返工')));
+  }
+});
+
+test('severity: minor sample and measured row support verified closeout with receipt notes', async () => {
+  const source = { ...sourceJob(), started_at: 10, finished_at: 20 };
+  source.context.must_verify = [1];
+  const h = harness({ source, verificationResult: { execution_status: 'completed', started_at: 21, finished_at: 23,
+    get structured() {
+      const value = report(h.payload().context.acceptance);
+      for (const row of value.criteria.filter((c, i) => i === 0 || c.criterion.startsWith('每条写明核对的结论'))) {
+        Object.assign(row, { status: 'not_met', severity: 'minor', evidence: '行号有误，已另行逐字核实' });
+      }
+      return value;
+    } } });
+  const result = await h.verify();
+  assert.match(result.next, /通过（附小问题）/);
+  assert.doesNotMatch(result.next, /needs_changes|误判依据/);
+  const criteria = acceptance.map((_, i) => ({ index: i + 1, status: 'met', evidence: '独立实测结果与验收要求相符' }));
+  await h.tools.codex_review.execute({ job_id: source.job_id, status: 'verified', criteria }, exec);
+  assert.match(JSON.parse(h.calls.find(call => call.argv[0] === 'review').stdin).notes, /小问题.*行号有误/);
+});
+
+test('rework: fourth round stops across supersedes, planner child and continue, only owner can renew', async () => {
+  const h = reworkHistory(3, 'substantive');
+  const denied = /已返工 3 轮[\s\S]*重算只有 224 次[\s\S]*继续返工、接受偏差结案还是放弃/;
+  await assert.rejects(h.review(), denied);
+  await assert.rejects(h.resume(), denied);
+  await assert.rejects(h.tools.codex_run.execute({ task: h.source.context.task, acceptance, write: true,
+    scope: ['docs'], supersedes_job_id: h.source.job_id }, h.caller), denied);
+  for (const source of [{ kind: 'user', via: 'bark-ring-night' }, { kind: 'plugin:dsh-client-auto-continue' },
+    { kind: 'user', principal: { kind: 'owner' }, rpcId: 'resume-1' }, { kind: 'user-question-reply' }]) {
+    h.reply('请继续返工', 35000, source);
+    await assert.rejects(h.review(), denied);
+  }
+  h.reply('Harness 已重启，接着上次中断的地方继续。', 36000);
+  await assert.rejects(h.review(), denied);
+  h.reply('继续', 37000);
+  await assert.rejects(h.review(), denied);
+  h.reply('收到', 38000);
+  assert.equal((await h.review()).verification_status, 'needs_changes');
+  assert.ok((await h.resume()).job_id);
+});
+
+test('rework: continue reuses the closeout list and counts pre-upgrade checks from runner summaries', async () => {
+  const h = reworkHistory(3, 'substantive', { closeoutGuard: true });
+  h.source.verification_status = 'needs_changes';
+  for (const row of h.records) {
+    if (!row.context.verification_of || row === h.check) continue;
+    delete row.structured;
+    row.criteria_counts = { met: 1, not_met: 1, blocked: 0 };
+  }
+  await assert.rejects(h.resume(), /已返工 3 轮/);
+  assert.equal(h.calls.filter(call => call.argv.includes('--started-between')).length, 1);
+  assert.equal(h.calls.filter(call => call.argv.includes('--rework-for')).length, 0);
+});
+
+test('rework: renewal grants exactly one more window and owner new work costs no round', async () => {
+  const full = reworkHistory(7, 'substantive');
+  full.reply('收到', 35000);
+  await assert.rejects(full.review(), /已返工 6 轮/);
+  const open = reworkHistory(6, 'substantive');
+  open.reply('收到', 35000);
+  assert.equal((await open.review()).verification_status, 'needs_changes');
+  const user = reworkHistory(3, 'substantive');
+  user.reply('收到', 15000);
+  assert.equal((await user.review()).verification_status, 'needs_changes');
+  const custom = reworkHistory(1, 'substantive', { maxReworkRounds: 1 });
+  custom.others.R0.verification_status = 'needs_changes';
+  custom.others['CHECK-0'].status = custom.others['CHECK-0'].execution_status = 'failed';
+  await assert.rejects(custom.review(), /已返工 1 轮/);
+});
+
 test('a verified closeout must answer a verification whose sample verdict is not_met', async () => {
   const source = { ...sourceJob(), started_at: 10, finished_at: 20 };
   let h;

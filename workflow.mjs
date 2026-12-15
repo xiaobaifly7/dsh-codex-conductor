@@ -1,4 +1,5 @@
 const { normalizedTaskIdentity } = await import(new URL(`./task-lint.mjs${new URL(import.meta.url).search}`, import.meta.url));
+const { CLOSED, infraFailed } = await import(new URL(`./closeout.mjs${new URL(import.meta.url).search}`, import.meta.url));
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
@@ -24,7 +25,9 @@ export function validReport(report) {
     (!Object.hasOwn(report, 'items_obtained') || report.items_obtained === null || (Number.isInteger(report.items_obtained) && report.items_obtained >= 0)) &&
     typeof report.summary === 'string' && ['files_changed', 'deviations', 'unresolved'].every((key) => strings(report[key])) &&
     Array.isArray(report.criteria) && report.criteria.every((item) => object(item) &&
-      Object.keys(item).length === 3 && typeof item.criterion === 'string' && typeof item.evidence === 'string' &&
+      Object.keys(item).length === (Object.hasOwn(item, 'severity') ? 4 : 3) &&
+      (!Object.hasOwn(item, 'severity') || (item.status === 'not_met' && ['minor', 'substantive'].includes(item.severity))) &&
+      typeof item.criterion === 'string' && typeof item.evidence === 'string' &&
       ['met', 'not_met', 'blocked'].includes(item.status)) &&
     (!Object.hasOwn(report, 'blockers') || validBlockers(report.blockers));
 }
@@ -33,6 +36,85 @@ const reportOf = (value) => Object.hasOwn(value, 'report') ? value.report : valu
 const executionOf = (value) => ['bridge_error', 'unknown_job', 'invalid_record'].includes(value.error_kind)
   ? 'unknown' : value.execution_status ?? value.status;
 const verificationOf = (value) => value.verification_status ?? value.verification?.status;
+
+export const minorIssue = row => row?.status === 'not_met' && row.severity === 'minor';
+export const substantiveIssue = row => row?.status === 'not_met' && row.severity !== 'minor';
+
+export function verificationFindings(value) {
+  if (!value?.context?.verification_of || executionOf(value) !== 'completed' || value.error_kind ||
+      ['invalid', 'missing'].includes(value.report_status)) return;
+  const report = reportOf(value);
+  if (!validReport(report) || !report.criteria.length) return;
+  const substantive = [], minor = [];
+  report.criteria.forEach((row, i) => {
+    if (row.status === 'not_met') (minorIssue(row) ? minor : substantive).push({ index: i + 1, ...row });
+  });
+  const blocked = report.criteria.some(row => row.status === 'blocked') || Boolean(report.blockers?.length);
+  const graded = report.criteria.some(row => row.severity);
+  const verdict = substantive.length ? '不通过' : blocked ? '受阻' : minor.length ? '通过（附小问题）' : '通过';
+  return { substantive, minor, blocked, graded, verdict };
+}
+
+// runner 列表把 routing 展平到 context，详情保留原层级。旧 resume 只有线程号。
+export function reworkRounds(source, jobs, ownerTimes = [], maxReworkRounds = 3) {
+  const records = new Map(jobs.map(job => [job.job_id, job]));
+  if (!records.has(source.job_id)) records.set(source.job_id, source);
+  const checks = new Map();
+  const chains = new Map();
+  const threads = new Map();
+  const parents = new Map();
+  for (const job of [...records.values()].sort((a, b) => a.started_at - b.started_at)) {
+    const context = job.context ?? {};
+    if (context.verification_of) {
+      if (executionOf(job) === 'completed' && !job.error_kind && !['invalid', 'missing'].includes(job.report_status)) {
+        if (!checks.has(context.verification_of)) checks.set(context.verification_of, []);
+        checks.get(context.verification_of).push(job);
+      }
+      continue;
+    }
+    const route = context.routing ?? context;
+    const thread = job.thread_id ?? job.conversation_id;
+    const id = route.planner_parent_job_id ?? route.supersedes_job_id ?? context.fallback_of ??
+      job.parent_job_id ?? context.continuation?.parent_job_id ?? route.parent_job_id ?? threads.get(thread);
+    const parent = route.speculative_on?.includes(id) ? undefined : records.get(id);
+    const chain = chains.get(parent?.job_id) ?? [];
+    chains.set(job.job_id, chain);
+    if (thread) threads.set(thread, job.job_id);
+    // 基础设施失败没开工，接替单沿用该轮的返工原因。
+    const cause = infraFailed(parent) ? parents.get(id) : parent;
+    parents.set(job.job_id, cause);
+    if (cause && !infraFailed(job) && (!context.fallback_of || infraFailed(parent))) chain.push({ cause, job });
+  }
+
+  let total = 0;
+  let rounds = 0;
+  let lastStart = 0;
+  const chain = chains.get(source.job_id);
+  for (const { cause, job } of chain) {
+    const start = job.started_at;
+    const after = Math.max(cause.started_at, lastStart) * 1000;
+    lastStart = start;
+    // 本人发言只免紧接的一轮。已满额时，之后的自动返工另起一个完整窗口。
+    if (ownerTimes.some(at => at > after && at <= start * 1000)) {
+      if (rounds >= maxReworkRounds) rounds = 0;
+      continue;
+    }
+    // 只用派单前已有的核验和复核，事后补验不追记为返工。
+    const check = checks.get(cause.job_id)?.filter(item => item.finished_at <= start)
+      .sort((a, b) => b.finished_at - a.finished_at)[0];
+    const status = cause.review_timeline?.findLast(entry => entry.time <= start)?.status ??
+      ((cause.verification?.time ?? cause.finished_at) <= start ? verificationOf(cause) : undefined);
+    if (CLOSED.includes(status)) continue;
+    const criteria = check && reportOf(check)?.criteria;
+    const failed = criteria ? criteria.some(substantiveIssue)
+      : check?.criteria_counts?.not_met > (check?.minor_count ?? 0);
+    if (!failed && status !== 'needs_changes') continue;
+    total++;
+    rounds++;
+  }
+  if (rounds >= maxReworkRounds && ownerTimes.some(at => at > lastStart * 1000)) rounds = 0;
+  return { rounds, total };
+}
 
 // 汇报条数和验收标准一致、编号也对得上时按位置对应（Codex 几乎总会改写条目）：逐条汇报显示验收标准原文，防兜圈按位置比条目。
 // 编号认 1. / 1) / 1、 / 1: / 第1条，NFKC 先把全角数字和标点换成半角
@@ -249,7 +331,9 @@ export function blockingState(value) {
   if (active.some((blocker) => blocker.kind === 'environment')) return result('waiting_environment', 'wait_condition');
   if (active.length || status === 'needs_changes') return result('needs_fix', 'resume_fix');
   if (report.criteria.some((item) => item.status === 'blocked')) return result('unclassified', 'inspect_report');
-  if (report.criteria.some((item) => item.status === 'not_met')) return result('needs_fix', 'resume_fix');
+  if (report.criteria.some(item => item.status === 'not_met' && !(value.context?.verification_of && minorIssue(item)))) {
+    return result('needs_fix', 'resume_fix');
+  }
   if (executionOf(value) !== 'completed' || report.unresolved.length ||
       (Array.isArray(value.context?.acceptance) && report.criteria.length !== value.context.acceptance.length)) {
     return result('unclassified', 'inspect_report');
@@ -280,7 +364,7 @@ export function continuationDecisions(ids, continuation, reply) {
   return { planner, ambiguous };
 }
 
-export function prepareContinuation(value, { answers = [], resolution = '' } = {}, owner, plannerDecides = false) {
+export function prepareContinuation(value, { answers = [], resolution = '' } = {}, owner, plannerDecides = false, reworkAllowed = false) {
   value = object(value) ? value : {};
   const blocking = blockingState(value);
   const refuse = (next, remaining_questions = blocking.questions) => ({ ready: false, blocking, next, remaining_questions });
@@ -334,7 +418,7 @@ export function prepareContinuation(value, { answers = [], resolution = '' } = {
     return refuse('环境条件仍需提供非空 resolution，说明条件已满足的具体证据。', []);
   }
   if (!lost && blocking.state === 'unclassified' && !nonempty(resolution)) return refuse('旧报告仍有待核对事项；先查清原因，对照原任务范围区分真实缺口与已说明的验证边界，并用 resolution 说明处理依据。仅验证边界应先独立核验，不因此启动修正任务。', []);
-  if (blocking.next_action === 'verify') return refuse('原任务自报已满足验收，先独立核验；未发现差距时不启动修正任务。', []);
+  if (blocking.next_action === 'verify' && !reworkAllowed) return refuse('原任务自报已满足验收，先独立核验；未发现差距时不启动修正任务。', []);
   const options = value.task_options ?? {};
   const scope = value.scope_paths ?? value.scope;
   if (!object(options) || (scope != null && (!strings(scope) || scope.length > 50 || !scope.every(nonempty))) ||

@@ -4002,7 +4002,7 @@ test('the planner prompt file starts as a template and is injected as a system p
   assert.match(workflow, /同一步用 wait_seconds: 0 派出已就绪的独立任务/);
   assert.match(workflow, /不要拆得过碎/);
   assert.match(workflow, /不等核验结束就推进.*只读上一单的产物.*同一步派出.*要改上一单的产物文件时，等核验结束再派.*最多叠 2 层/);
-  assert.match(workflow, /核验判 not_met 或记 needs_changes 时，先用 codex_continue 返工原单.*upstream:原单任务号: 理由/);
+  assert.match(workflow, /not_met 只有 minor 时按通过结案.*substantive.*达到返工上限时停下让用户决定.*codex_continue 续接原单.*upstream:原单任务号: 理由/);
   assert.match(workflow, /向用户报告完成前，所需核验必须通过并用 codex_review 记录/);
   assert.match(workflow, /job_ids: \["J2", "J3"\].*等任意一单完成/);
   assert.match(workflow, /用户叫停后不靠通知自动续跑/);
