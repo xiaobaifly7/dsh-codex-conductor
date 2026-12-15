@@ -6494,7 +6494,8 @@ def out_of_scope_paths(value):
 def minor_verification_issue(value, criterion):
     context = value.get("context")
     return (criterion.get("status") == "not_met" and criterion.get("severity") == "minor" and
-            isinstance(context, dict) and bool(context.get("verification_of")))
+            isinstance(context, dict) and bool(context.get("verification_of")) and
+            not (context.get("routing") or {}).get("planner_verify_parent"))
 
 
 def review_summary(value):
@@ -7345,7 +7346,7 @@ def save_listing(job_id, signature, value, details):
                 os.unlink(tmp)
 
 
-def matching_jobs(args, *, page_dates=None):
+def matching_jobs(args, *, page_dates=None, unreadable=None):
     scope_conflicts = getattr(args, "scope_conflicts", False)
     started_between = getattr(args, "started_between", None)
     needs_attention = args.needs_attention or scope_conflicts
@@ -7432,6 +7433,10 @@ def matching_jobs(args, *, page_dates=None):
                 value = {**task, **(result if result is not None else {})}
                 record = {"task": task, "result": result}
             except (OSError, ValueError, TypeError):
+                # The owner prefilter already excluded other sessions. Losing a result here
+                # could make an earlier verification look like the latest one.
+                if unreadable is not None:
+                    unreadable.append(job_dir.name)
                 value, record = {}, None
             if not matches_metadata(value, job_dir.name):
                 continue
@@ -7446,6 +7451,8 @@ def matching_jobs(args, *, page_dates=None):
                 except (OSError, ValueError, TypeError):
                     record = None
                     value = job_status(job_dir.name, lost_after=getattr(args, "lost_after", LOST_AFTER))
+                    if unreadable is not None and value.get("error_kind") == "invalid_record":
+                        unreadable.append(job_dir.name)
                     value["_details"] = dict(value)
                     if not matches_metadata(value, job_dir.name):
                         continue
@@ -7510,11 +7517,13 @@ def verification_scan_row(job):
 
 def list_jobs(args):
     requested = slice(args.offset, args.offset + args.limit)
+    target = getattr(args, "rework_for", None)
+    unreadable = [] if args.owner and (target or getattr(args, "started_between", None)) else None
     filters = ("cwd", "owner", "status", "job_id", "thread_id", "parent_job", "needs_attention",
                "scope_conflicts", "started_between", "verification_of", "task_key")
     if any(getattr(args, key, None) for key in filters):
-        jobs = matching_jobs(args)
-        if target := getattr(args, "rework_for", None):
+        jobs = matching_jobs(args, unreadable=unreadable)
+        if target:
             # One owner-scoped scan, including pre-upgrade rounds. Only the target needs the report text.
             history = []
             for job in jobs:
@@ -7522,7 +7531,8 @@ def list_jobs(args):
                 context = detail.get("context") or {}
                 route = context.get("routing") or {}
                 row = verification_scan_row(detail)
-                for key in ("criteria_counts", "minor_count", "error_kind", "infra_failure", "conversation_id", "review_timeline"):
+                for key in ("criteria_counts", "minor_count", "error_kind", "infra_failure", "attempts",
+                            "conversation_id", "review_timeline"):
                     if key in detail:
                         row[key] = detail[key]
                 if detail.get("verification"):
@@ -7535,7 +7545,7 @@ def list_jobs(args):
                 if context.get("verification_of") == target:
                     row["structured"] = detail.get("structured")
                 history.append(row)
-            return {"status": "completed", "jobs": history, "total": len(history), "eof": True}
+            return {"status": "completed", "jobs": history, "total": len(history), "eof": not unreadable}
         total = len(jobs)
         page = jobs[requested]
     else:
@@ -7583,7 +7593,7 @@ def list_jobs(args):
              **product_listing(j.get("files_changed") or []),
              **({"final_message_repaired": j["final_message_repaired"]} if j.get("final_message_repaired") else {}),
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
-             **{k: j[k] for k in ("minor_count", "review_timeline", "conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",
+             **{k: j[k] for k in ("minor_count", "review_timeline", "conversation_id", "fallback_safe", "infra_failure", "attempts", "diff_status", "diff_files", "rolled_back_at",
                                   "refusal_scope", "turn_completed", "commands_run",
                                   "cleanup_pending", "cleanup_checked_at", "cleanup_confirmed_at", "cleanup_method", "cleanup_diagnostic",
                                   "verification_version", "verification_scope", "verification_version_reason", "files_changed_total",
@@ -7595,7 +7605,7 @@ def list_jobs(args):
     if predispatch is not None:
         page[0]["predispatch"] = predispatch
     listing = {"status": "completed", "jobs": page, "total": total, "offset": args.offset, "limit": args.limit,
-               "next_offset": next_offset if next_offset < total else None, "eof": next_offset >= total}
+               "next_offset": next_offset if next_offset < total else None, "eof": next_offset >= total and not unreadable}
     # Owner filtering already fetched the metadata. Only signal a longer approval history when needed.
     if args.owner and next_offset < total and any(
             (job.get("_details") or job).get("error_kind") == "model_refused" or

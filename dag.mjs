@@ -444,7 +444,7 @@ export function isVerifyJobCleanPass(verifyJob, sourceJob, { hasActiveAutoResolv
   if (!Array.isArray(vReport.criteria) || vReport.criteria.length === 0) {
     return { ok: false, verifyClean: false, reason: 'verify_empty_criteria' };
   }
-  const badRow = vReport.criteria.find(item => item.status !== 'met' && !minorIssue(item));
+  const badRow = vReport.criteria.find(item => item.status !== 'met' && !minorIssue(item, verifyJob));
   if (badRow) {
     return { ok: false, verifyClean: false, reason: `verify_criterion_${badRow.status ?? 'unknown'}` };
   }

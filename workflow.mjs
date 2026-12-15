@@ -37,17 +37,19 @@ const executionOf = (value) => ['bridge_error', 'unknown_job', 'invalid_record']
   ? 'unknown' : value.execution_status ?? value.status;
 const verificationOf = (value) => value.verification_status ?? value.verification?.status;
 
-export const minorIssue = row => row?.status === 'not_met' && row.severity === 'minor';
+export const minorIssue = (row, check) => row?.status === 'not_met' && row.severity === 'minor' &&
+  !check?.context?.routing?.planner_verify_parent;
 export const substantiveIssue = row => row?.status === 'not_met' && row.severity !== 'minor';
 
 export function verificationFindings(value) {
-  if (!value?.context?.verification_of || executionOf(value) !== 'completed' || value.error_kind ||
+  if (!value?.context?.verification_of || value.context.routing?.planner_verify_parent ||
+      executionOf(value) !== 'completed' || value.error_kind ||
       ['invalid', 'missing'].includes(value.report_status)) return;
   const report = reportOf(value);
   if (!validReport(report) || !report.criteria.length) return;
   const substantive = [], minor = [];
   report.criteria.forEach((row, i) => {
-    if (row.status === 'not_met') (minorIssue(row) ? minor : substantive).push({ index: i + 1, ...row });
+    if (row.status === 'not_met') (minorIssue(row, value) ? minor : substantive).push({ index: i + 1, ...row });
   });
   const blocked = report.criteria.some(row => row.status === 'blocked') || Boolean(report.blockers?.length);
   const graded = report.criteria.some(row => row.severity);
@@ -55,10 +57,17 @@ export function verificationFindings(value) {
   return { substantive, minor, blocked, graded, verdict };
 }
 
-// runner 列表把 routing 展平到 context，详情保留原层级。旧 resume 只有线程号。
+// runner 列表把 routing 展平到 context，详情保留原层级。
+function reworkParentId(job) {
+  const context = job.context ?? {};
+  const route = context.routing ?? context;
+  return route.planner_parent_job_id ?? route.supersedes_job_id ?? context.fallback_of ??
+    job.parent_job_id ?? context.continuation?.parent_job_id ?? route.parent_job_id;
+}
+
 export function reworkRounds(source, jobs, ownerTimes = [], maxReworkRounds = 3) {
   const records = new Map(jobs.map(job => [job.job_id, job]));
-  if (!records.has(source.job_id)) records.set(source.job_id, source);
+  const unstarted = job => infraFailed(job) || job?.attempts === 0;
   const checks = new Map();
   const chains = new Map();
   const threads = new Map();
@@ -74,22 +83,26 @@ export function reworkRounds(source, jobs, ownerTimes = [], maxReworkRounds = 3)
     }
     const route = context.routing ?? context;
     const thread = job.thread_id ?? job.conversation_id;
-    const id = route.planner_parent_job_id ?? route.supersedes_job_id ?? context.fallback_of ??
-      job.parent_job_id ?? context.continuation?.parent_job_id ?? route.parent_job_id ?? threads.get(thread);
-    const parent = route.speculative_on?.includes(id) ? undefined : records.get(id);
-    const chain = chains.get(parent?.job_id) ?? [];
-    chains.set(job.job_id, chain);
+    const sourceParent = job.job_id === source.job_id ? reworkParentId(source) : undefined;
+    const linked = reworkParentId(job) ?? sourceParent ?? threads.get(thread);
+    const id = route.speculative_on?.includes(linked) ? undefined : linked;
+    const parent = records.get(id);
+    const chain = id ? chains.get(id) : [];
     if (thread) threads.set(thread, job.job_id);
+    // 缺父节点时，整段后续记录都不能当成一条从零开始的完整链。
+    if (!chain) continue;
+    chains.set(job.job_id, chain);
     // 基础设施失败没开工，接替单沿用该轮的返工原因。
-    const cause = infraFailed(parent) ? parents.get(id) : parent;
+    const cause = unstarted(parent) ? parents.get(id) : parent;
     parents.set(job.job_id, cause);
-    if (cause && !infraFailed(job) && (!context.fallback_of || infraFailed(parent))) chain.push({ cause, job });
+    if (cause && !unstarted(job) && (!context.fallback_of || unstarted(parent))) chain.push({ cause, job });
   }
 
   let total = 0;
   let rounds = 0;
   let lastStart = 0;
   const chain = chains.get(source.job_id);
+  if (!chain) return;
   for (const { cause, job } of chain) {
     const start = job.started_at;
     const after = Math.max(cause.started_at, lastStart) * 1000;
@@ -331,7 +344,7 @@ export function blockingState(value) {
   if (active.some((blocker) => blocker.kind === 'environment')) return result('waiting_environment', 'wait_condition');
   if (active.length || status === 'needs_changes') return result('needs_fix', 'resume_fix');
   if (report.criteria.some((item) => item.status === 'blocked')) return result('unclassified', 'inspect_report');
-  if (report.criteria.some(item => item.status === 'not_met' && !(value.context?.verification_of && minorIssue(item)))) {
+  if (report.criteria.some(item => item.status === 'not_met' && !(value.context?.verification_of && minorIssue(item, value)))) {
     return result('needs_fix', 'resume_fix');
   }
   if (executionOf(value) !== 'completed' || report.unresolved.length ||
@@ -364,7 +377,7 @@ export function continuationDecisions(ids, continuation, reply) {
   return { planner, ambiguous };
 }
 
-export function prepareContinuation(value, { answers = [], resolution = '' } = {}, owner, plannerDecides = false, reworkAllowed = false) {
+export function prepareContinuation(value, { answers = [], resolution = '' } = {}, owner, plannerDecides = false) {
   value = object(value) ? value : {};
   const blocking = blockingState(value);
   const refuse = (next, remaining_questions = blocking.questions) => ({ ready: false, blocking, next, remaining_questions });
@@ -418,7 +431,7 @@ export function prepareContinuation(value, { answers = [], resolution = '' } = {
     return refuse('环境条件仍需提供非空 resolution，说明条件已满足的具体证据。', []);
   }
   if (!lost && blocking.state === 'unclassified' && !nonempty(resolution)) return refuse('旧报告仍有待核对事项；先查清原因，对照原任务范围区分真实缺口与已说明的验证边界，并用 resolution 说明处理依据。仅验证边界应先独立核验，不因此启动修正任务。', []);
-  if (blocking.next_action === 'verify' && !reworkAllowed) return refuse('原任务自报已满足验收，先独立核验；未发现差距时不启动修正任务。', []);
+  if (blocking.next_action === 'verify') return refuse('原任务自报已满足验收，先独立核验；未发现差距时不启动修正任务。', []);
   const options = value.task_options ?? {};
   const scope = value.scope_paths ?? value.scope;
   if (!object(options) || (scope != null && (!strings(scope) || scope.length > 50 || !scope.every(nonempty))) ||

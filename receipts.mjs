@@ -26,7 +26,7 @@ export function reviewState(value) {
   const reportStatus = unknown ? 'missing' : pending ? 'pending' : value.error_kind === 'schema_invalid' || value.report_status === 'invalid' ? 'invalid'
     : report === undefined ? 'missing' : valid ? 'valid' : 'invalid';
   const expected = value.acceptance ?? value.context?.acceptance;
-  const minorCount = value.context?.verification_of ? criteria.filter(minorIssue).length : 0;
+  const minorCount = value.context?.verification_of ? criteria.filter(row => minorIssue(row, value)).length : 0;
   const attention = execution !== 'completed' || reportStatus !== 'valid' || counts.not_met > minorCount || counts.blocked > 0 ||
     report?.unresolved?.length > 0 || report?.deviations?.length > 0 || report?.blockers?.length > 0 || value.out_of_scope?.length > 0 ||
     Boolean(value.worktree_commit_error) || Boolean(value.needs_manual_review) || (Array.isArray(value.unexpected_deletions) && value.unexpected_deletions.length > 0) ||

@@ -30,6 +30,17 @@ test('reworkRounds counts failed checks and needs_changes through continuation, 
   assert.deepEqual(workflow.reworkRounds(source, jobs), { rounds: 3, total: 3 });
 });
 
+test('reworkRounds skips zero-attempt failures and counts their first actual replacement once', () => {
+  for (const error_kind of ['lock_timeout', 'worker_start_failed']) {
+    const chain = [job('R0', 10, needsChanges(12)), job('R1', 20, { parent_job_id: 'R0', ...needsChanges(22) }),
+      job('R2', 30, { parent_job_id: 'R1', ...needsChanges(32) }),
+      job('R3', 40, { parent_job_id: 'R2', execution_status: 'failed', error_kind, attempts: 0 })];
+    assert.deepEqual(workflow.reworkRounds(chain.at(-1), chain), { rounds: 2, total: 2 });
+    chain.push(job('R4', 50, { context: { supersedes_job_id: 'R3' }, attempts: 1 }));
+    assert.deepEqual(workflow.reworkRounds(chain.at(-1), chain), { rounds: 3, total: 3 });
+  }
+});
+
 test('reworkRounds treats the latest check before dispatch as decisive and skips fallback and speculative work', () => {
   const root = job('root', 1, { thread_id: 'thread' });
   const source = job('last', 30, { context: { continuation: { parent_job_id: 'fallback' } } });

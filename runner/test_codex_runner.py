@@ -6367,6 +6367,47 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(rows["check"]["minor_count"], 1)
         self.assertNotIn("structured", rows["original"])
 
+    def test_rework_and_closeout_lists_flag_corrupt_verification_for_this_owner(self):
+        context = self.sample_context()
+        verification = {**context, "write": False, "verification_of": "SOURCE-1"}
+        self.stored_job("SOURCE-1", {"status": "completed", "structured": self.sample_report()}, context=context)
+        report = self.sample_report()
+        report["criteria"][0].update(status="not_met", severity="minor")
+        value = {"status": "completed", "structured": report}
+        self.stored_job("oldMinor", value, context=verification)
+        foreign = self.stored_job("foreign", value, context={**verification, "owner": "owner-b"})
+        (foreign / "result.json").write_text("{", "utf-8")
+        args = ("list", "--owner", "owner-a")
+        self.assertTrue(self.control(*args, "--rework-for", "SOURCE-1")["eof"])
+        broken = self.stored_job("newCorrupt", value, context=verification)
+        (broken / "result.json").write_text("{", "utf-8")
+        self.assertEqual(self.control("status", "newCorrupt")["error_kind"], "invalid_record")
+        for filters in [("--rework-for", "SOURCE-1"), ("--started-between", "0", str(time.time() + 10))]:
+            with self.subTest(filters=filters):
+                page = self.control(*args, *filters)
+                self.assertFalse(page["eof"])
+                self.assertIsNone(page.get("next_offset"))
+                self.assertEqual({job["job_id"] for job in page["jobs"]}, {"SOURCE-1", "oldMinor"})
+
+    def test_rework_and_closeout_lists_keep_zero_attempts(self):
+        self.stored_job("unstarted", {"status": "failed", "error_kind": "lock_timeout", "attempts": 0},
+                        context=self.sample_context())
+        for filters in [("--rework-for", "unstarted"), ("--started-between", "0", str(time.time() + 10))]:
+            with self.subTest(filters=filters):
+                page = self.control("list", "--owner", "owner-a", *filters)
+                self.assertEqual(page["jobs"][0]["attempts"], 0)
+
+    def test_planner_check_does_not_discount_minor_findings(self):
+        import codex_runner
+
+        report = self.sample_report()
+        report["criteria"][0].update(status="not_met", severity="minor")
+        context = {**self.sample_context(), "write": False, "verification_of": "child",
+                   "routing": {"planner_verify_parent": "parent"}}
+        value = {"status": "completed", "structured": report, "context": context}
+        self.assertEqual(codex_runner.review_summary(value)["review_status"], "needs_attention")
+        self.assertEqual(codex_runner.blocking_summary(value)["state"], "needs_fix")
+
     def test_output_groups_verification_indices_without_changing_raw_pages(self):
         report = self.sample_report(criteria=[
             {"criterion": "format", "status": "not_met", "severity": "minor", "evidence": "layout"},

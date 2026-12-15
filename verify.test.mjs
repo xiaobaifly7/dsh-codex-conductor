@@ -140,7 +140,7 @@ function harness({ source = sourceJob(), config = {}, running = false, jobs, ver
     finishBackground: () => { assert.ok(finishBackground, 'background watcher must be running'); finishBackground(); } };
 }
 
-test('plannerFallback requires a matching independent Astra snapshot with evidence for every item', async () => {
+test('plannerFallback requires a matching independent Astra snapshot with evidence for every item', async t => {
   const { plannerVerificationMatches } = await import('./index.mjs');
   assert.equal(typeof plannerVerificationMatches, 'function');
   const source = sourceJob();
@@ -155,6 +155,23 @@ test('plannerFallback requires a matching independent Astra snapshot with eviden
       routing: { worktree_verify_commit: source.worktree_commit, intent_id: 'I1' } } };
   const matches = value => plannerVerificationMatches(source, value, 'snapshot-1');
   assert.equal(matches(check), true);
+  await t.test('plannerVerificationMatches rejects a single minor finding', () => {
+    const patch = structuredClone(check);
+    patch.context.routing.planner_verify_parent = 'P';
+    assert.equal(matches(patch), true);
+    Object.assign(patch.structured.criteria[0], { status: 'not_met', severity: 'minor' });
+    assert.equal(matches(patch), false);
+  });
+  await t.test('planner verification keeps a minor finding open in the receipt', async () => {
+    const { withReport } = await import('./receipts.mjs');
+    const patch = structuredClone(check);
+    patch.context.routing.planner_verify_parent = 'P';
+    Object.assign(patch.structured.criteria[0], { status: 'not_met', severity: 'minor' });
+    const value = withReport(patch);
+    assert.equal(value.blocking.state, 'needs_fix');
+    assert.equal(value.review_status, 'needs_attention');
+    assert.doesNotMatch(nextStep(value), /通过（附小问题）|按通过结案/);
+  });
   for (const patch of [
     { status: 'failed', error_kind: 'model_refused', refusal_scope: 'full' },
     { refusal_scope: 'partial' }, { verification_version: 'stale' }, { verification_integrity: 'changed' },
@@ -1014,7 +1031,7 @@ test('a verified closeout looks up the sample verdict and the criterion support 
   assert.equal(most, 2);
 });
 
-function reworkHistory(rounds, severity, config = {}) {
+function reworkHistory(rounds, severity, config = {}, pageFields = () => ({})) {
   const records = [];
   let source, check;
   for (let i = 0; i <= rounds; i++) {
@@ -1041,7 +1058,7 @@ function reworkHistory(rounds, severity, config = {}) {
       const jobs = records.filter(job => (!argv.includes('--parent-job') || job.parent_job_id === filter('--parent-job')) &&
         (!argv.includes('--verification-of') || job.context.verification_of === filter('--verification-of')) &&
         !argv.includes('--status')).reverse();
-      return { jobs, total: jobs.length };
+      return { jobs, total: jobs.length, ...pageFields(argv) };
     } });
   const caller = { agent: { ...exec.agent, session: { ...exec.agent.session, log: [] } } };
   const reply = (text, time, source = { kind: 'user', principal: { kind: 'owner' } }) =>
@@ -1049,7 +1066,9 @@ function reworkHistory(rounds, severity, config = {}) {
   const review = () => fixture.tools.codex_review.execute({ job_id: source.job_id, status: 'needs_changes',
     criteria: acceptance.map((_, i) => ({ index: i + 1, status: i ? 'met' : 'not_met', evidence: '复查报告数字和出处' })) }, caller);
   const resume = () => fixture.tools.codex_continue.execute({ job_id: source.job_id, resolution: '按核对结果修正报告' }, caller);
-  return { ...fixture, source, check, records, others, caller, review, resume, reply };
+  const replace = () => fixture.tools.codex_run.execute({ task: source.context.task, acceptance, write: true,
+    scope: ['docs'], supersedes_job_id: source.job_id }, caller);
+  return { ...fixture, source, check, records, others, caller, review, resume, replace, reply };
 }
 
 test('severity: minor passes, mixed fails, missing severity remains substantive', async () => {
@@ -1094,15 +1113,51 @@ test('severity: latest minor stops review, continue and replacement until an own
   const denied = /没有实质问题.*按通过结案.*回执.*不要返工/;
   await assert.rejects(h.review(), denied);
   await assert.rejects(h.resume(), denied);
-  await assert.rejects(h.tools.codex_run.execute({ task: h.source.context.task, acceptance, write: true,
-    scope: ['docs'], supersedes_job_id: h.source.job_id }, h.caller), denied);
+  await assert.rejects(h.replace(), denied);
   h.reply('请修改报告', 3900);
   h.reply('请修改报告', 4900, { kind: 'user', via: 'bark-ring-night' });
   await assert.rejects(h.review(), denied);
   h.reply('现在进度如何？', 5000);
   h.reply('继续', 6000, { kind: 'plugin:dsh-client-auto-continue' });
   assert.equal((await h.review()).verification_status, 'needs_changes');
-  assert.ok((await h.resume()).job_id);
+  h.source.verification_status = 'needs_changes';
+  await h.resume();
+  assert.ok(h.start());
+});
+
+test('rework: legacy not_met cannot start an unreviewed all-met source', async () => {
+  const h = reworkHistory(0);
+  const result = await h.resume();
+  assert.equal(result.continuation_ready, false);
+  assert.match(result.next, /原任务自报已满足验收，先独立核验/);
+  assert.equal(h.start(), undefined);
+});
+
+test('rework: incomplete history warns and preserves all three original entry points', async t => {
+  for (const gap of ['corrupt check', 'missing source', 'missing parent']) {
+    for (const entry of ['review', 'resume', 'replace']) await t.test(`${gap} / ${entry}`, async () => {
+      const h = reworkHistory(0, 'minor', {}, argv =>
+        gap === 'corrupt check' && argv.includes('--rework-for') ? { eof: false } : {});
+      if (gap === 'missing source') h.records.shift();
+      if (gap === 'missing parent') h.source.parent_job_id = 'MISSING';
+      if (entry === 'resume') h.source.verification_status = 'needs_changes';
+      if (entry === 'replace') Object.assign(h.source, { status: 'failed', execution_status: 'failed', report_status: 'missing' });
+      const result = await h[entry]();
+      if (entry === 'review') assert.equal(result.verification_status, 'needs_changes');
+      else assert.ok(h.start());
+      assert.ok(h.warnings.some(line => line.includes('返工') && line.includes('不完整')));
+    });
+  }
+});
+
+test('rework: incomplete closeout page without next_offset cannot block continue', async () => {
+  const h = reworkHistory(0, 'minor', { closeoutGuard: true }, argv =>
+    argv.includes('--started-between') ? { eof: false } : {});
+  h.source.verification_status = 'needs_changes';
+  await h.resume();
+  assert.ok(h.start());
+  assert.ok(h.warnings.some(line => line.includes('返工') && line.includes('不完整')));
+  assert.equal(h.calls.filter(call => call.argv.includes('--rework-for')).length, 0);
 });
 
 test('severity: clean and blocked checks keep the original review behavior', async () => {
@@ -1152,8 +1207,7 @@ test('rework: fourth round stops across supersedes, planner child and continue, 
   const denied = /已返工 3 轮[\s\S]*重算只有 224 次[\s\S]*继续返工、接受偏差结案还是放弃/;
   await assert.rejects(h.review(), denied);
   await assert.rejects(h.resume(), denied);
-  await assert.rejects(h.tools.codex_run.execute({ task: h.source.context.task, acceptance, write: true,
-    scope: ['docs'], supersedes_job_id: h.source.job_id }, h.caller), denied);
+  await assert.rejects(h.replace(), denied);
   for (const source of [{ kind: 'user', via: 'bark-ring-night' }, { kind: 'plugin:dsh-client-auto-continue' },
     { kind: 'user', principal: { kind: 'owner' }, rpcId: 'resume-1' }, { kind: 'user-question-reply' }]) {
     h.reply('请继续返工', 35000, source);
@@ -1165,7 +1219,9 @@ test('rework: fourth round stops across supersedes, planner child and continue, 
   await assert.rejects(h.review(), denied);
   h.reply('收到', 38000);
   assert.equal((await h.review()).verification_status, 'needs_changes');
-  assert.ok((await h.resume()).job_id);
+  h.source.verification_status = 'needs_changes';
+  await h.resume();
+  assert.ok(h.start());
 });
 
 test('rework: continue reuses the closeout list and counts pre-upgrade checks from runner summaries', async () => {
