@@ -74,6 +74,19 @@ function decisionTarget(name, jobId, candidates) {
   if (matches.length === 1) return matches[0].job_id;
 }
 
+// 暂缓只认整句指令；不从引文、假设或提问中截取关键词。没有点名时只绑定发言之前的拒绝清单。
+export function deferredTargets(reply, candidates, previous) {
+  const text = reply.trim().replace(/[ \t]/g, '').replace(/[。.!！]$/u, '')
+    .replace(/暂缓[，,]先不做(?:[，,]也别让它们管到)?$/u, '暂缓');
+  if (/[?？\n]|如果|假如|是否|不要|不能|取消|撤销|暂缓吗/u.test(text)) return [];
+  const action = /^(?:请|我决定)?(?:把|将)?(.*?)(?:(?:先)?暂缓(?:处理)?|(?:先|暂时)(?:不管|不处理))(.*?)(?:了|吧)?$/u.exec(text);
+  if (!action || (action[1] && action[2])) return [];
+  const subject = (action[1] || action[2]).replace(/^(?:全部|都)|(?:全部|都)$/gu, '');
+  if (!subject || /^(?:这[些批]|那[些批])?(?:旧账|旧帐|旧单|旧任务|之前的任务|任务|作业)?$/u.test(subject)) return previous;
+  const ids = subject.split(/[、，,]/u).map(name => decisionTarget(name, undefined, candidates));
+  return ids.every(id => candidates.some(job => job.job_id === id)) ? [...new Set(ids)] : [];
+}
+
 const decisionVerb = /(?:我)?(?:只|仅)?(确认接受|同意接受|不接受|不同意|继续做|继续处理|取消确认|取消|撤销|除了|接受|同意|确认)/u;
 const decisionItem = /(报告偏差|偏差|越界|范围外改动|报告|验收)?第([\d一二三四五六七八九十两、]+)(条|项|行)(未满足|已满足)?$/u;
 const decisionGroup = /(?:(这|前|后)(几|[\d一二三四五六七八九十两]+)[条项]|这些(?:条目|验收项)?)?(?:全部|全都|都)?$/u;

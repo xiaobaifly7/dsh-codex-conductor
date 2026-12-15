@@ -4,7 +4,7 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 [English](#english)
 
-当前版本为 `0.9.283`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本为 `0.9.284`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 自动续接时补交 Gemini 作业
 
@@ -18,6 +18,14 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 - DeepSeek 提交空 `changes`、补交子单失败、Astra 核验未通过，或宿主缺少独立裁决服务时，父单按 `accepted_deviations` 结案。回执和复核记录列出未交付文件、未满足的验收项和原因，规划端须向用户如实汇报“拒答未补成、已按偏差结案”。这些缺口随 Goal 结案保留，未通过核验的改动仍禁止合并。
 
 升级后，`guarded` 会重新检查 `0.9.282` 标记为 `planner_authorized: false` 的作业。旧版对自动续接和 `observe` 作业使用同一标记。派单时为 `off` 的作业缺少该字段，无法补交。
+
+`guarded` 在同步护栏和执行前都核对当前会话、当前步骤实际使用的 `execute` 函数。宿主通过 `plannerFallbackPolicy.trustedTools` 提供工具名到可信函数的映射，通过 `authorize` 独立裁决拒答补交。bili 异步注册的 `compress`、`acp_status` 等上下文工具可在可信表补齐后绑定。问答、目标、`obsidian_*` 中的只读工具和其他已知读取工具同样需要可信引用。`dsh-ops` 的读取工具还可由当前配置加载的发布模块证明归属。绑定后替换实现、缺少可信来源或动态注册工具都会收到具体原因和停止重试提示。`products` 继续限定可读内容，目录枚举沿用原规则。
+
+### 暂缓旧任务
+
+当 `codex_run` 只被需用户决定的无交付任务挡住时，规划端应立即用 `ask_user_question` 列出任务，提供放弃结案、返工、暂缓三个选项。暂缓请由用户本人在对话中直接发消息，例如“暂缓「整理报告」”或“这些旧任务先不管”。未点名时按发言前同会话最近一次 `codex_run` 拒绝清单绑定。升级前的原话和回执也有效。问答代答、`plannerAnswers` 和自动续接消息均无效。
+
+插件在状态目录的 `deferred-closeouts.json` 记录会话、用户消息 ID、消息时间和任务号，保留原验收状态。暂缓后可派新单，拒绝回执、唤醒和续轮提示跳过这些任务。`codex_status` 和 `update_goal(action=complete)` 的收尾检查仍显示“已暂缓”，目标须等这些任务处理完才能完成。
 
 `0.9.239`：原会话恢复派活前，若整条后继链都在本宿主归档列表中，且已加载的后继没有运行中或未知状态，插件自动撤回原会话到直接后继的交接，恢复任务归属和通知路由，并在交接历史记录原因“后继已归档，前任恢复工作”。不加载冷会话，也不把 `session/not-found` 当作放行依据；条件不满足时保留交接，并提示到插件面板手动撤回。后继会话不因前任活动而被阻挡。
 
@@ -583,7 +591,7 @@ dsh plugin --profile <profile> add github:xiaobaifly7/dsh-codex-conductor
 | `autoHandover.minHoursBetween` | `6` | 同一条链两次自动交接之间的最短小时数，非负数，0 关闭链级间隔。每个会话原有的 24 小时限制继续生效 |
 | `autoHandover.disableAutoContinue` | `true` | 交接后通过宿主设置服务把旧会话在 `dsh-client-auto-continue` 里的模式设为 `off`，撤回时恢复；`false` 不做 |
 | `autoHandover.withRunningJobs` | `true` | 会话空闲但名下有运行中的 Codex 任务时也交接：任务随交接转给继任，结束通知转投给继任；`false` 时有任务就放弃、稍后重试 |
-| `toolPolicy` | `denylist` | 受护栏会话的工具放行方式：`denylist` 只拒绝已知的写入和执行工具；`allowlist` 只放行本插件工具、shell 工具、护栏认识的读取和搜索类工具以及 `allowTools` 和 `mcpWriteAllow`，其他拒绝规则仍然优先 |
+| `toolPolicy` | `denylist` | `denylist` 拒绝已知的写入和执行工具。`allowlist` 放行本插件工具、bili 上下文工具、问答、目标、shell 工具、已知读取和搜索工具以及 `allowTools` 和 `mcpWriteAllow` 所列工具。其他护栏规则仍然优先 |
 | `allowTools` | `[]` | 白名单模式下额外放行的工具名，不区分大小写，`*` 结尾表示前缀匹配；不能放行 `write`、`run_code` 等已被拒绝的工具 |
 | `mcpWriteAllow` | `[]` | 仅豁免 MCP 动作名的写入和执行检查，同时计入白名单模式。每项须以 `mcp__` 开头，不区分大小写，`*` 结尾表示前缀匹配。draw.io 示例 `mcpWriteAllow: ['mcp__drawio__*', 'mcp__drawio-skill__*']` |
 | `maxRunningJobs` | 留空（不限制） | 同时运行或排队等写锁的 Codex 任务数上限，须为正整数；达到上限时 `codex_run` / `codex_continue` / `codex_verify` 不启动 Codex 并说明原因，等其中一个结束后再派 |
@@ -743,7 +751,7 @@ python3 tools/dispatch_stats.py selftest
 
 Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the model comparison. Override the default `~/.local/state/codex-runner/jobs` with `--jobs-dir`. Only A/B-marked jobs count. Completion and review shares use job totals, self-reported shares use criterion totals, and final outcomes use threads and their continuation chains. Rework counts rounds after the first job in each group. Median duration uses recorded durations.
 
-The current version is `0.9.283`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
+The current version is `0.9.284`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
 
 ### Completing Gemini jobs after automatic recovery
 
@@ -757,6 +765,14 @@ For eligible full Gemini refusals, `guarded` closes the parent automatically wit
 - Empty `changes`, a failed child, a negative Astra check or an unavailable host decision service result in `accepted_deviations` on the parent. The receipt and review list undelivered files, unmet criteria and reasons. The planner must tell the user that the refusal remained unresolved and was closed with deviations. Goal completion retains these gaps. Unverified changes stay blocked from merging.
 
 After an upgrade, `guarded` rechecks `0.9.282` jobs marked `planner_authorized: false`. That release used the same flag for automatic continuation and `observe`. Jobs dispatched with `off` lack the field and remain ineligible.
+
+Both the synchronous guard and the execution middleware check the `execute` function visible to the current agent and step. The host supplies a map of names to trusted functions through `plannerFallbackPolicy.trustedTools` and independently authorizes refusal fallback through `authorize`. The map can supply bili tools such as `compress` and `acp_status` after asynchronous registration. Questions, goals and known readers including `obsidian_read` also require trusted references. The active profile's `dsh-ops` registrar can authenticate its own readers. A changed function, missing trusted reference or dynamic registration produces a specific reason and a request to stop retrying. `products` continues to restrict content reads and permits directory discovery.
+
+### Deferring earlier jobs
+
+When only the owner can resolve jobs with missing deliverables, `codex_run` asks the planner to list them via `ask_user_question` and offer abandonment, rework or deferral. The owner can send “暂缓「整理报告」” for a named task or “这些旧任务先不管” for the last `codex_run` refusal in that session before the message. This also works with pre-upgrade messages and receipts. Proxy answers, `plannerAnswers` and automatic continuation messages cannot grant deferral.
+
+`deferred-closeouts.json` in the state directory stores the session, user message ID, message time and job IDs. Deferred jobs retain their review state and allow new dispatches. Refusals, wake notifications and continuation prompts omit them. `codex_status` and `update_goal(action=complete)` still show “已暂缓” and the goal stays open until the jobs are resolved.
 
 `0.9.239`: Before restoring dispatch in a predecessor session, the plugin automatically reverts its direct hand-over only when every successor is archived in this host and no loaded successor is running or has an unknown status. This restores task ownership and notice routing and records the reason in hand-over history. It neither loads cold sessions nor treats `session/not-found` as permission to proceed. Otherwise, the link stays in place and the refusal points to manual reversion in the plugin panel. Successors are never blocked by predecessor activity.
 
@@ -1164,7 +1180,7 @@ Plugin settings `timeoutSeconds`, `idleTimeoutSeconds` and `retries` map to runn
 | `autoHandover.disableAutoContinue` | `true` | After a hand-over, set the old session's `dsh-client-auto-continue` mode to `off` through the host settings service and restore it on revert; `false` skips this |
 | `autoHandover.withRunningJobs` | `true` | Hand over an idle session even while its Codex jobs run: the jobs move to the successor and their completion notices are forwarded to it; `false` gives up while jobs run and retries later |
 | `runnerAgentsMd` | Empty (keep) | User-level AGENTS.md for jobs without `use_user_config`. Empty keeps the file in `CODEX_HOME`, `none` omits it, `bundled` uses the shipped [executor-agents.md](executor-agents.md), and an absolute path uses that file. The runner uses WSL symlinks and applies the same replacement on `resume` while keeping the existing session. |
-| `toolPolicy` | `denylist` | `denylist` refuses known write and execute tools; `allowlist` lets a guarded session use only this plugin's tools, shell tools, recognised read and search tools and the two configured allowlists, subject to the other guard rules |
+| `toolPolicy` | `denylist` | `denylist` refuses known write and execute tools. `allowlist` admits plugin tools, bili context tools, questions, goals, shell tools, known readers and searches, and tools on the two configured allowlists. Other guard rules still apply. |
 | `allowTools` | `[]` | Extra tool names for allowlist mode, case-insensitive, a trailing `*` is a prefix; cannot allow `write`, `run_code` or other refused tools |
 | `mcpWriteAllow` | `[]` | Exempts matching MCP tools from the write and execute action-name check and counts them in allowlist mode. Each entry starts with `mcp__`. Matching ignores case and a trailing `*` matches a prefix. For draw.io use `mcpWriteAllow: ['mcp__drawio__*', 'mcp__drawio-skill__*']` |
 | `maxRunningJobs` | Empty (unlimited) | Positive integer limit on Codex jobs that are running or queued for a write lock; at the limit a dispatch is refused with the reason instead of starting Codex |

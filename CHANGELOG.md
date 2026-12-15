@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.284` 会话工具与旧任务暂缓
+
+- `guarded` 按会话和当前步骤核对可信工具实现，支持 bili 上下文工具、原生问答和目标工具，以及已有读工具。`products` 继续检查内容读取范围。动态工具和缺少可信实现的工具会说明拒绝原因。
+- `codex_run` 遇到只能由用户处置的未交付任务时，提示列出清单，询问放弃结案、返工或暂缓。插件可从升级前的拒绝记录和用户原话恢复暂缓。暂缓后允许派新单，`codex_status` 和 `update_goal` 完成检查仍列出该状态。
+
 `0.9.283` 自动续接回合补交与拒答自动结案
 
 - `guarded` 允许受管的 DeepSeek 原会话在自动续接、Goal 续轮、重启或热重载恢复后直接检查并补交符合条件的 Gemini 作业。恢复时日志位置未知也无需等新消息。用户停止仍会阻止此前作业补交。
@@ -693,6 +698,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.284` Session tools and deferred jobs
+
+- `guarded` checks trusted implementations in the actual agent and step scope, including bili context tools, questions, goals and known readers. `products` still checks read targets. Unavailable tools report the reason.
+- When only the owner can resolve undelivered jobs, `codex_run` asks the planner to present the list and offer abandonment, rework or deferral. Earlier refusals and human replies can restore deferrals after upgrade. Deferred jobs allow new dispatches and remain visible in `codex_status` and goal completion checks.
 
 `0.9.283` Automatic continuation and refusal closeout
 
