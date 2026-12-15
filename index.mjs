@@ -13736,21 +13736,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             return `${title === job.job_id ? '' : `「${title}」`}${job.job_id}（${[...statuses].join('、')}）`;
           });
           const event = decisionReply(exec.agent.session?.log ?? [], { finished_at: Math.max(...items.map(item => item.at)) }, owner);
-          const targets = JSON.stringify(items.map(itemId).sort());
-          const reply = event && bindReply(owner, event, 'goal', targets)?.targets === targets && messageText(event);
+          const goalId = goalArgs.goal_id ?? ctx.get?.('goals')?.get?.(exec.agent)?.id;
+          const hasGoalId = typeof goalId === 'string' && goalId.trim() !== '';
+          const targets = JSON.stringify([goalId, items.map(itemId).sort()]);
+          const binding = event && hasGoalId && bindReply(owner, event, 'goal', targets);
+          const reply = binding?.targets === targets && !binding.claimed &&
+            !ledger.completions.some(entry => entry.confirmation_id === binding.identity) && messageText(event);
           const userConfirmed = cfg.plannerAnswers || jobIds.every(id => {
             const open = items.filter(item => item.job_id === id);
             const indexes = open.filter(item => item.index).map(item => item.index).sort((a, b) => a - b);
             const decisions = userDecisions(id, reply, candidates, indexes);
             return open.every(item => decisions.get(item.key) === 'open');
           });
-          if (!userConfirmed || acknowledge_open_items !== true) {
+          if (!cfg.plannerAnswers && !hasGoalId) {
+            refusal = 'update_goal: 无法确定要带着未完成项完成的目标，请传入当前目标的 goal_id。';
+          } else if (!userConfirmed || acknowledge_open_items !== true) {
             refusal = `update_goal: 本会话含前任仍有 ${items.length} 项未完成但接受的条目：${listing.join('、')}。` +
               (userConfirmed ? '' : `请先由用户确认这些未完成项，单独询问是否接受带着这些缺口完成目标。${confirmationHint(candidates)}`) +
               '原任务的核验或后续轮次确认条目已满足时，用 codex_review 重记原任务即可销项；否则请在 update_goal(action=complete) 中传 acknowledge_open_items: true。';
           } else {
             goal.completion = { session: owner, open_count: items.length, job_ids: jobIds,
               acknowledged_by: cfg.plannerAnswers ? 'planner' : 'user' };
+            if (!cfg.plannerAnswers) {
+              goal.binding = binding;
+              goal.completion.goal_id = goalId;
+              goal.completion.confirmation_id = binding.identity;
+            }
           }
         }
       }
@@ -13833,7 +13844,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         content: [...(result.content ?? []), { type: 'text', text: line }] };
     }
     if (goal?.unreviewedWrites?.length || goal?.completion || goal?.ledgerUnreadable) {
-      const result = await next();
+      // 上面的异步检查期间另一调用也可能通过。紧贴原生调用占用回复，失败才释放。
+      const { binding } = goal;
+      if (binding?.claimed) {
+        const message = 'update_goal: 这条用户确认已被另一调用占用，请先核对目标的完成结果。';
+        return { isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] };
+      }
+      if (binding) binding.claimed = true;
+      let result;
+      try { result = await next(); }
+      finally {
+        if (binding && (!result || result.isError)) binding.claimed = false;
+      }
       if (result.isError) return result;
       const content = [...(result.content ?? [])];
       if (goal.unreviewedWrites?.length) content.push({ type: 'text',

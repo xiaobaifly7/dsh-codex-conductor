@@ -8162,6 +8162,81 @@ test('review focus regression: a strict evidence rejection redirects the next re
   assert.deepEqual(ledger().items.map(item => [item.job_id, item.key, item.decided_by]), [['J2', '5', 'user']]);
 });
 
+async function goalConfirmationFixture(t) {
+  const { h, agent, expectPending, review, reply, ledger } = reviewFocusFixture(t);
+  await expectPending('J1');
+  reply('第 5 条接受');
+  await review('J1');
+  assert.deepEqual(ledger().items.map(item => [item.job_id, item.key]), [['J1', '5']]);
+  const confirm = () => reply('第 5 条接受');
+  confirm();
+  const complete = (goal_id, next = async () => ({ value: 'completed' })) =>
+    h.handlers['tools/execute']({ name: 'update_goal', agent,
+      arguments: { action: 'complete', goal_id, acknowledge_open_items: true } }, next);
+  return { complete, confirm, ledger, agent };
+}
+
+for (const goal of ['G2', 'G1']) {
+  test(`goal confirmation: G1 success requires fresh consent for ${goal}`, async t => {
+    const { complete, confirm, ledger } = await goalConfirmationFixture(t);
+    assert.equal((await complete('G1')).value, 'completed');
+    const before = ledger();
+    assert.deepEqual(before.completions.map(entry => entry.acknowledged_by), ['user']);
+    const replay = await complete(goal);
+    assert.deepEqual(ledger(), before);
+    assert.match(replay.error.message, /由用户确认这些未完成项/);
+    confirm();
+    assert.equal((await complete(goal)).value, 'completed');
+    const { completions } = ledger();
+    assert.deepEqual(completions.map(entry => entry.goal_id), ['G1', goal]);
+    assert.notEqual(completions[0].confirmation_id, completions[1].confirmation_id);
+  });
+}
+
+test('goal confirmation: the ledger still rejects a consumed reply after the session returns to it', async t => {
+  const { agent, complete, confirm, ledger } = await goalConfirmationFixture(t);
+  const snapshot = agent.session.log.slice();
+  await complete('G1');
+  confirm();
+  await complete('G2');
+  agent.session.log = snapshot;
+  assert.equal((await complete('G1')).isError, true);
+  assert.equal(ledger().completions.length, 2);
+});
+
+test('goal confirmation: a failed native call can retry only its original goal', async t => {
+  const { complete, ledger } = await goalConfirmationFixture(t);
+  assert.match((await complete()).error.message, /goal_id/);
+  assert.equal((await complete('G1', async () => ({ isError: true }))).isError, true);
+  assert.equal((await complete('G2')).isError, true);
+  await assert.rejects(complete('G1', async () => { throw new Error('native failure'); }), /native failure/);
+  assert.deepEqual(ledger().completions, []);
+  assert.equal((await complete('G1')).value, 'completed');
+});
+
+test('goal confirmation: concurrent calls cannot spend one user reply twice', async t => {
+  const { complete, ledger } = await goalConfirmationFixture(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const first = complete('G1', () => {
+    entered.resolve();
+    return release.promise;
+  });
+  await Promise.race([entered.promise, first]);
+  try {
+    assert.equal((await complete('G1')).isError, true);
+  } finally {
+    release.resolve({ value: 'completed' });
+    await first;
+  }
+  assert.equal(ledger().completions.length, 1);
+});
+
+test('goal confirmation: review rejection requests a typed reply instead of a card selection', async t => {
+  const { review } = reviewFocusFixture(t);
+  await assert.rejects(review('J1'), /直接在对话里打字回复.*第 5 条接受.*问答卡片的选择不算确认/);
+});
+
 test('review focus: update_goal still needs explicit consent for each job with a fifth criterion', async t => {
   const { h, agent, expectPending, review, reply, ledger } = reviewFocusFixture(t);
   await expectPending('J1');
@@ -8169,7 +8244,7 @@ test('review focus: update_goal still needs explicit consent for each job with a
   await review('J1');
   await review('J2');
   const goal = () => h.handlers['tools/execute']({ name: 'update_goal', agent,
-    arguments: { action: 'complete', acknowledge_open_items: true } }, async () => ({ value: 'completed' }));
+    arguments: { action: 'complete', goal_id: 'G1', acknowledge_open_items: true } }, async () => ({ value: 'completed' }));
   for (const text of ['第五条接受', 'J1 第五条接受', '第五条接受\nJ2 第五条接受']) {
     reply(text);
     assert.match((await goal()).error.message, /2 项.*J1.*J2.*由用户确认这些未完成项/);
@@ -8854,10 +8929,14 @@ test('release B: accepted items stay visible across handover and require acknowl
   assert.equal((await goal(planner, true)).content.at(-1).text, `目标以 4 项未完成项完成：${listed.job_id}`);
   await goal(h, true, [reply(at + 1)]);
   assert.match((await goal(h, true, [reply(at + 2, '这四条都接受')])).content.at(-1).text, /目标以 4 项未完成项完成/);
-  assert.deepEqual(persisted().completions.map(({ at: time, ...entry }) => [Number.isFinite(time), entry]), [
+  assert.deepEqual(persisted().completions.map(({ at: time, confirmation_id, ...entry }) => {
+    if (entry.acknowledged_by === 'user') assert.match(confirmation_id, /^[a-f0-9]{64}$/);
+    else assert.equal(confirmation_id, undefined);
+    return [Number.isFinite(time), entry];
+  }), [
     [true, { session: 'S2', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'planner' }],
-    [true, { session: 'S2', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
-    [true, { session: 'S2', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
+    [true, { session: 'S2', goal_id: 'G1', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
+    [true, { session: 'S2', goal_id: 'G1', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
   ]);
   const value = await planner.tools.codex_run.execute(RUN, { agent: successor() });
   assert.equal(value.status, 'running');
