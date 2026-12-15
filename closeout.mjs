@@ -38,7 +38,8 @@ export function reviewTargets(source) {
   ] };
 }
 
-export const CONFIRM_GUIDANCE = '用任务名和条目内容询问用户，允许用户用自己的话回答，系统会自动对应作业和条目。禁止要求用户复制作业号或格式行。' +
+export const CONFIRM_GUIDANCE = '用任务名和条目内容询问用户，请用户直接在对话里打字回复，例如“第 5 条接受”。问答卡片的选择不算确认。' +
+  '用户可以用自己的话回答，系统会自动对应作业和条目。禁止要求用户复制作业号或格式行。' +
   '自动对应仅适用于用户的回答。规划端调用 codex_review、codex_status 等工具时必须显式传入顶层 job_id，编号不明时先用 codex_jobs 查找。codex_review 还必须传入顶层 status 和 criteria。' +
   '区分接受未满足和确认已满足。报告行、报告偏差和范围外改动须分别确认。';
 
@@ -114,14 +115,16 @@ function decisionClauses(line, jobId, candidates) {
 }
 
 // 数量和前后顺序只取自本轮原报告中待决定的验收项，不能从规划端提交的 review 推断。
-export function userDecisions(jobId, reply, candidates = [], indexes = []) {
+export function userDecisions(jobId, reply, candidates = [], indexes = [], focusJobId) {
   const decisions = new Map();
   if (!reply || /(?:^|[\n，,。；;])\s*(?:取消|撤销|收回)(?:全部|之前的)?(?:确认|决定|接受)?\s*(?:$|[\n，,。；;])/u.test(reply)) return decisions;
   const record = (key, value) => {
     if (decisions.has(key) && decisions.get(key) !== value) decisions.set(key, 'conflict');
     else decisions.set(key, value);
   };
-  let target = candidates.length === 1 ? candidates[0].job_id : undefined;
+  let target;
+  if (candidates.length === 1) target = candidates[0].job_id;
+  else if (candidates.length > 1 && focusJobId && candidates.some(job => job.job_id === focusJobId)) target = focusJobId;
   const lines = reply.split(/[\n。；;]/u);
   // 原拒答必须是整条指令的开头。后续只允许同单逐项确认，不能从说明、引文或代码块中摘取一句。
   const refusal = candidates.some(job => job.job_id === jobId && job.error_kind === 'model_refused') &&

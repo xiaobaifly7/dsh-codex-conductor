@@ -8029,6 +8029,420 @@ function finishedRound(source, job_id, acceptance, criteria, after, extra = {}) 
 const verifiedReview = ({ job_id, context }) => ({ job_id, status: 'verified',
   criteria: context.acceptance.map((_item, i) => ({ index: i + 1, status: 'met', evidence: '已核对' })) });
 
+function reviewFocusFixture(t, beforeWrite, services) {
+  const { source, make, state } = acceptedFixtureHarness(t);
+  let now = Math.ceil(source.finished_at + 60) * 1000;
+  t.mock.method(Date, 'now', () => now);
+  const acceptance = ['解析', '匹配', '执行', '记录', '回放'];
+  const criteria = acceptance.map(text => resultRow(text, text === '回放' ? 'not_met' : 'met'));
+  const jobs = ['J1', 'J2'].map(id => finishedRound(source, id, acceptance, criteria, source.finished_at,
+    { title: '执行器报告', criteria_counts: { met: 4, not_met: 1, blocked: 0 } }));
+  const item = '原验收第 5 条（原报告标 not_met）：回放';
+  const checks = jobs.map(job => finishedRound(source, `V-${job.job_id}`, [item], [resultRow(item, 'not_met')],
+    job.finished_at, { context: { owner: 'S1', verification_of: job.job_id, acceptance: [item] } }));
+  const rows = [...jobs, ...checks];
+  const h = make({ plannerAnswers: false, acceptOpenEvidence: 'strict', listResult: { jobs: rows },
+    reviewResult: async ([, id], { stdin }) => {
+      await beforeWrite?.(id);
+      const review = JSON.parse(stdin);
+      return { ...h.finals[id], verification_status: review.status, verification: { ...review, time: Date.now() / 1000 } };
+    } }, { services });
+  for (const job of rows) h.finals[job.job_id] = job;
+  const agent = agentAt('/work/币');
+  const review = id => {
+    const args = verifiedReview(h.finals[id]);
+    args.status = 'accepted_deviations';
+    args.criteria[4].status = 'not_met';
+    return h.tools.codex_review.execute(args, { agent });
+  };
+  const reply = (text, source = { kind: 'user' }) => agent.session.log.push({
+    type: 'user/message', time: ++now, data: { source, content: [{ type: 'text', text }] } });
+  const ledger = () => JSON.parse(readFileSync(path.join(state, 'accepted-open.json'), 'utf8'));
+  const expectPending = async id => {
+    now++;
+    await assert.rejects(review(id), /原会话尚未收到作业结束后的用户确认/);
+  };
+  return { h, agent, review, expectPending, reply, ledger, rows, state };
+}
+
+test('review focus: a fresh reply accepts only the fifth criterion of the last requested job', async t => {
+  const { expectPending, review, reply, ledger } = reviewFocusFixture(t);
+  await expectPending('J2');
+  await expectPending('J1');
+  reply('J2 第五条接受');
+  await expectPending('J1');
+  reply('第五条接受');
+  assert.equal((await review('J1')).verification_status, 'accepted_deviations');
+  assert.deepEqual(ledger().items.map(({ job_id, key, status, decided_by, support }) =>
+    [job_id, key, status, decided_by, support]), [['J1', '5', 'not_met', 'user', ['verification', 'user']]]);
+  await expectPending('J2');
+});
+
+test('review focus: an earlier reply and automated answers cannot authorize a review', async t => {
+  const { h, expectPending, reply } = reviewFocusFixture(t);
+  reply('第五条接受');
+  await expectPending('J1');
+  await expectPending('J1'); // 再次提交时已有聚焦，原话早于第一次拒绝。
+  for (const source of [{ kind: 'user-question-reply' }, { kind: 'user', via: 'codex-conductor-auto-resume' }]) {
+    reply('第五条接受', source);
+    await expectPending('J1');
+  }
+  assert.equal(h.calls.some(argv => argv[0] === 'review'), false);
+});
+
+test('review focus regression: same-millisecond retries cannot transfer a reply while the first write is pending', async t => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { expectPending, reply, review, ledger } = reviewFocusFixture(t, id => {
+    if (id === 'J1') {
+      started.resolve();
+      return release.promise;
+    }
+  });
+  await expectPending('J1');
+  reply('第五条接受');
+  const first = review('J1');
+  await Promise.race([started.promise, first]);
+  try {
+    await assert.rejects(review('J2'), /原会话尚未收到/);
+    await assert.rejects(review('J2'), /原会话尚未收到/);
+  } finally {
+    release.resolve();
+    await first;
+  }
+  assert.deepEqual(ledger().items.map(item => [item.job_id, item.key, item.decided_by]), [['J1', '5', 'user']]);
+  reply('第五条接受');
+  assert.equal((await review('J2')).verification_status, 'accepted_deviations');
+});
+
+for (const text of ['取消确认', '先看看报告']) {
+  test(`review focus regression: the next human message ends the wait even when it says ${text}`, async t => {
+    const { expectPending, reply, review, h } = reviewFocusFixture(t);
+    await expectPending('J1');
+    reply(text);
+    reply('第五条接受');
+    await expectPending('J1');
+    assert.equal(h.calls.some(argv => argv[0] === 'review'), false);
+    reply('自动代答', { kind: 'user-question-reply' });
+    reply('第五条接受');
+    assert.equal((await review('J1')).verification_status, 'accepted_deviations');
+  });
+}
+
+for (const closed of [true, false]) {
+  test(`review focus regression: a ${closed ? 'closed' : 'superseded'} job loses eligibility before the reply`, async t => {
+    const { h, rows, expectPending, reply } = reviewFocusFixture(t);
+    await expectPending('J1');
+    if (closed) h.finals.J1.verification_status = 'verified';
+    const third = { ...h.finals.J2, job_id: 'J3', parent_job_id: closed ? null : 'J1' };
+    rows.push(third);
+    reply('第五条接受');
+    await expectPending('J1');
+    assert.equal(h.calls.some(argv => argv[0] === 'review'), false);
+  });
+}
+
+test('review focus regression: successful closeout clears focus even if the runner still lists the job as pending', async t => {
+  const { expectPending, reply, review, h } = reviewFocusFixture(t);
+  await expectPending('J1');
+  reply('第五条接受');
+  await review('J1');
+  await expectPending('J1');
+  assert.equal(h.calls.filter(argv => argv[0] === 'review').length, 1);
+});
+
+test('review focus regression: a strict evidence rejection redirects the next reply to that job', async t => {
+  const { h, expectPending, review, reply, ledger } = reviewFocusFixture(t);
+  h.finals['V-J2'].execution_status = 'failed';
+  await expectPending('J1');
+  await assert.rejects(review('J2'), /接受它未满足需要依据.*作业结束后用户的确认/);
+  reply('第五条接受');
+  await expectPending('J1');
+  assert.equal((await review('J2')).verification_status, 'accepted_deviations');
+  assert.deepEqual(ledger().items.map(item => [item.job_id, item.key, item.decided_by]), [['J2', '5', 'user']]);
+});
+
+async function goalConfirmationFixture(t, current, prepare = true) {
+  const { h, agent, expectPending, review, reply, ledger, state } =
+    reviewFocusFixture(t, undefined, { goals: { get: () => current } });
+  await expectPending('J1');
+  reply('第 5 条接受');
+  await review('J1');
+  assert.deepEqual(ledger().items.map(item => [item.job_id, item.key]), [['J1', '5']]);
+  const complete = (goal_id, next = () => ({ value: 'completed' }), json = false, revision = current ? undefined : 1) => {
+    const args = { action: 'complete', ...(goal_id && { goal_id }), acknowledge_open_items: true };
+    if (revision !== undefined) args.revision = revision;
+    const exec = { name: 'update_goal', agent, arguments: json ? JSON.stringify(args) : Object.freeze(args) };
+    return h.handlers['tools/execute'](exec, () => next(exec.arguments));
+  };
+  const request = async goal => {
+    const refused = await complete(goal, () => assert.fail('缺少用户确认时调用了原生工具'));
+    assert.match(refused.error.message, /由用户确认这些未完成项/);
+  };
+  const confirm = (text = '第 5 条接受') => reply(text);
+  if (prepare) {
+    await request(current ? undefined : 'G1');
+    confirm(current ? '只允许 G1 带着缺口完成。第 5 条接受' : '第 5 条接受');
+  }
+  const confirmations = () => JSON.parse(readFileSync(path.join(state, 'goal-confirmations.json'), 'utf8')).confirmations;
+  return { complete, request, confirm, ledger, agent, state, confirmations };
+}
+
+for (const goal of ['G2', 'G1']) {
+  test(`goal confirmation: G1 success requires fresh consent for ${goal}`, async t => {
+    const { complete, confirm, ledger } = await goalConfirmationFixture(t);
+    assert.equal((await complete('G1')).value, 'completed');
+    const before = ledger();
+    assert.deepEqual(before.completions.map(entry => entry.acknowledged_by), ['user']);
+    const replay = await complete(goal);
+    assert.deepEqual(ledger(), before);
+    assert.match(replay.error.message, /由用户确认这些未完成项/);
+    confirm();
+    assert.equal((await complete(goal)).value, 'completed');
+    const { completions } = ledger();
+    assert.deepEqual(completions.map(entry => entry.goal_id), ['G1', goal]);
+    assert.notEqual(completions[0].confirmation_id, completions[1].confirmation_id);
+  });
+}
+
+test('goal confirmation: the ledger still rejects a consumed reply after the session returns to it', async t => {
+  const { agent, complete, request, confirm, ledger } = await goalConfirmationFixture(t);
+  const snapshot = agent.session.log.slice();
+  await complete('G1');
+  await request('G2');
+  confirm();
+  await complete('G2');
+  agent.session.log = snapshot;
+  assert.equal((await complete('G1')).isError, true);
+  assert.equal(ledger().completions.length, 2);
+});
+
+test('goal confirmation: a failed native call can retry only its original goal', async t => {
+  const { complete, ledger } = await goalConfirmationFixture(t);
+  assert.match((await complete()).error.message, /goal_id/);
+  assert.equal((await complete('G1', async () => ({ isError: true }))).isError, true);
+  assert.equal((await complete('G2')).isError, true);
+  await assert.rejects(complete('G1', async () => { throw new Error('native failure'); }), /native failure/);
+  assert.deepEqual(ledger().completions, []);
+  assert.equal((await complete('G1')).value, 'completed');
+});
+
+test('goal confirmation: concurrent calls cannot spend one user reply twice', async t => {
+  const { complete, ledger } = await goalConfirmationFixture(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const first = complete('G1', () => {
+    entered.resolve();
+    return release.promise;
+  });
+  await Promise.race([entered.promise, first]);
+  try {
+    assert.equal((await complete('G1')).isError, true);
+  } finally {
+    release.resolve({ value: 'completed' });
+    await first;
+  }
+  assert.equal(ledger().completions.length, 1);
+});
+
+test('goal confirmation: review rejection requests a typed reply instead of a card selection', async t => {
+  const { review } = reviewFocusFixture(t);
+  await assert.rejects(review('J1'), /直接在对话里打字回复.*第 5 条接受.*问答卡片的选择不算确认/);
+});
+
+test('goal binding regression: a reply requested for G1 cannot follow the current goal to G2', async t => {
+  const current = { id: 'G1', revision: 3 };
+  const { complete, ledger } = await goalConfirmationFixture(t, current);
+  current.id = 'G2';
+  assert.equal((await complete()).isError, true);
+  assert.equal((await complete('G2')).isError, true);
+  assert.deepEqual(ledger().completions, []);
+  assert.equal((await complete('G1')).value, 'completed');
+});
+
+test('goal binding regression: native completion receives the checked id even if the host switches goals', async t => {
+  const current = { id: 'G1', revision: 3 };
+  const { complete, ledger } = await goalConfirmationFixture(t, current);
+  for (const json of [false, true]) {
+    current.id = 'G1';
+    const result = await complete(undefined, input => {
+      current.id = 'G2';
+      assert.equal(typeof input, json ? 'string' : 'object');
+      const args = json ? JSON.parse(input) : input;
+      assert.equal(args.goal_id ?? current.id, 'G1');
+      assert.equal(args.revision, 3);
+      assert.equal(Object.hasOwn(args, 'acknowledge_open_items'), false);
+      return json ? { value: 'completed' } : { isError: true };
+    }, json);
+    if (json) assert.equal(result.value, 'completed');
+  }
+  assert.deepEqual(ledger().completions.map(entry => entry.goal_id), ['G1']);
+});
+
+async function failSecondGoal({ request, confirm, complete }) {
+  await request('G2');
+  confirm();
+  const failed = await complete('G2', () => ({ isError: true, value: 'native failure' }));
+  assert.equal(failed.value, 'native failure');
+}
+
+test('goal binding regression: restoring reply A while G1 is in flight cannot reclaim it after B fails', async t => {
+  const fixture = await goalConfirmationFixture(t);
+  const { agent, complete, ledger } = fixture;
+  const snapshot = agent.session.log.slice();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const first = complete('G1', () => {
+    entered.resolve();
+    return release.promise;
+  });
+  await Promise.race([entered.promise, first]);
+  try {
+    await failSecondGoal(fixture);
+    agent.session.log = snapshot;
+    assert.equal((await complete('G2')).isError, true);
+    assert.equal((await complete('G1')).isError, true);
+  } finally {
+    release.resolve({ value: 'completed' });
+    assert.equal((await first).value, 'completed');
+  }
+  assert.deepEqual(ledger().completions.map(entry => entry.goal_id), ['G1']);
+});
+
+test('goal binding regression: ledger rename EIO after native success cannot revive reply A', async t => {
+  const fixture = await goalConfirmationFixture(t);
+  const { agent, complete, ledger, state, confirmations } = fixture;
+  const snapshot = agent.session.log.slice();
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === path.join(state, 'accepted-open.json')) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+    rename(from, to);
+  });
+  assert.equal((await complete('G1')).value, 'completed');
+  fault.mock.restore();
+  assert.deepEqual(ledger().completions, []);
+  await failSecondGoal(fixture);
+  agent.session.log = snapshot;
+  assert.equal((await complete('G3')).isError, true);
+  assert.equal((await complete('G1')).isError, true);
+  assert.deepEqual(ledger().completions, []);
+  assert.deepEqual(Object.values(confirmations()).map(entry => [entry.goal_id, entry.status]), [['G1', 'consumed'], ['G2', 'bound']]);
+});
+
+test('goal binding regression: 500 later completions cannot evict a consumed confirmation', async t => {
+  const { agent, request, confirm, complete, ledger, confirmations } = await goalConfirmationFixture(t);
+  const snapshot = agent.session.log.slice();
+  assert.equal((await complete('G1')).value, 'completed');
+  const first = ledger().completions[0].confirmation_id;
+  for (let i = 2; i <= 501; i++) {
+    await request(`G${i}`);
+    confirm();
+    assert.equal((await complete(`G${i}`)).value, 'completed');
+  }
+  assert.equal(ledger().completions.length, 500);
+  assert.ok(!ledger().completions.some(entry => entry.confirmation_id === first));
+  agent.session.log = snapshot;
+  assert.equal((await complete('G502')).isError, true);
+  assert.equal((await complete('G1')).isError, true);
+  assert.equal(confirmations()[first].status, 'consumed');
+});
+
+test('goal confirmation state: a failed claim blocks native execution and a failed commit keeps the claim', async t => {
+  const { complete, state, confirmations } = await goalConfirmationFixture(t);
+  let fail = true;
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (fail && to === path.join(state, 'goal-confirmations.json')) throw new Error('EIO');
+    rename(from, to);
+  });
+  assert.match((await complete('G1', () => assert.fail('占用失败仍调用了原生工具'))).error.message, /目标确认状态.*EIO/);
+  assert.deepEqual(confirmations(), {});
+  fail = false;
+  const result = await complete('G1', () => {
+    fail = true;
+    return { value: 'completed' };
+  });
+  assert.match(result.error.message, /已完成.*无法撤销.*EIO/);
+  fail = false;
+  assert.equal(Object.values(confirmations())[0].status, 'claimed');
+  assert.equal((await complete('G1')).isError, true);
+});
+
+test('goal pending: consent stays on the requested revision through native rejection and retry', async t => {
+  const current = { id: 'G1', revision: 3 };
+  const { request, confirm, complete, ledger } = await goalConfirmationFixture(t, current, false);
+  await request('G1');
+  confirm('只允许 G1 的版本 A 完成。第 5 条接受');
+  current.revision = 4;
+  const seen = [];
+  const native = args => {
+    seen.push(args.revision);
+    return args.revision === current.revision ? { value: 'completed' } : { isError: true, value: 'stale' };
+  };
+  assert.equal((await complete(undefined, native)).value, 'stale');
+  assert.equal((await complete('G1', native, false, 4)).isError, true);
+  assert.equal((await complete('G1', native, false, 3)).value, 'stale');
+  assert.match((await complete('G1', native, false, 4)).error.message, /用户确认/);
+  assert.deepEqual(seen, [3, 3]);
+  assert.deepEqual(ledger().completions, []);
+  confirm();
+  assert.equal((await complete(undefined, native)).value, 'completed');
+});
+
+test('goal pending: two targets before one reply require a fresh single-target request', async t => {
+  const current = { id: 'G1', revision: 3 };
+  const { request, confirm, complete, ledger } = await goalConfirmationFixture(t, current, false);
+  await request();
+  current.id = 'G2';
+  assert.equal((await complete()).isError, true);
+  confirm('只允许 G1 带着缺口完成。第 5 条接受');
+  const denied = await complete();
+  assert.equal(denied.isError, true);
+  assert.match(denied.error.message, /多个目标同时在等确认，请一次只问一个目标，并重新发起确认请求/);
+  assert.deepEqual(ledger().completions, []);
+  current.id = 'G1';
+  await request();
+  confirm();
+  assert.equal((await complete()).value, 'completed');
+});
+
+test('goal pending: replacing a request excludes restored replies and same-millisecond replies', async t => {
+  const { agent, request, confirm, complete } = await goalConfirmationFixture(t, undefined, false);
+  const { log } = agent.session;
+  // 同毫秒换一条消息也要拒绝。日志时间略超前时，靠身份排除旧回复。
+  for (const offset of [0, 1]) {
+    confirm('第 5 条接受。');
+    log.at(-1).time += offset;
+    await request('G1');
+    const old = log.pop();
+    await request('G1');
+    log.push(old);
+    assert.equal((await complete('G1')).isError, true);
+    log.push({ ...old, seq: 11, time: Date.now() });
+    assert.equal((await complete('G1')).isError, true);
+    confirm();
+    assert.equal((await complete('G1')).value, 'completed');
+  }
+});
+
+test('review focus: update_goal still needs explicit consent for each job with a fifth criterion', async t => {
+  const { h, agent, expectPending, review, reply, ledger } = reviewFocusFixture(t);
+  await expectPending('J1');
+  reply('J1 第五条接受\nJ2 第五条接受');
+  await review('J1');
+  await review('J2');
+  const goal = () => h.handlers['tools/execute']({ name: 'update_goal', agent,
+    arguments: { action: 'complete', goal_id: 'G1', revision: 1, acknowledge_open_items: true } }, async () => ({ value: 'completed' }));
+  for (const text of ['第五条接受', 'J1 第五条接受', '第五条接受\nJ2 第五条接受']) {
+    reply(text);
+    assert.match((await goal()).error.message, /2 项.*J1.*J2.*由用户确认这些未完成项/);
+  }
+  assert.deepEqual(ledger().completions, []);
+  reply('J1 第五条接受\nJ2 第五条接受');
+  assert.equal((await goal()).value, 'completed');
+  assert.deepEqual(ledger().completions[0].job_ids, ['J1', 'J2']);
+});
+
 function decisionFixture(t, kind = 'task_conflict') {
   const { source, make, state } = acceptedFixtureHarness(t);
   const acceptance = Array.from({ length: 9 }, (_, i) => `验收项目 ${i + 1}`);
@@ -8683,6 +9097,8 @@ test('release B: accepted items stay visible across handover and require acknowl
   const refused = await goal(planner, false);
   assert.match(refused.error.message, /4 项.*c0874f（blocked）.*acknowledge_open_items: true/);
   assert.match(refused.error.message, /原任务的核验或后续轮次确认条目已满足时，用 codex_review 重记原任务/);
+  // 让请求确认的时间与这份历史会话的回复使用同一时钟。
+  t.mock.method(Date, 'now', () => at * 1000);
   assert.match((await goal(h, true, [reply(at - 0.5)])).error.message, /由用户确认这些未完成项/);
   assert.match((await goal(h, true, [reply(at + 1, '关闭核验')])).error.message, /由用户确认这些未完成项/);
   assert.match((await goal(h, true, [reply(at + 1, `确认接受 ${source.job_id} 第 1 条未满足`)])).error.message, /由用户确认这些未完成项/);
@@ -8701,12 +9117,17 @@ test('release B: accepted items stay visible across handover and require acknowl
   assert.equal((await goal(planner, true, [], true)).isError, true);
   assert.deepEqual(persisted().completions, []);
   assert.equal((await goal(planner, true)).content.at(-1).text, `目标以 4 项未完成项完成：${listed.job_id}`);
-  await goal(h, true, [reply(at + 1)]);
+  assert.equal((await goal(h, true, [reply(at + 1)])).value, 'native');
+  assert.match((await goal(h, true, [reply(at + 1)])).error.message, /由用户确认这些未完成项/);
   assert.match((await goal(h, true, [reply(at + 2, '这四条都接受')])).content.at(-1).text, /目标以 4 项未完成项完成/);
-  assert.deepEqual(persisted().completions.map(({ at: time, ...entry }) => [Number.isFinite(time), entry]), [
+  assert.deepEqual(persisted().completions.map(({ at: time, confirmation_id, ...entry }) => {
+    if (entry.acknowledged_by === 'user') assert.match(confirmation_id, /^[a-f0-9]{64}$/);
+    else assert.equal(confirmation_id, undefined);
+    return [Number.isFinite(time), entry];
+  }), [
     [true, { session: 'S2', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'planner' }],
-    [true, { session: 'S2', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
-    [true, { session: 'S2', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
+    [true, { session: 'S2', goal_id: 'G1', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
+    [true, { session: 'S2', goal_id: 'G1', open_count: 4, job_ids: [listed.job_id], acknowledged_by: 'user' }],
   ]);
   const value = await planner.tools.codex_run.execute(RUN, { agent: successor() });
   assert.equal(value.status, 'running');
@@ -9082,6 +9503,35 @@ function autoVerifyFixture(t) {
 }
 
 const settleAutoVerify = async () => { for (let i = 0; i < 12; i++) await tick(); };
+
+test('review focus: auto verification and review skeletons apply a fresh decision only to the focused job', async t => {
+  const f = autoVerifyFixture(t);
+  const h = f.load({ autoVerify: { mode: 'flagged', riskTier: true }, plannerAnswers: false,
+    startResult: (_, { stdin }) => ({ job_id: `V-${JSON.parse(stdin).context.verification_of}`, status: 'running' }) });
+  await settleAutoVerify();
+  const agent = agentAt('/work/original');
+  const report = { summary: '核对结果', criteria: [resultRow('格式', 'met')], files_changed: [], unresolved: [], blockers: [] };
+  for (const id of ['J1', 'J2']) {
+    h.finals[id] = f.completed(id, { structured: { ...report, deviations: ['交付格式有变化'] },
+      criteria_counts: { met: 1, not_met: 0, blocked: 0 }, files_changed: [] }, { acceptance: ['格式'] });
+  }
+  const review = { ...verifiedReview(h.finals.J1), status: 'accepted_deviations',
+    accepted_deviations: [{ kind: 'reported', index: 1, evidence: '已核对格式' }] };
+  const at = Date.now();
+  t.mock.method(Date, 'now', () => at);
+  await assert.rejects(h.tools.codex_review.execute(review, { agent }), /原会话尚未收到/);
+  agent.session.log.push({ type: 'user/message', at,
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '接受偏差第一条' }] } });
+  for (const id of ['J2', 'J1']) {
+    const value = await queryStatus(h, id, agent);
+    assert.match(value.next, id === 'J1' ? /也可以现在就记 codex_review J1/ : /核验结束后再按结论记 codex_review J2/);
+    const check = `V-${id}`;
+    h.finals[check] = f.completed(check, { structured: { ...report, deviations: [] } },
+      { write: false, verification_of: id, acceptance: ['格式'] });
+    const receipt = await queryStatus(h, check, agent);
+    assert.match(receipt.next, id === 'J1' ? /当前可用 status：verified、needs_changes、accepted_deviations/ : /偏差 reported#1 待原会话用户确认/);
+  }
+});
 
 for (const limit of [3, 5]) test(`admission: cancelled checks cannot hide the ${limit}-verification limit`, async t => {
   const fixture = autoVerifyFixture(t);

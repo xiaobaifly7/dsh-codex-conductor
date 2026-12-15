@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { prepareReview, reviewRejection, reviewSkeleton, TODO, INFERRED, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
-  speculativeBase, staleDownstream, downstreamAdvice, userDecisions } from './closeout.mjs';
+import { userDecisions, prepareReview, reviewRejection, reviewSkeleton, TODO, INFERRED, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
+  speculativeBase, staleDownstream, downstreamAdvice } from './closeout.mjs';
 
 test('refusal confirmation excludes examples, quotations and instructions to withhold approval', () => {
   const accept = '确认接受 J1 原拒答';
@@ -36,6 +36,23 @@ const report = (extra = {}) => ({ summary: 's', criteria: acceptance.map((criter
   files_changed: [], deviations: [], unresolved: [], blockers: [], ...extra });
 const source = (extra = {}, rep = {}) => ({ job_id: 'J1', status: 'completed', context: { owner: 'a', acceptance }, structured: report(rep), ...extra });
 const met = (index) => ({ index, status: 'met', evidence: `核对 ${index}` });
+
+test('review focus: an unnamed decision applies only to the focused job and never to a multi-job ledger', () => {
+  const jobs = Array.from({ length: 167 }, (_, i) => ({ job_id: `J${i + 1}`, title: '执行器报告' }));
+  const accepted = (reply, focus) => jobs.filter(({ job_id }) =>
+    userDecisions(job_id, reply, jobs, [5], focus).get('5') === 'open').map(job => job.job_id);
+  assert.deepEqual(accepted('第五条接受', 'J42'), ['J42']);
+  assert.deepEqual(accepted('J17 第五条接受', 'J42'), ['J17']);
+  assert.deepEqual(accepted('第五条接受'), []);
+  assert.deepEqual(accepted('J17 第五条接受'), ['J17']);
+  assert.equal(userDecisions('J42', '第五条接受', [], [5], 'J42').size, 0);
+  assert.equal(userDecisions('J1', '第五条接受', [jobs[0]], [5]).get('5'), 'open');
+});
+
+test('review focus regression: a job outside the current candidate pool cannot use focus', () => {
+  const jobs = [{ job_id: 'J2' }, { job_id: 'J3' }];
+  assert.equal(userDecisions('J1', '第五条接受', jobs, [5], 'J1').size, 0);
+});
 
 test('strict keeps any mapped not_met row even when a later row and the review say blocked', () => {
   const criteria = report().criteria;

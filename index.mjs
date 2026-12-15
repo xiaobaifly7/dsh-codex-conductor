@@ -236,9 +236,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const reply = lastUserText(log);
     return reply === cfg.autoResume.message ? '' : reply;
   };
+  const humanReply = event => isHumanUserEvent(event, { autoMessage: cfg.autoResume.message });
   const decisionReply = (log, job, owner) => {
     const event = userReplyEvent(log, job, owner, cfg.autoResume.message);
-    if (!isHumanUserEvent(event, { autoMessage: cfg.autoResume.message })) return;
+    if (!humanReply(event)) return;
     const at = event.at ?? event.time;
     if (Number.isFinite(at) && at <= job.finished_at * 1000) return;
     return event;
@@ -254,11 +255,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const decisionBindings = store.decisionBindings ??= new Map();
   const replyIdentity = event => createHash('sha256').update(JSON.stringify(
     [event.data.id, event.seq, event.at ?? event.time, messageText(event)])).digest('hex');
-  function bindReply(owner, event, purpose, targets) {
+  const decisionFocus = store.decisionFocus ??= new Map();
+  function takeDecisionFocus(owner, log, event) {
+    const focus = decisionFocus.get(owner);
+    if (!focus) return;
+    // 用日志位置区分同毫秒的先后。取消或其他真人消息也会结束这次等待。
+    const first = log.slice(focus.from, log.lastIndexOf(event) + 1).find(humanReply);
+    if (!first) return;
+    decisionFocus.delete(owner);
+    const at = event.at ?? event.time;
+    if (first === event && Number.isFinite(at) && at >= focus.at) return focus.job_id;
+  }
+  function bindReply(owner, event, purpose, targets, log) {
     const identity = replyIdentity(event);
     let binding = decisionBindings.get(owner);
     if (binding?.identity !== identity) {
       binding = { identity, purpose, targets, jobs: new Map() };
+      if (purpose === 'review') binding.focusJobId = takeDecisionFocus(owner, log, event);
       decisionBindings.set(owner, binding);
     }
     if (binding.purpose === purpose) return binding;
@@ -306,12 +319,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       candidates.length = 0;
     }
     const ids = candidates.map(job => job.job_id).sort().join(',');
-    const binding = bindReply(owner, event, 'review', ids);
+    const binding = bindReply(owner, event, 'review', ids, log);
     if (!binding) return empty;
     const snapshot = decisionSnapshot(source);
     if (!binding.jobs.has(source.job_id)) binding.jobs.set(source.job_id, snapshot);
     if (binding.jobs.get(source.job_id) !== snapshot) return empty;
-    const decisions = userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes);
+    const focusJobId = binding.focusJobId === source.job_id ? source.job_id : undefined;
+    const decisions = userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes, focusJobId);
     const confirmation = refused && binding.targets === ids && decisions.get('refusal') === 'open'
       ? { owner, job_id: source.job_id, event_at: at / 1000, event_id: binding.identity, snapshot } : undefined;
     return { decisions, candidates, confirmation };
@@ -1457,6 +1471,81 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const ledgerJobIds = (items) => [...new Set(items.map(item => item.job_id))];
   const ownerKeys = item => (item.blocker_ids?.length ? item.blocker_ids : ['']).map(id => JSON.stringify([item.unit, id]));
   const itemId = ({ job_id, key, at }) => JSON.stringify([job_id, key, at]);
+  // 完成台账只保留最近 500 条，确认的占用和消费必须独立保留。
+  function updateGoalConfirmations(update) {
+    const file = path.join(stateDirectory, 'goal-confirmations.json');
+    return withStateLock(file, () => {
+      let state;
+      try { state = JSON.parse(readFileSync(file, 'utf8')); }
+      catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        // 首次建立时接续旧版本已经记录的消费。
+        const previous = readLedger().completions.filter(entry => entry.confirmation_id);
+        const confirmations = Object.fromEntries(previous.map(({ confirmation_id, goal_id }) =>
+          [confirmation_id, { goal_id, status: 'consumed' }]));
+        state = { pending: {}, confirmations };
+      }
+      if (![state?.pending, state?.confirmations].every(value => value && typeof value === 'object' && !Array.isArray(value))) {
+        throw new Error('goal-confirmations.json 格式错误');
+      }
+      const result = update(state);
+      writeJsonAtomic(file, state);
+      return result;
+    });
+  }
+  function claimGoalConfirmation(owner, args, current, items, event, candidates, acknowledge) {
+    const { goal_id: goalId, revision } = args;
+    const targets = JSON.stringify(items.map(itemId).sort());
+    // bindReply 仍负责与 codex_review 互斥，目标和消费状态只认文件。
+    const binding = event && bindReply(owner, event, 'goal', targets);
+    const id = binding?.identity;
+    const reply = binding && messageText(event);
+    const accepted = reply && candidates.every(({ job_id }) => {
+      const open = items.filter(item => item.job_id === job_id);
+      const indexes = open.filter(item => item.index).map(item => item.index).sort((a, b) => a - b);
+      const decisions = userDecisions(job_id, reply, candidates, indexes);
+      return open.every(item => decisions.get(item.key) === 'open');
+    });
+    return updateGoalConfirmations(({ pending, confirmations }) => {
+      const request = pending[owner];
+      // 旧记录的 previous 是单个 ID。替换请求时保留所有已排除的回复。
+      const previous = new Set([].concat(request?.previous ?? []));
+      const fresh = request?.goal_id && id && !previous.has(id) && (event.at ?? event.time) > request.at;
+      if (id) previous.add(id);
+      const conflict = 'update_goal: 多个目标同时在等确认，请一次只问一个目标，并重新发起确认请求。';
+      if (request?.multiple && fresh) {
+        pending[owner] = { previous: [...previous] };
+        return { refusal: conflict };
+      }
+      // 回复只授权发问时的目标及版本。原生拒绝旧版本后，重试也不能换版本。
+      if (fresh && accepted && !Object.hasOwn(confirmations, id) && request.targets === targets && request.revision) {
+        confirmations[id] = { session: owner, goal_id: request.goal_id, revision: request.revision, targets, status: 'bound' };
+        delete pending[owner];
+      }
+      const record = confirmations[id];
+      if (!accepted || record?.status !== 'bound' || record.session !== owner ||
+          record.goal_id !== goalId || record.targets !== targets || !record.revision ||
+          (revision !== undefined && revision !== record.revision)) {
+        const requestedRevision = revision ?? (current?.id === goalId ? current.revision : undefined);
+        if (!Number.isSafeInteger(requestedRevision) || requestedRevision < 1) {
+          return { refusal: 'update_goal: 无法确定目标版本，请传入当前目标的 revision。' };
+        }
+        const multiple = request?.goal_id && !fresh && (request.multiple || request.goal_id !== goalId);
+        pending[owner] = { goal_id: goalId, revision: requestedRevision, targets, at: Date.now(), previous: [...previous], multiple };
+        return multiple ? { refusal: conflict } : {};
+      }
+      if (acknowledge) record.status = 'claimed';
+      return { id, revision: record.revision };
+    });
+  }
+  function finishGoalConfirmation(id, success) {
+    updateGoalConfirmations(({ confirmations }) => {
+      const record = confirmations[id];
+      if (record?.status !== 'claimed') throw new Error('找不到已占用的目标确认');
+      if (success) confirmations[id] = { goal_id: record.goal_id, revision: record.revision, status: 'consumed' };
+      else record.status = 'bound';
+    });
+  }
   const laterRoundHint = (items) => {
     const marked = items.filter(item => item.later_met_by);
     const rounds = [...new Set(marked.map(item => item.later_met_by))];
@@ -2960,6 +3049,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const goalArguments = (value) => {
     try { return typeof value === 'string' ? JSON.parse(value) : value; } catch { return undefined; }
   };
+  const goalError = message => ({ isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] });
   // 收尾护栏：本会话有未收尾的已结束任务时返回拒绝说明，否则返回空串；读不到记录或判定出错时放行并记警告。
   // runner 任务号形如 YYYYMMDD-HHMMSS-xxxxxx，Codex 线程号是 UUID，两者不会重合。只读查询误传线程号时，
   // 解析为本会话（含交接前任）在该线程上最新的任务；验收、核验、续接、取消仍要求确切的任务号。
@@ -7006,6 +7096,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       Number.isFinite(result.verification?.time) && result.verification.time > previousTime && !unknownState(result);
     let ledger = {};
     if (appended && CLOSED.includes(review.status)) {
+      if (decisionFocus.get(owner)?.job_id === job_id) decisionFocus.delete(owner);
+      const binding = decisionBindings.get(owner);
+      if (binding?.focusJobId === job_id) delete binding.focusJobId;
       if (confirmation) {
         check();
         const file = proofFile(source);
@@ -7172,11 +7265,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         confirmedDeviations(review.accepted_deviations, decisions));
       const mayClose = confirmed || (plannerDecides && !review.accepted_deviations?.length && opened.length > 0 &&
         (ownerBlockerIds(source.structured?.blockers).length > 0 || opened.every(entry => entry.owner_only || entry.historical_gap)));
+      const requestConfirmation = () => decisionFocus.set(owner, { job_id: source.job_id, at: Date.now(), from: log.length });
       if (!prepared.openUnsupported && (review.accepted_deviations?.length || openAccepted(review)) && !mayClose) {
         const pending = reviewTargets(source).deviations.filter(item => !confirmedDeviations([item], decisions));
         const details = pending.map(item => `${item.kind === 'reported' ? '报告偏差' : '范围外改动'}第 ${item.index} 项「${item.text}」`);
         const message = `原会话尚未收到作业结束后的用户确认，未写入核验记录。任务「${decisionTitle(source)}」` +
           (details.length ? `待确认${details.join('、')}` : '仍有未满足项待确认') + `。${confirmationHint(candidates)}`;
+        requestConfirmation();
         throw new Error(cfg.actionableReceipts ? reviewRejection(job_id, source, { ...prepared, problems: [...prepared.problems, message] }, { owner, recent: recentRejections })
           : `codex_review: ${message}`);
       }
@@ -7204,7 +7299,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           }
         }
         if (prepared.unsupported) countCloseout(owner, 'rejected_unsupported');
-        if (prepared.openUnsupported) countCloseout(owner, 'rejected_open_unsupported');
+        if (prepared.openUnsupported) {
+          countCloseout(owner, 'rejected_open_unsupported');
+          requestConfirmation();
+        }
         const running = verification_id && prepared.unsupported && !prepared.openUnsupported ? `核验 ${verification_id} 正在跑，等它结束再记；` : '';
         throw new Error(reviewRejection(job_id, source, prepared, { owner, recent: recentRejections, candidates }) + (running ? `\n${running}` : ''));
       }
@@ -14223,12 +14321,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let goal;
     const goalArgs = exec.name === 'update_goal' && goalArguments(exec.arguments);
     if (goalArgs?.action === 'complete') {
-      goal = {};
-      // 宿主冻结参数对象，但工具体在中间件之后从 exec 读取参数。
-      const { acknowledge_open_items, ...nativeArgs } = goalArgs;
-      if (Object.hasOwn(goalArgs, 'acknowledge_open_items')) {
-        exec.arguments = typeof exec.arguments === 'string' ? JSON.stringify(nativeArgs) : nativeArgs;
-      }
+      goal = { jobs: new Map() };
       const owner = exec.agent?.id;
       const parked = parkedGoalRefusal(owner) || (cfg.dagDispatch.enabled ? dagGoalRefusal(owner) : '');
       const log = exec.agent?.session?.log;
@@ -14236,45 +14329,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       goal.onlyDelivery = !usedConductor(exec.agent);
       goal.earlierDispatch = inherited || !Array.isArray(log) ||
         log.some(event => dispatchCall(event) && (event.at ?? event.time) < closeoutFrom * 1000);
-      let refusal = parked || (!goal.onlyDelivery || inherited
+      const closeout = parked || (!goal.onlyDelivery || inherited
         ? await closeoutCheck(owner, 'update_goal', exec.signal, undefined, goal) : '');
-      const goalJobs = new Map();
-      const ledger = parked ? undefined : await acceptedOpenLedger(owner, exec.signal, goalJobs);
-      refusal = parked || parkedGoalRefusal(owner) || refusal;
-      const items = ledger?.items;
-      if (!refusal) {
-        goal.ledgerUnreadable = ledger === null;
-        if (items?.length) {
-          const jobIds = ledgerJobIds(items);
-          const candidates = jobIds.map(job_id => goalJobs.get(job_id) ?? { job_id });
-          const listing = candidates.map(job => {
-            const title = decisionTitle(job);
-            const statuses = new Set(items.filter(item => item.job_id === job.job_id).map(item => item.status));
-            return `${title === job.job_id ? '' : `「${title}」`}${job.job_id}（${[...statuses].join('、')}）`;
-          });
-          const event = decisionReply(exec.agent.session?.log ?? [], { finished_at: Math.max(...items.map(item => item.at)) }, owner);
-          const targets = JSON.stringify(items.map(itemId).sort());
-          const reply = event && bindReply(owner, event, 'goal', targets)?.targets === targets && messageText(event);
-          const userConfirmed = cfg.plannerAnswers || jobIds.every(id => {
-            const open = items.filter(item => item.job_id === id);
-            const indexes = open.filter(item => item.index).map(item => item.index).sort((a, b) => a - b);
-            const decisions = userDecisions(id, reply, candidates, indexes);
-            return open.every(item => decisions.get(item.key) === 'open');
-          });
-          if (!userConfirmed || acknowledge_open_items !== true) {
-            refusal = `update_goal: 本会话含前任仍有 ${items.length} 项未完成但接受的条目：${listing.join('、')}。` +
-              (userConfirmed ? '' : `请先由用户确认这些未完成项，单独询问是否接受带着这些缺口完成目标。${confirmationHint(candidates)}`) +
-              '原任务的核验或后续轮次确认条目已满足时，用 codex_review 重记原任务即可销项；否则请在 update_goal(action=complete) 中传 acknowledge_open_items: true。';
-          } else {
-            goal.completion = { session: owner, open_count: items.length, job_ids: jobIds,
-              acknowledged_by: cfg.plannerAnswers ? 'planner' : 'user' };
-          }
-        }
-      }
-      if (refusal) {
-        refusal = [refusal, laterRoundHint(items ?? [])].filter(Boolean).join('\n');
-        return { isError: true, error: { message: refusal }, content: [{ type: 'text', text: `Error: ${refusal}` }] };
-      }
+      const ledger = parked ? undefined : await acceptedOpenLedger(owner, exec.signal, goal.jobs);
+      const refusal = parked || parkedGoalRefusal(owner) || closeout;
+      if (refusal) return goalError([refusal, laterRoundHint(ledger?.items ?? [])].filter(Boolean).join('\n'));
+      goal.ledgerUnreadable = ledger === null;
+      goal.items = ledger?.items;
     }
     if (inWorkspace(sessionCwd(exec), cfg.roots) && !directMode(exec.agent?.id)) {
       let denied;
@@ -14354,8 +14415,67 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(closeouts ? { closeout_stats: closeouts } : {}) } } : {}),
         content: [...(result.content ?? []), { type: 'text', text: line }] };
     }
-    if (goal?.unreviewedWrites?.length || goal?.completion || goal?.ledgerUnreadable) {
-      const result = await next();
+    if (goal) {
+      // 宿主冻结参数对象，但工具体在中间件之后从 exec 读取参数。
+      const { acknowledge_open_items, ...nativeArgs } = goalArgs;
+      const { items } = goal;
+      if (items?.length) {
+        const owner = exec.agent.id;
+        const jobIds = ledgerJobIds(items);
+        const candidates = jobIds.map(job_id => goal.jobs.get(job_id) ?? { job_id });
+        goal.completion = { session: owner, open_count: items.length, job_ids: jobIds,
+          acknowledged_by: cfg.plannerAnswers ? 'planner' : 'user' };
+        if (!cfg.plannerAnswers) {
+          let current;
+          if (nativeArgs.goal_id === undefined || nativeArgs.revision === undefined) {
+            try { current = ctx.get?.('goals')?.get?.(exec.agent); } catch {}
+            if (nativeArgs.goal_id === undefined) nativeArgs.goal_id = current?.id;
+          }
+          const goalId = nativeArgs.goal_id;
+          if (typeof goalId !== 'string' || !goalId || goalId.trim() !== goalId) {
+            return goalError('update_goal: 无法确定要带着未完成项完成的目标，请传入当前目标的 goal_id。');
+          }
+          const event = decisionReply(exec.agent.session?.log ?? [], { finished_at: Math.max(...items.map(item => item.at)) }, owner);
+          goal.completion.goal_id = goalId;
+          try {
+            const claim = claimGoalConfirmation(owner, nativeArgs, current, items, event, candidates, acknowledge_open_items === true);
+            if (claim.refusal) return goalError(claim.refusal);
+            goal.completion.confirmation_id = claim.id;
+            nativeArgs.revision = claim.revision;
+          } catch (error) {
+            return goalError(`update_goal: 无法读写目标确认状态，已拒绝本次调用：${errorText(error)}`);
+          }
+        }
+        const userConfirmed = cfg.plannerAnswers || goal.completion.confirmation_id;
+        if (!userConfirmed || acknowledge_open_items !== true) {
+          const listing = candidates.map(job => {
+            const title = decisionTitle(job);
+            const statuses = new Set(items.filter(item => item.job_id === job.job_id).map(item => item.status));
+            return `${title === job.job_id ? '' : `「${title}」`}${job.job_id}（${[...statuses].join('、')}）`;
+          });
+          const refusal = `update_goal: 本会话含前任仍有 ${items.length} 项未完成但接受的条目：${listing.join('、')}。` +
+            (userConfirmed ? '' : `请先由用户确认这些未完成项，单独询问是否接受带着这些缺口完成目标。${confirmationHint(candidates)}`) +
+            '原任务的核验或后续轮次确认条目已满足时，用 codex_review 重记原任务即可销项；否则请在 update_goal(action=complete) 中传 acknowledge_open_items: true。';
+          return goalError([refusal, laterRoundHint(items)].filter(Boolean).join('\n'));
+        }
+      }
+      if (Object.hasOwn(goalArgs, 'acknowledge_open_items')) {
+        exec.arguments = typeof exec.arguments === 'string' ? JSON.stringify(nativeArgs) : nativeArgs;
+      }
+      if (!goal.unreviewedWrites?.length && !goal.completion && !goal.ledgerUnreadable) return next();
+      const id = goal.completion?.confirmation_id;
+      let result, nativeError;
+      try { result = await next(); }
+      catch (error) { nativeError = error; }
+      if (id) {
+        const success = result && !result.isError;
+        try { finishGoalConfirmation(id, success); }
+        catch (error) {
+          const outcome = success ? '原生目标已完成，无法撤销' : '原生调用失败';
+          return goalError(`update_goal: ${outcome}，无法更新目标确认状态：${errorText(error)}`);
+        }
+      }
+      if (nativeError) throw nativeError;
       if (result.isError) return result;
       const content = [...(result.content ?? [])];
       if (goal.unreviewedWrites?.length) content.push({ type: 'text',
