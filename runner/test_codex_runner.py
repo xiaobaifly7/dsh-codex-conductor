@@ -9484,6 +9484,23 @@ class RunnerTests(unittest.TestCase):
             self.started_jobs.add(Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / receipt["job_id"])
         return receipt
 
+    def test_planner_gap_closes_refusal_once_with_a_signed_blocked_review(self):
+        import codex_runner as runner
+
+        _, _, parent, _ = self.planner_fixture(refused=True, sign=False)
+        job = self.control("status", parent.name)
+        resolution = dict(job_id=parent.name, snapshot=runner.refusal_snapshot(job), outcome="empty")
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution,
+                                    notes="拒答未补成、已按偏差结案。未交付文件 sub/a.txt、sub/b.txt。未满足验收项 Criterion one。提交为空。")
+        submit = lambda body: self.submit_review(parent.name, self.signed_request("review", body), "owner-a")
+        self.assertEqual(submit(review)["error_kind"], "bad_arguments")
+        review["criteria"] = [dict(index=1, status="blocked", evidence="提交为空", accepted="无交付")]
+        self.assertEqual(self.submit_review(parent.name, review, "owner-a")["error_kind"], "bad_arguments")
+        result = submit(review)
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+        self.assertEqual(result["verification"]["planner_resolution"], resolution)
+        self.assertEqual(submit(review)["error_kind"], "bad_arguments")
+
     def run_planner_bridge(self, request, *, revoke=False):
         # The test runs inside WSL, so only replace the wsl.exe transport.
         script = """
@@ -9580,18 +9597,19 @@ class RunnerTests(unittest.TestCase):
                 self.stored_job("verified", {"status": "completed", "verification_version": version,
                                              "structured": self.sample_report()}, engine="codex", context=check,
                                 sandbox="read-only", model="codex/gpt-6.3-astra")
-                self.assertEqual(self.submit_review(job["job_id"], self.sample_review(), "owner-a")["error_kind"],
-                                 "bad_arguments")
                 original = self.control("status", parent.name)
                 delivery = dict(child_id=job["job_id"], commit=job["worktree_commit"], verification_id="verified",
                                 verification_version=version, verified_at=self.control("status", "verified")["finished_at"])
-                proof = dict(owner="owner-a", job_id=parent.name, event_at=time.time(), event_id="1" * 64,
-                             snapshot=runner.refusal_snapshot(original), delivery=delivery)
-                review = self.sample_review(status="accepted_deviations", owner_confirmation=proof)
-                accepted = self.submit_review(parent.name, self.signed_request("review", review), "owner-a")
-                self.assertEqual(accepted.get("verification_status"), "accepted_deviations", accepted)
+                proof = dict(job_id=parent.name, snapshot=runner.refusal_snapshot(original),
+                             outcome="delivered", delivery=delivery)
+                review = self.sample_review(status="accepted_deviations", planner_resolution=proof)
+                self.assertEqual(self.submit_review(parent.name, self.signed_request("review", review), "owner-a")["error_kind"],
+                                 "bad_arguments")
                 self.assertEqual(self.submit_review(job["job_id"], self.sample_review(), "owner-a")["verification_status"],
                                  "verified")
+                accepted = self.submit_review(parent.name, self.signed_request("review", review), "owner-a")
+                self.assertEqual(accepted.get("verification_status"), "accepted_deviations", accepted)
+                self.assertEqual(accepted["verification"]["planner_resolution"], proof)
             else:
                 self.assertEqual(job["context"]["continuation"]["parent_job_id"], parent.name)
                 self.assertNotIn("supersedes_job_id", row["context"])

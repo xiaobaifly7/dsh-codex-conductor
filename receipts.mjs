@@ -206,14 +206,17 @@ export function plannerFallbackNotice(decision) {
     review: '先复查原槽、已有产物和证据，保留交付缺口。',
     wait: '等待输入、约束或环境发生变化。',
     inspect: '由当前 DeepSeek 调用 codex_planner_fallback(action="inspect") 核对可补交文件。',
-    pending_confirmation: '补交通过，原拒答待确认。请原会话用户本人确认偏差。',
   }[action];
   return `Gemini 父单 ${parent_job_id}${child_job_id ? `，DeepSeek 补交单 ${child_job_id}` : ''}（${reason}）。${hint ?? ''}`;
 }
 
 // resumed：这次是否带了 resume；codex_status 不知道时传 undefined，按 runner 有没有给 thread_id 判断
 // readOnly：这次是不是只读任务；host_access=true、write=false 的任务沙箱是 danger-full-access，只能由调用方告知
-export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false, verifyPaused = false } = {}) {
+export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false, verifyPaused = false, plannerFallback } = {}) {
+  const resolution = value.verification?.planner_resolution;
+  if (resolution && value.verification_status === 'accepted_deviations') {
+    return resolution.outcome === 'delivered' ? value.verification.notes : `请向用户如实汇报：${value.verification.notes}`;
+  }
   const blocking = blockingState(value);
   if (blocking.next_action === 'done' && reportOnly(value)) {
     return `${PAUSED_REVIEW}。已按执行报告结案，完整依据可用 codex_output artifact=review 重读。` +
@@ -230,13 +233,14 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     if (value.status !== 'completed' || value.worktree_commit_error || value.needs_manual_review) {
       return relation + '补交未完成，保留现场，转人工复核。';
     }
-    return relation + (verifyPaused ? '等待恢复独立 Astra 核验。' : '核对该提交的独立 Astra 核验结果，再复核父子单。') +
-      (value.context?.routing?.planner_reason === 'model_refused' ? '原拒答须由原会话用户本人确认。' : '');
+    return relation + (verifyPaused ? '等待恢复独立 Astra 核验。' : '核对该提交的独立 Astra 核验结果，再逐项复核子单。') +
+      (value.context?.routing?.planner_reason === 'model_refused' && plannerFallback === 'guarded' ? '复核通过后原拒答自动结案。' : '');
   }
   if (value.error_kind === 'model_refused' && value.refusal_scope) {
     return failureReceipt(value, `${REFUSAL_LABELS[value.refusal_scope] ?? '模型拒绝'}，未验收`) +
       (value.refusal_scope === 'partial' ? '保留已完成部分和原始逐项结果，另行核对可交付内容。' : '') +
-      '不要原样重派或自动续接。偏差结案须由原会话用户本人确认。';
+      (plannerFallback === 'guarded' && value.context?.routing?.planner_authorized !== undefined
+        ? '按补交通知处理，向用户如实汇报交付缺口。' : '不要原样重派或自动续接。偏差结案须由原会话用户本人确认。');
   }
   if (verifyPaused && value.context?.verification_of && (value.status === 'failed' ||
       (value.status === 'completed' && ['invalid', 'missing'].includes(value.report_status)))) {
