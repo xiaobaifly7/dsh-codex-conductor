@@ -960,7 +960,7 @@ for (const mode of ['auto', 'named', 'reload']) test(`${mode} resume: a throwing
   assert.deepEqual(f.messages, []);
 });
 
-test('plannerFallback native goals.resume cannot reuse the owner message before recovery', async t => {
+test('plannerFallback native goals.resume permits parent lookup but keeps prior replies out of refusal confirmation', async t => {
   const { apply } = await import('./index.mjs');
   const f = fixture(t, 'autoresume');
   const ownerMessage = () => ({ type: 'user/message', time: Date.now(), data: {
@@ -996,9 +996,11 @@ test('plannerFallback native goals.resume cannot reuse the owner message before 
   assert.deepEqual(f.messages, []);
   for (const agent of f.agents.values()) {
     agent.session.log.push(start());
-    await assert.rejects(inspect(agent), /自动续接无补交权限/);
-    agent.session.log.push(ownerMessage());
     await assert.rejects(inspect(agent), /reached parent lookup/);
+    assert.equal(resumeMod.plannerOwnerEvent(agent), undefined);
+    const reply = ownerMessage();
+    agent.session.log.push(reply);
+    assert.equal(resumeMod.plannerOwnerEvent(agent), reply);
   }
   assert.equal(f.resumes.length, 3);
   assert.equal(queries, 3);
@@ -1012,6 +1014,7 @@ test('plannerFallback native goals.resume cannot reuse the owner message before 
   const fresh = ownerMessage();
   session.log.push(fresh);
   f.bus.emit('session/event', session, fresh);
+  assert.equal(resumeMod.plannerOwnerEvent(unknown), fresh);
   await assert.rejects(inspect(unknown), /reached parent lookup/);
 });
 

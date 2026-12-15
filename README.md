@@ -4,7 +4,20 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 [English](#english)
 
-候选版本为 `0.9.269`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本为 `0.9.283`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 自动续接时补交 Gemini 作业
+
+`plannerFallback` 默认 `off`，`observe` 只提示补交机会。启用 `guarded` 后，受管的 DeepSeek 原会话可在自动续接、Goal 续轮、重启或热重载恢复时直接检查并补交符合条件的 Gemini 作业。即使恢复时无法确定日志位置，只要当前会话日志可读，也无需用户再发消息。完整拒答须通过宿主独立裁决，零产物须核实交付缺口。
+
+补交仅限原单 `scope` 内的必写文件。用户停止后，停止前的作业失去补交资格。新的本人消息会使未用的补交句柄失效。已交接的会话只能查看记录。
+
+对符合条件的 Gemini 完整拒答，`guarded` 自动处理父单结案，无需本人确认。
+
+- Astra 对补交提交独立核验通过后，规划端用 `codex_review` 逐项复核子单。子单记为 `verified` 后，插件将原拒答记为 `accepted_deviations`，关联子单、提交和核验记录。
+- DeepSeek 提交空 `changes`、补交子单失败、Astra 核验未通过，或宿主缺少独立裁决服务时，父单按 `accepted_deviations` 结案。回执和复核记录列出未交付文件、未满足的验收项和原因，规划端须向用户如实汇报“拒答未补成、已按偏差结案”。这些缺口随 Goal 结案保留，未通过核验的改动仍禁止合并。
+
+升级后，`guarded` 会重新检查 `0.9.282` 标记为 `planner_authorized: false` 的作业。旧版对自动续接和 `observe` 作业使用同一标记。派单时为 `off` 的作业缺少该字段，无法补交。
 
 `0.9.239`：原会话恢复派活前，若整条后继链都在本宿主归档列表中，且已加载的后继没有运行中或未知状态，插件自动撤回原会话到直接后继的交接，恢复任务归属和通知路由，并在交接历史记录原因“后继已归档，前任恢复工作”。不加载冷会话，也不把 `session/not-found` 当作放行依据；条件不满足时保留交接，并提示到插件面板手动撤回。后继会话不因前任活动而被阻挡。
 
@@ -730,7 +743,20 @@ python3 tools/dispatch_stats.py selftest
 
 Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the model comparison. Override the default `~/.local/state/codex-runner/jobs` with `--jobs-dir`. Only A/B-marked jobs count. Completion and review shares use job totals, self-reported shares use criterion totals, and final outcomes use threads and their continuation chains. Rework counts rounds after the first job in each group. Median duration uses recorded durations.
 
-The candidate version is `0.9.269`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
+The current version is `0.9.283`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
+
+### Completing Gemini jobs after automatic recovery
+
+`plannerFallback` defaults to `off`. `observe` only reports opportunities. With `guarded`, the original managed DeepSeek session can inspect and submit eligible Gemini work during automatic continuation, a new goal round, or recovery after a restart or hot reload. A readable session log suffices even if its recovery offset is unknown. A full refusal requires an independent host decision. A job with no output requires a confirmed delivery gap.
+
+DeepSeek can submit only required files within the original `scope`. A user stop excludes earlier jobs. A new owner message invalidates unused submission handles. A session that has handed over its work is read-only.
+
+For eligible full Gemini refusals, `guarded` closes the parent automatically without an owner reply.
+
+- After Astra independently checks the submission, the planner reviews the child criterion by criterion with `codex_review`. Once the child is `verified`, the plugin records `accepted_deviations` on the refused parent and links the child, commit and verification.
+- Empty `changes`, a failed child, a negative Astra check or an unavailable host decision service result in `accepted_deviations` on the parent. The receipt and review list undelivered files, unmet criteria and reasons. The planner must tell the user that the refusal remained unresolved and was closed with deviations. Goal completion retains these gaps. Unverified changes stay blocked from merging.
+
+After an upgrade, `guarded` rechecks `0.9.282` jobs marked `planner_authorized: false`. That release used the same flag for automatic continuation and `observe`. Jobs dispatched with `off` lack the field and remain ineligible.
 
 `0.9.239`: Before restoring dispatch in a predecessor session, the plugin automatically reverts its direct hand-over only when every successor is archived in this host and no loaded successor is running or has an unknown status. This restores task ownership and notice routing and records the reason in hand-over history. It neither loads cold sessions nor treats `session/not-found` as permission to proceed. Otherwise, the link stays in place and the refusal points to manual reversion in the plugin panel. Successors are never blocked by predecessor activity.
 

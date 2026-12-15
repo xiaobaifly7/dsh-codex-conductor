@@ -1750,7 +1750,7 @@ export function computeIntentState(intent, facts = {}) {
   if (!hasUnsupersededFailure && !runningExecCount && !verifyingCount) {
     const refusal = execJobs.find(job => job.error_kind === 'model_refused' && !PASSING_VERIFICATION.has(job.verification_status));
     if (refusal) return attachWarnings({ state: 'waiting_user', state_label: INTENT_STATE_LABELS.waiting_user,
-      reason: `任务 ${refusal.job_id} 原拒答待用户本人确认`, job_counts });
+      reason: `任务 ${refusal.job_id} 原拒答待结案，请核对补交和复核记录`, job_counts });
   }
   const hasKnownActivity = runningExecCount || verifyingCount || activeMergeIssues.length || plannerPending || hasAutoResolveResolving;
   const hasUnknownJob = jobs.some(job =>

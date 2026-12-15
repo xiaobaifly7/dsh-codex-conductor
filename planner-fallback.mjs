@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 const query = new URL(import.meta.url).search;
 const { gitRun } = await import(new URL(`./worktree.mjs${query}`, import.meta.url));
 const { validReport } = await import(new URL(`./workflow.mjs${query}`, import.meta.url));
-const { mustVerifyCriteria, verifyCriterionItem } = await import(new URL(`./closeout.mjs${query}`, import.meta.url));
+const { mustVerifyCriteria, verifyCriterionItem, flaggedCriteria, reviewTargets, prepareReview } = await import(new URL(`./closeout.mjs${query}`, import.meta.url));
 
 export const ASTRA = 'codex/gpt-6.3-astra';
 export const plannerChild = job => Boolean(job?.context?.routing?.planner_parent_job_id || job?.context?.planner_parent_job_id);
@@ -62,6 +62,46 @@ export function plannerFiles(source) {
   return { files, cwd };
 }
 
+export function plannerReview(parent, resolution, reason, child) {
+  const { files } = plannerFiles(parent);
+  const delivery = resolution.delivery;
+  const { acceptance, deviations } = reviewTargets(parent);
+  const notes = delivery
+    ? `原拒答 ${parent.job_id} 已自动结案。补交单 ${child.job_id} 通过 Astra 核验 ${delivery.verification_id} 和逐项复核。`
+    : `拒答未补成、已按偏差结案。原单 ${parent.job_id}。未交付文件（按验收结果）${files.join('、')}。` +
+      `未满足验收项（原单）${acceptance.map((text, i) => `${i + 1}. ${text}`).join('、')}。原因：${reason}`;
+  const support = {};
+  const result = (key, evidence) => {
+    if (!delivery) return { status: 'blocked', evidence: reason, accepted: '按补交失败记录偏差，保留未交付事实' };
+    support[key] = ['verification', 'must_verify'];
+    return { status: 'met', evidence: `补交单 ${child.job_id}，Astra ${delivery.verification_id}。${evidence}` };
+  };
+  const criteria = acceptance.map((_, i) => ({ index: i + 1, ...result(String(i + 1),
+    child?.verification?.criteria?.find(row => row.index === i + 1)?.evidence) }));
+  const report_rows = flaggedCriteria(parent).filter(row => row.row).map(({ row }) =>
+    ({ row, status: 'blocked', evidence: '原拒答报告行与验收清单不匹配', accepted: notes }));
+  const prepared = prepareReview({ status: 'accepted_deviations', criteria, notes, report_rows,
+    accepted_deviations: deviations.map(({ kind, index }) => ({ kind, index, evidence: notes })) },
+  { ...parent, support, evidenceLevel: 'independent' });
+  if (prepared.problems.length) throw new Error(prepared.problems.join('。'));
+  prepared.review.planner_resolution = resolution;
+  return prepared;
+}
+
+export function failedPlannerCheck(parent, child, check) {
+  const context = check?.context;
+  if (check?.task_options?.engine !== 'codex' || check.task_options.model !== ASTRA ||
+      context?.owner !== parent.context.owner || context?.verification_of !== child.job_id ||
+      context.write !== false || context.routing?.planner_verify_parent !== parent.job_id ||
+      context.routing.worktree_verify_commit !== child.worktree_commit || !child.worktree_commit ||
+      !(check.finished_at > child.finished_at)) return;
+  if (check.status === 'failed') return check.error || check.error_kind || '核验作业失败';
+  const report = check.structured ?? check.report;
+  if (check.status !== 'completed' || !validReport(report)) return;
+  return [...report.criteria.filter(row => row.status !== 'met').map(row => `${row.criterion}（${row.status}）${row.evidence}`),
+    ...(report.blockers ?? []).map(row => row.message), ...report.unresolved, ...report.deviations].join('。');
+}
+
 // Read immutable blobs, never the former slot (it may already be assigned to another job).
 export async function plannerSnapshot(repo, base, files, paths, signal) {
   if (!Array.isArray(paths) || paths.some(file => !files.includes(file))) throw new Error('仅允许读取原必写文件范围。');
@@ -108,7 +148,7 @@ function validatePlannerChanges({ changes, criteria }, { files, source }) {
   if (pending.size) throw new Error(`缺少必写文件 ${[...pending].join('、')}。`);
 }
 
-export function plannerTool({ authorize, start, endAttempt }) {
+export function plannerTool({ authorize, start, endAttempt, decline }) {
   const handles = new Map();
   const active = new Map();
   const invalidate = owner => {
@@ -162,6 +202,12 @@ export function plannerTool({ authorize, start, endAttempt }) {
         if (entry.binding !== request.binding || !handles.has(entry.handle)) throw new Error('补交授权或原单已变化。');
         try {
           onlyKeys(args, ['action', 'handle', 'changes', 'criteria']);
+          if (request.reason === 'model_refused' && Array.isArray(args.changes) && !args.changes.length) {
+            const gaps = (Array.isArray(args.criteria) ? args.criteria : [])
+              .filter(row => ['not_met', 'blocked'].includes(row?.status) && typeof row.evidence === 'string')
+              .map(row => row.evidence.trim()).filter(Boolean);
+            return decline(request, ['DeepSeek 提交空 changes', ...gaps].join('。'), exec);
+          }
           validatePlannerChanges(args, request);
         } catch (error) {
           endAttempt(request, error.message);
