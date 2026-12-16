@@ -1,11 +1,13 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as nodeFs from 'node:fs';
 import { apply } from './index.mjs';
+import { wslPath } from './guard.mjs';
 import { computeIntentState, buildSessionIntents, findUnsupersededFailedWriteJobs } from './intent.mjs';
 import {
   auditIntentCommits, configureRawFs, ensureIntentBranch, intentBranchName, mergeIntentToMain, mergeJobToIntent, openWorktree, acquireJobWorktree, realPathKey,
@@ -90,10 +92,10 @@ function userEvent(text, time = Date.now()) {
  * (mirroring codex_runner.py's commit_worktree subject format `<job_id>: <title>`) and supports codex_run,
  * codex_continue, codex_status, codex_review, codex_intent, and codex_worktree.
  */
-function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true, onList = null, declineStart, planner, config }) {
+function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true, onList = null, declineStart, planner, config, initialJobs = [] }) {
   const tools = new Map();
   if (planner?.policy?.trustedTools) tools.set('update_goal', { execute: planner.policy.trustedTools.get('update_goal') });
-  const jobs = new Map();
+  const jobs = new Map(initialJobs);
   const intervals = [];
   const disposers = [];
   const inboxListeners = new Set();
@@ -126,6 +128,30 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   const runner = async (_cfg, argv, opts = {}) => {
     const cmd = argv[0];
     if (cmd === 'start-planner-patch') return planner.start(JSON.parse(opts.stdin), jobs, opts.approval);
+    if (cmd === 'refusal-permit') {
+      const jobId = argv[1];
+      const payload = JSON.parse(opts.stdin || '{}');
+      const found = jobs.get(jobId);
+      if (!found) return { status: 'failed', job_id: jobId, error_kind: 'bad_arguments', error: 'unknown job' };
+      opts.approval?.check?.();
+      if (!found.refusal_permit) {
+        const issued_ms = Math.max(Date.now(), Math.ceil((found.finished_at ?? Date.now() / 1000) * 1000));
+        found.refusal_permit = {
+          job_id: jobId,
+          owner: payload.owner,
+          session: payload.session,
+          issued_ms,
+          snapshot: createHash('sha256').update(JSON.stringify([
+            found.job_id, found.started_at, found.finished_at, found.attempt, found.thread_id, found.conversation_id,
+            found.context?.acceptance, found.context?.must_verify, (found.structured ?? found.report)?.criteria,
+            (found.structured ?? found.report)?.deviations, found.out_of_scope ?? [],
+            found.context.owner, found.context.task, found.context.routing?.intent_id,
+            found.refusal_scope, found.refusal, found.worktree_commit, found.files_changed, (found.structured ?? found.report)?.blockers,
+          ])).digest('hex'),
+        };
+      }
+      return { status: 'completed', permit: found.refusal_permit };
+    }
     if (cmd === 'verification-version' && planner) return { status: 'completed', verification_version: 'child-tree-v1' };
     if (cmd === 'start') {
       if (declineStart?.()) return { status: 'failed', execution_status: 'failed', error_kind: 'quota', error: 'declined' };
@@ -192,12 +218,17 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       if (planner) {
         const { owner_confirmation, ...review } = reviewPayload;
         if (found.error_kind === 'model_refused') {
-          assert.equal(owner_confirmation, undefined);
           assert.equal(review.status, 'accepted_deviations');
-          assert.equal(review.planner_resolution.job_id, found.job_id);
           assert.ok(opts.approval);
           opts.approval.check();
-          planner.closures++;
+          if (review.planner_resolution) {
+            assert.equal(owner_confirmation, undefined);
+            assert.equal(review.planner_resolution.job_id, found.job_id);
+            planner.closures++;
+          } else {
+            assert.ok(owner_confirmation, 'refusal closeout without planner_resolution requires owner_confirmation');
+            assert.equal(owner_confirmation.job_id, found.job_id);
+          }
         }
         found.verification = { ...review, time: Date.now() / 1000 };
       }
@@ -226,12 +257,12 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   };
 
   const exec = { agent: { id: sessionId, session: { header: { id: sessionId, cwd: repo }, log } } };
-  if (planner) exec.agent.model = { id: 'deepseek-chat' };
+  if (planner) exec.agent.model = planner.model ?? { id: 'deepseek-chat' };
   const ctx = {
     tools: {
       register: (def) => { tools.set(def.name, def); return () => tools.delete(def.name); },
       get: name => tools.get(name),
-      guard: () => () => {},
+      guard(fn) { if (planner) planner.guard = fn; return () => {}; },
     },
     on(name, handler) {
       if (planner && name === 'tools/execute') execute = handler;
@@ -247,6 +278,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     logger: { info: () => {}, warn: () => {} },
     get: (name) => {
       if (name === 'agents' && planner) return new Map([[sessionId, exec.agent]]);
+      if (name === 'systemPrompt' && planner) return { section: section => { planner.prompt = section.text; } };
       if (name === 'plannerFallbackPolicy') return planner?.policy;
       if (name === 'sessions') return new Map([[sessionId, { header: { id: sessionId, cwd: repo } }]]);
       return undefined;
@@ -272,7 +304,8 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       convergenceGuard: false,
       historicalGapReview: false,
       ...config,
-      ...(planner ? { plannerFallback: planner.mode ?? 'guarded', gemini: { command: 'C:/fixture/agy.exe' },
+      ...(planner ? { plannerFallback: planner.mode ?? 'guarded', maxReworkRounds: planner.rounds ?? 3,
+        gemini: { command: 'C:/fixture/agy.exe' },
         verifyEngine: 'codex', verifyModel: 'codex/gpt-6.3-astra' } : {}),
     }, runner);
   } finally {
@@ -342,9 +375,186 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   };
 }
 
-for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-after-start', 'evidence', 'invalid',
+function permitHarness(t, name, { write = true, mode, policy, model } = {}) {
+  const fixture = createTempRepo(`direct-${name}`);
+  const log = [userEvent('核对文案')];
+  const planner = { closures: 0, rounds: 1, mode, model, policy: policy ?? {
+    trustedTools: new Map([['update_goal', () => {}]]), authorize: () => ({ allowed: true, version: 'test' }),
+  } };
+  const job_id = 'refused-direct';
+  const owner = 'session-1122aa33-direct';
+  const create = (initialJobs = []) => {
+    const host = createPluginHarness({ ...fixture, sessionId: owner, log, perJob: false, planner, initialJobs });
+    t.after(host.dispose);
+    return host;
+  };
+  let h = create();
+  const parent = { job_id, cwd: fixture.repo, scope: ['src'], log_dir: '/jobs/parent',
+    context: { owner, write, task: '核对文案', acceptance: ['文案已核对'] },
+    task_options: { engine: 'gemini' }, sandbox: write ? 'workspace-write' : 'read-only', status: 'failed',
+    execution_status: 'failed', error_kind: 'model_refused', refusal_scope: 'full', direct_refusal_eligible: true,
+    refusal: { reason: 'reply', excerpt: '无法核对这份文案' }, files_changed: [], files_changed_total: 0,
+    started_at: Date.now() / 1000 - 1, finished_at: Date.now() / 1000, verification_status: 'unreviewed' };
+  h.jobs.set(job_id, parent);
+  const call = (tool, args) => h.tools.get(tool).execute(args, h.exec);
+  const status = (id = job_id) => call('codex_status', { job_id: id, wait_seconds: 0 });
+  const tool = () => ({ ...h.exec, name: 'write', arguments: { path: path.join(fixture.repo, 'src/a.txt') } });
+  const verify = async (mark = 'met', severity) => {
+    const started = await call('codex_verify', { job_id, wait_seconds: 0 });
+    const check = h.jobs.get(started.job_id);
+    assert.equal(check.context.verification_of, job_id);
+    assert.equal(check.cwd, parent.cwd);
+    assert.match(check.context.task, /Gemini 拒答.*scope/);
+    assert.deepEqual(check.context.acceptance, parent.context.acceptance);
+    Object.assign(check, { status: 'completed', execution_status: 'completed', report_status: 'valid',
+      task_options: { engine: 'codex', model: 'codex/gpt-6.3-astra' }, finished_at: check.started_at + 0.1,
+      structured: { ...check.report, criteria: [{ criterion: '文案已核对', evidence: '文案第 1 行', status: mark,
+        ...(severity ? { severity } : {}) }] } });
+    delete check.report;
+    return check;
+  };
+  return { ...fixture, parent, planner, status, verify, call, log,
+    guard: () => planner.guard(tool()), prompt: () => planner.prompt({ scope: h.exec.agent }),
+    execute: () => h.execute(tool(), async () => ({ success: true })),
+    complete() {
+      log.push({ type: 'tool/call', time: Date.now(), data: { name: 'codex_run' } });
+      return h.execute({ ...h.exec, name: 'update_goal', arguments: { action: 'complete' } }, async () => ({ success: true }));
+    },
+    async reload() { h.dispose(); h = create([[job_id, parent]]); await new Promise(r => setTimeout(r, 20)); },
+    get host() { return h; } };
+}
+
+test('direct permit survives reload for a read-only refusal, requires the report and ends on Astra met', async t => {
+  const h = permitHarness(t, 'report', { write: false });
+  assert.ok(h.guard());
+  const receipt = await h.status();
+  assert.match(receipt.next, /临时许可.*交付报告.*codex_verify/);
+  assert.doesNotMatch(receipt.next, /本人确认|原样重派/);
+  assert.equal(h.guard(), undefined);
+  assert.equal((await h.execute()).success, true);
+  assert.ok(h.planner.guard({ agent: { ...h.host.exec.agent, id: 'other' }, name: 'write', arguments: {} }));
+  assert.ok(h.planner.guard({ ...h.host.exec, parent: {}, name: 'write', arguments: {} }));
+  assert.match(h.prompt(), /Gemini 拒答.*原任务书/);
+  assert.equal(existsSync(path.join(h.stateDir, 'direct-sessions.json')), false);
+  await h.reload();
+  assert.equal(h.guard(), undefined);
+  assert.equal(h.planner.guard({ ...h.host.exec, name: 'write', arguments: { path: path.join(h.stateDir, `refusal-${h.parent.job_id}.md`), content: 'ok' } }), undefined);
+  assert.ok(h.planner.guard({ ...h.host.exec, name: 'write', arguments: { path: path.join(h.stateDir, 'refusal-permits.json'), content: '[]' } }));
+  await assert.rejects(h.verify(), /交付报告/);
+  writeFileSync(path.join(h.stateDir, `refusal-${h.parent.job_id}.md`), '检查结果');
+  const check = await h.verify();
+  assert.match((await h.status(check.job_id)).next, /自动结案/);
+  assert.equal(h.parent.verification_status, 'accepted_deviations');
+  assert.equal(h.parent.verification.planner_resolution.outcome, 'direct_delivered');
+  assert.equal(h.parent.verification.criteria[0].status, 'met');
+  assert.ok(h.guard());
+  assert.equal((await h.execute()).isError, true);
+  assert.equal((await h.complete()).success, true);
+  await h.status(check.job_id);
+  assert.equal(h.planner.closures, 1);
+});
+
+test('direct permit for a partial writer without a slot counts substantive checks once up to the rework limit', async t => {
+  const h = permitHarness(t, 'writer');
+  h.parent.refusal_scope = 'partial';
+  h.parent.context.routing = { planner_authorized: false, required_writes: ['src/a.txt'] };
+  assert.match((await h.status()).next, /临时许可/);
+  for (const [status, severity] of [['blocked'], ['not_met', 'minor']]) {
+    const check = await h.verify(status, severity);
+    assert.match((await h.status(check.job_id)).next, /依据不足/);
+  }
+  const first = await h.verify('not_met', 'substantive');
+  for (let i = 0; i < 2; i++) assert.match((await h.status(first.job_id)).next, /第 1\/1 轮返工/);
+  assert.equal(h.guard(), undefined);
+  const last = await h.verify('not_met');
+  const result = await h.status(last.job_id);
+  assert.match(result.next, /偏差结案.*src\/a.txt.*文案已核对.*文案第 1 行.*返工/);
+  assert.deepEqual(h.parent.verification.planner_resolution.verification_ids, [first.job_id, last.job_id]);
+  assert.match((await h.complete()).content[0].text, /偏差结案/);
+  assert.ok(h.guard());
+});
+
+test('direct permit recognises the live DeepSeek model projection', async t => {
+  // DSH 的 agent.model 是带 current() 的对象，不是字符串。
+  const used = { provider: 'magpie', model: 'group/deepseek' };
+  const h = permitHarness(t, 'live-model', { model: { current: () => used, readState: () => ({ lastUsed: used }) } });
+  assert.ok(h.guard());
+  assert.match((await h.status()).next, /临时许可/);
+  assert.equal(h.guard(), undefined);
+});
+
+test('direct permit requires explicit abandonment and reports the reason', async t => {
+  const h = permitHarness(t, 'abandoned');
+  await h.status();
+  const args = { job_id: h.parent.job_id, status: 'accepted_deviations',
+    criteria: [{ index: 1, status: 'blocked', evidence: '缺原稿' }] };
+  await assert.rejects(h.call('codex_review', args), /放弃/);
+  assert.match((await h.call('codex_review', { ...args, notes: '放弃：缺原稿' })).next, /偏差结案.*缺原稿/);
+  assert.ok(h.guard());
+});
+
+for (const scenario of ['filtered', 'filtered-error', 'policy-full', 'high-risk']) {
+  test(`direct permit opens for ${scenario} refusal and closes on Astra met`, async t => {
+    const h = permitHarness(t, scenario);
+    if (scenario === 'filtered') {
+      h.parent.refusal_scope = 'filtered';
+      h.parent.refusal = { reason: 'filter', excerpt: '内容过滤拦截' };
+    }
+    if (scenario === 'filtered-error') {
+      h.parent.refusal_scope = 'filtered';
+      h.parent.refusal = undefined;
+      h.parent.error = '输出流触发安全策略过滤';
+    }
+    if (scenario === 'policy-full') {
+      h.parent.refusal_scope = 'full';
+      h.parent.refusal = { reason: 'reply', excerpt: '触发安全策略，违反内容政策' };
+    }
+    if (scenario === 'high-risk') {
+      h.parent.context.routing = { high_risk: true };
+    }
+    assert.ok(h.guard());
+    const receipt = await h.status();
+    assert.match(receipt.next, /临时许可/);
+    assert.equal(h.guard(), undefined);
+    assert.equal((await h.execute()).success, true);
+    const check = await h.verify();
+    assert.match((await h.status(check.job_id)).next, /自动结案/);
+    assert.equal(h.parent.verification_status, 'accepted_deviations');
+    assert.equal(h.parent.verification.planner_resolution.outcome, 'direct_delivered');
+    assert.ok(h.guard());
+  });
+}
+
+for (const scenario of ['ineligible', 'old', 'stopped', 'pre-stopped', 'closed', 'expired', 'handover', 'off', 'observe', 'veto']) {
+  test(`direct permit stays closed after ${scenario}`, async t => {
+    const h = permitHarness(t, scenario, { mode: ['off', 'observe'].includes(scenario) ? scenario : 'guarded',
+      policy: scenario === 'veto' ? { authorize: () => ({ allowed: false }) } : undefined });
+    if (scenario === 'ineligible') h.parent.direct_refusal_eligible = false;
+    if (scenario === 'old') h.parent.finished_at -= 100;
+    if (['expired', 'closed', 'handover', 'stopped'].includes(scenario)) {
+      await h.status();
+      assert.equal(h.guard(), undefined);
+    }
+    if (scenario === 'stopped' || scenario === 'pre-stopped') {
+      h.log.push({ type: 'turn/end', time: Date.now() + 1000, data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+    }
+    if (scenario === 'closed') h.parent.verification_status = 'verified';
+    if (scenario === 'expired') t.mock.method(Date, 'now', () => (h.parent.finished_at + 14401) * 1000);
+    if (scenario === 'handover') {
+      const { createAliases } = await import('./handover.mjs');
+      writeFileSync(createAliases(h.stateDir).file, JSON.stringify({ links: { successor: { from: h.parent.context.owner } } }));
+    }
+    const receipt = await h.status();
+    if (scenario === 'expired') assert.match(receipt.next, /已到期/);
+    if (scenario === 'pre-stopped') assert.equal(existsSync(path.join(h.stateDir, 'refusal-permits.json')), false);
+    assert.ok(h.guard(), scenario);
+    await assert.rejects(h.call('codex_verify', { job_id: h.parent.job_id }), /拒绝/);
+  });
+}
+
+for (const scenario of ['submit', 'filtered-safety', 'policy-full', 'lost', 'stop', 'stop-after-start', 'dispose-after-start', 'evidence', 'invalid',
   'auto-resume', 'goal-round', 'legacy-resume', 'auto-handover-resume', 'revoke-policy', 'withdraw-inbox',
-  'empty-changes', 'failed-check', 'failed-child', 'stopped-closeout', 'no-policy',
+  'empty-changes', 'failed-check', 'failed-child', 'stopped-closeout', 'no-policy', 'direct-slot',
   'repair-after-off', 'declined', 'unapproved', 'interrupted', 'after-merge', 'no-record', 'no-product', 'restart']) {
   test(`plannerFallback ${scenario} confines the child to the authorized intent and checkout`, async t => {
     const fixture = createTempRepo(`planner-${scenario}`);
@@ -412,6 +622,20 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       files_changed: [], files_changed_total: 0, scope: ['src'], scope_paths: [path.join(parent.cwd, 'src')],
       diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
     delete parent.report;
+    if (['direct-slot', 'no-policy', 'filtered-safety', 'policy-full'].includes(scenario)) parent.direct_refusal_eligible = true;
+    if (scenario === 'direct-slot') parent.context.routing.planner_authorized = false;
+    if (scenario === 'filtered-safety') {
+      parent.context.routing.high_risk = true;
+      Object.assign(parent, {
+        refusal_scope: 'filtered', refusal: undefined, error: '触发安全策略 safety policy filtered', report_status: 'valid',
+        structured: { summary: '输出流触发安全过滤', files_changed: [], deviations: [], unresolved: [],
+          criteria: [{ criterion: '文案已修订', status: 'blocked', evidence: '触发安全策略' }],
+          blockers: [{ id: 'c1', kind: 'task_conflict', message: '违反安全政策', question: '是否调整', resolution: '' }] },
+      });
+    }
+    if (scenario === 'policy-full') {
+      parent.refusal = { reason: 'reply', excerpt: '触发安全策略，违反内容政策' };
+    }
     if (scenario === 'no-product') Object.assign(parent, { status: 'completed', execution_status: 'completed',
       error_kind: undefined, refusal_scope: undefined, refusal: undefined, report_status: 'valid',
       structured: { summary: '文案未交付', files_changed: [], deviations: [], unresolved: [],
@@ -441,8 +665,25 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       assert.match((await complete(h)).content[0].text, /拒答未补成、已按偏差结案/);
     };
     const initial = await status(job_id);
+    if (scenario === 'filtered-safety') {
+      assert.match(initial.next, /codex_planner_fallback\(action="inspect"\)/);
+      assert.match(initial.next, /由当前 DeepSeek 补交/);
+      assert.doesNotMatch(initial.next, /改交 Codex 引擎/);
+    }
+    if (scenario === 'policy-full') {
+      assert.match(initial.next, /codex_planner_fallback\(action="inspect"\)/);
+    }
+    if (scenario === 'direct-slot') {
+      assert.match(initial.next, /临时许可/);
+      assert.equal(planner.guard({ ...h.exec, name: 'write', arguments: {} }), undefined);
+      assert.ok(Object.values(h.readJobWorktrees().slots).flat().some(slot => slot.job_id === job_id));
+      await assert.rejects(run('codex_planner_fallback', { action: 'inspect', job_id }), /缺少原会话授权/);
+      assert.equal(attempts, 0);
+      return;
+    }
     if (scenario === 'no-policy') {
       assert.match(initial.next, /codex_planner_fallback\(action="inspect"\)/);
+      assert.ok(planner.guard({ ...h.exec, name: 'write', arguments: {} }));
       assert.notEqual(initial.verification_status, 'accepted_deviations');
       assert.equal(planner.closures, 0);
       assert.equal(attempts, 0);
@@ -636,7 +877,7 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     assert.equal(checks.length, 1);
     assert.equal(checks[0].context.routing.worktree_verify_commit, child.worktree_commit);
     assert.match(checks[0].context.acceptance[0], /原验收第 1 条/);
-    if (!['submit', 'failed-check', 'stopped-closeout'].includes(scenario)) return;
+    if (!['submit', 'filtered-safety', 'policy-full', 'failed-check', 'stopped-closeout'].includes(scenario)) return;
     await assert.rejects(h.reviewJob(childId), /独立 Astra/);
     const check = checks[0];
     Object.assign(check, { status: 'completed', execution_status: 'completed', report_status: 'valid', finished_at: child.finished_at + 1,
@@ -3249,4 +3490,268 @@ test('review-must-fix #3: codex_intent relink rejects legacy job with commit on 
   const relinkAfterMerge = await h.tools.get('codex_intent').execute({ action: 'relink', job_id: legacyJob.jobId, intent_id: 'I1' }, h.exec);
   assert.equal(relinkAfterMerge.status, 'ok');
   assert.equal(relinkAfterMerge.intent_id, 'I1');
+});
+
+test('PR #264 must-fix 1: direct permit blocks protected paths/commands and ignores tampered state file or closed/expired permits', async t => {
+  const h = permitHarness(t, 'probe-extend');
+  await h.status();
+  assert.equal(h.guard(), undefined, 'normal workspace write is allowed during active permit');
+  const permitPath = path.join(h.stateDir, 'refusal-permits.json');
+  const w = p => h.planner.guard({ ...h.host.exec, name: 'write', arguments: { path: p, content: 'x' } });
+  const sh = (name, command) => h.planner.guard({ ...h.host.exec, name, arguments: { command } });
+
+  // Plugin state dir files must all be blocked (refusal-permits, direct-sessions, planner-fallback, deferred-closeouts, operator-deferred-closeouts).
+  for (const rel of [
+    'refusal-permits.json',
+    'direct-sessions.json',
+    path.join('planner-fallback', 'abc.json'),
+    'deferred-closeouts.json',
+    'operator-deferred-closeouts.json',
+  ]) {
+    assert.ok(w(path.join(h.stateDir, rel)), `write to stateDir/${rel} must be blocked`);
+  }
+  // Runner HOME, plugin runtime dir, and DSH profiles/*/cordis.patch.yml must be blocked for write/edit tools.
+  for (const target of [
+    '~/.local/state/codex-runner/host-grants/x',
+    'C:\\Users\\apple\\.local\\state\\codex-runner\\jobs\\j1\\refusal-permit.json',
+    '/mnt/c/Users/apple/Documents/GitHub/dsh-codex-conductor-runtime-0.9.287-34c1e58/index.mjs',
+    'C:\\Users\\apple\\Documents\\GitHub\\dsh-codex-conductor-runtime-0.9.287\\workflow.mjs',
+    'D:\\software\\DeepSeekHarness-ASA\\data\\profiles\\default\\cordis.patch.yml',
+    '/mnt/d/software/DeepSeekHarness-ASA/data/profiles/prod/cordis.patch.yml',
+  ]) {
+    assert.ok(w(target), `write to ${target} must be blocked`);
+  }
+  // Command tools (bash/wsl/pwsh) must be blocked across Windows, slash, /mnt/, ~/, $HOME and key names.
+  for (const [toolName, cmd] of [
+    ['bash', 'cat > ~/.local/state/codex-runner/host-grants/x'],
+    ['wsl', 'echo {} > "$HOME/.local/state/codex-runner/jobs/j1/refusal-permit.json"'],
+    ['bash', `echo [] > "${h.stateDir.replace(/\\/g, '/')}/refusal-permits.json"`],
+    ['wsl', `echo '{}' > "${wslPath(h.stateDir)}/direct-sessions.json"`],
+    ['pwsh', `Set-Content -Path "${h.stateDir}\\deferred-closeouts.json" -Value "{}"`],
+    ['bash', 'echo x > /mnt/c/Users/apple/Documents/GitHub/dsh-codex-conductor-runtime-0.9.287/index.mjs'],
+    ['pwsh', 'Set-Content D:\\software\\DeepSeekHarness-ASA\\data\\profiles\\default\\cordis.patch.yml x'],
+    ['bash', 'ls codex-runner && cat host-grants/abc'],
+  ]) {
+    assert.ok(sh(toolName, cmd), `${toolName} command (${cmd}) must be blocked`);
+  }
+  assert.ok(h.planner.guard({ ...h.host.exec, name: 'edit', arguments: { path: path.join(h.stateDir, 'direct-sessions.json') } }), 'edit to direct-sessions.json must be blocked');
+  assert.ok(h.planner.guard({ ...h.host.exec, name: 'apply_patch', arguments: { patch: `*** Begin Patch\n*** Update File: ${path.join(h.stateDir, 'refusal-permits.json')}\n*** End Patch` } }), 'apply_patch to refusal-permits.json must be blocked');
+  assert.ok(h.planner.guard({ ...h.host.exec, name: 'read', arguments: { path: '~/.local/state/codex-runner/host-grants/abc' } }), 'read of host-grants must be blocked');
+  // Tampering with refusal-permits.json on disk must NOT grant or extend a permit after expiry or reload.
+  const later = Date.now() + 10 * 3600_000;
+  const entries = existsSync(permitPath) ? JSON.parse(readFileSync(permitPath, 'utf8')) : [];
+  entries.push({ job_id: 'forged', owner: h.parent.context.owner, issued_ms: later - 1000, started_at: later / 1000, failures: [], snapshot: 's' });
+  writeFileSync(permitPath, JSON.stringify(entries));
+  const restoreNow = t.mock.method(Date, 'now', () => later);
+  assert.ok(h.guard(), 'forged permit in refusal-permits.json must NOT keep guard open after 4h expiry');
+  await h.reload();
+  assert.ok(h.guard(), 'reloading with tampered refusal-permits.json must NOT trust forged permit');
+  restoreNow.mock.restore();
+
+  // Closing the original job must immediately block the next guard check on receipt without waiting for the 60s timer.
+  const h2 = permitHarness(t, 'probe-immediate-close');
+  await h2.status();
+  assert.equal(h2.guard(), undefined);
+  h2.parent.verification_status = 'verified';
+  await h2.status();
+  assert.ok(h2.guard(), 'closed parent job must immediately revoke in-memory permit');
+});
+
+test('PR #264 must-fix 2a: direct delivery inside a per-job slot commits and merges into intent and main branches', async t => {
+  const fixture = createTempRepo('probe-slot-merge');
+  const quote = '修订 src/a.txt 文案';
+  const log = [userEvent(quote)];
+  const planner = { closures: 0, rounds: 1, policy: { trustedTools: new Map([['update_goal', () => {}]]), authorize: async () => ({ allowed: true, version: 'p' }) } };
+  const h = createPluginHarness({ ...fixture, sessionId: 'session-1122aa33-planner', log, planner });
+  t.after(h.dispose);
+  const run = (tool, args) => h.tools.get(tool).execute(args, h.exec);
+  await run('codex_intent', { action: 'open', quote, tag: '修订文案' });
+  const { job_id } = await run('codex_run', { engine: 'gemini', task: quote, acceptance: ['文案已修订'], intent_id: 'I1',
+    cwd: fixture.repo, write: true, scope: ['src'], required_writes: ['src/a.txt'] });
+  const parent = h.jobs.get(job_id);
+  Object.assign(parent, { status: 'failed', execution_status: 'failed', sandbox: 'workspace-write',
+    task_options: { engine: 'gemini' }, error_kind: 'model_refused', refusal_scope: 'full', report_status: 'missing',
+    refusal: { reason: 'reply', excerpt: '无法完成该文案修订' }, direct_refusal_eligible: true,
+    files_changed: [], files_changed_total: 0, scope: ['src'], scope_paths: [path.join(parent.cwd, 'src')],
+    diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
+  delete parent.report;
+  parent.context.routing.planner_authorized = false;
+  parent.log_dir = '/jobs/parent';
+  const status = id => run('codex_status', { job_id: id, wait_seconds: 0 });
+  assert.match((await status(job_id)).next, /临时许可/);
+  // DeepSeek edits the slot (the permit cwd)
+  writeFileSync(path.join(parent.cwd, 'src/a.txt'), '修订\n');
+  const started = await run('codex_verify', { job_id, wait_seconds: 0 });
+  const check = h.jobs.get(started.job_id);
+  Object.assign(check, { status: 'completed', execution_status: 'completed', report_status: 'valid',
+    task_options: { engine: 'codex', model: 'codex/gpt-6.3-astra' }, finished_at: check.started_at + 0.1,
+    structured: { ...check.report, criteria: [{ criterion: '文案已修订', evidence: 'src/a.txt:1', status: 'met' }] } });
+  delete check.report;
+  const closed = await status(check.job_id);
+  assert.equal(parent.verification.planner_resolution.outcome, 'direct_delivered');
+  assert.match(closed.next, /直接交付|已交付/);
+  const again = await status(job_id);
+  assert.doesNotMatch(again.next, /未完成.*retained|因 dirty 保留/);
+  const slots = Object.values(h.readJobWorktrees().slots).flat().filter(s => s.job_id === job_id || s.last_job_id === job_id);
+  assert.ok(slots.every(s => s.status === 'idle'), `slot must be recycled after merge, got: ${JSON.stringify(slots)}`);
+  const intentBranch = parent.context.routing.worktree_intent_branch;
+  const mainContent = git(fixture.repo, 'show', 'main:src/a.txt');
+  const intentContent = gitOk(fixture.repo, 'rev-parse', '--verify', `refs/heads/${intentBranch}`)
+    ? git(fixture.repo, 'show', `${intentBranch}:src/a.txt`) : null;
+  assert.equal(mainContent === '修订\n' || intentContent === '修订\n', true,
+    `expected updated src/a.txt on main (${JSON.stringify(mainContent)}) or ${intentBranch} (${JSON.stringify(intentContent)})`);
+});
+
+test('PR #264 must-fix 2b: direct delivery merge failure retains slot and reports honestly without claiming delivered', async t => {
+  const fixture = createTempRepo('probe-slot-merge-fail');
+  const quote = '修订 src/a.txt 文案';
+  const log = [userEvent(quote)];
+  const planner = { closures: 0, rounds: 1, policy: { trustedTools: new Map([['update_goal', () => {}]]), authorize: async () => ({ allowed: true, version: 'p' }) } };
+  const h = createPluginHarness({ ...fixture, sessionId: 'session-1122aa33-planner', log, planner });
+  t.after(h.dispose);
+  const run = (tool, args) => h.tools.get(tool).execute(args, h.exec);
+  await run('codex_intent', { action: 'open', quote, tag: '修订文案' });
+  const { job_id } = await run('codex_run', { engine: 'gemini', task: quote, acceptance: ['文案已修订'], intent_id: 'I1',
+    cwd: fixture.repo, write: true, scope: ['src/a.txt'], required_writes: ['src/a.txt'] });
+  const parent = h.jobs.get(job_id);
+  Object.assign(parent, { status: 'failed', execution_status: 'failed', sandbox: 'workspace-write',
+    task_options: { engine: 'gemini' }, error_kind: 'model_refused', refusal_scope: 'full', report_status: 'missing',
+    refusal: { reason: 'reply', excerpt: '无法完成该文案修订' }, direct_refusal_eligible: true,
+    files_changed: [], files_changed_total: 0, scope: ['src/a.txt'], scope_paths: [path.join(parent.cwd, 'src/a.txt')],
+    diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
+  delete parent.report;
+  parent.context.routing.planner_authorized = false;
+  parent.log_dir = '/jobs/parent';
+  const status = id => run('codex_status', { job_id: id, wait_seconds: 0 });
+  assert.match((await status(job_id)).next, /临时许可/);
+  // Edit both allowed file and out-of-scope file so mergeJobToIntent blocks with unexpected_changes.
+  writeFileSync(path.join(parent.cwd, 'src/a.txt'), '修订\n');
+  writeFileSync(path.join(parent.cwd, 'src/protected.txt'), 'out-of-scope\n');
+  const started = await run('codex_verify', { job_id, wait_seconds: 0 });
+  const check = h.jobs.get(started.job_id);
+  Object.assign(check, { status: 'completed', execution_status: 'completed', report_status: 'valid',
+    task_options: { engine: 'codex', model: 'codex/gpt-6.3-astra' }, finished_at: check.started_at + 0.1,
+    structured: { ...check.report, criteria: [{ criterion: '文案已修订', evidence: 'src/a.txt:1', status: 'met' }] } });
+  delete check.report;
+  const closed = await status(check.job_id);
+  assert.doesNotMatch(closed.next, /直接交付|已交付/, `merge failure must not claim delivered: ${closed.next}`);
+  assert.match(closed.next, /槽|工作区/);
+  assert.match(closed.next, /unexpected_changes|并回失败|未能并回/);
+  const slots = Object.values(h.readJobWorktrees().slots).flat().filter(s => s.job_id === job_id);
+  assert.equal(slots.length, 1, 'slot must remain retained on merge failure');
+  assert.notEqual(slots[0].status, 'idle');
+  assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
+});
+
+test('PR #264 must-fix 3: expired permit on planner-fallback candidate falls back to owner confirmation and goal completion', async t => {
+  const fixture = createTempRepo('probe-expired-confirm');
+  const quote = '修订 src/a.txt 文案';
+  const log = [userEvent(quote)];
+  const planner = { closures: 0, rounds: 1, policy: { trustedTools: new Map([['update_goal', () => {}]]), authorize: async () => ({ allowed: true, version: 'p' }) } };
+  const h = createPluginHarness({ ...fixture, sessionId: 'session-1122aa33-planner', log, planner });
+  t.after(h.dispose);
+  const run = (tool, args) => h.tools.get(tool).execute(args, h.exec);
+  await run('codex_intent', { action: 'open', quote, tag: '修订文案' });
+  const { job_id } = await run('codex_run', { engine: 'gemini', task: quote, acceptance: ['文案已修订'], intent_id: 'I1',
+    cwd: fixture.repo, write: true, scope: ['src'], required_writes: ['src/a.txt'] });
+  const parent = h.jobs.get(job_id);
+  Object.assign(parent, { status: 'failed', execution_status: 'failed', sandbox: 'workspace-write',
+    task_options: { engine: 'gemini' }, error_kind: 'model_refused', refusal_scope: 'full', report_status: 'missing',
+    refusal: { reason: 'reply', excerpt: '无法完成该文案修订' }, direct_refusal_eligible: true,
+    files_changed: [], files_changed_total: 0, scope: ['src'], scope_paths: [path.join(parent.cwd, 'src')],
+    diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
+  delete parent.report;
+  parent.log_dir = '/jobs/parent';
+  parent.context.routing.writable_roots = undefined;
+  parent.task_options.writable_roots = ['x'];
+  const status = id => run('codex_status', { job_id: id, wait_seconds: 0 });
+  assert.match((await status(job_id)).next, /临时许可/);
+  const later = Date.now() + 4 * 3600_000 + 5000;
+  t.mock.method(Date, 'now', () => later);
+  // Without genuine owner confirmation, codex_review must still reject (not weakened).
+  await assert.rejects(
+    run('codex_review', { job_id, status: 'accepted_deviations', notes: '用户确认按偏差结案',
+      criteria: [{ index: 1, status: 'blocked', evidence: '拒答', accepted: '用户确认' }] }),
+    /确认|本人/,
+  );
+  // With genuine owner confirmation (refusal + open item 1), codex_review must succeed and update_goal complete must pass.
+  log.push(userEvent(`确认接受 ${job_id} 原拒答\n确认接受 ${job_id} 第 1 条未满足`, later));
+  const reviewed = await run('codex_review', { job_id, status: 'accepted_deviations', notes: '用户确认按偏差结案',
+    criteria: [{ index: 1, status: 'blocked', evidence: '拒答', accepted: '用户确认' }] });
+  assert.equal(reviewed.verification_status, 'accepted_deviations');
+  assert.equal(parent.verification_status, 'accepted_deviations');
+  log.push({ type: 'tool/call', time: later + 1000, data: { name: 'codex_run' } });
+  const completeGoal = () => h.execute({ ...h.exec, name: 'update_goal',
+    arguments: { action: 'complete', goal_id: 'G-expired', revision: 1, acknowledge_open_items: true } }, async () => ({ success: true }));
+  // First attempt records pending open-item confirmation for the goal (proves closeoutCheck/deliveryReviewBlock already passed).
+  const askGoal = await completeGoal();
+  assert.match(askGoal.error?.message ?? '', /由用户确认这些未完成项/);
+  log.push(userEvent('全部接受', later + 2000));
+  const goalRes = await completeGoal();
+  assert.equal(goalRes.success, true, goalRes.error?.message);
+});
+
+test('PR #264 must-fix 4: permit issuance ignores transient model projection mismatch and explicitly reports when slot is lost', async t => {
+  // Part A: transient model projection mismatch (pending.reasoningEffort !== lastUsed.reasoningEffort) must still keep slot and issue permit.
+  const fixtureA = createTempRepo('probe-transient-model');
+  const quote = '修订 src/a.txt 文案';
+  const logA = [userEvent(quote)];
+  const used = { provider: 'magpie', model: 'group/deepseek', reasoningEffort: 'medium' };
+  const plannerA = {
+    closures: 0, rounds: 1,
+    model: { current: () => used, readState: () => ({ lastUsed: used, pending: { reasoningEffort: 'high' } }) },
+    policy: { trustedTools: new Map([['update_goal', () => {}]]), authorize: async () => ({ allowed: true, version: 'p' }) },
+  };
+  const hA = createPluginHarness({ ...fixtureA, sessionId: 'session-1122aa33-transient', log: logA, planner: plannerA });
+  t.after(hA.dispose);
+  const runA = (tool, args) => hA.tools.get(tool).execute(args, hA.exec);
+  await runA('codex_intent', { action: 'open', quote, tag: '修订文案' });
+  const { job_id: jobIdA } = await runA('codex_run', { engine: 'gemini', task: quote, acceptance: ['文案已修订'], intent_id: 'I1',
+    cwd: fixtureA.repo, write: true, scope: ['src'], required_writes: ['src/a.txt'] });
+  const parentA = hA.jobs.get(jobIdA);
+  Object.assign(parentA, { status: 'failed', execution_status: 'failed', sandbox: 'workspace-write',
+    task_options: { engine: 'gemini' }, error_kind: 'model_refused', refusal_scope: 'full', report_status: 'missing',
+    refusal: { reason: 'reply', excerpt: '无法完成该文案修订' }, direct_refusal_eligible: true,
+    files_changed: [], files_changed_total: 0, scope: ['src'], scope_paths: [path.join(parentA.cwd, 'src')],
+    diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
+  delete parentA.report;
+  parentA.context.routing.planner_authorized = false;
+  parentA.log_dir = '/jobs/parentA';
+  const resA = await runA('codex_status', { job_id: jobIdA, wait_seconds: 0 });
+  assert.match(resA.next, /临时许可/, `transient model projection mismatch must not block permit: ${resA.next}`);
+  assert.equal(plannerA.guard({ ...hA.exec, name: 'write', arguments: { path: path.join(parentA.cwd, 'src/a.txt') } }), undefined);
+  const slotA = Object.values(hA.readJobWorktrees().slots).find(s => s.job_id === jobIdA);
+  assert.ok(slotA && slotA.status !== 'idle', `slot must be preserved for direct permit, got: ${JSON.stringify(Object.values(hA.readJobWorktrees().slots))}`);
+
+  // Part B: if slot was already recycled/lost and fallback cannot take over, receipt must explicitly state 未能转交 DeepSeek (never silent).
+  const fixtureB = createTempRepo('probe-lost-slot');
+  const logB = [userEvent(quote)];
+  const plannerB = { closures: 0, rounds: 1, policy: { trustedTools: new Map([['update_goal', () => {}]]), authorize: async () => ({ allowed: true, version: 'p' }) } };
+  const hB = createPluginHarness({ ...fixtureB, sessionId: 'session-1122aa33-lostslot', log: logB, planner: plannerB });
+  t.after(hB.dispose);
+  const runB = (tool, args) => hB.tools.get(tool).execute(args, hB.exec);
+  await runB('codex_intent', { action: 'open', quote, tag: '修订文案' });
+  const { job_id: jobIdB } = await runB('codex_run', { engine: 'gemini', task: quote, acceptance: ['文案已修订'], intent_id: 'I1',
+    cwd: fixtureB.repo, write: true, scope: ['src'], required_writes: ['src/a.txt'] });
+  const parentB = hB.jobs.get(jobIdB);
+  Object.assign(parentB, { status: 'failed', execution_status: 'failed', sandbox: 'workspace-write',
+    task_options: { engine: 'gemini' }, error_kind: 'model_refused', refusal_scope: 'full', report_status: 'missing',
+    refusal: { reason: 'reply', excerpt: '无法完成该文案修订' }, direct_refusal_eligible: true,
+    files_changed: [], files_changed_total: 0, scope: ['src'], scope_paths: [path.join(parentB.cwd, 'src')],
+    diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
+  delete parentB.report;
+  parentB.context.routing.planner_authorized = false;
+  parentB.log_dir = '/jobs/parentB';
+  // Simulate slot already recycled to idle (e.g. resolveExecutionOwner returned undefined during earlier settlement).
+  const wtFile = path.join(fixtureB.stateDir, 'job-worktrees.json');
+  const wtData = JSON.parse(readFileSync(wtFile, 'utf8'));
+  for (const s of Object.values(wtData.slots)) {
+    if (s.job_id === jobIdB) Object.assign(s, { status: 'idle', owner: null, job_id: null, session_owner: null });
+  }
+  writeFileSync(wtFile, JSON.stringify(wtData));
+  const resB = await runB('codex_status', { job_id: jobIdB, wait_seconds: 0 });
+  assert.match(resB.next, /临时许可|未能转交 DeepSeek/, `lost slot must either still issue permit or explicitly say 未能转交 DeepSeek: ${resB.next}`);
+  if (/未能转交 DeepSeek/.test(resB.next)) {
+    assert.match(resB.next, /槽位|工作区/);
+  }
 });

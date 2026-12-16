@@ -2,6 +2,13 @@
 
 [English](#english)
 
+`0.9.288` Gemini 拒答全部转交 DeepSeek
+
+- Gemini 执行单以 model_refused 结束时，不再按拒答类型排除：完整、安全过滤、部分拒答和 high_risk 都交给原 DeepSeek 会话。现有补交不接的单，给原会话签发 4 小时临时许可，由 DeepSeek 用自己的工具在原单范围内完成，Astra 按原验收核验，全部通过后自动结案；返工超过 `maxReworkRounds` 或放弃时按偏差结案并列明缺口。未能转交时回执明确写出原因。
+- 许可凭据由 runner 写入作业目录，结案凭据从中核对。护栏只认插件核实过的许可，原单结案或到期即收回；许可期间仍拦截插件状态目录、runner 目录、插件运行目录和 DSH 配置文件。
+- 有独立槽位的单，直接交付经提交并入目的分支后才报已交付，并回失败如实回报并保留槽位。许可到期后可按本人确认结案。
+- 识别 DSH 以对象形式提供的 DeepSeek 模型信息。自动分配写单时跳过基线失配的保留槽位（#261）。
+
 `0.9.287` 旧任务暂缓与验收参数纠错
 
 - 无可核验产出且只能由用户决定的任务阻挡派单时，回执列出任务并提示询问放弃结案、返工或暂缓。暂缓核对本人原生提交，保留验收状态，允许派新单并停止提醒。状态和 Goal 收尾检查仍列出暂缓任务。
@@ -711,6 +718,13 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.288` Hand every Gemini refusal to DeepSeek
+
+- Gemini refusals are no longer excluded by kind. Jobs the existing fallback does not take get a four-hour permit for the original DeepSeek session, which completes the task within the original scope with its own tools. Astra verifies against the original acceptance criteria and the refusal closes automatically when every criterion is met; exhausted rework or abandonment closes it as a deviation with the gaps listed. Receipts state when a job could not be handed over.
+- The runner stores the permit credential and checks closures against it. The guard trusts only permits the plugin has verified, revokes them on closure or expiry, and still blocks the plugin state, runner and runtime directories and DSH profiles during a permit.
+- Direct delivery in a per-job slot reports success only after it is committed and merged into the intent branch. Expired permits fall back to owner confirmation.
+- DeepSeek sessions whose model is exposed as an object are recognized. Automatic write allocation skips retained slots with a stale baseline (#261).
 
 `0.9.287` Owner deferral and review input fixes
 

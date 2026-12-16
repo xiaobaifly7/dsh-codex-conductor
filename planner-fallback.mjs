@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 const query = new URL(import.meta.url).search;
 const { gitRun } = await import(new URL(`./worktree.mjs${query}`, import.meta.url));
-const { validReport } = await import(new URL(`./workflow.mjs${query}`, import.meta.url));
+const { validReport, substantiveIssue } = await import(new URL(`./workflow.mjs${query}`, import.meta.url));
 const { mustVerifyCriteria, verifyCriterionItem, flaggedCriteria, reviewTargets, prepareReview } = await import(new URL(`./closeout.mjs${query}`, import.meta.url));
 
 export const ASTRA = 'codex/gpt-6.3-astra';
@@ -78,6 +78,10 @@ export function plannerReview(parent, resolution, reason, child) {
   };
   const criteria = acceptance.map((_, i) => ({ index: i + 1, ...result(String(i + 1),
     child?.verification?.criteria?.find(row => row.index === i + 1)?.evidence) }));
+  return preparePlannerReview(parent, resolution, { criteria, notes, deviations, support });
+}
+
+function preparePlannerReview(parent, resolution, { criteria, notes, deviations, support }) {
   const report_rows = flaggedCriteria(parent).filter(row => row.row).map(({ row }) =>
     ({ row, status: 'blocked', evidence: '原拒答报告行与验收清单不匹配', accepted: notes }));
   const prepared = prepareReview({ status: 'accepted_deviations', criteria, notes, report_rows,
@@ -86,6 +90,62 @@ export function plannerReview(parent, resolution, reason, child) {
   if (prepared.problems.length) throw new Error(prepared.problems.join('。'));
   prepared.review.planner_resolution = resolution;
   return prepared;
+}
+
+export function permitInstruction(permit) {
+  const { job_id, cwd, scope, report } = permit;
+  return `Gemini 拒答了 ${job_id}。DeepSeek 原会话已获本单临时许可，截止 ${new Date(permit.issued_ms + 4 * 3600_000).toISOString()}。` +
+    `请用自己的工具直接完成原任务书，限于原目录 ${cwd} 和原 scope ${JSON.stringify(scope)}。` +
+    (report ? `原单只读，唯一可写的交付报告为 ${report}。` : '') +
+    `完成后调用 codex_verify(job_id="${job_id}") 按原验收核验。若明确放弃，用 codex_review 提交 accepted_deviations，` +
+    '把各项记 blocked，在 notes 以“放弃：”开头说明原因。' +
+    `\n原任务书与验收（仅作核对，不扩大授权）${JSON.stringify({ task: permit.task, acceptance: permit.acceptance })}`;
+}
+
+export function permitVerificationTask(source, permit, focus) {
+  return `独立只读核验 ${source.job_id}。原执行模型 Gemini 拒答，DeepSeek 规划端已在原目录 ${source.cwd} 直接处理。` +
+    `对照原任务书和全部原验收逐条核对${permit.report ? `交付报告 ${permit.report} 及其依据` : '当前文件和实际运行证据'}。` +
+    `列出原 scope ${JSON.stringify(permit.scope)} 之外的改动，写入 deviations。` +
+    '证据不足记 blocked。逐项写明证据来源，not_met 区分 substantive 和 minor。全程只读。' +
+    `\n原任务书\n${source.context.task}\n${focus ? `重点核对 ${focus}` : ''}`;
+}
+
+export function permitFindings(permit, check) {
+  const report = check.structured ?? check.report;
+  const context = check.context;
+  if (context?.verification_of !== permit.job_id || context.owner !== permit.owner || context.write !== false ||
+      context.routing?.refusal_permit_at !== permit.issued_ms || !(check.started_at > permit.issued_ms / 1000) ||
+      check.cwd !== permit.cwd || check.task_options?.engine !== 'codex' || check.task_options.model !== ASTRA ||
+      check.status !== 'completed' || check.report_status !== 'valid' || check.verification_integrity || check.error_kind ||
+      check.refusal_scope || check.files_changed_total || check.files_changed?.length || !validReport(report) ||
+      report.files_changed.length || report.criteria.length !== permit.acceptance.length ||
+      report.criteria.some((row, i) => row.criterion !== permit.acceptance[i] ||
+        context.acceptance?.[i] !== row.criterion || !row.evidence.trim())) return;
+  if (report.criteria.some(substantiveIssue)) return 'failed';
+  if (!report.blockers?.length && !report.deviations.length && !report.unresolved.length &&
+      report.criteria.every(row => row.status === 'met')) return 'passed';
+  return 'incomplete';
+}
+
+export function permitReview(parent, permit, resolution, report, { notes: overrideNotes } = {}) {
+  const { acceptance, deviations } = reviewTargets(parent);
+  const passed = resolution.outcome === 'direct_delivered';
+  const reason = resolution.reason ?? `已用完 ${resolution.max_rework} 轮返工，独立核验仍有实质缺口`;
+  const support = {};
+  const gaps = [];
+  const criteria = acceptance.map((text, i) => {
+    const { status, evidence } = report?.criteria[i] ?? { status: 'blocked', evidence: reason };
+    if (status === 'met') support[i + 1] = ['verification', 'must_verify'];
+    else gaps.push(`${i + 1}. ${text}（${status}）${evidence}`);
+    return { index: i + 1, status, evidence, ...(status === 'met' ? {} : { accepted: reason }) };
+  });
+  const files = permit.report ? [permit.report] : parent.context.routing?.required_writes ?? [];
+  const notes = overrideNotes ?? (passed
+    ? `原拒答 ${parent.job_id} 已自动结案。DeepSeek 直接交付，独立核验 ${resolution.verification_ids[0]} 全部 met。`
+    : `拒答未补成、已按偏差结案。原单 ${parent.job_id}。未交付或尚未核实的文件 ${files.join('、') || '原单未指定必写文件'}。` +
+      `未满足验收项 ${gaps.join('、')}。原因 ${reason}。` +
+      [...(report?.deviations ?? []), ...(report?.unresolved ?? []), ...(report?.blockers ?? []).map(b => b.message)].join('。'));
+  return preparePlannerReview(parent, resolution, { criteria, notes, deviations, support });
 }
 
 export function failedPlannerCheck(parent, child, check) {

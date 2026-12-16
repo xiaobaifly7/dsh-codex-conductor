@@ -27,21 +27,42 @@ function fallbackJob() {
   return { ...value, task_options: { engine: 'gemini' }, files_changed: [], files_changed_total: 0, diff_status: 'empty' };
 }
 
-test('planner fallback separates full refusals from filtering, partial delivery and infrastructure errors', () => {
+test('planner fallback accepts safety and filtered refusals while rejecting partial products and non-refusals', () => {
   const value = { ...fallbackJob(), status: 'failed', error_kind: 'model_refused', refusal_scope: 'full',
     refusal: { reason: 'reply', excerpt: '无法完成这项修改' } };
   const decide = (changes = {}, options = {}) =>
     workflow.plannerFallbackDecision({ ...value, ...changes }, { mode: 'guarded', ...options });
-  assert.equal(decide().action, 'assess');
+  assert.deepEqual(decide(), { action: 'assess', reason: 'refusal_boundary', parent_job_id: 'job-123' });
   const allow = { boundaryAllowed: true };
-  assert.equal(decide({}, allow).action, 'inspect');
-  assert.equal(decide({ refusal_scope: 'filtered' }, allow).action, 'assess');
-  assert.equal(decide({ refusal_scope: undefined }, allow).action, 'assess');
-  assert.equal(decide({ refusal: { reason: 'reply', excerpt: '触发安全策略' } }, allow).action, 'assess');
-  assert.equal(decide({ refusal_scope: 'partial' }, allow).action, 'review');
+  assert.deepEqual(decide({}, allow), { action: 'inspect', reason: 'model_refused', parent_job_id: 'job-123' });
+  for (const changes of [
+    { refusal_scope: 'filtered' },
+    { refusal_scope: 'filtered', refusal: { reason: 'filter', excerpt: '内容过滤拦截' } },
+    { refusal: { reason: 'filter', excerpt: '内容过滤拦截' } },
+    { refusal: { reason: 'error', excerpt: 'safety error' } },
+    { refusal: { reason: 'reply', excerpt: '触发安全策略 safety policy filtered' } },
+    { context: { ...value.context, routing: { ...value.context.routing, high_risk: true } } },
+    { report: { ...value.report, blockers: [blocker('policy-conflict', 'task_conflict')] } },
+    { refusal_scope: 'filtered', refusal: undefined, error: '输出流触发安全策略过滤' },
+    { refusal_scope: undefined, refusal: undefined, error: '安全限制拦截请求' },
+    { refusal_scope: 'partial' },
+  ]) {
+    assert.deepEqual(decide(changes), { action: 'assess', reason: 'refusal_boundary', parent_job_id: 'job-123' }, JSON.stringify(changes));
+    assert.deepEqual(decide(changes, allow), { action: 'inspect', reason: 'model_refused', parent_job_id: 'job-123' }, JSON.stringify(changes));
+  }
+  assert.deepEqual(decide({ refusal_scope: undefined, refusal: undefined, error: undefined }, allow),
+    { action: 'assess', reason: 'unknown_refusal', parent_job_id: 'job-123' });
+  assert.deepEqual(decide({ refusal_scope: 'unknown' }, allow),
+    { action: 'assess', reason: 'unknown_refusal', parent_job_id: 'job-123' });
+  assert.deepEqual(decide({ refusal_scope: 'filtered', refusal: undefined, error: undefined }, allow),
+    { action: 'assess', reason: 'refusal_boundary', parent_job_id: 'job-123' });
+  assert.equal(decide({ refusal_scope: 'partial', files_changed: ['src/csv.js'], files_changed_total: 1 }, allow).action, 'review');
   assert.equal(decide({ worktree_delivery_paths: ['src/csv.js'] }, allow).action, 'review');
   assert.equal(decide({ report: { ...value.report, items_obtained: 1 } }, allow).action, 'review');
   assert.equal(decide({ error_kind: 'upstream_rejected' }, allow).action, 'skip');
+  assert.equal(decide({ context: { ...value.context, write: false } }, allow).action, 'skip');
+  assert.equal(decide({ context: { ...value.context, routing: { ...value.context.routing, worktree_job_id: undefined } } }, allow).action, 'skip');
+  assert.equal(decide({ context: { ...value.context, routing: { ...value.context.routing, required_writes: [] } } }, allow).action, 'skip');
   assert.equal(decide({ verification_status: 'accepted_deviations' }, allow).action, 'skip');
   assert.equal(decide({ context: { ...value.context, verification_of: 'other' } }, allow).action, 'skip');
   assert.equal(decide({ task_options: { engine: 'planner' } }, allow).action, 'skip');
@@ -50,6 +71,17 @@ test('planner fallback separates full refusals from filtering, partial delivery 
   assert.equal(observed.action, 'observe');
   assert.doesNotMatch(receipts.plannerFallbackNotice(observed), /codex_planner_fallback/);
   assert.match(receipts.plannerFallbackNotice(decide({}, allow)), /job-123.*codex_planner_fallback/);
+  const filteredJob = {
+    ...value,
+    refusal_scope: 'filtered',
+    context: { ...value.context, routing: { ...value.context.routing, planner_authorized: true } },
+  };
+  const guardedFiltered = receipts.nextStep(filteredJob, undefined, undefined, { plannerFallback: 'guarded' });
+  assert.match(guardedFiltered, /由当前 DeepSeek 补交/);
+  assert.doesNotMatch(guardedFiltered, /改交 Codex 引擎/);
+  const plainFiltered = receipts.nextStep({ ...value, refusal_scope: 'filtered' });
+  assert.match(plainFiltered, /输出流触发安全过滤/);
+  assert.match(plainFiltered, /改交 Codex 引擎/);
 });
 
 test('planner fallback checks missing targets, evidence, baseline, products and unresolved blockers', () => {

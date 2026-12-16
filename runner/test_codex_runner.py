@@ -9625,6 +9625,201 @@ class RunnerTests(unittest.TestCase):
             self.started_jobs.add(Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / receipt["job_id"])
         return receipt
 
+    def direct_refusal_fixture(self, *, write=False, outcome="direct_delivered"):
+        import codex_runner as runner
+
+        issued = int(time.time() * 1000) - 20000
+        source = {**self.sample_context(), "write": write}
+        result = dict(status="failed", error_kind="model_refused", refusal_scope="partial" if write else "full",
+                      refusal={"reason": "reply", "excerpt": "无法完成文案"}, finished_at=issued / 1000 - 1)
+        job_dir = self.stored_job("refused", result, engine="gemini", context=source)
+        job = self.control("status", "refused")
+        self.assertTrue(job["direct_refusal_eligible"])
+        snapshot = runner.refusal_snapshot(job)
+        (job_dir / "refusal-permit.json").write_text(json.dumps({
+            "job_id": "refused", "owner": source["owner"], "session": source["owner"],
+            "issued_ms": issued, "snapshot": snapshot,
+        }), "utf-8")
+        resolution = dict(job_id="refused", snapshot=snapshot, outcome=outcome, issued_ms=issued)
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="核对文案")
+
+        def add_check(name, at=1, mark="met", **overrides):
+            context = {**source, "write": False, "verification_of": "refused", "routing": {"refusal_permit_at": issued}}
+            context.update(overrides)
+            report = self.sample_report(criteria=[dict(criterion="Criterion one", status=mark, evidence="checked")])
+            self.stored_job(name, dict(status="completed", structured=report, started_at=issued / 1000 + at,
+                                       finished_at=issued / 1000 + at + 0.5), context=context,
+                            engine="codex", model="codex/gpt-6.3-astra")
+            resolution["verification_ids"] = [name]
+
+        def submit():
+            return self.submit_review("refused", self.signed_request("review", review), source["owner"])
+
+        return review, add_check, submit
+
+    def test_direct_refusal_requires_an_owned_post_permit_check_of_every_original_criterion(self):
+        review, add_check, submit = self.direct_refusal_fixture()
+        review["criteria"][0]["evidence"] = "checked"
+        for name, fields in (("wrong-parent", {"verification_of": "another"}), ("wrong-owner", {"owner": "elsewhere"}),
+                             ("early", {"at": 0}), ("writer", {"write": True}), ("bad", {"mark": "not_met"}),
+                             ("unrelated", {"acceptance": ["other"]}), ("unbound", {"routing": {}})):
+            with self.subTest(name=name):
+                add_check(name, **fields)
+                self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        add_check("stale")
+        add_check("check", at=4)
+        self.assertEqual(self.submit_review("refused", review, "owner-a").get("error_kind"), "bad_arguments")
+        review["planner_resolution"]["verification_ids"] = ["stale"]
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        review["planner_resolution"]["verification_ids"] = ["check"]
+        review["criteria"][0]["evidence"] = "invented"
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        review["criteria"][0]["evidence"] = "checked"
+        result = submit()
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+        self.assertEqual(result["verification"]["planner_resolution"], review["planner_resolution"])
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+
+    def test_direct_refusal_requires_distinct_failed_rounds_before_exhaustion(self):
+        review, add_check, submit = self.direct_refusal_fixture(write=True, outcome="direct_exhausted")
+        review["criteria"] = [dict(index=1, status="not_met", evidence="checked", accepted="仍未交付")]
+        resolution = review["planner_resolution"]
+        resolution["max_rework"] = 1
+        add_check("first", mark="not_met")
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        resolution["verification_ids"] = ["first", "first"]
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        add_check("second", at=3, mark="not_met")
+        resolution["verification_ids"] = ["first", "second"]
+        result = submit()
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+
+    def test_direct_refusal_abandonment_and_expiry_preserve_the_failure_record(self):
+        review, _, submit = self.direct_refusal_fixture(outcome="direct_abandoned")
+        resolution = review["planner_resolution"]
+        resolution["reason"] = "缺原稿"
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        review.update(notes="缺原稿", criteria=[dict(index=1, status="blocked", evidence="缺原稿", accepted="未交付")])
+        issued = resolution["issued_ms"]
+        resolution["issued_ms"] -= 4 * 3600000
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        resolution["issued_ms"] = issued
+        result = submit()
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+
+    def test_direct_refusal_allows_filtered_policy_and_high_risk_refusals(self):
+        import codex_runner as runner
+
+        allowed = [
+            ("filtered-reason", {"refusal_scope": "filtered", "refusal": {"reason": "filter", "excerpt": "内容过滤"}}, {}),
+            ("filtered-error", {"refusal_scope": "filtered", "error": "upstream safety filter"}, {}),
+            ("policy-full", {"refusal_scope": "full", "refusal": {"reason": "reply", "excerpt": "触发安全策略，违反政策"}},
+             {"task": "在授权靶场执行渗透测试并记录结果"}),
+            ("policy-partial", {"refusal_scope": "partial", "refusal": {"reason": "reply", "excerpt": "安全策略"}}, {}),
+            ("high-risk", {"refusal_scope": "full", "refusal": {"reason": "reply", "excerpt": "无法完成"}},
+             {"routing": {"high_risk": True}}),
+        ]
+        for name, extra, ctx_extra in allowed:
+            with self.subTest(allowed=name):
+                ctx = {**self.sample_context(), **ctx_extra}
+                self.stored_job(name, dict(status="failed", error_kind="model_refused", **extra),
+                                engine="gemini", context=ctx)
+                self.assertTrue(self.control("status", name)["direct_refusal_eligible"])
+
+        # Filtered + high_risk + safety-worded refusal can complete direct_delivered closeout.
+        issued = int(time.time() * 1000) - 20000
+        source = {**self.sample_context(), "write": False, "routing": {"high_risk": True}}
+        job_dir = self.stored_job("filtered-close", dict(status="failed", error_kind="model_refused", refusal_scope="filtered",
+                                               error="输出流触发安全过滤", finished_at=issued / 1000 - 1),
+                        engine="gemini", context=source)
+        job = self.control("status", "filtered-close")
+        self.assertTrue(job["direct_refusal_eligible"])
+        snapshot = runner.refusal_snapshot(job)
+        (job_dir / "refusal-permit.json").write_text(json.dumps({
+            "job_id": "filtered-close", "owner": source["owner"], "session": source["owner"],
+            "issued_ms": issued, "snapshot": snapshot,
+        }), "utf-8")
+        report = self.sample_report(criteria=[dict(criterion="Criterion one", status="met", evidence="checked")])
+        self.stored_job("filtered-check", dict(status="completed", structured=report,
+                                               started_at=issued / 1000 + 1, finished_at=issued / 1000 + 2),
+                        context={**source, "write": False, "verification_of": "filtered-close",
+                                 "routing": {"refusal_permit_at": issued}},
+                        engine="codex", model="codex/gpt-6.3-astra")
+        resolution = dict(job_id="filtered-close", snapshot=snapshot,
+                          outcome="direct_delivered", issued_ms=issued, verification_ids=["filtered-check"])
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="直接交付核验通过")
+        review["criteria"][0]["evidence"] = "checked"
+        result = self.submit_review("filtered-close", self.signed_request("review", review), source["owner"])
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+
+        rejected = [
+            ("unknown-scope", {"refusal_scope": "unknown", "refusal": {"reason": "reply", "excerpt": "无法完成"}}, {}, "gemini"),
+            ("no-evidence", {}, {}, "gemini"),
+            ("filtered-no-evidence", {"refusal_scope": "filtered"}, {}, "gemini"),
+            ("non-gemini", {"refusal_scope": "full", "refusal": {"reason": "reply", "excerpt": "无法完成"}}, {}, "codex"),
+            ("verification-job", {"refusal_scope": "full", "refusal": {"reason": "reply", "excerpt": "无法完成"}},
+             {"verification_of": "parent"}, "gemini"),
+        ]
+        for name, extra, ctx_extra, engine in rejected:
+            with self.subTest(rejected=name):
+                ctx = {**self.sample_context(), **ctx_extra}
+                self.stored_job(name, dict(status="failed", error_kind="model_refused", **extra),
+                                engine=engine, context=ctx)
+                self.assertFalse(self.control("status", name)["direct_refusal_eligible"])
+
+    def test_direct_refusal_requires_runner_permit_credential(self):
+        import codex_runner as runner
+
+        issued = int(time.time() * 1000) - 20000
+        source = {**self.sample_context(), "write": False}
+        job_dir = self.stored_job("no-cred", dict(status="failed", error_kind="model_refused", refusal_scope="full",
+                                                  refusal={"reason": "reply", "excerpt": "无法完成"},
+                                                  finished_at=issued / 1000 - 1),
+                                  engine="gemini", context=source)
+        job = self.control("status", "no-cred")
+        resolution = dict(job_id="no-cred", snapshot=runner.refusal_snapshot(job), outcome="direct_abandoned",
+                          issued_ms=issued, reason="缺原稿")
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="缺原稿")
+        review["criteria"] = [dict(index=1, status="blocked", evidence="缺原稿", accepted="未交付")]
+        # Without runner-side refusal-permit.json, review must be rejected even with a signed host_grant.
+        self.assertEqual(self.submit_review("no-cred", self.signed_request("review", review), source["owner"]).get("error_kind"),
+                         "bad_arguments")
+        # Issue permit via signed runner command.
+        req = self.signed_request("refusal-permit", {"owner": source["owner"], "session": source["owner"]})
+        proc = subprocess.run([sys.executable, "-B", str(RUNNER), "refusal-permit", "no-cred"],
+                              input=json.dumps(req).encode(), capture_output=True, timeout=30, env=self.env)
+        issued_res = self.command_json(proc)
+        self.assertEqual(issued_res.get("status"), "completed", issued_res)
+        cred_issued = issued_res["permit"]["issued_ms"]
+        self.assertTrue((job_dir / "refusal-permit.json").exists())
+        # Re-issuing must NOT extend issued_ms.
+        req2 = self.signed_request("refusal-permit", {"owner": source["owner"], "session": source["owner"]})
+        proc2 = subprocess.run([sys.executable, "-B", str(RUNNER), "refusal-permit", "no-cred"],
+                               input=json.dumps(req2).encode(), capture_output=True, timeout=30, env=self.env)
+        self.assertEqual(self.command_json(proc2)["permit"]["issued_ms"], cred_issued)
+        # Forged issued_ms in review payload must be rejected (runner uses credential's issued_ms).
+        resolution["issued_ms"] = cred_issued + 60000
+        self.assertEqual(self.submit_review("no-cred", self.signed_request("review", review), source["owner"]).get("error_kind"),
+                         "bad_arguments")
+        # Mismatched owner in credential file must be rejected.
+        cred_path = job_dir / "refusal-permit.json"
+        cred_data = json.loads(cred_path.read_text("utf-8"))
+        cred_path.write_text(json.dumps({**cred_data, "owner": "other-owner"}), "utf-8")
+        resolution["issued_ms"] = cred_issued
+        self.assertEqual(self.submit_review("no-cred", self.signed_request("review", review), source["owner"]).get("error_kind"),
+                         "bad_arguments")
+        # Expired credential must be rejected even if review payload sends a fresh issued_ms.
+        expired_ms = int(time.time() * 1000) - 4 * 3600_000 - 1000
+        cred_path.write_text(json.dumps({**cred_data, "issued_ms": expired_ms}), "utf-8")
+        resolution["issued_ms"] = int(time.time() * 1000) - 1000
+        self.assertEqual(self.submit_review("no-cred", self.signed_request("review", review), source["owner"]).get("error_kind"),
+                         "bad_arguments")
+        # Valid credential succeeds.
+        cred_path.write_text(json.dumps(cred_data), "utf-8")
+        resolution["issued_ms"] = cred_issued
+        result = self.submit_review("no-cred", self.signed_request("review", review), source["owner"])
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+
     def test_planner_gap_closes_refusal_once_with_a_signed_blocked_review(self):
         import codex_runner as runner
 
@@ -9757,10 +9952,81 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(job["context"]["continuation"]["parent_job_id"], parent.name)
                 self.assertNotIn("supersedes_job_id", row["context"])
 
+    def test_planner_parent_allows_safety_and_filtered_refusals_and_rejects_non_refusals(self):
+        import codex_runner as runner
+
+        allowed_cases = [
+            ("filtered_reason", {"refusal_scope": "filtered", "refusal": {"reason": "filter", "excerpt": "内容过滤"}}, {}),
+            ("filtered_no_refusal_error", {"refusal_scope": "filtered", "refusal": None, "error": "upstream safety filter"}, {}),
+            ("policy_keywords", {"refusal": {"reason": "error", "excerpt": "触发安全策略 safety policy filtered"}, "error": "违反政策"}, {}),
+            ("partial_clean", {"refusal_scope": "partial", "refusal": {"reason": "reply", "excerpt": "安全限制"}}, {}),
+            ("missing_scope_with_error", {"refusal_scope": None, "refusal": None, "error": "safety policy blocked"}, {}),
+            ("high_risk", {"refusal_scope": "filtered", "refusal": {"reason": "filter", "excerpt": "blocked"}}, {"high_risk": True}),
+            ("task_conflict_blocker", {
+                "refusal_scope": "full",
+                "refusal": {"reason": "blocker", "excerpt": "违反安全政策"},
+                "structured": self.sample_report(
+                    criteria=[{"criterion": "Criterion one", "status": "blocked", "evidence": "policy"}],
+                    blockers=[self.blocker("task_conflict")],
+                ),
+            }, {}),
+        ]
+        with mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+            for name, result_patch, routing_patch in allowed_cases:
+                with self.subTest(allowed=name):
+                    request, _, parent, _ = self.planner_fixture(f"allow-{name}", refused=True, sign=False)
+                    if routing_patch:
+                        args_file = parent / "args.json"
+                        args_data = json.loads(args_file.read_text("utf-8"))
+                        args_data["context"]["routing"].update(routing_patch)
+                        args_file.write_text(json.dumps(args_data), "utf-8")
+                    record_file = parent / "result.json"
+                    record_data = json.loads(record_file.read_text("utf-8"))
+                    for k, v in result_patch.items():
+                        if v is None:
+                            record_data.pop(k, None)
+                        else:
+                            record_data[k] = v
+                    record_file.write_text(json.dumps(record_data), "utf-8")
+                    source = runner.planner_parent(parent.name, request["owner"], "model_refused")
+                    self.assertEqual(source["engine"], "gemini")
+
+            rejected_cases = [
+                ("upstream_rejected", {"error_kind": "upstream_rejected"}, None),
+                ("completed_not_failed", {"status": "completed", "error_kind": None}, None),
+                ("missing_scope_and_evidence", {"refusal_scope": None, "refusal": None, "error": None}, None),
+                ("unknown_refusal_scope", {"refusal_scope": "unknown"}, None),
+                ("partial_with_changes", {"refusal_scope": "partial", "files_changed": ["sub/a.txt"], "files_changed_total": 1, "diff_status": "changed"}, None),
+                ("read_only_parent", {}, {"write": False}),
+                ("non_gemini_engine", {}, {"engine": "codex"}),
+            ]
+            for name, result_patch, args_patch in rejected_cases:
+                with self.subTest(rejected=name):
+                    request, _, parent, _ = self.planner_fixture(f"reject-{name}", refused=True, sign=False)
+                    if args_patch:
+                        args_file = parent / "args.json"
+                        args_data = json.loads(args_file.read_text("utf-8"))
+                        if "write" in args_patch:
+                            args_data["context"]["write"] = args_patch["write"]
+                        if "engine" in args_patch:
+                            args_data["engine"] = args_patch["engine"]
+                        args_file.write_text(json.dumps(args_data), "utf-8")
+                    if result_patch:
+                        record_file = parent / "result.json"
+                        record_data = json.loads(record_file.read_text("utf-8"))
+                        for k, v in result_patch.items():
+                            if v is None:
+                                record_data.pop(k, None)
+                            else:
+                                record_data[k] = v
+                        record_file.write_text(json.dumps(record_data), "utf-8")
+                    with self.assertRaises(ValueError):
+                        runner.planner_parent(parent.name, request["owner"], "model_refused")
+
     @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
     def test_planner_patch_preflights_all_targets_and_rejects_spoofed_authority(self):
         for case in ("symlink", "hardlink", "case", "directory", "extra_root", "wrong_base", "wrong_owner",
-                     "filtered", "policy", "outside_scope", "git", "traversal", "alternate_stream", "binary", "filter"):
+                     "not_refused", "no_evidence", "outside_scope", "git", "traversal", "alternate_stream", "binary", "filter"):
             with self.subTest(case=case):
                 request, slot, parent, git = self.planner_fixture(case, True)
                 outside = slot.parent / f"{case}-outside"
@@ -9778,10 +10044,15 @@ class RunnerTests(unittest.TestCase):
                     request["base"] = "e" * 40
                 elif case == "wrong_owner":
                     request["owner"] = "owner-b"
-                elif case in ("filtered", "policy"):
+                elif case == "not_refused":
                     record = parent / "result.json"
-                    extra = {"refusal_scope": "filtered"} if case == "filtered" else {"error": "safety policy"}
-                    record.write_text(json.dumps({**json.loads(record.read_text()), **extra}))
+                    record.write_text(json.dumps({**json.loads(record.read_text()), "error_kind": "upstream_rejected"}))
+                elif case == "no_evidence":
+                    record = parent / "result.json"
+                    data = json.loads(record.read_text())
+                    for key in ("refusal_scope", "refusal", "error"):
+                        data.pop(key, None)
+                    record.write_text(json.dumps(data))
                 elif case == "outside_scope":
                     record = parent / "args.json"
                     record.write_text(json.dumps({**json.loads(record.read_text()), "scope": ["sub/a.txt"]}))

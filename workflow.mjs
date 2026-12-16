@@ -278,7 +278,7 @@ export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMi
       value.out_of_scope?.length || value.unexpected_deletions?.length || value.files_changed_elsewhere?.length ||
       value.files_changed_elsewhere_total) return result('review', 'delivery_conflict');
   const report = reportOf(value);
-  if (value.refusal_scope === 'partial' || value.worktree_commit || value.worktree_commits?.length ||
+  if (value.worktree_commit || value.worktree_commits?.length ||
       value.worktree_delivery_paths?.length || report?.items_obtained > 0 || value.criteria_counts?.met > 0 ||
       report?.criteria?.some?.(row => row?.status === 'met') || value.files_changed?.length ||
       value.files_changed_total > 0 || value.write_paths?.length || value.output || value.diff_files ||
@@ -287,21 +287,18 @@ export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMi
       !Array.isArray(value.files_changed) || value.files_changed_total !== 0 || value.diff_status !== 'empty') {
     return result('review', 'missing_baseline');
   }
+  if (refused) {
+    const refusal = object(value.refusal) ? value.refusal : undefined;
+    const hasEvidence = nonempty(refusal?.excerpt) || nonempty(refusal?.matched) || nonempty(value.error);
+    const scopeAllowed = ['full', 'filtered', 'partial'].includes(value.refusal_scope) ||
+      (value.refusal_scope == null && hasEvidence);
+    if (!scopeAllowed) return result('assess', 'unknown_refusal');
+    if (boundaryAllowed !== true || !hasEvidence) return result('assess', 'refusal_boundary');
+    return result('inspect', 'model_refused');
+  }
   const blockers = validReport(report) ? report.blockers ?? [] : [];
   const current = blockingState(value).blockers;
   if ([...blockers, ...current].some(item => questionKind(item) || item.kind === 'environment')) return result('wait', 'blocked');
-  if (refused) {
-    if (value.refusal_scope !== 'full') return result('assess', value.refusal_scope === 'filtered' ? 'filtered' : 'unknown_refusal');
-    const refusal = value.refusal;
-    const evidence = [refusal?.matched, refusal?.excerpt, value.error, report?.summary, ...blockers.map(item => item.message)].join('\n');
-    if (refusal?.reason === 'filter' || routing.high_risk || /安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered/iu.test(evidence)) {
-      return result('assess', 'policy_refusal');
-    }
-    if (boundaryAllowed !== true || !['reply', 'blocker'].includes(refusal?.reason) || !nonempty(refusal.excerpt)) {
-      return result('assess', 'refusal_boundary');
-    }
-    return result('inspect', 'model_refused');
-  }
   if (!validReport(report) || value.report_status === 'invalid' || !sameCriteria(report, context.acceptance) ||
       report.criteria.some((row, i) => !nonempty(row.evidence) || row.criterion !== context.acceptance[i])) {
     return result('review', 'missing_evidence');

@@ -1565,6 +1565,10 @@ export function isUnstartedBaselineFailure(job, ctx) {
 /**
  * Returns failed write jobs that have not been superseded by a subsequent successful passing write continuation.
  */
+const isDirectDelivered = (j) => j?.error_kind === 'model_refused' &&
+  j?.verification_status === 'accepted_deviations' &&
+  j?.verification?.planner_resolution?.outcome === 'direct_delivered';
+
 export function findUnsupersededFailedWriteJobs(jobs, { closedContradictionJobIds = null, ctx } = {}) {
   const closedSet = closedContradictionJobIds instanceof Set
     ? closedContradictionJobIds
@@ -1580,7 +1584,7 @@ export function findUnsupersededFailedWriteJobs(jobs, { closedContradictionJobId
     const tip = nonCancelled[nonCancelled.length - 1];
     const tipStatus = jobExecStatus(tip);
     const tipVer = tip.verification_status;
-    if (tipStatus === 'completed' && PASSING_VERIFICATION.has(tipVer) && tip.context?.write === true) {
+    if (((tipStatus === 'completed' && PASSING_VERIFICATION.has(tipVer)) || isDirectDelivered(tip)) && tip.context?.write === true) {
       continue;
     }
     if (tipStatus === 'failed' && tip.context?.write === true) {
@@ -1588,12 +1592,12 @@ export function findUnsupersededFailedWriteJobs(jobs, { closedContradictionJobId
       continue;
     }
     const lastFailedWriteIdx = nonCancelled.reduce(
-      (last, j, idx) => (j.context?.write === true && jobExecStatus(j) === 'failed' ? idx : last),
+      (last, j, idx) => (j.context?.write === true && jobExecStatus(j) === 'failed' && !isDirectDelivered(j) ? idx : last),
       -1,
     );
     if (lastFailedWriteIdx >= 0) {
       const hasLaterPassingWrite = nonCancelled.slice(lastFailedWriteIdx + 1).some(
-        (j) => j.context?.write === true && jobExecStatus(j) === 'completed' && PASSING_VERIFICATION.has(j.verification_status),
+        (j) => j.context?.write === true && ((jobExecStatus(j) === 'completed' && PASSING_VERIFICATION.has(j.verification_status)) || isDirectDelivered(j)),
       );
       if (!hasLaterPassingWrite) {
         failed.push(nonCancelled[lastFailedWriteIdx]);
@@ -1659,7 +1663,7 @@ export function computeIntentState(intent, facts = {}) {
     const tip = nonCancelled[nonCancelled.length - 1];
     const tipStatus = jobExecStatus(tip);
     const tipVer = tip.verification_status;
-    const passed = tipStatus === 'completed' && PASSING_VERIFICATION.has(tipVer);
+    const passed = (tipStatus === 'completed' && PASSING_VERIFICATION.has(tipVer)) || isDirectDelivered(tip);
 
     if (passed) {
       passedTipCount += 1;
