@@ -2115,9 +2115,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   } catch (error) {
     ctx.logger?.warn?.(`[codex-conductor] /conductor 命令没能注册：${errorText(error)}`);
   }
-  // 这个 runner 任务仍在进行的 DSH 后台任务。按 DSH 任务表查而不记在插件内存里：
-  // 插件热重载后旧的后台任务和它的等待循环仍在，内存记录却清空了，会重复登记、重复送回结果
-  // 省略 jobId 时查询当前 agent 的任一 Codex 任务。
+  // monitor_failed 只结算了 DSH 监视器，runner 可能仍在执行。
+  const monitorFailed = job => job.status === 'failed' && /^monitor_failed\b/.test(job.detail);
+
+  // 从跨实例保留的 DSH 任务表查重。省略 jobId 时查询当前 agent 的任一 Codex 任务。
   function liveBackground(jobId, exec, includeSettled = false) {
     const owner = exec?.agent?.id;
     const jobs = owner === undefined ? undefined : ctx.get?.('jobs');
@@ -2126,7 +2127,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const owners = jobId && owner ? aliases.owners(lastSuccessor(aliases, owner) ?? owner) : [owner];
     const job = owners.flatMap(id => jobs?.list(id) ?? []).find((j) => owners.includes(j.owner) && j.kind === 'codex' &&
       (!jobId || j.label === base || j.label?.startsWith(`${base} · `)) &&
-      (includeSettled || j.status === 'running' || j.status === 'stopping'));
+      (j.status === 'running' || j.status === 'stopping' || (includeSettled && !monitorFailed(j))));
     return job && { jobs, id: job.id, owner: job.owner };
   }
 
@@ -3055,7 +3056,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 没有 jobs 服务、没有 agent 或登记失败时返回 undefined，调用方直接等待 runner。
   // label：任务表里这一行的标题，带上任务摘要才看得出是哪件事；codex_status 补登记时不知道任务，只用 job_id
   function background(jobId, exec, finish, label = `Codex ${jobId}`, jobOwner) {
-    if (!exec?.agent || (jobOwner && !isExecutionOwner(jobOwner, exec.agent))) return undefined;
+    if (disposed || !exec?.agent || (jobOwner && !isExecutionOwner(jobOwner, exec.agent))) return undefined;
     try {
       const live = liveBackground(jobId, exec);
       if (live) return live;
@@ -6812,6 +6813,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
   // codex_status 的整理部分：结束的结果补派自动核验、登记后台通知，并压掉无变化的重复查询。
   function statusReceipt(value, exec, seconds) {
+    if (disposed && value.status === 'running') {
+      const { background_job_id, ...running } = value;
+      return { ...running, note: '任务仍在运行，由新实例接手监视。', next: waitForJob(value.job_id) };
+    }
     const shown = dampenStatus(value, exec, 'codex_status', seconds) ?? value;
     if (value.status === 'running' || !ownerDeferredIds(exec?.agent, [value]).has(value.job_id)) return shown;
     const line = `任务 ${value.job_id} 已暂缓，仍未结案。`;
@@ -7070,7 +7075,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         (e.type === 'job/registered' || e.type === 'job/settled') && e.data.kind === 'codex' && e.data.owner === historyOwner);
       history = ownJobs.filter((e) => e.type === 'job/registered')
         .map((e) => ({ id: e.data.jobId, owner: e.data.owner, kind: e.data.kind, label: e.data.label }));
-      settled = new Set(ownJobs.filter((e) => e.type === 'job/settled').map((e) => e.data.jobId));
+      settled = new Map(ownJobs.filter((e) => e.type === 'job/settled').map((e) => [e.data.jobId, e.data]));
     } finally { observation?.[Symbol.dispose](); }
     const native = (ctx.get?.('jobs')?.list(historyOwner) ?? []).filter((j) => j.owner === historyOwner);
     const linked = new Map([...history, ...native].filter((j) => j.kind === 'codex').flatMap((j) => {
@@ -7090,15 +7095,22 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!owner || agents?.get(owner) !== agent || !ctx.get?.('jobs')) return;
     const exec = { agent };
     const { linked, settled } = await historySelection({ session_id: 'current' }, exec);
-    const pending = new Map([...linked].filter(([, entry]) => entry.status === undefined && !settled.has(entry.id)));
+    const pending = new Map();
+    for (const [id, entry] of linked) {
+      const outcome = settled.get(entry.id);
+      const lostMonitor = monitorFailed(outcome ?? entry);
+      if (lostMonitor || (!outcome && entry.status === undefined)) pending.set(id, { label: entry.label, lostMonitor });
+    }
     if (!pending.size) return;
+    const status = [...pending.values()].every(entry => entry.lostMonitor) ? 'running' : undefined;
     for (let offset = 0; offset !== null;) {
-      const history = await conductor.list({ owner, job_ids: [...pending.keys()], limit: 100, offset });
+      const history = await conductor.list({ owner, status, job_ids: [...pending.keys()], limit: 100, offset });
       if (!Array.isArray(history.jobs)) throw new Error('无法核对原任务状态');
       for (const value of history.jobs) {
         const entry = pending.get(value.job_id);
         if (!entry || value.context?.owner !== owner || unknownState(value) ||
             !['running', 'completed', 'failed', 'cancelled'].includes(value.status)) continue;
+        if (entry.lostMonitor && value.status !== 'running') continue;
         if (agents.get(owner) !== agent) return;
         rememberDispatch(value.job_id, value.started_at * 1000);
         if (!liveBackground(value.job_id, exec, true)) background(value.job_id, exec, finishStatus, entry.label, value.context?.owner);
@@ -14418,7 +14430,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
   });
 
-  // 宿主重开会清空内存任务表；只接回本会话已经登记、但未收到结算的 runner 作业。
+  // 启动和热加载时，核对本会话未结算的登记和监视失败的作业。
   const recoverAgent = (agent) => {
     void recoverBackground(agent).catch((error) => {
       ctx.logger?.warn?.(`[codex-conductor] 无法接回后台任务：${errorText(error)}`);

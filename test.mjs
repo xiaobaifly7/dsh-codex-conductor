@@ -3686,6 +3686,79 @@ test('a failed cancel does not leave a wait that swallows the later completion n
   assert.deepEqual(jobs.unawaited, ['bg1']);
 });
 
+for (const waiting of [true, false]) test(`reload recovers a failed monitor once with ${waiting ? 'an old status wait' : 'an idle owner'}`, async () => {
+  const jobs = fakeJobs();
+  const agent = agentAt('F:\\work\\项目');
+  const disposers = [];
+  const before = harness({ jobs,
+    plugin: (ctx, ...rest) => apply({ ...ctx, effect: fn => { disposers.push(fn()); } }, ...rest) });
+  const running = { job_id: 'J1', status: 'running', context: { owner: agent.id } };
+  before.finals.J1 = running;
+  await before.tools.codex_run.execute(RUN, { agent });
+  const old = jobs.started[0];
+  const pending = waiting && before.tools.codex_status.execute({ job_id: 'J1', wait_seconds: 3600 }, { agent });
+  await tick();
+  assert.equal(old.waiters.size, waiting ? 1 : 0);
+  for (const dispose of disposers) dispose?.();
+  await before.answer('J1', { status: 'failed', error_kind: 'bridge_error' });
+  const failure = await old.done;
+  assert.match(failure.detail, /^monitor_failed/);
+  if (waiting) {
+    const receipt = await pending;
+    assert.equal(receipt.status, 'running');
+    assert.equal(receipt.background_job_id, undefined);
+    assert.match(receipt.note, /仍在运行.*新实例接手监视/);
+  }
+  assert.equal(jobs.started.length, 1);
+
+  const data = { jobId: old.id, kind: old.spec.kind, owner: agent.id, label: old.spec.label };
+  agent.session.log.push({ type: 'job/registered', seq: 0, data },
+    { type: 'job/settled', seq: 1, data: { ...data, status: failure.status, detail: failure.detail } });
+  agent.status = 'idle';
+  const agents = { get: id => id === agent.id ? agent : undefined, list: () => [agent] };
+  const reloaded = harness({ jobs, agents, config: { listResult: { jobs: [running], next_offset: null } } });
+  reloaded.handlers['agent/created']({ agent });
+  await tick();
+  assert.equal(jobs.started.length, 2, 'overlapping recovery calls must share a single live monitor');
+  const recovered = jobs.started[1];
+  assert.equal(recovered.spec.owner, agent.id);
+  await reloaded.answer('J1', { ...workflowSource(), job_id: 'J1' });
+  await recovered.done;
+  assert.equal(recovered.status, 'completed');
+  assert.deepEqual(jobs.unawaited.filter(id => jobs.get(id, agent.id).status === 'completed'), [recovered.id]);
+  assert.match(jobs.read(recovered.id, agent.id).result, /等待确认 CSV 格式/);
+  assert.equal(jobs.read(recovered.id, agent.id).result, undefined);
+  assert.ok(!reloaded.calls.some(([name]) => name === 'start'));
+});
+
+test('reload recovers journal-only monitor failures only for running owned jobs', async () => {
+  const jobs = fakeJobs();
+  const agent = agentAt('/work/original');
+  const records = [
+    { job_id: 'RUNNING', status: 'running', context: { owner: agent.id } },
+    { job_id: 'DONE', status: 'completed', context: { owner: agent.id } },
+    { job_id: 'CANCELLED', status: 'cancelled', context: { owner: agent.id } },
+    { job_id: 'FOREIGN', status: 'running', context: { owner: 'S2' } },
+    { job_id: 'SETTLED', status: 'running', context: { owner: agent.id } },
+  ];
+  for (const { job_id } of records) {
+    const data = { jobId: `old-${job_id}`, kind: 'codex', owner: agent.id, label: `Codex ${job_id}` };
+    const outcome = job_id === 'SETTLED' ? { status: 'completed' }
+      : { status: 'failed', detail: `monitor_failed · codex_status {"job_id":"${job_id}"}` };
+    const seq = agent.session.log.length;
+    agent.session.log.push({ type: 'job/registered', seq, data },
+      { type: 'job/settled', seq: seq + 1, data: { ...data, ...outcome } });
+  }
+  const agents = { get: id => id === agent.id ? agent : undefined, list: () => [agent] };
+  const h = harness({ jobs, agents, config: { listResult: { jobs: records, next_offset: null } } });
+  await tick();
+  const labels = jobs.started.map(job => job.spec.label);
+  for (const id of ['DONE', 'CANCELLED', 'FOREIGN', 'SETTLED']) assert.ok(!labels.includes(`Codex ${id}`), id);
+  assert.equal(labels[0], 'Codex RUNNING');
+  await h.answer('RUNNING', { ...workflowSource(), job_id: 'RUNNING' });
+  await jobs.started[0].done;
+});
+
 test('after a plugin reload the live background job is reused, not registered again', async () => {
   const jobs = fakeJobs();
   const before = harness({ jobs });
