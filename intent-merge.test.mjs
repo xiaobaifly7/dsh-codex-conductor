@@ -584,7 +584,10 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       criteria: [{ index: 1, status: 'met', evidence: 'src/a.txt 第 1 行' }] };
     if (scenario === 'no-product') {
       await assert.rejects(fallback({ ...request, job_id: 'other' }), /job_id/);
-      request.job_id = job_id;
+      const packed = id => `${JSON.stringify(request.changes)},"job_id":"${id}"}`;
+      await assert.rejects(fallback({ ...request, changes: packed('other') }), /job_id 与补交句柄绑定的原单不符/);
+      assert.equal(attempts, 0);
+      request.changes = packed(job_id);
     }
     if (scenario === 'retry-authorization') {
       h.exec.agent.model.id = 'another-model';
