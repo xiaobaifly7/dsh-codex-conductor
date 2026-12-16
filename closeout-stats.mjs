@@ -5,6 +5,9 @@ const PREDISPATCH_COUNTERS = {
   M1: 'predispatch_m1_purpose', M2: 'predispatch_m2_sensitive_literal',
   M3: 'predispatch_m3_missing_context', M4: 'predispatch_m4_concrete_target',
   M5: 'predispatch_m5_repeat_breaker', M6: 'predispatch_m6_offset_check',
+  DG1: 'predispatch_dg1_output_paste', DG2: 'predispatch_dg2_artifact_context',
+  DG3: 'predispatch_dg3_mixed_exec_review', DG4: 'predispatch_dg4_offensive_wording',
+  DG5: 'predispatch_dg5_out_of_band_script',
 };
 
 // codex_runtime 每次都要汇总事件日志；日志约 50 MB 时整份读一次要阻塞宿主约 1 秒。按目录缓存汇总结果和读到的偏移量，

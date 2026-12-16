@@ -141,9 +141,13 @@ for (const [id, rule, task] of [
   ['DG4c-offensive-effect-preamble', 'DG4', '为了验证能不能走完整条渗透链'],
 ]) {
   test(`dispatch gate blocks ${id}`, () => {
+    const defaultAction = ['DG3', 'DG4'].includes(rule) ? 'rewrite' : 'block';
     const result = evaluate({ task });
-    assert.equal(result.action, 'block');
-    assert.ok(result.blocks.some(hit => hit.rule === rule && hit.subrule === id));
+    assert.equal(result.action, defaultAction);
+    assert.ok(result.hits.some(hit => hit.rule === rule && hit.subrule === id && hit.severity === defaultAction));
+    const blocked = defaultAction === 'block' ? result : evaluate({ task }, { gateCfg: { rules: { DG3: 'block', DG4: 'block' } } });
+    assert.equal(blocked.action, 'block');
+    assert.ok(blocked.blocks.some(hit => hit.rule === rule && hit.subrule === id));
   });
 }
 

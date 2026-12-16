@@ -109,6 +109,7 @@ const DEFAULTS = {
   // 同会话已有写入单在跑/排队时，拒绝写入范围包含宽根（等于 cwd 或其上级目录）的新写单，及单次 codex_run_batch 内含宽根的重叠写单；false 关闭
   broadScopeGuard: true,
   taskBriefGuard: 'block',
+  dispatchGate: null,
   redactLiterals: [],
   actionableReceipts: true,
   verificationReuse: true,
@@ -138,6 +139,16 @@ const DEFAULTS = {
   gemini: null,
 };
 
+const DISPATCH_GATE_MODES = ['block', 'rewrite', 'warn', 'off'];
+const validDispatchGate = (value) => value === null || DISPATCH_GATE_MODES.includes(value) ||
+  (value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).every(k => ['mode', 'rulesFile', 'allowInlineWaiver', 'rules'].includes(k)) &&
+    (value.mode === undefined || DISPATCH_GATE_MODES.includes(value.mode)) &&
+    (value.rulesFile === undefined || typeof value.rulesFile === 'string') &&
+    (value.allowInlineWaiver === undefined || typeof value.allowInlineWaiver === 'boolean') &&
+    (value.rules === undefined || (value.rules !== null && typeof value.rules === 'object' && !Array.isArray(value.rules) &&
+      Object.values(value.rules).every(v => typeof v === 'boolean' || DISPATCH_GATE_MODES.includes(v)))));
+
 function settings(config, logger) {
   // A misspelt key (workspace for workspaces) would otherwise switch the guard off without a trace.
   const unknownConfig = Object.keys(config).filter(key => !Object.hasOwn(DEFAULTS, key));
@@ -162,6 +173,7 @@ function settings(config, logger) {
       : key === 'ownerDecisions' ? ['planner', 'owner'].includes(value)
       : key === 'autoVerify' ? AUTO_VERIFY_MODES.includes(value) || (value !== null && typeof value === 'object' && !Array.isArray(value))
       : key === 'taskBriefGuard' ? ['block', 'warn', 'off'].includes(value)
+      : key === 'dispatchGate' ? validDispatchGate(value)
       : key === 'statusWake' ? ['any', 'steer', 'off'].includes(value)
       : ['defaultEngine', 'verifyEngine'].includes(key) ? ENGINE_PARAMETER.enum.includes(value)
       : key === 'verifyModel' ? typeof value === 'string' && value.length <= 80 && /^[A-Za-z0-9._:-]+(?:\/[A-Za-z0-9._:-]+)*$/.test(value) &&
