@@ -506,7 +506,7 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       assert.equal(planner.closures, 0);
       assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
       log.push({ type: 'tool/call', time: Date.now(), data: { name: 'codex_run' } });
-      const result = await planner.execute({ ...h.exec, name: 'update_goal', arguments: { action: 'complete', acknowledge_open_items: true } },
+      const result = await h.execute({ ...h.exec, name: 'update_goal', arguments: { action: 'complete', acknowledge_open_items: true } },
         async () => ({ success: true }));
       assert.equal(result.success, true, result.error?.message);
     };
