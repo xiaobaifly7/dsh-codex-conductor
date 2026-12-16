@@ -489,6 +489,10 @@ test('direct permit requires explicit abandonment and reports the reason', async
   const args = { job_id: h.parent.job_id, status: 'accepted_deviations',
     criteria: [{ index: 1, status: 'blocked', evidence: '缺原稿' }] };
   await assert.rejects(h.call('codex_review', args), /放弃/);
+  await assert.rejects(h.call('codex_review', { ...args, notes: '放弃：等 Codex 额度' }), /还没有执行过命令或写入/);
+  h.log.push({ type: 'tool/call', time: Date.now(), data: { name: 'read' } });
+  await assert.rejects(h.call('codex_review', { ...args, notes: '放弃：等 Codex 额度' }), /还没有执行过命令或写入/);
+  h.log.push({ type: 'tool/call', time: Date.now(), data: { name: 'bash' } });
   assert.match((await h.call('codex_review', { ...args, notes: '放弃：缺原稿' })).next, /偏差结案.*缺原稿/);
   assert.ok(h.guard());
 });

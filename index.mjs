@@ -8346,6 +8346,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const reason = typeof args.notes === 'string' && /^放弃[：:]\s*(.+)$/su.exec(args.notes)?.[1].trim();
           if (args.status === 'accepted_deviations' && reason && Array.isArray(args.criteria) &&
               args.criteria.length === source.context.acceptance.length && args.criteria.every(row => row.status === 'blocked')) {
+            // 放弃前须在许可下真正动过手：2026-12-16 两张拒答单拿到许可后没做任何操作就直接放弃。
+            const log = exec.agent?.session?.log;
+            const acted = Array.isArray(log) && log.some(event => {
+              const name = String(event?.data?.name).toLowerCase();
+              return event?.type === 'tool/call' && permitTools.has(name) && !/(?:^|_)(?:read|grep|glob)$/u.test(name) &&
+                (event.at ?? event.time) >= permit.issued_ms;
+            });
+            if (!acted) {
+              throw new Error(`codex_review: ${job_id} 拿到临时许可后还没有执行过命令或写入，不能放弃。请先按许可自己动手：
+` +
+                permitInstruction(permit, { verifyPaused: cfg.verifyPaused }));
+            }
             return closePermit(source, permit, exec, 'direct_abandoned', undefined, reason);
           }
           if (cfg.verifyPaused && args.status === 'verified') {

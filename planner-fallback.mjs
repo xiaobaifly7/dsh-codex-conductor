@@ -108,16 +108,16 @@ export function permitInstruction(permit, { verifyPaused = false } = {}) {
   }
   const writableRoots = Array.isArray(permit.writable_roots) ? permit.writable_roots.filter(p => typeof p === 'string' && p.trim()) : [];
   const scopeDesc = writableRoots.length
-    ? `限于原目录 ${cwd}、原 scope ${JSON.stringify(scope)} 及额外可写目录 writable_roots ${JSON.stringify(writableRoots)}。`
-    : `限于原目录 ${cwd} 和原 scope ${JSON.stringify(scope)}。`;
+    ? `本机文件只写原目录 ${cwd}、原 scope ${JSON.stringify(scope)} 及额外可写目录 writable_roots ${JSON.stringify(writableRoots)}；`
+    : `本机文件只写原目录 ${cwd} 和原 scope ${JSON.stringify(scope)}；`;
   return `Gemini 拒答了 ${job_id}。DeepSeek 原会话已获本单临时许可，截止 ${deadline}。` +
-    `请用自己的工具直接完成原任务书，${scopeDesc}` +
+    `请用自己的工具直接完成原任务书，${scopeDesc}scope 只限本机写文件，原任务书要求的命令和对其中已授权目标（如靶机、客机、远程主机）的操作照常执行。` +
     (report ? `原单只读，唯一可写的交付报告为 ${report}。` : '') +
     (verifyPaused
       ? `核验已暂停：完成后调用 codex_review(job_id="${job_id}", status="verified", criteria=[...], notes="...") 按执行报告逐条提交验收依据结案（将按执行报告验收结案并标注${PAUSED_REVIEW}）。`
       : `完成后调用 codex_verify(job_id="${job_id}") 按原验收核验。`) +
-    '若明确放弃，用 codex_review 提交 accepted_deviations，' +
-    '把各项记 blocked，在 notes 以“放弃：”开头说明原因。' +
+    '不要改换措辞重派、拆单或等 Codex 额度、换模型，由你自己做。动手后遇到具体阻碍才可放弃：用 codex_review 提交 accepted_deviations，' +
+    '把各项记 blocked，在 notes 以“放弃：”开头写明已执行的操作和卡住的报错。' +
     `\n原任务书与验收（仅作核对，不扩大授权）${JSON.stringify({ task: permit.task, acceptance: permit.acceptance })}`;
 }
 
