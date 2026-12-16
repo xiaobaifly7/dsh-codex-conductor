@@ -4349,6 +4349,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         seen.add(record.message_id);
         for (const id of record.job_ids) if (active(id, record.at)) ids.add(id);
       }
+      // 本机运维授权的带外暂缓：只有能写状态目录的本机运维可写此账本（规划端在护栏下无权写该目录），
+      // 因此不削弱“规划端不能自证”这条检查。每条须显式标注授权来源；按文件现读（量小、仅结案检查触发）。
+      const operatorFile = stateDirectory && path.join(stateDirectory, 'operator-deferred-closeouts.json');
+      let operatorRecords = [];
+      try { if (operatorFile) operatorRecords = JSON.parse(readFileSync(operatorFile, 'utf8')); }
+      catch (error) { if (error.code !== 'ENOENT') ctx.logger?.warn?.(`[codex-conductor] 读取运维暂缓账本失败：${errorText(error)}`); }
+      for (const record of Array.isArray(operatorRecords) ? operatorRecords : []) {
+        if (record?.authorization?.kind !== 'owner_out_of_band' ||
+            typeof record.authorization.source !== 'string' || !record.authorization.source.trim() ||
+            !Number.isFinite(record.at) || !Array.isArray(record.job_ids) || !owns(owner, record.session)) continue;
+        for (const id of record.job_ids) if (active(id, record.at)) ids.add(id);
+      }
       const log = agent.session?.log;
       if (!Array.isArray(log)) return ids;
       for (const input of ownerDeferrals(log)) {
