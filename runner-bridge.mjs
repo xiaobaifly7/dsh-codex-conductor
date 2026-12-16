@@ -376,7 +376,7 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     const task = args.rerun_after_change ? `${args.task.trim()}\n\n## 规划端说明的变化\n${args.rerun_after_change.trim()}` : args.task;
     const prompt = composePrompt(task, args.acceptance, args.scope, { hostAccess: hostAccess === true, write: args.write === true,
       ignore: cfg.ignoreChanges ?? [], fixed: cfg.executorPromptFile ? plannerPrompt(cfg.executorPromptFile, { verification: Boolean(context?.verification_of) }) : '', mustVerify: args.must_verify,
-      expectBlocked: args.expect_blocked, verification: Boolean(context?.verification_of), evidenceAvailable: engine !== 'gemini' || (hostAccess === true && args.write === true) });
+      expectBlocked: args.expect_blocked, verification: Boolean(context?.verification_of), evidenceAvailable: engine !== 'gemini' || (hostAccess === true && args.write === true), engine });
     if (context !== undefined) argv.push('--context-json');
     const stdin = context === undefined ? prompt : JSON.stringify({ prompt, context });
     hooks?.onStartAttempted?.();
