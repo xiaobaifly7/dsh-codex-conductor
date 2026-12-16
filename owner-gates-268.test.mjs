@@ -76,7 +76,7 @@ test('plannerFallback off skips runner lookups in unused managed sessions', asyn
 });
 
 for (const lookup of ['current', 'earlier']) {
-  test(`plannerFallback off allows ordinary goal completion when the ${lookup} list fails`, async () => {
+  test(`plannerFallback off blocks ordinary goal completion when the ${lookup} list fails`, async () => {
     const directory = stateDir();
     fs.writeFileSync(path.join(directory, 'closeout-since.json'), JSON.stringify({ since: 100 }));
     const who = agent('S');
@@ -92,7 +92,9 @@ for (const lookup of ['current', 'earlier']) {
         if (lookup === 'current' || since === 0) throw new Error('runner unavailable');
         return { status: 'completed', jobs: [job], total: 1 };
       } });
-    assert.equal(await completeGoal(h, who), 'called');
+    const result = await completeGoal(h, who);
+    assert.equal(result.isError, true);
+    assert.match(result.error.message, /任务清单查询失败.*暂不能完成目标/);
     assert.deepEqual(windows, lookup === 'current' ? [100] : [100, 0]);
     if (lookup === 'earlier') {
       Object.assign(job, { status: 'failed', execution_status: 'failed', error_kind: 'model_refused', verification_status: 'unreviewed' });

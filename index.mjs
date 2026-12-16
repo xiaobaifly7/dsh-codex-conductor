@@ -1466,9 +1466,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     '用户明确要求派活时仍可派。用户输入 /conductor off 后恢复只做规划。';
   const history = createHistoryTracker({ directory: stateDirectory,
     threshold: () => cfg.handoverSuggestMessages ?? 0, contextThreshold: () => cfg.handoverContextTokens ?? 0 });
-  const automaticJobAllowed = (agent, job) => history.allowsAutomatic(agent,
+  const automaticJobAllowed = (agent, job, confirmation) => history.allowsAutomatic(agent,
     dispatchTimes.get(job?.job_id) ?? (Number.isFinite(job?.started_at) ? job.started_at * 1000 : undefined)) &&
-    !(job?.job_id && ownerDeferredIds(agent, [job]).has(job.job_id));
+    (confirmation?.job_id === job?.job_id || !job?.job_id || !ownerDeferredIds(agent, [job]).has(job.job_id));
   const backgroundStartedAt = (agent, job) => {
     const runner = job?.kind === 'codex' && /^Codex ([^\s·]+)/.exec(job.label ?? '')?.[1];
     // A reattached monitor is new, but its runner was dispatched at the original registration.
@@ -2718,11 +2718,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (physical?.slot) clearActiveDispatchSlot(repo, physical.slot.slot_id, physical.slot.owner);
     }
   }
-  function checkPlannerSession(parent, exec) {
+  function checkPlannerSession(parent, exec, confirmation) {
     const owner = parent.context.owner;
     if (disposed || cfg.plannerFallback !== 'guarded' || !plannerCandidate(parent.context) ||
         !plannerIdentity(exec) || exec.agent.id !== owner || exec.parent || summarizing.has(owner) ||
-        aliases.successor(owner) || !automaticJobAllowed(exec.agent, parent)) {
+        aliases.successor(owner) || !automaticJobAllowed(exec.agent, parent, confirmation)) {
       throw new Error('补交结案授权已撤销，原会话已停止、交接或不可用。');
     }
   }
@@ -3637,6 +3637,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   const deferredFile = stateDirectory && path.join(stateDirectory, 'deferred-closeouts.json');
   const deferralReplies = new WeakMap();
+  // 同步唤醒钩子只有任务号。记住已失效的暂缓时间，防止后续通知又被旧记录静默。
+  const expiredDeferrals = store.expiredDeferrals ??= new Map();
   function lastRefusalIds(owner) {
     if (!refusalsFile) return [];
     try {
@@ -3648,7 +3650,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return [];
     }
   }
-  // DSH 对浏览器本人和进程内代发都可能省略 principal。仅在本人浏览器提交原生 prompt 时核对入队消息。
+  let browserAdmission = false;
+  // DSH 对浏览器本人和进程内代发都可能省略 principal。入队时核对原生请求或已配对手机的在途登记。
   if (cfg.closeoutGuard !== false) ctx.inject?.(['connection'], scope => {
     const connection = scope.get('connection');
     if (connection?.browserPeer?.principal?.kind !== 'owner' || typeof connection.admit !== 'function') return;
@@ -3668,15 +3671,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
     });
     scope.on('agent/inbox/inserted', ({ agent, message }) => {
-      const chunks = promptBody.getStore();
-      if (!chunks?.length || !message.id || message.source?.kind !== 'user' || message.source.principal !== undefined) return;
+      if (!message.id || message.source?.kind !== 'user' || message.source.principal !== undefined) return;
       const reply = messageText({ data: message });
       if (!/暂缓|不管|不处理/u.test(reply)) return;
-      let request;
-      try { request = JSON.parse(Buffer.concat(chunks).toString('utf8')).payload?.args?.request; }
-      catch { return; }
-      if (request?.sessionId !== agent.id || request.requestId !== message.source.rpcId ||
-          !THREAD_ID.test(request.requestId) || messageText({ data: request }) !== reply) return;
+      const rpcId = message.source.rpcId;
+      const chunks = promptBody.getStore();
+      if (chunks?.length) {
+        let request;
+        try { request = JSON.parse(Buffer.concat(chunks).toString('utf8')).payload?.args?.request; }
+        catch { return; }
+        if (request?.sessionId !== agent.id || request.requestId !== rpcId ||
+            !THREAD_ID.test(rpcId) || messageText({ data: request }) !== reply) return;
+      } else {
+        // 手机网关在已配对设备直接发送的 prompt 返回后即撤销登记。请求号本身不证明来源。
+        const admissions = globalThis[Symbol.for('whaleness.phone-request-sources.v1')]?.admissions;
+        const source = admissions?.get(JSON.stringify([agent.id, rpcId]))?.source;
+        if (!source?.gatewayId || !source.deviceId || source.requestId !== rpcId) return;
+      }
       const log = agent.session.log;
       let cursor = deferralReplies.get(log);
       if (!cursor) {
@@ -3684,9 +3695,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         deferralReplies.set(log, cursor);
       }
       // 消息排队时可能又有派单被拒，指代“这些”的范围以认证入队时为准。
-      cursor.inputs.set(message.id, { rpcId: request.requestId, reply, queuedAt: Date.now(), previous: lastRefusalIds(agent.id) });
+      cursor.inputs.set(message.id, { rpcId, phone: !chunks?.length, reply, queuedAt: Date.now(), previous: lastRefusalIds(agent.id) });
     });
-    return () => promptBody.disable();
+    browserAdmission = true;
+    return () => {
+      browserAdmission = false;
+      promptBody.disable();
+    };
   });
   function ownerDeferrals(log) {
     const cursor = deferralReplies.get(log);
@@ -3698,7 +3713,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (!input) continue;
       cursor.inputs.delete(event.data.id);
       const at = event.at ?? event.time;
-      if (Number.isFinite(at) && humanReply(event) && event.data.source.rpcId === input.rpcId &&
+      if (Number.isFinite(at) && humanReply(event) && event.data.source.principal === undefined && event.data.source.rpcId === input.rpcId &&
           messageText(event) === input.reply) cursor.replies.push({ event, at, ...input });
     }
     return cursor.replies;
@@ -3717,14 +3732,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       const byId = new Map(jobs.filter(Boolean).map(job => [job.job_id, job]));
       const active = (id, at) => {
+        if (at <= (expiredDeferrals.get(id) ?? 0)) return false;
         const job = byId.get(id);
-        return !job || ((!job.context?.owner || owns(owner, job.context.owner)) && !CLOSED.includes(job.verification_status) &&
-          (job.execution_status ?? job.status) !== 'running' &&
-          at > 1000 * Math.max(job.finished_at ?? 0, job.verification?.time ?? 0));
+        if (!job) return true;
+        if (job.context?.owner && !owns(owner, job.context.owner)) return false;
+        if (CLOSED.includes(job.verification_status) || (job.execution_status ?? job.status) === 'running' ||
+            at <= 1000 * Math.max(job.finished_at ?? 0, job.verification?.time ?? 0)) {
+          expiredDeferrals.set(id, at);
+          return false;
+        }
+        return true;
       };
       const seen = new Set();
       for (const record of store.deferredRecords) {
-        if (!record.browser_prompt_id || !owns(owner, record.session)) continue;
+        if (!(record.browser_prompt_id || record.phone_request_id) || !owns(owner, record.session)) continue;
         seen.add(record.message_id);
         for (const id of record.job_ids) if (active(id, record.at)) ids.add(id);
       }
@@ -3740,13 +3761,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           // 单次状态查询缺少完整标题。完整清单仍无法消歧时，本条消息作废。
           if (selected === undefined && !pending) continue;
           input.targets = selected?.filter(id => active(id, Math.min(at, input.queuedAt))) ?? [];
-          if (selected === undefined) pending.deferralHint = '暂缓指令未能唯一匹配任务，请用户重新指明要暂缓的任务编号。';
+          input.ambiguous = selected === undefined;
+        }
+        if (pending && input.ambiguous && event === log.findLast(humanReply)) {
+          pending.deferralHint = '暂缓指令未能唯一匹配任务，请用户重新指明要暂缓的任务编号。';
         }
         const targets = input.targets;
         if (!targets.length) continue;
         const key = targets.join(',');
         if (bindReply(owner, event, 'defer', key, log)?.targets !== key) continue;
-        const record = { session: owner, message_id: event.data.id, browser_prompt_id: rpcId, at, job_ids: targets };
+        const record = { session: owner, message_id: event.data.id, [input.phone ? 'phone_request_id' : 'browser_prompt_id']: rpcId, at, job_ids: targets };
         const updated = [...store.deferredRecords, record];
         if (deferredFile) writeJsonAtomic(deferredFile, updated);
         store.deferredRecords = updated;
@@ -3759,38 +3783,46 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return ids;
   }
 
-  function omitDeferred(pending, agent, jobs) {
+  function omitDeferred(pending, agent, jobs, incomplete = false) {
     const ids = new Set([...pending.unreviewed, ...pending.needsChanges]);
-    const paused = ownerDeferredIds(agent, jobs, pending);
+    const paused = ownerDeferredIds(agent, jobs, incomplete ? undefined : pending);
     pending.unreviewed = pending.unreviewed.filter(id => !paused.has(id));
     pending.needsChanges = pending.needsChanges.filter(id => !paused.has(id));
     return [...ids].filter(id => paused.has(id));
+  }
+
+  // 完成目标、消歧和点名唯一任务都需要完整分页结果。
+  function closeoutJobs(owner, signal) {
+    return reviewJobs(owner, signal, { started_between: [closeoutFrom, Date.now() / 1000 + 86_400] });
+  }
+
+  async function refreshDeferrals(agent, signal) {
+    const jobs = await closeoutJobs(agent.id, signal);
+    if (jobs) ownerDeferredIds(agent, jobs, pendingCloseout(jobs, closeoutFrom, reworkFrom));
   }
 
   // plan（只有 codex_run 传）：{ args, exec, guard, jobs }。待验收任务都正在核验时放行不重叠的新任务，guard.deferred 记下放行依据。
   // plan.jobs 是派单时已在取的本会话任务列表（流水线层数也用它），出错时是那个错误。
   async function closeoutCheck(owner, tool, signal, plan, goal) {
     if ((!goal && cfg.closeoutGuard === false) || !owner) return '';
-    let requireDeliveryCheck = goal && cfg.plannerFallback !== 'off';
     try {
       if (plan) await scanParkedReviews(owner, signal).catch(parkedWarning);
-      const rawJobs = plan?.jobs ? await plan.jobs : await sessionJobs(owner, signal);
+      const rawJobs = plan?.jobs ? await plan.jobs : await closeoutJobs(owner, signal);
+      if (!rawJobs) return `${tool}: 任务清单查询失败或未取全，无法确认收尾情况，暂不能完成目标。`;
       if (rawJobs instanceof Error) throw rawJobs;
       const closedContradictionIds = autoResolveStore.getClosedContradictionJobIds();
       let jobs = closedContradictionIds.size ? rawJobs.filter(job => !closedContradictionIds.has(job?.job_id)) : rawJobs;
       let pending = pendingCloseout(jobs, closeoutFrom, reworkFrom);
-      const paused = omitDeferred(pending, goal?.agent ?? plan?.exec?.agent, jobs);
+      const paused = omitDeferred(pending, goal?.agent ?? plan?.exec?.agent, jobs, plan?.guard.reworkHistoryIncomplete);
       if (goal) {
         // 拒答检查会先返回第一单的确认要求。暂缓必须在此之前列全，避免把暂缓解释成接受偏差。
         if (paused.length) return `${tool}: 会话目标暂不能标记完成。已暂缓：${paused.join('、')}。请先返工或由用户决定放弃结案。`;
         // 旧拒答只核对结案记录，不进入普通收尾和上下游返工检查。
         const earlier = goal.earlierDispatch ? await reviewJobs(owner, signal, { status: 'failed', started_between: [0, closeoutFrom] }) : [];
-        if (!earlier && requireDeliveryCheck) return `${tool}: 无法核对旧拒答的结案记录，暂不能完成目标。`;
-        if (!earlier) ctx.logger?.warn?.(`[codex-conductor] ${tool}: 旧拒答查询失败，继续核对当前收尾窗口。`);
         const approvals = rawJobs.concat((earlier ?? []).filter(job => job.started_at < closeoutFrom && job.error_kind === 'model_refused'));
-        requireDeliveryCheck ||= approvals.some(needsDeliveryReview);
         goal.plannerGaps = new Map();
         const blocked = await deliveryReviewBlock(approvals, approvals, signal, goal.plannerGaps);
+        if (!earlier) return `${tool}: 旧任务清单查询失败或未取全，暂不能完成目标。${blocked ?? ''}`;
         if (blocked) return `${tool}: ${blocked}`;
         if (goal.onlyDelivery) return '';
         if (goal.plannerGaps.size) {
@@ -3829,7 +3861,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const source = await conductor.waitJob(id, 0, signal);
           if (unknownState(source) || source.job_id !== id || !owns(owner, source.context?.owner)) return;
           sources.set(id, source);
-          if (withoutVerificationProduct(source)) withoutProduct.push(id);
+          if (withoutVerificationProduct(source)) {
+            const state = blockingState(source);
+            const gaps = state.blockers.length ? state.blockers : (source.structured ?? source.report)?.blockers;
+            if (source.verification_status === 'needs_changes' && state.next_action === 'resume_fix' &&
+                gaps?.length && gaps.every(item => item.kind === 'implementation')) return;
+            withoutProduct.push(id);
+          }
         } catch { signal?.throwIfAborted(); }
       }));
       // 失败且没有报告的旧单可能留有文件变更。仅在收尾提示中识别全项受阻的复核，不改变核验资格。
@@ -3849,9 +3887,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const count = source.files_changed_total || source.files_changed?.length;
           return `- ${id} ${decisionTitle(source)}${count ? `（有 ${count} 条文件变更记录）` : ''}`;
         }).join('\n');
-        return `${tool}: ${pending.deferralHint ?? ''}以下任务缺少可核验的交付结果，只能由用户决定。立刻用 ask_user_question 把任务清单和三个选项（放弃结案 / 返工 / 暂缓）交给用户。` +
+        const options = browserAdmission ? '三个选项（放弃结案 / 返工 / 暂缓）' : '两个选项（放弃结案 / 返工）';
+        const reply = browserAdmission ? '请用户在对话里直接回复，例如“先不管旧账”或“暂缓「任务名」”。'
+          : '本环境无法核实本人提交，如需推迟处理，请到电脑端 DSH 原会话输入框操作。';
+        return `${tool}: ${pending.deferralHint ?? ''}以下任务缺少可核验的交付结果，只能由用户决定。立刻用 ask_user_question 把任务清单和${options}交给用户。` +
           `intent 设为 owner_only，问题文字以 [owner_only] 开头。` +
-          `请用户在对话里直接回复，例如“先不管旧账”或“暂缓「任务名」”。不要代答，不要换入口重试。\n${list}`;
+          `${reply}不要代答，不要换入口重试。\n${list}`;
       }
       let refusal = closeoutRefusal(tool, pending, { resume: runEngine({ resume: true }, cfg) !== 'gemini', withoutProduct: cfg.verificationReuse ? withoutProduct : [],
         verifyPaused: cfg.verifyPaused });
@@ -3881,7 +3922,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return refusal;
     } catch (error) {
       // 从不抛出：派单可能先于这里的结果结束；中止由调用方在等待后处理。
-      if (requireDeliveryCheck) return `${tool}: 无法核对拒答确认和补交核验，暂不能完成目标。${errorText(error)}`;
+      if (goal) return `${tool}: 无法核对任务清单和收尾状态，暂不能完成目标。${errorText(error)}`;
       if (!signal?.aborted) ctx.logger?.warn?.(`[codex-conductor] 收尾检查失败，已放行：${errorText(error)}`);
       return '';
     }
@@ -6950,6 +6991,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         throw new Error('codex_status: job_ids 必须是最多 20 个 runner job_id 的数组，如 "job_ids":["JOB-2","JOB-3"]');
       }
       const ids = [...new Set([args.job_id, ...(args.job_ids ?? [])])];
+      if (ownerDeferrals(exec?.agent?.session?.log).some(input => input.targets === undefined)) {
+        await refreshDeferrals(exec.agent, exec.signal);
+      }
       if (ids.length > 1) return statusAny(ids, Math.min(args.wait_seconds ?? 0, 86_400), exec);
       // 单任务保持原来的写法和调用时序：多一层 async 中转就会和加载时的自动核验补派换先后。
       // 普通任务号不经过 await，保持原来的调用时序。
@@ -7580,17 +7624,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const noSuchJob = async message => {
         if (!owner || (!missing && !cfg.actionableReceipts)) return message;
         const closed = autoResolveStore.getClosedContradictionJobIds();
-        const jobs = (await sessionJobs(owner, exec?.signal).catch(() => []))
-          .filter(job => job && !closed.has(job.job_id));
+        const all = await closeoutJobs(owner, exec?.signal);
+        const lookup = '请用 codex_jobs 核对本次要复核的任务编号。';
+        if (!all) return missing ? message + lookup : message;
+        const jobs = all.filter(job => job && !closed.has(job.job_id));
         const pending = pendingCloseout(jobs, closeoutFrom, reworkFrom);
         omitDeferred(pending, exec?.agent, jobs);
         if (pending.deferralHint) message += pending.deferralHint;
         if (missing) {
           const ids = new Set([...pending.unreviewed, ...pending.needsChanges]);
-          const job = ids.size === 1 && jobs.find(j => ids.has(j.job_id) && owns(owner, j.context?.owner));
-          if (job) return `${message}本会话只有一个待收尾任务 ${job.job_id}，原样重发本次调用并加上 job_id="${job.job_id}"。`;
-          message += '请用 codex_jobs 核对本次要复核的任务编号。';
+          const reviewable = new Set(jobs.filter(job => owns(owner, job.context?.owner) &&
+            ['completed', 'failed', 'cancelled'].includes(job.execution_status)).map(job => job.job_id));
+          const [id] = ids;
+          if (ids.size === 1 && reviewable.has(id)) return `${message}本会话只有一个待收尾任务 ${id}，原样重发本次调用并加上 job_id="${id}"。`;
+          message += lookup;
           if (!cfg.actionableReceipts) return message;
+          pending.needsChanges = pending.needsChanges.filter(id => reviewable.has(id));
+          pending.unreviewed = pending.unreviewed.filter(id => reviewable.has(id));
         }
         return message + await pendingReviewReceipts(owner, pending, exec?.signal);
       };
@@ -7646,7 +7696,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const { decisions, candidates, confirmation } = await decisionsFor(log, source, owner, exec?.signal);
       let plannerParent;
       if (closing && refused && cfg.plannerFallback === 'guarded' && plannerCandidate(source.context)) {
-        checkPlannerSession(source, exec);
+        checkPlannerSession(source, exec, confirmation);
         if (source.verification?.planner_resolution) return { ...withReport(source), next: nextStep(source) };
         const hint = await plannerNotice(source, exec);
         if (hint?.verification?.planner_resolution) return hint;
@@ -14555,6 +14605,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const id = step.agent?.id;
     const messages = step.messages ?? [];
     routeHeldNotices();
+    if ((heldNotices.has(id) || messages.some(message => message.source?.kind === 'tool-jobs')) &&
+        (ownerDeferrals(step.agent?.session?.log).some(input => input.targets === undefined) || ownerDeferredIds(step.agent).size)) {
+      await refreshDeferrals(step.agent, step.signal);
+    }
     const pending = heldNotices.get(id);
     if (pending?.length) {
       const delivered = new Set((step.agent?.session?.log ?? []).filter(event => event.type === 'user/message').map(event => event.data?.id));

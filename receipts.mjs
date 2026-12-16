@@ -740,15 +740,25 @@ export function turnSummary(log, turn) {
   return { text, tools };
 }
 
+// 只限制从字符串还原的 JSON。超限时把原始值交回各工具校验。
+function withinToolJsonDepth(value, depth = 0) {
+  if (!value || typeof value !== 'object') return true;
+  if (depth >= 64) return false;
+  return Object.values(value).every(item => withinToolJsonDepth(item, depth + 1));
+}
+
 // 助手有时把后续同级参数一起写入数组或对象字符串。调用卡片和日志也读取这份原始参数。
 export function parseToolField(key, value) {
-  try { return { [key]: JSON.parse(value) }; }
+  if (value.length > 1_048_576) return;
+  let fields;
+  try { fields = { [key]: JSON.parse(value) }; }
   catch {
     // 最后一项是字符串时，有些回执还缺少外层对象的右括号。
     const end = value.trimEnd().endsWith('"') ? '}' : '';
-    try { return JSON.parse(`{${JSON.stringify(key)}:${value}${end}`); }
+    try { fields = JSON.parse(`{${JSON.stringify(key)}:${value}${end}`); }
     catch { return; }
   }
+  if (Object.values(fields).every(item => withinToolJsonDepth(item))) return fields;
 }
 
 function batchJobs(value, decodeRunItem) {
