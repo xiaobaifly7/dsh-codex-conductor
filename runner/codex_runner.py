@@ -5008,6 +5008,23 @@ def _withhold_unsafe_delivery(result):
         result["worktree_delivery_paths"] = []
 
 
+def verification_schema(template, run_dir):
+    # Strict output requires every property in its branch. Only not_met carries severity.
+    schema = json.loads(Path(template).read_text("utf-8"))
+    criteria = schema["properties"]["criteria"]
+    item = criteria["items"]
+    fields = item["properties"]
+    criteria["items"] = {"anyOf": [
+        {**item, "properties": {**fields, "status": {"type": "string", "enum": ["met", "blocked"]}}},
+        {**item, "required": [*item["required"], "severity"], "properties": {
+            "severity": {"type": "string", "enum": ["substantive", "minor"]},
+            **fields, "status": {"type": "string", "enum": ["not_met"]}}},
+    ]}
+    path = run_dir / "verification.schema.json"
+    path.write_text(json.dumps(schema), "utf-8")
+    return str(path)
+
+
 def execute(args, prompt, run_dir):
     run_dir.mkdir(parents=True, exist_ok=True)
     args.cwd = os.path.realpath(args.cwd)
@@ -5091,6 +5108,8 @@ def execute(args, prompt, run_dir):
                     "error": "Verification scratch would be inside the project directory.",
                     "retryable": False, "attempts": 0}
         args.verification_scratch = scratch
+        if args.schema and Path(args.schema).name in ("report.schema.json", "report.v2.schema.json"):
+            args.schema = verification_schema(args.schema, run_dir)
     if not gemini and verification and args.sandbox == "read-only":
         change_directory = ("用 Set-Location -LiteralPath 切到项目目录" if IS_WIN else
                             "先切到项目目录（cd <项目绝对路径> && …）")
@@ -6448,7 +6467,8 @@ def valid_report(report):
            for k in ("files_changed", "deviations", "unresolved")):
         return False
     return isinstance(report["criteria"], list) and all(
-        isinstance(c, dict) and set(c) == {"criterion", "status", "evidence"} and
+        isinstance(c, dict) and set(c) - {"severity"} == {"criterion", "status", "evidence"} and
+        ("severity" not in c or (c["status"] == "not_met" and c["severity"] in ("substantive", "minor"))) and
         isinstance(c["criterion"], str) and isinstance(c["evidence"], str) and
         isinstance(c["status"], str) and c["status"] in ("met", "not_met", "blocked")
         for c in report["criteria"])
@@ -6471,6 +6491,13 @@ def out_of_scope_paths(value):
     return list(dict.fromkeys(outside))
 
 
+def minor_verification_issue(value, criterion):
+    context = value.get("context")
+    return (criterion.get("status") == "not_met" and criterion.get("severity") == "minor" and
+            isinstance(context, dict) and bool(context.get("verification_of")) and
+            not (context.get("routing") or {}).get("planner_verify_parent"))
+
+
 def review_summary(value):
     status = "completed" if value.get("error_kind") == "schema_invalid" else value.get("status")
     if value.get("error_kind") in ("bridge_error", "unknown_job", "invalid_record") or value.get("status") == "monitor_failed":
@@ -6486,24 +6513,27 @@ def review_summary(value):
     else:
         report_status = "valid" if valid_report(report) else "invalid"
     counts = {"met": 0, "not_met": 0, "blocked": 0}
+    minor_count = 0
     if isinstance(report, dict) and isinstance(report.get("criteria"), list):
         for criterion in report["criteria"]:
             if isinstance(criterion, dict) and isinstance(criterion.get("status"), str) and criterion["status"] in counts:
                 counts[criterion["status"]] += 1
+                if minor_verification_issue(value, criterion):
+                    minor_count += 1
     outside = bool(out_of_scope_paths(value))
     context = value.get("context")
     uncovered = (isinstance(context, dict) and isinstance(context.get("acceptance"), list) and
                  isinstance(report, dict) and isinstance(report.get("criteria"), list) and
                  len(context["acceptance"]) != len(report["criteria"]))
     flagged = (uncovered or status in ("failed", "cancelled", "unknown") or report_status in ("invalid", "missing") or
-               counts["not_met"] or counts["blocked"] or outside or
+               counts["not_met"] > minor_count or counts["blocked"] or outside or
                bool(value.get("worktree_commit_error")) or bool(value.get("needs_manual_review")) or
                bool(value.get("unexpected_deletions")) or
                (isinstance(report, dict) and (report.get("unresolved") or report.get("deviations") or
                 report.get("blockers"))))
     return {"execution_status": status, "report_status": report_status,
             "review_status": "pending" if status == "running" else "needs_attention" if flagged else "needs_verification",
-            "criteria_counts": counts}
+            "criteria_counts": counts, **({"minor_count": minor_count} if minor_count else {})}
 
 
 def blocking_summary(value):
@@ -6539,7 +6569,7 @@ def blocking_summary(value):
         state, action = "needs_fix", "resume_fix"
     elif any(c["status"] == "blocked" for c in report["criteria"]):
         state, action = "unclassified", "inspect_report"
-    elif any(c["status"] == "not_met" for c in report["criteria"]):
+    elif any(c["status"] == "not_met" and not minor_verification_issue(value, c) for c in report["criteria"]):
         state, action = "needs_fix", "resume_fix"
     elif (execution != "completed" or report["unresolved"] or
           (isinstance(value.get("context"), dict) and isinstance(value["context"].get("acceptance"), list) and
@@ -6832,8 +6862,13 @@ def read_reviews(job_dir, value):
 
 def verification_summary(job_dir, value):
     try:
-        latest = read_reviews(job_dir, value)["latest"]
-        return {"verification_status": latest["status"] if latest else "unreviewed", "verification": latest}
+        reviews = read_reviews(job_dir, value)
+        latest = reviews["latest"]
+        result = {"verification_status": latest["status"] if latest else "unreviewed", "verification": latest}
+        # A later closeout must not erase the review that prompted a previous rework.
+        if len(reviews["history"]) > 1:
+            result["review_timeline"] = [{"status": r["status"], "time": r["time"]} for r in reviews["history"]]
+        return result
     except (OSError, ValueError, TypeError) as e:
         return {"verification_status": "invalid", "verification": None, "verification_error": str(e)}
 
@@ -7311,7 +7346,7 @@ def save_listing(job_id, signature, value, details):
                 os.unlink(tmp)
 
 
-def matching_jobs(args, *, page_dates=None):
+def matching_jobs(args, *, page_dates=None, unreadable=None):
     scope_conflicts = getattr(args, "scope_conflicts", False)
     started_between = getattr(args, "started_between", None)
     needs_attention = args.needs_attention or scope_conflicts
@@ -7398,6 +7433,10 @@ def matching_jobs(args, *, page_dates=None):
                 value = {**task, **(result if result is not None else {})}
                 record = {"task": task, "result": result}
             except (OSError, ValueError, TypeError):
+                # The owner prefilter already excluded other sessions. Losing a result here
+                # could make an earlier verification look like the latest one.
+                if unreadable is not None:
+                    unreadable.append(job_dir.name)
                 value, record = {}, None
             if not matches_metadata(value, job_dir.name):
                 continue
@@ -7412,6 +7451,8 @@ def matching_jobs(args, *, page_dates=None):
                 except (OSError, ValueError, TypeError):
                     record = None
                     value = job_status(job_dir.name, lost_after=getattr(args, "lost_after", LOST_AFTER))
+                    if unreadable is not None and value.get("error_kind") == "invalid_record":
+                        unreadable.append(job_dir.name)
                     value["_details"] = dict(value)
                     if not matches_metadata(value, job_dir.name):
                         continue
@@ -7476,10 +7517,35 @@ def verification_scan_row(job):
 
 def list_jobs(args):
     requested = slice(args.offset, args.offset + args.limit)
+    target = getattr(args, "rework_for", None)
+    unreadable = [] if args.owner and (target or getattr(args, "started_between", None)) else None
     filters = ("cwd", "owner", "status", "job_id", "thread_id", "parent_job", "needs_attention",
                "scope_conflicts", "started_between", "verification_of", "task_key")
     if any(getattr(args, key, None) for key in filters):
-        jobs = matching_jobs(args)
+        jobs = matching_jobs(args, unreadable=unreadable)
+        if target:
+            # One owner-scoped scan, including pre-upgrade rounds. Only the target needs the report text.
+            history = []
+            for job in jobs:
+                detail = job_details(job, args)
+                context = detail.get("context") or {}
+                route = context.get("routing") or {}
+                row = verification_scan_row(detail)
+                for key in ("criteria_counts", "minor_count", "error_kind", "infra_failure", "attempts",
+                            "conversation_id", "review_timeline"):
+                    if key in detail:
+                        row[key] = detail[key]
+                if detail.get("verification"):
+                    row["verification"] = {"time": detail["verification"]["time"]}
+                if context.get("fallback_of"):
+                    row["context"]["fallback_of"] = context["fallback_of"]
+                for key in ("supersedes_job_id", "speculative_on"):
+                    if key in route:
+                        row["context"][key] = route[key]
+                if context.get("verification_of") == target:
+                    row["structured"] = detail.get("structured")
+                history.append(row)
+            return {"status": "completed", "jobs": history, "total": len(history), "eof": not unreadable}
         total = len(jobs)
         page = jobs[requested]
     else:
@@ -7527,7 +7593,7 @@ def list_jobs(args):
              **product_listing(j.get("files_changed") or []),
              **({"final_message_repaired": j["final_message_repaired"]} if j.get("final_message_repaired") else {}),
              **({"last_activity": j.get("last_activity")} if j.get("status") == "running" else {}),
-             **{k: j[k] for k in ("conversation_id", "fallback_safe", "infra_failure", "diff_status", "diff_files", "rolled_back_at",
+             **{k: j[k] for k in ("minor_count", "review_timeline", "conversation_id", "fallback_safe", "infra_failure", "attempts", "diff_status", "diff_files", "rolled_back_at",
                                   "refusal_scope", "turn_completed", "commands_run",
                                   "cleanup_pending", "cleanup_checked_at", "cleanup_confirmed_at", "cleanup_method", "cleanup_diagnostic",
                                   "verification_version", "verification_scope", "verification_version_reason", "files_changed_total",
@@ -7539,7 +7605,7 @@ def list_jobs(args):
     if predispatch is not None:
         page[0]["predispatch"] = predispatch
     listing = {"status": "completed", "jobs": page, "total": total, "offset": args.offset, "limit": args.limit,
-               "next_offset": next_offset if next_offset < total else None, "eof": next_offset >= total}
+               "next_offset": next_offset if next_offset < total else None, "eof": next_offset >= total and not unreadable}
     # Owner filtering already fetched the metadata. Only signal a longer approval history when needed.
     if args.owner and next_offset < total and any(
             (job.get("_details") or job).get("error_kind") == "model_refused" or
@@ -7798,6 +7864,13 @@ def job_output(args):
     value = job_status(args.job_id)
     base = {"job_id": args.job_id, "artifact": args.artifact, "execution_status": value.get("execution_status", value["status"]),
             "source_path": str(source), "offset": args.offset, "limit": args.limit}
+    if (args.artifact in ("report", "result") and (value.get("context") or {}).get("verification_of") and
+            value.get("report_status") == "valid" and any("severity" in row for row in value["structured"]["criteria"])):
+        groups = {"substantive": [], "minor": []}
+        for index, row in enumerate(value["structured"]["criteria"], 1):
+            if row["status"] == "not_met":
+                groups[row.get("severity", "substantive")].append(index)
+        base["verification_issues"] = groups
     if args.artifact == "diff":
         base["diff_status"] = value.get("diff_status")  # too_large: the text is the --stat list, not a patch
     if not source.resolve().is_relative_to(job_dir.resolve()):
@@ -8907,6 +8980,7 @@ def main():
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--scope-conflicts", action="store_true")
     listing.add_argument("--verification-scan", action="store_true")
+    listing.add_argument("--rework-for", type=job_identifier)
     listing.add_argument("--verification-of", type=job_identifier)
     listing.add_argument("--task-key")
     listing.add_argument("--started-between", nargs=2, type=float, metavar=("START", "END"))

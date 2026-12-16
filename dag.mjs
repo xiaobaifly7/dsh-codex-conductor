@@ -8,7 +8,7 @@ import { Graph, alg } from './vendor/graphlib/graphlib.esm.mjs';
 
 const reloadQuery = new URL(import.meta.url).search;
 const { writeJsonAtomic, lastSuccessor, validSessionId } = await import(new URL(`./handover.mjs${reloadQuery}`, import.meta.url));
-const { validReport } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
+const { validReport, minorIssue } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
 const { CLOSED, PAUSED_REVIEW, flaggedCriteria, reportRowOf } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
 
 export const DAG_DISPATCH_DEFAULTS = {
@@ -444,7 +444,7 @@ export function isVerifyJobCleanPass(verifyJob, sourceJob, { hasActiveAutoResolv
   if (!Array.isArray(vReport.criteria) || vReport.criteria.length === 0) {
     return { ok: false, verifyClean: false, reason: 'verify_empty_criteria' };
   }
-  const badRow = vReport.criteria.find(item => item?.status !== 'met');
+  const badRow = vReport.criteria.find(item => item.status !== 'met' && !minorIssue(item, verifyJob));
   if (badRow) {
     return { ok: false, verifyClean: false, reason: `verify_criterion_${badRow.status ?? 'unknown'}` };
   }

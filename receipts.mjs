@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 const reloadQuery = new URL(import.meta.url).search;
-const { validReport, blockingState, withoutVerificationProduct, sameCriteria } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
+const { validReport, blockingState, withoutVerificationProduct, sameCriteria, minorIssue, verificationFindings } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
 const { unknownState, errorText } = await import(new URL(`./runner-bridge.mjs${reloadQuery}`, import.meta.url));
 const { outOfScope, rawLstatSync } = await import(new URL(`./job-scope.mjs${reloadQuery}`, import.meta.url));
 const { reportRowOf, PAUSED_REVIEW, CLOSED } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
@@ -26,12 +26,14 @@ export function reviewState(value) {
   const reportStatus = unknown ? 'missing' : pending ? 'pending' : value.error_kind === 'schema_invalid' || value.report_status === 'invalid' ? 'invalid'
     : report === undefined ? 'missing' : valid ? 'valid' : 'invalid';
   const expected = value.acceptance ?? value.context?.acceptance;
-  const attention = execution !== 'completed' || reportStatus !== 'valid' || counts.not_met > 0 || counts.blocked > 0 ||
+  const minorCount = value.context?.verification_of ? criteria.filter(row => minorIssue(row, value)).length : 0;
+  const attention = execution !== 'completed' || reportStatus !== 'valid' || counts.not_met > minorCount || counts.blocked > 0 ||
     report?.unresolved?.length > 0 || report?.deviations?.length > 0 || report?.blockers?.length > 0 || value.out_of_scope?.length > 0 ||
     Boolean(value.worktree_commit_error) || Boolean(value.needs_manual_review) || (Array.isArray(value.unexpected_deletions) && value.unexpected_deletions.length > 0) ||
     (Array.isArray(expected) && expected.length !== criteria.length);
   return { execution_status: execution, report_status: reportStatus,
-    review_status: pending ? 'pending' : attention ? 'needs_attention' : 'needs_verification', criteria_counts: counts };
+    review_status: pending ? 'pending' : attention ? 'needs_attention' : 'needs_verification', criteria_counts: counts,
+    ...(minorCount && { minor_count: minorCount }) };
 }
 
 // 将 runner 的规范化路径用于范围检查，并把 structured 汇报改名为 report。
@@ -88,7 +90,7 @@ const PLANNER_WORKFLOW = `## 并行派单与核验
 - 注册计划任务、服务、开机启动或其他长期运行项时，脚本必须使用主仓库路径（等本单合并后再注册，或另开一单在合并后注册），输出、日志、状态写到仓库外的稳定目录；不得使用当前临时工作区或槽位（_j/<n>）路径。
 - 同一步用 wait_seconds: 0 派出已就绪的独立任务，需要前一单结果、写入范围重叠或改变同一真机、虚拟机、服务状态时须串行。大任务能按独立结果和互不重叠的写入范围拆分时并行派出；不要拆得过碎，避免核验和协调开销。
 - 先看当前核验开关，暂停指令优先。核验可用时，blocked、not_met 可触发插件自动核验，先查回执，已派不重复派，受阻且无可核验产出先解阻。按复核规则确需核验时，仅对有产出且无可复用核验的单用 codex_verify({job_id: "已完成的任务号", wait_seconds: 0})。must_verify、安全与数据完整性等强制核验仍须完成。回执标明「风险分级跳过核验」时不手动补派 codex_verify，核对报告无误后直接用 codex_review 结案。普通条目证据充分时可直接用 codex_review 记录。不等核验结束就推进：下一单（含链式任务的下一棒）只读上一单的产物、写入范围不与它的产物或 scope 重叠且通过收尾护栏时，同一步派出。下一单要改上一单的产物文件时，等核验结束再派，避免 verification_writes_running。下一单用到上一单的结果时，在任务书里写明上一单的任务号或产物路径（或用 builds_on 声明），这样派出的单记为建立在未验收任务之上，最多叠 2 层；互不相关的单不受层数限制。
-- 核验判 not_met 或记 needs_changes 时，先用 codex_continue 返工原单，再看回执列出的下游任务是否用到了受影响的内容：用到的等原单返工通过后重新核验，没用到的在它的 codex_review notes 写「upstream:原单任务号: 理由」（不必等原单返工结束）。向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
+- 核验的 not_met 只有 minor 时按通过结案，把小问题记入回执。blocked 仍按阻塞处理。只有 substantive（含未分级的 not_met）或需要修正的 needs_changes 才返工，达到返工上限时停下让用户决定。返工用 codex_continue 续接原单，再看回执列出的下游任务是否用到了受影响的内容：用到的等原单返工通过后重新核验，没用到的在它的 codex_review notes 写「upstream:原单任务号: 理由」（不必等原单返工结束）。向用户报告完成前，所需核验必须通过并用 codex_review 记录，既有质量和安全要求照常执行。
 - 有单在跑时先推进其他获准的独立工作；需要等待时，用 codex_status({job_id: "J1", job_ids: ["J2", "J3"], wait_seconds: 3600}) 等任意一单完成，同时结束的会一起返回，其余继续跑。先处理已返回的报告，再等剩余任务，不零等待轮询或重复派单。有 DSH 后台任务服务时，空闲会话也会收到完成通知；用户叫停后不靠通知自动续跑。
 `;
 const waitForJob = (jobId) => `先派齐本批获准的独立任务，再留在本轮等结果，例如 codex_status(${JSON.stringify({ job_id: jobId, wait_seconds: 3600 })})；` +
@@ -318,7 +320,11 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       : total === 0 ? '没有可列出的文件内容变化，变的是 Git 的 HEAD、暂存区或被删除的文件（期间有人提交、暂存或删除了文件）；确认改动来源后再核验。'
         : '请核对仓库改动来源和现状。');
   }
+  const findings = verificationFindings(value);
   if (value.status === 'completed' && value.context?.verification_of && !['invalid', 'missing'].includes(value.report_status)) return `对原任务 ${value.context.verification_of} 的独立核验已结束。` +
+    (findings?.graded ? `${findings.verdict}。` : '') +
+    (findings?.minor.length && !findings.substantive.length && !findings.blocked
+      ? '按通过结案，把小问题记入回执，不要返工。' : '') +
     (value.verification_integrity === 'concurrent_changes' ? (Array.isArray(value.verification_changed_paths) && value.verification_changed_paths.length
       ? `核验期间 ${value.verification_changed_paths.join('、')}${value.verification_changed_total > value.verification_changed_paths.length ? ` 等 ${value.verification_changed_total} 个文件` : ''}` +
         '有变化；它们核验前就已改动，也不是原任务的产物，只是被追加了内容' +
@@ -569,19 +575,20 @@ function continuationError(message) {
 // 一行摘要，任务表的 detail 和结果第一行都以它开头，如 completed · 12 met / 1 blocked · 3 files · 148 s
 export function summaryLine(value) {
   const criteria = value.report?.criteria ?? [];
+  const findings = verificationFindings(value);
   const counts = Object.keys(MARK).map((s) => [s, criteria.filter((c) => c.status === s).length])
     .filter(([, n]) => n).map(([s, n]) => `${n} ${s}`).join(' / ');
   const files = value.files_changed_total ?? value.files_changed?.length;
   const done = value.status === 'completed';
   const refusal = value.error_kind === 'model_refused' && REFUSAL_LABELS[value.refusal_scope];
-  const summary = [String(value.status), done ? counts : value.error_kind,
+  const summary = [String(value.status), findings?.graded && findings.verdict, done ? counts : value.error_kind,
     refusal && `${refusal}，未验收`, refusal && counts,
     refusal && Number.isInteger(value.commands_run) && `${value.commands_run} 条命令`,
     done && files !== undefined && `${files} files`,
     typeof value.duration_s === 'number' && `${Math.round(value.duration_s)} s`,
     CLOSED.includes(value.verification_status) && `${reportOnly(value) ? PAUSED_REVIEW : '已核验'} ${value.verification_status}${emptyResult(value) ? '（结果为空）' : ''}`,
     done && !CLOSED.includes(value.verification_status) && value.review_status === 'needs_attention' && '待关注',
-    done && !CLOSED.includes(value.verification_status) && value.review_status === 'needs_verification' && '待核验',
+    done && !findings?.graded && !CLOSED.includes(value.verification_status) && value.review_status === 'needs_verification' && '待核验',
     done && value.verification_status === 'needs_changes' && '核验待修',
     done && value.report_status === 'invalid' && '报告异常'].filter(Boolean).join(' · ');
   return value.continuation_ready === false
@@ -683,9 +690,15 @@ function render(value) {
     return s.length > EVIDENCE_LIMIT ? `${s.slice(0, EVIDENCE_LIMIT).replace(/[\uD800-\uDBFF]$/, '')}…（已截断，全文见 ${full}）` : s;
   };
   const original = sameCriteria(report, acceptance);
+  const findings = verificationFindings(value);
+  const rowLine = (c, i) => `${MARK[c.status] ?? '?'} ${i + 1}. ${original ? acceptance[i] : c.criterion} —— ${clip(c.evidence)}`;
+  const issueLines = (title, issues) => issues.length ? [`--- ${title} ---`, ...issues.map(c => rowLine(c, c.index - 1))] : [];
   const reportLines = report ? [
     `--- ${executor} 逐条汇报（保留原记录）---`, `概述：${report.summary ?? ''}`,
-    ...(report.criteria ?? []).map((c, i) => `${MARK[c.status] ?? '?'} ${i + 1}. ${original ? acceptance[i] : c.criterion} —— ${clip(c.evidence)}`),
+    ...(findings?.graded ? [
+      ...report.criteria.flatMap((c, i) => c.status === 'not_met' ? [] : [rowLine(c, i)]),
+      ...issueLines('实质问题', findings.substantive), ...issueLines('小问题', findings.minor),
+    ] : (report.criteria ?? []).map(rowLine)),
     `自报改动：${report.files_changed?.join('、') || '无'}`,
     `偏离计划：${report.deviations?.join('；') || '无'}`,
     `未解决：${report.unresolved?.join('；') || '无'}`,

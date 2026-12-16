@@ -411,6 +411,7 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     if (filters.needs_attention) argv.push('--needs-attention');
     if (filters.scope_conflicts) argv.push('--scope-conflicts');
     if (filters.verification_scan) argv.push('--verification-scan');
+    if (filters.rework_for) argv.push('--rework-for', filters.rework_for);
     if (filters.started_between) argv.push('--started-between', ...filters.started_between.map(String));
     for (const id of filters.job_ids ?? []) argv.push('--job-id', id);
     return query(argv, signal);

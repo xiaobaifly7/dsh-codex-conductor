@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 const reloadQuery = new URL(import.meta.url).search;
 const {
   validReport, blockingState, prepareContinuation, previousRoundBrief, ownerBlockerIds, resolvedBlockerIds, continuationDecisions,
+  verificationFindings, minorIssue, substantiveIssue, reworkRounds,
   repeatedOutcome, writeContradictions, withoutVerificationProduct, continuationSubmission, plannerFallbackDecision,
 } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
 const { runtimeIdentity, loadedRecord, pidReused, registerRuntimeTool, queryWithTimeout, QUERY_TIMEOUT_MS } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
@@ -381,20 +382,80 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return statuses.get(id);
     };
   };
-  // 原任务最近一次完成的核验若在抽查结论一行判 not_met，返回 { job_id, row }。11-24 有 17 单这样被记 verified 结案、之后没有返工：
-  // 收尾护栏只核对必验项和自标未满足项，不看抽查行。
-  async function sampleNotMet(source, owner, signal) {
-    const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner), verification_of: source.job_id, limit: 20 }, signal);
-    const latest = (Array.isArray(page?.jobs) ? page.jobs : [])
-      .filter(job => job.execution_status === 'completed' && job.finished_at > (source.finished_at ?? 0))
+  async function latestVerification(source, owner, signal, history, includeReport = false) {
+    const jobs = history ?? (await conductor.list({ owner, also_owners: aliases.predecessors(owner),
+      verification_of: source.job_id, limit: 20 }, signal)).jobs;
+    const latest = jobs.filter(job => job.context?.verification_of === source.job_id &&
+      (job.execution_status ?? job.status) === 'completed' && job.finished_at > (source.finished_at ?? 0))
       .sort((a, b) => b.finished_at - a.finished_at)[0];
-    if (!latest) return undefined;
-    const full = await conductor.waitJob(latest.job_id, 0, signal);
-    const acceptance = full?.context?.acceptance;
-    if (full?.error_kind || !validReport(full?.structured) || !Array.isArray(acceptance)) return undefined;
-    const i = acceptance.findIndex(item => typeof item === 'string' && item.startsWith(SAMPLE_VERDICT));
+    if (!latest || (history && latest.report_status === 'valid' && latest.criteria_counts?.not_met === 0)) return;
+    const full = includeReport || (history && latest.structured) ? latest : await conductor.waitJob(latest.job_id, 0, signal);
+    if (full?.context?.routing?.planner_verify_parent) return;
+    const findings = verificationFindings(full);
+    if (!findings || full.context.verification_of !== source.job_id || !owns(owner, full.context.owner)) {
+      ctx.logger?.warn?.(`[codex-conductor] 无法核实核验 ${latest.job_id} 的报告或归属，跳过返工限制。`);
+      return;
+    }
+    const acceptance = full.context.acceptance;
+    const i = acceptance?.findIndex(item => typeof item === 'string' && item.startsWith(SAMPLE_VERDICT));
     const row = i >= 0 ? reportRowOf(acceptance, full.structured.criteria, i + 1) : undefined;
-    return row?.status === 'not_met' ? { job_id: latest.job_id, row: i + 1 } : undefined;
+    const sample = substantiveIssue(row) ? { job_id: latest.job_id, row: i + 1 } : undefined;
+    return { ...findings, sample, job_id: latest.job_id, finished_at: latest.finished_at };
+  }
+
+  async function checkRework(source, exec, tool, history, id = source?.job_id) {
+    const owner = exec?.agent?.id;
+    const eligible = job => owns(owner, job?.context?.owner) && !job.context.verification_of &&
+      !plannerChild(job) && Number.isFinite(job.finished_at);
+    if (!owner || !id || (source && !eligible(source))) return;
+    // 挂起复核正在核对这份报告时，人工复核不能等待它正在使用的列表查询。
+    if ([...parkedEvaluations.values()].some(entry => entry.pending && entry.job_id === id && entry.noFailures)) return;
+    let refusal;
+    try {
+      if (history instanceof Error) throw history;
+      const log = exec.agent.session?.log;
+      if (!Array.isArray(log)) return;
+      const ownerTimes = log.filter(event => humanReply(event) && ownerSource(event.data.source))
+        .map(event => event.at ?? event.time).filter(Number.isFinite);
+      // 收尾窗口可能截断升级前的链。仅在窗口未覆盖原单或祖先时补一次完整查询。
+      const count = jobs => reworkRounds(source ?? { job_id: id }, jobs, ownerTimes, cfg.maxReworkRounds);
+      let jobs = history;
+      let counts = jobs && count(jobs);
+      const needHistory = !counts;
+      if (needHistory) {
+        const page = await conductor.list({ owner, also_owners: aliases.predecessors(owner),
+          rework_for: id, limit: HISTORY_PAGE }, exec.signal);
+        jobs = page?.jobs;
+        if (Array.isArray(jobs) && !page.error_kind && page.status !== 'failed' && page.next_offset == null &&
+            page.eof !== false && (page.total == null || page.total === jobs.length)) {
+          counts = count(jobs);
+        }
+      }
+      const listed = counts && jobs.find(job => job.job_id === id);
+      if (!eligible(listed)) {
+        ctx.logger?.warn?.(`[codex-conductor] ${id} 返工历史不可用或不完整，沿用原流程。`);
+        return;
+      }
+      source ??= listed;
+      const check = await latestVerification(source, owner, exec.signal, jobs, needHistory);
+      if (!check) return;
+      if (check.minor.length && !check.substantive.length && !check.blocked) {
+        if (ownerTimes.some(at => at > check.finished_at * 1000)) return;
+        refusal = `任务 ${source.job_id} 最新核验通过（附小问题），没有实质问题。请对原单用 codex_review 按通过结案，把小问题记入回执，不要返工。`;
+      } else if (check.substantive.length) {
+        const { rounds, total } = counts;
+        if (rounds < cfg.maxReworkRounds) return;
+        const details = check.substantive.map(row => `第 ${row.index} 条 ${row.criterion} ${row.evidence}`).join('\n');
+        refusal = `任务 ${source.job_id} 所在链已返工 ${total} 轮，达到本次 ${cfg.maxReworkRounds} 轮上限。停止返工，向用户汇报已返工轮数和剩余实质问题。\n` +
+          `${details}\n由用户本人决定继续返工、接受偏差结案还是放弃。`;
+      }
+    } catch (error) {
+      exec.signal?.throwIfAborted();
+      ctx.logger?.warn?.(`[codex-conductor] 返工检查失败，沿用原流程。${errorText(error)}`);
+    }
+    if (!refusal) return;
+    const message = `${tool}: ${refusal}`;
+    throw tool === 'codex_continue' ? continuationError(message) : new Error(message);
   }
   // 续接没改任何文件、上一轮已核验通过且必验条目判 met：产物就是上一轮核验过的那份，必验条目沿用那次核验，不再自动派核验。
   // 11-30 b2327440：两单 0 文件的续接各被自动核验一次，其中一次把显示占位误判成正文缺词，又引出 3 单返工、约 6 分钟。
@@ -495,7 +556,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           // 核验报告没按核验清单逐条回报（11-30 有 3 单把原验收条目改写着报），必验条目对不上，回执要说清原因。
           if (!row && required.some(f => f.key === key)) unmapped.set(full.job_id, { job_id: full.job_id, rows: report.criteria.length, items: acceptance.length });
           if (row && openTargets.has(key)) add(openSupport, key, 'verification');
-          if (row?.status !== 'met') return;
+          if (row?.status !== 'met' && !(minorIssue(row, full) && row.evidence.trim())) return;
           if (flagged.some(f => f.key === key)) add(support, key, 'verification');
           if (row.evidence.trim() && required.some(f => f.key === key &&
               verifyCriterionItem({ ...f, index: Number(targetKey) }) === item)) add(support, key, 'must_verify');
@@ -1761,7 +1822,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (full.error_kind || !Array.isArray(acceptance) || !validReport(full.structured)) continue;
         const met = new Set(acceptance.flatMap((text, i) => {
           const key = verificationItemKey(text);
-          return key && reportRowOf(acceptance, full.structured.criteria, i + 1)?.status === 'met' ? [key] : [];
+          const row = reportRowOf(acceptance, full.structured.criteria, i + 1);
+          return key && (row?.status === 'met' || (minorIssue(row, full) && row.evidence.trim())) ? [key] : [];
         }));
         for (const item of candidates) if (met.has(item.key)) resolved.add(itemId(item));
       }
@@ -2260,7 +2322,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (prior?.pending) return prior.result;
     const entry = readParkedReviews()?.find(e => e.verification_id === verificationId);
     if (!entry) return prior?.result;
-    const evaluation = { job_id: entry.job_id, verification_id: verificationId, owner: entry.owner, pending: true };
+    const evaluation = { job_id: entry.job_id, verification_id: verificationId, owner: entry.owner, pending: true,
+      noFailures: !(value.report ?? value.structured)?.criteria?.some(row => row.status === 'not_met') };
     evaluation.result = evaluateParkedReview(entry).catch(parkedWarning).then(receipt => {
       evaluation.pending = false;
       if (!receipt) parkedEvaluations.delete(verificationId);
@@ -2336,6 +2399,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const reviewSkeletons = new Map();
   async function withReviewSkeleton(value, source = value, exec, original) {
     const verification = source.context?.verification_of ? source : undefined;
+    const findings = verificationFindings(verification);
+    const minorOnly = findings?.minor.length && !findings.substantive.length && !findings.blocked;
     let availability = '';
     let sample;
     let canAcceptDeviations = true;
@@ -2351,11 +2416,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (!source || unknownState(source) || !owns(owner, source.context?.owner) ||
             CLOSED.includes(source.verification_status)) return value;
         source = withReport(source);
-        [supports, sample, undecided] = await Promise.all([
+        let latest;
+        [supports, latest, undecided] = await Promise.all([
           criterionSupport({ ...source, structured: source.report }, owner, exec?.signal, false),
-          sampleNotMet(source, owner, exec?.signal),
+          latestVerification(source, owner, exec?.signal),
           cfg.ownerDecisions === 'planner' ? undecidedOwnerBlockers(source, owner, exec?.signal, source.report?.blockers) : [],
         ]);
+        sample = latest?.sample;
         exec?.signal?.throwIfAborted();
       } catch (error) {
         exec?.signal?.throwIfAborted();
@@ -2379,10 +2446,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         (!confirmation || !confirmedDeviations(deviations, decisions))
         : !cfg.plannerAnswers && !confirmedDeviations(deviations, decisions);
       canAcceptDeviations = !plannerChild(source) && !needsConfirmation && (confirmed || cfg.ownerDecisions !== 'owner');
-      const statuses = [!refused && !reasons.length && !needsConfirmation && 'verified', 'needs_changes',
+      const statuses = [!refused && !reasons.length && !needsConfirmation && 'verified', !minorOnly && 'needs_changes',
         canAcceptDeviations && 'accepted_deviations'].filter(Boolean).join('、');
       const measured = required.filter(item => !missing.includes(item));
-      availability = `原任务 ${source.job_id} · 核验 ${verification.job_id} · 当前可用 status：${statuses}。` +
+      availability = `原任务 ${source.job_id} · 核验 ${verification.job_id} · 当前可用 status：${statuses || '待确认'}。` +
         (reasons.length ? `\n不能记 verified：${reasons.join('；')}。` : '') +
         (needsConfirmation && refused ? `\n${source.job_id} 原拒答及相关偏差待原会话用户本人确认后才能结案。`
           : needsConfirmation ? `\n偏差 ${deviations.map(d => `${d.kind}#${d.index}`).join('、')} 待原会话用户确认后才能结案。` : '') +
@@ -2409,7 +2476,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             verification ? '按核验依据填写下方 codex_review，替换占位。' :
             '核验后填写 reviewSkeleton：status 选 verified、needs_changes 或 accepted_deviations；逐条填写结论和 evidence，替换所有 <待填>。') +
           (!verification || canAcceptDeviations ? '保留 not_met/blocked 且接受未满足时，在该条加 accepted 原因；' : '') +
-          '记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。' +
+          (minorOnly ? '' : '记 needs_changes 时可删去 accepted_deviations 和 notes 里的标记行。') +
           (sample ? `若确认抽查误判且要记 verified，在 notes 补「sample:${sample.job_id}: <待填误判依据>」；否则按实际差距记录。` : '') +
           '插件不代填结论或证据。\n') +
         `codex_review ${skeleton}`;
@@ -2725,7 +2792,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (blockLine && owner && value.job_id) countCloseout(owner, 'repeat_blocked', 1, value.job_id);
     // 核验判了 not_met：列出建立在被核验任务之上的流水线下游。
     const notMet = terminal && cfg.closeoutGuard !== false && value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) &&
-      (value.report ?? value.structured)?.criteria?.some(item => item?.status === 'not_met');
+      (value.report ?? value.structured)?.criteria?.some(substantiveIssue);
     const [result, notices, parked, fallback, downstream, idleLine] = await Promise.all([
       settled?.skipAutoVerify ? value : withAutoVerification(value, exec), laterRoundNotices(value, exec),
       value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) ? observeParkedReview(value).catch(parkedWarning) : undefined,
@@ -3493,7 +3560,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   // 本会话（含交接前任）在收尾截止时间之后开始的全部任务；runner 每页最多 100 条，逐页取全。
-  async function sessionJobs(owner, signal, since = closeoutFrom) {
+  async function sessionJobs(owner, signal, since = closeoutFrom, guard) {
     const jobs = [];
     const until = Date.now() / 1000 + 86_400;
     for (let offset = 0; offset !== null;) {
@@ -3501,6 +3568,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (!Array.isArray(page.jobs)) throw new Error(errorText(page.error ?? page.error_kind ?? '任务列表不可用'));
       jobs.push(...page.jobs);
       offset = page.next_offset ?? null;
+      if (guard && (page.error_kind || page.status === 'failed' ||
+          (offset === null && (page.eof === false || (page.total != null && jobs.length !== page.total))))) {
+        guard.reworkHistoryIncomplete = true;
+      }
     }
     return jobs;
   }
@@ -3946,7 +4017,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       // closeoutGuard / speculativeBase 放行 guard.autoResolve：
       // 理由：收尾护栏用于阻止规划器在旧单未结案时继续开无关新活；自动解冲突单正是为解除已有目的的合并阻塞而派（如 job_to_intent 源单 j2 仍 unreviewed 或 ar1 刚记 needs_changes），拦住会导致死锁。
       const sessionList = cfg.closeoutGuard !== false && owner && !verificationOf && !guard.autoResolve
-        ? sessionJobs(owner, exec?.signal).catch(error => error) : null;
+        ? sessionJobs(owner, exec?.signal, closeoutFrom, guard).catch(error => error) : null;
       const closeout = sessionList && !args.resume && !continuation ? closeoutCheck(owner, tool, exec?.signal, { args, exec, guard, jobs: sessionList }) : null;
       let latestOnThread;
       const resumeThread = args.resume;
@@ -4212,6 +4283,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const dispatchedAt = Date.now();
       let startAttempted = false;
       try {
+        if (!verificationOf && !guard.autoResolve && !guard.fallbackOf) {
+          const linked = routing?.supersedes_job_id ?? routing?.parent_job_id ?? contParent?.job_id;
+          if (linked && !guard.checkedRework) {
+            if (guard.reworkHistoryIncomplete) {
+              ctx.logger?.warn?.(`[codex-conductor] ${linked} 返工历史不完整，沿用原流程。`);
+            } else {
+              await checkRework(linked === contParent?.job_id ? contParent : undefined, exec, tool, jobs, linked);
+            }
+          }
+        }
         if (placedWorktree?.worktree && !guard.autoResolve) {
           const missing = missingWorktreeInputs(args, cwd, routing, mainCheckoutBefore);
           if (missing.length) throw reject(`${tool}: 执行 worktree 缺少输入，原目录有但本单不可见（${missing.length} 个）：${missing.slice(0, 10).join('、')}。` +
@@ -4589,6 +4670,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (supJob.context?.verification_of || supJob.context?.write !== true) {
           throw new Error(`codex_run: supersedes_job_id（${supId}）不是写入执行单，不能替代。`);
         }
+        await checkRework(supJob, exec, 'codex_run');
+        guard.checkedRework = true;
         const supExecStatus = supJob.execution_status ?? supJob.status;
         if (supExecStatus !== 'failed') {
           throw new Error(`codex_run: supersedes_job_id（${supId}）当前状态为 ${supExecStatus}，不是失败单，不能替代。`);
@@ -6949,6 +7032,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
         // 归属已按交接别名核对；交给 prepareContinuation 的是原任务自己的归属方。
         const plannerDecides = cfg.ownerDecisions === 'planner';
+        const checkedRework = source.blocking.next_action === 'verify';
+        if (checkedRework) await checkRework(source, exec, 'codex_continue');
         const plan = prepareContinuation(source, args, source.context.owner, plannerDecides);
         const log = exec.agent.session?.log ?? [];
         const refuse = (remaining_questions, next) => ({ ...source, continuation_ready: false, blocking: plan.blocking,
@@ -7009,7 +7094,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(cfg.dispatchConsistency ? { required_writes: source.context.routing?.required_writes } : {}),
           acceptance_needs: args.acceptance_needs, expect_blocked: args.expect_blocked,
           ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}) },
-          exec, plan.continuation, plan.task, undefined, undefined, route.routing, { parent: source });
+          exec, plan.continuation, plan.task, undefined, undefined, route.routing, { parent: source, checkedRework });
         if (cfg.dagDispatch.enabled && !disposed && value?.job_id) {
           await onDagContinuationStarted(owner, source.job_id, value.job_id, value, exec).catch(error => {
             ctx.logger?.warn?.(`[codex-conductor] DAG 绑定返工单失败：${errorText(error)}`);
@@ -7275,6 +7360,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       if (!owns(owner, source.context?.owner)) throw new Error('codex_review: 原任务归属未知或不属于当前会话');
       if (source.context.verification_of) throw new Error(await verificationOnlyRefusal('codex_review', source, exec?.signal));
+      if (args.status === 'needs_changes') await checkRework(source, exec, 'codex_review');
       exec?.signal?.throwIfAborted();
       const { job_id } = args;
       const level = evidenceLevel(source);
@@ -7290,7 +7376,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       const log = exec.agent.session?.log ?? [];
       // 抽查行与复核依据互不依赖，各自要起几次 wsl.exe（列表、读核验），并行查，少等几轮。
-      const sampling = args.status === 'verified' ? sampleNotMet(source, owner, exec?.signal).catch(() => undefined) : undefined;
+      const sampling = args.status === 'verified' ? latestVerification(source, owner, exec?.signal).catch(() => undefined) : undefined;
       if (closing && (checkOpen || level === 'independent' || source.context?.must_verify?.length)) {
         try { supports = await criterionSupport(source, owner, exec?.signal, checkOpen); } catch { exec?.signal?.throwIfAborted(); }
       }
@@ -7351,8 +7437,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const prepared = prepareReview(args, { ...source, decisions, verifyPaused: cfg.verifyPaused, evidenceLevel: level, openLevel, historicalGapReview: cfg.historicalGapReview, ...supports,
         ...(openSupport ? { openSupport } : {}),
         noVerification: cfg.verifyPaused || (cfg.verificationReuse && (withoutVerificationProduct(source) || supports?.verifyLimit)) });
+      const check = await sampling;
+      if (check?.minor.length && !refused && !plannerChild(source) && typeof prepared.review.notes === 'string') {
+        const minor = check.minor.map(row => `第 ${row.index} 条 ${row.evidence}`).join('；');
+        prepared.review.notes = [prepared.review.notes, `核验 ${check.job_id} 小问题：${minor}`].filter(Boolean).join('\n');
+      }
       if (args.status === 'verified') {
-        const sample = await sampling;
+        const sample = check?.sample;
         exec?.signal?.throwIfAborted();
         if (sample && !(typeof args.notes === 'string' && args.notes.includes(`sample:${sample.job_id}`))) {
           prepared.problems.push(`核验 ${sample.job_id} 的抽查结论一行（第 ${sample.row} 条）判 not_met：抽查出原报告有结论不属实。` +

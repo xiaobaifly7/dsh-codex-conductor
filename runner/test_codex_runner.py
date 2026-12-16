@@ -6300,6 +6300,138 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('sandbox_mode="workspace-write"', self.calls()[0]["argv"])
         self.assertIn("--ephemeral", self.calls()[0]["argv"])
 
+    def test_verification_schema_requires_severity_only_for_not_met(self):
+        schema = RUNNER.parents[1] / "report.v2.schema.json"
+        context = {**self.sample_context(), "write": False, "verification_of": "original-1"}
+        report = self.sample_report(items_obtained=None, blockers=[])
+        report["criteria"][0].update(status="not_met", severity="minor")
+        fixture = self.cwd / "report.json"
+        fixture.write_text(json.dumps(report), "utf-8")
+        result = self.invoke("--context-json", "--schema", str(schema), mode="fixture_report",
+                             env={"FAKE_REPORT": str(fixture)}, prompt=json.dumps({"prompt": "verify", "context": context}))
+        self.assertEqual(result["structured"], report)
+        argv = self.calls()[0]["argv"]
+        effective = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text("utf-8"))
+        items = effective["properties"]["criteria"]["items"]
+        self.assertIn("anyOf", items)
+        by_status = {status: row for row in items["anyOf"] for status in row["properties"]["status"]["enum"]}
+        self.assertEqual(set(by_status), {"met", "not_met", "blocked"})
+        for row in items["anyOf"]:
+            self.assertEqual(set(row["required"]), set(row["properties"]))
+            self.assertIs(row["additionalProperties"], False)
+            self.assertEqual("severity" in row["required"], row["properties"]["status"]["enum"] == ["not_met"])
+        self.assertEqual(by_status["not_met"]["properties"]["severity"]["enum"], ["substantive", "minor"])
+        self.assertNotIn("severity", json.loads(schema.read_text("utf-8"))["properties"]["criteria"]["items"]["properties"])
+
+    def test_verification_severity_preserves_legacy_reports_and_raw_counts(self):
+        import codex_runner
+
+        report = self.sample_report()
+        row = report["criteria"][0]
+        row["status"] = "not_met"
+        context = {**self.sample_context(), "write": False, "verification_of": "original-1"}
+        value = {"status": "completed", "structured": report, "context": context}
+        for severity, state, review in ((None, "needs_fix", "needs_attention"),
+                                        ("substantive", "needs_fix", "needs_attention"),
+                                        ("minor", "clear", "needs_verification")):
+            if severity:
+                row["severity"] = severity
+            with self.subTest(severity=severity):
+                summary = codex_runner.review_summary(value)
+                self.assertEqual(summary["report_status"], "valid")
+                self.assertEqual(summary["criteria_counts"], {"met": 0, "not_met": 1, "blocked": 0})
+                self.assertEqual(summary["review_status"], review)
+                self.assertEqual(codex_runner.blocking_summary(value)["state"], state)
+        self.assertEqual(codex_runner.blocking_summary({**value, "context": self.sample_context()})["state"], "needs_fix")
+        row["severity"] = "other"
+        self.assertFalse(codex_runner.valid_report(report))
+
+    def test_list_counts_minor_only_on_verification_jobs(self):
+        context = self.sample_context()
+        verification = {**context, "write": False, "verification_of": "original"}
+        report = self.sample_report()
+        value = {"status": "completed", "structured": report}
+        report["criteria"][0]["status"] = "not_met"
+        self.stored_job("legacy", value, context=verification)
+        report["criteria"][0]["severity"] = "minor"
+        self.stored_job("original", value, context=context)
+        self.stored_job("check", value, context=verification)
+        jobs = {job["job_id"]: job for job in self.control("list", "--owner", "owner-a")["jobs"]}
+        self.assertEqual(jobs["check"].get("minor_count"), 1)
+        self.assertEqual(jobs["check"]["criteria_counts"]["not_met"], 1)
+        self.assertNotIn("minor_count", jobs["original"])
+        self.assertNotIn("minor_count", jobs["legacy"])
+        history = self.control("list", "--owner", "owner-a", "--rework-for", "original")
+        rows = {job["job_id"]: job for job in history["jobs"]}
+        self.assertEqual(rows["check"]["structured"], report)
+        self.assertEqual(rows["check"]["minor_count"], 1)
+        self.assertNotIn("structured", rows["original"])
+
+    def test_rework_and_closeout_lists_flag_corrupt_verification_for_this_owner(self):
+        context = self.sample_context()
+        verification = {**context, "write": False, "verification_of": "SOURCE-1"}
+        self.stored_job("SOURCE-1", {"status": "completed", "structured": self.sample_report()}, context=context)
+        report = self.sample_report()
+        report["criteria"][0].update(status="not_met", severity="minor")
+        value = {"status": "completed", "structured": report}
+        self.stored_job("oldMinor", value, context=verification)
+        foreign = self.stored_job("foreign", value, context={**verification, "owner": "owner-b"})
+        (foreign / "result.json").write_text("{", "utf-8")
+        args = ("list", "--owner", "owner-a")
+        self.assertTrue(self.control(*args, "--rework-for", "SOURCE-1")["eof"])
+        broken = self.stored_job("newCorrupt", value, context=verification)
+        (broken / "result.json").write_text("{", "utf-8")
+        self.assertEqual(self.control("status", "newCorrupt")["error_kind"], "invalid_record")
+        for filters in [("--rework-for", "SOURCE-1"), ("--started-between", "0", str(time.time() + 10))]:
+            with self.subTest(filters=filters):
+                page = self.control(*args, *filters)
+                self.assertFalse(page["eof"])
+                self.assertIsNone(page.get("next_offset"))
+                self.assertEqual({job["job_id"] for job in page["jobs"]}, {"SOURCE-1", "oldMinor"})
+
+    def test_rework_and_closeout_lists_keep_zero_attempts(self):
+        self.stored_job("unstarted", {"status": "failed", "error_kind": "lock_timeout", "attempts": 0},
+                        context=self.sample_context())
+        for filters in [("--rework-for", "unstarted"), ("--started-between", "0", str(time.time() + 10))]:
+            with self.subTest(filters=filters):
+                page = self.control("list", "--owner", "owner-a", *filters)
+                self.assertEqual(page["jobs"][0]["attempts"], 0)
+
+    def test_planner_check_does_not_discount_minor_findings(self):
+        import codex_runner
+
+        report = self.sample_report()
+        report["criteria"][0].update(status="not_met", severity="minor")
+        context = {**self.sample_context(), "write": False, "verification_of": "child",
+                   "routing": {"planner_verify_parent": "parent"}}
+        value = {"status": "completed", "structured": report, "context": context}
+        self.assertEqual(codex_runner.review_summary(value)["review_status"], "needs_attention")
+        self.assertEqual(codex_runner.blocking_summary(value)["state"], "needs_fix")
+
+    def test_output_groups_verification_indices_without_changing_raw_pages(self):
+        report = self.sample_report(criteria=[
+            {"criterion": "format", "status": "not_met", "severity": "minor", "evidence": "layout"},
+            {"criterion": "count", "status": "not_met", "evidence": "224"},
+        ])
+        context = {**self.sample_context(), "write": False, "verification_of": "source"}
+        jd = self.stored_job("graded", {"status": "completed", "structured": report}, context=context)
+        raw = json.dumps(report)
+        (jd / "last_message.txt").write_text(raw, "utf-8")
+        page = self.control("output", jd.name, "--artifact", "report", "--limit", "40")
+        self.assertEqual(page["text"], raw[:40])
+        self.assertEqual(page["verification_issues"], {"substantive": [2], "minor": [1]})
+
+    def test_rework_list_preserves_needs_changes_before_later_closeout(self):
+        jd = self.stored_job("rework", {"status": "completed", "structured": self.sample_report()},
+                             context=self.sample_context())
+        opened = self.sample_review(status="needs_changes", criteria=[
+            {"index": 1, "status": "not_met", "evidence": "incorrect count"}])
+        first = self.submit_review(jd.name, opened)["verification"]
+        last = self.submit_review(jd.name, self.sample_review())["verification"]
+        job = self.control("list", "--owner", "owner-a")["jobs"][0]
+        self.assertEqual(job["review_timeline"], [{"time": row["time"], "status": row["status"]}
+                                                 for row in [first, last]])
+
     def test_verification_context_rejects_invalid_identifiers_without_spawning(self):
         for value in (None, True, 1, [], {}, "", "../job", "has space", "job/name"):
             with self.subTest(value=value):

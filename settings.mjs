@@ -47,6 +47,7 @@ const DEFAULTS = {
   verifyModel: '',
   verifyEffort: '',
   verifyPaused: false,
+  maxReworkRounds: 3,
   maxGeminiRunningJobs: 2,
   agyAskPerHour: 5,
   modelAB: { enabled: false, models: ['codex/gpt-6.1-sol', 'codex/gpt-6.2-sol'], share: 0.5 },
@@ -151,7 +152,7 @@ function settings(config, logger) {
       ? value === null || (Number.isFinite(value) && (key === 'retries' ? Number.isInteger(value) && value >= 0
         : counts.includes(key) ? Number.isInteger(value) && value > 0 : value > 0))
       : key === 'stateDir' ? typeof value === 'string' && path.isAbsolute(value)
-      : key === 'agyAskPerHour' ? Number.isSafeInteger(value) && value > 0
+      : ['agyAskPerHour', 'maxReworkRounds'].includes(key) ? Number.isSafeInteger(value) && value > 0
       : key === 'runnerMode' ? ['native', 'wsl'].includes(value)
       : key === 'plannerReads' ? ['open', 'products'].includes(value)
       : key === 'plannerFallback' ? ['off', 'observe', 'guarded'].includes(value)
