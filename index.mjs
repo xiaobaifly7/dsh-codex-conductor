@@ -3636,9 +3636,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   const deferredFile = stateDirectory && path.join(stateDirectory, 'deferred-closeouts.json');
+  // 热加载会复用同目录的 store。每次加载以磁盘为准，运行中只随成功写入更新。
+  try {
+    const records = deferredFile ? JSON.parse(readFileSync(deferredFile, 'utf8')) : [];
+    if (!Array.isArray(records)) throw new Error('deferred-closeouts.json 应为数组');
+    store.deferredRecords = records;
+  } catch (error) {
+    store.deferredRecords = error.code === 'ENOENT' ? [] : undefined;
+    if (error.code !== 'ENOENT') ctx.logger?.warn?.(`[codex-conductor] 读取暂缓记录失败：${errorText(error)}`);
+  }
   const deferralReplies = new WeakMap();
   // 同步唤醒钩子只有任务号。记住已失效的暂缓时间，防止后续通知又被旧记录静默。
-  const expiredDeferrals = store.expiredDeferrals ??= new Map();
+  const expiredDeferrals = new Map();
   function lastRefusalIds(owner) {
     if (!refusalsFile) return [];
     try {
@@ -3721,15 +3730,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function ownerDeferredIds(agent, jobs = [], pending) {
     const owner = agent?.id;
     const ids = new Set();
-    if (!owner) return ids;
+    if (!owner || !store.deferredRecords) return ids;
     try {
-      if (!store.deferredRecords) {
-        try { store.deferredRecords = deferredFile ? JSON.parse(readFileSync(deferredFile, 'utf8')) : []; }
-        catch (error) {
-          if (error.code !== 'ENOENT') throw error;
-          store.deferredRecords = [];
-        }
-      }
       const byId = new Map(jobs.filter(Boolean).map(job => [job.job_id, job]));
       const active = (id, at) => {
         if (at <= (expiredDeferrals.get(id) ?? 0)) return false;

@@ -208,6 +208,9 @@ function ownerCloseout({ historical = false } = {}) {
     const refusal = { tool: 'codex_run', session: SESSION, unreviewed: [], needs_changes: ['J1'], at: '2026-12-15T19:20:07.056Z' };
     const later = { ...refusal, needs_changes: ['J2'], at: '2026-12-15T19:50:00.000Z' };
     writeFileSync(path.join(stateDir, 'closeout-refusals.jsonl'), [refusal, later].map(row => JSON.stringify(row)).join('\n') + '\n');
+    writeFileSync(path.join(stateDir, 'deferred-closeouts.json'), JSON.stringify([
+      { session: SESSION, message_id: 'm1', at: Date.now(), job_ids: ['J1'] },
+    ]));
     addReply('先不管旧账', { kind: 'user', rpcId: '00000000-0000-4000-8000-000000000001', clientTimeZone: 'Asia/Shanghai' });
     log.at(-1).time = Date.parse('2026-12-15T19:37:34.317Z');
     addReply('继续新任务');
@@ -487,11 +490,31 @@ test('owner closeout accepts only a real user deferral and keeps the goal open a
   assert.match((await goal(reloaded)).error.message, /已暂缓.*J1.*J2/);
 });
 
-test('owner closeout requires a new authenticated prompt for unproven history and uses the last refusal', async () => {
-  const { run, status, submit, stateDir } = ownerCloseout({ historical: true });
+test('owner closeout reload reads disk additions over a shared empty cache', async () => {
+  const { run, jobs, stateDir, load } = ownerCloseout();
+  jobs[1].verification_status = 'verified';
+  await assert.rejects(run(), /J1/);
   writeFileSync(path.join(stateDir, 'deferred-closeouts.json'), JSON.stringify([
-    { session: SESSION, message_id: 'm1', at: Date.now(), job_ids: ['J1'] },
+    { session: SESSION, message_id: 'm1', browser_prompt_id: randomUUID(), at: Date.now(), job_ids: ['J1'] },
   ]));
+  await assert.rejects(run(), /J1/);
+  assert.equal((await run(load())).job_id, 'NEXT-1');
+});
+
+test('owner closeout reload drops a shared deferral after the file is cleared', async () => {
+  const { run, submit, status, stateDir, load } = ownerCloseout();
+  await assert.rejects(run(), /J1/);
+  await submit('暂缓 J1');
+  assert.match((await status('J1')).next, /已暂缓/);
+  writeFileSync(path.join(stateDir, 'deferred-closeouts.json'), '[]');
+  assert.match((await status('J1')).next, /已暂缓/);
+  const reloaded = load();
+  assert.doesNotMatch((await status('J1', reloaded)).next, /已暂缓/);
+  await assert.rejects(run(reloaded), /J1.*J2/s);
+});
+
+test('owner closeout requires a new authenticated prompt for unproven history and uses the last refusal', async () => {
+  const { run, status, submit } = ownerCloseout({ historical: true });
   assert.doesNotMatch((await status('J1')).next, /已暂缓/);
   await submit('这些旧任务先不管');
   await assert.rejects(run(), error => {
