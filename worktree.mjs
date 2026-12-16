@@ -2853,6 +2853,28 @@ function lexPassesThrough(lexPath, targetReal) {
   return false;
 }
 
+// 换槽时同时核对原始写入参数和最终启动参数，避免路径映射掩盖显式指定的旧槽或主仓。
+export function findSwitchedSlotEscapes(slot, previousSlot, cwd, args, requested) {
+  const roots = [slot.repo, path.dirname(slot.conv_path), path.dirname(slot.path), previousSlot].filter(Boolean);
+  const realRoots = roots.map(root => resolveRealPath(root));
+  const slotReal = resolveRealPath(slot.path);
+  const cwdReal = resolveRealPath(cwd);
+  const escapes = [];
+  const check = (field, raw) => {
+    const lex = resolveUnderDir(raw, cwd);
+    const physical = resolvePhysicalFromRealCwd(cwdReal, raw);
+    if (within(lex, slot.path) && within(physical, slotReal)) return;
+    if (field === 'cwd' || roots.some(root => within(lex, root)) || realRoots.some(root => within(physical, root))) {
+      escapes.push(`${field}（${raw}）`);
+    }
+  };
+  check('cwd', cwd);
+  for (const field of ['scope', 'writable_roots']) {
+    for (const raw of new Set([...(requested[field] ?? []), ...(args[field] ?? [])])) check(field, raw);
+  }
+  return escapes;
+}
+
 // 检查词法上位于 slotPath 内的路径，经 realpath 解析后是否穿过 junction/符号链接落到槽位目录之外；返回逃逸后的物理路径。
 // 当工作目录 cwd 自身真实路径落在槽位之外时，仅当严格满足统一窄豁免条件（R=realpath(cwd) 严格位于主仓某条 link 指向的真实目录 T 之下，
 // 且全部路径按 R 解析的物理路径仍在 R 之内）时豁免；否则落到槽位之外的物理路径一律返回为逃逸并触发整锁。
