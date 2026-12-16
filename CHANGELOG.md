@@ -2,6 +2,12 @@
 
 [English](#english)
 
+`0.9.287` 旧任务暂缓与验收参数纠错
+
+- 无可核验产出且只能由用户决定的任务阻挡派单时，回执列出任务并提示询问放弃结案、返工或暂缓。暂缓核对本人原生提交，保留验收状态，允许派新单并停止提醒。状态和 Goal 收尾检查仍列出暂缓任务。
+- `codex_review` 区分漏传 `job_id` 和编号格式错误。只剩一单待收尾时提示补填该编号，仍须显式提交。工具按参数声明解析字符串中的 JSON 数组和对象，继续校验各字段和验收依据。
+- 修正恢复到 `off` 后的 Goal 测试，核对恢复实例、父单验收状态和自动复核次数。
+
 `0.9.286` 独立核验分级与自动返工上限
 
 - 独立核验给每条 `not_met` 标注 `substantive` 或 `minor`。回执分列实质问题和小问题。缺少分级的旧条目按实质问题处理，`blocked` 继续按阻塞处理。
@@ -705,6 +711,12 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.287` Owner deferral and review input fixes
+
+- When all blocking jobs lack deliverables and require an owner decision, the receipt lists them and offers abandonment, rework or deferral. Authenticated owner deferrals allow new dispatches and silence reminders. Review state stays intact and deferred jobs remain visible in status and Goal checks.
+- `codex_review` distinguishes missing and invalid IDs and names a sole pending job. Submission still requires an explicit ID. Tools decode JSON-encoded arrays and objects before applying existing validation.
+- The recovery test checks Goal completion on the restored `off` instance, including parent status and automatic review counts.
 
 `0.9.285` Send eligible full refusals to DeepSeek
 

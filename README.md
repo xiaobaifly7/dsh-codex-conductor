@@ -4,7 +4,7 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 [English](#english)
 
-当前版本为 `0.9.285`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本为 `0.9.287`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 自动续接时补交 Gemini 作业
 
@@ -24,6 +24,18 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 - DeepSeek 提交空 `changes`、补交子单失败或 Astra 核验未通过时，父单按 `accepted_deviations` 结案。回执和复核记录列出未交付文件、未满足的验收项和原因，规划端须向用户如实汇报“拒答未补成、已按偏差结案”。这些缺口随 Goal 结案保留，未通过核验的改动仍禁止合并。
 
 升级后，`guarded` 会重新检查 `0.9.282` 标记为 `planner_authorized: false` 的作业。旧版对自动续接和 `observe` 作业使用同一标记。派单时为 `off` 的作业缺少该字段，无法补交。
+
+### 暂缓旧任务
+
+当 `codex_run` 只被需用户决定的无交付任务挡住时，规划端应立即用 `ask_user_question` 列出任务，提供放弃结案、返工、暂缓三个选项。暂缓请由用户本人在已登录的 DSH 桌面或网页原会话输入框直接发消息，例如“暂缓「整理报告」”或“这些旧任务先不管”。未点名时，插件在消息通过认证并入队时锁定同会话最近一次 `codex_run` 拒绝清单，支持升级前的回执。标题匹配多个任务时，请重新发送明确的任务编号，例如“暂缓 J1”。
+
+插件核对宿主认证的浏览器提交、入队消息和最终会话记录。仅有 `rpcId`、`owner` 字段或历史消息不能证明本人提交。缺少原生提交凭据的旧消息和旧暂缓记录需要本人重新确认。问答代答、`plannerAnswers` 和自动续接消息均无效。
+
+已登录浏览器内的客户端程序调用 `conversation.send` 或 `session.prompt` 代发消息时，与输入框提交走同一认证路径。插件无法区分两者，符合暂缓语法的代发消息也视同本人提交。当前 `dsh-plugin-mobile-gateway` 和 AI Hub 的 `dsh-mobile-plugin` 在宿主侧转发，缺少这项浏览器提交凭据。从这两个手机入口发送“这些旧任务先不管”不会触发暂缓。
+
+插件在状态目录的 `deferred-closeouts.json` 记录会话、浏览器提交 ID、用户消息 ID、消息时间和任务号，保留原验收状态。暂缓后可派新单，拒绝回执、唤醒和续轮提示跳过这些任务。`codex_status` 和 `update_goal(action=complete)` 的收尾检查仍显示“已暂缓”，目标须等这些任务处理完才能完成。
+
+`codex_review` 需要显式传入 `job_id`。漏传时，如果本会话只有一个待收尾任务，回执会给出编号。保留本次验收内容，补上编号后重新提交。`criteria`、`codex_run.acceptance` 等数组或对象参数即使被模型编码成 JSON 字符串，也会在还原后接受原有校验。
 
 `0.9.239`：原会话恢复派活前，若整条后继链都在本宿主归档列表中，且已加载的后继没有运行中或未知状态，插件自动撤回原会话到直接后继的交接，恢复任务归属和通知路由，并在交接历史记录原因“后继已归档，前任恢复工作”。不加载冷会话，也不把 `session/not-found` 当作放行依据；条件不满足时保留交接，并提示到插件面板手动撤回。后继会话不因前任活动而被阻挡。
 
@@ -749,7 +761,7 @@ python3 tools/dispatch_stats.py selftest
 
 Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the model comparison. Override the default `~/.local/state/codex-runner/jobs` with `--jobs-dir`. Only A/B-marked jobs count. Completion and review shares use job totals, self-reported shares use criterion totals, and final outcomes use threads and their continuation chains. Rework counts rounds after the first job in each group. Median duration uses recorded durations.
 
-The current version is `0.9.285`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
+The current version is `0.9.287`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
 
 ### Completing Gemini jobs after automatic recovery
 
@@ -769,6 +781,18 @@ For eligible full Gemini refusals, `guarded` closes the parent automatically wit
 - Empty `changes`, a failed child or a negative Astra check result in `accepted_deviations` on the parent. The receipt and review list undelivered files, unmet criteria and reasons. The planner must tell the user that the refusal remained unresolved and was closed with deviations. Goal completion retains these gaps. Unverified changes stay blocked from merging.
 
 After an upgrade, `guarded` rechecks `0.9.282` jobs marked `planner_authorized: false`. That release used the same flag for automatic continuation and `observe`. Jobs dispatched with `off` lack the field and remain ineligible.
+
+### Deferring earlier jobs
+
+When only the owner can resolve jobs with missing deliverables, `codex_run` asks the planner to list them via `ask_user_question` and offer abandonment, rework or deferral. In the original DSH desktop or browser session, the owner can send “暂缓「整理报告」” for a named task or “这些旧任务先不管” for the latest `codex_run` refusal when the authenticated message enters the queue, including pre-upgrade receipts. If a title matches several jobs, submit a new message with the job ID.
+
+Conductor matches the authenticated owner browser submission to the queued and delivered messages. Older messages and deferrals without this evidence require a fresh owner confirmation. Message fields alone, proxy answers, `plannerAnswers` and automatic continuation messages cannot grant deferral.
+
+Client code in the signed-in browser can submit through `conversation.send` or `session.prompt` with the same authentication as the composer. The plugin cannot distinguish the two and treats matching submissions as owner instructions. `dsh-plugin-mobile-gateway` and AI Hub (`dsh-mobile-plugin`) relay messages through the host. Those mobile routes lack the browser submission evidence required for deferral.
+
+`deferred-closeouts.json` in the state directory stores the session, browser request ID, user message ID, message time and job IDs. Deferred jobs retain their review state and allow new dispatches. Refusals, wake notifications and continuation prompts omit them. `codex_status` and `update_goal(action=complete)` still show “已暂缓” and the goal stays open until the jobs are resolved.
+
+`codex_review` requires an explicit `job_id`. If it is missing and only one job awaits closeout in the session, the error identifies that job. Resubmit the same review with the ID. Array and object fields such as `criteria` and `codex_run.acceptance` also accept JSON-encoded values and apply the same validation after decoding.
 
 `0.9.239`: Before restoring dispatch in a predecessor session, the plugin automatically reverts its direct hand-over only when every successor is archived in this host and no loaded successor is running or has an unknown status. This restores task ownership and notice routing and records the reason in hand-over history. It neither loads cold sessions nor treats `session/not-found` as permission to proceed. Otherwise, the link stays in place and the refusal points to manual reversion in the plugin panel. Successors are never blocked by predecessor activity.
 

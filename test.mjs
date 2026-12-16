@@ -1485,7 +1485,7 @@ test('codex_continue accepts every parameter its schema declares', async () => {
   // 守住 CONTINUE_PARAMS 与 schema 同步：新加的参数没进白名单会被当成未声明参数拒绝。
   const h = harness({});
   const args = Object.fromEntries(Object.keys(h.tools.codex_continue.parameters.properties).map(key => [key, undefined]));
-  await assert.rejects(h.tools.codex_continue.execute(args, { agent: agentAt('/work/current') }), /job_id 无效/);
+  await assert.rejects(h.tools.codex_continue.execute(args, { agent: agentAt('/work/current') }), /缺少 job_id 参数/);
 });
 
 test('repeat guard settings validate fields and reach run, continue and verify argv', async (t) => {
@@ -2570,6 +2570,68 @@ test('codex_review sends every criterion in stdin and returns verification witho
   assert.ok(!h.calls.some((argv) => argv[0] === 'start'));
 });
 
+test('codex_review names the only pending job on missing job_id without submitting it', async () => {
+  const pending = { ...workflowSource(), finished_at: Date.now() / 1000 + 60, execution_status: 'completed',
+    verification_status: 'unreviewed', review_status: 'needs_attention', report_status: 'valid' };
+  const jobs = [pending];
+  const h = harness({ config: { listResult: { jobs } } });
+  const submit = () => h.tools.codex_review.execute({ status: 'verified', criteria: '[{"index":1}]' },
+    { agent: agentAt('/work/current') });
+  await assert.rejects(submit(), error => {
+    assert.match(error.message, /^缺少 job_id 参数。.*原样重发本次调用并加上 job_id.*PARENT/);
+    return true;
+  });
+  jobs.push({ ...pending, job_id: 'SECOND' });
+  await assert.rejects(submit(), error => {
+    assert.match(error.message, /^缺少 job_id 参数。/);
+    assert.doesNotMatch(error.message, /原样重发/);
+    return true;
+  });
+  assert.ok(h.calls.every(([action]) => ['list', 'status'].includes(action)));
+});
+
+test('codex_review recovers declared siblings wrapped in criteria and preserves outer arguments', async () => {
+  const job_id = '20261216-095344-08f43e';
+  const status = 'accepted_deviations';
+  const criteria = Array.from({ length: 5 }, (_, i) => i < 4
+    ? { evidence: '按报告核对通过', index: i + 1, status: 'met' }
+    : { accepted: '保留已知缺口', evidence: '第五项未完成', index: 5, status: 'not_met' });
+  const source = { ...workflowSource('implementation'), job_id, finished_at: 1000 };
+  source.context.acceptance = criteria.map(row => `验收条目 ${row.index}`);
+  source.structured.blockers = [];
+  source.structured.criteria = criteria.map((row, i) => ({ criterion: source.context.acceptance[i], status: row.status, evidence: row.evidence }));
+  for (const [siblings, outer, end] of [
+    [{ job_id }, {}, '}'],
+    [{ job_id }, {}, ''],
+    [{ job_id, notes: '保留说明' }, {}, '}'],
+    [{ notes: '保留说明', job_id }, {}, '}'],
+    [{ notes: '保留说明', status: 'verified', job_id }, {}, '}'],
+    [{ notes: '被包入的说明', job_id: 'OTHER', status: 'verified', extra: true }, { job_id, notes: '外层说明' }, '}'],
+    [{ accepted_deviations: [{ kind: 'reported', index: 1, evidence: '核对后接受' }], notes: '保留说明', job_id }, {}, '}'],
+  ]) {
+    const record = { status, criteria, notes: outer.notes ?? siblings.notes ?? '', accepted_deviations: siblings.accepted_deviations ?? [] };
+    source.structured.deviations = siblings.accepted_deviations ? ['已有偏差'] : [];
+    const h = harness({ config: { plannerAnswers: true, acceptOpenEvidence: 'off',
+      reviewResult: { ...source, verification_status: status, verification: record } } });
+    h.finals[job_id] = source;
+    const wrapped = JSON.stringify(criteria) + ', ' + JSON.stringify(siblings).slice(1, -1) + end;
+    await h.tools.codex_review.execute({ criteria: wrapped, status, ...outer }, { agent: agentAt('/work/current') });
+    const writes = h.requests.filter(({ argv }) => argv[0] === 'review');
+    assert.deepEqual(writes.map(({ argv }) => argv[1]), [job_id]);
+    assert.deepEqual(JSON.parse(writes[0].stdin), record);
+  }
+});
+
+test('codex_review diagnoses malformed JSON criteria and validates decoded entries', async () => {
+  const h = harness();
+  h.finals.PARENT = { ...workflowSource(), finished_at: 1000 };
+  const submit = criteria => h.tools.codex_review.execute({ job_id: 'PARENT', status: 'verified', criteria },
+    { agent: agentAt('/work/current') });
+  for (const invalid of ['[{', '{}']) await assert.rejects(submit(invalid), /criteria 要传数组，不要传字符串/);
+  await assert.rejects(submit('[{"index":1,"status":"met"}]'), /evidence/);
+  assert.ok(!h.calls.some(([action]) => action === 'review'));
+});
+
 test('codex_review accepts a complete review without empty optional fields', async () => {
   const source = workflowSource('implementation');
   source.finished_at = 1000; // 截止时间之前结束的旧任务：按 planner 规则结案，本测试不涉及独立依据
@@ -2584,6 +2646,8 @@ test('codex_review accepts a complete review without empty optional fields', asy
   const request = h.requests.find(({ argv }) => argv[0] === 'review');
   assert.deepEqual(JSON.parse(request.stdin), record);
   assert.equal(value.verification_status, 'verified');
+  await tool.execute({ job_id: 'PARENT', ...review, criteria: JSON.stringify(review.criteria) }, { agent: agentAt('/work/current') });
+  assert.deepEqual(h.requests.filter(({ argv }) => argv[0] === 'review').map(r => JSON.parse(r.stdin)), [record, record]);
   assert.ok(!h.calls.some((argv) => argv[0] === 'start'));
 });
 
@@ -2619,19 +2683,18 @@ test('existing-job tools reject malformed runner IDs, with only a session lookup
   const exec = { agent: agentAt('/work/current') };
   const invalid = ['bad id', '../escape', 'J/1', 'bg:J', '-J', 'J1\n', 'J1\r\n', '', ' ', null, 42, undefined];
   for (const id of invalid) h.finals[id] = rejected;
-  for (const name of ['codex_status', 'codex_cancel', 'codex_output', 'codex_continue', 'codex_review']) {
+  for (const name of ['codex_status', 'codex_cancel', 'codex_output', 'codex_continue', 'codex_verify', 'codex_review']) {
+    const missingId = name === 'codex_review' ? '缺少 job_id 参数。请用 codex_jobs 核对本次要复核的任务编号。'
+      : name === 'codex_continue' ? '续接未启动：缺少 job_id 参数。\ncontinuation_ready=false' : '缺少 job_id 参数。';
+    const invalidId = name === 'codex_continue' ? '续接未启动：codex_continue: job_id 无效；请先用 codex_jobs 找回原任务的 runner 编号，再对它续接，不要因为这个报错另开新单\ncontinuation_ready=false' : `${name}: job_id 无效；请用 codex_jobs 找回 runner 任务编号`;
     for (const id of invalid) {
       const args = { job_id: id };
       if (name === 'codex_status') args.wait_seconds = 0;
       if (name === 'codex_review') Object.assign(args, { status: 'verified',
         criteria: [{ index: 1, status: 'met', evidence: 'checked' }], notes: 'checked', accepted_deviations: [] });
-      await assert.rejects(h.tools[name].execute(args, exec), {
-        message: name === 'codex_continue' ? '续接未启动：codex_continue: job_id 无效；请先用 codex_jobs 找回原任务的 runner 编号，再对它续接，不要因为这个报错另开新单\ncontinuation_ready=false' : `${name}: job_id 无效；请用 codex_jobs 找回 runner 任务编号`,
-      });
+      await assert.rejects(h.tools[name].execute(args, exec), { message: id === undefined ? missingId : invalidId });
     }
-    for (const args of [undefined, {}]) await assert.rejects(h.tools[name].execute(args, exec), {
-      message: name === 'codex_continue' ? '续接未启动：codex_continue: job_id 无效；请先用 codex_jobs 找回原任务的 runner 编号，再对它续接，不要因为这个报错另开新单\ncontinuation_ready=false' : `${name}: job_id 无效；请用 codex_jobs 找回 runner 任务编号`,
-    });
+    for (const args of [undefined, {}]) await assert.rejects(h.tools[name].execute(args, exec), { message: missingId });
   }
   assert.equal(h.calls.length, invalid.length + 2);
   assert.ok(h.calls.every(argv => argv[0] === 'list' && argv.includes('--owner') && argv.includes('S1')));
@@ -6176,6 +6239,16 @@ test('gemini_write generates escaped seven-field frontmatter without counting it
   assert.deepEqual(Object.keys(schema.properties), ['created', 'updated', 'title', 'type', 'status', 'tags', 'aliases']);
 });
 
+test('gemini_write preserves JSON-looking literal tags and aliases', async t => {
+  for (const tags of ['[]', '[1]', '["课程"], "title": "替换"}']) {
+    const h = geminiFixture(t);
+    const aliases = '["甲","乙"]';
+    const value = await h.execute({ frontmatter: JSON.stringify({ title: '示例', tags, aliases }) });
+    assert.equal(value.status, 'completed', value.error);
+    assert.ok(readFileSync(value.output, 'utf8').includes(`tags: ${JSON.stringify(tags)}\naliases: ${JSON.stringify(aliases)}\n`));
+  }
+});
+
 test('gemini_write replaces model frontmatter including BOM, CRLF and empty blocks', async (t) => {
   for (const prefix of ['---\ntitle: wrong\n---\n', '\uFEFF---\r\ntags: [wrong]\r\n...\r\n', '---\n---\n']) {
     const h = geminiFixture(t, { action: ({ child, options }) => {
@@ -8512,12 +8585,12 @@ test('self_blocked gate #1: task_conflict-only blockers close directly via codex
   assert.equal(r1.verification_status, 'accepted_deviations');
 
   // 2) accepted_deviations with ruling basis only in criteria[].accepted (notes omitted)
-  const h2 = setup({ acceptOpenEvidence: 'strict' });
-  const r2 = await h2.tools.codex_review.execute({
-    ...review,
-    criteria: review.criteria.map(c => ({ ...c, accepted: '原单只读不落盘，转后续单执行' })),
-  }, exec);
-  assert.equal(r2.verification_status, 'accepted_deviations');
+  const rows = review.criteria.map(c => ({ ...c, accepted: '原单只读不落盘，转后续单执行' }));
+  for (const criteria of [rows, JSON.stringify(rows)]) {
+    const h2 = setup({ acceptOpenEvidence: 'strict' });
+    const r2 = await h2.tools.codex_review.execute({ ...review, criteria }, exec);
+    assert.equal(r2.verification_status, 'accepted_deviations');
+  }
 
   // 3) needs_changes with historical_gap + ruling basis also passes without codex_continue
   const h3 = setup({ acceptOpenEvidence: 'strict', historicalGapReview: true });
@@ -11300,6 +11373,27 @@ test('codex_run refuses a social follow-up while this session has a running last
   await other.tools.codex_run.execute(researchRun(SOCIAL_TASK), { agent: agentAt('F:\\work\\项目') });
   assert.ok(other.calls.some(argv => argv[0] === 'start'));
   assert.equal(other.calls.some(argv => argv[0] === 'status' && ['ENG-2', 'VER-1'].includes(argv[1])), false);
+});
+
+test('codex_run_batch checks same-step research and shows the same card for JSON jobs', async () => {
+  const items = [SOCIAL_TASK, ENGINE_TASK].map(researchRun);
+  const nested = items.map(({ acceptance, task, write, ...rest }) => ({
+    ...rest, acceptance: JSON.stringify({ acceptance, task, write }).slice('{"acceptance":'.length),
+  }));
+  for (const jobs of [items, JSON.stringify(items), `${JSON.stringify(items)}, "unknown": true}`, nested]) {
+    const h = researchHarness();
+    const tool = h.tools.codex_run_batch;
+    const step = stepMessage(SOCIAL_TASK);
+    Object.assign(step.data.message.content[0], { name: tool.name, arguments: JSON.stringify({ jobs }) });
+    const result = await tool.execute({ jobs }, { agent: agentAt('F:\\work\\项目', [step]) });
+    const card = tool.presentCall({ jobs });
+    assert.deepEqual({
+      starts: h.calls.filter(argv => argv[0] === 'start').length,
+      blocked: /这一步同时派出的/.test(result.results[0].error),
+      kind: card.kind, title: card.title,
+    }, { starts: 1, blocked: true, kind: 'execute', title: 'Codex 批量派单（2 项）' });
+    assert.ok(result.results[1].job_id);
+  }
 });
 
 test('codex_run refuses a social follow-up in the same step as the engine job, in either order', async () => {

@@ -97,6 +97,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   const intervals = [];
   const disposers = [];
   const inboxListeners = new Set();
+  let execute;
   let seq = 0;
 
   // Map of job_id -> callback ({ job, cwd, commit }) or queued handler for next dispatched write job
@@ -240,7 +241,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       guard: () => () => {},
     },
     on(name, handler) {
-      if (planner && name === 'tools/execute') planner.execute = handler;
+      if (planner && name === 'tools/execute') execute = handler;
       if (planner && name === 'agent/turn-stopping') planner.stopping = handler;
       if (planner && name === 'agent/inbox/inserted') {
         inboxListeners.add(handler);
@@ -318,6 +319,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     tools,
     jobs,
     exec,
+    execute,
     inboxListeners,
     intervals,
     dispose: () => { for (const dispose of disposers.splice(0).reverse()) dispose?.(); },
@@ -469,9 +471,9 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
         files_changed_total: changed.length });
     }
     const status = id => run('codex_status', { job_id: id, wait_seconds: 0 });
-    const complete = async () => {
+    const complete = async instance => {
       log.push({ type: 'tool/call', time: Date.now(), data: { name: 'codex_run' } });
-      const result = await planner.execute({ ...h.exec, name: 'update_goal', arguments: { action: 'complete' } },
+      const result = await instance.execute({ ...instance.exec, name: 'update_goal', arguments: { action: 'complete' } },
         async () => ({ success: true }));
       assert.equal(result.success, true, result.error?.message);
       return result;
@@ -489,7 +491,7 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       assert.match(receipt.next, /向用户如实汇报/);
       assert.equal(planner.closures, 1);
       assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
-      assert.match((await complete()).content[0].text, /拒答未补成、已按偏差结案/);
+      assert.match((await complete(h)).content[0].text, /拒答未补成、已按偏差结案/);
     };
     const acceptRefusal = async () => {
       const review = () => run('codex_review', { job_id, status: 'accepted_deviations',
@@ -808,16 +810,23 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     assert.equal(parent.verification_status, 'accepted_deviations');
     assert.equal(parent.verification.planner_resolution.delivery.verification_id, check.job_id);
     assert.equal(planner.closures, 1);
-    await complete();
+    await complete(h);
     assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), '修订\n');
     h.dispose();
-    const restored = createPluginHarness({ ...fixture, sessionId: h.exec.agent.id, log, planner: { ...planner, mode: 'off' } });
+    const off = { mode: 'off', closures: 0 };
+    const restored = createPluginHarness({ ...fixture, sessionId: h.exec.agent.id, log, planner: off });
     t.after(restored.dispose);
+    assert.equal(restored.tools.has('codex_planner_fallback'), false);
+    h.execute = () => assert.fail('Goal completion used the disposed guarded instance');
     for (const [id, job] of h.jobs) restored.jobs.set(id, job);
     check.verification_version = 'changed';
     await assert.rejects(restored.reviewJob(childId), /独立 Astra/);
     check.verification_version = 'child-tree-v1';
-    await complete();
+    const goal = await complete(restored);
+    assert.equal(goal.success, true);
+    assert.equal(restored.jobs.get(job_id).verification_status, 'accepted_deviations');
+    assert.equal(planner.closures, 1);
+    assert.equal(off.closures, 0);
   });
 }
 
