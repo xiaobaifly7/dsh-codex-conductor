@@ -7858,6 +7858,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(listed["total"], 1)
         self.assertEqual(listed["jobs"][0]["context"].get("supersedes_job_id"), "20261207-232102-0967b3")
 
+    def test_list_jobs_preserves_missing_baseline_slot_selection(self):
+        ctx = self.sample_context()
+        ctx["routing"] = {"worktree_job_id": "j-25", "worktree_selection": "auto_switch"}
+        self.stored_job("baseline-failed", {"status": "failed", "error_kind": "missing_baseline", "attempts": 0},
+                        context=ctx)
+        row = self.control("list", "--owner", ctx["owner"])["jobs"][0]
+        self.assertEqual(row["context"].get("worktree_selection"), "auto_switch")
+        self.assertEqual((row["error_kind"], row["attempts"], row["report_status"]), ("missing_baseline", 0, "missing"))
+
     def test_history_reuses_paths_only_within_one_query(self):
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner

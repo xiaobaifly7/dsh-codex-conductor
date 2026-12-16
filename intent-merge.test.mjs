@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as nodeFs from 'node:fs';
 import { apply } from './index.mjs';
-import { computeIntentState, buildSessionIntents } from './intent.mjs';
+import { computeIntentState, buildSessionIntents, findUnsupersededFailedWriteJobs } from './intent.mjs';
 import {
   auditIntentCommits, configureRawFs, ensureIntentBranch, intentBranchName, mergeIntentToMain, mergeJobToIntent, openWorktree, acquireJobWorktree, realPathKey,
 } from './worktree.mjs';
@@ -90,7 +90,7 @@ function userEvent(text, time = Date.now()) {
  * (mirroring codex_runner.py's commit_worktree subject format `<job_id>: <title>`) and supports codex_run,
  * codex_continue, codex_status, codex_review, codex_intent, and codex_worktree.
  */
-function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true, onList = null, declineStart, planner }) {
+function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = true, onList = null, declineStart, planner, config }) {
   const tools = new Map();
   if (planner?.policy?.trustedTools) tools.set('update_goal', { execute: planner.policy.trustedTools.get('update_goal') });
   const jobs = new Map();
@@ -115,7 +115,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     for (const key of [
       'speculative_on', 'concurrent_with', 'worktree_conv_branch', 'worktree_intent_branch',
       'worktree_lock_base', 'worktree_job_id', 'worktree_path', 'worktree_branch',
-      'worktree_repo', 'worktree_base', 'worktree_lock_all', 'worktree_verify_owner', 'worktree_verify_slot', 'intent_id',
+      'worktree_repo', 'worktree_base', 'worktree_selection', 'worktree_lock_all', 'worktree_verify_owner', 'worktree_verify_slot', 'intent_id',
       'planner_parent_job_id', 'planner_reason', 'supersedes_job_id', 'planner_authorized',
     ]) {
       if (routing[key]) listedCtx[key] = routing[key];
@@ -271,6 +271,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       reviewEvidenceGuard: 'off',
       convergenceGuard: false,
       historicalGapReview: false,
+      ...config,
       ...(planner ? { plannerFallback: planner.mode ?? 'guarded', gemini: { command: 'C:/fixture/agy.exe' },
         verifyEngine: 'codex', verifyModel: 'codex/gpt-6.3-astra' } : {}),
     }, runner);
@@ -683,6 +684,220 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     assert.equal(off.closures, 0);
   });
 }
+
+async function retainedRun(t, scenario, config) {
+  const fixture = createTempRepo(`retained-run-${scenario}`);
+  const quote = '在 src 下生成两份独立报告';
+  const h = createPluginHarness({ ...fixture, sessionId: 'session-fca019ab-retained', log: [userEvent(quote)], config });
+  t.after(h.dispose);
+  const invoke = (name, args) => h.tools.get(name).execute(args, h.exec);
+  await invoke('codex_intent', { action: 'open', quote, tag: '生成报告' });
+  const run = { write: true, intent_id: 'I1', task: quote, acceptance: ['报告完整'], scope: ['src'] };
+  const retain = async () => {
+    const first = await invoke('codex_run', { ...run, cwd: fixture.repo });
+    const parent = h.jobs.get(first.job_id);
+    const { cwd } = parent;
+    writeFileSync(path.join(cwd, 'saved.txt'), 'keep\n');
+    Object.assign(parent, { status: 'completed', execution_status: 'completed', thread_id: `th-${first.job_id}` });
+    await invoke('codex_status', { job_id: first.job_id, wait_seconds: 0 });
+    const readSlot = () => Object.values(h.readJobWorktrees().slots).find(slot => slot.path === cwd);
+    const slot = readSlot();
+    assert.equal(slot.status, 'merge_blocked');
+    assert.equal(git(cwd, 'rev-parse', 'HEAD').trim(), slot.base);
+    return { parent, cwd, readSlot, slot };
+  };
+  return { fixture, h, invoke, run, retain, ...await retain() };
+}
+
+for (const scenario of ['different HEAD', 'unreadable HEAD', 'matching HEAD', 'implicit cwd', 'explicit cwd']) {
+  test(`codex_run retained slot: ${scenario}`, async t => {
+    const { fixture, h, invoke, run, parent, cwd, readSlot, slot } = await retainedRun(t, scenario);
+    let head = slot.base;
+    if (scenario === 'unreadable HEAD') {
+      git(cwd, 'symbolic-ref', 'HEAD', 'refs/heads/missing');
+      head = '无法读取';
+    } else if (scenario !== 'matching HEAD') {
+      head = commitAll(cwd, 'unapproved delivery');
+    }
+    let target = { cwd: fixture.repo, resume: parent.thread_id };
+    if (scenario === 'explicit cwd') target = { cwd };
+    if (scenario === 'implicit cwd') {
+      h.exec.agent.session.header.cwd = cwd;
+      target = {};
+    }
+    const second = await invoke('codex_run', { ...run, task: '在 src 下生成第二份报告', ...target });
+    const child = h.jobs.get(second.job_id);
+    const route = child.context.routing;
+    if (scenario === 'matching HEAD' || scenario === 'explicit cwd') {
+      assert.equal(route.worktree_selection, scenario === 'explicit cwd' ? 'pinned' : 'auto');
+      assert.equal(child.cwd, cwd);
+      assert.equal(route.worktree_base, slot.base);
+      assert.equal(route.supersedes_job_id, parent.job_id);
+      return;
+    }
+    assert.notEqual(child.cwd, cwd);
+    assert.equal(child.cwd, route.worktree_path);
+    assert.equal(route.worktree_selection, 'auto_switch');
+    assert.equal(route.supersedes_job_id, undefined);
+    assert.equal(route.worktree_base, git(fixture.repo, 'rev-parse', slot.intent_branch).trim());
+    assert.deepEqual(readSlot(), slot);
+    assert.equal(readFileSync(path.join(cwd, 'saved.txt'), 'utf8'), 'keep\n');
+    if (scenario === 'unreadable HEAD') assert.equal(git(cwd, 'symbolic-ref', 'HEAD').trim(), 'refs/heads/missing');
+    else assert.equal(git(cwd, 'rev-parse', 'HEAD').trim(), head);
+    const receipt = second.rendered ?? second.next;
+    for (const detail of [cwd, `base=${slot.base}`, `HEAD=${head}`]) assert.ok(receipt.includes(detail), receipt);
+  });
+}
+
+for (const fresh of [true, false]) {
+  test(`slot switch: resume with ${fresh ? 'fresh' : 'modelAB'} writes only in the assigned slot`, async t => {
+    const config = fresh ? {} : { modelAB: { enabled: true, models: ['model-a', 'model-b'], share: 0.5 } };
+    const { fixture, h, invoke, run, parent, cwd } = await retainedRun(t, `resume-${fresh}`, config);
+    commitAll(cwd, 'unapproved delivery');
+    const next = await invoke('codex_run', { ...run, cwd: fixture.repo, resume: parent.thread_id, fresh, scope: ['src/a.txt'] });
+    const child = h.jobs.get(next.job_id);
+    const assigned = child.context.routing.worktree_path;
+    const record = Object.values(h.readJobWorktrees().slots).find(slot => slot.path === assigned);
+    assert.notEqual(assigned, cwd);
+    writeFileSync(path.join(child.cwd, 'src/a.txt'), 'new report\n');
+    assert.deepEqual([child.cwd, record.cwd], [assigned, assigned]);
+    assert.equal(readFileSync(path.join(assigned, 'src/a.txt'), 'utf8'), 'new report\n');
+    assert.equal(readFileSync(path.join(fixture.repo, 'src/a.txt'), 'utf8'), 'a-initial\n');
+  });
+}
+
+test('slot switch: reject absolute write paths into the skipped slot or main checkout', async t => {
+  const { fixture, h, invoke, run, parent, cwd, slot, readSlot } = await retainedRun(t, 'absolute');
+  commitAll(cwd, 'unapproved delivery');
+  const draft = path.join(cwd, 'saved.txt');
+  writeFileSync(draft, 'uncommitted draft\n');
+  const resume = { ...run, cwd: fixture.repo, resume: parent.thread_id, fresh: false };
+  for (const [field, target, args] of [
+    ['scope', draft, { task: `更新先前保存的报告 ${draft}`, scope: [draft], writable_roots: [cwd] }],
+    ['writable_roots', cwd, { writable_roots: [cwd] }],
+    ['scope', fixture.repo, { scope: [path.join(fixture.repo, 'src/a.txt')] }],
+    ['writable_roots', fixture.repo, { writable_roots: [fixture.repo] }],
+  ]) {
+    await assert.rejects(invoke('codex_run', { ...resume, ...args }), error => {
+      assert.ok(error.message.includes(`${field}（${target}`), error.message);
+      if (args.writable_roots) assert.ok(error.message.includes(`writable_roots（${args.writable_roots[0]}）`), error.message);
+      assert.match(error.message, /相对路径|移除/);
+      return true;
+    });
+    assert.equal(h.jobs.size, 1);
+    assert.deepEqual(readSlot(), slot);
+    assert.equal(readFileSync(draft, 'utf8'), 'uncommitted draft\n');
+    assert.ok(Object.values(h.readJobWorktrees().slots).every(s => s.status !== 'in_use'));
+  }
+});
+
+for (const scenario of ['slot pool ancestor', 'drive-relative path', 'junction followed by .. into the skipped slot']) {
+  test(`slot switch: reject ${scenario}`, async t => {
+    const { fixture, h, invoke, run, parent, cwd, slot, readSlot } = await retainedRun(t, scenario);
+    commitAll(cwd, 'unapproved delivery');
+    const draft = path.join(cwd, 'saved.txt');
+    writeFileSync(draft, 'uncommitted draft\n');
+
+    let root = fixture.wtRoot;
+    let target = root;
+    if (scenario === 'drive-relative path') {
+      const windowsPath = process.platform === 'win32' ? cwd : `C:${cwd.replaceAll('/', '\\')}`;
+      root = windowsPath.replace(':\\', ':');
+      // POSIX 的 syncIgnored 会先拒绝含冒号的 scope，单测 writable_roots 才会走到换槽守卫。
+      target = process.platform === 'win32' ? `${root}\\saved.txt` : null;
+    } else if (scenario === 'junction followed by .. into the skipped slot') {
+      const other = path.join(fixture.base, 'other');
+      const sub = path.join(fixture.base, 'real', 'sub');
+      mkdirSync(other);
+      mkdirSync(sub, { recursive: true });
+      nodeFs.symlinkSync(sub, path.join(other, 'via'), 'junction');
+      nodeFs.symlinkSync(cwd, path.join(other, 'draft'), 'junction');
+      root = [other, 'via', '..', 'draft'].join(path.sep);
+      target = `${root}${path.sep}saved.txt`;
+      assert.equal(realpathSync.native(path.resolve(target)), draft);
+    }
+
+    await assert.rejects(invoke('codex_run', {
+      ...run, cwd: fixture.repo, resume: parent.thread_id, fresh: false,
+      scope: target ? [target] : run.scope, writable_roots: [root],
+    }), error => {
+      if (target) assert.ok(error.message.includes(`scope（${target}）`), error.message);
+      assert.ok(error.message.includes(`writable_roots（${root}）`), error.message);
+      return true;
+    });
+    assert.deepEqual([...h.jobs.keys()], [parent.job_id]);
+    assert.deepEqual(readSlot(), slot);
+    assert.equal(readFileSync(draft, 'utf8'), 'uncommitted draft\n');
+    const borrowed = Object.values(h.readJobWorktrees().slots).find(s => s.path !== cwd);
+    assert.equal(borrowed.status, 'idle');
+    assert.ok(!borrowed.owner);
+  });
+}
+
+test('slot switch: reject conflicting explicit cwd and resume slots', async t => {
+  const { h, invoke, run, parent, cwd, retain } = await retainedRun(t, 'conflict');
+  commitAll(cwd, 'unapproved delivery');
+  const other = await retain();
+  const before = h.readJobWorktrees();
+  await assert.rejects(invoke('codex_run', { ...run, cwd: other.cwd, resume: parent.thread_id, fresh: false }),
+    error => ['cwd', 'resume', cwd, other.cwd, '冲突'].every(detail => error.message.includes(detail)));
+  assert.equal(h.jobs.size, 2);
+  assert.deepEqual(h.readJobWorktrees(), before);
+});
+
+for (const tool of ['codex_run_batch', 'codex_dag']) {
+  test(`slot switch: ${tool} reports the skipped path, base and HEAD`, async t => {
+    const { h, invoke, run, cwd, slot } = await retainedRun(t, tool, { dagDispatch: { enabled: true, reconcileIntervalSeconds: 0 } });
+    const head = commitAll(cwd, 'unapproved delivery');
+    h.exec.agent.session.header.cwd = cwd;
+    const batch = tool === 'codex_run_batch';
+    const result = await invoke(tool, batch ? { jobs: [run] } : { action: 'submit', nodes: [{ id: 'A', ...run }] });
+    const [entry] = batch ? result.results : result.dispatched;
+    assert.ok(entry?.job_id, JSON.stringify(result));
+    assert.notEqual(h.jobs.get(entry.job_id).cwd, cwd);
+    const receipt = batch ? result.next : result.summary;
+    for (const detail of [cwd, `base=${slot.base}`, `HEAD=${head}`]) {
+      assert.ok(entry.retained_warning?.includes(detail), JSON.stringify(entry));
+      assert.ok(receipt?.includes(detail), JSON.stringify(result));
+    }
+  });
+}
+
+test('codex_run retained slot: ignored_clash with a pending parent commit uses another slot', async t => {
+  const fixture = createTempRepo('retained-cache-clash', { '.gitignore': '*.pyc\n' });
+  const quote = '修订脚本并记录验证结果';
+  const h = createPluginHarness({ ...fixture, sessionId: 'session-fca019ac-cache', log: [userEvent(quote)] });
+  t.after(h.dispose);
+  const invoke = (name, args) => h.tools.get(name).execute(args, h.exec);
+  await invoke('codex_intent', { action: 'open', quote, tag: '修订脚本' });
+  const cache = 'tools/session-channel/__pycache__';
+  const script = 'tools/session-channel/channel.py';
+  const { job } = await h.runAndCompleteWrite({ task: quote, intent_id: 'I1', scope: [script] }, ({ cwd }) => {
+    for (const root of [fixture.repo, cwd]) {
+      mkdirSync(path.join(root, cache), { recursive: true });
+      writeFileSync(path.join(root, cache, 'channel.pyc'), root === cwd ? 'slot' : 'repo');
+    }
+    writeFileSync(path.join(cwd, script), 'print(1)\n');
+  });
+  const original = () => Object.values(h.readJobWorktrees().slots).find(slot => slot.path === job.cwd);
+  const retained = original();
+  assert.equal(retained.retained_reason, 'ignored_clash');
+  assert.equal(job.verification_status, 'unreviewed');
+  assert.equal(retained.commit, job.worktree_commit);
+  assert.notEqual(retained.base, job.worktree_commit);
+
+  h.exec.agent.session.header.cwd = job.cwd;
+  const next = await invoke('codex_run', { task: '记录缓存检查的验证结果', write: true, intent_id: 'I1',
+    acceptance: ['检查结果已保存'], scope: [cache, 'tools/debt-lock/evidence'] });
+  const child = h.jobs.get(next.job_id);
+  assert.notEqual(child.cwd, job.cwd);
+  assert.equal(child.context.routing.supersedes_job_id, undefined);
+  assert.equal(child.context.routing.worktree_base, git(fixture.repo, 'rev-parse', retained.intent_branch).trim());
+  assert.deepEqual(original(), retained);
+  assert.equal(git(job.cwd, 'rev-parse', 'HEAD').trim(), job.worktree_commit);
+  assert.equal(readFileSync(path.join(job.cwd, cache, 'channel.pyc'), 'utf8'), 'slot');
+  assert.equal(readFileSync(path.join(fixture.repo, cache, 'channel.pyc'), 'utf8'), 'repo');
+});
 
 for (const [scenario, description] of Object.entries({
   normal: 'start at the verified parent commit and keep both owners',
@@ -2160,6 +2375,83 @@ test('plannerFallback merge checks original refusal independently of verified de
   Object.assign(parent, { verification_status: 'accepted_deviations', verification: { time: Date.now() / 1000 + 1, reviewer: h.exec.agent.id } });
   await h.tools.get('codex_worktree').execute({ action: 'merge' }, h.exec);
   assert.equal(git(fixture.repo, 'rev-parse', 'main').trim(), base);
+});
+
+function baselineFailure(selection) {
+  return {
+    job_id: 'baseline-failed', execution_status: 'failed', status: 'failed',
+    error_kind: 'missing_baseline', attempts: 0, report_status: 'missing',
+    needs_manual_review: true, manual_review_reason: 'missing_baseline', worktree_commit_error: 'missing_baseline',
+    context: { owner: 'session-6666eeee-baseline', write: true,
+      routing: { intent_id: 'I1', worktree_job_id: 'j-25', worktree_selection: selection } },
+  };
+}
+
+for (const [selection, outcome] of [['auto_switch', 'allows automatic reassignment'], ['pinned', 'blocks explicit in-place rework']]) {
+  test(`missing_baseline: mergeIntentGate ${outcome}`, async t => {
+    const fixture = createTempRepo(`baseline-${selection}`);
+    const failure = baselineFailure(selection);
+    const quote = '完成模块 A 的两份报告';
+    const h = createPluginHarness({ ...fixture, sessionId: failure.context.owner, log: [userEvent(quote)] });
+    t.after(h.dispose);
+    await h.tools.get('codex_intent').execute({ action: 'open', quote, tag: '模块A' }, h.exec);
+    const first = await h.runAndCompleteWrite({ intent_id: 'I1', task: quote, scope: ['src/a.txt'] }, ({ cwd }) => {
+      writeFileSync(path.join(cwd, 'src/a.txt'), 'approved report\n');
+    });
+    failure.started_at = first.job.started_at + 1;
+    h.jobs.set(failure.job_id, failure);
+    const review = await h.reviewJob(first.jobId);
+    const content = readFileSync(path.join(fixture.repo, 'src/a.txt'), 'utf8');
+    if (selection === 'pinned') {
+      assert.match(review.next, /不可续接的失败写入单.*baseline-failed/);
+      assert.equal(content, 'a-initial\n');
+    } else {
+      assert.match(review.next, /自动合并回/);
+      assert.equal(content, 'approved report\n');
+    }
+  });
+}
+
+test('missing_baseline: only a proven automatic start failure without output leaves the failed chain', () => {
+  const failure = baselineFailure('auto');
+  const failed = job => findUnsupersededFailedWriteJobs([job]);
+  assert.deepEqual(failed(failure), []);
+  assert.equal(computeIntentState({ id: 'I1' }, { jobs: [failure] }).state, 'queued');
+  const issue = { status: 'blocked', reason: 'needs_manual_review' };
+  assert.equal(computeIntentState({ id: 'I1' }, { jobs: [failure], mergeIssues: [issue] }).state, 'waiting_user');
+  for (const other of [
+    baselineFailure('pinned'), baselineFailure(undefined), { ...failure, attempts: 1 }, { ...failure, attempts: undefined },
+    { ...failure, error_kind: 'worker_died' }, { ...failure, worktree_commit: 'abc' }, { ...failure, worktree_commits: ['abc'] },
+    { ...failure, report_status: 'valid' }, { ...failure, report_status: 'invalid' }, { ...failure, files_changed_total: 1 },
+  ]) assert.deepEqual(failed(other), [other]);
+  const parent = { ...baselineFailure('pinned'), job_id: 'earlier', started_at: 1 };
+  failure.context.routing.supersedes_job_id = parent.job_id;
+  failure.started_at = 2;
+  assert.deepEqual(findUnsupersededFailedWriteJobs([parent, failure]), [parent]);
+});
+
+test('missing_baseline: legacy jobs need a matching dispatch receipt and original arguments', () => {
+  const job = baselineFailure(undefined);
+  const log = [];
+  const agents = new Map([[job.context.owner, { session: { log } }]]);
+  const ctx = { get: name => name === 'agents' ? agents : undefined };
+  const failed = () => findUnsupersededFailedWriteJobs([job], { ctx });
+  const args = { write: true, task: '在 src 下生成第二份报告' };
+  const call = { name: 'codex_run', callId: 'call-1', arguments: JSON.stringify(args) };
+  const message = { toolCallId: 'other', content: [{ type: 'text', text: JSON.stringify({ job_id: job.job_id }) }] };
+  log.push({ type: 'tool/call', data: call }, { type: 'tool/result', data: { message } });
+  assert.deepEqual(failed(), [job]);
+  message.toolCallId = call.callId;
+  assert.deepEqual(failed(), []);
+  call.arguments = { ...args, cwd: '/worktrees/_j/25' };
+  assert.deepEqual(failed(), [job]);
+  call.arguments = { ...args, cwd: '/repo' };
+  message.content[0].text = JSON.stringify({ job_id: job.job_id, retained_warning: '已跳过保留槽位 /worktrees/_j/25' });
+  assert.deepEqual(failed(), []);
+  call.name = 'codex_run_batch';
+  call.arguments = { jobs: [call.arguments, args] };
+  message.content[0].text = JSON.stringify({ results: [{ index: 1, job_id: job.job_id }] });
+  assert.deepEqual(failed(), []);
 });
 
 test('must-fix #6: mergeIntentGate blocks unsuperseded failed write job on current intent and unblocks after continuation passes or relink', async () => {

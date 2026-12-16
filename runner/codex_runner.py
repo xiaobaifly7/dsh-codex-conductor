@@ -7578,7 +7578,7 @@ def list_jobs(args):
                          **{key: (j["context"].get("routing") or {})[key] for key in (
                             "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_intent_branch", "worktree_lock_base",
                             "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_base", "worktree_lock_all",
-                            "verification_base", "worktree_trusted_merge_refs",
+                            "verification_base", "worktree_trusted_merge_refs", "worktree_selection",
                             "worktree_verify_owner", "worktree_verify_slot", "intent_id",
                             "auto_resolve", "auto_resolve_conflict_key", "auto_resolve_kind", "auto_resolve_attempt",
                             "auto_resolve_target_branch", "auto_resolve_source_job_id", "auto_resolve_source_slot_id",

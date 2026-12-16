@@ -2853,6 +2853,38 @@ function lexPassesThrough(lexPath, targetReal) {
   return false;
 }
 
+// 换槽时同时核对原始写入参数和最终启动参数，避免路径映射掩盖显式指定的旧槽或主仓。
+export function findSwitchedSlotEscapes(slot, previousSlot, cwd, args, requested) {
+  const roots = [slot.repo, path.dirname(slot.conv_path), path.dirname(slot.path), previousSlot].filter(Boolean);
+  const realRoots = roots.map(root => resolveRealPath(root));
+  const slotReal = resolveRealPath(slot.path);
+  const cwdReal = resolveRealPath(cwd);
+  const escapes = [];
+  const overlaps = (candidate, root) => within(candidate, root) || within(root, candidate);
+  const check = (field, raw) => {
+    // 盘符相对路径在 Windows 和 WSL runner 上的起点不同。
+    if (/^[A-Za-z]:(?![\\/])/.test(raw.trim())) {
+      escapes.push(`${field}（${raw}）`);
+      return;
+    }
+    const lex = resolveUnderDir(raw, cwd);
+    // 用本机路径先折叠 .. 再展开 junction，保留 WSL 的 /mnt 路径。
+    const folded = path.resolve(toLocalPath(cwd), toLocalPath(raw).replaceAll('\\', '/'));
+    const lexReal = resolveRealPath(folded);
+    const physical = resolvePhysicalFromRealCwd(cwdReal, raw);
+    if (within(lex, slot.path) && within(lexReal, slotReal) && within(physical, slotReal)) return;
+    if (field === 'cwd' || roots.some(root => overlaps(lex, root)) ||
+        realRoots.some(root => overlaps(lexReal, root) || overlaps(physical, root))) {
+      escapes.push(`${field}（${raw}）`);
+    }
+  };
+  check('cwd', cwd);
+  for (const field of ['scope', 'writable_roots']) {
+    for (const raw of new Set([...(requested[field] ?? []), ...(args[field] ?? [])])) check(field, raw);
+  }
+  return escapes;
+}
+
 // 检查词法上位于 slotPath 内的路径，经 realpath 解析后是否穿过 junction/符号链接落到槽位目录之外；返回逃逸后的物理路径。
 // 当工作目录 cwd 自身真实路径落在槽位之外时，仅当严格满足统一窄豁免条件（R=realpath(cwd) 严格位于主仓某条 link 指向的真实目录 T 之下，
 // 且全部路径按 R 解析的物理路径仍在 R 之内）时豁免；否则落到槽位之外的物理路径一律返回为逃逸并触发整锁。
@@ -3178,10 +3210,12 @@ async function retainedDeliveryCommits(slot, parent, head) {
 // 若传 deferSync: true，调用方在释放 repo 锁后单独对独占槽位调用 syncIgnored。
 export async function acquireJobWorktree({
   repo, root, convBranch, baseCommit, jobBranch, existingSlots = [],
-  reuseSlot = null, expectedOwner = undefined, continuationJob, checkoutExistingBranch = false, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
+  reuseSlot = null, expectedOwner = undefined, continuationJob, autoReuse = false,
+  checkoutExistingBranch = false, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
   ownerStateDir = '', _logger = null,
   _gitRun = gitRun,
 }) {
+  let retainedWarning;
   if (reuseSlot) {
     const current = existingSlots.find(s => s && s.slot_id === reuseSlot.slot_id) ?? reuseSlot;
     if (!current || !REUSABLE_RETAINED_STATUSES.has(current.status)) {
@@ -3199,28 +3233,35 @@ export async function acquireJobWorktree({
       _logger?.warn?.(`[codex-conductor] acquireJobWorktree 拒绝复用保留槽位 ${current.slot_id}（${current.path}）：${formatOwnershipBlock(own)}。`);
       throw new Error(`保留槽位 ${reuseSlot.slot_id} 归属校验未通过（${formatOwnershipBlock(own)}），拒绝复用或覆写标记`);
     }
-    const head = (await git(current.path, ['rev-parse', 'HEAD'])).trim();
-    const branch = current.branch;
-    if (!await onRegisteredBranch(current.path, branch)) throw new Error(`保留槽位 ${current.slot_id} 未签出登记分支 ${branch}，拒绝复用`);
-    let inherited = current.inherited_commits ?? [];
-    let base = current.base || head;
-    if (continuationJob !== undefined && (head !== current.base || continuationJob?.worktree_commit)) {
-      const prior = continuationJob && await retainedDeliveryCommits(current, continuationJob, head);
-      if (!prior) throw new Error(`保留槽位 ${current.slot_id} 的前单交付提交、清单或授权范围不符，未启动续接，需人工复核`);
-      inherited = [...inherited, prior];
-      base = head;
+    const result = await _gitRun(current.path, ['rev-parse', '--verify', 'HEAD']);
+    const head = result.code === 0 ? result.stdout.trim() : '';
+    if (autoReuse && (!head || head !== current.base)) {
+      retainedWarning = `已跳过保留槽位 ${current.path}（登记 base=${current.base || '缺失'}，实际 HEAD=${head || '无法读取'}），请人工复核。`;
+      _logger?.warn?.(`[codex-conductor] ${retainedWarning}`);
+    } else {
+      if (!head) throw new Error(`git rev-parse 失败：${result.stderr || `退出码 ${result.code}`}`);
+      const branch = current.branch;
+      if (!await onRegisteredBranch(current.path, branch)) throw new Error(`保留槽位 ${current.slot_id} 未签出登记分支 ${branch}，拒绝复用`);
+      let inherited = current.inherited_commits ?? [];
+      let base = current.base || head;
+      if (continuationJob !== undefined && (head !== current.base || continuationJob?.worktree_commit)) {
+        const prior = continuationJob && await retainedDeliveryCommits(current, continuationJob, head);
+        if (!prior) throw new Error(`保留槽位 ${current.slot_id} 的前单交付提交、清单或授权范围不符，未启动续接，需人工复核`);
+        inherited = [...inherited, prior];
+        base = head;
+      }
+      if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
+      return {
+        slot_id: current.slot_id,
+        path: current.path,
+        branch,
+        base,
+        inherited_commits: inherited,
+        reused: true,
+        reused_retained: true,
+        links: current.links ?? [],
+      };
     }
-    if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
-    return {
-      slot_id: current.slot_id,
-      path: current.path,
-      branch,
-      base,
-      inherited_commits: inherited,
-      reused: true,
-      reused_retained: true,
-      links: current.links ?? [],
-    };
   }
 
   const baseRef = checkoutExistingBranch ? jobBranch : (baseCommit || convBranch);
@@ -3274,6 +3315,7 @@ export async function acquireJobWorktree({
       branch: targetBranch,
       base,
       reused: true,
+      ...(retainedWarning ? { retained_warning: retainedWarning } : {}),
       ...synced,
     };
   }
@@ -3349,6 +3391,7 @@ export async function acquireJobWorktree({
     branch: targetBranch,
     base,
     reused: false,
+    ...(retainedWarning ? { retained_warning: retainedWarning } : {}),
     ...(crossVolumeWarning ? { cross_volume_warning: crossVolumeWarning } : {}),
     ...synced,
   };
