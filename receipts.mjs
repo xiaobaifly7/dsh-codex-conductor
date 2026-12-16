@@ -236,7 +236,9 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     if (value.status !== 'completed' || value.worktree_commit_error || value.needs_manual_review) {
       return relation + '补交未完成，保留现场，转人工复核。';
     }
-    return relation + (verifyPaused ? '等待恢复独立 Astra 核验。' : '核对该提交的独立 Astra 核验结果，再逐项复核子单。') +
+    return relation + (verifyPaused
+      ? `核验已暂停，按执行报告用 codex_review 逐项复核子单（将按 report_accepted 结案并标注${PAUSED_REVIEW}）。`
+      : '核对该提交的独立 Astra 核验结果，再逐项复核子单。') +
       (value.context?.routing?.planner_reason === 'model_refused' && plannerFallback === 'guarded' ? '复核通过后原拒答自动结案。' : '');
   }
   if (value.error_kind === 'model_refused' && value.refusal_scope) {

@@ -6653,9 +6653,11 @@ def check_refusal_confirmation(value, confirmation):
         return
     record = json.loads(reservation.read_text("utf-8"))
     if (not isinstance(delivery, dict) or record.get("owner") != owner or delivery.get("child_id") != record["job_id"]
-            or not isinstance(delivery.get("verification_id"), str)):
+            or (delivery.get("report_accepted") is not True and not isinstance(delivery.get("verification_id"), str))):
         raise ValueError("refusal confirmation must identify the reserved planner child and its verification")
-    expected = planner_delivery(value, job_status(record["job_id"]))
+    child = job_status(record["job_id"])
+    expected = (planner_paused_delivery(value, child) if delivery.get("report_accepted") is True
+                else planner_delivery(value, child))
     if delivery != expected or not expected["verified_at"] < confirmation["event_at"]:
         raise ValueError("refusal confirmation does not match the independent verification")
 
@@ -6692,6 +6694,27 @@ def planner_delivery(parent, child):
         raise ValueError("planner delivery requires a passing independent verification of this commit")
     return {"child_id": child["job_id"], "commit": child["worktree_commit"], "verification_id": check["job_id"],
             "verification_version": check["verification_version"], "verified_at": check["finished_at"]}
+
+
+def planner_paused_delivery(parent, child):
+    owner = parent["context"]["owner"]
+    commit = child.get("worktree_commit")
+    report = child.get("structured")
+    routing = (child.get("context") or {}).get("routing") or {}
+    parent_routing = (parent.get("context") or {}).get("routing") or {}
+    if (child.get("status") != "completed" or not commit or child.get("worktree_head") != commit or
+            child.get("worktree_commit_error") or child.get("needs_manual_review") or
+            (child.get("context") or {}).get("owner") != owner or
+            (child.get("task_options") or {}).get("engine") != "planner" or
+            routing.get("planner_parent_job_id") != parent["job_id"] or
+            routing.get("intent_id") != parent_routing.get("intent_id") or
+            type(child.get("finished_at")) not in (int, float) or
+            not valid_report(report) or report.get("blockers") or report["deviations"] or report["unresolved"] or
+            [row["criterion"] for row in report["criteria"]] != child["context"]["acceptance"] or
+            any(row["status"] != "met" or not row["evidence"].strip() for row in report["criteria"])):
+        raise ValueError("paused planner delivery requires a completed child with a valid all-met execution report")
+    return {"child_id": child["job_id"], "commit": commit, "report_accepted": True,
+            "verified_at": child["finished_at"]}
 
 
 def refusal_evidence_valid(value):
@@ -6803,6 +6826,37 @@ def check_direct_resolution(value, review, resolution):
                 any(row["status"] != "blocked" for row in criteria)):
             raise ValueError("abandonment must record the unresolved delivery and reason")
         return
+    if outcome == "direct_delivered" and resolution.get("report_accepted") is True:
+        if (resolution.get("verification_ids") or
+                "未核验（核验已暂停）" not in review["notes"] or
+                any(row["status"] != "met" or not row["evidence"].strip() for row in criteria)):
+            raise ValueError("paused direct delivery requires all original criteria met and verification pause notice")
+        return
+    if outcome == "direct_verifier_refused":
+        check_ids = resolution.get("verification_ids")
+        if (not isinstance(check_ids, list) or len(check_ids) != 1 or
+                not isinstance(check_ids[0], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", check_ids[0]) or
+                not isinstance(resolution.get("reason"), str) or not resolution["reason"].strip() or
+                resolution["reason"] not in review["notes"] or
+                any(row["status"] != "blocked" for row in criteria)):
+            raise ValueError("verifier refusal must record the refused Astra check, reason and blocked criteria")
+        checks = matching_jobs(argparse.Namespace(command="list", owner=owner, verification_of=job_id,
+                                                 needs_attention=False, cwd=None, status=None, job_id=None))
+        if not checks or checks[0]["job_id"] != check_ids[0]:
+            raise ValueError("verifier refusal requires the latest verification of this refusal")
+        check = job_status(check_ids[0])
+        context = check.get("context") or {}
+        if (task_record(job_directory(check_ids[0])).get("context") != context or
+                context.get("owner") != owner or context.get("verification_of") != job_id or
+                context.get("write") is not False or context.get("acceptance") != value["context"]["acceptance"] or
+                (context.get("routing") or {}).get("refusal_permit_at") != issued or
+                check.get("cwd") != value.get("cwd") or check["task_options"].get("engine") != "codex" or
+                check["task_options"].get("model") != "codex/gpt-6.3-astra" or
+                type(check.get("started_at")) not in (int, float) or
+                not issued / 1000 < check["started_at"] <= time.time() or
+                not (check.get("error_kind") == "model_refused" or check.get("refusal_scope"))):
+            raise ValueError("verifier refusal check does not match a refused Astra verification for this permit")
+        return
 
     check_ids = resolution.get("verification_ids")
     if (not isinstance(check_ids, list) or not check_ids or
@@ -6852,7 +6906,7 @@ def check_planner_resolution(value, review, resolution):
     if (not isinstance(resolution, dict) or resolution.get("job_id") != job_id or
             resolution.get("snapshot") != refusal_snapshot(value)):
         raise ValueError("planner review must match the original refusal")
-    if resolution.get("outcome") in ("direct_delivered", "direct_exhausted", "direct_abandoned"):
+    if resolution.get("outcome") in ("direct_delivered", "direct_exhausted", "direct_abandoned", "direct_verifier_refused"):
         return check_direct_resolution(value, review, resolution)
     planner_parent(job_id, owner, "model_refused")
     reservation = job_directory(job_id) / "planner-child.json"
@@ -6871,17 +6925,25 @@ def check_planner_resolution(value, review, resolution):
             child["context"]["routing"].get("planner_parent_job_id") != job_id):
         raise ValueError("planner review requires the reserved child")
     if outcome == "delivered":
-        if (child["verification_status"] == "verified" and resolution.get("delivery") == planner_delivery(value, child)
+        delivery = resolution.get("delivery")
+        if isinstance(delivery, dict) and delivery.get("report_accepted") is True:
+            if (child["verification_status"] == "report_accepted" and
+                    "未核验（核验已暂停）" in review["notes"] and
+                    delivery == planner_paused_delivery(value, child) and
+                    all(row["status"] == "met" for row in review["criteria"])):
+                return
+        elif (child["verification_status"] == "verified" and delivery == planner_delivery(value, child)
                 and all(row["status"] == "met" for row in review["criteria"])):
             return
-    elif resolution.get("child_id") == child["job_id"] and child["verification_status"] != "verified":
+    elif resolution.get("child_id") == child["job_id"] and child["verification_status"] not in ("verified", "report_accepted"):
         if outcome == "child_failed" and child["status"] == "failed":
             return
         if outcome == "verification_failed":
             check = planner_check(value, child)
             report = check.get("structured")
             if check["job_id"] == resolution.get("verification_id") and (
-                    check["status"] == "failed" or (valid_report(report) and (
+                    check["status"] == "failed" or check.get("error_kind") == "model_refused" or
+                    check.get("refusal_scope") or (valid_report(report) and (
                         report.get("blockers") or report["unresolved"] or report["deviations"] or
                         any(row["status"] != "met" for row in report["criteria"])))):
                 return
@@ -7068,9 +7130,14 @@ def _review_locked(job_dir, args, review):
         check_planner_resolution(value, review, resolution)
     if (value.get("task_options") or {}).get("engine") == "planner" and review["status"] != "needs_changes":
         parent = job_status(value["context"]["routing"]["planner_parent_job_id"])
-        if review["status"] != "verified" or parent.get("context", {}).get("owner") != args.reviewer:
-            raise ValueError("only the original session can verify a planner child")
-        planner_delivery(parent, value)
+        if review["status"] == "report_accepted":
+            if parent.get("context", {}).get("owner") != args.reviewer:
+                raise ValueError("only the original session can verify a planner child")
+            planner_paused_delivery(parent, value)
+        else:
+            if review["status"] != "verified" or parent.get("context", {}).get("owner") != args.reviewer:
+                raise ValueError("only the original session can verify a planner child")
+            planner_delivery(parent, value)
     lock_path = job_dir / "reviews.lock"
     if not lock_path.resolve().is_relative_to(job_dir.resolve()):
         raise ValueError("reviews lock is outside job directory")

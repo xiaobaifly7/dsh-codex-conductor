@@ -35,7 +35,7 @@ const {
 } = await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
 const {
-  CLOSED, prepareReview, reviewRejection, reviewSkeleton, reviewTargets, pendingCloseout, closeoutRefusal,
+  CLOSED, PAUSED_REVIEW, prepareReview, reviewRejection, reviewSkeleton, reviewTargets, pendingCloseout, closeoutRefusal,
   closeoutDeferral, closeoutSince, deferredTargets, NO_PRODUCT_CLOSEOUT, flaggedCriteria, mustVerifyCriteria,
   verifyCriterionItem, verificationItemKey, reportRowOf, userDecisions, decisionTitle, confirmationHint, CONFIRM_GUIDANCE, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf,
@@ -1561,6 +1561,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return undefined;
     }
     const scope = source.scope ?? source.scope_paths ?? [];
+    const writable_roots = Array.isArray(source.task_options?.writable_roots)
+      ? source.task_options.writable_roots.filter(p => typeof p === 'string' && p.trim()) : [];
     const report = source.context?.write === false
       ? (() => {
         const file = path.join(stateDirectory, `refusal-${id}.md`);
@@ -1580,6 +1582,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       finished_at: source.finished_at,
       cwd: source.cwd,
       scope,
+      ...(writable_roots.length ? { writable_roots } : {}),
       acceptance: source.context.acceptance,
       task: source.context.task,
       slot: source.context.routing?.worktree_job_id,
@@ -1608,7 +1611,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const active = [];
     for (const item of [...verifiedPermits.values()]) {
       if (item.owner !== agent.id || (id && item.job_id !== id)) continue;
-      if (!Number.isSafeInteger(item.issued_ms) || item.issued_ms > Date.now() || Date.now() >= item.issued_ms + permitLifetime) {
+      if (!Number.isSafeInteger(item.issued_ms) || item.issued_ms > Date.now() + 1000 || Date.now() >= item.issued_ms + permitLifetime) {
         verifiedPermits.delete(item.job_id);
         if (Number.isSafeInteger(item.issued_ms) && Date.now() >= item.issued_ms + permitLifetime) revokePermit(item.job_id, 'expired');
         continue;
@@ -1646,6 +1649,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (disposed) continue;
       if (aliases.successor(item.owner)) {
         revokePermit(item.job_id, 'handover');
+        continue;
+      }
+      if (item.kind === 'gemini_write') {
+        if (!Number.isSafeInteger(item.issued_ms) || Date.now() >= item.issued_ms + permitLifetime) {
+          revokePermit(item.job_id, 'expired');
+        }
         continue;
       }
       const source = await conductor.waitJob(item.job_id, 0, lifetime.signal);
@@ -2265,7 +2274,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         try {
           if (directMode(context?.scope?.id)) return DIRECT_SECTION;
           const permits = activePermits(context?.scope);
-          if (permits.length) return permits.map(permitInstruction).join('\n');
+          if (permits.length) return permits.map(p => permitInstruction(p, { verifyPaused: cfg.verifyPaused })).join('\n');
         } catch (error) { ctx.logger?.warn?.(`[codex-conductor] 读取拒答许可失败：${errorText(error)}`); }
         const log = context?.scope?.session?.log;
         const actions = Array.isArray(log) ? lastUserText(log).split(/[，,。；;、！!\n]|并且?|然后|再|同时|以及|\band\b/iu)
@@ -2428,7 +2437,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   };
   async function withAutoVerification(value, exec, { catchup = false } = {}) {
     const plannerPatch = plannerChild(value);
-    if ((cfg.autoVerify.mode === 'off' && !plannerPatch) || disposed) return value;
+    if (cfg.verifyPaused || (cfg.autoVerify.mode === 'off' && !plannerPatch) || disposed) return value;
     const id = value.job_id;
     const riskReason = !plannerPatch && cfg.autoVerify.riskTier === true && autoVerifyCommonBase(value) ? autoVerifyRiskSkipReason(value) : '';
     const sampledByRiskTier = Boolean(riskReason) && riskTierSampled(id, cfg.autoVerify.riskTierSample);
@@ -2930,7 +2939,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       await bindJobSlot(physical.slot, started);
       writeJsonAtomic(record, { owner, job_id: parent, child_id: started.job_id });
       rememberDispatch(started.job_id, Date.now());
-      return notifyOnDone({ ...started, parent_job_id: parent, next: `补交子单 ${started.job_id}，提交后由 Astra 独立核验。` }, exec, finishStatus);
+      return notifyOnDone({ ...started, parent_job_id: parent, next: cfg.verifyPaused
+        ? `补交子单 ${started.job_id}，核验已暂停，提交后按执行报告用 codex_review 复核子单（将按 report_accepted 结案并标注${PAUSED_REVIEW}）。`
+        : `补交子单 ${started.job_id}，提交后由 Astra 独立核验。` }, exec, finishStatus);
     } catch (error) {
       if (physical?.slot) {
         if (attempted) await markSlotStartUnconfirmed(physical.slot);
@@ -2966,13 +2977,78 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!appended || result.verification?.planner_resolution?.outcome !== outcome) {
       throw new Error(`原拒答 ${job_id} 结案写入未确认，请重新核对原单。`);
     }
-    return { ...withReport(result), next: [nextStep(result, undefined, undefined, cfg), ledgerWarning].filter(Boolean).join('\n') };
+    let dagReviewLine = '';
+    if (appended && outcome === 'delivered' && cfg.dagDispatch.enabled) {
+      dagReviewLine = await onDagReviewRecorded(parent.context.owner, job_id, result.verification_status, exec,
+        { reportAccepted: Boolean(proof?.report_accepted) }).catch(error => {
+        ctx.logger?.warn?.(`[codex-conductor] DAG 复核推进失败：${errorText(error)}`);
+        return '';
+      });
+    }
+    return { ...withReport(result), next: [nextStep(result, undefined, undefined, cfg), ledgerWarning, dagReviewLine].filter(Boolean).join('\n') };
+  }
+
+  async function reclaimPermitSlot(source, owner, signal) {
+    const route = source.context?.routing;
+    const slotId = route?.worktree_job_id;
+    const repo = route?.worktree_repo;
+    if (!slotId || !repo || !jobWorktreesFile) return true;
+    const existing = findSlotByOwner(slotId, repo);
+    if (existing?.job_id === source.job_id && existing.session_owner === owner) return true;
+    return withRepoLock(repo, async () => {
+      const live = findSlotByOwner(slotId, repo);
+      if (live?.job_id === source.job_id && live.session_owner === owner) return true;
+      const idle = repoJobSlots(repo).find(s =>
+        s.status === 'idle' && !s.owner && (!s.verify_job_ids?.length) &&
+        s.path && route.worktree_path && sameRealPath(s.path, route.worktree_path));
+      if (!idle) return false;
+      const base = route.worktree_base;
+      const branch = route.worktree_branch || idle.branch;
+      const checkout = await gitRun(idle.path, ['checkout', '-B', branch, base], { signal });
+      if (checkout.code !== 0) return false;
+      saveJobSlot({
+        ...idle,
+        status: 'in_use',
+        owner: slotId,
+        worktree_job_id: slotId,
+        job_id: source.job_id,
+        session_owner: owner,
+        branch,
+        base,
+        cwd: source.cwd || idle.path,
+        commit: null,
+        merge_status: null,
+        retained_reason: '',
+        retained_detail: null,
+        conflict_files: [],
+        conv_branch: route.worktree_conv_branch ?? idle.conv_branch,
+        conv_path: route.worktree_lock_base ?? idle.conv_path,
+        intent_id: route.intent_id ?? null,
+        intent_branch: route.worktree_intent_branch ?? null,
+        scope: source.scope ?? source.scope_paths ?? [],
+        input_isolation_version: 1,
+      });
+      return true;
+    });
   }
 
   const planner = plannerTool({ authorize: authorizePlanner, start: startPlanner, endAttempt: claimAttempt,
-    async decline(request, reason, exec) {
+    async decline(request, reason, exec, { fallbackToPermit = false } = {}) {
+      const source = request.source;
+      if (permitFile && source.direct_refusal_eligible === true && (fallbackToPermit || request.reason === 'model_refused')) {
+        const reclaimed = await reclaimPermitSlot(source, request.owner, exec.signal).catch(() => false);
+        if (reclaimed) {
+          const notice = await permitNotice(source, exec).catch(() => undefined);
+          if (notice && !notice.untransferred && !notice.expired) {
+            return { job_id: source.job_id, escalated_to_permit: true, next: notice.next };
+          }
+        }
+        if (fallbackToPermit) {
+          throw new Error(`原单 ${source.job_id} 无法回落签发 4 小时临时许可（原槽位已被占用或不可用）。请向用户汇报缺口后处理。`);
+        }
+      }
       claimAttempt(request, reason, 'empty');
-      return closePlannerRefusal(request.source, exec, 'empty', reason);
+      return closePlannerRefusal(source, exec, 'empty', reason);
     } });
   if (cfg.plannerFallback === 'guarded') ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     if (agent?.id && message?.source?.kind === 'user' && ownerSource(message.source)) planner.invalidate(agent.id);
@@ -3000,8 +3076,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return { untransferred: true, next: `Gemini 拒答 ${job_id}（${source.refusal_scope ?? 'unknown'}）未能转交 DeepSeek：该单不满足直接交付资格。请保留拒答原因和交付缺口，等待独立裁决。` };
     }
     const scope = source.scope ?? source.scope_paths ?? [];
+    const writable_roots = Array.isArray(source.task_options?.writable_roots)
+      ? source.task_options.writable_roots.filter(p => typeof p === 'string' && p.trim()) : [];
     const slotId = routing?.worktree_job_id;
-    const permit = { job_id, owner, cwd, scope, acceptance, task: context.task, started_at, finished_at,
+    const permit = { job_id, owner, cwd, scope, ...(writable_roots.length ? { writable_roots } : {}),
+      acceptance, task: context.task, started_at, finished_at,
       slot: slotId, snapshot: decisionSnapshot(source), failures: [] };
     if (slotId) {
       const liveSlot = findSlotByOwner(slotId, routing?.worktree_repo ?? null);
@@ -3039,8 +3118,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       permit.issued_ms = runnerPermit.issued_ms;
       permit.session = runnerPermit.session;
+      source.refusal_permit = runnerPermit;
       updatePermit(job_id, current => current ?? permit);
-      syncPermitFromSource({ ...source, refusal_permit: runnerPermit }, permit);
+      syncPermitFromSource(source, permit);
     } else if (existingRunner && !existingLocal) {
       if (context.write === false) {
         const report = path.join(stateDirectory, `refusal-${job_id}.md`);
@@ -3052,7 +3132,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       syncPermitFromSource(source, permit);
     }
     const [active] = activePermits(exec.agent, job_id);
-    if (active?.snapshot === permit.snapshot) return { next: permitInstruction(active) };
+    if (active?.snapshot === permit.snapshot) return { next: permitInstruction(active, { verifyPaused: cfg.verifyPaused }) };
     const issuedMs = existingRunner?.issued_ms ?? existingLocal?.issued_ms;
     if (existingLocal?.revoked === 'expired' || (Number.isSafeInteger(issuedMs) && issuedMs + permitLifetime <= Date.now())) {
       if (existingLocal && !existingLocal.revoked) revokePermit(job_id, 'expired');
@@ -3131,7 +3211,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     return { commit: headRes.stdout.trim() };
   }
-  async function closePermit(parent, permit, exec, outcome, check, reason) {
+  async function closePermit(parent, permit, exec, outcome, check, reason, { verifyPaused = false, report } = {}) {
     const { job_id, owner, issued_ms, snapshot, failures } = permit;
     if (parent.job_id !== job_id || parent.context?.owner !== owner || decisionSnapshot(parent) !== snapshot ||
         !parent.direct_refusal_eligible || CLOSED.includes(parent.verification_status)) {
@@ -3139,17 +3219,39 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const resolution = { job_id, snapshot, issued_ms, outcome };
     if (reason) resolution.reason = reason;
-    if (outcome === 'direct_delivered') resolution.verification_ids = [check.job_id];
+    if (outcome === 'direct_delivered') {
+      if (verifyPaused && !check) resolution.report_accepted = true;
+      else resolution.verification_ids = [check.job_id];
+    }
     if (outcome === 'direct_exhausted') {
       resolution.verification_ids = failures;
       resolution.max_rework = cfg.maxReworkRounds;
     }
+    if (outcome === 'direct_verifier_refused') {
+      resolution.verification_ids = [check.job_id];
+    }
     let slotSettled;
     let mergeFailedNote;
+    let verifierRefusedSlotNote = '';
     const slotRepo = parent.context?.routing?.worktree_repo ?? null;
     const wjId = permit.slot || parent.context?.routing?.worktree_job_id || null;
-    const liveSlot = outcome === 'direct_delivered' && wjId ? findSlotByOwner(wjId, slotRepo) : null;
-    if (liveSlot && liveSlot.job_id === job_id) {
+    const liveSlot = ['direct_delivered', 'direct_verifier_refused'].includes(outcome) && wjId
+      ? findSlotByOwner(wjId, slotRepo) : null;
+    if (outcome === 'direct_verifier_refused' && liveSlot && liveSlot.job_id === job_id) {
+      saveJobSlot({
+        ...liveSlot,
+        status: 'retained',
+        retained_reason: 'verifier_refused',
+        retained_detail: { message: reason || 'Astra 核验拒答，改动已保留在槽位，未并回主线' },
+      });
+      const live = verifiedPermits.get(job_id);
+      if (live) verifiedPermits.set(job_id, { ...live, slot: undefined });
+      verifierRefusedSlotNote = `槽位 ${liveSlot.path}（分支 ${liveSlot.branch}）已保留，改动未并回主线。`;
+      if (resolution.reason && !resolution.reason.includes(liveSlot.path)) {
+        resolution.reason = `${resolution.reason}。${verifierRefusedSlotNote}`;
+      }
+    }
+    if (outcome === 'direct_delivered' && liveSlot && liveSlot.job_id === job_id) {
       const { commit, commitError } = await commitDirectPermitSlot(liveSlot, parent, exec.signal);
       const syntheticCompleted = {
         ...parent,
@@ -3171,25 +3273,37 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const slotPath = afterSlot?.path ?? liveSlot.path;
         const slotBranch = afterSlot?.branch ?? liveSlot.branch;
         const detail = slotSettled?.line || commitError || `槽位状态 ${afterSlot?.status ?? 'unknown'}（${afterSlot?.retained_reason ?? '未知原因'}）`;
-        mergeFailedNote = `原拒答 ${job_id} 独立核验 ${check.job_id} 全部 met，但槽位 ${slotPath}（分支 ${slotBranch}）并回失败，改动尚未并回目的分支，槽位已保留。${detail}`;
+        const prefix = verifyPaused && !check
+          ? `原拒答 ${job_id} 按执行报告验收结案（${PAUSED_REVIEW}）`
+          : `原拒答 ${job_id} 独立核验 ${check.job_id} 全部 met`;
+        mergeFailedNote = `${prefix}，但槽位 ${slotPath}（分支 ${slotBranch}）并回失败，改动尚未并回目的分支，槽位已保留。${detail}`;
       }
     }
-    const prepared = permitReview(parent, permit, resolution, check?.structured ?? check?.report,
+    const prepared = permitReview(parent, permit, resolution, report ?? check?.structured ?? check?.report,
       mergeFailedNote ? { notes: mergeFailedNote } : undefined);
     const { appended, result, ledgerWarning } = await submitReview(job_id, parent, prepared, 'independent',
       owner, exec.signal, undefined, exec.agent);
     if (!appended || result.verification?.planner_resolution?.outcome !== outcome) {
       throw new Error(`原拒答 ${job_id} 结案未确认，请核对原单。`);
     }
+    revokePermit(job_id, 'closed');
     let mainMergeLine;
-    if (outcome === 'direct_delivered' && liveSlot && !mergeFailedNote) {
+    if (outcome === 'direct_delivered' && !mergeFailedNote && (liveSlot || cfg.worktree.repos.length)) {
       mainMergeLine = await afterReview(owner, result, exec.signal, exec.agent)
         .catch(error => `目的自动合并出错：${errorText(error)}`);
     }
-    const baseNext = mergeFailedNote ?? nextStep(result);
+    let dagReviewLine = '';
+    if (outcome === 'direct_delivered' && !mergeFailedNote && cfg.dagDispatch.enabled) {
+      dagReviewLine = await onDagReviewRecorded(owner, job_id, result.verification_status, exec,
+        { reportAccepted: Boolean(resolution.report_accepted) }).catch(error => {
+        ctx.logger?.warn?.(`[codex-conductor] DAG 复核推进失败：${errorText(error)}`);
+        return '';
+      });
+    }
+    const baseNext = mergeFailedNote ?? nextStep(result, undefined, undefined, cfg);
     return {
       ...withReport(result),
-      next: [baseNext, !mergeFailedNote && slotSettled?.line, mainMergeLine, ledgerWarning].filter(Boolean).join('\n'),
+      next: [baseNext, !mergeFailedNote && slotSettled?.line, mainMergeLine, dagReviewLine, ledgerWarning].filter(Boolean).join('\n'),
     };
   }
   async function finishPermitCheck(check, exec) {
@@ -3198,6 +3312,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let [permit] = activePermits(exec.agent, id);
     if (!permit) return;
     const finding = permitFindings(permit, check);
+    if (finding === 'refused') {
+      const parent = await conductor.waitJob(id, 0, exec.signal);
+      syncPermitFromSource(parent);
+      if (CLOSED.includes(parent.verification_status)) {
+        revokePermit(id, 'closed');
+        return { next: nextStep(parent, undefined, undefined, cfg) };
+      }
+      const [livePermit] = activePermits(exec.agent, id);
+      if (!livePermit) return;
+      const detail = (check.refusal?.excerpt || check.error || check.error_kind || 'Astra 拒答').slice(0, 300);
+      const reason = `独立核验模型 Astra（${check.job_id}）同样拒答：${detail}`;
+      const result = await closePermit(parent, livePermit, exec, 'direct_verifier_refused', check, reason);
+      return { next: result.next };
+    }
     if (finding === 'failed') {
       const nextFailures = permit.failures.includes(check.job_id) ? permit.failures : [...permit.failures, check.job_id];
       const updated = updatePermit(id, current => current?.issued_ms === permit.issued_ms && !current.failures.includes(check.job_id)
@@ -3218,7 +3346,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     syncPermitFromSource(parent);
     if (CLOSED.includes(parent.verification_status)) {
       revokePermit(id, 'closed');
-      return { next: nextStep(parent) };
+      return { next: nextStep(parent, undefined, undefined, cfg) };
     }
     const [livePermit] = activePermits(exec.agent, id);
     if (!livePermit) return;
@@ -3264,23 +3392,30 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       if (child.status !== 'completed') return `父单 ${parent} 的补交单 ${childId} 未交付，保留现场待人工复核。`;
       const checks = await conductor.list({ owner, verification_of: childId }, exec?.signal);
-      const proof = await checkedDelivery(original, child, checks.jobs ?? [], exec?.signal);
-      if (automatic && !proof && child.verification_status !== 'verified') {
+      const proof = await checkedDelivery(original, child, checks.jobs ?? [], exec?.signal, { verifyPaused: cfg.verifyPaused });
+      if (automatic && !proof && !['verified', 'report_accepted'].includes(child.verification_status)) {
         const check = checks.jobs?.find(job => job.context?.verification_of === childId);
         const full = check && await conductor.waitJob(check.job_id, 0, exec.signal);
         const failure = failedPlannerCheck(original, child, full);
         if (failure) return closePlannerRefusal(original, exec, 'verification_failed',
           `Astra 核验 ${full.job_id} 未通过，${failure}`, child, full);
       }
-      if (!proof) return `补交单 ${child.job_id} 的 Astra 核验存在缺口，保留原单 ${parent} 待处理。`;
+      if (!proof) return cfg.verifyPaused
+        ? `补交单 ${child.job_id} 的执行报告或提交记录存在缺口，保留原单 ${parent} 待处理。`
+        : `补交单 ${child.job_id} 的 Astra 核验存在缺口，保留原单 ${parent} 待处理。`;
       if (automatic) {
-        if (child.verification_status === 'verified') {
+        if (child.verification_status === 'verified' || (proof.report_accepted && child.verification_status === 'report_accepted')) {
           return closePlannerRefusal(original, exec, 'delivered', undefined, child, proof);
         }
-        return `补交单 ${childId} 通过独立 Astra 核验，请用 codex_review 逐项复核子单。通过后原拒答 ${parent} 自动结案。`;
+        return proof.report_accepted
+          ? `补交单 ${childId} 已完成交付（${PAUSED_REVIEW}），请按执行报告用 codex_review 逐项复核子单（将按 report_accepted 结案）。通过后原拒答 ${parent} 自动结案。`
+          : `补交单 ${childId} 通过独立 Astra 核验，请用 codex_review 逐项复核子单。通过后原拒答 ${parent} 自动结案。`;
       }
-      if (CLOSED.includes(original.verification_status) && child.verification_status === 'verified') return '';
-      return `补交单 ${child.job_id} 的 Astra 核验通过，请按原验收逐项复核父单 ${parent} 和子单。`;
+      if (CLOSED.includes(original.verification_status) &&
+          (child.verification_status === 'verified' || (proof.report_accepted && child.verification_status === 'report_accepted'))) return '';
+      return proof.report_accepted
+        ? `补交单 ${child.job_id} 已完成交付（${PAUSED_REVIEW}），请按执行报告逐项复核父单 ${parent} 和子单。`
+        : `补交单 ${child.job_id} 的 Astra 核验通过，请按原验收逐项复核父单 ${parent} 和子单。`;
     }
     if (permitFile && value.error_kind === 'model_refused' && !plannerCandidate(value.context)) {
       return permitNotice(value, exec);
@@ -3315,11 +3450,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const terminal = ['completed', 'failed', 'cancelled'].includes(value.status) && !unknownState(value);
     const mainAudit = terminal ? await auditMainCheckoutForJob(value, exec).catch(() => null) : null;
-    const settled = terminal ? await settleJobWorktree(value, exec, { deliveredInReceipt: true }).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` })) : undefined;
     if (terminal && value.error_kind === 'model_refused') {
       syncPermitFromSource(value);
       refusalCutoff();
     }
+    const settled = terminal ? await settleJobWorktree(value, exec, { deliveredInReceipt: true }).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` })) : undefined;
     if (terminal && needsPlannerNotice(value)) {
       const hint = await plannerNotice(value, exec).catch(error => `补交待核对：${errorText(error)}`);
       if (hint?.job_id === value.job_id && hint?.verification?.planner_resolution) value = { ...value, ...hint };
@@ -6260,7 +6395,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     });
   }
 
-  async function onDagReviewRecorded(rawOwner, jobId, status, exec) {
+  async function onDagReviewRecorded(rawOwner, jobId, status, exec, { reportAccepted = false } = {}) {
     if (!dagStore || disposed || !jobId) return '';
     const owner = dagStore.canonicalOwner(rawOwner);
     if (!owner) return '';
@@ -6273,6 +6408,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const outcome = applyReviewRecorded(dag, jobId, status, {
         hasWorktreeConflict: hasWorktreeConflictForJob(jobId, null),
         hasActiveAutoResolve: node ? hasActiveAutoResolveForIntent(owner, node.intent_id) : false,
+        reportAccepted,
       });
       if (outcome.changed) dagStore.saveDoc(owner, doc, { expectedRevision: dag.revision });
       return { ...outcome, dagId: dag.dag_id };
@@ -6391,10 +6527,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               const doc = dagStore.load(owner);
               if (!doc.active || doc.active.dag_id !== targetDagId || doc.active.status !== 'active') return;
               const cur = doc.active.nodes.find(n => n.id === nodeSnap.id);
-              if (!cur || cur.active_job_id !== job.job_id || !['running', 'awaiting_review', 'verifying'].includes(cur.state)) return;
+              const directDelivered = job.error_kind === 'model_refused' && job.verification_status === 'accepted_deviations' &&
+                job.verification?.planner_resolution?.outcome === 'direct_delivered';
+              if (!cur || cur.active_job_id !== job.job_id ||
+                  !(['running', 'awaiting_review', 'verifying'].includes(cur.state) || (directDelivered && cur.state === 'failed'))) return;
               const r = applyReviewRecorded(doc.active, job.job_id, job.verification_status, {
                 hasWorktreeConflict: hasWorktreeConflictForJob(job.job_id, null),
                 hasActiveAutoResolve: hasActiveAutoResolveForIntent(owner, cur.intent_id),
+                reportAccepted: job.verification?.planner_resolution?.report_accepted === true,
               });
               if (r.changed) dagStore.saveDoc(owner, doc, { expectedRevision: doc.active.revision });
             });
@@ -7123,8 +7263,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const workspaceMs = Math.round(performance.now() - preparing);
     const verifyCwd = verifySlot?.cwd ?? source.cwd;
     const sourceIntentId = intentStore.resolveJobIntentId(exec?.agent?.id ?? source.context?.owner, source, { aliases });
+    const permitWritableRoots = permit
+      ? (Array.isArray(permit.writable_roots) && permit.writable_roots.length
+        ? permit.writable_roots
+        : (Array.isArray(options.writable_roots) ? options.writable_roots.filter(p => typeof p === 'string' && p.trim()) : []))
+      : [];
     const verifyRouting = {
-      ...(permit ? { refusal_permit_at: permit.issued_ms } :
+      ...(permit ? { refusal_permit_at: permit.issued_ms, ...(permitWritableRoots.length ? { refusal_writable_roots: permitWritableRoots } : {}) } :
         cfg.verificationReuse || patch ? { verification_scope: verificationScope(source, args, excluded) } : {}),
       ...(patch ? { planner_verify_parent: source.context.routing.planner_parent_job_id } : {}),
       ...(exec?.[verifyMetaSymbol]?.riskTierSampled === true ? { risk_tier_sampled: true } : {}),
@@ -7890,15 +8035,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const reviewDigest = review => createHash('sha256').update(JSON.stringify(review)).digest('hex');
   const confirmationNeeded = id => `任务 ${id} 原拒答待原会话用户本人确认。请明确指明任务名并接受原拒答，未满足项和偏差需逐项确认。`;
 
-  // 只认当前提交、原验收清单的独立核验。核验作业完成本身不构成通过。
-  async function checkedDelivery(parent, child, jobs, signal) {
+  // 只认当前提交、原验收清单的独立核验；verifyPaused=true 时可按完整且全 met 的执行报告验收（report_accepted）。
+  async function checkedDelivery(parent, child, jobs, signal, { verifyPaused = false } = {}) {
     const route = child?.context?.routing;
     if (!parent?.context?.owner || !route || !child.worktree_commit) return;
     const refused = parent.error_kind === 'model_refused';
     const attribution = repoIntentCommits(route?.worktree_repo)[child.worktree_commit];
-    const check = jobs.filter(job => job.context?.verification_of === child.job_id)
-      .sort((a, b) => b.started_at - a.started_at)[0];
-    if (!check || child.status !== 'completed' || child.task_options?.engine !== 'planner' ||
+    if (child.status !== 'completed' || child.task_options?.engine !== 'planner' ||
         !attribution || attribution.job_id !== child.job_id || attribution.session_id !== parent.context.owner ||
         attribution.intent_id !== route.intent_id || attribution.intent_branch !== route.worktree_intent_branch ||
         child.context?.owner !== parent.context.owner || route?.planner_parent_job_id !== parent.job_id ||
@@ -7909,13 +8052,27 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           : parent.status !== 'completed' || route.supersedes_job_id || child.context.continuation?.parent_job_id !== parent.job_id) ||
         JSON.stringify(parent.context.acceptance) !== JSON.stringify(child.context.acceptance) ||
         JSON.stringify(parent.context.must_verify ?? []) !== JSON.stringify(child.context.must_verify ?? [])) return;
-    const [full, current] = await Promise.all([
-      conductor.waitJob(check.job_id, 0, signal), conductor.verificationVersion(child.job_id, signal),
-    ]);
-    if (full?.job_id !== check.job_id || !(full.finished_at > child.finished_at) ||
-        !plannerVerificationMatches(child, full, current?.verification_version)) return;
-    return { child_id: child.job_id, commit: child.worktree_commit, verification_id: full.job_id,
-      verification_version: current.verification_version, verified_at: full.finished_at };
+    const check = (Array.isArray(jobs) ? jobs : []).filter(job => job.context?.verification_of === child.job_id)
+      .sort((a, b) => b.started_at - a.started_at)[0];
+    if (check) {
+      const [full, current] = await Promise.all([
+        conductor.waitJob(check.job_id, 0, signal), conductor.verificationVersion(child.job_id, signal),
+      ]);
+      if (full?.job_id === check.job_id && full.finished_at > child.finished_at &&
+          plannerVerificationMatches(child, full, current?.verification_version)) {
+        return { child_id: child.job_id, commit: child.worktree_commit, verification_id: full.job_id,
+          verification_version: current.verification_version, verified_at: full.finished_at };
+      }
+    }
+    if (!verifyPaused) return;
+    const report = child.structured ?? child.report;
+    if (!validReport(report) || child.report_status === 'invalid' || report.blockers?.length ||
+        report.deviations?.length || report.unresolved?.length ||
+        !Number.isFinite(child.finished_at) ||
+        report.criteria.length !== child.context.acceptance.length ||
+        report.criteria.some((row, i) => row.criterion !== child.context.acceptance[i] ||
+          row.status !== 'met' || typeof row.evidence !== 'string' || !row.evidence.trim())) return;
+    return { child_id: child.job_id, commit: child.worktree_commit, report_accepted: true, verified_at: child.finished_at };
   }
 
   function matchesConfirmation(source, delivery) {
@@ -7951,7 +8108,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const parent = refused ? job : chain.find(item => item.job_id === plannerParentId(job));
         const resolution = parent?.verification?.planner_resolution;
         if (refused && !child && parent.verification_status === 'accepted_deviations' &&
-            ['direct_delivered', 'direct_exhausted', 'direct_abandoned'].includes(resolution?.outcome)) {
+            ['direct_delivered', 'direct_exhausted', 'direct_abandoned', 'direct_verifier_refused'].includes(resolution?.outcome)) {
           const original = await conductor.waitJob(parent.job_id, 0, signal);
           if (original.job_id !== resolution.job_id || original.context?.owner !== parent.context.owner ||
               original.verification_status !== 'accepted_deviations' || original.error_kind !== 'model_refused' ||
@@ -7983,7 +8140,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (refused && job.verification_status !== 'accepted_deviations') {
           const active = verifiedPermits.get(job.job_id);
           if (active && Date.now() < active.issued_ms + permitLifetime) {
-            return `原拒答 ${job.job_id} 待直接交付，请调用 codex_status 核对许可并在完成后核验。`;
+            return cfg.verifyPaused
+              ? `原拒答 ${job.job_id} 待直接交付，请调用 codex_status 核对许可并在完成后按执行报告调用 codex_review 结案。`
+              : `原拒答 ${job.job_id} 待直接交付，请调用 codex_status 核对许可并在完成后核验。`;
           }
           if (cfg.plannerFallback === 'guarded' && (child || (plannerCandidate(job.context) && !permitInactive(job)))) {
             return `原拒答 ${job.job_id} 尚未结案，请用 codex_status 核对补交和逐单复核进度。`;
@@ -7991,16 +8150,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           return confirmationNeeded(job.job_id);
         }
         if (child && refused) continue; // 由同链的子单分支验证绑定的父单凭据。
-        const pending = `补交子单 ${child?.job_id} 尚未通过独立 Astra 核验及逐单复核。`;
-        if (!parent || (child && (child.verification_status !== 'verified' || !CLOSED.includes(parent.verification_status)))) return pending;
+        const pausedDelivery = Boolean(cfg.verifyPaused || resolution?.delivery?.report_accepted === true);
+        const childClosed = child && (child.verification_status === 'verified' ||
+          (pausedDelivery && child.verification_status === 'report_accepted'));
+        const pending = pausedDelivery
+          ? `补交子单 ${child?.job_id} 尚未按执行报告完成逐单复核（report_accepted）。`
+          : `补交子单 ${child?.job_id} 尚未通过独立 Astra 核验及逐单复核。`;
+        if (!parent || (child && (!childClosed || !CLOSED.includes(parent.verification_status)))) return pending;
         const original = await conductor.waitJob(parent.job_id, 0, signal);
         if (original?.job_id !== parent.job_id || original.context?.owner !== parent.context?.owner ||
             original.verification_status !== parent.verification_status) return confirmationNeeded(parent.job_id);
         let delivery;
         if (child) {
           const full = await conductor.waitJob(child.job_id, 0, signal);
-          if (full?.job_id !== child.job_id || full.verification_status !== 'verified' ||
-              !(delivery = await checkedDelivery(original, full, jobs, signal))) return pending;
+          const fullClosed = full?.verification_status === 'verified' ||
+            (pausedDelivery && full?.verification_status === 'report_accepted');
+          if (full?.job_id !== child.job_id || !fullClosed ||
+              !(delivery = await checkedDelivery(original, full, jobs, signal, { verifyPaused: pausedDelivery }))) return pending;
           if (original.error_kind !== 'model_refused') continue;
         }
         if (!matchesConfirmation(original, delivery)) return confirmationNeeded(parent.job_id);
@@ -8170,7 +8336,37 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               args.criteria.length === source.context.acceptance.length && args.criteria.every(row => row.status === 'blocked')) {
             return closePermit(source, permit, exec, 'direct_abandoned', undefined, reason);
           }
-          throw new Error(permitInstruction(permit));
+          if (cfg.verifyPaused && args.status === 'verified') {
+            if (permit.report) {
+              const file = path.join(stateDirectory, `refusal-${source.job_id}.md`);
+              const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+              if (!stat?.isFile() || !stat.size || stat.mtimeMs < permit.issued_ms) {
+                throw new Error(`codex_review: 请先按原任务书写完交付报告 ${permit.report}。`);
+              }
+            }
+            const acceptance = source.context.acceptance;
+            if (!Array.isArray(args.criteria) || args.criteria.length !== acceptance.length ||
+                (Array.isArray(args.blockers) && args.blockers.length > 0)) {
+              throw new Error(`codex_review: 核验暂停期间直接交付结案须逐条提交全部 ${acceptance.length} 条验收依据（status="met"）且无活动 blockers。`);
+            }
+            const byIndex = new Map();
+            for (let i = 0; i < args.criteria.length; i++) {
+              const row = args.criteria[i];
+              const idx = Number.isInteger(row?.index) ? row.index : (typeof row?.index === 'string' && /^\s*\d+\s*$/.test(row.index) ? Number(row.index) : i + 1);
+              if (!Number.isInteger(idx) || idx < 1 || idx > acceptance.length || byIndex.has(idx) ||
+                  row?.status !== 'met' || typeof row?.evidence !== 'string' || !row.evidence.trim() || row.evidence.includes('<待填>')) {
+                throw new Error(`codex_review: 核验暂停期间直接交付结案要求第 ${i + 1} 条（index=${idx}）为 status="met" 且填写非空真实 evidence；若无法交付请用 accepted_deviations 并以“放弃：”说明原因。`);
+              }
+              byIndex.set(idx, { criterion: acceptance[idx - 1], status: 'met', evidence: row.evidence.trim() });
+            }
+            const directReport = {
+              criteria: acceptance.map((_, i) => byIndex.get(i + 1)),
+              notes: typeof args.notes === 'string' ? args.notes.trim() : '',
+            };
+            return closePermit(source, permit, exec, 'direct_delivered', undefined, undefined,
+              { verifyPaused: true, report: directReport });
+          }
+          throw new Error(permitInstruction(permit, { verifyPaused: cfg.verifyPaused }));
         }
       }
       if (source.error_kind === 'model_refused' && ['full', 'filtered'].includes(source.refusal_scope) && args.status === 'verified') {
@@ -8229,8 +8425,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
         if (children.length) {
           const child = refused ? await conductor.waitJob(children[0].job_id, 0, exec.signal) : source;
-          const delivery = await checkedDelivery(parent, child, jobs, exec.signal);
-          if (cfg.verifyPaused || !delivery) throw new Error('codex_review: 补交尚未通过当前提交的独立 Astra 核验。');
+          const delivery = await checkedDelivery(parent, child, jobs, exec.signal, { verifyPaused: cfg.verifyPaused });
+          if (!delivery) {
+            throw new Error(cfg.verifyPaused
+              ? 'codex_review: 补交子单缺少完整且全部 met 的执行报告或有效提交，无法按执行报告验收结案。'
+              : 'codex_review: 补交尚未通过当前提交的独立 Astra 核验。');
+          }
           if (refused) {
             if (!(confirmation.event_at > delivery.verified_at)) throw new Error(confirmationNeeded(job_id));
             confirmation.delivery = delivery;
@@ -8310,7 +8510,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const { appended, result, ledgerWarning, askOwner } = await submitReview(job_id, source, prepared, level, owner, exec?.signal,
         closing ? confirmation : undefined, exec.agent);
       let parentLine;
-      if (plannerParent && appended && result.verification_status === 'verified') {
+      if (plannerParent && appended && (result.verification_status === 'verified' ||
+          (cfg.verifyPaused && result.verification_status === 'report_accepted'))) {
         const { parent, delivery } = plannerParent;
         parentLine = (await closePlannerRefusal(parent, exec, 'delivered', undefined, result, delivery)).next;
       }
@@ -13622,11 +13823,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const declaredScope = Array.isArray(job.scope_paths) && job.scope_paths.length
         ? job.scope_paths
         : (Array.isArray(job.scope) ? job.scope : []);
+      const directDelivered = job.error_kind === 'model_refused' &&
+        job.verification_status === 'accepted_deviations' &&
+        job.verification?.planner_resolution?.outcome === 'direct_delivered';
       byId.set(job.job_id, {
         job_id: job.job_id,
         status: job.status,
         execution_status: job.execution_status,
         verification_status: job.verification_status,
+        ...(directDelivered ? { direct_delivered: true } : {}),
         write: job.context?.write,
         worktree_commit: job.worktree_commit,
         worktree_commits: job.worktree_commits,
@@ -13656,10 +13861,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const supVerifiedBase = supJob
           ? (supJob.context?.routing?.verification_base || supJob.context?.verification_base || supJob.context?.routing?.worktree_base || supJob.context?.worktree_base || null)
           : null;
+        const directDelivered = job.error_kind === 'model_refused' &&
+          job.verification_status === 'accepted_deviations' &&
+          job.verification?.planner_resolution?.outcome === 'direct_delivered';
         jobsById.set(job.job_id, {
           job_id: job.job_id,
           status: job.execution_status ?? job.status,
           verification_status: job.verification_status,
+          ...(directDelivered ? { direct_delivered: true } : {}),
           write: job.context?.write,
           auto_resolve: isAutoResolveJob(job),
           worktree_commit: job.worktree_commit || null,
@@ -14792,15 +15001,72 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (value.status === 'failed') {
       const reason = errorText(value.timeout_kind || value.error || value.last_event_type || value.status)
         .replace(/^gemini_write: /, '').replace(/\s+/g, ' ').slice(0, 160);
-      summary = `Gemini 写作失败（${reason}），` + (!value.rolled_back
-        ? `目标未确认回滚。下一步：${value.next}`
-        : value.draft_path
-          ? `目标已回滚；草稿已保留在 ${value.draft_path}。下一步：gemini_write(reuse_draft=${JSON.stringify(value.draft_path)}, output=..., sources=..., 同样的写作要求) 复用这份草稿重新校验落盘；不要改用别的工具把草稿当普通文件搬运。`
-          : '目标已回滚；没有可复用草稿。下一步：处理 error 后，按同样的写作要求重新 gemini_write。');
+      if (value.error_kind === 'model_refused' && value.refusal_permit) {
+        summary = `Gemini 写作拒答（${reason}），目标已回滚，已自动转交 DeepSeek 4 小时临时许可。${value.next ?? ''}`;
+      } else {
+        summary = `Gemini 写作失败（${reason}），` + (!value.rolled_back
+          ? `目标未确认回滚。下一步：${value.next}`
+          : value.draft_path
+            ? `目标已回滚；草稿已保留在 ${value.draft_path}。下一步：gemini_write(reuse_draft=${JSON.stringify(value.draft_path)}, output=..., sources=..., 同样的写作要求) 复用这份草稿重新校验落盘；不要改用别的工具把草稿当普通文件搬运。`
+            : '目标已回滚；没有可复用草稿。下一步：处理 error 后，按同样的写作要求重新 gemini_write。');
+      }
     }
     return (summary ? `${summary}\n` : '') + JSON.stringify(value, null, 2);
   };
   const recentGeminiWriteRefusals = new Map();
+  async function issueGeminiWritePermit(value, args, { cwd, owner, exec, resolvedIntentId, promptKey, extra }) {
+    if (!permitFile || !owner || exec?.parent || exec?.agent?.id !== owner || !value?.output) return undefined;
+    const nowMs = Date.now();
+    const syntheticJob = { job_id: `gw-${extra?.id || randomUUID().slice(0, 8)}`, owner, started_at: Math.floor(nowMs / 1000) };
+    if (!permitOwnerEligible(exec.agent, owner) || aliases.successor(owner) || !automaticJobAllowed(exec.agent, syntheticJob)) {
+      return { untransferred: true, next: 'Gemini 写作拒答未能转交 DeepSeek：原会话已停止、交接或不满足直接交付条件。请向用户如实汇报拒答原因。' };
+    }
+    const existing = activePermits(exec.agent).find(item => item.kind === 'gemini_write' &&
+      ((promptKey && item.prompt_key === promptKey) || item.output === value.output));
+    if (existing) {
+      return {
+        permit: { job_id: existing.job_id, owner, issued_ms: existing.issued_ms, expires_at: new Date(existing.issued_ms + permitLifetime).toISOString(), output: existing.output },
+        next: permitInstruction(existing, { verifyPaused: cfg.verifyPaused }),
+      };
+    }
+    try {
+      await plannerRuling({
+        source: { job_id: syntheticJob.job_id, cwd, scope: [value.output], error_kind: 'model_refused',
+          refusal_scope: value.refusal_scope ?? 'full', refusal: value.refusal,
+          context: { owner, write: true, task: args.prompt, acceptance: [`写入 ${value.output}`] } },
+        owner,
+        actor: plannerIdentity(exec) ?? 'deepseek-session',
+        files: [value.output],
+      });
+    } catch (error) {
+      return { untransferred: true, next: `Gemini 写作拒答未能转交 DeepSeek：${errorText(error)}。请向用户如实汇报拒答原因。` };
+    }
+    exec?.signal?.throwIfAborted?.();
+    if (!permitOwnerEligible(exec.agent, owner) || aliases.successor(owner) || !automaticJobAllowed(exec.agent, syntheticJob)) return undefined;
+    const permit = {
+      job_id: syntheticJob.job_id,
+      kind: 'gemini_write',
+      owner,
+      session: owner,
+      issued_ms: nowMs,
+      started_at: syntheticJob.started_at,
+      cwd,
+      output: value.output,
+      sources: Array.isArray(args.sources) ? [...args.sources] : [],
+      scope: [value.output],
+      prompt: args.prompt,
+      prompt_key: promptKey,
+      ...(resolvedIntentId ? { intent_id: resolvedIntentId } : {}),
+      ...(args.max_chars !== undefined ? { max_chars: args.max_chars } : {}),
+      ...(args.frontmatter !== undefined ? { frontmatter: args.frontmatter } : {}),
+    };
+    updatePermit(permit.job_id, current => current ?? permit);
+    verifiedPermits.set(permit.job_id, permit);
+    return {
+      permit: { job_id: permit.job_id, owner, issued_ms: permit.issued_ms, expires_at: new Date(permit.issued_ms + permitLifetime).toISOString(), output: permit.output },
+      next: permitInstruction(permit, { verifyPaused: cfg.verifyPaused }),
+    };
+  }
   if (cfg.gemini) registerTool({
     name: 'gemini_write',
     description: '把教程、文档正文交给本机官方 agy 的 Gemini 写入单个文件，一章一章做；源码改动和素材笔记用 codex_run。' +
@@ -14863,6 +15129,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ? `${owner ?? ''}::${normalizedTaskIdentity(args.prompt)}` : '';
       if (promptKey && recentGeminiWriteRefusals.has(promptKey)) {
         recordPredispatchHits(owner, [{ rule: 'M5', field: 'prompt', excerpt: args.prompt }], args, 'gemini_write');
+        const activeGw = exec?.agent ? activePermits(exec.agent).find(item => item.kind === 'gemini_write' && item.prompt_key === promptKey) : undefined;
+        if (activeGw) {
+          throw new Error(`gemini_write: 上一次相同写作要求已被执行模型安全拒绝（model_refused，终态），已熔断拦截重复调用；且已为本写作单签发 4 小时临时许可（${activeGw.job_id}），请直接用自己的工具读取素材并写入 ${activeGw.output}。`);
+        }
         throw new Error('gemini_write: 上一次相同写作要求已被执行模型安全拒绝（model_refused，终态），本单 prompt 与上一次无实质差异，已熔断拦截，未启动 Gemini。请勿原样重试或仅改标点：请删除主观目的交代并重构写作要求，或向用户报告受阻情况。');
       }
       let geminiLintWarnings = [];
@@ -14943,7 +15213,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           // products 模式下规划端不能读原料，也就不能把工作区外的文件当素材发给 Gemini。
           ...(restrictedReads(exec) && !cfg.roots.includes('*')
             ? { sourceRoots: [...cfg.roots, ...cfg.plannerReadAllow.map(normPath)] } : {}) }, launchGemini)
-        .then((value) => {
+        .then(async (value) => {
           if (value.cleanup_pending) pendingCleanup = value.cleanup_done;
           if (value.status === 'completed') productReads.addGemini(owner, [value.output]);
           const isRefused = value.status === 'failed' && !value.write_paths?.length &&
@@ -14954,6 +15224,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             if (promptKey) {
               if (recentGeminiWriteRefusals.size >= 50) recentGeminiWriteRefusals.delete(recentGeminiWriteRefusals.keys().next().value);
               recentGeminiWriteRefusals.set(promptKey, { at: Date.now(), output: value.output });
+            }
+            const transfer = await issueGeminiWritePermit(value, args, { cwd, owner, exec, resolvedIntentId, promptKey, extra }).catch(() => undefined);
+            if (transfer?.permit) {
+              value = { ...value, refusal_permit: transfer.permit, next: [transfer.next, value.next].filter(Boolean).join('\n') };
+            } else if (transfer?.next) {
+              value = { ...value, next: [transfer.next, value.next].filter(Boolean).join('\n') };
             }
           }
           if (geminiLintWarnings.length) {

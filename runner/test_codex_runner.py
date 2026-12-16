@@ -9820,6 +9820,102 @@ class RunnerTests(unittest.TestCase):
         result = self.submit_review("no-cred", self.signed_request("review", review), source["owner"])
         self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
 
+    def test_paused_direct_delivery_accepts_report_without_verification_and_requires_pause_notice(self):
+        review, add_check, submit = self.direct_refusal_fixture(write=True, outcome="direct_delivered")
+        resolution = review["planner_resolution"]
+        resolution["report_accepted"] = True
+        review["criteria"] = [dict(index=1, status="met", evidence="已修改并复核")]
+        # Missing pause notice must be rejected.
+        review["notes"] = "按执行报告结案"
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        # Pause notice + verification_ids together must be rejected.
+        review["notes"] = "DeepSeek 直接交付，按执行报告验收结案。未核验（核验已暂停）"
+        resolution["verification_ids"] = ["check-1"]
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        resolution.pop("verification_ids")
+        # Non-met criterion must be rejected.
+        review["criteria"] = [dict(index=1, status="blocked", evidence="未完成", accepted="跳过")]
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        review["criteria"] = [dict(index=1, status="met", evidence="已修改并复核")]
+        # Unsigned submission must still be rejected.
+        self.assertEqual(self.submit_review("refused", review, "owner-a").get("error_kind"), "bad_arguments")
+        # Valid signed paused direct_delivered succeeds without requiring any codex_verify job.
+        result = submit()
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+        self.assertIs(result["verification"]["planner_resolution"]["report_accepted"], True)
+        self.assertIn("未核验（核验已暂停）", result["verification"]["notes"])
+
+    def test_paused_planner_child_and_parent_delivered_closeout(self):
+        import codex_runner as runner
+
+        now = time.time()
+        commit = "a" * 40
+        request, _, parent_dir, _ = self.planner_fixture("p-paused", refused=True, sign=False)
+        parent_job = self.control("status", parent_dir.name)
+        parent_ctx = parent_job["context"]
+        child_ctx = {
+            **parent_ctx,
+            "write": True,
+            "routing": {
+                **parent_ctx["routing"],
+                "planner_parent_job_id": parent_dir.name,
+                "supersedes_job_id": parent_dir.name,
+            },
+        }
+        child_report = self.sample_report(criteria=[dict(criterion=c, status="met", evidence="src/a.txt:1")
+                                                    for c in parent_ctx["acceptance"]])
+        self.stored_job(
+            "c-paused",
+            dict(status="completed", worktree_commit=commit, worktree_head=commit,
+                 structured=child_report, finished_at=now - 5),
+            engine="planner", context=child_ctx, scope=parent_job["scope"],
+        )
+        (parent_dir / "planner-child.json").write_text(json.dumps({"owner": "owner-a", "job_id": "c-paused"}), "utf-8")
+
+        # Reviewing planner child as report_accepted requires pause notice.
+        child_review = self.sample_review(status="report_accepted", notes="按报告结案")
+        self.assertEqual(self.submit_review("c-paused", child_review, "owner-a").get("error_kind"), "bad_arguments")
+        child_review["notes"] = "按执行报告结案。未核验（核验已暂停）"
+        reviewed_child = self.submit_review("c-paused", child_review, "owner-a")
+        self.assertEqual(reviewed_child.get("verification_status"), "report_accepted", reviewed_child)
+
+        # Parent delivered closeout with report_accepted=True requires pause notice and exact delivery proof.
+        delivery = dict(child_id="c-paused", commit=commit, report_accepted=True, verified_at=reviewed_child["finished_at"])
+        resolution = dict(job_id=parent_dir.name, snapshot=runner.refusal_snapshot(parent_job), outcome="delivered", delivery=delivery)
+        parent_review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="缺少暂停标注")
+        self.assertEqual(self.submit_review(parent_dir.name, self.signed_request("review", parent_review), "owner-a").get("error_kind"),
+                         "bad_arguments")
+        parent_review["notes"] = f"原拒答 {parent_dir.name} 已自动结案。补交单 c-paused 按执行报告验收结案。未核验（核验已暂停）"
+        closed_parent = self.submit_review(parent_dir.name, self.signed_request("review", parent_review), "owner-a")
+        self.assertEqual(closed_parent.get("verification_status"), "accepted_deviations", closed_parent)
+        self.assertEqual(closed_parent["verification"]["planner_resolution"]["delivery"], delivery)
+
+    def test_direct_verifier_refused_requires_bound_refused_astra_check(self):
+        review, add_check, submit = self.direct_refusal_fixture(write=True, outcome="direct_verifier_refused")
+        resolution = review["planner_resolution"]
+        reason = "独立核验模型 Astra（astra-refused）同样拒答：policy refused"
+        resolution["reason"] = reason
+        review["notes"] = f"拒答未核验、已按偏差结案。原因 {reason}。"
+        review["criteria"] = [dict(index=1, status="blocked", evidence=reason, accepted=reason)]
+
+        # A normal completed check (not refused) must be rejected for direct_verifier_refused.
+        add_check("normal-check", at=1, mark="met")
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+
+        # A real bound Astra check that refused succeeds.
+        issued = resolution["issued_ms"]
+        source = {**self.sample_context(), "write": True}
+        refused_ctx = {**source, "write": False, "verification_of": "refused", "routing": {"refusal_permit_at": issued}}
+        self.stored_job("astra-refused", dict(
+            status="failed", error_kind="model_refused", refusal_scope="full",
+            refusal={"reason": "reply", "excerpt": "policy refused"},
+            started_at=issued / 1000 + 5, finished_at=issued / 1000 + 6,
+        ), context=refused_ctx, engine="codex", model="codex/gpt-6.3-astra")
+        resolution["verification_ids"] = ["astra-refused"]
+        result = submit()
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+        self.assertEqual(result["verification"]["planner_resolution"]["outcome"], "direct_verifier_refused")
+
     def test_planner_gap_closes_refusal_once_with_a_signed_blocked_review(self):
         import codex_runner as runner
 
