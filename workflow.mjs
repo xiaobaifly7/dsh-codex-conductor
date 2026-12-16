@@ -251,6 +251,15 @@ export function withoutVerificationProduct(value) {
     (value.context?.write === false || Array.isArray(value.files_changed));
 }
 
+export function policyRefusal(value) {
+  const report = reportOf(value);
+  const refusal = value.refusal;
+  const evidence = [refusal?.matched, refusal?.excerpt, value.error, report?.summary,
+    ...(report?.blockers ?? []).map(item => item.message)].join('\n');
+  return value.refusal_scope === 'filtered' || refusal?.reason === 'filter' || value.context?.routing?.high_risk ||
+    /安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered/iu.test(evidence);
+}
+
 // 授权边界和交付缺口由插件核实，宿主提供裁决服务时还需通过裁决。
 export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMissing } = {}) {
   const result = (action, reason) => ({
@@ -293,8 +302,7 @@ export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMi
   if (refused) {
     if (value.refusal_scope !== 'full') return result('assess', value.refusal_scope === 'filtered' ? 'filtered' : 'unknown_refusal');
     const refusal = value.refusal;
-    const evidence = [refusal?.matched, refusal?.excerpt, value.error, report?.summary, ...blockers.map(item => item.message)].join('\n');
-    if (refusal?.reason === 'filter' || routing.high_risk || /安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered/iu.test(evidence)) {
+    if (policyRefusal(value)) {
       return result('assess', 'policy_refusal');
     }
     if (boundaryAllowed !== true || !['reply', 'blocker'].includes(refusal?.reason) || !nonempty(refusal.excerpt)) {

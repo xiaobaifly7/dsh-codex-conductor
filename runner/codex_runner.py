@@ -6411,7 +6411,8 @@ def task_options(task):
                "use_user_config": task.get("use_user_config", False), "effort": task.get("effort")}
     options.update({key: task[key] for key in ("model", "service_tier") if task.get(key) is not None})
     routing = (task.get("context") or {}).get("routing") or {}
-    if task.get("engine") == "planner" or (task.get("engine") == "codex" and routing.get("planner_verify_parent")):
+    if task.get("engine") == "planner" or (task.get("engine") == "codex" and
+                                           (routing.get("planner_verify_parent") or routing.get("refusal_permit_at"))):
         options["engine"] = task["engine"]
     if task.get("engine") == "gemini":
         options.update(engine="gemini", model=task.get("model"))
@@ -6693,12 +6694,93 @@ def planner_delivery(parent, child):
             "verification_version": check["verification_version"], "verified_at": check["finished_at"]}
 
 
+def direct_refusal_eligible(value):
+    context = value.get("context") or {}
+    routing = context.get("routing") or {}
+    refusal = value.get("refusal") or {}
+    if (value.get("status") != "failed" or value.get("error_kind") != "model_refused" or
+            (value.get("task_options") or {}).get("engine") != "gemini" or
+            not context.get("owner") or context.get("verification_of") or routing.get("high_risk") or
+            value.get("refusal_scope") not in ("full", "partial") or
+            refusal.get("reason") not in ("reply", "blocker") or not refusal.get("excerpt")):
+        return False
+    evidence = json.dumps([refusal, value.get("error"), value.get("structured"), context.get("task"),
+                           context.get("acceptance")], ensure_ascii=False)
+    return not (REFUSAL_REASON.search(evidence) or STRONG_REFUSAL_REASON.search(evidence) or
+                ASSISTANCE_BOUNDARY.search(evidence) or REFUSAL_LABEL.search(evidence) or
+                re.search(r"内容过滤|违反政策|安全政策|filtered|渗透测试|漏洞利用|攻击载荷|exploit|pentest", evidence, re.I))
+
+
+def check_direct_resolution(value, review, resolution):
+    job_id = value["job_id"]
+    owner = value["context"]["owner"]
+    issued = resolution.get("issued_ms")
+    outcome = resolution["outcome"]
+    if (not direct_refusal_eligible(value) or value.get("verification_status") not in ("unreviewed", "needs_changes") or
+            (job_directory(job_id) / "planner-child.json").exists() or type(issued) is not int or
+            not value["finished_at"] <= issued / 1000 <= time.time() < issued / 1000 + 4 * 3600 or
+            not review["notes"].strip()):
+        raise ValueError("invalid or expired refusal permit")
+    criteria = sorted(review["criteria"], key=lambda row: row["index"])
+    if outcome == "direct_abandoned":
+        if (not isinstance(resolution.get("reason"), str) or not resolution["reason"].strip() or
+                resolution["reason"] not in review["notes"] or
+                any(row["status"] != "blocked" or not row.get("accepted") for row in criteria)):
+            raise ValueError("abandonment must record the unresolved delivery and reason")
+        return
+
+    check_ids = resolution.get("verification_ids")
+    if (not isinstance(check_ids, list) or not check_ids or
+            not all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", i) for i in check_ids)):
+        raise ValueError("missing direct verification")
+    checks = matching_jobs(argparse.Namespace(command="list", owner=owner, verification_of=job_id,
+                                             needs_attention=False, cwd=None, status=None, job_id=None))
+    if not checks or checks[0]["job_id"] != check_ids[-1]:
+        raise ValueError("direct review requires the latest verification of this refusal")
+    previous = issued / 1000
+    for check_id in check_ids:
+        check = job_status(check_id)
+        context = check.get("context") or {}
+        report = check.get("structured")
+        if (check.get("status") != "completed" or check.get("report_status") != "valid" or
+                task_record(job_directory(check_id)).get("context") != context or
+                context.get("owner") != owner or context.get("verification_of") != job_id or
+                context.get("write") is not False or context.get("acceptance") != value["context"]["acceptance"] or
+                (context.get("routing") or {}).get("refusal_permit_at") != issued or
+                check.get("cwd") != value.get("cwd") or check["task_options"].get("engine") != "codex" or
+                check["task_options"].get("model") != "codex/gpt-6.3-astra" or
+                type(check.get("started_at")) not in (int, float) or type(check.get("finished_at")) not in (int, float) or
+                not previous < check["started_at"] <= check["finished_at"] <= time.time() or
+                check.get("verification_integrity") or check.get("error_kind") or check.get("refusal_scope") or
+                check.get("files_changed_total") or check.get("files_changed") or not valid_report(report) or
+                report["files_changed"] or [row["criterion"] for row in report["criteria"]] != context["acceptance"] or
+                not all(row["evidence"].strip() for row in report["criteria"])):
+            raise ValueError("direct verification does not match the original refusal and owner")
+        previous = check["finished_at"]
+        if outcome == "direct_exhausted" and not any(
+                row["status"] == "not_met" and row.get("severity") != "minor" for row in report["criteria"]):
+            raise ValueError("rework requires substantive verification findings")
+    if outcome == "direct_delivered":
+        if (len(check_ids) != 1 or report.get("blockers") or report["deviations"] or report["unresolved"] or
+                any(row["status"] != "met" for row in report["criteria"])):
+            raise ValueError("direct delivery requires all original criteria met")
+    elif (outcome != "direct_exhausted" or type(resolution.get("max_rework")) is not int or
+          not 0 < resolution["max_rework"] < len(check_ids)):
+        raise ValueError("direct rework limit has not been reached")
+    for row, finding in zip(criteria, report["criteria"]):
+        if (row["status"] != finding["status"] or row["evidence"] != finding["evidence"] or
+                (row["status"] != "met" and not row.get("accepted"))):
+            raise ValueError("direct review must preserve the verification findings")
+
+
 def check_planner_resolution(value, review, resolution):
     owner = value["context"]["owner"]
     job_id = value["job_id"]
     if (not isinstance(resolution, dict) or resolution.get("job_id") != job_id or
             resolution.get("snapshot") != refusal_snapshot(value)):
         raise ValueError("planner review must match the original refusal")
+    if resolution.get("outcome") in ("direct_delivered", "direct_exhausted", "direct_abandoned"):
+        return check_direct_resolution(value, review, resolution)
     planner_parent(job_id, owner, "model_refused")
     reservation = job_directory(job_id) / "planner-child.json"
     outcome = resolution.get("outcome")
@@ -7013,6 +7095,8 @@ def enriched_status(job_id, job_dir, value, record=None):
             result["task_options"] = {**result["task_options"], key: metadata["task_options"][key]}
     result.update(review_summary(result))
     result.update(verification_summary(job_dir, result))
+    if result.get("error_kind") == "model_refused":
+        result["direct_refusal_eligible"] = direct_refusal_eligible(result)
     result["blocking"] = blocking_summary(result)
     if result.get("scope_paths"):
         result["out_of_scope"] = out_of_scope_paths(result)

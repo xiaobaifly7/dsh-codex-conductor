@@ -231,7 +231,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     tools: {
       register: (def) => { tools.set(def.name, def); return () => tools.delete(def.name); },
       get: name => tools.get(name),
-      guard: () => () => {},
+      guard(fn) { if (planner) planner.guard = fn; return () => {}; },
     },
     on(name, handler) {
       if (planner && name === 'tools/execute') execute = handler;
@@ -247,6 +247,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     logger: { info: () => {}, warn: () => {} },
     get: (name) => {
       if (name === 'agents' && planner) return new Map([[sessionId, exec.agent]]);
+      if (name === 'systemPrompt' && planner) return { section: section => { planner.prompt = section.text; } };
       if (name === 'plannerFallbackPolicy') return planner?.policy;
       if (name === 'sessions') return new Map([[sessionId, { header: { id: sessionId, cwd: repo } }]]);
       return undefined;
@@ -271,7 +272,8 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       reviewEvidenceGuard: 'off',
       convergenceGuard: false,
       historicalGapReview: false,
-      ...(planner ? { plannerFallback: planner.mode ?? 'guarded', gemini: { command: 'C:/fixture/agy.exe' },
+      ...(planner ? { plannerFallback: planner.mode ?? 'guarded', maxReworkRounds: planner.rounds ?? 3,
+        gemini: { command: 'C:/fixture/agy.exe' },
         verifyEngine: 'codex', verifyModel: 'codex/gpt-6.3-astra' } : {}),
     }, runner);
   } finally {
@@ -341,9 +343,145 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   };
 }
 
+function permitHarness(t, name, { write = true, mode, policy } = {}) {
+  const fixture = createTempRepo(`direct-${name}`);
+  const log = [userEvent('核对文案')];
+  const planner = { closures: 0, rounds: 1, mode, policy: policy ?? {
+    trustedTools: new Map([['update_goal', () => {}]]), authorize: () => ({ allowed: true, version: 'test' }),
+  } };
+  const job_id = 'refused-direct';
+  const owner = 'session-1122aa33-direct';
+  const create = () => {
+    const host = createPluginHarness({ ...fixture, sessionId: owner, log, perJob: false, planner });
+    t.after(host.dispose);
+    return host;
+  };
+  let h = create();
+  const parent = { job_id, cwd: fixture.repo, scope: ['src'], log_dir: '/jobs/parent',
+    context: { owner, write, task: '核对文案', acceptance: ['文案已核对'] },
+    task_options: { engine: 'gemini' }, sandbox: write ? 'workspace-write' : 'read-only', status: 'failed',
+    execution_status: 'failed', error_kind: 'model_refused', refusal_scope: 'full', direct_refusal_eligible: true,
+    refusal: { reason: 'reply', excerpt: '无法核对这份文案' }, files_changed: [], files_changed_total: 0,
+    started_at: Date.now() / 1000 - 1, finished_at: Date.now() / 1000, verification_status: 'unreviewed' };
+  h.jobs.set(job_id, parent);
+  const call = (tool, args) => h.tools.get(tool).execute(args, h.exec);
+  const status = (id = job_id) => call('codex_status', { job_id: id, wait_seconds: 0 });
+  const tool = () => ({ ...h.exec, name: 'write', arguments: { path: path.join(fixture.repo, 'src/a.txt') } });
+  const verify = async (mark = 'met', severity) => {
+    const started = await call('codex_verify', { job_id, wait_seconds: 0 });
+    const check = h.jobs.get(started.job_id);
+    assert.equal(check.context.verification_of, job_id);
+    assert.equal(check.cwd, parent.cwd);
+    assert.match(check.context.task, /Gemini 拒答.*scope/);
+    assert.deepEqual(check.context.acceptance, parent.context.acceptance);
+    Object.assign(check, { status: 'completed', execution_status: 'completed', report_status: 'valid',
+      task_options: { engine: 'codex', model: 'codex/gpt-6.3-astra' }, finished_at: check.started_at + 0.1,
+      structured: { ...check.report, criteria: [{ criterion: '文案已核对', evidence: '文案第 1 行', status: mark,
+        ...(severity ? { severity } : {}) }] } });
+    delete check.report;
+    return check;
+  };
+  return { ...fixture, parent, planner, status, verify, call, log,
+    guard: () => planner.guard(tool()), prompt: () => planner.prompt({ scope: h.exec.agent }),
+    execute: () => h.execute(tool(), async () => ({ success: true })),
+    complete() {
+      log.push({ type: 'tool/call', time: Date.now(), data: { name: 'codex_run' } });
+      return h.execute({ ...h.exec, name: 'update_goal', arguments: { action: 'complete' } }, async () => ({ success: true }));
+    },
+    reload() { h.dispose(); h = create(); h.jobs.set(job_id, parent); },
+    get host() { return h; } };
+}
+
+test('direct permit survives reload for a read-only refusal, requires the report and ends on Astra met', async t => {
+  const h = permitHarness(t, 'report', { write: false });
+  assert.ok(h.guard());
+  const receipt = await h.status();
+  assert.match(receipt.next, /临时许可.*交付报告.*codex_verify/);
+  assert.doesNotMatch(receipt.next, /本人确认|原样重派/);
+  assert.equal(h.guard(), undefined);
+  assert.equal((await h.execute()).success, true);
+  assert.ok(h.planner.guard({ agent: { ...h.host.exec.agent, id: 'other' }, name: 'write', arguments: {} }));
+  assert.ok(h.planner.guard({ ...h.host.exec, parent: {}, name: 'write', arguments: {} }));
+  assert.match(h.prompt(), /Gemini 拒答.*原任务书/);
+  assert.equal(existsSync(path.join(h.stateDir, 'direct-sessions.json')), false);
+  h.reload();
+  assert.equal(h.guard(), undefined);
+  await assert.rejects(h.verify(), /交付报告/);
+  writeFileSync(path.join(h.stateDir, `refusal-${h.parent.job_id}.md`), '检查结果');
+  const check = await h.verify();
+  assert.match((await h.status(check.job_id)).next, /自动结案/);
+  assert.equal(h.parent.verification_status, 'accepted_deviations');
+  assert.equal(h.parent.verification.planner_resolution.outcome, 'direct_delivered');
+  assert.equal(h.parent.verification.criteria[0].status, 'met');
+  assert.ok(h.guard());
+  assert.equal((await h.execute()).isError, true);
+  assert.equal((await h.complete()).success, true);
+  await h.status(check.job_id);
+  assert.equal(h.planner.closures, 1);
+});
+
+test('direct permit for a partial writer without a slot counts substantive checks once up to the rework limit', async t => {
+  const h = permitHarness(t, 'writer');
+  h.parent.refusal_scope = 'partial';
+  h.parent.context.routing = { planner_authorized: false, required_writes: ['src/a.txt'] };
+  assert.match((await h.status()).next, /临时许可/);
+  for (const [status, severity] of [['blocked'], ['not_met', 'minor']]) {
+    const check = await h.verify(status, severity);
+    assert.match((await h.status(check.job_id)).next, /依据不足/);
+  }
+  const first = await h.verify('not_met', 'substantive');
+  for (let i = 0; i < 2; i++) assert.match((await h.status(first.job_id)).next, /第 1\/1 轮返工/);
+  assert.equal(h.guard(), undefined);
+  const last = await h.verify('not_met');
+  const result = await h.status(last.job_id);
+  assert.match(result.next, /偏差结案.*src\/a.txt.*文案已核对.*文案第 1 行.*返工/);
+  assert.deepEqual(h.parent.verification.planner_resolution.verification_ids, [first.job_id, last.job_id]);
+  assert.match((await h.complete()).content[0].text, /偏差结案/);
+  assert.ok(h.guard());
+});
+
+test('direct permit requires explicit abandonment and reports the reason', async t => {
+  const h = permitHarness(t, 'abandoned');
+  await h.status();
+  const args = { job_id: h.parent.job_id, status: 'accepted_deviations',
+    criteria: [{ index: 1, status: 'blocked', evidence: '缺原稿' }] };
+  await assert.rejects(h.call('codex_review', args), /放弃/);
+  assert.match((await h.call('codex_review', { ...args, notes: '放弃：缺原稿' })).next, /偏差结案.*缺原稿/);
+  assert.ok(h.guard());
+});
+
+for (const scenario of ['filtered', 'high-risk', 'policy', 'old', 'stopped', 'pre-stopped', 'closed', 'expired', 'handover', 'off', 'observe', 'veto']) {
+  test(`direct permit stays closed after ${scenario}`, async t => {
+    const h = permitHarness(t, scenario, { mode: ['off', 'observe'].includes(scenario) ? scenario : 'guarded',
+      policy: scenario === 'veto' ? { authorize: () => ({ allowed: false }) } : undefined });
+    if (scenario === 'filtered') h.parent.refusal_scope = 'filtered';
+    if (scenario === 'policy') h.parent.refusal.excerpt = '内容过滤';
+    if (scenario === 'high-risk') h.parent.context.routing = { high_risk: true };
+    if (scenario === 'old') h.parent.finished_at -= 100;
+    if (['expired', 'closed', 'handover', 'stopped'].includes(scenario)) {
+      await h.status();
+      assert.equal(h.guard(), undefined);
+    }
+    if (scenario === 'stopped' || scenario === 'pre-stopped') {
+      h.log.push({ type: 'turn/end', time: Date.now() + 1000, data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+    }
+    if (scenario === 'closed') h.parent.verification_status = 'verified';
+    if (scenario === 'expired') t.mock.method(Date, 'now', () => (h.parent.finished_at + 14401) * 1000);
+    if (scenario === 'handover') {
+      const { createAliases } = await import('./handover.mjs');
+      writeFileSync(createAliases(h.stateDir).file, JSON.stringify({ links: { successor: { from: h.parent.context.owner } } }));
+    }
+    const receipt = await h.status();
+    if (scenario === 'expired') assert.match(receipt.next, /已到期/);
+    if (scenario === 'pre-stopped') assert.equal(existsSync(path.join(h.stateDir, 'refusal-permits.json')), false);
+    assert.ok(h.guard(), scenario);
+    await assert.rejects(h.call('codex_verify', { job_id: h.parent.job_id }), /拒绝/);
+  });
+}
+
 for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-after-start', 'evidence', 'invalid',
   'auto-resume', 'goal-round', 'legacy-resume', 'auto-handover-resume', 'revoke-policy', 'withdraw-inbox',
-  'empty-changes', 'failed-check', 'failed-child', 'stopped-closeout', 'no-policy',
+  'empty-changes', 'failed-check', 'failed-child', 'stopped-closeout', 'no-policy', 'direct-slot',
   'repair-after-off', 'declined', 'unapproved', 'interrupted', 'after-merge', 'no-record', 'no-product', 'restart']) {
   test(`plannerFallback ${scenario} confines the child to the authorized intent and checkout`, async t => {
     const fixture = createTempRepo(`planner-${scenario}`);
@@ -411,6 +549,8 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       files_changed: [], files_changed_total: 0, scope: ['src'], scope_paths: [path.join(parent.cwd, 'src')],
       diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
     delete parent.report;
+    if (['direct-slot', 'no-policy'].includes(scenario)) parent.direct_refusal_eligible = true;
+    if (scenario === 'direct-slot') parent.context.routing.planner_authorized = false;
     if (scenario === 'no-product') Object.assign(parent, { status: 'completed', execution_status: 'completed',
       error_kind: undefined, refusal_scope: undefined, refusal: undefined, report_status: 'valid',
       structured: { summary: '文案未交付', files_changed: [], deviations: [], unresolved: [],
@@ -440,8 +580,17 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       assert.match((await complete(h)).content[0].text, /拒答未补成、已按偏差结案/);
     };
     const initial = await status(job_id);
+    if (scenario === 'direct-slot') {
+      assert.match(initial.next, /临时许可/);
+      assert.equal(planner.guard({ ...h.exec, name: 'write', arguments: {} }), undefined);
+      assert.ok(Object.values(h.readJobWorktrees().slots).flat().some(slot => slot.job_id === job_id));
+      await assert.rejects(run('codex_planner_fallback', { action: 'inspect', job_id }), /缺少原会话授权/);
+      assert.equal(attempts, 0);
+      return;
+    }
     if (scenario === 'no-policy') {
       assert.match(initial.next, /codex_planner_fallback\(action="inspect"\)/);
+      assert.ok(planner.guard({ ...h.exec, name: 'write', arguments: {} }));
       assert.notEqual(initial.verification_status, 'accepted_deviations');
       assert.equal(planner.closures, 0);
       assert.equal(attempts, 0);

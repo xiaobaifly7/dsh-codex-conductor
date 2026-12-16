@@ -217,7 +217,8 @@ export function plannerFallbackNotice(decision) {
 export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false, verifyPaused = false, plannerFallback } = {}) {
   const resolution = value.verification?.planner_resolution;
   if (resolution && value.verification_status === 'accepted_deviations') {
-    return resolution.outcome === 'delivered' ? value.verification.notes : `请向用户如实汇报：${value.verification.notes}`;
+    return ['delivered', 'direct_delivered'].includes(resolution.outcome)
+      ? value.verification.notes : `请向用户如实汇报：${value.verification.notes}`;
   }
   const blocking = blockingState(value);
   if (blocking.next_action === 'done' && reportOnly(value)) {

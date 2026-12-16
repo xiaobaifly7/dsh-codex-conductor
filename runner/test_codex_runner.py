@@ -9616,6 +9616,90 @@ class RunnerTests(unittest.TestCase):
             self.started_jobs.add(Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / receipt["job_id"])
         return receipt
 
+    def direct_refusal_fixture(self, *, write=False, outcome="direct_delivered"):
+        import codex_runner as runner
+
+        issued = int(time.time() * 1000) - 20000
+        source = {**self.sample_context(), "write": write}
+        result = dict(status="failed", error_kind="model_refused", refusal_scope="partial" if write else "full",
+                      refusal={"reason": "reply", "excerpt": "无法完成文案"}, finished_at=issued / 1000 - 1)
+        self.stored_job("refused", result, engine="gemini", context=source)
+        job = self.control("status", "refused")
+        self.assertTrue(job["direct_refusal_eligible"])
+        resolution = dict(job_id="refused", snapshot=runner.refusal_snapshot(job), outcome=outcome, issued_ms=issued)
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="核对文案")
+
+        def add_check(name, at=1, mark="met", **overrides):
+            context = {**source, "write": False, "verification_of": "refused", "routing": {"refusal_permit_at": issued}}
+            context.update(overrides)
+            report = self.sample_report(criteria=[dict(criterion="Criterion one", status=mark, evidence="checked")])
+            self.stored_job(name, dict(status="completed", structured=report, started_at=issued / 1000 + at,
+                                       finished_at=issued / 1000 + at + 0.5), context=context,
+                            engine="codex", model="codex/gpt-6.3-astra")
+            resolution["verification_ids"] = [name]
+
+        def submit():
+            return self.submit_review("refused", self.signed_request("review", review), source["owner"])
+
+        return review, add_check, submit
+
+    def test_direct_refusal_requires_an_owned_post_permit_check_of_every_original_criterion(self):
+        review, add_check, submit = self.direct_refusal_fixture()
+        review["criteria"][0]["evidence"] = "checked"
+        for name, fields in (("wrong-parent", {"verification_of": "another"}), ("wrong-owner", {"owner": "elsewhere"}),
+                             ("early", {"at": 0}), ("writer", {"write": True}), ("bad", {"mark": "not_met"}),
+                             ("unrelated", {"acceptance": ["other"]}), ("unbound", {"routing": {}})):
+            with self.subTest(name=name):
+                add_check(name, **fields)
+                self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        add_check("stale")
+        add_check("check", at=4)
+        self.assertEqual(self.submit_review("refused", review, "owner-a").get("error_kind"), "bad_arguments")
+        review["planner_resolution"]["verification_ids"] = ["stale"]
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        review["planner_resolution"]["verification_ids"] = ["check"]
+        review["criteria"][0]["evidence"] = "invented"
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        review["criteria"][0]["evidence"] = "checked"
+        result = submit()
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+        self.assertEqual(result["verification"]["planner_resolution"], review["planner_resolution"])
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+
+    def test_direct_refusal_requires_distinct_failed_rounds_before_exhaustion(self):
+        review, add_check, submit = self.direct_refusal_fixture(write=True, outcome="direct_exhausted")
+        review["criteria"] = [dict(index=1, status="not_met", evidence="checked", accepted="仍未交付")]
+        resolution = review["planner_resolution"]
+        resolution["max_rework"] = 1
+        add_check("first", mark="not_met")
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        resolution["verification_ids"] = ["first", "first"]
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        add_check("second", at=3, mark="not_met")
+        resolution["verification_ids"] = ["first", "second"]
+        result = submit()
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+
+    def test_direct_refusal_abandonment_and_expiry_preserve_the_failure_record(self):
+        review, _, submit = self.direct_refusal_fixture(outcome="direct_abandoned")
+        resolution = review["planner_resolution"]
+        resolution["reason"] = "缺原稿"
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        review.update(notes="缺原稿", criteria=[dict(index=1, status="blocked", evidence="缺原稿", accepted="未交付")])
+        issued = resolution["issued_ms"]
+        resolution["issued_ms"] -= 4 * 3600000
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        resolution["issued_ms"] = issued
+        result = submit()
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+
+    def test_direct_refusal_never_grants_a_filtered_or_policy_job(self):
+        for name, scope, excerpt in (("filtered", "filtered", "无法完成"), ("policy", "partial", "安全策略")):
+            self.stored_job(name, dict(status="failed", error_kind="model_refused", refusal_scope=scope,
+                                       refusal={"reason": "reply", "excerpt": excerpt}),
+                            engine="gemini", context=self.sample_context())
+            self.assertFalse(self.control("status", name)["direct_refusal_eligible"])
+
     def test_planner_gap_closes_refusal_once_with_a_signed_blocked_review(self):
         import codex_runner as runner
 
