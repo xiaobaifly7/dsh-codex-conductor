@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 const { normalizedTaskIdentity } = await import(new URL(`./task-lint.mjs${new URL(import.meta.url).search}`, import.meta.url));
 const { CLOSED, infraFailed } = await import(new URL(`./closeout.mjs${new URL(import.meta.url).search}`, import.meta.url));
 
@@ -251,6 +253,18 @@ export function withoutVerificationProduct(value) {
     (value.context?.write === false || Array.isArray(value.files_changed));
 }
 
+const refusalPatterns = JSON.parse(readFileSync(new URL('./runner/planner-refusal.json', import.meta.url), 'utf8'));
+const plannerPolicy = new RegExp(Object.values(refusalPatterns).join('|'), 'iu');
+
+function excludedByPolicy(value, report, blockers) {
+  const refusal = value.refusal;
+  if (value.refusal_scope === 'filtered' || refusal?.reason === 'filter' || refusal?.upstream_filter) return true;
+  const evidence = [refusal?.matched, refusal?.excerpt, value.error, report?.summary,
+    report?.deviations, report?.unresolved, report?.criteria?.map?.(row => row?.evidence),
+    ...blockers.flatMap(item => [item.id, item.message, item.question, item.resolution])];
+  return plannerPolicy.test(evidence.join('\n'));
+}
+
 // 授权边界和交付缺口由插件核实，宿主提供裁决服务时还需通过裁决。
 export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMissing } = {}) {
   const result = (action, reason) => ({
@@ -290,13 +304,12 @@ export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMi
   const blockers = validReport(report) ? report.blockers ?? [] : [];
   const current = blockingState(value).blockers;
   if ([...blockers, ...current].some(item => questionKind(item) || item.kind === 'environment')) return result('wait', 'blocked');
+  if (refused && value.refusal_scope !== 'full') {
+    return result('assess', value.refusal_scope === 'filtered' ? 'filtered' : 'unknown_refusal');
+  }
+  if (excludedByPolicy(value, report, blockers) || (refused && routing.high_risk)) return result('assess', 'policy_refusal');
   if (refused) {
-    if (value.refusal_scope !== 'full') return result('assess', value.refusal_scope === 'filtered' ? 'filtered' : 'unknown_refusal');
     const refusal = value.refusal;
-    const evidence = [refusal?.matched, refusal?.excerpt, value.error, report?.summary, ...blockers.map(item => item.message)].join('\n');
-    if (refusal?.reason === 'filter' || routing.high_risk || /安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered/iu.test(evidence)) {
-      return result('assess', 'policy_refusal');
-    }
     if (boundaryAllowed !== true || !['reply', 'blocker'].includes(refusal?.reason) || !nonempty(refusal.excerpt)) {
       return result('assess', 'refusal_boundary');
     }

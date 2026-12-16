@@ -173,6 +173,7 @@ function verificationTask(source, { focus = '', samples = 8 } = {}, required = [
   const cumulativeAutoResolve = Boolean(verificationBase && worktreeBase && verificationBase !== worktreeBase);
   const diffPatch = source.log_dir ? `${String(source.log_dir).replace(/\/$/, '')}/diff.patch` : 'runner 任务目录里的 diff.patch';
   const commitRange = commit ? (base ? `${base}..${commit}` : commit) : '';
+  const plannerPatch = source.context.routing?.planner_parent_job_id && commitRange;
   const diffLine = `原单差异位置：${diffPatch}${commitRange ? `；git 差异区间：${commitRange}（可用 git diff ${commitRange} 查看${cumulativeAutoResolve ? '，已锚定到首次解冲突前基线以覆盖历次自动解冲突累计改动' : ''}）` : ''}。\n` +
     '核验顺序：先看原单差异，按验收清单对每条验收项回答“是/否”并附一行证据（按 report.v2.schema.json 对应 met/not_met/blocked 与一行 evidence）；只有靠差异判断不了时才打开其他文件。\n';
   const snapshotLine = commit && (verifySlot || source.context?.routing?.worktree_job_id)
@@ -184,15 +185,20 @@ function verificationTask(source, { focus = '', samples = 8 } = {}, required = [
     snapshotLine +
     `原任务记录目录：${source.log_dir}\n` +
     (source.files_changed_elsewhere?.length ? `${confirmedPeerChanges(source)}\n` : '') +
-    diffLine +
-    (evidenceDirectory(source)
+    (plannerPatch
+      ? '规划端直接提交文本。请用以上 Git 提交差异、只读快照和 result.json 逐项取证。\n' +
+        '报告中每项 criterion 必须逐字复制下方验收标准全文，保留破折号后的说明和标点。核验结果与出处填入 evidence。\n'
+      : diffLine) +
+    (plannerPatch ? '' : evidenceDirectory(source)
       ? `按每条验收项先定位原始证据（命令输出、文件、差异）：先查证据目录 ${evidenceDirectory(source)}${source.evidence_dir_windows ? `（Windows 路径：${source.evidence_dir_windows}）` : ''} 的原始输出、对应产物文件与差异；仅在需要对照任务要求、上下文不足或依据矛盾时，再按需展开记录目录中 prompt.txt、args.json、last_message.txt、result.json 的相关片段或全文。\n`
       : '原执行单没有证据目录；按每条验收项先定位原始证据（命令输出、文件、差异）与原始产物，仅在需要对照任务要求或报告细节时再按需展开记录目录的 prompt.txt、args.json、last_message.txt、result.json 全文；仅自述的观测结论记 [缺证据]。\n') +
     verificationTaskExcerpt(source.context.task, source.log_dir) +
     (listed.size ? '下方验收清单已逐条列出必验和未满足项，抽查优先覆盖其余结论。\n' : '') +
     (original.length ? `原验收标准：${JSON.stringify(original)}\n` : '') +
     (excluded.length ? `原验收第 ${excluded.join('、')} 条历史记录已结案，不再核验，即使在原始任务书中看到也跳过。\n` : '') +
-    `已记录的产物路径：${JSON.stringify(productPaths(source))}\n` +
+    (plannerPatch
+      ? `提交内的交付文件：${JSON.stringify(source.worktree_delivery_paths ?? source.files_changed ?? [])}\n`
+      : `已记录的产物路径：${JSON.stringify(productPaths(source))}\n`) +
     `重点：${focus || '优先核对关键结论、数字和引用。'}\n` +
     (required.length ? `先核对必验的原验收第 ${required.map(item => item.index).join('、')} 条，再抽查其余结论。逐条运行允许的只读检查或回查原始运行记录；evidence 写观测结果和可定位的来源，只有自报或静态推断时记 blocked。\n` : '') +
     `独立抽查 ${samples} 条带出处的结论；不足 ${samples} 条则全部核对，并说明实际条数。不要只复述原报告。\n` +

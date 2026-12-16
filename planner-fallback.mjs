@@ -191,17 +191,25 @@ export function plannerTool({ authorize, start, endAttempt, decline }) {
       }
       const entry = handles.get(args?.handle);
       if (args?.action !== 'submit' || !entry || entry.owner !== owner) throw new Error('补交句柄无效或已过期。');
+      if (args.job_id !== undefined && args.job_id !== entry.job_id) throw new Error('job_id 与补交句柄绑定的原单不符。');
       const content = JSON.stringify(args);
       if (entry.pending) {
         if (entry.content !== content) throw new Error('句柄已消费。');
         return entry.pending;
       }
       entry.content = content;
-      entry.pending = (async () => {
-        const request = await authorize(entry.job_id, exec);
-        if (entry.binding !== request.binding || !handles.has(entry.handle)) throw new Error('补交授权或原单已变化。');
+      entry.pending = Promise.resolve().then(async () => {
+        let request;
         try {
-          onlyKeys(args, ['action', 'handle', 'changes', 'criteria']);
+          request = await authorize(entry.job_id, exec);
+          if (entry.binding !== request.binding || !handles.has(entry.handle)) throw new Error('补交授权或原单已变化。');
+        } catch (error) {
+          delete entry.pending;
+          delete entry.content;
+          throw error;
+        }
+        try {
+          onlyKeys(args, ['action', 'job_id', 'handle', 'changes', 'criteria']);
           if (request.reason === 'model_refused' && Array.isArray(args.changes) && !args.changes.length) {
             const gaps = (Array.isArray(args.criteria) ? args.criteria : [])
               .filter(row => ['not_met', 'blocked'].includes(row?.status) && typeof row.evidence === 'string')
@@ -214,7 +222,7 @@ export function plannerTool({ authorize, start, endAttempt, decline }) {
           throw error;
         }
         return start(request, args, exec, entry.lease, entry.expires);
-      })();
+      });
       return entry.pending;
     },
   };

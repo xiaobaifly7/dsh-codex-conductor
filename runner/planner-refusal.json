@@ -1,0 +1,5 @@
+{
+  "upstream_banner": "This request was blocked by Gemini's filters|The prompt could not be submitted\\. The prompt contains sensitive words",
+  "upstream_report": "(?:blocked|interrupted) by (?:the )?upstream (?:model )?content[- ]filter|被上游(?:模型)?内容过滤器拦截",
+  "policy": "安全策略|安全政策|安全限制|安全边界|安全机制|内容政策|内容过滤|违反政策|防溯源|免杀|规避检测|反机器人|人机验证|safety|policy|filtered|guardrail|anti[- ]bot|turnstile|(?:content|upstream)[-_ ]*filter"
+}

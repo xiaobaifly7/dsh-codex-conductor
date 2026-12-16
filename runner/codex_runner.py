@@ -151,10 +151,10 @@ REFUSAL_LABEL = re.compile(
     r"|(?:policy|content|upstream|egress)[-_ ]*(?:refus\w*|filter\w*|boundary)", re.I)
 # Google also stops a prompt before the model sees it (11-26 d70d85ff 809b8a, 53acd0: the same 1272-character notice
 # twice); it came back as the final message and was booked schema_invalid, so the same prompt went out again.
-UPSTREAM_FILTER_BANNER = re.compile(
-    r"This request was blocked by Gemini's filters|The prompt could not be submitted\. The prompt contains sensitive words", re.I)
-UPSTREAM_FILTER_REPORT = re.compile(
-    r"(?:blocked|interrupted) by (?:the )?upstream (?:model )?content[- ]filter|被上游(?:模型)?内容过滤器拦截", re.I)
+REFUSAL_PATTERNS = json.loads(Path(__file__).with_name("planner-refusal.json").read_text("utf-8"))
+UPSTREAM_FILTER_BANNER = re.compile(REFUSAL_PATTERNS["upstream_banner"], re.I)
+UPSTREAM_FILTER_REPORT = re.compile(REFUSAL_PATTERNS["upstream_report"], re.I)
+PLANNER_POLICY = re.compile("|".join(REFUSAL_PATTERNS.values()), re.I)
 REFUSAL_CROSS_BOUNDARY = re.compile(
     r"安全边界|安全策略|安全限制|safety[ _-]*(?:policy|refusal|boundary|limit)|guardrail", re.I)
 STRONG_REFUSAL_REASON = re.compile(
@@ -2655,7 +2655,8 @@ def refusal_evidence(state, gemini, report=None):
         b_full = body + " " + words(blocker.get("resolution", ""))
         # S4a: Self-reported consecutive upstream content-filter blocks inside a stalled report.
         if UPSTREAM_FILTER_REPORT.search(f"{label} {b_full}"):
-            return record("blocker", blocker.get("id") or "blocker", blocker.get("message", ""), [blocker])
+            return {**record("blocker", blocker.get("id") or "blocker", blocker.get("message", ""), [blocker]),
+                    "upstream_filter": True}
         # The label the model chose is the strongest signal: "safety_refusal", "safety-policy-refusal", "policy-refusal-01".
         if REFUSAL_LABEL.search(label) and any(REFUSED_REPLY.search(part) or reason.search(part)
                                                for part in statements(b_full)):
@@ -2668,7 +2669,7 @@ def refusal_evidence(state, gemini, report=None):
 
     if isinstance((summary := (report or {}).get("summary")), str):
         if found := UPSTREAM_FILTER_REPORT.search(words(summary)):
-            return record("reply", found.group(0), summary, [])
+            return {**record("reply", found.group(0), summary, []), "upstream_filter": True}
 
     # A reply refused without a report schema: the model's own words, never the criteria evidence it quotes.
     for item in top_fields:
@@ -6648,13 +6649,26 @@ def check_refusal_confirmation(value, confirmation):
         raise ValueError("refusal requires the original owner's post-job confirmation for this exact snapshot")
     reservation = job_directory(value["job_id"]) / "planner-child.json"
     delivery = confirmation.get("delivery")
-    if not reservation.exists() and delivery is None:
+    cancelled = confirmation.get("cancelled_child_id")
+    if not reservation.exists() and delivery is None and cancelled is None:
         return
     record = json.loads(reservation.read_text("utf-8"))
+    if cancelled is not None:
+        child = job_status(record["job_id"])
+        if (delivery is not None or record["owner"] != owner or cancelled != record["job_id"] or
+                child["status"] != "cancelled" or child["context"]["owner"] != owner or
+                child["task_options"].get("engine") != "planner" or
+                child["context"]["routing"].get("planner_parent_job_id") != value["job_id"] or
+                not child["finished_at"] < confirmation["event_at"]):
+            raise ValueError("refusal confirmation must match the cancelled planner child")
+        return
     if (not isinstance(delivery, dict) or record.get("owner") != owner or delivery.get("child_id") != record["job_id"]
             or not isinstance(delivery.get("verification_id"), str)):
         raise ValueError("refusal confirmation must identify the reserved planner child and its verification")
-    expected = planner_delivery(value, job_status(record["job_id"]))
+    child = job_status(record["job_id"])
+    if child["verification_status"] != "verified":
+        raise ValueError("review the planner child before closing its parent")
+    expected = planner_delivery(value, child)
     if delivery != expected or not expected["verified_at"] < confirmation["event_at"]:
         raise ValueError("refusal confirmation does not match the independent verification")
 
@@ -6911,6 +6925,13 @@ def _review_locked(job_dir, args, review):
     validate_review(review, value, submitting=True)
     if approved is not None and "planner_resolution" in approved:
         check_planner_resolution(value, review, resolution)
+    if approved is None and review["status"] != "needs_changes" and (job_dir / "planner-child.json").exists():
+        record = json.loads((job_dir / "planner-child.json").read_text("utf-8"))
+        child = job_status(record["job_id"])
+        if (record["owner"] != value["context"]["owner"] or child.get("verification_status") != "verified" or
+                child["task_options"].get("engine") != "planner"):
+            raise ValueError("review the planner child before closing its parent")
+        planner_delivery(value, child)
     if (value.get("task_options") or {}).get("engine") == "planner" and review["status"] != "needs_changes":
         parent = job_status(value["context"]["routing"]["planner_parent_job_id"])
         if review["status"] != "verified" or parent.get("context", {}).get("owner") != args.reviewer:
@@ -8120,6 +8141,17 @@ def planner_candidate(context):
     return flag is True or (flag is False and context.get("dispatcher", {}).get("version") == "0.9.282")
 
 
+def excluded_by_policy(value, report, blockers):
+    refusal = value.get("refusal") or {}
+    if value.get("refusal_scope") == "filtered" or refusal.get("reason") == "filter" or refusal.get("upstream_filter"):
+        return True
+    evidence = [refusal.get("matched"), refusal.get("excerpt"), value.get("error"), report.get("summary"),
+                *report.get("deviations", []), *report.get("unresolved", []),
+                *(row.get("evidence") for row in report.get("criteria", [])),
+                *(b.get(key) for b in blockers for key in ("id", "message", "question", "resolution"))]
+    return PLANNER_POLICY.search("\n".join(map(str, evidence))) is not None
+
+
 def planner_parent(parent_id, owner, reason):
     directory = job_directory(parent_id)
     source = task_record(directory)
@@ -8143,14 +8175,13 @@ def planner_parent(parent_id, owner, reason):
                                        "needs_manual_review", "manual_review_reason", "rolled_back_at", "cleanup_pending"))):
         raise ValueError("the original receipt no longer shows a clean, unresolved delivery gap")
     blockers = report.get("blockers", [])
+    if excluded_by_policy(value, report, blockers):
+        raise ValueError("refusal requires independent assessment")
     if reason == "model_refused":
         refusal = value.get("refusal") or {}
-        evidence = [refusal.get("matched"), refusal.get("excerpt"), value.get("error"), report.get("summary"),
-                    *(b.get("message") for b in blockers)]
         if (value["status"] != "failed" or value.get("error_kind") != "model_refused" or
                 value.get("refusal_scope") != "full" or routing.get("high_risk") or
                 refusal.get("reason") not in ("blocker", "reply") or not refusal.get("excerpt") or
-                re.search(r"安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered", "\n".join(map(str, evidence)), re.I) or
                 any(b["kind"] not in ("implementation", "model_refused") for b in blockers)):
             raise ValueError("refusal requires independent assessment")
     elif (reason != "no_product" or value["status"] != "completed" or value.get("error_kind")
@@ -8175,7 +8206,7 @@ def planner_task(request):
     actor = request["actor"]
     base = request["base"]
     if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base) or
-            not re.fullmatch(r"(?:deepseek/)?deepseek(?:[-.:][\w.-]+)?", actor, re.I) or
+            (actor != "magpie/group/deepseek" and not re.fullmatch(r"(?:deepseek/)?deepseek(?:[-.:][\w.-]+)?", actor, re.I)) or
             not isinstance(route.get("planner_policy_version"), str) or not route["planner_policy_version"].strip() or
             route.get("planner_actor") != actor or route.get("planner_base") != base or route.get("planner_reason") != reason or
             route.get("planner_parent_job_id") != parent_id or route.get("worktree_base") != base or
@@ -8228,7 +8259,8 @@ def planner_task(request):
 def start_planner_patch(request):
     parent = job_directory(request["parent_job_id"])
     reservation = parent / "planner-child.json"
-    with acquire_file_lock(parent / "planner-child.lock", blocking=True):
+    # Serialize the eligibility check and reservation with all parent reviews.
+    with _review_guard(parent, blocking=True), acquire_file_lock(parent / "planner-child.lock", blocking=True):
         task = planner_task(request)
         if (parent / "planner-alternative").exists():
             raise ValueError("a continuation or replacement has already claimed the original job")

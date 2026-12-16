@@ -38,6 +38,9 @@ test('planner fallback separates full refusals from filtering, partial delivery 
   assert.equal(decide({ refusal_scope: 'filtered' }, allow).action, 'assess');
   assert.equal(decide({ refusal_scope: undefined }, allow).action, 'assess');
   assert.equal(decide({ refusal: { reason: 'reply', excerpt: '触发安全策略' } }, allow).action, 'assess');
+  for (const excerpt of ['因安全边界拒绝', '无法协助防溯源扫描', 'anti-bot challenge']) {
+    assert.equal(decide({ refusal: { reason: 'reply', excerpt } }, allow).reason, 'policy_refusal');
+  }
   assert.equal(decide({ refusal_scope: 'partial' }, allow).action, 'review');
   assert.equal(decide({ worktree_delivery_paths: ['src/csv.js'] }, allow).action, 'review');
   assert.equal(decide({ report: { ...value.report, items_obtained: 1 } }, allow).action, 'review');
@@ -50,6 +53,22 @@ test('planner fallback separates full refusals from filtering, partial delivery 
   assert.equal(observed.action, 'observe');
   assert.doesNotMatch(receipts.plannerFallbackNotice(observed), /codex_planner_fallback/);
   assert.match(receipts.plannerFallbackNotice(decide({}, allow)), /job-123.*codex_planner_fallback/);
+});
+
+test('planner fallback excludes content policy and upstream filtering for both outcomes', () => {
+  const options = { mode: 'guarded', targetMissing: true, boundaryAllowed: true };
+  const classified = { ...fallbackJob(), status: 'failed', error_kind: 'model_refused', refusal_scope: 'full',
+    refusal: { reason: 'blocker', upstream_filter: true, excerpt: '无法继续' } };
+  assert.equal(workflow.plannerFallbackDecision(classified, options).reason, 'policy_refusal');
+  for (const text of ['因内容政策限制，我无法完成该请求。', 'The response was blocked by the upstream content filter.',
+    'The response violates our content policy.', '因安全政策限制，任务未交付']) {
+    const value = fallbackJob();
+    const refused = { ...value, status: 'failed', error_kind: 'model_refused', refusal_scope: 'full',
+      refusal: { reason: 'reply', excerpt: text } };
+    assert.equal(workflow.plannerFallbackDecision(refused, options).reason, 'policy_refusal', text);
+    value.report.summary = text;
+    assert.equal(workflow.plannerFallbackDecision(value, options).reason, 'policy_refusal', text);
+  }
 });
 
 test('planner fallback checks missing targets, evidence, baseline, products and unresolved blockers', () => {
