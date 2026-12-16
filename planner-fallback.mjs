@@ -78,6 +78,10 @@ export function plannerReview(parent, resolution, reason, child) {
   };
   const criteria = acceptance.map((_, i) => ({ index: i + 1, ...result(String(i + 1),
     child?.verification?.criteria?.find(row => row.index === i + 1)?.evidence) }));
+  return preparePlannerReview(parent, resolution, { criteria, notes, deviations, support });
+}
+
+function preparePlannerReview(parent, resolution, { criteria, notes, deviations, support }) {
   const report_rows = flaggedCriteria(parent).filter(row => row.row).map(({ row }) =>
     ({ row, status: 'blocked', evidence: '原拒答报告行与验收清单不匹配', accepted: notes }));
   const prepared = prepareReview({ status: 'accepted_deviations', criteria, notes, report_rows,
@@ -141,14 +145,7 @@ export function permitReview(parent, permit, resolution, report) {
     : `拒答未补成、已按偏差结案。原单 ${parent.job_id}。未交付或尚未核实的文件 ${files.join('、') || '原单未指定必写文件'}。` +
       `未满足验收项 ${gaps.join('、')}。原因 ${reason}。` +
       [...(report?.deviations ?? []), ...(report?.unresolved ?? []), ...(report?.blockers ?? []).map(b => b.message)].join('。');
-  const report_rows = flaggedCriteria(parent).filter(row => row.row).map(({ row }) =>
-    ({ row, status: 'blocked', evidence: '原拒答报告行与验收清单不匹配', accepted: notes }));
-  const prepared = prepareReview({ status: 'accepted_deviations', criteria, notes, report_rows,
-    accepted_deviations: deviations.map(({ kind, index }) => ({ kind, index, evidence: notes })) },
-  { ...parent, support, evidenceLevel: 'independent' });
-  if (prepared.problems.length) throw new Error(prepared.problems.join('。'));
-  prepared.review.planner_resolution = resolution;
-  return prepared;
+  return preparePlannerReview(parent, resolution, { criteria, notes, deviations, support });
 }
 
 export function failedPlannerCheck(parent, child, check) {

@@ -6725,7 +6725,7 @@ def check_direct_resolution(value, review, resolution):
     if outcome == "direct_abandoned":
         if (not isinstance(resolution.get("reason"), str) or not resolution["reason"].strip() or
                 resolution["reason"] not in review["notes"] or
-                any(row["status"] != "blocked" or not row.get("accepted") for row in criteria)):
+                any(row["status"] != "blocked" for row in criteria)):
             raise ValueError("abandonment must record the unresolved delivery and reason")
         return
 
@@ -6764,12 +6764,10 @@ def check_direct_resolution(value, review, resolution):
         if (len(check_ids) != 1 or report.get("blockers") or report["deviations"] or report["unresolved"] or
                 any(row["status"] != "met" for row in report["criteria"])):
             raise ValueError("direct delivery requires all original criteria met")
-    elif (outcome != "direct_exhausted" or type(resolution.get("max_rework")) is not int or
-          not 0 < resolution["max_rework"] < len(check_ids)):
+    elif type(resolution.get("max_rework")) is not int or not 0 < resolution["max_rework"] < len(check_ids):
         raise ValueError("direct rework limit has not been reached")
     for row, finding in zip(criteria, report["criteria"]):
-        if (row["status"] != finding["status"] or row["evidence"] != finding["evidence"] or
-                (row["status"] != "met" and not row.get("accepted"))):
+        if row["status"] != finding["status"] or row["evidence"] != finding["evidence"]:
             raise ValueError("direct review must preserve the verification findings")
 
 
