@@ -791,6 +791,47 @@ test('slot switch: reject absolute write paths into the skipped slot or main che
   }
 });
 
+for (const scenario of ['slot pool ancestor', 'drive-relative path', 'junction followed by .. into the skipped slot']) {
+  test(`slot switch: reject ${scenario}`, async t => {
+    const { fixture, h, invoke, run, parent, cwd, slot, readSlot } = await retainedRun(t, scenario);
+    commitAll(cwd, 'unapproved delivery');
+    const draft = path.join(cwd, 'saved.txt');
+    writeFileSync(draft, 'uncommitted draft\n');
+
+    let root = fixture.wtRoot;
+    let target = root;
+    if (scenario === 'drive-relative path') {
+      const windowsPath = process.platform === 'win32' ? cwd : `C:${cwd.replaceAll('/', '\\')}`;
+      root = windowsPath.replace(':\\', ':');
+      target = `${root}\\saved.txt`;
+    } else if (scenario === 'junction followed by .. into the skipped slot') {
+      const other = path.join(fixture.base, 'other');
+      const sub = path.join(fixture.base, 'real', 'sub');
+      mkdirSync(other);
+      mkdirSync(sub, { recursive: true });
+      nodeFs.symlinkSync(sub, path.join(other, 'via'), 'junction');
+      nodeFs.symlinkSync(cwd, path.join(other, 'draft'), 'junction');
+      root = [other, 'via', '..', 'draft'].join(path.sep);
+      target = `${root}${path.sep}saved.txt`;
+      assert.equal(realpathSync.native(path.resolve(target)), draft);
+    }
+
+    await assert.rejects(invoke('codex_run', {
+      ...run, cwd: fixture.repo, resume: parent.thread_id, fresh: false, scope: [target], writable_roots: [root],
+    }), error => {
+      assert.ok(error.message.includes(`scope（${target}）`), error.message);
+      assert.ok(error.message.includes(`writable_roots（${root}）`), error.message);
+      return true;
+    });
+    assert.deepEqual([...h.jobs.keys()], [parent.job_id]);
+    assert.deepEqual(readSlot(), slot);
+    assert.equal(readFileSync(draft, 'utf8'), 'uncommitted draft\n');
+    const borrowed = Object.values(h.readJobWorktrees().slots).find(s => s.path !== cwd);
+    assert.equal(borrowed.status, 'idle');
+    assert.ok(!borrowed.owner);
+  });
+}
+
 test('slot switch: reject conflicting explicit cwd and resume slots', async t => {
   const { h, invoke, run, parent, cwd, retain } = await retainedRun(t, 'conflict');
   commitAll(cwd, 'unapproved delivery');

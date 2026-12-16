@@ -2860,11 +2860,21 @@ export function findSwitchedSlotEscapes(slot, previousSlot, cwd, args, requested
   const slotReal = resolveRealPath(slot.path);
   const cwdReal = resolveRealPath(cwd);
   const escapes = [];
+  const overlaps = (candidate, root) => within(candidate, root) || within(root, candidate);
   const check = (field, raw) => {
+    // 盘符相对路径在 Windows 和 WSL runner 上的起点不同。
+    if (/^[A-Za-z]:(?![\\/])/.test(raw.trim())) {
+      escapes.push(`${field}（${raw}）`);
+      return;
+    }
     const lex = resolveUnderDir(raw, cwd);
+    // 用本机路径先折叠 .. 再展开 junction，保留 WSL 的 /mnt 路径。
+    const folded = path.resolve(toLocalPath(cwd), toLocalPath(raw).replaceAll('\\', '/'));
+    const lexReal = resolveRealPath(folded);
     const physical = resolvePhysicalFromRealCwd(cwdReal, raw);
-    if (within(lex, slot.path) && within(physical, slotReal)) return;
-    if (field === 'cwd' || roots.some(root => within(lex, root)) || realRoots.some(root => within(physical, root))) {
+    if (within(lex, slot.path) && within(lexReal, slotReal) && within(physical, slotReal)) return;
+    if (field === 'cwd' || roots.some(root => overlaps(lex, root)) ||
+        realRoots.some(root => overlaps(lexReal, root) || overlaps(physical, root))) {
       escapes.push(`${field}（${raw}）`);
     }
   };
