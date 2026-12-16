@@ -8601,7 +8601,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         rejectMainRepoGitWrite(args, convFound.entry.repo, convFound.entry.path, tool);
         const slotExists = rawExistsSync(slot.path);
         const mapped = relocateArgsPaths(args, cwd, originalTask, slot.path, convFound.entry.path);
-        // 仅当不是续接单（无 parent）、槽位物理存在、且显式指定了保留槽位路径（如解冲突 codex_run）且同属本对话时，记录待锁内核验的复用目标；
+        // cwd 也可能来自会话默认目录，重映射前记下规划端显式指定的槽位。
         // 续接单（有 parent）绝不按路径命中复用，必须严格按 owner === parent.worktree_job_id 判定。
         const explicitReuseTarget = !parent && slotExists && REUSABLE_RETAINED_STATUSES.has(slot.status) &&
           slot.conv_branch === convFound.entry.branch
@@ -8612,6 +8612,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           worktree: convFound.entry,
           repo: convFound.entry.repo,
           explicitReuseTarget,
+          requestedSlotId: args.cwd ? slot.slot_id : null,
           parentSlotDeleted: Boolean(parent && !slotExists),
           line: explicitReuseTarget ? `本单对应保留槽位 ${slot.path}（对话分支 ${convFound.entry.branch}）。` : undefined,
         };
@@ -8898,16 +8899,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           droppedIntents,
         });
         resolvedIntentBranch = ensured.branch;
-        if (!reuseSlot && !checkoutExistingBranch) baseCommit = ensured.head;
+        if (!checkoutExistingBranch) baseCommit = ensured.head;
       }
 
       const acq = await acquireJobWorktree({
         repo, root: cfg.worktree.root, convBranch: convEntry.branch,
         ...(baseCommit ? { baseCommit } : {}),
         jobBranch: preferredBranch, existingSlots, reuseSlot, expectedOwner,
+        autoReuse: !continuation && !routing?.auto_resolve && placed.requestedSlotId !== reuseSlot?.slot_id,
         continuationJob: parent && continuation && !routing?.auto_resolve ? (mayDeliver(parent) ? parent : null) : undefined,
         checkoutExistingBranch, deferSync: true, ownerStateDir: stateDirectory ?? '', _logger: ctx.logger,
       });
+      if (!acq.reused_retained) reuseSlot = null;
       if (acq.cross_volume_warning) ctx.logger?.warn?.(`[codex-conductor] ${acq.cross_volume_warning}`);
       const prev = existingSlots.find(s => s.slot_id === acq.slot_id);
       const isNonOrphanRetained = Boolean(reuseSlot && !isOrphanRegisteredSlot(reuseSlot));
@@ -9043,7 +9046,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ? `本单原地复用保留的独立 worktree 槽位 ${acquired.path}（分支 ${acquired.branch}，${targetBranchDesc}）。`
       : `本单在独立 worktree 槽位 ${acquired.path}（分支 ${acquired.branch}，基线 ${acquired.base.slice(0, 8)}，${targetBranchDesc}）执行，完成后自动并回${effectiveIntentBranch ? '目的分支' : '对话分支'}。` +
         (lockAll ? `（scope 命中共享被忽略目录/junction，已与同对话写单串行。）` : '');
-    return { args: nextArgs, cwd: nextCwd, originalTask: nextOriginalTask, routing: nextRouting, slot: finalSlot, worktreeLine: note };
+    const worktreeLine = acquired.retained_warning ? `${acquired.retained_warning}\n${note}` : note;
+    return { args: nextArgs, cwd: nextCwd, originalTask: nextOriginalTask, routing: nextRouting, slot: finalSlot, worktreeLine };
   }
 
   async function bindJobSlot(slot, started) {

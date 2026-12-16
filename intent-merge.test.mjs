@@ -684,6 +684,60 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
   });
 }
 
+for (const scenario of ['different HEAD', 'unreadable HEAD', 'matching HEAD', 'implicit cwd', 'explicit cwd']) {
+  test(`codex_run retained slot: ${scenario}`, async t => {
+    const fixture = createTempRepo(`retained-run-${scenario}`);
+    const quote = '在 src 下生成两份独立报告';
+    const h = createPluginHarness({ ...fixture, sessionId: 'session-fca019ab-retained', log: [userEvent(quote)] });
+    t.after(h.dispose);
+    const invoke = (name, args) => h.tools.get(name).execute(args, h.exec);
+    await invoke('codex_intent', { action: 'open', quote, tag: '生成报告' });
+    const run = { write: true, intent_id: 'I1', task: quote, acceptance: ['报告完整'], scope: ['src'] };
+    const first = await invoke('codex_run', { ...run, cwd: fixture.repo });
+    const parent = h.jobs.get(first.job_id);
+    const { cwd } = parent;
+    writeFileSync(path.join(cwd, 'saved.txt'), 'keep\n');
+    Object.assign(parent, { status: 'completed', execution_status: 'completed', thread_id: `th-${first.job_id}` });
+    await invoke('codex_status', { job_id: first.job_id, wait_seconds: 0 });
+    const readSlot = () => Object.values(h.readJobWorktrees().slots).find(slot => slot.path === cwd);
+    const slot = readSlot();
+    assert.equal(slot.status, 'merge_blocked');
+    assert.equal(git(cwd, 'rev-parse', 'HEAD').trim(), slot.base);
+
+    let head = slot.base;
+    if (scenario === 'unreadable HEAD') {
+      git(cwd, 'symbolic-ref', 'HEAD', 'refs/heads/missing');
+      head = '无法读取';
+    } else if (scenario !== 'matching HEAD') {
+      head = commitAll(cwd, 'unapproved delivery');
+    }
+    let target = { cwd: fixture.repo, resume: parent.thread_id };
+    if (scenario === 'explicit cwd') target = { cwd };
+    if (scenario === 'implicit cwd') {
+      h.exec.agent.session.header.cwd = cwd;
+      target = {};
+    }
+    const second = await invoke('codex_run', { ...run, task: '在 src 下生成第二份报告', ...target });
+    const child = h.jobs.get(second.job_id);
+    const route = child.context.routing;
+    if (scenario === 'matching HEAD' || scenario === 'explicit cwd') {
+      assert.equal(child.cwd, cwd);
+      assert.equal(route.worktree_base, slot.base);
+      assert.equal(route.supersedes_job_id, first.job_id);
+      return;
+    }
+    assert.notEqual(child.cwd, cwd);
+    assert.equal(route.supersedes_job_id, undefined);
+    assert.equal(route.worktree_base, git(fixture.repo, 'rev-parse', slot.intent_branch).trim());
+    assert.deepEqual(readSlot(), slot);
+    assert.equal(readFileSync(path.join(cwd, 'saved.txt'), 'utf8'), 'keep\n');
+    if (scenario === 'unreadable HEAD') assert.equal(git(cwd, 'symbolic-ref', 'HEAD').trim(), 'refs/heads/missing');
+    else assert.equal(git(cwd, 'rev-parse', 'HEAD').trim(), head);
+    const receipt = second.rendered ?? second.next;
+    for (const detail of [cwd, `base=${slot.base}`, `HEAD=${head}`]) assert.ok(receipt.includes(detail), receipt);
+  });
+}
+
 for (const [scenario, description] of Object.entries({
   normal: 'start at the verified parent commit and keep both owners',
   mismatch: 'reject a mismatched parent delivery',
