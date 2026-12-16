@@ -240,11 +240,15 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
       (value.context?.routing?.planner_reason === 'model_refused' && plannerFallback === 'guarded' ? '复核通过后原拒答自动结案。' : '');
   }
   if (value.error_kind === 'model_refused' && value.refusal_scope) {
+    const canFallback = plannerFallback === 'guarded' && value.context?.routing?.planner_authorized !== undefined;
     return failureReceipt(value, `${REFUSAL_LABELS[value.refusal_scope] ?? '模型拒绝'}，未验收`) +
       (value.refusal_scope === 'partial' ? '保留已完成部分和原始逐项结果，另行核对可交付内容。'
-        : value.refusal_scope === 'filtered' ? FILTERED_REFUSAL_GUIDANCE : '') +
-      (plannerFallback === 'guarded' && value.context?.routing?.planner_authorized !== undefined
-        ? '按补交通知处理，向用户如实汇报交付缺口。' : '不要原样重派或自动续接。偏差结案须由原会话用户本人确认。');
+        : value.refusal_scope === 'filtered' && !canFallback ? FILTERED_REFUSAL_GUIDANCE : '') +
+      (canFallback
+        ? (value.refusal_scope === 'filtered'
+          ? '本单输出流触发安全过滤，可按补交通知由当前 DeepSeek 补交；若无法补交再向用户如实汇报交付缺口。'
+          : '按补交通知处理，向用户如实汇报交付缺口。')
+        : '不要原样重派或自动续接。偏差结案须由原会话用户本人确认。');
   }
   if (verifyPaused && value.context?.verification_of && (value.status === 'failed' ||
       (value.status === 'completed' && ['invalid', 'missing'].includes(value.report_status)))) {

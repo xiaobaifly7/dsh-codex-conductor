@@ -6694,21 +6694,23 @@ def planner_delivery(parent, child):
             "verification_version": check["verification_version"], "verified_at": check["finished_at"]}
 
 
+def refusal_evidence_valid(value):
+    refusal = value.get("refusal") if isinstance(value.get("refusal"), dict) else {}
+    scope_name = value.get("refusal_scope")
+    has_evidence = any(isinstance(text, str) and text.strip()
+                       for text in (refusal.get("excerpt"), refusal.get("matched"), value.get("error")))
+    scope_ok = scope_name in ("full", "filtered", "partial") or (scope_name is None and has_evidence)
+    return scope_ok and has_evidence
+
+
 def direct_refusal_eligible(value):
     context = value.get("context") or {}
-    routing = context.get("routing") or {}
-    refusal = value.get("refusal") or {}
-    if (value.get("status") != "failed" or value.get("error_kind") != "model_refused" or
-            (value.get("task_options") or {}).get("engine") != "gemini" or
-            not context.get("owner") or context.get("verification_of") or routing.get("high_risk") or
-            value.get("refusal_scope") not in ("full", "partial") or
-            refusal.get("reason") not in ("reply", "blocker") or not refusal.get("excerpt")):
-        return False
-    evidence = json.dumps([refusal, value.get("error"), value.get("structured"), context.get("task"),
-                           context.get("acceptance")], ensure_ascii=False)
-    return not (REFUSAL_REASON.search(evidence) or STRONG_REFUSAL_REASON.search(evidence) or
-                ASSISTANCE_BOUNDARY.search(evidence) or REFUSAL_LABEL.search(evidence) or
-                re.search(r"内容过滤|违反政策|安全政策|filtered|渗透测试|漏洞利用|攻击载荷|exploit|pentest", evidence, re.I))
+    return bool(
+        value.get("status") == "failed" and value.get("error_kind") == "model_refused" and
+        (value.get("task_options") or {}).get("engine") == "gemini" and
+        context.get("owner") and not context.get("verification_of") and
+        refusal_evidence_valid(value)
+    )
 
 
 def check_direct_resolution(value, review, resolution):
@@ -8226,14 +8228,8 @@ def planner_parent(parent_id, owner, reason):
         raise ValueError("the original receipt no longer shows a clean, unresolved delivery gap")
     blockers = report.get("blockers", [])
     if reason == "model_refused":
-        refusal = value.get("refusal") or {}
-        evidence = [refusal.get("matched"), refusal.get("excerpt"), value.get("error"), report.get("summary"),
-                    *(b.get("message") for b in blockers)]
         if (value["status"] != "failed" or value.get("error_kind") != "model_refused" or
-                value.get("refusal_scope") != "full" or routing.get("high_risk") or
-                refusal.get("reason") not in ("blocker", "reply") or not refusal.get("excerpt") or
-                re.search(r"安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered", "\n".join(map(str, evidence)), re.I) or
-                any(b["kind"] not in ("implementation", "model_refused") for b in blockers)):
+                not refusal_evidence_valid(value)):
             raise ValueError("refusal requires independent assessment")
     elif (reason != "no_product" or value["status"] != "completed" or value.get("error_kind")
           or not valid_report(report) or not value["criteria_counts"]["blocked"] or not blockers

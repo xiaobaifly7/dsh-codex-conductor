@@ -24,7 +24,7 @@ const reloadQuery = new URL(import.meta.url).search;
 const {
   validReport, blockingState, prepareContinuation, previousRoundBrief, ownerBlockerIds, resolvedBlockerIds, continuationDecisions,
   verificationFindings, minorIssue, substantiveIssue, reworkRounds,
-  repeatedOutcome, writeContradictions, withoutVerificationProduct, continuationSubmission, plannerFallbackDecision, policyRefusal,
+  repeatedOutcome, writeContradictions, withoutVerificationProduct, continuationSubmission, plannerFallbackDecision,
 } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
 const { runtimeIdentity, loadedRecord, pidReused, registerRuntimeTool, queryWithTimeout, QUERY_TIMEOUT_MS } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
 const { registerResumeRequests, registerAutoWake, createRestartQueueGuard, sendSessionMessage, plannerOwnerEvent } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
@@ -2857,8 +2857,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         jobEngine(source) !== 'gemini' || context.verification_of || source.error_kind !== 'model_refused' ||
         source.status !== 'failed' || !(finished_at >= permitSince) || !cwd || !acceptance?.length ||
         CLOSED.includes(source.verification_status)) return;
-    if (policyRefusal(source) || source.direct_refusal_eligible !== true) {
-      return { next: `Gemini 拒答 ${job_id}（${source.refusal_scope}）。请保留拒答原因和交付缺口，等待独立裁决。` };
+    if (source.direct_refusal_eligible !== true) {
+      return { next: `Gemini 拒答 ${job_id}（${source.refusal_scope ?? 'unknown'}）。请保留拒答原因和交付缺口，等待独立裁决。` };
     }
     const scope = source.scope ?? source.scope_paths ?? [];
     const permit = { job_id, owner, cwd, scope, acceptance, task: context.task, started_at, finished_at,

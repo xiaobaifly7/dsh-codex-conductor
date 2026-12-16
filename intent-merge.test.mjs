@@ -450,13 +450,43 @@ test('direct permit requires explicit abandonment and reports the reason', async
   assert.ok(h.guard());
 });
 
-for (const scenario of ['filtered', 'high-risk', 'policy', 'old', 'stopped', 'pre-stopped', 'closed', 'expired', 'handover', 'off', 'observe', 'veto']) {
+for (const scenario of ['filtered', 'filtered-error', 'policy-full', 'high-risk']) {
+  test(`direct permit opens for ${scenario} refusal and closes on Astra met`, async t => {
+    const h = permitHarness(t, scenario);
+    if (scenario === 'filtered') {
+      h.parent.refusal_scope = 'filtered';
+      h.parent.refusal = { reason: 'filter', excerpt: '内容过滤拦截' };
+    }
+    if (scenario === 'filtered-error') {
+      h.parent.refusal_scope = 'filtered';
+      h.parent.refusal = undefined;
+      h.parent.error = '输出流触发安全策略过滤';
+    }
+    if (scenario === 'policy-full') {
+      h.parent.refusal_scope = 'full';
+      h.parent.refusal = { reason: 'reply', excerpt: '触发安全策略，违反内容政策' };
+    }
+    if (scenario === 'high-risk') {
+      h.parent.context.routing = { high_risk: true };
+    }
+    assert.ok(h.guard());
+    const receipt = await h.status();
+    assert.match(receipt.next, /临时许可/);
+    assert.equal(h.guard(), undefined);
+    assert.equal((await h.execute()).success, true);
+    const check = await h.verify();
+    assert.match((await h.status(check.job_id)).next, /自动结案/);
+    assert.equal(h.parent.verification_status, 'accepted_deviations');
+    assert.equal(h.parent.verification.planner_resolution.outcome, 'direct_delivered');
+    assert.ok(h.guard());
+  });
+}
+
+for (const scenario of ['ineligible', 'old', 'stopped', 'pre-stopped', 'closed', 'expired', 'handover', 'off', 'observe', 'veto']) {
   test(`direct permit stays closed after ${scenario}`, async t => {
     const h = permitHarness(t, scenario, { mode: ['off', 'observe'].includes(scenario) ? scenario : 'guarded',
       policy: scenario === 'veto' ? { authorize: () => ({ allowed: false }) } : undefined });
-    if (scenario === 'filtered') h.parent.refusal_scope = 'filtered';
-    if (scenario === 'policy') h.parent.refusal.excerpt = '内容过滤';
-    if (scenario === 'high-risk') h.parent.context.routing = { high_risk: true };
+    if (scenario === 'ineligible') h.parent.direct_refusal_eligible = false;
     if (scenario === 'old') h.parent.finished_at -= 100;
     if (['expired', 'closed', 'handover', 'stopped'].includes(scenario)) {
       await h.status();
@@ -479,7 +509,7 @@ for (const scenario of ['filtered', 'high-risk', 'policy', 'old', 'stopped', 'pr
   });
 }
 
-for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-after-start', 'evidence', 'invalid',
+for (const scenario of ['submit', 'filtered-safety', 'policy-full', 'lost', 'stop', 'stop-after-start', 'dispose-after-start', 'evidence', 'invalid',
   'auto-resume', 'goal-round', 'legacy-resume', 'auto-handover-resume', 'revoke-policy', 'withdraw-inbox',
   'empty-changes', 'failed-check', 'failed-child', 'stopped-closeout', 'no-policy', 'direct-slot',
   'repair-after-off', 'declined', 'unapproved', 'interrupted', 'after-merge', 'no-record', 'no-product', 'restart']) {
@@ -549,8 +579,20 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       files_changed: [], files_changed_total: 0, scope: ['src'], scope_paths: [path.join(parent.cwd, 'src')],
       diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
     delete parent.report;
-    if (['direct-slot', 'no-policy'].includes(scenario)) parent.direct_refusal_eligible = true;
+    if (['direct-slot', 'no-policy', 'filtered-safety', 'policy-full'].includes(scenario)) parent.direct_refusal_eligible = true;
     if (scenario === 'direct-slot') parent.context.routing.planner_authorized = false;
+    if (scenario === 'filtered-safety') {
+      parent.context.routing.high_risk = true;
+      Object.assign(parent, {
+        refusal_scope: 'filtered', refusal: undefined, error: '触发安全策略 safety policy filtered', report_status: 'valid',
+        structured: { summary: '输出流触发安全过滤', files_changed: [], deviations: [], unresolved: [],
+          criteria: [{ criterion: '文案已修订', status: 'blocked', evidence: '触发安全策略' }],
+          blockers: [{ id: 'c1', kind: 'task_conflict', message: '违反安全政策', question: '是否调整', resolution: '' }] },
+      });
+    }
+    if (scenario === 'policy-full') {
+      parent.refusal = { reason: 'reply', excerpt: '触发安全策略，违反内容政策' };
+    }
     if (scenario === 'no-product') Object.assign(parent, { status: 'completed', execution_status: 'completed',
       error_kind: undefined, refusal_scope: undefined, refusal: undefined, report_status: 'valid',
       structured: { summary: '文案未交付', files_changed: [], deviations: [], unresolved: [],
@@ -580,6 +622,14 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       assert.match((await complete(h)).content[0].text, /拒答未补成、已按偏差结案/);
     };
     const initial = await status(job_id);
+    if (scenario === 'filtered-safety') {
+      assert.match(initial.next, /codex_planner_fallback\(action="inspect"\)/);
+      assert.match(initial.next, /由当前 DeepSeek 补交/);
+      assert.doesNotMatch(initial.next, /改交 Codex 引擎/);
+    }
+    if (scenario === 'policy-full') {
+      assert.match(initial.next, /codex_planner_fallback\(action="inspect"\)/);
+    }
     if (scenario === 'direct-slot') {
       assert.match(initial.next, /临时许可/);
       assert.equal(planner.guard({ ...h.exec, name: 'write', arguments: {} }), undefined);
@@ -784,7 +834,7 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     assert.equal(checks.length, 1);
     assert.equal(checks[0].context.routing.worktree_verify_commit, child.worktree_commit);
     assert.match(checks[0].context.acceptance[0], /原验收第 1 条/);
-    if (!['submit', 'failed-check', 'stopped-closeout'].includes(scenario)) return;
+    if (!['submit', 'filtered-safety', 'policy-full', 'failed-check', 'stopped-closeout'].includes(scenario)) return;
     await assert.rejects(h.reviewJob(childId), /独立 Astra/);
     const check = checks[0];
     Object.assign(check, { status: 'completed', execution_status: 'completed', report_status: 'valid', finished_at: child.finished_at + 1,
