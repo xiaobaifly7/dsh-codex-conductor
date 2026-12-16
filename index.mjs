@@ -2633,7 +2633,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const agent = exec?.agent;
     if (!agent?.id || ctx.get?.('agents')?.get?.(agent.id) !== agent || directMode(agent.id) ||
         !inWorkspace(sessionCwd(exec), cfg.roots) || !Array.isArray(agent.session?.log)) return;
-    const model = agent.model?.id ?? agent.model;
+    let model;
+    try {
+      const source = agent.model;
+      model = source?.id ?? source;
+      if (typeof source?.current === 'function') {
+        // current() 优先返回下一步选型，授权前须与实际请求核对。
+        const selection = source.current();
+        const state = source.readState?.();
+        const used = state ? state.lastUsed :
+          agent.session.log.findLast(event => event.type === 'request/header')?.data?.header?.config;
+        if (!used || !selection || used.provider !== selection.provider || used.model !== selection.model) return;
+        if (state?.pending && state.pending.reasoningEffort !== used.reasoningEffort) return;
+        if (used.provider === 'magpie' && used.model === 'group/deepseek') return 'magpie/group/deepseek';
+        if (used.provider !== 'deepseek') return;
+        model = used.model;
+      }
+    } catch {
+      // 宿主模型投影不可读时，普通派单仍可继续。
+      return;
+    }
     if (typeof model === 'string' && /^(?:deepseek\/)?deepseek(?:[-.:][\w.-]+)?$/i.test(model)) return model;
   }
 

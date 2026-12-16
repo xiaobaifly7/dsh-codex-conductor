@@ -226,7 +226,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   };
 
   const exec = { agent: { id: sessionId, session: { header: { id: sessionId, cwd: repo }, log } } };
-  if (planner) exec.agent.model = { id: 'deepseek-chat' };
+  if (planner) exec.agent.model = planner.model ?? { id: 'deepseek-chat' };
   const ctx = {
     tools: {
       register: (def) => { tools.set(def.name, def); return () => tools.delete(def.name); },
@@ -343,10 +343,10 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
   };
 }
 
-function permitHarness(t, name, { write = true, mode, policy } = {}) {
+function permitHarness(t, name, { write = true, mode, policy, model } = {}) {
   const fixture = createTempRepo(`direct-${name}`);
   const log = [userEvent('核对文案')];
-  const planner = { closures: 0, rounds: 1, mode, policy: policy ?? {
+  const planner = { closures: 0, rounds: 1, mode, model, policy: policy ?? {
     trustedTools: new Map([['update_goal', () => {}]]), authorize: () => ({ allowed: true, version: 'test' }),
   } };
   const job_id = 'refused-direct';
@@ -438,6 +438,15 @@ test('direct permit for a partial writer without a slot counts substantive check
   assert.deepEqual(h.parent.verification.planner_resolution.verification_ids, [first.job_id, last.job_id]);
   assert.match((await h.complete()).content[0].text, /偏差结案/);
   assert.ok(h.guard());
+});
+
+test('direct permit recognises the live DeepSeek model projection', async t => {
+  // DSH 的 agent.model 是带 current() 的对象，不是字符串。
+  const used = { provider: 'magpie', model: 'group/deepseek' };
+  const h = permitHarness(t, 'live-model', { model: { current: () => used, readState: () => ({ lastUsed: used }) } });
+  assert.ok(h.guard());
+  assert.match((await h.status()).next, /临时许可/);
+  assert.equal(h.guard(), undefined);
 });
 
 test('direct permit requires explicit abandonment and reports the reason', async t => {
