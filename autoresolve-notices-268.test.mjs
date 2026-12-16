@@ -300,8 +300,9 @@ test('F7: thrown cancellation aborts its waiter so later completion stays visibl
   } } };
   const cancelSource = section("    name: 'codex_cancel',", '  async function historySelection(');
   const start = cancelSource.indexOf('    async execute(');
+  const jobIdError = vm.runInNewContext(`${section('const validJobId =', 'export function apply(')}\njobIdError`);
   const execute = vm.runInNewContext(`({${cancelSource.slice(start, cancelSource.lastIndexOf('  });'))}}).execute`, {
-    ensureOwnJob: async () => {}, liveBackground: () => bg, restrictedReads: () => false,
+    jobIdError, ensureOwnJob: async () => {}, liveBackground: () => bg, restrictedReads: () => false,
     AbortController, CANCEL_SETTLE_MS: 30_000,
     conductor: { cancel: async () => { throw new Error('bridge disconnected'); } },
   });

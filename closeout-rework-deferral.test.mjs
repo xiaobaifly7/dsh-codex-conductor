@@ -5,6 +5,7 @@ import { Readable } from 'node:stream';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { realPathKey } from './worktree.mjs';
 import { pendingCloseout, closeoutDeferral, speculativeBase, SPECULATIVE_DEPTH } from './closeout.mjs';
 
 const localAppData = mkdtempSync(path.join(tmpdir(), 'conductor-closeout-rework-test-'));
@@ -207,7 +208,7 @@ function ownerCloseout({ historical = false } = {}) {
   const load = () => makeHarness({ config: { stateDir, plannerAnswers: true, ownerDecisions: 'planner' },
     sessionJobs: jobs, statuses: Object.fromEntries(jobs.map(job => [job.job_id, job])) });
   const h = load();
-  const submit = async (text, { peer = h.browserPeer, body = text } = {}) => {
+  const submit = async (text, { peer = h.browserPeer, body = text, whileQueued } = {}) => {
     const request = { requestId: randomUUID(), sessionId: SESSION, mode: 'queue', content: [{ type: 'text', text: body }] };
     const payload = JSON.stringify({ method: 'session/prompt', payload: { args: { request } } });
     const req = Object.assign(Readable.from([Buffer.from(payload)]), { peer, method: 'POST', url: '/api/session/prompt' });
@@ -220,6 +221,7 @@ function ownerCloseout({ historical = false } = {}) {
       log.push({ type: 'agent/inbox/spliced', data: { inserted: [message] } });
       h.connectionHooks['agent/inbox/inserted']({ agent: current.agent, message });
     });
+    await whileQueued?.();
     log.push({ type: 'user/message', time: Date.now() + log.length, data: structuredClone(message) });
     return message.id;
   };
@@ -245,6 +247,34 @@ test('owner closeout includes failed jobs with missing reports and marks deferre
   assert.equal((await status('J1')).verification_status, 'needs_changes');
 });
 
+test('owner closeout freezes the refusal when the authenticated reply enters the queue', async () => {
+  const { jobs, run, submit, status } = ownerCloseout();
+  jobs[1].verification_status = 'verified';
+  await assert.rejects(run(), /J1/);
+  await submit('这些旧任务先不管', { whileQueued: async () => {
+    jobs[1].verification_status = 'needs_changes';
+    await assert.rejects(run(), /J2/);
+  } });
+  await assert.rejects(run(), /J2/);
+  assert.match((await status('J1')).next, /已暂缓/);
+  assert.doesNotMatch((await status('J2')).next, /已暂缓/);
+});
+
+test('owner closeout never reinterprets an ambiguous title after one job closes', async () => {
+  const { jobs, run, submit, status } = ownerCloseout();
+  for (const job of jobs) job.context.task = '整理报告';
+  await assert.rejects(run(), /J1/);
+  await submit('暂缓「整理报告」');
+  await status('J1');
+  const refusal = await run().catch(error => error.message);
+  jobs[0].verification_status = 'verified';
+  await assert.rejects(run(), /J2/);
+  assert.match(refusal, /重新指明.*任务编号/);
+  assert.doesNotMatch((await status('J2')).next, /已暂缓/);
+  await submit('暂缓 J2');
+  assert.equal((await run()).job_id, 'NEXT-1');
+});
+
 test('owner closeout suppresses only the deferred job notices on automatic and human turns', async () => {
   const { run, agent, submit, load, stateDir } = ownerCloseout();
   await assert.rejects(run(), /J1/);
@@ -256,8 +286,10 @@ test('owner closeout suppresses only the deferred job notices on automatic and h
     agent.session.log.push({ type: 'job/registered', data: { jobId: `bg-${id}`, label: `Codex ${id}`, owner: SESSION, kind: 'codex' } });
   }
   writeFileSync(path.join(stateDir, 'held-notices.json'), JSON.stringify({ [SESSION]: [notice('J1')] }));
+  assert.ok(globalThis[Symbol.for('dsh-codex-conductor.stores')].delete(realPathKey(stateDir)));
   const { preStep } = load();
   assert.equal((await preStep(agent, [notice('J1')])).kind, 'reject');
+  assert.deepEqual(JSON.parse(readFileSync(path.join(stateDir, 'held-notices.json'), 'utf8')), {});
   const user = { id: 'human', source: { kind: 'user' }, content: [{ type: 'text', text: '继续工作' }] };
   const step = await preStep(agent, [notice('J1'), notice('J2'), user]);
   assert.deepEqual(step.messages.map(m => m.id), ['J2', 'human']);
@@ -316,6 +348,7 @@ test('owner closeout accepts only a real user deferral and keeps the goal open a
   assert.equal((await run()).job_id, 'NEXT-1');
   const saved = JSON.parse(readFileSync(path.join(stateDir, 'deferred-closeouts.json'), 'utf8'));
   assert.ok(saved.some(entry => entry.message_id === messageId && entry.browser_prompt_id && Number.isFinite(entry.at)));
+  assert.ok(globalThis[Symbol.for('dsh-codex-conductor.stores')].delete(realPathKey(stateDir)));
   const reloaded = load();
   const value = await status('J1', reloaded);
   assert.match(value.next, /已暂缓/);

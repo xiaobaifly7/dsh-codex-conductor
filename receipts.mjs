@@ -736,9 +736,26 @@ export function turnSummary(log, turn) {
   return { text, tools };
 }
 
+// 助手有时把后续同级参数一起写入数组或对象字符串。调用卡片和日志也读取这份原始参数。
+export function parseToolField(key, value) {
+  try { return { [key]: JSON.parse(value) }; }
+  catch {
+    // 最后一项是字符串时，有些回执还缺少外层对象的右括号。
+    const end = value.trimEnd().endsWith('"') ? '}' : '';
+    try { return JSON.parse(`{${JSON.stringify(key)}:${value}${end}`); }
+    catch { return; }
+  }
+}
+
+function batchJobs(value, decodeRunItem) {
+  const jobs = typeof value === 'string' ? parseToolField('jobs', value)?.jobs : value;
+  if (!Array.isArray(jobs)) return [];
+  return decodeRunItem ? jobs.map(decodeRunItem) : jobs;
+}
+
 // 当前这一步（最后一条带工具调用的助手消息）里有没有 last30days 引擎单：宿主按顺序执行同一步的调用，
 // 社交补采单排在引擎单前面时引擎单还没派出，只能从这条消息看出来（e2e5 seq 42 两单同一步）。
-export function sameStepEngine(log) {
+export function sameStepEngine(log, decodeRunItem) {
   for (let i = (log?.length ?? 0) - 1; i >= 0; i--) {
     const e = log[i];
     if (e?.type !== 'assistant/message') continue;
@@ -750,7 +767,7 @@ export function sameStepEngine(log) {
       if (c.name === 'tool_call') return (raw.includes('codex_run') || raw.includes('codex_run_batch')) && researchEngineTask(raw);
       try {
         const parsed = typeof c.arguments === 'string' ? JSON.parse(raw) : c.arguments;
-        if (c.name === 'codex_run_batch') return Array.isArray(parsed?.jobs) && parsed.jobs.some(j => researchEngineTask(j?.task));
+        if (c.name === 'codex_run_batch') return batchJobs(parsed?.jobs, decodeRunItem).some(j => researchEngineTask(j?.task));
         return researchEngineTask(parsed?.task);
       } catch { return false; }
     });
@@ -857,8 +874,11 @@ const PRESENT = {
       : { card: 'generic', title: [`Codex ${resultSummary(r)}`, taskLine(a, 40)].filter(Boolean).join(' · ') },
   },
   codex_run_batch: {
-    presentCall: (a) => ({ card: 'generic', kind: a?.jobs?.some?.(j => j?.write === true || j?.host_access === true) ? 'execute' : 'read', rawInput: a,
-      title: `Codex 批量派单（${Array.isArray(a?.jobs) ? a.jobs.length : 0} 项）` }),
+    presentCall(a, decodeRunItem) {
+      const jobs = batchJobs(a?.jobs, decodeRunItem);
+      const kind = jobs.some(j => j?.write === true || j?.host_access === true) ? 'execute' : 'read';
+      return { card: 'generic', kind, rawInput: a, title: `Codex 批量派单（${jobs.length} 项）` };
+    },
     presentResult: (_a, r) => r?.isError || !resultSummary(r) ? undefined
       : { card: 'generic', title: `Codex ${resultSummary(r)}` },
   },

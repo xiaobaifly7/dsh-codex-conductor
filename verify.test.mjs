@@ -1548,12 +1548,12 @@ for (const [field, values] of [
   const h = harness();
   for (const value of values) {
     await assert.rejects(h.verify({ [field]: value }), field === 'job_id'
-      ? { message: 'codex_verify: job_id 无效；请用 codex_jobs 找回 runner 任务编号' }
+      ? { message: value === undefined ? '缺少 job_id 参数。' : 'codex_verify: job_id 无效；请用 codex_jobs 找回 runner 任务编号' }
       : new RegExp(`codex_verify: ${field}`), String(value));
   }
   if (field === 'job_id') {
     for (const args of [undefined, {}]) await assert.rejects(h.tools.codex_verify.execute(args, exec), {
-      message: 'codex_verify: job_id 无效；请用 codex_jobs 找回 runner 任务编号',
+      message: '缺少 job_id 参数。',
     });
   }
   assert.deepEqual(h.calls, []);

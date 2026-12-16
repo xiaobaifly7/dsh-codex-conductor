@@ -115,7 +115,7 @@ const {
   details, minutes, PLANNER_WORKFLOW, PAUSED_GUIDANCE, awaitingAnswers, stripProductsVerifyNudge, withReport,
   VERIFY_PAUSED, repeatBlockLine, repeatStandingLine, render, summaryLine, nextStep, continuationError, plannerFallbackNotice,
   reviewState, PLANNER_ANSWERS, predispatchWarnings, taskLine, WAIT_GUIDANCE, PRESENT, ACCEPTANCE_NEEDS,
-  EXPECT_BLOCKED, RERUN_AFTER_CHANGE, OUTPUT, sameStepEngine, BATCH_OUTPUT, DATA_OUTPUT, listedJob,
+  EXPECT_BLOCKED, RERUN_AFTER_CHANGE, OUTPUT, sameStepEngine, parseToolField, BATCH_OUTPUT, DATA_OUTPUT, listedJob,
   REVIEW_OUTPUT, turnText, turnSummary, READBACK_TASK, beyondReadback, TASK_PATH, emptyState, emptyResult,
 } = await import(new URL(`./receipts.mjs${reloadQuery}`, import.meta.url));
 export {
@@ -199,12 +199,18 @@ function decodeToolFields(args, schema) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
   const result = { ...args };
   for (const [key, field] of Object.entries(schema.properties)) {
-    let value = args[key];
+    let value = result[key];
     if (value == null) continue;
+    if (typeof value === 'string' && field.anyOf?.some(option => option.type === 'string')) continue;
     const shape = field.anyOf?.find(option => option.type === 'array') ?? field;
     if (shape.type !== 'array' && shape.type !== 'object') continue;
     if (typeof value === 'string') {
-      try { value = JSON.parse(value); } catch { continue; }
+      const fields = parseToolField(key, value);
+      if (!fields) continue;
+      value = fields[key];
+      for (const [sibling, item] of Object.entries(fields)) {
+        if (Object.hasOwn(schema.properties, sibling) && !Object.hasOwn(result, sibling)) result[sibling] = item;
+      }
     }
     if (shape.type === 'array' && Array.isArray(value)) {
       result[key] = shape.items?.properties ? value.map(item => decodeToolFields(item, shape.items)) : value;
@@ -213,6 +219,15 @@ function decodeToolFields(args, schema) {
     }
   }
   return result;
+}
+
+const validJobId = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(id);
+
+function jobIdError(tool, id) {
+  if (id === undefined) return '缺少 job_id 参数。';
+  if (validJobId(id)) return;
+  if (tool === 'codex_continue') return 'codex_continue: job_id 无效；请先用 codex_jobs 找回原任务的 runner 编号，再对它续接，不要因为这个报错另开新单';
+  return `${tool}: job_id 无效；请用 codex_jobs 找回 runner 任务编号`;
 }
 
 export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, deps = {}) {
@@ -3619,6 +3634,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   const deferredFile = stateDirectory && path.join(stateDirectory, 'deferred-closeouts.json');
   const deferralReplies = new WeakMap();
+  function lastRefusalIds(owner) {
+    if (!refusalsFile) return [];
+    try {
+      const rows = readFileSync(refusalsFile, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+      const prior = rows.findLast(row => row.session === owner && row.tool === 'codex_run');
+      return [...new Set([...(prior?.unreviewed ?? []), ...(prior?.needs_changes ?? [])])];
+    } catch (error) {
+      if (error.code !== 'ENOENT') ctx.logger?.warn?.(`[codex-conductor] 读取暂缓回执失败：${errorText(error)}`);
+      return [];
+    }
+  }
   // DSH 对浏览器本人和进程内代发都可能省略 principal。仅在本人浏览器提交原生 prompt 时核对入队消息。
   if (cfg.closeoutGuard !== false) ctx.inject?.(['connection'], scope => {
     const connection = scope.get('connection');
@@ -3654,7 +3680,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         cursor = { length: log.length, inputs: new Map(), replies: [] };
         deferralReplies.set(log, cursor);
       }
-      cursor.inputs.set(message.id, { rpcId: request.requestId, reply });
+      // 消息排队时可能又有派单被拒，指代“这些”的范围以认证入队时为准。
+      cursor.inputs.set(message.id, { rpcId: request.requestId, reply, queuedAt: Date.now(), previous: lastRefusalIds(agent.id) });
     });
     return () => promptBody.disable();
   });
@@ -3700,21 +3727,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       const log = agent.session?.log;
       if (!Array.isArray(log)) return ids;
-      let receipts;
-      for (const { event, at, reply, rpcId } of ownerDeferrals(log)) {
+      for (const input of ownerDeferrals(log)) {
+        const { event, at, reply, rpcId, previous } = input;
         if (seen.has(event.data.id)) continue;
-        if (!receipts) {
-          let lines = [];
-          try { if (refusalsFile) lines = readFileSync(refusalsFile, 'utf8').split('\n').filter(Boolean); }
-          catch (error) { if (error.code !== 'ENOENT') throw error; }
-          receipts = lines.map(line => JSON.parse(line)).filter(row => row.session === owner && row.tool === 'codex_run');
+        if (input.targets === undefined) {
+          const current = pending ? [...pending.unreviewed, ...pending.needsChanges] : byId.keys();
+          const candidates = [...new Set([...previous, ...current])].map(job_id => (pending && byId.get(job_id)) || { job_id });
+          const selected = deferredTargets(reply, candidates, previous);
+          // 单次状态查询缺少完整标题。完整清单仍无法消歧时，本条消息作废。
+          if (selected === undefined && !pending) continue;
+          input.targets = selected?.filter(id => active(id, Math.min(at, input.queuedAt))) ?? [];
+          if (selected === undefined) pending.deferralHint = '暂缓指令未能唯一匹配任务，请用户重新指明要暂缓的任务编号。';
         }
-        const prior = receipts.findLast(row => Date.parse(row.at) < at);
-        const previous = [...new Set([...(prior?.unreviewed ?? []), ...(prior?.needs_changes ?? [])])];
-        // 只有完整收尾清单能用标题消歧，单次状态查询只能凭确切编号或历史回执绑定。
-        const candidates = [...new Set([...previous, ...(pending ?? byId.keys())])].filter(id => active(id, at))
-          .map(job_id => (pending && byId.get(job_id)) || { job_id });
-        const targets = deferredTargets(reply, candidates, previous).filter(id => active(id, at));
+        const targets = input.targets;
         if (!targets.length) continue;
         const key = targets.join(',');
         if (bindReply(owner, event, 'defer', key, log)?.targets !== key) continue;
@@ -3733,8 +3758,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   function omitDeferred(pending, agent, jobs) {
     const ids = new Set([...pending.unreviewed, ...pending.needsChanges]);
-    if (!ids.size) return [];
-    const paused = ownerDeferredIds(agent, jobs, ids);
+    const paused = ownerDeferredIds(agent, jobs, pending);
     pending.unreviewed = pending.unreviewed.filter(id => !paused.has(id));
     pending.needsChanges = pending.needsChanges.filter(id => !paused.has(id));
     return [...ids].filter(id => paused.has(id));
@@ -3822,7 +3846,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const count = source.files_changed_total || source.files_changed?.length;
           return `- ${id} ${decisionTitle(source)}${count ? `（有 ${count} 条文件变更记录）` : ''}`;
         }).join('\n');
-        return `${tool}: 以下任务缺少可核验的交付结果，只能由用户决定。立刻用 ask_user_question 把任务清单和三个选项（放弃结案 / 返工 / 暂缓）交给用户。` +
+        return `${tool}: ${pending.deferralHint ?? ''}以下任务缺少可核验的交付结果，只能由用户决定。立刻用 ask_user_question 把任务清单和三个选项（放弃结案 / 返工 / 暂缓）交给用户。` +
           `intent 设为 owner_only，问题文字以 [owner_only] 开头。` +
           `请用户在对话里直接回复，例如“先不管旧账”或“暂缓「任务名」”。不要代答，不要换入口重试。\n${list}`;
       }
@@ -3850,6 +3874,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (refusal) logRefusal({ session: owner, tool, unreviewed: pending.unreviewed, needs_changes: pending.needsChanges,
         ...(pending.stale?.length ? { stale_downstream: pending.stale.map(s => s.job_id) } : {}) });
       if (refusal && cfg.actionableReceipts) refusal += await pendingReviewReceipts(owner, pending, signal, extraReviewIds, sources);
+      if (refusal && pending.deferralHint) refusal += `\n${pending.deferralHint}`;
       return refusal;
     } catch (error) {
       // 从不抛出：派单可能先于这里的结果结束；中止由调用方在等待后处理。
@@ -4792,7 +4817,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (unknown.length) throw new Error(`codex_run: 未知参数 ${unknown.join(', ')}；codex_run 的任务正文写在 task，不是 prompt/message/content`);
       // 社交补采要等引擎单返回、读完 source_status 再按缺口派（e2e5 两单同一步派出）；同一步里不论先后都拦。只有社交补采单才 await。
       if (researchSocialTask(args.task)) {
-        const engines = sameStepEngine(exec?.agent?.session?.log) ? ['（这一步同时派出的）'] : await runningResearchEngines(exec);
+        const engines = sameStepEngine(exec?.agent?.session?.log, decodeRunItem) ? ['（这一步同时派出的）'] : await runningResearchEngines(exec);
         if (engines.length) {
           throw new Error(`codex_run: 本会话的 last30days 引擎单 ${engines.join('、')} 还在跑或正在派出。` +
             '先等引擎单返回、读完 source_status，再按缺口补社交；现在不派社交补采单。');
@@ -5040,8 +5065,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   const BATCH_MAX_JOBS = 8;
   const batchExample = '不要把数组写成字符串。示例 {"jobs":[{"task":"只读核对报告中的统计总数","write":false,"acceptance":["总数与明细相符"]}]}';
+  const decodeRunItem = item => decodeToolFields(item, runTool.parameters);
   const runBatchTool = {
     ...PRESENT.codex_run_batch,
+    presentCall: args => PRESENT.codex_run_batch.presentCall(args, decodeRunItem),
     name: 'codex_run_batch',
     description: `批量派单工具：有 2 张以上互相独立、已经就绪的单时，优先用 codex_run_batch 一次派齐（单批最多 ${BATCH_MAX_JOBS} 项），减少往返并填满并发槽位。` +
       '参数为 jobs 数组，每项参数与 codex_run 完全一样（每张单可各自带 jobs[i].intent_id 挂到不同目的，校验规则与 codex_run 相同）；每一项都走现有 codex_run 的同一条派单路径和全部护栏，不绕过任何预检。' +
@@ -6463,7 +6490,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     async execute(args, exec) {
       if (cfg.verifyPaused) throw new Error(VERIFY_PAUSED);
       checkEngine(args?.engine);
-      if (typeof args?.job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args.job_id)) throw new Error('codex_verify: job_id 无效；请用 codex_jobs 找回 runner 任务编号');
+      const idError = jobIdError('codex_verify', args?.job_id);
+      if (idError) throw new Error(idError);
       if (args.focus !== undefined && typeof args.focus !== 'string') throw new Error('codex_verify: focus 必须是字符串');
       if (args.samples !== undefined && (!Number.isInteger(args.samples) || args.samples < 1 || args.samples > 30)) throw new Error('codex_verify: samples 必须是 1–30 的整数');
       if (args.wait_seconds !== undefined && (!Number.isInteger(args.wait_seconds) || args.wait_seconds < 0)) throw new Error('codex_verify: wait_seconds 必须是非负整数');
@@ -6910,12 +6938,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
     output: OUTPUT,
     async execute(args, exec) {
-      const valid = (id) => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(id);
-      if (!valid(args?.job_id)) throw new Error('codex_status: job_id 无效；请用 codex_jobs 找回 runner 任务编号');
+      const idError = jobIdError('codex_status', args?.job_id);
+      if (idError) throw new Error(idError);
       if (args.wait_seconds !== undefined && (!Number.isInteger(args.wait_seconds) || args.wait_seconds < 0)) {
         throw new Error('codex_status: wait_seconds 必须是非负整数');
       }
-      if (args.job_ids !== undefined && (!Array.isArray(args.job_ids) || args.job_ids.length > 20 || !args.job_ids.every(valid))) {
+      if (args.job_ids !== undefined && (!Array.isArray(args.job_ids) || args.job_ids.length > 20 || !args.job_ids.every(validJobId))) {
         throw new Error('codex_status: job_ids 必须是最多 20 个 runner job_id 的数组，如 "job_ids":["JOB-2","JOB-3"]');
       }
       const ids = [...new Set([args.job_id, ...(args.job_ids ?? [])])];
@@ -6971,7 +6999,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
     output: OUTPUT,
     async execute(args, exec) {
-      if (typeof args?.job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args.job_id)) throw new Error('codex_cancel: job_id 无效；请用 codex_jobs 找回 runner 任务编号');
+      const idError = jobIdError('codex_cancel', args?.job_id);
+      if (idError) throw new Error(idError);
       await ensureOwnJob(args.job_id, exec, 'codex_cancel');
       const bg = liveBackground(args.job_id, exec);
       // open 模式也不取消别的会话的任务；本会话登记着的后台任务不用再查，归属未知的旧任务仍可取消。
@@ -7135,7 +7164,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
     output: DATA_OUTPUT,
     async execute(args, exec) {
-      if (typeof args?.job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args.job_id)) throw new Error('codex_output: job_id 无效；请用 codex_jobs 找回 runner 任务编号');
+      const idError = jobIdError('codex_output', args?.job_id);
+      if (idError) throw new Error(idError);
       if (args.artifact !== undefined && !['report', 'result', 'context', 'review', 'stderr', 'events', 'diff'].includes(args.artifact)) throw new Error('codex_output: artifact 无效');
       if (args.offset !== undefined && (!Number.isInteger(args.offset) || args.offset < 0)) throw new Error('codex_output: offset 必须是非负整数');
       if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 8000)) throw new Error('codex_output: limit 必须是 1–8000 的整数');
@@ -7187,7 +7217,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const unknown = Object.keys(args ?? {}).filter(key => !CONTINUE_PARAMS.includes(key));
       if (unknown.length) throw continuationError(`codex_continue: 不接受 ${unknown.join('、')}。续接沿用原任务书、验收标准、write 和 scope，这些参数不会生效。` +
         '返工时把要修正的具体缺陷写进 resolution；要换任务书、改成只读或换验收标准，用 codex_run 新开一单；只是要看已有产物，直接用 read / grep 读文件，不必派单读回。');
-      if (typeof args?.job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args.job_id)) throw continuationError('codex_continue: job_id 无效；请先用 codex_jobs 找回原任务的 runner 编号，再对它续接，不要因为这个报错另开新单');
+      const idError = jobIdError('codex_continue', args?.job_id);
+      if (idError) throw continuationError(idError);
       const owner = exec?.agent?.id;
       if (!owner) throw continuationError('codex_continue: 当前调用没有会话 ID');
       if (args.wait_seconds !== undefined && (!Number.isInteger(args.wait_seconds) || args.wait_seconds < 0)) throw continuationError('wait_seconds 必须是非负整数');
@@ -7550,6 +7581,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           .filter(job => job && !closed.has(job.job_id));
         const pending = pendingCloseout(jobs, closeoutFrom, reworkFrom);
         omitDeferred(pending, exec?.agent, jobs);
+        if (pending.deferralHint) message += pending.deferralHint;
         if (missing) {
           const ids = new Set([...pending.unreviewed, ...pending.needsChanges]);
           const job = ids.size === 1 && jobs.find(j => ids.has(j.job_id) && owns(owner, j.context?.owner));
@@ -7559,10 +7591,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
         return message + await pendingReviewReceipts(owner, pending, exec?.signal);
       };
-      if (missing) throw new Error(await noSuchJob('缺少 job_id 参数。'));
-      if (typeof args?.job_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args.job_id)) {
-        throw new Error(await noSuchJob('codex_review: job_id 无效；请用 codex_jobs 找回 runner 任务编号'));
-      }
+      const idError = jobIdError('codex_review', args?.job_id);
+      if (idError) throw new Error(await noSuchJob(idError));
       const source = await conductor.waitJob(args.job_id, 0);
       if (cfg.actionableReceipts && (source.error_kind === 'unknown_job' ||
           (unknownState(source) && !source.context?.owner))) {

@@ -84,7 +84,7 @@ export function deferredTargets(reply, candidates, previous) {
   const subject = (action[1] || action[2]).replace(/^(?:全部|都)|(?:全部|都)$/gu, '');
   if (!subject || /^(?:这[些批]|那[些批])?(?:旧账|旧帐|旧单|旧任务|之前的任务|任务|作业)?$/u.test(subject)) return previous;
   const ids = subject.split(/[、，,]/u).map(name => decisionTarget(name, undefined, candidates));
-  return ids.every(id => candidates.some(job => job.job_id === id)) ? [...new Set(ids)] : [];
+  if (ids.every(id => candidates.some(job => job.job_id === id))) return [...new Set(ids)];
 }
 
 const decisionVerb = /(?:我)?(?:只|仅)?(确认接受|同意接受|不接受|不同意|继续做|继续处理|取消确认|取消|撤销|除了|接受|同意|确认)/u;

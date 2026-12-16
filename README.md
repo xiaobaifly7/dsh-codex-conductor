@@ -23,9 +23,11 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 ### 暂缓旧任务
 
-当 `codex_run` 只被需用户决定的无交付任务挡住时，规划端应立即用 `ask_user_question` 列出任务，提供放弃结案、返工、暂缓三个选项。暂缓请由用户本人在已登录的 DSH 桌面或网页原会话输入框直接发消息，例如“暂缓「整理报告」”或“这些旧任务先不管”。未点名时按发言前同会话最近一次 `codex_run` 拒绝清单绑定，支持升级前的回执。
+当 `codex_run` 只被需用户决定的无交付任务挡住时，规划端应立即用 `ask_user_question` 列出任务，提供放弃结案、返工、暂缓三个选项。暂缓请由用户本人在已登录的 DSH 桌面或网页原会话输入框直接发消息，例如“暂缓「整理报告」”或“这些旧任务先不管”。未点名时，插件在消息通过认证并入队时锁定同会话最近一次 `codex_run` 拒绝清单，支持升级前的回执。标题匹配多个任务时，请重新发送明确的任务编号，例如“暂缓 J1”。
 
 插件核对宿主认证的浏览器提交、入队消息和最终会话记录。仅有 `rpcId`、`owner` 字段或历史消息不能证明本人提交。缺少原生提交凭据的旧消息和旧暂缓记录需要本人重新确认。问答代答、`plannerAnswers` 和自动续接消息均无效。
+
+已登录浏览器内的客户端程序调用 `conversation.send` 或 `session.prompt` 代发消息时，与输入框提交走同一认证路径。插件无法区分两者，符合暂缓语法的代发消息也视同本人提交。当前 `dsh-plugin-mobile-gateway` 和 AI Hub 的 `dsh-mobile-plugin` 在宿主侧转发，缺少这项浏览器提交凭据。从这两个手机入口发送“这些旧任务先不管”不会触发暂缓。
 
 插件在状态目录的 `deferred-closeouts.json` 记录会话、浏览器提交 ID、用户消息 ID、消息时间和任务号，保留原验收状态。暂缓后可派新单，拒绝回执、唤醒和续轮提示跳过这些任务。`codex_status` 和 `update_goal(action=complete)` 的收尾检查仍显示“已暂缓”，目标须等这些任务处理完才能完成。
 
@@ -774,9 +776,11 @@ After an upgrade, `guarded` rechecks `0.9.282` jobs marked `planner_authorized: 
 
 ### Deferring earlier jobs
 
-When only the owner can resolve jobs with missing deliverables, `codex_run` asks the planner to list them via `ask_user_question` and offer abandonment, rework or deferral. In the original DSH desktop or browser session, the owner can send “暂缓「整理报告」” for a named task or “这些旧任务先不管” for the last `codex_run` refusal before the message, including pre-upgrade receipts.
+When only the owner can resolve jobs with missing deliverables, `codex_run` asks the planner to list them via `ask_user_question` and offer abandonment, rework or deferral. In the original DSH desktop or browser session, the owner can send “暂缓「整理报告」” for a named task or “这些旧任务先不管” for the latest `codex_run` refusal when the authenticated message enters the queue, including pre-upgrade receipts. If a title matches several jobs, submit a new message with the job ID.
 
 Conductor matches the authenticated owner browser submission to the queued and delivered messages. Older messages and deferrals without this evidence require a fresh owner confirmation. Message fields alone, proxy answers, `plannerAnswers` and automatic continuation messages cannot grant deferral.
+
+Client code in the signed-in browser can submit through `conversation.send` or `session.prompt` with the same authentication as the composer. The plugin cannot distinguish the two and treats matching submissions as owner instructions. `dsh-plugin-mobile-gateway` and AI Hub (`dsh-mobile-plugin`) relay messages through the host. Those mobile routes lack the browser submission evidence required for deferral.
 
 `deferred-closeouts.json` in the state directory stores the session, browser request ID, user message ID, message time and job IDs. Deferred jobs retain their review state and allow new dispatches. Refusals, wake notifications and continuation prompts omit them. `codex_status` and `update_goal(action=complete)` still show “已暂缓” and the goal stays open until the jobs are resolved.
 
