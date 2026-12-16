@@ -1,6 +1,8 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pendingCloseout, closeoutDeferral, speculativeBase, SPECULATIVE_DEPTH } from './closeout.mjs';
@@ -32,6 +34,9 @@ function cleanReport(overrides = {}) {
 function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses = {} } = {}) {
   const tools = {};
   const handlers = {};
+  const connectionHooks = {};
+  const browserPeer = { principal: { kind: 'owner' } };
+  const steps = [];
   const starts = [];
   let seq = 0;
 
@@ -80,7 +85,16 @@ function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses
     apply({
       tools: { register(tool) { tools[tool.name] = tool; }, guard() {} },
       logger: { warn() {}, info() {} },
-      on(event, fn) { handlers[event] = fn; },
+      on(event, fn) {
+        handlers[event] = fn;
+        if (event === 'agent/pre-step') steps.push(fn);
+      },
+      inject(services, setup) {
+        if (services.includes('connection')) setup({
+          get: () => ({ browserPeer, admit: req => ({ peer: req.peer }) }),
+          on(event, fn) { connectionHooks[event] = fn; },
+        });
+      },
       get() { return undefined; },
     }, {
       workspaces: ['/work'],
@@ -98,7 +112,9 @@ function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses
     else process.env.LOCALAPPDATA = previousLocalAppData;
   }
 
-  return { tools, handlers, starts };
+  const preStep = (agent, messages) => steps.reduceRight((next, fn) =>
+    () => fn({ agent, messages, step: 1 }, next), async () => ({ kind: 'enter', messages }))();
+  return { tools, handlers, starts, preStep, connectionHooks, browserPeer };
 }
 
 function makeReworkFixtures() {
@@ -159,6 +175,188 @@ function makeReworkFixtures() {
   });
   return { now, orig, rework, verify };
 }
+
+function ownerCloseout({ historical = false } = {}) {
+  const stateDir = mkdtempSync(path.join(localAppData, 'defer-'));
+  writeFileSync(path.join(stateDir, 'closeout-since.json'), '{"since":100}');
+  const { orig } = makeReworkFixtures();
+  const jobs = ['J1', 'J2'].map((job_id, i) => ({
+    ...orig, job_id, thread_id: job_id, started_at: 120 + i, finished_at: 125 + i,
+    verification: { status: 'needs_changes', time: 128 + i },
+    files_changed: [], context: { ...orig.context, task: `旧任务${i + 1}` },
+    structured: cleanReport({
+      criteria: [{ criterion: acceptance[0], status: 'blocked', evidence: '待选择' }],
+      blockers: [{ id: 'q', kind: 'user_input', message: '待选择', question: '继续吗？', resolution: '' }],
+    }),
+  }));
+  const current = structuredClone(exec);
+  const log = current.agent.session.log;
+  const addReply = (text, source = { kind: 'user', principal: { kind: 'owner' } }) => {
+    const id = `m${log.length}`;
+    log.push({ type: 'user/message', time: Date.now() + log.length, data: { id, role: 'user', source, content: [{ type: 'text', text }] } });
+    return id;
+  };
+  if (historical) {
+    const refusal = { tool: 'codex_run', session: SESSION, unreviewed: [], needs_changes: ['J1'], at: '2026-12-15T19:20:07.056Z' };
+    const later = { ...refusal, needs_changes: ['J2'], at: '2026-12-15T19:50:00.000Z' };
+    writeFileSync(path.join(stateDir, 'closeout-refusals.jsonl'), [refusal, later].map(row => JSON.stringify(row)).join('\n') + '\n');
+    addReply('先不管旧账', { kind: 'user', rpcId: '00000000-0000-4000-8000-000000000001', clientTimeZone: 'Asia/Shanghai' });
+    log.at(-1).time = Date.parse('2026-12-15T19:37:34.317Z');
+    addReply('继续新任务');
+  }
+  const load = () => makeHarness({ config: { stateDir, plannerAnswers: true, ownerDecisions: 'planner' },
+    sessionJobs: jobs, statuses: Object.fromEntries(jobs.map(job => [job.job_id, job])) });
+  const h = load();
+  const submit = async (text, { peer = h.browserPeer, body = text } = {}) => {
+    const request = { requestId: randomUUID(), sessionId: SESSION, mode: 'queue', content: [{ type: 'text', text: body }] };
+    const payload = JSON.stringify({ method: 'session/prompt', payload: { args: { request } } });
+    const req = Object.assign(Readable.from([Buffer.from(payload)]), { peer, method: 'POST', url: '/api/session/prompt' });
+    const message = { id: randomUUID(), role: 'user', content: [{ type: 'text', text }],
+      source: { kind: 'user', rpcId: request.requestId, clientTimeZone: 'Asia/Shanghai' } };
+    await h.connectionHooks['connection/request'](req, {}, async () => {
+      let received = '';
+      for await (const chunk of req) received += chunk;
+      assert.equal(received, payload);
+      log.push({ type: 'agent/inbox/spliced', data: { inserted: [message] } });
+      h.connectionHooks['agent/inbox/inserted']({ agent: current.agent, message });
+    });
+    log.push({ type: 'user/message', time: Date.now() + log.length, data: structuredClone(message) });
+    return message.id;
+  };
+  const run = (plugin = h) => plugin.tools.codex_run.execute({ task: '检查另一个模块的配置', cwd: CWD, write: false, acceptance, wait_seconds: 0 }, current);
+  const status = async (id, plugin = h) => plugin.tools.codex_status.execute({ job_id: id }, current);
+  const goal = (plugin = h) => plugin.handlers['tools/execute']({ ...current, name: 'update_goal', arguments: { action: 'complete' } },
+    () => assert.fail('deferred jobs still block completion'));
+  return { stateDir, jobs, run, status, goal, addReply, submit, load, agent: current.agent };
+}
+
+test('owner closeout includes failed jobs with missing reports and marks deferred refusals before goal delivery checks', async () => {
+  const { run, submit, jobs, goal, status } = ownerCloseout();
+  for (const [i, job] of jobs.entries()) {
+    Object.assign(job, { status: 'failed', execution_status: 'failed', report_status: 'missing',
+      error_kind: i ? 'idle_timeout' : 'model_refused', files_changed_total: i ? 44 : 0 });
+    delete job.structured;
+    job.verification.criteria = [{ index: 1, status: 'blocked', evidence: '未交付' }];
+  }
+  await assert.rejects(run(), /ask_user_question.*放弃结案.*返工.*暂缓/s);
+  await submit('暂缓，先不做，也别让它们管到');
+  assert.equal((await run()).job_id, 'NEXT-1');
+  assert.match((await goal()).error.message, /已暂缓.*J1.*J2/);
+  assert.equal((await status('J1')).verification_status, 'needs_changes');
+});
+
+test('owner closeout suppresses only the deferred job notices on automatic and human turns', async () => {
+  const { run, agent, submit, load, stateDir } = ownerCloseout();
+  await assert.rejects(run(), /J1/);
+  await submit('暂缓 J1');
+  await assert.rejects(run(), /J2/);
+  const notice = id => ({ id, source: { kind: 'tool-jobs', form: 'notice' },
+    content: [{ type: 'text', text: `background job bg-${id} completed` }] });
+  for (const id of ['J1', 'J2']) {
+    agent.session.log.push({ type: 'job/registered', data: { jobId: `bg-${id}`, label: `Codex ${id}`, owner: SESSION, kind: 'codex' } });
+  }
+  writeFileSync(path.join(stateDir, 'held-notices.json'), JSON.stringify({ [SESSION]: [notice('J1')] }));
+  const { preStep } = load();
+  assert.equal((await preStep(agent, [notice('J1')])).kind, 'reject');
+  const user = { id: 'human', source: { kind: 'user' }, content: [{ type: 'text', text: '继续工作' }] };
+  const step = await preStep(agent, [notice('J1'), notice('J2'), user]);
+  assert.deepEqual(step.messages.map(m => m.id), ['J2', 'human']);
+});
+
+test('owner closeout asks once for abandonment, rework or deferral and lists every productless job', async () => {
+  const { run } = ownerCloseout();
+  await assert.rejects(run(), error => {
+    assert.match(error.message, /ask_user_question/);
+    for (const phrase of ['J1', 'J2', '放弃结案', '返工', '暂缓', '不要换入口']) assert.ok(error.message.includes(phrase), phrase);
+    assert.doesNotMatch(error.message, /codex_review \{/);
+    return true;
+  });
+});
+
+test('owner closeout rejects fabricated source fields without native prompt evidence', async () => {
+  const rpcId = '00000000-0000-4000-8000-000000000001';
+  const principal = { kind: 'owner' };
+  const admitted = [];
+  for (const source of [
+    { kind: 'user', rpcId, clientTimeZone: 'Asia/Shanghai' },
+    { kind: 'user', rpcId: 'plugin-auto-resume-123', principal },
+    { kind: 'user', rpcId, principal },
+    { kind: 'user', principal },
+  ]) {
+    const { run, addReply, agent, stateDir } = ownerCloseout();
+    await assert.rejects(run(), /J1/);
+    addReply('暂缓 J1、J2', source);
+    const log = agent.session.log;
+    const event = log.pop();
+    log.push({ type: 'agent/inbox/spliced', data: { inserted: [event.data] } }, event);
+    const dispatched = await run().then(() => true, error => {
+      assert.match(error.message, /J1.*J2/s);
+      return false;
+    });
+    if (dispatched || existsSync(path.join(stateDir, 'deferred-closeouts.json'))) admitted.push(source);
+  }
+  assert.deepEqual(admitted, []);
+});
+
+test('owner closeout accepts only a real user deferral and keeps the goal open across reloads', async () => {
+  const { run, status, goal, addReply, submit, stateDir, load } = ownerCloseout();
+  await assert.rejects(run(), /J1/);
+  for (const source of [
+    { kind: 'user-question-reply' }, { kind: 'user', via: 'codex-conductor' },
+    { kind: 'user', principal: { kind: 'share-viewer' } }, { kind: 'user', rpcId: 'auto-resume' },
+  ]) {
+    addReply('先不管旧账', source);
+    await assert.rejects(run(), /J1/);
+  }
+  await submit('暂缓 J1、J2', { peer: { principal: { kind: 'owner' } } });
+  await submit('暂缓 J1、J2', { body: '继续下一步' });
+  await submit('如果暂缓 J1 可以吗？');
+  await assert.rejects(run(), /J1/);
+  const messageId = await submit('这些旧任务先不管');
+  assert.equal((await run()).job_id, 'NEXT-1');
+  const saved = JSON.parse(readFileSync(path.join(stateDir, 'deferred-closeouts.json'), 'utf8'));
+  assert.ok(saved.some(entry => entry.message_id === messageId && entry.browser_prompt_id && Number.isFinite(entry.at)));
+  const reloaded = load();
+  const value = await status('J1', reloaded);
+  assert.match(value.next, /已暂缓/);
+  assert.equal(value.verification_status, 'needs_changes');
+  assert.match((await goal(reloaded)).error.message, /已暂缓.*J1.*J2/);
+});
+
+test('owner closeout requires a new authenticated prompt for unproven history and uses the last refusal', async () => {
+  const { run, status, submit, stateDir } = ownerCloseout({ historical: true });
+  writeFileSync(path.join(stateDir, 'deferred-closeouts.json'), JSON.stringify([
+    { session: SESSION, message_id: 'm1', at: Date.now(), job_ids: ['J1'] },
+  ]));
+  assert.doesNotMatch((await status('J1')).next, /已暂缓/);
+  await submit('这些旧任务先不管');
+  await assert.rejects(run(), error => {
+    assert.match(error.message, /J1/);
+    assert.doesNotMatch(error.message, /J2/);
+    return true;
+  });
+  assert.match((await status('J2')).next, /已暂缓/);
+  await submit('暂缓 J1');
+  assert.equal((await run()).job_id, 'NEXT-1');
+});
+
+test('owner closeout accepts a uniquely named subset, leaving other tasks blocking dispatch', async () => {
+  const { run, submit, jobs, load, agent } = ownerCloseout();
+  await assert.rejects(run(), /J1/);
+  await submit('旧任务1先不管');
+  await assert.rejects(run(), error => {
+    assert.match(error.message, /J2/);
+    assert.doesNotMatch(error.message, /J1/);
+    return true;
+  });
+  await assert.rejects(load().tools.codex_review.execute({}, { agent }), error => {
+    assert.match(error.message, /^缺少 job_id 参数。.*原样重发.*J2/);
+    assert.doesNotMatch(error.message, /J1/);
+    return true;
+  });
+  jobs[0].verification.time = Date.now() / 1000 + 60;
+  await assert.rejects(run(), /J1/);
+});
 
 // =============================================================================
 // 改法 1 放行测试（2 个）：改前在 origin/main 上应失败，改后应通过

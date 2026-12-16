@@ -141,12 +141,42 @@ function makeHarness({ config = {}, running = false, jobs, listed, statuses = {}
 // ============================================================================
 // Item 1: codex_run_batch
 // ============================================================================
+test('codex_run decodes JSON acceptance and preserves the original validation', async () => {
+  const { tools, starts } = makeHarness();
+  const args = { task: '检查本地输出是否包含指定字段', write: false, acceptance: JSON.stringify(acceptance) };
+  await tools.codex_run.execute(args, exec);
+  assert.deepEqual(starts[0].payload.context.acceptance, acceptance);
+  await assert.rejects(tools.codex_run.execute({ ...args, acceptance: '["短"]' }, exec), /acceptance/);
+  assert.equal(starts.length, 1);
+});
+
+test('codex_run_batch decodes jobs and nested acceptance before dispatch', async () => {
+  const { tools, starts } = makeHarness();
+  const item = { task: '检查本地输出是否包含指定字段', write: false, acceptance: JSON.stringify(acceptance) };
+  const batch = await tools.codex_run_batch.execute({ jobs: JSON.stringify([item]) }, exec);
+  assert.equal(batch.results[0].job_id, 'JOB-1');
+  assert.deepEqual(starts[0].payload.context.acceptance, acceptance);
+});
+
+test('codex_status decodes a JSON array of additional job IDs', async () => {
+  const { tools, calls } = makeHarness();
+  await tools.codex_status.execute({ job_id: 'JOB-1', job_ids: '["JOB-2"]' }, exec);
+  assert.ok(calls.some(({ argv }) => argv[0] === 'status' && argv[1] === 'JOB-2'));
+});
+
+test('codex_offset_check decodes a JSON object before validating the table', async () => {
+  const { tools } = makeHarness();
+  const table = { base_offset: '0x100', stride: '8', index: '1' };
+  const check = input => tools.codex_offset_check.execute({ table: input }, exec);
+  assert.deepEqual(await check(JSON.stringify(table)), await check(table));
+});
+
 test('Q1 array mistakes get a native JSON example without starting any work', async () => {
   const { tools, starts } = makeHarness();
   assert.match(tools.codex_run_batch.parameters.properties.jobs.description, /"jobs":\[\{/);
-  await assert.rejects(tools.codex_run_batch.execute({ jobs: '[{}]' }, exec), /不要.*字符串.*"jobs":\[\{/);
-  await assert.rejects(tools.codex_run.execute({ task: '检查本地输出是否包含指定字段', write: false, acceptance: '["检查输出字段"]' }, exec), /"acceptance":\[/);
-  await assert.rejects(tools.codex_status.execute({ job_id: 'JOB-1', job_ids: '["JOB-2"]' }, exec), /"job_ids":\[/);
+  await assert.rejects(tools.codex_run_batch.execute({ jobs: '[{' }, exec), /不要.*字符串.*"jobs":\[\{/);
+  await assert.rejects(tools.codex_run.execute({ task: '检查本地输出是否包含指定字段', write: false, acceptance: '{}' }, exec), /"acceptance":\[/);
+  await assert.rejects(tools.codex_status.execute({ job_id: 'JOB-1', job_ids: '["JOB-2"' }, exec), /"job_ids":\[/);
   assert.equal(starts.length, 0);
 });
 
