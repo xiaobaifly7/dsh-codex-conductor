@@ -383,6 +383,8 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     if (scenario === 'no-policy') delete planner.policy;
     const h = createPluginHarness({ ...fixture, sessionId: 'session-1122aa33-planner', log, planner });
     t.after(h.dispose);
+    const selection = { provider: 'magpie', model: 'group/deepseek' };
+    if (scenario === 'no-policy') h.exec.agent.model = { current: () => selection };
     const run = (tool, args) => h.tools.get(tool).execute(args, h.exec);
     assert.ok(h.tools.has('codex_planner_fallback'));
     await run('codex_intent', { action: 'open', quote, tag: '修订文案' });
@@ -446,6 +448,11 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     }
     const fallback = args => run('codex_planner_fallback', args);
     const inspect = () => fallback({ action: 'inspect', job_id, paths: ['src/a.txt'] });
+    if (scenario === 'no-policy') {
+      selection.provider = 'other';
+      await assert.rejects(inspect(), /受管 DeepSeek/);
+      selection.provider = 'magpie';
+    }
     if (scenario === 'legacy-resume') {
       delete parent.context.routing.planner_authorized;
       await assert.rejects(inspect(), /缺少原会话授权/);
@@ -488,6 +495,10 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     assert.deepEqual(view.files, [{ path: 'src/a.txt', text: 'a-initial\n' }]);
     const request = { action: 'submit', handle: view.handle, changes: [{ path: 'src/a.txt', text: '修订\n' }],
       criteria: [{ index: 1, status: 'met', evidence: 'src/a.txt 第 1 行' }] };
+    if (scenario === 'no-product') {
+      await assert.rejects(fallback({ ...request, job_id: 'other' }), /job_id/);
+      request.job_id = job_id;
+    }
     if (scenario === 'empty-changes') {
       const result = await fallback({ ...request, changes: [], criteria: [
         { index: 1, status: 'blocked', evidence: '缺少文案正文' }] });
@@ -563,6 +574,9 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     const route = child.context.routing;
     if (scenario === 'no-policy') {
       await planner.approval.check();
+      assert.equal(route.planner_actor, 'magpie/group/deepseek');
+      selection.model = 'group/other';
+      await assert.rejects(planner.approval.check(), /授权已撤销/);
       assert.equal(route.planner_reason, 'model_refused');
       assert.equal(planner.closures, 0);
       return;
@@ -633,7 +647,8 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     assert.equal(checks.length, 1);
     assert.equal(checks[0].context.routing.worktree_verify_commit, child.worktree_commit);
     assert.match(checks[0].context.acceptance[0], /原验收第 1 条/);
-    if (!['submit', 'failed-check', 'stopped-closeout'].includes(scenario)) return;
+    if (scenario === 'no-product') await assert.rejects(h.reviewJob(job_id), /先.*复核补交子单/);
+    if (!['submit', 'failed-check', 'stopped-closeout', 'no-product'].includes(scenario)) return;
     await assert.rejects(h.reviewJob(childId), /独立 Astra/);
     const check = checks[0];
     Object.assign(check, { status: 'completed', execution_status: 'completed', report_status: 'valid', finished_at: child.finished_at + 1,
@@ -657,6 +672,12 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       return;
     }
     const reviewed = await h.reviewJob(childId);
+    if (scenario === 'no-product') {
+      assert.equal(child.verification_status, 'verified');
+      await h.reviewJob(job_id, 'verified', `blocker:1: 补交子单 ${childId} 已通过独立核验`);
+      assert.equal(parent.verification_status, 'verified');
+      return;
+    }
     assert.match(reviewed.next, /原拒答.*自动结案/);
     assert.equal(child.verification_status, 'verified');
     assert.equal(parent.verification_status, 'accepted_deviations');

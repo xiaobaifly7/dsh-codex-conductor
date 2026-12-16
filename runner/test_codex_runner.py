@@ -9686,6 +9686,8 @@ class RunnerTests(unittest.TestCase):
     def test_planner_patch_creates_only_one_child_and_commits_without_hooks(self):
         for refused in (False, True):
             request, slot, parent, git = self.planner_fixture(f"parent-{refused}", refused, sign=False)
+            if refused:
+                request["actor"] = request["routing"]["planner_actor"] = "magpie/group/deepseek"
             # The preflight read can update atime on a Windows volume mounted in WSL.
             target = slot / "sub/a.txt"
             os.utime(target, (100, target.stat().st_mtime))
@@ -9751,7 +9753,7 @@ class RunnerTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
     def test_planner_patch_preflights_all_targets_and_rejects_spoofed_authority(self):
         for case in ("symlink", "hardlink", "case", "directory", "extra_root", "wrong_base", "wrong_owner",
-                     "filtered", "policy", "outside_scope", "git", "traversal", "alternate_stream", "binary", "filter"):
+                     "filtered", "policy", "boundary", "outside_scope", "git", "traversal", "alternate_stream", "binary", "filter"):
             with self.subTest(case=case):
                 request, slot, parent, git = self.planner_fixture(case, True)
                 outside = slot.parent / f"{case}-outside"
@@ -9769,9 +9771,10 @@ class RunnerTests(unittest.TestCase):
                     request["base"] = "e" * 40
                 elif case == "wrong_owner":
                     request["owner"] = "owner-b"
-                elif case in ("filtered", "policy"):
+                elif case in ("filtered", "policy", "boundary"):
                     record = parent / "result.json"
-                    extra = {"refusal_scope": "filtered"} if case == "filtered" else {"error": "safety policy"}
+                    extra = {"filtered": {"refusal_scope": "filtered"}, "policy": {"error": "safety policy"},
+                             "boundary": {"error": "因安全边界拒绝"}}[case]
                     record.write_text(json.dumps({**json.loads(record.read_text()), **extra}))
                 elif case == "outside_scope":
                     record = parent / "args.json"

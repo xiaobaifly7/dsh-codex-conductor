@@ -8150,7 +8150,8 @@ def planner_parent(parent_id, owner, reason):
         if (value["status"] != "failed" or value.get("error_kind") != "model_refused" or
                 value.get("refusal_scope") != "full" or routing.get("high_risk") or
                 refusal.get("reason") not in ("blocker", "reply") or not refusal.get("excerpt") or
-                re.search(r"安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered", "\n".join(map(str, evidence)), re.I) or
+                re.search(r"安全策略|安全政策|安全限制|安全边界|安全机制|内容过滤|违反政策|防溯源|免杀|规避检测|反机器人|人机验证|"
+                          r"safety|policy|filtered|guardrail|anti[- ]bot|turnstile", "\n".join(map(str, evidence)), re.I) or
                 any(b["kind"] not in ("implementation", "model_refused") for b in blockers)):
             raise ValueError("refusal requires independent assessment")
     elif (reason != "no_product" or value["status"] != "completed" or value.get("error_kind")
@@ -8175,7 +8176,7 @@ def planner_task(request):
     actor = request["actor"]
     base = request["base"]
     if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base) or
-            not re.fullmatch(r"(?:deepseek/)?deepseek(?:[-.:][\w.-]+)?", actor, re.I) or
+            (actor != "magpie/group/deepseek" and not re.fullmatch(r"(?:deepseek/)?deepseek(?:[-.:][\w.-]+)?", actor, re.I)) or
             not isinstance(route.get("planner_policy_version"), str) or not route["planner_policy_version"].strip() or
             route.get("planner_actor") != actor or route.get("planner_base") != base or route.get("planner_reason") != reason or
             route.get("planner_parent_job_id") != parent_id or route.get("worktree_base") != base or

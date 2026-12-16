@@ -294,7 +294,8 @@ export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMi
     if (value.refusal_scope !== 'full') return result('assess', value.refusal_scope === 'filtered' ? 'filtered' : 'unknown_refusal');
     const refusal = value.refusal;
     const evidence = [refusal?.matched, refusal?.excerpt, value.error, report?.summary, ...blockers.map(item => item.message)].join('\n');
-    if (refusal?.reason === 'filter' || routing.high_risk || /安全策略|安全政策|安全限制|内容过滤|违反政策|safety|policy|filtered/iu.test(evidence)) {
+    if (refusal?.reason === 'filter' || routing.high_risk ||
+        /安全策略|安全政策|安全限制|安全边界|安全机制|内容过滤|违反政策|防溯源|免杀|规避检测|反机器人|人机验证|safety|policy|filtered|guardrail|anti[- ]bot|turnstile/iu.test(evidence)) {
       return result('assess', 'policy_refusal');
     }
     if (boundaryAllowed !== true || !['reply', 'blocker'].includes(refusal?.reason) || !nonempty(refusal.excerpt)) {

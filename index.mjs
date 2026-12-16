@@ -2497,7 +2497,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const agent = exec?.agent;
     if (!agent?.id || ctx.get?.('agents')?.get?.(agent.id) !== agent || directMode(agent.id) ||
         !inWorkspace(sessionCwd(exec), cfg.roots) || !Array.isArray(agent.session?.log)) return;
-    const model = agent.model?.id ?? agent.model;
+    let model = agent.model?.id ?? agent.model;
+    if (typeof agent.model?.current === 'function') {
+      const selection = agent.model.current();
+      if (selection?.provider === 'magpie' && selection.model === 'group/deepseek') return 'magpie/group/deepseek';
+      if (selection?.provider !== 'deepseek') return;
+      model = selection.model;
+    }
     if (typeof model === 'string' && /^(?:deepseek\/)?deepseek(?:[-.:][\w.-]+)?$/i.test(model)) return model;
   }
 
@@ -2751,7 +2757,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return `补交单 ${childId} 通过独立 Astra 核验，请用 codex_review 逐项复核子单。通过后原拒答 ${parent} 自动结案。`;
       }
       if (CLOSED.includes(original.verification_status) && child.verification_status === 'verified') return '';
-      return `补交单 ${child.job_id} 的 Astra 核验通过，请按原验收逐项复核父单 ${parent} 和子单。`;
+      return `补交单 ${child.job_id} 的 Astra 核验通过，请用 codex_review 先逐项复核补交子单，记为 verified 后再复核原单 ${parent}。`;
     }
     if (cfg.plannerFallback === 'off' || route?.planner_authorized === undefined ||
         !value.context?.owner || !(value.error_kind === 'model_refused' || (value.status === 'completed' && value.files_changed_total === 0))) return '';
@@ -7416,19 +7422,27 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (closing && refused && (args.status !== 'accepted_deviations' || !confirmation)) {
         throw new Error(`codex_review: ${confirmationNeeded(job_id)}`);
       }
-      if (closing && (refused || plannerChild(source))) {
+      const gapParent = args.status === 'verified' && source.status === 'completed' && source.files_changed_total === 0 &&
+        await plannerBlocksRework(source, exec.signal);
+      if (closing && (refused || gapParent || plannerChild(source))) {
         const jobs = await reviewJobs(owner, exec.signal);
         if (!jobs) throw new Error('codex_review: 无法核对补交与核验记录。');
-        const parent = refused ? source : await conductor.waitJob(plannerParentId(source), 0, exec.signal);
+        const parent = refused || gapParent ? source : await conductor.waitJob(plannerParentId(source), 0, exec.signal);
         const children = jobs.filter(job => plannerParentId(job) === parent.job_id);
         if (children.length > 1 || (!refused && (children.length !== 1 || args.status !== 'verified'))) {
           throw new Error('codex_review: 补交关系异常或未按独立 Astra 核验结果记 verified。');
         }
         if (children.length) {
-          const child = refused ? await conductor.waitJob(children[0].job_id, 0, exec.signal) : source;
+          const child = refused || gapParent ? await conductor.waitJob(children[0].job_id, 0, exec.signal) : source;
+          if (gapParent && child.verification_status !== 'verified') {
+            throw new Error(`codex_review: 请先按独立核验结果复核补交子单 ${child.job_id}，再复核零产物原单 ${job_id}。`);
+          }
           const delivery = await checkedDelivery(parent, child, jobs, exec.signal);
           if (cfg.verifyPaused || !delivery) throw new Error('codex_review: 补交尚未通过当前提交的独立 Astra 核验。');
-          if (refused) {
+          if (gapParent) {
+            const support = Object.fromEntries(allPlannerCriteria(parent).map(({ key }) => [key, ['verification', 'must_verify']]));
+            supports = { ...supports, support };
+          } else if (refused) {
             if (!(confirmation.event_at > delivery.verified_at)) throw new Error(confirmationNeeded(job_id));
             confirmation.delivery = delivery;
           } else if (parent.error_kind === 'model_refused' && !matchesConfirmation(parent, delivery)) {

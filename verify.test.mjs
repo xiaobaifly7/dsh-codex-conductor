@@ -18,6 +18,18 @@ const exec = { agent: { id: 'verify-session', session: { header: { cwd: '/work/p
 const acceptance = ['核对原任务书及产物', '逐条核实结论的原始出处'];
 const gemini = { command: 'C:\\tools\\agy.exe', model: 'gemini-4-carbon-high', effort: 'high' };
 
+test('planner verification points to the actual Git snapshot and asks for exact criteria', async () => {
+  const { verificationTask } = await import('./task-prompts.mjs');
+  const source = sourceJob();
+  source.log_dir = '/runner/jobs/child';
+  source.worktree_commit = '1'.repeat(40);
+  source.context.routing = { planner_parent_job_id: 'P', worktree_job_id: 'j-12345678', worktree_base: '2'.repeat(40) };
+  const task = verificationTask(source);
+  assert.ok(task.includes(`git diff ${source.context.routing.worktree_base}..${source.worktree_commit}`));
+  assert.doesNotMatch(task, /diff\.patch|\/runner\/jobs\/child\/evidence/);
+  assert.match(task, /criterion.*逐字/);
+});
+
 function report(criteria = acceptance) {
   return { summary: '已核对结论及其出处',
     criteria: criteria.map(criterion => ({ criterion, status: 'met', evidence: 'docs/result.md:12 与 src/input.js:8 相符' })),

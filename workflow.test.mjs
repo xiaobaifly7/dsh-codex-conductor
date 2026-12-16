@@ -38,6 +38,9 @@ test('planner fallback separates full refusals from filtering, partial delivery 
   assert.equal(decide({ refusal_scope: 'filtered' }, allow).action, 'assess');
   assert.equal(decide({ refusal_scope: undefined }, allow).action, 'assess');
   assert.equal(decide({ refusal: { reason: 'reply', excerpt: '触发安全策略' } }, allow).action, 'assess');
+  for (const excerpt of ['因安全边界拒绝', '无法协助防溯源扫描', 'anti-bot challenge']) {
+    assert.equal(decide({ refusal: { reason: 'reply', excerpt } }, allow).reason, 'policy_refusal');
+  }
   assert.equal(decide({ refusal_scope: 'partial' }, allow).action, 'review');
   assert.equal(decide({ worktree_delivery_paths: ['src/csv.js'] }, allow).action, 'review');
   assert.equal(decide({ report: { ...value.report, items_obtained: 1 } }, allow).action, 'review');
