@@ -803,7 +803,8 @@ for (const scenario of ['slot pool ancestor', 'drive-relative path', 'junction f
     if (scenario === 'drive-relative path') {
       const windowsPath = process.platform === 'win32' ? cwd : `C:${cwd.replaceAll('/', '\\')}`;
       root = windowsPath.replace(':\\', ':');
-      target = `${root}\\saved.txt`;
+      // POSIX 的 syncIgnored 会先拒绝含冒号的 scope，单测 writable_roots 才会走到换槽守卫。
+      target = process.platform === 'win32' ? `${root}\\saved.txt` : null;
     } else if (scenario === 'junction followed by .. into the skipped slot') {
       const other = path.join(fixture.base, 'other');
       const sub = path.join(fixture.base, 'real', 'sub');
@@ -817,9 +818,10 @@ for (const scenario of ['slot pool ancestor', 'drive-relative path', 'junction f
     }
 
     await assert.rejects(invoke('codex_run', {
-      ...run, cwd: fixture.repo, resume: parent.thread_id, fresh: false, scope: [target], writable_roots: [root],
+      ...run, cwd: fixture.repo, resume: parent.thread_id, fresh: false,
+      scope: target ? [target] : run.scope, writable_roots: [root],
     }), error => {
-      assert.ok(error.message.includes(`scope（${target}）`), error.message);
+      if (target) assert.ok(error.message.includes(`scope（${target}）`), error.message);
       assert.ok(error.message.includes(`writable_roots（${root}）`), error.message);
       return true;
     });
