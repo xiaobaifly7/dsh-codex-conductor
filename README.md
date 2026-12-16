@@ -23,13 +23,13 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 ### 暂缓旧任务
 
-当 `codex_run` 只被需用户决定的无交付任务挡住时，规划端应立即用 `ask_user_question` 列出任务，提供放弃结案、返工、暂缓三个选项。暂缓请由用户本人在已登录的 DSH 桌面或网页原会话输入框直接发消息，例如“暂缓「整理报告」”或“这些旧任务先不管”。未点名时，插件在消息通过认证并入队时锁定同会话最近一次 `codex_run` 拒绝清单，支持升级前的回执。标题匹配多个任务时，请重新发送明确的任务编号，例如“暂缓 J1”。
+当 `codex_run` 只被需用户决定的无交付任务挡住时，规划端应立即用 `ask_user_question` 列出任务。能核实本人提交时，提供放弃结案、返工、暂缓三个选项。环境缺少浏览器认证服务时只提供前两项，推迟处理请到电脑端 DSH 原会话输入框操作。先前核实并保存的暂缓记录在两种环境下同样有效。
 
-插件核对宿主认证的浏览器提交、入队消息和最终会话记录。仅有 `rpcId`、`owner` 字段或历史消息不能证明本人提交。缺少原生提交凭据的旧消息和旧暂缓记录需要本人重新确认。问答代答、`plannerAnswers` 和自动续接消息均无效。
+在原会话直接发送“暂缓「整理报告」”或“这些旧任务先不管”。未点名时，插件在消息通过认证并入队时锁定同会话最近一次 `codex_run` 拒绝清单，支持升级前的回执。标题匹配多个任务时，请重新发送明确的任务编号，例如“暂缓 J1”。
 
-已登录浏览器内的客户端程序调用 `conversation.send` 或 `session.prompt` 代发消息时，与输入框提交走同一认证路径。插件无法区分两者，符合暂缓语法的代发消息也视同本人提交。当前 `dsh-plugin-mobile-gateway` 和 AI Hub 的 `dsh-mobile-plugin` 在宿主侧转发，缺少这项浏览器提交凭据。从这两个手机入口发送“这些旧任务先不管”不会触发暂缓。
+插件核对提交来源、入队消息与最终会话记录。电脑端接受已登录的 DSH 桌面或网页输入框提交。同一浏览器内的客户端程序调用 `conversation.send` 或 `session.prompt` 代发时走相同认证路径，符合语法的代发消息也视同本人提交。手机端支持 `dsh-plugin-mobile-gateway` 已配对设备的直接消息，需网关在入队时提供 `whaleness.phone-request-sources.v1` 来源登记。AI Hub 的 `dsh-mobile-plugin` 尚未提供可区分手动输入和程序转发的凭据，请改用电脑端。仅有 `rpcId`、`owner` 字段或历史消息无法确认来源。问答代答、`plannerAnswers` 和自动续接均无效。
 
-插件在状态目录的 `deferred-closeouts.json` 记录会话、浏览器提交 ID、用户消息 ID、消息时间和任务号，保留原验收状态。暂缓后可派新单，拒绝回执、唤醒和续轮提示跳过这些任务。`codex_status` 和 `update_goal(action=complete)` 的收尾检查仍显示“已暂缓”，目标须等这些任务处理完才能完成。
+`deferred-closeouts.json` 记录会话、浏览器或手机请求 ID、用户消息 ID、时间和任务号，保留原验收状态。暂缓后可派新单，拒绝回执、唤醒和续轮提示跳过这些任务。`codex_status` 和 `update_goal(action=complete)` 的收尾检查仍显示“已暂缓”。后续复核会使旧暂缓失效，用户也可再明确确认放弃。任务清单查询失败或未取全时，目标暂不能完成。
 
 `codex_review` 需要显式传入 `job_id`。漏传时，如果本会话只有一个待收尾任务，回执会给出编号。保留本次验收内容，补上编号后重新提交。`criteria`、`codex_run.acceptance` 等数组或对象参数即使被模型编码成 JSON 字符串，也会在还原后接受原有校验。
 
@@ -776,13 +776,13 @@ After an upgrade, `guarded` rechecks `0.9.282` jobs marked `planner_authorized: 
 
 ### Deferring earlier jobs
 
-When only the owner can resolve jobs with missing deliverables, `codex_run` asks the planner to list them via `ask_user_question` and offer abandonment, rework or deferral. In the original DSH desktop or browser session, the owner can send “暂缓「整理报告」” for a named task or “这些旧任务先不管” for the latest `codex_run` refusal when the authenticated message enters the queue, including pre-upgrade receipts. If a title matches several jobs, submit a new message with the job ID.
+When only the owner can resolve jobs with missing deliverables, `codex_run` asks the planner to list them via `ask_user_question` and offer abandonment, rework or deferral. Where browser authentication is unavailable, the receipt offers the first two choices and directs the owner to the original desktop DSH session for deferral. Previously authenticated deferrals still apply.
 
-Conductor matches the authenticated owner browser submission to the queued and delivered messages. Older messages and deferrals without this evidence require a fresh owner confirmation. Message fields alone, proxy answers, `plannerAnswers` and automatic continuation messages cannot grant deferral.
+Send “暂缓「整理报告」” to name a job or “这些旧任务先不管” for the latest `codex_run` refusal when the authenticated message enters the queue, including pre-upgrade receipts. If a title matches several jobs, send a new message with the job ID.
 
-Client code in the signed-in browser can submit through `conversation.send` or `session.prompt` with the same authentication as the composer. The plugin cannot distinguish the two and treats matching submissions as owner instructions. `dsh-plugin-mobile-gateway` and AI Hub (`dsh-mobile-plugin`) relay messages through the host. Those mobile routes lack the browser submission evidence required for deferral.
+The plugin matches the authenticated request to the queued and delivered messages. Client code using `conversation.send` or `session.prompt` in the signed-in browser shares the composer's authentication and can submit matching instructions. Direct messages from paired devices through `dsh-plugin-mobile-gateway` require a live `whaleness.phone-request-sources.v1` entry at enqueue time. AI Hub (`dsh-mobile-plugin`) lacks equivalent evidence distinguishing direct input from automated forwarding. Use desktop DSH for that route. Message fields alone, proxy answers and automatic continuation cannot grant deferral.
 
-`deferred-closeouts.json` in the state directory stores the session, browser request ID, user message ID, message time and job IDs. Deferred jobs retain their review state and allow new dispatches. Refusals, wake notifications and continuation prompts omit them. `codex_status` and `update_goal(action=complete)` still show “已暂缓” and the goal stays open until the jobs are resolved.
+`deferred-closeouts.json` stores the session, browser or phone request ID, user message ID, time and job IDs. Deferred jobs retain their review state and allow new dispatches. Refusals, wake notifications and continuation prompts omit them. `codex_status` and `update_goal(action=complete)` still show “已暂缓”. A later review supersedes the deferral, and the owner can still explicitly confirm abandonment. Goal completion requires a successful, complete job listing.
 
 `codex_review` requires an explicit `job_id`. If it is missing and only one job awaits closeout in the session, the error identifies that job. Resubmit the same review with the ID. Array and object fields such as `criteria` and `codex_run.acceptance` also accept JSON-encoded values and apply the same validation after decoding.
 

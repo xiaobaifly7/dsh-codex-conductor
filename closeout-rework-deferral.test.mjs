@@ -32,13 +32,14 @@ function cleanReport(overrides = {}) {
   };
 }
 
-function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses = {} } = {}) {
+function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses = {}, connection = true, agent, listPage } = {}) {
   const tools = {};
   const handlers = {};
   const connectionHooks = {};
   const browserPeer = { principal: { kind: 'owner' } };
   const steps = [];
   const starts = [];
+  const reviews = [];
   let seq = 0;
 
   const run = async (_cfg, argv, options = {}) => {
@@ -67,12 +68,18 @@ function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses
     }
     if (argv[0] === 'list') {
       if (argv.includes('--started-between')) {
+        if (listPage) return listPage();
         return { jobs: structuredClone(sessionJobs), total: sessionJobs.length };
       }
       if (argv.includes('--status')) {
         return { jobs: structuredClone(runningJobs), total: runningJobs.length };
       }
       return { jobs: [], total: 0 };
+    }
+    if (argv[0] === 'review') {
+      const review = JSON.parse(options.stdin);
+      reviews.push(review);
+      return { ...statuses[argv[1]], verification_status: review.status, verification: { ...review, time: Date.now() / 1000 + 1 } };
     }
     if (argv[0] === 'repeat-guard') return { status: 'completed', blocks: [], standing: [] };
     if (argv[0] === 'products') return { status: 'completed', owner: SESSION, paths: [] };
@@ -91,12 +98,12 @@ function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses
         if (event === 'agent/pre-step') steps.push(fn);
       },
       inject(services, setup) {
-        if (services.includes('connection')) setup({
+        if (connection && services.includes('connection')) setup({
           get: () => ({ browserPeer, admit: req => ({ peer: req.peer }) }),
           on(event, fn) { connectionHooks[event] = fn; },
         });
       },
-      get() { return undefined; },
+      get(name) { if (name === 'agents' && agent) return { get: id => id === agent.id ? agent : undefined }; },
     }, {
       workspaces: ['/work'],
       allowHostAccess: true,
@@ -115,7 +122,7 @@ function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses
 
   const preStep = (agent, messages) => steps.reduceRight((next, fn) =>
     () => fn({ agent, messages, step: 1 }, next), async () => ({ kind: 'enter', messages }))();
-  return { tools, handlers, starts, preStep, connectionHooks, browserPeer };
+  return { tools, handlers, starts, reviews, preStep, connectionHooks, browserPeer };
 }
 
 function makeReworkFixtures() {
@@ -201,12 +208,16 @@ function ownerCloseout({ historical = false } = {}) {
     const refusal = { tool: 'codex_run', session: SESSION, unreviewed: [], needs_changes: ['J1'], at: '2026-12-15T19:20:07.056Z' };
     const later = { ...refusal, needs_changes: ['J2'], at: '2026-12-15T19:50:00.000Z' };
     writeFileSync(path.join(stateDir, 'closeout-refusals.jsonl'), [refusal, later].map(row => JSON.stringify(row)).join('\n') + '\n');
+    writeFileSync(path.join(stateDir, 'deferred-closeouts.json'), JSON.stringify([
+      { session: SESSION, message_id: 'm1', at: Date.now(), job_ids: ['J1'] },
+    ]));
     addReply('先不管旧账', { kind: 'user', rpcId: '00000000-0000-4000-8000-000000000001', clientTimeZone: 'Asia/Shanghai' });
     log.at(-1).time = Date.parse('2026-12-15T19:37:34.317Z');
     addReply('继续新任务');
   }
-  const load = () => makeHarness({ config: { stateDir, plannerAnswers: true, ownerDecisions: 'planner' },
-    sessionJobs: jobs, statuses: Object.fromEntries(jobs.map(job => [job.job_id, job])) });
+  const load = (options = {}) => makeHarness({ config: { stateDir, plannerAnswers: true, ownerDecisions: 'planner', ...options.config },
+    sessionJobs: jobs, statuses: Object.fromEntries(jobs.map(job => [job.job_id, job])),
+    connection: options.connection, listPage: options.listPage, agent: options.agent });
   const h = load();
   const submit = async (text, { peer = h.browserPeer, body = text, whileQueued } = {}) => {
     const request = { requestId: randomUUID(), sessionId: SESSION, mode: 'queue', content: [{ type: 'text', text: body }] };
@@ -229,8 +240,131 @@ function ownerCloseout({ historical = false } = {}) {
   const status = async (id, plugin = h) => plugin.tools.codex_status.execute({ job_id: id }, current);
   const goal = (plugin = h) => plugin.handlers['tools/execute']({ ...current, name: 'update_goal', arguments: { action: 'complete' } },
     () => assert.fail('deferred jobs still block completion'));
-  return { stateDir, jobs, run, status, goal, addReply, submit, load, agent: current.agent };
+  return { stateDir, jobs, run, status, goal, addReply, submit, load, agent: current.agent, hooks: h.connectionHooks };
 }
+
+test('deferred jobs block Goal completion when the runner list fails or is incomplete', async () => {
+  const { run, submit, goal, load } = ownerCloseout();
+  await assert.rejects(run(), /J1.*J2/s);
+  await submit('这些旧任务先不管');
+  assert.equal((await run()).job_id, 'NEXT-1');
+  for (const page of [{ status: 'failed', error: 'list failed' }, { jobs: [], eof: false }, { jobs: [], total: 2 }]) {
+    const result = await goal(load({ listPage: () => page }));
+    assert.equal(result.isError, true);
+    assert.match(result.error.message, /任务清单.*暂不能.*完成/);
+  }
+});
+
+test('guarded review accepts a later owner confirmation of a deferred refusal', async () => {
+  const { jobs, run, submit, addReply, load, agent, status } = ownerCloseout();
+  const job = jobs[0];
+  Object.assign(job, { status: 'failed', execution_status: 'failed', error_kind: 'model_refused', refusal_scope: 'full',
+    structured: cleanReport() });
+  job.context.routing = { planner_authorized: true };
+  agent.model = 'deepseek';
+  await assert.rejects(run(), /J1/);
+  await submit('暂缓 J1');
+  assert.match((await status('J1')).next, /已暂缓/);
+  const h = load({ agent, config: { plannerFallback: 'guarded' } });
+  const review = () => h.tools.codex_review.execute({ job_id: 'J1', status: 'accepted_deviations', notes: '本人确认放弃原拒答',
+    criteria: [{ index: 1, status: 'met', evidence: '替代单已通过核验' }] }, { agent });
+  await assert.rejects(review(), /本人|授权已撤销/);
+  assert.equal(h.reviews.length, 0);
+  addReply('确认接受 J1 原拒答');
+  await review();
+  assert.equal(h.reviews.length, 1);
+  assert.equal(h.reviews[0].status, 'accepted_deviations');
+  assert.equal(h.reviews[0].planner_resolution, undefined);
+});
+
+test('title deferral takes effect on first status and expires for dispatch and notices together', async () => {
+  const { jobs, run, submit, status, load, agent } = ownerCloseout();
+  await assert.rejects(run(), /J1/);
+  await submit('暂缓「旧任务1」');
+  assert.match((await status('J1')).next, /已暂缓/);
+  agent.session.log.push({ type: 'job/registered', data: { jobId: 'bg-J1', label: 'Codex J1', owner: SESSION, kind: 'codex' } });
+  const notice = { id: 'notice', source: { kind: 'tool-jobs', form: 'notice' },
+    content: [{ type: 'text', text: 'background job bg-J1 completed' }] };
+  const { preStep } = load();
+  assert.equal((await preStep(agent, [notice])).kind, 'reject');
+  jobs[0].verification.time = Date.now() / 1000 + 1;
+  await assert.rejects(run(), /J1/);
+  assert.doesNotMatch((await status('J1')).next, /已暂缓/);
+  assert.deepEqual((await preStep(agent, [notice])).messages, [notice]);
+});
+
+test('missing review ID never points to running rework or an incomplete list', async () => {
+  const { orig, rework } = makeReworkFixtures();
+  const running = rework();
+  for (const page of [{ jobs: [orig, running], total: 2 }, { jobs: [orig], eof: false }, { jobs: [orig], total: 2 }]) {
+    const h = makeHarness({ listPage: () => page, statuses: { [orig.job_id]: orig, [running.job_id]: running } });
+    await assert.rejects(h.tools.codex_review.execute({}, exec), error => {
+      assert.match(error.message, /缺少 job_id 参数.*codex_jobs/);
+      assert.doesNotMatch(error.message, /原样重发|REWORK-2|ORIG-1/);
+      return true;
+    });
+  }
+});
+
+test('implementation-only gaps send the planner to codex_continue without an owner question', async () => {
+  const { jobs, run } = ownerCloseout();
+  for (const job of jobs) {
+    job.verification.blockers = [{ id: 'fix', kind: 'implementation', message: '需修复', question: '', resolution: '' }];
+    job.structured.blockers = job.verification.blockers;
+  }
+  await assert.rejects(run(), error => {
+    assert.match(error.message, /codex_continue.*返工/);
+    assert.doesNotMatch(error.message, /owner_only|ask_user_question|先问用户/);
+    return true;
+  });
+});
+
+test('without browser admission only existing deferrals apply and the receipt directs users to desktop', async () => {
+  const { run, submit, status, load, stateDir } = ownerCloseout();
+  await assert.rejects(run(), /J1/);
+  await submit('暂缓 J1');
+  await assert.rejects(run(), /J2/);
+  assert.ok(globalThis[Symbol.for('dsh-codex-conductor.stores')].delete(realPathKey(stateDir)));
+  const offline = load({ connection: false });
+  assert.match((await status('J1', offline)).next, /已暂缓/);
+  await assert.rejects(run(offline), error => {
+    assert.match(error.message, /放弃结案.*返工.*电脑端 DSH.*输入框.*J2/s);
+    assert.doesNotMatch(error.message, /J1|三个选项|暂缓/);
+    return true;
+  });
+});
+
+test('paired phone deferral binds a live gateway admission to the queued and delivered message', async t => {
+  const key = Symbol.for('whaleness.phone-request-sources.v1');
+  const admissions = new Map();
+  globalThis[key] = { admissions };
+  t.after(() => { delete globalThis[key]; });
+  const { run, hooks, agent, status, load, stateDir } = ownerCloseout();
+  await assert.rejects(run(), /J1.*J2/s);
+  function send({ admitted = true, session = SESSION, change = () => {} } = {}) {
+    const requestId = `phone-${randomUUID()}`;
+    const message = { id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: requestId },
+      content: [{ type: 'text', text: '这些旧任务先不管' }] };
+    if (admitted) admissions.set(JSON.stringify([session, requestId]), {
+      source: { gatewayId: 'gateway', deviceId: 'paired', requestId, receivedAt: performance.now() },
+    });
+    hooks['agent/inbox/inserted']({ agent, message });
+    admissions.clear();
+    const data = structuredClone(message);
+    change(data);
+    agent.session.log.push({ type: 'user/message', time: Date.now(), data });
+  }
+  send({ admitted: false });
+  send({ session: 'another-session' });
+  send({ change: data => { data.id = randomUUID(); } });
+  send({ change: data => { data.source.rpcId = 'other'; } });
+  send({ change: data => { data.content[0].text = '暂缓 J1'; } });
+  await assert.rejects(run(), /J1.*J2/s);
+  send();
+  assert.equal((await run()).job_id, 'NEXT-1');
+  assert.ok(globalThis[Symbol.for('dsh-codex-conductor.stores')].delete(realPathKey(stateDir)));
+  assert.match((await status('J1', load())).next, /已暂缓/);
+});
 
 test('owner closeout includes failed jobs with missing reports and marks deferred refusals before goal delivery checks', async () => {
   const { run, submit, jobs, goal, status } = ownerCloseout();
@@ -356,11 +490,31 @@ test('owner closeout accepts only a real user deferral and keeps the goal open a
   assert.match((await goal(reloaded)).error.message, /已暂缓.*J1.*J2/);
 });
 
-test('owner closeout requires a new authenticated prompt for unproven history and uses the last refusal', async () => {
-  const { run, status, submit, stateDir } = ownerCloseout({ historical: true });
+test('owner closeout reload reads disk additions over a shared empty cache', async () => {
+  const { run, jobs, stateDir, load } = ownerCloseout();
+  jobs[1].verification_status = 'verified';
+  await assert.rejects(run(), /J1/);
   writeFileSync(path.join(stateDir, 'deferred-closeouts.json'), JSON.stringify([
-    { session: SESSION, message_id: 'm1', at: Date.now(), job_ids: ['J1'] },
+    { session: SESSION, message_id: 'm1', browser_prompt_id: randomUUID(), at: Date.now(), job_ids: ['J1'] },
   ]));
+  await assert.rejects(run(), /J1/);
+  assert.equal((await run(load())).job_id, 'NEXT-1');
+});
+
+test('owner closeout reload drops a shared deferral after the file is cleared', async () => {
+  const { run, submit, status, stateDir, load } = ownerCloseout();
+  await assert.rejects(run(), /J1/);
+  await submit('暂缓 J1');
+  assert.match((await status('J1')).next, /已暂缓/);
+  writeFileSync(path.join(stateDir, 'deferred-closeouts.json'), '[]');
+  assert.match((await status('J1')).next, /已暂缓/);
+  const reloaded = load();
+  assert.doesNotMatch((await status('J1', reloaded)).next, /已暂缓/);
+  await assert.rejects(run(reloaded), /J1.*J2/s);
+});
+
+test('owner closeout requires a new authenticated prompt for unproven history and uses the last refusal', async () => {
+  const { run, status, submit } = ownerCloseout({ historical: true });
   assert.doesNotMatch((await status('J1')).next, /已暂缓/);
   await submit('这些旧任务先不管');
   await assert.rejects(run(), error => {

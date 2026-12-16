@@ -171,6 +171,17 @@ test('codex_offset_check decodes a JSON object before validating the table', asy
   assert.deepEqual(await check(JSON.stringify(table)), await check(table));
 });
 
+test('JSON recovery leaves oversized or deeply nested fields to the original validator', async () => {
+  const { tools } = makeHarness();
+  const check = args => tools.codex_offset_check.execute(args, exec);
+  const deep = '['.repeat(10000) + ']'.repeat(10000);
+  assert.equal((await check({ sections: deep, target_va: '0x10' })).reason, 'empty_sections');
+  const invalid = await check({ table: 'not JSON' });
+  for (const table of [`{"extra":${deep}}`, `{"base_offset":"0x100","stride":"8","index":"1","extra":"${'x'.repeat(1_048_576)}"}`]) {
+    assert.deepEqual(await check({ table }), invalid);
+  }
+});
+
 test('Q1 array mistakes get a native JSON example without starting any work', async () => {
   const { tools, starts } = makeHarness();
   assert.match(tools.codex_run_batch.parameters.properties.jobs.description, /"jobs":\[\{/);
