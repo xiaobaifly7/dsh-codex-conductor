@@ -79,7 +79,8 @@ const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-ca
 const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, listProjectConversations, findSameProjectConversation, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
 const {
   createIntentStore, createAutoResolveStore, readSessionUtterances, isHumanUserEvent, buildSessionIntents, buildExecJobLineages, runnerJobPages,
-  canonicalIntentId, intentNumber, intentEchoLine, isInheritedHistoryIntent, findUnsupersededFailedWriteJobs, isUncontinuableFailedJob, autoResolveConflictKey,
+  canonicalIntentId, intentNumber, intentEchoLine, isInheritedHistoryIntent, findUnsupersededFailedWriteJobs,
+  isUnstartedBaselineFailure, isUncontinuableFailedJob, autoResolveConflictKey,
   AUTO_RESOLVE_MAX_ATTEMPTS, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS, UTTERANCE_ID_RE,
 } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
 const { deriveSession, steerDeriveSession } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
@@ -9047,10 +9048,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       : (reusedRetained && (explicitReuseTarget || parentIsPerJob) && (effectiveIntentBranch || convEntry.branch)
         ? [`refs/heads/${effectiveIntentBranch || convEntry.branch}`]
         : null);
+    // runner 只收到映射后的 cwd，在此记录规划端是否指定了槽位。
+    const pinned = placed.requestedSlotId || continuation || routing?.auto_resolve || routing?.planner_parent_job_id;
     const nextRouting = {
       ...routing,
       ...(routing?.required_writes ? { required_writes: nextArgs.required_writes } : {}),
       worktree_path: acquired.path,
+      worktree_selection: acquired.retained_warning ? 'auto_switch' : pinned ? 'pinned' : 'auto',
       worktree_branch: acquired.branch,
       worktree_repo: repo,
       worktree_conv_branch: convEntry.branch,
@@ -12900,7 +12904,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       const depJobs = jobs.filter(j => jobToIntent.get(j.job_id) === depId && !closedContradictionIds.has(j.job_id));
       const depExecJobs = depJobs.filter(j => !j.context?.verification_of && (j.execution_status ?? j.status) !== 'cancelled');
-      if (depExecJobs.length === 0) {
+      if (!depExecJobs.some(j => !isUnstartedBaselineFailure(j, ctx))) {
         unmergedDeps.push(depId);
         continue;
       }
@@ -12925,7 +12929,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         unmergedDeps.push(depId);
         continue;
       }
-      const depFailedWrite = findUnsupersededFailedWriteJobs(depExecJobs, { closedContradictionJobIds: closedContradictionIds }).length > 0;
+      const depFailedWrite = findUnsupersededFailedWriteJobs(depExecJobs, { closedContradictionJobIds: closedContradictionIds, ctx }).length > 0;
       if (depFailedWrite) {
         unmergedDeps.push(depId);
         continue;
@@ -12967,7 +12971,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
 
     // 4. 本目的不能存在失败且尚未被后续成功续接/原地复用单替代的写单（复用 intent.mjs 续接链判定，排除已结案的矛盾解冲突单）
-    const failedWrites = findUnsupersededFailedWriteJobs(mine, { closedContradictionJobIds: closedContradictionIds });
+    const failedWrites = findUnsupersededFailedWriteJobs(mine, { closedContradictionJobIds: closedContradictionIds, ctx });
     if (failedWrites.length) {
       const failedIds = failedWrites.map(j => j.job_id).join('、');
       const uncontinuable = failedWrites.filter(isUncontinuableFailedJob);

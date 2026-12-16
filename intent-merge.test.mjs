@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as nodeFs from 'node:fs';
 import { apply } from './index.mjs';
-import { computeIntentState, buildSessionIntents } from './intent.mjs';
+import { computeIntentState, buildSessionIntents, findUnsupersededFailedWriteJobs } from './intent.mjs';
 import {
   auditIntentCommits, configureRawFs, ensureIntentBranch, intentBranchName, mergeIntentToMain, mergeJobToIntent, openWorktree, acquireJobWorktree, realPathKey,
 } from './worktree.mjs';
@@ -115,7 +115,7 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     for (const key of [
       'speculative_on', 'concurrent_with', 'worktree_conv_branch', 'worktree_intent_branch',
       'worktree_lock_base', 'worktree_job_id', 'worktree_path', 'worktree_branch',
-      'worktree_repo', 'worktree_base', 'worktree_lock_all', 'worktree_verify_owner', 'worktree_verify_slot', 'intent_id',
+      'worktree_repo', 'worktree_base', 'worktree_selection', 'worktree_lock_all', 'worktree_verify_owner', 'worktree_verify_slot', 'intent_id',
       'planner_parent_job_id', 'planner_reason', 'supersedes_job_id', 'planner_authorized',
     ]) {
       if (routing[key]) listedCtx[key] = routing[key];
@@ -729,6 +729,7 @@ for (const scenario of ['different HEAD', 'unreadable HEAD', 'matching HEAD', 'i
     const child = h.jobs.get(second.job_id);
     const route = child.context.routing;
     if (scenario === 'matching HEAD' || scenario === 'explicit cwd') {
+      assert.equal(route.worktree_selection, scenario === 'explicit cwd' ? 'pinned' : 'auto');
       assert.equal(child.cwd, cwd);
       assert.equal(route.worktree_base, slot.base);
       assert.equal(route.supersedes_job_id, parent.job_id);
@@ -736,6 +737,7 @@ for (const scenario of ['different HEAD', 'unreadable HEAD', 'matching HEAD', 'i
     }
     assert.notEqual(child.cwd, cwd);
     assert.equal(child.cwd, route.worktree_path);
+    assert.equal(route.worktree_selection, 'auto_switch');
     assert.equal(route.supersedes_job_id, undefined);
     assert.equal(route.worktree_base, git(fixture.repo, 'rev-parse', slot.intent_branch).trim());
     assert.deepEqual(readSlot(), slot);
@@ -2330,6 +2332,83 @@ test('plannerFallback merge checks original refusal independently of verified de
   Object.assign(parent, { verification_status: 'accepted_deviations', verification: { time: Date.now() / 1000 + 1, reviewer: h.exec.agent.id } });
   await h.tools.get('codex_worktree').execute({ action: 'merge' }, h.exec);
   assert.equal(git(fixture.repo, 'rev-parse', 'main').trim(), base);
+});
+
+function baselineFailure(selection) {
+  return {
+    job_id: 'baseline-failed', execution_status: 'failed', status: 'failed',
+    error_kind: 'missing_baseline', attempts: 0, report_status: 'missing',
+    needs_manual_review: true, manual_review_reason: 'missing_baseline', worktree_commit_error: 'missing_baseline',
+    context: { owner: 'session-6666eeee-baseline', write: true,
+      routing: { intent_id: 'I1', worktree_job_id: 'j-25', worktree_selection: selection } },
+  };
+}
+
+for (const [selection, outcome] of [['auto_switch', 'allows automatic reassignment'], ['pinned', 'blocks explicit in-place rework']]) {
+  test(`missing_baseline: mergeIntentGate ${outcome}`, async t => {
+    const fixture = createTempRepo(`baseline-${selection}`);
+    const failure = baselineFailure(selection);
+    const quote = '完成模块 A 的两份报告';
+    const h = createPluginHarness({ ...fixture, sessionId: failure.context.owner, log: [userEvent(quote)] });
+    t.after(h.dispose);
+    await h.tools.get('codex_intent').execute({ action: 'open', quote, tag: '模块A' }, h.exec);
+    const first = await h.runAndCompleteWrite({ intent_id: 'I1', task: quote, scope: ['src/a.txt'] }, ({ cwd }) => {
+      writeFileSync(path.join(cwd, 'src/a.txt'), 'approved report\n');
+    });
+    failure.started_at = first.job.started_at + 1;
+    h.jobs.set(failure.job_id, failure);
+    const review = await h.reviewJob(first.jobId);
+    const content = readFileSync(path.join(fixture.repo, 'src/a.txt'), 'utf8');
+    if (selection === 'pinned') {
+      assert.match(review.next, /不可续接的失败写入单.*baseline-failed/);
+      assert.equal(content, 'a-initial\n');
+    } else {
+      assert.match(review.next, /自动合并回/);
+      assert.equal(content, 'approved report\n');
+    }
+  });
+}
+
+test('missing_baseline: only a proven automatic start failure without output leaves the failed chain', () => {
+  const failure = baselineFailure('auto');
+  const failed = job => findUnsupersededFailedWriteJobs([job]);
+  assert.deepEqual(failed(failure), []);
+  assert.equal(computeIntentState({ id: 'I1' }, { jobs: [failure] }).state, 'queued');
+  const issue = { status: 'blocked', reason: 'needs_manual_review' };
+  assert.equal(computeIntentState({ id: 'I1' }, { jobs: [failure], mergeIssues: [issue] }).state, 'waiting_user');
+  for (const other of [
+    baselineFailure('pinned'), baselineFailure(undefined), { ...failure, attempts: 1 }, { ...failure, attempts: undefined },
+    { ...failure, error_kind: 'worker_died' }, { ...failure, worktree_commit: 'abc' }, { ...failure, worktree_commits: ['abc'] },
+    { ...failure, report_status: 'valid' }, { ...failure, report_status: 'invalid' }, { ...failure, files_changed_total: 1 },
+  ]) assert.deepEqual(failed(other), [other]);
+  const parent = { ...baselineFailure('pinned'), job_id: 'earlier', started_at: 1 };
+  failure.context.routing.supersedes_job_id = parent.job_id;
+  failure.started_at = 2;
+  assert.deepEqual(findUnsupersededFailedWriteJobs([parent, failure]), [parent]);
+});
+
+test('missing_baseline: legacy jobs need a matching dispatch receipt and original arguments', () => {
+  const job = baselineFailure(undefined);
+  const log = [];
+  const agents = new Map([[job.context.owner, { session: { log } }]]);
+  const ctx = { get: name => name === 'agents' ? agents : undefined };
+  const failed = () => findUnsupersededFailedWriteJobs([job], { ctx });
+  const args = { write: true, task: '在 src 下生成第二份报告' };
+  const call = { name: 'codex_run', callId: 'call-1', arguments: JSON.stringify(args) };
+  const message = { toolCallId: 'other', content: [{ type: 'text', text: JSON.stringify({ job_id: job.job_id }) }] };
+  log.push({ type: 'tool/call', data: call }, { type: 'tool/result', data: { message } });
+  assert.deepEqual(failed(), [job]);
+  message.toolCallId = call.callId;
+  assert.deepEqual(failed(), []);
+  call.arguments = { ...args, cwd: '/worktrees/_j/25' };
+  assert.deepEqual(failed(), [job]);
+  call.arguments = { ...args, cwd: '/repo' };
+  message.content[0].text = JSON.stringify({ job_id: job.job_id, retained_warning: '已跳过保留槽位 /worktrees/_j/25' });
+  assert.deepEqual(failed(), []);
+  call.name = 'codex_run_batch';
+  call.arguments = { jobs: [call.arguments, args] };
+  message.content[0].text = JSON.stringify({ results: [{ index: 1, job_id: job.job_id }] });
+  assert.deepEqual(failed(), []);
 });
 
 test('must-fix #6: mergeIntentGate blocks unsuperseded failed write job on current intent and unblocks after continuation passes or relink', async () => {
