@@ -2057,6 +2057,7 @@ class RunnerTests(unittest.TestCase):
         s4a = self.refusal_of(report=filter_report, commands=0)
         self.assertIsNotNone(s4a)
         self.assertEqual((s4a["reason"], s4a["blockers"]), ("blocker", ["upstream_filter_interrupt"]))
+        self.assertTrue(s4a["upstream_filter"])
 
         # S4b: controlled modifier variants hit when paired with a boundary, while isolated 未能执行 does not.
         s4b = self.refusal_of(
@@ -9572,7 +9573,8 @@ class RunnerTests(unittest.TestCase):
                    "planner_authorized": True, "required_writes": [str(old / n) for n in names]}}
         report = self.sample_report(criteria=[{"criterion": "Criterion one", "status": "blocked", "evidence": "gap"}],
                                     blockers=[self.blocker("model_refused" if refused else "implementation")])
-        result = dict(files_changed=[], files_changed_total=0, diff_status="empty", structured=report, status="completed")
+        result = dict(files_changed=[], files_changed_total=0, diff_status="empty", diff_files=0, worktree_head=base,
+                      structured=report, status="completed")
         if refused:
             result.update(status="failed", error_kind="model_refused", refusal_scope="full",
                           refusal={"reason": "blocker", "excerpt": "无法完成文案"})
@@ -9588,6 +9590,57 @@ class RunnerTests(unittest.TestCase):
         if sign:
             request = self.signed_request("start-planner-patch", request)
         return request, slot, parent, git
+
+    def test_planner_excludes_policy_refusal_and_empty_report(self):
+        import codex_runner as runner
+
+        for refused in (True, False):
+            request, _, parent, _ = self.planner_fixture(f"policy-{refused}", refused, sign=False)
+            record = parent / "result.json"
+            result = json.loads(record.read_text("utf-8"))
+            for message in ("因内容政策限制，我无法完成该请求。", "The response was blocked by the upstream content filter.",
+                            "因安全政策限制，任务未交付"):
+                with self.subTest(refused=refused, message=message), mock.patch.object(
+                        runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])):
+                    if refused:
+                        result["refusal"]["excerpt"] = message
+                    else:
+                        result["structured"]["summary"] = message
+                    record.write_text(json.dumps(result), "utf-8")
+                    with self.assertRaisesRegex(ValueError, "independent assessment"):
+                        runner.planner_parent(parent.name, request["owner"], request["reason"])
+
+    def test_planner_parent_waits_for_child_review(self):
+        request, _, parent, _ = self.planner_fixture(sign=False)
+        child = self.stored_job("pending-child", {"status": "completed", "structured": self.sample_report()},
+                                engine="planner", context={**self.sample_context(), "routing": request["routing"]})
+        (parent / "planner-child.json").write_text(json.dumps({"owner": request["owner"], "job_id": child.name}), "utf-8")
+        for status in ("verified", "accepted_deviations", "report_accepted"):
+            with self.subTest(status=status):
+                review = self.sample_review(status=status, notes="未核验（核验已暂停）")
+                result = self.submit_review(parent.name, review, request["owner"])
+                self.assertEqual(result.get("error_kind"), "bad_arguments")
+                self.assertIn("planner child", result["error"])
+        self.assertEqual(self.control("status", parent.name)["verification_status"], "unreviewed")
+
+    def test_planner_cancelled_child_allows_only_bound_owner_confirmation(self):
+        import codex_runner as runner
+
+        request, _, parent, _ = self.planner_fixture(refused=True, sign=False)
+        child = self.stored_job("cancelled-child", {"status": "cancelled"}, engine="planner",
+                                context={**self.sample_context(), "routing": request["routing"]})
+        (parent / "planner-child.json").write_text(json.dumps({"owner": request["owner"], "job_id": child.name}), "utf-8")
+        job = self.control("status", parent.name)
+        proof = dict(owner=request["owner"], job_id=parent.name, event_at=time.time(), event_id="f" * 64,
+                     snapshot=runner.refusal_snapshot(job), cancelled_child_id=child.name)
+        review = self.sample_review(status="accepted_deviations", criteria=[
+            dict(index=1, status="blocked", evidence="cancelled", accepted="owner accepted the gap")])
+        def submit(confirmation):
+            signed = self.signed_request("review", {**review, "owner_confirmation": confirmation})
+            return self.submit_review(parent.name, signed, request["owner"])
+
+        self.assertEqual(submit({**proof, "cancelled_child_id": "other"})["error_kind"], "bad_arguments")
+        self.assertEqual(submit(proof)["verification_status"], "accepted_deviations")
 
     def test_planner_282_rechecks_flagged_parent_and_reserves_continuations(self):
         import codex_runner as runner
@@ -9713,15 +9766,16 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(self.calls())
             row, = self.control("list", "--parent-job", parent.name)["jobs"]
             self.assertEqual(row["context"]["planner_parent_job_id"], parent.name)
+            self.assertEqual(row["parent_job_id"], parent.name)
+            version = self.control("verification-version", job["job_id"])["verification_version"]
+            check = {**self.sample_context(), "write": False, "verification_of": job["job_id"],
+                     "routing": {"worktree_verify_commit": job["worktree_commit"], "planner_verify_parent": parent.name,
+                                 "intent_id": "test"}}
             if refused:
                 self.assertEqual(row["context"]["supersedes_job_id"], parent.name)
                 self.assertEqual(self.submit_review(job["job_id"], self.sample_review(), "owner-a")["error_kind"],
                                  "bad_arguments")
                 import codex_runner as runner
-                version = self.control("verification-version", job["job_id"])["verification_version"]
-                check = {**self.sample_context(), "write": False, "verification_of": job["job_id"],
-                         "routing": {"worktree_verify_commit": job["worktree_commit"], "planner_verify_parent": parent.name,
-                                     "intent_id": "test"}}
                 verify_args = argparse.Namespace(context=check, engine="codex", model="codex/gpt-6.3-astra")
                 with (mock.patch.object(runner, "HOME", Path(self.env["CODEX_RUNNER_HOME"])),
                       mock.patch.object(runner, "start_job") as launch,
@@ -9749,6 +9803,12 @@ class RunnerTests(unittest.TestCase):
             else:
                 self.assertEqual(job["context"]["continuation"]["parent_job_id"], parent.name)
                 self.assertNotIn("supersedes_job_id", row["context"])
+                self.stored_job("gap-check", {"status": "completed", "verification_version": version,
+                                              "structured": self.sample_report()}, engine="codex", context=check,
+                                sandbox="read-only", model="codex/gpt-6.3-astra")
+                for job_id in (job["job_id"], parent.name):
+                    reviewed = self.submit_review(job_id, self.sample_review(), "owner-a")
+                    self.assertEqual(reviewed.get("verification_status"), "verified", reviewed)
 
     @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
     def test_planner_patch_preflights_all_targets_and_rejects_spoofed_authority(self):

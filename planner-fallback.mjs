@@ -198,9 +198,16 @@ export function plannerTool({ authorize, start, endAttempt, decline }) {
         return entry.pending;
       }
       entry.content = content;
-      entry.pending = (async () => {
-        const request = await authorize(entry.job_id, exec);
-        if (entry.binding !== request.binding || !handles.has(entry.handle)) throw new Error('补交授权或原单已变化。');
+      entry.pending = Promise.resolve().then(async () => {
+        let request;
+        try {
+          request = await authorize(entry.job_id, exec);
+          if (entry.binding !== request.binding || !handles.has(entry.handle)) throw new Error('补交授权或原单已变化。');
+        } catch (error) {
+          delete entry.pending;
+          delete entry.content;
+          throw error;
+        }
         try {
           onlyKeys(args, ['action', 'job_id', 'handle', 'changes', 'criteria']);
           if (request.reason === 'model_refused' && Array.isArray(args.changes) && !args.changes.length) {
@@ -215,7 +222,7 @@ export function plannerTool({ authorize, start, endAttempt, decline }) {
           throw error;
         }
         return start(request, args, exec, entry.lease, entry.expires);
-      })();
+      });
       return entry.pending;
     },
   };

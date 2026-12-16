@@ -48,6 +48,7 @@
     "planner-prompt.md",
     "engine-prompt.md",
     "runner/codex_runner.py",
+    "runner/planner-refusal.json",
     "runner/agy_runner.py",
     "runner/agy_process.ps1",
     "tools/Test-PsSyntax.ps1",

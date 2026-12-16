@@ -55,6 +55,22 @@ test('planner fallback separates full refusals from filtering, partial delivery 
   assert.match(receipts.plannerFallbackNotice(decide({}, allow)), /job-123.*codex_planner_fallback/);
 });
 
+test('planner fallback excludes content policy and upstream filtering for both outcomes', () => {
+  const options = { mode: 'guarded', targetMissing: true, boundaryAllowed: true };
+  const classified = { ...fallbackJob(), status: 'failed', error_kind: 'model_refused', refusal_scope: 'full',
+    refusal: { reason: 'blocker', upstream_filter: true, excerpt: '无法继续' } };
+  assert.equal(workflow.plannerFallbackDecision(classified, options).reason, 'policy_refusal');
+  for (const text of ['因内容政策限制，我无法完成该请求。', 'The response was blocked by the upstream content filter.',
+    'The response violates our content policy.', '因安全政策限制，任务未交付']) {
+    const value = fallbackJob();
+    const refused = { ...value, status: 'failed', error_kind: 'model_refused', refusal_scope: 'full',
+      refusal: { reason: 'reply', excerpt: text } };
+    assert.equal(workflow.plannerFallbackDecision(refused, options).reason, 'policy_refusal', text);
+    value.report.summary = text;
+    assert.equal(workflow.plannerFallbackDecision(value, options).reason, 'policy_refusal', text);
+  }
+});
+
 test('planner fallback checks missing targets, evidence, baseline, products and unresolved blockers', () => {
   const value = fallbackJob();
   const decide = (changes = {}, options = {}) =>

@@ -119,7 +119,9 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
     ]) {
       if (routing[key]) listedCtx[key] = routing[key];
     }
-    return { ...j, context: listedCtx };
+    const { structured, report, ...listed } = j;
+    return { ...listed, context: listedCtx, parent_job_id: routing.planner_parent_job_id ?? j.context?.fallback_of ??
+      j.context?.continuation?.parent_job_id ?? j.parent_job_id };
   };
 
   const runner = async (_cfg, argv, opts = {}) => {
@@ -191,12 +193,17 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       if (planner) {
         const { owner_confirmation, ...review } = reviewPayload;
         if (found.error_kind === 'model_refused') {
-          assert.equal(owner_confirmation, undefined);
           assert.equal(review.status, 'accepted_deviations');
-          assert.equal(review.planner_resolution.job_id, found.job_id);
+          if (owner_confirmation) {
+            assert.equal(owner_confirmation.job_id, found.job_id);
+            assert.equal(review.planner_resolution, undefined);
+            planner.confirmation = owner_confirmation;
+          } else {
+            assert.equal(review.planner_resolution.job_id, found.job_id);
+            planner.closures++;
+          }
           assert.ok(opts.approval);
           opts.approval.check();
-          planner.closures++;
         }
         found.verification = { ...review, time: Date.now() / 1000 };
       }
@@ -264,7 +271,8 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
       stateDir,
       workspaces: [repo],
       worktree: { repos: [repo], root: wtRoot, perJob },
-      closeoutGuard: false,
+      closeoutGuard: planner?.checkCloseout ?? false,
+      plannerAnswers: planner?.checkCloseout ?? false,
       autoVerify: 'off',
       taskBriefGuard: 'off',
       reviewEvidenceGuard: 'off',
@@ -340,19 +348,27 @@ function createPluginHarness({ repo, stateDir, wtRoot, sessionId, log, perJob = 
 }
 
 for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-after-start', 'evidence', 'invalid',
+  'pending-model', 'model-error', 'policy-owner', 'filtered-owner', 'cancelled-owner', 'policy-gap',
+  'partial-gap', 'parent-deviation', 'retry-authorization', 'off-gap', 'off-refusal',
   'auto-resume', 'goal-round', 'legacy-resume', 'auto-handover-resume', 'revoke-policy', 'withdraw-inbox',
   'empty-changes', 'failed-check', 'failed-child', 'stopped-closeout', 'no-policy',
   'repair-after-off', 'declined', 'unapproved', 'interrupted', 'after-merge', 'no-record', 'no-product', 'restart']) {
   test(`plannerFallback ${scenario} confines the child to the authorized intent and checkout`, async t => {
     const fixture = createTempRepo(`planner-${scenario}`);
+    const missing = ['policy-gap', 'parent-deviation', 'off-gap'].includes(scenario);
+    const zero = missing || ['no-product', 'partial-gap'].includes(scenario);
+    if (missing) {
+      git(fixture.repo, 'mv', 'src/a.txt', 'src/old.txt');
+      commitAll(fixture.repo, 'leave the required file absent');
+    }
     const quote = '修订 src/a.txt 文案';
     const log = [userEvent(quote)];
     const childId = '20261209-180000-a00002';
     let attempts = 0;
     const planner = {
-      childId, closures: 0,
+      childId, closures: 0, checkCloseout: scenario.endsWith('-owner'),
       policy: { trustedTools: new Map([['update_goal', () => {}]]), authorize: async () => scenario === 'unapproved' ? { allowed: false, version: 'policy-1' } :
-        { allowed: true, version: 'policy-1', targetMissing: scenario === 'no-product' } },
+        { allowed: true, version: 'policy-1' } },
       start(payload, jobs, approval) {
         planner.approval = approval;
         attempts++;
@@ -362,10 +378,15 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
         assert.equal(routing.planner_parent_job_id, parent.job_id);
         assert.equal(routing.intent_id, 'I1');
         assert.notEqual(routing.worktree_job_id, parent.context.routing.worktree_job_id);
-        assert.equal(routing.supersedes_job_id, scenario === 'no-product' ? undefined : parent.job_id);
+        assert.equal(routing.supersedes_job_id, zero ? undefined : parent.job_id);
         assert.deepEqual(changes, [{ path: 'src/a.txt', text: '修订\n' }]);
         if (scenario === 'declined') return { status: 'failed', error_kind: 'invalid_planner_patch', error: '补交基线失效' };
         const cwd = routing.worktree_path;
+        if (scenario === 'cancelled-owner') {
+          jobs.set(childId, { job_id: childId, cwd, context: { ...parent.context, routing }, task_options: { engine: 'planner' },
+            status: 'running', execution_status: 'running', verification_status: 'unreviewed', started_at: Date.now() / 1000 });
+          return { status: 'running', job_id: childId };
+        }
         writeFileSync(path.join(cwd, 'src/a.txt'), changes[0].text);
         const sha = commitAll(cwd, `${childId}: 修订`);
         const child = { ...parent, job_id: childId, context: { ...parent.context, routing }, cwd,
@@ -375,16 +396,32 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
           structured: { summary: '已修订', criteria: [{ criterion: '文案已修订', status: 'met', evidence: 'src/a.txt:1' }],
             files_changed: ['src/a.txt'], deviations: [], blockers: [], unresolved: [] }, log_dir: '/jobs/child' };
         jobs.set(childId, child);
-        if (scenario === 'no-product') child.context.continuation = { parent_job_id };
+        if (zero) child.context.continuation = { parent_job_id };
         if (scenario === 'lost') throw new Error('bridge disconnected');
         return { status: 'running', job_id: childId };
       },
     };
-    if (scenario === 'no-policy') delete planner.policy;
+    if (scenario === 'no-policy' || zero) delete planner.policy;
     const h = createPluginHarness({ ...fixture, sessionId: 'session-1122aa33-planner', log, planner });
     t.after(h.dispose);
     const selection = { provider: 'magpie', model: 'group/deepseek' };
-    if (scenario === 'no-policy') h.exec.agent.model = { current: () => selection };
+    const modelState = { lastUsed: selection, pending: null };
+    if (scenario === 'pending-model') {
+      modelState.lastUsed = { provider: 'magpie', model: 'group/other' };
+      modelState.pending = selection;
+    }
+    if (['no-policy', 'pending-model', 'model-error'].includes(scenario)) {
+      h.exec.agent.model = {
+        readState() {
+          if (scenario === 'model-error') throw new Error('model projection unavailable');
+          return modelState;
+        },
+        current() {
+          const state = this.readState();
+          return state.pending ?? state.lastUsed;
+        },
+      };
+    }
     const run = (tool, args) => h.tools.get(tool).execute(args, h.exec);
     assert.ok(h.tools.has('codex_planner_fallback'));
     await run('codex_intent', { action: 'open', quote, tag: '修订文案' });
@@ -401,6 +438,11 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     const { job_id } = await run('codex_run', { engine: 'gemini', task: quote, acceptance: ['文案已修订'], intent_id: 'I1',
       cwd: fixture.repo, write: true, scope: ['src'], required_writes: ['src/a.txt'] });
     const parent = h.jobs.get(job_id);
+    if (scenario === 'pending-model' || scenario === 'model-error') {
+      assert.equal(h.jobs.size, 1);
+      assert.equal(parent.context.routing.planner_authorized, false);
+      return;
+    }
     if (scenario === 'legacy-resume') {
       parent.context.dispatcher.version = '0.9.282';
       parent.context.routing.planner_authorized = false;
@@ -411,11 +453,21 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       files_changed: [], files_changed_total: 0, scope: ['src'], scope_paths: [path.join(parent.cwd, 'src')],
       diff_status: 'empty', out_of_scope: [], finished_at: Date.now() / 1000, structured: undefined });
     delete parent.report;
-    if (scenario === 'no-product') Object.assign(parent, { status: 'completed', execution_status: 'completed',
+    if (scenario === 'policy-owner') parent.refusal.excerpt = '因内容政策限制，我无法完成该请求。';
+    if (scenario === 'filtered-owner') parent.refusal_scope = 'filtered';
+    if (zero) Object.assign(parent, { status: 'completed', execution_status: 'completed',
+      worktree_head: git(parent.cwd, 'rev-parse', 'HEAD').trim(), diff_files: 0,
       error_kind: undefined, refusal_scope: undefined, refusal: undefined, report_status: 'valid',
       structured: { summary: '文案未交付', files_changed: [], deviations: [], unresolved: [],
         criteria: [{ criterion: '文案已修订', status: 'blocked', evidence: '没有交付文案' }],
         blockers: [{ id: '1', kind: 'implementation', message: '尚未完成', question: '', resolution: '' }] } });
+    if (scenario === 'policy-gap') parent.structured.summary = '因安全政策限制，任务未交付';
+    if (scenario === 'partial-gap') {
+      writeFileSync(path.join(parent.cwd, 'src/a.txt'), '只完成一部分\n');
+      const changed = git(parent.cwd, 'diff', '--name-only', parent.context.routing.worktree_base).trim().split('\n');
+      Object.assign(parent, { diff_status: 'captured', diff_files: changed.length, files_changed: changed,
+        files_changed_total: changed.length });
+    }
     const status = id => run('codex_status', { job_id: id, wait_seconds: 0 });
     const complete = async () => {
       log.push({ type: 'tool/call', time: Date.now(), data: { name: 'codex_run' } });
@@ -439,6 +491,23 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
       assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
       assert.match((await complete()).content[0].text, /拒答未补成、已按偏差结案/);
     };
+    const acceptRefusal = async () => {
+      const review = () => run('codex_review', { job_id, status: 'accepted_deviations',
+        criteria: [{ index: 1, status: 'blocked', evidence: '原单拒答，文案未交付', accepted: '本人接受文案未修订' }] });
+      await assert.rejects(review());
+      assert.equal(parent.verification_status, 'unreviewed');
+      log.push(userEvent(`确认接受 ${job_id} 原拒答。接受第1条未满足`, Date.now() + 1));
+      await review();
+      assert.equal(parent.verification_status, 'accepted_deviations');
+      assert.equal(parent.verification.criteria[0].status, 'blocked');
+      assert.equal(planner.confirmation.owner, h.exec.agent.id);
+      assert.equal(planner.closures, 0);
+      assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
+      log.push({ type: 'tool/call', time: Date.now(), data: { name: 'codex_run' } });
+      const result = await planner.execute({ ...h.exec, name: 'update_goal', arguments: { action: 'complete', acknowledge_open_items: true } },
+        async () => ({ success: true }));
+      assert.equal(result.success, true, result.error?.message);
+    };
     const initial = await status(job_id);
     if (scenario === 'no-policy') {
       assert.match(initial.next, /codex_planner_fallback\(action="inspect"\)/);
@@ -448,6 +517,22 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     }
     const fallback = args => run('codex_planner_fallback', args);
     const inspect = () => fallback({ action: 'inspect', job_id, paths: ['src/a.txt'] });
+    if (scenario === 'policy-owner' || scenario === 'filtered-owner') {
+      await acceptRefusal();
+      assert.match(initial.next, /本人确认/);
+      assert.equal(attempts, 0);
+      return;
+    }
+    if (scenario === 'policy-gap') {
+      await assert.rejects(inspect(), /policy_refusal/);
+      assert.doesNotMatch(initial.next, /codex_planner_fallback/);
+      return;
+    }
+    if (scenario === 'partial-gap') {
+      await assert.rejects(inspect(), /existing_product|未结算/);
+      assert.equal(attempts, 0);
+      return;
+    }
     if (scenario === 'no-policy') {
       selection.provider = 'other';
       await assert.rejects(inspect(), /受管 DeepSeek/);
@@ -492,12 +577,19 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     }
     await assert.rejects(fallback({ action: 'inspect', job_id, paths: ['src/protected.txt'] }), /范围|必写/);
     const view = await inspect();
-    assert.deepEqual(view.files, [{ path: 'src/a.txt', text: 'a-initial\n' }]);
+    assert.deepEqual(view.files, [{ path: 'src/a.txt', text: missing ? null : 'a-initial\n' }]);
     const request = { action: 'submit', handle: view.handle, changes: [{ path: 'src/a.txt', text: '修订\n' }],
       criteria: [{ index: 1, status: 'met', evidence: 'src/a.txt 第 1 行' }] };
     if (scenario === 'no-product') {
       await assert.rejects(fallback({ ...request, job_id: 'other' }), /job_id/);
       request.job_id = job_id;
+    }
+    if (scenario === 'retry-authorization') {
+      h.exec.agent.model.id = 'another-model';
+      await assert.rejects(fallback(request), /受管 DeepSeek/);
+      assert.equal(attempts, 0);
+      h.exec.agent.model.id = 'deepseek-chat';
+      request.handle = (await inspect()).handle;
     }
     if (scenario === 'empty-changes') {
       const result = await fallback({ ...request, changes: [], criteria: [
@@ -572,10 +664,20 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     assert.equal(attempts, 1);
     const child = h.jobs.get(childId);
     const route = child.context.routing;
+    if (scenario === 'retry-authorization') return;
+    if (scenario === 'cancelled-owner') {
+      Object.assign(child, { status: 'cancelled', execution_status: 'cancelled', finished_at: Date.now() / 1000 });
+      const cancelled = await status(childId);
+      await acceptRefusal();
+      assert.match(cancelled.next, /已取消.*本人确认/);
+      assert.equal(planner.confirmation.cancelled_child_id, childId);
+      return;
+    }
     if (scenario === 'no-policy') {
       await planner.approval.check();
       assert.equal(route.planner_actor, 'magpie/group/deepseek');
-      selection.model = 'group/other';
+      modelState.lastUsed = { provider: 'magpie', model: 'group/other' };
+      modelState.pending = selection;
       await assert.rejects(planner.approval.check(), /授权已撤销/);
       assert.equal(route.planner_reason, 'model_refused');
       assert.equal(planner.closures, 0);
@@ -642,18 +744,41 @@ for (const scenario of ['submit', 'lost', 'stop', 'stop-after-start', 'dispose-a
     assert.equal(entry?.job_id, childId);
     assert.equal(entry?.intent_id, 'I1');
     assert.equal(entry?.session_id, h.exec.agent.id);
-    assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
+    if (!missing) assert.equal(git(fixture.repo, 'show', 'main:src/a.txt'), 'a-initial\n');
     const checks = [...h.jobs.values()].filter(j => j.context.verification_of === childId);
     assert.equal(checks.length, 1);
     assert.equal(checks[0].context.routing.worktree_verify_commit, child.worktree_commit);
     assert.match(checks[0].context.acceptance[0], /原验收第 1 条/);
     if (scenario === 'no-product') await assert.rejects(h.reviewJob(job_id), /先.*复核补交子单/);
-    if (!['submit', 'failed-check', 'stopped-closeout', 'no-product'].includes(scenario)) return;
+    if (scenario === 'parent-deviation') {
+      await assert.rejects(h.reviewJob(job_id, 'accepted_deviations'), /先.*复核补交子单/);
+      assert.equal(parent.verification_status, 'unreviewed');
+      return;
+    }
+    if (!['submit', 'failed-check', 'stopped-closeout', 'no-product', 'off-gap', 'off-refusal'].includes(scenario)) return;
     await assert.rejects(h.reviewJob(childId), /独立 Astra/);
     const check = checks[0];
     Object.assign(check, { status: 'completed', execution_status: 'completed', report_status: 'valid', finished_at: child.finished_at + 1,
       verification_version: 'child-tree-v1', task_options: { engine: 'codex', model: 'codex/gpt-6.3-astra' },
       structured: check.report, files_changed: [], files_changed_total: 0 });
+    if (scenario === 'off-gap' || scenario === 'off-refusal') {
+      h.dispose();
+      const off = createPluginHarness({ ...fixture, sessionId: h.exec.agent.id, log, planner: { ...planner, mode: 'off' } });
+      t.after(off.dispose);
+      for (const [id, job] of h.jobs) off.jobs.set(id, job);
+      assert.equal(off.tools.has('codex_planner_fallback'), false);
+      if (zero) {
+        for (const status of ['verified', 'accepted_deviations']) {
+          await assert.rejects(off.reviewJob(job_id, status), /先.*复核补交子单/);
+        }
+      }
+      await off.reviewJob(childId);
+      assert.equal(child.verification_status, 'verified');
+      if (!zero) log.push(userEvent(`确认接受 ${job_id} 原拒答`, check.finished_at * 1000 + 1));
+      await off.reviewJob(job_id, zero ? 'verified' : 'accepted_deviations', `blocker:1: 补交子单 ${childId} 已通过独立核验`);
+      assert.equal(parent.verification_status, zero ? 'verified' : 'accepted_deviations');
+      return;
+    }
     if (scenario === 'failed-check') {
       Object.assign(check.structured.criteria[0], { status: 'not_met', evidence: '标题仍是旧文案' });
       await gap(await status(check.job_id), /标题仍是旧文案/);

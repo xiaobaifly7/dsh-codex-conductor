@@ -531,7 +531,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const unmapped = new Map();
     for (const job of later.slice(0, 10)) {
       const full = await lookup(status(job.job_id));
-      if (!full) continue;
+      if (!full || (plannerChild(full) && full.verification_status !== 'verified')) continue;
       const report = full.structured;
       const acceptance = full.context?.acceptance;
       if (full.error_kind || !validReport(report) || !Array.isArray(acceptance)) continue;
@@ -539,6 +539,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const targetId = full.context?.verification_of;
       if (targetId) {
         const target = targetId === source.job_id ? source : await lookup(status(targetId));
+        if (targetId !== source.job_id && plannerChild(target) && target.verification_status !== 'verified') continue;
         acceptance.forEach((item, i) => {
           const targetKey = verificationItemKey(item);
           if (!targetKey) return;
@@ -2497,12 +2498,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const agent = exec?.agent;
     if (!agent?.id || ctx.get?.('agents')?.get?.(agent.id) !== agent || directMode(agent.id) ||
         !inWorkspace(sessionCwd(exec), cfg.roots) || !Array.isArray(agent.session?.log)) return;
-    let model = agent.model?.id ?? agent.model;
-    if (typeof agent.model?.current === 'function') {
-      const selection = agent.model.current();
-      if (selection?.provider === 'magpie' && selection.model === 'group/deepseek') return 'magpie/group/deepseek';
-      if (selection?.provider !== 'deepseek') return;
-      model = selection.model;
+    let model;
+    try {
+      const source = agent.model;
+      model = source?.id ?? source;
+      if (typeof source?.current === 'function') {
+        // current() 优先返回下一步选型，授权前须与实际请求核对。
+        const selection = source.current();
+        const state = source.readState?.();
+        const used = state ? state.lastUsed :
+          agent.session.log.findLast(event => event.type === 'request/header')?.data?.header?.config;
+        if (!used || !selection || used.provider !== selection.provider || used.model !== selection.model) return;
+        if (state?.pending && state.pending.reasoningEffort !== used.reasoningEffort) return;
+        if (used.provider === 'magpie' && used.model === 'group/deepseek') return 'magpie/group/deepseek';
+        if (used.provider !== 'deepseek') return;
+        model = used.model;
+      }
+    } catch {
+      // 宿主模型投影不可读时，普通派单仍可继续。
+      return;
     }
     if (typeof model === 'string' && /^(?:deepseek\/)?deepseek(?:[-.:][\w.-]+)?$/i.test(model)) return model;
   }
@@ -2588,7 +2602,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     })) throw new Error('无法排除已有替代或续接单。');
     // 本地条件已通过。宿主提供裁决服务时，plannerRuling 还会要求明确授权。
     const ruling = await plannerRuling({ source, owner, actor, base, files });
+    // 原槽可能已复用。以本单结束时的 HEAD 和空 diff 确认已有文件也没有交付。
     const targetMissing = source.status === 'completed' && (ruling?.targetMissing ||
+      (source.worktree_head === base && source.diff_status === 'empty' && source.diff_files === 0) ||
       (await plannerSnapshot(repo, base, files, files, exec.signal)).every(item => item.text === null));
     const decision = plannerFallbackDecision(source, { mode: cfg.plannerFallback, boundaryAllowed: true, targetMissing });
     if (decision.action !== 'inspect') throw new Error(`原单待复查（${decision.reason}），授权不足。`);
@@ -2709,7 +2725,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     execute: (args, exec) => withPlannerGit(() => planner.tool.execute(args, exec)) });
 
   const observedPlannerJobs = new Map();
-  async function plannerNotice(value, exec) {
+  async function plannerNotice(value, exec, { reviewing = false } = {}) {
     const route = value?.context?.routing;
     const owner = value?.context?.owner;
     if (value.verification?.planner_resolution) return '';
@@ -2739,6 +2755,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return closePlannerRefusal(original, exec, 'child_failed',
           `补交单 ${childId} 失败，${child.error || child.error_kind || '未提交文件'}`, child);
       }
+      if (child.status === 'cancelled' && original.error_kind === 'model_refused') {
+        if (reviewing || CLOSED.includes(original.verification_status)) return '';
+        return `补交单 ${childId} 已取消。${confirmationNeeded(parent)}`;
+      }
       if (child.status !== 'completed') return `父单 ${parent} 的补交单 ${childId} 未交付，保留现场待人工复核。`;
       const checks = await conductor.list({ owner, verification_of: childId }, exec?.signal);
       const proof = await checkedDelivery(original, child, checks.jobs ?? [], exec?.signal);
@@ -2757,6 +2777,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return `补交单 ${childId} 通过独立 Astra 核验，请用 codex_review 逐项复核子单。通过后原拒答 ${parent} 自动结案。`;
       }
       if (CLOSED.includes(original.verification_status) && child.verification_status === 'verified') return '';
+      if (original.error_kind === 'model_refused' && child.verification_status === 'verified') return confirmationNeeded(parent);
       return `补交单 ${child.job_id} 的 Astra 核验通过，请用 codex_review 先逐项复核补交子单，记为 verified 后再复核原单 ${parent}。`;
     }
     if (cfg.plannerFallback === 'off' || route?.planner_authorized === undefined ||
@@ -2766,6 +2787,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (decision.action === 'observe') {
       observedPlannerJobs.set(value.job_id, decision.reason);
       return `${plannerFallbackNotice(decision)}本次加载累计 ${observedPlannerJobs.size} 单。`;
+    }
+    if (value.error_kind === 'model_refused' && decision.action === 'assess' && decision.reason !== 'refusal_boundary') {
+      return reviewing ? '' : `Gemini 父单 ${value.job_id}（${decision.reason}）不自动补交。${confirmationNeeded(value.job_id)}`;
     }
     if (['refusal_boundary', 'unconfirmed_gap'].includes(decision.reason)) {
       try {
@@ -2790,7 +2814,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const settled = terminal ? await settleJobWorktree(value, exec, { deliveredInReceipt: true }).catch(error => ({ line: `per-job worktree 并回出错：${errorText(error)}` })) : undefined;
     if (terminal && value.error_kind === 'model_refused') refusalCutoff();
     if (terminal && (value.context?.routing?.planner_authorized !== undefined || value.context?.routing?.planner_verify_parent ||
-        (plannerChild(value) && value.status === 'failed'))) {
+        (plannerChild(value) && ['failed', 'cancelled'].includes(value.status)))) {
       const hint = await plannerNotice(value, exec).catch(error => `补交待核对：${errorText(error)}`);
       if (hint?.job_id === value.job_id && hint?.verification?.planner_resolution) value = { ...value, ...hint };
       else if (hint) value = { ...value, next: [value.next, hint.next ?? hint].filter(Boolean).join('\n') };
@@ -3105,7 +3129,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (settled?.line) lines.push(settled.line);
         if (current?.error_kind === 'model_refused') refusalCutoff();
         if (current?.context?.routing?.planner_authorized !== undefined || current?.context?.routing?.planner_verify_parent ||
-            (plannerChild(current) && current.status === 'failed')) {
+            (plannerChild(current) && ['failed', 'cancelled'].includes(current.status))) {
           const hint = await plannerNotice(current, exec);
           if (hint) lines.push(hint.next ?? hint);
         }
@@ -7171,7 +7195,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       verification_version: current.verification_version, verified_at: full.finished_at };
   }
 
-  function matchesConfirmation(source, delivery) {
+  function matchesConfirmation(source, delivery, cancelledChildId) {
     if (source.verification_status !== 'accepted_deviations' || !source.verification) return false;
     const resolution = source.verification.planner_resolution;
     if (resolution) return resolution.job_id === source.job_id && resolution.snapshot === decisionSnapshot(source) &&
@@ -7179,7 +7203,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       JSON.stringify(resolution.delivery) === JSON.stringify(delivery);
     try {
       const proof = JSON.parse(readFileSync(proofFile(source), 'utf8'));
-      return proof.job_id === source.job_id && proof.owner === source.context.owner &&
+      return proof.job_id === source.job_id && proof.owner === source.context.owner && proof.cancelled_child_id === cancelledChildId &&
         proof.event_at > Math.max(source.finished_at, delivery?.verified_at ?? 0) &&
         proof.snapshot === decisionSnapshot(source) && proof.review === reviewDigest(source.verification) &&
         JSON.stringify(proof.delivery) === JSON.stringify(delivery);
@@ -7227,13 +7251,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
         if (child && refused) continue; // 由同链的子单分支验证绑定的父单凭据。
         const pending = `补交子单 ${child?.job_id} 尚未通过独立 Astra 核验及逐单复核。`;
-        if (!parent || (child && (child.verification_status !== 'verified' || !CLOSED.includes(parent.verification_status)))) return pending;
+        if (!parent || !CLOSED.includes(parent.verification_status)) return pending;
         const original = await conductor.waitJob(parent.job_id, 0, signal);
         if (original?.job_id !== parent.job_id || original.context?.owner !== parent.context?.owner ||
             original.verification_status !== parent.verification_status) return confirmationNeeded(parent.job_id);
         let delivery;
         if (child) {
           const full = await conductor.waitJob(child.job_id, 0, signal);
+          if (original.error_kind === 'model_refused' && full.status === 'cancelled') {
+            if (full.job_id !== child.job_id || full.context?.owner !== original.context.owner ||
+                plannerParentId(full) !== original.job_id || !matchesConfirmation(original, undefined, full.job_id)) {
+              return confirmationNeeded(parent.job_id);
+            }
+            continue;
+          }
           if (full?.job_id !== child.job_id || full.verification_status !== 'verified' ||
               !(delivery = await checkedDelivery(original, full, jobs, signal))) return pending;
           if (original.error_kind !== 'model_refused') continue;
@@ -7412,9 +7443,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const { decisions, candidates, confirmation } = await decisionsFor(log, source, owner, exec?.signal);
       let plannerParent;
       if (closing && refused && cfg.plannerFallback === 'guarded' && plannerCandidate(source.context)) {
-        checkPlannerSession(source, exec);
         if (source.verification?.planner_resolution) return { ...withReport(source), next: nextStep(source) };
-        const hint = await plannerNotice(source, exec);
+        const hint = await plannerNotice(source, exec, { reviewing: true });
         if (hint?.verification?.planner_resolution) return hint;
         if (hint) throw new Error(`codex_review: ${hint}`);
       }
@@ -7422,20 +7452,24 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (closing && refused && (args.status !== 'accepted_deviations' || !confirmation)) {
         throw new Error(`codex_review: ${confirmationNeeded(job_id)}`);
       }
-      const gapParent = args.status === 'verified' && source.status === 'completed' && source.files_changed_total === 0 &&
-        await plannerBlocksRework(source, exec.signal);
+      const gapParent = source.status === 'completed' && source.files_changed_total === 0 && plannerCandidate(source.context);
       if (closing && (refused || gapParent || plannerChild(source))) {
         const jobs = await reviewJobs(owner, exec.signal);
         if (!jobs) throw new Error('codex_review: 无法核对补交与核验记录。');
         const parent = refused || gapParent ? source : await conductor.waitJob(plannerParentId(source), 0, exec.signal);
         const children = jobs.filter(job => plannerParentId(job) === parent.job_id);
-        if (children.length > 1 || (!refused && (children.length !== 1 || args.status !== 'verified'))) {
+        if (children.length > 1 || (plannerChild(source) && (children.length !== 1 || args.status !== 'verified'))) {
           throw new Error('codex_review: 补交关系异常或未按独立 Astra 核验结果记 verified。');
         }
-        if (children.length) {
-          const child = refused || gapParent ? await conductor.waitJob(children[0].job_id, 0, exec.signal) : source;
-          if (gapParent && child.verification_status !== 'verified') {
-            throw new Error(`codex_review: 请先按独立核验结果复核补交子单 ${child.job_id}，再复核零产物原单 ${job_id}。`);
+        const child = children.length && (refused || gapParent ? await conductor.waitJob(children[0].job_id, 0, exec.signal) : source);
+        if (refused && child?.status === 'cancelled') {
+          if (child.context?.owner !== owner || plannerParentId(child) !== job_id || !(confirmation.event_at > child.finished_at)) {
+            throw new Error(confirmationNeeded(job_id));
+          }
+          confirmation.cancelled_child_id = child.job_id;
+        } else if (child) {
+          if ((gapParent || refused) && child.verification_status !== 'verified') {
+            throw new Error(`codex_review: 请先按独立核验结果复核补交子单 ${child.job_id}，再复核原单 ${job_id}。`);
           }
           const delivery = await checkedDelivery(parent, child, jobs, exec.signal);
           if (cfg.verifyPaused || !delivery) throw new Error('codex_review: 补交尚未通过当前提交的独立 Astra 核验。');
@@ -7445,7 +7479,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           } else if (refused) {
             if (!(confirmation.event_at > delivery.verified_at)) throw new Error(confirmationNeeded(job_id));
             confirmation.delivery = delivery;
-          } else if (parent.error_kind === 'model_refused' && !matchesConfirmation(parent, delivery)) {
+          } else if (cfg.plannerFallback === 'guarded' && parent.error_kind === 'model_refused' && !matchesConfirmation(parent, delivery)) {
             checkPlannerSession(parent, exec);
             plannerParent = { parent, delivery };
           }

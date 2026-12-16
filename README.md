@@ -12,6 +12,10 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 `guarded` 下，`firstPartyTools` 默认是空列表。按当前配置实际加载的第一方工具填写精确名称，例如 `firstPartyTools: [compress, decompress, search_context, ops_inspect_local_file, ops_grep, ops_glob, ask_user_question, get_goal, update_goal]`。只列可信插件独占的工具名。插件在工具注册或会话创建时绑定执行函数，支持 bili 异步注册和恢复。`plannerReads: products` 仍限制读取范围。
 
+新建和修改已有文件的任务都可以补交。插件按原单的 Git 记录核对派单基线、结束时的 HEAD 和工作区差异。验收仍受阻、没有提交且工作区零改动时，可确认零产物。已有部分改动的任务走正常返工。拒答和零产物都先排除上游过滤和内容政策限制。
+
+切到 `off` 后停止新接手。存量补交子单仍须先通过独立核验并复核为 `verified`，再结案父单，接受偏差也遵守这个顺序。`off` 下的原拒答、因内容政策被排除的拒答，以及补交子单已取消的拒答，可由原会话用户本人明确接受原拒答和各项未满足内容后记为 `accepted_deviations`。子单取消后须重新取得本人确认。
+
 补交仅限原单 `scope` 内的必写文件。用户停止后，停止前的作业失去补交资格。新的本人消息会使未用的补交句柄失效。已交接的会话只能查看记录。
 
 对符合条件的 Gemini 完整拒答，`guarded` 自动处理父单结案，无需本人确认。
@@ -752,6 +756,10 @@ The current version is `0.9.285`. Per-version release notes are in [CHANGELOG.md
 `plannerFallback` defaults to `off`. `observe` only reports opportunities. With `guarded`, the original managed DeepSeek session can inspect and submit eligible Gemini work during automatic continuation, a new goal round, or recovery after a restart or hot reload. A readable session log suffices even if its recovery offset is unknown. A full refusal that passes local eligibility checks lets DeepSeek call `codex_planner_fallback(action="inspect")`. When the host provides `plannerFallbackPolicy`, explicit approval is also required. Filters, policy refusals and high-risk jobs stay excluded. A job with no output requires a confirmed delivery gap.
 
 In `guarded` mode, `firstPartyTools` defaults to an empty list. List exact tool names owned exclusively by trusted plugins in this profile, for example `firstPartyTools: [compress, decompress, search_context, ops_inspect_local_file, ops_grep, ops_glob, ask_user_question, get_goal, update_goal]`. The plugin pins execution functions at registration or session creation, including asynchronous bili registration and restoration. `plannerReads: products` still limits reads.
+
+Fallback covers both new and existing files. The plugin uses the original job's Git baseline, final HEAD and working tree diff to confirm a blocked delivery with zero commits and zero changes. Partial changes follow normal rework. Both refusals and empty reports are screened for upstream filters and content policies first.
+
+Switching to `off` stops new fallback attempts. Existing children still require independent verification and a `verified` review before the parent can close, including closure with deviations. For refusals in `off` mode, policy exclusions and cancelled fallback attempts, the original session owner can explicitly accept the refusal and each unmet item to close with `accepted_deviations`. A cancellation requires confirmation after the cancellation.
 
 DeepSeek can submit only required files within the original `scope`. A user stop excludes earlier jobs. A new owner message invalidates unused submission handles. A session that has handed over its work is read-only.
 
