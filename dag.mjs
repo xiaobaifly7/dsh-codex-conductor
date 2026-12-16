@@ -1007,7 +1007,7 @@ export function applyResumeDag(dag, nodeIds = null, { now = Date.now() } = {}) {
 /**
  * 格式化 `codex_dag(action="status")` 输出（紧凑单行表，不回传冗长 task 正文）。
  */
-export function formatDagStatus(dag, { verbose = false, nodeIds = null } = {}) {
+export function formatDagStatus(dag, { verbose = false, nodeIds = null, recentlyDispatched = [] } = {}) {
   if (!dag) return '当前会话没有活跃的任务依赖图（DAG）。';
   const counts = {};
   for (const n of dag.nodes) counts[n.state] = (counts[n.state] ?? 0) + 1;
@@ -1030,7 +1030,11 @@ export function formatDagStatus(dag, { verbose = false, nodeIds = null } = {}) {
   if (paused.length) {
     lines.push(`暂停节点 [${paused.join(', ')}]：勿在图外重复手工派发，不需要时用 codex_dag(action="cancel") 取消对应节点。`);
   }
-  return lines.join('\n');
+  return [...lines, ...dispatchWarnings(recentlyDispatched)].join('\n');
+}
+
+function dispatchWarnings(dispatched) {
+  return dispatched.filter(d => d.retained_warning).map(d => `节点 ${d.node_id}（${d.job_id}）${d.retained_warning}`);
 }
 
 /**
@@ -1075,7 +1079,8 @@ export function formatDagCompactProgress(dag, { recentlyDispatched = [] } = {}) 
     lines.push('整图已因用户叫停暂停：确认继续后调 codex_dag(action="resume") 恢复。');
   }
   const clipped = lines.slice(0, 10).join('\n');
-  return clipped.length <= 600 ? clipped : `${clipped.slice(0, 597)}...`;
+  const progress = clipped.length <= 600 ? clipped : `${clipped.slice(0, 597)}...`;
+  return [progress, ...dispatchWarnings(recentlyDispatched)].join('\n');
 }
 
 /**

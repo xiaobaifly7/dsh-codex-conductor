@@ -1517,10 +1517,55 @@ export function buildExecJobLineages(jobs) {
   return { execJobs, lineages };
 }
 
+// 旧版 runner 的 cwd 已经映射到槽位。只认同一会话内按 callId 和 job_id 配对的原始派单。
+function legacyAutomaticSlot(job, ctx) {
+  const log = ctx?.get?.('agents')?.get?.(job.context.owner)?.session?.log;
+  if (!job.job_id || !Array.isArray(log)) return false;
+  const parse = value => {
+    try { return typeof value === 'string' ? JSON.parse(value) : value; } catch { return undefined; }
+  };
+  const calls = new Map();
+  for (const event of log) {
+    if (event?.type === 'tool/call' && event.data?.callId) {
+      const call = event.data.name === 'tool_call' ? parse(event.data.arguments) : event.data;
+      if (call?.name === 'codex_run' || call?.name === 'codex_run_batch') calls.set(event.data.callId, call);
+      continue;
+    }
+    if (event?.type !== 'tool/result') continue;
+    const message = event.data?.message;
+    const call = calls.get(message?.toolCallId);
+    if (!call || message.isError || !Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block?.type !== 'text' || typeof block.text !== 'string' || !block.text.includes(job.job_id)) continue;
+      const receipt = parse(block.text);
+      const batch = call.name === 'codex_run_batch';
+      if (batch && !Array.isArray(receipt?.results)) continue;
+      const item = batch ? receipt.results.find(r => r?.job_id === job.job_id) : receipt;
+      if (item?.job_id !== job.job_id) continue;
+      const args = parse(call.arguments);
+      const request = batch ? parse(args?.jobs)?.[item.index] : args;
+      if (request?.write !== true) return false;
+      return !Object.hasOwn(request, 'cwd') || (typeof item.retained_warning === 'string' && item.retained_warning.length > 0);
+    }
+  }
+  return false;
+}
+
+export function isUnstartedBaselineFailure(job, ctx) {
+  if (jobExecStatus(job) !== 'failed' || job.context?.write !== true || job.context.verification_of ||
+      job.error_kind !== 'missing_baseline' || job.attempts !== 0 || job.report_status !== 'missing' ||
+      job.worktree_commit || job.worktree_commits?.length || job.structured || job.report ||
+      job.files_changed_total || job.files_changed?.length || job.product_paths?.length) return false;
+  const route = job.context.routing ?? job.context;
+  if (!route.worktree_job_id) return false;
+  if (route.worktree_selection === undefined) return legacyAutomaticSlot(job, ctx);
+  return route.worktree_selection === 'auto' || route.worktree_selection === 'auto_switch';
+}
+
 /**
  * Returns failed write jobs that have not been superseded by a subsequent successful passing write continuation.
  */
-export function findUnsupersededFailedWriteJobs(jobs, { closedContradictionJobIds = null } = {}) {
+export function findUnsupersededFailedWriteJobs(jobs, { closedContradictionJobIds = null, ctx } = {}) {
   const closedSet = closedContradictionJobIds instanceof Set
     ? closedContradictionJobIds
     : new Set(Array.isArray(closedContradictionJobIds) ? closedContradictionJobIds : []);
@@ -1530,7 +1575,7 @@ export function findUnsupersededFailedWriteJobs(jobs, { closedContradictionJobId
   const { lineages } = buildExecJobLineages(filteredJobs);
   const failed = [];
   for (const chain of lineages) {
-    const nonCancelled = chain.filter((j) => jobExecStatus(j) !== 'cancelled');
+    const nonCancelled = chain.filter(j => jobExecStatus(j) !== 'cancelled' && !isUnstartedBaselineFailure(j, ctx));
     if (nonCancelled.length === 0) continue;
     const tip = nonCancelled[nonCancelled.length - 1];
     const tipStatus = jobExecStatus(tip);
@@ -1587,6 +1632,7 @@ export function computeIntentState(intent, facts = {}) {
     : [];
   const verifyJobs = jobs.filter((j) => Boolean(j.context?.verification_of));
   const { execJobs, lineages } = buildExecJobLineages(jobs);
+  const unstarted = new Set(execJobs.filter(job => isUnstartedBaselineFailure(job, facts.ctx)));
 
   let hasUnsupersededFailure = false;
   let hasUnsupersededInvalid = false;
@@ -1607,8 +1653,7 @@ export function computeIntentState(intent, facts = {}) {
   const passedWriteTips = [];
 
   for (const chain of lineages) {
-    // Filter out cancelled jobs when finding active tip; if all cancelled, lineage is inactive
-    const nonCancelled = chain.filter((j) => jobExecStatus(j) !== 'cancelled');
+    const nonCancelled = chain.filter(j => jobExecStatus(j) !== 'cancelled' && !unstarted.has(j));
     if (nonCancelled.length === 0) continue;
     activeLineageCount += 1;
     const tip = nonCancelled[nonCancelled.length - 1];
@@ -1654,7 +1699,7 @@ export function computeIntentState(intent, facts = {}) {
   // Intent-wide consecutive needs_changes check (reset whenever a subsequent job passes)
   let trailingNeedsChanges = 0;
   for (const job of execJobs) {
-    if (jobExecStatus(job) === 'cancelled') continue;
+    if (jobExecStatus(job) === 'cancelled' || unstarted.has(job)) continue;
     if (job.verification_status === 'needs_changes') {
       trailingNeedsChanges += 1;
     } else if (PASSING_VERIFICATION.has(job.verification_status)) {
@@ -2785,6 +2830,7 @@ export async function buildSessionIntents({
     const hasBranchAhead = intentBranchAheadByIntent.has(intent.id);
     factsByIntent.set(intent.id, {
       jobs: iJobs,
+      ctx,
       runnerComplete: runnerComplete && !incompleteIntents?.has(intent.id),
       closedContradictionJobIds,
       ...(hasBranchAhead ? { intentBranchAhead: intentBranchAheadByIntent.get(intent.id) } : {}),
