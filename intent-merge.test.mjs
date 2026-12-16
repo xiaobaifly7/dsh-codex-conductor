@@ -738,6 +738,42 @@ for (const scenario of ['different HEAD', 'unreadable HEAD', 'matching HEAD', 'i
   });
 }
 
+test('codex_run retained slot: ignored_clash with a pending parent commit uses another slot', async t => {
+  const fixture = createTempRepo('retained-cache-clash', { '.gitignore': '*.pyc\n' });
+  const quote = '修订脚本并记录验证结果';
+  const h = createPluginHarness({ ...fixture, sessionId: 'session-fca019ac-cache', log: [userEvent(quote)] });
+  t.after(h.dispose);
+  const invoke = (name, args) => h.tools.get(name).execute(args, h.exec);
+  await invoke('codex_intent', { action: 'open', quote, tag: '修订脚本' });
+  const cache = 'tools/session-channel/__pycache__';
+  const script = 'tools/session-channel/channel.py';
+  const { job } = await h.runAndCompleteWrite({ task: quote, intent_id: 'I1', scope: [script] }, ({ cwd }) => {
+    for (const root of [fixture.repo, cwd]) {
+      mkdirSync(path.join(root, cache), { recursive: true });
+      writeFileSync(path.join(root, cache, 'channel.pyc'), root === cwd ? 'slot' : 'repo');
+    }
+    writeFileSync(path.join(cwd, script), 'print(1)\n');
+  });
+  const original = () => Object.values(h.readJobWorktrees().slots).find(slot => slot.path === job.cwd);
+  const retained = original();
+  assert.equal(retained.retained_reason, 'ignored_clash');
+  assert.equal(job.verification_status, 'unreviewed');
+  assert.equal(retained.commit, job.worktree_commit);
+  assert.notEqual(retained.base, job.worktree_commit);
+
+  h.exec.agent.session.header.cwd = job.cwd;
+  const next = await invoke('codex_run', { task: '记录缓存检查的验证结果', write: true, intent_id: 'I1',
+    acceptance: ['检查结果已保存'], scope: [cache, 'tools/debt-lock/evidence'] });
+  const child = h.jobs.get(next.job_id);
+  assert.notEqual(child.cwd, job.cwd);
+  assert.equal(child.context.routing.supersedes_job_id, undefined);
+  assert.equal(child.context.routing.worktree_base, git(fixture.repo, 'rev-parse', retained.intent_branch).trim());
+  assert.deepEqual(original(), retained);
+  assert.equal(git(job.cwd, 'rev-parse', 'HEAD').trim(), job.worktree_commit);
+  assert.equal(readFileSync(path.join(job.cwd, cache, 'channel.pyc'), 'utf8'), 'slot');
+  assert.equal(readFileSync(path.join(fixture.repo, cache, 'channel.pyc'), 'utf8'), 'repo');
+});
+
 for (const [scenario, description] of Object.entries({
   normal: 'start at the verified parent commit and keep both owners',
   mismatch: 'reject a mismatched parent delivery',

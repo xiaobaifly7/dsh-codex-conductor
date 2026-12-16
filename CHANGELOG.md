@@ -2,12 +2,11 @@
 
 [English](#english)
 
-`0.9.287` 旧任务暂缓、验收参数纠错与保留槽位复用
+`0.9.287` 旧任务暂缓与验收参数纠错
 
 - 无可核验产出且只能由用户决定的任务阻挡派单时，回执列出任务并提示询问放弃结案、返工或暂缓。暂缓核对本人原生提交，保留验收状态，允许派新单并停止提醒。状态和 Goal 收尾检查仍列出暂缓任务。
 - `codex_review` 区分漏传 `job_id` 和编号格式错误。只剩一单待收尾时提示补填该编号，仍须显式提交。工具按参数声明解析字符串中的 JSON 数组和对象，继续校验各字段和验收依据。
 - 修正恢复到 `off` 后的 Goal 测试，核对恢复实例、父单验收状态和自动复核次数。
-- `codex_run` 从默认目录或 `resume` 自动选中保留槽位时，若 HEAD 与登记基线不符或无法读取，改用空闲槽或新建槽，保留原槽现场。派单回执和日志列出路径、基线和 HEAD。显式通过 `cwd` 指定槽位的原地返工仍在原槽核对基线。
 
 `0.9.286` 独立核验分级与自动返工上限
 
@@ -713,12 +712,11 @@
 
 ## English
 
-`0.9.287` Owner deferral, review input fixes and retained slot reuse
+`0.9.287` Owner deferral and review input fixes
 
 - When all blocking jobs lack deliverables and require an owner decision, the receipt lists them and offers abandonment, rework or deferral. Authenticated owner deferrals allow new dispatches and silence reminders. Review state stays intact and deferred jobs remain visible in status and Goal checks.
 - `codex_review` distinguishes missing and invalid IDs and names a sole pending job. Submission still requires an explicit ID. Tools decode JSON-encoded arrays and objects before applying existing validation.
 - The recovery test checks Goal completion on the restored `off` instance, including parent status and automatic review counts.
-- When a default working directory or `resume` selects a retained slot with a mismatched or unreadable HEAD, `codex_run` leaves it intact and uses an idle or new slot. The receipt and log report the path, registered base and HEAD. Explicit `cwd` requests still check the baseline in place.
 
 `0.9.285` Send eligible full refusals to DeepSeek
 
