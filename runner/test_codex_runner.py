@@ -9632,10 +9632,15 @@ class RunnerTests(unittest.TestCase):
         source = {**self.sample_context(), "write": write}
         result = dict(status="failed", error_kind="model_refused", refusal_scope="partial" if write else "full",
                       refusal={"reason": "reply", "excerpt": "无法完成文案"}, finished_at=issued / 1000 - 1)
-        self.stored_job("refused", result, engine="gemini", context=source)
+        job_dir = self.stored_job("refused", result, engine="gemini", context=source)
         job = self.control("status", "refused")
         self.assertTrue(job["direct_refusal_eligible"])
-        resolution = dict(job_id="refused", snapshot=runner.refusal_snapshot(job), outcome=outcome, issued_ms=issued)
+        snapshot = runner.refusal_snapshot(job)
+        (job_dir / "refusal-permit.json").write_text(json.dumps({
+            "job_id": "refused", "owner": source["owner"], "session": source["owner"],
+            "issued_ms": issued, "snapshot": snapshot,
+        }), "utf-8")
+        resolution = dict(job_id="refused", snapshot=snapshot, outcome=outcome, issued_ms=issued)
         review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="核对文案")
 
         def add_check(name, at=1, mark="met", **overrides):
@@ -9724,18 +9729,23 @@ class RunnerTests(unittest.TestCase):
         # Filtered + high_risk + safety-worded refusal can complete direct_delivered closeout.
         issued = int(time.time() * 1000) - 20000
         source = {**self.sample_context(), "write": False, "routing": {"high_risk": True}}
-        self.stored_job("filtered-close", dict(status="failed", error_kind="model_refused", refusal_scope="filtered",
+        job_dir = self.stored_job("filtered-close", dict(status="failed", error_kind="model_refused", refusal_scope="filtered",
                                                error="输出流触发安全过滤", finished_at=issued / 1000 - 1),
                         engine="gemini", context=source)
         job = self.control("status", "filtered-close")
         self.assertTrue(job["direct_refusal_eligible"])
+        snapshot = runner.refusal_snapshot(job)
+        (job_dir / "refusal-permit.json").write_text(json.dumps({
+            "job_id": "filtered-close", "owner": source["owner"], "session": source["owner"],
+            "issued_ms": issued, "snapshot": snapshot,
+        }), "utf-8")
         report = self.sample_report(criteria=[dict(criterion="Criterion one", status="met", evidence="checked")])
         self.stored_job("filtered-check", dict(status="completed", structured=report,
                                                started_at=issued / 1000 + 1, finished_at=issued / 1000 + 2),
                         context={**source, "write": False, "verification_of": "filtered-close",
                                  "routing": {"refusal_permit_at": issued}},
                         engine="codex", model="codex/gpt-6.3-astra")
-        resolution = dict(job_id="filtered-close", snapshot=runner.refusal_snapshot(job),
+        resolution = dict(job_id="filtered-close", snapshot=snapshot,
                           outcome="direct_delivered", issued_ms=issued, verification_ids=["filtered-check"])
         review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="直接交付核验通过")
         review["criteria"][0]["evidence"] = "checked"
@@ -9756,6 +9766,59 @@ class RunnerTests(unittest.TestCase):
                 self.stored_job(name, dict(status="failed", error_kind="model_refused", **extra),
                                 engine=engine, context=ctx)
                 self.assertFalse(self.control("status", name)["direct_refusal_eligible"])
+
+    def test_direct_refusal_requires_runner_permit_credential(self):
+        import codex_runner as runner
+
+        issued = int(time.time() * 1000) - 20000
+        source = {**self.sample_context(), "write": False}
+        job_dir = self.stored_job("no-cred", dict(status="failed", error_kind="model_refused", refusal_scope="full",
+                                                  refusal={"reason": "reply", "excerpt": "无法完成"},
+                                                  finished_at=issued / 1000 - 1),
+                                  engine="gemini", context=source)
+        job = self.control("status", "no-cred")
+        resolution = dict(job_id="no-cred", snapshot=runner.refusal_snapshot(job), outcome="direct_abandoned",
+                          issued_ms=issued, reason="缺原稿")
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="缺原稿")
+        review["criteria"] = [dict(index=1, status="blocked", evidence="缺原稿", accepted="未交付")]
+        # Without runner-side refusal-permit.json, review must be rejected even with a signed host_grant.
+        self.assertEqual(self.submit_review("no-cred", self.signed_request("review", review), source["owner"]).get("error_kind"),
+                         "bad_arguments")
+        # Issue permit via signed runner command.
+        req = self.signed_request("refusal-permit", {"owner": source["owner"], "session": source["owner"]})
+        proc = subprocess.run([sys.executable, "-B", str(RUNNER), "refusal-permit", "no-cred"],
+                              input=json.dumps(req).encode(), capture_output=True, timeout=30, env=self.env)
+        issued_res = self.command_json(proc)
+        self.assertEqual(issued_res.get("status"), "completed", issued_res)
+        cred_issued = issued_res["permit"]["issued_ms"]
+        self.assertTrue((job_dir / "refusal-permit.json").exists())
+        # Re-issuing must NOT extend issued_ms.
+        req2 = self.signed_request("refusal-permit", {"owner": source["owner"], "session": source["owner"]})
+        proc2 = subprocess.run([sys.executable, "-B", str(RUNNER), "refusal-permit", "no-cred"],
+                               input=json.dumps(req2).encode(), capture_output=True, timeout=30, env=self.env)
+        self.assertEqual(self.command_json(proc2)["permit"]["issued_ms"], cred_issued)
+        # Forged issued_ms in review payload must be rejected (runner uses credential's issued_ms).
+        resolution["issued_ms"] = cred_issued + 60000
+        self.assertEqual(self.submit_review("no-cred", self.signed_request("review", review), source["owner"]).get("error_kind"),
+                         "bad_arguments")
+        # Mismatched owner in credential file must be rejected.
+        cred_path = job_dir / "refusal-permit.json"
+        cred_data = json.loads(cred_path.read_text("utf-8"))
+        cred_path.write_text(json.dumps({**cred_data, "owner": "other-owner"}), "utf-8")
+        resolution["issued_ms"] = cred_issued
+        self.assertEqual(self.submit_review("no-cred", self.signed_request("review", review), source["owner"]).get("error_kind"),
+                         "bad_arguments")
+        # Expired credential must be rejected even if review payload sends a fresh issued_ms.
+        expired_ms = int(time.time() * 1000) - 4 * 3600_000 - 1000
+        cred_path.write_text(json.dumps({**cred_data, "issued_ms": expired_ms}), "utf-8")
+        resolution["issued_ms"] = int(time.time() * 1000) - 1000
+        self.assertEqual(self.submit_review("no-cred", self.signed_request("review", review), source["owner"]).get("error_kind"),
+                         "bad_arguments")
+        # Valid credential succeeds.
+        cred_path.write_text(json.dumps(cred_data), "utf-8")
+        resolution["issued_ms"] = cred_issued
+        result = self.submit_review("no-cred", self.signed_request("review", review), source["owner"])
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
 
     def test_planner_gap_closes_refusal_once_with_a_signed_blocked_review(self):
         import codex_runner as runner

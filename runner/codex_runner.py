@@ -22,7 +22,7 @@ import hmac
 import http.client
 import glob
 import json
-from math import isfinite
+from math import ceil, isfinite
 import ntpath
 import os
 import posixpath
@@ -6713,12 +6713,85 @@ def direct_refusal_eligible(value):
     )
 
 
+def read_refusal_permit(job_dir, value):
+    permit_path = job_dir / "refusal-permit.json"
+    try:
+        if not permit_path.exists() or first_link(permit_path):
+            return None
+        if not permit_path.resolve().is_relative_to(job_dir.resolve()):
+            return None
+        record = json.loads(permit_path.read_text("utf-8"))
+        context = value.get("context") or {}
+        owner = context.get("owner")
+        if (not isinstance(record, dict) or record.get("job_id") != value.get("job_id") or
+                not owner or record.get("owner") != owner or record.get("session") != owner or
+                type(record.get("issued_ms")) is not int):
+            return None
+        if record.get("snapshot") != refusal_snapshot(value):
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return {
+        "job_id": record["job_id"],
+        "owner": record["owner"],
+        "session": record["session"],
+        "issued_ms": record["issued_ms"],
+        "snapshot": record["snapshot"],
+    }
+
+
+def issue_refusal_permit(job_id, payload):
+    if not isinstance(payload, dict):
+        raise ValueError("invalid refusal permit payload")
+    job_dir = job_directory(job_id)
+    if not job_dir.is_dir():
+        raise ValueError("unknown job")
+    with _review_guard(job_dir, blocking=True), acquire_file_lock(job_dir / "planner-child.lock", blocking=True):
+        check_host_grant("refusal-permit", payload, consume=True)
+        value = job_status(job_id)
+        context = value.get("context") or {}
+        owner = context.get("owner")
+        if (not direct_refusal_eligible(value) or value.get("verification_status") not in ("unreviewed", "needs_changes") or
+                (job_dir / "planner-child.json").exists() or not owner or
+                payload.get("owner") != owner or payload.get("session") != owner):
+            raise ValueError("job is not eligible for a refusal permit")
+        permit_path = job_dir / "refusal-permit.json"
+        if first_link(permit_path) or not permit_path.resolve().is_relative_to(job_dir.resolve()):
+            raise ValueError("refusal permit path is invalid")
+        if permit_path.exists():
+            existing = read_refusal_permit(job_dir, value)
+            if not existing:
+                raise ValueError("existing refusal permit is invalid")
+            return {"status": "completed", "permit": existing, "existing": True}
+        finished = value.get("finished_at")
+        if type(finished) not in (int, float) or not isfinite(finished):
+            raise ValueError("refused job lacks a valid finished_at timestamp")
+        issued_ms = max(int(time.time() * 1000), ceil(finished * 1000))
+        record = {
+            "job_id": job_id,
+            "owner": owner,
+            "session": owner,
+            "issued_ms": issued_ms,
+            "snapshot": refusal_snapshot(value),
+        }
+        tmp = job_dir / "refusal-permit.json.tmp"
+        if first_link(tmp) or not tmp.resolve().is_relative_to(job_dir.resolve()):
+            raise ValueError("refusal permit temporary file is invalid")
+        tmp.write_text(json.dumps(record, ensure_ascii=False), "utf-8")
+        os.replace(tmp, permit_path)
+        return {"status": "completed", "permit": record, "existing": False}
+
+
 def check_direct_resolution(value, review, resolution):
     job_id = value["job_id"]
     owner = value["context"]["owner"]
-    issued = resolution.get("issued_ms")
+    permit = read_refusal_permit(job_directory(job_id), value)
+    if not permit or permit["owner"] != owner or permit.get("session") != owner:
+        raise ValueError("missing or mismatched refusal permit")
+    issued = permit["issued_ms"]
     outcome = resolution["outcome"]
-    if (not direct_refusal_eligible(value) or value.get("verification_status") not in ("unreviewed", "needs_changes") or
+    if (resolution.get("issued_ms") != issued or
+            not direct_refusal_eligible(value) or value.get("verification_status") not in ("unreviewed", "needs_changes") or
             (job_directory(job_id) / "planner-child.json").exists() or type(issued) is not int or
             not value["finished_at"] <= issued / 1000 <= time.time() < issued / 1000 + 4 * 3600 or
             not review["notes"].strip()):
@@ -7097,6 +7170,9 @@ def enriched_status(job_id, job_dir, value, record=None):
     result.update(verification_summary(job_dir, result))
     if result.get("error_kind") == "model_refused":
         result["direct_refusal_eligible"] = direct_refusal_eligible(result)
+        permit = read_refusal_permit(job_dir, result)
+        if permit:
+            result["refusal_permit"] = permit
     result["blocking"] = blocking_summary(result)
     if result.get("scope_paths"):
         result["out_of_scope"] = out_of_scope_paths(result)
@@ -9082,6 +9158,8 @@ def main():
     risk_skip = sub.add_parser("record-risk-skip")
     risk_skip.add_argument("job_id", type=job_identifier)
     risk_skip.add_argument("--reason", default="")
+    permit_cmd = sub.add_parser("refusal-permit")
+    permit_cmd.add_argument("job_id", type=job_identifier)
     args = parser.parse_args()
     if hasattr(args, "lost_after") and not (isfinite(args.lost_after) and args.lost_after >= 0):
         parser.error("--lost-after requires nonnegative finite seconds")
@@ -9163,6 +9241,13 @@ def main():
             emit(record_risk_skip_job(args.job_id, args.reason))
         except (OSError, ValueError) as e:
             emit({"status": "failed", "job_id": args.job_id, "error_kind": "invalid_record", "error": str(e),
+                  "retryable": False})
+        return
+    if args.command == "refusal-permit":
+        try:
+            emit(issue_refusal_permit(args.job_id, json.loads(read_prompt(strict=True))))
+        except (OSError, ValueError, KeyError, TypeError, argparse.ArgumentTypeError) as e:
+            emit({"status": "failed", "job_id": args.job_id, "error_kind": "bad_arguments", "error": str(e),
                   "retryable": False})
         return
     if args.command in ("list", "summary", "output"):

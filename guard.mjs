@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import * as nodeFs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const reloadQuery = new URL(import.meta.url).search;
@@ -1363,6 +1363,239 @@ export function decide(exec, cfg) {
   const session = exec?.agent?.session?.header?.cwd;
   if (!readOnlyCommand(args.command, cfg.allowCommands, undefined, session)) {
     return cfg.plannerReads === 'products' ? PRODUCT_COMMAND_DENY : deny(`这条命令不在只读核验范围内，${refusedPart(args.command, cfg.allowCommands, session)}`);
+  }
+  return undefined;
+}
+
+const PERMIT_READ_TOOLS = new Set(['read', 'grep', 'glob', 'ops_read', 'ops_grep', 'ops_glob']);
+const PERMIT_WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'multi_edit', 'wsl-write', 'wsl-edit', 'ops_write', 'ops_edit']);
+const PERMIT_COMMAND_TOOLS = new Set(['wsl', 'bash', 'pwsh', 'ops_bash']);
+const WRITE_PATH_KEYS = ['path', 'file_path', 'filePath', 'relative_path', 'relativePath', 'file', 'target', 'destination', 'dest'];
+const SENSITIVE_STATE_NAME = /(?:^|\/)(?:refusal-permits(?:-since)?\.json|direct-sessions\.json|deferred-closeouts\.json|operator-deferred-closeouts\.json|planner-fallback(?:\/|$))/i;
+const PROTECTED_PATH_PATTERNS = [
+  { label: 'runner 目录', re: /(?:^|\/)(?:~|\$home|\$\{home\}|\$env:userprofile|%userprofile%)\/\.local\/state\/codex-runner(?:\/|$)/i },
+  { label: 'runner 目录', re: /(?:^|\/)\.local\/state\/codex-runner(?:\/|$)/i },
+  { label: 'runner 授权/任务目录', re: /(?:^|\/)codex-runner(?:\/(?:host-grants|jobs))?(?:\/|$)/i },
+  { label: '插件运行目录', re: /(?:^|\/)dsh-codex-conductor-runtime-[^/]*(?:\/|$)/i },
+  { label: 'DSH 配置文件', re: /(?:^|\/)profiles\/[^/]+\/cordis\.patch\.yml$/i },
+];
+
+function realResolveWithFallback(p) {
+  const native = process.platform === 'win32'
+    ? p.replace(/^\/mnt\/([a-z])(\/.*)?$/i, (_, d, rest) => `${d.toUpperCase()}:${(rest ?? '/').replace(/\//g, '\\')}`)
+    : p;
+  if (!path.isAbsolute(native)) return null;
+  let cur = native;
+  const tail = [];
+  for (let i = 0; i < 64; i++) {
+    try {
+      const resolved = rawRealpathSync(cur);
+      return tail.length ? path.join(resolved, ...tail.reverse()) : resolved;
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') return null;
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+  return null;
+}
+
+function normVariants(p) {
+  if (typeof p !== 'string' || !p.trim()) return [];
+  const out = new Set();
+  const base = normPath(p);
+  if (base) out.add(base);
+  const real = realResolveWithFallback(p.trim());
+  if (real) {
+    const rn = normPath(real);
+    if (rn) out.add(rn);
+  }
+  return [...out];
+}
+
+function pathTextVariants(p) {
+  if (typeof p !== 'string' || !p.trim()) return [];
+  const out = new Set();
+  for (const raw of [p.trim(), realResolveWithFallback(p.trim())].filter(Boolean)) {
+    const slash = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (slash) out.add(slash.toLowerCase());
+    const wsl = wslPath(raw).replace(/\\/g, '/').replace(/\/+$/, '');
+    if (wsl) out.add(wsl.toLowerCase());
+  }
+  return [...out];
+}
+
+function extractPatchTargets(text) {
+  if (typeof text !== 'string' || !text.trim()) return [];
+  const targets = [];
+  for (const re of [
+    /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm,
+    /^\*\*\*\s+Move to:\s*(.+)$/gm,
+    /^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t\r\n]+)/gm,
+  ]) {
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const raw = m[1].trim().replace(/^["']|["']$/g, '');
+      if (raw && raw !== '/dev/null') targets.push(raw);
+    }
+  }
+  return targets;
+}
+
+function extractWriteTargets(args, lower) {
+  const targets = [];
+  const addValue = (value) => {
+    if (typeof value === 'string' && value.trim()) targets.push(value.trim());
+    else if (Array.isArray(value)) for (const item of value) addValue(item);
+    else if (value && typeof value === 'object') {
+      for (const key of WRITE_PATH_KEYS) if (value[key] !== undefined) addValue(value[key]);
+    }
+  };
+  for (const key of WRITE_PATH_KEYS) if (args[key] !== undefined) addValue(args[key]);
+  for (const key of ['paths', 'files', 'edits']) if (args[key] !== undefined) addValue(args[key]);
+  if (lower === 'apply_patch') {
+    for (const key of ['patch', 'input', 'diff', 'content']) {
+      if (typeof args[key] === 'string') targets.push(...extractPatchTargets(args[key]));
+    }
+  }
+  return targets;
+}
+
+function resolveCandidatePath(raw, baseCwd) {
+  const trimmed = raw.trim();
+  if (/^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?:[\\/]|$)/i.test(trimmed)) {
+    return trimmed.replace(/\\/g, '/');
+  }
+  if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('\\\\')) return trimmed;
+  if (!baseCwd) return trimmed;
+  const slashBase = baseCwd.replace(/\\/g, '/').replace(/\/+$/, '');
+  return `${slashBase}/${trimmed.replace(/\\/g, '/')}`;
+}
+
+export function permitBlockedReason(exec, { stateDir, runnerHome, profileDir, allowWriteFiles = [], cwd } = {}) {
+  const lower = String(exec?.name ?? '').toLowerCase();
+  const isRead = PERMIT_READ_TOOLS.has(lower);
+  const isWrite = PERMIT_WRITE_TOOLS.has(lower);
+  const isCommand = PERMIT_COMMAND_TOOLS.has(lower);
+  if (!isRead && !isWrite && !isCommand) return undefined;
+  let args;
+  try {
+    args = typeof exec?.arguments === 'string' ? JSON.parse(exec.arguments) : (exec?.arguments ?? {});
+  } catch {
+    return `[codex-conductor] ${exec?.name}: 无法解析临时许可工具参数，已拒绝。`;
+  }
+  if (!args || typeof args !== 'object') args = {};
+
+  const stateRoots = stateDir ? normVariants(stateDir) : [];
+  const runnerRoots = [
+    ...(runnerHome ? normVariants(runnerHome) : []),
+    ...normVariants(path.join(homedir(), '.local', 'state', 'codex-runner')),
+    ...(process.env.LOCALAPPDATA ? normVariants(path.join(process.env.LOCALAPPDATA, 'codex-runner')) : []),
+  ];
+  const profilePatchPaths = profileDir ? normVariants(path.join(profileDir, 'cordis.patch.yml')) : [];
+  const allowedReportPaths = new Set(allowWriteFiles.flatMap(normVariants));
+
+  const checkPath = (raw, allowReport = false) => {
+    const resolved = resolveCandidatePath(raw, baseCwd);
+    const slash = resolved.replace(/\\/g, '/').replace(/\/+$/, '');
+    const variants = normVariants(resolved);
+    if (allowReport && allowedReportPaths.size && variants.length) {
+      const nativeTarget = process.platform === 'win32'
+        ? resolved.replace(/^\/mnt\/([a-z])(\/.*)?$/i, (_, d, rest) => `${d.toUpperCase()}:${(rest ?? '/').replace(/\//g, '\\')}`)
+        : resolved;
+      let isSymlink = false;
+      try { isSymlink = currentFs().lstatSync(nativeTarget).isSymbolicLink(); } catch {}
+      if (!isSymlink && variants.every(v => allowedReportPaths.has(v))) return undefined;
+    }
+    for (const v of variants) {
+      if (stateRoots.some(root => under(v, root))) return '插件状态目录';
+      if (runnerRoots.some(root => under(v, root))) return 'runner 目录';
+      if (profilePatchPaths.includes(v)) return 'DSH 配置文件';
+      if (SENSITIVE_STATE_NAME.test(v)) return '插件授权状态文件';
+      for (const { label, re } of PROTECTED_PATH_PATTERNS) {
+        if (re.test(v)) return label;
+      }
+    }
+    if (SENSITIVE_STATE_NAME.test(slash)) return '插件授权状态文件';
+    for (const { label, re } of PROTECTED_PATH_PATTERNS) {
+      if (re.test(slash)) return label;
+    }
+    return undefined;
+  };
+
+  const baseCwd = args.workdir ?? args.cwd ?? cwd ?? exec?.agent?.session?.header?.cwd;
+  const deny = (label) => `[codex-conductor] ${exec.name}: 拒答临时许可禁止访问或修改受保护路径（${label}）。`;
+
+  if (typeof args.workdir === 'string' && args.workdir.trim()) {
+    const hit = checkPath(args.workdir, false);
+    if (hit) return deny(hit);
+  }
+  if (typeof args.cwd === 'string' && args.cwd.trim()) {
+    const hit = checkPath(args.cwd, false);
+    if (hit) return deny(hit);
+  }
+
+  if (isRead) {
+    for (const target of extractWriteTargets(args, lower)) {
+      const resolved = resolveCandidatePath(target, baseCwd);
+      const slash = resolved.replace(/\\/g, '/').replace(/\/+$/, '');
+      if (/(?:^|\/)host-grants(?:\/|$)/i.test(slash) || normVariants(resolved).some(v => runnerRoots.some(r => under(v, `${r}/host-grants`)))) {
+        return deny('runner 授权目录');
+      }
+    }
+    return undefined;
+  }
+
+  if (isWrite) {
+    for (const target of extractWriteTargets(args, lower)) {
+      const hit = checkPath(target, true);
+      if (hit) return deny(hit);
+    }
+    return undefined;
+  }
+
+  // shortcut: 命令文本检查覆盖常见 Windows/正斜杠//mnt/~/、$HOME 与关键字写法，防不住刻意混淆；最终凭据校验由 runner 侧强约束。
+  if (typeof args.script_path === 'string' && args.script_path.trim()) {
+    const hit = checkPath(args.script_path, false);
+    if (hit) return deny(hit);
+  }
+  const commandParts = [];
+  for (const key of ['command', 'script', 'cmd', 'stdin']) {
+    if (typeof args[key] === 'string' && args[key].trim()) commandParts.push(args[key]);
+  }
+  if (args.env && typeof args.env === 'object') commandParts.push(JSON.stringify(args.env));
+  if (Array.isArray(args.args)) commandParts.push(args.args.map(String).join(' '));
+  else if (typeof args.args === 'string' && args.args.trim()) commandParts.push(args.args);
+  const rawCommand = commandParts.join('\n');
+  if (!rawCommand) return undefined;
+  const normalizedCommand = rawCommand.replace(/\\/g, '/').toLowerCase();
+
+  for (const prefix of pathTextVariants(stateDir)) {
+    if (prefix && normalizedCommand.includes(prefix)) return deny('插件状态目录');
+  }
+  for (const prefix of pathTextVariants(runnerHome)) {
+    if (prefix && normalizedCommand.includes(prefix)) return deny('runner 目录');
+  }
+  if (profileDir) {
+    for (const prefix of pathTextVariants(path.join(profileDir, 'cordis.patch.yml'))) {
+      if (prefix && normalizedCommand.includes(prefix)) return deny('DSH 配置文件');
+    }
+  }
+  if (/\b(?:refusal-permits(?:-since)?\.json|direct-sessions\.json|deferred-closeouts\.json|operator-deferred-closeouts\.json|planner-fallback)\b/i.test(normalizedCommand)) {
+    return deny('插件授权状态文件');
+  }
+  if (/\b(?:codex-runner|host-grants)\b/i.test(normalizedCommand) ||
+      /(?:~|\$home|\$\{home\}|\$env:userprofile|%userprofile%)\/\.local\/state\/codex-runner/i.test(normalizedCommand) ||
+      /\.local\/state\/codex-runner/i.test(normalizedCommand)) {
+    return deny('runner 目录');
+  }
+  if (/dsh-codex-conductor-runtime-/i.test(normalizedCommand)) {
+    return deny('插件运行目录');
+  }
+  if (/profiles\/[^/\s'"`]+\/cordis\.patch\.yml/i.test(normalizedCommand)) {
+    return deny('DSH 配置文件');
   }
   return undefined;
 }

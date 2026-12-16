@@ -460,7 +460,9 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     if (reason) argv.push('--reason', String(reason));
     return query(argv, signal);
   };
-  return { start, startPlannerPatch, waitJob, cancel, list, output, review, summary, products, doctor, rollback, threadSize, repeatGuard, verificationVersion, recordRiskTierSkip };
+  const issueRefusalPermit = (jobId, payload, signal, approval) =>
+    run(cfg, ['refusal-permit', jobId], { stdin: JSON.stringify(payload), signal, timeoutMs: BRIDGE_TIMEOUT_MS, approval });
+  return { start, startPlannerPatch, waitJob, cancel, list, output, review, summary, products, doctor, rollback, threadSize, repeatGuard, verificationVersion, recordRiskTierSkip, issueRefusalPermit };
 }
 
 export {

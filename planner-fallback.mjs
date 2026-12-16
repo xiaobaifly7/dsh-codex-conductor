@@ -127,7 +127,7 @@ export function permitFindings(permit, check) {
   return 'incomplete';
 }
 
-export function permitReview(parent, permit, resolution, report) {
+export function permitReview(parent, permit, resolution, report, { notes: overrideNotes } = {}) {
   const { acceptance, deviations } = reviewTargets(parent);
   const passed = resolution.outcome === 'direct_delivered';
   const reason = resolution.reason ?? `已用完 ${resolution.max_rework} 轮返工，独立核验仍有实质缺口`;
@@ -140,11 +140,11 @@ export function permitReview(parent, permit, resolution, report) {
     return { index: i + 1, status, evidence, ...(status === 'met' ? {} : { accepted: reason }) };
   });
   const files = permit.report ? [permit.report] : parent.context.routing?.required_writes ?? [];
-  const notes = passed
+  const notes = overrideNotes ?? (passed
     ? `原拒答 ${parent.job_id} 已自动结案。DeepSeek 直接交付，独立核验 ${resolution.verification_ids[0]} 全部 met。`
     : `拒答未补成、已按偏差结案。原单 ${parent.job_id}。未交付或尚未核实的文件 ${files.join('、') || '原单未指定必写文件'}。` +
       `未满足验收项 ${gaps.join('、')}。原因 ${reason}。` +
-      [...(report?.deviations ?? []), ...(report?.unresolved ?? []), ...(report?.blockers ?? []).map(b => b.message)].join('。');
+      [...(report?.deviations ?? []), ...(report?.unresolved ?? []), ...(report?.blockers ?? []).map(b => b.message)].join('。'));
   return preparePlannerReview(parent, resolution, { criteria, notes, deviations, support });
 }
 
