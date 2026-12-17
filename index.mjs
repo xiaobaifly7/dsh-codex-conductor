@@ -15056,7 +15056,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           autoMessage: cfg.autoResume?.message,
         });
         if (!utterances.length) {
-          throw new Error('codex_intent: 当前会话里没有找到用户本人的发言记录，无法引用原话。');
+          const active = (intentStore.resolve(owner, { aliases })?.intents ?? []).filter(item => item && item.lifecycle !== 'dropped');
+          const inheritedHint = active.length
+            ? `（本会话已带入既有目的：${active.slice(0, 5).map(i => `${i.id}「${i.tag}」`).join('、')}${active.length > 5 ? ` 等 ${active.length} 项` : ''}；请先用 codex_intent(action="list") 查看并直接用已有 intent_id 派单，无需重复调用 open/append，等用户在本会话直接发言后再登记新目的。）`
+            : '';
+          throw new Error(`codex_intent: 当前会话里没有找到用户本人的发言记录，无法引用原话。${inheritedHint}`);
         }
         if (sourceUtterance === undefined) return utterances[utterances.length - 1];
         if (typeof sourceUtterance !== 'string' || !UTTERANCE_ID_RE.test(sourceUtterance.trim())) {

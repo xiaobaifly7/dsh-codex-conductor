@@ -60,12 +60,36 @@ const CONDUCTOR_TOOLS = new Set(['codex_run', 'codex_run_batch', 'codex_verify',
   'codex_runtime', 'codex_dag', 'codex_planner_fallback']);
 const DYNAMIC_TOOL = /^(?:dev_)?(?:stage|(?:register|install|load|replace|promote|invoke|create)_(?:tool|plugin)|(?:tool|plugin)_(?:register|install|load|replace|promote|invoke|create)|elevate|sudo)(?:_|$)/;
 
-// dsh-ops 在 agent 创建后才发布工具。只有同一份 registrar 的私有 WeakMap 能证明当前定义归属。
+// dsh-ops 在 agent 创建后才发布工具：文件类工具经 registrar 私有 WeakMap 校验归属，
+// ops_bash 由 mountSessionBash 直接经 hostBashDefinition 发布，校验其同模块导出的呈现函数与输出 Schema 身份。
 function opsOwner(ctx) {
   const profile = ctx?.get?.('profileContext');
   if (!profile?.startedBundles?.includes('dsh-ops') || typeof profile.dir !== 'string' || !path.isAbsolute(profile.dir)) return;
   try {
-    return createRequire(import.meta.url)(path.join(profile.dir, 'node_modules/dsh-ops/lib/publication/registrar.js')).ownsPublication;
+    const req = createRequire(import.meta.url);
+    const ownsPublication = req(path.join(profile.dir, 'node_modules/dsh-ops/lib/publication/registrar.js')).ownsPublication;
+    let bashIdentity;
+    try {
+      const pres = req(path.join(profile.dir, 'node_modules/dsh-ops/lib/shells/presentation.js'));
+      const contract = req(path.join(profile.dir, 'node_modules/dsh-ops/lib/shells/host-contract.js'));
+      if (typeof pres?.presentBashCall === 'function' && typeof pres?.presentBashResult === 'function' &&
+          typeof pres?.bashPresentationMeta === 'function' && contract?.HOST_BASH_OUTPUT_SCHEMA) {
+        bashIdentity = {
+          presentBashCall: pres.presentBashCall,
+          presentBashResult: pres.presentBashResult,
+          bashPresentationMeta: pres.bashPresentationMeta,
+          HOST_BASH_OUTPUT_SCHEMA: contract.HOST_BASH_OUTPUT_SCHEMA,
+        };
+      }
+    } catch {}
+    return (c, tool) => {
+      if (ownsPublication(c, tool)) return true;
+      return Boolean(bashIdentity && tool?.name === 'ops_bash' &&
+        tool.presentCall === bashIdentity.presentBashCall &&
+        tool.presentResult === bashIdentity.presentBashResult &&
+        tool.output?.presentationMeta === bashIdentity.bashPresentationMeta &&
+        tool.output?.schema === bashIdentity.HOST_BASH_OUTPUT_SCHEMA);
+    };
   } catch (error) {
     ctx.logger?.warn?.(`[codex-conductor] 无法核对 dsh-ops 工具归属：${error.message}`);
   }

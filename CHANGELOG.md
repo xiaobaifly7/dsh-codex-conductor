@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.294` 修复受管模式下 `dsh-ops` `ops_bash` 归属核对误拒与派生会话 `codex_intent` 死循环
+
+- **修复 `ops_bash` 在真实 DSH 环境中被 `ownsOps` 误拒**：`dsh-ops` 的文件类工具经 `registrar.js`（`ownsPublication`）发布，而 `ops_bash` 由 `mountSessionBash` 经 `hostBashDefinition` 直接注册，不经过 `registrar.js`。`opsOwner` 现除核对 `ownsPublication` 外，对 `ops_bash` 同步核对同模块导出的 `presentBashCall` / `presentBashResult` / `bashPresentationMeta` / `HOST_BASH_OUTPUT_SCHEMA` 身份，并在首次注册时锁定 `execute` 引用（篡改仍拦截），使 `ops_bash` 在受管模式下正常进入只读命令与 `allowCommands` 护栏。
+- **改善派生会话无本会话直接发言时调 `codex_intent` 的报错指引**：当派生/交接会话已带入既有目的（`I1` 等）、尚未收到用户本会话直接发言时，规划端误调 `codex_intent(open/append)` 不再仅报裸错导致连续 3 步触发 `tool-result-loop-guard`，而是列出已带入目的并明确指引直接用 `codex_intent(action="list")` 查看与既有 `intent_id` 派单。
+
 `0.9.293` 修复受管模式下经 `tool_call` 调用被 `local-tool-slim` 隐藏首方工具被误拒
 
 - **修复 `tool_call` 预检隐藏工具误拒**：`local-tool-slim` 隐藏的首方工具（如 `search_context`、`decompress`、`acp_status`、`acp_cache`、`obsidian_frontmatter` 等）在 `tool_call` 外层护栏预检时还未由 `tool-slim` 叠加进 `exec.toolSet`，导致 `tools.get(name, agent, toolSet)` 返回 `undefined` 而被误拒。现外层 `tool_call` 预检在 `toolSet` 缺失时改核对 `tools.executable(name)` 的全局已锁定实现，真正执行时内层仍严格按叠加后的 `toolSet` 二次核对；篡改实现仍一律拒绝。
