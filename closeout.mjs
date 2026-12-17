@@ -700,14 +700,29 @@ function pendingRework(job, rounds) {
 
 // 核验任务的验收记在原任务上。新口径只跟踪本版加载之后记录的 needs_changes。
 export function pendingCloseout(jobs, since, reworkSince = Infinity) {
-  const unreviewed = [];
+  const unreviewed = new Set();
   const needsChanges = new Set();
   const rounds = jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
+  const byId = new Map(rounds.map(job => [job.job_id, job]));
   for (const job of jobs) {
     if (!job || job.context?.verification_of || !(job.finished_at >= since)) continue;
     if (job.verification_status === 'unreviewed' && job.review_status === 'needs_attention' &&
-        ['completed', 'failed'].includes(job.execution_status) && job.report_status === 'valid') unreviewed.push(job.job_id);
-    else if (job.verification_status === 'needs_changes') {
+        ['completed', 'failed'].includes(job.execution_status) && job.report_status === 'valid') {
+      const latestId = pendingRework(job, rounds);
+      if (!latestId) continue;
+      if (latestId === job.job_id) {
+        unreviewed.add(job.job_id);
+      } else {
+        const latest = byId.get(latestId);
+        const execStatus = latest?.execution_status ?? latest?.status;
+        if (execStatus === 'running') needsChanges.add(latestId);
+        else if (latest && ['completed', 'failed'].includes(execStatus) && latest.report_status === 'valid') {
+          if (latest.verification_status !== 'needs_changes') unreviewed.add(latestId);
+        } else {
+          unreviewed.add(job.job_id);
+        }
+      }
+    } else if (job.verification_status === 'needs_changes') {
       if (job.verification?.time >= reworkSince) {
         const latest = pendingRework(job, rounds);
         if (latest) needsChanges.add(latest);
@@ -717,7 +732,7 @@ export function pendingCloseout(jobs, since, reworkSince = Infinity) {
       }
     }
   }
-  return { unreviewed, needsChanges: [...needsChanges] };
+  return { unreviewed: [...unreviewed], needsChanges: [...needsChanges] };
 }
 
 // 核验/返工中放行：每个待收尾任务都在积极闭环中（待验收任务正由首次核验处理；needs_changes 返工链的最新一轮正在运行，

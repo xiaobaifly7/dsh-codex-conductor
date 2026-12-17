@@ -28,7 +28,7 @@ export const DEFAULT_DISPATCH_GATE_CONFIG = {
   },
 };
 
-const DG1_OUTPUT = String.raw`原始输出|完整输出|全部输出|命令输出|实际运行的输出|详细输出|stdout|stderr|响应体|原始响应(?!体)|响应原文|响应正文|返回\s*JSON|收发原文|原始字节|报错原文|错误原文|失败(?:原因)?原文`;
+const DG1_OUTPUT = String.raw`原始输出|完整输出|全部输出|命令输出|实际运行的输出|详细输出|stdout|stderr|响应体|原始响应(?!体)|响应原文|响应正文|返回\s*JSON|收发原文|原始字节(?!数)|报错原文|错误原文|失败(?:原因)?原文`;
 const DG1_METADATA = String.raw`字节数?|大小|行数|条数|哈希|SHA(?:-?256)?|MD5|指纹|退出码|状态码|(?:摘要|统计(?:信息|数据)?|字段(?:名(?:称)?|清单|列表)|(?:都)?(?:有|包含|返回)哪些字段)(?=$|[，,。；;！？!?\s])`;
 const DG1_BODY_SUFFIX = String.raw`(?!\s*(?:的\s*)?(?:${DG1_METADATA}|文件|路径|目录|一律|通过|直接|重定向|落盘))`;
 

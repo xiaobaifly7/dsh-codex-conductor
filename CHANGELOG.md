@@ -2,6 +2,15 @@
 
 [English](#english)
 
+`0.9.292` 修复受管模式 Hindsight/tool-slim/热重载误拒、续接链已结案旧父单卡单与 DG1 误拦
+
+- **解除受管模式（`plannerFallback: guarded`）与 Hindsight 错误门禁死锁及首方工具误拒**：
+  - 将官方只读 Hindsight 工具（`hindsight_search_pages`、`hindsight_reflect`、`hindsight_list_pages`、`hindsight_read_page`、`hindsight_sync_status`、`hindsight_diagnose`、`mcp__hindsight_recall__recall` 等）与 `job_kill` 纳入受管可信工具候选，显式列在 `firstPartyTools` 且首次注册函数锁定后方放行；同时允许 `firstPartyTools` 显式配置受 `dsh-ops` 归属校验与只读命令护栏双重约束的 `ops_bash`（使 `allowCommands` 与 `plannerReadAllow` 下的只读命令在 `guarded` 模式下正常进入命令护栏而非提前误拒）。
+  - 修复 `local-tool-slim` 按会话局部遮蔽 `tool_search` / `tool_describe` / `tool_call` 时被 `globalPins` 误判“实现已变更”的问题，并支持 `agent/created` 同 tick 注册的桥接工具锁定；后续篡改仍一律拦截。
+  - 修复插件热重载瞬间旧步骤 `toolSet` 暂缺 `codex_*` 工具时误报“重试不会成功、请结束本轮”的问题，改为明确提示“热重载工具表尚未刷新，请直接重试”。
+- **修复续接子单已结案后，未复核的旧父单仍阻挡后续派单**：`pendingCloseout` 处理 `unreviewed + needs_attention` 任务时同步沿 `pendingRework`（`parent_job_id` 与 Codex/Gemini 会话链）追踪后续续接轮次——子单已 `verified` / `report_accepted` / `accepted_deviations` 结案后不再被旧父单卡住；子单仍在运行时按 `rework_running` 放行不重叠派单；子单已完未审时将收尾指向最新轮次而非过时父单。
+- **修复 DG1 误拦“记录每个文件原始字节数”**：`DG1_OUTPUT` 中 `原始字节` 改为 `原始字节(?!数)`，避免把“原始字节数”元数据要求误判为贴出原始字节正文。
+
 `0.9.291` 清理跨热重载冻结确认快照里的前序续接轮次
 
 - 复用 `decisionBindings` 冻结候选快照时，按当前 `roundChain` 过滤已被同链续接取代的前序轮次，避免热重载升级前冻结的旧快照残留前序 Gemini 轮次、阻挡本轮唯一焦点确认。

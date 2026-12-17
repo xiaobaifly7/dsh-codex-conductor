@@ -42,9 +42,14 @@ const OBSIDIAN_READS = ['obsidian_read', 'obsidian_search', 'obsidian_frontmatte
 const KNOWN_ACTIONS = new Set(['glob', 'ops_glob', 'obsidian_list', ...OBSIDIAN_READS, 'find_referencing_symbols', 'seep_r2_info', 'seep_status']);
 const BILI_TOOLS = new Set(['compress', 'decompress', 'search_context', 'acp_status', 'acp_cache',
   'absorb', 'acp_rule', 'acp_retrieve', 'acp_read_original_image', 'acp_retire', 'acp_restore', 'acp_rewrite']);
+const MEMORY_TOOLS = new Set(['hindsight_sync_status', 'hindsight_diagnose', 'hindsight_search_pages',
+  'hindsight_list_pages', 'hindsight_read_page', 'hindsight_reflect',
+  'hindsight_search_knowledge_pages', 'hindsight_read_knowledge_page', 'hindsight_list_knowledge_pages',
+  'mcp__hindsight_recall__recall']);
+const BRIDGE_TOOLS = new Set(['tool_search', 'tool_describe', 'tool_call']);
 const SESSION_TOOLS = new Set([...BILI_TOOLS, 'ask_user_question', 'get_goal', 'update_goal']);
-const PLANNER_TOOLS = new Set([...SESSION_TOOLS, 'tool_call', 'read', 'glob', 'grep',
-  'job_output', 'job_list', 'todo_write', 'tool_search', 'tool_describe']);
+const PLANNER_TOOLS = new Set([...SESSION_TOOLS, ...MEMORY_TOOLS, ...BRIDGE_TOOLS, 'read', 'glob', 'grep',
+  'job_output', 'job_list', 'job_kill', 'todo_write']);
 function knownReader(name) {
   const operation = name.split('__').at(-1).replace(/^wsl-/, '');
   return KNOWN_ACTIONS.has(operation) || SEARCH_TOOL.test(operation) || READ_TOOL.test(operation);
@@ -72,8 +77,11 @@ function bindFirstParty(firstParty, tools, ctx) {
   const ownsOps = opsOwner(ctx);
   const published = new WeakMap();
   const ops = new Set([...firstParty].filter(name => ownsOps && name.startsWith('ops_')));
+  const bridge = new Set([...firstParty].filter(name => BRIDGE_TOOLS.has(name)));
   const globalPins = new Map();
   const presets = new WeakMap();
+  let disposed = false;
+  ctx?.effect?.(() => () => { disposed = true; });
   const agents = () => ctx?.get?.('agents')?.list?.() ?? [];
   function capture(agent, names = firstParty) {
     // DSH 每次 get 都会重新合成视图，批量读取只需合成一次。
@@ -81,11 +89,16 @@ function bindFirstParty(firstParty, tools, ctx) {
     const view = definitions && new Map(definitions.map(tool => [tool.name, tool]));
     const pins = agent ? presets.get(agent) : globalPins;
     for (const name of names) {
-      if (agent && (globalPins.has(name) || BILI_TOOLS.has(name))) continue;
+      if (agent && ((globalPins.has(name) && !BRIDGE_TOOLS.has(name)) || BILI_TOOLS.has(name))) continue;
       const tool = view ? view.get(name) : tools.get?.(name, agent);
       // bili 恢复时复用原对象，dsh-ops 授权轮换时发布新对象。每个对象只认初次注册的函数。
       if (tool && !published.has(tool) && (!ops.has(name) || ownsOps(ctx, tool))) published.set(tool, tool.execute);
       if (ops.has(name)) continue;
+      if (agent && BRIDGE_TOOLS.has(name)) {
+        // 仅当 agent 局部桥接（如 local-tool-slim）确实遮蔽了全局实现时锁定到 preset，未遮蔽时沿用 globalPins。
+        if (tool && tool.execute !== globalPins.get(name) && !pins.has(name)) pins.set(name, published.get(tool));
+        continue;
+      }
       if (!tool) pins.delete(name);
       else if (!pins.has(name)) pins.set(name, published.get(tool));
     }
@@ -100,11 +113,23 @@ function bindFirstParty(firstParty, tools, ctx) {
   function capturePreset(agent) {
     presets.set(agent, new Map());
     capture(agent);
+    // local-tool-slim 等首方桥接可能在同一个 agent/created 事件里排在 conductor 之后注册；
+    // 在首次步进前的微任务补抓一次（仅补抓尚未本地锁定的桥接工具），之后不再放开。
+    if (bridge.size) queueMicrotask(() => {
+      if (!disposed && presets.has(agent)) capture(agent, bridge);
+    });
   }
   ctx?.on('agent/created', ({ agent }) => capturePreset(agent), { global: true });
   for (const agent of agents()) capturePreset(agent);
   return (name, agent, tool) => {
     if (ops.has(name)) return tool?.name === name && ownsOps(ctx, tool) && published.get(tool);
+    if (BRIDGE_TOOLS.has(name)) {
+      const local = presets.get(agent)?.get(name);
+      const global = globalPins.get(name);
+      if (typeof local === 'function' && tool?.execute === local) return local;
+      if (typeof global === 'function' && tool?.execute === global) return global;
+      return local ?? global;
+    }
     return globalPins.get(name) ?? presets.get(agent)?.get(name);
   };
 }
@@ -114,14 +139,15 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
   const pinned = new Map(registered);
   // 显式宿主策略和 conductor 自身的可信引用优先，重新注册也不能覆盖。
   function pin(name) {
-    if (pinned.has(name) || !(PLANNER_TOOLS.has(name) || knownReader(name))) return;
+    if (pinned.has(name) || !(PLANNER_TOOLS.has(name) || Object.hasOwn(SHELL_TOOLS, name) || knownReader(name))) return;
     const execute = trustedTools?.get?.(name);
     if (typeof execute === 'function') pinned.set(name, execute);
   }
   for (const name of PLANNER_TOOLS) pin(name);
   for (const name of trustedTools?.keys?.() ?? []) pin(name);
   const firstParty = new Set((cfg.firstPartyTools ?? []).filter(name =>
-    PLANNER_TOOLS.has(name) || (!name.includes('__') && !name.startsWith('wsl-') && knownReader(name))));
+    PLANNER_TOOLS.has(name) || Object.hasOwn(SHELL_TOOLS, name) ||
+    (!name.includes('__') && !name.startsWith('wsl-') && knownReader(name))));
   const profilePin = bindFirstParty(firstParty, tools, ctx);
   // DSH 的 agent 局部注册能遮蔽全局同名工具，按本步骤实际可执行的定义核对。
   cfg.plannerToolAllowed = (name, exec) => {
@@ -131,6 +157,9 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
     const expected = pinned.get(name) ?? profilePin(name, exec.agent, tool);
     return typeof expected === 'function' && expected === tool?.execute;
   };
+  // 热重载瞬间的旧步骤 toolSet 可能短暂丢失插件自身工具，给出可重试提示而非误报永久不可用。
+  cfg.plannerToolReloading = (name, exec) =>
+    registered.has(name) && !tools.get?.(name, exec.agent, exec.toolSet);
 }
 
 const restrictedTarget = name => toolAction(name) === 'dev_stage_call' ||
@@ -1326,6 +1355,9 @@ export function decide(exec, cfg) {
     return unavailable('禁止动态执行或注册工具');
   }
   if (guarded && !cfg.plannerToolAllowed?.(tool, exec)) {
+    if (cfg.plannerToolReloading?.(tool, exec)) {
+      return `[codex-conductor] 插件正在热重载，${tool} 在本步工具表里尚未刷新，请直接重试。`;
+    }
     return unavailable('未绑定可信实现或实现已变更');
   }
   if (guarded && lower === 'codex_runtime' && exec.arguments?.action === 'reload') {
