@@ -3928,7 +3928,10 @@ test('Review #9: perJob true->false blocks mergeJobToConv while a write job is r
 // and left in-scope evidence UNTRACKED (the runner stages only delivery.changed), parked at merge_blocked/job_dirty.
 // With evidenceCopy the leftover is byte-identical to the runner's own evidence_dir file: the evidence copy the runner's
 // anti-fabrication check deliberately refuses to attribute, which reconcile must not commit either.
-async function reconcileStuckEvidenceSlot({ evidenceCopy, unreadableEvidenceDir = false }, check) {
+// wsl reproduces the production result.json shape: the WSL runner records cwd/scope_paths as /mnt/<drive>/…, evidence_dir
+// as a Linux path (only evidence_dir_windows is readable from Windows) and worktree_head equal to worktree_commit.
+async function reconcileStuckEvidenceSlot({ evidenceCopy = false, unreadableEvidenceDir = false, wsl = false,
+  worktreeHead = wsl, prepare, drive } = {}, check) {
   const { base, root, git } = await makeTempGitRepo('conductor-perjob-evid-');
   try {
     const { mkdirSync } = await import('node:fs');
@@ -3952,8 +3955,17 @@ async function reconcileStuckEvidenceSlot({ evidenceCopy, unreadableEvidenceDir 
     mkdirSync(j1.evidence_dir, { recursive: true });
     writeFileSync(path.join(j1.evidence_dir, 'run.log'), evidenceCopy ? 'evidence line\n' : 'runner own log\n');
     if (unreadableEvidenceDir) j1.evidence_dir = '/home/runner/.local/state/codex-runner/jobs/PJ-1/evidence'; // WSL-only path
+    const slotPath = j1.cwd;
+    if (wsl) {
+      const toWsl = p => `/mnt/${p[0].toLowerCase()}${p.slice(2).replace(/\\/g, '/')}`;
+      j1.scope_paths = j1.scope_paths.map(toWsl);
+      j1.cwd = toWsl(slotPath);
+      j1.evidence_dir_windows = j1.evidence_dir;
+      j1.evidence_dir = '/home/runner/.local/state/codex-runner/jobs/PJ-1/evidence';
+    }
     j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
     j1.worktree_commit = commit1;
+    if (worktreeHead) j1.worktree_head = commit1;
     j1.files_changed = [{ path: 'src/a.txt' }]; // runner reported only the deliverable, not the evidence
     j1.structured = report();
 
@@ -3968,11 +3980,13 @@ async function reconcileStuckEvidenceSlot({ evidenceCopy, unreadableEvidenceDir 
     writeFileSync(slotFile, JSON.stringify(data, null, 2));
     const convWt = j1.context.routing.worktree_lock_base;
     const convBefore = git(convWt, 'rev-parse', 'HEAD').trim();
-
-    await h.tools.codex_worktree.execute({ action: 'status' }, caller); // drives reconcileJobSlots block (C)
-
-    const after = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots).find(s => s.slot_id === '_j/1');
-    check({ git, convWt, convBefore, after, slotPath: j1.cwd, commit1 });
+    const reconcile = () => h.tools.codex_worktree.execute({ action: 'status' }, caller); // drives reconcileJobSlots block (C)
+    const readSlot = () => Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots).find(s => s.slot_id === '_j/1');
+    const ctx = { git, convWt, convBefore, slotPath, commit1, reconcile, readSlot };
+    await prepare?.(ctx);
+    if (drive) await drive(ctx);
+    else await reconcile();
+    check({ ...ctx, after: readSlot() });
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
@@ -4002,6 +4016,64 @@ test('worktree-evidence leftover: an evidence_dir that cannot be read from this 
     assert.equal(after?.status, 'merge_blocked', 'unverifiable evidence_dir keeps the slot blocked for a human');
     assert.equal(git(slotPath, 'rev-parse', 'HEAD').trim(), commit1, 'no auto-commit on the job branch');
     assert.equal(git(convWt, 'rev-parse', 'HEAD').trim(), convBefore, 'conv untouched');
+  }));
+
+test('worktree-evidence review A: an untracked nested git repo in scope is never auto-committed as a gitlink', () =>
+  reconcileStuckEvidenceSlot({
+    prepare: ({ git, slotPath }) => {
+      const nested = path.join(slotPath, 'proof', 'nested');
+      mkdirSync(nested, { recursive: true });
+      git(nested, 'init', '-q');
+      writeFileSync(path.join(nested, 'x.txt'), 'nested\n');
+      git(nested, 'add', '-A'); git(nested, 'commit', '-q', '-m', 'nested'); // a repo with a HEAD is what git add links
+      assert.match(git(slotPath, 'status', '--porcelain', '--untracked-files=all'), /\?\? proof\/nested\/$/m);
+    },
+  }, ({ git, convWt, convBefore, after, slotPath, commit1 }) => {
+    assert.equal(after?.status, 'merge_blocked', 'nested repo keeps the slot blocked for a human');
+    assert.equal(git(slotPath, 'rev-parse', 'HEAD').trim(), commit1, 'no auto-commit on the job branch');
+    assert.equal(git(convWt, 'rev-parse', 'HEAD').trim(), convBefore, 'conv untouched');
+    assert.equal(git(convWt, 'ls-tree', '-r', 'HEAD', '--', 'proof/nested').trim(), '', 'no gitlink reached conv');
+  }));
+
+test('worktree-evidence review B: production WSL-shaped cwd/scope_paths/evidence_dir and worktree_head still auto-commit, merge and recycle', () =>
+  reconcileStuckEvidenceSlot({ wsl: true }, ({ git, convWt, convBefore, after }) => {
+    assert.equal(readFileSync(path.join(convWt, 'src', 'a.txt'), 'utf8'), 'A-done\n', 'deliverable merged into conv');
+    assert.equal(readFileSync(path.join(convWt, 'proof', 'run.log'), 'utf8'), 'evidence line\n', 'evidence merged into conv');
+    assert.notEqual(git(convWt, 'rev-parse', 'HEAD').trim(), convBefore, 'conv advanced');
+    assert.equal(after?.status, 'idle', `slot recycled to idle, got ${JSON.stringify({ status: after?.status, reason: after?.retained_reason })}`);
+  }));
+
+test('worktree-evidence review C: an extra commit after the runner commit is not swept in under this job', () => {
+  let extra;
+  return reconcileStuckEvidenceSlot({
+    prepare: ({ git, slotPath }) => {
+      writeFileSync(path.join(slotPath, 'src', 'a.txt'), 'other flow\n');
+      git(slotPath, 'commit', '-q', '-am', 'commit made outside the runner');
+      extra = git(slotPath, 'rev-parse', 'HEAD').trim();
+    },
+  }, ({ git, convWt, convBefore, after, slotPath }) => {
+    assert.equal(after?.status, 'merge_blocked', 'slot whose tip is not worktree_commit stays blocked for a human');
+    assert.equal(git(slotPath, 'rev-parse', 'HEAD').trim(), extra, 'no auto-commit on top of the foreign commit');
+    assert.equal(git(convWt, 'rev-parse', 'HEAD').trim(), convBefore, 'conv untouched');
+  });
+});
+
+test('worktree-evidence review D: a transient block on the retry after the auto-commit clears on a later reconcile instead of sticking on commit_mismatch', () =>
+  reconcileStuckEvidenceSlot({
+    worktreeHead: true,
+    drive: async ({ convWt, reconcile, readSlot }) => {
+      const stray = path.join(convWt, 'stray-user-note.txt');
+      writeFileSync(stray, 'user scratch\n');
+      await reconcile(); // round 1: auto-commit succeeds, the retry hits conv_dirty
+      assert.equal(readSlot().status, 'merge_blocked');
+      rmSync(stray);
+      await reconcile();
+      await reconcile();
+    },
+  }, ({ git, convWt, after }) => {
+    assert.equal(readFileSync(path.join(convWt, 'src', 'a.txt'), 'utf8'), 'A-done\n', 'deliverable merged after conv cleared');
+    assert.equal(readFileSync(path.join(convWt, 'proof', 'run.log'), 'utf8'), 'evidence line\n', 'evidence merged after conv cleared');
+    assert.equal(after?.status, 'idle', `slot recycled to idle, got ${JSON.stringify({ status: after?.status, reason: after?.retained_reason })}`);
   }));
 
 test('Review #10b/c: verify fast-path skips in_use slot and slot writes never wipe concurrent verify_job_ids', async () => {

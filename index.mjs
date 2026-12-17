@@ -59,7 +59,7 @@ const {
   diffMainCheckoutSnapshots, ensureIntentBranch, findCrossRepoMainCheckoutWrite, findJunctionEscapes, findSwitchedSlotEscapes,
   formatOwnershipBlock, gitRun, intentBranchName, isDotGitConfirmedMissing, isOrphanRegisteredSlot,
   isSlotDirConfirmedGone, isSlotWorktreeRemoved,
-  jobWorktreeStatus, listIntentBranches, listRegisteredJobWorktrees, listWindowsScheduledTasks,
+  jobWorktreeStatus, listIntentBranches, listRegisteredJobWorktrees, listWindowsScheduledTasks, matchesAnySubpath, resolveJobScope,
   mergeIntentToMain, mergeJobToConv, mergeJobToIntent, PERSIST_SCAN_INTERVAL_MS, PERSIST_SCAN_TIMEOUT_MS,
   createPersistIntoWorktreeScanner, deriveManagedWorktreeRoots, pruneStaleJunctions, rawFsStatus,
   realPathKey, recycleJobWorktree, removeSlotOwnerMarker, retainedFilesChanged, slotBlockerMessage, sameRealPath, slotState,
@@ -8864,6 +8864,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 必须在登记分支上（不猜测 detached 或换了分支的槽）。
     const head = await gitRun(slot.path, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
     if (head.code !== 0 || head.stdout.trim() !== slot.branch) return null;
+    // 分支 tip 必须正是 runner 记录的本单提交；别的流程在分支上多出的提交不能借遗留提交一起放行、记到本单名下。
+    const tip = await gitRun(slot.path, ['rev-parse', '--verify', 'HEAD']);
+    if (tip.code !== 0 || !st.worktree_commit || tip.stdout.trim() !== st.worktree_commit) return null;
     const status = await gitRun(slot.path, ['status', '--porcelain', '-z', '--untracked-files=all']);
     if (status.code !== 0) return null;
     const rows = status.stdout.split('\0').filter(Boolean);
@@ -8872,15 +8875,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const { scope, cwd, copyPaths, preservedUntracked } = slotMergeDeletionOpts(slot, st);
     const skip = new Set([...(copyPaths ?? []), ...(preservedUntracked ?? [])]
       .filter(p => typeof p === 'string' && p).map(p => pathKey(p)));
-    const base = cwd || slot.path;
-    const allowAll = !Array.isArray(scope) || !scope.length || scope.some(s => s === '.' || s === './');
-    const roots = allowAll ? [slot.path] : scope.filter(s => typeof s === 'string' && s).map(s => path.resolve(base, s));
-    if (!roots.length) return null;
+    // 与合并时 checkJobAdditions 同一套 scope 解析（runner 记录的 cwd/scope_paths 是 /mnt/<盘>/… 形态）。
+    const allowed = resolveJobScope(slot.repo, { scope, worktreePath: slot.path, convPath: slot.conv_path, cwd });
+    if (!allowed.length) return null;
     const files = [];
     for (const row of rows) {
       const rel = row.slice(3);
+      // 目录条目（未提交的嵌套仓库）git add 后会变成 gitlink，交人工。
+      if (rel.endsWith('/')) return null;
       if (skip.has(pathKey(rel))) continue; // copy 输入 / preserved：是输入，不提交
-      if (!roots.some(root => within(path.resolve(slot.path, rel), root))) return null; // 越界 untracked → 交人工
+      if (!allowed.includes('.') && !matchesAnySubpath(rel, allowed)) return null; // 越界 untracked → 交人工
+      // 只提交普通文件；符号链接等交人工。
+      if (!(await fs.promises.lstat(path.resolve(slot.path, rel)).catch(() => null))?.isFile()) return null;
       files.push(rel);
     }
     if (!files.length) return null;
@@ -8924,6 +8930,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const newHead = await gitRun(slot.path, ['rev-parse', '--verify', 'HEAD']);
     if (newHead.code !== 0 || !newHead.stdout.trim()) return null;
     return newHead.stdout.trim();
+  }
+  // 对账自动提交遗留后，槽位记 evidence_commit = { parent: W, commit: E }。只有 W 正是调用方认定的本单提交、
+  // 任务分支 tip 仍是 E、且 E 的唯一父提交是 W 时，合并与回收才以 E 代替 W 作为期望提交；否则返回 null 维持原逻辑。
+  async function evidenceTip(slot, worktreeCommit) {
+    const evidence = slot?.evidence_commit;
+    if (!evidence?.commit || !evidence.parent || !worktreeCommit || evidence.parent !== worktreeCommit ||
+        !slot.repo || !slot.branch) return null;
+    const [tip, parents] = await Promise.all([
+      gitRun(slot.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${slot.branch}`]),
+      gitRun(slot.repo, ['rev-list', '--parents', '-1', evidence.commit]),
+    ]);
+    return tip.code === 0 && tip.stdout.trim() === evidence.commit && parents.code === 0 &&
+      parents.stdout.trim() === `${evidence.commit} ${evidence.parent}` ? evidence.commit : null;
   }
   // 仅当槽位唯一保留原因是 ignored_clash，且同时满足全部实时 git 不变量时，才不阻塞对话分支并回 main；
   // 任一条件读不到或出错一律 fail-closed 按阻塞处理：
@@ -9746,7 +9765,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     planner_parent_job_id: undefined, planner_pending: undefined,
     owner: null, previous_owner: null, worktree_job_id: null, job_id: null, retained_job_id: null, branch: null,
     inherited_commits: undefined,
-    worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
+    worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null, evidence_commit: null,
     copy_paths: [], copy_baselines: {}, input_isolation_version: null,
     intent_id: null, intent_branch: null,
     auto_resolve: false, auto_resolve_kind: null,
@@ -9802,7 +9821,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const inheritedHead = slot.inherited_commits?.at(-1)?.commits?.[0];
     const verifiedBase = inheritedHead && inheritedHead === slot.base && jobValue?.worktree_head === inheritedHead && mayDeliver(jobValue);
-    const expectedCommit = jobValue ? (jobValue.worktree_commit || (verifiedBase ? inheritedHead : null)) : (slot.commit || null);
+    const expectedCommit = jobValue
+      ? (await evidenceTip(slot, jobValue.worktree_commit) || jobValue.worktree_commit || (verifiedBase ? inheritedHead : null))
+      : (slot.commit || null);
     if (target.intentBranch) {
       const jobId = jobValue?.job_id ?? slot.job_id;
       const jobBase = slot.base || jobValue?.context?.routing?.worktree_base || jobValue?.context?.worktree_base || null;
@@ -9956,10 +9977,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     });
   }
 
-  function recycleSlotWorktree(slot, extra = {}) {
+  async function recycleSlotWorktree(slot, extra = {}) {
     if (slot.branch && slot.job_id && unverifiedLegacyInputs(slot)) {
-      return Promise.resolve({ status: 'retained', reason: 'legacy_inputs_unverified', message: legacyInputMessage });
+      return { status: 'retained', reason: 'legacy_inputs_unverified', message: legacyInputMessage };
     }
+    // runner 记录的 worktree_head 是 W；对账提交了遗留证据 E 后，回收应核对的是 E。
+    const evidence = await evidenceTip(slot, slot.worktree_head);
     return recycleJobWorktree({
       signal: lifetime.signal,
       repo: slot.repo,
@@ -9977,7 +10000,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       preservedUntracked: slot.worktree_preserved_untracked ?? [],
       copyPaths: slot.copy_paths ?? [],
       copyBaselines: slot.copy_baselines,
-      expectedCommit: slot.worktree_head || (slot.branch && slot.commit) || undefined,
+      expectedCommit: evidence || slot.worktree_head || (slot.branch && slot.commit) || undefined,
       isRunning: false,
       ownerStateDir: stateDirectory ?? '',
       ...extra,
@@ -11424,7 +11447,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 const evidenceHead = await autoCommitLeftoverEvidence(slot, st);
                 if (evidenceHead) {
                   slot.commit = evidenceHead;
-                  const retried = await mergeSlotToTarget(slot, { ...st, worktree_commit: evidenceHead }, signal).catch(() => null);
+                  slot.evidence_commit = { parent: st.worktree_commit, commit: evidenceHead };
+                  // 先落盘：本轮重试若被暂时性原因挡住，后续轮次的合并与回收仍认得这个证据提交，不会永久 commit_mismatch。
+                  saveJobSlot(slot);
+                  const retried = await mergeSlotToTarget(slot, st, signal).catch(() => null);
                   if (retried) merged = retried;
                 }
               }
