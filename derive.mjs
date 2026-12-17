@@ -29,7 +29,9 @@ const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话(问)?[
 const PLAIN_DERIVE_OPEN = /[（(【[<＜《「]/u;
 const PLAIN_DERIVE_CLOSE = /[）)】\]>＞》」]+$/u;
 const SLASH_DERIVE_FALLBACK = /^\s*\/(?:derive|codex-derive)(?=$|[\t\n\r ])([\s\S]*)$/iu;
-const ASK_FLAG_PREFIX = /^(?:--ask|-q)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「-])[\s，,：:。．.、！!；;…-]*/iu;
+const ASK_FLAG_PREFIX = /^(?:--ask|-q)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
+const FRESH_FLAG_PREFIX = /^(?:--fresh|-f|--spawn)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
+const NEW_SESSION_FLAG_PREFIX = /^(?:--new|--session)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const ASK_WORD_PREFIX = /^(?:问|提问|ask)[\s]*[：:，,][\s]*/iu;
 const SPOKEN_FILLER_SEP = /^(?:我想知道一个问题|我想问一个问题|我想问一下|我想了解一下|现在有个问题|我有个问题|帮我看一下|帮我查一下|麻烦帮我|麻烦你帮我|请你帮我|你帮我|能不能帮我|可不可以帮我|就是说|然后呢|顺便问一下|顺便问下|顺便|请问一下|请问|那个|这个|呃+|嗯+|啊+)[\s，,：:。．.、！!；;…-]+/u;
 const SPOKEN_FILLER_GLUED = /^(?:帮我看一下|帮我查一下|就是说|呃+|嗯+)(?=\S)/u;
@@ -66,30 +68,55 @@ function stripWrappedBrackets(text) {
   return s;
 }
 
-function splitModeAndTask(raw, { initialMode = 'full' } = {}) {
+function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent', initialProvider = 'fork' } = {}) {
   let mode = initialMode;
+  let target = initialTarget;
+  let provider = initialTarget === 'subagent' ? initialProvider : null;
   let task = stripWrappedBrackets(raw);
-  const flagMatch = ASK_FLAG_PREFIX.exec(task);
-  if (flagMatch) {
-    mode = 'ask';
-    task = stripWrappedBrackets(task.slice(flagMatch[0].length));
-  } else {
+  for (let i = 0; i < 4; i += 1) {
+    let matched = false;
+    const askFlag = ASK_FLAG_PREFIX.exec(task);
+    if (askFlag) {
+      mode = 'ask';
+      task = stripWrappedBrackets(task.slice(askFlag[0].length));
+      matched = true;
+      continue;
+    }
+    const freshFlag = FRESH_FLAG_PREFIX.exec(task);
+    if (freshFlag) {
+      target = 'subagent';
+      provider = 'spawn';
+      task = stripWrappedBrackets(task.slice(freshFlag[0].length));
+      matched = true;
+      continue;
+    }
+    const newFlag = NEW_SESSION_FLAG_PREFIX.exec(task);
+    if (newFlag) {
+      target = 'session';
+      provider = null;
+      task = stripWrappedBrackets(task.slice(newFlag[0].length));
+      matched = true;
+      continue;
+    }
     const wordMatch = ASK_WORD_PREFIX.exec(task);
     if (wordMatch) {
       mode = 'ask';
       task = stripWrappedBrackets(task.slice(wordMatch[0].length));
+      matched = true;
+      continue;
     }
+    if (!matched) break;
   }
-  return { mode, task };
+  return { mode, target, provider, task };
 }
 
-// 解析 /derive 斜杠命令的参数：支持可选 --ask / -q / 问：轻量模式，以及可选前置引用块。
+// 解析 /derive 斜杠命令的参数：默认挂载主对话 fork 子代理；支持 --fresh（spawn 轻装子代理）、--new（独立顶级对话）、--ask/-q/问：（轻量问答）及前置引用块。
 export function parseDeriveCommandInput(rawInput) {
   if (typeof rawInput !== 'string') return null;
   const { quote, rest } = extractLeadingQuote(rawInput);
-  const { mode, task } = splitModeAndTask(rest);
+  const { mode, target, provider, task } = splitModeAndTask(rest);
   if (!task) return null;
-  return { task, mode, quote };
+  return { task, mode, target, provider, quote };
 }
 
 // 解析普通用户消息中的另开对话触发：支持可选前置引用块、带引用或带图回落到消息层的 /derive，以及“另开对话，...”语音写法。
@@ -98,17 +125,17 @@ export function parsePlainDeriveMessage(text) {
   const { quote, rest } = extractLeadingQuote(text);
   const slashMatch = SLASH_DERIVE_FALLBACK.exec(rest);
   if (slashMatch) {
-    const { mode, task } = splitModeAndTask(slashMatch[1] ?? '');
+    const { mode, target, provider, task } = splitModeAndTask(slashMatch[1] ?? '');
     if (!task) return null;
-    return { task, mode, quote, via: 'command-fallback' };
+    return { task, mode, target, provider, quote, via: 'command-fallback' };
   }
   const match = PLAIN_DERIVE_TRIGGER.exec(rest);
   if (!match) return null;
   let body = rest.slice(match[0].length).trim();
   if (PLAIN_DERIVE_OPEN.test(match[0])) body = body.replace(PLAIN_DERIVE_CLOSE, '').trim();
-  const { mode, task } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
+  const { mode, target, provider, task } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
   if (!task) return null;
-  return { task, mode, quote, via: 'plain' };
+  return { task, mode, target, provider, quote, via: 'plain' };
 }
 
 // 返回用户原话里的新目的（只去掉首尾空白和包住它的括号，其余逐字保留）；不是触发句或没写新目的时返回 null。
@@ -320,13 +347,221 @@ async function deliverWithAttachments({ ctx, controller, sessionId, text, attach
   }
 }
 
+export function buildSubagentDerivePrompt({
+  from,
+  fromTitle,
+  purpose,
+  task,
+  provider = 'fork',
+  mode = 'full',
+  quote = null,
+  attachmentCount = 0,
+  transcripts = null,
+  transcriptError = null,
+  sessionRead = false,
+}) {
+  const isAsk = mode === 'ask';
+  const isFork = provider === 'fork';
+  const quoteLines = quote ? ['', '## 引用自原对话的内容', quote] : [];
+  const attachmentLines = attachmentCount > 0
+    ? [`- 本消息已附带 ${attachmentCount} 个来自主对话的图片/文件附件，请直接结合附件内容分析与处理。`]
+    : [];
+  const boundaryLines = isAsk
+    ? [
+      `- 主对话（${from}）仍在进行中，本次为轻量核查/问答，请优先只读核查并直接给出清晰结论，不要修改主对话负责的文件或干涉主对话任务。`,
+      '- 结束时请输出自足、精炼的最终结论（含关键路径/依据），宿主会自动把你的最终回复汇入主对话历史。',
+      ...attachmentLines,
+    ]
+    : [
+      `- 主对话（${from}）仍在进行中，请独立并行推进下列任务，不要修改主对话正在负责的文件，也不要干涉主对话正在执行的任务。`,
+      '- 结束时请输出自足、清晰的最终结论（如有代码/文件改动，列出改动路径与验证结果），宿主会自动把你的最终回复汇入主对话历史。',
+      ...attachmentLines,
+    ];
+  const transcriptLines = isFork ? [] : (() => {
+    const reversed = [...(transcripts ?? [])].reverse();
+    const sampleFile = reversed.find((t) => t.file)?.file ?? '上面的文件';
+    return [
+      '',
+      '## 原会话全文入口（按需回查）',
+      `- 主对话 ID：${from}${fromTitle ? `（标题：${fromTitle}）` : ''}（本子代理以轻装模式启动，未复制主对话历史；需要核对历史细节时请按需检索）`,
+      transcripts?.length
+        ? '已导出的主对话原文如下（最近的在前）：'
+        : `原会话全文未能导出（${transcriptError ?? '未知原因'}），可按需使用主对话 ID 回查。`,
+      ...reversed.map((t) => (t.error
+        ? `- ${t.sessionId}：原文未能导出（${t.error}）${sessionRead ? '，可用 session_read 回查。' : '。'}`
+        : `- ${t.sessionId}${t.first ? `（${t.first} 至 ${t.last}，用户消息 ${t.user} 条，助手回复 ${t.assistant} 条）` : ''}：${t.file}`)),
+      `需要确认主对话细节时，先 grep(pattern="关键词", path="${sampleFile}") 再 read 附近原文核对。`,
+      ...(sessionRead ? [`- 也可用 session_read(sessionId="${from}", mode="search", query="关键词") 回查。`] : []),
+    ];
+  })();
+
+  return [
+    isAsk ? `# 主对话并行子代理（轻量问答）：${purpose}` : `# 主对话并行子代理任务：${purpose}`,
+    '',
+    isFork
+      ? `你是主对话 ${from} 并行派出的可续接子代理（已继承主对话截至上一轮的完整上下文）。请立即围绕下列任务/问题开展工作。`
+      : `你是主对话 ${from} 并行派出的轻装可续接子代理。请立即围绕下列任务/问题开展工作。`,
+    '',
+    '## 任务描述',
+    task,
+    ...quoteLines,
+    '',
+    '## 分工边界与汇回要求',
+    ...boundaryLines,
+    ...transcriptLines,
+  ].join('\n');
+}
+
+export async function deriveSubagent({
+  ctx,
+  subagents: explicitSubagents = null,
+  from,
+  parentAgent,
+  purpose,
+  task,
+  provider = 'fork',
+  mode = 'full',
+  quote = null,
+  attachments = [],
+  stateDirectory,
+  aliases,
+  sessionRead = () => false,
+  signal,
+}) {
+  const subagents = explicitSubagents ?? ctx?.get?.('subagents');
+  const useActivation = typeof subagents?.startActivation === 'function';
+  const useContinuable = !useActivation && typeof subagents?.startContinuable === 'function';
+  if (!subagents || (!useActivation && !useContinuable)) {
+    return { status: 'unavailable', error: '当前宿主未启用可续接子代理服务（subagents）' };
+  }
+  const hasProvider = (name) => (typeof subagents.getProvider === 'function' ? Boolean(subagents.getProvider(name)) : true);
+  let resolvedProvider = provider === 'spawn' ? 'spawn' : 'fork';
+  if (!hasProvider(resolvedProvider)) {
+    const fallback = resolvedProvider === 'fork' ? 'spawn' : 'fork';
+    if (hasProvider(fallback)) resolvedProvider = fallback;
+    else return { status: 'unavailable', error: `当前宿主未挂载子代理后端 ${resolvedProvider}` };
+  }
+
+  let agentA = parentAgent;
+  const controller = ctx?.get?.('sessionController');
+  if (!agentA && typeof controller?.resolveAgent === 'function') {
+    try {
+      const resolved = await controller.resolveAgent(from);
+      agentA = resolved?.agent ?? resolved;
+    } catch {}
+  }
+  if (!agentA) {
+    return { status: 'failed', stage: 'parent', error: `找不到在线的主对话实例 ${from}` };
+  }
+
+  const fromTitle = titleOf(agentA) ?? (typeof ctx?.get?.('sessions')?.get?.(from)?.title === 'string' ? ctx.get('sessions').get(from).title : undefined);
+  let transcripts = null;
+  let transcriptError = null;
+  if (resolvedProvider === 'spawn' && stateDirectory) {
+    const at = new Date().toISOString();
+    const query = ctx?.get?.('sessionQuery');
+    const readSession = typeof query?.readSession === 'function' ? (id) => query.readSession(id) : undefined;
+    try {
+      transcripts = await exportParentTranscripts({ stateDirectory, aliases, from, agentA, readSession, at });
+    } catch (error) {
+      transcriptError = String(error?.message ?? error);
+    }
+  }
+
+  const normalizedAttachments = Array.isArray(attachments) ? attachments : [];
+  const promptText = buildSubagentDerivePrompt({
+    from,
+    fromTitle,
+    purpose,
+    task,
+    provider: resolvedProvider,
+    mode,
+    quote,
+    attachmentCount: normalizedAttachments.length,
+    transcripts,
+    transcriptError,
+    sessionRead: typeof sessionRead === 'function' ? Boolean(sessionRead()) : Boolean(sessionRead),
+  });
+  const promptBlocks = [...normalizedAttachments, { type: 'text', text: promptText }];
+  const maxDepth = typeof subagents.resolveMaxDepth === 'function' ? subagents.resolveMaxDepth(undefined) : undefined;
+
+  try {
+    const activeSignal = signal ?? new AbortController().signal;
+    const started = useActivation
+      ? await subagents.startActivation({
+        provider: resolvedProvider,
+        label: purpose,
+        parent: agentA,
+        prompt: promptBlocks,
+        ...(maxDepth !== undefined ? { maxDepth } : {}),
+        signal: activeSignal,
+        delivery: 'parent',
+      })
+      : await subagents.startContinuable({
+        provider: resolvedProvider,
+        label: purpose,
+        request: {
+          parent: agentA,
+          prompt: promptBlocks,
+          ...(maxDepth !== undefined ? { maxDepth } : {}),
+        },
+        signal: activeSignal,
+      });
+    const childId = started?.childId;
+    if (!childId || typeof childId !== 'string') {
+      throw new Error(`subagents.${useActivation ? 'startActivation' : 'startContinuable'} 未返回有效的子代理 ID`);
+    }
+    return {
+      status: 'ok',
+      kind: 'subagent',
+      provider: resolvedProvider,
+      subagent_id: childId,
+      ...(typeof started?.name === 'string' && started.name ? { subagent_name: started.name } : {}),
+      session_id: childId,
+      message_id: started?.messageId ?? null,
+      title: purpose,
+      purpose,
+      parent_id: from,
+      mode,
+      ...(normalizedAttachments.length ? { attachment_count: normalizedAttachments.length } : {}),
+      ...(quote ? { has_quote: true } : {}),
+    };
+  } catch (error) {
+    return {
+      status: 'failed',
+      stage: 'subagent',
+      error: `启动并行子代理失败：${error?.message ?? error}`,
+      kind: 'subagent',
+      provider: resolvedProvider,
+      title: purpose,
+      parent_id: from,
+      mode,
+    };
+  }
+}
+
 export function formatDeriveCommandResult(result, { mode = 'full', attachmentCount = 0, hasQuote = false } = {}) {
   const ok = result?.status === 'ok' || result?.stage === 'purpose';
   if (!ok) {
     return {
       kind: 'error',
-      text: result?.error ? `另开对话失败：${result.error}` : '另开对话失败：原因未知。',
+      text: result?.error ? `另开任务失败：${result.error}` : '另开任务失败：原因未知。',
     };
+  }
+  if (result.kind === 'subagent') {
+    const providerLabel = result.provider === 'spawn' ? '轻装子代理（独立上下文）' : '并行子代理（继承主对话上下文）';
+    const idLine = result.subagent_name
+      ? `子代理：${result.subagent_name}（ID：${result.subagent_id}）`
+      : `子代理 ID：${result.subagent_id}`;
+    const lines = [
+      `已挂载${providerLabel}：${result.title}`,
+      idLine,
+      ...(mode === 'ask' ? ['模式：轻量问答/核查'] : []),
+      ...(attachmentCount > 0 ? [`已附带附件：${attachmentCount} 个`] : []),
+      ...(hasQuote ? ['已带入引用内容'] : []),
+      '子代理挂在当前主对话底下并行运行（不会在侧栏新增顶级对话），可在手机/平板/桌面端的子代理列表中点进去看进度、插话或单独停止；跑完后结论会自动汇入当前主对话历史。',
+    ];
+    return { kind: 'success', text: lines.join('\n') };
   }
   const lines = [
     `已另开对话：${result.title}`,
@@ -335,9 +570,231 @@ export function formatDeriveCommandResult(result, { mode = 'full', attachmentCou
     ...(attachmentCount > 0 ? [`已附带附件：${attachmentCount} 个`] : []),
     ...(hasQuote ? ['已带入引用内容'] : []),
     ...(result?.stage === 'purpose' && result?.purpose_error ? [`提示：新对话已启动，但登记目的清单失败（${result.purpose_error}）`] : []),
-    '新对话已出现在同一项目的会话列表中并自动开始执行；如需在当前对话引用它的结论，可稍后用 @ 选择该会话或粘贴会话 ID。',
+    `新对话已出现在同一项目的会话列表中并自动开始执行；跑完后如需把结论汇回当前主对话，可执行 /merge ${result.session_id}。`,
   ];
   return { kind: 'success', text: lines.join('\n') };
+}
+
+// ── /merge：借鉴 dsh-session-git，纯机械增量把另一个会话的结论与改动汇回当前主对话 ──
+const MERGE_MAX_DIGEST_CHARS = 12_000;
+const MERGE_PER_MSG_MAX_CHARS = 2_500;
+const WRITE_TOOL_NAMES = new Set(['write_file', 'edit_file', 'apply_patch', 'create_file', 'delete_file', 'codex_run', 'codex_run_batch', 'gemini_write']);
+
+export function parseMergeCommandInput(rawInput) {
+  if (typeof rawInput !== 'string') return null;
+  const tokens = rawInput.trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return null;
+  let sessionId = null;
+  let wake = false;
+  let all = false;
+  const noteParts = [];
+  for (const token of tokens) {
+    if (!sessionId && !token.startsWith('-')) {
+      sessionId = token;
+      continue;
+    }
+    if (!noteParts.length && (token === '--wake' || token === '-w')) {
+      wake = true;
+      continue;
+    }
+    if (!noteParts.length && (token === '--all' || token === '-a')) {
+      all = true;
+      continue;
+    }
+    noteParts.push(token);
+  }
+  if (!sessionId) return null;
+  return { sessionId, wake, all, note: noteParts.join(' ').trim() || null };
+}
+
+function collectFilesFromToolArgs(toolName, args, files) {
+  if (!args || typeof args !== 'object') return;
+  const addPath = (p) => {
+    if (typeof p === 'string' && p.trim() && p.length <= 260) files.add(p.trim());
+  };
+  if (WRITE_TOOL_NAMES.has(String(toolName ?? ''))) {
+    addPath(args.path);
+    addPath(args.file);
+    addPath(args.output);
+    if (Array.isArray(args.scope)) args.scope.forEach(addPath);
+    if (Array.isArray(args.jobs)) {
+      for (const j of args.jobs) {
+        if (Array.isArray(j?.scope)) j.scope.forEach(addPath);
+      }
+    }
+  }
+}
+
+function clipText(text, maxChars) {
+  const s = String(text ?? '').trim();
+  const chars = Array.from(s);
+  return chars.length <= maxChars ? s : `${chars.slice(0, maxChars - 1).join('')}…`;
+}
+
+export function extractSessionMergeDigest({ events, fromIndex = 0, targetId, note = null }) {
+  const list = Array.isArray(events) ? events : [];
+  let title = null;
+  for (const ev of list) {
+    if (ev?.type === 'session/title' && typeof ev?.data?.title === 'string' && ev.data.title.trim()) {
+      title = ev.data.title.trim();
+    }
+  }
+  const start = Math.max(0, Math.min(fromIndex, list.length));
+  const slice = list.slice(start);
+  const userTexts = [];
+  const assistantTexts = [];
+  const files = new Set();
+
+  for (const ev of slice) {
+    const t = ev?.type;
+    if (t === 'user/message' || (t === 'message/append' && ev?.data?.message?.role === 'user')) {
+      const msg = t === 'user/message' ? ev.data : ev.data.message;
+      const srcKind = msg?.source?.kind;
+      if (srcKind && srcKind !== 'user') continue;
+      const text = (msg?.content ?? []).filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim();
+      if (text) userTexts.push(clipText(text, 600));
+    } else if (t === 'assistant/message' || (t === 'message/append' && ev?.data?.message?.role === 'assistant')) {
+      const msg = ev?.data?.message ?? ev?.data;
+      const content = Array.isArray(msg?.content) ? msg.content : [];
+      const texts = [];
+      for (const block of content) {
+        if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+          texts.push(block.text.trim());
+        } else if (block?.type === 'toolCall' || block?.type === 'tool_use') {
+          collectFilesFromToolArgs(block.name, block.arguments ?? block.input, files);
+        }
+      }
+      if (texts.length) assistantTexts.push(clipText(texts.join('\n'), MERGE_PER_MSG_MAX_CHARS));
+    } else if (t === 'tool/call') {
+      collectFilesFromToolArgs(ev?.data?.name ?? ev?.data?.tool, ev?.data?.arguments ?? ev?.data?.input, files);
+    }
+  }
+
+  const fileList = [...files].slice(0, 40);
+  const recentUsers = userTexts.slice(-6);
+  const recentAssistants = assistantTexts.slice(-4);
+  const sections = [
+    `[codex-conductor] 已从会话 ${targetId}${title ? `（${title}）` : ''} 机械合并摘要${start > 0 ? `（增量：自第 ${start} 条事件起）` : '（全量）'}：`,
+    ...(recentUsers.length ? ['', '### 对方会话中的用户提问/要求', ...recentUsers.map((u, i) => `${i + 1}. ${u}`)] : []),
+    ...(fileList.length ? ['', '### 涉及改动/写入的文件与范围', ...fileList.map((f) => `- ${f}`)] : []),
+    ...(recentAssistants.length ? ['', '### 对方会话的助手结论与关键回复', ...recentAssistants.map((a, i) => `#### 回复 ${i + 1}\n${a}`)] : []),
+    ...(note ? ['', '### 用户合并附言', note] : []),
+  ];
+  const digestText = clipText(sections.join('\n'), MERGE_MAX_DIGEST_CHARS);
+  return {
+    title,
+    nextIndex: list.length,
+    newEventCount: slice.length,
+    userCount: userTexts.length,
+    assistantCount: assistantTexts.length,
+    files: fileList,
+    digestText,
+  };
+}
+
+function readMergeCursors(stateDirectory) {
+  if (!stateDirectory) return {};
+  const file = path.join(stateDirectory, 'merged-branches.json');
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeMergeCursor(stateDirectory, key, cursor) {
+  if (!stateDirectory) return;
+  const file = path.join(stateDirectory, 'merged-branches.json');
+  const map = readMergeCursors(stateDirectory);
+  map[key] = { index: cursor, mergedAt: new Date().toISOString() };
+  fs.mkdirSync(stateDirectory, { recursive: true });
+  writeTextAtomic(file, JSON.stringify(map, null, 2));
+}
+
+export async function mergeSessionIntoParent({ ctx, parentAgent, rawInput, stateDirectory }) {
+  const parsed = parseMergeCommandInput(rawInput);
+  if (!parsed) {
+    return { kind: 'error', text: '用法：/merge <会话ID>（可选：--wake 立刻唤醒主对话处理，--all 从头全量合并，后面可接附言）' };
+  }
+  const parentId = parentAgent?.id ?? parentAgent?.session?.header?.id;
+  if (!validSessionId(parentId)) {
+    return { kind: 'error', text: '当前主会话不可用，无法执行合并。' };
+  }
+  if (!validSessionId(parsed.sessionId)) {
+    return { kind: 'error', text: `无效的会话 ID：${parsed.sessionId}` };
+  }
+  if (parsed.sessionId === parentId) {
+    return { kind: 'error', text: '不能把当前会话合并到自己身上，请填写要合回的另一个会话 ID。' };
+  }
+
+  let events = ctx?.get?.('agents')?.get?.(parsed.sessionId)?.session?.log;
+  if (!Array.isArray(events)) {
+    try {
+      const read = await ctx?.get?.('sessionQuery')?.readSession?.(parsed.sessionId);
+      if (Array.isArray(read?.events)) events = read.events;
+    } catch (error) {
+      return { kind: 'error', text: `读取会话 ${parsed.sessionId} 失败：${error?.message ?? error}` };
+    }
+  }
+  if (!Array.isArray(events)) {
+    return { kind: 'error', text: `找不到会话 ${parsed.sessionId} 的记录，请确认会话 ID 是否正确。` };
+  }
+
+  const cursorKey = `${parentId}::${parsed.sessionId}`;
+  const prevIndex = parsed.all ? 0 : (readMergeCursors(stateDirectory)[cursorKey]?.index ?? 0);
+  const digest = extractSessionMergeDigest({
+    events,
+    fromIndex: prevIndex,
+    targetId: parsed.sessionId,
+    note: parsed.note,
+  });
+  if (digest.userCount === 0 && digest.assistantCount === 0 && digest.files.length === 0) {
+    return {
+      kind: 'success',
+      text: `会话 ${parsed.sessionId}${digest.title ? `（${digest.title}）` : ''} 自上次合并以来没有新增对话内容，无需重复合并（加 --all 可从头全量合并）。`,
+    };
+  }
+
+  const liveParent = ctx?.get?.('agents')?.get?.(parentId) ?? parentAgent;
+  if (parsed.wake) {
+    if (typeof liveParent?.followup === 'function') {
+      liveParent.followup(Object.freeze({
+        id: randomUUID(),
+        role: 'user',
+        content: Object.freeze([Object.freeze({ type: 'text', text: digest.digestText })]),
+        source: Object.freeze({ kind: 'user', rpcId: `merge-${randomUUID()}` }),
+      }));
+    } else {
+      const controller = ctx?.get?.('sessionController');
+      if (typeof controller?.prompt !== 'function') {
+        return { kind: 'error', text: '无法唤醒当前主会话以投递合并摘要。' };
+      }
+      await deliver(controller, parentId, digest.digestText, 5_000, { requestIdPrefix: 'merge-', mode: 'queue' });
+    }
+  } else if (typeof liveParent?.inject === 'function') {
+    liveParent.inject({
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: digest.digestText }],
+      source: { kind: 'plugin:codex-conductor' },
+    });
+  } else {
+    return { kind: 'error', text: '当前主会话不支持静默注入，请加 --wake 重试。' };
+  }
+
+  try {
+    writeMergeCursor(stateDirectory, cursorKey, digest.nextIndex);
+  } catch {}
+
+  return {
+    kind: 'success',
+    text: [
+      `已合并会话：${digest.title ? `${digest.title}（${parsed.sessionId}）` : parsed.sessionId}`,
+      `范围：${parsed.all ? '全量' : prevIndex > 0 ? '增量' : '首次'}（提问 ${digest.userCount} 条、回复 ${digest.assistantCount} 条${digest.files.length ? `、涉及文件 ${digest.files.length} 个` : ''}）`,
+      parsed.wake ? '已立即唤醒当前主对话处理这份汇总。' : '已静默写入当前主对话上下文，你发下一条消息时主对话会自动看到（加 --wake 可立刻让主对话处理）。',
+    ].join('\n'),
+  };
 }
 
 export async function deriveSession({
