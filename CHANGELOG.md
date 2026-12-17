@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.290` 修复 Gemini 续接链归并与长会话本轮确认焦点
+
+- **修复 Gemini 续接链断开导致重复待确认候选**：`roundChain`、`chainRoot`、`pendingRework` 和 `pendingCloseout` 同步识别 Gemini 的 `conversation_id`（不再只认 Codex 的 `thread_id`），且 `decisionsFor` 保留列表行上的 `parent_job_id`，避免同一 Gemini 续接任务的上一轮和最新轮同时留在待确认候选池里互相撞名。
+- **修复长会话本轮确认被历史旧单淹没**：当规划端直接向用户询问确认（未先撞 `codex_review` 建内存焦点）或热重载/重启清空焦点时，插件从会话日志自动定位当前任务结束前的最后一条真人消息，仅将本轮新结束的待确认单作为自然焦点。本轮只有 1 张非拒答新单时，用户直接回“第二条接受”即可精准对上号；本轮有多张新单时仍要求消歧，但提示仅列出本轮新单且“这两单都接受”精确覆盖本轮、绝不波及历史旧单。
+
 `0.9.289` 返工/卡住自动转交、`/derive` 斜杠命令、对账遗留证据自动提交与临时许可修复
 
 - **返工满额、无可核验产出与连续卡住自动转交 DeepSeek**：Gemini 返工满 `maxReworkRounds` 轮仍有实质问题、连续交不出可核验产出或连续两轮卡在同样 `task_conflict` 时，插件自动签发 4 小时临时许可交给原 DeepSeek 会话直接完成，不再停下等用户打字返工；DeepSeek 放弃、再次超限或临时许可到期时自动按偏差结案并列明缺口（单内明确提出且用户未答的所有者专属决定仍保留交还用户；已暂缓的单到期只收回许可）。
@@ -726,6 +731,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.290` Fix Gemini continuation chain merging and current-turn confirmation focus
+
+- **Link Gemini continuation rounds by `conversation_id`**: `roundChain`, `chainRoot`, `pendingRework` and `pendingCloseout` now recognize `conversation_id` alongside `thread_id`, and `decisionsFor` preserves `parent_job_id` from list rows so prior Gemini rounds no longer duplicate the latest round in the confirmation pool.
+- **Derive current-turn focus from session history**: When no in-memory `decisionFocus` is set (e.g. planner asked directly without failing `codex_review` first, or after reload/restart), confirmation matching scopes to candidates finished after the last human message preceding the job's finish. A sole non-refusal job in the current turn accepts concise replies like "第二条接受" directly without being blocked by stale days-old jobs; multiple current-turn jobs still require disambiguation while hinting only the current turn and allowing bulk replies without touching older jobs.
 
 `0.9.289` Automatic rework/stall handoff, `/derive` command, evidence auto-commit and permit fixes
 

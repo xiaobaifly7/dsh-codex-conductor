@@ -679,17 +679,20 @@ export function reviewRejection(jobId, source, { fixed, problems, review, fieldP
 // 也不用核验；返工仍落在上一轮。11-30 一轮 53 秒就因 usage limit 失败，被当成待返工轮次要求核验，核验跑了 246 秒。
 export const infraFailed = (job) => (job?.execution_status ?? job?.status) === 'failed' && job.infra_failure === true;
 
-// 后续重开线程靠 parent_job_id 关联，原线程里的 resume 靠 thread_id 关联。
+// 后续重开线程靠 parent_job_id 关联，原线程里的 resume 靠 thread_id（Codex）或 conversation_id（Gemini）关联。
+const jobThread = job => job?.thread_id || job?.conversation_id || '';
 function pendingRework(job, rounds) {
   const ids = new Set([job.job_id]);
-  const threads = new Map(job.thread_id ? [[job.thread_id, job.started_at]] : []);
+  const tid = jobThread(job);
+  const threads = new Map(tid ? [[tid, job.started_at]] : []);
   let latest = job;
   for (const other of rounds) {
+    const otid = jobThread(other);
     if (other.job_id === job.job_id ||
-        !(ids.has(other.parent_job_id) || other.started_at > threads.get(other.thread_id))) continue;
+        !(ids.has(other.parent_job_id) || (otid && other.started_at > threads.get(otid)))) continue;
     if (other.execution_status === 'completed' && CLOSED.includes(other.verification_status)) return null;
     ids.add(other.job_id);
-    if (other.thread_id && !threads.has(other.thread_id)) threads.set(other.thread_id, other.started_at);
+    if (otid && !threads.has(otid)) threads.set(otid, other.started_at);
     if (!infraFailed(other)) latest = other;
   }
   return latest.job_id;
@@ -709,7 +712,7 @@ export function pendingCloseout(jobs, since, reworkSince = Infinity) {
         const latest = pendingRework(job, rounds);
         if (latest) needsChanges.add(latest);
       } else if (!jobs.some(other => other && other.job_id !== job.job_id &&
-          (other.parent_job_id === job.job_id || (job.thread_id && other.thread_id === job.thread_id && other.started_at > job.started_at)))) {
+          (other.parent_job_id === job.job_id || (jobThread(job) && jobThread(other) === jobThread(job) && other.started_at > job.started_at)))) {
         needsChanges.add(job.job_id);
       }
     }
@@ -767,13 +770,15 @@ export const CLOSED = ['verified', 'report_accepted', 'accepted_deviations'];
 // （Gemini 接替单的 parent_job_id 指向它），但不算最后一轮；建立在链上任务之上的下游不算返工。rows 按 started_at 升序。
 export function roundChain(job, rows) {
   const ids = new Set([job.job_id]);
-  const threads = new Map(job.thread_id ? [[job.thread_id, job.started_at]] : []);
+  const tid = jobThread(job);
+  const threads = new Map(tid ? [[tid, job.started_at]] : []);
   let latest = job;
   for (const other of rows) {
-    if (other.job_id === job.job_id || !(ids.has(other.parent_job_id) || other.started_at > threads.get(other.thread_id)) ||
+    const otid = jobThread(other);
+    if (other.job_id === job.job_id || !(ids.has(other.parent_job_id) || (otid && other.started_at > threads.get(otid))) ||
         other.context?.speculative_on?.some(id => ids.has(id))) continue;
     ids.add(other.job_id);
-    if (other.thread_id && !threads.has(other.thread_id)) threads.set(other.thread_id, other.started_at);
+    if (otid && !threads.has(otid)) threads.set(otid, other.started_at);
     if (!infraFailed(other)) latest = other;
   }
   return { latest, ids };
@@ -782,8 +787,9 @@ export function roundChain(job, rows) {
 export function chainRoot(job, rows) {
   const byId = new Map(rows.map(row => [row.job_id, row]));
   for (let hops = 0; job && hops < 50; hops++) {
+    const tid = jobThread(job);
     const up = byId.get(job.parent_job_id) ??
-      rows.find(row => job.thread_id && row.thread_id === job.thread_id && row.started_at < job.started_at);
+      rows.find(row => tid && jobThread(row) === tid && row.started_at < job.started_at);
     if (!up || job.context?.speculative_on?.includes(up.job_id)) break;
     job = up;
   }

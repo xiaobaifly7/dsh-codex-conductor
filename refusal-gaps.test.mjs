@@ -25,7 +25,7 @@ const userEvent = (text, time = Date.now() - 1000) => ({
 
 function createTempRepo(t, name) {
   const root = mkdtempSync(path.join(tmpdir(), `refusal-gaps-${name}-`));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const repo = path.join(root, 'repo');
   const stateDir = path.join(root, 'state');
   const wtRoot = path.join(root, 'wt');

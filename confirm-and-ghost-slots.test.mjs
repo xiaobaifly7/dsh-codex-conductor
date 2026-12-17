@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { apply } from './index.mjs';
+import { roundChain, chainRoot } from './closeout.mjs';
 import { writeSlotOwnerMarker } from './worktree.mjs';
 
 const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', windowsHide: true });
@@ -258,4 +259,139 @@ test('e2e: reconcile removes ghost merge_blocked slot with gone dir & gone branc
   assert.ok(kept28, 'slot with unmerged branch must NOT be deleted');
   assert.equal(kept28.status, 'retained');
   assert.equal(kept28.retained_reason, 'broken_slot_unmerged_branch');
+});
+
+test('roundChain and chainRoot link Gemini continuations by conversation_id when thread_id is absent', () => {
+  const j1 = { job_id: '20261217-213902-653082', conversation_id: 'b8baa65d-e2bb-44ab-9fd0-7f50cb25e391', started_at: 100, finished_at: 110, execution_status: 'completed' };
+  const j2 = { job_id: '20261217-214500-c4b20d', conversation_id: 'b8baa65d-e2bb-44ab-9fd0-7f50cb25e391', started_at: 200, finished_at: 210, execution_status: 'completed' };
+  const rows = [j1, j2];
+  assert.equal(roundChain(j1, rows).latest.job_id, j2.job_id);
+  assert.equal(chainRoot(j2, rows).job_id, j1.job_id);
+});
+
+test('e2e: bare "第二条接受" closes the sole current-turn Gemini continuation without prior codex_review rejection, while old stale jobs stay protected', async (t) => {
+  const t0 = 1_800_000_000;
+  const makeJob = (job_id, overrides) => ({
+    job_id,
+    status: 'completed',
+    execution_status: 'completed',
+    report_status: 'valid',
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+    criteria_counts: { met: 1, blocked: 1 },
+    context: { owner: 'S1', task: 'deadrefine 已整体回滚到 comfynarrow 状态', acceptance: ['复跑结果一致', '健康检查通过'] },
+    structured: {
+      summary: 'ok',
+      files_changed: [],
+      deviations: [],
+      unresolved: [],
+      blockers: [],
+      criteria: [
+        { criterion: '复跑结果一致', status: 'met', evidence: 'ok' },
+        { criterion: '健康检查通过', status: 'blocked', evidence: '其他任务遗留 ssh 进程' },
+      ],
+    },
+    ...overrides,
+  });
+  const oldStale = makeJob('20261209-120000-old001', {
+    started_at: t0 - 800_000,
+    finished_at: t0 - 799_000,
+    context: { owner: 'S1', task: '八天前的旧任务', acceptance: ['旧验收 1', '旧验收 2'] },
+  });
+  const prevRound = makeJob('20261217-213902-653082', {
+    conversation_id: 'conv-gemini-1',
+    started_at: t0 + 100,
+    finished_at: t0 + 200,
+  });
+  const latestRound = makeJob('20261217-214500-c4b20d', {
+    conversation_id: 'conv-gemini-1',
+    // 模拟 status 不带 parent_job_id 的真实行为，仅靠 conversation_id 归并续接链。
+    started_at: t0 + 300,
+    finished_at: t0 + 400,
+  });
+
+  const h = makeReviewHarness(t, { jobs: [oldStale, prevRound, latestRound], nowStart: t0 * 1000 });
+  // 上一条真人消息在 t0（早于本轮两单结束，晚于 8 天前旧单）
+  h.reply('那就全部搞定');
+  // 模拟时间推进到本轮最新单结束之后，规划端直接发文字问用户（没有先调 codex_review 碰壁！）
+  while (Date.now() <= (t0 + 500) * 1000) h.tick();
+  h.reply('第二条接受');
+
+  // 1) 历史旧单绝不能被“第二条接受”误结案
+  await assert.rejects(h.tools.codex_review.execute({
+    job_id: oldStale.job_id,
+    status: 'accepted_deviations',
+    criteria: [
+      { index: 1, status: 'met', evidence: 'ok' },
+      { index: 2, status: 'blocked', evidence: 'old', accepted: '用户接受' },
+    ],
+  }, { agent: h.agent }), /接受它未满足需要依据/);
+
+  // 2) 本轮唯一新单（且前序续接轮已通过 conversation_id 合并）直接一次通过结案！
+  const res = await h.tools.codex_review.execute({
+    job_id: latestRound.job_id,
+    status: 'accepted_deviations',
+    criteria: [
+      { index: 1, status: 'met', evidence: '复跑结果一致' },
+      { index: 2, status: 'blocked', evidence: '无关 ssh 进程', accepted: '用户确认接受' },
+    ],
+  }, { agent: h.agent });
+  assert.equal(res.verification_status, 'accepted_deviations');
+});
+
+test('e2e: two independent current-turn jobs plus stale history still require disambiguation on bare reply, but hint only current-turn jobs and accept "这两单都接受"', async (t) => {
+  const t0 = 1_800_000_000;
+  const makeJob = (job_id, task, finished_at) => ({
+    job_id,
+    status: 'completed',
+    execution_status: 'completed',
+    report_status: 'valid',
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+    criteria_counts: { met: 1, blocked: 1 },
+    started_at: finished_at - 10,
+    finished_at,
+    context: { owner: 'S1', task, acceptance: ['验收 1', '验收 2'] },
+    structured: {
+      summary: 'ok',
+      files_changed: [],
+      deviations: [],
+      unresolved: [],
+      blockers: [],
+      criteria: [
+        { criterion: '验收 1', status: 'met', evidence: 'ok' },
+        { criterion: '验收 2', status: 'blocked', evidence: 'blocked' },
+      ],
+    },
+  });
+  const oldStale = makeJob('20261209-120000-old002', '历史陈年旧任务', t0 - 500_000);
+  const jobA = makeJob('20261217-214000-aaaaa1', '任务甲', t0 + 100);
+  const jobB = makeJob('20261217-214500-bbbbb2', '任务乙', t0 + 200);
+
+  const h = makeReviewHarness(t, { jobs: [oldStale, jobA, jobB], nowStart: t0 * 1000 });
+  h.reply('开始本轮两件事');
+  while (Date.now() <= (t0 + 300) * 1000) h.tick();
+  h.reply('第二条接受');
+
+  const tryReview = (job_id) => h.tools.codex_review.execute({
+    job_id,
+    status: 'accepted_deviations',
+    criteria: [
+      { index: 1, status: 'met', evidence: 'ok' },
+      { index: 2, status: 'blocked', evidence: 'blocked', accepted: '接受' },
+    ],
+  }, { agent: h.agent });
+
+  // 裸“第二条接受”在本轮有 2 单时仍拒绝，但只提示“待确认的任务有 2 个”，不会拿旧任务报 3 个！
+  await assert.rejects(tryReview(jobA.job_id), (err) => {
+    assert.match(err.message, /待确认的任务有 2 个/);
+    assert.doesNotMatch(err.message, /历史陈年旧任务/);
+    return true;
+  });
+
+  // 回“这两单的第 2 条都接受”直接通过本轮 2 单，绝不波及历史陈年旧任务！
+  h.reply('这两单的第 2 条都接受');
+  assert.equal((await tryReview(jobA.job_id)).verification_status, 'accepted_deviations');
+  assert.equal((await tryReview(jobB.job_id)).verification_status, 'accepted_deviations');
+  await assert.rejects(tryReview(oldStale.job_id), /接受它未满足需要依据/);
 });

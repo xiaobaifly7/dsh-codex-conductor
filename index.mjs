@@ -368,9 +368,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const candidates = [];
     try {
       // 按整个会话消歧，不能用 criterionSupport 从本轮开始截取的列表。
-      const rows = (await sessionJobs(owner, signal, 0)).filter(job =>
-        job.job_id !== source.job_id && owns(owner, job.context?.owner) && !job.context.verification_of);
-      rows.push(source);
+      // list 行带有 parent_job_id，而 status 返回的 source 可能缺少该字段，合并保留以免续接链断开。
+      const allOwned = (await sessionJobs(owner, signal, 0)).filter(job =>
+        owns(owner, job.context?.owner) && !job.context.verification_of);
+      const listedSource = allOwned.find(job => job.job_id === source.job_id);
+      const rows = allOwned.filter(job => job.job_id !== source.job_id);
+      rows.push(listedSource?.parent_job_id && !source.parent_job_id ? { ...source, parent_job_id: listedSource.parent_job_id } : source);
       rows.sort((a, b) => a.started_at - b.started_at);
       for (const job of rows) {
         if (refused && job.error_kind === 'model_refused' && (!CLOSED.includes(job.verification_status) || job === source)) {
@@ -415,13 +418,44 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ? binding.focusJobIds.filter(id => evalCandidates.some(job => job.job_id === id))
       : (binding.focusJobId && evalCandidates.some(job => job.job_id === binding.focusJobId) ? [binding.focusJobId] : []);
     const boundSingle = binding.focusJobId === source.job_id ? source.job_id : undefined;
-    const focusArg = boundFocusIds.length > 1
-      ? { single: boundSingle, group: boundFocusIds }
-      : boundSingle;
+    // 从会话日志找到本条回复之前的上一条真人消息：仅将上一条真人消息之后新结束的待确认候选作为本轮自然焦点。
+    // - 无显式 decisionFocus 且本轮恰好 1 张非拒答新单（即 source）：自动设为单焦点，用户直接回“第二条接受”即对上号，不被历史旧单淹没；
+    // - 本轮有多张新单：作为批量焦点组（不给单焦点），裸回复仍要求消歧，而“这两单都接受”精确覆盖本轮（哪怕上一轮仅先试过其中一单）、绝不波及旧单。
+    let turnFocusIds = [];
+    if (!refused && evalCandidates.length > 1 && Array.isArray(log) && Number.isFinite(source.finished_at)) {
+      const eventIdx = log.lastIndexOf(event);
+      const sourceFinishedMs = source.finished_at * 1000;
+      const prevHuman = eventIdx > 0
+        ? log.slice(0, eventIdx).findLast(item => humanReply(item) && Number.isFinite(item.at ?? item.time) && (item.at ?? item.time) < sourceFinishedMs)
+        : undefined;
+      const prevAtMs = prevHuman ? (prevHuman.at ?? prevHuman.time) : NaN;
+      if (Number.isFinite(prevAtMs)) {
+        const recent = evalCandidates.filter(job => Number.isFinite(job.finished_at) && job.finished_at * 1000 > prevAtMs);
+        if (recent.length > 0 && recent.length < evalCandidates.length) {
+          turnFocusIds = recent.map(job => job.job_id);
+        }
+      }
+    }
+    const effectiveFocusIds = boundFocusIds.length > 1
+      ? boundFocusIds
+      : (turnFocusIds.length > 1 && boundFocusIds.every(id => turnFocusIds.includes(id)))
+        ? turnFocusIds
+        : (boundFocusIds.length ? boundFocusIds : turnFocusIds);
+    const inferredSingle = !boundSingle && !boundFocusIds.length && turnFocusIds.length === 1 &&
+      turnFocusIds[0] === source.job_id &&
+      evalCandidates.find(job => job.job_id === source.job_id)?.error_kind !== 'model_refused'
+      ? source.job_id : undefined;
+    const focusSingle = boundSingle ?? inferredSingle;
+    const focusArg = effectiveFocusIds.length > 1
+      ? { single: focusSingle, group: effectiveFocusIds }
+      : focusSingle;
     const decisions = userDecisions(source.job_id, reply, evalCandidates, indexes, focusArg);
+    const hintCandidates = effectiveFocusIds.length
+      ? candidates.filter(job => effectiveFocusIds.includes(job.job_id))
+      : candidates;
     const confirmation = refused && binding.targets === ids && decisions.get('refusal') === 'open'
       ? { owner, job_id: source.job_id, event_at: at / 1000, event_id: binding.identity, snapshot } : undefined;
-    return { decisions, candidates, confirmation };
+    return { decisions, candidates: hintCandidates.length ? hintCandidates : candidates, confirmation };
   }
   const confirmedDeviations = (deviations, decisions) => (deviations ?? []).every(
     item => decisions.get(`${item.kind}:${item.index}`) === 'open');
