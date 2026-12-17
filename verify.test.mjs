@@ -3927,6 +3927,68 @@ test('Review #9: perJob true->false blocks mergeJobToConv while a write job is r
   }
 });
 
+test('worktree-evidence leftover: reconcile auto-commits untracked in-scope evidence on an ahead merge_blocked slot so the blocked job merge completes instead of staying stuck', async () => {
+  const { base, root, git } = await makeTempGitRepo('conductor-perjob-evid-');
+  try {
+    const { mkdirSync } = await import('node:fs');
+    const stateDir = path.join(base, 'state');
+    const caller = { agent: { id: 'session-ev000001-0', session: { header: { cwd: root }, log: [] } } };
+    const h = perJobHarness({ config: { stateDir, workspaces: [base], worktree: { repos: [root], maxUntracked: 10, perJob: true } } });
+
+    // 1. j1 runs (scope covers both the deliverable AND an evidence dir), commits a real deliverable (ahead>0),
+    //    and leaves in-scope evidence UNTRACKED — exactly what the runner leaves behind when it stages only the
+    //    files it reported in delivery.changed. This is the worktree_dirty/job_dirty root cause.
+    const r1 = await h.tools.codex_run.execute({
+      task: `修改 ${path.join(root, 'src', 'a.txt')} 并把证据写到 proof/`,
+      acceptance, write: true, scope: ['src/a.txt', 'proof'],
+    }, caller);
+    const j1 = h.stateJobs.get(r1.job_id);
+    const jobBranch = j1.context.routing.worktree_branch;
+    assert.ok(jobBranch, 'job slot has a job branch');
+    git(j1.cwd, 'checkout', '-q', '-B', jobBranch);
+    writeFileSync(path.join(j1.cwd, 'src', 'a.txt'), 'A-done\n');
+    git(j1.cwd, 'add', '-A'); git(j1.cwd, 'commit', '-q', '-m', 'j1 deliverable');
+    const commit1 = git(j1.cwd, 'rev-parse', 'HEAD').trim();
+    mkdirSync(path.join(j1.cwd, 'proof'), { recursive: true });
+    writeFileSync(path.join(j1.cwd, 'proof', 'run.log'), 'evidence line\n'); // untracked, in-scope, never staged
+    j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
+    j1.worktree_commit = commit1;
+    j1.files_changed = [{ path: 'src/a.txt' }]; // runner reported only the deliverable, not the evidence
+    j1.structured = report();
+
+    // 2. Park the slot in the exact on-disk state the production slots (_j/10, _j/51) were found in:
+    //    ahead, dirty ONLY by untracked leftover, stuck at merge_blocked/job_dirty on its job branch.
+    const slotFile = path.join(stateDir, 'job-worktrees.json');
+    const data = JSON.parse(readFileSync(slotFile, 'utf8'));
+    const slotKey = Object.keys(data.slots).find(k => data.slots[k].slot_id === '_j/1');
+    data.slots[slotKey] = {
+      ...data.slots[slotKey],
+      status: 'merge_blocked', retained_reason: 'job_dirty', merge_status: 'blocked',
+      job_id: j1.job_id, branch: jobBranch, commit: commit1,
+    };
+    writeFileSync(slotFile, JSON.stringify(data, null, 2));
+
+    const convWt = j1.context.routing.worktree_lock_base;
+    const convBefore = git(convWt, 'rev-parse', 'HEAD').trim();
+
+    // 3. Drive reconcileJobSlots (block C).
+    await h.tools.codex_worktree.execute({ action: 'status' }, caller);
+
+    // 4. The blocked merge must now complete: the deliverable AND the auto-committed leftover evidence land in conv,
+    //    conv advances, and the slot is no longer stuck at merge_blocked.
+    assert.equal(readFileSync(path.join(convWt, 'src', 'a.txt'), 'utf8'), 'A-done\n',
+      'deliverable merged into conv');
+    assert.equal(existsSync(path.join(convWt, 'proof', 'run.log')), true,
+      'leftover in-scope evidence auto-committed and merged into conv (no longer stuck on worktree_dirty)');
+    assert.equal(readFileSync(path.join(convWt, 'proof', 'run.log'), 'utf8'), 'evidence line\n');
+    assert.notEqual(git(convWt, 'rev-parse', 'HEAD').trim(), convBefore, 'conv advanced past the blocked state');
+    const after = Object.values(JSON.parse(readFileSync(slotFile, 'utf8')).slots).find(s => s.slot_id === '_j/1');
+    assert.notEqual(after?.status, 'merge_blocked', 'slot must not remain stuck at merge_blocked after reconcile');
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+});
+
 test('Review #10b/c: verify fast-path skips in_use slot and slot writes never wipe concurrent verify_job_ids', async () => {
   const { base, root, git } = await makeTempGitRepo('conductor-perjob-r10-');
   try {
