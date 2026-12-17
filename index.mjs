@@ -9331,6 +9331,24 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       files.push(rel);
     }
     if (!files.length) return null;
+    // 与本单 runner 证据目录（evidence_dir）里同名文件逐字节相同的遗留，正是 runner 反捏造故意不认领的证据副本
+    // （同 codex_runner.delivery_changes 的 evidence_copy 判定）；有一个就整体放弃自动提交，交人工。
+    for (const dir of new Set([st.evidence_dir, st.evidence_dir_windows].filter(d => typeof d === 'string' && d))) {
+      for (const rel of files) {
+        const source = path.join(dir, path.basename(rel));
+        const info = await fs.promises.stat(source).catch(error => (error.code === 'ENOENT' ? null : error));
+        if (!info) continue;
+        if (info instanceof Error) return null;
+        if (!info.isFile()) continue;
+        try {
+          const left = path.resolve(slot.path, rel);
+          if ((await fs.promises.stat(left)).size === info.size &&
+              (await fs.promises.readFile(left)).equals(await fs.promises.readFile(source))) return null;
+        } catch {
+          return null;
+        }
+      }
+    }
     const idopts = ['-c', 'user.name=codex-conductor', '-c', 'user.email=codex-conductor@localhost',
       '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null'];
     const added = await gitRun(slot.path, ['--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'],
