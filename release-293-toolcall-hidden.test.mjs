@@ -78,3 +78,38 @@ test('guarded allows tool_call to invoke tool-slim hidden first-party tools and 
   assert.match(decide({ name: 'tool_call', arguments: { name: 'search_context', arguments: { query: 'Tor' } }, agent }, cfg), /可信实现/);
   assert.match(decide({ name: 'search_context', arguments: { query: 'Tor' }, agent }, cfg), /可信实现/);
 });
+
+test('guarded pins read-only session lookup tools (session_read/session_search/session_event_search) via firstPartyTools and tool_call', () => {
+  const global = new Map();
+  const defs = {
+    tool_call: { name: 'tool_call', execute() {} },
+    session_read: { name: 'session_read', execute() {} },
+    session_search: { name: 'session_search', execute() {} },
+    session_event_search: { name: 'session_event_search', execute() {} },
+    session_inherit: { name: 'session_inherit', execute() {} },
+  };
+  for (const [k, v] of Object.entries(defs)) global.set(k, v);
+  const hidden = new Set(['session_read', 'session_search', 'session_event_search', 'session_inherit']);
+  const agent = makeAgent('S-hist');
+  const tools = {
+    definitions: (scope) => scope ? [defs.tool_call] : [...global.values()],
+    executable: (name) => global.get(name),
+    get: (name, scope, toolSet) => toolSet?.get(name) ?? (scope === agent && hidden.has(name) ? undefined : global.get(name)),
+  };
+  const cfg = {
+    roots: ['/repo'],
+    denyTools: new Set(),
+    allowCommands: [],
+    plannerReads: 'products',
+    plannerFallback: 'guarded',
+    toolPolicy: 'denylist',
+    firstPartyTools: ['tool_call', 'session_read', 'session_search', 'session_event_search', 'session_inherit'],
+  };
+  bindPlannerTools(cfg, tools, new Map(), undefined, undefined);
+
+  for (const name of ['session_read', 'session_search', 'session_event_search']) {
+    assert.equal(decide({ name: 'tool_call', arguments: { name, arguments: { query: 'x' } }, agent }, cfg), undefined, name);
+  }
+  // Mutating session_inherit must NOT be admitted via firstPartyTools.
+  assert.match(decide({ name: 'tool_call', arguments: { name: 'session_inherit', arguments: {} }, agent }, cfg), /可信实现/);
+});

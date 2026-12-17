@@ -47,8 +47,9 @@ const MEMORY_TOOLS = new Set(['hindsight_sync_status', 'hindsight_diagnose', 'hi
   'hindsight_search_knowledge_pages', 'hindsight_read_knowledge_page', 'hindsight_list_knowledge_pages',
   'mcp__hindsight_recall__recall']);
 const BRIDGE_TOOLS = new Set(['tool_search', 'tool_describe', 'tool_call']);
+const SESSION_READ_TOOLS = new Set(['session_read', 'session_search', 'session_event_search']);
 const SESSION_TOOLS = new Set([...BILI_TOOLS, 'ask_user_question', 'get_goal', 'update_goal']);
-const PLANNER_TOOLS = new Set([...SESSION_TOOLS, ...MEMORY_TOOLS, ...BRIDGE_TOOLS, 'read', 'glob', 'grep',
+const PLANNER_TOOLS = new Set([...SESSION_TOOLS, ...MEMORY_TOOLS, ...BRIDGE_TOOLS, ...SESSION_READ_TOOLS, 'read', 'glob', 'grep',
   'job_output', 'job_list', 'job_kill', 'todo_write']);
 function knownReader(name) {
   const operation = name.split('__').at(-1).replace(/^wsl-/, '');

@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.296` 放行受管模式下的只读历史会话查阅工具（`session_read` / `session_search` / `session_event_search`）
+
+- 将 DSH 原生/官方只读历史会话查阅工具 `session_read`、`session_search`、`session_event_search` 纳入 `PLANNER_TOOLS` 候选，显式列在 `firstPartyTools` 并完成首次注册函数锁定后即可经 `tool_call`（或直接调用）查阅其他会话摘要与事件，不再被误拒；写入/新建会话类工具（如 `session_inherit`）继续拒绝，事后篡改实现仍一律拦截。
+
 `0.9.295` 核验暂停下返工满额自动转交 DeepSeek 与 Ubuntu 测试路径修复
 
 - **核验暂停（`verifyPaused: true`）下同步启用返工满额自动转交**：此前 `reworkState` 遇到无独立核验单时直接短路跳过，导致核验暂停期间 Gemini 同一任务可反复 `needs_changes` 返工超过 `maxReworkRounds`（3 轮）而不转交 DeepSeek。现核验暂停下返工满额时直接从规划端复核/执行报告提取未满足或受阻项，在 `codex_review(needs_changes)` 与 `codex_continue` 入口签发 4 小时 `stalled` 临时许可转交原 DeepSeek 会话（仍保留所有者专属决定交还用户）；`runner/codex_runner.py` 的 `direct_stall_eligible` 同步放行 `verification_status == "needs_changes"`。
