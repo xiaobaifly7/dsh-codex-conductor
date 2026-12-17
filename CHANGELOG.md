@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.295` 核验暂停下返工满额自动转交 DeepSeek 与 Ubuntu 测试路径修复
+
+- **核验暂停（`verifyPaused: true`）下同步启用返工满额自动转交**：此前 `reworkState` 遇到无独立核验单时直接短路跳过，导致核验暂停期间 Gemini 同一任务可反复 `needs_changes` 返工超过 `maxReworkRounds`（3 轮）而不转交 DeepSeek。现核验暂停下返工满额时直接从规划端复核/执行报告提取未满足或受阻项，在 `codex_review(needs_changes)` 与 `codex_continue` 入口签发 4 小时 `stalled` 临时许可转交原 DeepSeek 会话（仍保留所有者专属决定交还用户）；`runner/codex_runner.py` 的 `direct_stall_eligible` 同步放行 `verification_status == "needs_changes"`。
+- **修复 Ubuntu CI 唯一失败用例**：`verify.test.mjs` 的 `worktree-evidence review B` 中 `toWsl` 仅转换 Windows 盘符路径，避免在 Linux `/tmp/...` 路径下误切出非法 `/mnt//mp/...`。
+
 `0.9.294` 修复受管模式下 `dsh-ops` `ops_bash` 归属核对误拒与派生会话 `codex_intent` 死循环
 
 - **修复 `ops_bash` 在真实 DSH 环境中被 `ownsOps` 误拒**：`dsh-ops` 的文件类工具经 `registrar.js`（`ownsPublication`）发布，而 `ops_bash` 由 `mountSessionBash` 经 `hostBashDefinition` 直接注册，不经过 `registrar.js`。`opsOwner` 现除核对 `ownsPublication` 外，对 `ops_bash` 同步核对同模块导出的 `presentBashCall` / `presentBashResult` / `bashPresentationMeta` / `HOST_BASH_OUTPUT_SCHEMA` 身份，并在首次注册时锁定 `execute` 引用（篡改仍拦截），使 `ops_bash` 在受管模式下正常进入只读命令与 `allowCommands` 护栏。
@@ -754,6 +759,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.295` Automatic rework-cap handoff under `verifyPaused` and Linux test path fix
+
+- **Enforce `maxReworkRounds` handoff when `verifyPaused` is enabled**: Previously `reworkState` returned early when no independent verification job existed, allowing Gemini chains under `verifyPaused: true` to rework past 3 rounds without handing off to DeepSeek. `reworkState`, `reworkHandoff`, `codex_review(needs_changes)`, `codex_continue` and runner `direct_stall_eligible` now hand off exhausted Gemini chains via a 4-hour `stalled` permit while still reserving open owner-only decisions for the user.
+- **Fix Linux CI test path conversion**: Guard `toWsl` in `verify.test.mjs` (`worktree-evidence review B`) to convert only Windows drive paths so POSIX `/tmp/...` paths stay intact on Ubuntu runners.
 
 `0.9.291` Deduplicate superseded prior rounds in frozen confirmation snapshots across reloads
 

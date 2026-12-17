@@ -3960,7 +3960,7 @@ async function reconcileStuckEvidenceSlot({ evidenceCopy = false, unreadableEvid
     if (unreadableEvidenceDir) j1.evidence_dir = '/home/runner/.local/state/codex-runner/jobs/PJ-1/evidence'; // WSL-only path
     const slotPath = j1.cwd;
     if (wsl) {
-      const toWsl = p => `/mnt/${p[0].toLowerCase()}${p.slice(2).replace(/\\/g, '/')}`;
+      const toWsl = p => /^[A-Za-z]:[\\/]/.test(p) ? `/mnt/${p[0].toLowerCase()}${p.slice(2).replace(/\\/g, '/')}` : p;
       j1.scope_paths = j1.scope_paths.map(toWsl);
       j1.cwd = toWsl(slotPath);
       j1.evidence_dir_windows = j1.evidence_dir;

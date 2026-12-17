@@ -534,3 +534,54 @@ test('two rounds stuck on the same task_conflict: re-dispatch stays blocked and 
   assert.deepEqual(h.permitCalls(), [{ owner: OWNER, session: OWNER, kind: 'stalled' }]);
   assert.equal(latest.refusal_permit.kind, 'stalled');
 });
+
+test('verifyPaused=true: hitting maxReworkRounds via needs_changes hands off to DeepSeek without codex_verify and blocks round 4', async t => {
+  const fx = fixtureRepo(t, 'paused-rework-cap');
+  const h = makeHarness(t, fx, { verifyPaused: true });
+  const now = Date.now() / 1000;
+  const makeRound = (job_id, parent_job_id, at, reviewed = true) => {
+    const j = stalledJob(h, fx, job_id, {
+      parent_job_id,
+      started_at: now + at,
+      finished_at: now + at + 0.5,
+      verification_status: reviewed ? 'needs_changes' : 'unreviewed',
+      review_status: 'needs_attention',
+      verification: reviewed ? {
+        status: 'needs_changes',
+        time: now + at + 0.8,
+        criteria: [
+          { index: 1, status: 'met', evidence: 'ok' },
+          { index: 2, status: 'blocked', evidence: '仍未打通' },
+        ],
+        notes: '继续返工',
+      } : undefined,
+      structured: report([
+        { criterion: ACCEPTANCE[0], status: 'met', evidence: 'ok' },
+        { criterion: ACCEPTANCE[1], status: 'blocked', evidence: '仍未打通' },
+      ]),
+    });
+    return j;
+  };
+  // 原单 R0 + 返工 R1 + 返工 R2 + 返工 R3（第 3 次返工，满 maxReworkRounds=3）
+  makeRound('PR0', undefined, 1, true);
+  makeRound('PR1', 'PR0', 2, true);
+  makeRound('PR2', 'PR1', 3, true);
+  const r3 = makeRound('PR3', 'PR2', 4, false);
+
+  // 对第 3 次返工记 needs_changes 时，checkRework 直接拦截并签发 stalled 临时许可转交 DeepSeek，不再要求续接第 4 轮。
+  await assert.rejects(h.run('codex_review', {
+    job_id: 'PR3',
+    status: 'needs_changes',
+    criteria: [
+      { index: 1, status: 'met', evidence: 'ok' },
+      { index: 2, status: 'blocked', evidence: '第 3 轮仍未打通' },
+    ],
+    notes: '三轮均未通过',
+  }), /已返工 3 轮[\s\S]*核验已暂停[\s\S]*临时许可/);
+  assert.deepEqual(h.permitCalls(), [{ owner: OWNER, session: OWNER, kind: 'stalled' }]);
+  assert.equal(r3.refusal_permit?.kind, 'stalled');
+
+  // 若规划端仍试图对 PR3 派第 4 次返工，codex_continue 也会直接拦下并重申临时许可，不启动第 5 单。
+  await assert.rejects(h.run('codex_continue', { job_id: 'PR3', resolution: '再试一轮' }), /已返工 3 轮[\s\S]*临时许可/);
+  assert.equal(h.calls.filter(c => c.cmd === 'start').length, 0);
+});

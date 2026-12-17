@@ -6786,7 +6786,8 @@ def direct_stall_eligible(value):
     routing = context.get("routing") or {}
     report = value.get("structured")
     unmet = (not valid_report(report) or report.get("blockers") or
-             any(row["status"] != "met" for row in report["criteria"]))
+             any(row["status"] != "met" for row in report["criteria"]) or
+             value.get("verification_status") == "needs_changes")
     return bool(
         context.get("owner") and not context.get("verification_of") and
         value.get("error_kind") != "model_refused" and

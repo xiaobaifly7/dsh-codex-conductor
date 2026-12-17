@@ -596,7 +596,31 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         return;
       }
       source ??= listed;
-      const check = await latestVerification(source, owner, exec.signal, jobs, needHistory);
+      let check = await latestVerification(source, owner, exec.signal, jobs, needHistory);
+      if (!check && cfg.verifyPaused) {
+        const full = source.structured || source.report || source.verification
+          ? source : await conductor.waitJob(id, 0, exec.signal).catch(() => undefined);
+        if (full && !unknownState(full)) {
+          source = full;
+          const reviewRows = Array.isArray(full.verification?.criteria) ? full.verification.criteria : [];
+          const report = full.structured ?? full.report;
+          const reportRows = Array.isArray(report?.criteria) ? report.criteria : [];
+          const rows = full.verification_status === 'needs_changes' && reviewRows.length ? reviewRows : reportRows;
+          const substantive = rows.filter(row => row?.status === 'not_met');
+          const blocked = rows.some(row => row?.status === 'blocked') || Boolean(report?.blockers?.length) ||
+            (full.verification_status === 'needs_changes' && !substantive.length);
+          if (substantive.length || blocked) {
+            check = {
+              job_id: full.job_id,
+              paused: true,
+              finished_at: full.verification?.time ?? full.finished_at,
+              substantive,
+              minor: [],
+              blocked,
+            };
+          }
+        }
+      }
       if (!check) return;
       return { source, check, counts, ownerTimes };
     } catch (error) {
@@ -3317,6 +3341,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 返工满额：转交 DeepSeek 临时许可；转交不成就按偏差结案并写明原因。两种结果都不等用户发话。
   async function reworkHandoff(listed, summary, exec, { total }) {
     const id = listed.job_id;
+    if (summary.paused) {
+      const head = `任务 ${id} 所在链已返工 ${total} 轮，达到本次 ${cfg.maxReworkRounds} 轮上限，` +
+        `核验已暂停且最新轮仍有${summary.substantive.length ? '实质问题' : '受阻项'}。`;
+      let source;
+      try { source = await conductor.waitJob(id, 0, exec.signal); } catch (error) { exec.signal?.throwIfAborted(); }
+      if (!source || unknownState(source)) {
+        return `${head}原单状态暂时读不到，稍后用 codex_status ${id} 重新查看，读到后会自动转交或结案。`;
+      }
+      return directHandoff(source, exec, { head, kind: STALL_PERMIT, check: source, reason: `Gemini 已返工满 ${cfg.maxReworkRounds} 轮仍未收敛` });
+    }
     const head = `任务 ${id} 所在链已返工 ${total} 轮，达到本次 ${cfg.maxReworkRounds} 轮上限，` +
       `最新核验 ${summary.job_id} 仍有${summary.substantive.length ? '实质问题' : '受阻项'}。`;
     let source, check;
@@ -8923,6 +8957,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }).catch(error => ({ line: `自动解冲突失败回退处理出错：${errorText(error)}` })))?.line
         : undefined;
       const downstream = appended && args.status === 'needs_changes' && cfg.closeoutGuard !== false ? await downstreamLine(owner, job_id, exec?.signal) : '';
+      let pausedReworkHandoff;
+      if (appended && args.status === 'needs_changes' && cfg.verifyPaused && !source.context?.verification_of && !plannerChild(source)) {
+        const state = await reworkState(value, exec, undefined, job_id);
+        if (state?.check?.paused && (state.check.substantive.length || state.check.blocked) && state.counts.rounds >= cfg.maxReworkRounds) {
+          pausedReworkHandoff = await reworkHandoff(state.source, state.check, exec, state.counts);
+        }
+      }
       const dagReviewLine = appended && cfg.dagDispatch.enabled
         ? await onDagReviewRecorded(owner, job_id, review.status, exec).catch(error => {
           ctx.logger?.warn?.(`[codex-conductor] DAG 复核推进失败：${errorText(error)}`);
@@ -8930,7 +8971,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         })
         : '';
       return { ...value, ...(fixed ? { review_fixes: prepared.fixed } : {}),
-        next: [fixedLine, nextStep(value, undefined, undefined, cfg), parentLine, ledgerWarning, askOwner, merged, autoResolveFailedLine, downstream, dagReviewLine].filter(Boolean).join('\n') };
+        next: [fixedLine, pausedReworkHandoff || nextStep(value, undefined, undefined, cfg), parentLine, ledgerWarning, askOwner, merged, autoResolveFailedLine, downstream, dagReviewLine].filter(Boolean).join('\n') };
     },
   });
 
