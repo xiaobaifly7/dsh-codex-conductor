@@ -2,13 +2,13 @@
 
 [English](#english)
 
-未发布：一句话另开对话
+`0.9.289` 返工/卡住自动转交、`/derive` 斜杠命令、对账遗留证据自动提交与临时许可修复
 
-- 在任意对话里发“另开对话，<新目的>”，插件立即在同一项目新建对话，不经原会话的规划器，也不等原对话这一轮结束。语音输入常见说法（“另开一个对话 X”“另开个新对话。X”“另开对话：X”，全角半角标点、前后空白）都认。新对话标题取原话前 18 个字，首条消息带原话、原对话目的清单和全文入口，背景说明由插件机械生成。
-- 这条消息由插件消费：原对话忙时，新对话建好后从队列移除；空闲时从被认领的那一步拿掉，不调用模型。等待中的 `codex_status` 不被它叫醒。新对话建失败时原消息不动，进入模型时附上失败原因；已交接的只读旧会话拒绝执行。同一条消息只处理一次。
-- 原会话认领到这条消息时最多等派生 `plainDeriveWaitSeconds` 秒（默认 20）；用户点停止立即放开。等不到时原消息照常进入模型并附说明，派生在后台接着跑、不会派生第二次，后来没建成会在原会话留一条带原话的说明（不叫醒模型）。整步拿掉后，等待期间排进来的用户消息和允许自动开轮的任务通知会在会话转空闲后接着处理；用户点停止前派出的任务的通知照旧不开轮。
-- 只认真人消息，Whaleness（`dsh-plugin-mobile-gateway`）和 AI Hub（`dsh-mobile-plugin`）转发的消息可以触发；插件代发、自动续接、交接、夜间代答、核验回执、子代理消息和带附件的消息不触发。
-- `0.9.246` 起“本插件在任何路径都不移除、清空、前置用户消息”的规则保留，这是唯一例外，只放行真人发出、已成功派生的这一条“另开对话”消息。`codex_derive_session` 工具和 `POST /dsh-codex-conductor/session/derive` 面板接口不变。
+- **返工满额、无可核验产出与连续卡住自动转交 DeepSeek**：Gemini 返工满 `maxReworkRounds` 轮仍有实质问题、连续交不出可核验产出或连续两轮卡在同样 `task_conflict` 时，插件自动签发 4 小时临时许可交给原 DeepSeek 会话直接完成，不再停下等用户打字返工；DeepSeek 放弃、再次超限或临时许可到期时自动按偏差结案并列明缺口（单内明确提出且用户未答的所有者专属决定仍保留交还用户；已暂缓的单到期只收回许可）。
+- **补齐 Gemini 拒答转交缺口与核验暂停闭环**：支持核验暂停（`verifyPaused`）下按执行报告验收结案并自动并回槽位；补齐 `gemini_write` 拒答临时许可、DAG 下游解锁、Astra 核验拒答不死循环以及 `writable_roots` 透传；要求临时许可下动手后遇到真实阻碍才可放弃，并明确 `scope` 仅限本机写文件；热修 `operator-deferred-closeouts` 账本读取。
+- **临时许可实跑体验修复**：临时许可生效期间放行 `ops_inspect_local_file` 读业务文件（仍拦截 `host-grants` 受保护路径）；到期时间提示同时给出本地时区时间与“签发后 4 小时有效”，避免把 UTC 时间误看成已过期。
+- **对账自动提交遗留证据、多单确认与幽灵槽位回收**：对账时自动提交已验收任务 `scope` 内遗留证据解开 `worktree_dirty` 卡死（覆盖嵌套仓库、WSL scope 与 tip 核对，跳过与 runner 证据逐字节相同的副本）；根治多单确认句解析陷阱，支持自然批量说法与去中点匹配；自动回收目录与分支均已消失的幽灵槽位，同时保留暂时性 `merge_blocked`（`ref_update_failed` / `conv_writer_running`）的自动并回重试。
+- **斜杠命令 `/derive` 与一句话另开对话**：新增原生 `/derive`（冲突时回退 `/codex-derive`），不打断原对话且即时返回可见卡片，支持 `--ask` / `-q` / `问：` 轻量问答模式（不继承待办目的清单）、图片/文件附件转发、Markdown 引用内容透传与口语前缀清洗；同步保留“另开对话，<新目的>”语音/纯文本写法（含括号目的与等待期排队消息续跑）。
 
 `0.9.288` Gemini 拒答全部转交 DeepSeek
 
@@ -727,13 +727,13 @@
 
 ## English
 
-Unreleased: one-line new conversation
+`0.9.289` Automatic rework/stall handoff, `/derive` command, evidence auto-commit and permit fixes
 
-- Send "另开对话，<new purpose>" in any conversation and the plugin immediately creates a new conversation in the same project, without the original planner and without waiting for its turn to end. Common spoken variants and full- or half-width punctuation are accepted. The title is the first 18 characters of the words; the first message carries the words verbatim, the original purpose ledger and the transcript entry, with a mechanically generated background note.
-- The plugin consumes that message: when the original conversation is busy it leaves the queue once the new conversation exists; when idle it is dropped from the claimed step without a model call. It does not wake a waiting `codex_status`. If creation fails the message stays untouched and the reason is attached when it reaches the model; handed-over read-only sessions refuse. Each message is handled once.
-- The claiming step waits at most `plainDeriveWaitSeconds` (default 20) for the derive and is released at once by a user stop; after that the message enters the model with a note while the derive continues in the background without deriving twice, and a later failure leaves a non-waking note with the original words. After a step is cleared, user messages and eligible job notices queued during the wait are processed once the session is idle; notices of jobs started before a user stop still do not open a turn.
-- Only human messages trigger, including those relayed by Whaleness (`dsh-plugin-mobile-gateway`) and AI Hub (`dsh-mobile-plugin`); plugin, auto-resume, handover, night auto-answer, verification, subagent and attachment messages do not.
-- The `0.9.246` rule that the plugin never removes, clears or prepends user messages stays; this successfully derived human command is the only exception. `codex_derive_session` and `POST /dsh-codex-conductor/session/derive` are unchanged.
+- **Automatic handoff to DeepSeek on exhausted rework, missing deliverables or stalled rounds**: When Gemini hits `maxReworkRounds` with substantive findings, produces no verifiable deliverable, or stalls twice on the same `task_conflict`, the plugin issues a four-hour permit to the original DeepSeek session instead of stopping for manual rework; abandonment, exhaustion or permit expiry closes as a deviation with gaps listed (open owner-only questions still return to the user; deferred jobs only revoke the permit on expiry).
+- **Gemini refusal handoff gaps & paused-verification closeout**: Supports report-based closeout with slot merge when `verifyPaused` is active; covers `gemini_write` refusal permits, DAG downstream unlock, Astra verifier refusal settlement, `writable_roots` propagation, action-before-abandonment checks and the `operator-deferred-closeouts` ledger read fix.
+- **Live permit fixes**: Allows `ops_inspect_local_file` during an active permit while still blocking `host-grants`; displays local timezone deadline and four-hour lifetime alongside ISO UTC to prevent false expiry misreads.
+- **Evidence auto-commit, multi-job confirmation & ghost slot cleanup**: Reconcile auto-commits in-scope residual evidence for accepted jobs to unblock `worktree_dirty` (handling nested repos, WSL scopes and tip verification); improves multi-job confirmation parsing for natural bulk replies; cleans ghost slots whose directory and branch are gone while preserving transient `merge_blocked` (`ref_update_failed` / `conv_writer_running`) merge retries.
+- **`/derive` slash command and one-line new conversation**: Adds native `/derive` (falling back to `/codex-derive`) with non-blocking visible receipts, `--ask`/`-q` lightweight Q&A mode, image/file attachment forwarding, leading Markdown quote preservation and spoken-filler title stripping, alongside plain/voice "另开对话，<new purpose>" triggers.
 
 `0.9.288` Hand every Gemini refusal to DeepSeek
 
