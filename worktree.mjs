@@ -268,7 +268,7 @@ function overlapsTracked(rel, tracked) {
   return false;
 }
 
-function resolveJobScope(repo, { scope, worktreePath, convPath, cwd, extraRoots = [] }) {
+export function resolveJobScope(repo, { scope, worktreePath, convPath, cwd, extraRoots = [] }) {
   const roots = [worktreePath, convPath, repo, ...extraRoots]
     .filter(root => typeof root === 'string' && root.trim())
     .map(root => path.resolve(toLocalPath(root)))
@@ -291,7 +291,7 @@ function resolveAllowedDeletionSubpaths(repo, options) {
   return resolveJobScope(repo, options).filter(subpath => subpath !== '.');
 }
 
-function matchesAnySubpath(rel, subpaths) {
+export function matchesAnySubpath(rel, subpaths) {
   if (!Array.isArray(subpaths) || !subpaths.length) return false;
   const rk = relKey(rel);
   if (!rk) return false;
