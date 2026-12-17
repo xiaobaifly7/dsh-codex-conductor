@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { userDecisions, prepareReview, reviewRejection, reviewSkeleton, TODO, INFERRED, pendingCloseout, closeoutRefusal, closeoutDeferral, closeoutSince,
-  speculativeBase, staleDownstream, downstreamAdvice } from './closeout.mjs';
+  speculativeBase, staleDownstream, downstreamAdvice, confirmableCriteria, confirmationHint } from './closeout.mjs';
 
 test('refusal confirmation excludes examples, quotations and instructions to withhold approval', () => {
   const accept = '确认接受 J1 原拒答';
@@ -646,4 +646,81 @@ test('review field compatibility: matching criterion works with an explicit or i
     assert.deepEqual(prepared.problems, []);
     assert.deepEqual(prepared.review.criteria, [met(1), met(2)]);
   }
+});
+
+test('userDecisions matches titles without middle dots and natural multi-job bulk phrasings', () => {
+  const j10 = { job_id: '20261217-044228-c3b297', context: { task: '【槽位收尾 · _j/10】该槽位被保留，原因是 job_dirty' } };
+  const j51 = { job_id: '20261217-044234-be1d94', context: { task: '【槽位收尾 · _j/51】该槽位被保留，原因是 job_dirty' } };
+  const pair = [j10, j51];
+  const checkBoth = (reply, cands = pair, focus = undefined) => [
+    userDecisions(j10.job_id, reply, cands, [1, 2], focus),
+    userDecisions(j51.job_id, reply, cands, [1, 2], focus),
+  ];
+
+  // 真实踩坑 1：省略中点 “·” + 动词插在“第 N 条”与“未满足”之间。
+  const omittedDot = '槽位收尾 _j/51 第 1 条接受未满足\n槽位收尾 _j/51 第 2 条接受未满足\n槽位收尾 _j/10 第 1 条接受未满足\n槽位收尾 _j/10 第 2 条接受未满足';
+  for (const d of checkBoth(omittedDot)) {
+    assert.equal(d.get('1'), 'open');
+    assert.equal(d.get('2'), 'open');
+  }
+
+  // 真实踩坑 2：多单批量自然说法与并列点名。
+  for (const reply of [
+    '两单的第 1、2 条未满足，我接受',
+    '两单的第 1、2 条都接受',
+    '这两单都接受',
+    '这两单都接受未满足',
+    '这两单的未满足项都接受',
+    '这几单的第 1、2 条未满足，我接受',
+    '全部任务第 1、2 条接受',
+    '槽位收尾 _j/10 和 槽位收尾 _j/51 第 1、2 条接受',
+    '【槽位收尾 _j/10】、 《槽位收尾 _j/51》都接受未满足',
+  ]) {
+    for (const d of checkBoth(reply)) {
+      assert.equal(d.get('1'), 'open', reply);
+      assert.equal(d.get('2'), 'open', reply);
+    }
+  }
+
+  // 安全边界 1：数量词与待确认单数不符时绝不放行。
+  const three = [...pair, { job_id: '20261217-044240-aaaaaa', context: { task: '【槽位收尾 · _j/99】' } }];
+  for (const d of checkBoth('两单的第 1、2 条未满足，我接受', three)) {
+    assert.equal(d.size, 0);
+  }
+
+  // 安全边界 2：多单场景下裸“全部接受”或“第 1 条接受”仍不跨单生效。
+  for (const reply of ['全部接受', '第 1 条接受', '接受未满足']) {
+    for (const d of checkBoth(reply, pair, [j10.job_id, j51.job_id])) {
+      assert.equal(d.size, 0, reply);
+    }
+  }
+
+  // 安全边界 3：长会话含旧未结案任务时，多单焦点池把“两单/这几单”精确限定在当前聚焦的两单，绝不波及旧单。
+  const oldJob = { job_id: '20261213-010000-oldjob', context: { task: '【旧单】历史任务' } };
+  const noisy = [oldJob, j10, j51];
+  const focusPair = [j10.job_id, j51.job_id];
+  assert.equal(userDecisions(j10.job_id, '两单的第 1、2 条未满足，我接受', noisy, [1, 2], focusPair).get('1'), 'open');
+  assert.equal(userDecisions(j51.job_id, '两单的第 1、2 条未满足，我接受', noisy, [1, 2], focusPair).get('2'), 'open');
+  assert.equal(userDecisions(oldJob.job_id, '两单的第 1、2 条未满足，我接受', noisy, [1, 2], focusPair).size, 0);
+  assert.equal(userDecisions(oldJob.job_id, '这几单都接受', noisy, [1, 2], focusPair).size, 0);
+
+  // 安全边界 4：原拒答（model_refused）混在候选里时，批量说法不得生效。
+  const withRefusal = [j10, { ...j51, error_kind: 'model_refused' }];
+  assert.equal(userDecisions(j10.job_id, '这两单都接受', withRefusal, [1, 2]).size, 0);
+  assert.equal(userDecisions(j51.job_id, '这两单都接受', withRefusal, [1, 2]).size, 0);
+});
+
+test('confirmableCriteria covers must_verify and reportless failed jobs; confirmationHint guides multi-job replies', () => {
+  const missingBaseline = {
+    job_id: '20261217-044228-c3b297',
+    status: 'failed',
+    execution_status: 'failed',
+    report_status: 'missing',
+    structured: null,
+    context: { task: '【槽位收尾 · _j/10】', acceptance: ['验收 1', '验收 2'], must_verify: [1] },
+  };
+  assert.deepEqual(confirmableCriteria(missingBaseline).map(c => c.index), [1]);
+  assert.deepEqual(confirmableCriteria(missingBaseline, { reportValid: false, includeReportlessFailed: true }).map(c => c.index), [1, 2]);
+  const hint = confirmationHint([missingBaseline, { ...missingBaseline, job_id: '20261217-044234-be1d94', context: { task: '【槽位收尾 · _j/51】' } }]);
+  assert.match(hint, /待确认的任务有 2 个.*这 2 单都接受.*不要让用户只回“接受”/);
 });

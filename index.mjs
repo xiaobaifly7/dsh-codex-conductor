@@ -36,7 +36,7 @@ const {
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
 const {
   CLOSED, prepareReview, reviewRejection, reviewSkeleton, reviewTargets, pendingCloseout, closeoutRefusal,
-  closeoutDeferral, closeoutSince, deferredTargets, NO_PRODUCT_CLOSEOUT, flaggedCriteria, mustVerifyCriteria,
+  closeoutDeferral, closeoutSince, deferredTargets, NO_PRODUCT_CLOSEOUT, flaggedCriteria, confirmableCriteria, mustVerifyCriteria,
   verifyCriterionItem, verificationItemKey, reportRowOf, userDecisions, decisionTitle, confirmationHint, CONFIRM_GUIDANCE, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf,
   downstreamAdvice, roundChain, chainRoot, SPECULATIVE_DEPTH, QUEUED_PHASES,
@@ -306,14 +306,28 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!first) return;
     decisionFocus.delete(owner);
     const at = event.at ?? event.time;
-    if (first === event && Number.isFinite(at) && at >= focus.at) return focus.job_id;
+    if (first === event && Number.isFinite(at) && at >= focus.at) {
+      const ids = Array.isArray(focus.job_ids) ? focus.job_ids.filter(Boolean) : (focus.job_id ? [focus.job_id] : []);
+      if (!ids.length) return;
+      return { single: focus.job_id ?? ids.at(-1), group: ids };
+    }
   }
-  function bindReply(owner, event, purpose, targets, log) {
+  function bindReply(owner, event, purpose, targets, log, candidates = null) {
     const identity = replyIdentity(event);
     let binding = decisionBindings.get(owner);
     if (binding?.identity !== identity) {
       binding = { identity, purpose, targets, jobs: new Map() };
-      if (purpose === 'review') binding.focusJobId = takeDecisionFocus(owner, log, event);
+      if (purpose === 'review') {
+        const taken = takeDecisionFocus(owner, log, event);
+        if (taken) {
+          binding.focusJobId = taken.single;
+          binding.focusJobIds = taken.group;
+        }
+        if (Array.isArray(candidates)) {
+          binding.candidates = [...candidates];
+          binding.candidateIds = new Set(candidates.map(job => job.job_id));
+        }
+      }
       // 回放早先的暂缓原话时，保留后续消息已经绑定的验收或目标。暂缓另按消息 ID 持久化。
       if (purpose !== 'defer') decisionBindings.set(owner, binding);
     }
@@ -331,7 +345,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (refused && (source.context?.owner !== owner || !ownerSource(event.data.source) ||
         event !== log.findLast(e => e.type === 'user/message') || !Number.isFinite(at) ||
         !(at > 1000 * Math.max(source.finished_at, source.verification?.time ?? 0)))) return empty;
-    const indexes = [...new Set(flaggedCriteria(source).filter(item => item.index).map(item => item.index))].sort((a, b) => a - b);
+    const sourceReport = source.structured ?? source.report;
+    const indexes = [...new Set(confirmableCriteria(source, { reportValid: validReport(sourceReport), includeReportlessFailed: true })
+      .filter(item => item.index).map(item => item.index))].sort((a, b) => a - b);
+    const pendingFocus = decisionFocus.get(owner);
+    const existingBinding = decisionBindings.get(owner);
+    const activeFocusIds = new Set([
+      ...(Array.isArray(pendingFocus?.job_ids) ? pendingFocus.job_ids : (pendingFocus?.job_id ? [pendingFocus.job_id] : [])),
+      ...(existingBinding?.identity === replyIdentity(event) && Array.isArray(existingBinding.focusJobIds) ? existingBinding.focusJobIds : []),
+    ]);
     const candidates = [];
     try {
       // 按整个会话消歧，不能用 criterionSupport 从本轮开始截取的列表。
@@ -351,9 +373,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           candidates.push(job);
           continue;
         }
-        // 列表的 needs_attention 也可能只是未决事项，偏差和越界需看完整报告。
-        const full = job.structured || job.report ? job : requireJobStatus(await conductor.waitJob(job.job_id, 0, signal), job.job_id);
-        if (flaggedCriteria(full).length || (full.structured ?? full.report)?.deviations?.length || full.out_of_scope?.length) candidates.push(full);
+        // 列表的 needs_attention 也可能只是未决事项，偏差、越界、must_verify 与无报告失败单需看完整记录。
+        const full = job === source || job.structured || job.report ? job : requireJobStatus(await conductor.waitJob(job.job_id, 0, signal), job.job_id);
+        const rep = full.structured ?? full.report;
+        if (confirmableCriteria(full, {
+          reportValid: validReport(rep),
+          includeReportlessFailed: job === source || activeFocusIds.has(job.job_id),
+        }).length || rep?.deviations?.length || full.out_of_scope?.length) candidates.push(full);
       }
     } catch (error) {
       signal?.throwIfAborted();
@@ -362,13 +388,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       candidates.length = 0;
     }
     const ids = candidates.map(job => job.job_id).sort().join(',');
-    const binding = bindReply(owner, event, 'review', ids, log);
+    const binding = bindReply(owner, event, 'review', ids, log, candidates);
     if (!binding) return empty;
     const snapshot = decisionSnapshot(source);
     if (!binding.jobs.has(source.job_id)) binding.jobs.set(source.job_id, snapshot);
     if (binding.jobs.get(source.job_id) !== snapshot) return empty;
-    const focusJobId = binding.focusJobId === source.job_id ? source.job_id : undefined;
-    const decisions = userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes, focusJobId);
+    // 同一条用户回复同时确认多单时，先结案一单会缩小 candidates；复用首次绑定时冻结的候选快照，
+    // 既避免误将未点名的原话重新解释为唯一待确认单，又让同批后续单仍能按原候选集匹配。
+    const sameBatchSubset = !refused && binding.candidateIds?.has(source.job_id) &&
+      candidates.every(job => binding.candidateIds.has(job.job_id));
+    const evalCandidates = binding.targets === ids ? candidates
+      : sameBatchSubset ? (binding.candidates ?? [])
+      : [];
+    const boundFocusIds = Array.isArray(binding.focusJobIds)
+      ? binding.focusJobIds.filter(id => evalCandidates.some(job => job.job_id === id))
+      : (binding.focusJobId && evalCandidates.some(job => job.job_id === binding.focusJobId) ? [binding.focusJobId] : []);
+    const boundSingle = binding.focusJobId === source.job_id ? source.job_id : undefined;
+    const focusArg = boundFocusIds.length > 1
+      ? { single: boundSingle, group: boundFocusIds }
+      : boundSingle;
+    const decisions = userDecisions(source.job_id, reply, evalCandidates, indexes, focusArg);
     const confirmation = refused && binding.targets === ids && decisions.get('refusal') === 'open'
       ? { owner, job_id: source.job_id, event_at: at / 1000, event_id: binding.identity, snapshot } : undefined;
     return { decisions, candidates, confirmation };
@@ -8067,9 +8106,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let ledger = {};
     if (appended && CLOSED.includes(review.status)) {
       if (source.error_kind === 'model_refused') revokePermit(job_id, 'closed');
-      if (decisionFocus.get(owner)?.job_id === job_id) decisionFocus.delete(owner);
+      const focus = decisionFocus.get(owner);
+      if (focus) {
+        const rest = (Array.isArray(focus.job_ids) ? focus.job_ids : (focus.job_id ? [focus.job_id] : [])).filter(id => id !== job_id);
+        if (!rest.length) decisionFocus.delete(owner);
+        else decisionFocus.set(owner, { ...focus, job_id: focus.job_id === job_id ? rest.at(-1) : focus.job_id, job_ids: rest });
+      }
       const binding = decisionBindings.get(owner);
-      if (binding?.focusJobId === job_id) delete binding.focusJobId;
+      if (binding?.focusJobId === job_id) {
+        delete binding.focusJobId;
+        if (Array.isArray(binding.focusJobIds) && binding.focusJobIds.length <= 1) delete binding.focusJobIds;
+      }
       if (confirmation) {
         check();
         const file = proofFile(source);
@@ -8275,7 +8322,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         confirmedDeviations(review.accepted_deviations, decisions));
       const mayClose = confirmed || (plannerDecides && !review.accepted_deviations?.length && opened.length > 0 &&
         (ownerBlockerIds(source.structured?.blockers).length > 0 || opened.every(entry => entry.owner_only || entry.historical_gap)));
-      const requestConfirmation = () => decisionFocus.set(owner, { job_id: source.job_id, at: Date.now(), from: log.length });
+      const requestConfirmation = () => {
+        const prev = decisionFocus.get(owner);
+        const sameWait = prev && !log.slice(prev.from).some(humanReply);
+        const job_ids = sameWait
+          ? [...new Set([...(Array.isArray(prev.job_ids) ? prev.job_ids : (prev.job_id ? [prev.job_id] : [])), source.job_id])]
+          : [source.job_id];
+        decisionFocus.set(owner, {
+          job_id: source.job_id,
+          job_ids,
+          at: sameWait ? prev.at : Date.now(),
+          from: sameWait ? prev.from : log.length,
+        });
+      };
       if (!prepared.openUnsupported && (review.accepted_deviations?.length || openAccepted(review)) && !mayClose) {
         const pending = reviewTargets(source).deviations.filter(item => !confirmedDeviations([item], decisions));
         const details = pending.map(item => `${item.kind === 'reported' ? '报告偏差' : '范围外改动'}第 ${item.index} 项「${item.text}」`);
@@ -11420,11 +11479,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               continue;
             }
 
-            // (C) merge_blocked：确认无运行任务后重试并回；若 .git 已缺失则走残缺槽位内容核验回收。
+            // (C) merge_blocked：确认无运行任务后重试并回；若 .git 或槽位目录已缺失则走残缺槽位内容核验回收。
             if (slot.status === 'merge_blocked') {
               const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
               if (st && (st.execution_status ?? st.status) === 'running') continue;
-              if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs()) || isSlotDirConfirmedGone(slot.path, currentRawFs())) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                 if (activeVerifications.length) continue;
                 if (slot.job_id) {
@@ -11508,8 +11567,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
               if (st && (st.execution_status ?? st.status) === 'running') continue;
               if (slot.planner_parent_job_id && (!slot.planner_pending || st?.status !== 'completed' ||
-                  !slot.branch || isDotGitConfirmedMissing(slot.path, currentRawFs()))) continue;
-              if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
+                  !slot.branch || isDotGitConfirmedMissing(slot.path, currentRawFs()) || isSlotDirConfirmedGone(slot.path, currentRawFs()))) continue;
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs()) || isSlotDirConfirmedGone(slot.path, currentRawFs())) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                 if (activeVerifications.length) continue;
                 if (slot.job_id) {
@@ -11640,7 +11699,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 }
               }
               if (!runnerRunningComplete || findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
-              if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs()) || isSlotDirConfirmedGone(slot.path, currentRawFs())) {
                 const handled = await reconcileBrokenSlot(slot);
                 if (handled) continue;
               }

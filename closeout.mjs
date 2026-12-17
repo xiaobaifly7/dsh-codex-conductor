@@ -39,7 +39,7 @@ export function reviewTargets(source) {
 }
 
 export const CONFIRM_GUIDANCE = '用任务名和条目内容询问用户，请用户直接在对话里打字回复，例如“第 5 条接受”。问答卡片的选择不算确认。' +
-  '用户可以用自己的话回答，系统会自动对应作业和条目。禁止要求用户复制作业号或格式行。' +
+  '用户可以用自己的话回答，系统会自动对应作业和条目。同时有多个待确认任务时，提醒用户带上任务名，或写明“这两单都接受”“这几单都接受”等明确指代，不要让用户只回单个“接受”。禁止要求用户复制作业号或格式行。' +
   '自动对应仅适用于用户的回答。规划端调用 codex_review、codex_status 等工具时必须显式传入顶层 job_id，编号不明时先用 codex_jobs 查找。codex_review 还必须传入顶层 status 和 criteria。' +
   '区分接受未满足和确认已满足。报告行、报告偏差和范围外改动须分别确认。';
 
@@ -48,8 +48,9 @@ export function decisionTitle(job) {
 }
 
 export function confirmationHint(jobs) {
-  return (jobs.length > 1 ? `待确认的任务有${jobs.map(job => `「${decisionTitle(job)}」`).join('、')}，先问用户指的是哪个任务。` : '') +
-    CONFIRM_GUIDANCE;
+  return (jobs.length > 1
+    ? `待确认的任务有 ${jobs.length} 个（${jobs.map(job => `「${decisionTitle(job)}」`).join('、')}）：询问时须列出各任务名，并提示用户写明任务名，或用“这 ${jobs.length} 单都接受”“这几单的第 1、2 条接受”等批量说法，不要让用户只回“接受”。`
+    : '') + CONFIRM_GUIDANCE;
 }
 
 function decisionNumber(text) {
@@ -62,16 +63,66 @@ function decisionNumber(text) {
 }
 
 const jobNumber = /^(?:J\d+|\d{8}-\d{6}-[\w-]+)$/u;
-function decisionTarget(name, jobId, candidates) {
-  const token = name.replace(/的$/u, '').replace(/^(?:作业|任务|Codex)/u, '').replace(/(?:作业|任务)$/u, '')
-    .replace(/^(?:「([^」]+)」|“([^”]+)”|"([^"]+)")$/u, '$1$2$3');
-  if (name === jobId || token === jobId) return jobId;
+const normalizeDecisionTitle = (s) => String(s ?? '').replace(/[\s·•・‧\-—–]+/gu, '');
+const stripDecisionBrackets = (s) => s.replace(/^(?:「([^」]+)」|“([^”]+)”|"([^"]+)"|【([^】]+)】|《([^》]+)》)$/u, '$1$2$3$4$5');
+const decisionTargetInPool = (clean, token, candidates) => {
+  const rawMatches = candidates.filter(job => [job.title, job.context?.title, job.context?.task].some(text =>
+    nonempty(text) && (text.trim() === clean || (token.length >= 2 && text.replace(/\s+/g, '').includes(token)))));
+  if (rawMatches.length === 1) return rawMatches[0].job_id;
+  if (rawMatches.length > 1) return;
+  // 标题含中点/连字符/空格差异时（例如省略 “·” 写“槽位收尾 _j/10”），仅在去装饰分隔符后唯一命中一个候选任务时匹配。
+  const normToken = normalizeDecisionTitle(token);
+  if (normToken.length < 2) return;
+  const normMatches = candidates.filter(job => [job.title, job.context?.title, job.context?.task].some(text =>
+    nonempty(text) && normalizeDecisionTitle(text).includes(normToken)));
+  if (normMatches.length === 1) return normMatches[0].job_id;
+};
+function decisionTarget(name, jobId, candidates, focusPool = null) {
+  const clean = String(name ?? '').trim();
+  const token = stripDecisionBrackets(
+    clean.replace(/的$/u, '').replace(/^(?:作业|任务|Codex)/u, '').replace(/(?:作业|任务)$/u, ''),
+  ).replace(/^(?:作业|任务|Codex)/u, '').replace(/(?:作业|任务)$/u, '');
+  if (clean === jobId || token === jobId) return jobId;
   // 明确点了其他作业时，不能回退到唯一待确认作业，也不能把 J10 当 J1。
   if (jobNumber.test(token) || candidates.some(job => job.job_id === token)) return token;
-  if (/^(?:报告|偏差|报告偏差|范围外改动|越界|验收项)$/u.test(token)) return;
-  const matches = candidates.filter(job => [job.title, job.context?.title, job.context?.task].some(text =>
-    nonempty(text) && (text.trim() === name || (token.length >= 2 && text.replace(/\s+/g, '').includes(token)))));
-  if (matches.length === 1) return matches[0].job_id;
+  if (!token || /^(?:报告|偏差|报告偏差|范围外改动|越界|验收项|未满足|未满足项|未满足条目)$/u.test(token)) return;
+  const matched = decisionTargetInPool(clean, token, candidates);
+  if (matched) return matched;
+  if (focusPool?.length && focusPool.length < candidates.length) {
+    return decisionTargetInPool(clean, token, focusPool);
+  }
+}
+
+// 多单批量指代（不含原拒答）：数量词必须严格等于本轮活跃待确认数（如“两单”仅在恰好 2 个目标时匹配）；
+// 或显式多单全体指代（如“这几单”“全部任务”“所有待确认任务”）。空主语或纯“全部”不跨单。
+function bulkDecisionTargets(name, candidates, focusPool = null) {
+  const pool = focusPool?.length ? focusPool : candidates;
+  const nonRefused = pool.filter(job => job && job.error_kind !== 'model_refused');
+  if (!nonRefused.length || nonRefused.length !== pool.length) return;
+  const token = String(name ?? '').trim().replace(/的$/u, '');
+  if (!token) return;
+  const counted = /^(?:(?:以上|上述|上面|当前|目前)?(?:这|那)?(?:全部|所有)?|全部|所有)?([\d一二三四五六七八九十两]+)(?:个|笔|张)?(?:待确认|未结案)?(?:单|任务|作业)(?:全部|全都|都)?$/u.exec(token);
+  if (counted) {
+    const count = decisionNumber(counted[1]);
+    if (count && count === pool.length) return nonRefused.map(job => job.job_id);
+    return;
+  }
+  if (/^(?:(?:以上|上述|上面|当前|目前)?(?:这|那)?(?:几|批|些)(?:个|笔|张)?(?:待确认|未结案)?(?:单|任务|作业)|(?:以上|上述|上面|当前|目前)?(?:全部|所有)(?:待确认|未结案)?(?:单|任务|作业)|(?:以上|上述|上面)(?:待确认|未结案)?(?:单|任务|作业))(?:全部|全都|都)?$/u.test(token)) {
+    return nonRefused.map(job => job.job_id);
+  }
+}
+
+function decisionTargets(name, jobId, candidates, focusPool = null) {
+  const single = decisionTarget(name, jobId, candidates, focusPool);
+  if (single) return new Set([single]);
+  const bulk = bulkDecisionTargets(name, candidates, focusPool);
+  if (bulk?.length) return new Set(bulk);
+  const cleaned = String(name ?? '').trim().replace(/的$/u, '');
+  const parts = cleaned.split(/[、和与及&]+/u).map(s => s.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const ids = parts.map(p => decisionTarget(p, jobId, candidates, focusPool));
+    if (ids.every(Boolean)) return new Set(ids);
+  }
 }
 
 // 暂缓只认整句指令；不从引文、假设或提问中截取关键词。没有点名时只绑定发言之前的拒绝清单。
@@ -88,19 +139,42 @@ export function deferredTargets(reply, candidates, previous) {
 }
 
 const decisionVerb = /(?:我)?(?:只|仅)?(确认接受|同意接受|不接受|不同意|继续做|继续处理|取消确认|取消|撤销|除了|接受|同意|确认)/u;
-const decisionItem = /(报告偏差|偏差|越界|范围外改动|报告|验收)?第([\d一二三四五六七八九十两、]+)(条|项|行)(未满足|已满足)?$/u;
-const decisionGroup = /(?:(这|前|后)(几|[\d一二三四五六七八九十两]+)[条项]|这些(?:条目|验收项)?)?(?:全部|全都|都)?$/u;
+const decisionItem = /(报告偏差|偏差|越界|范围外改动|报告|验收)?第([\d一二三四五六七八九十两、]+)(条|项|行)(?:全部|全都|都)?(未满足|已满足)?(?:全部|全都|都)?$/u;
+const decisionGroup = /(?:(这|前|后)(几|[\d一二三四五六七八九十两]+)[条项](?:未满足)?|这些(?:未满足)?(?:条目|验收项|项)?)?(?:(?:全部|全都|都)?未满足(?:项|条目)?(?:全部|全都|都)?|(?:全部|全都|都))?$/u;
 
 // 先把明确点名的任务换成作业号，避免把标题里的“条件”“确认”等字样当成用户的语气或决定。
-function resolveDecisionName(part, jobId, candidates) {
+function resolveDecisionName(part, jobId, candidates, focusPool = null) {
   const text = part.replace(/[.!！]$/u, '');
   const title = text.replace(/[：:]$/u, '');
   // 单独一段只认完整标题或引号标出的名称，任务书里也可能写着“如果通过测试”或“全部接受”。
-  const fullTitle = name => candidates.some(job => decisionTitle(job).replace(/\s+/g, '') === name);
-  if (fullTitle(title) || /^[「“"]/u.test(title) && /[」”"]$/u.test(title)) {
-    const named = decisionTarget(title, jobId, candidates);
+  const normTitle = normalizeDecisionTitle(stripDecisionBrackets(title));
+  const fullTitle = name => {
+    const norm = normalizeDecisionTitle(stripDecisionBrackets(name));
+    return candidates.some(job => {
+      const dt = decisionTitle(job);
+      return dt.replace(/\s+/g, '') === name || (norm.length >= 2 && normalizeDecisionTitle(dt) === norm);
+    });
+  };
+  if (fullTitle(title) || (/^[「“"【《]/u.test(title) && /[」”"】》]$/u.test(title)) ||
+      (normTitle.length >= 2 && candidates.some(job => normalizeDecisionTitle(decisionTitle(job)) === normTitle))) {
+    const named = decisionTarget(title, jobId, candidates, focusPool);
     if (named) return part.replace(title, named);
   }
+  const replaceSubject = (subject) => {
+    const single = decisionTarget(subject, jobId, candidates, focusPool);
+    if (single) return single;
+    const pieces = subject.replace(/的$/u, '').split(/([、和与及&]+)/u);
+    if (pieces.length >= 3) {
+      const resolved = [];
+      for (let i = 0; i < pieces.length; i++) {
+        if (i % 2 === 1) { resolved.push(pieces[i]); continue; }
+        const id = decisionTarget(pieces[i], jobId, candidates, focusPool);
+        if (!id) return;
+        resolved.push(id);
+      }
+      return resolved.join('') + (subject.endsWith('的') ? '的' : '');
+    }
+  };
   for (const action of text.matchAll(new RegExp(decisionVerb.source, 'gu'))) {
     const before = text.slice(0, action.index);
     const after = text.slice(action.index + action[0].length);
@@ -108,16 +182,16 @@ function resolveDecisionName(part, jobId, candidates) {
     const subject = detail.slice(0, (decisionItem.exec(detail) ?? decisionGroup.exec(detail)).index).replace(/[：:]$/u, '');
     if (!subject || !(before || after).startsWith(subject)) continue;
     if (/^(?:如果|假如|要是|只要|除非|前提|是否)/u.test(subject) && !fullTitle(subject)) continue;
-    const id = decisionTarget(subject, jobId, candidates);
-    if (id) return before ? id + part.slice(subject.length) : action[0] + id + part.slice(action[0].length + subject.length);
+    const replaced = replaceSubject(subject);
+    if (replaced) return before ? replaced + part.slice(subject.length) : action[0] + replaced + part.slice(action[0].length + subject.length);
   }
   return part;
 }
 
 // 逗号也可以分隔动词和宾语。只有两边各有决定时才拆开，避免将“第 1 条，接受”扩大到全部。
-function decisionClauses(line, jobId, candidates) {
+function decisionClauses(line, jobId, candidates, focusPool = null) {
   const text = line.replace(/\s+/g, '').replace(/(?<=\d)[，,](?=\d)/gu, '、').replace(/[，,]放弃这一环[。.!！]?$/u, '');
-  const parts = text.split(/[，,]/u).map(part => resolveDecisionName(part, jobId, candidates));
+  const parts = text.split(/[，,]/u).map(part => resolveDecisionName(part, jobId, candidates, focusPool));
   if (parts.some(part => /[?？吗么]|是否|如果|假如|要是|只要|除非|前提|条件|的话|但要|才(?:能|可)?接受/u.test(part))) return [];
   const clauses = [];
   for (const part of parts) {
@@ -135,9 +209,14 @@ export function userDecisions(jobId, reply, candidates = [], indexes = [], focus
     if (decisions.has(key) && decisions.get(key) !== value) decisions.set(key, 'conflict');
     else decisions.set(key, value);
   };
-  let target;
-  if (candidates.length === 1) target = candidates[0].job_id;
-  else if (candidates.length > 1 && focusJobId && candidates.some(job => job.job_id === focusJobId)) target = focusJobId;
+  const focusSingle = typeof focusJobId === 'string' ? focusJobId : focusJobId?.single;
+  const focusIds = Array.isArray(focusJobId) ? focusJobId.filter(Boolean)
+    : Array.isArray(focusJobId?.group) ? focusJobId.group.filter(Boolean)
+      : (focusSingle ? [focusSingle] : []);
+  const focusPool = focusIds.length ? candidates.filter(job => focusIds.includes(job.job_id)) : [];
+  let targets;
+  if (candidates.length === 1) targets = new Set([candidates[0].job_id]);
+  else if (candidates.length > 1 && focusSingle && candidates.some(job => job.job_id === focusSingle)) targets = new Set([focusSingle]);
   const lines = reply.split(/[\n。；;]/u);
   // 原拒答必须是整条指令的开头。后续只允许同单逐项确认，不能从说明、引文或代码块中摘取一句。
   const refusal = candidates.some(job => job.job_id === jobId && job.error_kind === 'model_refused') &&
@@ -154,16 +233,16 @@ export function userDecisions(jobId, reply, candidates = [], indexes = [], focus
       return action && (!action[1] || action[1] === jobId);
     });
     if (id === jobId && explicit) {
-      target = jobId;
+      targets = new Set([jobId]);
       record('refusal', 'open');
       lines.shift();
     }
   }
   for (const line of lines) {
-    for (const part of decisionClauses(line, jobId, candidates)) {
+    for (const part of decisionClauses(line, jobId, candidates, focusPool)) {
       const text = part.replace(/^(?:但是?|不过)/u, '').replace(/[.!！]$/u, '');
       if (/^[^：:]+[：:]$/u.test(text) || jobNumber.test(text)) {
-        target = decisionTarget(text.replace(/[：:]$/u, ''), jobId, candidates);
+        targets = decisionTargets(text.replace(/[：:]$/u, ''), jobId, candidates, focusPool);
         continue;
       }
       const action = decisionVerb.exec(text);
@@ -175,8 +254,8 @@ export function userDecisions(jobId, reply, candidates = [], indexes = [], focus
       const value = /^(?:不|继续|取消|撤销|除了)/u.test(verb) ? 'deny' : verb === '确认' ? 'met' : 'open';
       if ((value === 'met') !== (item?.[4] === '已满足')) continue;
       const name = detail.slice(0, (item ?? group).index);
-      if (name) target = decisionTarget(name, jobId, candidates);
-      if (!jobId || target !== jobId) continue;
+      if (name) targets = decisionTargets(name, jobId, candidates, focusPool);
+      if (!jobId || !targets?.has(jobId)) continue;
       if (item) {
         const [, kind, list, unit, status] = item;
         if ((kind === '报告') !== (unit === '行')) continue;
@@ -894,6 +973,33 @@ export function flaggedCriteria(source) {
     if (!index) return [{ key: `row${i + 1}`, row: i + 1, status: c.status, criterion: c.criterion, evidence: c.evidence }];
     return [{ key: String(index), index, status: c.status, criterion: acceptance ? label(acceptance[index - 1]) : c.criterion, evidence: c.evidence }];
   });
+}
+
+// 待用户确认的验收项：原报告自标 not_met/blocked + 尚未 met 的 must_verify +（可选）无有效报告的失败单全部验收项。
+export function confirmableCriteria(source, { reportValid, includeReportlessFailed = false } = {}) {
+  const out = [...flaggedCriteria(source)];
+  const seen = new Set(out.map(item => item.key));
+  const { acceptance } = reviewTargets(source);
+  const report = source?.structured ?? source?.report;
+  const rows = Array.isArray(report?.criteria) ? report.criteria : null;
+  for (const item of mustVerifyCriteria(source)) {
+    if (seen.has(item.key)) continue;
+    const row = rows ? reportRowOf(acceptance, rows, item.index) : undefined;
+    if (row?.status === 'met') continue;
+    seen.add(item.key);
+    out.push({ key: item.key, index: item.index, status: row?.status ?? 'not_met', criterion: item.criterion, evidence: row?.evidence ?? '' });
+  }
+  const isFailed = (source?.execution_status ?? source?.status) === 'failed';
+  const hasValidReport = reportValid ?? (Boolean(rows) && source?.report_status !== 'missing');
+  if (includeReportlessFailed && isFailed && !hasValidReport && Array.isArray(acceptance) && acceptance.length) {
+    for (let i = 0; i < acceptance.length; i++) {
+      const key = String(i + 1);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ key, index: i + 1, status: 'not_met', criterion: label(acceptance[i]), evidence: '' });
+    }
+  }
+  return out;
 }
 
 export function historicalCriteria(source) {
