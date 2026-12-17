@@ -6,15 +6,16 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 当前版本为 `0.9.287`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
 
-### 一句话另开对话
+### 斜杠命令 `/derive` 与一句话另开对话
 
-在任意对话里发“另开对话，<新目的>”。
+在任意对话里执行 `/derive <新目的>`（桌面端、Whaleness、AI Hub 的 `/` 菜单原生可见；若 `/derive` 被其他插件占用会自动回退为 `/codex-derive`）：
 
-不用键盘、斜杠命令或面板按钮，手机语音输入也行（Whaleness、AI Hub 都可以）。“另开一个对话 X”“另开个新对话。X”“另开对话：X”这类说法都认，标点全角半角都行；“另开对话”后面要停顿出一个标点或空格，把新目的写在括号里（“另开对话（X）”“另开对话<X>”）也行，括号会去掉；连写的“另开对话的功能…”“另开对话吗？”是在聊这个功能，不触发。插件收到后立刻在同一项目（同一工作目录、同一 Agent 预设）新建一个对话，原对话正在跑也不用等它这一轮结束，原对话的规划器不参与。新对话标题取 X 的前 18 个字，首条消息带 X 原话、原对话的目的清单和原对话全文入口，新对话先读原文再开工。新对话出现在同一项目的对话列表里。
+- **不打断原对话、即时可见回执**：通过宿主命令面直接执行，不进原对话队列、不消耗原对话模型 token，建好后直接在原对话显示新对话标题与会话 ID。
+- **支持轻量问答模式**：`/derive --ask <问题>`（也支持 `-q`、`问：`）只导出原对话全文入口、**不继承**原对话待办目的清单，并在回答末尾附可带回原对话的结论摘要。
+- **支持图片 / 文件附件与引用内容**：`/derive` 原生接受图片和文件附件并原样转交新对话；先引用原对话消息再发 `/derive <问题>` 或“另开对话，<问题>”也会把引用正文带进新对话。
+- **智能初始标题**：自动剥离口语开场白（如“我想知道一个问题，就是说呃…”）后取前 18 字，避免截出无意义口语前缀。
 
-原对话照常跑。这条“另开对话”消息由插件消费，不再交给原对话的模型：原对话忙时它在队列里，新对话建好后从队列移除；原对话空闲时宿主会照常开一个回合边界，但插件把这条消息从这一步拿掉，不调用模型。这是插件唯一会移除的用户消息，其他消息一律不动。新对话没建成时原消息原样保留，原对话的模型处理它时会看到失败原因并告诉你；已交接出去的只读旧会话不执行，会提示到新会话里再发。原会话认领到这条消息时最多等派生 `plainDeriveWaitSeconds` 秒（默认 20），点停止立即放开；等不到就让原消息照常进入模型，派生在后台接着跑，不会建第二个。等待期间排进来的消息在这一步之后照常处理。
-
-只认真人发的消息：桌面输入框、Whaleness 和 AI Hub 转发的消息都算；插件代发、自动续接、交接、夜间代答、核验回执和子代理消息都不触发。带图片或文件的消息也不触发。原对话里不另写“已另开对话”的提示，宿主没有不经模型往对话里写可见提示的接口；在对话列表里看新对话即可。
+同时继续兼容语音/纯文本写法“另开对话，<新目的>”（及“另开对话问：<问题>”“另开对话（X）”“另开对话<X>”）。插件收到后立刻在同一项目（同一工作目录、同一 Agent 预设）新建一个对话并自动开工；原对话正在跑也不用等这一轮结束。原对话忙时原消息在新对话建好后移出队列；空闲时在 `pre-step` 拿掉不调用模型（最多等 `plainDeriveWaitSeconds` 秒，默认 20，点停止立即放开）。已交接的只读旧会话会拒绝并提示去新会话执行。只认真人消息，插件代发、自动续接、交接、夜间代答、核验回执和子代理消息都不触发。
 
 ### 自动续接时补交 Gemini 作业
 
@@ -769,13 +770,16 @@ Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the mod
 
 The current version is `0.9.287`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
 
-### One-line new conversation
+### `/derive` slash command and one-line new conversation
 
-Send "另开对话，<new purpose>" in any conversation.
+Run `/derive <new purpose>` in any conversation (natively exposed in the `/` menu on Desktop, Whaleness, and AI Hub; falls back to `/codex-derive` if `/derive` is already registered):
 
-No keyboard, slash command or panel button is needed, so phone voice input works (Whaleness and AI Hub). The plugin creates a conversation in the same project (same working directory and agent preset) right away, even while the original one is running, without involving its planner. The title is the first 18 characters of the purpose, and the first message carries the words verbatim, the original purpose ledger and its transcript entry. The new conversation shows up in the project's conversation list.
+- **Non-blocking with visible receipt**: executes via the host command plane without queuing into the parent turn or consuming parent model tokens, and renders the new session's title and ID directly in the original conversation.
+- **Lightweight Q&A mode**: `/derive --ask <question>` (or `-q` / `问：`) exports the parent transcript entry without inheriting the parent's intent ledger, and asks the child to end with a concise summary ready to bring back.
+- **Attachments and quotes**: `/derive` accepts image/file attachments and forwards them to the child session; leading Markdown quotes (`> ...`) before `/derive` or plain triggers are also passed through.
+- **Cleaner titles**: strips common spoken filler prefixes before taking the 18-character title.
 
-The original conversation keeps running. The plugin consumes the command: queued, it is removed once the new conversation exists; idle, the host opens a turn boundary but the plugin drops the message from that step without a model call. This is the only user message the plugin removes. If creation fails the message stays and the model sees the reason; handed-over read-only sessions refuse. Only human messages count (desktop input, Whaleness, AI Hub); plugin, auto-resume, handover, night auto-answer, verification, subagent and attachment messages do not. No notice is written into the original conversation, because the host has no way to add a visible note there without the model.
+Plain/voice triggers (`另开对话，<new purpose>`, `另开对话问：<question>`, `另开对话（X）`, `另开对话<X>`) remain supported and share the same derivation core. Only human inputs count; handed-over read-only sessions refuse.
 
 ### Completing Gemini jobs after automatic recovery
 
