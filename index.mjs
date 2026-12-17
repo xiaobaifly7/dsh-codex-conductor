@@ -83,7 +83,15 @@ const {
   isUnstartedBaselineFailure, isUncontinuableFailedJob, autoResolveConflictKey,
   AUTO_RESOLVE_MAX_ATTEMPTS, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS, UTTERANCE_ID_RE,
 } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
-const { deriveSession, parsePlainDeriveTrigger, plainDerivePurpose, steerDeriveSession } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
+const {
+  deriveSession,
+  formatDeriveCommandResult,
+  parseDeriveCommandInput,
+  parsePlainDeriveMessage,
+  parsePlainDeriveTrigger,
+  plainDerivePurpose,
+  steerDeriveSession,
+} = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
 const {
   DISPATCH_GRACE_MS, buildDagToolSchema, validateDagActionKeys, validateDagSubmit, createDagRecord,
   createDagStore, recomputeDagStates, applyExecutionSettled, applyVerificationSettled, applyReviewRecorded,
@@ -7243,12 +7251,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return true;
   }
 
-  // 一句话另开对话的触发判定：真人消息、全是文字、以“另开对话”开头，返回新目的原话。两个手机入口 Whaleness（dsh-plugin-mobile-gateway）
-  // 和 AI Hub（dsh-mobile-plugin）都经宿主 session.prompt 以 owner 身份转发，source 为 { kind: 'user', rpcId[, clientTimeZone] }，与桌面输入框同形。
-  // 带图片或文件的不算：消费这条消息会连附件一起丢掉。
+  // 另开对话的消息触发判定：真人消息、文本满足“另开对话”或带引用/带图回落到消息层的“/derive”，并保留宿主已准入的图片/文件附件一并带给新对话。
+  // 两个手机入口 Whaleness（dsh-plugin-mobile-gateway）和 AI Hub（dsh-mobile-plugin）都经宿主 session.prompt 以 owner 身份转发，
+  // source 为 { kind: 'user', rpcId[, clientTimeZone] }，与桌面输入框同形。
   function plainDeriveTask(message) {
-    if (!isHumanWakeMessage(message) || !message.content.every((c) => c?.type === 'text' && typeof c.text === 'string')) return null;
-    return parsePlainDeriveTrigger(message.content.map((c) => c.text).join('\n'));
+    if (!isHumanWakeMessage(message)) return null;
+    const texts = [];
+    const attachments = [];
+    for (const c of message.content) {
+      if (c?.type === 'text' && typeof c.text === 'string') {
+        texts.push(c.text);
+      } else if ((c?.type === 'image' || c?.type === 'file') && c.attachment && typeof c.attachment === 'object') {
+        attachments.push(c);
+      } else {
+        return null;
+      }
+    }
+    const parsed = parsePlainDeriveMessage(texts.join('\n'));
+    if (!parsed) return null;
+    return { ...parsed, attachments };
   }
 
   function inboxTarget(agent, message) {
@@ -15190,7 +15211,98 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
   });
 
-  // 一句话另开对话：用户在任意对话里发“另开对话，<新目的>”，插件不经原会话的规划器、不等这一轮结束，直接按原话派生同项目新对话。
+  // 官方斜杠命令 /derive：桌面端、Whaleness、AI Hub 的 `/` 菜单原生可见；支持附带图片/文件、--ask 轻量问答模式，
+  // 不进原对话队列、不打断运行中的回合，并直接在原对话返回可见结果卡片。若 /derive 已被其他插件占用，自动回退到 /codex-derive。
+  const DERIVE_COMMAND_USAGE = '用法：/derive <新目的>（或 /derive --ask <问题>，轻量问答不继承原对话待办清单；支持附带图片/文件）';
+  const registerDeriveSlashCommand = (commands, scope) => {
+    if (!commands || typeof commands.register !== 'function') return;
+    const isDuplicate = (error, cmdName) => String(error?.message ?? error).startsWith(`command "${cmdName}" is already registered`);
+    const baseDef = {
+      definitionId: `${name}:derive`,
+      name: 'derive',
+      description: '另开同项目新对话（继承原对话全文与目的清单，不打断当前对话；加 --ask 只查问题不继承待办）',
+      input: { hint: '<新目的>（可选：--ask <问题>）', attachments: true },
+      handler: async (invocation) => {
+        const parsed = parseDeriveCommandInput(invocation?.rawInput ?? '');
+        if (!parsed) return { kind: 'error', text: DERIVE_COMMAND_USAGE };
+        if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消另开对话。' };
+        const agent = invocation?.agent;
+        const from = agent?.id ?? agent?.session?.header?.id;
+        if (typeof from !== 'string' || !from) {
+          return { kind: 'error', text: '当前会话不可用，无法另开对话。' };
+        }
+        const successor = await handoverBlocker(ctx, aliases, from, handoverDeps);
+        if (successor) {
+          return { kind: 'error', text: `本会话已交接给会话 ${successor}，是只读旧会话，请到会话 ${successor} 里使用 /derive。` };
+        }
+        const attachments = Array.isArray(invocation?.attachments) ? [...invocation.attachments] : [];
+        let result;
+        try {
+          result = await deriveSession({
+            ctx,
+            from,
+            parentAgent: agent,
+            args: { purpose: plainDerivePurpose(parsed.task), task: parsed.task },
+            plain: true,
+            mode: parsed.mode,
+            quote: parsed.quote,
+            attachments,
+            via: 'command',
+            stateDirectory,
+            purposeStore,
+            intentStore,
+            mergeHealthStore,
+            autoResolveStore,
+            activeGeminiWrites: [...activeGeminiWrites.values()],
+            conductor,
+            aliases,
+            workspaces,
+            sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+          });
+        } catch (error) {
+          result = { status: 'failed', error: errorText(error) };
+        }
+        const cmdResult = formatDeriveCommandResult(result, {
+          mode: parsed.mode,
+          attachmentCount: attachments.length,
+          hasQuote: Boolean(parsed.quote),
+        });
+        if (cmdResult.kind === 'success') {
+          ctx.logger?.info?.(`[codex-conductor] 会话 ${from} 通过 /derive 派生了会话 ${result.session_id}（${result.title}，mode=${parsed.mode}，attachments=${attachments.length}）。`);
+        } else {
+          ctx.logger?.warn?.(`[codex-conductor] 会话 ${from} 的 /derive 没有执行：${result?.error ?? result?.status}`);
+        }
+        return cmdResult;
+      },
+    };
+    let dispose;
+    try {
+      dispose = commands.register(baseDef);
+    } catch (error) {
+      if (!isDuplicate(error, baseDef.name)) {
+        ctx.logger?.warn?.(`[codex-conductor] 注册 /${baseDef.name} 命令失败：${errorText(error)}`);
+        return;
+      }
+      ctx.logger?.warn?.(`[codex-conductor] /${baseDef.name} 已被其他插件占用，改注册 /codex-derive。`);
+      try {
+        dispose = commands.register({ ...baseDef, name: 'codex-derive' });
+      } catch (fallbackError) {
+        ctx.logger?.warn?.(`[codex-conductor] 注册 /codex-derive 命令失败：${errorText(fallbackError)}`);
+        return;
+      }
+    }
+    if (typeof dispose === 'function') {
+      if (typeof scope?.effect === 'function') scope.effect(() => dispose);
+      else if (typeof ctx.effect === 'function') ctx.effect(() => dispose);
+    }
+  };
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['commands'], (scope) => registerDeriveSlashCommand(scope.get('commands'), scope));
+  } else {
+    registerDeriveSlashCommand(ctx.get?.('commands'), ctx);
+  }
+
+  // 一句话另开对话（及带引用/带图回落到普通消息层的 /derive）：插件不经原会话的规划器、不等这一轮结束，直接按原话派生同项目新对话。
   // 这是“本插件不移除用户消息”的唯一例外：只消费这一条真人下的命令。派生成功后才把它移出原会话队列；原会话空闲时宿主已经认领了它，
   // 就在这一步把它拿掉，回合不调用模型就结束。派生失败或会话已交接时原消息不动，它进入模型时附上原因。同一条消息只处理一次。
   const plainDerives = store.plainDerives ??= new Map();
@@ -15198,14 +15310,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function startPlainDerive(agent, message) {
     const known = typeof message?.id === 'string' && plainDerives.get(message.id);
     if (known || !agent?.id) return known || undefined;
-    const task = plainDeriveTask(message);
-    if (!task) return;
+    const parsed = plainDeriveTask(message);
+    if (!parsed) return;
     if (plainDerives.size >= 500) plainDerives.delete(plainDerives.keys().next().value);
     const outcome = (async () => {
       const successor = await handoverBlocker(ctx, aliases, agent.id, handoverDeps);
       if (successor) return { status: 'refused', error: `本会话已交接给会话 ${successor}，是只读旧会话，请到会话 ${successor} 里再发` };
       return await deriveSession({
-        ctx, from: agent.id, parentAgent: agent, args: { purpose: plainDerivePurpose(task), task }, plain: true,
+        ctx, from: agent.id, parentAgent: agent, args: { purpose: plainDerivePurpose(parsed.task), task: parsed.task }, plain: true,
+        mode: parsed.mode, quote: parsed.quote, attachments: parsed.attachments, via: parsed.via,
         stateDirectory, purposeStore, intentStore, mergeHealthStore, autoResolveStore,
         activeGeminiWrites: [...activeGeminiWrites.values()], conductor, aliases, workspaces,
         sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
@@ -15235,7 +15348,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   });
   // 宿主在回合第一步没有消息时直接结束回合，不看 inbox；等派生那几秒里排进来的消息没人叫醒。
   // 被整步拿掉的会话转空闲后，inbox 里还有用户消息或允许自动开轮的任务通知就接着处理（用户停止前任务的通知照旧不开轮）。
-  const plainDeriveWakes = new Set();
+  const plainDeriveWakes = store.plainDeriveWakes ??= new Set();
   function wakeAfterPlainDerive(agent) {
     if (!plainDeriveWakes.delete(agent?.id) || agent.status !== 'idle' || ctx.get?.('agents')?.get?.(agent.id) !== agent) return;
     const waiting = [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])].some((m) =>
@@ -15259,7 +15372,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     plainDeriveLateNotes.add(outcome);
     void outcome.then((result) => {
       if (plainDerived(result)) return;
-      const words = message.content.map((c) => c.text).join('\n');
+      const words = message.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n');
       const text = `[codex-conductor] 用户发的“另开对话”最终没有执行：${result?.error ?? '原因未知'}。请把原因告诉用户。用户原话：${words}`;
       try { (ctx.get?.('agents')?.get?.(agent.id) ?? agent).inject?.({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: `plugin:${name}` } }); }
       catch (error) { ctx.logger?.warn?.(`[codex-conductor] 会话 ${agent.id} 写入另开对话失败说明失败：${errorText(error)}`); }
