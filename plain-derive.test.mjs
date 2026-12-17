@@ -21,7 +21,7 @@ const until = async (cond, ms = 5000) => {
 };
 const text = (t, source = { kind: 'user', rpcId: randomUUID() }) => ({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: t }], source });
 
-function host(t, { status = 'running', createFn, linkSuccessor = false } = {}) {
+function host(t, { status = 'running', createFn, linkSuccessor = false, gate = false, log = [], config = {} } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'conductor-plain-derive-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repoDir = path.join(root, 'repo');
@@ -35,6 +35,11 @@ function host(t, { status = 'running', createFn, linkSuccessor = false } = {}) {
   const promptCalls = [];
   const queueCalls = [];
   const warnings = [];
+  const wakes = [];
+  const injected = [];
+  // gate：create 先挂住，h.open() 放行、h.fail() 让它失败，用来模拟派生期间又进来消息。
+  let gateControl;
+  const gatePromise = gate ? new Promise((resolve, reject) => { gateControl = { resolve, reject }; }) : undefined;
   const inbox = { nextTurn: [], nextStep: [], get hasPending() { return this.nextTurn.length > 0 || this.nextStep.length > 0; } };
   const parent = {
     id: PARENT,
@@ -47,10 +52,13 @@ function host(t, { status = 'running', createFn, linkSuccessor = false } = {}) {
         { type: 'session', cwd: repoDir, agentPreset: 'planner-pro' },
         { type: 'session/title', time: Date.now() - 9000, data: { title: '原对话核心重构' } },
         { type: 'user/message', time: Date.now() - 8000, data: { id: 'u-0', source: { kind: 'user' }, content: [{ type: 'text', text: '先重构连接池。' }] } },
+        ...log,
       ],
     },
     followup(message) { inbox.nextTurn.push(message); bus.emit('agent/inbox/inserted', { agent: parent, message }); },
     steer(message) { inbox.nextStep.push(message); bus.emit('agent/inbox/inserted', { agent: parent, message }); },
+    inject(message) { injected.push(message); inbox.nextStep.push(message); },
+    wakeDriver() { wakes.push(inbox.nextTurn.map((m) => m.id)); },
   };
   const agents = new Map([[PARENT, parent]]);
   const wsSessionIds = [PARENT];
@@ -59,6 +67,7 @@ function host(t, { status = 'running', createFn, linkSuccessor = false } = {}) {
     resolveAgent: async (id) => (agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }),
     create: async (request) => {
       createCalls.push(request);
+      if (gatePromise) await gatePromise;
       if (createFn) return await createFn(request);
       const id = `session-22222222-2222-2222-2222-2222222222${String(++seq).padStart(2, '0')}`;
       agents.set(id, { id, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, session: { id, header: { cwd: request.cwd, agentPreset: request.agentPreset }, log: [] } });
@@ -95,11 +104,11 @@ function host(t, { status = 'running', createFn, linkSuccessor = false } = {}) {
     tools: { register() {}, guard() {}, get: () => undefined },
     logger: { info() {}, warn: (w) => warnings.push(w), error() {} },
   };
-  apply(ctx, { workspaces: [repoDir], stateDir, autoResume: { enabled: false } }, async () => ({ total: 0, next_offset: null, jobs: [] }));
+  apply(ctx, { workspaces: [repoDir], stateDir, autoResume: { enabled: false }, ...config }, async () => ({ total: 0, next_offset: null, jobs: [] }));
   // 宿主的 waterfall：先注册的中间件在外层，最内层给出默认决定（认领的消息加一条运行时上下文）。
-  const preStep = (messages, { step = 1 } = {}) => {
+  const preStep = (messages, { step = 1, signal } = {}) => {
     const runtime = { id: `rc-${randomUUID()}`, role: 'user', content: [{ type: 'text', text: 'runtime context' }], source: { kind: 'runtime-context', form: 'snapshot' } };
-    const payload = { agent: parent, turn: 1, step, messages };
+    const payload = { agent: parent, turn: 1, step, messages, signal };
     const run = (i) => (i < preSteps.length ? preSteps[i](payload, () => run(i + 1)) : Promise.resolve({ kind: 'enter', messages: [...messages, runtime] }));
     return run(0);
   };
@@ -110,7 +119,10 @@ function host(t, { status = 'running', createFn, linkSuccessor = false } = {}) {
       if (i >= 0) list.splice(i, 1);
     }
   };
-  return { parent, inbox, agents, stateDir, repoDir, createCalls, promptCalls, queueCalls, warnings, wsSessionIds, preStep, claim };
+  // 宿主回合结束后转空闲并发出 agent/status。
+  const idle = () => { parent.status = 'idle'; bus.emit('agent/status', { agent: parent, status: 'idle' }); };
+  return { parent, inbox, agents, stateDir, repoDir, createCalls, promptCalls, queueCalls, warnings, wsSessionIds, preStep, claim, wakes, injected, idle,
+    open: () => gateControl.resolve(), fail: (error) => gateControl.reject(error) };
 }
 
 test('trigger parser accepts spoken variants and keeps the new purpose verbatim', () => {
@@ -125,8 +137,16 @@ test('trigger parser accepts spoken variants and keeps the new purpose verbatim'
     ['  \n另开对话、补单测。  ', '补单测。'],
     ['　另开对话　补单测', '补单测'],
     ['另开对话，第一行\n第二行', '第一行\n第二行'],
+    ['另开对话（把材料整理成时间线）', '把材料整理成时间线'],
+    ['另开对话(补单测)', '补单测'],
+    ['另开对话<补单测>', '补单测'],
+    ['另开对话，<补单测>', '补单测'],
+    ['另开对话【补单测】', '补单测'],
+    ['另开对话《补单测》', '补单测'],
+    ['另开对话：（补单测）', '补单测'],
+    ['另开对话，补单测（覆盖超时）', '补单测（覆盖超时）'],
   ]) assert.equal(parsePlainDeriveTrigger(input), expected, input);
-  for (const input of ['另开对话', '另开对话。', '  另开对话，  ', '帮我另开对话，补单测', '我想另开一个对话做单测', '另开对话框里加个确认按钮', '另开一个对话框', '另开对话补单测', '另开对话的功能好像有bug，你看下', '另开对话会不会把上下文丢了？', '另开对话吗？', '另开对话还是继续在这里做？', '另开对话这个功能做完了没有', '另开对话？会不会把上下文丢了', '另开对话?还是继续', '', undefined]) {
+  for (const input of ['另开对话', '另开对话。', '  另开对话，  ', '帮我另开对话，补单测', '我想另开一个对话做单测', '另开对话框里加个确认按钮', '另开一个对话框', '另开对话补单测', '另开对话的功能好像有bug，你看下', '另开对话会不会把上下文丢了？', '另开对话吗？', '另开对话还是继续在这里做？', '另开对话这个功能做完了没有', '另开对话？会不会把上下文丢了', '另开对话?还是继续', '另开对话（）', '另开对话<>', '', undefined]) {
     assert.equal(parsePlainDeriveTrigger(input), null, String(input));
   }
   assert.equal(plainDerivePurpose('一二三四五六七八九十\n一二三四五六七八九十'), '一二三四五六七八九十 一二三四五六七');
@@ -272,4 +292,103 @@ test('non-human sources and messages with attachments never trigger and stay unt
   assert.equal(h.createCalls.length, 0);
   assert.deepEqual(h.queueCalls, []);
   assert.deepEqual(h.inbox.nextTurn, cases);
+});
+
+const notice = (job = 'bg-7') => ({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: `background job ${job} (codex: Codex J7) finished [status: completed]. Output:\nok` }],
+  source: { kind: 'tool-jobs', form: 'notice' } });
+
+test('counterexample 1: idle session, a message queued while the step waits for the derive is processed once the session is idle', async (t) => {
+  for (const [label, makeLate] of [['user message', () => text('顺便看下日志')], ['job notice', () => notice()]]) {
+    await t.test(label, async (t) => {
+      const h = host(t, { status: 'idle', gate: true });
+      const trigger = text('另开对话，整理发布说明');
+      h.parent.followup(trigger);
+      // 宿主空闲时立即开回合并认领这条消息。
+      h.claim(trigger);
+      h.parent.status = 'running';
+      const decision = h.preStep([trigger]);
+      await until(() => h.createCalls.length === 1);
+      // 等派生的这几秒里又来一条：会话在跑，宿主只排队不叫醒。
+      const late = makeLate();
+      h.parent.followup(late);
+      h.open();
+      assert.deepEqual(await decision, { kind: 'enter', messages: [] });
+      // 第一步为空，宿主直接结束回合转空闲，不再看 inbox。
+      h.idle();
+      assert.deepEqual(h.wakes, [[late.id]], 'the queued message must start the next turn');
+    });
+  }
+});
+
+test('counterexample 2: busy session, a message queued behind the trigger is processed when the next turn only claimed the trigger', async (t) => {
+  const h = host(t, { status: 'running', gate: true });
+  const trigger = text('另开对话，整理发布说明');
+  const later = text('连接池继续按原计划改');
+  h.parent.followup(trigger);
+  h.parent.followup(later);
+  await until(() => h.createCalls.length === 1);
+  // 当前回合在派生完成前结束，下一回合只认领队首的触发消息。
+  h.claim(trigger);
+  const decision = h.preStep([trigger]);
+  h.open();
+  assert.deepEqual(await decision, { kind: 'enter', messages: [] });
+  h.idle();
+  assert.deepEqual(h.inbox.nextTurn.map((m) => m.id), [later.id]);
+  assert.deepEqual(h.wakes, [[later.id]]);
+});
+
+test('after the user stopped, a cleared step does not wake the session for a notice of a job started before the stop', async (t) => {
+  const stoppedAt = Date.now() - 5000;
+  const h = host(t, { status: 'idle', gate: true, log: [
+    { type: 'turn/start', time: stoppedAt - 1000, data: { turn: 1 } },
+    { type: 'turn/end', time: stoppedAt, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+  ] });
+  const trigger = text('另开对话，整理发布说明');
+  h.parent.followup(trigger);
+  h.claim(trigger);
+  h.parent.status = 'running';
+  const decision = h.preStep([trigger]);
+  await until(() => h.createCalls.length === 1);
+  h.parent.followup(notice());
+  h.open();
+  assert.deepEqual(await decision, { kind: 'enter', messages: [] });
+  h.idle();
+  assert.deepEqual(h.wakes, [], 'a pre-stop job notice must not open a turn');
+});
+
+test('the step waits for the derive only up to plainDeriveWaitSeconds; the message then enters once and is never derived twice', async (t) => {
+  const h = host(t, { status: 'running', gate: true, config: { plainDeriveWaitSeconds: 1 } });
+  const trigger = text('另开对话，整理发布说明');
+  h.parent.followup(trigger);
+  h.claim(trigger);
+  const started = Date.now();
+  const decision = await h.preStep([trigger]);
+  assert.ok(Date.now() - started < 4000, 'bounded wait');
+  assert.equal(decision.messages[0], trigger, 'the original message enters unchanged');
+  assert.match(decision.messages.at(-1).content[0].text, /后台另开新对话.*不要用 codex_derive_session 重复另开/);
+  h.parent.steer(trigger);
+  await h.preStep([trigger]).catch(() => {});
+  assert.equal(h.createCalls.length, 1, 'never derived twice');
+  // 后来派生失败：给原会话留一条带原话的说明，不叫醒模型。
+  h.fail(new Error('quota exceeded'));
+  await until(() => h.injected.length === 1);
+  assert.match(h.injected[0].content[0].text, /最终没有执行.*quota exceeded.*用户原话：另开对话，整理发布说明/);
+  assert.deepEqual(h.wakes, []);
+});
+
+test('a user stop while the step waits releases the step at once', async (t) => {
+  const h = host(t, { status: 'running', gate: true });
+  const trigger = text('另开对话，整理发布说明');
+  h.parent.followup(trigger);
+  h.claim(trigger);
+  const stop = new AbortController();
+  const decision = h.preStep([trigger], { signal: stop.signal });
+  await until(() => h.createCalls.length === 1);
+  stop.abort({ kind: 'user' });
+  const started = Date.now();
+  assert.equal((await decision).messages[0], trigger);
+  assert.ok(Date.now() - started < 1000);
+  h.open();
+  await until(() => h.promptCalls.length === 1);
+  assert.equal(h.createCalls.length, 1);
 });

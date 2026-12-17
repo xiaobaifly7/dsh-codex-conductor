@@ -15579,6 +15579,38 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     try { startPlainDerive(agent, message); }
     catch (error) { ctx.logger?.warn?.(`[codex-conductor] “另开对话”检查失败：${errorText(error)}`); }
   });
+  // 宿主在回合第一步没有消息时直接结束回合，不看 inbox；等派生那几秒里排进来的消息没人叫醒。
+  // 被整步拿掉的会话转空闲后，inbox 里还有用户消息或允许自动开轮的任务通知就接着处理（用户停止前任务的通知照旧不开轮）。
+  const plainDeriveWakes = new Set();
+  function wakeAfterPlainDerive(agent) {
+    if (!plainDeriveWakes.delete(agent?.id) || agent.status !== 'idle' || ctx.get?.('agents')?.get?.(agent.id) !== agent) return;
+    const waiting = [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])].some((m) =>
+      m?.source?.kind === 'tool-jobs' ? noticeAllowed(agent, m) : !String(m?.source?.kind ?? '').startsWith('plugin:'));
+    if (!waiting) return;
+    try { agent.wakeDriver(); }
+    catch (error) { ctx.logger?.warn?.(`[codex-conductor] 会话 ${agent.id} 另开对话后接着处理排队消息失败：${errorText(error)}`); }
+  }
+  // pre-step 最多等这么久；等不到时原消息照常进入模型，派生在后台接着跑，不会再派生第二次。
+  const plainDeriveWait = (outcome, signal) => new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), cfg.plainDeriveWaitSeconds * 1000);
+    const abort = () => resolve(undefined);
+    signal?.addEventListener?.('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+    outcome.then(resolve).finally(() => { clearTimeout(timer); signal?.removeEventListener?.('abort', abort); });
+  });
+  // 等不到结果的那条消息，后来派生失败时给原会话留一条说明（不叫醒模型），带上用户原话，免得用户停止时它随这一步丢掉。
+  const plainDeriveLateNotes = new WeakSet();
+  function notePlainDeriveLater(agent, message, outcome) {
+    if (plainDeriveLateNotes.has(outcome)) return;
+    plainDeriveLateNotes.add(outcome);
+    void outcome.then((result) => {
+      if (plainDerived(result)) return;
+      const words = message.content.map((c) => c.text).join('\n');
+      const text = `[codex-conductor] 用户发的“另开对话”最终没有执行：${result?.error ?? '原因未知'}。请把原因告诉用户。用户原话：${words}`;
+      try { (ctx.get?.('agents')?.get?.(agent.id) ?? agent).inject?.({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: `plugin:${name}` } }); }
+      catch (error) { ctx.logger?.warn?.(`[codex-conductor] 会话 ${agent.id} 写入另开对话失败说明失败：${errorText(error)}`); }
+    });
+  }
 
   // 宿主重开会清空内存任务表；只接回本会话已经登记、但未收到结算的 runner 作业。
   const recoverAgent = (agent) => {
@@ -15601,6 +15633,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (status !== 'idle') return;
     // 超时后仍在跑的交接摘要回合结束了：放开这个会话的工具。
     if (summarizing.get(agent?.id)?.expired) summarizing.delete(agent.id);
+    wakeAfterPlainDerive(agent);
     try { void autoHandover.observe(agent, history.observe(agent)).catch(() => {}); } catch {}
   });
   // 一跑几个小时不结束的回合等不到空闲：到了该自动交接的时候，在下一个模型步骤之前结束回合（宿主记为 blocked），
@@ -15625,21 +15658,30 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     try {
       for (const message of step.messages ?? []) {
         const outcome = startPlainDerive(step.agent, message);
-        if (outcome) pending.push([message.id, outcome]);
+        if (outcome) pending.push([message, outcome]);
       }
     } catch (error) { ctx.logger?.warn?.(`[codex-conductor] “另开对话”检查失败：${errorText(error)}`); }
     const decision = await next();
     if (!pending.length || decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision;
     const consumed = new Set();
     const notes = [];
-    for (const [id, outcome] of pending) {
-      const result = await outcome;
-      if (plainDerived(result)) consumed.add(id);
+    const results = await Promise.all(pending.map(([, outcome]) => plainDeriveWait(outcome, step.signal)));
+    for (const [i, [message, outcome]] of pending.entries()) {
+      const result = results[i];
+      if (result === undefined) {
+        notePlainDeriveLater(step.agent, message, outcome);
+        notes.push(`[codex-conductor] 插件正在按用户上面这条“另开对话”在后台另开新对话，等了 ${cfg.plainDeriveWaitSeconds} 秒还没建好。` +
+          '不要用 codex_derive_session 重复另开，这条消息也不用处理；建好后新对话会出现在同一项目的对话列表里，没建成时插件会另行说明。');
+      } else if (plainDerived(result)) consumed.add(message.id);
       else notes.push(`[codex-conductor] 用户上面这条“另开对话”插件没有执行：${result?.error ?? '原因未知'}。原消息已原样保留。` +
         `请先把原因告诉用户${result?.status === 'refused' ? '' : '，需要时可按用户原话用 codex_derive_session 另开'}。`);
     }
     // 这一步认领的全是已派生的“另开对话”：整步拿掉，宿主不为它调用模型。
-    if (consumed.size === step.messages.length) return { ...decision, messages: [] };
+    if (consumed.size === step.messages.length) {
+      // 回合第一步整步清空时宿主直接结束回合，不再看 inbox：转空闲后由 wakeAfterPlainDerive 接着处理期间排进来的消息。
+      if (step.step === 1) plainDeriveWakes.add(step.agent?.id);
+      return { ...decision, messages: [] };
+    }
     return { ...decision, messages: [...decision.messages.filter((m) => !consumed.has(m?.id)),
       ...notes.map((text) => ({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: `plugin:${name}` } }))] };
   });

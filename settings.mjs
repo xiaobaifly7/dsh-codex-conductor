@@ -64,6 +64,8 @@ const DEFAULTS = {
   verifyServiceTier: '',
   waitSeconds: 0,
   autoWakeBlockedInbox: true,
+  // 一句话另开对话：原会话认领到这条消息时最多等派生这么多秒，等不到就让原消息照常进入模型，派生在后台接着跑
+  plainDeriveWaitSeconds: 20,
   // codex_status 等待期间收到人类用户新消息时的唤醒策略：any（排队和插话都唤醒，排队先转插话）| steer（仅插话唤醒）| off（不唤醒）
   statusWake: 'any',
   // delaySeconds > 0：宿主启动后等这么久再续接，只补那些到时仍没有新回合的会话（让 auto-continue 先扫）；0 立即续接
@@ -163,7 +165,7 @@ function settings(config, logger) {
       ? value === null || (Number.isFinite(value) && (key === 'retries' ? Number.isInteger(value) && value >= 0
         : counts.includes(key) ? Number.isInteger(value) && value > 0 : value > 0))
       : key === 'stateDir' ? typeof value === 'string' && path.isAbsolute(value)
-      : ['agyAskPerHour', 'maxReworkRounds'].includes(key) ? Number.isSafeInteger(value) && value > 0
+      : ['agyAskPerHour', 'maxReworkRounds', 'plainDeriveWaitSeconds'].includes(key) ? Number.isSafeInteger(value) && value > 0
       : key === 'runnerMode' ? ['native', 'wsl'].includes(value)
       : key === 'plannerReads' ? ['open', 'products'].includes(value)
       : key === 'plannerFallback' ? ['off', 'observe', 'guarded'].includes(value)
