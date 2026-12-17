@@ -6736,6 +6736,75 @@ def direct_refusal_eligible(value):
     )
 
 
+REWORK_PERMIT = "rework_exhausted"
+# A finished Gemini job that is stuck without a verifiable delivery, or on the same outcome twice: the planner takes it over.
+STALL_PERMIT = "stalled"
+
+
+def rework_failure_check(value, check_id):
+    """The named check must be a finished, owned verification of this job that still reports substantive or blocked items."""
+    if not isinstance(check_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", check_id):
+        return None
+    try:
+        check = job_status(check_id)
+        context = check.get("context") or {}
+        report = check.get("structured")
+        if (check.get("status") != "completed" or check.get("report_status") != "valid" or check.get("error_kind") or
+                task_record(job_directory(check_id)).get("context") != context or
+                context.get("owner") != (value.get("context") or {}).get("owner") or
+                context.get("verification_of") != value.get("job_id") or context.get("write") is not False or
+                (context.get("routing") or {}).get("planner_verify_parent") or
+                (context.get("routing") or {}).get("refusal_permit_at") or
+                type(check.get("finished_at")) not in (int, float) or
+                type(value.get("finished_at")) not in (int, float) or not value["finished_at"] < check["finished_at"] or
+                not valid_report(report)):
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    failed = report.get("blockers") or any(
+        row["status"] == "blocked" or (row["status"] == "not_met" and row.get("severity") != "minor")
+        for row in report["criteria"])
+    return check if failed else None
+
+
+def direct_rework_eligible(value, check_id):
+    context = value.get("context") or {}
+    routing = context.get("routing") or {}
+    return bool(
+        context.get("owner") and not context.get("verification_of") and
+        value.get("error_kind") != "model_refused" and
+        (value.get("task_options") or {}).get("engine") == "gemini" and
+        not routing.get("planner_parent_job_id") and not context.get("planner_parent_job_id") and
+        value.get("status") in ("completed", "failed") and
+        value.get("verification_status") in ("unreviewed", "needs_changes") and
+        rework_failure_check(value, check_id)
+    )
+
+
+def direct_stall_eligible(value):
+    context = value.get("context") or {}
+    routing = context.get("routing") or {}
+    report = value.get("structured")
+    unmet = (not valid_report(report) or report.get("blockers") or
+             any(row["status"] != "met" for row in report["criteria"]))
+    return bool(
+        context.get("owner") and not context.get("verification_of") and
+        value.get("error_kind") != "model_refused" and
+        (value.get("task_options") or {}).get("engine") == "gemini" and
+        not routing.get("planner_parent_job_id") and not context.get("planner_parent_job_id") and
+        value.get("status") in ("completed", "failed") and
+        value.get("verification_status") in ("unreviewed", "needs_changes") and unmet
+    )
+
+
+def permit_eligible(value, permit):
+    if permit.get("kind") == REWORK_PERMIT:
+        return direct_rework_eligible(value, permit.get("verification_id"))
+    if permit.get("kind") == STALL_PERMIT:
+        return direct_stall_eligible(value)
+    return direct_refusal_eligible(value)
+
+
 def read_refusal_permit(job_dir, value):
     permit_path = job_dir / "refusal-permit.json"
     try:
@@ -6752,15 +6821,29 @@ def read_refusal_permit(job_dir, value):
             return None
         if record.get("snapshot") != refusal_snapshot(value):
             return None
+        # The kind follows the job itself: a refused job only carries a refusal permit, any other job only a direct (rework or stall) permit.
+        kind = record.get("kind")
+        if kind is None:
+            valid = value.get("error_kind") == "model_refused"
+        else:
+            valid = (kind in (REWORK_PERMIT, STALL_PERMIT) and value.get("error_kind") != "model_refused" and
+                     (kind == REWORK_PERMIT) == isinstance(record.get("verification_id"), str))
+        if not valid:
+            return None
     except (OSError, ValueError, TypeError, KeyError):
         return None
-    return {
+    permit = {
         "job_id": record["job_id"],
         "owner": record["owner"],
         "session": record["session"],
         "issued_ms": record["issued_ms"],
         "snapshot": record["snapshot"],
     }
+    if kind:
+        permit["kind"] = kind
+    if kind == REWORK_PERMIT:
+        permit["verification_id"] = record["verification_id"]
+    return permit
 
 
 def issue_refusal_permit(job_id, payload):
@@ -6774,7 +6857,15 @@ def issue_refusal_permit(job_id, payload):
         value = job_status(job_id)
         context = value.get("context") or {}
         owner = context.get("owner")
-        if (not direct_refusal_eligible(value) or value.get("verification_status") not in ("unreviewed", "needs_changes") or
+        kind = payload.get("kind")
+        check_id = payload.get("verification_id")
+        if kind == REWORK_PERMIT:
+            eligible = direct_rework_eligible(value, check_id) and latest_plain_verification(value) == check_id
+        elif kind == STALL_PERMIT:
+            eligible = check_id is None and direct_stall_eligible(value)
+        else:
+            eligible = kind is None and check_id is None and direct_refusal_eligible(value)
+        if (not eligible or value.get("verification_status") not in ("unreviewed", "needs_changes") or
                 (job_dir / "planner-child.json").exists() or not owner or
                 payload.get("owner") != owner or payload.get("session") != owner):
             raise ValueError("job is not eligible for a refusal permit")
@@ -6797,12 +6888,26 @@ def issue_refusal_permit(job_id, payload):
             "issued_ms": issued_ms,
             "snapshot": refusal_snapshot(value),
         }
+        if kind == REWORK_PERMIT:
+            record.update(kind=kind, verification_id=check_id)
+        elif kind == STALL_PERMIT:
+            record["kind"] = kind
         tmp = job_dir / "refusal-permit.json.tmp"
         if first_link(tmp) or not tmp.resolve().is_relative_to(job_dir.resolve()):
             raise ValueError("refusal permit temporary file is invalid")
         tmp.write_text(json.dumps(record, ensure_ascii=False), "utf-8")
         os.replace(tmp, permit_path)
         return {"status": "completed", "permit": record, "existing": False}
+
+
+def latest_plain_verification(value):
+    """The most recently finished verification of this job that was not run under a permit."""
+    owner = (value.get("context") or {}).get("owner")
+    checks = matching_jobs(argparse.Namespace(command="list", owner=owner, verification_of=value["job_id"],
+                                             needs_attention=False, cwd=None, status=None, job_id=None))
+    finished = [c for c in checks if c.get("status") == "completed" and type(c.get("finished_at")) in (int, float) and
+                not ((c.get("context") or {}).get("routing") or c.get("context") or {}).get("refusal_permit_at")]
+    return max(finished, key=lambda c: c["finished_at"])["job_id"] if finished else None
 
 
 def check_direct_resolution(value, review, resolution):
@@ -6814,7 +6919,7 @@ def check_direct_resolution(value, review, resolution):
     issued = permit["issued_ms"]
     outcome = resolution["outcome"]
     if (resolution.get("issued_ms") != issued or
-            not direct_refusal_eligible(value) or value.get("verification_status") not in ("unreviewed", "needs_changes") or
+            not permit_eligible(value, permit) or value.get("verification_status") not in ("unreviewed", "needs_changes") or
             (job_directory(job_id) / "planner-child.json").exists() or type(issued) is not int or
             not value["finished_at"] <= issued / 1000 <= time.time() < issued / 1000 + 4 * 3600 or
             not review["notes"].strip()):
@@ -6908,6 +7013,8 @@ def check_planner_resolution(value, review, resolution):
         raise ValueError("planner review must match the original refusal")
     if resolution.get("outcome") in ("direct_delivered", "direct_exhausted", "direct_abandoned", "direct_verifier_refused"):
         return check_direct_resolution(value, review, resolution)
+    if value.get("error_kind") != "model_refused":
+        raise ValueError("only a refused job can be closed by a planner delivery")
     planner_parent(job_id, owner, "model_refused")
     reservation = job_directory(job_id) / "planner-child.json"
     outcome = resolution.get("outcome")
@@ -7113,8 +7220,8 @@ def _review_locked(job_dir, args, review):
     if not isinstance(args.reviewer, str) or not args.reviewer.strip():
         raise ValueError("reviewer must be nonempty")
     approved = resolution = None
-    if (value.get("error_kind") == "model_refused" and isinstance(review, dict) and
-            review.get("status") == "accepted_deviations"):
+    if (isinstance(review, dict) and review.get("status") == "accepted_deviations" and
+            (value.get("error_kind") == "model_refused" or "planner_resolution" in review)):
         if args.reviewer != (value.get("context") or {}).get("owner"):
             raise ValueError("refusal confirmation must come from the original session")
         check_host_grant("review", review)
@@ -7243,6 +7350,12 @@ def enriched_status(job_id, job_dir, value, record=None):
     result["blocking"] = blocking_summary(result)
     if result.get("scope_paths"):
         result["out_of_scope"] = out_of_scope_paths(result)
+    # Read after out_of_scope: the permit snapshot was taken over the complete status.
+    if result.get("error_kind") != "model_refused" and (job_dir / "refusal-permit.json").exists():
+        permit = read_refusal_permit(job_dir, result)
+        if permit:
+            result["direct_rework_eligible"] = permit_eligible(result, permit)
+            result["refusal_permit"] = permit
     keys = ("phase", "attempt", "last_error_kind", "retry_at")
     activity = {k: value[k] for k in keys} if all(k in value for k in keys) else runner_activity(job_dir / "events.jsonl")
     if activity["attempt"] is None:

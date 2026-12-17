@@ -9916,6 +9916,212 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
         self.assertEqual(result["verification"]["planner_resolution"]["outcome"], "direct_verifier_refused")
 
+    def rework_fixture(self, name="rw", *, engine="gemini", mark="not_met", severity="substantive", check_owner="owner-a",
+                       routing=None):
+        source = {**self.sample_context(), "write": True, **({"routing": routing} if routing else {})}
+        finished = time.time() - 600
+        job_dir = self.stored_job(name, dict(status="completed", structured=self.sample_report(),
+                                             started_at=finished - 5, finished_at=finished), engine=engine, context=source)
+        row = dict(criterion="Criterion one", status=mark, evidence="still missing",
+                   **({"severity": severity} if mark == "not_met" and severity else {}))
+        self.stored_job(f"{name}-check", dict(status="completed", structured=self.sample_report(criteria=[row]),
+                                              started_at=finished + 10, finished_at=finished + 20),
+                        context={**source, "owner": check_owner, "write": False, "verification_of": name},
+                        engine="codex", model="codex/gpt-6.3-astra")
+        return source, job_dir
+
+    def issue_rework(self, name, *, sign=True, **fields):
+        payload = {"owner": "owner-a", "session": "owner-a", "kind": "rework_exhausted", "verification_id": f"{name}-check", **fields}
+        request = self.signed_request("refusal-permit", payload) if sign else payload
+        proc = subprocess.run([sys.executable, "-B", str(RUNNER), "refusal-permit", name], input=json.dumps(request).encode(),
+                              capture_output=True, timeout=30, env=self.env)
+        return self.command_json(proc)
+
+    def test_rework_permit_requires_an_open_gemini_job_whose_latest_check_failed(self):
+        _, job_dir = self.rework_fixture()
+        self.assertEqual(self.issue_rework("rw", sign=False).get("status"), "failed")
+        for forged in (dict(owner="owner-b", session="owner-b"), dict(verification_id="missing"), dict(kind=None),
+                       dict(kind="other")):
+            with self.subTest(forged=forged):
+                self.assertEqual(self.issue_rework("rw", **forged).get("status"), "failed")
+                self.assertFalse((job_dir / "refusal-permit.json").exists())
+        issued = self.issue_rework("rw")
+        self.assertEqual(issued.get("status"), "completed", issued)
+        permit = issued["permit"]
+        self.assertEqual((permit["kind"], permit["verification_id"], permit["owner"]), ("rework_exhausted", "rw-check", "owner-a"))
+        job = self.control("status", "rw")
+        self.assertIs(job["direct_rework_eligible"], True)
+        self.assertEqual(job["refusal_permit"], permit)
+        self.assertEqual(self.issue_rework("rw")["permit"]["issued_ms"], permit["issued_ms"], "reissue must not extend")
+
+        self.rework_fixture("rw-blocked", mark="blocked")
+        self.assertEqual(self.issue_rework("rw-blocked").get("status"), "completed")
+        rejected = (("rw-codex", dict(engine="codex")), ("rw-pass", dict(mark="met")), ("rw-minor", dict(severity="minor")),
+                    ("rw-foreign", dict(check_owner="owner-b")),
+                    ("rw-child", dict(routing={"planner_parent_job_id": "rw", "planner_reason": "no_product"})))
+        for name, fields in rejected:
+            with self.subTest(rejected=name):
+                _, other = self.rework_fixture(name, **fields)
+                self.assertEqual(self.issue_rework(name).get("status"), "failed")
+                self.assertFalse((other / "refusal-permit.json").exists())
+        # 已被后来的通过核验覆盖的旧核验不能拿来签发。
+        source, stale = self.rework_fixture("rw-stale")
+        self.stored_job("rw-stale-later", dict(status="completed", structured=self.sample_report(),
+                                               started_at=time.time() - 60, finished_at=time.time() - 50),
+                        context={**source, "write": False, "verification_of": "rw-stale"},
+                        engine="codex", model="codex/gpt-6.3-astra")
+        self.assertEqual(self.issue_rework("rw-stale").get("status"), "failed")
+        self.assertEqual(self.issue_rework("rw-stale", verification_id="rw-stale-later").get("status"), "failed")
+        # 核验单本身不能签发。
+        self.assertEqual(self.issue_rework("rw-check", verification_id="rw-check").get("status"), "failed")
+
+    def test_rework_permit_closeout_is_bound_to_the_runner_credential(self):
+        import codex_runner as runner
+
+        source, job_dir = self.rework_fixture()
+        issued = self.issue_rework("rw")["permit"]
+        cred_path = job_dir / "refusal-permit.json"
+        cred = json.loads(cred_path.read_text("utf-8"))
+        cred["issued_ms"] -= 30000  # 签发后过了 30 秒
+        cred_path.write_text(json.dumps(cred), "utf-8")
+        issued_ms = cred["issued_ms"]
+        job = self.control("status", "rw")
+        snapshot = runner.refusal_snapshot(job)
+        self.assertEqual(issued["snapshot"], snapshot)
+        resolution = dict(job_id="rw", snapshot=snapshot, outcome="direct_delivered", issued_ms=issued_ms)
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="DeepSeek 接手修完")
+        review["criteria"][0]["evidence"] = "checked"
+
+        def submit(reviewer="owner-a"):
+            return self.submit_review("rw", self.signed_request("review", review), reviewer)
+
+        def add_check(name, at, mark="met", **context):
+            report = self.sample_report(criteria=[dict(criterion="Criterion one", status=mark, evidence="checked",
+                                                       **({"severity": "substantive"} if mark == "not_met" else {}))])
+            self.stored_job(name, dict(status="completed", structured=report, started_at=issued_ms / 1000 + at,
+                                       finished_at=issued_ms / 1000 + at + 0.5),
+                            context={**source, "write": False, "verification_of": "rw",
+                                     "routing": {"refusal_permit_at": issued_ms}, **context},
+                            engine="codex", model="codex/gpt-6.3-astra")
+            resolution["verification_ids"] = [name]
+
+        # 签发前已有的不合格核验不算直接交付的核验。
+        resolution["verification_ids"] = ["rw-check"]
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        add_check("early", -10)
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        add_check("foreign", 1, owner="owner-b")
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        add_check("good", 2)
+        self.assertEqual(self.submit_review("rw", review, "owner-a").get("error_kind"), "bad_arguments", "unsigned")
+        self.assertEqual(submit("owner-b").get("error_kind"), "bad_arguments", "other session")
+        resolution["issued_ms"] = issued_ms + 60000
+        self.assertEqual(submit().get("error_kind"), "bad_arguments", "forged issue time")
+        resolution["issued_ms"] = issued_ms
+        resolution["outcome"] = "delivered"
+        self.assertEqual(submit().get("error_kind"), "bad_arguments", "planner delivery needs a refusal")
+        resolution["outcome"] = "direct_delivered"
+        cred_path.write_text(json.dumps({k: v for k, v in cred.items() if k not in ("kind", "verification_id")}), "utf-8")
+        self.assertNotIn("refusal_permit", self.control("status", "rw"), "a refusal credential does not fit a completed job")
+        self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        cred_path.write_text(json.dumps({**cred, "issued_ms": int(time.time() * 1000) - 4 * 3600_000 - 1000}), "utf-8")
+        self.assertEqual(submit().get("error_kind"), "bad_arguments", "expired credential")
+        cred_path.write_text(json.dumps(cred), "utf-8")
+        result = submit()
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+        self.assertEqual(result["verification"]["planner_resolution"], resolution)
+        self.assertEqual(submit().get("error_kind"), "bad_arguments", "closed job cannot be closed again")
+
+    def test_rework_permit_exhaustion_and_abandonment_close_without_owner_confirmation(self):
+        source, job_dir = self.rework_fixture()
+        self.issue_rework("rw")
+        cred_path = job_dir / "refusal-permit.json"
+        cred = json.loads(cred_path.read_text("utf-8"))
+        cred["issued_ms"] -= 30000
+        cred_path.write_text(json.dumps(cred), "utf-8")
+        import codex_runner as runner
+        snapshot = runner.refusal_snapshot(self.control("status", "rw"))
+        resolution = dict(job_id="rw", snapshot=snapshot, outcome="direct_abandoned", issued_ms=cred["issued_ms"], reason="文件被锁")
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="放弃：文件被锁",
+                                    criteria=[dict(index=1, status="blocked", evidence="文件被锁", accepted="未修成")])
+        result = self.submit_review("rw", self.signed_request("review", review), "owner-a")
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+        self.assertEqual(result["verification"]["planner_resolution"]["outcome"], "direct_abandoned")
+
+        source, job_dir = self.rework_fixture("rw2")
+        self.issue_rework("rw2")
+        cred_path = job_dir / "refusal-permit.json"
+        cred = json.loads(cred_path.read_text("utf-8"))
+        cred["issued_ms"] -= 30000
+        cred_path.write_text(json.dumps(cred), "utf-8")
+        issued_ms = cred["issued_ms"]
+        for i, name in enumerate(("rw2-a", "rw2-b")):
+            report = self.sample_report(criteria=[dict(criterion="Criterion one", status="not_met", severity="substantive",
+                                                       evidence="checked")])
+            self.stored_job(name, dict(status="completed", structured=report, started_at=issued_ms / 1000 + 2 * i + 1,
+                                       finished_at=issued_ms / 1000 + 2 * i + 1.5),
+                            context={**source, "write": False, "verification_of": "rw2", "routing": {"refusal_permit_at": issued_ms}},
+                            engine="codex", model="codex/gpt-6.3-astra")
+        snapshot = runner.refusal_snapshot(self.control("status", "rw2"))
+        resolution = dict(job_id="rw2", snapshot=snapshot, outcome="direct_exhausted", issued_ms=issued_ms,
+                          verification_ids=["rw2-a", "rw2-b"], max_rework=2)
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="返工满额后未修成",
+                                    criteria=[dict(index=1, status="not_met", evidence="checked", accepted="仍未修成")])
+        self.assertEqual(self.submit_review("rw2", self.signed_request("review", review), "owner-a").get("error_kind"),
+                         "bad_arguments", "limit not yet exceeded")
+        resolution["max_rework"] = 1
+        result = self.submit_review("rw2", self.signed_request("review", review), "owner-a")
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+
+    def test_stall_permit_requires_an_open_gemini_job_with_unmet_items(self):
+        import codex_runner as runner
+
+        def stuck(name, *, engine="gemini", mark="blocked", **result):
+            finished = time.time() - 600
+            report = self.sample_report(criteria=[dict(criterion="Criterion one", status=mark, evidence="no source")])
+            return self.stored_job(name, {"status": "completed", "structured": report, "started_at": finished - 5,
+                                          "finished_at": finished, **result}, engine=engine, context=self.sample_context())
+
+        def issue(name, **fields):
+            payload = self.signed_request("refusal-permit", {"owner": "owner-a", "session": "owner-a", "kind": "stalled", **fields})
+            proc = subprocess.run([sys.executable, "-B", str(RUNNER), "refusal-permit", name], input=json.dumps(payload).encode(),
+                                  capture_output=True, timeout=30, env=self.env)
+            return self.command_json(proc)
+
+        job_dir = stuck("st")
+        self.assertEqual(issue("st", verification_id="st").get("status"), "failed", "a stall permit is not bound to a check")
+        self.assertEqual(issue("st", owner="owner-b", session="owner-b").get("status"), "failed")
+        issued = issue("st")
+        self.assertEqual(issued.get("status"), "completed", issued)
+        self.assertEqual(issued["permit"]["kind"], "stalled")
+        self.assertNotIn("verification_id", issued["permit"])
+        job = self.control("status", "st")
+        self.assertIs(job["direct_rework_eligible"], True)
+        self.assertEqual(job["refusal_permit"], issued["permit"])
+        for name, fields in (("st-met", dict(mark="met")), ("st-codex", dict(engine="codex")),
+                             ("st-refused", dict(status="failed", error_kind="model_refused", refusal_scope="full",
+                                                 refusal={"reason": "reply", "excerpt": "无法完成"}))):
+            with self.subTest(rejected=name):
+                other = stuck(name, **fields)
+                self.assertEqual(issue(name).get("status"), "failed")
+                self.assertFalse((other / "refusal-permit.json").exists())
+        # 结案沿用同一套凭据校验：放弃需签名、属主一致、在许可时间窗内。
+        cred_path = job_dir / "refusal-permit.json"
+        cred = json.loads(cred_path.read_text("utf-8"))
+        cred["issued_ms"] -= 30000
+        cred_path.write_text(json.dumps(cred), "utf-8")
+        resolution = dict(job_id="st", snapshot=runner.refusal_snapshot(self.control("status", "st")), outcome="direct_abandoned",
+                          issued_ms=cred["issued_ms"], reason="缺原稿")
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution, notes="放弃：缺原稿",
+                                    criteria=[dict(index=1, status="blocked", evidence="缺原稿", accepted="未补成")])
+        self.assertEqual(self.submit_review("st", review, "owner-a").get("error_kind"), "bad_arguments", "unsigned")
+        resolution["issued_ms"] += 60000
+        self.assertEqual(self.submit_review("st", self.signed_request("review", review), "owner-a").get("error_kind"),
+                         "bad_arguments", "forged issue time")
+        resolution["issued_ms"] = cred["issued_ms"]
+        result = self.submit_review("st", self.signed_request("review", review), "owner-a")
+        self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+
     def test_planner_gap_closes_refusal_once_with_a_signed_blocked_review(self):
         import codex_runner as runner
 

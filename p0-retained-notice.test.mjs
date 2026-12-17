@@ -30,6 +30,7 @@ function fixture(merged) {
     saveJobSlot: row => Object.assign(slot, row), mergeSlotToTarget: async () => merged,
     reconcileJobSlots: async () => {}, retryBlockedConversationMerges: async () => {}, retryBlockedIntentMerges: async () => {},
     recycleSlotWorktree: () => assert.fail('a delivery gap must retain the original job slot'),
+    directPermitHoldsSlot: () => false,
   });
   return { slot, receipt: fields => settle({ job_id: 'J1', status: 'completed', ...fields }, {}, { deliveredInReceipt: true }) };
 }

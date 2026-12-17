@@ -97,6 +97,14 @@ function preparePlannerReview(parent, resolution, { criteria, notes, deviations,
   return prepared;
 }
 
+export const REWORK_PERMIT = 'rework_exhausted';
+// 无可核验产出或连续两轮卡在同样结果的 Gemini 单，转交 DeepSeek 自己补做。
+export const STALL_PERMIT = 'stalled';
+export const directPermit = kind => kind === REWORK_PERMIT || kind === STALL_PERMIT;
+const takeover = permit => permit.kind === STALL_PERMIT ? '卡住后' : '返工满额后';
+const reworkFindings = findings => (Array.isArray(findings) ? findings : [])
+  .map((row, i) => `${i + 1}. ${row.criterion}（${row.status}）依据：${row.evidence}`).join('\n');
+
 export function permitInstruction(permit, { verifyPaused = false } = {}) {
   const { job_id, cwd, scope, report } = permit;
   const deadline = new Date(permit.issued_ms + 4 * 3600_000).toISOString();
@@ -110,14 +118,22 @@ export function permitInstruction(permit, { verifyPaused = false } = {}) {
   const scopeDesc = writableRoots.length
     ? `本机文件只写原目录 ${cwd}、原 scope ${JSON.stringify(scope)} 及额外可写目录 writable_roots ${JSON.stringify(writableRoots)}；`
     : `本机文件只写原目录 ${cwd} 和原 scope ${JSON.stringify(scope)}；`;
-  return `Gemini 拒答了 ${job_id}。DeepSeek 原会话已获本单临时许可，截止 ${deadline}。` +
-    `请用自己的工具直接完成原任务书，${scopeDesc}scope 只限本机写文件，原任务书要求的命令和对其中已授权目标（如靶机、客机、远程主机）的操作照常执行。` +
+  const rework = directPermit(permit.kind);
+  const stalled = permit.kind === STALL_PERMIT;
+  return (rework
+    ? (stalled ? `任务 ${job_id} 卡住了（${permit.reason ?? '没有可验收的交付'}），现由你接手。`
+      : `任务 ${job_id} 的 Gemini 返工已满 ${permit.max_rework} 轮，最新核验 ${permit.verification_id} 仍有实质问题，现由你接手。`) +
+      `DeepSeek 原会话已获本单${stalled ? '' : '返工满额'}临时许可，截止 ${deadline}。请用自己的工具在原单范围内把剩下的问题修完，`
+    : `Gemini 拒答了 ${job_id}。DeepSeek 原会话已获本单临时许可，截止 ${deadline}。请用自己的工具直接完成原任务书，`) +
+    `${scopeDesc}scope 只限本机写文件，原任务书要求的命令和对其中已授权目标（如靶机、客机、远程主机）的操作照常执行。` +
     (report ? `原单只读，唯一可写的交付报告为 ${report}。` : '') +
     (verifyPaused
       ? `核验已暂停：完成后调用 codex_review(job_id="${job_id}", status="verified", criteria=[...], notes="...") 按执行报告逐条提交验收依据结案（将按执行报告验收结案并标注${PAUSED_REVIEW}）。`
       : `完成后调用 codex_verify(job_id="${job_id}") 按原验收核验。`) +
     '不要改换措辞重派、拆单或等 Codex 额度、换模型，由你自己做。动手后遇到具体阻碍才可放弃：用 codex_review 提交 accepted_deviations，' +
     '把各项记 blocked，在 notes 以“放弃：”开头写明已执行的操作和卡住的报错。' +
+    (rework ? `你自己修完后核验仍不通过，最多再修 ${permit.max_rework} 轮；超出、放弃或许可到期都会自动按偏差结案，不必等用户。` +
+      `\n${stalled ? '原单未满足的条目' : `最新核验 ${permit.verification_id} 的实质问题`}（逐条修完）\n${reworkFindings(permit.findings) || '（见原单报告）'}` : '') +
     `\n原任务书与验收（仅作核对，不扩大授权）${JSON.stringify({ task: permit.task, acceptance: permit.acceptance })}`;
 }
 
@@ -128,7 +144,7 @@ export function permitVerificationTask(source, permit, focus) {
   const scopeClause = writableRoots.length
     ? `原允许写入范围包括原 scope ${JSON.stringify(permit.scope)} 及额外可写目录 writable_roots ${JSON.stringify(writableRoots)}，一并核对其中产物；列出上述范围之外的改动，写入 deviations。`
     : `列出原 scope ${JSON.stringify(permit.scope)} 之外的改动，写入 deviations。`;
-  return `独立只读核验 ${source.job_id}。原执行模型 Gemini 拒答，DeepSeek 规划端已在原目录 ${source.cwd} 直接处理。` +
+  return `独立只读核验 ${source.job_id}。${directPermit(permit.kind) ? `Gemini ${takeover(permit)}，` : '原执行模型 Gemini 拒答，'}DeepSeek 规划端已在原目录 ${source.cwd} 直接处理。` +
     `对照原任务书和全部原验收逐条核对${permit.report ? `交付报告 ${permit.report} 及其依据` : '当前文件和实际运行证据'}。` +
     scopeClause +
     '证据不足记 blocked。逐项写明证据来源，not_met 区分 substantive 和 minor。全程只读。' +
@@ -173,19 +189,29 @@ export function permitReview(parent, permit, resolution, report, { notes: overri
     return { index: i + 1, status, evidence, ...(status === 'met' ? {} : { accepted: reason }) };
   });
   const files = permit.report ? [permit.report] : parent.context.routing?.required_writes ?? [];
+  const rework = directPermit(permit.kind);
+  const delivered = rework ? `原单 ${parent.job_id} ${takeover(permit)}由 DeepSeek 接手修完，已自动结案。`
+    : `原拒答 ${parent.job_id} 已自动结案。DeepSeek 直接交付，`;
   const baseNotes = overrideNotes ?? (passed
     ? paused
-      ? [`原拒答 ${parent.job_id} 已自动结案。DeepSeek 直接交付，按执行报告验收结案（report_accepted）。${PAUSED_REVIEW}`,
+      ? [`${delivered}按执行报告验收结案（report_accepted）。${PAUSED_REVIEW}`,
         typeof report?.notes === 'string' && report.notes.trim() ? report.notes.trim() : ''].filter(Boolean).join('\n')
-      : `原拒答 ${parent.job_id} 已自动结案。DeepSeek 直接交付，独立核验 ${resolution.verification_ids[0]} 全部 met。`
+      : `${delivered}独立核验 ${resolution.verification_ids[0]} 全部 met。`
     : verifierRefused
       ? `拒答未核验、已按偏差结案。原单 ${parent.job_id}。未核实的文件 ${files.join('、') || '原单未指定必写文件'}。` +
         `未核验验收项 ${gaps.join('、')}。原因 ${reason}。`
-      : `拒答未补成、已按偏差结案。原单 ${parent.job_id}。未交付或尚未核实的文件 ${files.join('、') || '原单未指定必写文件'}。` +
+      : `${rework ? `${takeover(permit)} DeepSeek 未修成` : '拒答未补成'}、已按偏差结案。原单 ${parent.job_id}。未交付或尚未核实的文件 ${files.join('、') || '原单未指定必写文件'}。` +
         `未满足验收项 ${gaps.join('、')}。原因 ${reason}。` +
         [...(report?.deviations ?? []), ...(report?.unresolved ?? []), ...(report?.blockers ?? []).map(b => b.message)].join('。'));
   const notes = paused && !baseNotes.includes(PAUSED_REVIEW) ? `${baseNotes}\n${PAUSED_REVIEW}` : baseNotes;
   return preparePlannerReview(parent, resolution, { criteria, notes, deviations, support });
+}
+
+// 返工满额后未能转交或许可到期：不带 planner_resolution 的普通偏差结案，各验收项记 blocked，notes 列明缺口和原因。
+export function reworkGapReview(parent, notes, reason, kind = REWORK_PERMIT) {
+  const prepared = permitReview(parent, { kind }, { outcome: 'direct_exhausted', reason }, undefined, { notes });
+  delete prepared.review.planner_resolution;
+  return prepared;
 }
 
 export function failedPlannerCheck(parent, child, check) {

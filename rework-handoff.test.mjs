@@ -1,0 +1,455 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { apply } from './index.mjs';
+
+// 返工满额自动转交 DeepSeek：满 maxReworkRounds 轮仍有实质问题时，核验回执里直接签发 rework_exhausted 许可；
+// 签发不成就写明“未能转交”并自动按偏差结案，全程不等用户发话。
+
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+const OWNER = 'session-rework-handoff-1';
+const ACCEPTANCE = ['src/a.txt 写入最终文案', 'src/b.txt 与 a.txt 一致'];
+const EARLY = 50; // 本人消息早于整条返工链（秒）
+
+// 与 runner refusal_snapshot、插件 permitSnapshot 同一投影。
+const snapshot = job => createHash('sha256').update(JSON.stringify([
+  job.job_id, job.started_at, job.finished_at, job.attempt, job.thread_id, job.conversation_id,
+  job.context?.acceptance, job.context?.must_verify, (job.structured ?? job.report)?.criteria,
+  (job.structured ?? job.report)?.deviations, job.out_of_scope ?? [],
+  job.context.owner, job.context.task, job.context.routing?.intent_id,
+  job.refusal_scope, job.refusal, job.worktree_commit, job.files_changed, (job.structured ?? job.report)?.blockers,
+])).digest('hex');
+
+function fixtureRepo(t, name) {
+  const root = mkdtempSync(path.join(tmpdir(), `rework-handoff-${name}-`));
+  t.after(() => { try { rmSync(root, { recursive: true, force: true }); } catch {} });
+  const repo = path.join(root, 'repo');
+  const stateDir = path.join(root, 'state');
+  const wtRoot = path.join(root, 'wt');
+  for (const dir of [path.join(repo, 'src'), stateDir, wtRoot]) mkdirSync(dir, { recursive: true });
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.email', 'test@local');
+  git(repo, 'config', 'user.name', 'tester');
+  writeFileSync(path.join(repo, 'src', 'a.txt'), 'a-initial\n');
+  writeFileSync(path.join(repo, 'src', 'b.txt'), 'b-initial\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'init');
+  return { root, repo, stateDir, wtRoot };
+}
+
+const report = (rows) => ({ summary: 'done', criteria: rows, files_changed: [], deviations: [], unresolved: [], blockers: [] });
+const metRows = () => ACCEPTANCE.map(criterion => ({ criterion, status: 'met', evidence: 'ok' }));
+
+function makeHarness(t, fx, { verifyPaused = false, permitResponse, maxReworkRounds, worktree, extraConfig = {} } = {}) {
+  const jobs = new Map();
+  const calls = [];
+  const tools = new Map([['update_goal', { execute: () => {} }]]);
+  const disposers = [];
+  let guard = null;
+  let seq = 0;
+  const runner = async (_cfg, argv, opts = {}) => {
+    const cmd = argv[0];
+    calls.push({ cmd, argv, stdin: opts.stdin });
+    if (cmd === 'refusal-permit') {
+      const found = jobs.get(argv[1]);
+      const payload = JSON.parse(opts.stdin || '{}');
+      opts.approval?.check?.();
+      if (permitResponse) return permitResponse(found, payload);
+      if (!found.refusal_permit) {
+        found.refusal_permit = { job_id: found.job_id, owner: payload.owner, session: payload.session,
+          issued_ms: Date.now(), snapshot: snapshot(found), kind: payload.kind, verification_id: payload.verification_id };
+        found.direct_rework_eligible = true;
+      }
+      return { status: 'completed', permit: found.refusal_permit };
+    }
+    if (cmd === 'start') {
+      const payload = JSON.parse(opts.stdin || '{}');
+      const cwdIdx = argv.indexOf('--cwd');
+      const cwd = cwdIdx >= 0 ? argv[cwdIdx + 1] : (payload.cwd || fx.repo);
+      const job_id = `20261217-02000${++seq}-v0000${seq}`;
+      const context = payload.context ?? {};
+      const job = { job_id, cwd, scope: [], scope_paths: [], sandbox: 'read-only', status: 'running', execution_status: 'running',
+        task_options: { engine: argv.includes('--engine') ? argv[argv.indexOf('--engine') + 1] : 'codex',
+          ...(argv.includes('--model') ? { model: argv[argv.indexOf('--model') + 1] } : {}) },
+        verification_status: 'unreviewed', report_status: 'valid', started_at: Date.now() / 1000 + seq * 0.01,
+        context, log_dir: `/jobs/${job_id}` };
+      jobs.set(job_id, job);
+      return { ...job };
+    }
+    if (cmd === 'status' || cmd === 'wait') {
+      const found = jobs.get(argv[1]);
+      return found ? structuredClone(found) : { status: 'failed', error_kind: 'unknown_job', job_id: argv[1] };
+    }
+    if (cmd === 'review') {
+      const found = jobs.get(argv[1]);
+      const { owner_confirmation, ...review } = JSON.parse(opts.stdin || '{}');
+      if (review.planner_resolution) {
+        assert.ok(opts.approval, 'direct resolution must carry a host approval');
+        opts.approval.check();
+      }
+      Object.assign(found, { verification_status: review.status, review_status: review.status,
+        verification: { ...review, time: Math.max(Date.now() / 1000, (found.verification?.time ?? 0) + 1) } });
+      return { ...structuredClone(found), appended: true };
+    }
+    if (cmd === 'list') {
+      const pick = name => argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined;
+      const parentOf = j => j.context?.continuation?.parent_job_id ?? j.context?.routing?.parent_job_id ?? j.parent_job_id;
+      const list = [...jobs.values()].reverse().filter(j => j.context?.owner === OWNER &&
+        (!pick('--verification-of') || j.context?.verification_of === pick('--verification-of')) &&
+        (!pick('--parent-job') || parentOf(j) === pick('--parent-job')) &&
+        (!pick('--thread-id') || j.thread_id === pick('--thread-id')) &&
+        (!pick('--status') || (j.execution_status ?? j.status) === pick('--status'))).map(j => structuredClone(j));
+      return { status: 'completed', jobs: list, total: list.length, next_offset: null, eof: true };
+    }
+    if (cmd === 'verification-version') return { status: 'completed', verification_version: 'v1' };
+    if (cmd === 'products') return { status: 'completed', owner: OWNER, paths: [] };
+    return { status: 'completed', jobs: [], total: 0, next_offset: null, eof: true };
+  };
+  const log = [{ type: 'user/message', time: EARLY * 1000,
+    data: { role: 'user', source: { kind: 'user', principal: { kind: 'owner' } }, content: [{ type: 'text', text: '修订 src 下两个文件' }] } }];
+  const exec = { agent: { id: OWNER, model: { id: 'deepseek-chat' }, session: { header: { id: OWNER, cwd: fx.repo }, log } } };
+  const ctx = {
+    tools: {
+      register: def => { tools.set(def.name, def); return () => tools.delete(def.name); },
+      get: name => tools.get(name),
+      guard: fn => { guard = fn; return () => {}; },
+    },
+    on: () => () => {},
+    effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d); return d; },
+    inject: () => () => {},
+    logger: { info: () => {}, warn: () => {} },
+    get: name => {
+      if (name === 'agents') return new Map([[OWNER, exec.agent]]);
+      if (name === 'systemPrompt') return { section: () => {} };
+      if (name === 'plannerFallbackPolicy') return { trustedTools: new Map(), authorize: async () => ({ allowed: true, version: 'p1' }) };
+      if (name === 'sessions') return new Map([[OWNER, { header: { id: OWNER, cwd: fx.repo } }]]);
+      return undefined;
+    },
+  };
+  const origSet = globalThis.setInterval;
+  const origClear = globalThis.clearInterval;
+  globalThis.setInterval = () => ({ unref: () => {} });
+  globalThis.clearInterval = () => {};
+  try {
+    apply(ctx, {
+      stateDir: fx.stateDir, workspaces: [fx.repo], plannerFallback: 'guarded', plannerReads: 'products',
+      verifyPaused, autoVerify: 'off', closeoutGuard: false, taskBriefGuard: 'off', reviewEvidenceGuard: 'off',
+      convergenceGuard: false, historicalGapReview: false, verifyEngine: 'codex', verifyModel: 'codex/gpt-6.3-astra',
+      gemini: { command: 'C:/fixture/agy.exe' },
+      ...(worktree ? { worktree } : {}),
+      ...(maxReworkRounds ? { maxReworkRounds } : {}),
+      ...extraConfig,
+    }, runner);
+  } finally {
+    globalThis.setInterval = origSet;
+    globalThis.clearInterval = origClear;
+  }
+  t.after(() => { while (disposers.length) disposers.pop()?.(); });
+  const run = (tool, args) => tools.get(tool).execute(args, exec);
+  const permitCalls = () => calls.filter(c => c.cmd === 'refusal-permit').map(c => JSON.parse(c.stdin));
+  const canWrite = file => guard({ ...exec, name: 'write', arguments: { path: file } }) === undefined;
+  return { jobs, calls, exec, run, permitCalls, canWrite, readSlots: () => {
+    const f = path.join(fx.stateDir, 'job-worktrees.json');
+    return existsSync(f) ? Object.values(JSON.parse(readFileSync(f, 'utf8')).slots) : [];
+  } };
+}
+
+// Gemini 返工链：R0 → R1 → … → R{rounds}，每一轮之前的核验都有实质 not_met；最后一单的核验 C{rounds} 也不合格。
+function seedChain(h, fx, { rounds = 3, engine = 'gemini', last = 'substantive', source = {} } = {}) {
+  let parent;
+  let job;
+  let check;
+  for (let i = 0; i <= rounds; i++) {
+    const at = 100 + 10 * i;
+    job = { job_id: `R${i}`, cwd: fx.repo, scope: ['src'], scope_paths: [path.join(fx.repo, 'src')], log_dir: `/jobs/R${i}`,
+      context: { owner: OWNER, write: true, task: '修订 src 下两个文件', acceptance: ACCEPTANCE },
+      task_options: { engine }, sandbox: 'workspace-write', status: 'completed', execution_status: 'completed',
+      report_status: 'valid', verification_status: 'unreviewed', started_at: at, finished_at: at + 1,
+      files_changed: [{ path: 'src/a.txt', change: 'modified' }], files_changed_total: 1, out_of_scope: [],
+      structured: report(metRows()), ...(parent ? { parent_job_id: parent } : {}) };
+    check = { job_id: `C${i}`, cwd: fx.repo, log_dir: `/jobs/C${i}`, status: 'completed', execution_status: 'completed',
+      report_status: 'valid', started_at: at + 2, finished_at: at + 3, verification_status: 'unreviewed',
+      task_options: { engine: 'codex', model: 'codex/gpt-6.3-astra' },
+      context: { owner: OWNER, write: false, verification_of: job.job_id, acceptance: ACCEPTANCE },
+      structured: report([{ criterion: ACCEPTANCE[0], status: 'not_met', severity: 'substantive', evidence: `第 ${i} 轮 a.txt 仍缺结尾段` },
+        { criterion: ACCEPTANCE[1], status: 'met', evidence: 'b.txt 一致' }]) };
+    if (i === rounds && last === 'blocked') check.structured.criteria[0] = { criterion: ACCEPTANCE[0], status: 'blocked', evidence: '无法打开 a.txt' };
+    h.jobs.set(job.job_id, job);
+    h.jobs.set(check.job_id, check);
+    parent = job.job_id;
+  }
+  Object.assign(job, source);
+  return { source: job, check };
+}
+
+// 让 DeepSeek 的核验单按给定结论结束（绑定许可签发时间）。
+function finishPermitCheck(h, source, verifyId, rows) {
+  const v = h.jobs.get(verifyId);
+  Object.assign(v, { status: 'completed', execution_status: 'completed', report_status: 'valid',
+    task_options: { engine: 'codex', model: 'codex/gpt-6.3-astra' },
+    started_at: source.refusal_permit.issued_ms / 1000 + 1 + Number(verifyId.at(-1)),
+    finished_at: source.refusal_permit.issued_ms / 1000 + 1.5 + Number(verifyId.at(-1)),
+    structured: report(rows) });
+  return v;
+}
+
+test('rework handoff: max rounds with substantive findings issue a permit in the verification receipt, no user message', async t => {
+  const fx = fixtureRepo(t, 'proactive');
+  const h = makeHarness(t, fx);
+  const { source, check } = seedChain(h, fx);
+  assert.equal(h.canWrite(path.join(fx.repo, 'src', 'a.txt')), false, 'planner cannot write before handoff');
+  const receipt = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.match(receipt.next, /已返工 3 轮，达到本次 3 轮上限/);
+  assert.match(receipt.next, /返工满额临时许可/);
+  assert.match(receipt.next, /第 3 轮 a\.txt 仍缺结尾段/);
+  assert.match(receipt.next, /不要改换措辞重派、拆单或等 Codex 额度、换模型/);
+  assert.match(receipt.next, /动手后遇到具体阻碍才可放弃/);
+  assert.ok(receipt.next.includes(JSON.stringify(ACCEPTANCE)), 'instruction lists the original acceptance');
+  assert.doesNotMatch(receipt.next, /用户本人决定|等用户发话|向用户汇报已返工/);
+  assert.deepEqual(h.permitCalls(), [{ owner: OWNER, session: OWNER, kind: 'rework_exhausted', verification_id: 'C3' }]);
+  assert.equal(source.verification_status, 'unreviewed');
+  assert.equal(h.canWrite(path.join(fx.repo, 'src', 'a.txt')), true, 'planner may write inside the original scope');
+  assert.equal(h.canWrite(path.join(fx.stateDir, 'refusal-permits.json')), false, 'state directory stays protected');
+  // 再次返工的入口都只交回许可说明，不再派 Gemini。
+  await assert.rejects(h.run('codex_review', { job_id: source.job_id, status: 'needs_changes',
+    criteria: ACCEPTANCE.map((_, i) => ({ index: i + 1, status: 'not_met', evidence: 'x' })) }), /返工满额临时许可/);
+  assert.equal(h.calls.filter(c => c.cmd === 'start').length, 0);
+  assert.equal(h.permitCalls().length, 1, 'existing permit is reused, not reissued');
+});
+
+test('rework handoff: blocked findings at the limit hand off as well', async t => {
+  const fx = fixtureRepo(t, 'blocked');
+  const h = makeHarness(t, fx);
+  const { check } = seedChain(h, fx, { last: 'blocked' });
+  const receipt = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.match(receipt.next, /仍有受阻项[\s\S]*返工满额临时许可[\s\S]*无法打开 a\.txt/);
+});
+
+test('rework handoff: below the limit nothing is issued and Gemini rework stays open', async t => {
+  const fx = fixtureRepo(t, 'below');
+  const h = makeHarness(t, fx);
+  const { source, check } = seedChain(h, fx, { rounds: 2 });
+  const receipt = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.doesNotMatch(receipt.next ?? '', /临时许可|未能转交/);
+  assert.equal(h.permitCalls().length, 0);
+  const reviewed = await h.run('codex_review', { job_id: source.job_id, status: 'needs_changes',
+    criteria: [{ index: 1, status: 'not_met', evidence: '仍缺结尾段' }, { index: 2, status: 'met', evidence: '一致' }] });
+  assert.equal(reviewed.verification_status, 'needs_changes');
+  assert.equal(h.permitCalls().length, 0);
+});
+
+test('rework handoff: DeepSeek fix verified met closes the original job as taken over by DeepSeek', async t => {
+  const fx = fixtureRepo(t, 'delivered');
+  const h = makeHarness(t, fx);
+  const { source, check } = seedChain(h, fx);
+  await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  writeFileSync(path.join(fx.repo, 'src', 'a.txt'), 'final with ending\n');
+  const started = await h.run('codex_verify', { job_id: source.job_id, wait_seconds: 0 });
+  const v = h.jobs.get(started.job_id);
+  assert.equal(v.context.routing.refusal_permit_at, source.refusal_permit.issued_ms);
+  assert.match(v.context.task, /Gemini 返工满额后/);
+  finishPermitCheck(h, source, started.job_id, ACCEPTANCE.map(criterion => ({ criterion, status: 'met', evidence: '已补结尾段' })));
+  await h.run('codex_status', { job_id: started.job_id, wait_seconds: 0 });
+  assert.equal(source.verification_status, 'accepted_deviations');
+  assert.equal(source.verification.planner_resolution.outcome, 'direct_delivered');
+  assert.deepEqual(source.verification.planner_resolution.verification_ids, [started.job_id]);
+  assert.match(source.verification.notes, /返工满额后由 DeepSeek 接手修完，已自动结案/);
+  assert.equal(h.canWrite(path.join(fx.repo, 'src', 'a.txt')), false, 'permit is revoked after closing');
+});
+
+test('rework handoff: with verification paused the report-based review closes the job and marks it unverified', async t => {
+  const fx = fixtureRepo(t, 'paused');
+  const h = makeHarness(t, fx, { verifyPaused: true });
+  const { source, check } = seedChain(h, fx);
+  const receipt = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.match(receipt.next, /核验已暂停[\s\S]*codex_review/);
+  const closed = await h.run('codex_review', { job_id: source.job_id, status: 'verified', notes: '补齐结尾段并自查',
+    criteria: ACCEPTANCE.map((_, i) => ({ index: i + 1, status: 'met', evidence: `第 ${i + 1} 条已核对文件内容` })) });
+  assert.equal(closed.verification_status, 'accepted_deviations');
+  assert.equal(source.verification.planner_resolution.outcome, 'direct_delivered');
+  assert.equal(source.verification.planner_resolution.report_accepted, true);
+  assert.match(source.verification.notes, /由 DeepSeek 接手修完[\s\S]*未核验（核验已暂停）/);
+});
+
+test('rework handoff: DeepSeek exceeding its own rework limit closes as a deviation without asking the user', async t => {
+  const fx = fixtureRepo(t, 'exhausted');
+  const h = makeHarness(t, fx, { maxReworkRounds: 1 });
+  const { source, check } = seedChain(h, fx, { rounds: 1 });
+  assert.match((await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 })).next, /返工满额临时许可/);
+  const failing = () => [{ criterion: ACCEPTANCE[0], status: 'not_met', severity: 'substantive', evidence: '结尾段仍缺' },
+    { criterion: ACCEPTANCE[1], status: 'met', evidence: '一致' }];
+  const first = await h.run('codex_verify', { job_id: source.job_id, wait_seconds: 0 });
+  finishPermitCheck(h, source, first.job_id, failing());
+  assert.match((await h.run('codex_status', { job_id: first.job_id, wait_seconds: 0 })).next, /第 1\/1 轮返工/);
+  const second = await h.run('codex_verify', { job_id: source.job_id, wait_seconds: 0 });
+  finishPermitCheck(h, source, second.job_id, failing());
+  const last = await h.run('codex_status', { job_id: second.job_id, wait_seconds: 0 });
+  assert.equal(source.verification_status, 'accepted_deviations');
+  assert.equal(source.verification.planner_resolution.outcome, 'direct_exhausted');
+  assert.deepEqual(source.verification.planner_resolution.verification_ids, [first.job_id, second.job_id]);
+  assert.match(source.verification.notes, /返工满额后 DeepSeek 未修成、已按偏差结案[\s\S]*结尾段仍缺/);
+  assert.doesNotMatch(last.next ?? '', /用户本人|经.*确认/);
+});
+
+test('rework handoff: abandoning needs prior action, then closes as a deviation without user confirmation', async t => {
+  const fx = fixtureRepo(t, 'abandon');
+  const h = makeHarness(t, fx);
+  const { source, check } = seedChain(h, fx);
+  await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  const abandon = () => h.run('codex_review', { job_id: source.job_id, status: 'accepted_deviations', notes: '放弃：a.txt 被外部进程锁住，写入报 EBUSY',
+    criteria: ACCEPTANCE.map((_, i) => ({ index: i + 1, status: 'blocked', evidence: '写入报 EBUSY', accepted: '无法写入' })) });
+  await assert.rejects(abandon(), /还没有执行过命令或写入，不能放弃/);
+  h.exec.agent.session.log.push({ type: 'tool/call', time: Date.now() + 5, data: { name: 'write' } });
+  const closed = await abandon();
+  assert.equal(closed.verification_status, 'accepted_deviations');
+  assert.equal(source.verification.planner_resolution.outcome, 'direct_abandoned');
+});
+
+test('rework handoff: a rejected issuance says it could not hand off and closes as a deviation', async t => {
+  const fx = fixtureRepo(t, 'rejected');
+  const h = makeHarness(t, fx, { permitResponse: () => ({ status: 'failed', error_kind: 'bad_arguments', error: 'job is not eligible for a refusal permit' }) });
+  const { source, check } = seedChain(h, fx);
+  const receipt = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.match(receipt.next, /未能转交 DeepSeek：runner 未能写入许可凭据（job is not eligible for a refusal permit）。已自动按偏差结案/);
+  assert.match(receipt.next, /第 3 轮 a\.txt 仍缺结尾段/);
+  assert.equal(source.verification_status, 'accepted_deviations');
+  assert.equal(source.verification.planner_resolution, undefined);
+  assert.ok(source.verification.criteria.every(row => row.status === 'blocked' && row.accepted));
+  assert.match(source.verification.notes, /未能转交 DeepSeek[\s\S]*第 3 轮 a\.txt 仍缺结尾段/);
+  assert.equal(h.canWrite(path.join(fx.repo, 'src', 'a.txt')), false);
+  // 结案后再返工只提示接着做别的。
+  await assert.rejects(h.run('codex_review', { job_id: source.job_id, status: 'needs_changes',
+    criteria: [{ index: 1, status: 'not_met', evidence: 'x' }, { index: 2, status: 'met', evidence: 'y' }] }), /已结案[\s\S]*接着做别的/);
+});
+
+test('rework handoff: a non-Gemini chain is not handed off but still closes as a deviation', async t => {
+  const fx = fixtureRepo(t, 'codex-engine');
+  const h = makeHarness(t, fx);
+  const { source, check } = seedChain(h, fx, { engine: 'codex' });
+  const receipt = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.match(receipt.next, /未能转交 DeepSeek：原单执行引擎是 codex，不是 Gemini。已自动按偏差结案/);
+  assert.equal(h.permitCalls().length, 0);
+  assert.equal(source.verification_status, 'accepted_deviations');
+});
+
+test('rework handoff: a per-job slot is reclaimed at the original commit and the fix is merged before reporting delivery', async t => {
+  const fx = fixtureRepo(t, 'slot');
+  const h = makeHarness(t, fx, { verifyPaused: true, worktree: { repos: [fx.repo], root: fx.wtRoot, perJob: true } });
+  const quote = '修订 src 下两个文件';
+  h.exec.agent.session.log.push({ type: 'user/message', time: EARLY * 1000 + 1,
+    data: { role: 'user', source: { kind: 'user', principal: { kind: 'owner' } }, content: [{ type: 'text', text: quote }] } });
+  await h.run('codex_intent', { action: 'open', quote, tag: '修订文件' });
+  // 第 3 轮 Gemini 返工在独立槽位里跑完、提交并并回后，槽位回池；它接替 seedChain 的 R3 成为链上最新一单。
+  const { check } = seedChain(h, fx);
+  const seeded = h.jobs.get('R3');
+  const live = await h.run('codex_run', { engine: 'gemini', task: quote, acceptance: ACCEPTANCE, intent_id: 'I1',
+    cwd: fx.repo, write: true, scope: ['src'], required_writes: ['src/a.txt'] });
+  const source = h.jobs.get(live.job_id);
+  writeFileSync(path.join(source.cwd, 'src', 'a.txt'), 'gemini round 3\n');
+  git(source.cwd, 'add', '-A');
+  git(source.cwd, 'commit', '-qm', 'round 3');
+  const commit = git(source.cwd, 'rev-parse', 'HEAD').trim();
+  h.jobs.delete('R3');
+  Object.assign(source, { ...seeded, job_id: source.job_id, cwd: source.cwd, log_dir: source.log_dir, scope_paths: [path.join(source.cwd, 'src')],
+    context: { ...seeded.context, routing: source.context.routing }, task_options: { ...source.task_options, engine: 'gemini' },
+    worktree_commit: commit, worktree_head: commit, worktree_delivery_paths: ['src/a.txt'] });
+  check.context.verification_of = source.job_id;
+  await h.run('codex_status', { job_id: source.job_id, wait_seconds: 0 });
+  assert.ok(h.readSlots().every(s => s.job_id !== source.job_id && s.status === 'idle'), `slot recycled after settle: ${JSON.stringify(h.readSlots())}`);
+
+  const receipt = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.match(receipt.next, /返工满额临时许可/);
+  const slot = h.readSlots().find(s => s.job_id === source.job_id);
+  assert.equal(slot?.status, 'in_use', 'original slot reclaimed for DeepSeek');
+  assert.equal(readFileSync(path.join(slot.path, 'src', 'a.txt'), 'utf8'), 'gemini round 3\n', 'checked out at the original commit');
+  writeFileSync(path.join(slot.path, 'src', 'a.txt'), 'deepseek final\n');
+  const closed = await h.run('codex_review', { job_id: source.job_id, status: 'verified', notes: '补齐结尾段',
+    criteria: ACCEPTANCE.map((_, i) => ({ index: i + 1, status: 'met', evidence: `第 ${i + 1} 条已核对` })) });
+  assert.equal(source.verification.planner_resolution.outcome, 'direct_delivered', closed.next);
+  assert.doesNotMatch(closed.next, /并回失败/);
+  assert.equal(git(fx.repo, 'show', 'main:src/a.txt'), 'deepseek final\n', closed.next);
+});
+
+// 无可核验产出、需返工的 Gemini 单：以前阻挡派单并要求问用户，现在转交 DeepSeek，派单照常放行。
+function stalledJob(h, fx, job_id, fields = {}) {
+  const now = Date.now() / 1000;
+  const job = { job_id, cwd: fx.repo, scope: ['src'], scope_paths: [path.join(fx.repo, 'src')], log_dir: `/jobs/${job_id}`,
+    context: { owner: OWNER, write: true, task: '修订 src 下两个文件', acceptance: ACCEPTANCE },
+    task_options: { engine: 'gemini' }, sandbox: 'workspace-write', status: 'completed', execution_status: 'completed',
+    report_status: 'valid', started_at: now + 1, finished_at: now + 2, files_changed: [], files_changed_total: 0, out_of_scope: [],
+    structured: report(ACCEPTANCE.map(criterion => ({ criterion, status: 'blocked', evidence: '找不到 a.txt 的原稿' }))),
+    verification_status: 'needs_changes', review_status: 'needs_changes',
+    verification: { status: 'needs_changes', time: now + 3,
+      criteria: ACCEPTANCE.map((_, i) => ({ index: i + 1, status: 'blocked', evidence: '没有交付' })) },
+    ...fields };
+  h.jobs.set(job_id, job);
+  return job;
+}
+
+async function newDispatch(h, fx) {
+  await h.run('codex_intent', { action: 'open', quote: '修订 src 下两个文件', tag: '修订文件' });
+  return h.run('codex_run', { engine: 'gemini', task: '另起一单：整理 docs', acceptance: ['docs 已整理'],
+    intent_id: 'I1', cwd: fx.repo, write: true, scope: ['docs'] });
+}
+
+test('no verifiable product: dispatch is no longer blocked for the user, the job is handed to DeepSeek', async t => {
+  const fx = fixtureRepo(t, 'no-product');
+  const h = makeHarness(t, fx, { extraConfig: { closeoutGuard: true } });
+  const stuck = stalledJob(h, fx, 'S1');
+  const value = await newDispatch(h, fx);
+  assert.ok(value.job_id, 'new dispatch goes ahead');
+  assert.equal(h.calls.filter(c => c.cmd === 'start').length, 1);
+  assert.match(value.next, /任务 S1 缺少可核验的交付结果[\s\S]*卡住了[\s\S]*临时许可[\s\S]*找不到 a\.txt 的原稿/);
+  assert.doesNotMatch(value.next, /ask_user_question|只能由用户决定/);
+  assert.deepEqual(h.permitCalls(), [{ owner: OWNER, session: OWNER, kind: 'stalled' }]);
+  assert.equal(stuck.refusal_permit.kind, 'stalled');
+  assert.equal(h.canWrite(path.join(fx.repo, 'src', 'a.txt')), true);
+});
+
+test('no verifiable product: an issuance failure closes the job as a deviation and still lets dispatch through', async t => {
+  const fx = fixtureRepo(t, 'no-product-fail');
+  const h = makeHarness(t, fx, { extraConfig: { closeoutGuard: true },
+    permitResponse: () => ({ status: 'failed', error_kind: 'bad_arguments', error: 'job is not eligible for a refusal permit' }) });
+  const stuck = stalledJob(h, fx, 'S1');
+  const value = await newDispatch(h, fx);
+  assert.ok(value.job_id);
+  assert.match(value.next, /未能转交 DeepSeek[\s\S]*已自动按偏差结案/);
+  assert.equal(stuck.verification_status, 'accepted_deviations');
+  assert.match(stuck.verification.notes, /卡住、已按偏差结案[\s\S]*找不到 a\.txt 的原稿/);
+});
+
+test('no verifiable product: an owner-only decision still goes to the user', async t => {
+  const fx = fixtureRepo(t, 'no-product-owner');
+  const h = makeHarness(t, fx, { extraConfig: { closeoutGuard: true } });
+  const stuck = stalledJob(h, fx, 'S1');
+  stuck.verification.criteria[0] = { ...stuck.verification.criteria[0], accepted: '需要付费账号', owner_only: 'spending' };
+  await assert.rejects(newDispatch(h, fx), /所有者专属决定[\s\S]*ask_user_question[\s\S]*S1/);
+  assert.equal(h.permitCalls().length, 0);
+  assert.equal(h.calls.filter(c => c.cmd === 'start').length, 0);
+});
+
+test('two rounds stuck on the same task_conflict: re-dispatch stays blocked and the latest round goes to DeepSeek', async t => {
+  const fx = fixtureRepo(t, 'convergence');
+  const h = makeHarness(t, fx, { extraConfig: { convergenceGuard: true } });
+  const conflict = id => ({ id, kind: 'task_conflict', message: '主仓库写入被拒', question: '换哪个目录？', resolution: '' });
+  const now = Date.now() / 1000;
+  const round = (job_id, at, extra) => stalledJob(h, fx, job_id, { thread_id: 'thread-tc', started_at: now + at, finished_at: now + at + 0.1,
+    verification_status: 'unreviewed', review_status: 'needs_attention', verification: undefined,
+    structured: { ...report(ACCEPTANCE.map(criterion => ({ criterion, status: 'blocked', evidence: '主仓库写入被拒' }))),
+      blockers: [conflict(`tc-${job_id}`)] }, ...extra });
+  round('tc-1', 1);
+  const latest = round('tc-2', 2, { context: { owner: OWNER, write: true, task: '修订 src 下两个文件', acceptance: ACCEPTANCE,
+    continuation: { parent_job_id: 'tc-1', answers: [], resolution: '' } } });
+  await assert.rejects(h.run('codex_continue', { job_id: 'tc-2', answers: [{ id: 'tc-tc-2', answer: '换个路径再试' }] }), error => {
+    assert.match(error.message, /tc-1 → tc-2[\s\S]*task_conflict[\s\S]*不要原样重派[\s\S]*卡住了（连续两轮卡在同样结果）[\s\S]*临时许可/);
+    assert.doesNotMatch(error.message, /请用户决定|codex_review 结案并/);
+    return true;
+  });
+  assert.equal(h.calls.filter(c => c.cmd === 'start').length, 0, 'identical re-dispatch stays blocked');
+  assert.deepEqual(h.permitCalls(), [{ owner: OWNER, session: OWNER, kind: 'stalled' }]);
+  assert.equal(latest.refusal_permit.kind, 'stalled');
+});
