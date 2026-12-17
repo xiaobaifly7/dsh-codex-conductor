@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.291` 清理跨热重载冻结确认快照里的前序续接轮次
+
+- 复用 `decisionBindings` 冻结候选快照时，按当前 `roundChain` 过滤已被同链续接取代的前序轮次，避免热重载升级前冻结的旧快照残留前序 Gemini 轮次、阻挡本轮唯一焦点确认。
+
 `0.9.290` 修复 Gemini 续接链归并与长会话本轮确认焦点
 
 - **修复 Gemini 续接链断开导致重复待确认候选**：`roundChain`、`chainRoot`、`pendingRework` 和 `pendingCloseout` 同步识别 Gemini 的 `conversation_id`（不再只认 Codex 的 `thread_id`），且 `decisionsFor` 保留列表行上的 `parent_job_id`，避免同一 Gemini 续接任务的上一轮和最新轮同时留在待确认候选池里互相撞名。
@@ -731,6 +735,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.291` Deduplicate superseded prior rounds in frozen confirmation snapshots across reloads
+
+- Filter superseded continuation rounds out of `binding.candidates` using `roundChain` when reusing frozen batch snapshots, preventing pre-reload snapshots that kept a prior Gemini round from blocking single-job turn focus.
 
 `0.9.290` Fix Gemini continuation chain merging and current-turn confirmation focus
 

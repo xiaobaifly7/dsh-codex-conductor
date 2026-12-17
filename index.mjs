@@ -366,13 +366,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ...(existingBinding?.identity === replyIdentity(event) && Array.isArray(existingBinding.focusJobIds) ? existingBinding.focusJobIds : []),
     ]);
     const candidates = [];
+    let rows = [];
     try {
       // 按整个会话消歧，不能用 criterionSupport 从本轮开始截取的列表。
       // list 行带有 parent_job_id，而 status 返回的 source 可能缺少该字段，合并保留以免续接链断开。
       const allOwned = (await sessionJobs(owner, signal, 0)).filter(job =>
         owns(owner, job.context?.owner) && !job.context.verification_of);
       const listedSource = allOwned.find(job => job.job_id === source.job_id);
-      const rows = allOwned.filter(job => job.job_id !== source.job_id);
+      rows = allOwned.filter(job => job.job_id !== source.job_id);
       rows.push(listedSource?.parent_job_id && !source.parent_job_id ? { ...source, parent_job_id: listedSource.parent_job_id } : source);
       rows.sort((a, b) => a.started_at - b.started_at);
       for (const job of rows) {
@@ -409,10 +410,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (binding.jobs.get(source.job_id) !== snapshot) return empty;
     // 同一条用户回复同时确认多单时，先结案一单会缩小 candidates；复用首次绑定时冻结的候选快照，
     // 既避免误将未点名的原话重新解释为唯一待确认单，又让同批后续单仍能按原候选集匹配。
+    // 若旧版热重载前的冻结快照残留了已被同链续接取代的前序轮次，按当前 roundChain 去重，避免假多单阻挡本轮唯一焦点。
     const sameBatchSubset = !refused && binding.candidateIds?.has(source.job_id) &&
       candidates.every(job => binding.candidateIds.has(job.job_id));
+    const frozenCandidates = Array.isArray(binding.candidates)
+      ? (() => {
+          const mergedById = new Map(binding.candidates.map(job => [job.job_id, job]));
+          for (const row of rows) {
+            const prev = mergedById.get(row.job_id);
+            if (prev) mergedById.set(row.job_id, {
+              ...prev,
+              ...(row.parent_job_id && !prev.parent_job_id ? { parent_job_id: row.parent_job_id } : {}),
+              ...(row.conversation_id && !prev.conversation_id ? { conversation_id: row.conversation_id } : {}),
+            });
+          }
+          const merged = [...mergedById.values()].sort((a, b) => a.started_at - b.started_at);
+          return merged.filter(job => roundChain(job, merged).latest === job);
+        })()
+      : [];
     const evalCandidates = binding.targets === ids ? candidates
-      : sameBatchSubset ? (binding.candidates ?? [])
+      : sameBatchSubset ? frozenCandidates
       : [];
     const boundFocusIds = Array.isArray(binding.focusJobIds)
       ? binding.focusJobIds.filter(id => evalCandidates.some(job => job.job_id === id))
