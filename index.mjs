@@ -11950,10 +11950,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             }
 
             // (C) merge_blocked：确认无运行任务后重试并回；若 .git 或槽位目录已缺失则走残缺槽位内容核验回收。
+            // 暂时性阻塞（ref_update_failed / conv_writer_running）且已落提交的分支不依赖工作树目录，目录被移走后仍须重试并回，避免降级成 retained 漏交付。
             if (slot.status === 'merge_blocked') {
               const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
               if (st && (st.execution_status ?? st.status) === 'running') continue;
-              if (isDotGitConfirmedMissing(slot.path, currentRawFs()) || isSlotDirConfirmedGone(slot.path, currentRawFs())) {
+              const transientMergeBlock = Boolean(slot.commit) && ['ref_update_failed', 'conv_writer_running'].includes(slot.retained_reason);
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs()) || (!transientMergeBlock && isSlotDirConfirmedGone(slot.path, currentRawFs()))) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                 if (activeVerifications.length) continue;
                 if (slot.job_id) {

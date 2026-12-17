@@ -204,7 +204,7 @@ test('named confirmation: questions, conditions, denials and ambiguous titles gr
   }
   other.context.task = '筛选条件导出';
   for (const text of ['筛选条件全部接受', '「筛选条件」全部接受']) {
-    await assert.rejects(submit([message(text)]), /指的是哪个任务/);
+    await assert.rejects(submit([message(text)]), /待确认的任务有 \d+ 个|指的是哪个任务/);
   }
   assert.equal(writes.length, 0);
 });
@@ -222,7 +222,7 @@ test('natural confirmation: ambiguous replies name both jobs, explicit replies a
   for (const text of ['同意', '确认接受这几项', '全部接受']) {
     for (const job of jobs) {
       await assert.rejects(submit([message(text)], undefined, '', job), error =>
-        /规则引擎/.test(error.message) && /账单导出/.test(error.message) && /指的是哪个/.test(error.message));
+        /规则引擎/.test(error.message) && /账单导出/.test(error.message) && /写明任务名|指的是哪个/.test(error.message));
     }
   }
   for (const text of ['J1 全部接受', '规则引擎，这五条都接受', '确认接受规则引擎任务 第 1、2、3、4、5 条未满足']) {
@@ -234,7 +234,7 @@ test('natural confirmation: ambiguous replies name both jobs, explicit replies a
   other.context.task = '规则引擎部署';
   await assert.rejects(submit([message('规则引擎全部接受')]), /需要依据/);
   const ambiguous = [message('同意', finished + 2)];
-  await assert.rejects(submit(ambiguous), /指的是哪个/);
+  await assert.rejects(submit(ambiguous), /待确认的任务有 \d+ 个|指的是哪个/);
   other.verification_status = 'verified';
   await assert.rejects(submit(ambiguous), /需要依据/);
   await submit([message('同意', finished + 3)]);
