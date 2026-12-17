@@ -243,7 +243,8 @@ test('owner closeout includes failed jobs with missing reports and marks deferre
   await assert.rejects(run(), /ask_user_question.*放弃结案.*返工.*暂缓/s);
   await submit('暂缓，先不做，也别让它们管到');
   assert.equal((await run()).job_id, 'NEXT-1');
-  assert.match((await goal()).error.message, /已暂缓.*J1.*J2/);
+  // J2 是没有待用户回答问题的失败单，已转交 DeepSeek（这里 Codex 单转交不成、按偏差结案），只有拒答单 J1 留给用户暂缓。
+  assert.match((await goal()).error.message, /已暂缓：J1。/);
   assert.equal((await status('J1')).verification_status, 'needs_changes');
 });
 

@@ -1543,7 +1543,8 @@ async function auditSharedCommits(repo, head, commits, owners) {
       return { status: 'blocked', reason: 'unattributed_commits', blocked_commit: sha,
         message: `共享 worktree 的提交 ${sha.slice(0, 8)} 无法归属到唯一写入单，已保留现场，暂不合并。` };
     }
-    if (job.write !== true || job.status !== 'completed' || (job.execution_status ?? job.status) !== 'completed' ||
+    if (job.write !== true ||
+        (job.direct_delivered !== true && (job.status !== 'completed' || (job.execution_status ?? job.status) !== 'completed')) ||
         !PASSING_VERIFICATION.has(job.verification_status) || job.worktree_commit_error || job.needs_manual_review) {
       return { status: 'blocked', reason: 'unverified_commits', blocked_commit: sha, job_id: job.job_id,
         message: `共享 worktree 的提交 ${sha.slice(0, 8)} 所属写入单 ${job.job_id} 未成功结案或需要人工复核，暂不合并。` };
@@ -6183,7 +6184,7 @@ export async function auditIntentCommits(repo, baseRef, tipRef, {
   const isJobPassing = (job) => Boolean(
     job &&
     job.write !== false &&
-    (!job.status || job.status === 'completed') &&
+    (!job.status || job.status === 'completed' || job.direct_delivered === true) &&
     PASSING_VERIFICATION.has(job.verification_status),
   );
 

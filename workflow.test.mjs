@@ -564,3 +564,26 @@ test('self_blocked gate #4: writeContradictions blocks write=false with non-empt
   // 6) 非路径斜杠词组不误报
   assert.deepEqual(check('生成 A/B 对比并口头汇报'), []);
 });
+
+test('planner fallback skips command/test execution write jobs so they route to direct permit with slot preserved', () => {
+  const base = { ...fallbackJob(), status: 'failed', error_kind: 'model_refused', refusal_scope: 'full',
+    refusal: { reason: 'reply', excerpt: '无法完成这项修改' } };
+  const allow = { boundaryAllowed: true };
+  // Pure text edit remains eligible for codex_planner_fallback.
+  assert.equal(workflow.requiresCommandExecution(base), false);
+  assert.deepEqual(workflow.plannerFallbackDecision(base, { mode: 'guarded', ...allow }),
+    { action: 'inspect', reason: 'model_refused', parent_job_id: 'job-123' });
+  // Command/test execution cues, host_access (danger-full-access), and must_verify route out of pure-text fallback.
+  for (const [label, patch] of [
+    ['node --test', { context: { ...base.context, task: '修改 src/csv.js 并运行 node --test 跑通全部用例' } }],
+    ['pytest', { context: { ...base.context, acceptance: ['pytest 全部通过且退出码为 0'] } }],
+    ['run script', { context: { ...base.context, task: '修改脚本并执行脚本验证输出' } }],
+    ['danger-full-access', { sandbox: 'danger-full-access' }],
+    ['must_verify', { context: { ...base.context, must_verify: [1] } }],
+  ]) {
+    const candidate = { ...base, ...patch };
+    assert.equal(workflow.requiresCommandExecution(candidate), true, label);
+    assert.deepEqual(workflow.plannerFallbackDecision(candidate, { mode: 'guarded', ...allow }),
+      { action: 'skip', reason: 'command_task', parent_job_id: 'job-123' }, label);
+  }
+});

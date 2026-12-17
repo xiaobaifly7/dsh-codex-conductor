@@ -136,7 +136,7 @@ test('changed wording buys only one unchanged retry across reload and handover',
   const tools = harness.load();
   for (const rerun_after_change of ['已再次确认环境变了', '现在据称改用另一方法']) {
     await assert.rejects(tools.codex_continue.execute({ job_id: newest.job_id, rerun_after_change }, caller('successor')), error => {
-      assert.match(error.message, /已用完一次机会.*codex_review.*用户决定/);
+      assert.match(error.message, /已用完一次机会[\s\S]*自动转交 DeepSeek[\s\S]*未能转交 DeepSeek/);
       assert.ok(!error.message.includes('rerun_after_change'));
       return true;
     });
@@ -395,7 +395,7 @@ test('self_blocked gate #2: consecutive task_conflict rounds return convergence_
       job_id: 'tc-2',
       answers: [{ id: 'main-repo-denied-r2', answer: '换 PowerShell 拼接路径再试一次' }],
     }, caller()),
-    /tc-1 → tc-2.*task_conflict.*codex_run.*用户决定/,
+    /tc-1 → tc-2.*task_conflict[\s\S]*自动转交 DeepSeek[\s\S]*未能转交 DeepSeek/,
   );
   assert.equal(harness.starts.length, 0);
   const events = readFileSync(path.join(harness.state, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);

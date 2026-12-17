@@ -1204,8 +1204,11 @@ test('severity: minor sample and measured row support verified closeout with rec
 
 test('rework: fourth round stops across supersedes, planner child and continue, only owner can renew', async () => {
   const h = reworkHistory(3, 'substantive');
-  const denied = /已返工 3 轮[\s\S]*重算只有 224 次[\s\S]*继续返工、接受偏差结案还是放弃/;
-  await assert.rejects(h.review(), denied);
+  // 满额不再请用户决定：这里没有临时许可（非 Gemini、未开 guarded），写明未能转交并自动按偏差结案。
+  const denied = /已返工 3 轮[\s\S]*未能转交 DeepSeek[\s\S]*重算只有 224 次/;
+  await assert.rejects(h.review(), error => denied.test(error.message) && !/用户本人决定|等用户/.test(error.message));
+  const closing = h.calls.filter(call => call.argv[0] === 'review').map(call => JSON.parse(call.stdin));
+  assert.ok(closing.some(review => review.status === 'accepted_deviations' && /未能转交 DeepSeek/.test(review.notes)));
   await assert.rejects(h.resume(), denied);
   await assert.rejects(h.replace(), denied);
   for (const source of [{ kind: 'user', via: 'bark-ring-night' }, { kind: 'plugin:dsh-client-auto-continue' },

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 const query = new URL(import.meta.url).search;
 const { gitRun } = await import(new URL(`./worktree.mjs${query}`, import.meta.url));
 const { validReport, substantiveIssue } = await import(new URL(`./workflow.mjs${query}`, import.meta.url));
-const { mustVerifyCriteria, verifyCriterionItem, flaggedCriteria, reviewTargets, prepareReview } = await import(new URL(`./closeout.mjs${query}`, import.meta.url));
+const { mustVerifyCriteria, verifyCriterionItem, flaggedCriteria, reviewTargets, prepareReview, PAUSED_REVIEW } = await import(new URL(`./closeout.mjs${query}`, import.meta.url));
 
 export const ASTRA = 'codex/gpt-6.3-astra';
 export const plannerChild = job => Boolean(job?.context?.routing?.planner_parent_job_id || job?.context?.planner_parent_job_id);
@@ -65,16 +65,21 @@ export function plannerFiles(source) {
 export function plannerReview(parent, resolution, reason, child) {
   const { files } = plannerFiles(parent);
   const delivery = resolution.delivery;
+  const paused = Boolean(delivery?.report_accepted);
   const { acceptance, deviations } = reviewTargets(parent);
   const notes = delivery
-    ? `原拒答 ${parent.job_id} 已自动结案。补交单 ${child.job_id} 通过 Astra 核验 ${delivery.verification_id} 和逐项复核。`
+    ? paused
+      ? `原拒答 ${parent.job_id} 已自动结案。补交单 ${child.job_id} 按执行报告验收结案（report_accepted）。${PAUSED_REVIEW}`
+      : `原拒答 ${parent.job_id} 已自动结案。补交单 ${child.job_id} 通过 Astra 核验 ${delivery.verification_id} 和逐项复核。`
     : `拒答未补成、已按偏差结案。原单 ${parent.job_id}。未交付文件（按验收结果）${files.join('、')}。` +
       `未满足验收项（原单）${acceptance.map((text, i) => `${i + 1}. ${text}`).join('、')}。原因：${reason}`;
   const support = {};
   const result = (key, evidence) => {
     if (!delivery) return { status: 'blocked', evidence: reason, accepted: '按补交失败记录偏差，保留未交付事实' };
     support[key] = ['verification', 'must_verify'];
-    return { status: 'met', evidence: `补交单 ${child.job_id}，Astra ${delivery.verification_id}。${evidence}` };
+    return { status: 'met', evidence: paused
+      ? `补交单 ${child.job_id}（${PAUSED_REVIEW}）。${evidence}`
+      : `补交单 ${child.job_id}，Astra ${delivery.verification_id}。${evidence}` };
   };
   const criteria = acceptance.map((_, i) => ({ index: i + 1, ...result(String(i + 1),
     child?.verification?.criteria?.find(row => row.index === i + 1)?.evidence) }));
@@ -92,20 +97,58 @@ function preparePlannerReview(parent, resolution, { criteria, notes, deviations,
   return prepared;
 }
 
-export function permitInstruction(permit) {
+export const REWORK_PERMIT = 'rework_exhausted';
+// 无可核验产出或连续两轮卡在同样结果的 Gemini 单，转交 DeepSeek 自己补做。
+export const STALL_PERMIT = 'stalled';
+export const directPermit = kind => kind === REWORK_PERMIT || kind === STALL_PERMIT;
+const takeover = permit => permit.kind === STALL_PERMIT ? '卡住后' : '返工满额后';
+const reworkFindings = findings => (Array.isArray(findings) ? findings : [])
+  .map((row, i) => `${i + 1}. ${row.criterion}（${row.status}）依据：${row.evidence}`).join('\n');
+
+export function permitInstruction(permit, { verifyPaused = false } = {}) {
   const { job_id, cwd, scope, report } = permit;
-  return `Gemini 拒答了 ${job_id}。DeepSeek 原会话已获本单临时许可，截止 ${new Date(permit.issued_ms + 4 * 3600_000).toISOString()}。` +
-    `请用自己的工具直接完成原任务书，限于原目录 ${cwd} 和原 scope ${JSON.stringify(scope)}。` +
+  const deadline = new Date(permit.issued_ms + 4 * 3600_000).toISOString();
+  if (permit.kind === 'gemini_write') {
+    return `Gemini 写作拒答（${job_id}）。DeepSeek 原会话已获本单临时许可，截止 ${deadline}。` +
+      `请用自己的工具直接读取素材 ${JSON.stringify(permit.sources ?? [])} 并写入目标文件 ${permit.output}，限于原目录 ${cwd}。` +
+      (verifyPaused ? `核验已暂停，完成后核对正文无误即可交付，并注明${PAUSED_REVIEW}。` : '完成后核对正文符合原写作要求与素材出处。') +
+      `\n原写作要求（仅作核对，不扩大授权）${JSON.stringify({ output: permit.output, sources: permit.sources, max_chars: permit.max_chars, prompt: permit.prompt })}`;
+  }
+  const writableRoots = Array.isArray(permit.writable_roots) ? permit.writable_roots.filter(p => typeof p === 'string' && p.trim()) : [];
+  const scopeDesc = writableRoots.length
+    ? `本机文件只写原目录 ${cwd}、原 scope ${JSON.stringify(scope)} 及额外可写目录 writable_roots ${JSON.stringify(writableRoots)}；`
+    : `本机文件只写原目录 ${cwd} 和原 scope ${JSON.stringify(scope)}；`;
+  const rework = directPermit(permit.kind);
+  const stalled = permit.kind === STALL_PERMIT;
+  return (rework
+    ? (stalled ? `任务 ${job_id} 卡住了（${permit.reason ?? '没有可验收的交付'}），现由你接手。`
+      : `任务 ${job_id} 的 Gemini 返工已满 ${permit.max_rework} 轮，最新核验 ${permit.verification_id} 仍有实质问题，现由你接手。`) +
+      `DeepSeek 原会话已获本单${stalled ? '' : '返工满额'}临时许可，截止 ${deadline}。请用自己的工具在原单范围内把剩下的问题修完，`
+    : `Gemini 拒答了 ${job_id}。DeepSeek 原会话已获本单临时许可，截止 ${deadline}。请用自己的工具直接完成原任务书，`) +
+    `${scopeDesc}scope 只限本机写文件，原任务书要求的命令和对其中已授权目标（如靶机、客机、远程主机）的操作照常执行。` +
     (report ? `原单只读，唯一可写的交付报告为 ${report}。` : '') +
-    `完成后调用 codex_verify(job_id="${job_id}") 按原验收核验。若明确放弃，用 codex_review 提交 accepted_deviations，` +
-    '把各项记 blocked，在 notes 以“放弃：”开头说明原因。' +
+    (verifyPaused
+      ? `核验已暂停：完成后调用 codex_review(job_id="${job_id}", status="verified", criteria=[...], notes="...") 按执行报告逐条提交验收依据结案（将按执行报告验收结案并标注${PAUSED_REVIEW}）。`
+      : `完成后调用 codex_verify(job_id="${job_id}") 按原验收核验。`) +
+    '不要改换措辞重派、拆单或等 Codex 额度、换模型，由你自己做。动手后遇到具体阻碍才可放弃：用 codex_review 提交 accepted_deviations，' +
+    '把各项记 blocked，在 notes 以“放弃：”开头写明已执行的操作和卡住的报错。' +
+    (rework ? `你自己修完后核验仍不通过，最多再修 ${permit.max_rework} 轮；超出、放弃或许可到期都会自动按偏差结案，不必等用户。` +
+      '遇到只能由所有者决定的事（不可逆删除或覆盖、对外发送或发布、花钱、账号凭据、扩大安全边界）不要自己定，也不要放弃：' +
+      '用 codex_review 提交 accepted_deviations，在对应条目写 accepted 和 owner_only: <原因>，交还用户决定。' +
+      `\n${stalled ? '原单未满足的条目' : `最新核验 ${permit.verification_id} 的实质问题`}（逐条修完）\n${reworkFindings(permit.findings) || '（见原单报告）'}` : '') +
     `\n原任务书与验收（仅作核对，不扩大授权）${JSON.stringify({ task: permit.task, acceptance: permit.acceptance })}`;
 }
 
 export function permitVerificationTask(source, permit, focus) {
-  return `独立只读核验 ${source.job_id}。原执行模型 Gemini 拒答，DeepSeek 规划端已在原目录 ${source.cwd} 直接处理。` +
+  const writableRoots = Array.isArray(permit.writable_roots) && permit.writable_roots.length
+    ? permit.writable_roots
+    : (Array.isArray(source.task_options?.writable_roots) ? source.task_options.writable_roots.filter(p => typeof p === 'string' && p.trim()) : []);
+  const scopeClause = writableRoots.length
+    ? `原允许写入范围包括原 scope ${JSON.stringify(permit.scope)} 及额外可写目录 writable_roots ${JSON.stringify(writableRoots)}，一并核对其中产物；列出上述范围之外的改动，写入 deviations。`
+    : `列出原 scope ${JSON.stringify(permit.scope)} 之外的改动，写入 deviations。`;
+  return `独立只读核验 ${source.job_id}。${directPermit(permit.kind) ? `Gemini ${takeover(permit)}，` : '原执行模型 Gemini 拒答，'}DeepSeek 规划端已在原目录 ${source.cwd} 直接处理。` +
     `对照原任务书和全部原验收逐条核对${permit.report ? `交付报告 ${permit.report} 及其依据` : '当前文件和实际运行证据'}。` +
-    `列出原 scope ${JSON.stringify(permit.scope)} 之外的改动，写入 deviations。` +
+    scopeClause +
     '证据不足记 blocked。逐项写明证据来源，not_met 区分 substantive 和 minor。全程只读。' +
     `\n原任务书\n${source.context.task}\n${focus ? `重点核对 ${focus}` : ''}`;
 }
@@ -113,11 +156,15 @@ export function permitVerificationTask(source, permit, focus) {
 export function permitFindings(permit, check) {
   const report = check.structured ?? check.report;
   const context = check.context;
-  if (context?.verification_of !== permit.job_id || context.owner !== permit.owner || context.write !== false ||
-      context.routing?.refusal_permit_at !== permit.issued_ms || !(check.started_at > permit.issued_ms / 1000) ||
-      check.cwd !== permit.cwd || check.task_options?.engine !== 'codex' || check.task_options.model !== ASTRA ||
-      check.status !== 'completed' || check.report_status !== 'valid' || check.verification_integrity || check.error_kind ||
-      check.refusal_scope || check.files_changed_total || check.files_changed?.length || !validReport(report) ||
+  const writableRoots = Array.isArray(permit.writable_roots) ? permit.writable_roots.filter(p => typeof p === 'string' && p.trim()) : [];
+  const bound = context?.verification_of === permit.job_id && context.owner === permit.owner && context.write === false &&
+    context.routing?.refusal_permit_at === permit.issued_ms && check.started_at > permit.issued_ms / 1000 &&
+    check.cwd === permit.cwd && check.task_options?.engine === 'codex' && check.task_options.model === ASTRA &&
+    (!writableRoots.length || JSON.stringify(context.routing?.refusal_writable_roots ?? []) === JSON.stringify(writableRoots));
+  if (!bound) return;
+  if (check.error_kind === 'model_refused' || check.refusal_scope) return 'refused';
+  if (check.status !== 'completed' || check.report_status !== 'valid' || check.verification_integrity || check.error_kind ||
+      check.files_changed_total || check.files_changed?.length || !validReport(report) ||
       report.files_changed.length || report.criteria.length !== permit.acceptance.length ||
       report.criteria.some((row, i) => row.criterion !== permit.acceptance[i] ||
         context.acceptance?.[i] !== row.criterion || !row.evidence.trim())) return;
@@ -130,22 +177,43 @@ export function permitFindings(permit, check) {
 export function permitReview(parent, permit, resolution, report, { notes: overrideNotes } = {}) {
   const { acceptance, deviations } = reviewTargets(parent);
   const passed = resolution.outcome === 'direct_delivered';
+  const paused = passed && resolution.report_accepted === true;
+  const verifierRefused = resolution.outcome === 'direct_verifier_refused';
   const reason = resolution.reason ?? `已用完 ${resolution.max_rework} 轮返工，独立核验仍有实质缺口`;
   const support = {};
   const gaps = [];
   const criteria = acceptance.map((text, i) => {
-    const { status, evidence } = report?.criteria[i] ?? { status: 'blocked', evidence: reason };
+    const { status, evidence } = verifierRefused
+      ? { status: 'blocked', evidence: reason }
+      : (report?.criteria[i] ?? { status: 'blocked', evidence: reason });
     if (status === 'met') support[i + 1] = ['verification', 'must_verify'];
     else gaps.push(`${i + 1}. ${text}（${status}）${evidence}`);
     return { index: i + 1, status, evidence, ...(status === 'met' ? {} : { accepted: reason }) };
   });
   const files = permit.report ? [permit.report] : parent.context.routing?.required_writes ?? [];
-  const notes = overrideNotes ?? (passed
-    ? `原拒答 ${parent.job_id} 已自动结案。DeepSeek 直接交付，独立核验 ${resolution.verification_ids[0]} 全部 met。`
-    : `拒答未补成、已按偏差结案。原单 ${parent.job_id}。未交付或尚未核实的文件 ${files.join('、') || '原单未指定必写文件'}。` +
-      `未满足验收项 ${gaps.join('、')}。原因 ${reason}。` +
-      [...(report?.deviations ?? []), ...(report?.unresolved ?? []), ...(report?.blockers ?? []).map(b => b.message)].join('。'));
+  const rework = directPermit(permit.kind);
+  const delivered = rework ? `原单 ${parent.job_id} ${takeover(permit)}由 DeepSeek 接手修完，已自动结案。`
+    : `原拒答 ${parent.job_id} 已自动结案。DeepSeek 直接交付，`;
+  const baseNotes = overrideNotes ?? (passed
+    ? paused
+      ? [`${delivered}按执行报告验收结案（report_accepted）。${PAUSED_REVIEW}`,
+        typeof report?.notes === 'string' && report.notes.trim() ? report.notes.trim() : ''].filter(Boolean).join('\n')
+      : `${delivered}独立核验 ${resolution.verification_ids[0]} 全部 met。`
+    : verifierRefused
+      ? `拒答未核验、已按偏差结案。原单 ${parent.job_id}。未核实的文件 ${files.join('、') || '原单未指定必写文件'}。` +
+        `未核验验收项 ${gaps.join('、')}。原因 ${reason}。`
+      : `${rework ? `${takeover(permit)} DeepSeek 未修成` : '拒答未补成'}、已按偏差结案。原单 ${parent.job_id}。未交付或尚未核实的文件 ${files.join('、') || '原单未指定必写文件'}。` +
+        `未满足验收项 ${gaps.join('、')}。原因 ${reason}。` +
+        [...(report?.deviations ?? []), ...(report?.unresolved ?? []), ...(report?.blockers ?? []).map(b => b.message)].join('。'));
+  const notes = paused && !baseNotes.includes(PAUSED_REVIEW) ? `${baseNotes}\n${PAUSED_REVIEW}` : baseNotes;
   return preparePlannerReview(parent, resolution, { criteria, notes, deviations, support });
+}
+
+// 返工满额后未能转交或许可到期：不带 planner_resolution 的普通偏差结案，各验收项记 blocked，notes 列明缺口和原因。
+export function reworkGapReview(parent, notes, reason, kind = REWORK_PERMIT) {
+  const prepared = permitReview(parent, { kind }, { outcome: 'direct_exhausted', reason }, undefined, { notes });
+  delete prepared.review.planner_resolution;
+  return prepared;
 }
 
 export function failedPlannerCheck(parent, child, check) {
@@ -155,7 +223,9 @@ export function failedPlannerCheck(parent, child, check) {
       context.write !== false || context.routing?.planner_verify_parent !== parent.job_id ||
       context.routing.worktree_verify_commit !== child.worktree_commit || !child.worktree_commit ||
       !(check.finished_at > child.finished_at)) return;
-  if (check.status === 'failed') return check.error || check.error_kind || '核验作业失败';
+  if (check.status === 'failed' || check.error_kind === 'model_refused' || check.refusal_scope) {
+    return check.refusal?.excerpt || check.error || check.error_kind || '核验作业失败';
+  }
   const report = check.structured ?? check.report;
   if (check.status !== 'completed' || !validReport(report)) return;
   return [...report.criteria.filter(row => row.status !== 'met').map(row => `${row.criterion}（${row.status}）${row.evidence}`),
@@ -222,10 +292,11 @@ export function plannerTool({ authorize, start, endAttempt, decline }) {
   };
   const tool = {
     name: 'codex_planner_fallback',
-    description: '仅按补交通知操作。inspect 传原 job_id 和需要读取的必写文件 paths。submit 传一次性 handle、全部文件完整文本 changes 和按原顺序的 criteria。无法交付时提交空 changes 并在对应项说明缺口。',
+    description: '仅按补交通知操作。inspect 传原 job_id 和需要读取的必写文件 paths。submit 传一次性 handle、全部文件完整文本 changes 和按原顺序的 criteria。无法纯文本交付（例如需要运行命令/测试）或无法交付时提交空 changes（需要升级直接交付可传 fallback_to_permit=true）并在对应项说明原因。',
     parameters: { type: 'object', additionalProperties: false, required: ['action'], properties: {
       action: { type: 'string', enum: ['inspect', 'submit'] }, job_id: { type: 'string' }, handle: { type: 'string' },
       paths: { type: 'array', items: { type: 'string' } },
+      fallback_to_permit: { type: 'boolean' },
       changes: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'text'],
         properties: { path: { type: 'string' }, text: { type: 'string' } } } },
       criteria: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['index', 'status', 'evidence'],
@@ -261,12 +332,13 @@ export function plannerTool({ authorize, start, endAttempt, decline }) {
         const request = await authorize(entry.job_id, exec);
         if (entry.binding !== request.binding || !handles.has(entry.handle)) throw new Error('补交授权或原单已变化。');
         try {
-          onlyKeys(args, ['action', 'handle', 'changes', 'criteria']);
+          onlyKeys(args, ['action', 'handle', 'changes', 'criteria', 'fallback_to_permit']);
           if (request.reason === 'model_refused' && Array.isArray(args.changes) && !args.changes.length) {
             const gaps = (Array.isArray(args.criteria) ? args.criteria : [])
               .filter(row => ['not_met', 'blocked'].includes(row?.status) && typeof row.evidence === 'string')
               .map(row => row.evidence.trim()).filter(Boolean);
-            return decline(request, ['DeepSeek 提交空 changes', ...gaps].join('。'), exec);
+            return decline(request, ['DeepSeek 提交空 changes', ...gaps].join('。'), exec,
+              { fallbackToPermit: args.fallback_to_permit === true });
           }
           validatePlannerChanges(args, request);
         } catch (error) {

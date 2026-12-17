@@ -74,7 +74,7 @@ test(`F8: ${ownerDecisions} inline invalid-report settlement releases locks and 
     hasValidAutoResolveReport: () => false, recycleSlotWorktree: async () => ({ status: 'idle' }),
     saveJobSlot: value => Object.assign(slot, value), IDLE_SLOT_RESET_FIELDS: { owner: null, job_id: null },
     notifyPlannerAutoResolveExhausted: async () => { notices++; return { delivered: true }; },
-    detectAutoResolveContradiction: () => null,
+    detectAutoResolveContradiction: () => null, directPermitHoldsSlot: () => false,
   });
   vm.runInContext(section('  const inFlightAutoResolves =', '  const NON_WORKING_INTENT_STATES ='), context);
   vm.runInContext(section('  async function _attemptAutoResolveConflictUnlocked(', '  function computeSupersededAutoResolveMap('), context);
@@ -113,7 +113,7 @@ test('F8: independent failure callbacks stay serialized and ignore superseded jo
   const context = autoContext({
     disposed: false, canonicalIntentId, realPathKey: x => x, isAutoResolveJob: () => true,
     openWorktrees: () => [{ entry }], sameRealPath: (a, b) => a === b, intentBranchName: () => input.intentBranch,
-    detectAutoResolveContradiction: () => null,
+    detectAutoResolveContradiction: () => null, directPermitHoldsSlot: () => false,
   });
   vm.runInContext(section('  const inFlightAutoResolves =', '  const NON_WORKING_INTENT_STATES ='), context);
   vm.runInContext(section('  async function onAutoResolveJobFailed(', '  function computeSupersededAutoResolveMap('), context);

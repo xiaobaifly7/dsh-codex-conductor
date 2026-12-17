@@ -284,15 +284,20 @@ export function runGemini(cfg, prompt, { cwd, signal, deadline = performance.now
         stderr,
       ].filter(Boolean).join('\n');
       const isRefused = paths.size === 0 && !timeoutKind && !signal?.aborted && GEMINI_WRITE_REFUSAL.test(refusalText);
+      const refusalExcerpt = (responseText.trim() || String(result?.response ?? '').trim() || stderr.trim()).slice(0, 1000);
+      const refusalScope = isRefused
+        ? (/filter|敏感|过滤器/iu.test(refusalText) ? 'filtered' : 'full')
+        : undefined;
       const finalError = error || (isRefused
-        ? `agy 拒绝了请求：${(responseText.trim() || String(result?.response ?? '').trim() || stderr.trim()).slice(0, 1000)}`
+        ? `agy 拒绝了请求：${refusalExcerpt}`
         : null);
       if (conflictingUsage && result?.usage) result = { ...result, usage: null };
       resolve({ result, write_paths: [...paths], stdout_bytes: stdoutBytes, event_count: eventCount,
         ...(cleanupPending ? { cleanup_pending: true, cleanup_done: cleanupDone } : {}),
         event_types: Object.fromEntries(eventTypes), last_event_type: lastEventType,
         last_progress_s: (performance.now() - lastProgress) / 1000, timeout_kind: timeoutKind,
-        ...(isRefused ? { error_kind: 'model_refused' } : {}),
+        ...(isRefused ? { error_kind: 'model_refused', refusal_scope: refusalScope,
+          refusal: { reason: refusalScope === 'filtered' ? 'filter' : 'reply', excerpt: refusalExcerpt || 'model_refused' } } : {}),
         ...(finalError ? { error: `${finalError}${error && stderr ? `：${stderr.trim().slice(-1400)}` : ''}`.slice(0, 2000) } : {}) });
     };
     let checkTree = false;
@@ -676,6 +681,8 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
       if (!value.write_paths.length && !value.files_changed.length &&
           (run.error_kind === 'model_refused' || GEMINI_WRITE_REFUSAL.test(String(run.error ?? '')))) {
         value.error_kind = 'model_refused';
+        value.refusal_scope = run.refusal_scope ?? (/filter|敏感|过滤器/iu.test(String(run.error ?? '')) ? 'filtered' : 'full');
+        value.refusal = run.refusal ?? { reason: value.refusal_scope === 'filtered' ? 'filter' : 'reply', excerpt: String(run.error ?? 'model_refused').slice(0, 1000) };
       }
       let content;
       value.chars = 0;

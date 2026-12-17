@@ -251,6 +251,18 @@ export function withoutVerificationProduct(value) {
     (value.context?.write === false || Array.isArray(value.files_changed));
 }
 
+const COMMAND_EXECUTION_TASK = /\b(?:node\s+--test|pytest|unittest|npm\s+(?:test|run)|pnpm\s+(?:test|run)|yarn\s+(?:test|run)|cargo\s+(?:test|build|check)|go\s+(?:test|build)|make\b|docker\b|kubectl\b|ssh\b|curl\b|powershell(?:\.exe)?|pwsh(?:\.exe)?|wsl(?:\.exe)?|bash\s+-c|sh\s+-c|python3?\s+[-a-zA-Z0-9_./\\]+)|(?:运行|执行|跑通|重跑|实测).{0,12}(?:命令|脚本|单测|pytest|测试集|用例|构建|编译|服务|探针|回归)|退出码|exit\s*code/iu;
+
+export function requiresCommandExecution(value) {
+  if (!object(value)) return false;
+  const context = value.context;
+  if (value.sandbox === 'danger-full-access') return true;
+  if (Array.isArray(context?.must_verify) && context.must_verify.length > 0) return true;
+  const texts = [context?.task, ...(Array.isArray(context?.acceptance) ? context.acceptance : [])]
+    .filter(item => typeof item === 'string' && item.trim());
+  return texts.some(text => COMMAND_EXECUTION_TASK.test(text));
+}
+
 // 授权边界和交付缺口由插件核实，宿主提供裁决服务时还需通过裁决。
 export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMissing } = {}) {
   const result = (action, reason) => ({
@@ -273,6 +285,9 @@ export function plannerFallbackDecision(value, { mode, boundaryAllowed, targetMi
       !strings(routing.required_writes) || !routing.required_writes.length || !routing.required_writes.every(nonempty) ||
       value.task_options.writable_roots?.length || routing.worktree_shared_ignored_roots?.length || routing.worktree_lock_all) {
     return result('skip', 'unsupported_scope');
+  }
+  if (refused && requiresCommandExecution(value)) {
+    return result('skip', 'command_task');
   }
   if (value.needs_manual_review || value.manual_review_reason || value.worktree_commit_error || value.rolled_back_at || value.cleanup_pending ||
       value.out_of_scope?.length || value.unexpected_deletions?.length || value.files_changed_elsewhere?.length ||

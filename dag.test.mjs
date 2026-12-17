@@ -2045,3 +2045,52 @@ test('S2: validateDagSubmit rejects Object.prototype property names like __proto
     );
   }
 });
+
+test('refusal direct_delivered review unlocks paused downstream DAG nodes and preserves paused verify_status', () => {
+  const validated = validateDagSubmit({
+    nodes: [
+      { id: 'A', task: '执行上游写任务节点 A 并产出文件', acceptance, write: true, scope: ['src/a.mjs'] },
+      { id: 'B', depends_on: ['A'], task: '依赖 A 的下游任务 B', acceptance, write: false },
+    ],
+  });
+  const dag = createDagRecord(validated, { owner: 'dag-refusal-owner' });
+  const [nodeA, nodeB] = dag.nodes;
+  nodeA.state = 'running';
+  nodeA.active_job_id = 'JOB-REFUSED-A';
+  // 1) Gemini refusal fails node A and pauses downstream B.
+  const refusedJob = {
+    job_id: 'JOB-REFUSED-A', status: 'failed', error_kind: 'model_refused',
+    context: { acceptance },
+  };
+  applyExecutionSettled(dag, 'A', refusedJob, { verifyPaused: true, autoVerifyMode: 'off' });
+  assert.equal(nodeA.state, 'failed');
+  assert.equal(nodeA.failure_reason, 'model_refused');
+  assert.equal(nodeB.state, 'paused');
+  assert.equal(nodeB.blocked_reason, 'upstream_failed:A');
+
+  // 2) After closePermit records accepted_deviations (direct_delivered + reportAccepted), node A passes and B unlocks to ready.
+  const reviewRes = applyReviewRecorded(dag, 'JOB-REFUSED-A', 'accepted_deviations', { reportAccepted: true });
+  assert.equal(reviewRes.changed, true);
+  assert.equal(nodeA.state, 'passed');
+  assert.equal(nodeA.verify_status, '未核验（核验已暂停）');
+  assert.equal(nodeB.state, 'ready');
+  assert.equal(nodeB.blocked_reason, null);
+
+  // 3) Replay of execution settled for a failed node already closed via direct_delivered also unlocks downstream.
+  const dag2 = createDagRecord(validated, { owner: 'dag-refusal-replay' });
+  dag2.nodes[0].state = 'failed';
+  dag2.nodes[0].active_job_id = 'JOB-REFUSED-2';
+  dag2.nodes[1].state = 'paused';
+  dag2.nodes[1].blocked_reason = 'upstream_failed:A';
+  const closedRefusedJob = {
+    job_id: 'JOB-REFUSED-2', status: 'failed', error_kind: 'model_refused',
+    verification_status: 'accepted_deviations',
+    verification: { planner_resolution: { outcome: 'direct_delivered', report_accepted: true } },
+    context: { acceptance },
+  };
+  const replay = applyExecutionSettled(dag2, 'A', closedRefusedJob, { verifyPaused: true, autoVerifyMode: 'off' });
+  assert.equal(replay.changed, true);
+  assert.equal(dag2.nodes[0].state, 'passed');
+  assert.equal(dag2.nodes[0].verify_status, '未核验（核验已暂停）');
+  assert.equal(dag2.nodes[1].state, 'ready');
+});

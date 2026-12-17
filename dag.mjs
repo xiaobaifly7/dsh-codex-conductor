@@ -651,8 +651,11 @@ export function applyExecutionSettled(dag, nodeId, job, {
   if (node.active_job_id && job?.job_id && node.active_job_id !== job.job_id && !isNewContinuation) {
     return { changed: false, ignored: 'superseded_job' };
   }
+  const directDelivered = job?.error_kind === 'model_refused' && job?.verification_status === 'accepted_deviations' &&
+    job?.verification?.planner_resolution?.outcome === 'direct_delivered';
   // M4a / M4d：同一轮次已过执行结算态（verifying / awaiting_review / passed / failed）后，重放事件不得回退或破坏状态
   if (!isNewContinuation && node.active_job_id === job?.job_id && !(verifyPaused && node.state === 'awaiting_review') &&
+      !(directDelivered && node.state === 'failed') &&
       ['verifying', 'awaiting_review', 'passed', 'failed'].includes(node.state)) {
     return { changed: false, ignored: node.state === 'passed' ? 'already_passed' : 'already_settled' };
   }
@@ -681,6 +684,14 @@ export function applyExecutionSettled(dag, nodeId, job, {
   if (status === 'failed') {
     if (job?.fallback?.job_id) {
       return applyContinuationStarted(dag, job.job_id, job.fallback.job_id, now);
+    }
+    if (directDelivered) {
+      return applyReviewRecorded(dag, job.job_id, job.verification_status, {
+        hasWorktreeConflict,
+        hasActiveAutoResolve,
+        reportAccepted: job.verification.planner_resolution.report_accepted === true,
+        now,
+      });
     }
     return failNode(dag, node, String(job?.error_kind || job?.error || 'execution_failed'), now);
   }
@@ -832,7 +843,7 @@ export function applyVerificationSettled(dag, nodeId, verifyJob, sourceJob, {
 
 export function applyReviewRecorded(dag, jobId, status, optsOrNow = {}) {
   const opts = typeof optsOrNow === 'number' ? { now: optsOrNow } : (optsOrNow ?? {});
-  const { hasWorktreeConflict = false, hasActiveAutoResolve = false, now = Date.now() } = opts;
+  const { hasWorktreeConflict = false, hasActiveAutoResolve = false, reportAccepted = false, now = Date.now() } = opts;
   const node = findExecNodeByJobId(dag, jobId);
   const unlocked = [];
   let changed = false;
@@ -848,7 +859,7 @@ export function applyReviewRecorded(dag, jobId, status, optsOrNow = {}) {
       changed = true;
     } else {
       node.reviewed_status = status;
-      if (status === 'report_accepted') node.verify_status = PAUSED_REVIEW;
+      if (status === 'report_accepted' || reportAccepted) node.verify_status = PAUSED_REVIEW;
       const res = passNode(dag, node, 'reviewed', now);
       unlocked.push(...res.unlocked);
       changed = true;

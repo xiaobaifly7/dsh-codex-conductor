@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -24,29 +25,125 @@ export const DERIVE_PANEL_TASK_MAX_CHARS = 4_000;
 // 一句话另开对话：消息以“另开对话”（可带“一个/个”“新/新的”）开头，后面跟分隔符和新目的；语音输入常把标点识别成全角或半角。
 // “另开对话”后面至少要有一个空白或标点：连写的“另开对话的功能…”“另开对话吗？”“另开对话框…”是在说这个功能或界面，不算触发；问号也不算分隔（“另开对话？…”是在问）。
 // 用户照着说明把新目的写在括号里（“另开对话（X）”“另开对话<X>”）也认，左括号算分隔，末尾的右括号去掉。
-const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话[\s，,：:。．.、！!；;…（(【[<＜《「—–~～-]+/u;
+const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话(问)?[\s，,：:。．.、！!；;…（(【[<＜《「—–~～-]+/u;
 const PLAIN_DERIVE_OPEN = /[（(【[<＜《「]/u;
 const PLAIN_DERIVE_CLOSE = /[）)】\]>＞》」]+$/u;
+const SLASH_DERIVE_FALLBACK = /^\s*\/(?:derive|codex-derive)(?=$|[\t\n\r ])([\s\S]*)$/iu;
+const ASK_FLAG_PREFIX = /^(?:--ask|-q)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「-])[\s，,：:。．.、！!；;…-]*/iu;
+const ASK_WORD_PREFIX = /^(?:问|提问|ask)[\s]*[：:，,][\s]*/iu;
+const SPOKEN_FILLER_SEP = /^(?:我想知道一个问题|我想问一个问题|我想问一下|我想了解一下|现在有个问题|我有个问题|帮我看一下|帮我查一下|麻烦帮我|麻烦你帮我|请你帮我|你帮我|能不能帮我|可不可以帮我|就是说|然后呢|顺便问一下|顺便问下|顺便|请问一下|请问|那个|这个|呃+|嗯+|啊+)[\s，,：:。．.、！!；;…-]+/u;
+const SPOKEN_FILLER_GLUED = /^(?:帮我看一下|帮我查一下|就是说|呃+|嗯+)(?=\S)/u;
+const TRAILING_HANGING_PUNCT = /[，,、：:；;—–-]+$/u;
+
+// 提取消息开头的顶层 Markdown 块引用（与 mobile-gateway serializeMessageText 对应）。
+export function extractLeadingQuote(text) {
+  if (typeof text !== 'string') return { quote: null, rest: '' };
+  const lines = text.replace(/\r\n?/gu, '\n').split('\n');
+  let i = 0;
+  while (i < lines.length && lines[i].trim() === '') i += 1;
+  if (i >= lines.length || !/^> ?/u.test(lines[i])) return { quote: null, rest: text };
+  const quoteLines = [];
+  while (i < lines.length && /^> ?/u.test(lines[i])) {
+    quoteLines.push(lines[i]);
+    i += 1;
+  }
+  while (i < lines.length && lines[i].trim() === '') i += 1;
+  const quote = quoteLines.join('\n').trim();
+  const rest = lines.slice(i).join('\n');
+  return { quote: quote || null, rest };
+}
+
+const SYMMETRIC_BRACKETS = [['（', '）'], ['(', ')'], ['<', '>'], ['＜', '＞'], ['【', '】'], ['[', ']'], ['《', '》'], ['「', '」']];
+
+function stripWrappedBrackets(text) {
+  let s = String(text ?? '').trim();
+  for (const [open, close] of SYMMETRIC_BRACKETS) {
+    if (s.startsWith(open) && s.endsWith(close) && s.length > open.length + close.length) {
+      const inner = s.slice(open.length, s.length - close.length).trim();
+      if (inner && !inner.includes(close)) return inner;
+    }
+  }
+  return s;
+}
+
+function splitModeAndTask(raw, { initialMode = 'full' } = {}) {
+  let mode = initialMode;
+  let task = stripWrappedBrackets(raw);
+  const flagMatch = ASK_FLAG_PREFIX.exec(task);
+  if (flagMatch) {
+    mode = 'ask';
+    task = stripWrappedBrackets(task.slice(flagMatch[0].length));
+  } else {
+    const wordMatch = ASK_WORD_PREFIX.exec(task);
+    if (wordMatch) {
+      mode = 'ask';
+      task = stripWrappedBrackets(task.slice(wordMatch[0].length));
+    }
+  }
+  return { mode, task };
+}
+
+// 解析 /derive 斜杠命令的参数：支持可选 --ask / -q / 问：轻量模式，以及可选前置引用块。
+export function parseDeriveCommandInput(rawInput) {
+  if (typeof rawInput !== 'string') return null;
+  const { quote, rest } = extractLeadingQuote(rawInput);
+  const { mode, task } = splitModeAndTask(rest);
+  if (!task) return null;
+  return { task, mode, quote };
+}
+
+// 解析普通用户消息中的另开对话触发：支持可选前置引用块、带引用或带图回落到消息层的 /derive，以及“另开对话，...”语音写法。
+export function parsePlainDeriveMessage(text) {
+  if (typeof text !== 'string') return null;
+  const { quote, rest } = extractLeadingQuote(text);
+  const slashMatch = SLASH_DERIVE_FALLBACK.exec(rest);
+  if (slashMatch) {
+    const { mode, task } = splitModeAndTask(slashMatch[1] ?? '');
+    if (!task) return null;
+    return { task, mode, quote, via: 'command-fallback' };
+  }
+  const match = PLAIN_DERIVE_TRIGGER.exec(rest);
+  if (!match) return null;
+  let body = rest.slice(match[0].length).trim();
+  if (PLAIN_DERIVE_OPEN.test(match[0])) body = body.replace(PLAIN_DERIVE_CLOSE, '').trim();
+  const { mode, task } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
+  if (!task) return null;
+  return { task, mode, quote, via: 'plain' };
+}
 
 // 返回用户原话里的新目的（只去掉首尾空白和包住它的括号，其余逐字保留）；不是触发句或没写新目的时返回 null。
 export function parsePlainDeriveTrigger(text) {
-  if (typeof text !== 'string') return null;
-  const match = PLAIN_DERIVE_TRIGGER.exec(text);
-  if (!match) return null;
-  let task = text.slice(match[0].length).trim();
-  if (PLAIN_DERIVE_OPEN.test(match[0])) task = task.replace(PLAIN_DERIVE_CLOSE, '').trim();
-  return task || null;
+  return parsePlainDeriveMessage(text)?.task ?? null;
 }
 
-// 新对话标题：原话前 18 个字，只截取不改写（换行等空白并成一个空格，标题里放不下换行）。
+// 新对话标题：去掉开头口语填充词后取前 18 个字（极短句不剥空，末尾悬挂连接标点去掉，干净句原样截取）。
 export function plainDerivePurpose(task) {
-  return Array.from(String(task ?? '').replace(/\s+/g, ' ').trim()).slice(0, PURPOSE_MAX_CHARS).join('');
+  let clean = String(task ?? '').replace(/\s+/g, ' ').trim();
+  for (let i = 0; i < 6; i += 1) {
+    const match = SPOKEN_FILLER_SEP.exec(clean) ?? SPOKEN_FILLER_GLUED.exec(clean);
+    if (!match) break;
+    const candidate = clean.slice(match[0].length).trim();
+    if (Array.from(candidate).length < 4) break;
+    clean = candidate;
+  }
+  let sliced = Array.from(clean).slice(0, PURPOSE_MAX_CHARS).join('').trim();
+  const trimmedPunct = sliced.replace(TRAILING_HANGING_PUNCT, '').trim();
+  if (trimmedPunct) sliced = trimmedPunct;
+  return sliced;
 }
 
-// 一句话另开对话不经规划器，背景摘要由插件机械生成：指向原对话全文和目的清单。
-export function plainDeriveContext({ parentPurpose, hasIntents }) {
+// 直接派生不经规划器，背景摘要由插件机械生成：指向原对话全文和（非轻量模式下）目的清单。
+export function plainDeriveContext({ parentPurpose, hasIntents, mode = 'full', via = 'plain' }) {
+  const origin = via === 'command' ? '`/derive` 命令' : '“另开对话”';
+  if (mode === 'ask') {
+    return [
+      `本对话由用户在原对话里通过${origin}以轻量问答模式直接派生：插件按用户原话建立，原对话的规划器没有参与，也没有继承原对话的待办目的清单。`,
+      '上面“任务描述”就是用户的原话（逐字）。请先读下面“原会话全文入口”里的原对话全文，核对与问题直接相关的原文、路径和结论后直接作答。',
+      parentPurpose ? `原对话的一句话目的：${parentPurpose}` : '原对话没有登记一句话目的。',
+    ].join('\n');
+  }
   return [
-    '本对话由用户在原对话里发“另开对话”直接派生：插件按用户原话建立，原对话的规划器没有参与，没有为新目的写背景摘要。',
+    `本对话由用户在原对话里通过${origin}直接派生：插件按用户原话建立，原对话的规划器没有参与，没有为新目的写背景摘要。`,
     '上面“任务描述”就是用户的原话（逐字）。背景请先读下面“原会话全文入口”里的原对话全文，找出与新目的有关的结论、路径和分工，再开始规划。',
     parentPurpose ? `原对话的一句话目的：${parentPurpose}` : '原对话没有登记一句话目的。',
     hasIntents ? '原对话的目的清单见上面“继承的目的清单”。' : '原对话没有登记目的清单。',
@@ -103,10 +200,13 @@ export function buildDerivePrompt({
   transcriptError,
   sessionRead = false,
   inheritedIntents = [],
+  mode = 'full',
+  quote = null,
+  attachmentCount = 0,
 }) {
   const reversed = [...(transcripts ?? [])].reverse();
   const sampleFile = reversed.find((t) => t.file)?.file ?? '上面的文件';
-  const intentLines = formatInheritedIntentsSection(inheritedIntents, { mode: 'derive' });
+  const intentLines = mode === 'ask' ? [] : formatInheritedIntentsSection(inheritedIntents, { mode: 'derive' });
   const transcriptLines = [
     '## 原会话全文入口（随时回查）',
     `- 原会话 ID：${from}${fromTitle ? `（标题：${fromTitle}）` : ''}（原会话仍在进行中，仅供回查，不要在原会话里操作）`,
@@ -120,25 +220,46 @@ export function buildDerivePrompt({
     ...(sessionRead ? [`- 也可以用 session_read 回查：session_read(sessionId="${from}", mode="search", query="关键词")；mode="summary" 看结构化摘要，mode="tail" 看最后若干事件。`] : []),
   ];
 
+  const isAsk = mode === 'ask';
+  const heading = isAsk ? `# 派生轻量问答：${purpose}` : `# 派生新目的：${purpose}`;
+  const intro = isAsk
+    ? `本会话由会话 ${from} 轻量派生，用于独立核查和回答下列问题（工作目录：${cwd || '未指定'}）。请优先只读核查并直接给出准确答复。`
+    : `本会话由会话 ${from} 派生，用于独立推进新目的（基准分支：${base}${cwd ? `；工作目录：${cwd}` : ''}）。请立即按下面的新目的和任务描述开始规划与推进。`;
+  const quoteLines = quote ? ['', '## 引用自原对话的内容', quote] : [];
+  const attachmentLines = attachmentCount > 0
+    ? [`- 本条首消息已附带 ${attachmentCount} 个来自原对话的图片/文件附件，请直接结合附件内容分析与处理。`]
+    : [];
+  const boundaryLines = isAsk
+    ? [
+      `- 原对话（${from}）仍在进行中，不要修改它负责的文件或接手原对话的待办清单，也不要干涉原对话正在执行的任务。`,
+      '- 回答完毕后，在末尾附一段简短的「可带回原对话的结论摘要」，方便用户复制或在原对话通过 @ 引用本会话继续推进。',
+      ...attachmentLines,
+    ]
+    : [
+      `- 原对话（${from}）仍在进行中，不要修改它负责的文件或部分，也不要干涉原对话正在执行的任务。`,
+      '- 以上背景摘要只是派生时刻的概括；动手前必须以当前磁盘文件和 git 的实际状态为准。',
+      `- 本次派生的基准为 \`${base}\`；本对话首次执行写入任务时，插件会自动懒创建本对话独立的 worktree / conv 分支，不与原对话共用对话分支。`,
+      ...attachmentLines,
+    ];
+
   return [
-    `# 派生新目的：${purpose}`,
+    heading,
     '',
-    `本会话由会话 ${from} 派生，用于独立推进新目的（基准分支：${base}${cwd ? `；工作目录：${cwd}` : ''}）。请立即按下面的新目的和任务描述开始规划与推进。`,
+    intro,
     '',
     '## 新目的',
     purpose,
     '',
     '## 任务描述',
     task,
+    ...quoteLines,
     ...(intentLines.length ? ['', ...intentLines] : []),
     '',
     '## 针对本目的的背景摘要',
     context,
     '',
     '## 分工边界与事实源',
-    `- 原对话（${from}）仍在进行中，不要修改它负责的文件或部分，也不要干涉原对话正在执行的任务。`,
-    '- 以上背景摘要只是派生时刻的概括；动手前必须以当前磁盘文件和 git 的实际状态为准。',
-    `- 本次派生的基准为 \`${base}\`；本对话首次执行写入任务时，插件会自动懒创建本对话独立的 worktree / conv 分支，不与原对话共用对话分支。`,
+    ...boundaryLines,
     '',
     ...transcriptLines,
   ].join('\n');
@@ -170,6 +291,55 @@ async function exportParentTranscripts({ stateDirectory, aliases, from, agentA, 
   return [{ sessionId: from, file, ...stats }];
 }
 
+async function deliverWithAttachments({ ctx, controller, sessionId, text, attachments, waitMs }) {
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return await deliver(controller, sessionId, text, waitMs, {
+      requestIdPrefix: 'derive-',
+      mode: 'queue',
+    });
+  }
+  try {
+    let childAgent = ctx?.get?.('agents')?.get?.(sessionId);
+    if (!childAgent && typeof controller.resolveAgent === 'function') {
+      const resolved = await controller.resolveAgent(sessionId);
+      childAgent = resolved?.agent ?? resolved;
+    }
+    if (childAgent && typeof childAgent.followup === 'function') {
+      const message = Object.freeze({
+        id: randomUUID(),
+        role: 'user',
+        content: Object.freeze([...attachments, Object.freeze({ type: 'text', text })]),
+        source: Object.freeze({ kind: 'user', rpcId: `derive-${randomUUID()}` }),
+      });
+      childAgent.followup(message);
+      return { delivered: 'prompted' };
+    }
+    return { delivered: 'failed', deliverError: '无法获取新会话实例以投递已准入附件' };
+  } catch (error) {
+    return { delivered: 'failed', deliverError: String(error?.message ?? error) };
+  }
+}
+
+export function formatDeriveCommandResult(result, { mode = 'full', attachmentCount = 0, hasQuote = false } = {}) {
+  const ok = result?.status === 'ok' || result?.stage === 'purpose';
+  if (!ok) {
+    return {
+      kind: 'error',
+      text: result?.error ? `另开对话失败：${result.error}` : '另开对话失败：原因未知。',
+    };
+  }
+  const lines = [
+    `已另开对话：${result.title}`,
+    `会话 ID：${result.session_id}`,
+    ...(mode === 'ask' ? ['模式：轻量问答/调研（未继承原对话待办清单）'] : []),
+    ...(attachmentCount > 0 ? [`已附带附件：${attachmentCount} 个`] : []),
+    ...(hasQuote ? ['已带入引用内容'] : []),
+    ...(result?.stage === 'purpose' && result?.purpose_error ? [`提示：新对话已启动，但登记目的清单失败（${result.purpose_error}）`] : []),
+    '新对话已出现在同一项目的会话列表中并自动开始执行；如需在当前对话引用它的结论，可稍后用 @ 选择该会话或粘贴会话 ID。',
+  ];
+  return { kind: 'success', text: lines.join('\n') };
+}
+
 export async function deriveSession({
   ctx,
   from,
@@ -187,6 +357,10 @@ export async function deriveSession({
   sessionRead = () => false,
   deliverWaitMs = 5_000,
   plain = false,
+  mode = 'full',
+  quote = null,
+  attachments = [],
+  via = 'plain',
 }) {
   if (!validSessionId(from)) {
     throw new Error('codex_derive_session: 需要有效的当前会话 ID。');
@@ -255,9 +429,9 @@ export async function deriveSession({
     purposeError = String(error?.message ?? error);
   }
 
-  // Inherit the complete intent ledger without mutating or freezing the parent.
+  // Inherit the complete intent ledger without mutating or freezing the parent (skipped in lightweight ask mode).
   let inheritedIntents = [];
-  const effectiveIntentStore = intentStore ?? (stateDirectory ? createIntentStore(stateDirectory) : null);
+  const effectiveIntentStore = mode === 'ask' ? null : (intentStore ?? (stateDirectory ? createIntentStore(stateDirectory) : null));
   if (effectiveIntentStore) {
     try {
       const resolvedActiveGeminiWrites = typeof activeGeminiWrites === 'function'
@@ -312,13 +486,14 @@ export async function deriveSession({
   const titleStep = await renameSession(controller, to, validated.purpose);
   const placed = await placeInWorkspace(typeof workspaces === 'function' ? workspaces() : workspaces, from, to, { copyPin: false });
 
+  const normalizedAttachments = Array.isArray(attachments) ? attachments : [];
   const promptText = buildDerivePrompt({
     from,
     fromTitle,
     purpose: validated.purpose,
     task: validated.task,
     context: plain
-      ? plainDeriveContext({ parentPurpose: purposeStore.resolve?.(from, { aliases })?.purpose, hasIntents: inheritedIntents.length > 0 })
+      ? plainDeriveContext({ parentPurpose: purposeStore.resolve?.(from, { aliases })?.purpose, hasIntents: inheritedIntents.length > 0, mode, via })
       : validated.context,
     base: validated.base,
     cwd,
@@ -326,11 +501,18 @@ export async function deriveSession({
     transcriptError,
     sessionRead: typeof sessionRead === 'function' ? Boolean(sessionRead()) : Boolean(sessionRead),
     inheritedIntents,
+    mode,
+    quote,
+    attachmentCount: normalizedAttachments.length,
   });
 
-  const delivery = await deliver(controller, to, promptText, deliverWaitMs, {
-    requestIdPrefix: 'derive-',
-    mode: 'queue',
+  const delivery = await deliverWithAttachments({
+    ctx,
+    controller,
+    sessionId: to,
+    text: promptText,
+    attachments: normalizedAttachments,
+    waitMs: deliverWaitMs,
   });
 
   const ownTranscript = transcripts?.find((t) => t.sessionId === from && t.file)?.file;
@@ -343,6 +525,9 @@ export async function deriveSession({
     cwd: cwd ?? null,
     agent_preset: agentPreset ?? null,
     base: validated.base,
+    mode,
+    ...(normalizedAttachments.length ? { attachment_count: normalizedAttachments.length } : {}),
+    ...(quote ? { has_quote: true } : {}),
     delivered: delivery.delivered,
     renamed: titleStep === 'set',
     ...(titleStep !== 'set' ? { rename_status: titleStep } : {}),
