@@ -134,6 +134,8 @@ function bindFirstParty(firstParty, tools, ctx) {
   };
 }
 
+const FROM_TOOL_CALL = Symbol('fromToolCall');
+
 export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTools, ctx) {
   if (cfg.plannerFallback !== 'guarded') return;
   const pinned = new Map(registered);
@@ -149,17 +151,29 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
     PLANNER_TOOLS.has(name) || Object.hasOwn(SHELL_TOOLS, name) ||
     (!name.includes('__') && !name.startsWith('wsl-') && knownReader(name))));
   const profilePin = bindFirstParty(firstParty, tools, ctx);
+  const globalHiddenTool = (name) => tools.executable?.(name) ?? tools.get?.(name);
   // DSH 的 agent 局部注册能遮蔽全局同名工具，按本步骤实际可执行的定义核对。
   cfg.plannerToolAllowed = (name, exec) => {
     pin(name);
     if (!pinned.has(name) && !firstParty.has(name)) return false;
-    const tool = tools.get?.(name, exec.agent, exec.toolSet);
+    let tool = tools.get?.(name, exec.agent, exec.toolSet);
+    // local-tool-slim 隐藏的工具在 tool_call 外层预检时还未叠进 exec.toolSet，
+    // 改核对 tool-slim 将要叠加的全局可执行定义；真正执行时内层仍会按叠加后的 toolSet 再次核对。
+    if (!tool && exec?.[FROM_TOOL_CALL]) tool = globalHiddenTool(name);
     const expected = pinned.get(name) ?? profilePin(name, exec.agent, tool);
     return typeof expected === 'function' && expected === tool?.execute;
   };
   // 热重载瞬间的旧步骤 toolSet 可能短暂丢失插件自身工具，给出可重试提示而非误报永久不可用。
   cfg.plannerToolReloading = (name, exec) =>
     registered.has(name) && !tools.get?.(name, exec.agent, exec.toolSet);
+  // 已被 local-tool-slim 隐藏但全局已锁定可信实现的首方工具，直接调用时提示改走 tool_call。
+  cfg.plannerToolHidden = (name, exec) => {
+    if (exec?.[FROM_TOOL_CALL] || (!pinned.has(name) && !firstParty.has(name))) return false;
+    if (tools.get?.(name, exec.agent, exec.toolSet)) return false;
+    const tool = globalHiddenTool(name);
+    const expected = pinned.get(name) ?? profilePin(name, exec.agent, tool);
+    return typeof expected === 'function' && expected === tool?.execute;
+  };
 }
 
 const restrictedTarget = name => toolAction(name) === 'dev_stage_call' ||
@@ -189,7 +203,7 @@ function expandedCall(exec) {
   if (child.name.toLowerCase() === 'update_goal' && args?.action === 'complete') {
     throw new Error('目标完成须直接调用 update_goal');
   }
-  return { ...exec, name: child.name, arguments: args };
+  return { ...exec, name: child.name, arguments: args, [FROM_TOOL_CALL]: true };
 }
 
 function matchesTool(lower, patterns) {
@@ -1357,6 +1371,9 @@ export function decide(exec, cfg) {
   if (guarded && !cfg.plannerToolAllowed?.(tool, exec)) {
     if (cfg.plannerToolReloading?.(tool, exec)) {
       return `[codex-conductor] 插件正在热重载，${tool} 在本步工具表里尚未刷新，请直接重试。`;
+    }
+    if (cfg.plannerToolHidden?.(tool, exec)) {
+      return `[codex-conductor] ${tool} 当前已被工具精简隐藏、不在本会话直接工具表中，请改用 tool_call({"name":${JSON.stringify(tool)},"arguments":{...}}) 调用。`;
     }
     return unavailable('未绑定可信实现或实现已变更');
   }

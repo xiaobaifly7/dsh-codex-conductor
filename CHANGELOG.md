@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.293` 修复受管模式下经 `tool_call` 调用被 `local-tool-slim` 隐藏首方工具被误拒
+
+- **修复 `tool_call` 预检隐藏工具误拒**：`local-tool-slim` 隐藏的首方工具（如 `search_context`、`decompress`、`acp_status`、`acp_cache`、`obsidian_frontmatter` 等）在 `tool_call` 外层护栏预检时还未由 `tool-slim` 叠加进 `exec.toolSet`，导致 `tools.get(name, agent, toolSet)` 返回 `undefined` 而被误拒。现外层 `tool_call` 预检在 `toolSet` 缺失时改核对 `tools.executable(name)` 的全局已锁定实现，真正执行时内层仍严格按叠加后的 `toolSet` 二次核对；篡改实现仍一律拒绝。
+- **改善直接误调隐藏首方工具的提示**：当模型直接调用已被 `local-tool-slim` 隐藏但全局已锁定可信实现的首方工具（如直接调用 `search_context`）时，不再误报“受管模式下不可用、重试不会成功、请结束本轮”，而是明确提示改用 `tool_call({"name":...,"arguments":{...}})` 调用。
+
 `0.9.292` 修复受管模式 Hindsight/tool-slim/热重载误拒、续接链已结案旧父单卡单与 DG1 误拦
 
 - **解除受管模式（`plannerFallback: guarded`）与 Hindsight 错误门禁死锁及首方工具误拒**：
