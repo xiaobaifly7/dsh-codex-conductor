@@ -3928,7 +3928,7 @@ test('Review #9: perJob true->false blocks mergeJobToConv while a write job is r
 // and left in-scope evidence UNTRACKED (the runner stages only delivery.changed), parked at merge_blocked/job_dirty.
 // With evidenceCopy the leftover is byte-identical to the runner's own evidence_dir file: the evidence copy the runner's
 // anti-fabrication check deliberately refuses to attribute, which reconcile must not commit either.
-async function reconcileStuckEvidenceSlot({ evidenceCopy }, check) {
+async function reconcileStuckEvidenceSlot({ evidenceCopy, unreadableEvidenceDir = false }, check) {
   const { base, root, git } = await makeTempGitRepo('conductor-perjob-evid-');
   try {
     const { mkdirSync } = await import('node:fs');
@@ -3951,6 +3951,7 @@ async function reconcileStuckEvidenceSlot({ evidenceCopy }, check) {
     j1.evidence_dir = path.join(base, 'runner-evidence');
     mkdirSync(j1.evidence_dir, { recursive: true });
     writeFileSync(path.join(j1.evidence_dir, 'run.log'), evidenceCopy ? 'evidence line\n' : 'runner own log\n');
+    if (unreadableEvidenceDir) j1.evidence_dir = '/home/runner/.local/state/codex-runner/jobs/PJ-1/evidence'; // WSL-only path
     j1.status = 'completed'; j1.execution_status = 'completed'; j1.verification_status = 'verified';
     j1.worktree_commit = commit1;
     j1.files_changed = [{ path: 'src/a.txt' }]; // runner reported only the deliverable, not the evidence
@@ -3994,6 +3995,13 @@ test('worktree-evidence leftover: a leftover byte-identical to the runner eviden
     assert.match(git(slotPath, 'status', '--porcelain'), /\?\? proof\//, 'evidence copy stays untracked');
     assert.equal(git(convWt, 'rev-parse', 'HEAD').trim(), convBefore, 'conv untouched');
     assert.equal(existsSync(path.join(convWt, 'proof', 'run.log')), false, 'evidence copy never reaches conv');
+  }));
+
+test('worktree-evidence leftover: an evidence_dir that cannot be read from this host fails closed and the slot stays merge_blocked', () =>
+  reconcileStuckEvidenceSlot({ evidenceCopy: false, unreadableEvidenceDir: true }, ({ git, convWt, convBefore, after, slotPath, commit1 }) => {
+    assert.equal(after?.status, 'merge_blocked', 'unverifiable evidence_dir keeps the slot blocked for a human');
+    assert.equal(git(slotPath, 'rev-parse', 'HEAD').trim(), commit1, 'no auto-commit on the job branch');
+    assert.equal(git(convWt, 'rev-parse', 'HEAD').trim(), convBefore, 'conv untouched');
   }));
 
 test('Review #10b/c: verify fast-path skips in_use slot and slot writes never wipe concurrent verify_job_ids', async () => {
