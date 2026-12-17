@@ -6,6 +6,7 @@
 
 - 在任意对话里发“另开对话，<新目的>”，插件立即在同一项目新建对话，不经原会话的规划器，也不等原对话这一轮结束。语音输入常见说法（“另开一个对话 X”“另开个新对话。X”“另开对话：X”，全角半角标点、前后空白）都认。新对话标题取原话前 18 个字，首条消息带原话、原对话目的清单和全文入口，背景说明由插件机械生成。
 - 这条消息由插件消费：原对话忙时，新对话建好后从队列移除；空闲时从被认领的那一步拿掉，不调用模型。等待中的 `codex_status` 不被它叫醒。新对话建失败时原消息不动，进入模型时附上失败原因；已交接的只读旧会话拒绝执行。同一条消息只处理一次。
+- 原会话认领到这条消息时最多等派生 `plainDeriveWaitSeconds` 秒（默认 20）；用户点停止立即放开。等不到时原消息照常进入模型并附说明，派生在后台接着跑、不会派生第二次，后来没建成会在原会话留一条带原话的说明（不叫醒模型）。整步拿掉后，等待期间排进来的用户消息和允许自动开轮的任务通知会在会话转空闲后接着处理；用户点停止前派出的任务的通知照旧不开轮。
 - 只认真人消息，Whaleness（`dsh-plugin-mobile-gateway`）和 AI Hub（`dsh-mobile-plugin`）转发的消息可以触发；插件代发、自动续接、交接、夜间代答、核验回执、子代理消息和带附件的消息不触发。
 - `0.9.246` 起“本插件在任何路径都不移除、清空、前置用户消息”的规则保留，这是唯一例外，只放行真人发出、已成功派生的这一条“另开对话”消息。`codex_derive_session` 工具和 `POST /dsh-codex-conductor/session/derive` 面板接口不变。
 
@@ -730,6 +731,7 @@ Unreleased: one-line new conversation
 
 - Send "另开对话，<new purpose>" in any conversation and the plugin immediately creates a new conversation in the same project, without the original planner and without waiting for its turn to end. Common spoken variants and full- or half-width punctuation are accepted. The title is the first 18 characters of the words; the first message carries the words verbatim, the original purpose ledger and the transcript entry, with a mechanically generated background note.
 - The plugin consumes that message: when the original conversation is busy it leaves the queue once the new conversation exists; when idle it is dropped from the claimed step without a model call. It does not wake a waiting `codex_status`. If creation fails the message stays untouched and the reason is attached when it reaches the model; handed-over read-only sessions refuse. Each message is handled once.
+- The claiming step waits at most `plainDeriveWaitSeconds` (default 20) for the derive and is released at once by a user stop; after that the message enters the model with a note while the derive continues in the background without deriving twice, and a later failure leaves a non-waking note with the original words. After a step is cleared, user messages and eligible job notices queued during the wait are processed once the session is idle; notices of jobs started before a user stop still do not open a turn.
 - Only human messages trigger, including those relayed by Whaleness (`dsh-plugin-mobile-gateway`) and AI Hub (`dsh-mobile-plugin`); plugin, auto-resume, handover, night auto-answer, verification, subagent and attachment messages do not.
 - The `0.9.246` rule that the plugin never removes, clears or prepends user messages stays; this successfully derived human command is the only exception. `codex_derive_session` and `POST /dsh-codex-conductor/session/derive` are unchanged.
 
