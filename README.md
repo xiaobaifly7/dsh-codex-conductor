@@ -6,6 +6,16 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 当前版本为 `0.9.287`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
 
+### 一句话另开对话
+
+在任意对话里发“另开对话，<新目的>”。
+
+不用键盘、斜杠命令或面板按钮，手机语音输入也行（Whaleness、AI Hub 都可以）。“另开一个对话 X”“另开个新对话。X”“另开对话：X”这类说法都认，标点全角半角都行；“另开对话”后面要停顿出一个标点或空格，连写的“另开对话的功能…”“另开对话吗？”是在聊这个功能，不触发。插件收到后立刻在同一项目（同一工作目录、同一 Agent 预设）新建一个对话，原对话正在跑也不用等它这一轮结束，原对话的规划器不参与。新对话标题取 X 的前 18 个字，首条消息带 X 原话、原对话的目的清单和原对话全文入口，新对话先读原文再开工。新对话出现在同一项目的对话列表里。
+
+原对话照常跑。这条“另开对话”消息由插件消费，不再交给原对话的模型：原对话忙时它在队列里，新对话建好后从队列移除；原对话空闲时宿主会照常开一个回合边界，但插件把这条消息从这一步拿掉，不调用模型。这是插件唯一会移除的用户消息，其他消息一律不动。新对话没建成时原消息原样保留，原对话的模型处理它时会看到失败原因并告诉你；已交接出去的只读旧会话不执行，会提示到新会话里再发。
+
+只认真人发的消息：桌面输入框、Whaleness 和 AI Hub 转发的消息都算；插件代发、自动续接、交接、夜间代答、核验回执和子代理消息都不触发。带图片或文件的消息也不触发。原对话里不另写“已另开对话”的提示，宿主没有不经模型往对话里写可见提示的接口；在对话列表里看新对话即可。
+
 ### 自动续接时补交 Gemini 作业
 
 `plannerFallback` 默认 `off`，`observe` 只提示补交机会。启用 `guarded` 后，受管的 DeepSeek 原会话可在自动续接、Goal 续轮、重启或热重载恢复时直接检查并补交符合条件的 Gemini 作业。即使恢复时无法确定日志位置，只要当前会话日志可读，也无需用户再发消息。完整拒答通过本地资格检查后，DeepSeek 可调用 `codex_planner_fallback(action="inspect")`。宿主提供 `plannerFallbackPolicy` 时还须取得明确授权。过滤、策略拒答和高风险作业仍受拦截。零产物须核实交付缺口。
@@ -758,6 +768,14 @@ python3 tools/dispatch_stats.py selftest
 Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the model comparison. Override the default `~/.local/state/codex-runner/jobs` with `--jobs-dir`. Only A/B-marked jobs count. Completion and review shares use job totals, self-reported shares use criterion totals, and final outcomes use threads and their continuation chains. Rework counts rounds after the first job in each group. Median duration uses recorded durations.
 
 The current version is `0.9.287`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
+
+### One-line new conversation
+
+Send "另开对话，<new purpose>" in any conversation.
+
+No keyboard, slash command or panel button is needed, so phone voice input works (Whaleness and AI Hub). The plugin creates a conversation in the same project (same working directory and agent preset) right away, even while the original one is running, without involving its planner. The title is the first 18 characters of the purpose, and the first message carries the words verbatim, the original purpose ledger and its transcript entry. The new conversation shows up in the project's conversation list.
+
+The original conversation keeps running. The plugin consumes the command: queued, it is removed once the new conversation exists; idle, the host opens a turn boundary but the plugin drops the message from that step without a model call. This is the only user message the plugin removes. If creation fails the message stays and the model sees the reason; handed-over read-only sessions refuse. Only human messages count (desktop input, Whaleness, AI Hub); plugin, auto-resume, handover, night auto-answer, verification, subagent and attachment messages do not. No notice is written into the original conversation, because the host has no way to add a visible note there without the model.
 
 ### Completing Gemini jobs after automatic recovery
 

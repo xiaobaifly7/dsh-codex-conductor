@@ -84,7 +84,7 @@ const {
   isUnstartedBaselineFailure, isUncontinuableFailedJob, autoResolveConflictKey,
   AUTO_RESOLVE_MAX_ATTEMPTS, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS, UTTERANCE_ID_RE,
 } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
-const { deriveSession, steerDeriveSession } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
+const { deriveSession, parsePlainDeriveTrigger, plainDerivePurpose, steerDeriveSession } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
 const {
   DISPATCH_GRACE_MS, buildDagToolSchema, validateDagActionKeys, validateDagSubmit, createDagRecord,
   createDagStore, recomputeDagStates, applyExecutionSettled, applyVerificationSettled, applyReviewRecorded,
@@ -7577,6 +7577,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return true;
   }
 
+  // 一句话另开对话的触发判定：真人消息、全是文字、以“另开对话”开头，返回新目的原话。两个手机入口 Whaleness（dsh-plugin-mobile-gateway）
+  // 和 AI Hub（dsh-mobile-plugin）都经宿主 session.prompt 以 owner 身份转发，source 为 { kind: 'user', rpcId[, clientTimeZone] }，与桌面输入框同形。
+  // 带图片或文件的不算：消费这条消息会连附件一起丢掉。
+  function plainDeriveTask(message) {
+    if (!isHumanWakeMessage(message) || !message.content.every((c) => c?.type === 'text' && typeof c.text === 'string')) return null;
+    return parsePlainDeriveTrigger(message.content.map((c) => c.text).join('\n'));
+  }
+
   function inboxTarget(agent, message) {
     const match = (list) => Array.isArray(list) && list.some((m) => m === message || (typeof message.id === 'string' && message.id && m?.id === message.id));
     if (match(agent?.inbox?.nextStep)) return 'next-step';
@@ -7618,7 +7626,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     };
     const handleMessage = (agent, message) => {
       if (disposed || woke) return;
-      if (!isLiveSessionAgent(agent) || !isHumanWakeMessage(message)) return;
+      // “另开对话”由插件直接处理，不是说给原会话的话，不叫醒等待中的规划器。
+      if (!isLiveSessionAgent(agent) || !isHumanWakeMessage(message) || plainDeriveTask(message)) return;
       const target = inboxTarget(agent, message);
       if (target === 'next-step') {
         if (typeof message.id === 'string' && promoting.has(message.id)) return;
@@ -15527,6 +15536,50 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
   });
 
+  // 一句话另开对话：用户在任意对话里发“另开对话，<新目的>”，插件不经原会话的规划器、不等这一轮结束，直接按原话派生同项目新对话。
+  // 这是“本插件不移除用户消息”的唯一例外：只消费这一条真人下的命令。派生成功后才把它移出原会话队列；原会话空闲时宿主已经认领了它，
+  // 就在这一步把它拿掉，回合不调用模型就结束。派生失败或会话已交接时原消息不动，它进入模型时附上原因。同一条消息只处理一次。
+  const plainDerives = store.plainDerives ??= new Map();
+  const plainDerived = (result) => result?.status === 'ok' || result?.stage === 'purpose';
+  function startPlainDerive(agent, message) {
+    const known = typeof message?.id === 'string' && plainDerives.get(message.id);
+    if (known || !agent?.id) return known || undefined;
+    const task = plainDeriveTask(message);
+    if (!task) return;
+    if (plainDerives.size >= 500) plainDerives.delete(plainDerives.keys().next().value);
+    const outcome = (async () => {
+      const successor = await handoverBlocker(ctx, aliases, agent.id, handoverDeps);
+      if (successor) return { status: 'refused', error: `本会话已交接给会话 ${successor}，是只读旧会话，请到会话 ${successor} 里再发` };
+      return await deriveSession({
+        ctx, from: agent.id, parentAgent: agent, args: { purpose: plainDerivePurpose(task), task }, plain: true,
+        stateDirectory, purposeStore, intentStore, mergeHealthStore, autoResolveStore,
+        activeGeminiWrites: [...activeGeminiWrites.values()], conductor, aliases, workspaces,
+        sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+      });
+    })().catch((error) => ({ status: 'failed', error: errorText(error) }));
+    plainDerives.set(message.id, outcome);
+    void outcome.then(async (result) => {
+      if (!plainDerived(result)) {
+        ctx.logger?.warn?.(`[codex-conductor] 会话 ${agent.id} 的“另开对话”没有执行，原消息保留：${result?.error ?? result?.status}`);
+        return;
+      }
+      ctx.logger?.info?.(`[codex-conductor] 会话 ${agent.id} 按用户“另开对话”派生了会话 ${result.session_id}（${result.title}）。`);
+      const live = ctx.get?.('agents')?.get?.(agent.id) ?? agent;
+      if (![...(live.inbox?.nextTurn ?? []), ...(live.inbox?.nextStep ?? [])].some((m) => m?.id === message.id)) return;
+      // 移除没成功时，这条消息被认领的那一步仍会把它拿掉。
+      try {
+        await ctx.get?.('sessionController')?.updateQueue?.({ sessionId: agent.id, itemId: message.id, action: { kind: 'remove' } });
+      } catch (error) {
+        ctx.logger?.warn?.(`[codex-conductor] 会话 ${agent.id} 的“另开对话”已派生，从队列移除原消息失败：${errorText(error)}`);
+      }
+    });
+    return outcome;
+  }
+  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    try { startPlainDerive(agent, message); }
+    catch (error) { ctx.logger?.warn?.(`[codex-conductor] “另开对话”检查失败：${errorText(error)}`); }
+  });
+
   // 宿主重开会清空内存任务表；只接回本会话已经登记、但未收到结算的 runner 作业。
   const recoverAgent = (agent) => {
     void recoverBackground(agent).catch((error) => {
@@ -15565,6 +15618,30 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
     } catch {}
     return next();
+  });
+  // 一句话另开对话：紧跟步数闸门注册，处在其余 pre-step 中间件外层，看到的是它们给出的最终决定。
+  ctx.on('agent/pre-step', async (step, next) => {
+    const pending = [];
+    try {
+      for (const message of step.messages ?? []) {
+        const outcome = startPlainDerive(step.agent, message);
+        if (outcome) pending.push([message.id, outcome]);
+      }
+    } catch (error) { ctx.logger?.warn?.(`[codex-conductor] “另开对话”检查失败：${errorText(error)}`); }
+    const decision = await next();
+    if (!pending.length || decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision;
+    const consumed = new Set();
+    const notes = [];
+    for (const [id, outcome] of pending) {
+      const result = await outcome;
+      if (plainDerived(result)) consumed.add(id);
+      else notes.push(`[codex-conductor] 用户上面这条“另开对话”插件没有执行：${result?.error ?? '原因未知'}。原消息已原样保留。` +
+        `请先把原因告诉用户${result?.status === 'refused' ? '' : '，需要时可按用户原话用 codex_derive_session 另开'}。`);
+    }
+    // 这一步认领的全是已派生的“另开对话”：整步拿掉，宿主不为它调用模型。
+    if (consumed.size === step.messages.length) return { ...decision, messages: [] };
+    return { ...decision, messages: [...decision.messages.filter((m) => !consumed.has(m?.id)),
+      ...notes.map((text) => ({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: `plugin:${name}` } }))] };
   });
   // 交接出去的会话收到 Codex 任务结束通知时转给继任会话，前任这一回合不调用模型就结束。
   ctx.on('agent/pre-step', async (step, next) => {

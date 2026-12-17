@@ -537,6 +537,21 @@ test('non-human messages (plugin notices, auto-resume, handover, subagent, tool-
   assert.deepEqual(res.job_ids, [j1]);
 });
 
+test('a human “另开对话” steer is handled by the plugin and does not wake codex_status', async (t) => {
+  const h = createWakeHarness(t);
+  const j1 = await h.startJob('long running readonly task plain derive');
+  let settled = false;
+  const waitPromise = h.waitStatus({ job_id: j1, wait_seconds: 60 }).then((res) => { settled = true; return res; });
+  waitPromise.catch(() => {});
+  await delay(40);
+  h.agent1.steer({ id: 'plain-derive-1', role: 'user', content: [{ type: 'text', text: '另开对话，补登录超时单测' }], source: { kind: 'user', rpcId: 'mobile:cm-9' } });
+  await delay(180);
+  assert.equal(settled, false, 'the trigger is not addressed to the waiting planner');
+  h.agent1.steer({ id: 'human-after-trigger', role: 'user', content: [{ type: 'text', text: '真人发话' }], source: { kind: 'user', rpcId: 'rpc-human-2' } });
+  const res = await Promise.race([waitPromise, delay(1500).then(() => { throw new Error('genuine human steer did not wake'); })]);
+  assert.equal(res.status, 'yielded_to_user');
+});
+
 test('messages from another session never wake this session codex_status', async (t) => {
   const h = createWakeHarness(t);
   const j1 = await h.startJob('long running readonly task session-isolation');
