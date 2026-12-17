@@ -13,7 +13,7 @@ const {
   writeTextAtomic,
   writeTranscripts,
 } = await import(new URL(`./handover.mjs${reloadQuery}`, import.meta.url));
-const { findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
+const { findGitRoot, normalizePurpose, PURPOSE_MAX_CHARS } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
 const { buildSessionIntents, createIntentStore, formatInheritedIntentsSection } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
 
 export const DERIVE_BASE_MODES = ['main'];
@@ -21,7 +21,32 @@ export const DERIVE_TASK_MAX_CHARS = 20_000;
 export const DERIVE_CONTEXT_MAX_CHARS = 30_000;
 export const DERIVE_PANEL_TASK_MAX_CHARS = 4_000;
 
-export function validateDeriveArgs(args) {
+// 一句话另开对话：消息以“另开对话”（可带“一个/个”“新/新的”）开头，后面跟分隔符和新目的；语音输入常把标点识别成全角或半角。
+const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话[\s，,：:。．.、！!？?；;…—–~～-]*/u;
+
+// 返回用户原话里的新目的（只去掉首尾空白，逐字保留）；不是触发句或没写新目的时返回 null。
+export function parsePlainDeriveTrigger(text) {
+  if (typeof text !== 'string') return null;
+  const match = PLAIN_DERIVE_TRIGGER.exec(text);
+  return (match && text.slice(match[0].length).trim()) || null;
+}
+
+// 新对话标题：原话前 18 个字，只截取不改写（换行等空白并成一个空格，标题里放不下换行）。
+export function plainDerivePurpose(task) {
+  return Array.from(String(task ?? '').replace(/\s+/g, ' ').trim()).slice(0, PURPOSE_MAX_CHARS).join('');
+}
+
+// 一句话另开对话不经规划器，背景摘要由插件机械生成：指向原对话全文和目的清单。
+export function plainDeriveContext({ parentPurpose, hasIntents }) {
+  return [
+    '本对话由用户在原对话里发“另开对话”直接派生：插件按用户原话建立，原对话的规划器没有参与，没有为新目的写背景摘要。',
+    '上面“任务描述”就是用户的原话（逐字）。背景请先读下面“原会话全文入口”里的原对话全文，找出与新目的有关的结论、路径和分工，再开始规划。',
+    parentPurpose ? `原对话的一句话目的：${parentPurpose}` : '原对话没有登记一句话目的。',
+    hasIntents ? '原对话的目的清单见上面“继承的目的清单”。' : '原对话没有登记目的清单。',
+  ].join('\n');
+}
+
+export function validateDeriveArgs(args, { requireContext = true } = {}) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw new Error('codex_derive_session: 参数必须是对象。');
   }
@@ -38,11 +63,13 @@ export function validateDeriveArgs(args) {
   if (Array.from(task).length > DERIVE_TASK_MAX_CHARS) {
     throw new Error(`codex_derive_session: task 超过 ${DERIVE_TASK_MAX_CHARS} 字上限。`);
   }
-  if (typeof args.context !== 'string' || !args.context.trim()) {
+  if (!requireContext && args.context === undefined) {
+    // 一句话另开对话：context 由 deriveSession 在继承目的之后机械生成。
+  } else if (typeof args.context !== 'string' || !args.context.trim()) {
     throw new Error('codex_derive_session: context 不能为空，请写明针对新目的的背景摘要、已知结论、关键路径与分工边界。');
   }
-  const context = args.context.trim();
-  if (Array.from(context).length > DERIVE_CONTEXT_MAX_CHARS) {
+  const context = args.context?.trim();
+  if (context && Array.from(context).length > DERIVE_CONTEXT_MAX_CHARS) {
     throw new Error(`codex_derive_session: context 超过 ${DERIVE_CONTEXT_MAX_CHARS} 字上限。`);
   }
   const base = args.base === undefined ? 'main' : args.base;
@@ -152,6 +179,7 @@ export async function deriveSession({
   workspaces,
   sessionRead = () => false,
   deliverWaitMs = 5_000,
+  plain = false,
 }) {
   if (!validSessionId(from)) {
     throw new Error('codex_derive_session: 需要有效的当前会话 ID。');
@@ -159,7 +187,7 @@ export async function deriveSession({
   if (!stateDirectory || !purposeStore) {
     throw new Error('codex_derive_session: 需要插件状态目录与目的存储。');
   }
-  const validated = validateDeriveArgs(args);
+  const validated = validateDeriveArgs(args, { requireContext: !plain });
   const controller = ctx?.get?.('sessionController');
   if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
     throw new Error('codex_derive_session: sessionController 不可用，无法派生新会话。');
@@ -282,7 +310,9 @@ export async function deriveSession({
     fromTitle,
     purpose: validated.purpose,
     task: validated.task,
-    context: validated.context,
+    context: plain
+      ? plainDeriveContext({ parentPurpose: purposeStore.resolve?.(from, { aliases })?.purpose, hasIntents: inheritedIntents.length > 0 })
+      : validated.context,
     base: validated.base,
     cwd,
     transcripts,
