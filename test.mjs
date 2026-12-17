@@ -2767,7 +2767,8 @@ test('runtime status shows loaded service tier and sanitized gateway settings', 
 test('automatic inbox wake is enabled by default and the typed configuration can disable its listeners', () => {
   for (const [setting, enabled] of [[undefined, true], [false, false], ['false', true]]) {
     const h = harness({ config: { autoWakeBlockedInbox: setting } });
-    assert.equal(typeof h.handlers['agent/inbox/inserted'], enabled ? 'function' : 'undefined');
+    // 收件箱插入事件还有“另开对话”监听，按自动唤醒独有的 agent/disposed 监听判断。
+    assert.equal(typeof h.handlers['agent/disposed'], enabled ? 'function' : 'undefined');
     assert.equal(JSON.parse(readFileSync(path.join(localAppData, 'dsh-codex-conductor', 'loaded.json'), 'utf8')).autoWakeBlockedInbox, enabled);
     assert.equal(h.warnings.some(text => text.includes('autoWakeBlockedInbox')), typeof setting === 'string');
   }
@@ -12537,4 +12538,12 @@ test('restart-queue integration: index.mjs pre-step prepends continuation for to
   );
   assert.deepEqual(decUser.messages.map(m => m.id), ['rq-int-u1']);
   assert.equal(fs.existsSync(path.join(localAppData, 'dsh-codex-conductor', 'deferred-queued-messages.json')), false);
+
+  // 3. 唯一例外只放行真人发出、已派生成功的“另开对话”：带 via 的桥接消息即使是这句话也原样进入。
+  const viaTrigger = { ...uBridge, id: 'rq-int-u2', content: [{ type: 'text', text: '另开对话，补单测' }] };
+  const decTrigger = await h.handlers['agent/pre-step'](
+    { agent, turn: 21, step: 1, messages: [viaTrigger] },
+    async () => ({ kind: 'enter', messages: [viaTrigger] }),
+  );
+  assert.deepEqual(decTrigger.messages.map(m => m.id), ['rq-int-u2']);
 });
