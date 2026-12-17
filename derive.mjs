@@ -23,13 +23,19 @@ export const DERIVE_PANEL_TASK_MAX_CHARS = 4_000;
 
 // 一句话另开对话：消息以“另开对话”（可带“一个/个”“新/新的”）开头，后面跟分隔符和新目的；语音输入常把标点识别成全角或半角。
 // “另开对话”后面至少要有一个空白或标点：连写的“另开对话的功能…”“另开对话吗？”“另开对话框…”是在说这个功能或界面，不算触发；问号也不算分隔（“另开对话？…”是在问）。
-const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话[\s，,：:。．.、！!；;…—–~～-]+/u;
+// 用户照着说明把新目的写在括号里（“另开对话（X）”“另开对话<X>”）也认，左括号算分隔，末尾的右括号去掉。
+const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话[\s，,：:。．.、！!；;…（(【[<＜《「—–~～-]+/u;
+const PLAIN_DERIVE_OPEN = /[（(【[<＜《「]/u;
+const PLAIN_DERIVE_CLOSE = /[）)】\]>＞》」]+$/u;
 
-// 返回用户原话里的新目的（只去掉首尾空白，逐字保留）；不是触发句或没写新目的时返回 null。
+// 返回用户原话里的新目的（只去掉首尾空白和包住它的括号，其余逐字保留）；不是触发句或没写新目的时返回 null。
 export function parsePlainDeriveTrigger(text) {
   if (typeof text !== 'string') return null;
   const match = PLAIN_DERIVE_TRIGGER.exec(text);
-  return (match && text.slice(match[0].length).trim()) || null;
+  if (!match) return null;
+  let task = text.slice(match[0].length).trim();
+  if (PLAIN_DERIVE_OPEN.test(match[0])) task = task.replace(PLAIN_DERIVE_CLOSE, '').trim();
+  return task || null;
 }
 
 // 新对话标题：原话前 18 个字，只截取不改写（换行等空白并成一个空格，标题里放不下换行）。
