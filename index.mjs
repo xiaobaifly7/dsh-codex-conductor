@@ -8844,6 +8844,62 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return { scope, writableRoots, cwd, copyPaths: slot?.copy_paths, copyBaselines: slot?.copy_baselines,
       preservedUntracked: jobValue?.worktree_preserved_untracked ?? slot?.worktree_preserved_untracked };
   };
+  // 已验收完成（mayDeliver 且无在跑核验）的 ahead 槽，若合并仅因本单 scope 内的 untracked 遗留证据卡在
+  // merge_blocked，就把这些遗留提交到任务分支后放行——等同人工 SOP，但更严：只提交 untracked（任何 tracked
+  // 改动一律放弃交人工）、限本单 scope、尊重 .gitignore（--untracked-files=all 不列忽略文件）、排除 copy 输入与
+  // preserved、跳过自动解冲突/补交槽。不改任何合并/收尾守卫；越界、异常或 git 锁一律 fail-closed 保留 merge_blocked。
+  async function autoCommitLeftoverEvidence(slot, st) {
+    if (!slot?.path || !slot.branch || !slot.repo || !st || !mayDeliver(st)) return null;
+    // 只对验收已结清（verified / report_accepted / accepted_deviations）的任务自动提交遗留；
+    // 仅 completed、尚未验收/核验的任务一律交人工，避免把未核验产物连同遗留一起放行。
+    if (!CLOSED.includes(st.verification_status)) return null;
+    if ((slot.verify_job_ids?.length ?? 0) !== 0) return null;
+    if (slot.planner_parent_job_id || slot.auto_resolve ||
+        st.context?.routing?.auto_resolve || st.context?.routing?.auto_resolve_kind) return null;
+    // 用过忽略输入隔离（copy_paths/旧版未校验输入）或带继承提交的槽位，合并管线另有剥离与校验职责，
+    // 「仅因 untracked 遗留卡死」不成立；一律 fail-closed 交原流程/人工，不自动提交。
+    if ((slot.copy_paths?.length ?? 0) > 0 || (slot.inherited_commits?.length ?? 0) > 0 || unverifiedLegacyInputs(slot)) return null;
+    const disk = await jobWorktreeStatus(slot, { baseBranch: baseBranchForSlot(slot) }).catch(() => null);
+    if (!disk || disk.exists !== true || disk.unknown || disk.in_progress || disk.merging || !(disk.ahead > 0)) return null;
+    // 必须在登记分支上（不猜测 detached 或换了分支的槽）。
+    const head = await gitRun(slot.path, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    if (head.code !== 0 || head.stdout.trim() !== slot.branch) return null;
+    const status = await gitRun(slot.path, ['status', '--porcelain', '-z', '--untracked-files=all']);
+    if (status.code !== 0) return null;
+    const rows = status.stdout.split('\0').filter(Boolean);
+    // 任何非 '?? '（tracked 改动、暂存、删除、中间态）都说明有真实未提交工作，放弃自动提交，保留给人工。
+    if (!rows.length || rows.some(r => !r.startsWith('?? '))) return null;
+    const { scope, cwd, copyPaths, preservedUntracked } = slotMergeDeletionOpts(slot, st);
+    const skip = new Set([...(copyPaths ?? []), ...(preservedUntracked ?? [])]
+      .filter(p => typeof p === 'string' && p).map(p => pathKey(p)));
+    const base = cwd || slot.path;
+    const allowAll = !Array.isArray(scope) || !scope.length || scope.some(s => s === '.' || s === './');
+    const roots = allowAll ? [slot.path] : scope.filter(s => typeof s === 'string' && s).map(s => path.resolve(base, s));
+    if (!roots.length) return null;
+    const files = [];
+    for (const row of rows) {
+      const rel = row.slice(3);
+      if (skip.has(pathKey(rel))) continue; // copy 输入 / preserved：是输入，不提交
+      if (!roots.some(root => within(path.resolve(slot.path, rel), root))) return null; // 越界 untracked → 交人工
+      files.push(rel);
+    }
+    if (!files.length) return null;
+    const idopts = ['-c', 'user.name=codex-conductor', '-c', 'user.email=codex-conductor@localhost',
+      '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null'];
+    const added = await gitRun(slot.path, ['--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'],
+      { input: files.join('\0') });
+    if (added.code !== 0) return null;
+    const msg = `收尾遗留证据自动提交（${slot.job_id || slot.branch}）：解开 worktree_dirty`;
+    const committed = await gitRun(slot.path, [...idopts, 'commit', '-m', msg]);
+    if (committed.code !== 0) {
+      await gitRun(slot.path, ['reset', '--quiet', 'HEAD', '--']).catch(() => {});
+      return null;
+    }
+    // 返回新的任务分支 HEAD：重试合并须以它为 expectedCommit（提交证据后 runner 的 worktree_commit 已不是分支 tip）。
+    const newHead = await gitRun(slot.path, ['rev-parse', '--verify', 'HEAD']);
+    if (newHead.code !== 0 || !newHead.stdout.trim()) return null;
+    return newHead.stdout.trim();
+  }
   // 仅当槽位唯一保留原因是 ignored_clash，且同时满足全部实时 git 不变量时，才不阻塞对话分支并回 main；
   // 任一条件读不到或出错一律 fail-closed 按阻塞处理：
   // 写单槽位：1) 实时 HEAD 是对话分支祖先；2) 工作区干净且非中间态；3) 分支存在且 ahead=0。
@@ -11333,8 +11389,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 const handled = await reconcileBrokenSlot(slot);
                 if (handled) continue;
               }
-              const merged = await mergeSlotToTarget(slot, st, signal).catch(() => null);
+              let merged = await mergeSlotToTarget(slot, st, signal).catch(() => null);
               if (!merged) continue;
+              // 仅因本单 scope 内 untracked 遗留证据卡死时，自动提交遗留（等同人工 SOP）后以新 HEAD 重试一次合并：
+              // 证据提交成为任务分支新 tip，须同步更新 expectedCommit（slot.commit / jobValue.worktree_commit），
+              // 否则 requireExpectedCommit 会以 commit_mismatch 继续拒绝。mergeJobToConv 的 checkJobAdditions 会在合并时
+              // 再次校验新增文件仍在 scope 内，作为第二道关。
+              if (merged.status === 'blocked' && ['job_dirty', 'worktree_dirty'].includes(merged.reason)) {
+                const evidenceHead = await autoCommitLeftoverEvidence(slot, st);
+                if (evidenceHead) {
+                  slot.commit = evidenceHead;
+                  const retried = await mergeSlotToTarget(slot, { ...st, worktree_commit: evidenceHead }, signal).catch(() => null);
+                  if (retried) merged = retried;
+                }
+              }
               if (merged.status === 'conflict') {
                 saveJobSlot({
                   ...slot, status: 'conflict', retained_reason: 'conflict',
