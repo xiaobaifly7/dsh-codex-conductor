@@ -127,7 +127,7 @@ test('trigger parser accepts spoken variants and keeps the new purpose verbatim'
     ['另开对话补单测', '补单测'],
     ['另开对话，第一行\n第二行', '第一行\n第二行'],
   ]) assert.equal(parsePlainDeriveTrigger(input), expected, input);
-  for (const input of ['另开对话', '另开对话。', '  另开对话，  ', '帮我另开对话，补单测', '我想另开一个对话做单测', '', undefined]) {
+  for (const input of ['另开对话', '另开对话。', '  另开对话，  ', '帮我另开对话，补单测', '我想另开一个对话做单测', '另开对话框里加个确认按钮', '另开一个对话框', '', undefined]) {
     assert.equal(parsePlainDeriveTrigger(input), null, String(input));
   }
   assert.equal(plainDerivePurpose('一二三四五六七八九十\n一二三四五六七八九十'), '一二三四五六七八九十 一二三四五六七');
