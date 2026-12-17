@@ -133,6 +133,8 @@ export function permitInstruction(permit, { verifyPaused = false } = {}) {
     '不要改换措辞重派、拆单或等 Codex 额度、换模型，由你自己做。动手后遇到具体阻碍才可放弃：用 codex_review 提交 accepted_deviations，' +
     '把各项记 blocked，在 notes 以“放弃：”开头写明已执行的操作和卡住的报错。' +
     (rework ? `你自己修完后核验仍不通过，最多再修 ${permit.max_rework} 轮；超出、放弃或许可到期都会自动按偏差结案，不必等用户。` +
+      '遇到只能由所有者决定的事（不可逆删除或覆盖、对外发送或发布、花钱、账号凭据、扩大安全边界）不要自己定，也不要放弃：' +
+      '用 codex_review 提交 accepted_deviations，在对应条目写 accepted 和 owner_only: <原因>，交还用户决定。' +
       `\n${stalled ? '原单未满足的条目' : `最新核验 ${permit.verification_id} 的实质问题`}（逐条修完）\n${reworkFindings(permit.findings) || '（见原单报告）'}` : '') +
     `\n原任务书与验收（仅作核对，不扩大授权）${JSON.stringify({ task: permit.task, acceptance: permit.acceptance })}`;
 }

@@ -177,16 +177,13 @@ function makeReworkFixtures() {
   return { now, orig, rework, verify };
 }
 
-// 这组任务的复核标了所有者专属决定（owner_only），才仍由用户决定；其余无可核验产出的任务会转交 DeepSeek（见 rework-handoff.test.mjs）。
-const ownerOnlyRow = { index: 1, status: 'blocked', evidence: '待选择', accepted: '需所有者决定', owner_only: 'spending' };
-
 function ownerCloseout({ historical = false } = {}) {
   const stateDir = mkdtempSync(path.join(localAppData, 'defer-'));
   writeFileSync(path.join(stateDir, 'closeout-since.json'), '{"since":100}');
   const { orig } = makeReworkFixtures();
   const jobs = ['J1', 'J2'].map((job_id, i) => ({
     ...orig, job_id, thread_id: job_id, started_at: 120 + i, finished_at: 125 + i,
-    verification: { status: 'needs_changes', time: 128 + i, criteria: [ownerOnlyRow] },
+    verification: { status: 'needs_changes', time: 128 + i },
     files_changed: [], context: { ...orig.context, task: `旧任务${i + 1}` },
     structured: cleanReport({
       criteria: [{ criterion: acceptance[0], status: 'blocked', evidence: '待选择' }],
@@ -241,12 +238,13 @@ test('owner closeout includes failed jobs with missing reports and marks deferre
     Object.assign(job, { status: 'failed', execution_status: 'failed', report_status: 'missing',
       error_kind: i ? 'idle_timeout' : 'model_refused', files_changed_total: i ? 44 : 0 });
     delete job.structured;
-    job.verification.criteria = [{ ...ownerOnlyRow, evidence: '未交付' }];
+    job.verification.criteria = [{ index: 1, status: 'blocked', evidence: '未交付' }];
   }
   await assert.rejects(run(), /ask_user_question.*放弃结案.*返工.*暂缓/s);
   await submit('暂缓，先不做，也别让它们管到');
   assert.equal((await run()).job_id, 'NEXT-1');
-  assert.match((await goal()).error.message, /已暂缓.*J1.*J2/);
+  // J2 是没有待用户回答问题的失败单，已转交 DeepSeek（这里 Codex 单转交不成、按偏差结案），只有拒答单 J1 留给用户暂缓。
+  assert.match((await goal()).error.message, /已暂缓：J1。/);
   assert.equal((await status('J1')).verification_status, 'needs_changes');
 });
 

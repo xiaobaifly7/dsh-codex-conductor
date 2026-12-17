@@ -1692,7 +1692,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const text = await (lastCheck ? conductor.waitJob(lastCheck, 0, lifetime.signal) : Promise.resolve(source))
           .then(check => closeReworkGap(source, check, 'DeepSeek 临时许可已到期，未在 4 小时内修完', agent, lifetime.signal, kind))
           .catch(error => `任务 ${item.job_id} 的 DeepSeek 临时许可已到期，自动按偏差结案失败：${errorText(error)}。请核对原单后按偏差结案。`);
-        if (canNotify()) void sendSessionMessage(ctx, item.owner, text, { signal: lifetime.signal, canNotify }).catch(autoVerifyWarning);
+        // 本单已暂缓或会话已停：只收回许可，单子保持原状。
+        if (text !== undefined && canNotify()) void sendSessionMessage(ctx, item.owner, text, { signal: lifetime.signal, canNotify }).catch(autoVerifyWarning);
         continue;
       }
       if (!canNotify()) continue;
@@ -3191,9 +3192,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     await permitNotice(source, original);
     return activePermits(agent, source.job_id).length > 0;
   }
-  // 所有者专属决定沿用复核里的 owner_only 标注（不可逆删除覆盖、对外发送、花钱、凭据、安全边界）。
-  const ownerDecisionPending = source => [...(source?.verification?.criteria ?? []), ...(source?.verification?.report_rows ?? [])]
-    .some(row => OWNER_ONLY_REASONS.includes(row?.owner_only));
+  // 所有者专属决定：原单报告和当前阻塞里还没答复的 user_input 问题（沿用无产出闸门原来的判定），不转交也不自动结案。
+  // 还开着的单不能带 owner_only（runner 只在 accepted_deviations 里接受），所以只能看 blocker。
+  // DeepSeek 在临时许可下把所有者专属决定交还用户后（许可撤销原因 owner_only），本单一直留给用户。
+  async function ownerQuestions(source, owner, signal) {
+    const handedBack = readPermits().some(item => item.job_id === source.job_id && item.revoked === 'owner_only') ? ['owner_only'] : [];
+    const blockers = [...((source.structured ?? source.report)?.blockers ?? []), ...blockingState(source).blockers]
+      .filter(blocker => blocker?.kind === 'user_input');
+    return [...handedBack, ...(blockers.length ? await undecidedOwnerBlockers(source, owner, signal, blockers) : [])];
+  }
   function directPermitHoldsSlot(value, slotId) {
     if (directPermit(value.refusal_permit?.kind)) syncPermitFromSource(value);
     const held = verifiedPermits.get(value.job_id);
@@ -3241,6 +3248,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     };
     const existing = permitText();
     if (existing) return existing;
+    const asks = await ownerQuestions(source, exec.agent?.id, exec.signal);
+    if (asks.length) {
+      return `${head}原单有待所有者决定的问题（${asks.join('、')}），不转交 DeepSeek，也不自动结案。` +
+        `用 ask_user_question 把问题交给用户，intent 设为 owner_only，问题文字以 [owner_only] ${id} 开头；用户答复后按答复续接或结案。`;
+    }
     // 用户本人停止会话或暂缓本单时不替他结案。
     if (!automaticJobAllowed(exec.agent, source)) return `${head}未能转交 DeepSeek：原会话已停止或本单已暂缓，未自动结案。`;
     let reason;
@@ -3261,6 +3273,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let closed;
     try {
       closed = await closeReworkGap(source, check, `未能转交 DeepSeek：${reason}`, exec.agent, exec.signal, kind);
+      if (closed === undefined) return `${head}未能转交 DeepSeek：${reason}。原会话已停止或本单已暂缓，未自动结案。`;
     } catch (error) {
       exec.signal?.throwIfAborted();
       const details = reworkFindingRows(check).map((row, i) => `${i + 1}. ${row.criterion}（${row.status}）依据：${row.evidence}`).join('\n');
@@ -3303,7 +3316,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     updatePermit(job_id, current => current ?? { ...permit, issued_ms: issued.issued_ms, session: issued.session });
     syncPermitFromSource(await conductor.waitJob(job_id, 0, exec.signal));
   }
+  // 返回 undefined 表示没结案：用户本人停止会话或暂缓本单时不替他结案（签发失败、许可到期都经过这里）。
   async function closeReworkGap(source, check, reason, agent, signal, kind = REWORK_PERMIT) {
+    if (!agent || !automaticJobAllowed(agent, source)) return;
     const rows = reworkFindingRows(check);
     const notes = (kind === STALL_PERMIT ? `卡住、已按偏差结案。原单 ${source.job_id}。`
       : `返工满额、已按偏差结案。原单 ${source.job_id}，返工上限 ${cfg.maxReworkRounds} 轮。`) + `原因：${reason}。` +
@@ -4650,11 +4665,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       };
       if (plan && blockers.length && blockers.every(ownerOnly)) {
         // 缺少可核验交付的任务不再停下问用户：转交 DeepSeek 自己补做，转交不成就按偏差结案，派单照常放行。
-        // 只有复核里标了 owner_only（所有者专属决定）的任务，以及不能转交的拒答单，仍交给用户。
+        // 只有报告里有待所有者决定的问题的任务，以及不能转交的拒答单，仍交给用户。
         const handed = [];
         for (const id of blockers) {
           const source = sources.get(id);
-          if (ownerDecisionPending(source)) continue;
+          if ((await ownerQuestions(source, owner, signal)).length) continue;
           let line;
           if (source.error_kind === 'model_refused') {
             const notice = await permitNotice(source, plan.exec).catch(() => undefined);
@@ -8543,7 +8558,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (closing && (source.error_kind === 'model_refused' || source.refusal_permit) && permitFile && !exec.parent) {
         syncPermitFromSource(source);
         const [permit] = activePermits(exec.agent, job_id);
-        if (permit) {
+        // 接手中遇到所有者专属决定：交还用户。收回许可并留下 owner_only 撤销记录（此后不再转交、不再自动结案），
+        // 这次复核按普通偏差复核处理，要用户确认的照常要求确认。
+        const handBack = directPermit(permit?.kind) && args.status === 'accepted_deviations' &&
+          [...(Array.isArray(args.criteria) ? args.criteria : []), ...(Array.isArray(args.report_rows) ? args.report_rows : [])]
+            .some(row => OWNER_ONLY_REASONS.includes(row?.owner_only));
+        if (handBack) revokePermit(job_id, 'owner_only');
+        else if (permit) {
           const reason = typeof args.notes === 'string' && /^放弃[：:]\s*(.+)$/su.exec(args.notes)?.[1].trim();
           if (args.status === 'accepted_deviations' && reason && Array.isArray(args.criteria) &&
               args.criteria.length === source.context.acceptance.length && args.criteria.every(row => row.status === 'blocked')) {

@@ -132,7 +132,8 @@ function makeHarness(t, fx, { verifyPaused = false, permitResponse, maxReworkRou
   };
   const origSet = globalThis.setInterval;
   const origClear = globalThis.clearInterval;
-  globalThis.setInterval = () => ({ unref: () => {} });
+  const intervals = [];
+  globalThis.setInterval = fn => { intervals.push(fn); return { unref: () => {} }; };
   globalThis.clearInterval = () => {};
   try {
     apply(ctx, {
@@ -152,7 +153,9 @@ function makeHarness(t, fx, { verifyPaused = false, permitResponse, maxReworkRou
   const run = (tool, args) => tools.get(tool).execute(args, exec);
   const permitCalls = () => calls.filter(c => c.cmd === 'refusal-permit').map(c => JSON.parse(c.stdin));
   const canWrite = file => guard({ ...exec, name: 'write', arguments: { path: file } }) === undefined;
-  return { jobs, calls, exec, run, permitCalls, canWrite, readSlots: () => {
+  // 只跑许可到期清扫这一个定时任务。
+  const sweepPermits = () => intervals.filter(fn => String(fn).includes('expirePermits')).forEach(fn => fn());
+  return { jobs, calls, exec, run, permitCalls, canWrite, sweepPermits, readSlots: () => {
     const f = path.join(fx.stateDir, 'job-worktrees.json');
     return existsSync(f) ? Object.values(JSON.parse(readFileSync(f, 'utf8')).slots) : [];
   } };
@@ -422,14 +425,92 @@ test('no verifiable product: an issuance failure closes the job as a deviation a
   assert.match(stuck.verification.notes, /卡住、已按偏差结案[\s\S]*找不到 a\.txt 的原稿/);
 });
 
-test('no verifiable product: an owner-only decision still goes to the user', async t => {
+// 报告里待用户回答的 user_input 问题（runner 接受的真实形状；还开着的单的复核不能带 owner_only）。
+const payQuestion = { id: 'pay-1', kind: 'user_input', message: '取原稿要开通付费服务 X', question: '是否用公司账号付费开通 X？', resolution: '' };
+
+test('no verifiable product: an open owner question in the report still goes to the user (review must-fix 1)', async t => {
   const fx = fixtureRepo(t, 'no-product-owner');
   const h = makeHarness(t, fx, { extraConfig: { closeoutGuard: true } });
   const stuck = stalledJob(h, fx, 'S1');
-  stuck.verification.criteria[0] = { ...stuck.verification.criteria[0], accepted: '需要付费账号', owner_only: 'spending' };
+  stuck.structured.blockers = [payQuestion];
   await assert.rejects(newDispatch(h, fx), /所有者专属决定[\s\S]*ask_user_question[\s\S]*S1/);
-  assert.equal(h.permitCalls().length, 0);
+  assert.equal(h.permitCalls().length, 0, 'no stalled permit');
   assert.equal(h.calls.filter(c => c.cmd === 'start').length, 0);
+  assert.equal(stuck.verification_status, 'needs_changes', 'not auto-closed');
+  assert.equal(h.calls.filter(c => c.cmd === 'review').length, 0);
+});
+
+test('rework handoff: an open owner question in the latest round keeps the job with the user (review must-fix 1)', async t => {
+  const fx = fixtureRepo(t, 'rework-owner');
+  const h = makeHarness(t, fx);
+  const { source, check } = seedChain(h, fx);
+  source.structured.blockers = [payQuestion];
+  const receipt = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.match(receipt.next, /待所有者决定的问题（pay-1）[\s\S]*不转交 DeepSeek，也不自动结案[\s\S]*ask_user_question/);
+  assert.equal(h.permitCalls().length, 0);
+  assert.equal(source.verification_status, 'unreviewed');
+  assert.equal(h.calls.filter(c => c.cmd === 'review').length, 0);
+});
+
+test('stalled permit: DeepSeek hands an owner-only decision back to the user instead of being closed by the permit (review must-fix 1)', async t => {
+  const fx = fixtureRepo(t, 'handback');
+  const h = makeHarness(t, fx, { extraConfig: { closeoutGuard: true } });
+  const stuck = stalledJob(h, fx, 'S1');
+  const value = await newDispatch(h, fx);
+  assert.equal(stuck.refusal_permit?.kind, 'stalled');
+  assert.match(value.next, /owner_only: <原因>，交还用户决定/);
+  // 接手后发现取原稿要花钱：按许可说明记 owner_only 交还用户。不能被许可当成放弃或自动结案。
+  await assert.rejects(h.run('codex_review', { job_id: 'S1', status: 'accepted_deviations', notes: '取原稿须付费开通 X，交还用户决定',
+    criteria: [{ index: 1, status: 'blocked', evidence: '原稿只在付费服务 X 里', accepted: '等用户决定是否付费', owner_only: 'spending' },
+      { index: 2, status: 'blocked', evidence: '依赖第 1 条', accepted: '等用户决定是否付费' }] }), error => {
+    assert.match(error.message, /用户的确认/);
+    assert.doesNotMatch(error.message, /临时许可/);
+    return true;
+  });
+  assert.equal(stuck.verification_status, 'needs_changes');
+  assert.equal(h.canWrite(path.join(fx.repo, 'src', 'a.txt')), false, 'permit revoked');
+  // 交还后：许可到期清扫不结案，再派单时本单留给用户，不再转交。
+  h.sweepPermits();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(h.calls.filter(c => c.cmd === 'review').length, 0);
+  await assert.rejects(newDispatch(h, fx), /所有者专属决定[\s\S]*ask_user_question[\s\S]*S1/);
+  assert.equal(h.permitCalls().length, 1);
+  assert.equal(stuck.verification_status, 'needs_changes');
+});
+
+// 许可到期清扫：把签发时间拨回 5 小时前后跑一次清扫。
+async function expirePermit(h, fx, source) {
+  source.refusal_permit.issued_ms -= 5 * 3600_000;
+  const file = path.join(fx.stateDir, 'refusal-permits.json');
+  writeFileSync(file, JSON.stringify(JSON.parse(readFileSync(file, 'utf8'))
+    .map(item => item.job_id === source.job_id ? { ...item, issued_ms: source.refusal_permit.issued_ms } : item)));
+  h.sweepPermits();
+  const revoked = () => JSON.parse(readFileSync(file, 'utf8')).find(item => item.job_id === source.job_id)?.revoked;
+  for (let i = 0; i < 300 && !(revoked() && (source.verification_status !== 'unreviewed' || i > 30)); i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  return revoked();
+}
+
+test('permit expiry closes as a deviation, but only revokes the permit when the user deferred the job (review must-fix 2)', async t => {
+  const fx = fixtureRepo(t, 'expire');
+  const h = makeHarness(t, fx);
+  const { source, check } = seedChain(h, fx);
+  await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.equal(await expirePermit(h, fx, source), 'expired');
+  assert.equal(source.verification_status, 'accepted_deviations');
+  assert.match(source.verification.notes, /许可已到期/);
+
+  const fx2 = fixtureRepo(t, 'expire-deferred');
+  const h2 = makeHarness(t, fx2);
+  const seeded = seedChain(h2, fx2);
+  await h2.run('codex_status', { job_id: seeded.check.job_id, wait_seconds: 0 });
+  // 签发后用户说“暂缓「修订 src 下两个文件」”，之后 DeepSeek 没再用许可工具，许可没被当场撤成 stopped。
+  writeFileSync(path.join(fx2.stateDir, 'operator-deferred-closeouts.json'), JSON.stringify([{ session: OWNER, at: Date.now(),
+    job_ids: [seeded.source.job_id], authorization: { kind: 'owner_out_of_band', source: '用户：暂缓「修订 src 下两个文件」' } }]));
+  assert.equal(await expirePermit(h2, fx2, seeded.source), 'expired', 'permit is revoked');
+  assert.equal(seeded.source.verification_status, 'unreviewed', 'deferred job is not closed');
+  assert.equal(h2.calls.filter(c => c.cmd === 'review').length, 0);
 });
 
 test('two rounds stuck on the same task_conflict: re-dispatch stays blocked and the latest round goes to DeepSeek', async t => {
