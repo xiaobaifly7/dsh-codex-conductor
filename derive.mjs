@@ -22,8 +22,8 @@ export const DERIVE_CONTEXT_MAX_CHARS = 30_000;
 export const DERIVE_PANEL_TASK_MAX_CHARS = 4_000;
 
 // 一句话另开对话：消息以“另开对话”（可带“一个/个”“新/新的”）开头，后面跟分隔符和新目的；语音输入常把标点识别成全角或半角。
-// “另开对话框…”说的是界面对话框，不算。
-const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话(?!框)[\s，,：:。．.、！!？?；;…—–~～-]*/u;
+// “另开对话”后面至少要有一个空白或标点：连写的“另开对话的功能…”“另开对话吗？”“另开对话框…”是在说这个功能或界面，不算触发；问号也不算分隔（“另开对话？…”是在问）。
+const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话[\s，,：:。．.、！!；;…—–~～-]+/u;
 
 // 返回用户原话里的新目的（只去掉首尾空白，逐字保留）；不是触发句或没写新目的时返回 null。
 export function parsePlainDeriveTrigger(text) {
