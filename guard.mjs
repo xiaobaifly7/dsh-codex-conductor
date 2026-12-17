@@ -1367,7 +1367,7 @@ export function decide(exec, cfg) {
   return undefined;
 }
 
-const PERMIT_READ_TOOLS = new Set(['read', 'grep', 'glob', 'ops_read', 'ops_grep', 'ops_glob']);
+const PERMIT_READ_TOOLS = new Set(['read', 'grep', 'glob', 'ops_read', 'ops_grep', 'ops_glob', 'ops_inspect_local_file']);
 const PERMIT_WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'multi_edit', 'wsl-write', 'wsl-edit', 'ops_write', 'ops_edit']);
 const PERMIT_COMMAND_TOOLS = new Set(['wsl', 'bash', 'pwsh', 'ops_bash']);
 const WRITE_PATH_KEYS = ['path', 'file_path', 'filePath', 'relative_path', 'relativePath', 'file', 'target', 'destination', 'dest'];

@@ -105,9 +105,20 @@ const takeover = permit => permit.kind === STALL_PERMIT ? '卡住后' : '返工�
 const reworkFindings = findings => (Array.isArray(findings) ? findings : [])
   .map((row, i) => `${i + 1}. ${row.criterion}（${row.status}）依据：${row.evidence}`).join('\n');
 
+function formatPermitDeadline(ms) {
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, '0');
+  const off = -d.getTimezoneOffset();
+  const sign = off >= 0 ? '+' : '-';
+  const oh = pad(Math.floor(Math.abs(off) / 60));
+  const om = pad(Math.abs(off) % 60);
+  const local = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${sign}${oh}:${om}`;
+  return `${d.toISOString()}（本地 ${local}，签发后 4 小时有效）`;
+}
+
 export function permitInstruction(permit, { verifyPaused = false } = {}) {
   const { job_id, cwd, scope, report } = permit;
-  const deadline = new Date(permit.issued_ms + 4 * 3600_000).toISOString();
+  const deadline = formatPermitDeadline(permit.issued_ms + 4 * 3600_000);
   if (permit.kind === 'gemini_write') {
     return `Gemini 写作拒答（${job_id}）。DeepSeek 原会话已获本单临时许可，截止 ${deadline}。` +
       `请用自己的工具直接读取素材 ${JSON.stringify(permit.sources ?? [])} 并写入目标文件 ${permit.output}，限于原目录 ${cwd}。` +

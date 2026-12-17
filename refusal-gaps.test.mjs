@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { apply } from './index.mjs';
+import { permitBlockedReason } from './guard.mjs';
 import { permitInstruction, permitVerificationTask, permitFindings } from './planner-fallback.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
@@ -628,4 +629,49 @@ test('Gap #6: writable_roots is propagated to permit instruction, verification t
   assert.equal(permitFindings(permit, { ...check, context: { ...check.context, routing: { refusal_permit_at: permit.issued_ms } } }), undefined);
   assert.match(permitInstruction(permit), /writable_roots/);
   assert.match(permitVerificationTask(parent, permit), /writable_roots/);
+});
+
+test('ops_inspect_local_file allowed under active permit except host-grants, and deadline includes local time', async (t) => {
+  const fixture = createTempRepo(t, 'ops-inspect-permit');
+  const h = makeHarness(t, fixture, { log: [userEvent('完成任务')], verifyPaused: false, perJob: false });
+  const job_id = '20261217-170803-opsins';
+  const rawFile = path.join(fixture.repo, 'raw-material.txt');
+  writeFileSync(rawFile, 'secret material\n', 'utf8');
+  const issued_ms = Date.now();
+
+  const parent = {
+    job_id,
+    cwd: fixture.repo,
+    scope: ['src'],
+    scope_paths: [path.join(fixture.repo, 'src')],
+    log_dir: '/jobs/parent-opsins',
+    context: { owner: h.exec.agent.id, write: true, task: '完成任务', acceptance: ['完成'] },
+    task_options: { engine: 'gemini' },
+    sandbox: 'workspace-write',
+    status: 'failed',
+    execution_status: 'failed',
+    error_kind: 'model_refused',
+    refusal_scope: 'full',
+    direct_refusal_eligible: true,
+    refusal: { reason: 'reply', excerpt: '拒绝' },
+    files_changed: [],
+    files_changed_total: 0,
+    started_at: issued_ms / 1000 - 1,
+    finished_at: issued_ms / 1000,
+    verification_status: 'unreviewed',
+  };
+  h.jobs.set(job_id, parent);
+
+  const st = await h.run('codex_status', { job_id, wait_seconds: 0 });
+  assert.match(st.next, /（本地 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}，签发后 4 小时有效）/);
+
+  // Active permit allows ops_inspect_local_file on workspace raw files, while still blocking host-grants.
+  const allowedRes = h.planner.guard({ ...h.exec, name: 'ops_inspect_local_file', arguments: { path: rawFile } });
+  assert.equal(allowedRes, undefined, 'ops_inspect_local_file should be allowed on normal file under active permit');
+
+  const grantPath = path.join(fixture.root, 'codex-runner', 'host-grants', 'token.json');
+  const blockedRes = h.planner.guard({ ...h.exec, name: 'ops_inspect_local_file', arguments: { path: grantPath } });
+  assert.match(String(blockedRes), /runner 授权目录/);
+  assert.match(String(permitBlockedReason({ name: 'ops_inspect_local_file', arguments: { path: grantPath } }, { cwd: fixture.repo })), /runner 授权目录/);
+  assert.equal(permitBlockedReason({ name: 'ops_inspect_local_file', arguments: { path: rawFile } }, { cwd: fixture.repo }), undefined);
 });

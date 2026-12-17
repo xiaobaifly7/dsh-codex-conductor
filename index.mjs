@@ -1683,7 +1683,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return active;
   }
   const permitTools = new Set(['read', 'grep', 'glob', 'write', 'edit', 'apply_patch', 'multi_edit', 'wsl', 'bash', 'pwsh',
-    'wsl-write', 'wsl-edit', 'ops_read', 'ops_grep', 'ops_glob', 'ops_write', 'ops_edit', 'ops_bash']);
+    'wsl-write', 'wsl-edit', 'ops_read', 'ops_grep', 'ops_glob', 'ops_inspect_local_file', 'ops_write', 'ops_edit', 'ops_bash']);
   function permitAccess(exec) {
     if (exec?.parent || !permitTools.has(String(exec?.name).toLowerCase())) return { allowed: false };
     const permits = activePermits(exec.agent);
