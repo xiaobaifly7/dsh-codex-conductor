@@ -36,7 +36,7 @@ const {
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
 const {
   CLOSED, prepareReview, reviewRejection, reviewSkeleton, reviewTargets, pendingCloseout, closeoutRefusal,
-  closeoutDeferral, closeoutSince, deferredTargets, NO_PRODUCT_CLOSEOUT, flaggedCriteria, mustVerifyCriteria,
+  closeoutDeferral, closeoutSince, deferredTargets, NO_PRODUCT_CLOSEOUT, flaggedCriteria, confirmableCriteria, mustVerifyCriteria,
   verifyCriterionItem, verificationItemKey, reportRowOf, userDecisions, decisionTitle, confirmationHint, CONFIRM_GUIDANCE, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf,
   downstreamAdvice, roundChain, chainRoot, SPECULATIVE_DEPTH, QUEUED_PHASES,
@@ -59,7 +59,7 @@ const {
   diffMainCheckoutSnapshots, ensureIntentBranch, findCrossRepoMainCheckoutWrite, findJunctionEscapes, findSwitchedSlotEscapes,
   formatOwnershipBlock, gitRun, intentBranchName, isDotGitConfirmedMissing, isOrphanRegisteredSlot,
   isSlotDirConfirmedGone, isSlotWorktreeRemoved,
-  jobWorktreeStatus, listIntentBranches, listRegisteredJobWorktrees, listWindowsScheduledTasks,
+  jobWorktreeStatus, listIntentBranches, listRegisteredJobWorktrees, listWindowsScheduledTasks, matchesAnySubpath, resolveJobScope,
   mergeIntentToMain, mergeJobToConv, mergeJobToIntent, PERSIST_SCAN_INTERVAL_MS, PERSIST_SCAN_TIMEOUT_MS,
   createPersistIntoWorktreeScanner, deriveManagedWorktreeRoots, pruneStaleJunctions, rawFsStatus,
   realPathKey, recycleJobWorktree, removeSlotOwnerMarker, retainedFilesChanged, slotBlockerMessage, sameRealPath, slotState,
@@ -306,14 +306,28 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!first) return;
     decisionFocus.delete(owner);
     const at = event.at ?? event.time;
-    if (first === event && Number.isFinite(at) && at >= focus.at) return focus.job_id;
+    if (first === event && Number.isFinite(at) && at >= focus.at) {
+      const ids = Array.isArray(focus.job_ids) ? focus.job_ids.filter(Boolean) : (focus.job_id ? [focus.job_id] : []);
+      if (!ids.length) return;
+      return { single: focus.job_id ?? ids.at(-1), group: ids };
+    }
   }
-  function bindReply(owner, event, purpose, targets, log) {
+  function bindReply(owner, event, purpose, targets, log, candidates = null) {
     const identity = replyIdentity(event);
     let binding = decisionBindings.get(owner);
     if (binding?.identity !== identity) {
       binding = { identity, purpose, targets, jobs: new Map() };
-      if (purpose === 'review') binding.focusJobId = takeDecisionFocus(owner, log, event);
+      if (purpose === 'review') {
+        const taken = takeDecisionFocus(owner, log, event);
+        if (taken) {
+          binding.focusJobId = taken.single;
+          binding.focusJobIds = taken.group;
+        }
+        if (Array.isArray(candidates)) {
+          binding.candidates = [...candidates];
+          binding.candidateIds = new Set(candidates.map(job => job.job_id));
+        }
+      }
       // 回放早先的暂缓原话时，保留后续消息已经绑定的验收或目标。暂缓另按消息 ID 持久化。
       if (purpose !== 'defer') decisionBindings.set(owner, binding);
     }
@@ -331,7 +345,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (refused && (source.context?.owner !== owner || !ownerSource(event.data.source) ||
         event !== log.findLast(e => e.type === 'user/message') || !Number.isFinite(at) ||
         !(at > 1000 * Math.max(source.finished_at, source.verification?.time ?? 0)))) return empty;
-    const indexes = [...new Set(flaggedCriteria(source).filter(item => item.index).map(item => item.index))].sort((a, b) => a - b);
+    const sourceReport = source.structured ?? source.report;
+    const indexes = [...new Set(confirmableCriteria(source, { reportValid: validReport(sourceReport), includeReportlessFailed: true })
+      .filter(item => item.index).map(item => item.index))].sort((a, b) => a - b);
+    const pendingFocus = decisionFocus.get(owner);
+    const existingBinding = decisionBindings.get(owner);
+    const activeFocusIds = new Set([
+      ...(Array.isArray(pendingFocus?.job_ids) ? pendingFocus.job_ids : (pendingFocus?.job_id ? [pendingFocus.job_id] : [])),
+      ...(existingBinding?.identity === replyIdentity(event) && Array.isArray(existingBinding.focusJobIds) ? existingBinding.focusJobIds : []),
+    ]);
     const candidates = [];
     try {
       // 按整个会话消歧，不能用 criterionSupport 从本轮开始截取的列表。
@@ -351,9 +373,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           candidates.push(job);
           continue;
         }
-        // 列表的 needs_attention 也可能只是未决事项，偏差和越界需看完整报告。
-        const full = job.structured || job.report ? job : requireJobStatus(await conductor.waitJob(job.job_id, 0, signal), job.job_id);
-        if (flaggedCriteria(full).length || (full.structured ?? full.report)?.deviations?.length || full.out_of_scope?.length) candidates.push(full);
+        // 列表的 needs_attention 也可能只是未决事项，偏差、越界、must_verify 与无报告失败单需看完整记录。
+        const full = job === source || job.structured || job.report ? job : requireJobStatus(await conductor.waitJob(job.job_id, 0, signal), job.job_id);
+        const rep = full.structured ?? full.report;
+        if (confirmableCriteria(full, {
+          reportValid: validReport(rep),
+          includeReportlessFailed: job === source || activeFocusIds.has(job.job_id),
+        }).length || rep?.deviations?.length || full.out_of_scope?.length) candidates.push(full);
       }
     } catch (error) {
       signal?.throwIfAborted();
@@ -362,13 +388,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       candidates.length = 0;
     }
     const ids = candidates.map(job => job.job_id).sort().join(',');
-    const binding = bindReply(owner, event, 'review', ids, log);
+    const binding = bindReply(owner, event, 'review', ids, log, candidates);
     if (!binding) return empty;
     const snapshot = decisionSnapshot(source);
     if (!binding.jobs.has(source.job_id)) binding.jobs.set(source.job_id, snapshot);
     if (binding.jobs.get(source.job_id) !== snapshot) return empty;
-    const focusJobId = binding.focusJobId === source.job_id ? source.job_id : undefined;
-    const decisions = userDecisions(source.job_id, reply, binding.targets === ids ? candidates : [], indexes, focusJobId);
+    // 同一条用户回复同时确认多单时，先结案一单会缩小 candidates；复用首次绑定时冻结的候选快照，
+    // 既避免误将未点名的原话重新解释为唯一待确认单，又让同批后续单仍能按原候选集匹配。
+    const sameBatchSubset = !refused && binding.candidateIds?.has(source.job_id) &&
+      candidates.every(job => binding.candidateIds.has(job.job_id));
+    const evalCandidates = binding.targets === ids ? candidates
+      : sameBatchSubset ? (binding.candidates ?? [])
+      : [];
+    const boundFocusIds = Array.isArray(binding.focusJobIds)
+      ? binding.focusJobIds.filter(id => evalCandidates.some(job => job.job_id === id))
+      : (binding.focusJobId && evalCandidates.some(job => job.job_id === binding.focusJobId) ? [binding.focusJobId] : []);
+    const boundSingle = binding.focusJobId === source.job_id ? source.job_id : undefined;
+    const focusArg = boundFocusIds.length > 1
+      ? { single: boundSingle, group: boundFocusIds }
+      : boundSingle;
+    const decisions = userDecisions(source.job_id, reply, evalCandidates, indexes, focusArg);
     const confirmation = refused && binding.targets === ids && decisions.get('refusal') === 'open'
       ? { owner, job_id: source.job_id, event_at: at / 1000, event_id: binding.identity, snapshot } : undefined;
     return { decisions, candidates, confirmation };
@@ -8067,9 +8106,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let ledger = {};
     if (appended && CLOSED.includes(review.status)) {
       if (source.error_kind === 'model_refused') revokePermit(job_id, 'closed');
-      if (decisionFocus.get(owner)?.job_id === job_id) decisionFocus.delete(owner);
+      const focus = decisionFocus.get(owner);
+      if (focus) {
+        const rest = (Array.isArray(focus.job_ids) ? focus.job_ids : (focus.job_id ? [focus.job_id] : [])).filter(id => id !== job_id);
+        if (!rest.length) decisionFocus.delete(owner);
+        else decisionFocus.set(owner, { ...focus, job_id: focus.job_id === job_id ? rest.at(-1) : focus.job_id, job_ids: rest });
+      }
       const binding = decisionBindings.get(owner);
-      if (binding?.focusJobId === job_id) delete binding.focusJobId;
+      if (binding?.focusJobId === job_id) {
+        delete binding.focusJobId;
+        if (Array.isArray(binding.focusJobIds) && binding.focusJobIds.length <= 1) delete binding.focusJobIds;
+      }
       if (confirmation) {
         check();
         const file = proofFile(source);
@@ -8275,7 +8322,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         confirmedDeviations(review.accepted_deviations, decisions));
       const mayClose = confirmed || (plannerDecides && !review.accepted_deviations?.length && opened.length > 0 &&
         (ownerBlockerIds(source.structured?.blockers).length > 0 || opened.every(entry => entry.owner_only || entry.historical_gap)));
-      const requestConfirmation = () => decisionFocus.set(owner, { job_id: source.job_id, at: Date.now(), from: log.length });
+      const requestConfirmation = () => {
+        const prev = decisionFocus.get(owner);
+        const sameWait = prev && !log.slice(prev.from).some(humanReply);
+        const job_ids = sameWait
+          ? [...new Set([...(Array.isArray(prev.job_ids) ? prev.job_ids : (prev.job_id ? [prev.job_id] : [])), source.job_id])]
+          : [source.job_id];
+        decisionFocus.set(owner, {
+          job_id: source.job_id,
+          job_ids,
+          at: sameWait ? prev.at : Date.now(),
+          from: sameWait ? prev.from : log.length,
+        });
+      };
       if (!prepared.openUnsupported && (review.accepted_deviations?.length || openAccepted(review)) && !mayClose) {
         const pending = reviewTargets(source).deviations.filter(item => !confirmedDeviations([item], decisions));
         const details = pending.map(item => `${item.kind === 'reported' ? '报告偏差' : '范围外改动'}第 ${item.index} 项「${item.text}」`);
@@ -8844,6 +8903,106 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return { scope, writableRoots, cwd, copyPaths: slot?.copy_paths, copyBaselines: slot?.copy_baselines,
       preservedUntracked: jobValue?.worktree_preserved_untracked ?? slot?.worktree_preserved_untracked };
   };
+  // 已验收完成（mayDeliver 且无在跑核验）的 ahead 槽，若合并仅因本单 scope 内的 untracked 遗留证据卡在
+  // merge_blocked，就把这些遗留提交到任务分支后放行——等同人工 SOP，但更严：只提交 untracked（任何 tracked
+  // 改动一律放弃交人工）、限本单 scope、尊重 .gitignore（--untracked-files=all 不列忽略文件）、排除 copy 输入与
+  // preserved、跳过自动解冲突/补交槽。不改任何合并/收尾守卫；越界、异常或 git 锁一律 fail-closed 保留 merge_blocked。
+  async function autoCommitLeftoverEvidence(slot, st) {
+    if (!slot?.path || !slot.branch || !slot.repo || !st || !mayDeliver(st)) return null;
+    // 只对验收已结清（verified / report_accepted / accepted_deviations）的任务自动提交遗留；
+    // 仅 completed、尚未验收/核验的任务一律交人工，避免把未核验产物连同遗留一起放行。
+    if (!CLOSED.includes(st.verification_status)) return null;
+    if ((slot.verify_job_ids?.length ?? 0) !== 0) return null;
+    if (slot.planner_parent_job_id || slot.auto_resolve ||
+        st.context?.routing?.auto_resolve || st.context?.routing?.auto_resolve_kind) return null;
+    // 用过忽略输入隔离（copy_paths/旧版未校验输入）或带继承提交的槽位，合并管线另有剥离与校验职责，
+    // 「仅因 untracked 遗留卡死」不成立；一律 fail-closed 交原流程/人工，不自动提交。
+    if ((slot.copy_paths?.length ?? 0) > 0 || (slot.inherited_commits?.length ?? 0) > 0 || unverifiedLegacyInputs(slot)) return null;
+    const disk = await jobWorktreeStatus(slot, { baseBranch: baseBranchForSlot(slot) }).catch(() => null);
+    if (!disk || disk.exists !== true || disk.unknown || disk.in_progress || disk.merging || !(disk.ahead > 0)) return null;
+    // 必须在登记分支上（不猜测 detached 或换了分支的槽）。
+    const head = await gitRun(slot.path, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    if (head.code !== 0 || head.stdout.trim() !== slot.branch) return null;
+    // 分支 tip 必须正是 runner 记录的本单提交；别的流程在分支上多出的提交不能借遗留提交一起放行、记到本单名下。
+    const tip = await gitRun(slot.path, ['rev-parse', '--verify', 'HEAD']);
+    if (tip.code !== 0 || !st.worktree_commit || tip.stdout.trim() !== st.worktree_commit) return null;
+    const status = await gitRun(slot.path, ['status', '--porcelain', '-z', '--untracked-files=all']);
+    if (status.code !== 0) return null;
+    const rows = status.stdout.split('\0').filter(Boolean);
+    // 任何非 '?? '（tracked 改动、暂存、删除、中间态）都说明有真实未提交工作，放弃自动提交，保留给人工。
+    if (!rows.length || rows.some(r => !r.startsWith('?? '))) return null;
+    const { scope, cwd, copyPaths, preservedUntracked } = slotMergeDeletionOpts(slot, st);
+    const skip = new Set([...(copyPaths ?? []), ...(preservedUntracked ?? [])]
+      .filter(p => typeof p === 'string' && p).map(p => pathKey(p)));
+    // 与合并时 checkJobAdditions 同一套 scope 解析（runner 记录的 cwd/scope_paths 是 /mnt/<盘>/… 形态）。
+    const allowed = resolveJobScope(slot.repo, { scope, worktreePath: slot.path, convPath: slot.conv_path, cwd });
+    if (!allowed.length) return null;
+    const files = [];
+    for (const row of rows) {
+      const rel = row.slice(3);
+      // 目录条目（未提交的嵌套仓库）git add 后会变成 gitlink，交人工。
+      if (rel.endsWith('/')) return null;
+      if (skip.has(pathKey(rel))) continue; // copy 输入 / preserved：是输入，不提交
+      if (!allowed.includes('.') && !matchesAnySubpath(rel, allowed)) return null; // 越界 untracked → 交人工
+      // 只提交普通文件；符号链接等交人工。
+      if (!(await fs.promises.lstat(path.resolve(slot.path, rel)).catch(() => null))?.isFile()) return null;
+      files.push(rel);
+    }
+    if (!files.length) return null;
+    // 与本单 runner 证据目录（evidence_dir）里同名文件逐字节相同的遗留，正是 runner 反捏造故意不认领的证据副本
+    // （同 codex_runner.delivery_changes 的 evidence_copy 判定）；有一个就整体放弃自动提交，交人工。
+    // WSL runner 的 evidence_dir 是 Linux 路径，Windows 侧只能读 evidence_dir_windows（Gemini 单才有）；
+    // 记录了证据目录却一个都读不到时无法比对，同样交人工。
+    const evidenceDirs = [];
+    for (const dir of new Set([st.evidence_dir_windows, st.evidence_dir].filter(d => typeof d === 'string' && d))) {
+      if ((await fs.promises.stat(dir).catch(() => null))?.isDirectory()) evidenceDirs.push(dir);
+    }
+    if ((st.evidence_dir || st.evidence_dir_windows) && !evidenceDirs.length) return null;
+    for (const dir of evidenceDirs) {
+      for (const rel of files) {
+        const source = path.join(dir, path.basename(rel));
+        const info = await fs.promises.stat(source).catch(error => (error.code === 'ENOENT' ? null : error));
+        if (!info) continue;
+        if (info instanceof Error) return null;
+        if (!info.isFile()) continue;
+        try {
+          const left = path.resolve(slot.path, rel);
+          if ((await fs.promises.stat(left)).size === info.size &&
+              (await fs.promises.readFile(left)).equals(await fs.promises.readFile(source))) return null;
+        } catch {
+          return null;
+        }
+      }
+    }
+    const idopts = ['-c', 'user.name=codex-conductor', '-c', 'user.email=codex-conductor@localhost',
+      '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null'];
+    const added = await gitRun(slot.path, ['--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'],
+      { input: files.join('\0') });
+    if (added.code !== 0) return null;
+    const msg = `收尾遗留证据自动提交（${slot.job_id || slot.branch}）：解开 worktree_dirty`;
+    const committed = await gitRun(slot.path, [...idopts, 'commit', '-m', msg]);
+    if (committed.code !== 0) {
+      await gitRun(slot.path, ['reset', '--quiet', 'HEAD', '--']).catch(() => {});
+      return null;
+    }
+    // 返回新的任务分支 HEAD：重试合并须以它为 expectedCommit（提交证据后 runner 的 worktree_commit 已不是分支 tip）。
+    const newHead = await gitRun(slot.path, ['rev-parse', '--verify', 'HEAD']);
+    if (newHead.code !== 0 || !newHead.stdout.trim()) return null;
+    return newHead.stdout.trim();
+  }
+  // 对账自动提交遗留后，槽位记 evidence_commit = { parent: W, commit: E }。只有 W 正是调用方认定的本单提交、
+  // 任务分支 tip 仍是 E、且 E 的唯一父提交是 W 时，合并与回收才以 E 代替 W 作为期望提交；否则返回 null 维持原逻辑。
+  async function evidenceTip(slot, worktreeCommit) {
+    const evidence = slot?.evidence_commit;
+    if (!evidence?.commit || !evidence.parent || !worktreeCommit || evidence.parent !== worktreeCommit ||
+        !slot.repo || !slot.branch) return null;
+    const [tip, parents] = await Promise.all([
+      gitRun(slot.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${slot.branch}`]),
+      gitRun(slot.repo, ['rev-list', '--parents', '-1', evidence.commit]),
+    ]);
+    return tip.code === 0 && tip.stdout.trim() === evidence.commit && parents.code === 0 &&
+      parents.stdout.trim() === `${evidence.commit} ${evidence.parent}` ? evidence.commit : null;
+  }
   // 仅当槽位唯一保留原因是 ignored_clash，且同时满足全部实时 git 不变量时，才不阻塞对话分支并回 main；
   // 任一条件读不到或出错一律 fail-closed 按阻塞处理：
   // 写单槽位：1) 实时 HEAD 是对话分支祖先；2) 工作区干净且非中间态；3) 分支存在且 ahead=0。
@@ -9665,7 +9824,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     planner_parent_job_id: undefined, planner_pending: undefined,
     owner: null, previous_owner: null, worktree_job_id: null, job_id: null, retained_job_id: null, branch: null,
     inherited_commits: undefined,
-    worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
+    worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null, evidence_commit: null,
     copy_paths: [], copy_baselines: {}, input_isolation_version: null,
     intent_id: null, intent_branch: null,
     auto_resolve: false, auto_resolve_kind: null,
@@ -9721,7 +9880,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const inheritedHead = slot.inherited_commits?.at(-1)?.commits?.[0];
     const verifiedBase = inheritedHead && inheritedHead === slot.base && jobValue?.worktree_head === inheritedHead && mayDeliver(jobValue);
-    const expectedCommit = jobValue ? (jobValue.worktree_commit || (verifiedBase ? inheritedHead : null)) : (slot.commit || null);
+    const expectedCommit = jobValue
+      ? (await evidenceTip(slot, jobValue.worktree_commit) || jobValue.worktree_commit || (verifiedBase ? inheritedHead : null))
+      : (slot.commit || null);
     if (target.intentBranch) {
       const jobId = jobValue?.job_id ?? slot.job_id;
       const jobBase = slot.base || jobValue?.context?.routing?.worktree_base || jobValue?.context?.worktree_base || null;
@@ -9875,10 +10036,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     });
   }
 
-  function recycleSlotWorktree(slot, extra = {}) {
+  async function recycleSlotWorktree(slot, extra = {}) {
     if (slot.branch && slot.job_id && unverifiedLegacyInputs(slot)) {
-      return Promise.resolve({ status: 'retained', reason: 'legacy_inputs_unverified', message: legacyInputMessage });
+      return { status: 'retained', reason: 'legacy_inputs_unverified', message: legacyInputMessage };
     }
+    // runner 记录的 worktree_head 是 W；对账提交了遗留证据 E 后，回收应核对的是 E。
+    const evidence = await evidenceTip(slot, slot.worktree_head);
     return recycleJobWorktree({
       signal: lifetime.signal,
       repo: slot.repo,
@@ -9896,7 +10059,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       preservedUntracked: slot.worktree_preserved_untracked ?? [],
       copyPaths: slot.copy_paths ?? [],
       copyBaselines: slot.copy_baselines,
-      expectedCommit: slot.worktree_head || (slot.branch && slot.commit) || undefined,
+      expectedCommit: evidence || slot.worktree_head || (slot.branch && slot.commit) || undefined,
       isRunning: false,
       ownerStateDir: stateDirectory ?? '',
       ...extra,
@@ -11316,11 +11479,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               continue;
             }
 
-            // (C) merge_blocked：确认无运行任务后重试并回；若 .git 已缺失则走残缺槽位内容核验回收。
+            // (C) merge_blocked：确认无运行任务后重试并回；若 .git 或槽位目录已缺失则走残缺槽位内容核验回收。
             if (slot.status === 'merge_blocked') {
               const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
               if (st && (st.execution_status ?? st.status) === 'running') continue;
-              if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs()) || isSlotDirConfirmedGone(slot.path, currentRawFs())) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                 if (activeVerifications.length) continue;
                 if (slot.job_id) {
@@ -11333,8 +11496,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 const handled = await reconcileBrokenSlot(slot);
                 if (handled) continue;
               }
-              const merged = await mergeSlotToTarget(slot, st, signal).catch(() => null);
+              let merged = await mergeSlotToTarget(slot, st, signal).catch(() => null);
               if (!merged) continue;
+              // 仅因本单 scope 内 untracked 遗留证据卡死时，自动提交遗留（等同人工 SOP）后以新 HEAD 重试一次合并：
+              // 证据提交成为任务分支新 tip，须同步更新 expectedCommit（slot.commit / jobValue.worktree_commit），
+              // 否则 requireExpectedCommit 会以 commit_mismatch 继续拒绝。mergeJobToConv 的 checkJobAdditions 会在合并时
+              // 再次校验新增文件仍在 scope 内，作为第二道关。
+              if (merged.status === 'blocked' && ['job_dirty', 'worktree_dirty'].includes(merged.reason)) {
+                const evidenceHead = await autoCommitLeftoverEvidence(slot, st);
+                if (evidenceHead) {
+                  slot.commit = evidenceHead;
+                  slot.evidence_commit = { parent: st.worktree_commit, commit: evidenceHead };
+                  // 先落盘：本轮重试若被暂时性原因挡住，后续轮次的合并与回收仍认得这个证据提交，不会永久 commit_mismatch。
+                  saveJobSlot(slot);
+                  const retried = await mergeSlotToTarget(slot, st, signal).catch(() => null);
+                  if (retried) merged = retried;
+                }
+              }
               if (merged.status === 'conflict') {
                 saveJobSlot({
                   ...slot, status: 'conflict', retained_reason: 'conflict',
@@ -11389,8 +11567,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               const st = slot.job_id ? jobStatusById.get(slot.job_id) : null;
               if (st && (st.execution_status ?? st.status) === 'running') continue;
               if (slot.planner_parent_job_id && (!slot.planner_pending || st?.status !== 'completed' ||
-                  !slot.branch || isDotGitConfirmedMissing(slot.path, currentRawFs()))) continue;
-              if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
+                  !slot.branch || isDotGitConfirmedMissing(slot.path, currentRawFs()) || isSlotDirConfirmedGone(slot.path, currentRawFs()))) continue;
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs()) || isSlotDirConfirmedGone(slot.path, currentRawFs())) {
                 const activeVerifications = Array.isArray(slot.verify_job_ids) ? slot.verify_job_ids : [];
                 if (activeVerifications.length) continue;
                 if (slot.job_id) {
@@ -11521,7 +11699,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
                 }
               }
               if (!runnerRunningComplete || findRunningForSlot(slot.path, slot.owner, slot.job_id)) continue;
-              if (isDotGitConfirmedMissing(slot.path, currentRawFs())) {
+              if (isDotGitConfirmedMissing(slot.path, currentRawFs()) || isSlotDirConfirmedGone(slot.path, currentRawFs())) {
                 const handled = await reconcileBrokenSlot(slot);
                 if (handled) continue;
               }
