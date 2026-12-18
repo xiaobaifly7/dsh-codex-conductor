@@ -9647,9 +9647,13 @@ class RunnerTests(unittest.TestCase):
             context = {**source, "write": False, "verification_of": "refused", "routing": {"refusal_permit_at": issued}}
             context.update(overrides)
             report = self.sample_report(criteria=[dict(criterion="Criterion one", status=mark, evidence="checked")])
-            self.stored_job(name, dict(status="completed", structured=report, started_at=issued / 1000 + at,
-                                       finished_at=issued / 1000 + at + 0.5), context=context,
-                            engine="codex", model="codex/gpt-6.3-astra")
+            started = issued / 1000 + at
+            finished = started + 0.5
+            check_dir = self.stored_job(name, dict(status="completed", structured=report, started_at=started,
+                                                   finished_at=finished), context=context,
+                                        engine="codex", model="codex/gpt-6.3-astra")
+            os.utime(check_dir / "args.json", (started, started))
+            os.utime(check_dir / "result.json", (finished, finished))
             resolution["verification_ids"] = [name]
 
         def submit():
