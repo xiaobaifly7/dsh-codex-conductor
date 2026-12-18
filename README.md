@@ -6,16 +6,22 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 当前版本为 `0.9.302`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
 
-### 斜杠命令 `/derive`（并行子代理 / 独立会话）与 `/merge`
+### 斜杠命令 `/derive`、`/ds`（并行子代理 / 独立会话）与 `/merge`
 
-在任意对话里执行 `/derive <任务或问题>`（桌面端、Whaleness、OPPO Pad Mini、AI Hub 的 `/` 菜单原生可见；若 `/derive` 被其他插件占用会自动回退为 `/codex-derive`）：
+在任意对话里执行 `/derive <任务或问题>` 或 `/ds <任务或问题>`（桌面端、Whaleness、OPPO Pad Mini、AI Hub 的 `/` 菜单原生可见；命令重名时自动回退为 `/codex-derive`、`/codex-ds`）：
 
-- **默认挂主对话并行子代理（不污染侧栏、自动汇回历史）**：直接调用 DSH 原生 `subagents.startContinuable({ provider: 'fork' })`，在当前主对话底下挂一个可续接子代理——不新建顶级会话、不打断运行中的主对话、继承主对话截至上一轮的完整上下文并可复用缓存；手机/平板/桌面端均可原生点进子代理看进度、插话或单停，**跑完后宿主自动把最终结论汇入主对话历史（`subagent-settled`）**。
+- **两种执行模式并行共存**：
+  - **`/derive <任务>`**：默认保持 `dsh-codex-conductor` 的「DeepSeek 指挥 Gemini」模式；附带 `--ds` / `--direct` 或中文前缀 `直接：` 时可单次切到 DeepSeek 直接执行。
+  - **`/ds <任务>`**：默认开启 `directMode`，让原宿主 DeepSeek 自己直接用工具查资料、读写文件、跑命令完成，不强制派给 Gemini（附带 `--conductor` / `--gemini` 可单次切回指挥模式）。
+- **主对话内直观可视化（手机/平板无需翻抽屉）**：
+  - **编号回执**：派出时自动按 `#1`、`#2`… 编号，标清「指挥 Gemini」或「DeepSeek 直接执行」。
+  - **完成结果卡片**：子代理一结束，插件立刻往主对话追加原生 `command/run` + `command/done` 卡片，直接在手机/平板主对话流里展示用时与完整结论（不打断主对话运行），同时宿主自动把结论汇入主对话历史（`subagent-settled`）。
+  - **一键状态板**：发送不带参数的 `/derive`（已有记录时）或 `/derive list` / `/ds list`，直接在聊天页列出所有并行分身的进行中/已完成状态与结论摘要。
 - **可选模式**：
-  - `/derive --fresh <任务>`（或 `-f`）：挂轻装 `spawn` 可续接子代理（不背主对话长历史、附原文入口按需检索，跑完同样自动汇回主对话）。
-  - `/derive --ask <问题>`（或 `-q`、`问：`）：轻量只读核查/问答模式（独立会话下不继承原对话待办清单）。
-  - `/derive --new <新目的>`（或 `--session`）：显式新建独立顶级对话（适合长期独立主线）。
-- **支持图片 / 文件附件、引用内容与口语标题清洗**：`/derive` 原生接受图片/文件并转交子代理或新对话；先引用原对话消息再发也会把引用正文带入；自动剥离“我想知道一个问题，就是说呃…”等口语开场白后再取前 18 字标题。
+  - `--fresh`（或 `-f`）：挂轻装 `spawn` 可续接子代理（不背主对话长历史、附原文入口按需检索，跑完同样弹结果卡片并自动汇回主对话）。
+  - `--ask`（或 `-q`、`问：`）：轻量只读核查/问答模式（独立会话下不继承原对话待办清单）。
+  - `--new`（或 `--session`）：显式新建独立顶级对话（适合长期独立主线）。
+- **支持图片 / 文件附件、引用内容与口语标题清洗**：`/derive` 与 `/ds` 均原生接受图片/文件并转交子代理或新对话；先引用原对话消息再发也会把引用正文带入；自动剥离“我想知道一个问题，就是说呃…”等口语开场白后再取前 18 字标题。
 - **`/merge <会话ID> [--wake] [--all] [附言]`**（冲突时回退 `/codex-merge`）：针对 `--new` 独立对话或任意分叉会话，纯机械增量提取用户提问、改动文件与助手结论并汇回当前主对话（不调模型；默认静默随下条消息送入，加 `--wake` 立即唤醒主对话处理）。
 
 同时继续兼容语音/纯文本写法“另开对话，<新目的>”（及“另开对话问：<问题>”“另开对话（X）”“另开对话<X>”），与 `/derive` 共用同一套并行子代理/独立会话调度内核。只认真人消息，已交接的只读旧会话会拒绝并提示去新会话执行。
@@ -773,11 +779,14 @@ Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the mod
 
 The current version is `0.9.302`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
 
-### `/derive` (parallel subagents / standalone sessions) and `/merge`
+### `/derive`, `/ds` (parallel subagents / standalone sessions) and `/merge`
 
-Run `/derive <task or question>` in any conversation (natively exposed in the `/` menu on Desktop, Whaleness, and AI Hub; falls back to `/codex-derive` on name collision):
+Run `/derive <task or question>` or `/ds <task or question>` in any conversation (natively exposed in the `/` menu on Desktop, Whaleness, and AI Hub; falls back to `/codex-derive` / `/codex-ds` on name collision):
 
-- **Default: continuable `fork` subagent under the current parent**: starts a DSH-native `continuable` subagent via `subagents.startContinuable({ provider: 'fork' })` without creating a top-level sidebar session or interrupting a busy parent. All clients (Desktop, Whaleness, AI Hub) natively support inspecting, messaging, and interrupting it; when it finishes, the host automatically delivers its final answer back into the parent history (`subagent-settled`).
+- **Conductor vs Direct DeepSeek modes**:
+  - **`/derive <task>`** keeps `dsh-codex-conductor`'s default DeepSeek-orchestrating-Gemini mode (pass `--ds`, `--direct`, or `直接：` for a one-off DeepSeek direct run).
+  - **`/ds <task>`** pre-enables `directMode` before `startActivation` (zero race) so DeepSeek handles the parallel subagent directly with its own tools instead of delegating to Gemini (pass `--conductor` / `--gemini` to opt back in).
+- **In-chat mobile/tablet visibility**: numbered launch cards (`#1`, `#2`, ...), immediate in-chat `command/run` + `command/done` completion cards showing duration and final output as soon as a subagent settles (while the host also delivers `subagent-settled` into parent history), and a live status board via `/derive list`, `/ds list`, or empty `/derive` when runs exist.
 - **Modes**: `--fresh` / `-f` starts a lightweight `spawn` subagent (with parent transcript entry); `--ask` / `-q` / `问：` marks a lightweight read-only Q&A; `--new` / `--session` explicitly creates an independent top-level session.
 - **Attachments, quotes & cleaner titles**: forwards image/file attachments and leading Markdown quotes (`> ...`), and strips spoken filler prefixes before building the 18-character label.
 - **`/merge <sessionId> [--wake] [--all] [note]`** (fallback `/codex-merge`): mechanically extracts incremental turns, touched files, and assistant conclusions from another session and merges them back into the current parent without calling a model.

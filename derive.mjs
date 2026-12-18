@@ -28,11 +28,15 @@ export const DERIVE_PANEL_TASK_MAX_CHARS = 4_000;
 const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话(问)?[\s，,：:。．.、！!；;…（(【[<＜《「—–~～-]+/u;
 const PLAIN_DERIVE_OPEN = /[（(【[<＜《「]/u;
 const PLAIN_DERIVE_CLOSE = /[）)】\]>＞》」]+$/u;
-const SLASH_DERIVE_FALLBACK = /^\s*\/(?:derive|codex-derive)(?=$|[\t\n\r ])([\s\S]*)$/iu;
+const SLASH_DERIVE_FALLBACK = /^\s*\/(derive|codex-derive|ds|codex-ds)(?=$|[\t\n\r ])([\s\S]*)$/iu;
 const ASK_FLAG_PREFIX = /^(?:--ask|-q)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const FRESH_FLAG_PREFIX = /^(?:--fresh|-f|--spawn)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const NEW_SESSION_FLAG_PREFIX = /^(?:--new|--session)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
+const DIRECT_FLAG_PREFIX = /^(?:--ds|--direct|-d)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
+const CONDUCTOR_FLAG_PREFIX = /^(?:--conductor|--gemini)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const ASK_WORD_PREFIX = /^(?:问|提问|ask)[\s]*[：:，,][\s]*/iu;
+const DIRECT_WORD_PREFIX = /^(?:直接|直执|deepseek)[\s]*[：:，,][\s]*/iu;
+const DERIVE_STATUS_QUERY = /^(?:list|ls|ps|status|状态|列表|进度|查看)$/iu;
 const SPOKEN_FILLER_SEP = /^(?:我想知道一个问题|我想问一个问题|我想问一下|我想了解一下|现在有个问题|我有个问题|帮我看一下|帮我查一下|麻烦帮我|麻烦你帮我|请你帮我|你帮我|能不能帮我|可不可以帮我|就是说|然后呢|顺便问一下|顺便问下|顺便|请问一下|请问|那个|这个|呃+|嗯+|啊+)[\s，,：:。．.、！!；;…-]+/u;
 const SPOKEN_FILLER_GLUED = /^(?:帮我看一下|帮我查一下|就是说|呃+|嗯+)(?=\S)/u;
 const TRAILING_HANGING_PUNCT = /[，,、：:；;—–-]+$/u;
@@ -68,12 +72,13 @@ function stripWrappedBrackets(text) {
   return s;
 }
 
-function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent', initialProvider = 'fork' } = {}) {
+function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent', initialProvider = 'fork', initialDirect = null } = {}) {
   let mode = initialMode;
   let target = initialTarget;
   let provider = initialTarget === 'subagent' ? initialProvider : null;
+  let direct = initialDirect;
   let task = stripWrappedBrackets(raw);
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 6; i += 1) {
     let matched = false;
     const askFlag = ASK_FLAG_PREFIX.exec(task);
     if (askFlag) {
@@ -98,6 +103,20 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
       matched = true;
       continue;
     }
+    const directFlag = DIRECT_FLAG_PREFIX.exec(task);
+    if (directFlag) {
+      direct = true;
+      task = stripWrappedBrackets(task.slice(directFlag[0].length));
+      matched = true;
+      continue;
+    }
+    const conductorFlag = CONDUCTOR_FLAG_PREFIX.exec(task);
+    if (conductorFlag) {
+      direct = false;
+      task = stripWrappedBrackets(task.slice(conductorFlag[0].length));
+      matched = true;
+      continue;
+    }
     const wordMatch = ASK_WORD_PREFIX.exec(task);
     if (wordMatch) {
       mode = 'ask';
@@ -105,37 +124,51 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
       matched = true;
       continue;
     }
+    const directWord = DIRECT_WORD_PREFIX.exec(task);
+    if (directWord) {
+      direct = true;
+      task = stripWrappedBrackets(task.slice(directWord[0].length));
+      matched = true;
+      continue;
+    }
     if (!matched) break;
   }
-  return { mode, target, provider, task };
+  return { mode, target, provider, task, direct };
 }
 
-// 解析 /derive 斜杠命令的参数：默认挂载主对话 fork 子代理；支持 --fresh（spawn 轻装子代理）、--new（独立顶级对话）、--ask/-q/问：（轻量问答）及前置引用块。
-export function parseDeriveCommandInput(rawInput) {
+export function isDeriveStatusQuery(rawInput) {
+  if (typeof rawInput !== 'string') return false;
+  return DERIVE_STATUS_QUERY.test(rawInput.trim());
+}
+
+// 解析 /derive 与 /ds 斜杠命令的参数：默认挂载主对话 fork 子代理；支持 --ds/--direct/直接：（DeepSeek 直接执行）、--conductor/--gemini（指挥模式）、--fresh（spawn 轻装子代理）、--new（独立顶级对话）、--ask/-q/问：（轻量问答）及前置引用块。
+export function parseDeriveCommandInput(rawInput, { defaultDirect = null } = {}) {
   if (typeof rawInput !== 'string') return null;
   const { quote, rest } = extractLeadingQuote(rawInput);
-  const { mode, target, provider, task } = splitModeAndTask(rest);
+  const { mode, target, provider, task, direct } = splitModeAndTask(rest, { initialDirect: defaultDirect });
   if (!task) return null;
-  return { task, mode, target, provider, quote };
+  return { task, mode, target, provider, quote, ...(direct !== null ? { direct } : {}) };
 }
 
-// 解析普通用户消息中的另开对话触发：支持可选前置引用块、带引用或带图回落到消息层的 /derive，以及“另开对话，...”语音写法。
+// 解析普通用户消息中的另开对话触发：支持可选前置引用块、带引用或带图回落到消息层的 /derive 与 /ds，以及“另开对话，...”语音写法。
 export function parsePlainDeriveMessage(text) {
   if (typeof text !== 'string') return null;
   const { quote, rest } = extractLeadingQuote(text);
   const slashMatch = SLASH_DERIVE_FALLBACK.exec(rest);
   if (slashMatch) {
-    const { mode, target, provider, task } = splitModeAndTask(slashMatch[1] ?? '');
+    const cmdName = String(slashMatch[1] ?? '').toLowerCase();
+    const initialDirect = (cmdName === 'ds' || cmdName === 'codex-ds') ? true : null;
+    const { mode, target, provider, task, direct } = splitModeAndTask(slashMatch[2] ?? '', { initialDirect });
     if (!task) return null;
-    return { task, mode, target, provider, quote, via: 'command-fallback' };
+    return { task, mode, target, provider, quote, via: 'command-fallback', ...(direct !== null ? { direct } : {}) };
   }
   const match = PLAIN_DERIVE_TRIGGER.exec(rest);
   if (!match) return null;
   let body = rest.slice(match[0].length).trim();
   if (PLAIN_DERIVE_OPEN.test(match[0])) body = body.replace(PLAIN_DERIVE_CLOSE, '').trim();
-  const { mode, target, provider, task } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
+  const { mode, target, provider, task, direct } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
   if (!task) return null;
-  return { task, mode, target, provider, quote, via: 'plain' };
+  return { task, mode, target, provider, quote, via: 'plain', ...(direct !== null ? { direct } : {}) };
 }
 
 // 返回用户原话里的新目的（只去掉首尾空白和包住它的括号，其余逐字保留）；不是触发句或没写新目的时返回 null。
@@ -354,6 +387,7 @@ export function buildSubagentDerivePrompt({
   task,
   provider = 'fork',
   mode = 'full',
+  direct = false,
   quote = null,
   attachmentCount = 0,
   transcripts = null,
@@ -366,15 +400,20 @@ export function buildSubagentDerivePrompt({
   const attachmentLines = attachmentCount > 0
     ? [`- 本消息已附带 ${attachmentCount} 个来自主对话的图片/文件附件，请直接结合附件内容分析与处理。`]
     : [];
+  const directLines = direct
+    ? ['- 执行方式：DeepSeek 直接执行模式（已关闭本子代理的规划派单护栏，请直接用你自己的工具读/写文件、检索、执行命令完成任务，不必再转派给 Gemini / Codex；除非任务本身明确要求派活）。']
+    : [];
   const boundaryLines = isAsk
     ? [
       `- 主对话（${from}）仍在进行中，本次为轻量核查/问答，请优先只读核查并直接给出清晰结论，不要修改主对话负责的文件或干涉主对话任务。`,
-      '- 结束时请输出自足、精炼的最终结论（含关键路径/依据），宿主会自动把你的最终回复汇入主对话历史。',
+      '- 结束时请直接输出自足、精炼的最终结论（含关键路径/依据）；手机和平板会在主对话结果卡片中直接展示你的最终回复，并自动汇入主对话历史。',
+      ...directLines,
       ...attachmentLines,
     ]
     : [
       `- 主对话（${from}）仍在进行中，请独立并行推进下列任务，不要修改主对话正在负责的文件，也不要干涉主对话正在执行的任务。`,
-      '- 结束时请输出自足、清晰的最终结论（如有代码/文件改动，列出改动路径与验证结果），宿主会自动把你的最终回复汇入主对话历史。',
+      '- 结束时请直接输出自足、清晰的最终结论（如有代码/文件改动，列出改动路径与验证结果）；手机和平板会在主对话结果卡片中直接展示你的最终回复，并自动汇入主对话历史。',
+      ...directLines,
       ...attachmentLines,
     ];
   const transcriptLines = isFork ? [] : (() => {
@@ -421,6 +460,10 @@ export async function deriveSubagent({
   task,
   provider = 'fork',
   mode = 'full',
+  direct = false,
+  onBeforeStart = null,
+  onStartFailed = null,
+  onStarted = null,
   quote = null,
   attachments = [],
   stateDirectory,
@@ -476,6 +519,7 @@ export async function deriveSubagent({
     task,
     provider: resolvedProvider,
     mode,
+    direct: Boolean(direct),
     quote,
     attachmentCount: normalizedAttachments.length,
     transcripts,
@@ -484,8 +528,14 @@ export async function deriveSubagent({
   });
   const promptBlocks = [...normalizedAttachments, { type: 'text', text: promptText }];
   const maxDepth = typeof subagents.resolveMaxDepth === 'function' ? subagents.resolveMaxDepth(undefined) : undefined;
+  const reservedChildId = useActivation && direct ? randomUUID() : null;
+  let beforeStarted = false;
 
   try {
+    if (reservedChildId && typeof onBeforeStart === 'function') {
+      await onBeforeStart(reservedChildId);
+      beforeStarted = true;
+    }
     const activeSignal = signal ?? new AbortController().signal;
     const started = useActivation
       ? await subagents.startActivation({
@@ -493,6 +543,7 @@ export async function deriveSubagent({
         label: purpose,
         parent: agentA,
         prompt: promptBlocks,
+        ...(reservedChildId ? { childId: reservedChildId } : {}),
         ...(maxDepth !== undefined ? { maxDepth } : {}),
         signal: activeSignal,
         delivery: 'parent',
@@ -511,6 +562,13 @@ export async function deriveSubagent({
     if (!childId || typeof childId !== 'string') {
       throw new Error(`subagents.${useActivation ? 'startActivation' : 'startContinuable'} 未返回有效的子代理 ID`);
     }
+    if (beforeStarted && reservedChildId && childId !== reservedChildId) {
+      try { await onStartFailed?.(reservedChildId); } catch {}
+      beforeStarted = false;
+    }
+    if (direct && !beforeStarted && typeof onStarted === 'function') {
+      try { await onStarted(childId); } catch {}
+    }
     return {
       status: 'ok',
       kind: 'subagent',
@@ -519,14 +577,19 @@ export async function deriveSubagent({
       ...(typeof started?.name === 'string' && started.name ? { subagent_name: started.name } : {}),
       session_id: childId,
       message_id: started?.messageId ?? null,
+      result_promise: started?.result ?? null,
       title: purpose,
       purpose,
       parent_id: from,
       mode,
+      direct: Boolean(direct),
       ...(normalizedAttachments.length ? { attachment_count: normalizedAttachments.length } : {}),
       ...(quote ? { has_quote: true } : {}),
     };
   } catch (error) {
+    if (beforeStarted && reservedChildId && typeof onStartFailed === 'function') {
+      try { await onStartFailed(reservedChildId); } catch {}
+    }
     return {
       status: 'failed',
       stage: 'subagent',
@@ -536,11 +599,191 @@ export async function deriveSubagent({
       title: purpose,
       parent_id: from,
       mode,
+      direct: Boolean(direct),
     };
   }
 }
 
-export function formatDeriveCommandResult(result, { mode = 'full', attachmentCount = 0, hasQuote = false } = {}) {
+export function formatDurationZh(ms) {
+  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (sec < 60) return `${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? `${min} 分 ${rem} 秒` : `${min} 分钟`;
+}
+
+export function extractTerminalOutputText(terminal) {
+  if (!terminal || typeof terminal !== 'object') return '';
+  const parts = [];
+  if (typeof terminal.output === 'string' && terminal.output.trim()) {
+    parts.push(terminal.output.trim());
+  } else if (Array.isArray(terminal.output)) {
+    for (const block of terminal.output) {
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        parts.push(block.text.trim());
+      }
+    }
+  }
+  if (!parts.length && terminal.structured !== undefined) {
+    try { parts.push(JSON.stringify(terminal.structured, null, 2)); } catch {}
+  }
+  if (!parts.length && typeof terminal.diagnostic === 'string' && terminal.diagnostic.trim()) {
+    parts.push(terminal.diagnostic.trim());
+  }
+  return parts.join('\n\n').trim();
+}
+
+function truncateForCard(text, maxChars = 3600) {
+  const clean = String(text ?? '').trim();
+  if (!clean) return '';
+  const chars = Array.from(clean);
+  if (chars.length <= maxChars) return clean;
+  return `${chars.slice(0, maxChars).join('').trimEnd()}\n…（已省略后半部分，共 ${chars.length} 字，完整内容已自动汇回主对话）`;
+}
+
+export function summarizeForBoard(text, maxChars = 120) {
+  const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!oneLine) return '';
+  const chars = Array.from(oneLine);
+  return chars.length <= maxChars ? oneLine : `${chars.slice(0, maxChars).join('')}…`;
+}
+
+export function formatSubagentCompletionCard(run, terminal, { finishedAt = Date.now() } = {}) {
+  const stopReason = String(terminal?.stopReason ?? 'completed');
+  const dur = formatDurationZh(finishedAt - (Number(run?.startedAt) || finishedAt));
+  const execLabel = run?.direct ? 'DeepSeek 直接执行' : '指挥 Gemini';
+  const seqLabel = Number.isInteger(run?.seq) && run.seq > 0 ? `#${run.seq}` : '';
+  const title = run?.title || '并行任务';
+  const rawBody = extractTerminalOutputText(terminal);
+  const body = truncateForCard(rawBody);
+  const isOk = stopReason === 'completed';
+
+  let header;
+  if (isOk) {
+    header = `✅ 并行 ${seqLabel} 已完成（用时 ${dur}｜${execLabel}）：${title}`.replace(/\s+/g, ' ');
+  } else if (stopReason === 'aborted') {
+    header = `⚠️ 并行 ${seqLabel} 已停止（用时 ${dur}｜${execLabel}）：${title}`.replace(/\s+/g, ' ');
+  } else {
+    const reasonMap = {
+      'max-tokens': '达到上下文上限',
+      refusal: '拒绝执行',
+      error: '执行出错',
+    };
+    const reasonLabel = reasonMap[stopReason] ?? stopReason;
+    header = `❌ 并行 ${seqLabel} 未完成（${reasonLabel}｜用时 ${dur}｜${execLabel}）：${title}`.replace(/\s+/g, ' ');
+  }
+
+  const lines = [header];
+  if (isOk) lines.push('结果已自动汇回主对话上下文。');
+  if (body) {
+    lines.push('', '结果：', body);
+  } else if (typeof terminal?.diagnostic === 'string' && terminal.diagnostic.trim()) {
+    lines.push('', `说明：${terminal.diagnostic.trim()}`);
+  } else {
+    lines.push('（子代理未输出正文结论。）');
+  }
+  return {
+    kind: isOk ? 'success' : 'error',
+    text: lines.join('\n'),
+    summary: summarizeForBoard(rawBody || terminal?.diagnostic || ''),
+    stopReason,
+    status: isOk ? 'completed' : stopReason === 'aborted' ? 'aborted' : 'error',
+  };
+}
+
+export function formatDeriveStatusBoard(runs, { now = Date.now(), parentDirect = false } = {}) {
+  const list = Array.isArray(runs) ? runs : [];
+  if (!list.length) {
+    return [
+      '当前对话还没有通过 /derive 或 /ds 派出的并行分身。',
+      `当前主对话模式：${parentDirect ? 'DeepSeek 直接执行' : '指挥 Gemini'}`,
+      '用法：/derive <任务>（默认指挥 Gemini）｜/ds <任务>（DeepSeek 直接执行）',
+    ].join('\n');
+  }
+  const runningCount = list.filter((r) => r.status === 'running').length;
+  const completedCount = list.filter((r) => r.status === 'completed').length;
+  const failedCount = list.length - runningCount - completedCount;
+  const countParts = [`进行中 ${runningCount}`, `已完成 ${completedCount}`];
+  if (failedCount > 0) countParts.push(`已停止/失败 ${failedCount}`);
+
+  const lines = [`当前对话并行分身（${countParts.join(' / ')}）：`];
+  for (const r of list) {
+    const execLabel = r.direct ? 'DeepSeek 直接执行' : '指挥 Gemini';
+    const seqLabel = `#${r.seq}`;
+    if (r.status === 'running') {
+      const elapsed = formatDurationZh(now - (Number(r.startedAt) || now));
+      lines.push(`${seqLabel} ⏳ 运行中（已跑 ${elapsed}｜${execLabel}）《${r.title}》`);
+    } else if (r.status === 'completed') {
+      const dur = formatDurationZh((Number(r.finishedAt) || now) - (Number(r.startedAt) || now));
+      lines.push(`${seqLabel} ✅ 已完成（用时 ${dur}｜${execLabel}｜已汇回）《${r.title}》`);
+      if (r.summary) lines.push(`   结论：${r.summary}`);
+    } else {
+      const icon = r.status === 'aborted' ? '⚠️ 已停止' : '❌ 未完成';
+      const dur = formatDurationZh((Number(r.finishedAt) || now) - (Number(r.startedAt) || now));
+      lines.push(`${seqLabel} ${icon}（用时 ${dur}｜${execLabel}）《${r.title}》`);
+      if (r.summary) lines.push(`   说明：${r.summary}`);
+    }
+  }
+  lines.push('用法：/derive <任务>（默认指挥 Gemini）｜/ds <任务>（DeepSeek 直接执行）');
+  return lines.join('\n');
+}
+
+export function createDeriveRunStore(stateDirectory, { maxRuns = 120 } = {}) {
+  const file = stateDirectory ? path.join(stateDirectory, 'derive-runs.json') : null;
+  let state = { runs: [] };
+  if (file) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (Array.isArray(raw?.runs)) state = { runs: raw.runs.slice(-maxRuns) };
+    } catch {}
+  }
+  const save = () => {
+    if (!file) return;
+    try {
+      writeTextAtomic(file, `${JSON.stringify({ runs: state.runs.slice(-maxRuns) }, null, 2)}\n`);
+    } catch {}
+  };
+  return {
+    recordLaunch({ parentId, childId, name = null, title, provider = 'fork', mode = 'full', direct = false, startedAt = Date.now() }) {
+      const existing = state.runs.filter((r) => r.parentId === parentId);
+      const nextSeq = existing.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0) + 1;
+      const entry = {
+        seq: nextSeq,
+        parentId,
+        childId,
+        name: name || null,
+        title: title || '并行任务',
+        provider,
+        mode,
+        direct: Boolean(direct),
+        status: 'running',
+        startedAt,
+        finishedAt: null,
+        summary: '',
+        stopReason: null,
+      };
+      state.runs.push(entry);
+      if (state.runs.length > maxRuns) state.runs = state.runs.slice(-maxRuns);
+      save();
+      return entry;
+    },
+    recordSettled(parentId, childId, { status = 'completed', stopReason = 'completed', finishedAt = Date.now(), summary = '' } = {}) {
+      const entry = state.runs.find((r) => r.parentId === parentId && r.childId === childId);
+      if (!entry) return null;
+      entry.status = status;
+      entry.stopReason = stopReason;
+      entry.finishedAt = finishedAt;
+      if (summary) entry.summary = summary;
+      save();
+      return entry;
+    },
+    listForParent(parentId) {
+      return state.runs.filter((r) => r.parentId === parentId).map((r) => ({ ...r }));
+    },
+  };
+}
+
+export function formatDeriveCommandResult(result, { mode = 'full', attachmentCount = 0, hasQuote = false, seq = null, direct = null } = {}) {
   const ok = result?.status === 'ok' || result?.stage === 'purpose';
   if (!ok) {
     return {
@@ -548,8 +791,14 @@ export function formatDeriveCommandResult(result, { mode = 'full', attachmentCou
       text: result?.error ? `另开任务失败：${result.error}` : '另开任务失败：原因未知。',
     };
   }
+  const effectiveDirect = typeof direct === 'boolean' ? direct : Boolean(result?.direct);
+  const execLabel = effectiveDirect ? 'DeepSeek 直接执行' : '指挥 Gemini';
+  const effectiveSeq = Number.isInteger(seq) && seq > 0 ? seq : (Number.isInteger(result?.seq) && result.seq > 0 ? result.seq : null);
+  const seqBadge = effectiveSeq ? ` #${effectiveSeq}` : '';
   if (result.kind === 'subagent') {
-    const providerLabel = result.provider === 'spawn' ? '轻装子代理（独立上下文）' : '并行子代理（继承主对话上下文）';
+    const providerLabel = result.provider === 'spawn'
+      ? `轻装子代理${seqBadge}（${execLabel}｜独立上下文）`
+      : `并行子代理${seqBadge}（${execLabel}｜继承主对话上下文）`;
     const idLine = result.subagent_name
       ? `子代理：${result.subagent_name}（ID：${result.subagent_id}）`
       : `子代理 ID：${result.subagent_id}`;
@@ -559,13 +808,14 @@ export function formatDeriveCommandResult(result, { mode = 'full', attachmentCou
       ...(mode === 'ask' ? ['模式：轻量问答/核查'] : []),
       ...(attachmentCount > 0 ? [`已附带附件：${attachmentCount} 个`] : []),
       ...(hasQuote ? ['已带入引用内容'] : []),
-      '子代理挂在当前主对话底下并行运行（不会在侧栏新增顶级对话），可在手机/平板/桌面端的子代理列表中点进去看进度、插话或单独停止；跑完后结论会自动汇入当前主对话历史。',
+      '运行中（不会在侧栏新增顶级对话）；跑完后会直接在主对话弹出结果卡片，结论并自动汇入当前主对话历史。发 /derive list 可随时查看并行状态。',
     ];
     return { kind: 'success', text: lines.join('\n') };
   }
   const lines = [
     `已另开对话：${result.title}`,
     `会话 ID：${result.session_id}`,
+    ...(effectiveDirect ? ['执行方式：DeepSeek 直接执行'] : []),
     ...(mode === 'ask' ? ['模式：轻量问答/调研（未继承原对话待办清单）'] : []),
     ...(attachmentCount > 0 ? [`已附带附件：${attachmentCount} 个`] : []),
     ...(hasQuote ? ['已带入引用内容'] : []),
