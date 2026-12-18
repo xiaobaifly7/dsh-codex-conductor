@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.302` 核验暂停下补齐 `needs_changes` 挡合并时的后续轮次标注与 `accepted_deviations` 结案指引
+
+- **补齐 `verifyPaused: true` 合并闸门解阻指引**：此前 `mergeGate` 与 `mergeIntentGate` 在 `verifyPaused: true` 时仅提示“修正后按执行报告重新验收”，省去了“已由后续单修正或结案的，对原单用 `codex_review` 记 `accepted_deviations`”的解阻路径，导致目的分支因多轮返工链里遗留的旧 `needs_changes` 父单长期挡住无法并回 `main`。现两端同步补齐 `accepted_deviations` 结案指引，并在列举挡合并单号时为已由后续轮次结案的旧单自动标注 `（后续轮 <latest> 已结案）`，保持提交审计严格边界不变。
+
 `0.9.301` 禁止对已结案返工链的过时旧父单签发僵尸临时许可
 
 - **修复 `reworkState` 对已结案或已被取代的旧父单误签临时许可**：此前若返工链已在最新轮次结案（如 `R0 -> R1 -> R2 -> R3(accepted_deviations)`），规划端误对首轮 `R0` 调 `codex_review(needs_changes)` 时，`reworkState` 只看 `R0` 自身为 `unreviewed` 且整链达到 `maxReworkRounds`，错误给过时的 `R0` 签发了一张新的 4 小时临时许可。现 `reworkState` 按 `roundChain` 检查链最新轮次：若最新轮次已结案（`verified` / `report_accepted` / `accepted_deviations`），一律不再触发返工转交；若未结案但入参为被取代旧轮次，`codex_review` 不再对旧轮次签发许可，而 `codex_continue` / `codex_run` 将上限检查与转交改指向最新轮次，既防止僵尸许可又防止借旧父单绕过 `maxReworkRounds`。
@@ -785,6 +789,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.302` Annotate closed-successor rework parents and restore `accepted_deviations` merge-gate guidance under `verifyPaused`
+
+- **Improve `mergeGate` and `mergeIntentGate` notices when `verifyPaused: true`**: Previously, `verifyPaused: true` truncated the `needs_changes` merge-block message to "修正后按执行报告重新验收", omitting how to clear superseded `needs_changes` continuation ancestors via `codex_review(accepted_deviations)` and leaving intent branches unmerged after rework chains closed. Both gates now annotate `needs_changes` jobs whose continuation chain already closed (`（后续轮 <latest> 已结案）`) and explicitly guide closing superseded parents with `codex_review(accepted_deviations)` while keeping strict commit-audit guarantees intact.
 
 `0.9.301` Prevent zombie temporary permits on superseded ancestors of closed rework chains
 

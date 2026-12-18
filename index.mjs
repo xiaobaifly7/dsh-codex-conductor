@@ -12564,6 +12564,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       default: return `目的 ${intentId}（${intentBranch}）合并没有完成：${result.message}`;
     }
   };
+  const formatNeedsChangesLabel = (job, rounds) => {
+    const latest = roundChain(chainRoot(job, rounds), rounds).latest;
+    if (latest && latest.job_id !== job.job_id && CLOSED.includes(latest.verification_status)) {
+      return `${job.job_id}（后续轮 ${latest.job_id} 已结案）`;
+    }
+    return job.job_id;
+  };
   // 合并闸门：本对话在这个 worktree 里没有在跑的单，完成的写入单都已记为 verified 或 accepted_deviations，
   // 且 per-job 模式下没有任何冲突/未并回/非纯 ignored_clash 保留中的槽位（仅检查走对话分支 conv/<tag> 的单与槽位，不看独立目的分支）。
   async function mergeGate(owner, entry, signal) {
@@ -12595,12 +12602,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (running.length) return { line: `本对话 worktree 里还有单在跑（${running.join('、')}），全部${mergeAcceptance}后自动合并。` };
     const open = mine.filter(job => job.context?.write === true && job.status === 'completed' &&
       !CLOSED.includes(job.verification_status));
-    const ids = (status) => open.filter(job => (job.verification_status === 'needs_changes') === status).map(job => job.job_id);
-    const [flagged, waiting] = [ids(true), ids(false)];
+    const convRounds = mine.filter(job => job && !job.context?.verification_of)
+      .sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0));
+    const flagged = open.filter(job => job.verification_status === 'needs_changes')
+      .map(job => formatNeedsChangesLabel(job, convRounds));
+    const waiting = open.filter(job => job.verification_status !== 'needs_changes').map(job => job.job_id);
     // 11-26 d70d85ff：几单记了 needs_changes 后改派新单补，原单一直挡着合并，规划端看不出要做什么。
     const line = [
       waiting.length && `本对话 worktree 里还有写入单没${mergeAcceptance}（${waiting.join('、')}），全部通过后自动合并。`,
-      flagged.length && (cfg.verifyPaused ? `这些写入单记为 needs_changes，挡着合并回 ${entry.base_branch}：${flagged.join('、')}。修正后按执行报告重新验收。`
+      flagged.length && (cfg.verifyPaused
+        ? `这些写入单记为 needs_changes，挡着合并回 ${entry.base_branch}：${flagged.join('、')}。` +
+          '未修的用 codex_continue 修正后按执行报告重新验收；已由后续单修正或结案的，对原单用 codex_review 记 accepted_deviations（写明接替单号与依据）后会自动合并。'
         : `这些写入单核验记为 needs_changes，挡着合并回 ${entry.base_branch}：${flagged.join('、')}。` +
         '逐单处理：在原线程用 codex_continue 修正后重新核验；已由后续单修正的，对原单用 codex_review 记 accepted_deviations，' +
         '写明由哪一单修正和那一单的核验依据。处理完才会自动合并。'),
@@ -14392,14 +14404,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       !CLOSED.includes(j.verification_status) &&
       !verifiedSupersededIds.has(j.job_id) &&
       !closedContradictionIds.has(j.job_id));
-    const ids = (isNc) => open.filter(j => (j.verification_status === 'needs_changes') === isNc).map(j => j.job_id);
-    const [flagged, waiting] = [ids(true), ids(false)];
+    const intentRounds = mine.filter(j => j && !j.context?.verification_of)
+      .sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0));
+    const flagged = open.filter(j => j.verification_status === 'needs_changes')
+      .map(j => formatNeedsChangesLabel(j, intentRounds));
+    const waiting = open.filter(j => j.verification_status !== 'needs_changes').map(j => j.job_id);
     return [
       waiting.length && (cfg.verifyPaused
         ? `目的 ${cid} 还有写入单未验收（${waiting.join('、')}），按执行报告用 codex_review 逐单结案后自动合并回 ${entry.base_branch}。`
         : `目的 ${cid} 还有写入单未核验结案（${waiting.join('、')}），全部核验通过后自动合并回 ${entry.base_branch}。`),
       flagged.length && `目的 ${cid} 有写入单记为 needs_changes，挡着合并回 ${entry.base_branch}：${flagged.join('、')}。` +
-        (cfg.verifyPaused ? '修正后按执行报告重新验收。' : '修正并重新核验，或由后续单修正后对原单记 accepted_deviations 后会自动合并。'),
+        (cfg.verifyPaused
+          ? '未修的用 codex_continue 修正后按执行报告重新验收；已由后续单修正或结案的，对原单用 codex_review 记 accepted_deviations（写明接替单号与依据）后会自动合并。'
+          : '修正并重新核验，或由后续单修正后对原单记 accepted_deviations 后会自动合并。'),
     ].filter(Boolean).join('') || undefined;
   }
   function collectConversationJobsById(jobs, entry) {
