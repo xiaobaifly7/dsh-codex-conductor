@@ -88,9 +88,12 @@ const {
   createDeriveRunStore,
   deriveSession,
   deriveSubagent,
+  extractSessionLastError,
+  extractTerminalOutputText,
   formatDeriveCommandResult,
   formatDeriveStatusBoard,
   formatSubagentCompletionCard,
+  isContextLengthFailure,
   isDeriveStatusQuery,
   mergeSessionIntoParent,
   parseDeriveCommandInput,
@@ -15983,9 +15986,127 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return false;
     }
   }
-  function handleSubagentSettled(parentAgent, run, terminal) {
+  async function readChildErrorDiagnostic(childId) {
+    if (!childId) return '';
+    try {
+      const query = ctx.get?.('sessionQuery');
+      if (typeof query?.readSession === 'function') {
+        const read = await query.readSession(childId);
+        const events = Array.isArray(read?.events) ? read.events : Array.isArray(read) ? read : [];
+        const msg = extractSessionLastError(events);
+        if (msg) return msg;
+      }
+    } catch {}
+    try {
+      const liveChild = ctx.get?.('agents')?.get?.(childId);
+      const msg = extractSessionLastError(liveChild?.session?.log);
+      if (msg) return msg;
+    } catch {}
+    return '';
+  }
+  async function handleSubagentSettled(parentAgent, run, terminal, retrySpec = null) {
+    let effectiveTerminal = terminal && typeof terminal === 'object' ? { ...terminal } : { stopReason: 'error', output: [] };
+    const hasOutput = Boolean(extractTerminalOutputText({ output: effectiveTerminal.output }));
+    if (effectiveTerminal.stopReason === 'error' && !effectiveTerminal.diagnostic) {
+      const realError = await readChildErrorDiagnostic(run.childId);
+      if (realError) effectiveTerminal.diagnostic = realError;
+    }
+    const diagText = typeof effectiveTerminal.diagnostic === 'string' ? effectiveTerminal.diagnostic : '';
+
+    // 大会话 fork 子代理偶发触发 context_length_exceeded（如压缩未生效导致发送千万级 tokens）时，
+    // 自动切一次轻装 spawn 子代理（带主对话近期上下文摘要 + 全文入口）继续执行，避免用户手动重发。
+    if (
+      retrySpec
+      && !retrySpec.retried
+      && run.provider === 'fork'
+      && effectiveTerminal.stopReason === 'error'
+      && !hasOutput
+      && isContextLengthFailure(diagText)
+    ) {
+      const liveParent = (run.parentId && ctx.get?.('agents')?.get?.(run.parentId)) ?? parentAgent;
+      const effectiveDirect = Boolean(run.direct);
+      const effectiveGoal = Boolean(run.goal);
+      let retryRes;
+      try {
+        retryRes = await deriveSubagent({
+          ctx,
+          subagents: liveSubagents ?? ctx.get?.('subagents'),
+          from: run.parentId,
+          parentAgent: liveParent,
+          purpose: run.title,
+          task: retrySpec.task,
+          provider: 'spawn',
+          mode: retrySpec.mode,
+          direct: effectiveDirect,
+          goal: effectiveGoal,
+          onBeforeStart: (effectiveDirect || effectiveGoal) ? (childId) => {
+            if (effectiveDirect) setDirectMode(childId, true);
+            if (effectiveGoal) pendingGoalChildren.set(childId, retrySpec.task);
+          } : null,
+          onStartFailed: (effectiveDirect || effectiveGoal) ? (childId) => {
+            if (effectiveDirect) setDirectMode(childId, false);
+            if (effectiveGoal) pendingGoalChildren.delete(childId);
+          } : null,
+          onStarted: (effectiveDirect || effectiveGoal) ? (childId) => {
+            if (effectiveDirect) setDirectMode(childId, true);
+            if (effectiveGoal) {
+              pendingGoalChildren.delete(childId);
+              const liveChild = ctx.get?.('agents')?.get?.(childId);
+              if (liveChild) armNativeGoal(liveChild, retrySpec.task);
+            }
+          } : null,
+          quote: retrySpec.quote,
+          attachments: retrySpec.attachments ?? [],
+          stateDirectory,
+          aliases,
+          sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+        });
+      } catch (error) {
+        retryRes = { status: 'failed', error: errorText(error) };
+      }
+
+      if (retryRes?.status === 'ok' && retryRes.subagent_id) {
+        if (effectiveGoal && pendingGoalChildren.has(retryRes.subagent_id)) {
+          pendingGoalChildren.delete(retryRes.subagent_id);
+          const liveChild = ctx.get?.('agents')?.get?.(retryRes.subagent_id);
+          if (liveChild) armNativeGoal(liveChild, retrySpec.task);
+        }
+        const oldChildId = run.childId;
+        deriveRunStore.updateChildForRetry(run.parentId, oldChildId, {
+          childId: retryRes.subagent_id,
+          name: retryRes.subagent_name ?? null,
+          provider: 'spawn',
+        });
+        run.childId = retryRes.subagent_id;
+        run.provider = 'spawn';
+        if (retryRes.subagent_name) run.name = retryRes.subagent_name;
+        const execLabel = `${effectiveDirect ? 'DeepSeek 直接执行' : '指挥 Gemini'}${effectiveGoal ? '｜Goal 跑到底' : ''}`;
+        appendCommandCard(liveParent, {
+          name: run.direct ? 'ds' : 'derive',
+          args: `#${run.seq} 自动切换轻装重试`,
+          kind: 'success',
+          text: [
+            `🔄 并行 #${run.seq} 自动切换轻装重试（${execLabel}）：${run.title}`,
+            `原因：原 fork 子代理触发上下文超限（${diagText.slice(0, 260)}）。`,
+            `已自动改用轻装子代理（${retryRes.subagent_name ? `${retryRes.subagent_name} / ` : ''}${retryRes.subagent_id}，附主对话近期摘要与原文入口）继续执行，无需重发。`,
+          ].join('\n'),
+        });
+        ctx.logger?.info?.(`[codex-conductor] 会话 ${run.parentId} 并行分身 #${run.seq} 因上下文超限自动切换轻装子代理 ${retryRes.subagent_id} 重试。`);
+        if (retryRes.result_promise && typeof retryRes.result_promise.then === 'function') {
+          void Promise.resolve(retryRes.result_promise).then(
+            (nextTerminal) => handleSubagentSettled(liveParent, run, nextTerminal, { ...retrySpec, retried: true }),
+            (error) => handleSubagentSettled(liveParent, run, { stopReason: 'error', output: [], diagnostic: errorText(error) }, { ...retrySpec, retried: true }),
+          );
+        }
+        return;
+      }
+      if (retryRes?.error) {
+        effectiveTerminal.diagnostic = `${diagText}\n（尝试自动切换轻装子代理重试也失败：${retryRes.error}）`;
+      }
+    }
+
     const finishedAt = Date.now();
-    const card = formatSubagentCompletionCard(run, terminal, { finishedAt });
+    const card = formatSubagentCompletionCard(run, effectiveTerminal, { finishedAt });
     deriveRunStore.recordSettled(run.parentId, run.childId, {
       status: card.status,
       stopReason: card.stopReason,
@@ -16060,9 +16181,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           subRes.direct = effectiveDirect;
           subRes.goal = effectiveGoal;
           if (subRes.result_promise && typeof subRes.result_promise.then === 'function') {
+            const retrySpec = {
+              task: parsed.task,
+              mode: parsed.mode,
+              quote: parsed.quote,
+              attachments,
+              retried: false,
+            };
             void Promise.resolve(subRes.result_promise).then(
-              (terminal) => handleSubagentSettled(agent, run, terminal),
-              (error) => handleSubagentSettled(agent, run, { stopReason: 'error', output: [], diagnostic: errorText(error) }),
+              (terminal) => handleSubagentSettled(agent, run, terminal, retrySpec),
+              (error) => handleSubagentSettled(agent, run, { stopReason: 'error', output: [], diagnostic: errorText(error) }, retrySpec),
             );
           }
         }
