@@ -87,6 +87,12 @@ export function scopeApprovalMissing(job, scope, cwd, requested, overlaps, reply
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const EFFORT_REASONS = ['concurrency_or_locking', 'cross_session_state', 'security_boundary', 'data_migration', 'prior_rework'];
 const defaultEffort = (cfg, write) => write === true ? cfg.effort : cfg.readOnlyEffort || cfg.effort;
+// 上游脱敏代理会把命中的词替换成 {{SECRET_xxxxxxxx}} / {{ACCOUNT_xxxxxxxx}} 等占位符；若混入路径参数，整单产出必判越界。
+export const REDACTION_PLACEHOLDER_RE = /\{\{(?:SECRET|ACCOUNT|TOKEN|PASSWORD|PASSWD|CREDENTIAL|API_KEY|PRIVATE_KEY|KEY|HOST|IP|EMAIL|PHONE|USER|USERNAME)_[A-Za-z0-9_-]{4,}\}\}/;
+const findRedactionPlaceholder = (value) => {
+  const m = typeof value === 'string' ? value.match(REDACTION_PLACEHOLDER_RE) : null;
+  return m ? m[0] : null;
+};
 
 export function validateRun(args) {
   checkEngine(args?.engine);
@@ -115,6 +121,10 @@ export function validateRun(args) {
   for (const k of ['cwd', 'resume', 'effort', 'rerun_after_change']) {
     if (args[k] !== undefined && (typeof args[k] !== 'string' || !args[k].trim())) throw new Error(`codex_run: ${k} 必须是非空字符串`);
   }
+  const cwdPlaceholder = findRedactionPlaceholder(args.cwd);
+  if (cwdPlaceholder) {
+    throw new Error(`codex_run: cwd 含有未还原的脱敏占位符（${cwdPlaceholder}），不是有效路径；请填写原始真实路径后重试。`);
+  }
   if (args.wait_seconds !== undefined && (!Number.isInteger(args.wait_seconds) || args.wait_seconds < 0)) {
     throw new Error('codex_run: wait_seconds 必须是非负整数');
   }
@@ -122,6 +132,14 @@ export function validateRun(args) {
     if (args[k] !== undefined && (!Array.isArray(args[k]) || args[k].length > 50 ||
       args[k].some((s) => typeof s !== 'string' || !s.trim()))) {
       throw new Error(`codex_run: ${k} 必须是不超过 50 个非空路径`);
+    }
+    if (Array.isArray(args[k])) {
+      for (const entry of args[k]) {
+        const hit = findRedactionPlaceholder(entry);
+        if (hit) {
+          throw new Error(`codex_run: ${k} 含有未还原的脱敏占位符（${hit}），不能作为交付范围路径（否则整单产出会被判越界）；请填真实相对路径（必要时用父目录或避开命中脱敏词）后重试。`);
+        }
+      }
     }
   }
   if (args.writable_roots?.length && args.write !== true) throw new Error('codex_run: writable_roots 需要 write=true');

@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.303` 派单前拦截混入未还原脱敏占位符（`{{SECRET_...}}` 等）的路径与 scope 参数
+
+- **派单前即时拦截被上游脱敏代理替换的路径参数**：此前上游代理把 `scope` 路径替换成 `{{SECRET_ct2x4l2g}}` 后仍被 `codex_run` 放行，导致执行端白跑十余分钟、产出的全部 32 个文件在收尾阶段被判越界（`out_of_scope` / `retained:unexpected_changes`）。现 `validateRun` 对 `cwd`、`scope`、`writable_roots`、`required_writes` 校验 `REDACTION_PLACEHOLDER_RE`（`{{SECRET_...}}` / `{{ACCOUNT_...}}` / `{{TOKEN_...}}` 等），派单前即刻拦截并提示改用真实路径，不误伤普通模板路径（如 `templates/{{name}}.html`）或 `task` 正文中的脱敏说明。
+
 `0.9.302` 核验暂停下补齐 `needs_changes` 挡合并时的后续轮次标注与 `accepted_deviations` 结案指引
 
 - **补齐 `verifyPaused: true` 合并闸门解阻指引**：此前 `mergeGate` 与 `mergeIntentGate` 在 `verifyPaused: true` 时仅提示“修正后按执行报告重新验收”，省去了“已由后续单修正或结案的，对原单用 `codex_review` 记 `accepted_deviations`”的解阻路径，导致目的分支因多轮返工链里遗留的旧 `needs_changes` 父单长期挡住无法并回 `main`。现两端同步补齐 `accepted_deviations` 结案指引，并在列举挡合并单号时为已由后续轮次结案的旧单自动标注 `（后续轮 <latest> 已结案）`，保持提交审计严格边界不变。
@@ -789,6 +793,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.303` Reject unexpanded redaction placeholders (`{{SECRET_...}}`) in dispatch path/scope arguments before starting a job
+
+- **Fail fast on redacted path/scope parameters**: Previously, when an upstream redaction proxy replaced a `scope` path with `{{SECRET_ct2x4l2g}}`, `codex_run` accepted it and let the executor run for 12+ minutes only for every deliverable to be flagged `out_of_scope` / `retained:unexpected_changes`. `validateRun` now rejects `REDACTION_PLACEHOLDER_RE` tokens (`{{SECRET_...}}`, `{{ACCOUNT_...}}`, `{{TOKEN_...}}`, etc.) in `cwd`, `scope`, `writable_roots`, and `required_writes` before dispatching, while leaving normal template paths (`templates/{{name}}.html`) and `task` prose untouched.
 
 `0.9.302` Annotate closed-successor rework parents and restore `accepted_deviations` merge-gate guidance under `verifyPaused`
 
