@@ -747,6 +747,31 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
       }
     }
+    // 规划端按提示对 blocked 条目执行 codex_continue 后，通常直接复核最新续接轮次 source（而非回头复核旧父单）：
+    // 若本轮已完成且带有效报告，沿 parentOf 链回溯已完成的前序轮次，同条验收仍为 blocked/not_met 即构成二次重试依据（strict 下 not_met 仍须 verification 或 user）。
+    const sourceCompleted = (source.execution_status ?? source.status) === 'completed' &&
+      !source.error_kind && validReport(source.structured);
+    if (openTargets.size && sourceCompleted) {
+      const seen = new Set([source.job_id]);
+      let up = parentOf(source);
+      for (let hops = 0; up && !seen.has(up) && hops < 20; hops++) {
+        seen.add(up);
+        const ancestor = await status(up).catch(() => { signal?.throwIfAborted(); return undefined; });
+        if (!ancestor || unknownState(ancestor) || !owns(owner, ancestor.context?.owner)) break;
+        const ancestorStatus = ancestor.execution_status ?? ancestor.status;
+        if (ancestorStatus === 'completed' && !ancestor.error_kind && !ancestor.context?.verification_of &&
+            validReport(ancestor.structured) && Array.isArray(ancestor.context?.acceptance)) {
+          const aAcc = ancestor.context.acceptance;
+          for (const f of openTargets.values()) {
+            const i = aAcc.indexOf(f.criterion);
+            if (i >= 0 && ['not_met', 'blocked'].includes(reportRowOf(aAcc, ancestor.structured.criteria, i + 1)?.status)) {
+              add(openSupport, f.key, 'later_round');
+            }
+          }
+        }
+        up = parentOf(ancestor);
+      }
+    }
     return { support, openSupport, runningVerification, unmappedVerifications: [...unmapped.values()],
       verifyLimit: verifyLimitReached(jobs, source) };
   }

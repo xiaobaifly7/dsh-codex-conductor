@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.300` 修复按提示 `codex_continue` 重试 `blocked` 条目后复核新轮次仍陷死循环的 BUG
+
+- **复核续接轮次的 `openSupport` 回溯已完成前序轮次**：此前 `codex_review(accepted_deviations)` 拒绝首轮 `blocked` 项时提示“② `codex_continue` 再试一次这一条”，但规划端按提示跑完续接新轮次并复核新轮次时，`reviewSupport` 仅向后查找 `finished_at > source.finished_at` 的轮次、不看新轮次本身已重试过的已完成父轮次，导致新轮次再次被同一提示拒绝、形成无限重试死循环。现当本轮已完成且带有效报告时，`reviewSupport` 沿 `parentOf` 链回溯已完成且带有效报告的前序轮次，同条验收均报 `blocked`/`not_met` 时记入 `later_round` 依据；`strict` 模式下 `not_met` 仍严格要求独立核验或用户确认，失败/未完成轮次与所有者专属阻塞不受影响。
+
 `0.9.299` 修复续接轮次记 `needs_changes` 时下游提示误指向过时首轮 `codex_continue`
 
 - **下游返工指引改为指向返工链最新轮次**：此前对续接链后续轮次（如 `A1 -> A2 -> A3` 的 `A3`）记 `needs_changes` 或核验判 `not_met` 时，`downstreamLine` 把链首 `root`（`A1`）直接传给 `downstreamAdvice`，导致回执提示“先用 `codex_continue` 返工 `A1`”，易误导规划端回到过时首轮返工或反复纠结首轮是否未审。现 `downstreamAdvice` 支持 `reworkId` 参数，`downstreamLine` 传入 `roundChain(root).latest`：保留对首轮 `A1` 的并发/依赖说明与 `upstream:A1: 理由` 标注指引，同时明确指引 `先用 codex_continue 返工 A3（A1 的最新轮次）`。
@@ -777,6 +781,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.300` Fix infinite `codex_continue` retry loop when reviewing a retried round's `blocked` item
+
+- **Credit completed prior rounds in `reviewSupport` `openSupport`**: Previously, `codex_review(accepted_deviations)` told the planner to retry a `blocked` item via `codex_continue`, but when the planner reviewed the newly completed retry round, `reviewSupport` only looked forward (`finished_at > source.finished_at`) and ignored the completed ancestor round that the retry had just repeated — causing the retry round to be rejected with the exact same "retry via `codex_continue`" prompt forever. Now, when the reviewed round itself completed with a valid report, `reviewSupport` walks `parentOf` ancestors and credits `later_round` in `openSupport` when a completed ancestor with a valid report had the same criterion `blocked`/`not_met`. Strict `not_met` requirements (`verification` or `user`), failed/incomplete rounds, and owner-only blockers remain strictly enforced.
 
 `0.9.299` Point downstream rework advice at the latest continuation round instead of the superseded root
 
