@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.304` 修复热重载触发 `aborted(disposed/parent)` 后 `autoResume` 误判 `not_interrupted` 不自动续接的 BUG
+
+- **热重载自动续接统一识别 `isRestartInterruptedReason`**：此前宿主/插件树重载中断活跃会话时写入 `turn/end { kind: "aborted", reason: { kind: "disposed" } }`，但 [resume.mjs](resume.mjs) 的 `processReloadResume` 与 `resumeSession`（热重载与手动续接分支）仍硬编码只认 `reason.kind === "interrupted"`，导致重载中断的所有活跃会话全部被跳过并记为 `not_interrupted`、长期停摆。现统一改用同文件已有的 `isRestartInterruptedReason`（覆盖 `interrupted` 与 `aborted(disposed|parent)`），用户主动停止 `aborted(user)` 仍严格跳过。
+
 `0.9.303` 派单前拦截混入未还原脱敏占位符（`{{SECRET_...}}` 等）的路径与 scope 参数
 
 - **派单前即时拦截被上游脱敏代理替换的路径参数**：此前上游代理把 `scope` 路径替换成 `{{SECRET_ct2x4l2g}}` 后仍被 `codex_run` 放行，导致执行端白跑十余分钟、产出的全部 32 个文件在收尾阶段被判越界（`out_of_scope` / `retained:unexpected_changes`）。现 `validateRun` 对 `cwd`、`scope`、`writable_roots`、`required_writes` 校验 `REDACTION_PLACEHOLDER_RE`（`{{SECRET_...}}` / `{{ACCOUNT_...}}` / `{{TOKEN_...}}` 等），派单前即刻拦截并提示改用真实路径，不误伤普通模板路径（如 `templates/{{name}}.html`）或 `task` 正文中的脱敏说明。
@@ -793,6 +797,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.304` Fix reload auto-resume skipping `aborted(disposed/parent)` turns as `not_interrupted`
+
+- **Use `isRestartInterruptedReason` in reload and manual resume paths**: Previously, when a host/plugin-tree reload terminated active turns with `turn/end { kind: "aborted", reason: { kind: "disposed" } }`, `processReloadResume` and `resumeSession` hardcoded `reason.kind === "interrupted"` instead of reusing `isRestartInterruptedReason`, causing every disposed session to be skipped as `not_interrupted` and stay stalled. Both paths now recognize `interrupted` as well as `aborted(disposed|parent)` while continuing to skip user-initiated `aborted(user)` stops.
 
 `0.9.303` Reject unexpanded redaction placeholders (`{{SECRET_...}}`) in dispatch path/scope arguments before starting a job
 

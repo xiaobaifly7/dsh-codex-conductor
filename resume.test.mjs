@@ -1989,6 +1989,34 @@ test('reload resume rechecks progress, user stops, handover, archive and the int
   active.dispose();
 });
 
+test('0.9.304: reload resume recovers turns aborted by disposed or parent while keeping user stops skipped', async (t) => {
+  const f = reloadFixture(t);
+  const old = f.load();
+  const disposed = f.begin('disposed');
+  const parent = f.begin('parent');
+  const goalDisposed = f.begin('goal-disposed');
+  const userStop = f.begin('user-stop');
+  f.goalViews.set(goalDisposed, goal({ phase: 'active' }));
+  old.unloading();
+  f.finish(disposed, aborted('disposed'));
+  f.finish(parent, aborted('parent'));
+  f.finish(goalDisposed, aborted('disposed'));
+  f.finish(userStop, aborted('user'));
+  old.dispose();
+  const active = f.load();
+  f.advance(20_000);
+  await active.check();
+  assert.deepEqual(f.reasons(), {
+    'session-disposed': 'message_submitted',
+    'session-parent': 'message_submitted',
+    'session-goal-disposed': 'goal_resumed',
+    'session-user-stop': 'user_stopped',
+  });
+  assert.deepEqual(f.messages.map(m => m.id).sort(), ['session-disposed', 'session-parent']);
+  assert.deepEqual(f.resumes, [{ agent: goalDisposed, value: { id: 'goal-1', revision: 7 } }]);
+  active.dispose();
+});
+
 test('reload resume leaves the startup delay and shutdown list to the first load in a new host', async (t) => {
   const f = reloadFixture(t);
   const old = f.add('session-old', [timedTurn(start(), f.boot - 2_000), timedTurn(interrupted(), f.boot - 1_000)]);

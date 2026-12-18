@@ -317,11 +317,11 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
       if (reason) return skipped(reason);
       if (reload) {
         if (userStopped(lastTurn)) return skipped('user_stopped');
-        if (ended !== 'interrupted' || turnKey(lastTurn) !== reload.turn) return skipped('resumed_after_reload');
+        if (!isRestartInterruptedReason(lastTurn?.data?.reason) || turnKey(lastTurn) !== reload.turn) return skipped('resumed_after_reload');
       }
       // After a restart another plugin may try to advance the disarmed goal; the host rejects that turn as "blocked"
       // before any step runs, so the session is still waiting to be resumed.
-      if (!automatic && ended !== 'interrupted' && ended !== 'blocked') return skipped('not_interrupted');
+      if (!automatic && !isRestartInterruptedReason(lastTurn?.data?.reason) && ended !== 'blocked') return skipped('not_interrupted');
       const goals = ctx.get('goals');
       const goal = goals?.get(agent);
       // A goal the user switched off stays off: only a cut-off turn is continued, by message.
@@ -655,7 +655,7 @@ async function processReloadResume({ ctx, directory, autoResume, plan, signal, r
           if (userStopped(end)) entry = skipped('user_stopped');
           else if (newerTurn || (candidate.turn !== undefined && end?.data?.turn !== candidate.turn)) {
             entry = skipped('resumed_after_reload');
-          } else if (end?.type !== 'turn/end' || end.data?.reason?.kind !== 'interrupted') entry = skipped('not_interrupted');
+          } else if (end?.type !== 'turn/end' || !isRestartInterruptedReason(end.data?.reason)) entry = skipped('not_interrupted');
           else if (!Number.isFinite(end.time) || end.time < from || end.time > candidate.at + RELOAD_WINDOW_MS ||
               (candidate.from !== undefined && !(start?.time >= performance.timeOrigin))) {
             entry = skipped('interruption_outside_reload_window');
@@ -664,7 +664,11 @@ async function processReloadResume({ ctx, directory, autoResume, plan, signal, r
             if (plan.submitted[sessionId] === turn && readAutoState(directory)?.reload?.submitted[sessionId] === turn) {
               entry = skipped('already_resumed');
             } else entry = await resumeSession(ctx, sessionId, autoResume.message, {
-              signal, automatic: { lastTurn: 'interrupted', cancelCause: null, shutdownPending: false },
+              signal, automatic: {
+                lastTurn: end.data?.reason?.kind ?? 'interrupted',
+                cancelCause: end.data?.reason?.reason?.kind ?? null,
+                shutdownPending: false,
+              },
               reload: { skip, turn, submit: action => submitReload(directory, plan.loadId, sessionId, turn, candidate, action) },
             });
           }
