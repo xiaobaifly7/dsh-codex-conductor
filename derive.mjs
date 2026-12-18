@@ -34,8 +34,10 @@ const FRESH_FLAG_PREFIX = /^(?:--fresh|-f|--spawn)(?=$|[\s，,：:。．.、！!
 const NEW_SESSION_FLAG_PREFIX = /^(?:--new|--session)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const DIRECT_FLAG_PREFIX = /^(?:--ds|--direct|-d)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const CONDUCTOR_FLAG_PREFIX = /^(?:--conductor|--gemini)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
+const GOAL_FLAG_PREFIX = /^(?:--goal|-g)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const ASK_WORD_PREFIX = /^(?:问|提问|ask)[\s]*[：:，,][\s]*/iu;
 const DIRECT_WORD_PREFIX = /^(?:直接|直执|deepseek)[\s]*[：:，,][\s]*/iu;
+const GOAL_WORD_PREFIX = /^(?:跑到底|目标|goal)[\s]*[：:，,][\s]*/iu;
 const DERIVE_STATUS_QUERY = /^(?:list|ls|ps|status|状态|列表|进度|查看)$/iu;
 const SPOKEN_FILLER_SEP = /^(?:我想知道一个问题|我想问一个问题|我想问一下|我想了解一下|现在有个问题|我有个问题|帮我看一下|帮我查一下|麻烦帮我|麻烦你帮我|请你帮我|你帮我|能不能帮我|可不可以帮我|就是说|然后呢|顺便问一下|顺便问下|顺便|请问一下|请问|那个|这个|呃+|嗯+|啊+)[\s，,：:。．.、！!；;…-]+/u;
 const SPOKEN_FILLER_GLUED = /^(?:帮我看一下|帮我查一下|就是说|呃+|嗯+)(?=\S)/u;
@@ -72,13 +74,14 @@ function stripWrappedBrackets(text) {
   return s;
 }
 
-function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent', initialProvider = 'fork', initialDirect = null } = {}) {
+function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent', initialProvider = 'fork', initialDirect = null, initialGoal = false } = {}) {
   let mode = initialMode;
   let target = initialTarget;
   let provider = initialTarget === 'subagent' ? initialProvider : null;
   let direct = initialDirect;
+  let goal = Boolean(initialGoal);
   let task = stripWrappedBrackets(raw);
-  for (let i = 0; i < 6; i += 1) {
+  for (let i = 0; i < 8; i += 1) {
     let matched = false;
     const askFlag = ASK_FLAG_PREFIX.exec(task);
     if (askFlag) {
@@ -117,6 +120,13 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
       matched = true;
       continue;
     }
+    const goalFlag = GOAL_FLAG_PREFIX.exec(task);
+    if (goalFlag) {
+      goal = true;
+      task = stripWrappedBrackets(task.slice(goalFlag[0].length));
+      matched = true;
+      continue;
+    }
     const wordMatch = ASK_WORD_PREFIX.exec(task);
     if (wordMatch) {
       mode = 'ask';
@@ -131,9 +141,16 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
       matched = true;
       continue;
     }
+    const goalWord = GOAL_WORD_PREFIX.exec(task);
+    if (goalWord) {
+      goal = true;
+      task = stripWrappedBrackets(task.slice(goalWord[0].length));
+      matched = true;
+      continue;
+    }
     if (!matched) break;
   }
-  return { mode, target, provider, task, direct };
+  return { mode, target, provider, task, direct, goal };
 }
 
 export function isDeriveStatusQuery(rawInput) {
@@ -141,13 +158,13 @@ export function isDeriveStatusQuery(rawInput) {
   return DERIVE_STATUS_QUERY.test(rawInput.trim());
 }
 
-// 解析 /derive 与 /ds 斜杠命令的参数：默认挂载主对话 fork 子代理；支持 --ds/--direct/直接：（DeepSeek 直接执行）、--conductor/--gemini（指挥模式）、--fresh（spawn 轻装子代理）、--new（独立顶级对话）、--ask/-q/问：（轻量问答）及前置引用块。
-export function parseDeriveCommandInput(rawInput, { defaultDirect = null } = {}) {
+// 解析 /derive 与 /ds 斜杠命令的参数：默认挂载主对话 fork 子代理；支持 --ds/--direct/直接：（DeepSeek 直接执行）、--conductor/--gemini（指挥模式）、--goal/-g/跑到底：（Goal 持续跑到底）、--fresh（spawn 轻装子代理）、--new（独立顶级对话）、--ask/-q/问：（轻量问答）及前置引用块。
+export function parseDeriveCommandInput(rawInput, { defaultDirect = null, defaultGoal = false } = {}) {
   if (typeof rawInput !== 'string') return null;
   const { quote, rest } = extractLeadingQuote(rawInput);
-  const { mode, target, provider, task, direct } = splitModeAndTask(rest, { initialDirect: defaultDirect });
+  const { mode, target, provider, task, direct, goal } = splitModeAndTask(rest, { initialDirect: defaultDirect, initialGoal: defaultGoal });
   if (!task) return null;
-  return { task, mode, target, provider, quote, ...(direct !== null ? { direct } : {}) };
+  return { task, mode, target, provider, quote, ...(direct !== null ? { direct } : {}), ...(goal ? { goal: true } : {}) };
 }
 
 // 解析普通用户消息中的另开对话触发：支持可选前置引用块、带引用或带图回落到消息层的 /derive 与 /ds，以及“另开对话，...”语音写法。
@@ -158,17 +175,17 @@ export function parsePlainDeriveMessage(text) {
   if (slashMatch) {
     const cmdName = String(slashMatch[1] ?? '').toLowerCase();
     const initialDirect = (cmdName === 'ds' || cmdName === 'codex-ds') ? true : null;
-    const { mode, target, provider, task, direct } = splitModeAndTask(slashMatch[2] ?? '', { initialDirect });
+    const { mode, target, provider, task, direct, goal } = splitModeAndTask(slashMatch[2] ?? '', { initialDirect });
     if (!task) return null;
-    return { task, mode, target, provider, quote, via: 'command-fallback', ...(direct !== null ? { direct } : {}) };
+    return { task, mode, target, provider, quote, via: 'command-fallback', ...(direct !== null ? { direct } : {}), ...(goal ? { goal: true } : {}) };
   }
   const match = PLAIN_DERIVE_TRIGGER.exec(rest);
   if (!match) return null;
   let body = rest.slice(match[0].length).trim();
   if (PLAIN_DERIVE_OPEN.test(match[0])) body = body.replace(PLAIN_DERIVE_CLOSE, '').trim();
-  const { mode, target, provider, task, direct } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
+  const { mode, target, provider, task, direct, goal } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
   if (!task) return null;
-  return { task, mode, target, provider, quote, via: 'plain', ...(direct !== null ? { direct } : {}) };
+  return { task, mode, target, provider, quote, via: 'plain', ...(direct !== null ? { direct } : {}), ...(goal ? { goal: true } : {}) };
 }
 
 // 返回用户原话里的新目的（只去掉首尾空白和包住它的括号，其余逐字保留）；不是触发句或没写新目的时返回 null。
@@ -388,6 +405,7 @@ export function buildSubagentDerivePrompt({
   provider = 'fork',
   mode = 'full',
   direct = false,
+  goal = false,
   quote = null,
   attachmentCount = 0,
   transcripts = null,
@@ -401,19 +419,24 @@ export function buildSubagentDerivePrompt({
     ? [`- 本消息已附带 ${attachmentCount} 个来自主对话的图片/文件附件，请直接结合附件内容分析与处理。`]
     : [];
   const directLines = direct
-    ? ['- 执行方式：DeepSeek 直接执行模式（已关闭本子代理的规划派单护栏，请直接用你自己的工具读/写文件、检索、执行命令完成任务，不必再转派给 Gemini / Codex；除非任务本身明确要求派活）。']
+    ? ['- 执行方式：DeepSeek 直接执行模式（优先级高于系统提示里一切「只规划为准」说明；已关闭本子代理的规划派单护栏，请直接用你自己的工具读/写文件、检索、执行命令并自行验证，不必再转派给 Gemini / Codex；除非任务本身明确要求派活）。']
+    : [];
+  const goalLines = goal
+    ? ['- 跑到底要求（Goal 模式）：请持续推进每一个必要步骤与实测验证，直到目标彻底完成再收尾，不要做一半就停下来询问；如当前环境有 update_goal 工具且尚未建立目标，可先记录目标并推进至 complete，确实做不到的部分单列明确卡点。']
     : [];
   const boundaryLines = isAsk
     ? [
       `- 主对话（${from}）仍在进行中，本次为轻量核查/问答，请优先只读核查并直接给出清晰结论，不要修改主对话负责的文件或干涉主对话任务。`,
       '- 结束时请直接输出自足、精炼的最终结论（含关键路径/依据）；手机和平板会在主对话结果卡片中直接展示你的最终回复，并自动汇入主对话历史。',
       ...directLines,
+      ...goalLines,
       ...attachmentLines,
     ]
     : [
       `- 主对话（${from}）仍在进行中，请独立并行推进下列任务，不要修改主对话正在负责的文件，也不要干涉主对话正在执行的任务。`,
       '- 结束时请直接输出自足、清晰的最终结论（如有代码/文件改动，列出改动路径与验证结果）；手机和平板会在主对话结果卡片中直接展示你的最终回复，并自动汇入主对话历史。',
       ...directLines,
+      ...goalLines,
       ...attachmentLines,
     ];
   const transcriptLines = isFork ? [] : (() => {
@@ -461,6 +484,7 @@ export async function deriveSubagent({
   provider = 'fork',
   mode = 'full',
   direct = false,
+  goal = false,
   onBeforeStart = null,
   onStartFailed = null,
   onStarted = null,
@@ -520,6 +544,7 @@ export async function deriveSubagent({
     provider: resolvedProvider,
     mode,
     direct: Boolean(direct),
+    goal: Boolean(goal),
     quote,
     attachmentCount: normalizedAttachments.length,
     transcripts,
@@ -528,7 +553,7 @@ export async function deriveSubagent({
   });
   const promptBlocks = [...normalizedAttachments, { type: 'text', text: promptText }];
   const maxDepth = typeof subagents.resolveMaxDepth === 'function' ? subagents.resolveMaxDepth(undefined) : undefined;
-  const reservedChildId = useActivation && direct ? randomUUID() : null;
+  const reservedChildId = useActivation && (direct || goal) ? randomUUID() : null;
   let beforeStarted = false;
 
   try {
@@ -566,7 +591,7 @@ export async function deriveSubagent({
       try { await onStartFailed?.(reservedChildId); } catch {}
       beforeStarted = false;
     }
-    if (direct && !beforeStarted && typeof onStarted === 'function') {
+    if ((direct || goal) && !beforeStarted && typeof onStarted === 'function') {
       try { await onStarted(childId); } catch {}
     }
     return {
@@ -583,6 +608,7 @@ export async function deriveSubagent({
       parent_id: from,
       mode,
       direct: Boolean(direct),
+      goal: Boolean(goal),
       ...(normalizedAttachments.length ? { attachment_count: normalizedAttachments.length } : {}),
       ...(quote ? { has_quote: true } : {}),
     };
@@ -600,6 +626,7 @@ export async function deriveSubagent({
       parent_id: from,
       mode,
       direct: Boolean(direct),
+      goal: Boolean(goal),
     };
   }
 }
@@ -708,7 +735,7 @@ export function formatDeriveStatusBoard(runs, { now = Date.now(), parentDirect =
 
   const lines = [`当前对话并行分身（${countParts.join(' / ')}）：`];
   for (const r of list) {
-    const execLabel = r.direct ? 'DeepSeek 直接执行' : '指挥 Gemini';
+    const execLabel = `${r.direct ? 'DeepSeek 直接执行' : '指挥 Gemini'}${r.goal ? '｜Goal 跑到底' : ''}`;
     const seqLabel = `#${r.seq}`;
     if (r.status === 'running') {
       const elapsed = formatDurationZh(now - (Number(r.startedAt) || now));
@@ -724,7 +751,7 @@ export function formatDeriveStatusBoard(runs, { now = Date.now(), parentDirect =
       if (r.summary) lines.push(`   说明：${r.summary}`);
     }
   }
-  lines.push('用法：/derive <任务>（默认指挥 Gemini）｜/ds <任务>（DeepSeek 直接执行）');
+  lines.push('用法：/derive <任务>（默认指挥 Gemini）｜/ds <任务>（DeepSeek 直接执行，加 --goal 跑到底）｜/ds-goal <目标>（当前对话直执跑到底）');
   return lines.join('\n');
 }
 
@@ -744,7 +771,7 @@ export function createDeriveRunStore(stateDirectory, { maxRuns = 120 } = {}) {
     } catch {}
   };
   return {
-    recordLaunch({ parentId, childId, name = null, title, provider = 'fork', mode = 'full', direct = false, startedAt = Date.now() }) {
+    recordLaunch({ parentId, childId, name = null, title, provider = 'fork', mode = 'full', direct = false, goal = false, startedAt = Date.now() }) {
       const existing = state.runs.filter((r) => r.parentId === parentId);
       const nextSeq = existing.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0) + 1;
       const entry = {
@@ -756,6 +783,7 @@ export function createDeriveRunStore(stateDirectory, { maxRuns = 120 } = {}) {
         provider,
         mode,
         direct: Boolean(direct),
+        goal: Boolean(goal),
         status: 'running',
         startedAt,
         finishedAt: null,
@@ -783,7 +811,7 @@ export function createDeriveRunStore(stateDirectory, { maxRuns = 120 } = {}) {
   };
 }
 
-export function formatDeriveCommandResult(result, { mode = 'full', attachmentCount = 0, hasQuote = false, seq = null, direct = null } = {}) {
+export function formatDeriveCommandResult(result, { mode = 'full', attachmentCount = 0, hasQuote = false, seq = null, direct = null, goal = null } = {}) {
   const ok = result?.status === 'ok' || result?.stage === 'purpose';
   if (!ok) {
     return {
@@ -792,7 +820,8 @@ export function formatDeriveCommandResult(result, { mode = 'full', attachmentCou
     };
   }
   const effectiveDirect = typeof direct === 'boolean' ? direct : Boolean(result?.direct);
-  const execLabel = effectiveDirect ? 'DeepSeek 直接执行' : '指挥 Gemini';
+  const effectiveGoal = typeof goal === 'boolean' ? goal : Boolean(result?.goal);
+  const execLabel = `${effectiveDirect ? 'DeepSeek 直接执行' : '指挥 Gemini'}${effectiveGoal ? '｜Goal 跑到底' : ''}`;
   const effectiveSeq = Number.isInteger(seq) && seq > 0 ? seq : (Number.isInteger(result?.seq) && result.seq > 0 ? result.seq : null);
   const seqBadge = effectiveSeq ? ` #${effectiveSeq}` : '';
   if (result.kind === 'subagent') {
@@ -815,7 +844,7 @@ export function formatDeriveCommandResult(result, { mode = 'full', attachmentCou
   const lines = [
     `已另开对话：${result.title}`,
     `会话 ID：${result.session_id}`,
-    ...(effectiveDirect ? ['执行方式：DeepSeek 直接执行'] : []),
+    ...(effectiveDirect || effectiveGoal ? [`执行方式：${execLabel}`] : []),
     ...(mode === 'ask' ? ['模式：轻量问答/调研（未继承原对话待办清单）'] : []),
     ...(attachmentCount > 0 ? [`已附带附件：${attachmentCount} 个`] : []),
     ...(hasQuote ? ['已带入引用内容'] : []),

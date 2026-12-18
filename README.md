@@ -6,13 +6,14 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 当前版本为 `0.9.304`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
 
-### 斜杠命令 `/derive`、`/ds`（并行子代理 / 独立会话）与 `/merge`
+### 斜杠命令 `/derive`、`/ds`、`/ds-goal`（并行子代理 / 直执跑到底）与 `/merge`
 
-在任意对话里执行 `/derive <任务或问题>` 或 `/ds <任务或问题>`（桌面端、Whaleness、OPPO Pad Mini、AI Hub 的 `/` 菜单原生可见；命令重名时自动回退为 `/codex-derive`、`/codex-ds`）：
+在任意对话里执行 `/derive <任务或问题>`、`/ds <任务或问题>` 或 `/ds-goal <目标>`（桌面端、Whaleness、OPPO Pad Mini、AI Hub 的 `/` 菜单原生可见；命令重名时自动回退为 `/codex-derive`、`/codex-ds`、`/codex-ds-goal`）：
 
-- **两种执行模式并行共存**：
-  - **`/derive <任务>`**：默认保持 `dsh-codex-conductor` 的「DeepSeek 指挥 Gemini」模式；附带 `--ds` / `--direct` 或中文前缀 `直接：` 时可单次切到 DeepSeek 直接执行。
-  - **`/ds <任务>`**：默认开启 `directMode`，让原宿主 DeepSeek 自己直接用工具查资料、读写文件、跑命令完成，不强制派给 Gemini（附带 `--conductor` / `--gemini` 可单次切回指挥模式）。
+- **三种入口分工清楚**：
+  - **`/derive <任务>`**：默认保持 `dsh-codex-conductor` 的「DeepSeek 指挥 Gemini」模式；附带 `--ds` / `--direct` 或中文前缀 `直接：` 时可单次切到 DeepSeek 直接执行，加 `--goal` / `跑到底：` 持续推进到底。
+  - **`/ds <任务>`**：默认开启 `directMode`，让原宿主 DeepSeek 自己直接用工具查资料、读写文件、跑命令完成，不强制派给 Gemini；加 `--goal`（或 `跑到底：`）同时开启 Goal 跑到底模式（附带 `--conductor` / `--gemini` 可单次切回指挥模式）。
+  - **`/ds-goal <目标>`**（也支持 `/conductor goal <目标>`）：**当前对话一键「DeepSeek 直接执行 + 原生 Goal 跑到底」**，同时开启 `directMode` 与原生 Goal（已存在 Goal 时自动编辑并恢复），支持附带图片/文件及 `status|pause|resume|clear` 子命令。
 - **主对话内直观可视化（手机/平板无需翻抽屉）**：
   - **编号回执**：派出时自动按 `#1`、`#2`… 编号，标清「指挥 Gemini」或「DeepSeek 直接执行」。
   - **完成结果卡片**：子代理一结束，插件立刻往主对话追加原生 `command/run` + `command/done` 卡片，直接在手机/平板主对话流里展示用时与完整结论（不打断主对话运行），同时宿主自动把结论汇入主对话历史（`subagent-settled`）。
@@ -779,13 +780,14 @@ Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the mod
 
 The current version is `0.9.304`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
 
-### `/derive`, `/ds` (parallel subagents / standalone sessions) and `/merge`
+### `/derive`, `/ds`, `/ds-goal` (parallel subagents / direct-to-end) and `/merge`
 
-Run `/derive <task or question>` or `/ds <task or question>` in any conversation (natively exposed in the `/` menu on Desktop, Whaleness, and AI Hub; falls back to `/codex-derive` / `/codex-ds` on name collision):
+Run `/derive <task or question>`, `/ds <task or question>`, or `/ds-goal <objective>` in any conversation (natively exposed in the `/` menu on Desktop, Whaleness, and AI Hub; falls back to `/codex-derive` / `/codex-ds` / `/codex-ds-goal` on name collision):
 
-- **Conductor vs Direct DeepSeek modes**:
-  - **`/derive <task>`** keeps `dsh-codex-conductor`'s default DeepSeek-orchestrating-Gemini mode (pass `--ds`, `--direct`, or `直接：` for a one-off DeepSeek direct run).
-  - **`/ds <task>`** pre-enables `directMode` before `startActivation` (zero race) so DeepSeek handles the parallel subagent directly with its own tools instead of delegating to Gemini (pass `--conductor` / `--gemini` to opt back in).
+- **Conductor vs Direct DeepSeek vs Direct Goal**:
+  - **`/derive <task>`** keeps `dsh-codex-conductor`'s default DeepSeek-orchestrating-Gemini mode (pass `--ds`, `--direct`, or `直接：` for a one-off DeepSeek direct run; pass `--goal` / `-g` / `跑到底：` for run-to-end Goal mode).
+  - **`/ds <task>`** pre-enables `directMode` before `startActivation` (zero race) so DeepSeek handles the parallel subagent directly with its own tools instead of delegating to Gemini (pass `--goal` / `跑到底：` to arm Goal mode too; pass `--conductor` / `--gemini` to opt back in).
+  - **`/ds-goal <objective>`** (also `/conductor goal <objective>`): enables `directMode` and arms a native DSH Goal on the current conversation in one command (editing/resuming cleanly if a goal already exists; supports attachments and `status|pause|resume|clear`).
 - **In-chat mobile/tablet visibility**: numbered launch cards (`#1`, `#2`, ...), immediate in-chat `command/run` + `command/done` completion cards showing duration and final output as soon as a subagent settles (while the host also delivers `subagent-settled` into parent history), and a live status board via `/derive list`, `/ds list`, or empty `/derive` when runs exist.
 - **Modes**: `--fresh` / `-f` starts a lightweight `spawn` subagent (with parent transcript entry); `--ask` / `-q` / `问：` marks a lightweight read-only Q&A; `--new` / `--session` explicitly creates an independent top-level session.
 - **Attachments, quotes & cleaner titles**: forwards image/file attachments and leading Markdown quotes (`> ...`), and strips spoken filler prefixes before building the 18-character label.

@@ -1632,13 +1632,58 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // shortcut: 待附的说明只记在内存里，切换后、下一条消息前重载插件就不附了（系统提示词仍按新模式），需要时再存进 direct-sessions.json。
   const modeNotices = new Map();
   const MODE_NOTICE = {
-    on: '[codex-conductor] 用户刚把本会话切到直接执行模式：从现在起你可以直接用自己的工具读写文件、运行命令完成任务，不必再派给 Codex / Gemini；' +
-      '前面对话里“只做规划、执行交给 Codex”的做法不再适用。用户明确要求派活时仍可派。',
+    on: '[codex-conductor] 用户刚把本会话切到直接执行模式（优先级高于系统提示里一切「只规划为准」说明）：从现在起你可以直接用自己的工具读写文件、运行命令、核查并验证完成任务，不必再派给 Codex / Gemini；' +
+      '前面对话里“只做规划、执行交给 Codex”的做法不再适用，请按「一旦开始就做到结束、不停顿」自己完整推进并验证后再汇报。用户明确要求派活时仍可派。',
     off: '[codex-conductor] 用户刚把本会话切回规划模式：从现在起你只做规划，执行交给 Codex / Gemini；你自己写文件、运行命令的工具会被护栏拒绝，' +
       '前面对话里自己动手的做法不再适用。',
   };
-  const DIRECT_SECTION = '## 本会话为直接执行模式（用户设定）\n用户已在本会话打开直接执行：用你自己的工具读写文件、运行命令完成任务，不必派给 Codex / Gemini；' +
-    '用户明确要求派活时仍可派。用户输入 /conductor off 后恢复只做规划。';
+  const DIRECT_SECTION = '## 本会话为直接执行模式（用户设定，优先级高于前面所有「只规划为准」说明）\n' +
+    '用户已在本会话打开直接执行模式，前面系统提示里“只规划和验收、不亲自执行、不要自己读源码/调查/改文件”等限制在本会话暂停生效：\n' +
+    '- 请直接用你自己的工具读写文件、查资料、运行命令并完成实测验证，不必派给 Codex / Gemini；只有用户明确要求派活时才派。\n' +
+    '- 恢复「一旦开始就做到结束、不停顿」原则：自己连续推进直到目标完整完成并验证后再汇报，不要只做一半就停下来询问；确实做不到的部分明确列出卡点。\n' +
+    '- 用户输入 /conductor off 后恢复只做规划。';
+
+  let liveGoals = ctx.get?.('goals') ?? null;
+  ctx.inject?.(['goals'], (scope) => {
+    liveGoals = scope.get('goals');
+    scope.effect?.(() => () => { liveGoals = ctx.get?.('goals') ?? null; });
+  });
+  const pendingGoalChildren = new Map();
+  function armNativeGoal(targetAgent, objective) {
+    const goalsSvc = liveGoals ?? ctx.get?.('goals');
+    if (!goalsSvc || !targetAgent || typeof objective !== 'string' || !objective.trim()) {
+      return { ok: false, reason: !goalsSvc ? '当前宿主未启用原生 Goal 服务' : '目标或会话不可用' };
+    }
+    const cleanObjective = objective.trim();
+    try {
+      const current = typeof goalsSvc.get === 'function' ? goalsSvc.get(targetAgent) : undefined;
+      let goalView;
+      if (!current || current.phase === 'complete') {
+        goalView = goalsSvc.create(targetAgent, { objective: cleanObjective });
+      } else {
+        const ref = { id: current.id, revision: current.revision };
+        goalView = goalsSvc.edit(targetAgent, ref, { objective: cleanObjective });
+        if ((goalView.phase !== 'active' || goalView.activation !== 'armed') && typeof goalsSvc.resume === 'function') {
+          goalView = goalsSvc.resume(targetAgent, { id: goalView.id, revision: goalView.revision });
+        }
+      }
+      return { ok: true, goal: goalView };
+    } catch (error) {
+      return { ok: false, reason: errorText(error) };
+    }
+  }
+  ctx.on?.('agent/created', (payload) => {
+    const child = payload?.agent ?? payload;
+    const childId = child?.id;
+    if (typeof childId !== 'string' || !pendingGoalChildren.has(childId)) return;
+    const objective = pendingGoalChildren.get(childId);
+    pendingGoalChildren.delete(childId);
+    const armed = armNativeGoal(child, objective);
+    if (!armed.ok) {
+      ctx.logger?.warn?.(`[codex-conductor] 子代理 ${childId} 挂载原生 Goal 失败（已回退提示词跑到底）：${armed.reason}`);
+    }
+  });
+  let handleDsGoalCommand = null;
   const history = createHistoryTracker({ directory: stateDirectory,
     threshold: () => cfg.handoverSuggestMessages ?? 0, contextThreshold: () => cfg.handoverContextTokens ?? 0 });
   const automaticJobAllowed = (agent, job) => history.allowsAutomatic(agent,
@@ -2490,16 +2535,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
   try {
     ctx.get?.('commands')?.register({ name: 'conductor',
-      description: 'Codex 指挥：/conductor on 让本会话的 DeepSeek 自己动手，/conductor off 恢复只做规划，/conductor status 查看',
-      input: { hint: 'on|off|status' },
+      description: 'Codex 指挥：/conductor on 让 DeepSeek 自己动手，/conductor off 恢复规划，/conductor goal <目标> 直执跑到底，/conductor status 查看',
+      input: { hint: 'on|off|status|goal <目标>', attachments: true },
       handler: (invocation) => {
+        const rawTrimmed = String(invocation?.rawInput ?? '').trim();
+        const goalAlias = /^(?:goal|跑到底)(?=$|\s)([\s\S]*)$/iu.exec(rawTrimmed);
+        if (goalAlias && typeof handleDsGoalCommand === 'function') {
+          return handleDsGoalCommand({ ...invocation, rawInput: goalAlias[1] ?? '' }, { cmdLabel: '/conductor goal' });
+        }
         const id = invocation?.agent?.id ? String(invocation.agent.id) : '';
         // 手机输入常被自动纠错改词（2026-11-22 用户两次打成 diret on），只认开关词，其余词（direct 或拼错的）都忽略。
-        const words = String(invocation?.rawInput ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+        const words = rawTrimmed.toLowerCase().split(/\s+/).filter(Boolean);
         const value = words.map(word => ({ on: 'on', off: 'off', status: 'status', 开: 'on', 开启: 'on', 打开: 'on',
           关: 'off', 关闭: 'off', 状态: 'status' })[word]).find(Boolean) ?? (words.every(word => word === 'direct') ? 'status' : undefined);
         if (!value) {
-          return { kind: 'success', text: '用法：/conductor on 本会话由 DeepSeek 自己动手；/conductor off 恢复只做规划；/conductor status 查看当前模式。中间写不写 direct 都可以。' };
+          return { kind: 'success', text: '用法：/conductor on 本会话由 DeepSeek 自己动手；/conductor off 恢复只做规划；/conductor goal <目标> 直执+Goal 跑到底；/conductor status 查看当前模式。中间写不写 direct 都可以。' };
         }
         if (!id) return { kind: 'error', text: '无法识别当前会话，请在会话里使用 /conductor。' };
         if (value !== 'status') {
@@ -15953,6 +16003,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function runDirectDerive({ agent, from, parsed, attachments = [], via = 'command', signal }) {
     const purpose = plainDerivePurpose(parsed.task);
     const effectiveDirect = typeof parsed.direct === 'boolean' ? parsed.direct : directMode(from);
+    const effectiveGoal = Boolean(parsed.goal);
     if (parsed.target !== 'session') {
       const subRes = await deriveSubagent({
         ctx,
@@ -15964,9 +16015,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         provider: parsed.provider ?? 'fork',
         mode: parsed.mode,
         direct: effectiveDirect,
-        onBeforeStart: effectiveDirect ? (childId) => { setDirectMode(childId, true); } : null,
-        onStartFailed: effectiveDirect ? (childId) => { setDirectMode(childId, false); } : null,
-        onStarted: effectiveDirect ? (childId) => { setDirectMode(childId, true); } : null,
+        goal: effectiveGoal,
+        onBeforeStart: (effectiveDirect || effectiveGoal) ? (childId) => {
+          if (effectiveDirect) setDirectMode(childId, true);
+          if (effectiveGoal) pendingGoalChildren.set(childId, parsed.task);
+        } : null,
+        onStartFailed: (effectiveDirect || effectiveGoal) ? (childId) => {
+          if (effectiveDirect) setDirectMode(childId, false);
+          if (effectiveGoal) pendingGoalChildren.delete(childId);
+        } : null,
+        onStarted: (effectiveDirect || effectiveGoal) ? (childId) => {
+          if (effectiveDirect) setDirectMode(childId, true);
+          if (effectiveGoal) {
+            pendingGoalChildren.delete(childId);
+            const liveChild = ctx.get?.('agents')?.get?.(childId);
+            if (liveChild) armNativeGoal(liveChild, parsed.task);
+          }
+        } : null,
         quote: parsed.quote,
         attachments,
         stateDirectory,
@@ -15976,6 +16041,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       });
       if (subRes?.status !== 'unavailable') {
         if (subRes?.status === 'ok' && subRes.subagent_id) {
+          if (effectiveGoal && pendingGoalChildren.has(subRes.subagent_id)) {
+            pendingGoalChildren.delete(subRes.subagent_id);
+            const liveChild = ctx.get?.('agents')?.get?.(subRes.subagent_id);
+            if (liveChild) armNativeGoal(liveChild, parsed.task);
+          }
           const run = deriveRunStore.recordLaunch({
             parentId: from,
             childId: subRes.subagent_id,
@@ -15984,9 +16054,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             provider: subRes.provider ?? 'fork',
             mode: parsed.mode,
             direct: effectiveDirect,
+            goal: effectiveGoal,
           });
           subRes.seq = run.seq;
           subRes.direct = effectiveDirect;
+          subRes.goal = effectiveGoal;
           if (subRes.result_promise && typeof subRes.result_promise.then === 'function') {
             void Promise.resolve(subRes.result_promise).then(
               (terminal) => handleSubagentSettled(agent, run, terminal),
@@ -16018,18 +16090,126 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       workspaces,
       sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
     });
-    if (effectiveDirect && (sessRes?.status === 'ok' || sessRes?.stage === 'purpose') && sessRes?.session_id) {
-      try { setDirectMode(sessRes.session_id, true); } catch {}
-      sessRes.direct = true;
+    if ((sessRes?.status === 'ok' || sessRes?.stage === 'purpose') && sessRes?.session_id) {
+      if (effectiveDirect) {
+        try { setDirectMode(sessRes.session_id, true); } catch {}
+        sessRes.direct = true;
+      }
+      if (effectiveGoal) {
+        let targetAgent = ctx.get?.('agents')?.get?.(sessRes.session_id);
+        if (!targetAgent && typeof ctx.get?.('sessionController')?.resolveAgent === 'function') {
+          try {
+            const resolved = await ctx.get('sessionController').resolveAgent(sessRes.session_id);
+            targetAgent = resolved?.agent ?? resolved;
+          } catch {}
+        }
+        if (targetAgent) armNativeGoal(targetAgent, parsed.task);
+        sessRes.goal = true;
+      }
     }
     return sessRes;
   }
 
-  // 官方斜杠命令 /derive、/ds 与 /merge：桌面端、Whaleness、AI Hub 的 `/` 菜单原生可见；
-  // /derive 默认指挥 Gemini 并行执行，/ds 默认由 DeepSeek 直接执行，两者跑完都会在主对话弹出完整结果卡片并自动汇回主对话；
+  // 官方斜杠命令 /derive、/ds、/ds-goal 与 /merge：桌面端、Whaleness、AI Hub 的 `/` 菜单原生可见；
+  // /derive 默认指挥 Gemini 并行执行，/ds 默认由 DeepSeek 直接执行，/ds-goal 一键让当前对话开启 DeepSeek 直执 + 原生 Goal 跑到底；
   // /merge 用于把独立会话的结论纯机械增量合并回主对话。
-  const DERIVE_COMMAND_USAGE = '用法：/derive <任务或问题>（默认指挥 Gemini；加 --ds 或“直接：”用 DeepSeek 直做；无参或 /derive list 看状态板；可选：--ask 只查 / --fresh 轻装 / --new 独立对话）';
-  const DS_COMMAND_USAGE = '用法：/ds <任务或问题>（默认 DeepSeek 直接执行，不派 Gemini；无参或 /ds list 看状态板；可选：--ask 只查 / --fresh 轻装 / --new 独立对话）';
+  const DERIVE_COMMAND_USAGE = '用法：/derive <任务或问题>（默认指挥 Gemini；加 --ds 或“直接：”用 DeepSeek 直做，加 --goal 跑到底；无参或 /derive list 看状态板；可选：--ask 只查 / --fresh 轻装 / --new 独立对话）';
+  const DS_COMMAND_USAGE = '用法：/ds <任务或问题>（默认 DeepSeek 直接执行，不派 Gemini；加 --goal 或“跑到底：”持续推进到底；无参或 /ds list 看状态板；可选：--ask 只查 / --fresh 轻装 / --new 独立对话）';
+  const DS_GOAL_USAGE = '用法：/ds-goal <目标>（一键开启本对话 DeepSeek 直接执行 + 原生 Goal 跑到底）；也支持 /ds-goal status|pause|resume|clear。';
+  handleDsGoalCommand = async (invocation, { cmdLabel = '/ds-goal' } = {}) => {
+    if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消设置。' };
+    const agent = invocation?.agent;
+    const from = agent?.id ?? agent?.session?.header?.id;
+    if (typeof from !== 'string' || !from) {
+      return { kind: 'error', text: `当前会话不可用，无法执行 ${cmdLabel}。` };
+    }
+    const successor = await handoverBlocker(ctx, aliases, from, handoverDeps);
+    if (successor) {
+      return { kind: 'error', text: `本会话已交接给会话 ${successor}，是只读旧会话，请到会话 ${successor} 里使用 ${cmdLabel}。` };
+    }
+    const goalsSvc = liveGoals ?? ctx.get?.('goals');
+    const raw = String(invocation?.rawInput ?? '').trim();
+    const lower = raw.toLowerCase();
+    const isStatus = !raw || ['status', '状态', '查看'].includes(lower);
+    const isPause = ['pause', '暂停'].includes(lower);
+    const isResume = ['resume', '继续', '恢复'].includes(lower);
+    const isClear = ['clear', '清除', 'stop', '停止'].includes(lower);
+
+    if (isStatus) {
+      const current = goalsSvc?.get?.(agent);
+      const modeText = directMode(from) ? 'DeepSeek 直接执行' : '指挥 Gemini（规划模式）';
+      if (!current) {
+        return { kind: 'success', text: `当前模式：${modeText}\n当前未设置 Goal。\n${DS_GOAL_USAGE}` };
+      }
+      return {
+        kind: 'success',
+        text: [
+          `当前模式：${modeText}`,
+          `Goal 状态：${current.phase}（${current.activation ?? 'unknown'}，已执行 ${current.roundsStarted ?? 0}/${current.maxGoalRounds ?? '?'} 轮）`,
+          `目标：${current.objective}`,
+          '操作：/ds-goal pause 暂停｜/ds-goal resume 继续｜/ds-goal clear 清除｜/conductor off 切回指挥 Gemini',
+        ].join('\n'),
+      };
+    }
+    if (isPause || isResume || isClear) {
+      if (!goalsSvc) return { kind: 'error', text: '当前宿主未启用原生 Goal 服务。' };
+      const current = goalsSvc.get?.(agent);
+      if (!current) return { kind: 'error', text: `当前对话没有设置 Goal。${DS_GOAL_USAGE}` };
+      const ref = { id: current.id, revision: current.revision };
+      try {
+        if (isPause) {
+          goalsSvc.pause(agent, ref);
+          return { kind: 'success', text: '已暂停当前 Goal（直接执行模式仍保持；发送 /ds-goal resume 继续，/conductor off 切回指挥 Gemini）。' };
+        }
+        if (isResume) {
+          const before = directMode(from);
+          setDirectMode(from, true);
+          if (!before) { modeNotices.set(from, 'on'); planner.invalidate(from); }
+          goalsSvc.resume(agent, ref);
+          return { kind: 'success', text: `已恢复「DeepSeek 直接执行 + Goal 跑到底」：${current.objective}` };
+        }
+        goalsSvc.clear(agent, ref);
+        return { kind: 'success', text: '已清除当前 Goal（直接执行模式仍保持；发送 /conductor off 切回指挥 Gemini）。' };
+      } catch (error) {
+        return { kind: 'error', text: `操作 Goal 失败：${errorText(error)}` };
+      }
+    }
+
+    const before = directMode(from);
+    try {
+      setDirectMode(from, true);
+    } catch (error) {
+      return { kind: 'error', text: `没能保存直接执行模式设置：${errorText(error)}` };
+    }
+    if (directMode(from) !== before) {
+      modeNotices.set(from, 'on');
+      planner.invalidate(from);
+    }
+    const armed = armNativeGoal(agent, raw);
+    if (!armed.ok) {
+      return { kind: 'error', text: `已开启本对话 DeepSeek 直接执行模式，但挂载原生 Goal 失败：${armed.reason}` };
+    }
+    const attachments = Array.isArray(invocation?.attachments) ? [...invocation.attachments] : [];
+    if (attachments.length > 0 && typeof agent?.followup === 'function') {
+      agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        content: [...attachments, { type: 'text', text: 'Reference attachments for the goal objective.' }],
+        source: { kind: 'user' },
+      });
+    }
+    const g = armed.goal;
+    ctx.logger?.info?.(`[codex-conductor] 会话 ${from} 通过 ${cmdLabel} 开启了 DeepSeek 直接执行 + Goal 跑到底：${raw.slice(0, 80)}`);
+    return {
+      kind: 'success',
+      text: [
+        `已开启「DeepSeek 直接执行 + Goal 跑到底」模式：${g.objective}`,
+        `轮次上限：${g.roundsStarted ?? 0}/${g.maxGoalRounds ?? '?'} 轮（DeepSeek 将直接用自己的工具持续推进到目标完成，不再强制派 Gemini）`,
+        ...(attachments.length > 0 ? [`已附带附件：${attachments.length} 个`] : []),
+        '控制命令：/ds-goal pause 暂停｜/ds-goal clear 清除目标｜/conductor off 切回指挥 Gemini',
+      ].join('\n'),
+    };
+  };
   const registerOneCommand = (commands, scope, def, fallbackName) => {
     const isDuplicate = (error, cmdName) => String(error?.message ?? error).startsWith(`command "${cmdName}" is already registered`);
     let dispose;
@@ -16099,6 +16279,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       hasQuote: Boolean(parsed.quote),
       seq: result?.seq ?? null,
       direct: typeof result?.direct === 'boolean' ? result.direct : (typeof parsed.direct === 'boolean' ? parsed.direct : directMode(from)),
+      goal: typeof result?.goal === 'boolean' ? result.goal : Boolean(parsed.goal),
     });
     if (cmdResult.kind === 'success') {
       const kindLabel = result.kind === 'subagent' ? `子代理(${result.provider}${result.direct ? ',direct' : ''}) ${result.subagent_id}` : `独立会话 ${result.session_id}`;
@@ -16121,10 +16302,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     registerOneCommand(commands, scope, {
       definitionId: `${name}:ds`,
       name: 'ds',
-      description: '给主对话挂 DeepSeek 直接执行的并行子代理（不派 Gemini，跑完在主对话弹结果卡片并自动汇回；无参或 list 看状态）',
-      input: { hint: '<任务或问题>（默认 DeepSeek 直接做；无参/list 看状态；可选：--ask / --fresh / --new）', attachments: true },
+      description: '给主对话挂 DeepSeek 直接执行的并行子代理（不派 Gemini，加 --goal 跑到底；跑完在主对话弹结果卡片并自动汇回）',
+      input: { hint: '<任务或问题>（默认 DeepSeek 直接做；加 --goal 跑到底；无参/list 看状态；可选：--ask / --fresh / --new）', attachments: true },
       handler: makeDeriveCommandHandler({ defaultDirect: true, cmdLabel: '/ds', usage: DS_COMMAND_USAGE }),
     }, 'codex-ds');
+
+    registerOneCommand(commands, scope, {
+      definitionId: `${name}:ds-goal`,
+      name: 'ds-goal',
+      description: '一键让当前对话开启 DeepSeek 直接执行 + 原生 Goal 跑到底（不派 Gemini，支持 status/pause/resume/clear）',
+      input: { hint: '<最终目标>（或 status|pause|resume|clear）', attachments: true },
+      handler: (invocation) => handleDsGoalCommand(invocation, { cmdLabel: '/ds-goal' }),
+    }, 'codex-ds-goal');
 
     registerOneCommand(commands, scope, {
       definitionId: `${name}:merge`,
