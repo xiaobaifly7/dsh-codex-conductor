@@ -3822,9 +3822,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function downstreamLine(owner, id, signal) {
     try {
       const jobs = await sessionJobs(owner, signal);
-      // 按整条返工链找：对返工轮 A2 判 not_met 时，也列出建立在 A 上的下游。
+      // 按整条返工链找：对返工轮 A2 判 not_met 时，也列出建立在 A 上的下游；返工指引指向链的最新轮次而非过时首轮。
       const { root, rows, concurrent } = downstreamOf(jobs, id);
-      return downstreamAdvice(root, rows, concurrent, { verifyPaused: cfg.verifyPaused });
+      const rounds = jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
+      const rootJob = rounds.find(job => job.job_id === root);
+      const reworkId = (rootJob ? roundChain(rootJob, rounds).latest?.job_id : null) || id;
+      return downstreamAdvice(root, rows, concurrent, { verifyPaused: cfg.verifyPaused, reworkId });
     } catch { return ''; }
   }
 

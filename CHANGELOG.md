@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.299` 修复续接轮次记 `needs_changes` 时下游提示误指向过时首轮 `codex_continue`
+
+- **下游返工指引改为指向返工链最新轮次**：此前对续接链后续轮次（如 `A1 -> A2 -> A3` 的 `A3`）记 `needs_changes` 或核验判 `not_met` 时，`downstreamLine` 把链首 `root`（`A1`）直接传给 `downstreamAdvice`，导致回执提示“先用 `codex_continue` 返工 `A1`”，易误导规划端回到过时首轮返工或反复纠结首轮是否未审。现 `downstreamAdvice` 支持 `reworkId` 参数，`downstreamLine` 传入 `roundChain(root).latest`：保留对首轮 `A1` 的并发/依赖说明与 `upstream:A1: 理由` 标注指引，同时明确指引 `先用 codex_continue 返工 A3（A1 的最新轮次）`。
+
 `0.9.298` 停止每 2 分钟空转轮询需人工介入的合并阻塞并消除无变化磁盘反复落盘
 
 - **停止定期对账空转轮询需人工介入的合并阻塞**：`retryableConversationEntries` 排除 `worktree_dirty`、`unexpected_deletions`、`junction_restore_failed`，`retryableIntentEntries` 补充排除 `unverified_commits`、`unattributed_commits`、`audit_failed`、`unexpected_deletions`。此前若旧对话 worktree 遗留未提交文件（`worktree_dirty`），插件会每 2 分钟对大仓库反复加锁跑 `git status` 并重写状态文件；现仅保留会随用户主目录操作自然解除的暂态原因（如 `staged_changes`、`checkout_dirty_overlap`、`main_merging`、`target_not_checked_out`）自动重试，人工项改为由用户处理后触发 `codex_worktree action=merge` 或后续操作时再并。
@@ -773,6 +777,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.299` Point downstream rework advice at the latest continuation round instead of the superseded root
+
+- **Fix `downstreamAdvice` / `downstreamLine` rework target on continuation chains**: Previously, when marking a continuation round (`A1 -> A2 -> A3`) as `needs_changes` or `not_met`, `downstreamLine` passed the chain root (`A1`) to `downstreamAdvice`, instructing the planner to run `codex_continue` on the superseded round 1 (`A1`) instead of the latest round (`A3`). `downstreamAdvice` now accepts `reworkId` and `downstreamLine` resolves `roundChain(root).latest`, preserving the root context and `upstream:<root>:` note hint while directing `codex_continue` to the latest round (`A3（A1 的最新轮次）`).
 
 `0.9.298` Stop 2-minute polling on manual-intervention merge blocks and eliminate unchanged disk churn
 

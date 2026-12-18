@@ -912,13 +912,15 @@ export function downstreamOf(jobs, id) {
 }
 // 上游核验判 not_met 或记 needs_changes 时，回执列出建立在它上面的任务。
 const listed = (rows) => rows.map(job => `${job.job_id}（${job.execution_status === 'running' ? '运行中' : '已结束'}）`).join('、');
-export function downstreamAdvice(id, rows, concurrent = [], { verifyPaused = false } = {}) {
+export function downstreamAdvice(id, rows, concurrent = [], { verifyPaused = false, reworkId = id } = {}) {
   if (!rows.length && !concurrent.length) return '';
+  const target = reworkId || id;
+  const targetLabel = target === id ? id : `${target}（${id} 的最新轮次）`;
   return (rows.length ? `建立在 ${id} 之上（派出时 ${id} 还没验收）的任务：${listed(rows)}。` : '') +
     (concurrent.length ? `${id} 还没验收时派出（不分目录）、可能读过它产物的任务：${listed(concurrent)}。` : '') +
-    `先用 codex_continue 返工 ${id}；` +
+    `先用 codex_continue 返工 ${targetLabel}；` +
     (verifyPaused ? '核验已暂停，受影响的任务先保留缺口并返工，'
-      : `${id} 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，`) +
+      : `${target} 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，`) +
     `或核实返工不影响它后，在它的 codex_review notes 写「upstream:${id}: 理由」，否则会话目标不能标记完成。`;
 }
 
