@@ -162,6 +162,29 @@ test('0.9.298: recordConversationMerge and recordIntentMerge skip disk write whe
   }, 'intent blocked');
   assert.equal(secondIntent.updatedAt, firstIntent.updatedAt, 'unchanged intent merge must keep updatedAt');
   assert.equal(statSync(file).mtimeMs, mtime2, 'unchanged intent merge must not rewrite merge-health.json');
+
+  // 0.9.305: syncJobSlot also skips disk write when unchanged
+  const slot = {
+    repo,
+    slot_id: '_j/50',
+    status: 'merge_blocked',
+    retained_reason: 'job_dirty',
+    retained_detail: { files: ['evidence/a.txt'], count: 35 },
+    intent_id: 'I13',
+    intent_branch: 'intent/s1/I13',
+    job_id: '20261218-212125-2e3f9c',
+  };
+  const firstSlot = store.syncJobSlot(slot, 'session-1');
+  const mtime3 = statSync(file).mtimeMs;
+  await new Promise((r) => setTimeout(r, 30));
+  const secondSlot = store.syncJobSlot({ ...slot, updated_at: new Date().toISOString() }, 'session-1');
+  assert.equal(secondSlot.updatedAt, firstSlot.updatedAt, 'unchanged syncJobSlot must keep updatedAt');
+  assert.equal(statSync(file).mtimeMs, mtime3, 'unchanged syncJobSlot must not rewrite merge-health.json');
+
+  await new Promise((r) => setTimeout(r, 30));
+  const thirdSlot = store.syncJobSlot({ ...slot, retained_detail: { files: ['evidence/a.txt', 'evidence/b.txt'], count: 36 } }, 'session-1');
+  assert.equal(thirdSlot.count, 36);
+  assert.notEqual(thirdSlot.updatedAt, firstSlot.updatedAt);
 });
 
 test('0.9.298: periodic reconcile does not poll worktree_dirty or churn disk on unchanged blocked retry', async (t) => {

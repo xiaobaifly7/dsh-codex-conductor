@@ -2,6 +2,12 @@
 
 [English](#english)
 
+`0.9.305` 消除 agy 会话自有 scratch 与远程主机路径标注导致的 `out_of_scope` 误报，并消除 `syncJobSlot` 无变化写盘
+
+- **过滤本单 agy 会话自有 brain/scratch 临时脚本**：此前 Gemini 按 Antigravity 默认规则把临时辅助脚本写入本账号 `.gemini/antigravity-cli/brain/<conversation_id>/scratch/` 时，`codex_runner.py` 会把该路径计入 `files_changed` 并误判为 `out_of_scope`（`../../../../../.../brain/<id>/scratch/...`），导致 `codex_review(verified)` 被拒。现 `agy_scratch_event_path` 严格按本单已租用 `agy_home` + 本单 `conversation_id` 做 `realpath` 校验过滤，仅豁免本单自有 brain 目录，不豁免其他会话或工作区外路径。
+- **识别远程主机标注路径**：`reported_path` 与 `out_of_scope_paths` 对 `host:/abs/path`（如 `kali-ai-v2:/usr/local/bin/opsec-emergency-watch.sh`）及 `/abs/path (host)`（如 `/opt/tiangeai/config.yaml (kali-ai-v2)`）剥离主机标注后再比对 `scope_paths`，不误伤 Windows 盘符与 URL，且未列入 `scope` 的远程路径仍严格报 `out_of_scope`。
+- **消除 `syncJobSlot` 无变化写盘**：[purpose.mjs](purpose.mjs) 的 `syncJobSlot` 复用 `sameMergeHealthRecord` 判重，槽位阻塞状态、文件列表与文案未变时不再反复重写 `merge-health.json` 刷新 `updatedAt`。
+
 `0.9.304` 修复热重载触发 `aborted(disposed/parent)` 后 `autoResume` 误判 `not_interrupted` 不自动续接的 BUG
 
 - **热重载自动续接统一识别 `isRestartInterruptedReason`**：此前宿主/插件树重载中断活跃会话时写入 `turn/end { kind: "aborted", reason: { kind: "disposed" } }`，但 [resume.mjs](resume.mjs) 的 `processReloadResume` 与 `resumeSession`（热重载与手动续接分支）仍硬编码只认 `reason.kind === "interrupted"`，导致重载中断的所有活跃会话全部被跳过并记为 `not_interrupted`、长期停摆。现统一改用同文件已有的 `isRestartInterruptedReason`（覆盖 `interrupted` 与 `aborted(disposed|parent)`），用户主动停止 `aborted(user)` 仍严格跳过。
@@ -797,6 +803,12 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.305` Filter agy per-conversation brain scratch and remote host path annotations from `out_of_scope`, and skip unchanged `syncJobSlot` writes
+
+- **Exclude a Gemini job's own agy conversation brain/scratch directory from `files_changed` and `out_of_scope`**: `agy_scratch_event_path` in `runner/codex_runner.py` filters paths resolving strictly inside `<leased_agy_home>/.gemini/antigravity-cli/brain/<this_job_conversation_id>` so one-off helper scripts written to agy's own scratch folder no longer cause false-positive `out_of_scope` rejections in `codex_review`.
+- **Recognize SSH/remote host annotations in reported paths**: `reported_path` and `out_of_scope_paths` strip `host:/abs/path` and `/abs/path (host)` labels before matching against `scope_paths` (preserving Windows drive letters, URLs, and strict rejection of genuinely out-of-scope remote paths).
+- **Skip redundant `merge-health.json` writes in `syncJobSlot`**: `sameMergeHealthRecord` now includes `slot_id` and `job_id`, and `syncJobSlot` skips writing when the recorded slot health entry is unchanged.
 
 `0.9.304` Fix reload auto-resume skipping `aborted(disposed/parent)` turns as `not_interrupted`
 

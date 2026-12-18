@@ -558,6 +558,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     prev.reason === next.reason &&
     prev.message === next.message &&
     prev.count === next.count &&
+    (prev.slot_id ?? null) === (next.slot_id ?? null) &&
+    (prev.job_id ?? null) === (next.job_id ?? null) &&
     (prev.auto_resolve_attempt ?? null) === (next.auto_resolve_attempt ?? null) &&
     (prev.auto_resolve_job_id ?? null) === (next.auto_resolve_job_id ?? null) &&
     JSON.stringify(prev.files ?? []) === JSON.stringify(next.files ?? []),
@@ -711,6 +713,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       job_id: slot.job_id || null,
       updatedAt: slot.updated_at || new Date().toISOString(),
     };
+    const prev = data.entries[key];
+    if (sameMergeHealthRecord(prev, record)) return prev;
     data.entries[key] = record;
     write(data);
     return record;

@@ -3257,6 +3257,50 @@ def evidence_event_path(cwd, path, root, windows_root=None):
         return False
 
 
+def agy_scratch_event_path(cwd, path, scratch_roots):
+    """Return True only for files inside this job's own agy conversation brain directory."""
+    if not scratch_roots:
+        return False
+    try:
+        raw = local_path(os.fspath(path))
+        if not IS_WIN:
+            raw = raw.replace("\\", "/")
+        joined = os.path.join(cwd, raw)
+        try:
+            candidate = normalized_path(os.path.realpath(joined, strict=True))
+        except FileNotFoundError:
+            parent_real = os.path.realpath(os.path.dirname(joined), strict=True)
+            candidate = normalized_path(os.path.join(parent_real, os.path.basename(joined)))
+        for root in scratch_roots:
+            try:
+                directory = normalized_path(os.path.realpath(root, strict=True))
+            except OSError:
+                continue
+            if os.path.commonpath([candidate, directory]) == directory:
+                return True
+    except (OSError, ValueError, TypeError):
+        return False
+    return False
+
+
+_REMOTE_PREFIX_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{1,63}):(/(?!/)[^\r\n]*)$")
+_REMOTE_SUFFIX_RE = re.compile(r"^(/[^()\r\n]+?)\s*\(([A-Za-z0-9][A-Za-z0-9._-]{1,63})\)\s*$")
+
+
+def _strip_remote_host_annotation(path):
+    """Strip SSH/remote host annotations like 'host:/abs/path' or '/abs/path (host)'."""
+    if not isinstance(path, str):
+        return path
+    text = path.strip()
+    m = _REMOTE_PREFIX_RE.match(text)
+    if m:
+        return m.group(2)
+    m = _REMOTE_SUFFIX_RE.match(text)
+    if m:
+        return m.group(1).strip()
+    return path
+
+
 def expand_short_path(path):
     """Expand existing Windows 8.3 names without replacing a junction by its target."""
     if IS_WIN and "~" in path:
@@ -3333,7 +3377,8 @@ def observe_patch(args, state, change, observed):
 
 
 def reported_path(cwd, path):
-    return normalized_path(expand_short_path(os.path.join(cwd, local_path(path).replace("\\", os.sep))))
+    cleaned = _strip_remote_host_annotation(path)
+    return normalized_path(expand_short_path(os.path.join(cwd, local_path(cleaned).replace("\\", os.sep))))
 
 
 def _reported_files(report):
@@ -5361,11 +5406,18 @@ def execute(args, prompt, run_dir):
                 diff_begin(run_dir, args.cwd, not getattr(args, "no_diff", False), scope_args,
                            verification_base=ctx_routing.get("verification_base"))
 
+        agy_scratch_roots = set()
+        if gemini and getattr(args, "agy_home", None) and args.resume:
+            agy_scratch_roots.add(os.path.join(local_path(args.agy_home), ".gemini", "antigravity-cli", "brain", str(args.resume)))
+
         def changes(report=None):
             if args.sandbox == "read-only":
                 return {}
-            events = [(path, kind) for path, kind in event_changes if not evidence_event_path(
-                args.cwd, path, base.get("evidence_dir"), base.get("evidence_dir_windows"))]
+            skip_event = lambda p: (
+                evidence_event_path(args.cwd, p, base.get("evidence_dir"), base.get("evidence_dir_windows"))
+                or agy_scratch_event_path(args.cwd, p, agy_scratch_roots)
+            )
+            events = [(path, kind) for path, kind in event_changes if not skip_event(path)]
             own = write_lock_roots(args.cwd, args.sandbox, getattr(args, "writable_roots", None),
                                    getattr(args, "context", None), getattr(args, "scope", None))
             try:
@@ -5373,8 +5425,7 @@ def execute(args, prompt, run_dir):
                     if own and before is not None else []
             except OSError:
                 foreign = []
-            reported = [path for path in _reported_files(report) if not evidence_event_path(
-                args.cwd, path, base.get("evidence_dir"), base.get("evidence_dir_windows"))]
+            reported = [path for path in _reported_files(report) if not skip_event(path)]
             result = files_changed(args.cwd, before, events, scope, ignore, list(own.values()), foreign,
                                    reported, scope_args if writes else None, delivery=delivery, observed_links=observed_links)
             if delivery is not None:
@@ -5483,6 +5534,10 @@ def execute(args, prompt, run_dir):
                             delattr(args, attr)
                 if gemini:
                     base["task_options"] = task_options(vars(args))  # the leased account replaces the requested one
+                    if getattr(args, "agy_home", None) and state.get("thread_id"):
+                        agy_scratch_roots.add(os.path.join(
+                            local_path(args.agy_home), ".gemini", "antigravity-cli", "brain", str(state["thread_id"]),
+                        ))
                 if baseline is not None and (not state.get("fallback_stream_safe") or state["file_changes"] or
                                              tree_changed()):
                     baseline = None
@@ -6485,7 +6540,7 @@ def out_of_scope_paths(value):
     outside = list(value.get("out_of_scope") or [])
     if value.get("cwd") and value.get("scope_paths"):
         # Historical paths must not follow symlinks created after execution.
-        paths = ((normalized_path(os.path.join(value["cwd"], local_path(change["path"]))), change["path"])
+        paths = ((normalized_path(os.path.join(value["cwd"], local_path(_strip_remote_host_annotation(change["path"])))), change["path"])
                  for change in value.get("files_changed") or []
                  if isinstance(change, dict) and isinstance(change.get("path"), str))
         outside.extend(outside_paths(value["scope_paths"], paths))
