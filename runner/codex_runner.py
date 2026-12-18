@@ -1091,10 +1091,16 @@ def earlier_writer_waiting(run_dir, roots, lost_after=LOST_AFTER):
 
 
 def local_path(path):
-    """Map Windows/WSL drive paths to the native platform before computing lock identities."""
+    """Map Windows/WSL drive and current-distro WSL UNC paths to the native platform."""
     if IS_WIN:
         m = re.match(r"^/mnt/([A-Za-z])(?:/(.*))?$", path)
         return m.group(1) + ":\\" + (m.group(2) or "").replace("/", "\\") if m else path
+    distro = os.environ.get("WSL_DISTRO_NAME")
+    if distro:
+        wsl_m = re.match(r"^(?:\\\\|//)(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)(?:[\\/](.*))?$", path, re.IGNORECASE)
+        if wsl_m and wsl_m.group(1).lower() == distro.lower():
+            rest = (wsl_m.group(2) or "").replace("\\", "/").lstrip("/")
+            return "/" + rest
     m = re.match(r"^([A-Za-z]):[\\/]*(.*)$", path)
     if not m:
         return path
@@ -3283,8 +3289,10 @@ def agy_scratch_event_path(cwd, path, scratch_roots):
     return False
 
 
-_REMOTE_PREFIX_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{1,63}):(/(?!/)[^\r\n]*)$")
-_REMOTE_SUFFIX_RE = re.compile(r"^(/[^()\r\n]+?)\s*\(([A-Za-z0-9][A-Za-z0-9._-]{1,63})\)\s*$")
+_REMOTE_PREFIX_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9._@-]{1,63}(?::[A-Za-z0-9][A-Za-z0-9._@-]{1,63})?):(/(?!/)[^\r\n]*)$"
+)
+_REMOTE_SUFFIX_RE = re.compile(r"^(/[^()\r\n]+?)\s*\(([A-Za-z0-9][A-Za-z0-9._@:-]{1,63})\)\s*$")
 
 
 def _strip_remote_host_annotation(path):

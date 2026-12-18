@@ -210,7 +210,7 @@ export function plainDerivePurpose(task) {
 }
 
 // 直接派生不经规划器，背景摘要由插件机械生成：指向原对话全文和（非轻量模式下）目的清单。
-export function plainDeriveContext({ parentPurpose, hasIntents, mode = 'full', via = 'plain' }) {
+export function plainDeriveContext({ parentPurpose, hasIntents, mode = 'full', via = 'plain', direct = false }) {
   const origin = via === 'command' ? '`/derive` 命令' : '“另开对话”';
   if (mode === 'ask') {
     return [
@@ -221,7 +221,9 @@ export function plainDeriveContext({ parentPurpose, hasIntents, mode = 'full', v
   }
   return [
     `本对话由用户在原对话里通过${origin}直接派生：插件按用户原话建立，原对话的规划器没有参与，没有为新目的写背景摘要。`,
-    '上面“任务描述”就是用户的原话（逐字）。背景请先读下面“原会话全文入口”里的原对话全文，找出与新目的有关的结论、路径和分工，再开始规划。',
+    direct
+      ? '上面“任务描述”就是用户的原话（逐字）。背景请先读下面“原会话全文入口”里的原对话全文，找出与新目的有关的结论、路径和分工，再直接动手推进并验证。'
+      : '上面“任务描述”就是用户的原话（逐字）。背景请先读下面“原会话全文入口”里的原对话全文，找出与新目的有关的结论、路径和分工，再开始规划。',
     parentPurpose ? `原对话的一句话目的：${parentPurpose}` : '原对话没有登记一句话目的。',
     hasIntents ? '原对话的目的清单见上面“继承的目的清单”。' : '原对话没有登记目的清单。',
   ].join('\n');
@@ -278,6 +280,8 @@ export function buildDerivePrompt({
   sessionRead = false,
   inheritedIntents = [],
   mode = 'full',
+  direct = false,
+  goal = false,
   quote = null,
   attachmentCount = 0,
 }) {
@@ -306,16 +310,26 @@ export function buildDerivePrompt({
   const attachmentLines = attachmentCount > 0
     ? [`- 本条首消息已附带 ${attachmentCount} 个来自原对话的图片/文件附件，请直接结合附件内容分析与处理。`]
     : [];
+  const directLines = direct
+    ? ['- 执行方式：DeepSeek 直接执行模式（优先级高于系统提示里一切「只规划为准」说明；已关闭本对话的规划派单护栏，请直接用你自己的工具读/写文件、检索、执行命令并自行验证，不必再转派给 Gemini / Codex；除非任务本身明确要求派活）。']
+    : [];
+  const goalLines = goal
+    ? ['- 跑到底要求（Goal 模式）：请持续推进每一个必要步骤与实测验证，直到目标彻底完成再收尾，不要做一半就停下来询问；如当前环境有 update_goal 工具且尚未建立目标，可先记录目标并推进至 complete，确实做不到的部分单列明确卡点。']
+    : [];
   const boundaryLines = isAsk
     ? [
       `- 原对话（${from}）仍在进行中，不要修改它负责的文件或接手原对话的待办清单，也不要干涉原对话正在执行的任务。`,
       '- 回答完毕后，在末尾附一段简短的「可带回原对话的结论摘要」，方便用户复制或在原对话通过 @ 引用本会话继续推进。',
+      ...directLines,
+      ...goalLines,
       ...attachmentLines,
     ]
     : [
       `- 原对话（${from}）仍在进行中，不要修改它负责的文件或部分，也不要干涉原对话正在执行的任务。`,
       '- 以上背景摘要只是派生时刻的概括；动手前必须以当前磁盘文件和 git 的实际状态为准。',
       `- 本次派生的基准为 \`${base}\`；本对话首次执行写入任务时，插件会自动懒创建本对话独立的 worktree / conv 分支，不与原对话共用对话分支。`,
+      ...directLines,
+      ...goalLines,
       ...attachmentLines,
     ];
 
@@ -404,13 +418,13 @@ export function extractSessionLastError(events) {
     if (!ev || typeof ev !== 'object') continue;
     const d = ev.data ?? {};
     if (ev.type === 'turn/end' && d.reason?.kind === 'error') {
-      const msg = d.reason?.error?.message ?? d.reason?.message ?? (typeof d.reason?.error === 'string' ? d.reason.error : '');
+      const msg = d.reason?.error?.message ?? d.reason?.message ?? (typeof d.reason?.error === 'string' ? d.reason.error : '') ?? d.reason?.error?.code ?? '';
       if (typeof msg === 'string' && msg.trim()) return msg.trim();
     }
     if (ev.type === 'assistant/attempt' && Array.isArray(d.stream)) {
       for (let j = d.stream.length - 1; j >= 0; j -= 1) {
         const chunk = d.stream[j]?.chunk ?? d.stream[j];
-        const msg = chunk?.reason?.failure?.message ?? chunk?.failure?.message ?? chunk?.error?.message;
+        const msg = chunk?.reason?.failure?.message ?? chunk?.failure?.message ?? chunk?.error?.message ?? chunk?.reason?.failure?.code;
         if (typeof msg === 'string' && msg.trim()) return msg.trim();
       }
     }
@@ -418,7 +432,7 @@ export function extractSessionLastError(events) {
   return '';
 }
 
-const CONTEXT_LENGTH_FAILURE_RE = /context_length_exceeded|maximum context length|prompt is too long|too many tokens|bili_gate_oversize|request_body_too_large|payload too large|tokens.*exceed/iu;
+const CONTEXT_LENGTH_FAILURE_RE = /context_length_exceeded|context_window_exceeded|context window exceeded|maximum context length|prompt is too long|too many tokens|bili_gate_oversize|request_body_too_large|payload too large|tokens.*exceed/iu;
 
 export function isContextLengthFailure(message) {
   return typeof message === 'string' && CONTEXT_LENGTH_FAILURE_RE.test(message);
@@ -758,7 +772,7 @@ export function summarizeForBoard(text, maxChars = 120) {
 export function formatSubagentCompletionCard(run, terminal, { finishedAt = Date.now() } = {}) {
   const stopReason = String(terminal?.stopReason ?? 'completed');
   const dur = formatDurationZh(finishedAt - (Number(run?.startedAt) || finishedAt));
-  const execLabel = run?.direct ? 'DeepSeek 直接执行' : '指挥 Gemini';
+  const execLabel = `${run?.direct ? 'DeepSeek 直接执行' : '指挥 Gemini'}${run?.goal ? '｜Goal 跑到底' : ''}`;
   const seqLabel = Number.isInteger(run?.seq) && run.seq > 0 ? `#${run.seq}` : '';
   const title = run?.title || '并行任务';
   const rawOutput = (() => {
@@ -844,13 +858,13 @@ export function formatDeriveStatusBoard(runs, { now = Date.now(), parentDirect =
   return lines.join('\n');
 }
 
-export function createDeriveRunStore(stateDirectory, { maxRuns = 120 } = {}) {
+export function createDeriveRunStore(stateDirectory, { maxRuns = 120, sharedState = null } = {}) {
   const file = stateDirectory ? path.join(stateDirectory, 'derive-runs.json') : null;
-  let state = { runs: [] };
+  let state = sharedState && Array.isArray(sharedState.runs) ? sharedState : { runs: [] };
   if (file) {
     try {
       const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (Array.isArray(raw?.runs)) state = { runs: raw.runs.slice(-maxRuns) };
+      if (Array.isArray(raw?.runs)) state.runs = raw.runs.slice(-maxRuns);
     } catch {}
   }
   const save = () => {
@@ -1195,6 +1209,9 @@ export async function deriveSession({
   deliverWaitMs = 5_000,
   plain = false,
   mode = 'full',
+  direct = false,
+  goal = false,
+  onBeforeDeliver = null,
   quote = null,
   attachments = [],
   via = 'plain',
@@ -1330,7 +1347,7 @@ export async function deriveSession({
     purpose: validated.purpose,
     task: validated.task,
     context: plain
-      ? plainDeriveContext({ parentPurpose: purposeStore.resolve?.(from, { aliases })?.purpose, hasIntents: inheritedIntents.length > 0, mode, via })
+      ? plainDeriveContext({ parentPurpose: purposeStore.resolve?.(from, { aliases })?.purpose, hasIntents: inheritedIntents.length > 0, mode, via, direct: Boolean(direct) })
       : validated.context,
     base: validated.base,
     cwd,
@@ -1339,9 +1356,15 @@ export async function deriveSession({
     sessionRead: typeof sessionRead === 'function' ? Boolean(sessionRead()) : Boolean(sessionRead),
     inheritedIntents,
     mode,
+    direct: Boolean(direct),
+    goal: Boolean(goal),
     quote,
     attachmentCount: normalizedAttachments.length,
   });
+
+  if (typeof onBeforeDeliver === 'function') {
+    try { await onBeforeDeliver(to); } catch {}
+  }
 
   const delivery = await deliverWithAttachments({
     ctx,
@@ -1363,6 +1386,8 @@ export async function deriveSession({
     agent_preset: agentPreset ?? null,
     base: validated.base,
     mode,
+    ...(direct ? { direct: true } : {}),
+    ...(goal ? { goal: true } : {}),
     ...(normalizedAttachments.length ? { attachment_count: normalizedAttachments.length } : {}),
     ...(quote ? { has_quote: true } : {}),
     delivered: delivery.delivered,

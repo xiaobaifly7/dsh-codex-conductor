@@ -4095,7 +4095,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 没有 jobs 服务、没有 agent 或登记失败时返回 undefined，调用方直接等待 runner。
   // label：任务表里这一行的标题，带上任务摘要才看得出是哪件事；codex_status 补登记时不知道任务，只用 job_id
   function background(jobId, exec, finish, label = `Codex ${jobId}`, jobOwner) {
-    if (!exec?.agent || (jobOwner && !isExecutionOwner(jobOwner, exec.agent))) return undefined;
+    if (disposed || !exec?.agent || (jobOwner && !isExecutionOwner(jobOwner, exec.agent))) return undefined;
     try {
       const live = liveBackground(jobId, exec);
       if (live) return live;
@@ -15971,7 +15971,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     liveSubagents = scope.get('subagents');
     scope.effect?.(() => () => { liveSubagents = ctx.get?.('subagents') ?? null; });
   });
-  const deriveRunStore = store.deriveRunStore ??= createDeriveRunStore(stateDirectory);
+  // 不把闭包挂在 globalThis store 上，避免热重载后固定旧 derive.mjs 模块图并丢失新增方法（如 updateChildForRetry）。
+  if (store.deriveRunStore) delete store.deriveRunStore;
+  const deriveRunData = store.deriveRunsData ??= { runs: [] };
+  const deriveRunStore = createDeriveRunStore(stateDirectory, { sharedState: stateDirectory ? null : deriveRunData });
   function appendCommandCard(parentAgent, { name: cmdName, args = '', kind = 'success', text = '' }) {
     const live = (parentAgent?.id && ctx.get?.('agents')?.get?.(parentAgent.id)) ?? parentAgent;
     const sess = live?.session;
@@ -15988,6 +15991,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
   async function readChildErrorDiagnostic(childId) {
     if (!childId) return '';
+    // 优先读内存中的实时子代理日志（O(1) 尾扫，避免把几十 MB 的 zstd 会话文件解压进堆里）。
+    try {
+      const liveChild = ctx.get?.('agents')?.get?.(childId);
+      const msg = extractSessionLastError(liveChild?.session?.log);
+      if (msg) return msg;
+    } catch {}
     try {
       const query = ctx.get?.('sessionQuery');
       if (typeof query?.readSession === 'function') {
@@ -15997,18 +16006,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (msg) return msg;
       }
     } catch {}
-    try {
-      const liveChild = ctx.get?.('agents')?.get?.(childId);
-      const msg = extractSessionLastError(liveChild?.session?.log);
-      if (msg) return msg;
-    } catch {}
     return '';
   }
   async function handleSubagentSettled(parentAgent, run, terminal, retrySpec = null) {
     let effectiveTerminal = terminal && typeof terminal === 'object' ? { ...terminal } : { stopReason: 'error', output: [] };
     const hasOutput = Boolean(extractTerminalOutputText({ output: effectiveTerminal.output }));
     if (effectiveTerminal.stopReason === 'error' && !effectiveTerminal.diagnostic) {
-      const realError = await readChildErrorDiagnostic(run.childId);
+      const inlineError = effectiveTerminal.error?.message
+        ?? (typeof effectiveTerminal.error === 'string' ? effectiveTerminal.error : '')
+        ?? effectiveTerminal.reason?.error?.message
+        ?? effectiveTerminal.reason?.failure?.message
+        ?? '';
+      const realError = (typeof inlineError === 'string' && inlineError.trim())
+        ? inlineError.trim()
+        : await readChildErrorDiagnostic(run.childId);
       if (realError) effectiveTerminal.diagnostic = realError;
     }
     const diagText = typeof effectiveTerminal.diagnostic === 'string' ? effectiveTerminal.diagnostic : '';
@@ -16016,7 +16027,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 大会话 fork 子代理偶发触发 context_length_exceeded（如压缩未生效导致发送千万级 tokens）时，
     // 自动切一次轻装 spawn 子代理（带主对话近期上下文摘要 + 全文入口）继续执行，避免用户手动重发。
     if (
-      retrySpec
+      !disposed
+      && retrySpec
       && !retrySpec.retried
       && run.provider === 'fork'
       && effectiveTerminal.stopReason === 'error'
@@ -16072,6 +16084,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           if (liveChild) armNativeGoal(liveChild, retrySpec.task);
         }
         const oldChildId = run.childId;
+        if (effectiveDirect && oldChildId && oldChildId !== retryRes.subagent_id) {
+          try { setDirectMode(oldChildId, false); } catch {}
+        }
         deriveRunStore.updateChildForRetry(run.parentId, oldChildId, {
           childId: retryRes.subagent_id,
           name: retryRes.subagent_name ?? null,
@@ -16096,7 +16111,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           void Promise.resolve(retryRes.result_promise).then(
             (nextTerminal) => handleSubagentSettled(liveParent, run, nextTerminal, { ...retrySpec, retried: true }),
             (error) => handleSubagentSettled(liveParent, run, { stopReason: 'error', output: [], diagnostic: errorText(error) }, { ...retrySpec, retried: true }),
-          );
+          ).catch((error) => ctx.logger?.warn?.(`[codex-conductor] 处理并行分身重试结算失败：${errorText(error)}`));
         }
         return;
       }
@@ -16191,12 +16206,34 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             void Promise.resolve(subRes.result_promise).then(
               (terminal) => handleSubagentSettled(agent, run, terminal, retrySpec),
               (error) => handleSubagentSettled(agent, run, { stopReason: 'error', output: [], diagnostic: errorText(error) }, retrySpec),
-            );
+            ).catch((error) => ctx.logger?.warn?.(`[codex-conductor] 处理并行分身结算失败：${errorText(error)}`));
           }
         }
         return subRes;
       }
     }
+    let sessionGoalArmed = false;
+    const armDerivedSession = async (childId) => {
+      if (effectiveDirect) {
+        try {
+          setDirectMode(childId, true);
+          planner.invalidate(childId);
+        } catch {}
+      }
+      if (effectiveGoal && !sessionGoalArmed) {
+        let targetAgent = ctx.get?.('agents')?.get?.(childId);
+        if (!targetAgent && typeof ctx.get?.('sessionController')?.resolveAgent === 'function') {
+          try {
+            const resolved = await ctx.get('sessionController').resolveAgent(childId);
+            targetAgent = resolved?.agent ?? resolved;
+          } catch {}
+        }
+        if (targetAgent) {
+          const armed = armNativeGoal(targetAgent, parsed.task);
+          if (armed.ok) sessionGoalArmed = true;
+        }
+      }
+    };
     const sessRes = await deriveSession({
       ctx,
       from,
@@ -16204,6 +16241,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       args: { purpose, task: parsed.task },
       plain: true,
       mode: parsed.mode,
+      direct: effectiveDirect,
+      goal: effectiveGoal,
+      onBeforeDeliver: (effectiveDirect || effectiveGoal) ? armDerivedSession : null,
       quote: parsed.quote,
       attachments,
       via,
@@ -16219,21 +16259,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
     });
     if ((sessRes?.status === 'ok' || sessRes?.stage === 'purpose') && sessRes?.session_id) {
-      if (effectiveDirect) {
-        try { setDirectMode(sessRes.session_id, true); } catch {}
-        sessRes.direct = true;
+      if (effectiveDirect || (effectiveGoal && !sessionGoalArmed)) {
+        await armDerivedSession(sessRes.session_id);
       }
-      if (effectiveGoal) {
-        let targetAgent = ctx.get?.('agents')?.get?.(sessRes.session_id);
-        if (!targetAgent && typeof ctx.get?.('sessionController')?.resolveAgent === 'function') {
-          try {
-            const resolved = await ctx.get('sessionController').resolveAgent(sessRes.session_id);
-            targetAgent = resolved?.agent ?? resolved;
-          } catch {}
-        }
-        if (targetAgent) armNativeGoal(targetAgent, parsed.task);
-        sessRes.goal = true;
-      }
+      if (effectiveDirect) sessRes.direct = true;
+      if (effectiveGoal) sessRes.goal = true;
     }
     return sessRes;
   }
@@ -16507,6 +16537,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           hasQuote: Boolean(parsed.quote),
           seq: result.seq ?? null,
           direct: Boolean(result.direct),
+          goal: Boolean(result.goal),
         });
         if (launchCard.kind === 'success') {
           appendCommandCard(agent, {
@@ -16951,7 +16982,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     try {
       if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision;
       const mode = modeNotices.get(agent?.id);
-      if (!mode || !(messages ?? []).some((m) => m?.source?.kind === 'user')) return decision;
+      if (!mode) return decision;
+      const hasUserMessage = (messages ?? []).some((m) => m?.source?.kind === 'user');
+      const isGoalWake = mode === 'on' && (
+        (messages ?? []).some((m) => typeof m?.source?.kind === 'string' && /^goals?(?:[:/-]|$)/i.test(m.source.kind))
+        || Boolean((liveGoals ?? ctx.get?.('goals'))?.get?.(agent)?.phase === 'active')
+      );
+      if (!hasUserMessage && !isGoalWake) return decision;
       modeNotices.delete(agent.id);
       return { ...decision, messages: [...decision.messages,
         { id: randomUUID(), role: 'user', content: [{ type: 'text', text: MODE_NOTICE[mode] }], source: { kind: `plugin:${name}` } }] };

@@ -60,9 +60,9 @@ class Release305ScopeFiltersTest(unittest.TestCase):
             (cwd / "tools" / "local").mkdir(parents=True)
             (cwd / "tools" / "local" / "report.md").write_text("ok\n", encoding="utf-8")
             scope_paths = [
-                str(cwd / "tools" / "local"),
-                "/usr/local/bin/opsec-emergency-watch.sh",
-                "/opt/tiangeai/config.yaml",
+                cr.reported_path(str(cwd), "tools/local"),
+                cr.reported_path(str(cwd), "/usr/local/bin/opsec-emergency-watch.sh"),
+                cr.reported_path(str(cwd), "/opt/tiangeai/config.yaml"),
             ]
             reported = [
                 "tools/local/report.md",
@@ -95,6 +95,60 @@ class Release305ScopeFiltersTest(unittest.TestCase):
                 ],
             })
             self.assertEqual(hist_oos, ["kali-ai-v2:/etc/shadow"])
+
+    def test_multi_segment_remote_host_annotation_stripped(self):
+        self.assertEqual(
+            cr._strip_remote_host_annotation("guest:192.168.154.130:/opt/tiangeai/config.yaml"),
+            "/opt/tiangeai/config.yaml",
+        )
+        self.assertEqual(
+            cr._strip_remote_host_annotation("root@10.0.0.5:/var/log/app.log"),
+            "/var/log/app.log",
+        )
+        self.assertEqual(
+            cr._strip_remote_host_annotation("/opt/tiangeai/config.yaml (guest:192.168.154.130)"),
+            "/opt/tiangeai/config.yaml",
+        )
+        # Preserve Windows drives and URLs
+        self.assertEqual(cr._strip_remote_host_annotation("C:/foo/bar.txt"), "C:/foo/bar.txt")
+        self.assertEqual(cr._strip_remote_host_annotation("https://example.com/a"), "https://example.com/a")
+
+    def test_wsl_unc_path_for_current_distro_maps_to_posix_and_matches_scope(self):
+        if cr.IS_WIN:
+            self.skipTest("WSL UNC-to-POSIX mapping applies on POSIX WSL runner")
+        prev = os.environ.get("WSL_DISTRO_NAME")
+        os.environ["WSL_DISTRO_NAME"] = "Ubuntu-24.04"
+        try:
+            self.assertEqual(
+                cr.local_path(r"\\wsl.localhost\Ubuntu-24.04\tmp\opsec-whonix\cmd1.txt"),
+                "/tmp/opsec-whonix/cmd1.txt",
+            )
+            self.assertEqual(
+                cr.local_path(r"\\wsl$\ubuntu-24.04\tmp\opsec-whonix\cmd2.txt"),
+                "/tmp/opsec-whonix/cmd2.txt",
+            )
+            # Different distro must NEVER be rewritten to local POSIX root
+            other = r"\\wsl.localhost\Debian\tmp\opsec-whonix\cmd3.txt"
+            self.assertEqual(cr.local_path(other), other)
+
+            hist_oos = cr.out_of_scope_paths({
+                "cwd": "/mnt/d/work/repo",
+                "scope_paths": [cr.normalized_path("/tmp/opsec-whonix")],
+                "files_changed": [
+                    {"path": r"\\wsl.localhost\Ubuntu-24.04\tmp\opsec-whonix\cmd1.txt", "change": "modified"},
+                    {"path": r"\\wsl.localhost\Ubuntu-24.04\etc\passwd", "change": "modified"},
+                    {"path": other, "change": "modified"},
+                ],
+            })
+            self.assertEqual(
+                hist_oos,
+                [r"\\wsl.localhost\Ubuntu-24.04\etc\passwd", other],
+            )
+        finally:
+            if prev is None:
+                os.environ.pop("WSL_DISTRO_NAME", None)
+            else:
+                os.environ["WSL_DISTRO_NAME"] = prev
 
 
 if __name__ == "__main__":
