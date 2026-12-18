@@ -397,6 +397,75 @@ async function deliverWithAttachments({ ctx, controller, sessionId, text, attach
   }
 }
 
+export function extractSessionLastError(events) {
+  if (!Array.isArray(events) || !events.length) return '';
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (!ev || typeof ev !== 'object') continue;
+    const d = ev.data ?? {};
+    if (ev.type === 'turn/end' && d.reason?.kind === 'error') {
+      const msg = d.reason?.error?.message ?? d.reason?.message ?? (typeof d.reason?.error === 'string' ? d.reason.error : '');
+      if (typeof msg === 'string' && msg.trim()) return msg.trim();
+    }
+    if (ev.type === 'assistant/attempt' && Array.isArray(d.stream)) {
+      for (let j = d.stream.length - 1; j >= 0; j -= 1) {
+        const chunk = d.stream[j]?.chunk ?? d.stream[j];
+        const msg = chunk?.reason?.failure?.message ?? chunk?.failure?.message ?? chunk?.error?.message;
+        if (typeof msg === 'string' && msg.trim()) return msg.trim();
+      }
+    }
+  }
+  return '';
+}
+
+const CONTEXT_LENGTH_FAILURE_RE = /context_length_exceeded|maximum context length|prompt is too long|too many tokens|bili_gate_oversize|request_body_too_large|payload too large|tokens.*exceed/iu;
+
+export function isContextLengthFailure(message) {
+  return typeof message === 'string' && CONTEXT_LENGTH_FAILURE_RE.test(message);
+}
+
+export function buildParentRecentDigest(agent, { maxTurns = 8, maxChars = 4000 } = {}) {
+  const log = agent?.session?.log;
+  if (!Array.isArray(log) || !log.length) return '';
+  const entries = [];
+  for (let i = log.length - 1; i >= 0 && entries.length < maxTurns; i -= 1) {
+    const ev = log[i];
+    if (!ev || typeof ev !== 'object') continue;
+    if (ev.type === 'user/message') {
+      const srcKind = String(ev.data?.source?.kind ?? '');
+      if (srcKind && srcKind !== 'user') continue;
+      const texts = Array.isArray(ev.data?.content)
+        ? ev.data.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text.trim()).filter(Boolean)
+        : [];
+      const joined = texts.join('\n').trim();
+      if (!joined || joined.startsWith('<hindsight_') || joined.startsWith('[本机工具契约') || joined.startsWith('<system-reminder>')) continue;
+      entries.push({ role: '用户', text: joined });
+    } else if (ev.type === 'assistant/message') {
+      const blocks = ev.data?.message?.content;
+      const texts = Array.isArray(blocks)
+        ? blocks.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text.trim()).filter(Boolean)
+        : [];
+      const joined = texts.join('\n').trim();
+      if (!joined) continue;
+      entries.push({ role: '助手', text: joined });
+    }
+  }
+  if (!entries.length) return '';
+  entries.reverse();
+  const perTurnCap = Math.max(300, Math.floor(maxChars / entries.length));
+  const lines = [];
+  let total = 0;
+  for (const item of entries) {
+    const chars = Array.from(item.text);
+    const clipped = chars.length > perTurnCap ? `${chars.slice(0, perTurnCap).join('').trimEnd()}…` : item.text;
+    const line = `- 【${item.role}】${clipped}`;
+    if (total + line.length > maxChars && lines.length > 0) break;
+    lines.push(line);
+    total += line.length;
+  }
+  return lines.join('\n');
+}
+
 export function buildSubagentDerivePrompt({
   from,
   fromTitle,
@@ -408,6 +477,7 @@ export function buildSubagentDerivePrompt({
   goal = false,
   quote = null,
   attachmentCount = 0,
+  recentDigest = '',
   transcripts = null,
   transcriptError = null,
   sessionRead = false,
@@ -439,10 +509,18 @@ export function buildSubagentDerivePrompt({
       ...goalLines,
       ...attachmentLines,
     ];
+  const digestLines = !isFork && recentDigest
+    ? [
+      '',
+      '## 主对话近期上下文摘要',
+      recentDigest,
+    ]
+    : [];
   const transcriptLines = isFork ? [] : (() => {
     const reversed = [...(transcripts ?? [])].reverse();
     const sampleFile = reversed.find((t) => t.file)?.file ?? '上面的文件';
     return [
+      ...digestLines,
       '',
       '## 原会话全文入口（按需回查）',
       `- 主对话 ID：${from}${fromTitle ? `（标题：${fromTitle}）` : ''}（本子代理以轻装模式启动，未复制主对话历史；需要核对历史细节时请按需检索）`,
@@ -536,6 +614,7 @@ export async function deriveSubagent({
   }
 
   const normalizedAttachments = Array.isArray(attachments) ? attachments : [];
+  const recentDigest = resolvedProvider === 'spawn' ? buildParentRecentDigest(agentA) : '';
   const promptText = buildSubagentDerivePrompt({
     from,
     fromTitle,
@@ -547,6 +626,7 @@ export async function deriveSubagent({
     goal: Boolean(goal),
     quote,
     attachmentCount: normalizedAttachments.length,
+    recentDigest,
     transcripts,
     transcriptError,
     sessionRead: typeof sessionRead === 'function' ? Boolean(sessionRead()) : Boolean(sessionRead),
@@ -681,8 +761,16 @@ export function formatSubagentCompletionCard(run, terminal, { finishedAt = Date.
   const execLabel = run?.direct ? 'DeepSeek 直接执行' : '指挥 Gemini';
   const seqLabel = Number.isInteger(run?.seq) && run.seq > 0 ? `#${run.seq}` : '';
   const title = run?.title || '并行任务';
-  const rawBody = extractTerminalOutputText(terminal);
-  const body = truncateForCard(rawBody);
+  const rawOutput = (() => {
+    if (!terminal || typeof terminal !== 'object') return '';
+    if (typeof terminal.output === 'string') return terminal.output.trim();
+    if (Array.isArray(terminal.output)) {
+      return terminal.output.filter((b) => b?.type === 'text' && typeof b.text === 'string' && b.text.trim()).map((b) => b.text.trim()).join('\n\n').trim();
+    }
+    return '';
+  })();
+  const diag = typeof terminal?.diagnostic === 'string' ? terminal.diagnostic.trim() : '';
+  const body = truncateForCard(rawOutput);
   const isOk = stopReason === 'completed';
 
   let header;
@@ -704,15 +792,16 @@ export function formatSubagentCompletionCard(run, terminal, { finishedAt = Date.
   if (isOk) lines.push('结果已自动汇回主对话上下文。');
   if (body) {
     lines.push('', '结果：', body);
-  } else if (typeof terminal?.diagnostic === 'string' && terminal.diagnostic.trim()) {
-    lines.push('', `说明：${terminal.diagnostic.trim()}`);
+    if (!isOk && diag) lines.push('', `错误原因：${diag}`);
+  } else if (diag) {
+    lines.push('', `错误原因：${diag}`);
   } else {
     lines.push('（子代理未输出正文结论。）');
   }
   return {
     kind: isOk ? 'success' : 'error',
     text: lines.join('\n'),
-    summary: summarizeForBoard(rawBody || terminal?.diagnostic || ''),
+    summary: summarizeForBoard(rawOutput || diag || ''),
     stopReason,
     status: isOk ? 'completed' : stopReason === 'aborted' ? 'aborted' : 'error',
   };
@@ -792,6 +881,18 @@ export function createDeriveRunStore(stateDirectory, { maxRuns = 120 } = {}) {
       };
       state.runs.push(entry);
       if (state.runs.length > maxRuns) state.runs = state.runs.slice(-maxRuns);
+      save();
+      return entry;
+    },
+    updateChildForRetry(parentId, oldChildId, { childId, name = null, provider = 'spawn' }) {
+      const entry = state.runs.find((r) => r.parentId === parentId && r.childId === oldChildId);
+      if (!entry) return null;
+      entry.childId = childId;
+      if (name) entry.name = name;
+      entry.provider = provider;
+      entry.status = 'running';
+      entry.finishedAt = null;
+      entry.stopReason = null;
       save();
       return entry;
     },
