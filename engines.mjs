@@ -152,11 +152,36 @@ function modelInCatalog(model, entry) {
 
 export const isNeon = model => /(?:^|-)neon(?:-|$)/i.test(String(model ?? '').trim());
 
+const GEMINI_SERIES_RE = /\b(neon|carbon|argon|helium|hydrogen)\b/gi;
+const QUOTA_GROUP_MODELS_RE = /models within this group:\s*([^\r\n]+)/i;
+
+function geminiModelSeries(model) {
+  const m = /(?:^|-)(neon|carbon|argon|helium|hydrogen)(?:-|$)/i.exec(String(model ?? '').trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+// When model-catalog.json lacks an entry for an account, pool.json's quota description
+// ("Models within this group: Gemini Helium, Gemini Hydrogen") is still authoritative
+// if it explicitly enumerates recognized Gemini 4 series without listing the requested one.
+function quotaGroupExcludesModel(account, family, model) {
+  if (family !== 'google') return false;
+  const series = geminiModelSeries(model);
+  if (!series) return false;
+  const desc = account?.quotas?.google?.description;
+  if (typeof desc !== 'string') return false;
+  const match = QUOTA_GROUP_MODELS_RE.exec(desc);
+  if (!match) return false;
+  const listed = new Set([...match[1].matchAll(GEMINI_SERIES_RE)].map(item => item[1].toLowerCase()));
+  return listed.size > 0 && !listed.has(series);
+}
+
 function compatibleAccounts(accounts, catalog, model) {
   if (!model) return accounts;
+  const family = quotaFamily(model);
   return accounts.filter(account => {
     const entry = catalogForAccount(catalog, account, accounts.length, model);
-    return !entry || modelInCatalog(model, entry);
+    if (entry) return modelInCatalog(model, entry);
+    return !quotaGroupExcludesModel(account, family, model);
   });
 }
 
@@ -253,8 +278,11 @@ function poolCandidatesForModel(file, model, home, { modelCatalog, maxWaitMs = 0
   if (!compatible.length && accounts.length) {
     const selected = pick(accounts.filter(supports)) ?? pick(accounts);
     const entry = catalogForAccount(catalog, selected, accounts.length, model);
+    const listedLabel = entry
+      ? entry.labels.join('、')
+      : (QUOTA_GROUP_MODELS_RE.exec(selected?.quotas?.google?.description ?? '')?.[1]?.trim() || '未包含请求模型');
     const others = accounts.length > 1 ? `（其余 ${accounts.length - 1} 个账号目录同样不包含 ${model}）` : '';
-    throw modelMismatch(`账号目录不匹配：没有支持 ${model} 的账号。模型 ${model} 不在选中账号 ${accountDisplay(selected)} 的模型目录中（目录里有：${entry.labels.join('、')}）${others}；未入队。请换用目录里的模型，或切换支持 ${model} 的账号`);
+    throw modelMismatch(`账号目录不匹配：没有支持 ${model} 的账号。模型 ${model} 不在选中账号 ${accountDisplay(selected)} 的模型目录中（目录里有：${listedLabel}）${others}；未入队。请换用目录里的模型，或切换支持 ${model} 的账号`);
   }
   let poolCandidates = usable;
   if (!usable.length && maxWaitMs > 0 && coolingDown.length) {

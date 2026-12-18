@@ -181,6 +181,13 @@ PROVIDER_PERMANENT = re.compile(
 # agy knows Gemini 4 models only from a live model-list call to Google. When that call fails (TLS handshake timeouts to
 # the API, 2026-11-24), resuming a conversation that already ran on the account reports the configured model as unknown.
 AGY_MODEL_UNRESOLVED = re.compile(r"is not recognized as a known model", re.I)
+# agy prints a non-empty "Available models:" section when the model-list call actually succeeded;
+# if the requested model is absent from that loaded list, the account truly lacks it (not a TLS blip).
+AGY_AVAILABLE_MODELS_LOADED = re.compile(r"Available models:\s*\r?\n[ \t]+\S", re.I)
+
+
+def agy_model_list_loaded(text):
+    return bool(text and AGY_AVAILABLE_MODELS_LOADED.search(text))
 # Google streamGenerateContent occasionally returns a generic HTTP 404 mid-turn on a working conversation (12-01..02:
 # 8 of 700 jobs); kept narrow and gated on prior activity/known model so startup 404s on an unverified model stay as-is.
 AGY_TRANSIENT_NOT_FOUND = re.compile(r"NOT_FOUND\s*\(code\s*404\)\s*:\s*Requested entity was not found", re.I)
@@ -1872,7 +1879,9 @@ def release_error(state):
     if (state and (state.get("tools_seen") or state.get("commands") or state.get("file_changes")
                    or state.get("prompt_delivered") or model_known(state)) and AGY_UNKNOWN_MODEL_KEY.search(error)):
         return "agy lost its model-key mapping after prior activity on this model; retry the conversation"
-    return AGY_MODEL_UNRESOLVED_RELEASE if model_known(state) and AGY_MODEL_UNRESOLVED.search(error) else error
+    return AGY_MODEL_UNRESOLVED_RELEASE if (
+        model_known(state) and AGY_MODEL_UNRESOLVED.search(error) and not agy_model_list_loaded(error)
+    ) else error
 
 
 NO_ACCOUNT_TERMINAL_REASONS = re.compile(
@@ -2575,8 +2584,9 @@ def classify(state, run_dir):
             return "bad_arguments", False
         if quota_kind := state.get("gemini_quota_kind"):
             return quota_kind, quota_kind == "transient"
-        # The account already ran this model: an unknown model is a model list agy could not load.
-        if model_known(state) and AGY_MODEL_UNRESOLVED.search(text):
+        # The account already ran this model and agy returned no loaded model list: treat as transient network blip.
+        # When agy DID load a non-empty "Available models:" list without this model, the account truly lacks it.
+        if model_known(state) and AGY_MODEL_UNRESOLVED.search(text) and not agy_model_list_loaded(text):
             return "transient", True
         # Mid-turn generic 404 or a lost agy model key after prior activity/known model is transient.
         if ((state.get("tools_seen") or state.get("commands") or state.get("file_changes")
@@ -5605,7 +5615,8 @@ def execute(args, prompt, run_dir):
             # this one down on release. A continuation cannot, its conversation lives in this account's HOME; neither
             # can a run without a lease, nor a refused lease (no_account ends the job here).
             account_ids = getattr(args, "agy_account_ids", None)
-            unsupported = (account_ids and not model_known(state) and not commands_seen and not event_changes
+            unsupported = (account_ids and (not model_known(state) or agy_model_list_loaded(state.get("error") or ""))
+                           and not commands_seen and not event_changes
                            and AGY_MODEL_UNRESOLVED.search(state.get("error") or ""))
             if (gemini and getattr(args, "agy_pool", None) and not args.resume and not report_only
                     and (not account_ids or len(account_ids) > 1)
