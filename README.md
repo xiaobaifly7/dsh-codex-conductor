@@ -6,16 +6,19 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 当前版本为 `0.9.297`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
 
-### 斜杠命令 `/derive` 与一句话另开对话
+### 斜杠命令 `/derive`（并行子代理 / 独立会话）与 `/merge`
 
-在任意对话里执行 `/derive <新目的>`（桌面端、Whaleness、AI Hub 的 `/` 菜单原生可见；若 `/derive` 被其他插件占用会自动回退为 `/codex-derive`）：
+在任意对话里执行 `/derive <任务或问题>`（桌面端、Whaleness、OPPO Pad Mini、AI Hub 的 `/` 菜单原生可见；若 `/derive` 被其他插件占用会自动回退为 `/codex-derive`）：
 
-- **不打断原对话、即时可见回执**：通过宿主命令面直接执行，不进原对话队列、不消耗原对话模型 token，建好后直接在原对话显示新对话标题与会话 ID。
-- **支持轻量问答模式**：`/derive --ask <问题>`（也支持 `-q`、`问：`）只导出原对话全文入口、**不继承**原对话待办目的清单，并在回答末尾附可带回原对话的结论摘要。
-- **支持图片 / 文件附件与引用内容**：`/derive` 原生接受图片和文件附件并原样转交新对话；先引用原对话消息再发 `/derive <问题>` 或“另开对话，<问题>”也会把引用正文带进新对话。
-- **智能初始标题**：自动剥离口语开场白（如“我想知道一个问题，就是说呃…”）后取前 18 字，避免截出无意义口语前缀。
+- **默认挂主对话并行子代理（不污染侧栏、自动汇回历史）**：直接调用 DSH 原生 `subagents.startContinuable({ provider: 'fork' })`，在当前主对话底下挂一个可续接子代理——不新建顶级会话、不打断运行中的主对话、继承主对话截至上一轮的完整上下文并可复用缓存；手机/平板/桌面端均可原生点进子代理看进度、插话或单停，**跑完后宿主自动把最终结论汇入主对话历史（`subagent-settled`）**。
+- **可选模式**：
+  - `/derive --fresh <任务>`（或 `-f`）：挂轻装 `spawn` 可续接子代理（不背主对话长历史、附原文入口按需检索，跑完同样自动汇回主对话）。
+  - `/derive --ask <问题>`（或 `-q`、`问：`）：轻量只读核查/问答模式（独立会话下不继承原对话待办清单）。
+  - `/derive --new <新目的>`（或 `--session`）：显式新建独立顶级对话（适合长期独立主线）。
+- **支持图片 / 文件附件、引用内容与口语标题清洗**：`/derive` 原生接受图片/文件并转交子代理或新对话；先引用原对话消息再发也会把引用正文带入；自动剥离“我想知道一个问题，就是说呃…”等口语开场白后再取前 18 字标题。
+- **`/merge <会话ID> [--wake] [--all] [附言]`**（冲突时回退 `/codex-merge`）：针对 `--new` 独立对话或任意分叉会话，纯机械增量提取用户提问、改动文件与助手结论并汇回当前主对话（不调模型；默认静默随下条消息送入，加 `--wake` 立即唤醒主对话处理）。
 
-同时继续兼容语音/纯文本写法“另开对话，<新目的>”（及“另开对话问：<问题>”“另开对话（X）”“另开对话<X>”）。插件收到后立刻在同一项目（同一工作目录、同一 Agent 预设）新建一个对话并自动开工；原对话正在跑也不用等这一轮结束。原对话忙时原消息在新对话建好后移出队列；空闲时在 `pre-step` 拿掉不调用模型（最多等 `plainDeriveWaitSeconds` 秒，默认 20，点停止立即放开）。已交接的只读旧会话会拒绝并提示去新会话执行。只认真人消息，插件代发、自动续接、交接、夜间代答、核验回执和子代理消息都不触发。
+同时继续兼容语音/纯文本写法“另开对话，<新目的>”（及“另开对话问：<问题>”“另开对话（X）”“另开对话<X>”），与 `/derive` 共用同一套并行子代理/独立会话调度内核。只认真人消息，已交接的只读旧会话会拒绝并提示去新会话执行。
 
 ### 自动续接时补交 Gemini 作业
 
@@ -770,16 +773,16 @@ Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the mod
 
 The current version is `0.9.297`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
 
-### `/derive` slash command and one-line new conversation
+### `/derive` (parallel subagents / standalone sessions) and `/merge`
 
-Run `/derive <new purpose>` in any conversation (natively exposed in the `/` menu on Desktop, Whaleness, and AI Hub; falls back to `/codex-derive` if `/derive` is already registered):
+Run `/derive <task or question>` in any conversation (natively exposed in the `/` menu on Desktop, Whaleness, and AI Hub; falls back to `/codex-derive` on name collision):
 
-- **Non-blocking with visible receipt**: executes via the host command plane without queuing into the parent turn or consuming parent model tokens, and renders the new session's title and ID directly in the original conversation.
-- **Lightweight Q&A mode**: `/derive --ask <question>` (or `-q` / `问：`) exports the parent transcript entry without inheriting the parent's intent ledger, and asks the child to end with a concise summary ready to bring back.
-- **Attachments and quotes**: `/derive` accepts image/file attachments and forwards them to the child session; leading Markdown quotes (`> ...`) before `/derive` or plain triggers are also passed through.
-- **Cleaner titles**: strips common spoken filler prefixes before taking the 18-character title.
+- **Default: continuable `fork` subagent under the current parent**: starts a DSH-native `continuable` subagent via `subagents.startContinuable({ provider: 'fork' })` without creating a top-level sidebar session or interrupting a busy parent. All clients (Desktop, Whaleness, AI Hub) natively support inspecting, messaging, and interrupting it; when it finishes, the host automatically delivers its final answer back into the parent history (`subagent-settled`).
+- **Modes**: `--fresh` / `-f` starts a lightweight `spawn` subagent (with parent transcript entry); `--ask` / `-q` / `问：` marks a lightweight read-only Q&A; `--new` / `--session` explicitly creates an independent top-level session.
+- **Attachments, quotes & cleaner titles**: forwards image/file attachments and leading Markdown quotes (`> ...`), and strips spoken filler prefixes before building the 18-character label.
+- **`/merge <sessionId> [--wake] [--all] [note]`** (fallback `/codex-merge`): mechanically extracts incremental turns, touched files, and assistant conclusions from another session and merges them back into the current parent without calling a model.
 
-Plain/voice triggers (`另开对话，<new purpose>`, `另开对话问：<question>`, `另开对话（X）`, `另开对话<X>`) remain supported and share the same derivation core. Only human inputs count; handed-over read-only sessions refuse.
+Plain/voice triggers (`另开对话，<task>`, `另开对话问：<question>`, `另开对话（X）`) remain supported and share the same dispatch core.
 
 ### Completing Gemini jobs after automatic recovery
 

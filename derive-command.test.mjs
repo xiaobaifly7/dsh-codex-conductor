@@ -174,31 +174,43 @@ test('parseDeriveCommandInput parses normal, --ask, -q, and leading quote', () =
   assert.deepEqual(deriveMod.parseDeriveCommandInput('  给 auth.mjs 补单测  '), {
     task: '给 auth.mjs 补单测',
     mode: 'full',
+    target: 'subagent',
+    provider: 'fork',
     quote: null,
   });
   assert.deepEqual(deriveMod.parseDeriveCommandInput(' --ask 为什么原对话没把 kali 全部搬过去？'), {
     task: '为什么原对话没把 kali 全部搬过去？',
     mode: 'ask',
+    target: 'subagent',
+    provider: 'fork',
     quote: null,
   });
   assert.deepEqual(deriveMod.parseDeriveCommandInput(' -q 核对一下配置路径'), {
     task: '核对一下配置路径',
     mode: 'ask',
+    target: 'subagent',
+    provider: 'fork',
     quote: null,
   });
   assert.deepEqual(deriveMod.parseDeriveCommandInput(' 问：刚才那个错误怎么修'), {
     task: '刚才那个错误怎么修',
     mode: 'ask',
+    target: 'subagent',
+    provider: 'fork',
     quote: null,
   });
   assert.deepEqual(deriveMod.parseDeriveCommandInput(' <整理给律师看的时间线> '), {
     task: '整理给律师看的时间线',
     mode: 'full',
+    target: 'subagent',
+    provider: 'fork',
     quote: null,
   });
   assert.deepEqual(deriveMod.parseDeriveCommandInput(' 整理时间线（给律师看）'), {
     task: '整理时间线（给律师看）',
     mode: 'full',
+    target: 'subagent',
+    provider: 'fork',
     quote: null,
   });
   assert.equal(deriveMod.parseDeriveCommandInput('   '), null);

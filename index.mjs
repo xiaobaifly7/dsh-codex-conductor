@@ -86,7 +86,9 @@ const {
 } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
 const {
   deriveSession,
+  deriveSubagent,
   formatDeriveCommandResult,
+  mergeSessionIntoParent,
   parseDeriveCommandInput,
   parsePlainDeriveMessage,
   parsePlainDeriveTrigger,
@@ -15833,25 +15835,98 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
   });
 
-  // 官方斜杠命令 /derive：桌面端、Whaleness、AI Hub 的 `/` 菜单原生可见；支持附带图片/文件、--ask 轻量问答模式，
-  // 不进原对话队列、不打断运行中的回合，并直接在原对话返回可见结果卡片。若 /derive 已被其他插件占用，自动回退到 /codex-derive。
-  const DERIVE_COMMAND_USAGE = '用法：/derive <新目的>（或 /derive --ask <问题>，轻量问答不继承原对话待办清单；支持附带图片/文件）';
+  // 统一直接派生执行：默认优先挂载主对话原生可续接子代理（不污染侧栏、跑完自动汇回主对话），
+  // 当用户显式传 --new 或宿主未启用 subagents 服务时降级/切换为新建独立顶级对话。
+  let liveSubagents = ctx.get?.('subagents') ?? null;
+  ctx.inject?.(['subagents'], (scope) => {
+    liveSubagents = scope.get('subagents');
+    scope.effect?.(() => () => { liveSubagents = ctx.get?.('subagents') ?? null; });
+  });
+  async function runDirectDerive({ agent, from, parsed, attachments = [], via = 'command', signal }) {
+    const purpose = plainDerivePurpose(parsed.task);
+    if (parsed.target !== 'session') {
+      const subRes = await deriveSubagent({
+        ctx,
+        subagents: liveSubagents ?? ctx.get?.('subagents'),
+        from,
+        parentAgent: agent,
+        purpose,
+        task: parsed.task,
+        provider: parsed.provider ?? 'fork',
+        mode: parsed.mode,
+        quote: parsed.quote,
+        attachments,
+        stateDirectory,
+        aliases,
+        sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+        signal,
+      });
+      if (subRes?.status !== 'unavailable') return subRes;
+    }
+    return await deriveSession({
+      ctx,
+      from,
+      parentAgent: agent,
+      args: { purpose, task: parsed.task },
+      plain: true,
+      mode: parsed.mode,
+      quote: parsed.quote,
+      attachments,
+      via,
+      stateDirectory,
+      purposeStore,
+      intentStore,
+      mergeHealthStore,
+      autoResolveStore,
+      activeGeminiWrites: [...activeGeminiWrites.values()],
+      conductor,
+      aliases,
+      workspaces,
+      sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+    });
+  }
+
+  // 官方斜杠命令 /derive 与 /merge：桌面端、Whaleness、AI Hub 的 `/` 菜单原生可见；
+  // /derive 默认挂载主对话原生 fork 子代理并行执行并自动汇回主对话；/merge 用于把独立会话的结论纯机械增量合并回主对话。
+  const DERIVE_COMMAND_USAGE = '用法：/derive <任务或问题>（默认挂主对话并行子代理；可选：--ask 只查问题 / --fresh 轻装子代理 / --new 另建独立对话；支持附带图片/文件）';
+  const registerOneCommand = (commands, scope, def, fallbackName) => {
+    const isDuplicate = (error, cmdName) => String(error?.message ?? error).startsWith(`command "${cmdName}" is already registered`);
+    let dispose;
+    try {
+      dispose = commands.register(def);
+    } catch (error) {
+      if (!isDuplicate(error, def.name)) {
+        ctx.logger?.warn?.(`[codex-conductor] 注册 /${def.name} 命令失败：${errorText(error)}`);
+        return;
+      }
+      ctx.logger?.warn?.(`[codex-conductor] /${def.name} 已被其他插件占用，改注册 /${fallbackName}。`);
+      try {
+        dispose = commands.register({ ...def, name: fallbackName });
+      } catch (fallbackError) {
+        ctx.logger?.warn?.(`[codex-conductor] 注册 /${fallbackName} 命令失败：${errorText(fallbackError)}`);
+        return;
+      }
+    }
+    if (typeof dispose === 'function') {
+      if (typeof scope?.effect === 'function') scope.effect(() => dispose);
+      else if (typeof ctx.effect === 'function') ctx.effect(() => dispose);
+    }
+  };
   const registerDeriveSlashCommand = (commands, scope) => {
     if (!commands || typeof commands.register !== 'function') return;
-    const isDuplicate = (error, cmdName) => String(error?.message ?? error).startsWith(`command "${cmdName}" is already registered`);
-    const baseDef = {
+    registerOneCommand(commands, scope, {
       definitionId: `${name}:derive`,
       name: 'derive',
-      description: '另开同项目新对话（继承原对话全文与目的清单，不打断当前对话；加 --ask 只查问题不继承待办）',
-      input: { hint: '<新目的>（可选：--ask <问题>）', attachments: true },
+      description: '给主对话挂并行子代理（不污染侧栏、跑完自动汇回主对话；--fresh 轻装，--ask 只查问题，--new 另建独立对话）',
+      input: { hint: '<任务或问题>（可选：--ask / --fresh / --new）', attachments: true },
       handler: async (invocation) => {
         const parsed = parseDeriveCommandInput(invocation?.rawInput ?? '');
         if (!parsed) return { kind: 'error', text: DERIVE_COMMAND_USAGE };
-        if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消另开对话。' };
+        if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消另开任务。' };
         const agent = invocation?.agent;
         const from = agent?.id ?? agent?.session?.header?.id;
         if (typeof from !== 'string' || !from) {
-          return { kind: 'error', text: '当前会话不可用，无法另开对话。' };
+          return { kind: 'error', text: '当前会话不可用，无法另开任务。' };
         }
         const successor = await handoverBlocker(ctx, aliases, from, handoverDeps);
         if (successor) {
@@ -15860,26 +15935,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const attachments = Array.isArray(invocation?.attachments) ? [...invocation.attachments] : [];
         let result;
         try {
-          result = await deriveSession({
-            ctx,
+          result = await runDirectDerive({
+            agent,
             from,
-            parentAgent: agent,
-            args: { purpose: plainDerivePurpose(parsed.task), task: parsed.task },
-            plain: true,
-            mode: parsed.mode,
-            quote: parsed.quote,
+            parsed,
             attachments,
             via: 'command',
-            stateDirectory,
-            purposeStore,
-            intentStore,
-            mergeHealthStore,
-            autoResolveStore,
-            activeGeminiWrites: [...activeGeminiWrites.values()],
-            conductor,
-            aliases,
-            workspaces,
-            sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+            signal: invocation?.signal,
           });
         } catch (error) {
           result = { status: 'failed', error: errorText(error) };
@@ -15890,33 +15952,36 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           hasQuote: Boolean(parsed.quote),
         });
         if (cmdResult.kind === 'success') {
-          ctx.logger?.info?.(`[codex-conductor] 会话 ${from} 通过 /derive 派生了会话 ${result.session_id}（${result.title}，mode=${parsed.mode}，attachments=${attachments.length}）。`);
+          const kindLabel = result.kind === 'subagent' ? `子代理(${result.provider}) ${result.subagent_id}` : `独立会话 ${result.session_id}`;
+          ctx.logger?.info?.(`[codex-conductor] 会话 ${from} 通过 /derive 启动了${kindLabel}（${result.title}，mode=${parsed.mode}，attachments=${attachments.length}）。`);
         } else {
           ctx.logger?.warn?.(`[codex-conductor] 会话 ${from} 的 /derive 没有执行：${result?.error ?? result?.status}`);
         }
         return cmdResult;
       },
-    };
-    let dispose;
-    try {
-      dispose = commands.register(baseDef);
-    } catch (error) {
-      if (!isDuplicate(error, baseDef.name)) {
-        ctx.logger?.warn?.(`[codex-conductor] 注册 /${baseDef.name} 命令失败：${errorText(error)}`);
-        return;
-      }
-      ctx.logger?.warn?.(`[codex-conductor] /${baseDef.name} 已被其他插件占用，改注册 /codex-derive。`);
-      try {
-        dispose = commands.register({ ...baseDef, name: 'codex-derive' });
-      } catch (fallbackError) {
-        ctx.logger?.warn?.(`[codex-conductor] 注册 /codex-derive 命令失败：${errorText(fallbackError)}`);
-        return;
-      }
-    }
-    if (typeof dispose === 'function') {
-      if (typeof scope?.effect === 'function') scope.effect(() => dispose);
-      else if (typeof ctx.effect === 'function') ctx.effect(() => dispose);
-    }
+    }, 'codex-derive');
+
+    registerOneCommand(commands, scope, {
+      definitionId: `${name}:merge`,
+      name: 'merge',
+      description: '把另一个会话的结论与改动纯机械增量合并回当前主对话（不调模型，默认静默，加 --wake 立刻处理）',
+      input: { hint: '<会话ID>（可选：--wake 立刻处理 / --all 全量合并 [附言]）' },
+      handler: async (invocation) => {
+        if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消合并。' };
+        const res = await mergeSessionIntoParent({
+          ctx,
+          parentAgent: invocation?.agent,
+          rawInput: invocation?.rawInput ?? '',
+          stateDirectory,
+        });
+        if (res.kind === 'success') {
+          ctx.logger?.info?.(`[codex-conductor] /merge 成功：${res.text.split('\n')[0]}`);
+        } else {
+          ctx.logger?.warn?.(`[codex-conductor] /merge 失败：${res.text}`);
+        }
+        return res;
+      },
+    }, 'codex-merge');
   };
   if (typeof ctx.inject === 'function') {
     ctx.inject(['commands'], (scope) => registerDeriveSlashCommand(scope.get('commands'), scope));
@@ -15924,7 +15989,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     registerDeriveSlashCommand(ctx.get?.('commands'), ctx);
   }
 
-  // 一句话另开对话（及带引用/带图回落到普通消息层的 /derive）：插件不经原会话的规划器、不等这一轮结束，直接按原话派生同项目新对话。
+  // 一句话另开对话（及带引用/带图回落到普通消息层的 /derive）：插件不经原会话的规划器、不等这一轮结束，直接按原话并行派生。
   // 这是“本插件不移除用户消息”的唯一例外：只消费这一条真人下的命令。派生成功后才把它移出原会话队列；原会话空闲时宿主已经认领了它，
   // 就在这一步把它拿掉，回合不调用模型就结束。派生失败或会话已交接时原消息不动，它进入模型时附上原因。同一条消息只处理一次。
   const plainDerives = store.plainDerives ??= new Map();
@@ -15938,12 +16003,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const outcome = (async () => {
       const successor = await handoverBlocker(ctx, aliases, agent.id, handoverDeps);
       if (successor) return { status: 'refused', error: `本会话已交接给会话 ${successor}，是只读旧会话，请到会话 ${successor} 里再发` };
-      return await deriveSession({
-        ctx, from: agent.id, parentAgent: agent, args: { purpose: plainDerivePurpose(parsed.task), task: parsed.task }, plain: true,
-        mode: parsed.mode, quote: parsed.quote, attachments: parsed.attachments, via: parsed.via,
-        stateDirectory, purposeStore, intentStore, mergeHealthStore, autoResolveStore,
-        activeGeminiWrites: [...activeGeminiWrites.values()], conductor, aliases, workspaces,
-        sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+      return await runDirectDerive({
+        agent,
+        from: agent.id,
+        parsed,
+        attachments: parsed.attachments,
+        via: parsed.via,
       });
     })().catch((error) => ({ status: 'failed', error: errorText(error) }));
     plainDerives.set(message.id, outcome);
@@ -16686,6 +16751,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         readOnlyEffort: cfg.readOnlyEffort, serviceTier: cfg.serviceTier || null, ...loadedGateway(cfg),
         verifyPaused: cfg.verifyPaused, autoVerify: cfg.autoVerify, verifyEngine: cfg.verifyEngine,
         verifyModel: cfg.verifyModel, verifyEffort: cfg.verifyEffort,
+        deriveSubagents: (() => {
+          const svc = liveSubagents ?? ctx.get?.('subagents');
+          const api = typeof svc?.startActivation === 'function'
+            ? 'startActivation'
+            : typeof svc?.startContinuable === 'function'
+              ? 'startContinuable'
+              : null;
+          return {
+            ready: api !== null,
+            api,
+            providers: ['fork', 'spawn'].filter((p) => Boolean(svc?.getProvider?.(p))),
+          };
+        })(),
         plannerPromptFile: plannerFile, plannerPromptInjected: plannerInjected, executorPromptFile: cfg.executorPromptFile }, null, 1));
   } catch {}
   if (permitFile) ctx.effect?.(() => {
