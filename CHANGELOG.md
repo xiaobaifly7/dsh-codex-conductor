@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.297` 临时许可撞单轮步数上限自动续跑与放行看图工具
+
+- **持有有效临时许可时自动续跑单轮 `blocked` 中断**：DeepSeek 拿着 4 小时临时许可直接处理重任务时，若撞上宿主单轮步数上限（`turn/end` 且 `reason.kind === 'blocked'`）进入空闲，插件自动续跑推进直至结案（每张许可最多自动续 3 轮，同一回合不重复触发，严格排除用户主动停止、已交接或队列已有待处理消息的会话）。
+- **临时许可期间放行只读看图工具**：将 `read_image`、`ops_read_image` 加入临时许可读工具白名单（仍受 `host-grants` 受保护路径拦截），方便直接核对截图证据。
+
 `0.9.296` 放行受管模式下的只读历史会话查阅工具（`session_read` / `session_search` / `session_event_search`）
 
 - 将 DSH 原生/官方只读历史会话查阅工具 `session_read`、`session_search`、`session_event_search` 纳入 `PLANNER_TOOLS` 候选，显式列在 `firstPartyTools` 并完成首次注册函数锁定后即可经 `tool_call`（或直接调用）查阅其他会话摘要与事件，不再被误拒；写入/新建会话类工具（如 `session_inherit`）继续拒绝，事后篡改实现仍一律拦截。
@@ -763,6 +768,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.297` Auto-resume blocked turns under active permits and allow image readers
+
+- **Bounded auto-resume when an active-permit turn hits host step limit (`reason=blocked`)**: When a session holding an active 4-hour permit goes idle right after a `turn/end` with `reason.kind === 'blocked'`, the plugin automatically wakes it up to continue (capped at 3 wakes per permit, once per turn, respecting user stops, handovers and queued messages).
+- **Allow image inspection under active permits**: Add `read_image` and `ops_read_image` to permit read tools while continuing to block protected `host-grants` paths.
 
 `0.9.295` Automatic rework-cap handoff under `verifyPaused` and Linux test path fix
 

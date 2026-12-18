@@ -1757,8 +1757,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     return active;
   }
-  const permitTools = new Set(['read', 'grep', 'glob', 'write', 'edit', 'apply_patch', 'multi_edit', 'wsl', 'bash', 'pwsh',
-    'wsl-write', 'wsl-edit', 'ops_read', 'ops_grep', 'ops_glob', 'ops_inspect_local_file', 'ops_write', 'ops_edit', 'ops_bash']);
+  const permitTools = new Set(['read', 'grep', 'glob', 'read_image', 'write', 'edit', 'apply_patch', 'multi_edit', 'wsl', 'bash', 'pwsh',
+    'wsl-write', 'wsl-edit', 'ops_read', 'ops_grep', 'ops_glob', 'ops_inspect_local_file', 'ops_read_image', 'ops_write', 'ops_edit', 'ops_bash']);
   function permitAccess(exec) {
     if (exec?.parent || !permitTools.has(String(exec?.name).toLowerCase())) return { allowed: false };
     const permits = activePermits(exec.agent);
@@ -16017,12 +16017,50 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   for (const agent of ctx.get?.('agents')?.list?.() ?? []) recoverAgent(agent);
   // 已交接出去的会话不再被任务通知唤醒，由后继会话查询这些任务。
   registerAutoWake({ ctx, enabled: cfg.autoWakeBlockedInbox, allowed: noticeAllowed, retired: (id) => Boolean(aliases.successor(id)) });
+  // 持有有效临时许可时，DeepSeek 直接执行重任务可能撞上宿主单轮步数上限（turn/end reason=blocked）而停在半路。
+  // 每张临时许可最多自动续跑 3 轮，且严格排除已交接、用户主动停止、本单已暂缓或队列已有待处理消息的会话。
+  const PERMIT_BLOCKED_MAX_WAKES = 3;
+  const permitBlockedWakes = store.permitBlockedWakes ??= new Map();
+  function continueBlockedPermit(agent) {
+    if (disposed || !agent?.id || aliases.successor(agent.id) || summarizing.has(agent.id)) return;
+    if ((agent.inbox?.nextTurn?.length ?? 0) > 0 || (agent.inbox?.nextStep?.length ?? 0) > 0) return;
+    const permits = activePermits(agent);
+    if (!permits.length) return;
+    const log = agent.session?.log;
+    if (!Array.isArray(log) || !log.length) return;
+    const lastTurnIdx = log.findLastIndex(e => e?.type === 'turn/end' || e?.type === 'turn/start');
+    const lastEnd = lastTurnIdx >= 0 ? log[lastTurnIdx] : undefined;
+    if (lastEnd?.type !== 'turn/end' || lastEnd.data?.reason?.kind !== 'blocked') return;
+    const turn = lastEnd.data?.turn ?? lastTurnIdx;
+    const permit = permits.find(p => automaticJobAllowed(agent, {
+      job_id: p.job_id,
+      context: { owner: agent.id },
+      started_at: p.started_at,
+      finished_at: p.finished_at,
+    }));
+    if (!permit) return;
+    const prev = permitBlockedWakes.get(permit.job_id) ?? { count: 0, lastTurn: null };
+    if (prev.count >= PERMIT_BLOCKED_MAX_WAKES || prev.lastTurn === turn) return;
+    const nextCount = prev.count + 1;
+    permitBlockedWakes.set(permit.job_id, { count: nextCount, lastTurn: turn });
+    const msg = `本轮因宿主单轮步数上限结束（blocked），任务 ${permit.job_id} 的 4 小时临时许可仍在有效期内（自动续跑第 ${nextCount}/${PERMIT_BLOCKED_MAX_WAKES} 轮）。` +
+      '请继续完成原单处理并提交结案；若遇到无法绕开的外部阻碍，按说明以“放弃：”开头提交 accepted_deviations。';
+    const canNotify = () => !disposed && agent.status === 'idle' && !aliases.successor(agent.id) &&
+      activePermits(agent, permit.job_id).length > 0 && automaticJobAllowed(agent, {
+        job_id: permit.job_id,
+        context: { owner: agent.id },
+        started_at: permit.started_at,
+        finished_at: permit.finished_at,
+      });
+    void sendSessionMessage(ctx, agent.id, msg, { signal: lifetime.signal, canNotify }).catch(autoVerifyWarning);
+  }
   // 会话回到空闲时按 autoHandover 判定是否提醒、询问或自动交接。
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle') return;
     // 超时后仍在跑的交接摘要回合结束了：放开这个会话的工具。
     if (summarizing.get(agent?.id)?.expired) summarizing.delete(agent.id);
     wakeAfterPlainDerive(agent);
+    try { continueBlockedPermit(agent); } catch {}
     try { void autoHandover.observe(agent, history.observe(agent)).catch(() => {}); } catch {}
   });
   // 一跑几个小时不结束的回合等不到空闲：到了该自动交接的时候，在下一个模型步骤之前结束回合（宿主记为 blocked），

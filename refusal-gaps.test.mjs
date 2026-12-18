@@ -25,7 +25,7 @@ const userEvent = (text, time = Date.now() - 1000) => ({
 
 function createTempRepo(t, name) {
   const root = mkdtempSync(path.join(tmpdir(), `refusal-gaps-${name}-`));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  t.after(() => { try { rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 }); } catch {} });
   const repo = path.join(root, 'repo');
   const stateDir = path.join(root, 'state');
   const wtRoot = path.join(root, 'wt');
@@ -176,18 +176,27 @@ function makeHarness(t, fixture, {
   };
 
   const exec = { agent: { id: sessionId, model: { id: 'deepseek-chat' }, session: { header: { id: sessionId, cwd: repo }, log } } };
+  const statusHandlers = [];
+  const followups = [];
+  exec.agent.status = 'idle';
+  exec.agent.followup = msg => { followups.push(msg); };
   const ctx = {
     tools: {
       register: def => { tools.set(def.name, def); return () => tools.delete(def.name); },
       get: name => tools.get(name),
       guard: fn => { planner.guard = fn; return () => {}; },
     },
-    on: (name, handler) => { if (name === 'tools/execute') execute = handler; return () => {}; },
+    on: (name, handler) => {
+      if (name === 'tools/execute') execute = handler;
+      if (name === 'agent/status') statusHandlers.push(handler);
+      return () => {};
+    },
     effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d); return d; },
     inject: () => () => {},
     logger: { info: () => {}, warn: () => {} },
     get: name => {
       if (name === 'agents') return new Map([[sessionId, exec.agent]]);
+      if (name === 'sessionController') return { resolveAgent: async id => (id === sessionId ? { agent: exec.agent } : undefined) };
       if (name === 'systemPrompt') return { section: s => { planner.prompt = s.text; } };
       if (name === 'plannerFallbackPolicy') return { trustedTools: new Map([['update_goal', updateGoalFn]]), authorize: async () => ({ allowed: true, version: 'p1' }) };
       if (name === 'sessions') return new Map([[sessionId, { header: { id: sessionId, cwd: repo } }]]);
@@ -230,7 +239,8 @@ function makeHarness(t, fixture, {
     const f = path.join(stateDir, 'job-worktrees.json');
     return existsSync(f) ? Object.values(JSON.parse(readFileSync(f, 'utf8')).slots) : [];
   };
-  return { tools, jobs, planner, exec, run, execute: (e, next) => execute(e, next), readSlots, dispose };
+  const emitIdle = () => { for (const fn of statusHandlers) fn({ agent: exec.agent, status: 'idle' }); };
+  return { tools, jobs, planner, exec, run, execute: (e, next) => execute(e, next), readSlots, dispose, emitIdle, followups };
 }
 
 test('Gap #1A: verifyPaused=true allows codex_planner_fallback delivered closeout via report_accepted with pause label', async t => {
@@ -665,13 +675,60 @@ test('ops_inspect_local_file allowed under active permit except host-grants, and
   const st = await h.run('codex_status', { job_id, wait_seconds: 0 });
   assert.match(st.next, /（本地 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}，签发后 4 小时有效）/);
 
-  // Active permit allows ops_inspect_local_file on workspace raw files, while still blocking host-grants.
-  const allowedRes = h.planner.guard({ ...h.exec, name: 'ops_inspect_local_file', arguments: { path: rawFile } });
-  assert.equal(allowedRes, undefined, 'ops_inspect_local_file should be allowed on normal file under active permit');
+  // Active permit allows ops_inspect_local_file and read_image/ops_read_image on workspace files, while still blocking host-grants.
+  for (const reader of ['ops_inspect_local_file', 'read_image', 'ops_read_image']) {
+    const allowedRes = h.planner.guard({ ...h.exec, name: reader, arguments: { path: rawFile } });
+    assert.equal(allowedRes, undefined, `${reader} should be allowed on normal file under active permit`);
+    const grantPath = path.join(fixture.root, 'codex-runner', 'host-grants', 'token.json');
+    const blockedRes = h.planner.guard({ ...h.exec, name: reader, arguments: { path: grantPath } });
+    assert.match(String(blockedRes), /runner 授权目录/);
+    assert.match(String(permitBlockedReason({ name: reader, arguments: { path: grantPath } }, { cwd: fixture.repo })), /runner 授权目录/);
+    assert.equal(permitBlockedReason({ name: reader, arguments: { path: rawFile } }, { cwd: fixture.repo }), undefined);
+  }
+});
 
-  const grantPath = path.join(fixture.root, 'codex-runner', 'host-grants', 'token.json');
-  const blockedRes = h.planner.guard({ ...h.exec, name: 'ops_inspect_local_file', arguments: { path: grantPath } });
-  assert.match(String(blockedRes), /runner 授权目录/);
-  assert.match(String(permitBlockedReason({ name: 'ops_inspect_local_file', arguments: { path: grantPath } }, { cwd: fixture.repo })), /runner 授权目录/);
-  assert.equal(permitBlockedReason({ name: 'ops_inspect_local_file', arguments: { path: rawFile } }, { cwd: fixture.repo }), undefined);
+test('active permit auto-resumes up to 3 times when a turn ends with reason=blocked', async (t) => {
+  const fixture = createTempRepo(t, 'permit-blocked-wake');
+  const h = makeHarness(t, fixture, { log: [userEvent('完成加固')], verifyPaused: true, perJob: false });
+  const job_id = '20261218-035304-blk1';
+  const issued_ms = Date.now();
+  h.jobs.set(job_id, {
+    job_id,
+    cwd: fixture.repo,
+    scope: ['src'],
+    scope_paths: [path.join(fixture.repo, 'src')],
+    log_dir: '/jobs/parent-blk1',
+    context: { owner: h.exec.agent.id, write: true, task: '完成加固', acceptance: ['完成'] },
+    task_options: { engine: 'gemini' },
+    sandbox: 'workspace-write',
+    status: 'failed',
+    execution_status: 'failed',
+    error_kind: 'model_refused',
+    refusal_scope: 'full',
+    direct_refusal_eligible: true,
+    refusal: { reason: 'reply', excerpt: '拒绝' },
+    files_changed: [],
+    files_changed_total: 0,
+    started_at: issued_ms / 1000 - 1,
+    finished_at: issued_ms / 1000,
+    verification_status: 'unreviewed',
+  });
+  await h.run('codex_status', { job_id, wait_seconds: 0 });
+
+  // Normal turn/end does NOT auto-resume.
+  h.exec.agent.session.log.push({ type: 'turn/end', time: Date.now(), data: { turn: 10, reason: { kind: 'done' } } });
+  h.emitIdle();
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(h.followups.length, 0);
+
+  // Blocked turn/end wakes once per turn, up to 3 times max.
+  for (let turn = 11; turn <= 14; turn++) {
+    h.exec.agent.session.log.push({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: 'blocked' } } });
+    h.emitIdle();
+    h.emitIdle(); // same turn duplicate must not double-wake
+    await new Promise(r => setTimeout(r, 30));
+  }
+  assert.equal(h.followups.length, 3, 'capped at 3 automatic wakes per permit');
+  assert.match(h.followups[0].content[0].text, /自动续跑第 1\/3 轮/);
+  assert.match(h.followups[2].content[0].text, /自动续跑第 3\/3 轮/);
 });
