@@ -14631,7 +14631,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       activeIntents.delete(cid);
     }
   }
-  async function mergeConversation(owner, found, signal, { skipReconcile = false } = {}) {
+  async function mergeConversation(owner, found, signal, { skipReconcile = false, backgroundRetry = false } = {}) {
     if (jobWorktreesFile && !skipReconcile) {
       await reconcileJobSlots({ repos: [found.entry.repo], signal }).catch(() => {});
     }
@@ -14641,12 +14641,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       .catch(error => ({ status: 'error', message: error.message }));
     const line = result.blocked_commit ? result.message : mergeLine(found.entry, result);
     const mergeAt = new Date().toISOString();
-    saveWorktree(found.key, {
-      ...found.entry,
-      last_merge: result.status === 'nothing'
-        ? { status: 'nothing', at: mergeAt }
-        : { ...result, at: mergeAt },
-    });
+    const prevMerge = found.entry.last_merge;
+    const sameFailedMerge = backgroundRetry &&
+      ['blocked', 'conflict', 'error'].includes(result.status) &&
+      prevMerge &&
+      prevMerge.status === result.status &&
+      (prevMerge.reason ?? null) === (result.reason ?? null) &&
+      (prevMerge.count ?? null) === (result.count ?? null) &&
+      (prevMerge.message ?? null) === (result.message ?? null) &&
+      (prevMerge.current ?? null) === (result.current ?? null) &&
+      (prevMerge.target ?? null) === (result.target ?? null) &&
+      (prevMerge.blocked_commit ?? null) === (result.blocked_commit ?? null) &&
+      JSON.stringify(prevMerge.files ?? []) === JSON.stringify(result.files ?? []);
+    if (!sameFailedMerge) {
+      saveWorktree(found.key, {
+        ...found.entry,
+        last_merge: result.status === 'nothing'
+          ? { status: 'nothing', at: mergeAt }
+          : { ...result, at: mergeAt },
+      });
+    }
     if (['blocked', 'conflict', 'error'].includes(result.status)) {
       recordPendingLegacyConv(found.entry.repo, found.entry.branch, true, result.status);
       mergeHealthStore.recordConversationMerge(owner, found.entry, result, line);
@@ -14677,7 +14691,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         continue;
       }
       const [key, entry] = match;
-      await mergeConversation(latestOwner, { key, entry }, signal, { skipReconcile: true }).catch(() => {});
+      await mergeConversation(latestOwner, { key, entry }, signal, { skipReconcile: true, backgroundRetry: true }).catch(() => {});
     }
   }
   async function retryBlockedIntentMerges({ repos = null, signal = undefined } = {}) {

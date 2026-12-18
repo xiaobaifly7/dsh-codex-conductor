@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.298` 停止每 2 分钟空转轮询需人工介入的合并阻塞并消除无变化磁盘反复落盘
+
+- **停止定期对账空转轮询需人工介入的合并阻塞**：`retryableConversationEntries` 排除 `worktree_dirty`、`unexpected_deletions`、`junction_restore_failed`，`retryableIntentEntries` 补充排除 `unverified_commits`、`unattributed_commits`、`audit_failed`、`unexpected_deletions`。此前若旧对话 worktree 遗留未提交文件（`worktree_dirty`），插件会每 2 分钟对大仓库反复加锁跑 `git status` 并重写状态文件；现仅保留会随用户主目录操作自然解除的暂态原因（如 `staged_changes`、`checkout_dirty_overlap`、`main_merging`、`target_not_checked_out`）自动重试，人工项改为由用户处理后触发 `codex_worktree action=merge` 或后续操作时再并。
+- **消除未变化阻塞重试导致的反复落盘**：`recordConversationMerge`、`recordIntentMerge` 与后台重试路径下的 `mergeConversation` 在阻塞状态、原因、文件列表与文案完全未变化时跳过写入 `merge-health.json` 与 `session-worktrees.json`，避免长期等待主目录清理期间每 2 分钟无意义重写状态文件并刷新 `updatedAt`。
+
 `0.9.297` 临时许可撞单轮步数上限自动续跑与放行看图工具
 
 - **持有有效临时许可时自动续跑单轮 `blocked` 中断**：DeepSeek 拿着 4 小时临时许可直接处理重任务时，若撞上宿主单轮步数上限（`turn/end` 且 `reason.kind === 'blocked'`）进入空闲，插件自动续跑推进直至结案（每张许可最多自动续 3 轮，同一回合不重复触发，严格排除用户主动停止、已交接或队列已有待处理消息的会话）。
@@ -768,6 +773,11 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.298` Stop 2-minute polling on manual-intervention merge blocks and eliminate unchanged disk churn
+
+- **Exclude manual-intervention block reasons from periodic merge retries**: `retryableConversationEntries` now excludes `worktree_dirty`, `unexpected_deletions`, and `junction_restore_failed`; `retryableIntentEntries` also excludes `unverified_commits`, `unattributed_commits`, `audit_failed`, and `unexpected_deletions`. Transient main-checkout states (`staged_changes`, `checkout_dirty_overlap`, `main_merging`, `target_not_checked_out`, `audit_git_error`) continue to auto-retry every 2 minutes, while manual-intervention entries stop spawning repeated `git status` checks and repo locks on large repositories.
+- **Skip redundant disk writes when a blocked merge retry is unchanged**: `recordConversationMerge`, `recordIntentMerge`, and background retry calls to `mergeConversation` now skip rewriting `merge-health.json` and `session-worktrees.json` when status, reason, message, count, and file list are unchanged.
 
 `0.9.297` Auto-resume blocked turns under active permits and allow image readers
 

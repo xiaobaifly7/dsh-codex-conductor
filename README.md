@@ -4,7 +4,7 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
 
 [English](#english)
 
-当前版本为 `0.9.297`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本为 `0.9.298`。各版本的改动说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 斜杠命令 `/derive`（并行子代理 / 独立会话）与 `/merge`
 
@@ -771,7 +771,7 @@ python3 tools/dispatch_stats.py selftest
 
 Run `python3 tools/model_ab_stats.py --since 20261118 --json` in WSL for the model comparison. Override the default `~/.local/state/codex-runner/jobs` with `--jobs-dir`. Only A/B-marked jobs count. Completion and review shares use job totals, self-reported shares use criterion totals, and final outcomes use threads and their continuation chains. Rework counts rounds after the first job in each group. Median duration uses recorded durations.
 
-The current version is `0.9.297`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
+The current version is `0.9.298`. Per-version release notes are in [CHANGELOG.md](CHANGELOG.md#english).
 
 ### `/derive` (parallel subagents / standalone sessions) and `/merge`
 

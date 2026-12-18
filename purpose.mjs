@@ -527,6 +527,42 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
     return written;
   };
 
+  const NON_RETRYABLE_CONVERSATION_REASONS = new Set([
+    'worktree_dirty',
+    'unexpected_deletions',
+    'junction_restore_failed',
+  ]);
+
+  const NON_RETRYABLE_INTENT_REASONS = new Set([
+    'auto_resolve_exhausted',
+    'auto_resolve_credential_blocked',
+    'auto_resolve_contradictory_intents',
+    'auto_resolve_contradictory_jobs',
+    'user_required',
+    'unverified_commits',
+    'unattributed_commits',
+    'audit_failed',
+    'unexpected_deletions',
+  ]);
+
+  const sameMergeHealthRecord = (prev, next) => Boolean(
+    prev &&
+    prev.key === next.key &&
+    prev.source === next.source &&
+    prev.sessionId === next.sessionId &&
+    (prev.intent_id ?? null) === (next.intent_id ?? null) &&
+    prev.repo === next.repo &&
+    (prev.branch ?? null) === (next.branch ?? null) &&
+    (prev.base_branch ?? null) === (next.base_branch ?? null) &&
+    prev.status === next.status &&
+    prev.reason === next.reason &&
+    prev.message === next.message &&
+    prev.count === next.count &&
+    (prev.auto_resolve_attempt ?? null) === (next.auto_resolve_attempt ?? null) &&
+    (prev.auto_resolve_job_id ?? null) === (next.auto_resolve_job_id ?? null) &&
+    JSON.stringify(prev.files ?? []) === JSON.stringify(next.files ?? []),
+  );
+
   const recordConversationMerge = (sessionId, entry, result, message = '') => {
     if (!sessionId || !entry?.repo || !result) return null;
     const status = result.status;
@@ -553,6 +589,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       ...(typeof result.auto_resolve_job_id === 'string' && result.auto_resolve_job_id ? { auto_resolve_job_id: result.auto_resolve_job_id } : {}),
       updatedAt: new Date().toISOString(),
     };
+    const prev = data.entries[key];
+    if (sameMergeHealthRecord(prev, record)) return prev;
     data.entries[key] = record;
     write(data);
     return record;
@@ -601,6 +639,8 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       ...(typeof result.auto_resolve_job_id === 'string' && result.auto_resolve_job_id ? { auto_resolve_job_id: result.auto_resolve_job_id } : {}),
       updatedAt: new Date().toISOString(),
     };
+    const prev = data.entries[key];
+    if (sameMergeHealthRecord(prev, record)) return prev;
     data.entries[key] = record;
     write(data);
     return record;
@@ -750,6 +790,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       entry &&
       entry.source === 'conversation_merge' &&
       ['blocked', 'error'].includes(entry.status) &&
+      !NON_RETRYABLE_CONVERSATION_REASONS.has(entry.reason) &&
       (!allowedRepos || allowedRepos.has(canonPathKey(entry.repo))));
   };
 
@@ -760,11 +801,7 @@ export function createMergeHealthStore(stateDirectory, { logger } = {}) {
       entry.source === 'intent_merge' &&
       entry.intent_id &&
       ['blocked', 'error'].includes(entry.status) &&
-      entry.reason !== 'auto_resolve_exhausted' &&
-      entry.reason !== 'auto_resolve_credential_blocked' &&
-      entry.reason !== 'auto_resolve_contradictory_intents' &&
-      entry.reason !== 'auto_resolve_contradictory_jobs' &&
-      entry.reason !== 'user_required' &&
+      !NON_RETRYABLE_INTENT_REASONS.has(entry.reason) &&
       (!allowedRepos || allowedRepos.has(canonPathKey(entry.repo))));
   };
 
