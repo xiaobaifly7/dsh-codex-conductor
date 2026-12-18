@@ -2,6 +2,10 @@
 
 [English](#english)
 
+`0.9.301` 禁止对已结案返工链的过时旧父单签发僵尸临时许可
+
+- **修复 `reworkState` 对已结案或已被取代的旧父单误签临时许可**：此前若返工链已在最新轮次结案（如 `R0 -> R1 -> R2 -> R3(accepted_deviations)`），规划端误对首轮 `R0` 调 `codex_review(needs_changes)` 时，`reworkState` 只看 `R0` 自身为 `unreviewed` 且整链达到 `maxReworkRounds`，错误给过时的 `R0` 签发了一张新的 4 小时临时许可。现 `reworkState` 按 `roundChain` 检查链最新轮次：若最新轮次已结案（`verified` / `report_accepted` / `accepted_deviations`），一律不再触发返工转交；若未结案但入参为被取代旧轮次，`codex_review` 不再对旧轮次签发许可，而 `codex_continue` / `codex_run` 将上限检查与转交改指向最新轮次，既防止僵尸许可又防止借旧父单绕过 `maxReworkRounds`。
+
 `0.9.300` 修复按提示 `codex_continue` 重试 `blocked` 条目后复核新轮次仍陷死循环的 BUG
 
 - **复核续接轮次的 `openSupport` 回溯已完成前序轮次**：此前 `codex_review(accepted_deviations)` 拒绝首轮 `blocked` 项时提示“② `codex_continue` 再试一次这一条”，但规划端按提示跑完续接新轮次并复核新轮次时，`reviewSupport` 仅向后查找 `finished_at > source.finished_at` 的轮次、不看新轮次本身已重试过的已完成父轮次，导致新轮次再次被同一提示拒绝、形成无限重试死循环。现当本轮已完成且带有效报告时，`reviewSupport` 沿 `parentOf` 链回溯已完成且带有效报告的前序轮次，同条验收均报 `blocked`/`not_met` 时记入 `later_round` 依据；`strict` 模式下 `not_met` 仍严格要求独立核验或用户确认，失败/未完成轮次与所有者专属阻塞不受影响。
@@ -781,6 +785,10 @@
 `0.9.42` 在派单前无法连接 WSL 时会说明原因，保留原有写入范围和续接检查。
 
 ## English
+
+`0.9.301` Prevent zombie temporary permits on superseded ancestors of closed rework chains
+
+- **Guard `reworkState` against already-closed or superseded rework chain ancestors**: Previously, when a rework chain had already closed on its latest round (`R0 -> R1 -> R2 -> R3(accepted_deviations)`), calling `codex_review(R0, needs_changes)` on the obsolete round 1 still saw `R0` as `unreviewed` with chain depth >= `maxReworkRounds` and issued a brand-new 4-hour temporary permit for `R0`. `reworkState` now checks `roundChain(chainRoot).latest`: if the latest round is already in `CLOSED`, no rework handoff is triggered; if the chain is still open and a superseded ancestor is passed, `codex_review` does not issue a stale permit on the ancestor while `codex_continue` / `codex_run` redirect the cap check and handoff to the latest round so the cap cannot be bypassed.
 
 `0.9.300` Fix infinite `codex_continue` retry loop when reviewing a retried round's `blocked` item
 

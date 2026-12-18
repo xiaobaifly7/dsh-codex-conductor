@@ -585,3 +585,106 @@ test('verifyPaused=true: hitting maxReworkRounds via needs_changes hands off to 
   await assert.rejects(h.run('codex_continue', { job_id: 'PR3', resolution: '再试一轮' }), /已返工 3 轮[\s\S]*临时许可/);
   assert.equal(h.calls.filter(c => c.cmd === 'start').length, 0);
 });
+
+test('0.9.301: already-closed rework chain never issues a zombie permit when reviewing a superseded ancestor', async t => {
+  const fx = fixtureRepo(t, 'closed-chain-no-zombie');
+  const h = makeHarness(t, fx, { verifyPaused: true });
+  const now = Date.now() / 1000;
+  const makeRound = (job_id, parent_job_id, at, verification_status) => stalledJob(h, fx, job_id, {
+    parent_job_id,
+    started_at: now + at,
+    finished_at: now + at + 0.5,
+    verification_status,
+    review_status: verification_status === 'accepted_deviations' ? 'accepted_deviations' : 'needs_attention',
+    verification: verification_status === 'unreviewed' ? undefined : {
+      status: verification_status,
+      time: now + at + 0.8,
+      criteria: [
+        { index: 1, status: 'met', evidence: 'ok' },
+        { index: 2, status: 'blocked', evidence: '仍未打通', ...(verification_status === 'accepted_deviations' ? { accepted: '已结案' } : {}) },
+      ],
+    },
+    structured: report([
+      { criterion: ACCEPTANCE[0], status: 'met', evidence: 'ok' },
+      { criterion: ACCEPTANCE[1], status: 'blocked', evidence: '仍未打通' },
+    ]),
+  });
+  // R0 (unreviewed) -> R1 (needs_changes) -> R2 (needs_changes) -> R3 (needs_changes) -> R4 (already closed as accepted_deviations)
+  // 3 rework rounds after needs_changes -> counts.rounds === 3, latest ZC4 is CLOSED.
+  const r0 = makeRound('ZC0', undefined, 1, 'unreviewed');
+  makeRound('ZC1', 'ZC0', 2, 'needs_changes');
+  makeRound('ZC2', 'ZC1', 3, 'needs_changes');
+  makeRound('ZC3', 'ZC2', 4, 'needs_changes');
+  makeRound('ZC4', 'ZC3', 5, 'accepted_deviations');
+
+  // Reviewing obsolete R0 must NOT trigger reworkHandoff or issue a zombie permit!
+  const res = await h.run('codex_review', {
+    job_id: 'ZC0',
+    status: 'needs_changes',
+    criteria: [
+      { index: 1, status: 'met', evidence: 'ok' },
+      { index: 2, status: 'blocked', evidence: '旧首轮受阻' },
+    ],
+  });
+  assert.equal(res.verification_status, 'needs_changes');
+  assert.equal(h.permitCalls().length, 0, 'closed chain must not issue a zombie permit for superseded ancestor');
+  assert.equal(r0.refusal_permit, undefined);
+});
+
+test('0.9.301: unclosed chain skips stale permit on superseded codex_review while latest round enforces cap', async t => {
+  const fx = fixtureRepo(t, 'superseded-redirect');
+  const h = makeHarness(t, fx, { verifyPaused: true });
+  const now = Date.now() / 1000;
+  const makeRound = (job_id, parent_job_id, at, verification_status) => stalledJob(h, fx, job_id, {
+    parent_job_id,
+    started_at: now + at,
+    finished_at: now + at + 0.5,
+    verification_status,
+    review_status: 'needs_attention',
+    verification: verification_status === 'unreviewed' ? undefined : {
+      status: verification_status,
+      time: now + at + 0.8,
+      criteria: [
+        { index: 1, status: 'met', evidence: 'ok' },
+        { index: 2, status: 'blocked', evidence: '仍未打通' },
+      ],
+    },
+    structured: report([
+      { criterion: ACCEPTANCE[0], status: 'met', evidence: 'ok' },
+      { criterion: ACCEPTANCE[1], status: 'blocked', evidence: '仍未打通' },
+    ]),
+  });
+  const r0 = makeRound('SR0', undefined, 1, 'unreviewed');
+  makeRound('SR1', 'SR0', 2, 'needs_changes');
+  makeRound('SR2', 'SR1', 3, 'needs_changes');
+  makeRound('SR3', 'SR2', 4, 'needs_changes');
+  const r4 = makeRound('SR4', 'SR3', 5, 'needs_changes');
+
+  // Reviewing superseded SR0 must NOT issue a permit on stale SR0
+  const reviewed = await h.run('codex_review', {
+    job_id: 'SR0',
+    status: 'needs_changes',
+    criteria: [
+      { index: 1, status: 'met', evidence: 'ok' },
+      { index: 2, status: 'blocked', evidence: '首轮受阻' },
+    ],
+  });
+  assert.equal(reviewed.verification_status, 'needs_changes');
+  assert.equal(h.permitCalls().length, 0, 'codex_review on superseded ancestor must not issue a permit on SR0');
+  assert.equal(r0.refusal_permit, undefined);
+
+  // Calling codex_continue on superseded SR0 reuses existing child (does not start a new job or issue a stale permit on SR0)
+  const contOld = await h.run('codex_continue', { job_id: 'SR0', resolution: '绕过上限再试' });
+  assert.match(contOld.next, /复用续接 SR1/);
+  assert.equal(r0.refusal_permit, undefined);
+  assert.equal(h.calls.filter(c => c.cmd === 'start').length, 0);
+
+  // Calling codex_continue on latest round SR4 enforces maxReworkRounds and hands off SR4
+  await assert.rejects(
+    h.run('codex_continue', { job_id: 'SR4', resolution: '绕过上限再试' }),
+    /任务 SR4 所在链已返工 4 轮，达到本次 3 轮上限[\s\S]*临时许可/,
+  );
+  assert.equal(r0.refusal_permit, undefined);
+  assert.equal(r4.refusal_permit?.kind, 'stalled');
+  assert.equal(h.calls.filter(c => c.cmd === 'start').length, 0);
+});

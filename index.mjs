@@ -548,7 +548,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   async function checkRework(source, exec, tool, history, id = source?.job_id) {
-    const state = await reworkState(source, exec, history, id);
+    const state = await reworkState(source, exec, history, id, { allowSuperseded: tool !== 'codex_review' });
     if (!state) return;
     const { check, counts, ownerTimes } = state;
     source = state.source;
@@ -565,7 +565,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     throw tool === 'codex_continue' ? continuationError(message) : new Error(message);
   }
   // 返工链的最新核验与轮数；历史不可用时返回 undefined，沿用原流程。
-  async function reworkState(source, exec, history, id = source?.job_id) {
+  async function reworkState(source, exec, history, id = source?.job_id, { allowSuperseded = false } = {}) {
     const owner = exec?.agent?.id;
     const eligible = job => owns(owner, job?.context?.owner) && !job.context.verification_of &&
       !plannerChild(job) && Number.isFinite(job.finished_at);
@@ -597,7 +597,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ctx.logger?.warn?.(`[codex-conductor] ${id} 返工历史不可用或不完整，沿用原流程。`);
         return;
       }
-      source ??= listed;
+      // 传入的是已被后续轮次取代的旧父单时：若链最新轮次已结案，绝不再对旧父单签发僵尸临时许可；
+      // 若链尚未结案，codex_review 不在旧单签发许可，codex_continue/codex_run 改指向最新轮次防止绕过上限。
+      const rounds = jobs.filter(job => job && !job.context?.verification_of)
+        .sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0));
+      const chainLatest = roundChain(chainRoot(listed, rounds), rounds).latest;
+      if (chainLatest && chainLatest.job_id !== id) {
+        if (CLOSED.includes(chainLatest.verification_status) || !allowSuperseded) return;
+        const latestExec = chainLatest.execution_status ?? chainLatest.status;
+        if (latestExec === 'running' || !eligible(chainLatest)) return;
+        source = chainLatest;
+        id = chainLatest.job_id;
+      } else {
+        source ??= listed;
+      }
       let check = await latestVerification(source, owner, exec.signal, jobs, needHistory);
       if (!check && cfg.verifyPaused) {
         const full = source.structured || source.report || source.verification
