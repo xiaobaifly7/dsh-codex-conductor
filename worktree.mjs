@@ -2207,6 +2207,8 @@ const BUSY_ERROR = /(?:EBUSY|EPERM|unable to unlink|Permission denied|cannot unl
 const BUSY_DELAYS_MS = [200, 500, 1000];
 const DEFAULT_IGNORED_CACHE_MS = 30_000;
 const ignoredListCache = new Map();
+const IDLE_UNUSABLE_DEMOTE_MS = 300_000;
+const idleUnusableCache = new Map();
 const SHARED_IGNORED_DIR_HINTS = new Set([
   'node_modules', '.cache', '__pycache__', '.pytest_cache', '.mypy_cache',
   '.ruff_cache', '.next', '.nuxt', '.turbo', '.vite', 'dist', 'build', 'target', '.venv', 'venv',
@@ -2288,11 +2290,11 @@ export async function pruneStaleJunctions(top, worktree, prevLinks = [], {
   signal?.throwIfAborted();
   const gitSymlinks = await trackedSymlinksInHead(worktree, runGit);
   signal?.throwIfAborted();
-  const desiredDirs = checkMainRepo
+  const known = new Set([...(prevLinks ?? []), ...(await readExcludeLinks(worktree))].filter(Boolean).map(ignoredRelativePath));
+  signal?.throwIfAborted();
+  const desiredDirs = checkMainRepo && known.size > 0
     ? new Set((await listIgnoredEntries(top, { cacheMs })).dirs.map(relKey))
     : null;
-  signal?.throwIfAborted();
-  const known = new Set([...(prevLinks ?? []), ...(await readExcludeLinks(worktree))].filter(Boolean).map(ignoredRelativePath));
   signal?.throwIfAborted();
   const knownKeys = new Set([...known].map(relKey));
   const removed = [];
@@ -3074,8 +3076,9 @@ export async function slotState(repo, slotPath, options = {}) {
       const mainRes = await resolveMainBranchRef(repo, baseBranch);
       if (!mainRes.ok) errors.push(mainRes.error || '无法核验槽位主线基线');
       else if (mainRes.ref && mainRes.ref !== baseRef) headBases.push(mainRes.ref);
-      // Orphans have lost their registry baseline; only surviving conversation/intent refs can protect their work.
-      if (!targetBranch && !convBranch && !jobBranch && !branch) {
+      // Orphans and recycled detached idle slots (whose prior intent_branch was cleared on recycle)
+      // may still sit on a commit safely preserved in a surviving conv/* or intent/* ref.
+      if ((!targetBranch && !convBranch && !jobBranch && !branch) || (idleReuse && !branch)) {
         const refs = await gitRun(slotPath, ['for-each-ref', '--contains=HEAD', '--format=%(refname)', 'refs/heads/conv/', 'refs/heads/intent/']);
         if (refs.code !== 0) errors.push(refs.stderr || '无法核验孤儿槽位的合并引用');
         else headBases.push(...refs.stdout.trim().split(/\r?\n/).filter(ref => /^refs\/heads\/(?:conv|intent)\//.test(ref)));
@@ -3303,13 +3306,27 @@ export async function acquireJobWorktree({
   const targetBranch = checkoutExistingBranch ? jobBranch : await uniqueJobBranch(repo, jobBranch);
 
   // 热路径：按 updated_at 升序（LRU）尝试 idle 且无 owner/核验占用的槽位，把最近刚完单的槽位留给紧随其后的核验快路径。
+  // 近期实测不可复用（脏/未合并）的旧槽位排到队尾而非永久跳过，避免每单重复空扫十几张陈旧槽位，同时在其余槽位用尽时仍会复检。
+  const nowMs = Date.now();
+  const isDemoted = (slot) => {
+    const exp = idleUnusableCache.get(pathKey(slot.path));
+    if (!exp) return false;
+    if (exp <= nowMs) { idleUnusableCache.delete(pathKey(slot.path)); return false; }
+    return true;
+  };
   const idleCandidates = existingSlots
     .filter(s => s && s.status === 'idle' && !s.owner && !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) && s.path && rawExistsSync(s.path))
-    .sort((a, b) => (Date.parse(a.updated_at || 0) || 0) - (Date.parse(b.updated_at || 0) || 0));
+    .sort((a, b) => {
+      const da = isDemoted(a) ? 1 : 0;
+      const db = isDemoted(b) ? 1 : 0;
+      if (da !== db) return da - db;
+      return (Date.parse(a.updated_at || 0) || 0) - (Date.parse(b.updated_at || 0) || 0);
+    });
 
   for (const candidate of idleCandidates) {
     const own = checkSlotOwnership({ slotPath: candidate.path, slot: candidate, stateDir: ownerStateDir, inRegistry: true });
     if (!own.allowed) {
+      idleUnusableCache.set(pathKey(candidate.path), Date.now() + IDLE_UNUSABLE_DEMOTE_MS);
       _logger?.warn?.(`[codex-conductor] acquireJobWorktree 跳过槽位 ${candidate.slot_id}（${candidate.path}）：${formatOwnershipBlock(own)}，不复用、不覆写标记。`);
       continue;
     }
@@ -3317,25 +3334,41 @@ export async function acquireJobWorktree({
     const pruned = await pruneStaleJunctions(repo, candidate.path, candidate.links ?? [], {
       targetRefs: [base, 'HEAD'],
       checkMainRepo: true,
-      cacheMs: 0,
+      cacheMs,
       _gitRun,
     });
-    if (!pruned.ok) continue;
+    if (!pruned.ok) {
+      idleUnusableCache.set(pathKey(candidate.path), Date.now() + IDLE_UNUSABLE_DEMOTE_MS);
+      continue;
+    }
     const st = await slotState(repo, candidate.path, {
       convBranch: candidate.conv_branch || convBranch,
       targetBranch: candidate.intent_branch || candidate.conv_branch || convBranch,
       jobBranch: candidate.branch,
       idleReuse: { links: pruned.links, sync: true },
     });
-    if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) continue;
-    if (!slotHeadPreserved(st, candidate.commit)) continue;
-    if (candidate.branch && st.branch_exists && st.branch_ahead !== 0) continue;
+    if (!st.exists || st.unknown || st.in_progress || st.dirty !== 0) {
+      idleUnusableCache.set(pathKey(candidate.path), Date.now() + IDLE_UNUSABLE_DEMOTE_MS);
+      continue;
+    }
+    if (!slotHeadPreserved(st, candidate.commit)) {
+      idleUnusableCache.set(pathKey(candidate.path), Date.now() + IDLE_UNUSABLE_DEMOTE_MS);
+      continue;
+    }
+    if (candidate.branch && st.branch_exists && st.branch_ahead !== 0) {
+      idleUnusableCache.set(pathKey(candidate.path), Date.now() + IDLE_UNUSABLE_DEMOTE_MS);
+      continue;
+    }
 
     const checkoutArgs = checkoutExistingBranch
       ? ['checkout', '--no-overwrite-ignore', '--quiet', targetBranch]
       : ['checkout', '--no-overwrite-ignore', '--quiet', '-B', targetBranch, base];
     const switched = await retryOnBusy(() => gitRun(candidate.path, checkoutArgs));
-    if (switched.code) continue;
+    if (switched.code) {
+      idleUnusableCache.set(pathKey(candidate.path), Date.now() + IDLE_UNUSABLE_DEMOTE_MS);
+      continue;
+    }
+    idleUnusableCache.delete(pathKey(candidate.path));
 
     if (candidate.branch && candidate.branch !== targetBranch) {
       await gitRun(repo, ['branch', '-d', candidate.branch]);

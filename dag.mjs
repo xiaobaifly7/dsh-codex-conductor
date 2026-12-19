@@ -143,6 +143,10 @@ export function buildDagToolSchema(cfg, { engineParameter, efforts, effortReason
         type: 'boolean',
         description: '仅 cancel：可选，默认 false 不强杀已在跑任务；传 true 逐个调用 runner 取消。',
       },
+      wait_seconds: {
+        type: 'integer',
+        description: '仅 submit：可选，默认 0（派完立即返回）；传 3600 可在首批派发后直接同轮等待任一任务结束，省去额外一轮 codex_status 往返。',
+      },
     },
   };
 }
@@ -199,7 +203,7 @@ export function getDescendants(dagOrNodes, nodeId) {
 }
 
 const ACTION_ALLOWED_KEYS = {
-  submit: ['action', 'dag_id', 'title', 'max_concurrency', 'intent_id', 'nodes'],
+  submit: ['action', 'dag_id', 'title', 'max_concurrency', 'intent_id', 'nodes', 'wait_seconds'],
   status: ['action', 'dag_id', 'verbose', 'node_ids'],
   cancel: ['action', 'dag_id', 'node_ids', 'cancel_running'],
   resume: ['action', 'dag_id', 'node_ids'],
@@ -233,6 +237,9 @@ export function validateDagSubmit(args, { maxNodes = 32, allowHostAccess = false
   }
   if (args.intent_id !== undefined && (typeof args.intent_id !== 'string' || !args.intent_id.trim())) {
     throw new Error('codex_dag(submit): intent_id 必须是非空字符串。');
+  }
+  if (args.wait_seconds !== undefined && (!Number.isSafeInteger(args.wait_seconds) || args.wait_seconds < 0)) {
+    throw new Error('codex_dag(submit): wait_seconds 必须是非负整数。');
   }
   if (!Array.isArray(args.nodes) || args.nodes.length < 1 || args.nodes.length > maxNodes) {
     throw new Error(`codex_dag(submit): nodes 必须是包含 1–${maxNodes} 个节点的非空数组。`);
