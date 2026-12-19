@@ -10370,6 +10370,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ...(baseCommit ? { baseCommit } : {}),
         jobBranch: preferredBranch, existingSlots, reuseSlot, expectedOwner,
         autoReuse: !continuation && !routing?.auto_resolve && placed.requestedSlotId !== reuseSlot?.slot_id,
+        autoResolve: routing?.auto_resolve === true,
         continuationJob: parent && continuation && !routing?.auto_resolve ? (mayDeliver(parent) ? parent : null) : undefined,
         checkoutExistingBranch, deferSync: true, ownerStateDir: stateDirectory ?? '', _logger: ctx.logger,
       });
@@ -10405,7 +10406,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         branch: acq.branch,
         base: acq.base,
         inherited_commits: acq.inherited_commits,
-        commit: reuseSlot?.commit ?? null,
+        commit: acq.merged_head_rebased ? null : (reuseSlot?.commit ?? null),
         worktree_head: null, worktree_preserved_untracked: null, worktree_delivery_paths: null,
         copy_paths: reuseSlot?.copy_paths ?? [],
         copy_baselines: reuseSlot?.copy_baselines,

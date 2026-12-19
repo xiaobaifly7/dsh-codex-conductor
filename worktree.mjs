@@ -3150,6 +3150,21 @@ async function uniqueJobBranch(repo, preferred) {
 
 const REUSABLE_RETAINED_STATUSES = new Set(['conflict', 'retained', 'merge_blocked', 'merge_error']);
 
+async function headAlreadyMergedToTarget(repo, current, head, run = gitRun) {
+  if (!HEX_OID_RE.test(head) || current.commit !== head) return false;
+  const targetBranch = (typeof current.intent_branch === 'string' && current.intent_branch.trim())
+    ? current.intent_branch.trim()
+    : (typeof current.conv_branch === 'string' && current.conv_branch.trim() ? current.conv_branch.trim() : '');
+  if (!targetBranch) return false;
+  const inTarget = await run(repo, ['merge-base', '--is-ancestor', head, `refs/heads/${targetBranch}`]);
+  if (inTarget.code !== 0) return false;
+  if (HEX_OID_RE.test(current.base) && current.base !== head) {
+    const fromBase = await run(repo, ['merge-base', '--is-ancestor', current.base, head]);
+    if (fromBase.code !== 0) return false;
+  }
+  return true;
+}
+
 async function retainedDeliveryCommits(slot, parent, head) {
   const routing = parent.context?.routing ?? {};
   if (!parent.job_id || parent.job_id !== slot.job_id || routing.worktree_job_id !== slot.owner ||
@@ -3211,7 +3226,7 @@ async function retainedDeliveryCommits(slot, parent, head) {
 // 若传 deferSync: true，调用方在释放 repo 锁后单独对独占槽位调用 syncIgnored。
 export async function acquireJobWorktree({
   repo, root, convBranch, baseCommit, jobBranch, existingSlots = [],
-  reuseSlot = null, expectedOwner = undefined, continuationJob, autoReuse = false,
+  reuseSlot = null, expectedOwner = undefined, continuationJob, autoReuse = false, autoResolve = false,
   checkoutExistingBranch = false, deferSync = false, cacheMs = DEFAULT_IGNORED_CACHE_MS,
   ownerStateDir = '', _logger = null,
   _gitRun = gitRun,
@@ -3236,7 +3251,9 @@ export async function acquireJobWorktree({
     }
     const result = await _gitRun(current.path, ['rev-parse', '--verify', 'HEAD']);
     const head = result.code === 0 ? result.stdout.trim() : '';
-    if (autoReuse && (!head || head !== current.base)) {
+    const mergedHeadRebased = !autoResolve && Boolean(head && head !== current.base) &&
+      await headAlreadyMergedToTarget(repo, current, head, _gitRun);
+    if (autoReuse && (!head || (head !== current.base && !mergedHeadRebased))) {
       retainedWarning = `已跳过保留槽位 ${current.path}（登记 base=${current.base || '缺失'}，实际 HEAD=${head || '无法读取'}），请人工复核。`;
       _logger?.warn?.(`[codex-conductor] ${retainedWarning}`);
     } else {
@@ -3245,11 +3262,25 @@ export async function acquireJobWorktree({
       if (!await onRegisteredBranch(current.path, branch)) throw new Error(`保留槽位 ${current.slot_id} 未签出登记分支 ${branch}，拒绝复用`);
       let inherited = current.inherited_commits ?? [];
       let base = current.base || head;
+      let rebasedFromMerged = false;
       if (continuationJob !== undefined && (head !== current.base || continuationJob?.worktree_commit)) {
         const prior = continuationJob && await retainedDeliveryCommits(current, continuationJob, head);
-        if (!prior) throw new Error(`保留槽位 ${current.slot_id} 的前单交付提交、清单或授权范围不符，未启动续接，需人工复核`);
-        inherited = [...inherited, prior];
+        if (prior) {
+          inherited = [...inherited, prior];
+          base = head;
+        } else if (mergedHeadRebased) {
+          inherited = [];
+          base = head;
+          rebasedFromMerged = true;
+        } else {
+          throw new Error(`保留槽位 ${current.slot_id} 的前单交付提交、清单或授权范围不符，未启动续接，需人工复核`);
+        }
+      } else if (mergedHeadRebased) {
+        inherited = [];
         base = head;
+        rebasedFromMerged = true;
+      } else if (!autoResolve && current.base && head !== current.base) {
+        throw new Error(`保留槽位 ${current.slot_id} 当前 HEAD（${head.slice(0, 8)}）偏离登记基线（${current.base.slice(0, 8)}）且尚未并入目标分支，未启动任务；请先合并或用 codex_continue 续接原任务。`);
       }
       if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
       return {
@@ -3258,6 +3289,7 @@ export async function acquireJobWorktree({
         branch,
         base,
         inherited_commits: inherited,
+        ...(rebasedFromMerged ? { merged_head_rebased: true } : {}),
         reused: true,
         reused_retained: true,
         links: current.links ?? [],
