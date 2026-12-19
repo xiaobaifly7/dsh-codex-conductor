@@ -109,10 +109,11 @@ function bindFirstParty(firstParty, tools, ctx) {
   ctx?.effect?.(() => () => { disposed = true; });
   const agents = () => ctx?.get?.('agents')?.list?.() ?? [];
   function capture(agent, names = firstParty) {
+    const pins = agent ? presets.get(agent) : globalPins;
+    if (agent && !pins) return;
     // DSH 每次 get 都会重新合成视图，批量读取只需合成一次。
     const definitions = tools.definitions?.(agent);
     const view = definitions && new Map(definitions.map(tool => [tool.name, tool]));
-    const pins = agent ? presets.get(agent) : globalPins;
     for (const name of names) {
       if (agent && ((globalPins.has(name) && !BRIDGE_TOOLS.has(name)) || BILI_TOOLS.has(name))) continue;
       const tool = view ? view.get(name) : tools.get?.(name, agent);
@@ -120,18 +121,21 @@ function bindFirstParty(firstParty, tools, ctx) {
       if (tool && !published.has(tool) && (!ops.has(name) || ownsOps(ctx, tool))) published.set(tool, tool.execute);
       if (ops.has(name)) continue;
       if (agent && BRIDGE_TOOLS.has(name)) {
-        // 仅当 agent 局部桥接（如 local-tool-slim）确实遮蔽了全局实现时锁定到 preset，未遮蔽时沿用 globalPins。
-        if (tool && tool.execute !== globalPins.get(name) && !pins.has(name)) pins.set(name, published.get(tool));
+        // 仅当 agent 局部桥接（如 local-tool-slim）确实遮蔽了全局实现时锁定到 preset；
+        // local-tool-slim 热重载注销旧桥接后恢复为全局实现时清空旧锁定，以便新版本注册时重新锁定（直接覆盖替换仍被拒绝）。
+        if (!tool || tool.execute === globalPins.get(name)) pins.delete(name);
+        else if (!pins.has(name)) pins.set(name, published.get(tool));
         continue;
       }
       if (!tool) pins.delete(name);
       else if (!pins.has(name)) pins.set(name, published.get(tool));
     }
   }
-  // 注销和注册各发一次同步事件。先于 bili 的恢复监听器看到空位，避免无关事件给事后替换的函数重新授权。
+  const perAgentChange = new Set([...ops, ...bridge]);
+  // 注销和注册各发一次同步事件。先于 bili/tool-slim 的恢复监听器看到空位，避免无关事件给事后替换的函数重新授权。
   ctx?.on('tools/change', () => {
     capture();
-    if (ops.size) for (const agent of agents()) capture(agent, ops);
+    if (perAgentChange.size) for (const agent of agents()) capture(agent, perAgentChange);
   }, { global: true, prepend: true });
   capture();
   // 原生问答和目标等预设在 agent/created 前装好，之后的局部同名注册不能遮蔽可信实现。

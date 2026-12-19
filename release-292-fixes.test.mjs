@@ -197,3 +197,71 @@ test('DG1 allows recording original byte count (原始字节数) while still blo
   assert.equal(bad.blocks.length > 0, true);
   assert.match(bad.blocks[0].message, /DG1/);
 });
+
+test('guarded re-pins local-tool-slim bridge after unload+reload tools/change while still rejecting in-place tampering (0.9.313)', () => {
+  const global = new Map();
+  const localByAgent = new Map();
+  const hiddenByAgent = new Map();
+  const globalToolCall = { name: 'tool_call', execute() {} };
+  const globalSearchContext = { name: 'search_context', execute() {} };
+  global.set('tool_call', globalToolCall);
+  global.set('search_context', globalSearchContext);
+
+  const changeListeners = [];
+  const agent = makeAgent('S-slim-reload');
+  const v1ToolCall = { name: 'tool_call', execute() {} };
+  localByAgent.set(agent, new Map([['tool_call', v1ToolCall]]));
+  hiddenByAgent.set(agent, new Set(['search_context']));
+
+  const ctx = {
+    get: (key) => key === 'agents' ? { list: () => [agent] } : undefined,
+    on: (ev, fn) => { if (ev === 'tools/change') changeListeners.push(fn); },
+    effect: () => {},
+  };
+  const emitChange = () => { for (const fn of changeListeners) fn(); };
+  const tools = {
+    definitions: (a) => {
+      const merged = new Map(global);
+      if (a) {
+        for (const h of hiddenByAgent.get(a) ?? []) merged.delete(h);
+        for (const [k, v] of localByAgent.get(a) ?? []) merged.set(k, v);
+      }
+      return [...merged.values()];
+    },
+    executable: (name) => global.get(name),
+    get: (name, a, toolSet) => {
+      if (toolSet) return toolSet.get(name);
+      if (a && localByAgent.get(a)?.has(name)) return localByAgent.get(a).get(name);
+      if (a && hiddenByAgent.get(a)?.has(name)) return undefined;
+      return global.get(name);
+    },
+  };
+  const cfg = {
+    roots: ['/repo'],
+    denyTools: new Set(),
+    allowCommands: [],
+    plannerReads: 'products',
+    plannerFallback: 'guarded',
+    toolPolicy: 'denylist',
+    firstPartyTools: ['tool_search', 'tool_describe', 'tool_call', 'search_context'],
+  };
+  bindPlannerTools(cfg, tools, new Map(), undefined, ctx);
+
+  // 1) 初始 v1：直接调隐藏的 search_context 提示改走 tool_call，走 tool_call 放行。
+  assert.match(decide(call('search_context', { query: 'x' }, agent), cfg), /改用 tool_call/);
+  assert.equal(decide(call('tool_call', { name: 'search_context', arguments: { query: 'x' } }, agent), cfg), undefined);
+
+  // 2) 模拟 local-tool-slim 热重载（v1 注销 -> tools/change -> v2 注册 -> tools/change）：v2 应无缝重新锁定并放行。
+  localByAgent.get(agent).delete('tool_call');
+  emitChange();
+  const v2ToolCall = { name: 'tool_call', execute() {} };
+  localByAgent.get(agent).set('tool_call', v2ToolCall);
+  emitChange();
+  assert.equal(decide(call('tool_call', { name: 'search_context', arguments: { query: 'x' } }, agent), cfg), undefined);
+
+  // 3) 安全边界：未经过注销空位而直接覆盖替换（即使触发 tools/change），仍被拒绝。
+  const forgedToolCall = { name: 'tool_call', execute() {} };
+  localByAgent.get(agent).set('tool_call', forgedToolCall);
+  emitChange();
+  assert.match(decide(call('tool_call', { name: 'search_context', arguments: { query: 'x' } }, agent), cfg), /可信实现/);
+});
