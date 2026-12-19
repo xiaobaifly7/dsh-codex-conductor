@@ -204,7 +204,7 @@ function fileVersion(file) {
 // No runner commands come from HTTP input; file names from HTTP are only matched against fixed directory listings.
 export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerInjected = false, executorFile, geminiHistoryFile, pendingNotices,
   history = () => null, handover = () => null, answerHandover, autoAnswer, overview = null, sessionIntents = null, deriveSession = null,
-  sessionSubagents = null, subagentTranscript = null, subagentAsk = null,
+  sessionSubagents = null, subagentTranscript = null, subagentAsk = null, subagentBatch = null, subagentDrain = null,
   selftestDirectory = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'dsh-codex-conductor') }) {
   let saving = false;
   const selftests = new Map();
@@ -235,6 +235,8 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       '/session/subagents': ['GET'],
       '/session/subagent/transcript': ['GET'],
       '/session/subagent/ask': ['POST'],
+      '/session/subagent/batch': ['POST'],
+      '/session/subagent/drain': ['POST'],
       '/session/results': ['GET'], '/selftest/request': ['GET'], '/selftest/result': ['POST'],
       '/handover/request': ['POST'], '/handover/answer': ['POST'], '/auto-answer/action': ['POST'],
       '/workspace/overview': ['GET'] };
@@ -251,6 +253,8 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       '/session/resume': ['sessions', 'message'], '/session/goal': ['sessionId', 'objective', 'maxGoalRounds'],
       '/session/derive': ['sessionId', 'task'],
       '/session/subagent/ask': ['sessionId', 'childId', 'prompt'],
+      '/session/subagent/batch': ['sessionId', 'tasks', 'direct', 'goal', 'wake'],
+      '/session/subagent/drain': ['sessionId', 'messageIds', 'direct', 'goal', 'wake'],
       '/handover/request': ['sessionId', 'note', 'revert', 'force'], '/handover/answer': ['sessionId', 'accept'],
       '/auto-answer/action': ['id', 'action'] }[route] ?? []);
     if (route === '/selftest/request') {
@@ -349,6 +353,50 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
         throw bad('追问内容不能为空且不能超过 4000 个字，请检查后重试。');
       }
       return await subagentAsk({ sessionId: body.sessionId, childId: body.childId, prompt: body.prompt.trim(), signal });
+    }
+    if (route === '/session/subagent/batch') {
+      if (typeof subagentBatch !== 'function') throw bad('当前环境不支持批量并发派发子代理。', 501);
+      if (typeof body.sessionId !== 'string' || !SESSION_ID.test(body.sessionId)) {
+        throw bad('会话编号不正确，请刷新后重试。');
+      }
+      if (!Array.isArray(body.tasks) || body.tasks.length < 1 || body.tasks.length > 10) {
+        throw bad('批量并发任务数量应在 1 到 10 条之间。');
+      }
+      const cleanTasks = body.tasks.map((t) => (typeof t === 'string' ? t.trim() : '')).filter(Boolean);
+      if (!cleanTasks.length || cleanTasks.some((t) => Array.from(t).length > 4000)) {
+        throw bad('每条任务都不能为空且不能超过 4000 字。');
+      }
+      if (body.direct !== undefined && typeof body.direct !== 'boolean') throw bad('direct 参数必须是布尔值。');
+      if (body.goal !== undefined && typeof body.goal !== 'boolean') throw bad('goal 参数必须是布尔值。');
+      if (body.wake !== undefined && typeof body.wake !== 'boolean') throw bad('wake 参数必须是布尔值。');
+      return await subagentBatch({
+        sessionId: body.sessionId,
+        tasks: cleanTasks,
+        direct: body.direct,
+        goal: Boolean(body.goal),
+        wake: Boolean(body.wake),
+        signal,
+      });
+    }
+    if (route === '/session/subagent/drain') {
+      if (typeof subagentDrain !== 'function') throw bad('当前环境不支持转派主对话排队消息。', 501);
+      if (typeof body.sessionId !== 'string' || !SESSION_ID.test(body.sessionId)) {
+        throw bad('会话编号不正确，请刷新后重试。');
+      }
+      if (body.messageIds !== undefined && (!Array.isArray(body.messageIds) || body.messageIds.some((id) => typeof id !== 'string' || !id || id.length > 128))) {
+        throw bad('messageIds 必须是有效的消息编号列表。');
+      }
+      if (body.direct !== undefined && typeof body.direct !== 'boolean') throw bad('direct 参数必须是布尔值。');
+      if (body.goal !== undefined && typeof body.goal !== 'boolean') throw bad('goal 参数必须是布尔值。');
+      if (body.wake !== undefined && typeof body.wake !== 'boolean') throw bad('wake 参数必须是布尔值。');
+      return await subagentDrain({
+        sessionId: body.sessionId,
+        messageIds: body.messageIds ?? null,
+        direct: body.direct,
+        goal: Boolean(body.goal),
+        wake: Boolean(body.wake),
+        signal,
+      });
     }
     if (route === '/settings' && method === 'GET') return panelSettings(cfg);
     if (['/settings', '/settings/apply', '/settings/cancel', '/reload'].includes(route)) {

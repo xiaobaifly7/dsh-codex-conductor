@@ -2826,6 +2826,18 @@ window.__ModuleLoader__.load({
       .dcc-sub-ask { padding: 10px 14px; border-top: 1px solid var(--dsw-alias-border-l2, #27272a); display: flex; gap: 8px; align-items: center; flex: none; }
       .dcc-sub-ask input { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-1, #27272a); color: inherit; font: inherit; font-size: 12.5px; }
       .dcc-sub-empty { padding: 28px 18px; color: var(--dsw-alias-label-secondary, #a1a1aa); text-align: center; line-height: 1.7; }
+      .dcc-sub-banner { padding: 10px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); background: rgba(245,158,11,0.10); display: flex; flex-direction: column; gap: 6px; flex: none; }
+      .dcc-sub-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+      .dcc-sub-banner-items { display: flex; flex-direction: column; gap: 4px; max-height: 110px; overflow-y: auto; }
+      .dcc-sub-banner-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 4px 8px; border-radius: 6px; background: var(--dsw-alias-bg-layer-1, #202024); }
+      .dcc-sub-banner-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+      .dcc-sub-batch-box { padding: 12px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); background: var(--dsw-alias-bg-layer-1, #202024); display: flex; flex-direction: column; gap: 8px; flex: none; }
+      .dcc-sub-batch-box textarea { width: 100%; box-sizing: border-box; min-height: 76px; resize: vertical; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-0, #18181b); color: inherit; font: inherit; font-size: 12.5px; line-height: 1.5; }
+      .dcc-sub-batch-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+      .dcc-sub-batch-opts { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+      .dcc-sub-batch-opts label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+      .dcc-sub-qbadge { padding: 1px 6px; border-radius: 999px; font-size: 10.5px; background: rgba(77,107,254,0.18); color: #7da2ff; }
+      .dcc-sub-queue-strip { padding: 6px 14px; border-top: 1px solid var(--dsw-alias-border-l2, #27272a); background: rgba(77,107,254,0.08); font-size: 11.5px; display: flex; flex-direction: column; gap: 3px; flex: none; }
     `;
 
     function formatSubagentDuration(item) {
@@ -2845,7 +2857,7 @@ window.__ModuleLoader__.load({
       return { label: '已完成', cls: 'dcc-sub-status-completed' };
     }
 
-    function SubagentsModal({ sessionId, subagents, loadingList, listError, onRefreshList, onOpenSidebarTasks, onClose }) {
+    function SubagentsModal({ sessionId, subagents, parentQueue = [], loadingList, listError, onRefreshList, onOpenSidebarTasks, onClose }) {
       const [selectedId, setSelectedId] = useState(() => subagents[0]?.childId || null);
       const [transcript, setTranscript] = useState(null);
       const [loadingTr, setLoadingTr] = useState(false);
@@ -2853,6 +2865,13 @@ window.__ModuleLoader__.load({
       const [askText, setAskText] = useState('');
       const [asking, setAsking] = useState(false);
       const [askNotice, setAskNotice] = useState('');
+      const [batchOpen, setBatchOpen] = useState(false);
+      const [batchText, setBatchText] = useState('');
+      const [batchDirect, setBatchDirect] = useState(true);
+      const [batchWake, setBatchWake] = useState(false);
+      const [batchBusy, setBatchBusy] = useState(false);
+      const [batchNotice, setBatchNotice] = useState('');
+      const [draining, setDraining] = useState(false);
 
       useEffect(() => {
         if (!subagents.length) { setSelectedId(null); return; }
@@ -2897,15 +2916,64 @@ window.__ModuleLoader__.load({
         setAsking(true);
         setAskNotice('');
         try {
-          await api('/session/subagent/ask', undefined, { sessionId, childId: selected.childId, prompt });
+          const res = await api('/session/subagent/ask', undefined, { sessionId, childId: selected.childId, prompt });
           setAskText('');
-          setAskNotice('已发送追问，子代理正在保留原上下文继续执行（完成后会在主对话弹出结果卡片）。');
+          const pos = Number(res?.queuePosition) || 1;
+          setAskNotice(pos > 1
+            ? `已排进该子代理专属队列（第 ${pos} 位），上一步完成后自动按顺序执行并汇回主对话。`
+            : '已发送追问，子代理正在保留原上下文继续执行（完成后会在主对话弹出结果卡片）。');
           onRefreshList();
           setTimeout(() => loadTranscript(selected.childId), 1200);
         } catch (err) {
           setAskNotice(`发送失败：${err?.message || '请稍后重试'}`);
         } finally {
           setAsking(false);
+        }
+      };
+
+      const submitBatch = async () => {
+        const tasks = batchText
+          .split(/\r?\n/)
+          .map((l) => l.trim().replace(/^(?:\d+[.、)）]|[-*•])\s*/, '').trim())
+          .filter(Boolean)
+          .slice(0, 10);
+        if (!tasks.length || batchBusy) return;
+        setBatchBusy(true);
+        setBatchNotice('');
+        try {
+          const res = await api('/session/subagent/batch', undefined, {
+            sessionId,
+            tasks,
+            direct: batchDirect,
+            wake: batchWake,
+          });
+          setBatchText('');
+          setBatchNotice(`已同时拉起 ${res.launched} 个并行子代理${res.batchId ? `（批次 ${res.batchId}）` : ''}，全部完成后自动汇总合并回主对话。`);
+          onRefreshList();
+        } catch (err) {
+          setBatchNotice(`启动失败：${err?.message || '请稍后重试'}`);
+        } finally {
+          setBatchBusy(false);
+        }
+      };
+
+      const submitDrain = async (messageIds = null) => {
+        if (draining || !parentQueue.length) return;
+        setDraining(true);
+        setBatchNotice('');
+        try {
+          const res = await api('/session/subagent/drain', undefined, {
+            sessionId,
+            ...(Array.isArray(messageIds) ? { messageIds } : {}),
+            direct: batchDirect,
+            wake: batchWake,
+          });
+          setBatchNotice(`⚡ 已将主对话排队中的 ${res.drained} 条任务转为并行子代理同时执行，全部跑完将自动汇总回主对话。`);
+          onRefreshList();
+        } catch (err) {
+          setBatchNotice(`转派失败：${err?.message || '请稍后重试'}`);
+        } finally {
+          setDraining(false);
         }
       };
 
@@ -2923,14 +2991,59 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dcc-sub-head-meta' },
                 `共 ${subagents.length} 个${runningCount > 0 ? ` · ${runningCount} 个运行中` : ''}`)),
             h('div', { className: 'dcc-sub-head-actions' },
+              h('button', {
+                type: 'button',
+                className: `dcc-sub-btn${batchOpen ? ' dcc-sub-btn-primary' : ''}`,
+                onClick: () => setBatchOpen((v) => !v),
+              }, batchOpen ? '收起批量并发' : '⚡ 批量并发'),
               onOpenSidebarTasks ? h('button', { type: 'button', className: 'dcc-sub-btn', onClick: () => { onOpenSidebarTasks(); onClose(); } }, '打开右侧栏任务页') : null,
               h('button', { type: 'button', className: 'dcc-sub-btn', disabled: loadingList, onClick: onRefreshList }, loadingList ? '刷新中…' : '刷新列表'),
               h('button', { type: 'button', className: 'dcc-sub-btn', onClick: onClose }, '关闭'))),
+          parentQueue.length > 0 ? h('div', { className: 'dcc-sub-banner' },
+            h('div', { className: 'dcc-sub-banner-row' },
+              h('strong', { style: { fontSize: '12.5px' } }, `⚡ 主对话当前有 ${parentQueue.length} 条消息正在串行排队（可一键转并行子代理提速）`),
+              h('button', {
+                type: 'button',
+                className: 'dcc-sub-btn dcc-sub-btn-primary',
+                disabled: draining,
+                onClick: () => submitDrain(null),
+              }, draining ? '转派中…' : `全部转并发 (${parentQueue.length} 条)`)),
+            h('div', { className: 'dcc-sub-banner-items' },
+              parentQueue.map((q, idx) => h('div', { key: q.id || idx, className: 'dcc-sub-banner-item' },
+                h('span', { className: 'dcc-sub-banner-text', title: q.text }, `${idx + 1}. ${q.preview}${q.attachmentCount > 0 ? `（含${q.attachmentCount}附件）` : ''}`),
+                h('button', {
+                  type: 'button',
+                  className: 'dcc-sub-btn',
+                  disabled: draining,
+                  onClick: () => submitDrain([q.id]),
+                }, '转并发'))))) : null,
+          batchOpen ? h('div', { className: 'dcc-sub-batch-box' },
+            h('textarea', {
+              value: batchText,
+              placeholder: '一行输入一条任务（最多 10 条），例如：\n1. 查 Ubuntu 代理池状态\n2. 核对 Windows 远程桌面端口\n3. 整理下一步清单',
+              disabled: batchBusy,
+              onChange: (e) => setBatchText(e.target.value),
+            }),
+            h('div', { className: 'dcc-sub-batch-foot' },
+              h('div', { className: 'dcc-sub-batch-opts' },
+                h('label', null,
+                  h('input', { type: 'checkbox', checked: batchDirect, onChange: (e) => setBatchDirect(e.target.checked) }),
+                  h('span', null, 'DeepSeek 直接执行（不勾选则指挥 Gemini）')),
+                h('label', null,
+                  h('input', { type: 'checkbox', checked: batchWake, onChange: (e) => setBatchWake(e.target.checked) }),
+                  h('span', null, '全部跑完后自动唤醒主对话综合收口'))),
+              h('button', {
+                type: 'button',
+                className: 'dcc-sub-btn dcc-sub-btn-primary',
+                disabled: batchBusy || !batchText.trim(),
+                onClick: submitBatch,
+              }, batchBusy ? '启动中…' : '⚡ 立即并发启动'))) : null,
+          batchNotice ? h('div', { style: { padding: '6px 16px', fontSize: '12px', borderBottom: '1px solid var(--dsw-alias-border-l2, #27272a)', color: 'var(--dsw-alias-label-secondary, #d4d4d8)' } }, batchNotice) : null,
           h('div', { className: 'dcc-sub-body' },
             h('div', { className: 'dcc-sub-list' },
               listError ? h('div', { className: 'dcc-error', style: { padding: '8px' } }, listError) : null,
               !subagents.length && !loadingList
-                ? h('div', { className: 'dcc-sub-empty' }, '当前对话还没有子代理。发送 /ds <任务> 或 /derive <任务> 即可启动并行子代理。')
+                ? h('div', { className: 'dcc-sub-empty' }, '当前对话还没有子代理。点上方「⚡ 批量并发」或发送 /ds <任务> 即可启动并行子代理。')
                 : subagents.map((item) => {
                   const st = subagentStatusMeta(item.status);
                   const badge = Number.isInteger(item.seq) && item.seq > 0
@@ -2938,6 +3051,7 @@ window.__ModuleLoader__.load({
                     : (item.name || item.childId.slice(0, 8));
                   const execLabel = item.nativeOnly ? '原生子代理' : (item.direct ? 'DeepSeek 直执' : '指挥 Gemini');
                   const dur = formatSubagentDuration(item);
+                  const qCount = Number(item.queuedCount) || 0;
                   return h('button', {
                     key: item.childId,
                     type: 'button',
@@ -2946,7 +3060,9 @@ window.__ModuleLoader__.load({
                   },
                     h('div', { className: 'dcc-sub-item-top' },
                       h('span', { className: 'dcc-sub-badge' }, badge),
-                      h('span', { className: `dcc-sub-status ${st.cls}` }, st.label)),
+                      h('span', { style: { display: 'inline-flex', gap: '4px', alignItems: 'center' } },
+                        qCount > 0 ? h('span', { className: 'dcc-sub-qbadge' }, `排队 ${qCount}`) : null,
+                        h('span', { className: `dcc-sub-status ${st.cls}` }, st.label))),
                     h('div', { className: 'dcc-sub-item-title' }, item.title || '子代理任务'),
                     h('div', { className: 'dcc-sub-item-meta' }, `${execLabel}${dur ? ` · ${dur}` : ''}`));
                 })),
@@ -2980,13 +3096,18 @@ window.__ModuleLoader__.load({
                               : null,
                             m.text ? h('div', { className: 'dcc-sub-msg-text' }, m.text) : null);
                         })),
+              selected && Array.isArray(selected.queuedPreviews) && selected.queuedPreviews.length > 0
+                ? h('div', { className: 'dcc-sub-queue-strip' },
+                  h('strong', null, `本子代理专属队列（待执行 ${selected.queuedPreviews.length} 条，按顺序自动接续）：`),
+                  selected.queuedPreviews.map((p, idx) => h('div', { key: idx }, `${idx + 1}. ${p}`)))
+                : null,
               selected && selected.mode !== 'one-shot' ? h('div', null,
                 askNotice ? h('div', { style: { padding: '4px 14px', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #a1a1aa)' } }, askNotice) : null,
                 h('div', { className: 'dcc-sub-ask' },
                   h('input', {
                     type: 'text',
                     value: askText,
-                    placeholder: '向这个子代理继续追问（保留它的完整上下文）…',
+                    placeholder: '向该子代理发送或排队下一条指令（运行中也可连续排多条）…',
                     disabled: asking,
                     onChange: (e) => setAskText(e.target.value),
                     onKeyDown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitAsk(); } },
@@ -2996,7 +3117,7 @@ window.__ModuleLoader__.load({
                     className: 'dcc-sub-btn dcc-sub-btn-primary',
                     disabled: asking || !askText.trim(),
                     onClick: submitAsk,
-                  }, asking ? '发送中…' : '发送追问'))) : null))));
+                  }, asking ? '发送中…' : (selected.status === 'running' ? '排入队列' : '发送追问')))) : null))));
 
       if (createPortal && typeof document !== 'undefined' && document.body) {
         return createPortal(modal, document.body);
@@ -3009,6 +3130,7 @@ window.__ModuleLoader__.load({
         const sessionId = typeof props?.sessionId === 'string' ? props.sessionId
           : (typeof props?.session?.id === 'string' ? props.session.id : '');
         const [subagents, setSubagents] = useState([]);
+        const [parentQueue, setParentQueue] = useState([]);
         const [loading, setLoading] = useState(false);
         const [error, setError] = useState('');
         const [open, setOpen] = useState(false);
@@ -3019,6 +3141,7 @@ window.__ModuleLoader__.load({
           try {
             const res = await api(`/session/subagents?session_id=${encodeURIComponent(sessionId)}`, signal);
             setSubagents(Array.isArray(res?.subagents) ? res.subagents : []);
+            setParentQueue(Array.isArray(res?.parentQueue) ? res.parentQueue : []);
             setError('');
           } catch (err) {
             if (err?.name !== 'AbortError') setError(err?.message || '读取子代理列表失败');
@@ -3028,7 +3151,7 @@ window.__ModuleLoader__.load({
         };
 
         useEffect(() => {
-          if (!sessionId) { setSubagents([]); return undefined; }
+          if (!sessionId) { setSubagents([]); setParentQueue([]); return undefined; }
           const ac = new AbortController();
           refresh(ac.signal);
           const timer = setInterval(() => {
@@ -3040,9 +3163,10 @@ window.__ModuleLoader__.load({
 
         if (!sessionId) return null;
         const runningCount = subagents.filter((s) => s.status === 'running').length;
+        const queueSuffix = parentQueue.length > 0 ? ` · ⚡${parentQueue.length}排队可转并发` : '';
         const label = subagents.length > 0
-          ? (runningCount > 0 ? `子代理 (${subagents.length} · ${runningCount} 运行中)` : `子代理 (${subagents.length})`)
-          : '子代理';
+          ? (runningCount > 0 ? `子代理 (${subagents.length} · ${runningCount} 运行中${queueSuffix})` : `子代理 (${subagents.length}${queueSuffix})`)
+          : `子代理${queueSuffix}`;
 
         const resolveSidebar = () => {
           try {
@@ -3076,14 +3200,15 @@ window.__ModuleLoader__.load({
             className: 'dcc-sub-bar',
             'aria-haspopup': 'dialog',
             'aria-expanded': open ? 'true' : 'false',
-            title: '查看当前对话的所有历史与运行中子代理及完整对话记录',
+            title: '查看所有历史/运行中子代理、批量并发派发、或将主对话排队一键转为并行子代理',
             onClick: () => { setOpen(true); refresh(); },
           },
-            runningCount > 0 ? h('span', { className: 'dcc-sub-dot', 'aria-hidden': 'true' }) : h('span', { 'aria-hidden': 'true' }, '🤖'),
+            runningCount > 0 || parentQueue.length > 0 ? h('span', { className: 'dcc-sub-dot', 'aria-hidden': 'true' }) : h('span', { 'aria-hidden': 'true' }, '🤖'),
             h('span', null, label)),
           open ? h(SubagentsModal, {
             sessionId,
             subagents,
+            parentQueue,
             loadingList: loading,
             listError: error,
             onRefreshList: () => refresh(),

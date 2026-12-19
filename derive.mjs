@@ -952,22 +952,23 @@ export function formatDeriveStatusBoard(runs, { now = Date.now(), parentDirect =
     const hasSeq = Number.isInteger(r.seq) && r.seq > 0;
     const seqLabel = hasSeq ? `#${r.seq}` : (r.name || String(r.childId || '').slice(0, 8));
     const namePart = hasSeq && r.name ? `｜${r.name}` : '';
+    const queuePart = Number(r.queuedCount) > 0 ? `｜排队 ${r.queuedCount} 条` : '';
     if (r.status === 'running') {
       const elapsed = r.startedAt ? formatDurationZh(now - (Number(r.startedAt) || now)) : '';
-      lines.push(`${seqLabel} ⏳ 运行中（${elapsed ? `已跑 ${elapsed}｜` : ''}${execLabel}${namePart}）《${r.title || '子代理任务'}》`);
+      lines.push(`${seqLabel} ⏳ 运行中（${elapsed ? `已跑 ${elapsed}｜` : ''}${execLabel}${namePart}${queuePart}）《${r.title || '子代理任务'}》`);
     } else if (r.status === 'completed' || r.status === 'idle') {
       const dur = r.startedAt ? formatDurationZh((Number(r.finishedAt) || now) - (Number(r.startedAt) || now)) : '';
-      lines.push(`${seqLabel} ✅ 已完成（${dur ? `用时 ${dur}｜` : ''}${execLabel}${namePart}${r.nativeOnly ? '' : '｜已汇回'}）《${r.title || '子代理任务'}》`);
+      lines.push(`${seqLabel} ✅ 已完成（${dur ? `用时 ${dur}｜` : ''}${execLabel}${namePart}${queuePart}${r.nativeOnly ? '' : '｜已汇回'}）《${r.title || '子代理任务'}》`);
       if (r.summary) lines.push(`   结论：${r.summary}`);
     } else {
       const icon = r.status === 'aborted' ? '⚠️ 已停止' : '❌ 未完成';
       const dur = r.startedAt ? formatDurationZh((Number(r.finishedAt) || now) - (Number(r.startedAt) || now)) : '';
-      lines.push(`${seqLabel} ${icon}（${dur ? `用时 ${dur}｜` : ''}${execLabel}${namePart}）《${r.title || '子代理任务'}》`);
+      lines.push(`${seqLabel} ${icon}（${dur ? `用时 ${dur}｜` : ''}${execLabel}${namePart}${queuePart}）《${r.title || '子代理任务'}》`);
       if (r.summary) lines.push(`   说明：${r.summary}`);
     }
   }
-  lines.push('查看完整对话：/ds show <编号或名字>（加 --full 看全文）｜继续追问：/ds ask <编号或名字> <内容>');
-  lines.push('新开并行：/derive <任务>（指挥 Gemini）｜/ds <任务>（DeepSeek 直做，加 --goal 跑到底）');
+  lines.push('查看完整对话：/ds show <编号或名字>（加 --full 看全文）｜继续追问/排队：/ds ask <编号或名字> <内容>');
+  lines.push('批量并发：/ds batch <多行任务>（加 --wake 跑完自动唤醒主对话）｜转派主对话排队：/ds drain');
   return lines.join('\n');
 }
 
@@ -1678,7 +1679,231 @@ export function parseDeriveSubcommand(rawInput) {
     return { action: 'ask', target, prompt };
   }
 
+  const batchMatch = trimmed.match(/^(?:batch|parallel|批量|并行)(?:\s+([\s\S]*))?$/i);
+  if (batchMatch) {
+    return { action: 'batch', body: String(batchMatch[1] ?? '').trim() };
+  }
+
+  const drainMatch = trimmed.match(/^(?:drain|并发队列|队列并行|转并发)(?:\s+([\s\S]*))?$/i);
+  if (drainMatch) {
+    const tokens = String(drainMatch[1] ?? '').trim().split(/\s+/).filter(Boolean);
+    let wake = false;
+    let direct = null;
+    let goal = false;
+    for (const tok of tokens) {
+      if (/^(?:--wake|-w|唤醒)$/i.test(tok)) wake = true;
+      else if (/^(?:--goal|-g|跑到底)$/i.test(tok)) goal = true;
+      else if (/^(?:--ds|--direct)$/i.test(tok)) direct = true;
+      else if (/^(?:--conductor|--gemini)$/i.test(tok)) direct = false;
+    }
+    return { action: 'drain', wake, direct, goal };
+  }
+
+  if (/^(?:queue|排队|查看队列)$/i.test(trimmed)) {
+    return { action: 'queue' };
+  }
+
   return null;
+}
+
+export const BATCH_MAX_TASKS = 10;
+
+export function parseBatchTasks(rawBody, { maxTasks = BATCH_MAX_TASKS } = {}) {
+  const raw = String(rawBody ?? '').trim();
+  const opts = { wake: false, goal: false, direct: null, forceFork: false, provider: null, tasks: [] };
+  if (!raw) return opts;
+
+  const stripLeadingFlags = (line) => {
+    let rest = line.trim();
+    while (rest) {
+      const m = rest.match(/^(--wake|-w|--goal|-g|--fresh|--spawn|--fork|--ds|--direct|--conductor|--gemini)(?=\s|$)/i);
+      if (!m) break;
+      const flag = m[1].toLowerCase();
+      if (flag === '--wake' || flag === '-w') opts.wake = true;
+      else if (flag === '--goal' || flag === '-g') opts.goal = true;
+      else if (flag === '--fresh' || flag === '--spawn') opts.provider = 'spawn';
+      else if (flag === '--fork') { opts.provider = 'fork'; opts.forceFork = true; }
+      else if (flag === '--ds' || flag === '--direct') opts.direct = true;
+      else if (flag === '--conductor' || flag === '--gemini') opts.direct = false;
+      rest = rest.slice(m[0].length).trim();
+    }
+    return rest;
+  };
+
+  const rawLines = raw.split(/\r?\n/);
+  rawLines[0] = stripLeadingFlags(rawLines[0] ?? '');
+  const cleanLines = rawLines
+    .map((l) => l.trim().replace(/^(?:\d+[.、)）]|[-*•])\s*/, '').trim())
+    .filter(Boolean);
+
+  let tasks = cleanLines;
+  if (tasks.length === 1) {
+    const split = tasks[0]
+      .split(/\s*(?:；|;|\|\||\s\|\s)\s*/)
+      .map((s) => s.trim().replace(/^(?:\d+[.、)）]|[-*•])\s*/, '').trim())
+      .filter(Boolean);
+    if (split.length >= 2) tasks = split;
+  }
+
+  opts.tasks = tasks.slice(0, maxTasks);
+  return opts;
+}
+
+function extractInboxTextAndAttachments(msg) {
+  const blocks = Array.isArray(msg?.content) ? msg.content : [];
+  const textParts = [];
+  const attachments = [];
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+      textParts.push(b.text.trim());
+    } else if (b.type && b.type !== 'text') {
+      attachments.push(b);
+    }
+  }
+  return { text: textParts.join('\n').trim(), attachments };
+}
+
+function isHumanInboxMessage(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.role && msg.role !== 'user') return false;
+  const kind = msg.source?.kind;
+  if (kind && kind !== 'user') return false;
+  const { text, attachments } = extractInboxTextAndAttachments(msg);
+  if (!text && !attachments.length) return false;
+  if (text && isInjectedNoiseUserMessage(msg, text)) return false;
+  return true;
+}
+
+export function inspectParentQueuedMessages(agent) {
+  const nextTurn = Array.isArray(agent?.inbox?.nextTurn) ? agent.inbox.nextTurn : [];
+  const out = [];
+  for (let i = 0; i < nextTurn.length; i++) {
+    const msg = nextTurn[i];
+    if (!isHumanInboxMessage(msg)) continue;
+    const { text, attachments } = extractInboxTextAndAttachments(msg);
+    out.push({
+      id: typeof msg.id === 'string' && msg.id ? msg.id : `idx-${i}`,
+      index: i,
+      text,
+      preview: summarizeForBoard(text || `[${attachments.length} 个附件]`, 90),
+      attachmentCount: attachments.length,
+      attachments,
+    });
+  }
+  return out;
+}
+
+export function removeParentQueuedMessages(agent, messageIds = null) {
+  const inbox = agent?.inbox;
+  if (!inbox || !Array.isArray(inbox.nextTurn) || typeof inbox.splice !== 'function') return [];
+  const idSet = Array.isArray(messageIds) && messageIds.length > 0 ? new Set(messageIds) : null;
+  const current = inspectParentQueuedMessages(agent);
+  const selected = idSet ? current.filter((item) => idSet.has(item.id)) : current;
+  if (!selected.length) return [];
+
+  // Splice from highest index downward so indices stay stable
+  const byIndexDesc = [...selected].sort((a, b) => b.index - a.index);
+  for (const item of byIndexDesc) {
+    inbox.splice('next-turn', item.index, 1, []);
+  }
+  return selected;
+}
+
+export function createSubagentBatchTracker({ maxBatches = 40 } = {}) {
+  let seqCounter = 0;
+  const batches = [];
+  const childToBatch = new Map();
+
+  return {
+    createBatch({ parentId, direct = false, goal = false, wake = false, items = [], startedAt = Date.now() }) {
+      seqCounter += 1;
+      const batch = {
+        id: `B${seqCounter}`,
+        parentId,
+        direct: Boolean(direct),
+        goal: Boolean(goal),
+        wake: Boolean(wake),
+        startedAt,
+        finishedAt: null,
+        items: items.map((it) => ({
+          seq: it.seq ?? null,
+          childId: it.childId,
+          name: it.name ?? null,
+          title: it.title || '并行任务',
+          status: 'running',
+          stopReason: null,
+          summary: '',
+          output: '',
+          finishedAt: null,
+        })),
+      };
+      for (const it of batch.items) {
+        if (it.childId) childToBatch.set(it.childId, batch);
+      }
+      batches.push(batch);
+      if (batches.length > maxBatches) {
+        const dropped = batches.shift();
+        for (const it of dropped?.items ?? []) childToBatch.delete(it.childId);
+      }
+      return batch;
+    },
+    replaceChildId(oldChildId, newChildId, newName = null) {
+      const batch = childToBatch.get(oldChildId);
+      if (!batch) return null;
+      const item = batch.items.find((it) => it.childId === oldChildId);
+      if (!item) return null;
+      childToBatch.delete(oldChildId);
+      item.childId = newChildId;
+      if (newName) item.name = newName;
+      childToBatch.set(newChildId, batch);
+      return batch;
+    },
+    recordItemSettled(childId, { status = 'completed', stopReason = 'completed', summary = '', output = '', finishedAt = Date.now() } = {}) {
+      const batch = childToBatch.get(childId);
+      if (!batch || batch.finishedAt !== null) return null;
+      const item = batch.items.find((it) => it.childId === childId);
+      if (!item) return null;
+      item.status = status;
+      item.stopReason = stopReason;
+      item.summary = summary || summarizeForBoard(output, 160);
+      item.output = output || summary || '';
+      item.finishedAt = finishedAt;
+      if (batch.items.some((it) => it.status === 'running')) return null;
+      batch.finishedAt = finishedAt;
+      for (const it of batch.items) childToBatch.delete(it.childId);
+      return batch;
+    },
+    listForParent(parentId) {
+      return batches.filter((b) => b.parentId === parentId);
+    },
+  };
+}
+
+export function formatBatchSummaryCard(batch, { finishedAt = Date.now() } = {}) {
+  const items = Array.isArray(batch?.items) ? batch.items : [];
+  const total = items.length;
+  const okCount = items.filter((it) => it.status === 'completed').length;
+  const dur = formatDurationZh((batch?.finishedAt || finishedAt) - (Number(batch?.startedAt) || finishedAt));
+  const execLabel = `${batch?.direct ? 'DeepSeek 直接执行' : '指挥 Gemini'}${batch?.goal ? '｜Goal 跑到底' : ''}`;
+  const allOk = okCount === total && total > 0;
+  const header = `📦 批次并发已完成（${okCount}/${total} 成功｜总用时 ${dur}｜${execLabel}）`;
+  const lines = [header, '全部子代理结论已合并汇回主对话：'];
+
+  const perItemLimit = Math.max(400, Math.floor(3200 / Math.max(1, total)));
+  for (const it of items) {
+    const icon = it.status === 'completed' ? '✅' : it.status === 'aborted' ? '⚠️' : '❌';
+    const seqBadge = Number.isInteger(it.seq) && it.seq > 0 ? `#${it.seq}` : (it.name || String(it.childId || '').slice(0, 8));
+    lines.push('', `### ${icon} ${seqBadge} ${it.title}`);
+    const body = clipText(it.output || it.summary || '（无正文输出）', perItemLimit);
+    lines.push(body);
+  }
+  return {
+    kind: allOk ? 'success' : (okCount > 0 ? 'success' : 'error'),
+    text: lines.join('\n'),
+    okCount,
+    total,
+  };
 }
 
 function normalizeActivityStatus(activity, fallbackStatus) {
@@ -1721,7 +1946,7 @@ function resolveRootSessionId({ ctx, sessionId, deriveRunStore }) {
   return cur;
 }
 
-export async function listSessionSubagents({ ctx, parentId, deriveRunStore, signal } = {}) {
+export async function listSessionSubagents({ ctx, parentId, deriveRunStore, pendingFollowupQueues = null, signal } = {}) {
   if (typeof parentId !== 'string' || !parentId) return [];
   const rootId = resolveRootSessionId({ ctx, sessionId: parentId, deriveRunStore });
   const byId = new Map();
@@ -1827,6 +2052,40 @@ export async function listSessionSubagents({ ctx, parentId, deriveRunStore, sign
   } catch {}
 
   const items = [...byId.values()];
+  // Enrich each subagent with its live queued follow-up messages (inbox.nextTurn + pending tracker)
+  const agentsSvc = ctx?.get?.('agents');
+  for (const item of items) {
+    const previews = [];
+    const seenTexts = new Set();
+    try {
+      const liveChild = agentsSvc?.get?.(item.childId);
+      const childQueued = inspectParentQueuedMessages(liveChild);
+      for (const q of childQueued) {
+        if (q.preview && !seenTexts.has(q.preview)) {
+          seenTexts.add(q.preview);
+          previews.push(q.preview);
+        }
+      }
+      if (liveChild?.status === 'running') item.status = 'running';
+    } catch {}
+    if (pendingFollowupQueues && typeof pendingFollowupQueues.get === 'function') {
+      const trackedQ = pendingFollowupQueues.get(item.childId);
+      if (Array.isArray(trackedQ) && trackedQ.length > 0) {
+        // Items beyond the currently executing turn are queued waiting
+        const waiting = item.status === 'running' ? trackedQ.slice(1) : trackedQ;
+        for (const entry of waiting) {
+          const p = summarizeForBoard(entry?.prompt || '', 90);
+          if (p && !seenTexts.has(p)) {
+            seenTexts.add(p);
+            previews.push(p);
+          }
+        }
+      }
+    }
+    item.queuedCount = previews.length;
+    item.queuedPreviews = previews;
+  }
+
   items.sort((a, b) => {
     const runDiff = (b.status === 'running' ? 1 : 0) - (a.status === 'running' ? 1 : 0);
     if (runDiff !== 0) return runDiff;
