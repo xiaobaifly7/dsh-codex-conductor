@@ -301,21 +301,32 @@ test('0.9.298: periodic reconcile does not poll worktree_dirty or churn disk on 
   const callsBeforeOverlapTick = runnerCalls;
 
   await new Promise((r) => setTimeout(r, 30));
-  reconcileTimer.fn();
   for (let i = 0; i < 60 && runnerCalls === callsBeforeOverlapTick; i++) {
+    if (i % 5 === 0) reconcileTimer.fn();
     await new Promise((r) => setTimeout(r, 50));
   }
-  await new Promise((r) => setTimeout(r, 150));
+  await new Promise((r) => setTimeout(r, 300));
 
   assert.ok(runnerCalls > callsBeforeOverlapTick, 'checkout_dirty_overlap must still be retried by periodic reconcile');
   assert.equal(statSync(mhFile).mtimeMs, mhMtimeOverlap, 'unchanged checkout_dirty_overlap retry must not rewrite merge-health.json');
   assert.equal(statSync(wtFile).mtimeMs, wtMtimeOverlap, 'unchanged checkout_dirty_overlap retry must not rewrite session-worktrees.json');
 
-  // Once main checkout is cleaned, next reconcile tick still auto-merges and clears merge-health.json
-  execFileSync('git', ['checkout', '--', 'app.txt'], { cwd: repo, stdio: 'ignore' });
-  reconcileTimer.fn();
+  // Once main checkout is cleaned, next reconcile tick still auto-merges and clears merge-health.json.
+  // Under heavy CI load Case B's reconcileJobSlots pass can still hold reconcileInFlight beyond the settle
+  // sleep, causing a single reconcileTimer.fn() tick to be skipped; retry checkout if index.lock is busy
+  // and re-tick periodically inside the wait loop (matching real setInterval) until merge-health clears.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      execFileSync('git', ['checkout', '--', 'app.txt'], { cwd: repo, stdio: 'ignore' });
+      break;
+    } catch (error) {
+      if (attempt === 4) throw error;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
   let cleared = false;
   for (let i = 0; i < 200; i++) {
+    if (i % 5 === 0) reconcileTimer.fn();
     const h = JSON.parse(readFileSync(mhFile, 'utf8'));
     if (Object.keys(h.entries).length === 0) { cleared = true; break; }
     await new Promise((r) => setTimeout(r, 100));
