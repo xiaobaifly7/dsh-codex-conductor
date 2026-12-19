@@ -4943,8 +4943,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const ncJob = [...chain.ids].map(cid => byId.get(cid)).filter(j => j?.verification_status === 'needs_changes').at(-1);
           if (ncJob && ncJob.job_id !== id && !ownerDeferredIds(plan?.exec?.agent, [ncJob]).has(ncJob.job_id)) {
             extraReviewIds.push(ncJob.job_id);
-            notes.push(`注：${id} 当前状态为 ${latest.execution_status}（非 completed），对其记 codex_review 不能结案；` +
-              `若要放弃返工直接结案，请对原 needs_changes 任务 ${ncJob.job_id} 调 codex_review（accepted_deviations 或 verified），不要再对 ${id} 重复复核或原样重派。`);
+            const uncontinuable = isUncontinuableFailedJob(latest) && latest.error_kind !== 'model_refused';
+            notes.push(uncontinuable
+              ? `注：${id} 当前状态为 ${latest.execution_status}（报告${latest.report_status === 'invalid' ? '无效' : '缺失'}，不可直接续接，对其记 codex_review 也不能结案）；` +
+                `继续返工请对原 needs_changes 任务 ${ncJob.job_id} 调 codex_continue（插件会自动跳过失败轮 ${id}）；` +
+                `若要放弃返工直接结案，请对原 needs_changes 任务 ${ncJob.job_id} 调 codex_review（accepted_deviations 或 verified），不要再对 ${id} 重复复核或原样重派。`
+              : `注：${id} 当前状态为 ${latest.execution_status}（非 completed），对其记 codex_review 不能结案；` +
+                `若要放弃返工直接结案，请对原 needs_changes 任务 ${ncJob.job_id} 调 codex_review（accepted_deviations 或 verified），不要再对 ${id} 重复复核或原样重派。`);
           }
         }
         if (notes.length) refusal += `\n${notes.join('\n')}`;
@@ -8390,21 +8395,42 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           throw continuationError('补交已接手，请核对原单和补交记录，禁止反向重派。');
         }
         if (cfg.verifyPaused && source.context.verification_of) throw continuationError(VERIFY_PAUSED);
-        // 已有后续轮次时复用最新的那一轮。基础设施失败、没干活的轮次跳过（11-30 两次续接都返回了 usage limit 失败的子轮），
-        // 但它下面已有的轮次（例如 parent_job_id 指向它的 Gemini 接替单）照样复用，免得同一轮返工派两次。
+        // 已有后续轮次时复用最新的那一轮。基础设施失败或失败且无有效报告（非 executor_lost、非 model_refused）的子轮本身不可续接也不可结案，
+        // 若复用它会导致 codex_continue(parent) 返回死子轮、codex_continue(child) 又因缺报告被拒的死锁（2026-12-19 实测 27fe43 -> d6932f）。
+        // 跳过这类失败子轮时仍向下探查其下是否已有接替单（如 parent_job_id 指向它的 Gemini 接替单），免得同一轮返工派两次。
+        const skippableFailedChild = (job) =>
+          infraFailed(job) || (isUncontinuableFailedJob(job) && job?.error_kind !== 'model_refused');
         let successor;
-        for (let id = args.job_id, hops = 0; !successor && hops < 10; hops++) {
-          const children = await conductor.list({ owner, also_owners: aliases.predecessors(owner), parent_job: id, limit: 1 }, exec?.signal);
+        const probeQueue = [args.job_id];
+        const probed = new Set(probeQueue);
+        for (let hops = 0; !successor && probeQueue.length && hops < 10; hops++) {
+          const id = probeQueue.shift();
+          const children = await conductor.list({ owner, also_owners: aliases.predecessors(owner), parent_job: id, limit: 20 }, exec?.signal);
           if (!Array.isArray(children.jobs)) throw continuationError(`codex_continue: 无法核对已有续接：${errorText(children.error ?? children.status)}`);
-          if (!children.jobs.length) break;
-          if (plannerChild(children.jobs[0]) && ['failed', 'cancelled'].includes(children.jobs[0].status)) break;
-          if (infraFailed(children.jobs[0])) id = children.jobs[0].job_id;
-          else successor = children.jobs[0];
+          for (const child of children.jobs) {
+            if (plannerChild(child) && ['failed', 'cancelled'].includes(child.status)) continue;
+            if (skippableFailedChild(child)) {
+              if (child.job_id && !probed.has(child.job_id)) {
+                probed.add(child.job_id);
+                probeQueue.push(child.job_id);
+              }
+              continue;
+            }
+            successor = child;
+            break;
+          }
         }
         if (!successor && infraFailed(source)) {
           const parent = source.context?.continuation?.parent_job_id;
           throw continuationError(`codex_continue: ${source.job_id} 因 ${source.error_kind} 失败，执行端没跑命令也没改文件，这一轮不算返工，也不用核验。` +
             (parent ? `对上一轮 ${parent} 调 codex_continue 重新续接（插件会跳过这一轮）。` : '没有上一轮可续接，按原任务书重新 codex_run。'));
+        }
+        if (!successor && isUncontinuableFailedJob(source) && source.error_kind !== 'model_refused') {
+          const parent = source.context?.continuation?.parent_job_id;
+          if (parent) {
+            throw continuationError(`codex_continue: ${source.job_id} 因 ${source.error_kind ?? 'failed'} 失败且报告${source.report_status === 'invalid' ? '无效' : '缺失'}（不可直接续接）。` +
+              `对上一轮 ${parent} 调 codex_continue 重新续接（插件会自动跳过失败轮 ${source.job_id}）。`);
+          }
         }
         if (successor) {
           const child = withReport(await conductor.waitJob(successor.job_id, 0));
