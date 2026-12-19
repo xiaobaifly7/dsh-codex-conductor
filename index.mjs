@@ -4974,16 +4974,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           if (!latest || latest.execution_status === 'completed') continue;
           const root = chainRoot(latest, rounds);
           const chain = roundChain(root, rounds);
-          const ncJob = [...chain.ids].map(cid => byId.get(cid)).filter(j => j?.verification_status === 'needs_changes').at(-1);
+          const ncJobs = [...chain.ids].map(cid => byId.get(cid)).filter(j => j?.verification_status === 'needs_changes');
+          const ncJob = ncJobs.filter(j => (j.execution_status ?? j.status) === 'completed').at(-1)
+            ?? ncJobs.filter(j => !isUncontinuableFailedJob(j)).at(-1)
+            ?? ncJobs.at(-1);
           if (ncJob && ncJob.job_id !== id && !ownerDeferredIds(plan?.exec?.agent, [ncJob]).has(ncJob.job_id)) {
             extraReviewIds.push(ncJob.job_id);
             const uncontinuable = isUncontinuableFailedJob(latest) && latest.error_kind !== 'model_refused';
+            const runningTail = (latest.execution_status ?? latest.status) === 'running';
             notes.push(uncontinuable
               ? `注：${id} 当前状态为 ${latest.execution_status}（报告${latest.report_status === 'invalid' ? '无效' : '缺失'}，不可直接续接，对其记 codex_review 也不能结案）；` +
                 `继续返工请对原 needs_changes 任务 ${ncJob.job_id} 调 codex_continue（插件会自动跳过失败轮 ${id}）；` +
                 `若要放弃返工直接结案，请对原 needs_changes 任务 ${ncJob.job_id} 调 codex_review（accepted_deviations 或 verified），不要再对 ${id} 重复复核或原样重派。`
               : `注：${id} 当前状态为 ${latest.execution_status}（非 completed），对其记 codex_review 不能结案；` +
-                `若要放弃返工直接结案，请对原 needs_changes 任务 ${ncJob.job_id} 调 codex_review（accepted_deviations 或 verified），不要再对 ${id} 重复复核或原样重派。`);
+                `若要放弃返工直接结案，请${runningTail ? `先用 codex_cancel 取消正在运行的返工轮 ${id}，再` : ''}对原 needs_changes 任务 ${ncJob.job_id} 调 codex_review（accepted_deviations 或 verified），不要再对 ${id} 重复复核或原样重派。`);
           }
         }
         if (notes.length) refusal += `\n${notes.join('\n')}`;

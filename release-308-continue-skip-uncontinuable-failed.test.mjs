@@ -239,3 +239,44 @@ test('closeoutRefusal on codex_run directs continuation to original needs_change
     },
   );
 });
+
+test('closeoutRefusal note targets completed needs_changes parent instead of an uncontinuable failed sibling marked needs_changes', async (t) => {
+  const parent = makeParentJob();
+  const failedSibling = makeFailedChild(parent, {
+    verification_status: 'needs_changes',
+    verification: { status: 'needs_changes', time: parent.started_at + 70 },
+  });
+  const cancelledRetry = {
+    ...makeFailedChild(parent),
+    job_id: 'RETRY-CANCEL',
+    status: 'cancelled',
+    execution_status: 'cancelled',
+    report_status: 'missing',
+    error_kind: undefined,
+    started_at: parent.started_at + 80,
+    finished_at: parent.started_at + 90,
+  };
+  const h = makeHarness(t, {
+    jobsById: {
+      [parent.job_id]: parent,
+      [failedSibling.job_id]: failedSibling,
+      [cancelledRetry.job_id]: cancelledRetry,
+    },
+    allJobs: [parent, failedSibling, cancelledRetry],
+  });
+  await assert.rejects(
+    h.tools.get('codex_run').execute({
+      task: '执行一项新的独立排查任务并输出报告',
+      acceptance: ['输出完整排查报告'],
+      cwd: '/work/proj',
+      write: false,
+      wait_seconds: 0,
+    }, h.exec),
+    (err) => {
+      assert.match(err.message, /RETRY-CANCEL 当前状态为 cancelled（非 completed）/);
+      assert.match(err.message, /若要放弃返工直接结案，请对原 needs_changes 任务 PARENT-1 调 codex_review/);
+      assert.doesNotMatch(err.message, /请对原 needs_changes 任务 CHILD-FAIL 调 codex_review/);
+      return true;
+    },
+  );
+});
