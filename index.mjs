@@ -87,24 +87,29 @@ const {
 const {
   askSubagentFollowup,
   createDeriveRunStore,
+  createSubagentBatchTracker,
   deriveSession,
   deriveSubagent,
   extractSessionLastError,
   extractTerminalOutputText,
+  formatBatchSummaryCard,
   formatDeriveCommandResult,
   formatDeriveStatusBoard,
   formatSubagentCompletionCard,
   formatSubagentTranscriptCard,
+  inspectParentQueuedMessages,
   isContextLengthFailure,
   isDeriveStatusQuery,
   listSessionSubagents,
   mergeSessionIntoParent,
+  parseBatchTasks,
   parseDeriveCommandInput,
   parseDeriveSubcommand,
   parsePlainDeriveMessage,
   parsePlainDeriveTrigger,
   plainDerivePurpose,
   readSubagentTranscript,
+  removeParentQueuedMessages,
   resolveSubagentTarget,
   steerDeriveSession,
 } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
@@ -15747,6 +15752,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     sessionSubagents: ({ sessionId, signal }) => handlePanelSessionSubagents({ sessionId, signal }),
     subagentTranscript: ({ sessionId, childId, signal }) => handlePanelSubagentTranscript({ sessionId, childId, signal }),
     subagentAsk: ({ sessionId, childId, prompt, signal }) => handlePanelSubagentAsk({ sessionId, childId, prompt, signal }),
+    subagentBatch: (params) => handlePanelSubagentBatch(params),
+    subagentDrain: (params) => handlePanelSubagentDrain(params),
     answerHandover: async (id, accept) => {
       const value = autoHandover.answer(id, accept);
       // 会话此刻正停着（没有回合在跑）就不等下一个回合边界，马上按自动交接的流程走。
@@ -16049,14 +16056,43 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   if (store.deriveRunStore) delete store.deriveRunStore;
   const deriveRunData = store.deriveRunsData ??= { runs: [] };
   const deriveRunStore = createDeriveRunStore(stateDirectory, { sharedState: stateDirectory ? null : deriveRunData });
-  const pendingFollowupSubs = store.pendingFollowupSubs ??= new Map();
+  const pendingFollowupQueues = store.pendingFollowupQueues ??= new Map();
+  // 兼容旧版单条 pendingFollowupSubs 迁移（如有）
+  if (store.pendingFollowupSubs instanceof Map && store.pendingFollowupSubs.size > 0) {
+    for (const [cid, item] of store.pendingFollowupSubs.entries()) {
+      const q = pendingFollowupQueues.get(cid) ?? [];
+      q.push(item);
+      pendingFollowupQueues.set(cid, q);
+    }
+    store.pendingFollowupSubs.clear();
+  }
+  const subagentBatchTracker = createSubagentBatchTracker();
+
+  function resolveParentAgentForSubagents(sessionId) {
+    const directAgent = ctx.get?.('agents')?.get?.(sessionId) ?? null;
+    const parentIdFromStore = deriveRunStore.parentOfChild?.(sessionId);
+    const parentIdFromHeader = directAgent?.session?.header?.parentSession;
+    const rootId = parentIdFromStore || parentIdFromHeader || sessionId;
+    const rootAgent = ctx.get?.('agents')?.get?.(rootId) ?? directAgent;
+    return { rootId, rootAgent };
+  }
 
   async function handlePanelSessionSubagents({ sessionId, signal }) {
-    const subagents = await listSessionSubagents({ ctx, parentId: sessionId, deriveRunStore, signal });
-    return { sessionId, subagents };
+    const { rootId, rootAgent } = resolveParentAgentForSubagents(sessionId);
+    const subagents = await listSessionSubagents({
+      ctx,
+      parentId: rootId,
+      deriveRunStore,
+      pendingFollowupQueues,
+      signal,
+    });
+    const parentQueue = inspectParentQueuedMessages(rootAgent).map(({ id, text, preview, attachmentCount }) => ({
+      id, text, preview, attachmentCount,
+    }));
+    return { sessionId: rootId, subagents, parentQueue };
   }
   async function handlePanelSubagentTranscript({ sessionId, childId, signal }) {
-    const subagents = await listSessionSubagents({ ctx, parentId: sessionId, deriveRunStore, signal });
+    const subagents = await listSessionSubagents({ ctx, parentId: sessionId, deriveRunStore, pendingFollowupQueues, signal });
     const target = subagents.find((s) => s.childId === childId);
     if (!target) {
       throw Object.assign(new Error('找不到属于当前会话的该子代理，请刷新列表后重试。'), { status: 404 });
@@ -16080,36 +16116,189 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       title: targetSubagent.title ?? targetSubagent.name ?? '子代理追问',
       direct: Boolean(targetSubagent.direct),
     });
-    pendingFollowupSubs.set(targetSubagent.childId, {
+    const queue = pendingFollowupQueues.get(targetSubagent.childId) ?? [];
+    queue.push({
       parentId,
       parentAgent,
       run,
       prompt,
       startedAt: run.startedAt,
     });
-    return { ...res, run };
+    pendingFollowupQueues.set(targetSubagent.childId, queue);
+    return { ...res, run, queuePosition: queue.length };
   }
   async function handlePanelSubagentAsk({ sessionId, childId, prompt, signal }) {
-    const subagents = await listSessionSubagents({ ctx, parentId: sessionId, deriveRunStore, signal });
+    const { rootId, rootAgent } = resolveParentAgentForSubagents(sessionId);
+    const subagents = await listSessionSubagents({ ctx, parentId: rootId, deriveRunStore, pendingFollowupQueues, signal });
     const target = subagents.find((s) => s.childId === childId);
     if (!target) {
       throw Object.assign(new Error('找不到属于当前会话的该子代理，请刷新列表后重试。'), { status: 404 });
     }
-    const parentAgent = ctx.get?.('agents')?.get?.(sessionId) ?? null;
-    const res = await startTrackedSubagentFollowup({ parentId: sessionId, parentAgent, targetSubagent: target, prompt, signal });
+    const res = await startTrackedSubagentFollowup({ parentId: rootId, parentAgent: rootAgent, targetSubagent: target, prompt, signal });
     if (res.status !== 'ok') {
       throw Object.assign(new Error(res.error || '发送追问失败，请稍后重试。'), { status: 400 });
     }
-    return { ok: true, sessionId, childId, name: res.name, seq: res.run?.seq ?? res.seq ?? null, status: 'running' };
+    return {
+      ok: true,
+      sessionId: rootId,
+      childId,
+      name: res.name,
+      seq: res.run?.seq ?? res.seq ?? null,
+      status: 'running',
+      queuePosition: res.queuePosition ?? 1,
+    };
   }
 
-  // 监听追问子代理的回合结束事件，自动更新状态板并向主对话弹出追问结果卡片。
+  async function launchSubagentBatch({
+    parentAgent,
+    parentId,
+    tasks,
+    direct = true,
+    goal = false,
+    wake = false,
+    provider = 'fork',
+    forceFork = false,
+    attachmentsByIndex = null,
+    signal,
+  }) {
+    const launched = [];
+    const failed = [];
+    for (let i = 0; i < tasks.length; i++) {
+      const taskText = String(tasks[i] ?? '').trim();
+      if (!taskText) continue;
+      const attachments = Array.isArray(attachmentsByIndex?.[i]) ? attachmentsByIndex[i] : [];
+      try {
+        const res = await runDirectDerive({
+          agent: parentAgent,
+          from: parentId,
+          parsed: {
+            target: 'subagent',
+            mode: 'full',
+            provider,
+            forceFork,
+            direct,
+            goal,
+            task: taskText,
+            quote: null,
+          },
+          attachments,
+          via: 'command',
+          signal,
+        });
+        if (res?.status === 'ok' && res.kind === 'subagent' && res.subagent_id) {
+          launched.push({
+            seq: res.seq ?? null,
+            childId: res.subagent_id,
+            name: res.subagent_name ?? null,
+            title: res.title ?? plainDerivePurpose(taskText),
+            task: taskText,
+          });
+        } else {
+          failed.push({ task: taskText, error: res?.error || '启动失败' });
+        }
+      } catch (error) {
+        failed.push({ task: taskText, error: errorText(error) });
+      }
+    }
+    let batch = null;
+    if (launched.length >= 2 || (launched.length === 1 && wake)) {
+      batch = subagentBatchTracker.createBatch({
+        parentId,
+        direct,
+        goal,
+        wake,
+        items: launched,
+      });
+    }
+    return { launched, failed, batch };
+  }
+
+  async function handlePanelSubagentBatch({ sessionId, tasks, direct, goal = false, wake = false, signal }) {
+    const { rootId, rootAgent } = resolveParentAgentForSubagents(sessionId);
+    if (!rootAgent) {
+      throw Object.assign(new Error('当前主会话不在线，无法启动批量并发子代理，请先打开主对话后重试。'), { status: 409 });
+    }
+    const effectiveDirect = typeof direct === 'boolean' ? direct : true;
+    const { launched, failed, batch } = await launchSubagentBatch({
+      parentAgent: rootAgent,
+      parentId: rootId,
+      tasks,
+      direct: effectiveDirect,
+      goal: Boolean(goal),
+      wake: Boolean(wake),
+      signal,
+    });
+    if (!launched.length) {
+      throw Object.assign(new Error(`未能启动任何子代理：${failed[0]?.error || '未知错误'}`), { status: 500 });
+    }
+    return {
+      ok: true,
+      sessionId: rootId,
+      batchId: batch?.id ?? null,
+      launched: launched.length,
+      failed: failed.length,
+      items: launched,
+      direct: effectiveDirect,
+      wake: Boolean(wake),
+    };
+  }
+
+  async function handlePanelSubagentDrain({ sessionId, messageIds = null, direct, goal = false, wake = false, signal }) {
+    const { rootId, rootAgent } = resolveParentAgentForSubagents(sessionId);
+    if (!rootAgent) {
+      throw Object.assign(new Error('当前主会话不在线，无法读取主对话排队消息。'), { status: 409 });
+    }
+    const removed = removeParentQueuedMessages(rootAgent, messageIds);
+    if (!removed.length) {
+      throw Object.assign(new Error('主对话当前没有可转派的排队消息。'), { status: 404 });
+    }
+    const effectiveDirect = typeof direct === 'boolean' ? direct : true;
+    const tasks = removed.map((m) => m.text || '请结合附带附件完成处理');
+    const attachmentsByIndex = removed.map((m) => m.attachments ?? []);
+    const { launched, failed, batch } = await launchSubagentBatch({
+      parentAgent: rootAgent,
+      parentId: rootId,
+      tasks,
+      direct: effectiveDirect,
+      goal: Boolean(goal),
+      wake: Boolean(wake),
+      attachmentsByIndex,
+      signal,
+    });
+    if (!launched.length) {
+      throw Object.assign(new Error(`转派队列失败：${failed[0]?.error || '未知错误'}`), { status: 500 });
+    }
+    const seqText = launched.map((it) => (it.seq ? `#${it.seq}` : it.name)).filter(Boolean).join('、');
+    appendCommandCard(rootAgent, {
+      name: effectiveDirect ? 'ds' : 'derive',
+      args: `队列转并发 (${launched.length} 条)`,
+      kind: 'success',
+      text: [
+        `⚡ 已将主对话排队中的 ${launched.length} 条任务转为并行子代理同时执行（${seqText}）：`,
+        ...launched.map((it) => `- ${it.seq ? `#${it.seq}` : (it.name || it.childId.slice(0, 8))} 《${it.title}》`),
+        wake ? '全部完成后将自动汇总并唤醒主对话继续收口。' : '全部完成后将自动弹出批次总汇总卡片并合并回主对话。',
+      ].join('\n'),
+    });
+    return {
+      ok: true,
+      sessionId: rootId,
+      batchId: batch?.id ?? null,
+      drained: launched.length,
+      failed: failed.length,
+      items: launched,
+      direct: effectiveDirect,
+      wake: Boolean(wake),
+    };
+  }
+
+  // 监听追问子代理的回合结束事件（支持每个子代理 FIFO 多条连续排队），逐条弹结果卡片并在队列清空时标为已完成。
   ctx.on?.('session/event', (session, event) => {
     if (event?.type !== 'turn/end') return;
     const cid = session?.id ?? session?.header?.id;
-    if (!cid || !pendingFollowupSubs.has(cid)) return;
-    const tracked = pendingFollowupSubs.get(cid);
-    pendingFollowupSubs.delete(cid);
+    const queue = cid ? pendingFollowupQueues.get(cid) : null;
+    if (!Array.isArray(queue) || queue.length === 0) return;
+    const tracked = queue.shift();
+    if (queue.length === 0) pendingFollowupQueues.delete(cid);
     const stopReason = String(event?.data?.reason?.kind ?? 'completed');
     const errMsg = event?.data?.reason?.error?.message || event?.data?.reason?.reason || '';
     void (async () => {
@@ -16125,19 +16314,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         output: lastText ? [{ type: 'text', text: lastText }] : [],
         diagnostic: stopReason !== 'completed' ? (errMsg || await readChildErrorDiagnostic(cid)) : '',
       }, { finishedAt });
+      const liveChild = ctx.get?.('agents')?.get?.(cid);
+      const stillQueued = (pendingFollowupQueues.get(cid)?.length ?? 0) > 0
+        || inspectParentQueuedMessages(liveChild).length > 0;
       deriveRunStore.recordSettled(tracked.parentId, cid, {
-        status: card.status,
-        stopReason: card.stopReason,
-        finishedAt,
+        status: stillQueued ? 'running' : card.status,
+        stopReason: stillQueued ? null : card.stopReason,
+        finishedAt: stillQueued ? null : finishedAt,
         summary: card.summary,
       });
       const liveParent = ctx.get?.('agents')?.get?.(tracked.parentId) ?? tracked.parentAgent;
       if (liveParent) {
+        const remainNote = stillQueued ? `\n（该子代理队列中还有后续任务，正在继续自动执行…）` : '';
         appendCommandCard(liveParent, {
           name: tracked.run?.direct ? 'ds' : 'derive',
           args: `追问 #${tracked.run?.seq ?? ''} ${tracked.run?.title ?? ''}`.trim(),
           kind: card.kind,
-          text: card.text,
+          text: `${card.text}${remainNote}`,
         });
       }
     })().catch((error) => ctx.logger?.warn?.(`[codex-conductor] 处理子代理追问结算失败：${errorText(error)}`));
@@ -16260,6 +16453,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           name: retryRes.subagent_name ?? null,
           provider: 'spawn',
         });
+        subagentBatchTracker.replaceChildId(oldChildId, retryRes.subagent_id, retryRes.subagent_name ?? null);
         run.childId = retryRes.subagent_id;
         run.provider = 'spawn';
         if (retryRes.subagent_name) run.name = retryRes.subagent_name;
@@ -16302,6 +16496,35 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       kind: card.kind,
       text: card.text,
     });
+    const completedBatch = subagentBatchTracker.recordItemSettled(run.childId, {
+      status: card.status,
+      stopReason: card.stopReason,
+      summary: card.summary,
+      output: extractTerminalOutputText(effectiveTerminal),
+      finishedAt,
+    });
+    if (completedBatch) {
+      const batchCard = formatBatchSummaryCard(completedBatch, { finishedAt });
+      const liveParent = (completedBatch.parentId && ctx.get?.('agents')?.get?.(completedBatch.parentId)) ?? parentAgent;
+      appendCommandCard(liveParent, {
+        name: completedBatch.direct ? 'ds' : 'derive',
+        args: `批次 ${completedBatch.id} 汇总`,
+        kind: batchCard.kind,
+        text: batchCard.text,
+      });
+      if (completedBatch.wake && liveParent && typeof liveParent.followup === 'function') {
+        try {
+          liveParent.followup({
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: `[codex-conductor] 批次并发 ${completedBatch.id} 已全部完成并汇总如下，请综合全部子代理结论继续推进：\n\n${batchCard.text}` }],
+            source: { kind: 'codex-conductor', form: 'notice', summary: `批次并发 ${completedBatch.id} 全部完成` },
+          });
+        } catch (error) {
+          ctx.logger?.warn?.(`[codex-conductor] 自动唤醒主对话汇总批次 ${completedBatch.id} 失败：${errorText(error)}`);
+        }
+      }
+    }
     ctx.logger?.info?.(`[codex-conductor] 会话 ${run.parentId} 并行分身 #${run.seq}（${run.childId}，${run.direct ? 'direct' : 'conductor'}）已结束：${card.stopReason}`);
   }
   async function runDirectDerive({ agent, from, parsed, attachments = [], via = 'command', signal }) {
@@ -16569,13 +16792,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const subcmd = parseDeriveSubcommand(trimmed);
     if (subcmd?.action === 'list') {
       const list = typeof from === 'string' && from
-        ? await listSessionSubagents({ ctx, parentId: from, deriveRunStore, signal: invocation?.signal })
+        ? await listSessionSubagents({ ctx, parentId: from, deriveRunStore, pendingFollowupQueues, signal: invocation?.signal })
         : [];
       return { kind: 'success', text: formatDeriveStatusBoard(list, { parentDirect: typeof from === 'string' && from ? directMode(from) : false }) };
     }
     if (subcmd?.action === 'show') {
       if (typeof from !== 'string' || !from) return { kind: 'error', text: '当前会话不可用，无法查看子代理记录。' };
-      const list = await listSessionSubagents({ ctx, parentId: from, deriveRunStore, signal: invocation?.signal });
+      const list = await listSessionSubagents({ ctx, parentId: from, deriveRunStore, pendingFollowupQueues, signal: invocation?.signal });
       if (!list.length) {
         return { kind: 'success', text: '当前对话还没有子代理记录。发送 /ds <任务> 可启动并行子代理。' };
       }
@@ -16591,7 +16814,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (!subcmd.target || !subcmd.prompt) {
         return { kind: 'error', text: `用法：${cmdLabel} ask <编号或子代理名> <追问内容>（例如：${cmdLabel} ask 16 再核对一下端口）` };
       }
-      const list = await listSessionSubagents({ ctx, parentId: from, deriveRunStore, signal: invocation?.signal });
+      const list = await listSessionSubagents({ ctx, parentId: from, deriveRunStore, pendingFollowupQueues, signal: invocation?.signal });
       const target = resolveSubagentTarget(list, subcmd.target);
       if (!target) {
         return { kind: 'error', text: `找不到编号或名称为「${subcmd.target}」的子代理。请先发送 ${cmdLabel} list 查看所有可用编号。` };
@@ -16611,18 +16834,120 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const label = Number.isInteger(res.run?.seq) && res.run.seq > 0
         ? `#${res.run.seq}${target.name ? ` (${target.name})` : ''}`
         : (target.name || target.childId.slice(0, 8));
+      const queuedNote = (res.queuePosition ?? 1) > 1
+        ? `已加入该子代理的专属队列（当前排第 ${res.queuePosition} 位），上一步完成后自动按顺序执行并汇回主对话。`
+        : '子代理正在保留原上下文继续执行；跑完后会在主对话直接弹出结果卡片。';
       return {
         kind: 'success',
         text: [
           `已向子代理 ${label} 发送追问：${target.title}`,
           `追问内容：${subcmd.prompt}`,
-          '子代理正在保留原上下文继续执行；跑完后会在主对话直接弹出结果卡片。',
+          queuedNote,
+        ].join('\n'),
+      };
+    }
+    if (subcmd?.action === 'batch') {
+      if (typeof from !== 'string' || !from) return { kind: 'error', text: '当前会话不可用，无法启动批量并发。' };
+      const successor = await handoverBlocker(ctx, aliases, from, handoverDeps);
+      if (successor) {
+        return { kind: 'error', text: `本会话已交接给会话 ${successor}，是只读旧会话，请到会话 ${successor} 里使用 ${cmdLabel}。` };
+      }
+      const batchParsed = parseBatchTasks(subcmd.body);
+      if (!batchParsed.tasks.length) {
+        return {
+          kind: 'error',
+          text: [
+            `用法：${cmdLabel} batch [--wake] [--goal]`,
+            '1. 第一个任务',
+            '2. 第二个任务',
+            '（也可以单行用分号分隔：/ds batch 任务A；任务B；加 --wake 全部跑完自动唤醒主对话）',
+          ].join('\n'),
+        };
+      }
+      const effectiveDirect = typeof batchParsed.direct === 'boolean'
+        ? batchParsed.direct
+        : (typeof defaultDirect === 'boolean' ? defaultDirect : directMode(from));
+      const { launched, failed, batch } = await launchSubagentBatch({
+        parentAgent: agent,
+        parentId: from,
+        tasks: batchParsed.tasks,
+        direct: effectiveDirect,
+        goal: batchParsed.goal,
+        wake: batchParsed.wake,
+        provider: batchParsed.provider ?? 'fork',
+        forceFork: batchParsed.forceFork,
+        signal: invocation?.signal,
+      });
+      if (!launched.length) {
+        return { kind: 'error', text: `批量并发启动失败：${failed[0]?.error || '未知错误'}` };
+      }
+      const execLabel = `${effectiveDirect ? 'DeepSeek 直接执行' : '指挥 Gemini'}${batchParsed.goal ? '｜Goal 跑到底' : ''}`;
+      return {
+        kind: 'success',
+        text: [
+          `⚡ 已同时拉起 ${launched.length} 个并行子代理${batch ? `（批次 ${batch.id}｜${execLabel}）` : `（${execLabel}）`}：`,
+          ...launched.map((it) => `- ${it.seq ? `#${it.seq}` : (it.name || it.childId.slice(0, 8))} 《${it.title}》`),
+          ...(failed.length ? [`⚠️ 有 ${failed.length} 条启动失败：${failed.map((f) => f.error).join('；')}`] : []),
+          batchParsed.wake
+            ? '全部跑完后将自动生成批次总汇总卡片，并自动唤醒主对话综合收口。'
+            : '全部跑完后将自动生成批次总汇总卡片并合并汇回主对话。',
+        ].join('\n'),
+      };
+    }
+    if (subcmd?.action === 'queue') {
+      const queued = inspectParentQueuedMessages(agent);
+      if (!queued.length) {
+        return { kind: 'success', text: '主对话当前没有排队的待执行消息。' };
+      }
+      return {
+        kind: 'success',
+        text: [
+          `主对话当前有 ${queued.length} 条正在串行排队的消息：`,
+          ...queued.map((q, idx) => `${idx + 1}. ${q.preview}${q.attachmentCount > 0 ? `（含 ${q.attachmentCount} 个附件）` : ''}`),
+          `发送 ${cmdLabel} drain（加 --wake 跑完自动唤醒主对话）即可把这 ${queued.length} 条一键转为并行子代理同时执行。`,
+        ].join('\n'),
+      };
+    }
+    if (subcmd?.action === 'drain') {
+      if (typeof from !== 'string' || !from) return { kind: 'error', text: '当前会话不可用，无法转派队列。' };
+      const successor = await handoverBlocker(ctx, aliases, from, handoverDeps);
+      if (successor) {
+        return { kind: 'error', text: `本会话已交接给会话 ${successor}，是只读旧会话，请到会话 ${successor} 里使用 ${cmdLabel}。` };
+      }
+      const removed = removeParentQueuedMessages(agent, null);
+      if (!removed.length) {
+        return { kind: 'success', text: '主对话当前没有正在排队的消息可转派。' };
+      }
+      const effectiveDirect = typeof subcmd.direct === 'boolean'
+        ? subcmd.direct
+        : (typeof defaultDirect === 'boolean' ? defaultDirect : directMode(from));
+      const { launched, failed, batch } = await launchSubagentBatch({
+        parentAgent: agent,
+        parentId: from,
+        tasks: removed.map((m) => m.text || '请结合附带附件完成处理'),
+        direct: effectiveDirect,
+        goal: subcmd.goal,
+        wake: subcmd.wake,
+        attachmentsByIndex: removed.map((m) => m.attachments ?? []),
+        signal: invocation?.signal,
+      });
+      if (!launched.length) {
+        return { kind: 'error', text: `主对话队列转并发失败：${failed[0]?.error || '未知错误'}` };
+      }
+      return {
+        kind: 'success',
+        text: [
+          `⚡ 已将主对话排队中的 ${launched.length} 条任务全部转为并行子代理同时开跑${batch ? `（批次 ${batch.id}）` : ''}：`,
+          ...launched.map((it) => `- ${it.seq ? `#${it.seq}` : (it.name || it.childId.slice(0, 8))} 《${it.title}》`),
+          subcmd.wake
+            ? '全部跑完后将自动汇总合并回主对话，并唤醒主对话继续处理。'
+            : '全部跑完后将自动弹出批次总汇总卡片并合并回主对话。',
         ].join('\n'),
       };
     }
     if (!trimmed) {
       const list = typeof from === 'string' && from
-        ? await listSessionSubagents({ ctx, parentId: from, deriveRunStore, signal: invocation?.signal })
+        ? await listSessionSubagents({ ctx, parentId: from, deriveRunStore, pendingFollowupQueues, signal: invocation?.signal })
         : [];
       if (list.length > 0) {
         return { kind: 'success', text: formatDeriveStatusBoard(list, { parentDirect: directMode(from) }) };
