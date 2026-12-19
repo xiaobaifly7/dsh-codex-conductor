@@ -19,7 +19,8 @@ DeepSeek Harness（DSH）插件：DSH 里的 agent 负责规划和验收，编�
   - **完成结果卡片**：子代理一结束，插件立刻往主对话追加原生 `command/run` + `command/done` 卡片，直接在手机/平板主对话流里展示用时与完整结论（不打断主对话运行），同时宿主自动把结论汇入主对话历史（`subagent-settled`）。
   - **一键状态板**：发送不带参数的 `/derive`（已有记录时）或 `/derive list` / `/ds list`，直接在聊天页列出所有并行分身的进行中/已完成状态与结论摘要。
 - **可选模式**：
-  - `--fresh`（或 `-f`）：挂轻装 `spawn` 可续接子代理（不背主对话长历史、附原文入口按需检索，跑完同样弹结果卡片并自动汇回主对话）。
+  - **大对话自动轻装防超限**：默认小中对话走 `fork` 继承完整上下文；当主对话体量过大（事件 ≥ 1800、原文 ≥ 120 万字或曾命中上下文超限）时，自动预判直走轻装 `spawn`（附主对话近期 12 轮摘要 + 原文入口），不再先撞 `context_length_exceeded` 误触发宿主失败弹窗。需要强制继承完整历史可加 `--fork`。
+  - `--fresh`（或 `-f`）：显式挂轻装 `spawn` 可续接子代理（不背主对话长历史、附近期摘要与原文入口按需检索，跑完同样弹结果卡片并自动汇回主对话）。
   - `--ask`（或 `-q`、`问：`）：轻量只读核查/问答模式（独立会话下不继承原对话待办清单）。
   - `--new`（或 `--session`）：显式新建独立顶级对话（适合长期独立主线）。
 - **支持图片 / 文件附件、引用内容与口语标题清洗**：`/derive` 与 `/ds` 均原生接受图片/文件并转交子代理或新对话；先引用原对话消息再发也会把引用正文带入；自动剥离“我想知道一个问题，就是说呃…”等口语开场白后再取前 18 字标题。
@@ -789,7 +790,7 @@ Run `/derive <task or question>`, `/ds <task or question>`, or `/ds-goal <object
   - **`/ds <task>`** pre-enables `directMode` before `startActivation` (zero race) so DeepSeek handles the parallel subagent directly with its own tools instead of delegating to Gemini (pass `--goal` / `跑到底：` to arm Goal mode too; pass `--conductor` / `--gemini` to opt back in).
   - **`/ds-goal <objective>`** (also `/conductor goal <objective>`): enables `directMode` and arms a native DSH Goal on the current conversation in one command (editing/resuming cleanly if a goal already exists; supports attachments and `status|pause|resume|clear`).
 - **In-chat mobile/tablet visibility**: numbered launch cards (`#1`, `#2`, ...), immediate in-chat `command/run` + `command/done` completion cards showing duration and final output as soon as a subagent settles (while the host also delivers `subagent-settled` into parent history), and a live status board via `/derive list`, `/ds list`, or empty `/derive` when runs exist.
-- **Modes**: `--fresh` / `-f` starts a lightweight `spawn` subagent (with parent transcript entry); `--ask` / `-q` / `问：` marks a lightweight read-only Q&A; `--new` / `--session` explicitly creates an independent top-level session.
+- **Modes**: auto pre-flight routing switches oversized parents (≥ 1800 events, ≥ 1.2M raw chars, or prior `context_length_exceeded` overflow) directly to lightweight `spawn` with a 12-turn recent parent digest + transcript entry (pass `--fork` to force `fork`); `--fresh` / `-f` explicitly requests `spawn`; `--ask` / `-q` / `问：` marks a lightweight read-only Q&A; `--new` / `--session` explicitly creates an independent top-level session.
 - **Attachments, quotes & cleaner titles**: forwards image/file attachments and leading Markdown quotes (`> ...`), and strips spoken filler prefixes before building the 18-character label.
 - **`/merge <sessionId> [--wake] [--all] [note]`** (fallback `/codex-merge`): mechanically extracts incremental turns, touched files, and assistant conclusions from another session and merges them back into the current parent without calling a model.
 
