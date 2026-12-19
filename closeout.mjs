@@ -65,17 +65,38 @@ function decisionNumber(text) {
 const jobNumber = /^(?:J\d+|\d{8}-\d{6}-[\w-]+)$/u;
 const normalizeDecisionTitle = (s) => String(s ?? '').replace(/[\s·•・‧\-—–]+/gu, '');
 const stripDecisionBrackets = (s) => s.replace(/^(?:「([^」]+)」|“([^”]+)”|"([^"]+)"|【([^】]+)】|《([^》]+)》)$/u, '$1$2$3$4$5');
+const splitDecisionKeywords = (s) => {
+  const parts = String(s ?? '').match(/[a-z0-9_/.:-]+|[\p{Script=Han}]+/giu) ?? [];
+  return parts.map(p => p.replace(/^[_/.:-]+|[_/.:-]+$/gu, '').toLowerCase()).filter(Boolean);
+};
 const decisionTargetInPool = (clean, token, candidates) => {
-  const rawMatches = candidates.filter(job => [job.title, job.context?.title, job.context?.task].some(text =>
-    nonempty(text) && (text.trim() === clean || (token.length >= 2 && text.replace(/\s+/g, '').includes(token)))));
+  const textsOf = (job) => [job.title, job.context?.title, job.context?.task].filter(nonempty);
+  const rawMatches = candidates.filter(job => textsOf(job).some(text =>
+    text.trim() === clean || (token.length >= 2 && text.replace(/\s+/g, '').includes(token))));
   if (rawMatches.length === 1) return rawMatches[0].job_id;
   if (rawMatches.length > 1) return;
-  // 标题含中点/连字符/空格差异时（例如省略 “·” 写“槽位收尾 _j/10”），仅在去装饰分隔符后唯一命中一个候选任务时匹配。
+  // 标题含中点/连字符/空格或 ASCII 大小写差异时（例如省略 “·” 写“槽位收尾 _j/10”或小写写“whonix”），仅在唯一命中一个候选任务时匹配。
   const normToken = normalizeDecisionTitle(token);
   if (normToken.length < 2) return;
-  const normMatches = candidates.filter(job => [job.title, job.context?.title, job.context?.task].some(text =>
-    nonempty(text) && normalizeDecisionTitle(text).includes(normToken)));
+  const normMatches = candidates.filter(job => textsOf(job).some(text =>
+    normalizeDecisionTitle(text).includes(normToken)));
   if (normMatches.length === 1) return normMatches[0].job_id;
+  if (normMatches.length > 1) return;
+  const lowerToken = normToken.toLowerCase();
+  const ciMatches = candidates.filter(job => textsOf(job).some(text =>
+    normalizeDecisionTitle(text).toLowerCase().includes(lowerToken)));
+  if (ciMatches.length === 1) return ciMatches[0].job_id;
+  if (ciMatches.length > 1) return;
+  // 中英混排简称（例如“Whonix 缩放任务”对应任务书里分处两处的“Whonix”与“缩放”）：
+  // 所有词片均须 >= 2 字且全部出现在同一候选任务文本中，且仅唯一命中一个候选时才匹配。
+  const keywords = [...new Set(splitDecisionKeywords(normToken))];
+  if (keywords.length >= 2 && keywords.every(k => k.length >= 2)) {
+    const kwMatches = candidates.filter(job => {
+      const haystack = textsOf(job).map(text => normalizeDecisionTitle(text).toLowerCase()).join('\n');
+      return keywords.every(k => haystack.includes(k));
+    });
+    if (kwMatches.length === 1) return kwMatches[0].job_id;
+  }
 };
 function decisionTarget(name, jobId, candidates, focusPool = null) {
   const clean = String(name ?? '').trim();

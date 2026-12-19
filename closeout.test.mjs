@@ -710,6 +710,42 @@ test('userDecisions matches titles without middle dots and natural multi-job bul
   assert.equal(userDecisions(j51.job_id, '这两单都接受', withRefusal, [1, 2]).size, 0);
 });
 
+test('userDecisions matches natural mixed-language short names (e.g. Whonix 缩放任务) without weakening ambiguity or refusal guards', () => {
+  const whonix = {
+    job_id: '20261219-015010-27fe43',
+    context: { task: '【背景】Whonix 工作站客机（Hyper-V 虚拟机 Whonix-Workstation-CLI）已经开了增强会话。实测拖拽缩放与双向剪贴板。' },
+  };
+  const win = {
+    job_id: '20261219-025901-62db31',
+    context: { task: '【背景】重装境外 Windows 2022 操作台并执行加固与反向隧道部署。' },
+  };
+
+  // 真实踩坑（2026-12-19 13:37 782002f8）：动词前置 + 中英简称 + 顿号多条。
+  for (const reply of [
+    '确认接受 Whonix 缩放任务 第 2、3、4 条未满足',
+    '确认接受 whonix 缩放任务 第 2、3、4 条未满足',
+    '接受 whonix 缩放 第 2、3、4 条未满足',
+    'Whonix 缩放：第 2、3、4 条接受',
+  ]) {
+    const d = userDecisions(whonix.job_id, reply, [whonix, win], [2, 3, 4]);
+    assert.equal(d.get('2'), 'open', reply);
+    assert.equal(d.get('3'), 'open', reply);
+    assert.equal(d.get('4'), 'open', reply);
+    assert.equal(userDecisions(win.job_id, reply, [whonix, win], [2, 3, 4]).size, 0, reply);
+  }
+
+  // 安全边界 1：词片不全命中（“删除”不在任务书里）时绝不误落到唯一候选。
+  assert.equal(userDecisions(whonix.job_id, '确认接受 Whonix 删除任务 第 2 条未满足', [whonix], [2, 3, 4]).size, 0);
+
+  // 安全边界 2：多候选都命中全部词片时（歧义）拒绝匹配。
+  const whonix2 = { job_id: '20261219-030000-abcdef', context: { task: '【背景】另一台 Whonix 节点缩放测试。' } };
+  assert.equal(userDecisions(whonix.job_id, '确认接受 Whonix 缩放任务 第 2 条未满足', [whonix, whonix2], [2, 3, 4]).size, 0);
+
+  // 安全边界 3：原拒答（model_refused）不受词片匹配放宽，仍须按完整标题或作业号确认。
+  const refusedWhonix = { ...whonix, error_kind: 'model_refused' };
+  assert.equal(userDecisions(refusedWhonix.job_id, '确认接受 Whonix 缩放 原拒答', [refusedWhonix], [2, 3, 4]).has('refusal'), false);
+});
+
 test('confirmableCriteria covers must_verify and reportless failed jobs; confirmationHint guides multi-job replies', () => {
   const missingBaseline = {
     job_id: '20261217-044228-c3b297',
