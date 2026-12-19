@@ -3005,7 +3005,9 @@ window.__ModuleLoader__.load({
     }
 
     function makeSubagentsDock(clientCtx) {
-      return function SubagentsDock({ sessionId }) {
+      return function SubagentsDock(props) {
+        const sessionId = typeof props?.sessionId === 'string' ? props.sessionId
+          : (typeof props?.session?.id === 'string' ? props.session.id : '');
         const [subagents, setSubagents] = useState([]);
         const [loading, setLoading] = useState(false);
         const [error, setError] = useState('');
@@ -3069,7 +3071,7 @@ window.__ModuleLoader__.load({
             title: '查看当前对话的所有历史与运行中子代理及完整对话记录',
             onClick: () => { setOpen(true); refresh(); },
           },
-            runningCount > 0 ? h('span', { className: 'dcc-sub-dot', 'aria-hidden': 'true' }) : null,
+            runningCount > 0 ? h('span', { className: 'dcc-sub-dot', 'aria-hidden': 'true' }) : h('span', { 'aria-hidden': 'true' }, '🤖'),
             h('span', null, label)),
           open ? h(SubagentsModal, {
             sessionId,
