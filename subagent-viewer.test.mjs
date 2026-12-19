@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { test } from 'node:test';
 
 import {
@@ -269,4 +270,53 @@ test('panel API exposes subagents list, transcript (with ownership check), and f
   const askRes = await api('POST', `${PANEL_PATH}/session/subagent/ask`, {}, { sessionId: 'parent-1', childId: 'child-1', prompt: '继续核查' });
   assert.equal(askRes.ok, true);
   assert.equal(askRes.childId, 'child-1');
+});
+
+test('client SubagentsDock renders safely even when strict Cordis ctx.get throws on uninjected services', () => {
+  const src = fs.readFileSync(new URL('./client.js', import.meta.url), 'utf8');
+  let factory = null;
+  const prevWin = globalThis.window;
+  try {
+    globalThis.window = {
+      __ModuleLoader__: { load(spec) { factory = spec.factory; } },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    new Function(src)();
+    assert.equal(typeof factory, 'function');
+    const fakeReact = {
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useEffect: () => {},
+      useRef: (v) => ({ current: v }),
+      useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+    };
+    const mod = factory((id) => {
+      if (id === 'react') return fakeReact;
+      if (id === '@deepseek-ai/dsh-client-ui-primitives') return { Button: 'button', Input: 'input', Checkbox: 'input' };
+      throw new Error(`unexpected require: ${id}`);
+    });
+    const registered = [];
+    const strictCtx = {
+      get(name) {
+        if (name === 'slots') {
+          return {
+            inject(_slot, fn) { return fn(); },
+            register(meta, comp) { registered.push({ meta, comp }); return () => {}; },
+          };
+        }
+        throw new Error(`uninjected service: ${name}`);
+      },
+      inject(_deps, fn) { return fn(strictCtx); },
+    };
+    mod.apply(strictCtx);
+    const subSlot = registered.find((r) => r.meta.id === 'dsh-codex-conductor-subagents');
+    assert.ok(subSlot, 'SubagentsDock should register in conversation.input.dock');
+    const tree = subSlot.comp({ sessionId: 'session-parent-1' });
+    assert.equal(tree?.props?.['data-dcc-subagents-dock'], 'session-parent-1');
+    const tree2 = subSlot.comp({ session: { id: 'session-parent-2' } });
+    assert.equal(tree2?.props?.['data-dcc-subagents-dock'], 'session-parent-2');
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
 });

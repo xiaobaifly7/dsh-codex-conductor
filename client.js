@@ -3044,17 +3044,25 @@ window.__ModuleLoader__.load({
           ? (runningCount > 0 ? `子代理 (${subagents.length} · ${runningCount} 运行中)` : `子代理 (${subagents.length})`)
           : '子代理';
 
+        const resolveSidebar = () => {
+          try {
+            const s = clientCtx?.root?.get?.('betterSidebar') ?? clientCtx?.get?.('betterSidebar');
+            return s && typeof s.openTab === 'function' ? s : null;
+          } catch {
+            return null;
+          }
+        };
         const openSidebarTasks = () => {
           try {
-            const sidebar = clientCtx?.get?.('betterSidebar');
-            if (sidebar && typeof sidebar.openTab === 'function') {
+            const sidebar = resolveSidebar();
+            if (sidebar) {
               sidebar.openTab({ type: 'subagent', title: '任务管理' });
               return true;
             }
           } catch {}
           return false;
         };
-        const hasSidebar = Boolean(clientCtx?.get?.('betterSidebar')?.openTab);
+        const hasSidebar = Boolean(resolveSidebar());
 
         return h('div', {
           className: 'dcc-sub-dock',
