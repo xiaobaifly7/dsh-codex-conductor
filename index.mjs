@@ -17053,64 +17053,6 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     registerDeriveSlashCommand(liveCommands, ctx);
   }
 
-  // 子代理原生斜杠命令桥接：DSH 的 subagent.prompt 会绕过 commands.execute 直接投递文本，
-  // 因此在子代理会话的 pre-step 最外层识别真人输入的已注册斜杠命令（/goal、/ds-goal、/compact、/conductor、/ds、/derive、/merge 等），
-  // 通过宿主 commands.execute 原地执行并弹出原生命令卡片，未注册路径（如 /etc/hosts）原样放行给模型。
-  const handledSubagentCmdIds = store.handledSubagentCmdIds ??= new Set();
-  ctx.on('agent/pre-step', async (step, next) => {
-    const agent = step?.agent;
-    const isSubagent = agent?.session?.header?.origin === 'subagent';
-    const incoming = Array.isArray(step?.messages) ? step.messages : [];
-    const cmds = liveCommands ?? ctx.get?.('commands');
-    if (!isSubagent || !incoming.length || typeof cmds?.execute !== 'function') {
-      return next();
-    }
-    const consumedIds = new Set();
-    for (const msg of incoming) {
-      if (!msg || msg.role !== 'user' || msg.source?.kind !== 'user') continue;
-      if (msg.id && handledSubagentCmdIds.has(msg.id)) {
-        consumedIds.add(msg.id);
-        continue;
-      }
-      const textParts = (Array.isArray(msg.content) ? msg.content : [])
-        .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-        .map((b) => b.text);
-      const trimmed = textParts.join('\n').trim();
-      if (!trimmed.startsWith('/')) continue;
-      try {
-        const executed = await cmds.execute(agent, trimmed, [], step.signal ?? new AbortController().signal);
-        if (executed !== undefined) {
-          if (msg.id) {
-            consumedIds.add(msg.id);
-            handledSubagentCmdIds.add(msg.id);
-            if (handledSubagentCmdIds.size > 512) {
-              handledSubagentCmdIds.delete(handledSubagentCmdIds.values().next().value);
-            }
-          }
-          ctx.logger?.info?.(`[codex-conductor] 子代理 ${agent.id} 已原生执行斜杠命令：${trimmed.split(/\s+/)[0]}`);
-        }
-      } catch (error) {
-        ctx.logger?.warn?.(`[codex-conductor] 子代理 ${agent.id} 执行斜杠命令失败（${trimmed.slice(0, 40)}）：${errorText(error)}`);
-      }
-    }
-    if (!consumedIds.size) return next();
-    if (consumedIds.size === incoming.length) {
-      if (step.step === 1 && agent?.id) plainDeriveWakes.add(agent.id);
-      return { kind: 'enter', messages: [] };
-    }
-    const remaining = incoming.filter((m) => !consumedIds.has(m?.id));
-    const origMessages = step.messages;
-    step.messages = remaining;
-    try {
-      const decision = await next();
-      if (decision?.kind === 'enter' && Array.isArray(decision.messages)) {
-        return { ...decision, messages: decision.messages.filter((m) => !consumedIds.has(m?.id)) };
-      }
-      return decision;
-    } finally {
-      step.messages = origMessages;
-    }
-  }, { prepend: true });
 
   // 一句话另开对话（及带引用/带图回落到普通消息层的 /derive）：插件不经原会话的规划器、不等这一轮结束，直接按原话并行派生。
   // 这是“本插件不移除用户消息”的唯一例外：只消费这一条真人下的命令。派生成功后才把它移出原会话队列；原会话空闲时宿主已经认领了它，
@@ -17291,6 +17233,64 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     } catch {}
     return next();
   });
+  // 子代理原生斜杠命令桥接：放在步数闸门之后注册，确保 handlers['agent/pre-step'][0] 保持为交接摘要闸门；
+  // 宿主运行时以 prepend 处于其余中间件外层，识别真人输入的已注册斜杠命令（/goal、/ds-goal、/compact、/conductor、/ds、/derive、/merge 等），
+  // 通过宿主 commands.execute 原地执行并弹出原生命令卡片，未注册路径（如 /etc/hosts）原样放行给模型。
+  const handledSubagentCmdIds = store.handledSubagentCmdIds ??= new Set();
+  ctx.on('agent/pre-step', async (step, next) => {
+    const agent = step?.agent;
+    const isSubagent = agent?.session?.header?.origin === 'subagent';
+    const incoming = Array.isArray(step?.messages) ? step.messages : [];
+    const cmds = liveCommands ?? ctx.get?.('commands');
+    if (!isSubagent || !incoming.length || typeof cmds?.execute !== 'function') {
+      return next();
+    }
+    const consumedIds = new Set();
+    for (const msg of incoming) {
+      if (!msg || msg.role !== 'user' || msg.source?.kind !== 'user') continue;
+      if (msg.id && handledSubagentCmdIds.has(msg.id)) {
+        consumedIds.add(msg.id);
+        continue;
+      }
+      const textParts = (Array.isArray(msg.content) ? msg.content : [])
+        .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text);
+      const trimmed = textParts.join('\n').trim();
+      if (!trimmed.startsWith('/')) continue;
+      try {
+        const executed = await cmds.execute(agent, trimmed, [], step.signal ?? new AbortController().signal);
+        if (executed !== undefined) {
+          if (msg.id) {
+            consumedIds.add(msg.id);
+            handledSubagentCmdIds.add(msg.id);
+            if (handledSubagentCmdIds.size > 512) {
+              handledSubagentCmdIds.delete(handledSubagentCmdIds.values().next().value);
+            }
+          }
+          ctx.logger?.info?.(`[codex-conductor] 子代理 ${agent.id} 已原生执行斜杠命令：${trimmed.split(/\s+/)[0]}`);
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`[codex-conductor] 子代理 ${agent.id} 执行斜杠命令失败（${trimmed.slice(0, 40)}）：${errorText(error)}`);
+      }
+    }
+    if (!consumedIds.size) return next();
+    if (consumedIds.size === incoming.length) {
+      if (step.step === 1 && agent?.id) plainDeriveWakes.add(agent.id);
+      return { kind: 'enter', messages: [] };
+    }
+    const remaining = incoming.filter((m) => !consumedIds.has(m?.id));
+    const origMessages = step.messages;
+    step.messages = remaining;
+    try {
+      const decision = await next();
+      if (decision?.kind === 'enter' && Array.isArray(decision.messages)) {
+        return { ...decision, messages: decision.messages.filter((m) => !consumedIds.has(m?.id)) };
+      }
+      return decision;
+    } finally {
+      step.messages = origMessages;
+    }
+  }, { prepend: true });
   // 一句话另开对话：紧跟步数闸门注册，处在其余 pre-step 中间件外层，看到的是它们给出的最终决定。
   ctx.on('agent/pre-step', async (step, next) => {
     const pending = [];
