@@ -31,6 +31,7 @@ const PLAIN_DERIVE_CLOSE = /[）)】\]>＞》」]+$/u;
 const SLASH_DERIVE_FALLBACK = /^\s*\/(derive|codex-derive|ds|codex-ds)(?=$|[\t\n\r ])([\s\S]*)$/iu;
 const ASK_FLAG_PREFIX = /^(?:--ask|-q)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const FRESH_FLAG_PREFIX = /^(?:--fresh|-f|--spawn)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
+const FORK_FLAG_PREFIX = /^--fork(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const NEW_SESSION_FLAG_PREFIX = /^(?:--new|--session)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const DIRECT_FLAG_PREFIX = /^(?:--ds|--direct|-d)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const CONDUCTOR_FLAG_PREFIX = /^(?:--conductor|--gemini)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
@@ -78,6 +79,7 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
   let mode = initialMode;
   let target = initialTarget;
   let provider = initialTarget === 'subagent' ? initialProvider : null;
+  let forceFork = false;
   let direct = initialDirect;
   let goal = Boolean(initialGoal);
   let task = stripWrappedBrackets(raw);
@@ -94,7 +96,17 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
     if (freshFlag) {
       target = 'subagent';
       provider = 'spawn';
+      forceFork = false;
       task = stripWrappedBrackets(task.slice(freshFlag[0].length));
+      matched = true;
+      continue;
+    }
+    const forkFlag = FORK_FLAG_PREFIX.exec(task);
+    if (forkFlag) {
+      target = 'subagent';
+      provider = 'fork';
+      forceFork = true;
+      task = stripWrappedBrackets(task.slice(forkFlag[0].length));
       matched = true;
       continue;
     }
@@ -102,6 +114,7 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
     if (newFlag) {
       target = 'session';
       provider = null;
+      forceFork = false;
       task = stripWrappedBrackets(task.slice(newFlag[0].length));
       matched = true;
       continue;
@@ -150,7 +163,7 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
     }
     if (!matched) break;
   }
-  return { mode, target, provider, task, direct, goal };
+  return { mode, target, provider, forceFork, task, direct, goal };
 }
 
 export function isDeriveStatusQuery(rawInput) {
@@ -158,13 +171,22 @@ export function isDeriveStatusQuery(rawInput) {
   return DERIVE_STATUS_QUERY.test(rawInput.trim());
 }
 
-// 解析 /derive 与 /ds 斜杠命令的参数：默认挂载主对话 fork 子代理；支持 --ds/--direct/直接：（DeepSeek 直接执行）、--conductor/--gemini（指挥模式）、--goal/-g/跑到底：（Goal 持续跑到底）、--fresh（spawn 轻装子代理）、--new（独立顶级对话）、--ask/-q/问：（轻量问答）及前置引用块。
+// 解析 /derive 与 /ds 斜杠命令的参数：默认挂载主对话 fork 子代理；支持 --ds/--direct/直接：（DeepSeek 直接执行）、--conductor/--gemini（指挥模式）、--goal/-g/跑到底：（Goal 持续跑到底）、--fresh（spawn 轻装子代理）、--fork（强制继承历史）、--new（独立顶级对话）、--ask/-q/问：（轻量问答）及前置引用块。
 export function parseDeriveCommandInput(rawInput, { defaultDirect = null, defaultGoal = false } = {}) {
   if (typeof rawInput !== 'string') return null;
   const { quote, rest } = extractLeadingQuote(rawInput);
-  const { mode, target, provider, task, direct, goal } = splitModeAndTask(rest, { initialDirect: defaultDirect, initialGoal: defaultGoal });
+  const { mode, target, provider, forceFork, task, direct, goal } = splitModeAndTask(rest, { initialDirect: defaultDirect, initialGoal: defaultGoal });
   if (!task) return null;
-  return { task, mode, target, provider, quote, ...(direct !== null ? { direct } : {}), ...(goal ? { goal: true } : {}) };
+  return {
+    task,
+    mode,
+    target,
+    provider,
+    quote,
+    ...(forceFork ? { forceFork: true } : {}),
+    ...(direct !== null ? { direct } : {}),
+    ...(goal ? { goal: true } : {}),
+  };
 }
 
 // 解析普通用户消息中的另开对话触发：支持可选前置引用块、带引用或带图回落到消息层的 /derive 与 /ds，以及“另开对话，...”语音写法。
@@ -175,17 +197,37 @@ export function parsePlainDeriveMessage(text) {
   if (slashMatch) {
     const cmdName = String(slashMatch[1] ?? '').toLowerCase();
     const initialDirect = (cmdName === 'ds' || cmdName === 'codex-ds') ? true : null;
-    const { mode, target, provider, task, direct, goal } = splitModeAndTask(slashMatch[2] ?? '', { initialDirect });
+    const { mode, target, provider, forceFork, task, direct, goal } = splitModeAndTask(slashMatch[2] ?? '', { initialDirect });
     if (!task) return null;
-    return { task, mode, target, provider, quote, via: 'command-fallback', ...(direct !== null ? { direct } : {}), ...(goal ? { goal: true } : {}) };
+    return {
+      task,
+      mode,
+      target,
+      provider,
+      quote,
+      via: 'command-fallback',
+      ...(forceFork ? { forceFork: true } : {}),
+      ...(direct !== null ? { direct } : {}),
+      ...(goal ? { goal: true } : {}),
+    };
   }
   const match = PLAIN_DERIVE_TRIGGER.exec(rest);
   if (!match) return null;
   let body = rest.slice(match[0].length).trim();
   if (PLAIN_DERIVE_OPEN.test(match[0])) body = body.replace(PLAIN_DERIVE_CLOSE, '').trim();
-  const { mode, target, provider, task, direct, goal } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
+  const { mode, target, provider, forceFork, task, direct, goal } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
   if (!task) return null;
-  return { task, mode, target, provider, quote, via: 'plain', ...(direct !== null ? { direct } : {}), ...(goal ? { goal: true } : {}) };
+  return {
+    task,
+    mode,
+    target,
+    provider,
+    quote,
+    via: 'plain',
+    ...(forceFork ? { forceFork: true } : {}),
+    ...(direct !== null ? { direct } : {}),
+    ...(goal ? { goal: true } : {}),
+  };
 }
 
 // 返回用户原话里的新目的（只去掉首尾空白和包住它的括号，其余逐字保留）；不是触发句或没写新目的时返回 null。
@@ -438,7 +480,54 @@ export function isContextLengthFailure(message) {
   return typeof message === 'string' && CONTEXT_LENGTH_FAILURE_RE.test(message);
 }
 
-export function buildParentRecentDigest(agent, { maxTurns = 8, maxChars = 4000 } = {}) {
+export const FORK_PREFLIGHT_MAX_EVENTS = 1800;
+export const FORK_PREFLIGHT_MAX_CHARS = 1_200_000;
+
+function estimateBlocksChars(blocks) {
+  if (!Array.isArray(blocks)) return 0;
+  let sum = 0;
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue;
+    if (typeof b.text === 'string') sum += b.text.length;
+    if (typeof b.arguments === 'string') sum += b.arguments.length;
+    if (Array.isArray(b.content)) sum += estimateBlocksChars(b.content);
+  }
+  return sum;
+}
+
+// 启动 fork 子代理前预判主对话体量：大对话经 billion-context 折叠，但 fork 出的新 childId 没有折叠状态，
+// 直接发全量原始历史必撞 1048576 tokens 上限（导致宿主弹出「子智能体执行失败」并误唤醒主对话）。
+export function assessParentForFork(parentAgent, {
+  maxEvents = FORK_PREFLIGHT_MAX_EVENTS,
+  maxChars = FORK_PREFLIGHT_MAX_CHARS,
+  priorOverflow = false,
+} = {}) {
+  const session = parentAgent?.session;
+  const log = Array.isArray(session?.log) ? session.log : [];
+  const seqNum = Number(session?.seq);
+  const eventCount = Math.max(log.length, Number.isFinite(seqNum) && seqNum > 0 ? seqNum : 0);
+  if (priorOverflow) {
+    return { safe: false, reason: 'prior-overflow', eventCount, rawChars: 0 };
+  }
+  if (eventCount >= maxEvents) {
+    return { safe: false, reason: 'events', eventCount, rawChars: 0 };
+  }
+  let rawChars = 0;
+  for (let i = 0; i < log.length; i += 1) {
+    const ev = log[i];
+    const d = ev?.data;
+    if (!d || typeof d !== 'object') continue;
+    if (Array.isArray(d.content)) rawChars += estimateBlocksChars(d.content);
+    if (Array.isArray(d.message?.content)) rawChars += estimateBlocksChars(d.message.content);
+    if (typeof d.arguments === 'string') rawChars += d.arguments.length;
+    if (rawChars >= maxChars) {
+      return { safe: false, reason: 'chars', eventCount, rawChars };
+    }
+  }
+  return { safe: true, reason: null, eventCount, rawChars };
+}
+
+export function buildParentRecentDigest(agent, { maxTurns = 12, maxChars = 6000 } = {}) {
   const log = agent?.session?.log;
   if (!Array.isArray(log) || !log.length) return '';
   const entries = [];
@@ -452,7 +541,14 @@ export function buildParentRecentDigest(agent, { maxTurns = 8, maxChars = 4000 }
         ? ev.data.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text.trim()).filter(Boolean)
         : [];
       const joined = texts.join('\n').trim();
-      if (!joined || joined.startsWith('<hindsight_') || joined.startsWith('[本机工具契约') || joined.startsWith('<system-reminder>')) continue;
+      if (
+        !joined
+        || joined.startsWith('<hindsight_')
+        || joined.startsWith('[本机工具契约')
+        || joined.startsWith('<system-reminder>')
+        || joined.startsWith('This session may have run before.')
+        || joined.startsWith('Background subagent ')
+      ) continue;
       entries.push({ role: '用户', text: joined });
     } else if (ev.type === 'assistant/message') {
       const blocks = ev.data?.message?.content;
@@ -574,6 +670,8 @@ export async function deriveSubagent({
   purpose,
   task,
   provider = 'fork',
+  forceFork = false,
+  priorForkOverflow = false,
   mode = 'full',
   direct = false,
   goal = false,
@@ -611,6 +709,15 @@ export async function deriveSubagent({
   }
   if (!agentA) {
     return { status: 'failed', stage: 'parent', error: `找不到在线的主对话实例 ${from}` };
+  }
+
+  let autoSpawnReason = null;
+  if (resolvedProvider === 'fork' && !forceFork && hasProvider('spawn')) {
+    const forkCheck = assessParentForFork(agentA, { priorOverflow: Boolean(priorForkOverflow) });
+    if (!forkCheck.safe) {
+      resolvedProvider = 'spawn';
+      autoSpawnReason = forkCheck.reason;
+    }
   }
 
   const fromTitle = titleOf(agentA) ?? (typeof ctx?.get?.('sessions')?.get?.(from)?.title === 'string' ? ctx.get('sessions').get(from).title : undefined);
@@ -692,6 +799,7 @@ export async function deriveSubagent({
       status: 'ok',
       kind: 'subagent',
       provider: resolvedProvider,
+      ...(autoSpawnReason ? { auto_spawn_reason: autoSpawnReason } : {}),
       subagent_id: childId,
       ...(typeof started?.name === 'string' && started.name ? { subagent_name: started.name } : {}),
       session_id: childId,
@@ -858,22 +966,42 @@ export function formatDeriveStatusBoard(runs, { now = Date.now(), parentDirect =
   return lines.join('\n');
 }
 
-export function createDeriveRunStore(stateDirectory, { maxRuns = 120, sharedState = null } = {}) {
+export function createDeriveRunStore(stateDirectory, { maxRuns = 120, maxOverflowParents = 60, sharedState = null } = {}) {
   const file = stateDirectory ? path.join(stateDirectory, 'derive-runs.json') : null;
-  let state = sharedState && Array.isArray(sharedState.runs) ? sharedState : { runs: [] };
+  let state = sharedState && Array.isArray(sharedState.runs) ? sharedState : { runs: [], overflowParents: [] };
+  if (!Array.isArray(state.overflowParents)) state.overflowParents = [];
   if (file) {
     try {
       const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (Array.isArray(raw?.runs)) state.runs = raw.runs.slice(-maxRuns);
+      if (Array.isArray(raw?.overflowParents)) {
+        state.overflowParents = raw.overflowParents.filter((id) => typeof id === 'string' && id).slice(-maxOverflowParents);
+      }
     } catch {}
   }
   const save = () => {
     if (!file) return;
     try {
-      writeTextAtomic(file, `${JSON.stringify({ runs: state.runs.slice(-maxRuns) }, null, 2)}\n`);
+      writeTextAtomic(file, `${JSON.stringify({
+        runs: state.runs.slice(-maxRuns),
+        ...(state.overflowParents.length ? { overflowParents: state.overflowParents.slice(-maxOverflowParents) } : {}),
+      }, null, 2)}\n`);
     } catch {}
   };
   return {
+    markForkOverflow(parentId) {
+      if (typeof parentId !== 'string' || !parentId) return;
+      if (!state.overflowParents.includes(parentId)) {
+        state.overflowParents.push(parentId);
+        if (state.overflowParents.length > maxOverflowParents) {
+          state.overflowParents = state.overflowParents.slice(-maxOverflowParents);
+        }
+        save();
+      }
+    },
+    hasForkOverflow(parentId) {
+      return typeof parentId === 'string' && Boolean(parentId) && state.overflowParents.includes(parentId);
+    },
     recordLaunch({ parentId, childId, name = null, title, provider = 'fork', mode = 'full', direct = false, goal = false, startedAt = Date.now() }) {
       const existing = state.runs.filter((r) => r.parentId === parentId);
       const nextSeq = existing.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0) + 1;
@@ -941,7 +1069,9 @@ export function formatDeriveCommandResult(result, { mode = 'full', attachmentCou
   const seqBadge = effectiveSeq ? ` #${effectiveSeq}` : '';
   if (result.kind === 'subagent') {
     const providerLabel = result.provider === 'spawn'
-      ? `轻装子代理${seqBadge}（${execLabel}｜独立上下文）`
+      ? (result.auto_spawn_reason
+        ? `轻装子代理${seqBadge}（${execLabel}｜大对话自动轻装，已附主对话近期摘要与原文入口）`
+        : `轻装子代理${seqBadge}（${execLabel}｜独立上下文）`)
       : `并行子代理${seqBadge}（${execLabel}｜继承主对话上下文）`;
     const idLine = result.subagent_name
       ? `子代理：${result.subagent_name}（ID：${result.subagent_id}）`

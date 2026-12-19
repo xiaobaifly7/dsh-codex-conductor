@@ -16100,6 +16100,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       && !hasOutput
       && isContextLengthFailure(diagText)
     ) {
+      deriveRunStore.markForkOverflow(run.parentId);
       const liveParent = (run.parentId && ctx.get?.('agents')?.get?.(run.parentId)) ?? parentAgent;
       const effectiveDirect = Boolean(run.direct);
       const effectiveGoal = Boolean(run.goal);
@@ -16214,6 +16215,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         purpose,
         task: parsed.task,
         provider: parsed.provider ?? 'fork',
+        forceFork: Boolean(parsed.forceFork),
+        priorForkOverflow: deriveRunStore.hasForkOverflow(from),
         mode: parsed.mode,
         direct: effectiveDirect,
         goal: effectiveGoal,
