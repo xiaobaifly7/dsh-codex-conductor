@@ -702,7 +702,34 @@ export const infraFailed = (job) => (job?.execution_status ?? job?.status) === '
 
 // 后续重开线程靠 parent_job_id 关联，原线程里的 resume 靠 thread_id（Codex）或 conversation_id（Gemini）关联。
 const jobThread = job => job?.thread_id || job?.conversation_id || '';
+const isUncontinuableTail = (job) => {
+  if (!job || job.error_kind === 'model_refused') return false;
+  const execStatus = job.execution_status ?? job.status;
+  return execStatus === 'cancelled' || infraFailed(job) || (execStatus === 'failed' && job.report_status !== 'valid');
+};
 function pendingRework(job, rounds) {
+  // 若本轮是无有效产出的失败/取消子轮（且非模型拒答），当其父链已被结案或已被跳过它新派的后续返工轮接替时，
+  // 不能把它永久滞留在 needsChanges 里阻挡新派单或收尾。
+  if (isUncontinuableTail(job) && job.parent_job_id) {
+    const byId = new Map(rounds.map(r => [r.job_id, r]));
+    let anchor = byId.get(job.parent_job_id);
+    for (let hops = 0; anchor && hops < 50; hops++) {
+      if (!isUncontinuableTail(anchor) || !anchor.parent_job_id) break;
+      anchor = byId.get(anchor.parent_job_id);
+    }
+    if (anchor && anchor.job_id !== job.job_id) {
+      if (CLOSED.includes(anchor.verification_status) && !(anchor.verification?.time < job.started_at)) return null;
+      const chain = roundChain(anchor, rounds);
+      let later = null;
+      for (const other of rounds) {
+        if (!chain.ids.has(other.job_id) || other.job_id === job.job_id || !(other.started_at > job.started_at)) continue;
+        const oStatus = other.execution_status ?? other.status;
+        if (oStatus === 'completed' && CLOSED.includes(other.verification_status)) return null;
+        if (!infraFailed(other)) later = other;
+      }
+      if (later) return later.job_id;
+    }
+  }
   const ids = new Set([job.job_id]);
   const tid = jobThread(job);
   const threads = new Map(tid ? [[tid, job.started_at]] : []);

@@ -395,3 +395,121 @@ test('e2e: two independent current-turn jobs plus stale history still require di
   assert.equal((await tryReview(jobB.job_id)).verification_status, 'accepted_deviations');
   await assert.rejects(tryReview(oldStale.job_id), /接受它未满足需要依据/);
 });
+
+test('e2e: completed needs_changes parent with failed reportless child closes via user confirmation while superseded rounds and running tails stay guarded (0.9.310)', async (t) => {
+  const t0 = 1_800_000_000;
+  const makeWhonix = (job_id, overrides = {}) => ({
+    job_id,
+    status: 'completed',
+    execution_status: 'completed',
+    report_status: 'valid',
+    verification_status: 'needs_changes',
+    review_status: 'needs_attention',
+    criteria_counts: { met: 2, blocked: 3 },
+    started_at: t0 + 100,
+    finished_at: t0 + 200,
+    context: {
+      owner: 'S1',
+      task: '【背景】Whonix 工作站客机（Hyper-V 虚拟机 Whonix-Workstation-CLI）已经开了增强会话。实测拖拽缩放与双向剪贴板。',
+      acceptance: ['定位成因', 'apt 校验通过', '回移补丁并构建', '实测缩放与剪贴板', '附回滚方案'],
+    },
+    structured: {
+      summary: '首轮部分受阻',
+      files_changed: [],
+      deviations: [],
+      unresolved: [],
+      blockers: [],
+      criteria: [
+        { criterion: '定位成因', status: 'met', evidence: 'ok' },
+        { criterion: 'apt 校验通过', status: 'blocked', evidence: 'console occupied' },
+        { criterion: '回移补丁并构建', status: 'blocked', evidence: 'console occupied' },
+        { criterion: '实测缩放与剪贴板', status: 'blocked', evidence: 'console occupied' },
+        { criterion: '附回滚方案', status: 'met', evidence: 'ok' },
+      ],
+    },
+    ...overrides,
+  });
+
+  // 场景 1：真实踩坑（782002f8）：A(completed, needs_changes) -> B(failed, transient, report_status: missing)
+  // 用户回 “确认接受 Whonix 缩放任务 第 2、3、4 条未满足”，应直接放行 A 的 accepted_deviations。
+  const parent = makeWhonix('20261219-015010-27fe43');
+  const failedChild = {
+    job_id: '20261219-023312-d6932f',
+    parent_job_id: parent.job_id,
+    status: 'failed',
+    execution_status: 'failed',
+    report_status: 'missing',
+    verification_status: 'needs_changes',
+    review_status: 'needs_attention',
+    error_kind: 'transient',
+    started_at: t0 + 300,
+    finished_at: t0 + 400,
+    context: { ...parent.context },
+    structured: null,
+  };
+  const unrelated = makeWhonix('20261219-025901-62db31', {
+    started_at: t0 + 50,
+    finished_at: t0 + 80,
+    verification_status: 'unreviewed',
+    context: {
+      owner: 'S1',
+      task: '【背景】重装境外 Windows 2022 操作台并执行加固与反向隧道部署。',
+      acceptance: ['安装完成', '隧道在线'],
+    },
+    structured: {
+      summary: 'part',
+      files_changed: [],
+      deviations: [],
+      unresolved: [],
+      blockers: [],
+      criteria: [
+        { criterion: '安装完成', status: 'met', evidence: 'ok' },
+        { criterion: '隧道在线', status: 'blocked', evidence: 'blocked' },
+      ],
+    },
+  });
+
+  const h1 = makeReviewHarness(t, { jobs: [unrelated, parent, failedChild], nowStart: t0 * 1000 });
+  while (Date.now() <= (t0 + 500) * 1000) h1.tick();
+  h1.reply('确认接受 Whonix 缩放任务 第 2、3、4 条未满足');
+
+  const reviewArgs = (job_id) => ({
+    job_id,
+    status: 'accepted_deviations',
+    criteria: [
+      { index: 1, status: 'met', evidence: 'ok' },
+      { index: 2, status: 'blocked', evidence: 'occupied', accepted: '用户确认接受' },
+      { index: 3, status: 'blocked', evidence: 'occupied', accepted: '用户确认接受' },
+      { index: 4, status: 'blocked', evidence: 'occupied', accepted: '用户确认接受' },
+      { index: 5, status: 'met', evidence: 'ok' },
+    ],
+  });
+  const res = await h1.tools.codex_review.execute(reviewArgs(parent.job_id), { agent: h1.agent });
+  assert.equal(res.verification_status, 'accepted_deviations');
+
+  // 场景 2：安全边界——已被后续 completed 轮次取代的前序轮次（A -> B(completed) -> C(failed)）绝不能放行 A，只能放行最新 completed 轮 B。
+  const roundA = makeWhonix('20261219-010000-aaaa01', { started_at: t0 + 10, finished_at: t0 + 20 });
+  const roundB = makeWhonix('20261219-015010-bbbb02', { parent_job_id: roundA.job_id, started_at: t0 + 100, finished_at: t0 + 200 });
+  const roundC = { ...failedChild, job_id: '20261219-023312-cccc03', parent_job_id: roundB.job_id };
+  const h2 = makeReviewHarness(t, { jobs: [roundA, roundB, roundC], nowStart: t0 * 1000 });
+  while (Date.now() <= (t0 + 500) * 1000) h2.tick();
+  h2.reply('确认接受 Whonix 缩放任务 第 2、3、4 条未满足');
+  await assert.rejects(h2.tools.codex_review.execute(reviewArgs(roundA.job_id), { agent: h2.agent }), /尚未收到作业结束后的用户确认|接受它未满足需要依据/);
+  assert.equal((await h2.tools.codex_review.execute(reviewArgs(roundB.job_id), { agent: h2.agent })).verification_status, 'accepted_deviations');
+
+  // 场景 3：安全边界——返工链上已有新轮次 running（A -> B(failed) -> C(running)）时，不能提前按失败尾轮放行 A。
+  const runningChild = {
+    job_id: '20261219-135136-b1cd59',
+    parent_job_id: parent.job_id,
+    status: 'running',
+    execution_status: 'running',
+    report_status: 'missing',
+    verification_status: 'unreviewed',
+    started_at: t0 + 450,
+    context: { ...parent.context },
+  };
+  const h3 = makeReviewHarness(t, { jobs: [parent, failedChild, runningChild], nowStart: t0 * 1000 });
+  while (Date.now() <= (t0 + 500) * 1000) h3.tick();
+  h3.reply('确认接受 Whonix 缩放任务 第 2、3、4 条未满足');
+  await assert.rejects(h3.tools.codex_review.execute(reviewArgs(parent.job_id), { agent: h3.agent }), /尚未收到作业结束后的用户确认|接受它未满足需要依据/);
+});

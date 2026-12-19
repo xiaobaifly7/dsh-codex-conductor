@@ -376,33 +376,57 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     ]);
     const candidates = [];
     let rows = [];
+    let sourceRow = source;
+    let sourceChain = { latest: source, ids: new Set([source.job_id]) };
+    let sourceHasFailedTail = false;
     try {
       // 按整个会话消歧，不能用 criterionSupport 从本轮开始截取的列表。
       // list 行带有 parent_job_id，而 status 返回的 source 可能缺少该字段，合并保留以免续接链断开。
       const allOwned = (await sessionJobs(owner, signal, 0)).filter(job =>
         owns(owner, job.context?.owner) && !job.context.verification_of);
       const listedSource = allOwned.find(job => job.job_id === source.job_id);
+      sourceRow = listedSource?.parent_job_id && !source.parent_job_id
+        ? { ...source, parent_job_id: listedSource.parent_job_id } : source;
       rows = allOwned.filter(job => job.job_id !== source.job_id);
-      rows.push(listedSource?.parent_job_id && !source.parent_job_id ? { ...source, parent_job_id: listedSource.parent_job_id } : source);
+      rows.push(sourceRow);
       rows.sort((a, b) => a.started_at - b.started_at);
+      const rowsById = new Map(rows.map(job => [job.job_id, job]));
+      sourceChain = roundChain(sourceRow, rows);
+      const latestCompletedInSourceChain = [...sourceChain.ids]
+        .map(id => rowsById.get(id))
+        .filter(job => job && (job.execution_status ?? job.status) === 'completed')
+        .at(-1);
+      const sourceTailStatus = sourceChain.latest.execution_status ?? sourceChain.latest.status;
+      // 返工链末轮是失败/取消（非运行中、非模型拒答）时，closeoutRefusal 明确指导放弃返工并回原 completed needs_changes 轮结案；
+      // 若 source 正是链上最后一次 completed 轮次，不能因后续失败尾轮把它从候选集筛掉。
+      sourceHasFailedTail = !refused &&
+        (sourceRow.execution_status ?? sourceRow.status) === 'completed' &&
+        !CLOSED.includes(sourceRow.verification_status) &&
+        sourceChain.latest.job_id !== sourceRow.job_id &&
+        sourceChain.latest.error_kind !== 'model_refused' &&
+        ['failed', 'cancelled'].includes(sourceTailStatus) &&
+        latestCompletedInSourceChain?.job_id === sourceRow.job_id &&
+        ![...sourceChain.ids].some(id => (rowsById.get(id)?.execution_status ?? rowsById.get(id)?.status) === 'running');
       for (const job of rows) {
-        if (refused && job.error_kind === 'model_refused' && (!CLOSED.includes(job.verification_status) || job === source)) {
+        if (refused && job.error_kind === 'model_refused' && (!CLOSED.includes(job.verification_status) || job.job_id === source.job_id)) {
           candidates.push(job);
           continue;
         }
+        if (sourceHasFailedTail && job.job_id !== source.job_id && sourceChain.ids.has(job.job_id)) continue;
+        const isSourceWithFailedTail = sourceHasFailedTail && job.job_id === source.job_id;
         if (!['completed', 'failed'].includes(job.execution_status ?? job.status) ||
             CLOSED.includes(job.verification_status) || job.review_status === 'needs_verification' ||
-            roundChain(job, rows).latest !== job) continue;
+            (!isSourceWithFailedTail && roundChain(job, rows).latest !== job)) continue;
         if (job.criteria_counts?.not_met || job.criteria_counts?.blocked) {
           candidates.push(job);
           continue;
         }
         // 列表的 needs_attention 也可能只是未决事项，偏差、越界、must_verify 与无报告失败单需看完整记录。
-        const full = job === source || job.structured || job.report ? job : requireJobStatus(await conductor.waitJob(job.job_id, 0, signal), job.job_id);
+        const full = job.job_id === source.job_id || job.structured || job.report ? job : requireJobStatus(await conductor.waitJob(job.job_id, 0, signal), job.job_id);
         const rep = full.structured ?? full.report;
         if (confirmableCriteria(full, {
           reportValid: validReport(rep),
-          includeReportlessFailed: job === source || activeFocusIds.has(job.job_id),
+          includeReportlessFailed: job.job_id === source.job_id || activeFocusIds.has(job.job_id),
         }).length || rep?.deviations?.length || full.out_of_scope?.length) candidates.push(full);
       }
     } catch (error) {
@@ -420,11 +444,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 同一条用户回复同时确认多单时，先结案一单会缩小 candidates；复用首次绑定时冻结的候选快照，
     // 既避免误将未点名的原话重新解释为唯一待确认单，又让同批后续单仍能按原候选集匹配。
     // 若旧版热重载前的冻结快照残留了已被同链续接取代的前序轮次，按当前 roundChain 去重，避免假多单阻挡本轮唯一焦点。
-    const sameBatchSubset = !refused && binding.candidateIds?.has(source.job_id) &&
-      candidates.every(job => binding.candidateIds.has(job.job_id));
+    // 若旧版热重载前冻结快照因失败尾轮漏掉了 source，允许只补入 source（并剔除同链失败尾轮），绝不缩小原候选集。
+    const failedTailBindingUpgrade = sourceHasFailedTail && Array.isArray(binding.candidates) &&
+      !binding.candidateIds?.has(source.job_id) &&
+      candidates.every(job => job.job_id === source.job_id || binding.candidateIds?.has(job.job_id));
+    const sameBatchSubset = !refused && (
+      (binding.candidateIds?.has(source.job_id) && candidates.every(job => binding.candidateIds.has(job.job_id))) ||
+      failedTailBindingUpgrade
+    );
     const frozenCandidates = Array.isArray(binding.candidates)
       ? (() => {
           const mergedById = new Map(binding.candidates.map(job => [job.job_id, job]));
+          if (sourceHasFailedTail) {
+            for (const id of sourceChain.ids) if (id !== source.job_id) mergedById.delete(id);
+            if (!mergedById.has(source.job_id)) mergedById.set(source.job_id, sourceRow);
+          }
           for (const row of rows) {
             const prev = mergedById.get(row.job_id);
             if (prev) mergedById.set(row.job_id, {
@@ -434,7 +468,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             });
           }
           const merged = [...mergedById.values()].sort((a, b) => a.started_at - b.started_at);
-          return merged.filter(job => roundChain(job, merged).latest === job);
+          return merged.filter(job => (sourceHasFailedTail && job.job_id === source.job_id) || roundChain(job, merged).latest === job);
         })()
       : [];
     const evalCandidates = binding.targets === ids ? candidates

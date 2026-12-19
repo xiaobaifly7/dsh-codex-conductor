@@ -760,3 +760,81 @@ test('confirmableCriteria covers must_verify and reportless failed jobs; confirm
   const hint = confirmationHint([missingBaseline, { ...missingBaseline, job_id: '20261217-044234-be1d94', context: { task: '【槽位收尾 · _j/51】' } }]);
   assert.match(hint, /待确认的任务有 2 个.*这 2 单都接受.*不要让用户只回“接受”/);
 });
+
+test('pendingCloseout and closeoutDeferral supersede failed reportless needs_changes child when parent continues into a sibling or closes (0.9.310)', () => {
+  const parent = {
+    job_id: '20261219-015010-27fe43',
+    execution_status: 'completed',
+    report_status: 'valid',
+    review_status: 'needs_attention',
+    verification_status: 'needs_changes',
+    verification: { status: 'needs_changes', time: 150 },
+    started_at: 100,
+    finished_at: 120,
+    context: { owner: 'S1' },
+  };
+  const failedChild = {
+    job_id: '20261219-023312-d6932f',
+    parent_job_id: parent.job_id,
+    execution_status: 'failed',
+    report_status: 'missing',
+    review_status: 'needs_attention',
+    verification_status: 'needs_changes',
+    verification: { status: 'needs_changes', time: 250 },
+    error_kind: 'transient',
+    started_at: 200,
+    finished_at: 220,
+    context: { owner: 'S1' },
+  };
+  const runningSibling = {
+    job_id: '20261219-135136-b1cd59',
+    parent_job_id: parent.job_id,
+    execution_status: 'running',
+    report_status: 'missing',
+    verification_status: 'unreviewed',
+    started_at: 300,
+    context: { owner: 'S1' },
+  };
+
+  // 1) 跳过失败子轮新派同父返工轮 running 时：pendingCloseout 只剩新返工轮，closeoutDeferral 正常放行并行新任务。
+  const pRunning = pendingCloseout([parent, failedChild, runningSibling], 0, 0);
+  assert.deepEqual(pRunning.needsChanges, [runningSibling.job_id]);
+  assert.deepEqual(pRunning.unreviewed, []);
+  const def = closeoutDeferral([parent, failedChild, runningSibling], pRunning);
+  assert.equal(def?.via, 'rework_running');
+  assert.equal(def?.job_id, runningSibling.job_id);
+
+  // 2) 新返工轮 completed + verified 后：失败子轮也被彻底清理，不再残留为僵尸 needsChanges。
+  const verifiedSibling = {
+    ...runningSibling,
+    execution_status: 'completed',
+    report_status: 'valid',
+    verification_status: 'verified',
+    verification: { status: 'verified', time: 350 },
+    finished_at: 340,
+  };
+  const pVerified = pendingCloseout([parent, failedChild, verifiedSibling], 0, 0);
+  assert.deepEqual(pVerified.needsChanges, []);
+  assert.deepEqual(pVerified.unreviewed, []);
+
+  // 3) 放弃返工、直接把原父单按 accepted_deviations 结案后：其后失败子轮一并清理。
+  const closedParent = {
+    ...parent,
+    verification_status: 'accepted_deviations',
+    verification: { status: 'accepted_deviations', time: 280 },
+  };
+  const pClosedParent = pendingCloseout([closedParent, failedChild], 0, 0);
+  assert.deepEqual(pClosedParent.needsChanges, []);
+
+  // 4) 安全边界：若父单在失败子轮开始之前就已经结案，则不误清后续新开的失败子轮。
+  const earlierClosedParent = {
+    ...parent,
+    verification_status: 'verified',
+    verification: { status: 'verified', time: 180 },
+  };
+  assert.deepEqual(pendingCloseout([earlierClosedParent, failedChild], 0, 0).needsChanges, [failedChild.job_id]);
+
+  // 5) 安全边界：model_refused 子轮不受失败尾轮跳过规则影响。
+  const refusedChild = { ...failedChild, error_kind: 'model_refused' };
+  assert.deepEqual(pendingCloseout([closedParent, refusedChild], 0, 0).needsChanges, [refusedChild.job_id]);
+});
