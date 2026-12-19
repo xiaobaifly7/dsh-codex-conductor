@@ -8182,7 +8182,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const first = results.find(Boolean);
       if (!first) throw new Error(`codex_status: ${errorLine}`);
       const shown = await showStatus(first, seconds, exec);
-      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
+      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal, minIntervalMs: 15_000 }).catch(() => {});
       const out = [rest.length && `本批 ${rest.length} 单到点仍都在跑：${rest.join('、')}。用 ${again} 接着等。`, errorLine].filter(Boolean).reduce(appendLine, shown);
       const idleLine = await geminiIdleSlotLine(exec?.signal);
       return withIdleSlotLine(withPersistNotice(out, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
@@ -8190,7 +8190,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const restLine = rest.length ? `其余仍在跑：${rest.join('、')}。验收后用 ${again} 接着等。` : '';
     const shown = [];
     for (const item of done) shown.push(await showStatus(item, seconds, exec));
-    if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
+    if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal, minIntervalMs: 15_000 }).catch(() => {});
     const notes = [restLine, errorLine].filter(Boolean);
     if (shown.length === 1) {
       const out = notes.reduce(appendLine, shown[0]);
@@ -8265,7 +8265,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (value.status === 'yielded_to_user') return yieldedToUser([args.job_id], { threadNote });
       if (restrictedReads(exec) && !value.rendered) checkJobOwner(value, exec, 'codex_status');
       const result = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
-      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
+      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal, minIntervalMs: 15_000 }).catch(() => {});
       const shown = statusReceipt(result, exec, seconds);
       const out = !threadNote ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${threadNote}\n${shown.rendered}` }
         : { ...shown, next: shown.next ? `${threadNote}\n${shown.next}` : threadNote };
@@ -11776,10 +11776,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 以及启动时的未登记 _j/* 孤儿目录。
   // 防竞态：记录对账开始时的变更序号 reconcileStartSeq、时间戳 reconcileStartedAt，以及进程内 activeDispatchSlots；
   // 锁内判定时，凡是对账开始后被改写或正在派发中的槽位一律跳过，绝不与派单抢槽位。
-  async function reconcileJobSlots({ repos = null, includeOrphans = false, signal = undefined } = {}) {
+  const RECONCILE_STATUS_CONCURRENCY = 6;
+  const lastReconcileByRepo = new Map();
+  async function reconcileJobSlots({ repos = null, includeOrphans = false, signal = undefined, minIntervalMs = 0 } = {}) {
     if (disposed || !jobWorktreesFile || !cfg.worktree.repos.length) return;
-    const targetRepos = (repos ?? cfg.worktree.repos).filter(r => r && rawExistsSync(r));
+    let targetRepos = (repos ?? cfg.worktree.repos).filter(r => r && rawExistsSync(r));
     if (!targetRepos.length) return;
+    if (!includeOrphans && minIntervalMs > 0) {
+      const now = Date.now();
+      const curSeq = store.slotMutationSeq;
+      targetRepos = targetRepos.filter((r) => {
+        const prev = lastReconcileByRepo.get(pathKey(r));
+        return !(prev && prev.seq === curSeq && now - prev.at < minIntervalMs);
+      });
+      if (!targetRepos.length) return;
+    }
     const isBrokenIdleSlot = (s) => Boolean(
       s && s.status === 'idle' && !s.owner &&
       !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) &&
@@ -11844,17 +11855,29 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
 
       const jobStatusById = new Map();
-      for (const id of jobIdsToQuery) {
-        const st = await conductor.waitJob(id, 0, signal).catch(() => undefined);
-        if (st) jobStatusById.set(id, st);
-      }
+      const queryIds = [...jobIdsToQuery];
+      let queryNext = 0;
+      const queryWorkers = Math.min(RECONCILE_STATUS_CONCURRENCY, queryIds.length);
+      const statusQueriesPromise = queryWorkers > 0
+        ? Promise.all(Array.from({ length: queryWorkers }, async () => {
+          while (true) {
+            const idx = queryNext++;
+            if (idx >= queryIds.length) return;
+            const id = queryIds[idx];
+            const st = await conductor.waitJob(id, 0, signal).catch(() => undefined);
+            if (st) jobStatusById.set(id, st);
+          }
+        }))
+        : Promise.resolve();
 
-      const runningRes = needRunningList ? await listAllRunnerJobs({ status: 'running' }, signal, { limit: 500 }) : null;
+      const [runningRes, allRes] = await Promise.all([
+        needRunningList ? listAllRunnerJobs({ status: 'running' }, signal, { limit: 500 }) : Promise.resolve(null),
+        needAllList ? listAllRunnerJobs({}, signal, { limit: 500 }) : Promise.resolve(null),
+        statusQueriesPromise,
+      ]);
       const runnerRunningComplete = Boolean(runningRes?.ok && runningRes?.complete);
       const runningJobs = runningRes?.ok
         ? runningRes.jobs.filter(j => (j.execution_status ?? j.status) === 'running') : [];
-
-      const allRes = needAllList ? await listAllRunnerJobs({}, signal, { limit: 500 }) : null;
       const runnerAllComplete = Boolean(allRes?.ok && allRes?.complete);
       const allJobs = allRes?.ok ? allRes.jobs : [];
 
@@ -12580,6 +12603,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       mergeHealthStore.syncFromJobWorktrees(allJobSlots(), resolveSlotSessionId);
       await retryBlockedConversationMerges({ repos: targetRepos, signal }).catch(() => {});
       await retryBlockedIntentMerges({ repos: targetRepos, signal }).catch(() => {});
+      const doneAt = Date.now();
+      const doneSeq = store.slotMutationSeq;
+      for (const repo of targetRepos) {
+        lastReconcileByRepo.set(pathKey(repo), { at: doneAt, seq: doneSeq });
+      }
     };
 
     const run = reconcileQueue.catch(() => {}).then(async () => {
