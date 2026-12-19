@@ -2779,6 +2779,312 @@ window.__ModuleLoader__.load({
         }) : null);
     }
 
+    const SUBAGENT_POLL_MS = 8000;
+    const SUBAGENT_CSS = `
+      .dcc-sub-dock { margin: 0 0 6px; font-size: 12px; color: var(--dsw-alias-label-primary); }
+      .dcc-sub-bar { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; cursor: pointer; line-height: 1.4; }
+      .dcc-sub-bar:hover { background: var(--dsw-alias-bg-layer-2); border-color: var(--dsw-alias-border-l4); }
+      .dcc-sub-dot { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; display: inline-block; flex: none; }
+      .dcc-sub-backdrop { position: fixed; inset: 0; z-index: 9999; background: rgba(0,0,0,0.52); display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
+      .dcc-sub-modal { width: min(1080px, 96vw); height: min(760px, 90vh); background: var(--dsw-alias-bg-layer-0, #18181b); color: var(--dsw-alias-label-primary, #f4f4f5); border: 1px solid var(--dsw-alias-border-l3, #3f3f46); border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.45); display: flex; flex-direction: column; overflow: hidden; font-size: 13px; }
+      .dcc-sub-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); flex: none; }
+      .dcc-sub-head-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; min-width: 0; }
+      .dcc-sub-head-meta { font-size: 12px; font-weight: 400; color: var(--dsw-alias-label-secondary, #a1a1aa); }
+      .dcc-sub-head-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+      .dcc-sub-btn { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-1, #27272a); color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
+      .dcc-sub-btn:hover { background: var(--dsw-alias-bg-layer-2, #3f3f46); }
+      .dcc-sub-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+      .dcc-sub-btn-primary { background: var(--dsw-alias-state-business-primary, #4d6bfe); border-color: transparent; color: #fff; }
+      .dcc-sub-btn-primary:hover { opacity: 0.92; background: var(--dsw-alias-state-business-primary, #4d6bfe); }
+      .dcc-sub-body { flex: 1; min-height: 0; display: flex; }
+      .dcc-sub-list { width: 280px; flex: none; border-right: 1px solid var(--dsw-alias-border-l2, #27272a); overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+      .dcc-sub-item { text-align: left; width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: inherit; cursor: pointer; font: inherit; display: flex; flex-direction: column; gap: 4px; }
+      .dcc-sub-item:hover { background: var(--dsw-alias-bg-layer-1, #27272a); }
+      .dcc-sub-item.active { background: var(--dsw-alias-bg-layer-2, #2e3240); border-color: var(--dsw-alias-state-business-primary, #4d6bfe); }
+      .dcc-sub-item-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; }
+      .dcc-sub-badge { font-weight: 600; color: var(--dsw-alias-label-secondary, #a1a1aa); }
+      .dcc-sub-status { padding: 1px 6px; border-radius: 999px; font-size: 11px; }
+      .dcc-sub-status-running { background: rgba(245,158,11,0.18); color: #f59e0b; }
+      .dcc-sub-status-completed { background: rgba(34,197,94,0.16); color: #22c55e; }
+      .dcc-sub-status-error { background: rgba(239,68,68,0.18); color: #ef4444; }
+      .dcc-sub-status-aborted { background: rgba(161,161,170,0.18); color: #a1a1aa; }
+      .dcc-sub-item-title { font-size: 12.5px; font-weight: 500; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+      .dcc-sub-item-meta { font-size: 11px; color: var(--dsw-alias-label-secondary, #a1a1aa); }
+      .dcc-sub-detail { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+      .dcc-sub-detail-head { padding: 10px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none; }
+      .dcc-sub-detail-title { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dcc-sub-detail-sub { font-size: 11px; color: var(--dsw-alias-label-secondary, #a1a1aa); margin-top: 2px; }
+      .dcc-sub-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+      .dcc-sub-msg { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l2, #27272a); background: var(--dsw-alias-bg-layer-1, #202024); }
+      .dcc-sub-msg-user { border-left: 3px solid var(--dsw-alias-state-business-primary, #4d6bfe); }
+      .dcc-sub-msg-assistant { border-left: 3px solid #22c55e; }
+      .dcc-sub-msg-error { border-left: 3px solid #ef4444; background: rgba(239,68,68,0.08); }
+      .dcc-sub-msg-role { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary, #a1a1aa); margin-bottom: 6px; display: flex; justify-content: space-between; }
+      .dcc-sub-msg-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; user-select: text; }
+      .dcc-sub-tools { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
+      .dcc-sub-tool-pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2, #2d2d34); color: var(--dsw-alias-label-secondary, #d4d4d8); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dcc-sub-ask { padding: 10px 14px; border-top: 1px solid var(--dsw-alias-border-l2, #27272a); display: flex; gap: 8px; align-items: center; flex: none; }
+      .dcc-sub-ask input { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-1, #27272a); color: inherit; font: inherit; font-size: 12.5px; }
+      .dcc-sub-empty { padding: 28px 18px; color: var(--dsw-alias-label-secondary, #a1a1aa); text-align: center; line-height: 1.7; }
+    `;
+
+    function formatSubagentDuration(item) {
+      if (!item?.startedAt) return '';
+      const end = item.finishedAt || Date.now();
+      const sec = Math.max(0, Math.round((end - item.startedAt) / 1000));
+      if (sec < 60) return `${sec}秒`;
+      const min = Math.floor(sec / 60);
+      const rem = sec % 60;
+      return rem > 0 ? `${min}分${rem}秒` : `${min}分钟`;
+    }
+
+    function subagentStatusMeta(status) {
+      if (status === 'running') return { label: '运行中', cls: 'dcc-sub-status-running' };
+      if (status === 'error') return { label: '出错', cls: 'dcc-sub-status-error' };
+      if (status === 'aborted') return { label: '已停止', cls: 'dcc-sub-status-aborted' };
+      return { label: '已完成', cls: 'dcc-sub-status-completed' };
+    }
+
+    function SubagentsModal({ sessionId, subagents, loadingList, listError, onRefreshList, onOpenSidebarTasks, onClose }) {
+      const [selectedId, setSelectedId] = useState(() => subagents[0]?.childId || null);
+      const [transcript, setTranscript] = useState(null);
+      const [loadingTr, setLoadingTr] = useState(false);
+      const [trError, setTrError] = useState('');
+      const [askText, setAskText] = useState('');
+      const [asking, setAsking] = useState(false);
+      const [askNotice, setAskNotice] = useState('');
+
+      useEffect(() => {
+        if (!subagents.length) { setSelectedId(null); return; }
+        if (!selectedId || !subagents.some((s) => s.childId === selectedId)) {
+          setSelectedId(subagents[0].childId);
+        }
+      }, [subagents, selectedId]);
+
+      useEffect(() => {
+        const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [onClose]);
+
+      const loadTranscript = async (cid, signal) => {
+        if (!sessionId || !cid) return;
+        setLoadingTr(true);
+        setTrError('');
+        try {
+          const res = await api(`/session/subagent/transcript?session_id=${encodeURIComponent(sessionId)}&child_id=${encodeURIComponent(cid)}`, signal);
+          setTranscript(res.transcript ?? null);
+        } catch (err) {
+          if (err?.name !== 'AbortError') setTrError(err?.message || '读取对话失败');
+        } finally {
+          setLoadingTr(false);
+        }
+      };
+
+      useEffect(() => {
+        if (!selectedId) { setTranscript(null); return undefined; }
+        const ac = new AbortController();
+        loadTranscript(selectedId, ac.signal);
+        return () => ac.abort();
+      }, [sessionId, selectedId]);
+
+      const selected = subagents.find((s) => s.childId === selectedId) || null;
+      const runningCount = subagents.filter((s) => s.status === 'running').length;
+
+      const submitAsk = async () => {
+        const prompt = askText.trim();
+        if (!selected || !prompt || asking) return;
+        setAsking(true);
+        setAskNotice('');
+        try {
+          await api('/session/subagent/ask', undefined, { sessionId, childId: selected.childId, prompt });
+          setAskText('');
+          setAskNotice('已发送追问，子代理正在保留原上下文继续执行（完成后会在主对话弹出结果卡片）。');
+          onRefreshList();
+          setTimeout(() => loadTranscript(selected.childId), 1200);
+        } catch (err) {
+          setAskNotice(`发送失败：${err?.message || '请稍后重试'}`);
+        } finally {
+          setAsking(false);
+        }
+      };
+
+      const modal = h('div', {
+        className: 'dcc-sub-backdrop',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': '子代理列表与完整对话面板',
+        onClick: (e) => { if (e.target === e.currentTarget) onClose(); },
+      },
+        h('div', { className: 'dcc-sub-modal' },
+          h('div', { className: 'dcc-sub-head' },
+            h('div', { className: 'dcc-sub-head-title' },
+              h('span', null, '子代理列表与历史对话'),
+              h('span', { className: 'dcc-sub-head-meta' },
+                `共 ${subagents.length} 个${runningCount > 0 ? ` · ${runningCount} 个运行中` : ''}`)),
+            h('div', { className: 'dcc-sub-head-actions' },
+              onOpenSidebarTasks ? h('button', { type: 'button', className: 'dcc-sub-btn', onClick: () => { onOpenSidebarTasks(); onClose(); } }, '打开右侧栏任务页') : null,
+              h('button', { type: 'button', className: 'dcc-sub-btn', disabled: loadingList, onClick: onRefreshList }, loadingList ? '刷新中…' : '刷新列表'),
+              h('button', { type: 'button', className: 'dcc-sub-btn', onClick: onClose }, '关闭'))),
+          h('div', { className: 'dcc-sub-body' },
+            h('div', { className: 'dcc-sub-list' },
+              listError ? h('div', { className: 'dcc-error', style: { padding: '8px' } }, listError) : null,
+              !subagents.length && !loadingList
+                ? h('div', { className: 'dcc-sub-empty' }, '当前对话还没有子代理。发送 /ds <任务> 或 /derive <任务> 即可启动并行子代理。')
+                : subagents.map((item) => {
+                  const st = subagentStatusMeta(item.status);
+                  const badge = Number.isInteger(item.seq) && item.seq > 0
+                    ? `#${item.seq}${item.name ? ` · ${item.name}` : ''}`
+                    : (item.name || item.childId.slice(0, 8));
+                  const execLabel = item.nativeOnly ? '原生子代理' : (item.direct ? 'DeepSeek 直执' : '指挥 Gemini');
+                  const dur = formatSubagentDuration(item);
+                  return h('button', {
+                    key: item.childId,
+                    type: 'button',
+                    className: `dcc-sub-item${item.childId === selectedId ? ' active' : ''}`,
+                    onClick: () => { setSelectedId(item.childId); setAskNotice(''); },
+                  },
+                    h('div', { className: 'dcc-sub-item-top' },
+                      h('span', { className: 'dcc-sub-badge' }, badge),
+                      h('span', { className: `dcc-sub-status ${st.cls}` }, st.label)),
+                    h('div', { className: 'dcc-sub-item-title' }, item.title || '子代理任务'),
+                    h('div', { className: 'dcc-sub-item-meta' }, `${execLabel}${dur ? ` · ${dur}` : ''}`));
+                })),
+            h('div', { className: 'dcc-sub-detail' },
+              selected ? h('div', { className: 'dcc-sub-detail-head' },
+                h('div', { style: { minWidth: 0, flex: 1 } },
+                  h('div', { className: 'dcc-sub-detail-title' }, selected.title || selected.name || selected.childId),
+                  h('div', { className: 'dcc-sub-detail-sub' }, `ID: ${selected.childId}${selected.name ? ` · ${selected.name}` : ''}${selected.mode ? ` · ${selected.mode}` : ''}`)),
+                h('button', {
+                  type: 'button',
+                  className: 'dcc-sub-btn',
+                  disabled: loadingTr,
+                  onClick: () => loadTranscript(selected.childId),
+                }, loadingTr ? '加载中…' : '刷新对话')) : null,
+              h('div', { className: 'dcc-sub-messages' },
+                !selected ? h('div', { className: 'dcc-sub-empty' }, '在左侧点击任意一个子代理，即可查看它的完整对话内容。')
+                  : trError ? h('div', { className: 'dcc-error' }, trError)
+                    : loadingTr && !transcript ? h('div', { className: 'dcc-sub-empty' }, '正在读取该子代理的对话记录…')
+                      : !(transcript?.messages?.length) ? h('div', { className: 'dcc-sub-empty' }, '该子代理暂未记录可展示的正文对话。')
+                        : transcript.messages.map((m, idx) => {
+                          const roleCls = m.role === 'user' ? 'dcc-sub-msg-user' : m.role === 'error' ? 'dcc-sub-msg-error' : 'dcc-sub-msg-assistant';
+                          const roleLabel = m.role === 'user' ? '👤 任务 / 追问' : m.role === 'error' ? `❌ 异常结束（${m.stopReason || 'error'}）` : '🤖 子代理回复';
+                          return h('div', { key: `${m.seq ?? idx}-${idx}`, className: `dcc-sub-msg ${roleCls}` },
+                            h('div', { className: 'dcc-sub-msg-role' },
+                              h('span', null, roleLabel),
+                              m.time ? h('span', null, new Date(m.time).toLocaleTimeString()) : null),
+                            Array.isArray(m.toolCalls) && m.toolCalls.length > 0
+                              ? h('div', { className: 'dcc-sub-tools' },
+                                m.toolCalls.map((tc, tIdx) => h('span', { key: `${tc.name}-${tIdx}`, className: 'dcc-sub-tool-pill', title: tc.summary || tc.name },
+                                  tc.summary ? `🔧 ${tc.name}: ${tc.summary}` : `🔧 ${tc.name}`)))
+                              : null,
+                            m.text ? h('div', { className: 'dcc-sub-msg-text' }, m.text) : null);
+                        })),
+              selected && selected.mode !== 'one-shot' ? h('div', null,
+                askNotice ? h('div', { style: { padding: '4px 14px', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #a1a1aa)' } }, askNotice) : null,
+                h('div', { className: 'dcc-sub-ask' },
+                  h('input', {
+                    type: 'text',
+                    value: askText,
+                    placeholder: '向这个子代理继续追问（保留它的完整上下文）…',
+                    disabled: asking,
+                    onChange: (e) => setAskText(e.target.value),
+                    onKeyDown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitAsk(); } },
+                  }),
+                  h('button', {
+                    type: 'button',
+                    className: 'dcc-sub-btn dcc-sub-btn-primary',
+                    disabled: asking || !askText.trim(),
+                    onClick: submitAsk,
+                  }, asking ? '发送中…' : '发送追问'))) : null))));
+
+      if (createPortal && typeof document !== 'undefined' && document.body) {
+        return createPortal(modal, document.body);
+      }
+      return modal;
+    }
+
+    function makeSubagentsDock(clientCtx) {
+      return function SubagentsDock(props) {
+        const sessionId = typeof props?.sessionId === 'string' ? props.sessionId
+          : (typeof props?.session?.id === 'string' ? props.session.id : '');
+        const [subagents, setSubagents] = useState([]);
+        const [loading, setLoading] = useState(false);
+        const [error, setError] = useState('');
+        const [open, setOpen] = useState(false);
+
+        const refresh = async (signal) => {
+          if (!sessionId) return;
+          setLoading(true);
+          try {
+            const res = await api(`/session/subagents?session_id=${encodeURIComponent(sessionId)}`, signal);
+            setSubagents(Array.isArray(res?.subagents) ? res.subagents : []);
+            setError('');
+          } catch (err) {
+            if (err?.name !== 'AbortError') setError(err?.message || '读取子代理列表失败');
+          } finally {
+            setLoading(false);
+          }
+        };
+
+        useEffect(() => {
+          if (!sessionId) { setSubagents([]); return undefined; }
+          const ac = new AbortController();
+          refresh(ac.signal);
+          const timer = setInterval(() => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            refresh();
+          }, SUBAGENT_POLL_MS);
+          return () => { ac.abort(); clearInterval(timer); };
+        }, [sessionId]);
+
+        if (!sessionId) return null;
+        const runningCount = subagents.filter((s) => s.status === 'running').length;
+        const label = subagents.length > 0
+          ? (runningCount > 0 ? `子代理 (${subagents.length} · ${runningCount} 运行中)` : `子代理 (${subagents.length})`)
+          : '子代理';
+
+        const openSidebarTasks = () => {
+          try {
+            const sidebar = clientCtx?.get?.('betterSidebar');
+            if (sidebar && typeof sidebar.openTab === 'function') {
+              sidebar.openTab({ type: 'subagent', title: '任务管理' });
+              return true;
+            }
+          } catch {}
+          return false;
+        };
+        const hasSidebar = Boolean(clientCtx?.get?.('betterSidebar')?.openTab);
+
+        return h('div', {
+          className: 'dcc-sub-dock',
+          'data-dcc-subagents-dock': sessionId,
+          'data-dcc-subagent-count': String(subagents.length),
+          'data-dcc-subagent-running': String(runningCount),
+        },
+          h('style', null, SUBAGENT_CSS),
+          h('button', {
+            type: 'button',
+            className: 'dcc-sub-bar',
+            'aria-haspopup': 'dialog',
+            'aria-expanded': open ? 'true' : 'false',
+            title: '查看当前对话的所有历史与运行中子代理及完整对话记录',
+            onClick: () => { setOpen(true); refresh(); },
+          },
+            runningCount > 0 ? h('span', { className: 'dcc-sub-dot', 'aria-hidden': 'true' }) : h('span', { 'aria-hidden': 'true' }, '🤖'),
+            h('span', null, label)),
+          open ? h(SubagentsModal, {
+            sessionId,
+            subagents,
+            loadingList: loading,
+            listError: error,
+            onRefreshList: () => refresh(),
+            onOpenSidebarTasks: hasSidebar ? openSidebarTasks : null,
+            onClose: () => setOpen(false),
+          }) : null);
+      };
+    }
+
     function apply(ctx) {
       ctx.inject(['slots'], (ctx) => {
         const slots = ctx.get('slots');
@@ -2801,11 +3107,18 @@ window.__ModuleLoader__.load({
                 order: 15,
                 inject: (sessionId) => ({ sessionId }),
               }, IntentsDock);
+              const unregisterSub = slots.register({
+                name: 'conversation.input.dock',
+                id: 'dsh-codex-conductor-subagents',
+                order: 16,
+                inject: (sessionId) => ({ sessionId }),
+              }, makeSubagentsDock(ctx));
               dockSlotRegistered = true;
               dockSlotError = null;
               return () => {
                 dockSlotRegistered = false;
                 unregister?.();
+                unregisterSub?.();
               };
             } catch (error) {
               dockSlotRegistered = false;
@@ -2828,6 +3141,6 @@ window.__ModuleLoader__.load({
       intentStateMeta, intentStateLabel, overviewStateMeta, overviewStateLabel, summarizeProjectCounts,
       sortIntents, textUnits, truncateByUnits, buildCollapsedIntents,
       formatJobCounts, formatIntentTime, readIntentExpanded, writeIntentExpanded, normalizeIntentsPayload,
-      IntentsList, IntentsDock, ProjectOverviewContent };
+      IntentsList, IntentsDock, ProjectOverviewContent, SubagentsModal, makeSubagentsDock };
   },
 });

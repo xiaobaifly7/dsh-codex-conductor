@@ -204,6 +204,7 @@ function fileVersion(file) {
 // No runner commands come from HTTP input; file names from HTTP are only matched against fixed directory listings.
 export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerInjected = false, executorFile, geminiHistoryFile, pendingNotices,
   history = () => null, handover = () => null, answerHandover, autoAnswer, overview = null, sessionIntents = null, deriveSession = null,
+  sessionSubagents = null, subagentTranscript = null, subagentAsk = null,
   selftestDirectory = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'dsh-codex-conductor') }) {
   let saving = false;
   const selftests = new Map();
@@ -231,6 +232,9 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       '/doctor': ['GET'], '/gemini': ['GET'], '/session/send': ['POST'], '/session/resume': ['POST'], '/session/goal': ['POST'],
       '/session/derive': ['POST'],
       '/session/intents': ['GET'],
+      '/session/subagents': ['GET'],
+      '/session/subagent/transcript': ['GET'],
+      '/session/subagent/ask': ['POST'],
       '/session/results': ['GET'], '/selftest/request': ['GET'], '/selftest/result': ['POST'],
       '/handover/request': ['POST'], '/handover/answer': ['POST'], '/auto-answer/action': ['POST'],
       '/workspace/overview': ['GET'] };
@@ -238,12 +242,15 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
     if (!known[route].includes(method)) throw bad('打开方式不正确，请使用面板上的按钮重试。', 405);
     const allowedQuery = { '/jobs': ['filter', 'offset', 'q'], '/output': ['job_id', 'offset', 'limit', 'artifact'],
       '/prompt': method === 'GET' ? ['kind'] : [], '/prompt/backups': ['kind'], '/prompt/backup': ['kind', 'name'],
-      '/workspace/overview': ['days'], '/session/intents': ['session_id'] }[route] ?? [];
+      '/workspace/overview': ['days'], '/session/intents': ['session_id'],
+      '/session/subagents': ['session_id'],
+      '/session/subagent/transcript': ['session_id', 'child_id'] }[route] ?? [];
     object(query, allowedQuery);
     if (method === 'POST' && route !== '/settings' && route !== '/selftest/result') object(body, { '/prompt': ['text', 'kind'],
       '/cancel': ['job_id', 'confirm'], '/rollback': ['job_id', 'confirm', 'check'], '/settings/apply': ['changes', 'confirm'], '/session/send': ['sessionId', 'message', 'queue'],
       '/session/resume': ['sessions', 'message'], '/session/goal': ['sessionId', 'objective', 'maxGoalRounds'],
       '/session/derive': ['sessionId', 'task'],
+      '/session/subagent/ask': ['sessionId', 'childId', 'prompt'],
       '/handover/request': ['sessionId', 'note', 'revert', 'force'], '/handover/answer': ['sessionId', 'accept'],
       '/auto-answer/action': ['id', 'action'] }[route] ?? []);
     if (route === '/selftest/request') {
@@ -316,6 +323,32 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
         throw bad('会话编号不正确，请刷新后重试。');
       }
       return await sessionIntents({ sessionId: query.session_id, signal });
+    }
+    if (route === '/session/subagents') {
+      if (typeof sessionSubagents !== 'function') throw bad('当前环境不支持子代理列表查询。', 501);
+      if (typeof query.session_id !== 'string' || !SESSION_ID.test(query.session_id)) {
+        throw bad('会话编号不正确，请刷新后重试。');
+      }
+      return await sessionSubagents({ sessionId: query.session_id, signal });
+    }
+    if (route === '/session/subagent/transcript') {
+      if (typeof subagentTranscript !== 'function') throw bad('当前环境不支持查看子代理对话记录。', 501);
+      if (typeof query.session_id !== 'string' || !SESSION_ID.test(query.session_id) ||
+          typeof query.child_id !== 'string' || !SESSION_ID.test(query.child_id)) {
+        throw bad('会话或子代理编号不正确，请刷新后重试。');
+      }
+      return await subagentTranscript({ sessionId: query.session_id, childId: query.child_id, signal });
+    }
+    if (route === '/session/subagent/ask') {
+      if (typeof subagentAsk !== 'function') throw bad('当前环境不支持向子代理发送追问。', 501);
+      if (typeof body.sessionId !== 'string' || !SESSION_ID.test(body.sessionId) ||
+          typeof body.childId !== 'string' || !SESSION_ID.test(body.childId)) {
+        throw bad('会话或子代理编号不正确，请刷新后重试。');
+      }
+      if (typeof body.prompt !== 'string' || !body.prompt.trim() || Array.from(body.prompt.trim()).length > 4000) {
+        throw bad('追问内容不能为空且不能超过 4000 个字，请检查后重试。');
+      }
+      return await subagentAsk({ sessionId: body.sessionId, childId: body.childId, prompt: body.prompt.trim(), signal });
     }
     if (route === '/settings' && method === 'GET') return panelSettings(cfg);
     if (['/settings', '/settings/apply', '/settings/cancel', '/reload'].includes(route)) {
@@ -527,7 +560,7 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
     return { saved: true };
   }
   return (method, pathname, query, body) => method === 'GET' &&
-    ['/status', '/jobs', '/attention', '/output', '/workspace/overview', '/session/intents'].includes(pathname.slice(PANEL_PATH.length))
+    ['/status', '/jobs', '/attention', '/output', '/workspace/overview', '/session/intents', '/session/subagents', '/session/subagent/transcript'].includes(pathname.slice(PANEL_PATH.length))
     ? queryWithTimeout((signal) => api(method, pathname, query, body, signal), undefined, 15_000)
     : api(method, pathname, query, body);
 }

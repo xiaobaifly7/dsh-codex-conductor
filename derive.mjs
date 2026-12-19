@@ -946,23 +946,28 @@ export function formatDeriveStatusBoard(runs, { now = Date.now(), parentDirect =
 
   const lines = [`当前对话并行分身（${countParts.join(' / ')}）：`];
   for (const r of list) {
-    const execLabel = `${r.direct ? 'DeepSeek 直接执行' : '指挥 Gemini'}${r.goal ? '｜Goal 跑到底' : ''}`;
-    const seqLabel = `#${r.seq}`;
+    const execLabel = r.nativeOnly
+      ? '原生子代理'
+      : `${r.direct ? 'DeepSeek 直接执行' : '指挥 Gemini'}${r.goal ? '｜Goal 跑到底' : ''}`;
+    const hasSeq = Number.isInteger(r.seq) && r.seq > 0;
+    const seqLabel = hasSeq ? `#${r.seq}` : (r.name || String(r.childId || '').slice(0, 8));
+    const namePart = hasSeq && r.name ? `｜${r.name}` : '';
     if (r.status === 'running') {
-      const elapsed = formatDurationZh(now - (Number(r.startedAt) || now));
-      lines.push(`${seqLabel} ⏳ 运行中（已跑 ${elapsed}｜${execLabel}）《${r.title}》`);
-    } else if (r.status === 'completed') {
-      const dur = formatDurationZh((Number(r.finishedAt) || now) - (Number(r.startedAt) || now));
-      lines.push(`${seqLabel} ✅ 已完成（用时 ${dur}｜${execLabel}｜已汇回）《${r.title}》`);
+      const elapsed = r.startedAt ? formatDurationZh(now - (Number(r.startedAt) || now)) : '';
+      lines.push(`${seqLabel} ⏳ 运行中（${elapsed ? `已跑 ${elapsed}｜` : ''}${execLabel}${namePart}）《${r.title || '子代理任务'}》`);
+    } else if (r.status === 'completed' || r.status === 'idle') {
+      const dur = r.startedAt ? formatDurationZh((Number(r.finishedAt) || now) - (Number(r.startedAt) || now)) : '';
+      lines.push(`${seqLabel} ✅ 已完成（${dur ? `用时 ${dur}｜` : ''}${execLabel}${namePart}${r.nativeOnly ? '' : '｜已汇回'}）《${r.title || '子代理任务'}》`);
       if (r.summary) lines.push(`   结论：${r.summary}`);
     } else {
       const icon = r.status === 'aborted' ? '⚠️ 已停止' : '❌ 未完成';
-      const dur = formatDurationZh((Number(r.finishedAt) || now) - (Number(r.startedAt) || now));
-      lines.push(`${seqLabel} ${icon}（用时 ${dur}｜${execLabel}）《${r.title}》`);
+      const dur = r.startedAt ? formatDurationZh((Number(r.finishedAt) || now) - (Number(r.startedAt) || now)) : '';
+      lines.push(`${seqLabel} ${icon}（${dur ? `用时 ${dur}｜` : ''}${execLabel}${namePart}）《${r.title || '子代理任务'}》`);
       if (r.summary) lines.push(`   说明：${r.summary}`);
     }
   }
-  lines.push('用法：/derive <任务>（默认指挥 Gemini）｜/ds <任务>（DeepSeek 直接执行，加 --goal 跑到底）｜/ds-goal <目标>（当前对话直执跑到底）');
+  lines.push('查看完整对话：/ds show <编号或名字>（加 --full 看全文）｜继续追问：/ds ask <编号或名字> <内容>');
+  lines.push('新开并行：/derive <任务>（指挥 Gemini）｜/ds <任务>（DeepSeek 直做，加 --goal 跑到底）');
   return lines.join('\n');
 }
 
@@ -1047,6 +1052,39 @@ export function createDeriveRunStore(stateDirectory, { maxRuns = 120, maxOverflo
       if (summary) entry.summary = summary;
       save();
       return entry;
+    },
+    markRunningForFollowup(parentId, childId, { name = null, title = null, direct = false, startedAt = Date.now() } = {}) {
+      let entry = state.runs.find((r) => r.parentId === parentId && r.childId === childId);
+      if (!entry) {
+        const existing = state.runs.filter((r) => r.parentId === parentId);
+        const nextSeq = existing.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0) + 1;
+        entry = {
+          seq: nextSeq,
+          parentId,
+          childId,
+          name: name || null,
+          title: title || name || '子代理追问',
+          provider: 'spawn',
+          mode: 'full',
+          direct: Boolean(direct),
+          goal: false,
+          status: 'running',
+          startedAt,
+          finishedAt: null,
+          summary: '',
+          stopReason: null,
+        };
+        state.runs.push(entry);
+        if (state.runs.length > maxRuns) state.runs = state.runs.slice(-maxRuns);
+      } else {
+        entry.status = 'running';
+        entry.startedAt = startedAt;
+        entry.finishedAt = null;
+        entry.stopReason = null;
+        if (name && !entry.name) entry.name = name;
+      }
+      save();
+      return { ...entry };
     },
     listForParent(parentId) {
       return state.runs.filter((r) => r.parentId === parentId).map((r) => ({ ...r }));
@@ -1588,4 +1626,508 @@ export async function steerDeriveSession({ ctx, sessionId, task, deliverWaitMs =
     );
   }
   return { steered: true, sessionId, delivered: delivery.delivered };
+}
+
+// ── 子代理历史浏览、完整对话查看与原地追问（/ds show、/ds ask 及桌面端面板共用） ──
+
+const SUBAGENT_NOISE_SOURCES = new Set([
+  'hooks-codex',
+  'tool-contract-guard',
+  'tool-result-loop-guard',
+  'hindsight-crossbank',
+  'hindsight-memory',
+  'repeat-tool-reminder',
+  'system',
+  'runtime-context',
+]);
+
+export function parseDeriveSubcommand(rawInput) {
+  const trimmed = String(rawInput ?? '').trim();
+  if (!trimmed) return null;
+  if (isDeriveStatusQuery(trimmed)) return { action: 'list' };
+
+  const showMatch = trimmed.match(/^(?:show|view|log|logs|history|查看|看|历史)(?:\s+([\s\S]*))?$/i);
+  if (showMatch) {
+    const rest = String(showMatch[1] ?? '').trim();
+    const tokens = rest ? rest.split(/\s+/).filter(Boolean) : [];
+    let full = false;
+    let target = null;
+    for (const tok of tokens) {
+      if (/^(?:--full|-f|--all|全文|完整)$/i.test(tok)) {
+        full = true;
+      } else if (!target) {
+        target = tok;
+      }
+    }
+    return { action: 'show', target, full };
+  }
+
+  const askMatch = trimmed.match(/^(?:ask|reply|cont|continue|followup|追问|继续|回复)(?:\s+([\s\S]*))?$/i);
+  if (askMatch) {
+    const rest = String(askMatch[1] ?? '').trim();
+    if (!rest) return { action: 'ask', target: null, prompt: '' };
+    const firstSpace = rest.search(/\s/);
+    if (firstSpace < 0) return { action: 'ask', target: rest, prompt: '' };
+    const target = rest.slice(0, firstSpace).trim();
+    const prompt = rest.slice(firstSpace + 1).trim();
+    return { action: 'ask', target, prompt };
+  }
+
+  return null;
+}
+
+function normalizeActivityStatus(activity, fallbackStatus) {
+  if (activity === 'running') return 'running';
+  if (fallbackStatus && fallbackStatus !== 'running') return fallbackStatus;
+  if (activity === 'idle') return 'completed';
+  if (activity === 'error' || activity === 'failed') return 'error';
+  if (activity === 'aborted' || activity === 'stopped') return 'aborted';
+  return fallbackStatus || 'completed';
+}
+
+export async function listSessionSubagents({ ctx, parentId, deriveRunStore, signal } = {}) {
+  if (typeof parentId !== 'string' || !parentId) return [];
+  const byId = new Map();
+
+  const tracked = typeof deriveRunStore?.listForParent === 'function' ? deriveRunStore.listForParent(parentId) : [];
+  for (const run of tracked) {
+    if (!run?.childId) continue;
+    byId.set(run.childId, {
+      childId: run.childId,
+      parentId: run.parentId ?? parentId,
+      seq: Number.isInteger(run.seq) ? run.seq : null,
+      name: run.name || null,
+      title: run.title || '并行任务',
+      provider: run.provider || 'spawn',
+      mode: 'continuable',
+      direct: Boolean(run.direct),
+      goal: Boolean(run.goal),
+      status: run.status || 'completed',
+      stopReason: run.stopReason ?? null,
+      startedAt: Number(run.startedAt) || null,
+      finishedAt: Number(run.finishedAt) || null,
+      summary: run.summary || '',
+      depth: 1,
+      nativeOnly: false,
+    });
+  }
+
+  const subagentsSvc = ctx?.get?.('subagents');
+  if (typeof subagentsSvc?.listDescendants === 'function') {
+    try {
+      const descendants = await subagentsSvc.listDescendants(parentId, signal);
+      if (Array.isArray(descendants)) {
+        let idx = 0;
+        for (const item of descendants) {
+          idx += 1;
+          if (!item || item.kind !== 'child' || typeof item.id !== 'string' || !item.id) continue;
+          const prev = byId.get(item.id);
+          const mode = typeof item.mode === 'string' && item.mode ? item.mode : (prev?.mode ?? 'continuable');
+          const activity = typeof item.activity === 'string' ? item.activity : undefined;
+          const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim() : null;
+          if (prev) {
+            prev.name = prev.name || item.name || null;
+            prev.mode = mode;
+            prev.depth = Number.isInteger(item.depth) ? item.depth : prev.depth;
+            prev.parentId = item.parentId || prev.parentId;
+            if (activity) prev.status = normalizeActivityStatus(activity, prev.status);
+            if (!prev.title && label) prev.title = label;
+          } else {
+            byId.set(item.id, {
+              childId: item.id,
+              parentId: item.parentId || parentId,
+              seq: null,
+              name: item.name || null,
+              title: label || item.name || `子代理 ${idx}`,
+              provider: item.provider || 'native',
+              mode,
+              direct: false,
+              goal: false,
+              status: normalizeActivityStatus(activity, 'completed'),
+              stopReason: null,
+              startedAt: Number(item.createdAt) || null,
+              finishedAt: null,
+              summary: '',
+              depth: Number.isInteger(item.depth) ? item.depth : 1,
+              nativeOnly: true,
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // Also check live agents map for any running children not yet reflected in descendants
+  try {
+    const liveAgents = ctx?.get?.('agents')?.list?.() ?? [];
+    for (const ag of liveAgents) {
+      const hdr = ag?.session?.header;
+      if (!hdr?.id || hdr.parentSession !== parentId) continue;
+      const prev = byId.get(hdr.id);
+      if (prev) {
+        if (ag.status === 'running') prev.status = 'running';
+      } else {
+        byId.set(hdr.id, {
+          childId: hdr.id,
+          parentId,
+          seq: null,
+          name: null,
+          title: hdr.title || hdr.id.slice(0, 8),
+          provider: 'native',
+          mode: 'continuable',
+          direct: false,
+          goal: false,
+          status: ag.status === 'running' ? 'running' : 'completed',
+          stopReason: null,
+          startedAt: Number(hdr.createdAt) || null,
+          finishedAt: null,
+          summary: '',
+          depth: Number(hdr.delegationDepth) || 1,
+          nativeOnly: true,
+        });
+      }
+    }
+  } catch {}
+
+  const items = [...byId.values()];
+  items.sort((a, b) => {
+    const runDiff = (b.status === 'running' ? 1 : 0) - (a.status === 'running' ? 1 : 0);
+    if (runDiff !== 0) return runDiff;
+    const tDiff = (Number(b.startedAt) || 0) - (Number(a.startedAt) || 0);
+    if (tDiff !== 0) return tDiff;
+    const sDiff = (Number(b.seq) || 0) - (Number(a.seq) || 0);
+    if (sDiff !== 0) return sDiff;
+    return String(b.name || b.childId).localeCompare(String(a.name || a.childId), undefined, { numeric: true });
+  });
+  return items;
+}
+
+export function resolveSubagentTarget(subagents, target) {
+  const list = Array.isArray(subagents) ? subagents : [];
+  if (!list.length) return null;
+  const raw = String(target ?? '').trim();
+  if (!raw) return list[0];
+
+  const numMatch = raw.match(/^#?(\d+)$/);
+  if (numMatch) {
+    const num = Number(numMatch[1]);
+    const bySeq = list.find((s) => Number(s.seq) === num);
+    if (bySeq) return bySeq;
+    const byAgentName = list.find((s) => String(s.name || '').toLowerCase() === `agent-${num}`);
+    if (byAgentName) return byAgentName;
+  }
+
+  const lower = raw.toLowerCase();
+  const exactName = list.find((s) => String(s.name || '').toLowerCase() === lower);
+  if (exactName) return exactName;
+
+  const exactId = list.find((s) => String(s.childId || '').toLowerCase() === lower);
+  if (exactId) return exactId;
+
+  if (lower.length >= 4) {
+    const prefixMatches = list.filter((s) => String(s.childId || '').toLowerCase().startsWith(lower));
+    if (prefixMatches.length === 1) return prefixMatches[0];
+  }
+  return null;
+}
+
+function cleanSubagentUserPrompt(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('# 主对话并行子代理任务：') || raw.startsWith('# 派生')) {
+    const taskMatch = raw.match(/## 任务描述\r?\n([\s\S]*?)(?:\r?\n## |$)/);
+    const quoteMatch = raw.match(/## 引用自原对话的内容\r?\n([\s\S]*?)(?:\r?\n## |$)/);
+    const parts = [];
+    if (taskMatch?.[1]?.trim()) parts.push(taskMatch[1].trim());
+    if (quoteMatch?.[1]?.trim()) parts.push(`【引用】\n${quoteMatch[1].trim()}`);
+    if (parts.length) return parts.join('\n\n');
+  }
+  return raw;
+}
+
+function isInjectedNoiseUserMessage(data, text) {
+  const kind = data?.source?.kind;
+  if (typeof kind === 'string' && SUBAGENT_NOISE_SOURCES.has(kind)) return true;
+  if (!text) return true;
+  if (/^<(?:skill_content|system-reminder|hindsight_cross_bank_memory|hindsight_memory)\b/i.test(text)) return true;
+  if (/^\[本机工具契约\s+v\d+\]/.test(text)) return true;
+  if (/^This session may have run before\. Call mcp__context-mode/.test(text)) return true;
+  return false;
+}
+
+function summarizeToolArg(name, argsRaw) {
+  try {
+    const obj = typeof argsRaw === 'string' ? JSON.parse(argsRaw) : (argsRaw && typeof argsRaw === 'object' ? argsRaw : null);
+    if (!obj) return '';
+    const pick = obj.command ?? obj.pattern ?? obj.path ?? obj.query ?? obj.url ?? obj.task ?? obj.file ?? '';
+    if (typeof pick === 'string' && pick.trim()) return clipText(pick.trim().replace(/\s+/g, ' '), 90);
+  } catch {}
+  return '';
+}
+
+export async function readSubagentTranscript({ ctx, childId, signal, maxMessages = 80, maxCharsPerMessage = 6000 } = {}) {
+  if (typeof childId !== 'string' || !childId) {
+    return { childId: '', title: null, mode: null, totalEvents: 0, totalMessages: 0, messages: [], truncated: false };
+  }
+  let events = [];
+  let inheritedEventCount = 0;
+  let header = null;
+
+  const query = ctx?.get?.('sessionQuery');
+  if (typeof query?.readSurface === 'function') {
+    try {
+      const surface = await query.readSurface(childId);
+      header = surface?.session ?? null;
+      inheritedEventCount = Number(surface?.inheritedEventCount) || 0;
+      if (Array.isArray(surface?.events)) events = surface.events;
+    } catch {}
+  }
+  if (!events.length && typeof query?.listEvents === 'function') {
+    try {
+      const records = await query.listEvents(childId);
+      if (Array.isArray(records)) events = records.map((r) => r?.event ?? r).filter(Boolean);
+    } catch {}
+  }
+  if (!events.length) {
+    const liveSess = ctx?.get?.('sessions')?.get?.(childId) ?? ctx?.get?.('agents')?.get?.(childId)?.session;
+    if (liveSess) {
+      header = header ?? liveSess.header ?? null;
+      inheritedEventCount = Number(liveSess.inheritedEventCount) || inheritedEventCount;
+      if (typeof liveSess.ownEvents === 'function') {
+        events = liveSess.ownEvents();
+        inheritedEventCount = 0;
+      } else if (typeof liveSess.snapshotEvents === 'function') {
+        events = liveSess.snapshotEvents();
+      } else if (Array.isArray(liveSess.events)) {
+        events = liveSess.events;
+      } else if (Array.isArray(liveSess.log)) {
+        events = liveSess.log;
+      }
+    }
+  }
+  signal?.throwIfAborted?.();
+
+  let title = header?.title ?? null;
+  let mode = null;
+  const messages = [];
+  let pendingToolCalls = [];
+  let pendingReasoning = '';
+
+  const flushAssistant = ({ text, toolCalls, reasoning, time, seq }) => {
+    const cleanText = clipText(text, maxCharsPerMessage);
+    const mergedTools = [...pendingToolCalls, ...(toolCalls ?? [])];
+    const cleanReasoning = clipText(reasoning || pendingReasoning, 300);
+    pendingToolCalls = [];
+    pendingReasoning = '';
+    if (!cleanText && !mergedTools.length) return;
+    messages.push({
+      role: 'assistant',
+      text: cleanText,
+      ...(cleanReasoning ? { reasoningPreview: cleanReasoning } : {}),
+      toolCalls: mergedTools,
+      time: time ?? null,
+      seq: seq ?? null,
+    });
+  };
+
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
+    if (Number.isInteger(ev.seq) && ev.seq < inheritedEventCount) continue;
+    if (ev.type === 'session/title' && typeof ev.data?.title === 'string' && ev.data.title.trim()) {
+      title = ev.data.title.trim();
+      continue;
+    }
+    if (ev.type === 'subagent/descriptor' && typeof ev.data?.mode === 'string') {
+      mode = ev.data.mode;
+      if (!title && typeof ev.data?.label === 'string' && ev.data.label.trim()) title = ev.data.label.trim();
+      continue;
+    }
+    if (ev.type === 'user/message') {
+      if (pendingToolCalls.length) flushAssistant({ text: '', toolCalls: [], reasoning: '', time: ev.time, seq: ev.seq });
+      const data = ev.data ?? {};
+      const blocks = Array.isArray(data.content) ? data.content : [];
+      const rawText = blocks.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n').trim();
+      if (isInjectedNoiseUserMessage(data, rawText)) continue;
+      const cleaned = cleanSubagentUserPrompt(rawText);
+      if (!cleaned) continue;
+      messages.push({
+        role: 'user',
+        text: clipText(cleaned, maxCharsPerMessage),
+        time: ev.time ?? null,
+        seq: ev.seq ?? null,
+      });
+      continue;
+    }
+    if (ev.type === 'assistant/message') {
+      const msg = ev.data?.message ?? ev.data;
+      const blocks = Array.isArray(msg?.content) ? msg.content : [];
+      const textParts = [];
+      const toolCalls = [];
+      let reasoning = '';
+      for (const b of blocks) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+          textParts.push(b.text.trim());
+        } else if (b.type === 'reasoning' && typeof b.text === 'string' && b.text.trim()) {
+          reasoning = b.text.trim();
+        } else if (b.type === 'tool-call' || b.type === 'toolCall' || b.type === 'tool_use') {
+          const toolName = String(b.name ?? '').trim();
+          if (toolName) toolCalls.push({ name: toolName, summary: summarizeToolArg(toolName, b.arguments ?? b.input) });
+        }
+      }
+      const joinedText = textParts.join('\n\n').trim();
+      if (joinedText) {
+        flushAssistant({ text: joinedText, toolCalls, reasoning, time: ev.time, seq: ev.seq });
+      } else {
+        pendingToolCalls.push(...toolCalls);
+        if (reasoning) pendingReasoning = reasoning;
+      }
+      continue;
+    }
+    if (ev.type === 'turn/end') {
+      const kind = ev.data?.reason?.kind;
+      if (pendingToolCalls.length) {
+        flushAssistant({ text: '', toolCalls: [], reasoning: '', time: ev.time, seq: ev.seq });
+      }
+      if (kind && kind !== 'completed') {
+        const errMsg = ev.data?.reason?.error?.message || ev.data?.reason?.reason || kind;
+        messages.push({
+          role: 'error',
+          stopReason: kind,
+          text: String(errMsg),
+          time: ev.time ?? null,
+          seq: ev.seq ?? null,
+        });
+      }
+    }
+  }
+  if (pendingToolCalls.length) {
+    flushAssistant({ text: '', toolCalls: [], reasoning: '', time: null, seq: null });
+  }
+
+  const totalMessages = messages.length;
+  const truncated = totalMessages > maxMessages;
+  const sliced = truncated ? messages.slice(-maxMessages) : messages;
+  return {
+    childId,
+    title,
+    mode,
+    totalEvents: events.length,
+    totalMessages,
+    messages: sliced,
+    truncated,
+  };
+}
+
+export function formatSubagentTranscriptCard(subagent, transcript, { full = false, now = Date.now() } = {}) {
+  const s = subagent ?? {};
+  const idBadge = Number.isInteger(s.seq) && s.seq > 0
+    ? `#${s.seq}${s.name ? ` / ${s.name}` : ''}`
+    : (s.name || String(s.childId || '').slice(0, 8));
+  const statusMap = { running: '⏳ 运行中', completed: '✅ 已完成', idle: '✅ 已完成', error: '❌ 出错', aborted: '⚠️ 已停止' };
+  const statusLabel = statusMap[s.status] ?? s.status ?? '已完成';
+  const dur = s.startedAt
+    ? formatDurationZh((Number(s.finishedAt) || now) - (Number(s.startedAt) || now))
+    : '';
+  const title = s.title || transcript?.title || '子代理对话';
+  const targetRef = Number.isInteger(s.seq) && s.seq > 0 ? String(s.seq) : (s.name || String(s.childId || '').slice(0, 8));
+
+  const lines = [
+    `📜 子代理对话记录 ${idBadge}（${statusLabel}${dur ? `｜用时 ${dur}` : ''}）：${title}`,
+    `ID：${s.childId || transcript?.childId || '未知'}`,
+  ];
+
+  const msgs = Array.isArray(transcript?.messages) ? transcript.messages : [];
+  if (!msgs.length) {
+    lines.push('', '（暂未读取到该子代理的对话消息记录。）');
+  } else {
+    const budget = full ? 11_000 : 4_200;
+    const bodyBlocks = [];
+    for (const m of msgs) {
+      if (m.role === 'user') {
+        bodyBlocks.push(`👤 任务/追问：\n${clipText(m.text, full ? 1500 : 600)}`);
+      } else if (m.role === 'assistant') {
+        const sub = [];
+        if (Array.isArray(m.toolCalls) && m.toolCalls.length > 0) {
+          const counts = new Map();
+          for (const tc of m.toolCalls) counts.set(tc.name, (counts.get(tc.name) || 0) + 1);
+          const summary = [...counts.entries()].map(([k, v]) => (v > 1 ? `${k}×${v}` : k)).join('、');
+          sub.push(`🔧 调用工具：${summary}`);
+        }
+        if (m.text) sub.push(`🤖 回复：\n${clipText(m.text, full ? 4500 : 2200)}`);
+        if (sub.length) bodyBlocks.push(sub.join('\n'));
+      } else if (m.role === 'error') {
+        bodyBlocks.push(`❌ 回合结束（${m.stopReason || 'error'}）：${m.text}`);
+      }
+    }
+    const joined = bodyBlocks.join('\n\n────────\n\n');
+    const chars = Array.from(joined);
+    if (chars.length <= budget) {
+      lines.push('', joined);
+    } else {
+      // Keep the head (initial prompt) and the tail (latest conclusion)
+      const headBudget = Math.min(700, Math.floor(budget * 0.25));
+      const tailBudget = budget - headBudget;
+      lines.push(
+        '',
+        chars.slice(0, headBudget).join('').trimEnd(),
+        `\n…（中间省略 ${chars.length - budget} 字；发送 /ds show ${targetRef} --full 查看更完整记录）…\n`,
+        chars.slice(-tailBudget).join('').trimStart(),
+      );
+    }
+  }
+
+  lines.push('', `操作：/ds ask ${targetRef} <继续追问内容>｜/ds list 查看全部子代理`);
+  return lines.join('\n');
+}
+
+export async function askSubagentFollowup({
+  subagents,
+  targetSubagent,
+  prompt,
+  attachments = [],
+  onBeforePrompt = null,
+  signal,
+} = {}) {
+  const childId = targetSubagent?.childId;
+  if (typeof childId !== 'string' || !childId) {
+    return { status: 'failed', error: '缺少目标子代理 ID。' };
+  }
+  const cleanPrompt = String(prompt ?? '').trim();
+  if (!cleanPrompt) {
+    return { status: 'failed', error: '追问内容不能为空。' };
+  }
+  if (targetSubagent?.mode === 'one-shot') {
+    return { status: 'failed', error: `子代理 ${targetSubagent.name || childId} 是一次性（one-shot）子代理，不支持续聊追问；请用 /ds 新派一个任务。` };
+  }
+  if (!subagents || typeof subagents.prompt !== 'function') {
+    return { status: 'failed', error: '当前宿主不支持向子代理发送追问消息（subagents.prompt 不可用）。' };
+  }
+  if (typeof onBeforePrompt === 'function') {
+    try { await onBeforePrompt(childId); } catch {}
+  }
+  const normalizedAttachments = Array.isArray(attachments) ? attachments : [];
+  const content = [...normalizedAttachments, { type: 'text', text: cleanPrompt }];
+  try {
+    const activeSignal = signal ?? new AbortController().signal;
+    const res = await subagents.prompt({
+      childSessionId: childId,
+      delivery: 'queue',
+      content,
+      requestId: `derive-ask-${randomUUID()}`,
+    }, activeSignal);
+    return {
+      status: 'ok',
+      childId,
+      name: targetSubagent?.name ?? null,
+      seq: targetSubagent?.seq ?? null,
+      title: targetSubagent?.title ?? targetSubagent?.name ?? childId.slice(0, 8),
+      messageId: res?.messageId ?? null,
+    };
+  } catch (error) {
+    return {
+      status: 'failed',
+      error: `向子代理发送追问失败：${error?.message ?? error}`,
+    };
+  }
 }
