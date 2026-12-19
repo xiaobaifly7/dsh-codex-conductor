@@ -3626,18 +3626,57 @@ def observe_command(args, state, began, completed, command):
         state.setdefault("command_evidence", []).append((began, completed, kind, " ".join(words), identities))
 
 
+def _reported_dir_roots(root, reported_files, private):
+    """Extract real non-root subdirectories declared in structured.files_changed for a private worktree.
+    Supports plain directory entries ('tools/sub/') and annotated summaries ('tools/sub/ (3 files ...)').
+    Never treats '.', './', the worktree/cwd root itself, or symlinks as catch-all directory wildcards."""
+    if not private or not reported_files:
+        return ()
+    private_path = Path(private)
+    root_path = Path(normalized_path(root))
+    dirs = []
+    seen = set()
+    for raw in reported_files:
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        match = re.match(r"^([^（(]+[\\/])\s*[（(].*[）)]$", text)
+        candidate = match.group(1) if match else text
+        if not candidate.strip("./\\"):
+            continue
+        full = reported_path(root, candidate)
+        if full in seen:
+            continue
+        try:
+            path_obj = Path(full)
+            if path_obj == private_path or path_obj == root_path or not path_obj.is_relative_to(private_path):
+                continue
+        except ValueError:
+            continue
+        if first_link(full) or not os.path.isdir(full):
+            continue
+        seen.add(full)
+        dirs.append(full)
+    return dirs
+
+
 def delivery_changes(root, changes, delivery):
     """A snapshot is evidence of a difference. Only matching tool activity can claim it for delivery."""
     patches = delivery["patches"]
     commands = delivery["commands"]
     private = delivery.get("private_root")
     required = delivery.get("required_roots") or ()
+    reported_dirs = _reported_dir_roots(root, delivery.get("reported_files") or (), private)
     owned = set()
     for path, kind in changes:
         full = reported_path(root, path)
-        # a513b5 reported 78 evidence files as one directory line: a required directory declares its files too.
+        # a513b5 reported 78 evidence files as one directory line: a required or reported subdirectory declares its files too.
         declared = (private and Path(full).is_relative_to(private)
-                    and (full in delivery["reported"] or not outside_paths(required, [(full, path)])))
+                    and (full in delivery["reported"]
+                         or not outside_paths(required, [(full, path)])
+                         or (bool(reported_dirs) and not outside_paths(reported_dirs, [(full, path)]))))
         if not commands and full not in patches and not declared:
             continue
         deleted = kind in ("deleted", "delete")
