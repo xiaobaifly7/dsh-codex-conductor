@@ -1089,6 +1089,11 @@ export function createDeriveRunStore(stateDirectory, { maxRuns = 120, maxOverflo
     listForParent(parentId) {
       return state.runs.filter((r) => r.parentId === parentId).map((r) => ({ ...r }));
     },
+    parentOfChild(childId) {
+      if (typeof childId !== 'string' || !childId) return null;
+      const hit = state.runs.find((r) => r.childId === childId);
+      return hit?.parentId ?? null;
+    },
   };
 }
 
@@ -1685,16 +1690,48 @@ function normalizeActivityStatus(activity, fallbackStatus) {
   return fallbackStatus || 'completed';
 }
 
+function resolveRootSessionId({ ctx, sessionId, deriveRunStore }) {
+  let cur = sessionId;
+  const visited = new Set([cur]);
+  for (let depth = 0; depth < 12; depth++) {
+    let parent = null;
+    if (typeof deriveRunStore?.parentOfChild === 'function') {
+      parent = deriveRunStore.parentOfChild(cur);
+    }
+    if (!parent) {
+      try {
+        const sess = ctx?.get?.('sessions')?.get?.(cur) ?? ctx?.get?.('agents')?.get?.(cur)?.session;
+        if (typeof sess?.header?.parentSession === 'string' && sess.header.parentSession) {
+          parent = sess.header.parentSession;
+        }
+      } catch {}
+    }
+    if (!parent) {
+      try {
+        const ag = ctx?.get?.('agents')?.get?.(cur);
+        const root = ag && ctx?.get?.('subagents')?.rootOf?.(ag);
+        const rootId = typeof root === 'string' ? root : (root?.id ?? root?.session?.header?.id);
+        if (typeof rootId === 'string' && rootId && rootId !== cur) parent = rootId;
+      } catch {}
+    }
+    if (!parent || visited.has(parent)) break;
+    visited.add(parent);
+    cur = parent;
+  }
+  return cur;
+}
+
 export async function listSessionSubagents({ ctx, parentId, deriveRunStore, signal } = {}) {
   if (typeof parentId !== 'string' || !parentId) return [];
+  const rootId = resolveRootSessionId({ ctx, sessionId: parentId, deriveRunStore });
   const byId = new Map();
 
-  const tracked = typeof deriveRunStore?.listForParent === 'function' ? deriveRunStore.listForParent(parentId) : [];
+  const tracked = typeof deriveRunStore?.listForParent === 'function' ? deriveRunStore.listForParent(rootId) : [];
   for (const run of tracked) {
     if (!run?.childId) continue;
     byId.set(run.childId, {
       childId: run.childId,
-      parentId: run.parentId ?? parentId,
+      parentId: run.parentId ?? rootId,
       seq: Number.isInteger(run.seq) ? run.seq : null,
       name: run.name || null,
       title: run.title || '并行任务',
@@ -1715,7 +1752,7 @@ export async function listSessionSubagents({ ctx, parentId, deriveRunStore, sign
   const subagentsSvc = ctx?.get?.('subagents');
   if (typeof subagentsSvc?.listDescendants === 'function') {
     try {
-      const descendants = await subagentsSvc.listDescendants(parentId, signal);
+      const descendants = await subagentsSvc.listDescendants(rootId, signal);
       if (Array.isArray(descendants)) {
         let idx = 0;
         for (const item of descendants) {
@@ -1762,7 +1799,7 @@ export async function listSessionSubagents({ ctx, parentId, deriveRunStore, sign
     const liveAgents = ctx?.get?.('agents')?.list?.() ?? [];
     for (const ag of liveAgents) {
       const hdr = ag?.session?.header;
-      if (!hdr?.id || hdr.parentSession !== parentId) continue;
+      if (!hdr?.id || hdr.parentSession !== rootId) continue;
       const prev = byId.get(hdr.id);
       if (prev) {
         if (ag.status === 'running') prev.status = 'running';

@@ -63,6 +63,9 @@ test('listSessionSubagents merges tracked /ds runs with native descendants and r
 
   const list = await listSessionSubagents({ ctx, parentId: 'parent-1', deriveRunStore: store });
   assert.equal(list.length, 2);
+  // Querying from inside a child subagent must also resolve up to root parent-1 and return all siblings
+  const fromChild = await listSessionSubagents({ ctx, parentId: 'child-aaa-1111', deriveRunStore: store });
+  assert.equal(fromChild.length, 2);
   // Running native child should be sorted first or newest first; both present with merged metadata
   const tracked = list.find((item) => item.childId === 'child-aaa-1111');
   const native = list.find((item) => item.childId === 'child-bbb-2222');
