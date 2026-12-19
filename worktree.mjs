@@ -3251,7 +3251,10 @@ export async function acquireJobWorktree({
     }
     const result = await _gitRun(current.path, ['rev-parse', '--verify', 'HEAD']);
     const head = result.code === 0 ? result.stdout.trim() : '';
-    const mergedHeadRebased = !autoResolve && Boolean(head && head !== current.base) &&
+    // ignored_clash 槽位承载与主仓冲突的忽略文件，未复核前不得由自动复用顺手改基线抢占；
+    // 其余已并入目标分支的脏/保留槽位才在复用时把 base 推进到 HEAD，消除 0s missing_baseline 死锁。
+    const mergedHeadRebased = !autoResolve && current.retained_reason !== 'ignored_clash' &&
+      Boolean(head && head !== current.base) &&
       await headAlreadyMergedToTarget(repo, current, head, _gitRun);
     if (autoReuse && (!head || (head !== current.base && !mergedHeadRebased))) {
       retainedWarning = `已跳过保留槽位 ${current.path}（登记 base=${current.base || '缺失'}，实际 HEAD=${head || '无法读取'}），请人工复核。`;
@@ -3279,8 +3282,6 @@ export async function acquireJobWorktree({
         inherited = [];
         base = head;
         rebasedFromMerged = true;
-      } else if (!autoResolve && current.base && head !== current.base) {
-        throw new Error(`保留槽位 ${current.slot_id} 当前 HEAD（${head.slice(0, 8)}）偏离登记基线（${current.base.slice(0, 8)}）且尚未并入目标分支，未启动任务；请先合并或用 codex_continue 续接原任务。`);
       }
       if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
       return {

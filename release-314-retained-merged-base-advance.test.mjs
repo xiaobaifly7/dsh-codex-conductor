@@ -101,7 +101,7 @@ test('retained dirty slot whose recorded commit is already merged into intent br
   assert.equal(auto.merged_head_rebased, true);
 });
 
-test('retained slot with unmerged commit or rogue HEAD != slot.commit is rejected on pinned reuse (while autoResolve stays allowed)', async (t) => {
+test('retained slot with unmerged commit, rogue HEAD != slot.commit, or ignored_clash does not advance base (while explicit reuse for conflict/merge_blocked stays allowed)', async (t) => {
   const { repo } = makeRepo(t, 'unmerged');
   const conv = await openWorktree({ repo, owner: 'session-r3140002-0', maxUntracked: 10 });
   const intent = await ensureIntentBranch({ repo, convBranch: conv.branch, intentId: 'I13', baseBranch: 'main' });
@@ -133,22 +133,36 @@ test('retained slot with unmerged commit or rogue HEAD != slot.commit is rejecte
     inherited_commits: [],
   };
 
-  // 1) Pinned non-continuation reuse fails fast instead of passing mismatched base to runner.
-  await assert.rejects(
-    acquireJobWorktree({
-      repo,
-      convBranch: conv.branch,
-      baseCommit: intent.head,
-      jobBranch: 'job/r3140002/j2',
-      existingSlots: [unmergedSlot],
-      reuseSlot: unmergedSlot,
-      expectedOwner: 'j-unmerged',
-      autoReuse: false,
-    }),
-    /偏离登记基线.*尚未并入目标分支/,
-  );
+  // 1) Explicit pinned reuse of an unmerged/conflict/merge_blocked slot keeps original base (must NOT throw or advance base).
+  const pinnedUnmerged = await acquireJobWorktree({
+    repo,
+    convBranch: conv.branch,
+    baseCommit: intent.head,
+    jobBranch: 'job/r3140002/j2',
+    existingSlots: [unmergedSlot],
+    reuseSlot: unmergedSlot,
+    expectedOwner: 'j-unmerged',
+    autoReuse: false,
+  });
+  assert.equal(pinnedUnmerged.reused_retained, true);
+  assert.equal(pinnedUnmerged.base, slot.base);
+  assert.equal(pinnedUnmerged.merged_head_rebased, undefined);
 
-  // 2) autoResolve keeps original base without rejecting.
+  // 2) autoReuse skips unmerged slot and allocates another slot instead of stealing it.
+  const autoSkipped = await acquireJobWorktree({
+    repo,
+    convBranch: conv.branch,
+    baseCommit: intent.head,
+    jobBranch: 'job/r3140002/j2-auto',
+    existingSlots: [unmergedSlot],
+    reuseSlot: unmergedSlot,
+    expectedOwner: 'j-unmerged',
+    autoReuse: true,
+  });
+  assert.notEqual(autoSkipped.slot_id, slot.slot_id);
+  assert.equal(autoSkipped.reused_retained, undefined);
+
+  // 3) autoResolve keeps original base without advancing.
   const ar = await acquireJobWorktree({
     repo,
     convBranch: conv.branch,
@@ -164,7 +178,7 @@ test('retained slot with unmerged commit or rogue HEAD != slot.commit is rejecte
   assert.equal(ar.base, slot.base);
   assert.equal(ar.merged_head_rebased, undefined);
 
-  // 3) Even if merged into intent branch, a rogue HEAD that does not match slot.commit is rejected.
+  // 4) Even if merged into intent branch, a rogue HEAD (slot.commit mismatch) or ignored_clash slot does NOT advance base and is skipped by autoReuse.
   const merged = await mergeJobToIntent({
     repo,
     intentBranch: intent.branch,
@@ -174,18 +188,33 @@ test('retained slot with unmerged commit or rogue HEAD != slot.commit is rejecte
     jobId: '20261219-180000-rogue0',
   });
   assert.equal(merged.status, 'merged');
-  const rogueSlot = { ...unmergedSlot, commit: null };
-  await assert.rejects(
-    acquireJobWorktree({
+  for (const guardedSlot of [
+    { ...unmergedSlot, commit: null },
+    { ...unmergedSlot, retained_reason: 'ignored_clash' },
+  ]) {
+    const pinned = await acquireJobWorktree({
       repo,
       convBranch: conv.branch,
       baseCommit: intent.head,
       jobBranch: 'job/r3140002/j4',
-      existingSlots: [rogueSlot],
-      reuseSlot: rogueSlot,
+      existingSlots: [guardedSlot],
+      reuseSlot: guardedSlot,
       expectedOwner: 'j-unmerged',
       autoReuse: false,
-    }),
-    /偏离登记基线.*尚未并入目标分支/,
-  );
+    });
+    assert.equal(pinned.base, slot.base);
+    assert.equal(pinned.merged_head_rebased, undefined);
+
+    const auto = await acquireJobWorktree({
+      repo,
+      convBranch: conv.branch,
+      baseCommit: intent.head,
+      jobBranch: 'job/r3140002/j5',
+      existingSlots: [guardedSlot],
+      reuseSlot: guardedSlot,
+      expectedOwner: 'j-unmerged',
+      autoReuse: true,
+    });
+    assert.notEqual(auto.slot_id, slot.slot_id);
+  }
 });
