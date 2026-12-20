@@ -69,6 +69,8 @@ WINDOWS_USER_CONFIG_ERROR = "Windows native mode does not support --use-user-con
 HOME = Path(os.environ.get("CODEX_RUNNER_HOME") or
             (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "codex-runner" if IS_WIN
              else Path.home() / ".local/state/codex-runner"))
+# Each start creates a fresh job directory. agy.windows-cancel also marks ordinary cleanup.
+CANCEL_REQUEST = "cancel.requested"
 EXIT_GRACE_SECONDS = 20
 WORKER_START_GRACE_SECONDS = 5
 LOST_AFTER = 300
@@ -2027,6 +2029,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
     preserve_job = False
     startup = acquire_file_lock(run_dir / "process.lock", blocking=True)
     try:
+        if (run_dir / CANCEL_REQUEST).exists():
+            return state
         if gemini:
             try:
                 cmd, env = agy_runner.build_command(args, run_dir, thread_id, scratch)
@@ -5611,6 +5615,11 @@ def execute(args, prompt, run_dir):
                         delivery["unresolved_short"] = state["unresolved_short"]
                 base["commands_run"] = base.get("commands_run", 0) + (state.get("commands") or 0)
                 commands_seen += max(state.get("tools_seen") or 0, state.get("commands") or 0)
+                if (run_dir / CANCEL_REQUEST).exists() and state.get("end_reason") != "process_cleanup_failed":
+                    runner_event(run_dir, attempt, "finalizing")
+                    return finish({**base, "status": "cancelled", "retryable": False, "attempts": attempt,
+                                   id_field: resumable(thread_id), "duration_s": round(time.time() - started, 1),
+                                   **changes(), **diff(), "repeat_guard": repeat_guard.summary()})
                 if state.get("repeat_block") and not report_only and followup_thread:
                     block = state["repeat_block"]
                     failures = block["prior_failures"]
@@ -6323,13 +6332,33 @@ def write_result(job_dir, result, *, activity=None):
     append_job_metrics(job_dir, result, activity=activity)
 
 
+def mark_task_cancelled(job_dir, result, engine):
+    result.update(status="cancelled", retryable=False, log_dir=str(job_dir))
+    if result.get("error_kind") != "process_cleanup_failed":
+        result.pop("error_kind", None)
+        result.pop("error", None)
+    if engine == "planner":
+        result.update(PLANNER_INTERRUPTED)
+    if "diff_status" not in result:
+        with suppress(OSError):
+            result.update(diff_end(job_dir))
+    if "evidence_dir" not in result and (job_dir / "evidence").is_dir():
+        result["evidence_dir"] = str(job_dir / "evidence")
+
+
 def write_task_result(args, run_dir, result):
     job = getattr(args, "windows_job", None) if IS_WIN else None
-    if job is None:
-        write_result(run_dir, result)
-        return
     try:
         with acquire_file_lock(run_dir / "process.lock", blocking=True):
+            # Serialize publication with cancel, including exceptions and late cancellation after execute().
+            if (run_dir / "result.json").exists():
+                return
+            if (run_dir / CANCEL_REQUEST).exists() and result["status"] != "cancelled":
+                mark_task_cancelled(run_dir, result, getattr(args, "engine", None))
+                result.update(review_summary(result))
+            if job is None:
+                write_result(run_dir, result)
+                return
             if result["status"] == "completed" and result.get("report_status") != "invalid":
                 pending = stage_result(run_dir, result)
                 released = False
@@ -6355,7 +6384,8 @@ def write_task_result(args, run_dir, result):
                 clear_attempt_record(run_dir)
             write_result(run_dir, result)
     finally:
-        _winapi.CloseHandle(job)
+        if job is not None:
+            _winapi.CloseHandle(job)
 
 
 def last_activity(events):
@@ -9666,13 +9696,17 @@ def main():
             result.update(review_summary(result))
             write_task_result(task, job_dir, result)
         except Exception as e:
-            if IS_WIN and (job_dir / "result.json").exists():
-                return  # A published terminal receipt cannot be replaced by a later cleanup error.
             # Codex may have finished and changed files: a missing result would read as a dead worker to retry.
-            write_result(job_dir, {
-                "status": "failed", "error_kind": "runner_error", "retryable": False, "log_dir": str(job_dir),
-                "error": f"Saving the result failed after execution ended as {result.get('status')!r}: {repr(e)[:500]}",
-                **{key: result[key] for key in ("thread_id", "conversation_id") if result.get(key)}})
+            with acquire_file_lock(job_dir / "process.lock", blocking=True):
+                if (job_dir / "result.json").exists():
+                    return
+                failure = {
+                    "status": "failed", "error_kind": "runner_error", "retryable": False, "log_dir": str(job_dir),
+                    "error": f"Saving the result failed after execution ended as {result.get('status')!r}: {repr(e)[:500]}",
+                    **{key: result[key] for key in ("thread_id", "conversation_id") if result.get(key)}}
+                if (job_dir / CANCEL_REQUEST).exists():
+                    mark_task_cancelled(job_dir, failure, getattr(task, "engine", None))
+                write_result(job_dir, failure)
         return
 
     if args.command == "status":
@@ -9707,6 +9741,8 @@ def main():
             task = {}
             with suppress(OSError, ValueError):
                 task = task_record(job_dir)
+            # The caller can die while PowerShell continues terminating the Windows Job.
+            (job_dir / CANCEL_REQUEST).touch()
             if task.get("engine") == "gemini" and windows_agy(task.get("agy_command")):
                 phase = runner_activity(job_dir / "events.jsonl")["phase"]
                 if phase not in (None, "lock_wait", "engine_wait") or (job_dir / "codex.pid").exists():
@@ -9741,12 +9777,8 @@ def main():
                     return
                 # The worker may have published its result after the initial check, before it was killed.
                 if not (job_dir / "result.json").exists():
-                    result = {**job_metadata(job_dir, finished_at=time.time()), "status": "cancelled",
-                              "retryable": False, "log_dir": str(job_dir)}
-                    if task.get("engine") == "planner":
-                        result.update(PLANNER_INTERRUPTED)
-                    with suppress(OSError):
-                        result.update(diff_end(job_dir))
+                    result = job_metadata(job_dir, finished_at=time.time())
+                    mark_task_cancelled(job_dir, result, task.get("engine"))
                     result.update(review_summary(result))
                     write_result(job_dir, result)
             finally:

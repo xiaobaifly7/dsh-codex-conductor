@@ -1,4 +1,5 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -854,6 +855,20 @@ class WindowsCancelTests(unittest.TestCase):
         (Path(run_dir) / agy_runner.JOB_RECORD).write_text(self.JOB)
         if go is not None:
             (Path(run_dir) / agy_runner.GO_RECORD).write_text(go)
+
+    def test_windows_cleanup_record_does_not_suppress_exit_125(self):
+        child = SimpleNamespace(stdout=io.BytesIO(), stderr=io.BytesIO(), wait=lambda: 125)
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(agy_runner, "_windows_launch", return_value=(child, threading.Event())), \
+                mock.patch.object(agy_runner.signal, "signal"), \
+                mock.patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"prompt"))), \
+                mock.patch.object(agy_runner, "_emit") as emit:
+            run_dir = Path(directory)
+            self.records(run_dir, self.JOB)
+            agy_runner.mark_cancelled(run_dir)
+            self.assertEqual(agy_runner._launch(run_dir, self.JOB, directory, "agy.exe", []), 125)
+            emit.assert_called_once_with({"event": "error", "error": "agy process exited with code 125",
+                                          "conversation_id": None})
 
     def test_cancel_needs_no_windows_call_when_go_was_never_sent(self):
         # 27d0ea/f2db1b: the supervisor never started, and each Windows call failed the same way for two hours.

@@ -4581,6 +4581,109 @@ class RunnerTests(unittest.TestCase):
             self.assertIsNotNone(again)
             again.close()
 
+    def test_interrupted_windows_cancel_keeps_worker_diff_and_evidence(self):
+        import agy_runner
+        import codex_runner
+
+        _, cwd, _ = self.git_repo("interrupted-cancel")
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                                  "--sandbox", "danger-full-access"])
+        job = self.stored_job("interrupted", None, **vars(args))
+        (job / "prompt.txt").write_text("edit")
+        (job / agy_runner.JOB_RECORD).write_text("a" * 32)
+        (job / agy_runner.GO_RECORD).write_text("a" * 32)
+
+        def interrupted_attempt(task, prompt, directory, thread_id, guard):
+            (cwd / "a.txt").write_text("partial edit\n")
+            (Path(task.evidence_dir) / "log.txt").write_text("evidence")
+            # PowerShell received the stop, but the caller exited before killing the worker.
+            with mock.patch.object(sys, "argv", [str(RUNNER), "cancel", job.name]), \
+                    mock.patch.object(agy_runner.subprocess, "run", side_effect=SystemExit) as stop, \
+                    mock.patch.object(codex_runner, "stop_windows_task" if os.name == "nt" else "kill_tree"), \
+                    self.assertRaises(SystemExit):
+                codex_runner.main()
+            self.assertEqual(json.loads(stop.call_args.kwargs["input"]), {"cancel": True, "job": "a" * 32})
+            self.assertFalse((job / "result.json").exists())
+            return {**codex_runner.attempt_state("conversation"), "engine": "gemini", "failed": True,
+                    "error": "agy process exited with code 125"}
+
+        with mock.patch.object(codex_runner, "HOME", job.parents[1]), \
+                mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                mock.patch.object(agy_runner, "evidence_path", side_effect=lambda path, windows: str(path)), \
+                mock.patch.object(codex_runner, "run_attempt", side_effect=interrupted_attempt) as attempt:
+            codex_runner.main()
+        saved = json.loads((job / "result.json").read_text("utf-8"))
+        self.assertEqual(saved["status"], "cancelled", saved)
+        self.assertEqual(saved["execution_status"], "cancelled")
+        self.assertFalse(saved["retryable"])
+        self.assertNotIn("error_kind", saved)
+        self.assertEqual(saved["conversation_id"], "conversation")
+        self.assertEqual(saved["diff_status"], "captured")
+        self.assertIn(b"partial edit", (job / "diff.patch").read_bytes())
+        self.assertEqual((Path(saved["evidence_dir"]) / "log.txt").read_text(), "evidence")
+        attempt.assert_called_once()
+
+    def test_regular_windows_cleanup_preserves_success_and_unrequested_exit_125(self):
+        import agy_runner
+        import codex_runner
+
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                                  "--retries", "1", "--backoff", "0"])
+        error = "agy process exited with code 125"
+        for status, event in (("completed", {"event": "result", "result": {"status": "SUCCESS", "response": "done"}}),
+                              ("failed", {"event": "error", "error": error})):
+            with self.subTest(status=status):
+                job = self.stored_job(status, None, **vars(args))
+                (job / "prompt.txt").write_text("check")
+                (job / agy_runner.JOB_RECORD).write_text("a" * 32)
+                (job / agy_runner.GO_RECORD).write_text("a" * 32)
+                command = [sys.executable, "-c", f"import sys; sys.stdin.read(); print({json.dumps(event)!r})"]
+                with mock.patch.object(codex_runner, "HOME", job.parents[1]), \
+                        mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                        mock.patch.object(agy_runner, "build_command", return_value=(command, self.env)), \
+                        mock.patch.object(agy_runner, "_powershell",
+                                          return_value=[sys.executable, "-c", "print('AGY_JOB_STOPPED')"]):
+                    codex_runner.main()
+                saved = json.loads((job / "result.json").read_text("utf-8"))
+                self.assertEqual((job / agy_runner.CANCEL_RECORD).read_text(), "a" * 32)
+                self.assertEqual(saved["status"], status, saved)
+                self.assertEqual(saved["attempts"], 1)
+                if status == "failed":
+                    self.assertEqual((saved["error_kind"], saved["error"], saved["retryable"]),
+                                     ("incomplete", error, False))
+
+    def test_codex_worker_exception_after_cancel_respects_published_completion(self):
+        import codex_runner
+
+        for published in (False, True):
+            with self.subTest(published=published):
+                job = self.stored_job(f"codex-{published}", None, engine="codex")
+                (job / "prompt.txt").write_text("check")
+                completed = {"status": "completed", "final_message": "done"}
+
+                def interrupted(*args):
+                    with mock.patch.object(sys, "argv", [str(RUNNER), "cancel", job.name]), \
+                            mock.patch.object(codex_runner, "stop_windows_task" if os.name == "nt" else "kill_tree",
+                                              side_effect=SystemExit), self.assertRaises(SystemExit):
+                        codex_runner.main()
+                    if published:
+                        (job / "result.json").write_text(json.dumps(completed))
+                    raise OSError("provider terminated")
+
+                with mock.patch.object(codex_runner, "HOME", job.parents[1]), \
+                        mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                        mock.patch.object(codex_runner, "execute", side_effect=interrupted):
+                    codex_runner.main()
+                saved = json.loads((job / "result.json").read_text("utf-8"))
+                if published:
+                    self.assertEqual(saved, completed)
+                else:
+                    self.assertEqual((saved["status"], saved["retryable"]), ("cancelled", False))
+
     def test_gemini_windows_cancel_requires_adapter_confirmation(self):
         import agy_runner
         import codex_runner
