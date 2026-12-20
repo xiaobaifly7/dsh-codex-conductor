@@ -713,7 +713,15 @@ def acquire_file_lock(path, blocking=False):
     handle.seek(0)
     try:
         if IS_WIN:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+            # LK_LOCK gives up after ten attempts, before a Windows Job stop can finish.
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if not blocking or error.errno not in (errno.EDEADLK, errno.EACCES, errno.EAGAIN):
+                        raise
+                    time.sleep(0.05)
         else:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
     except OSError as error:
@@ -1297,7 +1305,18 @@ def agy_never_started(run_dir, state):
     return started is not None and not started(run_dir)
 
 
-def stagger_agy_launch(interval=None):
+def wait_for_cancel(run_dir, delay):
+    """Only interrupt waits before launch or between attempts, never process cleanup."""
+    while not (run_dir / CANCEL_REQUEST).exists():
+        if delay <= 0:
+            return False
+        step = min(delay, 0.25)
+        time.sleep(step)
+        delay -= step
+    return True
+
+
+def stagger_agy_launch(interval=None, *, run_dir=None):
     """Space consecutive agy launches across processes by at least `interval` seconds.
 
     Uses a file lock and last-launch timestamp under HOME/locks so concurrent worker processes
@@ -1312,7 +1331,13 @@ def stagger_agy_launch(interval=None):
     lock_path = locks_dir / "agy-launch.lock"
     ts_path = locks_dir / "agy-launch.ts"
     while True:
-        with acquire_file_lock(lock_path, blocking=True):
+        if run_dir is not None and (run_dir / CANCEL_REQUEST).exists():
+            return None
+        lock = acquire_file_lock(lock_path, blocking=run_dir is None)
+        if lock is None:
+            time.sleep(0.25)
+            continue
+        with lock:
             now = time.time()
             last = 0.0
             with suppress(OSError, ValueError):
@@ -1324,7 +1349,10 @@ def stagger_agy_launch(interval=None):
             if remaining <= 0:
                 ts_path.write_text(repr(now), encoding="ascii")
                 return now
-        time.sleep(remaining)
+        if run_dir is None:
+            time.sleep(remaining)
+        elif wait_for_cancel(run_dir, remaining):
+            return None
 
 
 def agy_brain_dir(args, conversation_id):
@@ -1931,6 +1959,8 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     wait_deadline = None if wait_budget is None else min(lease_started + wait_budget, lease_started + args.timeout)
     waited_for_account = False
     while True:
+        if (run_dir / CANCEL_REQUEST).exists():
+            return attempt_state(thread_id)
         remaining_total = args.timeout if wait_deadline is None else wait_deadline - time.monotonic()
         try:
             home, proxy = lease.acquire(thread_id, getattr(args, "agy_home", None), args.agy_proxy,
@@ -1948,7 +1978,8 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
                 delay_ms = getattr(error, "retry_after_ms", None)
                 poll = NO_ACCOUNT_POLL_MIN if delay_ms is None else max(
                     NO_ACCOUNT_POLL_MIN, min(NO_ACCOUNT_POLL_MAX, delay_ms / 1000))
-                time.sleep(min(poll, max(0.0, remaining_wait)))
+                if wait_for_cancel(run_dir, min(poll, remaining_wait)):
+                    return attempt_state(thread_id)
                 if wait_deadline - time.monotonic() > agy_runner.LINK_TIMEOUT:
                     continue
             runner_event(run_dir, getattr(args, "_attempt", 0), "lease_failed",
@@ -2017,8 +2048,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
         except ValueError as error:
             state.update(end_reason="bad_arguments", error=str(error))
             return state
-    if gemini:
-        stagger_agy_launch()
+    if gemini and stagger_agy_launch(run_dir=run_dir) is None:
+        return state
     brain_monitor = AgyBrainMonitor(args, thread_id, stderr_log=run_dir / "stderr.log") if gemini else None
     start = time.monotonic()
     proc = reader = writer = job = stdout_handle = None
@@ -2436,33 +2467,30 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             slot_released = False
             try:
                 while True:
-                    with acquire_file_lock(run_dir / "process.lock", blocking=True):
-                        if wait_for_windows and no_agy_activity and not checked_never_started:
-                            checked_never_started = True
-                            import agy_runner
-                            # Dekker order inside process.lock (matching agy_runner.cancel): write
-                            # CANCEL_RECORD first, then read GO_RECORD via agy_never_started.
-                            mark = getattr(agy_runner, "mark_cancelled", None)
-                            if mark is not None:
-                                mark(run_dir)
-                            if agy_never_started(run_dir, state):
-                                state["agy_never_started"] = True
-                                state["provider_not_started"] = True
-                                confirmed = True
-                            else:
-                                confirmed = confirm_agy_stopped(run_dir)
-                        else:
-                            confirmed = not wait_for_windows or confirm_agy_stopped(run_dir)
-                        if confirmed:
-                            try:
+                    confirmed = False
+                    try:
+                        with acquire_file_lock(run_dir / "process.lock", blocking=True):
+                            if no_agy_activity and not checked_never_started:
+                                checked_never_started = True
+                                import agy_runner
+                                # Mark before checking GO, matching the Windows launch handshake.
+                                mark = getattr(agy_runner, "mark_cancelled", None)
+                                if mark is not None:
+                                    mark(run_dir)
+                                if agy_never_started(run_dir, state):
+                                    state.update(agy_never_started=True, provider_not_started=True)
+                            confirmed = not wait_for_windows or state.get("agy_never_started") or confirm_agy_stopped(run_dir)
+                            if confirmed:
                                 if job is not None:
                                     stop_windows_job(job)
-                            except OSError as error:
-                                state.update(completed=False, end_reason="process_cleanup_failed", error=str(error))
-                                state.pop("repeat_block", None)
-                            else:
                                 clear_attempt_record(run_dir)
-                            break
+                                break
+                    except Exception as error:
+                        if not (wait_for_windows and has_write_locks and not confirmed):
+                            raise WindowsJobCleanupError(str(error)) from error
+                        # Retain the writer's locks until the Windows supervisor confirms termination.
+                        state.update(completed=False, end_reason="process_cleanup_failed", error=str(error))
+                        state.pop("repeat_block", None)
                     now = time.monotonic()
                     if not waiting:
                         with suppress(OSError):
@@ -5327,14 +5355,16 @@ def execute(args, prompt, run_dir):
             elif scope_changed and (event_changes or unchecked or not concurrent_writer_in_scope(
                     attribution, changed, run_dir, started)):
                 result.pop("structured", None)
+                result.update(verification_changed_paths=changed[:20], verification_changed_total=len(changed))
+                if result.get("cleanup_pending") or result["status"] == "cancelled":
+                    result["verification_integrity"] = "verification_tree_changed"
                 if result.get("cleanup_pending"):
-                    result.update(verification_integrity="verification_tree_changed",
-                                  verification_changed_paths=changed[:20], verification_changed_total=len(changed))
                     return result
                 # Named so the planner, which cannot read the project, can tell check output from a real edit (2026-11-23).
-                result.update(status="failed", error_kind="verification_tree_changed", retryable=False,
-                              error="Git status, index or file contents changed within the monitored verification paths.",
-                              verification_changed_paths=changed[:20], verification_changed_total=len(changed))
+                if result["status"] != "cancelled":
+                    result["status"] = "failed"
+                result.update(error_kind="verification_tree_changed", retryable=False,
+                              error="Git status, index or file contents changed within the monitored verification paths.")
             elif scope_changed or None not in (before_whole, after_whole) and before_whole != after_whole:
                 result["verification_integrity"] = "concurrent_changes"
             if None in (before_whole, after_whole):
@@ -5392,6 +5422,8 @@ def execute(args, prompt, run_dir):
                 waiting = False
                 (HOME / "locks").mkdir(parents=True, exist_ok=True)
                 while True:
+                    if (run_dir / CANCEL_REQUEST).exists():
+                        return {**base, "status": "cancelled", "retryable": False, "attempts": 0}
                     if waiting and deadline is not None and time.monotonic() >= deadline:
                         return {**base, "status": "failed", "error_kind": "lock_timeout",
                                 "error": f"Timed out waiting for directory write locks; {'Gemini' if gemini else 'Codex'} was not started.",
@@ -5429,6 +5461,8 @@ def execute(args, prompt, run_dir):
             lock_timeout = getattr(args, "lock_timeout", None)
             slot = wait_for_engine_slot(run_dir, limit, None if lock_timeout is None else time.monotonic() + lock_timeout)
             if slot is None:
+                if (run_dir / CANCEL_REQUEST).exists():
+                    return {**base, "status": "cancelled", "retryable": False, "attempts": 0}
                 return {**base, "status": "failed", "error_kind": "lock_timeout",
                         "error": f"Timed out waiting for one of {limit} Gemini slots; Gemini was not started.",
                         "retryable": True, "attempts": 0, "duration_s": round(time.time() - started, 1)}
@@ -5513,6 +5547,13 @@ def execute(args, prompt, run_dir):
 
         # Read-only runs are --ephemeral, so only a writer thread they resumed can be resumed again.
         resumable = lambda tid: tid if gemini or args.sandbox != "read-only" else args.resume
+
+        def cancelled():
+            runner_event(run_dir, attempt, "finalizing")
+            return finish({**base, "status": "cancelled", "retryable": False, "attempts": attempt,
+                           id_field: resumable(thread_id), "duration_s": round(time.time() - started, 1),
+                           **changes(), **diff(), "repeat_guard": repeat_guard.summary()})
+
         prompt = repeat_guard.prepare_prompt(prompt, getattr(args, "allow_rerun", False))
         (run_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         original_prompt = prompt
@@ -5528,6 +5569,8 @@ def execute(args, prompt, run_dir):
         # Lock/slot queues are outside execution time; leases and retries are inside it.
         task_deadline = time.monotonic() + args.timeout
         while True:
+            if (run_dir / CANCEL_REQUEST).exists():
+                return cancelled()
             args.timeout = task_deadline - time.monotonic()
             if args.timeout <= 0:
                 return finish({**base, "status": "failed", "error_kind": "timeout", "retryable": False,
@@ -5589,6 +5632,8 @@ def execute(args, prompt, run_dir):
                     if IS_WIN and worktree:
                         args._short_names = short_names
                     state = run_attempt(args, prompt, run_dir, thread_id, repeat_guard)
+                except WindowsJobCleanupError as error:
+                    state = {**attempt_state(thread_id), "end_reason": "process_cleanup_failed", "error": str(error)}
                 finally:
                     for attr in ("_release_slot", "_has_write_locks", "_short_names"):
                         if hasattr(args, attr):
@@ -5616,10 +5661,7 @@ def execute(args, prompt, run_dir):
                 base["commands_run"] = base.get("commands_run", 0) + (state.get("commands") or 0)
                 commands_seen += max(state.get("tools_seen") or 0, state.get("commands") or 0)
                 if (run_dir / CANCEL_REQUEST).exists() and state.get("end_reason") != "process_cleanup_failed":
-                    runner_event(run_dir, attempt, "finalizing")
-                    return finish({**base, "status": "cancelled", "retryable": False, "attempts": attempt,
-                                   id_field: resumable(thread_id), "duration_s": round(time.time() - started, 1),
-                                   **changes(), **diff(), "repeat_guard": repeat_guard.summary()})
+                    return cancelled()
                 if state.get("repeat_block") and not report_only and followup_thread:
                     block = state["repeat_block"]
                     failures = block["prior_failures"]
@@ -5719,7 +5761,8 @@ def execute(args, prompt, run_dir):
                 router_retries += 1
             runner_event(run_dir, attempt, "retry_wait", kind, time.time() + delay, **details)
             sleep_started = time.monotonic()
-            time.sleep(delay)
+            if wait_for_cancel(run_dir, delay):
+                return cancelled()
             if kind == "router_down":
                 router_budget_used += max(delay, time.monotonic() - sleep_started)
             if thread_id and (gemini or args.sandbox != "read-only") and kind != "router_down" and state["prompt_delivered"]:
@@ -6333,8 +6376,16 @@ def write_result(job_dir, result, *, activity=None):
 
 
 def mark_task_cancelled(job_dir, result, engine):
-    result.update(status="cancelled", retryable=False, log_dir=str(job_dir))
-    if result.get("error_kind") != "process_cleanup_failed":
+    result.update(retryable=False, log_dir=str(job_dir))
+    if result.get("cleanup_pending") or result.get("error_kind") == "process_cleanup_failed":
+        result.update(status="failed", error_kind="process_cleanup_failed", cleanup_pending=True)
+    elif result.get("error_kind") == "runner_error" and (job_dir / "codex.pid").exists():
+        # Cleanup removes this record only after process termination has been confirmed.
+        result.update(status="failed", error_kind="process_cleanup_failed", cleanup_pending=True)
+    elif result.get("error_kind") == "verification_tree_changed":
+        result.update(status="cancelled", verification_integrity="verification_tree_changed")
+    else:
+        result["status"] = "cancelled"
         result.pop("error_kind", None)
         result.pop("error", None)
     if engine == "planner":
@@ -6353,7 +6404,7 @@ def write_task_result(args, run_dir, result):
             # Serialize publication with cancel, including exceptions and late cancellation after execute().
             if (run_dir / "result.json").exists():
                 return
-            if (run_dir / CANCEL_REQUEST).exists() and result["status"] != "cancelled":
+            if (run_dir / CANCEL_REQUEST).exists():
                 mark_task_cancelled(run_dir, result, getattr(args, "engine", None))
                 result.update(review_summary(result))
             if job is None:
@@ -6382,6 +6433,9 @@ def write_task_result(args, run_dir, result):
                 result.update(status="failed", error_kind="process_cleanup_failed", error=str(error), retryable=False)
             else:
                 clear_attempt_record(run_dir)
+            if result.get("error_kind") == "process_cleanup_failed":
+                result["cleanup_pending"] = True
+                result.update(review_summary(result))
             write_result(run_dir, result)
     finally:
         if job is not None:
@@ -8563,18 +8617,19 @@ def gemini_admission(args):
 def wait_for_engine_slot(run_dir, limit, deadline):
     """Hold one of `limit` Gemini slots for the whole job. A slot is an OS file lock, so a worker that dies frees it.
     Jobs over the limit wait here (phase engine_wait) instead of failing at start: with every session on Gemini a
-    third parallel task used to be refused outright. Returns the held lock, or None at the deadline."""
+    third parallel task used to be refused outright. Returns None at the deadline or on cancellation."""
     # shortcut: no queue order, whoever polls first after a slot frees gets it; add a ticket file if waits get long.
     (HOME / "locks").mkdir(parents=True, exist_ok=True)
     waiting = False
-    while True:
+    while not (run_dir / CANCEL_REQUEST).exists():
         slot = next(filter(None, (acquire_file_lock(HOME / "locks" / f"gemini-slot-{i}.lock") for i in range(limit))), None)
         if slot is not None or (deadline is not None and time.monotonic() >= deadline):
             return slot
         if not waiting:
             runner_event(run_dir, 0, "engine_wait")
             waiting = True
-        time.sleep(1 if deadline is None else min(1, max(0, deadline - time.monotonic())))
+        if wait_for_cancel(run_dir, 1 if deadline is None else min(1, deadline - time.monotonic())):
+            return None
 
 
 def planner_path(path):
@@ -9700,12 +9755,24 @@ def main():
             with acquire_file_lock(job_dir / "process.lock", blocking=True):
                 if (job_dir / "result.json").exists():
                     return
-                failure = {
-                    "status": "failed", "error_kind": "runner_error", "retryable": False, "log_dir": str(job_dir),
-                    "error": f"Saving the result failed after execution ended as {result.get('status')!r}: {repr(e)[:500]}",
-                    **{key: result[key] for key in ("thread_id", "conversation_id") if result.get(key)}}
+                # Keep the safety and provenance fields even if the full report could not be serialized.
+                failure = {key: value for key, value in result.items()
+                           if key in ("thread_id", "conversation_id", "task_options", "context", "sandbox", "cwd")
+                           or key.startswith(("cleanup_", "verification_", "diff_", "evidence_"))}
+                failure.update(status="failed", retryable=False, log_dir=str(job_dir))
+                if result.get("cleanup_pending") or result.get("error_kind") == "process_cleanup_failed":
+                    failure.update(error_kind="process_cleanup_failed", cleanup_pending=True, error=result.get("error"))
+                elif result.get("error_kind") == "verification_tree_changed":
+                    failure.update(error_kind="verification_tree_changed", error=result.get("error"))
+                else:
+                    failure.update(error_kind="runner_error",
+                                   error=f"Saving the result failed after execution ended as {result.get('status')!r}: {repr(e)[:500]}")
                 if (job_dir / CANCEL_REQUEST).exists():
                     mark_task_cancelled(job_dir, failure, getattr(task, "engine", None))
+                try:
+                    failure.update(review_summary(failure))
+                except Exception:  # The summary itself can be the original failure.
+                    failure.update(execution_status=failure["status"], review_status="needs_attention")
                 write_result(job_dir, failure)
         return
 

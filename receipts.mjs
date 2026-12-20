@@ -252,9 +252,11 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
           : '按补交通知处理，向用户如实汇报交付缺口。')
         : '不要原样重派或自动续接。偏差结案须由原会话用户本人确认。');
   }
-  if (verifyPaused && value.context?.verification_of && (value.status === 'failed' ||
+  const verificationTreeChanged = value.error_kind === 'verification_tree_changed' ||
+    value.verification_integrity === 'verification_tree_changed';
+  if (verifyPaused && value.context?.verification_of && (value.status === 'failed' || verificationTreeChanged ||
       (value.status === 'completed' && ['invalid', 'missing'].includes(value.report_status)))) {
-    const issue = value.error_kind === 'verification_tree_changed'
+    const issue = verificationTreeChanged
       ? '核验期间工作树有变化，先确认改动归属，勿使用本轮结论' : `核验未取得有效依据（${value.error_kind ?? value.report_status}）`;
     return `${issue}。${VERIFY_PAUSED}。对原任务 ${value.context.verification_of} 核对执行报告，缺少依据时保留缺口并记 needs_changes。`;
   }
@@ -318,8 +320,12 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
     return `任务 ${value.job_id} 的执行环境中断（${value.lost_reason}：WSL 重启或执行进程退出），没有生成报告。` +
       `先核对已有产物（codex_output artifact=diff/events），再按原任务重新派单${resume}；不要当作失败结论处理。`;
   }
-  if (value.error_kind === 'verification_tree_changed') {
+  if (verificationTreeChanged) {
     const names = Array.isArray(value.verification_changed_paths) ? value.verification_changed_paths : [];
+    if (value.cleanup_pending) {
+      return '核验期间工作树有变化，勿使用本轮核验结论。' + (names.length ? '变化的文件：' + names.join('、') + '。' : '') +
+        '进程清理尚未确认，先用 codex_status 核对任务状态。';
+    }
     const total = Number.isInteger(value.verification_changed_total) ? value.verification_changed_total : undefined;
     const target = value.context?.verification_of ? `对原任务 ${value.context.verification_of} ` : '';
     return '主机核验期间受核验范围的 Git 状态、索引或文件内容发生变化，核验失败，勿使用本轮核验结论。' + (names.length
