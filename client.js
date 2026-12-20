@@ -3366,6 +3366,86 @@ window.__ModuleLoader__.load({
       };
     }
 
+    // 桥接 DSH 官方 GoalBar（remote.goals）：当用户在子代理页面直接点击官方 Goal 条的 ▶️/⏸/✏️/🗑️ 按钮时，
+    // 官方 sessionController 会拒绝子代理并报 `session "..." is a subagent session`。
+    // 本桥接仅在命中该子代理路由拒绝错误时透明回落到 /session/subagent/goal，主会话调用 100% 原样透传。
+    function isSubagentGoalRoutingError(resultOrError) {
+      const msg = typeof resultOrError === 'string'
+        ? resultOrError
+        : String(resultOrError?.error?.message ?? resultOrError?.message ?? '');
+      return /is a subagent session|owned by subagent routing/i.test(msg);
+    }
+
+    function installSubagentGoalBarBridge(clientCtx) {
+      if (typeof clientCtx?.inject !== 'function') return;
+      try {
+        clientCtx.inject(['remote.goals'], (scope) => {
+          const goalsApi = scope?.get?.('remote.goals');
+          if (!goalsApi || typeof goalsApi !== 'object') return;
+          const patchMethod = (methodName, buildPayload) => {
+            const orig = goalsApi[methodName];
+            if (typeof orig !== 'function') return () => {};
+            const ownDesc = Object.getOwnPropertyDescriptor(goalsApi, methodName);
+            const wrapped = async function wrappedSubagentGoalRpc(sessionId, ...rest) {
+              let res;
+              try {
+                res = await orig.call(this, sessionId, ...rest);
+              } catch (err) {
+                if (!isSubagentGoalRoutingError(err) || typeof sessionId !== 'string' || !sessionId) throw err;
+                res = { ok: false, error: { code: 'subagent-routing', message: err?.message || String(err) } };
+              }
+              if (res?.ok !== false || !isSubagentGoalRoutingError(res) || typeof sessionId !== 'string' || !sessionId) {
+                return res;
+              }
+              try {
+                const payload = buildPayload(sessionId, rest);
+                const data = await api('/session/subagent/goal', undefined, payload);
+                if (methodName === 'clear') {
+                  const ref = rest?.[0];
+                  return { ok: true, value: ref && typeof ref === 'object' ? ref : undefined };
+                }
+                return { ok: true, value: data?.goal ?? undefined };
+              } catch (err) {
+                return { ok: false, error: { code: 'subagent-goal-failed', message: err?.message || '子代理 Goal 操作失败' } };
+              }
+            };
+            try {
+              Object.defineProperty(goalsApi, methodName, {
+                value: wrapped,
+                configurable: true,
+                writable: true,
+                enumerable: ownDesc ? ownDesc.enumerable : true,
+              });
+            } catch {
+              try { goalsApi[methodName] = wrapped; } catch { return () => {}; }
+            }
+            return () => {
+              try {
+                if (goalsApi[methodName] !== wrapped) return;
+                if (ownDesc) Object.defineProperty(goalsApi, methodName, ownDesc);
+                else delete goalsApi[methodName];
+              } catch {}
+            };
+          };
+          const restores = [
+            patchMethod('get', (sid) => ({ sessionId: sid, childId: sid, action: 'status' })),
+            patchMethod('resume', (sid) => ({ sessionId: sid, childId: sid, action: 'resume' })),
+            patchMethod('pause', (sid) => ({ sessionId: sid, childId: sid, action: 'pause' })),
+            patchMethod('clear', (sid) => ({ sessionId: sid, childId: sid, action: 'clear' })),
+            patchMethod('edit', (sid, rest) => ({
+              sessionId: sid,
+              childId: sid,
+              action: 'edit',
+              objective: String(rest?.[1]?.objective ?? ''),
+            })),
+          ];
+          if (typeof scope?.effect === 'function') {
+            scope.effect(() => () => { for (const fn of restores) fn(); });
+          }
+        });
+      } catch {}
+    }
+
     function apply(ctx) {
       ctx.inject(['slots'], (ctx) => {
         const slots = ctx.get('slots');
@@ -3414,6 +3494,7 @@ window.__ModuleLoader__.load({
           return undefined;
         }
       });
+      installSubagentGoalBarBridge(ctx);
     }
 
     return { apply, Panel, Status, ReadableReport, Report, parseReport, loadReport, settingsPatch, pendingPatch, REPORT_LIMIT,
@@ -3422,6 +3503,6 @@ window.__ModuleLoader__.load({
       intentStateMeta, intentStateLabel, overviewStateMeta, overviewStateLabel, summarizeProjectCounts,
       sortIntents, textUnits, truncateByUnits, buildCollapsedIntents,
       formatJobCounts, formatIntentTime, readIntentExpanded, writeIntentExpanded, normalizeIntentsPayload,
-      IntentsList, IntentsDock, ProjectOverviewContent, SubagentsModal, makeSubagentsDock };
+      IntentsList, IntentsDock, ProjectOverviewContent, SubagentsModal, makeSubagentsDock, installSubagentGoalBarBridge };
   },
 });

@@ -245,3 +245,126 @@ test('/dsg registers as top-level command and /ds goal controls live subagent Go
     else process.env.LOCALAPPDATA = prevLocal;
   }
 });
+
+test('installSubagentGoalBarBridge intercepts subagent routing errors on remote.goals while leaving main sessions untouched', async () => {
+  const { readFileSync } = await import('node:fs');
+  const vm = await import('node:vm');
+  const src = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
+  let factory;
+  const fetchCalls = [];
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(mod) { factory = mod.factory; },
+      },
+    },
+    fetch: async (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      fetchCalls.push({ url, body });
+      if (body?.action === 'clear') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, goal: null }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          goal: {
+            id: 'goal-1',
+            revision: 4,
+            objective: body?.objective || '盯盘 24 小时',
+            phase: body?.action === 'pause' ? 'paused' : 'active',
+            activation: body?.action === 'pause' ? 'disarmed' : 'armed',
+            roundsStarted: 97,
+            maxGoalRounds: 256,
+            createdAt: 1000,
+            updatedAt: 2000,
+          },
+        }),
+      };
+    },
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+  };
+  vm.runInNewContext(src, sandbox);
+  const exports = factory((id) => {
+    if (id === 'react') {
+      return {
+        createElement: () => null,
+        useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+        useEffect: () => {},
+        useRef: (v) => ({ current: v }),
+        useMemo: (fn) => fn(),
+      };
+    }
+    if (id === 'react-dom') return { createPortal: (x) => x };
+    return {};
+  });
+
+  const subErr = { ok: false, error: { code: 'session/agent-busy', message: `session "${CHILD}" is a subagent session; use subagent delivery` } };
+  const mainOk = { ok: true, value: { id: 'goal-main', revision: 1, phase: 'active', activation: 'armed' } };
+  const origResume = async (sid) => (sid === CHILD ? subErr : mainOk);
+  const origPause = async (sid) => (sid === CHILD ? subErr : mainOk);
+  const origEdit = async (sid) => (sid === CHILD ? subErr : mainOk);
+  const origGet = async (sid) => (sid === CHILD ? subErr : mainOk);
+  const origClear = async (sid) => (sid === CHILD ? subErr : { ok: true, value: { id: 'goal-main', revision: 1 } });
+
+  const remoteGoals = {
+    get: origGet,
+    resume: origResume,
+    pause: origPause,
+    edit: origEdit,
+    clear: origClear,
+  };
+  let cleanup = null;
+  const mockCtx = {
+    inject(deps, cb) {
+      if (deps.includes('remote.goals')) {
+        cb({
+          get: (k) => (k === 'remote.goals' ? remoteGoals : undefined),
+          effect: (fn) => { cleanup = fn(); },
+        });
+      }
+    },
+  };
+
+  exports.installSubagentGoalBarBridge(mockCtx);
+
+  // Main session passes straight through untouched
+  const mRes = await remoteGoals.resume(PARENT, { id: 'goal-main', revision: 1 });
+  assert.deepEqual(mRes, mainOk);
+  assert.equal(fetchCalls.length, 0);
+
+  // Subagent get / resume / pause / edit / clear all fall back cleanly to /session/subagent/goal
+  const gRes = await remoteGoals.get(CHILD);
+  assert.equal(gRes.ok, true);
+  assert.equal(gRes.value.activation, 'armed');
+
+  const rRes = await remoteGoals.resume(CHILD, { id: 'goal-1', revision: 3 });
+  assert.equal(rRes.ok, true);
+  assert.equal(rRes.value.phase, 'active');
+
+  const pRes = await remoteGoals.pause(CHILD, { id: 'goal-1', revision: 4 });
+  assert.equal(pRes.ok, true);
+  assert.equal(pRes.value.phase, 'paused');
+
+  const eRes = await remoteGoals.edit(CHILD, { id: 'goal-1', revision: 4 }, { objective: '新目标' });
+  assert.equal(eRes.ok, true);
+  assert.equal(eRes.value.objective, '新目标');
+
+  const cRes = await remoteGoals.clear(CHILD, { id: 'goal-1', revision: 4 });
+  assert.equal(cRes.ok, true);
+  assert.deepEqual(cRes.value, { id: 'goal-1', revision: 4 });
+  assert.equal(fetchCalls.length, 5);
+  assert.deepEqual(fetchCalls.map((c) => c.body.action), ['status', 'resume', 'pause', 'edit', 'clear']);
+
+  // Disposal restores original methods cleanly
+  cleanup();
+  assert.equal(remoteGoals.resume, origResume);
+  assert.equal(remoteGoals.get, origGet);
+});
