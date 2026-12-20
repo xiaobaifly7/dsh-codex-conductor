@@ -3388,9 +3388,24 @@ window.__ModuleLoader__.load({
         clientCtx.inject(['remote.goals'], (scope) => {
           const goalsApi = scope?.get?.('remote.goals');
           if (!goalsApi || typeof goalsApi !== 'object') return;
-          const refresh = (sessionId) => {
+          const refresh = async (sessionId) => {
             try {
-              clientCtx.get?.('sessions')?.refreshProjections?.(sessionId)?.catch(() => {});
+              const service = clientCtx.get?.('sessions');
+              const store = service?.binding?.(sessionId)?.session?.projections;
+              const remote = clientCtx.remote?.session ?? clientCtx.get?.('remote.session');
+              // refreshProjections 对 ready 直接返回。只应用宿主带序号的 goal，避免覆盖其他投影。
+              if (store?.apply && remote?.projections) {
+                const result = await remote.projections({ sessionId });
+                const block = result?.ok && result.value;
+                if (block?.kind === 'sequenced' && Number.isSafeInteger(block.asOfSeq)
+                  && block.asOfSeq >= -1 && block.values?.goal !== undefined) {
+                  if (service.binding(sessionId)?.session?.projections === store) {
+                    store.apply('goal', block.values.goal, block.asOfSeq);
+                  }
+                  return;
+                }
+              }
+              await service?.refreshProjections?.(sessionId);
             } catch {}
           };
           const patchMethod = (methodName, buildPayload) => {
@@ -3416,16 +3431,20 @@ window.__ModuleLoader__.load({
               if (!current?.ok) return;
               const goal = current.value;
               if (!goal) return methodName === 'clear' ? { ok: true, value: rest[0] } : undefined;
+              if (rest[0]?.id && goal.id !== rest[0].id) {
+                void refresh(sessionId);
+                return;
+              }
               if (methodName === 'pause' && goal.phase === 'paused') return current;
               if (methodName === 'resume') {
                 if (goal.phase === 'active' && goal.activation === 'armed') return current;
                 // 旧按钮只能继续用户当时看到的任务，避免自动执行已改写的目标。
                 const binding = clientCtx.get?.('sessions')?.binding?.(sessionId);
-                const shown = binding?.session.projections.faceOf('goal')?.getSnapshot()?.goal;
-                if (!shown || shown.id !== rest[0]?.id || shown.revision !== rest[0]?.revision
-                  || shown.id !== goal.id || shown.objective !== goal.objective) {
-                  refresh(sessionId);
-                  return;
+                const shown = binding?.session?.projections?.faceOf?.('goal')?.getSnapshot()?.goal;
+                if (!shown || shown.id !== goal.id || shown.revision !== rest[0]?.revision
+                  || shown.objective !== goal.objective) {
+                  void refresh(sessionId);
+                  return { ok: false, error: { code: 'GOAL_CHANGED', message: '目标已变更，请核对最新内容。' } };
                 }
               }
               const args = [{ id: goal.id, revision: goal.revision }, ...rest.slice(1)];
@@ -3453,7 +3472,7 @@ window.__ModuleLoader__.load({
                 if (isSubagentGoalRoutingError(result)) return routeSubagent(sessionId, rest);
                 if (methodName !== 'get' && isStaleGoalRefError(result)) {
                   const retry = await retryStale(this, sessionId, rest);
-                  if (retry?.ok) refresh(sessionId);
+                  if (retry?.ok) void refresh(sessionId);
                   if (retry !== undefined) return retry;
                 }
               }
