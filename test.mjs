@@ -3316,6 +3316,11 @@ test('verification_tree_changed nextStep names the changed files when the runner
   assert.match(named, /对原任务 SRC 重新派 codex_verify/);
   assert.match(nextStep({ ...job, verification_changed_paths: [], verification_changed_total: 0 }), /变的是 Git 的 HEAD、暂存区或被删除的文件/);
   assert.match(nextStep(job), /勿使用本轮核验结论。请核对仓库改动来源和现状。$/);
+  const interrupted = { ...job, status: 'cancelled', verification_integrity: 'verification_tree_changed',
+    verification_changed_paths: ['sub/a.txt'], verification_changed_total: 1 };
+  assert.match(nextStep(interrupted), /勿使用本轮核验结论.*sub\/a\.txt/);
+  const pending = { ...interrupted, status: 'failed', error_kind: 'process_cleanup_failed', cleanup_pending: true };
+  assert.match(nextStep(pending), /勿使用本轮核验结论.*sub\/a\.txt.*进程清理尚未确认/);
   const done = { job_id: 'V', status: 'completed', report_status: 'valid', verification_integrity: 'concurrent_changes',
     context: { verification_of: 'SRC', write: false } };
   assert.match(nextStep({ ...done, verification_changed_paths: ['10-audit/opsec-console/console-watch.log'], verification_changed_total: 1 }),

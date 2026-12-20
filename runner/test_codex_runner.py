@@ -2694,6 +2694,20 @@ class RunnerTests(unittest.TestCase):
         held.close.assert_called_once()
         attempt.assert_not_called()
 
+    def test_windows_blocking_lock_retries_only_contention(self):
+        import codex_runner as runner
+
+        path = Path(self.tmp.name) / "process.lock"
+        crt = mock.Mock()
+        crt.locking.side_effect = [OSError(errno.EDEADLK, "busy"), OSError(errno.EACCES, "busy"), None,
+                                   OSError(errno.EIO, "disk error")]
+        with mock.patch.object(runner, "IS_WIN", True), mock.patch.object(runner, "msvcrt", crt, create=True):
+            with runner.acquire_file_lock(path, blocking=True):
+                self.assertEqual(crt.locking.call_count, 3)
+            with self.assertRaises(OSError) as failure:
+                runner.acquire_file_lock(path, blocking=True)
+            self.assertEqual(failure.exception.errno, errno.EIO)
+
     def test_file_lock_only_treats_contention_errors_as_busy(self):
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner
@@ -4580,6 +4594,232 @@ class RunnerTests(unittest.TestCase):
             again = codex_runner.wait_for_engine_slot(run_dir, 1, time.monotonic() + 0.3)
             self.assertIsNotNone(again)
             again.close()
+
+    def test_cancel_during_unbounded_queues_releases_writer(self):
+        import codex_runner as runner
+
+        parser = runner.Parser()
+        runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                                  "--sandbox", "danger-full-access"])
+        args.max_engine_running = 1
+        for phase in ("lock_wait", "engine_wait"):
+            with self.subTest(phase=phase):
+                job = self.stored_job(phase, None, **vars(args))
+                (job / "prompt.txt").write_text("edit")
+                waits = []
+
+                def cancel_during_wait(delay):
+                    waits.append(delay)
+                    if len(waits) > 1:
+                        self.fail("worker kept waiting after cancellation")
+                    self.assertEqual(runner.runner_activity(job / "events.jsonl")["phase"], phase)
+                    self.assertIsNone(runner.acquire_write_lock(str(self.cwd)))
+                    (job / runner.CANCEL_REQUEST).touch()
+
+                with mock.patch.object(runner, "HOME", job.parents[1]), \
+                        mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                        mock.patch.object(runner.time, "sleep", side_effect=cancel_during_wait), \
+                        mock.patch.object(runner, "run_attempt") as attempt:
+                    held = (runner.acquire_write_lock(str(self.cwd)) if phase == "lock_wait"
+                            else runner.wait_for_engine_slot(job, 1, None))
+                    with held:
+                        runner.main()
+                    with runner.acquire_write_lock(str(self.cwd)):
+                        saved = json.loads((job / "result.json").read_text("utf-8"))
+                self.assertEqual((saved["status"], saved["attempts"]), ("cancelled", 0))
+                self.assertEqual(len(waits), 1)
+                self.assertLessEqual(waits[0], 0.25)
+                attempt.assert_not_called()
+
+    def test_cancel_interrupts_retry_and_stagger_and_skips_a_new_lease(self):
+        import agy_runner
+        import codex_runner as runner
+
+        parser = runner.Parser()
+        runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                                  "--agy-pool", "pool.json", "--backoff", "30", "--retries", "1"])
+        job = self.stored_job("retry", None, **vars(args))
+        marker = job / runner.CANCEL_REQUEST
+        failure = {**runner.attempt_state(None), "engine": "gemini", "failed": True,
+                   "gemini_quota_kind": "transient", "provider_not_started": True}
+        with mock.patch.object(runner, "HOME", job.parents[1]), \
+                mock.patch.object(runner.time, "sleep", side_effect=lambda _: marker.touch()) as sleep:
+            with mock.patch.object(runner, "run_attempt", return_value=failure) as attempt:
+                result = runner.execute(args, "retry", job)
+            self.assertEqual(result["status"], "cancelled")
+            attempt.assert_called_once()
+            self.assertLessEqual(sleep.call_args.args[0], 0.25)
+            with mock.patch.object(agy_runner.AccountLease, "acquire") as acquire:
+                runner.run_attempt(args, "skip", job, None)
+                acquire.assert_not_called()
+            marker.unlink()
+            runner.stagger_agy_launch()
+            with mock.patch.object(agy_runner, "AccountLease") as lease, \
+                    mock.patch.object(agy_runner, "build_command") as build:
+                lease.return_value.acquire.return_value = ("leased", None)
+                lease.return_value.account = {"id": "A"}
+                runner.run_attempt(args, "stagger", job, None)
+                build.assert_not_called()
+                lease.return_value.release.assert_called_once()
+            self.assertTrue(marker.exists())
+            self.assertLessEqual(sleep.call_args.args[0], 0.25)
+
+    def test_interrupted_windows_cancel_keeps_worker_diff_and_evidence(self):
+        import agy_runner
+        import codex_runner
+
+        _, cwd, _ = self.git_repo("interrupted-cancel")
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                                  "--sandbox", "danger-full-access"])
+        job = self.stored_job("interrupted", None, **vars(args))
+        (job / "prompt.txt").write_text("edit")
+        (job / agy_runner.JOB_RECORD).write_text("a" * 32)
+        (job / agy_runner.GO_RECORD).write_text("a" * 32)
+
+        def interrupted_attempt(task, prompt, directory, thread_id, guard):
+            (cwd / "a.txt").write_text("partial edit\n")
+            (Path(task.evidence_dir) / "log.txt").write_text("evidence")
+            # PowerShell received the stop, but the caller exited before killing the worker.
+            with mock.patch.object(sys, "argv", [str(RUNNER), "cancel", job.name]), \
+                    mock.patch.object(agy_runner.subprocess, "run", side_effect=SystemExit) as stop, \
+                    mock.patch.object(codex_runner, "stop_windows_task" if os.name == "nt" else "kill_tree"), \
+                    self.assertRaises(SystemExit):
+                codex_runner.main()
+            self.assertEqual(json.loads(stop.call_args.kwargs["input"]), {"cancel": True, "job": "a" * 32})
+            self.assertFalse((job / "result.json").exists())
+            return {**codex_runner.attempt_state("conversation"), "engine": "gemini", "failed": True,
+                    "error": "agy process exited with code 125"}
+
+        with mock.patch.object(codex_runner, "HOME", job.parents[1]), \
+                mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                mock.patch.object(agy_runner, "evidence_path", side_effect=lambda path, windows: str(path)), \
+                mock.patch.object(codex_runner, "run_attempt", side_effect=interrupted_attempt) as attempt:
+            codex_runner.main()
+        saved = json.loads((job / "result.json").read_text("utf-8"))
+        self.assertEqual(saved["status"], "cancelled", saved)
+        self.assertEqual(saved["execution_status"], "cancelled")
+        self.assertFalse(saved["retryable"])
+        self.assertNotIn("error_kind", saved)
+        self.assertEqual(saved["conversation_id"], "conversation")
+        self.assertEqual(saved["diff_status"], "captured")
+        self.assertIn(b"partial edit", (job / "diff.patch").read_bytes())
+        self.assertEqual((Path(saved["evidence_dir"]) / "log.txt").read_text(), "evidence")
+        attempt.assert_called_once()
+
+    def test_regular_windows_cleanup_preserves_success_and_unrequested_exit_125(self):
+        import agy_runner
+        import codex_runner
+
+        parser = codex_runner.Parser()
+        codex_runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                                  "--retries", "1", "--backoff", "0"])
+        error = "agy process exited with code 125"
+        for status, event in (("completed", {"event": "result", "result": {"status": "SUCCESS", "response": "done"}}),
+                              ("failed", {"event": "error", "error": error})):
+            with self.subTest(status=status):
+                job = self.stored_job(status, None, **vars(args))
+                (job / "prompt.txt").write_text("check")
+                (job / agy_runner.JOB_RECORD).write_text("a" * 32)
+                (job / agy_runner.GO_RECORD).write_text("a" * 32)
+                command = [sys.executable, "-c", f"import sys; sys.stdin.read(); print({json.dumps(event)!r})"]
+                with mock.patch.object(codex_runner, "HOME", job.parents[1]), \
+                        mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                        mock.patch.object(agy_runner, "build_command", return_value=(command, self.env)), \
+                        mock.patch.object(agy_runner, "_powershell",
+                                          return_value=[sys.executable, "-c", "print('AGY_JOB_STOPPED')"]):
+                    codex_runner.main()
+                saved = json.loads((job / "result.json").read_text("utf-8"))
+                self.assertEqual((job / agy_runner.CANCEL_RECORD).read_text(), "a" * 32)
+                self.assertEqual(saved["status"], status, saved)
+                self.assertEqual(saved["attempts"], 1)
+                if status == "failed":
+                    self.assertEqual((saved["error_kind"], saved["error"], saved["retryable"]),
+                                     ("incomplete", error, False))
+
+    def test_pre_go_supervisor_exit_125_retries_only_when_never_started(self):
+        import agy_runner
+        import codex_runner as runner
+
+        parser = runner.Parser()
+        runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", "agy.exe",
+                                  "--sandbox", "danger-full-access", "--retries", "1", "--backoff", "0"])
+        job = self.stored_job("pre-go", None, **vars(args))
+        (job / agy_runner.JOB_RECORD).write_text("a" * 32)
+        (job / agy_runner.GO_RECORD).write_text("")
+        message = "agy process exited with code 125"
+        event = json.dumps({"event": "error", "error": message})
+        command = [sys.executable, "-c", f"import sys; sys.stdin.read(); print({event!r}); sys.exit(125)"]
+        with mock.patch.object(runner, "HOME", job.parents[1]), \
+                mock.patch.object(runner, "AGY_LAUNCH_STAGGER_SECONDS", 0), \
+                mock.patch.object(agy_runner, "build_command", return_value=(command, self.env)), \
+                mock.patch.object(agy_runner, "cancel") as stop:
+            result = runner.execute(args, "check", job)
+        stop.assert_not_called()
+        self.assertEqual((result["status"], result["attempts"], result["error_kind"]), ("failed", 2, "transient"))
+        self.assertEqual(result["error"], message)
+        self.assertTrue(result["provider_not_started"])
+        self.assertTrue(result["retryable"])
+
+    def test_cancel_during_cleanup_exception_remains_unconfirmed(self):
+        import agy_runner
+        import codex_runner as runner
+
+        parser = runner.Parser()
+        runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", "agy.exe"])
+        job = self.stored_job("unconfirmed", None, **vars(args))
+        (job / "prompt.txt").write_text("check")
+        (job / agy_runner.JOB_RECORD).write_text("a" * 32)
+        (job / agy_runner.GO_RECORD).write_text("a" * 32)
+
+        def broken_confirmation(directory):
+            (directory / runner.CANCEL_REQUEST).touch()
+            raise OSError(errno.EIO, "confirmation failed")
+
+        command = [sys.executable, "-c", "import sys; sys.stdin.read(); sys.exit(125)"]
+        with mock.patch.object(runner, "HOME", job.parents[1]), \
+                mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                mock.patch.object(agy_runner, "build_command", return_value=(command, self.env)), \
+                mock.patch.object(runner, "confirm_agy_stopped", side_effect=broken_confirmation):
+            runner.main()
+        saved = json.loads((job / "result.json").read_text("utf-8"))
+        self.assertEqual((saved["status"], saved["error_kind"]), ("failed", "process_cleanup_failed"))
+        self.assertIn("confirmation failed", saved["error"])
+        self.assertTrue(saved["cleanup_pending"])
+
+    def test_codex_worker_exception_after_cancel_respects_published_completion(self):
+        import codex_runner
+
+        for published in (False, True):
+            with self.subTest(published=published):
+                job = self.stored_job(f"codex-{published}", None, engine="codex")
+                (job / "prompt.txt").write_text("check")
+                completed = {"status": "completed", "final_message": "done"}
+
+                def interrupted(*args):
+                    with mock.patch.object(sys, "argv", [str(RUNNER), "cancel", job.name]), \
+                            mock.patch.object(codex_runner, "stop_windows_task" if os.name == "nt" else "kill_tree",
+                                              side_effect=SystemExit), self.assertRaises(SystemExit):
+                        codex_runner.main()
+                    if published:
+                        (job / "result.json").write_text(json.dumps(completed))
+                    raise OSError("provider terminated")
+
+                with mock.patch.object(codex_runner, "HOME", job.parents[1]), \
+                        mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                        mock.patch.object(codex_runner, "execute", side_effect=interrupted):
+                    codex_runner.main()
+                saved = json.loads((job / "result.json").read_text("utf-8"))
+                if published:
+                    self.assertEqual(saved, completed)
+                else:
+                    self.assertEqual((saved["status"], saved["retryable"]), ("cancelled", False))
 
     def test_gemini_windows_cancel_requires_adapter_confirmation(self):
         import agy_runner
@@ -9039,6 +9279,70 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(done["structured"], report)
         self.assertEqual(task_prompt(self.calls()[-1]["prompt"]), "do \ufffd it")
 
+    def test_cancel_receipt_retry_keeps_cleanup_and_account_evidence(self):
+        import codex_runner as runner
+
+        job = self.stored_job("cleanup-retry", None, engine="gemini", agy_home="initial")
+        (job / "prompt.txt").write_text("test")
+        (job / runner.CANCEL_REQUEST).touch()
+        result = {"status": "failed", "error_kind": "process_cleanup_failed", "error": "still running",
+                  "cleanup_pending": True, "cleanup_diagnostic": "no confirmation", "conversation_id": "C",
+                  "task_options": {"engine": "gemini", "agy_home": "leased"}, "evidence_dir": "external",
+                  "diff_status": "captured", "diff_files": 1, "verification_integrity": "verification_tree_changed",
+                  "verification_changed_paths": ["a.txt"], "verification_changed_total": 1}
+        write = runner.write_result
+        attempts = []
+
+        def fail_once(directory, value):
+            attempts.append(value["status"])
+            if len(attempts) == 1:
+                raise OSError("temporary write failure")
+            write(directory, value)
+
+        with mock.patch.object(runner, "HOME", job.parents[1]), \
+                mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                mock.patch.object(runner, "execute", return_value=result), \
+                mock.patch.object(runner, "write_result", side_effect=fail_once):
+            runner.main()
+        saved = json.loads((job / "result.json").read_text("utf-8"))
+        self.assertEqual(attempts, ["failed", "failed"])
+        for key, value in {**result, **runner.review_summary(result)}.items():
+            self.assertEqual(saved[key], value, key)
+        self.assertFalse(saved["retryable"])
+
+    def test_cancel_cannot_hide_exception_with_unconfirmed_process_record(self):
+        import codex_runner as runner
+
+        job = self.stored_job("cleanup-interrupted", None, engine="gemini")
+        (job / "prompt.txt").write_text("test")
+        (job / "codex.pid").write_text("123")
+        (job / runner.CANCEL_REQUEST).touch()
+        with mock.patch.object(runner, "HOME", job.parents[1]), \
+                mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                mock.patch.object(runner, "execute", side_effect=OSError("cleanup interrupted")):
+            runner.main()
+        saved = json.loads((job / "result.json").read_text("utf-8"))
+        self.assertEqual((saved["status"], saved["error_kind"]), ("failed", "process_cleanup_failed"))
+        self.assertTrue(saved["cleanup_pending"])
+        self.assertIn("cleanup interrupted", saved["error"])
+
+    def test_windows_stop_error_recomputes_cancelled_review(self):
+        import codex_runner as runner
+
+        job = self.stored_job("stop-failed", None)
+        (job / runner.CANCEL_REQUEST).touch()
+        result = {"status": "completed", "execution_status": "completed"}
+        with mock.patch.object(runner, "IS_WIN", True), \
+                mock.patch.object(runner, "_winapi", mock.Mock(), create=True), \
+                mock.patch.object(runner, "acquire_file_lock", return_value=nullcontext()), \
+                mock.patch.object(runner, "stop_windows_job", side_effect=OSError("cannot stop")), \
+                mock.patch.object(runner, "write_result") as publish:
+            runner.write_task_result(SimpleNamespace(windows_job=123), job, result)
+        saved = publish.call_args.args[1]
+        self.assertEqual((saved["status"], saved["execution_status"]), ("failed", "failed"))
+        self.assertEqual(saved["error_kind"], "process_cleanup_failed")
+        self.assertTrue(saved["cleanup_pending"])
+
     def test_worker_saves_a_result_when_finalization_fails(self):
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner
@@ -10844,6 +11148,37 @@ class RunnerTests(unittest.TestCase):
         self.assertNotEqual(self.control("verification-version", "SOURCE")["verification_version"], version)
         (project / "hidden.log").write_bytes(b"ignored evidence\n")
         self.assertIsNone(self.control("verification-version", "SOURCE")["verification_version"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_cancelled_host_verification_keeps_tree_change_warning(self):
+        import codex_runner as runner
+
+        _, project, _ = self.git_repo("verify-cancel")
+        self.stored_job("SOURCE", {"status": "completed"}, cwd=str(project), scope=["a.txt"])
+        parser = runner.Parser()
+        runner.add_task_arguments(parser)
+        args = parser.parse_args(["--cwd", str(project), "--sandbox", "danger-full-access"])
+        args.context = {"owner": "S1", "task": "Verify", "acceptance": ["check"], "write": False,
+                        "verification_of": "SOURCE"}
+        job = self.stored_job("verify", None, **vars(args))
+        (job / "prompt.txt").write_text("verify")
+
+        def edit_then_cancel(*unused):
+            (project / "a.txt").write_text("changed")
+            (job / runner.CANCEL_REQUEST).touch()
+            return runner.attempt_state(None)
+
+        with mock.patch.object(runner, "HOME", job.parents[1]), \
+                mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name]), \
+                mock.patch.object(runner, "router_reachable", return_value=True), \
+                mock.patch.object(runner, "run_attempt", side_effect=edit_then_cancel):
+            runner.main()
+        saved = json.loads((job / "result.json").read_text("utf-8"))
+        self.assertEqual(saved["status"], "cancelled", saved)
+        self.assertEqual(saved["error_kind"], "verification_tree_changed")
+        self.assertEqual(saved["verification_integrity"], "verification_tree_changed")
+        self.assertIn("changed", saved["error"])
+        self.assertEqual((saved["verification_changed_paths"], saved["verification_changed_total"]), (["sub/a.txt"], 1))
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_host_verification_fails_if_git_status_changes(self):
@@ -13351,7 +13686,7 @@ class ProviderRetryTests(unittest.TestCase):
     def test_explicit_prestart_refusal_retries_fresh_writer(self):
         result, calls, sleeps, _, _ = self.run_case({"lease_error": True, "provider_not_started": True,
                                                     "error": "slot_error", "lease_code": "slot_error"})
-        self.assertEqual((result["status"], len(calls), sleeps), ("completed", 2, [5]))
+        self.assertEqual((result["status"], len(calls), sum(sleeps)), ("completed", 2, 5))
 
     def test_read_timeout_does_not_retry_even_readonly_or_resumed(self):
         for sandbox, resume in (("read-only", None), ("workspace-write", "conversation-1")):
@@ -13365,7 +13700,7 @@ class ProviderRetryTests(unittest.TestCase):
             with self.subTest(delay=delay):
                 result, calls, sleeps, events, _ = self.run_case({"provider_not_started": True,
                     "lease_error": True, "error": "shutting_down", "retry_after_ms": delay})
-                self.assertEqual((result["status"], sleeps), ("completed", [expected]))
+                self.assertEqual((result["status"], sum(sleeps)), ("completed", expected))
                 self.assertEqual(calls, [100, 100 - expected])
                 waiting = next(event for event in events if event.get("phase") == "retry_wait")
                 self.assertEqual(waiting["retry_after_ms"], delay)
@@ -13449,7 +13784,8 @@ class ProviderRetryTests(unittest.TestCase):
         for elapsed, wait_ms, timeout in requests:
             self.assertLessEqual(wait_ms / 1000, 20 - elapsed)
             self.assertLessEqual(timeout, 20 - elapsed)
-        self.assertEqual(len(ok_sleeps), 2)
+        self.assertEqual([elapsed for elapsed, _, _ in requests], [0, 2, 4])
+        self.assertEqual(sum(ok_sleeps), 4)
         self.assertTrue(any(e.get("phase") == "engine_wait" and e.get("reason") == "no_account" for e in ok_events))
 
         # 2. Persistent temporary no_account waits until lock_timeout, then fails with lock_timeout.
