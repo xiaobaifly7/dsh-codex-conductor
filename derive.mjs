@@ -1247,7 +1247,7 @@ export function formatDeriveCommandResult(result, { mode = 'full', attachmentCou
     return { kind: 'success', text: lines.join('\n') };
   }
   const lines = [
-    `已另开独立对话：${result.title}`,
+    `已另开对话：${result.title}`,
     `会话 ID：${result.session_id}`,
     ...(effectiveDirect || effectiveGoal ? [`执行方式：${execLabel}`] : []),
     ...(autoPromotedSession ? ['智能分流：检测到长期 Goal 任务，已自动升级为独立顶级对话（不拖慢当前主对话，且原生 Goal 按钮全可用；如需强制挂为子代理可加 --subagent）'] : []),
