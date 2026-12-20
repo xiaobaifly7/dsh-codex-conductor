@@ -8192,16 +8192,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     for (const item of done) shown.push(await showStatus(item, seconds, exec));
     if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal, minIntervalMs: 15_000 }).catch(() => {});
     const notes = [restLine, errorLine].filter(Boolean);
+    const heaviest = done.map(d => d.value).filter(v => v?.status === 'completed')
+      .sort((a, b) => (b.duration_s ?? 0) - (a.duration_s ?? 0))[0] ?? null;
     if (shown.length === 1) {
       const out = notes.reduce(appendLine, shown[0]);
-      const idleLine = await geminiIdleSlotLine(exec?.signal);
+      const idleLine = await geminiIdleSlotLine(exec?.signal, null, { completedJob: heaviest });
       return withIdleSlotLine(withPersistNotice(out, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
     }
     const text = (s) => render(s).map((part) => part.text).join('\n');
     const batchOut = { job_id: shown[0].job_id, status: shown[0].status, finished: shown.map((s) => s.job_id),
       rendered: [`本批有 ${shown.length} 单同时结束：${shown.map((s) => s.job_id).join('、')}，逐单列出。`,
         ...shown.map((s, i) => `=== ${i + 1}/${shown.length} · ${s.job_id} ===\n${text(s)}`), ...notes].join('\n\n') };
-    const idleLine = await geminiIdleSlotLine(exec?.signal);
+    const idleLine = await geminiIdleSlotLine(exec?.signal, null, { completedJob: heaviest });
     return withIdleSlotLine(withPersistNotice(batchOut, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
   }
 
@@ -8269,7 +8271,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const shown = statusReceipt(result, exec, seconds);
       const out = !threadNote ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${threadNote}\n${shown.rendered}` }
         : { ...shown, next: shown.next ? `${threadNote}\n${shown.next}` : threadNote };
-      const idleLine = await geminiIdleSlotLine(exec?.signal);
+      const idleLine = await geminiIdleSlotLine(exec?.signal, null, { completedJob: result?.status === 'completed' ? result : null });
       return withIdleSlotLine(withPersistNotice(out, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
     },
   };
@@ -10035,11 +10037,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   }
 
   // 分页拉全 runner 任务列表：只要有 next_offset 就持续翻页；出错、停滞或超出上限时返回 complete=false，由调用方按保守口径处理。
-  const GEMINI_IDLE_LINE_RE = /(?:^|\n)(?:当前 Gemini 在跑 \d+ 张，上限 \d+，空闲 \d+ 个；有独立的就绪任务请用 codex_run_batch 一次派齐。|Gemini 暂无可用账号，(?:等待冷却结束|请等待账号恢复)后再派单。)/g;
+  const GEMINI_IDLE_LINE_RE = /(?:^|\n)(?:当前 Gemini 在跑 \d+ 张，上限 \d+，空闲 \d+ 个；[^\n]*|Gemini 暂无可用账号，(?:等待冷却结束|请等待账号恢复)后再派单。)/g;
   const batchDispatchSymbol = Symbol('codex_run_batch_dispatch');
   const dagDispatchSymbol = Symbol('codex_dag_dispatch');
 
-  async function geminiIdleSlotLine(signal, quotaCapHint = null) {
+  async function geminiIdleSlotLine(signal, quotaCapHint = null, { completedJob = null } = {}) {
     if (!cfg.gemini?.command || (cfg.lockEngine && cfg.defaultEngine === 'codex')) return '';
     const quota = quotaCapHint ?? (cfg.gemini.accountPool
       ? geminiQuotaCap(cfg.gemini.accountPool, cfg.gemini.executionModel ?? cfg.gemini.model, cfg.maxGeminiRunningJobs,
@@ -10053,7 +10055,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const active = running.jobs.filter(job => (job.execution_status ?? job.status) === 'running' && jobEngine(job) === 'gemini').length;
     const idle = cap - active;
     if (idle <= 0) return '';
-    return `当前 Gemini 在跑 ${active} 张，上限 ${cap}，空闲 ${idle} 个；有独立的就绪任务请用 codex_run_batch 一次派齐。`;
+    if (!cfg.dagDispatch.enabled) {
+      return `当前 Gemini 在跑 ${active} 张，上限 ${cap}，空闲 ${idle} 个；有独立的就绪任务请用 codex_run_batch 一次派齐。`;
+    }
+    const base = `当前 Gemini 在跑 ${active} 张，上限 ${cap}，空闲 ${idle} 个；多阶段依赖优先用 codex_dag(action="submit", wait_seconds=3600) 自动串联，独立任务用 codex_run_batch(wait_seconds=3600) 一次派齐。`;
+    const cmds = Number(completedJob?.commands_run ?? 0);
+    const dur = Number(completedJob?.duration_s ?? 0);
+    if (completedJob?.status === 'completed' && idle >= 3 && (cmds >= 20 || dur >= 900)) {
+      return `${base}（刚完成的单较重：${cmds} 条命令 / ${Math.max(1, Math.round(dur / 60))} 分钟，后续多模块或多阶段工作优先横拆 3–6 路并行或用 codex_dag 自动推进。）`;
+    }
+    return base;
   }
 
   function withIdleSlotLine(receipt, line, { stripWhenEmpty = false } = {}) {
@@ -11777,6 +11788,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 防竞态：记录对账开始时的变更序号 reconcileStartSeq、时间戳 reconcileStartedAt，以及进程内 activeDispatchSlots；
   // 锁内判定时，凡是对账开始后被改写或正在派发中的槽位一律跳过，绝不与派单抢槽位。
   const RECONCILE_STATUS_CONCURRENCY = 6;
+  const RECONCILE_TERMINAL_CACHE_MS = 120_000;
+  const RECONCILE_TERMINAL_CACHE_MAX = 500;
+  const reconcileTerminalJobCache = new Map();
   const lastReconcileByRepo = new Map();
   async function reconcileJobSlots({ repos = null, includeOrphans = false, signal = undefined, minIntervalMs = 0 } = {}) {
     if (disposed || !jobWorktreesFile || !cfg.worktree.repos.length) return;
@@ -11825,10 +11839,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
 
       const jobIdsToQuery = new Set();
+      const activeSlotJobIds = new Set();
       let needRunningList = Boolean(includeOrphans);
       let needAllList = false;
       for (const s of snapshotNonIdle) {
-        if (s.job_id) jobIdsToQuery.add(s.job_id);
+        const isLiveSlot = ['in_use', 'start_unconfirmed', 'verifying'].includes(s.status);
+        if (s.job_id) {
+          jobIdsToQuery.add(s.job_id);
+          if (isLiveSlot) activeSlotJobIds.add(s.job_id);
+        }
         if (Array.isArray(s.verify_job_ids)) {
           for (const vid of s.verify_job_ids) {
             if (typeof vid !== 'string' || !vid) continue;
@@ -11837,6 +11856,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               needAllList = true;
             } else {
               jobIdsToQuery.add(vid);
+              if (isLiveSlot) activeSlotJobIds.add(vid);
             }
           }
         }
@@ -11855,7 +11875,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
 
       const jobStatusById = new Map();
-      const queryIds = [...jobIdsToQuery];
+      const queryNow = Date.now();
+      const queryIds = [];
+      for (const id of jobIdsToQuery) {
+        if (!activeSlotJobIds.has(id)) {
+          const cached = reconcileTerminalJobCache.get(id);
+          if (cached && queryNow - cached.at < RECONCILE_TERMINAL_CACHE_MS) {
+            jobStatusById.set(id, cached.value);
+            continue;
+          }
+        }
+        queryIds.push(id);
+      }
       let queryNext = 0;
       const queryWorkers = Math.min(RECONCILE_STATUS_CONCURRENCY, queryIds.length);
       const statusQueriesPromise = queryWorkers > 0
@@ -11865,7 +11896,18 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             if (idx >= queryIds.length) return;
             const id = queryIds[idx];
             const st = await conductor.waitJob(id, 0, signal).catch(() => undefined);
-            if (st) jobStatusById.set(id, st);
+            if (st) {
+              jobStatusById.set(id, st);
+              if (!activeSlotJobIds.has(id) &&
+                  ['completed', 'failed', 'cancelled'].includes(st.status) &&
+                  !isStartOutcomeUnknown(st) && st.error_kind !== 'unknown_job') {
+                if (reconcileTerminalJobCache.size >= RECONCILE_TERMINAL_CACHE_MAX) {
+                  const oldest = reconcileTerminalJobCache.keys().next().value;
+                  if (oldest !== undefined) reconcileTerminalJobCache.delete(oldest);
+                }
+                reconcileTerminalJobCache.set(id, { value: st, at: Date.now() });
+              }
+            }
           }
         }))
         : Promise.resolve();

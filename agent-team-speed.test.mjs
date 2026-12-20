@@ -247,3 +247,32 @@ test('codex_dag(submit): optional wait_seconds dispatches wave 1 and waits in a 
   assert.equal(res.wait_result.status, 'completed');
   assert.ok(res.next.includes('=== 等待结果 ==='));
 });
+
+test('geminiIdleSlotLine: dagDispatch=true nudges codex_dag + wait_seconds and adds heavy-job split hint cleanly', async () => {
+  const exec = { agent: { id: 'dag-nudge-session', session: { header: { cwd: '/work/project' }, log: [] } } };
+  const h = makeHarness({
+    running: true,
+    config: {
+      gemini: { command: 'C:\\agy\\agy.exe', model: 'gemini-4-neon-high' },
+      defaultEngine: 'gemini',
+      maxGeminiRunningJobs: 8,
+      defaultHostAccess: true,
+      dagDispatch: { enabled: true, maxConcurrency: 6, reconcileIntervalSeconds: 0 },
+    },
+  });
+  const r = await h.tools.codex_run.execute({
+    task: '测试开启 dagDispatch 后的空闲槽位与并行引导回执',
+    acceptance,
+    write: false,
+    engine: 'gemini',
+  }, exec);
+  assert.match(r.next, /codex_dag\(action="submit", wait_seconds=3600\)/);
+  assert.match(r.next, /codex_run_batch\(wait_seconds=3600\)/);
+
+  // Mark JOB-1 as a heavy completed job (28 cmds / 1100s) and verify heavy-job split hint appears once
+  const j1 = h.startedJobs.get('JOB-1');
+  h.startedJobs.set('JOB-1', { ...j1, status: 'completed', execution_status: 'completed', commands_run: 28, duration_s: 1100, structured: report(acceptance) });
+  const s = await h.tools.codex_status.execute({ job_id: 'JOB-1' }, exec);
+  assert.match(s.next, /刚完成的单较重：28 条命令 \/ 18 分钟/);
+  assert.equal((s.next.match(/当前 Gemini 在跑/g) ?? []).length, 1);
+});
