@@ -3368,12 +3368,18 @@ window.__ModuleLoader__.load({
 
     // 桥接 DSH 官方 GoalBar（remote.goals）：当用户在子代理页面直接点击官方 Goal 条的 ▶️/⏸/✏️/🗑️ 按钮时，
     // 官方 sessionController 会拒绝子代理并报 `session "..." is a subagent session`。
-    // 本桥接仅在命中该子代理路由拒绝错误时透明回落到 /session/subagent/goal，主会话调用 100% 原样透传。
+    // 路由拒绝时回落到 /session/subagent/goal，写入版本冲突时读取宿主状态，最多重试一次。
     function isSubagentGoalRoutingError(resultOrError) {
       const msg = typeof resultOrError === 'string'
         ? resultOrError
         : String(resultOrError?.error?.message ?? resultOrError?.message ?? '');
       return /is a subagent session|owned by subagent routing/i.test(msg);
+    }
+
+    function isStaleGoalRefError(resultOrError) {
+      const error = resultOrError?.error ?? resultOrError;
+      const stale = /stale goal ref|GOAL_STALE_REF/i;
+      return stale.test(error?.code) || stale.test(error?.message ?? error);
     }
 
     function installSubagentGoalBarBridge(clientCtx) {
@@ -3382,21 +3388,16 @@ window.__ModuleLoader__.load({
         clientCtx.inject(['remote.goals'], (scope) => {
           const goalsApi = scope?.get?.('remote.goals');
           if (!goalsApi || typeof goalsApi !== 'object') return;
+          const refresh = (sessionId) => {
+            try {
+              clientCtx.get?.('sessions')?.refreshProjections?.(sessionId)?.catch(() => {});
+            } catch {}
+          };
           const patchMethod = (methodName, buildPayload) => {
             const orig = goalsApi[methodName];
             if (typeof orig !== 'function') return () => {};
             const ownDesc = Object.getOwnPropertyDescriptor(goalsApi, methodName);
-            const wrapped = async function wrappedSubagentGoalRpc(sessionId, ...rest) {
-              let res;
-              try {
-                res = await orig.call(this, sessionId, ...rest);
-              } catch (err) {
-                if (!isSubagentGoalRoutingError(err) || typeof sessionId !== 'string' || !sessionId) throw err;
-                res = { ok: false, error: { code: 'subagent-routing', message: err?.message || String(err) } };
-              }
-              if (res?.ok !== false || !isSubagentGoalRoutingError(res) || typeof sessionId !== 'string' || !sessionId) {
-                return res;
-              }
+            const routeSubagent = async (sessionId, rest) => {
               try {
                 const payload = buildPayload(sessionId, rest);
                 const data = await api('/session/subagent/goal', undefined, payload);
@@ -3408,6 +3409,56 @@ window.__ModuleLoader__.load({
               } catch (err) {
                 return { ok: false, error: { code: 'subagent-goal-failed', message: err?.message || '子代理 Goal 操作失败' } };
               }
+            };
+            const retryStale = async (receiver, sessionId, rest) => {
+              let current;
+              try { current = await goalsApi.get(sessionId); } catch { return; }
+              if (!current?.ok) return;
+              const goal = current.value;
+              if (!goal) return methodName === 'clear' ? { ok: true, value: rest[0] } : undefined;
+              if (methodName === 'pause' && goal.phase === 'paused') return current;
+              if (methodName === 'resume') {
+                if (goal.phase === 'active' && goal.activation === 'armed') return current;
+                // 旧按钮只能继续用户当时看到的任务，避免自动执行已改写的目标。
+                const binding = clientCtx.get?.('sessions')?.binding?.(sessionId);
+                const shown = binding?.session.projections.faceOf('goal')?.getSnapshot()?.goal;
+                if (!shown || shown.id !== rest[0]?.id || shown.revision !== rest[0]?.revision
+                  || shown.id !== goal.id || shown.objective !== goal.objective) {
+                  refresh(sessionId);
+                  return;
+                }
+              }
+              const args = [{ id: goal.id, revision: goal.revision }, ...rest.slice(1)];
+              let retry;
+              try {
+                retry = await orig.call(receiver, sessionId, ...args);
+              } catch (error) {
+                if (!isSubagentGoalRoutingError(error)) throw error;
+                return routeSubagent(sessionId, args);
+              }
+              if (retry?.ok === false && isSubagentGoalRoutingError(retry)) return routeSubagent(sessionId, args);
+              return retry;
+            };
+            const wrapped = async function wrappedSubagentGoalRpc(sessionId, ...rest) {
+              let result;
+              let threw = false;
+              try {
+                result = await orig.call(this, sessionId, ...rest);
+                if (result?.ok !== false) return result;
+              } catch (error) {
+                threw = true;
+                result = error;
+              }
+              if (typeof sessionId === 'string' && sessionId) {
+                if (isSubagentGoalRoutingError(result)) return routeSubagent(sessionId, rest);
+                if (methodName !== 'get' && isStaleGoalRefError(result)) {
+                  const retry = await retryStale(this, sessionId, rest);
+                  if (retry?.ok) refresh(sessionId);
+                  if (retry !== undefined) return retry;
+                }
+              }
+              if (threw) throw result;
+              return result;
             };
             try {
               Object.defineProperty(goalsApi, methodName, {
