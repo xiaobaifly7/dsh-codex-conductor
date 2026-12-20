@@ -531,6 +531,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const confirmedDeviations = (deviations, decisions) => (deviations ?? []).every(
     item => decisions.get(`${item.kind}:${item.index}`) === 'open');
   const conductor = createConductor(cfg, run, { warn: (msg) => ctx.logger?.warn?.(msg) });
+  const activeDispatchTokens = new Set();
+  const dispatchingAhead = (token) => {
+    let ahead = 0;
+    for (const current of activeDispatchTokens) {
+      if (current === token) break;
+      ahead++;
+    }
+    return ahead;
+  };
   let dispatching = 0;
   let dispatchGeneration = 0;
   const geminiWrites = new Set();
@@ -5352,7 +5361,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     let acquiredSlot;
     let standingLine;
     let predispatch = [];
-    dispatching++;
+    const dispatchToken = Symbol('dispatch');
+    activeDispatchTokens.add(dispatchToken);
+    dispatching = activeDispatchTokens.size;
     dispatchGeneration++;
     if (writer) startingWrites.add(writer);
     try {
@@ -5451,8 +5462,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         runningTotal = running.total;
         exec?.signal?.throwIfAborted();
         if (!Number.isSafeInteger(running.total)) throw preflightUnavailable('无法核对正在运行的任务数', running);
-        // 本进程里其他尚未拿到 job_id 的派单也计入。
-        if (running.total + dispatching - 1 >= cfg.maxRunningJobs) {
+        // 本进程里早于当前调用进入、尚未拿到 job_id 的并发派单也按先来后到计入。
+        const ahead = dispatchingAhead(dispatchToken);
+        if (running.total + ahead >= cfg.maxRunningJobs) {
           throw reject(`${tool}: 已有 ${running.total} 个任务在运行或排队，达到 maxRunningJobs=${cfg.maxRunningJobs} 的上限，未启动 ${engineName(engine)}。` +
             '用 codex_jobs（status="running"）查看，等其中一个结束后再派同一单，不要改为自己动手。');
         }
@@ -5462,7 +5474,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         exec?.signal?.throwIfAborted();
         if (refusal) throw new Error(refusal);
         // 靠本次 verify_previous 的核验放行时，新单和核验都要启动；运行数只够一单时不派，免得待验收任务没人核验。
-        if (guard.deferred?.via === 'verify_previous' && runningTotal !== undefined && runningTotal + dispatching >= cfg.maxRunningJobs) {
+        if (guard.deferred?.via === 'verify_previous' && runningTotal !== undefined && runningTotal + dispatchingAhead(dispatchToken) + 1 >= cfg.maxRunningJobs) {
           throw reject(`${tool}: 任务 ${guard.deferred.job_id} 还没有验收，靠本次 verify_previous 的核验放行新任务，但已有 ${runningTotal} 个任务在运行，` +
             `达到 maxRunningJobs=${cfg.maxRunningJobs}，新单和核验放不下两单，未启动 ${engineName(engine)}。先 codex_verify ${guard.deferred.job_id}，或等运行中的任务结束。`);
         }
@@ -5756,7 +5768,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       await guard.onStarted?.(started);
       rememberJob(started, owner);
     } finally {
-      dispatching--;
+      activeDispatchTokens.delete(dispatchToken);
+      dispatching = activeDispatchTokens.size;
       if (writer) startingWrites.delete(writer);
       if (overrideSlot) hostConvergenceStarts.delete(overrideSlot);
       if (acquiredSlot && !exec?.signal?.aborted) clearActiveDispatchSlot(acquiredSlot.repo, acquiredSlot.slot_id, acquiredSlot.owner);
@@ -6213,17 +6226,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   registerTool(runTool);
 
   const BATCH_MAX_JOBS = 8;
+  const BATCH_DISPATCH_CONCURRENCY = 4;
   const batchExample = '不要把数组写成字符串。示例 {"jobs":[{"task":"只读核对报告中的统计总数","write":false,"acceptance":["总数与明细相符"]}]}';
   const decodeRunItem = item => decodeToolFields(item, runTool.parameters);
   const runBatchTool = {
     ...PRESENT.codex_run_batch,
     presentCall: args => PRESENT.codex_run_batch.presentCall(args, decodeRunItem),
     name: 'codex_run_batch',
-    description: `批量派单工具：有 2 张以上互相独立、已经就绪的单时，优先用 codex_run_batch 一次派齐（单批最多 ${BATCH_MAX_JOBS} 项），减少往返并填满并发槽位。` +
+    description: `批量派单工具：有 2 张以上互相独立、已经就绪的单时，优先用 codex_run_batch 一次派齐（单批最多 ${BATCH_MAX_JOBS} 项，内部并发启动），减少往返并填满并发槽位。` +
       '参数为 jobs 数组，每项参数与 codex_run 完全一样（每张单可各自带 jobs[i].intent_id 挂到不同目的，校验规则与 codex_run 相同）；每一项都走现有 codex_run 的同一条派单路径和全部护栏，不绕过任何预检。' +
       '本会话有 2 个及以上未完成目的、且本批含 2 张及以上写入单时，必须给每张写入单分别写 jobs[i].intent_id（例如 jobs[0].intent_id="I1"、jobs[1].intent_id="I2"），只给顶层 intent_id 会被拒绝；只读单、单目的会话或仅含 1 张写入单的批量不受此限制。' +
       '逐项返回 { index, job_id } 或 { index, error }：某一项被拒不影响其余项，不整批回滚。' +
-      '写入范围重叠的项照常派出，由 runner 现有的写锁排队串行执行，并在回执里注明哪几项会因为写锁而排队。',
+      '写入范围重叠的项照常派出，由 runner 现有的写锁排队串行执行，并在回执里注明哪几项会因为写锁而排队。' +
+      '若本轮无其他待派工具，可直接传顶层 wait_seconds: 3600，在整批启动后一步进入等待，省去额外一轮 codex_status 往返。',
     parameters: {
       type: 'object',
       properties: {
@@ -6235,16 +6250,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           items: runTool.parameters,
         },
         intent_id: { type: 'string', description: '本批任务的默认归属目的编号（如 I1），仅在单项未单独指定 jobs[i].intent_id 时作为默认值。本会话有 2 个及以上未完成目的且本批含 2 张及以上写入单时，每张写入单必须显式写 jobs[i].intent_id（只给顶层 intent_id 会被拒绝）。写入单需先确保本对话已有未完成目的（尚无目的或现有目的已完成/待合并时先调 codex_intent(action="open") 开新目的）；仅当恰好有 1 个未完成工作状态的目的时可省略并自动归属。' },
+        wait_seconds: { type: 'integer', description: '可选，默认 0（整批派完立即返回）；传 3600 可在整批派完后直接同轮等待任一任务结束，省去额外一轮 codex_status。' },
       },
       required: ['jobs'],
     },
     output: BATCH_OUTPUT,
     async execute(args, exec) {
       if (cfg.verifyPaused && Array.isArray(args?.jobs) && args.jobs.some(job => job?.verify_previous !== undefined)) throw new Error(VERIFY_PAUSED);
-      const unknown = Object.keys(args ?? {}).filter(key => key !== 'jobs' && key !== 'intent_id');
-      if (unknown.length) throw new Error(`codex_run_batch: 未知参数 ${unknown.join(', ')}；顶层只接受 jobs 数组和可选默认 intent_id（每张单自己的目的编号请写在 jobs[i].intent_id）`);
+      const unknown = Object.keys(args ?? {}).filter(key => key !== 'jobs' && key !== 'intent_id' && key !== 'wait_seconds');
+      if (unknown.length) throw new Error(`codex_run_batch: 未知参数 ${unknown.join(', ')}；顶层只接受 jobs 数组、可选默认 intent_id 和可选 wait_seconds（每张单自己的目的编号请写在 jobs[i].intent_id）`);
       if (args?.intent_id !== undefined && (typeof args.intent_id !== 'string' || !args.intent_id.trim())) {
         throw new Error('codex_run_batch: intent_id 必须是有效的目的编号（如 I1）');
+      }
+      if (args?.wait_seconds !== undefined && (!Number.isSafeInteger(args.wait_seconds) || args.wait_seconds < 0)) {
+        throw new Error('codex_run_batch: wait_seconds 必须是非负整数');
       }
       if (!Array.isArray(args?.jobs) || args.jobs.length < 1 || args.jobs.length > BATCH_MAX_JOBS) {
         throw new Error(`codex_run_batch: jobs 必须是包含 1–${BATCH_MAX_JOBS} 项的非空数组。${batchExample}`);
@@ -6311,63 +6330,79 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       const batchBroadRefusal = batchBroadScopeRefusal(args.jobs, exec);
       if (batchBroadRefusal) throw new Error(batchBroadRefusal);
+      const itemExec = exec ? { ...exec, [batchDispatchSymbol]: true } : { [batchDispatchSymbol]: true };
+      const settledItems = new Array(args.jobs.length);
+      let nextIndex = 0;
+      const workerCount = Math.min(BATCH_DISPATCH_CONCURRENCY, args.jobs.length);
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const index = nextIndex++;
+          if (index >= args.jobs.length) return;
+          exec?.signal?.throwIfAborted();
+          const rawItem = args.jobs[index];
+          try {
+            if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+              throw new Error('codex_run: 每项任务必须是参数对象');
+            }
+            const item = rawItem.intent_id === undefined && args.intent_id !== undefined
+              ? { ...rawItem, intent_id: args.intent_id }
+              : rawItem;
+            const value = await runTool.execute(item, itemExec);
+            settledItems[index] = { item, value };
+          } catch (error) {
+            if (exec?.signal?.aborted) throw error;
+            settledItems[index] = { error };
+          }
+        }
+      }));
       const results = [];
       const dispatchedWriters = [];
       const queued = [];
       const runningIds = [];
-      const itemExec = exec ? { ...exec, [batchDispatchSymbol]: true } : { [batchDispatchSymbol]: true };
-      for (let index = 0; index < args.jobs.length; index++) {
-        exec?.signal?.throwIfAborted();
-        const rawItem = args.jobs[index];
-        try {
-          if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
-            throw new Error('codex_run: 每项任务必须是参数对象');
-          }
-          const item = rawItem.intent_id === undefined && args.intent_id !== undefined
-            ? { ...rawItem, intent_id: args.intent_id }
-            : rawItem;
-          const value = await runTool.execute(item, itemExec);
-          if (!value?.job_id) {
-            results.push({ index, error: errorText(value?.error ?? value?.error_kind ?? value?.status ?? '未返回 job_id') });
-            continue;
-          }
-          const entry = {
-            index,
-            job_id: value.job_id,
-            status: value.status,
-            ...(value.retained_warning ? { retained_warning: value.retained_warning } : {}),
-            ...(value.background_job_id !== undefined ? { background_job_id: value.background_job_id } : {}),
-          };
-          if (value.status === 'running') runningIds.push(value.job_id);
-          if (item.write === true) {
-            const itemCwd = value.cwd ?? taskCwd(item, sessionCwd(exec), cfg.workspaces);
-            const hostAccess = item.host_access ?? (cfg.defaultHostAccess === true);
-            const sandbox = value.sandbox ?? (hostAccess ? 'danger-full-access' : 'workspace-write');
-            const scope = value.scope_paths ?? value.scope ?? item.scope;
-            const writableRoots = value.task_options?.writable_roots ?? item.writable_roots;
-            const routing = value.context?.routing ?? value.context;
-            const roots = itemCwd ? writeLockRoots(itemCwd, sandbox, scope, writableRoots, routing) : [];
-            const batchAhead = roots.length
-              ? dispatchedWriters.filter(prev => prev.roots.some(r => roots.some(m => under(r, m) || under(m, r))))
-              : [];
-            const receiptText = value.rendered ?? value.next ?? '';
-            const externalQueued = typeof receiptText === 'string' && receiptText.includes('写锁让这一单排在它们后面串行执行');
-            dispatchedWriters.push({ index, job_id: value.job_id, roots });
-            if (batchAhead.length || externalQueued) {
-              queued.push({
-                index,
-                job_id: value.job_id,
-                behind_indices: batchAhead.map(p => p.index),
-                behind_job_ids: batchAhead.map(p => p.job_id),
-                ...(externalQueued && !batchAhead.length ? { external: true } : {}),
-              });
-            }
-          }
-          results.push(entry);
-        } catch (error) {
-          if (exec?.signal?.aborted) throw error;
-          results.push({ index, error: errorText(error) });
+      for (let index = 0; index < settledItems.length; index++) {
+        const outcome = settledItems[index];
+        if (!outcome || outcome.error) {
+          results.push({ index, error: errorText(outcome?.error ?? '未知错误') });
+          continue;
         }
+        const { item, value } = outcome;
+        if (!value?.job_id) {
+          results.push({ index, error: errorText(value?.error ?? value?.error_kind ?? value?.status ?? '未返回 job_id') });
+          continue;
+        }
+        const entry = {
+          index,
+          job_id: value.job_id,
+          status: value.status,
+          ...(value.retained_warning ? { retained_warning: value.retained_warning } : {}),
+          ...(value.background_job_id !== undefined ? { background_job_id: value.background_job_id } : {}),
+        };
+        if (value.status === 'running') runningIds.push(value.job_id);
+        if (item.write === true) {
+          const itemCwd = value.cwd ?? taskCwd(item, sessionCwd(exec), cfg.workspaces);
+          const hostAccess = item.host_access ?? (cfg.defaultHostAccess === true);
+          const sandbox = value.sandbox ?? (hostAccess ? 'danger-full-access' : 'workspace-write');
+          const scope = value.scope_paths ?? value.scope ?? item.scope;
+          const writableRoots = value.task_options?.writable_roots ?? item.writable_roots;
+          const routing = value.context?.routing ?? value.context;
+          const roots = itemCwd ? writeLockRoots(itemCwd, sandbox, scope, writableRoots, routing) : [];
+          const batchAhead = roots.length
+            ? dispatchedWriters.filter(prev => prev.roots.some(r => roots.some(m => under(r, m) || under(m, r))))
+            : [];
+          const receiptText = value.rendered ?? value.next ?? '';
+          const externalQueued = typeof receiptText === 'string' && receiptText.includes('写锁让这一单排在它们后面串行执行');
+          dispatchedWriters.push({ index, job_id: value.job_id, roots });
+          if (batchAhead.length || externalQueued) {
+            queued.push({
+              index,
+              job_id: value.job_id,
+              behind_indices: batchAhead.map(p => p.index),
+              behind_job_ids: batchAhead.map(p => p.job_id),
+              ...(externalQueued && !batchAhead.length ? { external: true } : {}),
+            });
+          }
+        }
+        results.push(entry);
       }
       const succeeded = results.filter(r => r.job_id).length;
       const failed = results.length - succeeded;
@@ -6377,6 +6412,30 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ? `第 ${q.index} 项（${q.job_id}，与第 ${q.behind_indices.join('、')} 项 ${q.behind_job_ids.join('、')} 重叠）`
           : `第 ${q.index} 项（${q.job_id}，与已有运行中写单重叠）`);
         nextLines.push(`写锁排队提示：${details.join('；')} 会因写入范围重叠而由 runner 写锁排队串行执行。`);
+      }
+      const waitSeconds = Math.min(args?.wait_seconds ?? 0, 86_400);
+      if (waitSeconds > 0 && runningIds.length > 0) {
+        const basePayload = {
+          status: succeeded > 0 ? 'dispatched' : 'failed',
+          total: args.jobs.length,
+          succeeded,
+          failed,
+          results,
+          ...(queued.length ? { write_lock_queued: queued } : {}),
+          ...(nextLines.length ? { next: nextLines.join('\n') } : {}),
+        };
+        const dispatchText = BATCH_OUTPUT.render(args, basePayload).map(p => p.text).join('\n');
+        const waitResult = await statusTool.execute({
+          job_id: runningIds[0],
+          ...(runningIds.length > 1 ? { job_ids: runningIds.slice(1) } : {}),
+          wait_seconds: waitSeconds,
+        }, exec);
+        const waitText = render(waitResult).map(p => p.text).join('\n');
+        return {
+          ...basePayload,
+          wait_result: waitResult,
+          rendered: `${dispatchText}\n\n=== 等待结果 ===\n${waitText}`,
+        };
       }
       if (runningIds.length) {
         const waitArgs = runningIds.length === 1
@@ -7263,6 +7322,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               .filter(n => n.depends_on.length === 0 && n.active_job_id)
               .map(n => ({ node_id: n.id, job_id: n.active_job_id, status: n.state }));
           const runningIds = dispatched.filter(d => d.status === 'running').map(d => d.job_id);
+          const waitSeconds = Math.min(args?.wait_seconds ?? 0, 86_400);
+          if (waitSeconds > 0 && runningIds.length > 0) {
+            const waitResult = await statusTool.execute({
+              job_id: runningIds[0],
+              ...(runningIds.length > 1 ? { job_ids: runningIds.slice(1) } : {}),
+              wait_seconds: waitSeconds,
+            }, exec);
+            const latestDag = dagStatusView(dagStore.getByIdOrActive(owner, validated.dag_id)) ?? dag;
+            const waitText = render(waitResult).map(p => p.text).join('\n');
+            return {
+              status: latestDag.status,
+              dag_id: latestDag.dag_id,
+              total: latestDag.nodes.length,
+              dispatched,
+              wait_result: waitResult,
+              summary: formatDagStatus(latestDag, { recentlyDispatched: dispatched }),
+              next: `=== 等待结果 ===\n${waitText}`,
+            };
+          }
           const waitHint = runningIds.length
             ? `首批已派发 ${dispatched.map(d => `${d.node_id}→${d.job_id}`).join('、')}；可用 codex_status(${JSON.stringify(runningIds.length === 1 ? { job_id: runningIds[0], wait_seconds: 3600 } : { job_id: runningIds[0], job_ids: runningIds.slice(1), wait_seconds: 3600 })}) 等待完成。`
             : '';
@@ -8104,7 +8182,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const first = results.find(Boolean);
       if (!first) throw new Error(`codex_status: ${errorLine}`);
       const shown = await showStatus(first, seconds, exec);
-      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
+      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal, minIntervalMs: 15_000 }).catch(() => {});
       const out = [rest.length && `本批 ${rest.length} 单到点仍都在跑：${rest.join('、')}。用 ${again} 接着等。`, errorLine].filter(Boolean).reduce(appendLine, shown);
       const idleLine = await geminiIdleSlotLine(exec?.signal);
       return withIdleSlotLine(withPersistNotice(out, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
@@ -8112,7 +8190,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const restLine = rest.length ? `其余仍在跑：${rest.join('、')}。验收后用 ${again} 接着等。` : '';
     const shown = [];
     for (const item of done) shown.push(await showStatus(item, seconds, exec));
-    if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
+    if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal, minIntervalMs: 15_000 }).catch(() => {});
     const notes = [restLine, errorLine].filter(Boolean);
     if (shown.length === 1) {
       const out = notes.reduce(appendLine, shown[0]);
@@ -8127,7 +8205,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return withIdleSlotLine(withPersistNotice(batchOut, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
   }
 
-  registerTool({
+  const statusTool = {
     ...PRESENT.codex_status,
     name: 'codex_status',
     description: '等待 job_id 对应的任务；本批还有别的单在跑时，把它们放进 job_ids 一起等，哪单先结束先返回哪单（同时结束的一并返回），其余继续跑。' +
@@ -8187,14 +8265,15 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (value.status === 'yielded_to_user') return yieldedToUser([args.job_id], { threadNote });
       if (restrictedReads(exec) && !value.rendered) checkJobOwner(value, exec, 'codex_status');
       const result = value.rendered ? await verifyRendered(value, exec) : notifyOnDone(await finishStatus(value, exec), exec, finishStatus);
-      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal }).catch(() => {});
+      if (jobWorktreesFile && cfg.worktree.repos.length) await reconcileJobSlots({ signal: exec?.signal, minIntervalMs: 15_000 }).catch(() => {});
       const shown = statusReceipt(result, exec, seconds);
       const out = !threadNote ? shown : typeof shown.rendered === 'string' ? { ...shown, rendered: `${threadNote}\n${shown.rendered}` }
         : { ...shown, next: shown.next ? `${threadNote}\n${shown.next}` : threadNote };
       const idleLine = await geminiIdleSlotLine(exec?.signal);
       return withIdleSlotLine(withPersistNotice(out, exec?.agent?.id), idleLine, { stripWhenEmpty: Boolean(cfg.gemini?.command) });
     },
-  });
+  };
+  registerTool(statusTool);
 
   registerTool({
     ...PRESENT.codex_cancel,
@@ -11697,10 +11776,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 以及启动时的未登记 _j/* 孤儿目录。
   // 防竞态：记录对账开始时的变更序号 reconcileStartSeq、时间戳 reconcileStartedAt，以及进程内 activeDispatchSlots；
   // 锁内判定时，凡是对账开始后被改写或正在派发中的槽位一律跳过，绝不与派单抢槽位。
-  async function reconcileJobSlots({ repos = null, includeOrphans = false, signal = undefined } = {}) {
+  const RECONCILE_STATUS_CONCURRENCY = 6;
+  const lastReconcileByRepo = new Map();
+  async function reconcileJobSlots({ repos = null, includeOrphans = false, signal = undefined, minIntervalMs = 0 } = {}) {
     if (disposed || !jobWorktreesFile || !cfg.worktree.repos.length) return;
-    const targetRepos = (repos ?? cfg.worktree.repos).filter(r => r && rawExistsSync(r));
+    let targetRepos = (repos ?? cfg.worktree.repos).filter(r => r && rawExistsSync(r));
     if (!targetRepos.length) return;
+    if (!includeOrphans && minIntervalMs > 0) {
+      const now = Date.now();
+      const curSeq = store.slotMutationSeq;
+      targetRepos = targetRepos.filter((r) => {
+        const prev = lastReconcileByRepo.get(pathKey(r));
+        return !(prev && prev.seq === curSeq && now - prev.at < minIntervalMs);
+      });
+      if (!targetRepos.length) return;
+    }
     const isBrokenIdleSlot = (s) => Boolean(
       s && s.status === 'idle' && !s.owner &&
       !(Array.isArray(s.verify_job_ids) && s.verify_job_ids.length) &&
@@ -11765,17 +11855,29 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
 
       const jobStatusById = new Map();
-      for (const id of jobIdsToQuery) {
-        const st = await conductor.waitJob(id, 0, signal).catch(() => undefined);
-        if (st) jobStatusById.set(id, st);
-      }
+      const queryIds = [...jobIdsToQuery];
+      let queryNext = 0;
+      const queryWorkers = Math.min(RECONCILE_STATUS_CONCURRENCY, queryIds.length);
+      const statusQueriesPromise = queryWorkers > 0
+        ? Promise.all(Array.from({ length: queryWorkers }, async () => {
+          while (true) {
+            const idx = queryNext++;
+            if (idx >= queryIds.length) return;
+            const id = queryIds[idx];
+            const st = await conductor.waitJob(id, 0, signal).catch(() => undefined);
+            if (st) jobStatusById.set(id, st);
+          }
+        }))
+        : Promise.resolve();
 
-      const runningRes = needRunningList ? await listAllRunnerJobs({ status: 'running' }, signal, { limit: 500 }) : null;
+      const [runningRes, allRes] = await Promise.all([
+        needRunningList ? listAllRunnerJobs({ status: 'running' }, signal, { limit: 500 }) : Promise.resolve(null),
+        needAllList ? listAllRunnerJobs({}, signal, { limit: 500 }) : Promise.resolve(null),
+        statusQueriesPromise,
+      ]);
       const runnerRunningComplete = Boolean(runningRes?.ok && runningRes?.complete);
       const runningJobs = runningRes?.ok
         ? runningRes.jobs.filter(j => (j.execution_status ?? j.status) === 'running') : [];
-
-      const allRes = needAllList ? await listAllRunnerJobs({}, signal, { limit: 500 }) : null;
       const runnerAllComplete = Boolean(allRes?.ok && allRes?.complete);
       const allJobs = allRes?.ok ? allRes.jobs : [];
 
@@ -12501,6 +12603,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       mergeHealthStore.syncFromJobWorktrees(allJobSlots(), resolveSlotSessionId);
       await retryBlockedConversationMerges({ repos: targetRepos, signal }).catch(() => {});
       await retryBlockedIntentMerges({ repos: targetRepos, signal }).catch(() => {});
+      const doneAt = Date.now();
+      const doneSeq = store.slotMutationSeq;
+      for (const repo of targetRepos) {
+        lastReconcileByRepo.set(pathKey(repo), { at: doneAt, seq: doneSeq });
+      }
     };
 
     const run = reconcileQueue.catch(() => {}).then(async () => {
