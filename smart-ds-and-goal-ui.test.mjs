@@ -246,7 +246,7 @@ test('/dsg registers as top-level command and /ds goal controls live subagent Go
   }
 });
 
-test('installSubagentGoalBarBridge intercepts subagent routing errors on remote.goals while leaving main sessions untouched', async () => {
+async function loadGoalBarBridge() {
   const { readFileSync } = await import('node:fs');
   const vm = await import('node:vm');
   const src = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
@@ -306,6 +306,11 @@ test('installSubagentGoalBarBridge intercepts subagent routing errors on remote.
     return {};
   });
 
+  return { install: exports.installSubagentGoalBarBridge, fetchCalls };
+}
+
+test('installSubagentGoalBarBridge intercepts subagent routing errors on remote.goals while leaving main sessions untouched', async () => {
+  const { install, fetchCalls } = await loadGoalBarBridge();
   const subErr = { ok: false, error: { code: 'session/agent-busy', message: `session "${CHILD}" is a subagent session; use subagent delivery` } };
   const mainOk = { ok: true, value: { id: 'goal-main', revision: 1, phase: 'active', activation: 'armed' } };
   const origResume = async (sid) => (sid === CHILD ? subErr : mainOk);
@@ -333,7 +338,7 @@ test('installSubagentGoalBarBridge intercepts subagent routing errors on remote.
     },
   };
 
-  exports.installSubagentGoalBarBridge(mockCtx);
+  install(mockCtx);
 
   // Main session passes straight through untouched
   const mRes = await remoteGoals.resume(PARENT, { id: 'goal-main', revision: 1 });
@@ -367,4 +372,173 @@ test('installSubagentGoalBarBridge intercepts subagent routing errors on remote.
   cleanup();
   assert.equal(remoteGoals.resume, origResume);
   assert.equal(remoteGoals.get, origGet);
+  assert.equal(remoteGoals.pause, origPause);
+  assert.equal(remoteGoals.edit, origEdit);
+  assert.equal(remoteGoals.clear, origClear);
+});
+
+const oldRef = { id: 'goal-main', revision: 9 };
+const latest = { id: oldRef.id, revision: 10, objective: '整理笔记', phase: 'paused', activation: 'disarmed' };
+const stale = { ok: false, error: { message: 'stale goal ref "goal-main"' } };
+
+async function goalBridgeFixture(goals, remoteSession) {
+  const { install, fetchCalls } = await loadGoalBarBridge();
+  const refreshed = [];
+  const applied = [];
+  const store = {
+    faceOf: () => ({ getSnapshot: () => ({ goal: { ...oldRef, objective: latest.objective } }) }),
+    apply: (...args) => applied.push(args),
+  };
+  const service = {
+    binding: () => ({ session: { projections: store } }),
+    refreshProjections: async sid => { refreshed.push(sid); },
+  };
+  install({
+    remote: { session: remoteSession },
+    get: key => key === 'sessions' ? service : undefined,
+    inject: (_, mount) => mount({ get: key => key === 'remote.goals' ? goals : undefined }),
+  });
+  return { refreshed, fetchCalls, applied };
+}
+
+for (const method of ['resume', 'edit', 'pause', 'clear']) {
+  test(`GoalBar retries stale ${method} once with the latest ref and refreshes projections`, async () => {
+    const calls = [];
+    const fresh = method === 'pause' ? { ...latest, phase: 'active', activation: 'armed' } : latest;
+    const args = method === 'edit' ? [{ objective: '整理目录' }] : [];
+    const success = { ok: true, value: { id: latest.id, revision: 11 } };
+    const goals = {
+      async get(sid) { calls.push(['get', sid]); return { ok: true, value: fresh }; },
+      async [method](sid, ref, ...rest) {
+        assert.equal(this, goals);
+        calls.push([method, sid, ref.id, ref.revision, ...rest]);
+        if (calls.length > 1) return success;
+        if (method === 'edit') throw Object.assign(new Error('conflict'), { code: 'GOAL_STALE_REF' });
+        return stale;
+      },
+    };
+    const { refreshed, fetchCalls } = await goalBridgeFixture(goals);
+    assert.equal(await goals[method](PARENT, oldRef, ...args), success);
+    assert.deepEqual(calls, [
+      [method, PARENT, oldRef.id, 9, ...args], ['get', PARENT], [method, PARENT, latest.id, 10, ...args],
+    ]);
+    assert.deepEqual(refreshed, [PARENT]);
+    assert.deepEqual(fetchCalls, []);
+  });
+}
+
+test('GoalBar accepts already satisfied stale writes without replay', async () => {
+  let fresh = { ...latest, phase: 'active', activation: 'armed' };
+  let writes = 0;
+  const fail = async () => { writes++; return stale; };
+  const goals = { get: async () => ({ ok: true, value: fresh }), resume: fail, pause: fail, clear: fail };
+  const { refreshed } = await goalBridgeFixture(goals);
+  assert.equal((await goals.resume(PARENT, oldRef)).value, fresh);
+  fresh = latest;
+  assert.equal((await goals.pause(PARENT, oldRef)).value, fresh);
+  fresh = undefined;
+  assert.equal((await goals.clear(PARENT, oldRef)).value, oldRef);
+  assert.equal(await goals.resume(PARENT, oldRef), stale);
+  assert.equal(writes, 4);
+  assert.deepEqual(refreshed, [PARENT, PARENT, PARENT]);
+});
+
+test('GoalBar leaves success and unrelated errors untouched, without a read', async () => {
+  let reads = 0;
+  const ok = { ok: true, value: latest };
+  const denied = { ok: false, error: { message: 'denied' } };
+  const goals = { get: async () => { reads++; }, resume: async () => ok, edit: async () => denied };
+  const { refreshed } = await goalBridgeFixture(goals);
+  assert.equal(await goals.resume(PARENT, oldRef), ok);
+  assert.equal(await goals.edit(PARENT, oldRef), denied);
+  assert.equal(reads, 0);
+  assert.deepEqual(refreshed, []);
+});
+
+test('GoalBar preserves a failed clear when the read fails and stops on a second conflict', async () => {
+  let reads = 0;
+  let writes = 0;
+  const goals = {
+    get: async () => ++reads === 1 ? { ok: false } : { ok: true, value: latest },
+    clear: async () => { writes++; return stale; },
+  };
+  const { refreshed } = await goalBridgeFixture(goals);
+  assert.equal(await goals.clear(PARENT, oldRef), stale);
+  assert.equal(await goals.clear(PARENT, oldRef), stale);
+  assert.equal(reads, 2);
+  assert.equal(writes, 3);
+  assert.deepEqual(refreshed, []);
+});
+
+test('GoalBar replaces the stale display when the same goal has been rewritten', async () => {
+  const changed = { ...latest, objective: '整理会议纪要' };
+  let writes = 0;
+  const goals = {
+    get: async () => ({ ok: true, value: changed }),
+    resume: async () => { writes++; return stale; },
+  };
+  const { applied } = await goalBridgeFixture(goals, {
+    projections: async ({ sessionId }) => {
+      assert.equal(sessionId, PARENT);
+      return { ok: true, value: { kind: 'sequenced', asOfSeq: 42, values: { goal: { goal: changed } } } };
+    },
+  });
+  const result = await goals.resume(PARENT, oldRef);
+  assert.equal(result.error.code, 'GOAL_CHANGED');
+  assert.equal(writes, 1);
+  await new Promise(setImmediate);
+  assert.deepEqual(applied, [['goal', { goal: changed }, 42]]);
+});
+
+test('GoalBar rejects a replaced goal before any retry or idempotent success', async () => {
+  const replacement = { ...latest, id: 'goal-new' };
+  let writes = 0;
+  const fail = async () => { writes++; return stale; };
+  const goals = {
+    get: async () => ({ ok: true, value: replacement }),
+    resume: fail, pause: fail, edit: fail, clear: fail,
+  };
+  const { refreshed } = await goalBridgeFixture(goals);
+  for (const method of ['resume', 'pause', 'edit', 'clear']) {
+    assert.equal(await goals[method](PARENT, oldRef), stale);
+  }
+  assert.equal(writes, 4);
+  assert.deepEqual(refreshed, [PARENT, PARENT, PARENT, PARENT]);
+});
+
+test('GoalBar applies only the sequenced goal after retry, including a cleared goal', async () => {
+  const resumed = { ...latest, phase: 'active', activation: 'armed', revision: 11 };
+  const goals = {
+    get: async () => ({ ok: true, value: latest }),
+    resume: async (_, ref) => ref.revision === 10 ? { ok: true, value: resumed } : stale,
+    clear: async (_, ref) => ref.revision === 10 ? { ok: true, value: ref } : stale,
+  };
+  const snapshots = [{ asOfSeq: 43, goal: { goal: resumed } }, { asOfSeq: 44, goal: null }];
+  const { applied } = await goalBridgeFixture(goals, {
+    projections: async () => {
+      const { asOfSeq, goal } = snapshots.shift();
+      return { ok: true, value: { kind: 'sequenced', asOfSeq, values: { goal, title: 'unrelated' } } };
+    },
+  });
+  assert.equal((await goals.resume(PARENT, oldRef)).value, resumed);
+  assert.equal((await goals.clear(PARENT, oldRef)).ok, true);
+  await new Promise(setImmediate);
+  assert.deepEqual(applied, [['goal', { goal: resumed }, 43], ['goal', null, 44]]);
+});
+
+test('GoalBar uses the wrapped get and routes a subagent retry through the panel', async () => {
+  const routing = new Error('owned by subagent routing');
+  const goals = {
+    get: async () => { throw routing; },
+    edit: async (_, ref) => {
+      if (ref.revision === 3) return stale;
+      assert.equal(ref.revision, 4);
+      throw routing;
+    },
+  };
+  const { refreshed, fetchCalls } = await goalBridgeFixture(goals);
+  const result = await goals.edit(CHILD, { id: 'goal-1', revision: 3 }, { objective: '整理目录' });
+  assert.equal(result.value.objective, '整理目录');
+  assert.deepEqual(fetchCalls.map(call => call.body.action), ['status', 'edit']);
+  assert.deepEqual(refreshed, [CHILD]);
 });
