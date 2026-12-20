@@ -16410,6 +16410,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       activation: goal.activation ?? 'disarmed',
       roundsStarted: Number(goal.roundsStarted) || 0,
       maxGoalRounds: Number(goal.maxGoalRounds) || 0,
+      createdAt: Number(goal.createdAt) || Date.now(),
+      updatedAt: Number(goal.updatedAt) || Date.now(),
     };
   }
 
@@ -16443,6 +16445,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         throw Object.assign(new Error('该子代理当前没有设置 Goal，请先开启 Goal。'), { status: 404 });
       }
       const ref = { id: current.id, revision: current.revision };
+      if (action === 'edit') {
+        const cleanObj = String(objective || '').trim();
+        if (!cleanObj) throw Object.assign(new Error('Goal 目标不能为空。'), { status: 400 });
+        const next = goalsSvc.edit(liveChild, ref, { objective: cleanObj });
+        return { ok: true, live: true, goal: serializeGoalView(next), message: `已更新子代理 Goal 目标：${next.objective}` };
+      }
       if (action === 'pause') {
         if (current.phase === 'paused') {
           return { ok: true, live: true, goal: serializeGoalView(current), message: '该子代理的 Goal 已经是暂停状态。' };
@@ -16480,7 +16488,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const cmdText = action === 'create'
       ? `/ds-goal ${String(objective || targetSubagent.title || '').trim()}`
-      : `/ds-goal ${action}`;
+      : action === 'edit'
+        ? `/goal edit ${String(objective || '').trim()}`
+        : `/ds-goal ${action}`;
     const subSvc = liveSubagents ?? ctx.get?.('subagents');
     const res = await askSubagentFollowup({
       subagents: subSvc,
@@ -16494,7 +16504,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (res.status !== 'ok') {
       throw Object.assign(new Error(res.error || '唤醒子代理执行 Goal 操作失败。'), { status: 400 });
     }
-    const labelMap = { create: '开启', resume: '恢复', pause: '暂停', clear: '清除' };
+    const labelMap = { create: '开启', edit: '更新', resume: '恢复', pause: '暂停', clear: '清除' };
     return {
       ok: true,
       live: false,
@@ -16507,7 +16517,19 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function handlePanelSubagentGoal({ sessionId, childId, action, objective = '', signal }) {
     const { rootId } = resolveParentAgentForSubagents(sessionId);
     const subagents = await listSessionSubagents({ ctx, parentId: rootId, deriveRunStore, pendingFollowupQueues, signal });
-    const target = subagents.find((s) => s.childId === childId);
+    let target = subagents.find((s) => s.childId === childId);
+    if (!target) {
+      const liveChild = ctx.get?.('agents')?.get?.(childId);
+      if (liveChild?.session?.header?.origin === 'subagent') {
+        target = {
+          childId,
+          parentId: liveChild.session.header.parentSession || rootId,
+          title: liveChild.session.header.title || childId.slice(0, 8),
+          mode: 'continuable',
+          direct: directMode(childId),
+        };
+      }
+    }
     if (!target) {
       throw Object.assign(new Error('找不到属于当前会话的该子代理，请刷新列表后重试。'), { status: 404 });
     }

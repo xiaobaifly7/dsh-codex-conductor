@@ -409,10 +409,10 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
           typeof body.childId !== 'string' || !SESSION_ID.test(body.childId)) {
         throw bad('会话或子代理编号不正确，请刷新后重试。');
       }
-      if (!['create', 'resume', 'pause', 'clear', 'status'].includes(body.action)) {
-        throw bad('Goal 操作不正确，仅支持 create/resume/pause/clear/status。');
+      if (!['create', 'edit', 'resume', 'pause', 'clear', 'status'].includes(body.action)) {
+        throw bad('Goal 操作不正确，仅支持 create/edit/resume/pause/clear/status。');
       }
-      if (body.action === 'create') {
+      if (body.action === 'create' || body.action === 'edit') {
         if (typeof body.objective !== 'string' || !body.objective.trim() || Array.from(body.objective.trim()).length > 4000) {
           throw bad('Goal 目标不能为空且不能超过 4000 个字。');
         }
