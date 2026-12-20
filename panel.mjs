@@ -205,6 +205,7 @@ function fileVersion(file) {
 export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerInjected = false, executorFile, geminiHistoryFile, pendingNotices,
   history = () => null, handover = () => null, answerHandover, autoAnswer, overview = null, sessionIntents = null, deriveSession = null,
   sessionSubagents = null, subagentTranscript = null, subagentAsk = null, subagentBatch = null, subagentDrain = null,
+  subagentGoal = null, subagentLaunch = null,
   selftestDirectory = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'dsh-codex-conductor') }) {
   let saving = false;
   const selftests = new Map();
@@ -237,6 +238,8 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       '/session/subagent/ask': ['POST'],
       '/session/subagent/batch': ['POST'],
       '/session/subagent/drain': ['POST'],
+      '/session/subagent/goal': ['POST'],
+      '/session/subagent/launch': ['POST'],
       '/session/results': ['GET'], '/selftest/request': ['GET'], '/selftest/result': ['POST'],
       '/handover/request': ['POST'], '/handover/answer': ['POST'], '/auto-answer/action': ['POST'],
       '/workspace/overview': ['GET'] };
@@ -255,6 +258,8 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
       '/session/subagent/ask': ['sessionId', 'childId', 'prompt'],
       '/session/subagent/batch': ['sessionId', 'tasks', 'direct', 'goal', 'wake'],
       '/session/subagent/drain': ['sessionId', 'messageIds', 'direct', 'goal', 'wake'],
+      '/session/subagent/goal': ['sessionId', 'childId', 'action', 'objective'],
+      '/session/subagent/launch': ['sessionId', 'task', 'mode', 'direct'],
       '/handover/request': ['sessionId', 'note', 'revert', 'force'], '/handover/answer': ['sessionId', 'accept'],
       '/auto-answer/action': ['id', 'action'] }[route] ?? []);
     if (route === '/selftest/request') {
@@ -395,6 +400,51 @@ export function createPanelApi({ cfg, conductor, runtime, plannerFile, plannerIn
         direct: body.direct,
         goal: Boolean(body.goal),
         wake: Boolean(body.wake),
+        signal,
+      });
+    }
+    if (route === '/session/subagent/goal') {
+      if (typeof subagentGoal !== 'function') throw bad('当前环境不支持操作子代理 Goal。', 501);
+      if (typeof body.sessionId !== 'string' || !SESSION_ID.test(body.sessionId) ||
+          typeof body.childId !== 'string' || !SESSION_ID.test(body.childId)) {
+        throw bad('会话或子代理编号不正确，请刷新后重试。');
+      }
+      if (!['create', 'resume', 'pause', 'clear', 'status'].includes(body.action)) {
+        throw bad('Goal 操作不正确，仅支持 create/resume/pause/clear/status。');
+      }
+      if (body.action === 'create') {
+        if (typeof body.objective !== 'string' || !body.objective.trim() || Array.from(body.objective.trim()).length > 4000) {
+          throw bad('Goal 目标不能为空且不能超过 4000 个字。');
+        }
+      } else if (body.objective !== undefined && typeof body.objective !== 'string') {
+        throw bad('objective 必须是字符串。');
+      }
+      return await subagentGoal({
+        sessionId: body.sessionId,
+        childId: body.childId,
+        action: body.action,
+        objective: typeof body.objective === 'string' ? body.objective.trim() : '',
+        signal,
+      });
+    }
+    if (route === '/session/subagent/launch') {
+      if (typeof subagentLaunch !== 'function') throw bad('当前环境不支持快速派发任务。', 501);
+      if (typeof body.sessionId !== 'string' || !SESSION_ID.test(body.sessionId)) {
+        throw bad('会话编号不正确，请刷新后重试。');
+      }
+      if (typeof body.task !== 'string' || !body.task.trim() || Array.from(body.task.trim()).length > 4000) {
+        throw bad('任务内容不能为空且不能超过 4000 个字。');
+      }
+      const mode = body.mode ?? 'subagent';
+      if (!['subagent', 'goal-session', 'new-session'].includes(mode)) {
+        throw bad('启动模式不正确，仅支持 subagent/goal-session/new-session。');
+      }
+      if (body.direct !== undefined && typeof body.direct !== 'boolean') throw bad('direct 参数必须是布尔值。');
+      return await subagentLaunch({
+        sessionId: body.sessionId,
+        task: body.task.trim(),
+        mode,
+        direct: body.direct !== false,
         signal,
       });
     }

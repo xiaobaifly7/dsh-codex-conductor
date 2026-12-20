@@ -15754,6 +15754,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     subagentAsk: ({ sessionId, childId, prompt, signal }) => handlePanelSubagentAsk({ sessionId, childId, prompt, signal }),
     subagentBatch: (params) => handlePanelSubagentBatch(params),
     subagentDrain: (params) => handlePanelSubagentDrain(params),
+    subagentGoal: (params) => handlePanelSubagentGoal(params),
+    subagentLaunch: (params) => handlePanelSubagentLaunch(params),
     answerHandover: async (id, accept) => {
       const value = autoHandover.answer(id, accept);
       // 会话此刻正停着（没有回合在跑）就不等下一个回合边界，马上按自动交接的流程走。
@@ -16291,6 +16293,154 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     };
   }
 
+  function serializeGoalView(goal) {
+    if (!goal || typeof goal !== 'object') return null;
+    return {
+      id: goal.id ?? null,
+      revision: goal.revision ?? null,
+      objective: goal.objective ?? '',
+      phase: goal.phase ?? 'active',
+      activation: goal.activation ?? 'disarmed',
+      roundsStarted: Number(goal.roundsStarted) || 0,
+      maxGoalRounds: Number(goal.maxGoalRounds) || 0,
+    };
+  }
+
+  // 直接通过活体 agents + goals（冷态回退 subagents.prompt 发送 /ds-goal）操作子代理 Goal，绕开会拒绝子代理的 sessionController.resolveAgent。
+  async function controlSubagentGoal({ rootId, targetSubagent, action, objective = '', signal }) {
+    const childId = targetSubagent.childId;
+    const goalsSvc = liveGoals ?? ctx.get?.('goals');
+    const liveChild = ctx.get?.('agents')?.get?.(childId);
+
+    if (liveChild && goalsSvc) {
+      const current = typeof goalsSvc.get === 'function' ? goalsSvc.get(liveChild) : undefined;
+      if (action === 'status') {
+        return {
+          ok: true,
+          live: true,
+          goal: serializeGoalView(current),
+          message: current
+            ? `Goal 状态：${current.phase}（${current.activation ?? 'unknown'}，已跑 ${current.roundsStarted ?? 0}/${current.maxGoalRounds ?? '?'} 轮）｜目标：${current.objective}`
+            : '该子代理当前未设置 Goal。',
+        };
+      }
+      if (action === 'create') {
+        const cleanObj = String(objective || targetSubagent.title || '').trim();
+        if (!cleanObj) throw Object.assign(new Error('Goal 目标不能为空。'), { status: 400 });
+        try { setDirectMode(childId, true); } catch {}
+        const armed = armNativeGoal(liveChild, cleanObj);
+        if (!armed.ok) throw Object.assign(new Error(armed.reason || '开启 Goal 失败。'), { status: 400 });
+        return { ok: true, live: true, goal: serializeGoalView(armed.goal), message: `已开启子代理 Goal：${cleanObj}` };
+      }
+      if (!current) {
+        throw Object.assign(new Error('该子代理当前没有设置 Goal，请先开启 Goal。'), { status: 404 });
+      }
+      const ref = { id: current.id, revision: current.revision };
+      if (action === 'pause') {
+        if (current.phase === 'paused') {
+          return { ok: true, live: true, goal: serializeGoalView(current), message: '该子代理的 Goal 已经是暂停状态。' };
+        }
+        const next = goalsSvc.pause(liveChild, ref);
+        return { ok: true, live: true, goal: serializeGoalView(next), message: '已暂停该子代理的 Goal。' };
+      }
+      if (action === 'resume') {
+        try { setDirectMode(childId, true); } catch {}
+        if (current.phase === 'active' && current.activation === 'armed') {
+          return { ok: true, live: true, goal: serializeGoalView(current), message: '该子代理的 Goal 已经在持续运行中。' };
+        }
+        const next = goalsSvc.resume(liveChild, ref);
+        return { ok: true, live: true, goal: serializeGoalView(next), message: `已恢复子代理 Goal 继续持续运行：${next.objective}` };
+      }
+      if (action === 'clear') {
+        goalsSvc.clear(liveChild, ref);
+        return { ok: true, live: true, goal: null, message: '已清除该子代理的 Goal。' };
+      }
+      throw Object.assign(new Error(`不支持的 Goal 操作：${action}`), { status: 400 });
+    }
+
+    // 冷态子代理：通过 subagents.prompt 投递 /ds-goal 指令（触发子代理斜杠命令桥接唤醒并执行）
+    if (action === 'status') {
+      const tr = await readSubagentTranscript({ ctx, childId, signal, maxMessages: 1 });
+      const g = tr?.goalState ?? null;
+      return {
+        ok: true,
+        live: false,
+        goal: g,
+        message: g
+          ? `Goal 状态（冷态记录）：${g.phase}（已跑 ${g.roundsStarted ?? 0}/${g.maxGoalRounds ?? '?'} 轮）｜目标：${g.objective}`
+          : '该子代理当前未设置 Goal。',
+      };
+    }
+    const cmdText = action === 'create'
+      ? `/ds-goal ${String(objective || targetSubagent.title || '').trim()}`
+      : `/ds-goal ${action}`;
+    const subSvc = liveSubagents ?? ctx.get?.('subagents');
+    const res = await askSubagentFollowup({
+      subagents: subSvc,
+      targetSubagent,
+      prompt: cmdText,
+      onBeforePrompt: (action === 'create' || action === 'resume')
+        ? (cid) => { try { setDirectMode(cid, true); } catch {} }
+        : null,
+      signal,
+    });
+    if (res.status !== 'ok') {
+      throw Object.assign(new Error(res.error || '唤醒子代理执行 Goal 操作失败。'), { status: 400 });
+    }
+    const labelMap = { create: '开启', resume: '恢复', pause: '暂停', clear: '清除' };
+    return {
+      ok: true,
+      live: false,
+      dispatched: true,
+      goal: null,
+      message: `已向冷态子代理发送 ${cmdText}，正在自动${labelMap[action] || action} Goal。`,
+    };
+  }
+
+  async function handlePanelSubagentGoal({ sessionId, childId, action, objective = '', signal }) {
+    const { rootId } = resolveParentAgentForSubagents(sessionId);
+    const subagents = await listSessionSubagents({ ctx, parentId: rootId, deriveRunStore, pendingFollowupQueues, signal });
+    const target = subagents.find((s) => s.childId === childId);
+    if (!target) {
+      throw Object.assign(new Error('找不到属于当前会话的该子代理，请刷新列表后重试。'), { status: 404 });
+    }
+    return await controlSubagentGoal({ rootId, targetSubagent: target, action, objective, signal });
+  }
+
+  async function handlePanelSubagentLaunch({ sessionId, task, mode = 'subagent', direct = true, signal }) {
+    const { rootId, rootAgent } = resolveParentAgentForSubagents(sessionId);
+    const target = mode === 'subagent' ? 'subagent' : 'session';
+    const goal = mode === 'goal-session';
+    const res = await runDirectDerive({
+      agent: rootAgent,
+      from: rootId,
+      parsed: {
+        target,
+        provider: target === 'subagent' ? 'fork' : null,
+        mode: 'full',
+        task,
+        direct: Boolean(direct),
+        goal,
+      },
+      via: 'panel',
+      signal,
+    });
+    if (!(res?.status === 'ok' || res?.stage === 'purpose')) {
+      throw Object.assign(new Error(res?.error || '启动任务失败，请稍后重试。'), { status: 400 });
+    }
+    return {
+      ok: true,
+      kind: res.kind || target,
+      sessionId: res.session_id || null,
+      childId: res.subagent_id || null,
+      seq: res.seq ?? null,
+      name: res.subagent_name || null,
+      title: res.title || task.slice(0, 24),
+      goal,
+      direct: Boolean(direct),
+    };
+  }
+
   // 监听追问子代理的回合结束事件（支持每个子代理 FIFO 多条连续排队），逐条弹结果卡片并在队列清空时标为已完成。
   ctx.on?.('session/event', (session, event) => {
     if (event?.type !== 'turn/end') return;
@@ -16665,7 +16815,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // /derive 默认指挥 Gemini 并行执行，/ds 默认由 DeepSeek 直接执行，/ds-goal 一键让当前对话开启 DeepSeek 直执 + 原生 Goal 跑到底；
   // /merge 用于把独立会话的结论纯机械增量合并回主对话。
   const DERIVE_COMMAND_USAGE = '用法：/derive <任务或问题>（默认指挥 Gemini；加 --ds 或“直接：”用 DeepSeek 直做，加 --goal 跑到底；无参或 /derive list 看状态板；可选：--ask 只查 / --fresh 轻装 / --new 独立对话）';
-  const DS_COMMAND_USAGE = '用法：/ds <任务或问题>（默认 DeepSeek 直接执行，不派 Gemini；加 --goal 或“跑到底：”持续推进到底；无参或 /ds list 看状态板；可选：--ask 只查 / --fresh 轻装 / --new 独立对话）';
+  const DS_COMMAND_USAGE = '极简用法：/ds <说人话>（短活自动轻装分身，带“一直/盯/24小时/跑到底”自动另开独立长跑 Goal）｜1字快捷：/ds 跑 <目标>（或 /dsg <目标>）独立长跑｜/ds 新 <任务> 独立对话｜/ds 并 队列转并发｜/ds goal <编号> 继续/暂停';
   const DS_GOAL_USAGE = '用法：/ds-goal <目标>（一键开启本对话 DeepSeek 直接执行 + 原生 Goal 跑到底）；也支持 /ds-goal status|pause|resume|clear。';
   handleDsGoalCommand = async (invocation, { cmdLabel = '/ds-goal' } = {}) => {
     if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消设置。' };
@@ -16784,12 +16934,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       else if (typeof ctx.effect === 'function') ctx.effect(() => dispose);
     }
   };
-  const makeDeriveCommandHandler = ({ defaultDirect = null, cmdLabel = '/derive', usage = DERIVE_COMMAND_USAGE }) => async (invocation) => {
+  const makeDeriveCommandHandler = ({ defaultDirect = null, defaultGoal = false, defaultTarget = 'subagent', autoSmart = true, cmdLabel = '/derive', usage = DERIVE_COMMAND_USAGE }) => async (invocation) => {
     const rawInput = invocation?.rawInput ?? '';
     const agent = invocation?.agent;
     const from = agent?.id ?? agent?.session?.header?.id;
     const trimmed = String(rawInput).trim();
-    const subcmd = parseDeriveSubcommand(trimmed);
+    const subcmd = defaultGoal ? null : parseDeriveSubcommand(trimmed);
     if (subcmd?.action === 'list') {
       const list = typeof from === 'string' && from
         ? await listSessionSubagents({ ctx, parentId: from, deriveRunStore, pendingFollowupQueues, signal: invocation?.signal })
@@ -16945,6 +17095,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ].join('\n'),
       };
     }
+    if (subcmd?.action === 'goal') {
+      if (typeof from !== 'string' || !from) return { kind: 'error', text: '当前会话不可用，无法操作子代理 Goal。' };
+      const list = await listSessionSubagents({ ctx, parentId: from, deriveRunStore, pendingFollowupQueues, signal: invocation?.signal });
+      if (!list.length) {
+        return { kind: 'error', text: '当前对话还没有子代理记录。' };
+      }
+      const target = resolveSubagentTarget(list, subcmd.target);
+      if (!target) {
+        return { kind: 'error', text: `找不到编号或名称为「${subcmd.target}」的子代理。请先发送 ${cmdLabel} 查看列表。` };
+      }
+      try {
+        const res = await controlSubagentGoal({
+          rootId: from,
+          targetSubagent: target,
+          action: subcmd.subAction,
+          objective: subcmd.objective,
+          signal: invocation?.signal,
+        });
+        const label = Number.isInteger(target.seq) && target.seq > 0
+          ? `#${target.seq}${target.name ? ` (${target.name})` : ''}`
+          : (target.name || target.childId.slice(0, 8));
+        return { kind: 'success', text: `子代理 ${label}：${res.message}` };
+      } catch (error) {
+        return { kind: 'error', text: `操作子代理 Goal 失败：${errorText(error)}` };
+      }
+    }
     if (!trimmed) {
       const list = typeof from === 'string' && from
         ? await listSessionSubagents({ ctx, parentId: from, deriveRunStore, pendingFollowupQueues, signal: invocation?.signal })
@@ -16954,7 +17130,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       return { kind: 'error', text: usage };
     }
-    const parsed = parseDeriveCommandInput(rawInput, { defaultDirect });
+    const parsed = parseDeriveCommandInput(rawInput, { defaultDirect, defaultGoal, defaultTarget, autoSmart });
     if (!parsed) return { kind: 'error', text: usage };
     if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消另开任务。' };
     if (typeof from !== 'string' || !from) {
@@ -16985,6 +17161,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       seq: result?.seq ?? null,
       direct: typeof result?.direct === 'boolean' ? result.direct : (typeof parsed.direct === 'boolean' ? parsed.direct : directMode(from)),
       goal: typeof result?.goal === 'boolean' ? result.goal : Boolean(parsed.goal),
+      autoGoal: Boolean(parsed.autoGoal),
+      autoPromotedSession: Boolean(parsed.autoPromotedSession),
     });
     if (cmdResult.kind === 'success') {
       const kindLabel = result.kind === 'subagent' ? `子代理(${result.provider}${result.direct ? ',direct' : ''}) ${result.subagent_id}` : `独立会话 ${result.session_id}`;
@@ -17007,10 +17185,25 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     registerOneCommand(commands, scope, {
       definitionId: `${name}:ds`,
       name: 'ds',
-      description: '给主对话挂 DeepSeek 直接执行的并行子代理（不派 Gemini，加 --goal 跑到底；跑完在主对话弹结果卡片并自动汇回）',
-      input: { hint: '<任务>｜list 看全部｜show <编号> 看完整对话｜ask <编号> <追问>（--goal 跑到底）', attachments: true },
+      description: 'DeepSeek 极简分流：说人话自动选轻装分身或独立长跑 Goal；1字快捷：跑/新/并/批/goal（不带参数看列表和速查）',
+      input: { hint: '<直接说任务>｜跑 <长跑目标>｜新 <独立对话>｜并 (队列转并发)｜goal <编号> 继续/暂停', attachments: true },
       handler: makeDeriveCommandHandler({ defaultDirect: true, cmdLabel: '/ds', usage: DS_COMMAND_USAGE }),
     }, 'codex-ds');
+
+    registerOneCommand(commands, scope, {
+      definitionId: `${name}:dsg`,
+      name: 'dsg',
+      description: '极简长跑：一键另开独立顶级对话 + DeepSeek 直执 + 原生 Goal 跑到底（原生 Goal 按钮全可用，不拖慢主对话）',
+      input: { hint: '<长期目标>（另开独立对话一直跑到底）', attachments: true },
+      handler: makeDeriveCommandHandler({
+        defaultDirect: true,
+        defaultGoal: true,
+        defaultTarget: 'session',
+        autoSmart: false,
+        cmdLabel: '/dsg',
+        usage: '用法：/dsg <长期目标>（一键另开独立顶级对话 + DeepSeek 直执 + 原生 Goal 一直跑到底）',
+      }),
+    }, 'codex-dsg');
 
     registerOneCommand(commands, scope, {
       definitionId: `${name}:ds-goal`,

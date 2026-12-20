@@ -28,17 +28,31 @@ export const DERIVE_PANEL_TASK_MAX_CHARS = 4_000;
 const PLAIN_DERIVE_TRIGGER = /^\s*另开(?:一个|个)?(?:新的?)?对话(问)?[\s，,：:。．.、！!；;…（(【[<＜《「—–~～-]+/u;
 const PLAIN_DERIVE_OPEN = /[（(【[<＜《「]/u;
 const PLAIN_DERIVE_CLOSE = /[）)】\]>＞》」]+$/u;
-const SLASH_DERIVE_FALLBACK = /^\s*\/(derive|codex-derive|ds|codex-ds)(?=$|[\t\n\r ])([\s\S]*)$/iu;
+const SLASH_DERIVE_FALLBACK = /^\s*\/(derive|codex-derive|ds|codex-ds|dsg)(?=$|[\t\n\r ])([\s\S]*)$/iu;
 const ASK_FLAG_PREFIX = /^(?:--ask|-q)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const FRESH_FLAG_PREFIX = /^(?:--fresh|-f|--spawn)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const FORK_FLAG_PREFIX = /^--fork(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const NEW_SESSION_FLAG_PREFIX = /^(?:--new|--session)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
+const SUBAGENT_FLAG_PREFIX = /^(?:--subagent|--child)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const DIRECT_FLAG_PREFIX = /^(?:--ds|--direct|-d)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const CONDUCTOR_FLAG_PREFIX = /^(?:--conductor|--gemini)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const GOAL_FLAG_PREFIX = /^(?:--goal|-g)(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
+const NO_GOAL_FLAG_PREFIX = /^--no-goal(?=$|[\s，,：:。．.、！!；;…（(【[<＜《「])[\s，,：:。．.、！!；;…]*/iu;
 const ASK_WORD_PREFIX = /^(?:问|提问|ask)[\s]*[：:，,][\s]*/iu;
 const DIRECT_WORD_PREFIX = /^(?:直接|直执|deepseek)[\s]*[：:，,][\s]*/iu;
 const GOAL_WORD_PREFIX = /^(?:跑到底|目标|goal)[\s]*[：:，,][\s]*/iu;
+// 1 字极简中文快捷前缀（必须紧跟空白或冒号，防止误伤“新功能怎么写”等正常语句）
+const SHORT_RUN_GOAL_PREFIX = /^(?:跑|盯)[\s：:]+/u;
+const SHORT_NEW_SESSION_PREFIX = /^新[\s：:]+/u;
+const SHORT_ASK_PREFIX = /^查[\s：:]+/u;
+const LONG_RUNNING_GOAL_RE = /(?:(?:一直|持续|不间断|全天候|长期|连续)(?:盯|盯着|监控|巡检|观察|跟踪|监督|运行|推进|优化|渗透|执行|跑|干)|盯(?:着)?\s*\d+\s*(?:小时|天|h|hr)|(?:跑|干|做|盯)到底|直到[^\n，,。]{1,24}(?:完成|达成|结束|搞定|通过)|自动循环|别停|不要停|不能停|一直跑|keep\s+running|run\s+continuously|until\s+(?:done|complete|finished))/iu;
+
+export function detectLongRunningGoalIntent(task) {
+  if (typeof task !== 'string') return false;
+  const clean = task.trim();
+  if (!clean) return false;
+  return LONG_RUNNING_GOAL_RE.test(clean);
+}
 const DERIVE_STATUS_QUERY = /^(?:list|ls|ps|status|状态|列表|进度|查看)$/iu;
 const SPOKEN_FILLER_SEP = /^(?:我想知道一个问题|我想问一个问题|我想问一下|我想了解一下|现在有个问题|我有个问题|帮我看一下|帮我查一下|麻烦帮我|麻烦你帮我|请你帮我|你帮我|能不能帮我|可不可以帮我|就是说|然后呢|顺便问一下|顺便问下|顺便|请问一下|请问|那个|这个|呃+|嗯+|啊+)[\s，,：:。．.、！!；;…-]+/u;
 const SPOKEN_FILLER_GLUED = /^(?:帮我看一下|帮我查一下|就是说|呃+|嗯+)(?=\S)/u;
@@ -75,11 +89,15 @@ function stripWrappedBrackets(text) {
   return s;
 }
 
-function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent', initialProvider = 'fork', initialDirect = null, initialGoal = false } = {}) {
+function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent', initialProvider = 'fork', initialDirect = null, initialGoal = false, autoSmart = false } = {}) {
   let mode = initialMode;
   let target = initialTarget;
   let provider = initialTarget === 'subagent' ? initialProvider : null;
   let forceFork = false;
+  let explicitSubagent = false;
+  let explicitTarget = initialTarget !== 'subagent';
+  let explicitGoal = Boolean(initialGoal);
+  let noGoal = false;
   let direct = initialDirect;
   let goal = Boolean(initialGoal);
   let task = stripWrappedBrackets(raw);
@@ -97,6 +115,8 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
       target = 'subagent';
       provider = 'spawn';
       forceFork = false;
+      explicitSubagent = true;
+      explicitTarget = true;
       task = stripWrappedBrackets(task.slice(freshFlag[0].length));
       matched = true;
       continue;
@@ -106,7 +126,19 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
       target = 'subagent';
       provider = 'fork';
       forceFork = true;
+      explicitSubagent = true;
+      explicitTarget = true;
       task = stripWrappedBrackets(task.slice(forkFlag[0].length));
+      matched = true;
+      continue;
+    }
+    const subagentFlag = SUBAGENT_FLAG_PREFIX.exec(task);
+    if (subagentFlag) {
+      target = 'subagent';
+      provider = provider ?? 'fork';
+      explicitSubagent = true;
+      explicitTarget = true;
+      task = stripWrappedBrackets(task.slice(subagentFlag[0].length));
       matched = true;
       continue;
     }
@@ -115,6 +147,7 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
       target = 'session';
       provider = null;
       forceFork = false;
+      explicitTarget = true;
       task = stripWrappedBrackets(task.slice(newFlag[0].length));
       matched = true;
       continue;
@@ -133,9 +166,20 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
       matched = true;
       continue;
     }
+    const noGoalFlag = NO_GOAL_FLAG_PREFIX.exec(task);
+    if (noGoalFlag) {
+      goal = false;
+      noGoal = true;
+      explicitGoal = false;
+      task = stripWrappedBrackets(task.slice(noGoalFlag[0].length));
+      matched = true;
+      continue;
+    }
     const goalFlag = GOAL_FLAG_PREFIX.exec(task);
     if (goalFlag) {
       goal = true;
+      explicitGoal = true;
+      noGoal = false;
       task = stripWrappedBrackets(task.slice(goalFlag[0].length));
       matched = true;
       continue;
@@ -157,13 +201,67 @@ function splitModeAndTask(raw, { initialMode = 'full', initialTarget = 'subagent
     const goalWord = GOAL_WORD_PREFIX.exec(task);
     if (goalWord) {
       goal = true;
+      explicitGoal = true;
+      noGoal = false;
       task = stripWrappedBrackets(task.slice(goalWord[0].length));
       matched = true;
       continue;
     }
+    const shortRunGoal = SHORT_RUN_GOAL_PREFIX.exec(task);
+    if (shortRunGoal) {
+      const restTask = stripWrappedBrackets(task.slice(shortRunGoal[0].length));
+      if (restTask) {
+        target = 'session';
+        provider = null;
+        forceFork = false;
+        explicitTarget = true;
+        goal = true;
+        explicitGoal = true;
+        noGoal = false;
+        if (direct === null) direct = true;
+        task = restTask;
+        matched = true;
+        continue;
+      }
+    }
+    const shortNew = SHORT_NEW_SESSION_PREFIX.exec(task);
+    if (shortNew) {
+      const restTask = stripWrappedBrackets(task.slice(shortNew[0].length));
+      if (restTask) {
+        target = 'session';
+        provider = null;
+        forceFork = false;
+        explicitTarget = true;
+        task = restTask;
+        matched = true;
+        continue;
+      }
+    }
+    const shortAsk = SHORT_ASK_PREFIX.exec(task);
+    if (shortAsk) {
+      const restTask = stripWrappedBrackets(task.slice(shortAsk[0].length));
+      if (restTask) {
+        mode = 'ask';
+        task = restTask;
+        matched = true;
+        continue;
+      }
+    }
     if (!matched) break;
   }
-  return { mode, target, provider, forceFork, task, direct, goal };
+  let autoGoal = false;
+  let autoPromotedSession = false;
+  if (autoSmart && task && mode !== 'ask' && !noGoal && !explicitGoal && detectLongRunningGoalIntent(task)) {
+    goal = true;
+    autoGoal = true;
+    if (!explicitTarget && !explicitSubagent) {
+      target = 'session';
+      provider = null;
+      forceFork = false;
+      autoPromotedSession = true;
+    }
+  }
+  return { mode, target, provider, forceFork, task, direct, goal, autoGoal, autoPromotedSession };
 }
 
 export function isDeriveStatusQuery(rawInput) {
@@ -171,11 +269,16 @@ export function isDeriveStatusQuery(rawInput) {
   return DERIVE_STATUS_QUERY.test(rawInput.trim());
 }
 
-// 解析 /derive 与 /ds 斜杠命令的参数：默认挂载主对话 fork 子代理；支持 --ds/--direct/直接：（DeepSeek 直接执行）、--conductor/--gemini（指挥模式）、--goal/-g/跑到底：（Goal 持续跑到底）、--fresh（spawn 轻装子代理）、--fork（强制继承历史）、--new（独立顶级对话）、--ask/-q/问：（轻量问答）及前置引用块。
-export function parseDeriveCommandInput(rawInput, { defaultDirect = null, defaultGoal = false } = {}) {
+// 解析 /derive 与 /ds 斜杠命令的参数：支持极简 1 字中文快捷（跑/盯/新/查）、自然语言长期 Goal 自动识别升级为独立顶级对话，及向下兼容全部 --flags。
+export function parseDeriveCommandInput(rawInput, { defaultDirect = null, defaultGoal = false, defaultTarget = 'subagent', autoSmart = false } = {}) {
   if (typeof rawInput !== 'string') return null;
   const { quote, rest } = extractLeadingQuote(rawInput);
-  const { mode, target, provider, forceFork, task, direct, goal } = splitModeAndTask(rest, { initialDirect: defaultDirect, initialGoal: defaultGoal });
+  const { mode, target, provider, forceFork, task, direct, goal, autoGoal, autoPromotedSession } = splitModeAndTask(rest, {
+    initialTarget: defaultTarget,
+    initialDirect: defaultDirect,
+    initialGoal: defaultGoal,
+    autoSmart,
+  });
   if (!task) return null;
   return {
     task,
@@ -186,18 +289,26 @@ export function parseDeriveCommandInput(rawInput, { defaultDirect = null, defaul
     ...(forceFork ? { forceFork: true } : {}),
     ...(direct !== null ? { direct } : {}),
     ...(goal ? { goal: true } : {}),
+    ...(autoGoal ? { autoGoal: true } : {}),
+    ...(autoPromotedSession ? { autoPromotedSession: true } : {}),
   };
 }
 
-// 解析普通用户消息中的另开对话触发：支持可选前置引用块、带引用或带图回落到消息层的 /derive 与 /ds，以及“另开对话，...”语音写法。
+// 解析普通用户消息中的另开对话触发：支持可选前置引用块、带引用或带图回落到消息层的 /derive、/ds 与 /dsg，以及“另开对话，...”语音写法。
 export function parsePlainDeriveMessage(text) {
   if (typeof text !== 'string') return null;
   const { quote, rest } = extractLeadingQuote(text);
   const slashMatch = SLASH_DERIVE_FALLBACK.exec(rest);
   if (slashMatch) {
     const cmdName = String(slashMatch[1] ?? '').toLowerCase();
-    const initialDirect = (cmdName === 'ds' || cmdName === 'codex-ds') ? true : null;
-    const { mode, target, provider, forceFork, task, direct, goal } = splitModeAndTask(slashMatch[2] ?? '', { initialDirect });
+    const isDsg = cmdName === 'dsg';
+    const initialDirect = (cmdName === 'ds' || cmdName === 'codex-ds' || isDsg) ? true : null;
+    const { mode, target, provider, forceFork, task, direct, goal, autoGoal, autoPromotedSession } = splitModeAndTask(slashMatch[2] ?? '', {
+      initialDirect,
+      initialGoal: isDsg,
+      initialTarget: isDsg ? 'session' : 'subagent',
+      autoSmart: !isDsg,
+    });
     if (!task) return null;
     return {
       task,
@@ -209,13 +320,15 @@ export function parsePlainDeriveMessage(text) {
       ...(forceFork ? { forceFork: true } : {}),
       ...(direct !== null ? { direct } : {}),
       ...(goal ? { goal: true } : {}),
+      ...(autoGoal ? { autoGoal: true } : {}),
+      ...(autoPromotedSession ? { autoPromotedSession: true } : {}),
     };
   }
   const match = PLAIN_DERIVE_TRIGGER.exec(rest);
   if (!match) return null;
   let body = rest.slice(match[0].length).trim();
   if (PLAIN_DERIVE_OPEN.test(match[0])) body = body.replace(PLAIN_DERIVE_CLOSE, '').trim();
-  const { mode, target, provider, forceFork, task, direct, goal } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
+  const { mode, target, provider, forceFork, task, direct, goal, autoGoal, autoPromotedSession } = splitModeAndTask(body, { initialMode: match[1] ? 'ask' : 'full' });
   if (!task) return null;
   return {
     task,
@@ -227,6 +340,8 @@ export function parsePlainDeriveMessage(text) {
     ...(forceFork ? { forceFork: true } : {}),
     ...(direct !== null ? { direct } : {}),
     ...(goal ? { goal: true } : {}),
+    ...(autoGoal ? { autoGoal: true } : {}),
+    ...(autoPromotedSession ? { autoPromotedSession: true } : {}),
   };
 }
 
@@ -967,8 +1082,9 @@ export function formatDeriveStatusBoard(runs, { now = Date.now(), parentDirect =
       if (r.summary) lines.push(`   说明：${r.summary}`);
     }
   }
-  lines.push('查看完整对话：/ds show <编号或名字>（加 --full 看全文）｜继续追问/排队：/ds ask <编号或名字> <内容>');
-  lines.push('批量并发：/ds batch <多行任务>（加 --wake 跑完自动唤醒主对话）｜转派主对话排队：/ds drain');
+  lines.push('极简速查：/ds <说人话>（短活进轻装分身，带“一直/盯/24小时/跑到底”自动另开独立长跑 Goal）');
+  lines.push('1 字快捷：/ds 跑 <目标>（或 /dsg <目标>）独立长跑｜/ds 新 <任务> 独立对话｜/ds 并 队列转并发｜/ds goal <编号> 继续/暂停');
+  lines.push('查看与追问：/ds show <编号>（--full 看全文）｜/ds ask <编号> <追问>｜/ds 批 任务A；任务B');
   return lines.join('\n');
 }
 
@@ -1098,7 +1214,7 @@ export function createDeriveRunStore(stateDirectory, { maxRuns = 120, maxOverflo
   };
 }
 
-export function formatDeriveCommandResult(result, { mode = 'full', attachmentCount = 0, hasQuote = false, seq = null, direct = null, goal = null } = {}) {
+export function formatDeriveCommandResult(result, { mode = 'full', attachmentCount = 0, hasQuote = false, seq = null, direct = null, goal = null, autoGoal = false, autoPromotedSession = false } = {}) {
   const ok = result?.status === 'ok' || result?.stage === 'purpose';
   if (!ok) {
     return {
@@ -1126,14 +1242,16 @@ export function formatDeriveCommandResult(result, { mode = 'full', attachmentCou
       ...(mode === 'ask' ? ['模式：轻量问答/核查'] : []),
       ...(attachmentCount > 0 ? [`已附带附件：${attachmentCount} 个`] : []),
       ...(hasQuote ? ['已带入引用内容'] : []),
-      '运行中（不会在侧栏新增顶级对话）；跑完后会直接在主对话弹出结果卡片，结论并自动汇入当前主对话历史。发 /derive list 可随时查看并行状态。',
+      '运行中（不会在侧栏新增顶级对话）；跑完后会直接在主对话弹出结果卡片，结论并自动汇入当前主对话历史。发 /ds 可随时查看状态与极简速查。',
     ];
     return { kind: 'success', text: lines.join('\n') };
   }
   const lines = [
-    `已另开对话：${result.title}`,
+    `已另开独立对话：${result.title}`,
     `会话 ID：${result.session_id}`,
     ...(effectiveDirect || effectiveGoal ? [`执行方式：${execLabel}`] : []),
+    ...(autoPromotedSession ? ['智能分流：检测到长期 Goal 任务，已自动升级为独立顶级对话（不拖慢当前主对话，且原生 Goal 按钮全可用；如需强制挂为子代理可加 --subagent）'] : []),
+    ...(!autoPromotedSession && autoGoal ? ['智能识别：已自动开启原生 Goal 持续推进（如需关闭自动识别可加 --no-goal）'] : []),
     ...(mode === 'ask' ? ['模式：轻量问答/调研（未继承原对话待办清单）'] : []),
     ...(attachmentCount > 0 ? [`已附带附件：${attachmentCount} 个`] : []),
     ...(hasQuote ? ['已带入引用内容'] : []),
@@ -1679,12 +1797,12 @@ export function parseDeriveSubcommand(rawInput) {
     return { action: 'ask', target, prompt };
   }
 
-  const batchMatch = trimmed.match(/^(?:batch|parallel|批量|并行)(?:\s+([\s\S]*))?$/i);
+  const batchMatch = trimmed.match(/^(?:batch|parallel|批|批量|并行)(?:\s+([\s\S]*))?$/i);
   if (batchMatch) {
     return { action: 'batch', body: String(batchMatch[1] ?? '').trim() };
   }
 
-  const drainMatch = trimmed.match(/^(?:drain|并发队列|队列并行|转并发)(?:\s+([\s\S]*))?$/i);
+  const drainMatch = trimmed.match(/^(?:drain|并|并发队列|队列并行|转并发)(?:\s+([\s\S]*))?$/i);
   if (drainMatch) {
     const tokens = String(drainMatch[1] ?? '').trim().split(/\s+/).filter(Boolean);
     let wake = false;
@@ -1701,6 +1819,25 @@ export function parseDeriveSubcommand(rawInput) {
 
   if (/^(?:queue|排队|查看队列)$/i.test(trimmed)) {
     return { action: 'queue' };
+  }
+
+  // /ds goal <编号或名称> [status|resume|pause|clear|<新目标>]（注意“目标：...”无空格冒号仍走 GOAL_WORD_PREFIX）
+  const goalCtrlMatch = trimmed.match(/^(?:goal|目标)\s+(\S+)(?:\s+([\s\S]*))?$/i);
+  if (goalCtrlMatch) {
+    const target = String(goalCtrlMatch[1] ?? '').trim();
+    const rest = String(goalCtrlMatch[2] ?? '').trim();
+    const lower = rest.toLowerCase();
+    let subAction = 'status';
+    let objective = '';
+    if (!rest || ['status', '状态', '查看'].includes(lower)) subAction = 'status';
+    else if (['resume', '继续', '恢复', '开', 'start'].includes(lower)) subAction = 'resume';
+    else if (['pause', '暂停', '停'].includes(lower)) subAction = 'pause';
+    else if (['clear', '清除', '取消', 'stop', '停止'].includes(lower)) subAction = 'clear';
+    else {
+      subAction = 'create';
+      objective = rest;
+    }
+    return { action: 'goal', target, subAction, objective };
   }
 
   return null;
@@ -2052,11 +2189,13 @@ export async function listSessionSubagents({ ctx, parentId, deriveRunStore, pend
   } catch {}
 
   const items = [...byId.values()];
-  // Enrich each subagent with its live queued follow-up messages (inbox.nextTurn + pending tracker)
+  // Enrich each subagent with its live queued follow-up messages + live Goal state
   const agentsSvc = ctx?.get?.('agents');
+  const goalsSvc = ctx?.get?.('goals');
   for (const item of items) {
     const previews = [];
     const seenTexts = new Set();
+    let goalState = null;
     try {
       const liveChild = agentsSvc?.get?.(item.childId);
       const childQueued = inspectParentQueuedMessages(liveChild);
@@ -2067,7 +2206,23 @@ export async function listSessionSubagents({ ctx, parentId, deriveRunStore, pend
         }
       }
       if (liveChild?.status === 'running') item.status = 'running';
+      if (liveChild && typeof goalsSvc?.get === 'function') {
+        const g = goalsSvc.get(liveChild);
+        if (g && typeof g === 'object') {
+          goalState = {
+            id: g.id ?? null,
+            revision: g.revision ?? null,
+            objective: g.objective ?? '',
+            phase: g.phase ?? 'active',
+            activation: g.activation ?? 'disarmed',
+            roundsStarted: Number(g.roundsStarted) || 0,
+            maxGoalRounds: Number(g.maxGoalRounds) || 0,
+          };
+          item.goal = g.phase !== 'complete';
+        }
+      }
     } catch {}
+    item.goalState = goalState;
     if (pendingFollowupQueues && typeof pendingFollowupQueues.get === 'function') {
       const trackedQ = pendingFollowupQueues.get(item.childId);
       if (Array.isArray(trackedQ) && trackedQ.length > 0) {
@@ -2301,6 +2456,45 @@ export async function readSubagentTranscript({ ctx, childId, signal, maxMessages
     flushAssistant({ text: '', toolCalls: [], reasoning: '', time: null, seq: null });
   }
 
+  let goalState = null;
+  for (const ev of events) {
+    if (ev?.type === 'goal/change') {
+      const op = ev.data?.operation;
+      if (op === 'clear') {
+        goalState = null;
+      } else if (ev.data?.goal && typeof ev.data.goal === 'object') {
+        const g = ev.data.goal;
+        goalState = {
+          id: g.id ?? null,
+          revision: g.revision ?? null,
+          objective: g.objective ?? '',
+          phase: g.phase ?? 'active',
+          activation: 'disarmed',
+          roundsStarted: Number(ev.data?.roundsStarted) || 0,
+          maxGoalRounds: Number(g.maxGoalRounds) || 0,
+        };
+      }
+    } else if (ev?.type === 'user/message' && ev.data?.source?.kind === 'goal' && goalState) {
+      const r = Number(ev.data?.source?.round);
+      if (Number.isFinite(r) && r > goalState.roundsStarted) goalState.roundsStarted = r;
+    }
+  }
+  try {
+    const liveChild = ctx?.get?.('agents')?.get?.(childId);
+    const liveGoal = liveChild ? ctx?.get?.('goals')?.get?.(liveChild) : null;
+    if (liveGoal && typeof liveGoal === 'object') {
+      goalState = {
+        id: liveGoal.id ?? null,
+        revision: liveGoal.revision ?? null,
+        objective: liveGoal.objective ?? '',
+        phase: liveGoal.phase ?? 'active',
+        activation: liveGoal.activation ?? 'disarmed',
+        roundsStarted: Number(liveGoal.roundsStarted) || 0,
+        maxGoalRounds: Number(liveGoal.maxGoalRounds) || 0,
+      };
+    }
+  } catch {}
+
   const totalMessages = messages.length;
   const truncated = totalMessages > maxMessages;
   const sliced = truncated ? messages.slice(-maxMessages) : messages;
@@ -2308,6 +2502,7 @@ export async function readSubagentTranscript({ ctx, childId, signal, maxMessages
     childId,
     title,
     mode,
+    goalState,
     totalEvents: events.length,
     totalMessages,
     messages: sliced,
