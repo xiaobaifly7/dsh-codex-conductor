@@ -2837,7 +2837,16 @@ window.__ModuleLoader__.load({
       .dcc-sub-batch-opts { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
       .dcc-sub-batch-opts label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
       .dcc-sub-qbadge { padding: 1px 6px; border-radius: 999px; font-size: 10.5px; background: rgba(77,107,254,0.18); color: #7da2ff; }
+      .dcc-sub-gbadge { padding: 1px 6px; border-radius: 999px; font-size: 10.5px; background: rgba(16,185,129,0.18); color: #34d399; }
+      .dcc-sub-gbadge-paused { background: rgba(245,158,11,0.18); color: #fbbf24; }
       .dcc-sub-queue-strip { padding: 6px 14px; border-top: 1px solid var(--dsw-alias-border-l2, #27272a); background: rgba(77,107,254,0.08); font-size: 11.5px; display: flex; flex-direction: column; gap: 3px; flex: none; }
+      .dcc-sub-quickbar { padding: 9px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); background: var(--dsw-alias-bg-layer-1, #202024); display: flex; gap: 8px; align-items: center; flex: none; flex-wrap: wrap; }
+      .dcc-sub-quickbar input { flex: 1; min-width: 220px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-0, #18181b); color: inherit; font: inherit; font-size: 12.5px; }
+      .dcc-sub-goalbar { padding: 7px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); background: rgba(16,185,129,0.07); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; flex: none; }
+      .dcc-sub-goalbar-paused { background: rgba(245,158,11,0.08); }
+      .dcc-sub-goalbar-actions { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+      .dcc-sub-goal-input { display: flex; gap: 6px; align-items: center; flex: 1; min-width: 220px; }
+      .dcc-sub-goal-input input { flex: 1; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-0, #18181b); color: inherit; font: inherit; font-size: 12px; }
     `;
 
     function formatSubagentDuration(item) {
@@ -2872,6 +2881,12 @@ window.__ModuleLoader__.load({
       const [batchBusy, setBatchBusy] = useState(false);
       const [batchNotice, setBatchNotice] = useState('');
       const [draining, setDraining] = useState(false);
+      const [quickText, setQuickText] = useState('');
+      const [quickBusy, setQuickBusy] = useState(false);
+      const [goalBusy, setGoalBusy] = useState(false);
+      const [goalNotice, setGoalNotice] = useState('');
+      const [goalEditOpen, setGoalEditOpen] = useState(false);
+      const [goalDraft, setGoalDraft] = useState('');
 
       useEffect(() => {
         if (!subagents.length) { setSelectedId(null); return; }
@@ -2908,7 +2923,57 @@ window.__ModuleLoader__.load({
       }, [sessionId, selectedId]);
 
       const selected = subagents.find((s) => s.childId === selectedId) || null;
+      const selectedGoal = selected?.goalState || transcript?.goalState || null;
       const runningCount = subagents.filter((s) => s.status === 'running').length;
+
+      const submitQuickLaunch = async (mode) => {
+        const task = quickText.trim();
+        if (!task || quickBusy) return;
+        setQuickBusy(true);
+        setBatchNotice('');
+        try {
+          const res = await api('/session/subagent/launch', undefined, {
+            sessionId,
+            task,
+            mode,
+            direct: true,
+          });
+          setQuickText('');
+          if (mode === 'goal-session') {
+            setBatchNotice(`🎯 已另开独立长跑对话（Goal 已武装，不拖慢主对话，原生 Goal 按钮全可用）：${res.title || task.slice(0, 24)}${res.sessionId ? ` (${res.sessionId.slice(0, 14)}…)` : ''}`);
+          } else {
+            setBatchNotice(`⚡ 已派出轻装并行支线：${res.title || task.slice(0, 24)}（跑完自动在主对话弹结论卡片）`);
+          }
+          onRefreshList();
+        } catch (err) {
+          setBatchNotice(`启动失败：${err?.message || '请稍后重试'}`);
+        } finally {
+          setQuickBusy(false);
+        }
+      };
+
+      const submitSubagentGoal = async (action, objective = '') => {
+        if (!selected || goalBusy) return;
+        setGoalBusy(true);
+        setGoalNotice('');
+        try {
+          const res = await api('/session/subagent/goal', undefined, {
+            sessionId,
+            childId: selected.childId,
+            action,
+            ...(action === 'create' ? { objective } : {}),
+          });
+          setGoalNotice(res?.message || 'Goal 操作已完成。');
+          setGoalEditOpen(false);
+          setGoalDraft('');
+          onRefreshList();
+          setTimeout(() => loadTranscript(selected.childId), 900);
+        } catch (err) {
+          setGoalNotice(`Goal 操作失败：${err?.message || '请稍后重试'}`);
+        } finally {
+          setGoalBusy(false);
+        }
+      };
 
       const submitAsk = async () => {
         const prompt = askText.trim();
@@ -2999,6 +3064,27 @@ window.__ModuleLoader__.load({
               onOpenSidebarTasks ? h('button', { type: 'button', className: 'dcc-sub-btn', onClick: () => { onOpenSidebarTasks(); onClose(); } }, '打开右侧栏任务页') : null,
               h('button', { type: 'button', className: 'dcc-sub-btn', disabled: loadingList, onClick: onRefreshList }, loadingList ? '刷新中…' : '刷新列表'),
               h('button', { type: 'button', className: 'dcc-sub-btn', onClick: onClose }, '关闭'))),
+          h('div', { className: 'dcc-sub-quickbar' },
+            h('input', {
+              type: 'text',
+              value: quickText,
+              placeholder: '不用记命令：输入一句话，短活点「⚡ 派支线」，长跑点「🎯 独立长跑 Goal」…',
+              disabled: quickBusy,
+              onChange: (e) => setQuickText(e.target.value),
+              onKeyDown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitQuickLaunch('subagent'); } },
+            }),
+            h('button', {
+              type: 'button',
+              className: 'dcc-sub-btn',
+              disabled: quickBusy || !quickText.trim(),
+              onClick: () => submitQuickLaunch('subagent'),
+            }, quickBusy ? '启动中…' : '⚡ 派支线'),
+            h('button', {
+              type: 'button',
+              className: 'dcc-sub-btn dcc-sub-btn-primary',
+              disabled: quickBusy || !quickText.trim(),
+              onClick: () => submitQuickLaunch('goal-session'),
+            }, quickBusy ? '启动中…' : '🎯 独立长跑 Goal')),
           parentQueue.length > 0 ? h('div', { className: 'dcc-sub-banner' },
             h('div', { className: 'dcc-sub-banner-row' },
               h('strong', { style: { fontSize: '12.5px' } }, `⚡ 主对话当前有 ${parentQueue.length} 条消息正在串行排队（可一键转并行子代理提速）`),
@@ -3052,15 +3138,20 @@ window.__ModuleLoader__.load({
                   const execLabel = item.nativeOnly ? '原生子代理' : (item.direct ? 'DeepSeek 直执' : '指挥 Gemini');
                   const dur = formatSubagentDuration(item);
                   const qCount = Number(item.queuedCount) || 0;
+                  const gState = item.goalState || null;
+                  const gRunning = gState && gState.phase === 'active' && gState.activation === 'armed';
+                  const gPaused = gState && (gState.phase === 'paused' || gState.phase === 'blocked' || (gState.phase === 'active' && gState.activation !== 'armed'));
                   return h('button', {
                     key: item.childId,
                     type: 'button',
                     className: `dcc-sub-item${item.childId === selectedId ? ' active' : ''}`,
-                    onClick: () => { setSelectedId(item.childId); setAskNotice(''); },
+                    onClick: () => { setSelectedId(item.childId); setAskNotice(''); setGoalNotice(''); setGoalEditOpen(false); },
                   },
                     h('div', { className: 'dcc-sub-item-top' },
                       h('span', { className: 'dcc-sub-badge' }, badge),
                       h('span', { style: { display: 'inline-flex', gap: '4px', alignItems: 'center' } },
+                        gRunning ? h('span', { className: 'dcc-sub-gbadge' }, `🎯 ${gState.roundsStarted || 0}/${gState.maxGoalRounds || 256}`) : null,
+                        gPaused ? h('span', { className: 'dcc-sub-gbadge dcc-sub-gbadge-paused' }, `⏸ Goal`) : null,
                         qCount > 0 ? h('span', { className: 'dcc-sub-qbadge' }, `排队 ${qCount}`) : null,
                         h('span', { className: `dcc-sub-status ${st.cls}` }, st.label))),
                     h('div', { className: 'dcc-sub-item-title' }, item.title || '子代理任务'),
@@ -3077,6 +3168,63 @@ window.__ModuleLoader__.load({
                   disabled: loadingTr,
                   onClick: () => loadTranscript(selected.childId),
                 }, loadingTr ? '加载中…' : '刷新对话')) : null,
+              selected && selected.mode !== 'one-shot' ? (() => {
+                const g = selectedGoal;
+                const hasActiveGoal = g && g.phase !== 'complete';
+                const isArmed = g && g.phase === 'active' && g.activation === 'armed';
+                return h('div', { className: `dcc-sub-goalbar${hasActiveGoal && !isArmed ? ' dcc-sub-goalbar-paused' : ''}` },
+                  goalEditOpen
+                    ? h('div', { className: 'dcc-sub-goal-input' },
+                      h('input', {
+                        type: 'text',
+                        value: goalDraft,
+                        placeholder: '输入要让该子代理一直跑到底的 Goal 目标…',
+                        disabled: goalBusy,
+                        onChange: (e) => setGoalDraft(e.target.value),
+                        onKeyDown: (e) => { if (e.key === 'Enter' && goalDraft.trim()) { e.preventDefault(); submitSubagentGoal('create', goalDraft.trim()); } },
+                      }),
+                      h('button', {
+                        type: 'button',
+                        className: 'dcc-sub-btn dcc-sub-btn-primary',
+                        disabled: goalBusy || !goalDraft.trim(),
+                        onClick: () => submitSubagentGoal('create', goalDraft.trim()),
+                      }, goalBusy ? '开启中…' : '确认开启'),
+                      h('button', {
+                        type: 'button',
+                        className: 'dcc-sub-btn',
+                        disabled: goalBusy,
+                        onClick: () => setGoalEditOpen(false),
+                      }, '取消'))
+                    : h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, minWidth: 0 } },
+                      hasActiveGoal
+                        ? `${isArmed ? '🎯 Goal 运行中' : (g.phase === 'paused' ? '⏸ Goal 已暂停' : '⏸ Goal 待继续')}（${g.roundsStarted || 0}/${g.maxGoalRounds || 256} 轮）：${g.objective || selected.title}`
+                        : '🎯 子代理 Goal 控制（直接生效，不触发官方 Goal 条报错）'),
+                  !goalEditOpen ? h('div', { className: 'dcc-sub-goalbar-actions' },
+                    hasActiveGoal && isArmed ? h('button', {
+                      type: 'button',
+                      className: 'dcc-sub-btn',
+                      disabled: goalBusy,
+                      onClick: () => submitSubagentGoal('pause'),
+                    }, goalBusy ? '处理中…' : '⏸ 暂停 Goal') : null,
+                    hasActiveGoal && !isArmed ? h('button', {
+                      type: 'button',
+                      className: 'dcc-sub-btn dcc-sub-btn-primary',
+                      disabled: goalBusy,
+                      onClick: () => submitSubagentGoal('resume'),
+                    }, goalBusy ? '恢复中…' : '▶️ 继续 Goal') : null,
+                    hasActiveGoal ? h('button', {
+                      type: 'button',
+                      className: 'dcc-sub-btn',
+                      disabled: goalBusy,
+                      onClick: () => submitSubagentGoal('clear'),
+                    }, '清除') : h('button', {
+                      type: 'button',
+                      className: 'dcc-sub-btn',
+                      disabled: goalBusy,
+                      onClick: () => { setGoalDraft(selected.title || ''); setGoalEditOpen(true); },
+                    }, '🎯 开启 Goal')) : null);
+              })() : null,
+              goalNotice ? h('div', { style: { padding: '5px 14px', fontSize: '12px', borderBottom: '1px solid var(--dsw-alias-border-l2, #27272a)', color: 'var(--dsw-alias-label-secondary, #d4d4d8)' } }, goalNotice) : null,
               h('div', { className: 'dcc-sub-messages' },
                 !selected ? h('div', { className: 'dcc-sub-empty' }, '在左侧点击任意一个子代理，即可查看它的完整对话内容。')
                   : trError ? h('div', { className: 'dcc-error' }, trError)
