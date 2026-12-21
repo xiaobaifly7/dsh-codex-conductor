@@ -268,9 +268,12 @@ function jobIdError(tool, id) {
 export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, deps = {}) {
   const secrets = createSecretStash(deps.readPass);
   const plannerTools = new Map();
+  const registeredToolNames = [];
   const register = tool => {
     if (cfg.plannerFallback === 'guarded') plannerTools.set(tool.name, tool.execute);
-    return ctx.tools.register(tool);
+    const registration = ctx.tools.register(tool);
+    registeredToolNames.push(tool.name);
+    return registration;
   };
   const registerTool = (tool) => register({ ...tool, execute(...args) {
     const withHandoverWarning = (value) => {
@@ -18985,10 +18988,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!record || record.pid === process.pid || pidReused(record.pid, record.loadedAt)) writeFileSync(loadedFile,
       JSON.stringify({ ...loadedIdentity, loadedAt: new Date().toISOString(), pid: process.pid, module: import.meta.url, workspaces: cfg.roots,
         ...(cfg.unknownConfig.length ? { unknownConfig: cfg.unknownConfig } : {}),
-        tools: ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_purpose', 'codex_intent', 'codex_derive_session', 'codex_conversations', 'codex_watch', 'codex_runtime',
-          ...(cfg.plannerFallback === 'guarded' ? ['codex_planner_fallback'] : []),
-          ...(cfg.dagDispatch.enabled ? ['codex_dag'] : []),
-          ...(cfg.gemini ? ['gemini_write', 'codex_model'] : []), ...(cfg.worktree.repos.length ? ['codex_worktree'] : [])],
+        tools: registeredToolNames,
         allowHostAccess: cfg.allowHostAccess === true, defaultHostAccess: cfg.defaultHostAccess === true,
         plannerAnswers: cfg.plannerAnswers === true,
         ownerDecisions: cfg.ownerDecisions,

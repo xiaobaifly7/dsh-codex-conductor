@@ -81,6 +81,8 @@ test('plannerFallback off preserves the baseline load record and ordinary Gemini
   assert.doesNotMatch(tools.get('codex_review').description, /补交/);
   const loaded = JSON.parse(readFileSync(loadedFile, 'utf8'));
   const task_options = { engine: 'gemini' };
+  assert.ok(loaded.tools.includes('codex_secret_stash'));
+  assert.deepEqual(loaded.tools, [...tools.keys()]);
   assert.deepEqual([Object.hasOwn(loaded, 'plannerFallback'), loaded.tools.includes('codex_planner_fallback'),
     fs.existsSync(path.join(root, 'refusal-confirmation-since.json')),
     withReport({ status: 'failed', error_kind: 'schema_invalid', task_options }).report_note,
