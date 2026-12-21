@@ -21,6 +21,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // helper 继承入口的重载 query，避免入口刷新后仍复用旧依赖。
 const reloadQuery = new URL(import.meta.url).search;
+const { createSecretStash, rejectSecretText, SECRET_REFS, STASH_PARAMETERS } =
+  await import(new URL(`./secret-stash.mjs${reloadQuery}`, import.meta.url));
 const {
   validReport, blockingState, prepareContinuation, previousRoundBrief, ownerBlockerIds, resolvedBlockerIds, continuationDecisions,
   verificationFindings, minorIssue, substantiveIssue, reworkRounds,
@@ -263,6 +265,7 @@ function jobIdError(tool, id) {
 }
 
 export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, deps = {}) {
+  const secrets = createSecretStash(deps.readPass);
   const plannerTools = new Map();
   const register = tool => {
     if (cfg.plannerFallback === 'guarded') plannerTools.set(tool.name, tool.execute);
@@ -270,6 +273,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   };
   const registerTool = (tool) => register({ ...tool, execute(...args) {
     const withHandoverWarning = (value) => {
+      if (tool.name !== 'codex_secret_stash') value = secrets.redact(args[1]?.agent?.id, value);
       const warning = aliases.warning();
       if (!warning || !value || typeof value !== 'object') return value;
       return { ...value, warning, ...(typeof value.rendered === 'string'
@@ -2452,7 +2456,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     try { updateCloseout(owner, { [kind]: amount }, repeatJobId, [], details); }
     catch (error) { ctx.logger?.warn?.(`[codex-conductor] 统计写入失败：${errorText(error)}`); }
   };
-  const recordPredispatchHits = (owner, hits, input, tool) => {
+  const recordPredispatchHits = (owner, hits, input, tool, mode = cfg.taskBriefGuard) => {
     if (!predispatchEventsFile || !hits.length) return;
     const events = hits.map(hit => {
       // 保留字段内行号；素材标签携带路径，日志只保留 sources[n]。
@@ -2464,7 +2468,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const line = Number.isInteger(hit.line) ? hit.line : null;
       return { at: new Date().toISOString(), session_id: owner ?? null,
         rule: hit.rule, subrule: hit.subrule ?? null,
-        severity: ['M1', 'M2', 'M3'].includes(hit.rule) && cfg.taskBriefGuard === 'warn' ? 'warn' : hit.severity ?? 'block', tool,
+        severity: ['M1', 'M2', 'M3'].includes(hit.rule) && mode === 'warn' ? 'warn' : hit.severity ?? 'block', tool,
         field, task_line: field === 'task' ? line : null, field_line: line,
         job_id: null, excerpt: predispatchExcerpt(hit, source, cfg.redactLiterals) };
     });
@@ -2712,6 +2716,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const preparingAutoVerifications = new Map();
   ctx.effect?.(() => () => {
     disposed = true;
+    secrets.dispose();
     lifetime.abort();
     for (const [id, { pending, start }] of preparingAutoVerifications) {
       if (autoVerifications.get(id) === pending) autoVerifications.delete(id);
@@ -3949,7 +3954,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const [result, notices, parked, fallback, downstream, idleLine] = await Promise.all([
       settled?.skipAutoVerify ? value : withAutoVerification(value, exec), laterRoundNotices(value, exec),
       value.context?.verification_of && owns(exec?.agent?.id, value.context.owner) ? observeParkedReview(value).catch(parkedWarning) : undefined,
-      allowFallback ? fallbackOnFailure(value, exec) : undefined,
+      allowFallback && !value.task_options?.has_secrets ? fallbackOnFailure(value, exec) : undefined,
       notMet ? downstreamLine(exec.agent.id, value.context.verification_of, exec?.signal) : '',
       terminal ? geminiIdleSlotLine(exec?.signal) : '']);
     const next = parked && !['executor_lost', 'verification_tree_changed', 'provider_permanent'].includes(value.error_kind)
@@ -4093,7 +4098,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
 
   // log 通道只供原生面板观察，job_output 过滤它，模型只收到一次最终 result。
   async function watch(jobId, handle, finish, state, exec) {
+    const redact = value => secrets.redact(exec.agent.id, value);
     const publish = (value) => {
+      value = redact(value);
       const warning = value.status === 'monitor_failed' && state.cancelNotice ? `\n${state.cancelNotice}` : '';
       const lookup = value.status === 'monitor_failed'
         ? `codex_status ${JSON.stringify({ job_id: jobId })}`
@@ -4113,7 +4120,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         value.retry_at != null && `约 ${Math.max(0, Math.ceil(value.retry_at - Date.now() / 1000))} 秒后重试`]
         .filter(Boolean).join(' · ') || 'Codex 执行中';
       state.progress = value.phase === 'codex_reconnecting' ? stage
-        : `${stage}，距上次活动 ${value.seconds_since_last_event ?? '?'} 秒：${value.last_activity ?? '启动中'}`;
+        : `${stage}，距上次活动 ${value.seconds_since_last_event ?? '?'} 秒：${redact(value.last_activity ?? '启动中')}`;
       handle.updateProgress([state.cancelNotice, state.progress].filter(Boolean).join('\n'));
       const stageKey = JSON.stringify([value.phase, value.attempt, value.last_error_kind, value.retry_at]);
       if (stageKey !== state.lastStage) {
@@ -4169,7 +4176,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         run: (handle) => {
           const cancelNotice = (reason) => {
             if (state.settled) return;
-            state.cancelNotice = `取消未确认 · runner job_id: ${jobId}：${errorText(reason)}；` +
+            state.cancelNotice = `取消未确认 · runner job_id: ${jobId}：${secrets.redact(owner, errorText(reason))}；` +
               `任务可能仍在运行，用 codex_jobs 核对正确 job_id，再用 codex_status 查询 ${jobId}，` +
               `或 codex_cancel 再取消 ${jobId}，不要重派。`;
             handle.updateProgress([state.cancelNotice, state.progress].filter(Boolean).join('\n'));
@@ -5116,6 +5123,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     /^(?:[A-Za-z]:[\\/]|\/mnt\/[A-Za-z]\/)/.test(taskCwd(args, sessionCwd(exec), cfg.workspaces) ?? ''));
 
   async function dispatch(args, exec, continuation, originalTask = args.task, verificationOf, fresh, routing, guard = {}) {
+    rejectSecretText([args, originalTask, continuation], secrets.values(exec?.agent?.id));
     const entered = performance.now();
     const timing = { gate_ms: 0, workspace_ms: guard.workspaceMs ?? 0, account_ms: 0, wsl_ms: 0 };
     const reject = message => continuation ? continuationError(message) : new Error(message);
@@ -5135,10 +5143,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 额度用完后的 40 分钟里规划端又派了 8 单同样失败的 Codex 任务；恢复时间前不再启动 Codex。
     if (engine === 'codex' && Date.now() < codexQuota) {
       const until = new Date(codexQuota).toLocaleString('zh-CN', { hour12: false });
-      const takeover = !routing?.refusal_permit_at && !plannerChild(guard.verificationSource) && geminiTakeover(args, exec);
+      const takeover = !args.secret_refs?.length && !routing?.refusal_permit_at && !plannerChild(guard.verificationSource) && geminiTakeover(args, exec);
       // A configured verifyEngine is not the planner's choice, so its verifications may still move to Gemini.
       if (!takeover || (args.engine !== undefined && args.engine !== 'gemini' && !(verificationOf && cfg.verifyEngine)) || args.resume) {
         throw Object.assign(reject(`${continuation ? 'codex_continue' : 'codex_run'}: Codex 额度已用完，预计 ${until} 恢复，这期间不再派 Codex，未启动任务。` +
+          (args.secret_refs?.length ? '带凭据的任务不自动转交 Gemini。请在重派或续接时重新指定 secret_refs。' : '') +
           (cfg.lockEngine ? '引擎已锁定，不能改派。' : cfg.gemini?.command ? '改传 engine: "gemini" 交给 Gemini。' : '') + '额度提前恢复时，在“Codex 指挥”面板重新加载插件即可解除。'),
           { accountReason: 'codex_quota', retryAt: codexQuota });
       }
@@ -5185,10 +5194,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!cwd) throw reject('codex_run: 当前会话没有工作区，请传 cwd');
     const lintWarnings = [];
     // M2（未脱敏凭据/私钥/redactLiterals/非白名单个人路径）不允许任何路径（含 guard.autoResolve）绕过。
-    if (cfg.taskBriefGuard !== 'off' && !verificationOf) {
+    const m2Mode = args.secret_refs?.length ? 'block' : cfg.taskBriefGuard;
+    if (m2Mode !== 'off' && !verificationOf) {
       const m2Ctx = {
         tool: continuation ? 'codex_continue' : 'codex_run',
-        taskBriefGuard: cfg.taskBriefGuard,
+        taskBriefGuard: m2Mode,
         redactLiterals: cfg.redactLiterals,
         roots: cfg.roots,
         plannerReadAllow: cfg.plannerReadAllow,
@@ -5200,9 +5210,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         : lintTaskBrief({ ...args, task: originalTask, acknowledge_risk_warning: true }, m2Ctx);
       const m2Hits = m2Check.hits.filter(hit => hit.rule === 'M2');
       recordPredispatchHits(exec?.agent?.id, m2Hits, continuation
-        ? { ...continuation, rerun_after_change: args.rerun_after_change } : { ...args, task: originalTask }, m2Ctx.tool);
+        ? { ...continuation, rerun_after_change: args.rerun_after_change } : { ...args, task: originalTask }, m2Ctx.tool, m2Mode);
       if (m2Hits.length) {
-        if (cfg.taskBriefGuard === 'block') throw reject(m2Hits.map(hit => hit.message).join('\n'));
+        if (m2Mode === 'block') throw reject(m2Hits.map(hit => hit.message).join('\n'));
         lintWarnings.push(...m2Hits.map(formatLintWarn));
       }
     }
@@ -5354,6 +5364,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const finish = (result) => {
       const outside = result.scope_paths ? result.out_of_scope : outOfScope(result, cwd, args.scope);
       const value = { ...result, acceptance: args.acceptance, ...(outside ? { out_of_scope: outside } : {}) };
+      if (args.secret_refs?.length) value.task_options = { ...value.task_options, has_secrets: true };
       Object.assign(value, reviewState(value));
       value.blocking = blockingState(value);
       if (verificationOf) value.context = { ...value.context, verification_of: verificationOf };
@@ -5715,11 +5726,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           ...(verificationOf ? { verification_of: verificationOf } : {}),
           ...(guard.fallbackOf ? { fallback_of: guard.fallbackOf } : {}),
           ...(routing ? { routing } : {}),
-        }, { timing, onQuotaCap: (info) => { quotaCap = info; }, onStartAttempted() {
-          checkAutomatic(true);
-          startAttempted = true;
-          guard.onStartAttempted?.();
-        } });
+        }, { timing,
+          secretSignal: args.secret_refs?.length && exec?.signal ? AbortSignal.any([exec.signal, lifetime.signal]) : lifetime.signal,
+          resolveSecrets: signal => secrets.resolve(exec?.agent?.id, args.secret_refs, signal),
+          onQuotaCap: (info) => { quotaCap = info; },
+          onStartAttempted() {
+            if (args.secret_refs?.length) {
+              exec?.signal?.throwIfAborted();
+              lifetime.signal.throwIfAborted();
+            }
+            checkAutomatic(true);
+            startAttempted = true;
+            guard.onStartAttempted?.();
+          },
+        });
       } catch (startError) {
         if (acquiredSlot && !startAttempted) {
           await releaseUnstartedSlot(acquiredSlot, { expectedOwner: acquiredSlot.owner, confirmedNotStarted: true });
@@ -5948,6 +5968,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       type: 'object',
       properties: {
         engine: engineParameter,
+        secret_refs: SECRET_REFS,
         task: { type: 'string', description: '完整任务：目标、相关文件路径、约束和背景。Codex 看不到本对话，必须写全。' },
         acceptance: { type: 'array', minItems: 1, items: { type: 'string' }, description: '至少 1 条，每条去除首尾空白后至少 4 个字符。只写结果、正常观测入口和预期值，只要求本轮可取得的证据。' +
           '哈希、校验和、逐文件枚举、纳秒时间戳、过程进度文件及全程零写入或零外发的证明，仅在涉及数据完整性、身份真实性、备份恢复或安全边界时要求，并写明用途。' },
@@ -6485,6 +6506,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
   };
   registerTool(runBatchTool);
+
+  registerTool({
+    name: 'codex_secret_stash',
+    description: '仅在当前会话内存暂存用户刚提供的凭据。将返回的 secret_id 放入本单 secret_refs，禁止从会话日志寻找凭据。',
+    presentCall: () => ({ card: 'generic', kind: 'execute', title: '暂存当前会话凭据', rawInput: '<REDACTED>' }),
+    parameters: STASH_PARAMETERS,
+    output: DATA_OUTPUT,
+    async execute(args, exec) {
+      return secrets.stash(exec?.agent?.id, args);
+    },
+  });
 
   // ============================================================================
   // 任务依赖图（DAG）自动派单（受 cfg.dagDispatch.enabled 控制，默认关闭）
@@ -8498,7 +8530,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   });
 
   const continuations = new Map();
-  const CONTINUE_PARAMS = ['job_id', 'engine', 'answers', 'resolution', 'acceptance_needs', 'expect_blocked', 'rerun_after_change', 'fresh', 'verify_previous', 'timeout_seconds', 'wait_seconds'];
+  const CONTINUE_PARAMS = ['job_id', 'engine', 'secret_refs', 'answers', 'resolution', 'acceptance_needs', 'expect_blocked', 'rerun_after_change', 'fresh', 'verify_previous', 'timeout_seconds', 'wait_seconds'];
   registerTool({
     name: 'codex_continue',
     description: (cfg.ownerDecisions === 'planner' || cfg.plannerAnswers ? '在规划端回答阻塞问题或环境条件已改变后续接原任务；' : '在用户回答阻塞问题或环境条件已改变后续接原任务；') +
@@ -8514,6 +8546,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     parameters: { type: 'object', properties: {
       job_id: { type: 'string' },
       engine: engineParameter,
+      secret_refs: SECRET_REFS,
       answers: { type: 'array', items: { type: 'object', additionalProperties: false,
         properties: { id: { type: 'string' }, answer: { type: 'string' } }, required: ['id', 'answer'] } },
       resolution: { type: 'string', description: '已满足环境条件或查明旧阻塞的事实，不扩大授权。纯机械复核用“只重算快照”或“仅核对改动归属”开头，默认新线程只带原报告与证据位置。' },
@@ -8623,7 +8656,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const sourceEngine = jobEngine(source);
         let engine = cfg.lockEngine ? runEngine({}, cfg) : args.engine ?? sourceEngine;
         // Codex 额度用完时续接也像新任务一样改派 Gemini：开新会话，任务书带原任务和上一轮报告（下面换引擎的分支）。
-        const quotaSwitch = engine === 'codex' && (args.engine === undefined || args.engine === 'gemini') && Date.now() < codexQuota &&
+        const quotaSwitch = !args.secret_refs?.length && engine === 'codex' && (args.engine === undefined || args.engine === 'gemini') && Date.now() < codexQuota &&
           geminiTakeover(plan.args, exec);
         if (quotaSwitch) engine = 'gemini';
         plan.args.engine = engine;
@@ -8657,7 +8690,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         };
         const route = retainThreadModel(plan.args, engine === 'codex' && engine === sourceEngine ? source : undefined,
           Object.keys(continueBaseRouting).length ? continueBaseRouting : undefined);
-        const value = await dispatch({ ...route.args, timeout_seconds: args.timeout_seconds, rerun_after_change: args.rerun_after_change,
+        const value = await dispatch({ ...route.args, secret_refs: args.secret_refs, timeout_seconds: args.timeout_seconds, rerun_after_change: args.rerun_after_change,
           ...(cfg.dispatchConsistency ? { required_writes: source.context.routing?.required_writes } : {}),
           acceptance_needs: args.acceptance_needs, expect_blocked: args.expect_blocked,
           ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}) },
@@ -13008,6 +13041,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return out;
   }
   const AUTO_RESOLVE_HARD_CREDENTIAL_SUBRULES = new Set([
+    'M2a-session-credential',
     'M2a-private-key',
     'M2a-secret-token',
     'M2a-redact-literal',
@@ -15890,7 +15924,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
               }
               if (stopped) break;
               if (alerts.length) return { status: 'completed', detail: `${alerts.length} 个重要状态变化`,
-                result: JSON.stringify({ changes: alerts, note: '观察已结束；完整结果用 codex_output，多轮汇总用 codex_summary。' }, null, 2) };
+                result: JSON.stringify({ changes: secrets.redact(owner, alerts), note: '观察已结束；完整结果用 codex_output，多轮汇总用 codex_summary。' }, null, 2) };
               await new Promise((resolve) => { wake = resolve; timer = setTimeout(resolve, 1000); });
               wake = undefined;
             }
@@ -18146,7 +18180,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     // 规划端用 update_goal(action=complete) 完成会话目标；与新派活同样的收尾条件下拒绝。用户在界面上完成目标不经过这里。
     // 已交接出去的会话只能读，不能再派活、验收或取消，避免两个会话同时处理同一批任务。
-    if (['codex_run', 'codex_run_batch', 'codex_dag', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write', 'codex_planner_fallback'].includes(exec.name)
+    if (['codex_run', 'codex_run_batch', 'codex_secret_stash', 'codex_dag', 'codex_continue', 'codex_verify', 'codex_review', 'codex_cancel', 'gemini_write', 'codex_planner_fallback'].includes(exec.name)
         || (exec.name === 'codex_worktree' && ['merge', 'close'].includes(goalArguments(exec.arguments)?.action))
         || (exec.name === 'codex_intent' && ['open', 'append', 'drop', 'relink', 'decide'].includes(goalArguments(exec.arguments)?.action))) {
       const successor = await handoverBlocker(ctx, aliases, exec.agent?.id, handoverDeps);

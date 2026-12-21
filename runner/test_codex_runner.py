@@ -52,7 +52,24 @@ FAKE_CODEX = textwrap.dedent(r"""
         say(type="error", message="connection reset before prompt submission")
         sys.exit(1)
     say(type="turn.started")
-    if mode == "warnings_then_ok":
+    if mode in ("echo_secret", "stall_with_secret"):
+        import base64
+        from urllib.parse import quote
+
+        value = os.environ["DSH_SECRET_TEST"]
+        path = Path(os.environ["DSH_SECRET_FILE_TEST"])
+        assert path == Path(os.environ["DSH_SECRET_DIR"]) / "DSH_SECRET_TEST"
+        assert str(path).encode() in prompt
+        assert path.read_text("utf-8") == value
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert path.parent.stat().st_mode & 0o777 == path.parent.parent.stat().st_mode & 0o777 == 0o700
+        assert not path.parent.with_suffix(".json").exists()
+        if mode == "stall_with_secret":
+            time.sleep(30)
+        text = " ".join((value, quote(value, safe=""), base64.b64encode(value.encode()).decode()))
+        sys.stderr.buffer.write(b"." * 16381 + text.encode())
+        finish(text)
+    elif mode == "warnings_then_ok":
         say(type="item.completed", item={"type": "error", "message": "Codex is ignoring 2 unrecognized settings"})
         finish()
     elif mode == "invalid_windows_path_report":
@@ -5780,6 +5797,17 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.control("status", codex["job_id"], "--wait", "10")["status"], "completed")
         self.assertEqual(self.control("status", gemini["job_id"], "--wait", "10")["status"], "completed")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "WSL credentials")
+    def test_secret_job_disables_gemini_fallback_even_with_cli_flag(self):
+        context = {**self.sample_context(), "write": False}
+        source = self.invoke("--context-json", "--gemini-fallback-check", "--retries", "0", command="start",
+                             mode="bad_request", prompt=json.dumps({"prompt": "source", "context": context,
+                                                                    "secrets": {"DSH_SECRET_API": "fixture-value"}}))
+        result = self.control("status", source["job_id"], "--wait", "30")
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["task_options"]["has_secrets"])
+        self.assertFalse(result.get("fallback_safe"))
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_fallback_start_deduplicates_persisted_child_before_cap(self):
         argv, env, _ = self.fake_gemini(mode="hang")
@@ -7626,6 +7654,213 @@ class RunnerTests(unittest.TestCase):
         group = self.control("summary")["groups"][0]
         self.assertEqual(group["verification_status"], "verified")
         self.assertTrue(all(not items for items in group["open_items"].values()))
+
+    @unittest.skipIf(os.name == "nt", "WSL credentials")
+    def test_secret_protocol_collisions_keep_events_and_structured_reports_valid(self):
+        context = self.sample_context(owner="run-owner")
+        context["routing"] = {"parent_job_id": "run-previous", "intent_id": "thread-01"}
+        collisions = ("run", "completed", "thread", "status", "summary", "met", "prompt")
+        envelope = {"prompt": "do it", "context": context,
+                    "secrets": {f"DSH_SECRET_TEST{i}": value for i, value in enumerate(collisions)}}
+        report = self.sample_report(summary="run completed")
+        report["criteria"][0]["evidence"] = "thread status"
+        fixture = Path(self.tmp.name) / "report.json"
+        fixture.write_text(json.dumps(report))
+        start = self.invoke("--context-json", "--sandbox", "danger-full-access", "--retries", "0",
+                            "--schema", str(RUNNER.parents[1] / "report.v2.schema.json"),
+                            command="start", mode="fixture_report", prompt=json.dumps(envelope),
+                            env={"FAKE_REPORT": str(fixture)})
+        self.assertEqual(start["status"], "running", start)
+        result = self.control("status", start["job_id"], "--wait", "15")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["thread_id"], "thread-1")
+        self.assertEqual(result["context"], context)
+        self.assertEqual(result["report_status"], "valid")
+        self.assertEqual(result["criteria_counts"]["met"], 1)
+        job = Path(self.env["CODEX_RUNNER_HOME"]) / "jobs" / start["job_id"]
+        events = [json.loads(line) for line in (job / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(ev.get("phase") == "codex_running" for ev in events))
+        self.assertTrue(any(ev["type"] == "turn.completed" for ev in events))
+        message = next(ev["item"]["text"] for ev in events if ev["type"] == "item.completed")
+        for saved in (result["structured"], json.loads(result["final_message"]), json.loads(message),
+                      json.loads((job / "last_message.txt").read_text())):
+            self.assertEqual(saved["summary"], "<REDACTED> <REDACTED>")
+            self.assertEqual(saved["criteria"][0]["status"], "met")
+            self.assertEqual(saved["criteria"][0]["evidence"], "<REDACTED> <REDACTED>")
+
+    def test_secret_filters_only_free_text_in_control_records(self):
+        import codex_runner as runner
+
+        control = {"outcome": "running", "code": "run_failed", "ok": False, "retryable": True,
+                   "status": "running", "type": "runner.phase", "phase": "codex_running",
+                   "reason": "runner_error", "job_id": "run-job"}
+        redactor = runner.SecretRedactor(["run", "code"])
+        value = redactor.redact({**control, "error": {"message": "run code"}})
+        self.assertEqual(value, {**control, "error": {"message": "<REDACTED> <REDACTED>"}})
+
+    @unittest.skipIf(os.name == "nt", "WSL credentials")
+    def test_secret_handoff_never_persists_unfiltered_output(self):
+        import base64
+        from urllib.parse import quote
+
+        secret = 'demo-密钥+/"xyz?=9'
+        envelope = {"prompt": "use the injected field", "context": self.sample_context(),
+                    "secrets": {"DSH_SECRET_TEST": secret}}
+        start = self.invoke("--context-json", "--sandbox", "danger-full-access", "--retries", "0",
+                            command="start", mode="echo_secret", prompt=json.dumps(envelope))
+        self.assertEqual(start["status"], "running", start)
+        result = self.control("status", start["job_id"], "--wait", "30")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["final_message"], "<REDACTED> <REDACTED> <REDACTED>")
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        job = home / "jobs" / start["job_id"]
+        self.assertEqual(list((home / "secrets").iterdir()), [])
+        self.assertFalse((job / "secrets").exists())
+        self.assertEqual(json.loads((job / "args.json").read_text())["context"], envelope["context"])
+        self.assertNotIn("secrets", json.loads((job / "args.json").read_text()))
+        self.assertNotIn("-o", self.calls()[0]["argv"])
+        self.assertNotIn(secret, self.calls()[0]["prompt"])
+        self.assertNotIn(secret, " ".join(self.calls()[0]["argv"]))
+        for filename in ("args.json", "prompt.txt", "events.jsonl", "stderr.log", "last_message.txt", "result.json"):
+            text = (job / filename).read_text("utf-8")
+            for original in (secret, json.dumps(secret)[1:-1], quote(secret, safe=""), base64.b64encode(secret.encode()).decode()):
+                self.assertNotIn(original, text, filename)
+            if filename not in ("prompt.txt", "args.json"):
+                self.assertIn("<REDACTED>", text, filename)
+
+    @unittest.skipIf(os.name == "nt", "WSL credentials")
+    def test_secret_cleanup_after_cancel_and_timeout(self):
+        secret = "sample-injected-v1"
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        envelope = json.dumps({"prompt": "use it", "context": self.sample_context(),
+                               "secrets": {"DSH_SECRET_TEST": secret}})
+        for status in ("cancelled", "timeout"):
+            start = self.invoke("--context-json", "--timeout", "30" if status == "cancelled" else "1",
+                                command="start", mode="stall_with_secret", prompt=envelope)
+            job_id = start["job_id"]
+            path = home / "secrets" / job_id / "DSH_SECRET_TEST"
+            self.wait_for(lambda: path.exists() and path.stat().st_size > 0)
+            with path.open("rb") as handle:
+                if status == "cancelled":
+                    self.assertEqual(self.control("cancel", job_id)["status"], status)
+                else:
+                    self.assertEqual(self.control("status", job_id, "--wait", "30")["error_kind"], status)
+                self.assertEqual(handle.read(), bytes(len(secret)))
+            self.assertEqual(list((home / "secrets").iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "WSL credentials")
+    def test_secret_file_modes_orphans_and_result_staging(self):
+        import codex_runner as runner
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        root = home / "secrets"
+        root.mkdir(mode=0o700, parents=True)
+        done = home / "jobs" / "done"
+        done.mkdir(parents=True)
+        secret = "fake-sensitive-value"
+        with mock.patch.object(runner, "HOME", home):
+            for name in ("done.json", "expired.json", "fresh.json"):
+                runner.private_secret_file(root / name, secret)
+                self.assertEqual((root / name).stat().st_mode & 0o777, 0o600)
+            os.utime(root / "expired.json", (1, 1))
+            (done / "result.json").write_text("{}")
+            with (root / "expired.json").open("rb") as handle:
+                runner.sweep_secrets()
+                self.assertEqual(handle.read(), bytes(len(secret)))
+            self.assertEqual(list(root.iterdir()), [root / "fresh.json"])
+            token = runner._job_redactor.set(runner.SecretRedactor([secret]))
+            try:
+                tmp = runner.stage_result(done, {"error": secret, "repeat_guard": {}}, activity={})
+                self.assertEqual(json.loads(tmp.read_text())["error"], "<REDACTED>")
+            finally:
+                runner._job_redactor.reset(token)
+
+    @unittest.skipIf(os.name == "nt", "WSL credentials")
+    def test_secret_handoff_spawn_failure_and_windows_cleanup(self):
+        import agy_runner
+        import codex_runner as runner
+
+        home = Path(self.env["CODEX_RUNNER_HOME"])
+        secret = "{{SECRET_gfbxy7jr}}"
+        payload = {"DSH_SECRET_EXAMPLE": secret}
+        parser = runner.Parser()
+        runner.add_task_arguments(parser)
+        task = parser.parse_args(["--cwd", str(self.cwd), "--engine", "gemini", "--agy-command", "fake.exe"])
+        task._secrets = payload
+        task.context = self.sample_context()
+
+        def fail_start(command, **kwargs):
+            self.assertNotIn(secret, str((command, kwargs)))
+            job_id = command[command.index("_worker") + 1]
+            package = home / "secrets" / (job_id + ".json")
+            self.assertEqual(json.loads(package.read_text()), payload)
+            self.assertEqual(package.stat().st_mode & 0o777, 0o600)
+            raise OSError(errno.EAGAIN, "busy")
+
+        with mock.patch.object(runner, "HOME", home):
+            with mock.patch.object(runner.subprocess, "Popen", side_effect=fail_start):
+                failed = runner.start_job(task, "use credentials")
+            self.assertEqual(failed["error_kind"], "worker_start_failed")
+            root = home / "secrets"
+            self.assertEqual(list(root.iterdir()), [])
+            job_id = failed["job_id"]
+            runner.private_secret_file(root / (job_id + ".json"), json.dumps(payload))
+            runner.load_job_secrets(task, job_id)
+            self.assertEqual(task._secret_env, payload)
+            self.assertEqual([p.name for p in (root / job_id).iterdir()], [".windows"])
+            with mock.patch.object(agy_runner, "cleanup_secrets") as cleanup:
+                cleanup.side_effect = [OSError("offline"), None]
+                runner.sweep_secrets()
+                self.assertTrue((root / job_id / ".windows").is_file())
+                runner.sweep_secrets()
+                self.assertEqual(cleanup.call_args_list, [mock.call(job_id), mock.call(job_id)])
+            self.assertEqual(list(root.iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "WSL credentials")
+    def test_secret_cleanup_failure_preserves_worker_result(self):
+        import codex_runner as runner
+
+        job = self.stored_job("cleanup-completed", None, engine="codex")
+        (job / "prompt.txt").write_text("test")
+        completed = {"status": "completed", "report": {"summary": "done"},
+                     "files_changed": ["example.py"], "worktree_commit": "abc123"}
+        with mock.patch.object(runner, "HOME", job.parents[1]), \
+                mock.patch.object(sys, "argv", [str(RUNNER), "_worker", job.name, "--with-secrets"]), \
+                mock.patch.object(runner, "load_job_secrets", return_value=None), \
+                mock.patch.object(runner, "execute", return_value=completed.copy()), \
+                mock.patch.object(runner, "cleanup_job_secrets", side_effect=OSError("private detail")):
+            runner.main()
+        saved = json.loads((job / "result.json").read_text())
+        self.assertEqual({key: saved[key] for key in completed}, completed)
+        self.assertTrue(saved["secret_cleanup_error"])
+        self.assertNotIn("private detail", str(saved))
+
+    @unittest.skipIf(os.name == "nt", "WSL credentials")
+    def test_secret_cleanup_failure_persists_cancelled(self):
+        import codex_runner as runner
+
+        job = self.stored_job("cleanup-cancelled", None, engine="codex")
+        with mock.patch.object(runner, "HOME", job.parents[1]), \
+                mock.patch.object(sys, "argv", [str(RUNNER), "cancel", job.name]), \
+                mock.patch.object(runner, "kill_tree") as kill, \
+                mock.patch.object(runner, "cleanup_job_secrets", side_effect=OSError("private detail")), \
+                mock.patch.object(runner, "emit") as emit:
+            runner.main()
+            kill.assert_called_once_with(os.getpid())
+            for result in (emit.call_args.args[0], runner.job_status(job.name),
+                           json.loads((job / "result.json").read_text())):
+                self.assertEqual((result["status"], result["retryable"]), ("cancelled", False))
+                self.assertTrue(result["secret_cleanup_error"])
+                self.assertNotIn("private detail", str(result))
+
+    def test_secret_invalid_fields_never_start(self):
+        for secrets in (None, [], {"DSH_SECRET_DIR": "tmp"}, {"PATH": "no"}, {"DSH_SECRET_BAD": ""},
+                        {"DSH_SECRET_../escape": "no"}, {"DSH_SECRET_TEST": "in-prompt"}):
+            envelope = {"prompt": "in-prompt", "context": self.sample_context(), "secrets": secrets}
+            result = self.invoke("--context-json", prompt=json.dumps(envelope), command="start")
+            self.assertEqual(result["error_kind"], "bad_arguments", result)
+            self.assertNotIn("in-prompt", str(result))
+        self.assertEqual(self.calls(), [])
 
     def test_context_envelope_round_trips_large_unicode_without_argv(self):
         context = self.sample_context()

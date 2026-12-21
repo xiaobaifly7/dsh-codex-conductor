@@ -55,7 +55,7 @@ function knownReader(name) {
   const operation = name.split('__').at(-1).replace(/^wsl-/, '');
   return KNOWN_ACTIONS.has(operation) || SEARCH_TOOL.test(operation) || READ_TOOL.test(operation);
 }
-const CONDUCTOR_TOOLS = new Set(['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel',
+const CONDUCTOR_TOOLS = new Set(['codex_secret_stash', 'codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel',
   'codex_jobs', 'codex_output', 'codex_continue', 'codex_review', 'codex_summary', 'codex_model', 'codex_offset_check',
   'codex_worktree', 'codex_purpose', 'codex_intent', 'codex_derive_session', 'codex_conversations', 'codex_watch',
   'codex_runtime', 'codex_dag', 'codex_planner_fallback']);
@@ -835,10 +835,14 @@ const unittestArgs = (args) => runnerArgs(args, /^(?:-[vqfbc]+|--(?:verbose|quie
 const GO_FLAGS = /^--?(?:v|short|race|failfast|cover|json|(?:count|p|parallel)=\d+|timeout=\w+|run=[^=]*)$/;
 const CARGO_FLAGS = /^(?:--|-[qv]+|--(?:release|workspace|all|all-targets|all-features|no-default-features|lib|bins|tests|doc|quiet|verbose|locked|offline|frozen|no-fail-fast|nocapture|exact|ignored|include-ignored|show-output)|--test-threads=\d+)$/;
 
+const SECRET_PATH = /(?:^|[\\/\s"'=])(?:codex-runner[\\/]+secrets|dsh-conductor-secrets)(?=$|[\\/\s"'|;&)])/i;
+const SECRET_DENY = '[codex-conductor] 规划端禁止访问临时凭据目录。派单时只传 secret_refs。';
+
 function segmentAllowed(raw, extra, braceExpansion = false, expansion = {}, cwd = '') {
   const { words, kind, start, assignments } = core(raw, expansion.kinds);
   // 只检查实际展开；单引号和转义保护的字面文本不参与。
   if (expansion.unsafeParameter) return false;
+  if (raw.some(word => SECRET_PATH.test(normPath(word)))) return false;
   if (!assignments.every(assignmentAllowed)) return false;
   if (extra.some((rx) => rx.test(raw.join(' ')) || rx.test(words.join(' ')))) return true;
   if (!words.length) return true;
@@ -951,7 +955,7 @@ function segmentAllowed(raw, extra, braceExpansion = false, expansion = {}, cwd 
 
 // cwd：会话工作目录，只用来限定 pwsh 测试脚本的绝对路径。
 export function readOnlyCommand(command, extra = [], variables = new Map(), cwd = '') {
-  if (typeof command !== 'string' || !command.trim() || command.length > MAX_COMMAND) return false;
+  if (typeof command !== 'string' || !command.trim() || command.length > MAX_COMMAND || SECRET_PATH.test(command)) return false;
   const braceSegments = new Set();
   const expansions = new Map();
   const segments = splitCommand(command, (sub, vars) => readOnlyCommand(sub, extra, vars, cwd), braceSegments, expansions, variables);
@@ -1331,6 +1335,7 @@ export function createProductReads(cfg, refresh, { now = Date.now, plannerFile =
     if (state) recoverGemini(state, exec);
     const targets = plannerReadTargets(exec, cwd, [...cfg.plannerReadAllow ?? [], ...state?.gemini ?? []],
       cfg.allowCommands, cfg.plannerFallback);
+    if (targets?.some(file => SECRET_PATH.test(file)) || readsSecretPath(exec, cwd)) return SECRET_DENY;
     if (targets?.length === 0) return undefined;
     if (state?.gemini.size && targets?.some(file => [...state.gemini].some(body => under(body, file)))) return GEMINI_READ_DENY;
     if (state?.gemini.size && !targets) {
@@ -1381,6 +1386,15 @@ export function createProductReads(cfg, refresh, { now = Date.now, plannerFile =
   } };
 }
 
+function readsSecretPath(exec, cwd = exec?.agent?.session?.header?.cwd) {
+  const name = String(exec?.name ?? '').toLowerCase();
+  if (!knownReader(name) && !Object.hasOwn(SHELL_TOOLS, name)) return false;
+  const args = parsed(exec.arguments) ?? {};
+  const base = args.workdir ?? args.cwd ?? cwd;
+  return SECRET_PATH.test(args.command) || [base, args.dir, args.pattern, ...extractWriteTargets(args, name)]
+    .some(file => typeof file === 'string' && (SECRET_PATH.test(file) || SECRET_PATH.test(normPath(resolveCandidatePath(file, base)))));
+}
+
 // 返回拒绝理由（字符串）或 undefined（放行）。
 export function decide(exec, cfg) {
   if (!inWorkspace(exec?.agent?.session?.header?.cwd, cfg.roots)) return undefined;
@@ -1426,6 +1440,7 @@ export function decide(exec, cfg) {
       return unavailable('无法核对代理的真实调用');
     }
   }
+  if (readsSecretPath(exec)) return SECRET_DENY;
   if (frontmatterWrite(exec)) return deny(`${tool} 请求修改 frontmatter，已拒绝`);
   if (lower.startsWith('mcp__') && MCP_WRITE.test(action) && !matchesTool(lower, cfg.mcpWriteAllow)) {
     return deny(`${tool} 会改动文件或执行命令，已拒绝`);
@@ -1451,6 +1466,7 @@ const PERMIT_COMMAND_TOOLS = new Set(['wsl', 'bash', 'pwsh', 'ops_bash']);
 const WRITE_PATH_KEYS = ['path', 'file_path', 'filePath', 'relative_path', 'relativePath', 'file', 'target', 'destination', 'dest'];
 const SENSITIVE_STATE_NAME = /(?:^|\/)(?:refusal-permits(?:-since)?\.json|direct-sessions\.json|deferred-closeouts\.json|operator-deferred-closeouts\.json|planner-fallback(?:\/|$))/i;
 const PROTECTED_PATH_PATTERNS = [
+  { label: '临时凭据目录', re: SECRET_PATH },
   { label: 'runner 目录', re: /(?:^|\/)(?:~|\$home|\$\{home\}|\$env:userprofile|%userprofile%)\/\.local\/state\/codex-runner(?:\/|$)/i },
   { label: 'runner 目录', re: /(?:^|\/)\.local\/state\/codex-runner(?:\/|$)/i },
   { label: 'runner 授权/任务目录', re: /(?:^|\/)codex-runner(?:\/(?:host-grants|jobs))?(?:\/|$)/i },
@@ -1616,10 +1632,13 @@ export function permitBlockedReason(exec, { stateDir, runnerHome, profileDir, al
   }
 
   if (isRead) {
+    if (readsSecretPath({ ...exec, arguments: args }, baseCwd)) return deny('临时凭据目录');
     for (const target of extractWriteTargets(args, lower)) {
       const resolved = resolveCandidatePath(target, baseCwd);
       const slash = resolved.replace(/\\/g, '/').replace(/\/+$/, '');
-      if (/(?:^|\/)host-grants(?:\/|$)/i.test(slash) || normVariants(resolved).some(v => runnerRoots.some(r => under(v, `${r}/host-grants`)))) {
+      const variants = normVariants(resolved);
+      if (variants.some(v => SECRET_PATH.test(v))) return deny('临时凭据目录');
+      if (/(?:^|\/)host-grants(?:\/|$)/i.test(slash) || variants.some(v => runnerRoots.some(r => under(v, `${r}/host-grants`)))) {
         return deny('runner 授权目录');
       }
     }
@@ -1650,6 +1669,7 @@ export function permitBlockedReason(exec, { stateDir, runnerHome, profileDir, al
   if (!rawCommand) return undefined;
   const normalizedCommand = rawCommand.replace(/\\/g, '/').toLowerCase();
 
+  if (SECRET_PATH.test(normalizedCommand)) return deny('临时凭据目录');
   for (const prefix of pathTextVariants(stateDir)) {
     if (prefix && normalizedCommand.includes(prefix)) return deny('插件状态目录');
   }
