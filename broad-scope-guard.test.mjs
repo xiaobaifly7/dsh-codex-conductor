@@ -508,3 +508,82 @@ test('workspace-write without worktree: explicit broad scope is rejected while e
   assert.equal(h.starts.length, 2);
 });
 
+test('same session strict parent/child directory overlap is rejected in codex_run and codex_run_batch, while sibling subdirs pass', async () => {
+  const h = makeHarness();
+  const exec = makeExec('session-parent-child', '/mnt/e/obsidian/study');
+
+  // 1. Running job locks parent dir tools/remediation-20261222/ -> child dir tools/remediation-20261222/local-win/ must be rejected.
+  const first = await h.tools.codex_run.execute({
+    task: '在 tools/remediation-20261222/ 下执行远端修复并留证',
+    acceptance,
+    write: true,
+    cwd: '/mnt/e/obsidian/study',
+    scope: ['E:/obsidian/study/tools/remediation-20261222/'],
+  }, exec);
+  assert.equal(first.job_id, 'JOB-1');
+
+  await assert.rejects(
+    h.tools.codex_run.execute({
+      task: '在 tools/remediation-20261222/local-win/ 下执行本机修复并留证',
+      acceptance,
+      write: true,
+      cwd: '/mnt/e/obsidian/study',
+      scope: ['E:/obsidian/study/tools/remediation-20261222/local-win/'],
+    }, exec),
+    (err) => {
+      assert.match(err.message, /JOB-1/);
+      assert.match(err.message, /父子目录写锁冲突/);
+      assert.match(err.message, /平级子目录/);
+      return true;
+    },
+  );
+  assert.equal(h.starts.length, 1);
+
+  // 2. Batch with parent/child subdirs -> whole batch rejected.
+  const h2 = makeHarness();
+  await assert.rejects(
+    h2.tools.codex_run_batch.execute({
+      jobs: [
+        {
+          task: '批量第 1 单写父目录 tools/remediation-20261222/',
+          acceptance,
+          write: true,
+          cwd: '/mnt/e/obsidian/study',
+          scope: ['tools/remediation-20261222/'],
+        },
+        {
+          task: '批量第 2 单写子目录 tools/remediation-20261222/local-win/',
+          acceptance,
+          write: true,
+          cwd: '/mnt/e/obsidian/study',
+          scope: ['tools/remediation-20261222/local-win/'],
+        },
+      ],
+    }, exec),
+    /第 0 项与第 1 项存在父子目录写锁冲突/,
+  );
+  assert.equal(h2.starts.length, 0);
+
+  // 3. Batch with sibling subdirs -> passes in parallel.
+  const ok = await h2.tools.codex_run_batch.execute({
+    jobs: [
+      {
+        task: '批量第 1 单写平级目录 tools/remediation-20261222/remote-ubuntu/',
+        acceptance,
+        write: true,
+        cwd: '/mnt/e/obsidian/study',
+        scope: ['tools/remediation-20261222/remote-ubuntu/'],
+      },
+      {
+        task: '批量第 2 单写平级目录 tools/remediation-20261222/local-win/',
+        acceptance,
+        write: true,
+        cwd: '/mnt/e/obsidian/study',
+        scope: ['tools/remediation-20261222/local-win/'],
+      },
+    ],
+  }, exec);
+  assert.equal(ok.succeeded, 2);
+  assert.equal(h2.starts.length, 2);
+});
+
