@@ -207,6 +207,7 @@ test('fork subagent hitting context_length_exceeded automatically retries as lig
   // A visible retry notice card should have been appended
   const noticeCard = h.appended.find((e) => e.type === 'command/done' && /自动切换轻装重试/.test(e.data.text));
   assert.ok(noticeCard, 'must post visible auto-retry card in parent chat');
+  assert.match(noticeCard.data.commandId, /^derive-card-/);
   assert.match(noticeCard.data.text, /15479301 tokens/);
 
   // Now complete the lightweight spawn retry!
@@ -218,6 +219,7 @@ test('fork subagent hitting context_length_exceeded automatically retries as lig
   await until(() => h.appended.some((e) => e.type === 'command/done' && /✅ 并行 #1 已完成/.test(e.data.text)));
   const doneCard = h.appended.find((e) => e.type === 'command/done' && /✅ 并行 #1 已完成/.test(e.data.text));
   assert.match(doneCard.data.text, /给师傅的话术/);
+  assert.match(doneCard.data.commandId, /^derive-result-/);
 
   // Status board shows #1 completed (NOT stuck as error)
   const board = await dsCmd.handler({ agent: h.parent, rawInput: 'list', attachments: [], signal: new AbortController().signal });

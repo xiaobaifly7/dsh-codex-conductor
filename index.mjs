@@ -16676,6 +16676,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (liveParent) {
         const remainNote = stillQueued ? `\n（该子代理队列中还有后续任务，正在继续自动执行…）` : '';
         appendCommandCard(liveParent, {
+          isResult: true,
           name: tracked.run?.direct ? 'ds' : 'derive',
           args: `追问 #${tracked.run?.seq ?? ''} ${tracked.run?.title ?? ''}`.trim(),
           kind: card.kind,
@@ -16684,11 +16685,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
     })().catch((error) => ctx.logger?.warn?.(`[codex-conductor] 处理子代理追问结算失败：${errorText(error)}`));
   }, { global: true });
-  function appendCommandCard(parentAgent, { name: cmdName, args = '', kind = 'success', text = '' }) {
+  function appendCommandCard(parentAgent, { name: cmdName, args = '', kind = 'success', text = '', isResult = false }) {
     const live = (parentAgent?.id && ctx.get?.('agents')?.get?.(parentAgent.id)) ?? parentAgent;
     const sess = live?.session;
     if (!sess || typeof sess.append !== 'function') return false;
-    const commandId = `derive-card-${randomUUID()}`;
+    const commandId = (isResult ? 'derive-result-' : 'derive-card-') + randomUUID();
     try {
       sess.append('command/run', { commandId, name: cmdName, ...(args ? { args } : {}), source: { kind: 'user' } });
       sess.append('command/done', { commandId, kind, text });
@@ -16840,6 +16841,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       summary: card.summary,
     });
     appendCommandCard(parentAgent, {
+      isResult: true,
       name: run.direct ? 'ds' : 'derive',
       args: `#${run.seq} ${run.title}`,
       kind: card.kind,
@@ -16856,6 +16858,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const batchCard = formatBatchSummaryCard(completedBatch, { finishedAt });
       const liveParent = (completedBatch.parentId && ctx.get?.('agents')?.get?.(completedBatch.parentId)) ?? parentAgent;
       appendCommandCard(liveParent, {
+        isResult: true,
         name: completedBatch.direct ? 'ds' : 'derive',
         args: `批次 ${completedBatch.id} 汇总`,
         kind: batchCard.kind,

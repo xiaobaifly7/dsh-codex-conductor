@@ -281,6 +281,7 @@ test('subagent settlement immediately appends a visible command/run + command/do
   const doneEv = h.appended.find((e) => e.type === 'command/done');
   assert.ok(runEv && doneEv, 'must append paired command/run + command/done');
   assert.equal(runEv.data.commandId, doneEv.data.commandId);
+  assert.match(runEv.data.commandId, /^derive-result-/);
   assert.equal(runEv.data.name, 'ds');
   assert.deepEqual(runEv.data.source, { kind: 'user' });
   assert.equal(doneEv.data.kind, 'success');
@@ -288,6 +289,35 @@ test('subagent settlement immediately appends a visible command/run + command/do
   assert.match(doneEv.data.text, /DeepSeek 直接执行/);
   assert.match(doneEv.data.text, /53389 防火墙放行计划任务被禁用了/);
   assert.match(doneEv.data.text, /自动汇回主对话/);
+});
+
+test('completion cards and transcript preserve long Markdown while the board stays brief', async () => {
+  const tail = '\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```js\nconsole.log(42)\n```';
+  const text = '文'.repeat(60_000 - tail.length) + tail;
+  const content = [{ type: 'text', text }];
+  const card = deriveMod.formatSubagentCompletionCard({ seq: 1 }, { output: content });
+  assert.ok(card.text.endsWith(text));
+  assert.equal(card.summary, '文'.repeat(120) + '…');
+  const events = [{ type: 'assistant/message', data: { content } }];
+  const ctx = { get: () => ({ readSurface: async () => ({ events }) }) };
+  const transcript = await deriveMod.readSubagentTranscript({ ctx, childId: 'child' });
+  assert.equal(transcript.messages[0].text.length, text.length);
+});
+
+test('batch summary and individual completions use paired result events', async (t) => {
+  const h = createHost(t);
+  const launch = await h.commands.get('ds').handler({
+    agent: h.parent, rawInput: 'batch 任务甲；任务乙', attachments: [], signal: new AbortController().signal,
+  });
+  assert.equal(launch.kind, 'success');
+  assert.equal(h.resolvers.size, 2);
+  for (const child of h.resolvers.values()) child.resolve({ stopReason: 'completed', output: '完成' });
+  await until(() => h.appended.length >= 6);
+  const runs = h.appended.filter((e) => e.type === 'command/run');
+  const results = h.appended.filter((e) => e.type === 'command/done');
+  assert.match(results[2].data.text, /^📦 批次并发已完成/);
+  assert.deepEqual(runs.map(e => e.data.commandId), results.map(e => e.data.commandId));
+  for (const e of results) assert.match(e.data.commandId, /^derive-result-/);
 });
 
 test('empty /derive and /derive list render live status board showing running and finished parallel subagents', async (t) => {

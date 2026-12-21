@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
       const reactDom = require('react-dom');
       if (typeof reactDom?.createPortal === 'function') createPortal = reactDom.createPortal;
     } catch (_) { /* optional when host or unit test omits react-dom */ }
-    const { Button, Input, Checkbox } = require('@deepseek-ai/dsh-client-ui-primitives');
+    const { Button, Input, Checkbox, MarkdownText } = require('@deepseek-ai/dsh-client-ui-primitives');
     const h = React.createElement;
     const PREFIX = '/dsh-codex-conductor';
     const EFFORTS = [['low', '低'], ['medium', '中'], ['high', '高'], ['xhigh', '很高'], ['max', '最高']];
@@ -2025,7 +2025,7 @@ window.__ModuleLoader__.load({
         border-radius: 8px;
         border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 140, 0.18));
         border-left: 3px solid var(--dcc-tone, #6b7280);
-        background: var(--dsw-alias-bg-layer-0, rgba(255, 255, 255, 0.65));
+        background: var(--dsw-alias-bg-layer-1);
         display: flex;
         flex-direction: column;
         gap: 4px;
@@ -2780,73 +2780,167 @@ window.__ModuleLoader__.load({
     }
 
     const SUBAGENT_POLL_MS = 8000;
+    const RESULT_KIND = 'conductor-subagent-result';
+    const MARKDOWN_LABELS = {
+      code: {
+        copyLabel: '复制', copiedLabel: '已复制',
+        toolbarLabels: { codeLabel: '代码', wrapLabel: '自动换行', unwrapLabel: '取消自动换行' },
+      },
+      footnotes: '脚注',
+    };
+
+    function subagentMarkdown(text) {
+      return MarkdownText
+        ? h(MarkdownText, { text, streaming: false, labels: MARKDOWN_LABELS })
+        : h('div', { style: { whiteSpace: 'pre-wrap' } }, text);
+    }
+
+    function parseSubagentResult(text) {
+      const [header, ...lines] = text.split(/\r?\n/);
+      const heading = header.replace(/^(?:✅|⚠️?|❌|📦)\s*/, '');
+      const parts = heading.match(/^([^（]+)（([^）]+)）(?:：(.*))?$/);
+      const title = parts?.[3] ? parts[1] + ' · ' + parts[3] : parts?.[1] || heading;
+      const meta = parts ? parts[2].split('｜') : [];
+      const counts = meta[0]?.match(/^(\d+)\/(\d+) 成功$/);
+      let status = 'success';
+      if (header.startsWith('❌') || counts?.[1] === '0') status = 'error';
+      else if (header.startsWith('⚠') || (counts && counts[1] !== counts[2])) status = 'warn';
+      const body = lines.join('\n')
+        .replace(/^(?:结果已自动汇回主对话上下文。|全部子代理结论已合并汇回主对话：)\n?/, '')
+        .replace(/^\n*结果：\n/, '').replace(/^\n+/, '');
+      return { title, meta, status, body };
+    }
+
+    const subagentResultDefinition = {
+      kind: RESULT_KIND,
+      target: 'chat',
+      match(event) {
+        if (event.type !== 'command/run' && event.type !== 'command/done') return null;
+        const { commandId: id, args, text, name } = event.data;
+        const start = event.type === 'command/run';
+        if (id?.startsWith('derive-card-')) {
+          // DSH assigns exclusivity per event. Claim only the old result argument formats on run.
+          if (start) {
+            if (name !== 'ds' && name !== 'derive') return null;
+            if (!/^(?:(?:追问 )?#\d+ (?!自动切换轻装重试$)|批次 .+ 汇总$)/.test(args)) return null;
+          } else if (!/^(?:(?:✅|⚠️?|❌) 并行 #\d+\b(?!\s*(?:已启动|自动切换轻装重试))|(?:✅|⚠️?|📦) (?:批量并行|批次并发已完成))/.test(text)) return null;
+        } else if (!id?.startsWith('derive-result-')) return null;
+        return { id, role: start ? 'start' : 'update', exclusive: true };
+      },
+      start: () => null,
+      update: (_context, match) => match,
+      buildViewNode(context) {
+        // A history page can start with command/done before its run has loaded.
+        const done = context.state ?? context.matches?.find(m => m.event.type === 'command/done');
+        if (!done) return null;
+        return {
+          key: context.key, id: context.id, kind: RESULT_KIND, target: 'chat',
+          anchorSeq: done.event.seq, location: context.start?.location ?? done.location ?? { kind: 'unresolved' },
+          groupTree: 'turn', visibility: 'visible', data: parseSubagentResult(done.event.data.text || ''),
+        };
+      },
+    };
+
+    const SUBAGENT_RESULT_CSS = `
+      .dcc-result { min-width: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; }
+      .dcc-result-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 10px 14px; background: var(--dsw-alias-bg-module-platform); border-radius: 12px; font-size: 13px; }
+      .dcc-result-head:has(+ .dcc-result-body) { border-radius: 12px 12px 0 0; border-bottom: 1px solid var(--dsw-alias-border-l2); }
+      .dcc-result-title { display: flex; gap: 8px; align-items: baseline; flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+      .dcc-result-title::before { content: ''; width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--dsw-alias-state-success-primary); }
+      .dcc-result-warn::before { background: var(--dsw-alias-state-warn-primary); }
+      .dcc-result-error::before { background: var(--dsw-alias-state-error-primary); }
+      .dcc-result-meta { padding: 3px 8px; border-radius: 999px; font-size: 12px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); }
+      .dcc-result-head button { border: 0; border-radius: 6px; font: inherit; padding: 4px 8px; color: inherit; background: transparent; cursor: pointer; }
+      .dcc-result-head button:hover { background: var(--dsw-alias-interactive-bg-hover); }
+      .dcc-result-body { padding: 14px 16px; overflow-wrap: anywhere; user-select: text; min-width: 0; }
+    `;
+
+    function SubagentResultView({ node }) {
+      const { title, meta, status, body } = node.data;
+      const [expanded, setExpanded] = useState(true);
+      const [copyLabel, setCopyLabel] = useState('复制');
+      const copy = async () => {
+        try {
+          await navigator.clipboard.writeText(body || title);
+          setCopyLabel('已复制');
+        } catch { setCopyLabel('复制失败'); }
+      };
+      return h('section', { className: 'dcc-result' },
+        h('style', null, SUBAGENT_RESULT_CSS),
+        h('div', { className: 'dcc-result-head' },
+          h('strong', { className: 'dcc-result-title dcc-result-' + status }, title),
+          meta.map((label, i) => h('span', { className: 'dcc-result-meta', key: i }, label)),
+          h('button', { type: 'button', onClick: copy, 'aria-live': 'polite' }, copyLabel),
+          body ? h('button', {
+            type: 'button', 'aria-expanded': expanded, onClick: () => setExpanded(v => !v),
+          }, expanded ? '收起' : '展开') : null),
+        expanded && body ? h('div', { className: 'dcc-result-body' }, subagentMarkdown(body)) : null);
+    }
+
     const SUBAGENT_CSS = `
       .dcc-sub-dock { margin: 0 0 6px; font-size: 12px; color: var(--dsw-alias-label-primary); }
-      .dcc-sub-bar { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; cursor: pointer; line-height: 1.4; }
-      .dcc-sub-bar:hover { background: var(--dsw-alias-bg-layer-2); border-color: var(--dsw-alias-border-l4); }
-      .dcc-sub-dot { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; display: inline-block; flex: none; }
-      .dcc-sub-backdrop { position: fixed; inset: 0; z-index: 9999; background: rgba(0,0,0,0.52); display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
-      .dcc-sub-modal { width: min(1080px, 96vw); height: min(760px, 90vh); background: var(--dsw-alias-bg-layer-0, #18181b); color: var(--dsw-alias-label-primary, #f4f4f5); border: 1px solid var(--dsw-alias-border-l3, #3f3f46); border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.45); display: flex; flex-direction: column; overflow: hidden; font-size: 13px; }
-      .dcc-sub-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); flex: none; }
-      .dcc-sub-head-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; min-width: 0; }
-      .dcc-sub-head-meta { font-size: 12px; font-weight: 400; color: var(--dsw-alias-label-secondary, #a1a1aa); }
-      .dcc-sub-head-actions { display: flex; align-items: center; gap: 8px; flex: none; }
-      .dcc-sub-btn { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-1, #27272a); color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
-      .dcc-sub-btn:hover { background: var(--dsw-alias-bg-layer-2, #3f3f46); }
-      .dcc-sub-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-      .dcc-sub-btn-primary { background: var(--dsw-alias-state-business-primary, #4d6bfe); border-color: transparent; color: #fff; }
-      .dcc-sub-btn-primary:hover { opacity: 0.92; background: var(--dsw-alias-state-business-primary, #4d6bfe); }
+      .dcc-sub-backdrop { position: fixed; inset: 0; z-index: 9999; background: var(--dsw-alias-bg-mask-1); display: grid; place-items: center; }
+      .dcc-sub-modal { width: min(1120px, 96vw); height: min(840px, 92vh); display: flex; flex-direction: column; overflow: hidden; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); border-radius: var(--dsw-radius-panel); box-shadow: var(--dsw-elevation-panel); font-size: 13px; line-height: 1.5; }
+      .dcc-sub-head, .dcc-sub-detail-head, .dcc-sub-quickbar, .dcc-sub-goalbar, .dcc-sub-banner, .dcc-sub-batch-box, .dcc-sub-notice, .dcc-sub-ask, .dcc-sub-queue-strip {
+        display: flex; flex: none; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2);
+      }
+      .dcc-sub-head, .dcc-sub-detail-head, .dcc-sub-goalbar, .dcc-sub-banner-row, .dcc-sub-batch-foot, .dcc-sub-item-top, .dcc-sub-msg-role { justify-content: space-between; }
+      .dcc-sub-head, .dcc-sub-head-actions, .dcc-sub-quickbar, .dcc-sub-goalbar, .dcc-sub-goalbar-actions, .dcc-sub-banner-row, .dcc-sub-batch-foot, .dcc-sub-batch-opts { flex-wrap: wrap; }
+      .dcc-sub-head-actions, .dcc-sub-head-title, .dcc-sub-goalbar-actions, .dcc-sub-goal-input, .dcc-sub-banner-row, .dcc-sub-banner-item, .dcc-sub-batch-foot, .dcc-sub-batch-opts, .dcc-sub-batch-opts label, .dcc-sub-item-top, .dcc-sub-msg-role { display: flex; align-items: center; gap: 8px; }
+      .dcc-sub-head-title { font-size: 15px; font-weight: 600; }
+      .dcc-sub-head-meta, .dcc-sub-detail-sub, .dcc-sub-item-meta, .dcc-sub-notice, .dcc-sub-msg-role, .dcc-sub-empty { font-size: 12px; color: var(--dsw-alias-label-secondary); font-weight: 400; }
+      .dcc-sub-detail-sub, .dcc-sub-detail-title, .dcc-sub-banner-text, .dcc-sub-badge { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dcc-sub-bar, .dcc-sub-btn, .dcc-sub-tools summary {
+        display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 7px;
+        background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; cursor: pointer;
+      }
+      .dcc-sub-bar, .dcc-sub-tools summary { border-radius: 999px; }
+      .dcc-sub-bar:hover, .dcc-sub-btn:hover, .dcc-sub-tools summary:hover, .dcc-sub-item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+      .dcc-sub-btn-primary { color: var(--dsw-alias-label-primary-foreground); background: var(--dsw-alias-button-primary-fill); border-color: transparent; }
+      .dcc-sub-btn-primary:hover { background: var(--dsw-alias-button-primary-hover); }
+      .dcc-sub-btn:disabled { opacity: .55; cursor: not-allowed; }
+      .dcc-sub-modal :is(input[type=text], textarea) { min-width: 0; flex: 1; padding: 7px 10px; border: 1px solid var(--dsw-alias-border-l4); border-radius: 7px; color: var(--dsw-alias-label-primary); background: var(--dsw-specific-input-major); font: inherit; }
+      .dcc-sub-modal :is(input, textarea)::placeholder { color: var(--dsw-alias-label-secondary); opacity: 1; }
+      .dcc-sub-modal :focus-visible, .dcc-sub-bar:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+      .dcc-sub-quickbar input[type=text] { flex-basis: 240px; }
+      .dcc-sub-goal-input, .dcc-sub-banner-text { flex: 1; min-width: 0; }
+      .dcc-sub-banner, .dcc-sub-batch-box, .dcc-sub-queue-strip { flex-direction: column; align-items: stretch; font-size: 12px; }
+      .dcc-sub-banner-items { display: grid; gap: 4px; max-height: 110px; overflow-y: auto; }
+      .dcc-sub-banner-item { padding: 4px 8px; border-radius: 6px; background: var(--dsw-alias-bg-layer-1); }
+      .dcc-sub-batch-box textarea { min-height: 76px; resize: vertical; }
+      .dcc-sub-batch-opts label { cursor: pointer; }
+      .dcc-sub-ask, .dcc-sub-queue-strip { border-bottom: none; border-top: 1px solid var(--dsw-alias-border-l2); }
+      .dcc-sub-goalbar, .dcc-sub-banner, .dcc-sub-queue-strip, .dcc-sub-list, .dcc-sub-messages { background: var(--dsw-alias-bg-module-platform); }
+      .dcc-sub-goalbar { font-size: 12px; }
+      .dcc-sub-goalbar-paused { box-shadow: inset 3px 0 var(--dsw-alias-state-warn-primary); }
       .dcc-sub-body { flex: 1; min-height: 0; display: flex; }
-      .dcc-sub-list { width: 280px; flex: none; border-right: 1px solid var(--dsw-alias-border-l2, #27272a); overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-      .dcc-sub-item { text-align: left; width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: inherit; cursor: pointer; font: inherit; display: flex; flex-direction: column; gap: 4px; }
-      .dcc-sub-item:hover { background: var(--dsw-alias-bg-layer-1, #27272a); }
-      .dcc-sub-item.active { background: var(--dsw-alias-bg-layer-2, #2e3240); border-color: var(--dsw-alias-state-business-primary, #4d6bfe); }
-      .dcc-sub-item-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; }
-      .dcc-sub-badge { font-weight: 600; color: var(--dsw-alias-label-secondary, #a1a1aa); }
-      .dcc-sub-status { padding: 1px 6px; border-radius: 999px; font-size: 11px; }
-      .dcc-sub-status-running { background: rgba(245,158,11,0.18); color: #f59e0b; }
-      .dcc-sub-status-completed { background: rgba(34,197,94,0.16); color: #22c55e; }
-      .dcc-sub-status-error { background: rgba(239,68,68,0.18); color: #ef4444; }
-      .dcc-sub-status-aborted { background: rgba(161,161,170,0.18); color: #a1a1aa; }
-      .dcc-sub-item-title { font-size: 12.5px; font-weight: 500; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-      .dcc-sub-item-meta { font-size: 11px; color: var(--dsw-alias-label-secondary, #a1a1aa); }
+      .dcc-sub-list { width: min(280px, 30%); flex: none; border-right: 1px solid var(--dsw-alias-border-l2); overflow-y: auto; padding: 8px; }
+      .dcc-sub-item { text-align: left; width: 100%; padding: 10px; margin-bottom: 5px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: inherit; cursor: pointer; font: inherit; display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
+      .dcc-sub-item.active { background: var(--dsw-alias-bg-layer-1); border-color: var(--dsw-alias-state-business-primary); }
+      .dcc-sub-item-top { font-size: 12px; flex-wrap: wrap; }
+      .dcc-sub-badge, .dcc-sub-detail-title { font-weight: 600; }
+      .dcc-sub-item-title { font-weight: 500; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+      .dcc-sub-status, .dcc-sub-gbadge, .dcc-sub-qbadge { padding: 1px 6px; border-radius: 999px; font-size: 11px; background: var(--dsw-alias-interactive-bg-active); }
+      .dcc-sub-status-completed, .dcc-sub-gbadge { background: var(--dsw-alias-state-success-tertiary); }
+      .dcc-sub-status-running, .dcc-sub-gbadge-paused { background: var(--dsw-alias-state-warn-tertiary); }
+      .dcc-sub-status-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent); }
+      .dcc-sub-qbadge { background: var(--dsw-alias-state-business-tertiary); }
+      .dcc-sub-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dsw-alias-state-warn-primary); }
       .dcc-sub-detail { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-      .dcc-sub-detail-head { padding: 10px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none; }
-      .dcc-sub-detail-title { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .dcc-sub-detail-sub { font-size: 11px; color: var(--dsw-alias-label-secondary, #a1a1aa); margin-top: 2px; }
-      .dcc-sub-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
-      .dcc-sub-msg { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l2, #27272a); background: var(--dsw-alias-bg-layer-1, #202024); }
-      .dcc-sub-msg-user { border-left: 3px solid var(--dsw-alias-state-business-primary, #4d6bfe); }
-      .dcc-sub-msg-assistant { border-left: 3px solid #22c55e; }
-      .dcc-sub-msg-error { border-left: 3px solid #ef4444; background: rgba(239,68,68,0.08); }
-      .dcc-sub-msg-role { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary, #a1a1aa); margin-bottom: 6px; display: flex; justify-content: space-between; }
-      .dcc-sub-msg-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; user-select: text; }
-      .dcc-sub-tools { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
-      .dcc-sub-tool-pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2, #2d2d34); color: var(--dsw-alias-label-secondary, #d4d4d8); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .dcc-sub-ask { padding: 10px 14px; border-top: 1px solid var(--dsw-alias-border-l2, #27272a); display: flex; gap: 8px; align-items: center; flex: none; }
-      .dcc-sub-ask input { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-1, #27272a); color: inherit; font: inherit; font-size: 12.5px; }
-      .dcc-sub-empty { padding: 28px 18px; color: var(--dsw-alias-label-secondary, #a1a1aa); text-align: center; line-height: 1.7; }
-      .dcc-sub-banner { padding: 10px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); background: rgba(245,158,11,0.10); display: flex; flex-direction: column; gap: 6px; flex: none; }
-      .dcc-sub-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-      .dcc-sub-banner-items { display: flex; flex-direction: column; gap: 4px; max-height: 110px; overflow-y: auto; }
-      .dcc-sub-banner-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 4px 8px; border-radius: 6px; background: var(--dsw-alias-bg-layer-1, #202024); }
-      .dcc-sub-banner-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
-      .dcc-sub-batch-box { padding: 12px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); background: var(--dsw-alias-bg-layer-1, #202024); display: flex; flex-direction: column; gap: 8px; flex: none; }
-      .dcc-sub-batch-box textarea { width: 100%; box-sizing: border-box; min-height: 76px; resize: vertical; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-0, #18181b); color: inherit; font: inherit; font-size: 12.5px; line-height: 1.5; }
-      .dcc-sub-batch-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; }
-      .dcc-sub-batch-opts { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-      .dcc-sub-batch-opts label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
-      .dcc-sub-qbadge { padding: 1px 6px; border-radius: 999px; font-size: 10.5px; background: rgba(77,107,254,0.18); color: #7da2ff; }
-      .dcc-sub-gbadge { padding: 1px 6px; border-radius: 999px; font-size: 10.5px; background: rgba(16,185,129,0.18); color: #34d399; }
-      .dcc-sub-gbadge-paused { background: rgba(245,158,11,0.18); color: #fbbf24; }
-      .dcc-sub-queue-strip { padding: 6px 14px; border-top: 1px solid var(--dsw-alias-border-l2, #27272a); background: rgba(77,107,254,0.08); font-size: 11.5px; display: flex; flex-direction: column; gap: 3px; flex: none; }
-      .dcc-sub-quickbar { padding: 9px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); background: var(--dsw-alias-bg-layer-1, #202024); display: flex; gap: 8px; align-items: center; flex: none; flex-wrap: wrap; }
-      .dcc-sub-quickbar input { flex: 1; min-width: 220px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-0, #18181b); color: inherit; font: inherit; font-size: 12.5px; }
-      .dcc-sub-goalbar { padding: 7px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2, #27272a); background: rgba(16,185,129,0.07); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; flex: none; }
-      .dcc-sub-goalbar-paused { background: rgba(245,158,11,0.08); }
-      .dcc-sub-goalbar-actions { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-      .dcc-sub-goal-input { display: flex; gap: 6px; align-items: center; flex: 1; min-width: 220px; }
-      .dcc-sub-goal-input input { flex: 1; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l3, #3f3f46); background: var(--dsw-alias-bg-layer-0, #18181b); color: inherit; font: inherit; font-size: 12px; }
+      .dcc-sub-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; }
+      .dcc-sub-msg { padding: 12px 16px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); overflow-wrap: anywhere; user-select: text; font-size: 14px; }
+      .dcc-sub-msg + .dcc-sub-msg { margin-top: 12px; }
+      .dcc-sub-msg-user { border-left: 3px solid var(--dsw-alias-state-business-primary); }
+      .dcc-sub-msg-error { border-left: 3px solid var(--dsw-alias-state-error-primary); }
+      .dcc-sub-modal .dcc-error { color: var(--dsw-alias-state-error-primary); }
+      .dcc-sub-msg-role { margin-bottom: 8px; font-weight: 500; }
+      .dcc-sub-msg-text { white-space: pre-wrap; line-height: 1.65; }
+      .dcc-sub-tools { margin: 6px 0; }
+      .dcc-sub-tools summary { list-style: none; color: var(--dsw-alias-label-secondary); }
+      .dcc-sub-tools summary::after { content: '▸ 展开过程'; }
+      .dcc-sub-tools[open] summary::after { content: '▾ 收起过程'; }
+      .dcc-sub-tools ol { margin: 8px 0; padding-left: 24px; font-size: 12px; line-height: 1.8; color: var(--dsw-alias-label-secondary); }
+      .dcc-sub-empty { padding: 28px 18px; text-align: center; }
     `;
 
     function formatSubagentDuration(item) {
@@ -3124,7 +3218,7 @@ window.__ModuleLoader__.load({
                 disabled: batchBusy || !batchText.trim(),
                 onClick: submitBatch,
               }, batchBusy ? '启动中…' : '⚡ 立即并发启动'))) : null,
-          batchNotice ? h('div', { style: { padding: '6px 16px', fontSize: '12px', borderBottom: '1px solid var(--dsw-alias-border-l2, #27272a)', color: 'var(--dsw-alias-label-secondary, #d4d4d8)' } }, batchNotice) : null,
+          batchNotice ? h('div', { className: 'dcc-sub-notice' }, batchNotice) : null,
           h('div', { className: 'dcc-sub-body' },
             h('div', { className: 'dcc-sub-list' },
               listError ? h('div', { className: 'dcc-error', style: { padding: '8px' } }, listError) : null,
@@ -3224,7 +3318,7 @@ window.__ModuleLoader__.load({
                       onClick: () => { setGoalDraft(selected.title || ''); setGoalEditOpen(true); },
                     }, '🎯 开启 Goal')) : null);
               })() : null,
-              goalNotice ? h('div', { style: { padding: '5px 14px', fontSize: '12px', borderBottom: '1px solid var(--dsw-alias-border-l2, #27272a)', color: 'var(--dsw-alias-label-secondary, #d4d4d8)' } }, goalNotice) : null,
+              goalNotice ? h('div', { className: 'dcc-sub-notice' }, goalNotice) : null,
               h('div', { className: 'dcc-sub-messages' },
                 !selected ? h('div', { className: 'dcc-sub-empty' }, '在左侧点击任意一个子代理，即可查看它的完整对话内容。')
                   : trError ? h('div', { className: 'dcc-error' }, trError)
@@ -3233,16 +3327,18 @@ window.__ModuleLoader__.load({
                         : transcript.messages.map((m, idx) => {
                           const roleCls = m.role === 'user' ? 'dcc-sub-msg-user' : m.role === 'error' ? 'dcc-sub-msg-error' : 'dcc-sub-msg-assistant';
                           const roleLabel = m.role === 'user' ? '👤 任务 / 追问' : m.role === 'error' ? `❌ 异常结束（${m.stopReason || 'error'}）` : '🤖 子代理回复';
-                          return h('div', { key: `${m.seq ?? idx}-${idx}`, className: `dcc-sub-msg ${roleCls}` },
+                          return h('div', { key: `${selectedId}-${m.seq ?? idx}-${idx}`, className: `dcc-sub-msg ${roleCls}` },
                             h('div', { className: 'dcc-sub-msg-role' },
                               h('span', null, roleLabel),
                               m.time ? h('span', null, new Date(m.time).toLocaleTimeString()) : null),
                             Array.isArray(m.toolCalls) && m.toolCalls.length > 0
-                              ? h('div', { className: 'dcc-sub-tools' },
-                                m.toolCalls.map((tc, tIdx) => h('span', { key: `${tc.name}-${tIdx}`, className: 'dcc-sub-tool-pill', title: tc.summary || tc.name },
-                                  tc.summary ? `🔧 ${tc.name}: ${tc.summary}` : `🔧 ${tc.name}`)))
+                              ? h('details', { className: 'dcc-sub-tools' },
+                                h('summary', null, '🔧 已执行 ' + m.toolCalls.length + ' 次工具调用'),
+                                h('ol', null, m.toolCalls.map((tc, i) => h('li', { key: i },
+                                  h('strong', null, tc.name), tc.summary ? ': ' + tc.summary : null))))
                               : null,
-                            m.text ? h('div', { className: 'dcc-sub-msg-text' }, m.text) : null);
+                            m.text && (m.role === 'assistant' ? subagentMarkdown(m.text)
+                              : h('div', { className: 'dcc-sub-msg-text' }, m.text)));
                         })),
               selected && Array.isArray(selected.queuedPreviews) && selected.queuedPreviews.length > 0
                 ? h('div', { className: 'dcc-sub-queue-strip' },
@@ -3250,7 +3346,7 @@ window.__ModuleLoader__.load({
                   selected.queuedPreviews.map((p, idx) => h('div', { key: idx }, `${idx + 1}. ${p}`)))
                 : null,
               selected && selected.mode !== 'one-shot' ? h('div', null,
-                askNotice ? h('div', { style: { padding: '4px 14px', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #a1a1aa)' } }, askNotice) : null,
+                askNotice ? h('div', { className: 'dcc-sub-notice' }, askNotice) : null,
                 h('div', { className: 'dcc-sub-ask' },
                   h('input', {
                     type: 'text',
@@ -3564,6 +3660,18 @@ window.__ModuleLoader__.load({
           return undefined;
         }
       });
+      try {
+        ctx.inject(['slots', 'uiConversation'], (scope) => {
+          const events = scope.get('uiConversation')?.events;
+          if (typeof events?.register !== 'function') return;
+          const slots = scope.get('slots');
+          return slots.inject('conversation.chat.node', () => {
+            const unregister = slots.register({ name: 'conversation.chat.node', key: RESULT_KIND }, SubagentResultView);
+            const dispose = events.register(subagentResultDefinition);
+            return () => { dispose?.(); unregister?.(); };
+          });
+        });
+      } catch { /* Older hosts can reject an unknown uiConversation service. */ }
       installSubagentGoalBarBridge(ctx);
     }
 
