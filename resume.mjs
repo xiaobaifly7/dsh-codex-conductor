@@ -266,12 +266,23 @@ function resumePendingInbox(agent, sessionId) {
   }
 }
 
-async function resumeSession(ctx, sessionId, message, { send = false, queue = false, automatic, reload, signal, canNotify } = {}) {
+export function automaticGoalBlock(goal) {
+  if (goal?.phase === 'paused' || goal?.phase === 'blocked') return `goal_${goal.phase}`;
+  if (goal?.phase !== 'active') return;
+  if (goal.activation === 'armed') return 'native_goal_driver';
+  if (goal.roundsStarted >= goal.maxGoalRounds) return 'goal_round_limit';
+}
+
+async function resumeSession(ctx, sessionId, message, { send = false, queue = false, automatic, reload, signal, canNotify, autoPrompt } = {}) {
   let method = null;
+  let submissionStarted = false;
   const basis = {};
   const result = (status, reason, method = null) => ({ sessionId, status, reason,
     ...(send ? {} : { method }), ...(automatic ? { basis } : {}) });
-  const skipped = (reason) => result('skipped', reason);
+  const skipped = (reason, error) => ({
+    ...result('skipped', reason),
+    ...(autoPrompt ? { delivery_state: submissionStarted && error?.submitted !== false ? 'submission_unknown' : 'not_submitted' } : {}),
+  });
   try {
     if (signal?.aborted) return skipped('unloaded');
     const controller = ctx.get('sessionController');
@@ -338,10 +349,8 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
         }
         if (automatic.lastTurn === 'aborted' && automatic.cancelCause === 'user') return skipped('user_stopped');
         if (goalHeld) basis.goalStoppedByUser = true;
-        if (goal?.phase === 'paused' || goal?.phase === 'blocked') return skipped(`goal_${goal.phase}`);
-        // An armed goal is already owned by the native round driver; never add a competing prompt.
-        if (goal?.phase === 'active' && goal.activation === 'armed') return skipped('native_goal_driver');
-        if (goal?.phase === 'active' && goal.roundsStarted >= goal.maxGoalRounds) return skipped('goal_round_limit');
+        const goalBlock = automaticGoalBlock(goal);
+        if (goalBlock) return skipped(goalBlock);
         if ((goal?.phase !== 'active' || goalHeld) && automatic.lastTurn !== 'unterminated' && automatic.lastTurn !== 'error' &&
             !reload && !(automatic.shutdownPending && (automatic.lastTurn === 'interrupted' ||
               (automatic.lastTurn === 'aborted' && ['disposed', 'parent'].includes(automatic.cancelCause))))) {
@@ -368,19 +377,25 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
     const waiting = send && (Boolean(questions?.active?.length) || (queued && waitingForUserQuestion(agent.session?.log ?? events)));
     const messageId = randomUUID();
     // via 标出这是插件代发的消息（续接、send-request），不当作用户回复。
-    const followupMessage = { id: messageId, role: 'user', content: [{ type: 'text', text: message }], source: { kind: 'user', via: automatic || reload ? 'codex-conductor-auto-resume' : 'codex-conductor' } };
+    const via = automatic || reload || autoPrompt ? 'codex-conductor-auto-resume' : 'codex-conductor';
+    const followupMessage = { id: messageId, role: 'user', content: [{ type: 'text', text: message }], source: { kind: 'user', via } };
     // 只对本插件的重启/重载/手动续接插队，send-request 可带任意业务消息，维持原队尾顺序。
     if (!send) {
       const delivery = submitAheadOfQueue(ctx, agent, followupMessage, reload);
       const failure = reload && await delivery;
       if (failure) return result('skipped', failure, method);
-    } else agent.followup(followupMessage);
+    } else {
+      // followup 先入队再唤醒。进入宿主后抛错时，沿用 submitReload 的明确未提交判定。
+      const followup = agent.followup.bind(agent);
+      submissionStarted = true;
+      followup(followupMessage);
+    }
     return { ...result(send ? 'sent' : 'resumed', queued ? 'message_queued' : 'message_submitted', method),
       ...(send ? { message_id: messageId, delivery_state: queued ? 'queued' : 'submitted',
         ...(waiting ? { waiting: 'user_question' } : {}) } : {}) };
   } catch (error) {
     // Host errors may quote the submitted text; never publish them for the send entry.
-    if (send) return { ...skipped('error'), error: 'Session message submission failed or required host interfaces are unavailable' };
+    if (send) return { ...skipped('error', error), error: 'Session message submission failed or required host interfaces are unavailable' };
     if (reload) return result('skipped', 'error', method);
     return { ...result('skipped', 'error', method), error: String(error?.message ?? error) };
   }
@@ -447,8 +462,8 @@ async function processRequest({ ctx, directory }, kind) {
   return result;
 }
 
-export function sendSessionMessage(ctx, sessionId, message, { queue = true, signal, canNotify } = {}) {
-  return resumeSession(ctx, sessionId, message, { send: true, queue, signal, canNotify });
+export function sendSessionMessage(ctx, sessionId, message, { queue = true, signal, canNotify, autoPrompt = false } = {}) {
+  return resumeSession(ctx, sessionId, message, { send: true, queue, signal, canNotify, autoPrompt });
 }
 
 export function processResumeRequest(options) {

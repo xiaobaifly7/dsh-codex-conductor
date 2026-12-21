@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { apply } from './index.mjs';
+import { createHistoryTracker } from './handover.mjs';
 import { permitBlockedReason } from './guard.mjs';
 import { permitInstruction, permitVerificationTask, permitFindings } from './planner-fallback.mjs';
 
@@ -48,6 +49,16 @@ function commitAll(cwd, msg = 'work') {
   return git(cwd, 'rev-parse', 'HEAD').trim();
 }
 
+function permitSnapshot(found) {
+  return createHash('sha256').update(JSON.stringify([
+    found.job_id, found.started_at, found.finished_at, found.attempt, found.thread_id, found.conversation_id,
+    found.context?.acceptance, found.context?.must_verify, (found.structured ?? found.report)?.criteria,
+    (found.structured ?? found.report)?.deviations, found.out_of_scope ?? [],
+    found.context.owner, found.context.task, found.context.routing?.intent_id,
+    found.refusal_scope, found.refusal, found.worktree_commit, found.files_changed, (found.structured ?? found.report)?.blockers,
+  ])).digest('hex');
+}
+
 function makeHarness(t, fixture, {
   sessionId = 'session-aaaa1111-gaps',
   log = [userEvent('执行任务')],
@@ -63,6 +74,7 @@ function makeHarness(t, fixture, {
   const updateGoalFn = () => {};
   const tools = new Map([['update_goal', { execute: updateGoalFn }]]);
   const jobs = new Map();
+  const services = new Map();
   const disposers = [];
   const planner = { closures: 0, guard: null, prompt: null, starts: [] };
   let execute = null;
@@ -87,13 +99,7 @@ function makeHarness(t, fixture, {
           owner: payload.owner,
           session: payload.session,
           issued_ms,
-          snapshot: createHash('sha256').update(JSON.stringify([
-            found.job_id, found.started_at, found.finished_at, found.attempt, found.thread_id, found.conversation_id,
-            found.context?.acceptance, found.context?.must_verify, (found.structured ?? found.report)?.criteria,
-            (found.structured ?? found.report)?.deviations, found.out_of_scope ?? [],
-            found.context.owner, found.context.task, found.context.routing?.intent_id,
-            found.refusal_scope, found.refusal, found.worktree_commit, found.files_changed, (found.structured ?? found.report)?.blockers,
-          ])).digest('hex'),
+          snapshot: permitSnapshot(found),
         };
       }
       return { status: 'completed', permit: found.refusal_permit };
@@ -140,6 +146,7 @@ function makeHarness(t, fixture, {
       return { ...job, status: 'running', thread_id: `th-${jobId}` };
     }
     if (cmd === 'status' || cmd === 'wait') {
+      if (planner.beforeStatus) await planner.beforeStatus(argv[1]);
       const found = jobs.get(argv[1]);
       return found ? { ...found } : { status: 'failed', error_kind: 'unknown_job', job_id: argv[1] };
     }
@@ -163,10 +170,12 @@ function makeHarness(t, fixture, {
     if (cmd === 'list') {
       const ownerIdx = argv.indexOf('--owner');
       const owner = ownerIdx >= 0 ? argv[ownerIdx + 1] : null;
+      const statusIdx = argv.indexOf('--status');
       const verOfIdx = argv.indexOf('--verification-of');
       const verOf = verOfIdx >= 0 ? argv[verOfIdx + 1] : null;
       const list = [...jobs.values()].filter(j =>
         (!owner || j.context?.owner === owner) &&
+        (statusIdx < 0 || j.status === argv[statusIdx + 1]) &&
         (!verOf || j.context?.verification_of === verOf));
       return { status: 'completed', jobs: list, total: list.length, next_offset: null, eof: true };
     }
@@ -195,6 +204,7 @@ function makeHarness(t, fixture, {
     inject: () => () => {},
     logger: { info: () => {}, warn: () => {} },
     get: name => {
+      if (services.has(name)) return services.get(name);
       if (name === 'agents') return new Map([[sessionId, exec.agent]]);
       if (name === 'sessionController') return { resolveAgent: async id => (id === sessionId ? { agent: exec.agent } : undefined) };
       if (name === 'systemPrompt') return { section: s => { planner.prompt = s.text; } };
@@ -206,7 +216,11 @@ function makeHarness(t, fixture, {
 
   const origSetInterval = globalThis.setInterval;
   const origClearInterval = globalThis.clearInterval;
-  globalThis.setInterval = () => ({ unref: () => {} });
+  let sweepPermits;
+  globalThis.setInterval = fn => {
+    if (String(fn).includes('expirePermits')) sweepPermits = fn;
+    return { unref: () => {} };
+  };
   globalThis.clearInterval = () => {};
   try {
     apply(ctx, {
@@ -240,7 +254,7 @@ function makeHarness(t, fixture, {
     return existsSync(f) ? Object.values(JSON.parse(readFileSync(f, 'utf8')).slots) : [];
   };
   const emitIdle = () => { for (const fn of statusHandlers) fn({ agent: exec.agent, status: 'idle' }); };
-  return { tools, jobs, planner, exec, run, execute: (e, next) => execute(e, next), readSlots, dispose, emitIdle, followups };
+  return { tools, jobs, planner, exec, run, execute: (e, next) => execute(e, next), readSlots, dispose, emitIdle, followups, services, sweepPermits };
 }
 
 test('Gap #1A: verifyPaused=true allows codex_planner_fallback delivered closeout via report_accepted with pause label', async t => {
@@ -687,10 +701,7 @@ test('ops_inspect_local_file allowed under active permit except host-grants, and
   }
 });
 
-test('active permit auto-resumes up to 3 times when a turn ends with reason=blocked', async (t) => {
-  const fixture = createTempRepo(t, 'permit-blocked-wake');
-  const h = makeHarness(t, fixture, { log: [userEvent('完成加固')], verifyPaused: true, perJob: false });
-  const job_id = '20261218-035304-blk1';
+async function issueWakePermit(h, fixture, job_id = '20261218-035304-blk1') {
   const issued_ms = Date.now();
   h.jobs.set(job_id, {
     job_id,
@@ -714,8 +725,15 @@ test('active permit auto-resumes up to 3 times when a turn ends with reason=bloc
     verification_status: 'unreviewed',
   });
   await h.run('codex_status', { job_id, wait_seconds: 0 });
+  return h.jobs.get(job_id);
+}
 
-  // Normal turn/end does NOT auto-resume.
+test('active permit auto-resumes up to 3 times when a turn ends with reason=blocked', async (t) => {
+  const fixture = createTempRepo(t, 'permit-blocked-wake');
+  const h = makeHarness(t, fixture, { log: [userEvent('完成加固')], verifyPaused: true, perJob: false });
+  await issueWakePermit(h, fixture);
+
+  // Unknown end reasons do not trigger a wake.
   h.exec.agent.session.log.push({ type: 'turn/end', time: Date.now(), data: { turn: 10, reason: { kind: 'done' } } });
   h.emitIdle();
   await new Promise(r => setTimeout(r, 30));
@@ -731,4 +749,352 @@ test('active permit auto-resumes up to 3 times when a turn ends with reason=bloc
   assert.equal(h.followups.length, 3, 'capped at 3 automatic wakes per permit');
   assert.match(h.followups[0].content[0].text, /自动续跑第 1\/3 轮/);
   assert.match(h.followups[2].content[0].text, /自动续跑第 3\/3 轮/);
+});
+
+const flushIdle = () => new Promise(resolve => setImmediate(resolve));
+const readPermit = fixture => JSON.parse(readFileSync(path.join(fixture.stateDir, 'refusal-permits.json'), 'utf8'))[0];
+function pauseLookup(h) {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  h.planner.beforeStatus = () => {
+    delete h.planner.beforeStatus;
+    entered.resolve();
+    return release.promise;
+  };
+  return { entered: entered.promise, resume: release.resolve };
+}
+function endTurn(h, turn, kind = 'completed') {
+  h.exec.agent.session.log.push({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind } } });
+  h.emitIdle();
+}
+
+test('completed batches open permits, deduplicates idle, cools down and caps independently of blocked across reload', async t => {
+  const fixture = createTempRepo(t, 'permit-completed');
+  const options = { log: [userEvent('完成加固')], verifyPaused: true, perJob: false };
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const h = makeHarness(t, fixture, options);
+  const first = await issueWakePermit(h, fixture);
+  const second = await issueWakePermit(h, fixture, '20261218-035305-blk2');
+  second.context.routing = { required_writes: ['src/b.txt'] };
+  endTurn(h, 1);
+  h.emitIdle();
+  await flushIdle();
+  assert.equal(h.followups.length, 1);
+  const message = h.followups[0].content[0].text;
+  for (const part of [first.job_id, second.job_id, '240 分钟', 'src/b.txt', '验收项', 'codex_review', '未交付文件', '用户本人确认']) {
+    assert.ok(message.includes(part), part);
+  }
+  assert.equal(h.followups[0].source.via, 'codex-conductor-auto-resume');
+  now += 60_000;
+  endTurn(h, 2);
+  await flushIdle();
+  assert.equal(h.followups.length, 1, 'new turn within cooldown');
+  now += 6 * 60_000;
+  endTurn(h, 1);
+  await flushIdle();
+  assert.equal(h.followups.length, 1, 'duplicate turn after cooldown');
+  endTurn(h, 3);
+  await flushIdle();
+  assert.equal(h.followups.length, 2);
+  h.dispose();
+  const reloaded = makeHarness(t, fixture, options);
+  for (const job of h.jobs.values()) reloaded.jobs.set(job.job_id, job);
+  now += 6 * 60_000;
+  endTurn(reloaded, 4);
+  await flushIdle();
+  assert.equal(reloaded.followups.length, 0);
+  endTurn(reloaded, 5, 'blocked');
+  await flushIdle();
+  assert.match(reloaded.followups.at(-1).content[0].text, /自动续跑第 1\/3 轮/);
+});
+
+test('completed suppresses running jobs, pending inputs and superseded turns without spending reminders', async t => {
+  const fixture = createTempRepo(t, 'permit-waiting');
+  const h = makeHarness(t, fixture, { perJob: false });
+  const job = await issueWakePermit(h, fixture);
+  const { agent } = h.exec;
+  const log = agent.session.log;
+  let turn = 0;
+  const suppressed = async (reason, kind) => {
+    endTurn(h, ++turn, kind);
+    await flushIdle();
+    assert.equal(h.followups.length, 0, reason);
+  };
+  for (const kind of ['aborted', 'interrupted']) await suppressed(kind, kind);
+  h.jobs.set('other', { status: 'running', context: { owner: agent.id } });
+  await suppressed('runner');
+  h.jobs.delete('other');
+  h.services.set('jobs', { list: () => [{ owner: agent.id, status: 'running', kind: 'shell' }] });
+  await suppressed('host');
+  h.services.delete('jobs');
+  h.services.set('sessionProjections', { snapshot: () => ({ values: { userQuestions: { active: [{ state: 'continued' }] } } }) });
+  await suppressed('continued question');
+  h.services.delete('sessionProjections');
+  for (const name of ['ask_user_question', 'exit_plan_mode']) {
+    log.push({ type: 'tool/call', data: { name, callId: name } });
+    await suppressed(name);
+  }
+  log.push({ type: 'approval/asked', data: { id: 'permission' } });
+  await suppressed('permission');
+  job.awaiting_user = true;
+  await suppressed('waiting for owner');
+  delete job.awaiting_user;
+  const ledger = path.join(fixture.stateDir, 'accepted-open.json');
+  writeFileSync(ledger, JSON.stringify({ items: [{ session: agent.id, needs_owner: 'spending' }], completions: [] }));
+  await suppressed('owner decision on another job');
+  writeFileSync(ledger, JSON.stringify({ items: [], completions: [] }));
+  const goal = path.join(fixture.stateDir, 'goal-confirmations.json');
+  h.services.set('goals', { get: () => ({ id: 'goal', phase: 'active', activation: 'disarmed' }) });
+  writeFileSync(goal, JSON.stringify({ pending: { [agent.id]: { goal_id: 'goal' } }, confirmations: {} }));
+  await suppressed('goal confirmation');
+  writeFileSync(goal, '{');
+  await suppressed('unreadable current confirmation');
+  writeFileSync(goal, JSON.stringify({ pending: { [agent.id]: { goal_id: 'old-goal' } }, confirmations: {} }));
+  agent.inbox = { nextTurn: [{}] };
+  await suppressed('inbox');
+  agent.inbox.nextTurn = [];
+  endTurn(h, ++turn);
+  log.push({ type: 'turn/start', data: { turn: turn + 1 } });
+  await flushIdle();
+  assert.equal(h.followups.length, 0, 'a newer turn started during runner lookup');
+  log.push({ type: 'approval/asked', data: { id: 'ok' } }, { type: 'approval/decided', data: { id: 'ok' } });
+  endTurn(h, ++turn);
+  log.push({ type: 'session/title', data: { title: '更新标题' } });
+  await flushIdle();
+  assert.equal(h.followups.length, 1);
+  assert.match(h.followups[0].content[0].text, /codex_verify/);
+});
+
+test('completed restores the reminder budget if the host rejects delivery', async t => {
+  const fixture = createTempRepo(t, 'permit-send-failed');
+  const h = makeHarness(t, fixture, { perJob: false });
+  await issueWakePermit(h, fixture);
+  const { agent } = h.exec;
+  const followup = agent.followup;
+  agent.followup = () => { throw Object.assign(new Error('host rejected'), { submitted: false }); };
+  endTurn(h, 1);
+  await flushIdle();
+  assert.equal(readPermit(fixture).completed_reminder, undefined);
+  delete agent.followup;
+  h.emitIdle();
+  await flushIdle();
+  assert.equal(readPermit(fixture).completed_reminder, undefined, 'host method unavailable before submission');
+  agent.followup = followup;
+  h.emitIdle();
+  await flushIdle();
+  assert.equal(h.followups.length, 1);
+});
+
+test('completed preserves count and cooldown when waking the driver throws after inbox insertion', async t => {
+  const fixture = createTempRepo(t, 'permit-uncertain');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const h = makeHarness(t, fixture, { perJob: false });
+  await issueWakePermit(h, fixture);
+  const { agent } = h.exec;
+  const inserted = Promise.withResolvers();
+  agent.inbox = { nextTurn: [] };
+  agent.followup = message => {
+    agent.inbox.nextTurn.push(message);
+    inserted.resolve();
+    throw new Error('wake failed');
+  };
+  endTurn(h, 1);
+  await inserted.promise;
+  await flushIdle();
+  assert.equal(readPermit(fixture).completed_reminder.count, 1);
+  assert.equal(agent.inbox.nextTurn.length, 1);
+  agent.inbox.nextTurn.shift();
+  now += 60_000;
+  endTurn(h, 2);
+  await flushIdle();
+  assert.equal(agent.inbox.nextTurn.length, 0);
+  now += 4 * 60_000;
+  endTurn(h, 3);
+  await flushIdle();
+  assert.equal(agent.inbox.nextTurn.length, 1);
+  agent.inbox.nextTurn.shift();
+  now += 6 * 60_000;
+  endTurn(h, 4);
+  await flushIdle();
+  assert.equal(agent.inbox.nextTurn.length, 0);
+  assert.equal(readPermit(fixture).completed_reminder.count, 2);
+});
+
+test('completed on a new job preserves the automatic stop boundary for an older job', async t => {
+  const fixture = createTempRepo(t, 'permit-stop');
+  const stopped = Date.now() - 5000;
+  const log = [
+    { type: 'turn/end', time: stopped, data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    userEvent('处理新的任务', stopped + 1000),
+  ];
+  const h = makeHarness(t, fixture, { perJob: false, log });
+  const job = await issueWakePermit(h, fixture);
+  endTurn(h, 1);
+  await flushIdle();
+  assert.equal(h.followups.length, 1);
+  log.push({ type: 'user/message', data: h.followups[0], time: Date.now() });
+  const tracker = createHistoryTracker({ threshold: () => 0 });
+  assert.equal(tracker.observe(h.exec.agent).lastUserStopAt, stopped);
+  assert.equal(tracker.allowsAutomatic(h.exec.agent, stopped - 1), false);
+  assert.equal(tracker.allowsAutomatic(h.exec.agent, job.started_at * 1000), true);
+});
+
+test('completed rechecks the owner ledger and decision focus after async lookup until a human replies', async t => {
+  const fixture = createTempRepo(t, 'permit-focus');
+  const h = makeHarness(t, fixture, { perJob: false, extraConfig: { plannerAnswers: false, acceptOpenEvidence: 'off' } });
+  await issueWakePermit(h, fixture);
+  const { agent } = h.exec;
+  const ledger = path.join(fixture.stateDir, 'accepted-open.json');
+  const lookup = pauseLookup(h);
+  endTurn(h, 1);
+  await lookup.entered;
+  writeFileSync(ledger, JSON.stringify({ items: [{ session: agent.id, needs_owner: 'spending' }], completions: [] }));
+  lookup.resume();
+  await flushIdle();
+  assert.equal(h.followups.length, 0);
+  assert.equal(readPermit(fixture).completed_reminder, undefined);
+  writeFileSync(ledger, JSON.stringify({ items: [], completions: [] }));
+
+  const pending = pauseLookup(h);
+  endTurn(h, 2);
+  await pending.entered;
+  const job_id = 'J2';
+  h.jobs.set(job_id, { job_id, status: 'completed', started_at: Date.now() / 1000 - 1, finished_at: Date.now() / 1000,
+    context: { owner: agent.id, write: false, acceptance: ['核对清单'] },
+    structured: { summary: '未完成', files_changed: [], deviations: [], unresolved: [], blockers: [],
+      criteria: [{ criterion: '核对清单', status: 'not_met', evidence: '缺一条' }] } });
+  await assert.rejects(h.run('codex_review', { job_id, status: 'accepted_deviations',
+    criteria: [{ index: 1, status: 'not_met', evidence: '缺一条' }] }), /尚未收到作业结束后的用户确认/);
+  pending.resume();
+  await flushIdle();
+  assert.equal(h.followups.length, 0);
+  const auto = userEvent('自动续接');
+  auto.data.source.via = 'codex-conductor-auto-resume';
+  agent.session.log.push(auto);
+  endTurn(h, 3);
+  await flushIdle();
+  assert.equal(readPermit(fixture).completed_reminder, undefined);
+  agent.session.log.push(userEvent('继续核对', Date.now()));
+  endTurn(h, 4);
+  await flushIdle();
+  assert.equal(h.followups.length, 1);
+});
+
+test('completed yields to native goal rounds and live tree work but ignores global and unrelated jobs', async t => {
+  const fixture = createTempRepo(t, 'permit-tree');
+  const h = makeHarness(t, fixture, { perJob: false });
+  await issueWakePermit(h, fixture);
+  const { agent } = h.exec;
+  agent.inbox = { nextTurn: [], nextStep: [] };
+  const goal = { phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 3 };
+  h.services.set('goals', { get: () => goal });
+  const child = { id: 'child', status: 'idle', session: { header: { origin: 'subagent', parentSession: agent.id } } };
+  const other = { id: 'elsewhere', status: 'running' };
+  const agents = new Map([[agent.id, agent], [child.id, child], [other.id, other]]);
+  agents.list = () => [...agents.values()];
+  h.services.set('agents', agents);
+  const tree = { rootOf: member => member === child ? agent : member, waitForTreeWork: async () => false };
+  h.services.set('subagents', tree);
+  const jobs = [{ status: 'running' }, { owner: other.id, status: 'pending' }];
+  h.services.set('jobs', { list: () => jobs });
+  const suppressed = async turn => {
+    endTurn(h, turn);
+    await flushIdle();
+    assert.equal(h.followups.length, 0);
+    assert.equal(readPermit(fixture).completed_reminder, undefined);
+  };
+  await suppressed(1);
+  goal.activation = 'disarmed';
+  goal.roundsStarted = 3;
+  await suppressed(2);
+  goal.phase = 'completed';
+  child.status = 'running';
+  await suppressed(3);
+  child.status = 'idle';
+  tree.waitForTreeWork = async () => true;
+  await suppressed(4);
+  tree.waitForTreeWork = async () => false;
+  jobs.push({ owner: agent.id, status: 'running' });
+  await suppressed(5);
+  jobs.pop();
+  endTurn(h, 6);
+  await flushIdle();
+  assert.equal(h.followups.length, 1);
+});
+
+test('completed leaves expiry to the sweep if time crosses the deadline inside permit verification', async t => {
+  const fixture = createTempRepo(t, 'permit-edge');
+  const h = makeHarness(t, fixture, { perJob: false });
+  const job = await issueWakePermit(h, fixture);
+  const deadline = job.refusal_permit.issued_ms + 4 * 3600_000;
+  let now = deadline - 1;
+  t.mock.method(Date, 'now', () => now);
+  const lookup = pauseLookup(h);
+  endTurn(h, 1);
+  await lookup.entered;
+  const snapshot = job.refusal_permit.snapshot;
+  // 快照比对发生在 due 已通过、syncPermitFromSource 再读时钟之前。
+  Object.defineProperty(job.refusal_permit, 'snapshot', { get() { now = deadline; return snapshot; } });
+  lookup.resume();
+  await flushIdle();
+  assert.equal(now, deadline);
+  assert.equal(h.followups.length, 0);
+  assert.equal(readPermit(fixture).revoked, undefined);
+  assert.equal(readPermit(fixture).completed_reminder, undefined);
+  h.sweepPermits();
+  await flushIdle();
+  assert.equal(readPermit(fixture).revoked, 'expired');
+  assert.equal(h.followups.length, 1);
+  assert.match(h.followups[0].content[0].text, /临时许可已到期.*偏差/);
+});
+
+test('completed gives direct handoffs their own deviation guidance and omits empty acceptance', async t => {
+  const fixture = createTempRepo(t, 'permit-direct');
+  const h = makeHarness(t, fixture, { perJob: false });
+  for (const kind of ['stalled', 'rework_exhausted']) {
+    const job = await issueWakePermit(h, fixture, kind);
+    job.status = job.execution_status = 'completed';
+    delete job.error_kind;
+    job.direct_rework_eligible = true;
+    job.context.acceptance = kind === 'stalled' ? [] : undefined;
+    Object.assign(job.refusal_permit, { kind, verification_id: 'V1', snapshot: permitSnapshot(job) });
+  }
+  endTurn(h, 1);
+  await flushIdle();
+  assert.equal(h.followups.length, 1);
+  const message = h.followups[0].content[0].text;
+  assert.match(message, /返工满额单 rework_exhausted/);
+  assert.match(message, /卡住单 stalled/);
+  assert.match(message, /owner_only/);
+  assert.doesNotMatch(message, /验收项|用户本人确认|原拒答单/);
+});
+
+test('completed refreshes closed reviews and leaves revoked and expired permits to their own settlement paths', async t => {
+  const fixture = createTempRepo(t, 'permit-expiry');
+  const h = makeHarness(t, fixture, { perJob: false });
+  const file = path.join(fixture.stateDir, 'refusal-permits.json');
+  const read = () => JSON.parse(readFileSync(file, 'utf8'));
+  const closed = await issueWakePermit(h, fixture);
+  const reviewed = await issueWakePermit(h, fixture, 'reviewed');
+  const revoked = await issueWakePermit(h, fixture, 'revoked');
+  const expired = await issueWakePermit(h, fixture, 'expired');
+  closed.verification_status = 'report_accepted';
+  reviewed.review_status = 'verified';
+  expired.refusal_permit.issued_ms -= 4 * 3600_000;
+  const entries = read();
+  entries.find(p => p.job_id === expired.job_id).issued_ms = expired.refusal_permit.issued_ms;
+  entries.find(p => p.job_id === revoked.job_id).revoked = 'owner_only';
+  writeFileSync(file, JSON.stringify(entries));
+  endTurn(h, 1);
+  await flushIdle();
+  assert.equal(h.followups.length, 0);
+  const reasons = () => Object.fromEntries(read().map(p => [p.job_id, p.revoked]));
+  assert.deepEqual(reasons(), { [closed.job_id]: 'closed', reviewed: 'closed', revoked: 'owner_only', expired: undefined });
+  h.sweepPermits();
+  await flushIdle();
+  assert.equal(reasons().expired, 'expired');
+  assert.equal(h.followups.length, 1);
+  assert.match(h.followups[0].content[0].text, /expired 临时许可已到期.*偏差/);
 });

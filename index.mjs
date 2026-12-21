@@ -27,7 +27,7 @@ const {
   repeatedOutcome, writeContradictions, withoutVerificationProduct, continuationSubmission, plannerFallbackDecision,
 } = await import(new URL(`./workflow.mjs${reloadQuery}`, import.meta.url));
 const { runtimeIdentity, loadedRecord, pidReused, registerRuntimeTool, queryWithTimeout, QUERY_TIMEOUT_MS } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
-const { registerResumeRequests, registerAutoWake, createRestartQueueGuard, sendSessionMessage, plannerOwnerEvent } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
+const { registerResumeRequests, registerAutoWake, createRestartQueueGuard, sendSessionMessage, automaticGoalBlock, plannerOwnerEvent } = await import(new URL(`./resume.mjs${reloadQuery}`, import.meta.url));
 const { geminiWrite } = await import(new URL(`./gemini.mjs${reloadQuery}`, import.meta.url));
 const {
   ENGINE_PARAMETER, checkEngine, engineGuidance, defaultEngineLine, jobEngine, runEngine, verifyEngine,
@@ -1801,7 +1801,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     return true;
   }
-  function syncPermitFromSource(source, localHint) {
+  function syncPermitFromSource(source, localHint, { revokeExpired = true } = {}) {
     const id = source?.job_id;
     if (!permitFile || !id) return undefined;
     if (CLOSED.includes(source.verification_status)) {
@@ -1829,6 +1829,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return undefined;
     }
     if (Date.now() >= runnerPermit.issued_ms + permitLifetime) {
+      if (!revokeExpired) return undefined;
       verifiedPermits.delete(id);
       if (readPermits().some(item => item.job_id === id && !item.revoked)) revokePermit(id, 'expired');
       return undefined;
@@ -17539,16 +17540,136 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   // 每张临时许可最多自动续跑 3 轮，且严格排除已交接、用户主动停止、本单已暂缓或队列已有待处理消息的会话。
   const PERMIT_BLOCKED_MAX_WAKES = 3;
   const permitBlockedWakes = store.permitBlockedWakes ??= new Map();
-  function continueBlockedPermit(agent) {
-    if (disposed || !agent?.id || aliases.successor(agent.id) || summarizing.has(agent.id)) return;
+  const PERMIT_COMPLETED_MAX_WAKES = 2;
+  const PERMIT_COMPLETED_COOLDOWN = 5 * 60_000;
+  const turnBoundary = event => event?.type === 'turn/end' || event?.type === 'turn/start';
+  function waitingForPermitInput(agent, endIndex) {
+    const { session, id } = agent;
+    const questions = ctx.get?.('sessionProjections')?.snapshot?.(session, ['userQuestions'])?.values?.userQuestions;
+    if (questions?.active?.length || ctx.get?.('userQuestions')?.continued?.(agent)?.length) return true;
+    const focus = decisionFocus.get(id);
+    if (focus && !session.log.slice(focus.from).some(humanReply)) return true;
+    const goal = ctx.get?.('goals')?.get?.(agent);
+    if (automaticGoalBlock(goal)) return true;
+    if (goal?.phase === 'active' && goal.id) {
+      try {
+        const confirmations = JSON.parse(readFileSync(path.join(stateDirectory, 'goal-confirmations.json'), 'utf8'));
+        if (confirmations.pending?.[id]?.goal_id === goal.id) return true;
+      } catch (error) {
+        if (error.code !== 'ENOENT') {
+          ctx.logger?.warn?.(`[codex-conductor] 目标确认记录不可读，跳过本次催交：${errorText(error)}`);
+          return true;
+        }
+      }
+    }
+    const ledger = readLedger();
+    if (!ledger || ledger.items.some(item => item.needs_owner && owns(id, item.session))) return true;
+    // 权限审批和计划审核在宿主日志里分别按审批 ID、工具调用 ID 配对。
+    const decisions = new Set();
+    const results = new Set();
+    for (let i = endIndex - 1; i >= 0; i--) {
+      const { type, data } = session.log[i];
+      if (type === 'turn/start' || type === 'turn/end') break;
+      if (type === 'approval/decided') decisions.add(data.id);
+      if (type === 'approval/asked' && !decisions.has(data.id)) return true;
+      if (type === 'tool/result') results.add(data.message?.toolCallId);
+      if (type === 'tool/call' && ['ask_user_question', 'exit_plan_mode'].includes(data.name) && !results.has(data.callId)) return true;
+    }
+    return false;
+  }
+  async function remindCompletedPermits(agent, endIndex, end) {
+    const owner = agent.id;
+    const turn = end.data.turn ?? endIndex;
+    const subagents = ctx.get?.('subagents');
+    const treeBusy = () => ctx.get?.('agents')?.list?.().some(member => member !== agent && member.status === 'running' &&
+      (subagents?.rootOf ? subagents.rootOf(member) === agent : member.session?.header?.parentSession === owner));
+    const available = () => permitOwnerEligible(agent, owner) && agent.status === 'idle' && !aliases.successor(owner) &&
+      agent.session.log.findLast(turnBoundary) === end &&
+      !agent.inbox?.hasPending && !agent.inbox?.nextTurn?.length && !agent.inbox?.nextStep?.length &&
+      !ctx.get?.('jobs')?.list?.(owner)?.some(job => job.owner === owner && ['running', 'stopping', 'queued', 'pending'].includes(job.status)) &&
+      !treeBusy() && !waitingForPermitInput(agent, endIndex);
+    const due = item => {
+      const prev = item.completed_reminder;
+      const now = Date.now();
+      return item.owner === owner && validJobId(item.job_id) && !item.revoked && item.kind !== 'gemini_write' &&
+        Number.isSafeInteger(item.issued_ms) && item.issued_ms <= now && now < item.issued_ms + permitLifetime &&
+        (end.time == null || end.time >= item.issued_ms) && (!prev || (prev.count < PERMIT_COMPLETED_MAX_WAKES &&
+          prev.turn !== turn && now - prev.at >= PERMIT_COMPLETED_COOLDOWN));
+    };
+    const candidates = readPermits().filter(due);
+    if (!candidates.length || !available()) return;
+    // 宿主还会等待正在创建和外部运行的子代理。若观察到工作，留给子任务回执唤醒。
+    if (await subagents?.waitForTreeWork?.(agent) || disposed) return;
+    const reminders = new Map();
+    for (const item of candidates) {
+      const source = await conductor.waitJob(item.job_id, 0, lifetime.signal);
+      if (disposed || unknownState(source) || source.job_id !== item.job_id || source.context?.owner !== owner) return;
+      if (CLOSED.includes(source.verification_status) || CLOSED.includes(source.review_status)) {
+        revokePermit(item.job_id, 'closed');
+        continue;
+      }
+      // 到期只交给 expirePermits 处理，避免提前撤销吞掉偏差通知。
+      if (!due(item) || source.refusal_permit?.issued_ms !== item.issued_ms ||
+          !['unreviewed', 'needs_changes'].includes(source.verification_status)) continue;
+      const permit = syncPermitFromSource(source, undefined, { revokeExpired: false });
+      if (!permit || !permitSession(agent, permit)) continue;
+      if (source.awaiting_user || (await ownerQuestions(source, owner, lifetime.signal)).length) return;
+      const minutesLeft = Math.ceil((permit.issued_ms + permitLifetime - Date.now()) / 60_000);
+      const files = permit.report ? [permit.report] : source.context.routing?.required_writes;
+      const hint = files?.length ? `交付路径 ${JSON.stringify(files)}`
+        : permit.acceptance?.length ? `验收项 ${JSON.stringify(permit.acceptance)}` : '';
+      const label = directPermit(permit.kind) ? permitLabel(permit) : '原拒答单';
+      reminders.set(item.job_id, { permit, line: `${label} ${item.job_id} 尚未结案，临时许可剩余 ${minutesLeft} 分钟。${hint.slice(0, 360)}` });
+    }
+    if (!reminders.size) return;
+    const running = await conductor.list({ owner, also_owners: aliases.predecessors(owner), status: 'running', limit: 1 }, lifetime.signal);
+    if (running.status !== 'completed' || running.total !== 0 || running.eof === false) return;
+    const batch = [...reminders.values()];
+    const message = batch.map(item => item.line).join('\n') +
+      '\n请立即核对原任务书，在原授权范围内补齐交付，' +
+      (cfg.verifyPaused ? '逐项列出验收依据并调用 codex_review 提交原单结案。' : '先调用 codex_verify 核验原单，仍需结案时调用 codex_review。') +
+      (batch.some(({ permit }) => !directPermit(permit.kind))
+        ? '\n原拒答单若确实无法完成，请先向用户列明未交付文件、未满足项及原因，征得用户本人确认后才能按偏差结案。' : '') +
+      (batch.some(({ permit }) => directPermit(permit.kind))
+        ? '\n返工满额单和卡住单按原许可规则处理偏差。涉及所有者专属决定时标记 owner_only，交还用户决定。' : '');
+    // 在实际投递前复查同一轮和许可，在同一把锁下为整批提醒计次，避免重复 idle 或重载多发。
+    let reserved = false;
+    const canNotify = () => {
+      if (!available() || batch.some(({ permit }) => !permitSession(agent, permit))) return false;
+      return withStateLock(permitFile, () => {
+        const entries = readPermits();
+        for (const [id, reminder] of reminders) {
+          const item = entries.find(entry => entry.job_id === id);
+          if (item?.issued_ms !== reminder.permit.issued_ms || !due(item)) return false;
+          reminder.previous = item.completed_reminder;
+          item.completed_reminder = { count: (item.completed_reminder?.count ?? 0) + 1, turn, at: Date.now() };
+        }
+        writeJsonAtomic(permitFile, entries);
+        reserved = true;
+        return true;
+      });
+    };
+    const result = await sendSessionMessage(ctx, owner, message, { queue: false, autoPrompt: true, signal: lifetime.signal, canNotify });
+    if (reserved && result.delivery_state === 'not_submitted') {
+      for (const [id, { permit, previous }] of reminders) {
+        updatePermit(id, item => item?.issued_ms === permit.issued_ms && item.completed_reminder?.turn === turn
+          ? { ...item, completed_reminder: previous } : item);
+      }
+    }
+    if (result.reason === 'error') throw new Error(result.error);
+  }
+  async function continuePermit(agent) {
+    if (!permitFile || disposed || !agent?.id || aliases.successor(agent.id) || summarizing.has(agent.id)) return;
     if ((agent.inbox?.nextTurn?.length ?? 0) > 0 || (agent.inbox?.nextStep?.length ?? 0) > 0) return;
-    const permits = activePermits(agent);
-    if (!permits.length) return;
     const log = agent.session?.log;
     if (!Array.isArray(log) || !log.length) return;
-    const lastTurnIdx = log.findLastIndex(e => e?.type === 'turn/end' || e?.type === 'turn/start');
+    const lastTurnIdx = log.findLastIndex(turnBoundary);
     const lastEnd = lastTurnIdx >= 0 ? log[lastTurnIdx] : undefined;
-    if (lastEnd?.type !== 'turn/end' || lastEnd.data?.reason?.kind !== 'blocked') return;
+    if (lastEnd?.type !== 'turn/end') return;
+    if (lastEnd.data?.reason?.kind === 'completed') return remindCompletedPermits(agent, lastTurnIdx, lastEnd);
+    if (lastEnd.data?.reason?.kind !== 'blocked') return;
+    const permits = activePermits(agent);
+    if (!permits.length) return;
     const turn = lastEnd.data?.turn ?? lastTurnIdx;
     const permit = permits.find(p => automaticJobAllowed(agent, {
       job_id: p.job_id,
@@ -17578,7 +17699,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 超时后仍在跑的交接摘要回合结束了：放开这个会话的工具。
     if (summarizing.get(agent?.id)?.expired) summarizing.delete(agent.id);
     wakeAfterPlainDerive(agent);
-    try { continueBlockedPermit(agent); } catch {}
+    void continuePermit(agent).catch(error => ctx.logger?.warn?.(`[codex-conductor] 临时许可提醒失败：${errorText(error)}`));
     try { void autoHandover.observe(agent, history.observe(agent)).catch(() => {}); } catch {}
   });
   // 一跑几个小时不结束的回合等不到空闲：到了该自动交接的时候，在下一个模型步骤之前结束回合（宿主记为 blocked），
