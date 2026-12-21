@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { realPathKey } from './worktree.mjs';
-import { pendingCloseout, closeoutDeferral, speculativeBase, SPECULATIVE_DEPTH } from './closeout.mjs';
+import { pendingCloseout, closeoutDeferral, speculativeBase, SPECULATIVE_DEPTH, prepareReview, downstreamAdvice } from './closeout.mjs';
 
 const localAppData = mkdtempSync(path.join(tmpdir(), 'conductor-closeout-rework-test-'));
 after(() => {
@@ -32,7 +32,7 @@ function cleanReport(overrides = {}) {
   };
 }
 
-function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses = {} } = {}) {
+function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses = {}, agent } = {}) {
   const tools = {};
   const handlers = {};
   const connectionHooks = {};
@@ -96,7 +96,7 @@ function makeHarness({ config = {}, sessionJobs = [], runningJobs = [], statuses
           on(event, fn) { connectionHooks[event] = fn; },
         });
       },
-      get() { return undefined; },
+      get(key) { if (key === 'agents' && agent) return { get: id => id === agent.id ? agent : undefined }; },
     }, {
       workspaces: ['/work'],
       allowHostAccess: true,
@@ -177,9 +177,10 @@ function makeReworkFixtures() {
   return { now, orig, rework, verify };
 }
 
-function ownerCloseout({ historical = false } = {}) {
+function ownerCloseout({ historical = false, guarded = false } = {}) {
   const stateDir = mkdtempSync(path.join(localAppData, 'defer-'));
   writeFileSync(path.join(stateDir, 'closeout-since.json'), '{"since":100}');
+  if (guarded) writeFileSync(path.join(stateDir, 'refusal-permits-since.json'), '{"since":100}');
   const { orig } = makeReworkFixtures();
   const jobs = ['J1', 'J2'].map((job_id, i) => ({
     ...orig, job_id, thread_id: job_id, started_at: 120 + i, finished_at: 125 + i,
@@ -205,7 +206,8 @@ function ownerCloseout({ historical = false } = {}) {
     log.at(-1).time = Date.parse('2026-12-15T19:37:34.317Z');
     addReply('继续新任务');
   }
-  const load = () => makeHarness({ config: { stateDir, plannerAnswers: true, ownerDecisions: 'planner' },
+  const load = () => makeHarness({ agent: guarded ? current.agent : undefined,
+    config: { stateDir, plannerAnswers: true, ownerDecisions: 'planner', ...(guarded && { plannerFallback: 'guarded' }) },
     sessionJobs: jobs, statuses: Object.fromEntries(jobs.map(job => [job.job_id, job])) });
   const h = load();
   const submit = async (text, { peer = h.browserPeer, body = text, whileQueued } = {}) => {
@@ -229,8 +231,123 @@ function ownerCloseout({ historical = false } = {}) {
   const status = async (id, plugin = h) => plugin.tools.codex_status.execute({ job_id: id }, current);
   const goal = (plugin = h) => plugin.handlers['tools/execute']({ ...current, name: 'update_goal', arguments: { action: 'complete' } },
     () => assert.fail('deferred jobs still block completion'));
-  return { stateDir, jobs, run, status, goal, addReply, submit, load, agent: current.agent };
+  const review = args => h.tools.codex_review.execute(args, current);
+  return { stateDir, jobs, run, status, goal, addReply, submit, load, agent: current.agent, review };
 }
+
+function refusedCloseout() {
+  const fixture = ownerCloseout({ guarded: true });
+  const [job, other] = fixture.jobs;
+  other.verification_status = 'verified';
+  Object.assign(job, { status: 'failed', execution_status: 'failed', report_status: 'missing', files_changed_total: 0,
+    engine: 'gemini', error_kind: 'model_refused', direct_refusal_eligible: true });
+  delete job.structured;
+  job.context.acceptance = ['交付文档', '核对内容', '校对格式', '检查链接'];
+  job.verification.criteria = job.context.acceptance.map((_, i) => ({ index: i + 1, status: 'blocked', evidence: '未交付' }));
+  return fixture;
+}
+
+function assertRefusedOptions(message) {
+  assert.match(message, /ask_user_question.*放弃结案 \/ 暂缓.*\[owner_only\]/);
+  assert.doesNotMatch(message, /返工/);
+  assert.match(message, /J1 .*model_refused.*不可.*codex_continue.*重构任务书.*另派新单/);
+  assert.match(message, /本人.*确认.*codex_review.*accepted_deviations/);
+  assert.match(message, /直接回复.*先不管旧账/);
+}
+
+test('stopped refusal stays blocked after an authenticated rework reply and keeps the revoked permit', async () => {
+  const { run, submit, status, stateDir, agent, review } = refusedCloseout();
+  const file = path.join(stateDir, 'refusal-permits.json');
+  const revoked = [{ job_id: 'J1', owner: SESSION, revoked: 'stopped' }];
+  writeFileSync(file, JSON.stringify(revoked));
+  agent.session.log.push({ type: 'turn/end', time: Date.now(), data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+  await assert.rejects(run(), error => {
+    assertRefusedOptions(error.message);
+    assert.match(error.message, /J1 .*未能转交 DeepSeek.*原会话已停止/);
+    return true;
+  });
+  await submit('返工');
+  await assert.rejects(review({ job_id: 'J1', status: 'accepted_deviations', criteria: [] }), /原会话用户本人确认/);
+  await assert.rejects(run(), error => {
+    assertRefusedOptions(error.message);
+    assert.match(error.message, /原会话已停止|原临时许可已撤销/);
+    return true;
+  });
+  assert.equal((await status('J1')).verification_status, 'needs_changes');
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), revoked);
+});
+
+test('expired refusal shows the permit expiry and only actionable owner options', async () => {
+  const { jobs, run } = refusedCloseout();
+  jobs[0].refusal_permit = { job_id: 'J1', owner: SESSION, session: SESSION, issued_ms: Date.now() - 5 * 3600_000 };
+  await assert.rejects(run(), error => {
+    assertRefusedOptions(error.message);
+    assert.match(error.message, /J1 .*临时许可已到期/);
+    return true;
+  });
+});
+
+test('mixed owner closeout restricts rework to the job with an unanswered owner question', async () => {
+  const { jobs, run } = refusedCloseout();
+  jobs[0].direct_refusal_eligible = false;
+  jobs[1].verification_status = 'needs_changes';
+  await assert.rejects(run(), error => {
+    assert.match(error.message, /ask_user_question.*仅.*普通任务.*返工/);
+    const refused = error.message.split('\n').find(line => line.startsWith('- J1 '));
+    assert.match(refused, /model_refused.*不可.*codex_continue.*放弃结案 \/ 暂缓.*重构任务书/);
+    assert.match(refused, /不满足直接交付资格/);
+    assert.doesNotMatch(refused, /返工/);
+    assert.match(error.message, /- J2 .*待.*用户.*放弃结案 \/ 返工 \/ 暂缓/);
+    return true;
+  });
+});
+
+test('regular closeout excludes refusals from both productless guidance and needs_changes rework', async () => {
+  const { jobs, run } = refusedCloseout();
+  jobs[1].verification_status = 'needs_changes';
+  jobs[1].files_changed = [{ path: 'docs/guide.md', change: 'modified' }];
+  for (const count of [0, 1]) {
+    jobs[0].files_changed_total = count;
+    await assert.rejects(run(), error => {
+      assert.match(error.message, /J1.*model_refused.*不可.*codex_continue/);
+      assert.doesNotMatch(error.message, /任务 J1：.*提交 answers|最新轮次：[^；]*J1/);
+      assert.match(error.message, /最新轮次：J2；用 codex_continue/);
+      return true;
+    });
+  }
+});
+
+test('review rejects unresolved questions on a partial refusal without recommending continuation', async () => {
+  const { jobs, addReply, review, status, load } = ownerCloseout();
+  const [job] = jobs;
+  Object.assign(job, { status: 'failed', execution_status: 'failed', error_kind: 'model_refused', refusal_scope: 'partial' });
+  addReply('确认接受 J1 原拒答。接受第1条未满足');
+  const args = { job_id: 'J1', status: 'accepted_deviations',
+    criteria: [{ index: 1, status: 'blocked', evidence: '未交付', accepted: '用户已确认' }] };
+  await assert.rejects(review(args), error => {
+    assert.match(error.message, /model_refused.*不可调用 codex_continue.*阻塞 q/);
+    assert.doesNotMatch(error.message, /提交 answers/);
+    return true;
+  });
+  const source = { ...job, evidenceLevel: 'independent', openLevel: 'relaxed', verifyPaused: true,
+    context: { ...job.context, must_verify: [1] } };
+  for (const mark of ['blocked', 'met']) {
+    const { problems } = prepareReview({ ...args, criteria: [{ ...args.criteria[0], status: mark }] }, source);
+    assert.match(problems.join('\n'), /没有独立依据|需要依据/);
+    assert.doesNotMatch(problems.join('\n'), /codex_continue|返工/);
+  }
+  jobs[1].context.verification_of = 'J1';
+  jobs[1].structured = cleanReport();
+  const receipt = await status('J2', load());
+  assert.match(receipt.next, /待决定的阻塞：q。.*model_refused/);
+  assert.doesNotMatch(receipt.next, /对原单用 codex_continue/);
+});
+
+test('downstream advice keeps dependencies visible when the latest rework round refused', () => {
+  const advice = downstreamAdvice('J1', [{ job_id: 'B' }], [], { reworkId: 'J2', refused: true });
+  assert.match(advice, /B（已结束）.*J2.*model_refused.*不可调用 codex_continue.*upstream:J1/);
+  assert.doesNotMatch(advice, /先用 codex_continue/);
+});
 
 test('owner closeout includes failed jobs with missing reports and marks deferred refusals before goal delivery checks', async () => {
   const { run, submit, jobs, goal, status } = ownerCloseout();
@@ -240,11 +357,16 @@ test('owner closeout includes failed jobs with missing reports and marks deferre
     delete job.structured;
     job.verification.criteria = [{ index: 1, status: 'blocked', evidence: '未交付' }];
   }
-  await assert.rejects(run(), /ask_user_question.*放弃结案.*返工.*暂缓/s);
+  await assert.rejects(run(), error => {
+    assertRefusedOptions(error.message);
+    return true;
+  });
   await submit('暂缓，先不做，也别让它们管到');
   assert.equal((await run()).job_id, 'NEXT-1');
   // J2 是没有待用户回答问题的失败单，已转交 DeepSeek（这里 Codex 单转交不成、按偏差结案），只有拒答单 J1 留给用户暂缓。
-  assert.match((await goal()).error.message, /已暂缓：J1。/);
+  const message = (await goal()).error.message;
+  assert.match(message, /已暂缓：J1。/);
+  assert.doesNotMatch(message, /请先返工/);
   assert.equal((await status('J1')).verification_status, 'needs_changes');
 });
 
@@ -299,7 +421,7 @@ test('owner closeout suppresses only the deferred job notices on automatic and h
 test('owner closeout asks once for abandonment, rework or deferral and lists every productless job', async () => {
   const { run } = ownerCloseout();
   await assert.rejects(run(), error => {
-    assert.match(error.message, /ask_user_question/);
+    assert.match(error.message, /ask_user_question.*放弃结案 \/ 返工 \/ 暂缓/);
     for (const phrase of ['J1', 'J2', '放弃结案', '返工', '暂缓', '不要换入口']) assert.ok(error.message.includes(phrase), phrase);
     assert.doesNotMatch(error.message, /codex_review \{/);
     return true;
