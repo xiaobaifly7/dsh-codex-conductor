@@ -500,7 +500,7 @@ export function prepareReview(args, source, userReply = '') {
   const capped = source.noVerification && source.verifyLimit?.length;
   for (const { index } of missingMeasured) {
     if (source.verifyPaused) {
-      problems.push(`执行报告未确认必验第 ${index} 条已满足，不能记 met。请按实际缺口记录或返工。`);
+      problems.push(`执行报告未确认必验第 ${index} 条已满足，不能记 met。请按实际缺口记录${source.error_kind === 'model_refused' ? '' : '或返工'}。`);
       continue;
     }
     problems.push(`验收第 ${index} 条（must_verify）记 met 缺少独立实测依据。` + (capped
@@ -542,7 +542,7 @@ export function prepareReview(args, source, userReply = '') {
       problems.push(running + `Codex ${where}为 ${original ?? c.status}，accepted_deviations 接受它未满足需要依据（规划端判断不算）：` +
         // codex_verify refuses a blocked job with nothing to verify, so do not offer it there.
         (source.verifyPaused || source.noVerification ? '' : `① ${deferralPath([source.job_id])}，核验看过这一条后再记；`) +
-        (strict ? '' : `② codex_continue ${source.job_id} 再试一次这一条；`) +
+        (strict || source.error_kind === 'model_refused' ? '' : `② codex_continue ${source.job_id} 再试一次这一条；`) +
         `③ 作业结束后用户的确认；④ 改记 needs_changes。${c.row ? '报告行' : '验收项'}「${clip(flag?.criterion ?? label(acceptance?.[c.index - 1]))}」`);
     }
   }
@@ -584,7 +584,7 @@ function flaggedMet(review, source, level, decisions) {
     if (source?.support?.[key]?.length || decisions.get(key) === 'met') return [];
     return [`Codex ${where}为 ${status}，${review.status} 记成 met 但没有独立依据（规划端自己写的证据不算）。` +
       (source.verifyPaused || source.noVerification ? '' : `① ${deferralPath([job])}（核验会单列这一条），核验判 met 后再记；`) +
-      `② codex_continue ${job} 返工这一条；` +
+      (source.error_kind === 'model_refused' ? '' : `② codex_continue ${job} 返工这一条；`) +
       `③ 这一条保留 ${status}：记 accepted_deviations 并写 accepted 说明为什么接受未满足，或记 needs_changes`];
   });
 }
@@ -960,12 +960,14 @@ export function downstreamOf(jobs, id) {
 }
 // 上游核验判 not_met 或记 needs_changes 时，回执列出建立在它上面的任务。
 const listed = (rows) => rows.map(job => `${job.job_id}（${job.execution_status === 'running' ? '运行中' : '已结束'}）`).join('、');
-export function downstreamAdvice(id, rows, concurrent = [], { verifyPaused = false, reworkId = id } = {}) {
+export function downstreamAdvice(id, rows, concurrent = [], { verifyPaused = false, reworkId = id, refused = false } = {}) {
   if (!rows.length && !concurrent.length) return '';
   const target = reworkId || id;
   const targetLabel = target === id ? id : `${target}（${id} 的最新轮次）`;
-  return (rows.length ? `建立在 ${id} 之上（派出时 ${id} 还没验收）的任务：${listed(rows)}。` : '') +
-    (concurrent.length ? `${id} 还没验收时派出（不分目录）、可能读过它产物的任务：${listed(concurrent)}。` : '') +
+  const affected = (rows.length ? `建立在 ${id} 之上（派出时 ${id} 还没验收）的任务：${listed(rows)}。` : '') +
+    (concurrent.length ? `${id} 还没验收时派出（不分目录）、可能读过它产物的任务：${listed(concurrent)}。` : '');
+  if (refused) return affected + `${targetLabel}：${REFUSED_TERMINAL}${REFUSED_REDO}请复核下游影响，确认无影响时在对应 codex_review notes 写「upstream:${id}: 理由」。`;
+  return affected +
     `先用 codex_continue 返工 ${targetLabel}；` +
     (verifyPaused ? '核验已暂停，受影响的任务先保留缺口并返工，'
       : `${target} 返工并通过核验后，这些任务要重新 codex_verify 并记 codex_review，`) +
@@ -975,14 +977,18 @@ export function downstreamAdvice(id, rows, concurrent = [], { verifyPaused = fal
 const resolveBlockers = '按该单回执处理阻塞：需要用户回答的先问用户，再用 codex_continue 提交 answers 或 resolution；不可逆、对外、花钱、凭据类决定留给所有者。';
 export const NO_PRODUCT_NEXT = `本单无可核验产出，不要 codex_verify，也不要 verify_previous；${resolveBlockers}`;
 export const NO_PRODUCT_CLOSEOUT = '仅当决定不再继续这单（放弃、或用户决定不做）时，用下面模板记 needs_changes 或 accepted_deviations。';
+export const REFUSED_TERMINAL = '模型拒答终态（model_refused），不可调用 codex_continue 续接或原样重派。';
+export const REFUSED_REDO = '如需重做，须先结案或暂缓旧单，再重构任务书另派新单。';
 
 // resume=false when the engine is locked to Gemini: a codex_run with resume is then always refused.
-export function closeoutRefusal(tool, { unreviewed, needsChanges, stale = [] }, { resume = true, withoutProduct = [], verifyPaused = false } = {}) {
+export function closeoutRefusal(tool, { unreviewed, needsChanges, stale = [] }, { resume = true, withoutProduct = [], refused = [], verifyPaused = false } = {}) {
   if (!unreviewed.length && !needsChanges.length && !stale.length) return '';
-  const blocked = [...new Set([...unreviewed, ...needsChanges])].filter(id => withoutProduct.includes(id));
-  unreviewed = unreviewed.filter(id => !blocked.includes(id));
-  needsChanges = needsChanges.filter(id => !blocked.includes(id));
-  return blocked.map(id => `任务 ${id}：${verifyPaused ? resolveBlockers : NO_PRODUCT_NEXT}\n`).join('') +
+  const blocked = [...new Set([...unreviewed, ...needsChanges])].filter(id => !refused.includes(id) && withoutProduct.includes(id));
+  const ordinary = id => !refused.includes(id) && !blocked.includes(id);
+  unreviewed = unreviewed.filter(ordinary);
+  needsChanges = needsChanges.filter(ordinary);
+  return (refused.length ? `任务 ${refused.join('、')}：${REFUSED_TERMINAL}请按原拒答回执处理，放弃须经本人确认后用 codex_review 记 accepted_deviations。${REFUSED_REDO}\n` : '') +
+    blocked.map(id => `任务 ${id}：${verifyPaused ? resolveBlockers : NO_PRODUCT_NEXT}\n`).join('') +
     `${tool}: 本会话还有已结束但未收尾的 Codex 任务，${tool === 'update_goal' ? '会话目标暂不能标记完成' : '未启动新任务'}。` +
     (unreviewed.length ? `报告标出问题却没有验收记录，先用 codex_review 记录：${unreviewed.join('、')}。` : '') +
     (unreviewed.length && tool === 'codex_run' && !verifyPaused ? `需要核验再记的：${deferralPath(unreviewed)}（每个待验收任务只在第一次核验在跑时放行，最多叠 ${SPECULATIVE_DEPTH} 层未验收）。` : '') +

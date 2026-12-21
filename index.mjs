@@ -36,7 +36,8 @@ const {
 const { registerPanel } = await import(new URL(`./panel.mjs${reloadQuery}`, import.meta.url));
 const {
   CLOSED, PAUSED_REVIEW, prepareReview, reviewRejection, reviewSkeleton, reviewTargets, pendingCloseout, closeoutRefusal,
-  closeoutDeferral, closeoutSince, deferredTargets, NO_PRODUCT_CLOSEOUT, flaggedCriteria, confirmableCriteria, mustVerifyCriteria,
+  closeoutDeferral, closeoutSince, deferredTargets, NO_PRODUCT_CLOSEOUT, REFUSED_TERMINAL, REFUSED_REDO,
+  flaggedCriteria, confirmableCriteria, mustVerifyCriteria,
   verifyCriterionItem, verificationItemKey, reportRowOf, userDecisions, decisionTitle, confirmationHint, CONFIRM_GUIDANCE, OWNER_ONLY_REASONS,
   HISTORICAL_GAP_KINDS, historicalCriteria, infraFailed, speculativeBase, staleDownstream, downstreamOf,
   downstreamAdvice, roundChain, chainRoot, SPECULATIVE_DEPTH, QUEUED_PHASES,
@@ -918,6 +919,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   async function ownerReviewProblem(source, prepared, owner, signal) {
     if (cfg.ownerDecisions !== 'planner' || !prepared.acceptedOpen.some(entry => !entry.owner_only)) return '';
     const { ids } = await unresolvedOwnerBlockersForReview(source, prepared.review, owner, signal);
+    if (ids.length && source.error_kind === 'model_refused') {
+      return `${source.job_id}：${REFUSED_TERMINAL}请由本人决定阻塞 ${ids.join('、')} 的处理方式。若确认本单不执行，请在 notes 对应的 blocker:<编号> 行写明“本单不执行”和依据。`;
+    }
     return ids.length ? `${source.job_id} 的报告有待决定的阻塞 ${ids.join('、')}（user_input/task_conflict）。` +
       `按所有者的常设授权由你决定：用 codex_continue ${source.job_id} 提交 answers（每个问题写选定方案、理由和放弃的方案）或 resolution 后继续；` +
       '只有不可逆删除或覆盖、对外发送或发布、花钱、账号或凭据、扩大安全边界这几类留给所有者——那样在对应条目写 owner_only: <原因>。' : '';
@@ -3022,8 +3026,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           : needsConfirmation ? `\n偏差 ${deviations.map(d => `${d.kind}#${d.index}`).join('、')} 待原会话用户确认后才能结案。` : '') +
         (!needsConfirmation && !canAcceptDeviations && !plannerChild(source) ? '\n未满足项需原会话用户在作业结束后确认后才能记 accepted_deviations。' : '') +
         (measured.length ? `\n已匹配独立实测依据：原验收第 ${measured.map(({ index }) => index).join('、')} 条。` : '') +
-        (undecided.length ? `\n待决定的阻塞：${undecided.join('、')}。如需接受未满足项，先按常设授权对原单用 codex_continue 提交 answers 或 resolution；` +
-          '不可逆数据变更、对外动作、花钱、账号凭据及扩大安全边界留给所有者。' : '');
+        (undecided.length ? `\n待决定的阻塞：${undecided.join('、')}。` + (refused ? REFUSED_TERMINAL :
+          '如需接受未满足项，先按常设授权对原单用 codex_continue 提交 answers 或 resolution；不可逆数据变更、对外动作、花钱、账号凭据及扩大安全边界留给所有者。') : '');
     }
     const report = source.report ?? source.structured;
     if (!['completed', 'failed'].includes(source.status) || !source.job_id || source.context?.verification_of ||
@@ -3976,8 +3980,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const { root, rows, concurrent } = downstreamOf(jobs, id);
       const rounds = jobs.filter(job => job && !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
       const rootJob = rounds.find(job => job.job_id === root);
-      const reworkId = (rootJob ? roundChain(rootJob, rounds).latest?.job_id : null) || id;
-      return downstreamAdvice(root, rows, concurrent, { verifyPaused: cfg.verifyPaused, reworkId });
+      const latest = rootJob && roundChain(rootJob, rounds).latest;
+      return downstreamAdvice(root, rows, concurrent, { verifyPaused: cfg.verifyPaused,
+        reworkId: latest?.job_id || id, refused: latest?.error_kind === 'model_refused' });
     } catch { return ''; }
   }
 
@@ -4890,7 +4895,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const paused = omitDeferred(pending, goal?.agent ?? plan?.exec?.agent, jobs);
       if (goal) {
         // 拒答检查会先返回第一单的确认要求。暂缓必须在此之前列全，避免把暂缓解释成接受偏差。
-        if (paused.length) return `${tool}: 会话目标暂不能标记完成。已暂缓：${paused.join('、')}。请先返工或由用户决定放弃结案。`;
+        if (paused.length) return `${tool}: 会话目标暂不能标记完成。已暂缓：${paused.join('、')}。暂缓不代表结案，请先处理这些任务并完成复核。`;
         // 旧拒答只核对结案记录，不进入普通收尾和上下游返工检查。
         const earlier = goal.earlierDispatch ? await reviewJobs(owner, signal, { status: 'failed', started_between: [0, closeoutFrom] }) : [];
         if (!earlier && requireDeliveryCheck) return `${tool}: 无法核对旧拒答的结案记录，暂不能完成目标。`;
@@ -4954,13 +4959,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         // 缺少可核验交付的任务不再停下问用户：转交 DeepSeek 自己补做，转交不成就按偏差结案，派单照常放行。
         // 只有报告里有待所有者决定的问题的任务，以及不能转交的拒答单，仍交给用户。
         const handed = [];
+        const reasons = new Map();
         for (const id of blockers) {
           const source = sources.get(id);
           if ((await ownerQuestions(source, owner, signal)).length) continue;
           let line;
           if (source.error_kind === 'model_refused') {
             const notice = await permitNotice(source, plan.exec).catch(() => undefined);
-            if (!notice?.next || notice.untransferred || notice.expired) continue;
+            if (!notice?.next || notice.untransferred || notice.expired) {
+              reasons.set(id, notice?.next || '未能转交 DeepSeek，未取得可用的临时许可。');
+              continue;
+            }
             line = notice.next;
           } else {
             line = await stallHandoff(source, plan.exec, '缺少可核验的交付结果');
@@ -4973,17 +4982,31 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         const held = blockers.filter(id => !handed.includes(id));
         if (held.length) {
           logRefusal({ session: owner, tool, unreviewed: pending.unreviewed, needs_changes: pending.needsChanges });
+          const refusedCount = held.filter(id => sources.get(id).error_kind === 'model_refused').length;
+          const refusedOptions = '放弃结案 / 暂缓';
+          const ordinaryOptions = '放弃结案 / 返工 / 暂缓';
+          const options = refusedCount === held.length ? `两个选项（${refusedOptions}）`
+            : refusedCount ? '各自适用的选项（拒答单仅可放弃结案或暂缓，仅普通任务可返工）'
+            : `三个选项（${ordinaryOptions}）`;
           const list = held.map(id => {
             const source = sources.get(id);
             const count = source.files_changed_total || source.files_changed?.length;
-            return `- ${id} ${decisionTitle(source)}${count ? `（有 ${count} 条文件变更记录）` : ''}`;
+            const title = `- ${id} ${decisionTitle(source)}${count ? `（有 ${count} 条文件变更记录）` : ''}`;
+            const reason = reasons.get(id) ?? '有待用户本人决定的问题。';
+            return source.error_kind === 'model_refused'
+              ? `${title}：${REFUSED_TERMINAL}仅可选（${refusedOptions}）。${REFUSED_REDO}${reason}`
+              : `${title}：${reason}可选（${ordinaryOptions}）。`;
           }).join('\n');
-          return `${tool}: ${pending.deferralHint ?? ''}以下任务缺少可核验的交付结果，且涉及所有者专属决定或无法转交 DeepSeek，只能由用户决定。立刻用 ask_user_question 把任务清单和三个选项（放弃结案 / 返工 / 暂缓）交给用户。` +
-            `intent 设为 owner_only，问题文字以 [owner_only] 开头。` +
-            `请用户在对话里直接回复，例如“先不管旧账”或“暂缓「任务名」”。不要代答，不要换入口重试。\n${list}`;
+          return `${tool}: ${pending.deferralHint ?? ''}以下任务缺少可核验的交付结果，且涉及所有者专属决定或无法转交 DeepSeek，只能由用户决定。立刻用 ask_user_question 把任务清单和${options}交给用户。` +
+            'intent 设为 owner_only，问题文字以 [owner_only] 开头。点击选项不会自动结案或暂缓。' +
+            '如要暂缓，请用户在对话里直接回复“先不管旧账”或“暂缓「任务名」”。' +
+            '放弃须由原会话用户本人点名确认，逐项接受未满足项和偏差。' +
+            (refusedCount ? '拒答单还须以“确认接受「任务名」的原拒答”开头。' : '') +
+            `确认后再用 codex_review 记 accepted_deviations 结案。不要代答，不要换入口重试。\n${list}`;
         }
       }
-      let refusal = closeoutRefusal(tool, pending, { resume: runEngine({ resume: true }, cfg) !== 'gemini', withoutProduct: cfg.verificationReuse ? withoutProduct : [],
+      const refused = blockers.filter(id => (sources.get(id) ?? jobs.find(job => job?.job_id === id))?.error_kind === 'model_refused');
+      let refusal = closeoutRefusal(tool, pending, { refused, resume: runEngine({ resume: true }, cfg) !== 'gemini', withoutProduct: cfg.verificationReuse ? withoutProduct : [],
         verifyPaused: cfg.verifyPaused });
       const extraReviewIds = [];
       if (refusal && pending.needsChanges.length) {
@@ -5001,7 +5024,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             ?? ncJobs.at(-1);
           if (ncJob && ncJob.job_id !== id && !ownerDeferredIds(plan?.exec?.agent, [ncJob]).has(ncJob.job_id)) {
             extraReviewIds.push(ncJob.job_id);
-            const uncontinuable = isUncontinuableFailedJob(latest) && latest.error_kind !== 'model_refused';
+            if (refused.includes(id)) {
+              notes.push(`注：${id} 是拒答末轮。原 needs_changes 任务 ${ncJob.job_id} 仍需单独用 codex_review 复核，不能替代拒答单的本人确认。`);
+              continue;
+            }
+            const uncontinuable = isUncontinuableFailedJob(latest);
             const runningTail = (latest.execution_status ?? latest.status) === 'running';
             notes.push(uncontinuable
               ? `注：${id} 当前状态为 ${latest.execution_status}（报告${latest.report_status === 'invalid' ? '无效' : '缺失'}，不可直接续接，对其记 codex_review 也不能结案）；` +

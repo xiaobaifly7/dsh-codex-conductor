@@ -2919,6 +2919,8 @@ test('productless failed continuation retains the original needs_changes closeou
     error => {
       assert.match(error.message, /原 needs_changes 任务 A/);
       assert.match(error.message, /codex_review \{"job_id":"A"/);
+      assert.match(error.message, /任务 B：.*model_refused.*不可调用 codex_continue/);
+      assert.doesNotMatch(error.message, /用 codex_continue 提交 answers|对其记 codex_review 不能结案/);
       return true;
     },
   );
