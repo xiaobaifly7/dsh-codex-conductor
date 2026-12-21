@@ -7572,22 +7572,45 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
   }
 
-  // 写单宽根守卫（a）：新写单含宽根且与本会话（含 aliases 交接链）在跑/排队（含 lock_wait）写单重叠时拒派。
+  function strictParentConflict(rootsA, rootsB) {
+    for (const a of rootsA) {
+      if (!a) continue;
+      for (const b of rootsB) {
+        if (!b || a === b) continue;
+        if (under(b, a)) return { parent: a, child: b };
+        if (under(a, b)) return { parent: b, child: a };
+      }
+    }
+    return null;
+  }
+
+  function declaredScopeRoots(baseCwd, scopeList, writableList, routing = null) {
+    const raw = [...(scopeList ?? []), ...(writableList ?? [])].filter(p => typeof p === 'string' && p.trim());
+    if (!raw.length) return [];
+    return [...new Set(raw.map(p => {
+      const abs = taskScopePath(baseCwd, p);
+      return routing ? normPath(toLogicalPath(abs, { cwd: baseCwd, context: { routing } })) : normPath(abs);
+    }).filter(Boolean))];
+  }
+
+  // 写单宽根/父子目录守卫（a）：新写单含宽根，或与本会话（含 aliases 交接链）在跑/排队（含 lock_wait）写单存在严格父子目录包含时拒派。
   function broadScopeRefusal(args, cwd, routing, exec, tool, running) {
     if (cfg.broadScopeGuard === false || args.write !== true) return;
     const owner = exec?.agent?.id;
     if (!owner) return;
     const hostAccess = cfg.allowHostAccess === true && (args.host_access ?? (cfg.defaultHostAccess === true));
     const sandbox = hostAccess ? 'danger-full-access' : 'workspace-write';
-    const { broadRoots } = broadWriteLockRoots(cwd, sandbox, args.scope, args.writable_roots, routing);
-    if (!broadRoots.length) return;
+    const { roots, broadRoots } = broadWriteLockRoots(cwd, sandbox, args.scope, args.writable_roots, routing);
+    if (!roots.length) return;
+    const myDeclared = declaredScopeRoots(cwd, args.scope, args.writable_roots, routing);
     if (running?.error) {
       ctx.logger?.warn?.(`[codex-conductor] ${tool} 宽根写锁预检查询失败，已放行：${errorText(running.error)}`);
       return;
     }
     const chainTip = lastSuccessor(aliases, owner) ?? owner;
     const chainOwners = aliases.owners(chainTip);
-    const conflicts = [];
+    const broadConflicts = [];
+    const parentConflicts = [];
     for (const job of running?.jobs ?? []) {
       if ((job.execution_status ?? job.status) !== 'running' || job.context?.verification_of) continue;
       if (!chainOwners.includes(job.context?.owner)) continue;
@@ -7602,19 +7625,44 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         job.context?.routing ?? job.context,
       );
       const hitRoot = broadRoots.find(b => jobRoots.some(r => rootsOverlap(b, r)));
-      if (hitRoot) conflicts.push({ job_id: job.job_id, dir: hitRoot });
+      if (hitRoot) {
+        broadConflicts.push({ job_id: job.job_id, dir: hitRoot });
+        continue;
+      }
+      if (myDeclared.length) {
+        const jobDeclared = declaredScopeRoots(
+          job.cwd ?? cwd,
+          job.scope_paths ?? job.scope,
+          job.task_options?.writable_roots ?? job.writable_roots,
+          job.context?.routing ?? job.context,
+        );
+        if (jobDeclared.length) {
+          const pc = strictParentConflict(myDeclared, jobDeclared);
+          if (pc) parentConflicts.push({ job_id: job.job_id, parent: pc.parent, child: pc.child });
+        }
+      }
     }
-    if (!conflicts.length) return;
-    const ids = [...new Set(conflicts.map(c => c.job_id).filter(Boolean))].join('、');
-    const dirs = [...new Set(conflicts.map(c => c.dir))].join('、');
-    return `${tool}: 拒绝派单——本单写入范围包含宽目录 ${dirs}，会与本会话仍在跑的写入单 ${ids} 写锁冲突并排队，未启动任务。\n` +
-      '两种做法：\n' +
-      '1. 要并行：把 scope 写细到本单实际改动的文件或独占子目录，备份目录和临时目录也要按单分开；\n' +
-      `2. 确实要写整个目录：等 ${ids} 结束后再派。\n` +
-      '不要用换路径写法绕过。';
+    if (broadConflicts.length) {
+      const ids = [...new Set(broadConflicts.map(c => c.job_id).filter(Boolean))].join('、');
+      const dirs = [...new Set(broadConflicts.map(c => c.dir))].join('、');
+      return `${tool}: 拒绝派单——本单写入范围包含宽目录 ${dirs}，会与本会话仍在跑的写入单 ${ids} 写锁冲突并排队，未启动任务。\n` +
+        '两种做法：\n' +
+        '1. 要并行：把 scope 写细到本单实际改动的文件或独占子目录，备份目录和临时目录也要按单分开；\n' +
+        `2. 确实要写整个目录：等 ${ids} 结束后再派。\n` +
+        '不要用换路径写法绕过。';
+    }
+    if (parentConflicts.length) {
+      const ids = [...new Set(parentConflicts.map(c => c.job_id).filter(Boolean))].join('、');
+      const pairs = [...new Set(parentConflicts.map(c => `${c.parent} 包含 ${c.child}`))].join('；');
+      return `${tool}: 拒绝派单——本单与本会话仍在跑的写入单 ${ids} 存在父子目录写锁冲突（${pairs}），派出去只会干等写锁排队，未启动任务。\n` +
+        '两种做法：\n' +
+        '1. 要并行：把各自 scope 拆成互不包含的平级子目录或具体文件（不要一张锁父目录、另一张锁子目录）；\n' +
+        `2. 确实有先后依赖：等 ${ids} 结束后再派，或改用 codex_dag 串行编排。\n` +
+        '不要用换路径写法绕过。';
+    }
   }
 
-  // 写单宽根守卫（b）：同一次 codex_run_batch 里任意两张写单的写锁根重叠且至少一项是宽根时，整批拒派。
+  // 写单宽根/父子目录守卫（b）：同一次 codex_run_batch 里任意两张写单的写锁根在宽目录重叠或存在严格父子目录包含时，整批拒派。
   function batchBroadScopeRefusal(jobs, exec) {
     if (cfg.broadScopeGuard === false) return;
     const sessionBase = sessionCwd(exec);
@@ -7641,6 +7689,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             '两种做法：\n' +
             '1. 要并行：把各单 scope 写细到本单实际改动的文件或独占子目录，备份目录和临时目录也要按单分开；\n' +
             '2. 确实要写整个目录：拆开来派，等前一单结束后再派下一单。\n' +
+            '不要用换路径写法绕过。';
+        }
+        const pc = strictParentConflict(a.roots, b.roots);
+        if (pc) {
+          return `codex_run_batch: 拒绝整批派单——jobs 第 ${a.index} 项与第 ${b.index} 项存在父子目录写锁冲突（${pc.parent} 包含 ${pc.child}），派出去只会干等写锁排队，未启动任何任务。\n` +
+            '两种做法：\n' +
+            '1. 要并行：把两单 scope 拆成互不包含的平级子目录（如 foo/part-a/ 与 foo/part-b/）或具体文件；\n' +
+            '2. 确实有先后依赖：改用 codex_dag 串行编排，或等前一单结束后再派下一单。\n' +
             '不要用换路径写法绕过。';
         }
       }
