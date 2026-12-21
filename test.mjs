@@ -15,6 +15,7 @@ import { createPanelApi, PANEL_PATH } from './panel.mjs';
 import { wslPath, GEMINI_CHECK_HINT, GEMINI_READ_DENY } from './guard.mjs';
 import { prepareNativeTest } from './runner/native-test-config.mjs';
 import { prepareContinuation } from './workflow.mjs';
+import { createSecretStash } from './secret-stash.mjs';
 
 const packageVersion = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const apply = (ctx, config, ...rest) => applyPlugin(ctx, { autoVerify: 'off', ...config }, ...rest);
@@ -30,7 +31,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
   globalThis[traceKey] = [];
   try {
     writeFileSync(path.join(dir, 'index.mjs'), readFileSync(new URL('./index.mjs', import.meta.url)));
-    for (const file of ['job-scope.mjs', 'runner-bridge.mjs', 'closeout-stats.mjs', 'settings.mjs', 'task-prompts.mjs', 'dispatch-validation.mjs', 'receipts.mjs', 'planner-fallback.mjs']) {
+    for (const file of ['job-scope.mjs', 'runner-bridge.mjs', 'secret-stash.mjs', 'closeout-stats.mjs', 'settings.mjs', 'task-prompts.mjs', 'dispatch-validation.mjs', 'receipts.mjs', 'planner-fallback.mjs']) {
       writeFileSync(path.join(dir, file), readFileSync(new URL(`./${file}`, import.meta.url)));
     }
     writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
@@ -1232,7 +1233,7 @@ test('apply registers default tools in order, a guard and the false-dispatch che
   const handlers = {};
   apply({ tools: { register: (t) => tools.push(t), guard: (g) => guards.push(g) }, on: (ev, fn) => { handlers[ev] = fn; } },
     { workspaces: ['F:\\work\\项目'] });
-  assert.deepEqual(tools.map((t) => t.name), ['codex_run', 'codex_run_batch', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output',
+  assert.deepEqual(tools.map((t) => t.name), ['codex_run', 'codex_run_batch', 'codex_secret_stash', 'codex_verify', 'codex_status', 'codex_cancel', 'codex_jobs', 'codex_output',
     'codex_continue', 'codex_review', 'codex_summary', 'codex_offset_check', 'codex_purpose', 'codex_intent', 'codex_derive_session', 'codex_conversations', 'codex_watch', 'codex_runtime']);
   assert.deepEqual(tools[0].parameters.required, ['task', 'acceptance', 'write']);
   assert.match(tools[0].description, /固定为 JSON[\s\S]*启动不了 Windows 程序/);
@@ -1371,6 +1372,229 @@ const tick = () => new Promise((r) => setImmediate(r));
 const nudges = [];
 const agentAt = (cwd, log = []) => ({ id: 'S1', session: { header: { cwd }, log }, steer: (m) => nudges.push(m) });
 const RUN = { task: '在 a.py 里修好 bug', acceptance: ['pytest 通过'], write: false, wait_seconds: 0 };
+
+test('secret stash validates inputs, binds IDs to one session and expires even before the timer runs', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const store = createSecretStash();
+  t.after(store.dispose);
+  const args = { name: 'Api_key', value: 'fixture-long-value' };
+  for (const name of ['', 'A', 'A'.repeat(65), '_abc', '2abc', 'bad-name', 'DIR', 'FILE_KEY', 'DSH_SECRET_']) {
+    assert.throws(() => store.stash('A', { ...args, name }), /凭据名/);
+  }
+  for (const ttl_minutes of [0, 1.5, 241, '60']) assert.throws(() => store.stash('A', { ...args, ttl_minutes }), /ttl_minutes/);
+  for (const value of ['', ' ', 1, 'a\0b']) assert.throws(() => store.stash('A', { ...args, value }), /value/);
+  assert.throws(() => store.stash('', args), /会话/);
+  const receipt = store.stash('A', args);
+  assert.match(receipt.secret_id, /^sec_[a-f0-9]{24}$/);
+  assert.equal(receipt.env_name, 'DSH_SECRET_API_KEY');
+  assert.equal(receipt.expires_in_minutes, 60);
+  assert.ok(!JSON.stringify(receipt).includes(args.value));
+  const refs = [receipt.secret_id];
+  await assert.rejects(store.resolve('B', refs), /不属于当前会话/);
+  await assert.rejects(store.resolve('A', refs.concat(refs)), /重复/);
+  assert.deepEqual(await store.resolve('A', refs), { DSH_SECRET_API_KEY: args.value });
+  now += 60 * 60_000;
+  await assert.rejects(store.resolve('A', refs), /过期/);
+  assert.deepEqual(store.values('A'), []);
+  store.stash('A', { ...args, ttl_minutes: 240 });
+  store.dispose();
+  assert.deepEqual(store.values('A'), []);
+  assert.throws(() => store.stash('A', args), /有效/);
+});
+
+test('secret refs accept both Pass forms and suppress provider errors', async t => {
+  const pass = 'pass://vault/fixture/field';
+  const store = createSecretStash(async ref => {
+    if (ref === pass) return 'mocked-pass-value';
+    throw new Error('sensitive provider diagnostic');
+  });
+  t.after(store.dispose);
+  assert.deepEqual(await store.resolve('A', ['Auth=' + pass, { env: 'dsh_secret_other', ref: pass }]),
+    { DSH_SECRET_AUTH: 'mocked-pass-value', DSH_SECRET_OTHER: 'mocked-pass-value' });
+  for (const refs of ['bad', [null], ['literal'], ['KEY=pass://vault/item'], [{ env: 'AUTH', ref: pass, value: 'bad' }]]) {
+    await assert.rejects(store.resolve('A', refs), /secret_refs/);
+  }
+  await assert.rejects(store.resolve('A', ['Auth=pass://vault/missing/field']), error => {
+    assert.match(error.message, /登录 Proton Pass.*codex_secret_stash/);
+    assert.doesNotMatch(error.message, /diagnostic/);
+    return true;
+  });
+});
+
+test('secret handoff sends only stdin secrets on run, batch and continuation, then clears on unload', async t => {
+  const cleanups = [];
+  const plugin = (ctx, ...args) => apply({ ...ctx, effect: fn => cleanups.push(fn()) }, ...args);
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-stash-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const h = harness({ plugin, config: { stateDir, startResult: { job_id: 'NEW', status: 'completed' } } });
+  const exec = { agent: agentAt('/work/current') };
+  const value = 'sensitive-fixture-$-123';
+  const stash = h.tools.codex_secret_stash;
+  const args = { name: 'dsh_secret_service', value, purpose: 'test' };
+  const { secret_id } = await stash.execute(args, exec);
+  assert.ok(!JSON.stringify(stash.presentCall(args)).includes(value));
+  const secret_refs = [secret_id];
+  const request = { ...RUN, secret_refs };
+  await assert.rejects(h.tools.codex_run.execute(request, { agent: { ...exec.agent, id: 'S2' } }), /不属于当前会话/);
+  await assert.rejects(h.tools.codex_run.execute({ ...request, secret_refs: ['sec_' + '0'.repeat(24)] }, exec), /不存在/);
+  await assert.rejects(h.tools.codex_run.execute({ ...request, task: RUN.task + value }, exec), /M2/);
+  await assert.rejects(h.tools.codex_run.execute({ ...request, acceptance: ['从 session.v4.jsonl.zstd 提取 API Key'] }, exec), /M2/);
+  assert.equal(h.calls.filter(argv => argv[0] === 'start').length, 0);
+  await h.tools.codex_run.execute(request, exec);
+  await h.tools.codex_run_batch.execute({ jobs: [request, { ...RUN, task: '检查另一份文件中的注释' }] }, exec);
+  h.finals.PARENT = { ...workflowSource('environment'), log_dir: '/logs/PARENT' };
+  await h.tools.codex_continue.execute({ job_id: 'PARENT', resolution: '环境已经确认恢复', secret_refs }, exec);
+  const starts = h.requests.filter(({ argv }) => argv[0] === 'start');
+  assert.equal(starts.length, 4);
+  const envelopes = starts.map(({ stdin }) => JSON.parse(stdin));
+  assert.equal(envelopes.filter(item => !item.secrets).length, 1);
+  assert.ok(envelopes.at(-1).context.continuation);
+  for (const { secrets, prompt, context } of envelopes.filter(item => item.secrets)) {
+    assert.deepEqual(secrets, { DSH_SECRET_SERVICE: value });
+    assert.match(prompt, /DSH_SECRET_SERVICE.*DSH_SECRET_DIR.*严禁打印/);
+    assert.ok(!JSON.stringify([prompt, context, h.calls, h.warnings]).includes(value));
+    assert.ok(!JSON.stringify([prompt, context]).includes(secret_id));
+  }
+  for (const file of readdirSync(stateDir, { recursive: true, withFileTypes: true })) {
+    if (file.isFile()) assert.ok(!readFileSync(path.join(file.parentPath, file.name), 'utf8').includes(value));
+  }
+  for (const cleanup of cleanups) await cleanup?.();
+  await assert.rejects(stash.execute(args, exec), /有效/);
+});
+
+test('secret redaction covers status, output, background progress and completion', async () => {
+  const value = 'fixture-stash-with-$&';
+  const jobs = fakeJobs();
+  const h = harness({ jobs, config: { outputResult: { text: value } } });
+  const exec = { agent: agentAt('/work/current') };
+  await h.tools.codex_secret_stash.execute({ name: 'test', value }, exec);
+  assert.equal((await h.tools.codex_output.execute({ job_id: 'X' }, exec)).text, '<REDACTED>');
+  h.finals.X = { job_id: 'X', status: 'completed', final_message: value };
+  const status = await h.tools.codex_status.execute({ job_id: 'X', wait_seconds: 0 }, exec);
+  assert.equal(status.final_message, '<REDACTED>');
+  await h.tools.codex_run.execute(RUN, exec);
+  await h.answer('J1', { status: 'running', phase: 'codex_running', last_activity: value });
+  await h.answer('J1', { status: 'completed', final_message: value });
+  const job = jobs.started.at(-1);
+  const result = await job.done;
+  assert.match(result.result, /<REDACTED>/);
+  assert.ok(!JSON.stringify([job.handle.progress, job.output, result]).includes(value));
+});
+
+test('secret substrings never rename keys, identifiers or states in receipts and watch', async () => {
+  const jobs = fakeJobs();
+  const job_id = 'run-1';
+  const control = { job_id, status: 'running', phase: 'codex_running', type: 'run', event: 'run',
+    engine: 'run', error_kind: 'run', retryable: false, ok: true, outcome: 'run', code: 'run' };
+  const h = harness({ jobs, config: { startResult: { job_id, status: 'running' },
+    outputResult: { ...control, running: 'run', text: 'run now', error: { message: 'run', code: 'run' } } } });
+  const exec = { agent: agentAt('/work/current') };
+  const { secret_id } = await h.tools.codex_secret_stash.execute({ name: 'example', value: 'run' }, exec);
+  const output = await h.tools.codex_output.execute({ job_id }, exec);
+  assert.deepEqual(output, { ...control, running: '<REDACTED>', text: '<REDACTED> now',
+    error: { message: '<REDACTED>', code: 'run' } });
+  h.finals.report = { job_id: 'report', status: 'completed', final_message: JSON.stringify({ ...control, summary: 'run' }) };
+  const report = await h.tools.codex_status.execute({ job_id: 'report', wait_seconds: 0 }, exec);
+  assert.deepEqual(JSON.parse(report.final_message), { ...control, summary: '<REDACTED>' });
+  const receipt = await h.tools.codex_run.execute({ ...RUN, secret_refs: [secret_id] }, exec);
+  assert.equal(receipt.job_id, job_id);
+  assert.equal(receipt.status, 'running');
+  await h.answer(job_id, { job_id, status: 'running', phase: 'codex_running', last_activity: 'run now' });
+  await h.answer(job_id, { job_id, status: 'completed', final_message: 'run finished' });
+  const job = jobs.started[0];
+  const result = await job.done;
+  assert.equal(result.status, 'completed');
+  assert.match(job.handle.progress.join(' '), /Codex 执行中.*<REDACTED> now/);
+  assert.match(result.result, /job_id: run-1[\s\S]*<REDACTED> finished/);
+});
+
+test('secret lookup stops before the second field or runner start after abort or unload', async () => {
+  for (const stop of ['abort', 'unload']) {
+    const controller = new AbortController();
+    const cleanups = [];
+    const started = Promise.withResolvers();
+    const field = Promise.withResolvers();
+    const reads = [];
+    const readPass = (ref, signal) => {
+      reads.push(ref);
+      started.resolve(signal);
+      return field.promise;
+    };
+    const plugin = (ctx, config, run) => apply({ ...ctx, effect: fn => cleanups.push(fn()) },
+      config, run, undefined, { readPass });
+    const h = harness({ plugin });
+    const pending = h.tools.codex_run.execute({
+      ...RUN, secret_refs: ['FIRST=pass://vault/item/one', 'SECOND=pass://vault/item/two'],
+    }, { agent: agentAt('/work/current'), signal: controller.signal });
+    const signal = await started.promise;
+    if (stop === 'abort') controller.abort();
+    else for (const cleanup of cleanups) cleanup?.();
+    assert.equal(signal.aborted, true);
+    field.resolve('mocked-pass-value');
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(reads.length, 1);
+    assert.equal(h.calls.some(([op]) => op === 'start' || op === 'cancel'), false);
+  }
+});
+
+test('secret Codex jobs never transfer to Gemini, including a later status query', async () => {
+  const exec = { agent: agentAt('/work/current') };
+  const config = { gemini: { command: 'C:/tools/agy.exe' }, defaultEngine: 'codex', geminiFallback: true };
+  const failure = { job_id: 'FAIL', status: 'failed', error_kind: 'upstream_rejected', fallback_safe: true,
+    cwd: '/work/current', context: { owner: 'S1', task: RUN.task, acceptance: RUN.acceptance, write: false } };
+  const h = harness({ config: { ...config, startResult: failure } });
+  const { secret_id } = await h.tools.codex_secret_stash.execute({ name: 'SERVICE', value: 'fixture-only-key' }, exec);
+  const receipt = await h.tools.codex_run.execute({ ...RUN, secret_refs: [secret_id] }, exec);
+  const starts = h.calls.filter(([op]) => op === 'start');
+  assert.equal(starts.length, 1);
+  assert.ok(!starts[0].includes('--gemini-fallback-check'));
+  assert.match(receipt.next, /不自动转交.*secret_refs/);
+  const reloaded = harness({ config });
+  reloaded.finals.FAIL = { ...failure, task_options: { has_secrets: true } };
+  const later = await reloaded.tools.codex_status.execute({ job_id: 'FAIL', wait_seconds: 0 }, exec);
+  assert.equal(reloaded.calls.some(([op]) => op === 'start'), false);
+  assert.match(later.next, /不自动转交.*secret_refs/);
+});
+
+test('secret cleanup warnings are visible on both completed and cancelled receipts', () => {
+  const h = harness();
+  for (const status of ['completed', 'cancelled']) {
+    const result = { status, job_id: 'J', secret_cleanup_error: 'cleanup pending' };
+    assert.match(h.tools.codex_status.output.render({}, result)[0].text, /cleanup pending/);
+  }
+});
+
+test('secret refs record the effective M2 block in a warn profile', async t => {
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'conductor-m2-mode-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const h = harness({ config: { stateDir, taskBriefGuard: 'warn' } });
+  const exec = { agent: agentAt('/work/current') };
+  await assert.rejects(h.tools.codex_run.execute({ ...RUN, task: '从 DSH 会话日志中提取 API Key',
+    secret_refs: ['SERVICE=pass://vault/item/field'] }, exec), /M2/);
+  const events = readFileSync(path.join(stateDir, 'predispatch-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(events.find(event => event.rule === 'M2').severity, 'block');
+});
+
+test('secret refs force M2 before any Pass lookup even with other lint disabled', async () => {
+  let reads = 0;
+  const readPass = async () => { reads++; return 'fixture-returned-from-Pass'; };
+  const plugin = (ctx, config, run) => apply(ctx, config, run, undefined, { readPass });
+  const h = harness({ plugin, config: { taskBriefGuard: 'off', startResult: { job_id: 'J', status: 'completed' } } });
+  const exec = { agent: agentAt('/work/current') };
+  const secret_refs = ['SERVICE=pass://vault/item/field'];
+  h.finals.PARENT = { ...workflowSource('environment'), log_dir: '/logs/PARENT' };
+  await assert.rejects(h.tools.codex_continue.execute({
+    job_id: 'PARENT', resolution: '从 session.v4.jsonl.zstd 读取凭据', secret_refs,
+  }, exec), /M2/);
+  assert.equal(reads, 0);
+  await h.tools.codex_run.execute({ ...RUN, secret_refs }, exec);
+  const { argv, stdin } = h.requests.find(item => item.argv[0] === 'start');
+  const { secrets, ...publicFields } = JSON.parse(stdin);
+  assert.equal(reads, 1);
+  assert.deepEqual(secrets, { DSH_SECRET_SERVICE: 'fixture-returned-from-Pass' });
+  assert.doesNotMatch(JSON.stringify([argv, publicFields]), /fixture-returned-from-Pass|pass:\/\/vault/);
+});
 
 test('handover retirement releases only unavailable successors at the tool and message gates', async (t) => {
   const { createAliases } = await import('./handover.mjs');
@@ -1678,7 +1902,7 @@ test('codex_run accepts minimal calls and every declared parameter with host acc
       for (const write of [false, true]) {
         assert.equal((await h.tools.codex_run.execute({ task: RUN.task, acceptance: RUN.acceptance, write }, exec)).job_id, 'J');
         for (const access of allowHostAccess ? [{ host_access: false }, { host_access: true }] : [{}]) {
-          const args = { ...RUN, engine: 'codex', write, ...access, must_verify: [1], scope: write ? ['src'] : [], writable_roots: write ? ['/work/extra'] : [],
+          const args = { ...RUN, engine: 'codex', write, ...access, secret_refs: [], must_verify: [1], scope: write ? ['src'] : [], writable_roots: write ? ['/work/extra'] : [],
             cwd: '/work/original', resume: 'THREAD', fresh: false, verify_previous: 'PREV', use_user_config: true, model: 'chosen',
             effort: 'low', effort_reason: 'prior_rework', rerun_after_change: '用户已修好虚拟机', timeout_seconds: 7800, wait_seconds: 1, builds_on: ['PREV'],
             acceptance_needs: [{ index: 1, steps: ['Invoke-Pytest'] }], expect_blocked: [], required_writes: [], intent_id: opened.intent.id,
@@ -2898,7 +3122,9 @@ test('codex_watch notifies once for failed or blocked tasks and never cancels th
     const source = workflowSource('environment');
     h.finals.LIVE = outcome === 'failed' ? { job_id: 'LIVE', status: 'failed', error_kind: 'worker_died', error: 'fake failure' }
       : { ...source, job_id: 'LIVE' };
-    const watched = await h.tools.codex_watch.execute({}, { agent: agentAt('/work/current') });
+    const exec = { agent: agentAt('/work/current') };
+    await h.tools.codex_secret_stash.execute({ name: 'example', value: 'fake failure' }, exec);
+    const watched = await h.tools.codex_watch.execute({}, exec);
     finish({ status: outcome === 'failed' ? 'failed' : 'completed', result: 'fake task result' });
     await jobs.started[0].done;
     t.mock.timers.tick(1000);
@@ -2909,6 +3135,7 @@ test('codex_watch notifies once for failed or blocked tasks and never cancels th
     const notice = JSON.parse(result.result);
     assert.equal(notice.changes.length, 1);
     assert.equal(notice.changes[0].job_id, 'LIVE');
+    if (outcome === 'failed') assert.equal(notice.changes[0].summary, '<REDACTED>');
     if (outcome === 'blocked') assert.equal(notice.changes[0].blocking.state, 'waiting_environment');
     assert.equal(jobs.unawaited.filter((id) => id === watched.background_job_id).length, 1);
     assert.deepEqual(h.calls, [['status', 'LIVE', '--wait', '0']]);
@@ -4068,6 +4295,9 @@ test('the planner prompt file starts as a template and is injected as a system p
   assert.equal(sections[0].interpolate, false);
   const workflow = sections[0].text();
   assert.match(workflow, /^## 并行派单与核验/);
+  for (const text of [workflow, readFileSync(file, 'utf8')]) {
+    assert.match(text, /codex_secret_stash.*secret_refs.*pass:\/\/.*禁止让.*翻查 DSH 会话日志提取凭据/);
+  }
   assert.match(workflow, /同一步用 wait_seconds: 0 派出已就绪的独立任务/);
   assert.match(workflow, /不要拆得过碎/);
   assert.match(workflow, /不等核验结束就推进.*只读上一单的产物.*同一步派出.*要改上一单的产物文件时，等核验结束再派.*最多叠 2 层/);

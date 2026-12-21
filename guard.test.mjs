@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { bindPlannerTools, createProductReads, plannerReadTargets, readPath, readOnlyCommand, decide, normPath, inWorkspace, knownTool,
+import { bindPlannerTools, permitBlockedReason, createProductReads, plannerReadTargets, readPath, readOnlyCommand, decide, normPath, inWorkspace, knownTool,
   PRODUCT_HINT, PRODUCT_DENY_HINT, PRODUCT_COMMAND_DENY, GEMINI_READ_DENY, GEMINI_UNKNOWN_DENY, GEMINI_CHECK_HINT, RUN_CODE_DENY } from './guard.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -15,6 +15,26 @@ const denial = `[codex-conductor] ${PRODUCT_HINT}`;
 const shortDenial = `[codex-conductor] ${PRODUCT_DENY_HINT}`;
 const completed = async owner => ({ status: 'completed', owner, paths: [] });
 const config = plannerReads => ({ roots: ['/repo'], denyTools: new Set(['custom_tool']), allowCommands: [], plannerReads });
+
+test('规划端不能通过普通读取、已登记产物、只读命令或拒答临时许可读取凭据', async () => {
+  for (const plannerReads of ['open', 'products']) {
+    const cfg = config(plannerReads);
+    const reads = createProductReads(cfg, completed);
+    for (const file of ['~/.local/state/codex-runner/secrets/J1.json', '/repo/codex-runner/jobs/../secrets/J1/DSH_SECRET_TEST',
+      'C:\\Temp\\DSH-CONDUCTOR-SECRETS\\J1\\DSH_SECRET_TEST', '/mnt/c/Temp/dsh-conductor-secrets']) {
+      reads.add('S1', [file]);
+      for (const exec of [call('read', { file_path: file }), call('ops_grep', { path: file }),
+        call('glob', { pattern: file + '/*' }), call('bash', { command: 'cat "' + file + '"' })]) {
+        assert.ok(decide(exec, cfg), file);
+        assert.match(await reads.check(exec), /凭据目录/, file);
+      }
+      assert.match(permitBlockedReason(call('read', { path: file })), /凭据目录/);
+    }
+    assert.equal(decide(call('read', { path: 'codex-runner/secrets.md' }), cfg), undefined);
+  }
+  assert.equal(readOnlyCommand('cat ~/.local/state/codex-runner/secrets/J1.json', [/.*/]), false);
+  assert.match(permitBlockedReason(call('pwsh', { command: 'Get-Content C:\\Temp\\dsh-conductor-secrets\\J1\\DSH_SECRET_TEST' })), /凭据目录/);
+});
 
 const contextTools = ['compress', 'decompress', 'search_context', 'acp_status', 'acp_cache',
   'absorb', 'acp_rule', 'acp_retrieve', 'acp_read_original_image', 'acp_retire', 'acp_restore', 'acp_rewrite'];
@@ -334,7 +354,7 @@ test('plannerFallback off preserves ordinary host proxy dispatch and checks the 
 
 test('planner fallback excludes staged, dynamically registered and opaque calls inside managed sessions', async () => {
   const cfg = { ...config('products'), plannerFallback: 'guarded', toolPolicy: 'denylist', allowTools: ['*'] };
-  const own = new Map([['codex_status', () => {}], ['codex_planner_fallback', () => {}], ['codex_runtime', () => {}]]);
+  const own = new Map([['codex_secret_stash', () => {}], ['codex_status', () => {}], ['codex_planner_fallback', () => {}], ['codex_runtime', () => {}]]);
   const native = new Map([['read', () => {}], ['tool_call', () => {}]]);
   const tools = new Map([...native, ...own].map(([name, execute]) => [name, { execute }]));
   bindPlannerTools(cfg, tools, own, native);
@@ -357,6 +377,9 @@ test('planner fallback excludes staged, dynamically registered and opaque calls 
   assert.equal(decide(wrap('codex_status', { job_id: 'j1' }), cfg), undefined);
   assert.ok(decide(wrap('codex_status', {}), { ...cfg, denyTools: new Set(['tool_call']) }));
   assert.equal(decide(call('codex_planner_fallback', { action: 'inspect' }), cfg), undefined);
+  assert.equal(knownTool('codex_secret_stash'), true);
+  assert.equal(decide(call('codex_secret_stash', {}), cfg), undefined);
+  assert.equal(decide(wrap('codex_secret_stash', {}), cfg), undefined);
   assert.equal(knownTool('codex_unknown'), false);
   assert.equal(knownTool('codex_planner_fallback', cfg), true);
   const read = { path: '/repo/report.md' };

@@ -27,6 +27,7 @@ DeepSeek 派活给 Codex 前的规划要求（dsh-codex-conductor）。
 写在这段注释下面的内容，会作为系统提示词的一段注入给 DeepSeek，每一步都带着；
 它是给 DeepSeek 自己规划用的（怎么拆任务、写 task 和验收标准时要注意什么），不会原样发给 Codex。
 保存后下一步就生效，不用重载插件。只留这段注释（或清空文件）就不附加自定义要求，内置派单说明仍生效。
+用户刚给出 API Key、令牌或密码时，先用 codex_secret_stash(name, value) 暂存，再用 secret_refs 传返回的 secret_id。已存入 Proton Pass 的凭据可用 NAME=pass://<库名>/<条目名>/<字段>。任务书只写用途和回执中的环境变量名，禁止让执行端翻查 DSH 会话日志提取凭据。
 -->
 <!-- conductor:gemini -->
 ${PLANNER_GEMINI_FALLBACK}
