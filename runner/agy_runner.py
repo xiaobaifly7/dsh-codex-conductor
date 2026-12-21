@@ -900,7 +900,12 @@ class EventAdapter:
         error = {"message": message}
         if problem is not None and (kind := _google_quota_kind(problem, message)):
             error["quota_kind"] = kind
-        retry_info = _quota_details(problem).get(GOOGLE_RPC + "RetryInfo", {})
+        details = _quota_details(problem)
+        if error.get("quota_kind") == "provider_permanent" and (
+                details.get(GOOGLE_RPC + "ErrorInfo", {}).get("reason") == "QUOTA_EXHAUSTED" or
+                (isinstance(problem, dict) and problem.get("name") == "TerminalQuotaError")):
+            error["code"] = "quota_exhausted"
+        retry_info = details.get(GOOGLE_RPC + "RetryInfo", {})
         delay = _duration_seconds(retry_info.get("retryDelay"))
         if delay is not None and math.isfinite(delay):
             error["retry_after_ms"] = delay * 1000

@@ -687,6 +687,15 @@ function details(rest) {
     rest.report_note].filter(Boolean);
 }
 
+export const fallbackSummary = route => route.verify_fallback_history
+  .map(item => `${item.target}（${item.reason}${item.skipped ? '，冷却跳过' : ''}）`).join(' → ');
+
+function fallbackLine(route) {
+  if (!route?.verify_fallback_target) return '';
+  return `verify_fallback_from: ${route.verify_fallback_from}  verify_fallback_target: ${route.verify_fallback_target}  ` +
+    `verify_fallback_reason: ${route.verify_fallback_reason}  ${fallbackSummary(route)} → ${route.verify_fallback_target}`;
+}
+
 function render(value) {
   // 后台任务结算时存下的成品文字，原样交回
   if (typeof value?.rendered === 'string') return [{ type: 'text', text: value.rendered }];
@@ -734,6 +743,7 @@ function render(value) {
   const extra = details(rest);
   return [{ type: 'text', text: [
     header,
+    ...[fallbackLine(rest.verify_fallback ?? rest.context?.routing), fallbackLine(rest.fallback), fallbackLine(rest.verification)].filter(Boolean),
     ...(report ? reportLines
       : answer ? [`--- ${executor} 最终答复${rest.truncated ? `（超过 8000 字已截断，全文见 ${full}）` : ''} ---`, answer] : []),
     ...(extra.length ? ['--- 详细字段 ---', ...extra] : []),
@@ -834,7 +844,7 @@ function renderReview(value) {
   const recorded = reviewRecord(value, true);
   return [{ type: 'text', text: [
     `${summaryLine(value ?? {})}${value?.job_id ? `  job_id: ${value.job_id}` : ''}${value?.thread_id ? `  thread_id: ${value.thread_id}` : ''}`,
-    recorded, value?.verification_error && `核验记录异常：${errorText(value.verification_error)}`,
+    recorded, fallbackLine(value?.verification), value?.verification_error && `核验记录异常：${errorText(value.verification_error)}`,
     value?.status !== 'completed' && value?.error && `错误：${errorText(value.error)}`,
     ...(blockers.blockers.length ? ['--- 阻塞与待回答问题 ---', ...blockers.blockers.map((b) =>
       `${b.id} [${b.kind}] ${b.message}${b.question ? `\n需要回答：${b.question}` : ''}${b.resolution ? `\n解除条件/已有信息：${b.resolution}` : ''}`)] : []),

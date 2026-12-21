@@ -14,9 +14,18 @@ export function checkEngine(engine) {
 
 export const jobEngine = (job) => job?.engine ?? job?.task_options?.engine ?? 'codex';
 // lockEngine: every task, continuation and verification runs on defaultEngine, whatever the planner passes.
-// verifyEngine overrides it for verifications; their args.engine then only carries a Codex-quota takeover to Gemini.
-export const runEngine = (args, cfg, verification = false) => verification && cfg.verifyEngine ? (cfg.lockEngine ? cfg.verifyEngine : args.engine ?? cfg.verifyEngine)
-  : cfg.lockEngine ? cfg.defaultEngine ?? 'codex' : args.engine ?? (args.resume ? 'codex' : cfg.defaultEngine ?? 'codex');
+// Only internal verification routing can override a locked engine, never tool arguments.
+export function runEngine(args, cfg, verification = false, routing) {
+  if (verification && args.write === false && cfg.verifyFallback?.enabled) {
+    const target = routing?.verify_fallback_target;
+    if (target && target !== 'planner' && cfg.verifyFallback.chain.includes(target)) {
+      return target === 'gemini' ? 'gemini' : 'codex';
+    }
+    if (cfg.verifyEngine) return cfg.verifyEngine;
+  }
+  if (verification && cfg.verifyEngine) return cfg.lockEngine ? cfg.verifyEngine : args.engine ?? cfg.verifyEngine;
+  return cfg.lockEngine ? cfg.defaultEngine ?? 'codex' : args.engine ?? (args.resume ? 'codex' : cfg.defaultEngine ?? 'codex');
+}
 
 // 未锁定时规划端看到的是实际生效的默认引擎；以前只给一般建议（“常规工程用 Codex”），默认改成 Gemini 后规划端仍显式传 engine: "codex" 覆盖了配置。
 export function defaultEngineLine(cfg, codexQuotaUntil = 0) {
@@ -397,8 +406,8 @@ export function formatQuotaCapLine(capInfo) {
 // Codex 报额度用完时这一单结束的错误里带恢复时间（本机时区）：跨天写 try again at Nov 23rd, 2026 11:23 PM，当天只写 11:23 PM。
 // 返回恢复的毫秒时间戳；只有时刻时补上这单结束那天的日期，早于结束时间就算第二天；没有可解析的时间时从这单结束起停 30 分钟。
 // 这两种都要知道结束时间，不知道就不停，免得翻看旧任务时重新计时。不是额度错误返回 0。
-export function codexQuotaUntil(error, finishedAt) {
-  if (!/usage limit/i.test(error ?? '')) return 0;
+export function codexQuotaUntil(error, finishedAt, knownQuota = false) {
+  if (!knownQuota && !/usage limit/i.test(error ?? '')) return 0;
   const stated = /try again at ([^.\n]+)/i.exec(error)?.[1].replace(/(\d)(?:st|nd|rd|th)\b/, '$1').trim();
   const at = stated ? Date.parse(stated) : NaN;
   if (!Number.isNaN(at)) return at;

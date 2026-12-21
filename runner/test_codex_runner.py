@@ -257,6 +257,9 @@ FAKE_CODEX = textwrap.dedent(r"""
     elif mode == "permanent":
         say(type="turn.failed", error={"message": "401 Unauthorized"})
         sys.exit(1)
+    elif mode == "quota_code":
+        say(type="turn.failed", error={"code": "usage_limit_reached", "message": "Limit reached"})
+        sys.exit(1)
     elif mode == "refused_turn":
         say(type="thread.started", thread_id="THREAD-REFUSED")
         say(type="turn.failed", error={"message": "This content was flagged for possible example risk. "
@@ -6567,6 +6570,50 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["sandbox"], "read-only")
         self.assertIn('sandbox_mode="workspace-write"', self.calls()[0]["argv"])
         self.assertIn("--ephemeral", self.calls()[0]["argv"])
+
+    def test_verification_fallback_reserves_targets_and_persists_audit(self):
+        import codex_runner as runner
+
+        parent = self.stored_job("source", {"status": "completed"}, context=self.sample_context())
+        main, sol = "codex/gpt-6.3-astra", "codex/gpt-6.1-sol"
+        route = {"verify_fallback_from": main, "verify_fallback_target": sol, "verify_fallback_reason": "model_refused",
+                 "verify_fallback_attempted": [main, sol],
+                 "verify_fallback_history": [{"target": main, "reason": "model_refused", "job_id": "first"}]}
+        context = dict(self.sample_context(), verification_of=parent.name, write=False, routing=route)
+        prompt = json.dumps({"prompt": "verify independently", "context": context})
+        args = ("--context-json", "--model", sol)
+        child = self.invoke(*args, command="start", mode="quota_code", prompt=prompt)
+        duplicate = self.invoke(*args, command="start", prompt=prompt)
+        self.assertEqual(duplicate["error_kind"], "verification_already_attempted")
+        done = self.control("status", child["job_id"], "--wait", "30")
+        self.assertEqual(done["error_kind"], "quota_exhausted")
+        self.assertEqual(done["context"]["routing"], route)
+        self.assertEqual(done["task_options"]["model"], sol)
+        row, = self.control("list", "--verification-of", parent.name)["jobs"]
+        self.assertEqual({key: row["context"][key] for key in route}, route)
+        route.update(verify_fallback_from=sol, verify_fallback_target="gemini", verify_fallback_reason="quota_exhausted")
+        route["verify_fallback_history"].append({"target": sol, "reason": "quota_exhausted", "job_id": child["job_id"]})
+        route["verify_fallback_attempted"].append("gemini")
+        gemini = argparse.Namespace(engine="gemini", context=context)
+        with mock.patch.object(runner, "HOME", parent.parent.parent):
+            context["write"] = True
+            self.assertEqual(runner.start_job(gemini, "")["error_kind"], "bad_arguments")
+            context["write"] = False
+            with mock.patch.object(runner.subprocess, "Popen", side_effect=RuntimeError("worker interrupted")):
+                with self.assertRaisesRegex(RuntimeError, "worker interrupted"):
+                    runner.start_job(gemini, "")
+            self.assertEqual(runner.start_job(gemini, "")["error_kind"], "verification_already_attempted")
+
+    def test_verification_fallback_planner_review_round_trips(self):
+        parent = self.stored_job("source", {"status": "completed"}, context=self.sample_context())
+        audit = {"verify_fallback_from": "gemini", "verify_fallback_target": "planner",
+                 "verify_fallback_reason": "task_conflict_blocked", "verify_fallback_reads": ["src/product.txt"],
+                 "verify_fallback_attempted": ["gemini", "planner"], "verify_fallback_history": [
+                     {"target": "codex/gpt-6.1-sol", "reason": "quota_exhausted", "skipped": True},
+                     {"target": "gemini", "reason": "task_conflict_blocked", "job_id": "check"}]}
+        self.submit_review(parent.name, self.sample_review(**audit), reviewer="owner-a")
+        review = self.control("status", parent.name)["verification"]
+        self.assertEqual({key: review[key] for key in audit}, audit)
 
     def test_verification_schema_requires_severity_only_for_not_met(self):
         schema = RUNNER.parents[1] / "report.v2.schema.json"

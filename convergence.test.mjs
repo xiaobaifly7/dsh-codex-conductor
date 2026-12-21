@@ -15,13 +15,14 @@ const question = (id, kind = 'implementation') => ({
 });
 const caller = (id = owner, log = []) => ({ agent: { id, session: { header: { cwd: '/work' }, log } } });
 
-function fixture(t, config = {}) {
+function fixture(t, config = {}, verificationResults) {
   const root = mkdtempSync(path.join(tmpdir(), 'convergence-'));
   const state = path.join(root, 'dsh-codex-conductor');
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const records = new Map();
   const starts = [];
   const calls = [];
+  const handlers = {};
   let version = 'tree-1';
   const time = Date.now() / 1000 + 10;
   const add = (job_id, overrides = {}) => {
@@ -71,9 +72,13 @@ function fixture(t, config = {}) {
     const request = JSON.parse(options.stdin);
     starts.push(request);
     const verification = request.context.verification_of;
-    return add(`new-${starts.length}`, { context: request.context,
+    const job = add(`new-${starts.length}`, { context: request.context,
       ...(verification ? { verification_version: version, verification_scope: request.context.routing?.verification_scope } : {}),
       structured: { criteria: request.context.acceptance.map(criterion => ({ criterion, status: 'met', evidence: '现场核对' })) } });
+    if (verification && verificationResults) {
+      Object.assign(job, { engine: pick('--engine') ?? 'codex', task_options: { model: pick('--model') } }, verificationResults.shift());
+    }
+    return job;
   };
   // disposers collects what the plugin registers with ctx.effect, so a test can unload the instance.
   const load = (overrides = {}, plugin = apply, disposers) => {
@@ -82,7 +87,8 @@ function fixture(t, config = {}) {
     process.env.LOCALAPPDATA = root;
     try {
       const effect = disposers && ((setup) => { const dispose = setup(); if (dispose) disposers.push(dispose); });
-      plugin({ tools: { register(tool) { tools[tool.name] = tool; }, guard() {} }, on() {}, ...(effect ? { effect } : {}) },
+      plugin({ tools: { register(tool) { tools[tool.name] = tool; }, guard(fn) { handlers.guard = fn; } },
+        on(name, fn) { handlers[name] = fn; }, ...(effect ? { effect } : {}) },
         { autoVerify: 'off', closeoutGuard: false, continueFreshAboveTokens: 0,
           reportSchema: '/fixtures/report.v2.schema.json', ...config, ...overrides }, run);
     } finally {
@@ -91,8 +97,198 @@ function fixture(t, config = {}) {
     }
     return tools;
   };
-  return { records, add, load, starts, calls, state, setVersion(value) { version = value; } };
+  return { records, add, load, starts, calls, handlers, state, setVersion(value) { version = value; } };
 }
+
+const astra = 'codex/gpt-6.3-astra';
+const sol = 'codex/gpt-6.1-sol';
+const failedCheck = { status: 'failed', execution_status: 'failed', report_status: 'missing', structured: undefined };
+const refused = { ...failedCheck, error_kind: 'model_refused', refusal_scope: 'full' };
+const exhausted = { ...failedCheck, error_kind: 'quota_exhausted', error: 'Model quota exhausted' };
+
+function fallbackFixture(t, config = {}, results = []) {
+  const h = fixture(t, {
+    defaultEngine: 'codex', lockEngine: true, model: sol, verifyEngine: 'codex', verifyModel: astra,
+    verifyServiceTier: 'default', readOnlyEffort: 'high', gemini: { command: 'C:/tools/agy.exe', model: 'configured-gemini' },
+    closeoutGuard: true, closeoutEvidence: 'independent', verifyFallback: { enabled: true }, ...config,
+  }, results);
+  h.add('original', { cwd: 'D:/project', context: { must_verify: [1] }, files_changed: [{ path: 'docs/report.md' }],
+    structured: { criteria: acceptance.map(criterion => ({ criterion, status: 'met', evidence: '日志可核对' })) } });
+  const tools = h.load();
+  const verify = (job_id = 'original') => tools.codex_verify.execute({ job_id, engine: 'gemini', model: sol,
+    routing: { verify_fallback_target: 'gemini' }, samples: 3, focus: '检查原始读数' }, caller());
+  const status = job_id => tools.codex_status.execute({ job_id }, caller());
+  const close = () => tools.codex_review.execute({ job_id: 'original', status: 'verified',
+    criteria: acceptance.map((_, i) => ({ index: i + 1, status: 'met', evidence: '核对了原始日志' })) }, caller());
+  const options = () => h.calls.filter(([argv]) => argv[0] === 'start').map(([argv]) =>
+    ['--engine', '--model', '--effort', '--service-tier'].map(name => argv.includes(name) ? argv[argv.indexOf(name) + 1] : null));
+  return { ...h, verify, status, close, tools, options };
+}
+
+test('verifyFallback: a locked primary refusal starts read-only Sol and only the successful check satisfies must_verify', async t => {
+  const h = fallbackFixture(t);
+  const loaded = JSON.parse(readFileSync(path.join(h.state, 'loaded.json'), 'utf8'));
+  assert.equal(loaded.verifyServiceTier, 'default');
+  assert.deepEqual(loaded.verifyFallback, { enabled: true, chain: [sol, 'gemini', 'planner'],
+    onRefusal: true, onTaskConflictBlocked: true, onQuotaExhausted: true });
+  await h.verify();
+  assert.deepEqual(h.options(), [[null, astra, 'high', 'default']]);
+  Object.assign(h.records.get('new-1'), refused);
+  await assert.rejects(h.close(), /codex_verify/);
+  const result = await h.status('new-1');
+  assert.equal(result.fallback?.verify_fallback_target, sol, result.next);
+  assert.deepEqual(h.options()[1], [null, sol, 'high', 'default']);
+  const first = h.starts[0].context;
+  const { routing, write, verification_of, acceptance: targets } = h.starts[1].context;
+  assert.equal(write, false);
+  assert.equal(verification_of, 'original');
+  assert.deepEqual(targets, first.acceptance);
+  assert.equal(routing.verification_scope, first.routing.verification_scope);
+  assert.equal(routing.verify_fallback_from, astra);
+  assert.equal(routing.verify_fallback_reason, 'model_refused');
+  assert.deepEqual(routing.verify_fallback_attempted, [astra, sol]);
+  await assert.rejects(h.verify(), /复用核验 new-2/);
+  const closed = await h.close();
+  assert.equal(closed.verification_status, 'verified');
+  assert.equal(closed.verification.verify_fallback_target, sol);
+});
+
+test('verifyFallback: two immediate refusals reach Gemini with ordered history and independent evidence', async t => {
+  const h = fallbackFixture(t, { allowHostAccess: true, defaultEngine: 'gemini' }, [refused, refused]);
+  h.records.get('original').sandbox = 'danger-full-access';
+  const result = await h.verify();
+  assert.deepEqual(h.options(), [[null, astra, 'high', 'default'], [null, sol, 'high', 'default'],
+    ['gemini', 'configured-gemini', null, null]], result.next);
+  const { context } = h.starts[2];
+  const argv = h.calls.filter(([args]) => args[0] === 'start').map(([args]) => args);
+  assert.deepEqual(argv.map(args => args.includes('danger-full-access')), [true, false, false]);
+  assert.equal(context.write, false);
+  assert.equal(context.verification_of, 'original');
+  assert.equal(context.routing.verify_fallback_from, sol);
+  assert.equal(context.routing.verify_fallback_target, 'gemini');
+  assert.deepEqual(context.routing.verify_fallback_attempted, [astra, sol, 'gemini']);
+  assert.deepEqual(context.routing.verify_fallback_history.map(({ target, reason }) => [target, reason]),
+    [[astra, 'model_refused'], [sol, 'model_refused']]);
+  await assert.rejects(h.verify(), /复用核验 new-3/);
+  assert.equal((await h.close()).verification_status, 'verified');
+});
+
+test('verifyFallback: planner reads only the original scope and must cite observed evidence before independent closeout', async t => {
+  const h = fallbackFixture(t, { workspaces: ['/work'], plannerReads: 'products' }, [refused, refused, refused]);
+  const original = h.records.get('original');
+  original.structured.criteria[1].status = 'not_met';
+  const value = await h.verify();
+  assert.equal(h.starts.length, 3);
+  const permit = value.fallback.fallback.fallback;
+  assert.equal(permit.verify_fallback_target, 'planner', value.next);
+  assert.equal(permit.job_id, 'original');
+  assert.deepEqual(permit.verify_fallback_attempted, [astra, sol, 'gemini', 'planner']);
+  assert.match(value.next, /astra.*model_refused.*sol.*model_refused.*gemini.*model_refused.*DeepSeek/);
+  const file = 'D:/project/docs/source.md';
+  const call = (name, file_path = file, ownerId = owner) => ({ ...caller(ownerId), name, arguments: { file_path } });
+  const read = () => call('read');
+  const submit = () => h.tools.codex_review.execute({ job_id: original.job_id, status: 'verified',
+    criteria: acceptance.map((_, i) => ({ index: i + 1, status: 'met', evidence: `docs/source.md 第 ${i + 1} 行与实际读数一致` })) }, caller());
+  const execute = h.handlers['tools/execute'];
+  const denied = async exec => {
+    const result = await execute(exec, () => assert.fail('a denied tool must not run'));
+    assert.equal(result.isError, true);
+  };
+  assert.ok(h.handlers.guard(call('write')));
+  assert.equal(h.handlers.guard(read()), undefined);
+  await denied(call('read', 'D:/project/docs/../outside.md'));
+  await denied(call('read', file, 'other'));
+  await execute(read(), async () => ({ isError: true }));
+  await assert.rejects(submit(), /实查/);
+  await execute(read(), async () => ({ content: [{ type: 'text', text: '实测记录' }] }));
+  await assert.rejects(h.close(), /实查/);
+  const closed = await submit();
+  assert.equal(closed.verification_status, 'verified');
+  assert.equal(closed.verification.verify_fallback_target, 'planner');
+  assert.deepEqual(closed.verification.verify_fallback_reads, ['d:/project/docs/source.md']);
+  await denied(read());
+  await h.status('new-3');
+  await denied(read());
+  assert.equal(h.starts.length, 3);
+});
+
+test('verifyFallback: only an explicit task_conflict with a blocked criterion advances, blocked checks are never reused', async t => {
+  for (const [kind, evidence] of [['task_conflict', '任务要求冲突'], ['environment', '环境不可用'],
+    [null, '缺少证据'], [null, '命令失败，task_conflict'], ['task_conflict', null]]) {
+    const h = fallbackFixture(t);
+    await h.verify();
+    const job = h.records.get('new-1');
+    if (kind) job.structured.blockers.push(question('check', kind));
+    if (evidence) {
+      Object.assign(job.structured.criteria[0], { status: 'blocked', evidence });
+      job.criteria_counts = { blocked: 1 };
+    }
+    const result = await h.status(job.job_id);
+    if (kind === 'task_conflict' && evidence) {
+      assert.equal(result.fallback?.verify_fallback_reason, 'task_conflict_blocked', result.next);
+      assert.equal(h.options()[1][1], sol);
+    } else {
+      assert.equal(h.starts.length, 1, result.next);
+      if (evidence) {
+        await h.verify();
+        assert.equal(h.options()[1][1], astra);
+      }
+    }
+  }
+});
+
+test('verifyFallback: switches, disk quota and ordinary write refusals never trigger routing', async t => {
+  for (const [verifyFallback, result] of [[undefined, refused], [{ enabled: true, onRefusal: false }, refused],
+    [{ enabled: true, onQuotaExhausted: false }, exhausted],
+    [{ enabled: true }, { ...failedCheck, error_kind: 'permanent', error: 'Disk quota exceeded' }],
+    [{ enabled: true }, { ...failedCheck, error_kind: 'permanent', error: 'Disk quota exhausted' }]]) {
+    const h = fallbackFixture(t, { verifyFallback }, [result]);
+    await h.verify();
+    assert.equal(h.starts.length, 1);
+  }
+  const h = fallbackFixture(t, { verifyFallback: { enabled: true, onTaskConflictBlocked: false } });
+  await h.verify();
+  const job = h.records.get('new-1');
+  job.structured.blockers.push(question('check', 'task_conflict'));
+  job.structured.criteria[0].status = 'blocked';
+  job.criteria_counts = { blocked: 1 };
+  await h.status(job.job_id);
+  Object.assign(h.records.get('original'), refused);
+  await h.status('original');
+  assert.equal(h.starts.length, 1);
+});
+
+test('verifyFallback: model cooldown skips Astra for another source and leaves ordinary writes locked', async t => {
+  const h = fallbackFixture(t, {}, [exhausted]);
+  const result = await h.verify();
+  assert.equal(result.fallback?.verify_fallback_reason, 'quota_exhausted', result.next);
+  assert.equal(h.options()[1][1], sol);
+  h.add('other', { files_changed: [{ path: 'docs/report.md' }] });
+  const next = await h.verify('other');
+  assert.equal(next.verify_fallback?.verify_fallback_target, sol, next.next);
+  assert.deepEqual(next.verify_fallback.verify_fallback_attempted, [sol]);
+  assert.ok(next.verify_fallback.verify_fallback_until > Date.now());
+  assert.equal(h.starts[2].context.verification_of, 'other');
+  await h.tools.codex_run.execute({ task: 'Update docs/other.md.', acceptance, write: true, engine: 'gemini',
+    scope: ['docs/other.md'] }, caller('separate-writer'));
+  assert.deepEqual(h.options()[3].slice(0, 2), [null, sol]);
+});
+
+test('verifyFallback: pool-wide exhaustion skips every Codex target, even across concurrent status and replay', async t => {
+  const h = fallbackFixture(t, { verificationReuse: false, verifyFallback: { enabled: true, chain: [sol, 'codex/other', 'gemini'] } });
+  await h.verify();
+  Object.assign(h.records.get('new-1'), failedCheck, { error_kind: 'permanent', error: 'Account usage limit reached' });
+  await Promise.all([h.status('new-1'), h.status('new-1')]);
+  assert.deepEqual(h.options(), [[null, astra, 'high', 'default'], ['gemini', 'configured-gemini', null, null]]);
+  const { routing } = h.starts[1].context;
+  assert.deepEqual(routing.verify_fallback_attempted, [astra, 'gemini']);
+  assert.deepEqual(routing.verify_fallback_history.filter(item => item.skipped).map(item => item.target), [sol, 'codex/other']);
+  Object.assign(h.records.get('new-2'), refused);
+  assert.match((await h.status('new-2')).fallback.error, /回退链已耗尽/);
+  const reloaded = h.load();
+  for (const job_id of ['new-1', 'new-2']) await reloaded.codex_status.execute({ job_id }, caller());
+  assert.equal(h.starts.length, 2);
+});
 
 test('repeat after two identical blocking outcomes survives reload and only follows dispatch ownership', async t => {
   const harness = fixture(t);

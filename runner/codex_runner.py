@@ -2275,10 +2275,13 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     completed_at = time.monotonic()
                 elif kind == "turn.failed":
                     state["failed"] = True
-                    state["error"] = (ev.get("error") or {}).get("message") or json.dumps(ev, ensure_ascii=False)
+                    problem = ev.get("error") or {}
+                    state["error"] = problem.get("message") or json.dumps(ev, ensure_ascii=False)
+                    if problem.get("code") in ("quota_exhausted", "usage_limit_reached"):
+                        state["quota_exhausted"] = True
                     if gemini:
-                        state["gemini_quota_kind"] = (ev.get("error") or {}).get("quota_kind")
-                        state.update(provider_failure_fields(ev.get("error") or {}))
+                        state["gemini_quota_kind"] = problem.get("quota_kind")
+                        state.update(provider_failure_fields(problem))
                     completed_at = time.monotonic()
                 elif kind == "error" and not (gemini and state["failed"]):
                     # Retry notices also arrive as top-level errors, so this alone does not end the turn.
@@ -5776,6 +5779,9 @@ def execute(args, prompt, run_dir):
                     details["retry_budget_exhausted"] = True
             if not can_retry:
                 infra = infra_failure(kind, state)
+                # Preserve provider retry and account switching before exposing a typed verification failure.
+                if verification and state.get("quota_exhausted") and kind in ("permanent", "provider_permanent", "incomplete"):
+                    kind, infra = "quota_exhausted", True
                 if baseline is not None and infra:
                     base["fallback_safe"] = True
                 runner_event(run_dir, attempt, "finalizing", kind, **details)
@@ -6511,6 +6517,19 @@ def last_activity(events):
     return None
 
 
+VERIFY_FALLBACK_FIELDS = {"verify_fallback_from", "verify_fallback_target", "verify_fallback_reason",
+                          "verify_fallback_attempted", "verify_fallback_history"}
+VERIFY_FALLBACK_REASONS = ("model_refused", "task_conflict_blocked", "quota_exhausted")
+
+
+def valid_fallback_history(history):
+    return isinstance(history, list) and all(
+        isinstance(row, dict) and set(row) <= {"target", "reason", "job_id", "skipped"} and
+        isinstance(row.get("target"), str) and row.get("reason") in VERIFY_FALLBACK_REASONS and
+        ("skipped" not in row or isinstance(row["skipped"], bool)) and
+        ("job_id" not in row or isinstance(row["job_id"], str)) for row in history)
+
+
 def task_context(value):
     fields = {"owner", "task", "acceptance", "write"}
     optional = {"continuation", "dispatcher", "verification_of", "fallback_of", "routing", "must_verify"}
@@ -6539,10 +6558,11 @@ def task_context(value):
             raise ValueError(f"context.{field}: {e}") from e
     # routing: how the plugin dispatched this job (fresh/resume, parent thread, verify_previous), for later analysis.
     if "routing" in value and (not isinstance(value["routing"], dict) or any(
+            not valid_fallback_history(v) if k == "verify_fallback_history" else
             not isinstance(k, str) or not (v is None or isinstance(v, (str, int, bool)) or
                                            (isinstance(v, list) and all(isinstance(i, str) for i in v)))
             for k, v in value["routing"].items())):
-        raise ValueError("context.routing must map names to strings, numbers, booleans or string lists")
+        raise ValueError("Invalid context.routing value or verification fallback history")
     if "dispatcher" in value:
         dispatcher = value["dispatcher"]
         if (not isinstance(dispatcher, dict) or set(dispatcher) != {"version", "revision", "pid"} or
@@ -7464,11 +7484,22 @@ def check_planner_resolution(value, review, resolution):
 
 def validate_review(review, value, submitting=False):
     fields = {"status", "criteria", "notes", "accepted_deviations"}
-    if (not isinstance(review, dict) or not fields <= set(review) or set(review) - fields - {"blockers", "report_rows"} or
+    optional = {"blockers", "report_rows", "verify_fallback_reads"} | VERIFY_FALLBACK_FIELDS
+    if (not isinstance(review, dict) or not fields <= set(review) or set(review) - fields - optional or
             not isinstance(review["status"], str) or
             review["status"] not in ("verified", "report_accepted", "needs_changes", "accepted_deviations") or
             not isinstance(review["notes"], str) or not valid_blockers(review.get("blockers", []))):
         raise ValueError("Invalid review fields, status, notes or blockers")
+    if any(key.startswith("verify_fallback_") for key in review):
+        if (not isinstance(review.get("verify_fallback_from"), str) or
+                not isinstance(review.get("verify_fallback_target"), str) or
+                review.get("verify_fallback_reason") not in VERIFY_FALLBACK_REASONS or
+                not valid_fallback_history(review.get("verify_fallback_history")) or
+                not isinstance(review.get("verify_fallback_attempted"), list) or
+                not all(isinstance(item, str) for item in review["verify_fallback_attempted"]) or
+                not isinstance(review.get("verify_fallback_reads", []), list) or
+                not all(isinstance(path, str) and path.strip() for path in review.get("verify_fallback_reads", []))):
+            raise ValueError("Invalid verification fallback audit fields")
     if submitting and value.get("error_kind") == "model_refused":
         if review["status"] not in ("needs_changes", "accepted_deviations"):
             raise ValueError("A model refusal cannot be verified or accepted as a completed report")
@@ -8255,6 +8286,8 @@ def verification_scan_row(job):
         row["thread_id"] = job["thread_id"]
     context = job.get("context") or {}
     row["context"] = {key: context[key] for key in ("owner", "write", "verification_of") if key in context}
+    route = context.get("routing") or {}
+    row["context"].update({key: route[key] for key in VERIFY_FALLBACK_FIELDS if key in route})
     if parent := (context.get("routing") or {}).get("planner_parent_job_id"):
         row["context"]["planner_parent_job_id"] = parent
         row["task_options"] = job.get("task_options")
@@ -8325,6 +8358,7 @@ def list_jobs(args):
                             "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_intent_branch", "worktree_lock_base",
                             "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_base", "worktree_lock_all",
                             "verification_base", "worktree_trusted_merge_refs", "worktree_selection",
+                            *VERIFY_FALLBACK_FIELDS, "verify_fallback_job", "verify_fallback_until",
                             "worktree_verify_owner", "worktree_verify_slot", "intent_id",
                             "auto_resolve", "auto_resolve_conflict_key", "auto_resolve_kind", "auto_resolve_attempt",
                             "auto_resolve_target_branch", "auto_resolve_source_job_id", "auto_resolve_source_slot_id",
@@ -9231,12 +9265,32 @@ def start_planner_verification(args, prompt):
 
 
 def start_job(args, prompt, *, reservation=None):
-    if reservation is None and not claim_continuation(getattr(args, "context", None) or {}):
+    context = getattr(args, "context", None) or {}
+    route = context.get("routing") or {}
+    target = route.get("verify_fallback_target")
+    if target is not None:
+        actual = "gemini" if args.engine == "gemini" else args.model
+        if (not context.get("verification_of") or context.get("write") is not False or target != actual or
+                (args.engine == "codex" and not target.startswith("codex/")) or
+                route.get("verify_fallback_reason") not in VERIFY_FALLBACK_REASONS or reservation is not None or
+                route.get("planner_verify_parent") or route.get("refusal_permit_at")):
+            return {"status": "failed", "error_kind": "bad_arguments", "retryable": False,
+                    "error": "Fallback requires a matching read-only verification"}
+        # Claim the target in the original job before publishing the child, even across host restarts.
+        reservation = job_directory(context["verification_of"]) / f"verify-{quote(target, safe='')}.json"
+    if reservation is None and not claim_continuation(context):
         return {"status": "failed", "error_kind": "planner_already_reserved", "retryable": False,
                 "error": "A planner child has already claimed this job."}
     job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     if reservation:
-        with reservation.open("x", encoding="utf-8") as record:
+        try:
+            record = reservation.open("x", encoding="utf-8")
+        except FileExistsError:
+            if target is None:
+                raise
+            return {"status": "failed", "error_kind": "verification_already_attempted", "retryable": False,
+                    "error": "Verification fallback target already attempted for this job"}
+        with record:
             json.dump({"owner": args.context["owner"], "job_id": job_id}, record)
             record.flush()
             os.fsync(record.fileno())

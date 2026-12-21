@@ -492,6 +492,13 @@ class AdapterTests(unittest.TestCase):
                     self.assertEqual(failed["error"]["quota_kind"],
                                      "provider_permanent" if delay == "301s" else "transient")
 
+    def test_exhausted_quota_code_survives_a_generic_provider_message(self):
+        problem = {"code": 429, "message": "Resource exhausted", "details": [
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "domain": "cloudcode-pa.googleapis.com",
+             "reason": "QUOTA_EXHAUSTED"}]}
+        failed = list(agy_runner.EventAdapter().events({"event": "error", "error": problem}))[-1]
+        self.assertEqual(failed["error"]["code"], "quota_exhausted")
+
     def test_invalid_retry_info_does_not_publish_a_delay(self):
         for delay in (None, "invalid", "-1s", {"seconds": 2}):
             with self.subTest(delay=delay):
@@ -897,7 +904,9 @@ class WindowsCancelTests(unittest.TestCase):
             if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $user) {exit 15}
             [Console]::WriteLine('private')
         """
-        with tempfile.TemporaryDirectory() as folder:
+        # Windows hard links require the fixture to share the supervisor's secret volume.
+        local_temp = Path(os.environ["LOCALAPPDATA"]) / "Temp" if os.name == "nt" else None
+        with tempfile.TemporaryDirectory(dir=local_temp) as folder:
             job = Path(folder).name
             if os.name == "nt":
                 local = Path(os.environ["LOCALAPPDATA"])

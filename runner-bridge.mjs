@@ -333,7 +333,7 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
       if (timeout > MAX_TASK_TIMEOUT_SECONDS) throw new Error(`timeout_seconds: 当前配置已超过 ${MAX_TASK_TIMEOUT_SECONDS} 秒，不能调小现有执行上限`);
     }
     const argv = ['start', '--cwd', cwd];
-    const engine = runEngine(args, cfg, Boolean(context?.verification_of));
+    const engine = runEngine(args, cfg, Boolean(context?.verification_of), context?.routing);
     const repeat = cfg.repeatFailureGuard ?? REPEAT_FAILURE_DEFAULTS;
     argv.push('--repeat-guard', repeat.enabled ? 'on' : 'off', '--repeat-min-seconds', String(repeat.minSeconds),
       '--repeat-failures', String(repeat.failures), '--repeat-window-hours', String(repeat.windowHours));
