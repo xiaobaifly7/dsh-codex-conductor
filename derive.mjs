@@ -977,7 +977,9 @@ export function extractTerminalOutputText(terminal) {
   return parts.join('\n\n').trim();
 }
 
-function truncateForCard(text, maxChars = 3600) {
+const SUBAGENT_RESULT_LIMIT = 60_000;
+
+function truncateForCard(text, maxChars = SUBAGENT_RESULT_LIMIT) {
   const clean = String(text ?? '').trim();
   if (!clean) return '';
   const chars = Array.from(clean);
@@ -2316,7 +2318,7 @@ function summarizeToolArg(name, argsRaw) {
   return '';
 }
 
-export async function readSubagentTranscript({ ctx, childId, signal, maxMessages = 80, maxCharsPerMessage = 6000 } = {}) {
+export async function readSubagentTranscript({ ctx, childId, signal, maxMessages = 80, maxCharsPerMessage } = {}) {
   if (typeof childId !== 'string' || !childId) {
     return { childId: '', title: null, mode: null, totalEvents: 0, totalMessages: 0, messages: [], truncated: false };
   }
@@ -2365,7 +2367,7 @@ export async function readSubagentTranscript({ ctx, childId, signal, maxMessages
   let pendingReasoning = '';
 
   const flushAssistant = ({ text, toolCalls, reasoning, time, seq }) => {
-    const cleanText = clipText(text, maxCharsPerMessage);
+    const cleanText = clipText(text, maxCharsPerMessage ?? SUBAGENT_RESULT_LIMIT);
     const mergedTools = [...pendingToolCalls, ...(toolCalls ?? [])];
     const cleanReasoning = clipText(reasoning || pendingReasoning, 300);
     pendingToolCalls = [];
@@ -2403,7 +2405,7 @@ export async function readSubagentTranscript({ ctx, childId, signal, maxMessages
       if (!cleaned) continue;
       messages.push({
         role: 'user',
-        text: clipText(cleaned, maxCharsPerMessage),
+        text: clipText(cleaned, maxCharsPerMessage ?? 6000),
         time: ev.time ?? null,
         seq: ev.seq ?? null,
       });
