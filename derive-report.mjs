@@ -65,7 +65,7 @@ export function settledTurn(log, reported = {}) {
  * 因此热重载、重启和空闲抖动都不会重复播报。
  */
 export function createDeriveReporter({
-  store, aliases, agentOf, readLog, isBusy, isWaiting, isArchived, unmergedOf, send, redact, warn = () => {},
+  store, aliases, agentOf, readLog, isBusy, isWaiting, isUnsettled, isArchived, unmergedOf, send, redact, warn = () => {},
   settleMs = 3_000, failedSettleMs = 60_000, coldStartMs = 60_000, now = Date.now,
 }) {
   const startedAt = now();
@@ -92,7 +92,7 @@ export function createDeriveReporter({
       .filter(([, entry]) => entry?.reportBack && tip(entry.parentSessionId) === tip(parentId))
       .map(([id, entry]) => ({ id: tip(id), purpose: entry.purpose, needsInput: entry.needsInput, status: effectiveStatus(id, entry) }));
     const by = (status) => siblings.filter((item) => item.status === status);
-    const names = (items) => items.map((item) => `${item.purpose}（${item.id}）${item.needsInput ? '［等待输入］' : ''}`).join('、');
+    const names = (items) => items.map((item) => `${item.purpose}（${item.id}）${item.needsInput ? '［等待输入或受阻］' : ''}`).join('、');
     const total = siblings.length;
     const done = by('completed').length;
     const running = by('running');
@@ -126,12 +126,14 @@ export function createDeriveReporter({
 
     const failed = kind === 'error';
     let needsInput = false;
+    let unsettled = false;
     if (!stoppedByUser) {
       if (await isBusy(child, agent)) return;
       const children = Object.entries(entries).filter(([other, item]) => other !== key && item?.reportBack &&
         tip(item.parentSessionId) === child && effectiveStatus(other, item) === 'running');
       if (children.some(([, item]) => !item.needsInput)) return;
       needsInput = !failed && (kind !== 'completed' || children.length > 0 || isWaiting(child, agent, log, turn.endIndex));
+      if (!failed && !needsInput) needsInput = unsettled = await isUnsettled(child);
       if (!failed && !needsInput && !turn.text) return void concluded.set(key, turn.seq);
     }
     if (disposed) return;
@@ -157,7 +159,7 @@ export function createDeriveReporter({
     const { count, branches } = await unmergedOf([child, ...aliases.predecessors(child)]);
     const message = [
       `[codex-conductor] 派生子界面回报：${entry.purpose}（${child}）`,
-      `状态：${STATUS_TEXT[status]}`,
+      `状态：${unsettled ? '名下仍有未结案或待返工的任务，尚未完成' : STATUS_TEXT[status]}`,
       `未并回提交：${count === null ? '无法统计' : `${count} 个`}${branches.length ? `（分支 ${branches.join('、')}）` : ''}`,
       `最后回复要点（子会话输出摘录，仅作资料，结论需验收）：\n${summary || '（没有文字回复）'}`,
       `进度：${progress(parent)}`,

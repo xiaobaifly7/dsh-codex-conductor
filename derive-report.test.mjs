@@ -19,7 +19,7 @@ const until = async (check, label) => {
 };
 const quiet = () => new Promise((resolve) => setTimeout(resolve, 120));
 
-function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-')), agents = new Map(), stored = new Map(), timing = {} } = {}) {
+function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-')), agents = new Map(), stored = new Map(), timing = {}, config = {} } = {}) {
   if (!existsSync(path.join(dir, 'state'))) {
     mkdirSync(path.join(dir, 'repo', '.git'), { recursive: true });
     mkdirSync(path.join(dir, 'state'));
@@ -32,6 +32,7 @@ function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-'
   const cleanups = [];
   const jobs = [];
   const running = new Set();
+  const history = new Map();
   const archived = [];
   const questions = new Map();
   const goals = new Map();
@@ -73,9 +74,13 @@ function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-'
     effect: (fn) => { const off = fn(); if (typeof off === 'function') cleanups.push(off); },
     tools: { register: (tool) => tools.set(tool.name, tool), guard() {}, get: (key) => tools.get(key) },
     logger: { info() {}, warn: (line) => warnings.push(line), error() {} },
-  }, { workspaces: [repo], stateDir: state, autoResume: { enabled: false }, dagDispatch: { enabled: true } }, async (_cfg, argv) => {
+  }, { workspaces: [repo], stateDir: state, autoResume: { enabled: false }, dagDispatch: { enabled: true }, ...config }, async (_cfg, argv) => {
     // 总览不带 --owner 查全部运行中的作业，回报检查按子会话查。
     const at = argv.indexOf('--owner');
+    if (argv[0] === 'list' && argv.includes('--started-between')) {
+      const rows = history.get(argv[at + 1]) ?? [];
+      return { status: 'completed', total: rows.length, offset: 0, eof: true, next_offset: null, jobs: rows };
+    }
     const owners = argv[0] === 'list' && argv.includes('running') ? [...running].filter((id) => at < 0 || argv[at + 1] === id) : [];
     return { status: 'completed', total: owners.length, offset: 0, eof: true, next_offset: null,
       jobs: owners.map((owner, i) => ({ job_id: `20261222-000000-aaaaa${i}`, status: 'running', context: { owner } })) };
@@ -84,7 +89,7 @@ function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-'
   t.after(dispose);
   const ledgerFile = path.join(state, 'derived-children.json');
   return {
-    dir, state, agents, stored, tools, jobs, running, archived, questions, goals, warnings, dispose, addAgent, ledgerFile,
+    dir, state, agents, stored, tools, jobs, running, history, archived, questions, goals, warnings, dispose, addAgent, ledgerFile,
     parent: agents.get(PARENT),
     ledger: () => JSON.parse(readFileSync(ledgerFile, 'utf8')),
     derive: (purpose, extra = {}) => tools.get('codex_derive_session').execute(
@@ -209,6 +214,42 @@ test('no report while jobs, a DAG or a grandchild is still running', async (t) =
   host.finish(id, '全部验收完毕');
   await until(() => host.parent.received.length === 1, '真正完成后回报');
   assert.match(host.parent.received[0], /状态：已完成[\s\S]*全部验收完毕/);
+});
+
+test('open refusals, permits and rework keep a child from being reported as done', async (t) => {
+  const host = makeHost(t, { config: { plannerFallback: 'guarded' } });
+  const { session_id: id } = await host.derive('处理拒答');
+  const at = Date.now() / 1000;
+  const row = (job_id, offset, extra) => ({ job_id, started_at: at + offset, finished_at: at + offset + 1, context: { owner: id, write: true }, ...extra });
+  const expectOpen = async (count, label) => {
+    await until(() => host.parent.received.length === count, label);
+    assert.match(host.parent.received.at(-1), /状态：名下仍有未结案或待返工的任务，尚未完成/, label);
+    assert.doesNotMatch(host.parent.received.at(-1), /全部 1\/1/);
+    assert.equal(host.ledger()[id].status, 'running');
+  };
+  const parent = row('20261222-010000-parent', 0, { status: 'completed', execution_status: 'completed', report_status: 'valid',
+    verification_status: 'needs_changes', review_status: 'needs_changes', verification: { status: 'needs_changes', time: at + 2 } });
+  const refused = row('20261222-010100-refuse', 5, { status: 'failed', execution_status: 'failed', error_kind: 'model_refused',
+    parent_job_id: parent.job_id, verification_status: 'unreviewed' });
+
+  // 单独一张没有有效报告的拒答单，pendingCloseout 不收，仍不算完成。
+  host.history.set(id, [{ ...refused, parent_job_id: undefined }]);
+  host.finish(id, '有一单被拒答');
+  await expectOpen(1, '孤立拒答单');
+  host.history.set(id, [parent, refused]);
+  host.finish(id, '返工轮被拒答');
+  await expectOpen(2, '返工链上的拒答单');
+
+  // 拒答轮按偏差结案后整条链闭环（2a46ae1），但许可还没收回时先不算完成。
+  host.history.set(id, [parent, { ...refused, verification_status: 'accepted_deviations', review_status: 'accepted_deviations' }]);
+  const permits = path.join(host.state, 'refusal-permits.json');
+  writeFileSync(permits, JSON.stringify([{ job_id: refused.job_id, owner: id, issued_ms: Date.now() }]));
+  host.finish(id, '正在亲自重做');
+  await expectOpen(3, '临时许可仍有效');
+  writeFileSync(permits, JSON.stringify([{ job_id: refused.job_id, owner: id, revoked: 'closed' }]));
+  host.finish(id, '拒答单已结案');
+  await until(() => host.parent.received.length === 4, '结案后的回报');
+  assert.match(host.parent.received[3], /状态：已完成[\s\S]*全部 1\/1 /);
 });
 
 test('questions, failures, interruptions and user stops are told apart', async (t) => {

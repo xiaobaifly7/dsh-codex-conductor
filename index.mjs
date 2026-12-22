@@ -16152,6 +16152,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     readLog: async (id) => (await ctx.get?.('sessionQuery')?.readSession?.(id))?.events,
     isBusy: derivedChildBusy,
     isWaiting: (id, agent, log, endIndex) => (agent ? waitingForPermitInput(agent, endIndex) : unansweredPrompt(log, endIndex)),
+    isUnsettled: derivedChildUnsettled,
     isArchived: (id) => Boolean(workspaces()?.archivedSessionIds?.includes?.(id)),
     unmergedOf: (ids) => countUnmergedCommits(stateDirectory, ids, lifetime.signal),
     redact: (ids, text) => redactLintText(ids.reduce((value, id) => secrets.redact(id, value), text)),
@@ -16174,6 +16175,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const running = await conductor.list({ owner: id, also_owners: aliases.predecessors(id), status: 'running', limit: 1 }, lifetime.signal);
     return !Array.isArray(running?.jobs) || Boolean(running.error_kind) || (running.status != null && running.status !== 'completed') ||
       running.total !== 0 || running.eof === false;
+  }
+  // 任务都停了，但还有待验收、待返工或没结案的拒答单（含仍有效的临时许可）：可以回报，不能算完成。
+  async function derivedChildUnsettled(id) {
+    if (readPermits().some(item => item.owner === id && !item.revoked && item.kind !== 'gemini_write' && Date.now() < item.issued_ms + permitLifetime)) return true;
+    const listing = {};
+    const jobs = await sessionJobs(id, lifetime.signal, closeoutFrom, listing);
+    if (listing.reworkHistoryIncomplete) throw new Error('任务历史不完整，暂不判断是否完成');
+    if (cfg.closeoutGuard !== false) {
+      const pending = pendingCloseout(jobs, closeoutFrom, reworkFrom);
+      if (pending.unreviewed.length || pending.needsChanges.length) return true;
+    }
+    const rounds = jobs.filter(job => !job.context?.verification_of).sort((a, b) => a.started_at - b.started_at);
+    const closed = new Set(rounds.filter(job => CLOSED.includes(job.verification_status)).map(job => job.job_id));
+    return rounds.some(job => job.error_kind === 'model_refused' && ![...roundChain(job, rounds).ids].some(jobId => closed.has(jobId)));
   }
   async function sendDeriveReport(parent, message, canNotify) {
     let injected = false;
