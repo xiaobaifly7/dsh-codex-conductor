@@ -5412,6 +5412,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((hung["status"], hung["attempts"]), ("completed", 2), hung)
         self.assertIs(hung.get("command_hung"), True)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_gemini_background_task_without_an_open_command_uses_the_command_limit(self):
         agy_home = Path(self.tmp.name) / "agy-home-timer"
         agy_home.mkdir()
