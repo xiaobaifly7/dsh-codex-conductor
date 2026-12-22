@@ -84,7 +84,7 @@ const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, list
 const {
   createIntentStore, createAutoResolveStore, readSessionUtterances, isHumanUserEvent, buildSessionIntents, buildExecJobLineages, runnerJobPages,
   canonicalIntentId, intentNumber, intentEchoLine, isInheritedHistoryIntent, findUnsupersededFailedWriteJobs,
-  isUnstartedBaselineFailure, isUncontinuableFailedJob, autoResolveConflictKey,
+  isUnstartedBaselineFailure, isUncontinuableFailedJob, autoResolveConflictKey, loadActiveQuestions,
   AUTO_RESOLVE_MAX_ATTEMPTS, AUTO_RESOLVE_INTENT_MAX_ATTEMPTS, UTTERANCE_ID_RE,
 } = await import(new URL(`./intent.mjs${reloadQuery}`, import.meta.url));
 const {
@@ -16151,7 +16151,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     agentOf: (id) => ctx.get?.('agents')?.get?.(id),
     readLog: async (id) => (await ctx.get?.('sessionQuery')?.readSession?.(id))?.events,
     isBusy: derivedChildBusy,
-    isWaiting: (id, agent, log, endIndex) => (agent ? waitingForPermitInput(agent, endIndex) : unansweredPrompt(log, endIndex)),
+    isWaiting: (id, agent, log, endIndex) => (agent ? waitingForPermitInput(agent, endIndex) : offlineChildWaiting(id, log, endIndex)),
     isUnsettled: derivedChildUnsettled,
     isArchived: (id) => Boolean(workspaces()?.archivedSessionIds?.includes?.(id)),
     unmergedOf: (ids) => countUnmergedCommits(stateDirectory, ids, lifetime.signal),
@@ -16161,6 +16161,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     coldStartMs: (cfg.autoResume.enabled ? cfg.autoResume.delaySeconds * 1000 : 0) + 60_000,
     ...deps.deriveReport,
   }) : null;
+  // 会话没加载时只读日志和投影缓存：还开着的提问，或没走完的目标（重启后没被续上），都不能当作完成。
+  function offlineChildWaiting(id, log, endIndex) {
+    const goal = log.findLast(event => event?.type === 'goal/change')?.data;
+    return unansweredPrompt(log, endIndex) || loadActiveQuestions(id, { ctx, stateDirectory }).length > 0 ||
+      (goal?.operation !== 'clear' && Boolean(goal?.goal) && (goal.goal.phase ?? 'active') !== 'complete');
+  }
   // 有任何未结束的工作就不算交付；runner 状态查不清时也按仍在忙处理，等下次补查。
   async function derivedChildBusy(id, agent) {
     if (summarizing.has(id) || dagStore?.getActive(id)) return true;
@@ -18916,8 +18922,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         plannerPromptFile: plannerFile, plannerPromptInjected: plannerInjected, executorPromptFile: cfg.executorPromptFile }, null, 1));
   } catch {}
   if (permitFile) ctx.effect?.(() => {
+    let failure;
     const sweep = () => {
-      void expirePermits().catch(error => ctx.logger?.warn?.(`[codex-conductor] 清理拒答许可失败：${errorText(error)}`));
+      void expirePermits().then(() => { failure = undefined; }, error => {
+        // 每分钟一次，同一原因只提示一次。
+        const text = errorText(error);
+        if (text !== failure) ctx.logger?.warn?.(`[codex-conductor] 清理拒答许可失败：${text}`);
+        failure = text;
+      });
     };
     sweep();
     const timer = setInterval(sweep, 60_000);
@@ -19015,7 +19027,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   if (deriveReporter) ctx.effect?.(() => {
     const sweep = () => void deriveReporter.sweep().catch(error => ctx.logger?.warn?.(`[codex-conductor] 派生子界面补查失败：${errorText(error)}`));
     void Promise.resolve().then(sweep);
-    const timer = setInterval(sweep, 60_000);
+    const timer = setInterval(sweep, deps.deriveReport?.sweepMs ?? 60_000);
     timer.unref?.();
     return () => { clearInterval(timer); deriveReporter.dispose(); };
   });

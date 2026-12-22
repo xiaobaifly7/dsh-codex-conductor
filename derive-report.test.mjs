@@ -37,6 +37,7 @@ function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-'
   const questions = new Map();
   const goals = new Map();
   const warnings = [];
+  const reads = [];
   const addAgent = (id, log = []) => {
     const agent = {
       id, status: 'idle', received: [], injected: [],
@@ -58,7 +59,7 @@ function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-'
     sessionProjections: { snapshot: (session) => ({ values: { userQuestions: { active: questions.get(session.id) ?? [] } } }) },
     sessionQuery: {
       listSessions: async () => [...agents.values()].map((agent) => ({ header: agent.session.header })),
-      readSession: async (id) => ({ events: agents.get(id)?.session.log ?? stored.get(id) ?? [] }),
+      readSession: async (id) => { reads.push(id); return { events: agents.get(id)?.session.log ?? stored.get(id) ?? [] }; },
     },
     sessionController: {
       resolveAgent: async (id) => (agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found', message: 'missing' } }),
@@ -79,7 +80,7 @@ function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-'
     const at = argv.indexOf('--owner');
     if (argv[0] === 'list' && argv.includes('--started-between')) {
       const rows = history.get(argv[at + 1]) ?? [];
-      return { status: 'completed', total: rows.length, offset: 0, eof: true, next_offset: null, jobs: rows };
+      return { status: 'completed', total: rows.length, offset: 0, eof: !history.incomplete, next_offset: null, jobs: rows };
     }
     const owners = argv[0] === 'list' && argv.includes('running') ? [...running].filter((id) => at < 0 || argv[at + 1] === id) : [];
     return { status: 'completed', total: owners.length, offset: 0, eof: true, next_offset: null,
@@ -89,7 +90,7 @@ function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-'
   t.after(dispose);
   const ledgerFile = path.join(state, 'derived-children.json');
   return {
-    dir, state, agents, stored, tools, jobs, running, history, archived, questions, goals, warnings, dispose, addAgent, ledgerFile,
+    dir, state, agents, stored, tools, jobs, running, history, archived, questions, goals, warnings, reads, dispose, addAgent, ledgerFile,
     parent: agents.get(PARENT),
     ledger: () => JSON.parse(readFileSync(ledgerFile, 'utf8')),
     derive: (purpose, extra = {}) => tools.get('codex_derive_session').execute(
@@ -104,6 +105,11 @@ function makeHost(t, { dir = mkdtempSync(path.join(tmpdir(), 'conductor-report-'
       log.push(...extra, { type: 'turn/end', time: Date.now(), data: { turn, reason } });
       this.idle(id);
     },
+    // 会话留在磁盘上，但不再加载到内存。
+    unload(id) {
+      stored.set(id, agents.get(id).session.log);
+      agents.delete(id);
+    },
     idle: (id) => bus.emit('agent/status', { agent: agents.get(id), status: 'idle' }),
   };
 }
@@ -116,8 +122,8 @@ test('report_back is persisted, defaults to true and is validated', async (t) =>
   assert.equal(second.report_back, false);
   const ledger = host.ledger();
   assert.deepEqual({ ...ledger[first.session_id], createdAt: '' }, {
-    childSessionId: first.session_id, parentSessionId: PARENT, purpose: '修复登录', reportBack: true, createdAt: '', status: 'running',
-    lastReportedTurn: null, lastReportedSeq: null, lastSummary: '', reportedAt: null,
+    childSessionId: first.session_id, parentSessionId: PARENT, purpose: '修复登录', reportBack: true, batchId: first.session_id, createdAt: '', status: 'running',
+    pendingReport: false,    lastReportedTurn: null, lastReportedSeq: null, lastSummary: '', reportedAt: null,
   });
   assert.equal(ledger[second.session_id].reportBack, false);
   await assert.rejects(host.derive('错误参数', { report_back: 'yes' }), /report_back 必须是布尔值/);
@@ -281,7 +287,7 @@ test('questions, failures, interruptions and user stops are told apart', async (
   host.finish(ids[0], '方案已落实');
   host.finish(ids[3], '续接后做完');
   await until(() => host.parent.received.length === 4, '其余回报');
-  assert.match(host.parent.received[3], /全部 4 个派生子界面均已结束，其中完成 2 个；失败 1 个：会失败[\s\S]*取消 1 个：被停掉/);
+  assert.match(host.parent.received[3], /本轮 4 个派生子界面均已结束：已完成 2 个；失败 1 个：会失败[\s\S]*取消 1 个：被停掉[\s\S]*当前无运行中子界面，可开始统一汇总/);
 });
 
 test('a missing or archived parent is recorded without throwing, and a later load retries', async (t) => {
@@ -347,6 +353,183 @@ test('a parent the user stopped gets the report silently instead of being woken'
   host.idle(id);
   await quiet();
   assert.equal(host.parent.injected.length, 1);
+});
+
+test('an earlier failed or cancelled batch does not block the next one', async (t) => {
+  const host = makeHost(t);
+  const aborted = { reason: { kind: 'aborted', reason: { kind: 'user' } } };
+  const failed = (await host.derive('旧失败')).session_id;
+  const stopped = (await host.derive('旧取消')).session_id;
+  host.finish(failed, '', { reason: { kind: 'error', error: { message: '上游超时' } } });
+  await until(() => host.parent.received.length === 1, '失败的回报');
+  assert.match(host.parent.received[0], /本轮已完成 0\/2 [\s\S]*仍在运行：旧取消/);
+
+  // 最后一个是用户停掉的：父会话也要知道这一轮已经收口。
+  host.finish(stopped, '做到一半', aborted);
+  await until(() => host.parent.received.length === 2, '收口通知');
+  assert.match(host.parent.received[1], /状态：已被用户停止[\s\S]*本轮 2 个派生子界面均已结束：已完成 0 个；失败 1 个：旧失败[\s\S]*取消 1 个：旧取消[\s\S]*当前无运行中子界面，可开始统一汇总/);
+
+  const a = (await host.derive('新甲')).session_id;
+  const b = (await host.derive('新乙')).session_id;
+  assert.deepEqual([host.ledger()[a].batchId, host.ledger()[b].batchId], [a, a]);
+  host.finish(a, '甲完成');
+  await until(() => host.parent.received.length === 3, '新甲');
+  assert.match(host.parent.received[2], /本轮已完成 1\/2 [\s\S]*仍在运行：新乙/);
+  // 同一批还有在运行的，后派的并入本轮。
+  const c = (await host.derive('新丙')).session_id;
+  assert.equal(host.ledger()[c].batchId, a);
+  host.finish(b, '乙完成');
+  host.finish(c, '丙完成');
+  await until(() => host.parent.received.length === 5, '新批次收口');
+  assert.match(host.parent.received[4], /本轮全部 3\/3 个派生子界面均已完成，可开始统一汇总\/收尾。（早先批次另有 2 个已结束，不计入本轮）/);
+});
+
+test('an earlier child that is running again still holds back the next batch', async (t) => {
+  const host = makeHost(t);
+  const old = (await host.derive('旧任务')).session_id;
+  host.finish(old, '旧任务完成');
+  await until(() => host.parent.received.length === 1, '旧任务');
+  const next = (await host.derive('新任务')).session_id;
+  assert.equal(host.ledger()[next].batchId, next);
+  host.agents.get(old).status = 'running';
+  host.finish(next, '新任务完成');
+  await until(() => host.parent.received.length === 2, '新任务');
+  assert.match(host.parent.received[1], /本轮已完成 1\/2 [\s\S]*仍在运行：旧任务/);
+});
+
+test('ledger entries written by 0.9.336 are still reported and do not block new batches', async (t) => {
+  const host = makeHost(t);
+  const old = (await host.derive('旧版完成未回报')).session_id;
+  host.dispose();
+  host.finish(old, '旧版做完');
+  host.unload(old);
+  const { batchId, pendingReport, ...legacy } = host.ledger()[old];
+  writeFileSync(host.ledgerFile, JSON.stringify({ 'session-legacy-failed': { ...legacy, childSessionId: 'session-legacy-failed', purpose: '旧版失败', status: 'failed', reportedAt: '2026-12-22T00:00:00.000Z' },
+    [old]: { ...legacy, status: 'completed', lastSummary: '旧版做完' } }));
+  const reloaded = makeHost(t, { dir: host.dir, agents: host.agents, stored: host.stored });
+  await until(() => host.parent.received.length === 1, '补报旧条目');
+  assert.match(host.parent.received[0], /旧版做完[\s\S]*失败 1 个：旧版失败/);
+  const { session_id: next } = await reloaded.derive('升级后新派');
+  assert.equal(reloaded.ledger()[next].batchId, next);
+});
+
+test('a restart between finishing and delivery does not lose the report', async (t) => {
+  const host = makeHost(t, { timing: { coldStartMs: 60_000 } });
+  const id = (await host.derive('重启前完成')).session_id;
+  const early = (await host.derive('等待期内重启')).session_id;
+  // 父会话还没加载、又在冷启动窗口内：结论已落盘，但还没投递。
+  host.agents.delete(PARENT);
+  host.finish(id, '成果在此，token=supersecretvalue123');
+  await until(() => host.ledger()[id].status === 'completed', '结论落盘');
+  assert.equal(host.ledger()[id].pendingReport, true);
+  // 另一个刚转空闲、还没过等待期。
+  host.finish(early, '刚做完');
+  assert.equal(host.ledger()[early].pendingReport, true);
+  host.dispose();
+  host.unload(id);
+  host.unload(early);
+  host.agents.set(PARENT, host.parent);
+
+  // 宽限期内不读未加载的会话，不干扰 autoResume。
+  const warm = makeHost(t, { dir: host.dir, agents: host.agents, stored: host.stored, timing: { coldStartMs: 60_000, sweepMs: 10 } });
+  await quiet();
+  assert.deepEqual(warm.reads.filter((sid) => sid === id || sid === early), []);
+  assert.equal(host.parent.received.length, 0);
+  warm.dispose();
+
+  const after = makeHost(t, { dir: host.dir, agents: host.agents, stored: host.stored, timing: { sweepMs: 10 } });
+  await until(() => host.parent.received.length === 2, '两条补报');
+  assert.match(host.parent.received[0], /状态：已完成[\s\S]*成果在此/);
+  assert.doesNotMatch(host.parent.received[0], /supersecretvalue123/);
+  assert.match(host.parent.received[1], /全部 2\/2 /);
+  await quiet();
+  assert.equal(host.parent.received.length, 2, '后续巡检不重复');
+  assert.equal(host.agents.has(id), false, '补报不加载子会话');
+  after.dispose();
+
+  const again = makeHost(t, { dir: host.dir, agents: host.agents, stored: host.stored, timing: { sweepMs: 10 } });
+  await quiet();
+  assert.equal(host.parent.received.length, 2, '再次重启不重复');
+  assert.equal(again.ledger()[id].pendingReport, false);
+});
+
+test('an unloaded child is rechecked until its jobs end, reading its log only once', async (t) => {
+  const host = makeHost(t);
+  const busy = (await host.derive('作业未完')).session_id;
+  const cut = (await host.derive('被重启打断')).session_id;
+  const goal = (await host.derive('目标没走完')).session_id;
+  host.dispose();
+  host.finish(busy, '作业完成后的结论');
+  host.finish(cut, '做到一半', { reason: { kind: 'interrupted' } });
+  host.finish(goal, '第一轮', { extra: [{ type: 'goal/change', data: { operation: 'create', goal: { id: 'g1', phase: 'active' } } }] });
+  for (const id of [busy, cut, goal]) host.unload(id);
+
+  const next = makeHost(t, { dir: host.dir, agents: host.agents, stored: host.stored, timing: { sweepMs: 10 } });
+  next.running.add(busy);
+  await until(() => host.parent.received.length === 1, '未走完的目标');
+  assert.match(host.parent.received[0], /目标没走完[\s\S]*状态：等待输入或受阻，尚未完成/);
+  await quiet();
+  assert.equal(host.parent.received.length, 1, '作业在跑、被打断的都不回报');
+  next.running.delete(busy);
+  await until(() => host.parent.received.length === 2, '作业结束后的补报');
+  assert.match(host.parent.received[1], /作业完成后的结论/);
+  assert.equal(next.ledger()[cut].status, 'running');
+  for (const id of [busy, cut, goal]) assert.equal(next.reads.filter((sid) => sid === id).length, 1);
+});
+
+test('the same check failure is logged once until it recovers', async (t) => {
+  const host = makeHost(t, { config: { plannerFallback: 'guarded' }, timing: { sweepMs: 10 } });
+  const id = (await host.derive('许可损坏')).session_id;
+  const permits = path.join(host.state, 'refusal-permits.json');
+  const count = (pattern) => host.warnings.filter((line) => pattern.test(line)).length;
+  writeFileSync(permits, '{}');
+  host.finish(id, '做完了');
+  await until(() => count(/回报检查失败：拒答许可记录格式错误/) === 1, '第一次警告');
+  await quiet();
+  assert.equal(count(/回报检查失败/), 1);
+  assert.equal(host.parent.received.length, 0);
+
+  // 换一个原因另打一次。
+  rmSync(permits);
+  host.history.incomplete = true;
+  await until(() => count(/回报检查失败：任务历史不完整/) === 1, '另一个原因');
+  await quiet();
+  assert.equal(count(/回报检查失败/), 2);
+
+  // 恢复后清除记录，再次损坏时重新提示。
+  host.history.incomplete = false;
+  await until(() => host.parent.received.length === 1, '恢复后回报');
+  writeFileSync(permits, '{}');
+  host.finish(id, '又做了一轮');
+  await until(() => count(/回报检查失败：拒答许可记录格式错误/) === 2, '恢复后再次损坏');
+  await quiet();
+  assert.equal(count(/回报检查失败/), 3);
+});
+
+test('the minute-by-minute permit cleanup logs a corrupt permit file once until it recovers', async (t) => {
+  const ticks = [];
+  const { setInterval: real } = globalThis;
+  globalThis.setInterval = (fn, ms, ...rest) => { if (ms === 60_000) ticks.push(fn); return real(fn, ms, ...rest); };
+  let host;
+  try { host = makeHost(t, { config: { plannerFallback: 'guarded' } }); } finally { globalThis.setInterval = real; }
+  const tick = async () => { for (const fn of ticks) fn(); await new Promise((resolve) => setTimeout(resolve, 20)); };
+  const count = () => host.warnings.filter((line) => /清理拒答许可失败/.test(line)).length;
+  const permits = path.join(host.state, 'refusal-permits.json');
+  writeFileSync(permits, '{}');
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(count(), 1);
+  rmSync(permits);
+  await tick();
+  writeFileSync(permits, '{}');
+  await tick();
+  assert.equal(count(), 2);
+});
+
+test('an unreadable ledger is logged once', async (t) => {
+  const host = makeHost(t, { timing: { sweepMs: 10 } });
+  writeFileSync(host.ledgerFile, '{broken');
+  await quiet();
+  assert.equal(host.warnings.filter((line) => /派生账本不可读/.test(line)).length, 1);
 });
 
 test('codex_conversations exposes lineage fields and children_only', async (t) => {

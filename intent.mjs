@@ -2099,7 +2099,7 @@ function readHandoverPredecessors(sessionId, stateDirectory, aliases) {
   return out;
 }
 
-function loadActiveQuestions(sessionId, { ctx, stateDirectory, dshHome } = {}) {
+export function loadActiveQuestions(sessionId, { ctx, stateDirectory, dshHome } = {}) {
   const projectionCache = ctx?.get?.('sessionProjectionCache');
   const header = ctx?.get?.('sessions')?.get?.(sessionId)?.header ??
     ctx?.get?.('agents')?.get?.(sessionId)?.session?.header ??
