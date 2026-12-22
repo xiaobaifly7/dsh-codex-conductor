@@ -73,14 +73,14 @@ const { plannerTool, plannerFiles, plannerSnapshot, plannerChild, plannerVerific
   REWORK_PERMIT, STALL_PERMIT, directPermit, reworkGapReview } =
   await import(new URL(`./planner-fallback.mjs${reloadQuery}`, import.meta.url));
 export { plannerVerificationMatches };
-const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, localResourceContradictions, normalizedTaskIdentity, predispatchExcerpt, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
+const { lintTaskBrief, lintContinuationDelta, lintGeminiWrite, localResourceContradictions, normalizedTaskIdentity, predispatchExcerpt, redactLintText, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const { evaluateDispatchGate, DISPATCH_GATE_COUNTERS } = await import(new URL(`./dispatch-gate.mjs${reloadQuery}`, import.meta.url));
 const { researchEngineTask, researchSocialTask, researchTask, missingResearchHeadings, engineOutputPath,
   readSourceStatus, missingSourceStates, blockedFetchRefusal, researchOutputDirs, unverifiedQuotes, researchSummaryTask, summaryReports, singleScopeDir,
   createdSince, acceptedReports, RESEARCH_TASK_RULES } =
   await import(new URL(`./research.mjs${reloadQuery}`, import.meta.url));
 const { parseSectionHeaders, verifyOffsets } = await import(new URL(`./offset-calc.mjs${reloadQuery}`, import.meta.url));
-const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, listProjectConversations, findSameProjectConversation, findGitRoot, normalizePurpose } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
+const { createPurposeStore, createMergeHealthStore, buildWorkspaceOverview, listProjectConversations, findSameProjectConversation, findGitRoot, normalizePurpose, countUnmergedCommits } = await import(new URL(`./purpose.mjs${reloadQuery}`, import.meta.url));
 const {
   createIntentStore, createAutoResolveStore, readSessionUtterances, isHumanUserEvent, buildSessionIntents, buildExecJobLineages, runnerJobPages,
   canonicalIntentId, intentNumber, intentEchoLine, isInheritedHistoryIntent, findUnsupersededFailedWriteJobs,
@@ -116,6 +116,7 @@ const {
   resolveSubagentTarget,
   steerDeriveSession,
 } = await import(new URL(`./derive.mjs${reloadQuery}`, import.meta.url));
+const { createDerivedChildrenStore, createDeriveReporter } = await import(new URL(`./derive-report.mjs${reloadQuery}`, import.meta.url));
 const {
   DISPATCH_GRACE_MS, buildDagToolSchema, validateDagActionKeys, validateDagSubmit, createDagRecord,
   createDagStore, recomputeDagStates, applyExecutionSettled, applyVerificationSettled, applyReviewRecorded,
@@ -16144,11 +16145,57 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     },
   });
 
+  const deriveReporter = stateDirectory ? createDeriveReporter({
+    store: createDerivedChildrenStore(stateDirectory, { withLock: withStateLock, logger: ctx.logger }),
+    aliases,
+    agentOf: (id) => ctx.get?.('agents')?.get?.(id),
+    readLog: async (id) => (await ctx.get?.('sessionQuery')?.readSession?.(id))?.events,
+    isBusy: derivedChildBusy,
+    isWaiting: (id, agent, log, endIndex) => (agent ? waitingForPermitInput(agent, endIndex) : unansweredPrompt(log, endIndex)),
+    isArchived: (id) => Boolean(workspaces()?.archivedSessionIds?.includes?.(id)),
+    unmergedOf: (ids) => countUnmergedCommits(stateDirectory, ids, lifetime.signal),
+    redact: (ids, text) => redactLintText(ids.reduce((value, id) => secrets.redact(id, value), text)),
+    send: sendDeriveReport,
+    warn: (message) => ctx.logger?.warn?.(`[codex-conductor] ${message}`),
+    coldStartMs: (cfg.autoResume.enabled ? cfg.autoResume.delaySeconds * 1000 : 0) + 60_000,
+    ...deps.deriveReport,
+  }) : null;
+  // 有任何未结束的工作就不算交付；runner 状态查不清时也按仍在忙处理，等下次补查。
+  async function derivedChildBusy(id, agent) {
+    if (summarizing.has(id) || dagStore?.getActive(id)) return true;
+    if (ctx.get?.('jobs')?.list?.(id)?.some(job => job.owner === id && ['codex', 'codex-runner', 'gemini'].includes(job.kind) &&
+        ['running', 'stopping', 'queued', 'pending'].includes(job.status))) return true;
+    if (agent) {
+      if (subagentTreeBusy(agent)) return true;
+      // 目标还在推进（或重启后等着续接）时，宿主会自己开下一轮。
+      const goal = ctx.get?.('goals')?.get?.(agent);
+      if (goal?.phase === 'active' && !(goal.roundsStarted >= goal.maxGoalRounds)) return true;
+    }
+    const running = await conductor.list({ owner: id, also_owners: aliases.predecessors(id), status: 'running', limit: 1 }, lifetime.signal);
+    return !Array.isArray(running?.jobs) || Boolean(running.error_kind) || (running.status != null && running.status !== 'completed') ||
+      running.total !== 0 || running.eof === false;
+  }
+  async function sendDeriveReport(parent, message, canNotify) {
+    let injected = false;
+    const result = await sendSessionMessage(ctx, parent, message, { autoPrompt: true, signal: lifetime.signal, canNotify: (agent) => {
+      if (summarizing.has(parent)) return false;
+      if (!history.observe(agent)?.userStopped || typeof agent.inject !== 'function') return canNotify();
+      // 用户叫停了父会话：只写进上下文，等用户下次发话时看到，不替用户重新开工。
+      if (canNotify()) {
+        agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: message }], source: { kind: `plugin:${name}` } });
+        injected = true;
+      }
+      return false;
+    } });
+    return injected ? { ...result, delivery_state: 'injected' } : result;
+  }
+
   registerTool({
     name: 'codex_derive_session',
     description: '从当前对话非破坏性地派生一个同项目新对话，用于独立并行推进新目的。' +
       '不会冻结原对话，也不改原对话的标题、Goal、LoopX 绑定或 handover 交接链；血缘仅记在目的账本的 parentId 里。' +
-      '会自动以相同 cwd 和 agentPreset 创建新会话、设置目的与标题、导出原对话全文入口并发送首条消息让新对话立刻开工。',
+      '会自动以相同 cwd 和 agentPreset 创建新会话、设置目的与标题、导出原对话全文入口并发送首条消息让新对话立刻开工。' +
+      '可连续派生多个并行子界面：每个子界面空闲且名下没有运行中的任务或未结束的 DAG 时，会自动把交付摘要和全部子界面的聚合进度发回当前对话并唤醒它，不必轮询。',
     presentCall: (a) => ({ card: 'generic', kind: 'execute', title: `派生新目的${a?.purpose ? ` · ${String(a.purpose).slice(0, 18)}` : ''}` }),
     parameters: {
       type: 'object',
@@ -16158,16 +16205,24 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         task: { type: 'string', description: '新目的的完整描述，尽量保留用户原话。' },
         context: { type: 'string', description: '针对新目的写的背景摘要，要写明已知结论、关键路径、和原对话的分工边界。' },
         base: { type: 'string', enum: ['main'], description: "新对话的基准分支，目前只支持 'main'（默认 'main'）；首次写入时自动懒建独立 conv 分支。" },
+        report_back: { type: 'boolean', default: true, description: '子界面完成、失败或等待输入时是否自动回报并唤醒当前对话，默认 true；用户只想另开一个互不相干的对话时传 false。' },
       },
       required: ['purpose', 'task', 'context'],
     },
     output: DATA_OUTPUT,
     async execute(args, exec) {
-      return await deriveSession({
+      const reportBack = args?.report_back !== false;
+      let ledgerError;
+      const result = await deriveSession({
         ctx,
         from: exec?.agent?.id,
         parentAgent: exec?.agent,
         args,
+        // 首条消息发出前先记账，子会话跑得再快也不会漏掉。
+        onBeforeDeliver: (childId) => {
+          try { deriveReporter?.register(childId, { parentSessionId: exec.agent.id, purpose: normalizePurpose(args.purpose), reportBack }); }
+          catch (error) { ledgerError = errorText(error); }
+        },
         stateDirectory,
         purposeStore,
         intentStore,
@@ -16179,19 +16234,27 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         workspaces,
         sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
       });
+      if (result.stage === 'prompt' && !ledgerError) {
+        try { deriveReporter?.markFailed(result.session_id, 'prompt_failed'); } catch (error) { ledgerError = errorText(error); }
+      }
+      return { ...result, report_back: reportBack && !ledgerError,
+        ...(ledgerError ? { report_back_error: `派生账本写入失败，子界面完成后不会自动回报：${ledgerError}` } : {}) };
     },
   });
 
   registerTool({
     name: 'codex_conversations',
     description: '只读列出当前对话所在项目（同一 git 根，无 git 时同一 cwd）里的其他对话：会话 ID、一句话目的、状态、最后活动时间、未并回提交数，以及各对话的目的摘要（intents：标签与状态）。' +
-      '传入 query 时按目的和标题模糊匹配并排序。适合定位旧对话、了解同项目其他对话在做什么以避免重复或冲突改动；只读参考，不能把别的对话的目的挂到当前对话上。',
+      '传入 query 时按目的和标题模糊匹配并排序。适合定位旧对话、了解同项目其他对话在做什么以避免重复或冲突改动；只读参考，不能把别的对话的目的挂到当前对话上。' +
+      '有父子血缘的对话另带 parent_id、is_derived_child（是否由当前对话派生）、report_back、derived_status、needs_input、active_jobs、reported_at 和 last_summary；' +
+      'children_only=true 只列当前对话派生的子界面，用来盘点并行进度。',
     presentCall: (a) => ({ card: 'generic', kind: 'read', title: `查询同项目对话${a?.query ? ` · ${String(a.query).slice(0, 18)}` : ''}` }),
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         query: { type: 'string', description: '可选：按对话目的或标题模糊匹配并按相关度排序。' },
+        children_only: { type: 'boolean', default: false, description: '可选：只返回当前对话派生的子界面。' },
       },
     },
     output: DATA_OUTPUT,
@@ -16201,11 +16264,16 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (args?.query !== undefined && typeof args.query !== 'string') {
         throw new Error('codex_conversations: query 必须是字符串。');
       }
+      if (args?.children_only !== undefined && typeof args.children_only !== 'boolean') {
+        throw new Error('codex_conversations: children_only 必须是布尔值。');
+      }
       const cwd = exec?.agent?.session?.header?.cwd ?? ctx.get?.('sessions')?.get?.(owner)?.header?.cwd ?? '';
       const result = await listProjectConversations({
         currentSessionId: owner,
         cwd,
         query: args?.query ?? '',
+        childrenOnly: args?.children_only === true,
+        derivedOf: deriveReporter?.viewer(),
         stateDirectory,
         purposeStore,
         intentStore,
@@ -17973,11 +18041,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const ledger = readLedger();
     if (!ledger || ledger.items.some(item => item.needs_owner && owns(id, item.session))) return true;
-    // 权限审批和计划审核在宿主日志里分别按审批 ID、工具调用 ID 配对。
+    return unansweredPrompt(session.log, endIndex);
+  }
+  // 权限审批和计划审核在宿主日志里分别按审批 ID、工具调用 ID 配对。
+  function unansweredPrompt(log, endIndex) {
     const decisions = new Set();
     const results = new Set();
     for (let i = endIndex - 1; i >= 0; i--) {
-      const { type, data } = session.log[i];
+      const { type, data } = log[i];
       if (type === 'turn/start' || type === 'turn/end') break;
       if (type === 'approval/decided') decisions.add(data.id);
       if (type === 'approval/asked' && !decisions.has(data.id)) return true;
@@ -17986,17 +18057,20 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     return false;
   }
+  function subagentTreeBusy(agent) {
+    const subagents = ctx.get?.('subagents');
+    return ctx.get?.('agents')?.list?.().some(member => member !== agent && member.status === 'running' &&
+      (subagents?.rootOf ? subagents.rootOf(member) === agent : member.session?.header?.parentSession === agent.id));
+  }
   async function remindCompletedPermits(agent, endIndex, end) {
     const owner = agent.id;
     const turn = end.data.turn ?? endIndex;
     const subagents = ctx.get?.('subagents');
-    const treeBusy = () => ctx.get?.('agents')?.list?.().some(member => member !== agent && member.status === 'running' &&
-      (subagents?.rootOf ? subagents.rootOf(member) === agent : member.session?.header?.parentSession === owner));
     const available = () => permitOwnerEligible(agent, owner) && agent.status === 'idle' && !aliases.successor(owner) &&
       agent.session.log.findLast(turnBoundary) === end &&
       !agent.inbox?.hasPending && !agent.inbox?.nextTurn?.length && !agent.inbox?.nextStep?.length &&
       !ctx.get?.('jobs')?.list?.(owner)?.some(job => job.owner === owner && ['running', 'stopping', 'queued', 'pending'].includes(job.status)) &&
-      !treeBusy() && !waitingForPermitInput(agent, endIndex);
+      !subagentTreeBusy(agent) && !waitingForPermitInput(agent, endIndex);
     const due = item => {
       const prev = item.completed_reminder;
       const now = Date.now();
@@ -18108,6 +18182,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     // 超时后仍在跑的交接摘要回合结束了：放开这个会话的工具。
     if (summarizing.get(agent?.id)?.expired) summarizing.delete(agent.id);
     wakeAfterPlainDerive(agent);
+    try { deriveReporter?.onIdle(agent); } catch (error) { ctx.logger?.warn?.(`[codex-conductor] 派生子界面回报检查失败：${errorText(error)}`); }
     void continuePermit(agent).catch(error => ctx.logger?.warn?.(`[codex-conductor] 临时许可提醒失败：${errorText(error)}`));
     try { void autoHandover.observe(agent, history.observe(agent)).catch(() => {}); } catch {}
   });
@@ -18921,6 +18996,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }, intervalMs);
     timer.unref?.();
     return () => clearInterval(timer);
+  });
+  if (deriveReporter) ctx.effect?.(() => {
+    const sweep = () => void deriveReporter.sweep().catch(error => ctx.logger?.warn?.(`[codex-conductor] 派生子界面补查失败：${errorText(error)}`));
+    void Promise.resolve().then(sweep);
+    const timer = setInterval(sweep, 60_000);
+    timer.unref?.();
+    return () => { clearInterval(timer); deriveReporter.dispose(); };
   });
   if (parkedFile || cfg.autoVerify.mode !== 'off' || ((jobWorktreesFile || worktreesFile) && cfg.worktree.repos.length) || (cfg.dagDispatch.enabled && stateDirectory)) void Promise.resolve().then(() => {
     if (disposed) return;

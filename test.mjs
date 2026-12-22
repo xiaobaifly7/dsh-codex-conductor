@@ -31,7 +31,7 @@ test('entry reload queries re-evaluate helper modules', async () => {
   globalThis[traceKey] = [];
   try {
     writeFileSync(path.join(dir, 'index.mjs'), readFileSync(new URL('./index.mjs', import.meta.url)));
-    for (const file of ['job-scope.mjs', 'runner-bridge.mjs', 'secret-stash.mjs', 'closeout-stats.mjs', 'settings.mjs', 'task-prompts.mjs', 'dispatch-validation.mjs', 'receipts.mjs', 'planner-fallback.mjs']) {
+    for (const file of ['job-scope.mjs', 'runner-bridge.mjs', 'secret-stash.mjs', 'closeout-stats.mjs', 'settings.mjs', 'task-prompts.mjs', 'dispatch-validation.mjs', 'receipts.mjs', 'planner-fallback.mjs', 'derive-report.mjs']) {
       writeFileSync(path.join(dir, file), readFileSync(new URL(`./${file}`, import.meta.url)));
     }
     writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));

@@ -997,6 +997,17 @@ export function gitRevCount(repo, baseBranch, branch, cache = new Map(), signal 
   return p;
 }
 
+async function unmergedCounts(wt, jobSlots, revCountFn, cache, signal) {
+  const ahead = await revCountFn(wt.repo, wt.base_branch, wt.branch, cache, signal);
+  const counts = [ahead];
+  for (const sl of jobSlots) {
+    if (sl.status !== 'idle' && sl.conv_branch === wt.branch && sl.branch && canonPathKey(sl.repo) === canonPathKey(wt.repo)) {
+      counts.push(await revCountFn(wt.repo, wt.branch, sl.branch, cache, signal));
+    }
+  }
+  return { ahead, counts };
+}
+
 function resolveDshHome({ dshHome, stateDirectory, ctx } = {}) {
   if (dshHome && existsSync(dshHome)) return dshHome;
   if (process.env.DSH_HOME && existsSync(process.env.DSH_HOME)) return process.env.DSH_HOME;
@@ -1357,13 +1368,7 @@ export async function buildWorkspaceOverview({
     let unmergedCommits = 0;
     for (const wt of wtList) {
       if (wt.status !== 'open' || !wt.repo || !wt.branch || !wt.base_branch) continue;
-      const ahead = await revCountFn(wt.repo, wt.base_branch, wt.branch, revCache, signal);
-      const counts = [ahead];
-      for (const sl of jobSlots) {
-        if (sl.status !== 'idle' && sl.conv_branch === wt.branch && sl.branch && canonPathKey(sl.repo) === canonPathKey(wt.repo)) {
-          counts.push(await revCountFn(wt.repo, wt.branch, sl.branch, revCache, signal));
-        }
-      }
+      const { ahead, counts } = await unmergedCounts(wt, jobSlots, revCountFn, revCache, signal);
       for (const count of counts) {
         unmergedCommits = count === null || unmergedCommits === null ? null : unmergedCommits + count;
       }
@@ -1706,6 +1711,21 @@ export function scoreFuzzyMatch(query, purpose = '', title = '') {
   return Math.max(scoreField(p, 50), scoreField(t, 0));
 }
 
+// 几个会话（同一条交接链）名下打开的工作树还有多少提交没并回；任一处数不出来就返回 null。
+export async function countUnmergedCommits(stateDirectory, sessionIds, signal) {
+  const { sessionWorktrees, jobSlots } = readWorktreeSnapshot(stateDirectory);
+  const cache = new Map();
+  const branches = [];
+  let count = 0;
+  for (const [key, wt] of sessionWorktrees) {
+    if (!sessionIds.includes(key.split('::')[0]) || wt?.status !== 'open' || !wt.repo || !wt.branch || !wt.base_branch) continue;
+    branches.push(wt.branch);
+    const { counts } = await unmergedCounts(wt, jobSlots, gitRevCount, cache, signal);
+    for (const value of counts) count = value === null || count === null ? null : count + value;
+  }
+  return { count, branches };
+}
+
 export async function listProjectConversations({
   currentSessionId = '',
   cwd = '',
@@ -1719,6 +1739,8 @@ export async function listProjectConversations({
   conductor = null,
   dshHome = '',
   getPendingLegacyConvs = null,
+  childrenOnly = false,
+  derivedOf = () => null,
   signal = undefined,
   revCountFn = gitRevCount,
   isCommitInBranchFn = undefined,
@@ -1744,7 +1766,24 @@ export async function listProjectConversations({
   const targetKey = canonPathKey(project);
   const group = overview.projects.find((g) => g.project !== '(未分组)' && canonPathKey(g.project) === targetKey);
   const selfIds = new Set([currentSessionId, ...(aliases?.predecessors?.(currentSessionId) ?? [])].filter(Boolean));
-  const rawList = (group?.conversations ?? []).filter((c) => !selfIds.has(c.session_id));
+  const lineage = (c) => {
+    const derived = derivedOf(c.session_id);
+    const parent = derived?.parentSessionId ?? c.parentId;
+    return parent ? {
+      parent_id: parent,
+      is_derived_child: selfIds.has(parent),
+      report_back: derived?.reportBack ?? false,
+      derived_status: derived?.status ?? null,
+      needs_input: c.status === 'waiting' || Boolean(derived?.needsInput && derived.status === 'running'),
+      active_jobs: c.running_jobs,
+      reported_at: derived?.reportedAt ?? null,
+      last_summary: derived?.lastSummary || null,
+      ...(derived?.reportError ? { report_error: derived.reportError } : {}),
+    } : null;
+  };
+  // 子会话的工作树可能开在别的仓库，只看子会话时不按项目分组过滤。
+  const rawList = (childrenOnly ? overview.projects.flatMap((g) => g.conversations) : group?.conversations ?? [])
+    .filter((c) => !selfIds.has(c.session_id) && (!childrenOnly || lineage(c)?.is_derived_child));
 
   const cleanQuery = typeof query === 'string' ? query.trim() : '';
   const matched = cleanQuery
@@ -1768,6 +1807,7 @@ export async function listProjectConversations({
       ...(c.updated_at > 0 ? { updated_at_iso: new Date(c.updated_at).toISOString() } : {}),
       unmerged_commits: c.unmerged_commits,
       ...(c.parentId ? { parentId: c.parentId } : {}),
+      ...lineage(c),
       intents: (Array.isArray(c.intents) ? c.intents : []).map((i) => ({
         id: i.id,
         tag: i.tag,

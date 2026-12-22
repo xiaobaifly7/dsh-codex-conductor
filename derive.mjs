@@ -416,6 +416,9 @@ export function validateDeriveArgs(args, { requireContext = true } = {}) {
   if (typeof base !== 'string' || !DERIVE_BASE_MODES.includes(base)) {
     throw new Error(`codex_derive_session: base 目前只支持 ${DERIVE_BASE_MODES.map((m) => `'${m}'`).join('、')}。`);
   }
+  if (args.report_back !== undefined && typeof args.report_back !== 'boolean') {
+    throw new Error('codex_derive_session: report_back 必须是布尔值。');
+  }
   return { purpose, task, context, base };
 }
 
