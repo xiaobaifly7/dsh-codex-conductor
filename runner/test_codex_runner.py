@@ -6605,15 +6605,17 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(runner.start_job(gemini, "")["error_kind"], "verification_already_attempted")
 
     def test_verification_fallback_planner_review_round_trips(self):
-        parent = self.stored_job("source", {"status": "completed"}, context=self.sample_context())
-        audit = {"verify_fallback_from": "gemini", "verify_fallback_target": "planner",
-                 "verify_fallback_reason": "task_conflict_blocked", "verify_fallback_reads": ["src/product.txt"],
-                 "verify_fallback_attempted": ["gemini", "planner"], "verify_fallback_history": [
-                     {"target": "codex/gpt-6.1-sol", "reason": "quota_exhausted", "skipped": True},
-                     {"target": "gemini", "reason": "task_conflict_blocked", "job_id": "check"}]}
-        self.submit_review(parent.name, self.sample_review(**audit), reviewer="owner-a")
-        review = self.control("status", parent.name)["verification"]
-        self.assertEqual({key: review[key] for key in audit}, audit)
+        for reason in ("task_conflict_blocked", "permission_denied"):
+            with self.subTest(reason=reason):
+                parent = self.stored_job(reason, {"status": "completed"}, context=self.sample_context())
+                audit = {"verify_fallback_from": "gemini", "verify_fallback_target": "planner",
+                         "verify_fallback_reason": reason, "verify_fallback_reads": ["src/product.txt"],
+                         "verify_fallback_attempted": ["gemini", "planner"], "verify_fallback_history": [
+                             {"target": "codex/gpt-6.1-sol", "reason": "quota_exhausted", "skipped": True},
+                             {"target": "gemini", "reason": reason, "job_id": "check"}]}
+                self.submit_review(parent.name, self.sample_review(**audit), reviewer="owner-a")
+                review = self.control("status", parent.name)["verification"]
+                self.assertEqual({key: review[key] for key in audit}, audit)
 
     def test_verification_schema_requires_severity_only_for_not_met(self):
         schema = RUNNER.parents[1] / "report.v2.schema.json"
