@@ -6,6 +6,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { apply } from './index.mjs';
+import { permitFindings } from './planner-fallback.mjs';
 
 // 返工满额自动转交 DeepSeek：满 maxReworkRounds 轮仍有实质问题时，核验回执里直接签发 rework_exhausted 许可；
 // 签发不成就写明“未能转交”并自动按偏差结案，全程不等用户发话。
@@ -24,20 +25,22 @@ const snapshot = job => createHash('sha256').update(JSON.stringify([
   job.refusal_scope, job.refusal, job.worktree_commit, job.files_changed, (job.structured ?? job.report)?.blockers,
 ])).digest('hex');
 
-function fixtureRepo(t, name) {
+function fixtureRepo(t, name, { gitRepo = true } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), `rework-handoff-${name}-`));
   t.after(() => { try { rmSync(root, { recursive: true, force: true }); } catch {} });
   const repo = path.join(root, 'repo');
   const stateDir = path.join(root, 'state');
   const wtRoot = path.join(root, 'wt');
   for (const dir of [path.join(repo, 'src'), stateDir, wtRoot]) mkdirSync(dir, { recursive: true });
-  git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'config', 'user.email', 'test@local');
-  git(repo, 'config', 'user.name', 'tester');
   writeFileSync(path.join(repo, 'src', 'a.txt'), 'a-initial\n');
   writeFileSync(path.join(repo, 'src', 'b.txt'), 'b-initial\n');
-  git(repo, 'add', '.');
-  git(repo, 'commit', '-qm', 'init');
+  if (gitRepo) {
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, 'config', 'user.email', 'test@local');
+    git(repo, 'config', 'user.name', 'tester');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-qm', 'init');
+  }
   return { root, repo, stateDir, wtRoot };
 }
 
@@ -262,6 +265,79 @@ test('rework handoff: DeepSeek fix verified met closes the original job as taken
   assert.deepEqual(source.verification.planner_resolution.verification_ids, [started.job_id]);
   assert.match(source.verification.notes, /返工满额后由 DeepSeek 接手修完，已自动结案/);
   assert.equal(h.canWrite(path.join(fx.repo, 'src', 'a.txt')), false, 'permit is revoked after closing');
+});
+
+const rewrittenRows = () => metRows().map((row, i) => ({ ...row, criterion: i ? '两份文案相同' : '已补结尾段',
+  evidence: `【${row.criterion}】检查第 ${i + 1} 份文件` }));
+
+test('non-Git permit checks accept anchored paraphrases and reject switched, duplicate or unbound rows', async t => {
+  const fx = fixtureRepo(t, 'nongit', { gitRepo: false });
+  const h = makeHarness(t, fx, { extraConfig: { allowHostAccess: true } });
+  const { source, check } = seedChain(h, fx, { source: { sandbox: 'danger-full-access', diff_status: 'not_git' } });
+  const status = job_id => h.run('codex_status', { job_id, wait_seconds: 0 });
+  await status(check.job_id);
+  const started = await h.run('codex_verify', { job_id: source.job_id, wait_seconds: 0 });
+  const v = finishPermitCheck(h, source, started.job_id, rewrittenRows());
+  v.diff_status = 'not_git';
+  const permit = { ...source.refusal_permit, cwd: fx.repo, acceptance: ACCEPTANCE };
+  assert.match(v.context.task, /criteria.*条数相同.*顺序一致.*criterion 逐字照抄/);
+  assert.equal(permitFindings(permit, v), 'passed');
+  for (const rows of [metRows().reverse(), rewrittenRows().reverse(), [metRows()[0]],
+    ...[{ criterion: '第２条 改写甲' }, { criterion: '1. 两份文案相同' }, { criterion: ' ' },
+      { evidence: ' ' }, { evidence: '【' + ACCEPTANCE[0] + '】' }, { evidence: 'ok' }]
+      .map(change => [{ ...rewrittenRows()[0], ...change }, rewrittenRows()[1]])]) {
+    assert.equal(permitFindings(permit, { ...v, structured: report(rows) }), undefined);
+  }
+  for (const change of [{ context: { ...v.context, acceptance: [...ACCEPTANCE, 'extra'] } },
+    { verification_integrity: 'changed' }, { verification_integrity: 'unavailable' }, { verification_integrity: 'unchecked' },
+    { files_changed_total: 1 }, { files_changed: ['a.txt'] }, { structured: { ...v.structured, files_changed: ['a.txt'] } }]) {
+    assert.equal(permitFindings(permit, { ...v, ...change }), undefined);
+  }
+  await status(v.job_id);
+  assert.equal(source.verification.planner_resolution.outcome, 'direct_delivered');
+});
+
+test('invalid checks explain the cause without spending rounds, incomplete checks exhaust three rounds once', async t => {
+  const fx = fixtureRepo(t, 'incomplete', { gitRepo: false });
+  const h = makeHarness(t, fx);
+  const { source, check } = seedChain(h, fx);
+  const status = async job_id => (await h.run('codex_status', { job_id, wait_seconds: 0 })).next;
+  await status(check.job_id);
+  const verify = async rows => {
+    const started = await h.run('codex_verify', { job_id: source.job_id, wait_seconds: 0 });
+    return finishPermitCheck(h, source, started.job_id, rows);
+  };
+  const bad = await verify(metRows());
+  Object.assign(bad, { verification_integrity: 'unavailable', verification_integrity_reason: 'before_git_error',
+    verification_scope_missing: true });
+  assert.match(await status(bad.job_id), /完整性不可用.*非 Git 目录缺少明确的 scope.*勿原样重试.*放弃/);
+  const changed = await verify(metRows());
+  changed.verification_integrity = 'changed';
+  assert.match(await status(changed.job_id), /文件或工作树发生变化/);
+  assert.match(await status((await verify(metRows().reverse())).job_id), /第 1 项错位/);
+  const ids = [];
+  const permit = { ...source.refusal_permit, cwd: fx.repo, acceptance: ACCEPTANCE };
+  for (const [i, change] of [{ status: 'blocked' }, { status: 'not_met', severity: 'minor' },
+    { status: 'not_met', severity: 'substantive' }, { status: 'met' }].entries()) {
+    const rows = rewrittenRows();
+    Object.assign(rows[0], change);
+    const v = await verify(rows);
+    ids.push(v.job_id);
+    if (i === 3) Object.assign(v.structured, { deviations: ['范围偏差'], unresolved: ['缺少附件'],
+      blockers: [{ id: 'b', kind: 'environment', message: '缺少环境', question: '', resolution: '' }] });
+    assert.equal(permitFindings(permit, v), i === 2 ? 'failed' : 'incomplete');
+    const next = await status(v.job_id);
+    if (i < 3) {
+      assert.ok(next.includes(change.severity || change.status), next);
+      assert.ok(next.includes(`第 ${i + 1}/3 轮返工`), next);
+      assert.ok((await status(v.job_id)).includes(`第 ${i + 1}/3 轮返工`));
+      assert.ok((await status(source.job_id)).includes(v.job_id));
+    } else assert.match(next, /blockers.*缺少环境.*deviations.*范围偏差.*unresolved.*缺少附件/);
+  }
+  assert.equal(source.verification_status, 'accepted_deviations');
+  assert.equal(source.verification.planner_resolution.outcome, 'direct_exhausted');
+  assert.deepEqual(source.verification.planner_resolution.verification_ids, ids);
+  assert.match(source.verification.notes, /范围偏差.*缺少附件.*缺少环境/);
 });
 
 test('rework handoff: with verification paused the report-based review closes the job and marks it unverified', async t => {

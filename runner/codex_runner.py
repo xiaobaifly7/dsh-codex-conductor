@@ -4739,6 +4739,10 @@ def dirty_file_stats(directory, names, deadline):
 
 def dirty_file_hashes(directory, status, deadline, *, stat_fallback=False):
     names = [entry[3:] for entry in status.split(b"\0") if entry and entry[1:2] != b"D"]
+    return verification_file_hashes(directory, names, deadline, stat_fallback=stat_fallback)
+
+
+def verification_file_hashes(directory, names, deadline, *, stat_fallback=False):
     if stat_fallback and len(names) > VERIFY_CONTENT_FILES:
         return dirty_file_stats(directory, names, deadline)
 
@@ -4832,6 +4836,50 @@ def verification_git_digest(cwd, paths, *, budget=30, strict=False, whole=True, 
     return git_on_tree(cwd, deadline, digest, raise_errors=True)
 
 
+def verification_filesystem_digest(cwd, paths, *, budget=30):
+    """Only declared paths are observable outside Git. Missing or unreadable roots never count as clean."""
+    deadline = time.monotonic() + budget
+    root = Path(cwd)
+    pending = list(map(Path, paths))
+    observations, files, unchecked = {}, [], set()
+    while pending:
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired("verification scope", budget)
+        path = pending.pop()
+        name = os.fsencode((path.relative_to(root) if path.is_relative_to(root) else path).as_posix())
+        if name in observations:
+            continue
+        try:
+            if first_link(path):
+                unchecked.add(name)
+                continue
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                observations[name] = ((0, 0, stat.S_IFDIR), None)
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        if len(pending) + len(files) >= VERIFY_CONTENT_FILES:
+                            unchecked.add(name)
+                            break
+                        pending.append(Path(entry.path))
+            elif stat.S_ISREG(info.st_mode):
+                observations[name] = (stat_fingerprint(info), None)
+                if len(files) < VERIFY_CONTENT_FILES:
+                    files.append(name)
+                else:
+                    unchecked.add(name)
+            else:
+                unchecked.add(name)
+        except OSError:
+            unchecked.add(name)
+    hashes, skipped = verification_file_hashes(root, sorted(files), deadline)
+    for name, digest in hashes.items():
+        observations[name] = (observations[name][0], digest)
+    if time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired("verification scope", budget)
+    return None, (observations.keys(), observations), unchecked | skipped
+
+
 def _remap_snapshot_path(path, source_base, target_base):
     if not isinstance(path, str) or not path.strip():
         return path
@@ -4844,7 +4892,7 @@ def _remap_snapshot_path(path, source_base, target_base):
     return scope_path(target_base, path)
 
 
-def verification_paths(context, cwd):
+def verification_paths(context, cwd, *, filesystem=False):
     source = job_status(context["verification_of"])
     if not source.get("cwd"):
         return []
@@ -4856,6 +4904,14 @@ def verification_paths(context, cwd):
         return []
     files = [entry.get("path") if isinstance(entry, dict) else entry
              for entry in (source.get("files_changed") or []) + (source.get("write_paths") or [])]
+    if filesystem:
+        if not same_tree:
+            return []
+        # Keep lexical paths so a declared link is checked before its target can be followed.
+        raw = [*(source.get("scope") or source.get("scope_paths") or []), *files, source.get("output"),
+               *_reported_files(source.get("structured")),
+               *((source.get("task_options") or {}).get("writable_roots") or [])]
+        return [scope_path(cwd, path, resolve=os.path.abspath) for path in raw if isinstance(path, str) and path.strip()]
     raw = [*(source.get("scope_paths") or source.get("scope") or []), *files]
     if same_tree:
         return [scope_path(cwd, path) for path in raw if isinstance(path, str) and path.strip()]
@@ -5288,20 +5344,35 @@ def execute(args, prompt, run_dir):
     attribution = [] if host_verification and not declared_paths else None
 
     whole_known_slow = host_verification and WHOLE_TOO_SLOW + tree_key(args.cwd) in too_big_trees()
+    filesystem_paths = []
 
     def take_snapshot(stage, whole):
+        nonlocal filesystem_paths
         try:
-            digest = verification_git_digest(args.cwd, paths, whole=whole, attribution=attribution)
+            if not filesystem_paths:
+                try:
+                    digest = verification_git_digest(args.cwd, paths, whole=whole, attribution=attribution)
+                except ValueError as error:
+                    if stage != "before" or not str(error).startswith("fatal: not a git repository (or any ") or \
+                            os.environ.get("GIT_DIR") or any(os.path.lexists(parent / ".git")
+                                                            for parent in (Path(args.cwd), *Path(args.cwd).parents)):
+                        raise
+                    filesystem_paths = verification_paths(context, args.cwd, filesystem=True)
+                    if not filesystem_paths:
+                        base["verification_scope_missing"] = True
+                        raise
+            if filesystem_paths:
+                digest = verification_filesystem_digest(args.cwd, filesystem_paths)
         except subprocess.TimeoutExpired:
             return None, f"{stage}_timeout"
         except (OSError, ValueError):
-            return None, f"{stage}_git_error"
+            return None, f"{stage}_filesystem_error" if filesystem_paths else f"{stage}_git_error"
         except RuntimeError:
             return None, f"{stage}_error"
         return (None, f"{stage}_no_scope") if digest[1] is None else (digest, None)
 
     before_digest, before_reason = take_snapshot("before", not whole_known_slow) if host_verification else (None, None)
-    if before_digest is not None and before_digest[0] is None and not whole_known_slow:
+    if before_digest is not None and before_digest[0] is None and not whole_known_slow and not filesystem_paths:
         remember_too_big(args.cwd, WHOLE_TOO_SLOW)  # a usable before-digest without a whole status means it timed out
     verification_scope = (context.get("routing") or {}).get("verification_scope") if verification else None
     version_source = job_status(context["verification_of"]) if isinstance(verification_scope, str) else None
@@ -5377,7 +5448,7 @@ def execute(args, prompt, run_dir):
             # that are neither a product nor named in the scope: another process writing there, not the verifier. A
             # console watcher appending to its log under a "10-audit" scope failed three verifications in a row (2026-11-23).
             pinned = [normalized_path(path).replace("\\", "/").lower() for path in declared_paths if not os.path.isdir(path)]
-            background = bool(declared_paths) and before_scope[0] == after_scope[0] and bool(changed) and \
+            background = not filesystem_paths and bool(declared_paths) and before_scope[0] == after_scope[0] and bool(changed) and \
                 before_scope[1].keys() == after_scope[1].keys() and not any(
                     path.endswith("/" + name.lower()) for name in changed for path in pinned) and \
                 verification_only_appended(args.cwd, before_scope[1], after_scope[1])
@@ -5388,6 +5459,8 @@ def execute(args, prompt, run_dir):
                     attribution, changed, run_dir, started)):
                 result.pop("structured", None)
                 result.update(verification_changed_paths=changed[:20], verification_changed_total=len(changed))
+                if filesystem_paths:
+                    result["verification_integrity"] = "changed"
                 if result.get("cleanup_pending") or result["status"] == "cancelled":
                     result["verification_integrity"] = "verification_tree_changed"
                 if result.get("cleanup_pending"):
@@ -7335,6 +7408,43 @@ def latest_plain_verification(value):
     return max(finished, key=lambda c: c["finished_at"])["job_id"] if finished else None
 
 
+def permit_criteria_match(rows, acceptance):
+    # Mirror permitFindings: only a bound Astra check can use positional wording.
+    if not rows or len(rows) != len(acceptance):
+        return False
+    prefix = re.compile(r"^(?:第\s*)?\(?([0-9]+)\s*(?:条|[.):、])")
+
+    def label(text):
+        return prefix.sub("", unicodedata.normalize("NFKC", text).strip(), count=1).strip()
+
+    originals = [label(text) for text in acceptance]
+    seen = set()
+    for index, row in enumerate(rows):
+        text = unicodedata.normalize("NFKC", row["criterion"]).strip()
+        key = label(row["criterion"])
+        if not key or key in seen or not row["evidence"].strip():
+            return False
+        seen.add(key)
+        anchor = f"【{acceptance[index]}】"
+        evidence = row["evidence"].strip()
+        quoted = evidence.startswith(anchor)
+        if quoted:
+            if not evidence[len(anchor):].strip():
+                return False
+        elif any(evidence.startswith(f"【{original}】") for original in acceptance):
+            return False
+        if row["criterion"] != acceptance[index]:
+            number = prefix.match(text)
+            if number and number[1].lstrip("0") != str(index + 1):
+                return False
+            if key != originals[index] and key in originals:
+                return False
+            # A free paraphrase needs the original in the evidence, not just a matching row count.
+            if key != originals[index] and not quoted:
+                return False
+    return True
+
+
 def check_direct_resolution(value, review, resolution):
     job_id = value["job_id"]
     owner = value["context"]["owner"]
@@ -7397,6 +7507,7 @@ def check_direct_resolution(value, review, resolution):
     if not checks or checks[0]["job_id"] != check_ids[-1]:
         raise ValueError("direct review requires the latest verification of this refusal")
     previous = issued / 1000
+    roots = (value.get("task_options") or {}).get("writable_roots") or []
     for check_id in check_ids:
         check = job_status(check_id)
         context = check.get("context") or {}
@@ -7406,22 +7517,25 @@ def check_direct_resolution(value, review, resolution):
                 context.get("owner") != owner or context.get("verification_of") != job_id or
                 context.get("write") is not False or context.get("acceptance") != value["context"]["acceptance"] or
                 (context.get("routing") or {}).get("refusal_permit_at") != issued or
+                (roots and context["routing"].get("refusal_writable_roots") != roots) or
                 check.get("cwd") != value.get("cwd") or check["task_options"].get("engine") != "codex" or
                 check["task_options"].get("model") != "codex/gpt-6.3-astra" or
                 type(check.get("started_at")) not in (int, float) or type(check.get("finished_at")) not in (int, float) or
                 not previous < check["started_at"] <= check["finished_at"] <= time.time() or
                 check.get("verification_integrity") or check.get("error_kind") or check.get("refusal_scope") or
                 check.get("files_changed_total") or check.get("files_changed") or not valid_report(report) or
-                report["files_changed"] or [row["criterion"] for row in report["criteria"]] != context["acceptance"] or
-                not all(row["evidence"].strip() for row in report["criteria"])):
+                report["files_changed"] or not permit_criteria_match(report["criteria"], context["acceptance"])):
             raise ValueError("direct verification does not match the original refusal and owner")
         previous = check["finished_at"]
-        if outcome == "direct_exhausted" and not any(
-                row["status"] == "not_met" and row.get("severity") != "minor" for row in report["criteria"]):
-            raise ValueError("rework requires substantive verification findings")
+        passed = not (report.get("blockers") or report["deviations"] or report["unresolved"]) and all(
+            row["status"] == "met" for row in report["criteria"])
+        if outcome == "direct_exhausted":
+            takeover = permit.get("kind") in (REWORK_PERMIT, STALL_PERMIT)
+            if passed or (not takeover and not any(
+                    row["status"] == "not_met" and row.get("severity") != "minor" for row in report["criteria"])):
+                raise ValueError("rework requires unresolved verification findings")
     if outcome == "direct_delivered":
-        if (len(check_ids) != 1 or report.get("blockers") or report["deviations"] or report["unresolved"] or
-                any(row["status"] != "met" for row in report["criteria"])):
+        if len(check_ids) != 1 or not passed:
             raise ValueError("direct delivery requires all original criteria met")
     elif type(resolution.get("max_rework")) is not int or not 0 < resolution["max_rework"] < len(check_ids):
         raise ValueError("direct rework limit has not been reached")

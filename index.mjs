@@ -69,7 +69,7 @@ const {
   snapshotMainCheckouts, missingWorktreeInputs, syncIgnored, verifyBrokenSlotContent, withinReal, withPlannerGit,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { plannerTool, plannerFiles, plannerSnapshot, plannerChild, plannerVerificationMatches, allPlannerCriteria, ASTRA,
-  plannerReview, failedPlannerCheck, permitInstruction, permitVerificationTask, permitFindings, permitReview,
+  plannerReview, failedPlannerCheck, permitInstruction, permitVerificationTask, permitAssessment, permitReview,
   REWORK_PERMIT, STALL_PERMIT, directPermit, reworkGapReview } =
   await import(new URL(`./planner-fallback.mjs${reloadQuery}`, import.meta.url));
 export { plannerVerificationMatches };
@@ -3871,7 +3871,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!id || exec?.parent || check.context.owner !== exec?.agent?.id) return;
     let [permit] = activePermits(exec.agent, id);
     if (!permit) return;
-    const finding = permitFindings(permit, check);
+    const { finding, reason: detail } = permitAssessment(permit, check);
     if (finding === 'refused') {
       const parent = await conductor.waitJob(id, 0, exec.signal);
       syncPermitFromSource(parent);
@@ -3886,7 +3886,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const result = await closePermit(parent, livePermit, exec, 'direct_verifier_refused', check, reason);
       return { next: result.next };
     }
-    if (finding === 'failed') {
+    // 普通拒答许可只累计实质失败，接手后还要限制持续受阻和未清零的核验。
+    if (finding === 'failed' || (finding === 'incomplete' && directPermit(permit.kind))) {
       const nextFailures = permit.failures.includes(check.job_id) ? permit.failures : [...permit.failures, check.job_id];
       const updated = updatePermit(id, current => current?.issued_ms === permit.issued_ms && !current.failures.includes(check.job_id)
         ? { ...current, failures: [...current.failures, check.job_id] } : current);
@@ -3897,10 +3898,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       permit = { ...permit, failures: updated?.failures ?? nextFailures };
       verifiedPermits.set(id, permit);
       if (permit.failures.length <= cfg.maxReworkRounds) {
-        return { next: `${permitLabel(permit)} ${id} 核验发现实质缺口。临时许可保留，请完成第 ${permit.failures.length}/${cfg.maxReworkRounds} 轮返工后再调 codex_verify 核验原单。` };
+        return { next: `${permitLabel(permit)} ${id} 核验 ${check.job_id} 未通过，${detail}。临时许可保留，请完成第 ${permit.failures.length}/${cfg.maxReworkRounds} 轮返工后再调 codex_verify 核验原单。` };
       }
     } else if (finding !== 'passed') {
-      return { next: `${permitLabel(permit)} ${id} 核验依据不足，临时许可保留。请补足证据后再调 codex_verify 核验原单。` };
+      return { next: `${permitLabel(permit)} ${id} 核验 ${check.job_id} 依据不足，${detail}。临时许可保留，本次不计返工。先解决上述问题再核验，勿原样重试。` +
+        '已实际动手仍受阻时，用 codex_review 提交 accepted_deviations，各项记 blocked，notes 以“放弃：”开头写明操作和阻碍。涉及所有者专属决定时按原许可交还用户。' };
     }
     const parent = await conductor.waitJob(id, 0, exec.signal);
     syncPermitFromSource(parent);
@@ -3911,7 +3913,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const [livePermit] = activePermits(exec.agent, id);
     if (!livePermit) return;
     const result = await closePermit(parent, livePermit, exec, finding === 'passed' ? 'direct_delivered' : 'direct_exhausted', check);
-    return { next: result.next };
+    return { next: detail ? `核验 ${check.job_id} 仍未通过，${detail}。\n${result.next}` : result.next };
   }
   async function plannerNotice(value, exec) {
     const route = value?.context?.routing;

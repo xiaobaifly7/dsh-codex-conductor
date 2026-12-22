@@ -10270,6 +10270,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["verification"]["planner_resolution"], review["planner_resolution"])
         self.assertEqual(submit().get("error_kind"), "bad_arguments")
 
+    def test_permit_criteria_rewrites_require_original_binding_and_order(self):
+        import codex_runner as runner
+
+        original = ["Criterion one", "Criterion two"]
+        rows = [dict(criterion="１、改写甲", evidence="【Criterion one】checked A"),
+                dict(criterion="改写乙", evidence="【Criterion two】checked B")]
+        self.assertTrue(runner.permit_criteria_match(rows, original))
+        self.assertFalse(runner.permit_criteria_match(rows[::-1], original))
+        self.assertFalse(runner.permit_criteria_match(rows[:1], original))
+        for change in (dict(criterion="Criterion two"), dict(criterion="第２条 改写甲"),
+                       dict(criterion="1. 改写乙"), dict(criterion=" "), dict(evidence=" "),
+                       dict(evidence="checked"), dict(evidence="【Criterion one】 ")):
+            with self.subTest(change=change):
+                self.assertFalse(runner.permit_criteria_match([{**rows[0], **change}, rows[1]], original))
+
     def test_direct_refusal_requires_distinct_failed_rounds_before_exhaustion(self):
         review, add_check, submit = self.direct_refusal_fixture(write=True, outcome="direct_exhausted")
         review["criteria"] = [dict(index=1, status="not_met", evidence="checked", accepted="仍未交付")]
@@ -10662,6 +10677,45 @@ class RunnerTests(unittest.TestCase):
         resolution["max_rework"] = 1
         result = self.submit_review("rw2", self.signed_request("review", review), "owner-a")
         self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
+
+    def test_rework_permit_counts_bound_incomplete_checks_but_never_clean_or_invalid_checks(self):
+        source, job_dir = self.rework_fixture()
+        permit = self.issue_rework("rw")["permit"]
+        permit["issued_ms"] -= 30000
+        (job_dir / "refusal-permit.json").write_text(json.dumps(permit), "utf-8")
+        issued = permit["issued_ms"]
+        context = {**source, "write": False, "verification_of": "rw", "routing": {"refusal_permit_at": issued}}
+        row = dict(criterion="改写第一项", status="met", evidence="【Criterion one】observed")
+        resolution = dict(job_id="rw", snapshot=permit["snapshot"], outcome="direct_exhausted", issued_ms=issued,
+                          max_rework=1, verification_ids=["first", "last"])
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution,
+                                    criteria=[dict(index=1, status="met", evidence=row["evidence"])], notes="偏差：仍缺附件")
+
+        def submit():
+            return self.submit_review("rw", self.signed_request("review", review), "owner-a")
+
+        def store(name, at, report):
+            return self.stored_job(name, dict(status="completed", structured=report, started_at=issued / 1000 + at,
+                                              finished_at=issued / 1000 + at + 0.5),
+                                   context=context, engine="codex", model="codex/gpt-6.3-astra")
+
+        first = store("first", 1, self.sample_report(criteria=[row]))
+        store("last", 3, self.sample_report(criteria=[row], unresolved=["仍缺附件"]))
+        self.assertEqual(submit().get("error_kind"), "bad_arguments", "clean check cannot count toward exhaustion")
+        resolution.update(outcome="direct_delivered", verification_ids=["last"])
+        self.assertEqual(submit().get("error_kind"), "bad_arguments", "open issues prevent delivery")
+        resolution.update(outcome="direct_exhausted", verification_ids=["first", "last"])
+        result_file = first / "result.json"
+        result = json.loads(result_file.read_text("utf-8"))
+        result["structured"]["criteria"][0].update(status="not_met", severity="minor")
+        for invalid in (dict(verification_integrity="unavailable"), dict(verification_integrity="changed"),
+                        dict(structured=self.sample_report(criteria=[dict(row, criterion="第2条 错位", status="blocked")]))):
+            result_file.write_text(json.dumps({**result, **invalid}), "utf-8")
+            self.assertEqual(submit().get("error_kind"), "bad_arguments")
+        result_file.write_text(json.dumps(result), "utf-8")
+        closed = submit()
+        self.assertEqual(closed.get("verification_status"), "accepted_deviations", closed)
+        self.assertEqual(closed["verification"]["planner_resolution"], resolution)
 
     def test_stall_permit_requires_an_open_gemini_job_with_unmet_items(self):
         import codex_runner as runner
@@ -13360,6 +13414,80 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(before[1][0], after[1][0])
         self.assertTrue(codex_runner.verification_observations_changed(before[1][1], after[1][1]))
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_host_verification_non_git_scope(self):
+        import codex_runner
+
+        tree = self.cwd / "out"
+        tree.mkdir()
+        target = tree / "product"
+        target.write_bytes(b"before")
+        self.stored_job("SOURCE", {"status": "completed"}, scope=["out"])
+        run = Path(self.tmp.name) / "run"
+        clean = self.execute_host_verification(self.cwd, run, lambda: (self.cwd / "outside").touch())
+        self.assertEqual(clean["status"], "completed")
+        self.assertNotIn("verification_integrity", clean)
+        self.assertEqual(clean["verification_outside_scope"], "unchecked")
+
+        def edit():
+            info = target.stat()
+            target.write_bytes(b"change")
+            os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+        for action in (edit, target.unlink, target.touch):
+            with self.subTest(action=action):
+                changed = self.execute_host_verification(self.cwd, run, action)
+                self.assertEqual((changed["status"], changed["verification_integrity"], changed["error_kind"]),
+                                 ("failed", "changed", "verification_tree_changed"))
+                self.assertEqual(changed["verification_changed_paths"], ["out/product"])
+                self.assertNotIn("structured", changed)
+        target.write_bytes(b"x" * (codex_runner.VERIFY_FILE_LIMIT + 1))
+        large = self.execute_host_verification(self.cwd, run)
+        self.assertEqual((large["verification_integrity"], large["verification_unchecked_files"]), ("unchecked", 1))
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_host_verification_non_git_writable_roots_and_products(self):
+        writable = Path(self.tmp.name) / "exports"
+        writable.mkdir()
+        product = self.cwd / "product"
+        product.touch()
+        self.stored_job("SOURCE", {"status": "completed", "files_changed": [{"path": "product"}]},
+                        writable_roots=[str(writable)])
+        run = Path(self.tmp.name) / "run"
+        changed = self.execute_host_verification(self.cwd, run, lambda: (writable / "new").touch())
+        self.assertEqual(changed["verification_integrity"], "changed")
+        removed = self.execute_host_verification(self.cwd, run, product.unlink)
+        self.assertEqual(removed["verification_integrity"], "changed")
+        missing = self.execute_host_verification(self.cwd, run)
+        self.assertEqual(missing["verification_integrity"], "unchecked")
+
+    def test_host_verification_non_git_fallback_rejects_other_git_errors(self):
+        import codex_runner
+
+        self.stored_job("SOURCE", {"status": "completed"}, scope=["."])
+        for error, reason in ((ValueError("fatal: not a git repository: broken.git"), "before_git_error"),
+                              (subprocess.TimeoutExpired("git", 30), "before_timeout")):
+            with self.subTest(reason=reason), mock.patch.object(codex_runner, "verification_git_digest", side_effect=error):
+                result = self.execute_host_verification(self.cwd, Path(self.tmp.name) / "run")
+                self.assertEqual((result["verification_integrity"], result["verification_integrity_reason"]),
+                                 ("unavailable", reason))
+
+    def test_host_verification_non_git_scope_limits_and_links(self):
+        import codex_runner
+
+        for name in ("a", "b"):
+            (self.cwd / name).write_bytes(b"xx")
+        with mock.patch.object(codex_runner, "VERIFY_TOTAL_LIMIT", 3):
+            _, _, unchecked = codex_runner.verification_filesystem_digest(self.cwd, [self.cwd])
+            self.assertEqual(unchecked, {b"b"})
+        with mock.patch.object(codex_runner, "VERIFY_CONTENT_FILES", 1):
+            _, _, unchecked = codex_runner.verification_filesystem_digest(self.cwd, [self.cwd])
+            self.assertTrue(unchecked)
+        with mock.patch.object(codex_runner, "first_link", side_effect=lambda p: p if p.name == "a" else None):
+            _, (_, seen), unchecked = codex_runner.verification_filesystem_digest(self.cwd, [self.cwd])
+            self.assertEqual(unchecked, {b"a"})
+            self.assertNotIn(b"a", seen)
+
     def test_host_verification_saves_unavailable_reason(self):
         self.stored_job("SOURCE", {"status": "completed"})
         prompt = json.dumps({"prompt": "Verify the task", "context": {"owner": "S1", "task": "Verify the source",
@@ -13369,6 +13497,8 @@ class RunnerTests(unittest.TestCase):
         saved = json.loads((Path(result["log_dir"]) / "result.json").read_text(encoding="utf-8"))
         self.assertEqual((saved["status"], saved.get("verification_integrity"), saved.get("verification_integrity_reason")),
                          ("completed", "unavailable", "before_git_error"))
+        if shutil.which("git"):
+            self.assertTrue(saved["verification_scope_missing"])
         self.assertEqual(saved.get("verification_version_reason"), "missing_scope")
 
     def execute_host_verification(self, project, run_dir, edit=None):

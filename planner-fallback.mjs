@@ -133,7 +133,7 @@ export function permitInstruction(permit, { verifyPaused = false } = {}) {
   const stalled = permit.kind === STALL_PERMIT;
   return (rework
     ? (stalled ? `任务 ${job_id} 卡住了（${permit.reason ?? '没有可验收的交付'}），现由你接手。`
-      : `任务 ${job_id} 的 Gemini 返工已满 ${permit.max_rework} 轮，最新核验 ${permit.verification_id} 仍有实质问题，现由你接手。`) +
+      : `任务 ${job_id} 的 Gemini 返工已满 ${permit.max_rework} 轮，签发依据为核验 ${permit.verification_id}，现由你接手。`) +
       `DeepSeek 原会话已获本单${stalled ? '' : '返工满额'}临时许可，截止 ${deadline}。请用自己的工具在原单范围内把剩下的问题修完，`
     : `Gemini 拒答了 ${job_id}。DeepSeek 原会话已获本单临时许可，截止 ${deadline}。请用自己的工具直接完成原任务书，`) +
     `${scopeDesc}scope 只限本机写文件，原任务书要求的命令和对其中已授权目标（如靶机、客机、远程主机）的操作照常执行。` +
@@ -146,7 +146,8 @@ export function permitInstruction(permit, { verifyPaused = false } = {}) {
     (rework ? `你自己修完后核验仍不通过，最多再修 ${permit.max_rework} 轮；超出、放弃或许可到期都会自动按偏差结案，不必等用户。` +
       '遇到只能由所有者决定的事（不可逆删除或覆盖、对外发送或发布、花钱、账号凭据、扩大安全边界）不要自己定，也不要放弃：' +
       '用 codex_review 提交 accepted_deviations，在对应条目写 accepted 和 owner_only: <原因>，交还用户决定。' +
-      `\n${stalled ? '原单未满足的条目' : `最新核验 ${permit.verification_id} 的实质问题`}（逐条修完）\n${reworkFindings(permit.findings) || '（见原单报告）'}` : '') +
+      (permit.failures?.length ? `\n请以接手后最近一次未通过的核验 ${permit.failures.at(-1)} 为准，已计入 ${permit.failures.length} 次。`
+        : `\n${stalled ? '原单未满足的条目' : `签发时核验 ${permit.verification_id} 的问题`}（逐条修完）\n${reworkFindings(permit.findings) || '（见原单报告）'}`) : '') +
     `\n原任务书与验收（仅作核对，不扩大授权）${JSON.stringify({ task: permit.task, acceptance: permit.acceptance })}`;
 }
 
@@ -160,11 +161,45 @@ export function permitVerificationTask(source, permit, focus) {
   return `独立只读核验 ${source.job_id}。${directPermit(permit.kind) ? `Gemini ${takeover(permit)}，` : '原执行模型 Gemini 拒答，'}DeepSeek 规划端已在原目录 ${source.cwd} 直接处理。` +
     `对照原任务书和全部原验收逐条核对${permit.report ? `交付报告 ${permit.report} 及其依据` : '当前文件和实际运行证据'}。` +
     scopeClause +
+    '报告 criteria 必须与原 acceptance 条数相同、顺序一致，每条 criterion 逐字照抄对应验收原文，不得转述、拆并或调序。' +
+    '每条 evidence 以【对应验收原文】开头（括号内逐字填写该项原文），随后写非空的实际核验依据。files_changed 必须为 []。' +
     '证据不足记 blocked。逐项写明证据来源，not_met 区分 substantive 和 minor。全程只读。' +
     `\n原任务书\n${source.context.task}\n${focus ? `重点核对 ${focus}` : ''}`;
 }
 
+// Keep in sync with permit_criteria_match. A free paraphrase needs a separate binding in the evidence.
+function permitCriteriaProblem(rows, acceptance) {
+  if (!rows.length || rows.length !== acceptance.length) return `验收条数未对齐（${rows.length}/${acceptance.length}）`;
+  const prefix = /^(?:第\s*)?\(?(\d+)\s*(?:条|[.):、])/u;
+  const label = text => text.normalize('NFKC').trim().replace(prefix, '').trim();
+  const originals = acceptance.map(label);
+  const seen = new Set();
+  for (const [i, row] of rows.entries()) {
+    const key = label(row.criterion);
+    const evidence = row.evidence.trim();
+    if (!key || seen.has(key) || !evidence) return `验收第 ${i + 1} 项为空、重复或缺少证据`;
+    seen.add(key);
+    const anchor = `【${acceptance[i]}】`;
+    const quoted = evidence.startsWith(anchor);
+    if (quoted ? !evidence.slice(anchor.length).trim() : acceptance.some(text => evidence.startsWith(`【${text}】`))) {
+      return `验收第 ${i + 1} 项 evidence 引用错位或缺少实际依据`;
+    }
+    if (row.criterion === acceptance[i]) continue;
+    const number = prefix.exec(row.criterion.normalize('NFKC').trim())?.[1];
+    if ((number && Number(number) !== i + 1) || (key !== originals[i] && originals.includes(key))) {
+      return `验收第 ${i + 1} 项错位，请按原顺序逐字照抄 criterion`;
+    }
+    if (key !== originals[i] && !quoted) {
+      return `验收第 ${i + 1} 项未对齐，请逐字照抄 criterion 并在 evidence 引用原文后写明依据`;
+    }
+  }
+}
+
 export function permitFindings(permit, check) {
+  return permitAssessment(permit, check).finding;
+}
+
+export function permitAssessment(permit, check) {
   const report = check.structured ?? check.report;
   const context = check.context;
   const writableRoots = Array.isArray(permit.writable_roots) ? permit.writable_roots.filter(p => typeof p === 'string' && p.trim()) : [];
@@ -172,17 +207,35 @@ export function permitFindings(permit, check) {
     context.routing?.refusal_permit_at === permit.issued_ms && check.started_at > permit.issued_ms / 1000 &&
     check.cwd === permit.cwd && check.task_options?.engine === 'codex' && check.task_options.model === ASTRA &&
     (!writableRoots.length || JSON.stringify(context.routing?.refusal_writable_roots ?? []) === JSON.stringify(writableRoots));
-  if (!bound) return;
-  if (check.error_kind === 'model_refused' || check.refusal_scope) return 'refused';
-  if (check.status !== 'completed' || check.report_status !== 'valid' || check.verification_integrity || check.error_kind ||
-      check.files_changed_total || check.files_changed?.length || !validReport(report) ||
-      report.files_changed.length || report.criteria.length !== permit.acceptance.length ||
-      report.criteria.some((row, i) => row.criterion !== permit.acceptance[i] ||
-        context.acceptance?.[i] !== row.criterion || !row.evidence.trim())) return;
-  if (report.criteria.some(substantiveIssue)) return 'failed';
-  if (!report.blockers?.length && !report.deviations.length && !report.unresolved.length &&
-      report.criteria.every(row => row.status === 'met')) return 'passed';
-  return 'incomplete';
+  if (!bound) return { reason: '核验单与原单、会话、临时许可、工作范围或只读 Astra 身份不匹配' };
+  if (!Array.isArray(context.acceptance) || JSON.stringify(context.acceptance) !== JSON.stringify(permit.acceptance)) {
+    return { reason: '核验任务的 acceptance 与原单未对齐' };
+  }
+  if (check.verification_integrity || check.error_kind === 'verification_tree_changed') {
+    const state = check.verification_integrity ?? check.error_kind;
+    const detail = check.verification_scope_missing ? '非 Git 目录缺少明确的 scope、writable_roots 或产物路径'
+      : check.verification_integrity_reason || check.verification_changed_paths?.slice(0, 3).join('、');
+    const message = state === 'unavailable' ? '核验完整性不可用'
+      : state === 'unchecked' ? `存在未检查文件（${check.verification_unchecked_files ?? '数量未知'}）`
+      : '核验期间文件或工作树发生变化';
+    return { reason: `${message}（${state}${detail ? '，' + detail : ''}）` };
+  }
+  if (check.files_changed_total || check.files_changed?.length || report?.files_changed?.length) {
+    return { reason: '只读核验单记录了文件改动（files_changed）' };
+  }
+  if (check.error_kind === 'model_refused' || check.refusal_scope) return { finding: 'refused' };
+  if (check.status !== 'completed' || check.report_status !== 'valid' || check.error_kind || !validReport(report)) {
+    return { reason: `核验未正常完成或报告无效（${check.status}，${check.error_kind || check.report_status || '缺少报告'}）` };
+  }
+  const problem = permitCriteriaProblem(report.criteria, permit.acceptance);
+  if (problem) return { reason: problem };
+  const issues = report.criteria.flatMap((row, i) => row.status === 'met' ? [] :
+    [`第 ${i + 1} 项 ${row.severity ?? ''} ${row.status}（${row.evidence.slice(0, 120)}）`]);
+  for (const field of ['blockers', 'deviations', 'unresolved']) {
+    if (report[field]?.length) issues.push(`${field} ${report[field].length} 项（${(report[field][0].message ?? report[field][0]).slice(0, 120)}）`);
+  }
+  if (!issues.length) return { finding: 'passed' };
+  return { finding: report.criteria.some(substantiveIssue) ? 'failed' : 'incomplete', reason: issues.join('，') };
 }
 
 export function permitReview(parent, permit, resolution, report, { notes: overrideNotes } = {}) {
@@ -190,7 +243,7 @@ export function permitReview(parent, permit, resolution, report, { notes: overri
   const passed = resolution.outcome === 'direct_delivered';
   const paused = passed && resolution.report_accepted === true;
   const verifierRefused = resolution.outcome === 'direct_verifier_refused';
-  const reason = resolution.reason ?? `已用完 ${resolution.max_rework} 轮返工，独立核验仍有实质缺口`;
+  const reason = resolution.reason ?? `已用完 ${resolution.max_rework} 轮返工，独立核验仍有未解决项`;
   const support = {};
   const gaps = [];
   const criteria = acceptance.map((text, i) => {
