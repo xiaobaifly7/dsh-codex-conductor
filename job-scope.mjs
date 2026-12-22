@@ -76,7 +76,7 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
       ...extraWritable,
     ])];
   }
-  const cwdReal = resolveRealPath(cwd);
+  const cwdReal = resolveRealPath(process.platform === 'win32' ? cwd : wslPath(cwd));
   const externalScope = [];
   for (const p of rawScope) {
     const real = physicalLockPath(p);

@@ -7866,7 +7866,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const sandbox = hostAccess ? 'danger-full-access' : 'workspace-write';
       const { roots, broadRoots } = broadWriteLockRoots(itemCwd, sandbox, item.scope, item.writable_roots);
       if (!roots.length) continue;
-      writers.push({ index, roots, broadRoots });
+      // workspace-write 可能把不同的声明范围折叠成同一个 cwd 锁，仍须检查显式父子目录。
+      const declared = declaredScopeRoots(itemCwd, item.scope, item.writable_roots);
+      writers.push({ index, roots, broadRoots, declared });
     }
     for (let i = 0; i < writers.length; i++) {
       for (let j = i + 1; j < writers.length; j++) {
@@ -7881,7 +7883,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             '2. 确实要写整个目录：拆开来派，等前一单结束后再派下一单。\n' +
             '不要用换路径写法绕过。';
         }
-        const pc = strictParentConflict(a.roots, b.roots);
+        const pc = strictParentConflict(a.roots, b.roots) ?? strictParentConflict(a.declared, b.declared);
         if (pc) {
           return `codex_run_batch: 拒绝整批派单——jobs 第 ${a.index} 项与第 ${b.index} 项存在父子目录写锁冲突（${pc.parent} 包含 ${pc.child}），派出去只会干等写锁排队，未启动任何任务。\n` +
             '两种做法：\n' +

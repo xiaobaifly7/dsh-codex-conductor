@@ -11,6 +11,7 @@ after(() => {
 });
 
 const { apply } = await import('./index.mjs');
+const { writeLockRoots } = await import('./job-scope.mjs');
 const acceptance = ['完成本单修改并留下可核验证据', '确认未改动范围外文件'];
 
 function makeExec(id = 'session-031423ee', cwd = '/mnt/e/obsidian/study') {
@@ -470,6 +471,23 @@ test('broadScopeGuard: false disables both single-dispatch and batch broad-scope
   assert.equal(batch.succeeded, 2);
   assert.equal(batch.failed, 0);
   assert.equal(h.starts.length, 4);
+});
+
+test('workspace-write resolves Windows cwd and scope together and keeps external locks', () => {
+  for (const cwd of ['F:\\work\\项目', 'F:/work/项目', '/mnt/f/work/项目']) {
+    const roots = writeLockRoots(cwd, 'workspace-write', ['data', '/mnt/f/work/项目外'], ['E:/exports']);
+    assert.deepEqual(roots, ['f:/work/项目', 'e:/exports', 'f:/work/项目外'], cwd);
+  }
+});
+
+test('workspace-write batch rejects declared parent and child even when both lock the same cwd', async () => {
+  const h = makeHarness({ config: { defaultHostAccess: false } });
+  const exec = makeExec('session-batch-sandbox', 'E:\\obsidian\\study');
+  const jobs = ['notes', 'notes/sub'].map(dir => ({
+    task: '修改目录 ' + dir + ' 下的文案并核对格式', acceptance, write: true, scope: [dir],
+  }));
+  await assert.rejects(h.tools.codex_run_batch.execute({ jobs }, exec), /父子目录写锁冲突.*study\/notes 包含 .*study\/notes\/sub/);
+  assert.equal(h.starts.length, 0);
 });
 
 test('workspace-write without worktree: explicit broad scope is rejected while explicit narrowed scopes pass', async () => {
