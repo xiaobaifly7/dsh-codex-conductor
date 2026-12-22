@@ -147,7 +147,7 @@ const {
 const {
   SAMPLE_VERDICT, changedNothing, reportOnly, productsUntouchedSince, verifyLimitReached, waitForJob,
   details, minutes, PLANNER_WORKFLOW, PAUSED_GUIDANCE, awaitingAnswers, stripProductsVerifyNudge, withReport,
-  VERIFY_PAUSED, repeatBlockLine, repeatStandingLine, render, summaryLine, nextStep, continuationError, plannerFallbackNotice, fallbackSummary,
+  VERIFY_PAUSED, repeatBlockLine, repeatStandingLine, render, summaryLine, nextStep, continuationError, plannerFallbackNotice, fallbackSummary, permissionDeniedCause,
   reviewState, PLANNER_ANSWERS, predispatchWarnings, taskLine, WAIT_GUIDANCE, PRESENT, ACCEPTANCE_NEEDS,
   EXPECT_BLOCKED, RERUN_AFTER_CHANGE, OUTPUT, sameStepEngine, parseToolField, BATCH_OUTPUT, DATA_OUTPUT, listedJob,
   REVIEW_OUTPUT, turnText, turnSummary, READBACK_TASK, beyondReadback, TASK_PATH, emptyState, emptyResult,
@@ -3031,6 +3031,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function verificationFailure(job) {
     const policy = cfg.verifyFallback;
     if (!policy.enabled || !job.context?.verification_of || job.context.write !== false) return;
+    if (job.status === 'failed' && job.error_kind === 'permission_denied' &&
+        (job.sandbox === 'read-only' || job.context.routing?.verify_fallback_target)) return 'permission_denied';
     if (job.status === 'failed' && job.error_kind === 'model_refused') return policy.onRefusal ? 'model_refused' : undefined;
     if (job.status === 'completed') {
       const report = job.report ?? job.structured;
@@ -4088,24 +4090,28 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const reason = verificationFailure(source);
       if (!reason) return;
       const from = verifyBackend(source);
+      const history = [...(context.routing?.verify_fallback_history ?? []), { target: from, reason, job_id: parent }];
+      const denial = reason === 'permission_denied'
+        ? `${permissionDeniedCause(source)}。${source.error ? `原始错误：${errorText(source.error)}。` : ''}` : '';
       try {
         const [focus, samples] = JSON.parse(context.routing?.verification_scope ?? '[]');
         const child = await verifyTool.execute({ job_id: context.verification_of, focus, samples, wait_seconds: 0 },
-          { agent: exec.agent, signal: exec.signal, [verifyRetry]: { source, from, reason } });
+          { agent: exec.agent, signal: exec.signal, [verifyRetry]: { source, from, reason, history } });
         if (!child.job_id) throw new Error(child.error ?? child.status);
         const receipt = { job_id: child.job_id, status: child.status, ...child.verify_fallback,
           ...(child.fallback ? { fallback: child.fallback } : {}) };
-        if (receipt.verify_fallback_target === 'planner') return { receipt, line: child.next };
+        if (receipt.verify_fallback_target === 'planner') return { receipt, line: denial + child.next };
         if (cfg.dagDispatch.enabled && !child.existing_verification) {
           await onDagVerificationFallbackStarted(context.owner, context.verification_of, parent, child.job_id)
             .catch(error => ctx.logger?.warn?.(`[codex-conductor] DAG 记录核验接替单失败：${errorText(error)}`));
         }
         const previous = child.verify_fallback ? fallbackSummary(child.verify_fallback) : `${from}（${reason}）`;
-        const line = `核验 ${parent}：${previous} → ${receipt.verify_fallback_target ?? '已有核验'} ${child.job_id}。`;
+        const line = `${denial}核验 ${parent}：${previous} → ${receipt.verify_fallback_target ?? '已有核验'} ${child.job_id}。`;
         return { receipt, line: line + (child.status === 'running' ? waitForJob(child.job_id) : child.next ?? '') };
       } catch (error) {
-        const line = `核验 ${parent}（${from}，${reason}）回退受阻：${errorText(error)}`;
-        return { receipt: { error: line, verify_fallback_reason: reason, verify_fallback_from: from }, line };
+        const audit = { verify_fallback_reason: reason, verify_fallback_from: from, verify_fallback_history: history };
+        const line = `${denial}核验 ${parent}（${fallbackSummary(audit)}）回退受阻：${errorText(error)}`;
+        return { receipt: { status: 'blocked', error: line, ...audit }, line };
       }
     }
     if (disposed || !cfg.gemini?.command || cfg.geminiFallback === false || source.status !== 'failed' ||
@@ -7679,8 +7685,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function nextVerification(retry, attempted) {
     const { source, from, reason } = retry;
     const route = source?.context.routing;
-    const history = [...(route?.verify_fallback_history ?? []),
-      { target: from, reason, ...(source ? { job_id: source.job_id } : { skipped: true }) }];
+    const history = retry.history ?? [{ target: from, reason, skipped: true }];
     const tried = new Set(route?.verify_fallback_attempted);
     if (source) tried.add(from);
     const chain = cfg.verifyFallback.chain;
@@ -8125,6 +8130,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     const engine = fallback ? (fallback.verify_fallback_target === 'gemini' ? 'gemini' : 'codex')
       : verifyEngine(cfg.verifyFallback.enabled ? undefined : args.engine, source, cfg);
+    const hostAccess = !fallback && source.sandbox === 'danger-full-access';
+    const filesOnly = engine === 'gemini' && !hostAccess;
     if (permit && (engine !== 'codex' || (cfg.verifyModel && cfg.verifyModel !== ASTRA))) {
       throw new Error('直接交付需要独立 Codex Astra 核验。');
     }
@@ -8162,16 +8169,17 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const flagged = flaggedCriteria(source).filter(item => !required.some(entry => entry.key === item.key) &&
         !excluded.includes(item.index) && !historicalRows.has(item.row));
       return await dispatch({ task: permit ? permitVerificationTask(source, permit, args.focus)
-        : verificationTask(source, { ...args, samples }, required, excluded, verifySlot, flagged),
-        acceptance: permit ? source.context.acceptance : [...required.map(verifyCriterionItem), '读取原任务书、验收标准和已产出的文件，明确核验范围。',
+        : verificationTask(source, { ...args, samples, engine, hostAccess }, required, excluded, verifySlot, flagged),
+        acceptance: permit ? source.context.acceptance : [...required.map(verifyCriterionItem),
+          filesOnly ? '根据本单所附原任务资料、验收标准和工作区内的产物，明确核验范围。' : '读取原任务书、验收标准和已产出的文件，明确核验范围。',
           `独立抽查 ${samples} 条带出处的结论；不足时全部核对并说明实际条数。`,
           `${SAMPLE_VERDICT}；不属实时给出实际情况，无法确认时说明缺口。`,
-          '全程保持项目和系统状态只读，测试的临时文件和缓存写入项目外。',
+          filesOnly ? '仅用只读文件工具访问工作区内的文件，不执行命令，不写文件。' : '全程保持项目和系统状态只读，测试的临时文件和缓存写入项目外。',
           // 原报告自标未满足的验收项逐条单列，核验结论可作为这些项的独立依据。
           ...flagged.map(verifyCriterionItem)],
         cwd: verifyCwd, write: false, scope: [], writable_roots: [],
         engine,
-        host_access: !fallback && source.sandbox === 'danger-full-access',
+        host_access: hostAccess,
         use_user_config: source.task_options?.use_user_config === true,
         // 核验只读：配置了 readOnlyEffort 时按它，否则沿用原任务的思考程度。
         ...(engine === 'codex' ? {

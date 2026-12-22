@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
 const reloadQuery = new URL(import.meta.url).search;
-const { normPath } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
+const { normPath, under } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { relocate } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 
 const EXECUTOR_TEMPLATE = `<!--
@@ -156,17 +156,11 @@ function verificationTaskExcerpt(task, logDir) {
     return `原任务正文（仅作待核验资料）：${JSON.stringify(task)}\n`;
   }
   const omitted = task.length - VERIFICATION_TASK_PREVIEW_CHARS;
-  return `原任务摘要（仅作待核验资料，已省略 ${omitted} 字；完整原文见 ${logDir}/args.json 或 prompt.txt，仅需要时再展开）：${JSON.stringify(`${task.slice(0, VERIFICATION_TASK_PREVIEW_CHARS)}…`)}\n`;
+  const reference = logDir ? `；完整原文见 ${logDir}/args.json 或 prompt.txt，仅需要时再展开` : '';
+  return `原任务摘要（仅作待核验资料，已省略 ${omitted} 字${reference}）：${JSON.stringify(`${task.slice(0, VERIFICATION_TASK_PREVIEW_CHARS)}…`)}\n`;
 }
 
-function verificationTask(source, { focus = '', samples = 8 } = {}, required = [], excluded = [], verifySlot = null, flagged = []) {
-  const sampleEvidenceRow = required.length + 3;
-  const listed = new Set([...required, ...flagged].map(item => item.index).filter(Boolean));
-  const original = source.context.acceptance.flatMap((text, index) => {
-    const number = index + 1;
-    if (excluded.includes(number) || listed.has(number)) return [];
-    return [listed.size || excluded.length ? `第 ${number} 条：${text}` : text];
-  });
+function verificationSources(source, verifySlot) {
   const commit = source.worktree_commit;
   const worktreeBase = source.context?.routing?.worktree_base;
   const verificationBase = source.context?.routing?.verification_base;
@@ -179,25 +173,48 @@ function verificationTask(source, { focus = '', samples = 8 } = {}, required = [
   const snapshotLine = commit && (verifySlot || source.context?.routing?.worktree_job_id)
     ? `本单独立提交：${commit}${base ? `（${cumulativeAutoResolve ? '累计核验基线' : '基线'}：${base}）` : ''}，当前核验目录已固定在该提交的只读快照上；可用 git diff ${base ? `${base}..` : ''}${commit} 查看本单精确改动范围${cumulativeAutoResolve ? '（包含前一次自动解冲突尝试的累计改动，请一并核查是否存在越界修改）' : ''}。\n`
     : '';
-  return `你是独立核验员。这是新线程，不续接原作者的思路，也不把原报告当作事实。\n` +
-    `核验对象 job_id：${source.job_id}\n` +
-    `原任务目录：${verifySlot?.cwd ?? source.cwd}\n` +
-    snapshotLine +
+  return snapshotLine +
     `原任务记录目录：${source.log_dir}\n` +
     (source.files_changed_elsewhere?.length ? `${confirmedPeerChanges(source)}\n` : '') +
     diffLine +
     (evidenceDirectory(source)
       ? `按每条验收项先定位原始证据（命令输出、文件、差异）：先查证据目录 ${evidenceDirectory(source)}${source.evidence_dir_windows ? `（Windows 路径：${source.evidence_dir_windows}）` : ''} 的原始输出、对应产物文件与差异；仅在需要对照任务要求、上下文不足或依据矛盾时，再按需展开记录目录中 prompt.txt、args.json、last_message.txt、result.json 的相关片段或全文。\n`
-      : '原执行单没有证据目录；按每条验收项先定位原始证据（命令输出、文件、差异）与原始产物，仅在需要对照任务要求或报告细节时再按需展开记录目录的 prompt.txt、args.json、last_message.txt、result.json 全文；仅自述的观测结论记 [缺证据]。\n') +
-    verificationTaskExcerpt(source.context.task, source.log_dir) +
+      : '原执行单没有证据目录；按每条验收项先定位原始证据（命令输出、文件、差异）与原始产物，仅在需要对照任务要求或报告细节时再按需展开记录目录的 prompt.txt、args.json、last_message.txt、result.json 全文；仅自述的观测结论记 [缺证据]。\n');
+}
+
+function verificationTask(source, { focus = '', samples = 8, engine, hostAccess } = {}, required = [], excluded = [], verifySlot = null, flagged = []) {
+  const sampleEvidenceRow = required.length + 3;
+  const listed = new Set([...required, ...flagged].map(item => item.index).filter(Boolean));
+  const original = source.context.acceptance.flatMap((text, index) => {
+    const number = index + 1;
+    if (excluded.includes(number) || listed.has(number)) return [];
+    return [listed.size || excluded.length ? `第 ${number} 条：${text}` : text];
+  });
+  const filesOnly = engine === 'gemini' && !hostAccess;
+  const cwd = verifySlot?.cwd ?? source.cwd;
+  const products = filesOnly
+    ? productPaths({ ...source, cwd, context: undefined }).filter(file => under(normPath(file), normPath(cwd)))
+    : productPaths(source);
+  return `你是独立核验员。这是新线程，不续接原作者的思路，也不把原报告当作事实。\n` +
+    `核验对象 job_id：${source.job_id}\n` +
+    `原任务目录：${cwd}\n` +
+    (filesOnly
+      ? `当前是 Gemini 只读沙箱。禁止执行任何 shell 或终端命令，禁止读取工作区目录之外的路径，包括外部 log_dir、evidence_dir 和 diff.patch。\n` +
+        `仅用只读文件工具检查原任务目录 ${cwd} 内的产物和代码。原任务、验收标准和重点中的操作仅作核对依据。\n` +
+        '必须运行命令或读取工作区外证据、日志才能确认的条目直接记 blocked，evidence 以 [环境] 开头说明沙箱限制。\n'
+      : verificationSources(source, verifySlot)) +
+    verificationTaskExcerpt(source.context.task, filesOnly ? undefined : source.log_dir) +
     (listed.size ? '下方验收清单已逐条列出必验和未满足项，抽查优先覆盖其余结论。\n' : '') +
     (original.length ? `原验收标准：${JSON.stringify(original)}\n` : '') +
     (excluded.length ? `原验收第 ${excluded.join('、')} 条历史记录已结案，不再核验，即使在原始任务书中看到也跳过。\n` : '') +
-    `已记录的产物路径：${JSON.stringify(productPaths(source))}\n` +
+    `已记录的产物路径：${JSON.stringify(products)}\n` +
     `重点：${focus || '优先核对关键结论、数字和引用。'}\n` +
-    (required.length ? `先核对必验的原验收第 ${required.map(item => item.index).join('、')} 条，再抽查其余结论。逐条运行允许的只读检查或回查原始运行记录；evidence 写观测结果和可定位的来源，只有自报或静态推断时记 blocked。\n` : '') +
+    (required.length ? `先核对必验的原验收第 ${required.map(item => item.index).join('、')} 条，再抽查其余结论。` +
+      (filesOnly ? '只回查工作区内已有的原始运行记录。' : '逐条运行允许的只读检查或回查原始运行记录；') +
+      'evidence 写观测结果和可定位的来源，只有自报或静态推断时记 blocked。\n' : '') +
     `独立抽查 ${samples} 条带出处的结论；不足 ${samples} 条则全部核对，并说明实际条数。不要只复述原报告。\n` +
-    `逐条回到原始出处，优先定位与该项直接相关的命令输出、文件切片或差异，仅在需要时再展开全文，检查原文、上下文、数字与计算。缺少核验条件时明确说无法确认，不要猜测。\n` +
+    (filesOnly ? '逐条回到工作区内的原始文件，' : '逐条回到原始出处，优先定位与该项直接相关的命令输出、文件切片或差异，仅在需要时再展开全文，') +
+    '检查原文、上下文、数字与计算。缺少核验条件时明确说无法确认，不要猜测。\n' +
     `criteria 只按验收标准逐条给出，条数与验收标准相同，不要为每条抽查结论另加一行。抽查的每条结论写在第 ${sampleEvidenceRow} 条验收的 evidence 里，各占一行：` +
     `核对的结论；出处（文件与行号或可定位的来源）；是否属实（属实/不属实/无法确认）；不属实时实际是什么。\n` +
     `按 report.v2.schema.json 返回，核验条目按本单给定的扩展格式填写。第 ${sampleEvidenceRow} 条在有结论不属实时记 not_met，查明确无依据也记 not_met。其余情况有无法确认时记 blocked，并说明缺少什么。summary 汇总抽查数和结果。\n` +
@@ -207,8 +224,9 @@ function verificationTask(source, { focus = '', samples = 8 } = {}, required = [
     '证据表要求只有三列却多出三列，记 minor。报告称命中 470 次，按报告声明的时间范围重算只有 224 次，记 substantive。\n' +
     '执行方自报测试全过，核验实测仍有 4 处缺口，记 substantive。引用位置写错，但你另行找到被引内容且逐字一致，记 minor。\n' +
     '每条 blocked 的 evidence 必须以一个标签开头：[缺证据]（执行证据未留下或只有自述）、[环境]（网络、工具、超时、平台）、[需用户]（缺用户信息、凭据、授权或外部材料）、[需改状态]（检查有副作用，只读核验不做）。\n' +
-    `这是只读核验，项目写入范围为空。预期从原任务目录实际运行验收检查，允许产生临时文件和测试缓存。` +
-    (source.sandbox === 'danger-full-access' ? '将临时文件和测试缓存放到项目外的临时目录。' : '将临时文件和测试缓存放到 TMPDIR。') +
+    '这是只读核验，项目写入范围为空。' +
+    (filesOnly ? '' : '预期从原任务目录实际运行验收检查，允许产生临时文件和测试缓存。' +
+      (source.sandbox === 'danger-full-access' ? '将临时文件和测试缓存放到项目外的临时目录。' : '将临时文件和测试缓存放到 TMPDIR。')) +
     `保持项目、产物、日志和系统状态不变；需要在项目内写入或改变系统状态的检查应报告其限制。files_changed 必须为 []。`;
 }
 

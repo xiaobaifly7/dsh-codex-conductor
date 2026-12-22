@@ -105,6 +105,8 @@ const sol = 'codex/gpt-6.1-sol';
 const failedCheck = { status: 'failed', execution_status: 'failed', report_status: 'missing', structured: undefined };
 const refused = { ...failedCheck, error_kind: 'model_refused', refusal_scope: 'full' };
 const exhausted = { ...failedCheck, error_kind: 'quota_exhausted', error: 'Model quota exhausted' };
+const deniedCommand = { ...failedCheck, error_kind: 'permission_denied',
+  error: 'agy permission denied: permission check failed for command "Get-ChildItem"' };
 
 function fallbackFixture(t, config = {}, results = []) {
   const h = fixture(t, {
@@ -155,13 +157,27 @@ test('verifyFallback: a locked primary refusal starts read-only Sol and only the
 
 test('verifyFallback: two immediate refusals reach Gemini with ordered history and independent evidence', async t => {
   const h = fallbackFixture(t, { allowHostAccess: true, defaultEngine: 'gemini' }, [refused, refused]);
-  h.records.get('original').sandbox = 'danger-full-access';
+  const source = h.records.get('original');
+  Object.assign(source, { sandbox: 'danger-full-access', evidence_dir: '/external/evidence',
+    evidence_dir_windows: 'C:/external/evidence', worktree_commit: 'abc123' });
+  source.context.task = task.repeat(40);
   const result = await h.verify();
   assert.deepEqual(h.options(), [[null, astra, 'high', 'default'], [null, sol, 'high', 'default'],
     ['gemini', 'configured-gemini', null, null]], result.next);
   const { context } = h.starts[2];
   const argv = h.calls.filter(([args]) => args[0] === 'start').map(([args]) => args);
   assert.deepEqual(argv.map(args => args.includes('danger-full-access')), [true, false, false]);
+  for (const { prompt } of h.starts.slice(0, 2)) {
+    assert.match(prompt, /先查证据目录 .*external\/evidence/);
+    assert.match(prompt, /实际运行验收检查/);
+  }
+  const { prompt } = h.starts[2];
+  assert.match(prompt, /禁止执行任何.*终端命令/);
+  assert.match(prompt, /禁止读取工作区.*之外/);
+  assert.match(prompt, /只读文件工具.*D:\/project/);
+  assert.match(prompt, /docs\/report.md/);
+  assert.match(prompt, /blocked.*\[环境\].*沙箱/);
+  assert.doesNotMatch(prompt, /实际运行验收检查|逐条运行|git diff|先查证据目录|\/external\/|\/runner\/jobs|prompt\.txt|项目外|TMPDIR/);
   assert.equal(context.write, false);
   assert.equal(context.verification_of, 'original');
   assert.equal(context.routing.verify_fallback_from, sol);
@@ -171,6 +187,81 @@ test('verifyFallback: two immediate refusals reach Gemini with ordered history a
     [[astra, 'model_refused'], [sol, 'model_refused']]);
   await assert.rejects(h.verify(), /复用核验 new-3/);
   assert.equal((await h.close()).verification_status, 'verified');
+});
+
+test('verifyFallback: host Gemini retains evidence access and checks', async t => {
+  const h = fallbackFixture(t, { allowHostAccess: true, verifyEngine: 'gemini' });
+  h.records.get('original').sandbox = 'danger-full-access';
+  await h.verify();
+  assert.equal(h.options()[0][0], 'gemini');
+  assert.match(h.starts[0].prompt, /先查证据目录/);
+  assert.match(h.starts[0].prompt, /实际运行验收检查/);
+});
+
+test('verifyFallback: two conflicts and a permission denial reach the planner once with the original scope', async t => {
+  const h = fallbackFixture(t, { workspaces: ['/work'], plannerReads: 'products' });
+  await h.verify();
+  for (const id of ['new-1', 'new-2']) {
+    const job = h.records.get(id);
+    job.structured.blockers.push(question('conflict', 'task_conflict'));
+    job.structured.criteria[0].status = 'blocked';
+    job.criteria_counts = { blocked: 1 };
+    await h.status(id);
+  }
+  Object.assign(h.records.get('new-3'), deniedCommand);
+  const [first, replay] = await Promise.all([h.status('new-3'), h.status('new-3')]);
+  assert.equal(first.fallback?.verify_fallback_target, 'planner', first.next);
+  assert.deepEqual(replay.fallback, first.fallback);
+  assert.deepEqual(first.fallback.verify_fallback_history.map(({ target, reason }) => [target, reason]),
+    [[astra, 'task_conflict_blocked'], [sol, 'task_conflict_blocked'], ['gemini', 'permission_denied']]);
+  assert.match(first.next, /DeepSeek 只读复核/);
+  assert.ok(first.next.includes(deniedCommand.error));
+  assert.doesNotMatch(first.next, /write=true/);
+  await assert.rejects(h.close(), /实查/);
+  await h.status('new-2');
+  assert.equal(h.starts.length, 3);
+});
+
+test('verifyFallback: exhausted permission denial reports history and original error even on immediate failure', async t => {
+  const h = fallbackFixture(t, { verifyFallback: { enabled: true, chain: ['gemini'] } }, [refused, deniedCommand]);
+  const result = await h.verify();
+  assert.match(result.next, /回退链已耗尽/);
+  assert.equal(result.fallback.fallback.status, 'blocked');
+  assert.ok(result.next.includes(deniedCommand.error));
+  assert.deepEqual(result.fallback.fallback.verify_fallback_history.map(item => item.reason), ['model_refused', 'permission_denied']);
+  await h.status('new-2');
+  assert.equal(h.starts.length, 2);
+});
+
+test('verifyFallback: read-only primary denial advances once, ordinary permission failures stay terminal', async t => {
+  const h = fallbackFixture(t);
+  await h.verify();
+  Object.assign(h.records.get('new-1'), deniedCommand);
+  await Promise.all([h.status('new-1'), h.status('new-1')]);
+  assert.equal(h.options()[1][1], sol);
+  const ordinary = h.add('read', { engine: 'gemini', context: { write: false }, ...deniedCommand });
+  const failure = await h.status(ordinary.job_id);
+  assert.equal(failure.status, 'failed');
+  assert.equal(failure.error_kind, 'permission_denied');
+  assert.equal(failure.fallback, undefined);
+  assert.equal(h.starts.length, 2);
+});
+
+test('permission receipts distinguish commands, external reads, writes and unspecified denials', async t => {
+  const h = fallbackFixture(t, { verifyFallback: { enabled: false } });
+  await h.verify();
+  const job = h.records.get('new-1');
+  Object.assign(job, deniedCommand, { engine: 'gemini' });
+  for (const [error, expected] of [[deniedCommand.error, /命令/], ['Shell was blocked', /命令/],
+    ['permission check failed for read_file outside the workspace', /读取.*工作区/],
+    ['a tool required the "write_file" permission', /写入/], ['Tool requires user approval', /权限/]]) {
+    job.error = error;
+    const { next } = await h.status(job.job_id);
+    assert.match(next, expected);
+    assert.doesNotMatch(next, /write=true/);
+  }
+  h.add('write-request', { ...deniedCommand, context: { write: false }, error: 'write_file denied' });
+  assert.match((await h.status('write-request')).next, /write=true.*scope/);
 });
 
 test('verifyFallback: planner reads only the original scope and must cite observed evidence before independent closeout', async t => {

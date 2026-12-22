@@ -6592,7 +6592,7 @@ def last_activity(events):
 
 VERIFY_FALLBACK_FIELDS = {"verify_fallback_from", "verify_fallback_target", "verify_fallback_reason",
                           "verify_fallback_attempted", "verify_fallback_history"}
-VERIFY_FALLBACK_REASONS = ("model_refused", "task_conflict_blocked", "quota_exhausted")
+VERIFY_FALLBACK_REASONS = ("model_refused", "task_conflict_blocked", "quota_exhausted", "permission_denied")
 
 
 def valid_fallback_history(history):

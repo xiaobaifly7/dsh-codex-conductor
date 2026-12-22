@@ -151,12 +151,25 @@ const SERVICE_FAILURE = new Map([
   ['reconnect_timeout', 'Codex 重连超时'], ['router_down', 'Codex 本地路由不可达'],
   ['idle_timeout', 'Codex 执行空闲超时'], ['transient', '模型服务或连接暂时异常'],
   ['timeout', 'Codex 执行达到总超时，runner 不自动重试'],
-  ['permission_denied', '执行端要做的操作超出本单权限（多为只读单写文件），被自动拒绝；需要落盘的任务派 write=true 并声明 scope，' +
-    '只读调查让结论写进报告，不要在只读单的 task 里要求写文件'],
   ['command_hung','一条命令开着却长时间没有任何输出，runner 判定卡死并结束了这次运行、不自动重试；' +
     '不要原样重派同一条命令，改成自带超时或放到后台，或把依赖它的验收记 blocked'],
   ['sandbox_setup_failed', 'Windows Codex 沙箱初始化失败，命令未启动'],
 ]);
+
+export function permissionDeniedCause(value) {
+  const error = errorText(value.error);
+  if (/\b(?:command|run_command|shell|terminal|unsandboxed)\b|终端命令/i.test(error)) {
+    return '命令执行被拒绝。仅在本单权限内用只读文件工具核对已有产物';
+  }
+  if (/\b(?:write_file|edit_file|write to file)\b|写文件/i.test(error)) {
+    return value.context?.verification_of ? '只读核验禁止写入文件，结论写入报告'
+      : '文件写入被拒绝。只读调查将结论写进报告，确需落盘且已获授权时用 write=true 并声明 scope';
+  }
+  if (/\b(?:read_file|view_file|list_dir|read|outside (?:the )?workspace)\b|non[-_ ]?workspace|工作区外|读取/i.test(error)) {
+    return '文件读取被拒绝。仅核对工作区内可读的文件，依赖外部证据的条目记 blocked';
+  }
+  return '操作超出本单权限，查看原始错误确认被拒绝的操作';
+}
 
 function failureReceipt(value, cause) {
   const attempts = value.attempts ?? value.attempt;
@@ -483,7 +496,8 @@ function receiptStep(value, acceptance, resumed, { readOnly = value.context?.wri
       return productNotice + failureReceipt(value, '执行进程已中断（worker_died）') + check +
         (value.residual_codex_pid ? '先确认残留的 Codex 进程已结束，再决定下一步。' : `确认有缺项后，${resume}`);
     }
-    const cause = SERVICE_FAILURE.get(value.error_kind) ?? `Codex 任务失败（${value.error_kind ?? '原因未记录'}）`;
+    const cause = value.error_kind === 'permission_denied' ? permissionDeniedCause(value)
+      : SERVICE_FAILURE.get(value.error_kind) ?? `Codex 任务失败（${value.error_kind ?? '原因未记录'}）`;
     if (value.retryable) return productNotice + failureReceipt(value, cause) +
       `先确认故障解除并核对已有产物。确认有缺项后，${resume}不要原样重派。`;
     return productNotice + failureReceipt(value, cause) +
