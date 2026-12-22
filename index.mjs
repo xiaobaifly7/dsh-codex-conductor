@@ -68,7 +68,7 @@ const {
   realPathKey, recycleJobWorktree, removeSlotOwnerMarker, retainedFilesChanged, slotBlockerMessage, sameRealPath, slotState,
   snapshotMainCheckouts, missingWorktreeInputs, syncIgnored, verifyBrokenSlotContent, withinReal, withPlannerGit,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
-const { plannerTool, plannerFiles, plannerSnapshot, plannerChild, plannerVerificationMatches, allPlannerCriteria, ASTRA,
+const { plannerTool, plannerFiles, plannerSnapshot, plannerChild, plannerVerificationMatches, allPlannerCriteria, ASTRA, directVerifyModel,
   plannerReview, failedPlannerCheck, permitInstruction, permitVerificationTask, permitAssessment, permitReview,
   REWORK_PERMIT, STALL_PERMIT, directPermit, reworkGapReview } =
   await import(new URL(`./planner-fallback.mjs${reloadQuery}`, import.meta.url));
@@ -3873,7 +3873,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!id || exec?.parent || check.context.owner !== exec?.agent?.id) return;
     let [permit] = activePermits(exec.agent, id);
     if (!permit) return;
-    const { finding, reason: detail } = permitAssessment(permit, check);
+    const expectedModel = directVerifyModel(cfg);
+    const { finding, reason: detail } = permitAssessment(permit, check, expectedModel);
     if (finding === 'refused') {
       const parent = await conductor.waitJob(id, 0, exec.signal);
       syncPermitFromSource(parent);
@@ -3883,8 +3884,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       const [livePermit] = activePermits(exec.agent, id);
       if (!livePermit) return;
-      const detail = (check.refusal?.excerpt || check.error || check.error_kind || 'Astra 拒答').slice(0, 300);
-      const reason = `独立核验模型 Astra（${check.job_id}）同样拒答：${detail}`;
+      const modelLabel = check.task_options?.model === ASTRA ? 'Astra' : (check.task_options?.model || expectedModel);
+      const refusalDetail = (detail || check.refusal?.excerpt || check.error || check.error_kind || `${modelLabel} 拒答`).slice(0, 300);
+      const reason = `独立核验模型 ${modelLabel}（${check.job_id}）同样拒答：${refusalDetail}`;
       const result = await closePermit(parent, livePermit, exec, 'direct_verifier_refused', check, reason);
       return { next: result.next };
     }
@@ -3966,7 +3968,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (automatic && !proof && !['verified', 'report_accepted'].includes(child.verification_status)) {
         const check = checks.jobs?.find(job => job.context?.verification_of === childId);
         const full = check && await conductor.waitJob(check.job_id, 0, exec.signal);
-        const failure = failedPlannerCheck(original, child, full);
+        const failure = failedPlannerCheck(original, child, full, directVerifyModel(cfg));
         if (failure) return closePlannerRefusal(original, exec, 'verification_failed',
           `Astra 核验 ${full.job_id} 未通过，${failure}`, child, full);
       }
@@ -8134,12 +8136,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       : verifyEngine(cfg.verifyFallback.enabled ? undefined : args.engine, source, cfg);
     const hostAccess = !fallback && source.sandbox === 'danger-full-access';
     const filesOnly = engine === 'gemini' && !hostAccess;
-    if (permit && (engine !== 'codex' || (cfg.verifyModel && cfg.verifyModel !== ASTRA))) {
-      throw new Error('直接交付需要独立 Codex Astra 核验。');
+    const requiredPermitModel = directVerifyModel(cfg);
+    if (permit && engine !== 'codex') {
+      throw new Error('直接交付需要独立 Codex 核验。');
     }
-    if (patch && (engine !== 'codex' || cfg.verifyModel !== ASTRA || !source.worktree_commit || source.needs_manual_review ||
+    if (patch && (engine !== 'codex' || !cfg.verifyModel || !source.worktree_commit || source.needs_manual_review ||
         source.worktree_commit_error || repoIntentCommits(source.context.routing.worktree_repo)[source.worktree_commit]?.job_id !== source.job_id)) {
-      throw new Error('补交需要可信的交付记录及独立 Codex Astra 核验，当前待核对。');
+      throw new Error('补交需要可信的交付记录及独立 Codex 核验，当前待核对。');
     }
     const same = engine === jobEngine(source);
     const options = source.task_options ?? {};
@@ -8186,7 +8189,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         // 核验只读：配置了 readOnlyEffort 时按它，否则沿用原任务的思考程度。
         ...(engine === 'codex' ? {
           effort: cfg.readOnlyEffort || (same ? options.effort : cfg.effort) || undefined,
-          model: permit ? ASTRA : cfg.modelAB.enabled || !same ? cfg.model : options.model ?? '',
+          model: permit ? requiredPermitModel : cfg.modelAB.enabled || !same ? cfg.model : options.model ?? '',
           service_tier: cfg.verifyServiceTier || (same ? options.service_tier ?? '' : cfg.serviceTier),
         } : same && !fallback ? { model: options.model ?? undefined, effort: options.effort ?? undefined } : {}),
         ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}),
@@ -8994,7 +8997,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         conductor.waitJob(check.job_id, 0, signal), conductor.verificationVersion(child.job_id, signal),
       ]);
       if (full?.job_id === check.job_id && full.finished_at > child.finished_at &&
-          plannerVerificationMatches(child, full, current?.verification_version)) {
+          plannerVerificationMatches(child, full, current?.verification_version, directVerifyModel(cfg))) {
         return { child_id: child.job_id, commit: child.worktree_commit, verification_id: full.job_id,
           verification_version: current.verification_version, verified_at: full.finished_at };
       }

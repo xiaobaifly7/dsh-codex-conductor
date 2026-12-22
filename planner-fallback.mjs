@@ -6,18 +6,19 @@ const { validReport, substantiveIssue } = await import(new URL(`./workflow.mjs${
 const { mustVerifyCriteria, verifyCriterionItem, flaggedCriteria, reviewTargets, prepareReview, PAUSED_REVIEW } = await import(new URL(`./closeout.mjs${query}`, import.meta.url));
 
 export const ASTRA = 'codex/gpt-6.3-astra';
+export const directVerifyModel = cfg => (typeof cfg?.verifyModel === 'string' && cfg.verifyModel.trim() ? cfg.verifyModel.trim() : ASTRA);
 export const plannerChild = job => Boolean(job?.context?.routing?.planner_parent_job_id || job?.context?.planner_parent_job_id);
 export const allPlannerCriteria = source => mustVerifyCriteria({
   context: { ...source.context, must_verify: source.context.acceptance.map((_, i) => i + 1) },
 });
 
-export function plannerVerificationMatches(source, check, version) {
+export function plannerVerificationMatches(source, check, version, expectedModel = ASTRA) {
   const report = check?.structured ?? check?.report;
   const context = check?.context;
   const required = allPlannerCriteria(source).map(verifyCriterionItem);
   return Boolean(version && check?.verification_version === version && check.status === 'completed' &&
     check.report_status === 'valid' && !check.error_kind && !check.refusal_scope && !check.verification_integrity &&
-    check.task_options?.engine === 'codex' && check.task_options.model === ASTRA &&
+    check.task_options?.engine === 'codex' && check.task_options.model === expectedModel &&
     context?.owner === source.context.owner && context.verification_of === source.job_id && context.write === false &&
     context.routing?.worktree_verify_commit === source.worktree_commit && source.worktree_commit &&
     context.routing.intent_id === source.context.routing.intent_id &&
@@ -195,19 +196,19 @@ function permitCriteriaProblem(rows, acceptance) {
   }
 }
 
-export function permitFindings(permit, check) {
-  return permitAssessment(permit, check).finding;
+export function permitFindings(permit, check, expectedModel = ASTRA) {
+  return permitAssessment(permit, check, expectedModel).finding;
 }
 
-export function permitAssessment(permit, check) {
+export function permitAssessment(permit, check, expectedModel = ASTRA) {
   const report = check.structured ?? check.report;
   const context = check.context;
   const writableRoots = Array.isArray(permit.writable_roots) ? permit.writable_roots.filter(p => typeof p === 'string' && p.trim()) : [];
   const bound = context?.verification_of === permit.job_id && context.owner === permit.owner && context.write === false &&
     context.routing?.refusal_permit_at === permit.issued_ms && check.started_at > permit.issued_ms / 1000 &&
-    check.cwd === permit.cwd && check.task_options?.engine === 'codex' && check.task_options.model === ASTRA &&
+    check.cwd === permit.cwd && check.task_options?.engine === 'codex' && check.task_options.model === expectedModel &&
     (!writableRoots.length || JSON.stringify(context.routing?.refusal_writable_roots ?? []) === JSON.stringify(writableRoots));
-  if (!bound) return { reason: '核验单与原单、会话、临时许可、工作范围或只读 Astra 身份不匹配' };
+  if (!bound) return { reason: `核验单与原单、会话、临时许可、工作范围或只读核验模型（${expectedModel}）身份不匹配` };
   if (!Array.isArray(context.acceptance) || JSON.stringify(context.acceptance) !== JSON.stringify(permit.acceptance)) {
     return { reason: '核验任务的 acceptance 与原单未对齐' };
   }
@@ -226,6 +227,10 @@ export function permitAssessment(permit, check) {
   if (check.error_kind === 'model_refused' || check.refusal_scope) return { finding: 'refused' };
   if (check.status !== 'completed' || check.report_status !== 'valid' || check.error_kind || !validReport(report)) {
     return { reason: `核验未正常完成或报告无效（${check.status}，${check.error_kind || check.report_status || '缺少报告'}）` };
+  }
+  const conflictBlocker = Array.isArray(report.blockers) ? report.blockers.find(b => b?.kind === 'task_conflict') : undefined;
+  if (conflictBlocker && report.criteria?.some(row => row.status === 'blocked')) {
+    return { finding: 'refused', reason: (conflictBlocker.message || '核验模型策略受阻（task_conflict）').slice(0, 300) };
   }
   const problem = permitCriteriaProblem(report.criteria, permit.acceptance);
   if (problem) return { reason: problem };
@@ -280,9 +285,9 @@ export function reworkGapReview(parent, notes, reason, kind = REWORK_PERMIT) {
   return prepared;
 }
 
-export function failedPlannerCheck(parent, child, check) {
+export function failedPlannerCheck(parent, child, check, expectedModel = ASTRA) {
   const context = check?.context;
-  if (check?.task_options?.engine !== 'codex' || check.task_options.model !== ASTRA ||
+  if (check?.task_options?.engine !== 'codex' || check.task_options.model !== expectedModel ||
       context?.owner !== parent.context.owner || context?.verification_of !== child.job_id ||
       context.write !== false || context.routing?.planner_verify_parent !== parent.job_id ||
       context.routing.worktree_verify_commit !== child.worktree_commit || !child.worktree_commit ||

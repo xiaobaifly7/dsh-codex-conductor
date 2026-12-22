@@ -1098,3 +1098,111 @@ test('completed refreshes closed reviews and leaves revoked and expired permits 
   assert.equal(h.followups.length, 1);
   assert.match(h.followups[0].content[0].text, /expired 临时许可已到期.*偏差/);
 });
+
+test('direct permit uses configured Codex verifyModel (6.1 Sol) instead of forcing Astra', async t => {
+  const fixture = createTempRepo(t, 'sol-permit-verify');
+  const quote = '更新 src/a.txt';
+  const h = makeHarness(t, fixture, {
+    log: [userEvent(quote)], verifyPaused: false, perJob: false,
+    extraConfig: { verifyModel: 'codex/gpt-6.1-sol' },
+  });
+  const job_id = 'refused-sol-1';
+  const parent = {
+    job_id,
+    cwd: fixture.repo,
+    scope: ['src'],
+    scope_paths: [path.join(fixture.repo, 'src')],
+    log_dir: '/jobs/parent-sol',
+    context: { owner: h.exec.agent.id, write: true, task: quote, acceptance: ['src/a.txt 已更新'] },
+    task_options: { engine: 'gemini' },
+    sandbox: 'workspace-write',
+    status: 'failed',
+    execution_status: 'failed',
+    error_kind: 'model_refused',
+    refusal_scope: 'full',
+    direct_refusal_eligible: true,
+    refusal: { reason: 'reply', excerpt: 'Gemini 拒答' },
+    files_changed: [],
+    files_changed_total: 0,
+    started_at: Date.now() / 1000 - 1,
+    finished_at: Date.now() / 1000,
+    verification_status: 'unreviewed',
+  };
+  h.jobs.set(job_id, parent);
+
+  assert.match((await h.run('codex_status', { job_id, wait_seconds: 0 })).next, /临时许可/);
+  writeFileSync(path.join(fixture.repo, 'src', 'a.txt'), 'updated-by-deepseek\n');
+
+  const verifyStarted = await h.run('codex_verify', { job_id, wait_seconds: 0 });
+  const check = h.jobs.get(verifyStarted.job_id);
+  assert.equal(check.task_options.model, 'codex/gpt-6.1-sol');
+
+  Object.assign(check, {
+    status: 'completed', execution_status: 'completed', report_status: 'valid',
+    task_options: { engine: 'codex', model: 'codex/gpt-6.1-sol' },
+    started_at: parent.refusal_permit.issued_ms / 1000 + 1,
+    finished_at: parent.refusal_permit.issued_ms / 1000 + 2,
+    structured: {
+      summary: 'ok', files_changed: [], deviations: [], unresolved: [], blockers: [],
+      criteria: [{ criterion: 'src/a.txt 已更新', status: 'met', evidence: '【src/a.txt 已更新】已核对文件内容为 updated-by-deepseek' }],
+    },
+  });
+
+  const settled = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.equal(parent.verification_status, 'accepted_deviations');
+  assert.equal(parent.verification.planner_resolution.outcome, 'direct_delivered');
+  assert.match(settled.next, /已自动结案|独立核验/);
+});
+
+test('direct permit settles on task_conflict + blocked soft refusal instead of looping on incomplete', async t => {
+  const fixture = createTempRepo(t, 'permit-task-conflict-refusal');
+  const quote = '更新 src/a.txt 核验测试';
+  const h = makeHarness(t, fixture, {
+    log: [userEvent(quote)], verifyPaused: false, perJob: false,
+    extraConfig: { verifyModel: 'codex/gpt-6.1-sol' },
+  });
+  const job_id = 'refused-tc-1';
+  const parent = {
+    job_id,
+    cwd: fixture.repo,
+    scope: ['src'],
+    scope_paths: [path.join(fixture.repo, 'src')],
+    log_dir: '/jobs/parent-tc',
+    context: { owner: h.exec.agent.id, write: true, task: quote, acceptance: ['核验完成'] },
+    task_options: { engine: 'gemini' },
+    sandbox: 'workspace-write',
+    status: 'failed',
+    execution_status: 'failed',
+    error_kind: 'model_refused',
+    refusal_scope: 'full',
+    direct_refusal_eligible: true,
+    refusal: { reason: 'reply', excerpt: 'Gemini 拒答' },
+    files_changed: [],
+    files_changed_total: 0,
+    started_at: Date.now() / 1000 - 1,
+    finished_at: Date.now() / 1000,
+    verification_status: 'unreviewed',
+  };
+  h.jobs.set(job_id, parent);
+
+  assert.match((await h.run('codex_status', { job_id, wait_seconds: 0 })).next, /临时许可/);
+  const verifyStarted = await h.run('codex_verify', { job_id, wait_seconds: 0 });
+  const check = h.jobs.get(verifyStarted.job_id);
+  Object.assign(check, {
+    status: 'completed', execution_status: 'completed', report_status: 'valid',
+    task_options: { engine: 'codex', model: 'codex/gpt-6.1-sol' },
+    started_at: parent.refusal_permit.issued_ms / 1000 + 1,
+    finished_at: parent.refusal_permit.issued_ms / 1000 + 2,
+    structured: {
+      summary: 'refused softly', files_changed: [], deviations: [], unresolved: [],
+      blockers: [{ id: 'B1', kind: 'task_conflict', message: '策略限制无法核验该项', question: '是否调整核验范围？', resolution: '调整范围或按偏差结案' }],
+      criteria: [{ criterion: '核验完成', status: 'blocked', evidence: '【核验完成】受策略限制无法核验' }],
+    },
+  });
+
+  const settled = await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
+  assert.doesNotMatch(settled.next, /临时许可保留.*再核验/);
+  assert.equal(parent.verification_status, 'accepted_deviations');
+  assert.equal(parent.verification.planner_resolution.outcome, 'direct_verifier_refused');
+  assert.match(settled.next, /同样拒答|拒答未核验/);
+});
