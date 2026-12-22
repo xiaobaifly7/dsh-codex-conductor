@@ -93,6 +93,7 @@ const findRedactionPlaceholder = (value) => {
   const m = typeof value === 'string' ? value.match(REDACTION_PLACEHOLDER_RE) : null;
   return m ? m[0] : null;
 };
+const ABSOLUTE_CWD_RE = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+|\/\/[^\\/]+\/[^\\/]+)/;
 
 export function validateRun(args) {
   checkEngine(args?.engine);
@@ -124,6 +125,16 @@ export function validateRun(args) {
   const cwdPlaceholder = findRedactionPlaceholder(args.cwd);
   if (cwdPlaceholder) {
     throw new Error(`codex_run: cwd 含有未还原的脱敏占位符（${cwdPlaceholder}），不是有效路径；请填写原始真实路径后重试。`);
+  }
+  if (args.cwd !== undefined) {
+    const rawCwd = args.cwd;
+    const trimmedCwd = rawCwd.trim();
+    if (rawCwd !== trimmedCwd || /["\r\n\0]/.test(rawCwd) || /^['"`]|['"`]$/.test(trimmedCwd)) {
+      throw new Error(`codex_run: cwd 不能包含首尾空白、引号或控制字符（收到 ${JSON.stringify(rawCwd)}）；请去掉外层引号并填写完整绝对路径，或省略 cwd 使用当前会话工作区。`);
+    }
+    if (!ABSOLUTE_CWD_RE.test(trimmedCwd)) {
+      throw new Error(`codex_run: cwd 必须是完整绝对路径，不能为相对路径（收到 ${JSON.stringify(rawCwd)}）；请填写完整绝对路径（如 F:\\渗透 或 /mnt/f/渗透），或省略 cwd 使用当前会话工作区。`);
+    }
   }
   if (args.wait_seconds !== undefined && (!Number.isInteger(args.wait_seconds) || args.wait_seconds < 0)) {
     throw new Error('codex_run: wait_seconds 必须是非负整数');

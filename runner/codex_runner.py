@@ -9400,6 +9400,12 @@ def start_planner_verification(args, prompt):
 
 
 def start_job(args, prompt, *, reservation=None):
+    if hasattr(args, "cwd"):
+        cwd = args.cwd
+        if (not isinstance(cwd, str) or not cwd.strip() or any(ch in cwd for ch in "\x00\r\n") or
+                not os.path.isdir(cwd)):
+            return {"status": "failed", "error_kind": "bad_arguments", "retryable": False,
+                    "error": f"Working directory does not exist or is not a directory: {cwd!r}"}
     context = getattr(args, "context", None) or {}
     route = context.get("routing") or {}
     target = route.get("verify_fallback_target")

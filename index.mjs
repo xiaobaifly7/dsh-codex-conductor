@@ -5305,7 +5305,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const timing = { gate_ms: 0, workspace_ms: guard.workspaceMs ?? 0, account_ms: 0, wsl_ms: 0 };
     const reject = message => continuation ? continuationError(message) : new Error(message);
     if (cfg.verifyPaused && verificationOf) throw reject(VERIFY_PAUSED);
-    try { validateRun(verificationOf && args.effort === '' ? { ...args, effort: undefined } : args); }
+    try { validateRun(verificationOf ? { ...args, cwd: undefined, ...(args.effort === '' ? { effort: undefined } : {}) } : args); }
     catch (error) { throw continuation ? continuationError(error.message) : error; }
     if (args.expect_blocked !== undefined) {
       args = { ...args, expect_blocked: [...new Set(args.expect_blocked)] };

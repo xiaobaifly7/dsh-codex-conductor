@@ -17281,5 +17281,33 @@ class StuckCleanupTests(unittest.TestCase):
                 stream.close()
 
 
+class StartJobCwdValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.home = Path(self.temp.name) / "home"
+        self.home.mkdir()
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+        self.runner = codex_runner
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_start_job_rejects_missing_or_file_cwd_without_creating_job_dir(self):
+        missing = str(Path(self.temp.name) / '"F:\\\\渗透"')
+        plain_file = Path(self.temp.name) / "not-a-dir.txt"
+        plain_file.write_text("x", encoding="utf-8")
+        for bad_cwd in (missing, str(plain_file), "", "   ", str(self.home) + "\nnext"):
+            args = argparse.Namespace(cwd=bad_cwd, engine="gemini", sandbox="danger-full-access", context={})
+            with mock.patch.object(self.runner, "HOME", self.home):
+                result = self.runner.start_job(args, "task prompt")
+            self.assertEqual(result["status"], "failed", bad_cwd)
+            self.assertEqual(result["error_kind"], "bad_arguments", bad_cwd)
+            self.assertFalse(result["retryable"], bad_cwd)
+            self.assertNotIn("job_id", result, bad_cwd)
+        jobs_dir = self.home / "jobs"
+        self.assertFalse(jobs_dir.exists() and any(jobs_dir.iterdir()), "must not create job dirs for invalid cwd")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
