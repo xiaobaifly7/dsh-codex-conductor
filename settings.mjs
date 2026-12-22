@@ -45,6 +45,10 @@ const DEFAULTS = {
   // 核验单的引擎（codex/gemini），lockEngine 时也生效；留空按 lockEngine / crossEngineVerify
   verifyEngine: '',
   verifyModel: '',
+  verifyFallback: {
+    enabled: false, chain: ['codex/gpt-6.1-sol', 'gemini', 'planner'],
+    onRefusal: true, onTaskConflictBlocked: true, onQuotaExhausted: true,
+  },
   verifyEffort: '',
   verifyPaused: false,
   maxReworkRounds: 3,
@@ -187,13 +191,38 @@ function settings(config, logger) {
       : ['allowTools', 'firstPartyTools'].includes(key) ? Array.isArray(value) && value.every(name => typeof name === 'string' && name.trim())
       : key === 'mcpWriteAllow' ? Array.isArray(value) && value.every(name => typeof name === 'string' && /^mcp__/i.test(name.trim()))
       : key === 'plannerReadAllow' ? Array.isArray(value) && value.every(p => typeof p === 'string' && /^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(p))
-      : ['autoResume', 'autoHandover', 'autoAnswer', 'modelAB', 'repeatFailureGuard', 'worktree', 'dagDispatch'].includes(key) ? value !== null && typeof value === 'object' && !Array.isArray(value)
+      : ['autoResume', 'autoHandover', 'autoAnswer', 'modelAB', 'repeatFailureGuard', 'worktree', 'dagDispatch', 'verifyFallback'].includes(key) ? value !== null && typeof value === 'object' && !Array.isArray(value)
       : ['codexRoute', 'gemini'].includes(key) ? value === null || (typeof value === 'object' && !Array.isArray(value))
         : Array.isArray(fallback) ? Array.isArray(value)
           : typeof value === typeof fallback && (typeof value !== 'number' || Number.isFinite(value));
     if (!valid) logger?.warn?.(`[codex-conductor] 忽略无效的配置 ${key}，使用默认值`);
     return [key, valid ? value : fallback];
   }));
+  const rawFallback = config.verifyFallback;
+  const fallback = { ...DEFAULTS.verifyFallback };
+  for (const [key, value] of Object.entries(rawFallback)) {
+    if (!Object.hasOwn(fallback, key)) {
+      unknownConfig.push(`verifyFallback.${key}`);
+      logger?.warn?.(`[codex-conductor] 未知配置项 verifyFallback.${key} 已忽略，请核对拼写`);
+    } else if (key !== 'chain') {
+      if (typeof value !== 'boolean') logger?.warn?.(`[codex-conductor] verifyFallback.${key} 必须是布尔值，已按 false 处理`);
+      fallback[key] = value === true;
+    }
+  }
+  const targets = rawFallback.chain === undefined ? fallback.chain : rawFallback.chain;
+  const engine = config.verifyEngine || (config.lockEngine && config.defaultEngine);
+  const model = config.verifyModel || config.model;
+  const primary = engine === 'gemini' ? 'gemini' : model.includes('/') ? model : `codex/${model}`;
+  const chain = new Set();
+  if (!Array.isArray(targets)) logger?.warn?.('[codex-conductor] verifyFallback.chain 必须是数组，已禁用回退');
+  for (const item of Array.isArray(targets) ? targets : []) {
+    const target = typeof item === 'string' ? item.trim() : '';
+    if (target !== 'gemini' && target !== 'planner' && !(target.length <= 80 && /^codex\/[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(target))) {
+      logger?.warn?.('[codex-conductor] 已忽略无效的 verifyFallback.chain 目标');
+    } else if (target !== primary) chain.add(target);
+  }
+  if (chain.delete('planner')) chain.add('planner');
+  config.verifyFallback = { ...fallback, enabled: fallback.enabled && chain.size > 0, chain: [...chain] };
   const rawAutoVerify = config.autoVerify;
   if (typeof rawAutoVerify === 'string') {
     config.autoVerify = { ...AUTO_VERIFY_DEFAULTS, mode: rawAutoVerify };

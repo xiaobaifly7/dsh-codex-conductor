@@ -11,9 +11,12 @@
 Every command prints exactly one JSON object on stdout. Raw events go to a log file.
 """
 import argparse
+import base64
+import codecs
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
+from contextvars import ContextVar
 import errno
 import filecmp
 from functools import cache
@@ -41,7 +44,7 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, quote_plus, urlparse
 
 try:
     import tomllib
@@ -1205,7 +1208,10 @@ def build_command(args, run_dir, thread_id, scratch=None):
     cmd = [*prefix, "exec"]
     if thread_id:
         cmd.append("resume")
-    cmd += ["--json", "--skip-git-repo-check", "-o", str(run_dir / "last_message.txt")]
+    cmd += ["--json", "--skip-git-repo-check"]
+    # With credentials the CLI must never write an unfiltered last message, even briefly.
+    if not getattr(args, "_secret_env", None):
+        cmd += ["-o", str(run_dir / "last_message.txt")]
     if IS_WIN:
         env["CODEX_HOME"] = str(private_windows_path(env.get("CODEX_HOME"), "CODEX_HOME"))
         cmd += ["-c", "allow_login_shell=false"]
@@ -1415,7 +1421,7 @@ class AgyBrainMonitor:
             self._clear_pending_finish()
             if self.stderr_log is not None:
                 with suppress(OSError), open(self.stderr_log, "ab") as f:
-                    f.write(f"{BRAIN_MONITOR_NOTE} degraded to events.jsonl only: {error}\n".encode("utf-8", "replace"))
+                    f.write(redact_output(f"{BRAIN_MONITOR_NOTE} degraded to events.jsonl only: {error}\n").encode("utf-8", "replace"))
 
     def _clear_pending_finish(self):
         self.pending_finish = None
@@ -2023,7 +2029,7 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
         ok = state is not None and state["completed"] and not state["failed"]
         if ok:
             note_model_ran(ran_key)
-        lease.release(ok, None if ok else release_error(state))
+        lease.release(ok, None if ok else redact_output(release_error(state)))
 
 
 def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
@@ -2051,6 +2057,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
     if gemini and stagger_agy_launch(run_dir=run_dir) is None:
         return state
     brain_monitor = AgyBrainMonitor(args, thread_id, stderr_log=run_dir / "stderr.log") if gemini else None
+    redactor = _job_redactor.get()
+    stderr_reader = None
     start = time.monotonic()
     proc = reader = writer = job = stdout_handle = None
     reader_started = False
@@ -2068,6 +2076,13 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             except ValueError as error:
                 state.update(end_reason="bad_arguments", error=str(error))
                 return state
+        secret_env = getattr(args, "_secret_env", None)
+        if secret_env:
+            env.update(secret_env)
+            if "DSH_SECRET_DIR" in secret_env:
+                prompt += "\n\n仅从环境变量或以下临时只读文件直接使用凭据，禁止打印、回显、写入日志或提交 git。\n"
+                prompt += "\n".join(f"{name} = {Path(secret_env['DSH_SECRET_DIR']) / name}"
+                                    for name in secret_env if SECRET_NAME.fullmatch(name))
         with open(run_dir / "stderr.log", "ab") as stderr_log, open(run_dir / "events.jsonl", "ab") as event_log:
             state["stderr_offset"] = stderr_log.tell()
             try:
@@ -2081,7 +2096,12 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     stdout_handle, child_stdout = windows_output_pipe(name)
                 try:
                     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=child_stdout,
-                                            stderr=stderr_log, creationflags=NO_WINDOW, start_new_session=not IS_WIN)
+                                            stderr=subprocess.PIPE if redactor else stderr_log,
+                                            creationflags=NO_WINDOW, start_new_session=not IS_WIN)
+                    if redactor:
+                        stderr_reader = threading.Thread(target=redactor.copy_stderr,
+                                                         args=(proc.stderr, run_dir / "stderr.log", state), daemon=True)
+                        stderr_reader.start()
                 finally:
                     if IS_WIN:
                         os.close(child_stdout)
@@ -2193,6 +2213,10 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                         for change in ev["item"].get("changes", []):
                             observe_patch(args, state, change, observed)
                     raw = (json.dumps(ev) + "\n").encode("utf-8")
+                if redactor:
+                    # Keep provider events intact for classification, retry and delivery.
+                    safe_event = redactor.redact(ev) if ev is not None else "<REDACTED>"
+                    raw = (json.dumps(safe_event) + "\n").encode("utf-8")
                 event_log.write(raw)
                 event_log.flush()
                 if not isinstance(ev, dict):
@@ -2251,10 +2275,13 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     completed_at = time.monotonic()
                 elif kind == "turn.failed":
                     state["failed"] = True
-                    state["error"] = (ev.get("error") or {}).get("message") or json.dumps(ev, ensure_ascii=False)
+                    problem = ev.get("error") or {}
+                    state["error"] = problem.get("message") or json.dumps(ev, ensure_ascii=False)
+                    if problem.get("code") in ("quota_exhausted", "usage_limit_reached"):
+                        state["quota_exhausted"] = True
                     if gemini:
-                        state["gemini_quota_kind"] = (ev.get("error") or {}).get("quota_kind")
-                        state.update(provider_failure_fields(ev.get("error") or {}))
+                        state["gemini_quota_kind"] = problem.get("quota_kind")
+                        state.update(provider_failure_fields(problem))
                     completed_at = time.monotonic()
                 elif kind == "error" and not (gemini and state["failed"]):
                     # Retry notices also arrive as top-level errors, so this alone does not end the turn.
@@ -2390,7 +2417,7 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                             {"type": "item.completed", "item": {"id": "agy-report", "type": "agent_message", "text": report_text}},
                             {"type": "turn.completed", "usage": usage},
                         ):
-                            event_log.write((json.dumps(synthetic, ensure_ascii=False) + "\n").encode("utf-8"))
+                            event_log.write((json.dumps(redact_output(synthetic), ensure_ascii=False) + "\n").encode("utf-8"))
                         event_log.flush()
                     break
                 try:
@@ -2519,6 +2546,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
             finally:
                 if job is not None:
                     _winapi.CloseHandle(job)
+        if stderr_reader is not None:
+            stderr_reader.join(timeout=2)
         for thread, pipe in ((writer, proc.stdin if proc else None), (reader, proc.stdout if proc else None)):
             if thread is not None:
                 with suppress(RuntimeError):
@@ -2595,6 +2624,9 @@ def classify(state, run_dir):
         return state["end_reason"], False
     gemini = state.get("engine") == "gemini"
     text = state["error"] or ""
+    if not state["failed"] and not text and state.get("_stderr_tail"):
+        text = state.pop("_stderr_tail").strip()
+        state["error"] = text[-500:] or None
     if not state["failed"] and not text:
         try:
             with open(run_dir / "stderr.log", "rb") as f:
@@ -5747,6 +5779,9 @@ def execute(args, prompt, run_dir):
                     details["retry_budget_exhausted"] = True
             if not can_retry:
                 infra = infra_failure(kind, state)
+                # Preserve provider retry and account switching before exposing a typed verification failure.
+                if verification and state.get("quota_exhausted") and kind in ("permanent", "provider_permanent", "incomplete"):
+                    kind, infra = "quota_exhausted", True
                 if baseline is not None and infra:
                     base["fallback_safe"] = True
                 runner_event(run_dir, attempt, "finalizing", kind, **details)
@@ -5772,13 +5807,16 @@ def execute(args, prompt, run_dir):
                 thread_id = None
 
         message_file = run_dir / "last_message.txt"
-        if gemini and state["last_text"] is not None:
-            message_file.write_text(state["last_text"], encoding="utf-8", errors="replace")
-        final = message_file.read_text("utf-8", "replace").strip() if message_file.exists() else ""
-        final = final or state["last_text"] or ""
+        if (gemini or _job_redactor.get()) and state["last_text"] is not None:
+            final = state["last_text"].strip()
+            message_file.write_text(redact_output(state["last_text"], "final_message"), encoding="utf-8", errors="replace")
+        else:
+            final = message_file.read_text("utf-8", "replace").strip() if message_file.exists() else ""
+            final = final or state["last_text"] or ""
+        safe_final = redact_output(final, "final_message")
         result = {**base, "status": "completed", "attempts": attempt, id_field: resumable(thread_id),
-                  "final_message": final[:8000],
-                  "truncated": len(final) > 8000,
+                  "final_message": safe_final[:8000],
+                  "truncated": len(safe_final) > 8000,
                   "forced_exit": state["forced_exit"], "duration_s": round(time.time() - started, 1),
                   "repeat_guard": repeat_guard.summary()}
         report = None
@@ -5935,6 +5973,7 @@ def stage_result(job_dir, result, *, activity=None):
     value = {**result, **activity}
     if "repeat_guard" not in value:
         value["repeat_guard"] = job_repeat_guard(job_dir)
+    value = redact_output(value)
     try:
         data = json.dumps(value, ensure_ascii=False).encode("utf-8")
     except UnicodeEncodeError:
@@ -6298,7 +6337,7 @@ def append_job_metrics(job_dir, result, *, activity=None, prune=None):
         metrics_dir = _metrics_dir_for(job_dir)
         if metrics_dir is None:
             return
-        record = build_job_metrics_record(job_dir, result, activity=activity, source="live")
+        record = redact_output(build_job_metrics_record(job_dir, result, activity=activity, source="live"))
         ts = record.get("finished_at") if isinstance(record.get("finished_at"), (int, float)) else time.time()
         month = time.strftime("%Y%m", time.localtime(ts))
         return _store_metrics(job_dir, metrics_dir, f"jobs-{month}.jsonl", record, prune,
@@ -6478,6 +6517,19 @@ def last_activity(events):
     return None
 
 
+VERIFY_FALLBACK_FIELDS = {"verify_fallback_from", "verify_fallback_target", "verify_fallback_reason",
+                          "verify_fallback_attempted", "verify_fallback_history"}
+VERIFY_FALLBACK_REASONS = ("model_refused", "task_conflict_blocked", "quota_exhausted")
+
+
+def valid_fallback_history(history):
+    return isinstance(history, list) and all(
+        isinstance(row, dict) and set(row) <= {"target", "reason", "job_id", "skipped"} and
+        isinstance(row.get("target"), str) and row.get("reason") in VERIFY_FALLBACK_REASONS and
+        ("skipped" not in row or isinstance(row["skipped"], bool)) and
+        ("job_id" not in row or isinstance(row["job_id"], str)) for row in history)
+
+
 def task_context(value):
     fields = {"owner", "task", "acceptance", "write"}
     optional = {"continuation", "dispatcher", "verification_of", "fallback_of", "routing", "must_verify"}
@@ -6506,10 +6558,11 @@ def task_context(value):
             raise ValueError(f"context.{field}: {e}") from e
     # routing: how the plugin dispatched this job (fresh/resume, parent thread, verify_previous), for later analysis.
     if "routing" in value and (not isinstance(value["routing"], dict) or any(
+            not valid_fallback_history(v) if k == "verify_fallback_history" else
             not isinstance(k, str) or not (v is None or isinstance(v, (str, int, bool)) or
                                            (isinstance(v, list) and all(isinstance(i, str) for i in v)))
             for k, v in value["routing"].items())):
-        raise ValueError("context.routing must map names to strings, numbers, booleans or string lists")
+        raise ValueError("Invalid context.routing value or verification fallback history")
     if "dispatcher" in value:
         dispatcher = value["dispatcher"]
         if (not isinstance(dispatcher, dict) or set(dispatcher) != {"version", "revision", "pid"} or
@@ -6550,13 +6603,185 @@ def task_context(value):
     return value
 
 
+SECRET_NAME = re.compile(r"DSH_SECRET_(?!DIR$|FILE_)[A-Z0-9_]{1,64}")
+# One worker handles one job. Keep the filter active through result serialization and its failure fallback.
+_job_redactor = ContextVar("job_redactor", default=None)
+
+
+def validate_secrets(values):
+    if not isinstance(values, dict) or any(
+            not SECRET_NAME.fullmatch(key) or not isinstance(value, str) or not value.strip()
+            or "\0" in value or re.search(r"[\ud800-\udfff]", value) for key, value in values.items()):
+        raise ValueError("Invalid secrets: expected DSH_SECRET_* names and nonempty string values")
+    return values
+
+
+class SecretRedactor:
+    # Protocol fields are compared verbatim by status, continuation, and verification.
+    CONTROL_FIELDS = {
+        "id", "owner", "type", "event", "kind", "tool", "phase", "state", "severity", "status",
+        "outcome", "ok", "code", "retryable", "exit_code", "lease_code", "usage_scope", "end_reason",
+        "engine", "model", "effort", "sandbox", "service_tier", "quota_kind",
+        "error_kind", "last_error_kind", "verification_of", "fallback_of", "resolves",
+        "decided_by", "decision_basis", "worktree_commit", "verification_version", "resume",
+        "cwd", "log_dir", "evidence_dir", "evidence_dir_windows", "agy_home", "scope", "scope_paths",
+        "dispatcher", "routing", "task_options",
+    }
+
+    def __init__(self, values):
+        forms = set()
+        for value in values:
+            forms.update((value, quote(value, safe=""), quote_plus(value),
+                          base64.b64encode(value.encode()).decode(), base64.urlsafe_b64encode(value.encode()).decode(),
+                          json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]))
+        self.pattern = re.compile("|".join(map(re.escape, sorted(forms, key=len, reverse=True))))
+        self.overlap = max(map(len, forms)) - 1
+
+    def redact(self, value, field=None):
+        if isinstance(value, str):
+            if field in ("text", "final_message") and value.lstrip().startswith("{"):
+                with suppress(ValueError):
+                    report, _ = parse_final_message(value)
+                    if valid_report(report):
+                        return json.dumps(self.redact(report), ensure_ascii=False)
+            return self.pattern.sub("<REDACTED>", value)
+        if isinstance(value, dict):
+            return {key: item if key in self.CONTROL_FIELDS or key.endswith(("_id", "_status"))
+                    or (key == "reason" and value.get("type") == "runner.phase")
+                    else self.redact(item, key) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.redact(item) for item in value]
+        return value
+
+    def copy_stderr(self, source, target, state):
+        # Preserve possible partial matches across reads, including newlines in a secret.
+        with source, target.open("ab") as log:
+            decode = codecs.getincrementaldecoder("utf-8")("replace")
+            pending = ""
+            while True:
+                chunk = source.read1(16384)
+                decoded = decode.decode(chunk, final=not chunk)
+                state["_stderr_tail"] = (state.get("_stderr_tail", "") + decoded)[-2000:]
+                pending += decoded
+                if not chunk:
+                    log.write(self.redact(pending).encode())
+                    return
+                end = len(pending) - self.overlap
+                if end <= 0:
+                    continue
+                for match in self.pattern.finditer(pending):
+                    if match.start() >= end:
+                        break
+                    end = max(end, match.end())
+                log.write(self.redact(pending[:end]).encode())
+                log.flush()
+                pending = pending[end:]
+
+
+def redact_output(value, field=None):
+    redactor = _job_redactor.get()
+    return redactor.redact(value, field) if redactor else value
+
+
+def private_secret_file(path, value):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+        stream.write(value.encode("utf-8"))
+
+
+def erase_secret_file(path):
+    with suppress(FileNotFoundError):
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "wb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Unsafe secret file")
+            remaining = info.st_size
+            while remaining:
+                remaining -= stream.write(bytes(min(remaining, 65536)))
+            stream.flush()
+            os.fsync(stream.fileno())
+        path.unlink()
+
+
+def cleanup_job_secrets(job_id):
+    root = HOME / "secrets"
+    if IS_WIN or not root.exists() or root.is_symlink():
+        return
+    directory = root / job_id
+    if directory.is_symlink():
+        raise ValueError("Unsafe secret directory")
+    erase_secret_file(root / (job_id + ".json"))
+    marker = directory / ".windows"
+    if marker.exists():
+        import agy_runner
+        agy_runner.cleanup_secrets(job_id)
+        marker.unlink(missing_ok=True)
+    with suppress(FileNotFoundError):
+        for entry in directory.iterdir():
+            if SECRET_NAME.fullmatch(entry.name):
+                erase_secret_file(entry)
+        directory.rmdir()
+
+
+def secret_cleanup_warning(job_id):
+    try:
+        cleanup_job_secrets(job_id)
+    except Exception:  # Cleanup must never replace an executed job's terminal result.
+        return {"secret_cleanup_error": "Credential cleanup failed. The next sweep will retry."}
+    return {}
+
+
+def sweep_secrets():
+    root = HOME / "secrets"
+    if IS_WIN or not root.is_dir() or root.is_symlink():
+        return
+    for path in root.iterdir():
+        job_id = path.name.removesuffix(".json")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", job_id):
+            continue
+        with suppress(OSError, ValueError, subprocess.SubprocessError):
+            job = HOME / "jobs" / job_id
+            pid = job / "worker.pid"
+            if (job / "result.json").exists() or (
+                    (pid.exists() or time.time() - path.lstat().st_mtime >= 4 * 3600) and recorded_pid(pid) is None):
+                cleanup_job_secrets(job_id)
+
+
+def load_job_secrets(task, job_id):
+    directory = HOME / "secrets" / job_id
+    package = directory.with_suffix(".json")
+    with os.fdopen(os.open(package, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+        values = validate_secrets(json.load(handle))
+    if not values:
+        raise ValueError("Missing job credentials")
+    erase_secret_file(package)
+    directory.mkdir(mode=0o700)
+    if task.engine == "gemini" and windows_agy(task.agy_command):
+        (directory / ".windows").touch(mode=0o600)
+        task._secret_env = values
+    else:
+        env = {**values, "DSH_SECRET_DIR": str(directory.absolute())}
+        for name, value in values.items():
+            path = directory / name
+            private_secret_file(path, value)
+            env["DSH_SECRET_FILE_" + name.removeprefix("DSH_SECRET_")] = str(path.absolute())
+        task._secret_env = env
+    return SecretRedactor(values.values())
+
+
 def read_task_input(args, parser):
     prompt = read_prompt(strict=args.context_json)
     if args.context_json:
         try:
             envelope = json.loads(prompt)
-            if not isinstance(envelope, dict) or set(envelope) != {"prompt", "context"}:
+            if not isinstance(envelope, dict) or set(envelope) - {"secrets"} != {"prompt", "context"}:
                 raise ValueError("stdin must contain prompt and context")
+            secrets = validate_secrets(envelope.pop("secrets", {}))
+            if secrets:
+                if IS_WIN or getattr(args, "command", "start") != "start":
+                    raise ValueError("Secrets require WSL runner start")
+                if SecretRedactor(secrets.values()).redact(envelope) != envelope:
+                    raise ValueError("Secret value found in task prompt or context")
+                args._secrets = secrets
             if not isinstance(envelope["prompt"], str) or not envelope["prompt"].strip():
                 raise ValueError("prompt must be a nonempty string")
             args.context = task_context(envelope["context"])
@@ -6606,6 +6831,8 @@ def job_repeat_guard(job_dir, *, blocking=True):
 def task_options(task):
     options = {"writable_roots": task.get("writable_roots"),
                "use_user_config": task.get("use_user_config", False), "effort": task.get("effort")}
+    if task.get("has_secrets"):
+        options["has_secrets"] = True
     options.update({key: task[key] for key in ("model", "service_tier") if task.get(key) is not None})
     routing = (task.get("context") or {}).get("routing") or {}
     if task.get("engine") == "planner" or (task.get("engine") == "codex" and
@@ -7257,11 +7484,22 @@ def check_planner_resolution(value, review, resolution):
 
 def validate_review(review, value, submitting=False):
     fields = {"status", "criteria", "notes", "accepted_deviations"}
-    if (not isinstance(review, dict) or not fields <= set(review) or set(review) - fields - {"blockers", "report_rows"} or
+    optional = {"blockers", "report_rows", "verify_fallback_reads"} | VERIFY_FALLBACK_FIELDS
+    if (not isinstance(review, dict) or not fields <= set(review) or set(review) - fields - optional or
             not isinstance(review["status"], str) or
             review["status"] not in ("verified", "report_accepted", "needs_changes", "accepted_deviations") or
             not isinstance(review["notes"], str) or not valid_blockers(review.get("blockers", []))):
         raise ValueError("Invalid review fields, status, notes or blockers")
+    if any(key.startswith("verify_fallback_") for key in review):
+        if (not isinstance(review.get("verify_fallback_from"), str) or
+                not isinstance(review.get("verify_fallback_target"), str) or
+                review.get("verify_fallback_reason") not in VERIFY_FALLBACK_REASONS or
+                not valid_fallback_history(review.get("verify_fallback_history")) or
+                not isinstance(review.get("verify_fallback_attempted"), list) or
+                not all(isinstance(item, str) for item in review["verify_fallback_attempted"]) or
+                not isinstance(review.get("verify_fallback_reads", []), list) or
+                not all(isinstance(path, str) and path.strip() for path in review.get("verify_fallback_reads", []))):
+            raise ValueError("Invalid verification fallback audit fields")
     if submitting and value.get("error_kind") == "model_refused":
         if review["status"] not in ("needs_changes", "accepted_deviations"):
             raise ValueError("A model refusal cannot be verified or accepted as a completed report")
@@ -7478,6 +7716,7 @@ def runner_event(run_dir, attempt, phase, reason=None, retry_at=None, error=None
              "time": time.time(), "retry_at": retry_at, **details}
     if error is not None:
         event["error"] = error
+    event = redact_output(event)
     with open(run_dir / "events.jsonl", "ab") as f:
         f.write((json.dumps(event) + "\n").encode("utf-8"))
     tmp = run_dir / "phase.json.tmp"
@@ -8047,6 +8286,8 @@ def verification_scan_row(job):
         row["thread_id"] = job["thread_id"]
     context = job.get("context") or {}
     row["context"] = {key: context[key] for key in ("owner", "write", "verification_of") if key in context}
+    route = context.get("routing") or {}
+    row["context"].update({key: route[key] for key in VERIFY_FALLBACK_FIELDS if key in route})
     if parent := (context.get("routing") or {}).get("planner_parent_job_id"):
         row["context"]["planner_parent_job_id"] = parent
         row["task_options"] = job.get("task_options")
@@ -8117,6 +8358,7 @@ def list_jobs(args):
                             "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_intent_branch", "worktree_lock_base",
                             "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_base", "worktree_lock_all",
                             "verification_base", "worktree_trusted_merge_refs", "worktree_selection",
+                            *VERIFY_FALLBACK_FIELDS, "verify_fallback_job", "verify_fallback_until",
                             "worktree_verify_owner", "worktree_verify_slot", "intent_id",
                             "auto_resolve", "auto_resolve_conflict_key", "auto_resolve_kind", "auto_resolve_attempt",
                             "auto_resolve_target_branch", "auto_resolve_source_job_id", "auto_resolve_source_slot_id",
@@ -8590,7 +8832,7 @@ def gemini_admission(args):
             authorized = (source.get("engine", "codex") == "codex" and owner and
                           (source.get("context") or {}).get("owner") == owner and
                           result.get("status") == "failed" and result.get("error_kind") != "model_refused" and
-                          result.get("fallback_safe") is True)
+                          not source.get("has_secrets") and result.get("fallback_safe") is True)
         except (OSError, ValueError, AttributeError):
             authorized = False
         if not authorized:
@@ -9023,12 +9265,32 @@ def start_planner_verification(args, prompt):
 
 
 def start_job(args, prompt, *, reservation=None):
-    if reservation is None and not claim_continuation(getattr(args, "context", None) or {}):
+    context = getattr(args, "context", None) or {}
+    route = context.get("routing") or {}
+    target = route.get("verify_fallback_target")
+    if target is not None:
+        actual = "gemini" if args.engine == "gemini" else args.model
+        if (not context.get("verification_of") or context.get("write") is not False or target != actual or
+                (args.engine == "codex" and not target.startswith("codex/")) or
+                route.get("verify_fallback_reason") not in VERIFY_FALLBACK_REASONS or reservation is not None or
+                route.get("planner_verify_parent") or route.get("refusal_permit_at")):
+            return {"status": "failed", "error_kind": "bad_arguments", "retryable": False,
+                    "error": "Fallback requires a matching read-only verification"}
+        # Claim the target in the original job before publishing the child, even across host restarts.
+        reservation = job_directory(context["verification_of"]) / f"verify-{quote(target, safe='')}.json"
+    if reservation is None and not claim_continuation(context):
         return {"status": "failed", "error_kind": "planner_already_reserved", "retryable": False,
                 "error": "A planner child has already claimed this job."}
     job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     if reservation:
-        with reservation.open("x", encoding="utf-8") as record:
+        try:
+            record = reservation.open("x", encoding="utf-8")
+        except FileExistsError:
+            if target is None:
+                raise
+            return {"status": "failed", "error_kind": "verification_already_attempted", "retryable": False,
+                    "error": "Verification fallback target already attempted for this job"}
+        with record:
             json.dump({"owner": args.context["owner"], "job_id": job_id}, record)
             record.flush()
             os.fsync(record.fileno())
@@ -9037,6 +9299,11 @@ def start_job(args, prompt, *, reservation=None):
         args.context["routing"] = {**args.context.get("routing", {}), "ab": True, "model": args.model}
     job_dir = HOME / "jobs" / job_id
     job_dir.mkdir(parents=True)
+    secrets = vars(args).pop("_secrets", None)
+    if secrets:
+        # A new executor cannot inherit this job's credentials after cleanup.
+        args.has_secrets = True
+        args.gemini_fallback_check = False
     (job_dir / "prompt.txt").write_text(prompt, "utf-8")
     task = {k: v for k, v in vars(args).items() if k not in ("command", "model_ab")}
     if IS_WIN:
@@ -9057,13 +9324,26 @@ def start_job(args, prompt, *, reservation=None):
                 env.pop("WSL_INTEROP", None)
     # Windows cannot replace a PID file while another publisher is replacing it.
     with acquire_file_lock(job_dir / "process.lock", blocking=True):
+        worker_cmd = [sys.executable, os.path.abspath(__file__), "_worker", job_id]
         try:
-            worker = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_worker", job_id],
+            if secrets:
+                root = HOME / "secrets"
+                root.mkdir(mode=0o700, exist_ok=True)
+                if root.is_symlink() or root.stat().st_uid != os.getuid():
+                    raise PermissionError("Unsafe runner secrets directory")
+                root.chmod(0o700)
+                if root.stat().st_mode & 0o077:
+                    raise PermissionError("Runner secrets require a private Linux directory")
+                private_secret_file(root / (job_id + ".json"), json.dumps(secrets))
+                worker_cmd.append("--with-secrets")
+            worker = subprocess.Popen(worker_cmd,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       creationflags=(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) if IS_WIN else 0,
                                       start_new_session=not IS_WIN, close_fds=True, env=env)
         except OSError as error:
-            if args.engine not in ("gemini", "planner"):
+            if secrets:
+                cleanup_job_secrets(job_id)
+            if not secrets and args.engine not in ("gemini", "planner"):
                 raise
             failure = {**job_metadata(job_dir, task=task), "status": "failed", "error_kind": "worker_start_failed",
                        "error": f"Could not start {args.engine.title()} worker: {error}",
@@ -9487,7 +9767,9 @@ def main():
     status.add_argument("--wait", type=float, default=0)
     status.add_argument("--follow", action="store_true")
     sub.add_parser("cancel").add_argument("job_id", type=job_identifier)
-    sub.add_parser("_worker").add_argument("job_id", type=job_identifier)
+    worker = sub.add_parser("_worker")
+    worker.add_argument("job_id", type=job_identifier)
+    worker.add_argument("--with-secrets", action="store_true")
     sub.add_parser("forget-too-big").add_argument("--cwd", required=True)
     sub.add_parser("thread-size").add_argument("thread_id")
     sub.add_parser("verification-version").add_argument("job_id", type=job_identifier)
@@ -9552,6 +9834,8 @@ def main():
             kind = "sandbox_setup_failed" if args.command == "doctor" else "invalid_config"
             emit({"status": "failed", "error_kind": kind, "retryable": False, "error": str(error)})
             return
+    if args.command != "_worker":
+        sweep_secrets()
     if args.command == "doctor":
         emit(doctor(getattr(args, "sandbox", False)))
         return
@@ -9720,6 +10004,8 @@ def main():
     if args.command == "_worker":
         job_dir = HOME / "jobs" / args.job_id
         if IS_WIN:
+            if args.with_secrets:
+                parser.error("Secrets require WSL runner start")
             try:
                 task = argparse.Namespace(**json.loads((job_dir / "args.json").read_text("utf-8")))
                 if getattr(task, "use_user_config", False):
@@ -9739,11 +10025,17 @@ def main():
             if recorded_pid(job_dir / "worker.pid") != os.getpid():
                 record_pid(job_dir / "worker.pid", os.getpid())
         task.retain_windows_job = IS_WIN
+        token = None
         try:
+            if args.with_secrets:
+                token = _job_redactor.set(load_job_secrets(task, args.job_id))
             handler = execute_planner_patch if getattr(task, "engine", None) == "planner" else execute
             result = handler(task, (job_dir / "prompt.txt").read_text("utf-8"), job_dir)
         except Exception as e:
             result = {"status": "failed", "error_kind": "runner_error", "error": repr(e), "retryable": False}
+        finally:
+            warning = secret_cleanup_warning(args.job_id) if args.with_secrets else {}
+        result.update(warning)
         try:
             result = {**job_metadata(job_dir, thread_id=result.get("thread_id"),
                                      conversation_id=result.get("conversation_id"),
@@ -9757,7 +10049,8 @@ def main():
                     return
                 # Keep the safety and provenance fields even if the full report could not be serialized.
                 failure = {key: value for key, value in result.items()
-                           if key in ("thread_id", "conversation_id", "task_options", "context", "sandbox", "cwd")
+                           if key in ("thread_id", "conversation_id", "task_options", "context", "sandbox", "cwd",
+                                      "secret_cleanup_error")
                            or key.startswith(("cleanup_", "verification_", "diff_", "evidence_"))}
                 failure.update(status="failed", retryable=False, log_dir=str(job_dir))
                 if result.get("cleanup_pending") or result.get("error_kind") == "process_cleanup_failed":
@@ -9774,6 +10067,9 @@ def main():
                 except Exception:  # The summary itself can be the original failure.
                     failure.update(execution_status=failure["status"], review_status="needs_attention")
                 write_result(job_dir, failure)
+        finally:
+            if token is not None:
+                _job_redactor.reset(token)
         return
 
     if args.command == "status":
@@ -9842,16 +10138,19 @@ def main():
                 if not stopped:
                     emit(job_status(args.job_id))
                     return
+                # SIGKILL bypasses the worker's finally block.
+                warning = secret_cleanup_warning(args.job_id)
                 # The worker may have published its result after the initial check, before it was killed.
                 if not (job_dir / "result.json").exists():
                     result = job_metadata(job_dir, finished_at=time.time())
+                    result.update(warning)
                     mark_task_cancelled(job_dir, result, task.get("engine"))
                     result.update(review_summary(result))
                     write_result(job_dir, result)
             finally:
                 if admission is not None:
                     admission.close()
-        emit(job_status(args.job_id))
+        emit({**job_status(args.job_id), **warning})
 
 
 if __name__ == "__main__":

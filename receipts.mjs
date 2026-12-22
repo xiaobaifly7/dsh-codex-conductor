@@ -82,6 +82,7 @@ const PAUSED_GUIDANCE = `${VERIFY_PAUSED}。本条优先于所有要求派核验
   '未完成、阻塞和偏差照实记录，该返工时用 needs_changes。不得声称已独立核验。';
 const PLANNER_WORKFLOW = `## 并行派单与核验
 
+- 收到 API Key、令牌或密码，先用 codex_secret_stash(name, value) 暂存。派单、续接或批量每项的 secret_refs 只填 secret_id 或 NAME=pass://库/条目/字段。引用原话和留证也须脱敏，禁止在任务书或日志中写明文，禁止让执行器翻查 DSH 会话日志提取凭据。
 - 派写入单前，本对话还没有目的就先调用 codex_intent(action="open") 引用用户原话；旧分支还有未合并改动时，先把旧单结案合并，再开新目的。
 - 用户提出新需求或新一批目标时开新目的，不复用已完成的旧目的。
 - 一句话里有两件及以上能各自独立完成的事（如“新建 A 文件，另外改 B 配置”），即使用户没说“目的 1/2”，也要分别调用 codex_intent(action="open") 开多个目的，避免一件事受阻连带卡住另一件；若同一句话里还有同时作用于多个目的的说明（例如冲突时怎么合并），开目的时要把这段原话分别调用 codex_intent(action="append") 追加到每个受影响的目的。
@@ -214,7 +215,16 @@ export function plannerFallbackNotice(decision) {
 
 // resumed：这次是否带了 resume；codex_status 不知道时传 undefined，按 runner 有没有给 thread_id 判断
 // readOnly：这次是不是只读任务；host_access=true、write=false 的任务沙箱是 danger-full-access，只能由调用方告知
-export function nextStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false, verifyPaused = false, plannerFallback } = {}) {
+export function nextStep(value, acceptance, resumed, options) {
+  const step = receiptStep(value, acceptance, resumed, options);
+  if (value.status === 'failed' && value.task_options?.has_secrets && jobEngine(value) === 'codex' &&
+      value.error_kind !== 'model_refused') {
+    return step + '\n带凭据的任务不自动转交 Gemini。如需再派单或续接，先重新指定 secret_refs。';
+  }
+  return step;
+}
+
+function receiptStep(value, acceptance, resumed, { readOnly = value.context?.write === false || value.sandbox === 'read-only', plannerAnswers = false, plannerReads = 'open', ownerDecisions, lockEngine = false, verifyPaused = false, plannerFallback } = {}) {
   const resolution = value.verification?.planner_resolution;
   if (resolution && value.verification_status === 'accepted_deviations') {
     return ['delivered', 'direct_delivered'].includes(resolution.outcome)
@@ -351,7 +361,7 @@ export function nextStep(value, acceptance, resumed, { readOnly = value.context?
   const noProduct = ['completed', 'failed'].includes(value.status) && withoutVerificationProduct(value) &&
     (value.report ?? value.structured)?.criteria?.some(c => c.status === 'blocked');
   const productNotice = noProduct ? (verifyPaused ? '本单无可核验产出，保留缺口。\n' : '本单无可核验产出，不要 codex_verify，也不要 verify_previous。\n') : '';
-  if (!verifyPaused && plannerReads === 'products' && !noProduct) return nextStep(value, acceptance, resumed, { readOnly, plannerAnswers, ownerDecisions })
+  if (!verifyPaused && plannerReads === 'products' && !noProduct) return receiptStep(value, acceptance, resumed, { readOnly, plannerAnswers, ownerDecisions })
     .replace('用只读检查逐条核验', '先对产物做机械核对，逐条检查')
     .replace('先用 git status 或对比文件确认现状', '先用 git status 核对文件列表，内容核对交给 codex_verify')
     .replace('再用 git status 或对比文件核对已有产物', '再用 git status 核对产物列表，内容核对交给 codex_verify') +
@@ -618,7 +628,7 @@ const FILES_SHOWN = 30;
 // 非完成态回执里只留规划端做决策用得上的字段（错误/进度/产物与日志路径/复核异常/续接状态），
 // 去掉与首行、逐条汇报、阻塞区重复或仅 runner 内部使用的字段（task_options、pid、blocking、structured 等）。
 const NON_COMPLETED_DETAIL_KEYS = new Set([
-  'error_kind', 'error', 'retryable', 'last_error_kind', 'retry_at', 'attempts',
+  'error_kind', 'error', 'retryable', 'last_error_kind', 'retry_at', 'attempts', 'secret_cleanup_error',
   'phase', 'attempt', 'seconds_since_last_event', 'last_activity',
   'background_job_id', 'note',
   'cwd', 'log_dir', 'output', 'out_of_scope',
@@ -663,6 +673,7 @@ function details(rest) {
     '位于同时运行的写单 scope 内，按派单记录归给它们；不在那一单报告里的，按本单范围外改动核实）：' +
     rest.files_changed_elsewhere.slice(0, FILES_SHOWN).map((f) => `${f.path}(${f.change}) → ${f.job_id}`).join('、');
   return [rest.cwd && `任务目录：${rest.cwd}`, files, elsewhere,
+    rest.secret_cleanup_error && `凭据清理未确认：${rest.secret_cleanup_error}`,
     rest.context?.verification_of && `独立核验任务；核验对象：${rest.context.verification_of}`,
     rest.execution_status && `执行：${rest.execution_status}；报告：${rest.report_status}；执行端自报检查：${rest.review_status}`,
     reviewRecord(rest),
@@ -674,6 +685,15 @@ function details(rest) {
     rest.final_message_repaired?.length && `报告的 JSON 经转义修复（${[rest.final_message_repaired].flat().join('、')}）后才解析成功：` +
       `证据里带反斜杠的路径或正则可能与原文不同，以 ${rest.log_dir ? `${rest.log_dir}/last_message.txt` : 'last_message.txt'} 原文为准。`,
     rest.report_note].filter(Boolean);
+}
+
+export const fallbackSummary = route => route.verify_fallback_history
+  .map(item => `${item.target}（${item.reason}${item.skipped ? '，冷却跳过' : ''}）`).join(' → ');
+
+function fallbackLine(route) {
+  if (!route?.verify_fallback_target) return '';
+  return `verify_fallback_from: ${route.verify_fallback_from}  verify_fallback_target: ${route.verify_fallback_target}  ` +
+    `verify_fallback_reason: ${route.verify_fallback_reason}  ${fallbackSummary(route)} → ${route.verify_fallback_target}`;
 }
 
 function render(value) {
@@ -723,6 +743,7 @@ function render(value) {
   const extra = details(rest);
   return [{ type: 'text', text: [
     header,
+    ...[fallbackLine(rest.verify_fallback ?? rest.context?.routing), fallbackLine(rest.fallback), fallbackLine(rest.verification)].filter(Boolean),
     ...(report ? reportLines
       : answer ? [`--- ${executor} 最终答复${rest.truncated ? `（超过 8000 字已截断，全文见 ${full}）` : ''} ---`, answer] : []),
     ...(extra.length ? ['--- 详细字段 ---', ...extra] : []),
@@ -823,7 +844,7 @@ function renderReview(value) {
   const recorded = reviewRecord(value, true);
   return [{ type: 'text', text: [
     `${summaryLine(value ?? {})}${value?.job_id ? `  job_id: ${value.job_id}` : ''}${value?.thread_id ? `  thread_id: ${value.thread_id}` : ''}`,
-    recorded, value?.verification_error && `核验记录异常：${errorText(value.verification_error)}`,
+    recorded, fallbackLine(value?.verification), value?.verification_error && `核验记录异常：${errorText(value.verification_error)}`,
     value?.status !== 'completed' && value?.error && `错误：${errorText(value.error)}`,
     ...(blockers.blockers.length ? ['--- 阻塞与待回答问题 ---', ...blockers.blockers.map((b) =>
       `${b.id} [${b.kind}] ${b.message}${b.question ? `\n需要回答：${b.question}` : ''}${b.resolution ? `\n解除条件/已有信息：${b.resolution}` : ''}`)] : []),

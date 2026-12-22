@@ -232,6 +232,11 @@ def build_command(args, run_dir, conversation_id, scratch=None):
 
     if windows:
         job_id = uuid.uuid4().hex
+        secrets = getattr(args, "_secret_env", None)
+        if secrets:
+            env["DSH_AGY_SECRET_NAMES"] = ",".join(secrets)
+        else:
+            env.pop("DSH_AGY_SECRET_NAMES", None)
         _record(run_dir / JOB_RECORD, job_id)
         _record(run_dir / GO_RECORD, "")
     else:
@@ -538,6 +543,14 @@ def _powershell():
     return [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
 
 
+def cleanup_secrets(job_id):
+    """Remove a runner job's Windows copies even if the Job Object killed the supervisor."""
+    spec = json.dumps({"cleanup": job_id}).encode("ascii") + b"\n"
+    stopped = subprocess.run(_powershell(), input=spec, capture_output=True, timeout=15)
+    if stopped.returncode or stopped.stdout.strip() != b"AGY_SECRETS_REMOVED":
+        raise OSError("Windows credential cleanup failed")
+
+
 def windows_job_started(run_dir):
     """Return False only when we can prove agy.exe was never sent GO for this run_dir's job."""
     run_dir = Path(run_dir)
@@ -608,6 +621,8 @@ def _emit(event):
 
 
 def _windows_launch(run_dir, job_id, cwd, command, flags, prompt):
+    names = os.environ.pop("DSH_AGY_SECRET_NAMES", "")
+    secrets = {name: os.environ.pop(name) for name in names.split(",")} if names else {}
     process = subprocess.Popen(
         _powershell(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
@@ -616,9 +631,11 @@ def _windows_launch(run_dir, job_id, cwd, command, flags, prompt):
         spec = json.dumps({
             "job": job_id, "cwd": cwd, "command": command, "arguments": subprocess.list2cmdline(flags),
             "prompt": base64.b64encode(prompt).decode("ascii"),
+            "runnerJob": run_dir.name, "secrets": secrets or None,
         }).encode("ascii")
         process.stdin.write(spec + b"\n")
         process.stdin.flush()
+        del spec, secrets
         if process.stdout.readline().strip() != b"AGY_JOB_READY":
             process.stdin.close()
             return process, finished
@@ -883,7 +900,12 @@ class EventAdapter:
         error = {"message": message}
         if problem is not None and (kind := _google_quota_kind(problem, message)):
             error["quota_kind"] = kind
-        retry_info = _quota_details(problem).get(GOOGLE_RPC + "RetryInfo", {})
+        details = _quota_details(problem)
+        if error.get("quota_kind") == "provider_permanent" and (
+                details.get(GOOGLE_RPC + "ErrorInfo", {}).get("reason") == "QUOTA_EXHAUSTED" or
+                (isinstance(problem, dict) and problem.get("name") == "TerminalQuotaError")):
+            error["code"] = "quota_exhausted"
+        retry_info = details.get(GOOGLE_RPC + "RetryInfo", {})
         delay = _duration_seconds(retry_info.get("retryDelay"))
         if delay is not None and math.isfinite(delay):
             error["retry_after_ms"] = delay * 1000

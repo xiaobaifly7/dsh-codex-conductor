@@ -508,3 +508,133 @@ test('workspace-write without worktree: explicit broad scope is rejected while e
   assert.equal(h.starts.length, 2);
 });
 
+test('same session strict parent/child directory overlap is rejected in codex_run and codex_run_batch, while sibling subdirs pass', async () => {
+  const h = makeHarness();
+  const exec = makeExec('session-parent-child', '/mnt/e/obsidian/study');
+
+  // 1. Running job locks parent dir tools/remediation-20261222/ -> child dir tools/remediation-20261222/local-win/ must be rejected.
+  const first = await h.tools.codex_run.execute({
+    task: '在 tools/remediation-20261222/ 下执行远端修复并留证',
+    acceptance,
+    write: true,
+    cwd: '/mnt/e/obsidian/study',
+    scope: ['E:/obsidian/study/tools/remediation-20261222/'],
+  }, exec);
+  assert.equal(first.job_id, 'JOB-1');
+
+  await assert.rejects(
+    h.tools.codex_run.execute({
+      task: '在 tools/remediation-20261222/local-win/ 下执行本机修复并留证',
+      acceptance,
+      write: true,
+      cwd: '/mnt/e/obsidian/study',
+      scope: ['E:/obsidian/study/tools/remediation-20261222/local-win/'],
+    }, exec),
+    (err) => {
+      assert.match(err.message, /JOB-1/);
+      assert.match(err.message, /父子目录写锁冲突/);
+      assert.match(err.message, /平级子目录/);
+      return true;
+    },
+  );
+  assert.equal(h.starts.length, 1);
+
+  // 2. Batch with parent/child subdirs -> whole batch rejected.
+  const h2 = makeHarness();
+  await assert.rejects(
+    h2.tools.codex_run_batch.execute({
+      jobs: [
+        {
+          task: '批量第 1 单写父目录 tools/remediation-20261222/',
+          acceptance,
+          write: true,
+          cwd: '/mnt/e/obsidian/study',
+          scope: ['tools/remediation-20261222/'],
+        },
+        {
+          task: '批量第 2 单写子目录 tools/remediation-20261222/local-win/',
+          acceptance,
+          write: true,
+          cwd: '/mnt/e/obsidian/study',
+          scope: ['tools/remediation-20261222/local-win/'],
+        },
+      ],
+    }, exec),
+    /第 0 项与第 1 项存在父子目录写锁冲突/,
+  );
+  assert.equal(h2.starts.length, 0);
+
+  // 3. Batch with sibling subdirs -> passes in parallel.
+  const ok = await h2.tools.codex_run_batch.execute({
+    jobs: [
+      {
+        task: '批量第 1 单写平级目录 tools/remediation-20261222/remote-ubuntu/',
+        acceptance,
+        write: true,
+        cwd: '/mnt/e/obsidian/study',
+        scope: ['tools/remediation-20261222/remote-ubuntu/'],
+      },
+      {
+        task: '批量第 2 单写平级目录 tools/remediation-20261222/local-win/',
+        acceptance,
+        write: true,
+        cwd: '/mnt/e/obsidian/study',
+        scope: ['tools/remediation-20261222/local-win/'],
+      },
+    ],
+  }, exec);
+  assert.equal(ok.succeeded, 2);
+  assert.equal(h2.starts.length, 2);
+});
+
+test('same session bare shared system/temp roots (/tmp, /etc/systemd/system) are rejected when overlapping, while dedicated subdirs pass', async () => {
+  const h = makeHarness();
+  const exec = makeExec('session-shared-tmp', '/mnt/e/obsidian/study');
+
+  // Single job declaring bare /tmp passes.
+  const first = await h.tools.codex_run.execute({
+    task: '第 1 单验证 stage7 并将临时输出放到 /tmp',
+    acceptance,
+    write: true,
+    cwd: '/mnt/e/obsidian/study',
+    scope: ['E:/obsidian/study/tools/job-a/', '/tmp'],
+  }, exec);
+  assert.equal(first.job_id, 'JOB-1');
+
+  // Second concurrent job in same session also declaring bare /tmp is rejected before dispatch.
+  await assert.rejects(
+    h.tools.codex_run.execute({
+      task: '第 2 单验证指纹并将临时输出也放到裸 /tmp',
+      acceptance,
+      write: true,
+      cwd: '/mnt/e/obsidian/study',
+      scope: ['E:/obsidian/study/tools/job-b/', '/tmp'],
+    }, exec),
+    /\/tmp[\s\S]*JOB-1/,
+  );
+  assert.equal(h.starts.length, 1);
+
+  // Batch using dedicated /tmp subdirectories passes cleanly in parallel.
+  const h2 = makeHarness();
+  const ok = await h2.tools.codex_run_batch.execute({
+    jobs: [
+      {
+        task: '批量第 1 单使用独占临时子目录 /tmp/job-a',
+        acceptance,
+        write: true,
+        cwd: '/mnt/e/obsidian/study',
+        scope: ['tools/job-a/', '/tmp/job-a'],
+      },
+      {
+        task: '批量第 2 单使用独占临时子目录 /tmp/job-b',
+        acceptance,
+        write: true,
+        cwd: '/mnt/e/obsidian/study',
+        scope: ['tools/job-b/', '/tmp/job-b'],
+      },
+    ],
+  }, exec);
+  assert.equal(ok.succeeded, 2);
+  assert.equal(h2.starts.length, 2);
+});
+

@@ -6775,7 +6775,8 @@ test('external scope stays path-locked after switching perJob off for an existin
     record.status = 'completed'; record.execution_status = 'completed';
     const run = scope => h.tools.codex_run.execute({ task: '更新独立范围内的报告', acceptance,
       write: true, host_access: true, scope }, caller);
-    const overlap = await run(['/opt/x', 'src/b.js']);
+    await assert.rejects(run(['/opt/x', 'src/b.js']), /父子目录写锁冲突/);
+    const overlap = await run(['/opt/x/y.md', 'src/b.js']);
     assert.match(overlap.next, /写锁让这一单排在/);
     const disjoint = await run(['/opt/another/y.md', 'src/c.js']);
     assert.doesNotMatch(disjoint.next, /写锁让这一单排在/);

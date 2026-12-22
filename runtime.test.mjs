@@ -19,6 +19,36 @@ const runtimeUrl = new URL('./runtime.mjs', import.meta.url).href;
 const oldId = 'codex-conductor-runtime-5e86941';
 const windowsModule = 'file:///C:/Users/Example%20User/dsh-codex-conductor/index.mjs?v=literal-parameters-5e86941';
 
+test('verifyFallback defaults off and keeps unique alternatives with planner last', () => {
+  const defaults = { enabled: false, chain: ['codex/gpt-6.1-sol', 'gemini', 'planner'],
+    onRefusal: true, onTaskConflictBlocked: true, onQuotaExhausted: true };
+  assert.deepEqual(settings({}).verifyFallback, defaults);
+  const verifyFallback = { enabled: true, chain: ['planner', 'codex/main', ' codex/alt ', 'gemini', 'planner', 'codex/alt'],
+    onRefusal: false, onTaskConflictBlocked: false, onQuotaExhausted: false };
+  assert.deepEqual(settings({ verifyModel: 'codex/main', verifyFallback }).verifyFallback,
+    { ...verifyFallback, chain: ['codex/alt', 'gemini', 'planner'] });
+  assert.deepEqual(settings({ model: 'main', verifyFallback }).verifyFallback.chain, ['codex/alt', 'gemini', 'planner']);
+  assert.deepEqual(settings({ lockEngine: true, defaultEngine: 'gemini', verifyFallback }).verifyFallback.chain,
+    ['codex/main', 'codex/alt', 'planner']);
+});
+
+test('verifyFallback rejects invalid targets and reports invalid switches without enabling them', () => {
+  const warnings = [];
+  const logger = { warn: text => warnings.push(text) };
+  for (const chain of ['gemini', [], ['codex/main', 'invalid', 'codex/', 'codex/a/b', 'codex/a b', 1, null]]) {
+    const cfg = settings({ verifyModel: 'codex/main', verifyFallback: { enabled: true, chain } }, logger);
+    assert.deepEqual(cfg.verifyFallback.chain, []);
+    assert.equal(cfg.verifyFallback.enabled, false);
+  }
+  const cfg = settings({ verifyFallback: { enabled: 'true', onRefusal: 'false', unknown: true } }, logger);
+  assert.equal(cfg.verifyFallback.enabled, false);
+  assert.equal(cfg.verifyFallback.onRefusal, false);
+  assert.deepEqual(cfg.unknownConfig, ['verifyFallback.unknown']);
+  for (const key of ['chain', 'enabled', 'onRefusal', 'unknown']) {
+    assert.ok(warnings.some(text => text.includes(`verifyFallback.${key}`)));
+  }
+});
+
 test('planner fallback recognizes only configured modes and keeps planner outside public engine selection', async (t) => {
   const warnings = [];
   const logger = { warn: text => warnings.push(text) };

@@ -39,6 +39,10 @@ const M2_PRIVATE_KEY = /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PR
 const M2_SECRET_TOKEN =
   /\b(?:sk-(?:proj-|live-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{36,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})\b/g;
 
+const SESSION_LOG = /session\.v\d+\.jsonl(?:\.zstd?)?|data[\\/]+home[\\/]+(?:sessions|storages[\\/]+session_\w+)\b|DSH\s*(?:会话(?:日志|记录|历史)|session\s+(?:logs?|history))/iu;
+const SESSION_CREDENTIAL = /api[ _-]?key|密钥|秘钥|令牌|密码(?!\s*重置(?:成功|失败)的?(?:次数|数量|率|原因|事件|记录))|口令|凭据|凭证|tokens?\b(?!\s*(?:使用量|用量|消耗|数|统计|计数|预算|开销|usage|count|cost|limit))|\b(?:secrets?|passwords?|credentials?)\b/iu;
+const SESSION_EXTRACT = /提取|读取|翻查|翻找|找|搜|获取|拿到|取出|取回|还原|检索|导出|捞出|复用|取用|拿出|\b(?:extract|read|recover|retrieve|search|find|fetch|get|grep|rg)\b/iu;
+
 const FAKE_TOKEN_HINT = /(?:test|example|dummy|mock|sample|xxxx|0000|123456|fake|placeholder)/i;
 
 const M2_QUOTED_HOME_PATH =
@@ -278,7 +282,7 @@ export function redactLintExcerpt(text, literals = []) {
 // 中文和下面这些规则里固定的触发词保留。命中规则中间有通配段（M1、M2b、M4b），命中文字里也可能夹着凭据（第七轮审查）。
 // 本身就是凭据的命中整段换成 <REDACTED>；没有 matched 的事件（M5 整单重复、M6 参数）同样只留中文、触发词和短 ASCII。
 // 按 Unicode 码点计，最多 240 个字符。
-const CREDENTIAL_SUBRULES = new Set(['M2a-private-key', 'M2a-secret-token', 'M2a-redact-literal']);
+const CREDENTIAL_SUBRULES = new Set(['M2a-session-credential', 'M2a-private-key', 'M2a-secret-token', 'M2a-redact-literal']);
 // 各规则正则里固定的 ASCII 触发词（M1_SECURITY_OBJECT、M2_RAW_PAYLOAD、M2_UNFILLED_SLOT、M3_SPLIT_MARKER / M3_ANCHOR_SPEC、
 // M4_CONCRETE_HOW / M4_BOUNDARY_SPEC），以及脱敏占位符。只按整串、不分大小写完全匹配。
 const TRIGGER_WORDS = new Set([
@@ -300,6 +304,7 @@ const ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/g;
 // 中文字符本身不受影响。
 const fold = (text) => text.normalize('NFKC').replace(ZERO_WIDTH, '');
 export function predispatchExcerpt(hit, source, literals = []) {
+  if (hit?.matched === R) return R;
   const text = fold(String(typeof source === 'string' ? source : hit?.excerpt ?? '')).replace(/\r\n?/g, '\n');
   const line = Number.isInteger(hit?.line) ? text.split('\n')[hit.line - 1] ?? '' : text;
   // 遮挡放在拼好之后整体做：上下文和命中文字相接处的 ASCII 也连成一串判断。
@@ -685,6 +690,33 @@ function isLikelyFakeToken(token) {
   return new Set([...body]).size < 6;
 }
 
+function credentialHit(tool, field, line, subrule, label) {
+  return {
+    rule: 'M2', subrule, severity: 'block', field, line, excerpt: R, matched: R,
+    message: `${tool}: [M2 未脱敏凭据拦截] ${field} 第 ${line} 行检测到${label}「${R}」。` +
+      '请移除敏感内容，先用 codex_secret_stash 暂存用户提供的凭据，再用 secret_refs 传 secret_id 或 pass:// 引用。' +
+      '禁止让执行端翻查 DSH 会话日志提取凭据。',
+  };
+}
+
+// 路径和取值要求可分写在任务、验收条件或续接答复中。只认同一分句里的取值动作和凭据名。
+function scanSessionCredentials(fields, toolName) {
+  if (!fields.some(([, text]) => SESSION_LOG.test(fold(text)))) return [];
+  for (const [field, text] of fields) {
+    const lines = fold(text).split(/\r\n?|\n/);
+    for (const [i, line] of lines.entries()) {
+      for (const part of line.split(/[。!?;,]+/)) {
+        const clause = stripNegatedClauses(part);
+        if (!SESSION_LOG.test(clause) && /(?:从|通过|使用)\s*(?:注入的)?(?:环境变量|secret_refs|pass:\/\/)/iu.test(clause)) continue;
+        if (SESSION_CREDENTIAL.test(clause) && SESSION_EXTRACT.test(clause)) {
+          return [credentialHit(toolName, field, i + 1, 'M2a-session-credential', '从 DSH 会话日志提取凭据的要求')];
+        }
+      }
+    }
+  }
+  return [];
+}
+
 function scanM2CredentialsAndPathsOnField(field, rawText, context, toolName, { checkPaths = true } = {}) {
   const hits = [];
   if (typeof rawText !== 'string' || !rawText) return hits;
@@ -696,62 +728,19 @@ function scanM2CredentialsAndPathsOnField(field, rawText, context, toolName, { c
     ? context.redactLiterals.filter((item) => typeof item === 'string' && item.trim().length > 0 && item.length <= 120)
     : [];
 
-  // M2a-1: 私钥头（含代码块与内联引用段均必须拦）
-  M2_PRIVATE_KEY.lastIndex = 0;
-  for (let m; (m = M2_PRIVATE_KEY.exec(normalized)) !== null;) {
-    const lineNo = lineNumberAt(lineStarts, m.index);
-    const excerpt = clipExcerpt(rawLines[lineNo - 1]);
-    hits.push({
-      rule: 'M2',
-      subrule: 'M2a-private-key',
-      severity: 'block',
-      field,
-      line: lineNo,
-      excerpt,
-      matched: m[0],
-      message:
-        `${toolName}: [M2 未脱敏凭据拦截] ${field} 第 ${lineNo} 行检测到明文私钥头「${m[0]}」，请移除凭据或脱敏为 <REDACTED>；未启动执行端。`,
-    });
+  const blockCredential = (subrule, index, label) => {
+    hits.push(credentialHit(toolName, field, lineNumberAt(lineStarts, index), subrule, label));
+  };
+  // 围栏和内联引用也扫描。命中对象只带位置，不留原文。
+  for (const m of normalized.matchAll(M2_PRIVATE_KEY)) {
+    blockCredential('M2a-private-key', m.index, '明文私钥头');
   }
-
-  // M2a-2: 高置信度 API / 云凭据 Token
-  M2_SECRET_TOKEN.lastIndex = 0;
-  for (let m; (m = M2_SECRET_TOKEN.exec(normalized)) !== null;) {
-    if (isLikelyFakeToken(m[0])) continue;
-    const lineNo = lineNumberAt(lineStarts, m.index);
-    const excerpt = clipExcerpt(rawLines[lineNo - 1]);
-    const preview = `${m[0].slice(0, 10)}...`;
-    hits.push({
-      rule: 'M2',
-      subrule: 'M2a-secret-token',
-      severity: 'block',
-      field,
-      line: lineNo,
-      excerpt,
-      matched: m[0],
-      message:
-        `${toolName}: [M2 未脱敏凭据拦截] ${field} 第 ${lineNo} 行检测到高置信度密钥/令牌「${preview}」，请移除或脱敏为 <REDACTED>；未启动执行端。`,
-    });
+  for (const m of normalized.matchAll(M2_SECRET_TOKEN)) {
+    if (!isLikelyFakeToken(m[0])) blockCredential('M2a-secret-token', m.index, '高置信度密钥/令牌');
   }
-
-  // M2a-3: 自定义敏感主机名/别名列表
   for (const literal of redactLiterals) {
-    let idx = normalized.indexOf(literal);
-    while (idx !== -1) {
-      const lineNo = lineNumberAt(lineStarts, idx);
-      const excerpt = clipExcerpt(rawLines[lineNo - 1]);
-      hits.push({
-        rule: 'M2',
-        subrule: 'M2a-redact-literal',
-        severity: 'block',
-        field,
-        line: lineNo,
-        excerpt,
-        matched: literal,
-        message:
-          `${toolName}: [M2 未脱敏标识拦截] ${field} 第 ${lineNo} 行检测到配置脱敏词「${literal}」，请脱敏为 <HOST> 或 <REDACTED>；未启动执行端。`,
-      });
-      idx = normalized.indexOf(literal, idx + literal.length);
+    for (let idx = normalized.indexOf(literal); idx !== -1; idx = normalized.indexOf(literal, idx + literal.length)) {
+      blockCredential('M2a-redact-literal', idx, '配置脱敏词');
     }
   }
 
@@ -789,6 +778,8 @@ function scanM2CredentialsAndPathsOnField(field, rawText, context, toolName, { c
     M2_BARE_HOME_PATH.lastIndex = 0;
     for (let m; (m = M2_BARE_HOME_PATH.exec(normalized)) !== null;) {
       const pos = m.index;
+      // DSH 的 data/home/sessions 不是 Linux 个人主目录。
+      if (/\bdata$/i.test(normalized.slice(Math.max(0, pos - 5), pos)) && /^\/home\/(?:sessions|storages\/session_\w+)\b/i.test(m[0])) continue;
       if (coveredSpans.some(([s, e]) => pos >= s && pos < e)) continue;
       checkCandidatePath(m[0], pos);
     }
@@ -1056,6 +1047,13 @@ function scanM4SoftWarningsOnField(field, rawText) {
 }
 
 function finalizeLintResult(hits, context = {}) {
+  // 同字段的路径或其它规则也可能截到密钥的一部分。
+  const sensitiveFields = new Set(hits.filter(hit => CREDENTIAL_SUBRULES.has(hit.subrule)).map(hit => hit.field));
+  for (const hit of hits) {
+    if (!sensitiveFields.has(hit.field) || CREDENTIAL_SUBRULES.has(hit.subrule)) continue;
+    hit.excerpt = hit.matched = R;
+    hit.message = `[${hit.rule}] ${hit.field} 第 ${hit.line} 行含敏感内容，已遮挡为 ${R}。`;
+  }
   const blocks = hits.filter((h) => h.severity === 'block');
   const warnings = hits.filter((h) => h.severity === 'warn');
   let message = blocks.map((b) => b.message).join('\n');
@@ -1091,7 +1089,7 @@ export function normalizedTaskIdentity(text) {
  * 主入口：收任务书文本（或含 task/acceptance/rerun_after_change 的参数对象）与上下文，执行 M1–M4 检查。
  */
 export function lintTaskBrief(input, context = {}) {
-  if (context?.taskBriefGuard === 'off' || Boolean(context?.verificationOf ?? input?.verificationOf)) {
+  if (context?.taskBriefGuard === 'off' || Boolean(context?.verificationOf)) {
     return finalizeLintResult([], context);
   }
   if (Boolean(context?.continuation)) {
@@ -1124,28 +1122,19 @@ export function lintTaskBrief(input, context = {}) {
   const hits = [];
 
   // M2（未脱敏标识、裸载荷字面量、空模板槽位）
-  hits.push(...scanM2CredentialsAndPathsOnField('task', task, context, toolName));
-  hits.push(...scanM2ProsePayloadsAndSlotsOnField('task', task, toolName));
-  for (let i = 0; i < acceptance.length; i++) {
-    if (typeof acceptance[i] !== 'string') continue;
-    const field = `acceptance[${i}]`;
-    hits.push(...scanM2CredentialsAndPathsOnField(field, acceptance[i], context, toolName));
-    hits.push(...scanM2ProsePayloadsAndSlotsOnField(field, acceptance[i], toolName));
+  const fields = [['task', task]];
+  for (const [i, item] of acceptance.entries()) {
+    if (typeof item === 'string') fields.push([`acceptance[${i}]`, item]);
   }
-  if (rerunAfterChange) {
-    hits.push(...scanM2CredentialsAndPathsOnField('rerun_after_change', rerunAfterChange, context, toolName));
-    hits.push(...scanM2ProsePayloadsAndSlotsOnField('rerun_after_change', rerunAfterChange, toolName));
+  if (rerunAfterChange) fields.push(['rerun_after_change', rerunAfterChange]);
+  hits.push(...scanSessionCredentials(fields, toolName));
+  for (const [field, text] of fields) {
+    hits.push(...scanM2CredentialsAndPathsOnField(field, text, context, toolName));
+    hits.push(...scanM2ProsePayloadsAndSlotsOnField(field, text, toolName));
   }
 
   // M1（显式目的交代与结果导向祈使短语）
-  hits.push(...scanM1OnField('task', task, toolName));
-  for (let i = 0; i < acceptance.length; i++) {
-    if (typeof acceptance[i] !== 'string') continue;
-    hits.push(...scanM1OnField(`acceptance[${i}]`, acceptance[i], toolName));
-  }
-  if (rerunAfterChange) {
-    hits.push(...scanM1OnField('rerun_after_change', rerunAfterChange, toolName));
-  }
+  for (const [field, text] of fields) hits.push(...scanM1OnField(field, text, toolName));
 
   // M3（仅全新独立会话检查悬空指代与拆块结构）
   if (!isResumedOrFresh) {
@@ -1188,7 +1177,7 @@ export function lintContinuationDelta(args = {}, context = {}) {
     fields.push(['rerun_after_change', args.rerun_after_change]);
   }
 
-  const hits = [];
+  const hits = scanSessionCredentials(fields, toolName);
   for (const [field, text] of fields) {
     hits.push(...scanM2CredentialsAndPathsOnField(field, text, context, toolName));
     hits.push(...scanM2ProsePayloadsAndSlotsOnField(field, text, toolName));
@@ -1219,6 +1208,7 @@ export function lintGeminiWrite(args = {}, sources = [], context = {}) {
 
   const prompt = typeof args?.prompt === 'string' ? args.prompt : '';
   if (prompt) {
+    hits.push(...scanSessionCredentials([['prompt', prompt]], toolName));
     hits.push(...scanM2CredentialsAndPathsOnField('prompt', prompt, context, toolName));
     hits.push(...scanM2ProsePayloadsAndSlotsOnField('prompt', prompt, toolName));
     hits.push(...scanM1OnField('prompt', prompt, toolName));

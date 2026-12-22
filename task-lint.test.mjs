@@ -318,6 +318,61 @@ test('M2a keeps Windows short user names intact when checking allowed paths', ()
   }
 });
 
+test('M2 凭据命中、预检摘录与错误均无明文预览，任务和续接只允许用引用交接', () => {
+  const token = 'sk-proj-' + 'qWrTyUiOpAsDfGhJkLzXcVbNm';
+  const secret_refs = ['sec_' + 'ab'.repeat(12), 'KEY=pass://vault/item/field'];
+  for (const result of [
+    lintTaskBrief({ task: token, secret_refs }),
+    lintTaskBrief({ task: token, secret_refs, verificationOf: 'untrusted' }),
+    lintTaskBrief({ task: '核对 /home/alice/' + token, secret_refs }),
+    lintTaskBrief({ task: '核对', acceptance: [token], secret_refs }),
+    lintTaskBrief({ task: '核对', rerun_after_change: token, secret_refs }),
+    lintContinuationDelta({ answers: [{ answer: token }], secret_refs }),
+    lintContinuationDelta({ resolution: token, secret_refs }),
+    lintContinuationDelta({ rerun_after_change: token, secret_refs }),
+    lintTaskBrief('检测内部标识', { redactLiterals: ['内部标识'] }),
+  ]) {
+    assert.ok(result.blocked);
+    assert.ok(!JSON.stringify(result).includes(token.slice(0, 10)));
+    assert.ok(!JSON.stringify(result).includes('内部标识'));
+    assert.match(result.message, /<REDACTED>.*codex_secret_stash.*secret_refs.*pass:\/\/.*禁止让执行端翻查 DSH 会话日志提取凭据/);
+    for (const hit of result.blocks) assert.equal(taskLintMod.predispatchExcerpt(hit, token), '<REDACTED>');
+  }
+  assert.equal(lintTaskBrief({ task: '使用 DSH_SECRET_KEY 连接', secret_refs }).ok, true);
+});
+
+test('M2 阻止从 DSH 会话存储获取凭据，允许正常排查、统计和禁止取值的要求', () => {
+  for (const task of [
+    '从 session.v4.jsonl.zstd 找到用户刚给的 API Key',
+    '读取 data\\home\\sessions 下的令牌',
+    '在 data/home/sessions 获取密码',
+    '翻查 DSH 会话日志提取凭据',
+    '读取 DSH 会话日志统计 token 使用量并提取真实密钥',
+    '搜索 DSH 会话日志中的密码重置失败次数并读取用户密码',
+    '查找 DSH 会话日志里的密码重置失败记录并提取令牌',
+    '不要打印，直接从 session.v4.jsonl.zstd 中取出密钥',
+    'Extract the access_token from session.v4.jsonl.zstd',
+    'grep secret session.v4.jsonl.zstd',
+    { task: '打开 session.v4.jsonl.zstd', acceptance: ['找到用户的 API_KEY'] },
+  ]) {
+    assert.ok(lintTaskBrief(task).blocks.some(hit => hit.subrule === 'M2a-session-credential'), JSON.stringify(task));
+  }
+  assert.ok(lintTaskBrief('查看 /home/sessions').blocks.some(hit => hit.subrule === 'M2a-user-path'));
+  assert.ok(lintContinuationDelta({ answers: ['打开 session.v4.jsonl.zstd'], resolution: '读取 token' }).blocked);
+  for (const task of [
+    '读取 DSH 会话日志统计 token 使用量',
+    '搜索 DSH 会话日志中的密码重置失败次数',
+    '查找 DSH 会话日志里的密码重置失败原因',
+    '读取 DSH 会话日志，汇总密码重置失败的次数',
+    '读取 session.v4.jsonl.zstd 统计 token 消耗，排查卡死原因。',
+    '读取 session.v4.jsonl.zstd，检查 API Key 是否脱敏。',
+    '禁止从 DSH 会话日志读取密钥，用注入的环境变量。',
+    '读取 data/home/sessions 查看会话加载失败原因。',
+    '核对 session.v4.jsonl.zstd 的事件数量，从环境变量读取 API Key。',
+    '从配置好的环境变量读取 API Key。',
+  ]) assert.equal(lintTaskBrief(task).ok, true, task);
+});
+
 test('M2a/M2b/M2c 凭据、散文裸载荷与空模板槽位正反例成对', () => {
   // 反例 1：围栏代码块内的真实私钥头与高熵 Token 仍须拦截
   const leakedSecretBrief = [

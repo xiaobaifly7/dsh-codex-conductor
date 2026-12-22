@@ -91,7 +91,15 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
 
 const rootsOverlap = (a, b) => Boolean(a && b) && (under(a, b) || under(b, a));
 
-// 计算写入单的写锁根与宽根（等于 cwd 或其上级目录）。
+// 公共临时/系统根目录：多个不相关并行写单若笼统把裸 `/tmp` 等写进 scope，会在主机写锁上沦为全局互斥串行。
+const SHARED_SYSTEM_BROAD_ROOTS = new Set([
+  '/tmp', '/var/tmp', '/private/tmp',
+  '/etc', '/etc/systemd', '/etc/systemd/system',
+  '/var', '/var/backups', '/opt',
+  'c:/windows/temp',
+]);
+
+// 计算写入单的写锁根与宽根（等于 cwd 或其上级目录，或裸公共临时/系统根目录）。
 // 复用 writeLockRoots 的路径规范化与逻辑映射；workspace-write 无 per-job worktree（或 worktree_lock_all）时
 // writeLockRoots 会固定锁整个 cwd，此时仅当未写 scope 或显式在 scope/writable_roots 写了宽路径才算宽根。
 function broadWriteLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
@@ -103,12 +111,13 @@ function broadWriteLockRoots(cwd, sandbox, scope, writableRoots, routing = null)
   const hasLockBase = Boolean(routing?.worktree_path && routing?.worktree_lock_base);
   const declaredImplicitCwd = rawScope.length > 0 &&
     ((sandbox === 'workspace-write' && !hasLockBase) || routing?.worktree_lock_all === true);
+  const isSharedBroad = r => Boolean(r) && SHARED_SYSTEM_BROAD_ROOTS.has(r.toLowerCase());
   let broadRoots;
   if (declaredImplicitCwd) {
     const declared = [...rawScope, ...rawWritable].map(p => logicalLockPath(taskScopePath(cwd, p), routing));
-    broadRoots = roots.filter(r => r && under(cwdRoot, r) && declared.some(d => d && under(cwdRoot, d) && under(d, r)));
+    broadRoots = roots.filter(r => r && (isSharedBroad(r) || (under(cwdRoot, r) && declared.some(d => d && under(cwdRoot, d) && under(d, r)))));
   } else {
-    broadRoots = roots.filter(r => r && under(cwdRoot, r));
+    broadRoots = roots.filter(r => r && (isSharedBroad(r) || under(cwdRoot, r)));
   }
   return { roots, broadRoots };
 }

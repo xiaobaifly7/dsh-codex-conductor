@@ -492,6 +492,13 @@ class AdapterTests(unittest.TestCase):
                     self.assertEqual(failed["error"]["quota_kind"],
                                      "provider_permanent" if delay == "301s" else "transient")
 
+    def test_exhausted_quota_code_survives_a_generic_provider_message(self):
+        problem = {"code": 429, "message": "Resource exhausted", "details": [
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "domain": "cloudcode-pa.googleapis.com",
+             "reason": "QUOTA_EXHAUSTED"}]}
+        failed = list(agy_runner.EventAdapter().events({"event": "error", "error": problem}))[-1]
+        self.assertEqual(failed["error"]["code"], "quota_exhausted")
+
     def test_invalid_retry_info_does_not_publish_a_delay(self):
         for delay in (None, "invalid", "-1s", {"seconds": 2}):
             with self.subTest(delay=delay):
@@ -850,6 +857,93 @@ class AdapterTests(unittest.TestCase):
 
 class WindowsCancelTests(unittest.TestCase):
     JOB = "a" * 32
+
+    def test_private_launch_transfers_values_only_in_supervisor_stdin(self):
+        values = {"DSH_SECRET_EXAMPLE": "fake-value-例"}
+        script = (
+            "import base64,json,os,sys\n"
+            "spec = json.loads(sys.stdin.readline())\n"
+            "value = spec['secrets']['DSH_SECRET_EXAMPLE']\n"
+            "assert 'DSH_SECRET_EXAMPLE' not in os.environ\n"
+            "assert value.encode() not in base64.b64decode(spec['prompt'])\n"
+            "assert value not in spec['arguments']\n"
+            "print('AGY_JOB_READY', flush=True)\n"
+            "assert sys.stdin.readline().strip() == 'GO'\n"
+            "print('ready')\n")
+        with tempfile.TemporaryDirectory() as folder:
+            command, env = agy_runner.build_command(
+                args(r"C:\work", agy_command=r"C:\fake.exe", _secret_env=values), folder, None)
+            self.assertNotIn(values["DSH_SECRET_EXAMPLE"], " ".join(command))
+            with mock.patch.dict(os.environ, {**env, **values}), \
+                    mock.patch.object(agy_runner, "_powershell", return_value=[sys.executable, "-c", script]):
+                child, finished = agy_runner._windows_launch(Path(folder), self.JOB, ".", "agy.exe", [], b"prompt")
+                with child.stdout, child.stderr:
+                    output = child.stdout.read()
+                    err = child.stderr.read()
+                finished.set()
+                self.assertEqual(child.wait(timeout=10), 0, err)
+                self.assertEqual(output.strip(), b"ready")
+
+    @unittest.skipUnless(Path(agy_runner._powershell()[0]).is_file(), "Windows PowerShell and NTFS ACLs")
+    def test_windows_supervisor_injects_private_files_and_cleanup_removes_them(self):
+        values = {"DSH_SECRET_EXAMPLE": "synthetic-中文 + /=\"\nlast line"}
+        script = r"""
+            $ErrorActionPreference = 'Stop'
+            $file = $env:DSH_SECRET_FILE_EXAMPLE
+            $dir = $env:DSH_SECRET_DIR
+            $value = $env:DSH_SECRET_EXAMPLE
+            $stream = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
+            $prompt = (ConvertFrom-Json ($stream.ReadLine())).message.content
+            if (!$value -or [IO.File]::ReadAllText($file) -cne $value) {exit 11}
+            if (!$prompt.Contains($file) -or $prompt.Contains($value)) {exit 12}
+            if ([Environment]::CommandLine.Contains($value)) {exit 13}
+            if (!(Get-Item $file).IsReadOnly) {exit 14}
+            $acl = [IO.Directory]::GetAccessControl($dir)
+            $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+            if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $user) {exit 15}
+            [Console]::WriteLine('private')
+        """
+        # Windows hard links require the fixture to share the supervisor's secret volume.
+        local_temp = Path(os.environ["LOCALAPPDATA"]) / "Temp" if os.name == "nt" else None
+        with tempfile.TemporaryDirectory(dir=local_temp) as folder:
+            job = Path(folder).name
+            if os.name == "nt":
+                local = Path(os.environ["LOCALAPPDATA"])
+                cwd = folder
+            else:
+                location = subprocess.check_output([agy_runner._powershell()[0], "-NoProfile", "-Command",
+                    "[Environment]::GetFolderPath('LocalApplicationData')"], timeout=10).decode().strip()
+                local = Path(subprocess.check_output(["wslpath", location], text=True).strip())
+                cwd = location
+            root = local / "Temp" / "dsh-conductor-secrets" / job
+            prompt = json.dumps({"message": {"content": "run"}}).encode()
+            try:
+                with mock.patch.dict(os.environ, {**values, "DSH_AGY_SECRET_NAMES": "DSH_SECRET_EXAMPLE"}):
+                    child, finished = agy_runner._windows_launch(
+                        Path(folder), agy_runner.uuid.uuid4().hex, cwd, agy_runner.POWERSHELL,
+                        ["-NoProfile", "-NonInteractive", "-Command", script], prompt)
+                    with child.stdout, child.stderr:
+                        code = child.wait(timeout=15)
+                        finished.set()
+                        self.assertEqual(code, 0, child.stderr.read())
+                        self.assertEqual(child.stdout.read().strip(), b"private")
+                self.assertEqual((root / "DSH_SECRET_EXAMPLE").read_bytes(), values["DSH_SECRET_EXAMPLE"].encode())
+                if os.name == "nt":
+                    # A replacement hard link must never cause cleanup to overwrite the other path.
+                    original = Path(folder) / "unrelated"
+                    original.write_bytes(b"keep")
+                    link = root / "DSH_SECRET_LINK"
+                    os.link(original, link)
+                    try:
+                        with self.assertRaises(OSError):
+                            agy_runner.cleanup_secrets(job)
+                        self.assertEqual(original.read_bytes(), b"keep")
+                    finally:
+                        link.unlink(missing_ok=True)
+            finally:
+                agy_runner.cleanup_secrets(job)
+            self.assertFalse(root.exists())
 
     def records(self, run_dir, go):
         (Path(run_dir) / agy_runner.JOB_RECORD).write_text(self.JOB)

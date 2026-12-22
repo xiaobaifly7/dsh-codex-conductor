@@ -7,6 +7,7 @@ import { realpathSync, lstatSync, mkdirSync, renameSync, rmSync, unwatchFile, wa
 import { homedir } from 'node:os';
 
 const reloadQuery = new URL(import.meta.url).search;
+const { rejectSecretText } = await import(new URL(`./secret-stash.mjs${reloadQuery}`, import.meta.url));
 const { bundledAgentsMd, nativeDefaults, DEFAULTS } = await import(new URL(`./settings.mjs${reloadQuery}`, import.meta.url));
 const { wslPath } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { QUERY_TIMEOUT_MS, queryWithTimeout, REPEAT_FAILURE_DEFAULTS } = await import(new URL(`./runtime.mjs${reloadQuery}`, import.meta.url));
@@ -332,7 +333,7 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
       if (timeout > MAX_TASK_TIMEOUT_SECONDS) throw new Error(`timeout_seconds: 当前配置已超过 ${MAX_TASK_TIMEOUT_SECONDS} 秒，不能调小现有执行上限`);
     }
     const argv = ['start', '--cwd', cwd];
-    const engine = runEngine(args, cfg, Boolean(context?.verification_of));
+    const engine = runEngine(args, cfg, Boolean(context?.verification_of), context?.routing);
     const repeat = cfg.repeatFailureGuard ?? REPEAT_FAILURE_DEFAULTS;
     argv.push('--repeat-guard', repeat.enabled ? 'on' : 'off', '--repeat-min-seconds', String(repeat.minSeconds),
       '--repeat-failures', String(repeat.failures), '--repeat-window-hours', String(repeat.windowHours));
@@ -354,7 +355,9 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
         argv.push('--model-ab', JSON.stringify([cfg.modelAB.models, cfg.modelAB.share]));
       } else if (model) argv.push('--model', model);
       if (serviceTier) argv.push('--service-tier', serviceTier);
-      if (cfg.geminiFallback !== false && cfg.gemini?.command && context?.owner) argv.push('--gemini-fallback-check');
+      if (!args.secret_refs?.length && cfg.geminiFallback !== false && cfg.gemini?.command && context?.owner) {
+        argv.push('--gemini-fallback-check');
+      }
     }
     if (timeout != null) argv.push('--timeout', String(timeout));
     for (const [key, flag] of [['idleTimeoutSeconds', '--idle-timeout'], ['retries', '--retries'],
@@ -374,11 +377,23 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     // runner 在截取前 300 条改动之前就过滤，改动数和超出 scope 的检查才准
     for (const pattern of cfg.ignoreChanges ?? []) argv.push('--ignore', pattern);
     const task = args.rerun_after_change ? `${args.task.trim()}\n\n## 规划端说明的变化\n${args.rerun_after_change.trim()}` : args.task;
-    const prompt = composePrompt(task, args.acceptance, args.scope, { hostAccess: hostAccess === true, write: args.write === true,
+    let prompt = composePrompt(task, args.acceptance, args.scope, { hostAccess: hostAccess === true, write: args.write === true,
       ignore: cfg.ignoreChanges ?? [], fixed: cfg.executorPromptFile ? plannerPrompt(cfg.executorPromptFile, { verification: Boolean(context?.verification_of) }) : '', mustVerify: args.must_verify,
       expectBlocked: args.expect_blocked, verification: Boolean(context?.verification_of), evidenceAvailable: engine !== 'gemini' || (hostAccess === true && args.write === true), engine });
+    let secrets;
+    if (args.secret_refs !== undefined && !(Array.isArray(args.secret_refs) && !args.secret_refs.length)) {
+      if (!context || !hooks?.resolveSecrets) throw new Error('secret_refs 需要当前会话的凭据解析器。');
+      if (cfg.runnerMode === 'native') throw new Error('secret_refs 需要使用 WSL runner。');
+      secrets = await hooks.resolveSecrets(hooks.secretSignal ?? signal);
+      (hooks.secretSignal ?? signal)?.throwIfAborted();
+      // Only caller-supplied values can repeat a credential. Generated flags and the bundled schema path
+      // can contain ordinary short strings (e.g. "run" in "--allow-rerun" or "runtime").
+      rejectSecretText([args, args.scope, args.cwd, args.model, args.resume, prompt, context], Object.values(secrets));
+      prompt += '\n\n凭据已注入环境变量 ' + Object.keys(secrets).join('、') +
+        ' 和 DSH_SECRET_DIR 下同名临时只读文件。仅通过变量或文件直接使用，严禁打印、回显、记入日志或提交到 git。';
+    }
     if (context !== undefined) argv.push('--context-json');
-    const stdin = context === undefined ? prompt : JSON.stringify({ prompt, context });
+    const stdin = context === undefined ? prompt : JSON.stringify({ prompt, context, secrets });
     hooks?.onStartAttempted?.();
     const launching = performance.now();
     try {
