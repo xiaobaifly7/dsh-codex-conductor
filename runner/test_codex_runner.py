@@ -15875,6 +15875,30 @@ class PerJobWorktreeTests(unittest.TestCase):
         self.assertEqual(list(self.runner.write_lock_roots(str(left), "danger-full-access", [], {"write": True},
                                                            ["kali:/etc/app.conf"]).values()), ["/kali:/etc/app.conf"])
 
+    def test_same_host_scopes_conflict_when_either_the_written_or_the_resolved_paths_overlap(self):
+        left, right, real = self.tmp / "left", self.tmp / "right", self.tmp / "usr"
+        for directory in (left, right, real / "lib" / "app"):
+            directory.mkdir(parents=True)
+        cases = [("case", "/mnt/d/Proj/a", "/mnt/d/proj/a")]
+        if not self.runner.IS_WIN:  # /... is never resolved by the native Windows runner
+            (self.tmp / "lib").symlink_to(real / "lib")
+            (self.tmp / "var").mkdir()
+            (self.tmp / "var" / "run").symlink_to("../usr/lib")
+            cases += [("root link", f"{self.tmp}/lib/app/a.service", f"{self.tmp}/usr/lib/app/a.service"),
+                      ("nested link", f"{self.tmp}/var/run/app/x", f"{self.tmp}/usr/lib/app/x"),
+                      ("written parent of a link", f"{self.tmp}/var", f"{self.tmp}/var/run/app/x")]
+        for name, held, wanted in cases:
+            for first, second, blocked in ((f"kali:{held}", f"kali:{wanted}", True), (f"kali:{wanted}", f"kali:{held}", True),
+                                           (f"kali:{held}", f"vps:{wanted}", False)):
+                with self.subTest(name=name, held=first, wanted=second):
+                    holder = self._make_job("holder", cwd=left, scope=[first], pid=os.getpid())
+                    waiter = self._make_job("waiter", cwd=right, scope=[second])
+                    roots = self.runner.write_lock_roots(str(right), "danger-full-access", [], {"write": True}, [second])
+                    waits = self.runner.earlier_writer_waiting(waiter, roots)
+                    shutil.rmtree(holder)
+                    shutil.rmtree(waiter)
+                    self.assertEqual(waits, blocked)
+
     def test_scope_host_prefix_does_not_make_reported_remote_paths_out_of_scope(self):
         cwd = self.tmp / "work"
         cwd.mkdir()

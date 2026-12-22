@@ -126,7 +126,7 @@ const {
 const {
   autoVerifyRiskSkipReason, riskTierSampled, jobOutOfScope, hasDeletedFiles, isBulkRewriteJob, isHighRiskJob,
   outOfScope, hasAnyChangedFiles, widensOverlappingScope, currentRawFs, writeLockRoots, broadWriteLockRoots,
-  rootsOverlap, currentRawFsp, rawExistsSync, rawRealpathSync, rawLstatSync, rawReadFileSync,
+  rootsOverlap, lockUnder, withLockHost, jobLockScope, currentRawFsp, rawExistsSync, rawRealpathSync, rawLstatSync, rawReadFileSync,
   RISK_TIER_MAX_LOW_RISK_FILES, RISK_TIER_MAX_LOW_RISK_DIFF_BYTES,
 } = await import(new URL(`./job-scope.mjs${reloadQuery}`, import.meta.url));
 const {
@@ -6057,8 +6057,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const hostAccess = args.host_access ?? (cfg.defaultHostAccess === true);
       const roots = writeLockRoots(cwd, hostAccess ? 'danger-full-access' : 'workspace-write', args.scope, args.writable_roots, routing);
       const ahead = (Array.isArray(page?.jobs) ? page.jobs : []).filter(job => job.job_id !== started.job_id && job.context?.write === true &&
-        writeLockRoots(job.cwd ?? cwd, job.sandbox, job.scope_paths ?? job.scope, job.task_options?.writable_roots, job.context?.routing ?? job.context)
-          .some(r => roots.some(m => under(r, m) || under(m, r))));
+        writeLockRoots(job.cwd ?? cwd, job.sandbox, jobLockScope(job), job.task_options?.writable_roots, job.context?.routing ?? job.context)
+          .some(r => roots.some(m => rootsOverlap(r, m))));
       const mine = ahead.filter(job => owns(exec?.agent?.id, job.context?.owner)).map(job => job.job_id);
       if (ahead.length) queueLine = `有 ${ahead.length} 单写入范围与这一单重叠的写任务在跑或排队${mine.length ? `（本会话的：${mine.join('、')}）` : ''}，` +
         '写锁让这一单排在它们后面串行执行。重叠的改动合并进一单，或等前一单结束再派；要并行就把各单 scope 分到互不重叠的路径。';
@@ -6172,7 +6172,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           (cfg.defaultHostAccess === true ? '当前默认 true，新任务和 resume 都可省略；false 为本次任务恢复沙箱。' : '只在任务需要时传。') } } : {}),
         scope: { type: 'array', items: { type: 'string' }, description: '允许改动的文件或目录（相对任务目录或绝对路径）。覆盖获准的启动必写路径、临时脚本、备份和复制目的地等全部写入目标。必需写入超出授权时，先澄清再派单。' +
           '不展开通配符；动态命名的备份须在派活前确定具体文件名并列入 scope。' +
-          '写到其他机器上的路径写成 主机别名:/绝对路径（如 kali:/etc/nftables.conf），不同主机的同名路径在写锁上不互等；同一台机器始终用同一个别名，不写主机的路径与任何主机的同名路径仍互等。' +
+          '写到其他机器上的路径写成 主机别名:/绝对路径（如 kali:/etc/nftables.conf），不同主机的同名路径在写锁上不互等；同一台机器始终用同一个别名，远程路径写真实路径，不写软链接，不写主机的路径与任何主机的同名路径仍互等。' +
           '它不增加沙箱写权限；给了就写进约束，完成后在 out_of_scope 里列出范围外的改动。' },
         writable_roots: { type: 'array', items: { type: 'string' }, description: '本次任务在 cwd 以外需要写入的已有目录（Windows 路径或 /mnt/...）；需要 write=true。' +
           'workspace-write 沙箱会额外允许写入这些目录，scope 仍须列出所有允许修改的目标。仅对本次调用生效；host_access=true 时已无沙箱，不需要此参数。' },
@@ -6616,12 +6616,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const itemCwd = value.cwd ?? taskCwd(item, sessionCwd(exec), cfg.workspaces);
           const hostAccess = item.host_access ?? (cfg.defaultHostAccess === true);
           const sandbox = value.sandbox ?? (hostAccess ? 'danger-full-access' : 'workspace-write');
-          const scope = value.scope_paths ?? value.scope ?? item.scope;
+          const scope = jobLockScope(value, value.scope ?? item.scope);
           const writableRoots = value.task_options?.writable_roots ?? item.writable_roots;
           const routing = value.context?.routing ?? value.context;
           const roots = itemCwd ? writeLockRoots(itemCwd, sandbox, scope, writableRoots, routing) : [];
           const batchAhead = roots.length
-            ? dispatchedWriters.filter(prev => prev.roots.some(r => roots.some(m => under(r, m) || under(m, r))))
+            ? dispatchedWriters.filter(prev => rootListsOverlap(prev.roots, roots))
             : [];
           const receiptText = value.rendered ?? value.next ?? '';
           const externalQueued = typeof receiptText === 'string' && receiptText.includes('写锁让这一单排在它们后面串行执行');
@@ -6786,7 +6786,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (rj?.context?.write !== true) continue;
       const rCwd = rj.cwd;
       const rSandbox = rj.sandbox ?? 'workspace-write';
-      const rScope = rj.scope_paths ?? rj.scope;
+      const rScope = jobLockScope(rj);
       const rWritable = rj.task_options?.writable_roots;
       const rRouting = rj.context?.routing ?? rj.context;
       const roots = rCwd ? writeLockRoots(rCwd, rSandbox, rScope, rWritable, rRouting) : [];
@@ -6802,7 +6802,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return itemCwd ? writeLockRoots(itemCwd, sandbox, node.spec.scope, node.spec.writable_roots, null) : [];
   }
   function rootListsOverlap(a, b) {
-    return a.length > 0 && b.length > 0 && a.some(r => b.some(m => under(r, m) || under(m, r)));
+    return a.length > 0 && b.length > 0 && a.some(r => b.some(m => rootsOverlap(r, m)));
   }
 
   const dagTickQueues = new Map();
@@ -7828,21 +7828,21 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     for (const a of rootsA) {
       if (!a) continue;
       for (const b of rootsB) {
-        if (!b || a === b) continue;
-        if (under(b, a)) return { parent: a, child: b };
-        if (under(a, b)) return { parent: b, child: a };
+        if (!b || (lockUnder(a, b) && lockUnder(b, a))) continue;
+        if (lockUnder(b, a)) return { parent: a, child: b };
+        if (lockUnder(a, b)) return { parent: b, child: a };
       }
     }
     return null;
   }
 
   function declaredScopeRoots(baseCwd, scopeList, writableList, routing = null) {
-    const raw = [...(scopeList ?? []), ...(writableList ?? [])].filter(p => typeof p === 'string' && p.trim());
-    if (!raw.length) return [];
-    return [...new Set(raw.map(p => {
+    const usable = list => (list ?? []).filter(p => typeof p === 'string' && p.trim());
+    const root = p => {
       const abs = taskScopePath(baseCwd, p);
       return routing ? normPath(toLogicalPath(abs, { cwd: baseCwd, context: { routing } })) : normPath(abs);
-    }).filter(Boolean))];
+    };
+    return [...new Set([...usable(scopeList).map(p => withLockHost(p, root(p))), ...usable(writableList).map(root)].filter(Boolean))];
   }
 
   // 写单宽根/父子目录守卫（a）：新写单含宽根，或与本会话（含 aliases 交接链）在跑/排队（含 lock_wait）写单存在严格父子目录包含时拒派。
@@ -7872,7 +7872,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const jobRoots = writeLockRoots(
         job.cwd ?? cwd,
         job.sandbox ?? 'workspace-write',
-        job.scope_paths ?? job.scope,
+        jobLockScope(job),
         job.task_options?.writable_roots ?? job.writable_roots,
         job.context?.routing ?? job.context,
       );
@@ -7884,7 +7884,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (myDeclared.length) {
         const jobDeclared = declaredScopeRoots(
           job.cwd ?? cwd,
-          job.scope_paths ?? job.scope,
+          jobLockScope(job),
           job.task_options?.writable_roots ?? job.writable_roots,
           job.context?.routing ?? job.context,
         );

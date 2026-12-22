@@ -269,8 +269,9 @@ function overlapsTracked(rel, tracked) {
 }
 
 // scope 里 [用户@]主机:/绝对路径 的主机只给 runner 的写锁区分机器，其余检查按裸路径处理；与 runner 的 _REMOTE_PREFIX_RE 同口径。
-export const stripRemoteHost = p => typeof p === 'string'
-  ? p.replace(/^\s*[A-Za-z0-9][A-Za-z0-9._@-]{1,63}(?::[A-Za-z0-9][A-Za-z0-9._@-]{1,63})?:(?=\/(?!\/))/, '') : p;
+const REMOTE_HOST = /^\s*([A-Za-z0-9][A-Za-z0-9._@-]{1,63}(?::[A-Za-z0-9][A-Za-z0-9._@-]{1,63})?):(?=\/(?!\/))/;
+export const stripRemoteHost = p => typeof p === 'string' ? p.replace(REMOTE_HOST, '') : p;
+export const remoteHost = p => REMOTE_HOST.exec(p)?.[1].split(/[:@]/).at(-1).toLowerCase();
 
 export function resolveJobScope(repo, { scope, worktreePath, convPath, cwd, extraRoots = [] }) {
   const roots = [worktreePath, convPath, repo, ...extraRoots]

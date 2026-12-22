@@ -1013,13 +1013,9 @@ def _lock_identity(root):
 
 def _lock_overlap(a, b):
     """Two named hosts never share a path. An unnamed path may be on any host, so it still conflicts with all of them."""
-    if a[0] and b[0]:
-        if a[0] != b[0]:
-            return False
-        first, second = a[1], b[1]
-    else:
-        first, second = a[2], b[2]
-    return first.is_relative_to(second) or second.is_relative_to(first)
+    if a[0] and b[0] and a[0] != b[0]:
+        return False
+    return any(x.is_relative_to(y) or y.is_relative_to(x) for x, y in zip(a[1:], b[1:]))
 
 
 def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):

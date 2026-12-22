@@ -656,3 +656,41 @@ test('same session bare shared system/temp roots (/tmp, /etc/systemd/system) are
   assert.equal(h2.starts.length, 2);
 });
 
+// runner 回报的 scope_paths 不带主机，scope 保留原样。
+function runningHostJob(id, scope) {
+  return { job_id: id, status: 'running', execution_status: 'running', phase: 'codex_running', cwd: '/mnt/e/obsidian/study',
+    sandbox: 'danger-full-access', context: { owner: 'session-hosts', task: '更新远端配置', write: true },
+    scope: [scope], scope_paths: [scope.replace(/^[a-z]+:(?=\/)/, '')], task_options: {} };
+}
+const hostJob = scope => ({ task: `更新远端服务配置 ${scope}`, acceptance, write: true, cwd: '/mnt/e/obsidian/study', scope: [scope] });
+
+test('scope hosts: different hosts do not conflict in batch or single dispatch', async () => {
+  const exec = makeExec('session-hosts');
+  for (const [a, b] of [['kali:/opt/app', 'vps:/opt/app/conf'], ['kali:/etc', 'vps:/etc/x.conf'], ['kali:/tmp', 'vps:/tmp']]) {
+    const batch = makeHarness();
+    const ok = await batch.tools.codex_run_batch.execute({ jobs: [hostJob(a), hostJob(b)] }, exec);
+    assert.equal(ok.succeeded, 2, `${a} ${b}`);
+    assert.equal(ok.queued?.length ?? 0, 0, `${a} ${b}`);
+    const single = makeHarness({ initialJobs: [runningHostJob('JOB-HELD', a)] });
+    const started = await single.tools.codex_run.execute(hostJob(b), exec);
+    assert.equal(started.job_id, 'JOB-1', `${a} ${b}`);
+    assert.doesNotMatch(String(started.next ?? ''), /写锁让这一单排在它们后面/, `${a} ${b}`);
+  }
+});
+
+test('scope hosts: the same host or an unnamed host is still refused', async () => {
+  const exec = makeExec('session-hosts');
+  for (const [a, b] of [['kali:/opt/app', 'kali:/opt/app/conf'], ['kali:/opt/app', '/opt/app/conf'], ['/opt/app', 'vps:/opt/app/conf'],
+    ['kali:/etc', 'root@KALI:/etc/x.conf'], ['kali:/tmp', '/tmp']]) {
+    const batch = makeHarness();
+    await assert.rejects(batch.tools.codex_run_batch.execute({ jobs: [hostJob(a), hostJob(b)] }, exec), /写锁冲突/, `${a} ${b}`);
+    const single = makeHarness({ initialJobs: [runningHostJob('JOB-HELD', a)] });
+    await assert.rejects(single.tools.codex_run.execute(hostJob(b), exec), /JOB-HELD/, `${a} ${b}`);
+  }
+  // 完全同名不算父子目录：照旧派出，提示排在后面。
+  for (const b of ['kali:/opt/app', '/opt/app']) {
+    const h = makeHarness({ initialJobs: [runningHostJob('JOB-HELD', 'kali:/opt/app')] });
+    const started = await h.tools.codex_run.execute(hostJob(b), exec);
+    assert.match(String(started.next ?? ''), /写锁让这一单排在它们后面/, b);
+  }
+});

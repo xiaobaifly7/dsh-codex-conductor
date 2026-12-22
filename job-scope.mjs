@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 const reloadQuery = new URL(import.meta.url).search;
-const { getRawFs, rawFs, rawFsp, withinReal, relocate, resolveRealPath, findJunctionEscapes, within } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
+const { getRawFs, rawFs, rawFsp, withinReal, relocate, resolveRealPath, findJunctionEscapes, within, remoteHost } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { taskScopePath } = await import(new URL(`./task-prompts.mjs${reloadQuery}`, import.meta.url));
 const { under, normPath, wslPath } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { flaggedCriteria } = await import(new URL(`./closeout.mjs${reloadQuery}`, import.meta.url));
@@ -28,12 +28,25 @@ function logicalLockPath(p, routing) {
   return withinReal(p, routing.worktree_path) ? normPath(relocate(p, routing.worktree_path, routing.worktree_lock_base)) : p;
 }
 
+// 写锁根的主机写成 kali:/etc/x；与 runner 的 _lock_overlap 同口径：两边都写了主机且不同才算不同位置，没写主机的可能在任何机器上。
+const withLockHost = (raw, root) => remoteHost(raw) ? `${remoteHost(raw)}:${root}` : root;
+const splitLockHost = root => /^([^/:]{2,}):(.+)$/.exec(root)?.slice(1) ?? [undefined, root];
+function lockUnder(p, r) {
+  const [pHost, pPath] = splitLockHost(p);
+  const [rHost, rPath] = splitLockHost(r);
+  return !(pHost && rHost && pHost !== rHost) && under(pPath, rPath);
+}
+// runner 的 scope_paths 与 scope 逐条对应，但不带主机；算写锁时补回来。
+const jobLockScope = (job, scope = job.scope) =>
+  job.scope_paths?.map((p, i) => remoteHost(scope?.[i]) ? scope[i] : p) ?? scope;
+
 // 与 runner 的 write_lock_roots 同口径：主机访问写单（以及 per-job worktree 下声明了 scope 的沙箱写单）按逻辑路径只锁 scope；
 // 共享被忽略目录（worktree_lock_all）、路径穿过 junction 逃出槽位或未写 scope 时锁整个逻辑对话目录；
 // writable_roots 和仓库外的 scope 路径不论走哪个分支都并入写锁根目录。
 function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
   const hasLockBase = Boolean(routing?.worktree_path && routing?.worktree_lock_base);
-  const rawScope = (scope ?? []).filter(p => typeof p === 'string' && p.trim());
+  const declared = (scope ?? []).filter(p => typeof p === 'string' && p.trim());
+  const rawScope = declared.filter(p => !remoteHost(p));
   const rawWritable = (writableRoots ?? []).filter(p => typeof p === 'string' && p.trim());
   const physicalLockPath = p => {
     const absolute = taskScopePath(cwd, p);
@@ -46,7 +59,8 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
     return process.platform === 'win32' && /^\/(?!\/)/.test(physical)
       ? physical : logicalLockPath(physical, routing);
   };
-  const extraWritable = rawWritable.map(lockPath);
+  const extraWritable = [...rawWritable.map(lockPath),
+    ...declared.filter(remoteHost).map(p => withLockHost(p, physicalLockPath(p)))];
 
   if (hasLockBase) {
     const wtPath = routing.worktree_path;
@@ -70,7 +84,7 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
       return [...new Set(roots)];
     }
   }
-  if (rawScope.length && (sandbox === 'danger-full-access' || (sandbox === 'workspace-write' && hasLockBase))) {
+  if (declared.length && (sandbox === 'danger-full-access' || (sandbox === 'workspace-write' && hasLockBase))) {
     return [...new Set([
       ...rawScope.map(lockPath),
       ...extraWritable,
@@ -89,7 +103,7 @@ function writeLockRoots(cwd, sandbox, scope, writableRoots, routing = null) {
   ])];
 }
 
-const rootsOverlap = (a, b) => Boolean(a && b) && (under(a, b) || under(b, a));
+const rootsOverlap = (a, b) => Boolean(a && b) && (lockUnder(a, b) || lockUnder(b, a));
 
 // 公共临时/系统根目录：多个不相关并行写单若笼统把裸 `/tmp` 等写进 scope，会在主机写锁上沦为全局互斥串行。
 const SHARED_SYSTEM_BROAD_ROOTS = new Set([
@@ -111,13 +125,13 @@ function broadWriteLockRoots(cwd, sandbox, scope, writableRoots, routing = null)
   const hasLockBase = Boolean(routing?.worktree_path && routing?.worktree_lock_base);
   const declaredImplicitCwd = rawScope.length > 0 &&
     ((sandbox === 'workspace-write' && !hasLockBase) || routing?.worktree_lock_all === true);
-  const isSharedBroad = r => Boolean(r) && SHARED_SYSTEM_BROAD_ROOTS.has(r.toLowerCase());
+  const isSharedBroad = r => Boolean(r) && SHARED_SYSTEM_BROAD_ROOTS.has(splitLockHost(r)[1].toLowerCase());
   let broadRoots;
   if (declaredImplicitCwd) {
     const declared = [...rawScope, ...rawWritable].map(p => logicalLockPath(taskScopePath(cwd, p), routing));
-    broadRoots = roots.filter(r => r && (isSharedBroad(r) || (under(cwdRoot, r) && declared.some(d => d && under(cwdRoot, d) && under(d, r)))));
+    broadRoots = roots.filter(r => r && (isSharedBroad(r) || (lockUnder(cwdRoot, r) && declared.some(d => d && under(cwdRoot, d) && lockUnder(d, r)))));
   } else {
-    broadRoots = roots.filter(r => r && (isSharedBroad(r) || under(cwdRoot, r)));
+    broadRoots = roots.filter(r => r && (isSharedBroad(r) || lockUnder(cwdRoot, r)));
   }
   return { roots, broadRoots };
 }
@@ -238,6 +252,6 @@ export function riskTierSampled(jobId, sampleRate) {
 
 export {
   rawLstatSync, jobOutOfScope, hasDeletedFiles, isBulkRewriteJob, isHighRiskJob, hasAnyChangedFiles,
-  widensOverlappingScope, currentRawFs, writeLockRoots, broadWriteLockRoots, rootsOverlap, currentRawFsp,
+  widensOverlappingScope, currentRawFs, writeLockRoots, broadWriteLockRoots, rootsOverlap, lockUnder, withLockHost, jobLockScope, currentRawFsp,
   rawExistsSync, rawRealpathSync, rawReadFileSync,
 };

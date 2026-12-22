@@ -1175,6 +1175,25 @@ test('R12 (§4.2 #6): concurrent sibling completions serialize via withDagLock +
 // 额外协调验证：写锁避让、mergeIntentGate 3 行检查、update_goal 结案拦截、cancel
 // ============================================================================
 
+test('write-lock avoidance tells named hosts apart', async () => {
+  const h = makeHarness();
+  const exec = { agent: h.agentMap.get('dag-session') };
+  try {
+    const sub = await h.tools.codex_dag.execute({
+      action: 'submit',
+      nodes: [
+        { id: 'K1', task: '更新 kali 上的服务配置文件', acceptance, write: true, scope: ['kali:/opt/app.conf'], host_access: true },
+        { id: 'V1', task: '更新 vps 上的服务配置文件', acceptance, write: true, scope: ['vps:/opt/app.conf'], host_access: true },
+        { id: 'K2', task: '再次更新 kali 上的同一配置', acceptance, write: true, scope: ['kali:/opt/app.conf'], host_access: true },
+      ],
+    }, exec);
+    assert.deepEqual(sub.dispatched.map(d => d.node_id), ['K1', 'V1']);
+    assert.match(sub.summary, /K2 \| ready .*write_lock_busy/);
+  } finally {
+    h.dispose();
+  }
+});
+
 test('write-lock overlap avoidance skips overlapping write node, dispatches non-overlapping sibling, and retries on release', async () => {
   const h = makeHarness();
   const exec = { agent: h.agentMap.get('dag-session') };
