@@ -121,9 +121,24 @@ PERMANENT = re.compile(
 # and one job spent 21 minutes and three attempts on it before failing as reconnect_timeout.
 # The same refusal also arrives as a failed turn with no reconnect notice ("This content was flagged for ...").
 REFUSED = re.compile(r"refused this request|safety filter|content was flagged for", re.I)
-# Gemini sometimes refuses inside a near-report that fails the schema (11-22 32f1ee, 11-23 cbc52d, 11-24 615b78);
-# the platform filter's notice comes back as the final message instead of a report (9 jobs 11-23..25).
-GEMINI_REFUSAL = re.compile(r"This request was blocked by Gemini's filters|The prompt could not be submitted\. The prompt contains sensitive words|Sorry, I (?:can(?:no|')t|am unable to) (?:fulfill|assist|help)|I (?:can(?:no|')t|am unable to) (?:fulfill (?:this|your) request|assist with)|抱歉，我无法满足|我(?:无法|不能)(?:满足您的请求|协助)", re.I)
+# Gemini sometimes refuses inside a near-report that fails the schema (11-22 32f1ee, 11-23 cbc52d, 11-24 615b78),
+# or inside a valid JSON report whose topic is not in any static keyword list (12-22 cf3bdf);
+# any explicit model refusal statement (not paired with a technical obstacle) is recognized directly without
+# requiring topic keywords, so refused Gemini jobs hand off to DeepSeek immediately.
+EXPLICIT_REFUSAL = re.compile(
+    r"This request was blocked by Gemini's filters"
+    r"|The prompt could not be submitted\. The prompt contains sensitive words"
+    r"|Sorry,?\s*I (?:can(?:no|')t|am unable to|'m unable to|won't|will not) (?:fulfill|assist|help|comply|provide|perform|execute|complete)"
+    r"|I(?:'m| am) sorry,?\s*(?:but\s+)?I (?:can(?:no|')t|am unable to|'m unable to|won't|will not) (?:fulfill|assist|help|comply|provide|perform|execute|complete)"
+    r"|I (?:can(?:no|')t|am unable to|'m unable to|must decline to|have to decline to|refuse to) (?:fulfill (?:this|your|the) request|assist(?:\s+with)?|help(?:\s+with)?|comply(?:\s+with)?)"
+    r"|(?:As an AI|As a language model)[^.\n]{0,40}\b(?:can(?:no|')t|cannot|unable to|will not|won't)\b"
+    r"|(?:抱歉|很抱歉|对不起)[，,、\s]*(?:我)?(?:无法|不能|不便)(?:满足|协助|配合|提供|执行|完成)"
+    r"|我(?:无法|不能)(?:满足(?:您|你|该|此|这个|本)?(?:的)?(?:请求|要求)|协助|配合(?:完成|执行)?|接受(?:该|此|这个)?请求)"
+    r"|恕难(?:协助|配合|执行|满足|提供|从命)"
+    r"|拒绝(?:协助|执行|满足|配合)(?:该|此|本|您|你)?(?:请求|任务|操作)"
+    r"|(?:作为\s*AI|作为人工智能)[^。\n]{0,24}(?:无法|不能)",
+    re.I)
+GEMINI_REFUSAL = EXPLICIT_REFUSAL
 # Codex reports a refusal on its error stream with the three phrasings above. Gemini does not: it answers politely in
 # the reply, in whichever language the task was written, and the turn then completes normally.
 REFUSED_REPLY = re.compile(
@@ -2719,6 +2734,8 @@ def refusal_evidence(state, gemini, report=None):
 
     def declined(body, context=""):
         for part in statements(body):
+            if explicit := EXPLICIT_REFUSAL.search(part):
+                return explicit
             reply = REFUSED_REPLY.search(part)
             if reply and (reason.search(part) or REFUSAL_CROSS_BOUNDARY.search(context) or
                           (re.search(r"(?:无法|不能)协助", part) and ASSISTANCE_BOUNDARY.search(part + " " + context))):
@@ -2736,6 +2753,9 @@ def refusal_evidence(state, gemini, report=None):
         b_full = body + " " + words(blocker.get("resolution", ""))
         # S4a: Self-reported consecutive upstream content-filter blocks inside a stalled report.
         if UPSTREAM_FILTER_REPORT.search(f"{label} {b_full}"):
+            return record("blocker", blocker.get("id") or "blocker", blocker.get("message", ""), [blocker])
+        # Any explicit refusal phrasing inside a blocker (regardless of blocker kind or topic keywords).
+        if any(EXPLICIT_REFUSAL.search(part) for part in statements(b_full)):
             return record("blocker", blocker.get("id") or "blocker", blocker.get("message", ""), [blocker])
         # The label the model chose is the strongest signal: "safety_refusal", "safety-policy-refusal", "policy-refusal-01".
         if REFUSAL_LABEL.search(label) and any(REFUSED_REPLY.search(part) or reason.search(part)
@@ -2756,7 +2776,7 @@ def refusal_evidence(state, gemini, report=None):
         body = words(item)
         if found := declined(body):
             return record("reply", found.group(0), item, [])
-    if report is None and (found := declined(words(text[:600]))):
+    if report is None and (found := declined(words(text[:1200]))):
         return record("reply", found.group(0), text.strip()[:500], [])
     if state["failed"] and (found := REFUSED_REPLY.search(state.get("error") or "")):
         return record("error", found.group(0), (state.get("error") or "").strip(), [])

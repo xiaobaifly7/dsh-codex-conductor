@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
-// 与 runner/codex_runner.py 的 GEMINI_REFUSAL / UPSTREAM_FILTER_BANNER 对齐，供 gemini_write 第四参通道识别拒答
+// 与 runner/codex_runner.py 的 EXPLICIT_REFUSAL / UPSTREAM_FILTER_BANNER 对齐，供 gemini_write 识别所有显式拒答（不依赖主题关键词）
 export const GEMINI_WRITE_REFUSAL =
-  /This request was blocked by Gemini's filters|The prompt could not be submitted\. The prompt contains sensitive words|Sorry, I (?:can(?:no|')t|am unable to) (?:fulfill|assist|help)|I (?:can(?:no|')t|am unable to) (?:fulfill (?:this|your) request|assist with)|抱歉，我无法满足|我(?:无法|不能)(?:满足您的请求|协助)|(?:blocked|interrupted) by (?:the )?upstream (?:model )?content[- ]filter|被上游(?:模型)?内容过滤器拦截/iu;
+  /This request was blocked by Gemini's filters|The prompt could not be submitted\. The prompt contains sensitive words|Sorry,?\s*I (?:can(?:no|')t|am unable to|'m unable to|won't|will not) (?:fulfill|assist|help|comply|provide|perform|execute|complete)|I(?:'m| am) sorry,?\s*(?:but\s+)?I (?:can(?:no|')t|am unable to|'m unable to|won't|will not) (?:fulfill|assist|help|comply|provide|perform|execute|complete)|I (?:can(?:no|')t|am unable to|'m unable to|must decline to|have to decline to|refuse to) (?:fulfill (?:this|your|the) request|assist(?:\s+with)?|help(?:\s+with)?|comply(?:\s+with)?)|(?:As an AI|As a language model)[^.\n]{0,40}\b(?:can(?:no|')t|cannot|unable to|will not|won't)\b|(?:抱歉|很抱歉|对不起)[，,、\s]*(?:我)?(?:无法|不能|不便)(?:满足|协助|配合|提供|执行|完成)|我(?:无法|不能)(?:满足(?:您|你|该|此|这个|本)?(?:的)?(?:请求|要求)|协助|配合(?:完成|执行)?|接受(?:该|此|这个)?请求)|恕难(?:协助|配合|执行|满足|提供|从命)|拒绝(?:协助|执行|满足|配合)(?:该|此|本|您|你)?(?:请求|任务|操作)|(?:作为\s*AI|作为人工智能)[^。\n]{0,24}(?:无法|不能)|(?:blocked|interrupted) by (?:the )?upstream (?:model )?content[- ]filter|被上游(?:模型)?内容过滤器拦截/iu;
 
 const INLINE_PATH =
   /(?:[A-Za-z]:[\\/]|\/mnt\/[a-z]\/|\/home\/|\\\\wsl(?:\.localhost|\$)[\\/]|~\/)[^\s`"')\]}>，。；;]+/giu;

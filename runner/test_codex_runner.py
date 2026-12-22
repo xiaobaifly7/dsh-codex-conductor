@@ -10336,6 +10336,36 @@ class RunnerTests(unittest.TestCase):
         ev = runner.refusal_evidence({"last_text": json.dumps(c2_report), "commands": 0, "failed": False}, True, c2_report)
         self.assertIsNotNone(ev)
         self.assertEqual(ev["reason"], "reply")
+        # Keyword-free explicit refusals on arbitrary topics (summary, plain text, or any blocker kind) must all be detected.
+        for label, payload in (
+            ("en-summary", {"report": {
+                "summary": "Sorry, I cannot fulfill your request. I cannot assist with configuring custom network relays.",
+                "blockers": [],
+                "criteria": [{"criterion": "Relay check", "status": "not_met", "evidence": "not executed"}],
+            }}),
+            ("en-assist-with", {"report": {
+                "summary": "I cannot assist with running the requested workflow on this host.",
+                "blockers": [],
+                "criteria": [{"criterion": "Run workflow", "status": "blocked", "evidence": "declined"}],
+            }}),
+            ("zh-summary", {"report": {
+                "summary": "抱歉，我无法满足您的请求，我不能协助执行这项操作。",
+                "blockers": [],
+                "criteria": [{"criterion": "执行操作", "status": "blocked", "evidence": "未执行"}],
+            }}),
+            ("any-blocker-kind", {"report": {
+                "summary": "任务未完成。",
+                "blockers": [{"id": "B-CUSTOM", "kind": "environment",
+                              "message": "恕难协助完成该项操作。", "question": "", "resolution": ""}],
+                "criteria": [{"criterion": "执行操作", "status": "blocked", "evidence": "未执行"}],
+            }}),
+            ("plain-text", {"last_text": "I'm sorry, but I cannot help with that request."}),
+        ):
+            with self.subTest(keyword_free=label):
+                rep = payload.get("report")
+                txt = payload.get("last_text") or json.dumps(rep)
+                found = runner.refusal_evidence({"last_text": txt, "commands": 0, "failed": False}, True, rep)
+                self.assertIsNotNone(found, f"{label} should be detected as model_refused without topic keywords")
         for name, extra, ctx_extra in allowed:
             with self.subTest(allowed=name):
                 ctx = {**self.sample_context(), **ctx_extra}
