@@ -837,4 +837,22 @@ test('pendingCloseout and closeoutDeferral supersede failed reportless needs_cha
   // 5) 安全边界：model_refused 子轮不受失败尾轮跳过规则影响。
   const refusedChild = { ...failedChild, error_kind: 'model_refused' };
   assert.deepEqual(pendingCloseout([closedParent, refusedChild], 0, 0).needsChanges, [refusedChild.job_id]);
+
+  // 6) 0.9.335: needs_changes 父单的 model_refused 子轮经 DeepSeek 临时许可结案（accepted_deviations）后，整条链视为已闭环，不再滞留 needsChanges。
+  const closedRefusedChild = {
+    ...refusedChild,
+    verification_status: 'accepted_deviations',
+    review_status: 'accepted_deviations',
+    verification: { status: 'accepted_deviations', time: 310 },
+  };
+  assert.deepEqual(pendingCloseout([parent, closedRefusedChild], 0, 0), { unreviewed: [], needsChanges: [] });
+  // 未结案的 model_refused 子轮仍留在 needsChanges。
+  const unreviewedRefusedChild = {
+    ...refusedChild,
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+    report_status: 'valid',
+    verification: undefined,
+  };
+  assert.deepEqual(pendingCloseout([parent, unreviewedRefusedChild], 0, 0).needsChanges, [unreviewedRefusedChild.job_id]);
 });

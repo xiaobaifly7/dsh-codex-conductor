@@ -702,6 +702,8 @@ export const infraFailed = (job) => (job?.execution_status ?? job?.status) === '
 
 // 后续重开线程靠 parent_job_id 关联，原线程里的 resume 靠 thread_id（Codex）或 conversation_id（Gemini）关联。
 const jobThread = job => job?.thread_id || job?.conversation_id || '';
+const closedRound = (job) => CLOSED.includes(job?.verification_status) &&
+  ((job?.execution_status ?? job?.status) === 'completed' || job?.error_kind === 'model_refused');
 const isUncontinuableTail = (job) => {
   if (!job || job.error_kind === 'model_refused') return false;
   const execStatus = job.execution_status ?? job.status;
@@ -723,8 +725,7 @@ function pendingRework(job, rounds) {
       let later = null;
       for (const other of rounds) {
         if (!chain.ids.has(other.job_id) || other.job_id === job.job_id || !(other.started_at > job.started_at)) continue;
-        const oStatus = other.execution_status ?? other.status;
-        if (oStatus === 'completed' && CLOSED.includes(other.verification_status)) return null;
+        if (closedRound(other)) return null;
         if (!infraFailed(other)) later = other;
       }
       if (later) return later.job_id;
@@ -738,7 +739,7 @@ function pendingRework(job, rounds) {
     const otid = jobThread(other);
     if (other.job_id === job.job_id ||
         !(ids.has(other.parent_job_id) || (otid && other.started_at > threads.get(otid)))) continue;
-    if (other.execution_status === 'completed' && CLOSED.includes(other.verification_status)) return null;
+    if (closedRound(other)) return null;
     ids.add(other.job_id);
     if (otid && !threads.has(otid)) threads.set(otid, other.started_at);
     if (!infraFailed(other)) latest = other;
