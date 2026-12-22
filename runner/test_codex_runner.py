@@ -5412,6 +5412,61 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((hung["status"], hung["attempts"]), ("completed", 2), hung)
         self.assertIs(hung.get("command_hung"), True)
 
+    def test_gemini_background_task_without_an_open_command_uses_the_command_limit(self):
+        agy_home = Path(self.tmp.name) / "agy-home-timer"
+        agy_home.mkdir()
+        fake = Path(self.tmp.name) / "fake-agy-timer"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.stdin.readline()\n"
+            "cid, mode = os.environ['FAKE_CID'], os.environ['FAKE_MODE']\n"
+            "logs = Path(os.environ['FAKE_HOME']) / '.gemini' / 'antigravity-cli' / 'brain' / cid / '.system_generated' / 'logs'\n"
+            "logs.mkdir(parents=True, exist_ok=True)\n"
+            "def step(**row):\n"
+            "    with open(logs / 'transcript_full.jsonl', 'a', encoding='utf-8') as f:\n"
+            "        f.write(json.dumps(row) + '\\n')\n"
+            "def message(text):\n"
+            "    step(step_index=59, type='SYSTEM_MESSAGE', status='DONE', content=\n"
+            "         f'[Message] timestamp=t sender={cid}/task-57 priority=MESSAGE_PRIORITY_HIGH content={text}')\n"
+            "result = {'event': 'result', 'conversation_id': cid,\n"
+            "    'result': {'status': 'SUCCESS', 'structured_output': json.loads(os.environ['FAKE_REPORT'])}}\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': cid}), flush=True)\n"
+            "if '--conversation' in sys.argv:\n"
+            "    print(json.dumps(result), flush=True)\n"
+            "    sys.exit(0)\n"
+            "step(step_index=56, type='PLANNER_RESPONSE', status='DONE', tool_calls=[{'name': 'schedule', 'args': {'DurationSeconds': '620'}}])\n"
+            "step(step_index=57, type='GENERIC', status='RUNNING', content=f'Tool is running as a background task with task id: {cid}/task-57')\n"
+            "if mode == 'waits':\n"
+            "    message('Background command is still running after 1s: x')\n"
+            "    time.sleep(3)\n"
+            "    print(json.dumps(result), flush=True)\n"
+            "    sys.exit(0)\n"
+            "if mode == 'silent_after_timer':\n"
+            "    message('10-minute observation window elapsed')\n"
+            "time.sleep(300)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o700)
+        schema = RUNNER.parents[1] / "report.v2.schema.json"
+
+        def run(mode, *limits):
+            result = self.invoke("--engine", "gemini", "--agy-command", str(fake), "--agy-home", str(agy_home),
+                                 "--schema", str(schema), "--backoff", "0", "--retries", "0", "--no-diff", *limits,
+                                 env={"FAKE_HOME": str(agy_home), "FAKE_CID": f"conv-{mode}", "FAKE_MODE": mode,
+                                      "FAKE_REPORT": json.dumps(self.sample_report())})
+            return result["status"], result.get("error_kind"), result.get("command_hung")
+
+        self.assertEqual(run("waits", "--idle-timeout", "1", "--command-idle-timeout", "20"), ("completed", None, None))
+        # Real hangs are still found: at the idle limit once the task has ended, at the command limit while it has not.
+        self.assertEqual(run("silent_after_timer", "--idle-timeout", "1", "--command-idle-timeout", "20"),
+                         ("failed", "idle_timeout", None))
+        self.assertEqual(run("never_ends", "--idle-timeout", "1", "--command-idle-timeout", "2")[2], True)
+        # The total limit still applies while the task runs.
+        self.assertEqual(run("total", "--idle-timeout", "1", "--command-idle-timeout", "20", "--timeout", "3")[:2],
+                         ("failed", "timeout"))
+
     def test_agy_brain_monitor_tracks_activity_and_finish_across_resumes(self):
         import codex_runner
 
@@ -15785,6 +15840,51 @@ class PerJobWorktreeTests(unittest.TestCase):
         # 6. Without worktree_lock_base (perJob=false), workspace-write still locks whole cwd as before.
         roots_legacy = self.runner.write_lock_roots(str(slot2), "workspace-write", [], {"write": True}, ["src/b.txt"])
         self.assertEqual(list(roots_legacy.values()), [str(slot2)])
+
+    def test_scope_host_prefix_separates_write_locks_only_between_named_hosts(self):
+        left, right = self.tmp / "left", self.tmp / "right"
+        left.mkdir()
+        right.mkdir()
+        cases = [("kali:/etc/app.conf", "vps:/etc/app.conf", False),
+                 ("kali:/var/tmp", "vps:/var/tmp/work", False),
+                 # Same machine: still exclusive from any cwd, for nested paths and for other spellings of the host.
+                 ("kali:/etc/app.conf", "kali:/etc/app.conf", True),
+                 ("kali:/etc", "kali:/etc/app.conf", True),
+                 ("kali:/etc/app.conf", "root@KALI:/var/../etc/app.conf", True),
+                 ("guest:10.0.0.5:/etc/app.conf", "root@10.0.0.5:/etc/app.conf", True),
+                 # An unnamed host waits exactly as before, also for a named one.
+                 ("/etc/app.conf", "/etc/app.conf", True),
+                 ("/etc/app.conf", "kali:/etc/app.conf", True),
+                 ("kali:/etc/app.conf", "/etc", True),
+                 ("/etc/app.conf", "/etc/other.conf", False),
+                 # A drive letter is not a host.
+                 ("D:/x", "D:\\x\\y", True),
+                 ("D:/x", "/mnt/d/x", True),
+                 ("D:/x", "E:/x", False)]
+        for i, (held, wanted, blocked) in enumerate(cases):
+            for sandbox in ("danger-full-access", "workspace-write"):
+                with self.subTest(held=held, wanted=wanted, sandbox=sandbox):
+                    holder = self._make_job(f"holder-{i}", cwd=left, sandbox=sandbox, scope=[held], pid=os.getpid())
+                    waiter = self._make_job(f"waiter-{i}", cwd=right, sandbox=sandbox, scope=[wanted])
+                    roots = self.runner.write_lock_roots(str(right), sandbox, [], {"write": True}, [wanted])
+                    waits = self.runner.earlier_writer_waiting(waiter, roots)
+                    shutil.rmtree(holder)
+                    shutil.rmtree(waiter)
+                    self.assertEqual(waits, blocked)
+        # A scope with only remote paths locks those paths, not the whole cwd, like an absolute path without a host.
+        self.assertEqual(list(self.runner.write_lock_roots(str(left), "danger-full-access", [], {"write": True},
+                                                           ["kali:/etc/app.conf"]).values()), ["/kali:/etc/app.conf"])
+
+    def test_scope_host_prefix_does_not_make_reported_remote_paths_out_of_scope(self):
+        cwd = self.tmp / "work"
+        cwd.mkdir()
+        scope_paths = [self.runner.scope_path(str(cwd), "kali:/etc/conductor-test.d")]
+        self.assertEqual(scope_paths, [self.runner.scope_path(str(cwd), "/etc/conductor-test.d")])
+        if self.runner.IS_WIN:
+            self.skipTest("The native Windows runner reads reported /etc/... paths as C:\\etc\\..., with or without a host")
+        result = self.runner.files_changed(str(cwd), before={}, event_changes=[], scope_paths=scope_paths, reported=[
+            "kali:/etc/conductor-test.d/a", "/etc/conductor-test.d/b", "/etc/conductor-test.d/c (kali)", "kali:/etc/shadow"])
+        self.assertEqual(result["out_of_scope"], ["kali:/etc/shadow"])
 
     def test_t4_verification_version_immutable_after_slot_recycled_and_paths_remapped(self):
         repo = self.tmp / "repo"

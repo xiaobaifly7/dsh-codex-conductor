@@ -66,7 +66,7 @@ const {
   mergeIntentToMain, mergeJobToConv, mergeJobToIntent, PERSIST_SCAN_INTERVAL_MS, PERSIST_SCAN_TIMEOUT_MS,
   createPersistIntoWorktreeScanner, deriveManagedWorktreeRoots, pruneStaleJunctions, rawFsStatus,
   realPathKey, recycleJobWorktree, removeSlotOwnerMarker, retainedFilesChanged, slotBlockerMessage, sameRealPath, slotState,
-  snapshotMainCheckouts, missingWorktreeInputs, syncIgnored, verifyBrokenSlotContent, withinReal, withPlannerGit,
+  snapshotMainCheckouts, stripRemoteHost, missingWorktreeInputs, syncIgnored, verifyBrokenSlotContent, withinReal, withPlannerGit,
 } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { plannerTool, plannerFiles, plannerSnapshot, plannerChild, plannerVerificationMatches, allPlannerCriteria, ASTRA, directVerifyModel,
   plannerReview, failedPlannerCheck, permitInstruction, permitVerificationTask, permitAssessment, permitReview,
@@ -5474,7 +5474,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const conflicts = writeContradictions({ ...args, task: originalTask }, cwd, taskScopePath, under);
       const hostAccess = (args.host_access ?? cfg.defaultHostAccess) === true;
       const resourceTask = [originalTask, continuation?.resolution, ...(continuation?.answers ?? []).map(item => item.answer), args.rerun_after_change].filter(Boolean).join('\n');
-      conflicts.push(...localResourceContradictions({ ...args, task: resourceTask }, {
+      conflicts.push(...localResourceContradictions({ ...args, task: resourceTask,
+        scope: args.scope?.map(stripRemoteHost), required_writes: args.required_writes?.map(stripRemoteHost) }, {
         cwd, hostAccess, windowsTemp: process.platform === 'win32' ? tmpdir() : undefined, loopbackAllowed: hostAccess,
       }));
       if (conflicts.length) throw reject(`${tool}: ${conflicts.map(message => message.replace(/。$/u, '')).join('；')}。修正任务书后再派，未启动 ${engineName(engine)}。`);
@@ -6171,6 +6172,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           (cfg.defaultHostAccess === true ? '当前默认 true，新任务和 resume 都可省略；false 为本次任务恢复沙箱。' : '只在任务需要时传。') } } : {}),
         scope: { type: 'array', items: { type: 'string' }, description: '允许改动的文件或目录（相对任务目录或绝对路径）。覆盖获准的启动必写路径、临时脚本、备份和复制目的地等全部写入目标。必需写入超出授权时，先澄清再派单。' +
           '不展开通配符；动态命名的备份须在派活前确定具体文件名并列入 scope。' +
+          '写到其他机器上的路径写成 主机别名:/绝对路径（如 kali:/etc/nftables.conf），不同主机的同名路径在写锁上不互等；同一台机器始终用同一个别名，不写主机的路径与任何主机的同名路径仍互等。' +
           '它不增加沙箱写权限；给了就写进约束，完成后在 out_of_scope 里列出范围外的改动。' },
         writable_roots: { type: 'array', items: { type: 'string' }, description: '本次任务在 cwd 以外需要写入的已有目录（Windows 路径或 /mnt/...）；需要 write=true。' +
           'workspace-write 沙箱会额外允许写入这些目录，scope 仍须列出所有允许修改的目标。仅对本次调用生效；host_access=true 时已无沙箱，不需要此参数。' },
@@ -10968,8 +10970,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       relocateArgsPaths(args, cwd, originalTask, convEntry.path, acquired.path);
 
     // 共享被忽略目录 + junction 逃逸检测（第 8 条）：在 syncIgnored 完成后基于槽位实际 links 与 realpath 核对。
-    const allLockPaths = [...(nextArgs.scope ?? []), ...(nextArgs.writable_roots ?? [])];
-    const sharedHits = await checkSharedIgnoredScope(repo, acquired.path, nextArgs.scope, finalSlot.links ?? [], {
+    const localScope = nextArgs.scope?.map(stripRemoteHost);
+    const allLockPaths = [...(localScope ?? []), ...(nextArgs.writable_roots ?? [])];
+    const sharedHits = await checkSharedIgnoredScope(repo, acquired.path, localScope, finalSlot.links ?? [], {
       cwd: nextCwd,
       lockBase: convEntry.path,
       allPaths: allLockPaths,

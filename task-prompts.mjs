@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 
 const reloadQuery = new URL(import.meta.url).search;
 const { normPath, under } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
-const { relocate } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
+const { relocate, stripRemoteHost } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 
 const EXECUTOR_TEMPLATE = `<!--
 每一单交给 Codex 的固定要求（dsh-codex-conductor）。
@@ -95,7 +95,10 @@ export function composePrompt(task, acceptance, scope = [], { hostAccess = false
     '任务或验收标准里对最终答复版式的要求（如单独的结论行）写进 summary 即算满足，不算偏离，也不要因此标 blocked。\n';
 }
 
-const taskScopePath = (cwd, p) => normPath(/^([A-Za-z]:|\/)/.test(p) ? p : `${cwd.replace(/[\\/]+$/, '')}/${p}`);
+const taskScopePath = (cwd, raw) => {
+  const p = stripRemoteHost(raw);
+  return normPath(/^([A-Za-z]:|\/)/.test(p) ? p : `${cwd.replace(/[\\/]+$/, '')}/${p}`);
+};
 
 // 任务书里的路径按小写、正斜杠比，WSL 的 /mnt/x/ 写成 x:/。
 export const pathText = (text) => String(text ?? '').toLowerCase().replace(/\\/g, '/').replace(/\/mnt\/([a-z])(?=\/|$|[^a-z0-9_.-])/g, '$1:');

@@ -994,6 +994,34 @@ def _own_ignored_dir_exempt(cwd_real_str, wt_path, lock_base_real, repo, physica
     return all(Path(tree_key(phys)).is_relative_to(cwd_real) for phys in physical_paths)
 
 
+_LOCK_HOST_RE = re.compile(r"^/([^/:]+):(/.*)$")
+
+
+def _remote_lock_root(raw):
+    """Lock root /host:/abs/path for a scope written as [user@]host:/abs/path; None for an unnamed host."""
+    m = _REMOTE_PREFIX_RE.match(raw.strip())
+    return f"/{re.split('[:@]', m.group(1))[-1].lower()}:{posixpath.normpath(m.group(2))}" if m else None
+
+
+def _lock_identity(root):
+    """(host, path as written, path resolved here) of a lock root."""
+    key = tree_key(root)
+    if m := _LOCK_HOST_RE.match(key):
+        return m.group(1), Path(m.group(2)), Path(tree_key(m.group(2)))
+    return None, Path(key), Path(key)
+
+
+def _lock_overlap(a, b):
+    """Two named hosts never share a path. An unnamed path may be on any host, so it still conflicts with all of them."""
+    if a[0] and b[0]:
+        if a[0] != b[0]:
+            return False
+        first, second = a[1], b[1]
+    else:
+        first, second = a[2], b[2]
+    return first.is_relative_to(second) or second.is_relative_to(first)
+
+
 def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
     if not writer(sandbox, context):
         return {}
@@ -1003,8 +1031,10 @@ def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
         isinstance(routing.get("worktree_path"), str) and routing["worktree_path"].strip()
         and isinstance(routing.get("worktree_lock_base"), str) and routing["worktree_lock_base"].strip())
     raw_writable = [p for p in (writable_roots or []) if isinstance(p, str) and p.strip()]
-    raw_scope = [p for p in (scope or []) if isinstance(p, str) and p.strip()]
+    declared = [p for p in (scope or []) if isinstance(p, str) and p.strip()]
+    raw_scope = [p for p in declared if _remote_lock_root(p) is None]
     extra_writable = [logical_lock_path(scope_path(cwd_real_str, p), context) for p in raw_writable]
+    extra_writable.extend(root for p in declared if (root := _remote_lock_root(p)))
 
     if has_lock_base:
         wt_path = routing["worktree_path"]
@@ -1061,7 +1091,7 @@ def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
     # genuinely overlapping scopes still key to overlapping roots and serialize.
     # In per-job worktrees (worktree_lock_base set), workspace-write jobs with a declared scope also lock
     # logical scope paths under conv_wt so disjoint slots run in parallel while overlapping scopes serialize.
-    if raw_scope and (sandbox == "danger-full-access" or (sandbox == "workspace-write" and has_lock_base)):
+    if declared and (sandbox == "danger-full-access" or (sandbox == "workspace-write" and has_lock_base)):
         roots = [logical_lock_path(scope_path(cwd_real_str, p), context) for p in raw_scope]
         roots.extend(extra_writable)
     else:
@@ -1078,7 +1108,7 @@ def write_lock_roots(cwd, sandbox, writable_roots, context=None, scope=None):
 def earlier_writer_waiting(run_dir, roots, lost_after=LOST_AFTER):
     position = ((run_dir / "args.json").stat().st_mtime_ns, run_dir.name) \
         if run_dir.parent == HOME / "jobs" else None
-    paths = [Path(tree_key(p)) for p in roots.values()]
+    paths = [_lock_identity(p) for p in roots.values()]
     directories = list(job_directories())
     runs = HOME / "runs"
     if runs.exists():
@@ -1095,9 +1125,9 @@ def earlier_writer_waiting(run_dir, roots, lost_after=LOST_AFTER):
             if not task.get("cwd"):
                 continue
             other_roots = write_lock_roots(task["cwd"], task.get("sandbox"), task.get("writable_roots"), task.get("context"), task.get("scope"))
-            other_paths = [Path(tree_key(p)) for p in other_roots.values()]
+            other_paths = [_lock_identity(p) for p in other_roots.values()]
             overlapping_roots = [root for root, path in zip(other_roots.values(), other_paths)
-                                 if any(path.is_relative_to(p) or p.is_relative_to(path) for p in paths)]
+                                 if any(_lock_overlap(path, p) for p in paths)]
         except OSError:
             # A record read while its owner replaces or removes it may belong to an overlapping writer: look again.
             return True
@@ -1652,6 +1682,11 @@ class AgyBrainMonitor:
                             self.finish_confirmed_at = ts
                         elif status in ("DONE", "ERROR", "FAILED", "CANCELLED"):
                             self._clear_pending_finish()
+            elif kind == "SYSTEM_MESSAGE" and isinstance(obj.get("content"), str):
+                # agy reports the end of background step N (finished, canceled, timer fired) only as a message from task-N.
+                for m in re.finditer(r"sender=\S+/task-(\d+) [^\n]*?content=(?!Background command is still running)", obj["content"]):
+                    if entry := self.active_tool_steps.get(int(m.group(1))):
+                        entry["status"] = "DONE"
 
     def has_unfinished_foreground_tools(self):
         if self.degraded:
@@ -1661,6 +1696,10 @@ class AgyBrainMonitor:
                 if not entry.get("is_daemon") and not entry.get("is_background"):
                     return True
         return False
+
+    def has_running_background_tasks(self):
+        return not self.degraded and any(entry.get("is_background") and not entry.get("is_daemon")
+                                         and entry.get("status") == "RUNNING" for entry in self.active_tool_steps.values())
 
     def finished_report(self, now=None):
         if self.degraded:
@@ -2355,7 +2394,10 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     # A successful Windows background child can still hold the stdout pipe.
                     break
                 if not completed_at and timeout_reason is None:
-                    reason = attempt_timeout(args, now, start, reconnecting_since, last_event, active_commands,
+                    # A waiting timer or other background task leaves no command open on stdout: it gets the command
+                    # limit, not the idle one (20261222-041808-d9e4fa: a 620s timer was stopped at 600s).
+                    open_work = active_commands or (brain_monitor is not None and brain_monitor.has_running_background_tasks())
+                    reason = attempt_timeout(args, now, start, reconnecting_since, last_event, open_work,
                                              command_last_event=command_last_event)
                     finishing = (finish_detected_at is not None and brain_monitor is not None
                                  and not brain_monitor.has_unfinished_foreground_tools())
@@ -3283,7 +3325,8 @@ def thread_last_input_tokens(thread_id, tail=512 * 1024):
 
 
 def scope_path(cwd, scope, *, resolve=None):
-    path = local_path(scope)
+    remote = _REMOTE_PREFIX_RE.match(scope.strip())
+    path = local_path(remote.group(2) if remote else scope)  # only write locks tell hosts apart
     if native := _native_posix_path(path):
         return native
     if not IS_WIN:
