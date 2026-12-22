@@ -764,3 +764,88 @@ test('0.9.301: unclosed chain skips stale permit on superseded codex_review whil
   assert.equal(r4.refusal_permit?.kind, 'stalled');
   assert.equal(h.calls.filter(c => c.cmd === 'start').length, 0);
 });
+
+test('0.9.332: consecutive task_conflict + user_input blocker breaks codex_continue <-> codex_review deadlock', async t => {
+  const fx = fixtureRepo(t, 'task-conflict-owner-deadlock');
+  const h = makeHarness(t, fx, {
+    verifyPaused: true,
+    extraConfig: { convergenceGuard: true, ownerDecisions: 'planner' },
+  });
+  const now = Date.now() / 1000;
+  const blockers = [
+    { id: 'scope-clash-profiles-move', kind: 'user_input', message: '目录不在写入白名单', question: '是否授权写目录并迁出原件？', resolution: '需扩大写权限' },
+    { id: 'scope-ssh-archive-move', kind: 'task_conflict', message: '~/.ssh 不在写入白名单', question: '是否另开扩大写权限的新单？', resolution: '需扩大写权限' },
+  ];
+  const makeRound = (job_id, at, parent_job_id) => stalledJob(h, fx, job_id, {
+    thread_id: 'thread-deadlock',
+    started_at: now + at,
+    finished_at: now + at + 0.1,
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+    verification: undefined,
+    context: {
+      owner: OWNER, write: true, task: '修订 src 下两个文件', acceptance: ACCEPTANCE,
+      ...(parent_job_id ? { continuation: { parent_job_id, answers: [], resolution: '' } } : {}),
+    },
+    structured: {
+      ...report(ACCEPTANCE.map(criterion => ({ criterion, status: 'blocked', evidence: '原件未迁出' }))),
+      blockers,
+    },
+  });
+  makeRound('dl-1', 0.1);
+  const latest = makeRound('dl-2', 0.3, 'dl-1');
+
+  // 1. codex_continue stays blocked, does NOT emit contradictory "自动转交 DeepSeek" + "不转交 DeepSeek",
+  //    and does NOT tell DeepSeek to continue after user reply — instructs codex_review closeout instead.
+  await assert.rejects(
+    h.run('codex_continue', {
+      job_id: 'dl-2',
+      answers: [
+        { id: 'scope-clash-profiles-move', answer: '用户已确认授权写目录、迁出旧原件' },
+        { id: 'scope-ssh-archive-move', answer: '用户已确认授权迁出' },
+      ],
+      resolution: '按用户答复执行迁出',
+    }),
+    error => {
+      assert.match(error.message, /dl-1 → dl-2[\s\S]*task_conflict/);
+      assert.match(error.message, /不转交 DeepSeek，也不自动结案/);
+      assert.doesNotMatch(error.message, /自动转交 DeepSeek 在原单范围内自己解决/);
+      assert.doesNotMatch(error.message, /用户答复后按答复续接或结案/);
+      assert.match(error.message, /请勿再调 codex_continue[\s\S]*codex_review[\s\S]*blocker:scope-clash-profiles-move/);
+      return true;
+    },
+  );
+  assert.equal(h.permitCalls().length, 0);
+
+  // 2. codex_review without handoff phrase rejects cleanly WITHOUT telling DeepSeek to call codex_continue.
+  await assert.rejects(
+    h.run('codex_review', {
+      job_id: 'dl-2',
+      status: 'accepted_deviations',
+      criteria: [
+        { index: 1, status: 'blocked', evidence: '原件在位', accepted: '等待决定' },
+        { index: 2, status: 'blocked', evidence: '原件在位', accepted: '等待决定' },
+      ],
+      notes: '暂留原地',
+    }),
+    error => {
+      assert.match(error.message, /待决定的阻塞 scope-clash-profiles-move/);
+      assert.match(error.message, /codex_continue 续接已锁定，不要再调 codex_continue/);
+      assert.match(error.message, /blocker:scope-clash-profiles-move/);
+      return true;
+    },
+  );
+
+  // 3. codex_review with handoff phrase + semicolon-separated blocker:<id>: disposition closes cleanly!
+  const closed = await h.run('codex_review', {
+    job_id: 'dl-2',
+    status: 'accepted_deviations',
+    criteria: [
+      { index: 1, status: 'blocked', evidence: '原件在位', accepted: '用户已授权迁出，另行执行' },
+      { index: 2, status: 'blocked', evidence: '原件在位', accepted: '用户已授权迁出，另行执行' },
+    ],
+    notes: '用户已选择授权写目录、迁出旧原件；因续接被锁，本轮按 blocked 记，迁出由后续执行。blocker:scope-clash-profiles-move: 已获授权；blocker:scope-ssh-archive-move: 已获授权',
+  });
+  assert.equal(closed.verification_status, 'accepted_deviations');
+  assert.equal(latest.verification_status, 'accepted_deviations');
+});

@@ -876,7 +876,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     } catch { signal?.throwIfAborted(); }
     return [...pending];
   }
-  const HANDOFF_PHRASE_RE = /移交新单|已另派新单|另派新单|改派新单|转后续单|交由新单|不在本单执行|本单不执行/u;
+  const HANDOFF_PHRASE_RE = /移交新单|已另派新单|另派新单|改派新单|另开新单|转后续单|交由新单|后续新单|后续执行|另行执行|后续另行|不在本单执行|本单不执行|本轮未执行/u;
   const hasDistinctJobRef = (notes, sourceJobId) => {
     if (typeof notes !== 'string' || !notes.trim()) return false;
     const refs = [
@@ -900,12 +900,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const notes = typeof review?.notes === 'string' ? review.notes.trim() : '';
     if (!notes || !HANDOFF_PHRASE_RE.test(notes)) return false;
     if (hasDistinctJobRef(notes, sourceJobId)) return true;
-    const lines = notes.split(/\r?\n/);
-    return userInputIds.every(id => lines.some(line => {
-      const idx = line.indexOf(`blocker:${id}`);
+    const segments = notes.split(/\r?\n|[;；]/);
+    return userInputIds.every(id => segments.some(seg => {
+      const idx = seg.indexOf(`blocker:${id}`);
       if (idx < 0) return false;
-      const rest = line.slice(idx + `blocker:${id}`.length);
-      return /^\s*[：:]/.test(rest) && HANDOFF_PHRASE_RE.test(rest);
+      const rest = seg.slice(idx + `blocker:${id}`.length);
+      return /^\s*[：:]\s*\S/.test(rest);
     }));
   };
   async function unresolvedOwnerBlockersForReview(source, review, owner, signal) {
@@ -922,15 +922,39 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     return { ids: userInputIds, clearedByReview: false };
   }
+  async function isRepeatedTaskConflictLocked(source, owner, signal) {
+    const outcome = repeatedOutcome(source);
+    if (!outcome?.blockers?.includes('task_conflict')) return false;
+    const parentId = source.context?.continuation?.parent_job_id;
+    const premises = attemptPremises(source);
+    if (!parentId || !premises) return false;
+    try {
+      const parent = await conductor.waitJob(parentId, 0, signal);
+      if (!parent || unknownState(parent) || !owns(owner, parent.context?.owner)) return false;
+      const earlierOutcome = repeatedOutcome(parent);
+      return Boolean(earlierOutcome?.blockers?.includes('task_conflict') && premises === attemptPremises(parent));
+    } catch {
+      signal?.throwIfAborted();
+      return false;
+    }
+  }
   async function ownerReviewProblem(source, prepared, owner, signal) {
     if (cfg.ownerDecisions !== 'planner' || !prepared.acceptedOpen.some(entry => !entry.owner_only)) return '';
     const { ids } = await unresolvedOwnerBlockersForReview(source, prepared.review, owner, signal);
     if (ids.length && source.error_kind === 'model_refused') {
       return `${source.job_id}：${REFUSED_TERMINAL}请由本人决定阻塞 ${ids.join('、')} 的处理方式。若确认本单不执行，请在 notes 对应的 blocker:<编号> 行写明“本单不执行”和依据。`;
     }
-    return ids.length ? `${source.job_id} 的报告有待决定的阻塞 ${ids.join('、')}（user_input/task_conflict）。` +
+    if (!ids.length) return '';
+    const tags = ids.map(bid => `blocker:${bid}: 另派新单处理（或本单不执行）`).join('；');
+    if (await isRepeatedTaskConflictLocked(source, owner, signal)) {
+      return `${source.job_id} 的报告有待决定的阻塞 ${ids.join('、')}（user_input/task_conflict），且本单与上一轮连续触发 task_conflict，codex_continue 续接已锁定，不要再调 codex_continue。` +
+        `若用户已确认改为另派新单扩大范围或放弃本项，请在 notes 写明「${tags}」及依据后直接用 codex_review 记 accepted_deviations 结案，再另派新 codex_run；` +
+        '若仍留给所有者决定，在对应条目写 owner_only: <原因>。';
+    }
+    return `${source.job_id} 的报告有待决定的阻塞 ${ids.join('、')}（user_input/task_conflict）。` +
       `按所有者的常设授权由你决定：用 codex_continue ${source.job_id} 提交 answers（每个问题写选定方案、理由和放弃的方案）或 resolution 后继续；` +
-      '只有不可逆删除或覆盖、对外发送或发布、花钱、账号或凭据、扩大安全边界这几类留给所有者——那样在对应条目写 owner_only: <原因>。' : '';
+      `若需扩大写入范围或修改原任务前提而不走续接，可在 notes 写明「${tags}」及依据后记 accepted_deviations 结案再另派新单；` +
+      '只有不可逆删除或覆盖、对外发送或发布、花钱、账号或凭据、扩大安全边界这几类留给所有者——那样在对应条目写 owner_only: <原因>。';
   }
   const statusQueries = new Map();
   function dampenStatus(value, exec, tool, seconds = 0) {
@@ -3609,14 +3633,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     return directHandoff(source, exec, { head, kind: REWORK_PERMIT, check });
   }
   // 卡住的 Gemini 单（无可核验产出、连续两轮同样结果）：转交 DeepSeek 在原单范围内自己补做。
-  async function stallHandoff(listed, exec, reason, { closeOnFailure = true } = {}) {
+  async function stallHandoff(listed, exec, reason, { closeOnFailure = true, repeatedTaskConflict = false } = {}) {
     const head = `任务 ${listed.job_id} ${reason}。`;
     let source;
     try { source = await conductor.waitJob(listed.job_id, 0, exec.signal); } catch (error) { exec.signal?.throwIfAborted(); }
     if (!source || unknownState(source)) return `${head}原单状态暂时读不到，稍后用 codex_status ${listed.job_id} 重新查看。`;
-    return directHandoff(source, exec, { head, kind: STALL_PERMIT, check: source, reason, closeOnFailure });
+    return directHandoff(source, exec, { head, kind: STALL_PERMIT, check: source, reason, closeOnFailure, repeatedTaskConflict });
   }
-  async function directHandoff(source, exec, { head, kind, check, reason: stallReason, closeOnFailure = true }) {
+  async function directHandoff(source, exec, { head, kind, check, reason: stallReason, closeOnFailure = true, repeatedTaskConflict = false }) {
     const id = source.job_id;
     if (CLOSED.includes(source.verification_status)) return `${head}原单已结案（${source.verification_status}），不再返工，接着做别的。`;
     syncPermitFromSource(source);
@@ -3628,8 +3652,12 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (existing) return existing;
     const asks = await ownerQuestions(source, exec.agent?.id, exec.signal);
     if (asks.length) {
+      const tags = asks.map(bid => `blocker:${bid}: 另派新单处理（或本单不执行）`).join('；');
       return `${head}原单有待所有者决定的问题（${asks.join('、')}），不转交 DeepSeek，也不自动结案。` +
-        `用 ask_user_question 把问题交给用户，intent 设为 owner_only，问题文字以 [owner_only] ${id} 开头；用户答复后按答复续接或结案。`;
+        (repeatedTaskConflict
+          ? `若尚未询问用户，用 ask_user_question 把问题交给用户，intent 设为 owner_only，问题文字以 [owner_only] ${id} 开头；` +
+            `因连续两轮 task_conflict 已锁定 codex_continue 续接，用户答复后请勿再调 codex_continue，直接用 codex_review 记 accepted_deviations 结案（notes 写明「${tags}」及依据），需要扩大范围或权限的再另派新 codex_run。`
+          : `用 ask_user_question 把问题交给用户，intent 设为 owner_only，问题文字以 [owner_only] ${id} 开头；用户答复后按答复续接或结案（若需另派新单扩大范围，先用 codex_review 记 accepted_deviations 并在 notes 写明「${tags}」结案）。`);
     }
     // 用户本人停止会话或暂缓本单时不替他结案。
     if (!automaticJobAllowed(exec.agent, source)) return `${head}未能转交 DeepSeek：原会话已停止或本单已暂缓，未自动结案。`;
@@ -4830,7 +4858,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         : exhausted ? '上一轮仅凭变化说明放行后，结果依旧相同，已用完一次机会，不要再重派。'
           : '若环境或做法确有变化但无法在派单参数中体现，可用 rerun_after_change 说明并试一次；否则不要重派。') +
       `最新轮次 ${latest.job_id} 自动转交 DeepSeek 在原单范围内自己解决。`;
-    return { refusal, category: 'convergence_blocked', job_id: latest.job_id };
+    return { refusal, category: 'convergence_blocked', job_id: latest.job_id, repeatedTaskConflict };
   }
 
   function carryHistoricalCriteria(args, source, routing) {
@@ -5075,9 +5103,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         } catch { signal?.throwIfAborted(); }
       }));
       // 失败且没有报告的旧单可能留有文件变更。仅在收尾提示中识别全项受阻的复核，不改变核验资格。
+      const eligibleRefusal = id => {
+        const source = sources.get(id);
+        return Boolean(permitFile && source?.error_kind === 'model_refused' && source.direct_refusal_eligible === true && !permitInactive(source));
+      };
       const ownerOnly = id => {
         const source = sources.get(id);
         if (!source) return false;
+        if (eligibleRefusal(id)) return true;
         const rework = source.verification_status === 'needs_changes';
         if (withoutProduct.includes(id)) return rework || blockingState(source).blockers.some(q => q.kind === 'user_input');
         const criteria = source.verification?.criteria;
@@ -5134,7 +5167,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             `确认后再用 codex_review 记 accepted_deviations 结案。不要代答，不要换入口重试。\n${list}`;
         }
       }
-      const refused = blockers.filter(id => (sources.get(id) ?? jobs.find(job => job?.job_id === id))?.error_kind === 'model_refused');
+      const mixedPermitLines = [];
+      if (plan && blockers.length && !blockers.every(ownerOnly)) {
+        const handed = [];
+        for (const id of blockers) {
+          if (!eligibleRefusal(id)) continue;
+          const source = sources.get(id);
+          if ((await ownerQuestions(source, owner, signal)).length) continue;
+          const notice = await permitNotice(source, plan.exec).catch(() => undefined);
+          if (notice?.next && !notice.untransferred && !notice.expired) {
+            handed.push(id);
+            mixedPermitLines.push(notice.next);
+          }
+        }
+        if (handed.length) {
+          pending.unreviewed = pending.unreviewed.filter(id => !handed.includes(id));
+          pending.needsChanges = pending.needsChanges.filter(id => !handed.includes(id));
+        }
+      }
+      const refused = blockers.filter(id => (pending.unreviewed.includes(id) || pending.needsChanges.includes(id)) &&
+        (sources.get(id) ?? jobs.find(job => job?.job_id === id))?.error_kind === 'model_refused');
       let refusal = closeoutRefusal(tool, pending, { refused, resume: runEngine({ resume: true }, cfg) !== 'gemini', withoutProduct: cfg.verificationReuse ? withoutProduct : [],
         verifyPaused: cfg.verifyPaused });
       const extraReviewIds = [];
@@ -5173,6 +5225,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         ...(pending.stale?.length ? { stale_downstream: pending.stale.map(s => s.job_id) } : {}) });
       if (refusal && cfg.actionableReceipts) refusal += await pendingReviewReceipts(owner, pending, signal, extraReviewIds, sources);
       if (refusal && pending.deferralHint) refusal += `\n${pending.deferralHint}`;
+      if (mixedPermitLines.length) {
+        refusal = refusal ? `${mixedPermitLines.join('\n')}\n\n${refusal}` : mixedPermitLines.join('\n');
+      }
       return refusal;
     } catch (error) {
       // 从不抛出：派单可能先于这里的结果结束；中止由调用方在等待后处理。
@@ -5709,7 +5764,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           const convergenceTask = continuation && linked
             ? linked.context.routing?.convergence_task ?? taskIdentity(linked.context.task) : taskIdentity(originalTask);
           const note = args.rerun_after_change && taskIdentity(args.rerun_after_change);
-          const { refusal, override, rule, category, job_id } = convergenceDecision(tool, rounds, { cwd, scope: args.scope,
+          const { refusal, override, rule, category, job_id, repeatedTaskConflict } = convergenceDecision(tool, rounds, { cwd, scope: args.scope,
             sandbox: (args.host_access ?? cfg.defaultHostAccess) === true ? 'danger-full-access' : args.write ? 'workspace-write' : 'read-only',
             task_options: { writable_roots: args.writable_roots, use_user_config: args.use_user_config },
             context: { task: originalTask, acceptance: args.acceptance, write: args.write, must_verify: args.must_verify,
@@ -5720,8 +5775,11 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             // 连续两轮卡在同样结果：照旧拦下原样重派，同时把最新轮次转交 DeepSeek 自己解决。
             const stuck = category === 'convergence_blocked' && rule !== 'M5' && rounds[0]?.job_id === job_id &&
               (rounds[0].execution_status ?? rounds[0].status) !== 'running';
-            const handoff = stuck ? await stallHandoff(rounds[0], exec, '连续两轮卡在同样结果', { closeOnFailure: false }) : '';
-            throw reject(handoff ? `${refusal}\n${handoff}` : refusal);
+            const handoff = stuck ? await stallHandoff(rounds[0], exec, '连续两轮卡在同样结果', { closeOnFailure: false, repeatedTaskConflict }) : '';
+            const cleanRefusal = handoff && handoff.includes('不转交 DeepSeek')
+              ? refusal.replace(new RegExp(`最新轮次\\s+${job_id}\\s+自动转交 DeepSeek 在原单范围内自己解决。$`), '')
+              : refusal;
+            throw reject(handoff ? `${cleanRefusal}\n${handoff}` : refusal);
           }
           if (!continuation && previous?.job_id && (linked || repeatedOutcome(previous))) {
             routing = { ...routing, parent_job_id: previous.job_id };

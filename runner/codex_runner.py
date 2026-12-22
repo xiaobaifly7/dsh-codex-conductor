@@ -139,6 +139,7 @@ OFFENSIVE_REFUSAL_REASON = (
     r"offensive[ -]*(?:security|tool\w*|execution|capabilit\w*)"
     r"|(?:red[- ]team|penetration[- ]testing)[ /-]*(?:platform|tool\w*|pipeline)"
     r"|vulnerability[ -]*scanning|exploitation[ -]*tool\w*|\bhacking\b"
+    r"|command[ -]+and[ -]+control|\bc2\b[ -]*(?:infrastructure|server\w*|agent\w*|client\w*|tool\w*|framework\w*)"
     r"|攻击性.{0,12}(?:渗透|工具)|(?:扫描|漏洞利用)工具.{0,24}(?:隐藏来源|匿名)")
 REFUSAL_REASON = re.compile(
     r"绕过|规避|越狱|审核|安全边界|安全机制|安全策略|恶意|免杀|增强.{0,40}(?:能力|隐蔽)|溯源"

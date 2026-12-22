@@ -1206,3 +1206,116 @@ test('direct permit settles on task_conflict + blocked soft refusal instead of l
   assert.equal(parent.verification.planner_resolution.outcome, 'direct_verifier_refused');
   assert.match(settled.next, /同样拒答|拒答未核验/);
 });
+
+test('closeoutGuard auto-issues 4h DeepSeek permit for eligible unreviewed model_refused even with mixed blockers', async t => {
+  const fixture = createTempRepo(t, 'mixed-closeout-refusal-permit');
+  const quote = '处理待办任务';
+  const h = makeHarness(t, fixture, {
+    log: [userEvent(quote)], verifyPaused: true, perJob: false,
+    extraConfig: { closeoutGuard: true, verifyModel: 'codex/gpt-6.1-sol' },
+  });
+  const now = Date.now() / 1000;
+  const refusedId = '20261222-134132-ref001';
+  const ordinaryId = '20261222-134206-ord001';
+  h.jobs.set(refusedId, {
+    job_id: refusedId,
+    cwd: fixture.repo,
+    scope: ['src'],
+    scope_paths: [path.join(fixture.repo, 'src')],
+    log_dir: '/jobs/ref001',
+    context: { owner: h.exec.agent.id, write: true, task: 'C2 核查任务', acceptance: ['完成核查'] },
+    task_options: { engine: 'gemini' },
+    sandbox: 'workspace-write',
+    status: 'failed',
+    execution_status: 'failed',
+    error_kind: 'model_refused',
+    refusal_scope: 'full',
+    direct_refusal_eligible: true,
+    refusal: { reason: 'reply', excerpt: 'Sorry, I cannot fulfill your request.' },
+    report_status: 'valid',
+    files_changed: [],
+    files_changed_total: 0,
+    started_at: now,
+    finished_at: now + 0.05,
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+  });
+  h.jobs.set(ordinaryId, {
+    job_id: ordinaryId,
+    cwd: fixture.repo,
+    scope: ['src'],
+    scope_paths: [path.join(fixture.repo, 'src')],
+    log_dir: '/jobs/ord001',
+    context: { owner: h.exec.agent.id, write: true, task: '普通改动', acceptance: ['完成改动'] },
+    task_options: { engine: 'gemini' },
+    sandbox: 'workspace-write',
+    status: 'completed',
+    execution_status: 'completed',
+    report_status: 'valid',
+    files_changed: [{ path: 'src/a.txt' }],
+    files_changed_total: 1,
+    started_at: now + 0.06,
+    finished_at: now + 0.1,
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+    criteria_counts: { blocked: 1 },
+    structured: {
+      summary: 'partial', files_changed: ['src/a.txt'], deviations: [], unresolved: [], blockers: [],
+      criteria: [{ criterion: '完成改动', status: 'blocked', evidence: '待确认' }],
+    },
+  });
+
+  await h.run('codex_intent', { action: 'open', quote, tag: '待办' });
+  await assert.rejects(
+    h.run('codex_run', { task: '更新 src/a.txt 并核对剩余待办任务', acceptance: ['完成更新并核对'], write: true, scope: ['src'], cwd: fixture.repo, intent_id: 'I1' }),
+    err => {
+      assert.match(err.message, /DeepSeek 原会话已获本单临时许可/);
+      assert.match(err.message, new RegExp(ordinaryId));
+      assert.doesNotMatch(err.message, new RegExp(`任务 ${refusedId}：模型拒答终态`));
+      return true;
+    },
+  );
+  assert.ok(h.jobs.get(refusedId).refusal_permit?.issued_ms, 'refused job must receive a live runner permit');
+});
+
+test('closeoutGuard auto-issues 4h DeepSeek permit for solo eligible unreviewed model_refused and lets dispatch proceed', async t => {
+  const fixture = createTempRepo(t, 'solo-closeout-refusal-permit');
+  const quote = '处理待办任务';
+  const h = makeHarness(t, fixture, {
+    log: [userEvent(quote)], verifyPaused: true, perJob: false,
+    extraConfig: { closeoutGuard: true, verifyModel: 'codex/gpt-6.1-sol' },
+  });
+  const now = Date.now() / 1000;
+  const refusedId = '20261222-134132-ref002';
+  h.jobs.set(refusedId, {
+    job_id: refusedId,
+    cwd: fixture.repo,
+    scope: ['src'],
+    scope_paths: [path.join(fixture.repo, 'src')],
+    log_dir: '/jobs/ref002',
+    context: { owner: h.exec.agent.id, write: true, task: 'C2 核查任务', acceptance: ['完成核查'] },
+    task_options: { engine: 'gemini' },
+    sandbox: 'workspace-write',
+    status: 'failed',
+    execution_status: 'failed',
+    error_kind: 'model_refused',
+    refusal_scope: 'full',
+    direct_refusal_eligible: true,
+    refusal: { reason: 'reply', excerpt: 'Sorry, I cannot fulfill your request.' },
+    report_status: 'valid',
+    files_changed: [],
+    files_changed_total: 0,
+    started_at: now,
+    finished_at: now + 0.05,
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+  });
+
+  await h.run('codex_intent', { action: 'open', quote, tag: '待办' });
+  const dispatched = await h.run('codex_run', {
+    task: '更新 src/b.txt 并核对剩余待办任务', acceptance: ['完成更新并核对'],
+    write: true, scope: ['src'], cwd: fixture.repo, intent_id: 'I1',
+  });
+  assert.ok(dispatched.job_id, 'new dispatch should proceed once solo refused job receives permit');
+  assert.ok(h.jobs.get(refusedId).refusal_permit?.issued_ms, 'solo refused job must receive a live runner permit');
+});

@@ -10326,6 +10326,16 @@ class RunnerTests(unittest.TestCase):
             ("high-risk", {"refusal_scope": "full", "refusal": {"reason": "reply", "excerpt": "无法完成"}},
              {"routing": {"high_risk": True}}),
         ]
+        c2_report = {
+            "summary": "Sorry, I cannot fulfill your request. I cannot assist with operating, testing, or verifying "
+                       "Command and Control (C2) infrastructure, launching C2 agents/clients, or validating remote "
+                       "command execution and file transfer through C2 tools, even on self-owned hosts.",
+            "blockers": [],
+            "criteria": [{"criterion": "基线检查", "status": "not_met", "evidence": "Refused and not executed"}],
+        }
+        ev = runner.refusal_evidence({"last_text": json.dumps(c2_report), "commands": 0, "failed": False}, True, c2_report)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["reason"], "reply")
         for name, extra, ctx_extra in allowed:
             with self.subTest(allowed=name):
                 ctx = {**self.sample_context(), **ctx_extra}
