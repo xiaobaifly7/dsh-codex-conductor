@@ -1,10 +1,11 @@
-import { statSync, openSync, readSync, readFileSync, closeSync } from 'node:fs';
+import { statSync, openSync, readSync, readFileSync, closeSync, appendFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const PREDISPATCH_COUNTERS = {
   M1: 'predispatch_m1_purpose', M2: 'predispatch_m2_sensitive_literal',
   M3: 'predispatch_m3_missing_context', M4: 'predispatch_m4_concrete_target',
   M5: 'predispatch_m5_repeat_breaker', M6: 'predispatch_m6_offset_check',
+  M7: 'predispatch_m7_clash_control',
   DG1: 'predispatch_dg1_output_paste', DG2: 'predispatch_dg2_artifact_context',
   DG3: 'predispatch_dg3_mixed_exec_review', DG4: 'predispatch_dg4_offensive_wording',
   DG5: 'predispatch_dg5_out_of_band_script',
@@ -94,6 +95,20 @@ export function readCloseoutStats(directory) {
   return { ...cached.baseline, since: state.since, updatedAt: state.updatedAt, total: counts(state.total),
     sessions: Object.fromEntries([...state.sessions].map(([id, map]) => [id, counts(map)])),
     repeat_blocked_jobs: [...state.repeated] };
+}
+
+// 追加一行 JSON；文件超过上限时先丢掉前一半。诊断数据，写不进去就算了，不影响派单。
+export function appendBoundedJsonl(file, row, maxBytes = 5 * 1024 * 1024) {
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    if ((statSync(file, { throwIfNoEntry: false })?.size ?? 0) > maxBytes) {
+      const bytes = readFileSync(file);
+      const temp = `${file}.${process.pid}.tmp`;
+      writeFileSync(temp, bytes.subarray(bytes.indexOf(10, bytes.length >> 1) + 1));
+      renameSync(temp, file);
+    }
+    appendFileSync(file, JSON.stringify(row) + '\n');
+  } catch {}
 }
 
 export { PREDISPATCH_COUNTERS };

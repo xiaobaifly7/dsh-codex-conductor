@@ -684,6 +684,37 @@ function scanM1OnField(field, rawText, toolName) {
   return hits;
 }
 
+// 从 DSH 里直接启动 clash-verge.exe 会带上隔离环境变量，读到 D 盘隔离配置；强杀它会让在跑的任务一起断网。
+const CLASH_NAME = 'clash-verge(?:\\.exe(?![\\w.-])|(?![\\w.-]))';
+const CLASH_EXE = 'clash-verge\\.exe(?![\\w.-])';
+const CLASH_CONTROL = [
+  // 结束进程：taskkill /IM、Stop-Process、Get-Process … | kill、pkill、wmic … delete
+  new RegExp(`(?:^|[^\\w-])(?:taskkill|tskill|stop-process|spps|pkill|killall|kill)(?:\\.exe)?\\s.*(?:${CLASH_NAME}|\\bclash\\*)`, 'i'),
+  new RegExp(`${CLASH_NAME}.*(?:\\|\\s*(?:stop-process|spps|kill)\\b|\\b(?:delete|terminate)\\b)`, 'i'),
+  // 启动：Start-Process、start、explorer、Invoke-Item 后面跟着它，或它自己就在命令位
+  new RegExp(`(?:^|[^\\w-])(?:start-process|saps|start|invoke-item|ii|explorer(?:\\.exe)?)\\s.*${CLASH_NAME}`, 'i'),
+  new RegExp(`(?:^|[|(){}]|\\s/c)\\s*(?:[&.]\\s*)?(?:["'][^"']*${CLASH_EXE}["']|(?:\\\\ |[^\\s"'|(){}])*${CLASH_EXE})`, 'i'),
+];
+const CLASH_MENTION = /^\s*(?:rg|grep|findstr|select-string|echo|write-output|write-host|git|cat|get-content)\b[^|]*$/i;
+export const CLASH_ADVICE = "不要直接启动或强杀 clash-verge.exe：从 DSH 启动会读到隔离配置，本机代理端口变掉，在跑的任务全部断网。" +
+  "需要重启时用已有的 Windows 计划任务 Start-ScheduledTask -TaskName 'Clash Verge (Admin)'，" +
+  '再确认 127.0.0.1:7890 恢复监听（Test-NetConnection 127.0.0.1 -Port 7890）。计划任务拉不起来就停下，请用户处理。';
+
+export function controlsClash(command) {
+  if (typeof command !== 'string' || !/clash/i.test(command)) return false;
+  return command.split(/\r?\n|;|&&|\|\|/).some(part => !CLASH_MENTION.test(part) && CLASH_CONTROL.some(re => re.test(part)));
+}
+
+// M7：任务书要求执行端直接启动或强杀 clash-verge.exe。写明“不要、禁止”的行，以及讨论如何检测拦截的行不算。
+const M7_EXE = /clash-verge\.exe(?![\w.-])/i;
+const M7_VERB = /强杀|杀掉|杀死|结束|终止|关闭|重启|启动|拉起|运行|\b(?:re)?(?:start|launch)\b|\bkill\b/i;
+const M7_NEGATED = /不要|不得|不能|不可|不准|禁止|严禁|切勿|勿|别|避免|拦截|阻断|检测|\b(?:never|not|don't|avoid|forbid|block)\b/i;
+function scanM7ClashOnField(field, text, toolName) {
+  return text.split(/\r?\n/).flatMap((raw, i) => (controlsClash(raw) || (M7_EXE.test(raw) && M7_VERB.test(raw))) && !M7_NEGATED.test(raw)
+    ? [{ rule: 'M7', subrule: 'M7-clash-control', severity: 'block', field, line: i + 1, excerpt: clipExcerpt(raw.trim()), matched: 'clash-verge',
+      message: `${toolName}: [M7 本机代理启停拦截] ${field} 第 ${i + 1} 行要求直接启停 Clash。${CLASH_ADVICE}未启动执行端。` }] : []);
+}
+
 function isLikelyFakeToken(token) {
   if (FAKE_TOKEN_HINT.test(token)) return true;
   const body = token.replace(/^(?:sk-(?:proj-|live-)?|gh[pousr]_|AKIA)/, '');
@@ -1134,7 +1165,7 @@ export function lintTaskBrief(input, context = {}) {
   }
 
   // M1（显式目的交代与结果导向祈使短语）
-  for (const [field, text] of fields) hits.push(...scanM1OnField(field, text, toolName));
+  for (const [field, text] of fields) hits.push(...scanM1OnField(field, text, toolName), ...scanM7ClashOnField(field, text, toolName));
 
   // M3（仅全新独立会话检查悬空指代与拆块结构）
   if (!isResumedOrFresh) {
@@ -1181,7 +1212,7 @@ export function lintContinuationDelta(args = {}, context = {}) {
   for (const [field, text] of fields) {
     hits.push(...scanM2CredentialsAndPathsOnField(field, text, context, toolName));
     hits.push(...scanM2ProsePayloadsAndSlotsOnField(field, text, toolName));
-    hits.push(...scanM1OnField(field, text, toolName));
+    hits.push(...scanM1OnField(field, text, toolName), ...scanM7ClashOnField(field, text, toolName));
     if (!acknowledgeWarning) {
       hits.push(...scanM4SoftWarningsOnField(field, text));
     }

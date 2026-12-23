@@ -209,6 +209,10 @@ AGY_AVAILABLE_MODELS_LOADED = re.compile(r"Available models:\s*\r?\n[ \t]+\S", r
 
 def agy_model_list_loaded(text):
     return bool(text and AGY_AVAILABLE_MODELS_LOADED.search(text))
+# The local proxy itself refused the connection. On its own this only prompts a port probe; the probe decides.
+AGY_PROXY_REFUSED = re.compile(r"proxyconnect tcp|actively refused|积极拒绝|connection refused|ECONNREFUSED", re.I)
+AGY_PROXY_DOWN_RELEASE = ("the local proxy is not listening, so agy never reached the Google API; "
+                          "the account did not refuse anything")
 # Google streamGenerateContent occasionally returns a generic HTTP 404 mid-turn on a working conversation (12-01..02:
 # 8 of 700 jobs); kept narrow and gated on prior activity/known model so startup 404s on an unverified model stay as-is.
 AGY_TRANSIENT_NOT_FOUND = re.compile(r"NOT_FOUND\s*\(code\s*404\)\s*:\s*Requested entity was not found", re.I)
@@ -725,6 +729,54 @@ def router_reachable(timeout=ROUTER_PROBE_TIMEOUT):
 
 
 _DEFAULT_ROUTER_REACHABLE = router_reachable
+
+
+def env_seconds(name, default):
+    try:
+        value = float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+    return value if 0 < value < float("inf") else default
+
+
+# Restarting Clash takes the port down for minutes; three 5-second retries used to fail every running job.
+PROXY_WAIT_BUDGET = env_seconds("CODEX_RUNNER_PROXY_WAIT_SECONDS", 600)
+PROXY_PROBE_INTERVAL = env_seconds("CODEX_RUNNER_PROXY_PROBE_SECONDS", 20)
+PROXY_PROBE_TIMEOUT = 1.5
+
+
+def local_proxy_address(proxy):
+    """(host, port) of a loopback proxy, else None: only a proxy on this machine is worth waiting for."""
+    try:
+        url = urlparse(proxy if "://" in proxy else f"http://{proxy}")
+        host, port = url.hostname or "", url.port
+    except (TypeError, ValueError):
+        return None
+    if not port or not (host in ("localhost", "::1") or host.startswith("127.")):
+        return None
+    return host, port
+
+
+def proxy_listening(address):
+    # shortcut: WSL reaches the Windows loopback only with mirrored networking; probe from Windows if NAT mode is needed.
+    try:
+        with socket.create_connection(address, timeout=PROXY_PROBE_TIMEOUT):
+            return True
+    except OSError:
+        return False
+
+
+def wait_for_proxy(run_dir, attempt, reason, address, budget):
+    """Probe until the proxy listens again. True: it does, False: budget spent, None: the job was cancelled."""
+    deadline = time.monotonic() + budget
+    while (remaining := deadline - time.monotonic()) > 0:
+        delay = min(PROXY_PROBE_INTERVAL, remaining)
+        runner_event(run_dir, attempt, "waiting_proxy", reason, time.time() + delay)
+        if wait_for_cancel(run_dir, delay):
+            return None
+        if proxy_listening(address):
+            return True
+    return False
 
 
 def acquire_file_lock(path, blocking=False):
@@ -1962,6 +2014,8 @@ def note_model_ran(key):
 def release_error(state):
     """The failure dsh-agy-link settles a lease on. An unresolvable model on an account that has run it is reported as
     such, not verbatim: dsh-agy-link reads "model X is not recognized" as the account refusing the model and benches it."""
+    if state and state.get("proxy_down"):
+        return AGY_PROXY_DOWN_RELEASE
     error = (state and (state["error"] or state["end_reason"])) or "agy ended without a completed turn"
     if (state and (state.get("tools_seen") or state.get("commands") or state.get("file_changes")
                    or state.get("prompt_delivered") or model_known(state)) and AGY_UNKNOWN_MODEL_KEY.search(error)):
@@ -2002,7 +2056,8 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     every queue and outside process.lock, so a waiting job never holds it, and released once agy has exited."""
     pool = getattr(args, "agy_pool", None) if getattr(args, "engine", None) == "gemini" else None
     if not pool:
-        return run_process(args, prompt, run_dir, thread_id, repeat_guard)
+        state = run_process(args, prompt, run_dir, thread_id, repeat_guard)
+        return note_proxy_down(state, run_dir, args.agy_proxy) if getattr(args, "engine", None) == "gemini" else state
     import agy_runner
     account_ids = getattr(args, "agy_account_ids", None)
     if not account_ids and re.search(r"(?:^|-)neon(?:-|$)", (args.model or "").strip(), re.I):
@@ -2075,7 +2130,7 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
                             run_dir, thread_id, repeat_guard)
         state["agy_leased"] = lease.account is not None
         state["model_ran_here"] = model_ran_recently(ran_key)
-        return state
+        return note_proxy_down(state, run_dir, proxy)
     finally:
         ok = state is not None and state["completed"] and not state["failed"]
         if ok:
@@ -2665,6 +2720,30 @@ def infra_failure(kind, state):
         kind in ("permanent", "provider_permanent") and bool(PROVIDER_PERMANENT.search(error) or "quota" in error.lower()))
 
 
+def stderr_tail(state, run_dir):
+    try:
+        with open(run_dir / "stderr.log", "rb") as f:
+            f.seek(max(state["stderr_offset"], f.seek(0, os.SEEK_END) - 8000))
+            text = f.read().decode("utf-8", "replace")[-2000:]
+    except OSError:
+        return ""
+    # The runner's own lease and brain-monitor notes are not why agy stopped.
+    return "\n".join(line for line in text.splitlines()
+                     if not line.startswith(("dsh-agy-link lease:", BRAIN_MONITOR_NOTE)))
+
+
+def note_proxy_down(state, run_dir, proxy):
+    """Set state["proxy_down"] when agy failed the way it does without its local proxy and the port really is closed."""
+    address = local_proxy_address(proxy) if proxy else None
+    if not address or (state["completed"] and not state["failed"]) or state["end_reason"]:
+        return state
+    text = state["error"] or state.get("_stderr_tail") or ("stderr_offset" in state and stderr_tail(state, run_dir)) or ""
+    if (AGY_PROXY_REFUSED.search(text) or (AGY_MODEL_UNRESOLVED.search(text) and not agy_model_list_loaded(text))) \
+            and not proxy_listening(address):
+        state["proxy_down"] = address
+    return state
+
+
 def classify(state, run_dir):
     """Return (error_kind, retryable) for an attempt that did not complete."""
     if state["end_reason"] == "timeout":
@@ -2682,19 +2761,11 @@ def classify(state, run_dir):
         text = state.pop("_stderr_tail").strip()
         state["error"] = text[-500:] or None
     if not state["failed"] and not text:
-        try:
-            with open(run_dir / "stderr.log", "rb") as f:
-                f.seek(max(state["stderr_offset"], f.seek(0, os.SEEK_END) - 8000))
-                text = f.read().decode("utf-8", "replace")[-2000:]
-            # The runner's own lease and brain-monitor notes are not why agy stopped.
-            text = "\n".join(line for line in text.splitlines()
-                             if not line.startswith(("dsh-agy-link lease:", BRAIN_MONITOR_NOTE)))
-        except OSError:
-            text = ""
+        text = stderr_tail(state, run_dir)
         engine = "Gemini" if gemini else "Codex"
         state["error"] = text.strip()[-500:] or f"{engine} exited without turn.completed"
     if gemini:
-        if state.get("agy_never_started"):
+        if state.get("agy_never_started") or state.get("proxy_down"):
             return "transient", True
         if "agy permission denied" in text.lower():
             return "permission_denied", False
@@ -5766,6 +5837,8 @@ def execute(args, prompt, run_dir):
         switches = 0
         router_retries = 0
         router_budget_used = 0.0
+        proxy_retries = 0
+        proxy_waited = 0.0
         router_probes = []
         last_error_kind = None
         report_only = False
@@ -5925,7 +5998,7 @@ def execute(args, prompt, run_dir):
                 continue
             # A refused lease is safe to retry only when the provider provably never started; a read timeout
             # may leave an accepted request behind, even for read-only or resumed jobs.
-            non_router_attempts = attempt - switches - router_retries
+            non_router_attempts = attempt - switches - router_retries - proxy_retries
             if kind == "router_down":
                 can_retry = not report_only and retryable and args.retries > 0
             else:
@@ -5935,7 +6008,30 @@ def execute(args, prompt, run_dir):
                               (not state.get("lease_error") and
                                (args.sandbox == "read-only" or thread_id))))
             details = provider_failure_fields(state)
-            if kind == "router_down":
+            proxy_back = False
+            # Without its proxy agy did nothing, so a job that shows no activity may start over even when it writes.
+            if (state.get("proxy_down") and kind == "transient" and not report_only and args.retries > 0
+                    and (args.sandbox == "read-only" or thread_id or not (
+                        state.get("commands") or state.get("tools_seen") or state.get("file_changes")))):
+                wait_started = time.monotonic()
+                proxy_back = wait_for_proxy(run_dir, attempt, kind, state["proxy_down"],
+                                            min(PROXY_WAIT_BUDGET - proxy_waited, task_deadline - wait_started))
+                if proxy_back is None:
+                    return cancelled()
+                proxy_waited += time.monotonic() - wait_started
+                if proxy_back:
+                    proxy_retries += 1
+                else:
+                    can_retry = False
+                    details["retry_budget_exhausted"] = True
+                    host, port = state["proxy_down"]
+                    state["error"] = (f"Local proxy {host}:{port} stayed unreachable for {round(proxy_waited)}s; "
+                                      f"{state.get('error') or 'agy could not reach the Google API'}")
+                    if time.monotonic() >= task_deadline:
+                        kind, retryable = "timeout", False
+            if proxy_back:
+                can_retry, delay = True, 0
+            elif kind == "router_down":
                 delay = min(ROUTER_PROBE_INTERVAL, max(0.0, args.backoff))
                 remaining_budget = min(task_deadline - time.monotonic(), ROUTER_PROBE_BUDGET - router_budget_used)
                 if can_retry and (delay >= remaining_budget
@@ -5965,7 +6061,8 @@ def execute(args, prompt, run_dir):
                         **changed, **diff(), "repeat_guard": repeat_guard.summary()})
             if kind == "router_down":
                 router_retries += 1
-            runner_event(run_dir, attempt, "retry_wait", kind, time.time() + delay, **details)
+            if not proxy_back:
+                runner_event(run_dir, attempt, "retry_wait", kind, time.time() + delay, **details)
             sleep_started = time.monotonic()
             if wait_for_cancel(run_dir, delay):
                 return cancelled()
@@ -6225,7 +6322,7 @@ def extract_phase_timings(events_path, finished_at=None):
             lock_wait_s += dt
         elif phase == "engine_wait":
             engine_wait_s += dt
-        elif phase == "retry_wait":
+        elif phase in ("retry_wait", "waiting_proxy"):
             retry_wait_s += dt
         elif phase in ("codex_running", "gemini_running", "codex_reconnecting"):
             running_s += dt

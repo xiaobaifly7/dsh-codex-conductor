@@ -5,6 +5,7 @@ import * as nodeFs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const reloadQuery = new URL(import.meta.url).search;
 const { getRawFs } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
+const { controlsClash, CLASH_ADVICE } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
 const currentFs = () => getRawFs?.().fs ?? nodeFs;
 const rawRealpathSync = (...args) => currentFs().realpathSync(...args);
 const rawStatSync = (...args) => currentFs().statSync(...args);
@@ -1393,6 +1394,15 @@ function readsSecretPath(exec, cwd = exec?.agent?.session?.header?.cwd) {
   const base = args.workdir ?? args.cwd ?? cwd;
   return SECRET_PATH.test(args.command) || [base, args.dir, args.pattern, ...extractWriteTargets(args, name)]
     .some(file => typeof file === 'string' && (SECRET_PATH.test(file) || SECRET_PATH.test(normPath(resolveCandidatePath(file, base)))));
+}
+
+// 对所有会话生效，包括直接执行模式；只看命令类参数，读写文件和派单参数不在这里判。
+export function clashRefusal(exec) {
+  let args = exec?.arguments;
+  if (String(exec?.name ?? '').toLowerCase() === 'tool_call') {
+    try { args = parsed(parsed(args)?.arguments); } catch { return undefined; }
+  }
+  return ['command', 'cmd', 'script', 'code'].some(key => controlsClash(args?.[key])) ? `[codex-conductor] 已拒绝。${CLASH_ADVICE}` : undefined;
 }
 
 // 返回拒绝理由（字符串）或 undefined（放行）。

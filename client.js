@@ -794,7 +794,7 @@ window.__ModuleLoader__.load({
       const executionText = { running: '运行中', completed: '已结束', failed: '执行失败', cancelled: '已取消', unknown: '状态待确认' };
       const pageJobs = jobs?.jobs ?? [];
       const verificationText = { unreviewed: '未核验', verified: '已通过', report_accepted: '未核验（核验已暂停）', needs_changes: '待修正', accepted_deviations: '已接受偏差', invalid: '记录异常' };
-      const phaseText = { lock_wait: '排队等待目录写锁', preparing: '准备任务环境', engine_wait: '排队等待 Gemini 名额', codex_running: 'Codex 执行中', codex_reconnecting: '正在重连' };
+      const phaseText = { lock_wait: '排队等待目录写锁', preparing: '准备任务环境', engine_wait: '排队等待 Gemini 名额', waiting_proxy: '等待本机代理恢复', codex_running: 'Codex 执行中', codex_reconnecting: '正在重连' };
       const when = (value) => new Date(value).toLocaleString('zh-CN');
 
       // 规划提示词和给 Codex 的固定要求共用这一段界面；planner 沿用原有的请求体。

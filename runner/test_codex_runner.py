@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -14075,6 +14076,133 @@ class RunnerTests(unittest.TestCase):
                 summary = self.control("summary", *extra)
                 self.assertEqual((summary["usage_total"], summary["usage_unknown_groups"]),
                                  ({"input_tokens": 30, "output_tokens": 1}, 1), summary)
+
+
+class LocalProxyWaitTests(unittest.TestCase):
+    """A restarting local proxy closes its port for minutes; jobs must wait for it instead of spending three quick retries."""
+    REFUSED = ("proxyconnect tcp: dial tcp 127.0.0.1:7890: connectex: No connection could be made because the target "
+               "machine actively refused it.")
+    UNRESOLVED = "invalid model selection: model gemini-4-neon-high is not recognized as a known model"
+
+    def run_job(self, errors, *, listening, proxy="http://127.0.0.1:7890", budget=5, retries=2, timeout=60, pool=False,
+                activity=None, on_probe=None, extra=()):
+        import agy_runner
+        import codex_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parser = runner.Parser()
+            runner.add_task_arguments(parser)
+            cwd = root / "work"
+            cwd.mkdir()
+            argv = ["--cwd", str(cwd), "--engine", "gemini", "--agy-command", "agy.exe", "--sandbox", "workspace-write",
+                    "--no-diff", "--retries", str(retries), "--timeout", str(timeout), "--backoff", "0", "--agy-proxy", proxy, *extra]
+            if pool:
+                argv += ["--agy-pool", str(root / "pool.json")]
+            pending, probes, calls = list(errors), [], []
+
+            def process(options, prompt, run_dir, thread_id, repeat_guard=None):
+                calls.append(prompt)
+                state = {**runner.attempt_state(thread_id), "engine": "gemini"}
+                error = pending.pop(0) if pending else None
+                if error is None:
+                    return {**state, "completed": True, "last_text": "ok"}
+                return {**state, "failed": True, "error": error, **(activity or {})}
+
+            def probe(address):
+                probes.append(address)
+                if on_probe:
+                    on_probe(root / "run", len(probes))
+                return listening(len(probes))
+
+            lease = mock.Mock(account={"id": "one"}, env={})
+            lease.acquire.return_value = ("home", proxy)
+            started = time.monotonic()
+            with mock.patch.object(runner, "HOME", root / "home"), \
+                    mock.patch.object(agy_runner, "AccountLease", return_value=lease), \
+                    mock.patch.object(runner, "PROXY_WAIT_BUDGET", budget), \
+                    mock.patch.object(runner, "PROXY_PROBE_INTERVAL", 0.05), \
+                    mock.patch.object(runner, "proxy_listening", side_effect=probe), \
+                    mock.patch.object(runner, "run_process", side_effect=process):
+                result = runner.execute(parser.parse_args(argv), "task", root / "run")
+            events = [json.loads(line) for line in (root / "run" / "events.jsonl").read_text("utf-8").splitlines()]
+            return SimpleNamespace(result=result, calls=calls, probes=probes, lease=lease, elapsed=time.monotonic() - started,
+                                   phases=[e["phase"] for e in events if e.get("type") == "runner.phase"],
+                                   waits=[e for e in events if e.get("phase") == "waiting_proxy"])
+
+    def test_closed_port_waits_past_the_retry_count_and_continues_once_it_listens(self):
+        for error in (self.REFUSED, self.UNRESOLVED):
+            with self.subTest(error=error):
+                # Two outages with one configured retry: waiting does not consume it.
+                run = self.run_job([error, error, error], listening=lambda n: n in (4, 6, 8), retries=1)
+                self.assertEqual(run.result["status"], "completed", run.result)
+                self.assertEqual(len(run.calls), 4)
+                self.assertNotIn("retry_wait", run.phases)
+                self.assertEqual(run.probes[0], ("127.0.0.1", 7890))
+                for event in run.waits:
+                    self.assertGreaterEqual(event["retry_at"], event["time"] - 0.01)
+
+    def test_open_port_keeps_the_original_classification(self):
+        run = self.run_job([self.UNRESOLVED], listening=lambda n: True)
+        self.assertEqual((run.result["status"], run.result["error_kind"]), ("failed", "provider_permanent"))
+        self.assertEqual((len(run.calls), run.waits), (1, []))
+        # A loaded model list proves the API was reached, and a remote proxy is not this machine's to wait for.
+        loaded = self.UNRESOLVED + "\nAvailable models:\n  gemini-4-hydrogen\n"
+        for error, proxy in ((loaded, "http://127.0.0.1:7890"), (self.UNRESOLVED, "http://proxy.invalid:7890")):
+            with self.subTest(proxy=proxy):
+                run = self.run_job([error], listening=lambda n: False, proxy=proxy)
+                self.assertEqual((run.result["error_kind"], run.probes, run.waits), ("provider_permanent", [], []))
+
+    def test_wait_is_capped_and_reports_the_proxy(self):
+        run = self.run_job([self.UNRESOLVED], listening=lambda n: False, budget=0.2)
+        self.assertEqual((run.result["status"], run.result["error_kind"]), ("failed", "transient"))
+        self.assertTrue(run.result["retry_budget_exhausted"])
+        self.assertTrue(run.result["infra_failure"])
+        self.assertIn("Local proxy 127.0.0.1:7890 stayed unreachable", run.result["error"])
+        self.assertEqual(len(run.calls), 1)
+
+    def test_cancel_and_task_timeout_end_the_wait_at_once(self):
+        import codex_runner as runner
+        cancelled = self.run_job([self.REFUSED], listening=lambda n: False, budget=30,
+                                 on_probe=lambda run_dir, n: n == 3 and (run_dir / runner.CANCEL_REQUEST).touch())
+        self.assertEqual(cancelled.result["status"], "cancelled")
+        self.assertLess(cancelled.elapsed, 10)
+        expired = self.run_job([self.REFUSED], listening=lambda n: False, budget=30, timeout=1)
+        self.assertEqual((expired.result["status"], expired.result["error_kind"]), ("failed", "timeout"))
+        self.assertLess(expired.elapsed, 10)
+
+    def test_a_writer_that_already_worked_is_not_started_over_without_its_conversation(self):
+        run = self.run_job([self.REFUSED], listening=lambda n: False, activity={"commands": 1, "tools_seen": 1})
+        self.assertEqual((run.result["status"], len(run.calls), run.waits), ("failed", 1, []))
+
+    def test_pool_account_is_neither_blamed_nor_switched(self):
+        import codex_runner as runner
+        run = self.run_job([self.UNRESOLVED], listening=lambda n: n == 2, pool=True)
+        self.assertEqual(run.result["status"], "completed", run.result)
+        self.assertEqual(run.lease.release.call_args_list[0], mock.call(False, runner.AGY_PROXY_DOWN_RELEASE))
+        self.assertNotIn("not recognized", runner.AGY_PROXY_DOWN_RELEASE)
+        self.assertNotIn("account_switch", run.phases)
+
+    def test_probe_and_stderr_detection_use_the_real_port(self):
+        import codex_runner as runner
+        with socket.create_server(("127.0.0.1", 0)) as server, tempfile.TemporaryDirectory() as directory:
+            port = server.getsockname()[1]
+            (Path(directory) / "stderr.log").write_text(self.REFUSED, "utf-8")
+            state = lambda: {**runner.attempt_state(None), "stderr_offset": 0}
+            proxy = f"http://user:secret@localhost:{port}"
+            self.assertNotIn("proxy_down", runner.note_proxy_down(state(), Path(directory), f"127.0.0.1:{port}"))
+            server.close()
+            self.assertEqual(runner.note_proxy_down(state(), Path(directory), proxy)["proxy_down"], ("localhost", port))
+        for proxy in ("http://127.0.0.1", "http://127.0.0.1:bad", "", None):
+            self.assertIsNone(runner.local_proxy_address(proxy))
+
+    def test_wait_counts_as_retry_time_not_running_time(self):
+        import codex_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / "events.jsonl"
+            events.write_text("".join(json.dumps({"type": "runner.phase", "phase": phase, "time": at}) + "\n" for phase, at in
+                                      (("gemini_running", 100), ("waiting_proxy", 105), ("waiting_proxy", 125), ("gemini_running", 145))), "utf-8")
+            timings = runner.extract_phase_timings(events, 150)
+        self.assertEqual((timings["running_s"], timings["retry_wait_s"]), (10, 40))
 
 
 class ProviderRetryTests(unittest.TestCase):

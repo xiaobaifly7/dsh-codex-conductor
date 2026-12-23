@@ -52,7 +52,7 @@ const {
 const { registerAutoAnswer, AUTO_ANSWER_DEFAULTS } = await import(new URL(`./autoanswer.mjs${reloadQuery}`, import.meta.url));
 const {
   PS_SYNTAX, normPath, under, inWorkspace, splitCommand, readOnlyCommand, decide, knownTool, wslPath,
-  permitBlockedReason, bindPlannerTools, createProductReads, PRODUCT_DENY_HINT, plannerReadTargets, readPath,
+  permitBlockedReason, bindPlannerTools, createProductReads, PRODUCT_DENY_HINT, plannerReadTargets, readPath, clashRefusal,
 } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const {
   repoFor, within, relocate, relocateText, mainRepoGitWrite, openWorktree, mergeWorktree, worktreeStatus,
@@ -134,7 +134,7 @@ const {
   runRunner, errorText, validateNativeState, createConductor, unknownState, HISTORY_PAGE, cancelUnconfirmed,
   TASK_TIMEOUT_GUIDANCE, TASK_TIMEOUT_PARAMETER, loadedGateway, runnerArgv, runProcess,
 } = await import(new URL(`./runner-bridge.mjs${reloadQuery}`, import.meta.url));
-const { PREDISPATCH_COUNTERS, readCloseoutStats, closeoutStatsReads } = await import(new URL(`./closeout-stats.mjs${reloadQuery}`, import.meta.url));
+const { PREDISPATCH_COUNTERS, readCloseoutStats, closeoutStatsReads, appendBoundedJsonl } = await import(new URL(`./closeout-stats.mjs${reloadQuery}`, import.meta.url));
 const { name, settings } = await import(new URL(`./settings.mjs${reloadQuery}`, import.meta.url));
 const {
   productPaths, PLANNER_TEMPLATE, PLANNER_GEMINI_FALLBACK, EXECUTOR_TEMPLATE, plannerPrompt, plannerSection, evidenceDirectory,
@@ -2543,7 +2543,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const line = Number.isInteger(hit.line) ? hit.line : null;
       return { at: new Date().toISOString(), session_id: owner ?? null,
         rule: hit.rule, subrule: hit.subrule ?? null,
-        severity: ['M1', 'M2', 'M3'].includes(hit.rule) && mode === 'warn' ? 'warn' : hit.severity ?? 'block', tool,
+        severity: ['M1', 'M2', 'M3', 'M7'].includes(hit.rule) && mode === 'warn' ? 'warn' : hit.severity ?? 'block', tool,
         field, task_line: field === 'task' ? line : null, field_line: line,
         job_id: null, excerpt: predispatchExcerpt(hit, source, cfg.redactLiterals) };
     });
@@ -2572,7 +2572,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const hintedTurns = new Map();
   const handoverHint = (agent) => {
     const value = history.observe(agent);
-    if (!value?.suggest) return '';
+    // 用户关了自动交接，就连建议也不提。
+    if (!value?.suggest || cfg.autoHandover.mode === 'off') return '';
     const log = agent.session.log;
     let turn;
     for (let i = log.length - 1; i >= Math.max(0, log.length - 200) && turn === undefined; i--) turn = log[i]?.data?.turn;
@@ -4265,7 +4266,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const progress = (value) => {
       bridgeErrors = 0;
       if (value.log_dir) state.logDir = value.log_dir;
-      const phase = { lock_wait: '排队等待目录写锁', preparing: '准备任务环境', engine_wait: '排队等待 Gemini 名额', router_check: '检查路由', codex_running: jobEngine(value) === 'gemini' ? 'Gemini 执行中' : 'Codex 执行中', codex_reconnecting: 'Codex 正在重连模型服务', retry_wait: '等待重试', finalizing: '整理最终结果' }[value.phase] ?? value.phase;
+      const phase = { lock_wait: '排队等待目录写锁', preparing: '准备任务环境', engine_wait: '排队等待 Gemini 名额', waiting_proxy: '等待本机代理恢复', router_check: '检查路由', codex_running: jobEngine(value) === 'gemini' ? 'Gemini 执行中' : 'Codex 执行中', codex_reconnecting: 'Codex 正在重连模型服务', retry_wait: '等待重试', finalizing: '整理最终结果' }[value.phase] ?? value.phase;
       const stage = [phase, value.attempt > 0 && `第 ${value.attempt} 轮`,
         value.last_error_kind && `上次错误 ${value.last_error_kind}`,
         value.retry_at != null && `约 ${Math.max(0, Math.ceil(value.retry_at - Date.now() / 1000))} 秒后重试`]
@@ -5264,6 +5265,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     } catch {}
   }
 
+  const timingFile = stateDirectory && path.join(stateDirectory, 'dispatch-timing.jsonl');
+
   // routing：插件怎样派出这一单（续接方式、原线程、被接替的线程、同时核验的任务），写进任务 context 供日后从 runner 记录分析。
   const routingOf = (thread, verifyPrevious) => {
     const routing = {
@@ -5304,6 +5307,14 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     rejectSecretText([args, originalTask, continuation], secrets.values(exec?.agent?.id));
     const entered = performance.now();
     const timing = { gate_ms: 0, workspace_ms: guard.workspaceMs ?? 0, account_ms: 0, wsl_ms: 0 };
+    // 分段计时：lap 把上一个记号到现在的时间记进该段。并行的查询只算到实际等待它的那一段。
+    const stages = { jobs_list_ms: 0, closeout_ms: 0, scope_lock_ms: 0, convergence_ms: 0, worktree_slot_ms: 0, spawn_ms: 0, post_spawn_ms: 0 };
+    let mark = entered;
+    const lap = (stage) => {
+      const now = performance.now();
+      if (stage) stages[stage] += now - mark;
+      mark = now;
+    };
     const reject = message => continuation ? continuationError(message) : new Error(message);
     if (cfg.verifyPaused && verificationOf) throw reject(VERIFY_PAUSED);
     try { validateRun(verificationOf ? { ...args, cwd: undefined, ...(args.effort === '' ? { effort: undefined } : {}) } : args); }
@@ -5514,7 +5525,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       } else {
         recordPredispatchHits(ownerKey || null, postCheck.hits.filter(hit => hit.rule !== 'M2'), continuation
           ? { ...continuation, rerun_after_change: args.rerun_after_change } : { ...args, task: originalTask }, tool);
-        const m1m3Blocks = postCheck.blocks.filter(hit => hit.rule === 'M1' || hit.rule === 'M3');
+        const m1m3Blocks = postCheck.blocks.filter(hit => ['M1', 'M3', 'M7'].includes(hit.rule));
         if (cfg.taskBriefGuard === 'block' && m1m3Blocks.length) {
           if (ownerKey && m1m3Blocks.some(hit => hit.rule === 'M1')) m1BlockCounts.set(ownerKey, previousM1Blocks + 1);
           const msg = m1m3Blocks.map(hit => hit.message).join('\n') +
@@ -5587,6 +5598,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     dispatching = activeDispatchTokens.size;
     dispatchGeneration++;
     if (writer) startingWrites.add(writer);
+    let outcome = 'rejected';
+    lap();
     try {
       const owner = exec?.agent?.id;
       if (owner) dispatchedSessions.add(owner);
@@ -5690,8 +5703,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             '用 codex_jobs（status="running"）查看，等其中一个结束后再派同一单，不要改为自己动手。');
         }
       }
+      lap('jobs_list_ms');
       if (closeout) {
         const refusal = await closeout;
+        lap('closeout_ms');
         exec?.signal?.throwIfAborted();
         if (refusal) throw new Error(refusal);
         // 靠本次 verify_previous 的核验放行时，新单和核验都要启动；运行数只够一单时不派，免得待验收任务没人核验。
@@ -5701,6 +5716,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         }
       }
       const jobs = sessionList && await sessionList;
+      lap('jobs_list_ms');
       exec?.signal?.throwIfAborted();
       if (Array.isArray(jobs)) {
         // 带 resume 或续接时，所接的返工链不算本单的上游（那是同一条链），改为继承链上记过的上游，层数照算；新的依赖照样记。
@@ -5736,6 +5752,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (args.rerun_after_change) routing = { ...routing, rerun_after_change: true };
       // 写单派前一次拉取在跑任务列表，供 broadScopeGuard 与 runningVerificationRefusal 共用，避免重复启动 runner。
       // 两者均放行 guard.autoResolve（自动解冲突单使用独立 per-job 槽位且限定冲突文件 scope）。
+      lap('convergence_ms');
       if (owner && args.write === true && !verificationOf && !guard.autoResolve) {
         const running = await listRunningJobs(exec?.signal);
         exec?.signal?.throwIfAborted();
@@ -5749,6 +5766,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         exec?.signal?.throwIfAborted();
         if (refusal) throw reject(refusal);
       }
+      lap('scope_lock_ms');
       // convergenceGuard / historicalGapReview 放行 guard.autoResolve：
       // 理由：convergenceGuard 用于防规划器用相同任务书无限重试，自动解冲突已有独立的单键 2 次 + 目的总上限 4 次硬上限且第 2 次明确携带 prevFailure；
       // historicalGapReview 用于在规划器返工轮继承已结案的历史验收项，不适用于插件生成的冲突解决验收标准。
@@ -5816,6 +5834,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       };
       checkAutomatic();
       const verifySlot = guard.verifySlot ?? null;
+      lap('convergence_ms');
       const slotStarted = performance.now();
       if (!verificationOf && args.write === true && placedWorktree?.worktree?.status === 'open') {
         const physical = await acquirePerJobSlot({
@@ -5871,6 +5890,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         : null;
       const slotMs = performance.now() - slotStarted;
       timing.workspace_ms += Math.round(slotMs);
+      lap('worktree_slot_ms');
       const dispatchedAt = Date.now();
       let startAttempted = false;
       try {
@@ -5903,6 +5923,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             cfg.plannerFallback !== 'off' && !directMode(owner)) {
           routing = { ...routing, planner_authorized: cfg.plannerFallback === 'guarded' && Boolean(plannerIdentity(exec)) };
         }
+        lap('closeout_ms');
+        outcome = 'start_failed';
         started = await conductor.start(args, cwd, undefined, {
           owner: owner ?? null, task: originalTask, acceptance: args.acceptance, write: args.write,
           ...(args.must_verify?.length ? { must_verify: [...new Set(args.must_verify)] } : {}),
@@ -5925,7 +5947,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             guard.onStartAttempted?.();
           },
         });
+        lap('spawn_ms');
+        outcome = started.status;
       } catch (startError) {
+        lap(outcome === 'rejected' ? 'closeout_ms' : 'spawn_ms');
         if (acquiredSlot && !startAttempted) {
           await releaseUnstartedSlot(acquiredSlot, { expectedOwner: acquiredSlot.owner, confirmedNotStarted: true });
         } else if (acquiredSlot) {
@@ -6000,6 +6025,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       await guard.onStarted?.(started);
       rememberJob(started, owner);
+      lap('post_spawn_ms');
     } finally {
       activeDispatchTokens.delete(dispatchToken);
       dispatching = activeDispatchTokens.size;
@@ -6007,9 +6033,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (overrideSlot) hostConvergenceStarts.delete(overrideSlot);
       if (acquiredSlot && !exec?.signal?.aborted) clearActiveDispatchSlot(acquiredSlot.repo, acquiredSlot.slot_id, acquiredSlot.owner);
       if (guard.verifySlot && !exec?.signal?.aborted) clearActiveDispatchSlot(guard.verifySlot.repo, guard.verifySlot.slot_id, guard.verifySlot.verifyOwner);
-      ctx.logger?.info?.(`[codex-conductor] dispatch_timing ${JSON.stringify({
-        job_id: started?.job_id, verification_of: verificationOf, tool: verificationOf ? 'codex_verify' : tool, ...timing,
-      })}`);
+      for (const stage of Object.keys(stages)) timing[stage] = Math.round(stages[stage]);
+      timing.total_ms = Math.round(performance.now() - entered);
+      const record = { job_id: started?.job_id, verification_of: verificationOf, tool: verificationOf ? 'codex_verify' : tool, ...timing };
+      ctx.logger?.info?.(`[codex-conductor] dispatch_timing ${JSON.stringify(record)}`);
+      // 只有编号、枚举和毫秒数；任务正文、路径和会话号都不写。
+      if (timingFile) appendBoundedJsonl(timingFile, { at: new Date().toISOString(), version: loadedIdentity.version, outcome,
+        engine, write: args.write === true, batch: Boolean(exec?.[batchDispatchSymbol]), ...record });
     }
     if (exec?.signal?.aborted) {
       const verifySlot = guard.verifySlot ?? null;
@@ -6408,7 +6438,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (cfg.verifyPaused && args?.verify_previous !== undefined) throw new Error(VERIFY_PAUSED);
     const owner = exec?.agent?.id;
     const started = Date.now();
-    const value = await runExecute.call(this, args, exec);
+    const value = await conductor.shareHistory(() => runExecute.call(this, args, exec));
     // 派过调研采集单的会话，之后派的单（综述单等）也记下产物位置，供来源原话逐字核对。since 是第一次派调研单的时间，核对只读这之后改过的文件。
     if (owner && value?.job_id && (researchTask(args?.task) || researchPending.has(owner))) {
       // 文件时间戳按系统时钟节拍记（Windows 约 16ms），比派单时刻早 1 秒算起。
@@ -6569,7 +6599,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const settledItems = new Array(args.jobs.length);
       let nextIndex = 0;
       const workerCount = Math.min(BATCH_DISPATCH_CONCURRENCY, args.jobs.length);
-      await Promise.all(Array.from({ length: workerCount }, async () => {
+      await conductor.shareHistory(() => Promise.all(Array.from({ length: workerCount }, async () => {
         while (true) {
           const index = nextIndex++;
           if (index >= args.jobs.length) return;
@@ -6589,7 +6619,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             settledItems[index] = { error };
           }
         }
-      }));
+      })));
       const results = [];
       const dispatchedWriters = [];
       const queued = [];
@@ -18736,7 +18766,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         : null;
       const geminiCapLine = geminiCap ? `\n${formatQuotaCapLine(geminiCap)}` : '';
       const line = `本会话消息数 ${value.messages}（建议交接阈值 ${value.threshold || '已关闭'}）` +
-        (value.suggest ? '：建议由操作员交接到新会话。' : '') +
+        (value.suggest && cfg.autoHandover.mode !== 'off' ? '：建议由操作员交接到新会话。' : '') +
         (acceptance?.dispatches ? `\n新派活验收标准：${acceptance.dispatches} 单，平均 ${(acceptance.items / acceptance.dispatches).toFixed(1)} 条，` +
           `${acceptance.over} 单超过提醒阈值（自 ${acceptance.since} 起）` : '') + `${geminiCapLine}\n${closeoutLine}${repeatLine}\n挂起复核（本会话含前任）：${parked} 单\n${ownerDecisionLine(decisions)}\n${ledgerLine(ledger)}`;
       return { ...result, ...(result.value && typeof result.value === 'object'
@@ -18857,6 +18887,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     }
     ctx.tools.guard((exec) => {
       try {
+        const clash = clashRefusal(exec);
+        if (clash) return clash;
         if (directMode(exec?.agent?.id)) return undefined;
         const permit = permitAccess(exec);
         if (permit.denied) return permit.denied;

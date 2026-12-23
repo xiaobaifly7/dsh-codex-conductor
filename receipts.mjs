@@ -289,7 +289,7 @@ function receiptStep(value, acceptance, resumed, { readOnly = value.context?.wri
     ? `用 codex_continue ${value.job_id ?? ''} 续接，只补缺项。`
     : '先核对已有产物，保留原任务书、验收标准、cwd、scope 和原授权，用 codex_run 重新派单' +
       `（builds_on: ${JSON.stringify(value.job_id ? [value.job_id] : [])}），只补缺项，不传 resume。`;
-  if ((value.status === 'running' && value.phase === 'retry_wait') ||
+  if ((value.status === 'running' && ['retry_wait', 'waiting_proxy'].includes(value.phase)) ||
       (value.status === 'failed' && ((value.error_kind === 'provider_permanent' &&
         (value.provider_not_started === true || value.retry_after_ms != null || value.recovery_at)) || value.lease_code ||
         (value.error_kind === 'transient' && (value.provider_not_started || value.retry_after_ms != null || value.recovery_at))))) {

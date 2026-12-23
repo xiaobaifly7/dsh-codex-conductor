@@ -282,7 +282,7 @@ def extract_phase_timings(events_path: Path, finished_at: float | None = None) -
             lock_wait_s += dt
         elif phase == "engine_wait":
             engine_wait_s += dt
-        elif phase == "retry_wait":
+        elif phase in ("retry_wait", "waiting_proxy"):
             retry_wait_s += dt
         elif phase in ("codex_running", "gemini_running", "codex_reconnecting"):
             running_s += dt

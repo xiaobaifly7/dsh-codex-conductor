@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { inspect } from 'node:util';
 import { execFile, spawn } from 'node:child_process';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
@@ -284,6 +285,10 @@ const BRIDGE_TIMEOUT_MS = 120_000;
 // 整段历史一次取完：runner 每取一页都要重读全部匹配任务，按 100 条翻页时耗时随任务数平方增长（2026-11-23 派单前等 11 秒）。
 // 交接链超过 1000 个任务时每次还要翻两页（2026-11-24 一条链 1134 个），上限提到 runner 的 5000。
 const HISTORY_PAGE = 5000;
+// 一次派单内同一会话的整段历史最多复用这么久，超过就重查，免得等锁的派单拿着旧状态判断。
+const HISTORY_REUSE_MS = 15_000;
+const HISTORY_FILTERS = new Set(['owner', 'also_owners', 'started_between', 'limit', 'offset']);
+const READ_COMMANDS = new Set(['list', 'status', 'output', 'summary', 'products', 'thread-size', 'verification-version', 'repeat-guard', 'doctor']);
 const BRIDGE_SLACK_MS = 60_000;
 const MAX_TASK_TIMEOUT_SECONDS = 3 * 60 * 60;
 const TASK_TIMEOUT_GUIDANCE = '预计超过 50 分钟的批量任务，或任务书有明确长测/长任务预算时，传 timeout_seconds（按预算加准备和收尾余量），或拆成多批/续接推进；仅可调大，低于现有执行上限时仍按现有值，最多 10800 秒（3 小时），不传保持原行为。';
@@ -295,7 +300,43 @@ const cancelUnconfirmed = (value) => unknownState(value) || value.cleanup_pendin
   (value.error_kind === 'process_cleanup_failed' && !value.cleanup_confirmed_at) ||
   !['cancelled', 'completed', 'failed'].includes(value.status);
 
-export function createConductor(cfg, run = runRunner, { warn } = {}) {
+export function createConductor(cfg, runner = runRunner, { warn } = {}) {
+  // 本进程每次改动 runner 状态（派单、取消、复核等）前后各加一；加过之后，之前查到的历史一律作废。
+  let mutations = 0;
+  const historyScope = new AsyncLocalStorage();
+  const run = (config, argv, options) => {
+    if (READ_COMMANDS.has(argv[0])) return runner(config, argv, options);
+    const scope = historyScope.getStore();
+    // 自己派出之后的查询（等待、收尾、回执）都要看最新状态，不再复用。
+    if (scope) scope.closed = true;
+    mutations++;
+    const result = runner(config, argv, options);
+    const settled = () => { mutations++; };
+    Promise.resolve(result).then(settled, settled);
+    return result;
+  };
+  // fn 执行期间，同一会话的整段历史（list --limit 5000）只查一次；批量派单的各张单共用外层的结果。
+  function shareHistory(fn) {
+    const scope = { entries: historyScope.getStore()?.entries ?? new Map(), closed: false };
+    return historyScope.run(scope, fn).finally(() => { scope.closed = true; });
+  }
+  async function sharedHistory(scope, argv, filters, signal) {
+    const [since, until] = filters.started_between ?? [];
+    // 截止时间总是“现在加一天”，每次都不同但不影响结果，不计入键。
+    const key = JSON.stringify([filters.owner, filters.also_owners ?? [], since, until * 1000 > Date.now() ? 'open' : until, filters.offset ?? 0]);
+    const usable = page => Array.isArray(page?.jobs) && !page.error_kind && page.status !== 'failed';
+    const known = scope.entries.get(key);
+    if (known?.mutations === mutations && performance.now() - known.at < HISTORY_REUSE_MS) {
+      const page = await known.page.catch(() => undefined);
+      if (usable(page) && known.mutations === mutations && !scope.closed) return structuredClone(page);
+      return query(argv, signal);
+    }
+    const page = query(argv, signal);
+    scope.entries.set(key, { page, mutations, at: performance.now() });
+    const value = await page;
+    // 调用方会改动列表行，留在缓存里的那份保持原样。
+    return usable(value) ? structuredClone(value) : value;
+  }
   async function query(argv, signal, timeoutMs = QUERY_TIMEOUT_MS) {
     try {
       return await queryWithTimeout((signal) => run(cfg, argv, { signal, timeoutMs }), signal, timeoutMs);
@@ -429,6 +470,9 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
     if (filters.rework_for) argv.push('--rework-for', filters.rework_for);
     if (filters.started_between) argv.push('--started-between', ...filters.started_between.map(String));
     for (const id of filters.job_ids ?? []) argv.push('--job-id', id);
+    const scope = historyScope.getStore();
+    if (scope && !scope.closed && filters.owner !== undefined && filters.limit === HISTORY_PAGE &&
+        Object.keys(filters).every(key => filters[key] === undefined || HISTORY_FILTERS.has(key))) return sharedHistory(scope, argv, filters, signal);
     return query(argv, signal);
   }
 
@@ -477,7 +521,7 @@ export function createConductor(cfg, run = runRunner, { warn } = {}) {
   };
   const issueRefusalPermit = (jobId, payload, signal, approval) =>
     run(cfg, ['refusal-permit', jobId], { stdin: JSON.stringify(payload), signal, timeoutMs: BRIDGE_TIMEOUT_MS, approval });
-  return { start, startPlannerPatch, waitJob, cancel, list, output, review, summary, products, doctor, rollback, threadSize, repeatGuard, verificationVersion, recordRiskTierSkip, issueRefusalPermit };
+  return { shareHistory, start, startPlannerPatch, waitJob, cancel, list, output, review, summary, products, doctor, rollback, threadSize, repeatGuard, verificationVersion, recordRiskTierSkip, issueRefusalPermit };
 }
 
 export {
