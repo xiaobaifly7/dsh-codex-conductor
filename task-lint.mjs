@@ -693,11 +693,13 @@ const CLASH_CONTROL = [
   new RegExp(`${CLASH_NAME}.*(?:\\|\\s*(?:stop-process|spps|kill)\\b|\\b(?:delete|terminate)\\b)`, 'i'),
   // 启动：Start-Process、start、explorer、Invoke-Item 后面跟着它，或它自己就在命令位
   new RegExp(`(?:^|[^\\w-])(?:start-process|saps|start|invoke-item|ii|explorer(?:\\.exe)?)\\s.*${CLASH_NAME}`, 'i'),
-  new RegExp(`(?:^|[|(){}]|\\s/c)\\s*(?:[&.]\\s*)?(?:["'][^"']*${CLASH_EXE}["']|(?:\\\\ |[^\\s"'|(){}])*${CLASH_EXE})`, 'i'),
+  // 括号里的带引号路径多半是函数参数（Exists("…")），只有整条命令以括号开头或带 & 才算启动；/c: 是 findstr 的写法。
+  new RegExp(`(?:^\\s*\\(?|[|){}]|\\(\\s*(?=[&.])|\\s/c(?=[\\s"']))\\s*(?:[&.]\\s*)?["'][^"']*${CLASH_EXE}["']`, 'i'),
+  new RegExp(`(?:^|[|(){}]|\\s/c(?=\\s))\\s*(?:[&.]\\s*)?(?:\\\\ |[^\\s"'|(){}])*${CLASH_EXE}`, 'i'),
 ];
 const CLASH_MENTION = /^\s*(?:rg|grep|findstr|select-string|echo|write-output|write-host|git|cat|get-content)\b[^|]*$/i;
 export const CLASH_ADVICE = "不要直接启动或强杀 clash-verge.exe：从 DSH 启动会读到隔离配置，本机代理端口变掉，在跑的任务全部断网。" +
-  "需要重启时用已有的 Windows 计划任务 Start-ScheduledTask -TaskName 'Clash Verge (Admin)'，" +
+  "用户已授权重启时，用已有的 Windows 计划任务 Start-ScheduledTask -TaskName 'Clash Verge (Admin)'，" +
   '再确认 127.0.0.1:7890 恢复监听（Test-NetConnection 127.0.0.1 -Port 7890）。计划任务拉不起来就停下，请用户处理。';
 
 export function controlsClash(command) {
@@ -705,14 +707,24 @@ export function controlsClash(command) {
   return command.split(/\r?\n|;|&&|\|\|/).some(part => !CLASH_MENTION.test(part) && CLASH_CONTROL.some(re => re.test(part)));
 }
 
-// M7：任务书要求执行端直接启动或强杀 clash-verge.exe。写明“不要、禁止”的行，以及讨论如何检测拦截的行不算。
+// M7：任务书要求执行端直接启动或强杀 clash-verge.exe。写明“不要、禁止”的行、禁止标题下的列表、描述运行状态的行，以及讨论如何检测拦截的行不算。
 const M7_EXE = /clash-verge\.exe(?![\w.-])/i;
-const M7_VERB = /强杀|杀掉|杀死|结束|终止|关闭|重启|启动|拉起|运行|\b(?:re)?(?:start|launch)\b|\bkill\b/i;
+const M7_VERB = /强杀|杀掉|杀死|(?<!是否|已经?|正?在|未|没有?)(?:结束|终止|关闭|重启|启动|拉起|运行(?=[^，。；;,]*clash-verge))(?!时间|时刻|状态|情况|参数|方式|中|项|日志|记录)|\b(?:re)?(?:start|launch)\b|\bkill\b/i;
 const M7_NEGATED = /不要|不得|不能|不可|不准|禁止|严禁|切勿|勿|别|避免|拦截|阻断|检测|\b(?:never|not|don't|avoid|forbid|block)\b/i;
+const M7_NOT_DOING = /不(?:直接|重启|启动|启停|停止|强杀|结束|终止|关闭)/;
+const M7_BAN_HEADING = /禁止|严禁|不得|不要|不许|不准|不可|切勿/;
 function scanM7ClashOnField(field, text, toolName) {
-  return text.split(/\r?\n/).flatMap((raw, i) => (controlsClash(raw) || (M7_EXE.test(raw) && M7_VERB.test(raw))) && !M7_NEGATED.test(raw)
-    ? [{ rule: 'M7', subrule: 'M7-clash-control', severity: 'block', field, line: i + 1, excerpt: clipExcerpt(raw.trim()), matched: 'clash-verge',
-      message: `${toolName}: [M7 本机代理启停拦截] ${field} 第 ${i + 1} 行要求直接启停 Clash。${CLASH_ADVICE}未启动执行端。` }] : []);
+  let banned = false;
+  return text.split(/\r?\n/).flatMap((raw, i) => {
+    if (/^\s*#|[:：]\**\s*$/.test(raw)) banned = M7_BAN_HEADING.test(raw);
+    else if (raw.trim() && !/^\s*(?:[-*•]|\d+[.、)）])/.test(raw)) banned = false;
+    // 中文句子以程序名开头是在说它，不是命令行。
+    const command = raw.replace(/^\s*\S*clash-verge\.exe(?=.*[\u4e00-\u9fff])/i, '');
+    return !banned && (controlsClash(command) || (M7_EXE.test(raw) && M7_VERB.test(raw))) &&
+        ![M7_NEGATED, NEGATION_MARKER, M7_NOT_DOING].some(re => re.test(raw))
+      ? [{ rule: 'M7', subrule: 'M7-clash-control', severity: 'block', field, line: i + 1, excerpt: clipExcerpt(raw.trim()), matched: 'clash-verge',
+        message: `${toolName}: [M7 本机代理启停拦截] ${field} 第 ${i + 1} 行要求直接启停 Clash。${CLASH_ADVICE}未启动执行端。` }] : [];
+  });
 }
 
 function isLikelyFakeToken(token) {

@@ -190,6 +190,9 @@ const BLOCKED = [
   'cmd.exe /c start "" "D:\\software\\clash\\Clash Verge\\clash-verge.exe"',
   '/mnt/d/software/clash/Clash\\ Verge/clash-verge.exe &',
   'Start-Sleep 2; Start-Process clash-verge.exe',
+  '("/mnt/d/software/clash/Clash Verge/clash-verge.exe" &)',
+  '$p = (& "D:\\software\\clash\\Clash Verge\\clash-verge.exe")',
+  'cmd /c clash-verge.exe',
 ];
 const ALLOWED = [
   "Start-ScheduledTask -TaskName 'Clash Verge (Admin)'",
@@ -202,6 +205,9 @@ const ALLOWED = [
   'Copy-Item clash-verge.yaml clash-verge.yaml.bak',
   'Test-NetConnection 127.0.0.1 -Port 7890',
   'taskkill /IM notepad.exe',
+  '[IO.File]::Exists("D:\\software\\clash\\Clash Verge\\clash-verge.exe")',
+  "foreach ($n in @('clash-verge.exe', 'verge-mihomo.exe')) { Get-Process $n }",
+  'tasklist | findstr /i /c:clash-verge.exe',
 ];
 
 test('clash guard: commands that kill or launch clash-verge.exe are refused in every session', t => {
@@ -221,11 +227,15 @@ test('clash guard: commands that kill or launch clash-verge.exe are refused in e
 
 test('clash guard: a brief that tells the executor to control clash-verge.exe is not dispatched', async t => {
   const hits = task => lintTaskBrief({ task, acceptance: ['端口恢复监听'] }).hits.filter(hit => hit.rule === 'M7');
-  for (const line of ['先强杀 clash-verge.exe 再继续', '重启 clash-verge.exe 使配置生效', 'Stop-Process -Name clash-verge']) {
+  for (const line of ['先强杀 clash-verge.exe 再继续', '重启 clash-verge.exe 使配置生效', 'Stop-Process -Name clash-verge', '运行 D:\\software\\clash\\clash-verge.exe',
+    'clash-verge.exe 未启动时启动它']) {
     assert.equal(hits(`核对端口。\n${line}`)[0]?.line, 2, line);
   }
   for (const line of ['不要直接启动 clash-verge.exe', '禁止 taskkill /IM clash-verge.exe', "用 Start-ScheduledTask 'Clash Verge (Admin)' 重启 Clash",
-    '读取 clash-verge.exe 的文件版本']) assert.equal(hits(line).length, 0, line);
+    '读取 clash-verge.exe 的文件版本', '不直接启动或强杀 `clash-verge.exe`', '无需重启 clash-verge.exe', '不重启 clash-verge.exe',
+    '确认 clash-verge.exe 正在运行', '只读核对 clash-verge.exe 是否在运行、启动时间', 'clash-verge.exe 进程未重启，PID 不变', 'clash-verge.exe PID 不变',
+    '禁止事项：\n- 推送代码\n- 重启 clash-verge.exe']) assert.equal(hits(line).length, 0, line);
+  assert.equal(hits('禁止事项：\n- 推送代码\n\n步骤：\n- 重启 clash-verge.exe').length, 1);
   assert.ok(lintContinuationDelta({ resolution: '直接启动 clash-verge.exe' }).blocks.some(hit => hit.rule === 'M7'));
   const h = load(t);
   await assert.rejects(h.tools.codex_run.execute({ ...RUN, task: '修改端口后重启 clash-verge.exe' }, { agent: agentAt() }), /M7[\s\S]*Clash Verge \(Admin\)/);
