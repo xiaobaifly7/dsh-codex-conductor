@@ -2057,7 +2057,7 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
     pool = getattr(args, "agy_pool", None) if getattr(args, "engine", None) == "gemini" else None
     if not pool:
         state = run_process(args, prompt, run_dir, thread_id, repeat_guard)
-        return note_proxy_down(state, run_dir, args.agy_proxy) if getattr(args, "engine", None) == "gemini" else state
+        return note_proxy_down(state, run_dir, getattr(args, "agy_proxy", None)) if getattr(args, "engine", None) == "gemini" else state
     import agy_runner
     account_ids = getattr(args, "agy_account_ids", None)
     if not account_ids and re.search(r"(?:^|-)neon(?:-|$)", (args.model or "").strip(), re.I):

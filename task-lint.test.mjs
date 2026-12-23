@@ -20,7 +20,9 @@ test('模块导出契约：导出名与设计文档 3.1 节完全一致', () => 
   assert.deepEqual(
     Object.keys(taskLintMod).sort(),
     [
+      'CLASH_ADVICE',
       'GEMINI_WRITE_REFUSAL',
+      'controlsClash',
       'lintContinuationDelta',
       'lintGeminiWrite',
       'lintTaskBrief',
