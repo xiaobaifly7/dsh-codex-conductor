@@ -17434,5 +17434,154 @@ class StartJobCwdValidationTest(unittest.TestCase):
         self.assertFalse(jobs_dir.exists() and any(jobs_dir.iterdir()), "must not create job dirs for invalid cwd")
 
 
+class ConflictSlotBaselineTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.temp.name) / "repo"
+        self.repo.mkdir()
+        sys.path.insert(0, str(RUNNER.parent))
+        import codex_runner
+        self.runner = codex_runner
+        self._git("init", "-q", "-b", "main")
+        self._git("config", "user.email", "test@example.com")
+        self._git("config", "user.name", "Test")
+        (self.repo / "shared.txt").write_text("line1\n", encoding="utf-8")
+        self._git("add", "shared.txt")
+        self._git("commit", "-q", "-m", "init")
+        self.base_sha = self._git("rev-parse", "HEAD").strip()
+        self._git("checkout", "-q", "-b", "job/s1/j2")
+        (self.repo / "prior_only.txt").write_text("prior deliverable\n", encoding="utf-8")
+        (self.repo / "shared.txt").write_text("branch-B\n", encoding="utf-8")
+        self._git("add", "prior_only.txt", "shared.txt")
+        self._git("commit", "-q", "-m", "prior job commit")
+        self.prior_head = self._git("rev-parse", "HEAD").strip()
+        self._git("checkout", "-q", "main")
+        (self.repo / "shared.txt").write_text("branch-A\n", encoding="utf-8")
+        self._git("add", "shared.txt")
+        self._git("commit", "-q", "-m", "main change")
+        self._git("checkout", "-q", "job/s1/j2")
+        proc = subprocess.run(["git", "-C", str(self.repo), "merge", "--no-ff", "main"],
+                              capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0, "expected merge conflict")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True)
+
+    def _context(self, **routing_extra):
+        routing = {
+            "worktree_path": str(self.repo),
+            "worktree_branch": "job/s1/j2",
+            "worktree_base": self.base_sha,
+            "worktree_job_id": "j-fix00001",
+            "worktree_trusted_merge_refs": ["refs/heads/main"],
+            **routing_extra,
+        }
+        return {"owner": "session-s1", "task": "resolve conflict", "write": True, "routing": routing}
+
+    def test_conflict_head_baseline_requires_merge_head_and_exact_head_match(self):
+        self.assertIsNone(self.runner.worktree_commit_baseline(str(self.repo), self._context()))
+        self.assertIsNone(self.runner.worktree_commit_baseline(
+            str(self.repo), self._context(worktree_conflict_head="0" * 40)))
+        baseline = self.runner.worktree_commit_baseline(
+            str(self.repo), self._context(worktree_conflict_head=self.prior_head))
+        self.assertIsNotNone(baseline)
+        self.assertEqual(baseline[0], self.prior_head)
+        self.assertTrue(baseline[2], "expected MERGE_HEAD recorded in baseline")
+
+        # Resolving only shared.txt must succeed without treating prior_only.txt as out-of-scope.
+        (self.repo / "shared.txt").write_text("branch-A+B\n", encoding="utf-8")
+        run_dir = Path(self.temp.name) / "run-resolve"
+        run_dir.mkdir()
+        result = {
+            "status": "completed",
+            "cwd": str(self.repo),
+            "scope": ["shared.txt"],
+            "files_changed_source": "gemini_events",
+            "files_changed": [{"path": "shared.txt", "change": "modified"}],
+        }
+        self.runner.commit_worktree(
+            self._context(worktree_conflict_head=self.prior_head), run_dir, result, baseline=baseline)
+        self.assertNotIn("worktree_commit_error", result, result)
+        self.assertTrue(result.get("worktree_commit"), result)
+
+        # Once MERGE_HEAD is gone, worktree_conflict_head must no longer bypass baseline check.
+        self.assertIsNone(self.runner.worktree_commit_baseline(
+            str(self.repo), self._context(worktree_conflict_head=result["worktree_commit"])))
+
+    def test_conflict_head_allows_merge_abort_and_scoped_recovery_note(self):
+        ctx = self._context(worktree_conflict_head=self.prior_head)
+        baseline = self.runner.worktree_commit_baseline(str(self.repo), ctx)
+        self.assertIsNotNone(baseline)
+        self._git("merge", "--abort")
+        (self.repo / "recover.md").write_text("aborted cleanly\n", encoding="utf-8")
+        run_dir = Path(self.temp.name) / "run-abort"
+        run_dir.mkdir()
+        result = {
+            "status": "completed",
+            "cwd": str(self.repo),
+            "scope": ["recover.md"],
+            "files_changed_source": "gemini_events",
+            "files_changed": [{"path": "recover.md", "change": "added"}],
+        }
+        self.runner.commit_worktree(ctx, run_dir, result, baseline=baseline)
+        self.assertNotIn("worktree_commit_error", result, result)
+        self.assertTrue(result.get("worktree_commit"), result)
+        self.assertNotEqual(result["worktree_commit"], self.prior_head)
+
+    def test_retained_head_allows_dirty_cleanup_and_missing_baseline_reports_detail(self):
+        # Abort the conflict to simulate a clean merge_blocked:job_dirty slot with an attributed prior commit.
+        self._git("merge", "--abort")
+        untracked = self.repo / "dirty.tmp"
+        untracked.write_text("temp\n", encoding="utf-8")
+
+        # Without worktree_retained_head, baseline check fails closed and diagnostic explains HEAD != base.
+        plain_ctx = self._context()
+        self.assertIsNone(self.runner.worktree_commit_baseline(str(self.repo), plain_ctx))
+        detail = self.runner._describe_missing_baseline(str(self.repo), plain_ctx)
+        self.assertIn(self.prior_head[:8], detail)
+        self.assertIn(self.base_sha[:8], detail)
+
+        # Mismatched worktree_retained_head still fails closed.
+        self.assertIsNone(self.runner.worktree_commit_baseline(
+            str(self.repo), self._context(worktree_retained_head="0" * 40)))
+
+        # Exact attributed worktree_retained_head passes baseline and allows untracked-only cleanup.
+        ctx = self._context(worktree_retained_head=self.prior_head)
+        baseline = self.runner.worktree_commit_baseline(str(self.repo), ctx)
+        self.assertIsNotNone(baseline)
+        untracked.unlink()
+        run_dir = Path(self.temp.name) / "run-clean-only"
+        run_dir.mkdir()
+        result_clean = {
+            "status": "completed",
+            "cwd": str(self.repo),
+            "scope": ["shared.txt"],
+            "files_changed_source": "gemini_events",
+            "files_changed": [],
+        }
+        self.runner.commit_worktree(ctx, run_dir, result_clean, baseline=baseline)
+        self.assertNotIn("worktree_commit_error", result_clean, result_clean)
+        self.assertNotIn("worktree_commit", result_clean, result_clean)
+
+        # Scoped tracked edit on top of retained_head commits cleanly without flagging prior_only.txt.
+        (self.repo / "shared.txt").write_text("branch-B-fixed\n", encoding="utf-8")
+        run_dir2 = Path(self.temp.name) / "run-clean-edit"
+        run_dir2.mkdir()
+        result_edit = {
+            "status": "completed",
+            "cwd": str(self.repo),
+            "scope": ["shared.txt"],
+            "files_changed_source": "gemini_events",
+            "files_changed": [{"path": "shared.txt", "change": "modified"}],
+        }
+        self.runner.commit_worktree(ctx, run_dir2, result_edit, baseline=baseline)
+        self.assertNotIn("worktree_commit_error", result_edit, result_edit)
+        self.assertTrue(result_edit.get("worktree_commit"), result_edit)
+        self.assertNotEqual(result_edit["worktree_commit"], self.prior_head)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

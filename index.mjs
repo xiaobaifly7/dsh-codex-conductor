@@ -11009,6 +11009,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       ...(effectiveIntentId ? { intent_id: effectiveIntentId } : {}),
       worktree_lock_base: convEntry.path,
       worktree_base: acquired.base,
+      ...(acquired.conflict_head_eligible && !continuation && !routing?.auto_resolve ? { worktree_conflict_head: acquired.head } : {}),
+      ...(acquired.retained_head_eligible && !continuation && !routing?.auto_resolve ? { worktree_retained_head: acquired.head } : {}),
       worktree_job_id: wjId,
       input_isolation_version: finalSlot.input_isolation_version,
       ...(finalSlot.copy_paths?.length ? { worktree_copy_paths: finalSlot.copy_paths } : {}),

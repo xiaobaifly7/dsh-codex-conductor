@@ -3291,14 +3291,33 @@ export async function acquireJobWorktree({
         base = head;
         rebasedFromMerged = true;
       }
+      let conflictHeadEligible = false;
+      let retainedHeadEligible = false;
+      if (!rebasedFromMerged && !autoResolve && !isOrphanRegisteredSlot(current) &&
+          current.retained_reason !== 'ignored_clash' && base && head !== base &&
+          HEX_OID_RE.test(current.commit) && head === current.commit) {
+        if (current.status === 'conflict') {
+          const mergeHead = await _gitRun(current.path, ['rev-parse', '--quiet', '--verify', 'MERGE_HEAD']);
+          if (mergeHead.code === 0 && mergeHead.stdout.trim()) {
+            const fromBase = await _gitRun(repo, ['merge-base', '--is-ancestor', base, head]);
+            conflictHeadEligible = fromBase.code === 0;
+          }
+        } else if (current.status === 'merge_blocked' && current.retained_reason === 'job_dirty') {
+          const fromBase = await _gitRun(repo, ['merge-base', '--is-ancestor', base, head]);
+          retainedHeadEligible = fromBase.code === 0;
+        }
+      }
       if (ownerStateDir && own.needsBackfill) writeSlotOwnerMarker(current.path, ownerStateDir, current.slot_id);
       return {
         slot_id: current.slot_id,
         path: current.path,
         branch,
         base,
+        head,
         inherited_commits: inherited,
         ...(rebasedFromMerged ? { merged_head_rebased: true } : {}),
+        ...(conflictHeadEligible ? { conflict_head_eligible: true } : {}),
+        ...(retainedHeadEligible ? { retained_head_eligible: true } : {}),
         reused: true,
         reused_retained: true,
         links: current.links ?? [],

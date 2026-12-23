@@ -4372,8 +4372,16 @@ def _shared_worktree(routing):
     return str(routing.get("worktree_branch", "")).startswith("conv/") and not routing.get("worktree_job_id")
 
 
-def _worktree_base_matches(query, routing, base, head):
-    return base == head or _shared_worktree(routing) or (routing.get("auto_resolve") and _is_ancestor(query, base, head))
+def _worktree_base_matches(query, routing, base, head, initial_merge=""):
+    if base == head or _shared_worktree(routing):
+        return True
+    if routing.get("auto_resolve") and _is_ancestor(query, base, head):
+        return True
+    conflict_head = routing.get("worktree_conflict_head")
+    if conflict_head and initial_merge and conflict_head == head and _is_ancestor(query, base, head):
+        return True
+    retained_head = routing.get("worktree_retained_head")
+    return bool(retained_head and retained_head == head and _is_ancestor(query, base, head))
 
 
 def skipped_tracked_changes(top, cwd, paths, current, delivery):
@@ -4389,6 +4397,30 @@ def skipped_tracked_changes(top, cwd, paths, current, delivery):
     return skipped
 
 
+def _describe_missing_baseline(worktree, context=None):
+    if not worktree:
+        return ""
+    routing = (context or {}).get("routing") or {}
+
+    def inspect(query):
+        head = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
+        expected_branch = routing.get("worktree_branch")
+        if not _worktree_branch_ref(query, routing):
+            current = os.fsdecode(query("symbolic-ref", "--quiet", "HEAD", ok_codes=(0, 1))).rstrip("\r\n")
+            if expected_branch:
+                return f"（当前分支 {current or 'detached'}，登记分支 refs/heads/{expected_branch}）"
+            return "（当前处于 detached HEAD）"
+        base = routing.get("worktree_base")
+        if base and expected_branch:
+            merge = os.fsdecode(query("rev-parse", "--verify", "--quiet", "MERGE_HEAD", ok_codes=(0, 1))).strip()
+            if not _worktree_base_matches(query, routing, base, head, merge):
+                return f"（当前 HEAD {head[:8]} != 登记基线 {str(base)[:8]}）"
+        return ""
+
+    return git_on_tree(local_path(worktree), time.monotonic() + 10, inspect,
+                       restricted=bool(routing.get("planner_parent_job_id"))) or ""
+
+
 def worktree_commit_baseline(worktree, context=None):
     if not worktree:
         return None
@@ -4398,10 +4430,10 @@ def worktree_commit_baseline(worktree, context=None):
         head = os.fsdecode(query("rev-parse", "--verify", "HEAD")).strip()
         if not _worktree_branch_ref(query, routing):
             return None
-        base = routing.get("worktree_base")
-        if base and routing.get("worktree_branch") and not _worktree_base_matches(query, routing, base, head):
-            return None
         merge = os.fsdecode(query("rev-parse", "--verify", "--quiet", "MERGE_HEAD", ok_codes=(0, 1))).strip()
+        base = routing.get("worktree_base")
+        if base and routing.get("worktree_branch") and not _worktree_base_matches(query, routing, base, head, merge):
+            return None
         return head, worktree_status(query), merge, _resolve_trusted_merge_refs(query, context)
     return git_on_tree(local_path(worktree), time.monotonic() + 30, capture,
                        restricted=bool(routing.get("planner_parent_job_id")))
@@ -4495,7 +4527,7 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
         base_sha = os.fsdecode(query("rev-parse", "--verify", worktree_base)).strip() if worktree_base else initial_head
         if initial_head != head_sha and not _is_ancestor(query, initial_head, head_sha):
             return review("history_rewritten", "开工时的 HEAD 不在当前分支历史中")
-        if not _worktree_base_matches(query, routing, base_sha, initial_head):
+        if not _worktree_base_matches(query, routing, base_sha, initial_head, initial_merge):
             return review("preexisting_commits", "开工时 HEAD 已偏离任务基线，不能归属给本单")
         if not initial_merge and any(code[:1] not in (b" ", b"?") for code in initial.values()):
             return review("preexisting_index", "开工前已有暂存内容，保留原索引")
@@ -4512,11 +4544,16 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
         committed = set()
         owned = []
         claimed_deletions = set()
-        history_heads = [head_sha] if head_sha != base_sha else []
+        retained_reused = bool(
+            (initial_merge and routing.get("worktree_conflict_head") == initial_head)
+            or (routing.get("worktree_retained_head") == initial_head)
+        )
+        diff_base = initial_head if retained_reused else base_sha
+        history_heads = [head_sha] if head_sha != diff_base else []
         if merging and not any(_is_ancestor(query, merge_head, ref) for ref in trusted_refs):
             history_heads.append(merge_head)
         if history_heads:
-            committed = _history_writes(query, base_sha, history_heads, trusted_refs)
+            committed = _history_writes(query, diff_base, history_heads, trusted_refs)
         if shared:
             committed = {path for path in committed if normalized_path(top / path) in changed}
             if initial_head != head_sha:
@@ -4635,7 +4672,7 @@ def commit_worktree(context, run_dir, result, args=None, *, baseline=None, deliv
                     entry = query("--literal-pathspecs", "ls-tree", "-z", staged_tree, "--", name)
                     if not entry.startswith(mode + b" blob ") or query("cat-file", "blob", f"{staged_tree}:{name}") != text:
                         return delivery_gap(f"暂存文件内容或模式已变化：{name}")
-        staged_deletions = _staged_deletions(query, merging=merging, base_ref=head_sha if shared else base_sha,
+        staged_deletions = _staged_deletions(query, merging=merging, base_ref=head_sha if shared else diff_base,
                                              trusted_refs=trusted_refs)
         if failure := check_deletions(staged_deletions, additions if merging else staged):
             return failure
@@ -5637,7 +5674,8 @@ def execute(args, prompt, run_dir):
             # Jobs queued before --scope existed have no scope in args.json.
             commit_baseline = worktree_commit_baseline(worktree, context)
             if worktree and commit_baseline is None:
-                message = "开工时无法确认工作树的登记分支和 HEAD，未启动任务，需人工复核"
+                detail = _describe_missing_baseline(worktree, context)
+                message = f"开工时无法确认工作树的登记分支和 HEAD，未启动任务，需人工复核{detail}"
                 return {**base, "status": "failed", "error_kind": "missing_baseline", "error": message,
                         "worktree_commit_error": message, "needs_manual_review": True, "manual_review_reason": "missing_baseline",
                         "retryable": False, "attempts": 0, "duration_s": round(time.time() - started, 1)}
@@ -8532,6 +8570,7 @@ def list_jobs(args):
                             "speculative_on", "concurrent_with", "worktree_conv_branch", "worktree_intent_branch", "worktree_lock_base",
                             "worktree_job_id", "worktree_path", "worktree_branch", "worktree_repo", "worktree_base", "worktree_lock_all",
                             "verification_base", "worktree_trusted_merge_refs", "worktree_selection",
+                            "worktree_conflict_head", "worktree_retained_head",
                             *VERIFY_FALLBACK_FIELDS, "verify_fallback_job", "verify_fallback_until",
                             "worktree_verify_owner", "worktree_verify_slot", "intent_id",
                             "auto_resolve", "auto_resolve_conflict_key", "auto_resolve_kind", "auto_resolve_attempt",
