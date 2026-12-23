@@ -17437,7 +17437,8 @@ class StartJobCwdValidationTest(unittest.TestCase):
 class ConflictSlotBaselineTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.repo = Path(self.temp.name) / "repo"
+        self.root = Path(self.temp.name).resolve()
+        self.repo = self.root / "repo"
         self.repo.mkdir()
         sys.path.insert(0, str(RUNNER.parent))
         import codex_runner

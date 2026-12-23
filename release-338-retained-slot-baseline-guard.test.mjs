@@ -11,7 +11,7 @@ const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8',
 
 function makeFixture(t, label) {
   const base = realpathSync(mkdtempSync(path.join(tmpdir(), `conductor-r338-${label}-`)));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const repo = path.join(base, 'repo');
   const stateDir = path.join(base, 'state');
   git(base, 'init', '-q', '-b', 'main', repo);

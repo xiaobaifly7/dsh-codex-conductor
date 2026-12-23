@@ -9,7 +9,7 @@ import { apply } from './index.mjs';
 
 test('0.9.302: verifyPaused mergeGate annotates closed continuation successors and guides accepted_deviations closeout', async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'conductor-302-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const repo = path.join(root, 'repo');
   const wtRoot = path.join(root, 'worktrees');
   const stateDir = path.join(root, 'state');
