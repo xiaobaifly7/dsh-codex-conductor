@@ -1503,6 +1503,7 @@ class AgyBrainMonitor:
         self.finish_confirmed = False
         self.finish_confirmed_at = None
         self.active_tool_steps = {}
+        self.command_calls = {}
         self.commands_completed = 0
         self.tools_seen = 0
         self._usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
@@ -1539,6 +1540,7 @@ class AgyBrainMonitor:
             self.transcript_full_size = 0
             self._clear_pending_finish()
             self.active_tool_steps = {}
+            self.command_calls = {}
             if snapshot_existing:
                 self._snapshot_baseline()
         except OSError as error:
@@ -1628,6 +1630,18 @@ class AgyBrainMonitor:
             return self.active_tool_steps[step_index]
         return None
 
+    def command_for_step(self, item):
+        """Restore a command agy's events cut to a preview, only from the call logged for the same step."""
+        text = item.get("command") or ""
+        if not text.endswith("…"):
+            return text
+        self.finished_report()  # the call may have been logged after the last poll
+        full = self.command_calls.get(item.get("id"))
+        # Unparseable full text would yield no evidence, while the preview can still match an evidence copy.
+        if full and full.startswith(text[:-1]) and any(_command_steps(full)):
+            return full
+        return text
+
     def _read_new_steps(self, now=None):
         path = self._transcript_full_path()
         if path is None:
@@ -1690,6 +1704,11 @@ class AgyBrainMonitor:
                         call_args = call.get("args")
                         call_id = call.get("id")
                         step_key = (step_index + 1 + idx) if isinstance(step_index, int) else ("anon", self.transcript_offset, idx)
+                        command = call_args.get("CommandLine") if isinstance(call_args, dict) else None
+                        if name == "run_command" and isinstance(command, str):
+                            step_id = f"agy-step-{step_key}"
+                            # Different commands logged for one step identify neither.
+                            self.command_calls[step_id] = command if self.command_calls.get(step_id, command) == command else None
                         self.active_tool_steps[step_key] = {
                             "name": name,
                             "call_id": call_id,
@@ -2357,7 +2376,8 @@ def run_process(args, prompt, run_dir, thread_id, repeat_guard=None):
                     elif kind == "item.completed":
                         began = active_commands.pop(item.get("id"), None)
                         if worktree and item.get("status", "completed") == "completed" and not item.get("exit_code"):
-                            observe_command(args, state, began, observed, item.get("command") or "")
+                            command = brain_monitor.command_for_step(item) if gemini else item.get("command") or ""
+                            observe_command(args, state, began, observed, command)
                         if repeat_guard and repeat_guard.enabled:
                             started_command = command_starts.pop(item.get("id"), None)
                             repeat_guard.complete(item, started_command, received)

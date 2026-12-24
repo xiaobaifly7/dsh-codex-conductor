@@ -11908,6 +11908,62 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(list(runner._command_steps(r"C:\Python314\python.exe -X utf8 tools\gen.py")),
                          [["C:/Python314/python.exe", "-X", "utf8", "tools/gen.py"]])
 
+    def test_delivery_agy_preview_is_restored_only_from_the_same_step(self):
+        import agy_runner
+        import codex_runner as runner
+
+        home = Path(self.tmp.name)
+        log = home / ".gemini/antigravity-cli/brain/fixture/.system_generated/logs/transcript_full.jsonl"
+        log.parent.mkdir(parents=True)
+        args = SimpleNamespace(cwd=str(self.cwd), engine="gemini", agy_command="fake-agy", agy_home=str(home),
+                               sandbox="danger-full-access", scope=["report.txt"], timeout=30, idle_timeout=10,
+                               reconnect_timeout=10, exit_grace=2, context={"routing": {"worktree_path": str(self.cwd)}})
+        prefix = 'python gen.py && git commit -m "'.ljust(512, "文")
+        first, second = prefix + '一"', prefix + '二" && git status'
+        preview = prefix + "…"
+
+        def planner(index, *commands):
+            return {"type": "PLANNER_RESPONSE", "step_index": index, "status": "DONE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": text}} if text else {"name": "read_file", "args": {}}
+                for text in commands]}
+
+        def tool(index, state, text):
+            return {"event": "step_update", "step_update": {
+                "step_type": "tool", "step_index": index, "state": state, "tool_name": "run_command",
+                "tool_info": {"parameters": {"CommandLine": text}, "exit_code": 0}}}
+
+        calls = [planner(1, None, first), planner(4, second)]
+        for variant, rows, steps, text, expected in (
+                ("same prefix", calls, [3, 5], preview, [first, second]),
+                ("parallel, finished in reverse", [planner(1, first, second)], [2, 3], preview, [first, second]),
+                ("complete command", calls, [3], "cat a.txt", ["cat a.txt"]),
+                ("step without a command", calls, [2], preview, [preview]),
+                ("other command in the step", [planner(2, first.replace("gen", "del"))], [3], preview, [preview]),
+                ("two commands for one step", [*calls, planner(2, second)], [3], preview, [preview]),
+                ("unparseable full text", [planner(2, prefix + "一")], [3], preview, [preview]),
+                ("previous turn", [], [3], preview, [preview])):
+            with self.subTest(variant=variant):
+                run = home / variant
+                run.mkdir()
+                log.write_text(json.dumps(planner(2, second)) + "\n", encoding="utf-8")
+                data = "\n".join(map(json.dumps, [{"type": "USER_INPUT", "step_index": 0}, *rows])) + "\n"
+                events = [{"event": "init", "conversation_id": "fixture"}, *(tool(i, "ACTIVE", text) for i in steps),
+                          *(tool(i, "DONE", text) for i in reversed(steps)),
+                          {"event": "result", "result": {"status": "SUCCESS", "structured_output": {}}}]
+                program = ("import sys;sys.stdin.read();"
+                           f"open({str(log)!r}, 'a', encoding='utf-8').write({data!r});"
+                           f"print({chr(10).join(map(json.dumps, events))!r})")
+                with mock.patch.object(agy_runner, "build_command",
+                                       return_value=([sys.executable, "-B", "-c", program], self.env)), \
+                        mock.patch.object(runner, "stagger_agy_launch"), \
+                        mock.patch.object(runner, "observe_command", wraps=runner.observe_command) as observe:
+                    state = runner.run_process(args, "fixture", run, "fixture")
+                self.assertTrue(state["completed"])
+                self.assertEqual([call.args[4] for call in observe.call_args_list], expected[::-1])
+                # The preview's open quote hides the script that ran before the commit.
+                self.assertEqual([entry[2] for entry in state.get("command_evidence", ())],
+                                 ["script"] * len(expected) if expected[0] == first else [])
+
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_delivery_private_codex_heredoc_output_is_delivered(self):
         root, sub, git = self.git_repo("private-heredoc")
