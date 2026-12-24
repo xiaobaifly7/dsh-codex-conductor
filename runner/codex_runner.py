@@ -7498,6 +7498,9 @@ def permit_eligible(value, permit):
     return direct_refusal_eligible(value)
 
 
+MAX_PERMIT_LIFETIME_HOURS = 720
+
+
 def read_refusal_permit(job_dir, value):
     permit_path = job_dir / "refusal-permit.json"
     try:
@@ -7523,6 +7526,11 @@ def read_refusal_permit(job_dir, value):
                      (kind == REWORK_PERMIT) == isinstance(record.get("verification_id"), str))
         if not valid:
             return None
+        lifetime_s = record.get("lifetime_s")
+        if lifetime_s is not None and (
+                type(lifetime_s) not in (int, float) or not isfinite(lifetime_s) or
+                not (0 < lifetime_s <= MAX_PERMIT_LIFETIME_HOURS * 3600)):
+            return None
     except (OSError, ValueError, TypeError, KeyError):
         return None
     permit = {
@@ -7532,6 +7540,8 @@ def read_refusal_permit(job_dir, value):
         "issued_ms": record["issued_ms"],
         "snapshot": record["snapshot"],
     }
+    if lifetime_s is not None:
+        permit["lifetime_s"] = int(round(lifetime_s))
     if kind:
         permit["kind"] = kind
     if kind == REWORK_PERMIT:
@@ -7552,6 +7562,13 @@ def issue_refusal_permit(job_id, payload):
         owner = context.get("owner")
         kind = payload.get("kind")
         check_id = payload.get("verification_id")
+        lifetime_hours = payload.get("lifetime_hours")
+        lifetime_s = None
+        if lifetime_hours is not None:
+            if (type(lifetime_hours) not in (int, float) or not isfinite(lifetime_hours) or
+                    not (0 < lifetime_hours <= MAX_PERMIT_LIFETIME_HOURS)):
+                raise ValueError("invalid refusal permit lifetime_hours")
+            lifetime_s = int(round(lifetime_hours * 3600))
         if kind == REWORK_PERMIT:
             eligible = direct_rework_eligible(value, check_id) and latest_plain_verification(value) == check_id
         elif kind == STALL_PERMIT:
@@ -7569,7 +7586,18 @@ def issue_refusal_permit(job_id, payload):
             existing = read_refusal_permit(job_dir, value)
             if not existing:
                 raise ValueError("existing refusal permit is invalid")
-            return {"status": "completed", "permit": existing, "existing": True}
+            if payload.get("renew") is not True or existing.get("kind") != kind or existing.get("verification_id") != check_id:
+                return {"status": "completed", "permit": existing, "existing": True}
+            renewed_ms = max(int(time.time() * 1000), existing["issued_ms"])
+            record = {**existing, "issued_ms": renewed_ms}
+            if lifetime_s is not None:
+                record["lifetime_s"] = lifetime_s
+            tmp = job_dir / "refusal-permit.json.tmp"
+            if first_link(tmp) or not tmp.resolve().is_relative_to(job_dir.resolve()):
+                raise ValueError("refusal permit temporary file is invalid")
+            tmp.write_text(json.dumps(record, ensure_ascii=False), "utf-8")
+            os.replace(tmp, permit_path)
+            return {"status": "completed", "permit": record, "existing": False, "renewed": True}
         finished = value.get("finished_at")
         if type(finished) not in (int, float) or not isfinite(finished):
             raise ValueError("refused job lacks a valid finished_at timestamp")
@@ -7581,6 +7609,8 @@ def issue_refusal_permit(job_id, payload):
             "issued_ms": issued_ms,
             "snapshot": refusal_snapshot(value),
         }
+        if lifetime_s is not None:
+            record["lifetime_s"] = lifetime_s
         if kind == REWORK_PERMIT:
             record.update(kind=kind, verification_id=check_id)
         elif kind == STALL_PERMIT:
@@ -7647,11 +7677,12 @@ def check_direct_resolution(value, review, resolution):
     if not permit or permit["owner"] != owner or permit.get("session") != owner:
         raise ValueError("missing or mismatched refusal permit")
     issued = permit["issued_ms"]
+    lifetime_s = permit.get("lifetime_s") or 4 * 3600
     outcome = resolution["outcome"]
     if (resolution.get("issued_ms") != issued or
             not permit_eligible(value, permit) or value.get("verification_status") not in ("unreviewed", "needs_changes") or
             (job_directory(job_id) / "planner-child.json").exists() or type(issued) is not int or
-            not value["finished_at"] <= issued / 1000 <= time.time() < issued / 1000 + 4 * 3600 or
+            not value["finished_at"] <= issued / 1000 <= time.time() < issued / 1000 + lifetime_s or
             not review["notes"].strip()):
         raise ValueError("invalid or expired refusal permit")
     criteria = sorted(review["criteria"], key=lambda row: row["index"])

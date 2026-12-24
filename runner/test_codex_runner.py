@@ -10524,6 +10524,52 @@ class RunnerTests(unittest.TestCase):
         result = self.submit_review("no-cred", self.signed_request("review", review), source["owner"])
         self.assertEqual(result.get("verification_status"), "accepted_deviations", result)
 
+    def test_refusal_permit_custom_lifetime_and_renew(self):
+        import codex_runner as runner
+
+        now_s = time.time()
+        source = {**self.sample_context(), "write": False}
+        job_dir = self.stored_job("renew-72h", dict(status="failed", error_kind="model_refused", refusal_scope="filtered",
+                                                    error="blocked by safety filter", finished_at=now_s - 10 * 3600),
+                                  engine="gemini", context=source)
+        job = self.control("status", "renew-72h")
+        snapshot = runner.refusal_snapshot(job)
+        # Seed a 9-hour-old legacy 4h permit (expired under default 4h TTL).
+        old_issued = int((now_s - 9 * 3600) * 1000)
+        (job_dir / "refusal-permit.json").write_text(json.dumps({
+            "job_id": "renew-72h", "owner": source["owner"], "session": source["owner"],
+            "issued_ms": old_issued, "snapshot": snapshot,
+        }), "utf-8")
+
+        def issue_permit(payload):
+            req = self.signed_request("refusal-permit", payload)
+            proc = subprocess.run([sys.executable, "-B", str(RUNNER), "refusal-permit", "renew-72h"],
+                                  input=json.dumps(req).encode(), capture_output=True, timeout=30, env=self.env)
+            return self.command_json(proc)
+
+        # Without renew=True, issue_refusal_permit returns the existing permit unchanged.
+        kept = issue_permit({"owner": source["owner"], "session": source["owner"]})
+        self.assertTrue(kept.get("existing"))
+        self.assertEqual(kept["permit"]["issued_ms"], old_issued)
+        # With renew=True and lifetime_hours=72, runner refreshes issued_ms and stores lifetime_s=259200.
+        renewed = issue_permit({"owner": source["owner"], "session": source["owner"], "renew": True, "lifetime_hours": 72})
+        self.assertTrue(renewed.get("renewed"))
+        self.assertGreater(renewed["permit"]["issued_ms"], old_issued)
+        self.assertEqual(renewed["permit"]["lifetime_s"], 72 * 3600)
+        # A 9-hour-old 72h permit is still accepted by check_direct_resolution (would fail under hardcoded 4h).
+        nine_h_ago = int((now_s - 9 * 3600) * 1000)
+        (job_dir / "refusal-permit.json").write_text(json.dumps({
+            "job_id": "renew-72h", "owner": source["owner"], "session": source["owner"],
+            "issued_ms": nine_h_ago, "lifetime_s": 72 * 3600, "snapshot": snapshot,
+        }), "utf-8")
+        resolution = dict(job_id="renew-72h", snapshot=snapshot, outcome="direct_delivered",
+                          issued_ms=nine_h_ago, report_accepted=True)
+        review = self.sample_review(status="accepted_deviations", planner_resolution=resolution,
+                                    notes="直接交付完成。未核验（核验已暂停）")
+        review["criteria"][0] = dict(index=1, status="met", evidence="实测交付完成")
+        res = self.submit_review("renew-72h", self.signed_request("review", review), source["owner"])
+        self.assertEqual(res.get("verification_status"), "accepted_deviations", res)
+
     def test_paused_direct_delivery_accepts_report_without_verification_and_requires_pause_notice(self):
         review, add_check, submit = self.direct_refusal_fixture(write=True, outcome="direct_delivered")
         resolution = review["planner_resolution"]

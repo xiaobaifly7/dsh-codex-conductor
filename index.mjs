@@ -1783,7 +1783,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     !(job?.job_id && ownerDeferredIds(agent, [job]).has(job.job_id));
   const permitFile = cfg.plannerFallback === 'guarded' && stateDirectory && path.join(stateDirectory, 'refusal-permits.json');
   const permitSince = permitFile && closeoutSince(stateDirectory, loadedAt, 'refusal-permits-since.json');
-  const permitLifetime = 4 * 3600_000;
+  const permitLifetimeHours = cfg.permitLifetimeHours;
+  const permitLifetime = permitLifetimeHours * 3600_000;
+  const permitTtlMs = (record) => (typeof record?.lifetime_s === 'number' && Number.isFinite(record.lifetime_s) && record.lifetime_s > 0
+    ? record.lifetime_s * 1000 : permitLifetime);
+  const runnerPermitTtlMs = (rp) => (typeof rp?.lifetime_s === 'number' && Number.isFinite(rp.lifetime_s) && rp.lifetime_s > 0
+    ? rp.lifetime_s * 1000 : (rp && permitLifetimeHours > 4 ? 4 * 3600_000 : permitLifetime));
+  const permitHintOpts = () => ({ verifyPaused: cfg.verifyPaused, permitLifetimeHours });
   // 护栏仅认经 runner 凭据与结案状态核验后的内存集合，不直接信任状态目录里的许可文件。
   const verifiedPermits = new Map();
   function readPermits() {
@@ -1863,7 +1869,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       revokePermit(id, 'handover');
       return undefined;
     }
-    if (Date.now() >= runnerPermit.issued_ms + permitLifetime) {
+    if (Date.now() >= runnerPermit.issued_ms + runnerPermitTtlMs(runnerPermit)) {
       if (!revokeExpired) return undefined;
       verifiedPermits.delete(id);
       if (readPermits().some(item => item.job_id === id && !item.revoked)) revokePermit(id, 'expired');
@@ -1896,6 +1902,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       owner,
       session: runnerPermit.session,
       issued_ms: runnerPermit.issued_ms,
+      ...(typeof runnerPermit.lifetime_s === 'number' ? { lifetime_s: runnerPermit.lifetime_s } : {}),
       started_at: source.started_at,
       finished_at: source.finished_at,
       cwd: source.cwd,
@@ -1920,8 +1927,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const runnerPermit = source.refusal_permit;
     if (!local && !runnerPermit) return false;
     const issued = runnerPermit?.issued_ms ?? local?.issued_ms;
-    if (local && !local.revoked && Number.isSafeInteger(issued) && Date.now() >= issued + permitLifetime) {
+    const ttl = runnerPermit ? runnerPermitTtlMs(runnerPermit) : permitTtlMs(local);
+    if (local && !local.revoked && Number.isSafeInteger(issued) && Date.now() >= issued + ttl) {
       revokePermit(source.job_id, 'expired');
+    }
+    if (cfg.permitAutoRenew && source.error_kind === 'model_refused' &&
+        (!local?.revoked || local.revoked === 'expired') && !aliases.successor(source.context?.owner)) {
+      return false;
     }
     return true;
   }
@@ -1930,9 +1942,10 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const active = [];
     for (const item of [...verifiedPermits.values()]) {
       if (item.owner !== agent.id || (id && item.job_id !== id)) continue;
-      if (!Number.isSafeInteger(item.issued_ms) || item.issued_ms > Date.now() + 1000 || Date.now() >= item.issued_ms + permitLifetime) {
+      const ttl = permitTtlMs(item);
+      if (!Number.isSafeInteger(item.issued_ms) || item.issued_ms > Date.now() + 1000 || Date.now() >= item.issued_ms + ttl) {
         verifiedPermits.delete(item.job_id);
-        if (Number.isSafeInteger(item.issued_ms) && Date.now() >= item.issued_ms + permitLifetime) revokePermit(item.job_id, 'expired');
+        if (Number.isSafeInteger(item.issued_ms) && Date.now() >= item.issued_ms + ttl) revokePermit(item.job_id, 'expired');
         continue;
       }
       if (permitSession(agent, item)) active.push(item);
@@ -2033,24 +2046,32 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (synced) continue;
       if (CLOSED.includes(source.verification_status)) continue;
       const issued = source.refusal_permit?.issued_ms;
-      if (!Number.isSafeInteger(issued) || !(Date.now() >= issued + permitLifetime)) continue;
-      revokePermit(item.job_id, 'expired');
+      const ttl = runnerPermitTtlMs(source.refusal_permit);
+      if (!Number.isSafeInteger(issued) || !(Date.now() >= issued + ttl)) continue;
       const agent = await resolveExecutionOwner(item.owner);
       const canNotify = () => agent?.id === item.owner && !aliases.successor(item.owner) && automaticJobAllowed(agent, source);
       const kind = source.refusal_permit?.kind;
+      // 正在执行回合中且开启自动续期：直接续期，避免在 DeepSeek 动手做到一半时突然断掉工具权限。
+      if (cfg.permitAutoRenew && !directPermit(kind) && agent?.status === 'running' && canNotify()) {
+        const renewed = await permitNotice(source, { agent, signal: lifetime.signal }).catch(() => undefined);
+        if (renewed?.next && !renewed.untransferred && !renewed.expired) continue;
+      }
+      revokePermit(item.job_id, 'expired');
       if (directPermit(kind)) {
         // DeepSeek 直接修复许可到期直接按偏差结案，列清最后一次核验（或原单报告）的缺口，不等用户确认。
         const lastCheck = (Array.isArray(item.failures) && item.failures.at(-1)) || source.refusal_permit.verification_id;
         const text = await (lastCheck ? conductor.waitJob(lastCheck, 0, lifetime.signal) : Promise.resolve(source))
-          .then(check => closeReworkGap(source, check, 'DeepSeek 临时许可已到期，未在 4 小时内修完', agent, lifetime.signal, kind))
+          .then(check => closeReworkGap(source, check, `DeepSeek 临时许可已到期，未在 ${permitLifetimeHours} 小时内修完`, agent, lifetime.signal, kind))
           .catch(error => `任务 ${item.job_id} 的 DeepSeek 临时许可已到期，自动按偏差结案失败：${errorText(error)}。请核对原单后按偏差结案。`);
         // 本单已暂缓或会话已停：只收回许可，单子保持原状。
         if (text !== undefined && canNotify()) void sendSessionMessage(ctx, item.owner, text, { signal: lifetime.signal, canNotify }).catch(autoVerifyWarning);
         continue;
       }
       if (!canNotify()) continue;
-      void sendSessionMessage(ctx, item.owner, `Gemini 拒答单 ${item.job_id} 临时许可已到期。请按偏差如实汇报未交付文件、未满足验收项和原因。`,
-        { signal: lifetime.signal, canNotify }).catch(autoVerifyWarning);
+      const expiredMsg = cfg.permitAutoRenew
+        ? `Gemini 拒答单 ${item.job_id} 临时许可已到期（${permitLifetimeHours} 小时未完成）。如需继续由 DeepSeek 接手，调用 codex_status(${JSON.stringify({ job_id: item.job_id })}) 即可自动续期并恢复工作区；如决定放弃，请按偏差如实汇报未交付文件、未满足验收项和原因。`
+        : `Gemini 拒答单 ${item.job_id} 临时许可已到期。请按偏差如实汇报未交付文件、未满足验收项和原因。`;
+      void sendSessionMessage(ctx, item.owner, expiredMsg, { signal: lifetime.signal, canNotify }).catch(autoVerifyWarning);
     }
   }
   const backgroundStartedAt = (agent, job) => {
@@ -2653,7 +2674,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         try {
           if (directMode(context?.scope?.id)) return DIRECT_SECTION;
           const permits = activePermits(context?.scope);
-          if (permits.length) return permits.map(p => permitInstruction(p, { verifyPaused: cfg.verifyPaused })).join('\n');
+          if (permits.length) return permits.map(p => permitInstruction(p, permitHintOpts())).join('\n');
         } catch (error) { ctx.logger?.warn?.(`[codex-conductor] 读取拒答许可失败：${errorText(error)}`); }
         const log = context?.scope?.session?.log;
         const actions = Array.isArray(log) ? lastUserText(log).split(/[，,。；;、！!\n]|并且?|然后|再|同时|以及|\band\b/iu)
@@ -3506,20 +3527,37 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const permit = { job_id, owner, cwd, scope, ...(writable_roots.length ? { writable_roots } : {}),
       acceptance, task: context.task, started_at, finished_at,
       slot: slotId, snapshot: decisionSnapshot(source), failures: [] };
-    if (slotId) {
-      const liveSlot = findSlotByOwner(slotId, routing?.worktree_repo ?? null);
-      if (liveSlot?.job_id !== job_id || liveSlot.session_owner !== owner) {
-        verifiedPermits.delete(job_id);
-        return { untransferred: true, next: `Gemini 拒答 ${job_id} 未能转交 DeepSeek：原独立工作区槽位已回收或不再归属本单，无法安全提供直接交付目录。请向用户如实汇报拒答原因和交付缺口，经本人确认后用 codex_review 结案或重新派单。` };
-      }
-    }
-    if (!permitSession(exec.agent, permit)) {
+    if (!permitSession(exec.agent, { ...permit, slot: undefined })) {
       const reason = aliases.successor(owner) ? '原会话已交接' : !automaticJobAllowed(exec.agent, permit) ? '原会话已停止或本单已暂缓' : '原会话状态不满足直接交付条件';
       return { untransferred: true, next: `Gemini 拒答 ${job_id} 未能转交 DeepSeek：${reason}。请向用户如实汇报拒答原因和交付缺口。` };
     }
     const existingLocal = readPermits().find(item => item.job_id === job_id);
     const existingRunner = source.refusal_permit;
-    if (!existingLocal && !existingRunner) {
+    const permanentlyRevoked = Boolean(existingLocal?.revoked && existingLocal.revoked !== 'expired');
+    if (permanentlyRevoked) {
+      return { untransferred: true, next: `Gemini 拒答 ${job_id} 未能转交 DeepSeek：原临时许可已撤销或不再有效。请向用户如实汇报拒答原因和交付缺口。` };
+    }
+    const issuedMs = existingRunner?.issued_ms ?? existingLocal?.issued_ms;
+    const existingTtl = existingRunner ? runnerPermitTtlMs(existingRunner) : permitTtlMs(existingLocal);
+    const isExpired = existingLocal?.revoked === 'expired' ||
+      (Number.isSafeInteger(issuedMs) && issuedMs + existingTtl <= Date.now());
+    if (isExpired && !cfg.permitAutoRenew) {
+      if (existingLocal && !existingLocal.revoked) revokePermit(job_id, 'expired');
+      return { expired: true, next: `拒答单 ${job_id} 临时许可已到期，请按偏差如实汇报未交付文件、未满足验收项和原因，并经原会话用户本人确认后用 codex_review 结案。` };
+    }
+    if (slotId) {
+      let liveSlot = findSlotByOwner(slotId, routing?.worktree_repo ?? null);
+      if (liveSlot?.job_id !== job_id || liveSlot.session_owner !== owner) {
+        await reclaimPermitSlot(source, owner, exec.signal).catch(() => false);
+        liveSlot = findSlotByOwner(slotId, routing?.worktree_repo ?? null);
+      }
+      if (liveSlot?.job_id !== job_id || liveSlot.session_owner !== owner) {
+        verifiedPermits.delete(job_id);
+        return { untransferred: true, next: `Gemini 拒答 ${job_id} 未能转交 DeepSeek：原独立工作区槽位已回收或当前正被其他任务占用，无法安全提供直接交付目录。可待该槽位空闲后调用 codex_status(${JSON.stringify({ job_id })}) 重新获取临时许可，或向用户如实汇报拒答原因和交付缺口，经本人确认后用 codex_review 结案或重新派单。` };
+      }
+    }
+    const shouldRenew = Boolean(cfg.permitAutoRenew && isExpired && (existingLocal || existingRunner));
+    if ((!existingLocal && !existingRunner) || shouldRenew) {
       const files = routing?.required_writes ?? scope;
       await plannerRuling({ source, owner, actor: plannerIdentity(exec) ?? 'deepseek-session', base: routing?.worktree_base, files });
       exec.signal?.throwIfAborted();
@@ -3530,7 +3568,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           if (!permitSession(exec.agent, permit)) throw new Error('原拒答单会话许可校验失败。');
         },
       };
-      const issuedRes = await conductor.issueRefusalPermit(job_id, { owner, session: owner }, exec.signal, approval);
+      const reqPayload = {
+        owner,
+        session: owner,
+        ...(shouldRenew ? { renew: true } : {}),
+        ...(permitLifetimeHours !== 4 ? { lifetime_hours: permitLifetimeHours } : {}),
+      };
+      const issuedRes = await conductor.issueRefusalPermit(job_id, reqPayload, exec.signal, approval);
       if (issuedRes?.status !== 'completed' || !issuedRes.permit || issuedRes.permit.job_id !== job_id ||
           issuedRes.permit.owner !== owner || !Number.isSafeInteger(issuedRes.permit.issued_ms)) {
         return { untransferred: true, next: `Gemini 拒答 ${job_id} 未能转交 DeepSeek：runner 未能写入许可凭据（${errorText(issuedRes?.error ?? issuedRes?.error_kind ?? '未知错误')}）。请向用户如实汇报拒答原因和交付缺口。` };
@@ -3542,8 +3586,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       permit.issued_ms = runnerPermit.issued_ms;
       permit.session = runnerPermit.session;
+      if (typeof runnerPermit.lifetime_s === 'number') permit.lifetime_s = runnerPermit.lifetime_s;
       source.refusal_permit = runnerPermit;
-      updatePermit(job_id, current => current ?? permit);
+      updatePermit(job_id, current => (shouldRenew ? permit : (current ?? permit)));
       syncPermitFromSource(source, permit);
     } else if (existingRunner && !existingLocal) {
       if (context.write === false) {
@@ -3552,13 +3597,13 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
       permit.issued_ms = existingRunner.issued_ms;
       permit.session = existingRunner.session;
+      if (typeof existingRunner.lifetime_s === 'number') permit.lifetime_s = existingRunner.lifetime_s;
       updatePermit(job_id, current => current ?? permit);
       syncPermitFromSource(source, permit);
     }
     const [active] = activePermits(exec.agent, job_id);
-    if (active?.snapshot === permit.snapshot) return { next: permitInstruction(active, { verifyPaused: cfg.verifyPaused }) };
-    const issuedMs = existingRunner?.issued_ms ?? existingLocal?.issued_ms;
-    if (existingLocal?.revoked === 'expired' || (Number.isSafeInteger(issuedMs) && issuedMs + permitLifetime <= Date.now())) {
+    if (active?.snapshot === permit.snapshot) return { next: permitInstruction(active, permitHintOpts()) };
+    if (isExpired) {
       if (existingLocal && !existingLocal.revoked) revokePermit(job_id, 'expired');
       return { expired: true, next: `拒答单 ${job_id} 临时许可已到期，请按偏差如实汇报未交付文件、未满足验收项和原因，并经原会话用户本人确认后用 codex_review 结案。` };
     }
@@ -3570,9 +3615,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         CLOSED.includes(source.verification_status) || slot.job_id !== source.job_id) return false;
     syncPermitFromSource(source);
     const active = verifiedPermits.get(source.job_id);
-    if (active) return active.issued_ms + permitLifetime > Date.now() && !aliases.successor(active.owner);
+    if (active) return active.issued_ms + permitTtlMs(active) > Date.now() && !aliases.successor(active.owner);
     const current = readPermits().find(item => item.job_id === source.job_id);
-    if (current) return !current.revoked && Number.isSafeInteger(current.issued_ms) && current.issued_ms + permitLifetime > Date.now() && !aliases.successor(current.owner);
+    if (current) return !current.revoked && Number.isSafeInteger(current.issued_ms) && current.issued_ms + permitTtlMs(current) > Date.now() && !aliases.successor(current.owner);
     const owner = source.context.owner;
     const agent = await resolveExecutionOwner(owner, exec?.agent);
     if (!agent || !permitOwnerEligible(agent, owner) || !automaticJobAllowed(agent, source)) return false;
@@ -3598,7 +3643,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function directPermitHoldsSlot(value, slotId) {
     if (directPermit(value.refusal_permit?.kind)) syncPermitFromSource(value);
     const held = verifiedPermits.get(value.job_id);
-    return directPermit(held?.kind) && Boolean(slotId) && held.slot === slotId && held.issued_ms + permitLifetime > Date.now();
+    return directPermit(held?.kind) && Boolean(slotId) && held.slot === slotId && held.issued_ms + permitTtlMs(held) > Date.now();
   }
   const permitLabel = permit => permit.kind === REWORK_PERMIT ? '返工满额单' : permit.kind === STALL_PERMIT ? '卡住单' : '原拒答';
   // 核验里仍未满足的条目：实质 not_met、blocked 和活动 blocker，逐条带依据。
@@ -3648,7 +3693,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     syncPermitFromSource(source);
     const permitText = () => {
       const [active] = activePermits(exec.agent, id);
-      return directPermit(active?.kind) ? `${head}\n${permitInstruction(active, { verifyPaused: cfg.verifyPaused })}` : undefined;
+      return directPermit(active?.kind) ? `${head}\n${permitInstruction(active, permitHintOpts())}` : undefined;
     };
     const existing = permitText();
     if (existing) return existing;
@@ -3715,13 +3760,24 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       signal: AbortSignal.any([lifetime.signal, exec.signal].filter(Boolean)),
       check: () => { if (!permitSession(exec.agent, permit)) throw new Error('原单会话许可校验失败。'); },
     };
-    const res = await conductor.issueRefusalPermit(job_id, { owner, session: owner, kind, ...bound }, exec.signal, approval);
+    const res = await conductor.issueRefusalPermit(job_id, {
+      owner,
+      session: owner,
+      kind,
+      ...bound,
+      ...(permitLifetimeHours !== 4 ? { lifetime_hours: permitLifetimeHours } : {}),
+    }, exec.signal, approval);
     const issued = res?.permit;
     if (res?.status !== 'completed' || issued?.job_id !== job_id || issued.owner !== owner || issued.kind !== kind ||
         issued.verification_id !== bound.verification_id || !Number.isSafeInteger(issued.issued_ms)) {
       return `runner 未能写入许可凭据（${errorText(res?.error ?? res?.error_kind ?? '未知错误')}）`;
     }
-    updatePermit(job_id, current => current ?? { ...permit, issued_ms: issued.issued_ms, session: issued.session });
+    updatePermit(job_id, current => current ?? {
+      ...permit,
+      issued_ms: issued.issued_ms,
+      session: issued.session,
+      ...(typeof issued.lifetime_s === 'number' ? { lifetime_s: issued.lifetime_s } : {}),
+    });
     syncPermitFromSource(await conductor.waitJob(job_id, 0, exec.signal));
   }
   // 返回 undefined 表示没结案：用户本人停止会话或暂缓本单时不替他结案（签发失败、许可到期都经过这里）。
@@ -3957,7 +4013,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (directPermit(value?.refusal_permit?.kind)) {
       syncPermitFromSource(value);
       const [active] = CLOSED.includes(value.verification_status) ? [] : activePermits(exec?.agent, value.job_id);
-      return active ? { next: permitInstruction(active, { verifyPaused: cfg.verifyPaused }) } : '';
+      return active ? { next: permitInstruction(active, permitHintOpts()) } : '';
     }
     if (value?.error_kind === 'model_refused') syncPermitFromSource(value);
     if (CLOSED.includes(value.verification_status) && value.error_kind === 'model_refused') {
@@ -9421,7 +9477,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             if (!acted) {
               throw new Error(`codex_review: ${job_id} 拿到临时许可后还没有执行过命令或写入，不能放弃。请先按许可自己动手：
 ` +
-                permitInstruction(permit, { verifyPaused: cfg.verifyPaused }));
+                permitInstruction(permit, permitHintOpts()));
             }
             return closePermit(source, permit, exec, 'direct_abandoned', undefined, reason);
           }
@@ -9455,7 +9511,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
             return closePermit(source, permit, exec, 'direct_delivered', undefined, undefined,
               { verifyPaused: true, report: directReport });
           }
-          throw new Error(permitInstruction(permit, { verifyPaused: cfg.verifyPaused }));
+          throw new Error(permitInstruction(permit, permitHintOpts()));
         }
       }
       if (source.error_kind === 'model_refused' && ['full', 'filtered'].includes(source.refusal_scope) && args.status === 'verified') {
@@ -16447,7 +16503,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const reason = errorText(value.timeout_kind || value.error || value.last_event_type || value.status)
         .replace(/^gemini_write: /, '').replace(/\s+/g, ' ').slice(0, 160);
       if (value.error_kind === 'model_refused' && value.refusal_permit) {
-        summary = `Gemini 写作拒答（${reason}），目标已回滚，已自动转交 DeepSeek 4 小时临时许可。${value.next ?? ''}`;
+        summary = `Gemini 写作拒答（${reason}），目标已回滚，已自动转交 DeepSeek ${permitLifetimeHours} 小时临时许可。${value.next ?? ''}`;
       } else {
         summary = `Gemini 写作失败（${reason}），` + (!value.rolled_back
           ? `目标未确认回滚。下一步：${value.next}`
@@ -16471,7 +16527,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (existing) {
       return {
         permit: { job_id: existing.job_id, owner, issued_ms: existing.issued_ms, expires_at: new Date(existing.issued_ms + permitLifetime).toISOString(), output: existing.output },
-        next: permitInstruction(existing, { verifyPaused: cfg.verifyPaused }),
+        next: permitInstruction(existing, permitHintOpts()),
       };
     }
     try {
@@ -16509,7 +16565,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     verifiedPermits.set(permit.job_id, permit);
     return {
       permit: { job_id: permit.job_id, owner, issued_ms: permit.issued_ms, expires_at: new Date(permit.issued_ms + permitLifetime).toISOString(), output: permit.output },
-      next: permitInstruction(permit, { verifyPaused: cfg.verifyPaused }),
+      next: permitInstruction(permit, permitHintOpts()),
     };
   }
   if (cfg.gemini) registerTool({
@@ -18150,7 +18206,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const permit = syncPermitFromSource(source, undefined, { revokeExpired: false });
       if (!permit || !permitSession(agent, permit)) continue;
       if (source.awaiting_user || (await ownerQuestions(source, owner, lifetime.signal)).length) return;
-      const minutesLeft = Math.ceil((permit.issued_ms + permitLifetime - Date.now()) / 60_000);
+      const minutesLeft = Math.ceil((permit.issued_ms + permitTtlMs(permit) - Date.now()) / 60_000);
       const files = permit.report ? [permit.report] : source.context.routing?.required_writes;
       const hint = files?.length ? `交付路径 ${JSON.stringify(files)}`
         : permit.acceptance?.length ? `验收项 ${JSON.stringify(permit.acceptance)}` : '';
@@ -18218,7 +18274,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (prev.count >= PERMIT_BLOCKED_MAX_WAKES || prev.lastTurn === turn) return;
     const nextCount = prev.count + 1;
     permitBlockedWakes.set(permit.job_id, { count: nextCount, lastTurn: turn });
-    const msg = `本轮因宿主单轮步数上限结束（blocked），任务 ${permit.job_id} 的 4 小时临时许可仍在有效期内（自动续跑第 ${nextCount}/${PERMIT_BLOCKED_MAX_WAKES} 轮）。` +
+    const msg = `本轮因宿主单轮步数上限结束（blocked），任务 ${permit.job_id} 的 ${permitLifetimeHours} 小时临时许可仍在有效期内（自动续跑第 ${nextCount}/${PERMIT_BLOCKED_MAX_WAKES} 轮）。` +
       '请继续完成原单处理并提交结案；若遇到无法绕开的外部阻碍，按说明以“放弃：”开头提交 accepted_deviations。';
     const canNotify = () => !disposed && agent.status === 'idle' && !aliases.successor(agent.id) &&
       activePermits(agent, permit.job_id).length > 0 && automaticJobAllowed(agent, {
@@ -18924,7 +18980,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         allowHostAccess: cfg.allowHostAccess === true, defaultHostAccess: cfg.defaultHostAccess === true,
         plannerAnswers: cfg.plannerAnswers === true,
         ownerDecisions: cfg.ownerDecisions,
-        ...(cfg.plannerFallback !== 'off' ? { plannerFallback: cfg.plannerFallback } : {}),
+        ...(cfg.plannerFallback !== 'off' ? { plannerFallback: cfg.plannerFallback, permitLifetimeHours: cfg.permitLifetimeHours, permitAutoRenew: cfg.permitAutoRenew } : {}),
         autoWakeBlockedInbox: cfg.autoWakeBlockedInbox,
         statusWake: cfg.statusWake,
         autoResume: { enabled: cfg.autoResume.enabled, maxAgeHours: cfg.autoResume.maxAgeHours, excludeCount: cfg.autoResume.exclude.length,

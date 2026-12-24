@@ -40,6 +40,8 @@ const DEFAULTS = {
   lockEngine: false,
   geminiFallback: true,
   plannerFallback: 'off',
+  permitLifetimeHours: 4,
+  permitAutoRenew: false,
   firstPartyTools: [],
   crossEngineVerify: true,
   // 核验单的引擎（codex/gemini），lockEngine 时也生效；留空按 lockEngine / crossEngineVerify
@@ -170,6 +172,7 @@ function settings(config, logger) {
         : counts.includes(key) ? Number.isInteger(value) && value > 0 : value > 0))
       : key === 'stateDir' ? typeof value === 'string' && path.isAbsolute(value)
       : ['agyAskPerHour', 'maxReworkRounds', 'plainDeriveWaitSeconds'].includes(key) ? Number.isSafeInteger(value) && value > 0
+      : key === 'permitLifetimeHours' ? typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 720
       : key === 'runnerMode' ? ['native', 'wsl'].includes(value)
       : key === 'plannerReads' ? ['open', 'products'].includes(value)
       : key === 'plannerFallback' ? ['off', 'observe', 'guarded'].includes(value)

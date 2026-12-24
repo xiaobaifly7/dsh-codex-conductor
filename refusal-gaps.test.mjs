@@ -92,6 +92,8 @@ function makeHarness(t, fixture, {
       const found = jobs.get(jobId);
       if (!found) return { status: 'failed', error_kind: 'unknown_job' };
       opts.approval?.check?.();
+      const lifetime_s = typeof payload.lifetime_hours === 'number' && payload.lifetime_hours > 0
+        ? Math.round(payload.lifetime_hours * 3600) : undefined;
       if (!found.refusal_permit) {
         const issued_ms = Math.max(Date.now(), Math.ceil((found.finished_at ?? 0) * 1000));
         found.refusal_permit = {
@@ -99,7 +101,15 @@ function makeHarness(t, fixture, {
           owner: payload.owner,
           session: payload.session,
           issued_ms,
+          ...(lifetime_s ? { lifetime_s } : {}),
           snapshot: permitSnapshot(found),
+        };
+      } else if (payload.renew === true) {
+        const issued_ms = Math.max(Date.now(), found.refusal_permit.issued_ms);
+        found.refusal_permit = {
+          ...found.refusal_permit,
+          issued_ms,
+          ...(lifetime_s ? { lifetime_s } : {}),
         };
       }
       return { status: 'completed', permit: found.refusal_permit };
@@ -1318,4 +1328,95 @@ test('closeoutGuard auto-issues 4h DeepSeek permit for solo eligible unreviewed 
   });
   assert.ok(dispatched.job_id, 'new dispatch should proceed once solo refused job receives permit');
   assert.ok(h.jobs.get(refusedId).refusal_permit?.issued_ms, 'solo refused job must receive a live runner permit');
+});
+
+test('0.9.340: permitLifetimeHours=72 and permitAutoRenew=true renew expired refusal permit and reclaim recycled idle slot', async t => {
+  const fixture = createTempRepo(t, 'permit-autorenew-slot');
+  const quote = '修复 src 下核心模块';
+  const h = makeHarness(t, fixture, {
+    log: [userEvent(quote)], verifyPaused: true, perJob: true,
+    extraConfig: { defaultEngine: 'gemini', permitLifetimeHours: 72, permitAutoRenew: true, verifyModel: 'codex/gpt-6.1-sol' },
+  });
+  await h.run('codex_intent', { action: 'open', quote, tag: '修复核心' });
+  const started = await h.run('codex_run', {
+    task: '更新 src/a.txt 并核对结果', acceptance: ['完成 src/a.txt 更新'],
+    write: true, scope: ['src'], cwd: fixture.repo, intent_id: 'I1',
+  });
+  const job = h.jobs.get(started.job_id);
+  const oldIssued = Date.now() - 10 * 3600_000;
+  Object.assign(job, {
+    status: 'failed',
+    execution_status: 'failed',
+    error_kind: 'model_refused',
+    refusal_scope: 'filtered',
+    direct_refusal_eligible: true,
+    refusal: { reason: 'filter', excerpt: 'blocked by content safety filters' },
+    finished_at: Date.now() / 1000,
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+  });
+  // Simulate legacy 4h permit that expired overnight + local revoked=expired + slot recycled back to idle.
+  job.refusal_permit = {
+    job_id: job.job_id,
+    owner: h.exec.agent.id,
+    session: h.exec.agent.id,
+    issued_ms: oldIssued,
+    snapshot: permitSnapshot(job),
+  };
+  writeFileSync(path.join(fixture.stateDir, 'refusal-permits.json'), JSON.stringify([
+    { job_id: job.job_id, owner: h.exec.agent.id, revoked: 'expired' },
+  ]), 'utf8');
+  const wtFile = path.join(fixture.stateDir, 'job-worktrees.json');
+  const wtState = JSON.parse(readFileSync(wtFile, 'utf8'));
+  for (const slot of Object.values(wtState.slots ?? {})) {
+    if (slot.job_id === job.job_id) {
+      slot.status = 'idle';
+      slot.owner = null;
+      slot.job_id = null;
+      slot.last_job_id = job.job_id;
+    }
+  }
+  writeFileSync(wtFile, JSON.stringify(wtState, null, 2), 'utf8');
+
+  const st = await h.run('codex_status', { job_id: job.job_id, wait_seconds: 0 });
+  assert.match(st.next, /DeepSeek 原会话已获本单临时许可/);
+  assert.match(st.next, /签发后 72 小时有效/);
+  assert.ok(job.refusal_permit.issued_ms > oldIssued, 'runner permit issued_ms must be renewed');
+  assert.equal(job.refusal_permit.lifetime_s, 72 * 3600, 'runner permit must record 72h lifetime_s');
+  const refreshedWt = JSON.parse(readFileSync(wtFile, 'utf8'));
+  assert.ok(Object.values(refreshedWt.slots ?? {}).some(s => s.status === 'in_use' && s.job_id === job.job_id),
+    'idle recycled slot must be reclaimed for the renewed refusal permit');
+  // Security boundary: permanently revoked ('stopped' / 'owner_only') permits must NEVER auto-renew.
+  const stoppedId = '20261224-031349-stop01';
+  const stoppedJob = {
+    job_id: stoppedId,
+    cwd: fixture.repo,
+    scope: ['src'],
+    scope_paths: [path.join(fixture.repo, 'src')],
+    log_dir: '/jobs/stop01',
+    context: { owner: h.exec.agent.id, write: false, task: '只读核查', acceptance: ['完成核查'] },
+    task_options: { engine: 'gemini' },
+    sandbox: 'read-only',
+    status: 'failed',
+    execution_status: 'failed',
+    error_kind: 'model_refused',
+    refusal_scope: 'filtered',
+    direct_refusal_eligible: true,
+    refusal: { reason: 'filter', excerpt: 'blocked by content safety filters' },
+    started_at: Date.now() / 1000,
+    finished_at: Date.now() / 1000 + 0.05,
+    verification_status: 'unreviewed',
+    review_status: 'needs_attention',
+  };
+  stoppedJob.refusal_permit = {
+    job_id: stoppedId, owner: h.exec.agent.id, session: h.exec.agent.id,
+    issued_ms: oldIssued, snapshot: permitSnapshot(stoppedJob),
+  };
+  h.jobs.set(stoppedId, stoppedJob);
+  const permits = JSON.parse(readFileSync(path.join(fixture.stateDir, 'refusal-permits.json'), 'utf8'));
+  permits.push({ job_id: stoppedId, owner: h.exec.agent.id, revoked: 'stopped' });
+  writeFileSync(path.join(fixture.stateDir, 'refusal-permits.json'), JSON.stringify(permits), 'utf8');
+  const stStopped = await h.run('codex_status', { job_id: stoppedId, wait_seconds: 0 });
+  assert.match(stStopped.next, /原临时许可已撤销或不再有效/);
+  assert.equal(stoppedJob.refusal_permit.issued_ms, oldIssued, 'stopped permit must never auto-renew');
 });
