@@ -1823,7 +1823,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   function revokePermit(id, reason) {
     verifiedPermits.delete(id);
     // 留下撤销记录，避免重复查询、重载或交接撤回重新签发同一张许可。
-    return updatePermit(id, current => current && !current.revoked
+    // “到期”还能续期，之后的停止、结案和交接要盖掉它，否则叫停过的旧单会被续回来。
+    return updatePermit(id, current => current && (!current.revoked || (current.revoked === 'expired' && reason !== 'expired'))
       ? { job_id: id, owner: current.owner, revoked: reason } : current);
   }
   // 许可归属只看稳定的会话身份与工作区边界，不依赖瞬时的宿主模型投影。
@@ -1850,7 +1851,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     if (!permitFile || !id) return undefined;
     if (CLOSED.includes(source.verification_status)) {
       verifiedPermits.delete(id);
-      if (readPermits().some(item => item.job_id === id && !item.revoked)) revokePermit(id, 'closed');
+      if (readPermits().some(item => item.job_id === id && (!item.revoked || item.revoked === 'expired'))) revokePermit(id, 'closed');
       return undefined;
     }
     const runnerPermit = source.refusal_permit;
@@ -3545,7 +3546,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
     const existingTtl = existingRunner ? runnerPermitTtlMs(existingRunner) : permitTtlMs(existingLocal);
     const isExpired = existingLocal?.revoked === 'expired' ||
       (Number.isSafeInteger(issuedMs) && issuedMs + existingTtl <= Date.now());
-    if (isExpired && !cfg.permitAutoRenew) {
+    // 用户本人已确认接受原拒答时不再续期，否则刚放弃的单会让会话重新拿到写入权限。
+    if (isExpired && (!cfg.permitAutoRenew ||
+        (await decisionsFor(exec.agent.session?.log ?? [], source, owner, exec.signal)).confirmation)) {
       if (existingLocal && !existingLocal.revoked) revokePermit(job_id, 'expired');
       return { expired: true, next: `拒答单 ${job_id} 临时许可已到期，请按偏差如实汇报未交付文件、未满足验收项和原因，并经原会话用户本人确认后用 codex_review 结案。` };
     }
@@ -18623,7 +18626,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       if (history.observe(agent)?.userStopped) {
         planner.invalidate(agent.id);
         for (const item of [...readPermits(), ...verifiedPermits.values()]) {
-          if (item.owner === agent.id && !item.revoked) revokePermit(item.job_id, 'stopped');
+          if (item.owner === agent.id && (!item.revoked || item.revoked === 'expired')) revokePermit(item.job_id, 'stopped');
         }
         if (researchPending.delete(agent?.id)) saveResearch();
         return;

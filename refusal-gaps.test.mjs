@@ -207,6 +207,7 @@ function makeHarness(t, fixture, {
     },
     on: (name, handler) => {
       if (name === 'tools/execute') execute = handler;
+      if (name === 'agent/turn-stopping') planner.turnStopping = handler;
       if (name === 'agent/status') statusHandlers.push(handler);
       return () => {};
     },
@@ -1419,4 +1420,56 @@ test('0.9.340: permitLifetimeHours=72 and permitAutoRenew=true renew expired ref
   const stStopped = await h.run('codex_status', { job_id: stoppedId, wait_seconds: 0 });
   assert.match(stStopped.next, /原临时许可已撤销或不再有效/);
   assert.equal(stoppedJob.refusal_permit.issued_ms, oldIssued, 'stopped permit must never auto-renew');
+});
+
+// 到期可续期的许可：用户本人的决定（放弃、叫停）必须盖过自动续期。
+async function expiredRefusal(t, name) {
+  const fixture = createTempRepo(t, name);
+  const quote = '更新 src/a.txt 并核对结果';
+  const h = makeHarness(t, fixture, {
+    log: [userEvent(quote)], verifyPaused: true, perJob: false,
+    extraConfig: { defaultEngine: 'gemini', permitLifetimeHours: 72, permitAutoRenew: true, plannerAnswers: true },
+  });
+  await h.run('codex_intent', { action: 'open', quote, tag: '更新并核对' });
+  const { job_id } = await h.run('codex_run', {
+    task: quote, acceptance: ['完成 src/a.txt 更新'], write: true, scope: ['src'], cwd: fixture.repo, intent_id: 'I1',
+  });
+  const job = h.jobs.get(job_id);
+  const issued = Date.now() - 73 * 3600_000;
+  Object.assign(job, {
+    status: 'failed', execution_status: 'failed', error_kind: 'model_refused', refusal_scope: 'full', direct_refusal_eligible: true,
+    refusal: { reason: 'reply', excerpt: '无法完成' }, finished_at: Date.now() / 1000, structured: undefined,
+    files_changed: [], files_changed_total: 0, diff_status: 'empty', out_of_scope: [],
+  });
+  job.refusal_permit = { job_id, owner: h.exec.agent.id, session: h.exec.agent.id, issued_ms: issued, lifetime_s: 72 * 3600, snapshot: permitSnapshot(job) };
+  const permits = path.join(fixture.stateDir, 'refusal-permits.json');
+  writeFileSync(permits, JSON.stringify([{ job_id, owner: h.exec.agent.id, revoked: 'expired' }]), 'utf8');
+  return { h, job, job_id, issued, local: () => JSON.parse(readFileSync(permits, 'utf8')).find(item => item.job_id === job_id)?.revoked };
+}
+
+test('许可到期后用户本人确认放弃：不续期，直接结案', async t => {
+  const { h, job, job_id, issued, local } = await expiredRefusal(t, 'expired-confirmed');
+  h.exec.agent.session.log.push(userEvent(`确认接受 ${job_id} 原拒答。接受第1条未满足`, Date.now() + 1000));
+  const status = await h.run('codex_status', { job_id, wait_seconds: 0 });
+  assert.doesNotMatch(status.next, /已获本单临时许可/);
+  const review = await h.run('codex_review', { job_id, status: 'accepted_deviations', notes: '用户确认放弃',
+    criteria: [{ index: 1, status: 'not_met', evidence: '未交付', accepted: '用户本人确认接受' }] });
+  assert.equal(review.verification_status, 'accepted_deviations');
+  assert.equal(job.refusal_permit.issued_ms, issued, 'the owner gave the job up, no new write permit');
+  assert.equal(local(), 'closed');
+});
+
+test('许可到期后用户叫停会话：记成永久撤销，之后不再续期', async t => {
+  const { h, job, job_id, issued, local } = await expiredRefusal(t, 'expired-stopped');
+  const log = h.exec.agent.session.log;
+  log.push({ type: 'turn/end', time: Date.now() + 1000, data: { turn: 5, reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+  h.planner.turnStopping({ agent: h.exec.agent, turn: 5 });
+  assert.equal(local(), 'stopped');
+  // 插件自己发来的消息会清掉“用户叫停过”的标记，许可记录必须自己挡住。
+  log.push(userEvent('先做另外一件事', Date.now() + 1001));
+  log.push({ type: 'user/message', time: Date.now() + 1002, data: { role: 'user', source: { kind: 'user', via: 'codex-conductor' },
+    content: [{ type: 'text', text: '新任务的许可提醒' }] } });
+  const status = await h.run('codex_status', { job_id, wait_seconds: 0 });
+  assert.doesNotMatch(status.next, /已获本单临时许可/);
+  assert.equal(job.refusal_permit.issued_ms, issued);
 });
