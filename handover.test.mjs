@@ -1219,6 +1219,15 @@ test('a hand-over with running Codex jobs carries them to the successor and list
   assert.ok(a);
 });
 
+test('lastSuccessor follows a chain of any length and stops on a cycle', async () => {
+  const { lastSuccessor } = await import('./handover.mjs');
+  const chain = links => ({ successor: id => links[id] });
+  const five = chain({ A: 'B', B: 'C', C: 'D', D: 'E' });
+  assert.deepEqual(['A', 'B', 'C', 'D', 'E'].map(id => lastSuccessor(five, id)), ['E', 'E', 'E', 'E', undefined]);
+  assert.equal(lastSuccessor(chain({ A: 'B', B: 'C', C: 'D', D: 'A' }), 'A'), 'A');
+  assert.ok(['B', 'C', 'D'].includes(lastSuccessor(chain({ A: 'B', B: 'C', C: 'D', D: 'B' }), 'A')));
+});
+
 test('job notices of a handed-over session go to the last successor and end the old turn without a model step; a revert returns them', async () => {
   const { forwardRetiredNotices, lastSuccessor } = await import('./handover.mjs');
   const links = { 'session-B': { from: 'session-A' }, 'session-C': { from: 'session-B' } };

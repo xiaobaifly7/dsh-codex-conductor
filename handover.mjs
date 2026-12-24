@@ -907,7 +907,10 @@ export async function checkHandover({ goals, agentA, agentB, goal, steps, jobs, 
 // 链路末端的继任会话：A→B→C 时 A、B 都解析到 C。
 export function lastSuccessor(aliases, id) {
   let to = aliases.successor(id);
-  for (const seen = new Set([id]); to && !seen.has(to) && aliases.successor(to); seen.add(to)) to = aliases.successor(to);
+  for (const seen = new Set([id]); to && !seen.has(to) && aliases.successor(to);) {
+    seen.add(to);
+    to = aliases.successor(to);
+  }
   return to;
 }
 
