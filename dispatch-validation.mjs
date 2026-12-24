@@ -8,10 +8,12 @@ const { taskScopePath } = await import(new URL(`./task-prompts.mjs${reloadQuery}
 // 外部看门狗通过 send-request 补发的固定话术。
 const AUTOMATIC_TEXTS = new Set(['继续']);
 const messageText = (e) => (Array.isArray(e.data?.content) ? e.data.content : []).filter(c => c?.type === 'text').map(c => c.text).join('\n');
-// 用户本人最近一条消息的文字：不算插件代发、看门狗补发和其他来源（技能说明、记忆召回）的消息。
+// 夜间自动代答（bark-ring-night）和本插件代发的消息都带用户身份，只能按 via 区分。
+const automaticSource = source => source.via === 'bark-ring-night' || source.via?.startsWith('codex-conductor');
+// 用户本人最近一条消息的文字：不算插件代发、夜间自动代答、看门狗补发和其他来源（技能说明、记忆召回）的消息。
 export function lastUserText(log) {
   const user = log.findLast(e => e.type === 'user/message' && e.data?.source?.kind === 'user' &&
-    !e.data.source.via?.startsWith('codex-conductor') && !AUTOMATIC_TEXTS.has(messageText(e).trim()));
+    !automaticSource(e.data.source) && !AUTOMATIC_TEXTS.has(messageText(e).trim()));
   return user ? messageText(user) : '';
 }
 // dsh-agy-link 模型目录里的模型名：每个模型本身，加上「模型-档位」；读不到时返回 null，不拦。
@@ -44,7 +46,7 @@ export function userReplyEvent(log, job, owner, autoMessage) {
   // autoResume submits its restart notice with the user source; nobody answered anything.
   // 插件自己代发的续接、看门狗补发的“继续”都不是用户回复（宿主提问的自动代答 kind 是 user-question-reply，本来就不算）。
   const user = log.findLastIndex(e => e.type === 'user/message' && e.data?.source?.kind === 'user' &&
-    !e.data.source.via?.startsWith('codex-conductor') && !(autoMessage && messageText(e) === autoMessage) && !AUTOMATIC_TEXTS.has(messageText(e).trim()));
+    !automaticSource(e.data.source) && !(autoMessage && messageText(e) === autoMessage) && !AUTOMATIC_TEXTS.has(messageText(e).trim()));
   if (user < 0) return;
   const replyAt = log[user].at ?? log[user].time;
   const review = job.verification;

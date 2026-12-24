@@ -16,6 +16,7 @@ import { wslPath, GEMINI_CHECK_HINT, GEMINI_READ_DENY } from './guard.mjs';
 import { prepareNativeTest } from './runner/native-test-config.mjs';
 import { prepareContinuation } from './workflow.mjs';
 import { createSecretStash } from './secret-stash.mjs';
+import { lastUserText, userReplyEvent } from './dispatch-validation.mjs';
 
 const packageVersion = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const apply = (ctx, config, ...rest) => applyPlugin(ctx, { autoVerify: 'off', ...config }, ...rest);
@@ -8881,6 +8882,25 @@ test('owner decisions gate nine accepted-open items independently of plannerAnsw
     assert.equal((await h.tools.codex_review.execute(review, exec)).verification_status, 'accepted_deviations');
     assert.ok(items().every(item => item.support.includes('later_round') && !item.support.includes('user_blocker')));
   }
+});
+
+test('a night auto-answer neither replaces nor stands in for the owner confirmation', async (t) => {
+  const { source, state, review, setup, exec } = decisionFixture(t, 'user_input');
+  const reply = (offset, text, via) => ({ type: 'user/message', time: (source.finished_at + offset) * 1000,
+    data: { source: { kind: 'user', ...(via && { via }) }, content: [{ type: 'text', text }] } });
+  const night = reply(2, confirmGaps(review), 'bark-ring-night');
+  const accepted = reply(1, '接受');
+  assert.equal(lastUserText([accepted, night]), '接受');
+  assert.equal(userReplyEvent([accepted, night], source, exec.agent.id), accepted);
+  assert.equal(lastUserText([night]), '');
+  assert.equal(hasUserReply([night], source, exec.agent.id), false);
+
+  const owner = setup({ ownerDecisions: 'owner', plannerAnswers: true, acceptOpenEvidence: 'relaxed' });
+  const close = log => owner.tools.codex_review.execute(review, { agent: agentAt('/work', log) });
+  await assert.rejects(close([night]), /接受它未满足需要依据/);
+  await close([reply(1, confirmGaps(review)), reply(2, '按推荐继续', 'bark-ring-night')]);
+  const { items } = JSON.parse(readFileSync(path.join(state, 'accepted-open.json'), 'utf8'));
+  assert.ok(items.length === 9 && items.every(item => item.support.includes('user')));
 });
 
 test('self_blocked gate #1: task_conflict-only blockers close directly via codex_review with ruling basis', async (t) => {
