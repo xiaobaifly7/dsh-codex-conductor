@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 const { writeJsonAtomic } = await import(new URL(`./handover.mjs${new URL(import.meta.url).search}`, import.meta.url));
+const { listIntentBranches } = await import(new URL(`./worktree.mjs${new URL(import.meta.url).search}`, import.meta.url));
 const { createIntentStore, buildSessionIntents, readStoreForUpdate, indexGeminiHistory, listSessionJobsAll,
   readWorktreeSnapshot, readIntentWorkspace, listRunnerJobs, INTENT_STATE_LABELS } =
   await import(new URL(`./intent.mjs${new URL(import.meta.url).search}`, import.meta.url));
@@ -980,13 +981,15 @@ function projectionWaitingState({ activeQuestions, goalPhase, goalObjective, blo
   };
 }
 
-export function gitRevCount(repo, baseBranch, branch, cache = new Map(), signal = undefined) {
-  if (!repo || !baseBranch || !branch) return Promise.resolve(null);
-  const key = `${canonPathKey(repo)}::${baseBranch}..${branch}`;
+// 几个分支合起来领先 baseBranch 多少提交，同一提交只数一次。
+export function gitRevCount(repo, baseBranch, branches, cache = new Map(), signal = undefined) {
+  if (!repo || !baseBranch || !branches.length) return Promise.resolve(null);
+  const key = JSON.stringify([canonPathKey(repo), baseBranch, ...branches]);
   if (cache.has(key)) return cache.get(key);
   if (!existsSync(repo)) return Promise.resolve(null);
   const p = new Promise((resolve) => {
-    execFile('git', ['-c', 'core.longpaths=true', '-C', repo, 'rev-list', '--count', `${baseBranch}..${branch}`],
+    execFile('git', ['-c', 'core.longpaths=true', '-C', repo, 'rev-list', '--count',
+      ...branches.map(branch => `refs/heads/${branch}`), `^refs/heads/${baseBranch}`, '--'],
       { timeout: 8_000, windowsHide: true, signal, maxBuffer: 64 * 1024 },
       (error, stdout) => {
         const count = String(stdout || '').trim();
@@ -997,15 +1000,28 @@ export function gitRevCount(repo, baseBranch, branch, cache = new Map(), signal 
   return p;
 }
 
-async function unmergedCounts(wt, jobSlots, revCountFn, cache, signal) {
-  const ahead = await revCountFn(wt.repo, wt.base_branch, wt.branch, cache, signal);
-  const counts = [ahead];
-  for (const sl of jobSlots) {
-    if (sl.status !== 'idle' && sl.conv_branch === wt.branch && sl.branch && canonPathKey(sl.repo) === canonPathKey(wt.repo)) {
-      counts.push(await revCountFn(wt.repo, wt.branch, sl.branch, cache, signal));
+// 对话、目的和任务分支常含同一批提交，按仓库合在一起去重计数；任一仓库数不出来就返回 null。
+async function countUnmerged(worktrees, jobSlots, revCountFn, cache, signal) {
+  const repos = new Map();
+  for (const wt of worktrees) {
+    if (wt.status !== 'open' || !wt.repo || !wt.branch || !wt.base_branch) continue;
+    const key = canonPathKey(wt.repo);
+    if (!repos.has(key)) repos.set(key, { repo: wt.repo, base: wt.base_branch, branches: new Set() });
+    const { base, branches } = repos.get(key);
+    if (base !== wt.base_branch) return null;
+    branches.add(wt.branch);
+    for (const { branch } of await listIntentBranches(wt.repo, wt.branch)) branches.add(branch);
+    for (const slot of jobSlots) {
+      if (slot.status !== 'idle' && slot.branch && slot.conv_branch === wt.branch && canonPathKey(slot.repo) === key) branches.add(slot.branch);
     }
   }
-  return { ahead, counts };
+  let total = 0;
+  for (const { repo, base, branches } of repos.values()) {
+    const count = await revCountFn(repo, base, [...branches], cache, signal);
+    if (count === null) return null;
+    total += count;
+  }
+  return total;
 }
 
 function resolveDshHome({ dshHome, stateDirectory, ctx } = {}) {
@@ -1319,17 +1335,7 @@ export async function buildWorkspaceOverview({
     const liveRunning = liveAgent?.status === 'running';
     const runningJobs = runningJobsByTip.get(sid) ?? (running.complete === false ? null : 0);
 
-    // Collect open/shared worktrees across handover chain (deduped by repo)
-    const wtList = [];
-    const seenRepos = new Set();
-    for (const cid of chain) {
-      for (const wt of swBySession.get(cid) ?? []) {
-        const rk = canonPathKey(wt.repo);
-        if (!rk || seenRepos.has(rk)) continue;
-        seenRepos.add(rk);
-        wtList.push(wt);
-      }
-    }
+    const wtList = chain.flatMap(cid => swBySession.get(cid) ?? []);
 
     // Determine blank / empty session filtering
     const isBlank = projection.blank;
@@ -1365,15 +1371,12 @@ export async function buildWorkspaceOverview({
     }
 
     // Unmerged commit count + backfill pre-existing blocked last_merge on open worktrees
-    let unmergedCommits = 0;
+    const unmergedCommits = await countUnmerged(wtList, jobSlots, revCountFn, revCache, signal);
     for (const wt of wtList) {
       if (wt.status !== 'open' || !wt.repo || !wt.branch || !wt.base_branch) continue;
-      const { ahead, counts } = await unmergedCounts(wt, jobSlots, revCountFn, revCache, signal);
-      for (const count of counts) {
-        unmergedCommits = count === null || unmergedCommits === null ? null : unmergedCommits + count;
-      }
       const lm = wt.last_merge;
-      if (lm && ['blocked', 'conflict', 'error'].includes(lm.status) && (ahead !== 0 || lm.status === 'conflict')) {
+      if (lm && ['blocked', 'conflict', 'error'].includes(lm.status) &&
+          (lm.status === 'conflict' || await revCountFn(wt.repo, wt.base_branch, [wt.branch], revCache, signal) !== 0)) {
         const key = `conv::${sid}::${canonPathKey(wt.repo)}`;
         const already = issues.some((i) => i.source === 'conversation_merge' && canonPathKey(i.repo) === canonPathKey(wt.repo));
         if (!already) {
@@ -1714,16 +1717,9 @@ export function scoreFuzzyMatch(query, purpose = '', title = '') {
 // 几个会话（同一条交接链）名下打开的工作树还有多少提交没并回；任一处数不出来就返回 null。
 export async function countUnmergedCommits(stateDirectory, sessionIds, signal) {
   const { sessionWorktrees, jobSlots } = readWorktreeSnapshot(stateDirectory);
-  const cache = new Map();
-  const branches = [];
-  let count = 0;
-  for (const [key, wt] of sessionWorktrees) {
-    if (!sessionIds.includes(key.split('::')[0]) || wt?.status !== 'open' || !wt.repo || !wt.branch || !wt.base_branch) continue;
-    branches.push(wt.branch);
-    const { counts } = await unmergedCounts(wt, jobSlots, gitRevCount, cache, signal);
-    for (const value of counts) count = value === null || count === null ? null : count + value;
-  }
-  return { count, branches };
+  const open = [...sessionWorktrees].filter(([key, wt]) => sessionIds.includes(key.split('::')[0]) &&
+    wt?.status === 'open' && wt.repo && wt.branch && wt.base_branch).map(([, wt]) => wt);
+  return { count: await countUnmerged(open, jobSlots, gitRevCount, new Map(), signal), branches: open.map(wt => wt.branch) };
 }
 
 export async function listProjectConversations({

@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import {
   buildWorkspaceOverview,
+  countUnmergedCommits,
   createMergeHealthStore,
   createPurposeStore,
   extractWaitingState,
@@ -45,6 +46,91 @@ function initGitRepo(dir) {
   execFileSync('git', ['add', 'app.txt'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
 }
+
+test('overview counts the snapshot once against main across intent, conv and active slot tips', async context => {
+  const repo = makeTempDir('conductor-count-');
+  context.after(() => rmSync(repo, { recursive: true, force: true }));
+  initGitRepo(repo);
+  const commands = [];
+  const timestamp = Math.floor(Date.now() / 1000);
+  let mark = 0;
+  const advance = (branch, from, count) => {
+    let tip = from;
+    for (let step = 0; step < count; step++) {
+      commands.push(`commit refs/heads/${branch}`, `mark :${++mark}`, `committer Test <test@example.com> ${timestamp + mark} +0000`,
+        `data ${String(mark).length}`, String(mark), `from ${tip}`, '');
+      tip = `:${mark}`;
+    }
+    if (!count) commands.push(`reset refs/heads/${branch}`, `from ${tip}`, '');
+    return tip;
+  };
+  const start = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  const main = advance('main', start, 76);
+  const worktrees = {};
+  const slots = {};
+  for (const owner of ['alpha', 'betaOld', 'gammaOld', 'delta']) {
+    const branch = `conv/${owner}`;
+    advance(branch, owner === 'alpha' ? start : main, 0);
+    worktrees[`${owner}::repo`] = { repo, status: 'open', branch, base_branch: 'main' };
+  }
+  const slot = (owner, from, count, status = 'retained') => {
+    const branch = `job/${owner}/${Object.keys(slots).length}`;
+    if (from) advance(branch, from, count);
+    slots[branch] = { repo, status, conv_branch: `conv/${owner}`, branch: from ? branch : null };
+  };
+  advance('intent/alpha/I1', main, 0);
+  for (const count of [0, 0, 0, 1, 2, 2, 1, 1]) slot('alpha', main, count, count ? 'merge_blocked' : 'retained');
+  const fifth = advance('intent/betaOld/I2', main, 5);
+  advance('intent/betaOld/I2', fifth, 21);
+  const third = advance('intent/betaOld/I3', main, 30);
+  slot('betaOld', third, 1);
+  slot('betaOld', fifth, 0);
+  slot('betaOld', third, 0);
+  slot('betaOld', null, 0);
+  advance('intent/gammaOld/I5', main, 2);
+  advance('intent/delta/I5', main, 0);
+  slot('delta', main, 1, 'idle');
+  execFileSync('git', ['fast-import', '--quiet'], { cwd: repo, input: commands.join('\n') + '\n' });
+  writeFileSync(path.join(repo, 'handover.json'), JSON.stringify({ links: {
+    beta: { from: 'middle' }, middle: { from: 'betaOld' }, gamma: { from: 'gammaOld' },
+  } }));
+  writeFileSync(path.join(repo, 'session-purposes.json'), JSON.stringify({ beta: { purpose: 'beta' }, gamma: { purpose: 'gamma' } }));
+  writeFileSync(path.join(repo, 'session-worktrees.json'), JSON.stringify(worktrees));
+  writeFileSync(path.join(repo, 'job-worktrees.json'), JSON.stringify({ slots }));
+  const overview = await buildWorkspaceOverview({ stateDirectory: repo, dshHome: repo });
+  const counts = Object.fromEntries(overview.projects[0].conversations.map(row => [row.session_id, row.unmerged_commits]));
+  assert.deepEqual(counts, { alpha: 7, beta: 57, gamma: 2, delta: 0 });
+  assert.equal((await countUnmergedCommits(repo, ['beta', 'middle', 'betaOld'])).count, 57);
+  assert.equal(Object.values(counts).reduce((total, count) => total + count, 0), 66);
+});
+
+test('overview unions old and new conv refs in one repository and reports missing refs as unknown', async context => {
+  const repo = makeTempDir('conductor-count-');
+  context.after(() => rmSync(repo, { recursive: true, force: true }));
+  initGitRepo(repo);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  git('switch', '-c', 'conv/old');
+  git('commit', '--allow-empty', '-m', 'shared');
+  git('branch', 'intent/old/I1');
+  git('branch', 'conv/new');
+  git('commit', '--allow-empty', '-m', 'old only');
+  git('branch', 'job/old/1');
+  writeFileSync(path.join(repo, 'handover.json'), JSON.stringify({ links: { new: { from: 'old' } } }));
+  const entry = { repo, status: 'open', base_branch: 'main' };
+  writeFileSync(path.join(repo, 'session-worktrees.json'), JSON.stringify({
+    'old::repo': { ...entry, branch: 'conv/old' }, 'new::repo': { ...entry, branch: 'conv/new' },
+  }));
+  const count = async branch => {
+    writeFileSync(path.join(repo, 'job-worktrees.json'), JSON.stringify({ slots: {
+      one: { repo, status: 'retained', conv_branch: 'conv/old', branch },
+    } }));
+    const result = await buildWorkspaceOverview({ stateDirectory: repo, dshHome: repo });
+    return result.projects[0].conversations[0].unmerged_commits;
+  };
+  assert.equal(await count('job/old/1'), 2);
+  assert.deepEqual(await countUnmergedCommits(repo, ['new', 'old']), { count: 2, branches: ['conv/old', 'conv/new'] });
+  assert.equal(await count('job/old/missing'), null);
+});
 
 test('P2 overview reads each disk projection and shared state once per request, keeping owners separate', async context => {
   const root = makeTempDir('conductor-reads-');
@@ -355,7 +441,11 @@ test('buildWorkspaceOverview groups by project, folds handover chains, resolves 
       }),
     };
 
-    const revCountFn = async (_repo, base, branch) => (branch === 'conv/old1' ? 3 : branch === 'job/old1/1' ? 1 : 0);
+    const revCountFn = async (_repo, base, branches) => {
+      assert.equal(base, 'main');
+      assert.deepEqual(branches, ['conv/old1', 'job/old1/1']);
+      return 4;
+    };
 
     const overview = await buildWorkspaceOverview({
       stateDirectory: stateDir,
