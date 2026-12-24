@@ -232,7 +232,7 @@ function ownerCloseout({ historical = false, guarded = false } = {}) {
   const goal = (plugin = h) => plugin.handlers['tools/execute']({ ...current, name: 'update_goal', arguments: { action: 'complete' } },
     () => assert.fail('deferred jobs still block completion'));
   const review = args => h.tools.codex_review.execute(args, current);
-  return { stateDir, jobs, run, status, goal, addReply, submit, load, agent: current.agent, review };
+  return { stateDir, jobs, run, status, goal, addReply, submit, load, agent: current.agent, review, hooks: h.connectionHooks };
 }
 
 function refusedCloseout() {
@@ -477,6 +477,63 @@ test('owner closeout accepts only a real user deferral and keeps the goal open a
   assert.match(value.next, /已暂缓/);
   assert.equal(value.verification_status, 'needs_changes');
   assert.match((await goal(reloaded)).error.message, /已暂缓.*J1.*J2/);
+});
+
+// 模拟手机网关：登记只在已配对设备的 prompt 处理期间存在。logged 用来改动最终写进会话的那份消息。
+function phoneGateway(t, { agent, hooks }) {
+  const key = Symbol.for('whaleness.phone-request-sources.v1');
+  const admissions = new Map();
+  globalThis[key] = { admissions };
+  t.after(() => { delete globalThis[key]; });
+  return ({ admitted = true, session = SESSION, source = {}, logged = () => {} } = {}) => {
+    const requestId = `phone-${randomUUID()}`;
+    const message = { id: randomUUID(), role: 'user', content: [{ type: 'text', text: '这些旧任务先不管' }],
+      source: { kind: 'user', rpcId: requestId, clientTimeZone: 'Asia/Shanghai', ...source } };
+    if (admitted) admissions.set(JSON.stringify([session, requestId]),
+      { refs: 1, source: { gatewayId: 'gateway', deviceId: 'paired', requestId, receivedAt: 1 } });
+    hooks['agent/inbox/inserted']({ agent, message });
+    admissions.clear();
+    const data = structuredClone(message);
+    logged(data);
+    agent.session.log.push({ type: 'user/message', time: Date.now() + agent.session.log.length, data });
+    return message;
+  };
+}
+
+test('a deferral sent from a paired phone counts and survives a reload', async t => {
+  const fixture = ownerCloseout();
+  const send = phoneGateway(t, fixture);
+  const { run, status, load, stateDir } = fixture;
+  await assert.rejects(run(), /J1.*J2/s);
+  const { id, source } = send();
+  assert.equal((await run()).job_id, 'NEXT-1');
+  const saved = JSON.parse(readFileSync(path.join(stateDir, 'deferred-closeouts.json'), 'utf8'));
+  assert.deepEqual(saved.map(entry => [entry.message_id, entry.phone_request_id, entry.browser_prompt_id]), [[id, source.rpcId, undefined]]);
+  assert.ok(globalThis[Symbol.for('dsh-codex-conductor.stores')].delete(realPathKey(stateDir)));
+  assert.match((await status('J1', load())).next, /已暂缓/);
+});
+
+for (const [name, options] of Object.entries({
+  'a night auto-answer without an admission': { admitted: false, source: { rpcId: undefined, via: 'bark-ring-night' } },
+  'a night auto-answer queued while the phone prompt is in flight': { source: { rpcId: undefined, via: 'bark-ring-night' } },
+  'a night auto-answer reusing the phone request ID': { source: { via: 'bark-ring-night' } },
+  'a plugin message posing as the user': { source: { rpcId: undefined } },
+  'a plugin message reusing the phone request ID': { source: { via: 'codex-conductor' } },
+  'a plugin source': { source: { kind: 'plugin:other' } },
+  'a model answer to its own question': { source: { kind: 'user-question-reply', callId: 'c1' } },
+  'a background job notice': { source: { kind: 'tool-jobs', form: 'notice' } },
+  'a phone-like request ID without an admission': { admitted: false },
+  'an admission for another session': { session: 'another-session' },
+  'a different message in the log': { logged: data => { data.id = randomUUID(); } },
+  'a different request ID in the log': { logged: data => { data.source.rpcId = 'other'; } },
+  'text changed after admission': { logged: data => { data.content[0].text = '暂缓 J1、J2'; } },
+})) test(`phone deferral rejects ${name}`, async t => {
+  const fixture = ownerCloseout();
+  const send = phoneGateway(t, fixture);
+  await assert.rejects(fixture.run(), /J1.*J2/s);
+  send(options);
+  await assert.rejects(fixture.run(), /J1.*J2/s);
+  assert.equal(existsSync(path.join(fixture.stateDir, 'deferred-closeouts.json')), false);
 });
 
 test('owner closeout requires a new authenticated prompt for unproven history and uses the last refusal', async () => {

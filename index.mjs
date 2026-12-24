@@ -4968,7 +4968,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       return [];
     }
   }
-  // DSH 对浏览器本人和进程内代发都可能省略 principal。仅在本人浏览器提交原生 prompt 时核对入队消息。
+  // DSH 对浏览器本人、已配对手机和进程内代发都省略 principal。入队时核对本人浏览器的原生 prompt，或手机网关的在途登记。
   if (cfg.closeoutGuard !== false) ctx.inject?.(['connection'], scope => {
     const connection = scope.get('connection');
     if (connection?.browserPeer?.principal?.kind !== 'owner' || typeof connection.admit !== 'function') return;
@@ -4988,15 +4988,23 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       }
     });
     scope.on('agent/inbox/inserted', ({ agent, message }) => {
-      const chunks = promptBody.getStore();
-      if (!chunks?.length || !message.id || message.source?.kind !== 'user' || message.source.principal !== undefined) return;
+      if (!message.id || message.source?.kind !== 'user' || message.source.principal !== undefined) return;
       const reply = messageText({ data: message });
       if (!/暂缓|不管|不处理/u.test(reply)) return;
-      let request;
-      try { request = JSON.parse(Buffer.concat(chunks).toString('utf8')).payload?.args?.request; }
-      catch { return; }
-      if (request?.sessionId !== agent.id || request.requestId !== message.source.rpcId ||
-          !THREAD_ID.test(request.requestId) || messageText({ data: request }) !== reply) return;
+      const { rpcId } = message.source;
+      const chunks = promptBody.getStore();
+      if (chunks?.length) {
+        let request;
+        try { request = JSON.parse(Buffer.concat(chunks).toString('utf8')).payload?.args?.request; }
+        catch { return; }
+        if (request?.sessionId !== agent.id || request.requestId !== rpcId ||
+            !THREAD_ID.test(rpcId) || messageText({ data: request }) !== reply) return;
+      } else {
+        // 手机网关只在已配对设备的 prompt 处理期间保留登记，返回即撤销。请求号本身不证明来源。
+        const source = globalThis[Symbol.for('whaleness.phone-request-sources.v1')]?.admissions
+          ?.get(JSON.stringify([agent.id, rpcId]))?.source;
+        if (!source?.gatewayId || !source.deviceId || source.requestId !== rpcId) return;
+      }
       const log = agent.session.log;
       let cursor = deferralReplies.get(log);
       if (!cursor) {
@@ -5004,7 +5012,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         deferralReplies.set(log, cursor);
       }
       // 消息排队时可能又有派单被拒，指代“这些”的范围以认证入队时为准。
-      cursor.inputs.set(message.id, { rpcId: request.requestId, reply, queuedAt: Date.now(), previous: lastRefusalIds(agent.id) });
+      cursor.inputs.set(message.id, { rpcId, phone: !chunks?.length, reply, queuedAt: Date.now(), previous: lastRefusalIds(agent.id) });
     });
     return () => promptBody.disable();
   });
@@ -5044,7 +5052,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       };
       const seen = new Set();
       for (const record of store.deferredRecords) {
-        if (!record.browser_prompt_id || !owns(owner, record.session)) continue;
+        if (!(record.browser_prompt_id || record.phone_request_id) || !owns(owner, record.session)) continue;
         seen.add(record.message_id);
         for (const id of record.job_ids) if (active(id, record.at)) ids.add(id);
       }
@@ -5078,7 +5086,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         if (!targets.length) continue;
         const key = targets.join(',');
         if (bindReply(owner, event, 'defer', key, log)?.targets !== key) continue;
-        const record = { session: owner, message_id: event.data.id, browser_prompt_id: rpcId, at, job_ids: targets };
+        const record = { session: owner, message_id: event.data.id, [input.phone ? 'phone_request_id' : 'browser_prompt_id']: rpcId, at, job_ids: targets };
         const updated = [...store.deferredRecords, record];
         if (deferredFile) writeJsonAtomic(deferredFile, updated);
         store.deferredRecords = updated;
