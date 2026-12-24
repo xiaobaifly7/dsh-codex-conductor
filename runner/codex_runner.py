@@ -9311,7 +9311,7 @@ def planner_task(request):
     actor = request["actor"]
     base = request["base"]
     if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base) or
-            not re.fullmatch(r"(?:deepseek/)?deepseek(?:[-.:][\w.-]+)?", actor, re.I) or
+            (actor != "magpie/group/deepseek" and not re.fullmatch(r"(?:deepseek/)?deepseek(?:[-.:][\w.-]+)?", actor, re.I)) or
             not isinstance(route.get("planner_policy_version"), str) or not route["planner_policy_version"].strip() or
             route.get("planner_actor") != actor or route.get("planner_base") != base or route.get("planner_reason") != reason or
             route.get("planner_parent_job_id") != parent_id or route.get("worktree_base") != base or

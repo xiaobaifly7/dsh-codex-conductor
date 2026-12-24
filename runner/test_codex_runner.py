@@ -11043,6 +11043,20 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(job["context"]["continuation"]["parent_job_id"], parent.name)
                 self.assertNotIn("supersedes_job_id", row["context"])
 
+    @unittest.skipIf(os.name == "nt", "planner requires WSL directory descriptors")
+    def test_planner_patch_accepts_the_model_names_the_plugin_sends(self):
+        for index, (actor, accepted) in enumerate((
+                ("magpie/group/deepseek", True), ("deepseek/deepseek-v4", True), ("deepseek-chat", True),
+                ("magpie/group/other", False), ("magpie/group/deepseek-v4", False), ("magpie/deepseek", False))):
+            with self.subTest(actor=actor):
+                request, *_ = self.planner_fixture(f"actor-{index}", sign=False)
+                request["actor"] = request["routing"]["planner_actor"] = actor
+                if accepted:
+                    self.assertEqual(self.run_planner_bridge(request)["job"]["status"], "completed")
+                else:
+                    result = self.start_planner(self.signed_request("start-planner-patch", request))
+                    self.assertEqual(result.get("error_kind"), "invalid_planner_patch", result)
+
     def test_planner_parent_allows_safety_and_filtered_refusals_and_rejects_non_refusals(self):
         import codex_runner as runner
 
