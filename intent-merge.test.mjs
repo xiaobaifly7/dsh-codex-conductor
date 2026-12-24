@@ -736,6 +736,11 @@ for (const scenario of ['submit', 'filtered-safety', 'policy-full', 'lost', 'sto
     assert.deepEqual(view.files, [{ path: 'src/a.txt', text: 'a-initial\n' }]);
     const request = { action: 'submit', handle: view.handle, changes: [{ path: 'src/a.txt', text: '修订\n' }],
       criteria: [{ index: 1, status: 'met', evidence: 'src/a.txt 第 1 行' }] };
+    if (scenario === 'no-product') {
+      await assert.rejects(fallback({ ...request, job_id: 'other' }), /job_id 与补交句柄绑定的原单不符/);
+      assert.equal(attempts, 0);
+      request.job_id = job_id;
+    }
     if (scenario === 'empty-changes') {
       const result = await fallback({ ...request, changes: [], criteria: [
         { index: 1, status: 'blocked', evidence: '缺少文案正文' }] });
