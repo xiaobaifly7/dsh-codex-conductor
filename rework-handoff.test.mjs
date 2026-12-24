@@ -562,7 +562,7 @@ async function expirePermit(h, fx, source) {
     .map(item => item.job_id === source.job_id ? { ...item, issued_ms: source.refusal_permit.issued_ms } : item)));
   h.sweepPermits();
   const revoked = () => JSON.parse(readFileSync(file, 'utf8')).find(item => item.job_id === source.job_id)?.revoked;
-  for (let i = 0; i < 300 && !(revoked() && (source.verification_status !== 'unreviewed' || i > 30)); i++) {
+  for (let i = 0; i < 300 && !(revoked() && (source.verification_status !== 'unreviewed' ? revoked() !== 'expired' : i > 30)); i++) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   return revoked();
@@ -573,7 +573,7 @@ test('permit expiry closes as a deviation, but only revokes the permit when the 
   const h = makeHarness(t, fx);
   const { source, check } = seedChain(h, fx);
   await h.run('codex_status', { job_id: check.job_id, wait_seconds: 0 });
-  assert.equal(await expirePermit(h, fx, source), 'expired');
+  assert.equal(await expirePermit(h, fx, source), 'closed', 'closing the job replaces the renewable expired record');
   assert.equal(source.verification_status, 'accepted_deviations');
   assert.match(source.verification.notes, /许可已到期/);
 
