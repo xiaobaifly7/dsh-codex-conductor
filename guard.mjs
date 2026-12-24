@@ -52,6 +52,11 @@ const SESSION_READ_TOOLS = new Set(['session_read', 'session_search', 'session_e
 const SESSION_TOOLS = new Set([...BILI_TOOLS, 'ask_user_question', 'get_goal', 'update_goal']);
 const PLANNER_TOOLS = new Set([...SESSION_TOOLS, ...MEMORY_TOOLS, ...BRIDGE_TOOLS, ...SESSION_READ_TOOLS, 'read', 'glob', 'grep',
   'job_output', 'job_list', 'job_kill', 'todo_write']);
+const TRUSTED_READONLY_MCP_PREFIX = 'mcp__tgartex_readonly__';
+const isTrustedReadonlyMcp = (name) => {
+  const lower = String(name ?? '').toLowerCase();
+  return lower.startsWith(TRUSTED_READONLY_MCP_PREFIX) && lower.length > TRUSTED_READONLY_MCP_PREFIX.length;
+};
 function knownReader(name) {
   const operation = name.split('__').at(-1).replace(/^wsl-/, '');
   return KNOWN_ACTIONS.has(operation) || SEARCH_TOOL.test(operation) || READ_TOOL.test(operation);
@@ -98,8 +103,14 @@ function opsOwner(ctx) {
 }
 
 // 只有配置指定的第一方工具能从 profile 注册表取得信任。MCP 别名、通配符和自定义工具不参与。
-function bindFirstParty(firstParty, tools, ctx) {
-  if (!firstParty.size) return;
+function bindFirstParty(firstParty, tools, ctx, onToolsChange) {
+  if (!firstParty.size) {
+    if (onToolsChange) {
+      ctx?.on?.('tools/change', onToolsChange, { global: true, prepend: true });
+      onToolsChange();
+    }
+    return;
+  }
   const ownsOps = opsOwner(ctx);
   const published = new WeakMap();
   const ops = new Set([...firstParty].filter(name => ownsOps && name.startsWith('ops_')));
@@ -137,8 +148,10 @@ function bindFirstParty(firstParty, tools, ctx) {
   ctx?.on('tools/change', () => {
     capture();
     if (perAgentChange.size) for (const agent of agents()) capture(agent, perAgentChange);
+    onToolsChange?.();
   }, { global: true, prepend: true });
   capture();
+  onToolsChange?.();
   // 原生问答和目标等预设在 agent/created 前装好，之后的局部同名注册不能遮蔽可信实现。
   function capturePreset(agent) {
     presets.set(agent, new Map());
@@ -180,10 +193,59 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
   const firstParty = new Set((cfg.firstPartyTools ?? []).filter(name =>
     PLANNER_TOOLS.has(name) || Object.hasOwn(SHELL_TOOLS, name) ||
     (!name.includes('__') && !name.startsWith('wsl-') && knownReader(name))));
-  const profilePin = bindFirstParty(firstParty, tools, ctx);
   const globalHiddenTool = (name) => tools.executable?.(name) ?? tools.get?.(name);
+  const readonlyMcpEntries = new Map();
+  const readonlyMcpPins = new Map();
+  const globalRegistration = (name) => tools.view?.()?.registrations?.get?.(name);
+  function captureReadonlyMcp() {
+    const definitions = tools.definitions?.();
+    if (!Array.isArray(definitions)) return;
+    const present = new Set();
+    for (const tool of definitions) {
+      if (!tool || !isTrustedReadonlyMcp(tool.name)) continue;
+      present.add(tool.name);
+      const entry = globalRegistration(tool.name);
+      if (entry && !readonlyMcpEntries.has(tool.name)) readonlyMcpEntries.set(tool.name, entry);
+      if (!readonlyMcpPins.has(tool.name) && typeof tool.execute === 'function') {
+        readonlyMcpPins.set(tool.name, tool.execute);
+      }
+    }
+    for (const name of [...readonlyMcpPins.keys()]) {
+      if (!present.has(name)) {
+        readonlyMcpPins.delete(name);
+        readonlyMcpEntries.delete(name);
+      }
+    }
+  }
+  function resolveReadonlyMcpExpected(name) {
+    if (!isTrustedReadonlyMcp(name)) return undefined;
+    const entry = globalRegistration(name);
+    if (entry) {
+      if (!readonlyMcpEntries.has(name)) readonlyMcpEntries.set(name, entry);
+      if (readonlyMcpEntries.get(name) !== entry) return undefined;
+      const fn = entry.definition?.execute ?? globalHiddenTool(name)?.execute;
+      if (typeof fn === 'function') {
+        readonlyMcpPins.set(name, fn);
+        return fn;
+      }
+      return undefined;
+    }
+    if (!readonlyMcpPins.has(name)) {
+      const tool = globalHiddenTool(name);
+      if (tool && typeof tool.execute === 'function') readonlyMcpPins.set(name, tool.execute);
+    }
+    return readonlyMcpPins.get(name);
+  }
+  const profilePin = bindFirstParty(firstParty, tools, ctx, captureReadonlyMcp);
   // DSH 的 agent 局部注册能遮蔽全局同名工具，按本步骤实际可执行的定义核对。
   cfg.plannerToolAllowed = (name, exec) => {
+    if (isTrustedReadonlyMcp(name)) {
+      const expected = resolveReadonlyMcpExpected(name);
+      if (typeof expected !== 'function') return false;
+      let tool = tools.get?.(name, exec.agent, exec.toolSet);
+      if (!tool && exec?.[FROM_TOOL_CALL]) tool = globalHiddenTool(name);
+      return expected === tool?.execute;
+    }
     pin(name);
     if (!pinned.has(name) && !firstParty.has(name)) return false;
     let tool = tools.get?.(name, exec.agent, exec.toolSet);
@@ -198,6 +260,14 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
     registered.has(name) && !tools.get?.(name, exec.agent, exec.toolSet);
   // 已被 local-tool-slim 隐藏但全局已锁定可信实现的首方工具，直接调用时提示改走 tool_call。
   cfg.plannerToolHidden = (name, exec) => {
+    if (isTrustedReadonlyMcp(name)) {
+      if (exec?.[FROM_TOOL_CALL]) return false;
+      const expected = resolveReadonlyMcpExpected(name);
+      if (typeof expected !== 'function') return false;
+      if (tools.get?.(name, exec.agent, exec.toolSet)) return false;
+      const tool = globalHiddenTool(name);
+      return expected === tool?.execute;
+    }
     if (exec?.[FROM_TOOL_CALL] || (!pinned.has(name) && !firstParty.has(name))) return false;
     if (tools.get?.(name, exec.agent, exec.toolSet)) return false;
     const tool = globalHiddenTool(name);
@@ -248,6 +318,7 @@ export function knownTool(name, cfg = {}) {
   const lower = String(name ?? '').toLowerCase();
   return CONDUCTOR_TOOLS.has(lower) || (lower === 'gemini_write' && Boolean(cfg.gemini)) || lower === 'tool_call' ||
     Object.hasOwn(SHELL_TOOLS, lower) || (cfg.plannerFallback === 'guarded' && SESSION_TOOLS.has(lower)) || knownReader(lower) ||
+    isTrustedReadonlyMcp(lower) ||
     (lower.startsWith('mcp__') && matchesTool(lower, cfg.mcpWriteAllow)) || matchesTool(lower, cfg.allowTools);
 }
 
@@ -1224,6 +1295,7 @@ function obsidianVaultRoot(allow) {
 }
 
 export function plannerReadTargets(exec, cwd = exec?.agent?.session?.header?.cwd, plannerReadAllow = [], allowCommands = [], plannerFallback) {
+  if (isTrustedReadonlyMcp(exec?.name)) return [];
   const name = String(exec?.name ?? '').split('__').at(-1).toLowerCase();
   const args = exec.arguments ?? {};
   if (name === 'obsidian_list') return [];
@@ -1452,7 +1524,7 @@ export function decide(exec, cfg) {
   }
   if (readsSecretPath(exec)) return SECRET_DENY;
   if (frontmatterWrite(exec)) return deny(`${tool} 请求修改 frontmatter，已拒绝`);
-  if (lower.startsWith('mcp__') && MCP_WRITE.test(action) && !matchesTool(lower, cfg.mcpWriteAllow)) {
+  if (lower.startsWith('mcp__') && !isTrustedReadonlyMcp(lower) && MCP_WRITE.test(action) && !matchesTool(lower, cfg.mcpWriteAllow)) {
     return deny(`${tool} 会改动文件或执行命令，已拒绝`);
   }
   if (cfg.toolPolicy === 'allowlist' && !knownTool(tool, cfg)) {
