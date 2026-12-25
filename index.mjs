@@ -267,6 +267,13 @@ function jobIdError(tool, id) {
 
 export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, deps = {}) {
   const secrets = createSecretStash(deps.readPass);
+  const hasSessionRead = () => {
+    try {
+      return Boolean(ctx.tools?.registered?.('session_read') ?? ctx.tools?.registrations?.get?.('session_read') ?? ctx.tools?.get?.('session_read'));
+    } catch {
+      return false;
+    }
+  };
   const plannerTools = new Map();
   const registeredToolNames = [];
   const register = tool => {
@@ -4975,10 +4982,26 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   if (cfg.closeoutGuard !== false) ctx.inject?.(['connection'], scope => {
     const connection = scope.get('connection');
     if (connection?.browserPeer?.principal?.kind !== 'owner' || typeof connection.admit !== 'function') return;
+    let authConnection;
+    scope.inject?.(['connection', 'connection.authentication'], authScope => {
+      const conn = authScope.get?.('connection') ?? authScope.connection;
+      authConnection = conn;
+      return () => { if (authConnection === conn) authConnection = undefined; };
+    });
+    const isAdmittedOwner = (req) => {
+      const conn = authConnection ?? connection;
+      const admission = conn.admit(req);
+      if (!admission || 'rejection' in admission) return false;
+      if (admission.peer === conn.browserPeer) return true;
+      // 0.2.2-rc.3 still exposes requestRejection and uses browserPeer for all browser prompts;
+      // 0.3.0-rc.5 removes requestRejection and authenticates desktop/web owners via connection.authentication Peers.
+      if (typeof conn.requestRejection === 'function' || !authConnection) return false;
+      return admission.peer?.principal?.kind === 'owner';
+    };
     const promptBody = new AsyncLocalStorage();
     scope.on('connection/request', async (req, _res, next) => {
       if (req.method !== 'POST' || req.url !== '/api/session/prompt' ||
-          connection.admit(req).peer !== connection.browserPeer) return next();
+          !isAdmittedOwner(req)) return next();
       const chunks = [];
       const collect = chunk => chunks.push(chunk);
       // 仍由宿主 bridge 的异步迭代器拉取数据，监听器只在本请求内借用已读的块。
@@ -16367,7 +16390,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         conductor,
         aliases,
         workspaces,
-        sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+        sessionRead: hasSessionRead,
       });
       if (result.stage === 'prompt' && !ledgerError) {
         try { deriveReporter?.markFailed(result.session_id, 'prompt_failed'); } catch (error) { ledgerError = errorText(error); }
@@ -17364,7 +17387,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
           attachments: retrySpec.attachments ?? [],
           stateDirectory,
           aliases,
-          sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+          sessionRead: hasSessionRead,
         });
       } catch (error) {
         retryRes = { status: 'failed', error: errorText(error) };
@@ -17499,7 +17522,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         attachments,
         stateDirectory,
         aliases,
-        sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+        sessionRead: hasSessionRead,
         signal,
       });
       if (subRes?.status !== 'unavailable') {
@@ -18157,7 +18180,8 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
   const turnBoundary = event => event?.type === 'turn/end' || event?.type === 'turn/start';
   function waitingForPermitInput(agent, endIndex) {
     const { session, id } = agent;
-    const questions = ctx.get?.('sessionProjections')?.snapshot?.(session, ['userQuestions'])?.values?.userQuestions;
+    const sp = ctx.get?.('sessionProjections');
+    const questions = (sp?.getProjections?.(session, ['userQuestions']) ?? sp?.snapshot?.(session, ['userQuestions']))?.values?.userQuestions;
     if (questions?.active?.length || ctx.get?.('userQuestions')?.continued?.(agent)?.length) return true;
     const focus = decisionFocus.get(id);
     if (focus && !session.log.slice(focus.from).some(humanReply)) return true;
@@ -19078,7 +19102,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       // 交接时通过宿主设置服务关掉旧会话在 dsh-client-auto-continue 里的自动继续；没装该插件时什么都不做。
       autoContinue: (id) => autoContinueFromSettings(ctx.get?.('settings'), outsideHmr(ctx.get?.('hmr')))(id),
       // 交接单里“最近的用户指令”排除重启续接的固定话术；有 session_read 工具时写上回看旧会话的用法。
-      autoMessage: cfg.autoResume.message, sessionRead: () => Boolean(ctx.tools?.get?.('session_read')),
+      autoMessage: cfg.autoResume.message, sessionRead: hasSessionRead,
       workspaces, onResult: (result) => autoHandover.settled(result), withRunningJobs: cfg.autoHandover.withRunningJobs,
       summaryMinutes: cfg.autoHandover.summaryMinutes,
       // 绑着 LoopX 线程的会话：交接时把绑定挪给继任会话。每次交接都先查绑定；没装 loopx 时调用失败，交接照常。

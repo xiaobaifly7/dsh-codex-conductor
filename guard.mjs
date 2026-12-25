@@ -102,6 +102,23 @@ function opsOwner(ctx) {
   }
 }
 
+function safeToolGet(tools, name, agent, toolSet) {
+  try {
+    return tools?.get?.(name, agent, toolSet);
+  } catch {
+    return undefined;
+  }
+}
+
+function listRegisteredDefinitions(tools, agent) {
+  if (typeof tools?.definitions === 'function') return tools.definitions(agent);
+  if (typeof tools?.registrations?.getAll === 'function') return tools.registrations.getAll(agent);
+  try {
+    if (typeof tools?.getAll === 'function') return tools.getAll(agent);
+  } catch {}
+  return undefined;
+}
+
 // 只有配置指定的第一方工具能从 profile 注册表取得信任。MCP 别名、通配符和自定义工具不参与。
 function bindFirstParty(firstParty, tools, ctx, onToolsChange) {
   if (!firstParty.size) {
@@ -124,11 +141,11 @@ function bindFirstParty(firstParty, tools, ctx, onToolsChange) {
     const pins = agent ? presets.get(agent) : globalPins;
     if (agent && !pins) return;
     // DSH 每次 get 都会重新合成视图，批量读取只需合成一次。
-    const definitions = tools.definitions?.(agent);
-    const view = definitions && new Map(definitions.map(tool => [tool.name, tool]));
+    const definitions = listRegisteredDefinitions(tools, agent);
+    const view = Array.isArray(definitions) ? new Map(definitions.map(tool => [tool.name, tool])) : undefined;
     for (const name of names) {
       if (agent && ((globalPins.has(name) && !BRIDGE_TOOLS.has(name)) || BILI_TOOLS.has(name))) continue;
-      const tool = view ? view.get(name) : tools.get?.(name, agent);
+      const tool = view ? view.get(name) : (tools.registered?.(name, agent) ?? safeToolGet(tools, name, agent));
       // bili 恢复时复用原对象，dsh-ops 授权轮换时发布新对象。每个对象只认初次注册的函数。
       if (tool && !published.has(tool) && (!ops.has(name) || ownsOps(ctx, tool))) published.set(tool, tool.execute);
       if (ops.has(name)) continue;
@@ -179,6 +196,24 @@ function bindFirstParty(firstParty, tools, ctx, onToolsChange) {
 
 const FROM_TOOL_CALL = Symbol('fromToolCall');
 
+function resolveStepTool(tools, name, exec) {
+  if (!exec?.[FROM_TOOL_CALL] && exec?.definition?.name === name) return exec.definition;
+  let tool;
+  let rootUnavailable = false;
+  try {
+    tool = tools?.get?.(name, exec?.agent, exec?.toolSet);
+  } catch {
+    rootUnavailable = true;
+  }
+  if (tool === undefined && (rootUnavailable || safeToolGet(tools, 'run_code', exec?.agent) !== undefined)) {
+    tool = tools?.registered?.(name, exec?.agent) ?? tools?.registrations?.get?.(name, exec?.agent);
+  }
+  if (tool !== undefined && typeof exec?.toolStep?.declares === 'function' && !exec.toolStep.declares(tool)) {
+    return undefined;
+  }
+  return tool;
+}
+
 export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTools, ctx) {
   if (cfg.plannerFallback !== 'guarded') return;
   const pinned = new Map(registered);
@@ -193,12 +228,14 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
   const firstParty = new Set((cfg.firstPartyTools ?? []).filter(name =>
     PLANNER_TOOLS.has(name) || Object.hasOwn(SHELL_TOOLS, name) ||
     (!name.includes('__') && !name.startsWith('wsl-') && knownReader(name))));
-  const globalHiddenTool = (name) => tools.executable?.(name) ?? tools.get?.(name);
+  const globalHiddenTool = (name) =>
+    tools.executable?.(name) ?? tools.registered?.(name) ?? tools.registrations?.get?.(name) ?? safeToolGet(tools, name);
   const readonlyMcpEntries = new Map();
   const readonlyMcpPins = new Map();
-  const globalRegistration = (name) => tools.view?.()?.registrations?.get?.(name);
+  const globalRegistration = (name) =>
+    tools.view?.()?.registrations?.get?.(name) ?? tools.registrations?.get?.(name) ?? tools.registered?.(name);
   function captureReadonlyMcp() {
-    const definitions = tools.definitions?.();
+    const definitions = listRegisteredDefinitions(tools);
     if (!Array.isArray(definitions)) return;
     const present = new Set();
     for (const tool of definitions) {
@@ -223,7 +260,7 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
     if (entry) {
       if (!readonlyMcpEntries.has(name)) readonlyMcpEntries.set(name, entry);
       if (readonlyMcpEntries.get(name) !== entry) return undefined;
-      const fn = entry.definition?.execute ?? globalHiddenTool(name)?.execute;
+      const fn = entry.definition?.execute ?? entry.execute ?? globalHiddenTool(name)?.execute;
       if (typeof fn === 'function') {
         readonlyMcpPins.set(name, fn);
         return fn;
@@ -242,34 +279,34 @@ export function bindPlannerTools(cfg, tools, registered = new Map(), trustedTool
     if (isTrustedReadonlyMcp(name)) {
       const expected = resolveReadonlyMcpExpected(name);
       if (typeof expected !== 'function') return false;
-      let tool = tools.get?.(name, exec.agent, exec.toolSet);
+      let tool = resolveStepTool(tools, name, exec);
       if (!tool && exec?.[FROM_TOOL_CALL]) tool = globalHiddenTool(name);
       return expected === tool?.execute;
     }
     pin(name);
     if (!pinned.has(name) && !firstParty.has(name)) return false;
-    let tool = tools.get?.(name, exec.agent, exec.toolSet);
-    // local-tool-slim 隐藏的工具在 tool_call 外层预检时还未叠进 exec.toolSet，
-    // 改核对 tool-slim 将要叠加的全局可执行定义；真正执行时内层仍会按叠加后的 toolSet 再次核对。
+    let tool = resolveStepTool(tools, name, exec);
+    // local-tool-slim / dsh-tool-search 隐藏的工具在 tool_call 外层预检时还未叠进当前步骤，
+    // 改核对将要叠加的全局可执行定义；真正执行时内层仍会按实际定义再次核对。
     if (!tool && exec?.[FROM_TOOL_CALL]) tool = globalHiddenTool(name);
     const expected = pinned.get(name) ?? profilePin(name, exec.agent, tool);
     return typeof expected === 'function' && expected === tool?.execute;
   };
-  // 热重载瞬间的旧步骤 toolSet 可能短暂丢失插件自身工具，给出可重试提示而非误报永久不可用。
+  // 热重载瞬间的旧步骤 toolSet/toolStep 可能短暂丢失插件自身工具，给出可重试提示而非误报永久不可用。
   cfg.plannerToolReloading = (name, exec) =>
-    registered.has(name) && !tools.get?.(name, exec.agent, exec.toolSet);
-  // 已被 local-tool-slim 隐藏但全局已锁定可信实现的首方工具，直接调用时提示改走 tool_call。
+    registered.has(name) && !resolveStepTool(tools, name, exec);
+  // 已被 local-tool-slim / dsh-tool-search 隐藏但全局已锁定可信实现的首方工具，直接调用时提示改走 tool_call。
   cfg.plannerToolHidden = (name, exec) => {
     if (isTrustedReadonlyMcp(name)) {
       if (exec?.[FROM_TOOL_CALL]) return false;
       const expected = resolveReadonlyMcpExpected(name);
       if (typeof expected !== 'function') return false;
-      if (tools.get?.(name, exec.agent, exec.toolSet)) return false;
+      if (resolveStepTool(tools, name, exec)) return false;
       const tool = globalHiddenTool(name);
       return expected === tool?.execute;
     }
     if (exec?.[FROM_TOOL_CALL] || (!pinned.has(name) && !firstParty.has(name))) return false;
-    if (tools.get?.(name, exec.agent, exec.toolSet)) return false;
+    if (resolveStepTool(tools, name, exec)) return false;
     const tool = globalHiddenTool(name);
     const expected = pinned.get(name) ?? profilePin(name, exec.agent, tool);
     return typeof expected === 'function' && expected === tool?.execute;
@@ -303,7 +340,7 @@ function expandedCall(exec) {
   if (child.name.toLowerCase() === 'update_goal' && args?.action === 'complete') {
     throw new Error('目标完成须直接调用 update_goal');
   }
-  return { ...exec, name: child.name, arguments: args, [FROM_TOOL_CALL]: true };
+  return { ...exec, definition: undefined, name: child.name, arguments: args, [FROM_TOOL_CALL]: true };
 }
 
 function matchesTool(lower, patterns) {

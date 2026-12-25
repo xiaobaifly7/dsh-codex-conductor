@@ -1036,7 +1036,7 @@ function resolveDshHome({ dshHome, stateDirectory, ctx } = {}) {
   return '';
 }
 
-function loadOverviewProjection(sessionId, { header, projectionCache, projcacheDir, diskProjection }) {
+function loadOverviewProjection(sessionId, { header, projectionCache, sessionProjections, projcacheDir, diskProjection }) {
   const readDisk = () => diskProjection ?? projectionFields(projcacheDir
     ? readJsonFile(path.join(projcacheDir, `${sessionId}.json`), null)?.record?.rows
     : null);
@@ -1045,6 +1045,26 @@ function loadOverviewProjection(sessionId, { header, projectionCache, projcacheD
       const snap = projectionCache.cachedSnapshot(header, [
         'title', 'goal', 'turnBoundary', 'userQuestions', 'workingDirectory', 'sessionListMetadata',
       ]);
+      if (snap?.values && typeof snap.values === 'object') {
+        const rows = {};
+        for (const [k, v] of Object.entries(snap.values)) rows[k] = { val: v };
+        return projectionFields(rows, () => readDisk().activeQuestions);
+      }
+    } catch {}
+  }
+  if (projectionCache && header && typeof projectionCache.checkpointRowsForHeader === 'function') {
+    try {
+      const rows = projectionCache.checkpointRowsForHeader(header, { acceptLowerFormatVersion: true });
+      if (rows && typeof rows === 'object') {
+        return projectionFields(rows, () => readDisk().activeQuestions);
+      }
+    } catch {}
+  }
+  if (sessionProjections && header && typeof sessionProjections.getProjectionsFromCache === 'function') {
+    try {
+      const snap = sessionProjections.getProjectionsFromCache(header, [
+        'title', 'goal', 'turnBoundary', 'userQuestions', 'workingDirectory', 'sessionListMetadata',
+      ], { acceptLowerFormatVersion: true });
       if (snap?.values && typeof snap.values === 'object') {
         const rows = {};
         for (const [k, v] of Object.entries(snap.values)) rows[k] = { val: v };
@@ -1088,6 +1108,7 @@ export async function buildWorkspaceOverview({
   const projcacheDir = home ? path.join(home, 'storages', 'session_projcache', 'sessions') : '';
   const workspaceFile = home ? path.join(home, 'storages', 'workspace.json') : '';
   const projectionCache = ctx?.get?.('sessionProjectionCache') ?? null;
+  const sessionProjections = ctx?.get?.('sessionProjections') ?? null;
   const agents = ctx?.get?.('agents') ?? null;
   const registry = ctx?.get?.('workspaceRegistry') ?? null;
 
@@ -1317,7 +1338,7 @@ export async function buildWorkspaceOverview({
   const predecessorTitles = new Map();
   const projectionFor = id => {
     const projection = loadOverviewProjection(id, {
-      header: sessionHeaders.get(id), projectionCache, projcacheDir, diskProjection: projections.get(id),
+      header: sessionHeaders.get(id), projectionCache, sessionProjections, projcacheDir, diskProjection: projections.get(id),
     });
     projections.delete(id);
     if (forwardMap.has(id)) predecessorTitles.set(id, projection.title);

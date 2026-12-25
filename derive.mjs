@@ -1341,8 +1341,9 @@ export function extractSessionMergeDigest({ events, fromIndex = 0, targetId, not
     if (t === 'user/message' || (t === 'message/append' && ev?.data?.message?.role === 'user')) {
       const msg = t === 'user/message' ? ev.data : ev.data.message;
       const srcKind = msg?.source?.kind;
-      if (srcKind && srcKind !== 'user') continue;
-      const text = (msg?.content ?? []).filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim();
+      if (srcKind && srcKind !== 'user' && srcKind !== 'agent-message') continue;
+      const rawText = (msg?.content ?? []).filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim();
+      const text = srcKind === 'agent-message' ? cleanSubagentUserPrompt(rawText) : rawText;
       if (text) userTexts.push(clipText(text, 600));
     } else if (t === 'assistant/message' || (t === 'message/append' && ev?.data?.message?.role === 'assistant')) {
       const msg = ev?.data?.message ?? ev?.data;
@@ -2288,7 +2289,12 @@ export function resolveSubagentTarget(subagents, target) {
 }
 
 function cleanSubagentUserPrompt(text) {
-  const raw = String(text ?? '').trim();
+  let raw = String(text ?? '').trim();
+  if (!raw) return '';
+  raw = raw
+    .replace(/^Agent\s+[^\r\n]+?\s+sent a message:\s*/i, '')
+    .replace(/\s*Your final answer is delivered automatically if your parent is still online\.[\s\S]*$/i, '')
+    .trim();
   if (!raw) return '';
   if (raw.startsWith('# 主对话并行子代理任务：') || raw.startsWith('# 派生')) {
     const taskMatch = raw.match(/## 任务描述\r?\n([\s\S]*?)(?:\r?\n## |$)/);

@@ -2101,6 +2101,7 @@ function readHandoverPredecessors(sessionId, stateDirectory, aliases) {
 
 export function loadActiveQuestions(sessionId, { ctx, stateDirectory, dshHome } = {}) {
   const projectionCache = ctx?.get?.('sessionProjectionCache');
+  const sessionProjections = ctx?.get?.('sessionProjections');
   const header = ctx?.get?.('sessions')?.get?.(sessionId)?.header ??
     ctx?.get?.('agents')?.get?.(sessionId)?.session?.header ??
     { id: sessionId };
@@ -2110,6 +2111,21 @@ export function loadActiveQuestions(sessionId, { ctx, stateDirectory, dshHome } 
       const uq = snap?.values?.userQuestions;
       if (Array.isArray(uq?.active)) return uq.active;
       if (Array.isArray(uq?.questions?.active)) return uq.questions.active;
+    } catch {}
+  }
+  if (sessionProjections && typeof sessionProjections.getProjectionsFromCache === 'function') {
+    try {
+      const snap = sessionProjections.getProjectionsFromCache(header, ['userQuestions'], { acceptLowerFormatVersion: true });
+      const uq = snap?.values?.userQuestions;
+      if (Array.isArray(uq?.active)) return uq.active;
+      if (Array.isArray(uq?.questions?.active)) return uq.questions.active;
+    } catch {}
+  }
+  if (projectionCache && typeof projectionCache.checkpointRowsForHeader === 'function') {
+    try {
+      const rows = projectionCache.checkpointRowsForHeader(header, { acceptLowerFormatVersion: true });
+      const active = rows?.userQuestions?.val?.questions?.active ?? rows?.userQuestions?.val?.active;
+      if (Array.isArray(active)) return active;
     } catch {}
   }
   const home = (dshHome && existsSync(dshHome)) ? dshHome

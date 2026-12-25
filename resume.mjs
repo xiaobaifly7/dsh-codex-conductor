@@ -373,7 +373,8 @@ async function resumeSession(ctx, sessionId, message, { send = false, queue = fa
     }
     const queued = agent.status === 'running';
     // The native view keeps timed-out questions active across turns; legacy blocking questions live only in the log.
-    const questions = send && agent.session && ctx.get('sessionProjections')?.snapshot?.(agent.session, ['userQuestions'])?.values?.userQuestions;
+    const sp = send && agent.session ? ctx.get?.('sessionProjections') : undefined;
+    const questions = (sp?.getProjections?.(agent.session, ['userQuestions']) ?? sp?.snapshot?.(agent.session, ['userQuestions']))?.values?.userQuestions;
     const waiting = send && (Boolean(questions?.active?.length) || (queued && waitingForUserQuestion(agent.session?.log ?? events)));
     const messageId = randomUUID();
     // via 标出这是插件代发的消息（续接、send-request），不当作用户回复。
@@ -729,10 +730,10 @@ export function registerResumeRequests({ ctx, directory, autoResume, retired, ar
     } catch (error) { warn(error); }
   });
   const reloadEnabled = autoResume?.enabled && autoResume.reloadDelaySeconds > 0;
-  const rootFiber = autoResume?.enabled ? ctx.root.fiber : undefined;
+  const rootFiber = autoResume?.enabled ? (ctx[Symbol.for('cordis.root')] ?? ctx.root)?.fiber : undefined;
   let snapshotTaken = false;
   const snapshotReload = () => {
-    if (!reloadEnabled || snapshotTaken || rootFiber.state === 5) return;
+    if (!reloadEnabled || snapshotTaken || rootFiber?.state === 5) return;
     try {
       const at = Date.now();
       updateReloadState(directory, reload => {

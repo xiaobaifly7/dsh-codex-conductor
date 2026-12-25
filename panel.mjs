@@ -672,7 +672,7 @@ function registerReadyPanel({ ctx, ...options }) {
   if (!web?.register) return;
   ctx.get?.('jobs')?.attachController?.('codex-conductor-panel');
   const api = createPanelApi(options);
-  const unregister = web.register({ kind: 'prefix', path: PANEL_PATH, async handler(req, res) {
+  const unregister = web.register({ kind: 'prefix', path: PANEL_PATH, async handler(req, res, peer) {
     const send = (status, value) => {
       res.statusCode = status;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -680,11 +680,25 @@ function registerReadyPanel({ ctx, ...options }) {
       res.end(JSON.stringify(value));
     };
     try {
-      const connection = ctx.get?.('connection');
-      if (!connection?.requestRejection) throw bad('DSH 暂时无法校验登录，请刷新页面或重新登录后重试。', 503);
-      const rejection = connection.requestRejection(req);
+      const connection = ctx.get?.('connection') ?? ctx.connection;
+      let rejection;
+      if (typeof connection?.requestRejection === 'function') {
+        rejection = connection.requestRejection(req);
+      } else if (peer !== undefined) {
+        rejection = peer?.principal?.kind === 'owner' ? undefined : 403;
+      } else if (typeof connection?.admit === 'function') {
+        const admission = connection.admit(req);
+        rejection = 'rejection' in admission
+          ? admission.rejection
+          : (admission.peer?.principal?.kind === 'owner' ? undefined : 403);
+      } else {
+        throw bad('DSH 暂时无法校验登录，请刷新页面或重新登录后重试。', 503);
+      }
       if (rejection !== undefined) throw bad(rejection === 403
-        ? '网页来源未通过校验，请从 DSH 自己的页面打开面板后重试。' : '请先登录 DeepSeek Harness 后重试。', rejection);
+        ? '网页来源未通过校验，请从 DSH 自己的页面打开面板后重试。'
+        : rejection === 503
+          ? 'DSH 暂时无法校验登录，请刷新页面或重新登录后重试。'
+          : '请先登录 DeepSeek Harness 后重试。', rejection);
       const url = new URL(req.url, 'http://localhost');
       const query = {};
       for (const [key, value] of url.searchParams) {
