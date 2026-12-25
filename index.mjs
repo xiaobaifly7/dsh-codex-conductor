@@ -16661,7 +16661,7 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
       const { background, intent_id: rawIntentId, ...args } = input ?? {};
       const cwd = taskCwd(args, sessionCwd(exec), cfg.workspaces);
       // 只预检池里还有可用账号；账号由 geminiWrite 每次启动 agy 前向 dsh-agy-link 租用（gemini.accountPool）。
-      if (cfg.gemini.accountPool) poolAccount(cfg.gemini.accountPool, cfg.gemini.forceModel ? cfg.gemini.model : args.model ?? cfg.gemini.model, undefined, { modelCatalog: cfg.gemini.modelCatalog });
+      if (cfg.gemini.accountPool) poolAccount(cfg.gemini.accountPool, cfg.gemini.forceModel ? cfg.gemini.model : args.model ?? cfg.gemini.model, undefined, quotaOptions(cfg));
       const owner = exec?.agent?.id;
       const resolvedIntentId = await resolveDispatchIntentId({
         owner,
@@ -19040,6 +19040,9 @@ export function apply(ctx, config = {}, run = runRunner, launchGemini = spawn, d
         toolPolicy: cfg.toolPolicy, mcpWriteAllow: cfg.mcpWriteAllow, jobDiff: cfg.jobDiff !== false, closeoutGuard: cfg.closeoutGuard !== false, broadScopeGuard: cfg.broadScopeGuard !== false,
         defaultEngine: cfg.defaultEngine, lockEngine: cfg.lockEngine, model: cfg.model, effort: cfg.effort,
         readOnlyEffort: cfg.readOnlyEffort, serviceTier: cfg.serviceTier || null, ...loadedGateway(cfg),
+        geminiAllowedPlanTiers: cfg.gemini?.allowedPlanTiers ?? [],
+        geminiForceModel: cfg.gemini?.forceModel ?? false,
+        geminiQuotaTierCap: cfg.gemini?.quotaTierCap ?? null,
         verifyPaused: cfg.verifyPaused, autoVerify: cfg.autoVerify, verifyEngine: cfg.verifyEngine,
         verifyModel: cfg.verifyModel, verifyEffort: cfg.verifyEffort, verifyServiceTier: cfg.verifyServiceTier,
         verifyFallback: cfg.verifyFallback,

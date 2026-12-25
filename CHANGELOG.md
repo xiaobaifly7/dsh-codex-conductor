@@ -2,6 +2,11 @@
 
 [English](#english)
 
+`0.9.343` 新增 `gemini.allowedPlanTiers` 套餐硬锁、全模型 Ultra 账号锁定与租约瞬时切换
+
+- **新增 `gemini.allowedPlanTiers`（如 `['ultra']`）**：[settings.mjs](settings.mjs) 校验并透传允许的账号套餐列表；[engines.mjs](engines.mjs) 的 `poolCandidatesForModel`、`geminiQuotaCap` 与 `geminiArgv` 在启用后严格按 `planTier` 过滤账号池，拒绝任何 Free/Pro 账号回退（含旧会话续接检测），并为所有 Gemini 模型（含 Helium/Hydrogen/Carbon/Neon）下发全部合规账号的 `--agy-account-id`，同时让 `quotaTierCap` 仅按合规套餐账号计算健康档位。
+- **`gemini_write` 同步受控与瞬时切号**：[gemini.mjs](gemini.mjs) 的 `leaseAgyAccount` 与 [index.mjs](index.mjs) 的 `gemini_write` 预检同步遵守 `allowedPlanTiers`，按候选顺序锁定租约且不回退未锁定主账号；[runner/codex_runner.py](runner/codex_runner.py) 在多候选 `--agy-account-id` 新任务租约遇 `account_unavailable`/`no_account`/`account_not_found` 时直接切下一个合规账号，无需干等。
+
 `0.9.305` 消除 agy 会话自有 scratch 与远程主机路径标注导致的 `out_of_scope` 误报，并消除 `syncJobSlot` 无变化写盘
 
 - **过滤本单 agy 会话自有 brain/scratch 临时脚本**：此前 Gemini 按 Antigravity 默认规则把临时辅助脚本写入本账号 `.gemini/antigravity-cli/brain/<conversation_id>/scratch/` 时，`codex_runner.py` 会把该路径计入 `files_changed` 并误判为 `out_of_scope`（`../../../../../.../brain/<id>/scratch/...`），导致 `codex_review(verified)` 被拒。现 `agy_scratch_event_path` 严格按本单已租用 `agy_home` + 本单 `conversation_id` 做 `realpath` 校验过滤，仅豁免本单自有 brain 目录，不豁免其他会话或工作区外路径。

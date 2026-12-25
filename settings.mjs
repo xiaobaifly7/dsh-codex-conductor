@@ -355,6 +355,15 @@ function settings(config, logger) {
         if (typeof gemini.modelCatalog === 'string' && path.isAbsolute(gemini.modelCatalog.trim())) config.gemini.modelCatalog = gemini.modelCatalog.trim();
         else logger?.warn?.('[codex-conductor] 忽略无效的配置 gemini.modelCatalog，必须是 dsh-agy-link model-catalog.json 的绝对路径');
       }
+      // Restrict Gemini pool selection and quota tiering strictly to listed planTier values (e.g. ['ultra']).
+      config.gemini.allowedPlanTiers = [];
+      if (gemini.allowedPlanTiers !== undefined) {
+        if (Array.isArray(gemini.allowedPlanTiers) && gemini.allowedPlanTiers.every(t => typeof t === 'string' && t.trim().length > 0)) {
+          config.gemini.allowedPlanTiers = [...new Set(gemini.allowedPlanTiers.map(t => t.trim().toLowerCase()))];
+        } else {
+          logger?.warn?.('[codex-conductor] 忽略无效的配置 gemini.allowedPlanTiers，必须是非空字符串数组（如 ["ultra"]）');
+        }
+      }
       // Applied when a call omits max_chars, so length stays capped even if the planner forgets it.
       if (gemini.defaultMaxChars !== undefined) {
         if (Number.isSafeInteger(gemini.defaultMaxChars) && gemini.defaultMaxChars > 0) config.gemini.defaultMaxChars = gemini.defaultMaxChars;

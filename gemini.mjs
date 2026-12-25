@@ -6,7 +6,7 @@ import * as nodeFs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 const reloadQuery = new URL(import.meta.url).search;
-const { isNeon, poolAccount } = await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
+const { isNeon, poolAccounts } = await import(new URL(`./engines.mjs${reloadQuery}`, import.meta.url));
 const { getRawFs } = await import(new URL(`./worktree.mjs${reloadQuery}`, import.meta.url));
 const { normPath, under, GEMINI_CHECK_HINT } = await import(new URL(`./guard.mjs${reloadQuery}`, import.meta.url));
 const { lintGeminiWrite, GEMINI_WRITE_REFUSAL } = await import(new URL(`./task-lint.mjs${reloadQuery}`, import.meta.url));
@@ -178,9 +178,14 @@ function linkPost(pool, route, body, timeoutMs, signal) {
 
 // 返回 { env, note, release(ok, error) }：env 是 agy 进程要用的环境变量（租到时原样用 dsh-agy-link 给的）。
 // 没有租约接口时只用主账号、不改 HOME，note 说明原因；租约被拒或超时抛错，agy 不启动。
-export async function leaseAgyAccount(pool, { holder, model, modelCatalog, proxy, waitMs = LEASE.waitMs, signal } = {}) {
-  const accountId = isNeon(model) ? poolAccount(pool, model, undefined, { modelCatalog }).id : undefined;
-  if (isNeon(model) && !accountId) throw new Error('Neon 账号缺少 ID，无法锁定租约。');
+export async function leaseAgyAccount(pool, { holder, model, modelCatalog, allowedPlanTiers, proxy, waitMs = LEASE.waitMs, signal } = {}) {
+  const tierRestricted = Array.isArray(allowedPlanTiers) && allowedPlanTiers.length > 0;
+  const pinnedIds = (isNeon(model) || tierRestricted)
+    ? poolAccounts(pool, model, undefined, { modelCatalog, allowedPlanTiers }).map((a) => a.id).filter(Boolean)
+    : [];
+  if ((isNeon(model) || tierRestricted) && !pinnedIds.length) {
+    throw new Error(`${isNeon(model) ? 'Neon' : '受套餐限制的'}账号缺少 ID，无法锁定租约。`);
+  }
   let primary = {};
   try {
     const file = JSON.parse(rawReadFileSync(pool, 'utf8'));
@@ -194,22 +199,42 @@ export async function leaseAgyAccount(pool, { holder, model, modelCatalog, proxy
       wait + LEASE.timeoutMs, signal);
     if (reply.ok === true && typeof reply.leaseId === 'string' && reply.account && typeof reply.account === 'object') return reply;
     const code = reply.code || `HTTP ${status}`;
-    throw new Error(`dsh-agy-link 没有租出 agy 账号（${code}：${reply.error || '未说明原因'}），agy 未启动` +
-      (code === 'no_account' ? '；请先在 DSH 的 agy 插件里处理账号' : ''));
+    throw Object.assign(
+      new Error(`dsh-agy-link 没有租出 agy 账号（${code}：${reply.error || '未说明原因'}），agy 未启动` +
+        (code === 'no_account' ? '；请先在 DSH 的 agy 插件里处理账号' : '')),
+      { leaseCode: code },
+    );
   };
   let lease;
+  let chosenAccountId = pinnedIds[0];
   try {
-    lease = await ask(accountId ? { accountId } : {}, waitMs);
+    if (pinnedIds.length) {
+      let lastError;
+      for (const candidateId of pinnedIds) {
+        chosenAccountId = candidateId;
+        try {
+          lease = await ask({ accountId: candidateId }, waitMs);
+          lastError = undefined;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (!['account_unavailable', 'no_account', 'account_not_found'].includes(error?.leaseCode)) throw error;
+        }
+      }
+      if (!lease) throw lastError;
+    } else {
+      lease = await ask({}, waitMs);
+    }
   } catch (error) {
-    if (accountId || !(error instanceof LeaseUnavailable)) throw error;
+    if (pinnedIds.length || !(error instanceof LeaseUnavailable)) throw error;
     return { env: { ...proxyEnv(primary.proxyUrl || proxy), HOME: homedir(), USERPROFILE: homedir() },
       note: `${error.message}；本次用主账号运行，未租用`, release: async () => {} };
   }
   let leaseId = lease.leaseId, released = false;
   const account = lease.account;
-  if (accountId && account.id !== accountId) {
+  if (chosenAccountId && account.id !== chosenAccountId) {
     await linkPost(pool, 'release', { leaseId, ok: true }, LEASE.timeoutMs).catch(() => {});
-    throw new Error('租用账号与 Neon 预检账号不符，agy 未启动。');
+    throw new Error('租用账号与预检锁定账号不符，agy 未启动。');
   }
   const ttl = typeof lease.ttlMs === 'number' && lease.ttlMs > 0 ? lease.ttlMs : LEASE.ttlMs;
   let renewing = false;
@@ -596,7 +621,7 @@ export async function geminiWrite(cfg, args, conductor, { signal, busy = '', sou
             const requested = performance.now();
             try {
               lease = await leaseAgyAccount(cfg.accountPool, { holder: 'dsh-codex-conductor/gemini_write',
-                model: value.model, modelCatalog: cfg.modelCatalog, proxy: cfg.proxy, waitMs: Math.max(0, Math.min(LEASE.waitMs, deadline - requested)), signal });
+                model: value.model, modelCatalog: cfg.modelCatalog, allowedPlanTiers: cfg.allowedPlanTiers, proxy: cfg.proxy, waitMs: Math.max(0, Math.min(LEASE.waitMs, deadline - requested)), signal });
             } finally {
               logger?.info?.(`[codex-conductor] gemini_write ${JSON.stringify({
                 attempt: value.attempts + 1, lease_wait_s: Math.round(performance.now() - requested) / 1000,

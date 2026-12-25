@@ -2099,6 +2099,12 @@ def run_attempt(args, prompt, run_dir, thread_id, repeat_guard=None):
                                         account_id=account_ids[0] if account_ids else None)
             break
         except agy_runner.LeaseError as error:
+            if (account_ids and len(account_ids) > 1 and not thread_id
+                    and getattr(error, "lease_code", None) in ("account_unavailable", "no_account", "account_not_found")):
+                dropped = account_ids.pop(0)
+                runner_event(run_dir, getattr(args, "_attempt", 0), "account_switch",
+                             f"lease_{getattr(error, 'lease_code', 'unavailable')}", dropped_account=dropped)
+                continue
             remaining_wait = 0.0 if wait_deadline is None else wait_deadline - time.monotonic()
             timed_out = error.kind == "timeout" and wait_budget is not None and wait_budget < args.timeout
             if not timed_out and _no_account_waitable(error, remaining_wait):

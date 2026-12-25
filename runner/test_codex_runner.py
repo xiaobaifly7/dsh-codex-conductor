@@ -4332,6 +4332,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(link.leases, {})
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
+    def test_pinned_account_ids_fail_over_on_lease_unavailable(self):
+        argv, env, call, primary, second = self.pooled_gemini()
+        pool, link = self.lease_link([primary, second], choice="acc_primary")
+        link.replies["acquire"] = [
+            (409, {"ok": False, "code": "account_unavailable", "error": "primary cooling down"}),
+        ]
+        result = self.invoke(*argv, "--agy-pool", str(pool), "--model", "gemini-helium-high",
+                             "--agy-account-id", "acc_primary", "--agy-account-id", "acc_b", env=env)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([body["accountId"] for route, body in link.calls if route == "acquire"], ["acc_primary", "acc_b"])
+        self.assertEqual(result["task_options"]["agy_home"], second["home"])
+        self.assertEqual(link.leases, {})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the native Linux fake agy")
     def test_neon_pins_catalog_account_and_rejects_wrong_or_missing_lease(self):
         argv, env, call, primary, second = self.pooled_gemini()
         pool, link = self.lease_link([primary, second], choice="acc_primary")
