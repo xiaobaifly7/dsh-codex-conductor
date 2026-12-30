@@ -1,0 +1,17 @@
+#!/usr/bin/env sh
+# Trigger safe detached backup sync to origin + github-backup whenever refs/heads/main advances.
+# Always exits 0 so backup network errors never block local Git commits/merges.
+if [ "${1:-}" != "committed" ]; then
+  exit 0
+fi
+if [ "${TGARTEX_DISABLE_AUTO_BACKUP:-0}" = "1" ] || [ "${TGARTEX_IN_AUTO_BACKUP:-0}" = "1" ]; then
+  exit 0
+fi
+
+HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if command -v python3 >/dev/null 2>&1; then
+  python3 "$HOOK_DIR/auto_backup_sync.py" --hook-stdin || true
+elif command -v python >/dev/null 2>&1; then
+  python "$HOOK_DIR/auto_backup_sync.py" --hook-stdin || true
+fi
+exit 0
