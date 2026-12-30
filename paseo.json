@@ -1,0 +1,22 @@
+{
+  "$schema": "https://paseo.sh/schemas/paseo.config.v1.json",
+  "worktree": {
+    "setup": [
+      "node -v"
+    ]
+  },
+  "scripts": {
+    "test-node": {
+      "command": "npm run test:node"
+    },
+    "test-codex": {
+      "command": "npm run test:codex"
+    },
+    "test-agy": {
+      "command": "npm run test:agy"
+    },
+    "test-all": {
+      "command": "npm test"
+    }
+  }
+}
